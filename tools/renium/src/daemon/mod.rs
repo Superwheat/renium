@@ -3,6 +3,7 @@ use std::fs;
 use std::io::{self, BufWriter, Write};
 use std::net::{TcpListener, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock};
@@ -992,42 +993,25 @@ fn spawn_shared_daemon(
     wait_seconds: f64,
     control_port: u16,
 ) -> io::Result<()> {
-    use std::os::windows::process::CommandExt;
-
-    const CREATE_NO_WINDOW: u32 = 0x08000000;
+    let wait = wait_seconds.to_string();
+    let control = control_port.to_string();
+    let args = [
+        std::ffi::OsStr::new("bd"),
+        std::ffi::OsStr::new("--ports"),
+        std::ffi::OsStr::new(ports),
+        std::ffi::OsStr::new("--wait-seconds"),
+        std::ffi::OsStr::new(&wait),
+        std::ffi::OsStr::new("--control-port"),
+        std::ffi::OsStr::new(&control),
+    ];
     // The shared daemon must outlive the job containing a plugin command.
-    let detach_flags = if std::env::var_os("RENIUM_PLUGIN_CHILD").is_some_and(|value| value == "1")
-    {
-        0x01000000
-    } else {
-        0
-    };
-    let status = Command::new("powershell.exe")
-        .args([
-            "-NoLogo",
-            "-NoProfile",
-            "-NonInteractive",
-            "-WindowStyle",
-            "Hidden",
-            "-Command",
-            "Start-Process -FilePath $env:RENIUM_DAEMON_EXECUTABLE -ArgumentList @('bd','--ports',$env:RENIUM_DAEMON_PORTS,'--wait-seconds',$env:RENIUM_DAEMON_WAIT,'--control-port',$env:RENIUM_DAEMON_CONTROL_PORT) -WindowStyle Hidden",
-        ])
-        .env("RENIUM_DAEMON_EXECUTABLE", executable)
-        .env("RENIUM_DAEMON_PORTS", ports)
-        .env("RENIUM_DAEMON_WAIT", wait_seconds.to_string())
-        .env("RENIUM_DAEMON_CONTROL_PORT", control_port.to_string())
-        .env_remove("RENIUM_RESOURCE_LEASE")
-        .env_remove("RENIUM_PLACE")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW | detach_flags)
-        .status()?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err(io::Error::other("failed to start the shared Renium daemon"))
-    }
+    let detach_job = std::env::var_os("RENIUM_PLUGIN_CHILD").is_some_and(|value| value == "1");
+    crate::project::workflows::windows_launch::spawn_detached_on_visible_desktop(
+        executable,
+        &args,
+        &["RENIUM_RESOURCE_LEASE", "RENIUM_PLACE"],
+        detach_job,
+    )
 }
 
 pub(crate) fn ensure_shared_daemon(ports: &str, wait_seconds: f64) -> Result<()> {

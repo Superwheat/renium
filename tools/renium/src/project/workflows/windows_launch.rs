@@ -5,14 +5,17 @@ use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
-use windows_sys::Win32::Foundation::{CloseHandle, ERROR_DLL_INIT_FAILED, FreeLibrary, HMODULE};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, ERROR_ACCESS_DENIED, ERROR_DLL_INIT_FAILED, FreeLibrary, HMODULE,
+};
 use windows_sys::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
 };
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_BINARY, RegGetValueW};
 use windows_sys::Win32::System::Threading::{
-    CREATE_NEW_PROCESS_GROUP, CREATE_SUSPENDED, CreateProcessW, DeleteProcThreadAttributeList,
+    CREATE_BREAKAWAY_FROM_JOB, CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, CREATE_SUSPENDED,
+    CREATE_UNICODE_ENVIRONMENT, CreateProcessW, DeleteProcThreadAttributeList,
     EXTENDED_STARTUPINFO_PRESENT, InitializeProcThreadAttributeList, OpenProcess,
     PROC_THREAD_ATTRIBUTE_PARENT_PROCESS, PROCESS_CREATE_PROCESS, PROCESS_INFORMATION,
     ResumeThread, STARTF_USESHOWWINDOW, STARTUPINFOEXW, STARTUPINFOW, TerminateProcess,
@@ -20,9 +23,181 @@ use windows_sys::Win32::System::Threading::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GWL_STYLE, GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW,
-    GetWindowThreadProcessId, IsWindowVisible, SW_SHOWNA, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED,
-    SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos, WS_MAXIMIZE,
+    GetWindowThreadProcessId, IsWindowVisible, SW_HIDE, SW_SHOWNA, SW_SHOWNOACTIVATE,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOZORDER, SetWindowLongPtrW,
+    SetWindowPos, WS_MAXIMIZE,
 };
+
+const UOI_NAME: u32 = 2;
+const DESKTOP_READOBJECTS: u32 = 0x0001;
+const DESKTOP_ENUMERATE: u32 = 0x0040;
+
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn GetProcessWindowStation() -> *mut core::ffi::c_void;
+    fn GetUserObjectInformationW(
+        object: *mut core::ffi::c_void,
+        index: u32,
+        info: *mut core::ffi::c_void,
+        length: u32,
+        needed: *mut u32,
+    ) -> i32;
+    fn OpenDesktopW(
+        desktop: *const u16,
+        flags: u32,
+        inherit: i32,
+        desired_access: u32,
+    ) -> *mut core::ffi::c_void;
+    fn EnumDesktopWindows(
+        desktop: *mut core::ffi::c_void,
+        callback: windows_sys::Win32::UI::WindowsAndMessaging::WNDENUMPROC,
+        lparam: isize,
+    ) -> i32;
+    fn CloseDesktop(desktop: *mut core::ffi::c_void) -> i32;
+}
+
+pub(crate) fn visible_desktop_wide() -> Option<Vec<u16>> {
+    let station = unsafe { GetProcessWindowStation() };
+    if station.is_null() {
+        return None;
+    }
+    let mut name = [0u16; 256];
+    let mut needed = 0u32;
+    let ok = unsafe {
+        GetUserObjectInformationW(
+            station,
+            UOI_NAME,
+            name.as_mut_ptr().cast(),
+            (name.len() * std::mem::size_of::<u16>()) as u32,
+            &mut needed,
+        )
+    };
+    if ok == 0 {
+        return None;
+    }
+    let len = name
+        .iter()
+        .position(|unit| *unit == 0)
+        .unwrap_or(name.len());
+    let station_name = String::from_utf16_lossy(&name[..len]);
+    station_name
+        .eq_ignore_ascii_case("WinSta0")
+        .then(|| "WinSta0\\Default\0".encode_utf16().collect())
+}
+
+fn build_unicode_environment<I, K, V>(entries: I, removed: &[&str]) -> Vec<u16>
+where
+    I: IntoIterator<Item = (K, V)>,
+    K: AsRef<OsStr>,
+    V: AsRef<OsStr>,
+{
+    let mut kept: Vec<(Vec<u16>, Vec<u16>, Vec<u16>)> = entries
+        .into_iter()
+        .filter_map(|(key, value)| {
+            let key_os = key.as_ref();
+            if key_os
+                .to_str()
+                .is_some_and(|text| removed.iter().any(|drop| text.eq_ignore_ascii_case(drop)))
+            {
+                return None;
+            }
+            let key_wide: Vec<u16> = key_os.encode_wide().collect();
+            let value_wide: Vec<u16> = value.as_ref().encode_wide().collect();
+            if key_wide.contains(&0) || value_wide.contains(&0) {
+                return None;
+            }
+            let sort_key: Vec<u16> = key_wide
+                .iter()
+                .map(|&unit| {
+                    if unit <= 0x7f {
+                        (unit as u8).to_ascii_uppercase() as u16
+                    } else {
+                        unit
+                    }
+                })
+                .collect();
+            Some((sort_key, key_wide, value_wide))
+        })
+        .collect();
+    kept.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut block = Vec::new();
+    for (_, key, value) in kept {
+        block.extend_from_slice(&key);
+        block.push(b'=' as u16);
+        block.extend_from_slice(&value);
+        block.push(0);
+    }
+    if block.is_empty() {
+        block.push(0);
+    }
+    block.push(0);
+    block
+}
+
+pub(crate) fn spawn_detached_on_visible_desktop(
+    executable: &Path,
+    arguments: &[&OsStr],
+    removed_env: &[&str],
+    detach_job: bool,
+) -> std::io::Result<()> {
+    let mut command_line = Vec::new();
+    append_argument(&mut command_line, executable.as_os_str())
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error))?;
+    for argument in arguments {
+        command_line.push(b' ' as u16);
+        append_argument(&mut command_line, argument)
+            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error))?;
+    }
+    command_line.push(0);
+    let executable_wide: Vec<u16> = executable.as_os_str().encode_wide().chain([0]).collect();
+    let mut environment = build_unicode_environment(std::env::vars_os(), removed_env);
+    let mut desktop = visible_desktop_wide();
+    let mut startup: STARTUPINFOW = unsafe { std::mem::zeroed() };
+    startup.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
+    startup.dwFlags = STARTF_USESHOWWINDOW;
+    startup.wShowWindow = SW_HIDE as u16;
+    if let Some(desktop) = desktop.as_mut() {
+        startup.lpDesktop = desktop.as_mut_ptr();
+    }
+    let base_flags = CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP | CREATE_UNICODE_ENVIRONMENT;
+    let mut try_spawn = |flags: u32, cmd: &mut Vec<u16>| -> std::io::Result<()> {
+        let mut process: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
+        if unsafe {
+            CreateProcessW(
+                executable_wide.as_ptr(),
+                cmd.as_mut_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                0,
+                flags,
+                environment.as_mut_ptr().cast(),
+                std::ptr::null(),
+                &startup,
+                &mut process,
+            )
+        } == 0
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+        unsafe {
+            CloseHandle(process.hThread);
+            CloseHandle(process.hProcess);
+        }
+        Ok(())
+    };
+    if detach_job {
+        let mut retry_cmd = command_line.clone();
+        match try_spawn(base_flags | CREATE_BREAKAWAY_FROM_JOB, &mut command_line) {
+            Ok(()) => Ok(()),
+            Err(error) if error.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) => {
+                try_spawn(base_flags, &mut retry_cmd)
+            }
+            Err(error) => Err(error),
+        }
+    } else {
+        try_spawn(base_flags, &mut command_line)
+    }
+}
 
 const LAUNCH_BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/renium-launch.dll"));
 
@@ -106,9 +281,13 @@ pub(crate) fn spawn_prepared<T>(
         .collect::<Vec<_>>();
     // Match the child-launch guard for test tasks. Their StudioServer layout
     // must not inherit the ordinary Edit window's maximized state.
+    let mut desktop = visible_desktop_wide();
     let mut startup: STARTUPINFOEXW = unsafe { std::mem::zeroed() };
     startup.StartupInfo.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
     startup.StartupInfo.dwFlags = STARTF_USESHOWWINDOW;
+    if let Some(desktop) = desktop.as_mut() {
+        startup.StartupInfo.lpDesktop = desktop.as_mut_ptr();
+    }
     startup.StartupInfo.wShowWindow = if parent.is_some() {
         SW_SHOWNOACTIVATE
     } else {
@@ -324,12 +503,28 @@ fn maximize_without_activation(pid: u32) {
         1
     }
     let started = std::time::Instant::now();
+    let default_desktop_name: Vec<u16> = "Default\0".encode_utf16().collect();
     while started.elapsed() < std::time::Duration::from_secs(60) {
         let mut search = Search {
             pid,
             found: std::ptr::null_mut(),
         };
-        unsafe { EnumWindows(Some(visit), &mut search as *mut Search as isize) };
+        let desktop = unsafe {
+            OpenDesktopW(
+                default_desktop_name.as_ptr(),
+                0,
+                0,
+                DESKTOP_READOBJECTS | DESKTOP_ENUMERATE,
+            )
+        };
+        if !desktop.is_null() {
+            unsafe {
+                EnumDesktopWindows(desktop, Some(visit), &mut search as *mut Search as isize);
+                CloseDesktop(desktop);
+            }
+        } else {
+            unsafe { EnumWindows(Some(visit), &mut search as *mut Search as isize) };
+        }
         if !search.found.is_null() {
             // Every show-style maximize activates the window. Setting the
             // maximized style and the work-area frame directly does not.
@@ -409,5 +604,25 @@ mod tests {
             assert_eq!(String::from_utf16(&output).unwrap(), expected);
         }
         assert!(append_argument(&mut Vec::new(), OsStr::new("bad\0path")).is_err());
+    }
+
+    #[test]
+    fn unicode_environment_removes_scoped_variables_case_insensitively() {
+        let block = build_unicode_environment(
+            [
+                ("RENIUM_PLACE", "old.rbxl"),
+                ("renium_resource_lease", "lease-1"),
+                ("Path", "C:\\Windows"),
+                ("ALPHA", "1"),
+            ],
+            &["RENIUM_RESOURCE_LEASE", "RENIUM_PLACE"],
+        );
+        let decoded = String::from_utf16(&block).unwrap();
+        let entries: Vec<&str> = decoded
+            .split('\0')
+            .filter(|entry| !entry.is_empty())
+            .collect();
+        assert_eq!(entries, vec!["ALPHA=1", "Path=C:\\Windows"]);
+        assert!(block.ends_with(&[0, 0]));
     }
 }
