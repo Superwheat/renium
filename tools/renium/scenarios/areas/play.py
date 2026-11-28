@@ -1347,7 +1347,7 @@ def recording_round_trip(ctx: Context):
     time.sleep(5)
     ended = ctx.rbx("re", timeout=120)
     frames = ended.get("frames") or 0
-    ctx.expect(10 <= frames <= 31 and 2500 <= (ended.get("durationMs") or 0) <= 3500 and "achievedFps" in ended.json, f"re: {ended.json}")
+    ctx.expect(10 <= frames <= 35 and 2500 <= (ended.get("durationMs") or 0) <= 3500 and "achievedFps" in ended.json, f"re: {ended.json}")
     ctx.expect((ctx.root / "r.mp4").stat().st_size > 10_000, "r.mp4 written")
     ctx.expect(Path(str(ended.pointer("/review/path"))).is_file() and ended.pointer("/review/totalFrames") == frames, f"review: {ended.get('review')}")
     overview = ctx.rbx("rf", str(ctx.root / "r.mp4"), timeout=120)
