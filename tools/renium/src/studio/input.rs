@@ -20,6 +20,110 @@ fn startup_dialog_button(title: &str) -> Option<&'static str> {
     }
 }
 
+#[cfg(any(windows, test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StartupNoticeInvoke {
+    ButtonNotReady,
+    Invoked,
+}
+
+#[cfg(any(windows, test))]
+fn drive_startup_notice_dismissal<Open, Invoke, Wait>(
+    mut is_open: Open,
+    mut try_invoke: Invoke,
+    mut wait_step: Wait,
+    button_wait_steps: usize,
+    close_wait_steps: usize,
+    max_invokes: usize,
+    button_name: &str,
+) -> Result<()>
+where
+    Open: FnMut() -> bool,
+    Invoke: FnMut() -> Result<StartupNoticeInvoke>,
+    Wait: FnMut(),
+{
+    let mut invokes = 0usize;
+    let mut button_waits = 0usize;
+    while is_open() {
+        match try_invoke()? {
+            StartupNoticeInvoke::ButtonNotReady => {
+                if button_waits >= button_wait_steps {
+                    return Ok(());
+                }
+                button_waits += 1;
+                wait_step();
+            }
+            StartupNoticeInvoke::Invoked => {
+                invokes += 1;
+                for _ in 0..close_wait_steps {
+                    if !is_open() {
+                        return Ok(());
+                    }
+                    wait_step();
+                }
+                if !is_open() {
+                    return Ok(());
+                }
+                if invokes >= max_invokes {
+                    bail!(
+                        "Studio did not close the startup notice after {button_name}; not invoking it again"
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn startup_notice_dismissal_retries_after_busy_wait_and_caps_attempts() {
+    use std::cell::Cell;
+
+    let checks = Cell::new(0usize);
+    let invokes = Cell::new(0usize);
+    let waits = Cell::new(0usize);
+    drive_startup_notice_dismissal(
+        || {
+            checks.set(checks.get() + 1);
+            invokes.get() < 2
+        },
+        || {
+            if waits.get() < 2 {
+                return Ok(StartupNoticeInvoke::ButtonNotReady);
+            }
+            invokes.set(invokes.get() + 1);
+            Ok(StartupNoticeInvoke::Invoked)
+        },
+        || waits.set(waits.get() + 1),
+        10,
+        4,
+        3,
+        "Continue",
+    )
+    .expect("second invoke should close a busy dialog");
+    assert_eq!(invokes.get(), 2);
+    assert!(checks.get() >= 2);
+    assert_eq!(waits.get(), 6);
+
+    let stuck_invokes = Cell::new(0usize);
+    let error = drive_startup_notice_dismissal(
+        || true,
+        || {
+            stuck_invokes.set(stuck_invokes.get() + 1);
+            Ok(StartupNoticeInvoke::Invoked)
+        },
+        || {},
+        5,
+        3,
+        3,
+        "Continue",
+    )
+    .expect_err("stuck dialog must stop after max attempts");
+    assert_eq!(stuck_invokes.get(), 3);
+    assert!(error.to_string().contains("after Continue"));
+}
+
 #[cfg(test)]
 #[test]
 fn startup_dialogs_only_acknowledge_known_notices() {
@@ -251,7 +355,7 @@ pub fn watch_auto_recovery_dialogs() {
     platform::watch_auto_recovery_dialogs();
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(windows, target_os = "macos"))]
 pub fn watch_auto_recovery_dialog_for_pid(pid: u32) {
     platform::watch_auto_recovery_dialog_for_pid(pid);
 }
@@ -637,8 +741,8 @@ fn write_png(path: &std::path::Path, width: u32, height: u32, rgba: &[u8]) -> Re
 mod platform {
     use super::background_dialog::BackgroundDialogGuard;
     use super::{
-        PACKAGE_CHANGES_MESSAGE, StudioWindow, ThreadDpiAwareness, startup_dialog_button,
-        windows_shield,
+        PACKAGE_CHANGES_MESSAGE, StartupNoticeInvoke, StudioWindow, ThreadDpiAwareness,
+        drive_startup_notice_dismissal, startup_dialog_button, windows_shield,
     };
     use crate::system::LockRecover;
     use anyhow::{Context, Result, bail};
@@ -744,11 +848,19 @@ mod platform {
     }
 
     struct EnumRecoveryState {
+        target_pid: Option<u32>,
         dialogs: Vec<isize>,
     }
 
     unsafe extern "system" fn enum_recovery_proc(hwnd: HWND, lparam: LPARAM) -> i32 {
         let state = unsafe { &mut *(lparam as *mut EnumRecoveryState) };
+        if let Some(target_pid) = state.target_pid {
+            let mut pid = 0u32;
+            unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+            if pid != target_pid {
+                return 1;
+            }
+        }
         if startup_notice_candidate(hwnd) {
             state.dialogs.push(hwnd as isize);
         }
@@ -763,7 +875,10 @@ mod platform {
             .is_some_and(|path| {
                 path.file_name()
                     .and_then(|name| name.to_str())
-                    .is_some_and(|name| name.eq_ignore_ascii_case("RobloxStudioBeta.exe"))
+                    .is_some_and(|name| {
+                        name.eq_ignore_ascii_case("RobloxStudioBeta.exe")
+                            || name.eq_ignore_ascii_case("RobloxStudio.exe")
+                    })
             })
             .then_some(pid)
     }
@@ -838,6 +953,11 @@ mod platform {
         .unwrap_or(None)
     }
 
+    const STARTUP_NOTICE_POLL_STEP: std::time::Duration = std::time::Duration::from_millis(25);
+    const STARTUP_NOTICE_BUTTON_WAIT_STEPS: usize = 600;
+    const STARTUP_NOTICE_CLOSE_WAIT_STEPS: usize = 200;
+    const STARTUP_NOTICE_MAX_INVOKES: usize = 3;
+
     fn dismiss_auto_recovery_until_closed(hwnd: HWND) {
         static DISMISSING: std::sync::Mutex<Vec<isize>> = std::sync::Mutex::new(Vec::new());
         let window = hwnd as isize;
@@ -848,23 +968,26 @@ mod platform {
             }
             active.push(window);
         }
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
-        while std::time::Instant::now() < deadline {
-            let Some((pid, button)) = startup_notice(hwnd) else {
-                break;
-            };
-            match invoke_startup_notice(hwnd, pid, button) {
-                Ok(true) => break,
-                Ok(false) => {}
-                Err(error) => {
-                    crate::app::output::log_global(
-                        2,
-                        format_args!("[renium] Studio startup notice: {error:#}"),
-                    );
-                    break;
-                }
-            }
-            std::thread::sleep(std::time::Duration::from_millis(25));
+        let Some((pid, button)) = startup_notice(hwnd) else {
+            DISMISSING.lock_recover().retain(|active| *active != window);
+            return;
+        };
+        let mut background_guard = None;
+        let outcome = drive_startup_notice_dismissal(
+            || startup_notice_window(hwnd).is_some(),
+            || invoke_startup_notice_button(hwnd, pid, button, &mut background_guard),
+            || std::thread::sleep(STARTUP_NOTICE_POLL_STEP),
+            STARTUP_NOTICE_BUTTON_WAIT_STEPS,
+            STARTUP_NOTICE_CLOSE_WAIT_STEPS,
+            STARTUP_NOTICE_MAX_INVOKES,
+            button,
+        );
+        drop(background_guard);
+        if let Err(error) = outcome {
+            crate::app::output::log_global(
+                2,
+                format_args!("[renium] Studio startup notice: {error:#}"),
+            );
         }
         DISMISSING.lock_recover().retain(|active| *active != window);
     }
@@ -903,8 +1026,9 @@ mod platform {
         state.dialogs
     }
 
-    fn dismiss_auto_recovery_dialogs() {
+    fn dismiss_auto_recovery_dialogs(target_pid: Option<u32>) {
         let mut state = EnumRecoveryState {
+            target_pid,
             dialogs: Vec::new(),
         };
         unsafe {
@@ -916,6 +1040,27 @@ mod platform {
         for dialog in state.dialogs {
             dismiss_auto_recovery_until_closed(dialog as HWND);
         }
+    }
+
+    pub fn watch_auto_recovery_dialog_for_pid(pid: u32) {
+        static WATCHED_PIDS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<u32>>> =
+            std::sync::OnceLock::new();
+        let watched =
+            WATCHED_PIDS.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+        if !watched.lock_recover().insert(pid) {
+            return;
+        }
+        std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            while std::time::Instant::now() < deadline {
+                if process_executable_path(pid).is_err() {
+                    break;
+                }
+                dismiss_auto_recovery_dialogs(Some(pid));
+                std::thread::sleep(std::time::Duration::from_millis(250));
+            }
+            watched.lock_recover().remove(&pid);
+        });
     }
 
     pub fn watch_auto_recovery_dialogs() {
@@ -934,7 +1079,7 @@ mod platform {
             if hooks.iter().all(|hook| hook.is_null()) {
                 return;
             }
-            dismiss_auto_recovery_dialogs();
+            dismiss_auto_recovery_dialogs(None);
             let mut message = unsafe { std::mem::zeroed::<MSG>() };
             while unsafe { GetMessageW(&mut message, std::ptr::null_mut(), 0, 0) } > 0 {}
             for hook in hooks.into_iter().filter(|hook| !hook.is_null()) {
@@ -1607,7 +1752,12 @@ mod platform {
         }
     }
 
-    fn invoke_startup_notice(hwnd: HWND, pid: u32, button_name: &str) -> Result<bool> {
+    fn invoke_startup_notice_button(
+        hwnd: HWND,
+        pid: u32,
+        button_name: &str,
+        background_guard: &mut Option<BackgroundDialogGuard>,
+    ) -> Result<StartupNoticeInvoke> {
         let _com = ComGuard::initialize()?;
         let automation: IUIAutomation =
             unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) }
@@ -1619,23 +1769,16 @@ mod platform {
         }
         .context("Could not create the startup notice button query")?;
         let Ok(button) = (unsafe { root.FindFirst(TreeScope_Descendants, &condition) }) else {
-            return Ok(false);
+            return Ok(StartupNoticeInvoke::ButtonNotReady);
         };
         let invoke: IUIAutomationInvokePattern =
             unsafe { button.GetCurrentPatternAs(UIA_InvokePatternId) }
                 .context("The startup notice button is not invokable")?;
-        let _background = BackgroundDialogGuard::new(hwnd, pid)?;
-        unsafe { invoke.Invoke() }.context("Could not acknowledge the Studio startup notice")?;
-        // Qt's accessible press uses a 100ms animated click. Invoke once: retrying
-        // on that same deadline can restart its timer indefinitely on a busy UI.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
-        while std::time::Instant::now() < deadline {
-            if startup_notice(hwnd).is_none() {
-                return Ok(true);
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
+        if background_guard.is_none() {
+            *background_guard = Some(BackgroundDialogGuard::new(hwnd, pid)?);
         }
-        bail!("Studio did not close the startup notice after {button_name}; not invoking it again")
+        unsafe { invoke.Invoke() }.context("Could not acknowledge the Studio startup notice")?;
+        Ok(StartupNoticeInvoke::Invoked)
     }
 
     fn device_emulator_close_button(

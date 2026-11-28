@@ -2041,7 +2041,7 @@ impl BridgeServer {
                                         .then(|| socket.bridge_info.runtime_id.clone());
                                     let performance_peer = (socket.role == BRIDGE_ROLE_EDIT)
                                         .then(|| socket.peer.clone());
-                                    #[cfg(target_os = "macos")]
+                                    #[cfg(any(windows, target_os = "macos"))]
                                     let auto_recovery_peer = (socket.role == BRIDGE_ROLE_EDIT)
                                         .then(|| socket.peer.clone());
                                     #[cfg(any(windows, target_os = "macos"))]
@@ -2186,7 +2186,7 @@ impl BridgeServer {
                                             }
                                         });
                                     }
-                                    #[cfg(target_os = "macos")]
+                                    #[cfg(any(windows, target_os = "macos"))]
                                     if let Some(peer) = auto_recovery_peer
                                         && let Ok(pid) = Self::studio_pid_for_peer(&peer)
                                     {
