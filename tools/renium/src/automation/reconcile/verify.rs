@@ -752,6 +752,14 @@ pub(crate) fn settings_delta_mismatch(
     .mismatch)
 }
 
+type RestoredProps = Vec<(usize, Map<String, Value>)>;
+type DecodedVerificationDocs = (
+    SettingsBytecode,
+    Arc<SettingsBytecode>,
+    SettingsBytecode,
+    RestoredProps,
+);
+
 fn decode_verification_documents(
     (before, desired, observed): (
         Option<&SnapshotEntry>,
@@ -760,18 +768,13 @@ fn decode_verification_documents(
     ),
     prepared: Option<PreparedPushVerification>,
     observed_doc: Option<SettingsBytecode>,
-) -> Result<(
-    SettingsBytecode,
-    Arc<SettingsBytecode>,
-    SettingsBytecode,
-    Vec<(usize, Map<String, Value>)>,
-)> {
+) -> Result<DecodedVerificationDocs> {
     const LARGE_STORE_BYTES: usize = 4 * 1024 * 1024;
     let large_store = [before, desired, observed].into_iter().flatten().any(
         |entry| matches!(entry, SnapshotEntry::File(bytes) if bytes.len() >= LARGE_STORE_BYTES),
     );
     let observed_from =
-        |doc: Option<SettingsBytecode>| -> Result<(SettingsBytecode, Vec<(usize, Map<String, Value>)>)> {
+        |doc: Option<SettingsBytecode>| -> Result<(SettingsBytecode, RestoredProps)> {
             let mut doc = match doc {
                 Some(mut doc) => {
                     stabilize_settings_reference_ids(&mut doc);
@@ -922,10 +925,11 @@ fn settings_delta_verification(
         .settle
         .then(|| crate::settings::equivalence::reference_viewport_camera(&desired))
         .flatten();
-    let externally_managed = policy
-        .settle
-        .then(|| reference_externally_managed_properties(&desired))
-        .unwrap_or_default();
+    let externally_managed = if policy.settle {
+        reference_externally_managed_properties(&desired)
+    } else {
+        Default::default()
+    };
     if desired.instances.is_empty()
         && !before.instances.is_empty()
         && !observed.instances.is_empty()

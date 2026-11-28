@@ -2068,13 +2068,19 @@ pub(crate) fn encode_settings_bytecode_over(
     blocks::encode_document(document, !dense, previous)
 }
 
+#[cfg(any(windows, target_os = "macos"))]
 const MAX_DEFERRED_SETTINGS_INSTANCES: usize = 32_768;
+#[cfg(any(windows, target_os = "macos"))]
 static ACTIVE_DEFERRED_SETTINGS_DROPS: AtomicUsize = AtomicUsize::new(0);
+#[cfg(any(windows, target_os = "macos"))]
 static DEFERRED_SETTINGS_INSTANCES: AtomicUsize = AtomicUsize::new(0);
+#[cfg(any(windows, target_os = "macos"))]
 static DEFERRED_SETTINGS_DROPS: OnceLock<Mutex<Vec<SettingsBytecode>>> = OnceLock::new();
 
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) struct DeferredSettingsDropGuard;
 
+#[cfg(any(windows, target_os = "macos"))]
 impl DeferredSettingsDropGuard {
     pub(crate) fn enter() -> Self {
         ACTIVE_DEFERRED_SETTINGS_DROPS.fetch_add(1, Ordering::AcqRel);
@@ -2082,6 +2088,7 @@ impl DeferredSettingsDropGuard {
     }
 }
 
+#[cfg(any(windows, target_os = "macos"))]
 impl Drop for DeferredSettingsDropGuard {
     fn drop(&mut self) {
         if ACTIVE_DEFERRED_SETTINGS_DROPS.fetch_sub(1, Ordering::AcqRel) == 1 {
@@ -2109,6 +2116,7 @@ pub(crate) fn defer_drop_settings_document(document: SettingsBytecode) {
     if len == 0 {
         return;
     }
+    #[cfg(any(windows, target_os = "macos"))]
     if ACTIVE_DEFERRED_SETTINGS_DROPS.load(Ordering::Acquire) > 0 {
         let mut queue = DEFERRED_SETTINGS_DROPS
             .get_or_init(|| Mutex::new(Vec::new()))

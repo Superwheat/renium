@@ -2021,8 +2021,9 @@ struct CachedClassMembers {
     members: HashMap<String, Vec<usize>>,
 }
 
-static CLASS_MEMBERS: OnceLock<Mutex<HashMap<(u32, String, usize), CachedClassMembers>>> =
-    OnceLock::new();
+type ClassMemberCache = HashMap<(u32, String, usize), CachedClassMembers>;
+
+static CLASS_MEMBERS: OnceLock<Mutex<ClassMemberCache>> = OnceLock::new();
 
 fn find_class_member_descriptor(
     memory: &ProcessMemory,

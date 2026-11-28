@@ -5484,6 +5484,155 @@ pub(crate) fn send_editor_change_batches(
     )
 }
 
+fn apply_pre_import_root_changes(
+    bridge: &BridgeServer,
+    changes: &EditorChangeSet,
+    native_import: bool,
+    transaction_id: Option<&str>,
+    summary: &mut Map<String, Value>,
+) -> Result<(
+    Vec<EditorPropertyChange>,
+    crate::editor::native_roots::NativeRootVerification,
+)> {
+    let pre_import_changes = changes
+        .property_changes
+        .iter()
+        .filter_map(|change| {
+            let mut first = change.clone();
+            first
+                .properties
+                .retain(|name, _| pre_import_property(change, name, native_import));
+            if first.properties.is_empty() {
+                return None;
+            }
+            first.reset_properties.clear();
+            first.attributes.clear();
+            first.deleted_attributes.clear();
+            Some(first)
+        })
+        .collect::<Vec<_>>();
+    let mut pre_import_verification =
+        crate::editor::native_roots::NativeRootVerification::default();
+    if !pre_import_changes.is_empty() {
+        let started = Instant::now();
+        let result = bridge.call(
+            "applyEditorChanges",
+            json!({
+                "instanceChanges": [], "sourceChanges": [],
+                "propertyChanges": pre_import_changes, "transactionId": transaction_id,
+            }),
+        )?;
+        merge_editor_summary_checked(summary, &result)?;
+        pre_import_verification =
+            crate::editor::native_roots::apply(bridge, summary, transaction_id)?;
+        if native_import {
+            pre_import_verification =
+                crate::editor::native_roots::NativeRootVerification::default();
+        }
+        log_timing("native editor pre-import root apply", started);
+    }
+    Ok((pre_import_changes, pre_import_verification))
+}
+
+#[derive(Default)]
+struct BinaryImportOutcome {
+    payload_verified_services: std::collections::BTreeSet<String>,
+    inline_property_summary: Option<Value>,
+    inline_verify_summary: Option<Value>,
+    inline_native_root_targets: Option<Value>,
+    inline_post_import_sources: Option<Value>,
+    inline_verify_rows_kept: Option<Vec<EditorPropertyChange>>,
+    inline_verify_rows_sent: bool,
+}
+
+fn run_editor_binary_import(
+    bridge: &BridgeServer,
+    binary_import: &mut EditorBinaryImport,
+    changes: &EditorChangeSet,
+    (property_changes, pre_import_verification, native_import): (
+        &[EditorPropertyChange],
+        &crate::editor::native_roots::NativeRootVerification,
+        bool,
+    ),
+    transaction_id: Option<&str>,
+    summary: &mut Map<String, Value>,
+) -> Result<BinaryImportOutcome> {
+    binary_import.finish_encode()?;
+    let transaction_id =
+        transaction_id.context("Native editor import requires an active transaction")?;
+    let container_settings = container_setting_rows(changes, binary_import);
+    let no_post_import_instances_or_sources =
+        !has_post_import_instance_or_source_changes(changes, binary_import);
+    let can_inline_properties = binary_import.native_replacement.is_some()
+        && no_post_import_instances_or_sources
+        && !property_changes.is_empty()
+        && property_changes.len() <= PROPERTY_BATCH_MAX_ITEMS;
+    let inline_verify_rows = if can_inline_properties {
+        build_inline_verify_rows(
+            &container_settings,
+            property_changes,
+            pre_import_verification,
+            native_import,
+        )
+    } else {
+        None
+    };
+    let inline_verify_source_selectors =
+        if binary_import.native_replacement.is_some() && no_post_import_instances_or_sources {
+            build_inline_verify_source_selectors(changes)
+        } else {
+            None
+        };
+    let mut out = BinaryImportOutcome {
+        inline_verify_rows_sent: inline_verify_rows.is_some(),
+        ..Default::default()
+    };
+    let mut response = send_editor_binary_import(
+        bridge,
+        binary_import,
+        transaction_id,
+        &container_settings,
+        InlinePostImport {
+            properties: can_inline_properties.then_some(property_changes),
+            verify_properties: inline_verify_rows.as_deref(),
+            verify_source_selectors: inline_verify_source_selectors.as_deref(),
+        },
+    )?;
+    out.inline_verify_rows_kept = inline_verify_rows;
+    let mut additive_native_roots = None;
+    if let Some(object) = response.as_object_mut() {
+        out.inline_property_summary = object
+            .remove("postImportPropertySummary")
+            .filter(|value| !value.is_null());
+        out.inline_verify_summary = object
+            .remove("postImportVerifySummary")
+            .filter(|value| !value.is_null());
+        out.inline_native_root_targets = object
+            .remove("postImportNativeRootTargets")
+            .filter(|value| !value.is_null());
+        out.inline_post_import_sources = object
+            .remove("postImportSources")
+            .filter(|value| !value.is_null());
+        additive_native_roots = object
+            .remove("_additiveNativeRoots")
+            .filter(|value| !value.is_null());
+    }
+    out.payload_verified_services = verified_payload_services(binary_import, &response);
+    merge_editor_summary_checked(summary, &response)?;
+    if let Some(roots) = additive_native_roots {
+        summary.insert("_additiveNativeRoots".to_string(), roots);
+    }
+    summary.insert(
+        "binaryBytes".to_string(),
+        json!(binary_import.bytes.len() as u64),
+    );
+    summary.insert(
+        "binaryInstances".to_string(),
+        json!(binary_import.instance_count as u64),
+    );
+    Ok(out)
+}
+
 pub(crate) fn send_editor_change_batches_with_options(
     bridge: &BridgeServer,
     changes: &EditorChangeSet,
@@ -5535,128 +5684,36 @@ pub(crate) fn send_editor_change_batches_with_options(
     let native_import = binary_import
         .as_deref()
         .is_some_and(EditorBinaryImport::is_native_replacement);
-    let pre_import_changes = changes
-        .property_changes
-        .iter()
-        .filter_map(|change| {
-            let mut first = change.clone();
-            first
-                .properties
-                .retain(|name, _| pre_import_property(change, name, native_import));
-            if first.properties.is_empty() {
-                return None;
-            }
-            first.reset_properties.clear();
-            first.attributes.clear();
-            first.deleted_attributes.clear();
-            Some(first)
-        })
-        .collect::<Vec<_>>();
-    let mut pre_import_verification =
-        crate::editor::native_roots::NativeRootVerification::default();
-    if !pre_import_changes.is_empty() {
-        let started = Instant::now();
-        let result = bridge.call(
-            "applyEditorChanges",
-            json!({
-                "instanceChanges": [], "sourceChanges": [],
-                "propertyChanges": pre_import_changes, "transactionId": transaction_id,
-            }),
-        )?;
-        merge_editor_summary_checked(&mut summary, &result)?;
-        pre_import_verification =
-            crate::editor::native_roots::apply(bridge, &mut summary, transaction_id)?;
-        if native_import {
-            // Do not credit pre-import writes before the native loader runs;
-            // non-grid fields stay in post-import verification and Terrain grids
-            // are re-read after the loader finishes.
-            pre_import_verification =
-                crate::editor::native_roots::NativeRootVerification::default();
-        }
-        log_timing("native editor pre-import root apply", started);
-    }
+    let (pre_import_changes, mut pre_import_verification) = apply_pre_import_root_changes(
+        bridge,
+        changes,
+        native_import,
+        transaction_id,
+        &mut summary,
+    )?;
 
     let property_changes =
         collect_post_import_property_changes(changes, binary_import.as_deref(), native_import);
-    let mut payload_verified_services = std::collections::BTreeSet::new();
-    let mut inline_property_summary = None;
-    let mut inline_verify_summary = None;
-    let mut inline_native_root_targets = None;
-    let mut inline_post_import_sources = None;
-    let mut inline_verify_rows_kept = None;
-    let mut inline_verify_rows_sent = false;
-    if let Some(binary_import) = binary_import.as_deref_mut() {
-        binary_import.finish_encode()?;
-        let transaction_id =
-            transaction_id.context("Native editor import requires an active transaction")?;
-        let container_settings = container_setting_rows(changes, binary_import);
-        let no_post_import_instances_or_sources =
-            !has_post_import_instance_or_source_changes(changes, binary_import);
-        let can_inline_properties = binary_import.native_replacement.is_some()
-            && no_post_import_instances_or_sources
-            && !property_changes.is_empty()
-            && property_changes.len() <= PROPERTY_BATCH_MAX_ITEMS;
-        let inline_verify_rows = if can_inline_properties {
-            build_inline_verify_rows(
-                &container_settings,
-                &property_changes,
-                &pre_import_verification,
-                native_import,
-            )
-        } else {
-            None
-        };
-        let inline_verify_source_selectors =
-            if binary_import.native_replacement.is_some() && no_post_import_instances_or_sources {
-                build_inline_verify_source_selectors(changes)
-            } else {
-                None
-            };
-        inline_verify_rows_sent = inline_verify_rows.is_some();
-        let mut response = send_editor_binary_import(
+    let BinaryImportOutcome {
+        payload_verified_services,
+        inline_property_summary,
+        inline_verify_summary,
+        inline_native_root_targets,
+        inline_post_import_sources,
+        inline_verify_rows_kept,
+        inline_verify_rows_sent,
+    } = if let Some(binary_import) = binary_import.as_deref_mut() {
+        run_editor_binary_import(
             bridge,
             binary_import,
+            changes,
+            (&property_changes, &pre_import_verification, native_import),
             transaction_id,
-            &container_settings,
-            InlinePostImport {
-                properties: can_inline_properties.then_some(property_changes.as_slice()),
-                verify_properties: inline_verify_rows.as_deref(),
-                verify_source_selectors: inline_verify_source_selectors.as_deref(),
-            },
-        )?;
-        inline_verify_rows_kept = inline_verify_rows;
-        let mut additive_native_roots = None;
-        if let Some(object) = response.as_object_mut() {
-            inline_property_summary = object
-                .remove("postImportPropertySummary")
-                .filter(|value| !value.is_null());
-            inline_verify_summary = object
-                .remove("postImportVerifySummary")
-                .filter(|value| !value.is_null());
-            inline_native_root_targets = object
-                .remove("postImportNativeRootTargets")
-                .filter(|value| !value.is_null());
-            inline_post_import_sources = object
-                .remove("postImportSources")
-                .filter(|value| !value.is_null());
-            additive_native_roots = object
-                .remove("_additiveNativeRoots")
-                .filter(|value| !value.is_null());
-        }
-        payload_verified_services = verified_payload_services(binary_import, &response);
-        merge_editor_summary_checked(&mut summary, &response)?;
-        if let Some(roots) = additive_native_roots {
-            summary.insert("_additiveNativeRoots".to_string(), roots);
-        }
-        summary.insert(
-            "binaryBytes".to_string(),
-            json!(binary_import.bytes.len() as u64),
-        );
-        summary.insert(
-            "binaryInstances".to_string(),
-            json!(binary_import.instance_count as u64),
-        );
-    }
+            &mut summary,
+        )?
+    } else {
+        BinaryImportOutcome::default()
+    };
 
     let has_other_changes = binary_import.is_some()
         || !changes.instance_changes.is_empty()

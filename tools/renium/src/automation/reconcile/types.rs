@@ -226,9 +226,11 @@ pub(crate) struct VerifiedFullPushCandidate {
 }
 
 #[cfg(any(windows, target_os = "macos"))]
-static PENDING_TARGETED_BASELINES: std::sync::LazyLock<
-    Mutex<HashMap<(usize, String), std::thread::JoinHandle<Option<VerifiedFullPush>>>>,
-> = std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+type PendingBaselines = HashMap<(usize, String), std::thread::JoinHandle<Option<VerifiedFullPush>>>;
+
+#[cfg(any(windows, target_os = "macos"))]
+static PENDING_TARGETED_BASELINES: std::sync::LazyLock<Mutex<PendingBaselines>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
 
 #[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn defer_targeted_baseline(

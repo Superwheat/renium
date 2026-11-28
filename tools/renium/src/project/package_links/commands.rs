@@ -1273,52 +1273,24 @@ pub(super) fn apply_project_links(
         .map(|(result, warnings, _)| (result, warnings))
 }
 
-pub(super) fn apply_project_links_inner(
-    args: &LinkApplyArgs,
-    project_root: &Path,
-    src_root: &Path,
-    manifest_path: &Path,
-    mut manifest: LinkManifest,
-    restoring: Option<&pull::PullRestorePolicy>,
-) -> Result<(Value, usize, pull::StudioOverrides)> {
-    let project_root = project_root.to_path_buf();
-    let src_root = src_root.to_path_buf();
-    let manifest_path = manifest_path.to_path_buf();
-    let options = LinkResolveOptions {
-        only_link: args.link.clone(),
-        offline: args.offline || args.check,
-        fetch: !args.offline && !args.check,
-        read_only: args.check,
-        allow_missing_store: true,
-        git_path: args.git_path.clone(),
-        wally_path: args.wally_path.clone(),
-        cache_dir: resolve_link_cache_dir(&project_root, &manifest, args.cache_dir.as_deref()),
-    };
-    let mut targets = resolve_link_targets(&project_root, &src_root, &manifest, &options);
-    let mut target_settings_files: Vec<PathBuf> = targets
-        .iter()
-        .filter(|target| target.resolved && !target.broken)
-        .filter_map(|target| target.storage.as_ref()?.settings_file.clone())
-        .collect();
-    target_settings_files.sort_by_key(|path| exact_path_key(path));
-    target_settings_files.dedup_by(|left, right| exact_path_key(left) == exact_path_key(right));
-    let settings_guards = acquire_settings_file_locks(
-        target_settings_files
-            .iter()
-            .filter(|path| path.is_file() || !args.check)
-            .map(PathBuf::as_path),
-    )?;
-    let package_settings_keys: HashSet<String> = targets
-        .iter()
-        .filter(|target| target.resolved && !target.broken && target.package_source.is_some())
-        .filter_map(|target| target.storage.as_ref()?.settings_file.as_ref())
-        .map(|path| exact_path_key(path))
-        .collect();
+struct LoadedLinkDocuments {
+    documents: HashMap<PathBuf, SettingsBytecode>,
+    mirror_structures: HashMap<PathBuf, (Vec<u8>, SettingsBytecode)>,
+    settings_outputs: HashMap<PathBuf, PathBuf>,
+    dirty_settings: HashSet<String>,
+    canonicalized_paths: Vec<PathBuf>,
+}
+
+fn load_link_settings_documents(
+    targets: &[ResolvedLinkTarget],
+    target_settings_files: &[PathBuf],
+    package_settings_keys: &HashSet<String>,
+) -> Result<LoadedLinkDocuments> {
     let mut documents = HashMap::<PathBuf, SettingsBytecode>::new();
     let mut mirror_structures = HashMap::<PathBuf, (Vec<u8>, SettingsBytecode)>::new();
     let mut settings_outputs = HashMap::<PathBuf, PathBuf>::new();
     let mut dirty_settings = HashSet::<String>::new();
-    for path in &target_settings_files {
+    for path in target_settings_files {
         if !path.is_file() {
             continue;
         }
@@ -1381,6 +1353,63 @@ pub(super) fn apply_project_links_inner(
             );
         }
     }
+    Ok(LoadedLinkDocuments {
+        documents,
+        mirror_structures,
+        settings_outputs,
+        dirty_settings,
+        canonicalized_paths,
+    })
+}
+
+pub(super) fn apply_project_links_inner(
+    args: &LinkApplyArgs,
+    project_root: &Path,
+    src_root: &Path,
+    manifest_path: &Path,
+    mut manifest: LinkManifest,
+    restoring: Option<&pull::PullRestorePolicy>,
+) -> Result<(Value, usize, pull::StudioOverrides)> {
+    let project_root = project_root.to_path_buf();
+    let src_root = src_root.to_path_buf();
+    let manifest_path = manifest_path.to_path_buf();
+    let options = LinkResolveOptions {
+        only_link: args.link.clone(),
+        offline: args.offline || args.check,
+        fetch: !args.offline && !args.check,
+        read_only: args.check,
+        allow_missing_store: true,
+        git_path: args.git_path.clone(),
+        wally_path: args.wally_path.clone(),
+        cache_dir: resolve_link_cache_dir(&project_root, &manifest, args.cache_dir.as_deref()),
+    };
+    let mut targets = resolve_link_targets(&project_root, &src_root, &manifest, &options);
+    let mut target_settings_files: Vec<PathBuf> = targets
+        .iter()
+        .filter(|target| target.resolved && !target.broken)
+        .filter_map(|target| target.storage.as_ref()?.settings_file.clone())
+        .collect();
+    target_settings_files.sort_by_key(|path| exact_path_key(path));
+    target_settings_files.dedup_by(|left, right| exact_path_key(left) == exact_path_key(right));
+    let settings_guards = acquire_settings_file_locks(
+        target_settings_files
+            .iter()
+            .filter(|path| path.is_file() || !args.check)
+            .map(PathBuf::as_path),
+    )?;
+    let package_settings_keys: HashSet<String> = targets
+        .iter()
+        .filter(|target| target.resolved && !target.broken && target.package_source.is_some())
+        .filter_map(|target| target.storage.as_ref()?.settings_file.as_ref())
+        .map(|path| exact_path_key(path))
+        .collect();
+    let LoadedLinkDocuments {
+        mut documents,
+        mut mirror_structures,
+        mut settings_outputs,
+        mut dirty_settings,
+        canonicalized_paths,
+    } = load_link_settings_documents(&targets, &target_settings_files, &package_settings_keys)?;
     let forced_targets: Vec<LinkTargetRef> = args
         .force_target
         .iter()

@@ -1608,7 +1608,6 @@ impl<'a> BlockStore<'a> {
 
     /// Whether the structure holds `text`, read without building an
     /// instance: where it does not, none has it as its id, name or class.
-    #[cfg(any(windows, target_os = "macos"))]
     pub(crate) fn structure_holds(&self, text: &str) -> Result<bool> {
         let content = self.content(self.structure)?;
         Ok(memmem::find(&content, text.as_bytes()).is_some())
@@ -7450,8 +7449,7 @@ impl<'s> FastVerifyStores<'s> {
             }
             self.verify_property_rows(
                 cache,
-                first,
-                name,
+                (first, name),
                 &mut scratch,
                 (&des_open, &obs_opens),
                 (&mut used_exact_special, &mut had_one_sided),
@@ -7599,8 +7597,7 @@ impl<'s> FastVerifyStores<'s> {
     fn verify_property_rows<'a>(
         &self,
         cache: &mut crate::settings::equivalence::CanonicalizeCache,
-        first: usize,
-        name: &str,
+        (first, name): (usize, &str),
         scratch: &mut VerifyBlockScratch<'a>,
         blocks: (&OpenBlock, &[Arc<OpenBlock>]),
         (used_exact_special, had_one_sided): (&mut [bool], &mut [bool]),

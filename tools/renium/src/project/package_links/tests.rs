@@ -672,9 +672,7 @@ fn link_pack_inlines_package_source_and_keeps_read_only_disk_mirrors() {
         Some(&json!("print('packed')"))
     );
 
-    let mut perms = fs::metadata(&source_path).unwrap().permissions();
-    perms.set_readonly(false);
-    fs::set_permissions(&source_path, perms).unwrap();
+    crate::system::files::set_path_readonly(&source_path, false).unwrap();
     fs::remove_dir_all(dir).unwrap();
 }
 

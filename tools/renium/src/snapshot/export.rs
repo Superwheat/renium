@@ -365,7 +365,7 @@ impl ExportProjectStage {
         self.copy.as_ref().map_or(Ok(()), StageCopy::wait)
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, any(windows, target_os = "macos")))]
     pub(crate) fn holds_project_files(&self) -> bool {
         self.holds_project_files
     }

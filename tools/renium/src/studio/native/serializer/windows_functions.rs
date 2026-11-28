@@ -31,13 +31,28 @@ pub(super) fn post_plan(
                 .or_insert_with(|| dispatch_code(memory, studio, layout, at as usize).ok())
                 .clone()
         })?;
-    let (status_error_vtable, body_offset) =
-        find_status_error_layout(memory, studio, layout, &mut |at| {
+    let (status_error_vtable, body_offset) = match find_status_error_layout(
+        memory,
+        studio,
+        layout,
+        &mut |at| {
             cache
                 .entry(at)
                 .or_insert_with(|| dispatch_code(memory, studio, layout, at as usize).ok())
                 .clone()
-        })?;
+        },
+    ) {
+        Ok(layout) => layout,
+        Err(error) => {
+            crate::app::output::log_global(
+                3,
+                format_args!(
+                    "[renium] Studio http_status_error layout unavailable; falling back to status text only: {error:#}"
+                ),
+            );
+            (0, 0)
+        }
+    };
     Ok(PostPlan {
         layout: string_layout,
         http_ctor,

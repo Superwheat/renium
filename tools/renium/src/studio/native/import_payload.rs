@@ -4,9 +4,11 @@ use super::*;
 use crate::editor::review::{
     is_engine_managed_editor_property, is_externally_managed_editor_property,
 };
+#[cfg(any(windows, target_os = "macos", test))]
+use crate::editor::types::EditorAdditiveRootReceipt;
 use crate::editor::types::{
-    EditorAdditiveRootReceipt, EditorNativeAlias, EditorNativeBatch, EditorNativeBinding,
-    EditorNativeClass, EditorNativePlan, EditorNativeReplacement, PendingNativeImportEncode,
+    EditorNativeAlias, EditorNativeBatch, EditorNativeBinding, EditorNativeClass, EditorNativePlan,
+    EditorNativeReplacement, PendingNativeImportEncode,
 };
 use crate::rbx::encode::rbx_logical_property_name;
 use ahash::{AHashMap, AHashSet};
@@ -1074,6 +1076,7 @@ fn encode_services_payload(
     };
     let mut batches = Vec::with_capacity(encoded.len());
     let mut bindings = Vec::new();
+    #[cfg(any(windows, target_os = "macos", test))]
     let mut additive_roots = Vec::with_capacity(additive_root_refs.len());
     let mut aliases = Vec::new();
     let mut first_ordinals = HashMap::new();
@@ -1122,6 +1125,7 @@ fn encode_services_payload(
                 }
             }
         }
+        #[cfg(any(windows, target_os = "macos", test))]
         for (referent, class_name, batch_ordinal) in batch_additive {
             if let Some((service, settings_id)) = additive_root_refs.get(&referent)
                 && let Some(&index) = class_indices.get(class_name.as_str())
@@ -1138,6 +1142,8 @@ fn encode_services_payload(
                 });
             }
         }
+        #[cfg(not(any(windows, target_os = "macos", test)))]
+        let _ = (&batch_additive, &paths);
         for class in &batch_classes {
             offsets[class_indices[class.name.as_str()]] += class.count;
         }
@@ -1166,7 +1172,9 @@ fn encode_services_payload(
                 classes,
                 aliases,
             },
+            #[cfg(any(windows, target_os = "macos", test))]
             batches,
+            #[cfg(any(windows, target_os = "macos", test))]
             additive_roots,
         },
         instance_count,

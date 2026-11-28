@@ -2859,6 +2859,9 @@ pub(crate) fn service_projection_in_memory(
 /// Project the same settings, script names and directories as a fresh import,
 /// without touching disk or constructing the full editor sourcemap. Existing
 /// script files are looked for under `layout_src_root` (or `src_root`).
+pub(crate) type ProjectedServiceFiles =
+    (BTreeMap<PathBuf, Option<Vec<u8>>>, PathBuf, CapturedStore);
+
 pub(crate) fn service_projection_in_memory_options(
     state: &ServiceState,
     src_root: &Path,
@@ -2866,7 +2869,7 @@ pub(crate) fn service_projection_in_memory_options(
     service: &str,
     known_changed: bool,
     document_below_rows: Option<usize>,
-) -> Result<(BTreeMap<PathBuf, Option<Vec<u8>>>, PathBuf, CapturedStore)> {
+) -> Result<ProjectedServiceFiles> {
     let service_dir = src_root.join(sanitize_name(service));
     let layout_dir = layout_src_root.map_or_else(
         || service_dir.clone(),

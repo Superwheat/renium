@@ -85,7 +85,7 @@ inline bool ReadPostPlan(const Input& input, const char* bytes, std::size_t size
     const auto arguments = sizeof(input) + std::uint64_t{input.firstSize} + input.secondSize;
     if (size != arguments + sizeof(PostPlan)) return false;
     std::memcpy(&plan, bytes + arguments, sizeof(plan));
-    return plan.httpCtor && plan.httpPost && plan.httpDtor && plan.statusErrorVtable
+    return plan.httpCtor && plan.httpPost && plan.httpDtor
         && plan.bodyOffset <= 256 && plan.sizeSlot <= 64 && plan.dataSlot <= 64 && plan.whatSlot <= 64
         && !(plan.bodyOffset % 8) && !(plan.sizeSlot % 8) && !(plan.dataSlot % 8) && !(plan.whatSlot % 8);
 }
@@ -442,7 +442,7 @@ struct PostCallback {
                         || !CopyBoundedCString(whatPtr, text, 4096)) {
                         result->Fail("http-post-error detector: requestSent=true; unreadable HTTP error");
                     } else {
-                        if (vtable == plan.statusErrorVtable) {
+                        if (plan.statusErrorVtable && vtable == plan.statusErrorVtable) {
                             std::string body;
                             std::size_t bodySize = 0;
                             const auto* bodyField = reinterpret_cast<const char*>(errorPtr) + plan.bodyOffset;

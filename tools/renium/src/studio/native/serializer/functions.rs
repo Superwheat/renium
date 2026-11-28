@@ -51,6 +51,14 @@ impl FunctionInput {
     }
 
     #[cfg(windows)]
+    pub(super) fn downgrade_post_to_yield(&mut self, contract: YieldContract) -> Result<()> {
+        ensure!(self.mode == 10, "post-call-contract: unexpected mode");
+        self.mode = 5;
+        self.bytes[20..24].copy_from_slice(&5u32.to_le_bytes());
+        self.qualify_yield(|| Ok(contract))
+    }
+
+    #[cfg(windows)]
     pub(super) fn attach_post_plan(&mut self, plan: &PostPlan) -> Result<()> {
         ensure!(self.mode == 10, "post-call-contract: unexpected mode");
         self.bytes[52..56].copy_from_slice(&plan.layout.to_le_bytes());

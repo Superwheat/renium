@@ -1177,42 +1177,42 @@ impl<'a> EditorTransaction<'a> {
                 #[cfg(windows)]
                 let mut registered_terrain = false;
                 #[cfg(windows)]
-                if terrain_write && native_properties_available {
-                    if let Some(change) = changes.property_changes.iter().find(|change| {
+                if terrain_write
+                    && native_properties_available
+                    && let Some(change) = changes.property_changes.iter().find(|change| {
                         change.class_name == "Terrain"
                             && change
                                 .properties
                                 .keys()
                                 .chain(change.reset_properties.iter())
                                 .any(|name| matches!(name.as_str(), "SmoothGrid" | "PhysicsGrid"))
-                    }) {
-                        let (mut batch, mut terrain) = match prewarmed_terrain.take() {
-                            Some(Ok(prepared)) => prepared,
-                            Some(Err(error)) => return Err(error),
-                            None => {
-                                let paths =
-                                    [crate::studio::native::serializer::NativePropertyPath {
-                                        segments: &change.path_segments,
-                                        ordinals: &change.path_ordinals,
-                                    }];
-                                let mut batch =
-                                    crate::studio::native::serializer::NativePropertyBatch::new(
-                                        pid,
-                                        &title,
-                                        &paths,
-                                        Duration::from_secs(3),
-                                        None,
-                                    )?;
-                                let terrain =
-                                    batch.prepare_terrain(0, &title, Duration::from_secs(3))?;
-                                (batch, terrain)
-                            }
-                        };
-                        batch.register_history_token(pid, &title, token, true)?;
-                        terrain.write(token, None, None)?;
-                        bridge.call_for_runtime_with_timeout("getEditorTransactionState", json!({"transactionId":transaction.id,"nativeTerrainBaseline":terrain.fingerprint()}), BridgeTarget::Edit, &info.runtime_id, Some(Duration::from_secs(2)))?;
-                        registered_terrain = true;
-                    }
+                    })
+                {
+                    let (mut batch, mut terrain) = match prewarmed_terrain.take() {
+                        Some(Ok(prepared)) => prepared,
+                        Some(Err(error)) => return Err(error),
+                        None => {
+                            let paths = [crate::studio::native::serializer::NativePropertyPath {
+                                segments: &change.path_segments,
+                                ordinals: &change.path_ordinals,
+                            }];
+                            let mut batch =
+                                crate::studio::native::serializer::NativePropertyBatch::new(
+                                    pid,
+                                    &title,
+                                    &paths,
+                                    Duration::from_secs(3),
+                                    None,
+                                )?;
+                            let terrain =
+                                batch.prepare_terrain(0, &title, Duration::from_secs(3))?;
+                            (batch, terrain)
+                        }
+                    };
+                    batch.register_history_token(pid, &title, token, true)?;
+                    terrain.write(token, None, None)?;
+                    bridge.call_for_runtime_with_timeout("getEditorTransactionState", json!({"transactionId":transaction.id,"nativeTerrainBaseline":terrain.fingerprint()}), BridgeTarget::Edit, &info.runtime_id, Some(Duration::from_secs(2)))?;
+                    registered_terrain = true;
                 }
                 #[cfg(not(windows))]
                 let registered_terrain = false;
@@ -6753,7 +6753,7 @@ fn validate_read_only_service_changes(
     for target in &targets {
         if let Some(document) = documents.get(&target.service).and_then(Option::as_ref) {
             let key = PathBuf::from(&target.service);
-            if !canonical.contains_key(&key) {
+            if let std::collections::hash_map::Entry::Vacant(entry) = canonical.entry(key) {
                 let full = if crate::settings::equivalence::holds_unread_instances(document) {
                     let store_path = service_settings_path(&src_root.join(&target.service));
                     if store_path.is_file() {
@@ -6764,7 +6764,7 @@ fn validate_read_only_service_changes(
                 } else {
                     (**document).clone()
                 };
-                canonical.insert(key, full);
+                entry.insert(full);
             }
         }
     }
@@ -7424,6 +7424,234 @@ fn inspect_editor_changed_path(
     (absolute_path, kind, source)
 }
 
+type InspectedChangedPath = (
+    PathBuf,
+    Option<ChangedPathKind>,
+    Option<std::io::Result<String>>,
+);
+
+fn inspect_enforced_changed_paths(
+    args: &PushEditorChangesArgs,
+    project_root: &Path,
+    src_root: &Path,
+    link_enforcement: &LinkEnforcement,
+    explicit_targets: &EditorPropertyFilter,
+    prepared_documents: &PreparedEditorDocuments,
+) -> Result<(bool, Vec<InspectedChangedPath>)> {
+    let phase_started = Instant::now();
+    let mut changed_paths = expand_editor_changed_paths(args)?;
+    let full_reconcile = changed_paths.is_empty();
+    if full_reconcile {
+        changed_paths = collect_editor_full_paths(src_root)?;
+    }
+    let enforced_changed_paths =
+        apply_link_enforcement_to_changed_paths(project_root, link_enforcement, changed_paths)?;
+    log_editor_collection_timing("changed paths", phase_started);
+    let phase_started = Instant::now();
+    let mut enforced_changed_paths = filter_virtual_native_script_paths(
+        project_root,
+        src_root,
+        link_enforcement,
+        explicit_targets,
+        prepared_documents,
+        enforced_changed_paths,
+    )?;
+    order_init_files_before_their_siblings(&mut enforced_changed_paths);
+    log_editor_collection_timing("script paths held in stores", phase_started);
+    let phase_started = Instant::now();
+    let held_files = prepared_documents.virtual_files.as_deref();
+    let virtual_dirs = held_files
+        .map(|files| build_virtual_canonical_dirs(project_root, &enforced_changed_paths, files));
+    let inspected_paths = enforced_changed_paths
+        .par_iter()
+        .map(|changed_path| {
+            inspect_editor_changed_path(
+                project_root,
+                changed_path,
+                held_files,
+                virtual_dirs.as_ref(),
+            )
+        })
+        .collect::<Vec<_>>();
+    log_editor_collection_timing("path inspection", phase_started);
+    Ok((full_reconcile, inspected_paths))
+}
+
+type ServiceDocumentMap = HashMap<String, Option<Arc<SettingsBytecode>>>;
+
+fn record_ensured_source_changes(
+    service: &str,
+    spec: &crate::editor::types::EditorSourcePathSpec,
+    target: &EditorSourceTarget,
+    ensured_instances: (Vec<EditorInstanceDescriptor>, Vec<EditorInstanceDescriptor>),
+    (document, index_children, has_settings_before): (&SettingsBytecode, &[Vec<usize>], bool),
+    (store_referrers, changes, changed_services): (
+        &mut HashMap<String, bulk::StoreReferrers>,
+        &mut EditorChangeSet,
+        &mut EditorChangedServices,
+    ),
+) {
+    let (upsert_instances, replace_instances) = ensured_instances;
+    if let Some(run_context) = spec.run_context.as_ref() {
+        let mut properties = Map::new();
+        properties.insert(
+            "RunContext".to_string(),
+            editor_run_context_value(run_context),
+        );
+        changes.property_changes.push(EditorPropertyChange {
+            service: service.to_string(),
+            settings_id: target.settings_id.clone(),
+            path_segments: target.path_segments.clone(),
+            path_ordinals: target.path_ordinals.clone(),
+            class_name: target.class_name.clone(),
+            properties,
+            reset_properties: Vec::new(),
+            attributes: Map::new(),
+            deleted_attributes: Vec::new(),
+            attributes_complete: false,
+        });
+    }
+    changed_services.dirty.insert(service.to_string());
+    if !upsert_instances.is_empty() {
+        changes.instance_changes.push(EditorInstanceChange {
+            mode: "upsertInstances".to_string(),
+            service: service.to_string(),
+            allow_deletes: false,
+            instances: upsert_instances,
+            preserve_instances: Vec::new(),
+        });
+    }
+    if !replace_instances.is_empty() {
+        if has_settings_before && let Some(target_settings_id) = target.settings_id.as_deref() {
+            bulk::repair_references(
+                store_referrers,
+                changes,
+                document,
+                service,
+                index_children,
+                target_settings_id,
+            );
+        }
+        changes.instance_changes.push(EditorInstanceChange {
+            mode: "replaceInstances".to_string(),
+            service: service.to_string(),
+            allow_deletes: false,
+            instances: replace_instances,
+            preserve_instances: Vec::new(),
+        });
+    }
+}
+
+fn excluded_by_target_filter(
+    args: &PushEditorChangesArgs,
+    explicit_targets: &EditorPropertyFilter,
+    source_scopes: &PushScopes,
+    service: &str,
+    protected_path: Option<(&[String], &[usize])>,
+) -> bool {
+    explicit_targets.has_target_ids()
+        && !args.targets_extend_paths
+        && !protected_path.is_some_and(|(segments, ordinals)| {
+            source_path_within_filter(
+                source_scopes.get(service).map_or(&[], Vec::as_slice),
+                &push_scope(service, segments, ordinals),
+            )
+        })
+}
+
+fn ensure_service_scope_and_index(
+    service: &str,
+    explicit_targets: &EditorPropertyFilter,
+    documents: &ServiceDocumentMap,
+    source_scopes: &mut PushScopes,
+    source_children: &mut HashMap<String, EditorDocumentIndex>,
+) {
+    if explicit_targets.has_target_ids() {
+        source_scopes.entry(service.to_string()).or_insert_with(|| {
+            let mut scopes = Vec::new();
+            if let Some(Some(document)) = documents.get(service) {
+                append_target_scopes(&mut scopes, service, document, explicit_targets);
+            }
+            scopes
+        });
+    }
+    source_children
+        .entry(service.to_string())
+        .or_insert_with(|| {
+            documents
+                .get(service)
+                .and_then(Option::as_ref)
+                .map_or_else(EditorDocumentIndex::default, |document| {
+                    EditorDocumentIndex::new(document)
+                })
+        });
+}
+
+fn collect_directory_target_change(
+    (kind, absolute_path, src_root, service): (Option<ChangedPathKind>, &Path, &Path, &str),
+    (prepared_documents, documents, source_children): (
+        &PreparedEditorDocuments,
+        &ServiceDocumentMap,
+        &HashMap<String, EditorDocumentIndex>,
+    ),
+    (link_enforcement, full_reconcile): (&LinkEnforcement, bool),
+    (changes, property_filter, changed_services): (
+        &mut EditorChangeSet,
+        &mut EditorPropertyFilter,
+        &mut EditorChangedServices,
+    ),
+) -> bool {
+    if !(kind == Some(ChangedPathKind::Directory)
+        || prepared_documents
+            .instance_paths
+            .contains(&path_key(absolute_path)))
+    {
+        return false;
+    }
+    let Some(document) = documents.get(service).and_then(Option::as_ref) else {
+        return false;
+    };
+    let Some(target) = editor_directory_target(
+        document,
+        &source_children[service].children,
+        service,
+        &src_root.join(service),
+        absolute_path,
+    ) else {
+        return false;
+    };
+    if read_only_changed_path(
+        link_enforcement,
+        service,
+        Some((&target.path_segments, &target.path_ordinals)),
+        full_reconcile,
+        changed_services,
+    ) {
+        return true;
+    }
+    changed_services.record_scope(
+        full_reconcile,
+        service,
+        Some((&target.path_segments, &target.path_ordinals)),
+    );
+    if prepared_documents
+        .whole_instance_paths
+        .contains(&path_key(absolute_path))
+    {
+        changes.whole_instances.push((
+            service.to_string(),
+            EditorInstancePath {
+                path_segments: target.path_segments.clone(),
+                path_ordinals: target.path_ordinals.clone(),
+            },
+        ));
+    }
+    property_filter.add_service_ids(service, target.settings_ids);
+    changed_services.settings.insert(service.to_string());
+    changed_services.target_upsert.insert(service.to_string());
+    true
+}
+
 fn collect_editor_changes_with_link_enforcement_and_documents(
     args: &PushEditorChangesArgs,
     project_root: &Path,
@@ -7459,45 +7687,14 @@ fn collect_editor_changes_with_link_enforcement_and_documents(
     let mut store_references = HashMap::new();
     let mut store_referrers = HashMap::new();
 
-    let phase_started = Instant::now();
-    let mut changed_paths = expand_editor_changed_paths(args)?;
-    let full_reconcile = changed_paths.is_empty();
-    if full_reconcile {
-        changed_paths = collect_editor_full_paths(src_root)?;
-    }
-    let enforced_changed_paths =
-        apply_link_enforcement_to_changed_paths(project_root, link_enforcement, changed_paths)?;
-    log_editor_collection_timing("changed paths", phase_started);
-    let phase_started = Instant::now();
-    let mut enforced_changed_paths = filter_virtual_native_script_paths(
+    let (full_reconcile, mut inspected_paths) = inspect_enforced_changed_paths(
+        args,
         project_root,
         src_root,
         link_enforcement,
         &explicit_targets,
         prepared_documents,
-        enforced_changed_paths,
     )?;
-    order_init_files_before_their_siblings(&mut enforced_changed_paths);
-    log_editor_collection_timing("script paths held in stores", phase_started);
-    let phase_started = Instant::now();
-    // Each path needs a canonical form, its metadata and, for scripts, its
-    // contents. Those file system calls dominate a large push, so they run in
-    // parallel before the ordered pass below.
-    let held_files = prepared_documents.virtual_files.as_deref();
-    let virtual_dirs = held_files
-        .map(|files| build_virtual_canonical_dirs(project_root, &enforced_changed_paths, files));
-    let mut inspected_paths = enforced_changed_paths
-        .par_iter()
-        .map(|changed_path| {
-            inspect_editor_changed_path(
-                project_root,
-                changed_path,
-                held_files,
-                virtual_dirs.as_ref(),
-            )
-        })
-        .collect::<Vec<_>>();
-    log_editor_collection_timing("path inspection", phase_started);
     let phase_started = Instant::now();
     let mut next = 0;
     while next < inspected_paths.len() {
@@ -7516,16 +7713,6 @@ fn collect_editor_changes_with_link_enforcement_and_documents(
             &mut documents,
             &mut prepared_documents.documents,
         )?;
-        if explicit_targets.has_target_ids() {
-            source_scopes.entry(service.clone()).or_insert_with(|| {
-                let mut scopes = Vec::new();
-                if let Some(Some(document)) = documents.get(&service) {
-                    append_target_scopes(&mut scopes, &service, document, &explicit_targets);
-                }
-                scopes
-            });
-        }
-
         if collect_settings_file_change(
             args,
             &absolute_path,
@@ -7535,56 +7722,20 @@ fn collect_editor_changes_with_link_enforcement_and_documents(
         ) {
             continue;
         }
+        ensure_service_scope_and_index(
+            &service,
+            &explicit_targets,
+            &documents,
+            &mut source_scopes,
+            &mut source_children,
+        );
 
-        source_children.entry(service.clone()).or_insert_with(|| {
-            (documents.get(&service).and_then(Option::as_ref))
-                .map_or_else(EditorDocumentIndex::default, |document| {
-                    EditorDocumentIndex::new(document)
-                })
-        });
-
-        if (kind == Some(ChangedPathKind::Directory)
-            || prepared_documents
-                .instance_paths
-                .contains(&path_key(&absolute_path)))
-            && let Some(document) = documents.get(&service).and_then(Option::as_ref)
-            && let Some(target) = editor_directory_target(
-                document,
-                &source_children[&service].children,
-                &service,
-                &src_root.join(&service),
-                &absolute_path,
-            )
-        {
-            if read_only_changed_path(
-                link_enforcement,
-                &service,
-                Some((&target.path_segments, &target.path_ordinals)),
-                full_reconcile,
-                &mut changed_services,
-            ) {
-                continue;
-            }
-            changed_services.record_scope(
-                full_reconcile,
-                &service,
-                Some((&target.path_segments, &target.path_ordinals)),
-            );
-            if prepared_documents
-                .whole_instance_paths
-                .contains(&path_key(&absolute_path))
-            {
-                changes.whole_instances.push((
-                    service.clone(),
-                    EditorInstancePath {
-                        path_segments: target.path_segments.clone(),
-                        path_ordinals: target.path_ordinals.clone(),
-                    },
-                ));
-            }
-            property_filter.add_service_ids(&service, target.settings_ids);
-            changed_services.settings.insert(service.clone());
-            changed_services.target_upsert.insert(service);
+        if collect_directory_target_change(
+            (kind, &absolute_path, src_root, &service),
+            (prepared_documents, &documents, &source_children),
+            (link_enforcement, full_reconcile),
+            (&mut changes, &mut property_filter, &mut changed_services),
+        ) {
             continue;
         }
 
@@ -7618,15 +7769,13 @@ fn collect_editor_changes_with_link_enforcement_and_documents(
                     .as_ref()
                     .map(|spec| (spec.path_segments.as_slice(), &[][..]))
             });
-        if explicit_targets.has_target_ids()
-            && !args.targets_extend_paths
-            && !protected_path.is_some_and(|(segments, ordinals)| {
-                source_path_within_filter(
-                    source_scopes.get(&service).map_or(&[], Vec::as_slice),
-                    &push_scope(&service, segments, ordinals),
-                )
-            })
-        {
+        if excluded_by_target_filter(
+            args,
+            &explicit_targets,
+            &source_scopes,
+            &service,
+            protected_path,
+        ) {
             continue;
         }
         if read_only_changed_path(
@@ -7667,56 +7816,14 @@ fn collect_editor_changes_with_link_enforcement_and_documents(
             let ensured = ensure_editor_source_target_with_index(document, spec, reserved, index)?;
             let target = ensured.target;
             if ensured.changed {
-                if let Some(run_context) = spec.run_context.as_ref() {
-                    let mut properties = Map::new();
-                    properties.insert(
-                        "RunContext".to_string(),
-                        editor_run_context_value(run_context),
-                    );
-                    changes.property_changes.push(EditorPropertyChange {
-                        service: service.clone(),
-                        settings_id: target.settings_id.clone(),
-                        path_segments: target.path_segments.clone(),
-                        path_ordinals: target.path_ordinals.clone(),
-                        class_name: target.class_name.clone(),
-                        properties,
-                        reset_properties: Vec::new(),
-                        attributes: Map::new(),
-                        deleted_attributes: Vec::new(),
-                        attributes_complete: false,
-                    });
-                }
-                changed_services.dirty.insert(service.clone());
-                if !ensured.upsert_instances.is_empty() {
-                    changes.instance_changes.push(EditorInstanceChange {
-                        mode: "upsertInstances".to_string(),
-                        service: service.clone(),
-                        allow_deletes: false,
-                        instances: ensured.upsert_instances,
-                        preserve_instances: Vec::new(),
-                    });
-                }
-                if !ensured.replace_instances.is_empty() {
-                    if let (Some(_), Some(target_settings_id)) =
-                        (settings_before.as_ref(), target.settings_id.as_deref())
-                    {
-                        bulk::repair_references(
-                            &mut store_referrers,
-                            &mut changes,
-                            document,
-                            &service,
-                            &index.children,
-                            target_settings_id,
-                        );
-                    }
-                    changes.instance_changes.push(EditorInstanceChange {
-                        mode: "replaceInstances".to_string(),
-                        service: service.clone(),
-                        allow_deletes: false,
-                        instances: ensured.replace_instances,
-                        preserve_instances: Vec::new(),
-                    });
-                }
+                record_ensured_source_changes(
+                    &service,
+                    spec,
+                    &target,
+                    (ensured.upsert_instances, ensured.replace_instances),
+                    (document, &index.children, settings_before.is_some()),
+                    (&mut store_referrers, &mut changes, &mut changed_services),
+                );
                 changes.history_entries.push(EditorHistoryEntry {
                     service: service.clone(),
                     source_path: Some(absolute_path.clone()),

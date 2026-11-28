@@ -1012,12 +1012,15 @@ pub(crate) struct EditorBinaryImport {
 pub(crate) struct EditorNativeReplacement {
     #[serde(flatten)]
     pub(crate) plan: EditorNativePlan,
+    #[cfg(any(windows, target_os = "macos", test))]
     #[serde(skip)]
     pub(crate) batches: Vec<EditorNativeBatch>,
+    #[cfg(any(windows, target_os = "macos", test))]
     #[serde(skip)]
     pub(crate) additive_roots: Vec<EditorAdditiveRootReceipt>,
 }
 
+#[cfg(any(windows, target_os = "macos", test))]
 #[derive(Clone)]
 pub(crate) struct EditorAdditiveRootReceipt {
     pub(crate) service: String,

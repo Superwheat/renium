@@ -161,6 +161,7 @@ pub(crate) fn normalize_resets(changes: &mut super::types::EditorChangeSet) -> R
     Ok(())
 }
 
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn terrain_default_grid(name: &str) -> Result<Value> {
     default_value("Terrain", name)
 }
@@ -547,6 +548,7 @@ fn try_verify_terrain_grids_after_import(
     bridge: &BridgeServer,
     pre_import_changes: &[crate::editor::types::EditorPropertyChange],
 ) -> Result<NativeRootVerification> {
+    #[cfg(any(windows, target_os = "macos"))]
     use crate::studio::bridge::BridgeTarget;
     let mut verified = NativeRootVerification::default();
     let terrain_rows = pre_import_changes
@@ -567,10 +569,18 @@ fn try_verify_terrain_grids_after_import(
     let (pid, title) = if mocked {
         (0, String::new())
     } else {
-        let info = bridge.cached_bridge_info_for_target(BridgeTarget::Edit)?;
-        let pid = bridge.studio_pid_for_runtime(BridgeTarget::Edit, &info.runtime_id)?;
-        let title = crate::studio::native::serializer::target_name(pid, &info.place_name)?;
-        (pid, title)
+        #[cfg(any(windows, target_os = "macos"))]
+        {
+            let info = bridge.cached_bridge_info_for_target(BridgeTarget::Edit)?;
+            let pid = bridge.studio_pid_for_runtime(BridgeTarget::Edit, &info.runtime_id)?;
+            let title = crate::studio::native::serializer::target_name(pid, &info.place_name)?;
+            (pid, title)
+        }
+        #[cfg(not(any(windows, target_os = "macos")))]
+        {
+            let _ = bridge;
+            anyhow::bail!("Native Terrain verification is not supported on this platform");
+        }
     };
     for row in terrain_rows {
         let mut ordinals = row.path_ordinals.clone();
@@ -1021,8 +1031,8 @@ fn smooth_grid_chunk_coords(bytes: &[u8]) -> Result<std::collections::BTreeSet<[
         ensure!(offset + 12 <= bytes.len(), "Truncated Terrain SmoothGrid");
         let mut delta = [0u32; 3];
         for _ in 0..4 {
-            for axis in 0..3 {
-                delta[axis] = (delta[axis] << 8) | u32::from(bytes[offset]);
+            for slot in &mut delta {
+                *slot = (*slot << 8) | u32::from(bytes[offset]);
                 offset += 1;
             }
         }

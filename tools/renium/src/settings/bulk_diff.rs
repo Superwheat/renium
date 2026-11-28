@@ -1246,13 +1246,10 @@ fn diff_aligned_block(
         {
             if !diff_aligned_raw_column(
                 ctx,
-                prop_name,
-                &d_raw,
-                &o_raw,
-                block_first,
+                (prop_name, block_first),
+                (&d_raw, &o_raw),
                 &mut eligible_cache,
-                &mut edits,
-                &mut extra,
+                (&mut edits, &mut extra),
             ) {
                 return Ok(BlockResult::Fallback);
             }
@@ -1292,13 +1289,10 @@ fn diff_aligned_block(
         }
         if !diff_aligned_decoded_column(
             ctx,
-            prop_name,
-            &d_vals,
-            &o_vals,
-            block_first,
+            (prop_name, block_first),
+            (&d_vals, &o_vals),
             &mut eligible_cache,
-            &mut edits,
-            &mut extra,
+            (&mut edits, &mut extra),
         ) {
             return Ok(BlockResult::Fallback);
         }
@@ -1426,15 +1420,14 @@ fn cached_default_extracted(
     Some(Some(ExtractedValue::from_json(default_val)))
 }
 
+type ExtractedColumn<'b> = &'b [(usize, ExtractedValue)];
+
 fn diff_aligned_raw_column<'a>(
     ctx: &'a BulkDiffContext<'a>,
-    prop_name: &'a str,
-    d_raw: &[(usize, ExtractedValue)],
-    o_raw: &[(usize, ExtractedValue)],
-    block_first: usize,
+    (prop_name, block_first): (&'a str, usize),
+    (d_raw, o_raw): (ExtractedColumn<'_>, ExtractedColumn<'_>),
     eligible_cache: &mut AHashMap<(&'a str, &'a str), bool>,
-    edits: &mut Vec<BulkEdit>,
-    extra: &mut Vec<(usize, usize)>,
+    (edits, extra): (&mut Vec<BulkEdit>, &mut Vec<(usize, usize)>),
 ) -> bool {
     let mut default_cache: AHashMap<&str, Option<Option<ExtractedValue>>> = AHashMap::new();
     let mut vtype_cache: AHashMap<&str, (Option<RbxVariantType>, bool)> = AHashMap::new();
@@ -1776,13 +1769,10 @@ fn diff_aligned_tags_column(
 
 fn diff_aligned_decoded_column<'a>(
     ctx: &'a BulkDiffContext<'a>,
-    prop_name: &'a str,
-    d_vals: &AHashMap<usize, Value>,
-    o_vals: &AHashMap<usize, Value>,
-    block_first: usize,
+    (prop_name, block_first): (&'a str, usize),
+    (d_vals, o_vals): (&AHashMap<usize, Value>, &AHashMap<usize, Value>),
     eligible_cache: &mut AHashMap<(&'a str, &'a str), bool>,
-    edits: &mut Vec<BulkEdit>,
-    extra: &mut Vec<(usize, usize)>,
+    (edits, extra): (&mut Vec<BulkEdit>, &mut Vec<(usize, usize)>),
 ) -> bool {
     let mut touched_local: Vec<usize> = Vec::with_capacity(d_vals.len().max(o_vals.len()));
     touched_local.extend(d_vals.keys().copied());
@@ -2818,13 +2808,15 @@ fn diff_permuted_pairs(
     Ok(Some((edits, extra)))
 }
 
+type RowMatchMaps = (Vec<Option<usize>>, Vec<Option<usize>>);
+
 fn match_hybrid_by_unique_id(
     desired_rows: &[SettingsBytecodeInstance],
     observed_rows: &[SettingsBytecodeInstance],
     des_uids: &[Option<Box<str>>],
     obs_uids: &[Option<Box<str>>],
     service: &str,
-) -> Option<(Vec<Option<usize>>, Vec<Option<usize>>)> {
+) -> Option<RowMatchMaps> {
     let des_count = desired_rows.len();
     let obs_count = observed_rows.len();
     let mut des_by_uid: AHashMap<&str, usize> = AHashMap::with_capacity(des_count);
@@ -3079,8 +3071,13 @@ fn diff_v12_bulk_hybrid_structural(
         if let (Some(d_idx), true) = (d_block_index, aligned) {
             aligned_blocks.push((d_idx, o_block_index));
         } else {
-            for o in block.first..block.first + block.count {
-                if let Some(d) = obs_to_des[o] {
+            for (o, &mapped) in obs_to_des
+                .iter()
+                .enumerate()
+                .skip(block.first)
+                .take(block.count)
+            {
+                if let Some(d) = mapped {
                     permuted_pairs.push((d, o));
                 }
             }
@@ -4182,7 +4179,7 @@ fn extract_block_properties(
     Ok(ExtractBlockResult::Edits(edits))
 }
 
-#[cfg(any(windows, target_os = "macos", test))]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) struct ExtractedTerrainVoxels {
     pub(crate) row_index: usize,
     pub(crate) settings_id: Option<String>,
@@ -4192,7 +4189,7 @@ pub(crate) struct ExtractedTerrainVoxels {
     pub(crate) physics_grid: Value,
 }
 
-#[cfg(any(windows, target_os = "macos", test))]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn extract_v12_workspace_terrain_voxels(
     desired_bytes: &[u8],
 ) -> Result<Option<ExtractedTerrainVoxels>> {
@@ -4250,7 +4247,7 @@ pub(crate) fn extract_v12_workspace_terrain_voxels(
     }))
 }
 
-#[cfg(any(windows, target_os = "macos", test))]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn patch_v12_terrain_voxels(
     base_bytes: &[u8],
     terrain_row: usize,

@@ -1553,7 +1553,7 @@ pub(crate) fn input_result(parameters: &Value, bridge: &BridgeServer) -> Result<
         if outcome.is_err() && sent {
             release_all_held_on_failure(bridge, request.player.as_deref(), use_os);
         }
-        return outcome.map_err(|error| stopped_chain_error(error, &request.actions));
+        outcome.map_err(|error| stopped_chain_error(error, &request.actions))
     }
     #[cfg(not(windows))]
     virtual_input_result(&request, bridge)

@@ -889,6 +889,166 @@ fn capture_moved_services_of(
     }))
 }
 
+fn finish_same_reconcile(
+    context: &BoundContext,
+    bridge: &BridgeServer,
+    (setup, record): (&mut PairSetup, &mut PairRecord),
+    (publish_paths, editor): (&[PathBuf], &ProjectSnapshot),
+    (studio_state, studio_guard): (&Value, &StudioChangeGuard),
+) -> Result<()> {
+    let phase = Instant::now();
+    setup.unsynced_paths = unsynced_project_paths(context, publish_paths, editor)?.0;
+    let baseline_matches = record
+        .baseline
+        .as_ref()
+        .is_some_and(|baseline| baseline.matches(editor));
+    log_reconcile_timing("baseline comparison", phase);
+    if !baseline_matches || record.has_open_review() || record.resolution_required {
+        let phase = Instant::now();
+        record.baseline = Some(StoredSnapshot::write(
+            Path::new(&context.root),
+            &setup.key,
+            editor,
+        )?);
+        record.clear_review();
+        record.resolution_required = false;
+        log_reconcile_timing("baseline write", phase);
+    }
+    continue_clean_verify(setup, record);
+    record.note_setup(setup);
+    record.studio_checkpoint =
+        reconciled_studio_checkpoint(context, bridge, studio_state, studio_guard);
+    write_record(context, &setup.key, record)?;
+    setup.resolution_required = false;
+    Ok(())
+}
+
+fn log_reconcile_merge_paths(conflict_count: usize, changes: &MergeChanges) {
+    log_global(
+        5,
+        format_args!(
+            "[renium] reconcile merge result: conflicts={} editor_paths={} studio_paths={}",
+            conflict_count,
+            changes.editor.len(),
+            changes.studio.len()
+        ),
+    );
+    if !changes.editor.is_empty() {
+        let mut paths = changes
+            .editor
+            .iter()
+            .map(|path| path.display().to_string())
+            .collect::<Vec<_>>();
+        paths.sort();
+        log_global(
+            5,
+            format_args!("[renium] reconcile project paths: {}", paths.join(", ")),
+        );
+    }
+    if !changes.studio.is_empty() {
+        let mut paths = changes
+            .studio
+            .iter()
+            .map(|path| path.display().to_string())
+            .collect::<Vec<_>>();
+        paths.sort();
+        log_global(
+            5,
+            format_args!("[renium] reconcile Studio paths: {}", paths.join(", ")),
+        );
+    }
+}
+
+type BuiltReconcilePushPlan = (
+    ReconcilePushPlan,
+    HashMap<String, Arc<SettingsBytecode>>,
+    Option<PushEditorChangesArgs>,
+);
+
+fn build_reconcile_push_plan(
+    context: &BoundContext,
+    (editor, studio, merged): (&ProjectSnapshot, &ProjectSnapshot, &ProjectSnapshot),
+    changes: &mut MergeChanges,
+    link_enforcement: Option<&crate::project::package_links::LinkEnforcement>,
+    side_prepared: &mut HashMap<PathBuf, PreparedEditorSettingsChange>,
+) -> Result<BuiltReconcilePushPlan> {
+    if changes.studio.is_empty() {
+        return Ok((ReconcilePushPlan::default(), HashMap::new(), None));
+    }
+    let args = automation_push_args(context, &json!({ "yes": true }), false)?;
+    let mut prepared = prepared_studio_settings_changes(merged, changes)?;
+    let mut unprepared = changes
+        .studio
+        .iter()
+        .filter(|path| {
+            !prepared.contains_key(*path)
+                && path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(is_service_settings_file_name)
+        })
+        .cloned()
+        .collect::<HashSet<_>>();
+    let mut stores_read = StoresRead::Changed;
+    if !unprepared.is_empty() {
+        let unprepared_services = services_for_snapshot_paths(context, &unprepared);
+        let ro_untouched =
+            !link_enforcement.is_some_and(|e| e.touches_services(&unprepared_services));
+        stores_read =
+            match super::push_flow::stores_read_of(ro_untouched, &changes.studio, merged, studio) {
+                StoresRead::ChangedOfBoth
+                    if crate::editor::sync::project_pushes_stores_as_held(&args)? =>
+                {
+                    StoresRead::ChangedOfBoth
+                }
+                _ => StoresRead::Changed,
+            };
+        if stores_read == StoresRead::ChangedOfBoth && !side_prepared.is_empty() {
+            unprepared.retain(|path| {
+                if merged.entries.get(path) == editor.entries.get(path)
+                    && let Some(change) = side_prepared.remove(path)
+                {
+                    prepared.insert(path.clone(), change);
+                    return false;
+                }
+                true
+            });
+        }
+        if !unprepared.is_empty() {
+            let unchanged = prepare_project_replacement_from(
+                merged,
+                studio,
+                &unprepared,
+                &mut prepared,
+                stores_read,
+            )?;
+            changes.studio.retain(|path| !unchanged.contains(path));
+        }
+    }
+    let plan = reconciliation_push_plan_for_paths_with_prepared_settings(
+        studio,
+        merged,
+        &changes.studio,
+        &prepared,
+        false,
+        false,
+    )?;
+    let mut plan = super::push_flow::plan_from_whole_stores_with(
+        (stores_read, false, false, plan),
+        (merged, studio),
+        &changes.studio,
+        &mut prepared,
+    )?;
+    attach_capture_identities(&mut plan, studio, &prepared)?;
+    let mut prepared_documents = HashMap::with_capacity(prepared.len());
+    for (path, change) in prepared {
+        let service = settings_service_name(&path, &change.current, &change.previous)?;
+        drop_settings_document(change.previous);
+        prepared_documents.insert(service, Arc::new(change.current));
+    }
+    Ok((plan, prepared_documents, Some(args)))
+}
+
 impl Coordinator {
     pub(crate) fn saved_local_file(&self, context: &BoundContext) -> Result<Option<PathBuf>> {
         saved_local_file_for_context(context)
@@ -1395,66 +1555,16 @@ impl Coordinator {
                 return hold_refused(context, setup, &mut record, &studio_state, message, open);
             }
             Comparison::Same => {
-                let phase = Instant::now();
-                setup.unsynced_paths = unsynced_project_paths(context, &publish_paths, &editor)?.0;
-                let baseline_matches = record
-                    .baseline
-                    .as_ref()
-                    .is_some_and(|baseline| baseline.matches(&editor));
-                log_reconcile_timing("baseline comparison", phase);
-                if !baseline_matches || record.has_open_review() || record.resolution_required {
-                    let phase = Instant::now();
-                    record.baseline = Some(StoredSnapshot::write(
-                        Path::new(&context.root),
-                        &setup.key,
-                        &editor,
-                    )?);
-                    record.clear_review();
-                    record.resolution_required = false;
-                    log_reconcile_timing("baseline write", phase);
-                }
-                continue_clean_verify(setup, &mut record);
-                record.note_setup(setup);
-                record.studio_checkpoint =
-                    reconciled_studio_checkpoint(context, bridge, &studio_state, &studio_guard);
-                write_record(context, &setup.key, &record)?;
-                setup.resolution_required = false;
-                return Ok(());
+                return finish_same_reconcile(
+                    context,
+                    bridge,
+                    (setup, &mut record),
+                    (&publish_paths, &editor),
+                    (&studio_state, &studio_guard),
+                );
             }
         };
-        log_global(
-            5,
-            format_args!(
-                "[renium] reconcile merge result: conflicts={} editor_paths={} studio_paths={}",
-                conflicts.len(),
-                changes.editor.len(),
-                changes.studio.len()
-            ),
-        );
-        if !changes.editor.is_empty() {
-            let mut paths = changes
-                .editor
-                .iter()
-                .map(|path| path.display().to_string())
-                .collect::<Vec<_>>();
-            paths.sort();
-            log_global(
-                5,
-                format_args!("[renium] reconcile project paths: {}", paths.join(", ")),
-            );
-        }
-        if !changes.studio.is_empty() {
-            let mut paths = changes
-                .studio
-                .iter()
-                .map(|path| path.display().to_string())
-                .collect::<Vec<_>>();
-            paths.sort();
-            log_global(
-                5,
-                format_args!("[renium] reconcile Studio paths: {}", paths.join(", ")),
-            );
-        }
+        log_reconcile_merge_paths(conflicts.len(), &changes);
         log_reconcile_timing("merge", phase);
 
         if !conflicts.is_empty() {
@@ -1468,87 +1578,13 @@ impl Coordinator {
 
         let mut sync_history = None;
         let phase = Instant::now();
-        let (push_plan, prepared_documents, push_args) = if changes.studio.is_empty() {
-            (ReconcilePushPlan::default(), HashMap::new(), None)
-        } else {
-            let args = automation_push_args(context, &json!({ "yes": true }), false)?;
-            let mut prepared = prepared_studio_settings_changes(&merged, &mut changes)?;
-            let mut unprepared = changes
-                .studio
-                .iter()
-                .filter(|path| {
-                    !prepared.contains_key(*path)
-                        && path
-                            .file_name()
-                            .and_then(|name| name.to_str())
-                            .is_some_and(is_service_settings_file_name)
-                })
-                .cloned()
-                .collect::<HashSet<_>>();
-            let mut stores_read = StoresRead::Changed;
-            if !unprepared.is_empty() {
-                let unprepared_services = services_for_snapshot_paths(context, &unprepared);
-                let ro_untouched = !link_enforcement
-                    .as_ref()
-                    .is_some_and(|e| e.touches_services(&unprepared_services));
-                stores_read = match super::push_flow::stores_read_of(
-                    ro_untouched,
-                    &changes.studio,
-                    &merged,
-                    &studio,
-                ) {
-                    StoresRead::ChangedOfBoth
-                        if crate::editor::sync::project_pushes_stores_as_held(&args)? =>
-                    {
-                        StoresRead::ChangedOfBoth
-                    }
-                    _ => StoresRead::Changed,
-                };
-                if stores_read == StoresRead::ChangedOfBoth && !side_prepared.is_empty() {
-                    unprepared.retain(|path| {
-                        if merged.entries.get(path) == editor.entries.get(path)
-                            && let Some(change) = side_prepared.remove(path)
-                        {
-                            prepared.insert(path.clone(), change);
-                            return false;
-                        }
-                        true
-                    });
-                }
-                if !unprepared.is_empty() {
-                    let unchanged = prepare_project_replacement_from(
-                        &merged,
-                        &studio,
-                        &unprepared,
-                        &mut prepared,
-                        stores_read,
-                    )?;
-                    changes.studio.retain(|path| !unchanged.contains(path));
-                }
-            }
-            let plan = reconciliation_push_plan_for_paths_with_prepared_settings(
-                &studio,
-                &merged,
-                &changes.studio,
-                &prepared,
-                false,
-                false,
-            )?;
-            let mut plan = super::push_flow::plan_from_whole_stores_with(
-                (stores_read, false, false, plan),
-                (&merged, &studio),
-                &changes.studio,
-                &mut prepared,
-            )?;
-            attach_capture_identities(&mut plan, &studio, &prepared)?;
-            let mut prepared_documents = HashMap::with_capacity(prepared.len());
-            for (path, change) in prepared {
-                let service = settings_service_name(&path, &change.current, &change.previous)?;
-                drop_settings_document(change.previous);
-                prepared_documents.insert(service, Arc::new(change.current));
-            }
-            (plan, prepared_documents, Some(args))
-        };
+        let (push_plan, prepared_documents, push_args) = build_reconcile_push_plan(
+            context,
+            (&editor, &studio, &merged),
+            &mut changes,
+            link_enforcement.as_ref(),
+            &mut side_prepared,
+        )?;
         drop(side_prepared);
         log_reconcile_timing("push plan", phase);
         let readback = if push_plan.is_empty() {

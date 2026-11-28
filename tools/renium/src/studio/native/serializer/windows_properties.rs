@@ -657,7 +657,7 @@ impl NativeProperty {
         };
         if input.mode == 10 {
             let member = functions::Member::of(5, Some(receiver_offset));
-            let contract = functions::qualify_yield(
+            let yield_contract = functions::qualify_yield(
                 &self.memory,
                 studio,
                 &layout,
@@ -665,15 +665,36 @@ impl NativeProperty {
                 (field, function),
                 member,
             )
-            .and_then(|contract| {
-                functions::post_plan(&self.memory, studio, &layout, function, contract.layout)
+            .with_context(|| {
+                format!(
+                    "yield-call-contract: {name} candidate={}+0x{:X}",
+                    studio.name,
+                    function - studio.base
+                )
             })
             .map_err(|error| super::super::functions::FunctionFailure {
                 code: 0xE413,
                 sent: Some(false),
                 message: format!("{error:#}"),
             })?;
-            input.attach_post_plan(&contract)?;
+            match functions::post_plan(
+                &self.memory,
+                studio,
+                &layout,
+                function,
+                yield_contract.layout,
+            ) {
+                Ok(plan) => input.attach_post_plan(&plan)?,
+                Err(error) => {
+                    crate::app::output::log_global(
+                        3,
+                        format_args!(
+                            "[renium] direct uncompressed Http::post unavailable; falling back to DataModel.HttpPostAsync: {error:#}"
+                        ),
+                    );
+                    input.downgrade_post_to_yield(yield_contract)?;
+                }
+            }
         } else if matches!(input.mode, 1 | 2 | 5) {
             let member = functions::Member::of(input.mode, of_model.then_some(receiver_offset));
             input

@@ -163,7 +163,7 @@ pub(crate) fn pack_read_only_link_scripts_with(
             continue;
         }
         let editor_paths = crate::editor::paths::build_editor_instance_paths(&editor_doc, &service);
-        let candidates: Vec<(usize, (Vec<String>, Vec<usize>))> = editor_doc
+        let candidates: Vec<_> = editor_doc
             .instances
             .iter()
             .enumerate()

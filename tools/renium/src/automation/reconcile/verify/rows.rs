@@ -949,10 +949,8 @@ struct PlacedRowIds {
 
 fn assign_placed_ids_and_remap(
     path: &Path,
-    desired: &mut SettingsBytecode,
-    observed: &mut SettingsBytecode,
-    desired_ids: &[String],
-    studio_ids: &[String],
+    (desired, observed): (&mut SettingsBytecode, &mut SettingsBytecode),
+    (desired_ids, studio_ids): (&[String], &[String]),
     studio_roots: &[usize],
     places: &[usize],
     need_desired_uids: bool,
@@ -1137,10 +1135,8 @@ pub(super) fn verified_by_rows(
         service,
     } = assign_placed_ids_and_remap(
         path,
-        &mut desired,
-        &mut observed,
-        &desired_ids,
-        &studio_ids,
+        (&mut desired, &mut observed),
+        (&desired_ids, &studio_ids),
         &studio_roots,
         &places,
         !before_holds_unread,

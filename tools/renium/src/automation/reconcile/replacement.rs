@@ -1597,6 +1597,108 @@ fn moved_for_placed(
 /// `changed_instances_alone` for copies whose instances stand at the same
 /// places, one run apart, or as `told` pairs them. `as_stored` is for two
 /// copies of the files' own (`edited_store_alone`). `structures` are the
+enum PlacedFiles {
+    Whole(SettingsBytecode, Vec<[u8; 16]>, Vec<bool>),
+    Rows(Box<crate::settings::bytecode::property_edit::StoreRows>),
+}
+
+fn moved_file_reads(
+    files: &PlacedFiles,
+    moved: Option<&Moved>,
+    studio_count: usize,
+    read: &mut Vec<usize>,
+    studio_of: impl Fn(usize) -> Option<usize>,
+) -> Option<Vec<usize>> {
+    let (PlacedFiles::Rows(files), Some(_)) = (files, moved) else {
+        return None;
+    };
+    let count = files.instances.len();
+    let mut of_studio = vec![false; studio_count];
+    for index in read.iter() {
+        of_studio[*index] = true;
+    }
+    let wanted = (0..count)
+        .map(|index| studio_of(index).is_none_or(|studio| of_studio[studio]))
+        .collect::<Vec<_>>();
+    let of_files = instances_read(
+        &files.instances,
+        (&wanted, &vec![false; count]),
+        (true, true),
+    );
+    let known = read.len();
+    for studio in of_files.iter().filter_map(|index| studio_of(*index)) {
+        if !std::mem::replace(&mut of_studio[studio], true) {
+            read.push(studio);
+        }
+    }
+    if read.len() != known {
+        read.sort_unstable();
+    }
+    Some(of_files)
+}
+
+fn same_placed_order(
+    files_instances: &[SettingsBytecodeInstance],
+    skeleton: &[SettingsBytecodeInstance],
+    files_digests_len: usize,
+    observed_digests_len: usize,
+    moved: Option<&Moved>,
+) -> bool {
+    let count = files_instances.len();
+    let studio_count = skeleton.len();
+    files_digests_len == count
+        && observed_digests_len == studio_count
+        && match moved.map(Moved::run) {
+            Some(Some((run, _))) => run.len() == count.abs_diff(studio_count),
+            Some(None) => true,
+            None => {
+                studio_count == count
+                    && files_instances.iter().zip(skeleton).all(|(files, studio)| {
+                        files.name == studio.name
+                            && files.class_name == studio.class_name
+                            && files.parent_index == studio.parent_index
+                    })
+            }
+        }
+}
+
+fn placed_file_parts(files: &PlacedFiles) -> (&[SettingsBytecodeInstance], &[[u8; 16]], Vec<bool>) {
+    match files {
+        PlacedFiles::Whole(current, digests, named) => (&current.instances, digests, named.clone()),
+        PlacedFiles::Rows(rows) => {
+            let mut named = vec![false; rows.instances.len()];
+            for index in &rows.named {
+                if let Some(named) = named.get_mut(*index) {
+                    *named = true;
+                }
+            }
+            (&rows.instances, &rows.digests, named)
+        }
+    }
+}
+
+fn load_placed_files_whole(desired_bytes: &[u8]) -> Result<Option<PlacedFiles>> {
+    let mut current = crate::settings::bytecode::decode_settings_bytecode_holding(desired_bytes)?;
+    let digests = crate::settings::bytecode::whole_instance_digests(&current)
+        .into_iter()
+        .map(|(digest, _)| digest)
+        .collect();
+    let named = current
+        .instances
+        .par_iter()
+        .map(|instance| {
+            instance
+                .properties
+                .values()
+                .chain(instance.attributes.values())
+                .any(crate::settings::bytecode::property_edit::names_an_instance_by_id)
+        })
+        .collect::<Vec<_>>();
+    crate::settings::equivalence::stabilize_settings_reference_ids(&mut current);
+    canonicalize_settings_property_names(&mut current)?;
+    Ok(Some(PlacedFiles::Whole(current, digests, named)))
+}
+
 /// instances of the files' copy and of Studio's without their values, where
 /// they were read before (`structures_of`).
 fn changed_instances_placed(
@@ -1608,8 +1710,7 @@ fn changed_instances_placed(
 ) -> Result<ChangedInstances> {
     use crate::settings::bytecode::blocks::instance_count;
     use crate::settings::bytecode::property_edit::{
-        StoreRows, decode_rows, names_an_instance_by_id, whole_row_digests,
-        whole_row_digests_of_both,
+        decode_rows, whole_row_digests, whole_row_digests_of_both,
     };
     use crate::settings::equivalence::{
         align_settings_ids_beside_run, align_settings_ids_by_place,
@@ -1624,12 +1725,6 @@ fn changed_instances_placed(
     // A store Studio holds nearly empty is replaced, not compared.
     if !compared_by_instances(desired_bytes, observed_bytes) {
         return Ok(ChangedInstances::Whole(None));
-    }
-    // What is known of the files' copy: its instances whole, or their
-    // digests with the instances bare.
-    enum Files {
-        Whole(SettingsBytecode, Vec<[u8; 16]>, Vec<bool>),
-        Rows(Box<StoreRows>),
     }
     // Copies that hold as many instances are compared place by place.
     // Where they do not, Studio's instances are digested as they stand among
@@ -1693,35 +1788,12 @@ fn changed_instances_placed(
         };
         (
             observed_rows,
-            Ok(files.ok().flatten().map(Box::new).map(Files::Rows)),
+            Ok(files.ok().flatten().map(Box::new).map(PlacedFiles::Rows)),
         )
     } else {
         rayon::join(
             || whole_row_digests(observed_bytes, studio_structure, stand),
-            || -> Result<Option<Files>> {
-                // The files' copy as `settings_document` gives it, with the
-                // digests of its instances taken as they were decoded.
-                let mut current =
-                    crate::settings::bytecode::decode_settings_bytecode_holding(desired_bytes)?;
-                let digests = crate::settings::bytecode::whole_instance_digests(&current)
-                    .into_iter()
-                    .map(|(digest, _)| digest)
-                    .collect();
-                let named = current
-                    .instances
-                    .par_iter()
-                    .map(|instance| {
-                        instance
-                            .properties
-                            .values()
-                            .chain(instance.attributes.values())
-                            .any(names_an_instance_by_id)
-                    })
-                    .collect::<Vec<_>>();
-                stabilize_settings_reference_ids(&mut current);
-                canonicalize_settings_property_names(&mut current)?;
-                Ok(Some(Files::Whole(current, digests, named)))
-            },
+            || load_placed_files_whole(desired_bytes),
         )
     };
     let Some(files) = files? else {
@@ -1730,8 +1802,8 @@ fn changed_instances_placed(
     // A store the digests cannot read is the whole decode's to refuse.
     let Some(observed_rows) = observed_rows.ok().flatten() else {
         return Ok(ChangedInstances::Whole(match files {
-            Files::Whole(current, ..) => Some(current),
-            Files::Rows(_) => None,
+            PlacedFiles::Whole(current, ..) => Some(current),
+            PlacedFiles::Rows(_) => None,
         }));
     };
     let mut skeleton = observed_rows.instances;
@@ -1740,56 +1812,28 @@ fn changed_instances_placed(
             instance.parent_index = *parent;
         }
     }
-    let (files_instances, files_digests, files_named): (
-        &[SettingsBytecodeInstance],
-        &[[u8; 16]],
-        Vec<bool>,
-    ) = match &files {
-        Files::Whole(current, digests, named) => (&current.instances, digests, named.clone()),
-        Files::Rows(rows) => {
-            let mut named = vec![false; rows.instances.len()];
-            for index in &rows.named {
-                if let Some(named) = named.get_mut(*index) {
-                    *named = true;
-                }
-            }
-            (&rows.instances, &rows.digests, named)
-        }
-    };
+    let (files_instances, files_digests, files_named) = placed_file_parts(&files);
     let count = files_instances.len();
     let studio_count = skeleton.len();
     let moved = observed_rows.moved;
-    let same_places = files_digests.len() == count
-        && observed_rows.digests.len() == studio_count
-        && match moved.as_ref().map(Moved::run) {
-            // Each instance beside the run stands under the name, class and
-            // parent of its counterpart (`Moved::between_copies`).
-            Some(Some((run, _))) => run.len() == count.abs_diff(studio_count),
-            // Paired each by itself, under whatever name or parent.
-            Some(None) => true,
-            None => {
-                studio_count == count
-                    && files_instances
-                        .iter()
-                        .zip(&skeleton)
-                        .all(|(files, studio)| {
-                            files.name == studio.name
-                                && files.class_name == studio.class_name
-                                && files.parent_index == studio.parent_index
-                        })
-            }
-        };
-    let hand_over = |files: Files| {
+    let same_places = same_placed_order(
+        files_instances,
+        &skeleton,
+        files_digests.len(),
+        observed_rows.digests.len(),
+        moved.as_ref(),
+    );
+    let hand_over = |files: PlacedFiles| {
         Ok(ChangedInstances::Whole(match files {
-            Files::Whole(current, ..) => Some(current),
-            Files::Rows(_) => None,
+            PlacedFiles::Whole(current, ..) => Some(current),
+            PlacedFiles::Rows(_) => None,
         }))
     };
     let run = moved.as_ref().and_then(Moved::run);
     if !same_places || run.is_some_and(|run| !run_is_told(run, files_instances, &skeleton)) {
         return Ok(ChangedInstances::Apart(match files {
-            Files::Whole(current, ..) => Some(current),
-            Files::Rows(_) => None,
+            PlacedFiles::Whole(current, ..) => Some(current),
+            PlacedFiles::Rows(_) => None,
         }));
     }
     let moved = moved.as_ref();
@@ -1833,8 +1877,8 @@ fn changed_instances_placed(
             #[cfg(test)]
             BY_ORDER[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return Ok(ChangedInstances::Apart(match files {
-                Files::Whole(current, ..) => Some(current),
-                Files::Rows(_) => None,
+                PlacedFiles::Whole(current, ..) => Some(current),
+                PlacedFiles::Rows(_) => None,
             }));
         }
     }
@@ -1875,44 +1919,15 @@ fn changed_instances_placed(
             // Neither copy is whole beside the ones the import reads, which
             // start from the files' instances as their digests left them.
             let files = match files {
-                Files::Rows(rows) => Some(rows.instances),
-                Files::Whole(..) => None,
+                PlacedFiles::Rows(rows) => Some(rows.instances),
+                PlacedFiles::Whole(..) => None,
             };
             let why = "most of its instances differ";
             return imported_anew(copies, (skeleton, files), why);
         }
         read = instances_read(&skeleton, (&differs, &kept), (files_too, files_too));
     }
-    // Of the files' copy read by its instances: the counterparts of those,
-    // and the instances of a run it alone holds with what is read beside
-    // them, whose counterparts are read from Studio's as well.
-    let read_of_files = match (&files, moved) {
-        (Files::Rows(files), Some(_)) => {
-            let mut of_studio = vec![false; studio_count];
-            for index in &read {
-                of_studio[*index] = true;
-            }
-            let wanted = (0..count)
-                .map(|index| studio_of(index).is_none_or(|studio| of_studio[studio]))
-                .collect::<Vec<_>>();
-            let of_files = instances_read(
-                &files.instances,
-                (&wanted, &vec![false; count]),
-                (true, true),
-            );
-            let known = read.len();
-            for studio in of_files.iter().filter_map(|index| studio_of(*index)) {
-                if !std::mem::replace(&mut of_studio[studio], true) {
-                    read.push(studio);
-                }
-            }
-            if read.len() != known {
-                read.sort_unstable();
-            }
-            Some(of_files)
-        }
-        _ => None,
-    };
+    let read_of_files = moved_file_reads(&files, moved, studio_count, &mut read, studio_of);
     if read.len() > MAX_CHANGED_INSTANCES || read.len() == studio_count {
         return hand_over(files);
     }
@@ -1920,8 +1935,8 @@ fn changed_instances_placed(
         return hand_over(files);
     };
     let mut current = match files {
-        Files::Whole(current, ..) => current,
-        Files::Rows(files) => {
+        PlacedFiles::Whole(current, ..) => current,
+        PlacedFiles::Rows(files) => {
             let read = read_of_files.as_deref().unwrap_or(&read);
             let Ok((rows, _)) = decode_rows(desired_bytes, read) else {
                 return Ok(ChangedInstances::Whole(None));

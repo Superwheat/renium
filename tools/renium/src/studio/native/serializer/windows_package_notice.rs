@@ -576,14 +576,36 @@ pub(crate) fn suppress_package_notices(pid: u32) -> Result<()> {
     Ok(())
 }
 
-// Probes report stored state only; the worker alone loads helpers or submits tasks.
-pub(super) fn probe(memory: &ProcessMemory, _: &ModuleEntry) -> Result<serde_json::Value> {
+// Probes report stored state when the background worker has already run, or
+// fall back to a read-only structural scan (no helpers loaded, no writes) when
+// probing a standalone Studio process.
+pub(super) fn probe(memory: &ProcessMemory, studio: &ModuleEntry) -> Result<serde_json::Value> {
     let identity =
         crate::app::update::process_start_identity(memory.pid).context("Studio ended")?;
     let path = cache_path(memory.pid, &identity);
-    let answer: std::result::Result<serde_json::Value, String> =
-        serde_json::from_reader(fs::File::open(path)?.take(65536))?;
-    answer.map_err(anyhow::Error::msg)
+    match fs::File::open(&path) {
+        Ok(file) => {
+            let answer: std::result::Result<serde_json::Value, String> =
+                serde_json::from_reader(file.take(65536))?;
+            answer.map_err(anyhow::Error::msg)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let mut address = 0usize;
+            let search = candidates(memory, studio, &|| true, |found| {
+                address = found;
+                Ok(true)
+            })?;
+            let byte = memory.read_vec(address, 1)?[0];
+            anyhow::ensure!(byte <= 1, "Package notice flag is not boolean");
+            Ok(serde_json::json!({
+                "flagAddress": address,
+                "value": byte != 0,
+                "readOnly": true,
+                "search": search,
+            }))
+        }
+        Err(error) => Err(error.into()),
+    }
 }
 
 #[cfg(test)]

@@ -1118,7 +1118,6 @@ fn is_bulk_only_values_plan(plan: &ReconcilePushPlan) -> bool {
         && plan.property_removals.is_empty()
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 fn summary_has_pending_or_unsupported(summary: &Map<String, Value>) -> bool {
     summary.contains_key("protectedPending")
         || summary.contains_key("supplementalImportPendingWrites")
@@ -2265,6 +2264,44 @@ fn retry_full_push_without_bulk(
     Ok((history, fallback_verification, pushed))
 }
 
+#[cfg(windows)]
+type CandidateRelay = Option<NativeRelay>;
+#[cfg(all(not(windows), target_os = "macos"))]
+type CandidateRelay = ();
+
+#[cfg(any(windows, target_os = "macos"))]
+type UnpackedFullPushCandidate = (Option<(Value, ProjectSnapshot)>, bool, CandidateRelay);
+
+#[cfg(any(windows, target_os = "macos"))]
+fn unpack_verified_full_push_candidate(
+    candidate: Option<Box<VerifiedFullPushCandidate>>,
+) -> UnpackedFullPushCandidate {
+    match candidate.map(|c| *c) {
+        Some(candidate) => {
+            let VerifiedFullPushCandidate {
+                cached,
+                files_unchanged,
+            } = candidate;
+            #[cfg(windows)]
+            let previous = cached.relay;
+            #[cfg(not(windows))]
+            let previous = ();
+            (
+                Some((cached.proof.clone(), cached.project)),
+                files_unchanged,
+                previous,
+            )
+        }
+        None => {
+            #[cfg(windows)]
+            let previous = None;
+            #[cfg(not(windows))]
+            let previous = ();
+            (None, false, previous)
+        }
+    }
+}
+
 pub(crate) fn push_project(
     context: &BoundContext,
     bridge: &BridgeServer,
@@ -2306,30 +2343,7 @@ pub(crate) fn push_project(
     // disarms the fresh observer.
     #[cfg(any(windows, target_os = "macos"))]
     let (candidate_parts, candidate_files_unchanged, mut previous_attributes) =
-        match verified_candidate.map(|c| *c) {
-            Some(candidate) => {
-                let VerifiedFullPushCandidate {
-                    cached,
-                    files_unchanged,
-                } = candidate;
-                #[cfg(windows)]
-                let previous = cached.relay;
-                #[cfg(not(windows))]
-                let previous = ();
-                (
-                    Some((cached.proof.clone(), cached.project)),
-                    files_unchanged,
-                    previous,
-                )
-            }
-            None => {
-                #[cfg(windows)]
-                let previous = None;
-                #[cfg(not(windows))]
-                let previous = ();
-                (None, false, previous)
-            }
-        };
+        unpack_verified_full_push_candidate(verified_candidate);
     #[cfg(not(any(windows, target_os = "macos")))]
     let (candidate_parts, mut previous_attributes): (Option<(Value, ProjectSnapshot)>, ()) =
         (None, ());
@@ -2812,11 +2826,14 @@ pub(crate) fn push_project(
             reason,
         )?;
     }
+    #[cfg(any(windows, target_os = "macos"))]
     let additive_native_roots: Vec<import_settle::AdditiveSettleRoot> = pushed
         .summary
         .remove("_additiveNativeRoots")
         .and_then(|value| serde_json::from_value(value).ok())
         .unwrap_or_default();
+    #[cfg(not(any(windows, target_os = "macos")))]
+    pushed.summary.remove("_additiveNativeRoots");
     if push_applied_nothing(&pushed.summary) {
         // Studio holds or skipped the whole push, so there is nothing to
         // record or read back; the summary carries the hold and its next step.
