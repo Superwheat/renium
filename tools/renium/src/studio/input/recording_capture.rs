@@ -11,7 +11,7 @@ use windows_sys::Win32::Graphics::Gdi::{
     RestoreDC, SaveDC, SelectObject,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GA_ROOT, GetAncestor, GetClientRect, GetWindowThreadProcessId, IsIconic,
+    GA_ROOT, GetAncestor, GetClientRect, GetParent, GetWindowThreadProcessId, IsIconic,
 };
 
 use super::{StudioWindow, ThreadDpiAwareness};
@@ -189,36 +189,106 @@ impl Capture {
         if self.target == self.root {
             return Ok((0, 0, self.width & !1, self.height & !1));
         }
-        let mut rect: RECT = unsafe { std::mem::zeroed() };
-        let mut target: POINT = unsafe { std::mem::zeroed() };
-        let mut root = target;
+        let (x, y, width, height) = visible_region_in_root(
+            self.target as HWND,
+            self.root as HWND,
+            self.width,
+            self.height,
+        )?;
+        let (even_width, even_height) = (width & !1, height & !1);
         ensure!(
-            unsafe { GetClientRect(self.target as HWND, &mut rect) } != 0
-                && unsafe { ClientToScreen(self.target as HWND, &mut target) } != 0
-                && unsafe { ClientToScreen(self.root as HWND, &mut root) } != 0,
-            "Could not locate the recording viewport"
-        );
-        let x = target
-            .x
-            .checked_sub(root.x)
-            .context("Viewport is outside its window")?;
-        let y = target
-            .y
-            .checked_sub(root.y)
-            .context("Viewport is outside its window")?;
-        ensure!(
-            x >= 0
-                && y >= 0
-                && x < self.width
-                && y < self.height
-                && rect.right > 0
-                && rect.bottom > 0
-                && rect.right <= self.width - x
-                && rect.bottom <= self.height - y,
+            even_width > 0 && even_height > 0,
             "Recording viewport is outside its window"
         );
-        Ok((x as usize, y as usize, rect.right & !1, rect.bottom & !1))
+        Ok((x, y, even_width, even_height))
     }
+}
+
+fn screen_client_rect(hwnd: HWND) -> Option<(i32, i32, i32, i32)> {
+    let mut rect: RECT = unsafe { std::mem::zeroed() };
+    let mut origin: POINT = unsafe { std::mem::zeroed() };
+    if unsafe { GetClientRect(hwnd, &mut rect) } == 0
+        || unsafe { ClientToScreen(hwnd, &mut origin) } == 0
+    {
+        return None;
+    }
+    Some((
+        origin.x,
+        origin.y,
+        origin.x.checked_add(rect.right - rect.left)?,
+        origin.y.checked_add(rect.bottom - rect.top)?,
+    ))
+}
+
+pub(super) fn clip_rect_to_ancestors(
+    target: (i32, i32, i32, i32),
+    ancestors: &[(i32, i32, i32, i32)],
+    root_origin: (i32, i32),
+    root_size: (i32, i32),
+) -> Result<(usize, usize, i32, i32)> {
+    let (mut left, mut top, mut right, mut bottom) = target;
+    for &(a_left, a_top, a_right, a_bottom) in ancestors {
+        left = left.max(a_left);
+        top = top.max(a_top);
+        right = right.min(a_right);
+        bottom = bottom.min(a_bottom);
+    }
+    let x = left
+        .checked_sub(root_origin.0)
+        .context("Viewport is outside its window")?;
+    let y = top
+        .checked_sub(root_origin.1)
+        .context("Viewport is outside its window")?;
+    let width = right
+        .checked_sub(left)
+        .context("Recording viewport is outside its window")?;
+    let height = bottom
+        .checked_sub(top)
+        .context("Recording viewport is outside its window")?;
+    ensure!(
+        x >= 0
+            && y >= 0
+            && x < root_size.0
+            && y < root_size.1
+            && width > 0
+            && height > 0
+            && width <= root_size.0 - x
+            && height <= root_size.1 - y,
+        "Recording viewport is outside its window"
+    );
+    Ok((x as usize, y as usize, width, height))
+}
+
+pub(super) fn visible_region_in_root(
+    target: HWND,
+    root: HWND,
+    root_width: i32,
+    root_height: i32,
+) -> Result<(usize, usize, i32, i32)> {
+    let target_rect =
+        screen_client_rect(target).context("Could not locate the recording viewport")?;
+    let root_rect = screen_client_rect(root).context("Could not locate the recording viewport")?;
+    let mut ancestors = Vec::new();
+    let mut current = unsafe { GetParent(target) };
+    for _ in 0..64 {
+        if current.is_null() {
+            break;
+        }
+        if let Some(rect) = screen_client_rect(current) {
+            ancestors.push(rect);
+        }
+        if current == root {
+            break;
+        }
+        current = unsafe { GetParent(current) };
+    }
+    ancestors.push(root_rect);
+    clip_rect_to_ancestors(
+        target_rect,
+        &ancestors,
+        (root_rect.0, root_rect.1),
+        (root_width, root_height),
+    )
 }
 
 fn frame_length(width: i32, height: i32) -> Result<usize> {
@@ -287,5 +357,50 @@ mod tests {
         drop(capture);
         assert!(!live(bitmap));
         assert_eq!(unsafe { SaveDC(dc) }, 0, "the capture's DC is deleted");
+    }
+
+    #[test]
+    fn viewport_region_clips_to_scroll_area_ancestors_without_overflowing_root() {
+        let root_origin = (0, 29);
+        let root_size = (2560, 1351);
+        let root_rect = (0, 29, 2560, 1380);
+        let scroll_viewport = (4, 187, 2194, 1115);
+
+        let fit = clip_rect_to_ancestors(
+            (288, 206, 1909, 1119),
+            &[scroll_viewport, root_rect],
+            root_origin,
+            root_size,
+        )
+        .unwrap();
+        assert_eq!(fit, (288, 177, 1621, 909));
+
+        let actual_overflow = clip_rect_to_ancestors(
+            (23, 206, 2423, 1556),
+            &[(4, 187, 2442, 1575), scroll_viewport, root_rect],
+            root_origin,
+            root_size,
+        )
+        .unwrap();
+        assert_eq!(actual_overflow, (23, 177, 2171, 909));
+
+        let scrolled = clip_rect_to_ancestors(
+            (-100, 80, 2300, 1430),
+            &[scroll_viewport, root_rect],
+            root_origin,
+            root_size,
+        )
+        .unwrap();
+        assert_eq!(scrolled, (4, 158, 2190, 928));
+
+        assert!(
+            clip_rect_to_ancestors(
+                (2300, 1200, 2500, 1350),
+                &[scroll_viewport, root_rect],
+                root_origin,
+                root_size,
+            )
+            .is_err()
+        );
     }
 }

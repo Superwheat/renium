@@ -125,6 +125,43 @@ fn startup_notice_dismissal_retries_after_busy_wait_and_caps_attempts() {
 }
 
 #[cfg(test)]
+#[cfg(windows)]
+#[test]
+fn emulated_viewport_falls_back_to_native_engine_widget_with_scaled_coordinates() {
+    let emulated = platform::build_viewport_handle(
+        None,
+        Some(platform::CaptureCandidate {
+            hwnd: 42,
+            width: 1621,
+            height: 913,
+        }),
+        (1918, 1080),
+    )
+    .expect("emulated fit-to-window viewport should use native QEngineWidget");
+    assert_eq!(emulated.viewport, 42);
+    assert_eq!(emulated.capture, 42);
+    assert!((emulated.scale_x - (1621.0 / 1918.0)).abs() < 1e-6);
+    assert!((emulated.scale_y - (913.0 / 1080.0)).abs() < 1e-6);
+
+    let exact = platform::build_viewport_handle(
+        Some((10, 2400, 1350)),
+        Some(platform::CaptureCandidate {
+            hwnd: 42,
+            width: 1621,
+            height: 913,
+        }),
+        (1920, 1080),
+    )
+    .expect("exact scaled child match takes precedence");
+    assert_eq!(exact.viewport, 10);
+
+    let missing = platform::build_viewport_handle(None, None, (1918, 1080))
+        .err()
+        .expect("missing both must still fail");
+    assert!(missing.to_string().contains("1918x1080"));
+}
+
+#[cfg(test)]
 #[test]
 fn startup_dialogs_only_acknowledge_known_notices() {
     assert_eq!(startup_dialog_button("Auto-Recovery"), Some("Ignore"));
@@ -783,14 +820,14 @@ mod platform {
     const MK_LBUTTON: WPARAM = 0x0001;
     const MK_RBUTTON: WPARAM = 0x0002;
     pub struct WindowHandle {
-        viewport: isize,
+        pub(super) viewport: isize,
         pub(super) capture: isize,
         capture_verified: bool,
         pub(super) recording_owner: Option<(u32, String)>,
         offset_x: i32,
         offset_y: i32,
-        scale_x: f64,
-        scale_y: f64,
+        pub(super) scale_x: f64,
+        pub(super) scale_y: f64,
     }
 
     pub type InputShield = windows_shield::InputShield;
@@ -1174,7 +1211,35 @@ mod platform {
         1
     }
 
-    fn viewport_child(top: isize, viewport: Option<(i32, i32)>) -> Result<WindowHandle> {
+    pub(super) fn build_viewport_handle(
+        matched: Option<(isize, i32, i32)>,
+        native: Option<CaptureCandidate>,
+        viewport: (i32, i32),
+    ) -> Result<WindowHandle> {
+        let (viewport_width, viewport_height) = viewport;
+        let (hwnd, render_width, render_height) = matched
+            .or_else(|| native.map(|c| (c.hwnd, c.width, c.height)))
+            .with_context(|| {
+                format!(
+                    "No Studio child window matches the client viewport {viewport_width}x{viewport_height}"
+                )
+            })?;
+        if render_width <= 0 || render_height <= 0 || viewport_width <= 0 || viewport_height <= 0 {
+            bail!("Studio viewport size is unavailable");
+        }
+        Ok(WindowHandle {
+            viewport: hwnd,
+            capture: hwnd,
+            capture_verified: false,
+            recording_owner: None,
+            offset_x: 0,
+            offset_y: 0,
+            scale_x: render_width as f64 / viewport_width as f64,
+            scale_y: render_height as f64 / viewport_height as f64,
+        })
+    }
+
+    fn viewport_child(top: isize, pid: u32, viewport: Option<(i32, i32)>) -> Result<WindowHandle> {
         ensure_input_unblocked(top)?;
         let (viewport_width, viewport_height) =
             viewport.context("Client viewport size is unavailable")?;
@@ -1194,30 +1259,26 @@ mod platform {
                 );
             }
         }
-        if state.render == 0 {
-            bail!(
-                "No Studio child window matches the client viewport {viewport_width}x{viewport_height}"
-            )
-        }
-        let (render_width, render_height) =
-            client_size(state.render as HWND).context("Studio viewport size is unavailable")?;
-        Ok(WindowHandle {
-            viewport: state.render,
-            capture: state.render,
-            capture_verified: false,
-            recording_owner: None,
-            offset_x: 0,
-            offset_y: 0,
-            scale_x: render_width as f64 / viewport_width as f64,
-            scale_y: render_height as f64 / viewport_height as f64,
-        })
+        let matched = if state.render != 0 {
+            let (render_width, render_height) =
+                client_size(state.render as HWND).context("Studio viewport size is unavailable")?;
+            Some((state.render, render_width, render_height))
+        } else {
+            None
+        };
+        let native = if matched.is_none() {
+            native_viewport_candidate(top, pid)?
+        } else {
+            None
+        };
+        build_viewport_handle(matched, native, (viewport_width, viewport_height))
     }
 
     #[derive(Clone, Copy)]
-    struct CaptureCandidate {
-        hwnd: isize,
-        width: i32,
-        height: i32,
+    pub(super) struct CaptureCandidate {
+        pub(super) hwnd: isize,
+        pub(super) width: i32,
+        pub(super) height: i32,
     }
 
     struct EnumCaptureState {
@@ -1309,9 +1370,15 @@ mod platform {
                 native_pid,
                 candidate.hwnd,
                 pid,
-            ) && visible_client_size(hwnd) == Some((candidate.width, candidate.height))
+            ) && let Some((width, height)) = visible_client_size(hwnd)
+                && width >= 96
+                && height >= 96
             {
-                matches.push(candidate);
+                matches.push(CaptureCandidate {
+                    hwnd: candidate.hwnd,
+                    width,
+                    height,
+                });
             }
         }
         match matches.as_slice() {
@@ -1394,6 +1461,26 @@ mod platform {
         let height = rect.bottom - rect.top;
         if width <= 0 || height <= 0 {
             bail!("Capture target has no client area");
+        }
+        let root = unsafe { GetAncestor(hwnd, GA_ROOT) };
+        if !root.is_null()
+            && root != hwnd
+            && let Some((root_w, root_h)) = client_size(root)
+            && let Ok((vis_x, vis_y, vis_w, vis_h)) =
+                super::recording_capture::visible_region_in_root(hwnd, root, root_w, root_h)
+            && (vis_w < width || vis_h < height)
+        {
+            let (full_w, _, full_pixels) = capture_hwnd_pixels(root as isize, allow_fallback)?;
+            let mut cropped = vec![0u8; (vis_w as usize) * (vis_h as usize) * 4];
+            for (src, dst) in full_pixels
+                .chunks_exact(full_w as usize * 4)
+                .skip(vis_y)
+                .take(vis_h as usize)
+                .zip(cropped.chunks_exact_mut(vis_w as usize * 4))
+            {
+                dst.copy_from_slice(&src[vis_x * 4..(vis_x + vis_w as usize) * 4]);
+            }
+            return Ok((vis_w as u32, vis_h as u32, cropped));
         }
 
         unsafe {
@@ -2054,13 +2141,15 @@ mod platform {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
             loop {
                 std::thread::sleep(std::time::Duration::from_millis(150));
-                if viewport_child(hwnd, viewport).is_ok() || std::time::Instant::now() >= deadline {
+                if viewport_child(hwnd, pid, viewport).is_ok()
+                    || std::time::Instant::now() >= deadline
+                {
                     break;
                 }
             }
             std::thread::sleep(std::time::Duration::from_millis(250));
         }
-        let handle = viewport_child(hwnd, viewport)?;
+        let handle = viewport_child(hwnd, pid, viewport)?;
         Ok(StudioWindow {
             label: window_label(pid, &title, restored),
             handle,
