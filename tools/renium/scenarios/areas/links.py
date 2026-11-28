@@ -865,9 +865,12 @@ def wally_overlap_with_a_link(ctx: Context):
     _wally(ctx, full=True)
     _pack_shared(ctx)
     store = _digest(ctx.root / RS_STORE)
+    shared_dir = ctx.root / "src/ReplicatedStorage/Shared"
+    shared_before = {p.relative_to(shared_dir).as_posix(): _digest(p) for p in sorted(shared_dir.rglob("*")) if p.is_file()} if shared_dir.exists() else {}
     overlap = ctx.rbx("wally", "--skip-install", "--target-name", "Shared", ok=False, timeout=120)
     ctx.expect_in("Wally shared realm target ReplicatedStorage.Shared overlaps link shared target", overlap.error, "overlap refusal")
-    ctx.expect(_digest(ctx.root / RS_STORE) == store and not (ctx.root / "src/ReplicatedStorage/Shared").exists(), "nothing written")
+    shared_after = {p.relative_to(shared_dir).as_posix(): _digest(p) for p in sorted(shared_dir.rglob("*")) if p.is_file()} if shared_dir.exists() else {}
+    ctx.expect(_digest(ctx.root / RS_STORE) == store and shared_after == shared_before and not (ctx.root / "src/ReplicatedStorage/Packages").exists(), "nothing written")
 
 
 def wally_packages_reach_studio(ctx: Context):
@@ -1032,6 +1035,12 @@ def linked_file_line_endings_and_lon_both_moved(ctx: Context):
     ctx.rbx("ps", "--yes", timeout=120)
     ctx.luau("return 1")
     mirror = ctx.root / "src" / RS / "SuiteMod.luau"
+    before_mirror = _digest(mirror)
+    ctx.rbx("pl", timeout=120)
+    ctx.expect(_digest(mirror) == before_mirror, "pull after initial CRLF push kept mirror bytes")
+    src.write_bytes(b"return 'crlf 2'\r\n-- line 2\r\n")
+    ctx.rbx("lk", "--force-targets", timeout=60)
+    ctx.rbx("ps", "--yes", timeout=120)
     before = (_digest(ctx.root / RS_STORE), _digest(mirror))
     ctx.rbx("pl", timeout=120)
     ctx.expect((_digest(ctx.root / RS_STORE), _digest(mirror)) == before, "pull after CRLF push wrote nothing")

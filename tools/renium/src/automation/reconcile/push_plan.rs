@@ -112,7 +112,10 @@ pub(crate) fn push_staged_project(
     if plan.is_empty() {
         return Ok(StagedPushResult {
             generated: ProjectSnapshot::default(),
-            summary: Map::from_iter([("ok".to_string(), Value::Bool(true))]),
+            summary: Map::from_iter([
+                ("ok".to_string(), Value::Bool(true)),
+                ("unchanged".to_string(), Value::Bool(true)),
+            ]),
         });
     }
     let supporting = crate::app::profile::span("staged push supporting data");

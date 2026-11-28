@@ -9890,3 +9890,90 @@ fn repro_legacy_store_pack_and_pull_baseline_invalidation() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn reconcile_ignores_externally_managed_players_capacity_in_pairing_merge_and_retention()
+-> Result<()> {
+    let players_doc = |preferred: i64, auto_loads: bool| SettingsBytecode {
+        version: SETTINGS_BINARY_VERSION,
+        instances: vec![SettingsBytecodeInstance {
+            settings_id: "players-root".to_string(),
+            name: "Players".to_string(),
+            class_name: "Players".to_string(),
+            parent_index: None,
+            properties: Map::from_iter([
+                ("PreferredPlayers".to_string(), json!(preferred)),
+                ("CharacterAutoLoads".to_string(), json!(auto_loads)),
+            ]),
+            attributes: Map::new(),
+        }],
+    };
+    let path = PathBuf::from("instances/Players.renium");
+    let snapshot_of = |doc: &SettingsBytecode| ProjectSnapshot {
+        entries: BTreeMap::from([(
+            path.clone(),
+            SnapshotEntry::File(encode_settings_bytecode(doc).unwrap()),
+        )]),
+    };
+
+    let editor_only_cap = snapshot_of(&players_doc(0, true));
+    let studio_only_cap = snapshot_of(&players_doc(1, true));
+    let mut conflicts = ConflictLog::new(ConflictPreference::None);
+    let merged = super::merge::merge_settings_entry(
+        &path,
+        &super::SnapshotSides {
+            baseline: None,
+            editor: &editor_only_cap,
+            studio: &studio_only_cap,
+        },
+        true,
+        true,
+        &mut conflicts,
+    )?;
+    assert!(conflicts.open().is_empty());
+    assert!(!merged.editor_changed);
+    assert!(!merged.studio_changed);
+
+    let editor_with_edit = snapshot_of(&players_doc(0, false));
+    let mut conflicts = ConflictLog::new(ConflictPreference::None);
+    let merged = super::merge::merge_settings_entry(
+        &path,
+        &super::SnapshotSides {
+            baseline: None,
+            editor: &editor_with_edit,
+            studio: &studio_only_cap,
+        },
+        true,
+        true,
+        &mut conflicts,
+    )?;
+    assert_eq!(conflicts.open().len(), 1);
+    assert_eq!(
+        conflicts.open()[0].field.as_deref(),
+        Some("CharacterAutoLoads")
+    );
+    let _ = merged;
+
+    let paths = HashSet::from([path.clone()]);
+    assert!(
+        super::verify::reconciled_path_differences(
+            &studio_only_cap,
+            &editor_only_cap,
+            &paths,
+            &[],
+        )?
+        .is_empty()
+    );
+    let detail = super::verify::snapshot_mismatch_details(
+        &studio_only_cap,
+        &editor_with_edit,
+        std::slice::from_ref(&path),
+    )?;
+    assert!(
+        detail.as_deref().is_some_and(
+            |text| text.contains("CharacterAutoLoads") && !text.contains("PreferredPlayers")
+        ),
+        "unexpected mismatch detail: {detail:?}"
+    );
+    Ok(())
+}

@@ -2113,7 +2113,13 @@ impl Coordinator {
         guard: Option<&StudioChangeGuard>,
     ) -> Result<AppliedEditorChanges> {
         if paths.is_empty() {
-            return Ok(AppliedEditorChanges::default());
+            return Ok(AppliedEditorChanges {
+                summary: Map::from_iter([
+                    ("ok".into(), json!(true)),
+                    ("unchanged".into(), json!(true)),
+                ]),
+                ..AppliedEditorChanges::default()
+            });
         }
         let pair_lock = self.pair_lock(key);
         let phase = Instant::now();
@@ -2146,7 +2152,13 @@ impl Coordinator {
             .context("Reconciliation baseline is missing")?;
         let scopes = baseline_scopes(context, paths)?;
         if scopes.is_empty() {
-            return Ok(AppliedEditorChanges::default());
+            return Ok(AppliedEditorChanges {
+                summary: Map::from_iter([
+                    ("ok".into(), json!(true)),
+                    ("unchanged".into(), json!(true)),
+                ]),
+                ..AppliedEditorChanges::default()
+            });
         }
         let root = Path::new(&context.root);
         let mut args = automation_push_args(context, &json!({ "yes": true }), false)?;
@@ -2183,6 +2195,26 @@ impl Coordinator {
             prepared: mut prepared_settings,
             changed,
         } = inputs;
+        if changed.is_empty() {
+            let baseline = record
+                .baseline
+                .as_mut()
+                .context("Reconciliation baseline is missing")?;
+            let mut refreshed = scopes;
+            refreshed.sort();
+            baseline.replace_scopes(root, key, &refreshed, &current)?;
+            write_record(context, key, record)?;
+            let accepted =
+                accepted_editor_entries(root, &previous, &current, &ProjectSnapshot::default());
+            return Ok(AppliedEditorChanges {
+                accepted,
+                summary: Map::from_iter([
+                    ("ok".into(), json!(true)),
+                    ("unchanged".into(), json!(true)),
+                ]),
+                deferred: Vec::new(),
+            });
+        }
         let phase = Instant::now();
         let mut plan = incremental_push_plan(
             (&previous, &current, &scopes),
@@ -2197,6 +2229,26 @@ impl Coordinator {
             &mut plan,
         )?;
         log_reconcile_timing("incremental push plan", phase);
+        if plan.is_empty() {
+            let baseline = record
+                .baseline
+                .as_mut()
+                .context("Reconciliation baseline is missing")?;
+            let mut changed_scopes = changed.iter().cloned().collect::<Vec<_>>();
+            changed_scopes.sort();
+            baseline.replace_scopes(root, key, &changed_scopes, &current)?;
+            write_record(context, key, record)?;
+            let accepted =
+                accepted_editor_entries(root, &previous, &current, &ProjectSnapshot::default());
+            return Ok(AppliedEditorChanges {
+                accepted,
+                summary: Map::from_iter([
+                    ("ok".into(), json!(true)),
+                    ("unchanged".into(), json!(true)),
+                ]),
+                deferred: Vec::new(),
+            });
+        }
         let phase = Instant::now();
         let mut prepared_documents = HashMap::with_capacity(prepared_settings.len());
         let mut previous_documents = Vec::with_capacity(prepared_settings.len());

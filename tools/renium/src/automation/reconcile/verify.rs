@@ -305,7 +305,29 @@ pub(crate) fn reconciled_path_differences(
     pending: &[PendingImportFields],
 ) -> Result<Vec<PathBuf>> {
     if pending.is_empty() {
-        return snapshot_path_differences(desired, observed, paths);
+        let mut differences = snapshot_path_differences(desired, observed, paths)?;
+        differences.retain(|path| {
+            let is_store = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(is_service_settings_file_name);
+            if !is_store {
+                return true;
+            }
+            let (Some(expected), Some(actual)) =
+                (desired.entries.get(path), observed.entries.get(path))
+            else {
+                return true;
+            };
+            let (Ok(expected), Ok(actual)) = (
+                settings_document(Some(expected)),
+                settings_document(Some(actual)),
+            ) else {
+                return true;
+            };
+            !differs_only_in_externally_managed_fields(&expected, &actual)
+        });
+        return Ok(differences);
     }
     let mut differences = Vec::new();
     for path in paths {
@@ -322,6 +344,7 @@ pub(crate) fn reconciled_path_differences(
             let mut actual = settings_document(actual)?;
             if align_settings_ids_to_reference(&expected, &mut actual) {
                 mask_reported_pending_fields(path, &expected, &mut actual, pending)?;
+                align_externally_managed_root_properties(&expected, &mut actual);
                 Some(SnapshotEntry::File(encode_settings_bytecode(&actual)?))
             } else {
                 None
@@ -1599,6 +1622,46 @@ pub(crate) fn verification_values_equal(
     }
 }
 
+pub(crate) fn align_externally_managed_root_properties(
+    reference: &SettingsBytecode,
+    target: &mut SettingsBytecode,
+) {
+    for target_instance in &mut target.instances {
+        if target_instance.parent_index.is_some() {
+            continue;
+        }
+        let Some(reference_instance) = reference.instances.iter().find(|instance| {
+            instance.parent_index.is_none()
+                && instance.class_name == target_instance.class_name
+                && instance.name == target_instance.name
+        }) else {
+            continue;
+        };
+        let root_name = target_instance.name.clone();
+        let class_name = target_instance.class_name.clone();
+        target_instance.properties.retain(|property, _| {
+            !is_externally_managed_editor_property(
+                &root_name,
+                &class_name,
+                std::slice::from_ref(&root_name),
+                property,
+            )
+        });
+        for (property, value) in &reference_instance.properties {
+            if is_externally_managed_editor_property(
+                &root_name,
+                &class_name,
+                std::slice::from_ref(&root_name),
+                property,
+            ) {
+                target_instance
+                    .properties
+                    .insert(property.clone(), value.clone());
+            }
+        }
+    }
+}
+
 /// Whether two stores differ in nothing a push writes: only in the fields of
 /// a service root that Roblox takes from elsewhere (the player capacity set in
 /// Game Settings). Such a store is not a difference a push can settle.
@@ -2071,6 +2134,19 @@ pub(crate) fn snapshot_mismatch_details(
             for name in names {
                 if kind == "attribute"
                     && crate::settings::equivalence::is_engine_managed_attribute(name)
+                {
+                    continue;
+                }
+                if kind == "property"
+                    && expected_document.instances[expected_index]
+                        .parent_index
+                        .is_none()
+                    && is_externally_managed_editor_property(
+                        instance_name,
+                        class_name,
+                        std::slice::from_ref(instance_name),
+                        name,
+                    )
                 {
                     continue;
                 }

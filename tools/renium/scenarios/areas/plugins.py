@@ -533,7 +533,7 @@ def collab_local_host_and_guest(ctx: Context):
         ctx.expect(joined.get("role") == "guest" and joined.get("connected") is True, f"guest: {joined.json}")
         ctx.expect(_project_files(guest) == _project_files(ctx.root), "guest files equal the host's")
         state = {p.name for p in (guest / ".renium").iterdir()}
-        ctx.expect("collab.json" in state and state <= {".gitignore", "collab.json", "map-cache.json"}, f"guest .renium: {sorted(state)}")
+        ctx.expect("collab.json" in state and state <= {".gitignore", "collab.json", "map-cache.json", "project-access.lock"}, f"guest .renium: {sorted(state)}")
         users = lambda root: sorted(p.get("user") for p in _collab(ctx, root, "status").get("participants") or [])
         _until(ctx, lambda: users(ctx.root) == ["guest", "host"] and users(guest) == ["guest", "host"], 30, lambda: f"participants: host {users(ctx.root)} guest {users(guest)}")
         printed = _collab(ctx, ctx.root, "invite", json_mode=False)

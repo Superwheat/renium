@@ -1156,6 +1156,7 @@ pub(crate) fn merge_settings_entry(
         .with_context(|| format!("Could not read Studio's copy of {}", path.display()))?;
     if pass("store merge: sides compared", || {
         settings_documents_equivalent(&editor_doc, &studio_doc)
+            || super::verify::differs_only_in_externally_managed_fields(&editor_doc, &studio_doc)
     }) {
         return Ok(MergedEntry {
             value: editor.cloned(),
@@ -1172,6 +1173,7 @@ pub(crate) fn merge_settings_entry(
     let editor_script_paths;
     let (merged, editor_equivalent, studio_equivalent, aligned_studio) = if first_pairing {
         let previous_conflicts = conflicts.open().len();
+        super::verify::align_externally_managed_root_properties(&editor_doc, &mut studio_doc);
         let alignment = align_first_pairing(path, &mut editor_doc, &mut studio_doc, conflicts);
         editor_script_paths = script_paths_of(&editor_doc, path)?;
         crate::settings::equivalence::inherit_workspace_viewport_reference(
@@ -1233,6 +1235,8 @@ pub(crate) fn merge_settings_entry(
                 &studio_doc,
             );
             align_reconciliation_protected_workspace_cameras(&editor_doc, &mut studio_doc);
+            super::verify::align_externally_managed_root_properties(&editor_doc, &mut base_doc);
+            super::verify::align_externally_managed_root_properties(&editor_doc, &mut studio_doc);
         });
         pass("store merge: equivalent values aligned", || {
             align_equivalent_values(&base_doc, &mut editor_doc);

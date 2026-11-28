@@ -1234,21 +1234,40 @@ fn comparison_properties(
     instance: &SettingsBytecodeInstance,
 ) -> std::borrow::Cow<'_, Map<String, Value>> {
     let hull = crate::rbx::encode::COLLISION_HULL_PROPERTY;
-    match instance
+    let hull_code = instance
         .properties
         .get(hull)
-        .and_then(crate::settings::equivalence::hull_fidelity_code)
-    {
-        Some(code) => {
-            let mut properties = instance.properties.clone();
-            properties.insert(
-                hull.to_string(),
-                json!({"_type": "CollisionHullFidelity", "code": code}),
-            );
-            std::borrow::Cow::Owned(properties)
-        }
-        None => std::borrow::Cow::Borrowed(&instance.properties),
+        .and_then(crate::settings::equivalence::hull_fidelity_code);
+    let has_externally_managed = instance.parent_index.is_none()
+        && instance.properties.keys().any(|property| {
+            is_externally_managed_editor_property(
+                &instance.name,
+                &instance.class_name,
+                std::slice::from_ref(&instance.name),
+                property,
+            )
+        });
+    if hull_code.is_none() && !has_externally_managed {
+        return std::borrow::Cow::Borrowed(&instance.properties);
     }
+    let mut properties = instance.properties.clone();
+    if let Some(code) = hull_code {
+        properties.insert(
+            hull.to_string(),
+            json!({"_type": "CollisionHullFidelity", "code": code}),
+        );
+    }
+    if has_externally_managed {
+        properties.retain(|property, _| {
+            !is_externally_managed_editor_property(
+                &instance.name,
+                &instance.class_name,
+                std::slice::from_ref(&instance.name),
+                property,
+            )
+        });
+    }
+    std::borrow::Cow::Owned(properties)
 }
 
 /// One field two records of an instance hold differently: `field` names a

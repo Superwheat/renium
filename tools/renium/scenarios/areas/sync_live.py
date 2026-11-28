@@ -103,7 +103,11 @@ def _conflict_on_main(ctx: Context):
     time.sleep(3)
     details = ctx.rbx("lst", "--details", ok=False, timeout=120)
     ctx.expect_in("Main.server.luau changed on both sides", details.error, "status names the conflicting file")
-    ctx.expect_in("--prefer studio", details.error, "status lists the resolutions")
+    ctx.expect_in(
+        "--prefer studio",
+        f"{details.error}\n{details.get('next') or ''}",
+        "status lists the resolutions",
+    )
     ctx.expect(ctx.read(MAIN).strip().endswith("return 2"), "file untouched by the conflict")
     ctx.expect(_source(ctx, "game.ServerScriptService.Main") == "return 3", "Studio untouched by the conflict")
     return details

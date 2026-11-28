@@ -165,6 +165,7 @@ pub(super) fn report_plugin_stopped(bridge: &BridgeServer, runtime_id: &str) -> 
 struct LivePushResult {
     accepted: BTreeMap<PathBuf, Option<PublishEntryState>>,
     auto_desynced_packages: Vec<String>,
+    unchanged: bool,
     /// The files at which Studio deferred fields of the push, and what the
     /// session says of them.
     deferred: Option<(Vec<PathBuf>, String)>,
@@ -2046,6 +2047,7 @@ fn push_full(
     Ok(LivePushResult {
         accepted: BTreeMap::new(),
         auto_desynced_packages: auto_desynced_packages(&summary),
+        unchanged: summary.get("unchanged") == Some(&Value::Bool(true)),
         deferred: None,
     })
 }
@@ -3250,6 +3252,7 @@ impl LiveLoop {
                             Ok(LivePushResult {
                                 accepted,
                                 auto_desynced_packages: auto_desynced_packages(&summary),
+                                unchanged: summary.get("unchanged") == Some(&Value::Bool(true)),
                                 deferred,
                             })
                         },
@@ -3380,6 +3383,7 @@ impl LiveLoop {
         let LivePushResult {
             accepted,
             auto_desynced_packages,
+            unchanged,
             deferred,
         } = result;
         if push.refresh_project {
@@ -3399,7 +3403,9 @@ impl LiveLoop {
             );
         }
         let mut status = self.control.status.lock_recover();
-        record_successful_push(&mut status, auto_desynced_packages);
+        if !unchanged {
+            record_successful_push(&mut status, auto_desynced_packages);
+        }
         if self.blocked.is_empty() {
             status.error = None;
         }

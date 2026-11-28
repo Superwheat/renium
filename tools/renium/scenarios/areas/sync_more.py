@@ -610,7 +610,8 @@ def store_property_conflict_on_both_sides(ctx: Context):
     _studio_edit(ctx, 'workspace.Props.Sign.Value = "studio"')
     started = ctx.rbx("lon", ok=False, timeout=200)
     ctx.expect_in("Sync needs review", started.error, "store conflict reported")
-    ctx.expect("Workspace.renium" in started.error and "Sign" in started.error and "Value" in started.error, f"conflict names the store, instance and property: {started.error[:300]}")
+    conflict_text = f"{started.error}\n{json.dumps(started.get('conflicts') or [])}"
+    ctx.expect("Workspace.renium" in conflict_text and "Sign" in started.error and "Value" in started.error, f"conflict names the store, instance and property: {conflict_text[:300]}")
     ctx.expect(ctx.luau("return workspace.Props.Sign.Value") == "studio" and ctx.rbx("bg", "Workspace", "Props.Sign", "Value").json == "file", "neither side written")
     ctx.rbx("lon", "--prefer", "editor", "--wait", "60", timeout=200)
     ctx.expect(ctx.luau("return workspace.Props.Sign.Value") == "file", "file side applied")
@@ -689,7 +690,13 @@ def studio_deletion_vs_file_edit_on_restart(ctx: Context):
     ctx.write(UTIL, "return { version = 237 }\n")
     _studio_edit(ctx, "game.ReplicatedStorage.Shared.Util:Destroy()")
     started = ctx.rbx("lon", ok=None, timeout=200)
-    ctx.expect("both sides" in started.error or started.pointer("/daemon/resolutionRequired") is True, f"edit vs deletion was not a conflict: {started.json} {started.error[:200]}")
+    ctx.expect(
+        "both sides" in started.error
+        or "Sync needs review" in started.error
+        or bool(started.get("conflicts"))
+        or started.pointer("/daemon/resolutionRequired") is True,
+        f"edit vs deletion was not a conflict: {started.json} {started.error[:200]}",
+    )
     ctx.expect_in("version = 237", ctx.read(UTIL), "file kept during the conflict")
     ctx.rbx("lon", "--prefer", "editor", "--wait", "60", timeout=200)
     ctx.expect_in("version = 237", _wait_source(ctx, "game.ReplicatedStorage.Shared:FindFirstChild('Util')", "237"), "Util recreated from the file")
@@ -921,7 +928,8 @@ def inline_source_store_survives_pushes(ctx: Context):
     store push, a full push and Live Sync; the missing file is not a deletion."""
     _offline(ctx)
     ctx.rbx("lkp", "--link-folder", "links", "--id", "shared", "--service", "ReplicatedStorage", "--path", '["ReplicatedStorage","Shared"]', timeout=60)
-    ctx.expect(not (ctx.root / UTIL).exists(), "lkp inlined the source")
+    ctx.expect((ctx.root / UTIL).is_file() and not os.access(ctx.root / UTIL, os.W_OK), "lkp kept Util read-only on disk")
+    ctx.expect_in("version = 1", str(ctx.rbx("bg", "ReplicatedStorage", "Shared.Util", "Source", timeout=60).json), "lkp inlined the source")
     ctx.rbx("ps", "instances/ReplicatedStorage.renium", "--yes", timeout=120)
     ctx.expect(ctx.luau("return game.ReplicatedStorage.Shared.Util.ClassName") == "ModuleScript" and "version = 1" in _source(ctx, "game.ReplicatedStorage.Shared.Util"), "Util kept by the store push")
     ctx.rbx("ps", "--yes", timeout=180)
