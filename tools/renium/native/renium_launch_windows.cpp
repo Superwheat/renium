@@ -206,6 +206,21 @@ static bool restoresUserForeground(HWND window, int command)
     return true;
 }
 
+static void maximizeBackgroundWindow(HWND window)
+{
+    const LONG_PTR style = GetWindowLongPtrW(window, GWL_STYLE);
+    if (!(style & WS_MAXIMIZE))
+        SetWindowLongPtrW(window, GWL_STYLE, style | WS_MAXIMIZE);
+    MONITORINFO info{sizeof(info)};
+    if (GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST), &info))
+    {
+        const RECT& work = info.rcWork;
+        SetWindowPos(window, nullptr, work.left, work.top,
+            work.right - work.left, work.bottom - work.top,
+            SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_NOZORDER | SWP_NOOWNERZORDER);
+    }
+}
+
 static BOOL WINAPI launchShowWindow(HWND window, int command)
 {
     const bool blocked = !restoresUserForeground(window, command) && command != SW_HIDE
@@ -219,11 +234,10 @@ static BOOL WINAPI launchShowWindow(HWND window, int command)
         RemovePropW(window, deferredShowProperty);
         return ShowWindow(window, command);
     }
-    // WS_EX_NOACTIVATE alone does not prevent an explicit ShowWindow command
-    // from attempting activation. Use the API's nonactivating show modes.
-    // Maximize/restore is applied only when the user actually activates Studio;
-    // until then, keep the window's existing geometry and the user's input.
-    return ShowWindow(window, backgroundShowCommand(window, command));
+    const int showCommand = backgroundShowCommand(window, command);
+    if (command == SW_SHOWMAXIMIZED)
+        maximizeBackgroundWindow(window);
+    return ShowWindow(window, showCommand);
 }
 
 static BOOL WINAPI launchSetWindowPlacement(HWND window, const WINDOWPLACEMENT* placement)
@@ -231,12 +245,14 @@ static BOOL WINAPI launchSetWindowPlacement(HWND window, const WINDOWPLACEMENT* 
     const bool blocked = !(placement && restoresUserForeground(window, int(placement->showCmd)))
         && backgroundRequest();
     const BackgroundWindowChange change(blocked);
-    // Qt also restores windows through this API. Preserve its placement data,
-    // with the same deferred activation policy as ShowWindow.
     if (!blocked || !placement) return SetWindowPlacement(window, placement);
     WINDOWPLACEMENT background = *placement;
+    const bool maximize = int(background.showCmd) == SW_SHOWMAXIMIZED;
     background.showCmd = backgroundShowCommand(window, int(background.showCmd));
-    return SetWindowPlacement(window, &background);
+    const BOOL ok = SetWindowPlacement(window, &background);
+    if (ok && maximize)
+        maximizeBackgroundWindow(window);
+    return ok;
 }
 
 static BOOL WINAPI launchDestroyWindow(HWND window)

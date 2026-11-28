@@ -254,7 +254,7 @@ pub(super) fn spawn(executable: &Path, arguments: &[&OsStr]) -> Result<u32> {
     // Only ordinary Edit launches restore the Edit window's maximized state.
     // Test tasks restore their own instance-specific Studio layout.
     if studio_remembers_maximized() {
-        maximize_without_activation(pid);
+        std::thread::spawn(move || maximize_without_activation(pid));
     }
     Ok(pid)
 }
@@ -526,10 +526,11 @@ fn maximize_without_activation(pid: u32) {
             unsafe { EnumWindows(Some(visit), &mut search as *mut Search as isize) };
         }
         if !search.found.is_null() {
-            // Every show-style maximize activates the window. Setting the
-            // maximized style and the work-area frame directly does not.
             let window = search.found;
             let style = unsafe { GetWindowLongPtrW(window, GWL_STYLE) };
+            if style & WS_MAXIMIZE as isize != 0 {
+                return;
+            }
             unsafe { SetWindowLongPtrW(window, GWL_STYLE, style | WS_MAXIMIZE as isize) };
             let monitor = unsafe { MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST) };
             let mut info: MONITORINFO = unsafe { std::mem::zeroed() };

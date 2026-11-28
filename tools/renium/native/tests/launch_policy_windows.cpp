@@ -32,7 +32,18 @@ static HWND WINAPI fakeSetFocus(HWND) { ++focusCalls; return nullptr; }
 static HWND WINAPI fakeGetFocus() { return reinterpret_cast<HWND>(2); }
 static BOOL WINAPI fakeAttach(DWORD, DWORD, BOOL) { ++attachCalls; return TRUE; }
 static LONG_PTR WINAPI fakeGetStyle(HWND, int index) { return index == GWL_STYLE ? windowFlags : windowStyle; }
-static LONG_PTR WINAPI fakeSetStyle(HWND, int, LONG_PTR style) { const auto previous = windowStyle; windowStyle = style; return previous; }
+static LONG_PTR WINAPI fakeSetStyle(HWND, int index, LONG_PTR style) {
+    if (index == GWL_STYLE) { const auto previous = windowFlags; windowFlags = style; return previous; }
+    const auto previous = windowStyle; windowStyle = style; return previous;
+}
+static HMONITOR WINAPI fakeMonitorFromWindow(HWND, DWORD) { return reinterpret_cast<HMONITOR>(1); }
+static BOOL WINAPI fakeGetMonitorInfo(HMONITOR, LPMONITORINFO info) {
+    if (!info || info->cbSize < sizeof(MONITORINFO)) return FALSE;
+    info->rcMonitor = {0, 0, 1920, 1080};
+    info->rcWork = {0, 0, 1920, 1040};
+    info->dwFlags = MONITORINFOF_PRIMARY;
+    return TRUE;
+}
 static BOOL WINAPI fakeShow(HWND, int command) {
     ++showCalls; showCommand = command;
     nativeWindowChange();
@@ -46,8 +57,11 @@ static HANDLE WINAPI fakeGetProp(HWND, LPCWSTR) { return pendingShow; }
 static HANDLE WINAPI fakeRemoveProp(HWND, LPCWSTR) { HANDLE value = pendingShow; pendingShow = nullptr; return value; }
 static UINT WINAPI fakeRegisterMessage(LPCWSTR) { return WM_APP + 123; }
 static BOOL WINAPI fakePostMessage(HWND, UINT, WPARAM, LPARAM) { ++postedMessages; return TRUE; }
-static BOOL WINAPI fakePosition(HWND, HWND after, int, int, int, int, UINT flags) {
-    ++positionCalls; positionFlags = flags; positionAfter = after; return TRUE;
+static int positionX = 0, positionY = 0, positionW = 0, positionH = 0;
+static BOOL WINAPI fakePosition(HWND, HWND after, int x, int y, int w, int h, UINT flags) {
+    ++positionCalls; positionFlags = flags; positionAfter = after;
+    positionX = x; positionY = y; positionW = w; positionH = h;
+    return TRUE;
 }
 static WINDOWPLACEMENT appliedPlacement{};
 static BOOL WINAPI fakePlacement(HWND, const WINDOWPLACEMENT* placement) {
@@ -76,6 +90,8 @@ static HWND WINAPI fakeParent(HWND, HWND parent) {
 #define AttachThreadInput fakeAttach
 #define GetWindowLongPtrW fakeGetStyle
 #define SetWindowLongPtrW fakeSetStyle
+#define MonitorFromWindow fakeMonitorFromWindow
+#define GetMonitorInfoW fakeGetMonitorInfo
 #define ShowWindow fakeShow
 #define SetWindowPos fakePosition
 #define SetWindowPlacement fakePlacement
@@ -137,6 +153,9 @@ int main() {
     REQUIRE(foregroundCalls == 0 && focusCalls == 0 && attachCalls == 0);
     REQUIRE(launchShowWindow(reinterpret_cast<HWND>(3), SW_SHOWMAXIMIZED));
     REQUIRE(showCalls == 1 && foregroundCalls == 0 && windowStyle == 0);
+    REQUIRE((windowFlags & WS_MAXIMIZE) != 0);
+    REQUIRE(positionCalls == 1 && positionX == 0 && positionY == 0 && positionW == 1920 && positionH == 1040);
+    REQUIRE((positionFlags & SWP_NOACTIVATE) && (positionFlags & SWP_NOZORDER));
     REQUIRE(showCommand == SW_SHOWNA && pendingShow);
     REQUIRE(callbackActivation == 1 && callbackPositionAfter == HWND_BOTTOM);
     REQUIRE(callbackPositionFlags & SWP_NOACTIVATE);
@@ -148,6 +167,8 @@ int main() {
     REQUIRE(launchShowWindow(reinterpret_cast<HWND>(3), SW_SHOWMAXIMIZED));
     REQUIRE(callbackActivation == 1 && callbackPositionAfter == HWND_BOTTOM);
     REQUIRE(callbackPositionFlags & SWP_NOACTIVATE);
+    positionCalls = 0;
+    windowFlags = 0;
     observedForegroundPid = GetCurrentProcessId() + 1;
     // The user selects Studio from the taskbar: Windows activates it before
     // the foreground moves. From here Studio's own calls freeze the order
