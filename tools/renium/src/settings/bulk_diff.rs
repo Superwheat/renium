@@ -2,7 +2,6 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use ahash::{AHashMap, AHashSet};
 use anyhow::{Context, Result};
-use rayon::prelude::*;
 use rbx_dom_weak::types::VariantType as RbxVariantType;
 use rbx_reflection::{
     DataType as RbxDataType, PropertyKind as RbxPropertyKind,
@@ -6069,7 +6068,7 @@ mod tests {
         if state == 0 {
             state = 1;
         }
-        for chunk in raw.chunks_exact_mut(8) {
+        for chunk in raw.as_chunks_mut::<8>().0 {
             state ^= state >> 12;
             state ^= state << 25;
             state ^= state >> 27;

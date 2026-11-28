@@ -16,8 +16,8 @@ fn method_call(code: &[u8], address: u64) -> Option<(usize, u64)> {
     let mut registers = [None; 32];
     registers[0] = Some(Descriptor);
     registers[1] = Some(Instance);
-    for (index, bytes) in code.chunks_exact(4).enumerate() {
-        let word = u32::from_le_bytes(bytes.try_into().ok()?);
+    for (index, bytes) in code.as_chunks::<4>().0.iter().enumerate() {
+        let word = u32::from_le_bytes(*bytes);
         let dst = (word & 31) as usize;
         let base = ((word >> 5) & 31) as usize;
         if word & 0xffe0ffe0 == 0xaa0003e0 {
@@ -67,9 +67,11 @@ fn validate_member_caller(code: &[u8]) -> bool {
     ];
     code.windows(sequence.len() * 4).step_by(4).any(|bytes| {
         bytes
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .zip(sequence)
-            .all(|(bytes, word)| u32::from_le_bytes(bytes.try_into().unwrap()) == word)
+            .all(|(bytes, word)| u32::from_le_bytes(*bytes) == word)
     })
 }
 

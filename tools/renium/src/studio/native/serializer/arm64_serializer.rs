@@ -43,9 +43,9 @@ impl Code<'_> {
 
     pub fn callers(&self, targets: &[u64]) -> BTreeMap<u64, BTreeSet<u64>> {
         let mut found = BTreeMap::<u64, BTreeSet<u64>>::new();
-        for (index, bytes) in self.bytes.chunks_exact(4).enumerate() {
+        for (index, bytes) in self.bytes.as_chunks::<4>().0.iter().enumerate() {
             let site = self.address + index as u64 * 4;
-            let word = u32::from_le_bytes(bytes.try_into().unwrap());
+            let word = u32::from_le_bytes(*bytes);
             if let Some(target) = branch(word, site).filter(|target| targets.contains(target))
                 && let Some(caller) = self.containing(site)
                 && caller != target
@@ -169,8 +169,8 @@ impl Flow {
 fn receiver_calls(bytes: &[u8], address: u64, targets: &[u64]) -> bool {
     let mut flow = Flow::new();
     let mut found = BTreeSet::new();
-    for (index, bytes) in bytes.chunks_exact(4).enumerate() {
-        let word = u32::from_le_bytes(bytes.try_into().unwrap());
+    for (index, bytes) in bytes.as_chunks::<4>().0.iter().enumerate() {
+        let word = u32::from_le_bytes(*bytes);
         let site = address + index as u64 * 4;
         if word == 0xd65f_03c0 {
             break;
@@ -201,8 +201,8 @@ pub(super) fn constructor(bytes: &[u8], address: u64, table: u64) -> bool {
     let mut flow = Flow::new();
     let mut counts = false;
     let mut vptr = false;
-    for (index, bytes) in bytes.chunks_exact(4).enumerate() {
-        let word = u32::from_le_bytes(bytes.try_into().unwrap());
+    for (index, bytes) in bytes.as_chunks::<4>().0.iter().enumerate() {
+        let word = u32::from_le_bytes(*bytes);
         let site = address + index as u64 * 4;
         if word == 0xd65f_03c0 {
             break;
@@ -249,8 +249,8 @@ pub(super) fn factory(bytes: &[u8], address: u64, constructor: u64, allocator: u
     let mut flow = Flow::new();
     let mut allocated = false;
     let mut constructed = false;
-    for (index, bytes) in bytes.chunks_exact(4).enumerate() {
-        let word = u32::from_le_bytes(bytes.try_into().unwrap());
+    for (index, bytes) in bytes.as_chunks::<4>().0.iter().enumerate() {
+        let word = u32::from_le_bytes(*bytes);
         let site = address + index as u64 * 4;
         if word == 0xd65f_03c0 {
             break;

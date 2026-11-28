@@ -21,15 +21,17 @@ pub(crate) fn observe_terrain(
         "Invalid Studio DataModel inventory"
     );
     let matches: Vec<_> = contexts
-        .chunks_exact(64)
-        .filter(|context| resolve_path(&memory, context, relay_path, &[]).is_ok())
+        .as_chunks::<64>()
+        .0
+        .iter()
+        .filter(|context| resolve_path(&memory, context.as_slice(), relay_path, &[]).is_ok())
         .collect();
     anyhow::ensure!(
         matches.len() == 1,
         "Terrain relay must identify exactly one Studio DataModel ({} matches)",
         matches.len()
     );
-    let context = matches[0];
+    let context = matches[0].as_slice();
     let (relay, _) = prepare(
         pid,
         title,

@@ -100,7 +100,7 @@ int main() {
     unsigned rollbacks = 0;
     renium_history::registrations.emplace(token, renium_history::Registration{
         &history, reinterpret_cast<std::uintptr_t>(shared.instance), weak,
-        [&] { ++rollbacks; write->Rollback(); }, [write] { write->Check(); }, true});
+        [&] { ++rollbacks; write->Rollback(); }, [write] { write->Check(); }, true, {}});
     renium_history::originalFinish = [](void* target, std::string*, std::uint32_t, renium_history::Options*) {
         ++*static_cast<int*>(target);
     };
@@ -114,7 +114,7 @@ int main() {
     terrain.smooth = write->writtenSmooth; terrain.physics = "rebuilt cache";
     renium_history::registrations.emplace(token, renium_history::Registration{
         &history, reinterpret_cast<std::uintptr_t>(shared.instance), weak,
-        [&] { ++rollbacks; write->Rollback(); }, [write] { write->Check(); }, true});
+        [&] { ++rollbacks; write->Rollback(); }, [write] { write->Check(); }, true, {}});
     renium_history::ReniumHistoryFinish(&history, &token, 1, &options);
     assert(history == 2 && rollbacks == 1 && !renium_history::registrations.contains(token));
     assert(terrain.smooth == write->writtenSmooth && terrain.physics == "rebuilt cache");
@@ -128,7 +128,7 @@ int main() {
     terrain.physicsSetCalled = false;
     renium_history::registrations.emplace(token, renium_history::Registration{
         &history, reinterpret_cast<std::uintptr_t>(shared.instance), weak,
-        [&] { ++rollbacks; write->Rollback(); }, [write] { write->Check(); }, true});
+        [&] { ++rollbacks; write->Rollback(); }, [write] { write->Check(); }, true, {}});
     renium_history::ReniumHistoryFinish(&history, &token, 1, &options);
     assert(history == 3 && rollbacks == 1 && !renium_history::registrations.contains(token));
     assert(terrain.physicsSetCalled && terrain.physicsReadsBeforeSet == 0);
@@ -216,7 +216,7 @@ int main() {
     terrain.acquisition = "Custom";
     const auto modelAddr = reinterpret_cast<std::uintptr_t>(shared.instance);
     renium_history::registrations.emplace(token, renium_history::Registration{
-        &history, modelAddr, weak, {}, {}, false});
+        &history, modelAddr, weak, {}, {}, false, {}});
     const auto baseProbe = renium_terrain::Apply(
         &terrain, model, modelAddr, makePayload({}, 4, "", ""), readMem);
     assert(!baseProbe.changed);
@@ -240,7 +240,7 @@ int main() {
     terrain.smooth = Grid(1);
     terrain.physics = "pre-tx physics";
     renium_history::registrations.emplace(token, renium_history::Registration{
-        &history, modelAddr, weak, {}, {}, false});
+        &history, modelAddr, weak, {}, {}, false, {}});
     const auto base2 = renium_terrain::Apply(
         &terrain, model, modelAddr, makePayload({}, 4, "", ""), readMem);
     const auto w1 = renium_terrain::Apply(
@@ -280,7 +280,7 @@ int main() {
     terrain.physics = "two physics";
     terrain.acquisition = "Custom";
     renium_history::registrations.emplace(token, renium_history::Registration{
-        &history, modelAddr, weak, {}, {}, false});
+        &history, modelAddr, weak, {}, {}, false, {}});
     const auto p3 = renium_terrain::Apply(&terrain, model, modelAddr, makePayload({}, 4, "", ""), readMem);
     renium_terrain::Apply(&terrain, model, modelAddr, makePayload(p3.fingerprint, 8, "", ""), readMem);
     // Simulate Luau FillRegion removing chunk (1,0,0).
@@ -295,7 +295,7 @@ int main() {
     terrain.smooth = gTwo;
     terrain.physics = "two physics";
     renium_history::registrations.emplace(token, renium_history::Registration{
-        &history, modelAddr, weak, {}, {}, false});
+        &history, modelAddr, weak, {}, {}, false, {}});
     const auto p4 = renium_terrain::Apply(&terrain, model, modelAddr, makePayload({}, 4, "", ""), readMem);
     renium_terrain::Apply(&terrain, model, modelAddr, makePayload(p4.fingerprint, 8, "", ""), readMem);
     terrain.smooth = gOutside;

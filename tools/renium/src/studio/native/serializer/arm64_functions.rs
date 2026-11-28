@@ -317,8 +317,10 @@ impl<C: FnMut(u64) -> Option<Vec<u8>>, D: FnMut(usize) -> Option<u64>> Analysis<
             return None;
         }
         let words = bytes
-            .chunks_exact(4)
-            .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|b| u32::from_le_bytes(*b))
             .collect::<Vec<_>>();
         let index = |pc: u64| {
             usize::try_from(pc.checked_sub(entry)?)
@@ -626,8 +628,10 @@ mod tests {
             Some(0x140)
         );
         let at = moved
-            .chunks_exact(4)
-            .position(|b| b == 0xaa0203e1u32.to_le_bytes())
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .position(|b| *b == 0xaa0203e1u32.to_le_bytes())
             .unwrap()
             * 4;
         moved[at..at + 4].copy_from_slice(&0xaa0303e1u32.to_le_bytes());

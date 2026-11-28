@@ -10506,6 +10506,7 @@ mod saved_field_review_tests {
         push_individual_fields(true);
     }
 
+    #[cfg(not(target_os = "macos"))]
     fn push_individual_fields(fail: bool) {
         use crate::editor::native_roots::RECORDED_WRITES;
         let root = project_with_threshold_zero("count-individual-writes");

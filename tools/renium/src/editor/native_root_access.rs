@@ -7,7 +7,7 @@ use std::time::Duration;
 
 pub(super) enum Property {
     #[cfg(any(windows, target_os = "macos"))]
-    Engine(serializer::NativeProperty),
+    Engine(Box<serializer::NativeProperty>),
     #[cfg(test)]
     Test {
         class: String,
@@ -76,7 +76,7 @@ impl Property {
 
 pub(super) enum Terrain {
     #[cfg(any(windows, target_os = "macos"))]
-    Engine(serializer::NativeTerrain),
+    Engine(Box<serializer::NativeTerrain>),
     #[cfg(test)]
     Test {
         identity: String,
@@ -203,6 +203,7 @@ pub(super) fn prepare_property(
     #[cfg(any(windows, target_os = "macos"))]
     {
         serializer::prepare_property(pid, title, segments, ordinals, name, timeout)
+            .map(Box::new)
             .map(Property::Engine)
     }
     #[cfg(not(any(windows, target_os = "macos")))]
@@ -230,7 +231,9 @@ pub(super) fn prepare_terrain(
     }
     #[cfg(any(windows, target_os = "macos"))]
     {
-        serializer::prepare_terrain(pid, title, segments, ordinals, timeout).map(Terrain::Engine)
+        serializer::prepare_terrain(pid, title, segments, ordinals, timeout)
+            .map(Box::new)
+            .map(Terrain::Engine)
     }
     #[cfg(not(any(windows, target_os = "macos")))]
     {

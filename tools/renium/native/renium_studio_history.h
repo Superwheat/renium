@@ -432,7 +432,7 @@ static void Register(const Binding& binding, void* history, std::uintptr_t model
         throw std::runtime_error("Studio history registration targets another engine binding");
     }
     std::lock_guard lock(registrationsMutex);
-    const auto result = registrations.emplace(std::move(token), Registration{history, model, std::make_shared<WeakOwner>(modelOwner), {}, {}, false});
+    const auto result = registrations.emplace(std::move(token), Registration{history, model, std::make_shared<WeakOwner>(modelOwner), {}, {}, false, {}});
     if (!result.second && result.first->second.history != history)
         throw std::runtime_error("Studio history token is already registered");
 }

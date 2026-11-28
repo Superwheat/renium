@@ -1097,7 +1097,7 @@ fn record_pipelined(
                 let mut frame = shown()?;
                 options.cost.add(capture_started);
                 if options.bgra {
-                    for pixel in frame.2.chunks_exact_mut(4) {
+                    for pixel in frame.2.as_chunks_mut::<4>().0 {
                         pixel.swap(0, 2);
                     }
                 }
@@ -1206,8 +1206,8 @@ fn sampled_rows(frame: &Frame) -> u64 {
         let Some(row) = frame.2.get(y * width * 4..(y + 1) * width * 4) else {
             break;
         };
-        for word in row.chunks_exact(8) {
-            let word = u64::from_le_bytes(<[u8; 8]>::try_from(word).unwrap_or_default());
+        for word in row.as_chunks::<8>().0 {
+            let word = u64::from_le_bytes(*word);
             hash = (hash ^ word).wrapping_mul(0x9E37_79B9_7F4A_7C15);
         }
     }

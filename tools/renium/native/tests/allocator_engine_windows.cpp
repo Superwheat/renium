@@ -47,6 +47,6 @@ extern "C" __declspec(dllexport) std::uintptr_t EngineHistoryPredecessor(renium_
     installed = binding;
     originalFinish = reinterpret_cast<Finish>(&EngineFinish);
     registrations.clear();
-    if (active) registrations.emplace("pending", Registration{nullptr, 0, std::make_shared<WeakOwner>(&owner), {}, {}, false});
+    if (active) registrations.emplace("pending", Registration{nullptr, 0, std::make_shared<WeakOwner>(&owner), {}, {}, false, {}});
     return reinterpret_cast<std::uintptr_t>(&ReniumHistoryFinish);
 }

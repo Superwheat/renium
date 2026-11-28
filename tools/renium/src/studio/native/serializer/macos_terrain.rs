@@ -13,8 +13,8 @@ fn copy_calls(code: &[u8], fields: &[usize]) -> Option<(usize, usize, usize)> {
     let mut getter = None;
     let mut setter = None;
     let mut temporary = None;
-    for bytes in code.chunks_exact(4) {
-        let word = u32::from_le_bytes(bytes.try_into().ok()?);
+    for bytes in code.as_chunks::<4>().0 {
+        let word = u32::from_le_bytes(*bytes);
         let base = ((word >> 5) & 31) as usize;
         if word == 0xd65f03c0 {
             return getter.zip(setter).and_then(|((field, get), (other, set))| {

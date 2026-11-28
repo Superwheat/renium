@@ -1343,7 +1343,7 @@ impl Coordinator {
         (held, paths): (HeldFiles, Vec<PathBuf>),
     ) -> Result<()> {
         let HeldFiles {
-            mut entry,
+            entry,
             stage,
             editor,
             synced,
@@ -1356,6 +1356,8 @@ impl Coordinator {
             record.studio_checkpoint = None;
             log_reconcile_timing("held baseline as the last sync", phase);
         }
+        #[cfg(windows)]
+        let mut entry = entry;
         #[cfg(windows)]
         if let Some(relay) = entry.relay.take() {
             bridge

@@ -4,7 +4,7 @@ use super::*;
 use crate::editor::review::{
     is_engine_managed_editor_property, is_externally_managed_editor_property,
 };
-#[cfg(any(windows, target_os = "macos", test))]
+#[cfg(any(windows, test))]
 use crate::editor::types::EditorAdditiveRootReceipt;
 use crate::editor::types::{
     EditorNativeAlias, EditorNativeBatch, EditorNativeBinding, EditorNativeClass, EditorNativePlan,
@@ -125,7 +125,9 @@ fn import_identity_tree_preserves_duplicate_ordinals_and_omits_retained_payloads
     let receipt = instance_identities(&dom, &[retained, root], &ids, &HashSet::from([1]))?.unwrap();
     let rows = base64::decode(&receipt.nodes)?;
     let values = rows
-        .chunks_exact(20)
+        .as_chunks::<20>()
+        .0
+        .iter()
         .map(|row| {
             let word =
                 |offset| u32::from_le_bytes(row[offset..offset + 4].try_into().unwrap()) as usize;
@@ -400,7 +402,7 @@ fn import_identity_tree_covers_a_subtree_across_native_batches() -> Result<()> {
     let identities = groups[0].instance_identities.as_ref().unwrap();
     let rows = base64::decode(&identities.nodes)?;
     assert_eq!(rows.len(), ids.len() * 20);
-    for (index, row) in rows.chunks_exact(20).enumerate() {
+    for (index, row) in rows.as_chunks::<20>().0.iter().enumerate() {
         let word =
             |offset| u32::from_le_bytes(row[offset..offset + 4].try_into().unwrap()) as usize;
         let (name, class, id) = if index == 0 {
@@ -478,7 +480,9 @@ fn ordinary_payload_receipt_preserves_complete_preorder_and_keeps_special_classe
     let receipt = expected_structure(&dom, dom.root_ref()).unwrap().unwrap();
     let nodes = base64::decode(&receipt.nodes).unwrap();
     let actual = nodes
-        .chunks_exact(12)
+        .as_chunks::<12>()
+        .0
+        .iter()
         .map(|row| {
             let index =
                 |offset| u32::from_le_bytes(row[offset..offset + 4].try_into().unwrap()) as usize;
@@ -1076,7 +1080,7 @@ fn encode_services_payload(
     };
     let mut batches = Vec::with_capacity(encoded.len());
     let mut bindings = Vec::new();
-    #[cfg(any(windows, target_os = "macos", test))]
+    #[cfg(any(windows, test))]
     let mut additive_roots = Vec::with_capacity(additive_root_refs.len());
     let mut aliases = Vec::new();
     let mut first_ordinals = HashMap::new();
@@ -1125,7 +1129,7 @@ fn encode_services_payload(
                 }
             }
         }
-        #[cfg(any(windows, target_os = "macos", test))]
+        #[cfg(any(windows, test))]
         for (referent, class_name, batch_ordinal) in batch_additive {
             if let Some((service, settings_id)) = additive_root_refs.get(&referent)
                 && let Some(&index) = class_indices.get(class_name.as_str())
@@ -1142,7 +1146,7 @@ fn encode_services_payload(
                 });
             }
         }
-        #[cfg(not(any(windows, target_os = "macos", test)))]
+        #[cfg(not(any(windows, test)))]
         let _ = (&batch_additive, &paths);
         for class in &batch_classes {
             offsets[class_indices[class.name.as_str()]] += class.count;
@@ -1172,9 +1176,9 @@ fn encode_services_payload(
                 classes,
                 aliases,
             },
-            #[cfg(any(windows, target_os = "macos", test))]
+            #[cfg(any(windows, test))]
             batches,
-            #[cfg(any(windows, target_os = "macos", test))]
+            #[cfg(any(windows, test))]
             additive_roots,
         },
         instance_count,

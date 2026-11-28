@@ -213,8 +213,8 @@ fn referenced_fields(code: &[u8]) -> HashSet<usize> {
     let mut vectors = [None; 32];
     let mut copied = [None; 24];
     let mut fields = HashSet::new();
-    for bytes in code.chunks_exact(4) {
-        let word = u32::from_le_bytes(bytes.try_into().unwrap());
+    for bytes in code.as_chunks::<4>().0 {
+        let word = u32::from_le_bytes(*bytes);
         let base = ((word >> 5) & 31) as usize;
         if word & 0xffc00000 == 0xf9400000 && registers[base] == Some(Argument::Descriptor) {
             let field = ((word >> 10) & 4095) as usize * 8;
@@ -612,7 +612,9 @@ fn member_descriptors(
     )?;
     let mut pending = Vec::new();
     let candidates = headers
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|headers| {
             headers
                 .iter()

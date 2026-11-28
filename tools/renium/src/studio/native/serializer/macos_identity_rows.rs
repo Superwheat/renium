@@ -17,7 +17,7 @@ pub(super) fn decode_identities(rows: &[u8]) -> Result<HashMap<String, UniqueId>
         nil: 0,
         duplicates: 0,
     };
-    for row in rows.chunks_exact(64) {
+    for row in rows.as_chunks::<64>().0 {
         let word = |at| u32::from_le_bytes(row[at..at + 4].try_into().unwrap());
         // The getter stores four LE words in display order, not an LE u64.
         let id = UniqueId::new(

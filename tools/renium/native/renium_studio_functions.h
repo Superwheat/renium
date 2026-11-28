@@ -532,6 +532,9 @@ __declspec(noinline) inline DWORD GuardYield(YieldInvocation* call) {
 template<class Read>
 std::shared_ptr<Completion> Begin(void* target, std::shared_ptr<void> hold,
     const char* bytes, std::size_t size, Read read, std::string third = {}) {
+#ifndef _WIN32
+    (void)third;
+#endif
     ValidateCallContract(bytes, size);
     Input input{};
     if (size < sizeof(input)) throw std::runtime_error("Truncated function request");

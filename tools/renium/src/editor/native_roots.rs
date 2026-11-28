@@ -1190,6 +1190,7 @@ fn apply_write(
                     title,
                     std::time::Duration::from_secs(3),
                 )
+                .map(Box::new)
                 .map(access::Terrain::Engine)?
         } else {
             access::prepare_terrain(
@@ -1223,6 +1224,7 @@ fn apply_write(
                     property_name,
                     std::time::Duration::from_secs(2),
                 )
+                .map(Box::new)
                 .map(access::Property::Engine)
         } else {
             access::prepare_property(

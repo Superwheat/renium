@@ -20,8 +20,8 @@ fn voxel_playback(code: &[u8], address: u64) -> bool {
     let mut grid_call = false;
     let mut voxel_call = false;
     let mut loop_branch = false;
-    for (offset, bytes) in code.chunks_exact(4).enumerate() {
-        let word = u32::from_le_bytes(bytes.try_into().unwrap());
+    for (offset, bytes) in code.as_chunks::<4>().0.iter().enumerate() {
+        let word = u32::from_le_bytes(*bytes);
         let dst = (word & 31) as usize;
         let base = ((word >> 5) & 31) as usize;
         if word & 0xffe0ffe0 == 0xaa0003e0 {
@@ -100,8 +100,8 @@ fn discover(image: &MachImage<'_>, finish: u64) -> Result<u64> {
         if depth >= 8 {
             continue;
         }
-        for (offset, bytes) in code.chunks_exact(4).enumerate() {
-            let word = u32::from_le_bytes(bytes.try_into().unwrap());
+        for (offset, bytes) in code.as_chunks::<4>().0.iter().enumerate() {
+            let word = u32::from_le_bytes(*bytes);
             if word & 0x7c000000 == 0x14000000 {
                 let target = (address + offset as u64 * 4)
                     .wrapping_add_signed(((word << 6) as i32 >> 4) as i64);
@@ -116,8 +116,8 @@ fn discover(image: &MachImage<'_>, finish: u64) -> Result<u64> {
         "Studio voxel history playback is missing or ambiguous"
     );
     let target = found[0];
-    for bytes in function(image, target).unwrap()[..16].chunks_exact(4) {
-        let word = u32::from_le_bytes(bytes.try_into().unwrap());
+    for bytes in function(image, target).unwrap()[..16].as_chunks::<4>().0 {
+        let word = u32::from_le_bytes(*bytes);
         anyhow::ensure!(
             word & 0xffc003ff == 0xd10003ff || word & 0xffc003e0 == 0xa90003e0,
             "Voxel playback prologue cannot be relocated"
