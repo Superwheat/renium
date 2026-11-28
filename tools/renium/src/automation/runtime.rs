@@ -1188,12 +1188,13 @@ fn close_studio(
 /// file or place `--place` pins, Live Sync's place, the project's bound ids,
 /// the place last opened or closed, then Live Sync's paired file. `None`
 /// leaves the project's place file. `clients` are the Studios connected now.
-fn reopen_target(
+fn reopen_target_with(
     context: &automation::BoundContext,
     parameters: &Value,
     state: &automation::State,
     clients: &[Value],
-) -> Result<Option<(automation::StudioReopenTarget, &'static str)>> {
+    lookup: &mut dyn FnMut(i64) -> Result<i64>,
+) -> Result<Option<(automation::StudioReopenTarget, &'static str, bool)>> {
     let text = |key: &str| parameters.get(key).and_then(Value::as_str);
     let file_target = |file: &str| automation::StudioReopenTarget {
         file: Some(crate::system::files::place_file_path(&bound_context::path(
@@ -1203,25 +1204,40 @@ fn reopen_target(
         game_id: None,
         place_id: None,
     };
-    let place_target = |place: &str,
-                        pass: &str|
-     -> Result<Option<automation::StudioReopenTarget>> {
-        let Some((game_id, place_id)) = automation::published_place(place) else {
-            return Ok(None);
+    let mut place_target =
+        |place: &str, pass: &str| -> Result<Option<(automation::StudioReopenTarget, bool)>> {
+            let Some((game_id, place_id)) = automation::published_place(place) else {
+                return Ok(None);
+            };
+            let (game_id, from_lookup) =
+                match game_id.or_else(|| known_universe(place_id, context, state, clients)) {
+                    Some(game_id) => (game_id, false),
+                    None => match lookup(place_id) {
+                        Ok(game_id) if game_id > 0 => {
+                            state.remember_universe(place_id, game_id);
+                            (game_id, true)
+                        }
+                        Ok(game_id) => {
+                            return Err(automation::unknown_universe_error(
+                                place_id,
+                                pass,
+                                &anyhow::anyhow!("Roblox returned invalid universe id {game_id}"),
+                            ));
+                        }
+                        Err(error) => {
+                            return Err(automation::unknown_universe_error(place_id, pass, &error));
+                        }
+                    },
+                };
+            Ok(Some((
+                automation::StudioReopenTarget {
+                    file: None,
+                    game_id: Some(game_id),
+                    place_id: Some(place_id),
+                },
+                from_lookup,
+            )))
         };
-        let game_id = game_id
-            .or_else(|| known_universe(place_id, context, state, clients))
-            .with_context(|| {
-                format!(
-                    "Renium does not know the universe of place {place_id}; pass {pass}UNIVERSE_ID:{place_id}."
-                )
-            })?;
-        Ok(Some(automation::StudioReopenTarget {
-            file: None,
-            game_id: Some(game_id),
-            place_id: Some(place_id),
-        }))
-    };
     let place_id = context.place_id.filter(|id| *id > 0);
     let bound = match (context.game_id.filter(|id| *id > 0), place_id) {
         (Some(game_id), Some(place_id)) => Some((game_id, place_id)),
@@ -1229,24 +1245,26 @@ fn reopen_target(
             .filter(|(_, selected)| place_id.is_none_or(|place_id| place_id == *selected)),
     };
     Ok(if let Some(file) = text("file") {
-        Some((file_target(file), "given"))
+        Some((file_target(file), "given", false))
     } else if let Some(place) = text("place") {
-        let target = place_target(place, "")?.context("Not a PLACE_ID or UNIVERSE_ID:PLACE_ID")?;
-        Some((target, "given"))
+        let (target, from_lookup) =
+            place_target(place, "")?.context("Not a PLACE_ID or UNIVERSE_ID:PLACE_ID")?;
+        Some((target, "given", from_lookup))
     } else if let Some(pin) = text("pin") {
-        let target = place_target(pin, "--place ")?.unwrap_or_else(|| file_target(pin));
-        Some((target, "--place"))
+        let (target, from_lookup) =
+            place_target(pin, "--place ")?.unwrap_or_else(|| (file_target(pin), false));
+        Some((target, "--place", from_lookup))
     } else if let Some(target) = state.live_sync().saved_studio_target(context)? {
-        Some((target, "live sync"))
+        Some((target, "live sync", false))
     } else if let Some((game_id, place_id)) = bound {
         let target = automation::StudioReopenTarget {
             file: None,
             game_id: Some(game_id),
             place_id: Some(place_id),
         };
-        Some((target, "bound"))
+        Some((target, "bound", false))
     } else if let Some(target) = state.studio_target(context) {
-        Some((target, "remembered"))
+        Some((target, "remembered", false))
     } else {
         state.live_sync().saved_local_file(context)?.map(|file| {
             let target = automation::StudioReopenTarget {
@@ -1254,7 +1272,7 @@ fn reopen_target(
                 game_id: None,
                 place_id: None,
             };
-            (target, "paired file")
+            (target, "paired file", false)
         })
     })
 }
@@ -1267,7 +1285,25 @@ fn check_open(
     state: &automation::State,
     clients: &[Value],
 ) -> Result<Value> {
-    let Some((target, reason)) = reopen_target(context, parameters, state, clients)? else {
+    check_open_with(
+        context,
+        parameters,
+        state,
+        clients,
+        &mut automation::lookup_universe_for_place,
+    )
+}
+
+fn check_open_with(
+    context: &automation::BoundContext,
+    parameters: &Value,
+    state: &automation::State,
+    clients: &[Value],
+    lookup: &mut dyn FnMut(i64) -> Result<i64>,
+) -> Result<Value> {
+    let Some((target, reason, _)) =
+        reopen_target_with(context, parameters, state, clients, lookup)?
+    else {
         let project = Path::new(&context.project);
         let _selection =
             crate::app::context::select_automation_for_thread(None, project.to_path_buf(), None);
@@ -1289,7 +1325,11 @@ fn check_open(
 /// What `ro --check` answers when no daemon runs: what `ro` would open with
 /// no Studio connected, read from the project's files without writing any.
 /// `"daemon": false` says that no open Studio was considered.
-pub(crate) fn offline_open_check(project: Option<&Path>, parameters: &Value) -> Result<Value> {
+pub(crate) fn offline_open_check_with(
+    project: Option<&Path>,
+    parameters: &Value,
+    lookup: &mut dyn FnMut(i64) -> Result<i64>,
+) -> Result<Value> {
     let state = automation::State::default();
     let scope = crate::daemon::bind_scope(op::STUDIO_OPEN, parameters);
     let request = crate::daemon::bind_request(crate::daemon::daemon_project_root(project), &scope)?;
@@ -1299,7 +1339,7 @@ pub(crate) fn offline_open_check(project: Option<&Path>, parameters: &Value) -> 
         .as_u64()
         .and_then(|id| state.context(id))
         .context("The project bound without a context")?;
-    let mut answer = check_open(&context, parameters, &state, &[])?;
+    let mut answer = check_open_with(&context, parameters, &state, &[], lookup)?;
     answer["daemon"] = json!(false);
     Ok(answer)
 }
@@ -1310,11 +1350,29 @@ fn open_studio(
     state: &automation::State,
     bridge: &BridgeServer,
 ) -> Result<Value> {
+    open_studio_with(
+        context,
+        parameters,
+        state,
+        bridge,
+        &mut automation::lookup_universe_for_place,
+    )
+}
+
+fn open_studio_with(
+    context: &automation::BoundContext,
+    parameters: &Value,
+    state: &automation::State,
+    bridge: &BridgeServer,
+    lookup: &mut dyn FnMut(i64) -> Result<i64>,
+) -> Result<Value> {
     let clients = bridge.list_bridge_clients();
     if parameters.get("check").and_then(Value::as_bool) == Some(true) {
-        return check_open(context, parameters, state, &clients);
+        return check_open_with(context, parameters, state, &clients, lookup);
     }
-    let Some((target, reason)) = reopen_target(context, parameters, state, &clients)? else {
+    let Some((target, reason, from_lookup)) =
+        reopen_target_with(context, parameters, state, &clients, lookup)?
+    else {
         let project = Path::new(&context.project);
         let _selection =
             crate::app::context::select_automation_for_thread(None, project.to_path_buf(), None);
@@ -1335,9 +1393,11 @@ fn open_studio(
     };
     let mut result = reuse_or_launch(context, target.clone(), state, bridge, own)?;
     #[cfg(any(windows, target_os = "macos"))]
-    if own && universe_confirmed(&target, reason, own_place.as_ref(), &result) {
+    if own && (from_lookup || universe_confirmed(&target, reason, own_place.as_ref(), &result)) {
         state.remember_studio_target(context, target.clone());
     }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let _ = from_lookup;
     if let (false, "given", Some(game), Some(place)) =
         (own, reason, target.game_id, target.place_id)
     {
@@ -1561,6 +1621,7 @@ fn known_universe(
         .chain(saved)
         .chain([(context.game_id, context.place_id)])
         .find_map(|(game, place)| game.filter(|game| *game > 0 && place == Some(place_id)))
+        .or_else(|| state.remembered_universe(place_id))
         .or_else(|| {
             crate::project::experience::configured_universe(Path::new(&context.root), place_id)
                 .ok()
@@ -5092,7 +5153,8 @@ mod tests {
         };
         let check = |context: &automation::BoundContext, mut parameters: Value| {
             parameters["check"] = json!(true);
-            open_studio(context, &parameters, &state, &bridge)
+            let mut missing = |id: i64| anyhow::bail!("Roblox returned no universe for place {id}");
+            open_studio_with(context, &parameters, &state, &bridge, &mut missing)
         };
         let answer = check(&context, json!({})).unwrap();
         assert_eq!(answer["reason"], "project file");
@@ -5134,7 +5196,7 @@ mod tests {
             check(&context, json!({ "pin": "5" }))
                 .unwrap_err()
                 .to_string(),
-            "Renium does not know the universe of place 5; pass --place UNIVERSE_ID:5.",
+            "Renium does not know the universe of place 5 (Roblox returned no universe for place 5); pass --place UNIVERSE_ID:5.",
             "a pin whose universe nothing knows is refused, not passed over"
         );
         let answer = check(&context, json!({ "place": "99:5", "pin": "123" })).unwrap();
@@ -5143,7 +5205,7 @@ mod tests {
         let unknown = check(&context, json!({ "place": "5" })).unwrap_err();
         assert_eq!(
             unknown.to_string(),
-            "Renium does not know the universe of place 5; pass UNIVERSE_ID:5."
+            "Renium does not know the universe of place 5 (Roblox returned no universe for place 5); pass UNIVERSE_ID:5."
         );
         let mixed = automation::BoundContext {
             game_id: Some(10),
@@ -5578,16 +5640,18 @@ mod tests {
             None,
             "a typed universe no Studio confirmed is not stored"
         );
+        let mut missing = |id: i64| anyhow::bail!("Roblox returned no universe for place {id}");
         assert_eq!(
-            open_studio(
+            open_studio_with(
                 &context,
                 &json!({ "place": "7", "check": true }),
                 &state,
-                &bridge
+                &bridge,
+                &mut missing,
             )
             .unwrap_err()
             .to_string(),
-            "Renium does not know the universe of place 7; pass UNIVERSE_ID:7."
+            "Renium does not know the universe of place 7 (Roblox returned no universe for place 7); pass UNIVERSE_ID:7."
         );
         let _seven = connect(&bridge, 0, edit_info("seven", 7));
         let (_, confirmed) = ro(daemon, &placeless_universe, (None, false), Some("7"));
@@ -5605,6 +5669,134 @@ mod tests {
         for main in [manifest, placeless_universe] {
             std::fs::remove_dir_all(main.parent().unwrap()).unwrap();
         }
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn ro_looks_up_unknown_universe_and_remembers_it_for_later_calls() {
+        use crate::studio::bridge::routing_tests::fixture;
+        record_launches();
+        let state = automation::State::default();
+        let bridge = fixture();
+        let root = experience_project(
+            "ro-lookup-own",
+            json!({ "places": { "main": { "root": "main", "placeId": 1818 } } }),
+        );
+        let context = automation::BoundContext {
+            id: 0,
+            initialized: true,
+            project: root.join("renium.project.jsonc").display().to_string(),
+            root: root.display().to_string(),
+            experience: root.parent().unwrap().display().to_string(),
+            source: root.join("src").display().to_string(),
+            resource_lease: None,
+            place_id: Some(1818),
+            game_id: None,
+            selector: String::new(),
+            runtime_id: None,
+            plugin_build: None,
+            fingerprint: String::new(),
+        };
+
+        let calls = std::cell::Cell::new(0usize);
+        let mut lookup = |place_id: i64| -> Result<i64> {
+            calls.set(calls.get() + 1);
+            match place_id {
+                1818 => Ok(13058),
+                2020 => Ok(4040),
+                999999 => anyhow::bail!("Roblox returned HTTP 404: not found"),
+                other => anyhow::bail!("unexpected place {other}"),
+            }
+        };
+
+        let first = open_studio_with(
+            &context,
+            &json!({ "place": "1818" }),
+            &state,
+            &bridge,
+            &mut lookup,
+        )
+        .unwrap();
+        assert_eq!(calls.get(), 1);
+        assert_eq!(first["pid"], json!(std::process::id()));
+        assert_eq!(
+            automation::studio_target_for_root(&root),
+            Some(published(13058, 1818)),
+            "a universe resolved from Roblox for the project's own place is persisted"
+        );
+
+        let second = open_studio_with(
+            &context,
+            &json!({ "place": "1818", "check": true }),
+            &state,
+            &bridge,
+            &mut lookup,
+        )
+        .unwrap();
+        assert_eq!(calls.get(), 1, "second call asks Roblox nothing");
+        assert_eq!(
+            second["target"],
+            json!({ "gameId": 13058, "placeId": 1818 })
+        );
+
+        let fresh_state = automation::State::default();
+        let third = open_studio_with(
+            &context,
+            &json!({ "pin": "1818", "check": true }),
+            &fresh_state,
+            &bridge,
+            &mut lookup,
+        )
+        .unwrap();
+        assert_eq!(
+            calls.get(),
+            1,
+            "persisted studio-target answers even after restart"
+        );
+        assert_eq!(third["target"], json!({ "gameId": 13058, "placeId": 1818 }));
+
+        let other = open_studio_with(
+            &context,
+            &json!({ "place": "2020", "check": true }),
+            &state,
+            &bridge,
+            &mut lookup,
+        )
+        .unwrap();
+        assert_eq!(calls.get(), 2);
+        assert_eq!(other["target"], json!({ "gameId": 4040, "placeId": 2020 }));
+        let other_again = open_studio_with(
+            &context,
+            &json!({ "place": "2020", "check": true }),
+            &state,
+            &bridge,
+            &mut lookup,
+        )
+        .unwrap();
+        assert_eq!(
+            calls.get(),
+            2,
+            "daemon caches resolved non-own place universes too"
+        );
+        assert_eq!(
+            other_again["target"],
+            json!({ "gameId": 4040, "placeId": 2020 })
+        );
+
+        let failed = open_studio_with(
+            &context,
+            &json!({ "place": "999999", "check": true }),
+            &state,
+            &bridge,
+            &mut lookup,
+        )
+        .unwrap_err();
+        assert_eq!(
+            failed.to_string(),
+            "Renium does not know the universe of place 999999 (Roblox returned HTTP 404: not found); pass UNIVERSE_ID:999999."
+        );
+        assert_eq!(calls.get(), 3);
+        std::fs::remove_dir_all(root.parent().unwrap()).unwrap();
     }
 
     #[cfg(any(windows, target_os = "macos"))]
@@ -5767,8 +5959,11 @@ mod tests {
                     "{root:?} {pin:?} {target:?}"
                 );
             }
-            let offline =
-                offline_open_check(Some(root), &asked(root, (None, Some("10:4321"), true)));
+            let offline = offline_open_check_with(
+                Some(root),
+                &asked(root, (None, Some("10:4321"), true)),
+                &mut automation::lookup_universe_for_place,
+            );
             assert!(
                 offline.is_err_and(|error| error.to_string().contains("is owned by task task")),
                 "{root:?}"

@@ -1138,10 +1138,28 @@ fn open_place(
     check: bool,
     start: &Path,
 ) -> Result<Value> {
+    open_place_with(
+        place,
+        project,
+        in_project,
+        check,
+        start,
+        &mut crate::automation::lookup_universe_for_place,
+    )
+}
+
+fn open_place_with(
+    place: &StudioPlace,
+    project: Option<&Path>,
+    in_project: bool,
+    check: bool,
+    start: &Path,
+    lookup: &mut dyn FnMut(i64) -> Result<i64>,
+) -> Result<Value> {
     let mut parameters = place.parameters.clone();
     parameters["check"] = json!(check);
     if in_project && check {
-        return crate::automation::commands::reopen_check(project, parameters);
+        return crate::automation::commands::reopen_check_with(project, parameters, lookup);
     }
     if in_project {
         return crate::automation::commands::daemon_result(
@@ -1153,15 +1171,37 @@ fn open_place(
         );
     }
     let (game_id, place_id) = place.ids;
-    let game_id = game_id
-        .or_else(|| crate::automation::stored_universe(start, place_id))
-        .with_context(|| {
-            format!(
-                "Renium does not know the universe of place {place_id}; pass UNIVERSE_ID:{place_id}."
-            )
-        })?;
+    let (game_id, from_lookup) =
+        match game_id.or_else(|| crate::automation::stored_universe(start, place_id)) {
+            Some(game_id) => (game_id, false),
+            None => match lookup(place_id) {
+                Ok(game_id) if game_id > 0 => (game_id, true),
+                Ok(game_id) => {
+                    return Err(crate::automation::unknown_universe_error(
+                        place_id,
+                        "",
+                        &anyhow::anyhow!("Roblox returned invalid universe id {game_id}"),
+                    ));
+                }
+                Err(error) => {
+                    return Err(crate::automation::unknown_universe_error(
+                        place_id, "", &error,
+                    ));
+                }
+            },
+        };
     if check {
         return Ok(json!({ "ok": true, "target": { "gameId": game_id, "placeId": place_id } }));
+    }
+    if from_lookup && start.join(".renium").is_dir() {
+        let _ = crate::automation::write_studio_target_for_root(
+            start,
+            &crate::automation::StudioReopenTarget {
+                file: None,
+                game_id: Some(game_id),
+                place_id: Some(place_id),
+            },
+        );
     }
     match running_published_studio(game_id, place_id) {
         Some(running) => Ok(running),
@@ -1301,9 +1341,17 @@ mod studio_place_tests {
                 true => (Some(project.as_path()), project.as_path()),
                 false => (None, outside.as_path()),
             };
-            open_place(&place(argument, None), project, in_project, true, start)
-                .map(|answer| answer["target"].clone())
-                .map_err(|error| error.to_string())
+            let mut missing = |id: i64| anyhow::bail!("Roblox returned no universe for place {id}");
+            open_place_with(
+                &place(argument, None),
+                project,
+                in_project,
+                true,
+                start,
+                &mut missing,
+            )
+            .map(|answer| answer["target"].clone())
+            .map_err(|error| error.to_string())
         };
         let mut answers = vec![checked("123", false), checked("123", true)];
         let remembered = crate::automation::StudioReopenTarget {
@@ -1323,6 +1371,25 @@ mod studio_place_tests {
         answers.push(checked("123", false));
         experience(json!({ "root": "main", "placeId": 123 }));
         answers.extend([checked("123", false), checked("123", true)]);
+        let mut looked_up = 0usize;
+        let resolved = open_place_with(
+            &place("888", None),
+            None,
+            false,
+            true,
+            outside.as_path(),
+            &mut |id| {
+                looked_up += 1;
+                assert_eq!(id, 888);
+                Ok(4242)
+            },
+        )
+        .unwrap();
+        assert_eq!(looked_up, 1);
+        assert_eq!(
+            resolved["target"],
+            json!({ "gameId": 4242, "placeId": 888 })
+        );
         crate::daemon::TEST_DAEMON.set(None);
         assert_eq!(
             asked,
@@ -1336,7 +1403,8 @@ mod studio_place_tests {
             json!({ "ok": true, "alreadyOpen": true, "pid": 4, "runtimeId": "r4", "gameId": 10, "placeId": 123 })
         );
         let refusal = Err(
-            "Renium does not know the universe of place 123; pass UNIVERSE_ID:123.".to_string(),
+            "Renium does not know the universe of place 123 (Roblox returned no universe for place 123); pass UNIVERSE_ID:123."
+                .to_string(),
         );
         let expected = |game: i64, place: i64| Ok(json!({ "gameId": game, "placeId": place }));
         assert_eq!(

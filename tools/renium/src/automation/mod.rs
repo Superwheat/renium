@@ -329,6 +329,13 @@ mod studio_target_tests {
         };
         write_studio_target_for_root(&root, &target).unwrap();
         assert_eq!(studio_target_for_root(&root), Some(target));
+        assert_eq!(
+            parse_universe_lookup(1818, &json!({ "universeId": 13058 })).unwrap(),
+            13058
+        );
+        let null_err = parse_universe_lookup(1818, &json!({ "universeId": null })).unwrap_err();
+        assert!(null_err.to_string().contains("no universe for place 1818"));
+        assert!(parse_universe_lookup(1818, &json!({ "universeId": 0 })).is_err());
     }
 }
 
@@ -414,6 +421,41 @@ fn place_launch_key(target: &StudioReopenTarget) -> String {
     serde_json::to_string(target).unwrap_or_default()
 }
 
+pub(crate) fn parse_universe_lookup(place_id: i64, body: &Value) -> Result<i64> {
+    body.get("universeId")
+        .and_then(Value::as_i64)
+        .filter(|id| *id > 0)
+        .with_context(|| format!("Roblox returned no universe for place {place_id}: {body}"))
+}
+
+pub(crate) fn lookup_universe_for_place(place_id: i64) -> Result<i64> {
+    let url = format!("https://apis.roblox.com/universes/v1/places/{place_id}/universe");
+    let body =
+        crate::cloud::transport::fetch_public_json(&url, "studio-open").map_err(|failure| {
+            let detail = failure
+                .0
+                .d
+                .as_ref()
+                .and_then(|d| d.get("body"))
+                .filter(|b| !b.is_null());
+            match detail {
+                Some(body) => anyhow::anyhow!("{}: {body}", failure.0.m),
+                None => anyhow::anyhow!("{}", failure.0.m),
+            }
+        })?;
+    parse_universe_lookup(place_id, &body)
+}
+
+pub(crate) fn unknown_universe_error(
+    place_id: i64,
+    pass: &str,
+    lookup_error: &anyhow::Error,
+) -> anyhow::Error {
+    anyhow::anyhow!(
+        "Renium does not know the universe of place {place_id} ({lookup_error:#}); pass {pass}UNIVERSE_ID:{place_id}."
+    )
+}
+
 /// The universe a project's files record for a published place: Live Sync's
 /// place, the place last opened or closed, or a place its experience
 /// configures. What `rbx so` reads with no daemon running.
@@ -461,6 +503,7 @@ pub struct State {
     next_review: AtomicU64,
     contexts: Mutex<HashMap<u64, BoundContext>>,
     studio_reopen_targets: Mutex<HashMap<String, StudioReopenTarget>>,
+    resolved_universes: Mutex<HashMap<i64, i64>>,
     studio_launches: Mutex<HashMap<String, StudioLaunch>>,
     reviews: Mutex<HashMap<String, Review>>,
     available_update: Mutex<Option<String>>,
@@ -477,6 +520,7 @@ impl Default for State {
             next_review: AtomicU64::new(1),
             contexts: Mutex::new(HashMap::new()),
             studio_reopen_targets: Mutex::new(HashMap::new()),
+            resolved_universes: Mutex::new(HashMap::new()),
             studio_launches: Mutex::new(HashMap::new()),
             reviews: Mutex::new(HashMap::new()),
             available_update: Mutex::new(None),
@@ -565,6 +609,21 @@ impl State {
 
     pub fn studio_target(&self, context: &BoundContext) -> Option<StudioReopenTarget> {
         self.studio_target_for_project(Path::new(&context.project), Path::new(&context.root))
+    }
+
+    pub(crate) fn remember_universe(&self, place_id: i64, game_id: i64) {
+        if place_id > 0 && game_id > 0 {
+            self.resolved_universes
+                .lock_recover()
+                .insert(place_id, game_id);
+        }
+    }
+
+    pub(crate) fn remembered_universe(&self, place_id: i64) -> Option<i64> {
+        self.resolved_universes
+            .lock_recover()
+            .get(&place_id)
+            .copied()
     }
 
     pub(super) fn studio_target_for_project(

@@ -8,7 +8,7 @@ pub(crate) mod place_file;
 pub(crate) mod products;
 mod routes;
 mod servers;
-mod transport;
+pub(crate) mod transport;
 
 pub(crate) use discovery::{
     FetchRequest, LIVE_WAIT_DEFAULT_SECONDS, fetch_command, place_history_page, place_versions,

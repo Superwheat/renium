@@ -445,6 +445,18 @@ pub(crate) fn studio_reopen(args: StudioReopenArgs, project: Option<&Path>) -> R
 /// would open with no Studio connected, read from the project's files. It
 /// never starts a daemon.
 pub(crate) fn reopen_check(project: Option<&Path>, parameters: Value) -> Result<Value> {
+    reopen_check_with(
+        project,
+        parameters,
+        &mut crate::automation::lookup_universe_for_place,
+    )
+}
+
+pub(crate) fn reopen_check_with(
+    project: Option<&Path>,
+    parameters: Value,
+    lookup: &mut dyn FnMut(i64) -> Result<i64>,
+) -> Result<Value> {
     let root = daemon_project_root(project).unwrap_or(Path::new("."));
     match crate::daemon::try_scoped_daemon_control_request(
         op::STUDIO_OPEN,
@@ -452,7 +464,7 @@ pub(crate) fn reopen_check(project: Option<&Path>, parameters: Value) -> Result<
         parameters.clone(),
     )? {
         Some(answer) => Ok(answer),
-        None => crate::automation::runtime::offline_open_check(project, &parameters),
+        None => crate::automation::runtime::offline_open_check_with(project, &parameters, lookup),
     }
 }
 
@@ -1462,7 +1474,8 @@ mod open_check_tests {
         crate::daemon::TEST_DAEMON.set(Some(|_, _| Value::Null));
         let check = |target: Option<&str>| {
             let parameters = reopen_parameters(target.map(Path::new), Some(&root), true).unwrap();
-            reopen_check(Some(&root), parameters)
+            let mut missing = |id: i64| anyhow::bail!("Roblox returned no universe for place {id}");
+            reopen_check_with(Some(&root), parameters, &mut missing)
                 .map(|answer| (answer["reason"].clone(), answer["target"].clone()))
                 .map_err(|error| error.to_string())
         };
@@ -1490,7 +1503,8 @@ mod open_check_tests {
                 Ok((json!("given"), json!({ "gameId": 77, "placeId": 123 }))),
                 Ok((json!("given"), json!({ "gameId": 10, "placeId": 9 }))),
                 Err(
-                    "Renium does not know the universe of place 9; pass UNIVERSE_ID:9.".to_string()
+                    "Renium does not know the universe of place 9 (Roblox returned no universe for place 9); pass UNIVERSE_ID:9."
+                        .to_string()
                 ),
             ]
         );
