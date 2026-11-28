@@ -606,5 +606,118 @@ int main(int argc, char** argv) {
     try { gamepadCall(9, axisAddr, 12345, 1016, 0, nanAxes, sizeof(nanAxes)); }
     catch (const std::runtime_error&) { nanRefused = true; }
     Check(nanRefused);
+    {
+        struct FakeBuffer {
+            std::string content;
+            virtual ~FakeBuffer() = default;
+            virtual std::size_t Size() const { return content.size(); }
+            virtual const char* Data() const { return content.data(); }
+        };
+        struct FakeHttpStatusError : std::runtime_error {
+            std::shared_ptr<FakeBuffer> body;
+            int status;
+            FakeHttpStatusError(const std::string& msg, std::shared_ptr<FakeBuffer> b, int s)
+                : std::runtime_error(msg), body(std::move(b)), status(s) {}
+        };
+        struct FakeHttp {
+            std::string url;
+            int reqType = -1;
+            int extra = -1;
+            bool constructed = false;
+        };
+        static bool lastCompress = true;
+        static int dtorCalls = 0;
+        static int scenario = 0;
+        auto fakeCtor = +[](void* mem, const std::string* url, int reqType, int extra) {
+            auto* h = new (mem) FakeHttp{};
+            h->url = *url;
+            h->reqType = reqType;
+            h->extra = extra;
+            h->constructed = true;
+        };
+        auto fakeDtor = +[](void* mem) {
+            auto* h = static_cast<FakeHttp*>(mem);
+            Check(h->constructed);
+            h->~FakeHttp();
+            ++dtorCalls;
+        };
+        auto fakePost = +[](void* mem, const std::string* body, const std::string* contentType,
+                            bool compress, const renium_functions::PostCallback* cb, bool b1, bool b2) {
+            auto* h = static_cast<FakeHttp*>(mem);
+            Check(h->constructed && h->reqType == 0 && h->extra == 0);
+            Check(*body == "png-payload" && *contentType == "multipart/form-data; boundary=x");
+            Check(!b1 && b2);
+            lastCompress = compress;
+            Check((cb->tagged & 7) == 6);
+            const auto* ops = reinterpret_cast<const renium_functions::PostCallback::Operations*>(cb->tagged & ~std::uintptr_t{7});
+            if (scenario == 0) {
+                auto buf = std::make_shared<FakeBuffer>();
+                buf->content = "{\"path\":\"operations/99\"}";
+                ops->invoke(cb, &buf, nullptr);
+            } else if (scenario == 1) {
+                auto buf = std::make_shared<FakeBuffer>();
+                buf->content = "{\"code\":\"INVALID_ARGUMENT\",\"message\":\"Bad image\"}";
+                FakeHttpStatusError err("HTTP 400 (Bad Request)", buf, 400);
+                ops->invoke(cb, nullptr, &err);
+            } else if (scenario == 2) {
+                std::runtime_error err("HttpError: ConnectFail");
+                ops->invoke(cb, nullptr, &err);
+            } else {
+                FakeHttpStatusError err("HTTP 500 (Internal Server Error)", nullptr, 500);
+                ops->invoke(cb, nullptr, &err);
+            }
+        };
+        FakeHttpStatusError proto("HTTP 400", nullptr, 400);
+        const std::uintptr_t statusVtable = *reinterpret_cast<const std::uintptr_t*>(&proto);
+        const std::uint32_t bodyOff = static_cast<std::uint32_t>(
+            reinterpret_cast<const char*>(&proto.body) - reinterpret_cast<const char*>(&proto));
+        renium_functions::PostPlan plan{
+            reinterpret_cast<std::uint64_t>(fakeCtor),
+            reinterpret_cast<std::uint64_t>(fakePost),
+            reinterpret_cast<std::uint64_t>(fakeDtor),
+            static_cast<std::uint64_t>(statusVtable),
+            bodyOff, 8, 16, 8
+        };
+        std::array<std::uint64_t, 16> desc{};
+        desc[0] = 777;
+        desc[2] = 0x123456;
+        auto owner = std::make_shared<int>(1);
+        std::uintptr_t live[2]{reinterpret_cast<std::uintptr_t>(&receiver), reinterpret_cast<std::uintptr_t>(owner.get())};
+        const std::string url = "https://apis.roblox.com/assets/user-auth/v1/assets";
+        const std::string ct = "multipart/form-data; boundary=x";
+        renium_functions::Input input{};
+        input.descriptor = reinterpret_cast<std::uintptr_t>(desc.data());
+        input.table = desc[0];
+        input.field = 16;
+        input.mode = 10;
+        input.function = desc[2];
+        const auto liveRef = reinterpret_cast<std::uintptr_t>(live);
+        std::memcpy(input.enums, &liveRef, sizeof(liveRef));
+        input.enums[2] = 0;
+        input.firstSize = static_cast<std::uint32_t>(url.size());
+        input.secondSize = static_cast<std::uint32_t>(ct.size());
+        input.reserved = renium_functions::NativeStringContract();
+        std::vector<char> bytes(sizeof(input) + url.size() + ct.size() + sizeof(plan));
+        std::memcpy(bytes.data(), &input, sizeof(input));
+        std::memcpy(bytes.data() + sizeof(input), url.data(), url.size());
+        std::memcpy(bytes.data() + sizeof(input) + url.size(), ct.data(), ct.size());
+        std::memcpy(bytes.data() + sizeof(input) + url.size() + ct.size(), &plan, sizeof(plan));
+        auto read = [&](std::uint64_t pointer, void* output, std::size_t size) {
+            std::memcpy(output, reinterpret_cast<const void*>(pointer), size);
+            return true;
+        };
+        for (int s = 0; s < 4; ++s) {
+            scenario = s;
+            lastCompress = true;
+            const int beforeDtor = dtorCalls;
+            auto comp = renium_functions::Begin(&receiver, owner, bytes.data(), bytes.size(), read, "png-payload");
+            const auto out = comp->Wait(std::chrono::milliseconds(100));
+            Check(!lastCompress && dtorCalls == beforeDtor + 1);
+            if (s == 0) Check(!comp->httpError && out == "{\"path\":\"operations/99\"}");
+            else if (s == 1) Check(comp->httpError && out == "HTTP 400 (Bad Request): {\"code\":\"INVALID_ARGUMENT\",\"message\":\"Bad image\"}");
+            else if (s == 2) Check(comp->httpError && out == "HttpError: ConnectFail");
+            else Check(comp->httpError && out == "HTTP 500 (Internal Server Error)");
+        }
+    }
     return 0;
 }

@@ -11,6 +11,19 @@ pub(super) struct YieldContract {
     pub layout: u32,
     pub sites: Vec<[u64; 2]>,
 }
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct PostPlan {
+    pub layout: u32,
+    pub http_ctor: u64,
+    pub http_post: u64,
+    pub http_dtor: u64,
+    pub status_error_vtable: u64,
+    pub body_offset: u32,
+    pub size_slot: u32,
+    pub data_slot: u32,
+    pub what_slot: u32,
+}
 
 impl FunctionInput {
     // Public RTTI and callable storage alone cannot authorize hidden callbacks.
@@ -37,6 +50,29 @@ impl FunctionInput {
         Ok(())
     }
 
+    #[cfg(windows)]
+    pub(super) fn attach_post_plan(&mut self, plan: &PostPlan) -> Result<()> {
+        ensure!(self.mode == 10, "post-call-contract: unexpected mode");
+        self.bytes[52..56].copy_from_slice(&plan.layout.to_le_bytes());
+        for value in [
+            plan.http_ctor,
+            plan.http_post,
+            plan.http_dtor,
+            plan.status_error_vtable,
+        ] {
+            self.bytes.extend_from_slice(&value.to_le_bytes());
+        }
+        for value in [
+            plan.body_offset,
+            plan.size_slot,
+            plan.data_slot,
+            plan.what_slot,
+        ] {
+            self.bytes.extend_from_slice(&value.to_le_bytes());
+        }
+        Ok(())
+    }
+
     /// Checks the enum arguments against the items this engine declares. A
     /// post names none: before it is prepared its first word is the zero the
     /// helper sends as the request type.
@@ -44,7 +80,7 @@ impl FunctionInput {
         let names: &[&str] = match self.mode {
             1 => &["ThrottlingPriority", "HttpRequestType"],
             2 => &["ThrottlingPriority", "HttpContentType", "HttpRequestType"],
-            5 => &["HttpRequestType"],
+            5 | 10 => &["HttpRequestType"],
             _ => &[],
         };
         for (index, name) in names.iter().enumerate() {
@@ -72,7 +108,7 @@ impl FunctionInput {
         field: usize,
     ) -> Result<()> {
         ensure!(
-            !matches!(self.mode, 1 | 2 | 5),
+            !matches!(self.mode, 1 | 2 | 5 | 10),
             "yield-call-contract: HttpRbxApiService.{name}; candidate={module}+0x{entry_rva:X}, descriptor-field=0x{field:X}; hidden success/error continuation ABI, ownership and execution context unverified; no call executed"
         );
         Ok(())
@@ -195,7 +231,7 @@ pub(super) fn package_flag_input() -> FunctionInput {
     FunctionInput { mode, bytes }
 }
 
-// Internal-only as well: DataModel.HttpPostAsync, the one engine request
+// Internal-only as well: DataModel.HttpPostAsync / Http::post, the one engine request
 // that takes its content type as text, for the uploads Renium makes under the
 // Studio login. The body travels beside the request.
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -208,7 +244,7 @@ pub(super) fn post_input(url: &str, content_type: &str) -> Result<FunctionInput>
         "http-content-type detector: expected printable ASCII"
     );
     ensure!(url.len() <= 8 * 1024, "The address exceeds 8 KiB");
-    let mode = 5u32;
+    let mode = 10u32;
     let mut bytes = vec![0; 56];
     bytes[20..24].copy_from_slice(&mode.to_le_bytes());
     bytes[44..48].copy_from_slice(&(url.len() as u32).to_le_bytes());
@@ -344,7 +380,7 @@ mod tests {
         let long = format!("https://apis.roblox.com/{}", "a".repeat(8 * 1024));
         assert!(post_input(&long, multipart).is_err());
         let request = post_input("HTTPS://APIS.ROBLOX.COM:443/assets/../x", multipart).unwrap();
-        assert_eq!(request.mode, 5);
+        assert_eq!(request.mode, 10);
         assert_eq!(
             &request.bytes[56..],
             format!("https://apis.roblox.com/x{multipart}").as_bytes()

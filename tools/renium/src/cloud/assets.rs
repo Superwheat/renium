@@ -555,8 +555,15 @@ impl<'a> UploadRoute<'a> {
 
 /// The JSON a request under the Studio login was answered with.
 fn login_answer(answer: anyhow::Result<String>) -> Result<Value, Failure> {
-    let text = answer
-        .map_err(|error| failure("cloud_http", format!("{error:#}"), false, "image-upload"))?;
+    let text = answer.map_err(|error| {
+        let message = format!("{error:#}");
+        let code = if message.contains("HTTP 401") || message.contains("HTTP 403") {
+            "cloud_auth"
+        } else {
+            "cloud_http"
+        };
+        failure(code, message, false, "image-upload")
+    })?;
     serde_json::from_str(&text).map_err(|_| {
         failure(
             "cloud_http",
@@ -670,88 +677,103 @@ pub(crate) fn upload(
     }
     let route = UploadRoute::choose(&request, bridge)?;
     let refused = |refusal| route.refusal(refusal, &creator_name);
-    let mut results = Vec::with_capacity(request.images.len());
-    for (index, source) in request.images.iter().enumerate() {
-        let sent: Result<Value, Failure> = (|| {
-            let (bytes, mime, extension) = typed(source)?;
-            let display_name = request
-                .name
-                .as_deref()
-                .map(|name| {
-                    if request.images.len() == 1 {
-                        name.to_string()
-                    } else {
-                        format!("{name} {}", index + 1)
-                    }
-                })
-                .unwrap_or_else(|| format!("Renium image {}", index + 1));
-            let metadata = json!({
-                "assetType": "Image",
-                "displayName": display_name,
-                "description": request.description,
-                "creationContext": { "creator": creator },
-            });
-            let filename = format!("image-{}.{}", index + 1, extension);
-            let (boundary, body) = multipart_body(&metadata, &filename, mime, &bytes);
-            let created = route.create(&boundary, &body).map_err(refused)?;
-            Ok(match operation_path(&created) {
-                Some(path) => {
-                    wait_for_upload(path, &route, request.wait_seconds).map_err(refused)?
+    upload_images_with(&request.images, |index, source| {
+        let (bytes, mime, extension) = typed(source)?;
+        let display_name = request
+            .name
+            .as_deref()
+            .map(|name| {
+                if request.images.len() == 1 {
+                    name.to_string()
+                } else {
+                    format!("{name} {}", index + 1)
                 }
-                None => created,
             })
-        })();
-        let operation = match sent {
-            Ok(operation) => operation,
-            Err(refusal) => return Err(one_of_several(refusal, source, index, &results, &request)),
-        };
-        let asset_id = operation
-            .pointer("/response/assetId")
-            .or_else(|| operation.get("assetId"))
-            .cloned();
-        let asset_id_text = asset_id.as_ref().and_then(|id| {
-            id.as_str()
-                .map(str::to_string)
-                .or_else(|| id.as_u64().map(|id| id.to_string()))
+            .unwrap_or_else(|| format!("Renium image {}", index + 1));
+        let metadata = json!({
+            "assetType": "Image",
+            "displayName": display_name,
+            "description": request.description,
+            "creationContext": { "creator": creator },
         });
-        results.push(json!({
-            "source": source,
-            "assetId": asset_id,
-            "uri": asset_id_text.map(|id| format!("rbxassetid://{id}")),
-            "operation": operation,
-        }));
+        let filename = format!("image-{}.{}", index + 1, extension);
+        let (boundary, body) = multipart_body(&metadata, &filename, mime, &bytes);
+        let created = route.create(&boundary, &body).map_err(refused)?;
+        Ok(match operation_path(&created) {
+            Some(path) => wait_for_upload(path, &route, request.wait_seconds).map_err(refused)?,
+            None => created,
+        })
+    })
+}
+
+fn upload_images_with<F>(images: &[String], mut send: F) -> Result<Value, Failure>
+where
+    F: FnMut(usize, &str) -> Result<Value, Failure>,
+{
+    let total = images.len();
+    let mut results = Vec::with_capacity(total);
+    let mut failures: Vec<(usize, &str, Failure)> = Vec::new();
+    for (index, source) in images.iter().enumerate() {
+        match send(index, source) {
+            Ok(operation) => {
+                let asset_id = operation
+                    .pointer("/response/assetId")
+                    .or_else(|| operation.get("assetId"))
+                    .cloned();
+                let asset_id_text = asset_id.as_ref().and_then(|id| {
+                    id.as_str()
+                        .map(str::to_string)
+                        .or_else(|| id.as_u64().map(|id| id.to_string()))
+                });
+                let mut entry = json!({
+                    "source": source,
+                    "assetId": asset_id,
+                    "uri": asset_id_text.map(|id| format!("rbxassetid://{id}")),
+                    "operation": operation,
+                });
+                if total > 1 {
+                    entry["ok"] = Value::Bool(true);
+                }
+                results.push(entry);
+            }
+            Err(refusal) => {
+                results.push(json!({
+                    "source": source,
+                    "ok": false,
+                    "code": refusal.0.c,
+                    "error": refusal.0.m,
+                }));
+                failures.push((index, source.as_str(), refusal));
+            }
+        }
     }
-    Ok(json!({ "images": results }))
+    if failures.is_empty() {
+        return Ok(json!({ "images": results }));
+    }
+    if total == 1 {
+        return Err(failures.into_iter().next().unwrap().2);
+    }
+    let uploaded = total - failures.len();
+    let reasons = failures
+        .iter()
+        .map(|(index, source, refusal)| format!("Image {} ({source}): {}", index + 1, refusal.0.m))
+        .collect::<Vec<_>>()
+        .join("; ");
+    let code = failures[0].2.0.c.clone();
+    Err(failure(
+        &code,
+        format!(
+            "{} of {total} images refused ({uploaded} uploaded): {reasons}",
+            failures.len()
+        ),
+        false,
+        "image-upload",
+    )
+    .detail(json!({ "images": results })))
 }
 
 fn is_web(source: &str) -> bool {
     source.starts_with("https://") || source.starts_with("http://")
-}
-
-/// The refusal of one image of a request for several: it names the image
-/// and carries what the request uploaded before it.
-fn one_of_several(
-    mut refusal: Failure,
-    source: &str,
-    index: usize,
-    uploaded: &[Value],
-    request: &ImageUpload,
-) -> Failure {
-    let total = request.images.len();
-    if total == 1 {
-        return refusal;
-    }
-    refusal.0.m = format!(
-        "Image {} of {total} ({source}): {}; {} uploaded before it, none after",
-        index + 1,
-        refusal.0.m,
-        uploaded.len()
-    );
-    if uploaded.is_empty() {
-        refusal
-    } else {
-        refusal.detail(json!({ "images": uploaded }))
-    }
 }
 
 pub(crate) fn studio_upload(parameters: &Value) -> bool {
@@ -774,29 +796,68 @@ pub(crate) fn studio_upload(parameters: &Value) -> bool {
 
 #[cfg(test)]
 #[test]
-fn a_refused_image_of_several_is_named_with_what_was_uploaded_before_it() {
-    let request =
-        |images: Value| serde_json::from_value::<ImageUpload>(json!({ "images": images })).unwrap();
-    let refusal = || {
-        failure(
-            "cloud_http",
-            "Roblox answered HTTP 400",
-            false,
-            "image-upload",
-        )
-    };
-    let alone = one_of_several(refusal(), "a.png", 0, &[], &request(json!(["a.png"])));
-    assert_eq!(alone.0.m, "Roblox answered HTTP 400");
-    let several = request(json!(["a.png", "b.png", "c.png"]));
-    let uploaded = [json!({ "source": "a.png", "assetId": "7" })];
-    let second = one_of_several(refusal(), "b.png", 1, &uploaded, &several);
-    assert_eq!(
-        second.0.m,
-        "Image 2 of 3 (b.png): Roblox answered HTTP 400; 1 uploaded before it, none after"
+fn several_images_report_each_uploaded_and_refused_file() {
+    let refusal = |body: &str| failure("cloud_http", body, false, "image-upload");
+    let alone = upload_images_with(&["a.png".into()], |_, _| {
+        Err(refusal(
+            r#"Upload for user 7 under the Studio login: Roblox answered HTTP 400 (Bad Request): {"code":"INVALID_ARGUMENT","message":"Image rejected"}"#,
+        ))
+    })
+    .unwrap_err();
+    assert!(alone.0.m.contains("INVALID_ARGUMENT"), "{}", alone.0.m);
+    assert!(alone.0.m.contains("Image rejected"), "{}", alone.0.m);
+    assert!(alone.0.d.is_none());
+
+    let files: Vec<String> = ["a.png", "b.png", "c.png"]
+        .into_iter()
+        .map(String::from)
+        .collect();
+    let mut visited = Vec::new();
+    let mixed = upload_images_with(&files, |index, source| {
+        visited.push(source.to_string());
+        match index {
+            0 => Err(refusal(
+                r#"Roblox answered HTTP 400 (Bad Request): {"code":"INVALID_ARGUMENT","message":"Bad a"}"#,
+            )),
+            1 => Ok(json!({ "done": true, "response": { "assetId": "42" } })),
+            2 => Err(refusal(
+                r#"Roblox answered HTTP 400 (Bad Request): {"code":"INVALID_ARGUMENT","message":"Bad c"}"#,
+            )),
+            _ => unreachable!(),
+        }
+    })
+    .unwrap_err();
+    assert_eq!(visited, vec!["a.png", "b.png", "c.png"]);
+    assert!(
+        mixed.0.m.contains("2 of 3 images refused (1 uploaded)")
+            && mixed.0.m.contains("Image 1 (a.png)")
+            && mixed.0.m.contains("Bad a")
+            && mixed.0.m.contains("Image 3 (c.png)")
+            && mixed.0.m.contains("Bad c"),
+        "{}",
+        mixed.0.m
     );
-    assert_eq!(second.0.d, Some(json!({ "images": uploaded })));
-    let first = one_of_several(refusal(), "a.png", 0, &[], &several);
-    assert!(first.0.m.starts_with("Image 1 of 3 (a.png)") && first.0.d.is_none());
+    let detail = mixed.0.d.expect("per-file detail");
+    let images = detail["images"].as_array().expect("images array");
+    assert_eq!(images.len(), 3);
+    assert_eq!(images[0]["source"], "a.png");
+    assert_eq!(images[0]["ok"], false);
+    assert!(images[0]["error"].as_str().unwrap().contains("Bad a"));
+    assert_eq!(images[1]["source"], "b.png");
+    assert_eq!(images[1]["ok"], true);
+    assert_eq!(images[1]["assetId"], "42");
+    assert_eq!(images[1]["uri"], "rbxassetid://42");
+    assert_eq!(images[2]["source"], "c.png");
+    assert_eq!(images[2]["ok"], false);
+    assert!(images[2]["error"].as_str().unwrap().contains("Bad c"));
+
+    let all_ok = upload_images_with(&["x.png".into(), "y.png".into()], |index, _| {
+        Ok(json!({ "done": true, "response": { "assetId": (index + 10).to_string() } }))
+    })
+    .ok()
+    .expect("all-ok batch");
+    assert_eq!(all_ok["images"][0]["uri"], "rbxassetid://10");
+    assert_eq!(all_ok["images"][1]["uri"], "rbxassetid://11");
 
     let folder = crate::tests::support::temp_dir("upload-files");
     fs::write(folder.join("good.png"), b"\x89PNG\r\n\x1a\nrest").unwrap();

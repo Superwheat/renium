@@ -114,10 +114,13 @@ mod tests {
     fn an_http_error_is_an_error_with_what_roblox_answered() {
         let ok = json!({ "httpError": false, "text": "{\"done\":true}" });
         assert_eq!(answered(&ok).unwrap(), "{\"done\":true}");
-        let refused = json!({ "httpError": true, "text": "HTTP 400 (Bad Request)" });
+        let refused = json!({
+            "httpError": true,
+            "text": "HTTP 400 (Bad Request): {\"code\":\"INVALID_ARGUMENT\",\"message\":\"Bad image\"}"
+        });
         assert_eq!(
             answered(&refused).unwrap_err().to_string(),
-            "Roblox answered HTTP 400 (Bad Request)"
+            "Roblox answered HTTP 400 (Bad Request): {\"code\":\"INVALID_ARGUMENT\",\"message\":\"Bad image\"}"
         );
     }
 }

@@ -97,7 +97,7 @@
 - With `rbx audio --global` on, the background worker writes its status file when something changes, when a command asks, and every five seconds. It rewrote the file twice a second for as long as it ran.
 - `rbx co --level warning` lists warnings. The level was compared with `warn` exactly, so `warning` matched nothing and the answer was an empty console. A level that does not exist is refused.
 - A push of the whole project no longer fails its check on a Shirt or Pants whose template is stored under the older property name alone; the template is written under both names.
-- `rbx iu` with several local images checks every file before the first upload, and when one is refused it names that image together with the ones uploaded before it.
+- `rbx iu` with several local images checks every file before the first upload, tries every file, and reports each uploaded asset and each refusal with its reason. Under Studio login (`--login`, Windows), uploads now send uncompressed multipart bodies so compressible PNGs are no longer refused with HTTP 400, and refusals return Roblox's full error response body instead of only the HTTP status line.
 - A push of the whole project no longer writes each script it holds in memory to disk and reads it straight back.
 - `rbx inp` refuses a click or press on a disabled button (`Interactable` false) at once and says the button is disabled, as a purchase sheet's Buy button is while it fills. Such a press failed after a second with "Expected one Activated and MouseButton1Click event, got 0 and 0".
 

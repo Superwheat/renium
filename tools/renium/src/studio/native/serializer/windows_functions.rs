@@ -1,5 +1,5 @@
 use super::*;
-use crate::studio::native::serializer::functions::YieldContract;
+use crate::studio::native::serializer::functions::{PostPlan, YieldContract};
 use std::collections::{BTreeMap, VecDeque};
 
 #[derive(Clone)]
@@ -15,6 +15,517 @@ static BINDINGS: OnceLock<Mutex<HashMap<BindingKey, Binding>>> = OnceLock::new()
 #[path = "windows_functions_yield.rs"]
 mod yield_abi;
 pub(in super::super) use yield_abi::{ContinuationAbi, Member};
+
+pub(super) fn post_plan(
+    memory: &ProcessMemory,
+    studio: &ModuleEntry,
+    layout: &PackageLayout,
+    entry: usize,
+    string_layout: u32,
+) -> Result<PostPlan> {
+    let mut cache = HashMap::new();
+    let (http_ctor, http_post, http_dtor, size_slot, data_slot, what_slot) =
+        extract_post_calls(entry as u64, &mut |at| {
+            cache
+                .entry(at)
+                .or_insert_with(|| dispatch_code(memory, studio, layout, at as usize).ok())
+                .clone()
+        })?;
+    let (status_error_vtable, body_offset) =
+        find_status_error_layout(memory, studio, layout, &mut |at| {
+            cache
+                .entry(at)
+                .or_insert_with(|| dispatch_code(memory, studio, layout, at as usize).ok())
+                .clone()
+        })?;
+    Ok(PostPlan {
+        layout: string_layout,
+        http_ctor,
+        http_post,
+        http_dtor,
+        status_error_vtable,
+        body_offset,
+        size_slot,
+        data_slot,
+        what_slot,
+    })
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PostVal {
+    Url,
+    Data,
+    ContentType,
+    Zero,
+    Stack(i64),
+    Image(u64),
+}
+
+#[derive(Clone)]
+struct PostState {
+    regs: HashMap<Register, PostVal>,
+    stack_alloc: u64,
+    ctor: Option<(i64, u64)>,
+    post: Option<(i64, u64)>,
+    dtor: Option<(i64, u64)>,
+    saw_compress_compare: bool,
+    byte_28_zero: bool,
+    byte_30_one: bool,
+}
+
+impl PostState {
+    fn initial() -> Self {
+        Self {
+            regs: HashMap::from([
+                (Register::RSP, PostVal::Stack(0)),
+                (Register::RDX, PostVal::Url),
+                (Register::R8, PostVal::Data),
+                (Register::R9, PostVal::ContentType),
+            ]),
+            stack_alloc: 0,
+            ctor: None,
+            post: None,
+            dtor: None,
+            saw_compress_compare: false,
+            byte_28_zero: false,
+            byte_30_one: false,
+        }
+    }
+
+    fn adjust_rsp(&mut self, delta: i64) {
+        if let Some(PostVal::Stack(off)) = self.regs.get(&Register::RSP).copied() {
+            self.regs.insert(Register::RSP, PostVal::Stack(off + delta));
+        }
+    }
+
+    fn clear_volatile(&mut self) {
+        for reg in [
+            Register::RAX,
+            Register::RCX,
+            Register::RDX,
+            Register::R8,
+            Register::R9,
+            Register::R10,
+            Register::R11,
+        ] {
+            self.regs.remove(&reg);
+        }
+    }
+}
+
+fn step_post_instruction(i: &Instruction, state: &mut PostState, adapters: &mut Vec<u64>) {
+    let dst = i.op0_register().full_register();
+    match i.mnemonic() {
+        Mnemonic::Sub
+            if i.op0_kind() == OpKind::Register
+                && i.op0_register() == Register::RSP
+                && matches!(
+                    i.op1_kind(),
+                    OpKind::Immediate8to64 | OpKind::Immediate32to64
+                ) =>
+        {
+            let delta = i.immediate(1) as i64;
+            state.stack_alloc = state.stack_alloc.saturating_add(delta.unsigned_abs());
+            state.adjust_rsp(-delta);
+        }
+        Mnemonic::Add
+            if i.op0_kind() == OpKind::Register
+                && i.op0_register() == Register::RSP
+                && matches!(
+                    i.op1_kind(),
+                    OpKind::Immediate8to64 | OpKind::Immediate32to64
+                ) =>
+        {
+            state.adjust_rsp(i.immediate(1) as i64);
+        }
+        Mnemonic::Push => state.adjust_rsp(-8),
+        Mnemonic::Pop => {
+            state.adjust_rsp(8);
+            state.regs.remove(&dst);
+        }
+        Mnemonic::Xor
+            if i.op0_kind() == OpKind::Register
+                && i.op1_kind() == OpKind::Register
+                && i.op0_register() == i.op1_register() =>
+        {
+            state.regs.insert(dst, PostVal::Zero);
+        }
+        Mnemonic::Mov if i.op0_kind() == OpKind::Register && i.op1_kind() == OpKind::Register => {
+            if let Some(v) = state.regs.get(&i.op1_register().full_register()).copied() {
+                state.regs.insert(dst, v);
+            } else {
+                state.regs.remove(&dst);
+            }
+        }
+        Mnemonic::Mov if i.op0_kind() == OpKind::Memory && i.memory_base() == Register::RSP => {
+            let disp = i.memory_displacement64();
+            let is_zero = (i.op1_kind() == OpKind::Register
+                && state.regs.get(&i.op1_register().full_register()) == Some(&PostVal::Zero))
+                || (matches!(i.op1_kind(), OpKind::Immediate8 | OpKind::Immediate32)
+                    && i.immediate(1) == 0);
+            let is_one = matches!(i.op1_kind(), OpKind::Immediate8 | OpKind::Immediate32)
+                && i.immediate(1) == 1;
+            if disp == 0x28 && is_zero {
+                state.byte_28_zero = true;
+            } else if disp == 0x30 && is_one {
+                state.byte_30_one = true;
+            }
+        }
+        Mnemonic::Lea if i.op0_kind() == OpKind::Register => {
+            if i.is_ip_rel_memory_operand() {
+                let target = i.ip_rel_memory_address();
+                state.regs.insert(dst, PostVal::Image(target));
+                adapters.push(target);
+            } else if i.memory_index() == Register::None
+                && let Some(PostVal::Stack(base)) =
+                    state.regs.get(&i.memory_base().full_register()).copied()
+            {
+                let off = base.wrapping_add(i.memory_displacement64() as i64);
+                state.regs.insert(dst, PostVal::Stack(off));
+            } else {
+                state.regs.remove(&dst);
+            }
+        }
+        Mnemonic::Cmp
+            if i.op0_kind() == OpKind::Memory
+                && state.regs.get(&i.memory_base().full_register()) == Some(&PostVal::Data)
+                && i.memory_displacement64() == 0x10 =>
+        {
+            state.saw_compress_compare = true;
+        }
+        Mnemonic::Call => {
+            if i.flow_control() == FlowControl::Call
+                && let Some(PostVal::Stack(slot)) = state.regs.get(&Register::RCX).copied()
+            {
+                record_post_call(slot, i.near_branch_target(), state);
+            }
+            state.clear_volatile();
+        }
+        Mnemonic::Cmp | Mnemonic::Test | Mnemonic::Nop => {}
+        _ => {
+            if i.op0_kind() == OpKind::Register {
+                state.regs.remove(&dst);
+            }
+        }
+    }
+}
+
+fn record_post_call(slot: i64, target: u64, state: &mut PostState) {
+    if state.ctor.is_none()
+        && state.regs.get(&Register::RDX) == Some(&PostVal::Url)
+        && state.regs.get(&Register::R9) == Some(&PostVal::Zero)
+    {
+        state.ctor = Some((slot, target));
+    } else if let Some((ctor_slot, _)) = state.ctor
+        && slot == ctor_slot
+    {
+        if state.post.is_none()
+            && state.regs.get(&Register::RDX) == Some(&PostVal::Data)
+            && state.regs.get(&Register::R8) == Some(&PostVal::ContentType)
+            && state.saw_compress_compare
+            && state.byte_28_zero
+            && state.byte_30_one
+        {
+            state.post = Some((slot, target));
+        } else if state.post.is_some() && state.dtor.is_none() {
+            state.dtor = Some((slot, target));
+        }
+    }
+}
+
+fn verify_post_adapter(candidate: u64, code: &mut impl FnMut(u64) -> Option<Vec<u8>>) -> bool {
+    let Some(adapter_bytes) = code(candidate) else {
+        return false;
+    };
+    let mut saw_slot8 = 0usize;
+    let mut saw_slot16 = 0usize;
+    for i in Decoder::with_ip(64, &adapter_bytes, candidate, DecoderOptions::NONE) {
+        if i.flow_control() == FlowControl::IndirectCall
+            && i.op0_kind() == OpKind::Memory
+            && i.memory_index() == Register::None
+        {
+            match i.memory_displacement64() {
+                8 => saw_slot8 += 1,
+                16 => saw_slot16 += 1,
+                _ => {}
+            }
+        }
+    }
+    saw_slot8 >= 2 && saw_slot16 >= 1
+}
+
+fn find_post_calls_in_function(
+    entry: u64,
+    bytes: &[u8],
+    code: &mut impl FnMut(u64) -> Option<Vec<u8>>,
+) -> Option<(u64, u64, u64, u32, u32, u32)> {
+    let mut insns = Vec::new();
+    let mut ip_to_idx = HashMap::new();
+    for i in Decoder::with_ip(64, bytes, entry, DecoderOptions::NONE) {
+        if i.is_invalid() {
+            return None;
+        }
+        ip_to_idx.insert(i.ip(), insns.len());
+        insns.push(i);
+    }
+    let mut queue = VecDeque::from([(0usize, PostState::initial())]);
+    let mut visited: HashSet<(usize, bool, bool)> = HashSet::new();
+    let mut adapters: Vec<u64> = Vec::new();
+    let mut matches: Vec<(u64, u64, u64)> = Vec::new();
+
+    while let Some((mut idx, mut state)) = queue.pop_front() {
+        let key = (idx, state.ctor.is_some(), state.post.is_some());
+        if !visited.insert(key) || visited.len() > 512 {
+            continue;
+        }
+        while let Some(i) = insns.get(idx) {
+            step_post_instruction(i, &mut state, &mut adapters);
+            if state.stack_alloc > 4096 {
+                return None;
+            }
+            if let (Some((s1, c)), Some((s2, p)), Some((s3, d))) =
+                (state.ctor, state.post, state.dtor)
+                && s1 == s2
+                && s2 == s3
+            {
+                matches.push((c, p, d));
+                break;
+            }
+            match i.flow_control() {
+                FlowControl::Return | FlowControl::IndirectBranch | FlowControl::Exception => break,
+                FlowControl::UnconditionalBranch => {
+                    if let Some(&next) = ip_to_idx.get(&i.near_branch_target()) {
+                        queue.push_back((next, state));
+                    }
+                    break;
+                }
+                FlowControl::ConditionalBranch => {
+                    if let Some(&taken) = ip_to_idx.get(&i.near_branch_target()) {
+                        queue.push_back((taken, state.clone()));
+                    }
+                    idx += 1;
+                }
+                _ => idx += 1,
+            }
+        }
+    }
+    matches.sort_unstable();
+    matches.dedup();
+    if matches.len() != 1 {
+        return None;
+    }
+    let (http_ctor, http_post, http_dtor) = matches[0];
+    adapters.sort_unstable();
+    adapters.dedup();
+    adapters
+        .into_iter()
+        .any(|candidate| verify_post_adapter(candidate, code))
+        .then_some((http_ctor, http_post, http_dtor, 8, 16, 8))
+}
+
+pub(super) fn extract_post_calls(
+    entry: u64,
+    code: &mut impl FnMut(u64) -> Option<Vec<u8>>,
+) -> Result<(u64, u64, u64, u32, u32, u32)> {
+    let entry_bytes = code(entry).context("post-call-contract: HttpPostAsync code unavailable")?;
+    let mut candidates = vec![(entry, entry_bytes.clone())];
+    for i in Decoder::with_ip(64, &entry_bytes, entry, DecoderOptions::NONE) {
+        if matches!(
+            i.flow_control(),
+            FlowControl::Call | FlowControl::UnconditionalBranch
+        ) {
+            let target = i.near_branch_target();
+            if !candidates.iter().any(|(at, _)| *at == target)
+                && let Some(bytes) = code(target)
+            {
+                candidates.push((target, bytes));
+            }
+        }
+    }
+    let mut found = Vec::new();
+    for (at, bytes) in candidates {
+        if let Some(plan) = find_post_calls_in_function(at, &bytes, code) {
+            found.push(plan);
+        }
+    }
+    found.sort_unstable();
+    found.dedup();
+    anyhow::ensure!(
+        found.len() == 1,
+        "post-call-contract: could not uniquely verify Http::Http/post/~Http inside DataModel.HttpPostAsync"
+    );
+    Ok(found[0])
+}
+
+fn read_chained_function(
+    start: u64,
+    code: &mut impl FnMut(u64) -> Option<Vec<u8>>,
+) -> Option<Vec<u8>> {
+    let mut combined = code(start)?;
+    for _ in 0..4 {
+        let last = Decoder::with_ip(64, &combined, start, DecoderOptions::NONE)
+            .into_iter()
+            .last()?;
+        if matches!(
+            last.flow_control(),
+            FlowControl::Return | FlowControl::UnconditionalBranch | FlowControl::IndirectBranch
+        ) {
+            break;
+        }
+        let Some(next) = code(start + combined.len() as u64) else {
+            break;
+        };
+        if next.is_empty() {
+            break;
+        }
+        combined.extend_from_slice(&next);
+    }
+    Some(combined)
+}
+
+pub(super) fn extract_status_error_body_offset(
+    deleting_dtor: u64,
+    code: &mut impl FnMut(u64) -> Option<Vec<u8>>,
+) -> Result<u32> {
+    let deleting = read_chained_function(deleting_dtor, code)
+        .context("post-call-contract: http_status_error dtor unavailable")?;
+    let mut targets = vec![(deleting_dtor, deleting.clone())];
+    for i in Decoder::with_ip(64, &deleting, deleting_dtor, DecoderOptions::NONE) {
+        if i.flow_control() == FlowControl::Call {
+            let target = i.near_branch_target();
+            if let Some(bytes) = read_chained_function(target, code) {
+                targets.push((target, bytes));
+            }
+            break;
+        }
+    }
+    let mut offsets = HashSet::new();
+    for (at, bytes) in targets {
+        let mut this_regs = HashSet::from([Register::RCX]);
+        let mut field_regs: HashMap<Register, u32> = HashMap::new();
+        for i in Decoder::with_ip(64, &bytes, at, DecoderOptions::NONE) {
+            let dst = i.op0_register().full_register();
+            if i.mnemonic() == Mnemonic::Mov && i.op0_kind() == OpKind::Register {
+                if i.op1_kind() == OpKind::Register
+                    && this_regs.contains(&i.op1_register().full_register())
+                {
+                    this_regs.insert(dst);
+                } else if i.op1_kind() == OpKind::Memory
+                    && i.memory_index() == Register::None
+                    && this_regs.contains(&i.memory_base().full_register())
+                {
+                    let disp = i.memory_displacement64();
+                    if (16..=256).contains(&disp) && disp % 8 == 0 {
+                        field_regs.insert(dst, disp as u32);
+                    }
+                } else {
+                    this_regs.remove(&dst);
+                    field_regs.remove(&dst);
+                }
+            } else if i.mnemonic() == Mnemonic::Xadd
+                && i.has_lock_prefix()
+                && i.op0_kind() == OpKind::Memory
+                && i.memory_displacement64() == 8
+                && let Some(&ctrl_offset) = field_regs.get(&i.memory_base().full_register())
+            {
+                offsets.insert(ctrl_offset - 8);
+            }
+        }
+    }
+    anyhow::ensure!(
+        offsets.len() == 1,
+        "post-call-contract: could not uniquely verify http_status_error body offset ({offsets:?})"
+    );
+    Ok(*offsets.iter().next().unwrap())
+}
+
+fn find_rtti_vtable_rva(
+    image: &PeImage<'_>,
+    rdata: &PeSection,
+    needle: &[u8],
+) -> Result<(usize, usize)> {
+    let mut td_rvas = Vec::new();
+    for section in &image.sections {
+        let start = section.raw_offset;
+        let end = start
+            .saturating_add(section.raw_size)
+            .min(image.bytes.len());
+        let slice = &image.bytes[start..end];
+        let mut pos = 0;
+        while let Some(found) = slice[pos..].windows(needle.len()).position(|w| w == needle) {
+            let off = pos + found;
+            let name_rva = section.virtual_address + off;
+            if name_rva >= 16 {
+                td_rvas.push(name_rva - 16);
+            }
+            pos = off + 1;
+        }
+    }
+    anyhow::ensure!(
+        td_rvas.len() == 1,
+        "post-call-contract: expected unique http_status_error TypeDescriptor"
+    );
+    let td_rva = td_rvas[0] as u32;
+    let rdata_start = rdata.raw_offset;
+    let rdata_end = rdata_start
+        .saturating_add(rdata.raw_size)
+        .min(image.bytes.len());
+    let rdata_bytes = &image.bytes[rdata_start..rdata_end];
+    let mut cols = Vec::new();
+    for off in (0..rdata_bytes.len().saturating_sub(23)).step_by(4) {
+        let sig = u32::from_le_bytes(rdata_bytes[off..off + 4].try_into().unwrap());
+        let offset = u32::from_le_bytes(rdata_bytes[off + 4..off + 8].try_into().unwrap());
+        let type_rva = u32::from_le_bytes(rdata_bytes[off + 12..off + 16].try_into().unwrap());
+        let self_rva = u32::from_le_bytes(rdata_bytes[off + 20..off + 24].try_into().unwrap());
+        if sig == 1
+            && offset == 0
+            && type_rva == td_rva
+            && self_rva == (rdata.virtual_address + off) as u32
+        {
+            cols.push(rdata.virtual_address + off);
+        }
+    }
+    anyhow::ensure!(
+        cols.len() == 1,
+        "post-call-contract: expected unique http_status_error CompleteObjectLocator"
+    );
+    let col_rva = cols[0];
+    let col_va = (image.image_base as u64 + col_rva as u64).to_le_bytes();
+    let mut vtables = Vec::new();
+    for off in (0..rdata_bytes.len().saturating_sub(15)).step_by(8) {
+        if rdata_bytes[off..off + 8] == col_va {
+            vtables.push(rdata.virtual_address + off + 8);
+        }
+    }
+    anyhow::ensure!(
+        vtables.len() == 1,
+        "post-call-contract: expected unique http_status_error vtable"
+    );
+    Ok((vtables[0], col_rva))
+}
+
+fn find_status_error_layout(
+    memory: &ProcessMemory,
+    studio: &ModuleEntry,
+    layout: &PackageLayout,
+    code: &mut impl FnMut(u64) -> Option<Vec<u8>>,
+) -> Result<(u64, u32)> {
+    let mapped = ImageView::open(&studio.path)?;
+    let image = PeImage::parse(mapped.bytes())?;
+    let rdata = layout
+        .rdata
+        .context("post-call-contract: Studio .rdata section missing")?;
+    let (vtable_rva, col_rva) =
+        find_rtti_vtable_rva(&image, &rdata, b".?AVhttp_status_error@RBX@@\0")?;
+    let vtable = studio.base + vtable_rva;
+    anyhow::ensure!(
+        memory.read_u64(vtable - 8)? as usize == studio.base + col_rva,
+        "post-call-contract: live http_status_error vtable locator mismatch"
+    );
+    let deleting_dtor = memory.read_u64(vtable)?;
+    let body_offset = extract_status_error_body_offset(deleting_dtor, code)?;
+    Ok((vtable as u64, body_offset))
+}
 
 pub(super) fn qualify_yield(
     memory: &ProcessMemory,

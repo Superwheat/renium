@@ -39,7 +39,12 @@ struct Input {
     std::uint32_t enums[3], firstSize, secondSize, reserved;
 };
 static_assert(sizeof(Input) == 56);
-constexpr bool Yields(std::uint32_t mode) { return mode == 1 || mode == 2 || mode == 5; }
+struct PostPlan {
+    std::uint64_t httpCtor, httpPost, httpDtor, statusErrorVtable;
+    std::uint32_t bodyOffset, sizeSlot, dataSlot, whatSlot;
+};
+static_assert(sizeof(PostPlan) == 48);
+constexpr bool Yields(std::uint32_t mode) { return mode == 1 || mode == 2 || mode == 5 || mode == 10; }
 
 inline std::uint32_t NativeStringContract() {
     const std::string inlineValue("abc"), heapValue(80, 'x');
@@ -76,6 +81,15 @@ inline bool ReadYieldSites(const Input& input, const char* bytes, std::size_t si
     return true;
 }
 
+inline bool ReadPostPlan(const Input& input, const char* bytes, std::size_t size, PostPlan& plan) {
+    const auto arguments = sizeof(input) + std::uint64_t{input.firstSize} + input.secondSize;
+    if (size != arguments + sizeof(PostPlan)) return false;
+    std::memcpy(&plan, bytes + arguments, sizeof(plan));
+    return plan.httpCtor && plan.httpPost && plan.httpDtor && plan.statusErrorVtable
+        && plan.bodyOffset <= 256 && plan.sizeSlot <= 64 && plan.dataSlot <= 64 && plan.whatSlot <= 64
+        && !(plan.bodyOffset % 8) && !(plan.sizeSlot % 8) && !(plan.dataSlot % 8) && !(plan.whatSlot % 8);
+}
+
 // Called on the transport worker before queue submission, and again by Begin.
 // No Studio pointers are read and no callbacks constructed for an unqualified
 // yield ABI. Reflection's public signature and the queue's callable ABI do not
@@ -86,6 +100,11 @@ inline void ValidateCallContract(const char* bytes, std::size_t size) {
     std::memcpy(&input, bytes, sizeof(input));
     if (Yields(input.mode)) {
 #ifdef _WIN32
+        if (input.mode == 10) {
+            PostPlan plan{};
+            if (input.reserved && input.reserved == NativeStringContract() && ReadPostPlan(input, bytes, size, plan)) return;
+            throw Failure(DetectorCode, "post-call-contract: uncompressed Http::post plan unverified; no call executed");
+        }
         Sites sites;
         const auto layout = input.reserved & ((1u << LayoutBits) - 1);
         if (layout && layout == NativeStringContract() && ReadYieldSites(input, bytes, size, sites)) return;
@@ -225,6 +244,7 @@ struct RequestPins {
     std::shared_ptr<void> receiverHold;
     std::weak_ptr<Completion> result;
     Sites sites;
+    PostPlan plan{};
     bool Proved(void* const* frames) const {
         for (const auto& site : sites)
             if (site[0] == reinterpret_cast<std::uintptr_t>(frames[0]) && site[1] == reinterpret_cast<std::uintptr_t>(frames[1])) return true;
@@ -310,6 +330,177 @@ struct Callback {
 };
 static_assert(sizeof(Callback) == 32 && sizeof(Callback::Capture) == 24);
 
+__declspec(noinline) inline bool InspectEngineBuffer(
+    const void* buffer, std::uint32_t sizeSlot, std::uint32_t dataSlot,
+    std::size_t* outSize, const char** outData) noexcept {
+    __try {
+        const auto* vtable = *reinterpret_cast<const std::uintptr_t* const*>(buffer);
+        if (!vtable) return false;
+        using SizeFn = std::size_t(*)(const void*);
+        using DataFn = const char*(*)(const void*);
+        const auto sizeFn = reinterpret_cast<SizeFn>(vtable[sizeSlot / 8]);
+        const auto dataFn = reinterpret_cast<DataFn>(vtable[dataSlot / 8]);
+        if (!sizeFn || !dataFn) return false;
+        const auto sz = sizeFn(buffer);
+        *outSize = sz;
+        *outData = sz ? dataFn(buffer) : nullptr;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+__declspec(noinline) inline bool InspectExceptionWhat(
+    const void* error, std::uint32_t whatSlot, std::uintptr_t* outVtable, const char** outWhat) noexcept {
+    __try {
+        const auto* vtable = *reinterpret_cast<const std::uintptr_t* const*>(error);
+        if (!vtable) return false;
+        *outVtable = reinterpret_cast<std::uintptr_t>(vtable);
+        using WhatFn = const char*(*)(const void*);
+        const auto whatFn = reinterpret_cast<WhatFn>(vtable[whatSlot / 8]);
+        if (!whatFn) return false;
+        *outWhat = whatFn(error);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+inline StringCopy CopyEngineBuffer(const void* sharedPtr, const PostPlan& plan, std::string& result, std::size_t& actualSize) {
+    const void* buffer = nullptr;
+    if (!ReadCallbackBytes(sharedPtr, &buffer, sizeof(buffer))) return StringCopy::Invalid;
+    if (!buffer) { actualSize = 0; result.clear(); return StringCopy::Copied; }
+    std::size_t size = 0;
+    const char* data = nullptr;
+    if (!InspectEngineBuffer(buffer, plan.sizeSlot, plan.dataSlot, &size, &data)) return StringCopy::Invalid;
+    actualSize = size;
+    if (!size) { result.clear(); return StringCopy::Copied; }
+    if (!data) return StringCopy::Invalid;
+    if (size > MaxResponse) return StringCopy::TooLarge;
+    result.resize(size);
+    if (!ReadCallbackBytes(data, result.data(), size)) return StringCopy::Invalid;
+    return StringCopy::Copied;
+}
+inline bool CopyBoundedCString(const char* source, std::string& result, std::size_t limit) {
+    result.clear();
+    if (!source) return false;
+    char chunk[256];
+    std::size_t offset = 0;
+    while (offset < limit) {
+        const std::size_t want = (limit - offset) < sizeof(chunk) ? (limit - offset) : sizeof(chunk);
+        SIZE_T copied = 0;
+        if (!ReadProcessMemory(GetCurrentProcess(), source + offset, chunk, 1, &copied) || copied != 1)
+            return !result.empty();
+        // Read up to page boundary safely so we never cross into an unmapped page.
+        const std::uintptr_t addr = reinterpret_cast<std::uintptr_t>(source + offset);
+        const std::size_t toPageEnd = 4096 - (addr & 4095);
+        const std::size_t batch = want < toPageEnd ? want : toPageEnd;
+        if (!ReadProcessMemory(GetCurrentProcess(), source + offset, chunk, batch, &copied) || copied != batch)
+            return !result.empty();
+        for (std::size_t i = 0; i < batch; ++i) {
+            if (chunk[i] == '\0') return true;
+            result.push_back(chunk[i]);
+        }
+        offset += batch;
+    }
+    return true;
+}
+
+struct PostCallback {
+    struct Capture { std::shared_ptr<RequestPins> request; std::uint64_t key; };
+    alignas(Capture) unsigned char capture[24]{};
+    std::uintptr_t tagged;
+    struct alignas(8) Operations {
+        void(*invoke)(const PostCallback*, const void*, const void*);
+        void(*copy)(void*, const void*);
+        void(*move)(void*, void*);
+        void(*destroy)(void*);
+    };
+    static void Destroy(void* data) noexcept {
+        std::uint64_t key = 0;
+        std::memcpy(&key, static_cast<char*>(data) + offsetof(Capture, key), sizeof(key));
+        if (key) { static_cast<Capture*>(data)->~Capture(); std::memset(data, 0, sizeof(Capture)); }
+    }
+    __declspec(noinline) static void Invoke(const PostCallback* data, const void* responsePtr, const void* errorPtr) noexcept {
+        try {
+            std::uint64_t key = 0;
+            if (!ReadCallbackBytes(reinterpret_cast<const char*>(data) + offsetof(Capture, key), &key, sizeof(key))) return;
+            std::shared_ptr<RequestPins> request;
+            { std::lock_guard lock(completionsMutex);
+              const auto it = completions.find(key >> 1);
+              if (it != completions.end()) request = it->second.lock(); }
+            if (!request) return;
+            if (auto result = request->result.lock()) {
+                const auto& plan = request->plan;
+                if (responsePtr) {
+                    std::string text;
+                    std::size_t actualSize = 0;
+                    const auto copied = CopyEngineBuffer(responsePtr, plan, text, actualSize);
+                    if (copied == StringCopy::Invalid)
+                        result->Fail("http-post-response detector: requestSent=true; invalid or unreadable response buffer");
+                    else if (copied == StringCopy::TooLarge) result->Fail(TooLargeText(actualSize), SizeCode);
+                    else result->Finish(std::move(text), true);
+                } else if (errorPtr) {
+                    std::uintptr_t vtable = 0;
+                    const char* whatPtr = nullptr;
+                    std::string text;
+                    if (!InspectExceptionWhat(errorPtr, plan.whatSlot, &vtable, &whatPtr)
+                        || !CopyBoundedCString(whatPtr, text, 4096)) {
+                        result->Fail("http-post-error detector: requestSent=true; unreadable HTTP error");
+                    } else {
+                        if (vtable == plan.statusErrorVtable) {
+                            std::string body;
+                            std::size_t bodySize = 0;
+                            const auto* bodyField = reinterpret_cast<const char*>(errorPtr) + plan.bodyOffset;
+                            const auto copied = CopyEngineBuffer(bodyField, plan, body, bodySize);
+                            if (copied == StringCopy::Copied && !body.empty()) {
+                                const std::string sep = ": ";
+                                if (text.size() + sep.size() < MaxResponse) {
+                                    const std::size_t room = MaxResponse - text.size() - sep.size();
+                                    text += sep;
+                                    text.append(body, 0, body.size() < room ? body.size() : room);
+                                }
+                            }
+                        }
+                        result->Finish(std::move(text), false);
+                    }
+                } else {
+                    result->Fail("http-post-callback detector: requestSent=true; empty response and error");
+                }
+            }
+            request->Answered();
+        } catch (...) { /* Engine copies still own the pins on allocation failure. */ }
+    }
+    inline static const Operations operations{
+        Invoke,
+        [](void* to, const void* from) { new(to) Capture(*static_cast<const Capture*>(from)); },
+        [](void* to, void* from) { new(to) Capture(std::move(*static_cast<Capture*>(from))); },
+        Destroy};
+    explicit PostCallback(const std::shared_ptr<RequestPins>& request) :
+        tagged(reinterpret_cast<std::uintptr_t>(&operations) | 6) {
+        new(capture) Capture{request, (request->token << 1) | 1};
+    }
+};
+static_assert(sizeof(PostCallback) == 32 && sizeof(PostCallback::Capture) == 24);
+
+struct PostInvocation {
+    const PostPlan* plan;
+    const std::string* url; const std::string* contentType; const std::string* body;
+    PostCallback* callback;
+};
+inline void InvokePost(PostInvocation* call) {
+    alignas(16) unsigned char httpStorage[4096]{};
+    using HttpCtor = void(*)(void*, const std::string*, int, int);
+    using HttpPost = void(*)(void*, const std::string*, const std::string*, bool, const PostCallback*, bool, bool);
+    using HttpDtor = void(*)(void*);
+    reinterpret_cast<HttpCtor>(call->plan->httpCtor)(httpStorage, call->url, 0, 0);
+    struct HttpGuard {
+        void* storage;
+        HttpDtor dtor;
+        ~HttpGuard() { dtor(storage); }
+    } guard{httpStorage, reinterpret_cast<HttpDtor>(call->plan->httpDtor)};
+    reinterpret_cast<HttpPost>(call->plan->httpPost)(
+        httpStorage, call->body, call->contentType, false, call->callback, false, true);
+}
+__declspec(noinline) inline DWORD GuardPost(PostInvocation* call) {
+    __try { InvokePost(call); return 0; }
+    __except (GetExceptionCode() == 0xE06D7363 ? EXCEPTION_CONTINUE_SEARCH : EXCEPTION_EXECUTE_HANDLER) { return GetExceptionCode(); }
+}
+
 struct YieldInvocation {
     const Input* input; void* target;
     const std::string* first; const std::string* second; const std::string* third;
@@ -346,9 +537,13 @@ std::shared_ptr<Completion> Begin(void* target, std::shared_ptr<void> hold,
     if (size < sizeof(input)) throw std::runtime_error("Truncated function request");
     std::memcpy(&input, bytes, sizeof(input));
     Sites sites;
+    PostPlan postPlan{};
     const bool yields = Yields(input.mode);
-    if (input.mode < 1 || input.mode > 9 || (input.reserved && (input.mode == 3 || input.mode >= 6)) || input.field < 8 || input.field > 65520
-        || input.field % 8 || (yields ? !ReadYieldSites(input, bytes, size, sites)
+    const bool uncompressedPost = input.mode == 10;
+    if (input.mode < 1 || input.mode > 10 || (input.reserved && (input.mode == 3 || (input.mode >= 6 && input.mode <= 9))) || input.field < 8 || input.field > 65520
+        || input.field % 8
+        || (uncompressedPost ? !ReadPostPlan(input, bytes, size, postPlan)
+            : yields ? !ReadYieldSites(input, bytes, size, sites)
             : size != sizeof(input) + static_cast<std::uint64_t>(input.firstSize) + input.secondSize))
         throw std::runtime_error("Invalid function request");
     std::uint64_t table = 0, function = 0;
@@ -358,9 +553,10 @@ std::shared_ptr<Completion> Begin(void* target, std::shared_ptr<void> hold,
     std::int64_t adjustment = 0;
 #endif
     // A post's function is stored without a receiver adjustment beside it.
+    const bool unadjusted = input.mode == 5 || input.mode == 10;
     if (!read(input.descriptor, &table, sizeof(table)) || table != input.table
         || !read(input.descriptor + input.field, &function, sizeof(function)) || function != input.function
-        || (input.mode != 5 && (!read(input.descriptor + input.field + 8, &adjustment, sizeof(adjustment)) || adjustment != 0)))
+        || (!unadjusted && (!read(input.descriptor + input.field + 8, &adjustment, sizeof(adjustment)) || adjustment != 0)))
         throw std::runtime_error("Function binding was replaced before execution");
     const std::string first(bytes + sizeof(input), input.firstSize);
     const std::string second(bytes + sizeof(input) + input.firstSize, input.secondSize);
@@ -400,7 +596,7 @@ std::shared_ptr<Completion> Begin(void* target, std::shared_ptr<void> hold,
     }
 #ifdef _WIN32
     else if (yields) {
-        if (input.mode == 5) {
+        if (input.mode == 5 || input.mode == 10) {
             // The receiver is the selected DataModel, live as the task starts.
             const auto instance = reinterpret_cast<std::uintptr_t>(target);
             if (third.empty() || input.enums[2] > instance) throw std::runtime_error("Invalid DataModel post request");
@@ -411,22 +607,40 @@ std::shared_ptr<Completion> Begin(void* target, std::shared_ptr<void> hold,
                 throw StaleDataModel("The DataModel is no longer live; retry");
             target = reinterpret_cast<void*>(instance - input.enums[2]);
         }
-        auto request = RegisterCompletion(result, std::move(hold), std::move(sites));
-        Callback success(request, true), error(request, false);
-        struct Cleanup {
-            Callback* success; Callback* error;
-            ~Cleanup() { Callback::Destroy(success); Callback::Destroy(error); }
-        } cleanup{&success, &error};
-        YieldInvocation invocation{&input, target, &first, &second, &third, &success, &error};
-        try {
-            if (GuardYield(&invocation))
-                throw Failure(InvocationCode, "yield-invocation: engine fault; requestSent=unknown; inspect before retrying", 2);
-        } catch (const Failure&) { request->Unregister(); throw; }
-        catch (...) {
-            request->Unregister();
-            throw Failure(InvocationCode, "yield-invocation: engine exception; requestSent=unknown; inspect before retrying", 2);
+        if (input.mode == 10) {
+            auto request = RegisterCompletion(result, std::move(hold));
+            request->plan = postPlan;
+            PostCallback callback(request);
+            struct Cleanup {
+                PostCallback* callback;
+                ~Cleanup() { PostCallback::Destroy(callback); }
+            } cleanup{&callback};
+            PostInvocation invocation{&postPlan, &first, &second, &third, &callback};
+            try {
+                if (GuardPost(&invocation))
+                    throw Failure(InvocationCode, "post-invocation: engine fault; requestSent=unknown; inspect before retrying", 2);
+            } catch (const Failure&) { request->Unregister(); throw; }
+            catch (...) {
+                request->Unregister();
+                throw Failure(InvocationCode, "post-invocation: engine exception; requestSent=unknown; inspect before retrying", 2);
+            }
+        } else {
+            auto request = RegisterCompletion(result, std::move(hold), std::move(sites));
+            Callback success(request, true), error(request, false);
+            struct Cleanup {
+                Callback* success; Callback* error;
+                ~Cleanup() { Callback::Destroy(success); Callback::Destroy(error); }
+            } cleanup{&success, &error};
+            YieldInvocation invocation{&input, target, &first, &second, &third, &success, &error};
+            try {
+                if (GuardYield(&invocation))
+                    throw Failure(InvocationCode, "yield-invocation: engine fault; requestSent=unknown; inspect before retrying", 2);
+            } catch (const Failure&) { request->Unregister(); throw; }
+            catch (...) {
+                request->Unregister();
+                throw Failure(InvocationCode, "yield-invocation: engine exception; requestSent=unknown; inspect before retrying", 2);
+            }
         }
-
     }
 #endif
     else if (input.mode >= 6 && input.mode <= 9) {

@@ -1800,7 +1800,7 @@ static bool ValidPropertyRead(const PropertyReadParams* params, bool& flag)
         && params->inputSize >= sizeof(function) + function.firstSize
         && !std::memcmp(params->input + sizeof(function), "RemovePackageModificationPopupDialog", function.firstSize)));
     // A post is a call on the DataModel itself and carries its body beside it.
-    const bool posts = function.mode == 5;
+    const bool posts = function.mode == 5 || function.mode == 10;
     if (!params || !params->taskContext || !params->submitTask || !params->target ||
         !params->owner || !params->dataModelOwner || !params->descriptor || !params->getter ||
         !params->classDescriptor || !params->descriptorVtable || params->classOffset > 0x100 ||
@@ -1853,7 +1853,7 @@ static DWORD RunPropertyRead(PropertyReadParams* params, std::size_t count = 1)
     if (task->retirement) task->modelPin = modelHold;
     task->result = *params;
     if (count > 1) task->batch.assign(params, params + count);
-    if (params->operation == 7 || function.mode == 5) task->extraInput.assign(reinterpret_cast<const char*>(params->extraInput), static_cast<std::size_t>(params->extraInputSize));
+    if (params->operation == 7 || function.mode == 5 || function.mode == 10) task->extraInput.assign(reinterpret_cast<const char*>(params->extraInput), static_cast<std::size_t>(params->extraInputSize));
     task->deadline = GetTickCount64() + params->timeoutMs;
     if (!task->completed) return 0xE406;
     // Keep the DataModel alive through submission/wait, but do not put a strong

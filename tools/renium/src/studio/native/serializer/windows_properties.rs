@@ -562,7 +562,7 @@ impl NativeProperty {
         );
         let target = read_u64(&self.parameters, 16)? as usize;
         // The package flag getter and a post are members of the DataModel.
-        let of_model = matches!(input.mode, 4 | 5);
+        let of_model = matches!(input.mode, 4 | 5 | 10);
         let receiver_offset = if of_model {
             anyhow::ensure!(
                 model.outer.checked_add(model.layout.data_model_instance) == Some(target),
@@ -604,7 +604,7 @@ impl NativeProperty {
                 "BoundYieldFuncDesc",
                 "V34@0W4ThrottlingPriority@2@W4HttpContentType@HttpContentTypeEnum@Enums@2@W4HttpRequestType@2@@Z$0A@$04@Reflection@RBX@@",
             ),
-            5 => (
+            5 | 10 => (
                 "BoundYieldFuncDesc",
                 "V34@00W4HttpRequestType@2@@Z$00$03@Reflection@RBX@@",
             ),
@@ -614,7 +614,7 @@ impl NativeProperty {
             signature
                 == match input.mode {
                     4 => ".?AV?$BoundFuncDesc@VDataModel@RBX@@$$A6A_NV?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@@Z$0A@$00@Reflection@RBX@@".to_string(),
-                    5 => format!(".?AV?${kind}@VDataModel@RBX@@$$A6A{string}{tail}"),
+                    5 | 10 => format!(".?AV?${kind}@VDataModel@RBX@@$$A6A{string}{tail}"),
                     _ => format!(".?AV?${kind}@VHttpRbxApiService@RBX@@$$A6A{string}{tail}"),
                 },
             NativeError::Unsupported(format!(
@@ -633,7 +633,7 @@ impl NativeProperty {
                 "function-descriptor detector: not a complete reflection object".into()
             )
         );
-        let (field, function) = if input.mode == 5 {
+        let (field, function) = if matches!(input.mode, 5 | 10) {
             functions::unadjusted_binding(
                 &self.memory,
                 studio,
@@ -655,7 +655,26 @@ impl NativeProperty {
             functions::binding(&self.memory, studio, &layout, descriptor, table)
                 .context("function-entrypoint detector")?
         };
-        if matches!(input.mode, 1 | 2 | 5) {
+        if input.mode == 10 {
+            let member = functions::Member::of(5, Some(receiver_offset));
+            let contract = functions::qualify_yield(
+                &self.memory,
+                studio,
+                &layout,
+                table,
+                (field, function),
+                member,
+            )
+            .and_then(|contract| {
+                functions::post_plan(&self.memory, studio, &layout, function, contract.layout)
+            })
+            .map_err(|error| super::super::functions::FunctionFailure {
+                code: 0xE413,
+                sent: Some(false),
+                message: format!("{error:#}"),
+            })?;
+            input.attach_post_plan(&contract)?;
+        } else if matches!(input.mode, 1 | 2 | 5) {
             let member = functions::Member::of(input.mode, of_model.then_some(receiver_offset));
             input
                 .qualify_yield(|| {
@@ -700,7 +719,7 @@ impl NativeProperty {
     /// yielding call does.
     pub(super) fn post(&mut self, body: &[u8], timeout: Duration) -> Result<serde_json::Value> {
         anyhow::ensure!(
-            read_u32(&self.parameters, INPUT + 20)? == 5 && !body.is_empty(),
+            matches!(read_u32(&self.parameters, INPUT + 20)?, 5 | 10) && !body.is_empty(),
             NativeError::Unsupported("A post was not prepared".into())
         );
         self.parameters.truncate(SIZE);
@@ -713,7 +732,7 @@ impl NativeProperty {
     pub(crate) fn call_function_answer(&mut self, timeout: Duration) -> Result<serde_json::Value> {
         let text = self.call_function(timeout)?;
         Ok(
-            if matches!(read_u32(&self.parameters, INPUT + 20)?, 1 | 2 | 5) {
+            if matches!(read_u32(&self.parameters, INPUT + 20)?, 1 | 2 | 5 | 10) {
                 serde_json::json!({"httpError":read_u32(&self.parameters, EXCEPTION_CODE)? == 1,"text":text})
             } else {
                 serde_json::Value::String(text)
@@ -851,7 +870,7 @@ fn property_value(parameters: &[u8]) -> Result<String> {
 
 fn function_value(parameters: &[u8]) -> Result<String> {
     property_value(parameters).map_err(|error| {
-        if read_u32(parameters, INPUT + 20).is_ok_and(|mode| matches!(mode, 1 | 2 | 5)) {
+        if read_u32(parameters, INPUT + 20).is_ok_and(|mode| matches!(mode, 1 | 2 | 5 | 10)) {
             super::super::functions::FunctionFailure {
                 code: 0xE415,
                 sent: Some(true),
