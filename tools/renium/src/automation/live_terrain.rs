@@ -21,7 +21,7 @@ impl Observer {
                 .context("Live Sync has no Studio runtime")?;
             let state = bridge.call_for_runtime_with_timeout(
                 "getStudioChangeState",
-                json!({"nativeTerrainRelay": true}),
+                json!({"start": false, "nativeTerrainRelay": true}),
                 BridgeTarget::Edit,
                 runtime,
                 Some(Duration::from_secs(3)),

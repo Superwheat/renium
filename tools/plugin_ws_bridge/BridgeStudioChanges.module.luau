@@ -1663,7 +1663,9 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 		if not api.isTracking(serviceName) or state.onlyCodeMode then
 			return nil
 		end
-		materializeLazyService(serviceName)
+		if not (nativeAttributeRelay ~= nil and nativeAttributeRelay.ready and nativeAttributeRelay.services[serviceName] == true) then
+			materializeLazyService(serviceName)
+		end
 		local observation = state.attributeObservations[serviceName]
 		if observation == nil or not observation.active then
 			observation = { active = true, generation = 0, connections = state.connectionServiceByInstance }
@@ -2151,12 +2153,15 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 		local directConnect = nativeAttributeRelay ~= nil and nativeAttributeRelay.ready and state.itemChangedAvailable
 		local canSuspend = verifiedPushProof == nil and not state.onlyCodeMode and directConnect
 		for serviceName in pairs(journal.services) do
-			materializeLazyService(serviceName)
-			additions[serviceName] = {}
-			includedClasses[serviceName] = {}
 			local isDirect = directConnect
 				and nativeAttributeRelay ~= nil
 				and nativeAttributeRelay.services[serviceName] == true
+			local isWholeReplace = wholeReplacedServices ~= nil and wholeReplacedServices[serviceName] == true
+			if not isDirect or isWholeReplace then
+				materializeLazyService(serviceName)
+			end
+			additions[serviceName] = {}
+			includedClasses[serviceName] = {}
 			directServices[serviceName] = isDirect
 			local service = state.serviceRoots[serviceName]
 			if type(config.exportInclusionUnder) == "function" and service ~= nil then
@@ -4025,7 +4030,7 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 				proofLedger.attributes[proofService] = (proofLedger.attributes[proofService] or 0) + 1
 				noteTouched(verifiedPushProof, proofService, instance, "values", "@attributes")
 			end
-			if relay.cached then return end
+			if relay.cached and not state.persistentTracking then return end
 			if bulkExpectedProperties ~= nil then
 				if
 					activeBulkWrite ~= nil
@@ -6384,12 +6389,14 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 			continuedNativeRelay = true
 		elseif params.start ~= false and params.stop ~= true and params.releaseTrackingGuardId == nil
 			and nativeAttributeRelay and nativeAttributeRelay.cached and params.nativeAttributeRelay ~= true then
-			-- A lease that arms no relay of its own (a Renium edit) watches
-			-- attributes with local listeners, and the kept proof's relay goes
-			-- on observing for that proof: the next pull is scoped to what the
-			-- edit touched. Tracking that only the proof held restarts with the
-			-- lease, as it does after a replaced relay below.
-			if heldOnlyByRetainedProofs() then
+			if params.lazyTracking == true and nativeAttributeRelay.nativeArmed == true
+				and not state.onlyCodeMode
+				and (state.itemChangedAvailable or ensurePropertySignal())
+			then
+				state.itemChangedAvailable = true
+				nativeAttributeRelay.cached = false
+				nativeAttributeRelay.ready = true
+			elseif heldOnlyByRetainedProofs() then
 				stopTracking()
 			elseif nativeAttributeRelay.ready then
 				promoteNativeAttributeConnections()
@@ -6447,9 +6454,11 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 		if params.stop == true then
 			local keepCached = params.keepCachedProof == true
 				and nativeAttributeRelay ~= nil
-				and nativeAttributeRelay.cached == true
+				and nativeAttributeRelay.nativeArmed == true
+				and (nativeAttributeRelay.cached == true or verifiedPushProof ~= nil or keptPushProof ~= nil)
 			if nativeAttributeRelay then
 				if keepCached then
+					nativeAttributeRelay.cached = true
 					nativeAttributeRelay.retainedGuardId = nil
 				else
 					nativeAttributeRelay.cached = false
@@ -6462,8 +6471,20 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 			releaseTrackingGuard(params.releaseTrackingGuardId)
 		elseif params.start ~= false then
 			local trackingGuardId = params.trackingGuardId
+			local persistentNativeLazy = false
 			if type(trackingGuardId) == "string" and trackingGuardId ~= "" then
 				acquireTrackingGuard(trackingGuardId)
+			elseif (params.lazyTracking == true or (state.persistentTracking and nativeAttributeRelay ~= nil and nativeAttributeRelay.ready))
+				and nativeAttributeRelay ~= nil
+				and nativeAttributeRelay.nativeArmed == true
+				and not state.onlyCodeMode
+				and (state.itemChangedAvailable or ensurePropertySignal())
+			then
+				state.itemChangedAvailable = true
+				nativeAttributeRelay.cached = false
+				nativeAttributeRelay.ready = true
+				state.persistentTracking = true
+				persistentNativeLazy = true
 			else
 				local started = os.clock()
 				promoteNativeAttributeConnections()
@@ -6487,7 +6508,8 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 					unwatchService(serviceName)
 				end
 			end
-			local useLazyTracking = false
+			local useLazyTracking = persistentNativeLazy
+				or (state.persistentTracking and nativeAttributeRelay ~= nil and nativeAttributeRelay.ready)
 			if params.lazyTracking == true and not state.persistentTracking then
 				if continuedNativeRelay then
 					if pushProofMatches == true then

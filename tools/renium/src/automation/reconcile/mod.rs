@@ -92,6 +92,8 @@ mod staging;
 mod tests;
 mod text_merge;
 mod types;
+#[cfg(windows)]
+pub(crate) use types::NativeRelay;
 pub(crate) mod verify;
 
 pub(crate) use conflict::*;

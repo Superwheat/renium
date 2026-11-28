@@ -2238,6 +2238,7 @@ pub(crate) fn studio_change_state_result(
             "start": !args.no_start,
             "stop": args.stop,
             "keepCachedProof": args.stop,
+            "lazyTracking": !args.no_start && !args.stop && cfg!(windows),
             "ackSeq": args.ack_seq,
             "ackRuntimeSettingsSeq": args.ack_runtime_settings_seq,
             "ackEditorActions": args.ack_actions,
@@ -2253,6 +2254,12 @@ pub(crate) fn studio_change_state_result(
         None,
     )?;
     ensure_plugin_api_ok(&result)?;
+    #[cfg(windows)]
+    if args.stop {
+        let relay = crate::system::LockRecover::lock_recover(&bridge.live_attribute_relays)
+            .remove(runtime_id);
+        drop(relay);
+    }
     Ok(if details {
         result
     } else {

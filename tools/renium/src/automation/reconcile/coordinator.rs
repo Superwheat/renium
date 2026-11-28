@@ -383,24 +383,33 @@ fn held_comparison_files(
     (files_may_move, files_known): (bool, bool),
 ) -> Result<std::result::Result<(ExportProjectStage, ProjectSnapshot), &'static str>> {
     let root = Path::new(&context.root);
-    if packing_link_enforcement(root, Path::new(&context.source))?.is_some() {
-        return Ok(Err("the comparison folds packed link scripts"));
-    }
+    let enforcement = packing_link_enforcement(root, Path::new(&context.source))?;
     let stage = project_comparison_stage(context, &sync_services())?;
     let sorted = |paths: &[PathBuf]| {
-        let mut paths = paths.to_vec();
+        let mut paths = paths
+            .iter()
+            .filter(|path| !super::derived_project_path(path))
+            .cloned()
+            .collect::<Vec<_>>();
         paths.sort();
         paths
     };
     if sorted(stage.publish_paths()) != sorted(&held.paths) {
         return Ok(Err("the comparison reads other paths than the pull wrote"));
     }
-    if files_known {
-        return Ok(Ok((stage, held.project.clone())));
-    }
-    let editor = capture_snapshot(root, stage.publish_paths())?;
-    if !files_may_move && editor != held.project {
-        return Ok(Err("the files changed since"));
+    let editor = if files_known {
+        held.project.clone()
+    } else {
+        let editor = capture_snapshot(root, stage.publish_paths())?;
+        if !files_may_move && editor != held.project {
+            return Ok(Err("the files changed since"));
+        }
+        editor
+    };
+    if let Some(enforcement) = enforcement.as_ref()
+        && super::staging::has_inline_read_only_link_scripts(enforcement, &editor)?
+    {
+        return Ok(Err("the comparison folds packed link scripts"));
     }
     Ok(Ok((stage, editor)))
 }
@@ -1174,7 +1183,7 @@ impl Coordinator {
         (held, paths): (HeldFiles, Vec<PathBuf>),
     ) -> Result<()> {
         let HeldFiles {
-            entry,
+            mut entry,
             stage,
             editor,
             synced,
@@ -1186,6 +1195,13 @@ impl Coordinator {
             record.baseline = Some(StoredSnapshot::write(root, &setup.key, &entry.project)?);
             record.studio_checkpoint = None;
             log_reconcile_timing("held baseline as the last sync", phase);
+        }
+        #[cfg(windows)]
+        if let Some(relay) = entry.relay.take() {
+            bridge
+                .live_attribute_relays
+                .lock_recover()
+                .insert(studio_guard.runtime_id.clone(), relay);
         }
         drop(entry);
         continue_clean_verify(setup, record);

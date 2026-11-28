@@ -48,6 +48,82 @@ fn read_store_structure(bytes: &[u8]) -> Result<SettingsBytecode> {
 /// stores compare, and the capture's file no longer reads as a script to
 /// pull. Which scripts count is decided by the link manifest, the signal the
 /// push side uses, not by the store carrying inline text.
+#[cfg(any(windows, target_os = "macos"))]
+pub(super) fn has_inline_read_only_link_scripts(
+    enforcement: &crate::project::package_links::LinkEnforcement,
+    editor: &ProjectSnapshot,
+) -> Result<bool> {
+    let ro_services: HashSet<&str> = enforcement
+        .read_only_packages
+        .iter()
+        .map(|target| target.service.as_str())
+        .collect();
+    if ro_services.is_empty() {
+        return Ok(false);
+    }
+    for (path, entry) in &editor.entries {
+        if !path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(is_service_settings_file_name)
+        {
+            continue;
+        }
+        let SnapshotEntry::File(editor_bytes) = entry else {
+            continue;
+        };
+        let is_block = crate::settings::bytecode::blocks::is_block_store(editor_bytes);
+        let editor_doc = read_store_structure(editor_bytes)
+            .with_context(|| format!("Could not read the store {}", path.display()))?;
+        let service = settings_service_name(path, &editor_doc, &editor_doc)?;
+        if !ro_services.contains(service.as_str()) {
+            continue;
+        }
+        let editor_paths = crate::editor::paths::build_editor_instance_paths(&editor_doc, &service);
+        let candidates: Vec<usize> = editor_doc
+            .instances
+            .iter()
+            .enumerate()
+            .zip(&editor_paths)
+            .filter(|((_, instance), _)| is_lua_source_class(&instance.class_name))
+            .filter_map(|((index, _), instance_path)| {
+                let p = instance_path.as_ref()?;
+                enforcement.read_only_package_for_path(
+                    &service,
+                    &p.path_segments,
+                    &p.path_ordinals,
+                )?;
+                Some(index)
+            })
+            .collect();
+        if candidates.is_empty() {
+            continue;
+        }
+        if is_block {
+            let rows = crate::settings::bytecode::blocks::BlockStore::open(editor_bytes)
+                .and_then(|store| store.rows(&candidates))
+                .with_context(|| format!("Could not read the store {}", path.display()))?;
+            if rows.iter().any(|(_, row)| {
+                row.properties
+                    .get("Source")
+                    .and_then(Value::as_str)
+                    .is_some_and(|text| text != crate::settings::EXTERNAL_SOURCE_MARKER)
+            }) {
+                return Ok(true);
+            }
+        } else if candidates.iter().any(|&index| {
+            editor_doc.instances[index]
+                .properties
+                .get("Source")
+                .and_then(Value::as_str)
+                .is_some_and(|text| text != crate::settings::EXTERNAL_SOURCE_MARKER)
+        }) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 pub(crate) fn pack_read_only_link_scripts_with(
     enforcement: &crate::project::package_links::LinkEnforcement,
     root: &Path,
