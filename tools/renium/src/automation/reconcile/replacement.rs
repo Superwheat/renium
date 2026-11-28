@@ -1234,11 +1234,11 @@ pub(crate) static PAIRED_FIRST: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
 /// The stores whose namesakes were paired by their order: the ones refused
-/// for what such a pair holds, and the ones taken.
+/// for what such a pair holds, and the ones taken, each by `copies_key`.
 #[cfg(test)]
-pub(crate) static BY_ORDER: [std::sync::atomic::AtomicUsize; 2] = [
-    std::sync::atomic::AtomicUsize::new(0),
-    std::sync::atomic::AtomicUsize::new(0),
+pub(crate) static BY_ORDER: [std::sync::Mutex<Vec<u64>>; 2] = [
+    std::sync::Mutex::new(Vec::new()),
+    std::sync::Mutex::new(Vec::new()),
 ];
 
 /// The stores prepared from instances paired each by itself.
@@ -1875,7 +1875,10 @@ fn changed_instances_placed(
         }
         if taken.is_none() {
             #[cfg(test)]
-            BY_ORDER[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            BY_ORDER[0]
+                .lock()
+                .unwrap()
+                .push(copies_key(desired_bytes, observed_bytes));
             return Ok(ChangedInstances::Apart(match files {
                 PlacedFiles::Whole(current, ..) => Some(current),
                 PlacedFiles::Rows(_) => None,
@@ -2008,7 +2011,10 @@ fn changed_instances_placed(
             &studio_of,
         );
         #[cfg(test)]
-        BY_ORDER[usize::from(!named)].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        BY_ORDER[usize::from(!named)]
+            .lock()
+            .unwrap()
+            .push(copies_key(desired_bytes, observed_bytes));
         if named {
             return Ok(ChangedInstances::Apart((!files_too).then_some(current)));
         }
@@ -3289,17 +3295,18 @@ mod heavy_delta_tests {
         let desired_doc = make_doc(1, false, false, false);
         let obs_unchanged_ref = make_doc(10_000, true, false, true);
         let obs_swapped_ref = make_doc(20_000, true, true, true);
-        let desired_entry = SnapshotEntry::File(
-            crate::settings::bytecode::encode_settings_bytecode(&desired_doc).unwrap(),
-        );
-        let obs_same_entry = SnapshotEntry::File(
-            crate::settings::bytecode::encode_settings_bytecode(&obs_unchanged_ref).unwrap(),
-        );
-        let obs_swap_entry = SnapshotEntry::File(
-            crate::settings::bytecode::encode_settings_bytecode(&obs_swapped_ref).unwrap(),
-        );
+        let desired_bytes =
+            crate::settings::bytecode::encode_settings_bytecode(&desired_doc).unwrap();
+        let obs_same_bytes =
+            crate::settings::bytecode::encode_settings_bytecode(&obs_unchanged_ref).unwrap();
+        let obs_swap_bytes =
+            crate::settings::bytecode::encode_settings_bytecode(&obs_swapped_ref).unwrap();
+        let same_key = copies_key(&desired_bytes, &obs_same_bytes);
+        let swap_key = copies_key(&desired_bytes, &obs_swap_bytes);
+        let desired_entry = SnapshotEntry::File(desired_bytes);
+        let obs_same_entry = SnapshotEntry::File(obs_same_bytes);
+        let obs_swap_entry = SnapshotEntry::File(obs_swap_bytes);
 
-        let before_accepted = BY_ORDER[1].load(std::sync::atomic::Ordering::Relaxed);
         let path = Path::new("instances/Workspace.renium");
         let res = changed_instances_alone(
             path,
@@ -3312,11 +3319,10 @@ mod heavy_delta_tests {
         .unwrap();
         assert!(matches!(res, ChangedInstances::Prepared(_)));
         assert!(
-            BY_ORDER[1].load(std::sync::atomic::Ordering::Relaxed) > before_accepted,
+            BY_ORDER[1].lock().unwrap().contains(&same_key),
             "unchanged twin reference must accept by-order pairing"
         );
 
-        let before_refused = BY_ORDER[0].load(std::sync::atomic::Ordering::Relaxed);
         let res_swap = changed_instances_alone(
             path,
             Some(&desired_entry),
@@ -3331,7 +3337,7 @@ mod heavy_delta_tests {
             ChangedInstances::Prepared(_) | ChangedInstances::Whole(_)
         ));
         assert!(
-            BY_ORDER[0].load(std::sync::atomic::Ordering::Relaxed) > before_refused,
+            BY_ORDER[0].lock().unwrap().contains(&swap_key),
             "swapped twin reference must reject by-order pairing and fall back"
         );
     }
@@ -3423,28 +3429,25 @@ mod heavy_delta_tests {
                 instances,
             }
         };
-        let desired_entry = SnapshotEntry::File(
-            crate::settings::bytecode::encode_settings_bytecode(&make_doc(
-                1, "11,22,33", 0.0, false,
-            ))
-            .unwrap(),
-        );
-        let obs_reordered = SnapshotEntry::File(
-            crate::settings::bytecode::encode_settings_bytecode(&make_doc(
-                10_000, "33,11,22", 0.25, true,
-            ))
-            .unwrap(),
-        );
-        let obs_mutated = SnapshotEntry::File(
-            crate::settings::bytecode::encode_settings_bytecode(&make_doc(
-                20_000, "11,22,99", 0.25, true,
-            ))
-            .unwrap(),
-        );
+        let desired_bytes = crate::settings::bytecode::encode_settings_bytecode(&make_doc(
+            1, "11,22,33", 0.0, false,
+        ))
+        .unwrap();
+        let obs_reordered_bytes = crate::settings::bytecode::encode_settings_bytecode(&make_doc(
+            10_000, "33,11,22", 0.25, true,
+        ))
+        .unwrap();
+        let obs_mutated_bytes = crate::settings::bytecode::encode_settings_bytecode(&make_doc(
+            20_000, "11,22,99", 0.25, true,
+        ))
+        .unwrap();
+        let reordered_key = copies_key(&desired_bytes, &obs_reordered_bytes);
+        let mutated_key = copies_key(&desired_bytes, &obs_mutated_bytes);
+        let desired_entry = SnapshotEntry::File(desired_bytes);
+        let obs_reordered = SnapshotEntry::File(obs_reordered_bytes);
+        let obs_mutated = SnapshotEntry::File(obs_mutated_bytes);
         let path = Path::new("instances/Workspace.renium");
 
-        let before_accepted = BY_ORDER[1].load(std::sync::atomic::Ordering::Relaxed);
-        let before_refused = BY_ORDER[0].load(std::sync::atomic::Ordering::Relaxed);
         let res = changed_instances_alone(
             path,
             Some(&desired_entry),
@@ -3456,12 +3459,11 @@ mod heavy_delta_tests {
         .unwrap();
         assert!(matches!(res, ChangedInstances::Prepared(_)));
         assert!(
-            BY_ORDER[1].load(std::sync::atomic::Ordering::Relaxed) > before_accepted,
+            BY_ORDER[1].lock().unwrap().contains(&reordered_key),
             "equivalent reordered HumanoidDescription accessory list must stay on by-order fast path"
         );
-        assert_eq!(
-            BY_ORDER[0].load(std::sync::atomic::Ordering::Relaxed),
-            before_refused,
+        assert!(
+            !BY_ORDER[0].lock().unwrap().contains(&reordered_key),
             "equivalent reordered HumanoidDescription accessory list must not reject by-order"
         );
 
@@ -3479,7 +3481,7 @@ mod heavy_delta_tests {
             ChangedInstances::Prepared(_) | ChangedInstances::Whole(_)
         ));
         assert!(
-            BY_ORDER[0].load(std::sync::atomic::Ordering::Relaxed) > before_refused,
+            BY_ORDER[0].lock().unwrap().contains(&mutated_key),
             "genuinely changed HumanoidDescription under a twin must reject by-order"
         );
     }

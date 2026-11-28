@@ -2257,7 +2257,9 @@ fn copy_file_contents(source: &Path, destination: &Path) -> std::io::Result<()> 
 
 #[cfg(not(windows))]
 fn copy_file_contents(source: &Path, destination: &Path) -> std::io::Result<()> {
-    fs::copy(source, destination).map(drop)
+    let modified = fs::metadata(source)?.modified()?;
+    fs::copy(source, destination)?;
+    fs::File::open(destination)?.set_modified(modified)
 }
 
 #[cfg(target_os = "macos")]

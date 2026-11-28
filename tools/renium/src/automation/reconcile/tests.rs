@@ -7432,9 +7432,6 @@ fn a_store_prepared_from_its_changed_instances_is_pushed_as_the_whole_documents_
     // The copies of each store this test prepares (`copies_key`).
     let copies = std::sync::Mutex::new(HashSet::new());
     let paired_first_before = super::replacement::PAIRED_FIRST.load(Ordering::Relaxed);
-    let by_order_before = super::replacement::BY_ORDER
-        .each_ref()
-        .map(|count| count.load(Ordering::Relaxed));
     run_seeds(300, |seed, _| {
         use crate::settings::bytecode::blocks::sim::{blocks_of_both, in_blocks};
         let mut rng = SimRng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
@@ -7810,7 +7807,12 @@ from the whole documents:
         // The ones whose namesakes were paired by their order: refused for
         // what such a pair holds, and taken.
         let by_order = [0, 1].map(|taken| {
-            super::replacement::BY_ORDER[taken].load(Ordering::Relaxed) - by_order_before[taken]
+            super::replacement::BY_ORDER[taken]
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|key| copies.contains(*key))
+                .count()
         });
         assert!(
             by_order[0] >= 5 && by_order[1] >= 8,
