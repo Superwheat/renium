@@ -42,7 +42,14 @@ Most Studio MCP tools stop at editing scripts or running basic Luau. Renium remo
 
 ### Fast and lightweight on huge places
 
-Measured on a 202,000-instance place on a Windows desktop (v0.6.5), along with peak memory used by Renium's background process:
+Measured on a 202,553-instance place (37 MB `.rbxl`) on a Windows desktop:
+
+![Renium on a 202,000-instance place](docs/benchmarks/renium-202k-operations.png)
+
+![Whole-place sync: Renium vs Argon, Rojo, and Azul](docs/benchmarks/tool-comparison-speed-memory.png)
+
+<details>
+<summary>View raw speed and memory numbers</summary>
 
 | Action | Time | Peak memory |
 |---|---|---|
@@ -56,10 +63,6 @@ Measured on a 202,000-instance place on a Windows desktop (v0.6.5), along with p
 | Pull the entire place into an empty project | 3.2 s | 0.8 GB |
 | Push the entire project into an empty Studio place | 7 s | 1.3 GB |
 
-Every pull and push stays under 2 GB of memory.
-
-Compared side-by-side on the same place (time and peak process memory where measured):
-
 | Operation | Renium | Argon 2.0.29 | Rojo 7.7 | Azul 2.5.0 |
 |---|---|---|---|---|
 | Studio to files (202,000 instances) | ✅ 3.2 s (0.8 GB) | ❌ failed after 55 s (plugin freezes Studio) | ❌ `syncback` failed in 3.2 s (1.3 GB, duplicate names); 9.9 s (1.6 GB) after renaming 13,600+ instances | ⚠️ 16.1 s (0.6 GB) scripts + sourcemap only; +14.9 s (3.3 GB) for `azul pack` properties |
@@ -67,9 +70,16 @@ Compared side-by-side on the same place (time and peak process memory where meas
 | Studio to files (smaller subset) | ✅ 0.9 s (20k) / 1.4 s (68k) | ⚠️ 31 s (20k) | ❌ no live full-place pull | ⚠️ 5.6 s (0.3 GB) scripts only + 5.6 s (1.3 GB) `pack` (68k subset) |
 | Files to Studio (smaller subset) | ✅ 2.4 s (20k) / 2.9 s (68k) | ⚠️ 27 s (20k) | ⚠️ offline `.rbxl` build only | ❌ 240 s+ (only 21,166 / 68,140 landed after 4 min) |
 
+</details>
+
 ### Compact project files that work with Git
 
 Scripts stay plain `.luau` files. Non-script instances are packed into one compressed binary store per service (for example `instances/Workspace.renium`) instead of tens of thousands of tiny JSON files, duplicated `.rbxm` blobs, or a giant JSON dump:
+
+![Project size on disk and file count](docs/benchmarks/tool-comparison-disk-size.png)
+
+<details>
+<summary>View raw disk size and file count numbers</summary>
 
 | Tool / Format (same 202,000-instance place) | Size on disk | Files | What is stored |
 |---|---|---|---|
@@ -79,6 +89,8 @@ Scripts stay plain `.luau` files. Non-script instances are packed into one compr
 | **Azul 2.5.0** (live sync) | **42 MB** | **682 files** in 554 folders (681 `.luau` + 38 MB `sourcemap.json`) | ⚠️ Scripts and tree names only (no non-script properties, meshes, unions, or Terrain) |
 | **Azul 2.5.0** (`azul pack`, with properties) | **367 MB** | **682 files** (single 364 MB `sourcemap.json` + scripts) | ⚠️ Drops ~5,900 instances; no Terrain voxels or binary mesh/union geometry |
 | **Argon 2.0.29** | ❌ Failed on full 202k place | Wrote 9,952 tiny files before stalling | ⚠️ Plugin-accessible properties only (Rojo-style per-instance files/folders) |
+
+</details>
 
 That is 18 store files instead of thousands of scattered files or a 364 MB JSON blob. With Renium's Git setup, store files still diff and merge cleanly as text.
 
@@ -120,6 +132,8 @@ Because the helper interacts with Studio's internals, if a Studio update changes
 - **Zero schema bloat:** Renium exposes a single MCP tool that takes an argument list (or a batch of steps), so agents don't burn context loading dozens of tool schemas.
 - **Automatic registration:** The installer registers Renium for Claude Code, Codex, Cursor, Windsurf, Gemini CLI, and OpenCode (keeping a `.renium.bak` backup of every config file it touches).
 - **On-demand docs:** Each project gets a compact `RENIUM.md` (~2,500 tokens) and a folder of topic guides that the agent opens only when a task needs them.
+
+![AI agent token cost: Renium vs Roblox Studio MCP](docs/benchmarks/ai-tokens-comparison.png)
 
 ## Help
 
