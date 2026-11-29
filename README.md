@@ -44,9 +44,9 @@ Most Studio MCP tools stop at editing scripts or running basic Luau. Renium remo
 
 Measured on a 202,553-instance place (37 MB `.rbxl`) on a Windows desktop:
 
-![Renium on a 202,000-instance place](docs/benchmarks/renium-202k-operations.png)
+![Renium on a 202,000-instance place](assets/benchmarks/renium-202k-operations.png)
 
-![Whole-place sync: Renium vs Argon, Rojo, and Azul](docs/benchmarks/tool-comparison-speed-memory.png)
+![Whole-place sync: Renium vs Argon, Rojo, and Azul](assets/benchmarks/tool-comparison-speed-memory.png)
 
 <details>
 <summary>View raw speed and memory numbers</summary>
@@ -76,7 +76,7 @@ Measured on a 202,553-instance place (37 MB `.rbxl`) on a Windows desktop:
 
 Scripts stay plain `.luau` files. Non-script instances are packed into one compressed binary store per service (for example `instances/Workspace.renium`) instead of tens of thousands of tiny JSON files, duplicated `.rbxm` blobs, or a giant JSON dump:
 
-![Project size on disk and file count](docs/benchmarks/tool-comparison-disk-size.png)
+![Project size on disk and file count](assets/benchmarks/tool-comparison-disk-size.png)
 
 <details>
 <summary>View raw disk size and file count numbers</summary>
@@ -133,7 +133,7 @@ Because the helper interacts with Studio's internals, if a Studio update changes
 - **Automatic registration:** The installer registers Renium for Claude Code, Codex, Cursor, Windsurf, Gemini CLI, and OpenCode (keeping a `.renium.bak` backup of every config file it touches).
 - **On-demand docs:** Each project gets a compact `RENIUM.md` (~2,500 tokens) and a folder of topic guides that the agent opens only when a task needs them.
 
-![AI agent token cost: Renium vs Roblox Studio MCP](docs/benchmarks/ai-tokens-comparison.png)
+![AI agent token cost: Renium vs Roblox Studio MCP](assets/benchmarks/ai-tokens-comparison.png)
 
 ## Help
 

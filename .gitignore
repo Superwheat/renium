@@ -9,6 +9,8 @@
 !/aftman.toml
 !/.github/
 !/.github/**
+!/assets/
+!/assets/**
 !/tools/
 !/tools/**
 
