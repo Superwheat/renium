@@ -30,7 +30,7 @@ Renium pairs its Studio plugin with a native helper so you and your AI agent can
 | Whole-place binary sync (200k+ instances) | ✅ 3 to 7 s, < 2 GB | ⚠️ Offline `.rbxl` build only | ❌ Memory / freeze limits | ❌ Luau `Instance.new` (~129/s) | ❌ |
 | Compact Git-friendly binary stores | ✅ 41 MB (18 stores + scripts) | ⚠️ 153 MB / 10,463 files (`.rbxm` blobs) | ⚠️ Thousands of per-instance files | ⚠️ 367 MB (`364 MB` JSON when packed) | ❌ |
 | Automated multiplayer Playtests & per-client Luau | ✅ | ❌ | ❌ | ⚠️ Console streaming only | ⚠️ Single-session Luau only |
-| Background input (drags, touch, virtual gamepad) | ✅ Unfocused windows | ❌ | ❌ | ❌ | ⚠️ Basic, needs focus |
+| Background input (drags, touch, virtual gamepad) | ✅ | ❌ | ❌ | ❌ | ⚠️ Basic (keys & clicks) |
 | 60 FPS background video + game audio recording | ✅ Windows (while muted) | ❌ | ❌ | ❌ | ❌ |
 | Background Studio FPS unlock | ✅ Windows (up to 240 FPS) | ❌ | ❌ | ❌ | ❌ |
 | Signed-in Roblox web APIs (image upload, inventory) | ✅ No API key needed | ❌ | ❌ | ❌ | ❌ |
