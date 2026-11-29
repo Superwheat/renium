@@ -2495,6 +2495,18 @@ pub fn try_resolve_project_path(
     explicit: Option<&Path>,
     start: Option<&Path>,
 ) -> Result<Option<PathBuf>> {
+    try_resolve_project_path_for_place(
+        explicit,
+        start,
+        crate::app::context::place_selector().as_deref(),
+    )
+}
+
+fn try_resolve_project_path_for_place(
+    explicit: Option<&Path>,
+    start: Option<&Path>,
+    place: Option<&str>,
+) -> Result<Option<PathBuf>> {
     if let Some(explicit) = explicit {
         let path = if explicit.is_dir() {
             project_file_in_directory(explicit)?
@@ -2526,10 +2538,10 @@ pub fn try_resolve_project_path(
             break;
         }
     }
-    if let Some(place) = crate::project::experience::resolve_experience_place(
-        &start_dir,
-        crate::app::context::place_selector().as_deref(),
-    )? {
+    if let Some(selector) = place.filter(|value| !value.trim().is_empty())
+        && let Some(place) =
+            crate::project::experience::resolve_experience_place(&start_dir, Some(selector))?
+    {
         return project_file_in_directory(&place.root).map(Some);
     }
     Ok(None)
@@ -4055,12 +4067,14 @@ mod tests {
         )
         .unwrap();
 
-        let previous = crate::app::context::place_selector();
-        crate::app::context::set_place_selector(Some("baseplate".to_string()));
-        let resolved = try_resolve_project_path(None, Some(&dir));
-        crate::app::context::set_place_selector(previous);
-
-        let resolved = resolved.unwrap().unwrap();
+        assert!(
+            try_resolve_project_path_for_place(None, Some(&dir), None)
+                .unwrap()
+                .is_none()
+        );
+        let resolved = try_resolve_project_path_for_place(None, Some(&dir), Some("baseplate"))
+            .unwrap()
+            .unwrap();
         assert_eq!(
             canonical_path(&resolved).unwrap(),
             canonical_path(&proj_file).unwrap()
