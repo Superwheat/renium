@@ -20,8 +20,8 @@ Renium pairs its Studio plugin with a native helper so you and your AI agent can
 | Sync direction | ✅ Two-way + conflict merge | ⚠️ One-way (files to Studio) | ✅ Two-way | ✅ Two-way (Studio-first) | ❌ Direct Studio edits only |
 | Locked properties (`MeshId`, `CollisionFidelity`, etc.) | ✅ Read & write | ❌ | ❌ | ❌ | ❌ |
 | Terrain voxels, collision hulls & union geometry | ✅ Full two-way sync | ❌ | ⚠️ Partial (plugin limits) | ❌ | ❌ |
-| Whole-place binary sync (200k+ instances) | ✅ 3 to 7 s, < 2 GB | ⚠️ Build `.rbxl` only | ❌ Memory / timeout limits | ❌ Plugin-only | ❌ |
-| Compact Git-friendly binary stores | ✅ 1 file/service, text diffs | ⚠️ Many JSON / `.rbxmx` files | ⚠️ Many JSON / `.rbxmx` files | ⚠️ 1:1 folder mirror + `sourcemap.json` | ❌ |
+| Whole-place binary sync (200k+ instances) | ✅ 3 to 7 s, < 2 GB | ⚠️ Offline `.rbxl` build only | ❌ Memory / freeze limits | ❌ Luau `Instance.new` (~129/s) | ❌ |
+| Compact Git-friendly binary stores | ✅ 41 MB (18 stores + scripts) | ⚠️ 153 MB / 10,463 files (`.rbxm` blobs) | ⚠️ Thousands of per-instance files | ⚠️ 367 MB (`364 MB` JSON when packed) | ❌ |
 | Automated multiplayer Playtests & per-client Luau | ✅ | ❌ | ❌ | ⚠️ Console streaming only | ⚠️ Single-session Luau only |
 | Background input (drags, touch, virtual gamepad) | ✅ Unfocused windows | ❌ | ❌ | ❌ | ⚠️ Basic, needs focus |
 | 60 FPS background video + game audio recording | ✅ Windows (while muted) | ❌ | ❌ | ❌ | ❌ |
@@ -60,23 +60,27 @@ Every pull and push stays under 2 GB of memory.
 
 Compared side-by-side on the same place (time and peak process memory where measured):
 
-| Operation | Renium | Argon 2.0.29 | Rojo 7.7.0-rc.1 | Azul 2.5.0 |
+| Operation | Renium | Argon 2.0.29 | Rojo 7.7 | Azul 2.5.0 |
 |---|---|---|---|---|
-| Studio to files (202,000 instances) | ✅ 3.2 s (0.8 GB) | ❌ failed after 55 s | ❌ `syncback` failed in 3.2 s (1.3 GB, duplicate names); no live full-place pull | ⚠️ Studio-first plugin mirror (plugin API limits; not benchmarked) |
-| Files to Studio (202,000 instances) | ✅ 7 s (1.3 GB) | ❌ out of memory at 6.9 GB | ⚠️ offline `.rbxl` build only (no live two-way sync) | ⚠️ `azul build` / `push` via plugin (not benchmarked) |
-| Studio to files (20,000-instance subset) | ✅ 0.9 s | ⚠️ 31 s | ❌ no live full-place pull | ⚠️ plugin mirror (not benchmarked) |
-| Files to Studio (20,000-instance subset) | ✅ 2.4 s | ⚠️ 27 s | ⚠️ offline `.rbxl` build only | ⚠️ `azul build` / `push` via plugin (not benchmarked) |
+| Studio to files (202,000 instances) | ✅ 3.2 s (0.8 GB) | ❌ failed after 55 s (plugin freezes Studio) | ❌ `syncback` failed in 3.2 s (1.3 GB, duplicate names); 9.9 s (1.6 GB) after renaming 13,600+ instances | ⚠️ 16.1 s (0.6 GB) scripts + sourcemap only; +14.9 s (3.3 GB) for `azul pack` properties |
+| Files to Studio (202,000 instances) | ✅ 7 s (1.3 GB) | ❌ out of memory at 6.9 GB | ⚠️ offline `.rbxl` build only: 4.0 s (1.7 GB) after renaming; no live two-way sync | ❌ `azul build` creates instances via Luau at ~129/s (23,284 / 202,152 after 3 min; ~26 min projected) |
+| Studio to files (smaller subset) | ✅ 0.9 s (20k) / 1.4 s (68k) | ⚠️ 31 s (20k) | ❌ no live full-place pull | ⚠️ 5.6 s (0.3 GB) scripts only + 5.6 s (1.3 GB) `pack` (68k subset) |
+| Files to Studio (smaller subset) | ✅ 2.4 s (20k) / 2.9 s (68k) | ⚠️ 27 s (20k) | ⚠️ offline `.rbxl` build only | ❌ 240 s+ (only 21,166 / 68,140 landed after 4 min) |
 
 ### Compact project files that work with Git
 
-Scripts stay plain `.luau` files. Non-script instances are packed into one compressed binary store per service (for example `instances/Workspace.renium`) instead of tens of thousands of tiny JSON/folder trees:
+Scripts stay plain `.luau` files. Non-script instances are packed into one compressed binary store per service (for example `instances/Workspace.renium`) instead of tens of thousands of tiny JSON files, duplicated `.rbxm` blobs, or a giant JSON dump:
 
-| Format | Disk size |
-|---|---|
-| 202,000-instance place as `.rbxl` | 37 MB |
-| Same place as a Renium project | 41 MB (37 MB of stores, 4 MB of scripts) |
+| Tool / Format (same 202,000-instance place) | Size on disk | Files | What is stored |
+|---|---|---|---|
+| Source `.rbxl` file | 37 MB | 1 file | Full place (202,553 instances, 742 scripts, meshes, unions, Terrain) |
+| **Renium** | **41 MB** | **18 store files + 742 `.luau` scripts** | ✅ Full place: all properties, meshes, unions, Terrain, and plain `.luau` scripts |
+| **Rojo 7.7** (`syncback`, after renaming 13,600+ instances) | **153 MB** (174 MB on disk clusters) | **10,463 files** in 564 folders (8,833 `.rbxm`, 417 `.luau`, 911 `.meta.json`) | ⚠️ 325 of 742 scripts trapped inside `.rbxm` blobs; shared data copied per blob (105 MB vs 31 MB) |
+| **Azul 2.5.0** (live sync) | **42 MB** | **682 files** in 554 folders (681 `.luau` + 38 MB `sourcemap.json`) | ⚠️ Scripts and tree names only (no non-script properties, meshes, unions, or Terrain) |
+| **Azul 2.5.0** (`azul pack`, with properties) | **367 MB** | **682 files** (single 364 MB `sourcemap.json` + scripts) | ⚠️ Drops ~5,900 instances; no Terrain voxels or binary mesh/union geometry |
+| **Argon 2.0.29** | ❌ Failed on full 202k place | Wrote 9,952 tiny files before stalling | ⚠️ Plugin-accessible properties only (Rojo-style per-instance files/folders) |
 
-That is 18 store files instead of a file or folder per instance. With Renium's Git setup, store files still diff and merge cleanly as text.
+That is 18 store files instead of thousands of scattered files or a 364 MB JSON blob. With Renium's Git setup, store files still diff and merge cleanly as text.
 
 ### Safe two-way merging
 
