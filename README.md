@@ -65,10 +65,12 @@ Measured on a 202,553-instance place (37 MB `.rbxl`) on a Windows desktop:
 
 | Operation | Renium | Argon 2.0.29 | Rojo 7.7 | Azul 2.5.0 |
 |---|---|---|---|---|
-| Studio to files (202,000 instances) | ✅ 3.2 s (0.8 GB) | ❌ failed after 55 s (plugin freezes Studio) | ❌ `syncback` failed in 3.2 s (1.3 GB, duplicate names); 9.9 s (1.6 GB) after renaming 13,600+ instances | ⚠️ 16.1 s (0.6 GB) scripts + sourcemap only; +14.9 s (3.3 GB) for `azul pack` properties |
-| Files to Studio (202,000 instances) | ✅ 7 s (1.3 GB) | ❌ out of memory at 6.9 GB | ⚠️ offline `.rbxl` build only: 4.0 s (1.7 GB) after renaming; no live two-way sync | ❌ `azul build` creates instances via Luau at ~129/s (23,284 / 202,152 after 3 min; ~26 min projected) |
-| Studio to files (smaller subset) | ✅ 0.9 s (20k) / 1.4 s (68k) | ⚠️ 31 s (20k) | ❌ no live full-place pull | ⚠️ 5.6 s (0.3 GB) scripts only + 5.6 s (1.3 GB) `pack` (68k subset) |
-| Files to Studio (smaller subset) | ✅ 2.4 s (20k) / 2.9 s (68k) | ⚠️ 27 s (20k) | ⚠️ offline `.rbxl` build only | ❌ 240 s+ (only 21,166 / 68,140 landed after 4 min) |
+| Live Studio to files (202,000 instances) | ✅ 3.2 s (0.8 GB) | ❌ failed after 55 s (plugin freezes Studio) | ❌ not supported (one-way) | ⚠️ 16.1 s (0.6 GB) scripts only; 31.0 s (3.3 GB) with `azul pack` |
+| Live Files to Studio (202,000 instances) | ✅ 7 s (1.3 GB) | ❌ out of memory at 6.9 GB | ⚠️ `rojo serve` plugin-limited (no Terrain, meshes, unions, or locked props) | ❌ `azul build` creates instances via Luau at ~129/s (23,284 / 202,152 after 3 min; ~26 min projected) |
+| Offline `.rbxl` import (202,000 instances) | ✅ 2.4 s (0.8 GB) cold CLI / 1.2 s warm daemon | ❌ no offline `.rbxl` import | ❌ failed in 3.2 s (1.3 GB, duplicate names); 9.9 s (1.6 GB) after renaming 13,600+ instances | ❌ no offline `.rbxl` import |
+| Offline `.rbxl` build (202,000 instances) | ✅ 3.7 s (0.9 GB) cold CLI / 1.8 s warm daemon | ❌ failed to pull 202k project | ⚠️ 4.0 s (1.7 GB) on renamed copy only (drops 8 root objects/services) | ❌ no offline `.rbxl` builder |
+| Live Studio to files (smaller subset) | ✅ 0.9 s (20k) / 1.4 s (68k) | ⚠️ 31 s (20k) | ❌ not supported | ⚠️ 5.6 s (0.3 GB) scripts only + 5.6 s (1.3 GB) `pack` (68k subset) |
+| Live Files to Studio (smaller subset) | ✅ 2.4 s (20k) / 2.9 s (68k) | ⚠️ 27 s (20k) | ⚠️ plugin-limited | ❌ 240 s+ (only 21,166 / 68,140 landed after 4 min) |
 
 </details>
 
