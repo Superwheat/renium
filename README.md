@@ -1,155 +1,117 @@
 # Renium
 
-Two-way sync between Roblox Studio and a project folder, made for large places and
-for working with AI agents.
+Two-way sync and full automation for Roblox Studio, built for large places and AI agents.
 
 ## Why Renium
 
-### It syncs what a plugin cannot
+### Do what Roblox MCP and Studio plugins cannot
 
-Rojo, Argon and the Studio MCP servers work through a Studio plugin, and a plugin
-only gets what Roblox exposes to scripts. Renium has a native helper beside its
-plugin and reaches the rest:
+Rojo, Argon, and Roblox's built-in MCP server all work through a Studio plugin. Because Roblox sandboxes plugins, they are blocked from changing locked properties, touching raw terrain or mesh data, sending real player input, or using Studio's own APIs.
 
-- **Everything Studio saves.** It reads a place the way Studio writes a place file.
-  The project holds what scripts never see: collision meshes, union geometry, the
-  Terrain grid, mesh ids.
-- **Locked properties.** It reads and sets properties the scripting API refuses,
-  such as `MeshPart.MeshId` and `CollisionFidelity`.
-- **Roblox's own web APIs.** It sends requests to Roblox as the signed-in Studio
-  user, through a service Roblox reserves for its own scripts. The APIs Studio
-  itself uses, such as the creator inventory, are reachable without an API key.
-- **The whole place at once.** A push hands Studio the place in Studio's own binary
-  format. 200,000 instances arrive the way they do when Studio opens a place, not
-  one script call at a time.
+Renium pairs its Studio plugin with a native helper so you—and your AI agent—can work with the **entire** place:
 
-### The project is about the size of the place
+- **Change locked properties.** Read and write properties scripts are normally blocked from touching, like `MeshPart.MeshId`, `CollisionFidelity`, and other engine-locked fields.
+- **Sync everything Studio saves.** Terrain voxels, collision hulls, union geometry, mesh IDs, and every service live in your project—not just the subset plugins can see.
+- **Push whole places at native speed.** Instead of creating instances one script call at a time, Renium hands Studio its own binary format so 200,000 instances arrive the same way Studio opens a place.
+- **Use Roblox's web APIs without an API key.** Upload local images (`rbx iu`) or query creator inventory through your signed-in Studio session, with no Open Cloud API key setup required.
 
-Scripts are plain `.luau` files. Everything else is one compressed binary file per
-service, for example `instances/Workspace.renium`.
+### Let an AI agent build, playtest, and verify on its own
 
-| | Size |
-|---|---|
-| A place of 202,000 instances as an `.rbxl` | 37 MB |
-| The same place as a Renium project | 41 MB (37 MB of stores, 4 MB of scripts) |
+Most Studio MCP tools stop at editing scripts or running basic Luau. Renium removes the roadblocks where a human still had to step in:
 
-That is 18 store files instead of a file or a folder for every instance. With
-Renium's Git setup they still show and merge as text.
+- **Full Studio control.** Opens, reopens, saves, and closes places—including published places by place ID (`rbx ro PLACE_ID`)—and automatically dismisses startup popups (auto-recovery, lighting migration, package notices, low-memory warnings).
+- **Multiplayer playtests.** Launches a local server with as many Play clients as a test needs. Each client has its own Luau runner, console output, input stream, and screen capture.
+- **Real background input without stealing focus.** Mouse clicks, holds, smooth drags (for sliders and cameras), keyboard typing, phone/tablet touch emulation, and a virtual gamepad (buttons, D-pad, thumbsticks, analog triggers) all go straight to background Play windows while you keep using your PC. Built-in safety checks stop agents from accidentally clicking purchase prompts.
+- **60 FPS screenshots and video recordings with game audio (Windows).** Captures what each player sees—even behind other windows or under phone/tablet emulation—using hardware H.264 encoding and synchronized game + UI audio, while keeping your speakers muted (`rbx audio auto` / `mute`).
+- **No background FPS throttle (Windows).** Studio normally drops unfocused windows to 1 frame in 4. `rbx fps unlock` keeps background Edit and Play windows running at full frame rate (up to 240 FPS) so playtests and recordings stay smooth.
+- **Verified results.** Every push reports what Studio actually accepted, and server and per-client errors come straight back to the agent. Packages also publish without blocking dialogs.
+- **Survives Studio updates.** After Roblox updates Studio, Renium re-discovers what it needs automatically.
 
-### It stays fast on a big place
+### Fast and lightweight on huge places
 
-On that 202,000-instance place, with the most memory Renium used at each step:
+Measured on a 202,000-instance place on a Windows desktop (v0.6.5), along with peak memory used by Renium's background process:
 
-| | Time | Memory |
+| Action | Time | Peak memory |
 |---|---|---|
-| Check Studio and the files when nothing changed | 0.2 s | 0.4 GB |
+| Check Studio and files when nothing changed | 0.2 s | 0.4 GB |
 | Send one changed script to Studio | 0.3 s | 0.5 GB |
+| Bring one Studio property change into files | 0.5 s | 0.5 GB |
+| Start Live Sync when nothing changed | 0.5 s | 0.7 GB |
+| Push a terrain edit (changed voxel chunks only) | 0.7–0.8 s | — |
 | Send one changed property to Studio | 1.0 s | 0.9 GB |
-| Bring one property changed in Studio into the files | 0.5 s | 0.5 GB |
-| Bring the whole place from Studio into an empty project | 3.2 s | 0.8 GB |
-| Send the whole project to an empty Studio place | 7 s | 1.3 GB |
+| Save and close Studio (`rbx sx --save`) | 2.1 s | — |
+| Pull the entire place into an empty project | 3.2 s | 0.8 GB |
+| Push the entire project into an empty Studio place | 7 s | 1.3 GB |
 
-No step needs 2 GB.
+Every pull and push stays under 2 GB of memory.
 
-The same two directions with Argon 2.0.29:
+Compared side-by-side with Argon 2.0.29 on the same place:
 
-| | Renium | Argon |
+| Operation | Renium | Argon 2.0.29 |
 |---|---|---|
-| Studio to files, 202,000 instances | 3.2 s | stopped with an error after 55 s |
-| Files to Studio, 202,000 instances | 7 s | stopped out of memory at 6.9 GB |
-| Studio to files, 20,000 instances of that place | 0.9 s | 31 s |
-| Files to Studio, the same 20,000 instances | 2.4 s | 27 s |
+| Studio to files (202,000 instances) | 3.2 s | failed with an error after 55 s |
+| Files to Studio (202,000 instances) | 7 s | ran out of memory at 6.9 GB |
+| Studio to files (20,000-instance subset) | 0.9 s | 31 s |
+| Files to Studio (20,000-instance subset) | 2.4 s | 27 s |
 
-Measured with version 0.6.5 on a Windows desktop.
+### Compact project files that work with Git
 
-### Both sides can change
+Scripts stay plain `.luau` files. Non-script instances are packed into one compressed binary store per service (for example `instances/Workspace.renium`) instead of tens of thousands of tiny JSON/folder trees:
 
-When the files and Studio were both edited since the last sync, Renium merges them:
+| Format | Disk size |
+|---|---|
+| 202,000-instance place as `.rbxl` | 37 MB |
+| Same place as a Renium project | 41 MB (37 MB of stores, 4 MB of scripts) |
 
-- Edits to different instances, different properties or different lines of a script
-  are all kept.
-- Edits to the same value come back as a list of conflicts. Each one carries the
-  last synced value and both new ones, or both diffs for a script, so an agent
-  decides each conflict by itself. Nothing is overwritten until every conflict has
-  an answer.
+That is 18 store files instead of a file or folder per instance. With Renium's Git setup, store files still diff and merge cleanly as text.
 
-### An agent works alone
+### Safe two-way merging
 
-Any MCP server can run a script in Studio. Renium takes away the points where a
-person still had to step in:
+Both Studio and your local files can change between syncs:
 
-- **Studio itself.** It opens, reopens, saves and closes places. It answers the
-  prompts Studio puts in the way: auto-recovery, the lighting technology migration,
-  the package-changes notice and the low-memory warning.
-- **Several players.** A playtest runs a local server and as many clients as the
-  test needs. Each client has its own Luau, console, input and capture.
-- **Real input in the background.** Clicks, keys, typing and movement go to a play
-  window that is not in front, so the agent tests while you keep using the PC.
-- **What the player sees.** Each client can be screenshotted or recorded, also as an
-  emulated phone or tablet, and the agent reads the frames.
-- **Answers it can trust.** A push says what Studio now holds. Errors from the
-  server and from each client come back to the agent.
-- **Protected data.** Terrain, mesh ids and locked properties are written natively.
-  Packages publish without a dialog.
-- **Studio updates.** After a Studio update, Renium finds what it needs inside
-  Studio again by itself.
+- Edits to different instances, different properties, or different lines of the same script merge automatically.
+- Edits to the exact same value or script lines return a structured conflict list with IDs, the last synced value, and both sides' changes (or diffs), so you or an agent can resolve each conflict individually without overwriting anything by mistake.
 
 ## Install
 
-Get the package for Windows, macOS or Linux from
-[Releases](https://github.com/Superwheat/renium/releases/latest). It sets up
-Renium, its Studio plugin and the VS Code or Cursor extension. An existing Rojo
-project can be converted.
+Download the installer for Windows, macOS, or Linux from
+[Releases](https://github.com/Superwheat/renium/releases/latest). It sets up the
+`rbx` CLI, the Studio plugin, the VS Code / Cursor extension, and MCP
+registration. Existing Rojo projects can be converted directly.
 
-## The native helper
+## How the native helper works
 
-The helper does what a Studio plugin is not allowed to:
+The native helper handles the operations Studio denies to plugins:
 
-- write Terrain from the files into Studio,
-- read and write locked properties,
-- send requests to Roblox's web APIs as the signed-in Studio user,
-- publish packages without dialogs,
-- capture play windows that are not in front and send input to them.
+- writing Terrain voxels from project files into Studio,
+- reading and writing locked properties,
+- calling Roblox web APIs as the signed-in Studio user,
+- publishing packages without modal dialogs,
+- keeping unfocused Studio windows at full FPS, muting/recording their audio, capturing background frames, and sending background input.
 
-By default, each read or write of a locked property and each such request waits
-for your approval.
+By default, reading or writing a locked property or calling a signed-in Roblox API waits for your approval first.
 
-How the helper gets into Studio:
+How it attaches to Studio:
 
-- **Windows:** Renium loads it into the running Studio.
-- **macOS:** Renium patches the installed Studio app. It renames the engine to
-  `Contents/MacOS/RobloxStudio.bin` and installs its own launcher as
-  `Contents/MacOS/RobloxStudio` with an ad-hoc signature. The original launcher and
-  signature are kept under `~/Library/Application Support/Renium`, and
-  `rbx setup --uninstall` restores them. A Studio update removes the patch until
-  Renium applies it again.
+- **Windows:** Renium loads the helper directly into the running Studio process without modifying any Studio files on disk.
+- **macOS:** Renium patches the installed Studio app by moving the engine to `Contents/MacOS/RobloxStudio.bin` and placing its own ad-hoc signed launcher at `Contents/MacOS/RobloxStudio`. The original launcher and signature are backed up under `~/Library/Application Support/Renium`, and `rbx setup --uninstall` restores them cleanly. After a Studio update, Renium reapplies the patch when needed.
 
-The helper depends on Studio's internals. If Renium cannot find them after a Studio
-update, the commands that need the helper stop with an error until Renium is
-updated.
+Because the helper interacts with Studio's internals, if a Studio update changes something Renium cannot automatically re-discover, only the helper-backed commands pause with an error until Renium is updated.
 
 ## Working with an AI agent
 
-- Renium is one MCP tool whose input is an argument list, so an agent loads no tool
-  schemas.
-- The installer registers it for Claude Code, Codex, Cursor, Windsurf, Gemini CLI
-  and OpenCode. It keeps a `.renium.bak` copy of each file it changes.
-- A project carries `RENIUM.md` and a folder of topic guides. An agent reads about
-  1,200 tokens and opens a guide only when a task needs it.
+- **Zero schema bloat:** Renium exposes a single MCP tool that takes an argument list (or a batch of steps), so agents don't burn context loading dozens of tool schemas.
+- **Automatic registration:** The installer registers Renium for Claude Code, Codex, Cursor, Windsurf, Gemini CLI, and OpenCode (keeping a `.renium.bak` backup of every config file it touches).
+- **On-demand docs:** Each project gets a compact `RENIUM.md` (~2,500 tokens) and a folder of topic guides that the agent opens only when a task needs them.
 
 ## Help
 
-- **Questions:** the [Discord server](https://discord.gg/wwTFHSSNn3), where every
-  release is announced.
-- **Bugs:** [GitHub issues](https://github.com/Superwheat/renium/issues).
-  `rbx report -m "what went wrong"` writes a diagnostics zip to attach.
-- **Full guide:** [tools/renium/README.md](tools/renium/README.md) covers the project
-  layout, Live Sync, saved data, playtests, publishing and building from source.
-- **Editor extension:** see the
-  [extension readme](tools/renium-vscode-extension/readme.md).
+- **Questions & releases:** join the [Discord server](https://discord.gg/wwTFHSSNn3), where every release is announced.
+- **Bug reports:** open an issue on [GitHub](https://github.com/Superwheat/renium/issues). Running `rbx report -m "what went wrong"` creates a diagnostics zip you can attach.
+- **Full CLI & sync reference:** [tools/renium/README.md](tools/renium/README.md) covers project layout, Live Sync, saved data, playtests, publishing, and building from source.
+- **Editor extension:** see the [extension README](tools/renium-vscode-extension/readme.md).
 - **Contributing:** read [AGENTS.md](AGENTS.md).
 
 ## License
 
-GNU Affero General Public License v3.0 with the Commons Clause condition, which does
-not grant the right to sell the software. See [LICENSE](LICENSE).
+GNU Affero General Public License v3.0 with the Commons Clause condition, which does not grant the right to sell the software. See [LICENSE](LICENSE).
