@@ -88,7 +88,7 @@ fn build_windows(out_dir: &Path) {
         (&audio_test, "renium-audio-test.exe", false),
     ] {
         let mut command = compiler.to_command();
-        command.args(["/nologo", "/O2", "/EHsc", "/std:c++20", "/MT"]);
+        command.args(["/nologo", "/O2", "/EHa", "/std:c++20", "/MT"]);
         if library {
             command.arg("/LD");
         }

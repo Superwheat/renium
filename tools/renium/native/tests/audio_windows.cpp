@@ -4,10 +4,28 @@
 #include <cstdlib>
 #include <cstring>
 
+static const char* g_stage = "init";
+
+static LONG WINAPI CrashLogger(EXCEPTION_POINTERS* info) {
+    if (info && info->ExceptionRecord) {
+        const auto* rec = info->ExceptionRecord;
+        std::fprintf(stderr, "audio unhandled exception at stage=%s code=0x%08lX addr=%p",
+            g_stage, static_cast<unsigned long>(rec->ExceptionCode), rec->ExceptionAddress);
+        if (rec->NumberParameters >= 2) {
+            std::fprintf(stderr, " rw=%llu target=0x%llX",
+                static_cast<unsigned long long>(rec->ExceptionInformation[0]),
+                static_cast<unsigned long long>(rec->ExceptionInformation[1]));
+        }
+        std::fprintf(stderr, "\n");
+        std::fflush(stderr);
+    }
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
 static void CheckImpl(bool condition, const char* expr, unsigned line) {
     if (!condition) {
-        std::fprintf(stderr, "audio check failed at line %u: %s (lastError=%lu)\n",
-            line, expr, static_cast<unsigned long>(GetLastError()));
+        std::fprintf(stderr, "audio check failed at line %u (stage=%s): %s (lastError=%lu)\n",
+            line, g_stage, expr, static_cast<unsigned long>(GetLastError()));
         std::fflush(stderr);
         std::exit(1);
     }
@@ -150,11 +168,13 @@ void WriteToneFrames(IAudioClient* ac, IAudioRenderClient* rc, UINT32 buf_frames
 }
 
 int main(int argc, char** argv) try {
+    SetUnhandledExceptionFilter(CrashLogger);
     if (argc > 1 && std::strcmp(argv[1], "--sleep") == 0) {
         Sleep(60000);
         return 0;
     }
 
+    g_stage = "policy";
     CHECK(!renium_audio::Muted(4, 5000, 1000, true));
     CHECK(renium_audio::Muted(4, 5000, 1000, false));
     CHECK(renium_audio::Muted(2, 5000, 1000, true));
@@ -198,6 +218,7 @@ int main(int argc, char** argv) try {
     CHECK(GetState().silenced == 1000);
     CHECK(GetState().calls == 4000);
 
+    g_stage = "reentry";
     InstallTapRender(client, nullptr, nullptr);
     auto* rel_hook = FindHook(GetState().release_hooks, &table);
     CHECK(rel_hook && rel_hook->system_original.load() == nullptr);
@@ -215,6 +236,7 @@ int main(int argc, char** argv) try {
     CHECK(legacy_gate::silenced.load() > leg_before);
 
     {
+        g_stage = "seh-format";
         auto& state = GetState();
         void* unreadable = VirtualAlloc(nullptr, 4096, MEM_RESERVE, PAGE_NOACCESS);
         CHECK(unreadable != nullptr && reinterpret_cast<intptr_t>(unreadable) > 0x10000);
@@ -252,6 +274,7 @@ int main(int argc, char** argv) try {
         CHECK(seh_ring.view->active.load() == 0);
         CHECK(state.taps[0].ref_state.load() == 1);
 
+        g_stage = "seh-copy";
         seh_ring.view->active.store(1);
         state.format_layout.valid.store(true);
         fake.ac_ptr = reinterpret_cast<intptr_t>(&fake_ac);
@@ -272,6 +295,7 @@ int main(int argc, char** argv) try {
         VirtualFree(unreadable, 0, MEM_RELEASE);
     }
 
+    g_stage = "wasapi";
     if (SUCCEEDED(CoInitializeEx(nullptr, COINIT_MULTITHREADED))) {
         Com<IMMDeviceEnumerator> enumerator;
         Com<IMMDevice> device;

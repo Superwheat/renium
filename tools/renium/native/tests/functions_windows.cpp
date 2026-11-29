@@ -216,8 +216,12 @@ static void MainThreadRetirement() {
         });
         engineFinished.join();
         Check(model.references == 1 && receiver.references == 1);
-        queued(); drain();
-        Check(model.references == 0 && receiver.references == 0);
+        const auto retireDeadline = std::chrono::steady_clock::now() + Patience;
+        while (model.references || receiver.references) {
+            Check(std::chrono::steady_clock::now() < retireDeadline);
+            { std::unique_lock lock(mutex); changed.wait_for(lock, std::chrono::milliseconds(10), [&] { return !tasks.empty(); }); }
+            drain();
+        }
         Check(model.releasedOn == mainThread && receiver.releasedOn == mainThread);
     }
     // Pins retired from many threads at once all leave on the engine thread.
