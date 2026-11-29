@@ -311,7 +311,13 @@ def studio(run: Run, source: Path, root: Path) -> None:
         target = script_file(folder, 4)
         luau(run, folder, place, f"game.ServerScriptService.SpeedRun.M004.Source = {json.dumps('return ' + repr(marker))} return 1")
         started = time.perf_counter()
-        while marker not in target.read_text(encoding="utf-8", errors="replace"):
+        while True:
+            try:
+                text = target.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                text = ""
+            if marker in text:
+                break
             expect(time.perf_counter() - started < 180, "a Studio edit did not reach its file through Live Sync")
             time.sleep(0.05)
         run.sample("Live Sync, Studio edit to file", time.perf_counter() - started)

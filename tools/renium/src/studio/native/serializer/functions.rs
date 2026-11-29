@@ -551,15 +551,19 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn native_yield_callbacks_return_errors_and_retire_after_timeout() {
+        let output = crate::system::tools::hidden_command(concat!(
+            env!("OUT_DIR"),
+            "/renium-functions-test.exe"
+        ))
+        .arg("--yield")
+        .output()
+        .expect("isolated yield ABI regression");
         assert!(
-            crate::system::tools::hidden_command(concat!(
-                env!("OUT_DIR"),
-                "/renium-functions-test.exe"
-            ))
-            .arg("--yield")
-            .status()
-            .expect("isolated yield ABI regression")
-            .success()
+            output.status.success(),
+            "renium-functions-test.exe --yield failed with {:?}\nstdout: {}\nstderr: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
         );
     }
 

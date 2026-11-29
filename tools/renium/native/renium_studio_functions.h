@@ -290,9 +290,52 @@ struct Callback {
     }
     // The value is read as a string only when the engine came here through a
     // proved site; an answer from any other place is reported, never decoded.
+    __declspec(noinline) static bool CaptureCallerPair(void* frames[2]) noexcept {
+        CONTEXT context{};
+        RtlCaptureContext(&context);
+        auto step = [&]() -> bool {
+#if defined(_M_ARM64)
+            auto& pc = context.Pc;
+#else
+            auto& pc = context.Rip;
+#endif
+            DWORD64 imageBase = 0;
+            const auto entry = RtlLookupFunctionEntry(pc, &imageBase, nullptr);
+            if (entry) {
+                void* handlerData = nullptr;
+                DWORD64 establisherFrame = 0;
+                RtlVirtualUnwind(UNW_FLAG_NHANDLER, imageBase, pc, entry,
+                    &context, &handlerData, &establisherFrame, nullptr);
+            } else {
+#if defined(_M_ARM64)
+                if (!context.Lr || context.Lr == pc) return false;
+                pc = context.Lr;
+                context.Lr = 0;
+#else
+                if (!context.Rsp) return false;
+                pc = *reinterpret_cast<const DWORD64*>(context.Rsp);
+                context.Rsp += sizeof(DWORD64);
+#endif
+            }
+            return pc != 0;
+        };
+        if (!step() || !step()) return false;
+#if defined(_M_ARM64)
+        frames[0] = reinterpret_cast<void*>(context.Pc);
+#else
+        frames[0] = reinterpret_cast<void*>(context.Rip);
+#endif
+        if (!step()) return false;
+#if defined(_M_ARM64)
+        frames[1] = reinterpret_cast<void*>(context.Pc);
+#else
+        frames[1] = reinterpret_cast<void*>(context.Rip);
+#endif
+        return true;
+    }
     __declspec(noinline) static void Invoke(const Callback* data, const void* value) noexcept {
         void* frames[2]{};
-        const bool located = RtlCaptureStackBackTrace(1, 2, frames, nullptr) == 2 && frames[0] == _ReturnAddress();
+        const bool located = CaptureCallerPair(frames) && frames[0] == _ReturnAddress();
         try {
             std::uint64_t key = 0;
             if (!ReadCallbackBytes(reinterpret_cast<const char*>(data) + offsetof(Capture, key), &key, sizeof(key))) return;
@@ -325,7 +368,7 @@ struct Callback {
         Destroy};
     Callback(const std::shared_ptr<RequestPins>& request, bool success) :
         tagged(reinterpret_cast<std::uintptr_t>(&operations) | 6) {
-        new(capture) Capture{request, (request->token << 1) | success};
+        new(capture) Capture{request, (request->token << 1) | std::uint64_t{success}};
     }
 };
 static_assert(sizeof(Callback) == 32 && sizeof(Callback::Capture) == 24);

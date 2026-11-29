@@ -216,7 +216,7 @@ DWORD TapReadExceptionFilter(DWORD code) {
         : EXCEPTION_CONTINUE_SEARCH;
 }
 
-bool ResolveCalibratedFormatSeh(const StreamFormatLayout* l, IAudioRenderClient* client,
+__declspec(noinline) bool ResolveCalibratedFormatSeh(const StreamFormatLayout* l, IAudioRenderClient* client,
                                 AudioFormat* out_fmt, uint64_t* out_stream_id, bool* out_faulted) {
     *out_faulted = false;
     __try {
@@ -235,7 +235,7 @@ void RingWrite(uint8_t* data, uint32_t capacity, uint64_t pos, const void* src, 
     if (first < len) std::memcpy(data, static_cast<const uint8_t*>(src) + first, len - first);
 }
 
-bool CopyPayloadToRingSeh(uint8_t* ring_data, uint32_t cap, uint64_t pos,
+__declspec(noinline) bool CopyPayloadToRingSeh(uint8_t* ring_data, uint32_t cap, uint64_t pos,
                           const BYTE* src, uint32_t len) {
     __try {
         RingWrite(ring_data, cap, pos, src, len);

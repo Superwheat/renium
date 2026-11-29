@@ -15,7 +15,7 @@
 #include "../renium_main_thread_release.h"
 
 // Checks must execute in release/NDEBUG builds too.
-static void CheckImpl(bool condition, unsigned line) { if (!condition) { std::fprintf(stderr, "check failed at line %u\n", line); std::abort(); } }
+static void CheckImpl(bool condition, unsigned line) { if (!condition) { std::fprintf(stderr, "check failed at line %u\n", line); std::fflush(stderr); std::abort(); } }
 #define Check(condition) CheckImpl((condition), __LINE__)
 
 // Independent raw engine-side ABI. No C++ Callback methods or engine pointers.
@@ -49,7 +49,7 @@ static void Deliver(RawCallback& callback, std::string text) { Answer(callback, 
 static renium_functions::Sites proved;
 __declspec(noinline) static void ProbeInvoke(void*, const void*) {
     void* frames[2]{};
-    Check(RtlCaptureStackBackTrace(1, 2, frames, nullptr) == 2);
+    Check(renium_functions::Callback::CaptureCallerPair(frames));
     proved = {{reinterpret_cast<std::uintptr_t>(frames[0]), reinterpret_cast<std::uintptr_t>(frames[1])}};
 }
 static void ProbeDestroy(void*) {}

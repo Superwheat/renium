@@ -7226,26 +7226,34 @@ fn filter_virtual_native_script_paths(
                     .map(|doc| (service, doc))
             })
             .collect();
-        native_docs
-            .par_iter()
-            .flat_map(|(service, doc)| {
-                let children = settings_children_by_parent(doc);
-                crate::editor::paths::build_editor_source_paths_by_index_with_children(
-                    doc,
-                    service,
-                    &src_root.join(service),
-                    &children,
-                )
-                .into_iter()
-                .flatten()
-                .map(|path| {
-                    virtual_files.relative_key(&path).unwrap_or_else(|| {
-                        path_key(&crate::system::files::strip_extended_prefix(path))
-                    })
-                })
-                .collect::<Vec<_>>()
+        let collect_mapped_service = |(service, doc): &(&String, &Arc<SettingsBytecode>)| {
+            let children = settings_children_by_parent(doc);
+            crate::editor::paths::build_editor_source_paths_by_index_with_children(
+                doc,
+                service,
+                &src_root.join(service),
+                &children,
+            )
+            .into_iter()
+            .flatten()
+            .map(|path| {
+                virtual_files
+                    .relative_key(&path)
+                    .unwrap_or_else(|| path_key(&crate::system::files::strip_extended_prefix(path)))
             })
-            .collect()
+            .collect::<Vec<_>>()
+        };
+        if native_docs.len() > 1 {
+            native_docs
+                .par_iter()
+                .flat_map(collect_mapped_service)
+                .collect()
+        } else {
+            native_docs
+                .iter()
+                .flat_map(collect_mapped_service)
+                .collect()
+        }
     } else {
         HashSet::new()
     };
