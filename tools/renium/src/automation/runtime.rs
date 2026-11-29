@@ -3712,14 +3712,28 @@ fn collab_operation(
     }
 }
 
+fn should_extend_wait_for_starting(
+    diagnosis: &Value,
+    current_wait_seconds: f64,
+    already_extended: bool,
+) -> bool {
+    !already_extended
+        && current_wait_seconds < RECENT_STUDIO_LAUNCH_WAIT_SECONDS
+        && diagnosis["starting"]
+            .as_array()
+            .is_some_and(|pids| !pids.is_empty())
+}
+
 fn resolve_connected_context(
     state: &automation::State,
     bridge: &BridgeServer,
     context_id: u64,
     wait_seconds: f64,
 ) -> std::result::Result<automation::BoundContext, automation::Failure> {
-    let wait_seconds = connected_runtime_wait_seconds(state, context_id, wait_seconds);
-    let deadline = Instant::now() + Duration::from_secs_f64(wait_seconds);
+    let mut wait_seconds = connected_runtime_wait_seconds(state, context_id, wait_seconds);
+    let started = Instant::now();
+    let mut deadline = started + Duration::from_secs_f64(wait_seconds);
+    let mut extended_for_starting = false;
     let mut next_process_check = Instant::now();
     let mut empty_probes = 0;
     loop {
@@ -3750,6 +3764,15 @@ fn resolve_connected_context(
                 .map(|context| PathBuf::from(&context.root));
             let diagnosis =
                 crate::studio::diagnosis::diagnose(&bridge.list_bridge_clients(), root.as_deref());
+            if !no_studio
+                && should_extend_wait_for_starting(&diagnosis, wait_seconds, extended_for_starting)
+            {
+                extended_for_starting = true;
+                wait_seconds = RECENT_STUDIO_LAUNCH_WAIT_SECONDS;
+                deadline = started + Duration::from_secs_f64(wait_seconds);
+                std::thread::sleep(Duration::from_millis(50));
+                continue;
+            }
             let verdict = diagnosis["verdict"].as_str().unwrap_or_default();
             return Err(automation::Failure::new(
                 "no_studio",
@@ -7094,6 +7117,26 @@ mod tests {
             connected_runtime_wait_seconds(&state, context.id, 8.0),
             RECENT_STUDIO_LAUNCH_WAIT_SECONDS
         );
+        assert!(should_extend_wait_for_starting(
+            &json!({ "starting": [{ "pid": 1234, "elapsedSeconds": 12 }] }),
+            8.0,
+            false
+        ));
+        assert!(!should_extend_wait_for_starting(
+            &json!({ "starting": [{ "pid": 1234, "elapsedSeconds": 12 }] }),
+            8.0,
+            true
+        ));
+        assert!(!should_extend_wait_for_starting(
+            &json!({ "starting": [] }),
+            8.0,
+            false
+        ));
+        assert!(!should_extend_wait_for_starting(
+            &json!({ "starting": [{ "pid": 1234, "elapsedSeconds": 12 }] }),
+            30.0,
+            false
+        ));
     }
 
     #[test]

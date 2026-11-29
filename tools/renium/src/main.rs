@@ -394,6 +394,9 @@ fn refresh_agent_instructions(project: Option<&Path>) {
         );
     }
     drop(noting);
+    if !is_mcp_child() && daemon::is_default_daemon() {
+        ensure_agent_mcp_registered();
+    }
     let _span = app::profile::span("agent files refresh");
     match project::workflows::refresh_outdated_agent_instructions(project) {
         Ok(changed) if !changed.is_empty() => eprintln!(
@@ -405,6 +408,62 @@ fn refresh_agent_instructions(project: Option<&Path>) {
             4,
             format_args!("[renium] agent instructions were not refreshed: {error:#}"),
         ),
+    }
+}
+
+fn is_mcp_child() -> bool {
+    std::env::var_os("RENIUM_VIA_MCP").is_some_and(|value| value == "1")
+}
+
+fn has_agent_env() -> bool {
+    const VARS: [&str; 10] = [
+        "CLAUDECODE",
+        "CLAUDE_CODE_ENTRYPOINT",
+        "CODEX_THREAD_ID",
+        "T3_ACP_MCP_NODE",
+        "T3_ACP_MCP_CALL",
+        "ANTIGRAVITY_AGENT",
+        "CURSOR_AGENT",
+        "OPENCODE",
+        "WINDSURF_AGENT",
+        "GEMINI_CLI",
+    ];
+    VARS.iter()
+        .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()))
+}
+
+fn format_mcp_auto_notice(
+    registration: &app::mcp::register::Registration,
+    executable: &Path,
+    agent_shell: bool,
+) -> Option<String> {
+    if !registration.changed.is_empty() {
+        let paths = registration
+            .changed
+            .iter()
+            .map(|path| path.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Some(format!(
+            "[renium] registered renium MCP server in {paths}; open a new thread to use the MCP tool instead of shelling out"
+        ));
+    }
+    if agent_shell && registration.failed.is_empty() {
+        return Some(format!(
+            "[renium] prefer the renium MCP tool over shelling out to rbx; if unavailable in this client, run `rbx mcp --install` or add `{{\"command\":\"{}\",\"args\":[\"mcp\"]}}` to its MCP config",
+            executable.display()
+        ));
+    }
+    None
+}
+
+fn ensure_agent_mcp_registered() {
+    let Ok(executable) = app::mcp::register::setup_executable() else {
+        return;
+    };
+    let registration = app::mcp::register::install(&executable);
+    if let Some(notice) = format_mcp_auto_notice(&registration, &executable, has_agent_env()) {
+        eprintln!("{notice}");
     }
 }
 
@@ -507,5 +566,20 @@ mod startup_policy_tests {
         );
         let plain = structured_error(&anyhow::anyhow!("no detail"));
         assert_eq!(plain, json!({ "ok": false, "error": "no detail" }));
+    }
+
+    #[test]
+    fn mcp_auto_notice_reports_new_registration_or_agent_shell_hint() {
+        let exe = Path::new("renium.exe");
+        let mut reg = app::mcp::register::Registration::default();
+        assert!(format_mcp_auto_notice(&reg, exe, false).is_none());
+        let hint = format_mcp_auto_notice(&reg, exe, true).unwrap();
+        assert!(hint.contains("rbx mcp --install"));
+        assert!(hint.contains("renium.exe"));
+
+        reg.changed
+            .push(std::path::PathBuf::from("mcp_config.json"));
+        let wired = format_mcp_auto_notice(&reg, exe, false).unwrap();
+        assert!(wired.contains("registered renium MCP server in mcp_config.json"));
     }
 }

@@ -2507,7 +2507,7 @@ pub fn try_resolve_project_path(
         return Ok(Some(path));
     }
     let start = resolution_start(start)?;
-    let mut current = if start.is_file() {
+    let start_dir = if start.is_file() {
         start
             .parent()
             .unwrap_or_else(|| Path::new("."))
@@ -2515,6 +2515,7 @@ pub fn try_resolve_project_path(
     } else {
         start
     };
+    let mut current = start_dir.clone();
     loop {
         let has_renium_project = current.join(PROJECT_FILE_NAME).is_file()
             || current.join(PROJECT_JSON_FILE_NAME).is_file();
@@ -2524,6 +2525,12 @@ pub fn try_resolve_project_path(
         if !current.pop() {
             break;
         }
+    }
+    if let Some(place) = crate::project::experience::resolve_experience_place(
+        &start_dir,
+        crate::app::context::place_selector().as_deref(),
+    )? {
+        return project_file_in_directory(&place.root).map(Some);
     }
     Ok(None)
 }
@@ -4031,5 +4038,33 @@ mod tests {
                 "{path}"
             );
         }
+    }
+
+    #[test]
+    fn try_resolve_project_path_falls_back_to_multi_place_experience_selector() {
+        let dir = crate::tests::support::temp_dir("multi-place-resolve");
+        let place_dir = dir.join("places").join("baseplate");
+        let racing_dir = dir.join("places").join("racing");
+        fs::create_dir_all(&place_dir).unwrap();
+        fs::create_dir_all(&racing_dir).unwrap();
+        let proj_file = place_dir.join(PROJECT_FILE_NAME);
+        fs::write(&proj_file, "{\"sourceRoot\":\"src\"}\n").unwrap();
+        fs::write(
+            dir.join("renium.experience.json"),
+            r#"{"gameId":123,"places":{"baseplate":{"placeId":456,"root":"places/baseplate"},"racing":{"placeId":789,"root":"places/racing"}}}"#,
+        )
+        .unwrap();
+
+        let previous = crate::app::context::place_selector();
+        crate::app::context::set_place_selector(Some("baseplate".to_string()));
+        let resolved = try_resolve_project_path(None, Some(&dir));
+        crate::app::context::set_place_selector(previous);
+
+        let resolved = resolved.unwrap().unwrap();
+        assert_eq!(
+            canonical_path(&resolved).unwrap(),
+            canonical_path(&proj_file).unwrap()
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }

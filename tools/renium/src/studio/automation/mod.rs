@@ -751,8 +751,17 @@ fn read_luau_file(path: &Path) -> Result<String> {
     Ok(code.trim_start_matches('\u{feff}').to_string())
 }
 
+fn is_missing_detached_runner(result: &Value) -> bool {
+    result.get("ok") == Some(&Value::Bool(false))
+        && result
+            .get("error")
+            .and_then(Value::as_str)
+            .is_some_and(|error| error.contains("No detached runner named "))
+}
+
 pub(crate) fn execute_luau_result(args: ExecuteLuauArgs, bridge: &BridgeServer) -> Result<Value> {
     let client = args.client || args.player.is_some();
+    let explicit_context = args.server || args.edit || client;
     let target = if args.server {
         BridgeTarget::Server
     } else if args.edit {
@@ -765,13 +774,27 @@ pub(crate) fn execute_luau_result(args: ExecuteLuauArgs, bridge: &BridgeServer) 
         wait_for_player_bridge(bridge, player, args.bridge.wait_seconds)?;
     }
     if let Some(name) = args.runner.collect.as_deref() {
-        let result = bridge.call_for_selector_with_timeout(
+        let payload = json!({ "name": runner_name(name)?, "stop": args.runner.stop });
+        let mut result = bridge.call_for_selector_with_timeout(
             "collectLuauRunner",
-            json!({ "name": runner_name(name)?, "stop": args.runner.stop }),
+            payload.clone(),
             target,
             player,
             Some(Duration::from_secs(30)),
         )?;
+        if !explicit_context
+            && is_missing_detached_runner(&result)
+            && let Ok(client_result) = bridge.call_for_selector_with_timeout(
+                "collectLuauRunner",
+                payload,
+                BridgeTarget::Client,
+                None,
+                Some(Duration::from_secs(30)),
+            )
+            && !is_missing_detached_runner(&client_result)
+        {
+            result = client_result;
+        }
         ensure_luau_ok_in_context(&result, player, None)?;
         return Ok(result);
     }
@@ -1411,15 +1434,11 @@ fn validate_play_waits(args: &StartStopPlayArgs) -> Result<()> {
     {
         wait_result_body(result)?;
     }
-    if (args.result.is_some() || args.client_result.is_some())
-        && args.until.is_none()
-        && args.client_until.is_none()
-        && args.until_console.is_none()
-    {
-        bail!("--result and --client-result need --until, --client-until or --until-console");
-    }
     if args.client_until.is_some() && matches!(args.mode.as_deref(), Some("run" | "server")) {
         bail!("--client-until waits on a client, and --mode run and server have none");
+    }
+    if args.client_result.is_some() && matches!(args.mode.as_deref(), Some("run" | "server")) {
+        bail!("--client-result runs on a client, and --mode run and server have none");
     }
     Ok(())
 }
@@ -7500,11 +7519,22 @@ mod play_check_tests {
             assert!(error.contains("have none"), "{error}");
         }
         let lone = play_args(&["rbx", "play", "-s", "--client-result", "1"]).unwrap();
-        let error = validate_play_waits(&lone).unwrap_err().to_string();
-        assert_eq!(
-            error,
-            "--result and --client-result need --until, --client-until or --until-console"
-        );
+        validate_play_waits(&lone).unwrap();
+        let run_result =
+            play_args(&["rbx", "play", "-s", "--mode", "run", "--result", "1"]).unwrap();
+        validate_play_waits(&run_result).unwrap();
+        let run_client_result =
+            play_args(&["rbx", "play", "-s", "--mode", "run", "--client-result", "1"]).unwrap();
+        let error = validate_play_waits(&run_client_result)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("have none"), "{error}");
+        assert!(play_args(&["rbx", "play", "-x", "--result", "1"]).is_err());
+        assert!(is_missing_detached_runner(&json!({
+            "ok": false,
+            "error": "[Studio] No detached runner named \"soundui\"; running: soundtest"
+        })));
+        assert!(!is_missing_detached_runner(&json!({"ok": true})));
         for parts in [
             &["rbx", "play", "-x", "--client-until", "true"][..],
             &[

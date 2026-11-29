@@ -1842,6 +1842,22 @@ pub(super) struct ScriptGrepArgs {
     )]
     pub(super) context: Option<usize>,
     #[arg(
+        help = "Also print N lines before each matching line, as `LINE- text`",
+        short = 'B',
+        long = "before-context",
+        value_name = "N",
+        conflicts_with_all = ["count", "functions"]
+    )]
+    pub(super) before_context: Option<usize>,
+    #[arg(
+        help = "Also print N lines after each matching line, as `LINE- text`",
+        short = 'A',
+        long = "after-context",
+        value_name = "N",
+        conflicts_with_all = ["count", "functions"]
+    )]
+    pub(super) after_context: Option<usize>,
+    #[arg(
         help = "Print each function that holds a match once, whole, instead of its matching lines; one longer than 60 lines prints its matching lines with 3 lines around each unless its first line matches",
         long = "fn",
         conflicts_with = "count"

@@ -755,6 +755,13 @@ fn keys_resolve_to_enum_key_code_names() {
 #[cfg(windows)]
 fn write_png(path: &std::path::Path, width: u32, height: u32, rgba: &[u8]) -> Result<()> {
     use anyhow::Context;
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("Failed to create {}", parent.display()))?;
+    }
     let file = std::fs::File::create(path)
         .with_context(|| format!("Failed to create {}", path.display()))?;
     let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), width, height);
@@ -772,6 +779,20 @@ fn write_png(path: &std::path::Path, width: u32, height: u32, rgba: &[u8]) -> Re
         .write_image_data(rgba)
         .context("Failed to write PNG data")?;
     Ok(())
+}
+
+#[cfg(all(test, windows))]
+mod write_png_tests {
+    use super::write_png;
+
+    #[test]
+    fn write_png_creates_missing_parent_directories() {
+        let dir = crate::tests::support::temp_dir("write-png-parents");
+        let target = dir.join("nested").join("deep").join("shot.png");
+        write_png(&target, 1, 1, &[255, 0, 0, 255]).unwrap();
+        assert!(target.is_file());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 #[cfg(windows)]

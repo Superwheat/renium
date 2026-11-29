@@ -50,9 +50,35 @@ impl Iterator for Descendants<'_> {
     }
 }
 
+fn missing_place_file_error(path: &Path) -> anyhow::Error {
+    const SERVICES: [&str; 10] = [
+        "Workspace",
+        "ReplicatedStorage",
+        "ReplicatedFirst",
+        "ServerScriptService",
+        "ServerStorage",
+        "StarterGui",
+        "StarterPack",
+        "StarterPlayer",
+        "Lighting",
+        "SoundService",
+    ];
+    let display = path.display();
+    if let Some(name) = path.to_str()
+        && SERVICES
+            .iter()
+            .any(|service| service.eq_ignore_ascii_case(name))
+    {
+        return anyhow::anyhow!(
+            "Place file does not exist: {display} (for a live Studio search, use `rbx f {name}`; `rbx q` queries a saved .rbxl/.rbxlx file)"
+        );
+    }
+    anyhow::anyhow!("Place file does not exist: {display}")
+}
+
 pub(super) fn place_dom(path: &Path) -> Result<RbxWeakDom> {
     if !path.is_file() {
-        bail!("Place file does not exist: {}", path.display());
+        return Err(missing_place_file_error(path));
     }
     RbxPlaceFormat::from_path(path)?.read(path)
 }
@@ -60,7 +86,7 @@ pub(super) fn place_dom(path: &Path) -> Result<RbxWeakDom> {
 /// `place_dom` as `RbxPlaceFormat::read_sparse` reads it.
 pub(super) fn sparse_place_dom(path: &Path) -> Result<rbx_binary::SparseDom> {
     if !path.is_file() {
-        bail!("Place file does not exist: {}", path.display());
+        return Err(missing_place_file_error(path));
     }
     RbxPlaceFormat::from_path(path)?.read_sparse(path)
 }
@@ -1088,5 +1114,13 @@ mod tests {
             result["defaulted"],
             json!(["PlayerCharacterDestroyBehavior"])
         );
+    }
+
+    #[test]
+    fn missing_place_file_hints_live_find_for_roblox_services() {
+        let service = missing_place_file_error(Path::new("Workspace")).to_string();
+        assert!(service.contains("rbx f Workspace"), "{service}");
+        let plain = missing_place_file_error(Path::new("missing.rbxl")).to_string();
+        assert_eq!(plain, "Place file does not exist: missing.rbxl");
     }
 }

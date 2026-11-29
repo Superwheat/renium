@@ -79,20 +79,23 @@ struct Request {
     targets: Vec<Target>,
     all: bool,
     no_push: bool,
+    place: Option<String>,
+    project: Option<PathBuf>,
 }
 
 /// A value that reads like an option where an OLD was expected.
 fn option_hint(value: &str) -> &'static str {
     if value.starts_with('-') && !value.contains(char::is_whitespace) {
-        "; options other than -f, --all and --no-push go before FILE"
+        "; options other than -f, --all, --no-push and --place go before FILE"
     } else {
         ""
     }
 }
 
 /// The files and pairs of a command line. Everything after the first OLD
-/// reaches this as plain values, so `-f FILE`, `--all` and `--no-push` are
-/// read here, and only where an OLD would start: a NEW may be any text.
+/// reaches this as plain values, so `-f FILE`, `--all`, `--no-push` and
+/// `--place` are read here, and only where an OLD would start: a NEW may be
+/// any text.
 fn edit_request(args: ScriptEditArgs) -> Result<Request> {
     if !args.more_files.is_empty() {
         bail!(
@@ -103,6 +106,8 @@ fn edit_request(args: ScriptEditArgs) -> Result<Request> {
         targets: Vec::new(),
         all: args.all,
         no_push: args.no_push,
+        place: None,
+        project: None,
     };
     let mut target = Target {
         file: args.file,
@@ -113,6 +118,20 @@ fn edit_request(args: ScriptEditArgs) -> Result<Request> {
         match value.as_str() {
             "--all" => request.all = true,
             "--no-push" => request.no_push = true,
+            "--place" => {
+                request.place = Some(values.next().context("--place needs a value after it")?);
+            }
+            "--project" => {
+                request.project = Some(PathBuf::from(
+                    values.next().context("--project needs a path after it")?,
+                ));
+            }
+            _ if value.starts_with("--place=") => {
+                request.place = Some(value["--place=".len()..].to_string());
+            }
+            _ if value.starts_with("--project=") => {
+                request.project = Some(PathBuf::from(&value["--project=".len()..]));
+            }
             "-f" | "--file" => {
                 let file = values.next().context("-f needs a FILE after it")?;
                 let finished = std::mem::replace(
@@ -1248,11 +1267,15 @@ pub(crate) fn run(
     stdin: &mut dyn Read,
     push: Push,
 ) -> Result<()> {
-    let loaded = config::load_project(project, None)?;
     if args.new {
+        let loaded = config::load_project(project, None)?;
         return create(&loaded, args, stdin, push);
     }
     let request = edit_request(args)?;
+    if let Some(place) = request.place.clone() {
+        crate::app::context::set_place_selector(Some(place));
+    }
+    let loaded = config::load_project(request.project.as_deref().or(project), None)?;
     let source = loaded.root.join(&loaded.project.source_root);
     let changes = match plan(&loaded.root, &source, &request)? {
         Ok(changes) => changes,
@@ -1408,7 +1431,7 @@ mod tests {
         );
         assert_eq!(
             edited(SHOP, &[("--output-mode", "json")], false),
-            Err("src/A.luau pair 1: OLD not found; nothing in the file is close to it; options other than -f, --all and --no-push go before FILE".to_string())
+            Err("src/A.luau pair 1: OLD not found; nothing in the file is close to it; options other than -f, --all, --no-push and --place go before FILE".to_string())
         );
     }
 
@@ -1648,8 +1671,14 @@ mod tests {
         );
         assert_eq!(
             refused(&["src/A.luau", "a", "b", "--yes"]),
-            "The last OLD of src/A.luau has no NEW: values come in OLD NEW pairs; options other than -f, --all and --no-push go before FILE"
+            "The last OLD of src/A.luau has no NEW: values come in OLD NEW pairs; options other than -f, --all, --no-push and --place go before FILE"
         );
+        let trailing_place =
+            edit_request(parsed(&["src/A.luau", "a", "b", "--place", "104533591203891"]).unwrap())
+                .unwrap();
+        assert_eq!(trailing_place.place.as_deref(), Some("104533591203891"));
+        assert_eq!(trailing_place.targets.len(), 1);
+        assert_eq!(trailing_place.targets[0].pairs.len(), 1);
         assert_eq!(
             refused(&["src/A.luau", "", "b"]),
             "Pair 1 of src/A.luau has an empty OLD"

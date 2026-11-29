@@ -68,6 +68,8 @@ struct ScriptGrep {
     #[serde(default)]
     count: bool,
     context: Option<usize>,
+    before_context: Option<usize>,
+    after_context: Option<usize>,
     #[serde(default, deserialize_with = "one_or_several")]
     scope: Vec<String>,
     limit: Option<usize>,
@@ -449,6 +451,8 @@ pub(crate) fn script_grep_command(
         "regex": args.regex,
         "count": args.count,
         "context": args.context,
+        "beforeContext": args.before_context,
+        "afterContext": args.after_context,
         "scope": scope,
         "limit": args.limit,
         "fn": args.functions,
@@ -694,6 +698,17 @@ fn script_naming(root: &Path) -> config::ProjectScriptNaming {
 
 const NAMED_SCRIPTS_LISTED: usize = 6;
 
+fn scripts_by_name(root: &Path, source: &Path, name: &str) -> Vec<PathBuf> {
+    if name.is_empty() || name.contains(['/', '\\']) {
+        return Vec::new();
+    }
+    let naming = script_naming(root);
+    script_files(source)
+        .into_iter()
+        .filter(|path| script_name(path, &naming).as_deref() == Some(name))
+        .collect()
+}
+
 /// The one script file under `source` that goes by `name`. No script by that
 /// name is `None`; a name several scripts share is an error that lists their
 /// paths.
@@ -702,14 +717,7 @@ pub(crate) fn script_by_name(
     source: &Path,
     name: &str,
 ) -> Result<Option<PathBuf>, String> {
-    if name.is_empty() || name.contains(['/', '\\']) {
-        return Ok(None);
-    }
-    let naming = script_naming(root);
-    let mut named = script_files(source)
-        .into_iter()
-        .filter(|path| script_name(path, &naming).as_deref() == Some(name))
-        .collect::<Vec<_>>();
+    let mut named = scripts_by_name(root, source, name);
     if named.len() < 2 {
         return Ok(named.pop());
     }
@@ -1347,10 +1355,12 @@ fn script_grep_shaped(
         }
         return script_grep_counts(root, files, &matches, limit, text);
     }
+    let base = request.context.unwrap_or(0);
     let window = HitWindow {
         offset: request.offset.unwrap_or(0),
         limit,
-        context: request.context.unwrap_or(0),
+        before: request.before_context.unwrap_or(base),
+        after: request.after_context.unwrap_or(base),
     };
     script_grep_lines(root, files, &matches, window, text)
 }
@@ -1398,7 +1408,8 @@ fn script_grep_counts(
 struct HitWindow {
     offset: usize,
     limit: usize,
-    context: usize,
+    before: usize,
+    after: usize,
 }
 
 /// A grep that returns lines: per script its `hits` inside the window, in
@@ -1430,11 +1441,11 @@ fn script_grep_lines(
             total_matches += usize::from(matched);
             if matched && total_matches > window.offset && returned < window.limit {
                 returned += 1;
-                let before = (index + 1).saturating_sub(window.context).max(listed + 1);
+                let before = (index + 1).saturating_sub(window.before).max(listed + 1);
                 hits.extend((before..=index).map(around));
                 hits.push(json!({ "line": index + 1, "text": line }));
                 shown.push(index + 1);
-                (listed, after) = (index + 1, window.context);
+                (listed, after) = (index + 1, window.after);
             } else if after > 0 {
                 hits.push(around(index + 1));
                 (listed, after) = (index + 1, after - 1);
@@ -1763,40 +1774,40 @@ fn scope_prefixes(root: &Path, source: &Path, scopes: &[String]) -> Result<Vec<S
             prefixes.push(prefix);
             continue;
         }
-        match script_by_name(root, source, &prefix) {
-            Ok(Some(path)) => prefixes.push(relative(root, &path)),
-            Ok(None) if prefix.contains('/') || has_script_extension(Path::new(&prefix)) => {
-                prefixes.push(prefix);
-            }
-            Ok(None) => {
-                let word = prefix.to_lowercase();
-                let before = prefixes.len();
-                prefixes.extend(
-                    script_files(source)
-                        .iter()
-                        .map(|path| relative(root, path))
-                        .filter(|path| path.to_lowercase().contains(&word)),
-                );
-                let dotted = prefix.contains('.');
-                if prefixes.len() == before && dotted {
-                    let below = mapping.scripts_below(&prefix)?;
-                    prefixes.extend(below.into_iter().map(scope_prefix));
-                }
-                if prefixes.len() == before {
-                    let instance = if dotted {
-                        ", no script at or below that instance path"
-                    } else {
-                        ""
-                    };
-                    return Err(failure(
-                        format!(
-                            "--in {scope}: the project has no file or folder at that path, no script by that name{instance} and no script path with that word"
-                        ),
-                        "script-grep",
-                    ));
-                }
-            }
-            Err(shared) => return Err(failure(shared, "script-grep")),
+        let named = scripts_by_name(root, source, &prefix);
+        if !named.is_empty() {
+            prefixes.extend(named.iter().map(|path| relative(root, path)));
+            continue;
+        }
+        if prefix.contains('/') || has_script_extension(Path::new(&prefix)) {
+            prefixes.push(prefix);
+            continue;
+        }
+        let word = prefix.to_lowercase();
+        let before = prefixes.len();
+        prefixes.extend(
+            script_files(source)
+                .iter()
+                .map(|path| relative(root, path))
+                .filter(|path| path.to_lowercase().contains(&word)),
+        );
+        let dotted = prefix.contains('.');
+        if prefixes.len() == before && dotted {
+            let below = mapping.scripts_below(&prefix)?;
+            prefixes.extend(below.into_iter().map(scope_prefix));
+        }
+        if prefixes.len() == before {
+            let instance = if dotted {
+                ", no script at or below that instance path"
+            } else {
+                ""
+            };
+            return Err(failure(
+                format!(
+                    "--in {scope}: the project has no file or folder at that path, no script by that name{instance} and no script path with that word"
+                ),
+                "script-grep",
+            ));
         }
     }
     Ok(prefixes)
@@ -2451,7 +2462,10 @@ end
                 grep(json!(["src/A", "DataHandler"])).unwrap(),
                 "src/A/Util.luau\n1: return 1\nsrc/Server/DataHandler.server.luau\n2: return a"
             );
-            assert_eq!(grep(json!("Util")).unwrap_err(), shared);
+            assert_eq!(
+                grep(json!("Util")).unwrap(),
+                "src/A/Util.luau\n1: return 1\nsrc/B/Util.luau\n1: return 2"
+            );
             assert_eq!(
                 grep(json!("Nope")).unwrap_err(),
                 "--in Nope: the project has no file or folder at that path, no script by that name and no script path with that word"
@@ -2550,6 +2564,20 @@ end
                 .map_err(|failure| failure.0.m)
                 .unwrap();
             assert_eq!(value, json!({ "results": [], "totalMatches": 0 }));
+        });
+    }
+
+    #[test]
+    fn a_grep_takes_asymmetric_before_and_after_context() {
+        let script = "line 1\nline 2\nline 3\nHIT\nline 5\nline 6\n";
+        with_scripts(&[("Ctx.luau", script)], |root, source| {
+            let out = grep_text(
+                root,
+                source,
+                json!({ "query": "HIT", "beforeContext": 2, "afterContext": 1 }),
+            )
+            .unwrap();
+            assert_eq!(out, "src/Ctx.luau\n2- line 2\n3- line 3\n4: HIT\n5- line 5");
         });
     }
 }

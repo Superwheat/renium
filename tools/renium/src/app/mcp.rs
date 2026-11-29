@@ -89,6 +89,10 @@ fn tool() -> Value {
                     "type": "string",
                     "description": "Only for a project in another folder; leave out for this one",
                 },
+                "place": {
+                    "type": "string",
+                    "description": "Pin --place once for every step that does not pass its own --place",
+                },
             },
         },
     })
@@ -211,6 +215,7 @@ struct CallArguments {
     steps: Option<Vec<Vec<String>>>,
     stdin: Option<String>,
     cwd: Option<PathBuf>,
+    place: Option<String>,
 }
 
 struct Step {
@@ -376,20 +381,43 @@ impl Server {
         // one still run instead of being sent again.
         let mut texts = Vec::new();
         let mut failed = false;
-        for (index, args) in steps.iter().enumerate() {
-            let step = self.run_step(args, arguments.stdin.as_deref(), &cwd, cancelled);
-            texts.push(step.text);
+        let mut started_play = false;
+        for (index, raw_args) in steps.iter().enumerate() {
+            let args = with_step_place(raw_args, arguments.place.as_deref());
+            let step = self.run_step(&args, arguments.stdin.as_deref(), &cwd, cancelled);
             if !step.failed {
+                if step_started_new_play(&args, &step.text) {
+                    started_play = true;
+                } else if is_play_stop_step(&args) {
+                    started_play = false;
+                }
+                texts.push(step.text);
                 continue;
             }
+            texts.push(step.text);
             failed = true;
-            if step.cancelled || !is_lookup(args) {
-                let unrun = steps.len() - index - 1;
+            if step.cancelled || !is_lookup(&args) {
+                let remaining = &steps[index + 1..];
+                let unrun = remaining.len();
                 if unrun > 0 && !step.cancelled {
                     texts.push(format!(
                         "step {} failed; the {unrun} after it did not run",
                         index + 1
                     ));
+                    if started_play
+                        && let Some(stop_raw) = remaining.iter().rev().find(|step| {
+                            is_play_stop_step(&with_step_place(step, arguments.place.as_deref()))
+                        })
+                    {
+                        let stop_args = with_step_place(stop_raw, arguments.place.as_deref());
+                        let cleanup = self.run_step(&stop_args, None, &cwd, cancelled);
+                        if !cleanup.text.is_empty() {
+                            texts.push(format!(
+                                "cleanup (`play -x`) ran because this batch started Play:\n{}",
+                                cleanup.text
+                            ));
+                        }
+                    }
                 }
                 break;
             }
@@ -409,6 +437,7 @@ impl Server {
             .args(args)
             .current_dir(cwd)
             .env("RENIUM_AGENT_CLI", "1")
+            .env("RENIUM_VIA_MCP", "1")
             .stdin(if input.is_some() {
                 Stdio::piped()
             } else {
@@ -581,9 +610,109 @@ fn send(message: &Value) {
         .and_then(|()| stdout.flush());
 }
 
+fn with_step_place(args: &[String], place: Option<&str>) -> Vec<String> {
+    let Some(place) = place.map(str::trim).filter(|place| !place.is_empty()) else {
+        return args.to_vec();
+    };
+    let has_place = args
+        .iter()
+        .any(|arg| arg == "--place" || arg.starts_with("--place="));
+    if has_place {
+        return args.to_vec();
+    }
+    let mut pinned = Vec::with_capacity(args.len() + 2);
+    pinned.push("--place".to_string());
+    pinned.push(place.to_string());
+    pinned.extend(args.iter().cloned());
+    pinned
+}
+
+fn step_subcommand(args: &[String]) -> Option<(usize, &str)> {
+    let mut index = 0;
+    while index < args.len() {
+        let token = args[index].as_str();
+        if matches!(token, "--place" | "--project" | "--daemon" | "--fields") {
+            index += 2;
+            continue;
+        }
+        if token.starts_with('-') {
+            index += 1;
+            continue;
+        }
+        return Some((index, token));
+    }
+    None
+}
+
+fn is_play_stop_step(args: &[String]) -> bool {
+    let Some((index, cmd)) = step_subcommand(args) else {
+        return false;
+    };
+    if cmd != "play" {
+        return false;
+    }
+    args[index + 1..]
+        .iter()
+        .any(|arg| arg == "-x" || arg == "--stop")
+}
+
+fn step_started_new_play(args: &[String], output: &str) -> bool {
+    let Some((index, cmd)) = step_subcommand(args) else {
+        return false;
+    };
+    if cmd != "play" {
+        return false;
+    }
+    let starts = args[index + 1..]
+        .iter()
+        .any(|arg| matches!(arg.as_str(), "-s" | "--start" | "-r" | "--restart"));
+    if !starts {
+        return false;
+    }
+    serde_json::from_str::<Value>(output.trim())
+        .ok()
+        .and_then(|value| value.get("alreadyRunning").and_then(Value::as_bool))
+        != Some(true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn with_step_place_pins_only_when_step_has_no_place() {
+        let step = vec![
+            "inp".into(),
+            "-p".into(),
+            "1".into(),
+            "click".into(),
+            "Btn".into(),
+        ];
+        assert_eq!(
+            with_step_place(&step, Some("12345")),
+            vec!["--place", "12345", "inp", "-p", "1", "click", "Btn"]
+        );
+        let pinned = vec!["play".into(), "--place".into(), "99".into(), "-s".into()];
+        assert_eq!(with_step_place(&pinned, Some("12345")), pinned);
+        let eq_pinned = vec!["play".into(), "--place=99".into(), "-s".into()];
+        assert_eq!(with_step_place(&eq_pinned, Some("12345")), eq_pinned);
+    }
+
+    #[test]
+    fn play_start_and_stop_detection_respects_already_running() {
+        let start = vec!["--place".into(), "12".into(), "play".into(), "-s".into()];
+        assert!(step_started_new_play(
+            &start,
+            r#"{"ok":true,"running":true}"#
+        ));
+        assert!(!step_started_new_play(
+            &start,
+            r#"{"alreadyRunning":true,"ok":true,"running":true}"#
+        ));
+        let stop = vec!["--place".into(), "12".into(), "play".into(), "-x".into()];
+        assert!(is_play_stop_step(&stop));
+        assert!(!is_play_stop_step(&start));
+    }
 
     #[test]
     fn the_server_stops_its_commands_when_stdin_ends() {

@@ -30,7 +30,7 @@ enum Kind {
 
 /// An agent counts as installed when its folder exists (or, for Claude
 /// Code, its config file); nothing is written for agents that are not.
-const TARGETS: [(&str, &str, Kind); 6] = [
+const TARGETS: [(&str, &str, Kind); 7] = [
     (".claude", ".claude.json", Kind::McpServers),
     (".codex", ".codex/config.toml", Kind::Codex),
     (".cursor", ".cursor/mcp.json", Kind::McpServers),
@@ -40,6 +40,11 @@ const TARGETS: [(&str, &str, Kind); 6] = [
         Kind::McpServers,
     ),
     (".gemini", ".gemini/settings.json", Kind::McpServers),
+    (
+        ".gemini/config",
+        ".gemini/config/mcp_config.json",
+        Kind::McpServers,
+    ),
     (
         ".config/opencode",
         ".config/opencode/opencode.json",
@@ -185,13 +190,33 @@ pub(crate) fn remove_in(home: &Path) -> Registration {
     })
 }
 
-fn apply(home: &Path, edit: impl Fn(&str, Kind) -> Result<Option<String>>) -> Registration {
-    let mut registration = Registration::default();
+fn target_files(home: &Path) -> Vec<(PathBuf, Kind)> {
+    let mut files = Vec::new();
     for (marker, file, kind) in TARGETS {
         let path = under(home, file);
-        if !under(home, marker).is_dir() && !path.is_file() {
-            continue;
+        if under(home, marker).is_dir() || path.is_file() {
+            files.push((path, kind));
         }
+    }
+    let t3_antigravity = under(home, ".t3/userdata/providers/antigravity");
+    if let Ok(entries) = fs::read_dir(&t3_antigravity) {
+        let mut provider_configs: Vec<PathBuf> = entries
+            .flatten()
+            .map(|entry| entry.path().join("config"))
+            .filter(|dir| dir.is_dir())
+            .map(|dir| dir.join("mcp_config.json"))
+            .collect();
+        provider_configs.sort();
+        for path in provider_configs {
+            files.push((path, Kind::McpServers));
+        }
+    }
+    files
+}
+
+fn apply(home: &Path, edit: impl Fn(&str, Kind) -> Result<Option<String>>) -> Registration {
+    let mut registration = Registration::default();
+    for (path, kind) in target_files(home) {
         match edit_file(&path, |text| edit(text, kind)) {
             Ok(true) => registration.changed.push(path),
             Ok(false) => registration.unchanged.push(path),
@@ -789,5 +814,50 @@ mod tests {
             format!("{original}\n[projects.x]\ntrust_level = \"trusted\"\n")
         );
         assert!(toml_add("mcp_servers = { other = { command = \"x\" } }\n", COMMAND).is_err());
+    }
+
+    #[test]
+    fn antigravity_and_t3_provider_configs_are_registered_and_removed() {
+        let home = crate::tests::support::temp_dir("mcp-register-t3");
+        let ag_dir = home.join(".gemini").join("config");
+        let t3_dir = home
+            .join(".t3")
+            .join("userdata")
+            .join("providers")
+            .join("antigravity")
+            .join("profile123")
+            .join("config");
+        fs::create_dir_all(&ag_dir).unwrap();
+        fs::create_dir_all(&t3_dir).unwrap();
+        let ag_file = ag_dir.join("mcp_config.json");
+        let t3_file = t3_dir.join("mcp_config.json");
+        fs::write(&ag_file, "").unwrap();
+        fs::write(&t3_file, "").unwrap();
+
+        let exe = Path::new(COMMAND);
+        let installed = install_in(&home, exe);
+        assert!(installed.failed.is_empty(), "{:?}", installed.failed);
+        assert!(installed.changed.contains(&ag_file));
+        assert!(installed.changed.contains(&t3_file));
+        for file in [&ag_file, &t3_file] {
+            let parsed = parse_jsonc_value(&fs::read_to_string(file).unwrap()).unwrap();
+            assert_eq!(parsed["mcpServers"][NAME]["command"], json!(COMMAND));
+            assert_eq!(parsed["mcpServers"][NAME]["args"], json!(["mcp"]));
+        }
+
+        let again = install_in(&home, exe);
+        assert!(again.changed.is_empty());
+        assert!(again.unchanged.contains(&ag_file));
+        assert!(again.unchanged.contains(&t3_file));
+
+        let removed = remove_in(&home);
+        assert!(removed.changed.contains(&ag_file));
+        assert!(removed.changed.contains(&t3_file));
+        for file in [&ag_file, &t3_file] {
+            let parsed = parse_jsonc_value(&fs::read_to_string(file).unwrap()).unwrap();
+            assert!(parsed["mcpServers"].get(NAME).is_none());
+        }
+
+        let _ = fs::remove_dir_all(&home);
     }
 }

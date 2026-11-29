@@ -888,6 +888,10 @@ struct TrailingInputOptions {
     player: Option<String>,
     result: Option<String>,
     shot: Option<PathBuf>,
+    place: Option<String>,
+    wait_seconds: Option<f64>,
+    ports: Option<String>,
+    project: Option<PathBuf>,
 }
 
 fn lift_trailing_input_options(tokens: &[String]) -> Result<TrailingInputOptions> {
@@ -903,6 +907,28 @@ fn lift_trailing_input_options(tokens: &[String]) -> Result<TrailingInputOptions
             "--result" => lifted.result = Some(value()?),
             "--player" | "-p" => lifted.player = Some(value()?),
             "--shot" => lifted.shot = Some(PathBuf::from(value()?)),
+            "--place" => lifted.place = Some(value()?),
+            "--wait-seconds" | "-w" => {
+                let raw = value()?;
+                let seconds: f64 = raw
+                    .parse()
+                    .with_context(|| format!("{token} needs a number, not '{raw}'"))?;
+                lifted.wait_seconds = Some(seconds);
+            }
+            "--bridge-ports" | "-P" => lifted.ports = Some(value()?),
+            "--project" => lifted.project = Some(PathBuf::from(value()?)),
+            _ if token.starts_with("--place=") => {
+                lifted.place = Some(token["--place=".len()..].to_string());
+            }
+            _ if token.starts_with("--shot=") => {
+                lifted.shot = Some(PathBuf::from(&token["--shot=".len()..]));
+            }
+            _ if token.starts_with("--player=") => {
+                lifted.player = Some(token["--player=".len()..].to_string());
+            }
+            _ if token.starts_with("--result=") => {
+                lifted.result = Some(token["--result=".len()..].to_string());
+            }
             _ => lifted.actions.push(token.clone()),
         }
     }
@@ -914,6 +940,16 @@ pub(crate) fn input(mut args: InputArgs, project: Option<&Path>) -> Result<()> {
     args.player = lifted.player.or(args.player);
     args.result = lifted.result.or(args.result);
     args.shot = lifted.shot.or(args.shot);
+    if let Some(place) = lifted.place {
+        crate::app::context::set_place_selector(Some(place));
+    }
+    if let Some(seconds) = lifted.wait_seconds {
+        args.bridge.wait_seconds = seconds;
+    }
+    if let Some(ports) = lifted.ports {
+        args.bridge.ports = ports;
+    }
+    let project = lifted.project.as_deref().or(project);
     // Without actions the call only looks: `inp -p 1 --shot out.png`.
     let mut result = if lifted.actions.is_empty() {
         json!({ "ok": true, "actions": 0 })
@@ -1233,6 +1269,35 @@ mod input_action_tests {
                 player: Some("2".into()),
                 result: Some("return 1".into()),
                 shot: Some(PathBuf::from("out.png")),
+                ..TrailingInputOptions::default()
+            }
+        );
+        let with_place = [
+            "click",
+            "Shop.Btn",
+            "wait",
+            "200",
+            "--place",
+            "104533591203891",
+            "-w",
+            "15",
+            "-P",
+            "8782",
+            "--project",
+            "game",
+        ]
+        .map(String::from);
+        assert_eq!(
+            lift_trailing_input_options(&with_place).unwrap(),
+            TrailingInputOptions {
+                actions: ["click", "Shop.Btn", "wait", "200"]
+                    .map(String::from)
+                    .to_vec(),
+                place: Some("104533591203891".into()),
+                wait_seconds: Some(15.0),
+                ports: Some("8782".into()),
+                project: Some(PathBuf::from("game")),
+                ..TrailingInputOptions::default()
             }
         );
         assert_eq!(
