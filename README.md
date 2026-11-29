@@ -15,6 +15,19 @@ Renium pairs its Studio plugin with a native helper so you and your AI agent can
 - **Push whole places at native speed.** Instead of creating instances one script call at a time, Renium hands Studio its own binary format so 200,000 instances arrive the same way Studio opens a place.
 - **Use Roblox's web APIs without an API key.** Upload local images (`rbx iu`) or query creator inventory through your signed-in Studio session, with no Open Cloud API key setup required.
 
+| Capability | Renium | Rojo | Argon | Roblox Studio MCP |
+|---|---|---|---|---|
+| Sync direction | Two-way with conflict merge | One-way (files to Studio) | Two-way | Direct Studio edits only |
+| Locked properties (`MeshId`, `CollisionFidelity`, etc.) | Read & write | No | No | No |
+| Terrain voxels, collision hulls & union geometry | Full two-way sync | No | Partial (plugin API limits) | No |
+| Whole-place binary sync (200k+ instances) | Yes (3 to 7 s, < 2 GB) | Build `.rbxl` only (no live two-way sync) | Hits memory / timeout limits | No |
+| Compact Git-friendly binary stores | Yes (1 file per service, text diffs) | Many JSON / `.rbxmx` files | Many JSON / `.rbxmx` files | No local project files |
+| Automated multiplayer Playtests & per-client Luau | Yes | No | No | Single-session Luau only |
+| Background input (mouse drags, touch, virtual gamepad) | Yes (unfocused windows) | No | No | Basic input, needs focus |
+| 60 FPS background video + game audio recording | Yes (Windows, while muted) | No | No | No |
+| Background Studio FPS unlock | Yes (Windows, up to 240 FPS) | No | No | No |
+| Signed-in Roblox web APIs (image upload, inventory) | Yes (no API key needed) | No | No | No |
+
 ### Let an AI agent build, playtest, and verify on its own
 
 Most Studio MCP tools stop at editing scripts or running basic Luau. Renium removes the roadblocks where a human still had to step in:
