@@ -297,6 +297,9 @@ impl RbxPlaceFormat {
         {
             "rbxl" | "binary" | "bin" => Ok(Self::Binary),
             "rbxlx" | "xml" => Ok(Self::Xml),
+            "renium" => bail!(
+                "Invalid place format \"renium\". Use rbxl or rbxlx (to inspect a project's .renium stores, use `rbx f`, `rbx tr`, or `rbx in`)."
+            ),
             other => bail!("Invalid place format {other:?}. Use rbxl or rbxlx."),
         }
     }

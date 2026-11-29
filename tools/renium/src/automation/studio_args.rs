@@ -251,6 +251,7 @@ pub(super) fn shot(root: &Path, parameters: &Value) -> Result<ShotArgs> {
     Ok(ShotArgs {
         bridge: bridge(object)?,
         output,
+        path: None,
         player,
         studio,
         client,

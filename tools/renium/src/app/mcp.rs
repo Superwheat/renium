@@ -382,6 +382,7 @@ impl Server {
         let mut texts = Vec::new();
         let mut failed = false;
         let mut started_play = false;
+        let mut started_recording = false;
         for (index, raw_args) in steps.iter().enumerate() {
             let args = with_step_place(raw_args, arguments.place.as_deref());
             let step = self.run_step(&args, arguments.stdin.as_deref(), &cwd, cancelled);
@@ -390,6 +391,11 @@ impl Server {
                     started_play = true;
                 } else if is_play_stop_step(&args) {
                     started_play = false;
+                }
+                if is_record_start_step(&args) {
+                    started_recording = true;
+                } else if is_record_end_step(&args) {
+                    started_recording = false;
                 }
                 texts.push(step.text);
                 continue;
@@ -404,6 +410,20 @@ impl Server {
                         "step {} failed; the {unrun} after it did not run",
                         index + 1
                     ));
+                    if started_recording
+                        && let Some(end_raw) = remaining.iter().rev().find(|step| {
+                            is_record_end_step(&with_step_place(step, arguments.place.as_deref()))
+                        })
+                    {
+                        let end_args = with_step_place(end_raw, arguments.place.as_deref());
+                        let cleanup = self.run_step(&end_args, None, &cwd, cancelled);
+                        if !cleanup.text.is_empty() {
+                            texts.push(format!(
+                                "cleanup (`re`) ran because this batch started recording:\n{}",
+                                cleanup.text
+                            ));
+                        }
+                    }
                     if started_play
                         && let Some(stop_raw) = remaining.iter().rev().find(|step| {
                             is_play_stop_step(&with_step_place(step, arguments.place.as_deref()))
@@ -675,6 +695,20 @@ fn step_started_new_play(args: &[String], output: &str) -> bool {
         != Some(true)
 }
 
+fn is_record_start_step(args: &[String]) -> bool {
+    matches!(
+        step_subcommand(args).map(|(_, cmd)| cmd),
+        Some("rs" | "record-start")
+    )
+}
+
+fn is_record_end_step(args: &[String]) -> bool {
+    matches!(
+        step_subcommand(args).map(|(_, cmd)| cmd),
+        Some("re" | "record-end")
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -712,6 +746,19 @@ mod tests {
         let stop = vec!["--place".into(), "12".into(), "play".into(), "-x".into()];
         assert!(is_play_stop_step(&stop));
         assert!(!is_play_stop_step(&start));
+        assert!(is_record_start_step(&[
+            "--place".into(),
+            "BikeTag.rbxl".into(),
+            "rs".into(),
+            "-p".into(),
+            "1".into(),
+        ]));
+        assert!(is_record_end_step(&[
+            "--place".into(),
+            "BikeTag.rbxl".into(),
+            "re".into(),
+        ]));
+        assert!(!is_record_end_step(&start));
     }
 
     #[test]

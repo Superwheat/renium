@@ -2481,6 +2481,12 @@ pub(super) struct ShotArgs {
     )]
     pub(super) output: PathBuf,
     #[arg(
+        help = "PNG path to write (positional alternative to -o)",
+        value_name = "PATH",
+        conflicts_with = "output"
+    )]
+    pub(super) path: Option<PathBuf>,
+    #[arg(
         help = "Play client by name, index or runtimeId",
         short,
         long,

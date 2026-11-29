@@ -5328,7 +5328,7 @@ pub(crate) fn absolute_from_cwd(path: PathBuf) -> PathBuf {
 }
 
 pub(crate) fn shot_command(args: ShotArgs) -> Result<()> {
-    let output = absolute_from_cwd(args.output.clone());
+    let output = absolute_from_cwd(args.path.unwrap_or(args.output));
     run_input_command(
         op::SHOT,
         json!({
@@ -7535,6 +7535,22 @@ mod play_check_tests {
             "error": "[Studio] No detached runner named \"soundui\"; running: soundtest"
         })));
         assert!(!is_missing_detached_runner(&json!({"ok": true})));
+
+        use clap::Parser;
+        let crate::cli::Cli {
+            command: crate::cli::Commands::Shot(positional),
+            ..
+        } = crate::cli::Cli::try_parse_from(["rbx", "sc", "-p", "1", "art/shot.png"]).unwrap()
+        else {
+            panic!("expected Shot command");
+        };
+        assert_eq!(positional.path, Some(PathBuf::from("art/shot.png")));
+        assert!(
+            crate::rbx::model::RbxPlaceFormat::parse("renium")
+                .unwrap_err()
+                .to_string()
+                .contains("rbx f")
+        );
         for parts in [
             &["rbx", "play", "-x", "--client-until", "true"][..],
             &[

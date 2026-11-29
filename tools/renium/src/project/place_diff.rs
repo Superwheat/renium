@@ -1161,6 +1161,41 @@ fn changed_fields(
 /// leaves out at its reflection default is not one of them (a saved place
 /// spells every service field, a project only the ones it sets), nor is an
 /// asset named in two spellings.
+const DIFF_VALUE_MAX_STRING_BYTES: usize = 2000;
+const DIFF_VALUE_STRING_PREVIEW_BYTES: usize = 400;
+const DIFF_VALUE_MAX_BASE64_BYTES: usize = 256;
+const DIFF_VALUE_BASE64_PREVIEW_BYTES: usize = 64;
+
+fn summarize_diff_value(value: Option<&Value>) -> Value {
+    let Some(value) = value else {
+        return Value::Null;
+    };
+    match value {
+        Value::String(text) if text.len() > DIFF_VALUE_MAX_STRING_BYTES => {
+            let mut end = DIFF_VALUE_STRING_PREVIEW_BYTES.min(text.len());
+            while end > 0 && !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            json!(format!("{}... ({} chars)", &text[..end], text.len()))
+        }
+        Value::Object(map) if map.get("_type").and_then(Value::as_str) == Some("BinaryString") => {
+            if let Some(b64) = map.get("base64").and_then(Value::as_str)
+                && b64.len() > DIFF_VALUE_MAX_BASE64_BYTES
+            {
+                let preview = &b64[..DIFF_VALUE_BASE64_PREVIEW_BYTES.min(b64.len())];
+                return json!({
+                    "_type": "BinaryString",
+                    "base64Length": b64.len(),
+                    "preview": format!("{preview}..."),
+                    "truncated": true,
+                });
+            }
+            value.clone()
+        }
+        _ => value.clone(),
+    }
+}
+
 fn changed_fields_of(
     class_name: Option<&str>,
     before: &Map<String, Value>,
@@ -1199,13 +1234,22 @@ fn changed_fields_of(
             .map(|(name, _)| name),
     );
     names.sort_unstable();
-    names.into_iter().map(|name| {
-        if values {
-            json!({"name":name,"before":before.get(name),"after":after.get(name),"beforePresent":before.contains_key(name),"afterPresent":after.contains_key(name)})
-        } else {
-            json!({"name":name})
-        }
-    }).collect()
+    names
+        .into_iter()
+        .map(|name| {
+            if values {
+                json!({
+                    "name": name,
+                    "before": summarize_diff_value(before.get(name)),
+                    "after": summarize_diff_value(after.get(name)),
+                    "beforePresent": before.contains_key(name),
+                    "afterPresent": after.contains_key(name),
+                })
+            } else {
+                json!({"name":name})
+            }
+        })
+        .collect()
 }
 
 /// The same asset named by a roblox.com URL on one side and an rbxassetid
@@ -2672,4 +2716,28 @@ fn report(
         ),
     );
     Ok(result)
+}
+
+#[cfg(test)]
+mod diff_value_tests {
+    use super::summarize_diff_value;
+    use serde_json::json;
+
+    #[test]
+    fn summarize_diff_value_caps_large_binary_and_string_payloads() {
+        let small = json!("hello");
+        assert_eq!(summarize_diff_value(Some(&small)), small);
+
+        let huge_str = json!("a".repeat(5000));
+        let capped_str = summarize_diff_value(Some(&huge_str));
+        let text = capped_str.as_str().unwrap();
+        assert!(text.len() < 500, "{text}");
+        assert!(text.ends_with("... (5000 chars)"), "{text}");
+
+        let huge_bin = json!({ "_type": "BinaryString", "base64": "A".repeat(10_000) });
+        let capped_bin = summarize_diff_value(Some(&huge_bin));
+        assert_eq!(capped_bin["truncated"], true);
+        assert_eq!(capped_bin["base64Length"], 10_000);
+        assert!(capped_bin["preview"].as_str().unwrap().len() < 80);
+    }
 }
