@@ -8,10 +8,10 @@ Two-way sync and full automation for Roblox Studio, built for large places and A
 
 Rojo, Argon, and Roblox's built-in MCP server all work through a Studio plugin. Because Roblox sandboxes plugins, they are blocked from changing locked properties, touching raw terrain or mesh data, sending real player input, or using Studio's own APIs.
 
-Renium pairs its Studio plugin with a native helper so you—and your AI agent—can work with the **entire** place:
+Renium pairs its Studio plugin with a native helper so you and your AI agent can work with the **entire** place:
 
 - **Change locked properties.** Read and write properties scripts are normally blocked from touching, like `MeshPart.MeshId`, `CollisionFidelity`, and other engine-locked fields.
-- **Sync everything Studio saves.** Terrain voxels, collision hulls, union geometry, mesh IDs, and every service live in your project—not just the subset plugins can see.
+- **Sync everything Studio saves.** Terrain voxels, collision hulls, union geometry, mesh IDs, and every service live in your project, not just the subset plugins can see.
 - **Push whole places at native speed.** Instead of creating instances one script call at a time, Renium hands Studio its own binary format so 200,000 instances arrive the same way Studio opens a place.
 - **Use Roblox's web APIs without an API key.** Upload local images (`rbx iu`) or query creator inventory through your signed-in Studio session, with no Open Cloud API key setup required.
 
@@ -19,10 +19,10 @@ Renium pairs its Studio plugin with a native helper so you—and your AI agent�
 
 Most Studio MCP tools stop at editing scripts or running basic Luau. Renium removes the roadblocks where a human still had to step in:
 
-- **Full Studio control.** Opens, reopens, saves, and closes places—including published places by place ID (`rbx ro PLACE_ID`)—and automatically dismisses startup popups (auto-recovery, lighting migration, package notices, low-memory warnings).
+- **Full Studio control.** Opens, reopens, saves, and closes places, including published places by place ID (`rbx ro PLACE_ID`), and automatically dismisses startup popups (auto-recovery, lighting migration, package notices, low-memory warnings).
 - **Multiplayer playtests.** Launches a local server with as many Play clients as a test needs. Each client has its own Luau runner, console output, input stream, and screen capture.
 - **Real background input without stealing focus.** Mouse clicks, holds, smooth drags (for sliders and cameras), keyboard typing, phone/tablet touch emulation, and a virtual gamepad (buttons, D-pad, thumbsticks, analog triggers) all go straight to background Play windows while you keep using your PC. Built-in safety checks stop agents from accidentally clicking purchase prompts.
-- **60 FPS screenshots and video recordings with game audio (Windows).** Captures what each player sees—even behind other windows or under phone/tablet emulation—using hardware H.264 encoding and synchronized game + UI audio, while keeping your speakers muted (`rbx audio auto` / `mute`).
+- **60 FPS screenshots and video recordings with game audio (Windows).** Captures what each player sees, even behind other windows or under phone/tablet emulation, using hardware H.264 encoding and synchronized game and UI audio while keeping your speakers muted (`rbx audio auto` / `mute`).
 - **No background FPS throttle (Windows).** Studio normally drops unfocused windows to 1 frame in 4. `rbx fps unlock` keeps background Edit and Play windows running at full frame rate (up to 240 FPS) so playtests and recordings stay smooth.
 - **Verified results.** Every push reports what Studio actually accepted, and server and per-client errors come straight back to the agent. Packages also publish without blocking dialogs.
 - **Survives Studio updates.** After Roblox updates Studio, Renium re-discovers what it needs automatically.
@@ -37,9 +37,9 @@ Measured on a 202,000-instance place on a Windows desktop (v0.6.5), along with p
 | Send one changed script to Studio | 0.3 s | 0.5 GB |
 | Bring one Studio property change into files | 0.5 s | 0.5 GB |
 | Start Live Sync when nothing changed | 0.5 s | 0.7 GB |
-| Push a terrain edit (changed voxel chunks only) | 0.7–0.8 s | — |
+| Push a terrain edit (changed voxel chunks only) | 0.7 to 0.8 s | < 2 GB |
 | Send one changed property to Studio | 1.0 s | 0.9 GB |
-| Save and close Studio (`rbx sx --save`) | 2.1 s | — |
+| Save and close Studio (`rbx sx --save`) | 2.1 s | < 2 GB |
 | Pull the entire place into an empty project | 3.2 s | 0.8 GB |
 | Push the entire project into an empty Studio place | 7 s | 1.3 GB |
 
