@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.6.6 - 2026-11-29
+
+### Bug fixes
+
+- On Windows ARM64, Studio callback site verification unwinds frames through `.pdata` metadata instead of frame-pointer backtraces, which skipped optimized leaf callers.
+- On Windows, the audio capture helper compiles with asynchronous SEH (`/EHa`), guards stream-format probing and ring buffer copies against faults, and rejects execute-only pages when probing memory.
+- Single-store script updates stay on the caller thread instead of dispatching one-element parallel batches, keeping store read accounting deterministic.
+
 ## 0.6.5 - 2026-11-28
 
 ### Improvements
