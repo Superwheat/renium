@@ -293,10 +293,17 @@ int main(int argc, char** argv) try {
         state.taps[0].id = 0;
         state.active_taps.store(0);
         VirtualFree(unreadable, 0, MEM_RELEASE);
+
+        g_stage = "is-readable";
+        void* exec_only = VirtualAlloc(nullptr, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE);
+        CHECK(exec_only != nullptr);
+        CHECK(!IsReadable(exec_only, sizeof(WAVEFORMATEX)));
+        VirtualFree(exec_only, 0, MEM_RELEASE);
     }
 
     g_stage = "wasapi";
     if (SUCCEEDED(CoInitializeEx(nullptr, COINIT_MULTITHREADED))) {
+        struct ComUninitGuard { ~ComUninitGuard() { CoUninitialize(); } } com_guard;
         Com<IMMDeviceEnumerator> enumerator;
         Com<IMMDevice> device;
         if (SUCCEEDED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
@@ -421,7 +428,6 @@ int main(int argc, char** argv) try {
             CHECK(SUCCEEDED(vol.value->lpVtbl->GetMute(vol.value, &muted_now)) && muted_now == TRUE);
             IAudioClient_Stop(ac.value);
         }
-        CoUninitialize();
     }
     return 0;
 } catch (const std::exception& error) {

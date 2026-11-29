@@ -185,10 +185,6 @@ static void MainThreadRetirement() {
         { std::lock_guard lock(mutex); ready.swap(tasks); }
         for (auto& work : ready) work();
     };
-    auto queued = [&] {
-        std::unique_lock lock(mutex);
-        Check(changed.wait_for(lock, Patience, [&] { return !tasks.empty(); }));
-    };
     struct Owner { unsigned references = 0; DWORD releasedOn = 0; Owner* parent = nullptr; } model, receiver;
     const auto add = +[](void* p) { ++static_cast<Owner*>(p)->references; return true; };
     const auto release = +[](void* p) {
@@ -254,17 +250,21 @@ static void MainThreadRetirement() {
     { std::lock_guard lock(mutex); reject = false; }
     // Cleanup may be dequeued before the submitter returns: do not destroy the
     // queue context underneath SubmitTask. A thread-pool wake only requeues.
-    bool first = true, ran = false; model = {};
+    { std::lock_guard lock(mutex); tasks.clear(); }
+    bool first = true, entered = false, ran = false; model = {};
     renium_functions::MainThreadRelease early([&](std::function<void()>* work) {
         std::unique_lock lock(mutex);
         const bool wait = first; first = false;
-        tasks.push_back(*work); changed.notify_all();
+        tasks.push_back(*work);
+        if (wait) entered = true;
+        changed.notify_all();
         if (wait) changed.wait(lock, [&] { return ran; }); // The engine thread runs it first.
         return true;
     });
     std::thread racing([&] { auto hold = early.Hold(&model, add, release); });
     racing.join();
-    queued(); drain();
+    { std::unique_lock lock(mutex); Check(changed.wait_for(lock, Patience, [&] { return entered; })); }
+    drain();
     Check(model.references == 1 && model.releasedOn == 0);
     { std::lock_guard lock(mutex); ran = true; }
     changed.notify_all();

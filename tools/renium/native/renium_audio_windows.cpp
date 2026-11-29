@@ -477,15 +477,20 @@ void InstallTapRender(IAudioRenderClient* client,
 }
 
 bool IsReadable(const void* ptr, std::size_t len) {
-    MEMORY_BASIC_INFORMATION mbi{};
-    if (!ptr || !VirtualQuery(ptr, &mbi, sizeof(mbi)) || mbi.State != MEM_COMMIT ||
-        (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS))) return false;
     const uintptr_t start = reinterpret_cast<uintptr_t>(ptr);
+    if (start <= 0x10000) return false;
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (!VirtualQuery(ptr, &mbi, sizeof(mbi)) || mbi.State != MEM_COMMIT ||
+        (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS))) return false;
+    const DWORD base = mbi.Protect & 0xFF;
+    if (base != PAGE_READONLY && base != PAGE_READWRITE && base != PAGE_WRITECOPY &&
+        base != PAGE_EXECUTE_READ && base != PAGE_EXECUTE_READWRITE &&
+        base != PAGE_EXECUTE_WRITECOPY) return false;
     const uintptr_t end = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
     return start <= end && len <= end - start;
 }
 
-bool MatchesWaveFormat(const void* ptr, const WAVEFORMATEXTENSIBLE& want, bool extensible) {
+bool MatchesWaveFormatRaw(const void* ptr, const WAVEFORMATEXTENSIBLE& want, bool extensible) {
     if (!IsReadable(ptr, sizeof(WAVEFORMATEX))) return false;
     const auto* got = reinterpret_cast<const WAVEFORMATEX*>(ptr);
     if (got->nChannels != want.Format.nChannels || got->nSamplesPerSec != want.Format.nSamplesPerSec ||
@@ -495,6 +500,14 @@ bool MatchesWaveFormat(const void* ptr, const WAVEFORMATEXTENSIBLE& want, bool e
     return got->wFormatTag == WAVE_FORMAT_EXTENSIBLE && got->cbSize >= 22 &&
         IsReadable(ptr, sizeof(WAVEFORMATEXTENSIBLE)) &&
         IsEqualGUID(reinterpret_cast<const WAVEFORMATEXTENSIBLE*>(ptr)->SubFormat, want.SubFormat) != 0;
+}
+
+__declspec(noinline) bool MatchesWaveFormat(const void* ptr, const WAVEFORMATEXTENSIBLE& want, bool extensible) {
+    __try {
+        return MatchesWaveFormatRaw(ptr, want, extensible);
+    } __except (TapReadExceptionFilter(GetExceptionCode())) {
+        return false;
+    }
 }
 
 struct LayoutProbe {
