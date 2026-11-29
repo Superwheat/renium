@@ -723,10 +723,14 @@ fn records(
                     {
                         continue;
                     }
-                    let output_name = if elide_defaults {
-                        canonical.as_str()
-                    } else {
-                        key
+                    let Some(output_name) = compared_output_name(
+                        &record.class_name,
+                        key,
+                        canonical.as_str(),
+                        &value,
+                        elide_defaults,
+                    ) else {
+                        continue;
                     };
                     let managed = keep.is_some_and(|keep| {
                         !keep.iter().any(|kept| kept == output_name)
@@ -780,6 +784,25 @@ fn records(
         })
         .collect();
     Ok((records, omitted))
+}
+
+fn compared_output_name<'a>(
+    class_name: &str,
+    key: &'a str,
+    canonical: &'a str,
+    value: &Value,
+    elide_defaults: bool,
+) -> Option<&'a str> {
+    if !elide_defaults {
+        return Some(key);
+    }
+    if let Some((modern, legacy)) = crate::rbx::encode::modern_content_uri_alias(class_name)
+        && canonical == modern
+        && value.is_string()
+    {
+        return (value.as_str() != Some("")).then_some(legacy);
+    }
+    Some(canonical)
 }
 
 fn collect_attribute_values(

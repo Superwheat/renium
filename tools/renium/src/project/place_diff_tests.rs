@@ -981,3 +981,139 @@ fn what_a_project_never_captures_leaves_twins_unread_against_a_project() {
         assert_eq!(owed_by_rows(&before, &after, &services, &args), owed);
     }
 }
+
+#[test]
+fn modern_content_uri_aliases_match_legacy_and_dual_serialized_properties() {
+    use rbx_dom_weak::types::{Content, ContentId};
+
+    let services = BTreeSet::from(["Workspace".to_string()]);
+    let pairs = [
+        (
+            "Union",
+            "UnionOperation",
+            "Content",
+            "AssetId",
+            "https://www.roblox.com//asset/?id=5882279398",
+        ),
+        (
+            "Inter",
+            "IntersectOperation",
+            "Content",
+            "AssetId",
+            "rbxassetid://123456",
+        ),
+        (
+            "Top",
+            "Shirt",
+            "ShirtTemplateContent",
+            "ShirtTemplate",
+            "http://www.roblox.com/asset/?id=6494025780",
+        ),
+        (
+            "Bottom",
+            "Pants",
+            "PantsTemplateContent",
+            "PantsTemplate",
+            "http://www.roblox.com/asset/?id=6494081391",
+        ),
+    ];
+    let build = |mode: &str| {
+        let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+        let workspace = dom.insert(dom.root_ref(), InstanceBuilder::new("Workspace"));
+        for &(name, class, modern, legacy, uri) in &pairs {
+            let mut builder = InstanceBuilder::new(class).with_name(name);
+            match mode {
+                "modern" => {
+                    builder = builder.with_property(modern, Content::from_uri(uri));
+                }
+                "legacy" => {
+                    builder = builder.with_property(legacy, ContentId::from(uri));
+                }
+                "dual" => {
+                    builder = builder
+                        .with_property(modern, Content::from_uri(uri))
+                        .with_property(legacy, ContentId::from(uri));
+                }
+                "empty_modern_with_legacy" => {
+                    builder = builder
+                        .with_property(modern, Content::none())
+                        .with_property(legacy, ContentId::from(uri));
+                }
+                "edited_modern" => {
+                    let value = if name == "Union" {
+                        "rbxassetid://999999"
+                    } else {
+                        uri
+                    };
+                    builder = builder.with_property(modern, Content::from_uri(value));
+                }
+                _ => unreachable!(),
+            }
+            dom.insert(workspace, builder);
+        }
+        dom
+    };
+
+    let modern = build("modern");
+    for (label, other) in [
+        ("dual", build("dual")),
+        ("legacy", build("legacy")),
+        (
+            "empty_modern_with_legacy",
+            build("empty_modern_with_legacy"),
+        ),
+    ] {
+        for extra in [&[][..], &["--against", "Other.rbxl"][..]] {
+            let args = args(extra);
+            let by_rows = compare_by_rows(&modern, &other, &services, &args).unwrap();
+            let whole = compare_whole(&modern, &other, &services, &args).unwrap();
+            assert_eq!(by_rows.as_ref(), Some(&whole), "{label}: {extra:?}");
+            assert_eq!(whole["changed"].as_u64(), Some(0), "{label}: {whole}");
+            assert_eq!(whole["matches"], json!(true), "{label}: {whole}");
+        }
+    }
+
+    let edited = build("edited_modern");
+    let diff = compare_whole(&modern, &edited, &services, &args(&[])).unwrap();
+    assert_eq!(diff["changed"].as_u64(), Some(1), "{diff}");
+
+    let mut conflicting = WeakDom::new(InstanceBuilder::new("DataModel"));
+    let workspace = conflicting.insert(conflicting.root_ref(), InstanceBuilder::new("Workspace"));
+    conflicting.insert(
+        workspace,
+        InstanceBuilder::new("UnionOperation")
+            .with_name("Conflict")
+            .with_property("Content", Content::from_uri("rbxassetid://1"))
+            .with_property("AssetId", ContentId::from("rbxassetid://2")),
+    );
+    let err = compare_whole(&conflicting, &conflicting, &services, &args(&[]))
+        .expect_err("conflicting Content and AssetId URIs must error");
+    assert!(
+        err.to_string().contains("conflicting aliases"),
+        "unexpected error: {err:#}"
+    );
+
+    let with_object_content = |target_name: &str| {
+        let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+        let workspace = dom.insert(dom.root_ref(), InstanceBuilder::new("Workspace"));
+        let target = dom.insert(
+            workspace,
+            InstanceBuilder::new("Folder").with_name(target_name),
+        );
+        dom.insert(
+            workspace,
+            InstanceBuilder::new("UnionOperation")
+                .with_name("ObjUnion")
+                .with_property("Content", Content::from_referent(target))
+                .with_property("AssetId", ContentId::from("rbxassetid://1")),
+        );
+        dom
+    };
+    let obj_a = with_object_content("TargetA");
+    let obj_b = with_object_content("TargetB");
+    let obj_diff = compare_whole(&obj_a, &obj_b, &services, &args(&[])).unwrap();
+    assert!(
+        obj_diff["changed"].as_u64().unwrap_or(0) >= 1,
+        "object-backed Content must remain distinct from AssetId: {obj_diff}"
+    );
+}

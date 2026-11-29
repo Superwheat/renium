@@ -1002,7 +1002,7 @@ fn bytecode_export_script_source_raw(
     Ok(stored_source.unwrap_or("").to_string())
 }
 
-fn modern_content_uri_alias(class_name: &str) -> Option<(&'static str, &'static str)> {
+pub(crate) fn modern_content_uri_alias(class_name: &str) -> Option<(&'static str, &'static str)> {
     match class_name {
         "PartOperation" | "UnionOperation" | "NegateOperation" | "IntersectOperation" => {
             Some(("Content", "AssetId"))
