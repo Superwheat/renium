@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.6.8 - 2026-11-29
+
+### Improvements
+
+- `rbx cmp --values` decodes structured binary properties instead of printing base64: `Terrain.SmoothGrid` reports chunk counts, stud bounds and added/removed/changed chunk diffs; `Terrain.MaterialColors` lists custom colors and only changed materials; `PhysicsService.CollisionGroups` lists group names, non-collidable pairs and pair diffs; other `BinaryString` and `SharedString` values decode printable UTF-8 text or report byte size, magic format and short SHA-256.
+- `rbx inp` adds `wait-for <GuiPath> [timeoutMs]` (alias `wf`, default 5 s, up to 60 s) to proceed the moment a GUI element becomes visible instead of padding UI sequences with fixed waits.
+- `rbx sg --body` prints full enclosing Luau functions past the 60-line `--fn` excerpt cutoff (up to `--limit` lines, default 200).
+- `rbx oc --wait` (`--wait-timeout`) polls async Open Cloud operations (`oc asset create`/`update`, `oc luau run`/`run-version`/`task` with logs, and v2 long-running operations) until completion.
+- `rbx co --all` reads the play server and every connected play client console in one call, and `rbx play -x --errors` (or `--stop-after --errors`) captures server and client console errors right before stopping Play.
+- `rbx play -s` and `rbx play -r` accept `--device <NAME>` (plus `--orientation` and `--scaling`, or `--device off` to clear) to configure Studio device simulation before starting Play in one command.
+
 ## 0.6.7 - 2026-11-29
 
 ### Improvements
