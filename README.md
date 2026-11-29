@@ -1,4 +1,11 @@
-# Renium
+<h1 align="left">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/icon-white.png">
+    <source media="(prefers-color-scheme: light)" srcset="assets/icon-black.png">
+    <img alt="Renium" src="assets/icon-white.png" width="32" align="absmiddle">
+  </picture>
+  &nbsp;Renium
+</h1>
 
 Two-way sync and full automation for Roblox Studio, built for large places and AI agents.
 
