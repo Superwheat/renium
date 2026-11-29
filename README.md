@@ -15,18 +15,18 @@ Renium pairs its Studio plugin with a native helper so you and your AI agent can
 - **Push whole places at native speed.** Instead of creating instances one script call at a time, Renium hands Studio its own binary format so 200,000 instances arrive the same way Studio opens a place.
 - **Use Roblox's web APIs without an API key.** Upload local images (`rbx iu`) or query creator inventory through your signed-in Studio session, with no Open Cloud API key setup required.
 
-| Capability | Renium | Rojo | Argon | Roblox Studio MCP |
-|---|---|---|---|---|
-| Sync direction | ✅ Two-way + conflict merge | ⚠️ One-way (files to Studio) | ✅ Two-way | ❌ Direct Studio edits only |
-| Locked properties (`MeshId`, `CollisionFidelity`, etc.) | ✅ Read & write | ❌ | ❌ | ❌ |
-| Terrain voxels, collision hulls & union geometry | ✅ Full two-way sync | ❌ | ⚠️ Partial (plugin limits) | ❌ |
-| Whole-place binary sync (200k+ instances) | ✅ 3 to 7 s, < 2 GB | ⚠️ Build `.rbxl` only | ❌ Memory / timeout limits | ❌ |
-| Compact Git-friendly binary stores | ✅ 1 file/service, text diffs | ⚠️ Many JSON / `.rbxmx` files | ⚠️ Many JSON / `.rbxmx` files | ❌ |
-| Automated multiplayer Playtests & per-client Luau | ✅ | ❌ | ❌ | ⚠️ Single-session Luau only |
-| Background input (drags, touch, virtual gamepad) | ✅ Unfocused windows | ❌ | ❌ | ⚠️ Basic, needs focus |
-| 60 FPS background video + game audio recording | ✅ Windows (while muted) | ❌ | ❌ | ❌ |
-| Background Studio FPS unlock | ✅ Windows (up to 240 FPS) | ❌ | ❌ | ❌ |
-| Signed-in Roblox web APIs (image upload, inventory) | ✅ No API key needed | ❌ | ❌ | ❌ |
+| Capability | Renium | Rojo | Argon | Azul | Roblox Studio MCP |
+|---|---|---|---|---|---|
+| Sync direction | ✅ Two-way + conflict merge | ⚠️ One-way (files to Studio) | ✅ Two-way | ✅ Two-way (Studio-first) | ❌ Direct Studio edits only |
+| Locked properties (`MeshId`, `CollisionFidelity`, etc.) | ✅ Read & write | ❌ | ❌ | ❌ | ❌ |
+| Terrain voxels, collision hulls & union geometry | ✅ Full two-way sync | ❌ | ⚠️ Partial (plugin limits) | ❌ | ❌ |
+| Whole-place binary sync (200k+ instances) | ✅ 3 to 7 s, < 2 GB | ⚠️ Build `.rbxl` only | ❌ Memory / timeout limits | ❌ Plugin-only | ❌ |
+| Compact Git-friendly binary stores | ✅ 1 file/service, text diffs | ⚠️ Many JSON / `.rbxmx` files | ⚠️ Many JSON / `.rbxmx` files | ⚠️ 1:1 folder mirror + `sourcemap.json` | ❌ |
+| Automated multiplayer Playtests & per-client Luau | ✅ | ❌ | ❌ | ⚠️ Console streaming only | ⚠️ Single-session Luau only |
+| Background input (drags, touch, virtual gamepad) | ✅ Unfocused windows | ❌ | ❌ | ❌ | ⚠️ Basic, needs focus |
+| 60 FPS background video + game audio recording | ✅ Windows (while muted) | ❌ | ❌ | ❌ | ❌ |
+| Background Studio FPS unlock | ✅ Windows (up to 240 FPS) | ❌ | ❌ | ❌ | ❌ |
+| Signed-in Roblox web APIs (image upload, inventory) | ✅ No API key needed | ❌ | ❌ | ❌ | ❌ |
 
 ### Let an AI agent build, playtest, and verify on its own
 
@@ -50,22 +50,22 @@ Measured on a 202,000-instance place on a Windows desktop (v0.6.5), along with p
 | Send one changed script to Studio | 0.3 s | 0.5 GB |
 | Bring one Studio property change into files | 0.5 s | 0.5 GB |
 | Start Live Sync when nothing changed | 0.5 s | 0.7 GB |
-| Push a terrain edit (changed voxel chunks only) | 0.7 to 0.8 s | < 2 GB |
+| Push a terrain edit (changed voxel chunks only) | 0.7 to 0.8 s | 0.8 GB |
 | Send one changed property to Studio | 1.0 s | 0.9 GB |
-| Save and close Studio (`rbx sx --save`) | 2.1 s | < 2 GB |
+| Save and close Studio (`rbx sx --save`) | 2.1 s | 1.2 GB |
 | Pull the entire place into an empty project | 3.2 s | 0.8 GB |
 | Push the entire project into an empty Studio place | 7 s | 1.3 GB |
 
 Every pull and push stays under 2 GB of memory.
 
-Compared side-by-side with Argon 2.0.29 on the same place:
+Compared side-by-side on the same place (time and peak process memory where measured):
 
-| Operation | Renium | Argon 2.0.29 |
-|---|---|---|
-| Studio to files (202,000 instances) | 3.2 s | failed with an error after 55 s |
-| Files to Studio (202,000 instances) | 7 s | ran out of memory at 6.9 GB |
-| Studio to files (20,000-instance subset) | 0.9 s | 31 s |
-| Files to Studio (20,000-instance subset) | 2.4 s | 27 s |
+| Operation | Renium | Argon 2.0.29 | Rojo 7.7.0-rc.1 | Azul 2.5.0 |
+|---|---|---|---|---|
+| Studio to files (202,000 instances) | ✅ 3.2 s (0.8 GB) | ❌ failed after 55 s | ❌ `syncback` failed in 3.2 s (1.3 GB, duplicate names); no live full-place pull | ⚠️ Studio-first plugin mirror (plugin API limits; not benchmarked) |
+| Files to Studio (202,000 instances) | ✅ 7 s (1.3 GB) | ❌ out of memory at 6.9 GB | ⚠️ offline `.rbxl` build only (no live two-way sync) | ⚠️ `azul build` / `push` via plugin (not benchmarked) |
+| Studio to files (20,000-instance subset) | ✅ 0.9 s | ⚠️ 31 s | ❌ no live full-place pull | ⚠️ plugin mirror (not benchmarked) |
+| Files to Studio (20,000-instance subset) | ✅ 2.4 s | ⚠️ 27 s | ⚠️ offline `.rbxl` build only | ⚠️ `azul build` / `push` via plugin (not benchmarked) |
 
 ### Compact project files that work with Git
 
