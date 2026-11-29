@@ -2521,6 +2521,26 @@ fn preserved_services(preserved: &[PathBuf], services: &[String]) -> Vec<String>
         .collect()
 }
 
+fn acknowledge_live_pull_services<F>(
+    preserved: &[PathBuf],
+    services: &[String],
+    acknowledge: F,
+) -> Option<Result<Value>>
+where
+    F: FnOnce(&[String]) -> Result<Value>,
+{
+    let preserved = preserved_services(preserved, services);
+    let acknowledged = services
+        .iter()
+        .filter(|service| !preserved.contains(service))
+        .cloned()
+        .collect::<Vec<_>>();
+    if acknowledged.is_empty() {
+        return None;
+    }
+    Some(acknowledge(&acknowledged))
+}
+
 #[derive(Default)]
 struct ProjectEventOutcome {
     changed: bool,
@@ -3545,19 +3565,28 @@ impl LiveLoop {
         // written; leaving it unacknowledged keeps the plugin's record of
         // those Studio changes, so a later pull delivers them once the
         // blocked edit is pushed or discarded.
-        let preserved = preserved_services(&pulled.published.preserved, &pulled.services);
-        let acknowledged = pulled
-            .services
-            .iter()
-            .filter(|service| !preserved.contains(service))
-            .cloned()
-            .collect::<Vec<_>>();
-        match acknowledge_pulled_changes(
-            &self.bridge,
-            &acknowledged,
-            pulled.seq,
-            &pulled.runtime_id,
-        ) {
+        let Some(result) = acknowledge_live_pull_services(
+            &pulled.published.preserved,
+            &pulled.services,
+            |acknowledged| {
+                acknowledge_pulled_changes(
+                    &self.bridge,
+                    acknowledged,
+                    pulled.seq,
+                    &pulled.runtime_id,
+                )
+            },
+        ) else {
+            log_global(
+                5,
+                format_args!(
+                    "[renium] live pull left seq {} unacknowledged while all pulled services are preserved",
+                    pulled.seq
+                ),
+            );
+            return Ok(());
+        };
+        match result {
             Ok(state) => {
                 self.control.set_plugin_state(state);
                 if let Err(error) = self.coordinator.record_studio_checkpoint(
@@ -4508,5 +4537,27 @@ mod tests {
             unsettled_reason(&json!({"running": true, "lastError": "old"}), &Value::Null),
             None
         );
+    }
+
+    #[test]
+    fn live_pull_skips_bridge_ack_when_every_pulled_service_is_preserved() {
+        let services = vec!["Workspace".to_string()];
+        let preserved = vec![PathBuf::from("instances/Workspace.renium")];
+        let mut called = false;
+        let result = acknowledge_live_pull_services(&preserved, &services, |_| {
+            called = true;
+            Ok(json!({}))
+        });
+        assert!(result.is_none());
+        assert!(!called);
+
+        let mixed_services = vec!["Workspace".to_string(), "ReplicatedStorage".to_string()];
+        let mut acked = Vec::new();
+        let result = acknowledge_live_pull_services(&preserved, &mixed_services, |names| {
+            acked = names.to_vec();
+            Ok(json!({ "ok": true }))
+        });
+        assert!(result.is_some());
+        assert_eq!(acked, vec!["ReplicatedStorage".to_string()]);
     }
 }
