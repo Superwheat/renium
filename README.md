@@ -135,6 +135,8 @@ Because the helper interacts with Studio's internals, if a Studio update changes
 - **Automatic registration:** The installer registers Renium for Claude Code, Codex, Cursor, Windsurf, Gemini CLI, and OpenCode (keeping a `.renium.bak` backup of every config file it touches).
 - **On-demand docs:** Each project gets a compact `RENIUM.md` (~2,500 tokens) and a folder of topic guides that the agent opens only when a task needs them.
 
+![Real game tasks: Renium vs Roblox Studio MCP](assets/benchmarks/ai-real-tasks-speed.png)
+
 ![AI agent token cost: Renium vs Roblox Studio MCP](assets/benchmarks/ai-tokens-comparison.png)
 
 ## Help
