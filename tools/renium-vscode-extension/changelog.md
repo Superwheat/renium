@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.6.7 - 2026-11-29
+
+### Improvements
+
+- `rbx init` registers the `rbx` MCP server for Antigravity and T3 Code in addition to Claude Code, Cursor, Codex and OpenCode.
+- `rbx` MCP batches accept a top-level `place` field that applies to every step, and when a batch fails mid-way after starting Play or a screen recording it stops the session or recording automatically.
+- `rbx inp` and `rbx se` lift trailing `--place`, `-w`, `-P` and `--project` flags instead of treating them as input actions or replacement text, `rbx sg` accepts `-B`/`-A` context lines and multiple `--in` matches, `rbx sc` accepts an optional positional output path, and `rbx play -s`/`-r` allows `--result` or `--client-result` without `--until`.
+- Studio commands wait up to 30 seconds automatically when Studio is already starting, `rbx l --collect` falls back to the client when the server runner is unavailable, `rbx q` suggests `rbx f`, `rbx tr` and `rbx in` for `.renium` files or service names, and screenshot output creates missing parent directories.
+
+### Bug fixes
+
+- Live Sync skips the plugin acknowledgment call when every pulled service is preserved by a blocked local edit, instead of calling `getStudioChangeState` with an empty service list.
+- `rbx cmp --values` caps large `BinaryString` and string payloads so diffs stay readable instead of dumping raw blobs.
+- Multi-place experience roots resolve `try_resolve_project_path` cleanly when `--place` is passed without breaking ambiguity handling when it is omitted.
+
 ## 0.6.6 - 2026-11-29
 
 ### Bug fixes
