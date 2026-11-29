@@ -70,6 +70,15 @@ pub(super) struct RouteArgs {
         help = "Write the response to this file"
     )]
     pub(super) output: Option<String>,
+    #[arg(long, help = "Wait for an async operation or Luau task to complete")]
+    pub(super) wait: bool,
+    #[arg(
+        long,
+        value_name = "SECONDS",
+        default_value_t = 120.0,
+        help = "Maximum seconds to wait with --wait"
+    )]
+    pub(super) wait_timeout: f64,
 }
 
 #[derive(Args)]
@@ -2434,6 +2443,8 @@ pub(super) fn run(
     let route = find_route(category, action)?;
     let values = args.values.clone();
     let plan = Plan::new(args.limit, args.pages, args.all);
+    let wait = args.wait;
+    let wait_timeout = args.wait_timeout;
     let writes_file = args.output.is_some();
     let output = if route.paged() {
         args.output.take()
@@ -2480,11 +2491,115 @@ pub(super) fn run(
             super::discovery::LIVE_WAIT_DEFAULT_SECONDS,
         );
     }
+    if wait {
+        body = wait_for_async_route(
+            route,
+            body,
+            wait_timeout,
+            |path| Ok(access.send(json!({ "method": "GET", "path": path }))?["body"].take()),
+            std::thread::sleep,
+        )?;
+    }
     shape(&mut body);
     match output {
         Some(path) => write_output(&path, &body, more),
         None => Ok(body),
     }
+}
+
+fn async_poll_path(route: &Route, body: &Value) -> Option<(String, bool)> {
+    let raw_path = body.get("path").and_then(Value::as_str);
+    if route.category == "asset" {
+        if body.get("done").and_then(Value::as_bool) == Some(true) {
+            return None;
+        }
+        let op_id = body
+            .get("operationId")
+            .and_then(Value::as_str)
+            .or_else(|| raw_path.and_then(|path| path.strip_prefix("operations/")))?;
+        return Some((format!("/assets/v1/operations/{op_id}"), false));
+    }
+    if route.category == "luau" && matches!(route.action, "run" | "run-version" | "task") {
+        let path = raw_path?;
+        let trimmed = path.trim_start_matches('/');
+        let full = if trimmed.starts_with("cloud/v2/") {
+            format!("/{trimmed}")
+        } else {
+            format!("/cloud/v2/{trimmed}")
+        };
+        return Some((full, true));
+    }
+    if body.get("done").and_then(Value::as_bool) == Some(false) {
+        let path = raw_path?;
+        let trimmed = path.trim_start_matches('/');
+        let full = if trimmed.starts_with("cloud/v2/") {
+            format!("/{trimmed}")
+        } else {
+            format!("/cloud/v2/{trimmed}")
+        };
+        return Some((full, false));
+    }
+    None
+}
+
+fn async_state_complete(body: &Value, is_luau_task: bool) -> bool {
+    if is_luau_task {
+        matches!(
+            body.get("state").and_then(Value::as_str),
+            Some("COMPLETE" | "FAILED" | "CANCELLED")
+        )
+    } else {
+        body.get("done").and_then(Value::as_bool) == Some(true)
+    }
+}
+
+fn wait_for_async_route(
+    route: &Route,
+    mut body: Value,
+    timeout_seconds: f64,
+    mut fetch: impl FnMut(&str) -> Result<Value>,
+    mut sleep: impl FnMut(std::time::Duration),
+) -> Result<Value> {
+    let Some((poll_path, is_luau_task)) = async_poll_path(route, &body) else {
+        return Ok(body);
+    };
+    let timeout = if timeout_seconds.is_finite() && timeout_seconds > 0.0 {
+        timeout_seconds.min(600.0)
+    } else {
+        120.0
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs_f64(timeout);
+    let mut interval_ms = 500u64;
+    let mut polls = 0usize;
+    while !async_state_complete(&body, is_luau_task) {
+        if std::time::Instant::now() >= deadline {
+            bail!(
+                "Timed out after {:.1}s waiting for rbx oc {} {} ({poll_path})",
+                timeout,
+                route.category,
+                route.action
+            );
+        }
+        sleep(std::time::Duration::from_millis(interval_ms));
+        interval_ms = (interval_ms * 2).min(2000);
+        polls += 1;
+        body = fetch(&poll_path)?;
+        if polls > 1000 {
+            bail!(
+                "Exceeded poll limit waiting for rbx oc {} {} ({poll_path})",
+                route.category,
+                route.action
+            );
+        }
+    }
+    if is_luau_task
+        && let Ok(logs) = fetch(&format!("{poll_path}/logs"))
+        && let Some(entries) = logs.get("luauExecutionSessionTaskLogs")
+        && let Some(object) = body.as_object_mut()
+    {
+        object.insert("logs".to_string(), entries.clone());
+    }
+    Ok(body)
 }
 
 /// What a request that answered with no body did, so the result still says
@@ -2929,6 +3044,8 @@ mod tests {
             filter: None,
             if_match: None,
             output: None,
+            wait: false,
+            wait_timeout: 120.0,
         }
     }
 
@@ -3452,5 +3569,57 @@ mod tests {
         ];
         let request = build_request("thumbnail", identity, status).unwrap();
         assert_eq!(request["query"]["operationIds"], json!(["first", "second"]));
+    }
+
+    #[test]
+    fn oc_wait_polls_asset_operations_and_luau_tasks_until_done() {
+        let asset_route = find_route("asset", "create").unwrap();
+        let mut asset_polls = 0;
+        let asset = wait_for_async_route(
+            asset_route,
+            json!({ "path": "operations/op-42", "done": false }),
+            10.0,
+            |path| {
+                assert_eq!(path, "/assets/v1/operations/op-42");
+                asset_polls += 1;
+                if asset_polls < 2 {
+                    Ok(json!({ "path": "operations/op-42", "done": false }))
+                } else {
+                    Ok(json!({ "path": "operations/op-42", "done": true, "response": { "assetId": "999" } }))
+                }
+            },
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(asset_polls, 2);
+        assert_eq!(asset["response"]["assetId"], "999");
+
+        let luau_route = find_route("luau", "run").unwrap();
+        let task_path = "universes/1/places/2/versions/3/luau-execution-sessions/s/tasks/t";
+        let mut fetched = Vec::new();
+        let task = wait_for_async_route(
+            luau_route,
+            json!({ "path": task_path, "state": "PROCESSING" }),
+            10.0,
+            |path| {
+                fetched.push(path.to_string());
+                if path.ends_with("/logs") {
+                    Ok(json!({ "luauExecutionSessionTaskLogs": [{ "messages": ["ok"] }] }))
+                } else {
+                    Ok(json!({ "path": task_path, "state": "COMPLETE", "output": { "results": [42] } }))
+                }
+            },
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(
+            fetched,
+            vec![
+                format!("/cloud/v2/{task_path}"),
+                format!("/cloud/v2/{task_path}/logs")
+            ]
+        );
+        assert_eq!(task["state"], "COMPLETE");
+        assert_eq!(task["logs"][0]["messages"][0], "ok");
     }
 }

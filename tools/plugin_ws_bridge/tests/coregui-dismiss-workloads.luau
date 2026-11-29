@@ -1132,4 +1132,22 @@ result = send({ { type = "drag", x = 140, y = 430, toX = 340, toY = 430, ms = 0,
 result = send({ { type = "drag", path = "Missing.Knob", toX = 340, toY = 430, ms = 0, step = 3 } })
 assert(result.ok == false and result.failedStep == 3 and delivered() == "move,MouseButton1 down,move,move,move,move,MouseButton1 up", "a drag from a missing path is refused before it presses")
 
+store = shop()
+store.panel.Visible = false
+result = send({ { type = "wait-for", path = "Main.Shop.Redeem", ms = 10, step = 1 } })
+assert(
+	result.ok == false
+		and result.failedStep == 1
+		and string.find(tostring(result.error), "Main.Shop has Visible=false", 1, true) ~= nil,
+	"wait-for times out with the visibility reason when the target stays hidden: " .. tostring(result.error)
+)
+
+store = shop()
+store.panel.Visible = true
+result = send({
+	{ type = "wait-for", path = "Main.Shop.Redeem", ms = 200, step = 1 },
+	{ type = "click", path = "Main.Shop.Redeem", step = 2 },
+})
+assert(result.ok and result.verifiedClicks == 1, "wait-for proceeds immediately when visible: " .. tostring(result.error))
+
 print("Renium CoreGui dismiss tests passed")

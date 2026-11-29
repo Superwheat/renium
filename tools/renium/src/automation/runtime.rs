@@ -5083,7 +5083,7 @@ fn play_target_selector(
     });
     if player.is_some() || flag("client") {
         Some((BridgeTarget::Client, player))
-    } else if flag("server") {
+    } else if flag("server") || flag("all") {
         Some((BridgeTarget::Server, None))
     } else {
         Some((BridgeTarget::Main, None))

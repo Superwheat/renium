@@ -2694,6 +2694,40 @@ updateMouse()
 					task.wait(math.clamp((tonumber(action.ms) or 0) / 1000, 0, 10))
 					assertOperationOwnership(operationGeneration)
 					pointerSentThisFrame = false
+				elseif actionType == "wait-for" then
+					local path = tostring(action.path or "")
+					if path == "" then
+						error("wait-for requires a GUI path", 0)
+					end
+					local timeoutSeconds = math.clamp((tonumber(action.ms) or 5000) / 1000, 0, 60)
+					local deadline = os.clock() + timeoutSeconds
+					local lastRefusal = nil
+					while true do
+						local bounds = api.getGuiBounds({ path = path })
+						if bounds.ok == true and bounds.notVisible == nil then
+							lastRefusal = nil
+							break
+						end
+						if bounds.ok ~= true then
+							lastRefusal = tostring(bounds.error or "GUI target could not be resolved")
+						else
+							lastRefusal = `GUI element {bounds.ordinalPath} is not visible: {bounds.notVisible}`
+						end
+						if os.clock() >= deadline then
+							break
+						end
+						RunService.Heartbeat:Wait()
+						assertOperationOwnership(operationGeneration)
+					end
+					if lastRefusal ~= nil then
+						assertOperationOwnership(operationGeneration)
+						return {
+							ok = false,
+							error = `Timed out after {string.format("%.1fs", timeoutSeconds)} waiting for {path}: {lastRefusal}`,
+							failedStep = tonumber(action.step),
+						}
+					end
+					pointerSentThisFrame = false
 				elseif actionType == "key" then
 					local keyCode = Enum.KeyCode[tostring(action.key or "")]
 					if keyCode == nil then

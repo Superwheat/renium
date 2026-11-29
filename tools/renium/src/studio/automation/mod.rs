@@ -1319,6 +1319,12 @@ pub(crate) fn start_stop_play_command(args: StartStopPlayArgs) -> Result<()> {
         "bridgeWaitSeconds": args.bridge.wait_seconds,
         "bridgePorts": args.bridge.ports,
     });
+    let pre_stop_errors = if args.stop && args.errors {
+        Some(collect_play_console_errors(&args))
+    } else {
+        None
+    };
+    let mut device_result = None;
     let mut result = if args.restart {
         // Edits saved during Play wait for Edit mode; stopping first and
         // letting Live Sync settle makes the restarted session run them.
@@ -1331,6 +1337,7 @@ pub(crate) fn start_stop_play_command(args: StartStopPlayArgs) -> Result<()> {
             })
             .unwrap_or(false);
         let settled = settle_live_sync_before_restart(&args);
+        device_result = apply_play_device(&args)?;
         let mut result = daemon_control_request(operation, None, parameters, false)?;
         if result.get("ok") != Some(&Value::Bool(false)) {
             result["restarted"] = json!(stopped);
@@ -1340,8 +1347,17 @@ pub(crate) fn start_stop_play_command(args: StartStopPlayArgs) -> Result<()> {
         }
         result
     } else {
+        if !args.stop && args.add_players.is_none() && !args.leave {
+            device_result = apply_play_device(&args)?;
+        }
         daemon_control_request(operation, None, parameters, false)?
     };
+    if let Some(device) = device_result {
+        result["device"] = device;
+    }
+    if let Some(errors) = pre_stop_errors {
+        result["consoleErrors"] = errors;
+    }
     if args.until.is_none()
         && !args.no_ready
         && !args.stop
@@ -1409,6 +1425,9 @@ pub(crate) fn start_stop_play_command(args: StartStopPlayArgs) -> Result<()> {
         }
     }
     if args.stop_after && started {
+        if args.errors {
+            result["consoleErrors"] = collect_play_console_errors(&args);
+        }
         result["stopped"] =
             match daemon_control_request(op::PLAY_STOP, None, stop_parameters, false) {
                 Ok(stop) => json!(stop.get("ok") == Some(&Value::Bool(true))),
@@ -1416,6 +1435,59 @@ pub(crate) fn start_stop_play_command(args: StartStopPlayArgs) -> Result<()> {
             };
     }
     print_play_result(result, named_players)
+}
+
+fn play_device_parameters(args: &StartStopPlayArgs) -> Option<Value> {
+    let device = args.device.as_deref()?;
+    let cleared = device.eq_ignore_ascii_case("off")
+        || device.eq_ignore_ascii_case("stop")
+        || device.eq_ignore_ascii_case("none");
+    if cleared {
+        Some(json!({
+            "action": "stop",
+            "bridgeWaitSeconds": args.bridge.wait_seconds,
+            "bridgePorts": args.bridge.ports,
+        }))
+    } else {
+        Some(json!({
+            "action": "set",
+            "device": device,
+            "orientation": args.orientation,
+            "scalingMode": args.scaling_mode,
+            "bridgeWaitSeconds": args.bridge.wait_seconds,
+            "bridgePorts": args.bridge.ports,
+        }))
+    }
+}
+
+fn apply_play_device(args: &StartStopPlayArgs) -> Result<Option<Value>> {
+    let Some(parameters) = play_device_parameters(args) else {
+        return Ok(None);
+    };
+    daemon_result(op::DEVICE, None, parameters, false, Some(&args.bridge)).map(Some)
+}
+
+fn collect_play_console_errors(args: &StartStopPlayArgs) -> Value {
+    match daemon_control_request(
+        op::CONSOLE,
+        None,
+        json!({
+            "limit": 50,
+            "sinceSeq": 0,
+            "fromOldest": false,
+            "clear": false,
+            "client": false,
+            "server": false,
+            "all": true,
+            "level": "error",
+            "bridgeWaitSeconds": args.bridge.wait_seconds,
+            "bridgePorts": args.bridge.ports,
+        }),
+        false,
+    ) {
+        Ok(value) => value,
+        Err(error) => json!({ "error": format!("{error:#}") }),
+    }
 }
 
 /// Checks the wait and result options of a play start before anything runs:
@@ -1632,6 +1704,17 @@ fn take_play_consoles(result: &mut Value) -> Vec<String> {
         } else {
             lines.push(label.to_string());
             lines.extend(console::play_console_lines(&entries));
+        }
+    }
+    if map
+        .get("consoleErrors")
+        .and_then(Value::as_object)
+        .is_some_and(|obj| obj.contains_key("server"))
+        && let Some(errors) = map.remove("consoleErrors")
+    {
+        let text = console::format_all_console_text(&errors);
+        if !text.is_empty() {
+            lines.push(text);
         }
     }
     lines
@@ -2512,6 +2595,9 @@ fn validate_play_args(args: &StartStopPlayArgs) -> Result<()> {
             Some(0) => bail!("Client indexes start at 1: rbx play --leave -p 1"),
             Some(_) => {}
         }
+    }
+    if args.errors && !args.stop && !args.stop_after {
+        bail!("--errors reads console errors before stopping Play; pass -x/--stop or --stop-after");
     }
     Ok(())
 }
@@ -3785,12 +3871,21 @@ fn send_virtual_input(
         if let Some(id) = expect_activated_id {
             params["expectActivatedId"] = Value::String(id.to_string());
         }
+        let batch_wait_ms: u64 = batch
+            .iter()
+            .map(|action| match action["type"].as_str() {
+                Some("wait" | "wait-for" | "drag") => action["ms"].as_u64().unwrap_or(0),
+                _ => action["holdMs"].as_u64().unwrap_or(0),
+            })
+            .sum();
+        let timeout = Duration::from_millis(batch_wait_ms.saturating_add(15_000).max(30_000));
         let result = loop {
-            let result = bridge.call_for_selector(
+            let result = bridge.call_for_selector_with_timeout(
                 "sendVirtualInput",
                 params.clone(),
                 BridgeTarget::Client,
                 player,
+                Some(timeout),
             )?;
             let Some(failure) = virtual_input_failure(&result) else {
                 break result;
@@ -3921,7 +4016,7 @@ fn split_virtual_input(actions: Vec<Value>) -> Vec<Vec<Value>> {
     let mut waited = 0;
     let mut held = HashSet::new();
     for action in actions {
-        let wait = if action["type"] == "wait" || action["type"] == "drag" {
+        let wait = if matches!(action["type"].as_str(), Some("wait" | "wait-for" | "drag")) {
             action["ms"].as_u64().unwrap_or(0)
         } else {
             action["holdMs"].as_u64().unwrap_or(0)
@@ -7974,5 +8069,50 @@ mod virtual_input_tests {
                 .unwrap()
                 .starts_with("Shop.Buy could not be brought on screen")
         );
+    }
+
+    #[test]
+    fn play_device_and_errors_options_validate_and_format() {
+        use clap::Parser;
+        let start = StartStopPlayArgs::try_parse_from([
+            "play",
+            "-s",
+            "--device",
+            "iPhone 14",
+            "--orientation",
+            "landscape",
+            "--scaling",
+            "fit",
+        ])
+        .unwrap();
+        validate_play_args(&start).unwrap();
+        let params = play_device_parameters(&start).unwrap();
+        assert_eq!(params["action"], "set");
+        assert_eq!(params["device"], "iPhone 14");
+        assert_eq!(params["orientation"], "landscape");
+        assert_eq!(params["scalingMode"], "fit");
+
+        let cleared = StartStopPlayArgs::try_parse_from(["play", "-r", "--device", "off"]).unwrap();
+        assert_eq!(play_device_parameters(&cleared).unwrap()["action"], "stop");
+
+        let stop_err = StartStopPlayArgs::try_parse_from(["play", "-x", "--errors"]).unwrap();
+        validate_play_args(&stop_err).unwrap();
+
+        let bad_err = StartStopPlayArgs::try_parse_from(["play", "-s", "--errors"]).unwrap();
+        assert!(validate_play_args(&bad_err).is_err());
+
+        let mut payload = json!({
+            "ok": true,
+            "consoleErrors": {
+                "server": { "entries": [{ "type": "error", "message": "srv fail" }] },
+                "clients": [{ "player": 1, "entries": [] }]
+            }
+        });
+        let lines = take_play_consoles(&mut payload);
+        assert_eq!(
+            lines,
+            vec!["server console:\n[error] srv fail\nclient 1 console: empty"]
+        );
+        assert!(payload.get("consoleErrors").is_none());
     }
 }

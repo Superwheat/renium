@@ -1408,8 +1408,14 @@ pub(super) struct PluginConsoleOutputArgs {
     pub(super) clear: bool,
     #[arg(help = "Read a play client console", long)]
     pub(super) client: bool,
-    #[arg(help = "Read the play server console", long, conflicts_with_all = ["client", "player"])]
+    #[arg(help = "Read the play server console", long, conflicts_with_all = ["client", "player", "all"])]
     pub(super) server: bool,
+    #[arg(
+        help = "Read the play server and every play client console in one call",
+        long,
+        conflicts_with_all = ["server", "client", "player", "follow"]
+    )]
+    pub(super) all: bool,
     #[arg(
         help = "Play client by name, index or runtimeId",
         short,
@@ -1824,7 +1830,7 @@ pub(super) struct ScriptGrepArgs {
         help = "Skip the first N matching lines, to read on after a limit",
         long,
         value_name = "N",
-        conflicts_with_all = ["count", "functions"]
+        conflicts_with_all = ["count", "functions", "body"]
     )]
     pub(super) offset: Option<usize>,
     #[arg(
@@ -1838,7 +1844,7 @@ pub(super) struct ScriptGrepArgs {
         short = 'C',
         long,
         value_name = "N",
-        conflicts_with_all = ["count", "functions"]
+        conflicts_with_all = ["count", "functions", "body"]
     )]
     pub(super) context: Option<usize>,
     #[arg(
@@ -1846,7 +1852,7 @@ pub(super) struct ScriptGrepArgs {
         short = 'B',
         long = "before-context",
         value_name = "N",
-        conflicts_with_all = ["count", "functions"]
+        conflicts_with_all = ["count", "functions", "body"]
     )]
     pub(super) before_context: Option<usize>,
     #[arg(
@@ -1854,7 +1860,7 @@ pub(super) struct ScriptGrepArgs {
         short = 'A',
         long = "after-context",
         value_name = "N",
-        conflicts_with_all = ["count", "functions"]
+        conflicts_with_all = ["count", "functions", "body"]
     )]
     pub(super) after_context: Option<usize>,
     #[arg(
@@ -1864,7 +1870,13 @@ pub(super) struct ScriptGrepArgs {
     )]
     pub(super) functions: bool,
     #[arg(
-        help = "Maximum matching lines (default 50), scripts with --count, or source lines with --fn (default 200)",
+        help = "Print each enclosing function whole without the 60-line excerpt cutoff, up to --limit lines (default 200)",
+        long = "body",
+        conflicts_with = "count"
+    )]
+    pub(super) body: bool,
+    #[arg(
+        help = "Maximum matching lines (default 50), scripts with --count, or source lines with --fn/--body (default 200)",
         short,
         long
     )]
@@ -2017,6 +2029,33 @@ pub(super) struct StartStopPlayArgs {
         conflicts_with_all = ["stop", "kill_orphans"]
     )]
     pub(super) stop_after: bool,
+    #[arg(
+        help = "Read server and client console errors before stopping Play (with -x or --stop-after)",
+        long,
+        conflicts_with_all = ["add_players", "leave", "kill_orphans"]
+    )]
+    pub(super) errors: bool,
+    #[arg(
+        help = "Set Studio device simulation before starting Play (use 'off' or 'stop' to clear)",
+        long,
+        value_name = "DEVICE",
+        conflicts_with_all = ["stop", "add_players", "leave", "kill_orphans"]
+    )]
+    pub(super) device: Option<String>,
+    #[arg(
+        help = "Orientation for --device: portrait, landscape, landscape-left, landscape-right, landscape-sensor, or sensor",
+        long,
+        requires = "device"
+    )]
+    pub(super) orientation: Option<String>,
+    #[arg(
+        help = "Scaling mode for --device: physical, actual, or fit",
+        long = "scaling",
+        alias = "scaling-mode",
+        value_name = "MODE",
+        requires = "device"
+    )]
+    pub(super) scaling_mode: Option<String>,
     #[arg(
         help = "Close Studio test server/client windows whose Edit window has exited (with --place: that place's only)",
         long,

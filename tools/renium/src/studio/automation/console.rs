@@ -24,6 +24,15 @@ pub(crate) fn get_console_output_command(args: PluginConsoleOutputArgs) -> Resul
         console_daemon_parameters(&args, args.since_seq, args.clear, args.from_oldest),
         false,
     )?;
+    if args.all {
+        compact_all_console_result(&mut result);
+        if crate::app::output::compact_text_output() {
+            let text = format_all_console_text(&result);
+            crate::app::output::write_stdout(format_args!("{text}\n"));
+            return Ok(());
+        }
+        return print_json_output(&result, false);
+    }
     if let Some(map) = result.as_object_mut() {
         map.remove("count");
     }
@@ -33,6 +42,61 @@ pub(crate) fn get_console_output_command(args: PluginConsoleOutputArgs) -> Resul
         return print_console_text(&result, args.since_seq);
     }
     print_json_output(&result, false)
+}
+
+fn compact_all_console_result(result: &mut Value) {
+    if let Some(server) = result.get_mut("server") {
+        compact_side_console(server);
+    }
+    if let Some(clients) = result.get_mut("clients").and_then(Value::as_array_mut) {
+        for client in clients {
+            compact_side_console(client);
+        }
+    }
+}
+
+fn compact_side_console(side: &mut Value) {
+    if let Some(map) = side.as_object_mut() {
+        map.remove("count");
+        map.remove("ok");
+    }
+    crate::app::output::drop_false(side, &["hasMore", "truncated"]);
+    compact_console_entries(side);
+}
+
+pub(super) fn format_all_console_text(result: &Value) -> String {
+    let mut lines = Vec::new();
+    if let Some(server) = result.get("server") {
+        append_side_console_lines(&mut lines, "server console:", server);
+    }
+    if let Some(clients) = result.get("clients").and_then(Value::as_array) {
+        for (index, client) in clients.iter().enumerate() {
+            let player = client
+                .get("player")
+                .and_then(Value::as_u64)
+                .unwrap_or((index + 1) as u64);
+            append_side_console_lines(&mut lines, &format!("client {player} console:"), client);
+        }
+    }
+    lines.join("\n")
+}
+
+fn append_side_console_lines(lines: &mut Vec<String>, label: &str, side: &Value) {
+    if let Some(error) = side.get("error").and_then(Value::as_str) {
+        lines.push(format!("{label} error: {error}"));
+        return;
+    }
+    let entries = side
+        .get("entries")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    if entries.is_empty() {
+        lines.push(format!("{label} empty"));
+    } else {
+        lines.push(label.to_string());
+        lines.extend(play_console_lines(entries));
+    }
 }
 
 /// Text mode prints one header line (`nextSeq`, which `--since-seq` continues
@@ -234,6 +298,7 @@ fn console_daemon_parameters(
         "clear": clear,
         "client": args.client,
         "server": args.server,
+        "all": args.all,
         "player": args.player,
         "grep": args.grep,
         "fixed": args.fixed,
@@ -247,12 +312,24 @@ pub(crate) fn get_console_output_result(
     args: &PluginConsoleOutputArgs,
     bridge: &BridgeServer,
 ) -> Result<Value> {
+    if args.all {
+        return get_all_console_outputs(args, bridge);
+    }
     let target = if args.server {
         BridgeTarget::Server
     } else {
         BridgeTarget::main_or_client(args.client || args.player.is_some())
     };
-    if let Some(player) = args.player.as_deref() {
+    fetch_single_console(args, bridge, target, args.player.as_deref())
+}
+
+fn fetch_single_console(
+    args: &PluginConsoleOutputArgs,
+    bridge: &BridgeServer,
+    target: BridgeTarget,
+    player: Option<&str>,
+) -> Result<Value> {
+    if let Some(player) = player {
         wait_for_player_bridge(bridge, player, args.bridge.wait_seconds)?;
     }
     // A filter reads the whole retained buffer and applies the limit to the
@@ -267,10 +344,42 @@ pub(crate) fn get_console_output_result(
             "clear": args.clear,
         }),
         target,
-        args.player.as_deref(),
+        player,
     )?;
     ensure_plugin_api_ok(&result)?;
     filtered_console_result(args, result)
+}
+
+fn get_all_console_outputs(args: &PluginConsoleOutputArgs, bridge: &BridgeServer) -> Result<Value> {
+    let server = fetch_single_console(args, bridge, BridgeTarget::Server, None)?;
+    let client_count = match crate::studio::bridge::request_edit_runtime() {
+        Some(owner) => bridge.play_runtime_count(BridgeTarget::Client, &owner),
+        None => bridge
+            .list_bridge_clients()
+            .into_iter()
+            .filter(|entry| entry.get("role").and_then(Value::as_str) == Some("play-client"))
+            .count(),
+    };
+    let mut clients = Vec::with_capacity(client_count);
+    for index in 1..=client_count {
+        let selector = index.to_string();
+        let entry = match fetch_single_console(args, bridge, BridgeTarget::Client, Some(&selector))
+        {
+            Ok(mut console) => {
+                if let Some(map) = console.as_object_mut() {
+                    map.insert("player".into(), json!(index));
+                }
+                console
+            }
+            Err(error) => json!({ "player": index, "error": format!("{error:#}") }),
+        };
+        clients.push(entry);
+    }
+    Ok(json!({
+        "ok": true,
+        "server": server,
+        "clients": clients,
+    }))
 }
 
 const CONSOLE_FILTER_SCAN_LIMIT: usize = 1000;
@@ -589,6 +698,7 @@ mod filter_tests {
             clear: false,
             client: false,
             server: false,
+            all: false,
             player: None,
             follow: false,
             grep: grep.map(str::to_string),
@@ -765,5 +875,23 @@ mod line_tests {
             ]
         );
         assert!(play_console_lines(&[]).is_empty());
+    }
+
+    #[test]
+    fn all_console_text_formats_server_and_numbered_clients() {
+        let combined = json!({
+            "ok": true,
+            "server": {
+                "entries": [{ "type": "error", "message": "server boom" }]
+            },
+            "clients": [
+                { "player": 1, "entries": [] },
+                { "player": 2, "entries": [{ "type": "error", "message": "client boom" }] }
+            ]
+        });
+        assert_eq!(
+            format_all_console_text(&combined),
+            "server console:\n[error] server boom\nclient 1 console: empty\nclient 2 console:\n[error] client boom"
+        );
     }
 }

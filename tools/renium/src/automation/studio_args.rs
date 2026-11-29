@@ -167,6 +167,7 @@ pub(super) fn console(parameters: &Value) -> Result<PluginConsoleOutputArgs> {
         clear: boolean(object, "clear")?,
         client: boolean(object, "client")?,
         server: boolean(object, "server")?,
+        all: boolean(object, "all")?,
         player: string(object, "player"),
         follow: boolean(object, "follow")?,
         grep: string(object, "grep"),
@@ -198,6 +199,10 @@ pub(super) fn play(operation: u16, parameters: &Value) -> Result<StartStopPlayAr
         console: None,
         at: None,
         stop_after: false,
+        errors: false,
+        device: None,
+        orientation: None,
+        scaling_mode: None,
         // The CLI waits for the players; the daemon only starts the session.
         no_ready: true,
         kill_orphans: false,

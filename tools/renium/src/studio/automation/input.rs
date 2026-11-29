@@ -93,6 +93,8 @@ enum InputActionKind {
     #[serde(alias = "scrollDown")]
     ScrollDown,
     Wait,
+    #[serde(alias = "waitFor")]
+    WaitFor,
     Dismiss,
     Press,
     Stick,
@@ -393,6 +395,19 @@ fn virtual_input_commands(
                 0 => commands.push(json!({ "type": "wait", "ms": 0 })),
                 ms => commands.extend(virtual_wait_actions(ms)),
             },
+            InputActionKind::WaitFor => {
+                let path = action
+                    .path
+                    .as_deref()
+                    .filter(|path| !path.is_empty())
+                    .context("wait-for action requires a GUI path")?;
+                commands.push(json!({
+                    "type": "wait-for",
+                    "path": path,
+                    "ms": action.ms.unwrap_or(5_000).min(60_000),
+                    "step": step,
+                }));
+            }
             InputActionKind::Dismiss | InputActionKind::Press => {
                 commands.push(core_gui_command(action)?);
             }
@@ -408,7 +423,7 @@ fn virtual_input_commands(
         && actions.iter().all(|action| {
             matches!(
                 action.action,
-                InputActionKind::Click | InputActionKind::Wait
+                InputActionKind::Click | InputActionKind::Wait | InputActionKind::WaitFor
             )
         });
     if !strict {
@@ -432,6 +447,7 @@ fn action_label(action: &InputAction) -> String {
         InputActionKind::KeyDown => "kd",
         InputActionKind::KeyUp => "ku",
         InputActionKind::Wait => "wait",
+        InputActionKind::WaitFor => "wait-for",
         InputActionKind::Stick => "stick",
         InputActionKind::Trigger => "trigger",
         InputActionKind::Dismiss => "dismiss",
@@ -1563,7 +1579,10 @@ pub(crate) fn input_result(parameters: &Value, bridge: &BridgeServer) -> Result<
 /// Verified GUI clicks and waits run in the client and need no Studio window.
 #[cfg(windows)]
 fn needs_window(action: &InputAction) -> bool {
-    !matches!(action.action, InputActionKind::Wait) && verified_click_command(action, 0).is_none()
+    !matches!(
+        action.action,
+        InputActionKind::Wait | InputActionKind::WaitFor
+    ) && verified_click_command(action, 0).is_none()
 }
 
 #[cfg(windows)]
@@ -1719,6 +1738,22 @@ fn os_input_result_at(
             }
             InputActionKind::Wait => {
                 thread::sleep(Duration::from_millis(action.ms.unwrap_or(0).min(10_000)));
+            }
+            InputActionKind::WaitFor => {
+                let path = action
+                    .path
+                    .as_deref()
+                    .filter(|path| !path.is_empty())
+                    .context("wait-for action requires a GUI path")?;
+                let command = json!({
+                    "type": "wait-for",
+                    "path": path,
+                    "ms": action.ms.unwrap_or(5_000).min(60_000),
+                    "step": step_offset + index + 1,
+                });
+                *sent = true;
+                send_virtual_input(bridge, player, vec![command], None)?;
+                used_virtual = true;
             }
             InputActionKind::Dismiss | InputActionKind::Press => {
                 let command = core_gui_command(action)?;

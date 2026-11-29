@@ -1015,11 +1015,12 @@ fn unavailable_root_write() -> Result<()> {
     anyhow::bail!("Native root property sync requires Windows or macOS")
 }
 
-#[cfg(any(windows, target_os = "macos", test))]
-fn smooth_grid_chunk_coords(bytes: &[u8]) -> Result<std::collections::BTreeSet<[i32; 3]>> {
-    let mut coords = std::collections::BTreeSet::new();
+pub(crate) fn smooth_grid_chunks(
+    bytes: &[u8],
+) -> Result<std::collections::BTreeMap<[i32; 3], &[u8]>> {
+    let mut chunks = std::collections::BTreeMap::new();
     if bytes.is_empty() {
-        return Ok(coords);
+        return Ok(chunks);
     }
     ensure!(
         bytes.len() >= 2 && bytes[0] == 1 && bytes[1] == 5,
@@ -1047,6 +1048,7 @@ fn smooth_grid_chunk_coords(bytes: &[u8]) -> Result<std::collections::BTreeSet<[
             coord[axis] = next as i32;
             prev[axis] = next;
         }
+        let payload_start = offset;
         let mut cell = 0usize;
         while cell < 32768 {
             ensure!(offset < bytes.len(), "Truncated Terrain SmoothGrid");
@@ -1071,16 +1073,20 @@ fn smooth_grid_chunk_coords(bytes: &[u8]) -> Result<std::collections::BTreeSet<[
             ensure!(count <= 32768 - cell, "Terrain run exceeds its chunk");
             cell += count;
         }
-        coords.insert(coord);
+        chunks.insert(coord, &bytes[payload_start..offset]);
     }
-    Ok(coords)
+    Ok(chunks)
 }
 
 #[cfg(any(windows, target_os = "macos", test))]
 fn removed_smooth_grid_chunks(before: &[u8], target: &[u8]) -> Result<Vec<[i32; 3]>> {
-    let old = smooth_grid_chunk_coords(before)?;
-    let desired = smooth_grid_chunk_coords(target)?;
-    Ok(old.difference(&desired).copied().collect())
+    let old = smooth_grid_chunks(before)?;
+    let desired = smooth_grid_chunks(target)?;
+    Ok(old
+        .keys()
+        .filter(|coord| !desired.contains_key(*coord))
+        .copied()
+        .collect())
 }
 
 #[cfg(any(windows, target_os = "macos", test))]

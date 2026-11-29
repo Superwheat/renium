@@ -697,6 +697,7 @@ fn action(name: &str) -> &'static str {
         "scroll-up" | "su" => "scroll-up",
         "scroll-down" | "sd" => "scroll-down",
         "wait" => "wait",
+        "wait-for" | "wf" => "wait-for",
         "hold" => "hold",
         "stick" => "stick",
         "trigger" => "trigger",
@@ -847,6 +848,30 @@ fn input_actions(tokens: &[String]) -> Result<Vec<Value>> {
                 entry.insert("ms".to_string(), json!(ms));
                 index += 1;
             }
+            actions.push(Value::Object(entry));
+            continue;
+        }
+        if kind == "wait-for" {
+            if point(value).is_some() {
+                bail!(
+                    "wait-for takes a GUI path such as MainMenu.PlayBtn, not coordinates '{value}'"
+                );
+            }
+            let mut entry = Map::new();
+            entry.insert("action".to_string(), json!(kind));
+            entry.insert("path".to_string(), json!(value));
+            index += 2;
+            let ms = if let Some(parsed) = tokens
+                .get(index)
+                .filter(|token| action(token).is_empty())
+                .and_then(|token| wait_milliseconds(token).ok())
+            {
+                index += 1;
+                parsed
+            } else {
+                5_000
+            };
+            entry.insert("ms".to_string(), json!(ms.min(60_000)));
             actions.push(Value::Object(entry));
             continue;
         }
@@ -1137,6 +1162,35 @@ mod input_action_tests {
         assert_eq!(actions[2], json!({ "action": "key-up", "key": "W" }));
         assert_eq!(actions[3], json!({ "action": "key-up", "key": "D" }));
         assert!(input_actions(&["hold".into(), "W".into()]).is_err());
+    }
+
+    #[test]
+    fn wait_for_parses_gui_path_and_optional_timeout() {
+        let actions = input_actions(&[
+            "wait-for".into(),
+            "MainMenu.PlayBtn".into(),
+            "click".into(),
+            "MainMenu.PlayBtn".into(),
+            "wf".into(),
+            "Shop.Grid".into(),
+            "12s".into(),
+        ])
+        .unwrap();
+        assert_eq!(actions.len(), 3);
+        assert_eq!(
+            actions[0],
+            json!({ "action": "wait-for", "path": "MainMenu.PlayBtn", "ms": 5000 })
+        );
+        assert_eq!(
+            actions[1],
+            json!({ "action": "click", "path": "MainMenu.PlayBtn" })
+        );
+        assert_eq!(
+            actions[2],
+            json!({ "action": "wait-for", "path": "Shop.Grid", "ms": 12000 })
+        );
+        assert!(input_actions(&["wait-for".into(), "100,200".into()]).is_err());
+        assert!(input_actions(&["wait-for".into()]).is_err());
     }
 
     #[test]

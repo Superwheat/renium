@@ -75,6 +75,8 @@ struct ScriptGrep {
     limit: Option<usize>,
     #[serde(default, rename = "fn")]
     functions: bool,
+    #[serde(default)]
+    body: bool,
     offset: Option<usize>,
     #[serde(default, deserialize_with = "one_or_several")]
     not: Vec<String>,
@@ -456,6 +458,7 @@ pub(crate) fn script_grep_command(
         "scope": scope,
         "limit": args.limit,
         "fn": args.functions,
+        "body": args.body,
         "offset": args.offset,
         "not": args.not,
     });
@@ -1335,15 +1338,15 @@ fn script_grep_shaped(
         let scoped = scopes.is_empty() || scopes.iter().any(|scope| in_scope(&relative, scope));
         scoped && !excluded(&relative)
     });
-    if request.functions {
+    if request.functions || request.body {
         if request.count || request.offset.is_some() {
             return Err(failure(
-                "script-grep takes fn without count and offset",
+                "script-grep takes fn/body without count and offset",
                 "script-grep",
             ));
         }
         let limit = request.limit.unwrap_or(200).clamp(1, 1000);
-        return script_grep_functions(root, files, &matches, limit, text);
+        return script_grep_functions(root, files, &matches, limit, text && !request.body);
     }
     let limit = request.limit.unwrap_or(50).clamp(1, 1000);
     if request.count {
@@ -2578,6 +2581,33 @@ end
             )
             .unwrap();
             assert_eq!(out, "src/Ctx.luau\n2- line 2\n3- line 3\n4: HIT\n5- line 5");
+        });
+    }
+
+    #[test]
+    fn a_body_grep_prints_whole_enclosing_functions_past_the_excerpt_cutoff() {
+        let mut lines = vec!["local function longHandler()".to_string()];
+        for i in 1..=70 {
+            if i == 35 {
+                lines.push("\tlocal target = computeScore()".to_string());
+            } else {
+                lines.push(format!("\tlocal x{i} = {i}"));
+            }
+        }
+        lines.push("end".to_string());
+        let script = lines.join("\n") + "\n";
+        with_scripts(&[("Long.luau", &script)], |root, source| {
+            let fn_out =
+                grep_text(root, source, json!({ "query": "computeScore", "fn": true })).unwrap();
+            assert!(!fn_out.contains("local x1 = 1"), "{fn_out}");
+            let body_out = grep_text(
+                root,
+                source,
+                json!({ "query": "computeScore", "body": true }),
+            )
+            .unwrap();
+            assert!(body_out.contains("local x1 = 1"), "{body_out}");
+            assert!(body_out.contains("local x70 = 70"), "{body_out}");
         });
     }
 }
