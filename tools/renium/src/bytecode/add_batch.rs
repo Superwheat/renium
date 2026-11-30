@@ -2003,6 +2003,89 @@ mod tests {
     }
 
     #[test]
+    fn externally_managed_game_settings_properties_are_refused_in_bs_and_batch() {
+        let root = scratch("renium-game-settings-");
+        let store = root.join("instances/Players.renium");
+        let players = SettingsBytecodeInstance {
+            settings_id: "players".into(),
+            name: "Players".into(),
+            class_name: "Players".into(),
+            parent_index: None,
+            properties: Map::from_iter([("CharacterAutoLoads".into(), json!(true))]),
+            attributes: Map::new(),
+        };
+        SettingsBytecode {
+            version: SETTINGS_BINARY_VERSION,
+            instances: vec![players],
+        }
+        .write_file(&store)
+        .unwrap();
+
+        for property in ["MaxPlayers", "PreferredPlayers", "MaxPlayersInternal"] {
+            let err = crate::bytecode::bytecode_set_property_result(
+                crate::cli::BytecodeSetPropertyArgs {
+                    slow_import: false,
+                    where_query: None,
+                    input: crate::cli::BytecodeFileArgs::settings_file(store.clone()),
+                    selector: crate::cli::BytecodeInstanceSelectorArgs::default(),
+                    property: vec![property.to_string()],
+                    value_json: None,
+                    value_str: None,
+                    value_num: Some(60.0),
+                    value_bool: None,
+                    value_null: false,
+                    scope: "auto".to_string(),
+                    override_packages: false,
+                    push: false,
+                    pretty: false,
+                },
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(
+                err.contains("managed through Roblox Game Settings")
+                    && err.contains("Creator Dashboard"),
+                "{property}: {err}"
+            );
+        }
+
+        let batch_err = format!(
+            "{:#}",
+            run(
+                &root,
+                r#"{"ops":[{"op":"set","path":"Players","props":{"MaxPlayers":60}}]}"#,
+            )
+            .unwrap_err()
+        );
+        assert!(
+            batch_err.contains("managed through Roblox Game Settings")
+                && batch_err.contains("Creator Dashboard"),
+            "{batch_err}"
+        );
+
+        let allowed =
+            crate::bytecode::bytecode_set_property_result(crate::cli::BytecodeSetPropertyArgs {
+                slow_import: false,
+                where_query: None,
+                input: crate::cli::BytecodeFileArgs::settings_file(store.clone()),
+                selector: crate::cli::BytecodeInstanceSelectorArgs::default(),
+                property: vec!["CharacterAutoLoads".to_string()],
+                value_json: None,
+                value_str: None,
+                value_num: None,
+                value_bool: Some(false),
+                value_null: false,
+                scope: "auto".to_string(),
+                override_packages: false,
+                push: false,
+                pretty: false,
+            })
+            .unwrap();
+        assert_eq!(allowed["property"], "CharacterAutoLoads");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn rename_where_replaces_part_of_every_matching_name() {
         let root = scratch("renium-rn-where-");
         run(

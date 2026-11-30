@@ -90,6 +90,12 @@ pub(crate) fn is_externally_managed_editor_property(
         .any(|candidate| property_name.eq_ignore_ascii_case(candidate))
 }
 
+pub(crate) fn externally_managed_property_error(service: &str, property: &str) -> String {
+    format!(
+        "{service}.{property} is managed through Roblox Game Settings / Creator Dashboard, not place files (.rbxl); live Roblox servers ignore the value saved in a place file. Change server capacity on the Creator Dashboard or with `rbx oc place update -q updateMask=serverSize -f serverSize=N`"
+    )
+}
+
 pub(crate) fn is_engine_managed_editor_property(
     class_name: &str,
     property_name: &str,

@@ -48,7 +48,7 @@ Pulls restore read-only `.renium` link mirrors from their saved packages (`readO
 
 `ps --verify` compares script sources and pushes nothing (`sourceVerifyErrors` lists mismatches; all scripts without paths). A push of up to 25 changed scripts reads them back on its own (`sourceVerified`, `verified: true`); `ps --verify-sources` forces that for larger pushes. Reads of `Instance.Source` are no substitute: an open ScriptDocument can differ.
 
-Player capacity (`Players.MaxPlayers`, `PreferredPlayers`) comes from Roblox Game Settings; exports and comparisons keep it.
+Place- and experience-level settings controlled by Roblox Game Settings / Creator Dashboard (such as `Players.MaxPlayers`, `PreferredPlayers`, permissions, and API access) are not applied from `.rbxl` or `.renium` files on live servers; configure them on the Creator Dashboard or via `rbx oc` (for example `rbx oc place update`). Exports and comparisons keep whatever Studio last wrote.
 
 ## File-backed undo
 

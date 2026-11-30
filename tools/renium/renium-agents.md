@@ -40,7 +40,7 @@ Single-place projects use `src`; experiences `places/<alias>/src`, and at the ex
 
 Stores are compressed (no grep): `f`/`bg`/`bb` read saved data, `q` a closed place, `l` Studio (`l` tables over 128 keys are cut). After a failure check state first.
 
-Fix and verify defects in requested work. Report `autoDesyncedPackages`. Publishing needs authorization. Do not echo raw Renium fields (such as `verified: true`, place IDs, or `persistence`) to the user; only say "synced, not saved" when `persistence` is `unsaved` (a local file the user must save). Open Cloud uploads follow `RENIUM/publishing-validation.md`.
+Fix and verify defects in requested work. Report `autoDesyncedPackages`. Publishing needs authorization. Do not echo raw Renium fields (such as `verified: true`, place IDs, or `persistence`) to the user; only say "synced, not saved" when `persistence` is `unsaved` (a local file the user must save). Place- and experience-level settings (such as server size, permissions, and API access) are controlled by Roblox Game Settings / Creator Dashboard (`rbx oc`), not by values serialized in `.rbxl` or `.renium` files. Open Cloud uploads follow `RENIUM/publishing-validation.md`.
 
 ## Tools and boundaries
 

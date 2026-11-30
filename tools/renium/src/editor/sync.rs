@@ -5475,9 +5475,8 @@ fn collect_direct_editor_property_change(
         &property,
     ) {
         bail!(
-            "{}.{} is managed through Roblox Game Settings",
-            target.service,
-            property
+            "{}",
+            crate::editor::review::externally_managed_property_error(&target.service, &property)
         )
     }
     let value: Value = serde_json::from_str(

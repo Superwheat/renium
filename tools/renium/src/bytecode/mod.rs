@@ -2426,6 +2426,21 @@ fn stored_property_form(
     value: &mut Value,
     scope: PropertyScope,
 ) -> Result<StoredPropertyForm> {
+    let instance = &document.instances[index];
+    if matches!(scope, PropertyScope::Auto | PropertyScope::Property)
+        && instance.parent_index.is_none()
+        && crate::editor::review::is_externally_managed_editor_property(
+            &instance.name,
+            &instance.class_name,
+            std::slice::from_ref(&instance.name),
+            property,
+        )
+    {
+        bail!(
+            "{}",
+            crate::editor::review::externally_managed_property_error(&instance.name, property)
+        );
+    }
     validate_auto_property_name(document, index, property, scope)?;
     let canonical_property = canonical_stored_property_name(document, index, property, scope)?;
     let logical_property = if matches!(scope, PropertyScope::Auto | PropertyScope::Property)
