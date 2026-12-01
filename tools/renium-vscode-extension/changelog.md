@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.6.9 - 2026-12-01
+
+### Fixes & Improvements
+
+- **Simplified Windows background-launch guard (fixes Defender false positive):** Renium uses a small Windows helper DLL (`renium-launch.dll`) so opening Roblox Studio or starting Play sessions does not steal keyboard and window focus while you are working in another app. Previously, that guard launched Studio suspended, injected itself via `CreateRemoteThread`, patched Studio's import tables, and intercepted child `CreateProcessW` calls — a pattern that could trigger Microsoft Defender's `Behavior:Win32/DefenseEvasion.A!ml` behavioral alert on some machines. It now launches Studio normally, uses only standard thread-scoped Win32 window hooks (`SetWindowsHookExW` + `SetWindowSubclass`) with an external watcher for multi-client Play windows, lives at a stable `renium-launch.dll` path under `%LOCALAPPDATA%\Renium\native` instead of `%TEMP%`, and embeds standard Windows `VERSIONINFO` metadata into `renium.exe` and all Windows helper DLLs.
+- **Refuse externally managed Game Settings fields in `rbx bs` and `rbx ba --batch`:** Writing properties managed on the Roblox Creator Dashboard (such as `Players.MaxPlayers` and `PreferredPlayers`) is now refused consistently across live and offline store edits, with guidance pointing to Open Cloud (`rbx oc patch-place`).
+- **Cleaner agent summaries:** Updated agent guidance so tool output reports do not echo raw internal Renium JSON fields like `verified: true` to users.
+
 ## 0.6.8 - 2026-11-29
 
 ### Improvements
