@@ -1,31 +1,39 @@
 //! Start Studio without activating its first window. Rust's stable Command API
 //! does not expose STARTUPINFO.wShowWindow (including our Rust 1.89 minimum).
+use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_ACCESS_DENIED, ERROR_DLL_INIT_FAILED, FreeLibrary, HMODULE,
+    CloseHandle, ERROR_ACCESS_DENIED, FreeLibrary, HANDLE, HMODULE, HWND, INVALID_HANDLE_VALUE,
+    WAIT_OBJECT_0,
 };
 use windows_sys::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
 };
+use windows_sys::Win32::Storage::FileSystem::SYNCHRONIZE;
+use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
+    TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
+};
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_BINARY, RegGetValueW};
 use windows_sys::Win32::System::Threading::{
-    CREATE_BREAKAWAY_FROM_JOB, CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, CREATE_SUSPENDED,
-    CREATE_UNICODE_ENVIRONMENT, CreateProcessW, DeleteProcThreadAttributeList,
-    EXTENDED_STARTUPINFO_PRESENT, InitializeProcThreadAttributeList, OpenProcess,
-    PROC_THREAD_ATTRIBUTE_PARENT_PROCESS, PROCESS_CREATE_PROCESS, PROCESS_INFORMATION,
-    ResumeThread, STARTF_USESHOWWINDOW, STARTUPINFOEXW, STARTUPINFOW, TerminateProcess,
-    UpdateProcThreadAttribute,
+    CREATE_BREAKAWAY_FROM_JOB, CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW,
+    CREATE_UNICODE_ENVIRONMENT, CreateEventW, CreateProcessW, OpenEventW, OpenProcess,
+    PROCESS_INFORMATION, STARTF_USESHOWWINDOW, STARTUPINFOW, WaitForMultipleObjects,
+    WaitForSingleObject,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GWL_STYLE, GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW,
-    GetWindowThreadProcessId, IsWindowVisible, SW_HIDE, SW_SHOWNA, SW_SHOWNOACTIVATE,
-    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOZORDER, SetWindowLongPtrW,
-    SetWindowPos, WS_MAXIMIZE,
+    GetWindowThreadProcessId, HHOOK, HOOKPROC, IsWindowVisible, SMTO_ABORTIFHUNG, SMTO_BLOCK,
+    SW_HIDE, SW_SHOWNA, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOZORDER,
+    SendMessageTimeoutW, SetWindowLongPtrW, SetWindowPos, SetWindowsHookExW, UnhookWindowsHookEx,
+    WH_CALLWNDPROC, WH_CBT, WM_NULL, WS_MAXIMIZE,
 };
 
 const UOI_NAME: u32 = 2;
@@ -201,20 +209,30 @@ pub(crate) fn spawn_detached_on_visible_desktop(
 
 const LAUNCH_BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/renium-launch.dll"));
 
-fn launch_module() -> Result<HMODULE> {
+fn launch_module_path_in(base: &Path) -> Result<PathBuf> {
     use sha2::{Digest, Sha256};
-    let directory =
-        crate::system::files::expand_short_names(std::env::temp_dir()).join("renium-native");
-    std::fs::create_dir_all(&directory)?;
-    // One immutable image per build. Configuration lives inside each selected
-    // Studio, so simultaneous places and repeated reopens can share the file.
-    let path = directory.join(format!(
-        "renium-launch-{:x}.dll",
-        Sha256::digest(LAUNCH_BYTES)
+    let digest = Sha256::digest(LAUNCH_BYTES);
+    let short_hash = u64::from_le_bytes(digest[..8].try_into().unwrap());
+    let directory = crate::system::files::expand_short_names(base.to_path_buf()).join(format!(
+        "launch-{}-{short_hash:016x}",
+        env!("CARGO_PKG_VERSION")
     ));
+    std::fs::create_dir_all(&directory)?;
+    let path = directory.join("renium-launch.dll");
     if std::fs::read(&path).ok().as_deref() != Some(LAUNCH_BYTES) {
         crate::system::files::atomic_write_file(&path, LAUNCH_BYTES)?;
     }
+    Ok(path)
+}
+
+fn launch_module_path() -> Result<PathBuf> {
+    let base = crate::app::update::user_data_dir()
+        .map(|dir| dir.join("native"))
+        .unwrap_or_else(|_| std::env::temp_dir().join("renium-native"));
+    launch_module_path_in(&base)
+}
+
+fn load_launch_module(path: &Path) -> Result<HMODULE> {
     let wide = path
         .as_os_str()
         .encode_wide()
@@ -225,6 +243,78 @@ fn launch_module() -> Result<HMODULE> {
         return Err(std::io::Error::last_os_error()).context("Could not load Studio launch guard");
     }
     Ok(module)
+}
+
+fn launch_module() -> Result<HMODULE> {
+    let path = launch_module_path()?;
+    load_launch_module(&path)
+}
+
+fn armed_event_name(pid: u32) -> Vec<u16> {
+    format!("Local\\renium-launch-armed-{pid}\0")
+        .encode_utf16()
+        .collect()
+}
+
+fn is_process_armed(pid: u32) -> bool {
+    let name = armed_event_name(pid);
+    let event = unsafe { OpenEventW(SYNCHRONIZE, 0, name.as_ptr()) };
+    if event.is_null() {
+        return false;
+    }
+    let ready = unsafe { WaitForSingleObject(event, 0) } == WAIT_OBJECT_0;
+    unsafe { CloseHandle(event) };
+    ready
+}
+
+fn find_process_window(pid: u32) -> Option<(HWND, u32)> {
+    struct Search {
+        pid: u32,
+        visible: Option<(HWND, u32)>,
+        fallback: Option<(HWND, u32)>,
+    }
+    unsafe extern "system" fn visit(
+        window: HWND,
+        parameter: windows_sys::Win32::Foundation::LPARAM,
+    ) -> windows_sys::Win32::Foundation::BOOL {
+        let search = unsafe { &mut *(parameter as *mut Search) };
+        let mut owner = 0u32;
+        let thread_id = unsafe { GetWindowThreadProcessId(window, &mut owner) };
+        if owner != search.pid || thread_id == 0 {
+            return 1;
+        }
+        if unsafe { IsWindowVisible(window) } != 0 {
+            search.visible = Some((window, thread_id));
+            return 0;
+        }
+        if search.fallback.is_none() {
+            search.fallback = Some((window, thread_id));
+        }
+        1
+    }
+    let mut search = Search {
+        pid,
+        visible: None,
+        fallback: None,
+    };
+    let default_desktop_name: Vec<u16> = "Default\0".encode_utf16().collect();
+    let desktop = unsafe {
+        OpenDesktopW(
+            default_desktop_name.as_ptr(),
+            0,
+            0,
+            DESKTOP_READOBJECTS | DESKTOP_ENUMERATE,
+        )
+    };
+    if !desktop.is_null() {
+        unsafe {
+            EnumDesktopWindows(desktop, Some(visit), &mut search as *mut Search as isize);
+            CloseDesktop(desktop);
+        }
+    } else {
+        unsafe { EnumWindows(Some(visit), &mut search as *mut Search as isize) };
+    }
+    search.visible.or(search.fallback)
 }
 
 // Quote each argument using Windows CRT rules. Keeping UTF-16 preserves paths
@@ -250,23 +340,6 @@ fn append_argument(output: &mut Vec<u16>, argument: &OsStr) -> Result<()> {
 }
 
 pub(super) fn spawn(executable: &Path, arguments: &[&OsStr]) -> Result<u32> {
-    let (pid, ()) = spawn_prepared(executable, arguments, None, |_| Ok(()))?;
-    // Only ordinary Edit launches restore the Edit window's maximized state.
-    // Test tasks restore their own instance-specific Studio layout.
-    if studio_remembers_maximized() {
-        std::thread::spawn(move || maximize_without_activation(pid));
-    }
-    Ok(pid)
-}
-
-/// Prepare an owned test process before its main thread can load a place.
-/// Failure closes that exact process through its retained kernel handle.
-pub(crate) fn spawn_prepared<T>(
-    executable: &Path,
-    arguments: &[&OsStr],
-    parent: Option<u32>,
-    prepare: impl FnOnce(u32) -> Result<T>,
-) -> Result<(u32, T)> {
     let mut command_line = Vec::new();
     append_argument(&mut command_line, executable.as_os_str())?;
     for argument in arguments {
@@ -279,86 +352,15 @@ pub(crate) fn spawn_prepared<T>(
         .encode_wide()
         .chain([0])
         .collect::<Vec<_>>();
-    // Match the child-launch guard for test tasks. Their StudioServer layout
-    // must not inherit the ordinary Edit window's maximized state.
     let mut desktop = visible_desktop_wide();
-    let mut startup: STARTUPINFOEXW = unsafe { std::mem::zeroed() };
-    startup.StartupInfo.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
-    startup.StartupInfo.dwFlags = STARTF_USESHOWWINDOW;
+    let mut startup: STARTUPINFOW = unsafe { std::mem::zeroed() };
+    startup.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
+    startup.dwFlags = STARTF_USESHOWWINDOW;
     if let Some(desktop) = desktop.as_mut() {
-        startup.StartupInfo.lpDesktop = desktop.as_mut_ptr();
+        startup.lpDesktop = desktop.as_mut_ptr();
     }
-    startup.StartupInfo.wShowWindow = if parent.is_some() {
-        SW_SHOWNOACTIVATE
-    } else {
-        SW_SHOWNA
-    } as u16;
-    // Destination tasks remain actual children of the Edit controller, so
-    // orphan detection and Stop retain ownership across daemon restarts.
-    let parent_handle = parent.map(|pid| unsafe { OpenProcess(PROCESS_CREATE_PROCESS, 0, pid) });
-    anyhow::ensure!(
-        parent_handle.is_none_or(|handle| !handle.is_null()),
-        "The root Edit process ended before server creation"
-    );
-    let _parent = crate::system::files::OnDrop::new(|| {
-        if let Some(handle) = parent_handle {
-            unsafe {
-                CloseHandle(handle);
-            }
-        }
-    });
-    let mut attribute_bytes = 0;
-    let mut attribute_storage = Vec::<usize>::new();
-    // UpdateProcThreadAttribute retains the address until CreateProcess.
-    let mut parent_value = parent_handle.unwrap_or(std::ptr::null_mut());
-    if parent.is_some() {
-        unsafe {
-            InitializeProcThreadAttributeList(std::ptr::null_mut(), 1, 0, &mut attribute_bytes);
-        }
-        attribute_storage.resize(attribute_bytes.div_ceil(std::mem::size_of::<usize>()), 0);
-        startup.lpAttributeList = attribute_storage.as_mut_ptr().cast();
-        anyhow::ensure!(
-            unsafe {
-                InitializeProcThreadAttributeList(
-                    startup.lpAttributeList,
-                    1,
-                    0,
-                    &mut attribute_bytes,
-                )
-            } != 0,
-            "Cannot initialize destination parent: {}",
-            std::io::Error::last_os_error()
-        );
-        if unsafe {
-            UpdateProcThreadAttribute(
-                startup.lpAttributeList,
-                0,
-                PROC_THREAD_ATTRIBUTE_PARENT_PROCESS as usize,
-                (&mut parent_value as *mut windows_sys::Win32::Foundation::HANDLE).cast(),
-                std::mem::size_of_val(&parent_value),
-                std::ptr::null_mut(),
-                std::ptr::null(),
-            )
-        } == 0
-        {
-            let error = std::io::Error::last_os_error();
-            unsafe {
-                DeleteProcThreadAttributeList(startup.lpAttributeList);
-            }
-            return Err(error).context("Cannot retain the root Edit process parent");
-        }
-        startup.StartupInfo.cb = std::mem::size_of::<STARTUPINFOEXW>() as u32;
-    }
-    let _attributes = crate::system::files::OnDrop::new(|| {
-        if !startup.lpAttributeList.is_null() {
-            unsafe {
-                DeleteProcThreadAttributeList(startup.lpAttributeList);
-            }
-        }
-    });
+    startup.wShowWindow = SW_SHOWNA as u16;
     let mut process: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
-    // No shell, inherited handles, console, changed environment, or focus
-    // restoration. The currently focused app keeps its activation.
     if unsafe {
         CreateProcessW(
             executable_wide.as_ptr(),
@@ -366,16 +368,10 @@ pub(crate) fn spawn_prepared<T>(
             std::ptr::null(),
             std::ptr::null(),
             0,
-            CREATE_NEW_PROCESS_GROUP
-                | CREATE_SUSPENDED
-                | if parent.is_some() {
-                    EXTENDED_STARTUPINFO_PRESENT
-                } else {
-                    0
-                },
+            CREATE_NEW_PROCESS_GROUP,
             std::ptr::null(),
             std::ptr::null(),
-            &startup.StartupInfo,
+            &startup,
             &mut process,
         )
     } == 0
@@ -388,31 +384,91 @@ pub(crate) fn spawn_prepared<T>(
             )
         });
     }
-    let prepared =
-        match protect_process(process.dwProcessId).and_then(|()| prepare(process.dwProcessId)) {
-            Ok(prepared) => prepared,
-            Err(error) => {
-                unsafe {
-                    TerminateProcess(process.hProcess, 1);
-                    CloseHandle(process.hThread);
-                    CloseHandle(process.hProcess);
-                }
-                return Err(error);
+    let pid = process.dwProcessId;
+    let main_thread_id = process.dwThreadId;
+    unsafe { CloseHandle(process.hThread) };
+    attach_new_process_guard(pid, main_thread_id, process.hProcess);
+    // Only ordinary Edit launches restore the Edit window's maximized state.
+    // Test tasks restore their own instance-specific Studio layout.
+    if studio_remembers_maximized() {
+        std::thread::spawn(move || maximize_without_activation(pid));
+    }
+    Ok(pid)
+}
+
+fn attach_new_process_guard(pid: u32, main_thread_id: u32, process_handle: HANDLE) {
+    let process_raw = process_handle as usize;
+    let (done_tx, done_rx) = std::sync::mpsc::sync_channel::<()>(1);
+    std::thread::spawn(move || {
+        let process_handle = process_raw as HANDLE;
+        let _close_process = crate::system::files::OnDrop::new(|| unsafe {
+            CloseHandle(process_handle);
+        });
+        let _ = wait_and_arm_thread(pid, main_thread_id, process_handle, Duration::from_secs(20));
+        let _ = done_tx.try_send(());
+    });
+    let _ = done_rx.recv_timeout(Duration::from_secs(4));
+}
+
+fn wait_and_arm_thread(
+    pid: u32,
+    main_thread_id: u32,
+    process_handle: HANDLE,
+    timeout: Duration,
+) -> Result<()> {
+    if is_process_armed(pid) {
+        return Ok(());
+    }
+    let event_name = armed_event_name(pid);
+    let armed_event = unsafe { CreateEventW(std::ptr::null(), 1, 0, event_name.as_ptr()) };
+    if armed_event.is_null() {
+        return Err(std::io::Error::last_os_error())
+            .context("Could not create Studio launch guard event");
+    }
+    let _close_event = crate::system::files::OnDrop::new(|| unsafe {
+        CloseHandle(armed_event);
+    });
+    let module = launch_module()?;
+    let _free_module = crate::system::files::OnDrop::new(|| unsafe {
+        FreeLibrary(module);
+    });
+    let proc_address = unsafe { GetProcAddress(module, c"ReniumBootstrapCbtHook".as_ptr().cast()) }
+        .context("Studio launch guard omitted CBT hook entry")?;
+    let hook_proc: HOOKPROC = Some(unsafe {
+        std::mem::transmute::<
+            unsafe extern "system" fn() -> isize,
+            unsafe extern "system" fn(i32, usize, isize) -> isize,
+        >(proc_address)
+    });
+
+    let handles = [armed_event, process_handle];
+    let deadline = Instant::now() + timeout;
+    let mut hook: HHOOK = std::ptr::null_mut();
+    let result = (|| -> Result<()> {
+        while Instant::now() < deadline {
+            if hook.is_null() {
+                hook = unsafe { SetWindowsHookExW(WH_CBT, hook_proc, module, main_thread_id) };
             }
-        };
-    let resumed = unsafe { ResumeThread(process.hThread) };
-    let error = std::io::Error::last_os_error();
-    unsafe {
-        if resumed == u32::MAX {
-            TerminateProcess(process.hProcess, 1);
+            let wait_ms = if hook.is_null() { 10 } else { 200 };
+            let status = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, wait_ms) };
+            if status == WAIT_OBJECT_0 || status == WAIT_OBJECT_0 + 1 {
+                return Ok(());
+            }
+            if let Some((_, window_tid)) = find_process_window(pid)
+                && window_tid != main_thread_id
+            {
+                let _ = protect_process(pid);
+                if is_process_armed(pid) {
+                    return Ok(());
+                }
+            }
         }
-        CloseHandle(process.hThread);
-        CloseHandle(process.hProcess);
+        Ok(())
+    })();
+    if !hook.is_null() {
+        unsafe { UnhookWindowsHookEx(hook) };
     }
-    if resumed == u32::MAX {
-        return Err(error).context("Could not resume Studio");
-    }
-    Ok((process.dwProcessId, prepared))
+    result
 }
 
 /// Studio saves its main window geometry the Qt way (`@ByteArray(...)` in
@@ -555,34 +611,188 @@ fn maximize_without_activation(pid: u32) {
     }
 }
 
-// Load into the exact Studio before resuming its first thread, or before
-// requesting Play in an existing Studio. Child process creation is guarded
-// inside Studio before the child's first instruction. No desktop hook, input
-// queue attachment, or foreground restoration affects another application.
+// Attach a thread-scoped window guard to an existing Studio UI thread using
+// standard Win32 message hooks (no remote memory allocation or remote threads).
 pub(crate) fn protect_process(pid: u32) -> Result<()> {
+    if is_process_armed(pid) {
+        return Ok(());
+    }
+    let Some((window, thread_id)) = find_process_window(pid) else {
+        return Ok(());
+    };
     let module = launch_module()?;
-    let result = (|| -> Result<()> {
-        let protect = unsafe { GetProcAddress(module, c"ReniumProtectLaunch".as_ptr().cast()) }
-            .context("Studio launch guard omitted process protection")?;
-        let protect: unsafe extern "C" fn(u32) -> u32 = unsafe { std::mem::transmute(protect) };
-        let mut error = 0;
-        for attempt in 0..5 {
-            if attempt > 0 {
-                std::thread::sleep(std::time::Duration::from_millis(200));
+    let _free_module = crate::system::files::OnDrop::new(|| unsafe {
+        FreeLibrary(module);
+    });
+    let proc_address =
+        unsafe { GetProcAddress(module, c"ReniumBootstrapCallWndProc".as_ptr().cast()) }
+            .context("Studio launch guard omitted CallWndProc hook entry")?;
+    let hook_proc: HOOKPROC = Some(unsafe {
+        std::mem::transmute::<
+            unsafe extern "system" fn() -> isize,
+            unsafe extern "system" fn(i32, usize, isize) -> isize,
+        >(proc_address)
+    });
+    let hook = unsafe { SetWindowsHookExW(WH_CALLWNDPROC, hook_proc, module, thread_id) };
+    if hook.is_null() {
+        return Err(std::io::Error::last_os_error())
+            .context("Could not attach Studio window guard");
+    }
+    let _unhook = crate::system::files::OnDrop::new(|| unsafe {
+        UnhookWindowsHookEx(hook);
+    });
+    let mut ignored = 0usize;
+    unsafe {
+        SendMessageTimeoutW(
+            window,
+            WM_NULL,
+            0,
+            0,
+            SMTO_ABORTIFHUNG | SMTO_BLOCK,
+            2000,
+            &mut ignored,
+        );
+    }
+    Ok(())
+}
+
+/// Watches for newly spawned child `RobloxStudioBeta.exe` processes under an
+/// Edit Studio (for multi-client `rbx play -n N`) and attaches the thread-scoped
+/// `WH_CBT` launch guard from outside Studio without hooking `CreateProcessW`.
+pub(crate) struct ChildLaunchGuard {
+    stop: Option<mpsc::Sender<()>>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for ChildLaunchGuard {
+    fn drop(&mut self) {
+        self.stop.take();
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+pub(crate) fn watch_and_protect_children(
+    parent_pid: u32,
+    baseline: HashSet<u32>,
+) -> ChildLaunchGuard {
+    let (stop_tx, stop_rx) = mpsc::channel::<()>();
+    let worker = std::thread::spawn(move || {
+        let mut seen = baseline;
+        seen.insert(parent_pid);
+        let mut tracked_parents = HashSet::from([parent_pid]);
+        loop {
+            let entries = snapshot_process_entries();
+            for pid in new_child_studio_pids(&entries, &mut tracked_parents, &mut seen) {
+                if let Some(thread_id) = first_thread_of(pid) {
+                    let handle = unsafe { OpenProcess(SYNCHRONIZE, 0, pid) };
+                    if !handle.is_null() {
+                        let handle_raw = handle as usize;
+                        std::thread::spawn(move || {
+                            let handle = handle_raw as HANDLE;
+                            let _close = crate::system::files::OnDrop::new(|| unsafe {
+                                CloseHandle(handle);
+                            });
+                            let _ = wait_and_arm_thread(
+                                pid,
+                                thread_id,
+                                handle,
+                                Duration::from_secs(20),
+                            );
+                        });
+                    }
+                } else {
+                    let _ = protect_process(pid);
+                }
             }
-            error = unsafe { protect(pid) };
-            if error != ERROR_DLL_INIT_FAILED {
+            match stop_rx.recv_timeout(Duration::from_millis(15)) {
+                Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+            }
+        }
+    });
+    ChildLaunchGuard {
+        stop: Some(stop_tx),
+        worker: Some(worker),
+    }
+}
+
+fn snapshot_process_entries() -> Vec<(u32, u32, String)> {
+    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if snapshot == INVALID_HANDLE_VALUE || snapshot.is_null() {
+        return Vec::new();
+    }
+    let _close = crate::system::files::OnDrop::new(|| unsafe {
+        CloseHandle(snapshot);
+    });
+    let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
+    entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+    let mut out = Vec::new();
+    if unsafe { Process32FirstW(snapshot, &mut entry) } != 0 {
+        loop {
+            let len = entry
+                .szExeFile
+                .iter()
+                .position(|&unit| unit == 0)
+                .unwrap_or(entry.szExeFile.len());
+            let name = String::from_utf16_lossy(&entry.szExeFile[..len]);
+            out.push((entry.th32ProcessID, entry.th32ParentProcessID, name));
+            if unsafe { Process32NextW(snapshot, &mut entry) } == 0 {
                 break;
             }
         }
-        if error != 0 {
-            return Err(std::io::Error::from_raw_os_error(error as i32))
-                .context("Could not protect Studio activation");
+    }
+    out
+}
+
+fn new_child_studio_pids(
+    entries: &[(u32, u32, String)],
+    tracked_parents: &mut HashSet<u32>,
+    seen: &mut HashSet<u32>,
+) -> Vec<u32> {
+    let mut discovered = Vec::new();
+    loop {
+        let mut added = false;
+        for (pid, parent_pid, name) in entries {
+            if !tracked_parents.contains(parent_pid) || seen.contains(pid) {
+                continue;
+            }
+            if name.eq_ignore_ascii_case("RobloxStudioBeta.exe") {
+                seen.insert(*pid);
+                tracked_parents.insert(*pid);
+                discovered.push(*pid);
+                added = true;
+            }
         }
-        Ok(())
-    })();
-    unsafe { FreeLibrary(module) };
-    result
+        if !added {
+            break;
+        }
+    }
+    discovered
+}
+
+fn first_thread_of(pid: u32) -> Option<u32> {
+    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
+    if snapshot == INVALID_HANDLE_VALUE || snapshot.is_null() {
+        return None;
+    }
+    let _close = crate::system::files::OnDrop::new(|| unsafe {
+        CloseHandle(snapshot);
+    });
+    let mut entry: THREADENTRY32 = unsafe { std::mem::zeroed() };
+    entry.dwSize = std::mem::size_of::<THREADENTRY32>() as u32;
+    if unsafe { Thread32First(snapshot, &mut entry) } != 0 {
+        loop {
+            if entry.th32OwnerProcessID == pid {
+                return Some(entry.th32ThreadID);
+            }
+            if unsafe { Thread32Next(snapshot, &mut entry) } == 0 {
+                break;
+            }
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -625,5 +835,94 @@ mod tests {
             .collect();
         assert_eq!(entries, vec!["ALPHA=1", "Path=C:\\Windows"]);
         assert!(block.ends_with(&[0, 0]));
+    }
+
+    #[test]
+    fn launch_guard_policy_binary_passes() {
+        use std::os::windows::process::CommandExt;
+        let test_exe = Path::new(env!("OUT_DIR")).join("renium-launch-policy-test.exe");
+        let output = std::process::Command::new(&test_exe)
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .expect("run renium-launch-policy-test.exe");
+        assert!(
+            output.status.success(),
+            "renium-launch-policy-test.exe failed with {:?}\nstdout: {}\nstderr: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    fn launch_guard_dll_uses_stable_filename_and_has_no_remote_injection_imports() {
+        let scratch = std::env::temp_dir().join(format!(
+            "renium-launch-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _cleanup = crate::system::files::OnDrop::new(|| {
+            let _ = std::fs::remove_dir_all(&scratch);
+        });
+        let path = launch_module_path_in(&scratch).expect("extract launch guard DLL");
+        assert_eq!(
+            path.file_name().and_then(OsStr::to_str),
+            Some("renium-launch.dll")
+        );
+        for forbidden in [
+            b"CreateRemoteThread".as_slice(),
+            b"VirtualAllocEx",
+            b"WriteProcessMemory",
+            b"CreateToolhelp32Snapshot",
+            b"OpenProcess",
+            b"CreateProcessW",
+            b"ResumeThread",
+        ] {
+            assert!(
+                !LAUNCH_BYTES
+                    .windows(forbidden.len())
+                    .any(|window| window == forbidden),
+                "renium-launch.dll unexpectedly references {}",
+                String::from_utf8_lossy(forbidden)
+            );
+        }
+        let module = load_launch_module(&path).expect("load launch guard DLL");
+        let _free = crate::system::files::OnDrop::new(|| unsafe {
+            FreeLibrary(module);
+        });
+        for symbol in [
+            c"ReniumBootstrapCbtHook",
+            c"ReniumBootstrapCallWndProc",
+            c"ReniumLaunchHook",
+            c"ReniumConfigureLaunch",
+        ] {
+            let address = unsafe { GetProcAddress(module, symbol.as_ptr().cast()) };
+            assert!(
+                address.is_some(),
+                "renium-launch.dll missing export {:?}",
+                symbol
+            );
+        }
+    }
+
+    #[test]
+    fn child_studio_watcher_finds_only_new_studio_descendants() {
+        let entries = vec![
+            (100, 1, "RobloxStudioBeta.exe".to_string()),
+            (101, 100, "RobloxStudioBeta.exe".to_string()),
+            (102, 100, "RobloxStudioBeta.exe".to_string()),
+            (103, 102, "RobloxStudioBeta.exe".to_string()),
+            (104, 100, "cmd.exe".to_string()),
+            (200, 1, "RobloxStudioBeta.exe".to_string()),
+            (201, 200, "RobloxStudioBeta.exe".to_string()),
+        ];
+        let mut parents = HashSet::from([100]);
+        let mut seen = HashSet::from([100, 101]);
+        let found = new_child_studio_pids(&entries, &mut parents, &mut seen);
+        assert_eq!(found, vec![102, 103]);
+        assert!(new_child_studio_pids(&entries, &mut parents, &mut seen).is_empty());
     }
 }

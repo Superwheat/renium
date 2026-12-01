@@ -23,10 +23,86 @@ fn run(command: &mut Command, label: &str) {
     assert!(status.success(), "{label} failed");
 }
 
+fn compile_windows_version_resource(
+    out_dir: &Path,
+    stem: &str,
+    description: &str,
+    original_filename: &str,
+    is_dll: bool,
+) -> Option<PathBuf> {
+    let target = env::var("TARGET").ok()?;
+    let rc = cc::windows_registry::find_tool(&target, "rc.exe")?;
+    let version = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.0.0".to_string());
+    let mut parts = version
+        .split(['.', '-', '+'])
+        .filter_map(|part| part.parse::<u16>().ok());
+    let major = parts.next().unwrap_or(0);
+    let minor = parts.next().unwrap_or(0);
+    let patch = parts.next().unwrap_or(0);
+    let file_type = if is_dll { "0x00000002L" } else { "0x00000001L" };
+    let rc_path = out_dir.join(format!("{stem}.rc"));
+    let res_path = out_dir.join(format!("{stem}.res"));
+    let rc_content = format!(
+        "1 VERSIONINFO\r\n\
+         FILEVERSION {major},{minor},{patch},0\r\n\
+         PRODUCTVERSION {major},{minor},{patch},0\r\n\
+         FILEFLAGSMASK 0x3fL\r\n\
+         FILEFLAGS 0x0L\r\n\
+         FILEOS 0x00040004L\r\n\
+         FILETYPE {file_type}\r\n\
+         FILESUBTYPE 0x0L\r\n\
+         BEGIN\r\n\
+           BLOCK \"StringFileInfo\"\r\n\
+           BEGIN\r\n\
+             BLOCK \"040904B0\"\r\n\
+             BEGIN\r\n\
+               VALUE \"CompanyName\", \"Renium\\0\"\r\n\
+               VALUE \"FileDescription\", \"{description}\\0\"\r\n\
+               VALUE \"FileVersion\", \"{version}\\0\"\r\n\
+               VALUE \"InternalName\", \"{stem}\\0\"\r\n\
+               VALUE \"OriginalFilename\", \"{original_filename}\\0\"\r\n\
+               VALUE \"ProductName\", \"Renium\\0\"\r\n\
+               VALUE \"ProductVersion\", \"{version}\\0\"\r\n\
+             END\r\n\
+           END\r\n\
+           BLOCK \"VarFileInfo\"\r\n\
+           BEGIN\r\n\
+             VALUE \"Translation\", 0x0409, 1200\r\n\
+           END\r\n\
+         END\r\n"
+    );
+    if std::fs::read_to_string(&rc_path).ok().as_deref() != Some(rc_content.as_str()) {
+        std::fs::write(&rc_path, rc_content).expect("write version resource script");
+    }
+    let mut command = rc.to_command();
+    command.arg("/nologo");
+    command.arg("/fo");
+    command.arg(&res_path);
+    command.arg(&rc_path);
+    run(&mut command, &format!("Windows version resource ({stem})"));
+    Some(res_path)
+}
+
 fn build_windows(out_dir: &Path) {
     println!("cargo:rustc-link-arg=/STACK:4194304");
+    if let Some(res) = compile_windows_version_resource(
+        out_dir,
+        "renium",
+        "Renium CLI for Roblox Studio",
+        "renium.exe",
+        false,
+    ) {
+        println!("cargo:rustc-link-arg-bin=renium={}", res.display());
+    }
     let source = PathBuf::from("native").join("renium_studio_helper.cpp");
     let output = out_dir.join("renium-studio-helper.dll");
+    let helper_res = compile_windows_version_resource(
+        out_dir,
+        "renium-studio-helper",
+        "Renium Studio Native Helper",
+        "renium-studio-helper.dll",
+        true,
+    );
     let mut build = cc::Build::new();
     build.cpp(true).static_crt(true);
     let compiler = build.get_compiler();
@@ -45,12 +121,22 @@ fn build_windows(out_dir: &Path) {
     command.arg(format!("/Fo{}\\", out_dir.display()));
     command.arg(format!("/Fe{}", output.display()));
     command.args(["/link", "/INCREMENTAL:NO", "/Brepro", "user32.lib"]);
+    if let Some(res) = &helper_res {
+        command.arg(res);
+    }
     command.arg(format!(
         "/IMPLIB:{}",
         out_dir.join("renium-studio-helper.lib").display()
     ));
     run(&mut command, "Windows Studio helper build");
     let launch_source = PathBuf::from("native").join("renium_launch_windows.cpp");
+    let launch_res = compile_windows_version_resource(
+        out_dir,
+        "renium-launch",
+        "Renium Studio Window Focus Guard",
+        "renium-launch.dll",
+        true,
+    );
     let mut launch_command = compiler.to_command();
     launch_command.args([
         "/nologo",
@@ -74,8 +160,10 @@ fn build_windows(out_dir: &Path) {
         "/Brepro",
         "user32.lib",
         "comctl32.lib",
-        "shell32.lib",
     ]);
+    if let Some(res) = &launch_res {
+        launch_command.arg(res);
+    }
     launch_command.arg(format!(
         "/IMPLIB:{}",
         out_dir.join("renium-launch.lib").display()
@@ -83,6 +171,13 @@ fn build_windows(out_dir: &Path) {
     run(&mut launch_command, "Windows background launch guard build");
     let audio_source = PathBuf::from("native/renium_audio_windows.cpp");
     let audio_test = PathBuf::from("native/tests/audio_windows.cpp");
+    let audio_res = compile_windows_version_resource(
+        out_dir,
+        "renium-audio",
+        "Renium Studio Audio Helper",
+        "renium-audio.dll",
+        true,
+    );
     for (source, name, library) in [
         (&audio_source, "renium-audio.dll", true),
         (&audio_test, "renium-audio-test.exe", false),
@@ -103,12 +198,22 @@ fn build_windows(out_dir: &Path) {
             "ole32.lib",
             "uuid.lib",
         ]);
+        if library && let Some(res) = &audio_res {
+            command.arg(res);
+        }
         run(&mut command, "Windows process audio build");
         println!("cargo:rerun-if-changed={}", source.display());
     }
     println!("cargo:rerun-if-changed=native/renium_audio_policy.h");
     let fps_source = PathBuf::from("native/renium_fps_windows.cpp");
     let fps_test = PathBuf::from("native/tests/fps_windows.cpp");
+    let fps_res = compile_windows_version_resource(
+        out_dir,
+        "renium-fps",
+        "Renium Studio FPS Helper",
+        "renium-fps.dll",
+        true,
+    );
     for (source, name, library) in [
         (&fps_source, "renium-fps.dll", true),
         (&fps_test, "renium-fps-test.exe", false),
@@ -122,6 +227,9 @@ fn build_windows(out_dir: &Path) {
         command.arg(format!("/Fo{}\\", out_dir.display()));
         command.arg(format!("/Fe{}", out_dir.join(name).display()));
         command.args(["/link", "/INCREMENTAL:NO", "/Brepro", "user32.lib"]);
+        if library && let Some(res) = &fps_res {
+            command.arg(res);
+        }
         run(&mut command, "Windows Studio FPS helper build");
         println!("cargo:rerun-if-changed={}", source.display());
     }
@@ -233,7 +341,6 @@ fn build_windows(out_dir: &Path) {
     println!("cargo:rerun-if-changed=native/renium_continuation_windows.h");
     println!("cargo:rerun-if-changed=native/tests/continuation_windows.h");
     println!("cargo:rerun-if-changed={}", launch_source.display());
-    println!("cargo:rerun-if-changed=native/renium_launch_windows_process.h");
     println!("cargo:rerun-if-changed={}", source.display());
     println!("cargo:rerun-if-changed=native/renium_studio_reader.h");
     println!("cargo:rerun-if-changed=native/renium_studio_observation.h");

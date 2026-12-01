@@ -3542,6 +3542,16 @@ fn launch_play_session(
     wait: PollWait<'_>,
 ) -> Result<LaunchOutcome> {
     let mut watch = LaunchWatch::new(bridge, launch);
+    #[cfg(windows)]
+    let _child_guard = matches!(plan, PlayLaunchPlan::Multi(_))
+        .then_some(watch.edit_pid)
+        .flatten()
+        .map(|edit_pid| {
+            crate::project::workflows::windows_launch::watch_and_protect_children(
+                edit_pid,
+                watch.baseline.clone(),
+            )
+        });
     let start_result = bridge.call_for_runtime_with_timeout(
         "startStopPlay",
         plan.request(&launch.nonce),
