@@ -1,0 +1,71 @@
+{
+  "payload": {
+    "schemaVersion": 1,
+    "generatedAtUnix": 1796210214,
+    "patches": {
+      "0.748.0.7481526": {
+        "studioVersion": "0.748.0.7481526",
+        "patchRevision": 1,
+        "releaseTag": "studio-patches/0.748.0.7481526/r1",
+        "publishedAt": "2026-12-01",
+        "notes": "DataModel task submitter (+0x20/+0x28/+0x30) and native helpers for Roblox Studio 0.748.0.7481526.",
+        "windowsX64": {
+          "imageSha256": null,
+          "locators": {
+            "submitTaskRva": "0x28b1280",
+            "submitTaskAnchors": [
+              "[DFLog::RealtimeMedia] Failed to submit {} task",
+              "[FLog::AdService] AdService::onServiceProvider - failed to submit gameSettingsChanged task, DataModel is shutting down"
+            ],
+            "submitTaskSignature": "48 89 5C 24 ?? 48 89 74 24 ?? 57 48 83 EC ?? 41 8B F8 48 8B F2 48 8B D9 0F 57 C0 F3 0F 7F 44 24 ?? 4C 8B 49 ?? 4D 85 C9",
+            "serializerSignature": null
+          },
+          "helpers": {
+            "studioHelper": null,
+            "audio": null,
+            "fps": null,
+            "launch": null
+          }
+        }
+      },
+      "0.749.0.7491426": {
+        "studioVersion": "0.749.0.7491426",
+        "patchRevision": 1,
+        "releaseTag": "studio-patches/0.749.0.7491426/r1",
+        "publishedAt": "2026-12-02",
+        "notes": "Structural DataModel task submitter (+0x30/+0x38/+0x40) and pure-hook launch guard for Roblox Studio 0.749.0.7491426.",
+        "windowsX64": {
+          "imageSha256": null,
+          "locators": {
+            "submitTaskRva": "0x29b77f0",
+            "submitTaskAnchors": [
+              "[DFLog::RealtimeMedia] Failed to submit {} task",
+              "[FLog::AdService] AdService::onServiceProvider - failed to submit gameSettingsChanged task, DataModel is shutting down"
+            ],
+            "submitTaskSignature": "48 89 5C 24 ?? 48 89 74 24 ?? 57 48 83 EC ?? 41 8B F8 48 8B F2 48 8B D9 0F 57 C0 F3 0F 7F 44 24 ?? 4C 8B 49 ?? 4D 85 C9",
+            "serializerSignature": null
+          },
+          "helpers": {
+            "studioHelper": {
+              "url": "https://raw.githubusercontent.com/Superwheat/renium/studio-patches/tools/renium/studio-patches/bin/0.749.0.7491426/r1/renium-studio-helper.dll",
+              "sha256": "97161f2bd5e109dad61caf81dee03808ea2419e9375eae1bd0aa02e21aad0db5"
+            },
+            "audio": {
+              "url": "https://raw.githubusercontent.com/Superwheat/renium/studio-patches/tools/renium/studio-patches/bin/0.749.0.7491426/r1/renium-audio.dll",
+              "sha256": "5726716a302d6dc813fe0f65f64c132998bbaa21979c88db64b7f4cf553dc1ab"
+            },
+            "fps": {
+              "url": "https://raw.githubusercontent.com/Superwheat/renium/studio-patches/tools/renium/studio-patches/bin/0.749.0.7491426/r1/renium-fps.dll",
+              "sha256": "3561ed9b9bde9536456004a0101384c5a68bea7ef181391dcf32badc874d0c7b"
+            },
+            "launch": {
+              "url": "https://raw.githubusercontent.com/Superwheat/renium/studio-patches/tools/renium/studio-patches/bin/0.749.0.7491426/r1/renium-launch.dll",
+              "sha256": "b3f3dad2fb7e563495171b194f948a351915b27a92b1ff8754c63b8dedf1372e"
+            }
+          }
+        }
+      }
+    }
+  },
+  "signature": "oQI84Jci9Cv7oJxbHL714vKLR/RP5cODfWb8tOEa1/NKU3+2c6aLdyS/+7yYpCc+gyQOYMMR4BeExwhSP1fuAg=="
+}
