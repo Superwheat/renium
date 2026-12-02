@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.6.12 - 2026-12-02
+
+### Improvements
+
+- **Studio-native `rbx publish --as`:** `rbx publish --as <PLACE_ID>` now defaults to Roblox Studio's native `StudioPublishService:PublishAs` API (with `allowOpeningNewPlace = false`), preserving `UnionOperation`, `SurfaceAppearance`, `EditableImage`, `EditableMesh`, and `BaseWrap` instances and automatically granting cross-experience asset permissions without an Open Cloud API key. Pass `--open-cloud` (`rbx publish --as <PLACE_ID> --open-cloud`) to opt into the Open Cloud snapshot + upload fallback.
+
+### Bug fixes
+
+- **Windows background launch guard allows user activation:** Fixed the pure-hook Windows Studio launch guard so Studio stays strictly in the background during startup, dialogs, and Play launches, while Alt-Tab, taskbar clicks, taskbar thumbnail clicks, tray clicks, Win+Number, minimized restores, and direct window clicks bring Studio to the front immediately (including Windows 11 `XamlExplorerHostIslandWindow_WASDK`).
+- **Studio native patch helper safety:** Resolved helper DLL export RVAs directly from the loaded helper DLL bytes (`LoadedHelper::export`) so patched helpers can never jump to mismatched offsets, and skipped stale cached `studio-patches` helper DLLs when the running `renium` binary is newer than the patch.
+
 ## 0.6.11 - 2026-12-02
 
 ### Improvements
