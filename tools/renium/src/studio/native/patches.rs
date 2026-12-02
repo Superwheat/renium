@@ -26,7 +26,7 @@ use crate::app::update::{user_data_dir, verify_signed_bytes};
 use crate::cli::{NativePatchArgs, NativePatchCommand};
 use crate::system::files::atomic_write_file;
 
-pub(crate) const DEFAULT_STUDIO_PATCH_MANIFEST: &str = "https://github.com/Superwheat/renium/releases/download/studio-patches-index/studio-patches-manifest.json";
+pub(crate) const DEFAULT_STUDIO_PATCH_MANIFEST: &str = "https://raw.githubusercontent.com/Superwheat/renium/studio-patches/tools/renium/studio-patches/manifest.json";
 
 #[cfg(windows)]
 const AUTO_FETCH_COOLDOWN: Duration = Duration::from_secs(600);

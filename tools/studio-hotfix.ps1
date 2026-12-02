@@ -381,18 +381,12 @@ switch ($Action) {
             $commitMsg | & git -C $targetRoot commit -F -
             if ($LASTEXITCODE -ne 0) { throw 'git commit failed' }
         }
-        $tag = if ($rev -eq 1) { "studio-patch-$StudioVersion" } else { "studio-patch-$StudioVersion-r$rev" }
-        $tagMsg = "Studio patch $StudioVersion (rev $rev)`n`n$Summary`n"
-        $tagMsg | & git -C $targetRoot tag -s $tag -F -
-        if ($LASTEXITCODE -ne 0) { throw "git tag -s $tag failed" }
-        Invoke-Git $targetRoot @('-c', 'gpg.ssh.allowedSignersFile=.github/allowed_signers', 'verify-tag', $tag)
-        Write-Host "Created signed Studio patch tag $tag (no Renium version bump)."
+        Write-Host "Committed Studio patch $StudioVersion (rev $rev) on branch $PatchBranch (no Renium version bump, no GitHub Release)."
         if ($Push) {
             Invoke-Git $targetRoot @('push', 'origin', "HEAD:refs/heads/$PatchBranch")
-            Invoke-Git $targetRoot @('push', 'origin', $tag)
-            Write-Host "Pushed origin/$PatchBranch and $tag (triggers Studio native patch release workflow only; main untouched)."
+            Write-Host "Pushed origin/$PatchBranch (auto-builds signed helper DLLs + manifest.json directly on branch $PatchBranch)."
         } else {
-            Write-Host "Push when ready: git -C `"$targetRoot`" push origin HEAD:refs/heads/$PatchBranch; git -C `"$targetRoot`" push origin $tag"
+            Write-Host "Push when ready: git -C `"$targetRoot`" push origin HEAD:refs/heads/$PatchBranch"
         }
     }
 

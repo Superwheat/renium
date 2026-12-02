@@ -1,17 +1,19 @@
-name: Studio native patch release
+name: Studio native patch publish
 
 on:
   push:
-    tags:
-      - "studio-patch-*"
+    branches:
+      - studio-patches
+    paths:
+      - "tools/renium/studio-patches/*.json"
+      - "!tools/renium/studio-patches/manifest.json"
+      - "tools/renium/native/**"
+      - "tools/generate-studio-patches-manifest.mjs"
+      - ".github/workflows/studio-patch.yml"
   workflow_dispatch:
     inputs:
       studio_version:
-        description: "Roblox Studio FileVersion to publish a patch for (e.g. 0.749.0.7491426)"
-        required: true
-        type: string
-      release_tag:
-        description: "Tag label for this Studio patch (defaults to studio-patch-<studio_version>)"
+        description: "Roblox Studio FileVersion to compile helpers for (blank = auto-detect latest spec)"
         required: false
         type: string
 
@@ -24,20 +26,20 @@ concurrency:
 
 jobs:
   build-and-publish-patch:
-    name: Build, verify, and publish Studio patch
+    name: Build, sign, and publish Studio patch on studio-patches branch
     runs-on: ["self-hosted", "Windows", "X64"]
     timeout-minutes: 15
     defaults:
       run:
         shell: pwsh
     env:
-      GH_TOKEN: ${{ github.token }}
-      GH_REPO: ${{ github.repository }}
       RENIUM_UPDATE_PRIVATE_KEY: ${{ secrets.RENIUM_UPDATE_PRIVATE_KEY }}
       RENIUM_UPDATE_PUBLIC_KEY: ${{ vars.RENIUM_UPDATE_PUBLIC_KEY }}
     steps:
       - uses: actions/checkout@v6
         with:
+          ref: studio-patches
+          fetch-depth: 2
           clean: false
 
       - uses: actions/setup-node@v4
@@ -47,29 +49,41 @@ jobs:
       - id: meta
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
-          if ("${{ github.event_name }}" -eq "push") {
-            git config gpg.ssh.allowedSignersFile .github/allowed_signers
-            git verify-tag "${{ github.ref_name }}"
-            $tag = "${{ github.ref_name }}"
-            if ($tag -notmatch '^studio-patch-(?<ver>[0-9]+(\.[0-9]+){1,3})(-r[0-9]+)?$') {
-              throw "Tag $tag must match studio-patch-<studio-version>[-rN]"
+          $versions = [System.Collections.Generic.List[string]]::new()
+          $explicit = "${{ inputs.studio_version }}".Trim()
+          if ($explicit) {
+            if ($explicit -notmatch '^[0-9]+(\.[0-9]+){1,3}$') {
+              throw "Invalid studio_version: $explicit"
             }
-            $studioVersion = $matches['ver']
+            $versions.Add($explicit)
           } else {
-            $studioVersion = "${{ inputs.studio_version }}".Trim()
-            if ($studioVersion -notmatch '^[0-9]+(\.[0-9]+){1,3}$') {
-              throw "Invalid studio_version: $studioVersion"
+            $changed = @()
+            try {
+              $changed = @(git diff --name-only HEAD~1 HEAD -- tools/renium/studio-patches | Where-Object {
+                $_ -match '^tools/renium/studio-patches/[0-9]+(\.[0-9]+){1,3}\.json$'
+              })
+            } catch {}
+            foreach ($file in $changed) {
+              if (Test-Path -LiteralPath $file -PathType Leaf) {
+                $versions.Add([IO.Path]::GetFileNameWithoutExtension($file))
+              }
             }
-            $tag = if ("${{ inputs.release_tag }}".Trim()) { "${{ inputs.release_tag }}".Trim() } else { "studio-patch-$studioVersion" }
+            if ($versions.Count -eq 0) {
+              $specs = Get-ChildItem -LiteralPath tools/renium/studio-patches -Filter '*.json' |
+                Where-Object { $_.Name -ne 'manifest.json' } |
+                Sort-Object Name
+              if ($specs.Count -eq 0) { throw "No Studio patch specs found under tools/renium/studio-patches" }
+              $versions.Add([IO.Path]::GetFileNameWithoutExtension($specs[-1].Name))
+            }
           }
-          $spec = "tools/renium/studio-patches/$studioVersion.json"
-          if (-not (Test-Path -LiteralPath $spec -PathType Leaf)) {
-            throw "Missing Studio patch spec: $spec"
+          foreach ($v in $versions) {
+            $spec = "tools/renium/studio-patches/$v.json"
+            if (-not (Test-Path -LiteralPath $spec -PathType Leaf)) {
+              throw "Missing Studio patch spec: $spec"
+            }
           }
-          "tag=$tag" >> $env:GITHUB_OUTPUT
-          "studio_version=$studioVersion" >> $env:GITHUB_OUTPUT
-          "spec=$spec" >> $env:GITHUB_OUTPUT
-          "Publishing Studio patch tag=$tag studioVersion=$studioVersion"
+          "studio_versions=$($versions -join ',')" >> $env:GITHUB_OUTPUT
+          "Publishing Studio patch(es) to branch studio-patches: $($versions -join ', ')"
 
       - name: Compile Windows native helper DLLs only (no CLI/VSIX rebuild)
         run: |
@@ -82,17 +96,17 @@ jobs:
           foreach ($line in $lines) {
             if ($line -match '^([^=]+)=(.*)$') { Set-Item -Path "env:$($matches[1])" -Value $matches[2] }
           }
-          $outDir = Join-Path $env:RUNNER_TEMP "studio-patch-helpers"
-          Remove-Item -LiteralPath $outDir -Recurse -Force -ErrorAction Ignore
-          New-Item -ItemType Directory -Path $outDir | Out-Null
-          $studioVer = "${{ steps.meta.outputs.studio_version }}"
-          $vParts = $studioVer.Split('.')
-          $verTuple = "$($vParts[0]),$($vParts[1]),0,0"
 
-          function Build-Helper([string]$Src, [string]$DllName, [string]$Desc, [string[]]$Flags, [string[]]$Libs) {
+          $scratchObj = Join-Path $env:RUNNER_TEMP "studio-patch-obj"
+          Remove-Item -LiteralPath $scratchObj -Recurse -Force -ErrorAction Ignore
+          New-Item -ItemType Directory -Path $scratchObj | Out-Null
+
+          function Build-Helper([string]$Src, [string]$OutDir, [string]$StudioVer, [string]$DllName, [string]$Desc, [string[]]$Flags, [string[]]$Libs) {
+            $vParts = $StudioVer.Split('.')
+            $verTuple = "$($vParts[0]),$($vParts[1]),0,0"
             $stem = [IO.Path]::GetFileNameWithoutExtension($DllName)
-            $rcPath = Join-Path $outDir "$stem.rc"
-            $resPath = Join-Path $outDir "$stem.res"
+            $rcPath = Join-Path $scratchObj "$stem.rc"
+            $resPath = Join-Path $scratchObj "$stem.res"
             $rc = @"
           1 VERSIONINFO
           FILEVERSION $verTuple
@@ -108,12 +122,12 @@ jobs:
               BLOCK "040904B0"
               BEGIN
                 VALUE "CompanyName", "Renium\0"
-                VALUE "FileDescription", "$Desc (Studio $studioVer)\0"
-                VALUE "FileVersion", "$studioVer\0"
+                VALUE "FileDescription", "$Desc (Studio $StudioVer)\0"
+                VALUE "FileVersion", "$StudioVer\0"
                 VALUE "InternalName", "$stem\0"
                 VALUE "OriginalFilename", "$DllName\0"
                 VALUE "ProductName", "Renium Studio Patch\0"
-                VALUE "ProductVersion", "$studioVer\0"
+                VALUE "ProductVersion", "$StudioVer\0"
               END
             END
             BLOCK "VarFileInfo"
@@ -125,81 +139,40 @@ jobs:
             [IO.File]::WriteAllText($rcPath, $rc, [Text.UTF8Encoding]::new($false))
             & rc.exe /nologo /fo $resPath $rcPath
             if ($LASTEXITCODE -ne 0) { throw "rc.exe failed for $DllName" }
-            $outDll = Join-Path $outDir $DllName
-            $args = @('/nologo', '/LD', '/O2', '/std:c++20', '/MT') + $Flags + @($Src, "/Fo$outDir\", "/Fe$outDll", '/link', '/INCREMENTAL:NO', '/Brepro', $resPath) + $Libs
+            $outDll = Join-Path $OutDir $DllName
+            $args = @('/nologo', '/LD', '/O2', '/std:c++20', '/MT') + $Flags + @($Src, "/Fo$scratchObj\", "/Fe$outDll", '/link', '/INCREMENTAL:NO', '/Brepro', $resPath) + $Libs
             & cl.exe @args
             if ($LASTEXITCODE -ne 0) { throw "cl.exe failed for $DllName" }
+            Remove-Item -LiteralPath (Join-Path $OutDir "$stem.lib"), (Join-Path $OutDir "$stem.exp") -Force -ErrorAction Ignore
           }
 
-          Build-Helper "tools/renium/native/renium_studio_helper.cpp" "renium-studio-helper.dll" "Renium Studio Native Helper" @('/EHsc', '/DUNICODE', '/D_UNICODE') @('user32.lib')
-          Build-Helper "tools/renium/native/renium_launch_windows.cpp" "renium-launch.dll" "Renium Studio Window Focus Guard" @('/EHsc', '/DUNICODE', '/D_UNICODE') @('user32.lib', 'comctl32.lib')
-          Build-Helper "tools/renium/native/renium_audio_windows.cpp" "renium-audio.dll" "Renium Studio Audio Helper" @('/EHa') @('user32.lib', 'ole32.lib', 'uuid.lib')
-          Build-Helper "tools/renium/native/renium_fps_windows.cpp" "renium-fps.dll" "Renium Studio FPS Helper" @('/EHsc') @('user32.lib')
-          "PATCH_HELPERS_DIR=$outDir" >> $env:GITHUB_ENV
+          foreach ($studioVer in ("${{ steps.meta.outputs.studio_versions }}" -split ',')) {
+            $spec = Get-Content -LiteralPath "tools/renium/studio-patches/$studioVer.json" -Raw | ConvertFrom-Json
+            $rev = if ($spec.patchRevision) { [int]$spec.patchRevision } else { 1 }
+            $outDir = "tools/renium/studio-patches/bin/$studioVer/r$rev"
+            New-Item -ItemType Directory -Path $outDir -Force | Out-Null
+            Build-Helper "tools/renium/native/renium_studio_helper.cpp" $outDir $studioVer "renium-studio-helper.dll" "Renium Studio Native Helper" @('/EHsc', '/DUNICODE', '/D_UNICODE') @('user32.lib')
+            Build-Helper "tools/renium/native/renium_launch_windows.cpp" $outDir $studioVer "renium-launch.dll" "Renium Studio Window Focus Guard" @('/EHsc', '/DUNICODE', '/D_UNICODE') @('user32.lib', 'comctl32.lib')
+            Build-Helper "tools/renium/native/renium_audio_windows.cpp" $outDir $studioVer "renium-audio.dll" "Renium Studio Audio Helper" @('/EHa') @('user32.lib', 'ole32.lib', 'uuid.lib')
+            Build-Helper "tools/renium/native/renium_fps_windows.cpp" $outDir $studioVer "renium-fps.dll" "Renium Studio FPS Helper" @('/EHsc') @('user32.lib')
+          }
 
-      - name: Generate and sign studio-patches-manifest.json
+      - name: Generate and Ed25519-sign manifest.json and push to studio-patches branch
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
-          $prev = Join-Path $env:RUNNER_TEMP "existing-studio-patches-manifest.json"
-          Remove-Item -LiteralPath $prev -Force -ErrorAction Ignore
-          try {
-            gh release download studio-patches-index -p studio-patches-manifest.json -O $prev 2>$null
-          } catch {}
-          $manifestOut = Join-Path $env:PATCH_HELPERS_DIR "studio-patches-manifest.json"
           node tools/generate-studio-patches-manifest.mjs `
             tools/renium/studio-patches `
-            "$env:PATCH_HELPERS_DIR" `
-            "${{ steps.meta.outputs.tag }}" `
-            "${{ steps.meta.outputs.studio_version }}" `
             "${{ github.repository }}" `
-            "$manifestOut" `
-            "$prev"
-          "PATCH_MANIFEST=$manifestOut" >> $env:GITHUB_ENV
+            "studio-patches" `
+            "tools/renium/studio-patches/manifest.json"
 
-      - name: Publish Studio-labeled patch release and update rolling studio-patches index
-        run: |
-          $PSNativeCommandUseErrorActionPreference = $true
-          $tag = "${{ steps.meta.outputs.tag }}"
-          $studioVer = "${{ steps.meta.outputs.studio_version }}"
-          $spec = Get-Content -LiteralPath "${{ steps.meta.outputs.spec }}" -Raw | ConvertFrom-Json
-          $notes = @(
-            "### Roblox Studio $studioVer Native Patch (rev $($spec.patchRevision))",
-            "",
-            $spec.notes,
-            "",
-            "Install or roll back to this Studio version's patch without updating Renium:",
-            '```powershell',
-            "rbx native-patch update --studio $studioVer",
-            '```'
-          ) -join "`n"
-          $notesFile = Join-Path $env:RUNNER_TEMP "studio-patch-notes.md"
-          [IO.File]::WriteAllText($notesFile, $notes, [Text.UTF8Encoding]::new($false))
-
-          $dlls = @(
-            (Join-Path $env:PATCH_HELPERS_DIR "renium-studio-helper.dll"),
-            (Join-Path $env:PATCH_HELPERS_DIR "renium-launch.dll"),
-            (Join-Path $env:PATCH_HELPERS_DIR "renium-audio.dll"),
-            (Join-Path $env:PATCH_HELPERS_DIR "renium-fps.dll"),
-            "$env:PATCH_MANIFEST"
-          )
-
-          $exists = $false
-          try { gh release view $tag --json tagName *> $null; $exists = ($LASTEXITCODE -eq 0) } catch { $exists = $false }
-          if (-not $exists) {
-            gh release create $tag --title "Studio Patch $studioVer" --notes-file $notesFile --latest=false
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add tools/renium/studio-patches/manifest.json tools/renium/studio-patches/bin
+          $dirty = ((git status --short -- tools/renium/studio-patches/manifest.json tools/renium/studio-patches/bin) -join "`n").Trim()
+          if ($dirty) {
+            git commit -m "Publish signed Studio patch(es) ${{ steps.meta.outputs.studio_versions }} [skip ci]"
+            git push origin HEAD:refs/heads/studio-patches
           } else {
-            gh release edit $tag --title "Studio Patch $studioVer" --notes-file $notesFile --latest=false
+            Write-Host "Studio patch artifacts and manifest are already up to date."
           }
-          gh release upload $tag @dlls --clobber
-
-          # Update the rolling studio-patches-index release (kept --latest=false so vX.Y.Z stays latest,
-          # and distinct from the `studio-patches` git branch so git refnames never collide).
-          $indexExists = $false
-          try { gh release view studio-patches-index --json tagName *> $null; $indexExists = ($LASTEXITCODE -eq 0) } catch { $indexExists = $false }
-          $indexNotes = "Rolling Ed25519-signed index of per-Studio-version native hotfix patches (studio-patches-manifest.json). Latest entry: Studio $studioVer ($tag)."
-          if (-not $indexExists) {
-            gh release create studio-patches-index --title "Studio Native Patches Index" --notes $indexNotes --latest=false
-          } else {
-            gh release edit studio-patches-index --title "Studio Native Patches Index" --notes $indexNotes --latest=false
-          }
-          gh release upload studio-patches-index "$env:PATCH_MANIFEST" --clobber

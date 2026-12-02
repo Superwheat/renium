@@ -38,6 +38,7 @@ tools/**/.renium-extension-stage-*/
 *.pdb
 *.ilk
 *.dll
+!tools/renium/studio-patches/bin/**/*.dll
 *.exe
 *.dylib
 *.so
