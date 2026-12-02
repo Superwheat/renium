@@ -3,11 +3,15 @@
 //! Allows Renium to receive Studio-specific locator rules and updated native
 //! helper DLLs independently of full CLI/extension releases, while keeping
 //! cached patches indexed by Roblox Studio version so rolling back Studio works.
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
+#[cfg(windows)]
+use std::collections::HashMap;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
+#[cfg(windows)]
 use std::sync::{Mutex, OnceLock};
+#[cfg(windows)]
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
@@ -20,8 +24,9 @@ use crate::app::update::{user_data_dir, verify_signed_bytes};
 use crate::cli::{NativePatchArgs, NativePatchCommand};
 use crate::system::files::atomic_write_file;
 
-pub(crate) const DEFAULT_STUDIO_PATCH_MANIFEST: &str = "https://github.com/Superwheat/renium/releases/download/studio-patches/studio-patches-manifest.json";
+pub(crate) const DEFAULT_STUDIO_PATCH_MANIFEST: &str = "https://github.com/Superwheat/renium/releases/download/studio-patches-index/studio-patches-manifest.json";
 
+#[cfg(windows)]
 const AUTO_FETCH_COOLDOWN: Duration = Duration::from_secs(600);
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -124,6 +129,7 @@ impl HelperKind {
     }
 }
 
+#[cfg(any(windows, test))]
 pub(crate) fn parse_hex_rva(value: &str) -> Option<usize> {
     let trimmed = value.trim();
     let hex = trimmed
@@ -253,6 +259,7 @@ fn read_installed_patch_in(root: &Path, studio_version: &str) -> Option<StudioPa
     (entry.studio_version == studio_version).then_some(entry)
 }
 
+#[cfg(any(windows, test))]
 fn read_helper_bytes_in(root: &Path, studio_version: &str, kind: HelperKind) -> Option<Vec<u8>> {
     let entry = read_installed_patch_in(root, studio_version)?;
     let artifact = kind.artifact(&entry.windows_x64.as_ref()?.helpers)?;
@@ -355,11 +362,6 @@ pub(crate) fn studio_file_version(path: &Path) -> Option<String> {
     ))
 }
 
-#[cfg(not(windows))]
-pub(crate) fn studio_file_version(_path: &Path) -> Option<String> {
-    None
-}
-
 #[cfg(windows)]
 pub(crate) fn installed_studio_versions() -> Vec<(String, PathBuf)> {
     let Some(local_app_data) = env::var_os("LOCALAPPDATA") else {
@@ -390,6 +392,7 @@ pub(crate) fn installed_studio_versions() -> Vec<(String, PathBuf)> {
     Vec::new()
 }
 
+#[cfg(windows)]
 pub(crate) fn installed_patch_for_executable(path: &Path) -> Option<StudioPatchEntry> {
     let version = studio_file_version(path)?;
     let root = patches_root().ok()?;
@@ -403,6 +406,7 @@ pub(crate) fn helper_bytes_for_executable(path: &Path, kind: HelperKind) -> Opti
     read_helper_bytes_in(&root, &version, kind)
 }
 
+#[cfg(windows)]
 pub(crate) fn maybe_auto_fetch_for_executable(path: &Path) -> bool {
     if env::var_os("RENIUM_NO_STUDIO_PATCHES").is_some_and(|v| v == "1") {
         return false;

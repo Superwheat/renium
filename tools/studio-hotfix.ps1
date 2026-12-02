@@ -4,7 +4,7 @@ Manage an isolated git worktree for fast Roblox Studio native-compatibility
 hotfixes, local installs, verification, and Studio-labeled patch releases.
 
 .EXAMPLE
-  # Create/sync a dedicated hotfix worktree and probe the latest LIVE Studio
+  # Create/sync the dedicated hotfix worktree on remote branch `studio-patches`
   powershell -File tools/studio-hotfix.ps1 -Action prepare
 
   # Verify formatting, clippy, native tests, and live Studio canary
@@ -13,7 +13,13 @@ hotfixes, local installs, verification, and Studio-labeled patch releases.
   # Build and immediately install the hotfix locally (%LOCALAPPDATA%\Renium\bin + plugin)
   powershell -File tools/studio-hotfix.ps1 -Action install-local
 
-  # Cut a Studio-labeled patch release (bumps versions + studio-compatibility.json + signed tag)
+  # Publish a standalone per-Studio native patch to `origin/studio-patches` + signed tag (NO Renium version bump)
+  powershell -File tools/studio-hotfix.ps1 -Action publish-patch `
+    -StudioVersion 0.749.0.7491426 `
+    -Summary "Studio 0.749.0.7491426 verified native helper DLLs and locator rules" `
+    -Push
+
+  # Cut a full Studio-labeled Renium release (bumps versions + studio-compatibility.json + signed vX.Y.Z tag)
   powershell -File tools/studio-hotfix.ps1 -Action release `
     -StudioVersion 0.749.0.7491426 `
     -AlsoSupports 0.748.0.7481526 `
@@ -25,7 +31,8 @@ param(
     [ValidateSet('prepare', 'verify', 'install-local', 'publish-patch', 'release', 'status')]
     [string]$Action = 'status',
     [string]$WorktreePath,
-    [string]$BaseRef = 'origin/main',
+    [string]$PatchBranch = 'studio-patches',
+    [string]$BaseRef,
     [string]$Studio,
     [string]$StudioVersion,
     [string[]]$AlsoSupports = @(),
@@ -198,27 +205,38 @@ switch ($Action) {
 
     'prepare' {
         Invoke-Git $mainRepoRoot @('fetch', 'origin', 'main', '--tags')
-        $targetStudio = if ($StudioVersion) { $StudioVersion } else { Get-LiveStudioVersion }
-        if (-not $targetStudio) {
-            $installed = Get-LatestInstalledStudio
-            $targetStudio = if ($installed) { $installed.Version } else { 'latest' }
+        $hasRemotePatchBranch = $false
+        & git -C $mainRepoRoot ls-remote --exit-code --heads origin $PatchBranch *> $null
+        if ($LASTEXITCODE -eq 0) {
+            Invoke-Git $mainRepoRoot @('fetch', 'origin', $PatchBranch)
+            $hasRemotePatchBranch = $true
         }
-        $branch = "hotfix/studio-$(Get-StudioShortLabel $targetStudio)"
+        $effectiveBase = if ($BaseRef) {
+            $BaseRef
+        } elseif ($hasRemotePatchBranch) {
+            "origin/$PatchBranch"
+        } else {
+            'origin/main'
+        }
+        $branch = $PatchBranch
         if (-not (Test-Path -LiteralPath $WorktreePath -PathType Container)) {
             $branchExists = ((git -C $mainRepoRoot branch --list $branch) -join "`n").Trim()
             if ($branchExists) {
                 Invoke-Git $mainRepoRoot @('worktree', 'add', $WorktreePath, $branch)
             } else {
-                Invoke-Git $mainRepoRoot @('worktree', 'add', '-b', $branch, $WorktreePath, $BaseRef)
+                Invoke-Git $mainRepoRoot @('worktree', 'add', '-b', $branch, $WorktreePath, $effectiveBase)
             }
         } else {
             $dirty = ((git -C $WorktreePath status --short) -join "`n").Trim()
             if ($dirty) {
                 throw "Hotfix worktree $WorktreePath has uncommitted changes; commit or clean it first"
             }
-            Invoke-Git $WorktreePath @('checkout', '-B', $branch, $BaseRef)
+            Invoke-Git $WorktreePath @('checkout', '-B', $branch, $effectiveBase)
         }
-        Write-Host "Hotfix worktree ready at $WorktreePath on branch $branch (base $BaseRef)"
+        if ($hasRemotePatchBranch) {
+            & git -C $WorktreePath branch --set-upstream-to="origin/$PatchBranch" $branch *> $null
+        }
+        Write-Host "Hotfix worktree ready at $WorktreePath on branch $branch (base $effectiveBase)"
         if (-not $SkipCanary) {
             & $PSCommandPath -Action verify -WorktreePath $WorktreePath -Studio $Studio
         }
@@ -370,11 +388,11 @@ switch ($Action) {
         Invoke-Git $targetRoot @('-c', 'gpg.ssh.allowedSignersFile=.github/allowed_signers', 'verify-tag', $tag)
         Write-Host "Created signed Studio patch tag $tag (no Renium version bump)."
         if ($Push) {
-            Invoke-Git $targetRoot @('push', 'origin', 'HEAD:main')
+            Invoke-Git $targetRoot @('push', 'origin', "HEAD:$PatchBranch")
             Invoke-Git $targetRoot @('push', 'origin', $tag)
-            Write-Host "Pushed main and $tag to origin (triggers Studio native patch release workflow)."
+            Write-Host "Pushed origin/$PatchBranch and $tag (triggers Studio native patch release workflow only; main untouched)."
         } else {
-            Write-Host "Push when ready: git -C `"$targetRoot`" push origin HEAD:main && git -C `"$targetRoot`" push origin $tag"
+            Write-Host "Push when ready: git -C `"$targetRoot`" push origin HEAD:$PatchBranch; git -C `"$targetRoot`" push origin $tag"
         }
     }
 

@@ -5,6 +5,7 @@ on:
   push:
     branches:
       - "**"
+      - "!studio-patches"
     # Nothing is built from the root readme.
     paths-ignore:
       - README.md

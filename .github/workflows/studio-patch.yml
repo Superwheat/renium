@@ -143,7 +143,7 @@ jobs:
           $prev = Join-Path $env:RUNNER_TEMP "existing-studio-patches-manifest.json"
           Remove-Item -LiteralPath $prev -Force -ErrorAction Ignore
           try {
-            gh release download studio-patches -p studio-patches-manifest.json -O $prev 2>$null
+            gh release download studio-patches-index -p studio-patches-manifest.json -O $prev 2>$null
           } catch {}
           $manifestOut = Join-Path $env:PATCH_HELPERS_DIR "studio-patches-manifest.json"
           node tools/generate-studio-patches-manifest.mjs `
@@ -192,13 +192,14 @@ jobs:
           }
           gh release upload $tag @dlls --clobber
 
-          # Update the rolling studio-patches index (kept --latest=false so vX.Y.Z stays latest).
+          # Update the rolling studio-patches-index release (kept --latest=false so vX.Y.Z stays latest,
+          # and distinct from the `studio-patches` git branch so git refnames never collide).
           $indexExists = $false
-          try { gh release view studio-patches --json tagName *> $null; $indexExists = ($LASTEXITCODE -eq 0) } catch { $indexExists = $false }
-          $indexNotes = "Rolling Ed25519-signed index of per-Studio-version native hotfix patches (`studio-patches-manifest.json`). Latest entry: Studio $studioVer ($tag)."
+          try { gh release view studio-patches-index --json tagName *> $null; $indexExists = ($LASTEXITCODE -eq 0) } catch { $indexExists = $false }
+          $indexNotes = "Rolling Ed25519-signed index of per-Studio-version native hotfix patches (studio-patches-manifest.json). Latest entry: Studio $studioVer ($tag)."
           if (-not $indexExists) {
-            gh release create studio-patches --title "Studio Native Patches Index" --notes $indexNotes --latest=false
+            gh release create studio-patches-index --title "Studio Native Patches Index" --notes $indexNotes --latest=false
           } else {
-            gh release edit studio-patches --title "Studio Native Patches Index" --notes $indexNotes --latest=false
+            gh release edit studio-patches-index --title "Studio Native Patches Index" --notes $indexNotes --latest=false
           }
-          gh release upload studio-patches "$env:PATCH_MANIFEST" --clobber
+          gh release upload studio-patches-index "$env:PATCH_MANIFEST" --clobber
