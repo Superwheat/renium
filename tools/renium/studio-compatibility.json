@@ -1,25 +1,36 @@
 {
-  "schemaVersion": 1,
-  "releases": [
-    {
-      "reniumVersion": "0.6.9",
-      "tag": "v0.6.9",
-      "date": "2026-12-01",
-      "studioVersions": [
-        "0.748.0.7481526"
-      ],
-      "kind": "release",
-      "notes": "Simplified Windows Studio launch guard (pure Win32 window hooks, PE version metadata)."
-    },
-    {
-      "reniumVersion": "0.6.8",
-      "tag": "v0.6.8",
-      "date": "2026-11-29",
-      "studioVersions": [
-        "0.748.0.7481526"
-      ],
-      "kind": "release",
-      "notes": "Binary value diff decoders, inp wait-for, sg --body, oc --wait, co --all, play --device."
-    }
-  ]
+    "schemaVersion":  1,
+    "releases":  [
+                     {
+                         "reniumVersion":  "0.6.10",
+                         "tag":  "v0.6.10",
+                         "date":  "2026-12-02",
+                         "studioVersions":  [
+                                                "0.749.0.7491426",
+                                                "0.748.0.7481526"
+                                            ],
+                         "kind":  "studio-hotfix",
+                         "notes":  "Discover the DataModel task submitter structurally so all native probes work on Studio 0.749+ as well as 0.748."
+                     },
+                     {
+                         "reniumVersion":  "0.6.9",
+                         "tag":  "v0.6.9",
+                         "date":  "2026-12-01",
+                         "studioVersions":  [
+                                                "0.748.0.7481526"
+                                            ],
+                         "kind":  "release",
+                         "notes":  "Simplified Windows Studio launch guard (pure Win32 window hooks, PE version metadata)."
+                     },
+                     {
+                         "reniumVersion":  "0.6.8",
+                         "tag":  "v0.6.8",
+                         "date":  "2026-11-29",
+                         "studioVersions":  [
+                                                "0.748.0.7481526"
+                                            ],
+                         "kind":  "release",
+                         "notes":  "Binary value diff decoders, inp wait-for, sg --body, oc --wait, co --all, play --device."
+                     }
+                 ]
 }

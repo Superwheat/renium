@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.6.10 - 2026-12-02 (Studio 0.749 hotfix)
+
+### Studio Compatibility Hotfix
+
+- **Roblox Studio 0.749 (`0.749.0.7491426`):** Discover the DataModel task submitter structurally so all native probes work on Studio 0.749+ as well as 0.748.
+- **Verified Studio builds:** `0.749.0.7491426`, `0.748.0.7481526`
+
 ## 0.6.9 - 2026-12-01
 
 ### Fixes & Improvements
