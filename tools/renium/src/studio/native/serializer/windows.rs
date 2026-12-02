@@ -1087,10 +1087,6 @@ fn masked(value: &str) -> Result<Vec<Option<u8>>> {
         .collect()
 }
 
-fn find_all_masked(bytes: &[u8], pattern: &[Option<u8>], start: usize, end: usize) -> Vec<usize> {
-    find_masked_where(bytes, pattern, start, end, |_| true)
-}
-
 fn find_masked_where(
     bytes: &[u8],
     pattern: &[Option<u8>],
@@ -1135,17 +1131,127 @@ fn find_masked_where(
         .collect()
 }
 
+fn is_submit_task_candidate(image: &PeImage<'_>, rva: usize) -> bool {
+    use iced_x86::{Decoder, DecoderOptions, Mnemonic};
+    let Ok(offset) = image.rva_to_offset(rva) else {
+        return false;
+    };
+    let Ok((begin, end)) = image.function_bounds(offset) else {
+        return false;
+    };
+    if begin != offset {
+        return false;
+    }
+    let code = &image.bytes[begin..end];
+    let Some((field, slot)) = task_abi::submit_fields(code, rva as u64) else {
+        return false;
+    };
+    if field == 0 || field > 512 || field % 8 != 0 || slot >= 512 || slot % 8 != 0 {
+        return false;
+    }
+    Decoder::with_ip(64, code, rva as u64, DecoderOptions::NONE)
+        .into_iter()
+        .any(|i| i.has_lock_prefix() && matches!(i.mnemonic(), Mnemonic::Inc | Mnemonic::Xadd))
+}
+
+fn find_rip_lea_references(
+    executable: &[u8],
+    image: &PeImage<'_>,
+    target_rva: usize,
+) -> Vec<usize> {
+    let Ok(text) = image.section(b".text") else {
+        return Vec::new();
+    };
+    let start = text.raw_offset;
+    let end = start + text.raw_size;
+    let mut refs = Vec::new();
+    for offset in pattern_matches(executable, &[0x8D], start + 1, end.saturating_sub(5)) {
+        let rex = executable[offset - 1];
+        let modrm = executable[offset + 1];
+        if (rex == 0x48 || rex == 0x4C)
+            && (modrm & 0xC7) == 0x05
+            && let Ok(disp) = read_i32(executable, offset + 2)
+            && let Ok(next_rva) = image.offset_to_rva(offset + 6)
+            && next_rva.checked_add_signed(disp as isize) == Some(target_rva)
+        {
+            refs.push(offset - 1);
+        }
+    }
+    refs
+}
+
+fn submit_task_from_anchors(executable: &[u8], image: &PeImage<'_>) -> Result<Option<usize>> {
+    use iced_x86::{Decoder, DecoderOptions, Mnemonic, OpKind};
+    const ANCHORS: [&[u8]; 2] = [
+        b"[DFLog::RealtimeMedia] Failed to submit {} task\0",
+        b"[FLog::AdService] AdService::onServiceProvider - failed to submit gameSettingsChanged task, DataModel is shutting down\0",
+    ];
+    let Ok(rdata) = image.section(b".rdata") else {
+        return Ok(None);
+    };
+    let mut candidates = HashSet::new();
+    for anchor in ANCHORS {
+        for str_off in pattern_matches(
+            executable,
+            anchor,
+            rdata.raw_offset,
+            rdata.raw_offset + rdata.raw_size,
+        ) {
+            let Ok(str_rva) = image.offset_to_rva(str_off) else {
+                continue;
+            };
+            for xref in find_rip_lea_references(executable, image, str_rva) {
+                let Ok((begin, _)) = image.function_bounds(xref) else {
+                    continue;
+                };
+                let Ok(begin_rva) = image.offset_to_rva(begin) else {
+                    continue;
+                };
+                for i in Decoder::with_ip(
+                    64,
+                    &executable[begin..xref],
+                    begin_rva as u64,
+                    DecoderOptions::NONE,
+                ) {
+                    if i.mnemonic() == Mnemonic::Call && i.op0_kind() == OpKind::NearBranch64 {
+                        let target = i.near_branch_target() as usize;
+                        if is_submit_task_candidate(image, target) {
+                            candidates.insert(target);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if candidates.len() > 1 {
+        bail!(
+            "Studio DataModel task submitter structural search resolved {} candidates",
+            candidates.len()
+        );
+    }
+    Ok(candidates.into_iter().next())
+}
+
 fn renderer_submit_task_rva(executable: &[u8], image: &PeImage<'_>) -> Result<usize> {
+    if let Some(rva) = submit_task_from_anchors(executable, image)? {
+        return Ok(rva);
+    }
+
     let signature = masked(
         "48 89 5C 24 ?? 48 89 74 24 ?? 57 48 83 EC ?? 41 8B F8 48 8B F2 48 8B D9 \
-         0F 57 C0 F3 0F 7F 44 24 ?? 4C 8B 49 30 4D 85 C9",
+         0F 57 C0 F3 0F 7F 44 24 ?? 4C 8B 49 ?? 4D 85 C9",
     )?;
     let text = image.section(b".text")?;
-    let matches = find_all_masked(
+    let matches = find_masked_where(
         executable,
         &signature,
         text.raw_offset,
         text.raw_offset + text.raw_size,
+        |offset| {
+            image
+                .offset_to_rva(*offset)
+                .is_ok_and(|rva| is_submit_task_candidate(image, rva))
+        },
     );
     if matches.len() != 1 {
         bail!(

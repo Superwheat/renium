@@ -33,7 +33,7 @@ enum Origin {
     Table(usize),
 }
 
-fn submit_fields(code: &[u8], at: u64) -> Option<(usize, usize)> {
+pub(super) fn submit_fields(code: &[u8], at: u64) -> Option<(usize, usize)> {
     let mut regs = HashMap::from([
         (Register::RCX, Origin::Context),
         (Register::RDX, Origin::Work),

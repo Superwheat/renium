@@ -20,6 +20,8 @@ jobs:
     outputs:
       version: ${{ steps.version.outputs.version }}
       scenarios: ${{ steps.scenarios.outputs.only }}
+      hotfix: ${{ steps.hotfix.outputs.hotfix }}
+      studio_version: ${{ steps.hotfix.outputs.studio_version }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -65,6 +67,33 @@ jobs:
           }
           "only=$only" >> $env:GITHUB_OUTPUT
           if ($only) { "The matrix runs: $only" } else { "The matrix runs every row" }
+
+      # A Studio native-compatibility hotfix tag carries `Hotfix: studio-0.749`
+      # (and optionally `Studio-Version: 0.749.0.7491426`) in its signed tag
+      # message. Hotfix patch releases validate against the live Studio native
+      # canary instead of running the full scenario matrix and big-place sweep,
+      # and label the published GitHub Release with the verified Studio version.
+      - id: hotfix
+        shell: pwsh
+        run: |
+          $body = @(git tag -l --format='%(contents:body)' "${{ github.ref_name }}")
+          $hotfixLines = @($body | Where-Object { $_ -match '^\s*Hotfix:' })
+          if ($hotfixLines.Count -gt 1) { throw "The tag message names Hotfix more than once" }
+          $hotfix = ""
+          if ($hotfixLines.Count -eq 1) {
+            $hotfix = ($hotfixLines[0] -replace '^\s*Hotfix:', '').Trim()
+            if ($hotfix -notmatch '^[A-Za-z0-9._-]+$') { throw "Invalid Hotfix label in tag: $hotfix" }
+          }
+          $studioLines = @($body | Where-Object { $_ -match '^\s*Studio-Version:' })
+          if ($studioLines.Count -gt 1) { throw "The tag message names Studio-Version more than once" }
+          $studioVersion = ""
+          if ($studioLines.Count -eq 1) {
+            $studioVersion = ($studioLines[0] -replace '^\s*Studio-Version:', '').Trim()
+            if ($studioVersion -notmatch '^[0-9]+(\.[0-9]+){1,3}$') { throw "Invalid Studio-Version in tag: $studioVersion" }
+          }
+          "hotfix=$hotfix" >> $env:GITHUB_OUTPUT
+          "studio_version=$studioVersion" >> $env:GITHUB_OUTPUT
+          if ($hotfix) { "Hotfix mode: $hotfix (Studio: $studioVersion)" } else { "Standard release mode" }
 
   quality:
     name: Rust format and lints
@@ -473,18 +502,68 @@ jobs:
         with:
           subject-path: ${{ env.RENIUM_EXTENSIONS_DIR }}/*.vsix
 
-  # The live matrix runs last, once everything else is built and green, so
-  # it has the maintainer's machine to itself; nothing publishes without it.
+  # Standard releases run the live scenario matrix last, once everything else
+  # is built and green. Studio hotfix patch releases (`Hotfix: studio-...` in
+  # the signed tag) validate via the live Studio native canary below instead.
   scenarios:
     name: Scenario matrix
     needs: [verify-tag, quality, cli, integration, extensions]
+    if: ${{ needs.verify-tag.outputs.hotfix == '' }}
     uses: ./.github/workflows/scenarios.yml
     with:
       only: ${{ needs.verify-tag.outputs.scenarios }}
 
+  hotfix-canary:
+    name: Studio native hotfix canary
+    needs: [verify-tag, quality, cli, integration, extensions]
+    if: ${{ needs.verify-tag.outputs.hotfix != '' }}
+    runs-on: ["self-hosted", "Windows", "X64"]
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          clean: false
+
+      - name: Clear previous canary binary
+        run: Remove-Item -LiteralPath hotfix-cli-artifact, hotfix-cli-stage -Recurse -Force -ErrorAction Ignore
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: cli-Windows-X64
+          path: hotfix-cli-artifact
+
+      - name: Probe live Studio with the candidate release binary
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $version = "${{ needs.verify-tag.outputs.version }}"
+          $archive = Join-Path "hotfix-cli-artifact" "renium-$version-windows-x64.zip"
+          Expand-Archive -LiteralPath $archive -DestinationPath hotfix-cli-stage -Force
+          $cli = Join-Path (Resolve-Path hotfix-cli-stage).Path "renium.exe"
+          $scratch = Join-Path $env:TEMP "renium-release-canary"
+          Remove-Item -LiteralPath $scratch -Recurse -Force -ErrorAction Ignore
+          try {
+            ./tools/renium/tests/native-canary.ps1 -Renium $cli -ScratchRoot $scratch
+          }
+          finally {
+            Remove-Item -LiteralPath $scratch -Recurse -Force -ErrorAction Ignore
+          }
+
   publish:
     name: Publish GitHub release
-    needs: [verify-tag, quality, cli, integration, extensions, scenarios]
+    needs: [verify-tag, quality, cli, integration, extensions, scenarios, hotfix-canary]
+    if: >-
+      ${{ always()
+      && needs.verify-tag.result == 'success'
+      && needs.quality.result == 'success'
+      && needs.cli.result == 'success'
+      && needs.integration.result == 'success'
+      && needs.extensions.result == 'success'
+      && (needs.scenarios.result == 'success' || needs.hotfix-canary.result == 'success')
+      && needs.scenarios.result != 'failure'
+      && needs.hotfix-canary.result != 'failure' }}
     runs-on: ["self-hosted", "Linux", "X64"]
     env:
       VSCE_PAT: ${{ secrets.VSCE_PAT }}
@@ -515,6 +594,9 @@ jobs:
             fi
             cp "$file" "release-assets/$name"
           done < <(find artifacts -type f -print0)
+          if [ -f tools/renium/studio-compatibility.json ]; then
+            cp tools/renium/studio-compatibility.json release-assets/studio-compatibility.json
+          fi
 
       - name: Generate signed update manifest
         env:
@@ -534,6 +616,7 @@ jobs:
       - name: Prepare release notes
         env:
           RENIUM_VERSION: ${{ needs.verify-tag.outputs.version }}
+          RENIUM_REPO: ${{ github.repository }}
         run: |
           {
             awk -v heading="## $RENIUM_VERSION" '
@@ -542,6 +625,26 @@ jobs:
               found { print }
               END { if (!found) exit 1 }
             ' tools/renium-vscode-extension/changelog.md
+            if [ -f tools/renium/studio-compatibility.json ]; then
+              python3 - <<'PY'
+          import json, os
+          data = json.load(open("tools/renium/studio-compatibility.json", encoding="utf-8"))
+          repo = os.environ["RENIUM_REPO"]
+          releases = data.get("releases", [])
+          if releases:
+              print("### Supported Roblox Studio Versions\n")
+              print("| Renium Release | Roblox Studio Version(s) | Type | Install / Rollback |")
+              print("| --- | --- | --- | --- |")
+              for r in releases[:12]:
+                  tag = r["tag"]
+                  ver = r["reniumVersion"]
+                  studios = ", ".join(f"`{s}`" for s in r.get("studioVersions", []))
+                  kind = r.get("kind", "release")
+                  url = f"https://github.com/{repo}/releases/tag/{tag}"
+                  print(f"| [{tag}]({url}) | {studios} | {kind} | `rbx update apply --force --manifest https://github.com/{repo}/releases/download/{tag}/update-manifest.json` |")
+              print()
+          PY
+            fi
             printf '%s\n\n' '### Install'
             printf '%s\n\n' 'On Windows, download and double-click **Install-Renium.cmd**; it selects the correct x64 or ARM64 package automatically. On macOS, extract the platform ZIP and double-click **Install Renium.command**. The installer asks which detected editor should receive the extension and puts `renium` on your PATH.'
             printf '%s\n' 'Questions and help: [Discord](https://discord.gg/wwTFHSSNn3). Bugs: [GitHub issues](https://github.com/Superwheat/renium/issues).'
@@ -551,8 +654,16 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+          HOTFIX_LABEL: ${{ needs.verify-tag.outputs.hotfix }}
+          STUDIO_VERSION: ${{ needs.verify-tag.outputs.studio_version }}
         run: |
           mapfile -d '' files < <(find release-assets -maxdepth 1 -type f -print0)
+          title="${{ github.ref_name }}"
+          if [ -n "$STUDIO_VERSION" ]; then
+            title="${{ github.ref_name }} (Studio $STUDIO_VERSION)"
+          elif [ -n "$HOTFIX_LABEL" ]; then
+            title="${{ github.ref_name }} ($HOTFIX_LABEL)"
+          fi
           if gh release view "${{ github.ref_name }}" --json isDraft >/tmp/renium-release.json 2>/dev/null; then
             if [ "$(jq -r .isDraft /tmp/renium-release.json)" != "true" ]; then
               echo "Refusing to modify the published release ${{ github.ref_name }}" >&2
@@ -562,7 +673,7 @@ jobs:
             gh release create "${{ github.ref_name }}" --verify-tag --draft
           fi
           gh release edit "${{ github.ref_name }}" \
-            --title "${{ github.ref_name }}" \
+            --title "$title" \
             --notes-file /tmp/renium-release-notes.md
           gh release upload "${{ github.ref_name }}" "${files[@]}" --clobber
           find release-assets -maxdepth 1 -type f -printf '%f\n' | sort > /tmp/renium-expected-assets

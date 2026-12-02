@@ -774,3 +774,99 @@ impl SerializerFixture {
         }
     }
 }
+
+#[test]
+fn task_submitter_discovery_survives_relocated_context_fields() {
+    // Exercise 0.748 (+0x20/+0x30), 0.749 (+0x30/+0x40), and a future 32-bit
+    // displacement (+0x120/+0x130) layout through the structural anchor path.
+    for (receiver_field, ctrl_field, use_disp32) in [
+        (0x20u32, 0x30u32, false),
+        (0x30u32, 0x40u32, false),
+        (0x120u32, 0x130u32, true),
+    ] {
+        let mut fixture = SerializerFixture::new(0).unwrap();
+        for fn_rva in [0x1100, 0x1200, 0x1400] {
+            let off = fixture.image().rva_to_offset(fn_rva).unwrap();
+            fixture.bytes[off..off + 0x80].fill(0x90);
+        }
+        let anchor = b"[DFLog::RealtimeMedia] Failed to submit {} task\0";
+        let str_off = fixture.image().rva_to_offset(0x3200).unwrap();
+        fixture.bytes[str_off..str_off + anchor.len()].copy_from_slice(anchor);
+
+        // Function at 0x1100: caller that calls submitter (0x1200) and a decoy
+        // logger (0x1400) before referencing the log string at 0x3200.
+        fixture.relative(0x1100, &[0xE8], 0x1200);
+        fixture.relative(0x1105, &[0xE8], 0x1400);
+        fixture.relative(0x110A, &[0x48, 0x8D, 0x15], 0x3200);
+        let caller_ret = fixture.image().rva_to_offset(0x1111).unwrap();
+        fixture.bytes[caller_ret] = 0xC3;
+
+        // Function at 0x1200: realistic submit_task body with lock inc + vtable call.
+        let mut submit = vec![
+            0x48, 0x89, 0x5C, 0x24, 0x10, // mov [rsp+10h], rbx
+            0x48, 0x89, 0x74, 0x24, 0x18, // mov [rsp+18h], rsi
+            0x57, // push rdi
+            0x48, 0x83, 0xEC, 0x60, // sub rsp, 60h
+            0x41, 0x8B, 0xF8, // mov edi, r8d
+            0x48, 0x8B, 0xF2, // mov rsi, rdx
+            0x48, 0x8B, 0xD9, // mov rbx, rcx
+            0x0F, 0x57, 0xC0, // xorps xmm0, xmm0
+            0xF3, 0x0F, 0x7F, 0x44, 0x24, 0x20, // movdqu [rsp+20h], xmm0
+        ];
+        if use_disp32 {
+            submit.extend([0x4C, 0x8B, 0x89]);
+            submit.extend(ctrl_field.to_le_bytes());
+        } else {
+            submit.extend([0x4C, 0x8B, 0x49, ctrl_field as u8]);
+        }
+        submit.extend([
+            0x4D, 0x85, 0xC9, // test r9, r9
+            0x74, 0x05, // jz +5
+            0xF0, 0x41, 0xFF, 0x41, 0x08, // lock inc dword [r9+8]
+        ]);
+        if use_disp32 {
+            submit.extend([0x48, 0x8B, 0x8B]);
+            submit.extend(receiver_field.to_le_bytes());
+        } else {
+            submit.extend([0x48, 0x8B, 0x4B, receiver_field as u8]);
+        }
+        submit.extend([
+            0x48, 0x8B, 0x01, // mov rax, [rcx]
+            0x44, 0x8B, 0xC7, // mov r8d, edi
+            0x48, 0x8B, 0xD6, // mov rdx, rsi
+            0xFF, 0x50, 0x40, // call qword [rax+40h]
+            0xB0, 0x01, // mov al, 1
+            0x48, 0x83, 0xC4, 0x60, // add rsp, 60h
+            0x5F, // pop rdi
+            0xC3, // ret
+        ]);
+        let submit_off = fixture.image().rva_to_offset(0x1200).unwrap();
+        fixture.bytes[submit_off..submit_off + submit.len()].copy_from_slice(&submit);
+
+        // Decoy logger at 0x1400 (no submit_fields, no lock inc).
+        let decoy_off = fixture.image().rva_to_offset(0x1400).unwrap();
+        fixture.bytes[decoy_off..decoy_off + 3].copy_from_slice(&[0x33, 0xC0, 0xC3]);
+
+        let image = fixture.image();
+        assert_eq!(
+            renderer_submit_task_rva(&fixture.bytes, &image).unwrap(),
+            0x1200
+        );
+    }
+
+    // Without a valid submitter body (decoy only), discovery must refuse.
+    let mut broken = SerializerFixture::new(0).unwrap();
+    for fn_rva in [0x1100, 0x1200, 0x1400] {
+        let off = broken.image().rva_to_offset(fn_rva).unwrap();
+        broken.bytes[off..off + 0x80].fill(0x90);
+    }
+    let anchor = b"[DFLog::RealtimeMedia] Failed to submit {} task\0";
+    let str_off = broken.image().rva_to_offset(0x3200).unwrap();
+    broken.bytes[str_off..str_off + anchor.len()].copy_from_slice(anchor);
+    broken.relative(0x1100, &[0xE8], 0x1400);
+    broken.relative(0x1105, &[0x48, 0x8D, 0x15], 0x3200);
+    let decoy_off = broken.image().rva_to_offset(0x1400).unwrap();
+    broken.bytes[decoy_off..decoy_off + 3].copy_from_slice(&[0x33, 0xC0, 0xC3]);
+    let image = broken.image();
+    assert!(renderer_submit_task_rva(&broken.bytes, &image).is_err());
+}
