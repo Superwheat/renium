@@ -190,26 +190,57 @@ fn structured_error(error: &anyhow::Error) -> serde_json::Value {
 }
 
 fn arguments_after_leading_root() -> Result<Vec<std::ffi::OsString>> {
-    let mut arguments: Vec<std::ffi::OsString> = std::env::args_os().collect();
-    // A `--daemon NAME` ahead of the root keeps the root leading: a wrapper
-    // that pins the daemon must not change what `rbx -r NEW status` does.
+    let (arguments, root) = rewrite_leading_root_args(std::env::args_os().collect())?;
+    if let Some(root) = root {
+        ensure_leading_root(&root, &arguments)?;
+        std::env::set_current_dir(&root)
+            .with_context(|| format!("Could not enter {}", root.display()))?;
+    }
+    Ok(arguments)
+}
+
+fn rewrite_leading_root_args(
+    mut arguments: Vec<std::ffi::OsString>,
+) -> Result<(Vec<std::ffi::OsString>, Option<std::path::PathBuf>)> {
+    // Global flags ahead of `-r` (such as `--place` prepended by MCP or
+    // `--daemon` from a wrapper) keep the root leading so `rbx --place ID -r DIR cmd`
+    // behaves identically to `rbx -r DIR --place ID cmd`.
     let mut start = 1;
     while let Some(argument) = arguments.get(start).and_then(|value| value.to_str()) {
-        if argument == "--daemon" && arguments.len() > start + 1 {
+        if matches!(
+            argument,
+            "--daemon"
+                | "--place"
+                | "--project"
+                | "--log-level"
+                | "--color"
+                | "--output-mode"
+                | "--fields"
+        ) && arguments.len() > start + 1
+        {
             start += 2;
-        } else if argument.starts_with("--daemon=") {
+        } else if argument.starts_with("--daemon=")
+            || argument.starts_with("--place=")
+            || argument.starts_with("--project=")
+            || argument.starts_with("--log-level=")
+            || argument.starts_with("--color=")
+            || argument.starts_with("--output-mode=")
+            || argument.starts_with("--fields=")
+            || matches!(argument, "--yes" | "--backtrace" | "--verbose")
+            || (argument.starts_with("-v") && argument[1..].bytes().all(|b| b == b'v'))
+        {
             start += 1;
         } else {
             break;
         }
     }
     let Some(first) = arguments.get(start).and_then(|value| value.to_str()) else {
-        return Ok(arguments);
+        return Ok((arguments, None));
     };
     let (root, consumed) = if matches!(first, "-r" | "--root" | "--project-root") {
         match arguments.get(start + 1) {
             Some(path) => (std::path::PathBuf::from(path), 2),
-            None => return Ok(arguments),
+            None => return Ok((arguments, None)),
         }
     } else if let Some(path) = first
         .strip_prefix("--root=")
@@ -217,7 +248,7 @@ fn arguments_after_leading_root() -> Result<Vec<std::ffi::OsString>> {
     {
         (std::path::PathBuf::from(path), 1)
     } else {
-        return Ok(arguments);
+        return Ok((arguments, None));
     };
     arguments.drain(start..start + consumed);
     if arguments.len() > 1 {
@@ -225,13 +256,10 @@ fn arguments_after_leading_root() -> Result<Vec<std::ffi::OsString>> {
         with_flag.push("-r".into());
         with_flag.push(root.as_os_str().to_owned());
         if cli::command().try_get_matches_from(&with_flag).is_ok() {
-            return Ok(with_flag);
+            return Ok((with_flag, None));
         }
     }
-    ensure_leading_root(&root, &arguments)?;
-    std::env::set_current_dir(&root)
-        .with_context(|| format!("Could not enter {}", root.display()))?;
-    Ok(arguments)
+    Ok((arguments, Some(root)))
 }
 
 /// Makes sure the folder of a leading `-r` is there to enter. `init` makes a
@@ -613,5 +641,58 @@ mod startup_policy_tests {
             .push(std::path::PathBuf::from("mcp_config.json"));
         let wired = format_mcp_auto_notice(&reg, exe, false).unwrap();
         assert!(wired.contains("registered renium MCP server in mcp_config.json"));
+    }
+
+    #[test]
+    fn leading_root_survives_prepended_place_and_daemon_flags() {
+        let raw: Vec<std::ffi::OsString> = [
+            "rbx",
+            "--place",
+            "125532626377090",
+            "-r",
+            "scratch/main_proj",
+            "in",
+            "Workspace",
+        ]
+        .into_iter()
+        .map(std::ffi::OsString::from)
+        .collect();
+        let (rewritten, root) = rewrite_leading_root_args(raw).unwrap();
+        assert_eq!(root, None);
+        let rendered: Vec<String> = rewritten
+            .iter()
+            .map(|value| value.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            rendered,
+            [
+                "rbx",
+                "--place",
+                "125532626377090",
+                "in",
+                "Workspace",
+                "-r",
+                "scratch/main_proj",
+            ]
+        );
+        assert!(cli::command().try_get_matches_from(&rewritten).is_ok());
+
+        let equals_form: Vec<std::ffi::OsString> = [
+            "rbx",
+            "--daemon=test",
+            "--place=123",
+            "--root=scratch/other",
+            "status",
+        ]
+        .into_iter()
+        .map(std::ffi::OsString::from)
+        .collect();
+        let (rewritten, root) = rewrite_leading_root_args(equals_form).unwrap();
+        assert_eq!(root, Some(std::path::PathBuf::from("scratch/other")));
+        let rendered: Vec<String> = rewritten
+            .iter()
+            .map(|value| value.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(rendered, ["rbx", "--daemon=test", "--place=123", "status"]);
     }
 }

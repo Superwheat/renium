@@ -537,7 +537,14 @@ fn automation_batch(context: &automation::BoundContext, parameters: &Value) -> R
     })
 }
 
+fn is_pid_studio_close(operation: u16, parameters: &Value) -> bool {
+    operation == op::STUDIO_CLOSE && parameters.get("pid").and_then(Value::as_u64).is_some()
+}
+
 fn automation_requires_runtime(operation: u16, parameters: &Value) -> bool {
+    if is_pid_studio_close(operation, parameters) {
+        return false;
+    }
     automation::opcode_by_id(operation).is_ok_and(|operation| operation.runtime)
         || matches!(operation, op::SET_PROPERTY | op::REMOVE)
             && parameters.get("editor").and_then(Value::as_bool) == Some(true)
@@ -1105,6 +1112,83 @@ fn prepare_studios_for_update(_parameters: &Value, _bridge: &BridgeServer) -> Re
 }
 
 #[cfg(any(windows, target_os = "macos"))]
+fn validate_unconnected_close_pid(
+    pid: u32,
+    local_action: Option<&str>,
+    running_studio_pids: &[u32],
+) -> Result<()> {
+    if local_action != Some("terminate") {
+        bail!("Studio (pid {pid}) has no connected bridge; pass --terminate to close it");
+    }
+    if !running_studio_pids.contains(&pid) {
+        bail!("No running Roblox Studio process with pid {pid}");
+    }
+    Ok(())
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+fn close_studio_by_pid(
+    pid: u32,
+    parameters: &Value,
+    state: &automation::State,
+    bridge: &BridgeServer,
+) -> Result<Value> {
+    let local_action = parameters.get("localAction").and_then(Value::as_str);
+    if let Some(studio) = connected_edit_studios(bridge)
+        .into_iter()
+        .find(|studio| studio.pid == pid)
+    {
+        if studio.local && studio.target.file.is_none() && local_action != Some("terminate") {
+            bail!(
+                "Renium could not determine how to reopen this Studio place, so it was not closed"
+            );
+        }
+        if studio.local && !matches!(local_action, Some("saveAndClose" | "terminate")) {
+            bail!(
+                "Closing a local Studio place requires --save or --terminate so Renium never guesses whether to keep unsaved work"
+            );
+        }
+        let affected = state.contexts_for_runtime(&studio.runtime_id);
+        if !affected.is_empty() {
+            let stop = crate::app::profile::span("close Studio: stop Live Sync");
+            for affected_context in &affected {
+                state.live_sync().stop(affected_context.id);
+            }
+            drop(stop);
+        }
+        if studio.local && local_action == Some("saveAndClose") {
+            save_local_studio(&studio, bridge)?;
+        }
+        for affected_context in &affected {
+            state.remember_studio_target(affected_context, studio.target.clone());
+            state.clear_studio_launch(affected_context);
+        }
+        let end = crate::app::profile::span("close Studio: end its process");
+        input_inject::terminate_studio_process(studio.pid)?;
+        drop(end);
+        let _retire = crate::app::profile::span("close Studio: retire its runtime");
+        bridge.retire_runtime(&studio.runtime_id);
+        for affected_context in &affected {
+            state.clear_context_runtime(affected_context.id);
+        }
+        return Ok(json!({
+            "closed": true,
+            "pid": studio.pid,
+            "reopenTarget": studio.target,
+        }));
+    }
+    let running_pids: Vec<u32> = crate::studio::diagnosis::studio_processes()
+        .into_iter()
+        .map(|process| process.pid)
+        .collect();
+    validate_unconnected_close_pid(pid, local_action, &running_pids)?;
+    let end = crate::app::profile::span("close Studio: end its process");
+    input_inject::terminate_studio_process(pid)?;
+    drop(end);
+    Ok(json!({ "closed": true, "pid": pid, "connected": false }))
+}
+
+#[cfg(any(windows, target_os = "macos"))]
 fn close_studio(
     context: &automation::BoundContext,
     parameters: &Value,
@@ -1112,6 +1196,10 @@ fn close_studio(
     bridge: &BridgeServer,
     bridge_wait_seconds: f64,
 ) -> Result<Value> {
+    if let Some(raw_pid) = parameters.get("pid").and_then(Value::as_u64) {
+        let pid = u32::try_from(raw_pid).context("Studio pid out of range")?;
+        return close_studio_by_pid(pid, parameters, state, bridge);
+    }
     let _selection = select_bridge_context(context, bridge);
     let find = crate::app::profile::span("close Studio: find its process and place");
     bridge.wait_for_target(bridge_wait_seconds, BridgeTarget::Edit)?;
@@ -4226,16 +4314,28 @@ fn automation_execute_request_inner(
                 );
             }
             let disconnected_open = operation.id == op::STUDIO_OPEN
+                || is_pid_studio_close(operation.id, &request.p)
                 || operation.id == op::REVIEW_PREPARE
                     && request.p.get("op").and_then(Value::as_u64)
                         == Some(u64::from(op::STUDIO_OPEN))
+                || operation.id == op::REVIEW_PREPARE
+                    && request.p.get("op").and_then(Value::as_u64)
+                        == Some(u64::from(op::STUDIO_CLOSE))
+                    && request
+                        .p
+                        .get("p")
+                        .and_then(|inner| inner.get("pid"))
+                        .and_then(Value::as_u64)
+                        .is_some()
                 || operation.id == op::REVIEW_APPLY
                     && request
                         .p
                         .get("reviewId")
                         .and_then(Value::as_str)
-                        .and_then(|id| state.review_operation(id))
-                        == Some(op::STUDIO_OPEN);
+                        .is_some_and(|id| {
+                            state.review_operation(id) == Some(op::STUDIO_OPEN)
+                                || state.review_is_pid_close(id)
+                        });
             let requires_connected_runtime = automation_requires_runtime(operation.id, &request.p)
                 || operation.id == op::REVIEW_APPLY
                     && state
@@ -7926,5 +8026,24 @@ mod tests {
             &transient
         ));
         assert!(!automation_retry_is_safe(op::PUSH, &json!({}), &transient));
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn unconnected_close_by_pid_requires_terminate_and_studio_pid() {
+        let no_term = validate_unconnected_close_pid(35716, None, &[35716])
+            .unwrap_err()
+            .to_string();
+        assert!(no_term.contains("--terminate"), "{no_term}");
+
+        let not_studio = validate_unconnected_close_pid(99999, Some("terminate"), &[19776, 35716])
+            .unwrap_err()
+            .to_string();
+        assert!(
+            not_studio.contains("No running Roblox Studio process with pid 99999"),
+            "{not_studio}"
+        );
+
+        assert!(validate_unconnected_close_pid(35716, Some("terminate"), &[19776, 35716]).is_ok());
     }
 }

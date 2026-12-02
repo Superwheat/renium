@@ -2403,6 +2403,11 @@ pub(super) fn category_help(category: &str) -> String {
             "Paged actions: -l N returns N items in total (100 per request), --all follows every page, --pages N stops after N; \"more\": true means another page exists.\n",
         );
     }
+    if category == "config" {
+        text.push_str(
+            "\nCommon REPOSITORY values: UniverseConfig (the experience's Config table).\n",
+        );
+    }
     if category == "place" {
         text.push_str(
             "\nPublishing validates the exact file bytes before upload (also for versionType=Saved). Before uploading, verify EditableImage, EditableMesh, PartOperation/UnionOperation, SurfaceAppearance and BaseWrap subclasses are unchanged from the destination. If changed or unverified, use Studio publishing: rbx publish. Renium does not perform that comparison or reject these types merely for being present. Local checks do not prove engine loading or player joins. For a local dry run, use rbx publish --open-cloud --file FILE --universe ID --place-id ID --dry-run. See RENIUM/publishing.md.\n",
@@ -3621,5 +3626,11 @@ mod tests {
         );
         assert_eq!(task["state"], "COMPLETE");
         assert_eq!(task["logs"][0]["messages"][0], "ok");
+    }
+
+    #[test]
+    fn config_category_help_names_universe_config_repository() {
+        let help = category_help("config");
+        assert!(help.contains("UniverseConfig"), "{help}");
     }
 }

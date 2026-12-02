@@ -64,7 +64,7 @@ fn tool() -> Value {
     let arguments = json!({"type": "array", "items": {"type": "string"}});
     json!({
         "name": "rbx",
-        "description": "Renium's `rbx` command for Roblox Studio. Pass the arguments as a list; read RENIUM.md in the project for the commands.",
+        "description": "Renium's `rbx` command for Roblox Studio. Prefer `steps` + `place` to batch multi-step work in one call; skip `status`/`cs`/`lst`. See RENIUM.md.",
         // One small tool: clients that defer MCP tools behind a search load
         // it with the session, so the first command needs no lookup turn.
         "_meta": {"anthropic/alwaysLoad": true},
@@ -74,12 +74,12 @@ fn tool() -> Value {
                 "args": {
                     "type": "array",
                     "items": {"type": "string"},
-                    "description": "Arguments after rbx, e.g. [\"bs\",\"Workspace\",\"Lobby\",\"-p\",\"Anchored=true\",\"--push\"]",
+                    "description": "Single command after rbx, e.g. [\"bs\",\"Workspace\",\"Lobby\",\"-p\",\"Anchored=true\",\"--push\"]",
                 },
                 "steps": {
                     "type": "array",
                     "items": arguments,
-                    "description": "Instead of args: argument lists run in order as one queue. A failed step stops the queue; a failed search or read does not",
+                    "description": "Preferred: argument lists run in order as one queue (failed writes stop and clean up Play; failed reads continue)",
                 },
                 "stdin": {
                     "type": "string",
@@ -102,6 +102,7 @@ struct Server {
     program: PathBuf,
     base: PathBuf,
     calls: Mutex<HashMap<String, Arc<AtomicBool>>>,
+    single_step_streak: Mutex<usize>,
     #[cfg(windows)]
     job: CommandJob,
 }
@@ -210,9 +211,24 @@ impl Drop for CommandJob {
 }
 
 #[derive(Deserialize)]
+#[serde(untagged)]
+enum StepInput {
+    List(Vec<String>),
+    Object { args: Vec<String> },
+}
+
+impl StepInput {
+    fn into_args(self) -> Vec<String> {
+        match self {
+            Self::List(args) | Self::Object { args } => args,
+        }
+    }
+}
+
+#[derive(Deserialize)]
 struct CallArguments {
     args: Option<Vec<String>>,
-    steps: Option<Vec<Vec<String>>>,
+    steps: Option<Vec<StepInput>>,
     stdin: Option<String>,
     cwd: Option<PathBuf>,
     place: Option<String>,
@@ -237,6 +253,7 @@ impl Server {
             program,
             base,
             calls: Mutex::new(HashMap::new()),
+            single_step_streak: Mutex::new(0),
             #[cfg(windows)]
             job: CommandJob::new().context("Could not create the job for the commands")?,
         })
@@ -357,7 +374,9 @@ impl Server {
             .map_err(|error| (INVALID_PARAMS, format!("Invalid arguments: {error}")))?;
         let steps = match (arguments.args, arguments.steps) {
             (Some(args), None) => vec![args],
-            (None, Some(steps)) if !steps.is_empty() => steps,
+            (None, Some(steps)) if !steps.is_empty() => {
+                steps.into_iter().map(StepInput::into_args).collect()
+            }
             _ => {
                 return Err((
                     INVALID_PARAMS,
@@ -441,6 +460,12 @@ impl Server {
                 }
                 break;
             }
+        }
+        if !failed
+            && let Some(hint) =
+                record_single_step_streak(&mut self.single_step_streak.lock_recover(), &steps)
+        {
+            texts.push(hint.to_string());
         }
         Ok(tool_result(texts, failed))
     }
@@ -647,11 +672,34 @@ fn with_step_place(args: &[String], place: Option<&str>) -> Vec<String> {
     pinned
 }
 
+fn record_single_step_streak(streak: &mut usize, steps: &[Vec<String>]) -> Option<&'static str> {
+    if steps.len() > 1 {
+        *streak = 0;
+        return None;
+    }
+    let first = steps.first()?;
+    let (_, cmd) = step_subcommand(first)?;
+    if matches!(cmd, "help" | "init" | "docs" | "setup" | "update" | "upd") {
+        return None;
+    }
+    *streak += 1;
+    if (*streak).is_multiple_of(4) {
+        Some(
+            "hint: 4 consecutive single-step rbx calls; queue multi-step work in one call with `steps` + `place` instead of one command per turn",
+        )
+    } else {
+        None
+    }
+}
+
 fn step_subcommand(args: &[String]) -> Option<(usize, &str)> {
     let mut index = 0;
     while index < args.len() {
         let token = args[index].as_str();
-        if matches!(token, "--place" | "--project" | "--daemon" | "--fields") {
+        if matches!(
+            token,
+            "--place" | "--project" | "--daemon" | "--fields" | "-r" | "--root" | "--project-root"
+        ) {
             index += 2;
             continue;
         }
@@ -783,5 +831,55 @@ mod tests {
             .recv_timeout(Duration::from_secs(20))
             .expect("the server returns once its input has ended")
             .unwrap();
+    }
+
+    #[test]
+    fn step_subcommand_skips_leading_root_and_batch_hint_fires_on_single_step_streaks() {
+        let stop_with_root: Vec<String> =
+            ["--place", "123", "-r", "scratch/main_proj", "play", "-x"]
+                .into_iter()
+                .map(String::from)
+                .collect();
+        assert_eq!(step_subcommand(&stop_with_root), Some((4, "play")));
+        assert!(is_play_stop_step(&stop_with_root));
+
+        let mut streak = 0usize;
+        let single = vec![vec!["ps".to_string()]];
+        let ignored = vec![vec!["init".to_string()]];
+        let batched = vec![vec!["ck".to_string()], vec!["ps".to_string()]];
+
+        assert!(record_single_step_streak(&mut streak, &single).is_none());
+        assert!(record_single_step_streak(&mut streak, &ignored).is_none());
+        assert!(record_single_step_streak(&mut streak, &single).is_none());
+        assert!(record_single_step_streak(&mut streak, &single).is_none());
+        let hint = record_single_step_streak(&mut streak, &single);
+        assert!(
+            hint.is_some_and(|text| text.contains("steps")),
+            "expected batching hint on 4th single-step call, got {hint:?}"
+        );
+        assert!(record_single_step_streak(&mut streak, &batched).is_none());
+        assert_eq!(streak, 0);
+
+        let wrapped: CallArguments = serde_json::from_value(json!({
+            "place": "123",
+            "steps": [
+                {"args": ["ck", "src/A.luau"]},
+                ["ps", "src/A.luau"]
+            ]
+        }))
+        .unwrap();
+        let normalized: Vec<Vec<String>> = wrapped
+            .steps
+            .unwrap()
+            .into_iter()
+            .map(StepInput::into_args)
+            .collect();
+        assert_eq!(
+            normalized,
+            vec![
+                vec!["ck".to_string(), "src/A.luau".to_string()],
+                vec!["ps".to_string(), "src/A.luau".to_string()],
+            ]
+        );
     }
 }

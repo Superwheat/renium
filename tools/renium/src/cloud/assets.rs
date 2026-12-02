@@ -465,7 +465,13 @@ impl<'a> UploadRoute<'a> {
     fn choose(request: &ImageUpload, bridge: Option<&'a BridgeServer>) -> Result<Self, Failure> {
         let login = |reason: &str| {
             let refused = |error: String| {
-                let text = format!("{reason} the upload goes under the Studio login: {error}");
+                let hint = if request.via.as_deref() == Some("login") {
+                    "; open Studio with `rbx ro` or pass `--key NAME` for Open Cloud upload"
+                } else {
+                    ""
+                };
+                let text =
+                    format!("{reason} the upload goes under the Studio login: {error}{hint}");
                 failure("cloud_auth", text, false, "image-upload")
             };
             let bridge = bridge.ok_or_else(|| refused("no Studio is connected".into()))?;
@@ -537,12 +543,28 @@ impl<'a> UploadRoute<'a> {
     /// Puts the route, the creator and the credential's name in front of
     /// what Roblox answered: a refusal such as "User is moderated" names none
     /// of them.
-    fn refusal(&self, mut refusal: Failure, creator: &str) -> Failure {
+    fn refusal(&self, refusal: Failure, creator: &str) -> Failure {
+        let stored = if matches!(self, Self::OpenCloud(_)) && refusal.0.c == "cloud_auth" {
+            stored_key_names()
+        } else {
+            Vec::new()
+        };
+        self.refusal_with_keys(refusal, creator, &stored)
+    }
+
+    fn refusal_with_keys(
+        &self,
+        mut refusal: Failure,
+        creator: &str,
+        stored_keys: &[String],
+    ) -> Failure {
         refusal.0.m = match self {
-            Self::OpenCloud(auth) => format!(
-                "Open Cloud upload for {creator} with {}: {}",
+            Self::OpenCloud(auth) => format_open_cloud_refusal(
+                creator,
                 auth.name(),
-                refusal.0.m
+                &refusal.0.m,
+                &refusal.0.c,
+                stored_keys,
             ),
             Self::Login(_) => format!(
                 "Upload for {creator} under the Studio login: {}",
@@ -551,6 +573,44 @@ impl<'a> UploadRoute<'a> {
         };
         refusal
     }
+}
+
+pub(super) fn stored_key_names() -> Vec<String> {
+    crate::cloud::keys::list()
+        .ok()
+        .and_then(|value| value.get("keys")?.as_array().cloned())
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| entry.get("name")?.as_str().map(str::to_string))
+        .collect()
+}
+
+fn format_open_cloud_refusal(
+    creator: &str,
+    auth_name: &str,
+    message: &str,
+    code: &str,
+    stored_keys: &[String],
+) -> String {
+    let base = format!("Open Cloud upload for {creator} with {auth_name}: {message}");
+    if code != "cloud_auth" {
+        return base;
+    }
+    let used_stored = auth_name
+        .strip_prefix("the stored default key ")
+        .or_else(|| auth_name.strip_prefix("the stored key "));
+    let alternatives: Vec<&str> = stored_keys
+        .iter()
+        .map(String::as_str)
+        .filter(|name| Some(*name) != used_stored)
+        .collect();
+    if alternatives.is_empty() {
+        return base;
+    }
+    format!(
+        "{base}; pass `--key NAME` to use another stored key (available: {})",
+        alternatives.join(", ")
+    )
 }
 
 /// The JSON a request under the Studio login was answered with.
@@ -983,11 +1043,22 @@ fn a_refused_upload_names_its_route_creator_and_key() {
     };
     let refusal = failure("cloud_auth", answer, false, "image-upload");
     let refusal = UploadRoute::OpenCloud(auth)
-        .refusal(refusal, "user 123456")
+        .refusal_with_keys(refusal, "user 123456", &[])
         .0;
     assert_eq!(
         refusal.m,
         format!("Open Cloud upload for user 123456 with the stored default key studio: {answer}")
     );
     assert_eq!(refusal.c, "cloud_auth");
+
+    let hinted = format_open_cloud_refusal(
+        "group 886981048",
+        "the stored default key baseplate-live",
+        answer,
+        "cloud_auth",
+        &["baseplate-live".to_string(), "hordebound".to_string()],
+    );
+    assert!(hinted.contains("--key NAME"), "{hinted}");
+    assert!(hinted.contains("hordebound"), "{hinted}");
+    assert!(!hinted.contains("available: baseplate-live"), "{hinted}");
 }

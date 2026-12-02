@@ -133,6 +133,12 @@ pub(crate) struct StudioCloseArgs {
         conflicts_with = "save"
     )]
     terminate: bool,
+    #[arg(
+        help = "Close only this Studio process ID (safe when several Studios are open; works for unconnected start-page windows with --terminate)",
+        long,
+        value_name = "PID"
+    )]
+    pid: Option<u32>,
     #[command(flatten)]
     bridge: BridgeConnectionArgs,
 }
@@ -544,10 +550,14 @@ pub(crate) fn studio_close(args: StudioCloseArgs, project: Option<&Path>) -> Res
         (false, true) => Some("terminate"),
         _ => None,
     };
+    let mut parameters = json!({ "localAction": local_action });
+    if let Some(pid) = args.pid {
+        parameters["pid"] = json!(pid);
+    }
     run_daemon(
         op::STUDIO_CLOSE,
         project,
-        json!({ "localAction": local_action }),
+        parameters,
         true,
         Some(&args.bridge),
     )
@@ -686,7 +696,7 @@ fn action(name: &str) -> &'static str {
         "ku" | "key-up" => "key-up",
         "key" | "kp" | "key-press" => "key-press",
         "text" | "type" => "text",
-        "move" => "move",
+        "move" | "hover" => "move",
         "down" | "mouse-down" => "mouse-down",
         "up" | "mouse-up" => "mouse-up",
         "right-down" => "mouse-down",
@@ -769,7 +779,16 @@ fn input_actions(tokens: &[String]) -> Result<Vec<Value>> {
         let command = tokens[index].as_str();
         let kind = action(command);
         if kind.is_empty() {
-            bail!("Unknown input action '{command}'");
+            if let Some((head, _)) = command.split_once(char::is_whitespace)
+                && !action(head).is_empty()
+            {
+                bail!(
+                    "Unknown input action '{command}' (pass each verb and argument as separate tokens, e.g. [\"{head}\", \"...\"])"
+                );
+            }
+            bail!(
+                "Unknown input action '{command}'. Valid actions: click, right-click, move (hover), down, up, drag, scroll-up, scroll-down, key, key-down (kd), key-up (ku), hold, text, wait, wait-for, press, dismiss, stick, trigger"
+            );
         }
         if kind == "dismiss" {
             let mut entry = Map::new();
@@ -877,6 +896,7 @@ fn input_actions(tokens: &[String]) -> Result<Vec<Value>> {
         }
         let mut entry = Map::new();
         entry.insert("action".to_string(), json!(kind));
+        let mut consumed = 2usize;
         match kind {
             "key-down" | "key-up" | "key-press" => {
                 entry.insert("key".to_string(), json!(value));
@@ -893,13 +913,27 @@ fn input_actions(tokens: &[String]) -> Result<Vec<Value>> {
                     entry.insert("text".to_string(), json!(value));
                 }
             },
-            _ => entry.extend(target(value)?),
+            _ => {
+                if matches!(kind, "click" | "move" | "mouse-down" | "mouse-up")
+                    && !value.contains(',')
+                    && let Ok(x) = value.trim().parse::<i32>()
+                    && let Some(y) = tokens
+                        .get(index + 2)
+                        .and_then(|next| next.trim().parse::<i32>().ok())
+                {
+                    entry.insert("x".to_string(), json!(x));
+                    entry.insert("y".to_string(), json!(y));
+                    consumed = 3;
+                } else {
+                    entry.extend(target(value)?);
+                }
+            }
         }
         if matches!(command, "right" | "right-click" | "right-down" | "right-up") {
             entry.insert("button".to_string(), json!("right"));
         }
         actions.push(Value::Object(entry));
-        index += 2;
+        index += consumed;
     }
     Ok(actions)
 }
@@ -1634,5 +1668,31 @@ mod open_check_tests {
             );
         }
         std::fs::remove_dir_all(experience).unwrap();
+    }
+
+    #[test]
+    fn input_actions_supports_hover_split_xy_and_hints_compound_tokens() {
+        let tokens = |items: &[&str]| items.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+        let parsed = input_actions(&tokens(&["hover", "Shop.Btn", "click", "1575", "86"])).unwrap();
+        assert_eq!(
+            parsed,
+            vec![
+                json!({ "action": "move", "path": "Shop.Btn" }),
+                json!({ "action": "click", "x": 1575, "y": 86 }),
+            ]
+        );
+
+        let compound = input_actions(&tokens(&["wait 0.2"]))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            compound.contains("Unknown input action 'wait 0.2'"),
+            "{compound}"
+        );
+        assert!(compound.contains("separate tokens"), "{compound}");
+
+        let unknown = input_actions(&tokens(&["jump"])).unwrap_err().to_string();
+        assert!(unknown.contains("Unknown input action 'jump'"), "{unknown}");
+        assert!(unknown.contains("Valid actions:"), "{unknown}");
     }
 }

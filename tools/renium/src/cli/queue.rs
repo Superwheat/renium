@@ -3,13 +3,38 @@ use clap::Parser;
 
 use super::{Cli, Commands};
 
-/// The arguments without a leading `--daemon NAME` and project root, which
+/// The arguments without leading global flags and a leading project root, which
 /// the entry point takes off before the command line is parsed.
 fn without_leading_root(mut args: &[String]) -> &[String] {
     loop {
         args = match args {
-            [flag, _, rest @ ..] if flag == "--daemon" => rest,
-            [flag, rest @ ..] if flag.starts_with("--daemon=") => rest,
+            [flag, _, rest @ ..]
+                if matches!(
+                    flag.as_str(),
+                    "--daemon"
+                        | "--place"
+                        | "--project"
+                        | "--log-level"
+                        | "--color"
+                        | "--output-mode"
+                        | "--fields"
+                ) =>
+            {
+                rest
+            }
+            [flag, rest @ ..]
+                if flag.starts_with("--daemon=")
+                    || flag.starts_with("--place=")
+                    || flag.starts_with("--project=")
+                    || flag.starts_with("--log-level=")
+                    || flag.starts_with("--color=")
+                    || flag.starts_with("--output-mode=")
+                    || flag.starts_with("--fields=")
+                    || matches!(flag.as_str(), "--yes" | "--backtrace" | "--verbose")
+                    || (flag.starts_with("-v") && flag[1..].bytes().all(|b| b == b'v')) =>
+            {
+                rest
+            }
             [flag, _, rest @ ..] if matches!(flag.as_str(), "-r" | "--root" | "--project-root") => {
                 return rest;
             }
@@ -74,6 +99,24 @@ mod tests {
         assert!(lookup(&["in", "Workspace", "Lobby.Door", "-F", "props"]));
         assert!(lookup(&["co", "--server", "--level", "error"]));
         assert!(lookup(&["-r", "places/lobby", "sr", "Main"]));
+        assert!(lookup(&[
+            "--place",
+            "125532626377090",
+            "-r",
+            "scratch/main_proj",
+            "bg",
+            "StarterGui",
+        ]));
+        assert!(lookup(&[
+            "--place",
+            "125532626377090",
+            "-r",
+            "scratch/main_proj",
+            "in",
+            "Workspace",
+            "-F",
+            "props",
+        ]));
         assert!(lookup(&[
             "--daemon",
             "bench",

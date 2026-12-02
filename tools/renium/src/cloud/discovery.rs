@@ -832,9 +832,15 @@ pub(crate) fn fetch_command(
         .and_then(Value::as_str)
         .filter(|value| !value.is_empty());
     let Some(location) = location.filter(|_| (200..300).contains(&status)) else {
-        if status == 403 || status == 401 {
+        if asset_delivery_is_unauthorized(status, delivery.get("body")) {
+            let stored = super::assets::stored_key_names();
+            let available = if stored.is_empty() {
+                String::new()
+            } else {
+                format!(" (stored keys: {})", stored.join(", "))
+            };
             bail!(
-                "This API key may not read place {place_id} ({name}); use a key created for that experience or its group: `rbx oc key add NAME`, then `--key NAME`"
+                "This API key may not read place {place_id} ({name}); use a key created for that experience or its group: `rbx oc key add NAME`, then `--key NAME`{available}"
             );
         }
         bail!(
@@ -893,6 +899,28 @@ pub(crate) fn fetch_command(
         result["imported"] = json!(true);
     }
     Ok(result)
+}
+
+fn asset_delivery_is_unauthorized(status: u64, body: Option<&Value>) -> bool {
+    if matches!(status, 401 | 403) {
+        return true;
+    }
+    body.and_then(|value| value.get("errors"))
+        .and_then(Value::as_array)
+        .is_some_and(|errors| {
+            errors.iter().any(|entry| {
+                matches!(entry.get("code").and_then(Value::as_u64), Some(401 | 403))
+                    || entry
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .is_some_and(|message| {
+                            let lower = message.to_ascii_lowercase();
+                            lower.contains("not authorized")
+                                || lower.contains("unauthorized")
+                                || lower.contains("permission")
+                        })
+            })
+        })
 }
 
 fn import_into(root: &Path, place: &Path) -> Result<()> {
@@ -1090,5 +1118,27 @@ mod tests {
             "Drift-Tag-Reloaded.rbxl"
         );
         assert_eq!(file_name_for("🏘️", 42), "place-42.rbxl");
+    }
+
+    #[test]
+    fn asset_delivery_http_200_error_409_is_recognized_as_unauthorized() {
+        let body = json!({
+            "assetTypeId": 0,
+            "errors": [{
+                "code": 409,
+                "customErrorCode": 1,
+                "message": "User is not authorized to access Asset."
+            }]
+        });
+        assert!(asset_delivery_is_unauthorized(200, Some(&body)));
+        assert!(asset_delivery_is_unauthorized(403, None));
+        assert!(!asset_delivery_is_unauthorized(
+            200,
+            Some(&json!({"errors": [{"code": 404, "message": "Asset not found"}]}))
+        ));
+        assert!(!asset_delivery_is_unauthorized(
+            200,
+            Some(&json!({"errors": [{"code": 409, "message": "Version conflict"}]}))
+        ));
     }
 }

@@ -947,6 +947,16 @@ fn edit_distance(a: &str, b: &str) -> usize {
     previous[b.len()]
 }
 
+fn common_command_hints(name: &str) -> &'static [&'static str] {
+    match name {
+        "cap" | "ca" | "shot" | "screenshot" | "snap" => &["sc"],
+        "ex" | "exec" | "eval" | "run" | "luau" => &["l", "lc"],
+        "e" => &["se", "l"],
+        "x" => &["sx", "play"],
+        _ => &[],
+    }
+}
+
 /// The error for a command name Renium does not know, with clap's closest
 /// matches and where to look next.
 pub(crate) fn unknown_command_error(path: &[String]) -> anyhow::Error {
@@ -958,7 +968,19 @@ pub(crate) fn unknown_command_error(path: &[String]) -> anyhow::Error {
         .chain(parents.iter().map(String::as_str))
         .collect::<Vec<_>>()
         .join(" ");
-    let suggestions = closest_subcommands(parents, name);
+    let curated = if parents.is_empty() {
+        common_command_hints(name)
+            .iter()
+            .map(|hint| (*hint).to_string())
+            .collect::<Vec<_>>()
+    } else {
+        Vec::new()
+    };
+    let suggestions = if curated.is_empty() {
+        closest_subcommands(parents, name)
+    } else {
+        curated
+    };
     let did_you_mean = match suggestions.as_slice() {
         [] => String::new(),
         [one] => format!("; did you mean '{one}'?"),
@@ -1030,6 +1052,58 @@ mod tests {
             distant.starts_with("Unknown command 'zzzzzzzz'. rbx --help"),
             "{distant}"
         );
+        let cap = unknown_command_error(&["cap".to_string()]).to_string();
+        assert!(
+            cap.starts_with("Unknown command 'cap'; did you mean 'sc'?"),
+            "{cap}"
+        );
+        let ex = unknown_command_error(&["ex".to_string()]).to_string();
+        assert!(
+            ex.starts_with("Unknown command 'ex'; did you mean one of 'l', 'lc'?"),
+            "{ex}"
+        );
+    }
+
+    #[test]
+    fn lc_accepts_dash_p_player_flag_and_sx_accepts_pid() {
+        match parse(&["lc", "-p", "1", "return 1"]).unwrap() {
+            Commands::ExecuteClientLuau(args) => {
+                let resolved = args.into_luau_args().unwrap();
+                assert_eq!(resolved.code.as_deref(), Some("return 1"));
+                assert_eq!(resolved.player.as_deref(), Some("1"));
+            }
+            _ => unreachable!(),
+        }
+        match parse(&["lc", "return 2", "-p", "2"]).unwrap() {
+            Commands::ExecuteClientLuau(args) => {
+                let resolved = args.into_luau_args().unwrap();
+                assert_eq!(resolved.code.as_deref(), Some("return 2"));
+                assert_eq!(resolved.player.as_deref(), Some("2"));
+            }
+            _ => unreachable!(),
+        }
+        match parse(&["lc", "-f", "probe.luau", "-p", "1"]).unwrap() {
+            Commands::ExecuteClientLuau(args) => {
+                let resolved = args.into_luau_args().unwrap();
+                assert_eq!(
+                    resolved.file.as_deref(),
+                    Some(std::path::Path::new("probe.luau"))
+                );
+                assert_eq!(resolved.player.as_deref(), Some("1"));
+            }
+            _ => unreachable!(),
+        }
+        match parse(&["lc", "-p", "1", "return 1", "2"]).unwrap() {
+            Commands::ExecuteClientLuau(args) => {
+                let err = args.into_luau_args().err().unwrap().to_string();
+                assert!(err.contains("Specify the client player once"), "{err}");
+            }
+            _ => unreachable!(),
+        }
+        assert!(matches!(
+            parse(&["sx", "--terminate", "--pid", "35716"]).unwrap(),
+            Commands::StudioClose(_)
+        ));
     }
 
     #[test]
@@ -1530,6 +1604,13 @@ pub(super) struct ExecuteClientLuauArgs {
     #[arg(hide = true)]
     pub(super) unexpected: Vec<String>,
     #[arg(
+        help = "Play client by name, index or runtimeId (same as positional PLAYER)",
+        short = 'p',
+        long = "player",
+        value_name = "PLAYER"
+    )]
+    pub(super) player_flag: Option<String>,
+    #[arg(
         help = "Luau file to run instead of CODE",
         short,
         long,
@@ -1569,11 +1650,15 @@ impl ExecuteClientLuauArgs {
     /// `--collect NAME` or `-f PATH`. Misplaced values are rejected with a
     /// corrected command instead of running a player index as code.
     pub(super) fn into_luau_args(mut self) -> anyhow::Result<ExecuteLuauArgs> {
-        let player_hint = [self.player.as_deref(), self.code.as_deref()]
-            .into_iter()
-            .flatten()
-            .find(|value| is_player_index(value))
-            .unwrap_or("1");
+        let player_hint = [
+            self.player_flag.as_deref(),
+            self.player.as_deref(),
+            self.code.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .find(|value| is_player_index(value))
+        .unwrap_or("1");
         if let Some(file) = self.file.as_deref() {
             let looks_like_code = |value: &str| {
                 value == "-" || value.contains(|c: char| c.is_whitespace() || "()=".contains(c))
@@ -1587,14 +1672,25 @@ impl ExecuteClientLuauArgs {
                     file.display()
                 );
             }
-            self.player = self.code.take();
+            if self.player_flag.is_some() && self.code.is_some() {
+                anyhow::bail!(
+                    "Specify the client player once (either -p PLAYER or positional PLAYER): rbx lc -f {} {player_hint}",
+                    file.display()
+                );
+            }
+            self.player = self.player_flag.take().or_else(|| self.code.take());
         } else if let Some(name) = self.runner.collect.as_deref() {
             if self.player.is_some() || !self.unexpected.is_empty() {
                 anyhow::bail!(
                     "--collect takes no code, only NAME and an optional PLAYER: rbx lc --collect {name} {player_hint}"
                 );
             }
-            self.player = self.code.take();
+            if self.player_flag.is_some() && self.code.is_some() {
+                anyhow::bail!(
+                    "Specify the client player once (either -p PLAYER or positional PLAYER): rbx lc --collect {name} {player_hint}"
+                );
+            }
+            self.player = self.player_flag.take().or_else(|| self.code.take());
         } else {
             let example = match self.runner.detach.as_deref() {
                 Some(name) => format!("rbx lc --detach {name} \"CODE\" {player_hint}"),
@@ -1607,6 +1703,14 @@ impl ExecuteClientLuauArgs {
                 anyhow::bail!(
                     "lc takes CODE and an optional PLAYER; unexpected extra argument {extra:?} (quote the whole code as one argument): {example}"
                 );
+            }
+            if self.player_flag.is_some() && self.player.is_some() {
+                anyhow::bail!(
+                    "Specify the client player once (either -p PLAYER or positional PLAYER): {example}"
+                );
+            }
+            if self.player.is_none() {
+                self.player = self.player_flag.take();
             }
         }
         Ok(ExecuteLuauArgs {

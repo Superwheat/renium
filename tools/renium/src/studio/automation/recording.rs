@@ -1332,6 +1332,24 @@ fn shown_by_window(
     bail!("The fast capture returned a picture the window does not show")
 }
 
+fn validate_recording_output_path(output: &Path) -> Result<()> {
+    let ext = output.extension().and_then(|value| value.to_str());
+    if ext.is_some_and(|value| value.eq_ignore_ascii_case("mp4")) {
+        return Ok(());
+    }
+    if ext.is_some_and(|value| {
+        matches!(
+            value.to_ascii_lowercase().as_str(),
+            "png" | "jpg" | "jpeg" | "webp" | "bmp"
+        )
+    }) {
+        bail!(
+            "Invalid record-start output; expected a .mp4 path (rs records video; use `rbx sc` for screenshots)"
+        );
+    }
+    bail!("Invalid record-start output; expected a .mp4 path")
+}
+
 pub(crate) fn start(
     parameters: &Value,
     bridge: &BridgeServer,
@@ -1397,13 +1415,7 @@ pub(crate) fn start(
     } else {
         base.join(output)
     };
-    if !output
-        .extension()
-        .and_then(|value| value.to_str())
-        .is_some_and(|value| value.eq_ignore_ascii_case("mp4"))
-    {
-        bail!("Invalid record-start output; expected a .mp4 path");
-    }
+    validate_recording_output_path(&output)?;
     if let Some(parent) = output.parent() {
         fs::create_dir_all(parent)
             .with_context(|| format!("Failed to create {}", parent.display()))?;
@@ -2425,5 +2437,19 @@ mod tests {
             assert!(silenced_after > silenced_before);
         }
         Ok(())
+    }
+
+    #[test]
+    fn recording_output_validation_hints_sc_for_image_paths() {
+        assert!(validate_recording_output_path(Path::new("clip.mp4")).is_ok());
+        let png = validate_recording_output_path(Path::new("shot.png"))
+            .unwrap_err()
+            .to_string();
+        assert!(png.contains("expected a .mp4 path"), "{png}");
+        assert!(png.contains("rbx sc"), "{png}");
+        let other = validate_recording_output_path(Path::new("clip.avi"))
+            .unwrap_err()
+            .to_string();
+        assert_eq!(other, "Invalid record-start output; expected a .mp4 path");
     }
 }

@@ -873,6 +873,8 @@ pub(crate) fn bind_scope(operation: u16, parameters: &Value) -> Value {
         automation::op::PLACE_ADD | automation::op::PLACE_RENAME | automation::op::PLACE_REORDER
     );
     let opening = operation == automation::op::STUDIO_OPEN;
+    let closing_by_pid = operation == automation::op::STUDIO_CLOSE
+        && parameters.get("pid").and_then(Value::as_u64).is_some();
     let text = |key: &str| {
         parameters
             .get(key)
@@ -886,8 +888,8 @@ pub(crate) fn bind_scope(operation: u16, parameters: &Value) -> Value {
         _ => None,
     };
     json!({
-        "place": place_filter().filter(|_| !names("pin") || names("file")),
-        "projectOnly": experience_only || names("file") || names("place") || names("pin"),
+        "place": place_filter().filter(|_| !closing_by_pid && (!names("pin") || names("file"))),
+        "projectOnly": experience_only || closing_by_pid || names("file") || names("place") || names("pin"),
         "experienceOnly": experience_only,
         "opens": opens,
         "check": opening && parameters.get("check").and_then(Value::as_bool) == Some(true),

@@ -480,6 +480,48 @@ fn action_range(first: usize, last: usize) -> String {
     }
 }
 
+fn mouse_key_hint(action: &InputAction, message: &str) -> &'static str {
+    if !matches!(
+        action.action,
+        InputActionKind::MouseDown | InputActionKind::MouseUp
+    ) || !message.contains("matched nothing under")
+    {
+        return "";
+    }
+    let Some(path) = action.path.as_deref() else {
+        return "";
+    };
+    if path.contains('.') {
+        return "";
+    }
+    let lower = path.to_ascii_lowercase();
+    let looks_like_key = (lower.len() == 1 && lower.bytes().all(|b| b.is_ascii_alphanumeric()))
+        || matches!(
+            lower.as_str(),
+            "space"
+                | "shift"
+                | "lshift"
+                | "rshift"
+                | "ctrl"
+                | "control"
+                | "alt"
+                | "tab"
+                | "enter"
+                | "return"
+                | "esc"
+                | "escape"
+                | "up"
+                | "down"
+                | "left"
+                | "right"
+        );
+    if looks_like_key {
+        " (for keyboard keys use key-down / kd, key-up / ku, or hold — `down`/`up` are mouse buttons)"
+    } else {
+        ""
+    }
+}
+
 /// A refused click's message for a request of several actions: which action
 /// stopped the list, which ones ran before it and which did not run.
 fn stopped_chain_message(message: &str, step: usize, actions: &[InputAction]) -> String {
@@ -493,24 +535,32 @@ fn stopped_chain_message(message: &str, step: usize, actions: &[InputAction]) ->
             action_range(step + 1, total)
         ),
     };
+    let action = &actions[step - 1];
+    let hint = mouse_key_hint(action, message);
     format!(
-        "Action {step} of {total} ({}) failed; {progress}: {message}",
-        action_label(&actions[step - 1])
+        "Action {step} of {total} ({}) failed; {progress}: {message}{hint}",
+        action_label(action)
     )
 }
 
 /// Names the action a client refused in a list of several; any other error,
 /// and the refusal of a single action, passes through unchanged.
 fn stopped_chain_error(error: anyhow::Error, actions: &[InputAction]) -> anyhow::Error {
-    let stopped = error
-        .downcast_ref::<VirtualInputFailure>()
-        .and_then(|failure| Some((failure.step?, failure.message.as_str())))
-        .filter(|(step, _)| actions.len() > 1 && (1..=actions.len()).contains(step))
-        .map(|(step, message)| stopped_chain_message(message, step, actions));
-    match stopped {
-        Some(message) => anyhow!(message),
-        None => error,
+    if let Some(failure) = error.downcast_ref::<VirtualInputFailure>() {
+        if actions.len() == 1 {
+            let hint = mouse_key_hint(&actions[0], &failure.message);
+            if !hint.is_empty() {
+                return anyhow!("{}{hint}", failure.message);
+            }
+        }
+        if let Some(step) = failure.step
+            && actions.len() > 1
+            && (1..=actions.len()).contains(&step)
+        {
+            return anyhow!(stopped_chain_message(&failure.message, step, actions));
+        }
     }
+    error
 }
 
 fn action_position(
@@ -2423,5 +2473,47 @@ mod tests {
         ] {
             assert!(resolve_gamepad_action(&bad).is_err());
         }
+    }
+
+    #[test]
+    fn mouse_down_on_single_key_name_suggests_key_down() {
+        let down_w = InputAction {
+            action: InputActionKind::MouseDown,
+            key: None,
+            text: None,
+            path: Some("w".to_string()),
+            to_path: None,
+            button: None,
+            x: None,
+            y: None,
+            to_x: None,
+            to_y: None,
+            ms: None,
+            stick: None,
+            trigger: None,
+            axis_x: None,
+            axis_y: None,
+            value: None,
+        };
+        let wait = InputAction {
+            action: InputActionKind::Wait,
+            ms: Some(100),
+            ..down_w.clone()
+        };
+        let message = stopped_chain_message(
+            "Path segment 'w' matched nothing under w",
+            1,
+            &[down_w.clone(), wait.clone()],
+        );
+        assert!(message.contains("key-down / kd"), "{message}");
+
+        let mut gui_down = down_w;
+        gui_down.path = Some("Shop.BuyBtn".to_string());
+        let gui_msg = stopped_chain_message(
+            "Path segment 'BuyBtn' matched nothing under Shop.BuyBtn",
+            1,
+            &[gui_down, wait],
+        );
+        assert!(!gui_msg.contains("key-down / kd"), "{gui_msg}");
     }
 }

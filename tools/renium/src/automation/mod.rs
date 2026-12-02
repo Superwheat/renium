@@ -586,6 +586,16 @@ impl State {
         }
     }
 
+    #[cfg(any(windows, target_os = "macos"))]
+    pub fn contexts_for_runtime(&self, runtime_id: &str) -> Vec<BoundContext> {
+        self.contexts
+            .lock_recover()
+            .values()
+            .filter(|context| context.runtime_id.as_deref() == Some(runtime_id))
+            .cloned()
+            .collect()
+    }
+
     pub fn attach_context_runtime(
         &self,
         id: u64,
@@ -765,6 +775,21 @@ impl State {
             .get(id)
             .filter(|review| review.created.elapsed() <= REVIEW_TTL)
             .map(|review| review.operation)
+    }
+
+    pub fn review_is_pid_close(&self, id: &str) -> bool {
+        self.reviews
+            .lock_recover()
+            .get(id)
+            .filter(|review| review.created.elapsed() <= REVIEW_TTL)
+            .is_some_and(|review| {
+                review.operation == op::STUDIO_CLOSE
+                    && review
+                        .parameters
+                        .get("pid")
+                        .and_then(Value::as_u64)
+                        .is_some()
+            })
     }
 
     pub fn reject_review(&self, id: &str) -> bool {
@@ -952,5 +977,32 @@ mod tests {
         state.remember_studio_launch(&context, target.clone(), json!({ "pid": 0 }));
 
         assert!(state.recent_studio_launch(&context, &target).is_none());
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn contexts_for_runtime_finds_only_bound_matching_contexts() {
+        let state = State::default();
+        let make = |n, runtime: Option<&str>| BoundContext {
+            id: 0,
+            initialized: true,
+            project: format!("p{n}"),
+            root: format!("root-{n}"),
+            experience: "exp".to_string(),
+            source: "src".to_string(),
+            resource_lease: None,
+            place_id: None,
+            game_id: None,
+            selector: String::new(),
+            runtime_id: runtime.map(str::to_string),
+            plugin_build: None,
+            fingerprint: format!("fp{n}"),
+        };
+        let attached = state.insert_context(make(1, Some("rt-a")));
+        let _other = state.insert_context(make(2, Some("rt-b")));
+        let _project_only = state.insert_context(make(3, None));
+        let matched = state.contexts_for_runtime("rt-a");
+        assert_eq!(matched.len(), 1);
+        assert_eq!(matched[0].id, attached.id);
     }
 }
