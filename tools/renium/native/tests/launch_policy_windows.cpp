@@ -2,20 +2,33 @@
 // showing windows, or changing user focus.
 #include <Windows.h>
 #include <CommCtrl.h>
+#include <cstdint>
 #include <cstdio>
 #include <cwchar>
 
 static DWORD observedForegroundPid = 0;
 static const wchar_t* observedForegroundClass = L"Chrome_WidgetWin_1";
+static const wchar_t* observedCursorRootClass = L"Chrome_WidgetWin_1";
+static const wchar_t* observedWinEventClass = L"Chrome_WidgetWin_1";
 static bool observedUserInput = false;
 static DWORD observedSendMessageFlags = ISMEX_NOSEND;
 static ULONGLONG observedTime = 1000;
+static DWORD observedLastInputTime = 0;
+static bool observedWinKeyHeld = false;
 static LONG_PTR observedWindowStyle = 0;
 static int subclassCalls = 0;
 static int removeSubclassCalls = 0;
+static bool invokeShowDuringSysCommand = false;
+static bool observedSysCommandAllowed = false;
 
-static ULONGLONG WINAPI fakeTickCount() { return observedTime; }
-static HWND fakeForeground() { return observedForegroundPid ? reinterpret_cast<HWND>(1) : nullptr; }
+static HWND const kForegroundHwnd = reinterpret_cast<HWND>(1);
+static HWND const kCursorChildHwnd = reinterpret_cast<HWND>(21);
+static HWND const kCursorRootHwnd = reinterpret_cast<HWND>(22);
+static HWND const kWinEventHwnd = reinterpret_cast<HWND>(23);
+
+static ULONGLONG WINAPI fakeTickCount64() { return observedTime; }
+static DWORD WINAPI fakeTickCount() { return static_cast<DWORD>(observedTime); }
+static HWND fakeForeground() { return observedForegroundPid ? kForegroundHwnd : nullptr; }
 static DWORD fakeWindowProcess(HWND window, DWORD* pid)
 {
     *pid = window ? observedForegroundPid : 0;
@@ -23,9 +36,18 @@ static DWORD fakeWindowProcess(HWND window, DWORD* pid)
 }
 static int WINAPI fakeGetClassName(HWND window, LPWSTR buffer, int maxCount)
 {
-    if (!window || !observedForegroundClass || maxCount <= 0)
+    if (!window || maxCount <= 0)
         return 0;
-    wcsncpy_s(buffer, static_cast<size_t>(maxCount), observedForegroundClass, _TRUNCATE);
+    const wchar_t* name = observedForegroundClass;
+    if (window == kCursorRootHwnd)
+        name = observedCursorRootClass;
+    else if (window == kCursorChildHwnd)
+        name = L"Windows.UI.Input.InputSite.WindowClass";
+    else if (window == kWinEventHwnd)
+        name = observedWinEventClass;
+    if (!name)
+        return 0;
+    wcsncpy_s(buffer, static_cast<size_t>(maxCount), name, _TRUNCATE);
     return static_cast<int>(wcslen(buffer));
 }
 static DWORD WINAPI fakeInSendMessageEx(LPVOID) { return observedSendMessageFlags; }
@@ -39,8 +61,34 @@ static BOOL fakeInputSource(INPUT_MESSAGE_SOURCE* source)
     }
     return TRUE;
 }
+static BOOL WINAPI fakeGetLastInputInfo(PLASTINPUTINFO info)
+{
+    if (!info || info->cbSize != sizeof(LASTINPUTINFO))
+        return FALSE;
+    info->dwTime = observedLastInputTime;
+    return TRUE;
+}
+static BOOL WINAPI fakeGetCursorPos(LPPOINT point)
+{
+    if (!point)
+        return FALSE;
+    point->x = 100;
+    point->y = 100;
+    return TRUE;
+}
+static HWND WINAPI fakeWindowFromPoint(POINT) { return kCursorChildHwnd; }
+static HWND WINAPI fakeGetAncestor(HWND hwnd, UINT flags)
+{
+    return (hwnd == kCursorChildHwnd && flags == GA_ROOT) ? kCursorRootHwnd : hwnd;
+}
+static SHORT WINAPI fakeGetAsyncKeyState(int vKey)
+{
+    if (observedWinKeyHeld && (vKey == VK_LWIN || vKey == VK_RWIN))
+        return static_cast<SHORT>(0x8000);
+    return 0;
+}
 static LONG_PTR WINAPI fakeGetWindowLongPtr(HWND, int) { return observedWindowStyle; }
-static LRESULT CALLBACK fakeDefault(HWND, UINT, WPARAM, LPARAM) { return 0; }
+static LRESULT CALLBACK fakeDefault(HWND window, UINT message, WPARAM wparam, LPARAM lparam);
 static BOOL WINAPI fakeSetWindowSubclass(HWND, SUBCLASSPROC, UINT_PTR, DWORD_PTR)
 {
     ++subclassCalls;
@@ -53,17 +101,41 @@ static BOOL WINAPI fakeRemoveWindowSubclass(HWND, SUBCLASSPROC, UINT_PTR)
 }
 
 #define GetForegroundWindow fakeForeground
-#define GetTickCount64 fakeTickCount
+#define GetTickCount64 fakeTickCount64
+#define GetTickCount fakeTickCount
 #define GetWindowThreadProcessId fakeWindowProcess
 #define GetClassNameW fakeGetClassName
 #define InSendMessageEx fakeInSendMessageEx
 #define GetCurrentInputMessageSource fakeInputSource
+#define GetLastInputInfo fakeGetLastInputInfo
+#define GetCursorPos fakeGetCursorPos
+#define WindowFromPoint fakeWindowFromPoint
+#define GetAncestor fakeGetAncestor
+#define GetAsyncKeyState fakeGetAsyncKeyState
 #define GetWindowLongPtrW fakeGetWindowLongPtr
 #define DefSubclassProc fakeDefault
 #define SetWindowSubclass fakeSetWindowSubclass
 #define RemoveWindowSubclass fakeRemoveWindowSubclass
 
 #include "../renium_launch_windows.cpp"
+
+static LRESULT CALLBACK fakeDefault(HWND window, UINT message, WPARAM, LPARAM)
+{
+    if (message == WM_SYSCOMMAND && invokeShowDuringSysCommand)
+    {
+        CBTACTIVATESTRUCT nested{};
+        WINDOWPOS nestedPos{};
+        nestedPos.hwndInsertAfter = HWND_TOP;
+        nestedPos.flags = SWP_NOMOVE;
+        const bool activateAllowed =
+            ReniumLaunchHook(HCBT_ACTIVATE, reinterpret_cast<WPARAM>(window), reinterpret_cast<LPARAM>(&nested)) == 0;
+        launchWindowProc(window, WM_WINDOWPOSCHANGING, 0, reinterpret_cast<LPARAM>(&nestedPos), 1, 0);
+        observedSysCommandAllowed = activateAllowed
+            && (nestedPos.flags & SWP_NOACTIVATE) == 0
+            && nestedPos.hwndInsertAfter == HWND_TOP;
+    }
+    return 0;
+}
 
 #define REQUIRE(condition)                                                     \
     do                                                                         \
@@ -87,11 +159,14 @@ int main()
     CBTACTIVATESTRUCT activation{};
 
     // Background app has focus: activation, keyboard focus, create Z-order, and
-    // WM_WINDOWPOSCHANGING are all constrained.
+    // WM_WINDOWPOSCHANGING are all constrained even when user is typing in Chrome.
     observedForegroundPid = selfPid + 1;
     observedForegroundClass = L"Chrome_WidgetWin_1";
+    observedCursorRootClass = L"Chrome_WidgetWin_1";
+    observedLastInputTime = static_cast<DWORD>(observedTime);
     observedUserInput = false;
     observedSendMessageFlags = ISMEX_NOSEND;
+    observedWinKeyHeld = false;
     observedWindowStyle = 0;
 
     REQUIRE(ReniumLaunchHook(HCBT_ACTIVATE, reinterpret_cast<WPARAM>(mainWindow), reinterpret_cast<LPARAM>(&activation)) == 1);
@@ -118,20 +193,100 @@ int main()
     REQUIRE(ReniumLaunchHook(HCBT_ACTIVATE, reinterpret_cast<WPARAM>(mainWindow), reinterpret_cast<LPARAM>(&activation)) == 1);
     REQUIRE(ReniumLaunchHook(HCBT_SETFOCUS, reinterpret_cast<WPARAM>(mainWindow), 0) == 1);
 
-    // Direct mouse click or hardware input on Studio is allowed.
+    // Direct mouse click on Studio allows HCBT_ACTIVATE and the immediate
+    // WM_WINDOWPOSCHANGING before WM_ACTIVATE arrives.
     observedForegroundPid = selfPid + 1;
     activation.fMouse = TRUE;
     REQUIRE(ReniumLaunchHook(HCBT_ACTIVATE, reinterpret_cast<WPARAM>(mainWindow), reinterpret_cast<LPARAM>(&activation)) == 0);
+    WINDOWPOS clickPos{};
+    clickPos.hwndInsertAfter = HWND_TOP;
+    clickPos.flags = SWP_NOMOVE;
+    launchWindowProc(mainWindow, WM_WINDOWPOSCHANGING, 0, reinterpret_cast<LPARAM>(&clickPos), 1, 0);
+    REQUIRE((clickPos.flags & SWP_NOACTIVATE) == 0);
+    REQUIRE(clickPos.hwndInsertAfter == HWND_TOP);
     activation.fMouse = FALSE;
+    // Switching away immediately re-arms the background guard.
+    launchWindowProc(mainWindow, WM_ACTIVATEAPP, FALSE, 0, 1, 0);
+    REQUIRE(ReniumLaunchHook(HCBT_ACTIVATE, reinterpret_cast<WPARAM>(mainWindow), reinterpret_cast<LPARAM>(&activation)) == 1);
+
+    // Direct hardware input on Studio is allowed.
     observedUserInput = true;
     REQUIRE(ReniumLaunchHook(HCBT_ACTIVATE, reinterpret_cast<WPARAM>(mainWindow), reinterpret_cast<LPARAM>(&activation)) == 0);
     REQUIRE(ReniumLaunchHook(HCBT_SETFOCUS, reinterpret_cast<WPARAM>(mainWindow), 0) == 0);
     observedUserInput = false;
+    launchWindowProc(mainWindow, WM_ACTIVATEAPP, FALSE, 0, 1, 0);
 
-    // Taskbar / Alt-Tab selection (Shell foreground window) is allowed.
+    // Alt-Tab via EVENT_SYSTEM_SWITCHEND allows Studio activation even after
+    // the switcher closes and Chrome is still reported as GetForegroundWindow().
+    launchWinEventProc(nullptr, EVENT_SYSTEM_SWITCHEND, kWinEventHwnd, 0, 0, 0, 0);
+    observedTime += 20;
+    REQUIRE(ReniumLaunchHook(HCBT_ACTIVATE, reinterpret_cast<WPARAM>(mainWindow), reinterpret_cast<LPARAM>(&activation)) == 0);
+    WINDOWPOS altTabPos{};
+    altTabPos.hwndInsertAfter = HWND_TOP;
+    altTabPos.flags = SWP_NOMOVE;
+    launchWindowProc(mainWindow, WM_WINDOWPOSCHANGING, 0, reinterpret_cast<LPARAM>(&altTabPos), 1, 0);
+    REQUIRE((altTabPos.flags & SWP_NOACTIVATE) == 0);
+    REQUIRE(altTabPos.hwndInsertAfter == HWND_TOP);
+    REQUIRE(ReniumLaunchHook(HCBT_SETFOCUS, reinterpret_cast<WPARAM>(mainWindow), 0) == 0);
+    launchWindowProc(mainWindow, WM_ACTIVATEAPP, FALSE, 0, 1, 0);
+    REQUIRE(ReniumLaunchHook(HCBT_ACTIVATE, reinterpret_cast<WPARAM>(mainWindow), reinterpret_cast<LPARAM>(&activation)) == 1);
+
+    // Windows 11 24H2/25H2 WASDK shell island foreground event allows handoff.
+    observedWinEventClass = L"XamlExplorerHostIslandWindow_WASDK";
+    launchWinEventProc(nullptr, EVENT_SYSTEM_FOREGROUND, kWinEventHwnd, 0, 0, 0, 0);
+    observedTime += 30;
+    REQUIRE(ReniumLaunchHook(HCBT_ACTIVATE, reinterpret_cast<WPARAM>(mainWindow), reinterpret_cast<LPARAM>(&activation)) == 0);
+    launchWindowProc(mainWindow, WM_ACTIVATEAPP, FALSE, 0, 1, 0);
+
+    // Clicking Studio on the taskbar, thumbnail, or tray when Explorer keeps
+    // Chrome as foreground is allowed if cursor is over the shell root and input is recent.
+    const wchar_t* cursorShellRoots[] = {
+        L"Shell_TrayWnd",
+        L"Shell_SecondaryTrayWnd",
+        L"TaskListThumbnailWnd",
+        L"NotifyIconOverflowWindow",
+        L"TopLevelWindowForOverflowXamlIsland",
+        L"XamlExplorerHostIslandWindow_WASDK",
+    };
+    for (const wchar_t* rootClass : cursorShellRoots)
+    {
+        observedCursorRootClass = rootClass;
+        observedLastInputTime = static_cast<DWORD>(observedTime - 10);
+        REQUIRE(ReniumLaunchHook(HCBT_ACTIVATE, reinterpret_cast<WPARAM>(mainWindow), reinterpret_cast<LPARAM>(&activation)) == 0);
+        WINDOWPOS trayPos{};
+        trayPos.hwndInsertAfter = HWND_TOP;
+        trayPos.flags = SWP_NOMOVE;
+        launchWindowProc(mainWindow, WM_WINDOWPOSCHANGING, 0, reinterpret_cast<LPARAM>(&trayPos), 1, 0);
+        REQUIRE((trayPos.flags & SWP_NOACTIVATE) == 0);
+        REQUIRE(trayPos.hwndInsertAfter == HWND_TOP);
+        launchWindowProc(mainWindow, WM_ACTIVATEAPP, FALSE, 0, 1, 0);
+    }
+    // Resting cursor on the taskbar without recent input (>600ms) stays blocked.
+    observedCursorRootClass = L"Shell_TrayWnd";
+    observedTime += 2000;
+    observedLastInputTime = static_cast<DWORD>(observedTime - 1000);
+    REQUIRE(ReniumLaunchHook(HCBT_ACTIVATE, reinterpret_cast<WPARAM>(mainWindow), reinterpret_cast<LPARAM>(&activation)) == 1);
+    observedCursorRootClass = L"Chrome_WidgetWin_1";
+
+    // Win+Number shortcut allows Studio activation.
+    observedWinKeyHeld = true;
+    REQUIRE(ReniumLaunchHook(HCBT_ACTIVATE, reinterpret_cast<WPARAM>(mainWindow), reinterpret_cast<LPARAM>(&activation)) == 0);
+    observedWinKeyHeld = false;
+    launchWindowProc(mainWindow, WM_ACTIVATEAPP, FALSE, 0, 1, 0);
+
+    // Restoring minimized Studio via WM_SYSCOMMAND(SC_RESTORE) is allowed.
+    invokeShowDuringSysCommand = true;
+    observedSysCommandAllowed = false;
+    launchWindowProc(mainWindow, WM_SYSCOMMAND, SC_RESTORE, 0, 1, 0);
+    invokeShowDuringSysCommand = false;
+    REQUIRE(observedSysCommandAllowed);
+    launchWindowProc(mainWindow, WM_ACTIVATEAPP, FALSE, 0, 1, 0);
+
+    // Shell foreground window directly allows activation.
     const wchar_t* shellClasses[] = {
         L"Shell_TrayWnd",
         L"XamlExplorerHostIslandWindow",
+        L"XamlExplorerHostIslandWindow_WASDK",
         L"MultitaskingViewFrame",
     };
     for (const wchar_t* shellClass : shellClasses)
@@ -145,6 +300,7 @@ int main()
         launchWindowProc(mainWindow, WM_WINDOWPOSCHANGING, 0, reinterpret_cast<LPARAM>(&shellPos), 1, 0);
         REQUIRE((shellPos.flags & SWP_NOACTIVATE) == 0);
         REQUIRE(shellPos.hwndInsertAfter == HWND_TOP);
+        launchWindowProc(mainWindow, WM_ACTIVATEAPP, FALSE, 0, 1, 0);
     }
     observedForegroundClass = L"Chrome_WidgetWin_1";
 
@@ -153,6 +309,7 @@ int main()
     REQUIRE(ReniumLaunchHook(HCBT_ACTIVATE, reinterpret_cast<WPARAM>(mainWindow), reinterpret_cast<LPARAM>(&activation)) == 0);
     REQUIRE(ReniumLaunchHook(HCBT_SETFOCUS, reinterpret_cast<WPARAM>(mainWindow), 0) == 0);
     observedSendMessageFlags = ISMEX_NOSEND;
+    launchWindowProc(mainWindow, WM_ACTIVATEAPP, FALSE, 0, 1, 0);
 
     // Once Studio is already foreground, activation and focus pass through.
     observedForegroundPid = selfPid;
@@ -161,9 +318,10 @@ int main()
 
     // Once user selects Studio, later background Z-order changes freeze order
     // instead of sinking Studio behind the window the user just left.
-    REQUIRE(!userSelectedStudio);
+    InterlockedExchange(&userSelectedStudio, 0);
     launchWindowProc(mainWindow, WM_ACTIVATE, WA_ACTIVE, 0, 1, 0);
     REQUIRE(userSelectedStudio == 1);
+    launchWindowProc(mainWindow, WM_ACTIVATEAPP, FALSE, 0, 1, 0);
     observedForegroundPid = selfPid + 1;
     WINDOWPOS afterSelect{};
     afterSelect.hwndInsertAfter = HWND_TOP;

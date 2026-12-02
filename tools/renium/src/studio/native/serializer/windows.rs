@@ -47,6 +47,8 @@ mod observation;
 mod package_notice;
 #[path = "windows_properties.rs"]
 mod properties;
+#[path = "windows_publish_as.rs"]
+mod publish_as;
 #[path = "windows_undo_selection.rs"]
 mod undo_selection;
 #[cfg(test)]
@@ -62,6 +64,7 @@ pub(crate) use gamepad::{
 pub(crate) use import::{CREATED_ROW, read_service_payload};
 pub(crate) use observation::{AttributeGuard, begin_attribute_guard, begin_attribute_relay};
 pub(crate) use package_notice::suppress_package_notices;
+pub(crate) use publish_as::{probe_publish_place_as, publish_place_as};
 pub(crate) use undo_selection::keep_selection_across_undo;
 #[cfg(test)]
 #[path = "windows_tests.rs"]
@@ -135,7 +138,8 @@ const PACKAGE_UNMODIFIED_STATE: i64 = u32::MAX as i64;
 static TRACES: OnceLock<Mutex<HashMap<PathBuf, CachedTrace>>> = OnceLock::new();
 static LAYOUTS: OnceLock<Mutex<HashMap<PathBuf, CachedLayout>>> = OnceLock::new();
 static DATA_MODELS: OnceLock<Mutex<HashMap<u32, CachedDataModel>>> = OnceLock::new();
-static HELPER_EXPORT_RVAS: OnceLock<HashMap<String, usize>> = OnceLock::new();
+type HelperExports = std::sync::Arc<HashMap<String, usize>>;
+static HELPER_EXPORT_RVAS: OnceLock<Mutex<HashMap<u64, HelperExports>>> = OnceLock::new();
 static PACKAGE_LAYOUTS: OnceLock<Mutex<HashMap<PathBuf, CachedPackageLayout>>> = OnceLock::new();
 struct CachedTrace {
     len: u64,
@@ -2105,11 +2109,30 @@ fn module_path_matches(module: &ModuleEntry, path: &Path) -> bool {
     normalized_path(&module.path).eq_ignore_ascii_case(&normalized_path(path))
 }
 
+#[derive(Debug)]
+struct LoadedHelper {
+    base: usize,
+    exports: HelperExports,
+}
+
+impl LoadedHelper {
+    fn export(&self, name: &str) -> Result<usize> {
+        let rva = self
+            .exports
+            .get(name)
+            .copied()
+            .with_context(|| format!("Studio helper is missing {name}"))?;
+        self.base
+            .checked_add(rva)
+            .with_context(|| format!("Studio helper {name} address overflowed"))
+    }
+}
+
 fn ensure_helper_loaded(
     pid: u32,
     memory: &ProcessMemory,
     current_modules: &[ModuleEntry],
-) -> Result<usize> {
+) -> Result<LoadedHelper> {
     ensure_helper_loaded_with_timeout(pid, memory, current_modules, REMOTE_TIMEOUT)
 }
 
@@ -2118,33 +2141,31 @@ fn ensure_helper_loaded_with_timeout(
     memory: &ProcessMemory,
     current_modules: &[ModuleEntry],
     timeout: u32,
-) -> Result<usize> {
+) -> Result<LoadedHelper> {
     memory.ensure_writes_verified()?;
     let studio_path = current_modules
         .iter()
         .find(|m| m.name.eq_ignore_ascii_case("RobloxStudioBeta.exe"))
         .map(|m| m.path.as_path());
     let (path, helper_bytes) = helper_path_for(studio_path)?;
-    let helper = ensure_library_loaded(pid, memory, current_modules, timeout, &path)?;
-    let exports = parse_pe_export_rvas(&helper_bytes)?;
-    let version_rva = exports
-        .get("ReniumSerializerAbiVersion")
-        .copied()
-        .context("Studio helper is missing ReniumSerializerAbiVersion")?;
+    let base = ensure_library_loaded(pid, memory, current_modules, timeout, &path)?;
+    let exports = helper_export_rvas_for(&helper_bytes)?;
+    let loaded = LoadedHelper { base, exports };
+    let version_addr = loaded.export("ReniumSerializerAbiVersion")?;
     anyhow::ensure!(
-        memory.read_u32(helper + version_rva)? == SERIALIZER_VERSION,
+        memory.read_u32(version_addr)? == SERIALIZER_VERSION,
         "Incompatible native serializer helper protocol; restart Studio with the matching Renium build"
     );
     if let Some(abi) = memory.task_abi.get() {
-        let entry = helper_export_rva("ReniumTaskContinuations")?;
+        let entry = loaded.export("ReniumTaskContinuations")?;
         let mut input = memory.allocate(4)?;
         memory.write(input.address, &abi.to_le_bytes())?;
         anyhow::ensure!(
-            input.run(helper + entry, timeout)? == 0,
+            input.run(entry, timeout)? == 0,
             "Native task continuation binding changed"
         );
     }
-    Ok(helper)
+    Ok(loaded)
 }
 
 fn ensure_library_loaded(
@@ -2238,22 +2259,17 @@ fn parse_pe_export_rvas(bytes: &[u8]) -> Result<HashMap<String, usize>> {
     Ok(exports)
 }
 
-fn helper_export_rvas() -> Result<&'static HashMap<String, usize>> {
-    if let Some(exports) = HELPER_EXPORT_RVAS.get() {
+fn helper_export_rvas_for(bytes: &[u8]) -> Result<HelperExports> {
+    let key = fnv1a(bytes);
+    let cache = HELPER_EXPORT_RVAS.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(exports) = cache.lock_recover().get(&key).cloned() {
         return Ok(exports);
     }
-    let exports = parse_pe_export_rvas(HELPER_BYTES)?;
-    let _ = HELPER_EXPORT_RVAS.set(exports);
-    Ok(HELPER_EXPORT_RVAS
-        .get()
-        .expect("Studio helper exports were initialized"))
-}
-
-fn helper_export_rva(name: &str) -> Result<usize> {
-    helper_export_rvas()?
-        .get(name)
-        .copied()
-        .with_context(|| format!("Studio helper is missing {name}"))
+    let exports = std::sync::Arc::new(parse_pe_export_rvas(bytes)?);
+    cache
+        .lock_recover()
+        .insert(key, std::sync::Arc::clone(&exports));
+    Ok(exports)
 }
 
 fn put_u32(bytes: &mut [u8], offset: usize, value: u32) {
@@ -2548,9 +2564,7 @@ fn invoke_package_helper(
 ) -> Result<()> {
     put_u32(parameters, 40, timeout);
     let helper = ensure_helper_loaded(pid, memory, modules)?;
-    let run = helper
-        .checked_add(helper_export_rva("ReniumPackageAction")?)
-        .context("Studio package helper address overflowed")?;
+    let run = helper.export("ReniumPackageAction")?;
     let mut remote = memory.allocate(parameters.len())?;
     memory.write(remote.address, parameters)?;
     let exit_code = remote.run(run, timeout)?;
@@ -3162,9 +3176,7 @@ pub(super) fn platform_trigger_studio_action(
     let memory = ProcessMemory::open(pid)?;
     memory.authorize(NativeOperation::StudioActions, studio_title)?;
     let helper = ensure_helper_loaded(pid, &memory, &current_modules)?;
-    let run = helper
-        .checked_add(helper_export_rva("ReniumTriggerStudioAction")?)
-        .context("Studio action helper address overflowed")?;
+    let run = helper.export("ReniumTriggerStudioAction")?;
     let mut parameters = vec![0u8; PARAM_SIZE];
     put_u64(&mut parameters, 24, window);
     parameters[NAME_OFFSET..NAME_OFFSET + name.len()].copy_from_slice(name);
@@ -3417,9 +3429,7 @@ fn capture_live_services_once(
     )?;
     drop(discovery);
     let prepare = crate::app::profile::span("native capture transport and dispatch preparation");
-    let entry = helper
-        .checked_add(helper_export_rva("ReniumCaptureRun")?)
-        .context("Studio capture helper address overflowed")?;
+    let entry = helper.export("ReniumCaptureRun")?;
 
     let mut nonce = [0u8; 16];
     getrandom::fill(&mut nonce)
@@ -3611,9 +3621,7 @@ fn write_live_snapshot(
     let discover_ms = discover_started.elapsed().as_secs_f64() * 1000.0;
     let helper_started = Instant::now();
     let helper = ensure_helper_loaded(pid, &memory, &current_modules)?;
-    let helper_run = helper
-        .checked_add(helper_export_rva("ReniumRun")?)
-        .context("Studio helper address overflowed")?;
+    let helper_run = helper.export("ReniumRun")?;
     let helper_ms = helper_started.elapsed().as_secs_f64() * 1000.0;
     let temporary = temporary_output_path(output, pid)?;
     let result = (|| -> Result<NativeSnapshot> {

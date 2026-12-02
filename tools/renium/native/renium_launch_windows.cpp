@@ -1,5 +1,6 @@
 #include <Windows.h>
 #include <CommCtrl.h>
+#include <cstdint>
 #include <cstdio>
 #include <cwchar>
 
@@ -11,8 +12,11 @@ static volatile LONG userSelectedStudio = 0;
 static HWND foregroundHiddenWindow = nullptr;
 static bool foregroundReplaced = false;
 static ULONGLONG foregroundLostAt = 0;
+static ULONGLONG userActivationUntil = 0;
+static ULONGLONG shellSelectionUntil = 0;
 
 static thread_local bool localHookInstalled = false;
+static thread_local unsigned userSysCommandDepth = 0;
 static HANDLE armedEventHandle = nullptr;
 
 extern "C" __declspec(dllexport) BOOL ReniumConfigureLaunch(DWORD pid)
@@ -44,22 +48,25 @@ static bool userActivation(const CBTACTIVATESTRUCT* activation)
         && source.originId != IMO_UNAVAILABLE;
 }
 
-static bool isShellActivationWindow(HWND foreground)
+static bool isShellActivationWindow(HWND window)
 {
-    if (!foreground)
+    if (!window)
         return false;
     wchar_t className[128]{};
-    if (!GetClassNameW(foreground, className, ARRAYSIZE(className)))
+    if (!GetClassNameW(window, className, ARRAYSIZE(className)))
         return false;
+    if (_wcsnicmp(className, L"XamlExplorerHostIslandWindow", 28) == 0)
+        return true;
     static constexpr const wchar_t* shellClasses[] = {
         L"Shell_TrayWnd",
         L"Shell_SecondaryTrayWnd",
         L"TaskListThumbnailWnd",
         L"NotifyIconOverflowWindow",
+        L"TopLevelWindowForOverflowXamlIsland",
         L"TaskSwitcherWnd",
         L"MultitaskingViewFrame",
-        L"XamlExplorerHostIslandWindow",
         L"ForegroundStaging",
+        L"Windows.UI.Core.CoreWindow",
     };
     for (const wchar_t* candidate : shellClasses)
     {
@@ -72,6 +79,100 @@ static bool isShellActivationWindow(HWND foreground)
 static bool externalActivationRequest()
 {
     return (InSendMessageEx(nullptr) & (ISMEX_SEND | ISMEX_NOTIFY)) != 0;
+}
+
+static void noteShellSelection()
+{
+    shellSelectionUntil = GetTickCount64() + 1000;
+}
+
+static bool hasRecentShellSelection()
+{
+    if (!shellSelectionUntil)
+        return false;
+    if (GetTickCount64() > shellSelectionUntil)
+    {
+        shellSelectionUntil = 0;
+        return false;
+    }
+    return true;
+}
+
+static bool hasRecentHardwareInput(DWORD maxAgeMs)
+{
+    LASTINPUTINFO info{sizeof(info)};
+    if (!GetLastInputInfo(&info))
+        return false;
+    return (GetTickCount() - info.dwTime) <= maxAgeMs;
+}
+
+static bool isCursorOverShellWindow()
+{
+    if (!hasRecentHardwareInput(600))
+        return false;
+    POINT cursor{};
+    if (!GetCursorPos(&cursor))
+        return false;
+    HWND under = WindowFromPoint(cursor);
+    if (!under)
+        return false;
+    HWND root = GetAncestor(under, GA_ROOT);
+    return isShellActivationWindow(root ? root : under);
+}
+
+static bool isShellShortcutHeld()
+{
+    return ((GetAsyncKeyState(VK_LWIN) | GetAsyncKeyState(VK_RWIN)) & 0x8000) != 0;
+}
+
+static bool isUserShellSelection()
+{
+    return hasRecentShellSelection()
+        || isCursorOverShellWindow()
+        || isShellShortcutHeld();
+}
+
+static void CALLBACK launchWinEventProc(
+    HWINEVENTHOOK,
+    DWORD event,
+    HWND hwnd,
+    LONG,
+    LONG,
+    DWORD,
+    DWORD)
+{
+    if (!belongsToLaunch())
+        return;
+    if (event == EVENT_SYSTEM_SWITCHSTART || event == EVENT_SYSTEM_SWITCHEND)
+    {
+        noteShellSelection();
+        return;
+    }
+    if (event == EVENT_SYSTEM_FOREGROUND && isShellActivationWindow(hwnd))
+        noteShellSelection();
+}
+
+static void noteUserActivation()
+{
+    userActivationUntil = GetTickCount64() + 500;
+}
+
+static void clearUserActivation()
+{
+    userActivationUntil = 0;
+    shellSelectionUntil = 0;
+}
+
+static bool hasPendingUserActivation()
+{
+    if (!userActivationUntil)
+        return false;
+    if (GetTickCount64() > userActivationUntil)
+    {
+        userActivationUntil = 0;
+        return false;
+    }
+    return true;
 }
 
 static bool holdsForeground()
@@ -122,6 +223,9 @@ static bool consumeForegroundRestore(HWND window)
 static bool shouldBlockBackgroundAction(HWND window, const CBTACTIVATESTRUCT* activation)
 {
     return belongsToLaunch()
+        && !userSysCommandDepth
+        && !hasPendingUserActivation()
+        && !isUserShellSelection()
         && shouldStayInBackground()
         && !userActivation(activation)
         && !externalActivationRequest()
@@ -223,8 +327,28 @@ static LRESULT CALLBACK launchWindowProc(
     UINT_PTR id,
     DWORD_PTR)
 {
-    if (message == WM_ACTIVATE && LOWORD(wparam) != WA_INACTIVE)
+    if (message == WM_ACTIVATEAPP)
+    {
+        if (wparam == FALSE)
+            clearUserActivation();
+        else
+            InterlockedExchange(&userSelectedStudio, 1);
+    }
+    else if (message == WM_ACTIVATE && LOWORD(wparam) != WA_INACTIVE)
         InterlockedExchange(&userSelectedStudio, 1);
+    else if (message == WM_SYSCOMMAND)
+    {
+        const UINT command = static_cast<UINT>(wparam & 0xFFF0);
+        if (command == SC_RESTORE || command == SC_MAXIMIZE
+            || command == SC_NEXTWINDOW || command == SC_PREVWINDOW)
+        {
+            ++userSysCommandDepth;
+            noteUserActivation();
+            const LRESULT result = DefSubclassProc(window, message, wparam, lparam);
+            --userSysCommandDepth;
+            return result;
+        }
+    }
     else if (message == WM_SHOWWINDOW && wparam == FALSE)
         noteForegroundLoss(window, false);
     else if (message == WM_DESTROY)
@@ -258,6 +382,11 @@ static LRESULT handleCbtEvent(int code, WPARAM wparam, LPARAM lparam)
             return 0;
         }
         const bool blocked = shouldBlockBackgroundAction(target, activation);
+        if (!blocked && shouldStayInBackground())
+        {
+            InterlockedExchange(&userSelectedStudio, 1);
+            noteUserActivation();
+        }
         traceActivation("HCBT_ACTIVATE", blocked);
         if (blocked)
             return 1;
@@ -350,6 +479,22 @@ static void armCurrentThread()
             &self))
     {
         SetWindowsHookExW(WH_CBT, ReniumLaunchHook, nullptr, GetCurrentThreadId());
+        SetWinEventHook(
+            EVENT_SYSTEM_FOREGROUND,
+            EVENT_SYSTEM_FOREGROUND,
+            nullptr,
+            launchWinEventProc,
+            0,
+            0,
+            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+        SetWinEventHook(
+            EVENT_SYSTEM_SWITCHSTART,
+            EVENT_SYSTEM_SWITCHEND,
+            nullptr,
+            launchWinEventProc,
+            0,
+            0,
+            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
         EnumThreadWindows(GetCurrentThreadId(), subclassThreadWindow, 0);
     }
     signalLaunchArmed(pid);

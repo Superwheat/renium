@@ -677,7 +677,7 @@ fn discover_session(
         .context("Native gamepad task continuation ABI was not authorized")?;
 
     let helper = ensure_helper_loaded_with_timeout(pid, memory, &loaded, HELPER_TIMEOUT_MS)?;
-    let entrypoint = helper + helper_export_rva("ReniumReadProperty")?;
+    let entrypoint = helper.export("ReniumReadProperty")?;
     let parameters = build_helper_parameters(
         memory,
         studio,

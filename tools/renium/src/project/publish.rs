@@ -26,14 +26,14 @@ const STUDIO_PUBLISH_ACTION: &str = "publishToRobloxAction";
 const STUDIO_PUBLISH_WAIT: Duration = Duration::from_secs(600);
 
 #[derive(Args)]
-#[command(group = clap::ArgGroup::new("cloud_mode").args(["open_cloud", "publish_as"]))]
+#[command(group = clap::ArgGroup::new("publish_target").args(["open_cloud", "publish_as"]).multiple(true))]
 #[command(
-    after_long_help = "Open Cloud uploads (--open-cloud and --as) validate the exact file before sending. Before uploading, verify EditableImage, EditableMesh, PartOperation/UnionOperation, SurfaceAppearance and BaseWrap subclasses are unchanged from the destination. If changed or unverified, use Studio publishing (rbx publish). Renium does not perform that comparison or reject these types merely for being present. Local validation checks size, parsing and binary float widths; it does not prove engine loading or player joins. Use --open-cloud --file FILE --dry-run for local checks. See RENIUM/publishing.md."
+    after_long_help = "Default publishing (rbx publish and rbx publish --as PLACE_ID) uses Roblox Studio's own publish API, preserving UnionOperation, SurfaceAppearance, EditableImage, EditableMesh and BaseWrap instances and granting cross-experience asset permissions without an Open Cloud API key.\n\nPass --open-cloud (alone to build/upload offline files, or with --as PLACE_ID to snapshot Studio and upload via Open Cloud) when Studio cannot be opened or when you want to use an Open Cloud API key. Open Cloud uploads validate the exact file before sending; verify EditableImage, EditableMesh, PartOperation/UnionOperation, SurfaceAppearance and BaseWrap subclasses are unchanged from the destination when using --open-cloud. Use --open-cloud --file FILE --dry-run for local checks. See RENIUM/publishing.md."
 )]
 pub(crate) struct PublishArgs {
     #[arg(
         long,
-        help = "Build and upload project files using an Open Cloud API key instead of Studio"
+        help = "Upload through Open Cloud using an API key (builds project files, or snapshots Studio when combined with --as)"
     )]
     open_cloud: bool,
     #[arg(
@@ -46,36 +46,36 @@ pub(crate) struct PublishArgs {
     #[arg(
         long = "as",
         value_name = "PLACE_ID",
-        conflicts_with_all = ["open_cloud", "file", "place_id"],
+        conflicts_with_all = ["file", "place_id"],
         value_parser = clap::value_parser!(i64).range(1..),
-        help = "Publish the open Studio place to this place through Open Cloud, as Studio's Publish As does, without a file round trip"
+        help = "Publish the open Studio place to another place using Studio's Publish As API (add --open-cloud to upload through Open Cloud instead)"
     )]
     publish_as: Option<i64>,
     #[arg(
         long,
-        requires = "cloud_mode",
+        requires = "publish_target",
         help = "With --as or --open-cloud, save a version without publishing it"
     )]
     saved: bool,
     #[arg(
         long,
-        requires = "cloud_mode",
+        requires = "publish_target",
         value_parser = clap::value_parser!(i64).range(1..),
-        help = "Universe of the destination place; defaults to the project's experience"
+        help = "Universe of the destination place; defaults to the project's or open place's experience"
     )]
     universe: Option<i64>,
     #[arg(long, requires = "open_cloud", value_parser = clap::value_parser!(i64).range(1..))]
     place_id: Option<i64>,
     #[arg(
         long,
-        requires = "cloud_mode",
+        requires = "open_cloud",
         value_name = "ENV",
         help = "API-key environment variable (default ROBLOX_API_KEY)"
     )]
     key_env: Option<String>,
     #[arg(
         long,
-        requires = "cloud_mode",
+        requires = "open_cloud",
         value_name = "NAME",
         help = "Use this stored API key"
     )]
@@ -87,7 +87,6 @@ pub(crate) struct PublishArgs {
     dry_run: bool,
     #[arg(
         long,
-        conflicts_with = "open_cloud",
         help = "Publish Studio as it is even when Live Sync has file changes pending or a conflict to resolve"
     )]
     allow_pending: bool,
@@ -99,7 +98,7 @@ pub(crate) struct PublishArgs {
     allow_play: bool,
     #[arg(
         long,
-        requires = "cloud_mode",
+        requires = "open_cloud",
         value_name = "SECONDS",
         default_value_t = cloud::LIVE_WAIT_DEFAULT_SECONDS,
         help = "Seconds to wait for the version history to list the upload as the current published version (0 checks once)"
@@ -109,13 +108,21 @@ pub(crate) struct PublishArgs {
     bridge: BridgeConnectionArgs,
 }
 
+fn validate_args(args: &PublishArgs) -> Result<()> {
+    ensure!(
+        !(args.allow_pending && args.open_cloud && args.publish_as.is_none()),
+        "--allow-pending applies only when publishing from an open Studio (omit --open-cloud or pass --as PLACE_ID)"
+    );
+    Ok(())
+}
+
 pub(crate) fn run(args: PublishArgs, project: Option<&Path>) -> Result<()> {
-    let result = if args.open_cloud {
-        open_cloud(&args, project)?
-    } else if args.publish_as.is_some() {
-        publish_as(&args, project)?
-    } else {
-        publish_from_studio(&args, project)?
+    validate_args(&args)?;
+    let result = match (args.publish_as, args.open_cloud) {
+        (Some(_), true) => publish_as_open_cloud(&args, project)?,
+        (Some(_), false) => publish_as_from_studio(&args, project)?,
+        (None, true) => open_cloud(&args, project)?,
+        (None, false) => publish_from_studio(&args, project)?,
     };
     let mut result = result;
     if app::output::compact_text_output() {
@@ -279,6 +286,27 @@ fn publish_from_studio(args: &PublishArgs, project: Option<&Path>) -> Result<Val
     Ok(result)
 }
 
+fn publish_as_from_studio(args: &PublishArgs, project: Option<&Path>) -> Result<Value> {
+    let target_place = args.publish_as.context("--as needs a place id")?;
+    let target_universe = cloud::command::discover_identity(project, args.universe, None)?.game_id;
+    let preflight = studio_preflight(args, project)?;
+    let mut result = daemon_result(
+        op::PLACE_PUBLISH,
+        project,
+        json!({
+            "dryRun": args.dry_run,
+            "allowPending": args.allow_pending,
+            "targetPlaceId": target_place,
+            "targetUniverseId": target_universe,
+            "saved": args.saved,
+        }),
+        !args.dry_run,
+        Some(&args.bridge),
+    )?;
+    result["liveSync"] = preflight.live_sync;
+    Ok(result)
+}
+
 pub(crate) fn studio_result(
     context: &BoundContext,
     parameters: &Value,
@@ -298,6 +326,20 @@ pub(crate) fn studio_result(
         .get("dryRun")
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    if let Some(target_place) = parameters
+        .get("targetPlaceId")
+        .and_then(Value::as_i64)
+        .filter(|&id| id > 0)
+    {
+        return studio_publish_as_result(
+            context,
+            parameters,
+            bridge,
+            runtime,
+            target_place,
+            dry_run,
+        );
+    }
     let result = bridge
         .call_for_runtime_with_timeout(
             "publishPlace",
@@ -374,7 +416,7 @@ pub(crate) fn snapshot_result(
     }))
 }
 
-fn publish_as(args: &PublishArgs, project: Option<&Path>) -> Result<Value> {
+fn publish_as_open_cloud(args: &PublishArgs, project: Option<&Path>) -> Result<Value> {
     cloud::keys::select(args.key.clone());
     let target = args.publish_as.context("--as needs a place id")?;
     let identity = cloud::command::discover_identity(project, args.universe, None)?;
@@ -555,6 +597,105 @@ fn publish_with_studio_action(
     }))
 }
 
+#[cfg(not(windows))]
+fn studio_publish_as_result(
+    _context: &BoundContext,
+    _parameters: &Value,
+    _bridge: &BridgeServer,
+    _runtime: &str,
+    _target_place: i64,
+    _dry_run: bool,
+) -> Result<Value> {
+    bail!(
+        "Studio native Publish As is currently supported on Windows; pass --open-cloud to publish from Studio through Open Cloud"
+    )
+}
+
+#[cfg(windows)]
+fn studio_publish_as_result(
+    context: &BoundContext,
+    parameters: &Value,
+    bridge: &BridgeServer,
+    runtime: &str,
+    target_place: i64,
+    dry_run: bool,
+) -> Result<Value> {
+    let saved = parameters
+        .get("saved")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let target_universe = parameters
+        .get("targetUniverseId")
+        .and_then(Value::as_i64)
+        .filter(|&id| id > 0)
+        .or_else(|| context.game_id.filter(|&id| id > 0))
+        .context(
+            "Publishing as another place requires its universe; pass --universe ID when it is not the open place's or project's experience",
+        )?;
+    let info = bridge.cached_bridge_info_for_target(BridgeTarget::Edit)?;
+    let pid = bridge.studio_pid_for_runtime(BridgeTarget::Edit, runtime)?;
+    let title = crate::studio::native::serializer::target_name(pid, &info.place_name)?;
+    let version_type = if saved { "Saved" } else { "Published" };
+    if dry_run {
+        let outcome = crate::studio::native::serializer::probe_publish_place_as(pid, &title)
+            .context(
+                "Studio's native Publish As API could not be verified on this Studio process; pass --open-cloud to upload through Open Cloud instead",
+            )?;
+        return Ok(json!({
+            "ok": true,
+            "published": false,
+            "dryRun": true,
+            "source": "studio",
+            "method": "studioPublishAs",
+            "runtimeId": runtime,
+            "sourceGameId": context.game_id,
+            "sourcePlaceId": context.place_id,
+            "gameId": target_universe,
+            "placeId": target_place,
+            "versionType": version_type,
+            "window": outcome.window_title,
+            "url": format!("https://www.roblox.com/games/{target_place}"),
+        }));
+    }
+    let log = crate::studio::diagnosis::studio_log_for_process(
+        pid,
+        crate::studio::diagnosis::studio_process_started_unix(pid),
+    )
+    .with_context(|| {
+        format!(
+            "The log of Studio process {pid} could not be found to confirm Studio Publish As, so it was not run"
+        )
+    })?;
+    let started = SystemTime::now();
+    let outcome = crate::studio::native::serializer::publish_place_as(
+        pid,
+        &title,
+        target_universe,
+        target_place,
+        !saved,
+    )
+    .context(
+        "Studio's native Publish As API could not be invoked on this Studio process; pass --open-cloud to upload through Open Cloud instead",
+    )?;
+    let published = wait_for_studio_publish(&log, started, STUDIO_PUBLISH_WAIT)?;
+    Ok(json!({
+        "ok": true,
+        "published": !saved,
+        "dryRun": false,
+        "source": "studio",
+        "method": "studioPublishAs",
+        "runtimeId": runtime,
+        "sourceGameId": context.game_id,
+        "sourcePlaceId": context.place_id,
+        "gameId": target_universe,
+        "placeId": target_place,
+        "versionType": version_type,
+        "window": outcome.window_title,
+        "versionNumber": published.version,
+        "url": format!("https://www.roblox.com/games/{target_place}"),
+    }))
+}
+
 #[cfg(any(windows, target_os = "macos", test))]
 struct StudioPublishReport {
     version: Option<u64>,
@@ -578,6 +719,7 @@ fn studio_publish_event(line: &str, since: SystemTime) -> Option<StudioPublishEv
     }
     if rest.contains("[FLog::PublishSessionStateController] Go to PublishSuccessful")
         || rest.contains("[FLog::CreatorOutput] Place published.")
+        || rest.contains("[FLog::CreatorOutput] Saved to Roblox.")
     {
         return Some(StudioPublishEvent::Succeeded { version: None });
     }
@@ -591,8 +733,16 @@ fn studio_publish_event(line: &str, since: SystemTime) -> Option<StudioPublishEv
         });
     }
     if rest.contains("[FLog::PublishSessionStateController] Go to PublishFailed")
+        || rest.contains("[FLog::PublishSessionStateController] Go to PublishFailure")
         || rest.contains("[FLog::PublishSessionStateController] Go to PublishCanceled")
         || rest.contains("[FLog::PublishSessionStateController] Go to PublishCancelled")
+        || rest.contains("[FLog::PublishSessionStateController] Errored '")
+        || rest.contains("[FLog::StudioPublishService] publishAs: asset-permission grant failed")
+        || rest.contains(
+            "[FLog::StudioPublishService] publishAs: cancelled during asset-permission grant",
+        )
+        || rest.contains("[FLog::PublishEligibility] User cannot publish to this experience")
+        || rest.contains("[FLog::PublishSessionTaskRegister] CanPublishValidation rejected")
         || rest.contains("PublishPlaceToRobloxIsCanceled")
     {
         return Some(StudioPublishEvent::Failed(rest.trim().to_string()));
@@ -1096,6 +1246,29 @@ mod tests {
             ),
             Some(StudioPublishEvent::Failed(_))
         ));
+        assert_eq!(
+            studio_publish_event(
+                "2026-09-22T13:15:12.000Z,487.0,a8fc,6,Info [FLog::CreatorOutput] Saved to Roblox.",
+                since
+            ),
+            Some(StudioPublishEvent::Succeeded { version: None })
+        );
+        for failure_line in [
+            "2026-09-22T13:16:00.000Z,500.0,a8fc,6,Debug [FLog::PublishSessionStateController] Go to PublishFailure",
+            "2026-09-22T13:16:00.000Z,500.0,a8fc,6,Warning [FLog::PublishSessionStateController] Errored 'upload failed'. Go to PublishFailure",
+            "2026-09-22T13:16:00.000Z,500.0,a8fc,6,Warning [FLog::StudioPublishService] publishAs: asset-permission grant failed after 120ms; aborting publish",
+            "2026-09-22T13:16:00.000Z,500.0,a8fc,6,Warning [FLog::StudioPublishService] publishAs: cancelled during asset-permission grant after 120ms",
+            "2026-09-22T13:16:00.000Z,500.0,a8fc,6,Warning [FLog::PublishEligibility] User cannot publish to this experience 123",
+            "2026-09-22T13:16:00.000Z,500.0,a8fc,6,Warning [FLog::PublishSessionTaskRegister] CanPublishValidation rejected (publishType=1)",
+        ] {
+            assert!(
+                matches!(
+                    studio_publish_event(failure_line, since),
+                    Some(StudioPublishEvent::Failed(_))
+                ),
+                "expected failure for {failure_line}"
+            );
+        }
         assert!(save_place_api_refused(
             "Studio publish failed: Game:SavePlace can only be called from a server script. Save Place API must be enabled for this place"
         ));
@@ -1107,24 +1280,57 @@ mod tests {
     #[test]
     fn publish_defaults_to_studio_and_requires_explicit_cloud_options() {
         assert!(!args(&["rbx", "publish"]).open_cloud);
-        let publish_as = args(&[
+        let studio_publish_as = args(&[
             "rbx",
             "publish",
             "--as",
             "112966546347918",
             "--universe",
             "8420907710",
+            "--saved",
+        ]);
+        assert_eq!(studio_publish_as.publish_as, Some(112966546347918));
+        assert_eq!(studio_publish_as.universe, Some(8420907710));
+        assert!(!studio_publish_as.open_cloud);
+        assert!(studio_publish_as.saved);
+        assert!(validate_args(&studio_publish_as).is_ok());
+
+        // Open Cloud is the explicit opt-in fallback for --as.
+        let cloud_publish_as = args(&[
+            "rbx",
+            "publish",
+            "--as",
+            "112966546347918",
+            "--open-cloud",
+            "--universe",
+            "8420907710",
             "--key",
             "live",
+            "--allow-pending",
+            "--allow-play",
         ]);
-        assert_eq!(publish_as.publish_as, Some(112966546347918));
-        assert_eq!(publish_as.universe, Some(8420907710));
-        assert_eq!(publish_as.key.as_deref(), Some("live"));
-        assert!(!publish_as.saved);
-        assert!(
-            crate::cli::Cli::try_parse_from(["rbx", "publish", "--as", "5", "--open-cloud"])
-                .is_err()
-        );
+        assert_eq!(cloud_publish_as.publish_as, Some(112966546347918));
+        assert!(cloud_publish_as.open_cloud);
+        assert_eq!(cloud_publish_as.universe, Some(8420907710));
+        assert_eq!(cloud_publish_as.key.as_deref(), Some("live"));
+        assert!(cloud_publish_as.allow_pending);
+        assert!(cloud_publish_as.allow_play);
+        assert!(!cloud_publish_as.saved);
+        assert!(validate_args(&cloud_publish_as).is_ok());
+
+        // Cloud-only auth/wait options require --open-cloud even when --as is set.
+        for cloud_only in [
+            vec!["--as", "5", "--key", "live"],
+            vec!["--as", "5", "--key-env", "KEY"],
+            vec!["--as", "5", "--wait-live", "30"],
+            vec!["--as", "5", "--file", "place.rbxl"],
+            vec!["--as", "5", "--place-id", "6"],
+        ] {
+            let mut input = vec!["rbx", "publish"];
+            input.extend(cloud_only);
+            assert!(crate::cli::Cli::try_parse_from(input).is_err());
+        }
+
         assert!(crate::cli::Cli::try_parse_from(["rbx", "publish", "--saved"]).is_err());
         assert!(
             crate::cli::Cli::try_parse_from([
@@ -1151,8 +1357,13 @@ mod tests {
         );
         assert!(crate::cli::Cli::try_parse_from(["rbx", "publish", "--allow-play"]).is_err());
         assert!(
-            crate::cli::Cli::try_parse_from(["rbx", "publish", "--open-cloud", "--allow-pending"])
-                .is_err()
+            validate_args(&args(&[
+                "rbx",
+                "publish",
+                "--open-cloud",
+                "--allow-pending"
+            ]))
+            .is_err()
         );
         assert_eq!(
             cloud_request_with_type(Path::new("a.rbxl"), false)["query"]["versionType"],

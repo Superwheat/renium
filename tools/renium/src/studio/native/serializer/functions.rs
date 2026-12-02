@@ -302,6 +302,37 @@ pub(super) fn gamepad_axis_input(
     FunctionInput { mode, bytes }
 }
 
+#[cfg(any(windows, test))]
+pub(super) fn publish_as_input(
+    universe_id: i64,
+    place_id: i64,
+    group_id: i64,
+    is_publish: bool,
+    will_retry_on_conflict: bool,
+    allow_opening_new_place: bool,
+    void_type: u64,
+) -> Result<FunctionInput> {
+    ensure!(universe_id > 0, "PublishAs requires a positive universe ID");
+    ensure!(place_id > 0, "PublishAs requires a positive place ID");
+    ensure!(group_id >= 0, "PublishAs requires a non-negative group ID");
+    ensure!(
+        void_type != 0,
+        "PublishAs requires a verified empty Variant type"
+    );
+    let mode = 11u32;
+    let mut bytes = vec![0; 56];
+    bytes[20..24].copy_from_slice(&mode.to_le_bytes());
+    bytes[32..36].copy_from_slice(&u32::from(is_publish).to_le_bytes());
+    bytes[36..40].copy_from_slice(&u32::from(will_retry_on_conflict).to_le_bytes());
+    bytes[40..44].copy_from_slice(&u32::from(allow_opening_new_place).to_le_bytes());
+    bytes[44..48].copy_from_slice(&32u32.to_le_bytes());
+    bytes.extend_from_slice(&universe_id.to_le_bytes());
+    bytes.extend_from_slice(&place_id.to_le_bytes());
+    bytes.extend_from_slice(&group_id.to_le_bytes());
+    bytes.extend_from_slice(&void_type.to_le_bytes());
+    Ok(FunctionInput { mode, bytes })
+}
+
 #[derive(Debug)]
 pub(crate) struct FunctionFailure {
     pub code: u32,
@@ -686,6 +717,70 @@ mod tests {
         assert_eq!(
             u32::from_le_bytes(payload.bytes[40..44].try_into().unwrap()),
             1
+        );
+    }
+
+    #[test]
+    fn publish_as_input_validates_and_encodes_arguments() {
+        assert!(publish_as_input(0, 99, 0, true, false, false, 0x1000).is_err());
+        assert!(publish_as_input(42, 0, 0, true, false, false, 0x1000).is_err());
+        assert!(publish_as_input(42, 99, -1, true, false, false, 0x1000).is_err());
+        assert!(publish_as_input(42, 99, 0, true, false, false, 0).is_err());
+        let encoded = publish_as_input(
+            8420907710,
+            112966546347918,
+            0,
+            false,
+            false,
+            false,
+            0x140001234,
+        )
+        .unwrap();
+        assert_eq!(encoded.mode, 11);
+        assert_eq!(encoded.bytes.len(), 56 + 32);
+        assert_eq!(
+            u32::from_le_bytes(encoded.bytes[20..24].try_into().unwrap()),
+            11
+        );
+        assert_eq!(
+            u32::from_le_bytes(encoded.bytes[32..36].try_into().unwrap()),
+            0
+        );
+        assert_eq!(
+            u32::from_le_bytes(encoded.bytes[36..40].try_into().unwrap()),
+            0
+        );
+        assert_eq!(
+            u32::from_le_bytes(encoded.bytes[40..44].try_into().unwrap()),
+            0
+        );
+        assert_eq!(
+            u32::from_le_bytes(encoded.bytes[44..48].try_into().unwrap()),
+            32
+        );
+        assert_eq!(
+            u32::from_le_bytes(encoded.bytes[48..52].try_into().unwrap()),
+            0
+        );
+        assert_eq!(
+            u32::from_le_bytes(encoded.bytes[52..56].try_into().unwrap()),
+            0
+        );
+        assert_eq!(
+            i64::from_le_bytes(encoded.bytes[56..64].try_into().unwrap()),
+            8420907710
+        );
+        assert_eq!(
+            i64::from_le_bytes(encoded.bytes[64..72].try_into().unwrap()),
+            112966546347918
+        );
+        assert_eq!(
+            i64::from_le_bytes(encoded.bytes[72..80].try_into().unwrap()),
+            0
+        );
+        assert_eq!(
+            u64::from_le_bytes(encoded.bytes[80..88].try_into().unwrap()),
+            0x140001234
         );
     }
 }

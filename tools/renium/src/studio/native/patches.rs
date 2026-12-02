@@ -280,14 +280,77 @@ fn read_installed_patch_in(root: &Path, studio_version: &str) -> Option<StudioPa
     (entry.studio_version == studio_version).then_some(entry)
 }
 
-#[cfg(any(windows, test))]
+#[cfg(test)]
 fn read_helper_bytes_in(root: &Path, studio_version: &str, kind: HelperKind) -> Option<Vec<u8>> {
     let entry = read_installed_patch_in(root, studio_version)?;
+    read_helper_bytes_for_entry(root, &entry, kind)
+}
+
+#[cfg(any(windows, test))]
+fn read_helper_bytes_for_entry(
+    root: &Path,
+    entry: &StudioPatchEntry,
+    kind: HelperKind,
+) -> Option<Vec<u8>> {
     let artifact = kind.artifact(&entry.windows_x64.as_ref()?.helpers)?;
-    let bytes = fs::read(root.join(studio_version).join(kind.file_name())).ok()?;
+    let bytes = fs::read(root.join(&entry.studio_version).join(kind.file_name())).ok()?;
     sha256_hex(&bytes)
         .eq_ignore_ascii_case(artifact.sha256.trim())
         .then_some(bytes)
+}
+
+#[cfg(any(windows, test))]
+fn parse_published_at_unix(value: &str) -> Option<u64> {
+    let trimmed = value.trim();
+    let (date, time) = match trimmed.split_once('T') {
+        Some((date, rest)) => (date, Some(rest.strip_suffix('Z').unwrap_or(rest))),
+        None => (trimmed, None),
+    };
+    let mut parts = date.split('-');
+    let year: i64 = parts.next()?.parse().ok()?;
+    let month: i64 = parts.next()?.parse().ok()?;
+    let day: i64 = parts.next()?.parse().ok()?;
+    if parts.next().is_some() || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let doy = (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    let (hour, minute, second) = if let Some(time) = time {
+        let mut t = time.split(':');
+        let h: i64 = t.next()?.parse().ok()?;
+        let m: i64 = t.next()?.parse().ok()?;
+        let s: i64 = t.next()?.split('.').next()?.parse().ok()?;
+        if t.next().is_some()
+            || !(0..24).contains(&h)
+            || !(0..60).contains(&m)
+            || !(0..60).contains(&s)
+        {
+            return None;
+        }
+        (h, m, s)
+    } else {
+        (0, 0, 0)
+    };
+    u64::try_from(days * 86_400 + hour * 3_600 + minute * 60 + second).ok()
+}
+
+#[cfg(any(windows, test))]
+fn patch_helpers_newer_than_build(published_at: &str, build_unix: u64) -> bool {
+    let Some(patch_unix) = parse_published_at_unix(published_at) else {
+        return false;
+    };
+    patch_unix > build_unix
+}
+
+#[cfg(windows)]
+fn build_timestamp_unix() -> u64 {
+    option_env!("BUILD_TIMESTAMP_UNIX")
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(0)
 }
 
 #[cfg(windows)]
@@ -422,9 +485,16 @@ pub(crate) fn installed_patch_for_executable(path: &Path) -> Option<StudioPatchE
 
 #[cfg(windows)]
 pub(crate) fn helper_bytes_for_executable(path: &Path, kind: HelperKind) -> Option<Vec<u8>> {
+    if env::var_os("RENIUM_NO_STUDIO_PATCHES").is_some_and(|v| v == "1") {
+        return None;
+    }
     let version = studio_file_version(path)?;
     let root = patches_root().ok()?;
-    read_helper_bytes_in(&root, &version, kind)
+    let entry = read_installed_patch_in(&root, &version)?;
+    if !patch_helpers_newer_than_build(&entry.published_at, build_timestamp_unix()) {
+        return None;
+    }
+    read_helper_bytes_for_entry(&root, &entry, kind)
 }
 
 #[cfg(any(windows, test))]
@@ -976,5 +1046,27 @@ mod tests {
         assert_eq!(read_last_sync_unix_in(&scratch), None);
         write_last_sync_unix_in(&scratch, 1_796_200_000);
         assert_eq!(read_last_sync_unix_in(&scratch), Some(1_796_200_000));
+    }
+
+    #[test]
+    fn patch_helpers_do_not_downgrade_newer_renium_builds() {
+        let dec2_midnight = parse_published_at_unix("2026-12-02").unwrap();
+        let dec2_noon = parse_published_at_unix("2026-12-02T12:00:00Z").unwrap();
+        let dec9_midnight = parse_published_at_unix("2026-12-09").unwrap();
+        assert_eq!(dec2_noon - dec2_midnight, 12 * 3_600);
+        assert_eq!(dec9_midnight - dec2_midnight, 7 * 86_400);
+        // Older patch does not override a newer renium binary.
+        assert!(!patch_helpers_newer_than_build("2026-12-02", dec2_noon));
+        assert!(!patch_helpers_newer_than_build(
+            "2026-12-02T12:00:00Z",
+            dec2_noon
+        ));
+        // Future hotfix patch overrides an older renium binary.
+        assert!(patch_helpers_newer_than_build("2026-12-09", dec2_noon));
+        assert!(patch_helpers_newer_than_build(
+            "2026-12-02T18:00:00Z",
+            dec2_noon
+        ));
+        assert!(!patch_helpers_newer_than_build("not-a-date", 0));
     }
 }

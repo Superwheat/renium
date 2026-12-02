@@ -26,12 +26,15 @@ inline std::string TooLargeText(std::size_t size) {
 // Modes: 1 and 2 are the HTTP service's yielding get and post, 3 a string
 // getter, 4 the package flag, 5 DataModel.HttpPostAsync, 6 VirtualInputManager
 // HandleGamepadConnect(int), 7 HandleGamepadDisconnect(int), 8
-// HandleGamepadButtonInput(int, KeyCode, int), and 9
-// HandleGamepadAxisInput(int, KeyCode, float, float, float) with 3 floats in
-// the trailing payload. Mode 5 names the address and the content type as its
-// two strings and takes the body beside the request; `enums` then holds the
-// live DataModel reference (8 bytes) and the receiver offset, and the request
-// type is the engine's default.
+// HandleGamepadButtonInput(int, KeyCode, int), 9 HandleGamepadAxisInput(int,
+// KeyCode, float, float, float) with 3 floats in the trailing payload, 10
+// direct uncompressed Http::post, and 11 StudioPublishService::PublishAs(int64,
+// int64, int64, bool, Variant, bool, bool) with [universeId, placeId, groupId,
+// voidVariantType] in the trailing 32-byte payload and booleans in enums[0..3].
+// Mode 5 names the address and the content type as its two strings and takes
+// the body beside the request; `enums` then holds the live DataModel reference
+// (8 bytes) and the receiver offset, and the request type is the engine's
+// default.
 struct Input {
     std::uint64_t descriptor, table;
     std::uint32_t field, mode;
@@ -570,6 +573,55 @@ __declspec(noinline) inline DWORD GuardYield(YieldInvocation* call) {
     __try { InvokeYield(call); return 0; }
     __except (GetExceptionCode() == 0xE06D7363 ? EXCEPTION_CONTINUE_SEARCH : EXCEPTION_EXECUTE_HANDLER) { return GetExceptionCode(); }
 }
+
+struct EmptyVariant {
+    std::uint64_t type;
+    std::uint64_t ops;
+    std::uint64_t storage[8];
+};
+static_assert(sizeof(EmptyVariant) == 80);
+
+struct PublishAsInvocation {
+    std::uint64_t function;
+    void* target;
+    std::int64_t universeId;
+    std::int64_t placeId;
+    std::int64_t groupId;
+    bool isPublish;
+    std::uint64_t voidType;
+    bool willRetryOnConflict;
+    bool allowOpeningNewPlace;
+};
+
+inline void InvokePublishAs(PublishAsInvocation* call) {
+    struct Receiver {};
+    using Function = void(Receiver::*)(
+        std::int64_t,
+        std::int64_t,
+        std::int64_t,
+        bool,
+        EmptyVariant,
+        bool,
+        bool);
+    Function member;
+    static_assert(sizeof(member) == sizeof(call->function));
+    std::memcpy(&member, &call->function, sizeof(member));
+    EmptyVariant empty{};
+    empty.type = call->voidType;
+    (reinterpret_cast<Receiver*>(call->target)->*member)(
+        call->universeId,
+        call->placeId,
+        call->groupId,
+        call->isPublish,
+        empty,
+        call->willRetryOnConflict,
+        call->allowOpeningNewPlace);
+}
+
+__declspec(noinline) inline DWORD GuardPublishAs(PublishAsInvocation* call) {
+    __try { InvokePublishAs(call); return 0; }
+    __except (GetExceptionCode() == 0xE06D7363 ? EXCEPTION_CONTINUE_SEARCH : EXCEPTION_EXECUTE_HANDLER) { return GetExceptionCode(); }
+}
 #endif
 
 template<class Read>
@@ -586,7 +638,7 @@ std::shared_ptr<Completion> Begin(void* target, std::shared_ptr<void> hold,
     PostPlan postPlan{};
     const bool yields = Yields(input.mode);
     const bool uncompressedPost = input.mode == 10;
-    if (input.mode < 1 || input.mode > 10 || (input.reserved && (input.mode == 3 || (input.mode >= 6 && input.mode <= 9))) || input.field < 8 || input.field > 65520
+    if (input.mode < 1 || input.mode > 11 || (input.reserved && (input.mode == 3 || (input.mode >= 6 && input.mode <= 9) || input.mode == 11)) || input.field < 8 || input.field > 65520
         || input.field % 8
         || (uncompressedPost ? !ReadPostPlan(input, bytes, size, postPlan)
             : yields ? !ReadYieldSites(input, bytes, size, sites)
@@ -732,6 +784,34 @@ std::shared_ptr<Completion> Begin(void* target, std::shared_ptr<void> hold,
         result->Finish("ok", true);
 #else
         throw std::runtime_error("Native gamepad functions are unavailable on this platform");
+#endif
+    }
+    else if (input.mode == 11) {
+#ifdef _WIN32
+        if (input.firstSize != 32 || input.secondSize != 0
+            || input.enums[0] > 1 || input.enums[1] > 1 || input.enums[2] > 1)
+            throw std::runtime_error("Invalid publish-as request");
+        std::int64_t ids[3]{};
+        std::uint64_t voidType = 0;
+        std::memcpy(ids, bytes + sizeof(input), sizeof(ids));
+        std::memcpy(&voidType, bytes + sizeof(input) + sizeof(ids), sizeof(voidType));
+        if (ids[0] <= 0 || ids[1] <= 0 || ids[2] < 0 || !voidType)
+            throw std::runtime_error("Invalid publish-as arguments");
+        PublishAsInvocation invocation{
+            input.function,
+            target,
+            ids[0],
+            ids[1],
+            ids[2],
+            input.enums[0] != 0,
+            voidType,
+            input.enums[1] != 0,
+            input.enums[2] != 0};
+        if (GuardPublishAs(&invocation))
+            throw Failure(InvocationCode, "publish-as-invocation: engine fault", 2);
+        result->Finish("ok", true);
+#else
+        throw std::runtime_error("Native Studio PublishAs is unavailable on this platform");
 #endif
     }
     else {

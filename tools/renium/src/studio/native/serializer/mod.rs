@@ -211,6 +211,11 @@ pub(crate) struct StudioActionOutcome {
     pub(crate) found: u32,
 }
 
+#[cfg(windows)]
+pub(crate) struct StudioPublishAsOutcome {
+    pub(crate) window_title: String,
+}
+
 /// Runs one of Studio's own menu commands by its QAction object name on the
 /// UI thread of the Studio window titled `studio_title`.
 pub(crate) fn trigger_studio_action(

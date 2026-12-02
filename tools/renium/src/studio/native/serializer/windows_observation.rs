@@ -400,7 +400,7 @@ fn begin_observation(
     model.roots = select_capture_roots(&roots, services)?;
     let (_, serializer, _) = studio_layout(&studio.path)?;
     let helper = ensure_helper_loaded(pid, &memory, &modules)?;
-    let entry = helper + helper_export_rva("ReniumObserveAttributesLease")?;
+    let entry = helper.export("ReniumObserveAttributesLease")?;
     let mut nonce = [0u8; 16];
     getrandom::fill(&mut nonce)
         .map_err(|error| anyhow::anyhow!("Cannot create observation nonce: {error}"))?;

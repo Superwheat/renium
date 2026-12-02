@@ -381,7 +381,11 @@ fn snapshot_parameters_use_discovered_layout_and_captured_roots() -> Result<()> 
 #[test]
 fn embedded_helper_exports_the_matching_serializer_protocol() -> Result<()> {
     let image = PeImage::parse(HELPER_BYTES)?;
-    let rva = helper_export_rva("ReniumSerializerAbiVersion")?;
+    let exports = helper_export_rvas_for(HELPER_BYTES)?;
+    let rva = exports
+        .get("ReniumSerializerAbiVersion")
+        .copied()
+        .context("Embedded helper missing ReniumSerializerAbiVersion")?;
     assert_eq!(
         read_u32(HELPER_BYTES, image.rva_to_offset(rva)?)?,
         SERIALIZER_VERSION
@@ -441,6 +445,21 @@ fn probe_reflection_members() -> Result<()> {
             }
         }
     }
+    Ok(())
+}
+
+/// `RENIUM_PROBE_PID=PID cargo test probe_publish_as_binding -- --ignored --nocapture`
+/// runs the read-only StudioPublishService::PublishAs binding check without invoking it.
+#[test]
+#[ignore]
+fn probe_publish_as_binding() -> Result<()> {
+    let pid: u32 = std::env::var("RENIUM_PROBE_PID")?.parse()?;
+    let title = crate::studio::input::studio_window_title(pid)?;
+    let outcome = super::probe_publish_place_as(pid, &title)?;
+    println!(
+        "StudioPublishService.PublishAs verified on {:?}",
+        outcome.window_title
+    );
     Ok(())
 }
 

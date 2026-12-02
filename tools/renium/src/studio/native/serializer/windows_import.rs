@@ -339,9 +339,7 @@ pub(crate) fn read_service_payload(
         &current_modules,
         capture_remaining_ms(started, timeout)?,
     )?;
-    let entry = helper
-        .checked_add(helper_export_rva("ReniumReadServices")?)
-        .context("Native reader helper address overflowed")?;
+    let entry = helper.export("ReniumReadServices")?;
     anyhow::ensure!(
         capture_window(pid, title)? == window,
         "Studio target changed during native import preparation"

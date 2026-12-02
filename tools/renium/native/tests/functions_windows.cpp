@@ -723,5 +723,114 @@ int main(int argc, char** argv) {
             else Check(comp->httpError && out == "HTTP 500 (Internal Server Error)");
         }
     }
+    {
+        struct PublishReceiver {
+            std::uint64_t magic = 0x5055424C49534821ull;
+            std::int64_t universe = 0;
+            std::int64_t place = 0;
+            std::int64_t group = -1;
+            bool isPublish = false;
+            renium_functions::EmptyVariant variant{};
+            bool willRetry = true;
+            bool allowOpen = true;
+            void PublishAs(
+                std::int64_t universeId,
+                std::int64_t placeId,
+                std::int64_t groupId,
+                bool publish,
+                renium_functions::EmptyVariant publishParameters,
+                bool retry,
+                bool openNew) {
+                universe = universeId;
+                place = placeId;
+                group = groupId;
+                isPublish = publish;
+                variant = publishParameters;
+                willRetry = retry;
+                allowOpen = openNew;
+            }
+            void FaultingPublishAs(
+                std::int64_t, std::int64_t, std::int64_t, bool,
+                renium_functions::EmptyVariant, bool, bool) {
+                volatile int* bad = nullptr;
+                *bad = 1;
+            }
+        };
+        PublishReceiver pub{};
+        auto callPublishAs = [&](std::uint64_t fn, std::uint32_t isPublish, std::uint32_t retry, std::uint32_t openNew,
+                                 std::int64_t universeId, std::int64_t placeId, std::int64_t groupId,
+                                 std::uint64_t voidType, std::uint32_t reserved = 0, std::size_t payloadSize = 32) {
+            std::array<std::uint64_t, 16> desc{};
+            desc[0] = 789;
+            desc[2] = fn;
+            renium_functions::Input input{};
+            input.descriptor = reinterpret_cast<std::uintptr_t>(desc.data());
+            input.table = desc[0];
+            input.field = 16;
+            input.mode = 11;
+            input.function = fn;
+            input.enums[0] = isPublish;
+            input.enums[1] = retry;
+            input.enums[2] = openNew;
+            input.firstSize = static_cast<std::uint32_t>(payloadSize);
+            input.reserved = reserved;
+            std::vector<char> payload(32, 0);
+            std::int64_t ids[3]{universeId, placeId, groupId};
+            std::memcpy(payload.data(), ids, sizeof(ids));
+            std::memcpy(payload.data() + sizeof(ids), &voidType, sizeof(voidType));
+            std::vector<char> bytes(sizeof(input) + payloadSize);
+            std::memcpy(bytes.data(), &input, sizeof(input));
+            if (payloadSize) std::memcpy(bytes.data() + sizeof(input), payload.data(), payloadSize < 32 ? payloadSize : 32);
+            auto read = [&](std::uint64_t pointer, void* output, std::size_t size) {
+                if (pointer < input.descriptor || pointer + size > input.descriptor + sizeof(desc)) return false;
+                std::memcpy(output, reinterpret_cast<void*>(pointer), size);
+                return true;
+            };
+            return renium_functions::Begin(&pub, {}, bytes.data(), bytes.size(), read);
+        };
+        auto pubFn = &PublishReceiver::PublishAs;
+        auto faultFn = &PublishReceiver::FaultingPublishAs;
+        std::uint64_t pubAddr = 0, faultAddr = 0;
+        std::memcpy(&pubAddr, &pubFn, sizeof(pubAddr));
+        std::memcpy(&faultAddr, &faultFn, sizeof(faultAddr));
+        const std::uint64_t fakeVoidType = 0x140001234ull;
+        Check(callPublishAs(pubAddr, 1, 0, 0, 8420907710ll, 112966546347918ll, 0, fakeVoidType)
+                  ->Wait(std::chrono::milliseconds(1)) == "ok");
+        Check(pub.magic == 0x5055424C49534821ull
+            && pub.universe == 8420907710ll
+            && pub.place == 112966546347918ll
+            && pub.group == 0
+            && pub.isPublish
+            && pub.variant.type == fakeVoidType
+            && pub.variant.ops == 0
+            && !pub.willRetry
+            && !pub.allowOpen);
+        for (std::uint64_t word : pub.variant.storage) Check(word == 0);
+
+        Check(callPublishAs(pubAddr, 0, 0, 0, 42, 99, 0, fakeVoidType)
+                  ->Wait(std::chrono::milliseconds(1)) == "ok");
+        Check(pub.universe == 42 && pub.place == 99 && pub.group == 0 && !pub.isPublish && !pub.allowOpen);
+
+        auto expectRefused = [&](auto&& fnCall) {
+            bool refused = false;
+            try { fnCall(); }
+            catch (const std::runtime_error&) { refused = true; }
+            Check(refused);
+        };
+        expectRefused([&] { callPublishAs(pubAddr, 1, 0, 0, 0, 99, 0, fakeVoidType); });
+        expectRefused([&] { callPublishAs(pubAddr, 1, 0, 0, 42, 0, 0, fakeVoidType); });
+        expectRefused([&] { callPublishAs(pubAddr, 1, 0, 0, 42, 99, -1, fakeVoidType); });
+        expectRefused([&] { callPublishAs(pubAddr, 1, 0, 0, 42, 99, 0, 0); });
+        expectRefused([&] { callPublishAs(pubAddr, 2, 0, 0, 42, 99, 0, fakeVoidType); });
+        expectRefused([&] { callPublishAs(pubAddr, 1, 0, 0, 42, 99, 0, fakeVoidType, 1); });
+        expectRefused([&] { callPublishAs(pubAddr, 1, 0, 0, 42, 99, 0, fakeVoidType, 0, 24); });
+
+        bool faultCaught = false;
+        try { callPublishAs(faultAddr, 1, 0, 0, 42, 99, 0, fakeVoidType); }
+        catch (const renium_functions::Failure& failure) {
+            faultCaught = failure.code == renium_functions::InvocationCode;
+        }
+        Check(faultCaught);
+    }
     return 0;
 }

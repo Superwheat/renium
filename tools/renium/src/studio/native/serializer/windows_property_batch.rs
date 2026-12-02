@@ -27,6 +27,7 @@ pub(crate) struct NativePropertyBatch {
     common: Vec<u8>,
     package_flag: bool,
     entrypoint: usize,
+    batch_entrypoint: usize,
     classes: HashMap<usize, String>,
     identities: HashMap<usize, (usize, usize)>,
     bindings: HashMap<(usize, String), Binding>,
@@ -80,7 +81,8 @@ impl NativePropertyBatch {
             &current,
             remaining.as_millis().clamp(1, 3000) as u32,
         )?;
-        let entrypoint = helper + helper_export_rva("ReniumReadProperty")?;
+        let entrypoint = helper.export("ReniumReadProperty")?;
+        let batch_entrypoint = helper.export("ReniumReadPropertyBatch")?;
         crate::app::profile::record_between(
             "native property batch target preparation",
             started,
@@ -103,6 +105,7 @@ impl NativePropertyBatch {
             common,
             package_flag: false,
             entrypoint,
+            batch_entrypoint,
             classes: HashMap::new(),
             identities: HashMap::new(),
             bindings: HashMap::new(),
@@ -253,8 +256,7 @@ impl NativePropertyBatch {
         );
         let started = Instant::now();
         let deadline = started + timeout;
-        let entry = self.entrypoint - helper_export_rva("ReniumReadProperty")?
-            + helper_export_rva("ReniumReadPropertyBatch")?;
+        let entry = self.batch_entrypoint;
         let memory = Rc::clone(&self.memory);
         let mut remote = memory.allocate(8 + SIZE * fields.len())?;
         memory.write(remote.address, &(fields.len() as u64).to_le_bytes())?;
