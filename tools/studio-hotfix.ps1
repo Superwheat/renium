@@ -164,17 +164,15 @@ function Update-VersionFiles([string]$Root, [string]$OldVersion, [string]$NewVer
     }
     [IO.File]::WriteAllText($compatPath, (($newCompat | ConvertTo-Json -Depth 6) + "`n"), $utf8NoBom)
 
-    # Prepend Studio-labeled release notes to changelog.md
+    # Prepend release notes to changelog.md
     $changelogPath = Join-Path $Root 'tools/renium-vscode-extension/changelog.md'
     $changelog = [IO.File]::ReadAllText($changelogPath, $utf8NoBom)
-    $studioList = ($allStudio | ForEach-Object { "``$_``" }) -join ', '
     $section = @(
-        "## $NewVersion - $today (Studio $shortStudio hotfix)",
+        "## $NewVersion - $today",
         '',
-        '### Studio Compatibility Hotfix',
+        '### Fixes & Improvements',
         '',
-        "- **Roblox Studio $shortStudio (``$FullStudioVersion``):** $Note",
-        "- **Verified Studio builds:** $studioList",
+        "- **Roblox Studio ${shortStudio}:** $Note",
         ''
     ) -join "`r`n"
     $updatedChangelog = [regex]::Replace($changelog, "(?m)^# Changelog\r?\n\r?\n", "# Changelog`r`n`r`n$section`r`n", 1)
