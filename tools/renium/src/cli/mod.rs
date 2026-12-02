@@ -362,6 +362,11 @@ pub(super) enum Commands {
     )]
     NativeProbe(NativeProbeArgs),
     #[command(
+        name = "native-patch",
+        about = "Manage signed per-Studio-version native hotfix patches"
+    )]
+    NativePatch(NativePatchArgs),
+    #[command(
         name = "ip",
         alias = "imp",
         alias = "import-path",
@@ -2866,6 +2871,60 @@ pub(crate) struct NativeProbeArgs {
     pub(crate) title: Option<String>,
     #[arg(long, help = "Exit with failure if any operation is degraded")]
     pub(crate) require_native: bool,
+}
+
+#[derive(Parser)]
+pub(crate) struct NativePatchArgs {
+    #[command(subcommand)]
+    pub(crate) command: NativePatchCommand,
+}
+
+#[derive(Subcommand)]
+pub(crate) enum NativePatchCommand {
+    #[command(about = "Show installed Studio versions and active per-Studio native patches")]
+    Status,
+    #[command(about = "List signed per-Studio patch releases from the patch manifest")]
+    List(NativePatchListArgs),
+    #[command(
+        about = "Download and verify signed native patch(es) for installed or selected Studio versions"
+    )]
+    Update(NativePatchUpdateArgs),
+    #[command(about = "Remove cached per-Studio native patch(es)")]
+    Clear(NativePatchClearArgs),
+}
+
+#[derive(Parser)]
+pub(crate) struct NativePatchListArgs {
+    #[arg(
+        long,
+        help = "Override the signed studio-patches manifest URL or file path"
+    )]
+    pub(crate) manifest: Option<String>,
+}
+
+#[derive(Parser)]
+pub(crate) struct NativePatchUpdateArgs {
+    #[arg(
+        long,
+        value_name = "VERSION",
+        help = "Specific Roblox Studio version to install (for example 0.749.0.7491426)"
+    )]
+    pub(crate) studio: Option<String>,
+    #[arg(
+        long,
+        help = "Override the signed studio-patches manifest URL or file path"
+    )]
+    pub(crate) manifest: Option<String>,
+}
+
+#[derive(Parser)]
+pub(crate) struct NativePatchClearArgs {
+    #[arg(
+        long,
+        value_name = "VERSION",
+        help = "Remove only the patch cached for this Studio version"
+    )]
+    pub(crate) studio: Option<String>,
 }
 
 #[derive(Parser)]

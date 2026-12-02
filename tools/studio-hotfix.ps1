@@ -22,13 +22,17 @@ hotfixes, local installs, verification, and Studio-labeled patch releases.
 #>
 [CmdletBinding()]
 param(
-    [ValidateSet('prepare', 'verify', 'install-local', 'release', 'status')]
+    [ValidateSet('prepare', 'verify', 'install-local', 'publish-patch', 'release', 'status')]
     [string]$Action = 'status',
     [string]$WorktreePath,
     [string]$BaseRef = 'origin/main',
     [string]$Studio,
     [string]$StudioVersion,
     [string[]]$AlsoSupports = @(),
+    [string]$SubmitTaskRva,
+    [string[]]$SubmitTaskAnchors = @(),
+    [string]$SubmitTaskSignature,
+    [string]$SerializerSignature,
     [string]$Summary,
     [switch]$SkipCanary,
     [switch]$Push
@@ -290,6 +294,87 @@ switch ($Action) {
             & $rbx --version
         } finally {
             Remove-Item -LiteralPath $tmpPlugin -Force -ErrorAction SilentlyContinue
+        }
+    }
+
+    'publish-patch' {
+        $targetRoot = if (Test-Path -LiteralPath $WorktreePath -PathType Container) { $WorktreePath } else { $repoRoot }
+        if (-not $StudioVersion) {
+            $installed = Get-LatestInstalledStudio
+            if ($installed) { $StudioVersion = $installed.Version }
+        }
+        if (-not $StudioVersion) {
+            throw 'Provide -StudioVersion (for example 0.749.0.7491426)'
+        }
+        $StudioVersion = ($StudioVersion -replace ',\s*', '.').Trim()
+        if ($StudioVersion -notmatch '^[0-9]+(\.[0-9]+){1,3}$') {
+            throw "Invalid -StudioVersion: $StudioVersion"
+        }
+        if (-not $Summary) {
+            throw 'Provide -Summary describing this Studio patch'
+        }
+        $utf8NoBom = [Text.UTF8Encoding]::new($false)
+        $specDir = Join-Path $targetRoot 'studio-patches'
+        New-Item -ItemType Directory -Path $specDir -Force | Out-Null
+        $specPath = Join-Path $specDir "$StudioVersion.json"
+        $prevRev = 0
+        $existingLocators = $null
+        if (Test-Path -LiteralPath $specPath -PathType Leaf) {
+            $prevSpec = Get-Content -LiteralPath $specPath -Raw | ConvertFrom-Json
+            $prevRev = [int]$prevSpec.patchRevision
+            $existingLocators = $prevSpec.windowsX64.locators
+        }
+        $rev = $prevRev + 1
+        $locators = [ordered]@{}
+        if ($SubmitTaskRva) {
+            $locators['submitTaskRva'] = $SubmitTaskRva
+        } elseif ($existingLocators -and $existingLocators.PSObject.Properties['submitTaskRva'] -and $existingLocators.submitTaskRva) {
+            $locators['submitTaskRva'] = $existingLocators.submitTaskRva
+        }
+        if ($SubmitTaskAnchors.Count -gt 0) {
+            $locators['submitTaskAnchors'] = @($SubmitTaskAnchors)
+        } elseif ($existingLocators -and $existingLocators.PSObject.Properties['submitTaskAnchors'] -and $existingLocators.submitTaskAnchors) {
+            $locators['submitTaskAnchors'] = @($existingLocators.submitTaskAnchors)
+        }
+        if ($SubmitTaskSignature) {
+            $locators['submitTaskSignature'] = $SubmitTaskSignature
+        } elseif ($existingLocators -and $existingLocators.PSObject.Properties['submitTaskSignature'] -and $existingLocators.submitTaskSignature) {
+            $locators['submitTaskSignature'] = $existingLocators.submitTaskSignature
+        }
+        if ($SerializerSignature) {
+            $locators['serializerSignature'] = $SerializerSignature
+        } elseif ($existingLocators -and $existingLocators.PSObject.Properties['serializerSignature'] -and $existingLocators.serializerSignature) {
+            $locators['serializerSignature'] = $existingLocators.serializerSignature
+        }
+        $spec = [ordered]@{
+            studioVersion = $StudioVersion
+            patchRevision = $rev
+            publishedAt = (Get-Date).ToString('yyyy-MM-dd')
+            notes = $Summary
+            windowsX64 = [ordered]@{
+                locators = $locators
+            }
+        }
+        [IO.File]::WriteAllText($specPath, (($spec | ConvertTo-Json -Depth 6) + "`n"), $utf8NoBom)
+        Invoke-Git $targetRoot @('add', "studio-patches/$StudioVersion.json")
+        $dirty = ((git -C $targetRoot status --short) -join "`n").Trim()
+        if ($dirty) {
+            $commitMsg = "Studio patch $StudioVersion (rev $rev)`n`n$Summary`n"
+            $commitMsg | & git -C $targetRoot commit -F -
+            if ($LASTEXITCODE -ne 0) { throw 'git commit failed' }
+        }
+        $tag = if ($rev -eq 1) { "studio-patch-$StudioVersion" } else { "studio-patch-$StudioVersion-r$rev" }
+        $tagMsg = "Studio patch $StudioVersion (rev $rev)`n`n$Summary`n"
+        $tagMsg | & git -C $targetRoot tag -s $tag -F -
+        if ($LASTEXITCODE -ne 0) { throw "git tag -s $tag failed" }
+        Invoke-Git $targetRoot @('-c', 'gpg.ssh.allowedSignersFile=.github/allowed_signers', 'verify-tag', $tag)
+        Write-Host "Created signed Studio patch tag $tag (no Renium version bump)."
+        if ($Push) {
+            Invoke-Git $targetRoot @('push', 'origin', 'HEAD:main')
+            Invoke-Git $targetRoot @('push', 'origin', $tag)
+            Write-Host "Pushed main and $tag to origin (triggers Studio native patch release workflow)."
+        } else {
+            Write-Host "Push when ready: git -C `"$targetRoot`" push origin HEAD:main && git -C `"$targetRoot`" push origin $tag"
         }
     }
 

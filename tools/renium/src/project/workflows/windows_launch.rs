@@ -209,9 +209,21 @@ pub(crate) fn spawn_detached_on_visible_desktop(
 
 const LAUNCH_BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/renium-launch.dll"));
 
-fn launch_module_path_in(base: &Path) -> Result<PathBuf> {
+fn launch_module_bytes(studio_executable: Option<&Path>) -> std::borrow::Cow<'static, [u8]> {
+    studio_executable
+        .and_then(|exe| {
+            crate::studio::native::patches::helper_bytes_for_executable(
+                exe,
+                crate::studio::native::patches::HelperKind::Launch,
+            )
+        })
+        .map(std::borrow::Cow::Owned)
+        .unwrap_or(std::borrow::Cow::Borrowed(LAUNCH_BYTES))
+}
+
+fn launch_module_path_in_with_bytes(base: &Path, bytes: &[u8]) -> Result<PathBuf> {
     use sha2::{Digest, Sha256};
-    let digest = Sha256::digest(LAUNCH_BYTES);
+    let digest = Sha256::digest(bytes);
     let short_hash = u64::from_le_bytes(digest[..8].try_into().unwrap());
     let directory = crate::system::files::expand_short_names(base.to_path_buf()).join(format!(
         "launch-{}-{short_hash:016x}",
@@ -219,17 +231,18 @@ fn launch_module_path_in(base: &Path) -> Result<PathBuf> {
     ));
     std::fs::create_dir_all(&directory)?;
     let path = directory.join("renium-launch.dll");
-    if std::fs::read(&path).ok().as_deref() != Some(LAUNCH_BYTES) {
-        crate::system::files::atomic_write_file(&path, LAUNCH_BYTES)?;
+    if std::fs::read(&path).ok().as_deref() != Some(bytes) {
+        crate::system::files::atomic_write_file(&path, bytes)?;
     }
     Ok(path)
 }
 
-fn launch_module_path() -> Result<PathBuf> {
+fn launch_module_path_for(studio_executable: Option<&Path>) -> Result<PathBuf> {
     let base = crate::app::update::user_data_dir()
         .map(|dir| dir.join("native"))
         .unwrap_or_else(|_| std::env::temp_dir().join("renium-native"));
-    launch_module_path_in(&base)
+    let bytes = launch_module_bytes(studio_executable);
+    launch_module_path_in_with_bytes(&base, &bytes)
 }
 
 fn load_launch_module(path: &Path) -> Result<HMODULE> {
@@ -245,9 +258,13 @@ fn load_launch_module(path: &Path) -> Result<HMODULE> {
     Ok(module)
 }
 
-fn launch_module() -> Result<HMODULE> {
-    let path = launch_module_path()?;
+fn launch_module_for(studio_executable: Option<&Path>) -> Result<HMODULE> {
+    let path = launch_module_path_for(studio_executable)?;
     load_launch_module(&path)
+}
+
+fn launch_module() -> Result<HMODULE> {
+    launch_module_for(None)
 }
 
 fn armed_event_name(pid: u32) -> Vec<u16> {
@@ -387,7 +404,7 @@ pub(super) fn spawn(executable: &Path, arguments: &[&OsStr]) -> Result<u32> {
     let pid = process.dwProcessId;
     let main_thread_id = process.dwThreadId;
     unsafe { CloseHandle(process.hThread) };
-    attach_new_process_guard(pid, main_thread_id, process.hProcess);
+    attach_new_process_guard(pid, main_thread_id, process.hProcess, Some(executable));
     // Only ordinary Edit launches restore the Edit window's maximized state.
     // Test tasks restore their own instance-specific Studio layout.
     if studio_remembers_maximized() {
@@ -396,15 +413,27 @@ pub(super) fn spawn(executable: &Path, arguments: &[&OsStr]) -> Result<u32> {
     Ok(pid)
 }
 
-fn attach_new_process_guard(pid: u32, main_thread_id: u32, process_handle: HANDLE) {
+fn attach_new_process_guard(
+    pid: u32,
+    main_thread_id: u32,
+    process_handle: HANDLE,
+    studio_executable: Option<&Path>,
+) {
     let process_raw = process_handle as usize;
+    let studio_exe = studio_executable.map(Path::to_path_buf);
     let (done_tx, done_rx) = std::sync::mpsc::sync_channel::<()>(1);
     std::thread::spawn(move || {
         let process_handle = process_raw as HANDLE;
         let _close_process = crate::system::files::OnDrop::new(|| unsafe {
             CloseHandle(process_handle);
         });
-        let _ = wait_and_arm_thread(pid, main_thread_id, process_handle, Duration::from_secs(20));
+        let _ = wait_and_arm_thread(
+            pid,
+            main_thread_id,
+            process_handle,
+            Duration::from_secs(20),
+            studio_exe.as_deref(),
+        );
         let _ = done_tx.try_send(());
     });
     let _ = done_rx.recv_timeout(Duration::from_secs(4));
@@ -415,6 +444,7 @@ fn wait_and_arm_thread(
     main_thread_id: u32,
     process_handle: HANDLE,
     timeout: Duration,
+    studio_executable: Option<&Path>,
 ) -> Result<()> {
     if is_process_armed(pid) {
         return Ok(());
@@ -428,7 +458,7 @@ fn wait_and_arm_thread(
     let _close_event = crate::system::files::OnDrop::new(|| unsafe {
         CloseHandle(armed_event);
     });
-    let module = launch_module()?;
+    let module = launch_module_for(studio_executable)?;
     let _free_module = crate::system::files::OnDrop::new(|| unsafe {
         FreeLibrary(module);
     });
@@ -699,6 +729,7 @@ pub(crate) fn watch_and_protect_children(
                                 thread_id,
                                 handle,
                                 Duration::from_secs(20),
+                                None,
                             );
                         });
                     }
@@ -867,7 +898,8 @@ mod tests {
         let _cleanup = crate::system::files::OnDrop::new(|| {
             let _ = std::fs::remove_dir_all(&scratch);
         });
-        let path = launch_module_path_in(&scratch).expect("extract launch guard DLL");
+        let path = launch_module_path_in_with_bytes(&scratch, LAUNCH_BYTES)
+            .expect("extract launch guard DLL");
         assert_eq!(
             path.file_name().and_then(OsStr::to_str),
             Some("renium-launch.dll")

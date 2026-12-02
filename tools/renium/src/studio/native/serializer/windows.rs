@@ -731,13 +731,38 @@ fn trace_serializer(path: &Path, bytes: &[u8]) -> Result<SerializerTrace> {
          4C 89 ?? 24 38 4C 89 ?? 24 30 48 8D 45 ?? 48 89 44 24 28 44 89 ?? 24 20 \
          4C 8D 8D ?? ?? ?? ?? 4D 8B ?? 48 8D 55 ?? 48 8D 8D ?? ?? ?? ?? E8 ?? ?? ?? ??",
     )?;
-    let (sequence, sequence_count) = unique_match(
+    let (mut sequence, mut sequence_count) = unique_match(
         find_masked_where(bytes, &signature, start, end, |sequence| {
             let b = &bytes[*sequence..*sequence + signature.len()];
             serializer_operands_consistent(b)
         })
         .into_iter(),
     );
+    if sequence_count != 1 {
+        let mut patched_sig = crate::studio::native::patches::installed_patch_for_executable(path)
+            .and_then(|entry| entry.windows_x64)
+            .and_then(|win| win.locators.serializer_signature);
+        if patched_sig.is_none()
+            && crate::studio::native::patches::maybe_auto_fetch_for_executable(path)
+        {
+            patched_sig = crate::studio::native::patches::installed_patch_for_executable(path)
+                .and_then(|entry| entry.windows_x64)
+                .and_then(|win| win.locators.serializer_signature);
+        }
+        if let Some(raw_sig) = patched_sig
+            && let Ok(override_sig) = masked(&raw_sig)
+        {
+            let found = unique_match(
+                find_masked_where(bytes, &override_sig, start, end, |seq| {
+                    let b = &bytes[*seq..*seq + override_sig.len()];
+                    b.len() >= 82 && serializer_operands_consistent(b)
+                })
+                .into_iter(),
+            );
+            sequence = found.0;
+            sequence_count = found.1;
+        }
+    }
     if sequence_count != 1 {
         bail!(
             "Studio serializer signature matched {} locations",
@@ -1180,17 +1205,17 @@ fn find_rip_lea_references(
     refs
 }
 
-fn submit_task_from_anchors(executable: &[u8], image: &PeImage<'_>) -> Result<Option<usize>> {
+fn submit_task_from_anchor_list(
+    executable: &[u8],
+    image: &PeImage<'_>,
+    anchors: &[&[u8]],
+) -> Result<Option<usize>> {
     use iced_x86::{Decoder, DecoderOptions, Mnemonic, OpKind};
-    const ANCHORS: [&[u8]; 2] = [
-        b"[DFLog::RealtimeMedia] Failed to submit {} task\0",
-        b"[FLog::AdService] AdService::onServiceProvider - failed to submit gameSettingsChanged task, DataModel is shutting down\0",
-    ];
     let Ok(rdata) = image.section(b".rdata") else {
         return Ok(None);
     };
     let mut candidates = HashSet::new();
-    for anchor in ANCHORS {
+    for anchor in anchors {
         for str_off in pattern_matches(
             executable,
             anchor,
@@ -1230,6 +1255,98 @@ fn submit_task_from_anchors(executable: &[u8], image: &PeImage<'_>) -> Result<Op
         );
     }
     Ok(candidates.into_iter().next())
+}
+
+fn submit_task_from_anchors(executable: &[u8], image: &PeImage<'_>) -> Result<Option<usize>> {
+    const ANCHORS: [&[u8]; 2] = [
+        b"[DFLog::RealtimeMedia] Failed to submit {} task\0",
+        b"[FLog::AdService] AdService::onServiceProvider - failed to submit gameSettingsChanged task, DataModel is shutting down\0",
+    ];
+    submit_task_from_anchor_list(executable, image, &ANCHORS)
+}
+
+fn submit_task_from_patch(
+    path: &Path,
+    executable: &[u8],
+    image: &PeImage<'_>,
+) -> Result<Option<usize>> {
+    use sha2::{Digest, Sha256};
+    let Some(entry) = crate::studio::native::patches::installed_patch_for_executable(path) else {
+        return Ok(None);
+    };
+    let Some(win) = entry.windows_x64 else {
+        return Ok(None);
+    };
+    if let Some(expected_sha) = win.image_sha256.as_deref() {
+        let actual_sha = format!("{:x}", Sha256::digest(executable));
+        if !actual_sha.eq_ignore_ascii_case(expected_sha.trim()) {
+            return Ok(None);
+        }
+    }
+    if let Some(rva_hex) = win.locators.submit_task_rva.as_deref()
+        && let Some(rva) = crate::studio::native::patches::parse_hex_rva(rva_hex)
+        && is_submit_task_candidate(image, rva)
+    {
+        return Ok(Some(rva));
+    }
+    if !win.locators.submit_task_anchors.is_empty() {
+        let nul_anchors: Vec<Vec<u8>> = win
+            .locators
+            .submit_task_anchors
+            .iter()
+            .map(|s| {
+                let mut bytes = s.as_bytes().to_vec();
+                if !bytes.ends_with(&[0]) {
+                    bytes.push(0);
+                }
+                bytes
+            })
+            .collect();
+        let refs: Vec<&[u8]> = nul_anchors.iter().map(Vec::as_slice).collect();
+        if let Some(rva) = submit_task_from_anchor_list(executable, image, &refs)? {
+            return Ok(Some(rva));
+        }
+    }
+    if let Some(raw_sig) = win.locators.submit_task_signature.as_deref() {
+        let sig = masked(raw_sig)?;
+        let text = image.section(b".text")?;
+        let matches = find_masked_where(
+            executable,
+            &sig,
+            text.raw_offset,
+            text.raw_offset + text.raw_size,
+            |offset| {
+                image
+                    .offset_to_rva(*offset)
+                    .is_ok_and(|rva| is_submit_task_candidate(image, rva))
+            },
+        );
+        if matches.len() == 1 {
+            return Ok(Some(image.offset_to_rva(matches[0])?));
+        }
+    }
+    Ok(None)
+}
+
+fn renderer_submit_task_rva_for_path(
+    path: &Path,
+    executable: &[u8],
+    image: &PeImage<'_>,
+) -> Result<usize> {
+    if let Some(rva) = submit_task_from_patch(path, executable, image)? {
+        return Ok(rva);
+    }
+    match renderer_submit_task_rva(executable, image) {
+        Ok(rva) => Ok(rva),
+        Err(error) => {
+            if crate::studio::native::patches::maybe_auto_fetch_for_executable(path)
+                && let Some(rva) = submit_task_from_patch(path, executable, image)?
+            {
+                return Ok(rva);
+            }
+            Err(error)
+        }
+    }
 }
 
 fn renderer_submit_task_rva(executable: &[u8], image: &PeImage<'_>) -> Result<usize> {
@@ -1283,7 +1400,7 @@ fn package_layout(path: &Path) -> Result<PackageLayout> {
         data: image.section(b".data")?,
         rdata: image.section(b".rdata").ok(),
         text: image.section(b".text")?,
-        submit_task: renderer_submit_task_rva(bytes, &image)?,
+        submit_task: renderer_submit_task_rva_for_path(path, bytes, &image)?,
         data_model_vtable: undo_selection::descriptor_vtable(&image, b".?AVDataModel@RBX@@\0").ok(),
         image_stamp: image.image_stamp,
         function_ranges: {
@@ -1954,17 +2071,30 @@ fn select_service_root(
     Ok(())
 }
 
-fn helper_path() -> Result<PathBuf> {
-    let hash = fnv1a(HELPER_BYTES);
-    let directory = std::env::temp_dir().join("renium-native");
+fn helper_path_for(
+    studio_path: Option<&Path>,
+) -> Result<(PathBuf, std::borrow::Cow<'static, [u8]>)> {
+    let bytes = studio_path
+        .and_then(|path| {
+            crate::studio::native::patches::helper_bytes_for_executable(
+                path,
+                crate::studio::native::patches::HelperKind::StudioHelper,
+            )
+        })
+        .map(std::borrow::Cow::Owned)
+        .unwrap_or(std::borrow::Cow::Borrowed(HELPER_BYTES));
+    let hash = fnv1a(&bytes);
+    let directory = crate::app::update::user_data_dir()
+        .map(|dir| dir.join("native"))
+        .unwrap_or_else(|_| std::env::temp_dir().join("renium-native"));
     fs::create_dir_all(&directory)
         .with_context(|| format!("Could not create {}", directory.display()))?;
     let path = directory.join(format!("renium-studio-helper-{hash:016x}.dll"));
-    if fs::read(&path).ok().as_deref() != Some(HELPER_BYTES) {
-        atomic_write_file(&path, HELPER_BYTES)
+    if fs::read(&path).ok().as_deref() != Some(bytes.as_ref()) {
+        atomic_write_file(&path, &bytes)
             .with_context(|| format!("Could not install Studio helper {}", path.display()))?;
     }
-    Ok(path)
+    Ok((path, bytes))
 }
 
 fn normalized_path(path: &Path) -> String {
@@ -1990,9 +2120,17 @@ fn ensure_helper_loaded_with_timeout(
     timeout: u32,
 ) -> Result<usize> {
     memory.ensure_writes_verified()?;
-    let path = helper_path()?;
+    let studio_path = current_modules
+        .iter()
+        .find(|m| m.name.eq_ignore_ascii_case("RobloxStudioBeta.exe"))
+        .map(|m| m.path.as_path());
+    let (path, helper_bytes) = helper_path_for(studio_path)?;
     let helper = ensure_library_loaded(pid, memory, current_modules, timeout, &path)?;
-    let version_rva = helper_export_rva("ReniumSerializerAbiVersion")?;
+    let exports = parse_pe_export_rvas(&helper_bytes)?;
+    let version_rva = exports
+        .get("ReniumSerializerAbiVersion")
+        .copied()
+        .context("Studio helper is missing ReniumSerializerAbiVersion")?;
     anyhow::ensure!(
         memory.read_u32(helper + version_rva)? == SERIALIZER_VERSION,
         "Incompatible native serializer helper protocol; restart Studio with the matching Renium build"
@@ -2070,36 +2208,41 @@ fn wide(value: impl AsRef<OsStr>) -> Vec<u16> {
         .collect()
 }
 
+fn parse_pe_export_rvas(bytes: &[u8]) -> Result<HashMap<String, usize>> {
+    let image = PeImage::parse(bytes)?;
+    let pe_offset = read_u32(bytes, 0x3c)? as usize;
+    let optional_offset = pe_offset + 24;
+    let export_rva = read_u32(bytes, optional_offset + 112)? as usize;
+    let export_offset = image.rva_to_offset(export_rva)?;
+    let function_count = read_u32(bytes, export_offset + 20)? as usize;
+    let name_count = read_u32(bytes, export_offset + 24)? as usize;
+    let functions = image.rva_to_offset(read_u32(bytes, export_offset + 28)? as usize)?;
+    let names = image.rva_to_offset(read_u32(bytes, export_offset + 32)? as usize)?;
+    let ordinals = image.rva_to_offset(read_u32(bytes, export_offset + 36)? as usize)?;
+    let mut exports = HashMap::with_capacity(name_count);
+    for index in 0..name_count {
+        let name_rva = read_u32(bytes, names + index * 4)? as usize;
+        let name_offset = image.rva_to_offset(name_rva)?;
+        let end = bytes[name_offset..]
+            .iter()
+            .position(|byte| *byte == 0)
+            .context("Studio helper export name is unterminated")?;
+        let name = std::str::from_utf8(&bytes[name_offset..name_offset + end])?.to_string();
+        let ordinal = read_u16(bytes, ordinals + index * 2)? as usize;
+        if ordinal >= function_count {
+            bail!("Studio helper export ordinal is invalid");
+        }
+        let rva = read_u32(bytes, functions + ordinal * 4)? as usize;
+        exports.insert(name, rva);
+    }
+    Ok(exports)
+}
+
 fn helper_export_rvas() -> Result<&'static HashMap<String, usize>> {
     if let Some(exports) = HELPER_EXPORT_RVAS.get() {
         return Ok(exports);
     }
-    let image = PeImage::parse(HELPER_BYTES)?;
-    let pe_offset = read_u32(HELPER_BYTES, 0x3c)? as usize;
-    let optional_offset = pe_offset + 24;
-    let export_rva = read_u32(HELPER_BYTES, optional_offset + 112)? as usize;
-    let export_offset = image.rva_to_offset(export_rva)?;
-    let function_count = read_u32(HELPER_BYTES, export_offset + 20)? as usize;
-    let name_count = read_u32(HELPER_BYTES, export_offset + 24)? as usize;
-    let functions = image.rva_to_offset(read_u32(HELPER_BYTES, export_offset + 28)? as usize)?;
-    let names = image.rva_to_offset(read_u32(HELPER_BYTES, export_offset + 32)? as usize)?;
-    let ordinals = image.rva_to_offset(read_u32(HELPER_BYTES, export_offset + 36)? as usize)?;
-    let mut exports = HashMap::with_capacity(name_count);
-    for index in 0..name_count {
-        let name_rva = read_u32(HELPER_BYTES, names + index * 4)? as usize;
-        let name_offset = image.rva_to_offset(name_rva)?;
-        let end = HELPER_BYTES[name_offset..]
-            .iter()
-            .position(|byte| *byte == 0)
-            .context("Studio helper export name is unterminated")?;
-        let name = std::str::from_utf8(&HELPER_BYTES[name_offset..name_offset + end])?.to_string();
-        let ordinal = read_u16(HELPER_BYTES, ordinals + index * 2)? as usize;
-        if ordinal >= function_count {
-            bail!("Studio helper export ordinal is invalid");
-        }
-        let rva = read_u32(HELPER_BYTES, functions + ordinal * 4)? as usize;
-        exports.insert(name, rva);
-    }
+    let exports = parse_pe_export_rvas(HELPER_BYTES)?;
     let _ = HELPER_EXPORT_RVAS.set(exports);
     Ok(HELPER_EXPORT_RVAS
         .get()

@@ -944,23 +944,37 @@ fn update_notice_due(last: Option<u128>, now: u128) -> bool {
     last.is_none_or(|last| now < last || now - last >= UPDATE_NOTICE_INTERVAL_MS)
 }
 
-fn verify_manifest(manifest: &SignedUpdateManifest) -> Result<()> {
-    let raw_key = env::var("RENIUM_UPDATE_PUBLIC_KEY")
-        .ok()
-        .or_else(|| option_env!("RENIUM_UPDATE_PUBLIC_KEY").map(str::to_string))
-        .unwrap_or_else(|| UPDATE_PUBLIC_KEY.to_string());
-    let key_bytes = base64::decode(raw_key.trim()).context("Invalid update public key base64")?;
+pub(crate) fn verify_signed_bytes_with_key(
+    payload: &[u8],
+    signature_b64: &str,
+    public_key_b64: &str,
+) -> Result<()> {
+    let key_bytes =
+        base64::decode(public_key_b64.trim()).context("Invalid update public key base64")?;
     let key_bytes: [u8; 32] = key_bytes
         .try_into()
         .map_err(|_| anyhow::anyhow!("Update public key must be 32 bytes"))?;
     let signature_bytes =
-        base64::decode(&manifest.signature).context("Invalid manifest signature base64")?;
+        base64::decode(signature_b64.trim()).context("Invalid manifest signature base64")?;
     let signature = Signature::from_slice(&signature_bytes)
         .map_err(|error| anyhow::anyhow!("Invalid manifest signature: {error}"))?;
     let key = VerifyingKey::from_bytes(&key_bytes)
         .map_err(|error| anyhow::anyhow!("Invalid update public key: {error}"))?;
+    key.verify(payload, &signature)
+        .context("Manifest signature verification failed")
+}
+
+pub(crate) fn verify_signed_bytes(payload: &[u8], signature_b64: &str) -> Result<()> {
+    let raw_key = env::var("RENIUM_UPDATE_PUBLIC_KEY")
+        .ok()
+        .or_else(|| option_env!("RENIUM_UPDATE_PUBLIC_KEY").map(str::to_string))
+        .unwrap_or_else(|| UPDATE_PUBLIC_KEY.to_string());
+    verify_signed_bytes_with_key(payload, signature_b64, &raw_key)
+}
+
+fn verify_manifest(manifest: &SignedUpdateManifest) -> Result<()> {
     let payload = serde_json::to_vec(&manifest.payload)?;
-    key.verify(&payload, &signature)
+    verify_signed_bytes(&payload, &manifest.signature)
         .context("Update manifest signature verification failed")
 }
 

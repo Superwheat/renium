@@ -351,6 +351,7 @@ fn resumes_global_studio_controls(command: &Commands) -> bool {
             | Commands::FpsGlobalWorker
             | Commands::UpdateHelper(_)
             | Commands::NativeProbe(_)
+            | Commands::NativePatch(_)
             | Commands::BridgeDaemon(_)
             | Commands::CheckLuau(_)
             | Commands::Report(_)
@@ -491,6 +492,7 @@ fn checks_agent_instructions(command: &Commands) -> bool {
         command,
         Commands::Init(_)
             | Commands::NativeProbe(_)
+            | Commands::NativePatch(_)
             | Commands::ImportRojo(_)
             | Commands::Report(_)
             | Commands::Plugin(_)

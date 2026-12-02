@@ -50,12 +50,21 @@ pub(crate) struct AudioPacket {
     pub(crate) payload: Vec<u8>,
 }
 
-fn ensure_audio_helper_path() -> Result<PathBuf> {
+fn ensure_audio_helper_path(studio_path: Option<&Path>) -> Result<PathBuf> {
+    let bytes = studio_path
+        .and_then(|path| {
+            crate::studio::native::patches::helper_bytes_for_executable(
+                path,
+                crate::studio::native::patches::HelperKind::Audio,
+            )
+        })
+        .map(std::borrow::Cow::Owned)
+        .unwrap_or(std::borrow::Cow::Borrowed(HELPER));
     let directory = crate::app::update::user_data_dir()?.join("native");
     fs::create_dir_all(&directory)?;
-    let path = directory.join(format!("renium-audio-{:016x}.dll", fnv1a(HELPER)));
-    if fs::read(&path).ok().as_deref() != Some(HELPER) {
-        atomic_write_file(&path, HELPER)?;
+    let path = directory.join(format!("renium-audio-{:016x}.dll", fnv1a(&bytes)));
+    if fs::read(&path).ok().as_deref() != Some(bytes.as_ref()) {
+        atomic_write_file(&path, &bytes)?;
     }
     Ok(path)
 }
@@ -188,10 +197,14 @@ pub(crate) struct OutputState {
 
 impl AudioOutputGate {
     pub(crate) fn new(pid: u32) -> Result<Self> {
-        let path = ensure_audio_helper_path()?;
-        let entry = helper_export_rva(&path, c"ReniumAudioStep")?;
         let process = ProcessMemory::open_for_windows_audio(pid)?;
         let loaded = modules(pid)?;
+        let studio_path = loaded
+            .iter()
+            .find(|m| m.name.eq_ignore_ascii_case("RobloxStudioBeta.exe"))
+            .map(|m| m.path.as_path());
+        let path = ensure_audio_helper_path(studio_path)?;
+        let entry = helper_export_rva(&path, c"ReniumAudioStep")?;
         let base = ensure_library_loaded(pid, &process, &loaded, 5_000, &path)?;
         let (render_vtbl, _, system_release) = resolve_audioses_render_originals(&process, &loaded);
         Ok(Self {
@@ -380,10 +393,14 @@ impl AudioTap {
         use windows_sys::Win32::System::Memory::{
             CreateFileMappingW, FILE_MAP_ALL_ACCESS, MapViewOfFile, UnmapViewOfFile,
         };
-        let path = ensure_audio_helper_path()?;
-        let entry = helper_export_rva(&path, c"ReniumAudioTap")?;
         let process = ProcessMemory::open_for_windows_audio(pid)?;
         let loaded = modules(pid)?;
+        let studio_path = loaded
+            .iter()
+            .find(|m| m.name.eq_ignore_ascii_case("RobloxStudioBeta.exe"))
+            .map(|m| m.path.as_path());
+        let path = ensure_audio_helper_path(studio_path)?;
+        let entry = helper_export_rva(&path, c"ReniumAudioTap")?;
         let base = ensure_library_loaded(pid, &process, &loaded, 5_000, &path)?;
         let originals = resolve_audioses_render_originals(&process, &loaded);
 

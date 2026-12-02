@@ -144,11 +144,24 @@ fn remote_export_address(
 fn load_current_helper(pid: u32, process: &ProcessMemory, loaded: &[ModuleEntry]) -> Result<usize> {
     use windows_sys::Win32::Foundation::FreeLibrary;
     use windows_sys::Win32::System::LibraryLoader::{DONT_RESOLVE_DLL_REFERENCES, LoadLibraryExW};
+    let studio_path = loaded
+        .iter()
+        .find(|module| is_studio_exe_name(&module.name))
+        .map(|module| module.path.as_path());
+    let bytes = studio_path
+        .and_then(|path| {
+            crate::studio::native::patches::helper_bytes_for_executable(
+                path,
+                crate::studio::native::patches::HelperKind::Fps,
+            )
+        })
+        .map(std::borrow::Cow::Owned)
+        .unwrap_or(std::borrow::Cow::Borrowed(HELPER));
     let directory = crate::app::update::user_data_dir()?.join("native");
     fs::create_dir_all(&directory)?;
-    let path = directory.join(current_helper_name());
-    if fs::read(&path).ok().as_deref() != Some(HELPER) {
-        atomic_write_file(&path, HELPER)?;
+    let path = directory.join(format!("renium-fps-{:016x}.dll", fnv1a(&bytes)));
+    if fs::read(&path).ok().as_deref() != Some(bytes.as_ref()) {
+        atomic_write_file(&path, &bytes)?;
     }
     let local = unsafe {
         LoadLibraryExW(

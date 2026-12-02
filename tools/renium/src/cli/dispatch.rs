@@ -76,6 +76,7 @@ pub(crate) fn dispatch(command: Commands, project: Option<&Path>) -> Result<()> 
         Commands::NativeProbe(args) => crate::studio::native::serializer::probes::command(args),
         #[cfg(not(any(windows, target_os = "macos")))]
         Commands::NativeProbe(_) => anyhow::bail!("native probes need Windows or macOS"),
+        Commands::NativePatch(args) => crate::studio::native::patches::command(args),
         #[cfg(any(windows, target_os = "macos"))]
         Commands::NativePackage(args) => {
             crate::studio::native::serializer::native_package_command(args)

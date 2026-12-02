@@ -1,0 +1,748 @@
+//! Signed, per-Studio-version native patch bundles.
+//!
+//! Allows Renium to receive Studio-specific locator rules and updated native
+//! helper DLLs independently of full CLI/extension releases, while keeping
+//! cached patches indexed by Roblox Studio version so rolling back Studio works.
+use std::collections::{BTreeMap, HashMap};
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use sha2::{Digest, Sha256};
+
+use crate::app::output::print_json_output;
+use crate::app::update::{user_data_dir, verify_signed_bytes};
+use crate::cli::{NativePatchArgs, NativePatchCommand};
+use crate::system::files::atomic_write_file;
+
+pub(crate) const DEFAULT_STUDIO_PATCH_MANIFEST: &str = "https://github.com/Superwheat/renium/releases/download/studio-patches/studio-patches-manifest.json";
+
+const AUTO_FETCH_COOLDOWN: Duration = Duration::from_secs(600);
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SignedStudioPatchesManifest {
+    pub(crate) payload: StudioPatchesPayload,
+    pub(crate) signature: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct StudioPatchesPayload {
+    pub(crate) schema_version: u32,
+    pub(crate) generated_at_unix: u64,
+    pub(crate) patches: BTreeMap<String, StudioPatchEntry>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct StudioPatchEntry {
+    pub(crate) studio_version: String,
+    pub(crate) patch_revision: u32,
+    pub(crate) release_tag: String,
+    pub(crate) published_at: String,
+    #[serde(default)]
+    pub(crate) notes: String,
+    #[serde(default)]
+    pub(crate) windows_x64: Option<WindowsPatchPayload>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct WindowsPatchPayload {
+    #[serde(default)]
+    pub(crate) image_sha256: Option<String>,
+    #[serde(default)]
+    pub(crate) locators: StudioLocatorsPatch,
+    #[serde(default)]
+    pub(crate) helpers: StudioHelperArtifacts,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct StudioLocatorsPatch {
+    #[serde(default)]
+    pub(crate) submit_task_rva: Option<String>,
+    #[serde(default)]
+    pub(crate) submit_task_anchors: Vec<String>,
+    #[serde(default)]
+    pub(crate) submit_task_signature: Option<String>,
+    #[serde(default)]
+    pub(crate) serializer_signature: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct StudioHelperArtifacts {
+    #[serde(default)]
+    pub(crate) studio_helper: Option<PatchArtifact>,
+    #[serde(default)]
+    pub(crate) audio: Option<PatchArtifact>,
+    #[serde(default)]
+    pub(crate) fps: Option<PatchArtifact>,
+    #[serde(default)]
+    pub(crate) launch: Option<PatchArtifact>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PatchArtifact {
+    pub(crate) url: String,
+    pub(crate) sha256: String,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum HelperKind {
+    StudioHelper,
+    Audio,
+    Fps,
+    Launch,
+}
+
+impl HelperKind {
+    pub(crate) fn file_name(self) -> &'static str {
+        match self {
+            Self::StudioHelper => "renium-studio-helper.dll",
+            Self::Audio => "renium-audio.dll",
+            Self::Fps => "renium-fps.dll",
+            Self::Launch => "renium-launch.dll",
+        }
+    }
+
+    fn artifact(self, helpers: &StudioHelperArtifacts) -> Option<&PatchArtifact> {
+        match self {
+            Self::StudioHelper => helpers.studio_helper.as_ref(),
+            Self::Audio => helpers.audio.as_ref(),
+            Self::Fps => helpers.fps.as_ref(),
+            Self::Launch => helpers.launch.as_ref(),
+        }
+    }
+}
+
+pub(crate) fn parse_hex_rva(value: &str) -> Option<usize> {
+    let trimmed = value.trim();
+    let hex = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+        .unwrap_or(trimmed);
+    usize::from_str_radix(hex, 16).ok()
+}
+
+pub(crate) fn is_valid_studio_version(version: &str) -> bool {
+    let parts: Vec<&str> = version.split('.').collect();
+    (2..=4).contains(&parts.len())
+        && parts
+            .iter()
+            .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+fn patches_root() -> Result<PathBuf> {
+    Ok(user_data_dir()?.join("studio-patches"))
+}
+
+fn verify_studio_manifest(manifest: &SignedStudioPatchesManifest) -> Result<()> {
+    anyhow::ensure!(
+        manifest.payload.schema_version == 1,
+        "Unsupported studio-patches manifest schemaVersion {}",
+        manifest.payload.schema_version
+    );
+    let payload = serde_json::to_vec(&manifest.payload)?;
+    verify_signed_bytes(&payload, &manifest.signature)
+        .context("Studio patches manifest signature verification failed")
+}
+
+#[cfg(test)]
+fn verify_studio_manifest_with_key(
+    manifest: &SignedStudioPatchesManifest,
+    public_key_b64: &str,
+) -> Result<()> {
+    anyhow::ensure!(
+        manifest.payload.schema_version == 1,
+        "Unsupported studio-patches manifest schemaVersion {}",
+        manifest.payload.schema_version
+    );
+    let payload = serde_json::to_vec(&manifest.payload)?;
+    crate::app::update::verify_signed_bytes_with_key(&payload, &manifest.signature, public_key_b64)
+        .context("Studio patches manifest signature verification failed")
+}
+
+fn load_bytes_from_source(source: &str, temp_name: &str) -> Result<Vec<u8>> {
+    if source.starts_with("http://") || source.starts_with("https://") {
+        let path = env::temp_dir().join(format!("renium-patch-{}-{temp_name}", std::process::id()));
+        let result = crate::system::tools::download_to_file(source, &path).and_then(|_| {
+            fs::read(&path).with_context(|| format!("Failed to read {}", path.display()))
+        });
+        let _ = fs::remove_file(path);
+        return result;
+    }
+    let path = source.strip_prefix("file://").unwrap_or(source);
+    fs::read(path).with_context(|| format!("Failed to read {path}"))
+}
+
+fn fetch_manifest(source: &str) -> Result<SignedStudioPatchesManifest> {
+    let raw = load_bytes_from_source(source, "manifest.json")?;
+    let manifest: SignedStudioPatchesManifest = serde_json::from_slice(&raw)
+        .with_context(|| format!("Invalid studio-patches manifest JSON from {source}"))?;
+    verify_studio_manifest(&manifest)?;
+    Ok(manifest)
+}
+
+fn install_patch_entry_in(
+    root: &Path,
+    entry: &StudioPatchEntry,
+    mut fetch_artifact: impl FnMut(&str, &str) -> Result<Vec<u8>>,
+) -> Result<PathBuf> {
+    anyhow::ensure!(
+        is_valid_studio_version(&entry.studio_version),
+        "Invalid Studio version label in patch entry: {}",
+        entry.studio_version
+    );
+    let dir = root.join(&entry.studio_version);
+    fs::create_dir_all(&dir)?;
+
+    if let Some(win) = &entry.windows_x64 {
+        for kind in [
+            HelperKind::StudioHelper,
+            HelperKind::Audio,
+            HelperKind::Fps,
+            HelperKind::Launch,
+        ] {
+            if let Some(artifact) = kind.artifact(&win.helpers) {
+                let bytes = fetch_artifact(&artifact.url, kind.file_name()).with_context(|| {
+                    format!(
+                        "Failed to download {} for Studio {}",
+                        kind.file_name(),
+                        entry.studio_version
+                    )
+                })?;
+                let actual = sha256_hex(&bytes);
+                anyhow::ensure!(
+                    actual.eq_ignore_ascii_case(artifact.sha256.trim()),
+                    "SHA-256 mismatch for {} (Studio {}): expected {}, got {}",
+                    kind.file_name(),
+                    entry.studio_version,
+                    artifact.sha256,
+                    actual
+                );
+                atomic_write_file(&dir.join(kind.file_name()), &bytes)?;
+            }
+        }
+    }
+
+    let encoded = serde_json::to_vec_pretty(entry)?;
+    atomic_write_file(&dir.join("patch.json"), &encoded)?;
+    Ok(dir)
+}
+
+fn read_installed_patch_in(root: &Path, studio_version: &str) -> Option<StudioPatchEntry> {
+    if !is_valid_studio_version(studio_version) {
+        return None;
+    }
+    let path = root.join(studio_version).join("patch.json");
+    let raw = fs::read(path).ok()?;
+    let entry: StudioPatchEntry = serde_json::from_slice(&raw).ok()?;
+    (entry.studio_version == studio_version).then_some(entry)
+}
+
+fn read_helper_bytes_in(root: &Path, studio_version: &str, kind: HelperKind) -> Option<Vec<u8>> {
+    let entry = read_installed_patch_in(root, studio_version)?;
+    let artifact = kind.artifact(&entry.windows_x64.as_ref()?.helpers)?;
+    let bytes = fs::read(root.join(studio_version).join(kind.file_name())).ok()?;
+    sha256_hex(&bytes)
+        .eq_ignore_ascii_case(artifact.sha256.trim())
+        .then_some(bytes)
+}
+
+#[cfg(windows)]
+pub(crate) fn studio_file_version(path: &Path) -> Option<String> {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileVersionInfoSizeW, GetFileVersionInfoW, VS_FIXEDFILEINFO, VerQueryValueW,
+    };
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut handle = 0u32;
+    let size = unsafe { GetFileVersionInfoSizeW(wide.as_ptr(), &mut handle) };
+    if size == 0 {
+        return None;
+    }
+    let mut data = vec![0u8; size as usize];
+    if unsafe { GetFileVersionInfoW(wide.as_ptr(), 0, size, data.as_mut_ptr().cast()) } == 0 {
+        return None;
+    }
+
+    // Prefer StringFileInfo\...\FileVersion because Roblox's 4th component
+    // (e.g. 7491426) overflows VS_FIXEDFILEINFO's 16-bit word (20322).
+    let trans_query: Vec<u16> = "\\VarFileInfo\\Translation\0".encode_utf16().collect();
+    let mut trans_ptr: *mut c_void = std::ptr::null_mut();
+    let mut trans_len = 0u32;
+    let mut lang_pairs = Vec::new();
+    if unsafe {
+        VerQueryValueW(
+            data.as_ptr().cast(),
+            trans_query.as_ptr(),
+            &mut trans_ptr,
+            &mut trans_len,
+        )
+    } != 0
+        && !trans_ptr.is_null()
+        && trans_len >= 4
+    {
+        let words = unsafe { std::slice::from_raw_parts(trans_ptr as *const u16, 2) };
+        lang_pairs.push((words[0], words[1]));
+    }
+    lang_pairs.push((0x0409, 0x04B0));
+    for (lang, codepage) in lang_pairs {
+        let query: Vec<u16> = format!("\\StringFileInfo\\{lang:04X}{codepage:04X}\\FileVersion\0")
+            .encode_utf16()
+            .collect();
+        let mut str_ptr: *mut c_void = std::ptr::null_mut();
+        let mut str_len = 0u32;
+        if unsafe {
+            VerQueryValueW(
+                data.as_ptr().cast(),
+                query.as_ptr(),
+                &mut str_ptr,
+                &mut str_len,
+            )
+        } != 0
+            && !str_ptr.is_null()
+            && str_len > 1
+        {
+            let units =
+                unsafe { std::slice::from_raw_parts(str_ptr as *const u16, str_len as usize) };
+            let trimmed_len = units.iter().position(|&u| u == 0).unwrap_or(units.len());
+            let normalized = String::from_utf16_lossy(&units[..trimmed_len])
+                .split([',', '.'])
+                .map(str::trim)
+                .filter(|part| !part.is_empty())
+                .collect::<Vec<_>>()
+                .join(".");
+            if is_valid_studio_version(&normalized) {
+                return Some(normalized);
+            }
+        }
+    }
+
+    let root: Vec<u16> = "\\".encode_utf16().chain(std::iter::once(0)).collect();
+    let mut info: *mut c_void = std::ptr::null_mut();
+    let mut length = 0u32;
+    let found =
+        unsafe { VerQueryValueW(data.as_ptr().cast(), root.as_ptr(), &mut info, &mut length) };
+    if found == 0 || info.is_null() || (length as usize) < std::mem::size_of::<VS_FIXEDFILEINFO>() {
+        return None;
+    }
+    let fixed = unsafe { std::ptr::read_unaligned(info as *const VS_FIXEDFILEINFO) };
+    Some(format!(
+        "{}.{}.{}.{}",
+        fixed.dwFileVersionMS >> 16,
+        fixed.dwFileVersionMS & 0xffff,
+        fixed.dwFileVersionLS >> 16,
+        fixed.dwFileVersionLS & 0xffff
+    ))
+}
+
+#[cfg(not(windows))]
+pub(crate) fn studio_file_version(_path: &Path) -> Option<String> {
+    None
+}
+
+#[cfg(windows)]
+pub(crate) fn installed_studio_versions() -> Vec<(String, PathBuf)> {
+    let Some(local_app_data) = env::var_os("LOCALAPPDATA") else {
+        return Vec::new();
+    };
+    let versions_dir = PathBuf::from(local_app_data)
+        .join("Roblox")
+        .join("Versions");
+    let Ok(entries) = fs::read_dir(versions_dir) else {
+        return Vec::new();
+    };
+    let mut found = Vec::new();
+    for entry in entries.flatten() {
+        let exe = entry.path().join("RobloxStudioBeta.exe");
+        if exe.is_file()
+            && let Some(version) = studio_file_version(&exe)
+        {
+            found.push((version, exe));
+        }
+    }
+    found.sort_by(|a, b| b.0.cmp(&a.0));
+    found.dedup_by(|a, b| a.0 == b.0);
+    found
+}
+
+#[cfg(not(windows))]
+pub(crate) fn installed_studio_versions() -> Vec<(String, PathBuf)> {
+    Vec::new()
+}
+
+pub(crate) fn installed_patch_for_executable(path: &Path) -> Option<StudioPatchEntry> {
+    let version = studio_file_version(path)?;
+    let root = patches_root().ok()?;
+    read_installed_patch_in(&root, &version)
+}
+
+#[cfg(windows)]
+pub(crate) fn helper_bytes_for_executable(path: &Path, kind: HelperKind) -> Option<Vec<u8>> {
+    let version = studio_file_version(path)?;
+    let root = patches_root().ok()?;
+    read_helper_bytes_in(&root, &version, kind)
+}
+
+pub(crate) fn maybe_auto_fetch_for_executable(path: &Path) -> bool {
+    if env::var_os("RENIUM_NO_STUDIO_PATCHES").is_some_and(|v| v == "1") {
+        return false;
+    }
+    let Some(version) = studio_file_version(path) else {
+        return false;
+    };
+    static ATTEMPTS: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
+    let attempts = ATTEMPTS.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(mut map) = attempts.lock() {
+        if map
+            .get(&version)
+            .is_some_and(|last| last.elapsed() < AUTO_FETCH_COOLDOWN)
+        {
+            return false;
+        }
+        map.insert(version.clone(), Instant::now());
+    }
+    let source = env::var("RENIUM_STUDIO_PATCH_MANIFEST")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| DEFAULT_STUDIO_PATCH_MANIFEST.to_string());
+    let Ok(manifest) = fetch_manifest(&source) else {
+        return false;
+    };
+    let Some(entry) = manifest.payload.patches.get(&version) else {
+        return false;
+    };
+    let Ok(root) = patches_root() else {
+        return false;
+    };
+    install_patch_entry_in(&root, entry, load_bytes_from_source).is_ok()
+}
+
+fn list_installed_patches_in(root: &Path) -> Vec<StudioPatchEntry> {
+    let Ok(entries) = fs::read_dir(root) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(version) = name.to_str() else {
+            continue;
+        };
+        if let Some(patch) = read_installed_patch_in(root, version) {
+            out.push(patch);
+        }
+    }
+    out.sort_by(|a, b| b.studio_version.cmp(&a.studio_version));
+    out
+}
+
+fn resolve_manifest_source(explicit: Option<&str>) -> String {
+    explicit
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            env::var("RENIUM_STUDIO_PATCH_MANIFEST")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+        })
+        .unwrap_or_else(|| DEFAULT_STUDIO_PATCH_MANIFEST.to_string())
+}
+
+pub(crate) fn command(args: NativePatchArgs) -> Result<()> {
+    let root = patches_root()?;
+    match args.command {
+        NativePatchCommand::Status => {
+            let local_studios: Vec<_> = installed_studio_versions()
+                .into_iter()
+                .map(|(version, path)| json!({ "studioVersion": version, "path": path }))
+                .collect();
+            let installed = list_installed_patches_in(&root);
+            print_json_output(
+                &json!({
+                    "ok": true,
+                    "patchesDir": root,
+                    "manifest": resolve_manifest_source(None),
+                    "localStudios": local_studios,
+                    "installedPatches": installed,
+                }),
+                false,
+            )?;
+            Ok(())
+        }
+        NativePatchCommand::List(list_args) => {
+            let source = resolve_manifest_source(list_args.manifest.as_deref());
+            let manifest = fetch_manifest(&source)?;
+            let patches: Vec<_> = manifest.payload.patches.values().collect();
+            print_json_output(
+                &json!({
+                    "ok": true,
+                    "manifest": source,
+                    "generatedAtUnix": manifest.payload.generated_at_unix,
+                    "patches": patches,
+                }),
+                false,
+            )?;
+            Ok(())
+        }
+        NativePatchCommand::Update(update_args) => {
+            let source = resolve_manifest_source(update_args.manifest.as_deref());
+            let manifest = fetch_manifest(&source)?;
+            let targets: Vec<String> = if let Some(studio) = update_args.studio {
+                vec![studio]
+            } else {
+                let local: Vec<String> = installed_studio_versions()
+                    .into_iter()
+                    .map(|(v, _)| v)
+                    .collect();
+                if local.is_empty() {
+                    manifest.payload.patches.keys().cloned().collect()
+                } else {
+                    local
+                }
+            };
+            let mut installed = Vec::new();
+            let mut unavailable = Vec::new();
+            for version in targets {
+                if let Some(entry) = manifest.payload.patches.get(&version) {
+                    let dir = install_patch_entry_in(&root, entry, load_bytes_from_source)?;
+                    installed.push(json!({
+                        "studioVersion": entry.studio_version,
+                        "patchRevision": entry.patch_revision,
+                        "releaseTag": entry.release_tag,
+                        "installedDir": dir,
+                    }));
+                } else {
+                    unavailable.push(version);
+                }
+            }
+            if installed.is_empty() && !unavailable.is_empty() {
+                bail!(
+                    "No signed Studio patch found in {source} for Studio version(s): {}",
+                    unavailable.join(", ")
+                );
+            }
+            print_json_output(
+                &json!({
+                    "ok": true,
+                    "manifest": source,
+                    "installed": installed,
+                    "unavailable": unavailable,
+                }),
+                false,
+            )?;
+            Ok(())
+        }
+        NativePatchCommand::Clear(clear_args) => {
+            let mut removed = Vec::new();
+            if let Some(studio) = clear_args.studio {
+                anyhow::ensure!(
+                    is_valid_studio_version(&studio),
+                    "Invalid Studio version: {studio}"
+                );
+                let dir = root.join(&studio);
+                if dir.exists() {
+                    fs::remove_dir_all(&dir)?;
+                    removed.push(studio);
+                }
+            } else if root.exists() {
+                for entry in list_installed_patches_in(&root) {
+                    removed.push(entry.studio_version);
+                }
+                fs::remove_dir_all(&root)?;
+            }
+            print_json_output(
+                &json!({
+                    "ok": true,
+                    "removed": removed,
+                }),
+                false,
+            )?;
+            Ok(())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ed25519_dalek::{Signer, SigningKey};
+
+    fn signed_fixture(
+        key: &SigningKey,
+        patches: BTreeMap<String, StudioPatchEntry>,
+    ) -> SignedStudioPatchesManifest {
+        let payload = StudioPatchesPayload {
+            schema_version: 1,
+            generated_at_unix: 1_796_200_000,
+            patches,
+        };
+        let bytes = serde_json::to_vec(&payload).unwrap();
+        let sig = key.sign(&bytes);
+        SignedStudioPatchesManifest {
+            payload,
+            signature: base64::encode(sig.to_bytes()),
+        }
+    }
+
+    #[test]
+    fn signed_manifest_verifies_and_rejects_tampering() {
+        let key = SigningKey::from_bytes(&[7u8; 32]);
+        let pub_b64 = base64::encode(key.verifying_key().to_bytes());
+        let mut patches = BTreeMap::new();
+        patches.insert(
+            "0.749.0.7491426".to_string(),
+            StudioPatchEntry {
+                studio_version: "0.749.0.7491426".to_string(),
+                patch_revision: 1,
+                release_tag: "studio-patch-0.749.0.7491426".to_string(),
+                published_at: "2026-12-02".to_string(),
+                notes: "Studio 0.749 submitter".to_string(),
+                windows_x64: Some(WindowsPatchPayload {
+                    image_sha256: None,
+                    locators: StudioLocatorsPatch {
+                        submit_task_rva: Some("0x29b77f0".to_string()),
+                        ..Default::default()
+                    },
+                    helpers: StudioHelperArtifacts::default(),
+                }),
+            },
+        );
+        let mut manifest = signed_fixture(&key, patches);
+        verify_studio_manifest_with_key(&manifest, &pub_b64).unwrap();
+
+        // Tampering with an RVA invalidates the Ed25519 signature.
+        manifest
+            .payload
+            .patches
+            .get_mut("0.749.0.7491426")
+            .unwrap()
+            .windows_x64
+            .as_mut()
+            .unwrap()
+            .locators
+            .submit_task_rva = Some("0x1111111".to_string());
+        assert!(verify_studio_manifest_with_key(&manifest, &pub_b64).is_err());
+    }
+
+    #[test]
+    fn store_keeps_multiple_studio_versions_for_rollback_and_verifies_helper_sha256() {
+        let scratch = env::temp_dir().join(format!(
+            "renium-studio-patch-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _cleanup = crate::system::files::OnDrop::new(|| {
+            let _ = fs::remove_dir_all(&scratch);
+        });
+
+        let dll_748 = b"MZ-helper-748";
+        let dll_749 = b"MZ-helper-749";
+        let entry_748 = StudioPatchEntry {
+            studio_version: "0.748.0.7481526".to_string(),
+            patch_revision: 1,
+            release_tag: "studio-patch-0.748.0.7481526".to_string(),
+            published_at: "2026-12-01".to_string(),
+            notes: "Studio 0.748".to_string(),
+            windows_x64: Some(WindowsPatchPayload {
+                image_sha256: None,
+                locators: StudioLocatorsPatch {
+                    submit_task_rva: Some("0x28b1280".to_string()),
+                    ..Default::default()
+                },
+                helpers: StudioHelperArtifacts {
+                    studio_helper: Some(PatchArtifact {
+                        url: "mem://748".to_string(),
+                        sha256: sha256_hex(dll_748),
+                    }),
+                    ..Default::default()
+                },
+            }),
+        };
+        let entry_749 = StudioPatchEntry {
+            studio_version: "0.749.0.7491426".to_string(),
+            patch_revision: 1,
+            release_tag: "studio-patch-0.749.0.7491426".to_string(),
+            published_at: "2026-12-02".to_string(),
+            notes: "Studio 0.749".to_string(),
+            windows_x64: Some(WindowsPatchPayload {
+                image_sha256: None,
+                locators: StudioLocatorsPatch {
+                    submit_task_rva: Some("0x29b77f0".to_string()),
+                    ..Default::default()
+                },
+                helpers: StudioHelperArtifacts {
+                    studio_helper: Some(PatchArtifact {
+                        url: "mem://749".to_string(),
+                        sha256: sha256_hex(dll_749),
+                    }),
+                    ..Default::default()
+                },
+            }),
+        };
+
+        install_patch_entry_in(&scratch, &entry_748, |_, _| Ok(dll_748.to_vec())).unwrap();
+        install_patch_entry_in(&scratch, &entry_749, |_, _| Ok(dll_749.to_vec())).unwrap();
+
+        // Both Studio versions stay isolated and retrievable independently (rollback works).
+        assert_eq!(
+            read_helper_bytes_in(&scratch, "0.748.0.7481526", HelperKind::StudioHelper).as_deref(),
+            Some(dll_748.as_slice())
+        );
+        assert_eq!(
+            read_helper_bytes_in(&scratch, "0.749.0.7491426", HelperKind::StudioHelper).as_deref(),
+            Some(dll_749.as_slice())
+        );
+        assert_eq!(
+            read_installed_patch_in(&scratch, "0.748.0.7481526")
+                .and_then(|p| p.windows_x64)
+                .and_then(|w| w.locators.submit_task_rva)
+                .and_then(|v| parse_hex_rva(&v)),
+            Some(0x28b1280)
+        );
+
+        // Corrupting the on-disk DLL is rejected by SHA-256 verification.
+        fs::write(
+            scratch
+                .join("0.749.0.7491426")
+                .join(HelperKind::StudioHelper.file_name()),
+            b"tampered",
+        )
+        .unwrap();
+        assert!(
+            read_helper_bytes_in(&scratch, "0.749.0.7491426", HelperKind::StudioHelper).is_none()
+        );
+
+        // Downloading an artifact with a mismatched SHA-256 is refused at install time.
+        assert!(
+            install_patch_entry_in(&scratch, &entry_749, |_, _| Ok(b"wrong".to_vec())).is_err()
+        );
+
+        // Path-traversal version labels are rejected.
+        let mut bad = entry_749.clone();
+        bad.studio_version = "../evil".to_string();
+        assert!(install_patch_entry_in(&scratch, &bad, |_, _| Ok(dll_749.to_vec())).is_err());
+    }
+}

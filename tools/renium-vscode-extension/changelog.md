@@ -1,10 +1,11 @@
 # Changelog
 
-## 0.6.10 - 2026-12-02 (Studio 0.749 hotfix)
+## 0.6.10 - 2026-12-02 (Studio 0.749 + decoupled native patcher)
 
-### Studio Compatibility Hotfix
+### Studio Compatibility & Native Patcher
 
-- **Roblox Studio 0.749 (`0.749.0.7491426`):** Discover the DataModel task submitter structurally so all native probes work on Studio 0.749+ as well as 0.748.
+- **Roblox Studio 0.749 (`0.749.0.7491426`):** Replaced the hardcoded struct-offset byte in the DataModel task submitter locator with structural `iced-x86` discovery anchored on Studio's task-submission log strings, restoring all 17 required native probes on Studio `0.749+` while preserving `0.748` compatibility.
+- **Decoupled per-Studio native hotfix patches (`rbx native-patch`):** Future Roblox Studio updates can now ship tiny Ed25519-signed native patch releases (locator rules + Windows helper DLLs) labeled by exact Studio version (`studio-patch-<version>`) without releasing a new Renium CLI, VS Code extension, or Studio plugin version. Renium caches patches per Studio version under `%LOCALAPPDATA%\Renium\studio-patches\<studio-version>\`, auto-fetches a signed patch if a built-in locator degrades, and keeps older Studio versions' patches available if you roll back Studio (`rbx native-patch status|list|update|clear`).
 - **Verified Studio builds:** `0.749.0.7491426`, `0.748.0.7481526`
 
 ## 0.6.9 - 2026-12-01
