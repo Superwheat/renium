@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.6.11 - 2026-12-02
+
+### Improvements
+
+- **`rbx lc` player flag:** `rbx lc` now accepts `-p` / `--player` alongside positional player index (for example `rbx lc -p 1 "CODE"` or `rbx lc "CODE" -p 1`), matching `rbx l`, `rbx co`, `rbx sc`, and `rbx inp`.
+- **Target a specific Studio process with `rbx sx --pid`:** Close a specific Studio window safely when several Studios are open, or terminate an unconnected start-page Studio process with `rbx sx --terminate --pid <PID>` (verified against running Roblox Studio processes).
+- **Friendlier `rbx inp` syntax & hints:** Added `hover` as an alias for `move`, space-separated integer `X Y` coordinates for `click`, `move`, `down`, and `up`, valid-action and token-splitting hints on parse errors, and a keyboard-action hint when `down`/`up` is passed a key name instead of a GUI path.
+- **MCP batching ergonomics:** `steps` accepts both argument lists (`[["cmd", ...]]`) and `{"args": [...]}` objects, with clearer batching guidance and a periodic single-step streak hint.
+- **Clearer CLI & Open Cloud error guidance:** `rbx rs` hints `rbx sc` when given an image path (`.png`/`.jpg`/`.webp`/`.bmp`), unknown short aliases (`cap`, `ex`, `e`, `x`) suggest the matching Renium command, `rbx oc config` help documents `UniverseConfig`, and `rbx iu` / `rbx oc fetch` surface alternative stored API keys on authorization refusals (including Asset Delivery's HTTP 200 unauthorized response).
+
+### Bug fixes
+
+- **Leading `-r` / `--root` with `--place`:** Rewrote leading-root handling across CLI startup, MCP command detection, and queue read classification so `-r` / `--root` / `--project-root` works consistently when `--place` or other global flags precede it.
+
 ## 0.6.10 - 2026-12-02
 
 ### Fixes & Improvements
