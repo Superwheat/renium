@@ -304,6 +304,10 @@ fn run_cli() -> Result<()> {
     if is_agent_launcher() && checks_agent_update(&cli.command) {
         update::check_agent_update();
     }
+    #[cfg(windows)]
+    if !is_plugin_child() && checks_studio_patches(&cli.command) {
+        studio::native::patches::maybe_spawn_background_sync();
+    }
     let keeps_agent_files = !is_plugin_child() && checks_agent_instructions(&cli.command);
     if keeps_agent_files {
         let _span = app::profile::span("agent instructions refresh");
@@ -359,6 +363,32 @@ fn resumes_global_studio_controls(command: &Commands) -> bool {
             | Commands::External(_)
             | Commands::Help(_)
             | Commands::Mcp(_)
+    )
+}
+
+#[cfg(windows)]
+fn checks_studio_patches(command: &Commands) -> bool {
+    !matches!(
+        command,
+        Commands::NativePatch(_)
+            | Commands::Update(_)
+            | Commands::UpdateHelper(_)
+            | Commands::NativeProbe(_)
+            | Commands::Plugin(_)
+            | Commands::External(_)
+            | Commands::Help(_)
+            | Commands::CheckLuau(_)
+            | Commands::RecordEnd(_)
+            | Commands::RecordReview(_)
+            | Commands::BridgeDaemon(_)
+            | Commands::ExplorerDaemon(_)
+            | Commands::PerformanceWorker
+            | Commands::AudioWorker(_)
+            | Commands::AudioGlobalWorker
+            | Commands::FpsWorker(_)
+            | Commands::FpsGlobalWorker
+            | Commands::PerformanceHolder(_)
+            | Commands::CursorPoll(_)
     )
 }
 

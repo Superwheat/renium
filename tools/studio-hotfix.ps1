@@ -388,11 +388,11 @@ switch ($Action) {
         Invoke-Git $targetRoot @('-c', 'gpg.ssh.allowedSignersFile=.github/allowed_signers', 'verify-tag', $tag)
         Write-Host "Created signed Studio patch tag $tag (no Renium version bump)."
         if ($Push) {
-            Invoke-Git $targetRoot @('push', 'origin', "HEAD:$PatchBranch")
+            Invoke-Git $targetRoot @('push', 'origin', "HEAD:refs/heads/$PatchBranch")
             Invoke-Git $targetRoot @('push', 'origin', $tag)
             Write-Host "Pushed origin/$PatchBranch and $tag (triggers Studio native patch release workflow only; main untouched)."
         } else {
-            Write-Host "Push when ready: git -C `"$targetRoot`" push origin HEAD:$PatchBranch; git -C `"$targetRoot`" push origin $tag"
+            Write-Host "Push when ready: git -C `"$targetRoot`" push origin HEAD:refs/heads/$PatchBranch; git -C `"$targetRoot`" push origin $tag"
         }
     }
 

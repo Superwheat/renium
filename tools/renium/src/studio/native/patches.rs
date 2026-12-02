@@ -3,16 +3,18 @@
 //! Allows Renium to receive Studio-specific locator rules and updated native
 //! helper DLLs independently of full CLI/extension releases, while keeping
 //! cached patches indexed by Roblox Studio version so rolling back Studio works.
-use std::collections::BTreeMap;
 #[cfg(windows)]
 use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 #[cfg(windows)]
+use std::process::{Command, Stdio};
+#[cfg(windows)]
 use std::sync::{Mutex, OnceLock};
 #[cfg(windows)]
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -28,15 +30,21 @@ pub(crate) const DEFAULT_STUDIO_PATCH_MANIFEST: &str = "https://github.com/Super
 
 #[cfg(windows)]
 const AUTO_FETCH_COOLDOWN: Duration = Duration::from_secs(600);
+#[cfg(any(windows, test))]
+const BACKGROUND_SYNC_INTERVAL_SECS: u64 = 1800;
+#[cfg(any(windows, test))]
+const MISSING_PATCH_RETRY_SECS: u64 = 300;
+#[cfg(any(windows, test))]
+const LAST_SYNC_FILE: &str = ".last-sync";
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct SignedStudioPatchesManifest {
     pub(crate) payload: StudioPatchesPayload,
     pub(crate) signature: String,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct StudioPatchesPayload {
     pub(crate) schema_version: u32,
@@ -44,7 +52,7 @@ pub(crate) struct StudioPatchesPayload {
     pub(crate) patches: BTreeMap<String, StudioPatchEntry>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct StudioPatchEntry {
     pub(crate) studio_version: String,
@@ -57,7 +65,7 @@ pub(crate) struct StudioPatchEntry {
     pub(crate) windows_x64: Option<WindowsPatchPayload>,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct WindowsPatchPayload {
     #[serde(default)]
@@ -68,7 +76,7 @@ pub(crate) struct WindowsPatchPayload {
     pub(crate) helpers: StudioHelperArtifacts,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct StudioLocatorsPatch {
     #[serde(default)]
@@ -81,7 +89,7 @@ pub(crate) struct StudioLocatorsPatch {
     pub(crate) serializer_signature: Option<String>,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct StudioHelperArtifacts {
     #[serde(default)]
@@ -94,7 +102,7 @@ pub(crate) struct StudioHelperArtifacts {
     pub(crate) launch: Option<PatchArtifact>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct PatchArtifact {
     pub(crate) url: String,
@@ -215,6 +223,7 @@ fn install_patch_entry_in(
     let dir = root.join(&entry.studio_version);
     fs::create_dir_all(&dir)?;
 
+    let mut helpers_changed = false;
     if let Some(win) = &entry.windows_x64 {
         for kind in [
             HelperKind::StudioHelper,
@@ -223,6 +232,13 @@ fn install_patch_entry_in(
             HelperKind::Launch,
         ] {
             if let Some(artifact) = kind.artifact(&win.helpers) {
+                let target_path = dir.join(kind.file_name());
+                let already_valid = fs::read(&target_path).ok().is_some_and(|existing| {
+                    sha256_hex(&existing).eq_ignore_ascii_case(artifact.sha256.trim())
+                });
+                if already_valid {
+                    continue;
+                }
                 let bytes = fetch_artifact(&artifact.url, kind.file_name()).with_context(|| {
                     format!(
                         "Failed to download {} for Studio {}",
@@ -239,13 +255,18 @@ fn install_patch_entry_in(
                     artifact.sha256,
                     actual
                 );
-                atomic_write_file(&dir.join(kind.file_name()), &bytes)?;
+                atomic_write_file(&target_path, &bytes)?;
+                helpers_changed = true;
             }
         }
     }
 
-    let encoded = serde_json::to_vec_pretty(entry)?;
-    atomic_write_file(&dir.join("patch.json"), &encoded)?;
+    let metadata_matches =
+        read_installed_patch_in(root, &entry.studio_version).as_ref() == Some(entry);
+    if helpers_changed || !metadata_matches {
+        let encoded = serde_json::to_vec_pretty(entry)?;
+        atomic_write_file(&dir.join("patch.json"), &encoded)?;
+    }
     Ok(dir)
 }
 
@@ -406,6 +427,78 @@ pub(crate) fn helper_bytes_for_executable(path: &Path, kind: HelperKind) -> Opti
     read_helper_bytes_in(&root, &version, kind)
 }
 
+#[cfg(any(windows, test))]
+fn sync_check_due(last_check_unix: Option<u64>, now_unix: u64, has_unpatched_studio: bool) -> bool {
+    let Some(last) = last_check_unix else {
+        return true;
+    };
+    let elapsed = now_unix.saturating_sub(last);
+    if has_unpatched_studio {
+        elapsed >= MISSING_PATCH_RETRY_SECS
+    } else {
+        elapsed >= BACKGROUND_SYNC_INTERVAL_SECS
+    }
+}
+
+#[cfg(any(windows, test))]
+fn read_last_sync_unix_in(root: &Path) -> Option<u64> {
+    fs::read_to_string(root.join(LAST_SYNC_FILE))
+        .ok()?
+        .trim()
+        .parse::<u64>()
+        .ok()
+}
+
+#[cfg(any(windows, test))]
+fn write_last_sync_unix_in(root: &Path, now_unix: u64) {
+    let _ = fs::create_dir_all(root);
+    let _ = atomic_write_file(&root.join(LAST_SYNC_FILE), now_unix.to_string().as_bytes());
+}
+
+#[cfg(windows)]
+fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+#[cfg(windows)]
+pub(crate) fn maybe_spawn_background_sync() {
+    if env::var_os("RENIUM_NO_STUDIO_PATCHES").is_some_and(|v| v == "1") {
+        return;
+    }
+    let Ok(root) = patches_root() else {
+        return;
+    };
+    let studios = installed_studio_versions();
+    if studios.is_empty() {
+        return;
+    }
+    let has_unpatched = studios
+        .iter()
+        .any(|(version, _)| read_installed_patch_in(&root, version).is_none());
+    let now = now_unix_secs();
+    if !sync_check_due(read_last_sync_unix_in(&root), now, has_unpatched) {
+        return;
+    }
+    let Ok(executable) = env::current_exe() else {
+        return;
+    };
+    write_last_sync_unix_in(&root, now);
+    let mut command = Command::new(executable);
+    command
+        .args(["native-patch", "update"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000);
+    }
+    let _ = command.spawn();
+}
+
 #[cfg(windows)]
 pub(crate) fn maybe_auto_fetch_for_executable(path: &Path) -> bool {
     if env::var_os("RENIUM_NO_STUDIO_PATCHES").is_some_and(|v| v == "1") {
@@ -517,6 +610,8 @@ pub(crate) fn command(args: NativePatchArgs) -> Result<()> {
                 let local: Vec<String> = installed_studio_versions()
                     .into_iter()
                     .map(|(v, _)| v)
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
                     .collect();
                 if local.is_empty() {
                     manifest.payload.patches.keys().cloned().collect()
@@ -539,6 +634,8 @@ pub(crate) fn command(args: NativePatchArgs) -> Result<()> {
                     unavailable.push(version);
                 }
             }
+            #[cfg(windows)]
+            write_last_sync_unix_in(&root, now_unix_secs());
             if installed.is_empty() && !unavailable.is_empty() {
                 bail!(
                     "No signed Studio patch found in {source} for Studio version(s): {}",
@@ -748,5 +845,132 @@ mod tests {
         let mut bad = entry_749.clone();
         bad.studio_version = "../evil".to_string();
         assert!(install_patch_entry_in(&scratch, &bad, |_, _| Ok(dll_749.to_vec())).is_err());
+    }
+
+    #[test]
+    fn install_skips_unchanged_helpers_and_downloads_new_revisions() {
+        let scratch = env::temp_dir().join(format!(
+            "renium-studio-patch-idempotent-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _cleanup = crate::system::files::OnDrop::new(|| {
+            let _ = fs::remove_dir_all(&scratch);
+        });
+
+        let dll_r1 = b"MZ-helper-r1";
+        let dll_r2 = b"MZ-helper-r2";
+        let mut entry = StudioPatchEntry {
+            studio_version: "0.750.0.7500001".to_string(),
+            patch_revision: 1,
+            release_tag: "studio-patch-0.750.0.7500001".to_string(),
+            published_at: "2026-12-02".to_string(),
+            notes: "rev 1".to_string(),
+            windows_x64: Some(WindowsPatchPayload {
+                image_sha256: None,
+                locators: StudioLocatorsPatch::default(),
+                helpers: StudioHelperArtifacts {
+                    studio_helper: Some(PatchArtifact {
+                        url: "mem://r1".to_string(),
+                        sha256: sha256_hex(dll_r1),
+                    }),
+                    ..Default::default()
+                },
+            }),
+        };
+
+        let mut fetches = 0usize;
+        install_patch_entry_in(&scratch, &entry, |_, _| {
+            fetches += 1;
+            Ok(dll_r1.to_vec())
+        })
+        .unwrap();
+        assert_eq!(fetches, 1);
+
+        // Re-running with the same SHA-256 downloads 0 bytes.
+        install_patch_entry_in(&scratch, &entry, |_, _| {
+            fetches += 1;
+            Ok(dll_r1.to_vec())
+        })
+        .unwrap();
+        assert_eq!(fetches, 1);
+
+        // Bumping patchRevision with a new DLL downloads the replacement.
+        entry.patch_revision = 2;
+        entry.release_tag = "studio-patch-0.750.0.7500001-r2".to_string();
+        entry.windows_x64.as_mut().unwrap().helpers.studio_helper = Some(PatchArtifact {
+            url: "mem://r2".to_string(),
+            sha256: sha256_hex(dll_r2),
+        });
+        install_patch_entry_in(&scratch, &entry, |_, _| {
+            fetches += 1;
+            Ok(dll_r2.to_vec())
+        })
+        .unwrap();
+        assert_eq!(fetches, 2);
+        assert_eq!(
+            read_helper_bytes_in(&scratch, "0.750.0.7500001", HelperKind::StudioHelper).as_deref(),
+            Some(dll_r2.as_slice())
+        );
+
+        // Tampering with the cached DLL causes the next sync to heal it.
+        fs::write(
+            scratch
+                .join("0.750.0.7500001")
+                .join(HelperKind::StudioHelper.file_name()),
+            b"corrupt",
+        )
+        .unwrap();
+        install_patch_entry_in(&scratch, &entry, |_, _| {
+            fetches += 1;
+            Ok(dll_r2.to_vec())
+        })
+        .unwrap();
+        assert_eq!(fetches, 3);
+        assert_eq!(
+            read_helper_bytes_in(&scratch, "0.750.0.7500001", HelperKind::StudioHelper).as_deref(),
+            Some(dll_r2.as_slice())
+        );
+    }
+
+    #[test]
+    fn background_sync_schedule_triggers_on_stale_or_unpatched_studio() {
+        let scratch = env::temp_dir().join(format!(
+            "renium-studio-patch-sync-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _cleanup = crate::system::files::OnDrop::new(|| {
+            let _ = fs::remove_dir_all(&scratch);
+        });
+
+        assert!(sync_check_due(None, 10_000, false));
+        assert!(sync_check_due(None, 10_000, true));
+        assert!(!sync_check_due(Some(9_500), 10_000, false));
+        assert!(sync_check_due(
+            Some(10_000 - BACKGROUND_SYNC_INTERVAL_SECS),
+            10_000,
+            false
+        ));
+        assert!(!sync_check_due(
+            Some(10_000 - (MISSING_PATCH_RETRY_SECS - 1)),
+            10_000,
+            true
+        ));
+        assert!(sync_check_due(
+            Some(10_000 - MISSING_PATCH_RETRY_SECS),
+            10_000,
+            true
+        ));
+
+        assert_eq!(read_last_sync_unix_in(&scratch), None);
+        write_last_sync_unix_in(&scratch, 1_796_200_000);
+        assert_eq!(read_last_sync_unix_in(&scratch), Some(1_796_200_000));
     }
 }
