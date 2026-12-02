@@ -1278,8 +1278,7 @@ mod tests {
     }
 
     #[test]
-    fn publish_defaults_to_studio_and_requires_explicit_cloud_options() {
-        assert!(!args(&["rbx", "publish"]).open_cloud);
+    fn publish_as_defaults_to_studio_with_open_cloud_fallback() {
         let studio_publish_as = args(&[
             "rbx",
             "publish",
@@ -1295,7 +1294,6 @@ mod tests {
         assert!(studio_publish_as.saved);
         assert!(validate_args(&studio_publish_as).is_ok());
 
-        // Open Cloud is the explicit opt-in fallback for --as.
         let cloud_publish_as = args(&[
             "rbx",
             "publish",
@@ -1318,7 +1316,6 @@ mod tests {
         assert!(!cloud_publish_as.saved);
         assert!(validate_args(&cloud_publish_as).is_ok());
 
-        // Cloud-only auth/wait options require --open-cloud even when --as is set.
         for cloud_only in [
             vec!["--as", "5", "--key", "live"],
             vec!["--as", "5", "--key-env", "KEY"],
@@ -1330,7 +1327,11 @@ mod tests {
             input.extend(cloud_only);
             assert!(crate::cli::Cli::try_parse_from(input).is_err());
         }
+    }
 
+    #[test]
+    fn publish_defaults_to_studio_and_requires_explicit_cloud_options() {
+        assert!(!args(&["rbx", "publish"]).open_cloud);
         assert!(crate::cli::Cli::try_parse_from(["rbx", "publish", "--saved"]).is_err());
         assert!(
             crate::cli::Cli::try_parse_from([
