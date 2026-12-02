@@ -3519,6 +3519,48 @@ do
 	assert(incModel.Parent == nil and incWeld.Parent == nil and incWeld.destroyed == true,
 		"Rig Part 2: incoming model and its proven engine-created child must both be removed on rollback")
 
+	local incModelProp = recoveryHarness.outsideNode(hRig, "ImportedRigProp", ws)
+	local incHat = recoveryHarness.outsideNode(hRig, "DeputyHat", incModelProp)
+	local incHandleProp = recoveryHarness.outsideNode(hRig, "Handle", incHat)
+	incHandleProp.GetDebugId = function() return "dbg-inc-handle" end
+	local sProp = hRig.begin("tx-rig-prop-rollback")
+	sProp.mutated = true
+	sProp.snapshot.rootCount = 0
+	sProp.snapshot.instanceCount = 0
+	sProp.nativeUndo = {
+		prepared = {
+			{
+				serviceName = "Workspace",
+				target = ws,
+				incoming = { incModelProp },
+				outgoing = {},
+				retainedLiveRoots = {},
+			},
+		},
+		replacements = {},
+		explicitRollback = true,
+	}
+	sProp.nativeCreatedById = {
+		["dbg-inc-handle"] = "Part",
+	}
+	sProp.changeJournal = {
+		{
+			service = "Workspace",
+			instance = incHandleProp,
+			currentInstance = incHandleProp,
+			parent = incHat,
+			parentPathSegments = { "Workspace", "ImportedRigProp", "DeputyHat" },
+			structural = nil,
+			properties = { CanCollide = false },
+			attributes = {},
+		},
+	}
+	local rbPropRes = hRig.api.withRequestLease("owner", false, hRig.api.rollbackTransaction, { transactionId = "tx-rig-prop-rollback" })
+	assert(rbPropRes.state == "rolledBack", "Rig Part 2c: rollback with property-only engine edit on native-created child must succeed")
+	assert(sProp.rollbackFailed == nil, "Rig Part 2c: rollbackFailed must remain nil")
+	assert(incModelProp.Parent == nil and incHandleProp.Parent == nil and incHandleProp.destroyed == true,
+		"Rig Part 2c: incoming model and its property-touched native child must both be removed on rollback")
+
 	local incModel2 = recoveryHarness.outsideNode(hRig, "ImportedRig2", ws)
 	local incHandle2 = recoveryHarness.outsideNode(hRig, "Handle2", incModel2)
 	local userChild = recoveryHarness.outsideNode(hRig, "UserScript", incHandle2)

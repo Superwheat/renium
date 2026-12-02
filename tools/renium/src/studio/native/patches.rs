@@ -471,6 +471,11 @@ pub(crate) fn maybe_spawn_background_sync() {
     let Ok(root) = patches_root() else {
         return;
     };
+    let now = now_unix_secs();
+    let last_sync = read_last_sync_unix_in(&root);
+    if !sync_check_due(last_sync, now, true) {
+        return;
+    }
     let studios = installed_studio_versions();
     if studios.is_empty() {
         return;
@@ -478,8 +483,7 @@ pub(crate) fn maybe_spawn_background_sync() {
     let has_unpatched = studios
         .iter()
         .any(|(version, _)| read_installed_patch_in(&root, version).is_none());
-    let now = now_unix_secs();
-    if !sync_check_due(read_last_sync_unix_in(&root), now, has_unpatched) {
+    if !sync_check_due(last_sync, now, has_unpatched) {
         return;
     }
     let Ok(executable) = env::current_exe() else {

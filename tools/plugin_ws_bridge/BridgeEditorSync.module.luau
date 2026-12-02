@@ -776,7 +776,13 @@ local function prepareImportedIdentities(group: any, budget: (((number) -> ())?)
 				if #name > 100 then
 					error(`Instance name has {#name} bytes and Studio keeps 100: {string.sub(name, 1, 40)}...`)
 				end
-				error("Imported instance identity does not match the payload")
+				local parentObj = if parent == 0 then group.target else instances[parent]
+				local parentDesc = if parentObj == nil then "nil"
+					elseif type(parentObj.GetFullName) == "function" then parentObj:GetFullName()
+					else tostring(parentObj.Name)
+				local actualDesc = if instance == nil then "nil"
+					else `{instance.Name} ({instance.ClassName}) seen={tostring(seen[instance] == true)}`
+				error(`Imported instance identity does not match the payload: expected {name} ({class}) #{ordinal} under {parentDesc}, got {actualDesc}`)
 			end
 		end
 		seen[instance] = true
@@ -5145,6 +5151,7 @@ function TransactionState.prepareJournalRollback(session: { [string]: any }, rec
 		end
 	end
 	local engineCreatedById = session.nativeEngineCreatedById
+	local nativeCreatedById = session.nativeCreatedById
 	local candidates = {}
 	for _, record in ipairs(records) do
 		local instance = record.currentInstance
@@ -5153,13 +5160,20 @@ function TransactionState.prepareJournalRollback(session: { [string]: any }, rec
 		end
 		if
 			instance ~= nil
-			and engineCreatedById ~= nil
+			and (engineCreatedById ~= nil or (nativeCreatedById ~= nil and not record.structural))
 			and record.parent ~= nil
 			and not baseline[record.parent]
 			and TransactionState.isCreatedByTransaction(record.parent, session)
 		then
 			local okId, dbgId = pcall(instance.GetDebugId, instance, 32)
-			if okId and type(dbgId) == "string" and engineCreatedById[dbgId] == true then
+			if
+				okId
+				and type(dbgId) == "string"
+				and (
+					(engineCreatedById ~= nil and engineCreatedById[dbgId] == true)
+					or (nativeCreatedById ~= nil and not record.structural and nativeCreatedById[dbgId] ~= nil)
+				)
+			then
 				record.engineCreatedUnderTransaction = true
 			end
 		end
@@ -10177,6 +10191,7 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 		local engineRemovedById = stringIdSet(params.nativeEngineRemoved)
 		local engineCreatedById = stringIdSet(params.nativeEngineCreated)
 		transaction.nativeEngineCreatedById = engineCreatedById
+		transaction.nativeCreatedById = native.createdById
 		local additions, orderedByParentByService, classByInstanceByService = ctx.finishNativeImportObservations(
 			transaction.transactionId,
 			native.createdById,
