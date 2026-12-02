@@ -1,0 +1,16 @@
+{
+  "studioVersion": "0.749.0.7491426",
+  "patchRevision": 1,
+  "publishedAt": "2026-12-02",
+  "notes": "Structural DataModel task submitter (+0x30/+0x38/+0x40) and pure-hook launch guard for Roblox Studio 0.749.0.7491426.",
+  "windowsX64": {
+    "locators": {
+      "submitTaskRva": "0x29b77f0",
+      "submitTaskAnchors": [
+        "[DFLog::RealtimeMedia] Failed to submit {} task",
+        "[FLog::AdService] AdService::onServiceProvider - failed to submit gameSettingsChanged task, DataModel is shutting down"
+      ],
+      "submitTaskSignature": "48 89 5C 24 ?? 48 89 74 24 ?? 57 48 83 EC ?? 41 8B F8 48 8B F2 48 8B D9 0F 57 C0 F3 0F 7F 44 24 ?? 4C 8B 49 ?? 4D 85 C9"
+    }
+  }
+}

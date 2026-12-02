@@ -314,7 +314,7 @@ switch ($Action) {
             throw 'Provide -Summary describing this Studio patch'
         }
         $utf8NoBom = [Text.UTF8Encoding]::new($false)
-        $specDir = Join-Path $targetRoot 'studio-patches'
+        $specDir = Join-Path $targetRoot 'tools/renium/studio-patches'
         New-Item -ItemType Directory -Path $specDir -Force | Out-Null
         $specPath = Join-Path $specDir "$StudioVersion.json"
         $prevRev = 0
@@ -356,7 +356,7 @@ switch ($Action) {
             }
         }
         [IO.File]::WriteAllText($specPath, (($spec | ConvertTo-Json -Depth 6) + "`n"), $utf8NoBom)
-        Invoke-Git $targetRoot @('add', "studio-patches/$StudioVersion.json")
+        Invoke-Git $targetRoot @('add', "tools/renium/studio-patches/$StudioVersion.json")
         $dirty = ((git -C $targetRoot status --short) -join "`n").Trim()
         if ($dirty) {
             $commitMsg = "Studio patch $StudioVersion (rev $rev)`n`n$Summary`n"

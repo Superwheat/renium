@@ -62,7 +62,7 @@ jobs:
             }
             $tag = if ("${{ inputs.release_tag }}".Trim()) { "${{ inputs.release_tag }}".Trim() } else { "studio-patch-$studioVersion" }
           }
-          $spec = "studio-patches/$studioVersion.json"
+          $spec = "tools/renium/studio-patches/$studioVersion.json"
           if (-not (Test-Path -LiteralPath $spec -PathType Leaf)) {
             throw "Missing Studio patch spec: $spec"
           }
@@ -147,7 +147,7 @@ jobs:
           } catch {}
           $manifestOut = Join-Path $env:PATCH_HELPERS_DIR "studio-patches-manifest.json"
           node tools/generate-studio-patches-manifest.mjs `
-            studio-patches `
+            tools/renium/studio-patches `
             "$env:PATCH_HELPERS_DIR" `
             "${{ steps.meta.outputs.tag }}" `
             "${{ steps.meta.outputs.studio_version }}" `
