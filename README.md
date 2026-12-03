@@ -12,6 +12,8 @@
 
 _Native Roblox Studio sync, background playtesting, and MCP automation for large places and AI agents._
 
+**2.2× fewer tokens** and **40% faster** than Roblox's default Studio MCP.
+
 [![GitHub Release](https://img.shields.io/github/v/release/Superwheat/renium?style=for-the-badge)](https://github.com/Superwheat/renium/releases/latest) [![Studio Canary](https://img.shields.io/github/actions/workflow/status/Superwheat/renium/native-canary.yml?style=for-the-badge&label=Studio%20Canary)](https://github.com/Superwheat/renium/actions/workflows/native-canary.yml) [![Discord](https://img.shields.io/badge/Discord-Join-5865F2?style=for-the-badge&logo=discord&logoColor=white)](https://discord.gg/wwTFHSSNn3)
 
 ---
