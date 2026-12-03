@@ -1,10 +1,9 @@
-<div align="right">
-<a href="https://github.com/Superwheat/renium"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/icon-white.png"><source media="(prefers-color-scheme: light)" srcset="assets/icon-black.png"><img align="left" src="assets/icon-white.png" width="44" alt="Renium"></picture></a>
+<p align="right">
+<a href="https://github.com/Superwheat/renium"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/icon-white.png"><source media="(prefers-color-scheme: light)" srcset="assets/icon-black.png"><img align="left" src="assets/icon-white.png" width="36" alt="Renium"></picture></a>
 <a href="tools/renium/README.md"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/readme/link-docs-dark.svg"><img alt="CLI Docs" src="assets/readme/link-docs-light.svg"></picture></a>
 <a href="https://discord.gg/wwTFHSSNn3"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/readme/link-discord-dark.svg"><img alt="Discord" src="assets/readme/link-discord-light.svg"></picture></a>
 <a href="https://github.com/Superwheat/renium/releases/latest"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/readme/link-download-dark.svg"><img alt="Download" src="assets/readme/link-download-light.svg"></picture></a>
-</div>
-<br/>
+</p>
 
 <div align="center">
 
