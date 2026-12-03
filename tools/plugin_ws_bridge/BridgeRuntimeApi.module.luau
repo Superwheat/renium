@@ -3999,10 +3999,13 @@ updateMouse()
 		if runtimeContext.bridgeRole == "play-server" or runtimeContext.bridgeRole == "play-client" then
 			return RunService:IsRunning() or RunService.RunState ~= Enum.RunState.Stopped
 		end
+		local editModeOk, editModeActive = pcall(function()
+			return (StudioTestService :: any).EditModeActive
+		end)
 		return not RunService:IsEdit()
 			or RunService:IsRunning()
 			or RunService.RunState ~= Enum.RunState.Stopped
-			or not (StudioTestService :: any).EditModeActive
+			or (editModeOk and editModeActive == false)
 	end
 
 	local function waitForStopped(timeoutSeconds, operationGeneration)
@@ -4116,6 +4119,9 @@ updateMouse()
 		if ok then
 			playSession.lastResult = serializeApiValue(result)
 			playSession.lastError = nil
+			if playSession.stopRequested and not api.isPlayModeRunning() then
+				markPlayStopped()
+			end
 			return
 		end
 		playSession.lastResult = nil
@@ -4358,7 +4364,7 @@ updateMouse()
 					runService:Stop()
 				end)
 			end
-			if not api.isPlayModeRunning() then
+			if not api.isPlayModeRunning() and not playSession.executionPending then
 				cancelPendingPlayExecution()
 				markPlayStopped()
 			end

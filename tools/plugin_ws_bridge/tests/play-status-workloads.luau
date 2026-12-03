@@ -142,4 +142,37 @@ assert(string.find(status.lastError, "Studio is busy", 1, true), "a refused star
 assert(status.engineStarted == false and status.executing == false)
 refused.cleanup()
 
+-- Stopping with waitForStopped = false while ExecutePlayModeAsync is still yielded
+-- (e.g. startup timeout when Edit's isPlayModeRunning() is still false) must not
+-- cancel executionThread or report stopped/readyForStart before Studio actually ends.
+local stuckExecution
+running = false
+services.StudioTestService.EditModeActive = true
+function services.StudioTestService:ExecutePlayModeAsync()
+	stuckExecution = coroutine.running()
+	coroutine.yield()
+end
+function services.StudioTestService:EndTest()
+	error("EndTest cannot be called from Edit")
+end
+local stuck = RuntimeApi.create({}, {
+	runtimeId = "test-runtime", bridgeRole = "edit",
+	assertRequestLeaseActive = function() end,
+	assertSessionOwnership = function() end,
+})
+status = stuck.startStopPlay({ start = true, mode = "play", launchNonce = "stuck-launch" })
+assert(status.ok and status.executing == true and not status.readyForStart)
+status = stuck.startStopPlay({ stop = true, launchNonce = "stuck-launch", waitForStopped = false })
+assert(status.executing == true and not status.readyForStart,
+	"stop before Studio ends must keep executing=true and readyForStart=false")
+assert(attributes.__ReniumLaunchNonce == "stuck-launch",
+	"launch nonce stays set while ExecutePlayModeAsync has not ended")
+assert(coroutine.status(stuckExecution) == "suspended",
+	"ExecutePlayModeAsync thread must not be cancelled while Studio still owns the test")
+assert(coroutine.resume(stuckExecution))
+status = stuck.startStopPlay({})
+assert(not status.running and not status.executing and attributes.__ReniumLaunchNonce == nil,
+	"once ExecutePlayModeAsync returns after stop, the session is marked stopped")
+stuck.cleanup()
+
 print("Renium play observation and ownership tests passed")

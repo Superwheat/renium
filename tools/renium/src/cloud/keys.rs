@@ -125,10 +125,17 @@ fn validate_name(name: &str) -> Result<&str> {
     Ok(name)
 }
 
+pub(crate) fn clean_secret(secret: &str) -> &str {
+    secret.trim_matches(|ch: char| ch.is_whitespace() || ch == '\u{feff}')
+}
+
 fn validate_secret(secret: &str) -> Result<&str> {
-    let secret = secret.trim();
-    if secret.is_empty() || secret.len() > 4096 || secret.chars().any(char::is_control) {
-        bail!("The API key is empty or malformed");
+    let secret = clean_secret(secret);
+    if secret.is_empty()
+        || secret.len() > 4096
+        || !secret.bytes().all(|byte| (0x21..=0x7e).contains(&byte))
+    {
+        bail!("The API key is empty or contains invalid characters");
     }
     Ok(secret)
 }
@@ -342,7 +349,7 @@ pub(crate) fn secret_in(path: &Path, name: Option<&str>) -> Result<Option<(Strin
         bail!("No stored key named {name}; `rbx oc key list` shows the stored keys");
     };
     let secret = unprotect(entry, &name)?;
-    Ok(Some((name, secret)))
+    Ok(Some((name, clean_secret(&secret).to_string())))
 }
 
 pub(crate) fn secret(name: Option<&str>) -> Result<Option<(String, String)>> {
@@ -377,7 +384,7 @@ pub(crate) fn read_secret_from_stdin() -> Result<String> {
 ",
         )?;
     }
-    Ok(line.trim().to_string())
+    Ok(clean_secret(&line).to_string())
 }
 
 struct EchoOff {
@@ -469,6 +476,22 @@ mod tests {
         assert!(secret_in(&path, Some("backup")).is_err());
         assert!(add_in(&path, "bad name", "x").is_err());
         assert!(add_in(&path, "ok", " ").is_err());
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn keys_strip_leading_utf8_bom_and_reject_non_ascii_header_bytes() -> Result<()> {
+        let (dir, path) = scratch_store();
+        add_in(&path, "bom", "\u{feff}rbx-secret-bom\r\n")?;
+        assert_eq!(
+            secret_in(&path, Some("bom"))?,
+            Some(("bom".to_string(), "rbx-secret-bom".to_string()))
+        );
+        let invalid = add_in(&path, "nonascii", "rbx-secret-\u{00e9}")
+            .err()
+            .expect("non-ASCII secret should be rejected");
+        assert!(!format!("{invalid:#}").contains("rbx-secret"));
         fs::remove_dir_all(dir)?;
         Ok(())
     }

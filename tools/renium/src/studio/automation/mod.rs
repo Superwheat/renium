@@ -2638,8 +2638,15 @@ pub(crate) fn start_stop_play_result(
         result["serverReady"] = json!(server_answers_luau(bridge, wait));
         return Ok(result);
     }
-    let result = bridge.call_for_target("startStopPlay", json!({}), BridgeTarget::Edit)?;
-    ensure_plugin_api_ok(&result)?;
+    let edit_runtime_id = bridge
+        .runtime_pin_for_selector(BridgeTarget::Edit, None)?
+        .runtime_id;
+    let mut result = studio_play_status_for_runtime(bridge, &edit_runtime_id)?;
+    let (active_clients, closing) = play_clients_by_state(bridge, &edit_runtime_id);
+    if !active_clients.is_empty() {
+        retire_play_clients(bridge, &closing);
+        merge_play_clients_into_status(&mut result, active_clients);
+    }
     Ok(result)
 }
 
@@ -2930,10 +2937,21 @@ fn new_play_launch(
 }
 
 fn cancel_test_launch_best_effort(bridge: &BridgeServer, launch: &TestLaunch, wait: PollWait<'_>) {
+    let mut runtimes = test_launch_clients(bridge, launch);
+    let mut seen: HashSet<String> = runtime_ids(&runtimes);
+    for client in studio_play_clients(bridge, &launch.edit_runtime_id) {
+        if client
+            .get("runtimeId")
+            .and_then(Value::as_str)
+            .is_some_and(|id| seen.insert(id.to_string()))
+        {
+            runtimes.push(client);
+        }
+    }
     request_play_runtimes_to_stop(
         bridge,
         &launch.edit_runtime_id,
-        &test_launch_clients(bridge, launch),
+        &runtimes,
         Some(&launch.nonce),
     );
     let _ = bridge.call_for_runtime_with_timeout(
@@ -3387,11 +3405,29 @@ fn start_attempt(
             Ok(AttemptOutcome::Started { result, requested })
         }
         Ok(LaunchOutcome::Ignored(reason)) => {
+            if error_reports_previous_test_in_progress(&reason) {
+                let (active_clients, closing) =
+                    play_clients_by_state(bridge, &launch.edit_runtime_id);
+                if !active_clients.is_empty() {
+                    retire_play_clients(bridge, &closing);
+                    if plan.players().is_some() {
+                        bail!("A Studio play session is already active in the selected window");
+                    }
+                    let mut status =
+                        studio_play_status_for_runtime(bridge, &launch.edit_runtime_id)
+                            .unwrap_or_else(|_| json!({ "ok": true }));
+                    merge_play_clients_into_status(&mut status, active_clients);
+                    status["deviceSimulation"] = device_simulation;
+                    return Ok(AttemptOutcome::AlreadyRunning(status));
+                }
+            }
             cancel_test_launch_best_effort(bridge, launch, wait);
             Ok(AttemptOutcome::Ignored { reason, requested })
         }
         Err(error) => {
-            cancel_test_launch_best_effort(bridge, launch, wait);
+            if !format!("{error:#}").contains("A different Renium test session is already active") {
+                cancel_test_launch_best_effort(bridge, launch, wait);
+            }
             Err(error)
         }
     }
@@ -5730,6 +5766,39 @@ fn play_status_is_stopped(status: &Value) -> bool {
         && status.get("executing").and_then(Value::as_bool) != Some(true)
 }
 
+fn error_reports_previous_test_in_progress(error: &str) -> bool {
+    let lower = error.to_ascii_lowercase();
+    lower.contains("previous test") || (lower.contains("test") && lower.contains("in progress"))
+}
+
+fn status_reports_previous_test_in_progress(status: &Value) -> bool {
+    status
+        .get("lastError")
+        .and_then(Value::as_str)
+        .is_some_and(error_reports_previous_test_in_progress)
+}
+
+fn stop_should_short_circuit(
+    initial: &Value,
+    active_clients: &[Value],
+    closing_clients: &[Value],
+) -> bool {
+    play_status_is_stopped(initial)
+        && active_clients.is_empty()
+        && closing_clients.is_empty()
+        && !status_reports_previous_test_in_progress(initial)
+}
+
+fn merge_play_clients_into_status(status: &mut Value, clients: Vec<Value>) {
+    let launch_nonce = single_play_launch_nonce(&clients);
+    status["running"] = Value::Bool(true);
+    status["starting"] = Value::Bool(false);
+    status["clients"] = json!(clients);
+    if let Some(launch_nonce) = launch_nonce {
+        status["launchNonce"] = Value::String(launch_nonce);
+    }
+}
+
 fn retire_play_clients(bridge: &BridgeServer, clients: &[Value]) {
     for client in clients {
         if let Some(runtime_id) = client.get("runtimeId").and_then(Value::as_str) {
@@ -5970,8 +6039,8 @@ fn stop_studio_play_with_bridge_result(bridge: &BridgeServer) -> Result<Value> {
     #[cfg(not(any(windows, target_os = "macos")))]
     let shutdown_deadline = Instant::now() + Duration::from_secs(40);
     let mut initial = studio_play_status_for_runtime(bridge, &edit_runtime_id)?;
-    let (mut active_clients, _) = play_clients_by_state(bridge, &edit_runtime_id);
-    if play_status_is_stopped(&initial) && active_clients.is_empty() {
+    let (mut active_clients, closing_clients) = play_clients_by_state(bridge, &edit_runtime_id);
+    if stop_should_short_circuit(&initial, &active_clients, &closing_clients) {
         finish_stop(
             bridge,
             &edit_runtime_id,
@@ -5981,12 +6050,14 @@ fn stop_studio_play_with_bridge_result(bridge: &BridgeServer) -> Result<Value> {
         )?;
         return Ok(initial);
     }
+    let mut stop_targets = active_clients.clone();
+    stop_targets.extend(closing_clients);
     let launch_nonce = initial
         .get("launchNonce")
         .and_then(Value::as_str)
         .filter(|value| !value.is_empty())
         .map(str::to_string);
-    let launch_nonce = launch_nonce.or_else(|| single_play_launch_nonce(&active_clients));
+    let launch_nonce = launch_nonce.or_else(|| single_play_launch_nonce(&stop_targets));
     let mut last_status = Value::Null;
     for attempt in 1..=3 {
         let mut params = Map::new();
@@ -6013,7 +6084,11 @@ fn stop_studio_play_with_bridge_result(bridge: &BridgeServer) -> Result<Value> {
         request_play_runtimes_to_stop(
             bridge,
             &edit_runtime_id,
-            &active_clients,
+            if active_clients.is_empty() {
+                &stop_targets
+            } else {
+                &active_clients
+            },
             launch_nonce.as_deref(),
         );
         let stop_result = bridge.call_for_runtime_with_timeout(
@@ -6124,13 +6199,7 @@ fn wait_for_studio_play_ready(
         let (clients, closing) = play_clients_by_state(bridge, runtime_id);
         if !clients.is_empty() {
             retire_play_clients(bridge, &closing);
-            let launch_nonce = single_play_launch_nonce(&clients);
-            status["running"] = Value::Bool(true);
-            status["starting"] = Value::Bool(false);
-            status["clients"] = json!(clients);
-            if let Some(launch_nonce) = launch_nonce {
-                status["launchNonce"] = Value::String(launch_nonce);
-            }
+            merge_play_clients_into_status(&mut status, clients);
             return Ok(status);
         }
         let (closing, separate) = split_in_process(bridge, runtime_id, closing);
@@ -6602,6 +6671,37 @@ mod play_state_tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn stopped_edit_status_with_previous_test_error_or_play_clients_does_not_hide_running_session()
+    {
+        let mut status = json!({ "ok": true, "running": false, "starting": false });
+        let client = json!({
+            "role": BRIDGE_ROLE_PLAY_CLIENT,
+            "runtimeId": "client-1",
+            "launchNonce": "play-1",
+        });
+        merge_play_clients_into_status(&mut status, vec![client.clone()]);
+        assert_eq!(status["running"], true);
+        assert_eq!(status["starting"], false);
+        assert_eq!(status["launchNonce"], "play-1");
+        assert_eq!(status["clients"].as_array().map(Vec::len), Some(1));
+
+        let stopped =
+            json!({ "ok": true, "running": false, "starting": false, "executing": false });
+        assert!(stop_should_short_circuit(&stopped, &[], &[]));
+        assert!(!stop_should_short_circuit(&stopped, &[], &[client]));
+
+        let wedged = json!({
+            "ok": true,
+            "running": false,
+            "starting": false,
+            "executing": false,
+            "lastError": "StudioTestService:ExecutePlayModeAsync() cannot run while a previous test is in progress",
+        });
+        assert!(status_reports_previous_test_in_progress(&wedged));
+        assert!(!stop_should_short_circuit(&wedged, &[], &[]));
     }
 }
 

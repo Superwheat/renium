@@ -122,6 +122,45 @@ impl CloudAuth {
             Self::ApiKey { name, .. } | Self::OAuth { name, .. } => name,
         }
     }
+
+    fn secret(&self) -> Option<&str> {
+        match self {
+            Self::Anonymous => None,
+            Self::ApiKey { secret, .. } => Some(secret.as_str()),
+            Self::OAuth { token, .. } => Some(token.as_str()),
+        }
+    }
+}
+
+pub(crate) fn transport_error_is_retryable(error: &ureq::Transport) -> bool {
+    !matches!(
+        error.kind(),
+        ureq::ErrorKind::BadHeader | ureq::ErrorKind::InvalidUrl | ureq::ErrorKind::UnknownScheme
+    )
+}
+
+pub(crate) fn format_transport_error(error: &ureq::Transport, auth: &CloudAuth) -> String {
+    if error.kind() == ureq::ErrorKind::BadHeader {
+        return match auth {
+            CloudAuth::Anonymous => {
+                "Bad Header: invalid request header (check custom headers for non-ASCII or control characters)".to_string()
+            }
+            _ => format!(
+                "Bad Header: invalid request header (check {} or custom headers for non-ASCII or control characters)",
+                auth.name()
+            ),
+        };
+    }
+    let mut text = error.to_string();
+    if let Some(secret) = auth.secret() {
+        let cleaned = super::keys::clean_secret(secret);
+        for candidate in [secret, cleaned] {
+            if !candidate.is_empty() && text.contains(candidate) {
+                text = text.replace(candidate, "[REDACTED]");
+            }
+        }
+    }
+    text
 }
 
 fn default_key_env() -> String {
@@ -136,10 +175,6 @@ pub(crate) fn agent() -> &'static ureq::Agent {
             .timeout_write(Duration::from_secs(30))
             .build()
     })
-}
-
-fn api_key_secret(env_name: &str, next: &str) -> Result<String, Failure> {
-    api_key(env_name, next).map(|(secret, _)| secret)
 }
 
 /// An API key's secret and the name it goes by. `--key NAME` wins, then the
@@ -161,7 +196,10 @@ fn api_key(env_name: &str, next: &str) -> Result<(String, String), Failure> {
         })?;
         return Ok((secret, format!("the stored key {name}")));
     }
-    if let Some(value) = environment_value(env_name).filter(|value| !value.trim().is_empty()) {
+    if let Some(value) = environment_value(env_name)
+        .map(|value| super::keys::clean_secret(&value).to_string())
+        .filter(|value| !value.is_empty())
+    {
         return Ok((value, format!("the key in {env_name}")));
     }
     // A caller that names its own variable chose that key; never substitute the
@@ -268,7 +306,8 @@ fn required_secret(env_name: &str, next: &str) -> Result<String, Failure> {
             next,
         )
     })?;
-    if value.trim().is_empty() {
+    let cleaned = super::keys::clean_secret(&value);
+    if cleaned.is_empty() {
         return Err(Failure::new(
             "cloud_auth",
             format!("{env_name} is empty"),
@@ -276,7 +315,7 @@ fn required_secret(env_name: &str, next: &str) -> Result<String, Failure> {
             next,
         ));
     }
-    Ok(value)
+    Ok(cleaned.to_string())
 }
 
 fn environment_value(name: &str) -> Option<String> {
@@ -431,7 +470,11 @@ pub(crate) fn execute_authorized(
 }
 
 pub(crate) fn introspect_key(key_env: &str) -> Result<Value, Failure> {
-    let key = api_key_secret(key_env, "cloud key")?;
+    let (key, name) = api_key(key_env, "cloud key")?;
+    let auth = CloudAuth::ApiKey {
+        secret: key.clone(),
+        name,
+    };
     let result = agent()
         .post(&format!("{API_ROOT}/api-keys/v1/introspect"))
         .send_json(json!({ "apiKey": key }));
@@ -441,8 +484,11 @@ pub(crate) fn introspect_key(key_env: &str) -> Result<Value, Failure> {
         Err(ureq::Error::Transport(error)) => {
             return Err(Failure::new(
                 "cloud_http",
-                format!("Open Cloud key introspection failed: {error}"),
-                true,
+                format!(
+                    "Open Cloud key introspection failed: {}",
+                    format_transport_error(&error, &auth)
+                ),
+                transport_error_is_retryable(&error),
                 "cloud key",
             ));
         }
@@ -657,8 +703,11 @@ fn execute_request(
             ureq::Error::Transport(error) => {
                 return Err(Failure::new(
                     "cloud_http",
-                    format!("Open Cloud request {index} failed: {error}"),
-                    true,
+                    format!(
+                        "Open Cloud request {index} failed: {}",
+                        format_transport_error(&error, auth)
+                    ),
+                    transport_error_is_retryable(&error),
                     "cloud",
                 ));
             }
@@ -720,7 +769,10 @@ fn transient_wait(
     attempt: u32,
 ) -> Option<Duration> {
     match result.as_ref().err()?.as_ref() {
-        ureq::Error::Transport(_) => Some(backoff(attempt, None)),
+        ureq::Error::Transport(error) if transport_error_is_retryable(error) => {
+            Some(backoff(attempt, None))
+        }
+        ureq::Error::Transport(_) => None,
         ureq::Error::Status(status, response) if *status == 429 || *status >= 500 => {
             Some(backoff(attempt, response.header("retry-after")))
         }
@@ -1324,7 +1376,7 @@ mod tests {
 
     #[test]
     fn a_named_key_variable_never_falls_back_to_the_stored_default() {
-        let failure = super::api_key_secret("RENIUM_TEST_UNSET_SANDBOX_KEY", "cloud").unwrap_err();
+        let failure = super::api_key("RENIUM_TEST_UNSET_SANDBOX_KEY", "cloud").unwrap_err();
         assert!(
             failure
                 .0
@@ -1487,6 +1539,40 @@ mod tests {
         assert_eq!(body.matches("name=\"tag\"").count(), 2);
         assert_eq!(body.matches("name=\"files\"").count(), 2);
         assert_eq!(body.matches("filename=\"Cargo.toml\"").count(), 2);
+    }
+
+    #[test]
+    fn transport_errors_never_leak_api_key_or_oauth_token_and_bad_header_is_not_retried() {
+        let request: CloudRequest = serde_json::from_value(json!({
+            "method": "GET",
+            "path": "/cloud/v2/universes/123",
+            "timeoutSeconds": 1,
+        }))
+        .unwrap();
+
+        let auth = CloudAuth::ApiKey {
+            secret: "\u{feff}SUPER_SECRET_API_KEY_12345".to_string(),
+            name: "the stored key test".to_string(),
+        };
+        let err = execute_request(identity(), &auth, 0, &request).unwrap_err();
+        assert!(
+            !err.0.m.contains("SUPER_SECRET_API_KEY_12345"),
+            "API key leaked in error message: {}",
+            err.0.m
+        );
+        assert_eq!(err.0.rt, 0, "invalid header must not be marked retryable");
+
+        let oauth = CloudAuth::OAuth {
+            token: "\u{feff}SUPER_SECRET_OAUTH_TOKEN_999".to_string(),
+            name: "the OAuth token in ROBLOX_OAUTH_TOKEN".to_string(),
+        };
+        let err = execute_request(identity(), &oauth, 0, &request).unwrap_err();
+        assert!(
+            !err.0.m.contains("SUPER_SECRET_OAUTH_TOKEN_999"),
+            "OAuth token leaked in error message: {}",
+            err.0.m
+        );
+        assert_eq!(err.0.rt, 0, "invalid header must not be marked retryable");
     }
 }
 

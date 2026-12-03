@@ -79,6 +79,7 @@ fn failure(code: &str, message: impl Into<String>, retry: bool, next: &str) -> F
 
 fn checked_response(
     result: Result<ureq::Response, ureq::Error>,
+    auth: &CloudAuth,
     next: &str,
 ) -> Result<Value, Failure> {
     let response = match result {
@@ -87,8 +88,11 @@ fn checked_response(
         Err(ureq::Error::Transport(error)) => {
             return Err(failure(
                 "cloud_http",
-                format!("Roblox request failed: {error}"),
-                next == "asset-search",
+                format!(
+                    "Roblox request failed: {}",
+                    super::transport::format_transport_error(&error, auth)
+                ),
+                next == "asset-search" && super::transport::transport_error_is_retryable(&error),
                 next,
             ));
         }
@@ -251,7 +255,11 @@ pub(crate) fn search(
             for (name, value) in &request.options {
                 append_query(&mut url, name, value)?;
             }
-            let body = checked_response(agent().get(url.as_str()).call(), "asset-search")?;
+            let body = checked_response(
+                agent().get(url.as_str()).call(),
+                &CloudAuth::Anonymous,
+                "asset-search",
+            )?;
             Ok(json!({
                 "scope": "creator-store",
                 "results": body.get("creatorStoreAssets").cloned().unwrap_or_else(|| body.clone()),
@@ -290,8 +298,11 @@ pub(crate) fn search(
             if let Some(filter) = filter {
                 url.query_pairs_mut().append_pair("filter", &filter);
             }
-            let body =
-                checked_response(auth.apply(agent().get(url.as_str())).call(), "asset-search")?;
+            let body = checked_response(
+                auth.apply(agent().get(url.as_str())).call(),
+                &auth,
+                "asset-search",
+            )?;
             let mut results = body
                 .get("inventoryItems")
                 .and_then(Value::as_array)
@@ -507,6 +518,7 @@ impl<'a> UploadRoute<'a> {
                 auth.apply(agent().post(&format!("{API_ROOT}/assets/v1/assets")))
                     .set("Content-Type", &content_type)
                     .send_bytes(body),
+                auth,
                 "image-upload",
             ),
             Self::Login(login) => login_answer(login.post(
@@ -523,6 +535,7 @@ impl<'a> UploadRoute<'a> {
             Self::OpenCloud(auth) => checked_response(
                 auth.apply(agent().get(&format!("{API_ROOT}/assets/v1/operations/{id}")))
                     .call(),
+                auth,
                 "image-upload",
             ),
             Self::Login(login) => {
