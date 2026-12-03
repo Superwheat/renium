@@ -180,10 +180,12 @@ impl Scanner<'_> {
     fn read(&self, address: usize, length: usize) -> Result<Option<Vec<u8>>> {
         match self.memory.read_vec(address, length) {
             Ok(bytes) => Ok(Some(bytes)),
-            Err(_) if region(self.memory, address)?.is_some_and(|r| r.State != MEM_COMMIT) => {
-                Ok(None)
-            }
-            Err(error) => Err(error),
+            Err(_) if !range_is_readable_commit(self.memory, address, length)? => Ok(None),
+            Err(_) => match self.memory.read_vec(address, length) {
+                Ok(bytes) => Ok(Some(bytes)),
+                Err(_) if !range_is_readable_commit(self.memory, address, length)? => Ok(None),
+                Err(error) => Err(error),
+            },
         }
     }
     fn range(&mut self, range: std::ops::Range<usize>) -> Result<usize> {
@@ -283,6 +285,43 @@ fn region(memory: &ProcessMemory, address: usize) -> Result<Option<MEMORY_BASIC_
     Ok(Some(region))
 }
 
+fn is_readable_commit(region: &MEMORY_BASIC_INFORMATION) -> bool {
+    region.State == MEM_COMMIT
+        && region.Protect & (PAGE_GUARD | PAGE_NOCACHE | PAGE_WRITECOMBINE) == 0
+        && matches!(
+            region.Protect & 0xff,
+            PAGE_READONLY
+                | PAGE_READWRITE
+                | PAGE_WRITECOPY
+                | PAGE_EXECUTE_READ
+                | PAGE_EXECUTE_READWRITE
+                | PAGE_EXECUTE_WRITECOPY
+        )
+}
+
+fn range_is_readable_commit(memory: &ProcessMemory, address: usize, length: usize) -> Result<bool> {
+    let Some(end) = address.checked_add(length) else {
+        return Ok(false);
+    };
+    let mut at = address;
+    while at < end {
+        let Some(info) = region(memory, at)? else {
+            return Ok(false);
+        };
+        if !is_readable_commit(&info) {
+            return Ok(false);
+        }
+        let region_end = (info.BaseAddress as usize)
+            .checked_add(info.RegionSize)
+            .context("Flag region overflowed")?;
+        if region_end <= at {
+            return Ok(false);
+        }
+        at = region_end;
+    }
+    Ok(true)
+}
+
 fn scan_slice(scan: &mut Scanner<'_>, private: bool, cursor: &mut usize) -> Result<bool> {
     // Visit every readable main-image region before the private-region pass.
     // The region limit is per slice, like bytes/time; it never truncates coverage.
@@ -301,23 +340,13 @@ fn scan_slice(scan: &mut Scanner<'_>, private: bool, cursor: &mut usize) -> Resu
             low <= *cursor && *cursor < end,
             "Invalid flag region bounds"
         );
-        *cursor = if region.State == MEM_COMMIT
+        *cursor = if is_readable_commit(&region)
             && if private {
                 region.Type == windows_sys::Win32::System::Memory::MEM_PRIVATE
             } else {
                 region.Type == windows_sys::Win32::System::Memory::MEM_IMAGE
                     && region.AllocationBase as usize == scan.studio.base
-            }
-            && region.Protect & (PAGE_GUARD | PAGE_NOCACHE | PAGE_WRITECOMBINE) == 0
-            && matches!(
-                region.Protect & 0xff,
-                PAGE_READONLY
-                    | PAGE_READWRITE
-                    | PAGE_WRITECOPY
-                    | PAGE_EXECUTE_READ
-                    | PAGE_EXECUTE_READWRITE
-                    | PAGE_EXECUTE_WRITECOPY
-            ) {
+            } {
             scan.range(*cursor..end)?
         } else {
             end
@@ -927,6 +956,76 @@ mod tests {
         fs::remove_file(&path)?;
         fs::remove_file(path.with_extension("lock"))?;
         fs::remove_dir(directory)?;
+        Ok(())
+    }
+
+    #[test]
+    fn scanner_read_skips_partially_uncommitted_or_protected_tail() -> Result<()> {
+        use windows_sys::Win32::System::Memory::{
+            MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, VirtualAlloc, VirtualFree, VirtualProtect,
+        };
+        let page = 4096usize;
+        let base = unsafe { VirtualAlloc(std::ptr::null(), page * 2, MEM_RESERVE, PAGE_READWRITE) };
+        anyhow::ensure!(!base.is_null(), "VirtualAlloc reserve failed");
+        let _free = crate::system::files::OnDrop::new(move || unsafe {
+            VirtualFree(base, 0, MEM_RELEASE);
+        });
+        let committed = unsafe { VirtualAlloc(base, page, MEM_COMMIT, PAGE_READWRITE) };
+        anyhow::ensure!(committed == base, "VirtualAlloc commit first page failed");
+
+        let memory = ProcessMemory::open_read_only(std::process::id())?;
+        let image = PeImage {
+            bytes: &[],
+            image_base: 0,
+            image_stamp: [0; 3],
+            sections: vec![],
+        };
+        let studio = ModuleEntry {
+            name: String::new(),
+            path: PathBuf::new(),
+            base: 0,
+            size: 0,
+        };
+        let anchors = Anchors {
+            table: 0,
+            pointer: 0,
+            getter: (0, vec![]),
+            name: 0,
+        };
+        let mut budget = SCAN_BYTES;
+        let mut found = Matches::default();
+        let scanner = Scanner {
+            memory: &memory,
+            studio: &studio,
+            image: &image,
+            anchors: &anchors,
+            writable: &[],
+            needle: [0; 8],
+            deadline: Instant::now() + Duration::from_secs(5),
+            budget: &mut budget,
+            found: &mut found,
+        };
+        let overlap = base as usize + page - RECORD_WINDOW;
+
+        assert!(scanner.read(overlap, page)?.is_none());
+
+        let second_ptr = unsafe { base.cast::<u8>().add(page).cast() };
+        let second = unsafe { VirtualAlloc(second_ptr, page, MEM_COMMIT, PAGE_READWRITE) };
+        anyhow::ensure!(
+            second == second_ptr,
+            "VirtualAlloc commit second page failed"
+        );
+        assert_eq!(scanner.read(overlap, page)?.map(|b| b.len()), Some(page));
+
+        let mut old_protect = 0;
+        let ok = unsafe { VirtualProtect(second, page, PAGE_NOACCESS, &mut old_protect) };
+        anyhow::ensure!(ok != 0, "VirtualProtect PAGE_NOACCESS failed");
+        assert!(scanner.read(overlap, page)?.is_none());
+
+        let ok =
+            unsafe { VirtualProtect(second, page, PAGE_READWRITE | PAGE_GUARD, &mut old_protect) };
+        anyhow::ensure!(ok != 0, "VirtualProtect PAGE_GUARD failed");
+        assert!(scanner.read(overlap, page)?.is_none());
         Ok(())
     }
 
