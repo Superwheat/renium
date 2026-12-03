@@ -383,7 +383,7 @@ local function compileWithSandbox(source, chunkName, instrumentSource)
 	if type(instrumentSource) == "function" then
 		local instrumented, _, injected = instrumentSource(source)
 		if injected and injected > 0 then
-			local okInst, chunkInst, errInst = pcall(loadstring, instrumented, chunkName)
+			local okInst, chunkInst = pcall(loadstring, instrumented, chunkName)
 			if okInst and chunkInst ~= nil then
 				return chunkInst, nil
 			end

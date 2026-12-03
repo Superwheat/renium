@@ -43,7 +43,7 @@ end
 
 local function skipLongBracket(source: string, startAfterOpen: number, equalsCount: number): number
 	local closing = "]" .. string.rep("=", equalsCount) .. "]"
-	local closeStart, closeEnd = string.find(source, closing, startAfterOpen, true)
+	local _, closeEnd = string.find(source, closing, startAfterOpen, true)
 	if closeEnd then
 		return closeEnd + 1
 	end
