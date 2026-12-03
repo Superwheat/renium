@@ -5001,14 +5001,34 @@ fn studio_log_shows_plugin_stopped(log_tail: &str) -> bool {
 }
 
 #[cfg(windows)]
+fn studio_logs_dir() -> Option<std::path::PathBuf> {
+    Some(
+        std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA")?)
+            .join("Roblox")
+            .join("logs"),
+    )
+}
+
+#[cfg(target_os = "macos")]
+fn studio_logs_dir() -> Option<std::path::PathBuf> {
+    Some(
+        std::path::PathBuf::from(std::env::var_os("HOME")?)
+            .join("Library")
+            .join("Logs")
+            .join("Roblox"),
+    )
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn studio_logs_dir() -> Option<std::path::PathBuf> {
+    None
+}
+
 fn latest_studio_log_stopped_by_watchdog() -> bool {
     use std::io::{Read, Seek, SeekFrom};
-    let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") else {
+    let Some(logs_dir) = studio_logs_dir() else {
         return false;
     };
-    let logs_dir = std::path::PathBuf::from(local_app_data)
-        .join("Roblox")
-        .join("logs");
     let Ok(entries) = std::fs::read_dir(&logs_dir) else {
         return false;
     };
@@ -5049,11 +5069,6 @@ fn latest_studio_log_stopped_by_watchdog() -> bool {
             return true;
         }
     }
-    false
-}
-
-#[cfg(not(windows))]
-fn latest_studio_log_stopped_by_watchdog() -> bool {
     false
 }
 
