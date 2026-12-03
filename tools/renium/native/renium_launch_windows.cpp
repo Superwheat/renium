@@ -421,10 +421,12 @@ static LRESULT CALLBACK launchWindowProc(
             const bool isTopmost =
                 (GetWindowLongPtrW(window, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0
                 || position->hwndInsertAfter == HWND_TOPMOST;
+            const bool keepBottom =
+                isTopmost || (!userSelectedStudio && !(position->flags & SWP_HIDEWINDOW));
             constrainBackgroundOrder(
                 position->hwndInsertAfter,
                 position->flags,
-                isTopmost || (initialShow && !userSelectedStudio));
+                keepBottom);
             if (!(position->flags & SWP_NOMOVE))
                 placeOnRequestedMonitor(position->x, position->y, position->cx, position->cy);
         }
@@ -536,7 +538,8 @@ static BOOL CALLBACK subclassThreadWindow(HWND window, LPARAM)
     {
         SetWindowSubclass(window, launchWindowProc, 1, 0);
         if (shouldBlockBackgroundAction(window, nullptr)
-            && (GetWindowLongPtrW(window, GWL_EXSTYLE) & WS_EX_TOPMOST))
+            && (!userSelectedStudio
+                || (GetWindowLongPtrW(window, GWL_EXSTYLE) & WS_EX_TOPMOST)))
         {
             SetWindowPos(
                 window,

@@ -210,6 +210,16 @@ int main()
     REQUIRE(initialShowNoZ.hwndInsertAfter == HWND_BOTTOM);
     observedWindowVisible = true;
 
+    // Even after visible, any non-hide WM_WINDOWPOSCHANGING with SWP_NOZORDER before the user
+    // has ever selected Studio must sink to HWND_BOTTOM so an inactive Studio never sits on top.
+    WINDOWPOS visibleNoZ{};
+    visibleNoZ.hwndInsertAfter = nullptr;
+    visibleNoZ.flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER;
+    launchWindowProc(mainWindow, WM_WINDOWPOSCHANGING, 0, reinterpret_cast<LPARAM>(&visibleNoZ), 1, 0);
+    REQUIRE((visibleNoZ.flags & SWP_NOACTIVATE) != 0);
+    REQUIRE((visibleNoZ.flags & SWP_NOZORDER) == 0);
+    REQUIRE(visibleNoZ.hwndInsertAfter == HWND_BOTTOM);
+
     WINDOWPOS pos{};
     pos.hwndInsertAfter = HWND_TOP;
     pos.flags = SWP_NOMOVE;
