@@ -17,7 +17,7 @@ _Native Roblox Studio sync, background playtesting, and MCP automation for large
 
 ---
 
-<picture><source media="(prefers-color-scheme: dark)" srcset="assets/readme/h3-fast-dark.svg"><img alt="Native speed at any scale" src="assets/readme/h3-fast-light.svg"></picture>
+### Native speed at any scale
 
 <img src="assets/benchmarks/tool-comparison-speed-memory.png" width="100%" alt="Whole-place sync: Renium vs Argon, Rojo, and Azul on a 202,553-instance place">
 
@@ -57,7 +57,7 @@ Renium hands Studio its own binary format instead of scripting `Instance.new` on
 
 <div align="center">
 
-<picture><source media="(prefers-color-scheme: dark)" srcset="assets/readme/h3-agents-dark.svg"><img alt="Built for AI agents and real playtests" src="assets/readme/h3-agents-light.svg"></picture>
+### Built for AI agents and efficient playtests
 
 <img src="assets/benchmarks/ai-real-tasks-speed.png" width="100%" alt="Real game tasks: Renium vs Roblox Studio MCP (40% less time, 2.2x fewer tokens, 12/12 tasks)">
 
@@ -97,7 +97,7 @@ Renium exposes **one compact MCP tool** (4.19× less upfront context than Roblox
 
 <div align="center">
 
-<picture><source media="(prefers-color-scheme: dark)" srcset="assets/readme/h3-sync-dark.svg"><img alt="Sync everything Studio actually saves" src="assets/readme/h3-sync-light.svg"></picture>
+### Sync everything Studio actually saves
 
 <img src="assets/benchmarks/tool-comparison-disk-size.png" width="100%" alt="Full-place project size on disk: Renium 41 MB vs Rojo 153 MB vs Azul 367 MB">
 
