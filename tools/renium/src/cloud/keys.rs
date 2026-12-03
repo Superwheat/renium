@@ -489,8 +489,7 @@ mod tests {
             Some(("bom".to_string(), "rbx-secret-bom".to_string()))
         );
         let invalid = add_in(&path, "nonascii", "rbx-secret-\u{00e9}")
-            .err()
-            .expect("non-ASCII secret should be rejected");
+            .expect_err("non-ASCII secret should be rejected");
         assert!(!format!("{invalid:#}").contains("rbx-secret"));
         fs::remove_dir_all(dir)?;
         Ok(())
