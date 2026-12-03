@@ -10,13 +10,13 @@
 
 # Sync everything. Automate Studio. Go fast.
 
-_Renium is a native two-way sync and full automation toolkit for Roblox Studio — built for 200k-instance places and AI agents._
+_Renium is a native two-way sync and full automation toolkit for Roblox Studio, built for large places and AI agents._
 
 [![GitHub Release](https://img.shields.io/github/v/release/Superwheat/renium?style=for-the-badge)](https://github.com/Superwheat/renium/releases/latest) [![Verify](https://img.shields.io/github/actions/workflow/status/Superwheat/renium/verify.yml?style=for-the-badge&label=Verify)](https://github.com/Superwheat/renium/actions/workflows/verify.yml) [![Studio Canary](https://img.shields.io/github/actions/workflow/status/Superwheat/renium/native-canary.yml?style=for-the-badge&label=Studio%20Canary)](https://github.com/Superwheat/renium/actions/workflows/native-canary.yml) [![Discord](https://img.shields.io/badge/Discord-Join-5865F2?style=for-the-badge&logo=discord&logoColor=white)](https://discord.gg/wwTFHSSNn3)
 
 ---
 
-<picture><source media="(prefers-color-scheme: dark)" srcset="assets/readme/h3-fast-dark.svg"><img alt="Go fast on 200k+ instances" src="assets/readme/h3-fast-light.svg"></picture>
+<picture><source media="(prefers-color-scheme: dark)" srcset="assets/readme/h3-fast-dark.svg"><img alt="Go fast at any scale" src="assets/readme/h3-fast-light.svg"></picture>
 
 <img src="assets/benchmarks/tool-comparison-speed-memory.png" width="100%" alt="Whole-place sync: Renium vs Argon, Rojo, and Azul on a 202,553-instance place">
 
