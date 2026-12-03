@@ -4843,7 +4843,21 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 			local hasFresh = next(expectedFresh) ~= nil
 			local hasTagged = next(taggedMap) ~= nil
 			local added = 0
-			for _, descendant in ipairs(descendants) do
+			local yielded = false
+			local sliceDeadline = os.clock() + 0.15
+			local canYield = type(coroutine.isyieldable) == "function" and coroutine.isyieldable()
+			for idx, descendant in ipairs(descendants) do
+				if canYield and idx % 1024 == 0 and os.clock() >= sliceDeadline then
+					task.wait()
+					yielded = true
+					sliceDeadline = os.clock() + 0.15
+					if not state.watchedServices[serviceName] then
+						return
+					end
+				end
+				if yielded and service ~= nil and (descendant.Parent == nil or not descendant:IsDescendantOf(service)) then
+					continue
+				end
 				if connMap[descendant] ~= nil then
 					if serviceMap[descendant] ~= serviceName then
 						connectInstance(descendant, serviceName, nil, nil, nil, bulk)
@@ -4878,7 +4892,21 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 			end
 			state.connectedInstanceCount += added
 		else
-			for _, descendant in ipairs(descendants) do
+			local yielded = false
+			local sliceDeadline = os.clock() + 0.15
+			local canYield = type(coroutine.isyieldable) == "function" and coroutine.isyieldable()
+			for idx, descendant in ipairs(descendants) do
+				if canYield and idx % 1024 == 0 and os.clock() >= sliceDeadline then
+					task.wait()
+					yielded = true
+					sliceDeadline = os.clock() + 0.15
+					if not state.watchedServices[serviceName] then
+						return
+					end
+				end
+				if yielded and service ~= nil and (descendant.Parent == nil or not descendant:IsDescendantOf(service)) then
+					continue
+				end
 				if not state.onlyCodeMode or hasLuaSourceDescendant(descendant) then
 					connectInstance(descendant, serviceName, nil, nil, nil, bulk)
 				end

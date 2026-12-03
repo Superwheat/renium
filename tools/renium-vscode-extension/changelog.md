@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.6.13 - 2026-12-03
+
+### Improvements
+
+- **Studio plugin watchdog, Luau sandbox, and hang diagnostics (`BridgeWatchdog`):** Edit-mode `rbx l` chunks and `require()`d `ModuleScript`s are now cooperatively yield-sliced (`0.20s`), cleanly aborted on `-t` timeouts or `3.0s` non-yieldable C-boundary stalls (`table.sort`/metamethods) before Roblox Studio's hang monitor freezes or kills `user_Renium.rbxm`, and report exact caller hotspots (`src:line`) plus structured warnings. Plugin event callbacks are wrapped with `xpcall`, slow-slice warnings, and circuit breakers, a `Heartbeat` stall monitor attributes long frame stalls, incidents are logged to `%LOCALAPPDATA%\Renium\logs\plugin-watchdog.jsonl`, and bridge disconnects now detect and surface when Studio's `PluginHangMonitorLog` stopped `user_Renium.rbxm`.
+
+### Bug fixes
+
+- **Stricter Windows background launch guard:** Eliminated false-positive user activation triggers in `renium-launch.dll` (`GetLastInputInfo` taskbar-hover typing, `Windows.UI.Core.CoreWindow` Start/notification focus, un-cleared Alt-Tab handoff between other apps, non-digit `Win+...` shortcuts, and pre-visibility startup shows) so background Studio launches stay behind your active window unless you intentionally select Studio.
+- **Cooperative Luau C-boundary safety:** Guarded `cooperative_luau` loop checkpoints with `coroutine.isyieldable()` so loops inside `table.sort` and metamethods no longer fail with yield-across-C-boundary errors.
+- **Studio native `packageNotices` memory-scan resilience:** Handled mid-scan decommit and page-protection transitions (`ERROR_PARTIAL_COPY`) cleanly when scanning Studio memory ranges.
+
 ## 0.6.12 - 2026-12-02
 
 ### Improvements

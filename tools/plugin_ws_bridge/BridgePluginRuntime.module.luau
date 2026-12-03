@@ -186,9 +186,9 @@ function BridgePluginRuntime.start(context)
 	local CONNECT_SESSION_TIMEOUT_SECONDS = 2.0
 	local DEBUG_BRIDGE_CONNECTION = false
 	local PARALLEL_SOURCE_BATCH_MIN_ITEMS = 24
-	local BRIDGE_VERSION = "0.6.12"
+	local BRIDGE_VERSION = "0.6.13"
 	local BRIDGE_PROTOCOL_VERSION = "compact-v5"
-	local BRIDGE_BUILD_UNIX = 1796241600
+	local BRIDGE_BUILD_UNIX = 1796322400
 	local MAX_ACTIVE_DEMAND_SERIALIZERS = 4
 	local MAX_SOURCE_BATCH_PATHS = 1024
 	local COMPACT_TYPE_IDS = {
@@ -255,6 +255,9 @@ function BridgePluginRuntime.start(context)
 	local StatusModule = requireChildModule("BridgeStatus")
 	local UpdateModule = requireChildModule("BridgeUpdate")
 	local ParallelModule = requireChildModule("BridgeParallel")
+	local WatchdogModule = requireChildModule("BridgeWatchdog")
+	Config.watchdog = WatchdogModule.new()
+	local stopWatchdogHeartbeat = Config.watchdog.startHeartbeatMonitor(RunService)
 	local ChunkingModule = requireChildModule("BridgeChunking")
 	local ContentModule = requireChildModule("BridgeContent")
 	local ValueEqualityModule = requireChildModule("BridgeValueEquality")
@@ -419,6 +422,8 @@ function BridgePluginRuntime.start(context)
 	local RuntimeApi = requireChildModule("BridgeRuntimeApi").create(plugin, {
 		runtimeId = Config.bridgeRuntimeId,
 		bridgeRole = Config.bridgeRole,
+		watchdog = Config.watchdog,
+		watchdogModule = WatchdogModule,
 		bridgePorts = function()
 			return Config.bridgePorts
 		end,
@@ -694,7 +699,9 @@ function BridgePluginRuntime.start(context)
 		return table.clone(editorActions)
 	end
 
-	lifetimeConnections[#lifetimeConnections + 1] = ui.actions.reveal.Triggered:Connect(selectedScriptAction)
+	lifetimeConnections[#lifetimeConnections + 1] = ui.actions.reveal.Triggered:Connect(
+		Config.watchdog.wrapCallback("ui.reveal", selectedScriptAction, { circuitBreaker = true })
+	)
 
 	-- Studio selects every object that undoing or redoing a waypoint restores.
 	-- A Renium sync can restore hundreds, so the selection the user had is put
@@ -730,19 +737,21 @@ function BridgePluginRuntime.start(context)
 			restoring = false
 			currentSelection = kept
 		end
-		lifetimeConnections[#lifetimeConnections + 1] = Selection.SelectionChanged:Connect(function()
-			if restoring then
-				return
-			end
-			previousSelection = currentSelection
-			currentSelection = Selection:Get()
-			selectionChangedAt = os.clock()
-			local keep = keepSelection
-			if keep ~= nil and os.clock() < keepUntil and not sameSelection(currentSelection, keep) then
-				keepSelection = nil
-				restoreSelection(keep)
-			end
-		end)
+		lifetimeConnections[#lifetimeConnections + 1] = Selection.SelectionChanged:Connect(
+			Config.watchdog.wrapCallback("SelectionChanged", function()
+				if restoring then
+					return
+				end
+				previousSelection = currentSelection
+				currentSelection = Selection:Get()
+				selectionChangedAt = os.clock()
+				local keep = keepSelection
+				if keep ~= nil and os.clock() < keepUntil and not sameSelection(currentSelection, keep) then
+					keepSelection = nil
+					restoreSelection(keep)
+				end
+			end, { circuitBreaker = true })
+		)
 		local function onReniumWaypoint(name: string)
 			if type(name) ~= "string" or string.sub(name, 1, 7) ~= "Renium:" then
 				return
@@ -755,8 +764,12 @@ function BridgePluginRuntime.start(context)
 				restoreSelection(keep)
 			end
 		end
-		lifetimeConnections[#lifetimeConnections + 1] = ChangeHistoryService.OnUndo:Connect(onReniumWaypoint)
-		lifetimeConnections[#lifetimeConnections + 1] = ChangeHistoryService.OnRedo:Connect(onReniumWaypoint)
+		lifetimeConnections[#lifetimeConnections + 1] = ChangeHistoryService.OnUndo:Connect(
+			Config.watchdog.wrapCallback("ChangeHistory.OnUndo", onReniumWaypoint, { circuitBreaker = true })
+		)
+		lifetimeConnections[#lifetimeConnections + 1] = ChangeHistoryService.OnRedo:Connect(
+			Config.watchdog.wrapCallback("ChangeHistory.OnRedo", onReniumWaypoint, { circuitBreaker = true })
+		)
 	end
 
 	Config.bridgeConnectRequested = false
@@ -4712,6 +4725,9 @@ function BridgePluginRuntime.start(context)
 	Config.bridgeMethodHandlers.collectLuauRunner = RuntimeApi.collectLuauRunner
 	Config.bridgeMethodHandlers.startStopPlay = RuntimeApi.startStopPlay
 	Config.bridgeMethodHandlers.getStudioState = RuntimeApi.studioState
+	Config.bridgeMethodHandlers.getWatchdogReport = function()
+		return { ok = true, report = Config.watchdog.getReport() }
+	end
 	Config.bridgeMethodHandlers.getCreatorContext = Config.creatorApi.creatorContext
 	Config.bridgeMethodHandlers.cameraCapture = Config.creatorApi.cameraCapture
 	Config.bridgeMethodHandlers.insertAsset = Config.creatorApi.insertAsset
@@ -4909,6 +4925,7 @@ function BridgePluginRuntime.start(context)
 		plugin = plugin,
 		config = Config,
 		ui = ui,
+		watchdog = Config.watchdog,
 		settingsModule = SettingsModule,
 		transportModule = TransportModule,
 		httpService = HttpService,
@@ -4959,6 +4976,7 @@ function BridgePluginRuntime.start(context)
 					Config.studioChangeNotificationConnection = nil
 				end
 				if unloading then
+					stopWatchdogHeartbeat()
 					for _, connection in ipairs(lifetimeConnections) do
 						connection:Disconnect()
 					end
@@ -4982,10 +5000,13 @@ function BridgePluginRuntime.start(context)
 			end
 		end,
 	})
+	Config.watchdog.setIncidentSink(Config.sendWatchdogIncident)
 	for _, property in { "Name", "PlaceId", "GameId" } do
-		lifetimeConnections[#lifetimeConnections + 1] = game:GetPropertyChangedSignal(property):Connect(function()
-			Config.notifyBridgeInfoChanged()
-		end)
+		lifetimeConnections[#lifetimeConnections + 1] = game:GetPropertyChangedSignal(property):Connect(
+			Config.watchdog.wrapCallback(`DataModel.{property}`, function()
+				Config.notifyBridgeInfoChanged()
+			end, { circuitBreaker = true })
+		)
 	end
 	local studioChangeStatusUpdatePending = false
 	Config.studioChangeNotificationConnection = Config.studioChanges.onChanged(function()

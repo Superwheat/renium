@@ -168,6 +168,15 @@ function BridgeConnection.create(context)
 			end
 		end
 	end
+	function Config.sendWatchdogIncident(incident)
+		for _, channel in ipairs(channels) do
+			if channel.open and channel.client then
+				TransportModule.sendEnvelope(channel.client, { event = "watchdogIncident", result = incident })
+				return true
+			end
+		end
+		return false
+	end
 	local connectChannel
 	local releaseClient
 	local recoverClient
@@ -552,7 +561,12 @@ function BridgeConnection.create(context)
 			if exclusive then
 				context.setExclusiveSessionGeneration(sessionGeneration)
 			end
+			local watchdog = context.watchdog
+			local spanToken = if watchdog ~= nil then watchdog.pushSpan("request", method) else nil
 			okCall, result = pcall(context.handleMethod, method, params, sessionGeneration, leaseId)
+			if spanToken ~= nil and watchdog ~= nil then
+				watchdog.popSpan(spanToken)
+			end
 			if exclusive then
 				context.setExclusiveSessionGeneration(nil)
 			end

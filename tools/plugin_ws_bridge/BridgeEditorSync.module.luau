@@ -10704,7 +10704,11 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 			local service = game:GetService(params.service)
 			local snapshotItems = {}
 			local pathSnapshot = BridgeIdentity.newPathSnapshot()
-			for _, instance in ipairs(service:GetDescendants()) do
+			local yieldForBudget = BridgeParallel.newWorkBudget()
+			for index, instance in ipairs(service:GetDescendants()) do
+				if index % 512 == 0 then
+					yieldForBudget()
+				end
 				if includeManagedInstance(ctx, params.service, instance) then
 					local pathSegments, pathOrdinals = BridgeIdentity.getRefPathParts(instance, pathSnapshot)
 					if pathSegments ~= nil then

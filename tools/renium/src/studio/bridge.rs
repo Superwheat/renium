@@ -3049,8 +3049,9 @@ impl BridgeServer {
         }
 
         if matching_socket_count == 0 {
+            let stop_note = studio_watchdog_stop_note().unwrap_or_default();
             bail!(
-                "No connected {} bridge{} found",
+                "No connected {} bridge{} found{stop_note}",
                 Self::target_label(target),
                 player
                     .map(|selector| format!(" for player {selector}"))
@@ -3315,8 +3316,9 @@ impl BridgeServer {
                 return Ok(socket.peer.clone());
             }
         }
+        let stop_note = studio_watchdog_stop_note().unwrap_or_default();
         bail!(
-            "No connected {} bridge{} found",
+            "No connected {} bridge{} found{stop_note}",
             Self::target_label(target),
             player
                 .map(|selector| format!(" for player {selector}"))
@@ -3900,6 +3902,24 @@ impl BridgeServer {
     }
 
     fn capture_socket_notification(socket: &mut BridgeSocket, value: &Value) -> bool {
+        if value["event"] == "watchdogIncident" {
+            let info = &socket.bridge_info;
+            let recorded_at = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let record = json!({
+                "recordedAtUnix": recorded_at,
+                "port": socket.port,
+                "runtimeId": info.runtime_id,
+                "bridgeRole": info.bridge_role,
+                "placeId": info.place_id,
+                "placeName": info.place_name,
+                "incident": value["result"],
+            });
+            crate::app::output::record_plugin_watchdog_incident(&record);
+            return true;
+        }
         if value["event"] == "bridgeInfoChanged" {
             let info = &mut socket.bridge_info;
             let result = &value["result"];
@@ -4638,8 +4658,9 @@ impl BridgeServer {
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
+                let stop_note = studio_watchdog_stop_note().unwrap_or_default();
                 return Err(BridgeResponseTimeout(format!(
-                    "Bridge response timed out awaiting {method} on port {} after {:.1}s",
+                    "Bridge response timed out awaiting {method} on port {} after {:.1}s{stop_note}",
                     bridge_socket.port,
                     timeout.as_secs_f64()
                 ))
@@ -4963,4 +4984,110 @@ pub(crate) fn parse_bridge_raw_chunk(mut text: String) -> Result<Option<(u64, Br
     };
     validate_bridge_chunk(&chunk)?;
     Ok(Some((id, chunk)))
+}
+
+const STUDIO_PLUGIN_HANG_STOP_MARKER: &str =
+    "[FLog::PluginHangMonitorLog] User chose Yes in a native dialog";
+const STUDIO_RENIUM_LOAD_MARKER: &str = "loadPlugin user_Renium.rbxm";
+
+fn studio_log_shows_plugin_stopped(log_tail: &str) -> bool {
+    let Some(stop_pos) = log_tail.rfind(STUDIO_PLUGIN_HANG_STOP_MARKER) else {
+        return false;
+    };
+    if let Some(load_pos) = log_tail.rfind(STUDIO_RENIUM_LOAD_MARKER) {
+        return stop_pos > load_pos;
+    }
+    true
+}
+
+#[cfg(windows)]
+fn latest_studio_log_stopped_by_watchdog() -> bool {
+    use std::io::{Read, Seek, SeekFrom};
+    let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") else {
+        return false;
+    };
+    let logs_dir = std::path::PathBuf::from(local_app_data)
+        .join("Roblox")
+        .join("logs");
+    let Ok(entries) = std::fs::read_dir(&logs_dir) else {
+        return false;
+    };
+    let cutoff = std::time::SystemTime::now()
+        .checked_sub(Duration::from_secs(600))
+        .unwrap_or(std::time::UNIX_EPOCH);
+    let mut recent: Vec<(std::time::SystemTime, std::path::PathBuf)> = entries
+        .filter_map(|entry| entry.ok())
+        .filter_map(|entry| {
+            let name = entry.file_name();
+            let text = name.to_str()?;
+            if !text.ends_with("_last.log") || !text.contains("_Studio_") {
+                return None;
+            }
+            let modified = entry.metadata().ok()?.modified().ok()?;
+            if modified < cutoff {
+                return None;
+            }
+            Some((modified, entry.path()))
+        })
+        .collect();
+    recent.sort_by_key(|b| std::cmp::Reverse(b.0));
+    for (_, path) in recent.into_iter().take(4) {
+        let Ok(mut file) = std::fs::File::open(&path) else {
+            continue;
+        };
+        let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+        let start = len.saturating_sub(64 * 1024);
+        if file.seek(SeekFrom::Start(start)).is_err() {
+            continue;
+        }
+        let mut buf = Vec::new();
+        if file.read_to_end(&mut buf).is_err() {
+            continue;
+        }
+        let text = String::from_utf8_lossy(&buf);
+        if studio_log_shows_plugin_stopped(&text) {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(not(windows))]
+fn latest_studio_log_stopped_by_watchdog() -> bool {
+    false
+}
+
+fn studio_watchdog_stop_note() -> Option<String> {
+    if !latest_studio_log_stopped_by_watchdog() {
+        return None;
+    }
+    let log_hint = crate::app::output::plugin_watchdog_log_path()
+        .map(|path| format!(" See {} for what caused the stall.", path.display()))
+        .unwrap_or_default();
+    Some(format!(
+        " (Roblox Studio's plugin hang watchdog stopped user_Renium.rbxm after 'Yes' was clicked in the 'not responding' dialog; reload the plugin in Studio via Plugins -> Manage Plugins or reopen the place.{log_hint})"
+    ))
+}
+
+#[cfg(test)]
+mod watchdog_detection_tests {
+    use super::studio_log_shows_plugin_stopped;
+
+    #[test]
+    fn detects_plugin_hang_monitor_stop_after_renium_load() {
+        let log = "Info [FLog::PluginLoadingEnhanced] loadPlugin user_Renium.rbxm took 12 msec\n\
+                   Info [FLog::PluginHangMonitorLog] User chose Yes in a native dialog\n";
+        assert!(studio_log_shows_plugin_stopped(log));
+    }
+
+    #[test]
+    fn ignores_no_choice_or_stop_before_reload() {
+        let chose_no = "Info [FLog::PluginLoadingEnhanced] loadPlugin user_Renium.rbxm took 12 msec\n\
+                        Info [FLog::PluginHangMonitorLog] User chose No in a native dialog\n";
+        assert!(!studio_log_shows_plugin_stopped(chose_no));
+
+        let reloaded_after = "Info [FLog::PluginHangMonitorLog] User chose Yes in a native dialog\n\
+                              Info [FLog::PluginLoadingEnhanced] loadPlugin user_Renium.rbxm took 12 msec\n";
+        assert!(!studio_log_shows_plugin_stopped(reloaded_after));
+    }
 }

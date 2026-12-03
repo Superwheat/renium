@@ -16,6 +16,9 @@
       "BridgeParallel": {
         "$path": "BridgeParallel.module.luau"
       },
+      "BridgeWatchdog": {
+        "$path": "BridgeWatchdog.module.luau"
+      },
       "BridgeChunking": {
         "$path": "BridgeChunking.module.luau"
       },

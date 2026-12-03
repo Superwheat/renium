@@ -13,8 +13,10 @@ static const wchar_t* observedWinEventClass = L"Chrome_WidgetWin_1";
 static bool observedUserInput = false;
 static DWORD observedSendMessageFlags = ISMEX_NOSEND;
 static ULONGLONG observedTime = 1000;
-static DWORD observedLastInputTime = 0;
 static bool observedWinKeyHeld = false;
+static int observedDigitKeyHeld = 0;
+static bool observedLeftButtonHeld = false;
+static bool observedWindowVisible = true;
 static LONG_PTR observedWindowStyle = 0;
 static int subclassCalls = 0;
 static int removeSubclassCalls = 0;
@@ -27,7 +29,6 @@ static HWND const kCursorRootHwnd = reinterpret_cast<HWND>(22);
 static HWND const kWinEventHwnd = reinterpret_cast<HWND>(23);
 
 static ULONGLONG WINAPI fakeTickCount64() { return observedTime; }
-static DWORD WINAPI fakeTickCount() { return static_cast<DWORD>(observedTime); }
 static HWND fakeForeground() { return observedForegroundPid ? kForegroundHwnd : nullptr; }
 static DWORD fakeWindowProcess(HWND window, DWORD* pid)
 {
@@ -61,13 +62,6 @@ static BOOL fakeInputSource(INPUT_MESSAGE_SOURCE* source)
     }
     return TRUE;
 }
-static BOOL WINAPI fakeGetLastInputInfo(PLASTINPUTINFO info)
-{
-    if (!info || info->cbSize != sizeof(LASTINPUTINFO))
-        return FALSE;
-    info->dwTime = observedLastInputTime;
-    return TRUE;
-}
 static BOOL WINAPI fakeGetCursorPos(LPPOINT point)
 {
     if (!point)
@@ -85,8 +79,13 @@ static SHORT WINAPI fakeGetAsyncKeyState(int vKey)
 {
     if (observedWinKeyHeld && (vKey == VK_LWIN || vKey == VK_RWIN))
         return static_cast<SHORT>(0x8000);
+    if (observedDigitKeyHeld && vKey == observedDigitKeyHeld)
+        return static_cast<SHORT>(0x8000);
+    if (observedLeftButtonHeld && vKey == VK_LBUTTON)
+        return static_cast<SHORT>(0x8000);
     return 0;
 }
+static BOOL WINAPI fakeIsWindowVisible(HWND) { return observedWindowVisible ? TRUE : FALSE; }
 static LONG_PTR WINAPI fakeGetWindowLongPtr(HWND, int) { return observedWindowStyle; }
 static LRESULT CALLBACK fakeDefault(HWND window, UINT message, WPARAM wparam, LPARAM lparam);
 static BOOL WINAPI fakeSetWindowSubclass(HWND, SUBCLASSPROC, UINT_PTR, DWORD_PTR)
@@ -102,16 +101,15 @@ static BOOL WINAPI fakeRemoveWindowSubclass(HWND, SUBCLASSPROC, UINT_PTR)
 
 #define GetForegroundWindow fakeForeground
 #define GetTickCount64 fakeTickCount64
-#define GetTickCount fakeTickCount
 #define GetWindowThreadProcessId fakeWindowProcess
 #define GetClassNameW fakeGetClassName
 #define InSendMessageEx fakeInSendMessageEx
 #define GetCurrentInputMessageSource fakeInputSource
-#define GetLastInputInfo fakeGetLastInputInfo
 #define GetCursorPos fakeGetCursorPos
 #define WindowFromPoint fakeWindowFromPoint
 #define GetAncestor fakeGetAncestor
 #define GetAsyncKeyState fakeGetAsyncKeyState
+#define IsWindowVisible fakeIsWindowVisible
 #define GetWindowLongPtrW fakeGetWindowLongPtr
 #define DefSubclassProc fakeDefault
 #define SetWindowSubclass fakeSetWindowSubclass
@@ -163,10 +161,12 @@ int main()
     observedForegroundPid = selfPid + 1;
     observedForegroundClass = L"Chrome_WidgetWin_1";
     observedCursorRootClass = L"Chrome_WidgetWin_1";
-    observedLastInputTime = static_cast<DWORD>(observedTime);
     observedUserInput = false;
     observedSendMessageFlags = ISMEX_NOSEND;
     observedWinKeyHeld = false;
+    observedDigitKeyHeld = 0;
+    observedLeftButtonHeld = false;
+    observedWindowVisible = true;
     observedWindowStyle = 0;
 
     REQUIRE(ReniumLaunchHook(HCBT_ACTIVATE, reinterpret_cast<WPARAM>(mainWindow), reinterpret_cast<LPARAM>(&activation)) == 1);
@@ -216,8 +216,14 @@ int main()
     observedUserInput = false;
     launchWindowProc(mainWindow, WM_ACTIVATEAPP, FALSE, 0, 1, 0);
 
-    // Alt-Tab via EVENT_SYSTEM_SWITCHEND allows Studio activation even after
-    // the switcher closes and Chrome is still reported as GetForegroundWindow().
+    // Alt-Tab switcher opening (SWITCHSTART) alone does not allow Studio activation.
+    observedTime += 100;
+    launchWinEventProc(nullptr, EVENT_SYSTEM_SWITCHSTART, kWinEventHwnd, 0, 0, 0, 0);
+    observedTime += 20;
+    REQUIRE(ReniumLaunchHook(HCBT_ACTIVATE, reinterpret_cast<WPARAM>(mainWindow), reinterpret_cast<LPARAM>(&activation)) == 1);
+
+    // Alt-Tab via EVENT_SYSTEM_SWITCHEND allows Studio activation for an already-visible window.
+    observedTime += 20;
     launchWinEventProc(nullptr, EVENT_SYSTEM_SWITCHEND, kWinEventHwnd, 0, 0, 0, 0);
     observedTime += 20;
     REQUIRE(ReniumLaunchHook(HCBT_ACTIVATE, reinterpret_cast<WPARAM>(mainWindow), reinterpret_cast<LPARAM>(&activation)) == 0);
@@ -231,15 +237,40 @@ int main()
     launchWindowProc(mainWindow, WM_ACTIVATEAPP, FALSE, 0, 1, 0);
     REQUIRE(ReniumLaunchHook(HCBT_ACTIVATE, reinterpret_cast<WPARAM>(mainWindow), reinterpret_cast<LPARAM>(&activation)) == 1);
 
-    // Windows 11 24H2/25H2 WASDK shell island foreground event allows handoff.
+    // Alt-Tabbing to another non-Studio app clears shell selection immediately.
+    observedTime += 20;
+    launchWinEventProc(nullptr, EVENT_SYSTEM_SWITCHEND, kWinEventHwnd, 0, 0, 0, 0);
+    observedWinEventClass = L"Chrome_WidgetWin_1";
+    launchWinEventProc(nullptr, EVENT_SYSTEM_FOREGROUND, kWinEventHwnd, 0, 0, 0, 0);
+    observedTime += 10;
+    REQUIRE(ReniumLaunchHook(HCBT_ACTIVATE, reinterpret_cast<WPARAM>(mainWindow), reinterpret_cast<LPARAM>(&activation)) == 1);
+
+    // Windows 11 24H2/25H2 WASDK shell island foreground/capture-end event allows handoff.
     observedWinEventClass = L"XamlExplorerHostIslandWindow_WASDK";
+    observedTime += 20;
     launchWinEventProc(nullptr, EVENT_SYSTEM_FOREGROUND, kWinEventHwnd, 0, 0, 0, 0);
     observedTime += 30;
     REQUIRE(ReniumLaunchHook(HCBT_ACTIVATE, reinterpret_cast<WPARAM>(mainWindow), reinterpret_cast<LPARAM>(&activation)) == 0);
     launchWindowProc(mainWindow, WM_ACTIVATEAPP, FALSE, 0, 1, 0);
 
-    // Clicking Studio on the taskbar, thumbnail, or tray when Explorer keeps
-    // Chrome as foreground is allowed if cursor is over the shell root and input is recent.
+    observedTime += 20;
+    launchWinEventProc(nullptr, EVENT_SYSTEM_CAPTUREEND, kWinEventHwnd, 0, 0, 0, 0);
+    observedTime += 30;
+    REQUIRE(ReniumLaunchHook(HCBT_ACTIVATE, reinterpret_cast<WPARAM>(mainWindow), reinterpret_cast<LPARAM>(&activation)) == 0);
+    launchWindowProc(mainWindow, WM_ACTIVATEAPP, FALSE, 0, 1, 0);
+
+    // Start menu / notifications / clipboard CoreWindow and TaskView foreground do NOT unblock Studio.
+    observedForegroundClass = L"Windows.UI.Core.CoreWindow";
+    observedWinEventClass = L"Windows.UI.Core.CoreWindow";
+    observedTime += 20;
+    launchWinEventProc(nullptr, EVENT_SYSTEM_FOREGROUND, kWinEventHwnd, 0, 0, 0, 0);
+    REQUIRE(ReniumLaunchHook(HCBT_ACTIVATE, reinterpret_cast<WPARAM>(mainWindow), reinterpret_cast<LPARAM>(&activation)) == 1);
+    observedForegroundClass = L"Shell_TrayWnd";
+    observedTime += 500;
+    REQUIRE(ReniumLaunchHook(HCBT_ACTIVATE, reinterpret_cast<WPARAM>(mainWindow), reinterpret_cast<LPARAM>(&activation)) == 1);
+    observedForegroundClass = L"Chrome_WidgetWin_1";
+
+    // Actively left-clicking a taskbar, thumbnail, or tray root allows activation.
     const wchar_t* cursorShellRoots[] = {
         L"Shell_TrayWnd",
         L"Shell_SecondaryTrayWnd",
@@ -251,7 +282,7 @@ int main()
     for (const wchar_t* rootClass : cursorShellRoots)
     {
         observedCursorRootClass = rootClass;
-        observedLastInputTime = static_cast<DWORD>(observedTime - 10);
+        observedLeftButtonHeld = true;
         REQUIRE(ReniumLaunchHook(HCBT_ACTIVATE, reinterpret_cast<WPARAM>(mainWindow), reinterpret_cast<LPARAM>(&activation)) == 0);
         WINDOWPOS trayPos{};
         trayPos.hwndInsertAfter = HWND_TOP;
@@ -259,22 +290,56 @@ int main()
         launchWindowProc(mainWindow, WM_WINDOWPOSCHANGING, 0, reinterpret_cast<LPARAM>(&trayPos), 1, 0);
         REQUIRE((trayPos.flags & SWP_NOACTIVATE) == 0);
         REQUIRE(trayPos.hwndInsertAfter == HWND_TOP);
+        observedLeftButtonHeld = false;
         launchWindowProc(mainWindow, WM_ACTIVATEAPP, FALSE, 0, 1, 0);
     }
-    // Resting cursor on the taskbar without recent input (>600ms) stays blocked.
+    // Resting or hovering the cursor over the taskbar without clicking stays blocked.
     observedCursorRootClass = L"Shell_TrayWnd";
-    observedTime += 2000;
-    observedLastInputTime = static_cast<DWORD>(observedTime - 1000);
+    observedLeftButtonHeld = false;
+    observedTime += 20;
     REQUIRE(ReniumLaunchHook(HCBT_ACTIVATE, reinterpret_cast<WPARAM>(mainWindow), reinterpret_cast<LPARAM>(&activation)) == 1);
     observedCursorRootClass = L"Chrome_WidgetWin_1";
 
-    // Win+Number shortcut allows Studio activation.
+    // Win without a digit (e.g. Win+Shift+S / Win+V) stays blocked; Win+Number allows activation.
     observedWinKeyHeld = true;
+    observedDigitKeyHeld = 0;
+    REQUIRE(ReniumLaunchHook(HCBT_ACTIVATE, reinterpret_cast<WPARAM>(mainWindow), reinterpret_cast<LPARAM>(&activation)) == 1);
+    observedDigitKeyHeld = '1';
     REQUIRE(ReniumLaunchHook(HCBT_ACTIVATE, reinterpret_cast<WPARAM>(mainWindow), reinterpret_cast<LPARAM>(&activation)) == 0);
     observedWinKeyHeld = false;
+    observedDigitKeyHeld = 0;
     launchWindowProc(mainWindow, WM_ACTIVATEAPP, FALSE, 0, 1, 0);
 
-    // Restoring minimized Studio via WM_SYSCOMMAND(SC_RESTORE) is allowed.
+    // An invisible startup window cannot be unblocked by shell selection, external sends,
+    // or a shell event that happened before the window first became visible.
+    InterlockedExchange(&userSelectedStudio, 0);
+    observedWindowVisible = false;
+    observedTime += 20;
+    launchWinEventProc(nullptr, EVENT_SYSTEM_SWITCHEND, kWinEventHwnd, 0, 0, 0, 0);
+    observedLeftButtonHeld = true;
+    observedCursorRootClass = L"Shell_TrayWnd";
+    observedWinKeyHeld = true;
+    observedDigitKeyHeld = '1';
+    observedSendMessageFlags = ISMEX_SEND;
+    WINDOWPOS firstShowPos{};
+    firstShowPos.hwndInsertAfter = HWND_TOP;
+    firstShowPos.flags = SWP_SHOWWINDOW | SWP_NOMOVE;
+    launchWindowProc(mainWindow, WM_WINDOWPOSCHANGING, 0, reinterpret_cast<LPARAM>(&firstShowPos), 1, 0);
+    REQUIRE((firstShowPos.flags & SWP_NOACTIVATE) != 0);
+    REQUIRE(firstShowPos.hwndInsertAfter == HWND_BOTTOM);
+    REQUIRE(ReniumLaunchHook(HCBT_ACTIVATE, reinterpret_cast<WPARAM>(mainWindow), reinterpret_cast<LPARAM>(&activation)) == 1);
+    observedLeftButtonHeld = false;
+    observedCursorRootClass = L"Chrome_WidgetWin_1";
+    observedWinKeyHeld = false;
+    observedDigitKeyHeld = 0;
+    observedSendMessageFlags = ISMEX_NOSEND;
+    // Immediately after that initial show makes the window visible, the pre-show
+    // SWITCHEND event still cannot activate Studio.
+    observedWindowVisible = true;
+    observedTime += 10;
+    REQUIRE(ReniumLaunchHook(HCBT_ACTIVATE, reinterpret_cast<WPARAM>(mainWindow), reinterpret_cast<LPARAM>(&activation)) == 1);
+
+    // Restoring minimized Studio via WM_SYSCOMMAND(SC_RESTORE) is allowed when visible.
     invokeShowDuringSysCommand = true;
     observedSysCommandAllowed = false;
     launchWindowProc(mainWindow, WM_SYSCOMMAND, SC_RESTORE, 0, 1, 0);
@@ -282,16 +347,18 @@ int main()
     REQUIRE(observedSysCommandAllowed);
     launchWindowProc(mainWindow, WM_ACTIVATEAPP, FALSE, 0, 1, 0);
 
-    // Shell foreground window directly allows activation.
-    const wchar_t* shellClasses[] = {
+    // Taskbar foreground handoff works for an already-visible window when announced by WinEvent.
+    const wchar_t* taskbarHandoffClasses[] = {
         L"Shell_TrayWnd",
         L"XamlExplorerHostIslandWindow",
         L"XamlExplorerHostIslandWindow_WASDK",
-        L"MultitaskingViewFrame",
     };
-    for (const wchar_t* shellClass : shellClasses)
+    for (const wchar_t* shellClass : taskbarHandoffClasses)
     {
-        observedForegroundClass = shellClass;
+        observedWinEventClass = shellClass;
+        observedTime += 20;
+        launchWinEventProc(nullptr, EVENT_SYSTEM_FOREGROUND, kWinEventHwnd, 0, 0, 0, 0);
+        observedTime += 10;
         REQUIRE(ReniumLaunchHook(HCBT_ACTIVATE, reinterpret_cast<WPARAM>(mainWindow), reinterpret_cast<LPARAM>(&activation)) == 0);
         REQUIRE(ReniumLaunchHook(HCBT_SETFOCUS, reinterpret_cast<WPARAM>(mainWindow), 0) == 0);
         WINDOWPOS shellPos{};
@@ -302,7 +369,7 @@ int main()
         REQUIRE(shellPos.hwndInsertAfter == HWND_TOP);
         launchWindowProc(mainWindow, WM_ACTIVATEAPP, FALSE, 0, 1, 0);
     }
-    observedForegroundClass = L"Chrome_WidgetWin_1";
+    observedWinEventClass = L"Chrome_WidgetWin_1";
 
     // Cross-process synchronous activation is allowed.
     observedSendMessageFlags = ISMEX_SEND;

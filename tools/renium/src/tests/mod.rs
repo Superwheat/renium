@@ -421,6 +421,7 @@ fn agent_luau_loops_receive_cooperative_checkpoints() {
     let source = "for _, child in game:GetChildren() do while child.Parent do repeat child = child.Parent until child == game end end\nfor index = 1, 10 do print(index) end";
     let instrumented = cooperative_luau(source).unwrap();
     assert_eq!(instrumented.matches("__reniumCooperate();").count(), 4);
+    assert!(instrumented.contains("coroutine.isyieldable()"));
     assert!(instrumented.contains("task.wait()"));
     validate_luau_syntax(&instrumented).unwrap();
 }

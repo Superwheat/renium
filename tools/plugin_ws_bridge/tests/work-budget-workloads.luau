@@ -43,8 +43,8 @@ assert(fixed())
 now += 0.031
 assert(not fixed(), "A caller's own slice stays as given")
 -- A request's budget: fast frames leave the 0.25 s floor, a slow frame sets
--- the next slice, and a 3 s autosave stall still ends the next one at 1 s.
-for _, case in ipairs({ { 0.016, 0.25 }, { 0.6, 0.6 }, { 3, 1 } }) do
+-- the next slice, and a 3 s autosave stall still ends the next one at 0.5 s.
+for _, case in ipairs({ { 0.016, 0.25 }, { 0.4, 0.4 }, { 3, 0.5 } }) do
 	frame = case[1]
 	local budget, charged = parallel.newRequestBudget(), 0
 	now += 0.25 - 0.001

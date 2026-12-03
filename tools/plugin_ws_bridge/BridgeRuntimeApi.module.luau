@@ -1,5 +1,10 @@
 local BridgeRuntimeApi = {}
 local BridgeValueCodec = require(script.Parent.BridgeValueCodec)
+local BridgeWatchdog = if type(script.Parent) == "table"
+	then (if script.Parent.BridgeWatchdog ~= nil then require(script.Parent.BridgeWatchdog) else nil)
+	else (if script.Parent and script.Parent:FindFirstChild("BridgeWatchdog")
+		then require(script.Parent.BridgeWatchdog)
+		else nil)
 
 local CONSOLE_BUFFER_LIMIT = 1000
 local CONSOLE_MESSAGE_BYTE_LIMIT = 256 * 1024
@@ -374,7 +379,34 @@ end
 
 local MODULE_LOADING = {}
 
-local function createRunRequire(env, baseRequire)
+local function compileWithSandbox(source, chunkName, instrumentSource)
+	if type(instrumentSource) == "function" then
+		local instrumented, _, injected = instrumentSource(source)
+		if injected and injected > 0 then
+			local okInst, chunkInst, errInst = pcall(loadstring, instrumented, chunkName)
+			if okInst and chunkInst ~= nil then
+				return chunkInst, nil
+			end
+			if not okInst then
+				local okRetry, chunkRetry = pcall(loadstring, instrumented)
+				if okRetry and chunkRetry ~= nil then
+					return chunkRetry, nil
+				end
+			end
+		end
+	end
+	local loadOk, loadedChunk, loadedError = pcall(loadstring, source, chunkName)
+	if not loadOk then
+		local retryOk, retryChunk, retryError = pcall(loadstring, source)
+		if retryOk then
+			return retryChunk, retryError
+		end
+		return nil, retryChunk
+	end
+	return loadedChunk, loadedError
+end
+
+local function createRunRequire(env, baseRequire, instrumentSource)
 	local loaded = {}
 	local function runRequire(target)
 		if typeof(target) ~= "Instance" or not target:IsA("ModuleScript") then
@@ -387,7 +419,7 @@ local function createRunRequire(env, baseRequire)
 		if cached ~= nil then
 			return cached.value
 		end
-		local chunk, compileError = loadstring(target.Source, "=" .. target:GetFullName())
+		local chunk, compileError = compileWithSandbox(target.Source, "=" .. target:GetFullName(), instrumentSource)
 		if chunk == nil then
 			error(tostring(compileError), 2)
 		end
@@ -409,8 +441,17 @@ local function createRunRequire(env, baseRequire)
 	return runRequire
 end
 
-local function createTrackedTaskProxy(trackedThreads)
+local function createTrackedTaskProxy(trackedThreads, executionGuard)
 	local proxy = table.clone(task)
+	if executionGuard ~= nil then
+		local baseWait = task.wait
+		proxy.wait = function(...)
+			executionGuard.noteYieldStart()
+			local res = table.pack(baseWait(...))
+			executionGuard.noteYieldEnd()
+			return table.unpack(res, 1, res.n)
+		end
+	end
 
 	local function schedule(scheduleCallback, callback, ...)
 		if type(callback) == "thread" then
@@ -3675,19 +3716,35 @@ updateMouse()
 		local requestedChunkName = tostring(params.chunkName or "Renium")
 		local chunkName = if requestedChunkName == "" then "Renium" else requestedChunkName
 
-		local loadOk, loadedChunk, loadedError = pcall(loadstring, code, chunkName)
-		local chunk = loadedChunk
-		local compileError = loadedError
-		if not loadOk then
-			local retryOk, retryChunk, retryError = pcall(loadstring, code)
-			if retryOk then
-				chunk = retryChunk
-				compileError = retryError
-			else
-				chunk = nil
-				compileError = retryChunk
+		local baseEnv = getfenv(0)
+		cancelTrackedThreads(activeEditThreads)
+		activeEditThreads = {}
+		editExecutionToken += 1
+		local executionToken = editExecutionToken
+		local watchdog = runtimeContext.watchdog
+		local watchdogModule = runtimeContext.watchdogModule or BridgeWatchdog
+		local executionGuard = if watchdogModule ~= nil
+			then watchdogModule.createExecutionGuard({
+				timeoutSeconds = timeoutSeconds,
+				chunkName = chunkName,
+				checkOwnership = function()
+					return pcall(assertOperationOwnership, operationGeneration)
+				end,
+				onIncident = function(incident)
+					if watchdog ~= nil then
+						watchdog.recordIncident(incident)
+					end
+				end,
+			})
+			else nil
+		local guardGlobalName = `__renium_wd_check_{executionToken}`
+		local instrumentSource = if watchdogModule ~= nil and executionGuard ~= nil
+			then function(source)
+				return watchdogModule.instrumentLuau(source, guardGlobalName)
 			end
-		end
+			else nil
+
+		local chunk, compileError = compileWithSandbox(code, chunkName, instrumentSource)
 		if chunk == nil then
 			return { ok = false, error = tostring(compileError), context = "edit" }
 		end
@@ -3698,13 +3755,8 @@ updateMouse()
 			appendCapturedOutput(output, outputState, kind, ...)
 		end
 
-		local baseEnv = getfenv(0)
-		cancelTrackedThreads(activeEditThreads)
-		activeEditThreads = {}
-		editExecutionToken += 1
-		local executionToken = editExecutionToken
 		local trackedThreads = {}
-		local trackedTask = createTrackedTaskProxy(trackedThreads)
+		local trackedTask = createTrackedTaskProxy(trackedThreads, executionGuard)
 		local trackedCoroutine = createTrackedCoroutineProxy(trackedThreads)
 		local baseGetfenv = getfenv
 		local baseSetfenv = setfenv
@@ -3714,6 +3766,18 @@ updateMouse()
 		env.coroutine = trackedCoroutine
 		env.spawn = trackedTask.spawn
 		env.delay = trackedTask.delay
+		if executionGuard ~= nil then
+			env[guardGlobalName] = executionGuard.check
+			if type(baseEnv.wait) == "function" then
+				local baseLegacyWait = baseEnv.wait
+				env.wait = function(...)
+					executionGuard.noteYieldStart()
+					local res = table.pack(baseLegacyWait(...))
+					executionGuard.noteYieldEnd()
+					return table.unpack(res, 1, res.n)
+				end
+			end
+		end
 		env.print = function(...)
 			capture("print", ...)
 		end
@@ -3731,14 +3795,22 @@ updateMouse()
 			end
 			return baseSetfenv(target, replacement)
 		end
-		env.require = createRunRequire(env, baseEnv.require)
+		env.require = createRunRequire(env, baseEnv.require, instrumentSource)
 		setfenv(chunk, env)
 
+		local spanToken = if watchdog ~= nil then watchdog.pushSpan("luau", chunkName) else nil
 		local packed = nil
 		local finishedAt = nil
 		local deadline = os.clock() + timeoutSeconds
+		local cancelDeadline = if executionGuard ~= nil then deadline + 0.05 else deadline
 		local executionThread = task.defer(function()
 			packed = table.pack(xpcall(chunk, function(message)
+				if executionGuard ~= nil then
+					local sandboxKind = executionGuard.classifyError(message)
+					if sandboxKind ~= nil then
+						return tostring(message)
+					end
+				end
 				local lines = {}
 				for _, line in ipairs(string.split(debug.traceback(tostring(message), 2), "\n")) do
 					if line ~= "" and not string.find(line, "Renium%.Bridge%w+:%d+") then
@@ -3754,7 +3826,7 @@ updateMouse()
 		end)
 		activeEditExecutionThread = executionThread
 		local cancellationError = nil
-		while packed == nil and os.clock() < deadline do
+		while packed == nil and os.clock() < cancelDeadline do
 			task.wait()
 			local ownsOperation, ownershipError = pcall(assertOperationOwnership, operationGeneration)
 			if not ownsOperation then
@@ -3762,9 +3834,77 @@ updateMouse()
 				break
 			end
 		end
+		if spanToken ~= nil and watchdog ~= nil then
+			watchdog.popSpan(spanToken)
+		end
+		local sandboxSummary = if executionGuard ~= nil then executionGuard.finish() else nil
+		local function watchdogPayload(summary)
+			if summary == nil then
+				return nil
+			end
+			return {
+				elapsedMs = summary.elapsedMs,
+				maxSliceMs = summary.maxSliceMs,
+				autoYields = summary.autoYields,
+				explicitYields = summary.explicitYields,
+				locations = summary.locations,
+			}
+		end
+		local function recordFinalWatchdog(summary, kindOverride)
+			if summary == nil or watchdog == nil then
+				return
+			end
+			if kindOverride ~= nil then
+				watchdog.recordIncident({
+					kind = kindOverride,
+					source = "executeLuau",
+					phase = chunkName,
+					elapsedMs = summary.elapsedMs,
+					maxSliceMs = summary.maxSliceMs,
+					autoYields = summary.autoYields,
+					locations = summary.locations,
+					error = summary.abortedReason,
+					traceback = summary.abortedTraceback,
+				})
+			elseif summary.warning ~= nil then
+				watchdog.recordIncident({
+					kind = if summary.autoYields > 0 then "auto_yield" else "slow_slice",
+					source = "executeLuau",
+					phase = chunkName,
+					elapsedMs = summary.elapsedMs,
+					maxSliceMs = summary.maxSliceMs,
+					autoYields = summary.autoYields,
+					locations = summary.locations,
+				})
+			end
+		end
+
+		if packed ~= nil and not packed[1] and executionGuard ~= nil then
+			local sandboxKind, sandboxMessage = executionGuard.classifyError(packed[2])
+			if sandboxKind ~= nil then
+				activeEditExecutionThread = nil
+				cancelTrackedThreads(trackedThreads)
+				recordFinalWatchdog(sandboxSummary, "sandbox_abort")
+				local response: { [string]: any } = {
+					ok = false,
+					error = sandboxMessage or tostring(packed[2]),
+					timedOut = sandboxKind == "timeout",
+					sandboxAborted = true,
+					stopped = true,
+					output = output,
+					context = "edit",
+					watchdog = watchdogPayload(sandboxSummary),
+				}
+				if sandboxSummary and sandboxSummary.warning then
+					response.warning = sandboxSummary.warning
+				end
+				return response
+			end
+		end
+
 		if
 			packed == nil
-			or (finishedAt and finishedAt > deadline)
+			or (finishedAt and finishedAt > cancelDeadline)
 			or operationGeneration ~= cancellationGeneration
 			or cancellationError ~= nil
 		then
@@ -3773,7 +3913,10 @@ updateMouse()
 			end
 			activeEditExecutionThread = nil
 			cancelTrackedThreads(trackedThreads)
-			return {
+			if operationGeneration == cancellationGeneration and cancellationError == nil then
+				recordFinalWatchdog(sandboxSummary, "sandbox_abort")
+			end
+			local response: { [string]: any } = {
 				ok = false,
 				error = if cancellationError ~= nil
 					then cancellationError
@@ -3785,6 +3928,13 @@ updateMouse()
 				output = output,
 				context = "edit",
 			}
+			if sandboxSummary and (sandboxSummary.warning ~= nil or sandboxSummary.autoYields > 0) then
+				response.watchdog = watchdogPayload(sandboxSummary)
+				if sandboxSummary.warning ~= nil then
+					response.warning = sandboxSummary.warning
+				end
+			end
+			return response
 		end
 		activeEditExecutionThread = nil
 		local ownsOperation, ownershipError = pcall(assertOperationOwnership, operationGeneration)
@@ -3800,12 +3950,18 @@ updateMouse()
 		end
 		if not packed[1] then
 			cancelTrackedThreads(trackedThreads)
-			return {
+			recordFinalWatchdog(sandboxSummary, nil)
+			local response: { [string]: any } = {
 				ok = false,
 				error = tostring(packed[2]),
 				output = output,
 				context = "edit",
 			}
+			if sandboxSummary and sandboxSummary.warning ~= nil then
+				response.warning = sandboxSummary.warning
+				response.watchdog = watchdogPayload(sandboxSummary)
+			end
+			return response
 		end
 		if backgroundLifetimeSeconds then
 			activeEditThreads = trackedThreads
@@ -3820,17 +3976,23 @@ updateMouse()
 			activeEditThreads = {}
 		end
 
+		recordFinalWatchdog(sandboxSummary, nil)
 		local results = table.create(packed.n - 1)
 		for i = 2, packed.n do
 			results[i - 1] = serializeApiValue(packed[i])
 		end
-		return {
+		local response: { [string]: any } = {
 			ok = true,
 			results = results,
 			output = output,
 			background = backgroundLifetimeSeconds ~= nil,
 			context = "edit",
 		}
+		if sandboxSummary and sandboxSummary.warning ~= nil then
+			response.warning = sandboxSummary.warning
+			response.watchdog = watchdogPayload(sandboxSummary)
+		end
+		return response
 	end
 
 	function api.isPlayModeRunning()

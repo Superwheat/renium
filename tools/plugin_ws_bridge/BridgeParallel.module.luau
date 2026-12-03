@@ -7,7 +7,7 @@ local FRAME_SECONDS = 1 / 30
 local MIN_SLICE_SECONDS = 0.008
 local MAX_SLICE_SECONDS = 0.1
 local REQUEST_SLICE_SECONDS = 0.25
-local MAX_REQUEST_SLICE_SECONDS = 1
+local MAX_REQUEST_SLICE_SECONDS = 0.5
 
 -- task.spawn runs on the same Luau scheduler: workers must still share frames
 -- with Studio's built-in plugins. Check at item boundaries, keeping small jobs

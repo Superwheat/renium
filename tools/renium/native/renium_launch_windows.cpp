@@ -13,7 +13,9 @@ static HWND foregroundHiddenWindow = nullptr;
 static bool foregroundReplaced = false;
 static ULONGLONG foregroundLostAt = 0;
 static ULONGLONG userActivationUntil = 0;
+static ULONGLONG shellSelectionArmedAt = 0;
 static ULONGLONG shellSelectionUntil = 0;
+static ULONGLONG lastBackgroundShowAt = 0;
 
 static thread_local bool localHookInstalled = false;
 static thread_local unsigned userSysCommandDepth = 0;
@@ -48,7 +50,7 @@ static bool userActivation(const CBTACTIVATESTRUCT* activation)
         && source.originId != IMO_UNAVAILABLE;
 }
 
-static bool isShellActivationWindow(HWND window)
+static bool isTaskbarOrTrayWindow(HWND window)
 {
     if (!window)
         return false;
@@ -57,18 +59,34 @@ static bool isShellActivationWindow(HWND window)
         return false;
     if (_wcsnicmp(className, L"XamlExplorerHostIslandWindow", 28) == 0)
         return true;
-    static constexpr const wchar_t* shellClasses[] = {
+    static constexpr const wchar_t* taskbarClasses[] = {
         L"Shell_TrayWnd",
         L"Shell_SecondaryTrayWnd",
         L"TaskListThumbnailWnd",
         L"NotifyIconOverflowWindow",
         L"TopLevelWindowForOverflowXamlIsland",
+    };
+    for (const wchar_t* candidate : taskbarClasses)
+    {
+        if (_wcsicmp(className, candidate) == 0)
+            return true;
+    }
+    return false;
+}
+
+static bool isTaskSwitcherWindow(HWND window)
+{
+    if (!window)
+        return false;
+    wchar_t className[128]{};
+    if (!GetClassNameW(window, className, ARRAYSIZE(className)))
+        return false;
+    static constexpr const wchar_t* switcherClasses[] = {
         L"TaskSwitcherWnd",
         L"MultitaskingViewFrame",
         L"ForegroundStaging",
-        L"Windows.UI.Core.CoreWindow",
     };
-    for (const wchar_t* candidate : shellClasses)
+    for (const wchar_t* candidate : switcherClasses)
     {
         if (_wcsicmp(className, candidate) == 0)
             return true;
@@ -81,9 +99,11 @@ static bool externalActivationRequest()
     return (InSendMessageEx(nullptr) & (ISMEX_SEND | ISMEX_NOTIFY)) != 0;
 }
 
-static void noteShellSelection()
+static void noteShellSelection(ULONGLONG durationMs)
 {
-    shellSelectionUntil = GetTickCount64() + 1000;
+    const ULONGLONG now = GetTickCount64();
+    shellSelectionArmedAt = now;
+    shellSelectionUntil = now + durationMs;
 }
 
 static bool hasRecentShellSelection()
@@ -92,23 +112,16 @@ static bool hasRecentShellSelection()
         return false;
     if (GetTickCount64() > shellSelectionUntil)
     {
+        shellSelectionArmedAt = 0;
         shellSelectionUntil = 0;
         return false;
     }
-    return true;
+    return shellSelectionArmedAt > lastBackgroundShowAt;
 }
 
-static bool hasRecentHardwareInput(DWORD maxAgeMs)
+static bool isClickingTaskbarOrTray()
 {
-    LASTINPUTINFO info{sizeof(info)};
-    if (!GetLastInputInfo(&info))
-        return false;
-    return (GetTickCount() - info.dwTime) <= maxAgeMs;
-}
-
-static bool isCursorOverShellWindow()
-{
-    if (!hasRecentHardwareInput(600))
+    if ((GetAsyncKeyState(VK_LBUTTON) & 0x8000) == 0)
         return false;
     POINT cursor{};
     if (!GetCursorPos(&cursor))
@@ -117,19 +130,38 @@ static bool isCursorOverShellWindow()
     if (!under)
         return false;
     HWND root = GetAncestor(under, GA_ROOT);
-    return isShellActivationWindow(root ? root : under);
+    return isTaskbarOrTrayWindow(root ? root : under);
 }
 
 static bool isShellShortcutHeld()
 {
-    return ((GetAsyncKeyState(VK_LWIN) | GetAsyncKeyState(VK_RWIN)) & 0x8000) != 0;
+    if (((GetAsyncKeyState(VK_LWIN) | GetAsyncKeyState(VK_RWIN)) & 0x8000) == 0)
+        return false;
+    for (int key = '0'; key <= '9'; ++key)
+    {
+        if ((GetAsyncKeyState(key) & 0x8000) != 0)
+            return true;
+    }
+    return false;
 }
 
 static bool isUserShellSelection()
 {
     return hasRecentShellSelection()
-        || isCursorOverShellWindow()
+        || isClickingTaskbarOrTray()
         || isShellShortcutHeld();
+}
+
+static void noteUserActivation()
+{
+    userActivationUntil = GetTickCount64() + 500;
+}
+
+static void clearUserActivation()
+{
+    userActivationUntil = 0;
+    shellSelectionArmedAt = 0;
+    shellSelectionUntil = 0;
 }
 
 static void CALLBACK launchWinEventProc(
@@ -143,24 +175,31 @@ static void CALLBACK launchWinEventProc(
 {
     if (!belongsToLaunch())
         return;
-    if (event == EVENT_SYSTEM_SWITCHSTART || event == EVENT_SYSTEM_SWITCHEND)
+    if (event == EVENT_SYSTEM_SWITCHEND)
     {
-        noteShellSelection();
+        noteShellSelection(250);
         return;
     }
-    if (event == EVENT_SYSTEM_FOREGROUND && isShellActivationWindow(hwnd))
-        noteShellSelection();
-}
-
-static void noteUserActivation()
-{
-    userActivationUntil = GetTickCount64() + 500;
-}
-
-static void clearUserActivation()
-{
-    userActivationUntil = 0;
-    shellSelectionUntil = 0;
+    if (event == EVENT_SYSTEM_CAPTUREEND)
+    {
+        if (isTaskbarOrTrayWindow(hwnd))
+            noteShellSelection(350);
+        return;
+    }
+    if (event == EVENT_SYSTEM_FOREGROUND)
+    {
+        if (isTaskbarOrTrayWindow(hwnd))
+        {
+            noteShellSelection(350);
+            return;
+        }
+        if (isTaskSwitcherWindow(hwnd))
+            return;
+        DWORD process = 0;
+        GetWindowThreadProcessId(hwnd, &process);
+        if (process != GetCurrentProcessId())
+            clearUserActivation();
+    }
 }
 
 static bool hasPendingUserActivation()
@@ -184,11 +223,8 @@ static bool holdsForeground()
 
 static bool shouldStayInBackground()
 {
-    HWND foreground = GetForegroundWindow();
-    if (isShellActivationWindow(foreground))
-        return false;
     DWORD process = 0;
-    GetWindowThreadProcessId(foreground, &process);
+    GetWindowThreadProcessId(GetForegroundWindow(), &process);
     return process != GetCurrentProcessId();
 }
 
@@ -220,16 +256,28 @@ static bool consumeForegroundRestore(HWND window)
     return true;
 }
 
+static bool canBeExternallySelected(HWND window)
+{
+    return window && IsWindowVisible(window);
+}
+
 static bool shouldBlockBackgroundAction(HWND window, const CBTACTIVATESTRUCT* activation)
 {
-    return belongsToLaunch()
-        && !userSysCommandDepth
-        && !hasPendingUserActivation()
-        && !isUserShellSelection()
-        && shouldStayInBackground()
-        && !userActivation(activation)
-        && !externalActivationRequest()
-        && !hasPendingForegroundRestore(window);
+    if (!belongsToLaunch()
+        || userSysCommandDepth
+        || hasPendingUserActivation()
+        || !shouldStayInBackground()
+        || userActivation(activation)
+        || hasPendingForegroundRestore(window))
+    {
+        return false;
+    }
+    if (canBeExternallySelected(window)
+        && (isUserShellSelection() || externalActivationRequest()))
+    {
+        return false;
+    }
+    return true;
 }
 
 static void constrainBackgroundOrder(HWND& after, UINT& flags)
@@ -336,7 +384,7 @@ static LRESULT CALLBACK launchWindowProc(
     }
     else if (message == WM_ACTIVATE && LOWORD(wparam) != WA_INACTIVE)
         InterlockedExchange(&userSelectedStudio, 1);
-    else if (message == WM_SYSCOMMAND)
+    else if (message == WM_SYSCOMMAND && IsWindowVisible(window))
     {
         const UINT command = static_cast<UINT>(wparam & 0xFFF0);
         if (command == SC_RESTORE || command == SC_MAXIMIZE
@@ -354,13 +402,22 @@ static LRESULT CALLBACK launchWindowProc(
     else if (message == WM_DESTROY)
         noteForegroundLoss(window, true);
     else if (message == WM_WINDOWPOSCHANGING
-        && !(GetWindowLongPtrW(window, GWL_STYLE) & WS_CHILD)
-        && shouldBlockBackgroundAction(window, nullptr))
+        && !(GetWindowLongPtrW(window, GWL_STYLE) & WS_CHILD))
     {
         auto* position = reinterpret_cast<WINDOWPOS*>(lparam);
-        constrainBackgroundOrder(position->hwndInsertAfter, position->flags);
-        if (!(position->flags & SWP_NOMOVE))
-            placeOnRequestedMonitor(position->x, position->y, position->cx, position->cy);
+        if (position
+            && (position->flags & SWP_SHOWWINDOW)
+            && !IsWindowVisible(window)
+            && shouldStayInBackground())
+        {
+            lastBackgroundShowAt = GetTickCount64();
+        }
+        if (shouldBlockBackgroundAction(window, nullptr))
+        {
+            constrainBackgroundOrder(position->hwndInsertAfter, position->flags);
+            if (!(position->flags & SWP_NOMOVE))
+                placeOnRequestedMonitor(position->x, position->y, position->cx, position->cy);
+        }
     }
     else if (message == WM_NCDESTROY)
         RemoveWindowSubclass(window, launchWindowProc, id);
@@ -417,6 +474,8 @@ static LRESULT handleCbtEvent(int code, WPARAM wparam, LPARAM lparam)
             {
                 SetWindowSubclass(window, launchWindowProc, 1, 0);
             }
+            if (shouldStayInBackground())
+                lastBackgroundShowAt = GetTickCount64();
             if (shouldBlockBackgroundAction(window, nullptr))
                 creation->hwndInsertAfter = HWND_BOTTOM;
             placeOnRequestedMonitor(
@@ -488,7 +547,15 @@ static void armCurrentThread()
             0,
             WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
         SetWinEventHook(
-            EVENT_SYSTEM_SWITCHSTART,
+            EVENT_SYSTEM_CAPTUREEND,
+            EVENT_SYSTEM_CAPTUREEND,
+            nullptr,
+            launchWinEventProc,
+            0,
+            0,
+            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+        SetWinEventHook(
+            EVENT_SYSTEM_SWITCHEND,
             EVENT_SYSTEM_SWITCHEND,
             nullptr,
             launchWinEventProc,

@@ -130,7 +130,10 @@ pub(super) const COMMAND_EXAMPLES: &[(&str, &str)] = &[
     ("bd", "Examples:\n  rbx bd"),
     ("ed", "Examples:\n  rbx ed"),
     ("co", "Examples:\n  rbx co --player 1 --limit 20"),
-    ("l", "Examples:\n  rbx l \"return game.PlaceId\""),
+    (
+        "l",
+        "Examples:\n  rbx l \"return game.PlaceId\"\n\nNote: Edit-mode chunks run in the plugin thread (auto-yielded by Renium's sandbox); yield with task.wait() in long loops.",
+    ),
     (
         "lc",
         "Examples:\n  rbx lc \"return game.PlaceId\" 1\n  rbx lc -f probe.luau 1\n  rbx lc -t 30 --detach probe \"state.n = 0 while true do state.n += 1 task.wait(1) end\" 1\n  rbx lc --collect probe 1 --stop",

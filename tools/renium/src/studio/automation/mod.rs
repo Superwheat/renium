@@ -480,7 +480,7 @@ fn instrument_luau(code: &str) -> Result<String> {
     let count = format!("{name}Count");
     let started = format!("{name}Started");
     let preamble = format!(
-        "local {count}=64;local {started}=os.clock();local function {name}(){count}-=1;if {count}>0 then return end;{count}=64;local now=os.clock();if now-{started}>=0.004166666666666667 then task.wait();{started}=os.clock() end end;"
+        "local {count}=64;local {started}=os.clock();local function {name}(){count}-=1;if {count}>0 then return end;{count}=64;local now=os.clock();if now-{started}>=0.004166666666666667 and coroutine.isyieldable() then task.wait();{started}=os.clock() end end;"
     );
     // Keep comments, directives and the user's formatting intact.
     // Collect byte offsets instead of repeatedly cloning each nested loop AST.

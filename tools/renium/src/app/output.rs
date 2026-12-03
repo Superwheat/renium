@@ -13,7 +13,9 @@ use crate::cli::Cli;
 use crate::system::LockRecover;
 
 static LOG_FILE: std::sync::Mutex<Option<std::fs::File>> = std::sync::Mutex::new(None);
+static WATCHDOG_LOG_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 const LOG_FILE_LIMIT: u64 = 8 * 1024 * 1024;
+const WATCHDOG_LOG_LIMIT: u64 = 2 * 1024 * 1024;
 const LOG_FILE_LEVEL: u8 = 3;
 
 pub(crate) fn daemon_log_path() -> Option<std::path::PathBuf> {
@@ -21,6 +23,73 @@ pub(crate) fn daemon_log_path() -> Option<std::path::PathBuf> {
         path.parent()
             .map(|parent| parent.join("logs").join("daemon.log"))
     })
+}
+
+pub(crate) fn plugin_watchdog_log_path() -> Option<std::path::PathBuf> {
+    crate::daemon::local_app_data_daemon_path().and_then(|path| {
+        path.parent()
+            .map(|parent| parent.join("logs").join("plugin-watchdog.jsonl"))
+    })
+}
+
+fn append_watchdog_jsonl(path: &std::path::Path, entry: &Value) {
+    let _guard = WATCHDOG_LOG_LOCK.lock_recover();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if std::fs::metadata(path).is_ok_and(|metadata| metadata.len() > WATCHDOG_LOG_LIMIT) {
+        let _ = std::fs::rename(path, path.with_extension("jsonl.1"));
+    }
+    if let Ok(line) = serde_json::to_string(entry)
+        && let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+    {
+        let _ = writeln!(file, "{line}");
+    }
+}
+
+pub(crate) fn record_plugin_watchdog_incident(entry: &Value) {
+    if let Some(path) = plugin_watchdog_log_path() {
+        append_watchdog_jsonl(&path, entry);
+    }
+    let kind = entry
+        .get("incident")
+        .and_then(|inc| inc.get("kind"))
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
+    let source = entry
+        .get("incident")
+        .and_then(|inc| inc.get("source"))
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
+    let phase = entry
+        .get("incident")
+        .and_then(|inc| inc.get("phase"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let elapsed_ms = entry
+        .get("incident")
+        .and_then(|inc| inc.get("elapsedMs"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let max_slice_ms = entry
+        .get("incident")
+        .and_then(|inc| inc.get("maxSliceMs"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let error = entry
+        .get("incident")
+        .and_then(|inc| inc.get("error"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    log_global(
+        1,
+        format_args!(
+            "[renium-watchdog] kind={kind} source={source} phase={phase} elapsedMs={elapsed_ms} maxSliceMs={max_slice_ms} error={error}"
+        ),
+    );
 }
 
 pub(crate) fn open_daemon_log() {
