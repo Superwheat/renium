@@ -280,9 +280,15 @@ static bool shouldBlockBackgroundAction(HWND window, const CBTACTIVATESTRUCT* ac
     return true;
 }
 
-static void constrainBackgroundOrder(HWND& after, UINT& flags)
+static void constrainBackgroundOrder(HWND& after, UINT& flags, bool forceBottom)
 {
     flags |= SWP_NOACTIVATE;
+    if (forceBottom)
+    {
+        flags &= ~SWP_NOZORDER;
+        after = HWND_BOTTOM;
+        return;
+    }
     if (flags & SWP_NOZORDER)
         return;
     if (userSelectedStudio)
@@ -405,16 +411,20 @@ static LRESULT CALLBACK launchWindowProc(
         && !(GetWindowLongPtrW(window, GWL_STYLE) & WS_CHILD))
     {
         auto* position = reinterpret_cast<WINDOWPOS*>(lparam);
-        if (position
+        const bool initialShow = position
             && (position->flags & SWP_SHOWWINDOW)
-            && !IsWindowVisible(window)
-            && shouldStayInBackground())
-        {
+            && !IsWindowVisible(window);
+        if (initialShow && shouldStayInBackground())
             lastBackgroundShowAt = GetTickCount64();
-        }
-        if (shouldBlockBackgroundAction(window, nullptr))
+        if (position && shouldBlockBackgroundAction(window, nullptr))
         {
-            constrainBackgroundOrder(position->hwndInsertAfter, position->flags);
+            const bool isTopmost =
+                (GetWindowLongPtrW(window, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0
+                || position->hwndInsertAfter == HWND_TOPMOST;
+            constrainBackgroundOrder(
+                position->hwndInsertAfter,
+                position->flags,
+                isTopmost || (initialShow && !userSelectedStudio));
             if (!(position->flags & SWP_NOMOVE))
                 placeOnRequestedMonitor(position->x, position->y, position->cx, position->cy);
         }
@@ -477,7 +487,10 @@ static LRESULT handleCbtEvent(int code, WPARAM wparam, LPARAM lparam)
             if (shouldStayInBackground())
                 lastBackgroundShowAt = GetTickCount64();
             if (shouldBlockBackgroundAction(window, nullptr))
+            {
+                creation->lpcs->dwExStyle &= ~WS_EX_TOPMOST;
                 creation->hwndInsertAfter = HWND_BOTTOM;
+            }
             placeOnRequestedMonitor(
                 creation->lpcs->x,
                 creation->lpcs->y,
@@ -520,7 +533,21 @@ static void signalLaunchArmed(DWORD pid)
 static BOOL CALLBACK subclassThreadWindow(HWND window, LPARAM)
 {
     if (!(GetWindowLongPtrW(window, GWL_STYLE) & WS_CHILD))
+    {
         SetWindowSubclass(window, launchWindowProc, 1, 0);
+        if (shouldBlockBackgroundAction(window, nullptr)
+            && (GetWindowLongPtrW(window, GWL_EXSTYLE) & WS_EX_TOPMOST))
+        {
+            SetWindowPos(
+                window,
+                HWND_BOTTOM,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        }
+    }
     return TRUE;
 }
 

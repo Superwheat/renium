@@ -18,6 +18,7 @@ static int observedDigitKeyHeld = 0;
 static bool observedLeftButtonHeld = false;
 static bool observedWindowVisible = true;
 static LONG_PTR observedWindowStyle = 0;
+static LONG_PTR observedWindowExStyle = 0;
 static int subclassCalls = 0;
 static int removeSubclassCalls = 0;
 static bool invokeShowDuringSysCommand = false;
@@ -86,7 +87,10 @@ static SHORT WINAPI fakeGetAsyncKeyState(int vKey)
     return 0;
 }
 static BOOL WINAPI fakeIsWindowVisible(HWND) { return observedWindowVisible ? TRUE : FALSE; }
-static LONG_PTR WINAPI fakeGetWindowLongPtr(HWND, int) { return observedWindowStyle; }
+static LONG_PTR WINAPI fakeGetWindowLongPtr(HWND, int index)
+{
+    return index == GWL_EXSTYLE ? observedWindowExStyle : observedWindowStyle;
+}
 static LRESULT CALLBACK fakeDefault(HWND window, UINT message, WPARAM wparam, LPARAM lparam);
 static BOOL WINAPI fakeSetWindowSubclass(HWND, SUBCLASSPROC, UINT_PTR, DWORD_PTR)
 {
@@ -174,12 +178,37 @@ int main()
 
     CREATESTRUCTW cs{};
     cs.style = WS_OVERLAPPEDWINDOW;
+    cs.dwExStyle = WS_EX_TOPMOST;
     CBT_CREATEWND create{};
     create.lpcs = &cs;
     create.hwndInsertAfter = HWND_TOP;
     ReniumLaunchHook(HCBT_CREATEWND, reinterpret_cast<WPARAM>(mainWindow), reinterpret_cast<LPARAM>(&create));
     REQUIRE(create.hwndInsertAfter == HWND_BOTTOM);
+    REQUIRE((cs.dwExStyle & WS_EX_TOPMOST) == 0);
     REQUIRE(subclassCalls == 1);
+
+    // Topmost splash window shown via ShowWindow (which passes SWP_NOZORDER) must
+    // drop SWP_NOZORDER and sink to HWND_BOTTOM so it never floats over fullscreen video.
+    observedWindowExStyle = WS_EX_TOPMOST;
+    WINDOWPOS splashPos{};
+    splashPos.hwndInsertAfter = nullptr;
+    splashPos.flags = SWP_SHOWWINDOW | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER;
+    launchWindowProc(mainWindow, WM_WINDOWPOSCHANGING, 0, reinterpret_cast<LPARAM>(&splashPos), 1, 0);
+    REQUIRE((splashPos.flags & SWP_NOACTIVATE) != 0);
+    REQUIRE((splashPos.flags & SWP_NOZORDER) == 0);
+    REQUIRE(splashPos.hwndInsertAfter == HWND_BOTTOM);
+    observedWindowExStyle = 0;
+
+    // Initial show of an invisible non-topmost window with SWP_NOZORDER also sinks to HWND_BOTTOM.
+    observedWindowVisible = false;
+    WINDOWPOS initialShowNoZ{};
+    initialShowNoZ.hwndInsertAfter = nullptr;
+    initialShowNoZ.flags = SWP_SHOWWINDOW | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER;
+    launchWindowProc(mainWindow, WM_WINDOWPOSCHANGING, 0, reinterpret_cast<LPARAM>(&initialShowNoZ), 1, 0);
+    REQUIRE((initialShowNoZ.flags & SWP_NOACTIVATE) != 0);
+    REQUIRE((initialShowNoZ.flags & SWP_NOZORDER) == 0);
+    REQUIRE(initialShowNoZ.hwndInsertAfter == HWND_BOTTOM);
+    observedWindowVisible = true;
 
     WINDOWPOS pos{};
     pos.hwndInsertAfter = HWND_TOP;
