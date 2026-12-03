@@ -26,6 +26,7 @@ jobs:
         if: always()
         with:
           name: native-canary-evidence
+          include-hidden-files: true
           path: |
             .native-canary/**/probes.json
             .native-canary/**/summary.md
