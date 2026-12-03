@@ -8,15 +8,15 @@
 
 <div align="center">
 
-# Sync everything. Automate Studio. Go fast.
+# Full two-way sync and Studio automation.
 
-_Renium is a native two-way sync and full automation toolkit for Roblox Studio, built for large places and AI agents._
+_Native Roblox Studio sync, background playtesting, and MCP automation for large places and AI agents._
 
 [![GitHub Release](https://img.shields.io/github/v/release/Superwheat/renium?style=for-the-badge)](https://github.com/Superwheat/renium/releases/latest) [![Verify](https://img.shields.io/github/actions/workflow/status/Superwheat/renium/verify.yml?style=for-the-badge&label=Verify)](https://github.com/Superwheat/renium/actions/workflows/verify.yml) [![Studio Canary](https://img.shields.io/github/actions/workflow/status/Superwheat/renium/native-canary.yml?style=for-the-badge&label=Studio%20Canary)](https://github.com/Superwheat/renium/actions/workflows/native-canary.yml) [![Discord](https://img.shields.io/badge/Discord-Join-5865F2?style=for-the-badge&logo=discord&logoColor=white)](https://discord.gg/wwTFHSSNn3)
 
 ---
 
-<picture><source media="(prefers-color-scheme: dark)" srcset="assets/readme/h3-fast-dark.svg"><img alt="Go fast at any scale" src="assets/readme/h3-fast-light.svg"></picture>
+<picture><source media="(prefers-color-scheme: dark)" srcset="assets/readme/h3-fast-dark.svg"><img alt="Native speed at any scale" src="assets/readme/h3-fast-light.svg"></picture>
 
 <img src="assets/benchmarks/tool-comparison-speed-memory.png" width="100%" alt="Whole-place sync: Renium vs Argon, Rojo, and Azul on a 202,553-instance place">
 
@@ -56,7 +56,7 @@ Renium hands Studio its own binary format instead of scripting `Instance.new` on
 
 <div align="center">
 
-<picture><source media="(prefers-color-scheme: dark)" srcset="assets/readme/h3-agents-dark.svg"><img alt="Automate Studio for humans and AI" src="assets/readme/h3-agents-light.svg"></picture>
+<picture><source media="(prefers-color-scheme: dark)" srcset="assets/readme/h3-agents-dark.svg"><img alt="Built for AI agents and real playtests" src="assets/readme/h3-agents-light.svg"></picture>
 
 <img src="assets/benchmarks/ai-real-tasks-speed.png" width="100%" alt="Real game tasks: Renium vs Roblox Studio MCP (40% less time, 2.2x fewer tokens, 12/12 tasks)">
 
@@ -96,7 +96,7 @@ Renium exposes **one compact MCP tool** (4.19× less upfront context than Roblox
 
 <div align="center">
 
-<picture><source media="(prefers-color-scheme: dark)" srcset="assets/readme/h3-sync-dark.svg"><img alt="Sync everything plugins can't touch" src="assets/readme/h3-sync-light.svg"></picture>
+<picture><source media="(prefers-color-scheme: dark)" srcset="assets/readme/h3-sync-dark.svg"><img alt="Sync everything Studio actually saves" src="assets/readme/h3-sync-light.svg"></picture>
 
 <img src="assets/benchmarks/tool-comparison-disk-size.png" width="100%" alt="Full-place project size on disk: Renium 41 MB vs Rojo 153 MB vs Azul 367 MB">
 
@@ -119,7 +119,7 @@ Scripts stay plain `.luau` files. Non-script instances pack into **18 compressed
 
 ---
 
-## Batteries Included
+## What Renium handles
 
 - **Locked properties & raw geometry:** Read and write `MeshPart.MeshId`, `CollisionFidelity`, Terrain voxels, union geometry, and collision hulls.
 - **Safe two-way merging:** Non-overlapping Studio and file edits merge automatically; same-value conflicts return structured diffs so nothing is silently overwritten.
