@@ -1510,7 +1510,7 @@ fn batch_ops_share_the_value_handling_and_refusals_of_single_edits() {
         ),
         (
             r#"[{"op":"delete","path":"Workspace.Lobby"}]"#,
-            "Batch op 0: unknown op \"delete\"; use add, set, clone, rename, move or remove",
+            "Batch op 0: unknown op \"delete\"; use add, upsert, set, clone, rename, move or remove",
         ),
         (r#"[{"op":3}]"#, "Batch op 0: op must be a string, got 3"),
         ("[1]", "Batch op 0: an op must be a JSON object"),

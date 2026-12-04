@@ -164,6 +164,10 @@ pub(super) const COMMAND_EXAMPLES: &[(&str, &str)] = &[
         "play",
         "Examples:\n  rbx play\n  rbx play -x\n  rbx play -s --until \"shared.RoundHandler.GameState == 'InRound'\" --result \"shared.RoundHandler:Snapshot()\"",
     ),
+    (
+        "test",
+        "Examples:\n  rbx test --push --until \"shared.Ready\" --server \"return shared.State\" --shot check.png",
+    ),
     ("cs", "Examples:\n  rbx cs"),
     ("rv", "Examples:\n  rbx rv apply"),
     ("pr", "Examples:\n  rbx pr \"Shop.BuyButton\" -p 1"),
