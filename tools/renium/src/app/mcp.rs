@@ -64,7 +64,7 @@ fn tool() -> Value {
     let arguments = json!({"type": "array", "items": {"type": "string"}});
     json!({
         "name": "rbx",
-        "description": "Renium's `rbx` command for Roblox Studio. Prefer `steps` + `place` to batch multi-step work in one call; skip `status`/`cs`/`lst`. See RENIUM.md.",
+        "description": "Renium's `rbx` command for Roblox Studio. Prefer `steps` + `place` to batch multi-step work in one call (steps accept string lists or `{args, stdin}` objects); screenshots are returned inline as images. Skip `status`/`cs`/`lst`. See RENIUM.md.",
         // One small tool: clients that defer MCP tools behind a search load
         // it with the session, so the first command needs no lookup turn.
         "_meta": {"anthropic/alwaysLoad": true},
@@ -214,13 +214,18 @@ impl Drop for CommandJob {
 #[serde(untagged)]
 enum StepInput {
     List(Vec<String>),
-    Object { args: Vec<String> },
+    Object {
+        args: Vec<String>,
+        #[serde(default)]
+        stdin: Option<String>,
+    },
 }
 
 impl StepInput {
-    fn into_args(self) -> Vec<String> {
+    fn into_parts(self) -> (Vec<String>, Option<String>) {
         match self {
-            Self::List(args) | Self::Object { args } => args,
+            Self::List(args) => (args, None),
+            Self::Object { args, stdin } => (args, stdin),
         }
     }
 }
@@ -372,10 +377,10 @@ impl Server {
             .unwrap_or_else(|| json!({}));
         let arguments: CallArguments = serde_json::from_value(arguments)
             .map_err(|error| (INVALID_PARAMS, format!("Invalid arguments: {error}")))?;
-        let steps = match (arguments.args, arguments.steps) {
-            (Some(args), None) => vec![args],
+        let steps: Vec<(Vec<String>, Option<String>)> = match (arguments.args, arguments.steps) {
+            (Some(args), None) => vec![(args, None)],
             (None, Some(steps)) if !steps.is_empty() => {
-                steps.into_iter().map(StepInput::into_args).collect()
+                steps.into_iter().map(StepInput::into_parts).collect()
             }
             _ => {
                 return Err((
@@ -391,20 +396,24 @@ impl Server {
         };
         if !cwd.is_dir() {
             return Ok(tool_result(
-                vec![format!("cwd {} is not a folder", cwd.display())],
+                vec![text_content(format!(
+                    "cwd {} is not a folder",
+                    cwd.display()
+                ))],
                 true,
             ));
         }
         // A step the rest may build on stops the queue when it fails. A
         // search or a read leaves nothing behind, so the steps after a failed
         // one still run instead of being sent again.
-        let mut texts = Vec::new();
+        let mut content = Vec::new();
         let mut failed = false;
         let mut started_play = false;
         let mut started_recording = false;
-        for (index, raw_args) in steps.iter().enumerate() {
+        for (index, (raw_args, step_stdin)) in steps.iter().enumerate() {
             let args = with_step_place(raw_args, arguments.place.as_deref());
-            let step = self.run_step(&args, arguments.stdin.as_deref(), &cwd, cancelled);
+            let input = step_stdin.as_deref().or(arguments.stdin.as_deref());
+            let step = self.run_step(&args, input, &cwd, cancelled);
             if !step.failed {
                 if step_started_new_play(&args, &step.text) {
                     started_play = true;
@@ -416,58 +425,61 @@ impl Server {
                 } else if is_record_end_step(&args) {
                     started_recording = false;
                 }
-                texts.push(step.text);
+                let images = extract_step_image_blocks(&args, &step.text, &cwd);
+                content.push(text_content(step.text));
+                content.extend(images);
                 continue;
             }
-            texts.push(step.text);
+            content.push(text_content(step.text));
             failed = true;
             if step.cancelled || !is_lookup(&args) {
                 let remaining = &steps[index + 1..];
                 let unrun = remaining.len();
                 if unrun > 0 && !step.cancelled {
-                    texts.push(format!(
+                    content.push(text_content(format!(
                         "step {} failed; the {unrun} after it did not run",
                         index + 1
-                    ));
+                    )));
                     if started_recording
-                        && let Some(end_raw) = remaining.iter().rev().find(|step| {
+                        && let Some((end_raw, _)) = remaining.iter().rev().find(|(step, _)| {
                             is_record_end_step(&with_step_place(step, arguments.place.as_deref()))
                         })
                     {
                         let end_args = with_step_place(end_raw, arguments.place.as_deref());
                         let cleanup = self.run_step(&end_args, None, &cwd, cancelled);
                         if !cleanup.text.is_empty() {
-                            texts.push(format!(
+                            content.push(text_content(format!(
                                 "cleanup (`re`) ran because this batch started recording:\n{}",
                                 cleanup.text
-                            ));
+                            )));
                         }
                     }
                     if started_play
-                        && let Some(stop_raw) = remaining.iter().rev().find(|step| {
+                        && let Some((stop_raw, _)) = remaining.iter().rev().find(|(step, _)| {
                             is_play_stop_step(&with_step_place(step, arguments.place.as_deref()))
                         })
                     {
                         let stop_args = with_step_place(stop_raw, arguments.place.as_deref());
                         let cleanup = self.run_step(&stop_args, None, &cwd, cancelled);
                         if !cleanup.text.is_empty() {
-                            texts.push(format!(
+                            content.push(text_content(format!(
                                 "cleanup (`play -x`) ran because this batch started Play:\n{}",
                                 cleanup.text
-                            ));
+                            )));
                         }
                     }
                 }
                 break;
             }
         }
+        let arg_lists: Vec<Vec<String>> = steps.into_iter().map(|(args, _)| args).collect();
         if !failed
             && let Some(hint) =
-                record_single_step_streak(&mut self.single_step_streak.lock_recover(), &steps)
+                record_single_step_streak(&mut self.single_step_streak.lock_recover(), &arg_lists)
         {
-            texts.push(hint.to_string());
+            content.push(text_content(hint.to_string()));
         }
-        Ok(tool_result(texts, failed))
+        Ok(tool_result(content, failed))
     }
 
     fn run_step(
@@ -628,12 +640,135 @@ fn initialize_result(params: &Value) -> Value {
     })
 }
 
-fn tool_result(texts: Vec<String>, failed: bool) -> Value {
-    let content = texts
-        .into_iter()
-        .map(|text| json!({"type": "text", "text": text}))
-        .collect::<Vec<_>>();
+const MAX_INLINE_IMAGE_BYTES: usize = 4 * 1024 * 1024;
+
+fn text_content(text: String) -> Value {
+    json!({"type": "text", "text": text})
+}
+
+fn tool_result(content: Vec<Value>, failed: bool) -> Value {
     json!({"content": content, "isError": failed})
+}
+
+fn step_captures_screenshot(args: &[String]) -> bool {
+    if matches!(
+        step_subcommand(args).map(|(_, cmd)| cmd),
+        Some("sc" | "shot" | "screenshot" | "capture")
+    ) {
+        return true;
+    }
+    args.iter()
+        .any(|arg| arg == "--shot" || arg.starts_with("--shot="))
+}
+
+fn collect_image_paths_from_json(value: &Value, out: &mut Vec<String>) {
+    match value {
+        Value::Object(map) => {
+            for key in ["outputPath", "path", "screenshot", "shot", "file"] {
+                if let Some(entry) = map.get(key) {
+                    match entry {
+                        Value::String(s) if is_image_file_name(s) => out.push(s.clone()),
+                        Value::Object(_) | Value::Array(_) => {
+                            collect_image_paths_from_json(entry, out);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if let Some(shots) = map.get("screenshots") {
+                collect_image_paths_from_json(shots, out);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                match item {
+                    Value::String(s) if is_image_file_name(s) => out.push(s.clone()),
+                    _ => collect_image_paths_from_json(item, out),
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn is_image_file_name(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    lower.ends_with(".png") || lower.ends_with(".jpg") || lower.ends_with(".jpeg")
+}
+
+fn mime_type_for_image(path: &Path) -> Option<&'static str> {
+    match path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("png") => Some("image/png"),
+        Some("jpg" | "jpeg") => Some("image/jpeg"),
+        _ => None,
+    }
+}
+
+fn extract_step_image_blocks(args: &[String], output: &str, cwd: &Path) -> Vec<Value> {
+    if !step_captures_screenshot(args) {
+        return Vec::new();
+    }
+    let mut raw_paths = Vec::new();
+    for line in output.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('{')
+            && let Ok(value) = serde_json::from_str::<Value>(trimmed)
+        {
+            collect_image_paths_from_json(&value, &mut raw_paths);
+        }
+    }
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        if let Some(val) = arg.strip_prefix("--shot=") {
+            if is_image_file_name(val) {
+                raw_paths.push(val.to_string());
+            }
+        } else if arg == "--shot"
+            && let Some(val) = args.get(i + 1)
+        {
+            if is_image_file_name(val) {
+                raw_paths.push(val.clone());
+            }
+            i += 1;
+        }
+        i += 1;
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut blocks = Vec::new();
+    for raw in raw_paths {
+        let candidate = PathBuf::from(&raw);
+        let full = if candidate.is_absolute() {
+            candidate
+        } else {
+            cwd.join(candidate)
+        };
+        let key = full.to_string_lossy().to_ascii_lowercase();
+        if !seen.insert(key) || !full.is_file() {
+            continue;
+        }
+        let Some(mime) = mime_type_for_image(&full) else {
+            continue;
+        };
+        let Ok(bytes) = std::fs::read(&full) else {
+            continue;
+        };
+        if bytes.is_empty() || bytes.len() > MAX_INLINE_IMAGE_BYTES {
+            continue;
+        }
+        let encoded = base64::encode_config(&bytes, base64::STANDARD);
+        blocks.push(json!({
+            "type": "image",
+            "data": encoded,
+            "mimeType": mime,
+        }));
+    }
+    blocks
 }
 
 fn reply(id: &Value, result: Result<Value, (i64, String)>) -> Value {
@@ -863,23 +998,50 @@ mod tests {
         let wrapped: CallArguments = serde_json::from_value(json!({
             "place": "123",
             "steps": [
-                {"args": ["ck", "src/A.luau"]},
+                {"args": ["ba", "--batch", "-"], "stdin": "{\"ops\":[]}"},
                 ["ps", "src/A.luau"]
             ]
         }))
         .unwrap();
-        let normalized: Vec<Vec<String>> = wrapped
+        let normalized: Vec<(Vec<String>, Option<String>)> = wrapped
             .steps
             .unwrap()
             .into_iter()
-            .map(StepInput::into_args)
+            .map(StepInput::into_parts)
             .collect();
         assert_eq!(
             normalized,
             vec![
-                vec!["ck".to_string(), "src/A.luau".to_string()],
-                vec!["ps".to_string(), "src/A.luau".to_string()],
+                (
+                    vec!["ba".to_string(), "--batch".to_string(), "-".to_string()],
+                    Some("{\"ops\":[]}".to_string()),
+                ),
+                (vec!["ps".to_string(), "src/A.luau".to_string()], None),
             ]
         );
+    }
+
+    #[test]
+    fn screenshot_steps_attach_inline_mcp_image_blocks() {
+        let dir = crate::tests::support::temp_dir("mcp-inline-shot");
+        let shot_path = dir.join("shop.png");
+        let bytes = b"\x89PNG\r\n\x1a\nfake-png";
+        std::fs::write(&shot_path, bytes).unwrap();
+        let args: Vec<String> = ["inp", "-p", "1", "click", "Main.Shop", "--shot", "shop.png"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let out = json!({"ok": true, "shot": {"outputPath": shot_path}}).to_string();
+        let blocks = extract_step_image_blocks(&args, &out, &dir);
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0]["type"], "image");
+        assert_eq!(blocks[0]["mimeType"], "image/png");
+        assert_eq!(
+            blocks[0]["data"],
+            base64::encode_config(bytes, base64::STANDARD)
+        );
+        let non_shot: Vec<String> = ["ps", "src/A.luau"].into_iter().map(String::from).collect();
+        assert!(extract_step_image_blocks(&non_shot, &out, &dir).is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

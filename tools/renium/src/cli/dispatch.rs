@@ -132,6 +132,7 @@ pub(crate) fn dispatch(command: Commands, project: Option<&Path>) -> Result<()> 
             crate::automation::script_edit::script_edit_command(args, project)
         }
         Commands::StartStopPlay(args) => start_stop_play_command(args),
+        Commands::Test(args) => start_stop_play_command(args.into_play_args()),
         Commands::ListClients(args) => list_clients_command(args),
         Commands::EditorReviewDecision(args) => editor_review_decision_command(args),
         Commands::Press(args) => press_command(args),

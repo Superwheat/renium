@@ -569,6 +569,11 @@ pub(super) enum Commands {
     )]
     StartStopPlay(StartStopPlayArgs),
     #[command(
+        name = "test",
+        about = "Push (optional), run Play, check conditions/results/screenshot, surface errors, and always stop cleanly"
+    )]
+    Test(TestPlayArgs),
+    #[command(
         name = "cs",
         alias = "clients",
         alias = "studios",
@@ -2139,7 +2144,7 @@ pub(super) struct StartStopPlayArgs {
     )]
     pub(super) stop_after: bool,
     #[arg(
-        help = "Read server and client console errors before stopping Play (with -x or --stop-after)",
+        help = "Always include console error sections before stopping Play (errors are already attached automatically when present)",
         long,
         conflicts_with_all = ["add_players", "leave", "kill_orphans"]
     )]
@@ -2171,6 +2176,157 @@ pub(super) struct StartStopPlayArgs {
         conflicts_with_all = ["start", "stop", "restart", "players", "add_players", "leave", "mode", "until"]
     )]
     pub(super) kill_orphans: bool,
+    #[arg(
+        help = "Push project changes to Studio before starting Play",
+        long,
+        conflicts_with_all = ["stop", "add_players", "leave", "kill_orphans"]
+    )]
+    pub(super) push: bool,
+    #[arg(
+        help = "Capture a screenshot to FILE once waits and result checks finish (before --stop-after)",
+        long,
+        value_name = "FILE",
+        conflicts_with_all = ["stop", "add_players", "leave", "kill_orphans"]
+    )]
+    pub(super) shot: Option<PathBuf>,
+    #[arg(skip)]
+    pub(super) stop_on_failure: bool,
+}
+
+#[derive(Parser)]
+pub(super) struct TestPlayArgs {
+    #[command(flatten)]
+    pub(super) bridge: BridgeConnectionArgs,
+    #[arg(help = "Push project changes to Studio before starting Play", long)]
+    pub(super) push: bool,
+    #[arg(
+        help = "Restart if a session is already running (automatic with --push)",
+        short,
+        long
+    )]
+    pub(super) restart: bool,
+    #[arg(help = "Leave the Play session running after checks finish", long)]
+    pub(super) keep_open: bool,
+    #[arg(
+        help = "Launch a server and N clients (N=1 requires --mode play)",
+        short,
+        long,
+        alias = "clients",
+        short_alias = 'n',
+        value_name = "N"
+    )]
+    pub(super) players: Option<u32>,
+    #[arg(help = "Session kind", long, value_name = "play|run|server")]
+    pub(super) mode: Option<String>,
+    #[arg(
+        help = "Stand the first player at this instance path or x,y,z before --until",
+        long,
+        value_name = "PATH|X,Y,Z"
+    )]
+    pub(super) at: Option<String>,
+    #[arg(
+        help = "Wait until this Luau expression is true on the server",
+        long,
+        value_name = "LUAU",
+        allow_hyphen_values = true
+    )]
+    pub(super) until: Option<String>,
+    #[arg(
+        help = "Wait until this Luau expression is true on the first client",
+        long,
+        value_name = "LUAU",
+        allow_hyphen_values = true
+    )]
+    pub(super) client_until: Option<String>,
+    #[arg(
+        help = "Wait until a server or client console line contains this text",
+        long,
+        value_name = "TEXT",
+        allow_hyphen_values = true
+    )]
+    pub(super) until_console: Option<String>,
+    #[arg(
+        help = "Seconds to wait for conditions and results",
+        short = 't',
+        long = "timeout",
+        alias = "until-timeout",
+        default_value_t = 120.0
+    )]
+    pub(super) until_timeout: f64,
+    #[arg(
+        help = "Evaluate this Luau expression/chunk on the server once waits hold",
+        long,
+        alias = "server",
+        value_name = "LUAU",
+        allow_hyphen_values = true
+    )]
+    pub(super) result: Option<String>,
+    #[arg(
+        help = "Evaluate this Luau expression/chunk on the first client once waits hold",
+        long,
+        alias = "client",
+        value_name = "LUAU",
+        allow_hyphen_values = true
+    )]
+    pub(super) client_result: Option<String>,
+    #[arg(
+        help = "Capture a screenshot to FILE before stopping Play",
+        long,
+        value_name = "FILE"
+    )]
+    pub(super) shot: Option<PathBuf>,
+    #[arg(help = "Return the last N console entries", long, value_name = "N")]
+    pub(super) console: Option<u64>,
+    #[arg(
+        help = "Set Studio device simulation before starting Play",
+        long,
+        value_name = "DEVICE"
+    )]
+    pub(super) device: Option<String>,
+    #[arg(help = "Orientation for --device", long, requires = "device")]
+    pub(super) orientation: Option<String>,
+    #[arg(
+        help = "Scaling mode for --device",
+        long = "scaling",
+        alias = "scaling-mode",
+        value_name = "MODE",
+        requires = "device"
+    )]
+    pub(super) scaling_mode: Option<String>,
+}
+
+impl TestPlayArgs {
+    pub(super) fn into_play_args(self) -> StartStopPlayArgs {
+        let restart = self.restart || self.push;
+        StartStopPlayArgs {
+            bridge: self.bridge,
+            start: !restart,
+            stop: false,
+            restart,
+            players: self.players,
+            add_players: None,
+            leave: false,
+            mode: self.mode,
+            until: self.until,
+            client_until: self.client_until,
+            until_console: self.until_console,
+            until_timeout: self.until_timeout,
+            result: self.result,
+            client_result: self.client_result,
+            no_ready: false,
+            at: self.at,
+            console: self.console,
+            stop_after: !self.keep_open,
+            errors: false,
+            device: self.device,
+            orientation: self.orientation,
+            scaling_mode: self.scaling_mode,
+            kill_orphans: false,
+            push: self.push,
+            shot: self.shot,
+            stop_on_failure: !self.keep_open,
+        }
+    }
 }
 
 #[derive(Parser)]
@@ -3209,7 +3365,10 @@ pub(super) struct PushEditorChangesArgs {
         alias = "upsert"
     )]
     pub(super) upsert_instances_only: bool,
-    #[arg(help = "Push, then verify the pushed script sources", long)]
+    #[arg(
+        help = "Verify pushed script sources (automatic on every script push)",
+        long
+    )]
     pub(super) verify_sources: bool,
     #[arg(
         help = "Compare the selected script sources with Studio and push nothing",
@@ -3819,14 +3978,13 @@ pub(super) struct BytecodeAddInstanceArgs {
     #[arg(help = "Settings ID to assign", short = 'i', long, alias = "id")]
     pub(super) settings_id: Option<String>,
     #[arg(
-        help = "Apply JSON ops (add, set, clone, rename, move, remove) in one write: a file, - for stdin, or inline JSON",
+        help = "Apply JSON ops (add, upsert, set, clone, rename, move, remove) in one write: a file, - for stdin, or inline JSON",
         short = 'J',
         long,
         value_name = "PATH",
         num_args = 0..=1,
         default_missing_value = "-",
         conflicts_with_all = [
-            "service_or_file",
             "settings_file",
             "name",
             "class_name",

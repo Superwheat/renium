@@ -73,6 +73,8 @@ pub(crate) struct BatchAddItem {
     props: Map<String, Value>,
     #[serde(default, alias = "attributes")]
     attrs: Map<String, Value>,
+    #[serde(default)]
+    upsert: bool,
 }
 
 #[derive(Deserialize)]
@@ -159,13 +161,66 @@ impl BatchOp {
         let fields = Value::Object(fields);
         Ok(match kind.as_str() {
             "add" => Self::Add(serde_json::from_value(fields)?),
+            "upsert" => {
+                let mut item: BatchAddItem = serde_json::from_value(fields)?;
+                item.upsert = true;
+                Self::Add(item)
+            }
             "set" => Self::Set(serde_json::from_value(fields)?),
             "clone" => Self::Clone(serde_json::from_value(fields)?),
             "rename" => Self::Rename(serde_json::from_value(fields)?),
             "move" => Self::Move(serde_json::from_value(fields)?),
             "remove" => Self::Remove(serde_json::from_value(fields)?),
-            other => bail!("unknown op {other:?}; use add, set, clone, rename, move or remove"),
+            other => {
+                bail!("unknown op {other:?}; use add, upsert, set, clone, rename, move or remove")
+            }
         })
+    }
+
+    fn apply_default_service(&mut self, default_service: &str) {
+        let should_fill = |raw: &str, service: &Option<String>| {
+            if service.is_some() {
+                return false;
+            }
+            let raw = raw.trim();
+            if raw.starts_with('#') {
+                return false;
+            }
+            let first = high_level_split_path(raw).into_iter().next();
+            first.is_none_or(|seg| crate::roblox::services::explorer_service_order(&seg).is_none())
+        };
+        match self {
+            Self::Add(item) => {
+                if should_fill(&item.parent, &item.service) {
+                    item.service = Some(default_service.to_string());
+                }
+            }
+            Self::Set(op) => {
+                if should_fill(&op.path, &op.service) {
+                    op.service = Some(default_service.to_string());
+                }
+            }
+            Self::Clone(op) => {
+                if should_fill(&op.path, &op.service) {
+                    op.service = Some(default_service.to_string());
+                }
+            }
+            Self::Rename(op) => {
+                if should_fill(&op.path, &op.service) {
+                    op.service = Some(default_service.to_string());
+                }
+            }
+            Self::Move(op) => {
+                if should_fill(&op.path, &op.service) {
+                    op.service = Some(default_service.to_string());
+                }
+            }
+            Self::Remove(op) => {
+                if should_fill(&op.path, &op.service) {
+                    op.service = Some(default_service.to_string());
+                }
+            }
+        }
     }
 
     /// The paths and parents the op names, each with the op's `service`.
@@ -255,11 +310,17 @@ pub(crate) struct StudioPrep {
 
 pub(crate) fn bytecode_add_batch(
     input: &Path,
+    default_service: Option<&str>,
     pretty: bool,
     push: bool,
     override_packages: bool,
 ) -> Result<()> {
-    let ops = parse_batch_ops(&read_batch_input(input)?)?;
+    let mut ops = parse_batch_ops(&read_batch_input(input)?)?;
+    if let Some(service) = default_service.map(str::trim).filter(|s| !s.is_empty()) {
+        for op in &mut ops {
+            op.apply_default_service(service);
+        }
+    }
     let BatchOutcome {
         mut result,
         pushes,
@@ -575,8 +636,25 @@ impl BatchState<'_> {
 
     fn add(&mut self, position: usize, item: BatchAddItem) -> Result<()> {
         self.check_new_ref(item.reference.as_deref())?;
-        let (store, parent_index) =
-            self.resolve(&item.parent, item.service.as_deref(), "parent", true)?;
+        let (store, parent_index) = if item.upsert {
+            self.resolve_or_create_parent_folders(&item.parent, item.service.as_deref())?
+        } else {
+            self.resolve(&item.parent, item.service.as_deref(), "parent", true)?
+        };
+        if item.upsert
+            && let Some(existing_index) =
+                self.stores[store]
+                    .document
+                    .instances
+                    .iter()
+                    .position(|instance| {
+                        instance.parent_index == Some(parent_index)
+                            && instance.name == item.name
+                            && instance.class_name == item.class
+                    })
+        {
+            return self.upsert_existing(store, existing_index, item);
+        }
         let mut properties = item.props;
         if let Some(source) =
             given_source(item.source, item.source_file.as_deref(), &mut properties)?
@@ -637,9 +715,100 @@ impl BatchState<'_> {
         for property in deferred {
             self.defer_reference(store, added.index, property);
         }
-        let fields = Map::from_iter([("id".to_string(), json!(added.settings_id))]);
-        self.record("add", store, added.index, item.reference, fields, script);
+        let mut fields = Map::from_iter([("id".to_string(), json!(added.settings_id))]);
+        let op_name = if item.upsert {
+            fields.insert("action".to_string(), json!("created"));
+            "upsert"
+        } else {
+            "add"
+        };
+        self.record(op_name, store, added.index, item.reference, fields, script);
         Ok(())
+    }
+
+    fn upsert_existing(&mut self, store: usize, index: usize, item: BatchAddItem) -> Result<()> {
+        let mut props = item.props;
+        let source = given_source(item.source, item.source_file.as_deref(), &mut props)?;
+        if source.is_some() && !is_lua_source_class(&item.class) {
+            bail!("source is only accepted for Script, LocalScript and ModuleScript");
+        }
+        let mut fields = if !props.is_empty() || !item.attrs.is_empty() {
+            self.stores[store].read_values(&[index])?;
+            self.set_values(store, index, props, item.attrs)?
+        } else {
+            Map::new()
+        };
+        let state = &mut self.stores[store];
+        let script = source.is_some();
+        if let Some(source) = source {
+            state.set_source(index, source)?;
+        }
+        if !fields.is_empty() || script {
+            state.touch(index);
+        }
+        fields.insert("id".to_string(), json!(state.id(index)));
+        fields.insert("action".to_string(), json!("updated"));
+        self.record("upsert", store, index, item.reference, fields, script);
+        Ok(())
+    }
+
+    fn resolve_or_create_parent_folders(
+        &mut self,
+        raw: &str,
+        service: Option<&str>,
+    ) -> Result<(usize, usize)> {
+        if let Ok(found) = self.resolve(raw, service, "parent", true) {
+            return Ok(found);
+        }
+        let raw_trimmed = raw.trim();
+        if raw_trimmed.starts_with('#') || raw_trimmed.contains(':') {
+            return self.resolve(raw, service, "parent", true);
+        }
+        let service_name = named_service(raw_trimmed, service)
+            .with_context(|| format!("parent {raw_trimmed:?} names no service"))?;
+        let (settings_file, service_hint) = (self.resolve_store)(&service_name)?;
+        let store = self.load(settings_file, &service_hint, true)?;
+        let mut segments = high_level_split_path(raw_trimmed);
+        if segments.first().is_some_and(|first| first == &service_name) {
+            segments.remove(0);
+        }
+        let mut parent_index =
+            editor_service_root_index(&self.stores[store].document, &service_name)
+                .with_context(|| format!("The {service_name} store has no root"))?;
+        for segment in segments {
+            if let Some(child_index) =
+                self.stores[store]
+                    .document
+                    .instances
+                    .iter()
+                    .position(|instance| {
+                        instance.parent_index == Some(parent_index) && instance.name == segment
+                    })
+            {
+                parent_index = child_index;
+                continue;
+            }
+            self.stores[store].reject_read_only_link_edit(parent_index)?;
+            let state = &mut self.stores[store];
+            state.next_id_seed = state.next_id_seed.max(state.document.instances.len());
+            let settings_id =
+                next_editor_settings_id_fast(&mut state.reserved_ids, &mut state.next_id_seed);
+            let added = instance_api::add_instance(
+                &mut state.document,
+                AddInstanceSpec {
+                    settings_id: Some(settings_id),
+                    name: segment,
+                    class_name: "Folder".to_string(),
+                    parent_index: Some(parent_index),
+                    properties: Map::new(),
+                    attributes: Map::new(),
+                },
+            )?;
+            state.reserved_ids.insert(added.settings_id);
+            state.touch(added.index);
+            parent_index = added.index;
+        }
+        Ok((store, parent_index))
     }
 
     fn set(&mut self, op: BatchSetOp) -> Result<()> {
@@ -2245,6 +2414,56 @@ mod tests {
         .unwrap_err();
         assert!(format!("{bad_class:#}").contains("op 1"), "{bad_class:#}");
         assert_eq!(fs::read(&settings_file).unwrap(), before);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn upsert_creates_missing_folders_and_updates_existing_in_place() {
+        let root = scratch("renium-ba-batch-upsert-");
+        let first = run(
+            &root,
+            r##"[
+                {"op":"upsert","parent":"ReplicatedStorage.Remotes.Shop","name":"BuyItem","class":"RemoteEvent","ref":"buy","attrs":{"Price":100}},
+                {"op":"upsert","parent":"#buy","name":"Config","class":"StringValue","props":{"Value":"v1"}}
+            ]"##,
+        )
+        .unwrap();
+        assert_eq!(first["ops"][0]["action"], "created");
+        assert_eq!(first["ops"][1]["action"], "created");
+
+        let second = run(
+            &root,
+            r##"[
+                {"op":"upsert","parent":"ReplicatedStorage.Remotes.Shop","name":"BuyItem","class":"RemoteEvent","ref":"buy","attrs":{"Price":250}},
+                {"op":"upsert","parent":"#buy","name":"Config","class":"StringValue","props":{"Value":"v2"}}
+            ]"##,
+        )
+        .unwrap();
+        assert_eq!(second["ops"][0]["action"], "updated");
+        assert_eq!(second["ops"][1]["action"], "updated");
+
+        let store =
+            SettingsBytecode::read_file(&root.join("instances").join("ReplicatedStorage.renium"))
+                .unwrap();
+        assert_eq!(
+            names(&store),
+            ["ReplicatedStorage", "Remotes", "Shop", "BuyItem", "Config"]
+        );
+        assert_eq!(store.instances[3].attributes["Price"], 250);
+        assert_eq!(store.instances[4].properties["Value"], "v2");
+
+        let mut ops = parse_batch_ops(
+            r##"[
+                {"parent":"Remotes.Shop","name":"Sell","class":"RemoteEvent"},
+                {"parent":"Workspace","name":"Spawn","class":"Part"}
+            ]"##,
+        )
+        .unwrap();
+        for op in &mut ops {
+            op.apply_default_service("ReplicatedStorage");
+        }
+        assert_eq!(ops[0].store_targets()[0].1, Some("ReplicatedStorage"));
+        assert_eq!(ops[1].store_targets()[0].1, None);
         let _ = fs::remove_dir_all(&root);
     }
 }

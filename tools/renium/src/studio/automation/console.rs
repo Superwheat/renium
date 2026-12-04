@@ -95,8 +95,149 @@ fn append_side_console_lines(lines: &mut Vec<String>, label: &str, side: &Value)
         lines.push(format!("{label} empty"));
     } else {
         lines.push(label.to_string());
-        lines.extend(play_console_lines(entries));
+        let root = current_project_root();
+        lines.extend(play_console_lines_with_source(entries, root.as_deref()));
     }
+}
+
+fn current_project_root() -> Option<std::path::PathBuf> {
+    let cwd = std::env::current_dir().ok()?;
+    crate::project::config::try_load_project(None, Some(&cwd))
+        .ok()
+        .flatten()
+        .map(|loaded| loaded.root)
+}
+
+fn play_console_lines_with_source(
+    entries: &[Value],
+    project_root: Option<&std::path::Path>,
+) -> Vec<String> {
+    let mut lines = play_console_lines(entries);
+    let Some(root) = project_root else {
+        return lines;
+    };
+    for line in &mut lines {
+        if line.starts_with("[error] ")
+            && let Some(snippet) = resolve_console_error_source_line(line, root)
+        {
+            line.push_str("\n  -> ");
+            line.push_str(&snippet);
+        }
+    }
+    lines
+}
+
+fn parse_script_line_ref(text: &str) -> Option<(String, usize)> {
+    if let Some(start) = text.find("Script '") {
+        let rest = &text[start + "Script '".len()..];
+        if let Some(end) = rest.find('\'') {
+            let script_path = &rest[..end];
+            let after = &rest[end + 1..];
+            if let Some(line_pos) = after.find("Line ") {
+                let digits: String = after[line_pos + "Line ".len()..]
+                    .chars()
+                    .take_while(char::is_ascii_digit)
+                    .collect();
+                if let Ok(line_no) = digits.parse::<usize>()
+                    && line_no > 0
+                {
+                    return Some((script_path.to_string(), line_no));
+                }
+            }
+        }
+    }
+    for token in text.split_whitespace() {
+        let trimmed = token.trim_matches(|ch: char| matches!(ch, '"' | '\'' | '(' | ')' | ','));
+        let Some((lhs, rhs)) = trimmed.split_once(':') else {
+            continue;
+        };
+        if !lhs.contains('.') {
+            continue;
+        }
+        let digits: String = rhs.chars().take_while(char::is_ascii_digit).collect();
+        if let Ok(line_no) = digits.parse::<usize>()
+            && line_no > 0
+        {
+            return Some((lhs.to_string(), line_no));
+        }
+    }
+    None
+}
+
+fn normalize_play_script_path(path: &str) -> String {
+    let path = path.strip_prefix("game.").unwrap_or(path);
+    if let Some(rest) = path.strip_prefix("Players.") {
+        if let Some((_, tail)) = rest.split_once(".PlayerScripts.") {
+            return format!("StarterPlayer.StarterPlayerScripts.{tail}");
+        }
+        if let Some((_, tail)) = rest.split_once(".PlayerGui.") {
+            return format!("StarterGui.{tail}");
+        }
+    }
+    path.to_string()
+}
+
+pub(crate) fn resolve_console_error_source_line(
+    text: &str,
+    project_root: &std::path::Path,
+) -> Option<String> {
+    let (raw_path, line_no) = parse_script_line_ref(text)?;
+    let normalized = normalize_play_script_path(&raw_path);
+    let rel_file = find_script_file_for_instance_path(project_root, &normalized)?;
+    let full = project_root.join(&rel_file);
+    let content = std::fs::read_to_string(&full).ok()?;
+    let source_line = content.lines().nth(line_no.checked_sub(1)?)?.trim();
+    if source_line.is_empty() {
+        return None;
+    }
+    let clipped: String = source_line.chars().take(160).collect();
+    Some(format!("{rel_file}:{line_no} | {clipped}"))
+}
+
+fn find_script_file_for_instance_path(
+    project_root: &std::path::Path,
+    instance_path: &str,
+) -> Option<String> {
+    if let Ok(Some(root)) = crate::project::sourcemap::load_existing_sourcemap_root(project_root) {
+        let mut current = &root;
+        let mut matched = true;
+        for segment in instance_path.split('.') {
+            if let Some(child) = current.children.iter().find(|child| child.name == segment) {
+                current = child;
+            } else {
+                matched = false;
+                break;
+            }
+        }
+        if matched
+            && let Some(file) = current.file_paths.first()
+            && project_root.join(file).is_file()
+        {
+            return Some(file.replace('\\', "/"));
+        }
+    }
+    let segments: Vec<&str> = instance_path.split('.').collect();
+    if segments.is_empty() {
+        return None;
+    }
+    let base = segments.join("/");
+    for ext in [
+        ".luau",
+        ".server.luau",
+        ".client.luau",
+        ".lua",
+        ".server.lua",
+        ".client.lua",
+        "/init.luau",
+        "/init.server.luau",
+        "/init.client.luau",
+    ] {
+        let candidate = format!("src/{base}{ext}");
+        if project_root.join(&candidate).is_file() {
+            return Some(candidate);
+        }
+    }
+    None
 }
 
 /// Text mode prints one header line (`nextSeq`, which `--since-seq` continues
@@ -110,7 +251,8 @@ fn print_console_text(result: &Value, since_seq: u64) -> Result<()> {
         .and_then(Value::as_array)
         .map(Vec::as_slice)
         .unwrap_or_default();
-    for line in play_console_lines(entries) {
+    let root = current_project_root();
+    for line in play_console_lines_with_source(entries, root.as_deref()) {
         println!("{line}");
     }
     io::stdout().flush()?;
@@ -893,5 +1035,27 @@ mod line_tests {
             format_all_console_text(&combined),
             "server console:\n[error] server boom\nclient 1 console: empty\nclient 2 console:\n[error] client boom"
         );
+    }
+
+    #[test]
+    fn error_lines_attach_local_luau_source_line_when_mapped() {
+        let dir = crate::tests::support::temp_dir("console-source-hint");
+        let client_dir = dir.join("src/StarterPlayer/StarterPlayerScripts");
+        std::fs::create_dir_all(&client_dir).unwrap();
+        std::fs::write(
+            client_dir.join("HudClient.client.luau"),
+            "local ReplicatedStorage = game:GetService('ReplicatedStorage')\nlocal bad = game:GetService('ReplicatedStorag')\n",
+        )
+        .unwrap();
+        let snippet = resolve_console_error_source_line(
+            "[error] 'ReplicatedStorag' is not a valid Service name\n  Players.[player].PlayerScripts.HudClient:2",
+            &dir,
+        )
+        .expect("should resolve PlayerScripts path to StarterPlayerScripts file");
+        assert_eq!(
+            snippet,
+            "src/StarterPlayer/StarterPlayerScripts/HudClient.client.luau:2 | local bad = game:GetService('ReplicatedStorag')"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -1322,7 +1322,8 @@ fn high_level_resolve_path_candidates(
 
     match candidates.len() {
         0 => bail!(
-            "No matching instance path: {path_label}; `rbx f SERVICE NAME` searches by name, `rbx tr SERVICE.PATH` lists children, `rbx pl` refreshes the store from Studio"
+            "No matching instance path: {path_label}{}; `rbx f SERVICE NAME` searches by name, `rbx tr SERVICE.PATH` lists children, `rbx pl` refreshes the store from Studio",
+            closest_instance_hint(ctx, &path_label)
         ),
         1 => Ok(HighLevelTargetResolution::Found(candidates[0])),
         _ => Ok(HighLevelTargetResolution::Ambiguous(candidates)),
@@ -1344,10 +1345,104 @@ fn high_level_resolve_simple_target(
     let direct_candidates = high_level_match_path_candidates(ctx, &segments);
     match direct_candidates.len() {
         0 => bail!(
-            "No matching instance: {raw_target}; `rbx f SERVICE NAME` searches by name, `rbx tr SERVICE.PATH` lists children, `rbx pl` refreshes the store from Studio"
+            "No matching instance: {raw_target}{}; `rbx f SERVICE NAME` searches by name, `rbx tr SERVICE.PATH` lists children, `rbx pl` refreshes the store from Studio",
+            closest_instance_hint(ctx, raw_target)
         ),
         1 => Ok(HighLevelTargetResolution::Found(direct_candidates[0])),
         _ => Ok(HighLevelTargetResolution::Ambiguous(direct_candidates)),
+    }
+}
+
+fn closest_instance_hint(ctx: &HighLevelBytecodeContext, raw_target: &str) -> String {
+    closest_instance_hint_for_instances(&ctx.document.instances, raw_target)
+}
+
+fn closest_instance_hint_for_instances(
+    instances: &[SettingsBytecodeInstance],
+    raw_target: &str,
+) -> String {
+    let needle = raw_target
+        .rsplit('.')
+        .next()
+        .unwrap_or(raw_target)
+        .trim()
+        .to_ascii_lowercase();
+    if needle.is_empty() {
+        return String::new();
+    }
+    let mut scored: Vec<(usize, String)> = Vec::new();
+    let mut seen = HashSet::new();
+    for instance in instances {
+        if instance.parent_index.is_none() || !seen.insert(instance.name.clone()) {
+            continue;
+        }
+        let cand = instance.name.to_ascii_lowercase();
+        let score = if cand.starts_with(&needle) || needle.starts_with(&cand) {
+            0
+        } else if cand.contains(&needle) || needle.contains(&cand) {
+            1
+        } else {
+            let dist = small_edit_distance(&needle, &cand);
+            if dist <= 2 {
+                1 + dist
+            } else {
+                continue;
+            }
+        };
+        scored.push((score, instance.name.clone()));
+    }
+    scored.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    scored.truncate(5);
+    if scored.is_empty() {
+        return String::new();
+    }
+    let names: Vec<&str> = scored.iter().map(|(_, name)| name.as_str()).collect();
+    format!(" (closest: {})", names.join(", "))
+}
+
+fn small_edit_distance(a: &str, b: &str) -> usize {
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    if a.len().abs_diff(b.len()) > 2 {
+        return 3;
+    }
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    let mut curr = vec![0; b.len() + 1];
+    for (i, ca) in a.iter().enumerate() {
+        curr[0] = i + 1;
+        for (j, cb) in b.iter().enumerate() {
+            let cost = usize::from(ca != cb);
+            curr[j + 1] = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + cost);
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    prev[b.len()]
+}
+
+#[cfg(test)]
+mod fuzzy_hint_tests {
+    use super::*;
+    use crate::settings::bytecode::SettingsBytecodeInstance;
+
+    #[test]
+    fn closest_instance_hint_suggests_prefix_and_typo_matches() {
+        let instances = vec![
+            SettingsBytecodeInstance::new(
+                "root".into(),
+                "Workspace".into(),
+                "Workspace".into(),
+                None,
+            ),
+            SettingsBytecodeInstance::new("1".into(), "Shop".into(), "Folder".into(), Some(0)),
+            SettingsBytecodeInstance::new("2".into(), "ShopUI".into(), "Folder".into(), Some(0)),
+            SettingsBytecodeInstance::new("3".into(), "Arena".into(), "Folder".into(), Some(0)),
+        ];
+        let hint = closest_instance_hint_for_instances(&instances, "Shops");
+        assert!(
+            hint.contains("Shop"),
+            "expected Shop suggestion in {hint:?}"
+        );
+        assert!(!hint.contains("Arena"), "unexpected Arena in {hint:?}");
     }
 }
 

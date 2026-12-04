@@ -1319,11 +1319,11 @@ pub(crate) fn start_stop_play_command(args: StartStopPlayArgs) -> Result<()> {
         "bridgeWaitSeconds": args.bridge.wait_seconds,
         "bridgePorts": args.bridge.ports,
     });
-    let pre_stop_errors = if args.stop && args.errors {
-        Some(collect_play_console_errors(&args))
-    } else {
-        None
-    };
+    let pre_stop_errors = args
+        .stop
+        .then(|| collect_play_errors_for_stop(&args))
+        .flatten();
+    let push_summary = push_before_play(&args)?;
     let mut device_result = None;
     let mut result = if args.restart {
         // Edits saved during Play wait for Edit mode; stopping first and
@@ -1352,6 +1352,9 @@ pub(crate) fn start_stop_play_command(args: StartStopPlayArgs) -> Result<()> {
         }
         daemon_control_request(operation, None, parameters, false)?
     };
+    if let Some(push) = push_summary {
+        result["push"] = push;
+    }
     if let Some(device) = device_result {
         result["device"] = device;
     }
@@ -1378,9 +1381,11 @@ pub(crate) fn start_stop_play_command(args: StartStopPlayArgs) -> Result<()> {
     if started {
         let held = await_play_conditions(&mut result, &args);
         if !matches!(held, Ok(true)) {
-            // A wait that failed leaves the session up for a look at it, so
-            // a requested stop is reported as not done.
-            if args.stop_after {
+            if args.stop_on_failure {
+                stop_play_with_errors(&mut result, &args, stop_parameters);
+            } else if args.stop_after {
+                // A wait that failed leaves the session up for a look at it, so
+                // a requested stop is reported as not done.
                 result["stopped"] = json!(false);
             }
             print_play_result(result, named_players)?;
@@ -1416,6 +1421,11 @@ pub(crate) fn start_stop_play_command(args: StartStopPlayArgs) -> Result<()> {
             result["clientResult"] = evaluate_after_wait(code, "client", limit(), &args);
         }
     }
+    if let Some(shot_path) = args.shot.as_ref()
+        && waits_hold
+    {
+        result["shot"] = capture_play_shot(shot_path, has_client, &args);
+    }
     if let Some(limit) = args.console
         && started
     {
@@ -1425,16 +1435,55 @@ pub(crate) fn start_stop_play_command(args: StartStopPlayArgs) -> Result<()> {
         }
     }
     if args.stop_after && started {
-        if args.errors {
-            result["consoleErrors"] = collect_play_console_errors(&args);
-        }
-        result["stopped"] =
-            match daemon_control_request(op::PLAY_STOP, None, stop_parameters, false) {
-                Ok(stop) => json!(stop.get("ok") == Some(&Value::Bool(true))),
-                Err(error) => json!({ "error": format!("{error:#}") }),
-            };
+        stop_play_with_errors(&mut result, &args, stop_parameters);
     }
     print_play_result(result, named_players)
+}
+
+fn push_before_play(args: &StartStopPlayArgs) -> Result<Option<Value>> {
+    if !args.push || args.stop {
+        return Ok(None);
+    }
+    let mut push_args = crate::cli::PushEditorChangesArgs::new(
+        crate::cli::ProjectSourceArgs::current(),
+        args.bridge.clone(),
+    );
+    push_args.yes = true;
+    push_args.verify_sources = true;
+    crate::editor::sync::push_editor_changes_result(push_args).map(Some)
+}
+
+fn capture_play_shot(path: &Path, has_client: bool, args: &StartStopPlayArgs) -> Value {
+    let output = absolute_from_cwd(path.to_path_buf());
+    match daemon_control_request(
+        op::SHOT,
+        None,
+        json!({
+            "output": output,
+            "client": has_client,
+            "bridgeWaitSeconds": args.bridge.wait_seconds,
+            "bridgePorts": args.bridge.ports,
+        }),
+        false,
+    ) {
+        Ok(shot) => shot,
+        Err(error) => json!({ "error": format!("{error:#}") }),
+    }
+}
+
+fn collect_play_errors_for_stop(args: &StartStopPlayArgs) -> Option<Value> {
+    let errors = collect_play_console_errors(args);
+    (args.errors || console_errors_has_entries(&errors)).then_some(errors)
+}
+
+fn stop_play_with_errors(result: &mut Value, args: &StartStopPlayArgs, stop_parameters: Value) {
+    if let Some(errors) = collect_play_errors_for_stop(args) {
+        result["consoleErrors"] = errors;
+    }
+    result["stopped"] = match daemon_control_request(op::PLAY_STOP, None, stop_parameters, false) {
+        Ok(stop) => json!(stop.get("ok") == Some(&Value::Bool(true))),
+        Err(error) => json!({ "error": format!("{error:#}") }),
+    };
 }
 
 fn play_device_parameters(args: &StartStopPlayArgs) -> Option<Value> {
@@ -1465,6 +1514,21 @@ fn apply_play_device(args: &StartStopPlayArgs) -> Result<Option<Value>> {
         return Ok(None);
     };
     daemon_result(op::DEVICE, None, parameters, false, Some(&args.bridge)).map(Some)
+}
+
+fn console_errors_has_entries(errors: &Value) -> bool {
+    let side_has = |side: &Value| {
+        side.get("entries")
+            .and_then(Value::as_array)
+            .is_some_and(|entries| !entries.is_empty())
+    };
+    if errors.get("server").is_some_and(side_has) {
+        return true;
+    }
+    errors
+        .get("clients")
+        .and_then(Value::as_array)
+        .is_some_and(|clients| clients.iter().any(side_has))
 }
 
 fn collect_play_console_errors(args: &StartStopPlayArgs) -> Value {
@@ -8224,5 +8288,26 @@ mod virtual_input_tests {
             vec!["server console:\n[error] srv fail\nclient 1 console: empty"]
         );
         assert!(payload.get("consoleErrors").is_none());
+
+        assert!(console_errors_has_entries(&json!({
+            "server": { "entries": [{ "type": "error", "message": "boom" }] },
+            "clients": []
+        })));
+        assert!(!console_errors_has_entries(&json!({
+            "server": { "entries": [] },
+            "clients": [{ "player": 1, "entries": [] }]
+        })));
+
+        let test_cmd = crate::cli::TestPlayArgs::try_parse_from([
+            "test", "--push", "--until", "true", "--server", "return 1", "--shot", "out.png",
+        ])
+        .unwrap();
+        let play_args = test_cmd.into_play_args();
+        assert!(play_args.push);
+        assert!(play_args.restart);
+        assert!(play_args.stop_after);
+        assert!(play_args.stop_on_failure);
+        assert_eq!(play_args.shot.as_deref(), Some(Path::new("out.png")));
+        validate_play_args(&play_args).unwrap();
     }
 }

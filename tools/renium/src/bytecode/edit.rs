@@ -248,6 +248,7 @@ pub(crate) fn bytecode_add_instance(args: BytecodeAddInstanceArgs) -> Result<()>
     if let Some(batch) = args.batch.as_deref() {
         return crate::bytecode::add_batch::bytecode_add_batch(
             batch,
+            args.input.service_or_file.as_deref(),
             args.pretty,
             args.push,
             args.override_packages,
