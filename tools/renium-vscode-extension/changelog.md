@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.6.14 - 2026-12-04
+
+### Improvements
+
+- **Persistent warm `rbx mcp` worker pool (~30x faster MCP dispatch):** `rbx mcp` now pre-warms and reuses long-lived `mcp-worker` children across steps and tool calls instead of spawning a fresh `rbx` process per step (cutting 10-step MCP batches on Windows from ~548 ms to ~18 ms while preserving full stdout/stderr, cwd, stdin, cancel, timeout, and crash isolation).
+- **Inline MCP screenshot images & per-step `stdin`:** MCP `sc` / `shot` / `--shot` steps return captured PNG/JPEG images directly as inline MCP image blocks, and `steps` now accept `{"args": [...], "stdin": "..."}` objects so individual queued steps can carry their own stdin payloads.
+- **One-shot `rbx test` + `play --push` / `--shot`:** Added `rbx test` (`--push`, `--at`, `--until`, `--client-until`, `--until-console`, `--server`, `--client`, `--shot`) to push, start/restart Play, wait, run assertions, capture a screenshot, check console errors, and always stop Play (even on wait failure) in one command.
+- **Automatic Play console errors with local source-line hints:** `rbx play -x`, `rbx play --stop-after`, and `rbx test` automatically check and attach Play console errors before stopping, and console error frames now resolve to local project files (`-> <file>:<line> | <code>`), including `Players.*.PlayerScripts.*` -> `StarterPlayer.StarterPlayerScripts.*`.
+- **Always verify pushed script sources:** Removed the 25-script cap on automatic source verification so every `rbx ps` / `rbx se` script push verifies all pushed scripts automatically without needing `--verify-sources`.
+- **Idempotent `ba --batch` `"op": "upsert"` & fuzzy instance hints:** `ba --batch` now supports `"op": "upsert"` and allows `ba SERVICE --batch -`, and `"No matching instance"` errors suggest `closest:` sibling/descendant names.
+
+### Bug fixes
+
+- **Open Cloud key BOM stripping & secret redaction:** `rbx oc` now strips leading UTF-8 BOMs (`\u{feff}`) from keys piped via Windows PowerShell, redacts `x-api-key` / `Authorization` header values from `BadHeader` error messages, and skips pointless retries on invalid-header failures.
+- **Accurate Play state on startup timeout & wedged stop:** Fixed Play startup timeout and stop handling so Studio Play state no longer reports `stopped` while a previous test is still tearing down or wedged.
+
 ## 0.6.13 - 2026-12-03
 
 ### Improvements

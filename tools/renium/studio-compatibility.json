@@ -2,6 +2,17 @@
   "schemaVersion": 1,
   "releases": [
     {
+      "reniumVersion": "0.6.14",
+      "tag": "v0.6.14",
+      "date": "2026-12-04",
+      "studioVersions": [
+        "0.749.0.7491426",
+        "0.748.0.7481526"
+      ],
+      "kind": "release",
+      "notes": "Persistent warm MCP worker pool (~30x faster MCP step dispatch), inline MCP screenshot images, per-step MCP stdin, one-shot rbx test + play --push/--shot, automatic Play console errors with local source-line hints, always-verify script pushes, idempotent ba --batch upsert + fuzzy closest instance hints, Open Cloud key BOM/redaction fix, and accurate Play state on startup timeout/stop."
+    },
+    {
       "reniumVersion": "0.6.13",
       "tag": "v0.6.13",
       "date": "2026-12-03",
