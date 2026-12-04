@@ -1,6 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
-use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
@@ -363,9 +362,7 @@ pub(crate) fn bytecode_add_batch(
 
 pub(crate) fn read_batch_input(input: &Path) -> Result<String> {
     if input == Path::new("-") {
-        let mut raw = String::new();
-        io::stdin().read_to_string(&mut raw)?;
-        return Ok(raw);
+        return Ok(crate::app::context::read_stdin_to_string()?);
     }
     if let Some(inline) = input
         .to_str()

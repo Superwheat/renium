@@ -1,5 +1,4 @@
 use std::fs;
-use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
@@ -678,9 +677,7 @@ pub(crate) fn cloud_error(failure: Failure) -> anyhow::Error {
 
 fn read_json(source: &str) -> Result<Value> {
     let text = if source == "-" {
-        let mut text = String::new();
-        io::stdin().read_to_string(&mut text)?;
-        text
+        crate::app::context::read_stdin_to_string()?
     } else {
         fs::read_to_string(source).with_context(|| format!("Failed to read {source}"))?
     };

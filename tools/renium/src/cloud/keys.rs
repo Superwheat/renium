@@ -3,25 +3,27 @@
 //! login Keychain on macOS, and in a 0600 file on Linux.
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{self, IsTerminal, Write};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::Mutex;
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::system::LockRecover;
+
 #[cfg(target_os = "macos")]
 const SERVICE: &str = "renium.open-cloud";
-static SELECTED: OnceLock<Option<String>> = OnceLock::new();
+static SELECTED: Mutex<Option<String>> = Mutex::new(None);
 
 /// The `--key NAME` choice for this process; read wherever an API key is needed.
 pub(crate) fn select(name: Option<String>) {
-    let _ = SELECTED.set(name.filter(|value| !value.trim().is_empty()));
+    *SELECTED.lock_recover() = name.filter(|value| !value.trim().is_empty());
 }
 
-pub(crate) fn selected() -> Option<&'static str> {
-    SELECTED.get().and_then(|value| value.as_deref())
+pub(crate) fn selected() -> Option<String> {
+    SELECTED.lock_recover().clone()
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -369,15 +371,14 @@ pub(crate) fn default_stored() -> bool {
 /// Reads one line from stdin without echoing it on a terminal, so the key
 /// never appears in a command line, a shell history or a transcript.
 pub(crate) fn read_secret_from_stdin() -> Result<String> {
-    let stdin = io::stdin();
-    let interactive = stdin.is_terminal();
+    let interactive = crate::app::context::stdin_is_terminal();
     if interactive {
         eprint!("Paste the Open Cloud API key and press Enter (input hidden): ");
         io::stderr().flush()?;
     }
     let _echo = interactive.then(EchoOff::new);
     let mut line = String::new();
-    stdin.read_line(&mut line)?;
+    crate::app::context::with_stdin_reader(|reader| reader.read_line(&mut line))?;
     if interactive {
         io::stderr().write_all(
             b"

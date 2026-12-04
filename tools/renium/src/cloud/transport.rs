@@ -186,7 +186,7 @@ fn api_key(env_name: &str, next: &str) -> Result<(String, String), Failure> {
             .map_err(|error| Failure::new("cloud_auth", format!("{error:#}"), false, next))
     };
     if let Some(name) = super::keys::selected() {
-        let (name, secret) = stored(Some(name))?.ok_or_else(|| {
+        let (name, secret) = stored(Some(&name))?.ok_or_else(|| {
             Failure::new(
                 "cloud_auth",
                 format!("No stored key named {name}"),

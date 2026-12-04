@@ -147,24 +147,27 @@ fn main_result() -> ExitCode {
     match run_cli() {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            if error
-                .downcast_ref::<app::output::ReportedFailure>()
-                .is_some()
-            {
-                return ExitCode::FAILURE;
-            }
-            if app::output::global_json_output() || !std::io::stderr().is_terminal() {
-                eprintln!(
-                    "{}",
-                    serde_json::to_string(&structured_error(&error)).unwrap_or_else(|_| {
-                        "{\"ok\":false,\"error\":\"Renium failed\"}".to_string()
-                    })
-                );
-            } else {
-                eprintln!("Error: {error:#}");
-            }
+            report_cli_error(&error);
             ExitCode::FAILURE
         }
+    }
+}
+
+fn report_cli_error(error: &anyhow::Error) {
+    if error
+        .downcast_ref::<app::output::ReportedFailure>()
+        .is_some()
+    {
+        return;
+    }
+    if app::output::global_json_output() || !std::io::stderr().is_terminal() {
+        eprintln!(
+            "{}",
+            serde_json::to_string(&structured_error(error))
+                .unwrap_or_else(|_| { "{\"ok\":false,\"error\":\"Renium failed\"}".to_string() })
+        );
+    } else {
+        eprintln!("Error: {error:#}");
     }
 }
 
@@ -189,8 +192,10 @@ fn structured_error(error: &anyhow::Error) -> serde_json::Value {
     body
 }
 
-fn arguments_after_leading_root() -> Result<Vec<std::ffi::OsString>> {
-    let (arguments, root) = rewrite_leading_root_args(std::env::args_os().collect())?;
+fn arguments_after_leading_root(
+    raw_arguments: Vec<std::ffi::OsString>,
+) -> Result<Vec<std::ffi::OsString>> {
+    let (arguments, root) = rewrite_leading_root_args(raw_arguments)?;
     if let Some(root) = root {
         ensure_leading_root(&root, &arguments)?;
         std::env::set_current_dir(&root)
@@ -282,17 +287,222 @@ fn ensure_leading_root(root: &Path, arguments: &[std::ffi::OsString]) -> Result<
     std::fs::create_dir_all(root).with_context(|| format!("Could not create {}", root.display()))
 }
 
+pub(crate) struct WorkerSession {
+    program_name: std::ffi::OsString,
+    daemon_name: Option<std::ffi::OsString>,
+    no_color: Option<std::ffi::OsString>,
+    clicolor_force: Option<std::ffi::OsString>,
+    rust_backtrace: Option<std::ffi::OsString>,
+    checked_agent_update: bool,
+    #[cfg(windows)]
+    synced_studio_patches: bool,
+    resumed_global_controls: bool,
+    refreshed_agent_roots: std::collections::HashSet<std::path::PathBuf>,
+}
+
+impl WorkerSession {
+    pub(crate) fn new() -> Self {
+        Self {
+            program_name: std::env::args_os()
+                .next()
+                .unwrap_or_else(|| std::ffi::OsString::from("rbx")),
+            daemon_name: std::env::var_os("RENIUM_DAEMON_NAME"),
+            no_color: std::env::var_os("NO_COLOR"),
+            clicolor_force: std::env::var_os("CLICOLOR_FORCE"),
+            rust_backtrace: std::env::var_os("RUST_BACKTRACE"),
+            checked_agent_update: false,
+            #[cfg(windows)]
+            synced_studio_patches: false,
+            resumed_global_controls: false,
+            refreshed_agent_roots: std::collections::HashSet::new(),
+        }
+    }
+
+    fn restore_env(&self) {
+        restore_env_var("RENIUM_DAEMON_NAME", self.daemon_name.as_deref());
+        restore_env_var("NO_COLOR", self.no_color.as_deref());
+        restore_env_var("CLICOLOR_FORCE", self.clicolor_force.as_deref());
+        restore_env_var("RUST_BACKTRACE", self.rust_backtrace.as_deref());
+    }
+}
+
+fn restore_env_var(name: &str, value: Option<&OsStr>) {
+    unsafe {
+        match value {
+            Some(value) => std::env::set_var(name, value),
+            None => std::env::remove_var(name),
+        }
+    }
+}
+
+pub(crate) fn run_worker_step(
+    args: &[String],
+    cwd: &Path,
+    input: Option<&str>,
+    session: &mut WorkerSession,
+) -> (bool, bool) {
+    session.restore_env();
+    app::output::reset_for_step();
+    app::context::reset_for_step();
+    cloud::keys::select(None);
+    app::timing::set_quiet_timings(false);
+    let _stdin = app::context::with_step_stdin(input.unwrap_or("").as_bytes().to_vec());
+    if let Err(error) =
+        std::env::set_current_dir(cwd).with_context(|| format!("Could not enter {}", cwd.display()))
+    {
+        report_cli_error(&error);
+        session.restore_env();
+        return (false, false);
+    }
+    let mut raw_args = Vec::with_capacity(args.len() + 1);
+    raw_args.push(session.program_name.clone());
+    raw_args.extend(args.iter().map(std::ffi::OsString::from));
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        run_cli_from_args(raw_args, Some(session))
+    }));
+    system::files::wait_for_discards();
+    session.restore_env();
+    match outcome {
+        Ok(Ok(())) => (true, false),
+        Ok(Err(error)) => {
+            report_cli_error(&error);
+            (false, false)
+        }
+        Err(payload) => {
+            let message = payload
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                .unwrap_or("unknown panic");
+            report_cli_error(&anyhow::anyhow!("Renium step panicked: {message}"));
+            (false, true)
+        }
+    }
+}
+
 fn run_cli() -> Result<()> {
     app::crash::install_hook();
-    let arguments = arguments_after_leading_root()?;
-    let matches = cli::command().get_matches_from(arguments);
+    run_cli_from_args(std::env::args_os().collect(), None)
+}
+
+fn parse_cli_args(
+    arguments: Vec<std::ffi::OsString>,
+    in_worker: bool,
+) -> Result<Option<(Cli, clap::ArgMatches)>> {
+    let matches = if in_worker {
+        match cli::command().try_get_matches_from(arguments) {
+            Ok(matches) => matches,
+            Err(error) => return handle_worker_clap_error(error),
+        }
+    } else {
+        cli::command().get_matches_from(arguments)
+    };
     if let Ok(cwd) = std::env::current_dir() {
         let long = system::files::expand_short_names(cwd.clone());
         if long != cwd {
             let _ = std::env::set_current_dir(long);
         }
     }
-    let mut cli = Cli::from_arg_matches(&matches).unwrap_or_else(|error| error.exit());
+    let cli = if in_worker {
+        match Cli::from_arg_matches(&matches) {
+            Ok(cli) => cli,
+            Err(error) => return handle_worker_clap_error(error),
+        }
+    } else {
+        Cli::from_arg_matches(&matches).unwrap_or_else(|error| error.exit())
+    };
+    Ok(Some((cli, matches)))
+}
+
+fn handle_worker_clap_error(error: clap::Error) -> Result<Option<(Cli, clap::ArgMatches)>> {
+    use clap::error::ErrorKind;
+    if matches!(
+        error.kind(),
+        ErrorKind::DisplayHelp | ErrorKind::DisplayVersion
+    ) {
+        print!("{error}");
+        return Ok(None);
+    }
+    eprint!("{error}");
+    Err(app::output::ReportedFailure.into())
+}
+
+fn run_startup_hooks(cli: &Cli, keeps_agent_files: bool, mut session: Option<&mut WorkerSession>) {
+    if session.is_none() && !matches!(&cli.command, Commands::UpdateHelper(_)) {
+        update::report_pending_update_result();
+    }
+    if is_agent_launcher() && checks_agent_update(&cli.command) {
+        let should_run = match session.as_deref_mut() {
+            Some(state) if !state.checked_agent_update => {
+                state.checked_agent_update = true;
+                true
+            }
+            Some(_) => false,
+            None => true,
+        };
+        if should_run {
+            update::check_agent_update();
+        }
+    }
+    #[cfg(windows)]
+    if !is_plugin_child() && checks_studio_patches(&cli.command) {
+        let should_run = match session.as_deref_mut() {
+            Some(state) if !state.synced_studio_patches => {
+                state.synced_studio_patches = true;
+                true
+            }
+            Some(_) => false,
+            None => true,
+        };
+        if should_run {
+            studio::native::patches::maybe_spawn_background_sync();
+        }
+    }
+    if keeps_agent_files {
+        let refresh_key = cli.project.clone().or_else(|| std::env::current_dir().ok());
+        let should_run = match (session.as_deref_mut(), refresh_key) {
+            (Some(state), Some(key)) => state.refreshed_agent_roots.insert(key),
+            _ => true,
+        };
+        if should_run {
+            let _span = app::profile::span("agent instructions refresh");
+            refresh_agent_instructions(cli.project.as_deref());
+        }
+    }
+    if daemon::is_default_daemon() && resumes_global_studio_controls(&cli.command) {
+        let should_run = match session {
+            Some(state) if !state.resumed_global_controls => {
+                state.resumed_global_controls = true;
+                true
+            }
+            Some(_) => false,
+            None => true,
+        };
+        if should_run {
+            if let Err(error) = studio::audio::global::resume() {
+                log_global(
+                    5,
+                    format_args!("[renium] Global Studio audio could not resume: {error:#}"),
+                );
+            }
+            if let Err(error) = studio::fps::global::resume() {
+                log_global(
+                    5,
+                    format_args!("[renium] Global Studio FPS could not resume: {error:#}"),
+                );
+            }
+        }
+    }
+}
+
+fn run_cli_from_args(
+    raw_arguments: Vec<std::ffi::OsString>,
+    session: Option<&mut WorkerSession>,
+) -> Result<()> {
+    let arguments = arguments_after_leading_root(raw_arguments)?;
+    let Some((mut cli, matches)) = parse_cli_args(arguments, session.is_some())? else {
+        return Ok(());
+    };
     if command_projects_its_own_fields(&matches) {
         cli.fields.clear();
     }
@@ -326,36 +536,8 @@ fn run_cli() -> Result<()> {
         }
     }
     context::set_cli_project(cli.project.clone());
-    if !matches!(&cli.command, Commands::UpdateHelper(_)) {
-        update::report_pending_update_result();
-    }
-    if is_agent_launcher() && checks_agent_update(&cli.command) {
-        update::check_agent_update();
-    }
-    #[cfg(windows)]
-    if !is_plugin_child() && checks_studio_patches(&cli.command) {
-        studio::native::patches::maybe_spawn_background_sync();
-    }
     let keeps_agent_files = !is_plugin_child() && checks_agent_instructions(&cli.command);
-    if keeps_agent_files {
-        let _span = app::profile::span("agent instructions refresh");
-        refresh_agent_instructions(cli.project.as_deref());
-    }
-
-    if daemon::is_default_daemon() && resumes_global_studio_controls(&cli.command) {
-        if let Err(error) = studio::audio::global::resume() {
-            log_global(
-                5,
-                format_args!("[renium] Global Studio audio could not resume: {error:#}"),
-            );
-        }
-        if let Err(error) = studio::fps::global::resume() {
-            log_global(
-                5,
-                format_args!("[renium] Global Studio FPS could not resume: {error:#}"),
-            );
-        }
-    }
+    run_startup_hooks(&cli, keeps_agent_files, session);
     let project = cli.project.clone();
     let dispatched = app::profile::span("command");
     let result = cli::dispatch::dispatch(cli.command, project.as_deref());
@@ -391,6 +573,7 @@ fn resumes_global_studio_controls(command: &Commands) -> bool {
             | Commands::External(_)
             | Commands::Help(_)
             | Commands::Mcp(_)
+            | Commands::McpWorker
     )
 }
 
@@ -405,6 +588,8 @@ fn checks_studio_patches(command: &Commands) -> bool {
             | Commands::Plugin(_)
             | Commands::External(_)
             | Commands::Help(_)
+            | Commands::Mcp(_)
+            | Commands::McpWorker
             | Commands::CheckLuau(_)
             | Commands::RecordEnd(_)
             | Commands::RecordReview(_)
@@ -426,6 +611,7 @@ fn checks_agent_update(command: &Commands) -> bool {
         Commands::UpdateHelper(_)
             | Commands::NativeProbe(_)
             | Commands::Mcp(_)
+            | Commands::McpWorker
             | Commands::Plugin(_)
             | Commands::External(_)
             | Commands::Help(_)
@@ -563,6 +749,7 @@ fn checks_agent_instructions(command: &Commands) -> bool {
             | Commands::UpdateHelper(_)
             | Commands::Setup(_)
             | Commands::Mcp(_)
+            | Commands::McpWorker
             | Commands::Daemon(_)
             | Commands::BridgeDaemon(_)
             | Commands::ExplorerDaemon(_)

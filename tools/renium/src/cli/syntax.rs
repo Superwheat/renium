@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::fs;
-use std::io::{self, Read};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -36,7 +36,7 @@ pub(crate) fn run(args: CheckArgs, project: Option<&Path>) -> Result<()> {
     } else {
         expand_folders(named_scripts(args.files, project)?)?
     };
-    let result = check(&files, &mut io::stdin().lock())?;
+    let result = crate::app::context::with_stdin_reader(|stdin| check(&files, stdin))?;
     let mut printed = result.clone();
     if crate::app::output::compact_text_output() {
         compact_check_result(&mut printed);
@@ -256,7 +256,7 @@ pub(crate) fn ensure_script_files_parse(paths: &[PathBuf]) -> Result<()> {
     Ok(())
 }
 
-fn check(files: &[PathBuf], stdin: &mut impl Read) -> Result<Value> {
+fn check(files: &[PathBuf], stdin: &mut (impl Read + ?Sized)) -> Result<Value> {
     if files
         .iter()
         .filter(|file| file.as_path() == Path::new("-"))
@@ -307,6 +307,8 @@ fn compact_check_result(result: &mut Value) {
 
 #[cfg(test)]
 mod tests {
+    use std::io;
+
     use super::*;
 
     #[test]

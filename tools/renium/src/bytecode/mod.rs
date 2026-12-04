@@ -170,8 +170,10 @@ fn parse_cli_value(
     }
     if let Some(value_json) = value_json {
         if value_json == "-" {
-            return serde_json::from_reader(io::stdin().lock())
-                .context("Invalid --value-json on stdin");
+            return crate::app::context::with_stdin_reader(|reader| {
+                serde_json::from_reader(reader)
+            })
+            .context("Invalid --value-json on stdin");
         }
         return serde_json::from_str(value_json)
             .with_context(|| format!("Invalid --value-json: {value_json}"));

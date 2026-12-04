@@ -1,11 +1,13 @@
 use crate::system::LockRecover;
 use std::cell::RefCell;
+use std::io::{self, BufRead, Cursor, IsTerminal};
 use std::path::PathBuf;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, OnceLock};
 
-static CLI_PROJECT: OnceLock<Option<PathBuf>> = OnceLock::new();
-static PERSISTENT_PLACE: OnceLock<Option<String>> = OnceLock::new();
+static CLI_PROJECT: Mutex<Option<PathBuf>> = Mutex::new(None);
+static PERSISTENT_PLACE: Mutex<Option<String>> = Mutex::new(None);
+static STEP_STDIN: Mutex<Option<Vec<u8>>> = Mutex::new(None);
 #[derive(Default)]
 struct SelectedContext {
     project: Option<PathBuf>,
@@ -33,11 +35,11 @@ fn selected<T>(read: impl Fn(&SelectedContext) -> T) -> T {
 }
 
 pub(crate) fn set_cli_project(project: Option<PathBuf>) {
-    let _ = CLI_PROJECT.set(project);
+    *CLI_PROJECT.lock_recover() = project;
 }
 
 pub(crate) fn project_override() -> Option<PathBuf> {
-    selected(|selected| selected.project.clone()).or_else(|| CLI_PROJECT.get().cloned().flatten())
+    selected(|selected| selected.project.clone()).or_else(|| CLI_PROJECT.lock_recover().clone())
 }
 
 enum Restore {
@@ -114,11 +116,11 @@ pub(crate) fn place_selector() -> Option<String> {
 /// Records the place pin every command run in this environment carries:
 /// RENIUM_PLACE, else the stored `place` setting, whatever `--place` says.
 pub(crate) fn set_persistent_place_selector(value: Option<String>) {
-    let _ = PERSISTENT_PLACE.set(value.filter(|text| !text.trim().is_empty()));
+    *PERSISTENT_PLACE.lock_recover() = value.filter(|text| !text.trim().is_empty());
 }
 
 pub(crate) fn persistent_place_selector() -> Option<String> {
-    PERSISTENT_PLACE.get().cloned().flatten()
+    PERSISTENT_PLACE.lock_recover().clone()
 }
 
 pub(crate) fn set_automation_stdio(enabled: bool) {
@@ -127,4 +129,50 @@ pub(crate) fn set_automation_stdio(enabled: bool) {
 
 pub(crate) fn automation_stdio() -> bool {
     AUTOMATION_STDIO.load(Ordering::Relaxed)
+}
+
+pub(crate) fn reset_for_step() {
+    *CLI_PROJECT.lock_recover() = None;
+    *PERSISTENT_PLACE.lock_recover() = None;
+    *SELECTED.lock_recover() = SelectedContext::default();
+    AUTOMATION_STDIO.store(false, Ordering::Relaxed);
+}
+
+#[must_use]
+pub(crate) struct StepStdinGuard;
+
+impl Drop for StepStdinGuard {
+    fn drop(&mut self) {
+        *STEP_STDIN.lock_recover() = None;
+    }
+}
+
+pub(crate) fn with_step_stdin(input: Vec<u8>) -> StepStdinGuard {
+    *STEP_STDIN.lock_recover() = Some(input);
+    StepStdinGuard
+}
+
+pub(crate) fn stdin_is_terminal() -> bool {
+    if STEP_STDIN.lock_recover().is_some() {
+        return false;
+    }
+    io::stdin().is_terminal()
+}
+
+pub(crate) fn with_stdin_reader<T>(read: impl FnOnce(&mut dyn BufRead) -> T) -> T {
+    let buffered = STEP_STDIN.lock_recover().clone();
+    if let Some(bytes) = buffered {
+        let mut cursor = Cursor::new(bytes);
+        read(&mut cursor)
+    } else {
+        let stdin = io::stdin();
+        let mut lock = stdin.lock();
+        read(&mut lock)
+    }
+}
+
+pub(crate) fn read_stdin_to_string() -> io::Result<String> {
+    let mut text = String::new();
+    with_stdin_reader(|reader| reader.read_to_string(&mut text))?;
+    Ok(text)
 }

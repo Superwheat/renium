@@ -17,6 +17,7 @@ pub(crate) fn apply_merged(cli: &mut Cli, matches: &clap::ArgMatches) -> Result<
             | Commands::Plugin(_)
             | Commands::External(_)
             | Commands::Help(_)
+            | Commands::McpWorker
     ) {
         return Ok(());
     }

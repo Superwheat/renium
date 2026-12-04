@@ -1256,7 +1256,7 @@ fn create(
 }
 
 pub(crate) fn script_edit_command(args: ScriptEditArgs, project: Option<&Path>) -> Result<()> {
-    run(args, project, &mut std::io::stdin().lock(), &push_to_studio)
+    crate::app::context::with_stdin_reader(|stdin| run(args, project, stdin, &push_to_studio))
 }
 
 /// `script_edit_command` with the stdin a new script's source is read from

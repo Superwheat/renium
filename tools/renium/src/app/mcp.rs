@@ -19,6 +19,11 @@ use crate::cli::queue::is_lookup;
 use crate::system::LockRecover;
 
 pub(crate) mod register;
+mod worker;
+
+pub(crate) use worker::run_worker;
+
+const MAX_IDLE_WORKERS: usize = 4;
 
 /// The newest first; a client asking for one of these gets it back.
 const PROTOCOL_VERSIONS: [&str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"];
@@ -46,9 +51,10 @@ pub(crate) fn run(args: McpArgs) -> Result<()> {
     if args.install || args.uninstall {
         return register::command(args.uninstall);
     }
-    let server = Server::new(
+    let server = Server::with_workers(
         std::env::current_exe().context("Cannot locate the Renium executable")?,
         std::env::current_dir().context("Cannot read the working directory")?,
+        true,
     )?;
     if io::stdin().is_terminal() {
         eprintln!(
@@ -64,7 +70,7 @@ fn tool() -> Value {
     let arguments = json!({"type": "array", "items": {"type": "string"}});
     json!({
         "name": "rbx",
-        "description": "Renium's `rbx` command for Roblox Studio. Prefer `steps` + `place` to batch multi-step work in one call (steps accept string lists or `{args, stdin}` objects); screenshots are returned inline as images. Skip `status`/`cs`/`lst`. See RENIUM.md.",
+        "description": "Renium `rbx` for Roblox Studio. Batch via `steps` (`[...]` or `{args,stdin}`) + `place`; screenshots return inline. Skip `status`/`cs`/`lst`. See RENIUM.md.",
         // One small tool: clients that defer MCP tools behind a search load
         // it with the session, so the first command needs no lookup turn.
         "_meta": {"anthropic/alwaysLoad": true},
@@ -101,6 +107,9 @@ fn tool() -> Value {
 struct Server {
     program: PathBuf,
     base: PathBuf,
+    use_workers: bool,
+    shutting_down: AtomicBool,
+    workers: Mutex<Vec<worker::Worker>>,
     calls: Mutex<HashMap<String, Arc<AtomicBool>>>,
     single_step_streak: Mutex<usize>,
     #[cfg(windows)]
@@ -253,10 +262,13 @@ enum Ending {
 }
 
 impl Server {
-    fn new(program: PathBuf, base: PathBuf) -> Result<Self> {
+    fn with_workers(program: PathBuf, base: PathBuf, use_workers: bool) -> Result<Self> {
         Ok(Self {
             program,
             base,
+            use_workers,
+            shutting_down: AtomicBool::new(false),
+            workers: Mutex::new(Vec::new()),
             calls: Mutex::new(HashMap::new()),
             single_step_streak: Mutex::new(0),
             #[cfg(windows)]
@@ -264,8 +276,73 @@ impl Server {
         })
     }
 
+    fn prewarm_worker(self: &Arc<Self>) {
+        if !self.use_workers {
+            return;
+        }
+        let server = Arc::clone(self);
+        thread::spawn(move || {
+            if server.shutting_down.load(Ordering::Relaxed) {
+                return;
+            }
+            if let Ok(worker) = server.spawn_worker() {
+                if server.shutting_down.load(Ordering::Relaxed) {
+                    worker.shutdown();
+                    return;
+                }
+                let mut pool = server.workers.lock_recover();
+                if pool.is_empty() {
+                    pool.push(worker);
+                } else {
+                    drop(pool);
+                    worker.shutdown();
+                }
+            }
+        });
+    }
+
+    fn spawn_worker(&self) -> Result<worker::Worker> {
+        worker::Worker::spawn(
+            &self.program,
+            &self.base,
+            #[cfg(windows)]
+            &self.job,
+        )
+    }
+
+    fn take_worker(&self) -> Result<worker::Worker> {
+        if let Some(worker) = self.workers.lock_recover().pop()
+            && worker.is_alive()
+        {
+            return Ok(worker);
+        }
+        self.spawn_worker()
+    }
+
+    fn return_worker(&self, worker: worker::Worker) {
+        if !worker.is_alive() || self.shutting_down.load(Ordering::Relaxed) {
+            worker.shutdown();
+            return;
+        }
+        let mut pool = self.workers.lock_recover();
+        if pool.len() < MAX_IDLE_WORKERS {
+            pool.push(worker);
+        } else {
+            drop(pool);
+            worker.shutdown();
+        }
+    }
+
+    fn shutdown_workers(&self) {
+        let workers = std::mem::take(&mut *self.workers.lock_recover());
+        for worker in workers {
+            worker.shutdown();
+        }
+    }
+
     fn serve(self, mut input: impl BufRead) -> Result<()> {
         let server = Arc::new(self);
+        server.prewarm_worker();
         let mut calls: Vec<JoinHandle<()>> = Vec::new();
         let mut line = Vec::new();
         loop {
@@ -282,12 +359,14 @@ impl Server {
         }
         // The end of stdin is the client leaving: nobody reads an answer any
         // more, so the running commands are stopped instead of waited for.
+        server.shutting_down.store(true, Ordering::Relaxed);
         for cancelled in server.calls.lock_recover().values() {
             cancelled.store(true, Ordering::Relaxed);
         }
         for call in calls {
             let _ = call.join();
         }
+        server.shutdown_workers();
         Ok(())
     }
 
@@ -410,10 +489,11 @@ impl Server {
         let mut failed = false;
         let mut started_play = false;
         let mut started_recording = false;
+        let mut worker: Option<worker::Worker> = None;
         for (index, (raw_args, step_stdin)) in steps.iter().enumerate() {
             let args = with_step_place(raw_args, arguments.place.as_deref());
             let input = step_stdin.as_deref().or(arguments.stdin.as_deref());
-            let step = self.run_step(&args, input, &cwd, cancelled);
+            let step = self.run_step(&mut worker, &args, input, &cwd, cancelled);
             if !step.failed {
                 if step_started_new_play(&args, &step.text) {
                     started_play = true;
@@ -446,7 +526,7 @@ impl Server {
                         })
                     {
                         let end_args = with_step_place(end_raw, arguments.place.as_deref());
-                        let cleanup = self.run_step(&end_args, None, &cwd, cancelled);
+                        let cleanup = self.run_step(&mut worker, &end_args, None, &cwd, cancelled);
                         if !cleanup.text.is_empty() {
                             content.push(text_content(format!(
                                 "cleanup (`re`) ran because this batch started recording:\n{}",
@@ -460,7 +540,7 @@ impl Server {
                         })
                     {
                         let stop_args = with_step_place(stop_raw, arguments.place.as_deref());
-                        let cleanup = self.run_step(&stop_args, None, &cwd, cancelled);
+                        let cleanup = self.run_step(&mut worker, &stop_args, None, &cwd, cancelled);
                         if !cleanup.text.is_empty() {
                             content.push(text_content(format!(
                                 "cleanup (`play -x`) ran because this batch started Play:\n{}",
@@ -471,6 +551,9 @@ impl Server {
                 }
                 break;
             }
+        }
+        if let Some(worker) = worker {
+            self.return_worker(worker);
         }
         let arg_lists: Vec<Vec<String>> = steps.into_iter().map(|(args, _)| args).collect();
         if !failed
@@ -483,6 +566,53 @@ impl Server {
     }
 
     fn run_step(
+        &self,
+        worker: &mut Option<worker::Worker>,
+        args: &[String],
+        input: Option<&str>,
+        cwd: &Path,
+        cancelled: &AtomicBool,
+    ) -> Step {
+        if !self.use_workers || !worker::uses_persistent_worker(args) {
+            if worker::is_update_command(args) {
+                if let Some(active) = worker.take() {
+                    active.shutdown();
+                }
+                self.shutdown_workers();
+            }
+            return self.run_step_subprocess(args, input, cwd, cancelled);
+        }
+        for attempt in 0..2 {
+            let active = match worker.as_mut() {
+                Some(active) if active.is_alive() => active,
+                _ => {
+                    *worker = None;
+                    let Ok(spawned) = (if attempt == 0 {
+                        self.take_worker()
+                    } else {
+                        self.spawn_worker()
+                    }) else {
+                        return self.run_step_subprocess(args, input, cwd, cancelled);
+                    };
+                    worker.insert(spawned)
+                }
+            };
+            match active.run_step(args, input, cwd, cancelled) {
+                worker::WorkerRun::Completed(step) => {
+                    if !active.is_alive() {
+                        *worker = None;
+                    }
+                    return step;
+                }
+                worker::WorkerRun::BrokenBeforeStart => {
+                    *worker = None;
+                }
+            }
+        }
+        self.run_step_subprocess(args, input, cwd, cancelled)
+    }
+
+    fn run_step_subprocess(
         &self,
         args: &[String],
         input: Option<&str>,
@@ -951,7 +1081,12 @@ mod tests {
         } else {
             ("sleep", json!(["60"]))
         };
-        let server = Server::new(PathBuf::from(program), std::env::current_dir().unwrap()).unwrap();
+        let server = Server::with_workers(
+            PathBuf::from(program),
+            std::env::current_dir().unwrap(),
+            false,
+        )
+        .unwrap();
         let call = json!({
             "jsonrpc": "2.0",
             "id": 1,

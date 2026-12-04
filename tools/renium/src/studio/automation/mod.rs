@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 use std::fs;
-use std::io::{self, Read};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -72,8 +72,7 @@ pub(crate) fn execute_luau_command(mut args: ExecuteLuauArgs) -> Result<()> {
     }
     if args.code.as_deref() == Some("-") || args.file.as_deref() == Some(std::path::Path::new("-"))
     {
-        let mut code = String::new();
-        io::stdin().read_to_string(&mut code)?;
+        let code = crate::app::context::read_stdin_to_string()?;
         args.code = Some(code.trim_start_matches('\u{feff}').to_string());
         args.file = None;
     }

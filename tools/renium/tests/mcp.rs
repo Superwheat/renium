@@ -194,6 +194,74 @@ fn a_failed_step_stops_the_queue() {
 }
 
 #[test]
+fn persistent_worker_isolates_per_step_stdin_fields_and_cwd() {
+    let scratch = Scratch::new("worker-isolation");
+    let dir_a = scratch.0.join("proj_a");
+    let dir_b = scratch.0.join("proj_b");
+    fs::create_dir_all(&dir_a).unwrap();
+    fs::create_dir_all(&dir_b).unwrap();
+    fs::write(dir_a.join("a.luau"), "return 1\n").unwrap();
+    fs::write(dir_b.join("b.luau"), "return 2\n").unwrap();
+
+    let mut server = Server::start(&scratch);
+    let batch = server.call(json!({
+        "steps": [
+            ["--version"],
+            {"args": ["--fields", "ok", "ck", "-"], "stdin": "return 1\n"},
+            {"args": ["ck", "-"], "stdin": "return 2\n"},
+            {"args": ["ck", "-"], "stdin": "local = broken\n"},
+            {"args": ["ck", "-"], "stdin": "return 3\n"}
+        ]
+    }));
+    assert_eq!(batch["isError"], true, "{batch}");
+    let content = batch["content"].as_array().unwrap();
+    assert_eq!(content.len(), 5, "{batch}");
+    let text = |index: usize| content[index]["text"].as_str().unwrap();
+    assert!(text(0).contains(VERSION), "{batch}");
+
+    let step1: Value = serde_json::from_str(text(1)).unwrap();
+    assert_eq!(
+        step1,
+        json!({"ok": true}),
+        "step 1 should project --fields ok"
+    );
+
+    let step2: Value = serde_json::from_str(text(2)).unwrap();
+    assert_eq!(step2["ok"], true, "{step2}");
+    assert_eq!(
+        step2["checked"], 1,
+        "step 2 must not inherit --fields from step 1: {step2}"
+    );
+
+    let step3: Value = serde_json::from_str(text(3)).unwrap();
+    assert_eq!(
+        step3["ok"], false,
+        "step 3 must read its own broken stdin: {step3}"
+    );
+    assert_eq!(
+        text(4),
+        "step 4 failed; the 1 after it did not run",
+        "{batch}"
+    );
+
+    let recovered = server.call(json!({"args": ["ck", "-"], "stdin": "return 3\n"}));
+    assert_eq!(recovered["isError"], false, "{recovered}");
+    let recovered_body: Value =
+        serde_json::from_str(recovered["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        recovered_body["ok"], true,
+        "next call must recover on the same worker: {recovered_body}"
+    );
+
+    let check_a = server.call(json!({"cwd": "proj_a", "args": ["ck", "a.luau"]}));
+    assert_eq!(check_a["isError"], false, "{check_a}");
+    let check_b = server.call(json!({"cwd": "proj_b", "args": ["ck", "b.luau"]}));
+    assert_eq!(check_b["isError"], false, "{check_b}");
+    let missing_a_in_b = server.call(json!({"cwd": "proj_b", "args": ["ck", "a.luau"]}));
+    assert_eq!(missing_a_in_b["isError"], true, "{missing_a_in_b}");
+}
+
+#[test]
 fn a_failed_read_does_not_stop_the_queue() {
     let scratch = Scratch::new("steps-read");
     let mut server = Server::start(&scratch);

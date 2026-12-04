@@ -211,7 +211,7 @@ fn output_is_captured() -> bool {
     CAPTURED_OUTPUT.with_borrow(Result::is_ok)
 }
 
-static FIELDS: OnceLock<Vec<String>> = OnceLock::new();
+static FIELDS: std::sync::Mutex<Option<Vec<String>>> = std::sync::Mutex::new(None);
 
 /// `--fields KEY,KEY` keeps only those keys of a printed result and of each
 /// record inside it; `error` always stays.
@@ -221,9 +221,15 @@ pub(crate) fn prime_fields(fields: &[String]) {
         .map(|field| field.trim().to_string())
         .filter(|field| !field.is_empty())
         .collect::<Vec<_>>();
-    if !fields.is_empty() {
-        let _ = FIELDS.set(fields);
-    }
+    *FIELDS.lock_recover() = (!fields.is_empty()).then_some(fields);
+}
+
+pub(crate) fn reset_for_step() {
+    LOG_LEVEL.store(3, Ordering::Relaxed);
+    YES.store(false, Ordering::Relaxed);
+    MODE.store(0, Ordering::Relaxed);
+    STREAM.store(false, Ordering::Relaxed);
+    *FIELDS.lock_recover() = None;
 }
 
 fn project_record(value: &Value, fields: &[String]) -> Value {
@@ -730,7 +736,8 @@ pub(crate) fn print_json_output(value: &Value, pretty: bool) -> Result<()> {
         value
     };
     let projected;
-    let value = if let Some(fields) = FIELDS.get() {
+    let fields = FIELDS.lock_recover().clone();
+    let value = if let Some(fields) = fields.as_deref() {
         projected = project_fields(value, fields);
         &projected
     } else {
@@ -754,8 +761,9 @@ pub(crate) struct JsonParts {
 /// None where `print_json_output` needs its result whole: one that is
 /// captured, projected by `--fields`, or a line of an automation process.
 pub(crate) fn json_parts(pretty: bool) -> Option<JsonParts> {
-    let whole =
-        output_is_captured() || FIELDS.get().is_some() || crate::app::context::automation_stdio();
+    let whole = output_is_captured()
+        || FIELDS.lock_recover().is_some()
+        || crate::app::context::automation_stdio();
     (!whole).then(|| JsonParts {
         text_mode: MODE.load(Ordering::Relaxed) == 0,
         pretty: global_pretty_output(pretty) && !STREAM.load(Ordering::Relaxed),
@@ -845,32 +853,42 @@ fn trim_store_edit_result(value: &mut Value) {
     }
 }
 
-static PROJECT_PREFIXES: OnceLock<Vec<String>> = OnceLock::new();
+static PROJECT_PREFIXES: std::sync::Mutex<Option<(std::path::PathBuf, Vec<String>)>> =
+    std::sync::Mutex::new(None);
 
-fn project_prefixes() -> &'static [String] {
-    PROJECT_PREFIXES.get_or_init(|| {
-        let Ok(dir) = std::env::current_dir() else {
-            return Vec::new();
-        };
-        let text = dir
-            .to_string_lossy()
-            .trim_end_matches(['\\', '/'])
-            .to_string();
-        let mut prefixes = vec![format!("{text}\\"), format!("{text}/")];
-        let forward = text.replace('\\', "/");
-        if forward != text {
-            prefixes.push(format!("{forward}/"));
-        }
-        prefixes
-    })
+fn project_prefixes() -> Vec<String> {
+    let Ok(dir) = std::env::current_dir() else {
+        return Vec::new();
+    };
+    let mut cached = PROJECT_PREFIXES.lock_recover();
+    if let Some((cached_dir, prefixes)) = cached.as_ref()
+        && cached_dir == &dir
+    {
+        return prefixes.clone();
+    }
+    let text = dir
+        .to_string_lossy()
+        .trim_end_matches(['\\', '/'])
+        .to_string();
+    let mut prefixes = vec![format!("{text}\\"), format!("{text}/")];
+    let forward = text.replace('\\', "/");
+    if forward != text {
+        prefixes.push(format!("{forward}/"));
+    }
+    *cached = Some((dir, prefixes.clone()));
+    prefixes
 }
 
 /// Text-mode output prints paths inside the working directory relative to it.
 fn relativize_project_paths(mut value: Value) -> Value {
-    fn visit(value: &mut Value) {
+    let prefixes = project_prefixes();
+    if prefixes.is_empty() {
+        return value;
+    }
+    fn visit(value: &mut Value, prefixes: &[String]) {
         match value {
             Value::String(text) => {
-                for prefix in project_prefixes() {
+                for prefix in prefixes {
                     if text.len() > prefix.len()
                         && text.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
                     {
@@ -882,12 +900,12 @@ fn relativize_project_paths(mut value: Value) -> Value {
                     }
                 }
             }
-            Value::Array(items) => items.iter_mut().for_each(visit),
-            Value::Object(map) => map.values_mut().for_each(visit),
+            Value::Array(items) => items.iter_mut().for_each(|item| visit(item, prefixes)),
+            Value::Object(map) => map.values_mut().for_each(|item| visit(item, prefixes)),
             _ => {}
         }
     }
-    visit(&mut value);
+    visit(&mut value, &prefixes);
     value
 }
 
