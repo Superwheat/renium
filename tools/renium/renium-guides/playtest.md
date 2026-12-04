@@ -14,20 +14,23 @@ One-client checks (UI, HUD, menus, a single car) use ordinary Play: `rbx play -s
 
 ```powershell
 rbx status
+rbx test --push --at Workspace.Lobby.Pad --until 'shared.RoundHandler ~= nil' --server 'return shared.RoundHandler.GameState' --shot check.png   # push, restart Play, check, screenshot, surface errors, always stop
 rbx play -s                         # ordinary Play: one window
 rbx play -s --players 2             # local server and two clients
 rbx play -s --players 2 --until 'shared.RoundHandler.GameState == "InRound"'
 rbx play -s --no-ready                 # return before the players have joined
-rbx play -s --until 'shared.RoundHandler ~= nil' --console 40 --stop-after   # return the server console, then stop
+rbx play -s --until 'shared.RoundHandler ~= nil' --console 40 --shot check.png --stop-after   # return the console + screenshot, then stop
 rbx play -s --at Workspace.Lobby.Pad --until 'game.Players:GetPlayers()[1]:GetAttribute("Checkpoint") == 1' --console 20 --stop-after   # stand the player on a part first
 rbx play -s --client-until 'game.Players.LocalPlayer.PlayerGui.Main.Shop.Visible' --client-result 'LUAU'   # wait on client 1, then read it
 rbx play -r                         # restart after a code change (stops, then starts the same way)
 rbx play --add-players 2            # join churn: 2 more clients join the running test (8 max); returns their names
 rbx play --leave -p 2               # the server kicks client 2's player (PlayerRemoving fires) and closes its window
 rbx cs --wait 30                    # block until a Studio is connected
-rbx play -x
+rbx play -x                         # stops Play and surfaces any server/client console errors automatically (silent when clean)
 rbx play --kill-orphans             # close test windows whose Edit window was closed or restarted
 ```
+
+`rbx test` is the one-shot playtest wrapper: it starts Play (restarting when `--push` or `-r` is given), waits on `--until` / `--client-until` / `--until-console`, evaluates `--server` / `--client` chunks, captures `--shot` (returned inline as an image via `rbx mcp`), surfaces server and client console errors with local `.luau` source lines (`-> file:line | code`), and always stops Play even if a wait fails (`--keep-open` leaves it running). `rbx play -x` and `rbx play --stop-after` also collect console errors automatically before stopping (omitting them when there are none; `--errors` prints empty sections too).
 
 Across add/leave cycles the play server's `Stats.InstanceCount` grows by about 300 per cycle while `#game:GetDescendants()` and memory stay flat (measured over three cycles): those are engine-side objects outside the DataModel that Studio's test server keeps per client that ever connected, not a game leak. Judge leaks by DataModel counts and `rbx perf heap`, not by InstanceCount.
 

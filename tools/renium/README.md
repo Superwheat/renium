@@ -29,9 +29,11 @@ to retry or `rbx dp` to discard.
 Without Live Sync, push only what you changed:
 
 ```powershell
-rbx ps src/ServerScriptService/Main.server.luau --verify-sources
+rbx ps src/ServerScriptService/Main.server.luau
 rbx rev --sync latest
 ```
+
+Every script push verifies all pushed script sources automatically.
 
 A push with no paths reconciles the whole place and can remove content that exists
 only in Studio.
@@ -95,12 +97,13 @@ runs only after you approve that exact operation, and each approval works once.
 ## Studio and playtests
 
 ```powershell
+rbx test --push --until 'shared.Ready' --server 'return shared.State' --shot check.png
 rbx play -s --players 2
 rbx lc "return game.Players.LocalPlayer.Name" 1
 ```
 
-`play -s --players 2` starts a local server with two clients, and `play -x` stops
-the test. `l` runs Luau in Edit or on the server during Play, and `lc` runs it on
+`test` runs a one-shot playtest (optional `--push`, waits, `--server`/`--client` checks, `--shot`, automatic console error reporting with local `.luau` source lines, and guaranteed Play stop). `play -s --players 2` starts a local server with two clients, and `play -x` stops
+the test (surfacing any console errors automatically). `l` runs Luau in Edit or on the server during Play, and `lc` runs it on
 a client. `co` reads a console, `wait` waits for a Luau condition, `inp` sends keys
 and clicks, and `sc` and `rs` capture screenshots and recordings, all without
 taking focus. `ro` reopens the remembered place and `so` opens a file, also without

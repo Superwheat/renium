@@ -46,7 +46,7 @@ An unfiltered push reconciles the entire place and can remove Studio-only conten
 
 Pulls restore read-only `.renium` link mirrors from their saved packages (`readOnlyLinksRestored` lists them; a difference does not tell which copy is newer). Push the link path to apply the package in Studio, or edit the source and run `lk`. Restores are not user edits in Live Sync. `ps --override-packages` bypasses push protection; a later pull restores the package again. See [links](links.md) for stray files.
 
-`ps --verify` compares script sources and pushes nothing (`sourceVerifyErrors` lists mismatches; all scripts without paths). A push of up to 25 changed scripts reads them back on its own (`sourceVerified`, `verified: true`); `ps --verify-sources` forces that for larger pushes. Reads of `Instance.Source` are no substitute: an open ScriptDocument can differ.
+`ps --verify` compares script sources and pushes nothing (`sourceVerifyErrors` lists mismatches; all scripts without paths). Every script push verifies all pushed script sources automatically (`sourceVerified`, `verified: true`); `--verify-sources` is accepted for compatibility but no longer needed. Reads of `Instance.Source` are no substitute: an open ScriptDocument can differ.
 
 Place- and experience-level settings controlled by Roblox Game Settings / Creator Dashboard (such as `Players.MaxPlayers`, `PreferredPlayers`, permissions, and API access) are not applied from `.rbxl` or `.renium` files on live servers; configure them on the Creator Dashboard or via `rbx oc` (for example `rbx oc place update`). Exports and comparisons keep whatever Studio last wrote.
 
