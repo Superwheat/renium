@@ -196,6 +196,9 @@ pub(super) fn cached_manifest_status() -> (Option<SignedUpdateManifest>, bool) {
         return (None, false);
     };
     let fresh = is_fresh(&cache);
+    if cache.error.is_some() {
+        return (None, fresh);
+    }
     (cache.manifest, fresh)
 }
 
@@ -204,11 +207,12 @@ fn write_cache(cache: &Cache) -> Result<()> {
 }
 
 fn cached_manifest(cache: Cache) -> Result<SignedUpdateManifest> {
-    cache.manifest.with_context(|| {
-        cache
-            .error
-            .unwrap_or_else(|| "The last Renium update check failed".to_string())
-    })
+    if let Some(error) = cache.error {
+        bail!("{error}");
+    }
+    cache
+        .manifest
+        .context("The last Renium update check failed")
 }
 
 fn acquire_lock() -> Result<Lock> {
@@ -350,5 +354,26 @@ mod reservation_tests {
                 .unwrap()
                 .is_some()
         );
+    }
+
+    #[test]
+    fn cached_manifest_fails_when_last_check_errored_even_with_previous_manifest() {
+        let manifest = SignedUpdateManifest {
+            payload: super::super::UpdatePayload {
+                schema_version: 1,
+                version: "0.6.12".to_string(),
+                components: Default::default(),
+            },
+            signature: "sig".to_string(),
+        };
+        let cache = Cache {
+            schema_version: 2,
+            checked_at_unix_ms: current_millis(),
+            etag: Some("\"old\"".to_string()),
+            manifest: Some(manifest),
+            error: Some("GitHub release check returned HTTP 503".to_string()),
+        };
+        let error = cached_manifest(cache).err().expect("error entry must fail");
+        assert!(error.to_string().contains("HTTP 503"), "{error:#}");
     }
 }

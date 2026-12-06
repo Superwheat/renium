@@ -451,3 +451,44 @@ fn install_registers_claude_code_and_codex_once_and_uninstall_restores_them() {
     assert_eq!(fs::read_to_string(&claude_path).unwrap(), claude);
     assert_eq!(fs::read_to_string(&codex_path).unwrap(), codex);
 }
+
+#[test]
+fn non_tty_cli_error_stderr_is_pure_json_even_in_agent_shell() {
+    let scratch = Scratch::new("stderr-json");
+    let checked = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    fs::create_dir_all(scratch.0.join("Renium")).unwrap();
+    fs::write(
+        scratch.0.join("Renium").join("update-check.json"),
+        json!({"schemaVersion": 2, "checkedAtUnixMs": checked, "error": "not checked in tests"})
+            .to_string(),
+    )
+    .unwrap();
+    let output = scratch
+        .command(&[
+            "oc",
+            "place",
+            "history",
+            "--place-id",
+            "1",
+            "--key-env",
+            "RENIUM_MISSING_TEST_KEY",
+        ])
+        .env("CLAUDECODE", "1")
+        .env_remove("RENIUM_MISSING_TEST_KEY")
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let parsed: Value = serde_json::from_str(stderr.trim())
+        .unwrap_or_else(|error| panic!("stderr must be pure JSON ({error}): {stderr:?}"));
+    assert_eq!(parsed["ok"], json!(false), "{parsed}");
+    assert!(
+        parsed["error"]
+            .as_str()
+            .is_some_and(|text| !text.is_empty()),
+        "{parsed}"
+    );
+}

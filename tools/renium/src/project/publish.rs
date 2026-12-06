@@ -24,6 +24,10 @@ const LIVE_SYNC_SETTLE_SECONDS: f64 = 20.0;
 const STUDIO_PUBLISH_ACTION: &str = "publishToRobloxAction";
 #[cfg(any(windows, target_os = "macos"))]
 const STUDIO_PUBLISH_WAIT: Duration = Duration::from_secs(600);
+#[cfg(any(windows, target_os = "macos", test))]
+const STUDIO_PUBLISH_VERSION_GRACE: Duration = Duration::from_secs(2);
+#[cfg(any(windows, target_os = "macos"))]
+const STUDIO_PUBLISH_HISTORY_WAIT: Duration = Duration::from_secs(3);
 
 #[derive(Args)]
 #[command(group = clap::ArgGroup::new("publish_target").args(["open_cloud", "publish_as"]).multiple(true))]
@@ -565,6 +569,11 @@ fn publish_with_studio_action(
             "Studio refused SavePlaceAsync and the log of Studio process {pid} could not be found to confirm its Publish command, so it was not run"
         )
     })?;
+    let before_published =
+        studio_publish_history_identity(context).and_then(|(identity, place_id)| {
+            let history = cloud::place_history_page(identity, cloud::DEFAULT_KEY_ENV, place_id)?;
+            Some(published_version_after(&history, None))
+        });
     let started = SystemTime::now();
     let outcome = crate::studio::native::serializer::trigger_studio_action(
         pid,
@@ -581,6 +590,9 @@ fn publish_with_studio_action(
         )
     })?;
     let published = wait_for_studio_publish(&log, started, STUDIO_PUBLISH_WAIT)?;
+    let version = published
+        .version
+        .or_else(|| read_back_published_version(context, before_published));
     Ok(json!({
         "ok": true,
         "published": true,
@@ -592,7 +604,7 @@ fn publish_with_studio_action(
         "placeId": context.place_id,
         "window": outcome.window_title,
         "actionMatches": outcome.found,
-        "versionNumber": published.version,
+        "versionNumber": version,
         "url": format!("https://www.roblox.com/games/{}", context.place_id.unwrap_or_default()),
     }))
 }
@@ -785,6 +797,47 @@ fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
 }
 
 #[cfg(any(windows, target_os = "macos", test))]
+fn published_version_after(history: &Value, previous: Option<u64>) -> Option<u64> {
+    cloud::place_versions(history)
+        .into_iter()
+        .find(|(version, published)| *published && previous.is_none_or(|prev| *version > prev))
+        .map(|(version, _)| version)
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+fn studio_publish_history_identity(context: &BoundContext) -> Option<(cloud::CloudIdentity, i64)> {
+    let place_id = context.place_id.filter(|&id| id > 0)?;
+    Some((
+        cloud::CloudIdentity {
+            game_id: context.game_id.filter(|&id| id > 0),
+            place_id: Some(place_id),
+        },
+        place_id,
+    ))
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+fn read_back_published_version(
+    context: &BoundContext,
+    before_published: Option<Option<u64>>,
+) -> Option<u64> {
+    let previous = before_published?;
+    let (identity, place_id) = studio_publish_history_identity(context)?;
+    let deadline = Instant::now() + STUDIO_PUBLISH_HISTORY_WAIT;
+    loop {
+        if let Some(history) = cloud::place_history_page(identity, cloud::DEFAULT_KEY_ENV, place_id)
+            && let Some(version) = published_version_after(&history, previous)
+        {
+            return Some(version);
+        }
+        if Instant::now() >= deadline {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+}
+
+#[cfg(any(windows, target_os = "macos", test))]
 // Windows leaves a log's modified time stale while Studio holds it open, so
 // the log is re-read and only the timestamps inside the lines decide.
 fn wait_for_studio_publish(
@@ -792,8 +845,26 @@ fn wait_for_studio_publish(
     since: SystemTime,
     limit: Duration,
 ) -> Result<StudioPublishReport> {
+    wait_for_studio_publish_with_grace(
+        log,
+        since,
+        limit,
+        STUDIO_PUBLISH_VERSION_GRACE,
+        Duration::from_millis(200),
+    )
+}
+
+#[cfg(any(windows, target_os = "macos", test))]
+fn wait_for_studio_publish_with_grace(
+    log: &Path,
+    since: SystemTime,
+    limit: Duration,
+    version_grace: Duration,
+    poll: Duration,
+) -> Result<StudioPublishReport> {
     let deadline = Instant::now() + limit;
     let mut version = None;
+    let mut succeeded_at: Option<Instant> = None;
     loop {
         let mut succeeded = false;
         let bytes = fs::read(log).with_context(|| format!("Could not read {}", log.display()))?;
@@ -811,7 +882,15 @@ fn wait_for_studio_publish(
             }
         }
         if succeeded {
-            return Ok(StudioPublishReport { version });
+            if version.is_some() {
+                return Ok(StudioPublishReport { version });
+            }
+            let first = *succeeded_at.get_or_insert_with(Instant::now);
+            if first.elapsed() >= version_grace || Instant::now() >= deadline {
+                return Ok(StudioPublishReport { version });
+            }
+            std::thread::sleep(poll);
+            continue;
         }
         ensure!(
             Instant::now() < deadline,
@@ -1211,6 +1290,61 @@ mod tests {
                 .is_some_and(|error| error.to_string().contains("reported no result"))
         );
         let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn studio_publish_watcher_waits_briefly_for_trailing_version_note() {
+        let directory = std::env::temp_dir().join(format!(
+            "renium-publish-version-grace-{}",
+            crate::app::timing::current_millis()
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        let log = directory.join("0.749_Studio_last.log");
+        let since = humantime_parse("2026-09-22T13:15:10.000Z").unwrap();
+        std::fs::write(
+            &log,
+            "2026-09-22T13:15:11.100Z,1.0,a8fc,6,Debug [FLog::PublishSessionStateController] Go to PublishSuccessful\n",
+        )
+        .unwrap();
+        let writer_log = log.clone();
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(60));
+            let mut file = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&writer_log)
+                .unwrap();
+            use std::io::Write;
+            writeln!(
+                file,
+                "2026-09-22T13:15:11.400Z,1.4,0b4c,6,Info [FLog::CreatorOutput] Add publish notes to v321"
+            )
+            .unwrap();
+        });
+        let report = wait_for_studio_publish_with_grace(
+            &log,
+            since,
+            Duration::from_secs(5),
+            Duration::from_secs(1),
+            Duration::from_millis(20),
+        )
+        .unwrap();
+        writer.join().unwrap();
+        assert_eq!(report.version, Some(321));
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn published_version_after_picks_newest_published_version_only() {
+        let history = json!({
+            "placeVersions": [
+                {"version": 105, "isPublished": false},
+                {"version": 104, "isPublished": true},
+                {"version": 103, "isPublished": true},
+            ]
+        });
+        assert_eq!(published_version_after(&history, Some(103)), Some(104));
+        assert_eq!(published_version_after(&history, Some(104)), None);
+        assert_eq!(published_version_after(&history, None), Some(104));
     }
 
     #[test]

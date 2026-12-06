@@ -48,6 +48,8 @@ pub enum UpdateCommand {
 pub struct UpdateCheckArgs {
     #[arg(long, default_value = DEFAULT_UPDATE_MANIFEST)]
     pub manifest: String,
+    #[arg(long)]
+    pub json: bool,
 }
 
 #[derive(Args)]
@@ -695,7 +697,11 @@ pub fn run_update(args: UpdateArgs) -> Result<()> {
                     manifest.payload.version
                 ),
             };
-            crate::app::output::emit_global_output(&response, &text)
+            if args.json {
+                crate::app::output::print_json_output(&response, false)
+            } else {
+                crate::app::output::emit_global_output(&response, &text)
+            }
         }
         UpdateCommand::Apply(args) => {
             if delegate_extension_owned_update(&args)? {
@@ -703,7 +709,9 @@ pub fn run_update(args: UpdateArgs) -> Result<()> {
             }
             let lifecycle_lock = acquire_lifecycle_lock()?;
             recover_running_core_install()?;
-            if let Some(version) = recover_pending_update_transaction(&lifecycle_lock)? {
+            if let Some(version) =
+                recover_pending_update_transaction(&lifecycle_lock, &args.manifest)?
+            {
                 return crate::app::output::emit_global_output(
                     &json!({
                         "ok": true,
@@ -879,9 +887,51 @@ fn newer_than_running(version: &str) -> bool {
     )
 }
 
+pub(crate) fn advice_silenced() -> bool {
+    env_truthy(env::var_os("RENIUM_NO_ADVICE").as_deref())
+}
+
+fn env_truthy(value: Option<&std::ffi::OsStr>) -> bool {
+    let Some(value) = value else {
+        return false;
+    };
+    let trimmed = value.to_string_lossy();
+    let trimmed = trimmed.trim();
+    !trimmed.is_empty()
+        && !matches!(
+            trimmed.to_ascii_lowercase().as_str(),
+            "0" | "false" | "no" | "off"
+        )
+}
+
+pub(crate) fn can_emit_stderr_advice() -> bool {
+    !advice_silenced()
+        && !crate::app::output::global_json_output()
+        && std::io::stderr().is_terminal()
+}
+
+pub(crate) fn format_update_notice(version: &str) -> String {
+    format!(
+        "[renium] {version} is available (installed {}): run `rbx upd apply` when no Play session is running",
+        crate::app::build::VERSION
+    )
+}
+
+fn newest_update_version<'a>(candidate: &'a str, cached: Option<&'a str>) -> Option<&'a str> {
+    let best = match (
+        Version::parse(candidate).ok(),
+        cached.and_then(|version| Version::parse(version).ok()),
+    ) {
+        (Some(candidate_v), Some(cached_v)) if cached_v > candidate_v => cached?,
+        _ => candidate,
+    };
+    newer_than_running(best).then_some(best)
+}
+
 pub(crate) fn check_agent_update() {
     let (manifest, fresh) = check::cached_manifest_status();
-    if let Some(manifest) = manifest
+    if fresh
+        && let Some(manifest) = manifest
         && newer_than_running(&manifest.payload.version)
     {
         report_update_notice(&manifest.payload.version);
@@ -892,8 +942,11 @@ pub(crate) fn check_agent_update() {
 }
 
 pub(crate) fn cached_available_update() -> Option<String> {
-    check::cached_manifest_status()
-        .0
+    let (manifest, fresh) = check::cached_manifest_status();
+    if !fresh {
+        return None;
+    }
+    manifest
         .map(|manifest| manifest.payload.version)
         .filter(|version| newer_than_running(version))
 }
@@ -921,12 +974,9 @@ fn spawn_agent_update_check() {
     }
 }
 
-pub(crate) fn report_update_notice(version: &str) {
-    if UPDATE_NOTICE_PRINTED.swap(true, Ordering::Relaxed) || !std::io::stderr().is_terminal() {
-        return;
-    }
+fn claim_update_notice_slot() -> bool {
     let Ok(root) = user_data_dir() else {
-        return;
+        return false;
     };
     let stamp = root.join("update-notice.stamp");
     let now = current_millis();
@@ -934,10 +984,40 @@ pub(crate) fn report_update_notice(version: &str) {
         .ok()
         .and_then(|text| text.trim().parse::<u128>().ok());
     if !update_notice_due(last, now) {
-        return;
+        return false;
     }
     let _ = fs::create_dir_all(&root).and_then(|()| fs::write(&stamp, now.to_string()));
-    eprintln!("[renium] update available: {version}; run `rbx upd`");
+    true
+}
+
+pub(crate) fn report_update_notice(version: &str) {
+    if !can_emit_stderr_advice() {
+        return;
+    }
+    let cached = cached_available_update();
+    let Some(version) = newest_update_version(version, cached.as_deref()) else {
+        return;
+    };
+    if UPDATE_NOTICE_PRINTED.swap(true, Ordering::Relaxed) || !claim_update_notice_slot() {
+        return;
+    }
+    eprintln!("{}", format_update_notice(version));
+}
+
+pub(crate) fn take_mcp_update_notice() -> Option<String> {
+    if advice_silenced() {
+        return None;
+    }
+    let (manifest, fresh) = check::cached_manifest_status();
+    if !fresh {
+        spawn_agent_update_check();
+        return None;
+    }
+    let version = manifest?.payload.version;
+    if !newer_than_running(&version) || !claim_update_notice_slot() {
+        return None;
+    }
+    Some(format_update_notice(&version))
 }
 
 fn update_notice_due(last: Option<u128>, now: u128) -> bool {
@@ -2414,7 +2494,30 @@ fn clear_pending_update_transaction() -> Result<()> {
     Ok(())
 }
 
-fn recover_pending_update_transaction(lifecycle_lock: &LifecycleLock) -> Result<Option<String>> {
+fn prepared_plan_is_superseded(
+    phase: &str,
+    plan_version: &str,
+    current_version: &str,
+    latest_version: Option<&str>,
+) -> bool {
+    if phase != "prepared" {
+        return false;
+    }
+    let Ok(staged) = Version::parse(plan_version) else {
+        return false;
+    };
+    if Version::parse(current_version).is_ok_and(|current| staged <= current) {
+        return true;
+    }
+    latest_version
+        .and_then(|latest| Version::parse(latest).ok())
+        .is_some_and(|latest| latest > staged)
+}
+
+fn recover_pending_update_transaction(
+    lifecycle_lock: &LifecycleLock,
+    manifest_source: &str,
+) -> Result<Option<String>> {
     let path = pending_update_transaction_path()?;
     recover_file_install(&path)?;
     if !path.is_file() {
@@ -2440,6 +2543,29 @@ fn recover_pending_update_transaction(lifecycle_lock: &LifecycleLock) -> Result<
             );
         }
         return Ok(None);
+    }
+    if plan.phase == "prepared" {
+        let latest = fetch_manifest(manifest_source)
+            .ok()
+            .filter(|manifest| verify_manifest(manifest).is_ok())
+            .map(|manifest| manifest.payload.version);
+        if prepared_plan_is_superseded(
+            &plan.phase,
+            &plan.version,
+            crate::app::build::VERSION,
+            latest.as_deref(),
+        ) {
+            clear_pending_update_transaction()?;
+            if let Err(error) = fs::remove_dir_all(&plan.stage)
+                && error.kind() != std::io::ErrorKind::NotFound
+            {
+                eprintln!(
+                    "[renium] warning: failed to remove superseded update stage {}: {error}",
+                    plan.stage.display()
+                );
+            }
+            return Ok(None);
+        }
     }
     crate::project::workflows::stop_all_daemons_for_update()?;
     #[cfg(windows)]
@@ -3007,28 +3133,31 @@ pub(crate) fn report_pending_update_result() {
     }
     if owned_update_helper(&result.helper, &temp)
         && let Err(error) = fs::remove_file(&result.helper)
+        && can_emit_stderr_advice()
     {
         eprintln!(
             "[renium] warning: failed to remove update helper {}: {error}",
             result.helper.display()
         );
     }
-    if result.ok {
-        eprintln!(
-            "[renium] Renium {} finished updating {}",
-            result.version,
-            result.target.display()
-        );
-        for notice in &result.notices {
-            eprintln!("[renium] warning: {notice}");
+    if can_emit_stderr_advice() {
+        if result.ok {
+            eprintln!(
+                "[renium] Renium {} finished updating {}",
+                result.version,
+                result.target.display()
+            );
+            for notice in &result.notices {
+                eprintln!("[renium] warning: {notice}");
+            }
+        } else {
+            eprintln!(
+                "[renium] Renium {} update failed for {}: {}",
+                result.version,
+                result.target.display(),
+                result.error.as_deref().unwrap_or("unknown error")
+            );
         }
-    } else {
-        eprintln!(
-            "[renium] Renium {} update failed for {}: {}",
-            result.version,
-            result.target.display(),
-            result.error.as_deref().unwrap_or("unknown error")
-        );
     }
 }
 
@@ -3334,6 +3463,88 @@ mod result_tests {
             1_000 + UPDATE_NOTICE_INTERVAL_MS
         ));
         assert!(update_notice_due(Some(10_000), 9_999));
+    }
+
+    #[test]
+    fn prepared_update_plan_is_superseded_by_newer_or_current_version() {
+        assert!(prepared_plan_is_superseded(
+            "prepared",
+            "0.6.12",
+            "0.6.11",
+            Some("0.6.14")
+        ));
+        assert!(prepared_plan_is_superseded(
+            "prepared", "0.6.12", "0.6.12", None
+        ));
+        assert!(prepared_plan_is_superseded(
+            "prepared", "0.6.12", "0.6.14", None
+        ));
+        assert!(!prepared_plan_is_superseded(
+            "applying",
+            "0.6.12",
+            "0.6.11",
+            Some("0.6.14")
+        ));
+        assert!(!prepared_plan_is_superseded(
+            "prepared",
+            "0.6.14",
+            "0.6.12",
+            Some("0.6.14")
+        ));
+        assert!(!prepared_plan_is_superseded(
+            "prepared", "0.6.14", "0.6.12", None
+        ));
+    }
+
+    #[test]
+    fn newest_update_version_prefers_newer_cached_version() {
+        assert_eq!(
+            newest_update_version("0.6.12", Some("99.0.0")),
+            Some("99.0.0")
+        );
+        assert_eq!(
+            newest_update_version("99.0.1", Some("99.0.0")),
+            Some("99.0.1")
+        );
+        assert_eq!(
+            newest_update_version(crate::app::build::VERSION, None),
+            None
+        );
+    }
+
+    #[test]
+    fn env_truthy_handles_no_advice_values() {
+        use std::ffi::OsStr;
+        assert!(!env_truthy(None));
+        assert!(!env_truthy(Some(OsStr::new(""))));
+        assert!(!env_truthy(Some(OsStr::new("0"))));
+        assert!(!env_truthy(Some(OsStr::new("false"))));
+        assert!(!env_truthy(Some(OsStr::new("NO"))));
+        assert!(!env_truthy(Some(OsStr::new("off"))));
+        assert!(env_truthy(Some(OsStr::new("1"))));
+        assert!(env_truthy(Some(OsStr::new("true"))));
+        assert!(env_truthy(Some(OsStr::new("yes"))));
+    }
+
+    #[test]
+    fn format_update_notice_and_upd_check_json_flag() {
+        let notice = format_update_notice("99.0.0");
+        assert!(notice.contains("99.0.0 is available"), "{notice}");
+        assert!(notice.contains(crate::app::build::VERSION), "{notice}");
+        assert!(notice.contains("rbx upd apply"), "{notice}");
+        assert!(notice.contains("no Play session is running"), "{notice}");
+
+        let matches = crate::cli::command()
+            .try_get_matches_from(["rbx", "upd", "check", "--json"])
+            .expect("upd check --json parses");
+        let parsed = <crate::cli::Cli as clap::FromArgMatches>::from_arg_matches(&matches)
+            .expect("cli args");
+        match parsed.command {
+            crate::cli::Commands::Update(UpdateArgs {
+                command: Some(UpdateCommand::Check(check)),
+            }) => assert!(check.json),
+            _ => panic!("expected upd check --json"),
+        }
     }
 
     #[cfg(windows)]

@@ -5,7 +5,7 @@ use std::net::{TcpListener, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 #[cfg(unix)]
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -39,6 +39,7 @@ use crate::studio::target::place_filter;
 use crate::system::files::{absolutize_for_daemon, sanitize_ascii_identifier};
 
 const SHARED_DAEMON_START_TIMEOUT: Duration = Duration::from_secs(15);
+const DAEMON_UPDATE_CHECK_INTERVAL: Duration = Duration::from_secs(15 * 60);
 static NEXT_CONTROL_LEASE_ID: AtomicU64 = AtomicU64::new(1);
 static CONTROL_LEASE_BOOT_ID: LazyLock<String> =
     LazyLock::new(|| format!("{:x}-{:x}", current_millis(), std::process::id()));
@@ -145,7 +146,11 @@ pub(super) fn bridge_daemon(args: BridgeDaemonArgs) -> Result<()> {
         crate::studio::input::watch_auto_recovery_dialogs();
     }
     let automation_state = Arc::new(automation::State::default());
-    check_for_available_update(Arc::clone(&automation_state));
+    let update_check_running = Arc::new(AtomicBool::new(false));
+    check_for_available_update(
+        Arc::clone(&automation_state),
+        Arc::clone(&update_check_running),
+    );
     let bridge_host = normalize_loopback_host(&args.host)?;
     let ports = parse_bridge_ports(&args.bridge.ports)?;
     let (bridge, listen_metrics) =
@@ -174,11 +179,19 @@ pub(super) fn bridge_daemon(args: BridgeDaemonArgs) -> Result<()> {
         let _ = std::fs::remove_dir_all(dir.join("cache").join("play-teleport"));
     }
     let mut studio_control_check = Instant::now();
+    let mut update_check = Instant::now();
     while bridge.alive.load(Ordering::Relaxed) {
         if is_default_daemon() && studio_control_check.elapsed() >= Duration::from_secs(2) {
             let _ = crate::studio::audio::global::resume();
             let _ = crate::studio::fps::global::resume();
             studio_control_check = Instant::now();
+        }
+        if update_check.elapsed() >= DAEMON_UPDATE_CHECK_INTERVAL {
+            check_for_available_update(
+                Arc::clone(&automation_state),
+                Arc::clone(&update_check_running),
+            );
+            update_check = Instant::now();
         }
         memory::release_when_idle();
         thread::sleep(Duration::from_millis(250));
@@ -211,15 +224,25 @@ fn release_freed_memory_when_idle() {
     }
 }
 
-fn check_for_available_update(state: Arc<automation::State>) {
-    thread::spawn(move || match update::available_release_version() {
-        Ok(version) => {
-            if let Some(version) = version.as_deref() {
-                eprintln!("[renium] update available: {version}; run `rbx upd`");
+fn check_for_available_update(state: Arc<automation::State>, running: Arc<AtomicBool>) {
+    if running.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    thread::spawn(move || {
+        let _clear = crate::system::files::OnDrop::new(|| {
+            running.store(false, Ordering::Release);
+        });
+        match update::available_release_version() {
+            Ok(version) => {
+                if let Some(version) = version.as_deref()
+                    && state.available_update().as_deref() != Some(version)
+                {
+                    eprintln!("{}", update::format_update_notice(version));
+                }
+                state.set_available_update(version);
             }
-            state.set_available_update(version);
+            Err(error) => eprintln!("[renium] update check failed: {error:#}"),
         }
-        Err(error) => eprintln!("[renium] update check failed: {error:#}"),
     });
 }
 

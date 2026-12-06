@@ -562,6 +562,9 @@ impl Server {
         {
             content.push(text_content(hint.to_string()));
         }
+        if let Some(notice) = crate::app::update::take_mcp_update_notice() {
+            content.push(text_content(notice));
+        }
         Ok(tool_result(content, failed))
     }
 

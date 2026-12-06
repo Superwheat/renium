@@ -644,10 +644,14 @@ fn refresh_agent_instructions(project: Option<&Path>) {
     }
     let _span = app::profile::span("agent files refresh");
     match project::workflows::refresh_outdated_agent_instructions(project) {
-        Ok(changed) if !changed.is_empty() => eprintln!(
-            "[renium] updated {}; reread before the next Renium step",
-            changed.join(", ")
-        ),
+        Ok(changed) if !changed.is_empty() => {
+            if is_mcp_child() || update::can_emit_stderr_advice() {
+                eprintln!(
+                    "[renium] updated {}; reread before the next Renium step",
+                    changed.join(", ")
+                );
+            }
+        }
         Ok(_) => {}
         Err(error) => log_global(
             4,
@@ -707,7 +711,9 @@ fn ensure_agent_mcp_registered() {
         return;
     };
     let registration = app::mcp::register::install(&executable);
-    if let Some(notice) = format_mcp_auto_notice(&registration, &executable, has_agent_env()) {
+    if update::can_emit_stderr_advice()
+        && let Some(notice) = format_mcp_auto_notice(&registration, &executable, has_agent_env())
+    {
         eprintln!("{notice}");
     }
 }
