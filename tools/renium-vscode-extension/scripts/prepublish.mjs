@@ -3,14 +3,18 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const extensionRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const npmCommand = process.platform === "win32" ? "npm.cmd" : "npm";
-const scripts =
+const steps =
   process.env.RENIUM_PREPUBLISH_CLI_ONLY === "1"
-    ? ["sync-cli"]
-    : ["generate-automation-api", "sync-assets", "sync-cli", "compile"];
+    ? [[path.join(extensionRoot, "scripts", "sync-cli.mjs")]]
+    : [
+        [path.join(extensionRoot, "scripts", "generate-automation-api.mjs")],
+        [path.join(extensionRoot, "scripts", "sync-assets.mjs")],
+        [path.join(extensionRoot, "scripts", "sync-cli.mjs")],
+        [path.join(extensionRoot, "node_modules", "typescript", "bin", "tsc"), "-p", "."],
+      ];
 
-for (const script of scripts) {
-  const result = spawnSync(npmCommand, ["run", script], {
+for (const args of steps) {
+  const result = spawnSync(process.execPath, args, {
     cwd: extensionRoot,
     stdio: "inherit",
     windowsHide: true,
