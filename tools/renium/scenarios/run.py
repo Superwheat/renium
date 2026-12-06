@@ -1112,8 +1112,10 @@ def wait_for_shards(processes: list, stamp: str, total: int, brief: bool) -> Non
     """Waits for every shard; a brief run prints how far each shard is every
     two minutes, since its logs stay in the reports folder."""
     printed = time.monotonic()
+    poll_seconds = 0.02
     while any(process.poll() is None for _, process, _ in processes):
-        time.sleep(2)
+        time.sleep(poll_seconds)
+        poll_seconds = min(2.0, poll_seconds * 2)
         if brief and time.monotonic() - printed >= 120:
             printed = time.monotonic()
             done = [len(reported_rows(f"{stamp}-shard{shard}")) for shard, _, _ in processes]

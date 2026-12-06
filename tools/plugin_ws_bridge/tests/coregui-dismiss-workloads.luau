@@ -2,6 +2,23 @@ local fs = require("@lune/fs")
 local luau = require("@lune/luau")
 local roblox = require("@lune/roblox")
 local scheduler = require("@lune/task")
+local virtualClock = 100
+local virtualOs = setmetatable({
+	clock = function()
+		return virtualClock
+	end,
+}, { __index = os })
+local virtualTask = {
+	wait = function(seconds)
+		local step = if type(seconds) == "number" and seconds > 0 then seconds else 1 / 60
+		virtualClock += step
+		return step
+	end,
+	spawn = scheduler.spawn,
+	defer = scheduler.defer,
+	delay = scheduler.delay,
+	cancel = scheduler.cancel,
+}
 
 local Vector2 = roblox.Vector2
 local Enum = roblox.Enum
@@ -397,7 +414,7 @@ local services = {
 		IsStudio = function() return not engine.published end,
 		Heartbeat = { Wait = function()
 			engine.frame += 1
-			scheduler.wait()
+			virtualClock += 1 / 60
 		end },
 	},
 	StudioTestService = { EditModeActive = false, CanLeaveTest = function() return false end },
@@ -424,7 +441,8 @@ local RuntimeApi = luau.load(fs.readFile("tools/plugin_ws_bridge/BridgeRuntimeAp
 		workspace = services.Workspace,
 		Enum = Enum,
 		Vector2 = Vector2,
-		task = scheduler,
+		os = virtualOs,
+		task = virtualTask,
 		script = { Parent = { BridgeValueCodec = codec } },
 		require = function(module)
 			assert(module == codec)

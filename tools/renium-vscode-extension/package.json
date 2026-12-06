@@ -895,7 +895,7 @@
     "test": "npm run test:compile && node --test out-test/test/*.test.js",
     "verify": "npm run compile && npm run test",
     "watch": "tsc -p . -w",
-    "vscode:prepublish": "npm run generate-automation-api && npm run sync-assets && npm run sync-cli && npm run compile",
+    "vscode:prepublish": "node scripts/prepublish.mjs",
     "package": "npm run compile && npx --no-install vsce package -o renium.vsix"
   },
   "devDependencies": {

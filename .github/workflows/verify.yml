@@ -93,7 +93,9 @@ jobs:
 
       - name: Run CLI tests
         env:
+          CARGO_INCREMENTAL: ${{ github.event_name == 'push' && (matrix.os == 'ubuntu-latest' || matrix.os == 'macos-latest') && '1' || '0' }}
           RUST_TEST_THREADS: "8"
+          RAYON_NUM_THREADS: "2"
         run: cargo test --locked --profile fast --manifest-path tools/renium/Cargo.toml
 
       # Every run above takes the simulations through the same few seeds. The
@@ -154,6 +156,7 @@ jobs:
       - name: Run CLI tests
         env:
           RUST_TEST_THREADS: "8"
+          RAYON_NUM_THREADS: "2"
         run: cargo test --locked --profile fast --manifest-path tools/renium/Cargo.toml
 
       - name: Run plugin SDK tests
@@ -213,6 +216,7 @@ jobs:
       - name: Build and test the CLI
         env:
           RENIUM_NO_AUDIO_HELPERS: "1"
+          CARGO_INCREMENTAL: ${{ github.event_name == 'push' && '1' || '0' }}
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
           # Paths of the build machine never reach the binary or the logs.
@@ -250,7 +254,14 @@ jobs:
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
           Remove-Item -LiteralPath tools/renium-vscode-extension/bin -Recurse -Force -ErrorAction Ignore
-          npm.cmd ci --prefix tools/renium-vscode-extension
+          $extDir = "tools/renium-vscode-extension"
+          $lockHash = (Get-FileHash -LiteralPath (Join-Path $extDir "package-lock.json") -Algorithm SHA256).Hash.ToLowerInvariant()
+          $stampPath = Join-Path $extDir "node_modules/.renium-lock.sha256"
+          $currentStamp = if (Test-Path -LiteralPath $stampPath -PathType Leaf) { (Get-Content -LiteralPath $stampPath -Raw).Trim() } else { "" }
+          if (-not (Test-Path -LiteralPath (Join-Path $extDir "node_modules") -PathType Container) -or $currentStamp -ne $lockHash) {
+            npm.cmd ci --prefix $extDir
+            Set-Content -LiteralPath $stampPath -Value $lockHash -NoNewline
+          }
           npm.cmd --prefix tools/renium-vscode-extension run verify
           $vsix = Join-Path $env:RUNNER_TEMP "renium-ci.vsix"
           $env:RENIUM_PLUGIN_BUNDLE = Join-Path $env:RUNNER_TEMP "Renium.rbxm"

@@ -120,6 +120,8 @@ struct Tracker {
     /// Where Studio says it differs from a proof it no longer holds, in
     /// place of `scope`.
     answer: Option<Value>,
+    /// When set, the fixture plugin replies with an immediate bridge error.
+    fail_requests: Option<&'static str>,
 }
 
 impl Default for Tracker {
@@ -141,6 +143,7 @@ impl Default for Tracker {
             checkpoint: false,
             dirty: Vec::new(),
             answer: None,
+            fail_requests: None,
         }
     }
 }
@@ -213,35 +216,44 @@ fn fixture_runtime(
                 Some("getStudioChangeState" | "getStudioState" | "recordSyncCompletion")
             ));
             let params = &request["params"];
-            let result = {
+            let (fail_error, result) = {
                 let mut state = tracker.lock().unwrap();
-                if params["scopePushProof"] == true && params["start"] != true {
-                    state.scopes += 1;
-                } else if params["verifyPushProof"]["test"] == true {
-                    state.proofs += 1;
-                    let count = state.proofs;
-                    if let Some((_, change)) = state.late.take_if(|(at, _)| *at == count) {
-                        change(&mut state);
-                    }
-                }
-                if params["retainPushProof"]["test"] == true
-                    && state.edit_on_release
-                    && let Some((path, bytes)) = state.edit.take()
-                {
-                    fs::write(path, bytes).unwrap();
-                }
-                if params["verifyPushProof"].is_object()
-                    && let Some((path, bytes)) = state.edit_on_verify.take()
-                {
-                    fs::write(path, bytes).unwrap();
-                }
-                if method == Some("recordSyncCompletion") {
-                    json!({})
+                if let Some(error) = state.fail_requests {
+                    (Some(error), Value::Null)
                 } else {
-                    tracker_reply(&state, params, runtime)
+                    if params["scopePushProof"] == true && params["start"] != true {
+                        state.scopes += 1;
+                    } else if params["verifyPushProof"]["test"] == true {
+                        state.proofs += 1;
+                        let count = state.proofs;
+                        if let Some((_, change)) = state.late.take_if(|(at, _)| *at == count) {
+                            change(&mut state);
+                        }
+                    }
+                    if params["retainPushProof"]["test"] == true
+                        && state.edit_on_release
+                        && let Some((path, bytes)) = state.edit.take()
+                    {
+                        fs::write(path, bytes).unwrap();
+                    }
+                    if params["verifyPushProof"].is_object()
+                        && let Some((path, bytes)) = state.edit_on_verify.take()
+                    {
+                        fs::write(path, bytes).unwrap();
+                    }
+                    let result = if method == Some("recordSyncCompletion") {
+                        json!({})
+                    } else {
+                        tracker_reply(&state, params, runtime)
+                    };
+                    (None, result)
                 }
             };
-            let reply = json!({"id": request["id"], "ok": true, "result": result});
+            let reply = if let Some(error) = fail_error {
+                json!({"id": request["id"], "ok": false, "error": error})
+            } else {
+                json!({"id": request["id"], "ok": true, "result": result})
+            };
             if socket
                 .send(Message::Text(reply.to_string().into()))
                 .is_err()
@@ -4467,25 +4479,14 @@ fn reuse_verified_subset_push_hits_and_preserves_baseline_on_miss_and_error() ->
     );
     fs::remove_file(&extra_script)?;
 
-    let mut bad_ctx = fixture.context.clone();
-    bad_ctx.runtime_id = Some("missing-runtime".into());
-    bridge.verified_full_pushes.lock_recover().insert(
-        "missing-runtime".into(),
-        VerifiedFullPush {
-            connections: bridge.runtime_connection_signature("missing-runtime"),
-            input: input.clone(),
-            project: fixture.desired.clone(),
-            paths: vec![PathBuf::from("src"), PathBuf::from("instances")],
-            proof: json!({"held": true}),
-            expires: Instant::now() + Duration::from_secs(60),
-            sourcemap: None,
-            pushed_from_pull: None,
-            #[cfg(windows)]
-            relay: None,
-        },
-    );
-    let err_res =
-        reuse_verified_subset_push(&bad_ctx, bridge, &["ReplicatedStorage".into()], &args)?;
+    fixture.tracker.lock().unwrap().fail_requests = Some("simulated pre-check bridge error");
+    let err_res = reuse_verified_subset_push(
+        &fixture.context,
+        bridge,
+        &["ReplicatedStorage".into()],
+        &args,
+    )?;
+    fixture.tracker.lock().unwrap().fail_requests = None;
     assert!(
         err_res.is_none(),
         "Reconcile 3: pre-check bridge error must return Ok(None), not fail the push"
@@ -4494,7 +4495,7 @@ fn reuse_verified_subset_push_hits_and_preserves_baseline_on_miss_and_error() ->
         bridge
             .verified_full_pushes
             .lock_recover()
-            .contains_key("missing-runtime"),
+            .contains_key(runtime),
         "Reconcile 3: pre-check error must preserve the held baseline"
     );
     Ok(())

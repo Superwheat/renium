@@ -23,6 +23,13 @@ fn run(command: &mut Command, label: &str) {
     assert!(status.success(), "{label} failed");
 }
 
+fn write_if_changed(path: &Path, content: &str, label: &str) {
+    if std::fs::read_to_string(path).ok().as_deref() != Some(content) {
+        std::fs::write(path, content)
+            .unwrap_or_else(|error| panic!("failed to write {label}: {error}"));
+    }
+}
+
 fn collect_files_sorted(dir: &Path, out: &mut Vec<PathBuf>) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
@@ -803,8 +810,11 @@ fn generate_operations(out_dir: &Path) {
     source.push_str("pub static REGISTRY: &[super::Opcode] = &[\n");
     source.push_str(&entries);
     source.push_str("];\n");
-    std::fs::write(out_dir.join("operations.rs"), source)
-        .expect("failed to write generated operations");
+    write_if_changed(
+        &out_dir.join("operations.rs"),
+        &source,
+        "generated operations",
+    );
     println!("cargo:rerun-if-changed={}", path.display());
 }
 
@@ -900,8 +910,11 @@ fn generate_config_settings(out_dir: &Path) {
         .expect("failed to generate setting metadata");
     }
     source.push_str("];\n");
-    std::fs::write(out_dir.join("config_settings.rs"), source)
-        .expect("failed to write generated setting metadata");
+    write_if_changed(
+        &out_dir.join("config_settings.rs"),
+        &source,
+        "generated setting metadata",
+    );
     println!("cargo:rerun-if-changed={}", path.display());
 }
 
@@ -916,7 +929,7 @@ fn embed_windows_manifest(out_dir: &Path) {
   </application>
 </assembly>
 "#;
-    std::fs::write(&manifest_path, manifest).expect("failed to write Windows manifest");
+    write_if_changed(&manifest_path, manifest, "Windows manifest");
     println!("cargo:rustc-link-arg-bins=/MANIFEST:EMBED");
     println!(
         "cargo:rustc-link-arg-bins=/MANIFESTINPUT:{}",

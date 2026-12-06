@@ -225,8 +225,12 @@ jobs:
           $target = "${{ matrix.target }}"
           $targetArgs = if ($target) { @("--target", $target) } else { @() }
           if ("${{ matrix.skip_tests }}" -ne "true") {
+            $env:CARGO_INCREMENTAL = "1"
+            $env:RUST_TEST_THREADS = "8"
+            $env:RAYON_NUM_THREADS = "2"
             cargo test --locked --profile fast --manifest-path tools/renium/Cargo.toml @targetArgs
           }
+          $env:CARGO_INCREMENTAL = "0"
           cargo build --locked --release --bin renium --manifest-path tools/renium/Cargo.toml @targetArgs
           $binaryDir = if ($target) { "tools/renium/target/$target/release" } else { "tools/renium/target/release" }
           "RENIUM_BINARY_DIR=$binaryDir" >> $env:GITHUB_ENV
@@ -338,6 +342,7 @@ jobs:
       - name: Build release components
         env:
           RENIUM_NO_AUDIO_HELPERS: "1"
+          CARGO_INCREMENTAL: "1"
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
           $env:SOURCE_DATE_EPOCH = git log -1 --format=%ct
@@ -425,7 +430,14 @@ jobs:
           $env:RENIUM_SKIP_PLUGIN_SCHEMA_WRITE = "1"
           $output = Join-Path $env:RUNNER_TEMP "renium-extensions"
           New-Item -ItemType Directory -Path $output | Out-Null
-          npm ci --prefix tools/renium-vscode-extension
+          $extDir = "tools/renium-vscode-extension"
+          $lockHash = (Get-FileHash -LiteralPath (Join-Path $extDir "package-lock.json") -Algorithm SHA256).Hash.ToLowerInvariant()
+          $stampPath = Join-Path $extDir "node_modules/.renium-lock.sha256"
+          $currentStamp = if (Test-Path -LiteralPath $stampPath -PathType Leaf) { (Get-Content -LiteralPath $stampPath -Raw).Trim() } else { "" }
+          if (-not (Test-Path -LiteralPath (Join-Path $extDir "node_modules") -PathType Container) -or $currentStamp -ne $lockHash) {
+            npm ci --prefix $extDir
+            Set-Content -LiteralPath $stampPath -Value $lockHash -NoNewline
+          }
           $targets = @(
             @{ target = 'win32-x64'; archive = "renium-$version-windows-x64.zip"; binary = 'renium.exe' },
             @{ target = 'win32-arm64'; archive = "renium-$version-windows-arm64.zip"; binary = 'renium.exe' },
@@ -434,6 +446,7 @@ jobs:
             @{ target = 'darwin-arm64'; archive = "renium-$version-macos-arm64.zip"; binary = 'renium' },
             @{ target = 'darwin-x64'; archive = "renium-$version-macos-x64.zip"; binary = 'renium' }
           )
+          $firstTarget = $true
           foreach ($entry in $targets) {
             $target = $entry.target
             $archive = Get-ChildItem cli-artifacts -Recurse -File -Filter $entry.archive | Select-Object -First 1
@@ -462,6 +475,7 @@ jobs:
             $env:RENIUM_CLI_BUILD = $cli.FullName
             $env:RENIUM_CLI_TARGET_PLATFORM = $targetPlatform
             $env:RENIUM_CLI_TARGET_ARCH = $targetArch
+            $env:RENIUM_PREPUBLISH_CLI_ONLY = if ($firstTarget) { "" } else { "1" }
             Remove-Item -LiteralPath tools/renium-vscode-extension/bin -Recurse -Force -ErrorAction Ignore
             $vsix = Join-Path $output "renium-$version-$target.vsix"
             Push-Location tools/renium-vscode-extension
@@ -471,6 +485,7 @@ jobs:
             finally {
               Pop-Location
             }
+            $firstTarget = $false
             if (-not (Test-Path -LiteralPath $vsix -PathType Leaf)) { throw "VSIX for $target was not produced" }
           }
           "RENIUM_EXTENSIONS_DIR=$output" >> $env:GITHUB_ENV

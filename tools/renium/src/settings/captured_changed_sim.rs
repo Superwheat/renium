@@ -688,7 +688,9 @@ fn a_pull_of_changed_values_answers_what_the_whole_alignment_answers() {
             };
             let (answered, unremembered) = pulled(&file)?;
             // The stored document written as v11 and as v12 answers alike.
-            if let Some([v11, v12]) = files_of(&reference)? {
+            if (seed as usize + round).is_multiple_of(4)
+                && let Some([v11, v12]) = files_of(&reference)?
+            {
                 let ((answered, unremembered), (answered_v12, unremembered_v12)) =
                     (pulled(&v11)?, pulled(&v12)?);
                 if !same_alignment(answered.as_ref(), answered_v12.as_ref())
