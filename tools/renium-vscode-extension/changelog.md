@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.6.15 - 2026-12-06
+
+### Improvements
+
+- **Reliable agent update notices & `rbx upd check --json`:** MCP `rbx` tool calls now append a separate update-notice block (respecting the hourly cooldown and `RENIUM_NO_ADVICE=1`) whenever a freshly verified newer release is available, `rbx upd check --json` emits machine-readable JSON directly, and `RENIUM.md` states explicitly to run `rbx upd apply` when no Play session is running and reread updated guides.
+- **Team Create `rbx publish` version readback:** Studio Publish command confirmation now waits briefly after `PublishSuccessful` for Studio's trailing `Add publish notes to vN` log line and falls back to Open Cloud Place Version History inside the daemon so both `rbx publish` (`versionNumber`) and subsequent `rbx status` (`placeVersion`) reflect the newly published version.
+
+### Bug fixes
+
+- **Stop reporting or applying stale update versions:** Update checks no longer surface stale or error-cached manifest versions before refreshing, long-running daemons refresh available update status every 15 minutes instead of freezing it at startup, and `rbx upd apply` discards superseded `"prepared"` update plans when a newer release (or the current build) supersedes them.
+- **Pure JSON non-TTY `stderr` in agent shells:** Guarded startup advice lines (including the MCP shell hint) behind `!RENIUM_NO_ADVICE && !global_json_output() && stderr.is_terminal()` so scripts capturing `rbx` output inside Claude Code or other agent shells always receive pure JSON error output on `stderr`.
+- **Background Studio launch docs & diagnostics:** Clarified `RENIUM.md`, `RENIUM/advanced.md`, CLI examples, and Studio diagnosis messages to open published/Team Create places with `rbx so <ID>` / `rbx --place <ID> ro` rather than `roblox-studio:` URIs or `Start-Process`.
+
 ## 0.6.14 - 2026-12-04
 
 ### Improvements

@@ -2,6 +2,17 @@
   "schemaVersion": 1,
   "releases": [
     {
+      "reniumVersion": "0.6.15",
+      "tag": "v0.6.15",
+      "date": "2026-12-06",
+      "studioVersions": [
+        "0.749.0.7491426",
+        "0.748.0.7481526"
+      ],
+      "kind": "release",
+      "notes": "Fresh update notices (periodic daemon refresh, no stale/error cache reporting, superseded prepared-update recovery, MCP update notice block, rbx upd check --json, RENIUM_NO_ADVICE=1, explicit RENIUM.md update rule), pure JSON non-TTY CLI stderr even in agent shells, Team Create publish versionNumber and status placeVersion readback, and background Studio launch guidance fixes."
+    },
+    {
       "reniumVersion": "0.6.14",
       "tag": "v0.6.14",
       "date": "2026-12-04",

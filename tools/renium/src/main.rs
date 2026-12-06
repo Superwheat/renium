@@ -644,14 +644,10 @@ fn refresh_agent_instructions(project: Option<&Path>) {
     }
     let _span = app::profile::span("agent files refresh");
     match project::workflows::refresh_outdated_agent_instructions(project) {
-        Ok(changed) if !changed.is_empty() => {
-            if is_mcp_child() || update::can_emit_stderr_advice() {
-                eprintln!(
-                    "[renium] updated {}; reread before the next Renium step",
-                    changed.join(", ")
-                );
-            }
-        }
+        Ok(changed) if !changed.is_empty() => eprintln!(
+            "[renium] updated {}; reread before the next Renium step",
+            changed.join(", ")
+        ),
         Ok(_) => {}
         Err(error) => log_global(
             4,
