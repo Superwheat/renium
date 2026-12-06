@@ -23,6 +23,67 @@ fn run(command: &mut Command, label: &str) {
     assert!(status.success(), "{label} failed");
 }
 
+fn collect_files_sorted(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut paths: Vec<PathBuf> = entries
+        .filter_map(|entry| entry.ok().map(|e| e.path()))
+        .collect();
+    paths.sort();
+    for path in paths {
+        if path.is_dir() {
+            collect_files_sorted(&path, out);
+        } else if path.is_file() {
+            out.push(path);
+        }
+    }
+}
+
+fn native_tree_digest(extra_salt: &[&str]) -> String {
+    let mut hash = Sha256::new();
+    hash.update(env::var("TARGET").unwrap_or_default().as_bytes());
+    hash.update([0]);
+    for salt in extra_salt {
+        hash.update(salt.as_bytes());
+        hash.update([0]);
+    }
+    if let Ok(bytes) = std::fs::read("build.rs") {
+        hash.update(b"build.rs");
+        hash.update([0]);
+        hash.update(bytes);
+        hash.update([0]);
+    }
+    let mut files = Vec::new();
+    collect_files_sorted(Path::new("native"), &mut files);
+    for path in files {
+        hash.update(path.to_string_lossy().replace('\\', "/").as_bytes());
+        hash.update([0]);
+        if let Ok(bytes) = std::fs::read(&path) {
+            hash.update(bytes);
+        }
+        hash.update([0]);
+    }
+    format!("{:x}", hash.finalize())
+}
+
+fn cached_native_step(
+    out_dir: &Path,
+    key: &str,
+    digest: &str,
+    outputs: &[&Path],
+    build: impl FnOnce(),
+) {
+    let stamp = out_dir.join(format!(".native-cache-{key}.sha256"));
+    if std::fs::read_to_string(&stamp).ok().as_deref() == Some(digest)
+        && outputs.iter().all(|path| path.is_file())
+    {
+        return;
+    }
+    build();
+    let _ = std::fs::write(&stamp, digest);
+}
+
 fn compile_windows_version_resource(
     out_dir: &Path,
     stem: &str,
@@ -83,271 +144,432 @@ fn compile_windows_version_resource(
     Some(res_path)
 }
 
-fn build_windows(out_dir: &Path) {
+fn build_windows(out_dir: &Path, native_digest: &str) {
     println!("cargo:rustc-link-arg=/STACK:4194304");
-    if let Some(res) = compile_windows_version_resource(
+    let version = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.0.0".to_string());
+    let versioned_digest = native_tree_digest(&[&version]);
+    let renium_res = out_dir.join("renium.res");
+    let mut has_renium_res = renium_res.is_file();
+    cached_native_step(
         out_dir,
-        "renium",
-        "Renium CLI for Roblox Studio",
-        "renium.exe",
-        false,
-    ) {
-        println!("cargo:rustc-link-arg-bin=renium={}", res.display());
+        "win-renium-res",
+        &versioned_digest,
+        &[&renium_res],
+        || {
+            has_renium_res = compile_windows_version_resource(
+                out_dir,
+                "renium",
+                "Renium CLI for Roblox Studio",
+                "renium.exe",
+                false,
+            )
+            .is_some();
+        },
+    );
+    if has_renium_res && renium_res.is_file() {
+        println!("cargo:rustc-link-arg-bin=renium={}", renium_res.display());
     }
     let source = PathBuf::from("native").join("renium_studio_helper.cpp");
-    let output = out_dir.join("renium-studio-helper.dll");
-    let helper_res = compile_windows_version_resource(
-        out_dir,
-        "renium-studio-helper",
-        "Renium Studio Native Helper",
-        "renium-studio-helper.dll",
-        true,
-    );
-    let mut build = cc::Build::new();
-    build.cpp(true).static_crt(true);
-    let compiler = build.get_compiler();
-    let mut command = compiler.to_command();
-    command.args([
-        "/nologo",
-        "/LD",
-        "/O2",
-        "/EHsc",
-        "/std:c++20",
-        "/MT",
-        "/DUNICODE",
-        "/D_UNICODE",
-    ]);
-    command.arg(&source);
-    command.arg(format!("/Fo{}\\", out_dir.display()));
-    command.arg(format!("/Fe{}", output.display()));
-    command.args(["/link", "/INCREMENTAL:NO", "/Brepro", "user32.lib"]);
-    if let Some(res) = &helper_res {
-        command.arg(res);
-    }
-    command.arg(format!(
-        "/IMPLIB:{}",
-        out_dir.join("renium-studio-helper.lib").display()
-    ));
-    run(&mut command, "Windows Studio helper build");
     let launch_source = PathBuf::from("native").join("renium_launch_windows.cpp");
-    let launch_res = compile_windows_version_resource(
-        out_dir,
-        "renium-launch",
-        "Renium Studio Window Focus Guard",
-        "renium-launch.dll",
-        true,
-    );
-    let mut launch_command = compiler.to_command();
-    launch_command.args([
-        "/nologo",
-        "/LD",
-        "/O2",
-        "/EHsc",
-        "/std:c++20",
-        "/MT",
-        "/DUNICODE",
-        "/D_UNICODE",
-    ]);
-    launch_command.arg(&launch_source);
-    launch_command.arg(format!("/Fo{}\\", out_dir.display()));
-    launch_command.arg(format!(
-        "/Fe{}",
-        out_dir.join("renium-launch.dll").display()
-    ));
-    launch_command.args([
-        "/link",
-        "/INCREMENTAL:NO",
-        "/Brepro",
-        "user32.lib",
-        "comctl32.lib",
-    ]);
-    if let Some(res) = &launch_res {
-        launch_command.arg(res);
-    }
-    launch_command.arg(format!(
-        "/IMPLIB:{}",
-        out_dir.join("renium-launch.lib").display()
-    ));
-    run(&mut launch_command, "Windows background launch guard build");
     let audio_source = PathBuf::from("native/renium_audio_windows.cpp");
     let audio_test = PathBuf::from("native/tests/audio_windows.cpp");
-    let audio_res = compile_windows_version_resource(
-        out_dir,
-        "renium-audio",
-        "Renium Studio Audio Helper",
-        "renium-audio.dll",
-        true,
-    );
-    for (source, name, library) in [
-        (&audio_source, "renium-audio.dll", true),
-        (&audio_test, "renium-audio-test.exe", false),
-    ] {
-        let mut command = compiler.to_command();
-        command.args(["/nologo", "/O2", "/EHa", "/std:c++20", "/MT"]);
-        if library {
-            command.arg("/LD");
-        }
-        command.arg(source);
-        command.arg(format!("/Fo{}\\", out_dir.display()));
-        command.arg(format!("/Fe{}", out_dir.join(name).display()));
-        command.args([
-            "/link",
-            "/INCREMENTAL:NO",
-            "/Brepro",
-            "user32.lib",
-            "ole32.lib",
-            "uuid.lib",
-        ]);
-        if library && let Some(res) = &audio_res {
-            command.arg(res);
-        }
-        run(&mut command, "Windows process audio build");
-        println!("cargo:rerun-if-changed={}", source.display());
-    }
-    println!("cargo:rerun-if-changed=native/renium_audio_policy.h");
     let fps_source = PathBuf::from("native/renium_fps_windows.cpp");
     let fps_test = PathBuf::from("native/tests/fps_windows.cpp");
-    let fps_res = compile_windows_version_resource(
-        out_dir,
-        "renium-fps",
-        "Renium Studio FPS Helper",
-        "renium-fps.dll",
-        true,
-    );
-    for (source, name, library) in [
-        (&fps_source, "renium-fps.dll", true),
-        (&fps_test, "renium-fps-test.exe", false),
-    ] {
-        let mut command = compiler.to_command();
-        command.args(["/nologo", "/O2", "/EHsc", "/std:c++20", "/MT"]);
-        if library {
-            command.arg("/LD");
-        }
-        command.arg(source);
-        command.arg(format!("/Fo{}\\", out_dir.display()));
-        command.arg(format!("/Fe{}", out_dir.join(name).display()));
-        command.args(["/link", "/INCREMENTAL:NO", "/Brepro", "user32.lib"]);
-        if library && let Some(res) = &fps_res {
-            command.arg(res);
-        }
-        run(&mut command, "Windows Studio FPS helper build");
-        println!("cargo:rerun-if-changed={}", source.display());
-    }
-    println!("cargo:rerun-if-changed=native/renium_fps_policy.h");
     let launch_test = PathBuf::from("native/tests/launch_policy_windows.cpp");
-    let mut test_command = compiler.to_command();
-    test_command.args([
-        "/nologo",
-        "/O2",
-        "/EHsc",
-        "/std:c++20",
-        "/MT",
-        "/DUNICODE",
-        "/D_UNICODE",
-    ]);
-    test_command.arg(&launch_test);
-    test_command.arg(format!("/Fo{}\\", out_dir.display()));
-    test_command.arg(format!(
-        "/Fe{}",
-        out_dir.join("renium-launch-policy-test.exe").display()
-    ));
-    test_command.args(["/link", "/INCREMENTAL:NO", "user32.lib", "comctl32.lib"]);
-    run(
-        &mut test_command,
-        "Windows background launch regression build",
-    );
-    println!("cargo:rerun-if-changed={}", launch_test.display());
     let capture_test = PathBuf::from("native/tests/capture_context_windows.cpp");
-    let mut capture_command = compiler.to_command();
-    capture_command.args(["/nologo", "/O2", "/EHsc", "/std:c++20", "/MT"]);
-    capture_command.arg(&capture_test);
-    capture_command.arg(format!("/Fo{}\\", out_dir.display()));
-    capture_command.arg(format!(
-        "/Fe{}",
-        out_dir.join("renium-capture-context-test.exe").display()
-    ));
-    capture_command.args(["/link", "/INCREMENTAL:NO"]);
-    run(
-        &mut capture_command,
-        "Windows capture context regression build",
-    );
-    println!("cargo:rerun-if-changed={}", capture_test.display());
-    println!("cargo:rerun-if-changed=native/renium_capture_context.h");
-    println!("cargo:rerun-if-changed=native/renium_capture_roots.h");
-    println!("cargo:rerun-if-changed=native/renium_reader_mutations.h");
     let function_test = PathBuf::from("native/tests/functions_windows.cpp");
-    let mut function_test_command = compiler.to_command();
-    function_test_command.args(["/nologo", "/O2", "/EHsc", "/std:c++20", "/MT"]);
-    function_test_command.arg(&function_test);
-    function_test_command.arg(format!("/Fo{}\\", out_dir.display()));
-    function_test_command.arg(format!(
-        "/Fe{}",
-        out_dir.join("renium-functions-test.exe").display()
-    ));
-    function_test_command.args(["/link", "/INCREMENTAL:NO"]);
-    run(
-        &mut function_test_command,
-        "Windows function ABI regression build",
-    );
-    println!("cargo:rerun-if-changed={}", function_test.display());
     let signal_test = PathBuf::from("native/tests/signal_append_windows.cpp");
-    let mut signal_command = compiler.to_command();
-    signal_command.args(["/nologo", "/O2", "/EHsc", "/std:c++20", "/MT"]);
-    signal_command.arg(&signal_test);
-    signal_command.arg(format!("/Fo{}\\", out_dir.display()));
-    signal_command.arg(format!(
-        "/Fe{}",
-        out_dir.join("renium-signal-append-test.exe").display()
-    ));
-    signal_command.args(["/link", "/INCREMENTAL:NO"]);
-    run(
-        &mut signal_command,
-        "Windows signal append ownership regression build",
-    );
-    println!("cargo:rerun-if-changed={}", signal_test.display());
-    println!("cargo:rerun-if-changed=native/renium_signal_append.h");
     let allocator_engine = PathBuf::from("native/tests/allocator_engine_windows.cpp");
     let allocator_test = PathBuf::from("native/tests/allocator_windows.cpp");
-    // A private fixture directory prevents the test allocator DLL from ever
-    // being found by the CLI/helper or other native regression executables.
     let allocator_dir = out_dir.join("allocator-test");
     std::fs::create_dir_all(&allocator_dir).expect("allocator fixture directory");
-    for (source, name, library) in [
-        (&allocator_engine, "mimalloc.dll", true),
-        (&allocator_test, "renium-allocator-test.exe", false),
+
+    let compiler = cc::Build::new().cpp(true).static_crt(true).get_compiler();
+
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let output = out_dir.join("renium-studio-helper.dll");
+            cached_native_step(
+                out_dir,
+                "win-studio-helper",
+                &versioned_digest,
+                &[&output],
+                || {
+                    let helper_res = compile_windows_version_resource(
+                        out_dir,
+                        "renium-studio-helper",
+                        "Renium Studio Native Helper",
+                        "renium-studio-helper.dll",
+                        true,
+                    );
+                    let mut command = compiler.to_command();
+                    command.args([
+                        "/nologo",
+                        "/LD",
+                        "/O2",
+                        "/EHsc",
+                        "/std:c++20",
+                        "/MT",
+                        "/DUNICODE",
+                        "/D_UNICODE",
+                    ]);
+                    command.arg(&source);
+                    command.arg(format!(
+                        "/Fo{}",
+                        out_dir.join("renium_studio_helper.obj").display()
+                    ));
+                    command.arg(format!("/Fe{}", output.display()));
+                    command.args(["/link", "/INCREMENTAL:NO", "/Brepro", "user32.lib"]);
+                    if let Some(res) = &helper_res {
+                        command.arg(res);
+                    }
+                    command.arg(format!(
+                        "/IMPLIB:{}",
+                        out_dir.join("renium-studio-helper.lib").display()
+                    ));
+                    run(&mut command, "Windows Studio helper build");
+                },
+            );
+        });
+
+        scope.spawn(|| {
+            let output = out_dir.join("renium-launch.dll");
+            cached_native_step(
+                out_dir,
+                "win-launch-guard",
+                &versioned_digest,
+                &[&output],
+                || {
+                    let launch_res = compile_windows_version_resource(
+                        out_dir,
+                        "renium-launch",
+                        "Renium Studio Window Focus Guard",
+                        "renium-launch.dll",
+                        true,
+                    );
+                    let mut launch_command = compiler.to_command();
+                    launch_command.args([
+                        "/nologo",
+                        "/LD",
+                        "/O2",
+                        "/EHsc",
+                        "/std:c++20",
+                        "/MT",
+                        "/DUNICODE",
+                        "/D_UNICODE",
+                    ]);
+                    launch_command.arg(&launch_source);
+                    launch_command.arg(format!(
+                        "/Fo{}",
+                        out_dir.join("renium_launch_windows.obj").display()
+                    ));
+                    launch_command.arg(format!("/Fe{}", output.display()));
+                    launch_command.args([
+                        "/link",
+                        "/INCREMENTAL:NO",
+                        "/Brepro",
+                        "user32.lib",
+                        "comctl32.lib",
+                    ]);
+                    if let Some(res) = &launch_res {
+                        launch_command.arg(res);
+                    }
+                    launch_command.arg(format!(
+                        "/IMPLIB:{}",
+                        out_dir.join("renium-launch.lib").display()
+                    ));
+                    run(&mut launch_command, "Windows background launch guard build");
+                },
+            );
+        });
+
+        scope.spawn(|| {
+            let output = out_dir.join("renium-audio.dll");
+            cached_native_step(
+                out_dir,
+                "win-audio-dll",
+                &versioned_digest,
+                &[&output],
+                || {
+                    let audio_res = compile_windows_version_resource(
+                        out_dir,
+                        "renium-audio",
+                        "Renium Studio Audio Helper",
+                        "renium-audio.dll",
+                        true,
+                    );
+                    let mut command = compiler.to_command();
+                    command.args(["/nologo", "/O2", "/EHa", "/std:c++20", "/MT", "/LD"]);
+                    command.arg(&audio_source);
+                    command.arg(format!(
+                        "/Fo{}",
+                        out_dir.join("renium_audio_windows.obj").display()
+                    ));
+                    command.arg(format!("/Fe{}", output.display()));
+                    command.args([
+                        "/link",
+                        "/INCREMENTAL:NO",
+                        "/Brepro",
+                        "user32.lib",
+                        "ole32.lib",
+                        "uuid.lib",
+                    ]);
+                    if let Some(res) = &audio_res {
+                        command.arg(res);
+                    }
+                    run(&mut command, "Windows process audio build");
+                },
+            );
+        });
+
+        scope.spawn(|| {
+            let output = out_dir.join("renium-fps.dll");
+            cached_native_step(
+                out_dir,
+                "win-fps-dll",
+                &versioned_digest,
+                &[&output],
+                || {
+                    let fps_res = compile_windows_version_resource(
+                        out_dir,
+                        "renium-fps",
+                        "Renium Studio FPS Helper",
+                        "renium-fps.dll",
+                        true,
+                    );
+                    let mut command = compiler.to_command();
+                    command.args(["/nologo", "/O2", "/EHsc", "/std:c++20", "/MT", "/LD"]);
+                    command.arg(&fps_source);
+                    command.arg(format!(
+                        "/Fo{}",
+                        out_dir.join("renium_fps_windows.obj").display()
+                    ));
+                    command.arg(format!("/Fe{}", output.display()));
+                    command.args(["/link", "/INCREMENTAL:NO", "/Brepro", "user32.lib"]);
+                    if let Some(res) = &fps_res {
+                        command.arg(res);
+                    }
+                    run(&mut command, "Windows Studio FPS helper build");
+                },
+            );
+        });
+
+        scope.spawn(|| {
+            let output = out_dir.join("renium-audio-test.exe");
+            cached_native_step(out_dir, "win-audio-test", native_digest, &[&output], || {
+                let mut command = compiler.to_command();
+                command.args(["/nologo", "/O2", "/EHa", "/std:c++20", "/MT"]);
+                command.arg(&audio_test);
+                command.arg(format!(
+                    "/Fo{}",
+                    out_dir.join("renium_audio_test.obj").display()
+                ));
+                command.arg(format!("/Fe{}", output.display()));
+                command.args([
+                    "/link",
+                    "/INCREMENTAL:NO",
+                    "/Brepro",
+                    "user32.lib",
+                    "ole32.lib",
+                    "uuid.lib",
+                ]);
+                run(&mut command, "Windows process audio test build");
+            });
+        });
+
+        scope.spawn(|| {
+            let output = out_dir.join("renium-fps-test.exe");
+            cached_native_step(out_dir, "win-fps-test", native_digest, &[&output], || {
+                let mut command = compiler.to_command();
+                command.args(["/nologo", "/O2", "/EHsc", "/std:c++20", "/MT"]);
+                command.arg(&fps_test);
+                command.arg(format!(
+                    "/Fo{}",
+                    out_dir.join("renium_fps_test.obj").display()
+                ));
+                command.arg(format!("/Fe{}", output.display()));
+                command.args(["/link", "/INCREMENTAL:NO", "/Brepro", "user32.lib"]);
+                run(&mut command, "Windows Studio FPS test build");
+            });
+        });
+
+        scope.spawn(|| {
+            let output = out_dir.join("renium-launch-policy-test.exe");
+            cached_native_step(
+                out_dir,
+                "win-launch-policy-test",
+                native_digest,
+                &[&output],
+                || {
+                    let mut test_command = compiler.to_command();
+                    test_command.args([
+                        "/nologo",
+                        "/O2",
+                        "/EHsc",
+                        "/std:c++20",
+                        "/MT",
+                        "/DUNICODE",
+                        "/D_UNICODE",
+                    ]);
+                    test_command.arg(&launch_test);
+                    test_command.arg(format!(
+                        "/Fo{}",
+                        out_dir.join("renium_launch_policy_test.obj").display()
+                    ));
+                    test_command.arg(format!("/Fe{}", output.display()));
+                    test_command.args(["/link", "/INCREMENTAL:NO", "user32.lib", "comctl32.lib"]);
+                    run(
+                        &mut test_command,
+                        "Windows background launch regression build",
+                    );
+                },
+            );
+        });
+
+        scope.spawn(|| {
+            let output = out_dir.join("renium-capture-context-test.exe");
+            cached_native_step(
+                out_dir,
+                "win-capture-context-test",
+                native_digest,
+                &[&output],
+                || {
+                    let mut capture_command = compiler.to_command();
+                    capture_command.args(["/nologo", "/O2", "/EHsc", "/std:c++20", "/MT"]);
+                    capture_command.arg(&capture_test);
+                    capture_command.arg(format!(
+                        "/Fo{}",
+                        out_dir.join("renium_capture_context_test.obj").display()
+                    ));
+                    capture_command.arg(format!("/Fe{}", output.display()));
+                    capture_command.args(["/link", "/INCREMENTAL:NO"]);
+                    run(
+                        &mut capture_command,
+                        "Windows capture context regression build",
+                    );
+                },
+            );
+        });
+
+        scope.spawn(|| {
+            let output = out_dir.join("renium-functions-test.exe");
+            cached_native_step(
+                out_dir,
+                "win-functions-test",
+                native_digest,
+                &[&output],
+                || {
+                    let mut function_test_command = compiler.to_command();
+                    function_test_command.args(["/nologo", "/O2", "/EHsc", "/std:c++20", "/MT"]);
+                    function_test_command.arg(&function_test);
+                    function_test_command.arg(format!(
+                        "/Fo{}",
+                        out_dir.join("renium_functions_test.obj").display()
+                    ));
+                    function_test_command.arg(format!("/Fe{}", output.display()));
+                    function_test_command.args(["/link", "/INCREMENTAL:NO"]);
+                    run(
+                        &mut function_test_command,
+                        "Windows function ABI regression build",
+                    );
+                },
+            );
+        });
+
+        scope.spawn(|| {
+            let output = out_dir.join("renium-signal-append-test.exe");
+            cached_native_step(
+                out_dir,
+                "win-signal-append-test",
+                native_digest,
+                &[&output],
+                || {
+                    let mut signal_command = compiler.to_command();
+                    signal_command.args(["/nologo", "/O2", "/EHsc", "/std:c++20", "/MT"]);
+                    signal_command.arg(&signal_test);
+                    signal_command.arg(format!(
+                        "/Fo{}",
+                        out_dir.join("renium_signal_append_test.obj").display()
+                    ));
+                    signal_command.arg(format!("/Fe{}", output.display()));
+                    signal_command.args(["/link", "/INCREMENTAL:NO"]);
+                    run(
+                        &mut signal_command,
+                        "Windows signal append ownership regression build",
+                    );
+                },
+            );
+        });
+
+        scope.spawn(|| {
+            let dll_out = allocator_dir.join("mimalloc.dll");
+            let exe_out = allocator_dir.join("renium-allocator-test.exe");
+            cached_native_step(
+                out_dir,
+                "win-allocator-test",
+                native_digest,
+                &[&dll_out, &exe_out],
+                || {
+                    for (source, name, library) in [
+                        (&allocator_engine, "mimalloc.dll", true),
+                        (&allocator_test, "renium-allocator-test.exe", false),
+                    ] {
+                        let mut command = compiler.to_command();
+                        command.args(["/nologo", "/O2", "/EHsc", "/std:c++20", "/MT"]);
+                        if library {
+                            command.arg("/LD");
+                        }
+                        command.arg(source);
+                        command.arg(format!("/Fo{}\\", allocator_dir.display()));
+                        command.arg(format!("/Fe{}", allocator_dir.join(name).display()));
+                        command.args(["/link", "/INCREMENTAL:NO", "/Brepro"]);
+                        if library {
+                            command.arg(format!(
+                                "/IMPLIB:{}",
+                                allocator_dir.join("mimalloc.lib").display()
+                            ));
+                        } else {
+                            command.arg(allocator_dir.join("mimalloc.lib"));
+                            command.arg("user32.lib");
+                        }
+                        run(&mut command, "Windows allocator ownership regression build");
+                    }
+                },
+            );
+        });
+    });
+
+    for path in [
+        audio_source.display().to_string(),
+        audio_test.display().to_string(),
+        "native/renium_audio_policy.h".to_string(),
+        fps_source.display().to_string(),
+        fps_test.display().to_string(),
+        "native/renium_fps_policy.h".to_string(),
+        launch_test.display().to_string(),
+        capture_test.display().to_string(),
+        "native/renium_capture_context.h".to_string(),
+        "native/renium_capture_roots.h".to_string(),
+        "native/renium_reader_mutations.h".to_string(),
+        function_test.display().to_string(),
+        signal_test.display().to_string(),
+        "native/renium_signal_append.h".to_string(),
+        allocator_engine.display().to_string(),
+        allocator_test.display().to_string(),
+        "native/renium_engine_allocator_windows.h".to_string(),
+        "native/renium_continuation_windows.h".to_string(),
+        "native/tests/continuation_windows.h".to_string(),
+        launch_source.display().to_string(),
+        source.display().to_string(),
+        "native/renium_studio_reader.h".to_string(),
+        "native/renium_studio_observation.h".to_string(),
+        "native/renium_studio_history.h".to_string(),
+        "native/renium_studio_terrain.h".to_string(),
+        "native/renium_terrain_observation.h".to_string(),
+        "native/renium_terrain_grid.h".to_string(),
     ] {
-        let mut command = compiler.to_command();
-        command.args(["/nologo", "/O2", "/EHsc", "/std:c++20", "/MT"]);
-        if library {
-            command.arg("/LD");
-        }
-        command.arg(source);
-        command.arg(format!("/Fo{}\\", allocator_dir.display()));
-        command.arg(format!("/Fe{}", allocator_dir.join(name).display()));
-        command.args(["/link", "/INCREMENTAL:NO", "/Brepro"]);
-        if library {
-            command.arg(format!(
-                "/IMPLIB:{}",
-                allocator_dir.join("mimalloc.lib").display()
-            ));
-        } else {
-            command.arg(allocator_dir.join("mimalloc.lib"));
-            command.arg("user32.lib");
-        }
-        run(&mut command, "Windows allocator ownership regression build");
-        println!("cargo:rerun-if-changed={}", source.display());
+        println!("cargo:rerun-if-changed={path}");
     }
-    println!("cargo:rerun-if-changed=native/renium_engine_allocator_windows.h");
-    println!("cargo:rerun-if-changed=native/renium_continuation_windows.h");
-    println!("cargo:rerun-if-changed=native/tests/continuation_windows.h");
-    println!("cargo:rerun-if-changed={}", launch_source.display());
-    println!("cargo:rerun-if-changed={}", source.display());
-    println!("cargo:rerun-if-changed=native/renium_studio_reader.h");
-    println!("cargo:rerun-if-changed=native/renium_studio_observation.h");
-    println!("cargo:rerun-if-changed=native/renium_studio_history.h");
-    println!("cargo:rerun-if-changed=native/renium_studio_terrain.h");
-    println!("cargo:rerun-if-changed=native/renium_terrain_observation.h");
-    println!("cargo:rerun-if-changed=native/renium_terrain_grid.h");
 }
 
 // The helper, launcher and shield are embedded in the CLI and must match its
@@ -362,7 +584,7 @@ fn macos_arch_flags() -> [String; 2] {
     ["-arch".to_string(), arch.to_string()]
 }
 
-fn build_macos(out_dir: &Path) {
+fn build_macos(out_dir: &Path, native_digest: &str) {
     let arch = macos_arch_flags();
     let helper_source = PathBuf::from("native").join("renium_studio_helper_macos.cpp");
     let launch_guard_source = PathBuf::from("native").join("renium_launch_macos.mm");
@@ -371,63 +593,83 @@ fn build_macos(out_dir: &Path) {
     let helper = out_dir.join("renium-studio-helper.dylib");
     let launcher = out_dir.join("renium-studio-launcher");
     let shield = out_dir.join("renium-input-shield");
-    let mut helper_command = Command::new("clang++");
-    helper_command.args(&arch);
-    helper_command.args([
-        "-dynamiclib",
-        "-O2",
-        "-std=c++20",
-        "-Wall",
-        "-Wextra",
-        "-Werror",
-        "-fvisibility=hidden",
-        "-pthread",
-        "-framework",
-        "CoreFoundation",
-        "-framework",
-        "AppKit",
-        "-framework",
-        "CoreGraphics",
-        "-framework",
-        "CoreAudio",
-        "-Wl,-dead_strip",
-        "-o",
-    ]);
-    helper_command
-        .arg(&helper)
-        .arg(&helper_source)
-        .arg(&launch_guard_source)
-        .arg("native/renium_studio_window_macos.mm")
-        .arg("native/renium_audio_macos.mm");
-    run(&mut helper_command, "macOS Studio helper build");
-    let mut launcher_command = Command::new("clang");
-    launcher_command.args(&arch);
-    launcher_command.args([
-        "-O2",
-        "-Wall",
-        "-Wextra",
-        "-Werror",
-        "-Wl,-dead_strip",
-        "-o",
-    ]);
-    launcher_command.arg(&launcher).arg(&launcher_source);
-    run(&mut launcher_command, "macOS Studio launcher build");
-    let mut shield_command = Command::new("clang");
-    shield_command.args(&arch);
-    shield_command.args([
-        "-O2",
-        "-Wall",
-        "-Wextra",
-        "-Werror",
-        "-fobjc-arc",
-        "-framework",
-        "AppKit",
-        "-framework",
-        "ApplicationServices",
-        "-o",
-    ]);
-    shield_command.arg(&shield).arg(&shield_source);
-    run(&mut shield_command, "macOS input shield build");
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            cached_native_step(out_dir, "macos-helper", native_digest, &[&helper], || {
+                let mut helper_command = Command::new("clang++");
+                helper_command.args(&arch);
+                helper_command.args([
+                    "-dynamiclib",
+                    "-O2",
+                    "-std=c++20",
+                    "-Wall",
+                    "-Wextra",
+                    "-Werror",
+                    "-fvisibility=hidden",
+                    "-pthread",
+                    "-framework",
+                    "CoreFoundation",
+                    "-framework",
+                    "AppKit",
+                    "-framework",
+                    "CoreGraphics",
+                    "-framework",
+                    "CoreAudio",
+                    "-Wl,-dead_strip",
+                    "-o",
+                ]);
+                helper_command
+                    .arg(&helper)
+                    .arg(&helper_source)
+                    .arg(&launch_guard_source)
+                    .arg("native/renium_studio_window_macos.mm")
+                    .arg("native/renium_audio_macos.mm");
+                run(&mut helper_command, "macOS Studio helper build");
+            });
+        });
+        scope.spawn(|| {
+            cached_native_step(
+                out_dir,
+                "macos-launcher",
+                native_digest,
+                &[&launcher],
+                || {
+                    let mut launcher_command = Command::new("clang");
+                    launcher_command.args(&arch);
+                    launcher_command.args([
+                        "-O2",
+                        "-Wall",
+                        "-Wextra",
+                        "-Werror",
+                        "-Wl,-dead_strip",
+                        "-o",
+                    ]);
+                    launcher_command.arg(&launcher).arg(&launcher_source);
+                    run(&mut launcher_command, "macOS Studio launcher build");
+                },
+            );
+        });
+        scope.spawn(|| {
+            cached_native_step(out_dir, "macos-shield", native_digest, &[&shield], || {
+                let mut shield_command = Command::new("clang");
+                shield_command.args(&arch);
+                shield_command.args([
+                    "-O2",
+                    "-Wall",
+                    "-Wextra",
+                    "-Werror",
+                    "-fobjc-arc",
+                    "-framework",
+                    "AppKit",
+                    "-framework",
+                    "ApplicationServices",
+                    "-o",
+                ]);
+                shield_command.arg(&shield).arg(&shield_source);
+                run(&mut shield_command, "macOS input shield build");
+            });
+        });
+    });
     println!("cargo:rerun-if-changed={}", helper_source.display());
     println!("cargo:rerun-if-changed=native/renium_audio_macos.mm");
     println!("cargo:rerun-if-changed=native/renium_studio_window_macos.mm");
@@ -441,13 +683,15 @@ fn build_macos(out_dir: &Path) {
     println!("cargo:rerun-if-changed=native/renium_signed_code_macos.h");
 }
 
-fn build_linux(out_dir: &Path) {
+fn build_linux(out_dir: &Path, native_digest: &str) {
     let source = PathBuf::from("native").join("renium_input_shield_linux.c");
     let output = out_dir.join("renium-input-shield");
-    let mut command = cc::Build::new().get_compiler().to_command();
-    command.args(["-O2", "-std=c11", "-Wall", "-Wextra", "-Werror", "-o"]);
-    command.arg(&output).arg(&source).arg("-ldl");
-    run(&mut command, "Linux input shield build");
+    cached_native_step(out_dir, "linux-shield", native_digest, &[&output], || {
+        let mut command = cc::Build::new().get_compiler().to_command();
+        command.args(["-O2", "-std=c11", "-Wall", "-Wextra", "-Werror", "-o"]);
+        command.arg(&output).arg(&source).arg("-ldl");
+        run(&mut command, "Linux input shield build");
+    });
     println!("cargo:rerun-if-changed={}", source.display());
 }
 
@@ -680,30 +924,38 @@ fn embed_windows_manifest(out_dir: &Path) {
     );
 }
 
-fn build_native_test(out_dir: &Path, name: &str, source: &Path) {
+fn build_native_test(out_dir: &Path, name: &str, source: &Path, native_digest: &str) {
     let compiler = cc::Build::new().cpp(true).static_crt(true).get_compiler();
-    let mut command = compiler.to_command();
-    if compiler.is_like_msvc() {
-        command.args(["/nologo", "/O2", "/EHsc", "/std:c++20", "/MT"]);
-        command
-            .arg(source)
-            .arg(format!("/Fo{}\\", out_dir.display()));
-        command.arg(format!(
-            "/Fe{}",
-            out_dir.join(format!("renium-{name}-test.exe")).display()
-        ));
-        command.args(["/link", "/INCREMENTAL:NO"]);
+    let output = if compiler.is_like_msvc() {
+        out_dir.join(format!("renium-{name}-test.exe"))
     } else {
-        command.args(["-O2", "-std=c++20", "-pthread"]);
-        if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
-            command.args(macos_arch_flags());
-        }
-        command
-            .arg(source)
-            .arg("-o")
-            .arg(out_dir.join(format!("renium-{name}-test")));
-    }
-    run(&mut command, "Native regression build");
+        out_dir.join(format!("renium-{name}-test"))
+    };
+    cached_native_step(
+        out_dir,
+        &format!("test-{name}"),
+        native_digest,
+        &[&output],
+        || {
+            let mut command = compiler.to_command();
+            if compiler.is_like_msvc() {
+                command.args(["/nologo", "/O2", "/EHsc", "/std:c++20", "/MT"]);
+                command.arg(source).arg(format!(
+                    "/Fo{}",
+                    out_dir.join(format!("renium-{name}-test.obj")).display()
+                ));
+                command.arg(format!("/Fe{}", output.display()));
+                command.args(["/link", "/INCREMENTAL:NO"]);
+            } else {
+                command.args(["-O2", "-std=c++20", "-pthread"]);
+                if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
+                    command.args(macos_arch_flags());
+                }
+                command.arg(source).arg("-o").arg(&output);
+            }
+            run(&mut command, "Native regression build");
+        },
+    );
     println!("cargo:rerun-if-changed={}", source.display());
     println!("cargo:rerun-if-changed=native/renium_terrain_observation.h");
     println!("cargo:rerun-if-changed=native/renium_studio_terrain.h");
@@ -727,54 +979,58 @@ fn main() {
     let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR is missing"));
     generate_operations(&out_dir);
     generate_config_settings(&out_dir);
+    let native_digest = native_tree_digest(&[]);
     let target = env::var("TARGET").expect("TARGET is missing");
     if host == target || (target_os == "macos" && host.contains("apple-darwin")) {
+        let mut tests: Vec<(&str, &Path)> = vec![
+            (
+                "terrain-observation",
+                Path::new("native/tests/terrain_observation.cpp"),
+            ),
+            (
+                "macos-task-context",
+                Path::new("native/tests/task_context_macos.cpp"),
+            ),
+            ("property-task", Path::new("native/tests/property_task.cpp")),
+        ];
         if target_os == "windows" {
-            build_native_test(
-                &out_dir,
-                "attribute-observation",
-                Path::new("native/tests/observation_windows.cpp"),
-            );
-            build_native_test(
-                &out_dir,
-                "batch-pacer",
-                Path::new("native/tests/batch_pacer_windows.cpp"),
-            );
-            build_native_test(
-                &out_dir,
-                "property-exception",
-                Path::new("native/tests/property_exception_windows.cpp"),
-            );
+            tests.extend([
+                (
+                    "attribute-observation",
+                    Path::new("native/tests/observation_windows.cpp"),
+                ),
+                (
+                    "batch-pacer",
+                    Path::new("native/tests/batch_pacer_windows.cpp"),
+                ),
+                (
+                    "property-exception",
+                    Path::new("native/tests/property_exception_windows.cpp"),
+                ),
+            ]);
         }
-        build_native_test(
-            &out_dir,
-            "terrain-observation",
-            Path::new("native/tests/terrain_observation.cpp"),
-        );
-        build_native_test(
-            &out_dir,
-            "macos-task-context",
-            Path::new("native/tests/task_context_macos.cpp"),
-        );
-        build_native_test(
-            &out_dir,
-            "property-task",
-            Path::new("native/tests/property_task.cpp"),
-        );
         if matches!(target_os.as_str(), "windows" | "macos") {
-            build_native_test(
-                &out_dir,
+            tests.push((
                 "terrain-transaction",
                 Path::new("native/tests/terrain_transaction.cpp"),
-            );
+            ));
         }
+        std::thread::scope(|scope| {
+            for (name, source) in tests {
+                let out_dir = &out_dir;
+                let native_digest = &native_digest;
+                scope.spawn(move || {
+                    build_native_test(out_dir, name, source, native_digest);
+                });
+            }
+        });
     }
     match target_os.as_str() {
         "windows" => {
-            build_windows(&out_dir);
+            build_windows(&out_dir, &native_digest);
             embed_windows_manifest(&out_dir);
         }
-        "macos" if host.contains("apple-darwin") => build_macos(&out_dir),
+        "macos" if host.contains("apple-darwin") => build_macos(&out_dir, &native_digest),
         "macos" if env::var_os("RENIUM_SKIP_MAC_HELPER_BUILD").is_some() => {
             std::fs::write(out_dir.join("renium-studio-helper.dylib"), [])
                 .expect("failed to create macOS helper placeholder");
@@ -786,7 +1042,7 @@ fn main() {
         "macos" => panic!(
             "macOS helper artifacts must be built on macOS; set RENIUM_SKIP_MAC_HELPER_BUILD=1 only for cross-target checking"
         ),
-        "linux" if host.contains("linux") => build_linux(&out_dir),
+        "linux" if host.contains("linux") => build_linux(&out_dir, &native_digest),
         "linux" if env::var_os("RENIUM_SKIP_LINUX_HELPER_BUILD").is_some() => {
             std::fs::write(out_dir.join("renium-input-shield"), [])
                 .expect("failed to create Linux input shield placeholder");

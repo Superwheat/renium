@@ -98,16 +98,18 @@ jobs:
   quality:
     name: Rust format and lints
     needs: verify-tag
-    runs-on: ["self-hosted", "Linux", "X64"]
+    runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v6
-        with:
-          clean: false
 
       - uses: dtolnay/rust-toolchain@1.95.0
         with:
           components: clippy,rustfmt
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: tools/renium
 
       - name: Check Rust quality
         run: |
@@ -192,20 +194,11 @@ jobs:
         with:
           workspaces: tools/renium
 
-      # Self-hosted workspaces keep target directories between runs, and every
-      # release leaves its predecessor's artifacts behind; wipe the cache once
-      # it passes 6 GB so it never grows without bound.
+      # Self-hosted workspaces keep target directories between runs; prune old
+      # hashed artifacts past 14 GB and only reset the whole cache past 24 GB.
       - name: Bound the build cache
         shell: pwsh
-        run: |
-          $target = "tools/renium/target"
-          if (Test-Path -LiteralPath $target) {
-            $bytes = (Get-ChildItem -LiteralPath $target -Recurse -File -Force -ErrorAction SilentlyContinue | Measure-Object -Property Length -Sum).Sum
-            if ($bytes -gt 6GB) {
-              Remove-Item -LiteralPath $target -Recurse -Force
-              "Removed a $([math]::Round($bytes / 1GB, 1)) GB build cache; this run rebuilds from scratch"
-            }
-          }
+        run: ./tools/prune-rust-cache.ps1
 
       - name: Test and build
         shell: pwsh
@@ -232,9 +225,9 @@ jobs:
           $target = "${{ matrix.target }}"
           $targetArgs = if ($target) { @("--target", $target) } else { @() }
           if ("${{ matrix.skip_tests }}" -ne "true") {
-            cargo test --locked --release --manifest-path tools/renium/Cargo.toml @targetArgs
+            cargo test --locked --profile fast --manifest-path tools/renium/Cargo.toml @targetArgs
           }
-          cargo build --locked --release --manifest-path tools/renium/Cargo.toml @targetArgs
+          cargo build --locked --release --bin renium --manifest-path tools/renium/Cargo.toml @targetArgs
           $binaryDir = if ($target) { "tools/renium/target/$target/release" } else { "tools/renium/target/release" }
           "RENIUM_BINARY_DIR=$binaryDir" >> $env:GITHUB_ENV
 
@@ -333,20 +326,11 @@ jobs:
         with:
           node-version-file: tools/renium-vscode-extension/.node-version
 
-      # Self-hosted workspaces keep target directories between runs, and every
-      # release leaves its predecessor's artifacts behind; wipe the cache once
-      # it passes 6 GB so it never grows without bound.
+      # Self-hosted workspaces keep target directories between runs; prune old
+      # hashed artifacts past 14 GB and only reset the whole cache past 24 GB.
       - name: Bound the build cache
         shell: pwsh
-        run: |
-          $target = "tools/renium/target"
-          if (Test-Path -LiteralPath $target) {
-            $bytes = (Get-ChildItem -LiteralPath $target -Recurse -File -Force -ErrorAction SilentlyContinue | Measure-Object -Property Length -Sum).Sum
-            if ($bytes -gt 6GB) {
-              Remove-Item -LiteralPath $target -Recurse -Force
-              "Removed a $([math]::Round($bytes / 1GB, 1)) GB build cache; this run rebuilds from scratch"
-            }
-          }
+        run: ./tools/prune-rust-cache.ps1
 
       # The plugin and the smoke tests only need a CLI of this commit, not the
       # published one, so this job builds its own with the verification
@@ -359,7 +343,7 @@ jobs:
           $env:SOURCE_DATE_EPOCH = git log -1 --format=%ct
           $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $HOME ".cargo" }
           $env:RUSTFLAGS = "--remap-path-prefix=$cargoHome=/cargo --remap-path-prefix=$PWD=/renium --remap-path-prefix=$HOME=/home"
-          cargo build --locked --profile fast --manifest-path tools/renium/Cargo.toml
+          cargo build --locked --profile fast --bin renium --manifest-path tools/renium/Cargo.toml
           $cli = Get-Item -LiteralPath (Join-Path $PWD "tools/renium/target/fast/renium.exe")
           $output = Join-Path $env:RUNNER_TEMP "release-output"
           # The persistent workspace keeps generated files between runs; the tag

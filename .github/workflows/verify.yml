@@ -84,20 +84,12 @@ jobs:
         with:
           node-version-file: tools/renium-vscode-extension/.node-version
 
-      # Self-hosted workspaces keep target directories between runs, and every
-      # release leaves its predecessor's artifacts behind; wipe the cache once
-      # it passes 6 GB so it never grows without bound.
+      # Self-hosted workspaces keep target directories between runs; prune old
+      # hashed artifacts past 14 GB and only reset the whole cache past 24 GB.
       - name: Bound the build cache
-        shell: bash
-        run: |
-          target="tools/renium/target"
-          if [ -d "$target" ]; then
-            kb=$(du -sk "$target" | awk '{print $1}')
-            if [ "$kb" -gt 6291456 ]; then
-              rm -rf "$target"
-              echo "Removed a $((kb / 1048576)) GB build cache; this run rebuilds from scratch"
-            fi
-          fi
+        if: ${{ github.event_name == 'push' && (matrix.os == 'ubuntu-latest' || matrix.os == 'macos-latest') }}
+        shell: pwsh
+        run: ./tools/prune-rust-cache.ps1
 
       - name: Run CLI tests
         run: cargo test --locked --profile fast --manifest-path tools/renium/Cargo.toml
@@ -149,20 +141,11 @@ jobs:
         with:
           node-version-file: tools/renium-vscode-extension/.node-version
 
-      # Self-hosted workspaces keep target directories between runs, and every
-      # release leaves its predecessor's artifacts behind; wipe the cache once
-      # it passes 6 GB so it never grows without bound.
+      # Self-hosted workspaces keep target directories between runs; prune old
+      # hashed artifacts past 14 GB and only reset the whole cache past 24 GB.
       - name: Bound the build cache
         shell: pwsh
-        run: |
-          $target = "tools/renium/target"
-          if (Test-Path -LiteralPath $target) {
-            $bytes = (Get-ChildItem -LiteralPath $target -Recurse -File -Force -ErrorAction SilentlyContinue | Measure-Object -Property Length -Sum).Sum
-            if ($bytes -gt 6GB) {
-              Remove-Item -LiteralPath $target -Recurse -Force
-              "Removed a $([math]::Round($bytes / 1GB, 1)) GB build cache; this run rebuilds from scratch"
-            }
-          }
+        run: ./tools/prune-rust-cache.ps1
 
       - name: Run CLI tests
         run: cargo test --locked --profile fast --manifest-path tools/renium/Cargo.toml
@@ -215,20 +198,11 @@ jobs:
           cache: ${{ github.event_name != 'push' && 'npm' || '' }}
           cache-dependency-path: tools/renium-vscode-extension/package-lock.json
 
-      # Self-hosted workspaces keep target directories between runs, and every
-      # release leaves its predecessor's artifacts behind; wipe the cache once
-      # it passes 6 GB so it never grows without bound.
+      # Self-hosted workspaces keep target directories between runs; prune old
+      # hashed artifacts past 14 GB and only reset the whole cache past 24 GB.
       - name: Bound the build cache
         shell: pwsh
-        run: |
-          $target = "tools/renium/target"
-          if (Test-Path -LiteralPath $target) {
-            $bytes = (Get-ChildItem -LiteralPath $target -Recurse -File -Force -ErrorAction SilentlyContinue | Measure-Object -Property Length -Sum).Sum
-            if ($bytes -gt 6GB) {
-              Remove-Item -LiteralPath $target -Recurse -Force
-              "Removed a $([math]::Round($bytes / 1GB, 1)) GB build cache; this run rebuilds from scratch"
-            }
-          }
+        run: ./tools/prune-rust-cache.ps1
 
       - name: Build and test the CLI
         env:
