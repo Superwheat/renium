@@ -526,12 +526,13 @@ fn verdict_text(observation: &Observation<'_>) -> String {
 fn failure_verdict(observation: &Observation<'_>) -> Option<String> {
     if !observation.studio_running {
         return Some(
-            "Studio is not running; open the place with `rbx so FILE` or `rbx ro`.".to_string(),
+            "Studio is not running; open the place with `rbx so FILE`, `rbx so [UNIVERSE_ID:]PLACE_ID`, or `rbx --place <ID> ro`."
+                .to_string(),
         );
     }
     if let Some((pid, reason)) = observation.open_failures.first() {
         return Some(format!(
-            "Studio (pid {pid}) could not open its place: {}. It is left at its start page; `rbx sx --terminate --pid {pid}` closes it, then check that the signed-in Studio account can edit the place and run `rbx so FILE` or `rbx ro` again.",
+            "Studio (pid {pid}) could not open its place: {}. It is left at its start page; `rbx sx --terminate --pid {pid}` closes it, then check that the signed-in Studio account can edit the place and run `rbx so FILE`, `rbx so [UNIVERSE_ID:]PLACE_ID`, or `rbx ro` again.",
             reason.trim_end_matches('.')
         ));
     }

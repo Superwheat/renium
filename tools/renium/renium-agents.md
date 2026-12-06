@@ -45,7 +45,7 @@ Fix and verify defects in requested work. Report `autoDesyncedPackages`. Publish
 ## Tools and boundaries
 
 - Pass arguments or pipe JSON/code; no payload files. Luau through a shell: write strings as `[[text]]`, not quotes.
-- Open a place once with `rbx so FILE`; `rbx ro` reopens. Never take focus or global input.
+- Open any place (local `.rbxl` or published/Team Create) ONLY with `rbx so <FILE|PLACE_ID|UNIVERSE_ID:PLACE_ID>` or `rbx --place <ID> ro` — never `Start-Process`, `roblox-studio:` URIs, or `RobloxStudioBeta.exe` directly (those bypass Renium's background launch guard and pop Studio in front of the user). Never take focus or global input.
 - No project backups: `rbx rev` restores files; Studio undo covers pushes.
 - `rbx upd` updates when asked or reported; reread guides.
 - On a Renium failure follow `RENIUM/bug-reports.md`: write, scrub private data, upload, return the ID.
