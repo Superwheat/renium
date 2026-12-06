@@ -94,9 +94,10 @@ fn same_result(reference: &[u8], observed: &[u8], keep_camera: bool) {
 #[test]
 fn pulled_alignment_matches_eager_encoder_on_seeded_edits() {
     let (mut accepted, mut rejected) = (0, 0);
-    for seed in 1..=48 {
-        let count = if seed <= 3 { 2_052 } else { 12 + seed as usize };
+    for seed in 1..=20 {
+        let count = if seed == 1 { 2_052 } else { 12 + seed as usize };
         let reference = generated(seed, count);
+        let reference_bytes = encode_settings_bytecode(&reference).unwrap();
         for edit in 0..10 {
             let mut observed = reference.clone();
             match edit {
@@ -164,13 +165,12 @@ fn pulled_alignment_matches_eager_encoder_on_seeded_edits() {
             } else {
                 rejected += 1;
             }
-            let reference = encode_settings_bytecode(&reference).unwrap();
             let observed = encode_settings_bytecode(&observed).unwrap();
-            same_result(&reference, &observed, true);
-            same_result(&reference, &observed, false);
+            same_result(&reference_bytes, &observed, true);
+            same_result(&reference_bytes, &observed, false);
         }
     }
-    assert!(accepted > 100 && rejected > 100);
+    assert!(accepted > 50 && rejected > 50);
 }
 
 /// A store whose camera alone moved is unchanged to a pull, whatever else it

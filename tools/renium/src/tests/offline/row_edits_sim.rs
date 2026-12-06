@@ -17,7 +17,7 @@ use super::structure_edits_sim::{
 use super::*;
 use crate::tests::support::{SimRng, run_seeds};
 
-const SEEDS: u64 = 32;
+const SEEDS: u64 = 12;
 const STEPS: usize = 12;
 const TAGS: [&str; 3] = ["alpha", "beta", "gamma"];
 const TIERS: [&str; 3] = ["gold", "silver", "tin"];

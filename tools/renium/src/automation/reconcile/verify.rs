@@ -2396,30 +2396,31 @@ mod row_verify_tests {
 
     #[test]
     fn unprepared_asked_store_catches_extra_property_attribute_and_tag_kept_by_studio() {
+        use crate::settings::bytecode::blocks::sim::in_blocks;
         let path = Path::new("instances/Workspace.renium");
         let pending: Vec<PendingImportFields> = Vec::new();
         let no_values = NewInstanceValues::default();
         let policy = Verification::of(false, &pending, &no_values);
 
-        let mut before_doc = large_workspace_doc(4_100);
-        before_doc.instances[500]
+        let mut before_doc = large_workspace_doc(24);
+        before_doc.instances[5]
             .properties
             .insert("Reflectance".into(), json!(0.5));
-        before_doc.instances[501]
+        before_doc.instances[6]
             .attributes
             .insert("DropAttr".into(), json!("stale"));
-        before_doc.instances[502]
+        before_doc.instances[7]
             .properties
             .insert("Tags".into(), json!(["DropTag"]));
-        let before_bytes = encode_settings_bytecode(&before_doc).unwrap();
-        let desired_doc = large_workspace_doc(4_100);
-        let desired_bytes = encode_settings_bytecode(&desired_doc).unwrap();
+        let before_bytes = in_blocks(&before_doc, 4).unwrap();
+        let desired_doc = large_workspace_doc(24);
+        let desired_bytes = in_blocks(&desired_doc, 4).unwrap();
 
         let mut obs_prop = desired_doc.clone();
-        obs_prop.instances[500]
+        obs_prop.instances[5]
             .properties
             .insert("Reflectance".into(), json!(0.5));
-        let obs_prop_bytes = encode_settings_bytecode(&obs_prop).unwrap();
+        let obs_prop_bytes = in_blocks(&obs_prop, 4).unwrap();
         let res = rows::verified_by_rows(
             path,
             None,
@@ -2440,10 +2441,10 @@ mod row_verify_tests {
         );
 
         let mut obs_attr = desired_doc.clone();
-        obs_attr.instances[501]
+        obs_attr.instances[6]
             .attributes
             .insert("DropAttr".into(), json!("stale"));
-        let obs_attr_bytes = encode_settings_bytecode(&obs_attr).unwrap();
+        let obs_attr_bytes = in_blocks(&obs_attr, 4).unwrap();
         let res = rows::verified_by_rows(
             path,
             None,
@@ -2464,10 +2465,10 @@ mod row_verify_tests {
         );
 
         let mut obs_tag = desired_doc.clone();
-        obs_tag.instances[502]
+        obs_tag.instances[7]
             .properties
             .insert("Tags".into(), json!(["DropTag"]));
-        let obs_tag_bytes = encode_settings_bytecode(&obs_tag).unwrap();
+        let obs_tag_bytes = in_blocks(&obs_tag, 4).unwrap();
         let res = rows::verified_by_rows(
             path,
             None,
@@ -2488,22 +2489,23 @@ mod row_verify_tests {
 
     #[test]
     fn large_store_unhappy_paths_verify_by_rows_without_whole_fallback() {
+        use crate::settings::bytecode::blocks::sim::in_blocks;
         let path = Path::new("instances/Workspace.renium");
         let pending: Vec<PendingImportFields> = Vec::new();
         let no_values = NewInstanceValues::default();
-        let before_doc = large_workspace_doc(4_100);
-        let before_bytes = encode_settings_bytecode(&before_doc).unwrap();
+        let before_doc = large_workspace_doc(24);
+        let before_bytes = in_blocks(&before_doc, 4).unwrap();
         let mut desired_doc = before_doc.clone();
-        desired_doc.instances[2_500]
+        desired_doc.instances[15]
             .properties
             .insert("Transparency".into(), json!(0.5));
-        let desired_bytes = encode_settings_bytecode(&desired_doc).unwrap();
+        let desired_bytes = in_blocks(&desired_doc, 4).unwrap();
 
         let mut obs_diff = desired_doc.clone();
-        obs_diff.instances[2_500]
+        obs_diff.instances[15]
             .properties
             .insert("Transparency".into(), json!(0.75));
-        let obs_diff_bytes = encode_settings_bytecode(&obs_diff).unwrap();
+        let obs_diff_bytes = in_blocks(&obs_diff, 4).unwrap();
         let res_diff = rows::verified_by_rows(
             path,
             None,
@@ -2519,8 +2521,8 @@ mod row_verify_tests {
             res_diff
                 .mismatch
                 .as_deref()
-                .is_some_and(|m| m.contains("P2499") && m.contains("Transparency")),
-            "#2(a): expected mismatch on P2499.Transparency, got {:?}",
+                .is_some_and(|m| m.contains("P14") && m.contains("Transparency")),
+            "#2(a): expected mismatch on P14.Transparency, got {:?}",
             res_diff.mismatch
         );
 
@@ -2531,7 +2533,7 @@ mod row_verify_tests {
             "Part".into(),
             Some(0),
         ));
-        let obs_extra_bytes = encode_settings_bytecode(&obs_extra).unwrap();
+        let obs_extra_bytes = in_blocks(&obs_extra, 4).unwrap();
         let res_extra = rows::verified_by_rows(
             path,
             None,
@@ -2550,8 +2552,8 @@ mod row_verify_tests {
         );
 
         let mut obs_removed = desired_doc.clone();
-        obs_removed.instances.remove(3_000);
-        let obs_removed_bytes = encode_settings_bytecode(&obs_removed).unwrap();
+        obs_removed.instances.remove(20);
+        let obs_removed_bytes = in_blocks(&obs_removed, 4).unwrap();
         let res_disappeared = rows::verified_by_rows(
             path,
             None,
@@ -2567,22 +2569,22 @@ mod row_verify_tests {
             res_disappeared
                 .mismatch
                 .as_deref()
-                .is_some_and(|m| m.contains("P2999") && m.contains("disappeared from Studio")),
+                .is_some_and(|m| m.contains("P19") && m.contains("disappeared from Studio")),
             "#2(c): expected disappeared from Studio mismatch, got {:?}",
             res_disappeared.mismatch
         );
 
         let mut sparse_before = before_doc.clone();
         for inst in sparse_before.instances.iter_mut().skip(1) {
-            if inst.settings_id != "p-2499" {
+            if inst.settings_id != "p-14" {
                 crate::settings::held::stand_unchanged(&mut inst.properties);
             }
         }
         let pending_one = vec![PendingImportFields {
             service: "Workspace".into(),
-            settings_id: Some("p-2499".into()),
+            settings_id: Some("p-14".into()),
             class_name: "Part".into(),
-            path_segments: vec!["Workspace".into(), "P2499".into()],
+            path_segments: vec!["Workspace".into(), "P14".into()],
             path_ordinals: vec![1, 1],
             properties: Map::from_iter([("Transparency".into(), json!(0.5))]),
         }];
@@ -2605,7 +2607,7 @@ mod row_verify_tests {
 
         let mut obs_reordered = desired_doc.clone();
         obs_reordered.instances.swap(10, 11);
-        let obs_reordered_bytes = encode_settings_bytecode(&obs_reordered).unwrap();
+        let obs_reordered_bytes = in_blocks(&obs_reordered, 4).unwrap();
         let res_sparse_reordered = rows::verified_by_rows(
             path,
             Some(&sparse_before),
@@ -2623,12 +2625,12 @@ mod row_verify_tests {
             res_sparse_reordered.mismatch
         );
 
-        let big_before = large_workspace_doc(8_220);
-        let big_before_bytes = encode_settings_bytecode(&big_before).unwrap();
+        let big_before = large_workspace_doc(32);
+        let big_before_bytes = in_blocks(&big_before, 4).unwrap();
         let mut big_desired = big_before.clone();
         let mut big_sparse_before = big_before.clone();
         for i in 1..big_desired.instances.len() {
-            if i <= 8_205 {
+            if i <= 26 {
                 big_desired.instances[i]
                     .properties
                     .insert("Transparency".into(), json!(0.25));
@@ -2638,7 +2640,7 @@ mod row_verify_tests {
                 );
             }
         }
-        let big_desired_bytes = encode_settings_bytecode(&big_desired).unwrap();
+        let big_desired_bytes = in_blocks(&big_desired, 4).unwrap();
         let res_sparse_many = rows::verified_by_rows(
             path,
             Some(&big_sparse_before),

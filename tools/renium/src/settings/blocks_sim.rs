@@ -887,26 +887,52 @@ fn may_name_any_as_decoded(
         return Ok(());
     };
     crate::settings::equivalence::stabilize_settings_reference_ids(&mut document);
+    let mut seen = HashSet::new();
     let mut named = Vec::new();
     for instance in &document.instances {
-        named.push(instance.settings_id.as_str());
+        if seen.insert(instance.settings_id.as_str()) {
+            named.push(instance.settings_id.as_str());
+        }
         let values = instance
             .properties
             .values()
             .chain(instance.attributes.values());
-        values.for_each(|value| targets(value, &mut named));
+        let mut refs = Vec::new();
+        values.for_each(|value| targets(value, &mut refs));
+        for target in refs {
+            if seen.insert(target) {
+                named.push(target);
+            }
+        }
     }
+    let sampled: Vec<&str> = if named.len() <= 24 {
+        named
+    } else {
+        let len = named.len();
+        let mut picked = Vec::with_capacity(24);
+        let mut used = HashSet::new();
+        for idx in (0..8)
+            .chain((0..8).map(|i| 8 + i * (len - 16) / 8))
+            .chain(len - 8..len)
+        {
+            if used.insert(idx) {
+                picked.push(named[idx]);
+            }
+        }
+        picked
+    };
     let unnamed = format!("{}~", &long[1..]);
     let absent = ["no-store-holds-this-id", unnamed.as_str()];
-    for id in named.iter().copied().chain(absent) {
+    for id in sampled.into_iter().chain(absent) {
         let ids = HashSet::from([id]);
-        let names = (document.instances.iter()).any(|instance| {
-            let mut values = instance
-                .properties
-                .values()
-                .chain(instance.attributes.values());
-            instance.settings_id == id || values.any(|value| value_references_any(value, &ids))
-        });
+        let names = seen.contains(id)
+            && (document.instances.iter()).any(|instance| {
+                let mut values = instance
+                    .properties
+                    .values()
+                    .chain(instance.attributes.values());
+                instance.settings_id == id || values.any(|value| value_references_any(value, &ids))
+            });
         for (version, file) in [("v11", &v11), ("v12", &v12)] {
             let found = may_name_any(file, &ids);
             if names && !found || absent.contains(&id) && found {

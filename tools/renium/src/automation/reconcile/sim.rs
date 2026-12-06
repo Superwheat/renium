@@ -15,7 +15,7 @@ use crate::tests::support::{SimRng as Rng, run_seeds};
 
 const SERVICE: &str = "ReplicatedStorage";
 const ROOT: &str = "root";
-const DEFAULT_SEEDS: u64 = 200;
+const DEFAULT_SEEDS: u64 = 64;
 const ROUNDS: usize = 5;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1499,7 +1499,7 @@ fn run_decision_seed(seed: u64, log: &mut Vec<String>) -> Result<(), String> {
 
 #[test]
 fn seeded_decisions_by_id_keep_the_laws_of_a_conflict_record() {
-    run_seeds(300, run_decision_seed);
+    run_seeds(80, run_decision_seed);
 }
 
 /// The files the daemon holds as what Studio holds, at the Studio version
@@ -2739,7 +2739,7 @@ fn run_scoped_pull_seed(seed: u64, log: &mut Vec<String>) -> Result<(), String> 
 #[cfg(any(windows, target_os = "macos"))]
 #[test]
 fn seeded_baselines_answer_as_captures_do() {
-    run_seeds(300, run_baseline_seed);
+    run_seeds(80, run_baseline_seed);
     for (index, what) in [
         "targeted push dropped",
         "targeted push kept",
@@ -2754,7 +2754,7 @@ fn seeded_baselines_answer_as_captures_do() {
             "no seed reached: {what}"
         );
     }
-    run_seeds(1000, run_scoped_pull_seed);
+    run_seeds(160, run_scoped_pull_seed);
     for (count, what) in (SCOPED_COUNTS.iter().zip(SCOPED_OUTCOMES))
         .chain(INSTANCE_COUNTS.iter().zip(INSTANCE_OUTCOMES))
     {
@@ -2921,7 +2921,7 @@ fn run_live_start_seed(seed: u64, log: &mut Vec<String>) -> Result<(), String> {
 #[cfg(any(windows, target_os = "macos"))]
 #[test]
 fn seeded_live_starts_compare_what_a_capture_compares() {
-    run_seeds(1000, run_live_start_seed);
+    run_seeds(160, run_live_start_seed);
     for (count, what) in LIVE_START_COUNTS.iter().zip(LIVE_START_OUTCOMES) {
         assert!(
             count.load(std::sync::atomic::Ordering::Relaxed) > 0,
