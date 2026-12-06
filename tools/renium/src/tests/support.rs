@@ -96,7 +96,15 @@ pub(crate) fn run_seeds(
     let next = AtomicU64::new(first);
     let failures = std::sync::Mutex::new(Vec::new());
     let workers = number("RENIUM_SIM_THREADS").map_or_else(
-        || std::thread::available_parallelism().map_or(2, |cores| cores.get().div_ceil(4)),
+        || {
+            let auto =
+                std::thread::available_parallelism().map_or(2, |cores| cores.get().div_ceil(4));
+            if number("RENIUM_SIM_SEEDS").is_some() {
+                auto
+            } else {
+                auto.min(2)
+            }
+        },
         |threads| threads as usize,
     );
     std::thread::scope(|scope| {

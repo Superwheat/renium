@@ -92,6 +92,8 @@ jobs:
         run: ./tools/prune-rust-cache.ps1
 
       - name: Run CLI tests
+        env:
+          RUST_TEST_THREADS: "8"
         run: cargo test --locked --profile fast --manifest-path tools/renium/Cargo.toml
 
       # Every run above takes the simulations through the same few seeds. The
@@ -150,6 +152,8 @@ jobs:
         run: ./tools/prune-rust-cache.ps1
 
       - name: Run CLI tests
+        env:
+          RUST_TEST_THREADS: "8"
         run: cargo test --locked --profile fast --manifest-path tools/renium/Cargo.toml
 
       - name: Run plugin SDK tests
