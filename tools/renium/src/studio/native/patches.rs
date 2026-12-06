@@ -348,8 +348,8 @@ fn patch_helpers_newer_than_build(published_at: &str, build_unix: u64) -> bool {
 
 #[cfg(windows)]
 fn build_timestamp_unix() -> u64 {
-    option_env!("BUILD_TIMESTAMP_UNIX")
-        .and_then(|value| value.parse::<u64>().ok())
+    crate::app::build::TIMESTAMP_UNIX
+        .parse::<u64>()
         .unwrap_or(0)
 }
 
