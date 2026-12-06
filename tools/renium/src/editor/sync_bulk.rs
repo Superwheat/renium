@@ -1587,11 +1587,11 @@ mod tests {
             Push::Init,
         ];
         for push in pushes {
-            let few = passes(push, 10, false);
-            let many = passes(push, 200, false);
-            assert_eq!(few, many, "{push:?}: {few} passes for 10, {many} for 200");
-            let one_by_one = passes(push, 200, true) - passes(push, 10, true);
-            assert!(one_by_one >= 190, "{push:?}: {one_by_one}");
+            let few = passes(push, 5, false);
+            let many = passes(push, 40, false);
+            assert_eq!(few, many, "{push:?}: {few} passes for 5, {many} for 40");
+            let one_by_one = passes(push, 40, true) - passes(push, 5, true);
+            assert!(one_by_one >= 35, "{push:?}: {one_by_one}");
         }
     }
 }

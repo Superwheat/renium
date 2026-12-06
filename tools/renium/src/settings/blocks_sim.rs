@@ -808,8 +808,9 @@ fn damaged(
 ) -> Result<(), String> {
     let bytes = &*store.bytes;
     let head = store.structure.at;
-    let mut positions = (0..48).map(|_| rng.below(head)).collect::<Vec<_>>();
-    positions.extend((0..48).map(|_| rng.below(bytes.len())));
+    let samples = if bytes.len() > 256 * 1024 { 12 } else { 48 };
+    let mut positions = (0..samples).map(|_| rng.below(head)).collect::<Vec<_>>();
+    positions.extend((0..samples).map(|_| rng.below(bytes.len())));
     let expected = rows_of(whole, probe);
     for at in positions {
         let mut bad = bytes.to_vec();

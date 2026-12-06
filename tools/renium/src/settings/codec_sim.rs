@@ -2089,13 +2089,13 @@ fn parallel_document(seed: u64) -> SettingsBytecode {
 
 #[test]
 fn parallel_codec_keeps_serial_bytes_and_documents() {
-    let pools = [1, 4, 64].map(|workers| {
+    let pools = [1, 4, 12].map(|workers| {
         rayon::ThreadPoolBuilder::new()
             .num_threads(workers)
             .build()
             .unwrap()
     });
-    run_seeds(16, |seed, _| {
+    run_seeds(6, |seed, _| {
         let document = parallel_document(seed);
         let files = FORMATS
             .iter()

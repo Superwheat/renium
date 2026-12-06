@@ -106,6 +106,7 @@ jobs:
           RENIUM_SIM_SEEDS=150 cargo test --locked --profile fast --manifest-path tools/renium/Cargo.toml -- editor::stage_sim
           RENIUM_SIM_SEEDS=2000 cargo test --locked --profile fast --manifest-path tools/renium/Cargo.toml -- settings::codec_sim
           RENIUM_SIM_SEEDS=120 cargo test --locked --profile fast --manifest-path tools/renium/Cargo.toml -- tests::offline::row_edits_sim::query_edits_of_stores_in_blocks_match_whole_documents
+          RENIUM_SIM_SEEDS=100 cargo test --locked --profile fast --manifest-path tools/renium/Cargo.toml -- project::view_sim::views_by_rows_print_what_the_whole_document_prints
 
       - name: Run plugin SDK tests
         run: cargo test --locked --manifest-path tools/renium-plugin-sdk/Cargo.toml
@@ -213,9 +214,8 @@ jobs:
           # Paths of the build machine never reach the binary or the logs.
           $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $HOME ".cargo" }
           $env:RUSTFLAGS = "--remap-path-prefix=$cargoHome=/cargo --remap-path-prefix=$PWD=/renium --remap-path-prefix=$HOME=/home"
-          # Verification builds skip LTO; the Release workflow builds and
-          # tests the optimized profile on every platform.
-          cargo build --locked --profile fast --manifest-path tools/renium/Cargo.toml
+          # Verification builds use opt-level 1 without LTO; cargo test also
+          # builds target/fast/renium.exe via integration tests' CARGO_BIN_EXE_renium.
           cargo test --locked --profile fast --manifest-path tools/renium/Cargo.toml
           node tools/renium/tests/automation-replay.mjs tools/renium/target/fast/renium.exe
           node tools/renium-vscode-extension/scripts/sync-assets.mjs --docs-only

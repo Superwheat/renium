@@ -99,5 +99,10 @@ codegen-units = 64
 
 [profile.fast]
 inherits = "release"
+opt-level = 1
 lto = "off"
 codegen-units = 256
+incremental = true
+
+[profile.fast.package."*"]
+opt-level = 2

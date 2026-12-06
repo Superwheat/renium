@@ -638,7 +638,7 @@ fn a_comparison_answers_as_documents_holding_every_value_did() {
 
 #[test]
 fn views_by_rows_print_what_the_whole_document_prints() {
-    run_seeds(24, |seed, log| {
+    run_seeds(10, |seed, log| {
         let mut rng = SimRng(seed);
         let root = temp_dir("view-sim");
         let _cleanup = crate::system::files::OnDrop::new(|| {
