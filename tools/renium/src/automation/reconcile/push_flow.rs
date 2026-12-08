@@ -588,12 +588,7 @@ fn collect_delta_bulk_differences(
         let Some(service_name) = super::replacement::settings_path_service_name(path) else {
             continue;
         };
-        match diff_v12_bulk_plain_properties(
-            desired_bytes,
-            observed_bytes,
-            service_name,
-            super::replacement::BULK_PROPERTY_MIN_INSTANCES,
-        )? {
+        match diff_v12_bulk_plain_properties(desired_bytes, observed_bytes, service_name)? {
             BulkDiffOutcome::Unchanged => {
                 crate::app::output::log_global(
                     4,
@@ -952,12 +947,8 @@ fn plan_zero_capture_bulk_restore(
             if can_try_bulk {
                 let class_props = &scope.changed_class_properties[service];
                 let phase = Instant::now();
-                let outcome = extract_v12_bulk_properties_for_classes(
-                    desired_bytes,
-                    service,
-                    class_props,
-                    1,
-                )?;
+                let outcome =
+                    extract_v12_bulk_properties_for_classes(desired_bytes, service, class_props)?;
                 if let BulkExtractOutcome::Patch(mut extracted) = outcome {
                     log_reconcile_timing(
                         &format!(
@@ -5233,7 +5224,7 @@ mod stores_read_tests {
         };
 
         let store_rel = PathBuf::from("src/Workspace/__roblox_sync_settings.renium");
-        let part_count = super::super::replacement::BULK_PROPERTY_MIN_INSTANCES + 8;
+        let part_count = 72;
         let mut desired = SettingsBytecode {
             version: SETTINGS_BINARY_VERSION,
             instances: vec![SettingsBytecodeInstance::new(
@@ -5367,7 +5358,7 @@ mod stores_read_tests {
         let ws_rel = PathBuf::from("src/Workspace/__roblox_sync_settings.renium");
         let rs_rel = PathBuf::from("src/ReplicatedStorage/__roblox_sync_settings.renium");
         let extra_rel = PathBuf::from("renium.project.jsonc");
-        let part_count = super::super::replacement::BULK_PROPERTY_MIN_INSTANCES + 8;
+        let part_count = 72;
 
         let mut ws_desired = SettingsBytecode {
             version: SETTINGS_BINARY_VERSION,

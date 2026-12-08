@@ -228,7 +228,6 @@ pub(crate) fn diff_v12_bulk_plain_properties(
     desired_bytes: &[u8],
     observed_bytes: &[u8],
     service: &str,
-    min_instances: usize,
 ) -> Result<BulkDiffOutcome> {
     if !is_block_store(desired_bytes) || !is_block_store(observed_bytes) {
         return Ok(BulkDiffOutcome::Fallback);
@@ -243,17 +242,8 @@ pub(crate) fn diff_v12_bulk_plain_properties(
         return Ok(BulkDiffOutcome::Fallback);
     }
     if desired.rows != observed.rows {
-        if desired.rows >= min_instances
-            && observed.rows >= min_instances
-            && desired.rows.abs_diff(observed.rows) <= MAX_HYBRID_EXTRA_ROWS
-        {
-            return diff_v12_bulk_hybrid_structural(
-                &desired,
-                &observed,
-                None,
-                service,
-                min_instances,
-            );
+        if desired.rows.abs_diff(observed.rows) <= MAX_HYBRID_EXTRA_ROWS {
+            return diff_v12_bulk_hybrid_structural(&desired, &observed, None, service);
         }
         return Ok(BulkDiffOutcome::Fallback);
     }
@@ -288,7 +278,6 @@ pub(crate) fn diff_v12_bulk_plain_properties(
             &topo.is_twin,
             &topo.package_root_of,
             service,
-            min_instances,
         );
     }
     let (desired_struct, observed_struct) =
@@ -300,16 +289,12 @@ pub(crate) fn diff_v12_bulk_plain_properties(
     }
 
     let Some(topology) = build_bulk_topology(&desired_rows, &observed_rows, service) else {
-        if desired.rows >= min_instances {
-            return diff_v12_bulk_hybrid_structural(
-                &desired,
-                &observed,
-                Some((desired_rows, observed_rows)),
-                service,
-                min_instances,
-            );
-        }
-        return Ok(BulkDiffOutcome::Fallback);
+        return diff_v12_bulk_hybrid_structural(
+            &desired,
+            &observed,
+            Some((desired_rows, observed_rows)),
+            service,
+        );
     };
     diff_v12_bulk_with_topology(
         &desired,
@@ -322,7 +307,6 @@ pub(crate) fn diff_v12_bulk_plain_properties(
         &topology.is_twin,
         &topology.package_root_of,
         service,
-        min_instances,
     )
 }
 
@@ -338,7 +322,6 @@ fn diff_v12_bulk_with_topology(
     is_twin: &[bool],
     package_root_of: &[Option<usize>],
     service: &str,
-    min_instances: usize,
 ) -> Result<BulkDiffOutcome> {
     let (aligned_blocks, permuted_pairs) =
         partition_bulk_blocks(desired, observed, obs_to_des, is_identity_perm, service);
@@ -397,7 +380,6 @@ fn diff_v12_bulk_with_topology(
             all_edits,
             database,
             service,
-            min_instances,
         ));
     }
     extra_pairs.sort_unstable();
@@ -431,7 +413,6 @@ fn diff_v12_bulk_with_topology(
         all_edits,
         database,
         service,
-        min_instances,
     ) else {
         crate::app::output::log_global(
             4,
@@ -1948,7 +1929,6 @@ fn build_bulk_property_patch(
     all_edits: Vec<BulkEdit>,
     database: &ReflectionDatabase<'_>,
     service: &str,
-    min_instances: usize,
 ) -> BulkDiffOutcome {
     match build_bulk_property_patch_with_rows(
         desired_rows,
@@ -1957,7 +1937,6 @@ fn build_bulk_property_patch(
         all_edits,
         database,
         service,
-        min_instances,
     ) {
         Some((patch, _)) => BulkDiffOutcome::Patch(patch),
         None => BulkDiffOutcome::Fallback,
@@ -1971,7 +1950,6 @@ fn build_bulk_property_patch_with_rows<'a>(
     all_edits: Vec<BulkEdit>,
     database: &'a ReflectionDatabase<'_>,
     service: &str,
-    min_instances: usize,
 ) -> Option<(EditorBulkPropertyPatch, Vec<usize>)> {
     let row_count = desired_rows.len();
     let mut needed = vec![false; row_count];
@@ -1999,7 +1977,7 @@ fn build_bulk_property_patch_with_rows<'a>(
             }
         }
     }
-    if instance_count < min_instances {
+    if instance_count == 0 {
         return None;
     }
     let mut package_targets = Vec::with_capacity(touched_package_roots.len());
@@ -2953,7 +2931,6 @@ fn diff_v12_bulk_hybrid_structural(
     observed: &BlockStore<'_>,
     predecoded_rows: Option<(Vec<SettingsBytecodeInstance>, Vec<SettingsBytecodeInstance>)>,
     service: &str,
-    min_instances: usize,
 ) -> Result<BulkDiffOutcome> {
     let (mut desired_rows, mut observed_rows) = match predecoded_rows {
         Some(rows) => rows,
@@ -3203,7 +3180,6 @@ fn diff_v12_bulk_hybrid_structural(
         all_edits,
         database,
         service,
-        min_instances,
     ) else {
         crate::app::output::log_global(
             4,
@@ -4278,7 +4254,6 @@ pub(crate) fn extract_v12_bulk_properties_for_classes(
     desired_bytes: &[u8],
     service: &str,
     class_props: &[(String, String)],
-    min_instances: usize,
 ) -> Result<BulkExtractOutcome> {
     if class_props.is_empty() || !is_block_store(desired_bytes) {
         return Ok(BulkExtractOutcome::Fallback);
@@ -4301,7 +4276,7 @@ pub(crate) fn extract_v12_bulk_properties_for_classes(
     else {
         return Ok(BulkExtractOutcome::Fallback);
     };
-    extract_v12_bulk_with_rows(&store, &topo, service, &normalized, database, min_instances)
+    extract_v12_bulk_with_rows(&store, &topo, service, &normalized, database)
 }
 
 fn encode_extracted_columns<'a>(
@@ -4657,7 +4632,6 @@ fn extract_v12_bulk_with_rows(
     service: &str,
     normalized: &NormalizedZeroCaptureProps,
     database: &ReflectionDatabase<'_>,
-    min_instances: usize,
 ) -> Result<BulkExtractOutcome> {
     let rows = &topo.rows;
     let prop_names = &normalized.prop_names;
@@ -4667,7 +4641,7 @@ fn extract_v12_bulk_with_rows(
     else {
         return Ok(BulkExtractOutcome::Fallback);
     };
-    if target_count < min_instances {
+    if target_count == 0 {
         return Ok(BulkExtractOutcome::Fallback);
     }
     let block_results = (0..store.blocks.len())
@@ -4697,7 +4671,6 @@ fn extract_v12_bulk_with_rows(
         all_edits,
         database,
         service,
-        min_instances,
     ) {
         Some((mut patch, node_to_row)) => {
             let Some(mut assert_cols) =
@@ -6170,15 +6143,14 @@ mod tests {
         .unwrap();
 
         assert!(matches!(
-            diff_v12_bulk_plain_properties(&obs_bytes, &obs_bytes, "Workspace", 64).unwrap(),
+            diff_v12_bulk_plain_properties(&obs_bytes, &obs_bytes, "Workspace").unwrap(),
             BulkDiffOutcome::Unchanged
         ));
 
         let corrupted_des = corrupt_pool_frames(&des_bytes);
         let corrupted_obs = corrupt_pool_frames(&obs_bytes);
         let outcome =
-            diff_v12_bulk_plain_properties(&corrupted_des, &corrupted_obs, "Workspace", 64)
-                .unwrap();
+            diff_v12_bulk_plain_properties(&corrupted_des, &corrupted_obs, "Workspace").unwrap();
         let BulkDiffOutcome::Patch(patch) = outcome else {
             panic!("expected bulk patch");
         };
@@ -6216,8 +6188,7 @@ mod tests {
         })
         .unwrap();
         let BulkDiffOutcome::Patch(pkg_patch) =
-            diff_v12_bulk_plain_properties(&pkg_des_bytes, &pkg_obs_bytes, "Workspace", 64)
-                .unwrap()
+            diff_v12_bulk_plain_properties(&pkg_des_bytes, &pkg_obs_bytes, "Workspace").unwrap()
         else {
             panic!("expected editable package descendants to produce bulk patch");
         };
@@ -6251,7 +6222,6 @@ mod tests {
                 &pkg_mod_des_only_bytes,
                 &pkg_mod_obs_bytes,
                 "Workspace",
-                64,
             )
             .unwrap(),
             BulkDiffOutcome::Unchanged
@@ -6271,7 +6241,6 @@ mod tests {
             &pkg_mod_and_part_des_bytes,
             &pkg_mod_obs_bytes,
             "Workspace",
-            64,
         )
         .unwrap() else {
             panic!("expected PackageLink.ModifiedState diff to be skipped during bulk patch");
@@ -6291,7 +6260,7 @@ mod tests {
         })
         .unwrap();
         let BulkDiffOutcome::Patch(attr_patch) =
-            diff_v12_bulk_plain_properties(&attr_des_bytes, &obs_bytes, "Workspace", 64).unwrap()
+            diff_v12_bulk_plain_properties(&attr_des_bytes, &obs_bytes, "Workspace").unwrap()
         else {
             panic!("expected bulk patch for attribute edit");
         };
@@ -6331,8 +6300,7 @@ mod tests {
         })
         .unwrap();
         assert!(matches!(
-            diff_v12_bulk_plain_properties(&uid_des_bytes, &uid_obs_bytes, "Workspace", 64)
-                .unwrap(),
+            diff_v12_bulk_plain_properties(&uid_des_bytes, &uid_obs_bytes, "Workspace").unwrap(),
             BulkDiffOutcome::Fallback
         ));
     }
@@ -6400,7 +6368,6 @@ mod tests {
                 ("Terrain".into(), "Transparency".into()),
                 ("Workspace".into(), "Gravity".into()),
             ],
-            10,
         )
         .unwrap();
         let BulkExtractOutcome::Patch(extracted) = outcome else {
@@ -6562,7 +6529,7 @@ mod tests {
         .unwrap();
 
         let BulkDiffOutcome::Patch(patch) =
-            diff_v12_bulk_plain_properties(&des_bytes, &obs_bytes, "Workspace", 10).unwrap()
+            diff_v12_bulk_plain_properties(&des_bytes, &obs_bytes, "Workspace").unwrap()
         else {
             panic!(
                 "expected bulk patch for textures, text labels, attachments, attributes, and tags"
@@ -6628,7 +6595,6 @@ mod tests {
                 ("TextLabel".into(), "Position".into()),
                 ("Attachment".into(), "CFrame".into()),
             ],
-            10,
         )
         .unwrap() else {
             panic!("expected zero-capture extract for attributes, tags, TextLabel, Attachment");
@@ -6747,7 +6713,7 @@ mod tests {
         })
         .unwrap();
         let BulkDiffOutcome::Patch(patch) =
-            diff_v12_bulk_plain_properties(&des_bytes, &obs_bytes, "Workspace", 10).unwrap()
+            diff_v12_bulk_plain_properties(&des_bytes, &obs_bytes, "Workspace").unwrap()
         else {
             panic!("expected sub-1e-4 edits to produce bulk patch");
         };
@@ -6809,7 +6775,6 @@ mod tests {
             &bytes,
             "Workspace",
             &[("Part".into(), "Size".into())],
-            1,
         )
         .unwrap() else {
             panic!("expected extract patch with model assertions");
@@ -6839,7 +6804,6 @@ mod tests {
             &bytes,
             "Workspace",
             &[("WeldConstraint".into(), "Enabled".into())],
-            1,
         )
         .unwrap();
         assert!(matches!(outcome, BulkExtractOutcome::Fallback));
@@ -7076,7 +7040,7 @@ mod tests {
 
         let d_bytes = encode_settings_bytecode(&desired).unwrap();
         let o_bytes = encode_settings_bytecode(&observed).unwrap();
-        match diff_v12_bulk_plain_properties(&d_bytes, &o_bytes, "Workspace", 1).unwrap() {
+        match diff_v12_bulk_plain_properties(&d_bytes, &o_bytes, "Workspace").unwrap() {
             BulkDiffOutcome::Patch(patch) => {
                 assert_eq!(patch.instance_count, 1);
                 assert_eq!(
@@ -7101,7 +7065,7 @@ mod tests {
         let bd = encode_settings_bytecode(&link_only_desired).unwrap();
         let bo = encode_settings_bytecode(&link_only_observed).unwrap();
         assert!(matches!(
-            diff_v12_bulk_plain_properties(&bd, &bo, "Workspace", 1).unwrap(),
+            diff_v12_bulk_plain_properties(&bd, &bo, "Workspace").unwrap(),
             BulkDiffOutcome::Unchanged
         ));
     }
@@ -7158,7 +7122,7 @@ mod tests {
         let d_bytes = encode_settings_bytecode(&d_doc).unwrap();
         let o_bytes = encode_settings_bytecode(&o_doc).unwrap();
         assert!(matches!(
-            diff_v12_bulk_plain_properties(&d_bytes, &o_bytes, "Workspace", 2).unwrap(),
+            diff_v12_bulk_plain_properties(&d_bytes, &o_bytes, "Workspace").unwrap(),
             BulkDiffOutcome::Fallback
         ));
 
@@ -7175,7 +7139,7 @@ mod tests {
             .insert("Archivable".into(), json!(false));
         let o_bytes = encode_settings_bytecode(&o_doc).unwrap();
         let BulkDiffOutcome::Hybrid(hybrid) =
-            diff_v12_bulk_plain_properties(&d_bytes, &o_bytes, "Workspace", 2).unwrap()
+            diff_v12_bulk_plain_properties(&d_bytes, &o_bytes, "Workspace").unwrap()
         else {
             panic!("expected Hybrid outcome for Camera, Source, and Archivable");
         };
@@ -7211,7 +7175,7 @@ mod tests {
         let md_bytes = encode_settings_bytecode(&marker_d).unwrap();
         let mo_bytes = encode_settings_bytecode(&marker_o).unwrap();
         let BulkDiffOutcome::Hybrid(marker_hybrid) =
-            diff_v12_bulk_plain_properties(&md_bytes, &mo_bytes, "Workspace", 2).unwrap()
+            diff_v12_bulk_plain_properties(&md_bytes, &mo_bytes, "Workspace").unwrap()
         else {
             panic!("expected Hybrid outcome for pooled marker and unresolved default");
         };
@@ -7236,7 +7200,7 @@ mod tests {
         let cd_bytes = encode_settings_bytecode(&class_d).unwrap();
         let co_bytes = encode_settings_bytecode(&class_o).unwrap();
         assert!(matches!(
-            diff_v12_bulk_plain_properties(&cd_bytes, &co_bytes, "Workspace", 2).unwrap(),
+            diff_v12_bulk_plain_properties(&cd_bytes, &co_bytes, "Workspace").unwrap(),
             BulkDiffOutcome::Fallback
         ));
 
@@ -7250,7 +7214,7 @@ mod tests {
         no_uid_o.instances[1].class_name = "WedgePart".into();
         let nu_bytes = encode_settings_bytecode(&no_uid_o).unwrap();
         assert!(matches!(
-            diff_v12_bulk_plain_properties(&d_bytes, &nu_bytes, "Workspace", 2).unwrap(),
+            diff_v12_bulk_plain_properties(&d_bytes, &nu_bytes, "Workspace").unwrap(),
             BulkDiffOutcome::Fallback
         ));
     }

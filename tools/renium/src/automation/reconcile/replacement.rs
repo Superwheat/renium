@@ -69,10 +69,6 @@ pub(crate) fn settings_path_service_name(path: &Path) -> Option<&str> {
     path.parent()?.file_name()?.to_str()
 }
 
-/// Minimum number of changed instances before switching from ordinary per-row
-/// JSON property edits to the compact columnar bulk plain-property path.
-pub(crate) const BULK_PROPERTY_MIN_INSTANCES: usize = 1;
-
 /// The services of the stores a push imports anew. Every instance of such a
 /// service is a new object, as in one `promote_heavy_deltas_to_replacement`
 /// replaces.
@@ -147,7 +143,6 @@ pub(crate) fn prepare_project_replacement_with_bulk(
                     desired_bytes,
                     observed_bytes,
                     service_name,
-                    BULK_PROPERTY_MIN_INSTANCES,
                 )? {
                     crate::settings::bytecode::blocks::bulk_diff::BulkDiffOutcome::Unchanged => {
                         return Ok((path.clone(), PreparedSlot::Unchanged));
@@ -3014,7 +3009,7 @@ mod heavy_delta_tests {
         std::fs::create_dir_all(&ws_dir).unwrap();
         let store_rel = PathBuf::from("src/ReplicatedStorage/__roblox_sync_settings.renium");
 
-        let count = BULK_PROPERTY_MIN_INSTANCES;
+        let count = 64;
         let mut studio_doc = document(count, "Part");
         let mut desired_doc = document(count, "Part");
         for i in 1..=count {
@@ -3134,7 +3129,7 @@ mod heavy_delta_tests {
         let des_bytes = crate::settings::bytecode::encode_settings_bytecode(&desired).unwrap();
         let obs_bytes = crate::settings::bytecode::encode_settings_bytecode(&observed).unwrap();
         let BulkDiffOutcome::Hybrid(hybrid) =
-            diff_v12_bulk_plain_properties(&des_bytes, &obs_bytes, "Workspace", 8).unwrap()
+            diff_v12_bulk_plain_properties(&des_bytes, &obs_bytes, "Workspace").unwrap()
         else {
             panic!("expected Hybrid outcome for 40-sibling rename + mass Transparency edit");
         };
@@ -3210,7 +3205,7 @@ mod heavy_delta_tests {
         let des_bytes = crate::settings::bytecode::encode_settings_bytecode(&desired).unwrap();
         let obs_bytes = crate::settings::bytecode::encode_settings_bytecode(&observed).unwrap();
         let BulkDiffOutcome::Hybrid(hybrid) =
-            diff_v12_bulk_plain_properties(&des_bytes, &obs_bytes, "Workspace", 8).unwrap()
+            diff_v12_bulk_plain_properties(&des_bytes, &obs_bytes, "Workspace").unwrap()
         else {
             panic!("expected Hybrid outcome for a scaled model with 40 resized parts");
         };
