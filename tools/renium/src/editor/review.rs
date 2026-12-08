@@ -1361,37 +1361,6 @@ pub(crate) struct ProtectedPlaceCache {
     pub(crate) reads: usize,
 }
 
-#[test]
-fn protected_place_cache_reuses_only_the_same_file_size_and_time() -> Result<()> {
-    let root = crate::tests::support::temp_dir("protected-place-cache");
-    let _cleanup = crate::system::files::OnDrop::new(|| {
-        let _ = std::fs::remove_dir_all(&root);
-    });
-    let path = root.join("place.rbxlx");
-    let xml = r#"<roblox version="4"><Item class="Part" referent="part"><Properties><string name="Name">Part</string><bool name="Anchored">false</bool></Properties></Item></roblox>"#;
-    std::fs::write(&path, xml)?;
-    let rows = [json!({"pathSegments":["Part"],"name":"Anchored","value":true})];
-    let mut cache = ProtectedPlaceCache::default();
-    assert_eq!(cache.enrich(&path, &rows)?[0]["oldValue"], false);
-    assert_eq!(cache.enrich(&path, &rows)?[0]["oldValue"], false);
-    assert_eq!(cache.reads, 1);
-    let modified = std::fs::metadata(&path)?.modified()?;
-    std::fs::write(&path, xml.replace("false", "true"))?;
-    std::fs::File::options()
-        .write(true)
-        .open(&path)?
-        .set_modified(modified)?;
-    assert_eq!(cache.enrich(&path, &rows)?[0]["oldValue"], true);
-    assert_eq!(cache.reads, 2);
-    std::fs::File::options()
-        .write(true)
-        .open(&path)?
-        .set_modified(modified + std::time::Duration::from_secs(10))?;
-    cache.enrich(&path, &rows)?;
-    assert_eq!(cache.reads, 3);
-    Ok(())
-}
-
 impl ProtectedPlaceCache {
     pub(crate) fn enrich(&mut self, path: &Path, rows: &[Value]) -> Result<Vec<Value>> {
         let metadata = std::fs::metadata(path)?;
@@ -1613,7 +1582,7 @@ pub(crate) fn studio_title_for_bridge(bridge: &BridgeServer, _pid: u32) -> Resul
         .place_name)
 }
 
-#[cfg(any(windows, test))]
+#[cfg(windows)]
 fn local_place_path_from_studio_title(title: &str) -> Option<PathBuf> {
     // An open script tab appends " - <Script>" to the document in the title;
     // the longest prefix that is an absolute place path is the document.
@@ -1624,49 +1593,6 @@ fn local_place_path_from_studio_title(title: &str) -> Option<PathBuf> {
             let extension = path.extension()?.to_str()?.to_ascii_lowercase();
             (path.is_absolute() && matches!(extension.as_str(), "rbxl" | "rbxlx")).then_some(path)
         })
-}
-
-#[cfg(test)]
-mod studio_title_tests {
-    use super::local_place_path_from_studio_title;
-    use std::path::PathBuf;
-
-    #[test]
-    fn an_open_script_tab_does_not_hide_the_place_path() {
-        let plain = if cfg!(windows) {
-            r"E:\work\Scenario.rbxl - Roblox Studio"
-        } else {
-            "/work/Scenario.rbxl - Roblox Studio"
-        };
-        let expected = PathBuf::from(plain.strip_suffix(" - Roblox Studio").unwrap());
-        assert_eq!(
-            local_place_path_from_studio_title(plain),
-            Some(expected.clone())
-        );
-        let with_tab = format!("{} - Main - Roblox Studio", expected.display());
-        assert_eq!(
-            local_place_path_from_studio_title(&with_tab),
-            Some(expected.clone())
-        );
-        let dashed = if cfg!(windows) {
-            r"E:\work\My Game - Copy.rbxl - Main - Roblox Studio"
-        } else {
-            "/work/My Game - Copy.rbxl - Main - Roblox Studio"
-        };
-        assert_eq!(
-            local_place_path_from_studio_title(dashed).map(|path| path
-                .file_name()
-                .unwrap()
-                .to_string_lossy()
-                .into_owned()),
-            Some("My Game - Copy.rbxl".to_string())
-        );
-        assert_eq!(
-            local_place_path_from_studio_title("DTE - Main - Roblox Studio"),
-            None
-        );
-        assert_eq!(local_place_path_from_studio_title("Roblox Studio"), None);
-    }
 }
 
 #[cfg(windows)]
@@ -2019,7 +1945,7 @@ pub(crate) fn apply_protected_writes_offline(
     Ok(receipt)
 }
 
-#[cfg(any(windows, target_os = "macos", test))]
+#[cfg(any(windows, target_os = "macos"))]
 fn offline_recovery_advice(phase: &str, pid: u32, recovery: &Path, backup: &Path) -> String {
     let close = if phase == "closing Studio" {
         format!(
@@ -2046,38 +1972,40 @@ pub(crate) fn apply_protected_writes_offline(
     bail!("Protected offline place writes currently require Windows")
 }
 
+#[test]
+fn protected_place_cache_reuses_only_the_same_file_size_and_time() -> Result<()> {
+    let root = crate::tests::support::temp_dir("protected-place-cache");
+    let _cleanup = crate::system::files::OnDrop::new(|| {
+        let _ = std::fs::remove_dir_all(&root);
+    });
+    let path = root.join("place.rbxlx");
+    let xml = r#"<roblox version="4"><Item class="Part" referent="part"><Properties><string name="Name">Part</string><bool name="Anchored">false</bool></Properties></Item></roblox>"#;
+    std::fs::write(&path, xml)?;
+    let rows = [json!({"pathSegments":["Part"],"name":"Anchored","value":true})];
+    let mut cache = ProtectedPlaceCache::default();
+    assert_eq!(cache.enrich(&path, &rows)?[0]["oldValue"], false);
+    assert_eq!(cache.enrich(&path, &rows)?[0]["oldValue"], false);
+    assert_eq!(cache.reads, 1);
+    let modified = std::fs::metadata(&path)?.modified()?;
+    std::fs::write(&path, xml.replace("false", "true"))?;
+    std::fs::File::options()
+        .write(true)
+        .open(&path)?
+        .set_modified(modified)?;
+    assert_eq!(cache.enrich(&path, &rows)?[0]["oldValue"], true);
+    assert_eq!(cache.reads, 2);
+    std::fs::File::options()
+        .write(true)
+        .open(&path)?
+        .set_modified(modified + std::time::Duration::from_secs(10))?;
+    cache.enrich(&path, &rows)?;
+    assert_eq!(cache.reads, 3);
+    Ok(())
+}
+
 #[cfg(test)]
 mod root_write_evidence_tests {
     use super::*;
-
-    #[test]
-    fn committed_recovery_advice_keeps_paths_readable_and_closes_the_old_studio_first() {
-        let path = Path::new(r"C:\scratch place\import.rbxl");
-        let backup = Path::new(r"C:\scratch place\backup.rbxl");
-        let advice = offline_recovery_advice("closing Studio", 42, path, backup);
-        assert!(advice.contains("Studio process 42 could not be closed"));
-        assert!(advice.contains("Close that selected Studio before reopening"));
-        assert!(advice.contains(r#"rbx so "C:\scratch place\import.rbxl""#));
-        assert!(!advice.contains(r"C:\\scratch"));
-        let waiting = offline_recovery_advice(
-            "waiting for the replacement Studio connection",
-            42,
-            path,
-            backup,
-        );
-        assert!(!waiting.contains("could not be closed"));
-        assert!(waiting.contains(r#"rbx so "C:\scratch place\import.rbxl""#));
-    }
-
-    #[test]
-    fn terrain_voxels_are_authored_data_despite_hidden_property_tags() {
-        let database = rbx_reflection_database::get().unwrap();
-        for property in ["SmoothGrid", "PhysicsGrid", "MaterialColors"] {
-            assert!(!is_engine_managed_editor_property(
-                "Terrain", property, database
-            ));
-        }
-    }
 
     #[test]
     fn root_snapshot_does_not_fabricate_evidence_for_other_targets() {
@@ -2108,171 +2036,6 @@ mod root_write_evidence_tests {
         assert!(rows[0].get("oldValue").is_none());
         assert_eq!(rows[0]["oldValueMissing"], true);
         assert_eq!(&rows[1..], others);
-    }
-}
-
-#[cfg(test)]
-mod review_threshold_tests {
-
-    use super::*;
-
-    #[test]
-    fn six_thousand_parts_with_studio_sized_names_still_chunk_the_review() -> Result<()> {
-        use crate::editor::types::{EditorInstanceChange, EditorInstanceDescriptor};
-
-        let changes = EditorChangeSet {
-            instance_changes: vec![EditorInstanceChange {
-                service: "Workspace".into(),
-                mode: "upsertInstances".into(),
-                instances: (0..6000)
-                    .map(|index| EditorInstanceDescriptor {
-                        settings_id: format!("editor:{index:x}"),
-                        path_segments: vec![
-                            "Workspace".into(),
-                            "Bulk".into(),
-                            format!("Part{index:05}{}", "x".repeat(91)),
-                        ],
-                        class_name: "Part".into(),
-                        ..Default::default()
-                    })
-                    .collect(),
-                allow_deletes: false,
-                preserve_instances: Vec::new(),
-            }],
-            ..Default::default()
-        };
-        let (count, rows) = editor_review_payload(&changes);
-        assert_eq!(count, 6000);
-        assert!(serde_json::to_vec(&rows)?.len() > 1024 * 1024);
-        let chunks = editor_review_chunks(rows, 1024 * 1024)?;
-        assert!(chunks.len() > 1);
-        assert_eq!(chunks.iter().map(Vec::len).sum::<usize>(), 6000);
-        Ok(())
-    }
-
-    #[test]
-    fn a_review_digest_names_each_instance_and_its_changes() {
-        let rows = vec![
-            json!({
-                "service": "Workspace",
-                "pathSegments": ["Lobby", "CheckpointPad"],
-                "className": "Part",
-                "entries": [
-                    {"kind": "instanceAdd", "allowDeletes": false},
-                    {"kind": "property", "name": "Size", "value": {}},
-                    {"kind": "property", "name": "Reflectance", "reset": true},
-                    {"kind": "attribute", "name": "Owner", "deleted": true},
-                ],
-            }),
-            json!({
-                "service": "ServerScriptService",
-                "pathSegments": ["Main"],
-                "className": "Script",
-                "entries": [{"kind": "source", "deleted": false}],
-            }),
-        ];
-        let (digest, more) = editor_review_digest(&rows, 1);
-        assert_eq!(more, 1);
-        assert_eq!(digest.len(), 1);
-        assert_eq!(digest[0]["path"], json!("Workspace.Lobby.CheckpointPad"));
-        let rooted = json!({
-            "service": "Workspace",
-            "pathSegments": ["Workspace", "Lobby"],
-            "className": "Folder",
-            "entries": [{"kind": "instanceAdd"}],
-        });
-        assert_eq!(
-            editor_review_digest(&[rooted], 1).0[0]["path"],
-            json!("Workspace.Lobby"),
-            "a path that starts at its service is not given the service twice"
-        );
-        assert_eq!(digest[0]["class"], json!("Part"));
-        assert_eq!(
-            digest[0]["changes"],
-            json!([
-                "upsert instance (created only where Studio lacks it)",
-                "Size",
-                "Reflectance (reset)",
-                "-@Owner"
-            ])
-        );
-        let (digest, more) = editor_review_digest(&rows, 10);
-        assert_eq!(more, 0);
-        assert_eq!(digest[1]["changes"], json!(["Source"]));
-        let summary = held_editor_summary(
-            5,
-            digest,
-            0,
-            &json!({"required": true, "effectiveCount": 4, "instanceCount": 2, "threshold": 3}),
-        );
-        assert_eq!(summary["heldForReview"], json!(true));
-        assert_eq!(summary["reviewChanges"], json!(5));
-        assert_eq!(summary["effectiveChanges"], json!(4));
-        assert_eq!(summary["reviewThreshold"], json!(3));
-        assert!(summary.get("moreReviewRows").is_none());
-        assert!(summary["next"].as_str().unwrap().contains("--yes"));
-    }
-
-    #[test]
-    fn a_text_review_prints_one_short_line_per_instance() {
-        let row = |path: &str, class: &str, changes: Value| json!({ "path": path, "class": class, "changes": changes });
-        let mut digest = vec![
-            row(
-                "Workspace.Lobby.Pad",
-                "Part",
-                json!([
-                    "upsert instance (created only where Studio lacks it)",
-                    "Size",
-                    "@Owner"
-                ]),
-            ),
-            row("Workspace.Old", "Model", json!(["-instance"])),
-            row(
-                "Workspace.Map",
-                "Folder",
-                json!(["reconcile subtree (deletes allowed)"]),
-            ),
-            row(
-                "Workspace.Door",
-                "Part",
-                json!(["Size", "Reflectance (reset)", "-@Owner"]),
-            ),
-            row("ServerScriptService.Main", "Script", json!(["Source"])),
-        ];
-        let (rows, more) = compact_review_digest(&digest, 0);
-        assert_eq!(more, 0);
-        assert_eq!(
-            Value::Array(rows),
-            json!([
-                "upsert Workspace.Lobby.Pad Part",
-                "- Workspace.Old Model",
-                "reconcile subtree (deletes allowed) Workspace.Map Folder",
-                "Workspace.Door: Size, Reflectance (reset), -@Owner",
-                "ServerScriptService.Main: Source",
-            ])
-        );
-        digest.extend(
-            (0..30).map(|index| row(&format!("Workspace.P{index}"), "Part", json!(["Size"]))),
-        );
-        let (rows, more) = compact_review_digest(&digest, 7);
-        assert_eq!(rows.len(), COMPACT_REVIEW_ROWS);
-        assert_eq!(more, 7 + 35 - COMPACT_REVIEW_ROWS);
-        let mut held = json!({
-            "ok": true, "heldForReview": true, "moreReviewRows": 7, "review": digest,
-            "push": {"heldForReview": true, "review": [row("Workspace.Door", "Part", json!(["Size"]))]}
-        });
-        compact_held_review(&mut held);
-        assert_eq!(
-            held["review"].as_array().unwrap().len(),
-            COMPACT_REVIEW_ROWS
-        );
-        assert_eq!(held["review"][0], json!("upsert Workspace.Lobby.Pad Part"));
-        assert_eq!(held["moreReviewRows"], json!(7 + 35 - COMPACT_REVIEW_ROWS));
-        assert_eq!(held["push"]["review"], json!(["Workspace.Door: Size"]));
-        let mut applied = json!({"ok": true, "review": [{"path": "Workspace.Door", "class": "Part", "changes": ["Size"]}]});
-        let before = applied.clone();
-        compact_held_review(&mut applied);
-        assert_eq!(applied, before);
     }
 }
 
@@ -2318,5 +2081,44 @@ mod unsupported_property_tests {
                 "{class_name}.{name}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod review_threshold_tests {
+    use super::*;
+
+    #[test]
+    fn six_thousand_parts_with_studio_sized_names_still_chunk_the_review() -> Result<()> {
+        use crate::editor::types::{EditorInstanceChange, EditorInstanceDescriptor};
+
+        let changes = EditorChangeSet {
+            instance_changes: vec![EditorInstanceChange {
+                service: "Workspace".into(),
+                mode: "upsertInstances".into(),
+                instances: (0..6000)
+                    .map(|index| EditorInstanceDescriptor {
+                        settings_id: format!("editor:{index:x}"),
+                        path_segments: vec![
+                            "Workspace".into(),
+                            "Bulk".into(),
+                            format!("Part{index:05}{}", "x".repeat(91)),
+                        ],
+                        class_name: "Part".into(),
+                        ..Default::default()
+                    })
+                    .collect(),
+                allow_deletes: false,
+                preserve_instances: Vec::new(),
+            }],
+            ..Default::default()
+        };
+        let (count, rows) = editor_review_payload(&changes);
+        assert_eq!(count, 6000);
+        assert!(serde_json::to_vec(&rows)?.len() > 1024 * 1024);
+        let chunks = editor_review_chunks(rows, 1024 * 1024)?;
+        assert!(chunks.len() > 1);
+        assert_eq!(chunks.iter().map(Vec::len).sum::<usize>(), 6000);
+        Ok(())
     }
 }

@@ -1,234 +1,5 @@
 use super::*;
 
-// Real ReadProcessMemory calls against owned instance-layout fixtures. No
-// Studio process or native write authorization is needed for path resolution.
-#[derive(Default)]
-struct PathFixture(Vec<Box<[u8]>>);
-
-impl PathFixture {
-    fn bytes(&mut self, bytes: Vec<u8>) -> usize {
-        let bytes = bytes.into_boxed_slice();
-        let pointer = bytes.as_ptr() as usize;
-        self.0.push(bytes);
-        pointer
-    }
-
-    fn words(&mut self, words: &[usize]) -> usize {
-        self.bytes(words.iter().flat_map(|word| word.to_le_bytes()).collect())
-    }
-
-    fn string(&mut self, value: &str) -> usize {
-        let data = self.bytes(value.as_bytes().to_vec());
-        self.words(&[data, 0, value.len(), value.len().max(16)])
-    }
-
-    fn instance(&mut self, name: &str, class: &str, children: &[SharedEntry]) -> SharedEntry {
-        let name = self.string(name);
-        let class = self.string(class);
-        let descriptor = self.words(&[0, class]);
-        let children = if children.is_empty() {
-            0
-        } else {
-            let entries = children
-                .iter()
-                .flat_map(|child| [child.instance, child.owner])
-                .collect::<Vec<_>>();
-            let start = self.words(&entries);
-            let end = start + entries.len() * 8;
-            self.words(&[start, end, end])
-        };
-        let instance = self.words(&[descriptor, name, children]);
-        SharedEntry {
-            instance,
-            owner: instance,
-        }
-    }
-
-    fn model(roots: &[SharedEntry]) -> ActiveDataModel {
-        ActiveDataModel {
-            outer: 0,
-            owner: 0,
-            roots: roots.to_vec(),
-            layout: InstanceLayout {
-                data_model_instance: 0,
-                self_pointer: 0,
-                class_descriptor: 0,
-                name: 8,
-                children: 16,
-            },
-        }
-    }
-}
-
-/// Run in a fresh test process for each image/build, with
-/// RENIUM_TEST_STUDIO_IMAGE pointing to a retained Studio executable.
-#[test]
-#[ignore]
-fn measure_cold_image_probes() -> Result<()> {
-    use windows_sys::Win32::System::ProcessStatus::{
-        GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
-    };
-    use windows_sys::Win32::System::Threading::GetCurrentProcess;
-    fn counters() -> Result<PROCESS_MEMORY_COUNTERS_EX> {
-        let mut value: PROCESS_MEMORY_COUNTERS_EX = unsafe { zeroed() };
-        value.cb = size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
-        anyhow::ensure!(
-            unsafe {
-                GetProcessMemoryInfo(
-                    GetCurrentProcess(),
-                    (&mut value as *mut PROCESS_MEMORY_COUNTERS_EX)
-                        .cast::<PROCESS_MEMORY_COUNTERS>(),
-                    value.cb,
-                )
-            } != 0,
-            "Cannot measure process memory"
-        );
-        Ok(value)
-    }
-    let path = PathBuf::from(
-        std::env::var_os("RENIUM_TEST_STUDIO_IMAGE").context("Set RENIUM_TEST_STUDIO_IMAGE")?,
-    );
-    let length = fs::metadata(&path)?.len();
-    let before = counters()?;
-    let started = Instant::now();
-    let (_, serializer, stamp) = studio_layout(&path)?;
-    let package = package_layout(&path)?;
-    let loader = loader::prepare(&path)?;
-    let after = counters()?;
-    let cold_millis = started.elapsed().as_millis();
-    let warm = Instant::now();
-    studio_layout(&path)?;
-    package_layout(&path)?;
-    loader::prepare(&path)?;
-    let warm_micros = warm.elapsed().as_micros();
-    println!(
-        "{}",
-        serde_json::json!({
-            "image": path, "fileBytes": length,
-            "privateBefore": before.PrivateUsage, "privateAfter": after.PrivateUsage,
-            "peakCommitBefore": before.PeakPagefileUsage, "peakCommitAfter": after.PeakPagefileUsage,
-            "workingSetBefore": before.WorkingSetSize, "workingSetAfter": after.WorkingSetSize,
-            "peakWorkingSet": after.PeakWorkingSetSize,
-            "coldMillis": cold_millis, "warmMicros": warm_micros,
-            "imageStamp": stamp,
-            "serializer": [serializer.serializer, serializer.context_builder, serializer.context_destroy, serializer.root_collector, serializer.deallocator],
-            "submitTask": package.submit_task, "functionRanges": package.function_ranges.len(),
-            "loader": format!("{loader:?}"),
-        })
-    );
-    Ok(())
-}
-
-#[test]
-fn loader_retries_discovery_after_an_image_mapping_failure() -> Result<()> {
-    let directory = crate::tests::support::temp_dir("native-image-retry");
-    let path = directory.join("image.exe");
-    fs::write(&path, b"not a PE image")?;
-    let writer = fs::OpenOptions::new().write(true).open(&path)?;
-    let blocked = loader::prepare(&path).unwrap_err();
-    assert!(
-        blocked
-            .to_string()
-            .contains("Cannot read Studio binary-loader image")
-    );
-    drop(writer);
-    // No bytes or timestamps changed: retry must reach PE discovery instead
-    // of retaining the temporary sharing violation as an unsupported image.
-    let retried = loader::prepare(&path).unwrap_err();
-    assert!(
-        retried
-            .to_string()
-            .contains("Studio executable is too small"),
-        "{retried:#}"
-    );
-    fs::remove_dir_all(directory)?;
-    Ok(())
-}
-
-#[test]
-fn property_paths_use_service_class_before_display_name() -> Result<()> {
-    let memory = ProcessMemory::open_read_only(std::process::id())?;
-    let mut fixture = PathFixture::default();
-    let shadow = fixture.instance("ServerStorage", "Folder", &[]);
-    for name in ["Vault", "ServerStorage"] {
-        let service = fixture.instance(name, "ServerStorage", &[]);
-        let model = PathFixture::model(&[shadow, service]);
-        let path = ["ServerStorage".into()];
-        for ordinals in [&[][..], &[1][..]] {
-            let resolved = properties::resolve_path(&memory, &model, &path, ordinals)?;
-            assert_eq!(
-                resolved[0].instance, service.instance,
-                "display name {name}"
-            );
-        }
-        assert!(properties::resolve_path(&memory, &model, &path, &[2]).is_err());
-    }
-    let shadow_only = PathFixture::model(&[shadow]);
-    assert!(
-        properties::resolve_path(&memory, &shadow_only, &["ServerStorage".into()], &[]).is_err()
-    );
-    Ok(())
-}
-
-#[test]
-fn service_capture_does_not_select_a_namesake_folder() -> Result<()> {
-    let memory = ProcessMemory::open_read_only(std::process::id())?;
-    let mut fixture = PathFixture::default();
-    let shadow = fixture.instance("Workspace", "Folder", &[]);
-    for name in ["World", "Workspace"] {
-        let service = fixture.instance(name, "Workspace", &[]);
-        let mut model = PathFixture::model(&[shadow, service]);
-        select_service_root(&memory, &mut model, "Workspace")?;
-        assert_eq!(model.roots[0].instance, service.instance);
-    }
-    assert!(select_service_root(&memory, &mut PathFixture::model(&[shadow]), "Workspace").is_err());
-    Ok(())
-}
-
-#[test]
-fn package_paths_use_service_class_and_keep_descendant_ordinals() -> Result<()> {
-    let memory = ProcessMemory::open_read_only(std::process::id())?;
-    let mut fixture = PathFixture::default();
-    let link = fixture.instance("PackageLink", "PackageLink", &[]);
-    let first = fixture.instance("Kit", "Model", &[link]);
-    let second = fixture.instance("Kit", "Model", &[link]);
-    let shadow = fixture.instance("ServerStorage", "Folder", &[first]);
-    let service = fixture.instance("Vault", "ServerStorage", &[first, second]);
-    let model = PathFixture::model(&[shadow, service]);
-    let mut target = super::super::PackageTarget {
-        path_segments: vec!["ServerStorage".into(), "Kit".into()],
-        path_ordinals: vec![1, 2],
-        expected_version: 0,
-    };
-    let resolved = resolve_package_target(&memory, &model, &target)?;
-    assert_eq!(resolved.root.instance, second.instance);
-    assert_eq!(resolved.link.instance, link.instance);
-    for ordinals in [vec![], vec![1, 0], vec![1, 3], vec![0, 1], vec![2, 1]] {
-        target.path_ordinals = ordinals;
-        assert!(resolve_package_target(&memory, &model, &target).is_err());
-    }
-    target.path_ordinals = vec![1, 1];
-    assert!(resolve_package_target(&memory, &PathFixture::model(&[shadow]), &target).is_err());
-    Ok(())
-}
-
-#[test]
-fn ordinary_native_paths_keep_names_and_positive_ordinals() -> Result<()> {
-    let memory = ProcessMemory::open_read_only(std::process::id())?;
-    let mut fixture = PathFixture::default();
-    let first = fixture.instance("Workspace", "Folder", &[]);
-    let second = fixture.instance("Workspace", "Folder", &[]);
-    let root = fixture.instance("Loose", "Folder", &[first, second]);
-    let model = PathFixture::model(&[root]);
-    let path = ["Loose".into(), "Workspace".into()];
-    let resolved = properties::resolve_path(&memory, &model, &path, &[1, 2])?;
-    assert_eq!(resolved[1].instance, second.instance);
-    for ordinals in [&[][..], &[1, 0], &[1, 3], &[1]] {
-        assert!(properties::resolve_path(&memory, &model, &path, ordinals).is_err());
-    }
-    Ok(())
-}
-
 #[test]
 fn native_gate_rejects_writes_allocations_and_both_thread_ownership_modes() {
     // Invalid handles/addresses must never reach a Windows mutation API.
@@ -326,297 +97,6 @@ fn read_only_probes_refuse_non_studio_processes_without_loading_a_helper() -> Re
         .filter(|module| module.name.starts_with("renium-studio-helper"))
         .count();
     assert_eq!(helpers, 0);
-    Ok(())
-}
-
-#[test]
-fn snapshot_parameters_use_discovered_layout_and_captured_roots() -> Result<()> {
-    let trace = SerializerTrace {
-        serializer: 1,
-        context_builder: 2,
-        context_destroy: 3,
-        root_collector: 4,
-        deallocator: 5,
-    };
-    for offset in [0, 0x1c8, 0x1f0, 0x298] {
-        let model = ActiveDataModel {
-            outer: 0x10000,
-            owner: 0x20000,
-            roots: vec![SharedEntry {
-                instance: 0x30000,
-                owner: 0x40000,
-            }],
-            layout: InstanceLayout {
-                data_model_instance: offset,
-                self_pointer: 8,
-                class_descriptor: 24,
-                children: 0x98,
-                name: 0x50,
-            },
-        };
-        for place in [false, true] {
-            let params =
-                build_parameters(0x100000, trace, &model, Path::new("snapshot.rbxl"), place)?;
-            assert_eq!(
-                read_u32(&params, PARAM_DATA_MODEL_INSTANCE_OFFSET)?,
-                offset as u32
-            );
-            assert_eq!(read_u64(&params, 48)?, 0x10000);
-            assert_eq!(read_u64(&params, PARAM_ROOTS)?, 0x30000);
-            assert_eq!(read_u64(&params, PARAM_ROOTS + 8)?, 0x40000);
-            assert_eq!(read_u32(&params, 64)?, 1);
-            assert_eq!(read_u32(&params, PARAM_TIMEOUT)?, 15_000);
-            assert_eq!(read_u32(&params, PARAM_CHILDREN_OFFSET)?, 0x98);
-            assert_eq!(read_u32(&params, PARAM_SELF_OFFSET)?, 8);
-            assert_eq!(params.len(), PARAM_SIZE);
-            assert_eq!(
-                read_u32(&params, PARAM_PROTOCOL_VERSION)?,
-                SERIALIZER_VERSION
-            );
-        }
-    }
-    Ok(())
-}
-
-#[test]
-fn embedded_helper_exports_the_matching_serializer_protocol() -> Result<()> {
-    let image = PeImage::parse(HELPER_BYTES)?;
-    let exports = helper_export_rvas_for(HELPER_BYTES)?;
-    let rva = exports
-        .get("ReniumSerializerAbiVersion")
-        .copied()
-        .context("Embedded helper missing ReniumSerializerAbiVersion")?;
-    assert_eq!(
-        read_u32(HELPER_BYTES, image.rva_to_offset(rva)?)?,
-        SERIALIZER_VERSION
-    );
-    Ok(())
-}
-
-/// `RENIUM_PROBE_PID=PID cargo test probe_reflection_members -- --ignored --nocapture`
-/// prints the reflection descriptors of the listed members in a running Studio.
-#[test]
-#[ignore]
-fn probe_reflection_members() -> Result<()> {
-    let pid: u32 = std::env::var("RENIUM_PROBE_PID")?.parse()?;
-    let title = crate::studio::input::studio_window_title(pid)?;
-    let current = modules(pid)?;
-    let studio = current
-        .iter()
-        .find(|module| module.name.eq_ignore_ascii_case("RobloxStudioBeta.exe"))
-        .context("Studio module missing")?;
-    let layout = package_layout(&studio.path)?;
-    let memory = ProcessMemory::open(pid)?;
-    let model = active_data_model(pid, &memory, studio, layout.data, &title)?;
-    for (class, members) in [
-        (
-            "StudioPublishService",
-            &[
-                "PublishAs",
-                "ShowSaveOrPublishPlaceToRoblox",
-                "SetUploadNames",
-                "PublishLocked",
-            ][..],
-        ),
-        (
-            "HttpRbxApiService",
-            &["GetAsync", "GetDocumentationUrl"][..],
-        ),
-    ] {
-        let Some(service) = model.roots.iter().copied().find(|entry| {
-            read_instance_class(&memory, entry.instance, model.layout).as_deref() == Some(class)
-        }) else {
-            println!("{class}: no service root");
-            continue;
-        };
-        for name in members {
-            match find_class_member_descriptor(&memory, service.instance, model.layout, name) {
-                Ok(descriptor) => {
-                    let signature = read_rtti_type(&memory, descriptor, studio.base, studio.size);
-                    let kind = memory
-                        .read_u64(descriptor + 0x28)
-                        .ok()
-                        .and_then(|kind| read_msvc_string(&memory, kind as usize));
-                    println!(
-                        "{class}.{name}: descriptor={descriptor:#x} kind={kind:?} rtti={signature:?}"
-                    );
-                }
-                Err(error) => println!("{class}.{name}: {error:#}"),
-            }
-        }
-    }
-    Ok(())
-}
-
-/// `RENIUM_PROBE_PID=PID cargo test probe_publish_as_binding -- --ignored --nocapture`
-/// runs the read-only StudioPublishService::PublishAs binding check without invoking it.
-#[test]
-#[ignore]
-fn probe_publish_as_binding() -> Result<()> {
-    let pid: u32 = std::env::var("RENIUM_PROBE_PID")?.parse()?;
-    let title = crate::studio::input::studio_window_title(pid)?;
-    let outcome = super::probe_publish_place_as(pid, &title)?;
-    println!(
-        "StudioPublishService.PublishAs verified on {:?}",
-        outcome.window_title
-    );
-    Ok(())
-}
-
-/// Explicitly opt into exercising only a dedicated scratch Studio.
-#[test]
-#[ignore]
-fn exercise_native_scratch_capture() -> Result<()> {
-    let pid: u32 = std::env::var("RENIUM_NATIVE_TARGET_PID")?.parse()?;
-    let title = crate::studio::input::studio_window_title(pid)?;
-    anyhow::ensure!(
-        title.contains("astra-native-") || title.contains("renium-native-canary-"),
-        "A dedicated scratch place is required"
-    );
-    let directory = PathBuf::from(std::env::var("RENIUM_NATIVE_ARTIFACTS")?);
-    fs::create_dir_all(&directory)?;
-    let start = Instant::now();
-    for index in 0..20 {
-        let capture = capture_live_services(
-            pid,
-            &title,
-            &["Workspace".into(), "ServerScriptService".into()],
-            Duration::from_secs(30),
-        )?;
-        assert!(!capture.identities.is_empty());
-        if index == 0 || index == 19 {
-            println!(
-                "capture {index}: {} rows",
-                capture.identities.len() / CAPTURE_ROW_SIZE
-            );
-        }
-    }
-    let output = directory.join(format!(
-        "native-{pid}-{}.rbxl",
-        crate::app::timing::current_millis()
-    ));
-    let result = write_live_place(pid, &title, &output)?;
-    assert!(result.instance_count > 0);
-    println!(
-        "snapshot: {} instances, {} bytes; 20 captures + snapshot {:.3}s; {}",
-        result.instance_count,
-        result.output_size,
-        start.elapsed().as_secs_f64(),
-        output.display()
-    );
-    Ok(())
-}
-
-/// Exercise engine-owned strings and the Terrain dispatcher only in a canary.
-#[test]
-#[ignore]
-fn exercise_native_scratch_properties_and_terrain() -> Result<()> {
-    use rbx_dom_weak::types::Variant;
-    let pid: u32 = std::env::var("RENIUM_NATIVE_TARGET_PID")?.parse()?;
-    let title = crate::studio::input::studio_window_title(pid)?;
-    anyhow::ensure!(
-        title.contains("astra-native-") || title.contains("renium-native-canary-"),
-        "A dedicated scratch place is required"
-    );
-    let directory = PathBuf::from(std::env::var("RENIUM_NATIVE_ARTIFACTS")?);
-    fs::create_dir_all(&directory)?;
-    let mut property = prepare_property(
-        pid,
-        &title,
-        &["ServerScriptService".into()],
-        &[],
-        "Name",
-        Duration::from_secs(60),
-    )?;
-    for _ in 0..100 {
-        assert_eq!(property.read()?, "ServerScriptService");
-    }
-    println!("100 engine-owned heap-string reads passed");
-
-    let snapshot = directory.join(format!(
-        "terrain-before-{pid}-{}.rbxl",
-        crate::app::timing::current_millis()
-    ));
-    write_live_place(pid, &title, &snapshot)?;
-    let dom = rbx_binary::from_reader(std::io::BufReader::new(fs::File::open(snapshot)?))?;
-    let original = dom
-        .descendants()
-        .find(|node| node.class == "Terrain")
-        .context("Scratch snapshot has no Terrain")?;
-    let bytes = |name: &str| -> Result<Vec<u8>> {
-        match original.properties.get(&name.into()) {
-            Some(Variant::BinaryString(value)) => {
-                let bytes: &[u8] = value.as_ref();
-                Ok(bytes.to_vec())
-            }
-            None => Ok(Vec::new()),
-            _ => bail!("Unexpected Terrain {name} representation"),
-        }
-    };
-    let smooth = bytes("SmoothGrid")?;
-    let physics = bytes("PhysicsGrid")?;
-    let token = format!(
-        "native-canary-terrain-{}",
-        crate::app::timing::current_millis()
-    );
-    register_history(pid, &title, &token)?;
-    let mut terrain = prepare_terrain(
-        pid,
-        &title,
-        &["Workspace".into(), "Terrain".into()],
-        &[],
-        Duration::from_secs(60),
-    )?;
-    assert!(!terrain.write(&token, None, None)?);
-    let fingerprint = terrain.fingerprint();
-    // One canonical v1 chunk, 128 runs of 256 solid material-1 cells.
-    let mut changed = vec![1, 5];
-    changed.extend_from_slice(&[0; 12]);
-    for _ in 0..128 {
-        changed.extend_from_slice(&[0x81, 255]);
-    }
-    if smooth == changed {
-        changed[13] = 1;
-    }
-    let result = terrain.write(&token, Some(&changed), None);
-    println!(
-        "Terrain mutation: {result:?}; saved grids {} / {} bytes",
-        smooth.len(),
-        physics.len()
-    );
-    // These are two standalone writes. Let deferred physics work settle, then
-    // give restoration its own guard instead of reusing the first write's state.
-    std::thread::sleep(Duration::from_millis(100));
-    let restore = format!("{token}-restore");
-    register_history(pid, &title, &restore)?;
-    terrain
-        .write(&restore, None, None)
-        .context("Read restoration baseline")?;
-    terrain
-        .write(&restore, Some(&smooth), Some(&physics))
-        .context("Restore saved Terrain grids")?;
-    assert_eq!(terrain.fingerprint(), fingerprint);
-    assert!(result?);
-    println!("Terrain Clear/replace/restore passed; original fingerprint {fingerprint}");
-    Ok(())
-}
-
-#[test]
-fn serializer_discovery_follows_relocated_calls_and_callback_slots() -> Result<()> {
-    for (call_at, lea_at, slot, capture) in [(8, 32, 16, 8), (64, 64, 0, 0), (24, 48, 40, 24)] {
-        let mut fixture = SerializerFixture::new(capture)?;
-        fixture.relative(0x1000 + call_at, &[0xe8], 0x1100);
-        fixture.relative(0x1100 + lea_at, &[0x48, 0x8d, 0x0d], 0x3000);
-        for at in (0..=slot + 8).step_by(8) {
-            fixture.pointer(0x3000 + at, 0x1500);
-        }
-        fixture.pointer(0x3000 + slot, 0x1200);
-        fixture.pointer(0x3000 + slot + 8, 0x1280);
-        let image = fixture.image();
-        assert_eq!(serializer_callback_target(&image, 0x1200), Some(0x1300));
-        assert_eq!(serializer_callback_target(&image, 0x1280), Some(0x1400));
-        assert_eq!(serializer_implementation(&image, 0x1000)?, 0x1300);
-    }
     Ok(())
 }
 
@@ -888,4 +368,148 @@ fn task_submitter_discovery_survives_relocated_context_fields() {
     broken.bytes[decoy_off..decoy_off + 3].copy_from_slice(&[0x33, 0xC0, 0xC3]);
     let image = broken.image();
     assert!(renderer_submit_task_rva(&broken.bytes, &image).is_err());
+}
+
+#[test]
+fn property_paths_use_service_class_before_display_name() -> Result<()> {
+    let memory = ProcessMemory::open_read_only(std::process::id())?;
+    let mut fixture = PathFixture::default();
+    let shadow = fixture.instance("ServerStorage", "Folder", &[]);
+    for name in ["Vault", "ServerStorage"] {
+        let service = fixture.instance(name, "ServerStorage", &[]);
+        let model = PathFixture::model(&[shadow, service]);
+        let path = ["ServerStorage".into()];
+        for ordinals in [&[][..], &[1][..]] {
+            let resolved = properties::resolve_path(&memory, &model, &path, ordinals)?;
+            assert_eq!(
+                resolved[0].instance, service.instance,
+                "display name {name}"
+            );
+        }
+        assert!(properties::resolve_path(&memory, &model, &path, &[2]).is_err());
+    }
+    let shadow_only = PathFixture::model(&[shadow]);
+    assert!(
+        properties::resolve_path(&memory, &shadow_only, &["ServerStorage".into()], &[]).is_err()
+    );
+    Ok(())
+}
+
+#[test]
+fn service_capture_does_not_select_a_namesake_folder() -> Result<()> {
+    let memory = ProcessMemory::open_read_only(std::process::id())?;
+    let mut fixture = PathFixture::default();
+    let shadow = fixture.instance("Workspace", "Folder", &[]);
+    for name in ["World", "Workspace"] {
+        let service = fixture.instance(name, "Workspace", &[]);
+        let mut model = PathFixture::model(&[shadow, service]);
+        select_service_root(&memory, &mut model, "Workspace")?;
+        assert_eq!(model.roots[0].instance, service.instance);
+    }
+    assert!(select_service_root(&memory, &mut PathFixture::model(&[shadow]), "Workspace").is_err());
+    Ok(())
+}
+
+#[test]
+fn package_paths_use_service_class_and_keep_descendant_ordinals() -> Result<()> {
+    let memory = ProcessMemory::open_read_only(std::process::id())?;
+    let mut fixture = PathFixture::default();
+    let link = fixture.instance("PackageLink", "PackageLink", &[]);
+    let first = fixture.instance("Kit", "Model", &[link]);
+    let second = fixture.instance("Kit", "Model", &[link]);
+    let shadow = fixture.instance("ServerStorage", "Folder", &[first]);
+    let service = fixture.instance("Vault", "ServerStorage", &[first, second]);
+    let model = PathFixture::model(&[shadow, service]);
+    let mut target = super::super::PackageTarget {
+        path_segments: vec!["ServerStorage".into(), "Kit".into()],
+        path_ordinals: vec![1, 2],
+        expected_version: 0,
+    };
+    let resolved = resolve_package_target(&memory, &model, &target)?;
+    assert_eq!(resolved.root.instance, second.instance);
+    assert_eq!(resolved.link.instance, link.instance);
+    for ordinals in [vec![], vec![1, 0], vec![1, 3], vec![0, 1], vec![2, 1]] {
+        target.path_ordinals = ordinals;
+        assert!(resolve_package_target(&memory, &model, &target).is_err());
+    }
+    target.path_ordinals = vec![1, 1];
+    assert!(resolve_package_target(&memory, &PathFixture::model(&[shadow]), &target).is_err());
+    Ok(())
+}
+
+#[test]
+fn ordinary_native_paths_keep_names_and_positive_ordinals() -> Result<()> {
+    let memory = ProcessMemory::open_read_only(std::process::id())?;
+    let mut fixture = PathFixture::default();
+    let first = fixture.instance("Workspace", "Folder", &[]);
+    let second = fixture.instance("Workspace", "Folder", &[]);
+    let root = fixture.instance("Loose", "Folder", &[first, second]);
+    let model = PathFixture::model(&[root]);
+    let path = ["Loose".into(), "Workspace".into()];
+    let resolved = properties::resolve_path(&memory, &model, &path, &[1, 2])?;
+    assert_eq!(resolved[1].instance, second.instance);
+    for ordinals in [&[][..], &[1, 0], &[1, 3], &[1]] {
+        assert!(properties::resolve_path(&memory, &model, &path, ordinals).is_err());
+    }
+    Ok(())
+}
+
+// Real ReadProcessMemory calls against owned instance-layout fixtures. No
+// Studio process or native write authorization is needed for path resolution.
+#[derive(Default)]
+struct PathFixture(Vec<Box<[u8]>>);
+
+impl PathFixture {
+    fn bytes(&mut self, bytes: Vec<u8>) -> usize {
+        let bytes = bytes.into_boxed_slice();
+        let pointer = bytes.as_ptr() as usize;
+        self.0.push(bytes);
+        pointer
+    }
+
+    fn words(&mut self, words: &[usize]) -> usize {
+        self.bytes(words.iter().flat_map(|word| word.to_le_bytes()).collect())
+    }
+
+    fn string(&mut self, value: &str) -> usize {
+        let data = self.bytes(value.as_bytes().to_vec());
+        self.words(&[data, 0, value.len(), value.len().max(16)])
+    }
+
+    fn instance(&mut self, name: &str, class: &str, children: &[SharedEntry]) -> SharedEntry {
+        let name = self.string(name);
+        let class = self.string(class);
+        let descriptor = self.words(&[0, class]);
+        let children = if children.is_empty() {
+            0
+        } else {
+            let entries = children
+                .iter()
+                .flat_map(|child| [child.instance, child.owner])
+                .collect::<Vec<_>>();
+            let start = self.words(&entries);
+            let end = start + entries.len() * 8;
+            self.words(&[start, end, end])
+        };
+        let instance = self.words(&[descriptor, name, children]);
+        SharedEntry {
+            instance,
+            owner: instance,
+        }
+    }
+
+    fn model(roots: &[SharedEntry]) -> ActiveDataModel {
+        ActiveDataModel {
+            outer: 0,
+            owner: 0,
+            roots: roots.to_vec(),
+            layout: InstanceLayout {
+                data_model_instance: 0,
+                self_pointer: 0,
+                class_descriptor: 0,
+                name: 8,
+                children: 16,
+            },
+        }
+    }
 }

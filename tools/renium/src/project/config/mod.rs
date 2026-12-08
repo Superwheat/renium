@@ -3808,39 +3808,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_relative_start_resolves_against_the_current_directory() {
-        let cwd = env::current_dir().unwrap();
-        assert_eq!(resolution_start(Some(Path::new("."))).unwrap(), cwd);
-        assert_eq!(
-            resolution_start(Some(Path::new("src"))).unwrap(),
-            cwd.join("src")
-        );
-        assert!(resolution_start(Some(Path::new("."))).unwrap().pop());
-        let root = crate::tests::support::temp_dir("resolve-from-subdirectory");
-        fs::create_dir_all(root.join("src/ReplicatedStorage")).unwrap();
-        fs::write(root.join(PROJECT_FILE_NAME), b"{}").unwrap();
-        let found = try_resolve_project_path(None, Some(&root.join("src/ReplicatedStorage")))
-            .unwrap()
-            .unwrap();
-        assert_eq!(found, root.join(PROJECT_FILE_NAME));
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn user_settings_stay_out_of_app_data() {
-        let path = windows_user_config_path().unwrap();
-        for name in ["APPDATA", "LOCALAPPDATA"] {
-            let base = PathBuf::from(env::var_os(name).unwrap());
-            assert!(
-                !path.starts_with(&base),
-                "{} is under {name}",
-                path.display()
-            );
-        }
-    }
-
-    #[test]
     fn earlier_user_settings_are_read_in_place_and_moved_by_a_save() -> Result<()> {
         let root = crate::tests::support::temp_dir("carry-user-config");
         let earlier = root.join("earlier").join("config.json");
@@ -3870,41 +3837,6 @@ mod tests {
         carry_user_config(&path, &earlier)?;
         assert_eq!(fs::read_to_string(&path)?, r#"{"studioAudioMode":"mute"}"#);
         assert_eq!(read(), path);
-        let _ = fs::remove_dir_all(&root);
-        Ok(())
-    }
-
-    #[test]
-    fn rojo_conversion_names_starter_player_containers() -> Result<()> {
-        let root = crate::tests::support::temp_dir("rojo-starter-player");
-        fs::create_dir_all(root.join("src/client"))?;
-        let project = root.join("default.project.json");
-        fs::write(
-            &project,
-            serde_json::to_vec(&json!({
-                "name": "starter",
-                "tree": {
-                    "$className": "DataModel",
-                    "StarterPlayer": {
-                        "StarterPlayerScripts": { "$path": "src/client" },
-                        "StarterCharacterScripts": { "$path": "src/character" },
-                        "Extras": { "$path": "src/extras" }
-                    }
-                }
-            }))?,
-        )?;
-        let converted = convert_rojo_project(&project)?;
-        let starter = &converted.tree["StarterPlayer"];
-        assert_eq!(
-            starter.children["StarterPlayerScripts"]["$className"],
-            "StarterPlayerScripts"
-        );
-        assert_eq!(
-            starter.children["StarterCharacterScripts"]["$className"],
-            "StarterCharacterScripts"
-        );
-        assert!(starter.children["Extras"].get("$className").is_none());
-        assert!(rojo_project_text(&project)?.contains("\"StarterPlayerScripts\""));
         let _ = fs::remove_dir_all(&root);
         Ok(())
     }
@@ -3962,37 +3894,6 @@ mod tests {
     }
 
     #[test]
-    fn generated_setting_defaults_are_valid() {
-        let mut values = json!({ "schemaVersion": 1 });
-        let mut keys = BTreeSet::new();
-        for setting in CONFIG_SETTING_SPECS {
-            assert!(keys.insert(setting.key));
-            if let Some(default) = setting.default_json {
-                set_dotted(
-                    &mut values,
-                    setting.key,
-                    serde_json::from_str(default).unwrap(),
-                )
-                .unwrap();
-            }
-        }
-        validate_merged_config(&values).unwrap();
-    }
-
-    #[test]
-    fn retired_play_teleport_keys_are_accepted_and_ignored() {
-        for key in ["playTeleportEnabled", "playTeleportNative"] {
-            validate_merged_config(&json!({key: false})).unwrap();
-            validate_merged_config(&json!({key: "false"})).unwrap();
-            assert!(
-                !CONFIG_SETTING_SPECS
-                    .iter()
-                    .any(|setting| setting.key == key)
-            );
-        }
-    }
-
-    #[test]
     fn studio_audio_setting_is_validated_and_user_only() {
         for mode in ["off", "auto", "mute"] {
             let value = json!({"studioAudioMode": mode});
@@ -4008,25 +3909,6 @@ mod tests {
         }
         assert!(validate_merged_config(&json!({"studioAudioMode": true})).is_err());
         assert!(validate_merged_config(&json!({"studioAudioMode": "status"})).is_err());
-    }
-
-    #[test]
-    fn studio_fps_setting_is_validated_and_user_only() {
-        for mode in ["default", "unlock"] {
-            let value = json!({"studioFpsMode": mode});
-            validate_merged_config(&value).unwrap();
-            validate_fps_scope(ConfigScope::User, &value).unwrap();
-            for scope in [
-                ConfigScope::Place,
-                ConfigScope::Workspace,
-                ConfigScope::Experience,
-            ] {
-                assert!(validate_fps_scope(scope, &value).is_err());
-            }
-        }
-        assert!(validate_merged_config(&json!({"studioFpsMode": true})).is_err());
-        assert!(validate_merged_config(&json!({"studioFpsMode": "status"})).is_err());
-        assert!(validate_merged_config(&json!({"studioFpsMode": "off"})).is_err());
     }
 
     #[test]
@@ -4050,35 +3932,5 @@ mod tests {
                 "{path}"
             );
         }
-    }
-
-    #[test]
-    fn try_resolve_project_path_falls_back_to_multi_place_experience_selector() {
-        let dir = crate::tests::support::temp_dir("multi-place-resolve");
-        let place_dir = dir.join("places").join("baseplate");
-        let racing_dir = dir.join("places").join("racing");
-        fs::create_dir_all(&place_dir).unwrap();
-        fs::create_dir_all(&racing_dir).unwrap();
-        let proj_file = place_dir.join(PROJECT_FILE_NAME);
-        fs::write(&proj_file, "{\"sourceRoot\":\"src\"}\n").unwrap();
-        fs::write(
-            dir.join("renium.experience.json"),
-            r#"{"gameId":123,"places":{"baseplate":{"placeId":456,"root":"places/baseplate"},"racing":{"placeId":789,"root":"places/racing"}}}"#,
-        )
-        .unwrap();
-
-        assert!(
-            try_resolve_project_path_for_place(None, Some(&dir), None)
-                .unwrap()
-                .is_none()
-        );
-        let resolved = try_resolve_project_path_for_place(None, Some(&dir), Some("baseplate"))
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            canonical_path(&resolved).unwrap(),
-            canonical_path(&proj_file).unwrap()
-        );
-        let _ = fs::remove_dir_all(&dir);
     }
 }

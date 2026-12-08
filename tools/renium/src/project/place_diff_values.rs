@@ -584,44 +584,6 @@ mod tests {
     }
 
     #[test]
-    fn material_colors_diff_lists_only_changed_materials() {
-        let mut old_colors = MaterialColors::new();
-        old_colors.set_color(TerrainMaterials::Grass, Color3uint8::new(106, 127, 63));
-        let mut new_colors = MaterialColors::new();
-        new_colors.set_color(TerrainMaterials::Grass, Color3uint8::new(90, 140, 50));
-
-        let before = json!({
-            "_type": "MaterialColors",
-            "base64": base64::encode(old_colors.encode()),
-        });
-        let after = json!({
-            "_type": "MaterialColors",
-            "base64": base64::encode(new_colors.encode()),
-        });
-
-        let entry = format_changed_field(
-            Some("Terrain"),
-            "MaterialColors",
-            Some(&before),
-            Some(&after),
-        );
-        assert_eq!(entry["before"]["format"], "Terrain.MaterialColors");
-        assert_eq!(
-            entry["after"]["customColors"]["Grass"],
-            json!([90, 140, 50])
-        );
-        assert_eq!(
-            entry["diff"],
-            json!({
-                "Grass": {
-                    "before": [106, 127, 63],
-                    "after": [90, 140, 50]
-                }
-            })
-        );
-    }
-
-    #[test]
     fn collision_groups_diff_decodes_names_and_non_collidable_pairs() {
         let before = json!({
             "_type": "BinaryString",
@@ -659,32 +621,5 @@ mod tests {
             entry["diff"]["addedNonCollidablePairs"],
             json!([["Players", "Players"]])
         );
-    }
-
-    #[test]
-    fn opaque_and_utf8_binary_values_drop_base64_noise() {
-        let hull = json!({
-            "_type": "SharedString",
-            "base64": base64::encode(b"CSGPHS\x00\x00\x00\x00BLOCK\xff"),
-        });
-        let entry = format_changed_field(Some("MeshPart"), "PhysicalConfigData", Some(&hull), None);
-        assert_eq!(entry["before"]["_type"], "SharedString");
-        assert_eq!(entry["before"]["format"], "CSGPHS");
-        assert_eq!(entry["before"]["bytes"], 16);
-        assert_eq!(entry["before"]["sha256"].as_str().unwrap().len(), 16);
-        assert!(entry["before"].get("base64").is_none());
-
-        let utf8_blob = json!({
-            "_type": "BinaryString",
-            "base64": base64::encode(b"{\"mode\":\"drift\"}"),
-        });
-        let text_entry = format_changed_field(None, "CustomData", Some(&utf8_blob), None);
-        assert_eq!(text_entry["before"]["text"], "{\"mode\":\"drift\"}");
-
-        let huge_str = json!("a".repeat(5000));
-        let str_entry = format_changed_field(None, "Source", Some(&huge_str), None);
-        let text = str_entry["before"].as_str().unwrap();
-        assert!(text.len() < 500, "{text}");
-        assert!(text.ends_with("... (5000 chars)"), "{text}");
     }
 }

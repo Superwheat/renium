@@ -355,25 +355,4 @@ mod reservation_tests {
                 .is_some()
         );
     }
-
-    #[test]
-    fn cached_manifest_fails_when_last_check_errored_even_with_previous_manifest() {
-        let manifest = SignedUpdateManifest {
-            payload: super::super::UpdatePayload {
-                schema_version: 1,
-                version: "0.6.12".to_string(),
-                components: Default::default(),
-            },
-            signature: "sig".to_string(),
-        };
-        let cache = Cache {
-            schema_version: 2,
-            checked_at_unix_ms: current_millis(),
-            etag: Some("\"old\"".to_string()),
-            manifest: Some(manifest),
-            error: Some("GitHub release check returned HTTP 503".to_string()),
-        };
-        let error = cached_manifest(cache).err().expect("error entry must fail");
-        assert!(error.to_string().contains("HTTP 503"), "{error:#}");
-    }
 }

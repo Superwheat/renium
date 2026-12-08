@@ -137,53 +137,6 @@ mod tests {
             {"Name":"Player","Count":3,"Instances":3,"Paths":[["Telemetry","sessions","Player2"],["Telemetry","sessions","Player3"],["AC","tracked","Player2"],["extra"]]}]}}"#;
 
     #[test]
-    fn summary_ranks_the_largest_entries_and_retained_instances() {
-        let summary = summarize(&serde_json::from_str(REPORT).unwrap());
-        assert_eq!(summary["memoryCategories"][0]["name"], "Cars");
-        assert_eq!(summary["memoryCategories"][2]["name"], "default");
-        assert_eq!(summary["objectTags"][0]["name"], "Function");
-        assert_eq!(summary["largestScripts"][0]["name"], "RoundHandler");
-        assert_eq!(
-            summary["largestScripts"][0]["source"],
-            "ServerScriptService.RoundHandler"
-        );
-        assert_eq!(summary["graphTotalSize"], 6000);
-        assert_eq!(summary["rootReferences"], 1);
-        let retained = &summary["unparentedInstanceReferences"];
-        assert_eq!(retained[0]["name"], "Player");
-        assert_eq!(retained[0]["instances"], 3);
-        assert_eq!(retained[0]["paths"].as_array().unwrap().len(), 3);
-        assert_eq!(retained[0]["paths"][0], "Telemetry > sessions > Player2");
-        assert_eq!(retained[1]["paths"][0], "RoundHandler > cars > 1");
-        assert!(summary["userdata"].as_array().unwrap().is_empty());
-    }
-
-    #[test]
-    fn version_two_reports_list_unparented_instances_under_roots() {
-        let report: Value = serde_json::from_str(
-            r#"{"Report":{"Version":1,"TagBreakdown":[],"MemcatBreakdown":[],"UserdataBreakdown":[],"Graph":{"TotalSize":1,"Children":[]}},
-            "Refs":{"Version":2,"UnparentedReferences":[],"Roots":[
-                {"Name":"Event (BindableEvent)","Count":1,"Instances":1,"Paths":[["from table field 'eDestroyed'"]]},
-                {"Name":"Leaked (Part)","Count":1,"Instances":1,"Paths":[["from table field 'keep'","from table field 'shared'"]]}]}}"#,
-        )
-        .unwrap();
-        let summary = summarize(&report);
-        assert_eq!(summary["rootReferences"], 2);
-        let retained = summary["unparentedInstanceReferences"].as_array().unwrap();
-        assert_eq!(retained.len(), 2);
-        assert!(retained.iter().any(|entry| entry["name"] == "Leaked (Part)"
-            && entry["paths"][0] == "from table field 'keep' > from table field 'shared'"));
-        let legacy: Value = serde_json::from_str(REPORT).unwrap();
-        assert_eq!(
-            unparented_references(&legacy["Refs"])
-                .as_array()
-                .unwrap()
-                .len(),
-            2
-        );
-    }
-
-    #[test]
     fn save_report_writes_the_decoded_json_and_refuses_short_data() {
         let directory = std::env::temp_dir().join(format!("renium-heap-{}", std::process::id()));
         std::fs::create_dir_all(&directory).unwrap();

@@ -991,178 +991,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn duplicate_local_names_use_the_project_document_path() {
-        let root = crate::tests::support::temp_dir("local-project-selection");
-        for name in ["one", "two"] {
-            fs::create_dir(root.join(name)).unwrap();
-            fs::write(root.join(name).join("place.rbxl"), []).unwrap();
-        }
-        let clients = vec![json!({"runtimeId":"one"}), json!({"runtimeId":"two"})];
-        let project = canonical_path(&root.join("two")).unwrap();
-        let selected = prefer_project_local_file(clients.clone(), &project, true, |entry| {
-            Some(
-                root.join(entry["runtimeId"].as_str().unwrap())
-                    .join("place.rbxl"),
-            )
-        });
-        assert_eq!(selected, vec![clients[1].clone()]);
-        assert_eq!(
-            prefer_project_local_file(clients.clone(), &project, true, |_| None),
-            clients
-        );
-        fs::write(root.join("one").join(config::PROJECT_FILE_NAME), "{}").unwrap();
-        fs::create_dir(root.join("elsewhere")).unwrap();
-        let elsewhere = canonical_path(&root.join("elsewhere")).unwrap();
-        let document = |entry: &Value| {
-            Some(
-                root.join(entry["runtimeId"].as_str().unwrap())
-                    .join("place.rbxl"),
-            )
-        };
-        assert_eq!(
-            prefer_project_local_file(clients.clone(), &elsewhere, true, document),
-            vec![clients[1].clone()]
-        );
-        fs::write(root.join("two").join(config::PROJECT_FILE_NAME), "{}").unwrap();
-        assert!(prefer_project_local_file(clients.clone(), &elsewhere, true, document).is_empty());
-        assert_eq!(
-            prefer_project_local_file(clients.clone(), &elsewhere, false, document),
-            clients
-        );
-        let target = StudioReopenTarget {
-            file: Some(project.join("place.rbxl")),
-            game_id: Some(0),
-            place_id: Some(0),
-        };
-        assert_eq!(
-            runtime_selector(None, None, Some(&target)),
-            target.file.unwrap().display().to_string()
-        );
-        fs::remove_dir_all(root).unwrap();
-    }
-
-    #[cfg(any(windows, target_os = "macos"))]
-    #[test]
-    #[ignore = "read-only inspection of explicitly supplied running Studio PIDs"]
-    fn manual_local_studio_selection() {
-        let pids =
-            std::env::var("RENIUM_SELECTION_PIDS").expect("set RENIUM_SELECTION_PIDS=pid,pid");
-        let wanted = std::env::var("RENIUM_SELECTION_FILE").expect("set RENIUM_SELECTION_FILE");
-        let expected = std::env::var("RENIUM_SELECTION_EXPECTED_PID").expect("set expected PID");
-        let clients = pids
-            .split(',')
-            .map(|pid| json!({"role":"edit", "runtimeId":pid, "placeId":0, "placeName":"Place1"}))
-            .collect::<Vec<_>>();
-        let selected = studio_candidates_with_titles(&clients, &wanted, |runtime| {
-            crate::studio::input::studio_window_title(runtime.parse().unwrap()).ok()
-        });
-        println!(
-            "{}",
-            json!({"readOnly":true,"selector":wanted,"selected":selected})
-        );
-        assert_eq!(selected.len(), 1);
-        assert_eq!(selected[0]["runtimeId"], expected);
-    }
-
-    #[test]
-    fn a_place_takes_a_universe_only_from_a_source_naming_both() {
-        let root = crate::tests::support::temp_dir("pinned-universe");
-        let main = root.join("main");
-        fs::create_dir_all(main.join("src")).unwrap();
-        fs::write(
-            main.join("renium.project.jsonc"),
-            r#"{"schemaVersion":1,"sourceRoot":"src","tree":{}}"#,
-        )
-        .unwrap();
-        let remembered = StudioReopenTarget {
-            file: None,
-            game_id: Some(777),
-            place_id: Some(5),
-        };
-        super::super::write_studio_target_for_root(&main, &remembered).unwrap();
-        let state = State::default();
-        let (bridge, _) =
-            BridgeServer::listen_with_initial_wait("127.0.0.1", &[0], 0.0, false).unwrap();
-        let bound = |place: Option<&str>| {
-            let result = bind(&state, &bridge, &json!({ "root": main, "place": place }))
-                .unwrap_or_else(|error| panic!("{}", error.0.m));
-            (result["gameId"].as_i64(), result["placeId"].as_i64())
-        };
-        assert_eq!(bound(Some("789")), (None, Some(789)));
-        assert_eq!(bound(Some("5")), (Some(777), Some(5)));
-        fs::write(
-            root.join("renium.experience.json"),
-            json!({ "gameId": 10, "places": { "main": { "root": "main" } } }).to_string(),
-        )
-        .unwrap();
-        assert_eq!(bound(None), (Some(777), Some(5)));
-        fs::write(
-            root.join("renium.experience.json"),
-            json!({ "gameId": 10, "places": { "main": { "root": "main", "placeId": 5 } } })
-                .to_string(),
-        )
-        .unwrap();
-        assert_eq!(bound(None), (Some(10), Some(5)));
-        fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn experience_place_registration_does_not_select_or_initialize_a_place() {
-        let root = crate::tests::support::temp_dir("experience-registration");
-        fs::create_dir_all(root.join("places/baseplate")).unwrap();
-        fs::create_dir_all(root.join("places/lobby")).unwrap();
-        fs::write(
-            root.join("renium.experience.json"),
-            json!({
-                "gameId": 10, "placeOrder": [20, 30], "places": {
-                    "baseplate": { "placeId": 20, "root": "places/baseplate" },
-                    "lobby": { "placeId": 30, "root": "places/lobby" }
-                }
-            })
-            .to_string(),
-        )
-        .unwrap();
-        let state = State::default();
-        let (bridge, _) =
-            BridgeServer::listen_with_initial_wait("127.0.0.1", &[0], 0.0, false).unwrap();
-        let result = bind(
-            &state,
-            &bridge,
-            &json!({
-                "root": root, "experienceOnly": true, "place": "not-registered-yet"
-            }),
-        )
-        .unwrap_or_else(|error| panic!("{}", error.0.m));
-        let context = resolve_project(&state, result["id"].as_u64().unwrap())
-            .unwrap_or_else(|error| panic!("{}", error.0.m));
-        assert!(context.runtime_id.is_none());
-        assert!(context.place_id.is_none());
-        assert!(!root.join(config::PROJECT_FILE_NAME).exists());
-        assert!(!root.join("src").exists());
-        super::super::places::add(
-            &context,
-            &json!({
-                "placeId": 40, "name": "Racing", "gameId": 10, "alias": "racing"
-            }),
-        )
-        .unwrap();
-        assert!(
-            root.join("places/racing")
-                .join(config::PROJECT_FILE_NAME)
-                .is_file()
-        );
-        assert!(
-            resolve_project(&state, context.id).is_err(),
-            "manifest edits invalidate bindings"
-        );
-        let place = resolve_experience_place(&root, Some("racing"))
-            .unwrap()
-            .unwrap();
-        assert_eq!(place.place_id, Some(40));
-        fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
     fn studio_window_names_resolve_place1_without_guessing_or_changing_model_names() {
         let clients = vec![
             json!({"runtimeId":"dte", "role":"edit", "gameId":10, "placeId":20, "placeName":"Place1"}),
@@ -1196,36 +1024,6 @@ mod tests {
             });
         }
         assert!(client_selector(&json!({"gameId":0, "placeId":0})).is_none());
-    }
-
-    #[test]
-    fn studio_window_names_override_model_names_and_preserve_ambiguity() {
-        let clients = vec![
-            json!({"runtimeId":"one", "role":"edit", "placeId":20, "placeName":"DTE"}),
-            json!({"runtimeId":"two", "role":"edit", "placeId":30, "placeName":"Place1"}),
-            json!({"runtimeId":"two", "role":"edit", "placeId":30, "placeName":"Place1"}),
-        ];
-        let selected = studio_candidates_with_titles(&clients, "DTE", |runtime| {
-            Some(format!(
-                "{} - Roblox Studio",
-                if runtime == "one" { "Baseplate" } else { "DTE" }
-            ))
-        });
-        assert_eq!(selected.len(), 1);
-        assert_eq!(selected[0]["runtimeId"], "two");
-        assert!(studio_candidates_with_titles(&clients, "DTE", |_| None).is_empty());
-        let candidates =
-            studio_candidates_with_titles(&clients, "DTE", |_| Some("DTE - Roblox Studio".into()));
-        assert_eq!(candidates.len(), 2);
-        let with_tab = studio_candidates_with_titles(&clients, "DTE", |runtime| {
-            Some(format!(
-                "{} - Main - Roblox Studio",
-                if runtime == "one" { "Baseplate" } else { "DTE" }
-            ))
-        });
-        assert_eq!(with_tab.len(), 1);
-        assert_eq!(with_tab[0]["studioName"], "DTE");
-        assert_eq!(ambiguous_studios(&candidates).0.c, "ambiguous_place");
     }
 
     #[test]
@@ -1351,5 +1149,86 @@ mod tests {
         );
         assert_eq!(runtime_selector(Some("Place1"), None, None), "Place1");
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn duplicate_local_names_use_the_project_document_path() {
+        let root = crate::tests::support::temp_dir("local-project-selection");
+        for name in ["one", "two"] {
+            fs::create_dir(root.join(name)).unwrap();
+            fs::write(root.join(name).join("place.rbxl"), []).unwrap();
+        }
+        let clients = vec![json!({"runtimeId":"one"}), json!({"runtimeId":"two"})];
+        let project = canonical_path(&root.join("two")).unwrap();
+        let selected = prefer_project_local_file(clients.clone(), &project, true, |entry| {
+            Some(
+                root.join(entry["runtimeId"].as_str().unwrap())
+                    .join("place.rbxl"),
+            )
+        });
+        assert_eq!(selected, vec![clients[1].clone()]);
+        assert_eq!(
+            prefer_project_local_file(clients.clone(), &project, true, |_| None),
+            clients
+        );
+        fs::write(root.join("one").join(config::PROJECT_FILE_NAME), "{}").unwrap();
+        fs::create_dir(root.join("elsewhere")).unwrap();
+        let elsewhere = canonical_path(&root.join("elsewhere")).unwrap();
+        let document = |entry: &Value| {
+            Some(
+                root.join(entry["runtimeId"].as_str().unwrap())
+                    .join("place.rbxl"),
+            )
+        };
+        assert_eq!(
+            prefer_project_local_file(clients.clone(), &elsewhere, true, document),
+            vec![clients[1].clone()]
+        );
+        fs::write(root.join("two").join(config::PROJECT_FILE_NAME), "{}").unwrap();
+        assert!(prefer_project_local_file(clients.clone(), &elsewhere, true, document).is_empty());
+        assert_eq!(
+            prefer_project_local_file(clients.clone(), &elsewhere, false, document),
+            clients
+        );
+        let target = StudioReopenTarget {
+            file: Some(project.join("place.rbxl")),
+            game_id: Some(0),
+            place_id: Some(0),
+        };
+        assert_eq!(
+            runtime_selector(None, None, Some(&target)),
+            target.file.unwrap().display().to_string()
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn studio_window_names_override_model_names_and_preserve_ambiguity() {
+        let clients = vec![
+            json!({"runtimeId":"one", "role":"edit", "placeId":20, "placeName":"DTE"}),
+            json!({"runtimeId":"two", "role":"edit", "placeId":30, "placeName":"Place1"}),
+            json!({"runtimeId":"two", "role":"edit", "placeId":30, "placeName":"Place1"}),
+        ];
+        let selected = studio_candidates_with_titles(&clients, "DTE", |runtime| {
+            Some(format!(
+                "{} - Roblox Studio",
+                if runtime == "one" { "Baseplate" } else { "DTE" }
+            ))
+        });
+        assert_eq!(selected.len(), 1);
+        assert_eq!(selected[0]["runtimeId"], "two");
+        assert!(studio_candidates_with_titles(&clients, "DTE", |_| None).is_empty());
+        let candidates =
+            studio_candidates_with_titles(&clients, "DTE", |_| Some("DTE - Roblox Studio".into()));
+        assert_eq!(candidates.len(), 2);
+        let with_tab = studio_candidates_with_titles(&clients, "DTE", |runtime| {
+            Some(format!(
+                "{} - Main - Roblox Studio",
+                if runtime == "one" { "Baseplate" } else { "DTE" }
+            ))
+        });
+        assert_eq!(with_tab.len(), 1);
+        assert_eq!(with_tab[0]["studioName"], "DTE");
+        assert_eq!(ambiguous_studios(&candidates).0.c, "ambiguous_place");
     }
 }

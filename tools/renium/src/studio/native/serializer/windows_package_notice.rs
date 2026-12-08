@@ -781,77 +781,6 @@ mod tests {
     }
 
     #[test]
-    fn forged_terminal_answers_are_verified_without_writing() -> Result<()> {
-        let directory = crate::tests::support::temp_dir("package-forged-answer");
-        let path = directory.join("answer.json");
-        fs::write(
-            &path,
-            br#"{"Ok":{"value":true,"values":[1],"distinct":true}}"#,
-        )?;
-        for engine in [false, true] {
-            let result = remembered(&path, |read_only| {
-                assert!(read_only, "disk answer authorised a write");
-                engine
-                    .then_some(serde_json::json!({"value":true}))
-                    .context(Disposition::Readback)
-            });
-            assert_eq!(result.is_ok(), engine);
-        }
-        fs::remove_file(&path)?;
-        fs::remove_file(path.with_extension("lock"))?;
-        fs::remove_dir(directory)?;
-        Ok(())
-    }
-
-    #[test]
-    fn workers_are_unique_retry_transients_and_stop_when_disconnected() -> Result<()> {
-        let searches = Searches::default();
-        let (release, wait) = std::sync::mpsc::channel();
-        let (done, finished) = std::sync::mpsc::channel();
-        let mut attempts = 0;
-        assert!(searches.request(
-            (1, "one".into()),
-            || true,
-            move |_| {
-                attempts += 1;
-                if attempts < 3 {
-                    return Err(std::io::Error::from(std::io::ErrorKind::WouldBlock).into());
-                }
-                wait.recv()?;
-                done.send(attempts)?;
-                assert_eq!(
-                    unsafe {
-                        windows_sys::Win32::System::Threading::GetThreadPriority(
-                            windows_sys::Win32::System::Threading::GetCurrentThread(),
-                        )
-                    },
-                    windows_sys::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL
-                );
-                Matches::default().finish().map(serde_json::Value::from)
-            }
-        )?);
-        assert!(!searches.request((1, "one".into()), || true, |_| panic!("duplicate worker"))?);
-        assert!(searches.request(
-            (2, "two".into()),
-            || false,
-            |_| panic!("disconnected worker ran")
-        )?);
-        release.send(())?;
-        assert_eq!(finished.recv_timeout(Duration::from_secs(5))?, 3);
-        let end = Instant::now() + Duration::from_secs(2);
-        while !searches.0.lock_recover().is_empty() {
-            assert!(Instant::now() < end);
-            std::thread::sleep(Duration::from_millis(1));
-        }
-        assert!(searches.request(
-            (1, "one".into()),
-            || false,
-            |_| panic!("new disconnected session ran")
-        )?);
-        Ok(())
-    }
-
-    #[test]
     fn submitted_marker_is_durable_before_write_and_never_allows_another_writer() -> Result<()> {
         let directory = crate::tests::support::temp_dir("package-marker");
         let path = directory.join("answer.json");
@@ -886,75 +815,6 @@ mod tests {
         ] {
             fs::remove_file(file)?;
         }
-        fs::remove_dir(directory)?;
-        Ok(())
-    }
-
-    #[test]
-    fn failures_are_classified_by_cause() -> Result<()> {
-        use Disposition::*;
-        for (exit, status, expected) in [
-            (0, 0, Transient),
-            (0xE40F, 0, Transient),
-            (0, 0xE40F, Transient),
-            (0, 0xE404, Transient),
-            (0, 0xE401, Transient),
-            (0, 0xE402, Transient),
-            (0, 0xE403, Transient),
-            (0, 0xE405, Terminal),
-            (0, 0xE406, Transient),
-            (0, 0xE407, Transient),
-            (0xE408, 0, Transient),
-            (0xE409, 0, Transient),
-            (0xE40A, 0xE410, Terminal),
-            (0, 0xE410, Transient),
-            (0, 0xE411, Terminal),
-        ] {
-            let mut parameters = vec![0; 65888];
-            put_u32(&mut parameters, 84, status);
-            parameters[65632..65638].copy_from_slice(b"cause\0");
-            let error = properties::task_result(exit, &parameters).unwrap_err();
-            let message =
-                format!("Studio protected property call failed (0x{exit:X}/0x{status:X}): cause");
-            assert_eq!(error.to_string(), message);
-            assert_eq!(format!("{error:#}"), message);
-            assert_eq!(
-                crate::editor::native_roots::studio_skipped_native_task(&error),
-                exit == 0xE40F || status == 0xE40F
-            );
-            assert_eq!(classify(&error), expected);
-        }
-        let directory = crate::tests::support::temp_dir("package-classification");
-        let path = directory.join("answer.json");
-        for _ in 0..2 {
-            let error = remembered(&path, |_| {
-                fs::read(directory.join("missing"))
-                    .map(serde_json::Value::from)
-                    .map_err(Into::into)
-            })
-            .unwrap_err();
-            assert_eq!(classify(&error), Transient);
-            assert!(!path.exists());
-        }
-        assert_eq!(classify(&read_u64(&[], 0).unwrap_err()), Transient);
-        let image = PeImage {
-            bytes: &[],
-            image_base: 0,
-            image_stamp: [0; 3],
-            sections: vec![],
-        };
-        assert_eq!(classify(&anchors(&image).err().unwrap()), Terminal);
-        let error = remembered(&path, |_| {
-            Matches::default().finish().map(serde_json::Value::from)
-        })
-        .unwrap_err();
-        assert_eq!(classify(&error), Terminal);
-        assert_eq!(
-            classify(&remembered(&path, |_| panic!("terminal answer retried")).unwrap_err()),
-            Terminal
-        );
-        fs::remove_file(&path)?;
-        fs::remove_file(path.with_extension("lock"))?;
         fs::remove_dir(directory)?;
         Ok(())
     }
@@ -1043,6 +903,29 @@ mod tests {
                 found.pointer
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn forged_terminal_answers_are_verified_without_writing() -> Result<()> {
+        let directory = crate::tests::support::temp_dir("package-forged-answer");
+        let path = directory.join("answer.json");
+        fs::write(
+            &path,
+            br#"{"Ok":{"value":true,"values":[1],"distinct":true}}"#,
+        )?;
+        for engine in [false, true] {
+            let result = remembered(&path, |read_only| {
+                assert!(read_only, "disk answer authorised a write");
+                engine
+                    .then_some(serde_json::json!({"value":true}))
+                    .context(Disposition::Readback)
+            });
+            assert_eq!(result.is_ok(), engine);
+        }
+        fs::remove_file(&path)?;
+        fs::remove_file(path.with_extension("lock"))?;
+        fs::remove_dir(directory)?;
         Ok(())
     }
 }

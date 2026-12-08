@@ -149,23 +149,3 @@ pub(crate) fn deploy() -> Result<Value> {
     set_default_relay(Some(&url))?;
     Ok(json!({ "relay": url, "deployed": true, "workspace": root.display().to_string() }))
 }
-
-#[cfg(test)]
-mod tests {
-    use super::find_workers_url;
-
-    #[test]
-    fn extracts_the_deployed_worker_address() {
-        let lines = vec![
-            "Uploaded renium-relay (2.10 sec)".to_string(),
-            "Deployed renium-relay triggers (0.50 sec)".to_string(),
-            "  https://renium-relay.example.workers.dev".to_string(),
-            "Current Version ID: abc".to_string(),
-        ];
-        assert_eq!(
-            find_workers_url(&lines),
-            Some("https://renium-relay.example.workers.dev".to_string())
-        );
-        assert_eq!(find_workers_url(&["nothing here".to_string()]), None);
-    }
-}

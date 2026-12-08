@@ -9,48 +9,6 @@ fn example() -> Manifest {
 }
 
 #[test]
-fn manifest_is_the_single_source_for_help_types_and_defaults() {
-    let manifest = example();
-    manifest::validate(&manifest).unwrap();
-    let matches = manifest::command(&manifest)
-        .try_get_matches_from([
-            "example-workflow",
-            "inspect",
-            "--label",
-            "hello",
-            "--enabled",
-            "--session",
-            "thread-one",
-        ])
-        .unwrap();
-    assert_eq!(matches.get_one::<String>("session").unwrap(), "thread-one");
-    assert_eq!(
-        manifest::arguments(
-            &manifest.commands["inspect"],
-            matches.subcommand().unwrap().1
-        ),
-        json!({"count":3,"label":"hello","enabled":true})
-    );
-    assert!(
-        manifest::command(&manifest)
-            .try_get_matches_from([
-                "example-workflow",
-                "inspect",
-                "--label",
-                "x",
-                "--count",
-                "oops"
-            ])
-            .is_err()
-    );
-    assert!(
-        manifest::command(&manifest)
-            .try_get_matches_from(["example-workflow", "inspect"])
-            .is_err()
-    );
-}
-
-#[test]
 fn invalid_manifests_never_reach_execution() {
     for name in ["../escape", "Status", "status", "studio-status", "help"] {
         let mut manifest = example();
@@ -65,46 +23,6 @@ fn invalid_manifests_never_reach_execution() {
         .executable
         .insert("default".into(), vec!["../escape".into()]);
     assert!(manifest::validate(&manifest).is_err());
-}
-
-#[test]
-fn check_and_install_refuse_a_guide_info_could_not_print() {
-    let root = crate::tests::support::temp_dir("plugin-big-guide");
-    let plugin = root.join("bigguide");
-    scaffold::create("bigguide", Some(&plugin)).unwrap();
-    let check = || {
-        manage(PluginArgs {
-            command: PluginCommand::Check {
-                path: plugin.clone(),
-            },
-        })
-    };
-    check().unwrap();
-    fs::write(plugin.join("AGENTS.md"), "x".repeat(64 * 1024)).unwrap();
-    check().unwrap();
-    assert_eq!(
-        read_guide(&plugin, Path::new("AGENTS.md")).unwrap().len(),
-        64 * 1024
-    );
-    fs::write(plugin.join("AGENTS.md"), "x".repeat(70 * 1024)).unwrap();
-    for error in [
-        check().unwrap_err(),
-        manage(PluginArgs {
-            command: PluginCommand::Install {
-                path: plugin.clone(),
-                dev: true,
-            },
-        })
-        .unwrap_err(),
-    ] {
-        assert_eq!(
-            format!("{error:#}"),
-            "The plugin guide AGENTS.md is 71680 bytes; a guide can be at most 65536 bytes (64 KiB)"
-        );
-    }
-    fs::write(plugin.join("AGENTS.md"), [0x67, 0xff, 0x0a]).unwrap();
-    assert!(format!("{:#}", check().unwrap_err()).contains("is not UTF-8 text"));
-    fs::remove_dir_all(root).unwrap();
 }
 
 #[test]

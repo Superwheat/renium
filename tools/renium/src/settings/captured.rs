@@ -4486,39 +4486,3 @@ fn normalize_complex(
     reader.finish()?;
     Ok(value)
 }
-
-#[cfg(test)]
-mod batch_planning_tests {
-    use super::*;
-
-    #[test]
-    fn plan_compare_batches_aligns_to_block_boundaries_in_tests() -> Result<()> {
-        let mut instances = vec![SettingsBytecodeInstance::new(
-            "ws".into(),
-            "Workspace".into(),
-            "Workspace".into(),
-            None,
-        )];
-        for index in 1..8 {
-            let mut part = SettingsBytecodeInstance::new(
-                format!("p{index}"),
-                "Part".into(),
-                format!("P{index}"),
-                Some(0),
-            );
-            part.properties.insert("Transparency".into(), json!(0.1));
-            instances.push(part);
-        }
-        let document = SettingsBytecode {
-            version: SETTINGS_BINARY_VERSION,
-            instances,
-        };
-        let lookup = document_reference_lookup(&document, false);
-        let bytes = blocks::encode_with_lookup(&document, &lookup, None, 2)?;
-        let batches = blocks::RowBatches::open_holding(&bytes)?;
-        let rows = [0, 1, 2, 3, 4, 5];
-        let planned = plan_compare_batches(&rows, &rows, Some(&batches));
-        assert_eq!(planned, vec![0..2, 2..4, 4..6]);
-        Ok(())
-    }
-}

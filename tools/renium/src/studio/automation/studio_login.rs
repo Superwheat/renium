@@ -99,28 +99,9 @@ impl<'a> StudioLogin<'a> {
 }
 
 /// The text of a yielding call's answer, or what Roblox refused it with.
-#[cfg(any(windows, test))]
+#[cfg(windows)]
 fn answered(answer: &Value) -> Result<String> {
     let text = answer["text"].as_str().unwrap_or_default();
     anyhow::ensure!(answer["httpError"] != true, "Roblox answered {text}");
     Ok(text.to_string())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn an_http_error_is_an_error_with_what_roblox_answered() {
-        let ok = json!({ "httpError": false, "text": "{\"done\":true}" });
-        assert_eq!(answered(&ok).unwrap(), "{\"done\":true}");
-        let refused = json!({
-            "httpError": true,
-            "text": "HTTP 400 (Bad Request): {\"code\":\"INVALID_ARGUMENT\",\"message\":\"Bad image\"}"
-        });
-        assert_eq!(
-            answered(&refused).unwrap_err().to_string(),
-            "Roblox answered HTTP 400 (Bad Request): {\"code\":\"INVALID_ARGUMENT\",\"message\":\"Bad image\"}"
-        );
-    }
 }

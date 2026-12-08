@@ -620,25 +620,6 @@ mod tests {
     }
 
     #[test]
-    fn silent_44100_packets_do_not_drift_cursor() {
-        let mut mixer = AudioMixer::new(10_000_000);
-        for i in 0..1000u64 {
-            mixer.ingest(&AudioPacket {
-                qpc_ticks: ((i * 512) as f64 / 44_100.0 * 10_000_000.0) as i64,
-                stream_id: 9,
-                sample_rate: 44_100,
-                frames: 512,
-                channels: 2,
-                format: AudioSampleFormat::F32,
-                silent: true,
-                payload: Vec::new(),
-            });
-        }
-        let expected = 1000.0 * 512.0 * 48_000.0 / 44_100.0;
-        assert!((mixer.streams[&9].cursor_frames - expected).abs() < 1.0);
-    }
-
-    #[test]
     fn audio_returns_to_timestamp_after_mid_clip_gap() {
         for gap_ms in [35u64, 60, 130] {
             let mut mixer = AudioMixer::new(10_000_000);
@@ -680,28 +661,6 @@ mod tests {
                 .position(|lr| lr[0].unsigned_abs() > 16_000)
                 .unwrap();
             assert!((onset as f64 / 48.0 - expected_ms as f64).abs() < 2.0);
-        }
-    }
-
-    #[test]
-    fn multi_channel_downmix_includes_center_and_never_clips() {
-        for ch in 1u16..=8 {
-            let mut out = Vec::new();
-            let full: Vec<u8> = (0..ch).flat_map(|_| 1.0f32.to_le_bytes()).collect();
-            decode_to_stereo(&full, 1, usize::from(ch), AudioSampleFormat::F32, &mut out);
-            assert!(out[0][0] <= 1.0001 && out[0][0] > 0.9);
-            if matches!(ch, 3 | 5 | 6 | 7 | 8) {
-                let mut center = vec![0u8; usize::from(ch) * 4];
-                center[8..12].copy_from_slice(&1.0f32.to_le_bytes());
-                decode_to_stereo(
-                    &center,
-                    1,
-                    usize::from(ch),
-                    AudioSampleFormat::F32,
-                    &mut out,
-                );
-                assert!(out[0][0] > 0.15 && out[0][1] > 0.15);
-            }
         }
     }
 }

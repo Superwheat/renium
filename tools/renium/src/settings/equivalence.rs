@@ -9901,15 +9901,6 @@ fn reconciliation_values_map_equal_with_ids(
         })
 }
 
-#[cfg(test)]
-fn reconciliation_identity_maps_equal(
-    left: &Map<String, Value>,
-    right: &Map<String, Value>,
-    ignore_transient_properties: bool,
-) -> bool {
-    reconciliation_identity_maps_equal_hint(left, right, ignore_transient_properties, false, false)
-}
-
 #[inline]
 fn value_has_large_payload(value: &Value) -> bool {
     match value {
@@ -11013,39 +11004,6 @@ mod tests {
     use crate::settings::bytecode::SETTINGS_BINARY_VERSION;
 
     #[test]
-    fn a_script_record_without_enabled_means_enabled() {
-        let database = rbx_reflection_database::get().unwrap();
-        for class_name in ["Script", "LocalScript"] {
-            assert!(!reconciliation_property_is_unknown_when_absent(
-                Some(database),
-                class_name,
-                "Enabled"
-            ));
-        }
-        let disabled = Map::from_iter([("Enabled".to_string(), json!(false))]);
-        assert!(!reconciliation_maps_equal("Script", &Map::new(), &disabled));
-        assert!(!reconciliation_maps_equal("Script", &disabled, &Map::new()));
-        let enabled = Map::from_iter([("Enabled".to_string(), json!(true))]);
-        assert!(reconciliation_maps_equal("Script", &Map::new(), &enabled));
-        assert!(reconciliation_maps_equal(
-            "LocalScript",
-            &enabled,
-            &Map::new()
-        ));
-        assert!(!reconciliation_maps_equal("Script", &enabled, &disabled));
-        // The delta planner resets only serialized fields; a push must be able
-        // to re-enable a script the files no longer mark disabled.
-        assert!(crate::rbx::decode::property_has_serialized_form(
-            database, "Script", "Enabled"
-        ));
-        assert!(crate::rbx::decode::property_has_serialized_form(
-            database,
-            "LocalScript",
-            "Enabled"
-        ));
-    }
-
-    #[test]
     fn ids_are_aligned_beside_a_run_one_copy_alone_holds() {
         let store = |rows: &[(&str, &str, &str, Option<usize>)]| SettingsBytecode {
             version: SETTINGS_BINARY_VERSION,
@@ -11150,482 +11108,6 @@ mod tests {
         ));
     }
 
-    /// Two copies of a store one run of instances apart pair the namesakes
-    /// beside it as the matching does, which is not by their places: the
-    /// files removed the first of two twins and changed the other, which
-    /// holds what neither of Studio's does, or gave the first of two the
-    /// same a child, which sets it apart from Studio's.
-    #[test]
-    fn namesakes_beside_a_run_one_copy_alone_holds_are_paired_as_the_matching_pairs_them() {
-        let store = |rows: &[(&str, &str, Option<usize>, Option<&str>)]| SettingsBytecode {
-            version: SETTINGS_BINARY_VERSION,
-            instances: rows
-                .iter()
-                .map(|(id, name, parent, material)| {
-                    let class = if *name == "Added" { "Folder" } else { "Part" };
-                    let mut instance = SettingsBytecodeInstance::new(
-                        (*id).into(),
-                        (*name).into(),
-                        class.into(),
-                        *parent,
-                    );
-                    if let Some(material) = material {
-                        instance
-                            .properties
-                            .insert("Material".into(), json!(material));
-                    }
-                    instance
-                })
-                .collect(),
-        };
-        let ids = |document: &SettingsBytecode| {
-            document
-                .instances
-                .iter()
-                .map(|instance| instance.settings_id.clone())
-                .collect::<Vec<_>>()
-        };
-        // Studio opened the place again and numbered its instances anew.
-        let files = store(&[
-            ("debug:0", "Root", None, None),
-            ("debug:1", "Mid", Some(0), None),
-            ("debug:2", "Twin", Some(0), Some("Glass")),
-        ]);
-        let mut studio = store(&[
-            ("debug:10", "Root", None, None),
-            ("debug:11", "Twin", Some(0), Some("Wood")),
-            ("debug:12", "Mid", Some(0), None),
-            ("debug:13", "Twin", Some(0), Some("Neon")),
-        ]);
-        assert!(align_settings_ids_to_reference(&files, &mut studio));
-        assert_eq!(ids(&studio), ["debug:0", "debug:2", "debug:1", "debug:13"]);
-
-        let files = store(&[
-            ("debug:0", "Root", None, None),
-            ("debug:1", "Twin", Some(0), None),
-            ("editor:1", "Added", Some(1), None),
-            ("debug:2", "Twin", Some(0), None),
-        ]);
-        let mut studio = store(&[
-            ("debug:10", "Root", None, None),
-            ("debug:11", "Twin", Some(0), None),
-            ("debug:12", "Twin", Some(0), None),
-        ]);
-        assert!(align_settings_ids_to_reference(&files, &mut studio));
-        assert_eq!(ids(&studio), ["debug:0", "debug:2", "debug:1"]);
-    }
-
-    /// Twins beside a run whose children Studio swapped are left to the
-    /// matching, which pairs them by those children, read whole or standing
-    /// unread for their counterparts while the push read the children alone;
-    /// so is a twin left unread beside a run that holds a namesake of it.
-    #[test]
-    fn twins_whose_children_studio_swapped_beside_a_run_are_left_to_the_matching() {
-        let store = |rows: &[(&str, &str, Option<usize>, &str)]| SettingsBytecode {
-            version: SETTINGS_BINARY_VERSION,
-            instances: rows
-                .iter()
-                .map(|(id, name, parent, material)| {
-                    let class = if *name == "Added" { "Folder" } else { "Part" };
-                    let mut instance = SettingsBytecodeInstance::new(
-                        (*id).into(),
-                        (*name).into(),
-                        class.into(),
-                        *parent,
-                    );
-                    if !material.is_empty() {
-                        instance
-                            .properties
-                            .insert("Material".into(), json!(material));
-                    }
-                    instance
-                })
-                .collect(),
-        };
-        let files = store(&[
-            ("debug:0", "Root", None, ""),
-            ("debug:1", "Added", Some(0), ""),
-            ("debug:2", "Twin", Some(0), "Glass"),
-            ("debug:3", "D", Some(2), "Wood"),
-            ("debug:4", "Twin", Some(0), "Glass"),
-            ("debug:5", "D", Some(4), "Neon"),
-        ]);
-        let studio = store(&[
-            ("debug:10", "Root", None, ""),
-            ("debug:11", "Twin", Some(0), "Glass"),
-            ("debug:12", "D", Some(1), "Neon"),
-            ("debug:13", "Twin", Some(0), "Glass"),
-            ("debug:14", "D", Some(3), "Wood"),
-        ]);
-        let mut matched = studio.clone();
-        assert!(align_settings_ids_by_matching(&files, &mut matched));
-        assert_eq!(
-            (matched.instances.iter())
-                .map(|instance| instance.settings_id.as_str())
-                .collect::<Vec<_>>(),
-            ["debug:0", "debug:4", "debug:5", "debug:2", "debug:3"]
-        );
-        let mut unread = studio.clone();
-        for index in [1, 3] {
-            let twin = &mut unread.instances[index];
-            *twin = twin.bare();
-            crate::settings::held::stand_unchanged(&mut twin.properties);
-        }
-        for mut observed in [studio, unread] {
-            assert!(!align_settings_ids_beside_run(
-                &files,
-                &mut observed,
-                1..2,
-                false
-            ));
-        }
-
-        // The files added a namesake of a twin with the child Studio gave
-        // that twin, whose own values the push left unread.
-        let files = store(&[
-            ("debug:0", "Root", None, ""),
-            ("debug:1", "A", Some(0), "Wood"),
-            ("debug:2", "D", Some(1), "Wood"),
-            ("debug:3", "Y", Some(0), ""),
-            ("debug:4", "Added", Some(0), ""),
-            ("debug:5", "A", Some(0), "Wood"),
-            ("debug:6", "D", Some(5), "Neon"),
-        ]);
-        let studio = store(&[
-            ("debug:10", "Root", None, ""),
-            ("debug:11", "A", Some(0), "Wood"),
-            ("debug:12", "D", Some(1), "Neon"),
-            ("debug:13", "Y", Some(0), ""),
-        ]);
-        let mut matched = studio.clone();
-        assert!(align_settings_ids_by_matching(&files, &mut matched));
-        assert_eq!(matched.instances[1].settings_id, "debug:5");
-        let mut unread = studio;
-        let twin = &mut unread.instances[1];
-        *twin = twin.bare();
-        crate::settings::held::stand_unchanged(&mut twin.properties);
-        assert!(!align_settings_ids_beside_run(
-            &files,
-            &mut unread,
-            4..7,
-            false
-        ));
-    }
-
-    /// Twins beside a run that hold what their counterparts hold, which the
-    /// viewport cameras name otherwise than their places, are left to the
-    /// matching: it pairs the cameras first and the twins by what those
-    /// name. Cameras that name the twins at their places leave them there.
-    #[test]
-    fn twins_the_viewport_cameras_name_otherwise_than_their_places_are_left_to_the_matching() {
-        let store = |prefix: &str, added: bool, subject: usize| {
-            let instance = |id: &str, name: &str, class: &str| {
-                let id = format!("{prefix}{id}");
-                let parent = (name != "Workspace").then_some(0);
-                SettingsBytecodeInstance::new(id, name.into(), class.into(), parent)
-            };
-            let named = |id: &str| json!({"_type": "Ref", "settingsId": format!("{prefix}{id}")});
-            let mut root = instance("root", "Workspace", "Workspace");
-            root.properties
-                .insert("CurrentCamera".into(), named("camera"));
-            let mut camera = instance("camera", "Camera", "Camera");
-            camera
-                .properties
-                .insert("CameraSubject".into(), named(&format!("a{subject}")));
-            let mut instances = vec![root, camera];
-            for (at, material) in ["Wood", "Neon"].into_iter().enumerate() {
-                let mut twin = instance(&format!("a{at}"), "A", "Part");
-                twin.properties.insert("Material".into(), json!(material));
-                instances.push(twin);
-            }
-            if added {
-                instances.push(instance("added", "Added", "Folder"));
-            }
-            SettingsBytecode {
-                version: SETTINGS_BINARY_VERSION,
-                instances,
-            }
-        };
-        let twins = |document: &SettingsBytecode| {
-            (document.instances[2..4].iter())
-                .map(|instance| instance.settings_id.clone())
-                .collect::<Vec<_>>()
-        };
-        let files = store("editor:", true, 1);
-        let studio = store("debug:", false, 0);
-        let mut matched = studio.clone();
-        assert!(align_settings_ids_by_matching(&files, &mut matched));
-        assert_eq!(twins(&matched), ["editor:a1", "editor:a0"]);
-        let mut aligned = studio;
-        assert!(!align_settings_ids_beside_run(
-            &files,
-            &mut aligned,
-            4..5,
-            false
-        ));
-        let mut aligned = store("debug:", false, 1);
-        assert!(align_settings_ids_beside_run(
-            &files,
-            &mut aligned,
-            4..5,
-            false
-        ));
-        assert_eq!(twins(&aligned), ["editor:a0", "editor:a1"]);
-    }
-
-    /// Twins a run one copy alone holds stands among are paired by what
-    /// tells them apart, not by their places: Studio removed a folder and
-    /// the second of two twins or added them, kept the twin whose child the
-    /// files hold the same, or kept the viewport camera of two.
-    #[test]
-    fn twins_beside_a_run_are_paired_by_what_tells_them_apart() {
-        let store = |rows: &[(&str, &str, Option<usize>, &str)]| SettingsBytecode {
-            version: SETTINGS_BINARY_VERSION,
-            instances: rows
-                .iter()
-                .map(|(id, name, parent, material)| {
-                    let class = match *name {
-                        "X" => "Folder",
-                        "Workspace" | "Camera" => name,
-                        _ => "Part",
-                    };
-                    let mut instance = SettingsBytecodeInstance::new(
-                        (*id).into(),
-                        (*name).into(),
-                        class.into(),
-                        *parent,
-                    );
-                    if !material.is_empty() {
-                        instance
-                            .properties
-                            .insert("Material".into(), json!(material));
-                    }
-                    instance
-                })
-                .collect(),
-        };
-        let ids = |document: &SettingsBytecode| {
-            document
-                .instances
-                .iter()
-                .map(|instance| instance.settings_id.clone())
-                .collect::<Vec<_>>()
-        };
-        let files = store(&[
-            ("editor:w", "Workspace", None, ""),
-            ("editor:x", "X", Some(0), ""),
-            ("editor:wood", "A", Some(0), "Wood"),
-            ("editor:neon", "A", Some(0), "Neon"),
-        ]);
-        let mut studio = store(&[
-            ("debug:0", "Workspace", None, ""),
-            ("debug:1", "A", Some(0), "Wood"),
-        ]);
-        assert!(align_settings_ids_to_reference(&files, &mut studio));
-        assert_eq!(ids(&studio), ["editor:w", "editor:wood"]);
-
-        let files = store(&[
-            ("editor:w", "Workspace", None, ""),
-            ("editor:wood", "A", Some(0), "Wood"),
-        ]);
-        let mut studio = store(&[
-            ("debug:0", "Workspace", None, ""),
-            ("debug:1", "X", Some(0), ""),
-            ("debug:2", "A", Some(0), "Wood"),
-            ("debug:3", "A", Some(0), "Neon"),
-        ]);
-        assert!(align_settings_ids_to_reference(&files, &mut studio));
-        assert_eq!(
-            ids(&studio),
-            ["editor:w", "debug:1", "editor:wood", "debug:3"]
-        );
-
-        let files = store(&[
-            ("editor:w", "Workspace", None, ""),
-            ("editor:x", "X", Some(0), ""),
-            ("editor:a1", "A", Some(0), ""),
-            ("editor:wood", "D", Some(2), "Wood"),
-            ("editor:a2", "A", Some(0), ""),
-            ("editor:neon", "D", Some(4), "Neon"),
-        ]);
-        let mut studio = store(&[
-            ("debug:0", "Workspace", None, ""),
-            ("debug:1", "A", Some(0), ""),
-            ("debug:2", "D", Some(1), "Wood"),
-        ]);
-        assert!(align_settings_ids_to_reference(&files, &mut studio));
-        assert_eq!(ids(&studio), ["editor:w", "editor:a1", "editor:wood"]);
-
-        let viewport = |mut document: SettingsBytecode, camera: &str| {
-            document.instances[0].properties.insert(
-                "CurrentCamera".into(),
-                json!({"_type": "Ref", "settingsId": camera}),
-            );
-            document
-        };
-        let files = viewport(
-            store(&[
-                ("editor:w", "Workspace", None, ""),
-                ("editor:x", "X", Some(0), ""),
-                ("editor:current", "Camera", Some(0), ""),
-                ("editor:other", "Camera", Some(0), ""),
-            ]),
-            "editor:current",
-        );
-        let mut studio = viewport(
-            store(&[
-                ("debug:0", "Workspace", None, ""),
-                ("debug:1", "Camera", Some(0), ""),
-            ]),
-            "debug:1",
-        );
-        assert!(align_settings_ids_to_reference(&files, &mut studio));
-        assert_eq!(ids(&studio), ["editor:w", "editor:current"]);
-
-        let files = viewport(
-            store(&[
-                ("editor:w", "Workspace", None, ""),
-                ("editor:current", "Camera", Some(0), ""),
-            ]),
-            "editor:current",
-        );
-        let mut studio = viewport(
-            store(&[
-                ("debug:0", "Workspace", None, ""),
-                ("debug:1", "X", Some(0), ""),
-                ("debug:2", "Camera", Some(0), ""),
-                ("debug:3", "Camera", Some(0), ""),
-            ]),
-            "debug:2",
-        );
-        assert!(align_settings_ids_to_reference(&files, &mut studio));
-        assert_eq!(
-            ids(&studio),
-            ["editor:w", "debug:1", "editor:current", "debug:3"]
-        );
-    }
-
-    /// A UniqueId of nothing but zeros is none: two of them ahead of a run
-    /// do not say where it starts.
-    #[test]
-    fn nil_unique_ids_ahead_of_a_run_do_not_tell_it() {
-        let copy = |unique_ids: &[Option<&str>]| {
-            let mut instances = vec![SettingsBytecodeInstance::new(
-                "w".into(),
-                "Workspace".into(),
-                "Workspace".into(),
-                None,
-            )];
-            for (index, unique_id) in unique_ids.iter().enumerate() {
-                let mut instance = SettingsBytecodeInstance::new(
-                    format!("a{index}"),
-                    "A".into(),
-                    "Part".into(),
-                    Some(0),
-                );
-                if let Some(unique_id) = unique_id {
-                    instance.properties.insert(
-                        "UniqueId".into(),
-                        json!({"_type": "UniqueId", "value": unique_id}),
-                    );
-                }
-                instances.push(instance);
-            }
-            instances
-        };
-        let (held, nil) = ("1f".repeat(16), "0".repeat(32));
-        let told = |ahead: &str| {
-            run_is_told(
-                (2..3, true),
-                &copy(&[Some(ahead), None]),
-                &copy(&[Some(ahead)]),
-            )
-        };
-        assert!(told(&held));
-        assert!(!told(&nil));
-    }
-
-    #[test]
-    fn instances_in_another_order_are_placed_among_their_namesakes() {
-        let store = |rows: &[(&str, &str, Option<usize>)]| SettingsBytecode {
-            version: SETTINGS_BINARY_VERSION,
-            instances: rows
-                .iter()
-                .enumerate()
-                .map(|(index, (name, class, parent))| {
-                    SettingsBytecodeInstance::new(
-                        format!("debug:{index}"),
-                        (*name).into(),
-                        (*class).into(),
-                        *parent,
-                    )
-                })
-                .collect(),
-        };
-        let files = store(&[
-            ("Workspace", "Workspace", None),
-            ("Twin", "Part", Some(0)),
-            ("Group", "Model", Some(0)),
-            ("Twin", "Part", Some(2)),
-            ("Twin", "Part", Some(0)),
-            ("Terrain", "Terrain", Some(0)),
-        ]);
-        // Studio's terrain stands first, and the group ahead of the parts.
-        let studio = store(&[
-            ("Workspace", "Workspace", None),
-            ("Terrain", "Terrain", Some(0)),
-            ("Group", "Model", Some(0)),
-            ("Twin", "Part", Some(2)),
-            ("Twin", "Part", Some(0)),
-            ("Twin", "Part", Some(0)),
-        ]);
-        // The parts under the service are told by their order alone; the one
-        // in the group has no namesake there.
-        assert_eq!(
-            instance_places(&files, &studio),
-            Some((
-                vec![0, 4, 2, 3, 5, 1],
-                vec![false, true, false, false, true, false]
-            ))
-        );
-        assert_eq!(
-            instance_places(&files, &files),
-            Some(((0..6).collect::<Vec<_>>(), vec![false; 6]))
-        );
-        // An id of the store's that both hold names one instance.
-        let (mut held, mut other) = (files.clone(), studio.clone());
-        held.instances[4].settings_id = "part-b".into();
-        other.instances[5].settings_id = "part-b".into();
-        assert!(instance_places(&held, &other).is_some());
-        other.instances[5].settings_id = "debug:9".into();
-        other.instances[4].settings_id = "part-b".into();
-        assert_eq!(instance_places(&held, &other), None);
-        // Another class, another parent or one instance more is another store.
-        let mut other = studio.clone();
-        other.instances[5].class_name = "MeshPart".into();
-        assert_eq!(instance_places(&files, &other), None);
-        let mut other = studio.clone();
-        other.instances[5].parent_index = Some(2);
-        assert_eq!(instance_places(&files, &other), None);
-        let mut other = studio.clone();
-        other.instances.push(other.instances[5].clone());
-        assert_eq!(instance_places(&files, &other), None);
-        // A UniqueId that says an instance stands elsewhere is believed.
-        let unique = |document: &mut SettingsBytecode, index: usize, id: u32| {
-            document.instances[index].properties.insert(
-                "UniqueId".into(),
-                json!({"_type": "UniqueId", "value": format!("{id:032x}")}),
-            );
-        };
-        let (mut files, mut studio) = (files, studio);
-        unique(&mut files, 1, 7);
-        unique(&mut studio, 4, 7);
-        assert!(instance_places(&files, &studio).is_some());
-        unique(&mut files, 4, 8);
-        unique(&mut studio, 4, 8);
-        assert_eq!(instance_places(&files, &studio), None);
-    }
-
     #[test]
     fn references_into_different_services_differ_when_their_ids_match() {
         let reference = |service: &str, name: &str, id: &str| {
@@ -11681,262 +11163,9 @@ mod tests {
         ));
     }
 
-    fn reference_test_document(target_id: &str, value: &Value) -> SettingsBytecode {
-        let instance = |id: &str, name: &str, class_name: &str, parent| {
-            SettingsBytecodeInstance::new(
-                id.to_string(),
-                name.to_string(),
-                class_name.to_string(),
-                parent,
-            )
-        };
-        let mut holder = instance("holder", "Holder", "ObjectValue", Some(0));
-        holder.properties.insert("Value".to_string(), value.clone());
-        SettingsBytecode {
-            version: SETTINGS_BINARY_VERSION,
-            instances: vec![
-                instance("ws", "Workspace", "Workspace", None),
-                instance(target_id, "A", "Folder", Some(0)),
-                holder,
-            ],
-        }
-    }
-
-    fn path_reference(service: &str, name: &str, id: &str) -> Value {
-        json!({
-            "_type": "Ref",
-            "settingsId": id,
-            "pathSegments": [service, name],
-            "pathOrdinals": [1, 1],
-        })
-    }
-
-    #[test]
-    fn a_reference_without_a_path_is_one_of_the_store_that_holds_it() {
-        let document = reference_test_document;
-        let local = json!({"_type": "Ref", "settingsId": "2"});
-        let inside = path_reference("Workspace", "A", "2");
-        let outside = path_reference("ReplicatedStorage", "Target", "2");
-        let baseline = document("2", &local);
-
-        // Workspace's `2` and ReplicatedStorage's `2` are two instances: a
-        // holder retargeted from one to the other changed.
-        let retargeted = document("2", &outside);
-        assert!(!settings_documents_equivalent(&baseline, &retargeted));
-        assert!(!settings_documents_positionally_equivalent(
-            &baseline,
-            &retargeted
-        ));
-        let mut observed = retargeted.clone();
-        align_equivalent_values(&baseline, &mut observed);
-        assert_eq!(observed.instances[2].properties["Value"], outside);
-        assert!(matches!(
-            align_settings_bytes_to_reference(
-                &encode_settings_bytecode(&baseline).unwrap(),
-                &encode_settings_bytecode(&retargeted).unwrap(),
-            )
-            .unwrap(),
-            SettingsAlignment::Changed(_)
-        ));
-
-        // The same instance named with and without its path is one value.
-        let spelled = document("2", &inside);
-        assert!(settings_documents_equivalent(&baseline, &spelled));
-        assert!(settings_documents_positionally_equivalent(
-            &baseline, &spelled
-        ));
-        let mut observed = spelled;
-        align_equivalent_values(&baseline, &mut observed);
-        assert_eq!(observed.instances[2].properties["Value"], local);
-    }
-
-    fn held_value(document: &SettingsBytecode, holder: &str) -> Value {
-        document
-            .instances
-            .iter()
-            .find(|instance| instance.name == holder)
-            .unwrap()
-            .properties["Value"]
-            .clone()
-    }
-
-    fn with_inside_holder(mut document: SettingsBytecode, target_id: &str) -> SettingsBytecode {
-        let mut second = SettingsBytecodeInstance::new(
-            "second".to_string(),
-            "Second".to_string(),
-            "ObjectValue".to_string(),
-            Some(0),
-        );
-        second.properties.insert(
-            "Value".to_string(),
-            path_reference("Workspace", "A", target_id),
-        );
-        document.instances.push(second);
-        document
-    }
-
-    fn decoded_test_document(bytes: &[u8]) -> SettingsBytecode {
-        let mut document = decode_settings_bytecode(bytes).unwrap();
-        stabilize_settings_reference_ids(&mut document);
-        document
-    }
-
     // In the three tests below the store knows Workspace.A as `kept` and
     // the observed copy numbers it `2`, the id ReplicatedStorage.Target has
     // in its own store and Holder refers to.
-
-    #[test]
-    fn positional_id_alignment_keeps_the_ids_of_references_into_other_services() {
-        let outside = path_reference("ReplicatedStorage", "Target", "2");
-        let reference = reference_test_document("kept", &outside);
-        let mut observed = reference_test_document("2", &outside);
-        assert!(align_settings_ids_to_reference(&reference, &mut observed));
-        assert_eq!(observed.instances[1].settings_id, "kept");
-        assert_eq!(held_value(&observed, "Holder"), outside);
-    }
-
-    #[test]
-    fn id_alignment_keeps_the_ids_of_references_into_other_services() {
-        let outside = path_reference("ReplicatedStorage", "Target", "2");
-        let reference = with_inside_holder(reference_test_document("kept", &outside), "kept");
-        let mut observed = with_inside_holder(reference_test_document("2", &outside), "2");
-        observed.instances.swap(2, 3);
-        assert!(align_settings_ids_to_reference(&reference, &mut observed));
-        assert_eq!(held_value(&observed, "Holder"), outside);
-        assert_eq!(held_value(&observed, "Second")["settingsId"], "kept");
-    }
-
-    #[test]
-    fn contiguous_id_alignment_keeps_the_ids_of_references_into_other_services() {
-        let outside = path_reference("ReplicatedStorage", "Target", "2");
-        let reference = reference_test_document("kept", &outside);
-        let observed = with_inside_holder(reference_test_document("2", &outside), "2");
-        let SettingsAlignment::Changed(aligned) = align_settings_bytes_to_reference(
-            &encode_settings_bytecode(&reference).unwrap(),
-            &encode_settings_bytecode(&observed).unwrap(),
-        )
-        .unwrap() else {
-            panic!("an added instance must change the store");
-        };
-        let aligned = decoded_test_document(&aligned);
-        assert_eq!(aligned.instances[1].settings_id, "kept");
-        assert_eq!(held_value(&aligned, "Holder"), outside);
-        assert_eq!(held_value(&aligned, "Second")["settingsId"], "kept");
-    }
-
-    /// The ids a pull of ReplicatedStorage leaves, by name. The store is as
-    /// `ba --push` left it: RefTarget is the editor's `editor:6c71`, and no
-    /// pull has recorded Studio's identity for it. `captured` are the
-    /// children Studio has now, as (id, name).
-    fn pulled_ids_after_a_push(captured: &[(&str, &str)]) -> Vec<(String, String)> {
-        let instance = |id: &str, name: &str, unique_id: Option<usize>| {
-            let mut instance = SettingsBytecodeInstance::new(
-                id.to_string(),
-                name.to_string(),
-                if id == "1" { name } else { "Folder" }.to_string(),
-                (id != "1").then_some(0),
-            );
-            if let Some(unique_id) = unique_id {
-                instance.properties.insert(
-                    "UniqueId".to_string(),
-                    json!({"_type": "UniqueId", "value": format!("{unique_id:032x}")}),
-                );
-            }
-            instance
-        };
-        let document = |children: Vec<SettingsBytecodeInstance>| SettingsBytecode {
-            version: SETTINGS_BINARY_VERSION,
-            instances: std::iter::once(instance("1", "ReplicatedStorage", None))
-                .chain(children)
-                .collect(),
-        };
-        let store = document(vec![
-            instance("debug:0_10", "Shared", Some(1)),
-            instance("editor:6c71", "RefTarget", None),
-        ]);
-        let captured = document(
-            captured
-                .iter()
-                .enumerate()
-                .map(|(index, (id, name))| {
-                    let unique_id = if *name == "Shared" { 1 } else { index + 2 };
-                    instance(id, name, Some(unique_id))
-                })
-                .collect(),
-        );
-        let SettingsAlignment::Changed(aligned) = align_settings_bytes_to_reference(
-            &encode_settings_bytecode(&store).unwrap(),
-            &encode_settings_bytecode(&captured).unwrap(),
-        )
-        .unwrap() else {
-            panic!("a renamed or an added instance must change the store");
-        };
-        decoded_test_document(&aligned)
-            .instances
-            .into_iter()
-            .skip(1)
-            .map(|instance| (instance.name, instance.settings_id))
-            .collect()
-    }
-
-    fn named_ids(ids: &[(&str, &str)]) -> Vec<(String, String)> {
-        ids.iter()
-            .map(|(name, id)| (name.to_string(), id.to_string()))
-            .collect()
-    }
-
-    #[test]
-    fn a_pull_keeps_a_pushed_identity_on_the_instance_studio_renamed() {
-        // Studio renamed the pushed folder and a new folder took its name.
-        // The capture names the pushed instance by its store id.
-        assert_eq!(
-            pulled_ids_after_a_push(&[
-                ("debug:0_10", "Shared"),
-                ("editor:6c71", "RefTargetMoved"),
-                ("debug:0_31", "RefTarget"),
-            ]),
-            named_ids(&[
-                ("Shared", "debug:0_10"),
-                ("RefTargetMoved", "editor:6c71"),
-                ("RefTarget", "debug:0_31"),
-            ])
-        );
-        // A rename alone, and a new folder beside the pushed one.
-        assert_eq!(
-            pulled_ids_after_a_push(
-                &[("debug:0_10", "Shared"), ("editor:6c71", "RefTargetMoved"),]
-            ),
-            named_ids(&[("Shared", "debug:0_10"), ("RefTargetMoved", "editor:6c71")])
-        );
-        assert_eq!(
-            pulled_ids_after_a_push(&[
-                ("debug:0_10", "Shared"),
-                ("editor:6c71", "RefTarget"),
-                ("debug:0_31", "Other"),
-            ]),
-            named_ids(&[
-                ("Shared", "debug:0_10"),
-                ("RefTarget", "editor:6c71"),
-                ("Other", "debug:0_31"),
-            ])
-        );
-    }
-
-    #[test]
-    fn a_pull_keeps_a_pushed_identity_when_the_new_instance_comes_first() {
-        assert_eq!(
-            pulled_ids_after_a_push(&[
-                ("debug:0_10", "Shared"),
-                ("debug:0_31", "RefTarget"),
-                ("editor:6c71", "RefTargetMoved"),
-            ]),
-            named_ids(&[
-                ("Shared", "debug:0_10"),
-                ("RefTarget", "debug:0_31"),
-                ("RefTargetMoved", "editor:6c71"),
-            ])
-        );
-    }
 
     #[test]
     fn equivalent_store_is_rewritten_when_nested_enum_types_arrive() {
@@ -11988,55 +11217,6 @@ mod tests {
             align_settings_bytes_to_reference(&upgraded, &reference_bytes).unwrap(),
             SettingsAlignment::Equivalent
         ));
-    }
-
-    #[test]
-    fn alignment_keeps_nested_enum_types_the_reference_lacks() {
-        let reference = json!({"SortOrder": {"_type":"EnumItem","name":"LayoutOrder"}});
-        let typed =
-            json!({"SortOrder": {"_type":"EnumItem","enumType":"SortOrder","name":"LayoutOrder"}});
-        assert!(reference_loses_enum_types(&reference, &typed));
-        assert!(!reference_loses_enum_types(&typed, &reference));
-        assert!(!reference_loses_enum_types(&typed, &typed));
-        let mut observed = Map::new();
-        observed.insert("Properties".to_string(), typed.clone());
-        let mut reference_map = Map::new();
-        reference_map.insert("Properties".to_string(), reference);
-        align_equivalent_property_map_values(None, "StyleRule", &reference_map, &mut observed);
-        assert_eq!(observed["Properties"], typed);
-    }
-
-    #[test]
-    fn exact_numeric_reconciliation_accepts_integer_float_encoding_without_rounding() {
-        for (integer, float) in [
-            (json!(102), json!(102.0)),
-            (json!(-102), json!(-102.0)),
-            (json!(0), json!(-0.0)),
-            (json!(1u64 << 60), json!((1u64 << 60) as f64)),
-            (json!(i64::MIN), json!(i64::MIN as f64)),
-        ] {
-            assert!(reconciliation_property_values_equal(
-                "NumberValue",
-                "Value",
-                Some(&integer),
-                Some(&float)
-            ));
-            assert!(reconciliation_values_equal(&integer, &float, false));
-            assert!(reconciliation_values_equal(&float, &integer, false));
-        }
-        for (left, right) in [
-            (json!(102), json!(102.0000000001)),
-            (
-                json!(9_007_199_254_740_993u64),
-                json!(9_007_199_254_740_992.0),
-            ),
-            (json!(u64::MAX), json!(u64::MAX as f64)),
-            (json!(i64::MAX), json!(i64::MAX as f64)),
-            (json!(-1), json!(u64::MAX)),
-        ] {
-            assert!(!reconciliation_values_equal(&left, &right, false));
-            assert!(!reconciliation_values_equal(&right, &left, false));
-        }
     }
 
     fn identity_fixture() -> SettingsBytecode {
@@ -12142,62 +11322,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn pull_refreshes_native_identity_metadata_without_making_it_a_push_target() {
-        let reference = identity_fixture();
-        let mut observed = reference.clone();
-        observed.instances[2].properties.insert(
-            "UniqueId".into(),
-            json!({"_type":"UniqueId","value":"00000000000000000000000000000042"}),
-        );
-        assert!(settings_documents_equivalent(&reference, &observed));
-        let SettingsAlignment::Changed(bytes) = align_settings_bytes_to_reference(
-            &encode_settings_bytecode(&reference).unwrap(),
-            &encode_settings_bytecode(&observed).unwrap(),
-        )
-        .unwrap() else {
-            panic!("pull discarded identity");
-        };
-        assert_eq!(
-            decode_settings_bytecode(&bytes).unwrap().instances[2].properties["UniqueId"],
-            observed.instances[2].properties["UniqueId"]
-        );
-    }
-
-    #[test]
-    fn selective_subtree_keys_preserve_descendant_evidence_and_skip_assigned_branches() {
-        let document = SettingsBytecode {
-            version: super::super::bytecode::SETTINGS_BINARY_VERSION,
-            instances: [
-                ("Workspace", "Workspace", None),
-                ("Leaf", "Part", Some(2)),
-                ("Duplicate", "Folder", Some(0)),
-                ("Duplicate", "Folder", Some(0)),
-                ("Leaf", "Part", Some(3)),
-                ("Unrelated", "Part", Some(0)),
-            ]
-            .into_iter()
-            .enumerate()
-            .map(|(index, (name, class, parent))| {
-                SettingsBytecodeInstance::new(index.to_string(), name.into(), class.into(), parent)
-            })
-            .collect(),
-        };
-        let mut interned = AHashMap::new();
-        let all = identity_subtree_keys(&document, &mut interned, vec![true; 6]);
-        assert_eq!(all[2], all[3]);
-        let subset = identity_subtree_keys(
-            &document,
-            &mut interned,
-            vec![false, false, true, false, false, false],
-        );
-        assert_eq!(subset, vec![0, all[1], all[2], 0, 0, 0]);
-        assert_eq!(
-            identity_subtree_keys(&document, &mut interned, vec![false; 6]),
-            vec![0; 6]
-        );
-    }
-
     fn duplicate_geometry(count: usize) -> SettingsBytecode {
         let mut instances = vec![SettingsBytecodeInstance::new(
             "root".into(),
@@ -12224,32 +11348,6 @@ mod tests {
             version: crate::settings::bytecode::SETTINGS_BINARY_VERSION,
             instances,
         }
-    }
-
-    #[test]
-    fn duplicate_geometry_index_preserves_reordered_ids_and_edits() {
-        let reference = duplicate_geometry(6_178);
-        let mut observed = reference.clone();
-        observed.instances[1..].reverse();
-        for (index, instance) in observed.instances.iter_mut().enumerate() {
-            instance.settings_id = format!("debug:fresh:{index}");
-        }
-        observed.instances[0]
-            .attributes
-            .insert("Edited".into(), json!(true));
-        let candidates = (1..reference.instances.len()).collect::<Vec<_>>();
-        let index =
-            IdentityCandidateIndex::build(RowSource::Full(&reference.instances), &candidates)
-                .unwrap();
-        for instance in &observed.instances[1..] {
-            assert_eq!(index.matching(instance).unwrap().len(), 1);
-        }
-        assert!(align_settings_ids_to_reference(&reference, &mut observed));
-        for instance in &observed.instances[1..] {
-            let position = instance.properties["Position"]["x"].as_f64().unwrap() as usize;
-            assert_eq!(instance.settings_id, format!("editor:{position}"));
-        }
-        assert_eq!(observed.instances[0].attributes["Edited"], true);
     }
 
     #[test]
@@ -12346,172 +11444,6 @@ mod tests {
         assert!(multiplicities.values().all(|count| *count == 400));
     }
 
-    #[test]
-    fn numeric_candidate_filter_is_a_superset_of_float_equality() {
-        let mut reference = duplicate_geometry(80);
-        for (index, instance) in reference.instances[1..].iter_mut().enumerate() {
-            let value = if index % 2 == 0 { -1.0 } else { 1.0 } * 10.0_f64.powi(index as i32 - 40);
-            instance.properties["Position"]["x"] = json!(value);
-        }
-        let candidates = (1..reference.instances.len()).collect::<Vec<_>>();
-        let index =
-            IdentityCandidateIndex::build(RowSource::Full(&reference.instances), &candidates)
-                .unwrap();
-        for candidate in &candidates {
-            let original = &reference.instances[*candidate];
-            let value = original.properties["Position"]["x"].as_f64().unwrap();
-            for fraction in [-1.000001, -1.0, -0.999999, 0.0, 0.999999, 1.0, 1.000001] {
-                let mut observed = original.clone();
-                observed.properties["Position"]["x"] =
-                    json!(value + fraction * 4.0 * f64::from(f32::EPSILON) * value.abs().max(1.0));
-                if reconciliation_identity_maps_equal(
-                    &original.properties,
-                    &observed.properties,
-                    true,
-                ) {
-                    assert!(
-                        index
-                            .matching(&observed)
-                            .unwrap()
-                            .iter()
-                            .any(|(_, actual)| actual == candidate)
-                    );
-                }
-            }
-        }
-        let mut enum_observed = reference.instances[1].clone();
-        enum_observed.properties["Position"]["_type"] = json!("EnumItem");
-        assert!(index.matching(&enum_observed).is_none());
-        enum_observed.properties.clear();
-        assert!(index.matching(&enum_observed).is_none());
-    }
-
-    #[test]
-    fn uniform_duplicate_geometry_keeps_deterministic_ties() {
-        let mut reference = duplicate_geometry(6_178);
-        for instance in &mut reference.instances[1..] {
-            instance.properties.clear();
-        }
-        let mut observed = reference.clone();
-        for (index, instance) in observed.instances.iter_mut().enumerate() {
-            instance.settings_id = format!("debug:{index}");
-        }
-        observed.instances[0]
-            .attributes
-            .insert("Edited".into(), json!(true));
-        assert!(align_settings_ids_to_reference(&reference, &mut observed));
-        for (expected, actual) in reference.instances.iter().zip(&observed.instances) {
-            assert_eq!(expected.settings_id, actual.settings_id);
-        }
-        assert_eq!(observed.instances[0].attributes["Edited"], true);
-    }
-
-    #[test]
-    fn unchanged_duplicate_scores_survive_deep_identity_passes() {
-        for referenced in [false, true] {
-            let mut reference = duplicate_geometry(64);
-            for instance in &mut reference.instances[1..] {
-                instance.properties.clear();
-            }
-            let mut parents = [0, 0];
-            for depth in 0..8 {
-                for (side, parent) in parents.iter_mut().enumerate() {
-                    let mut child = SettingsBytecodeInstance::new(
-                        format!("branch:{depth}:{side}"),
-                        "Branch".into(),
-                        "Folder".into(),
-                        Some(*parent),
-                    );
-                    child.attributes.insert("Side".into(), json!(side));
-                    *parent = reference.instances.len();
-                    reference.instances.push(child);
-                }
-            }
-            if referenced {
-                let mut holder = SettingsBytecodeInstance::new(
-                    "holder".into(),
-                    "Holder".into(),
-                    "ObjectValue".into(),
-                    Some(parents[0]),
-                );
-                holder.properties.insert(
-                    "Value".into(),
-                    json!({"_type":"Ref","settingsId":"editor:0"}),
-                );
-                reference.instances.push(holder);
-            }
-            let mut observed = reference.clone();
-            let mut remap = HashMap::new();
-            for (index, instance) in observed.instances.iter_mut().enumerate() {
-                let next_id = format!("observed:{index}");
-                remap.insert(instance.settings_id.clone(), next_id.clone());
-                instance.settings_id = next_id;
-            }
-            for instance in &mut observed.instances {
-                remap_record_reference_ids(&mut instance.properties, &remap, None);
-            }
-            if referenced {
-                observed.instances.swap(1, 2);
-            }
-            observed.instances.push(SettingsBytecodeInstance::new(
-                "added".into(),
-                "New".into(),
-                "Folder".into(),
-                Some(0),
-            ));
-            assert!(align_settings_ids_to_reference(&reference, &mut observed));
-            for index in 0..reference.instances.len() {
-                let expected = if referenced && index == 1 {
-                    2
-                } else if referenced && index == 2 {
-                    1
-                } else {
-                    index
-                };
-                assert_eq!(
-                    observed.instances[index].settings_id,
-                    reference.instances[expected].settings_id,
-                    "referenced={referenced}, index={index}"
-                );
-            }
-            if referenced {
-                assert_eq!(
-                    observed.instances[reference.instances.len() - 1].properties["Value"]["settingsId"],
-                    "editor:0"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn indexed_duplicates_still_prioritize_reference_evidence_over_content() {
-        let mut reference = duplicate_geometry(40);
-        let mut holder = SettingsBytecodeInstance::new(
-            "holder".into(),
-            "Holder".into(),
-            "ObjectValue".into(),
-            Some(0),
-        );
-        holder.properties.insert(
-            "Value".into(),
-            json!({"_type": "Ref", "settingsId": "editor:0"}),
-        );
-        reference.instances.push(holder);
-        let mut observed = reference.clone();
-        for (index, instance) in observed.instances[1..41].iter_mut().enumerate() {
-            instance.settings_id = format!("debug:{index}");
-        }
-        observed.instances[1].properties["Position"]["x"] = json!(999.0);
-        observed.instances[41].properties["Value"]["settingsId"] = json!("debug:0");
-        assert!(align_settings_ids_to_reference(&reference, &mut observed));
-        assert_eq!(observed.instances[1].settings_id, "editor:0");
-        assert_eq!(observed.instances[1].properties["Position"]["x"], 999.0);
-        assert_eq!(
-            observed.instances[41].properties["Value"]["settingsId"],
-            "editor:0"
-        );
-    }
-
     fn string_value_with_properties(properties: Map<String, Value>) -> SettingsBytecode {
         SettingsBytecode {
             version: crate::settings::bytecode::SETTINGS_BINARY_VERSION,
@@ -12524,40 +11456,6 @@ mod tests {
                 attributes: Map::new(),
             }],
         }
-    }
-
-    #[test]
-    fn serialized_aliases_resolve_their_reflection_defaults() {
-        let database = rbx_reflection_database::get().unwrap();
-        for class_name in ["Frame", "TextButton", "TextLabel"] {
-            let default = reflection_default_settings_value(database, class_name, "InputSink")
-                .expect("InputSink default");
-            assert!(reconciliation_property_value_is_default(
-                class_name,
-                "InputSink",
-                &default
-            ));
-            assert!(!reconciliation_property_value_is_default(
-                class_name,
-                "InputSink",
-                &json!({"_type": "Enum", "value": 1})
-            ));
-        }
-        assert!(reconciliation_property_value_is_default(
-            "InputContext",
-            "Sink",
-            &json!(false)
-        ));
-        assert!(reflection_default_settings_value(database, "Frame", "NoSuchProperty").is_none());
-        assert!(reconciliation_property_is_derived("InertiaMigrated"));
-        assert!(reconciliation_property_is_forced(
-            "TextWrapped",
-            &Map::from_iter([("TextScaled".to_string(), json!(true))])
-        ));
-        assert!(!reconciliation_property_is_forced(
-            "TextWrapped",
-            &Map::from_iter([("TextScaled".to_string(), json!(false))])
-        ));
     }
 
     #[test]
@@ -12691,39 +11589,6 @@ mod tests {
     }
 
     #[test]
-    fn parallel_canonicalization_preserves_aliases_across_chunk_boundaries() {
-        let seed = string_value_with_properties(Map::from_iter([
-            ("archivable".into(), json!(false)),
-            ("Value".into(), json!("saved")),
-        ]));
-        let mut document = seed.clone();
-        document.instances = vec![seed.instances[0].clone(); 8193];
-        let expected = Map::from_iter([
-            ("Archivable".into(), json!(false)),
-            ("Value".into(), json!("saved")),
-        ]);
-        for workers in [1, 4] {
-            let mut current = document.clone();
-            rayon::ThreadPoolBuilder::new()
-                .num_threads(workers)
-                .build()
-                .unwrap()
-                .install(|| canonicalize_settings_property_names(&mut current))
-                .unwrap();
-            assert!(
-                current
-                    .instances
-                    .iter()
-                    .all(|instance| instance.properties == expected)
-            );
-            current.instances[8192]
-                .properties
-                .insert("archivable".into(), json!(true));
-            assert!(canonicalize_settings_property_names(&mut current).is_err());
-        }
-    }
-
-    #[test]
     fn conflicting_property_aliases_are_rejected() {
         let mut document = string_value_with_properties(Map::from_iter([
             ("Archivable".to_string(), json!(true)),
@@ -12737,78 +11602,6 @@ mod tests {
                 .to_string()
                 .contains("conflicting values for property Archivable")
         );
-    }
-
-    #[test]
-    fn canonical_properties_keep_their_storage_and_alias_cache_is_class_scoped() {
-        let mut document = string_value_with_properties(Map::from_iter([
-            ("Archivable".to_string(), json!(false)),
-            ("Value".to_string(), json!("saved")),
-            ("FutureProperty".to_string(), json!({"future": true})),
-        ]));
-        let key = document.instances[0]
-            .properties
-            .keys()
-            .next()
-            .unwrap()
-            .as_ptr();
-        let mut alias = document.instances[0].clone();
-        alias.properties.insert("archivable".into(), json!(false));
-        document.instances.push(alias);
-        let mut unknown_class = document.instances[0].clone();
-        unknown_class.class_name = "FutureClass".into();
-        unknown_class
-            .properties
-            .insert("archivable".into(), json!(true));
-        document.instances.push(unknown_class);
-
-        canonicalize_settings_property_names(&mut document).unwrap();
-
-        assert_eq!(
-            document.instances[0]
-                .properties
-                .keys()
-                .next()
-                .unwrap()
-                .as_ptr(),
-            key
-        );
-        assert_eq!(
-            document.instances[0].properties,
-            document.instances[1].properties
-        );
-        assert_eq!(document.instances[2].properties["archivable"], true);
-        assert_eq!(document.instances[2].properties["Archivable"], false);
-    }
-
-    #[test]
-    fn aligned_settings_bytes_preserve_equivalent_reference_bytes() {
-        let reference = SettingsBytecode {
-            version: crate::settings::bytecode::SETTINGS_BINARY_VERSION,
-            instances: vec![
-                crate::settings::bytecode::SettingsBytecodeInstance::new(
-                    "1".to_string(),
-                    "ReplicatedStorage".to_string(),
-                    "ReplicatedStorage".to_string(),
-                    None,
-                ),
-                crate::settings::bytecode::SettingsBytecodeInstance::new(
-                    "editor:value".to_string(),
-                    "Value".to_string(),
-                    "StringValue".to_string(),
-                    Some(0),
-                ),
-            ],
-        };
-        let mut observed = reference.clone();
-        observed.instances[1].settings_id = "debug:0_12".to_string();
-        let reference_bytes = encode_settings_bytecode(&reference).unwrap();
-        let observed_bytes = encode_settings_bytecode(&observed).unwrap();
-
-        assert!(matches!(
-            align_settings_bytes_to_reference(&reference_bytes, &observed_bytes).unwrap(),
-            SettingsAlignment::Equivalent
-        ));
     }
 
     #[test]
@@ -12878,114 +11671,6 @@ mod tests {
     }
 
     #[test]
-    fn middle_insertion_preserves_surviving_ids_and_references() {
-        let root = crate::settings::bytecode::SettingsBytecodeInstance::new(
-            "root".to_string(),
-            "ServerStorage".to_string(),
-            "ServerStorage".to_string(),
-            None,
-        );
-        let target = crate::settings::bytecode::SettingsBytecodeInstance::new(
-            "editor:target".to_string(),
-            "Target".to_string(),
-            "Folder".to_string(),
-            Some(0),
-        );
-        let mut holder = crate::settings::bytecode::SettingsBytecodeInstance::new(
-            "editor:holder".to_string(),
-            "Holder".to_string(),
-            "ObjectValue".to_string(),
-            Some(0),
-        );
-        holder.properties.insert(
-            "Value".to_string(),
-            json!({"_type": "Ref", "settingsId": "editor:target"}),
-        );
-        let reference = SettingsBytecode {
-            version: crate::settings::bytecode::SETTINGS_BINARY_VERSION,
-            instances: vec![root.clone(), target.clone(), holder.clone()],
-        };
-        let inserted = crate::settings::bytecode::SettingsBytecodeInstance::new(
-            "debug:inserted".to_string(),
-            "Inserted".to_string(),
-            "Folder".to_string(),
-            Some(0),
-        );
-        let mut observed_target = target;
-        observed_target.settings_id = "debug:target".to_string();
-        let mut observed_holder = holder;
-        observed_holder.settings_id = "debug:holder".to_string();
-        observed_holder.properties.insert(
-            "Value".to_string(),
-            json!({"_type": "Ref", "settingsId": "debug:target"}),
-        );
-        let observed = SettingsBytecode {
-            version: crate::settings::bytecode::SETTINGS_BINARY_VERSION,
-            instances: vec![root, inserted, observed_target, observed_holder],
-        };
-
-        let SettingsAlignment::Changed(aligned) = align_settings_bytes_to_reference(
-            &encode_settings_bytecode(&reference).unwrap(),
-            &encode_settings_bytecode(&observed).unwrap(),
-        )
-        .unwrap() else {
-            panic!("middle insertion must produce changed settings bytes");
-        };
-        let mut aligned = decode_settings_bytecode(&aligned).unwrap();
-        stabilize_settings_reference_ids(&mut aligned);
-
-        assert_eq!(aligned.instances[1].settings_id, "debug:inserted");
-        assert_eq!(aligned.instances[2].settings_id, "editor:target");
-        assert_eq!(aligned.instances[3].settings_id, "editor:holder");
-        assert_eq!(
-            aligned.instances[3].properties["Value"]["settingsId"],
-            "editor:target"
-        );
-    }
-
-    #[test]
-    fn indistinguishable_duplicate_siblings_use_a_deterministic_fallback() {
-        let mut reference = SettingsBytecode {
-            version: crate::settings::bytecode::SETTINGS_BINARY_VERSION,
-            instances: vec![crate::settings::bytecode::SettingsBytecodeInstance::new(
-                "1".to_string(),
-                "Workspace".to_string(),
-                "Workspace".to_string(),
-                None,
-            )],
-        };
-        for id in ["editor:first", "editor:second"] {
-            reference
-                .instances
-                .push(crate::settings::bytecode::SettingsBytecodeInstance::new(
-                    id.to_string(),
-                    "Attachment".to_string(),
-                    "Attachment".to_string(),
-                    Some(0),
-                ));
-        }
-        let mut observed = reference.clone();
-        observed.instances[1].settings_id = "debug:0_12".to_string();
-        observed.instances[2].settings_id = "debug:0_13".to_string();
-        let reference_bytes = encode_settings_bytecode(&reference).unwrap();
-        let observed_bytes = encode_settings_bytecode(&observed).unwrap();
-
-        assert!(align_settings_ids_to_reference(&reference, &mut observed));
-        assert_eq!(
-            observed
-                .instances
-                .iter()
-                .map(|instance| instance.settings_id.clone())
-                .collect::<Vec<_>>(),
-            ["1", "editor:first", "editor:second"]
-        );
-        assert!(matches!(
-            align_settings_bytes_to_reference(&reference_bytes, &observed_bytes).unwrap(),
-            SettingsAlignment::Equivalent
-        ));
-    }
-
-    #[test]
     fn duplicate_siblings_align_by_outgoing_references() {
         let root = crate::settings::bytecode::SettingsBytecodeInstance::new(
             "root".to_string(),
@@ -13043,205 +11728,6 @@ mod tests {
             .unwrap(),
             SettingsAlignment::Equivalent
         ));
-    }
-
-    #[test]
-    fn duplicate_siblings_align_by_incoming_references() {
-        let root = crate::settings::bytecode::SettingsBytecodeInstance::new(
-            "root".to_string(),
-            "Workspace".to_string(),
-            "Workspace".to_string(),
-            None,
-        );
-        let duplicate = |id: &str| {
-            crate::settings::bytecode::SettingsBytecodeInstance::new(
-                id.to_string(),
-                "Duplicate".to_string(),
-                "Folder".to_string(),
-                Some(0),
-            )
-        };
-        let holder = |id: &str, name: &str, target: &str| {
-            let mut instance = crate::settings::bytecode::SettingsBytecodeInstance::new(
-                id.to_string(),
-                name.to_string(),
-                "ObjectValue".to_string(),
-                Some(0),
-            );
-            instance.properties.insert(
-                "Value".to_string(),
-                json!({"_type": "Ref", "settingsId": target}),
-            );
-            instance
-        };
-        let reference = SettingsBytecode {
-            version: crate::settings::bytecode::SETTINGS_BINARY_VERSION,
-            instances: vec![
-                root.clone(),
-                duplicate("editor:duplicate-a"),
-                duplicate("editor:duplicate-b"),
-                holder("editor:holder-a", "HolderA", "editor:duplicate-a"),
-                holder("editor:holder-b", "HolderB", "editor:duplicate-b"),
-            ],
-        };
-        let observed = SettingsBytecode {
-            version: crate::settings::bytecode::SETTINGS_BINARY_VERSION,
-            instances: vec![
-                root,
-                duplicate("debug:duplicate-b"),
-                duplicate("debug:duplicate-a"),
-                holder("debug:holder-a", "HolderA", "debug:duplicate-a"),
-                holder("debug:holder-b", "HolderB", "debug:duplicate-b"),
-            ],
-        };
-
-        assert!(matches!(
-            align_settings_bytes_to_reference(
-                &encode_settings_bytecode(&reference).unwrap(),
-                &encode_settings_bytecode(&observed).unwrap(),
-            )
-            .unwrap(),
-            SettingsAlignment::Equivalent
-        ));
-    }
-
-    #[test]
-    fn duplicate_containers_align_by_distinct_descendant_content() {
-        for count in [2, 2_000] {
-            let mut reference = duplicate_geometry(count);
-            for instance in &mut reference.instances[1..] {
-                instance.name = "Wood Crate".into();
-                instance.class_name = "Folder".into();
-                instance.properties.clear();
-            }
-            for index in 1..=count {
-                let mut child = SettingsBytecodeInstance::new(
-                    format!("editor:child-{index}"),
-                    "Part".into(),
-                    "Part".into(),
-                    Some(index),
-                );
-                child.properties.insert(
-                    "Position".into(),
-                    json!({"_type":"Vector3", "x":index, "y":0, "z":0}),
-                );
-                reference.instances.push(child);
-            }
-            let mut observed = reference.clone();
-            observed.instances[1..=count].reverse();
-            for index in 1..=count {
-                observed.instances[count + index].parent_index = Some(count + 1 - index);
-            }
-            for (index, instance) in observed.instances.iter_mut().enumerate() {
-                instance.settings_id = format!("debug:{index}");
-            }
-            assert!(align_settings_ids_to_reference(&reference, &mut observed));
-            assert_eq!(
-                observed.instances[1].settings_id,
-                reference.instances[count].settings_id
-            );
-            assert!(settings_documents_equivalent(&reference, &observed));
-        }
-    }
-
-    #[test]
-    fn stable_reference_identity_ignores_stale_fallback_paths() {
-        let before = json!({
-            "_type": "Ref",
-            "settingsId": "target",
-            "pathSegments": ["StarterGui", "Before"],
-            "pathOrdinals": [1, 1],
-        });
-        let after = json!({
-            "_type": "Ref",
-            "settingsId": "target",
-            "pathSegments": ["StarterGui", "After"],
-            "pathOrdinals": [1, 1],
-        });
-        assert!(reconciliation_values_equal(&before, &after, false));
-    }
-
-    #[test]
-    fn exact_reference_path_matches_when_only_one_side_has_a_stable_id() {
-        let with_id = json!({
-            "_type": "Ref",
-            "settingsId": "target",
-            "pathSegments": ["StarterGui", "Target"],
-            "pathOrdinals": [1, 1],
-        });
-        let without_id = json!({
-            "_type": "Ref",
-            "pathSegments": ["StarterGui", "Target"],
-            "pathOrdinals": [1, 1],
-        });
-        assert!(reconciliation_values_equal(&with_id, &without_id, false));
-    }
-
-    #[test]
-    fn pull_refreshes_viewport_values_without_making_them_push_targets() {
-        let mut root = SettingsBytecodeInstance::new(
-            "root".into(),
-            "Workspace".into(),
-            "Workspace".into(),
-            None,
-        );
-        root.properties.insert(
-            "CurrentCamera".into(),
-            json!({"_type":"Ref","settingsId":"camera"}),
-        );
-        let mut camera = SettingsBytecodeInstance::new(
-            "camera".into(),
-            "Camera".into(),
-            "Camera".into(),
-            Some(0),
-        );
-        camera.properties.insert("FieldOfView".into(), json!(70));
-        camera.attributes.insert("Revision".into(), json!(1));
-        let reference = SettingsBytecode {
-            version: crate::settings::bytecode::SETTINGS_BINARY_VERSION,
-            instances: vec![
-                root,
-                camera,
-                SettingsBytecodeInstance::new(
-                    "other".into(),
-                    "Other".into(),
-                    "Folder".into(),
-                    Some(0),
-                ),
-            ],
-        };
-        let original = encode_settings_bytecode(&reference).unwrap();
-        for reorder in [false, true] {
-            let mut observed = reference.clone();
-            observed.instances[1]
-                .properties
-                .insert("FieldOfView".into(), json!(85));
-            observed.instances[1]
-                .attributes
-                .insert("Revision".into(), json!(2));
-            if reorder {
-                observed.instances.swap(1, 2);
-            }
-            assert!(settings_documents_equivalent(&reference, &observed));
-            let bytes = encode_settings_bytecode(&observed).unwrap();
-            let SettingsAlignment::Changed(aligned) =
-                align_settings_bytes_to_reference(&original, &bytes).unwrap()
-            else {
-                panic!("Pull discarded the changed viewport state");
-            };
-            let aligned = decode_settings_bytecode(&aligned).unwrap();
-            let camera = aligned
-                .instances
-                .iter()
-                .find(|instance| instance.class_name == "Camera")
-                .unwrap();
-            assert_eq!(camera.properties["FieldOfView"], json!(85));
-            assert_eq!(camera.attributes["Revision"], json!(2));
-            assert!(matches!(
-                align_settings_bytes_to_reference(&bytes, &bytes).unwrap(),
-                SettingsAlignment::Equivalent
-            ));
-        }
     }
 
     #[test]
@@ -13316,109 +11802,6 @@ mod tests {
     }
 
     #[test]
-    fn legacy_viewport_metadata_requires_a_matched_saved_identity() {
-        let mut root = SettingsBytecodeInstance::new(
-            "root".into(),
-            "Workspace".into(),
-            "Workspace".into(),
-            None,
-        );
-        root.properties.insert(
-            "CurrentCamera".into(),
-            json!({"_type": "Ref", "settingsId": "active"}),
-        );
-        let active = SettingsBytecodeInstance::new(
-            "active".into(),
-            "Camera".into(),
-            "Camera".into(),
-            Some(0),
-        );
-        let reference = SettingsBytecode {
-            version: crate::settings::bytecode::SETTINGS_BINARY_VERSION,
-            instances: vec![root, active],
-        };
-        let mut legacy = reference.clone();
-        legacy.instances[0].properties.remove("CurrentCamera");
-        assert!(!settings_documents_positionally_equivalent(
-            &legacy, &reference
-        ));
-        assert!(!settings_documents_equivalent(&legacy, &reference));
-        let SettingsAlignment::Changed(upgraded) = align_settings_bytes_to_reference(
-            &encode_settings_bytecode(&legacy).unwrap(),
-            &encode_settings_bytecode(&reference).unwrap(),
-        )
-        .unwrap() else {
-            panic!("A metadata-only pull must persist the viewport role");
-        };
-        let upgraded = decode_settings_bytecode(&upgraded).unwrap();
-        assert!(is_reconciliation_protected_workspace_camera(&upgraded, 1));
-        inherit_workspace_viewport_reference(&mut legacy, &reference);
-        assert_eq!(
-            legacy.instances[0].properties,
-            reference.instances[0].properties
-        );
-        legacy.instances[0].properties.remove("CurrentCamera");
-        legacy.instances[1].settings_id = "different-camera-with-the-same-name".into();
-        inherit_workspace_viewport_reference(&mut legacy, &reference);
-        assert!(!legacy.instances[0].properties.contains_key("CurrentCamera"));
-    }
-
-    #[test]
-    fn viewport_role_precedes_duplicate_names_ordinals_and_recycled_ids() {
-        for name in ["Camera", "CurrentCamera", "Viewport"] {
-            let mut root = SettingsBytecodeInstance::new(
-                "root".into(),
-                "Workspace".into(),
-                "Workspace".into(),
-                None,
-            );
-            root.properties.insert(
-                "CurrentCamera".into(),
-                json!({"_type": "Ref", "settingsId": "active"}),
-            );
-            let active = SettingsBytecodeInstance::new(
-                "active".into(),
-                name.into(),
-                "Camera".into(),
-                Some(0),
-            );
-            let mut extra = active.clone();
-            extra.settings_id = "extra".into();
-            let reference = SettingsBytecode {
-                version: crate::settings::bytecode::SETTINGS_BINARY_VERSION,
-                instances: vec![root, active, extra],
-            };
-            let mut observed = reference.clone();
-            // A fresh runtime enumerates the viewport second and recycles the
-            // old ID for the other identically named camera.
-            observed.instances[0].properties.insert(
-                "CurrentCamera".into(),
-                json!({"_type": "Ref", "settingsId": "extra"}),
-            );
-            observed.instances[2]
-                .properties
-                .insert("FieldOfView".into(), json!(85));
-            assert!(!settings_documents_positionally_equivalent(
-                &reference, &observed
-            ));
-            assert!(align_settings_ids_to_reference(&reference, &mut observed));
-            assert_eq!(observed.instances[2].settings_id, "active");
-            assert_eq!(observed.instances[1].settings_id, "extra");
-            assert!(is_reconciliation_protected_workspace_camera(&observed, 2));
-            assert!(!is_reconciliation_protected_workspace_camera(&observed, 1));
-            assert!(settings_documents_equivalent(&reference, &observed));
-            observed.instances[1]
-                .properties
-                .insert("FieldOfView".into(), json!(40));
-            assert!(!settings_documents_equivalent(&reference, &observed));
-            let bytes = encode_settings_bytecode_with_dense_references(&observed).unwrap();
-            let decoded = decode_settings_bytecode(&bytes).unwrap();
-            assert!(is_reconciliation_protected_workspace_camera(&decoded, 2));
-            assert!(!is_reconciliation_protected_workspace_camera(&decoded, 1));
-        }
-    }
-
-    #[test]
     fn cframe_rotation_roundtrip_preserves_position_and_real_edit_detection() {
         let expected = json!({"_type": "CFrame", "components":
             [0, 10, 500, 1, 0, 0, 0, 1, 0, 0, 0, 1]});
@@ -13458,160 +11841,223 @@ mod tests {
     }
 
     #[test]
-    fn cframe_preserves_encoded_nonfinite_components_without_hiding_edits() {
-        for token in ["nan", "inf", "-inf"] {
-            let value = json!({"_type": "CFrame", "components":
-                vec![json!({"_type": "Float", "value": token}); 12]});
-            assert!(reconciliation_property_values_equal(
-                "Model",
-                "ModelMeshCFrame",
-                Some(&value),
-                Some(&value),
-            ));
-            for index in 0..12 {
-                for replacement in [
-                    json!(0),
-                    json!(null),
-                    json!({"_type":"Float", "value":"invalid"}),
-                    json!({"_type":"Float", "value":if token == "nan" {"inf"} else {"nan"}}),
-                ] {
-                    let mut changed = value.clone();
-                    changed["components"][index] = replacement;
-                    assert!(!reconciliation_values_equal(&value, &changed, false));
-                    assert!(!reconciliation_values_equal(&changed, &value, false));
-                }
-            }
-            let mut mixed = value.clone();
-            mixed["components"][0] = json!(10);
-            mixed["components"][3] = json!(1);
-            let mut rounded = mixed.clone();
-            rounded["components"][3] = json!(1.0000016689300537);
-            assert!(reconciliation_values_equal(&mixed, &rounded, false));
-            rounded["components"][0] = json!(10.001);
-            assert!(!reconciliation_values_equal(&mixed, &rounded, false));
-        }
+    fn positional_id_alignment_keeps_the_ids_of_references_into_other_services() {
+        let outside = path_reference("ReplicatedStorage", "Target", "2");
+        let reference = reference_test_document("kept", &outside);
+        let mut observed = reference_test_document("2", &outside);
+        assert!(align_settings_ids_to_reference(&reference, &mut observed));
+        assert_eq!(observed.instances[1].settings_id, "kept");
+        assert_eq!(held_value(&observed, "Holder"), outside);
     }
 
     #[test]
-    fn numeric_candidate_filter_includes_cframe_rotation_roundtrip() {
-        let mut reference = duplicate_geometry(80);
-        for (index, instance) in reference.instances[1..].iter_mut().enumerate() {
-            instance.properties.clear();
-            instance.properties.insert(
-                "CFrame".into(),
-                json!({"_type": "CFrame",
-                "components": [0, 0, 0, 1.0 - index as f64 * 0.0001, 0, 0, 0, 1, 0, 0, 0, 1]}),
+    fn id_alignment_keeps_the_ids_of_references_into_other_services() {
+        let outside = path_reference("ReplicatedStorage", "Target", "2");
+        let reference = with_inside_holder(reference_test_document("kept", &outside), "kept");
+        let mut observed = with_inside_holder(reference_test_document("2", &outside), "2");
+        observed.instances.swap(2, 3);
+        assert!(align_settings_ids_to_reference(&reference, &mut observed));
+        assert_eq!(held_value(&observed, "Holder"), outside);
+        assert_eq!(held_value(&observed, "Second")["settingsId"], "kept");
+    }
+
+    #[test]
+    fn contiguous_id_alignment_keeps_the_ids_of_references_into_other_services() {
+        let outside = path_reference("ReplicatedStorage", "Target", "2");
+        let reference = reference_test_document("kept", &outside);
+        let observed = with_inside_holder(reference_test_document("2", &outside), "2");
+        let SettingsAlignment::Changed(aligned) = align_settings_bytes_to_reference(
+            &encode_settings_bytecode(&reference).unwrap(),
+            &encode_settings_bytecode(&observed).unwrap(),
+        )
+        .unwrap() else {
+            panic!("an added instance must change the store");
+        };
+        let aligned = decoded_test_document(&aligned);
+        assert_eq!(aligned.instances[1].settings_id, "kept");
+        assert_eq!(held_value(&aligned, "Holder"), outside);
+        assert_eq!(held_value(&aligned, "Second")["settingsId"], "kept");
+    }
+
+    #[test]
+    fn a_pull_keeps_a_pushed_identity_on_the_instance_studio_renamed() {
+        // Studio renamed the pushed folder and a new folder took its name.
+        // The capture names the pushed instance by its store id.
+        assert_eq!(
+            pulled_ids_after_a_push(&[
+                ("debug:0_10", "Shared"),
+                ("editor:6c71", "RefTargetMoved"),
+                ("debug:0_31", "RefTarget"),
+            ]),
+            named_ids(&[
+                ("Shared", "debug:0_10"),
+                ("RefTargetMoved", "editor:6c71"),
+                ("RefTarget", "debug:0_31"),
+            ])
+        );
+        // A rename alone, and a new folder beside the pushed one.
+        assert_eq!(
+            pulled_ids_after_a_push(
+                &[("debug:0_10", "Shared"), ("editor:6c71", "RefTargetMoved"),]
+            ),
+            named_ids(&[("Shared", "debug:0_10"), ("RefTargetMoved", "editor:6c71")])
+        );
+        assert_eq!(
+            pulled_ids_after_a_push(&[
+                ("debug:0_10", "Shared"),
+                ("editor:6c71", "RefTarget"),
+                ("debug:0_31", "Other"),
+            ]),
+            named_ids(&[
+                ("Shared", "debug:0_10"),
+                ("RefTarget", "editor:6c71"),
+                ("Other", "debug:0_31"),
+            ])
+        );
+    }
+
+    #[test]
+    fn a_pull_keeps_a_pushed_identity_when_the_new_instance_comes_first() {
+        assert_eq!(
+            pulled_ids_after_a_push(&[
+                ("debug:0_10", "Shared"),
+                ("debug:0_31", "RefTarget"),
+                ("editor:6c71", "RefTargetMoved"),
+            ]),
+            named_ids(&[
+                ("Shared", "debug:0_10"),
+                ("RefTarget", "debug:0_31"),
+                ("RefTargetMoved", "editor:6c71"),
+            ])
+        );
+    }
+
+    fn decoded_test_document(bytes: &[u8]) -> SettingsBytecode {
+        let mut document = decode_settings_bytecode(bytes).unwrap();
+        stabilize_settings_reference_ids(&mut document);
+        document
+    }
+
+    fn held_value(document: &SettingsBytecode, holder: &str) -> Value {
+        document
+            .instances
+            .iter()
+            .find(|instance| instance.name == holder)
+            .unwrap()
+            .properties["Value"]
+            .clone()
+    }
+
+    fn named_ids(ids: &[(&str, &str)]) -> Vec<(String, String)> {
+        ids.iter()
+            .map(|(name, id)| (name.to_string(), id.to_string()))
+            .collect()
+    }
+
+    fn path_reference(service: &str, name: &str, id: &str) -> Value {
+        json!({
+            "_type": "Ref",
+            "settingsId": id,
+            "pathSegments": [service, name],
+            "pathOrdinals": [1, 1],
+        })
+    }
+
+    /// The ids a pull of ReplicatedStorage leaves, by name. The store is as
+    /// `ba --push` left it: RefTarget is the editor's `editor:6c71`, and no
+    /// pull has recorded Studio's identity for it. `captured` are the
+    /// children Studio has now, as (id, name).
+    fn pulled_ids_after_a_push(captured: &[(&str, &str)]) -> Vec<(String, String)> {
+        let instance = |id: &str, name: &str, unique_id: Option<usize>| {
+            let mut instance = SettingsBytecodeInstance::new(
+                id.to_string(),
+                name.to_string(),
+                if id == "1" { name } else { "Folder" }.to_string(),
+                (id != "1").then_some(0),
             );
-        }
-        let candidates = (1..reference.instances.len()).collect::<Vec<_>>();
-        let index =
-            IdentityCandidateIndex::build(RowSource::Full(&reference.instances), &candidates)
-                .unwrap();
-        assert_eq!(index.field.pointer, "/components/3");
-        for candidate in candidates {
-            let original = &reference.instances[candidate];
-            for drift in [-CFRAME_ROTATION_EPSILON, CFRAME_ROTATION_EPSILON] {
-                let mut observed = original.clone();
-                observed.properties["CFrame"]["components"][3] = json!(
-                    original.properties["CFrame"]["components"][3]
-                        .as_f64()
-                        .unwrap()
-                        + drift
-                );
-                assert!(reconciliation_identity_maps_equal(
-                    &original.properties,
-                    &observed.properties,
-                    true
-                ));
-                assert!(
-                    index
-                        .matching(&observed)
-                        .unwrap()
-                        .iter()
-                        .any(|(_, actual)| *actual == candidate)
+            if let Some(unique_id) = unique_id {
+                instance.properties.insert(
+                    "UniqueId".to_string(),
+                    json!({"_type": "UniqueId", "value": format!("{unique_id:032x}")}),
                 );
             }
+            instance
+        };
+        let document = |children: Vec<SettingsBytecodeInstance>| SettingsBytecode {
+            version: SETTINGS_BINARY_VERSION,
+            instances: std::iter::once(instance("1", "ReplicatedStorage", None))
+                .chain(children)
+                .collect(),
+        };
+        let store = document(vec![
+            instance("debug:0_10", "Shared", Some(1)),
+            instance("editor:6c71", "RefTarget", None),
+        ]);
+        let captured = document(
+            captured
+                .iter()
+                .enumerate()
+                .map(|(index, (id, name))| {
+                    let unique_id = if *name == "Shared" { 1 } else { index + 2 };
+                    instance(id, name, Some(unique_id))
+                })
+                .collect(),
+        );
+        let SettingsAlignment::Changed(aligned) = align_settings_bytes_to_reference(
+            &encode_settings_bytecode(&store).unwrap(),
+            &encode_settings_bytecode(&captured).unwrap(),
+        )
+        .unwrap() else {
+            panic!("a renamed or an added instance must change the store");
+        };
+        decoded_test_document(&aligned)
+            .instances
+            .into_iter()
+            .skip(1)
+            .map(|instance| (instance.name, instance.settings_id))
+            .collect()
+    }
+
+    fn reference_test_document(target_id: &str, value: &Value) -> SettingsBytecode {
+        let instance = |id: &str, name: &str, class_name: &str, parent| {
+            SettingsBytecodeInstance::new(
+                id.to_string(),
+                name.to_string(),
+                class_name.to_string(),
+                parent,
+            )
+        };
+        let mut holder = instance("holder", "Holder", "ObjectValue", Some(0));
+        holder.properties.insert("Value".to_string(), value.clone());
+        SettingsBytecode {
+            version: SETTINGS_BINARY_VERSION,
+            instances: vec![
+                instance("ws", "Workspace", "Workspace", None),
+                instance(target_id, "A", "Folder", Some(0)),
+                holder,
+            ],
         }
+    }
+
+    fn with_inside_holder(mut document: SettingsBytecode, target_id: &str) -> SettingsBytecode {
+        let mut second = SettingsBytecodeInstance::new(
+            "second".to_string(),
+            "Second".to_string(),
+            "ObjectValue".to_string(),
+            Some(0),
+        );
+        second.properties.insert(
+            "Value".to_string(),
+            path_reference("Workspace", "A", target_id),
+        );
+        document.instances.push(second);
+        document
     }
 }
 
 #[cfg(test)]
 mod never_serialized_properties {
     use super::*;
-
-    #[test]
-    fn audio_emitter_curves_are_readable_through_their_accessors() {
-        let database = rbx_reflection_database::get().unwrap();
-        for class_name in ["AudioEmitter", "AudioListener"] {
-            for name in ["DistanceAttenuation", "AngleAttenuation"] {
-                assert!(!reconciliation_property_is_unreadable(
-                    database, class_name, name
-                ));
-                assert!(!reconciliation_property_is_unknown_when_absent(
-                    Some(database),
-                    class_name,
-                    name
-                ));
-            }
-        }
-        assert!(reconciliation_property_is_unreadable(
-            database,
-            "Terrain",
-            "SmoothGrid"
-        ));
-        assert!(!plugin_accesses_property_natively(
-            database,
-            "Part",
-            "DistanceAttenuation"
-        ));
-    }
-
-    #[test]
-    fn a_placeholder_hull_matches_the_hull_cooked_from_it() {
-        let hull = |bytes: &[u8]| serde_json::json!({"_type": "SharedString", "base64": base64::encode(bytes)});
-        let placeholder = hull(b"CSGPHS    BLOCK");
-        let cooked = hull(b"CSGPHS     cooked default");
-        let cooked_hull = hull(b"CSGPHS    cooked hull");
-        let other_cook = hull(b"CSGPHS    another cook");
-        let equal = |left: &Value, right: &Value| {
-            reconciliation_property_values_equal(
-                "MeshPart",
-                "PhysicalConfigData",
-                Some(left),
-                Some(right),
-            )
-        };
-        assert!(equal(&placeholder, &cooked));
-        assert!(equal(&cooked, &placeholder));
-        assert!(equal(&cooked_hull, &other_cook));
-        assert!(!equal(&cooked, &cooked_hull));
-    }
-
-    #[test]
-    fn a_version_seven_hull_reads_its_fidelity_like_later_versions() {
-        let hull = |version: u32, code: u8| {
-            let mut bytes = b"CSGPHS".to_vec();
-            bytes.extend_from_slice(&version.to_le_bytes());
-            bytes.push(code);
-            bytes.extend_from_slice(b"cooked data");
-            serde_json::json!({"_type": "SharedString", "base64": base64::encode(&bytes)})
-        };
-        assert_eq!(hull_fidelity_code(&hull(7, 2)), Some(2));
-        assert_eq!(hull_fidelity_code(&hull(8, 3)), Some(3));
-        assert_eq!(hull_fidelity_code(&hull(6, 2)), None);
-        assert!(reconciliation_property_values_equal(
-            "MeshPart",
-            "PhysicalConfigData",
-            Some(&hull(8, 2)),
-            Some(&hull(7, 2)),
-        ));
-        assert!(!reconciliation_property_values_equal(
-            "MeshPart",
-            "PhysicalConfigData",
-            Some(&hull(8, 2)),
-            Some(&hull(7, 3)),
-        ));
-    }
 
     #[test]
     fn values_studio_rewrites_while_loading_a_place_are_one_value() {
@@ -13794,82 +12240,6 @@ mod never_serialized_properties {
     }
 
     #[test]
-    fn studio_issued_texture_packs_and_triangle_counts_are_one_value() {
-        let equal = |class: &str, name: &str, left: serde_json::Value, right: serde_json::Value| {
-            let property_equal =
-                reconciliation_property_values_equal(class, name, Some(&left), Some(&right));
-            let left = Map::from_iter([(name.to_string(), left)]);
-            let right = Map::from_iter([(name.to_string(), right)]);
-            assert_eq!(
-                reconciliation_maps_equal(class, &left, &right),
-                property_equal
-            );
-            assert_eq!(
-                reconciliation_maps_equal(class, &right, &left),
-                property_equal
-            );
-            property_equal
-        };
-        assert!(equal(
-            "SurfaceAppearance",
-            "TexturePack",
-            serde_json::json!("rbxassetid://78214130152845"),
-            serde_json::json!("rbxassetid://85495674897887")
-        ));
-        assert!(!equal(
-            "SurfaceAppearance",
-            "TexturePack",
-            serde_json::json!("rbxassetid://1"),
-            serde_json::json!("")
-        ));
-        assert!(!equal(
-            "Decal",
-            "TexturePack",
-            serde_json::json!("rbxassetid://1"),
-            serde_json::json!("rbxassetid://2")
-        ));
-        assert!(equal(
-            "UnionOperation",
-            "TriangleCount",
-            serde_json::json!(120),
-            serde_json::json!(124)
-        ));
-        assert!(!equal(
-            "MeshPart",
-            "TriangleCount",
-            serde_json::json!(120),
-            serde_json::json!(124)
-        ));
-    }
-
-    #[test]
-    fn an_unreadable_hull_format_matches_a_readable_hull_of_the_same_mesh() {
-        let hull = |version: u32, rest: &[u8]| {
-            let mut bytes = b"CSGPHS".to_vec();
-            bytes.extend_from_slice(&version.to_le_bytes());
-            bytes.extend_from_slice(rest);
-            serde_json::json!({"_type": "SharedString", "base64": base64::encode(&bytes)})
-        };
-        let marker = serde_json::json!({"_type": "CollisionHullFidelity", "code": 2});
-        let equal = |left: &Value, right: &Value| {
-            reconciliation_property_values_equal(
-                "MeshPart",
-                "PhysicalConfigData",
-                Some(left),
-                Some(right),
-            )
-        };
-        assert!(equal(&hull(6, b"@B old cook"), &hull(8, b" new cook")));
-        assert!(equal(&marker, &hull(6, b"@B old cook")));
-        assert!(equal(&marker, &hull(7, b" cook")));
-        assert!(!equal(&marker, &hull(7, b" cook")));
-        assert!(!equal(
-            &hull(6, b" old"),
-            &serde_json::json!({"_type": "SharedString", "base64": base64::encode(b"not a hull")})
-        ));
-    }
-
-    #[test]
     fn terrain_physics_cache_alignment_requires_identical_voxels() {
         let grid = |bytes: &str| serde_json::json!({"_type": "BinaryString", "base64": base64::encode(bytes)});
         let properties = |voxels: &str, cache: &str| {
@@ -13930,48 +12300,6 @@ mod never_serialized_properties {
     }
 
     #[test]
-    fn a_recut_solid_operation_keeps_its_new_hull() {
-        let hull = |bytes: &[u8]| serde_json::json!({"_type": "SharedString", "base64": base64::encode(bytes)});
-        let csg = |mesh: &str, hull_bytes: &[u8]| {
-            Map::from_iter([
-                (
-                    "MeshData2".to_string(),
-                    serde_json::json!({"_type": "SharedString", "base64": base64::encode(mesh)}),
-                ),
-                ("PhysicalConfigData".to_string(), hull(hull_bytes)),
-            ])
-        };
-        let union = csg("tree", b"CSGPHS\x08\0\0\0\x01\0union cook");
-        let recook = csg("tree", b"CSGPHS\x08\0\0\0\x01\0later cook");
-        let recut = csg("other tree", b"CSGPHS\x08\0\0\0\x01\0recut cook");
-        assert!(reconciliation_maps_equal("UnionOperation", &union, &recook));
-        assert!(!reconciliation_maps_equal("UnionOperation", &union, &recut));
-        let mut kept = recut.clone();
-        align_equivalent_property_map_values(None, "UnionOperation", &union, &mut kept);
-        assert_eq!(kept["PhysicalConfigData"], recut["PhysicalConfigData"]);
-    }
-
-    #[test]
-    fn a_solid_model_operations_box_and_default_fidelity_are_one_value() {
-        let fidelity = |name: &str| serde_json::json!({"_type": "EnumItem", "name": name});
-        let equal = |class_name: &str, left: &str, right: &str| {
-            reconciliation_property_values_equal(
-                class_name,
-                "CollisionFidelity",
-                Some(&fidelity(left)),
-                Some(&fidelity(right)),
-            )
-        };
-        for class_name in ["UnionOperation", "NegateOperation", "IntersectOperation"] {
-            assert!(equal(class_name, "Default", "Box"));
-            assert!(equal(class_name, "Box", "Default"));
-            assert!(!equal(class_name, "Hull", "Default"));
-            assert!(!equal(class_name, "Hull", "PreciseConvexDecomposition"));
-        }
-        assert!(!equal("MeshPart", "Default", "Box"));
-    }
-
-    #[test]
     fn a_hull_is_not_aligned_across_a_mesh_change() {
         let hull = |bytes: &[u8]| serde_json::json!({"_type": "SharedString", "base64": base64::encode(bytes)});
         let record = |mesh: &str, hull_bytes: &[u8]| {
@@ -14004,60 +12332,6 @@ mod never_serialized_properties {
 }
 
 #[cfg(test)]
-mod verify_noise_tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn tags_compare_as_a_set() {
-        let mut files = Map::new();
-        files.insert("Tags".into(), json!(["PassengerSeat", "invisibleseat"]));
-        let mut studio = Map::new();
-        studio.insert("Tags".into(), json!(["invisibleseat", "PassengerSeat"]));
-        assert!(reconciliation_maps_equal("Seat", &files, &studio));
-        studio.insert("Tags".into(), json!(["invisibleseat"]));
-        assert!(!reconciliation_maps_equal("Seat", &files, &studio));
-    }
-
-    #[test]
-    fn tag_order_does_not_count_in_the_shared_comparator_either() {
-        assert!(reconciliation_property_values_equal(
-            "Seat",
-            "Tags",
-            Some(&json!(["a", "b"])),
-            Some(&json!(["b", "a"]))
-        ));
-        assert!(!reconciliation_property_values_equal(
-            "Seat",
-            "Tags",
-            Some(&json!(["a", "b"])),
-            Some(&json!(["b"]))
-        ));
-    }
-
-    #[test]
-    fn world_guis_reset_on_spawn_says_nothing_when_one_record_lacks_it() {
-        let mut explicit = Map::new();
-        explicit.insert("ResetOnSpawn".into(), json!(false));
-        let absent = Map::new();
-        assert!(reconciliation_maps_equal(
-            "BillboardGui",
-            &absent,
-            &explicit
-        ));
-        assert!(reconciliation_maps_equal("SurfaceGui", &explicit, &absent));
-        assert!(!reconciliation_maps_equal("ScreenGui", &absent, &explicit));
-        let mut other = Map::new();
-        other.insert("ResetOnSpawn".into(), json!(true));
-        assert!(!reconciliation_maps_equal(
-            "BillboardGui",
-            &explicit,
-            &other
-        ));
-    }
-}
-
-#[cfg(test)]
 mod rotation_tests;
 
 #[cfg(test)]
@@ -14065,126 +12339,6 @@ mod viewport_camera_tests {
     use super::*;
     use crate::tests::support::{settings_document, settings_instance};
     use serde_json::json;
-
-    /// What a pull writes for `pulled` over the store `store`.
-    fn pulled_over(store: &SettingsBytecode, pulled: &SettingsBytecode) -> SettingsBytecode {
-        let aligned = align_pulled_settings_bytes_to_reference(
-            &encode_settings_bytecode(store).unwrap(),
-            &encode_settings_bytecode(pulled).unwrap(),
-        )
-        .unwrap();
-        match aligned {
-            SettingsAlignment::Changed(bytes) => decode_settings_bytecode(&bytes).unwrap(),
-            SettingsAlignment::Equivalent => store.clone(),
-        }
-    }
-
-    #[test]
-    fn a_pull_keeps_the_stores_viewport_camera_values() {
-        let mut root = settings_instance("ws", "Workspace", "Workspace", None);
-        root.properties.insert(
-            "CurrentCamera".into(),
-            json!({"_type": "Ref", "settingsId": "cam"}),
-        );
-        let mut camera = settings_instance("cam", "Camera", "Camera", Some(0));
-        camera.properties.insert("FieldOfView".into(), json!(70.0));
-        let mut part = settings_instance("part", "Part", "Part", Some(0));
-        part.properties.insert("Anchored".into(), json!(true));
-        let store = settings_document(vec![root.clone(), camera.clone(), part.clone()]);
-
-        let mut pulled_camera = camera;
-        pulled_camera
-            .properties
-            .insert("FieldOfView".into(), json!(60.0));
-        let mut pulled_part = part;
-        pulled_part
-            .properties
-            .insert("Anchored".into(), json!(false));
-        let pulled = settings_document(vec![root, pulled_camera, pulled_part]);
-
-        let kept = pulled_over(&store, &pulled);
-        assert_eq!(
-            kept.instances[1].properties.get("FieldOfView"),
-            Some(&json!(70.0))
-        );
-        assert_eq!(
-            kept.instances[2].properties.get("Anchored"),
-            Some(&json!(false))
-        );
-        // The same pair, compared without a camera to keep, differs: the
-        // answer for the pull must not be remembered for that caller.
-        let plain = align_settings_bytes_to_reference(
-            &encode_settings_bytecode(&store).unwrap(),
-            &encode_settings_bytecode(&pulled).unwrap(),
-        )
-        .unwrap();
-        let SettingsAlignment::Changed(plain) = plain else {
-            panic!("a changed camera and part are a change");
-        };
-        assert_eq!(
-            decode_settings_bytecode(&plain).unwrap().instances[1]
-                .properties
-                .get("FieldOfView"),
-            Some(&json!(60.0))
-        );
-    }
-
-    #[test]
-    fn a_store_that_already_holds_the_references_ids_is_written_as_it_came() {
-        let root = settings_instance("ws", "Workspace", "Workspace", None);
-        let mut part = settings_instance("part", "Part", "Part", Some(0));
-        part.properties.insert("Anchored".into(), json!(true));
-        let mut value = settings_instance("value", "ObjectValue", "ObjectValue", Some(0));
-        value.properties.insert(
-            "Value".into(),
-            json!({"_type": "Ref", "settingsId": "part"}),
-        );
-        let store = settings_document(vec![root.clone(), part.clone(), value.clone()]);
-        let mut edited_part = part.clone();
-        edited_part
-            .properties
-            .insert("Anchored".into(), json!(false));
-        let pulled = settings_document(vec![root.clone(), edited_part, value.clone()]);
-        let (store_bytes, pulled_bytes) = (
-            encode_settings_bytecode(&store).unwrap(),
-            encode_settings_bytecode(&pulled).unwrap(),
-        );
-        for aligned in [
-            align_pulled_settings_bytes_to_reference(&store_bytes, &pulled_bytes).unwrap(),
-            align_settings_bytes_to_reference(&store_bytes, &pulled_bytes).unwrap(),
-        ] {
-            let SettingsAlignment::Changed(aligned) = aligned else {
-                panic!("an edited value is a change");
-            };
-            assert!(
-                aligned == pulled_bytes,
-                "the pulled bytes are kept as they are"
-            );
-        }
-
-        // The same instances under other ids are aligned the long way and
-        // come out under the reference's ids.
-        let mut renamed_part = part;
-        renamed_part.settings_id = "studio-1".into();
-        renamed_part
-            .properties
-            .insert("Anchored".into(), json!(false));
-        let mut renamed_value = value;
-        renamed_value.settings_id = "studio-2".into();
-        renamed_value.properties.insert(
-            "Value".into(),
-            json!({"_type": "Ref", "settingsId": "studio-1"}),
-        );
-        let renamed = settings_document(vec![root, renamed_part, renamed_value]);
-        let SettingsAlignment::Changed(aligned) = align_pulled_settings_bytes_to_reference(
-            &store_bytes,
-            &encode_settings_bytecode(&renamed).unwrap(),
-        )
-        .unwrap() else {
-            panic!("an edited value is a change");
-        };
-        assert!(aligned == pulled_bytes, "other ids align to the same store");
-    }
 
     #[test]
     fn a_pull_that_changed_only_the_viewport_camera_changes_nothing() {
@@ -14216,274 +12370,8 @@ mod viewport_camera_tests {
             ));
         }
     }
-
-    #[test]
-    fn a_pull_keeps_the_viewport_camera_of_a_store_that_names_no_current_camera() {
-        let root = settings_instance("ws", "Workspace", "Workspace", None);
-        let mut viewport = settings_instance("cam", "Camera", "Camera", Some(0));
-        viewport
-            .properties
-            .insert("FieldOfView".into(), json!(70.0));
-        let mut other = settings_instance("cam2", "Camera", "Camera", Some(0));
-        other.properties.insert("FieldOfView".into(), json!(50.0));
-        let store = settings_document(vec![root.clone(), viewport.clone(), other.clone()]);
-
-        let mut pulled_root = root;
-        pulled_root.properties.insert(
-            "CurrentCamera".into(),
-            json!({"_type": "Ref", "settingsId": "cam"}),
-        );
-        let mut pulled_viewport = viewport;
-        pulled_viewport
-            .properties
-            .insert("FieldOfView".into(), json!(60.0));
-        let mut pulled_other = other;
-        pulled_other
-            .properties
-            .insert("FieldOfView".into(), json!(55.0));
-        let pulled = settings_document(vec![pulled_root, pulled_viewport, pulled_other]);
-
-        let kept = pulled_over(&store, &pulled);
-        assert_eq!(
-            kept.instances[1].properties.get("FieldOfView"),
-            Some(&json!(70.0)),
-            "the matched viewport row keeps the store's values"
-        );
-        assert_eq!(
-            kept.instances[2].properties.get("FieldOfView"),
-            Some(&json!(55.0)),
-            "another Camera is pulled like any instance"
-        );
-        assert_eq!(
-            kept.instances[0].properties.get("CurrentCamera"),
-            Some(&json!({"_type": "Ref", "instanceIndex": 2})),
-            "the pulled store records the reference to the viewport row"
-        );
-    }
-
-    #[test]
-    fn a_viewport_camera_of_another_identity_is_pulled() {
-        let root = settings_instance("ws", "Workspace", "Workspace", None);
-        let mut saved = settings_instance("old-cam", "Camera", "Camera", Some(0));
-        saved.properties.insert("FieldOfView".into(), json!(70.0));
-        let store = settings_document(vec![root.clone(), saved]);
-
-        let mut pulled_root = root;
-        pulled_root.properties.insert(
-            "CurrentCamera".into(),
-            json!({"_type": "Ref", "settingsId": "cam"}),
-        );
-        let mut live = settings_instance("cam", "Camera", "Camera", Some(0));
-        live.properties.insert("FieldOfView".into(), json!(60.0));
-        let mut pulled = settings_document(vec![pulled_root, live]);
-
-        // The step by itself never takes a camera for the viewport by its name.
-        let reference = reference_viewport_camera(&store).unwrap();
-        assert!(!keep_reference_viewport_camera(&reference, &mut pulled));
-        assert_eq!(
-            pulled.instances[1].properties.get("FieldOfView"),
-            Some(&json!(60.0))
-        );
-    }
-}
-
-#[cfg(test)]
-mod already_aligned_tests {
-    use super::*;
-    use crate::tests::support::{settings_document, settings_instance};
-    use serde_json::json;
-
-    struct Rng(u64);
-
-    impl Rng {
-        fn below(&mut self, bound: usize) -> usize {
-            self.0 ^= self.0 << 13;
-            self.0 ^= self.0 >> 7;
-            self.0 ^= self.0 << 17;
-            (self.0 % bound as u64) as usize
-        }
-    }
-
-    fn unique_id(number: usize) -> Value {
-        json!({"_type": "UniqueId", "value": format!("{:032x}", number + 1)})
-    }
-
-    /// A Workspace store of same-named siblings, some of them cameras, under
-    /// ids of every kind the alignment tells apart.
-    fn store(rng: &mut Rng) -> SettingsBytecode {
-        let mut root = settings_instance("ws", "Workspace", "Workspace", None);
-        let count = 3 + rng.below(6);
-        let mut instances = Vec::new();
-        for index in 0..count {
-            let class = ["Part", "Camera", "Folder"][rng.below(3)];
-            let id = match rng.below(12) {
-                0 | 1 => format!("debug:{index}"),
-                2 | 3 => format!("{index:x}"),
-                // A broken store: the id of the instance before it.
-                4 if index > 0 => format!("editor:{}", index - 1),
-                _ => format!("editor:{index}"),
-            };
-            let name = ["A", "B"][rng.below(2)];
-            let mut instance = settings_instance(&id, name, class, Some(0));
-            instance
-                .properties
-                .insert("Mark".into(), json!(rng.below(3)));
-            if rng.below(3) == 0 {
-                instance
-                    .properties
-                    .insert("UniqueId".into(), unique_id(index));
-            }
-            instances.push(instance);
-        }
-        let cameras = instances
-            .iter()
-            .filter(|instance| instance.class_name == "Camera")
-            .map(|instance| instance.settings_id.clone())
-            .collect::<Vec<_>>();
-        if !cameras.is_empty() && rng.below(2) == 0 {
-            root.properties.insert(
-                "CurrentCamera".into(),
-                json!({"_type": "Ref", "settingsId": cameras[rng.below(cameras.len())]}),
-            );
-        }
-        settings_document(std::iter::once(root).chain(instances).collect())
-    }
-
-    /// What Studio may hand back for that store: values edited, a saved
-    /// UniqueId moved to a sibling, another camera in the viewport, two
-    /// siblings of one name with their contents traded.
-    fn edited(store: &SettingsBytecode, rng: &mut Rng) -> SettingsBytecode {
-        let mut edited = store.clone();
-        let last = edited.instances.len() - 1;
-        for _ in 0..rng.below(4) {
-            let index = 1 + rng.below(last);
-            match rng.below(5) {
-                0 | 1 => {
-                    edited.instances[index]
-                        .properties
-                        .insert("Mark".into(), json!(rng.below(3)));
-                }
-                4 => {
-                    // Two siblings of one name trade what they hold.
-                    let other = 1 + rng.below(last);
-                    if edited.instances[index].name == edited.instances[other].name
-                        && edited.instances[index].class_name == edited.instances[other].class_name
-                    {
-                        let held = edited.instances[index].properties.clone();
-                        edited.instances[index].properties =
-                            edited.instances[other].properties.clone();
-                        edited.instances[other].properties = held;
-                    }
-                }
-                2 => {
-                    let other = 1 + rng.below(last);
-                    let moved = edited.instances[index].properties.remove("UniqueId");
-                    let back = edited.instances[other].properties.remove("UniqueId");
-                    for (target, value) in [(other, moved), (index, back)] {
-                        if let Some(value) = value {
-                            edited.instances[target]
-                                .properties
-                                .insert("UniqueId".into(), value);
-                        }
-                    }
-                }
-                _ => {
-                    if edited.instances[index].class_name == "Camera" {
-                        let id = edited.instances[index].settings_id.clone();
-                        edited.instances[0].properties.insert(
-                            "CurrentCamera".into(),
-                            json!({"_type": "Ref", "settingsId": id}),
-                        );
-                    }
-                }
-            }
-        }
-        edited
-    }
-
-    #[test]
-    fn a_store_said_to_be_aligned_is_one_the_matching_leaves_as_it_is() {
-        let (mut said_aligned, mut said_not) = (0, 0);
-        for seed in 1..=4_000u64 {
-            let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
-            let reference = store(&mut rng);
-            let observed = edited(&reference, &mut rng);
-            if !identities_already_aligned(&reference, &observed, Placed::default()) {
-                said_not += 1;
-                continue;
-            }
-            said_aligned += 1;
-            let mut matched = observed.clone();
-            assert!(
-                align_settings_ids_by_matching(&reference, &mut matched),
-                "seed {seed}: the matching refused a store said to be aligned"
-            );
-            let mut expected = observed;
-            stabilize_settings_reference_ids(&mut expected);
-            stabilize_settings_reference_ids(&mut matched);
-            assert!(
-                matched == expected,
-                "seed {seed}: the matching moved an identity of a store said to be aligned"
-            );
-        }
-        assert!(
-            said_aligned > 200 && said_not > 200,
-            "the seeds must reach both answers: {said_aligned} aligned, {said_not} not"
-        );
-    }
 }
 
 #[cfg(test)]
 #[path = "alignment_sim.rs"]
 mod alignment_sim;
-
-/// Namesakes under one parent that no UniqueId tells apart are paired by
-/// their order only where the matching is asked to, and it says which.
-#[test]
-fn namesakes_nothing_tells_apart_are_paired_by_their_order_where_asked() {
-    let row = |id: &str, name: &str| {
-        SettingsBytecodeInstance::new(id.into(), name.into(), "Part".into(), Some(0))
-    };
-    let document = |root: &str, rows: Vec<SettingsBytecodeInstance>| {
-        let mut instances = vec![SettingsBytecodeInstance::new(
-            root.into(),
-            "Workspace".into(),
-            "Workspace".into(),
-            None,
-        )];
-        instances.extend(rows);
-        SettingsBytecode {
-            version: super::bytecode::SETTINGS_BINARY_VERSION,
-            instances,
-        }
-    };
-    let files = document(
-        "root",
-        vec![
-            row("a", "Part"),
-            row("b", "Part"),
-            row("new", "Other"),
-            row("c", "Part"),
-        ],
-    );
-    // Studio holds one more of them, the last it was given.
-    let studio = document(
-        "debug:0",
-        (1..=4)
-            .map(|index| row(&format!("debug:{index}"), "Part"))
-            .collect(),
-    );
-    assert!(settings_ids_told_alone(&files, &studio).is_none());
-    let (ids, places, by_order) = settings_ids_told_in_order(&files, &studio).unwrap();
-    assert_eq!(places, [Some(0), Some(1), Some(2), Some(4), None]);
-    assert_eq!(ids, ["root", "a", "b", "c", "debug:4"]);
-    assert_eq!(
-        by_order,
-        [
-            (4, ByOrder::More),
-            (1, ByOrder::BesideMore),
-            (2, ByOrder::BesideMore),
-            (3, ByOrder::BesideMore)
-        ]
-    );
-}

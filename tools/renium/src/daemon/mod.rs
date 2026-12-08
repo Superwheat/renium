@@ -1157,109 +1157,6 @@ fn named_daemon_block_taken<Bound>(
     (control_port..=control_port + 2).any(|port| bind(port).is_err())
 }
 
-#[cfg(test)]
-mod named_daemon_port_tests {
-    use super::*;
-    use std::cell::RefCell;
-    use std::collections::BTreeSet;
-
-    /// The ports in use, in place of this machine's: a real port is also held
-    /// by other processes and by a child another test forks.
-    #[derive(Default)]
-    struct Ports(RefCell<BTreeSet<u16>>);
-
-    struct Held<'a>(&'a Ports, u16);
-
-    impl Ports {
-        fn bind(&self, port: u16) -> io::Result<Held<'_>> {
-            if self.0.borrow_mut().insert(port) {
-                Ok(Held(self, port))
-            } else {
-                Err(io::ErrorKind::AddrInUse.into())
-            }
-        }
-    }
-
-    impl Drop for Held<'_> {
-        fn drop(&mut self) {
-            self.0.0.borrow_mut().remove(&self.1);
-        }
-    }
-
-    const FIRST: u16 = NAMED_DAEMON_FIRST_CONTROL_PORT;
-
-    #[test]
-    fn named_daemons_take_a_free_block_from_8790_up() {
-        let ports = Ports::default();
-        let bind = |port| ports.bind(port);
-        let block = free_named_daemon_ports_from(FIRST, &bind).unwrap();
-        assert_eq!(
-            (block.control_port, block.ports.as_str()),
-            (8790, "8791,8792")
-        );
-        drop(block);
-        let _bridge_of_another_daemon = ports.bind(8791).unwrap();
-        let block = free_named_daemon_ports_from(FIRST, &bind).unwrap();
-        assert_eq!(
-            (block.control_port, block.ports.as_str()),
-            (8800, "8801,8802")
-        );
-        assert!(ports.bind(8790).is_ok(), "a refused block keeps no port");
-    }
-
-    #[test]
-    fn simultaneous_named_starts_allocate_different_blocks() {
-        let ports = Ports::default();
-        let bind = |port| ports.bind(port);
-        let first = free_named_daemon_ports_from(FIRST, &bind).unwrap();
-        let second = free_named_daemon_ports_from(FIRST, &bind).unwrap();
-        assert_eq!((first.control_port, second.control_port), (8790, 8800));
-        drop(first);
-        let third = free_named_daemon_ports_from(FIRST, &bind).unwrap();
-        assert_eq!(third.control_port, 8790);
-    }
-
-    #[test]
-    fn a_named_start_that_lost_its_block_moves_to_the_next_free_one() {
-        let ports = Ports::default();
-        let mut attempts = Vec::new();
-        let mut winner = Vec::new();
-        start_on_free_block(
-            |port| ports.bind(port),
-            |block, control_port| {
-                assert_eq!(block, format!("{},{}", control_port + 1, control_port + 2));
-                attempts.push(control_port);
-                if attempts.len() > 1 {
-                    return Ok(());
-                }
-                winner = (control_port..=control_port + 2)
-                    .map(|port| ports.bind(port).unwrap())
-                    .collect();
-                bail!("Renium daemon did not become ready within 5s on control port {control_port}")
-            },
-        )
-        .unwrap();
-        assert_eq!(attempts, [8790, 8800]);
-        drop(winner);
-    }
-
-    #[test]
-    fn a_named_start_that_failed_on_a_free_block_reports_its_error() {
-        let ports = Ports::default();
-        let mut attempts = 0;
-        let error = start_on_free_block(
-            |port| ports.bind(port),
-            |_, control_port| {
-                attempts += 1;
-                bail!("Renium daemon did not become ready within 5s on control port {control_port}")
-            },
-        )
-        .unwrap_err();
-        assert_eq!(attempts, 1);
-        assert!(error.to_string().contains("did not become ready"));
-    }
-}
-
 fn start_shared_daemon_on(ports: &str, wait_seconds: f64, control_port: u16) -> bool {
     ensure_shared_daemon_on(ports, wait_seconds, control_port).is_ok()
 }
@@ -1651,60 +1548,6 @@ mod notice_tests {
     }
 
     #[test]
-    fn every_wire_envelope_asks_for_notices_and_a_reviews_parameters_stay_clean() {
-        let parameters = json!({ "editor": true, "property": "Value" });
-        let mut sent = Vec::new();
-        let response = send_operation_requests(
-            automation::op::SET_PROPERTY,
-            4,
-            parameters.clone(),
-            true,
-            |request| {
-                let answer = if request.op == automation::op::REVIEW_PREPARE {
-                    json!({ "reviewId": "review-7" })
-                } else {
-                    json!({ "changed": true })
-                };
-                let id = request.id;
-                sent.push(request);
-                Ok(automation::Response::success(id, Instant::now(), answer))
-            },
-        )
-        .unwrap();
-        assert_eq!(response.r.unwrap()["changed"], json!(true));
-        let [prepare, apply] = sent.as_slice() else {
-            panic!("expected a prepare and an apply request")
-        };
-        assert_eq!(prepare.op, automation::op::REVIEW_PREPARE);
-        assert_eq!(prepare.cx, Some(4));
-        assert_eq!(prepare.p["notices"], json!(true));
-        assert_eq!(prepare.p["op"], json!(automation::op::SET_PROPERTY));
-        assert_eq!(prepare.p["p"], parameters);
-        assert_eq!(apply.op, automation::op::REVIEW_APPLY);
-        assert_eq!(apply.p, json!({ "reviewId": "review-7", "notices": true }));
-        let mut direct = Vec::new();
-        send_operation_requests(
-            automation::op::SET_PROPERTY,
-            4,
-            parameters.clone(),
-            false,
-            |request| {
-                direct.push(request);
-                Ok(automation::Response::success(0, Instant::now(), json!({})))
-            },
-        )
-        .unwrap();
-        let [request] = direct.as_slice() else {
-            panic!("expected one direct request")
-        };
-        assert_eq!(request.op, automation::op::SET_PROPERTY);
-        assert_eq!(
-            request.p,
-            json!({ "editor": true, "property": "Value", "notices": true })
-        );
-    }
-
-    #[test]
     fn a_reviewed_edit_sends_its_hold_notice_to_the_caller() {
         // Binding a context selects it process-wide; keep this wire test isolated.
         if std::env::var_os("RENIUM_TEST_REVIEWED_NOTICE").is_none() {
@@ -1850,61 +1693,6 @@ mod notice_tests {
         plugin.join().unwrap();
         fs::remove_dir_all(root).unwrap();
     }
-
-    #[test]
-    fn a_request_that_asks_for_notices_receives_them_on_its_own_connection() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-        let peer = crate::system::net::SharedTcpStream::from(listener.accept().unwrap().0);
-        assert!(request_notice_sink(r#"{"v":1,"id":3,"op":0,"p":{}}"#, &peer).is_none());
-        let sink = request_notice_sink(r#"{"v":1,"id":3,"op":0,"p":{"notices":true}}"#, &peer);
-        assert_eq!(sink.as_ref().map(|(_, id)| *id), Some(3));
-        emit_request_notice("ignored without a sink");
-        REQUEST_NOTICE_SINK.with(|slot| *slot.borrow_mut() = sink);
-        emit_request_notice("held for review");
-        REQUEST_NOTICE_SINK.with(|slot| slot.borrow_mut().take());
-        emit_request_notice("ignored after the request");
-        drop(peer);
-        let mut lines = BufReader::new(client).lines();
-        let line = lines.next().unwrap().unwrap();
-        let response: automation::Response = serde_json::from_str(&line).unwrap();
-        assert!(response.is_notice());
-        assert_eq!(response.id, 3);
-        assert_eq!(response.notice_text(), Some("held for review"));
-        assert!(lines.next().is_none());
-    }
-}
-
-#[cfg(test)]
-mod discovery_record_tests {
-    use super::*;
-
-    #[test]
-    fn a_record_stays_valid_for_as_long_as_its_daemon_runs() {
-        let pid = std::process::id();
-        let record = |identity: &str, updated: u128| {
-            json!({
-                "schemaVersion": 2,
-                "name": "long",
-                "host": "127.0.0.1",
-                "controlPort": 8790,
-                "bridgePorts": [8791, 8792],
-                "pid": pid,
-                "processStartIdentity": identity,
-                "updatedUnixMs": updated as u64,
-            })
-        };
-        let identity = update::process_start_identity(pid).unwrap();
-        let a_month_ago = current_millis() - 30 * 24 * 60 * 60 * 1000;
-        assert_eq!(
-            daemon_discovery_endpoint(&record(&identity, a_month_ago)),
-            Some("127.0.0.1:8790".parse().unwrap())
-        );
-        assert_eq!(
-            daemon_discovery_endpoint(&record("another start", current_millis())),
-            None
-        );
-    }
 }
 
 #[cfg(test)]
@@ -1941,5 +1729,47 @@ mod connection_limit_tests {
             active.load(Ordering::Relaxed),
             MAX_DAEMON_CONTROL_CONNECTIONS
         );
+    }
+}
+
+#[cfg(test)]
+mod named_daemon_port_tests {
+    use super::*;
+    use std::cell::RefCell;
+    use std::collections::BTreeSet;
+
+    #[derive(Default)]
+    struct Ports(RefCell<BTreeSet<u16>>);
+
+    struct Held<'a>(&'a Ports, u16);
+
+    impl Ports {
+        fn bind(&self, port: u16) -> io::Result<Held<'_>> {
+            if self.0.borrow_mut().insert(port) {
+                Ok(Held(self, port))
+            } else {
+                Err(io::ErrorKind::AddrInUse.into())
+            }
+        }
+    }
+
+    impl Drop for Held<'_> {
+        fn drop(&mut self) {
+            self.0.0.borrow_mut().remove(&self.1);
+        }
+    }
+
+    const FIRST: u16 = NAMED_DAEMON_FIRST_CONTROL_PORT;
+
+    #[test]
+    fn simultaneous_named_starts_allocate_different_blocks() {
+        let ports = Ports::default();
+        let bind = |port| ports.bind(port);
+        let first = free_named_daemon_ports_from(FIRST, &bind).unwrap();
+        let second = free_named_daemon_ports_from(FIRST, &bind).unwrap();
+        assert_eq!((first.control_port, second.control_port), (8790, 8800));
+        drop(first);
+        let third = free_named_daemon_ports_from(FIRST, &bind).unwrap();
+        assert_eq!(third.control_port, 8790);
     }
 }

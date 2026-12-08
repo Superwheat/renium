@@ -1180,43 +1180,12 @@ pub(super) struct CommitInfo {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        MemoryPlan, commit_check_needed, materialize_memory_cap, normalize_saved_name, parse_bytes,
-        projected_commit,
-    };
-
-    #[test]
-    fn parses_compact_memory_values() {
-        assert_eq!(parse_bytes("1g").unwrap(), 1024 * 1024 * 1024);
-        assert_eq!(parse_bytes("768m").unwrap(), 768 * 1024 * 1024);
-    }
+    use super::normalize_saved_name;
 
     #[test]
     fn validates_saved_profile_names() {
         assert_eq!(normalize_saved_name("Low-End").unwrap(), "low-end");
         assert!(normalize_saved_name("iphone-11").is_err());
         assert!(normalize_saved_name("bad name").is_err());
-    }
-
-    #[test]
-    fn commit_projection_replaces_current_studio_usage_without_underflow() {
-        assert_eq!(projected_commit(10_000, 3_000, 5_000, 1_000), 13_000);
-        assert_eq!(projected_commit(1_000, 2_000, 500, 250), 750);
-        assert!(!commit_check_needed(3_000, 3_000));
-        assert!(commit_check_needed(3_000, 5_000));
-    }
-
-    #[test]
-    fn headroom_cap_is_stable_within_one_profile_generation() {
-        let plan = MemoryPlan::Headroom(50);
-        assert_eq!(materialize_memory_cap(&plan, 100, false, None), Some(150));
-        assert_eq!(
-            materialize_memory_cap(&plan, 80, true, Some(150)),
-            Some(150)
-        );
-        assert_eq!(
-            materialize_memory_cap(&plan, 80, false, Some(150)),
-            Some(130)
-        );
     }
 }

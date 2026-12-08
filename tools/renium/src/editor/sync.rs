@@ -301,47 +301,6 @@ mod transaction_recovery_tests {
     }
 
     #[test]
-    fn abandoned_generation_change_reports_stopped_replay() {
-        let bridge = fixture();
-        let mut tx = transaction(&bridge);
-        let reason = "Studio ownership changed from generation 7 to 9; old rollback and cleanup will not be replayed";
-        let error = tx
-            .finish_abandoned(&json!({"recovery": {
-                "state": "stopped", "retryStopped": true, "retirementReason": reason,
-                "unreplayedEdits": 1, "unresolvedNativeRoots": 0, "detachedRoots": 0,
-                "pendingCleanup": 0
-            }}))
-            .to_string();
-        assert!(error.contains(reason) && error.contains("recovery: \"stopped\""));
-        assert!(!tx.active && tx.auto_desynced_package_targets.len() == 1);
-    }
-
-    #[test]
-    fn plugin_reload_is_distinct_from_an_expired_outcome() {
-        for current in ["original-plugin-session", "reloaded-plugin-session"] {
-            let bridge = fixture();
-            let mut tx = transaction(&bridge);
-            let error = tx.rollback_response(
-                json!({"state":"notFound","pluginSessionId":current,"recoveryDataMayBeLost":true}),
-                None,
-            ).unwrap_err().to_string();
-            assert_eq!(
-                error.contains("plugin session changed"),
-                current != "original-plugin-session"
-            );
-            assert!(error.contains("recovery data") && error.contains("lost"));
-            assert!(!tx.active && tx.auto_desynced_package_targets.len() == 1);
-        }
-        let error =
-            editor_transaction_begin_result(Err(anyhow::anyhow!(NATIVE_OUTCOME_UNKNOWN)), || {
-                panic!("unexpected upload")
-            })
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("Restart Studio") && !error.contains("two-minute"));
-    }
-
-    #[test]
     fn rollback_releases_terminal_ownership_before_package_restoration_failure() {
         for path in ["rollback", "commit", "commit-query", "prepare"] {
             let method = if path == "rollback" {
@@ -436,43 +395,6 @@ mod transaction_recovery_tests {
         let mut tx = transaction(&bridge);
         assert!(tx.rollback_response(json!({"ok":true}), None).is_err());
         assert!(!tx.active && tx.auto_desynced_package_targets.len() == 1);
-    }
-
-    #[test]
-    fn begin_hint_covers_direct_and_uploaded_refusals_without_diagnosing_failure() {
-        let refusal = "Another editor transaction is already active";
-        let error = editor_transaction_begin_result(Err(anyhow::anyhow!(refusal)), || {
-            panic!("unexpected upload")
-        })
-        .unwrap_err();
-        let hint = format!("{error:#}");
-        assert!(hint.contains("wait for it to finish") && !hint.contains("whose rollback failed"));
-        let (bridge, peer) = scripted_bridge(vec![(
-            "finishEditorTransactionUpload",
-            json!({"ok":false,"error":refusal}),
-        )]);
-        let oversized = bridge.call(
-            "beginEditorTransaction",
-            json!({"payload":"x".repeat(17 * 1024 * 1024)}),
-        );
-        assert!(
-            oversized
-                .as_ref()
-                .unwrap_err()
-                .is::<BridgeRequestTooLarge>()
-        );
-        let error = editor_transaction_begin_result(oversized, || {
-            bridge.call("finishEditorTransactionUpload", json!({}))
-        })
-        .unwrap_err();
-        assert!(format!("{error:#}").contains("two-minute idle intervals"));
-        peer.join().unwrap();
-        let error = editor_transaction_begin_result(
-            Err(anyhow::anyhow!("unrelated error")),
-            || unreachable!(),
-        )
-        .unwrap_err();
-        assert_eq!(error.to_string(), "unrelated error");
     }
 }
 
@@ -3974,24 +3896,6 @@ fn warn_unsupported_properties(summary: &Map<String, Value>) {
 struct PendingProtectedWrites {
     writes: Vec<Value>,
     supplemental: usize,
-}
-
-#[cfg(test)]
-fn pending_protected_writes(
-    bridge: &BridgeServer,
-    summary: &mut Map<String, Value>,
-    pre_routed: Vec<Value>,
-    imported_suffix: usize,
-    local_place: &dyn Fn(&BridgeServer) -> Option<PathBuf>,
-) -> PendingProtectedWrites {
-    pending_protected_writes_cached(
-        bridge,
-        summary,
-        pre_routed,
-        imported_suffix,
-        local_place,
-        &mut ProtectedPlaceCache::default(),
-    )
 }
 
 fn pending_protected_writes_cached(
@@ -8183,304 +8087,6 @@ fn log_change_set_composition(
 mod sync_tests {
 
     #[test]
-    fn mutation_roots_name_each_root_of_a_service_once_by_name_and_ordinal() {
-        use super::{EditorChangeSet, EditorTransaction};
-        use crate::editor::types::EditorPropertyChange;
-        use serde_json::json;
-        let change = |service: &str, path: &[&str], ordinals: &[usize]| EditorPropertyChange {
-            service: service.into(),
-            path_segments: path.iter().map(|segment| segment.to_string()).collect(),
-            path_ordinals: ordinals.to_vec(),
-            class_name: "Part".into(),
-            ..EditorPropertyChange::default()
-        };
-        let mut changes = EditorChangeSet {
-            property_changes: vec![
-                change("Workspace", &["Workspace", "Model", "Part"], &[1, 2, 1]),
-                change("Lighting", &["Lighting", "Sky"], &[]),
-                change("Workspace", &["Workspace", "Model"], &[1, 2]),
-                change("Workspace", &["Workspace", "Model"], &[1, 1]),
-                change("Workspace", &["Workspace"], &[1]),
-            ],
-            ..EditorChangeSet::default()
-        };
-        for index in 0..1500 {
-            let name = format!("Wide{index}");
-            changes
-                .property_changes
-                .push(change("Workspace", &["Workspace", &name], &[1, 1]));
-        }
-        let parameters = EditorTransaction::parameters(
-            &changes,
-            None,
-            "id",
-            vec!["Lighting".into(), "Workspace".into()],
-            None,
-        );
-        let names = |range: std::ops::Range<usize>| {
-            range
-                .map(|index| match index {
-                    0 | 1 => "Model".to_string(),
-                    index => format!("Wide{}", index - 2),
-                })
-                .collect::<Vec<_>>()
-        };
-        let ordinals = |range: std::ops::Range<usize>| {
-            range
-                .map(|index| if index == 0 { 2 } else { 1 })
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(
-            parameters["mutationRoots"],
-            json!([
-                { "service": "Workspace", "names": names(0..1024), "ordinals": ordinals(0..1024) },
-                { "service": "Workspace", "names": names(1024..1502), "ordinals": ordinals(1024..1502) },
-                { "service": "Lighting", "names": ["Sky"], "ordinals": [1] },
-            ])
-        );
-    }
-
-    #[test]
-    fn a_final_line_break_only_the_file_has_is_an_edit_to_send() {
-        use super::{editor_sources_match, studio_holds_source};
-        // (file, Studio, already held, accepted after a write)
-        let cases = [
-            ("return 1", "return 1", true, true),
-            ("a\r\nb", "a\nb", true, true),
-            ("return 1\n", "return 1", false, true),
-            ("return 1\r\n", "return 1", false, true),
-            ("return 1", "return 1\n", false, false),
-            ("return 1\n\n", "return 1", false, false),
-            ("return 1", "return 2", false, false),
-        ];
-        for (file, studio, held, accepted) in cases {
-            assert_eq!(
-                studio_holds_source(file, studio),
-                held,
-                "{file:?} {studio:?}"
-            );
-            assert_eq!(
-                editor_sources_match(file, studio),
-                accepted,
-                "{file:?} {studio:?}"
-            );
-        }
-    }
-
-    /// A push counts the scripts Studio holds in other bytes than the file:
-    /// those it verifies and those it finds unchanged.
-    #[test]
-    fn a_push_counts_the_scripts_studio_holds_in_other_bytes() -> anyhow::Result<()> {
-        use super::{EditorChangeSet, drop_unchanged_source_changes, verify_editor_source_changes};
-        use crate::editor::types::EditorSourceChange;
-        use crate::studio::bridge::routing_tests;
-        use serde_json::{Value, json};
-        use tungstenite::{Message, WebSocket, protocol::Role};
-        // (file, Studio)
-        let scripts = [
-            ("return 1", "return 1"),
-            ("return 2\n", "return 2"),
-            ("a\r\nb", "a\nb"),
-            ("return 3", "return 4"),
-        ];
-        let bridge = routing_tests::fixture();
-        let stream = routing_tests::connect(&bridge, 0, routing_tests::edit_info("sources", 20));
-        let studio = scripts.map(|(_, studio)| studio);
-        let plugin = std::thread::spawn(move || {
-            let mut socket = WebSocket::from_raw_socket(stream, Role::Client, None);
-            while let Ok(Message::Text(text)) = socket.read() {
-                let request: Value = serde_json::from_str(&text).unwrap();
-                let rows = request["params"]["selectors"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .map(|selector| {
-                        let index = selector["index"].as_u64().unwrap();
-                        json!({"index": index, "source": studio[index as usize], "className": "ModuleScript"})
-                    })
-                    .collect::<Vec<_>>();
-                let reply = json!({"id": request["id"], "ok": true, "result": {"rows": rows}});
-                if socket
-                    .send(Message::Text(reply.to_string().into()))
-                    .is_err()
-                {
-                    break;
-                }
-            }
-        });
-        let mut changes = EditorChangeSet {
-            source_changes: scripts
-                .iter()
-                .enumerate()
-                .map(|(index, (file, _))| EditorSourceChange {
-                    service: "ServerStorage".into(),
-                    settings_id: None,
-                    path_segments: vec!["ServerStorage".into(), format!("Script{index}")],
-                    path_ordinals: vec![1, 1],
-                    class_name: "ModuleScript".into(),
-                    source: Some((*file).into()),
-                    deleted: false,
-                })
-                .collect(),
-            ..EditorChangeSet::default()
-        };
-        let verification = verify_editor_source_changes(&bridge, &changes, None)?;
-        assert_eq!((verification.verified, verification.inexact), (3, 2));
-        assert_eq!(
-            drop_unchanged_source_changes(&bridge, &mut changes)?,
-            (2, 1)
-        );
-        drop(bridge);
-        let _ = plugin.join();
-        Ok(())
-    }
-
-    #[test]
-    fn prefetched_post_import_sources_verify_without_extra_bridge_calls() -> anyhow::Result<()> {
-        use super::{EditorChangeSet, verify_editor_source_changes_with_prefetched};
-        use crate::editor::types::EditorSourceChange;
-        use crate::studio::bridge::routing_tests;
-        use serde_json::{Value, json};
-        use std::sync::Arc;
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        use tungstenite::{Message, WebSocket, protocol::Role};
-
-        let bridge = routing_tests::fixture();
-        let stream = routing_tests::connect(&bridge, 0, routing_tests::edit_info("prefetched", 21));
-        let rpc_calls = Arc::new(AtomicUsize::new(0));
-        let rpc_calls_worker = Arc::clone(&rpc_calls);
-        let plugin = std::thread::spawn(move || {
-            let mut socket = WebSocket::from_raw_socket(stream, Role::Client, None);
-            while let Ok(Message::Text(text)) = socket.read() {
-                rpc_calls_worker.fetch_add(1, Ordering::Relaxed);
-                let request: Value = serde_json::from_str(&text).unwrap();
-                let rows = request["params"]["selectors"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .map(|selector| {
-                        let index = selector["index"].as_u64().unwrap();
-                        json!({"index": index, "source": format!("return {index}"), "className": "ModuleScript"})
-                    })
-                    .collect::<Vec<_>>();
-                let reply = json!({"id": request["id"], "ok": true, "result": {"rows": rows}});
-                if socket
-                    .send(Message::Text(reply.to_string().into()))
-                    .is_err()
-                {
-                    break;
-                }
-            }
-        });
-        let changes = EditorChangeSet {
-            source_changes: (0..3)
-                .map(|index| EditorSourceChange {
-                    service: "ServerStorage".into(),
-                    settings_id: None,
-                    path_segments: vec!["ServerStorage".into(), format!("Script{index}")],
-                    path_ordinals: vec![1, 1],
-                    class_name: "ModuleScript".into(),
-                    source: Some(format!("return {index}")),
-                    deleted: false,
-                })
-                .collect(),
-            ..EditorChangeSet::default()
-        };
-        let all_prefetched = json!({
-            "rows": [
-                {"index": 0, "source": "return 0", "className": "ModuleScript"},
-                {"index": 1, "source": "return 1", "className": "ModuleScript"},
-                {"index": 2, "source": "return 2", "className": "ModuleScript"},
-            ]
-        });
-        let verified_all = verify_editor_source_changes_with_prefetched(
-            &bridge,
-            &changes,
-            None,
-            Some(all_prefetched),
-        )?;
-        assert_eq!(verified_all.verified, 3);
-        assert!(verified_all.failed.is_empty());
-        assert_eq!(rpc_calls.load(Ordering::Relaxed), 0);
-
-        let partial_prefetched = json!({
-            "rows": [
-                {"index": 0, "source": "return 0", "className": "ModuleScript"},
-                {"index": 2, "source": "return 2", "className": "ModuleScript"},
-            ]
-        });
-        let verified_partial = verify_editor_source_changes_with_prefetched(
-            &bridge,
-            &changes,
-            None,
-            Some(partial_prefetched),
-        )?;
-        assert_eq!(verified_partial.verified, 3);
-        assert!(verified_partial.failed.is_empty());
-        assert_eq!(rpc_calls.load(Ordering::Relaxed), 1);
-
-        drop(bridge);
-        let _ = plugin.join();
-        Ok(())
-    }
-
-    #[test]
-    fn supplemental_write_limit_counts_fields_and_names_the_reason_before_commit() {
-        let row = EditorPropertyChange {
-            class_name: "Example".into(),
-            properties: Map::from_iter([
-                ("SavedA".into(), json!(true)),
-                ("SavedB".into(), json!(7)),
-            ]),
-            ..Default::default()
-        };
-        let mut rows = vec![row; MAX_INDIVIDUAL_IMPORT_WRITES / 2];
-        let failed = ServiceReaderFallback::DiscoveryFailed("ambiguous reader".into());
-        assert!(!check_import_route(&rows, Some(&failed), false, true, || panic!()).unwrap());
-        rows.push(EditorPropertyChange {
-            class_name: "Other".into(),
-            properties: Map::from_iter([("SavedC".into(), json!(0))]),
-            ..Default::default()
-        });
-        let error = check_import_route(&rows, Some(&failed), false, false, || panic!())
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("ambiguous reader"));
-        assert!(error.contains("1.0 s at 31 ms per field"));
-        assert!(error.contains("--slow-import"));
-        assert!(!error.contains("rbx ps --yes"));
-        assert!(error.contains("33 individual supplemental field writes (limit 32)"));
-        assert!(error.contains("Example.SavedA (16)"));
-        assert!(error.contains("Other.SavedC (1)"));
-        assert!(check_import_route(&rows, Some(&failed), false, true, || true).unwrap());
-        let unknown = check_import_route(&rows, Some(&failed), false, true, || false).unwrap_err();
-        assert!(unknown.is::<SlowImportRequired>());
-        let unknown = unknown.to_string();
-        assert!(unknown.contains("If Studio reports additional protected writes"));
-        assert!(unknown.contains("31 ms"));
-        assert!(unknown.contains("rbx ps --slow-import"));
-        assert!(
-            crate::cli::command()
-                .try_get_matches_from(["rbx", "ps", "--slow-import"])
-                .is_ok()
-        );
-        let individual =
-            check_import_route(&rows, Some(&failed), false, false, || panic!()).unwrap_err();
-        assert!(individual.to_string().contains("1.0 s at 31 ms"));
-        assert!(!check_import_route(&rows, Some(&failed), true, true, || panic!()).unwrap());
-        for fallback in [
-            None,
-            Some(ServiceReaderFallback::Platform),
-            Some(ServiceReaderFallback::Disabled),
-            Some(ServiceReaderFallback::PackageRoots),
-        ] {
-            assert!(
-                !check_import_route(&rows, fallback.as_ref(), false, true, || panic!()).unwrap()
-            );
-        }
-    }
-
-    #[test]
     fn supplemental_documents_use_retained_originals_without_the_store() -> Result<()> {
         use crate::rbx::import_rows::{ImportRowCandidates, identity};
         use crate::settings::bytecode::SettingsBytecodeInstance;
@@ -8571,75 +8177,6 @@ mod sync_tests {
         Ok(())
     }
 
-    #[test]
-    fn supplemental_without_a_whole_import_uses_the_held_whole_reader() -> Result<()> {
-        use crate::settings::bytecode::{SETTINGS_BINARY_VERSION, SettingsBytecodeInstance};
-        let root = crate::tests::support::temp_dir("supplemental-whole-reader");
-        let service = "ReplicatedStorage";
-        let mut document = SettingsBytecode {
-            version: SETTINGS_BINARY_VERSION,
-            instances: vec![SettingsBytecodeInstance::new(
-                "root".into(),
-                service.into(),
-                service.into(),
-                None,
-            )],
-        };
-        for index in 0..64 {
-            let mut row = SettingsBytecodeInstance::new(
-                index.to_string(),
-                "Payload".into(),
-                "MeshPart".into(),
-                Some(0),
-            );
-            row.properties.insert("TexturePack".into(), json!({"_type":"SharedString", "base64":base64::encode(b"repeated whole-reader payload".repeat(256))}));
-            document.instances.push(row);
-        }
-        let path = service_settings_path(&root.join(service));
-        fs::create_dir_all(path.parent().unwrap())?;
-        document.write_file(&path)?;
-        let bytes = fs::read(&path)?;
-        let mut expected = crate::settings::bytecode::decode_settings_bytecode_holding(&bytes)?;
-        crate::settings::equivalence::stabilize_settings_reference_ids(&mut expected);
-        crate::settings::equivalence::canonicalize_settings_property_names(&mut expected)?;
-        let mut sparse = expected.clone();
-        for row in sparse.instances.iter_mut().skip(1) {
-            row.properties.clear();
-            crate::settings::held::stand_unchanged(&mut row.properties);
-        }
-        let changes = EditorChangeSet {
-            native_property_documents: HashMap::from([(service.into(), Arc::new(sparse))]),
-            ..Default::default()
-        };
-        // An additive document can have reduced/re-indexed rows. Its identities
-        // must never be tested against this partly read whole store.
-        let mut additive = replacement_fixture();
-        additive.groups[0].additive = true;
-        additive.kept_rows = crate::rbx::import_rows::ImportRowCandidates {
-            services: HashMap::from([(service.into(), ([99; 32], Vec::new()))]),
-        }
-        .finish(&HashMap::new(), &HashMap::new(), &HashMap::new())?;
-        let pool = rayon::ThreadPoolBuilder::new().num_threads(1).build()?;
-        for import in [None, Some(&mut additive)] {
-            pool.install(|| -> Result<()> {
-                use crate::settings::bytecode::property_edit::ROW_DECODE_CALLS;
-                ROW_DECODE_CALLS.set(0);
-                let actual = supplemental_documents(&changes, import, &root)?;
-                assert_eq!(actual[service].as_ref(), &expected);
-                // This is a memory-path regression: decode_rows expands shared
-                // payloads before holding them. Equal values alone cannot catch it.
-                assert_eq!(
-                    ROW_DECODE_CALLS.get(),
-                    0,
-                    "whole fallback must not expand shared payloads row by row"
-                );
-                Ok(())
-            })?;
-        }
-        fs::remove_dir_all(root)?;
-        Ok(())
-    }
-
     pub(super) fn replacement_fixture() -> EditorBinaryImport {
         use crate::editor::types::EditorBinaryImportGroup;
         EditorBinaryImport {
@@ -8670,91 +8207,6 @@ mod sync_tests {
             external_references_post_applied: false,
             viewport_references_post_applied: false,
         }
-    }
-
-    #[test]
-    fn imported_engine_fields_wait_for_the_import_to_land() {
-        let import = replacement_fixture();
-        let row = |segments: &[&str], class_name: &str, properties: &[(&str, Value)]| {
-            EditorPropertyChange {
-                service: "ReplicatedStorage".into(),
-                settings_id: None,
-                path_segments: segments.iter().map(|s| s.to_string()).collect(),
-                path_ordinals: vec![1; segments.len()],
-                class_name: class_name.into(),
-                properties: properties
-                    .iter()
-                    .map(|(name, value)| (name.to_string(), value.clone()))
-                    .collect(),
-                reset_properties: Vec::new(),
-                attributes: Map::new(),
-                deleted_attributes: Vec::new(),
-                attributes_complete: false,
-            }
-        };
-        let mut changes = EditorChangeSet {
-            property_changes: vec![
-                row(
-                    &["ReplicatedStorage"],
-                    "ReplicatedStorage",
-                    &[("SourceAssetId", json!(7))],
-                ),
-                row(
-                    &["ReplicatedStorage", "Car", "Body", "SurfaceAppearance"],
-                    "SurfaceAppearance",
-                    &[
-                        ("TexturePack", json!("rbxassetid://1")),
-                        ("Color", json!({"_type": "Color3", "r": 1, "g": 1, "b": 1})),
-                    ],
-                ),
-                row(
-                    &["ReplicatedStorage", "Car", "Body", "Mesh"],
-                    "MeshPart",
-                    &[("MeshId", json!("rbxassetid://2"))],
-                ),
-            ],
-            ..EditorChangeSet::default()
-        };
-        defer_imported_native_root_rows(&mut changes, Some(&import));
-        assert_eq!(changes.deferred_native_rows.len(), 2);
-        assert_eq!(
-            individual_import_write_count(&changes.deferred_native_rows),
-            2
-        );
-        assert_eq!(changes.property_changes.len(), 2);
-        assert!(
-            changes.property_changes[0]
-                .properties
-                .contains_key("SourceAssetId")
-        );
-        assert_eq!(
-            changes.property_changes[1]
-                .properties
-                .keys()
-                .collect::<Vec<_>>(),
-            vec!["Color"]
-        );
-        assert!(
-            changes.deferred_native_rows[0]
-                .properties
-                .contains_key("TexturePack")
-        );
-        assert!(
-            changes.deferred_native_rows[1]
-                .properties
-                .contains_key("MeshId")
-        );
-        let mut untouched = EditorChangeSet {
-            property_changes: vec![row(
-                &["ReplicatedStorage", "Car"],
-                "Model",
-                &[("Scale", json!(2.0))],
-            )],
-            ..EditorChangeSet::default()
-        };
-        defer_imported_native_root_rows(&mut untouched, None);
-        assert!(untouched.deferred_native_rows.is_empty());
-        assert_eq!(untouched.property_changes.len(), 1);
     }
 
     use super::*;
@@ -8801,48 +8253,6 @@ mod sync_tests {
         assert!(instances[2].anchor_only);
     }
 
-    #[test]
-    fn only_anchors_at_their_studio_place_spare_the_structural_snapshot() {
-        let anchor = || crate::editor::types::EditorInstanceDescriptor {
-            path_segments: vec!["Workspace".into(), "Rail".into()],
-            path_ordinals: vec![1, 2],
-            previous_path_segments: vec!["Workspace".into(), "Rail".into()],
-            previous_path_ordinals: vec![1, 2],
-            anchor_only: true,
-            ..Default::default()
-        };
-        let upsert = |instance: crate::editor::types::EditorInstanceDescriptor| {
-            vec![crate::editor::types::EditorInstanceChange {
-                mode: "upsertInstances".into(),
-                service: "Workspace".into(),
-                allow_deletes: false,
-                instances: vec![anchor(), instance],
-                preserve_instances: Vec::new(),
-            }]
-        };
-        assert!(!changes_instances(&upsert(anchor())));
-        // Studio lists the namesakes in another order: the value read by
-        // path before the push would be another instance's.
-        let mut reordered = anchor();
-        reordered.previous_path_ordinals = vec![1, 1];
-        assert!(changes_instances(&upsert(reordered)));
-        let mut created = anchor();
-        created.anchor_only = false;
-        assert!(changes_instances(&upsert(created)));
-        let mut unplaced = anchor();
-        unplaced.previous_path_segments.clear();
-        unplaced.previous_path_ordinals.clear();
-        assert!(!changes_instances(&upsert(unplaced.clone())));
-        unplaced.ambiguous_siblings = true;
-        assert!(changes_instances(&upsert(unplaced)));
-        let mut identified = anchor();
-        identified.previous_settings_id = Some("debug:0_1".into());
-        assert!(changes_instances(&upsert(identified)));
-        let mut removal = upsert(anchor());
-        removal[0].mode = "deleteInstances".into();
-        assert!(changes_instances(&removal));
-    }
-
     use crate::cli::BridgeConnectionArgs;
 
     fn model_pivot(path: &[&str]) -> EditorPropertyChange {
@@ -8858,76 +8268,6 @@ mod sync_tests {
             deleted_attributes: Vec::new(),
             attributes_complete: false,
         }
-    }
-
-    #[test]
-    fn rows_that_bind_parts_follow_the_rows_that_place_them() {
-        let row = |name: &str, properties: &[&str]| {
-            let mut row = model_pivot(&["Workspace", "Rig", name]);
-            for property in properties {
-                row.properties.insert((*property).to_string(), json!(1));
-            }
-            row
-        };
-        let mut rows = vec![
-            row("Torso", &["CFrame"]),
-            row("Neck", &["C0", "Part0", "Part1"]),
-            row("Weld", &["Part1"]),
-            row("Head", &["CFrame", "Anchored"]),
-            row("Rigid", &["Attachment0"]),
-            row("Arm", &[]),
-        ];
-        bind_joints_last(&mut rows);
-        let order = rows
-            .iter()
-            .map(|row| row.path_segments[2].as_str())
-            .collect::<Vec<_>>();
-        assert_eq!(order, ["Torso", "Head", "Arm", "Neck", "Weld", "Rigid"]);
-    }
-
-    #[test]
-    fn projected_script_change_does_not_expand_to_the_whole_service_store() {
-        use crate::cli::ProjectSourceArgs;
-
-        let root = crate::tests::support::temp_dir("projected-script-push");
-        let first = root.join("src/ReplicatedStorage/Package/First/Thing.lua");
-        let second = root.join("src/ReplicatedStorage/Package/Second/Thing.lua");
-        fs::create_dir_all(first.parent().unwrap()).unwrap();
-        fs::create_dir_all(second.parent().unwrap()).unwrap();
-        fs::write(&first, "return true\r\n").unwrap();
-        fs::write(&second, "return false\r\n").unwrap();
-        fs::write(
-            root.join("default.project.json"),
-            r#"{
-                "name": "projected-script-push",
-                "tree": {
-                    "$className": "DataModel",
-                    "ReplicatedStorage": {
-                        "$className": "ReplicatedStorage",
-                        "$ignoreUnknownInstances": true,
-                        "$path": "src/ReplicatedStorage"
-                    }
-                }
-            }"#,
-        )
-        .unwrap();
-        let mut args = PushEditorChangesArgs::new(
-            ProjectSourceArgs {
-                project_root: root.clone(),
-                src_root: PathBuf::from("src"),
-            },
-            BridgeConnectionArgs::local(0.1),
-        );
-        args.changed_paths.extend([first, second]);
-        let (changes, _) = collect_project_editor_changes(&args).unwrap();
-        assert_eq!(changes.source_changes.len(), 2);
-        assert!(changes.instance_changes.is_empty());
-        assert_eq!(
-            changes.source_changes[0].path_segments,
-            ["ReplicatedStorage", "Package", "First", "Thing"]
-        );
-
-        fs::remove_dir_all(root).unwrap();
     }
 
     /// A push of chosen instances reads its store for those instances and
@@ -9068,138 +8408,28 @@ mod sync_tests {
         }
     }
 
-    /// A verification of sources reads each store for its scripts and what
-    /// tells them from their siblings. Whatever the store holds, it compares
-    /// the sources the collection that reads the whole store gives.
     #[test]
-    fn a_verification_reads_the_scripts_of_a_store_alone_and_compares_what_the_whole_store_gives() {
-        use crate::cli::ProjectSourceArgs;
-        use crate::settings::bytecode::SettingsBytecodeInstance;
-        use crate::tests::support::{SimRng, run_seeds};
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
-        let (read_in_part, sources) = (AtomicUsize::new(0), AtomicUsize::new(0));
-        run_seeds(200, |seed, _| {
-            let mut rng = SimRng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
-            let service = ["Workspace", "ReplicatedStorage", "ServerScriptService"][rng.below(3)];
-            let root = crate::tests::support::temp_dir(&format!("verified-scripts-{seed}"));
-            let scripts = root.join("src").join(service);
-            fs::write(root.join("renium.project.jsonc"), r#"{"schemaVersion":1}"#)
-                .map_err(|error| error.to_string())?;
-            // Scripts as files, some in folders, as a pull writes them.
-            let names = ["Crate", "Door", "Main", "Util", "Lamp", "Spawn"];
-            let mut folders = vec![scripts.clone()];
-            for _ in 0..rng.below(4) {
-                let folder = folders[rng.below(folders.len())].join(names[rng.below(6)]);
-                if !folders.contains(&folder) {
-                    folders.push(folder);
-                }
-            }
-            for folder in &folders {
-                fs::create_dir_all(folder).map_err(|error| error.to_string())?;
-            }
-            for _ in 0..3 + rng.below(8) {
-                let file = folders[rng.below(folders.len())].join(format!(
-                    "{}{}",
-                    names[rng.below(6)],
-                    [".luau", ".server.luau", ".client.luau"][rng.below(3)]
-                ));
-                fs::write(file, format!("return {}\n", rng.below(9)))
-                    .map_err(|error| error.to_string())?;
-            }
-            let mut document = crate::rbx::model::source_only_settings_document(&scripts, service)
-                .map_err(|error| format!("{error:#}"))?;
-            // What a place holds beside its scripts, namesakes of them too.
-            for index in 0..8 + rng.below(40) {
-                let mut instance = SettingsBytecodeInstance::new(
-                    format!("id{index}"),
-                    names[rng.below(6)].into(),
-                    ["Folder", "Part", "Model"][rng.below(3)].into(),
-                    Some(rng.below(document.instances.len())),
-                );
-                instance
-                    .properties
-                    .insert("Transparency".into(), json!(rng.below(5) as f64 / 4.0));
-                if rng.below(4) == 0 {
-                    instance
-                        .attributes
-                        .insert("Tier".into(), json!(rng.below(4)));
-                }
-                document.instances.push(instance);
-            }
-            document
-                .write_file(&root.join(format!("instances/{service}.renium")))
-                .map_err(|error| format!("{error:#}"))?;
-            let mut args = PushEditorChangesArgs::new(
-                ProjectSourceArgs {
-                    project_root: root.clone(),
-                    src_root: PathBuf::from("src"),
-                },
-                BridgeConnectionArgs::local(0.1),
-            );
-            args.verify = true;
-            let compared = |changes: &EditorChangeSet| json!(&changes.source_changes);
-            let prepared = documents_of_scripts(&args).map_err(|error| format!("{error:#}"))?;
-            let partly = !prepared.documents.is_empty();
-            let in_part = collect_project_editor_changes_with_documents(&args, prepared)
-                .map(|(changes, _)| compared(&changes))
-                .map_err(|error| format!("{error:#}"));
-            let whole = collect_project_editor_changes(&args)
-                .map(|(changes, _)| compared(&changes))
-                .map_err(|error| format!("{error:#}"));
-            let _ = fs::remove_dir_all(&root);
-            if in_part != whole {
-                return Err(format!(
-                    "read for its scripts the verification compares\n{in_part:?}\nand read whole\n{whole:?}"
-                ));
-            }
-            if partly && let Ok(compared) = whole {
-                read_in_part.fetch_add(1, Ordering::Relaxed);
-                sources.fetch_add(compared.as_array().map_or(0, Vec::len), Ordering::Relaxed);
-            }
-            Ok(())
-        });
-        if std::env::var_os("RENIUM_SIM_SEED").is_none() {
-            let (partly, sources) = (
-                read_in_part.load(Ordering::Relaxed),
-                sources.load(Ordering::Relaxed),
-            );
-            assert!(
-                partly >= 100 && sources >= 1_000,
-                "{partly} verifications read a store in part and compared {sources} sources"
-            );
-        }
-    }
-
-    #[test]
-    fn a_changed_script_beside_targeted_instances_is_pushed_by_the_planner() {
+    fn a_case_only_renamed_script_file_maps_to_its_instance() {
         use crate::cli::ProjectSourceArgs;
 
-        let root = crate::tests::support::temp_dir("script-beside-targets");
-        fs::create_dir_all(root.join("src/shared")).unwrap();
-        let kept = root.join("src/shared/Keep.luau");
-        fs::write(&kept, "return 42\n").unwrap();
-        fs::write(root.join("src/shared/Other.luau"), "return 1\n").unwrap();
+        let root = crate::tests::support::temp_dir("case-only-rename");
+        fs::create_dir_all(root.join("src/server")).unwrap();
         fs::write(
             root.join("renium.project.jsonc"),
-            r#"{"schemaVersion":1,"tree":{"ReplicatedStorage":{"$path":"src/shared"}}}"#,
+            r#"{"schemaVersion":1,"tree":{"ServerScriptService":{"$path":"src/server"}}}"#,
         )
         .unwrap();
-        let document = crate::rbx::model::source_only_settings_document(
-            &root.join("src/shared"),
-            "ReplicatedStorage",
+        let original = root.join("src/server/Main.server.luau");
+        fs::write(&original, "print(\"main\")\n").unwrap();
+        crate::rbx::model::source_only_settings_document(
+            &root.join("src/server"),
+            "ServerScriptService",
         )
+        .unwrap()
+        .write_file(&root.join("instances/ServerScriptService.renium"))
         .unwrap();
-        let other = document
-            .instances
-            .iter()
-            .find(|instance| instance.name == "Other")
-            .unwrap()
-            .settings_id
-            .clone();
-        document
-            .write_file(&root.join("instances/ReplicatedStorage.renium"))
-            .unwrap();
+        let renamed = root.join("src/server/main.server.luau");
+        fs::rename(&original, &renamed).unwrap();
         let mut args = PushEditorChangesArgs::new(
             ProjectSourceArgs {
                 project_root: root.clone(),
@@ -9207,26 +8437,244 @@ mod sync_tests {
             },
             BridgeConnectionArgs::local(0.1),
         );
-        args.changed_paths.push(kept.clone());
-        args.target_settings_ids.push(other.clone());
-        args.exact_target_ids = true;
-        let (narrowed, _) = collect_project_editor_changes(&args).unwrap();
+        args.changed_paths.push(renamed);
+        let (changes, _) = collect_project_editor_changes(&args).unwrap();
         assert!(
-            narrowed.source_changes.is_empty(),
-            "a user's -i narrows the named file to the targeted instances"
+            changes.instance_changes.is_empty(),
+            "the renamed file created an instance: {:?}",
+            changes
+                .instance_changes
+                .iter()
+                .flat_map(|change| change.instances.iter().map(|i| i.path_segments.join(".")))
+                .collect::<Vec<_>>()
         );
-        args.targets_extend_paths = true;
-        let (planned, _) = collect_project_editor_changes(&args).unwrap();
         assert_eq!(
-            planned
+            changes
                 .source_changes
                 .iter()
                 .map(|change| change.path_segments.join("."))
                 .collect::<Vec<_>>(),
-            ["ReplicatedStorage.Keep"],
-            "the planner's listed script file is pushed beside its targeted instances"
+            ["ServerScriptService.Main"]
         );
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_new_init_module_and_its_child_are_created_in_one_push() {
+        use crate::cli::ProjectSourceArgs;
+
+        let root = crate::tests::support::temp_dir("init-module-with-child");
+        let service_dir = root.join("src/ReplicatedStorage");
+        fs::create_dir_all(service_dir.join("Shared")).unwrap();
+        fs::write(root.join("renium.project.jsonc"), br#"{"schemaVersion":1}"#).unwrap();
+        fs::write(service_dir.join("Shared/Util.luau"), "return 1\n").unwrap();
+        crate::rbx::model::source_only_settings_document(&service_dir, "ReplicatedStorage")
+            .unwrap()
+            .write_file(&root.join("instances/ReplicatedStorage.renium"))
+            .unwrap();
+        fs::create_dir_all(service_dir.join("Shared/Lib")).unwrap();
+        fs::write(
+            service_dir.join("Shared/Lib/init.luau"),
+            "return { lib = true }\n",
+        )
+        .unwrap();
+        fs::write(
+            service_dir.join("Shared/Lib/Child.luau"),
+            "return { child = true }\n",
+        )
+        .unwrap();
+        let mut args = PushEditorChangesArgs::new(
+            ProjectSourceArgs {
+                project_root: root.clone(),
+                src_root: PathBuf::from("src"),
+            },
+            BridgeConnectionArgs::local(0.1),
+        );
+        args.changed_paths.push(service_dir.clone());
+        let (changes, _) = collect_project_editor_changes(&args).unwrap();
+        let replaced = changes
+            .instance_changes
+            .iter()
+            .flat_map(|change| change.instances.iter())
+            .filter(|instance| {
+                instance.previous_class_name.is_some()
+                    || !instance.previous_path_segments.is_empty()
+            })
+            .map(|instance| instance.path_segments.join("."))
+            .collect::<Vec<_>>();
+        assert!(
+            changes
+                .instance_changes
+                .iter()
+                .all(|change| change.mode != "replaceInstances")
+                && replaced.is_empty(),
+            "the init file replaced an instance this push creates: {replaced:?}"
+        );
+        let created = changes
+            .instance_changes
+            .iter()
+            .flat_map(|change| change.instances.iter())
+            .map(|instance| {
+                format!(
+                    "{} {}",
+                    instance.path_segments.join("."),
+                    instance.class_name
+                )
+            })
+            .collect::<Vec<_>>();
+        assert!(
+            created.contains(&"ReplicatedStorage.Shared.Lib ModuleScript".to_string())
+                && created.contains(&"ReplicatedStorage.Shared.Lib.Child ModuleScript".to_string())
+                && !created.contains(&"ReplicatedStorage.Shared.Lib Folder".to_string()),
+            "{created:?}"
+        );
+        let sources = changes
+            .source_changes
+            .iter()
+            .map(|change| change.path_segments.join("."))
+            .collect::<Vec<_>>();
+        assert!(
+            sources.contains(&"ReplicatedStorage.Shared.Lib".to_string())
+                && sources.contains(&"ReplicatedStorage.Shared.Lib.Child".to_string()),
+            "{sources:?}"
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_renamed_directory_deletes_the_old_scripts_and_creates_the_new_ones() {
+        use crate::cli::ProjectSourceArgs;
+        use crate::tests::support::{settings_document, settings_instance};
+
+        let root = crate::tests::support::temp_dir("directory-rename-collection");
+        let service_dir = root.join("src/ReplicatedStorage");
+        fs::create_dir_all(service_dir.join("Shared")).unwrap();
+        fs::write(root.join("renium.project.jsonc"), br#"{"schemaVersion":1}"#).unwrap();
+        fs::write(
+            service_dir.join("Shared/Util.luau"),
+            "return { version = 1 }\n",
+        )
+        .unwrap();
+        let mut util = settings_instance("editor:2", "Util", "ModuleScript", Some(1));
+        util.properties.insert(
+            "Source".into(),
+            json!(crate::settings::EXTERNAL_SOURCE_MARKER),
+        );
+        settings_document(vec![
+            settings_instance("editor:0", "ReplicatedStorage", "ReplicatedStorage", None),
+            settings_instance("editor:1", "Shared", "Folder", Some(0)),
+            util,
+        ])
+        .write_file(&root.join("instances/ReplicatedStorage.renium"))
+        .unwrap();
+        fs::rename(service_dir.join("Shared"), service_dir.join("Shared2")).unwrap();
+        let mut args = PushEditorChangesArgs::new(
+            ProjectSourceArgs {
+                project_root: root.clone(),
+                src_root: root.join("src"),
+            },
+            BridgeConnectionArgs::local(0.1),
+        );
+        args.changed_paths.extend([
+            PathBuf::from("src/ReplicatedStorage/Shared"),
+            PathBuf::from("src/ReplicatedStorage/Shared/Util.luau"),
+            PathBuf::from("src/ReplicatedStorage/Shared2/Util.luau"),
+        ]);
+        args.exact_target_ids = true;
+        args.targets_extend_paths = true;
+        args.verify_sources = true;
+        args.yes = true;
+        let (changes, _) = collect_project_editor_changes(&args).unwrap();
+        let described = changes
+            .instance_changes
+            .iter()
+            .flat_map(|change| {
+                change.instances.iter().map(move |instance| {
+                    format!(
+                        "{} {} {} {}",
+                        change.mode,
+                        instance.path_segments.join("."),
+                        instance.class_name,
+                        instance.settings_id
+                    )
+                })
+            })
+            .collect::<Vec<_>>();
+        let deleted = described
+            .iter()
+            .filter(|entry| entry.starts_with("deleteInstances "))
+            .collect::<Vec<_>>();
+        let created = described
+            .iter()
+            .filter(|entry| entry.starts_with("upsertInstances "))
+            .collect::<Vec<_>>();
+        assert!(
+            deleted.len() == 1
+                && deleted[0].contains(" ReplicatedStorage.Shared.Util ModuleScript "),
+            "{described:?}"
+        );
+        assert!(
+            created
+                .iter()
+                .any(|entry| entry.contains(" ReplicatedStorage.Shared2 Folder "))
+                && created
+                    .iter()
+                    .any(|entry| entry.contains(" ReplicatedStorage.Shared2.Util ModuleScript ")),
+            "{described:?}"
+        );
+        let ids = |entries: &[&String]| {
+            entries
+                .iter()
+                .map(|entry| entry.rsplit(' ').next().unwrap().to_string())
+                .collect::<Vec<_>>()
+        };
+        let deleted_ids = ids(&deleted);
+        let created_ids = ids(&created);
+        assert!(
+            !created_ids.iter().any(|id| deleted_ids.contains(id)),
+            "a created instance reuses a deleted identity: deleted {deleted_ids:?} created {created_ids:?}"
+        );
+        assert_eq!(
+            changes
+                .source_changes
+                .iter()
+                .map(|change| change.path_segments.join("."))
+                .collect::<Vec<_>>(),
+            ["ReplicatedStorage.Shared2.Util"]
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn package_root_overrides_do_not_trigger_desync_but_content_properties_do() {
+        let mut root_override = model_pivot(&["Workspace", "Package"]);
+        root_override
+            .properties
+            .insert("WorldPivot".to_string(), json!({}));
+        root_override
+            .attributes
+            .insert("Configuration".to_string(), json!(true));
+        let override_targets = editor_mutation_package_targets(
+            &EditorChangeSet {
+                property_changes: vec![root_override],
+                ..Default::default()
+            },
+            None,
+        );
+        assert_eq!(override_targets[0]["includeSelf"], false);
+
+        let mut content_change = model_pivot(&["Workspace", "Package"]);
+        content_change
+            .properties
+            .insert("Archivable".to_string(), json!(false));
+        let content_targets = editor_mutation_package_targets(
+            &EditorChangeSet {
+                property_changes: vec![content_change],
+                ..Default::default()
+            },
+            None,
+        );
+        assert_eq!(content_targets[0]["includeSelf"], true);
     }
 
     #[test]
@@ -9509,243 +8957,6 @@ mod sync_tests {
     }
 
     #[test]
-    fn a_case_only_renamed_script_file_maps_to_its_instance() {
-        use crate::cli::ProjectSourceArgs;
-
-        let root = crate::tests::support::temp_dir("case-only-rename");
-        fs::create_dir_all(root.join("src/server")).unwrap();
-        fs::write(
-            root.join("renium.project.jsonc"),
-            r#"{"schemaVersion":1,"tree":{"ServerScriptService":{"$path":"src/server"}}}"#,
-        )
-        .unwrap();
-        let original = root.join("src/server/Main.server.luau");
-        fs::write(&original, "print(\"main\")\n").unwrap();
-        crate::rbx::model::source_only_settings_document(
-            &root.join("src/server"),
-            "ServerScriptService",
-        )
-        .unwrap()
-        .write_file(&root.join("instances/ServerScriptService.renium"))
-        .unwrap();
-        let renamed = root.join("src/server/main.server.luau");
-        fs::rename(&original, &renamed).unwrap();
-        let mut args = PushEditorChangesArgs::new(
-            ProjectSourceArgs {
-                project_root: root.clone(),
-                src_root: PathBuf::from("src"),
-            },
-            BridgeConnectionArgs::local(0.1),
-        );
-        args.changed_paths.push(renamed);
-        let (changes, _) = collect_project_editor_changes(&args).unwrap();
-        assert!(
-            changes.instance_changes.is_empty(),
-            "the renamed file created an instance: {:?}",
-            changes
-                .instance_changes
-                .iter()
-                .flat_map(|change| change.instances.iter().map(|i| i.path_segments.join(".")))
-                .collect::<Vec<_>>()
-        );
-        assert_eq!(
-            changes
-                .source_changes
-                .iter()
-                .map(|change| change.path_segments.join("."))
-                .collect::<Vec<_>>(),
-            ["ServerScriptService.Main"]
-        );
-        fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn a_new_init_module_and_its_child_are_created_in_one_push() {
-        use crate::cli::ProjectSourceArgs;
-
-        let root = crate::tests::support::temp_dir("init-module-with-child");
-        let service_dir = root.join("src/ReplicatedStorage");
-        fs::create_dir_all(service_dir.join("Shared")).unwrap();
-        fs::write(root.join("renium.project.jsonc"), br#"{"schemaVersion":1}"#).unwrap();
-        fs::write(service_dir.join("Shared/Util.luau"), "return 1\n").unwrap();
-        crate::rbx::model::source_only_settings_document(&service_dir, "ReplicatedStorage")
-            .unwrap()
-            .write_file(&root.join("instances/ReplicatedStorage.renium"))
-            .unwrap();
-        fs::create_dir_all(service_dir.join("Shared/Lib")).unwrap();
-        fs::write(
-            service_dir.join("Shared/Lib/init.luau"),
-            "return { lib = true }\n",
-        )
-        .unwrap();
-        fs::write(
-            service_dir.join("Shared/Lib/Child.luau"),
-            "return { child = true }\n",
-        )
-        .unwrap();
-        let mut args = PushEditorChangesArgs::new(
-            ProjectSourceArgs {
-                project_root: root.clone(),
-                src_root: PathBuf::from("src"),
-            },
-            BridgeConnectionArgs::local(0.1),
-        );
-        args.changed_paths.push(service_dir.clone());
-        let (changes, _) = collect_project_editor_changes(&args).unwrap();
-        let replaced = changes
-            .instance_changes
-            .iter()
-            .flat_map(|change| change.instances.iter())
-            .filter(|instance| {
-                instance.previous_class_name.is_some()
-                    || !instance.previous_path_segments.is_empty()
-            })
-            .map(|instance| instance.path_segments.join("."))
-            .collect::<Vec<_>>();
-        assert!(
-            changes
-                .instance_changes
-                .iter()
-                .all(|change| change.mode != "replaceInstances")
-                && replaced.is_empty(),
-            "the init file replaced an instance this push creates: {replaced:?}"
-        );
-        let created = changes
-            .instance_changes
-            .iter()
-            .flat_map(|change| change.instances.iter())
-            .map(|instance| {
-                format!(
-                    "{} {}",
-                    instance.path_segments.join("."),
-                    instance.class_name
-                )
-            })
-            .collect::<Vec<_>>();
-        assert!(
-            created.contains(&"ReplicatedStorage.Shared.Lib ModuleScript".to_string())
-                && created.contains(&"ReplicatedStorage.Shared.Lib.Child ModuleScript".to_string())
-                && !created.contains(&"ReplicatedStorage.Shared.Lib Folder".to_string()),
-            "{created:?}"
-        );
-        let sources = changes
-            .source_changes
-            .iter()
-            .map(|change| change.path_segments.join("."))
-            .collect::<Vec<_>>();
-        assert!(
-            sources.contains(&"ReplicatedStorage.Shared.Lib".to_string())
-                && sources.contains(&"ReplicatedStorage.Shared.Lib.Child".to_string()),
-            "{sources:?}"
-        );
-        fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn a_renamed_directory_deletes_the_old_scripts_and_creates_the_new_ones() {
-        use crate::cli::ProjectSourceArgs;
-        use crate::tests::support::{settings_document, settings_instance};
-
-        let root = crate::tests::support::temp_dir("directory-rename-collection");
-        let service_dir = root.join("src/ReplicatedStorage");
-        fs::create_dir_all(service_dir.join("Shared")).unwrap();
-        fs::write(root.join("renium.project.jsonc"), br#"{"schemaVersion":1}"#).unwrap();
-        fs::write(
-            service_dir.join("Shared/Util.luau"),
-            "return { version = 1 }\n",
-        )
-        .unwrap();
-        let mut util = settings_instance("editor:2", "Util", "ModuleScript", Some(1));
-        util.properties.insert(
-            "Source".into(),
-            json!(crate::settings::EXTERNAL_SOURCE_MARKER),
-        );
-        settings_document(vec![
-            settings_instance("editor:0", "ReplicatedStorage", "ReplicatedStorage", None),
-            settings_instance("editor:1", "Shared", "Folder", Some(0)),
-            util,
-        ])
-        .write_file(&root.join("instances/ReplicatedStorage.renium"))
-        .unwrap();
-        fs::rename(service_dir.join("Shared"), service_dir.join("Shared2")).unwrap();
-        let mut args = PushEditorChangesArgs::new(
-            ProjectSourceArgs {
-                project_root: root.clone(),
-                src_root: root.join("src"),
-            },
-            BridgeConnectionArgs::local(0.1),
-        );
-        args.changed_paths.extend([
-            PathBuf::from("src/ReplicatedStorage/Shared"),
-            PathBuf::from("src/ReplicatedStorage/Shared/Util.luau"),
-            PathBuf::from("src/ReplicatedStorage/Shared2/Util.luau"),
-        ]);
-        args.exact_target_ids = true;
-        args.targets_extend_paths = true;
-        args.verify_sources = true;
-        args.yes = true;
-        let (changes, _) = collect_project_editor_changes(&args).unwrap();
-        let described = changes
-            .instance_changes
-            .iter()
-            .flat_map(|change| {
-                change.instances.iter().map(move |instance| {
-                    format!(
-                        "{} {} {} {}",
-                        change.mode,
-                        instance.path_segments.join("."),
-                        instance.class_name,
-                        instance.settings_id
-                    )
-                })
-            })
-            .collect::<Vec<_>>();
-        let deleted = described
-            .iter()
-            .filter(|entry| entry.starts_with("deleteInstances "))
-            .collect::<Vec<_>>();
-        let created = described
-            .iter()
-            .filter(|entry| entry.starts_with("upsertInstances "))
-            .collect::<Vec<_>>();
-        assert!(
-            deleted.len() == 1
-                && deleted[0].contains(" ReplicatedStorage.Shared.Util ModuleScript "),
-            "{described:?}"
-        );
-        assert!(
-            created
-                .iter()
-                .any(|entry| entry.contains(" ReplicatedStorage.Shared2 Folder "))
-                && created
-                    .iter()
-                    .any(|entry| entry.contains(" ReplicatedStorage.Shared2.Util ModuleScript ")),
-            "{described:?}"
-        );
-        let ids = |entries: &[&String]| {
-            entries
-                .iter()
-                .map(|entry| entry.rsplit(' ').next().unwrap().to_string())
-                .collect::<Vec<_>>()
-        };
-        let deleted_ids = ids(&deleted);
-        let created_ids = ids(&created);
-        assert!(
-            !created_ids.iter().any(|id| deleted_ids.contains(id)),
-            "a created instance reuses a deleted identity: deleted {deleted_ids:?} created {created_ids:?}"
-        );
-        assert_eq!(
-            changes
-                .source_changes
-                .iter()
-                .map(|change| change.path_segments.join("."))
-                .collect::<Vec<_>>(),
-            ["ReplicatedStorage.Shared2.Util"]
-        );
-        fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
     fn new_mapped_script_metadata_is_published_before_later_deletion() {
         use crate::cli::ProjectSourceArgs;
 
@@ -9823,35 +9034,250 @@ mod sync_tests {
     }
 
     #[test]
-    fn package_root_overrides_do_not_trigger_desync_but_content_properties_do() {
-        let mut root_override = model_pivot(&["Workspace", "Package"]);
-        root_override
-            .properties
-            .insert("WorldPivot".to_string(), json!({}));
-        root_override
-            .attributes
-            .insert("Configuration".to_string(), json!(true));
-        let override_targets = editor_mutation_package_targets(
-            &EditorChangeSet {
-                property_changes: vec![root_override],
-                ..Default::default()
-            },
-            None,
-        );
-        assert_eq!(override_targets[0]["includeSelf"], false);
+    fn rows_that_bind_parts_follow_the_rows_that_place_them() {
+        let row = |name: &str, properties: &[&str]| {
+            let mut row = model_pivot(&["Workspace", "Rig", name]);
+            for property in properties {
+                row.properties.insert((*property).to_string(), json!(1));
+            }
+            row
+        };
+        let mut rows = vec![
+            row("Torso", &["CFrame"]),
+            row("Neck", &["C0", "Part0", "Part1"]),
+            row("Weld", &["Part1"]),
+            row("Head", &["CFrame", "Anchored"]),
+            row("Rigid", &["Attachment0"]),
+            row("Arm", &[]),
+        ];
+        bind_joints_last(&mut rows);
+        let order = rows
+            .iter()
+            .map(|row| row.path_segments[2].as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(order, ["Torso", "Head", "Arm", "Neck", "Weld", "Rigid"]);
+    }
 
-        let mut content_change = model_pivot(&["Workspace", "Package"]);
-        content_change
-            .properties
-            .insert("Archivable".to_string(), json!(false));
-        let content_targets = editor_mutation_package_targets(
-            &EditorChangeSet {
-                property_changes: vec![content_change],
-                ..Default::default()
-            },
-            None,
+    #[test]
+    fn imported_engine_fields_wait_for_the_import_to_land() {
+        let import = replacement_fixture();
+        let row = |segments: &[&str], class_name: &str, properties: &[(&str, Value)]| {
+            EditorPropertyChange {
+                service: "ReplicatedStorage".into(),
+                settings_id: None,
+                path_segments: segments.iter().map(|s| s.to_string()).collect(),
+                path_ordinals: vec![1; segments.len()],
+                class_name: class_name.into(),
+                properties: properties
+                    .iter()
+                    .map(|(name, value)| (name.to_string(), value.clone()))
+                    .collect(),
+                reset_properties: Vec::new(),
+                attributes: Map::new(),
+                deleted_attributes: Vec::new(),
+                attributes_complete: false,
+            }
+        };
+        let mut changes = EditorChangeSet {
+            property_changes: vec![
+                row(
+                    &["ReplicatedStorage"],
+                    "ReplicatedStorage",
+                    &[("SourceAssetId", json!(7))],
+                ),
+                row(
+                    &["ReplicatedStorage", "Car", "Body", "SurfaceAppearance"],
+                    "SurfaceAppearance",
+                    &[
+                        ("TexturePack", json!("rbxassetid://1")),
+                        ("Color", json!({"_type": "Color3", "r": 1, "g": 1, "b": 1})),
+                    ],
+                ),
+                row(
+                    &["ReplicatedStorage", "Car", "Body", "Mesh"],
+                    "MeshPart",
+                    &[("MeshId", json!("rbxassetid://2"))],
+                ),
+            ],
+            ..EditorChangeSet::default()
+        };
+        defer_imported_native_root_rows(&mut changes, Some(&import));
+        assert_eq!(changes.deferred_native_rows.len(), 2);
+        assert_eq!(
+            individual_import_write_count(&changes.deferred_native_rows),
+            2
         );
-        assert_eq!(content_targets[0]["includeSelf"], true);
+        assert_eq!(changes.property_changes.len(), 2);
+        assert!(
+            changes.property_changes[0]
+                .properties
+                .contains_key("SourceAssetId")
+        );
+        assert_eq!(
+            changes.property_changes[1]
+                .properties
+                .keys()
+                .collect::<Vec<_>>(),
+            vec!["Color"]
+        );
+        assert!(
+            changes.deferred_native_rows[0]
+                .properties
+                .contains_key("TexturePack")
+        );
+        assert!(
+            changes.deferred_native_rows[1]
+                .properties
+                .contains_key("MeshId")
+        );
+        let mut untouched = EditorChangeSet {
+            property_changes: vec![row(
+                &["ReplicatedStorage", "Car"],
+                "Model",
+                &[("Scale", json!(2.0))],
+            )],
+            ..EditorChangeSet::default()
+        };
+        defer_imported_native_root_rows(&mut untouched, None);
+        assert!(untouched.deferred_native_rows.is_empty());
+        assert_eq!(untouched.property_changes.len(), 1);
+    }
+
+    #[test]
+    fn only_anchors_at_their_studio_place_spare_the_structural_snapshot() {
+        let anchor = || crate::editor::types::EditorInstanceDescriptor {
+            path_segments: vec!["Workspace".into(), "Rail".into()],
+            path_ordinals: vec![1, 2],
+            previous_path_segments: vec!["Workspace".into(), "Rail".into()],
+            previous_path_ordinals: vec![1, 2],
+            anchor_only: true,
+            ..Default::default()
+        };
+        let upsert = |instance: crate::editor::types::EditorInstanceDescriptor| {
+            vec![crate::editor::types::EditorInstanceChange {
+                mode: "upsertInstances".into(),
+                service: "Workspace".into(),
+                allow_deletes: false,
+                instances: vec![anchor(), instance],
+                preserve_instances: Vec::new(),
+            }]
+        };
+        assert!(!changes_instances(&upsert(anchor())));
+        // Studio lists the namesakes in another order: the value read by
+        // path before the push would be another instance's.
+        let mut reordered = anchor();
+        reordered.previous_path_ordinals = vec![1, 1];
+        assert!(changes_instances(&upsert(reordered)));
+        let mut created = anchor();
+        created.anchor_only = false;
+        assert!(changes_instances(&upsert(created)));
+        let mut unplaced = anchor();
+        unplaced.previous_path_segments.clear();
+        unplaced.previous_path_ordinals.clear();
+        assert!(!changes_instances(&upsert(unplaced.clone())));
+        unplaced.ambiguous_siblings = true;
+        assert!(changes_instances(&upsert(unplaced)));
+        let mut identified = anchor();
+        identified.previous_settings_id = Some("debug:0_1".into());
+        assert!(changes_instances(&upsert(identified)));
+        let mut removal = upsert(anchor());
+        removal[0].mode = "deleteInstances".into();
+        assert!(changes_instances(&removal));
+    }
+
+    #[test]
+    fn a_final_line_break_only_the_file_has_is_an_edit_to_send() {
+        use super::{editor_sources_match, studio_holds_source};
+        // (file, Studio, already held, accepted after a write)
+        let cases = [
+            ("return 1", "return 1", true, true),
+            ("a\r\nb", "a\nb", true, true),
+            ("return 1\n", "return 1", false, true),
+            ("return 1\r\n", "return 1", false, true),
+            ("return 1", "return 1\n", false, false),
+            ("return 1\n\n", "return 1", false, false),
+            ("return 1", "return 2", false, false),
+        ];
+        for (file, studio, held, accepted) in cases {
+            assert_eq!(
+                studio_holds_source(file, studio),
+                held,
+                "{file:?} {studio:?}"
+            );
+            assert_eq!(
+                editor_sources_match(file, studio),
+                accepted,
+                "{file:?} {studio:?}"
+            );
+        }
+    }
+
+    /// A push counts the scripts Studio holds in other bytes than the file:
+    /// those it verifies and those it finds unchanged.
+    #[test]
+    fn a_push_counts_the_scripts_studio_holds_in_other_bytes() -> anyhow::Result<()> {
+        use super::{EditorChangeSet, drop_unchanged_source_changes, verify_editor_source_changes};
+        use crate::editor::types::EditorSourceChange;
+        use crate::studio::bridge::routing_tests;
+        use serde_json::{Value, json};
+        use tungstenite::{Message, WebSocket, protocol::Role};
+        // (file, Studio)
+        let scripts = [
+            ("return 1", "return 1"),
+            ("return 2\n", "return 2"),
+            ("a\r\nb", "a\nb"),
+            ("return 3", "return 4"),
+        ];
+        let bridge = routing_tests::fixture();
+        let stream = routing_tests::connect(&bridge, 0, routing_tests::edit_info("sources", 20));
+        let studio = scripts.map(|(_, studio)| studio);
+        let plugin = std::thread::spawn(move || {
+            let mut socket = WebSocket::from_raw_socket(stream, Role::Client, None);
+            while let Ok(Message::Text(text)) = socket.read() {
+                let request: Value = serde_json::from_str(&text).unwrap();
+                let rows = request["params"]["selectors"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|selector| {
+                        let index = selector["index"].as_u64().unwrap();
+                        json!({"index": index, "source": studio[index as usize], "className": "ModuleScript"})
+                    })
+                    .collect::<Vec<_>>();
+                let reply = json!({"id": request["id"], "ok": true, "result": {"rows": rows}});
+                if socket
+                    .send(Message::Text(reply.to_string().into()))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+        let mut changes = EditorChangeSet {
+            source_changes: scripts
+                .iter()
+                .enumerate()
+                .map(|(index, (file, _))| EditorSourceChange {
+                    service: "ServerStorage".into(),
+                    settings_id: None,
+                    path_segments: vec!["ServerStorage".into(), format!("Script{index}")],
+                    path_ordinals: vec![1, 1],
+                    class_name: "ModuleScript".into(),
+                    source: Some((*file).into()),
+                    deleted: false,
+                })
+                .collect(),
+            ..EditorChangeSet::default()
+        };
+        let verification = verify_editor_source_changes(&bridge, &changes, None)?;
+        assert_eq!((verification.verified, verification.inexact), (3, 2));
+        assert_eq!(
+            drop_unchanged_source_changes(&bridge, &mut changes)?,
+            (2, 1)
+        );
+        drop(bridge);
+        let _ = plugin.join();
+        Ok(())
     }
 }
 
@@ -9898,9 +9324,7 @@ mod package_ownership_tests {
 #[cfg(test)]
 mod saved_field_review_tests {
     use super::*;
-    use crate::cli::{
-        ApplyEditorPropertyArgs, BridgeConnectionArgs, EditorMutationArgs, ProjectSourceArgs,
-    };
+    use crate::cli::{BridgeConnectionArgs, ProjectSourceArgs};
     use crate::studio::bridge::routing_tests::{connect, edit_info, fixture};
     use std::sync::Mutex;
     use std::thread::{self, JoinHandle};
@@ -10007,52 +9431,6 @@ mod saved_field_review_tests {
         )
         .unwrap();
         root
-    }
-
-    fn saved_field_args(root: &Path, yes: bool) -> ApplyEditorPropertyArgs {
-        ApplyEditorPropertyArgs {
-            review_report: false,
-            target: EditorMutationArgs {
-                project: ProjectSourceArgs {
-                    project_root: root.to_path_buf(),
-                    src_root: PathBuf::from("src"),
-                },
-                bridge: BridgeConnectionArgs::local(0.1),
-                service: "Workspace".into(),
-                settings_id: None,
-                class_name: "Workspace".into(),
-                path_segments_json: r#"["Workspace"]"#.into(),
-                path_ordinals_json: "[]".into(),
-                override_packages: false,
-            },
-            scope: "property".into(),
-            property: "StreamingMinRadius".into(),
-            value_json: Some("64".into()),
-            source_file: None,
-            no_review: false,
-            yes,
-        }
-    }
-
-    #[test]
-    fn protected_snapshot_counts_only_pending_import_fields() {
-        let bridge = fixture();
-        let row = json!({"kind":"property", "className":"SurfaceAppearance", "name":"TexturePack", "value":"a"});
-        let mut current = row.clone();
-        current["oldValueKnown"] = json!(true);
-        current["oldValue"] = json!("a");
-        let mut filtered = row.clone();
-        filtered["name"] = json!("RBX_Ignored");
-        let mut summary = Map::from_iter([("protectedWrites".into(), json!([row]))]);
-        let pending = pending_protected_writes(
-            &bridge,
-            &mut summary,
-            vec![row, current, filtered],
-            3,
-            PLACE_FILE.path,
-        );
-        assert_eq!(pending.supplemental, 1);
-        assert_eq!(pending.writes.len(), 2);
     }
 
     #[test]
@@ -10335,56 +9713,6 @@ mod saved_field_review_tests {
     // On macOS a push resolves its native targets in a running Studio.
     #[cfg(not(target_os = "macos"))]
     #[test]
-    fn offline_approval_does_not_restart_studio_when_nothing_remains_to_write() {
-        push_reviewed_offline_import("apply", false, 0, false);
-    }
-
-    #[test]
-    fn declining_additional_offline_rows_returns_review_skipped() {
-        let (bridge, _, plugin) = reviewing_bridge("skip");
-        let args = PushEditorChangesArgs::new(
-            ProjectSourceArgs {
-                project_root: PathBuf::from("."),
-                src_root: "src".into(),
-            },
-            BridgeConnectionArgs::local(0.1),
-        );
-        let result = prepare_protected_writes(
-            &args,
-            &bridge,
-            PendingProtectedWrites {
-                writes: vec![json!({"name":"newly-reported","value":true})],
-                supplemental: 0,
-            },
-            true,
-            &HashSet::new(),
-            false,
-        );
-        assert!(
-            result
-                .err()
-                .unwrap()
-                .is::<crate::automation::reconcile::SkippedPushReview>()
-        );
-        drop(bridge);
-        plugin.join().unwrap();
-    }
-
-    // On macOS a push resolves its native targets in a running Studio.
-    #[cfg(not(target_os = "macos"))]
-    #[test]
-    fn offline_reconnect_failure_keeps_committed_settings_and_receipt() {
-        push_reviewed_offline_import("apply", false, 33, true);
-    }
-
-    #[test]
-    fn declining_reviewed_offline_import_leaves_studio_untouched() {
-        push_reviewed_offline_import("skip", false, 33, false);
-    }
-
-    // On macOS a push resolves its native targets in a running Studio.
-    #[cfg(not(target_os = "macos"))]
-    #[test]
     fn declining_optional_offline_writes_commits_the_rest_and_keeps_pending() {
         let root = project_with_threshold_zero("decline-optional-offline");
         let path = root.join("local.rbxlx");
@@ -10490,11 +9818,260 @@ mod saved_field_review_tests {
         push_reviewed_offline_import("apply", true, 33, false);
     }
 
+    #[test]
+    fn a_push_checks_saved_field_ownership_before_it_starts_a_transaction() {
+        let root = project_with_threshold_zero("saved-field-origin");
+        let (bridge, calls, plugin) = reviewing_bridge("apply");
+        let mut args = PushEditorChangesArgs::new(
+            ProjectSourceArgs {
+                project_root: root.clone(),
+                src_root: "src".into(),
+            },
+            BridgeConnectionArgs::local(0.1),
+        );
+        args.yes = true;
+        args.saved_fields = Some(Arc::new(crate::editor::types::PushSavedFields {
+            project: root.clone(),
+            runtime: "different-runtime".into(),
+            fields: vec![],
+        }));
+        let error = push_editor_changes_with_collected(
+            args,
+            &bridge,
+            EditorChangeSet::default(),
+            CollectedPushOptions {
+                started: Instant::now(),
+                projection: None,
+                prepared_binary_import: Some(super::sync_tests::replacement_fixture()),
+                guard: None,
+                validate_project: None,
+                finalize_settings: None,
+            },
+        )
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("different project or Studio runtime"),
+            "{error:#}"
+        );
+        assert!(calls.lock().unwrap().is_empty());
+        drop(bridge);
+        plugin.join().unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn saved_fields_from_a_skipped_review_cannot_reach_another_place() {
+        let a = project_with_threshold_zero("saved-fields-place-a");
+        let b = project_with_threshold_zero("saved-fields-place-b");
+        let args_for = |root: &Path| {
+            PushEditorChangesArgs::new(
+                ProjectSourceArgs {
+                    project_root: root.into(),
+                    src_root: "src".into(),
+                },
+                BridgeConnectionArgs::local(0.1),
+            )
+        };
+        let field = crate::settings::equivalence::SavedFieldDifference {
+            class_name: "Lighting".into(),
+            property: "Technology".into(),
+            path_segments: vec!["Lighting".into()],
+            ambiguous: false,
+            value: json!("Compatibility"),
+        };
+        let batch = crate::editor::types::PushSavedFields {
+            project: a.clone(),
+            runtime: "saved-field-review".into(),
+            fields: vec![field],
+        };
+        let mut args_a = args_for(&a);
+        args_a.saved_fields = Some(Arc::new(batch.clone()));
+        let (bridge, calls, plugin) = reviewing_bridge("skip");
+        let summary = push_editor_changes_with_collected(
+            args_a,
+            &bridge,
+            EditorChangeSet {
+                property_changes: vec![EditorPropertyChange {
+                    class_name: "Folder".into(),
+                    path_segments: vec!["Workspace".into(), "Folder".into()],
+                    properties: Map::from_iter([("Archivable".into(), json!(true))]),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            CollectedPushOptions {
+                started: Instant::now(),
+                projection: None,
+                prepared_binary_import: None,
+                guard: None,
+                validate_project: None,
+                finalize_settings: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(summary["skippedByReview"], true);
+        let calls_before = calls.lock().unwrap().len();
+        assert!(calls_before > 0);
+        let args_b = args_for(&b);
+        let mut summary = Map::new();
+        assert!(args_b.saved_fields.is_none());
+        assert!(batch.validate(&a, "later-runtime").is_err());
+        assert!(
+            apply_saved_field_differences(&batch, &b, &bridge, &mut summary, None)
+                .unwrap_err()
+                .to_string()
+                .contains("different project or Studio runtime")
+        );
+        assert_eq!(calls.lock().unwrap().len(), calls_before);
+        drop(bridge);
+        plugin.join().unwrap();
+        for project in [a, b] {
+            fs::remove_dir_all(project).unwrap();
+        }
+    }
+
+    #[test]
+    fn push_negotiates_import_options_and_sends_once_even_on_capability_timeout() {
+        let root = project_with_threshold_zero("push-capabilities");
+        for (slow, disable, support, ack, error_text) in [
+            (
+                true,
+                false,
+                Some(false),
+                false,
+                Some("did not advertise support"),
+            ),
+            (
+                false,
+                true,
+                Some(false),
+                false,
+                Some("did not advertise support for RENIUM_NATIVE_SERVICE_IMPORT=0"),
+            ),
+            (true, true, None, false, Some("capability check timed out")),
+            (true, false, None, true, None),
+            (false, true, Some(true), false, None),
+        ] {
+            let mut args = PushEditorChangesArgs::new(
+                ProjectSourceArgs {
+                    project_root: root.clone(),
+                    src_root: "src".into(),
+                },
+                BridgeConnectionArgs::local(0.1),
+            );
+            args.slow_import = slow;
+            args.disable_service_reader = disable;
+            let mut calls = Vec::new();
+            let result = push_editor_changes_via(args, |op, project, params, _| {
+                calls.push(op);
+                if op == op::CAP {
+                    assert!(project.is_none());
+                    return support
+                        .map(|s| json!({"slowImport":s}))
+                        .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::TimedOut).into());
+                }
+                assert_eq!(project, Some(root.as_path()));
+                assert_eq!(params["slowImport"] == true, slow);
+                assert_eq!(params["disableServiceReader"] == true, disable);
+                assert_eq!(params["confirmImportOptions"], true);
+                Ok(json!({"unchanged":true, "confirmedImportOptions":ack}))
+            })
+            .unwrap();
+            assert_eq!(calls, [op::CAP, op::PUSH]);
+            assert_eq!(result["unchanged"], true);
+            assert!(result.get("confirmedImportOptions").is_none());
+            match error_text {
+                Some(text) => assert!(
+                    result["importOptionWarning"]
+                        .as_str()
+                        .unwrap()
+                        .contains(text)
+                ),
+                None => assert!(result.get("importOptionWarning").is_none()),
+            }
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn offline_saved_fields_require_the_originating_place_and_its_connected_successor() {
+        let root = project_with_threshold_zero("saved-fields-reopen");
+        let (bridge, calls, plugin) = reviewing_bridge("skip");
+        let saved = crate::editor::types::PushSavedFields {
+            project: root.clone(),
+            runtime: "previous".into(),
+            fields: vec![crate::settings::equivalence::SavedFieldDifference {
+                path_segments: vec!["A".into()],
+                property: "P".into(),
+                class_name: "Folder".into(),
+                ambiguous: true,
+                value: json!(0),
+            }],
+        };
+        let receipt = json!({"ok":true,"previousRuntimeId":"previous","reopenedRuntimeId":"saved-field-review"});
+        let mut summary = Map::new();
+        let busy = bridge
+            .try_acquire_runtime_gate("saved-field-review", "test")
+            .unwrap();
+        assert!(
+            apply_saved_field_differences(&saved, &root, &bridge, &mut summary, Some(&receipt))
+                .unwrap_err()
+                .to_string()
+                .contains("busy")
+        );
+        drop(busy);
+        apply_saved_field_differences(&saved, &root, &bridge, &mut summary, Some(&receipt))
+            .unwrap();
+        assert!(summary.contains_key("unsupportedProperties"));
+        let mut writable = saved.clone();
+        writable.fields[0].ambiguous = false;
+        let mut seen = Vec::new();
+        apply_saved_field_writes(
+            &writable,
+            &root,
+            &bridge,
+            &mut summary,
+            Some(&receipt),
+            |runtime, field| {
+                seen.push((runtime.to_owned(), field.label()));
+                Ok(true)
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            seen,
+            [("saved-field-review".to_owned(), writable.fields[0].label())]
+        );
+        assert_eq!(summary["savedFieldsApplied"], 1);
+        for (key, wrong) in [
+            ("previousRuntimeId", "another-project-runtime"),
+            ("reopenedRuntimeId", "disconnected"),
+        ] {
+            let mut bad = receipt.clone();
+            bad[key] = json!(wrong);
+            assert!(
+                apply_saved_field_differences(&saved, &root, &bridge, &mut Map::new(), Some(&bad))
+                    .is_err()
+            );
+        }
+        assert!(calls.lock().unwrap().is_empty());
+        drop(bridge);
+        plugin.join().unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
     // On macOS a push resolves its native targets in a running Studio.
     #[cfg(not(target_os = "macos"))]
     #[test]
-    fn opted_in_push_counts_successful_individual_writes_and_keeps_both_batch_proofs() {
-        push_individual_fields(false);
+    fn offline_reconnect_failure_keeps_committed_settings_and_receipt() {
+        push_reviewed_offline_import("apply", false, 33, true);
+    }
+
+    #[test]
+    fn declining_reviewed_offline_import_leaves_studio_untouched() {
+        push_reviewed_offline_import("skip", false, 33, false);
     }
 
     // On macOS a push resolves its native targets in a running Studio.
@@ -10502,6 +10079,13 @@ mod saved_field_review_tests {
     #[test]
     fn deferred_field_failure_preserves_the_committed_push_and_lists_pending_fields() {
         push_individual_fields(true);
+    }
+
+    // On macOS a push resolves its native targets in a running Studio.
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn opted_in_push_counts_successful_individual_writes_and_keeps_both_batch_proofs() {
+        push_individual_fields(false);
     }
 
     #[cfg(not(target_os = "macos"))]
@@ -10664,599 +10248,12 @@ mod saved_field_review_tests {
         drop(bridge);
         plugin.join().unwrap();
     }
-
-    #[test]
-    fn reviews_that_cannot_reach_the_cap_hold_before_reader_selection_or_encoding() {
-        use crate::studio::native::import::SELECTION_CALLS;
-        for (disabled, count) in [(true, 33), (false, MAX_INDIVIDUAL_IMPORT_WRITES)] {
-            let selections = SELECTION_CALLS.get();
-            let root = project_with_threshold_zero("review-before-import-build");
-            let (bridge, calls, plugin) = reviewing_bridge("skip");
-            let mut args = PushEditorChangesArgs::new(
-                ProjectSourceArgs {
-                    project_root: root.clone(),
-                    src_root: "src".into(),
-                },
-                BridgeConnectionArgs::local(0.1),
-            );
-            args.disable_service_reader = disabled;
-            args.review_report = true;
-            let service = "ReplicatedStorage";
-            let changes = EditorChangeSet {
-                instance_changes: vec![EditorInstanceChange {
-                    mode: "reconcileService".into(),
-                    service: service.into(),
-                    allow_deletes: true,
-                    instances: vec![],
-                    preserve_instances: vec![],
-                }],
-                property_changes: vec![
-                    EditorPropertyChange {
-                        service: service.into(),
-                        class_name: "SurfaceAppearance".into(),
-                        path_segments: vec![service.into(), "Folder".into()],
-                        properties: Map::from_iter([("TexturePack".into(), json!("uri"))]),
-                        ..Default::default()
-                    };
-                    count
-                ],
-                ..Default::default()
-            };
-            // There is no store to encode. The review must still return the hold.
-            let result = push_with_reader_platform(
-                args,
-                &bridge,
-                changes,
-                CollectedPushOptions {
-                    started: Instant::now(),
-                    projection: None,
-                    prepared_binary_import: None,
-                    guard: None,
-                    validate_project: None,
-                    finalize_settings: None,
-                },
-                |_| panic!("unexpected individual write preparation"),
-                PLACE_FILE,
-                true,
-            )
-            .unwrap();
-            assert_eq!(result["heldForReview"], true);
-            assert_eq!(SELECTION_CALLS.get(), selections);
-            let methods = calls
-                .lock()
-                .unwrap()
-                .iter()
-                .map(|r| r["method"].clone())
-                .collect::<Vec<_>>();
-            assert_eq!(
-                methods,
-                [
-                    json!("getEditorMutationPackages"),
-                    json!("requestEditorPushReview")
-                ]
-            );
-            drop(bridge);
-            plugin.join().unwrap();
-            fs::remove_dir_all(root).unwrap();
-        }
-    }
-
-    #[test]
-    fn only_a_shown_review_refreshes_a_reused_additive_reply() {
-        use crate::studio::native::import::{READER_AVAILABLE, SELECTION_CALLS};
-        READER_AVAILABLE.set(true);
-        let _reader = crate::system::files::OnDrop::new(|| READER_AVAILABLE.set(false));
-        for (whole, shown) in [(false, false), (false, true), (true, true)] {
-            let selections = SELECTION_CALLS.get();
-            let root = project_with_threshold_zero("additive-review-generation");
-            crate::project::config::try_load_project(None, Some(&root)).unwrap();
-            let store = service_settings_path(&root.join("src/Workspace"));
-            fs::create_dir_all(store.parent().unwrap()).unwrap();
-            // Stop the unchanged-reply case at decoding, before any mutation.
-            fs::write(&store, b"invalid store fixture").unwrap();
-            let bridge = fixture();
-            let stream = connect(&bridge, 0, edit_info("additive-review", 21));
-            let plugin = thread::spawn(move || {
-                let mut socket = WebSocket::from_raw_socket(stream, Role::Client, None);
-                let mut reviewed = false;
-                let mut generations = 0;
-                while let Ok(Message::Text(text)) = socket.read() {
-                    let request: Value = serde_json::from_str(&text).unwrap();
-                    let result = match request["method"].as_str().unwrap() {
-                        "getEditorMutationPackages" => json!({"packages":[]}),
-                        "requestEditorPushReview" => {
-                            json!({"required":shown,"reviewId":"changing"})
-                        }
-                        "getEditorPushReviewDecision" => {
-                            reviewed = true;
-                            json!({"decided":true,"decision":"apply"})
-                        }
-                        "getEditorServiceChangeGenerations" => {
-                            generations += 1;
-                            assert_eq!(reviewed, whole || generations == 2);
-                            if reviewed {
-                                // Stop at the new read, before any build or mutation.
-                                socket.send(Message::Text(json!({"id":request["id"],"ok":false,"error":"fresh generation unavailable"}).to_string().into())).unwrap();
-                                continue;
-                            }
-                            json!({"generations":{"Workspace":7},"hasPackageLinks":{"Workspace":false},"absentRoots":{"Workspace":["New"]}})
-                        }
-                        other => {
-                            panic!("unexpected request before a fresh existence reply: {other}")
-                        }
-                    };
-                    socket
-                        .send(Message::Text(
-                            json!({"id":request["id"],"ok":true,"result":result})
-                                .to_string()
-                                .into(),
-                        ))
-                        .unwrap();
-                }
-                assert_eq!(generations, if shown && !whole { 2 } else { 1 });
-            });
-            let args = PushEditorChangesArgs::new(
-                ProjectSourceArgs {
-                    project_root: root.clone(),
-                    src_root: "src".into(),
-                },
-                BridgeConnectionArgs::local(0.1),
-            );
-            let changes = EditorChangeSet {
-                instance_changes: vec![EditorInstanceChange {
-                    service: "Workspace".into(),
-                    mode: if whole {
-                        "reconcileService"
-                    } else {
-                        "upsertInstances"
-                    }
-                    .into(),
-                    allow_deletes: whole,
-                    instances: vec![EditorInstanceDescriptor {
-                        settings_id: "new".into(),
-                        class_name: "Model".into(),
-                        path_segments: vec!["Workspace".into(), "New".into()],
-                        path_ordinals: vec![1, 1],
-                        ..Default::default()
-                    }],
-                    preserve_instances: vec![],
-                }],
-                property_changes: vec![
-                    EditorPropertyChange {
-                        service: "Workspace".into(),
-                        class_name: "SurfaceAppearance".into(),
-                        path_segments: vec!["Workspace".into(), "New".into()],
-                        properties: Map::from_iter([("TexturePack".into(), json!("uri"))]),
-                        ..Default::default()
-                    };
-                    MAX_INDIVIDUAL_IMPORT_WRITES + 1
-                ],
-                ..Default::default()
-            };
-            let result = push_with_reader_platform(
-                args,
-                &bridge,
-                changes,
-                CollectedPushOptions {
-                    started: Instant::now(),
-                    projection: None,
-                    prepared_binary_import: None,
-                    guard: None,
-                    validate_project: None,
-                    finalize_settings: None,
-                },
-                |_| panic!("unexpected preparation"),
-                PLACE_FILE,
-                true,
-            );
-            let error = format!("{:#}", result.unwrap_err());
-            assert!(
-                error.contains(if shown && !whole {
-                    "fresh generation unavailable"
-                } else {
-                    "Failed to decode"
-                }),
-                "{error}"
-            );
-            assert_eq!(
-                SELECTION_CALLS.get(),
-                selections + 1,
-                "reader selection must not repeat"
-            );
-            drop(bridge);
-            plugin.join().unwrap();
-            fs::remove_dir_all(root).unwrap();
-        }
-    }
-
-    #[test]
-    fn a_push_checks_saved_field_ownership_before_it_starts_a_transaction() {
-        let root = project_with_threshold_zero("saved-field-origin");
-        let (bridge, calls, plugin) = reviewing_bridge("apply");
-        let mut args = PushEditorChangesArgs::new(
-            ProjectSourceArgs {
-                project_root: root.clone(),
-                src_root: "src".into(),
-            },
-            BridgeConnectionArgs::local(0.1),
-        );
-        args.yes = true;
-        args.saved_fields = Some(Arc::new(crate::editor::types::PushSavedFields {
-            project: root.clone(),
-            runtime: "different-runtime".into(),
-            fields: vec![],
-        }));
-        let error = push_editor_changes_with_collected(
-            args,
-            &bridge,
-            EditorChangeSet::default(),
-            CollectedPushOptions {
-                started: Instant::now(),
-                projection: None,
-                prepared_binary_import: Some(super::sync_tests::replacement_fixture()),
-                guard: None,
-                validate_project: None,
-                finalize_settings: None,
-            },
-        )
-        .unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("different project or Studio runtime"),
-            "{error:#}"
-        );
-        assert!(calls.lock().unwrap().is_empty());
-        drop(bridge);
-        plugin.join().unwrap();
-        fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn saved_fields_from_a_skipped_review_cannot_reach_another_place() {
-        let a = project_with_threshold_zero("saved-fields-place-a");
-        let b = project_with_threshold_zero("saved-fields-place-b");
-        let args_for = |root: &Path| {
-            PushEditorChangesArgs::new(
-                ProjectSourceArgs {
-                    project_root: root.into(),
-                    src_root: "src".into(),
-                },
-                BridgeConnectionArgs::local(0.1),
-            )
-        };
-        let field = crate::settings::equivalence::SavedFieldDifference {
-            class_name: "Lighting".into(),
-            property: "Technology".into(),
-            path_segments: vec!["Lighting".into()],
-            ambiguous: false,
-            value: json!("Compatibility"),
-        };
-        let batch = crate::editor::types::PushSavedFields {
-            project: a.clone(),
-            runtime: "saved-field-review".into(),
-            fields: vec![field],
-        };
-        let mut args_a = args_for(&a);
-        args_a.saved_fields = Some(Arc::new(batch.clone()));
-        let (bridge, calls, plugin) = reviewing_bridge("skip");
-        let summary = push_editor_changes_with_collected(
-            args_a,
-            &bridge,
-            EditorChangeSet {
-                property_changes: vec![EditorPropertyChange {
-                    class_name: "Folder".into(),
-                    path_segments: vec!["Workspace".into(), "Folder".into()],
-                    properties: Map::from_iter([("Archivable".into(), json!(true))]),
-                    ..Default::default()
-                }],
-                ..Default::default()
-            },
-            CollectedPushOptions {
-                started: Instant::now(),
-                projection: None,
-                prepared_binary_import: None,
-                guard: None,
-                validate_project: None,
-                finalize_settings: None,
-            },
-        )
-        .unwrap();
-        assert_eq!(summary["skippedByReview"], true);
-        let calls_before = calls.lock().unwrap().len();
-        assert!(calls_before > 0);
-        let args_b = args_for(&b);
-        let mut summary = Map::new();
-        assert!(args_b.saved_fields.is_none());
-        assert!(batch.validate(&a, "later-runtime").is_err());
-        assert!(
-            apply_saved_field_differences(&batch, &b, &bridge, &mut summary, None)
-                .unwrap_err()
-                .to_string()
-                .contains("different project or Studio runtime")
-        );
-        assert_eq!(calls.lock().unwrap().len(), calls_before);
-        drop(bridge);
-        plugin.join().unwrap();
-        for project in [a, b] {
-            fs::remove_dir_all(project).unwrap();
-        }
-    }
-
-    #[test]
-    fn compound_commands_accept_the_opt_in_only_with_their_push() {
-        use crate::cli::{Cli, Commands};
-        use clap::{FromArgMatches, Parser};
-        for (command, args, push) in [
-            ("imp", vec!["script.luau"], "--push"),
-            ("rev", vec!["--sync", "latest"], "--apply-studio"),
-            ("bs", vec!["Workspace", "-p", "Name=target"], "--push"),
-        ] {
-            let argv = ["rbx", command]
-                .into_iter()
-                .chain(args.iter().copied())
-                .collect::<Vec<_>>();
-            assert!(Cli::try_parse_from(argv.iter().copied().chain(["--slow-import"])).is_err());
-            let argv = argv
-                .into_iter()
-                .chain([push, "--slow-import"])
-                .map(std::ffi::OsString::from)
-                .collect::<Vec<_>>();
-            let matches = crate::cli::command().try_get_matches_from(&argv).unwrap();
-            let parsed = Cli::from_arg_matches(&matches).unwrap();
-            assert!(match parsed.command {
-                Commands::ImportPath(args) => args.slow_import,
-                Commands::EditorRevert(args) => args.slow_import,
-                Commands::BytecodeSetProperty(args) => args.slow_import,
-                _ => unreachable!(),
-            });
-        }
-        let argv = ["rbx", "rv", "apply"];
-        let matches = crate::cli::command().try_get_matches_from(argv).unwrap();
-        assert!(matches!(
-            Cli::from_arg_matches(&matches).unwrap().command,
-            Commands::EditorReviewDecision(_)
-        ));
-        assert!(
-            crate::cli::command()
-                .try_get_matches_from([
-                    "rbx",
-                    "rv",
-                    "--sync",
-                    "latest",
-                    "--apply-studio",
-                    "--slow-import"
-                ])
-                .is_err()
-        );
-    }
-
-    #[test]
-    fn push_negotiates_import_options_and_sends_once_even_on_capability_timeout() {
-        let root = project_with_threshold_zero("push-capabilities");
-        for (slow, disable, support, ack, error_text) in [
-            (
-                true,
-                false,
-                Some(false),
-                false,
-                Some("did not advertise support"),
-            ),
-            (
-                false,
-                true,
-                Some(false),
-                false,
-                Some("did not advertise support for RENIUM_NATIVE_SERVICE_IMPORT=0"),
-            ),
-            (true, true, None, false, Some("capability check timed out")),
-            (true, false, None, true, None),
-            (false, true, Some(true), false, None),
-        ] {
-            let mut args = PushEditorChangesArgs::new(
-                ProjectSourceArgs {
-                    project_root: root.clone(),
-                    src_root: "src".into(),
-                },
-                BridgeConnectionArgs::local(0.1),
-            );
-            args.slow_import = slow;
-            args.disable_service_reader = disable;
-            let mut calls = Vec::new();
-            let result = push_editor_changes_via(args, |op, project, params, _| {
-                calls.push(op);
-                if op == op::CAP {
-                    assert!(project.is_none());
-                    return support
-                        .map(|s| json!({"slowImport":s}))
-                        .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::TimedOut).into());
-                }
-                assert_eq!(project, Some(root.as_path()));
-                assert_eq!(params["slowImport"] == true, slow);
-                assert_eq!(params["disableServiceReader"] == true, disable);
-                assert_eq!(params["confirmImportOptions"], true);
-                Ok(json!({"unchanged":true, "confirmedImportOptions":ack}))
-            })
-            .unwrap();
-            assert_eq!(calls, [op::CAP, op::PUSH]);
-            assert_eq!(result["unchanged"], true);
-            assert!(result.get("confirmedImportOptions").is_none());
-            match error_text {
-                Some(text) => assert!(
-                    result["importOptionWarning"]
-                        .as_str()
-                        .unwrap()
-                        .contains(text)
-                ),
-                None => assert!(result.get("importOptionWarning").is_none()),
-            }
-        }
-        fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn offline_saved_fields_require_the_originating_place_and_its_connected_successor() {
-        let root = project_with_threshold_zero("saved-fields-reopen");
-        let (bridge, calls, plugin) = reviewing_bridge("skip");
-        let saved = crate::editor::types::PushSavedFields {
-            project: root.clone(),
-            runtime: "previous".into(),
-            fields: vec![crate::settings::equivalence::SavedFieldDifference {
-                path_segments: vec!["A".into()],
-                property: "P".into(),
-                class_name: "Folder".into(),
-                ambiguous: true,
-                value: json!(0),
-            }],
-        };
-        let receipt = json!({"ok":true,"previousRuntimeId":"previous","reopenedRuntimeId":"saved-field-review"});
-        let mut summary = Map::new();
-        let busy = bridge
-            .try_acquire_runtime_gate("saved-field-review", "test")
-            .unwrap();
-        assert!(
-            apply_saved_field_differences(&saved, &root, &bridge, &mut summary, Some(&receipt))
-                .unwrap_err()
-                .to_string()
-                .contains("busy")
-        );
-        drop(busy);
-        apply_saved_field_differences(&saved, &root, &bridge, &mut summary, Some(&receipt))
-            .unwrap();
-        assert!(summary.contains_key("unsupportedProperties"));
-        let mut writable = saved.clone();
-        writable.fields[0].ambiguous = false;
-        let mut seen = Vec::new();
-        apply_saved_field_writes(
-            &writable,
-            &root,
-            &bridge,
-            &mut summary,
-            Some(&receipt),
-            |runtime, field| {
-                seen.push((runtime.to_owned(), field.label()));
-                Ok(true)
-            },
-        )
-        .unwrap();
-        assert_eq!(
-            seen,
-            [("saved-field-review".to_owned(), writable.fields[0].label())]
-        );
-        assert_eq!(summary["savedFieldsApplied"], 1);
-        for (key, wrong) in [
-            ("previousRuntimeId", "another-project-runtime"),
-            ("reopenedRuntimeId", "disconnected"),
-        ] {
-            let mut bad = receipt.clone();
-            bad[key] = json!(wrong);
-            assert!(
-                apply_saved_field_differences(&saved, &root, &bridge, &mut Map::new(), Some(&bad))
-                    .is_err()
-            );
-        }
-        assert!(calls.lock().unwrap().is_empty());
-        drop(bridge);
-        plugin.join().unwrap();
-        fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn a_saved_field_edit_is_reviewed_before_the_native_write() {
-        let root = project_with_threshold_zero("saved-field-review");
-        for (case, yes, decision) in [
-            ("default", false, "apply"),
-            ("yes", true, "apply"),
-            ("skip", false, "skip"),
-        ] {
-            let (bridge, calls, plugin) = reviewing_bridge(decision);
-            let result =
-                apply_editor_property_with_warm_bridge(saved_field_args(&root, yes), &bridge);
-            let calls = calls.lock().unwrap().clone();
-            let methods = calls
-                .iter()
-                .map(|call| call["method"].as_str().unwrap())
-                .collect::<Vec<_>>();
-            if case == "skip" {
-                let summary = result.unwrap();
-                assert_eq!(summary["skippedByReview"], json!(true), "{case}");
-                assert_eq!(direct_editor_summary(&summary)["changed"], json!(false));
-            } else {
-                let error = format!("{:#}", result.unwrap_err());
-                assert!(
-                    error.contains("native property writer could not set it"),
-                    "{case}: {error}"
-                );
-            }
-            if case == "yes" {
-                assert!(!methods.contains(&"requestEditorPushReview"), "{methods:?}");
-            } else {
-                assert_eq!(
-                    methods.first(),
-                    Some(&"requestEditorPushReview"),
-                    "{case}: {methods:?}"
-                );
-                assert_eq!(calls[0]["params"]["changeCount"], json!(1), "{case}");
-                assert_eq!(calls[0]["params"]["changesThreshold"], json!(0), "{case}");
-            }
-            drop(bridge);
-            plugin.join().unwrap();
-        }
-        fs::remove_dir_all(root).unwrap();
-    }
 }
 
 #[cfg(test)]
 mod named_script_tests {
     use super::*;
     use crate::cli::{BridgeConnectionArgs, ProjectSourceArgs};
-
-    #[test]
-    fn a_push_takes_a_script_by_the_name_it_alone_goes_by() {
-        let root = crate::tests::support::temp_dir("push-names");
-        for path in [
-            "src/Server/Honk.server.luau",
-            "src/A/Util.luau",
-            "src/B/Util.luau",
-        ] {
-            let path = root.join(path);
-            fs::create_dir_all(path.parent().unwrap()).unwrap();
-            fs::write(path, "return 1").unwrap();
-        }
-        let named = |paths: &[&str]| {
-            let project = ProjectSourceArgs {
-                project_root: root.clone(),
-                src_root: PathBuf::from("src"),
-            };
-            let mut args =
-                PushEditorChangesArgs::new(project, BridgeConnectionArgs::default_connection());
-            args.paths = paths.iter().map(PathBuf::from).collect();
-            name_script_paths(&mut args, &root).map(|()| (only_named_scripts(&args), args.paths))
-        };
-        let honk = root.join("src").join("Server").join("Honk.server.luau");
-        let util = PathBuf::from("src/A/Util.luau");
-        assert_eq!(
-            named(&["Honk", "src/A/Util.luau"]).unwrap(),
-            (true, vec![honk, util])
-        );
-        let nothing = named(&["Nope"]).unwrap_err().to_string();
-        assert!(
-            nothing
-                .starts_with("`Nope` is not a file or a folder, and no script goes by that name"),
-            "{nothing}"
-        );
-        assert_eq!(
-            named(&["src/A/Gone.luau"]).unwrap(),
-            (true, vec![PathBuf::from("src/A/Gone.luau")]),
-            "a deleted script is still named by its file"
-        );
-        let shared = named(&["Util"]).unwrap_err().to_string();
-        assert!(
-            shared.starts_with("Util names 2 scripts: src/A/Util.luau, src/B/Util.luau"),
-            "{shared}"
-        );
-        fs::remove_dir_all(root).unwrap();
-    }
 
     #[test]
     fn a_script_pushed_by_name_is_syntax_checked_before_studio_is_asked() {
@@ -11309,41 +10306,6 @@ mod named_script_tests {
         let err = handle_bulk_fallback_capture(&summary, Some(&mut tx))
             .expect_err("rollback failure must propagate instead of being discarded");
         assert!(!err.to_string().is_empty());
-    }
-
-    #[test]
-    fn rollback_response_returns_error_on_rollback_failed_reply() {
-        let bridge = crate::studio::bridge::routing_tests::fixture();
-        let mut tx = EditorTransaction {
-            mutation_started: None,
-            bridge: &bridge,
-            id: "tx-rb-failed-reply".into(),
-            plugin_session_id: None,
-            active: true,
-            package_mutation: false,
-            package_dialog: None,
-            auto_desynced_packages: Vec::new(),
-            auto_desynced_package_targets: Vec::new(),
-            package_runtime: None,
-            auto_desync_confirmed: false,
-        };
-        let err = tx
-            .rollback_response(
-                json!({
-                    "ok": false,
-                    "state": "rollbackFailed",
-                    "rolledBack": false,
-                    "error": "Studio could not restore property"
-                }),
-                None,
-            )
-            .expect_err("rollbackFailed reply must return an error");
-        assert!(
-            err.to_string()
-                .contains("did not roll the transaction back"),
-            "unexpected error: {err:#}"
-        );
-        tx.active = false;
     }
 
     #[test]

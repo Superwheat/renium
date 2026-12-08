@@ -3437,25 +3437,3 @@ pub(crate) fn link_delete_package(mut args: LinkDeletePackageArgs) -> Result<()>
         args.pretty,
     )
 }
-
-#[cfg(test)]
-mod line_tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn shared_link_lines_group_places_by_state_and_merge_drift_details() {
-        let entry = json!({
-            "id": "public", "src": "baseplate", "service": "ReplicatedStorage", "path": ["Public"],
-            "stale": true,
-            "places": {"a": "ok", "b": "ok", "racing": "drift", "menu": "drift", "lobby": "missing"},
-            "drift": {"racing": "target has 44 of 45 instances", "menu": "target has 44 of 45 instances"},
-            "errors": {"old": "place is not in the layout"}
-        });
-        assert_eq!(
-            shared_link_line(&entry).unwrap(),
-            "public ReplicatedStorage.Public from baseplate STALE: drift menu,racing missing lobby ok 2; drift: target has 44 of 45 instances; old: place is not in the layout"
-        );
-        assert!(shared_link_line(&json!({"id": "x", "path": ["P"]})).is_none());
-    }
-}

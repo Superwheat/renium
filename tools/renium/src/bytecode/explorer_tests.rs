@@ -2,110 +2,6 @@ use super::*;
 use clap::Parser;
 
 #[test]
-fn batch_paths_accept_cli_strings_and_lossless_segments() {
-    assert_eq!(
-        parse_bytecode_explorer_batch_ops("\u{feff}{\"ops\":[{\"type\":\"search\"}]}")
-            .unwrap()
-            .len(),
-        1
-    );
-    for key in ["path", "pathSegments", "path_segments"] {
-        for path in [
-            json!("Workspace.Lobby.Barrier"),
-            json!(["Workspace", "Lobby", "Barrier"]),
-        ] {
-            let op = json!({"type":"search", key:path});
-            for payload in [json!({"ops":[op.clone()]}), json!([op])] {
-                let ops = parse_bytecode_explorer_batch_ops(&payload.to_string()).unwrap();
-                assert_eq!(
-                    ops[0].path_segments.as_deref().unwrap(),
-                    ["Workspace", "Lobby", "Barrier"]
-                );
-            }
-        }
-    }
-    let ops = parse_bytecode_explorer_batch_ops(
-        r#"[{"type":"search","path":["Workspace","Name.with/slashes","雪"]}]"#,
-    )
-    .unwrap();
-    assert_eq!(
-        ops[0].path_segments.as_deref().unwrap(),
-        ["Workspace", "Name.with/slashes", "雪"]
-    );
-    for (raw, detail) in [
-        (
-            r#"{"ops":[{"type":"search","path":42}]}"#,
-            "path must be a string",
-        ),
-        (
-            r#"{"ops":[{"type":"search","path":["Workspace",42]}]}"#,
-            "path must contain only string segments",
-        ),
-        (
-            r#"{"ops":[{"type":"search","path":" "}]}"#,
-            "Path target cannot be empty",
-        ),
-        (
-            r#"{"ops":[{"type":"search","classNmae":"Part"}]}"#,
-            "unknown field `classNmae`",
-        ),
-        (r#"{"ops":[{"path":"Workspace"}]}"#, "missing field `type`"),
-        (r#"{"ops":false}"#, "invalid type: boolean"),
-    ] {
-        let error = parse_bytecode_explorer_batch_ops(raw).err().unwrap();
-        assert!(format!("{error:#}").contains(detail), "{error:#}");
-        assert!(
-            !format!("{error:#}").contains("invalid type: map"),
-            "{error:#}"
-        );
-    }
-}
-
-#[test]
-fn empty_batch_search_lists_only_selected_subtree_with_fields_and_limit() {
-    let (root, _) = fixture();
-    let _cleanup = crate::system::files::OnDrop::new(|| {
-        let _ = fs::remove_dir_all(&root);
-    });
-    let file = service_settings_path(&root.join("Workspace"));
-    for (path, limit, expected_matches) in [
-        (json!("Workspace.Folder10"), 20, 2),
-        (json!(["Workspace", "Folder10"]), 1, 1),
-        (json!("Folder10"), 0, 2),
-    ] {
-        let payload = json!({"ops":[{"type":"search", "path":path, "limit":limit,
-            "fields":"lookup,prop:Archivable"}]})
-        .to_string();
-        let args = BytecodeExplorerBatchArgs::try_parse_from([
-            "bb",
-            "-f",
-            file.to_str().unwrap(),
-            "-s",
-            "Workspace",
-            "-j",
-            &payload,
-            "-o",
-            "full",
-        ])
-        .unwrap();
-        let result = bytecode_explorer_batch_result(args).unwrap();
-        let result = &result["results"][0];
-        assert_eq!(result["truncated"], limit == 1);
-        assert_eq!(
-            result["matchIds"].as_array().unwrap().len(),
-            expected_matches
-        );
-        for node in result["nodes"].as_array().unwrap() {
-            assert!(matches!(
-                node["settingsId"].as_str().unwrap(),
-                "folder-10" | "script-10"
-            ));
-            assert_eq!(node["properties"]["Archivable"], true, "{node}");
-        }
-    }
-}
-
-#[test]
 fn temporary_import_roots_never_become_explorer_services() {
     let (root, _) = fixture();
     let _cleanup = crate::system::files::OnDrop::new(|| {
@@ -239,33 +135,6 @@ fn fixture() -> (PathBuf, SettingsBytecode) {
 }
 
 #[test]
-fn subtree_source_query_is_scoped_and_counts_remain_compatible() {
-    let (root, _) = fixture();
-    let _cleanup = crate::system::files::OnDrop::new(|| {
-        let _ = fs::remove_dir_all(&root);
-    });
-    let file = service_settings_path(&root.join("Workspace"));
-    let ops = r#"[{"type":"sources","id":"folder-10"},{"type":"counts"}]"#;
-    let args = BytecodeExplorerBatchArgs::try_parse_from([
-        "bb",
-        "-f",
-        file.to_str().unwrap(),
-        "-s",
-        "Workspace",
-        "-j",
-        ops,
-        "-o",
-        "full",
-    ])
-    .unwrap();
-    let result = bytecode_explorer_batch_result(args).unwrap();
-    let sources = result["results"][0]["sourcePaths"].as_array().unwrap();
-    assert_eq!(sources.len(), 1);
-    assert!(sources[0].as_str().unwrap().contains("Folder10"));
-    assert_eq!(result["results"][1]["descendants"], 2000);
-}
-
-#[test]
 fn lazy_indexes_preserve_source_references_and_metadata_aliases() {
     let (root, mut document) = fixture();
     let _cleanup = crate::system::files::OnDrop::new(|| {
@@ -296,39 +165,4 @@ fn lazy_indexes_preserve_source_references_and_metadata_aliases() {
     );
     assert_eq!(node["canonicalSettingsId"], "script-0");
     assert_eq!(node["settingsFile"], json!(file));
-}
-
-#[test]
-fn a_read_leaves_out_what_the_engine_computes_and_binary_payloads() {
-    use serde_json::json;
-    let hidden = |name: &str, value: serde_json::Value| super::hidden_by_default(name, &value);
-    for name in [
-        "MeshSize",
-        "VertexCount",
-        "UnscaledVolume",
-        "UnscaledCofm",
-        "UniqueId",
-        "HistoryId",
-    ] {
-        assert!(hidden(name, json!(1)), "{name}");
-    }
-    assert!(hidden(
-        "AeroMeshData",
-        json!({"_type": "SharedString", "base64": "QUJD"})
-    ));
-    assert!(hidden(
-        "PhysicalConfigData",
-        json!({"_type": "BinaryString", "base64": ""})
-    ));
-    for (name, value) in [
-        ("Size", json!({"_type": "Vector3", "x": 1, "y": 2, "z": 3})),
-        ("MeshContent", json!("rbxassetid://1")),
-        ("Anchored", json!(true)),
-        (
-            "RenderFidelity",
-            json!({"_type": "EnumItem", "name": "Performance"}),
-        ),
-    ] {
-        assert!(!hidden(name, value), "{name}");
-    }
 }

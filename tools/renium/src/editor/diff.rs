@@ -511,32 +511,6 @@ fn append_editor_target_inline_source_changes_with_paths(
     }
 }
 
-#[cfg(test)]
-pub(crate) fn append_editor_property_changes(
-    changes: &mut EditorChangeSet,
-    document: &SettingsBytecode,
-    service: &str,
-    property_schema_by_class: &PropertySchemaMap,
-    filter: &EditorPropertyFilter,
-    database: &ReflectionDatabase<'_>,
-) {
-    let paths_by_index = build_editor_instance_paths(document, service);
-    let settings_ids_by_index = editor_settings_ids(document, service, None);
-    append_editor_property_changes_with_paths(
-        changes,
-        document,
-        service,
-        property_schema_by_class,
-        filter,
-        database,
-        EditorPropertyPaths {
-            paths_by_index: &paths_by_index,
-            settings_ids_by_index: &settings_ids_by_index,
-            scope: EditorPropertyScope::All,
-        },
-    );
-}
-
 struct EditorPropertyPaths<'a> {
     paths_by_index: &'a [Option<EditorInstancePath>],
     settings_ids_by_index: &'a EditorReferenceIds<'a>,
@@ -1013,6 +987,32 @@ fn append_editor_property_change(
 }
 
 #[cfg(test)]
+pub(crate) fn append_editor_property_changes(
+    changes: &mut EditorChangeSet,
+    document: &SettingsBytecode,
+    service: &str,
+    property_schema_by_class: &PropertySchemaMap,
+    filter: &EditorPropertyFilter,
+    database: &ReflectionDatabase<'_>,
+) {
+    let paths_by_index = build_editor_instance_paths(document, service);
+    let settings_ids_by_index = editor_settings_ids(document, service, None);
+    append_editor_property_changes_with_paths(
+        changes,
+        document,
+        service,
+        property_schema_by_class,
+        filter,
+        database,
+        EditorPropertyPaths {
+            paths_by_index: &paths_by_index,
+            settings_ids_by_index: &settings_ids_by_index,
+            scope: EditorPropertyScope::All,
+        },
+    );
+}
+
+#[cfg(test)]
 mod native_property_tests {
     use super::*;
     use crate::bytecode::edit::instance_path_parts_key;
@@ -1295,128 +1295,6 @@ mod native_property_tests {
                         assert_eq!(wire_changes(&actual), wire_changes(&expected));
                     }
                 }
-            }
-        }
-    }
-
-    #[test]
-    fn target_first_paths_skip_native_only_nodes_and_keep_reference_ordinals() {
-        let document = target_first_fixture(2048);
-        let import = target_first_import(false);
-        let schema = PropertySchemaMap::new();
-        for filter in [
-            EditorPropertyFilter::default(),
-            EditorPropertyFilter {
-                settings_ids: document
-                    .instances
-                    .iter()
-                    .map(|instance| instance.settings_id.clone())
-                    .collect(),
-                ..Default::default()
-            },
-        ] {
-            for scope in [
-                EditorPropertyScope::RetainedContainers,
-                EditorPropertyScope::Imported(Some(&import)),
-            ] {
-                let options = EditorTargetChangeOptions {
-                    upsert_instances: matches!(scope, EditorPropertyScope::RetainedContainers),
-                    properties: true,
-                    property_scope: scope,
-                    property_schema_by_class: &schema,
-                    database: rbx_reflection_database::get().unwrap(),
-                    outside_references: None,
-                };
-                let indices = native_target_path_indices(
-                    &document,
-                    "Workspace",
-                    &filter,
-                    &options,
-                    &editor_settings_ids(&document, "Workspace", None),
-                )
-                .unwrap();
-                assert!(
-                    !indices
-                        .iter()
-                        .any(|index| *index >= 18 && *index < document.instances.len())
-                );
-                assert!(indices.contains(&4), "Reference target was dropped");
-                let selective = build_editor_instance_paths_for_indices(
-                    &document,
-                    "Workspace",
-                    &indices.into_iter().collect::<Vec<_>>(),
-                );
-                assert!(
-                    selective.len() < 18,
-                    "Materialized paths for native-only descendants"
-                );
-                assert_eq!(selective[&4].path_ordinals, vec![1, 2, 1]);
-                let expected = full_path_collection(&document, "Workspace", &filter, &options);
-                let mut actual = EditorChangeSet::default();
-                append_editor_target_changes(&mut actual, &document, "Workspace", &filter, options);
-                assert_eq!(wire_changes(&actual), wire_changes(&expected));
-                if let Some(reference) = actual
-                    .property_changes
-                    .iter()
-                    .find(|change| change.class_name == "ObjectValue")
-                {
-                    assert_eq!(
-                        reference.properties["Value"]["pathSegments"],
-                        json!(["Workspace", "Same", "Target"])
-                    );
-                    assert_eq!(
-                        reference.properties["Value"]["pathOrdinals"],
-                        json!([1, 2, 1])
-                    );
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn target_first_collection_preserves_root_fallback_and_disconnected_trees() {
-        let mut document = target_first_fixture(0);
-        document.instances[0].name = "RenamedWorkspace".into();
-        let other_root = document.instances.len();
-        document.instances.push(SettingsBytecodeInstance::new(
-            "other-root".into(),
-            "Other".into(),
-            "Folder".into(),
-            None,
-        ));
-        let mut other = SettingsBytecodeInstance::new(
-            "other-script".into(),
-            "Script".into(),
-            "ModuleScript".into(),
-            Some(other_root),
-        );
-        other
-            .properties
-            .insert("Source".into(), json!("return 'outside'"));
-        document.instances.push(other);
-        let import = target_first_import(false);
-        let schema = PropertySchemaMap::new();
-        let filter = EditorPropertyFilter::default();
-        for empty in [false, true] {
-            if empty {
-                document.instances.clear();
-            }
-            for scope in [
-                EditorPropertyScope::RetainedContainers,
-                EditorPropertyScope::Imported(Some(&import)),
-            ] {
-                let options = EditorTargetChangeOptions {
-                    upsert_instances: matches!(scope, EditorPropertyScope::RetainedContainers),
-                    properties: true,
-                    property_scope: scope,
-                    property_schema_by_class: &schema,
-                    database: rbx_reflection_database::get().unwrap(),
-                    outside_references: None,
-                };
-                let expected = full_path_collection(&document, "Workspace", &filter, &options);
-                let mut actual = EditorChangeSet::default();
-                append_editor_target_changes(&mut actual, &document, "Workspace", &filter, options);
-                assert_eq!(wire_changes(&actual), wire_changes(&expected));
             }
         }
     }

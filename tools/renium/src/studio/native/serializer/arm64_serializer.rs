@@ -312,6 +312,47 @@ mod tests {
     }
 
     #[test]
+    fn factory_requires_allocator_forwarding_and_shared_owner_result() {
+        for (base, size, saved) in [
+            (0x4000u64, 416u32, [19, 20, 21, 22, 23]),
+            (0x1_0040_0000, 616, [24, 25, 26, 27, 28]),
+        ] {
+            let [out, heap, path, model, direct] = saved;
+            let ctor = base + 0x1500;
+            let alloc = base - 0x2000;
+            let mut words = vec![
+                mov(out, 8),
+                mov(path, 1),
+                mov(model, 2),
+                mov(direct, 3),
+                0x5280_0000 | size << 5,
+                call(base + 20, alloc),
+                mov(heap, 0),
+                mov(1, path),
+                mov(2, model),
+                mov(3, direct),
+                call(base + 40, ctor),
+                add(1, heap, 24),
+                0xa900_0000 | heap << 10 | out << 5 | 1,
+                0xd65f_03c0,
+            ];
+            assert!(factory(&encoded(&words), base, ctor, alloc));
+            assert!(!factory(&encoded(&words), base, ctor, alloc + 4));
+            words[9] = mov(3, model);
+            assert!(!factory(&encoded(&words), base, ctor, alloc));
+            words[9] = mov(3, direct);
+            words[11] = add(1, heap, 32);
+            assert!(!factory(&encoded(&words), base, ctor, alloc));
+            words[11] = add(1, heap, 24);
+            // An indirect call can destroy the forwarded arguments even if
+            // the allocated receiver is restored afterwards.
+            words.splice(10..10, [0xd63f_0200, mov(0, heap)]);
+            words[12] = call(base + 48, ctor);
+            assert!(!factory(&encoded(&words), base, ctor, alloc));
+        }
+    }
+
+    #[test]
     fn save_graph_survives_relocation_and_unrelated_functions() {
         for base in [0x1000, 0x1_0080_0000] {
             let starts = [base, base + 0x200, base + 0x500, base + 0x900, base + 0xa00];
@@ -355,47 +396,6 @@ mod tests {
             // Same graph, wrong receiver ABI.
             bytes[16..20].copy_from_slice(&add(0, 22, 8).to_le_bytes());
             assert_eq!(execute(&bytes), None);
-        }
-    }
-
-    #[test]
-    fn factory_requires_allocator_forwarding_and_shared_owner_result() {
-        for (base, size, saved) in [
-            (0x4000u64, 416u32, [19, 20, 21, 22, 23]),
-            (0x1_0040_0000, 616, [24, 25, 26, 27, 28]),
-        ] {
-            let [out, heap, path, model, direct] = saved;
-            let ctor = base + 0x1500;
-            let alloc = base - 0x2000;
-            let mut words = vec![
-                mov(out, 8),
-                mov(path, 1),
-                mov(model, 2),
-                mov(direct, 3),
-                0x5280_0000 | size << 5,
-                call(base + 20, alloc),
-                mov(heap, 0),
-                mov(1, path),
-                mov(2, model),
-                mov(3, direct),
-                call(base + 40, ctor),
-                add(1, heap, 24),
-                0xa900_0000 | heap << 10 | out << 5 | 1,
-                0xd65f_03c0,
-            ];
-            assert!(factory(&encoded(&words), base, ctor, alloc));
-            assert!(!factory(&encoded(&words), base, ctor, alloc + 4));
-            words[9] = mov(3, model);
-            assert!(!factory(&encoded(&words), base, ctor, alloc));
-            words[9] = mov(3, direct);
-            words[11] = add(1, heap, 32);
-            assert!(!factory(&encoded(&words), base, ctor, alloc));
-            words[11] = add(1, heap, 24);
-            // An indirect call can destroy the forwarded arguments even if
-            // the allocated receiver is restored afterwards.
-            words.splice(10..10, [0xd63f_0200, mov(0, heap)]);
-            words[12] = call(base + 48, ctor);
-            assert!(!factory(&encoded(&words), base, ctor, alloc));
         }
     }
 

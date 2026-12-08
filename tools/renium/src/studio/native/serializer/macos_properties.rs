@@ -1842,119 +1842,6 @@ fn discover_property(
     Ok(prepared)
 }
 
-#[cfg(test)]
-#[test]
-#[ignore]
-fn live_function_dispatch() -> Result<()> {
-    let pid = std::env::var("RENIUM_INSPECT_PID")?.parse()?;
-    let title = std::env::var("RENIUM_INSPECT_TITLE")?;
-    let mut native = prepare_property(
-        pid,
-        &title,
-        &["HttpRbxApiService".into()],
-        &[],
-        "Name",
-        Duration::from_secs(3),
-    )?;
-    native.memory.deadline = Instant::now() + Duration::from_secs(30);
-    for _ in 0..2 {
-        for name in [
-            "GetDocumentationUrl",
-            "GetAsync",
-            "GetAsyncFullUrl",
-            "PostAsync",
-            "PostAsyncFullUrl",
-        ] {
-            let mut arguments = vec![serde_json::json!(if name.ends_with("FullUrl") {
-                "https://apis.roblox.com/"
-            } else if name.ends_with("Async") {
-                "/Folder"
-            } else {
-                "Folder"
-            })];
-            if name.starts_with("Post") {
-                arguments.push(serde_json::json!(""));
-            }
-            native.prepare_function(pid, &title, name, &arguments)?;
-        }
-    }
-    Ok(())
-}
-
-#[test]
-fn arm_vector_setter_preserves_stack_identity_across_zero_initialization() {
-    // Actual Vector3 text setter: parse into a zero-initialized stack value,
-    // pass that value to the binding, then return the parser's success flag.
-    let words: [u32; 26] = [
-        0xd10103ff, 0xa90157f6, 0xa9024ff4, 0xa9037bfd, 0x9100c3fd, 0xaa0103f3, 0xaa0003f5,
-        0xf90003ff, 0xb9000bff, 0x910003e1, 0xaa0203e0, 0x95234daa, 0xaa0003f4, 0x340000e0,
-        0xf9404aa0, 0xf9400008, 0xf9401508, 0x910003e2, 0xaa1303e1, 0xd63f0100, 0xaa1403e0,
-        0xa9437bfd, 0xa9424ff4, 0xa94157f6, 0x910103ff, 0xd65f03c0,
-    ];
-    let decode = |words: &[u32], field| {
-        binding_call(
-            &words
-                .iter()
-                .flat_map(|word| word.to_le_bytes())
-                .collect::<Vec<_>>(),
-            &[field],
-            CallKind::Setter,
-        )
-    };
-    for field in [128, 144, 256] {
-        let mut relocated = words;
-        relocated[14] = 0xf94002a0 | ((field as u32 / 8) << 10);
-        assert_eq!(decode(&relocated, field), Some((field, 40)));
-    }
-    for (index, replacement) in [
-        (8, 0x110023ff),  // ADD WSP actually writes the stack pointer.
-        (10, 0xaa0303e0), // Parser receives a different input.
-        (17, 0xaa1403e2), // Setter receives the status, not parsed storage.
-        (20, 0xaa1603e0), // Function does not return the parse result.
-    ] {
-        let mut invalid = words;
-        invalid[index] = replacement;
-        assert_eq!(decode(&invalid, 144), None, "invalid setter at {index}");
-    }
-}
-
-#[test]
-fn arm_enum_setter_preserves_stack_identity_across_flag_only_compares() {
-    // Verified LightingStyle text-setter instructions. The enum parser writes
-    // stack storage before the binding setter consumes it.
-    let words: [u32; 30] = [
-        0xd10103ff, 0xa90157f6, 0xa9024ff4, 0xa9037bfd, 0x9100c3fd, 0xaa0103f3, 0xaa0003f4,
-        0xf9405400, 0x39c05c48, 0xf9400049, 0x7100011f, // cmp w8,#0 (Rd=31 means WZR, not SP)
-        0x9a82b121, 0x910023e2, 0x94a8cd4d, 0xaa0003f5, 0x34000120, 0xb9400be8, 0xb9000fe8,
-        0xf9404e80, 0xf9400008, 0xf9401508, 0x910033e2, 0xaa1303e1, 0xd63f0100, 0xaa1503e0,
-        0xa9437bfd, 0xa9424ff4, 0xa94157f6, 0x910103ff, 0xd65f03c0,
-    ];
-    let decode = |words: &[u32], field| {
-        binding_call(
-            &words
-                .iter()
-                .flat_map(|word| word.to_le_bytes())
-                .collect::<Vec<_>>(),
-            &[field],
-            CallKind::Setter,
-        )
-    };
-    for field in [128, 152, 256] {
-        let mut relocated = words;
-        relocated[18] = 0xf9400280 | ((field as u32 / 8) << 10);
-        assert_eq!(decode(&relocated, field), Some((field, 40)));
-    }
-    for (index, replacement) in [
-        (10, 0x110003ff), // untracked add to WSP must still invalidate SP
-        (11, 0x9a80b121), // one string arm no longer carries the input
-        (24, 0xaa1703e0), // returned value is not the parse result
-    ] {
-        let mut invalid = words;
-        invalid[index] = replacement;
-        assert_eq!(decode(&invalid, 152), None);
-    }
-}
-
 #[test]
 fn arm_text_getter_accepts_only_a_complete_returned_string_copy() {
     let words: [u32; 15] = [
@@ -2080,45 +1967,75 @@ fn batched_members_preserve_name_layouts_unreadable_entries_and_ambiguity() {
 }
 
 #[test]
-fn arm_reflection_discovery_tracks_relocated_fields_slots_and_registers() {
-    let mov = |dst: u32, source: u32| 0xaa0003e0 | source << 16 | dst;
-    let ldr = |dst: u32, base: u32, offset: u32| 0xf9400000 | (offset / 8) << 10 | base << 5 | dst;
-    for (field, slot, scratch) in [(0x90, 0x20, 9), (0xb0, 0x38, 14), (0x68, 0x48, 16)] {
-        let words = [
-            mov(19, 8),
-            ldr(0, 0, field),
-            ldr(scratch, 0, 0),
-            ldr(scratch, scratch, slot),
-            0xd63f0000 | scratch << 5,
-            mov(8, 19),
-            0x14000008,
-        ];
-        let code = words
-            .iter()
-            .flat_map(|w| w.to_le_bytes())
-            .collect::<Vec<_>>();
-        assert_eq!(
-            binding_call(&code, &[field as usize], CallKind::Text),
-            Some((field as usize, slot as usize))
-        );
-        assert_eq!(binding_call(&code, &[], CallKind::Text), None);
-        assert_eq!(
-            binding_call(&code[..code.len() - 4], &[field as usize], CallKind::Text),
-            None
-        );
-        let mut wrong = words;
-        wrong[1] = ldr(0, 1, field); // Field from instance is not a descriptor binding.
-        let code = wrong
-            .iter()
-            .flat_map(|w| w.to_le_bytes())
-            .collect::<Vec<_>>();
-        assert_eq!(binding_call(&code, &[field as usize], CallKind::Text), None);
-        wrong = words;
-        wrong[5] = mov(8, 20); // Result is not returned through the original output argument.
-        let code = wrong
-            .iter()
-            .flat_map(|w| w.to_le_bytes())
-            .collect::<Vec<_>>();
-        assert_eq!(binding_call(&code, &[field as usize], CallKind::Text), None);
+fn arm_vector_setter_preserves_stack_identity_across_zero_initialization() {
+    // Actual Vector3 text setter: parse into a zero-initialized stack value,
+    // pass that value to the binding, then return the parser's success flag.
+    let words: [u32; 26] = [
+        0xd10103ff, 0xa90157f6, 0xa9024ff4, 0xa9037bfd, 0x9100c3fd, 0xaa0103f3, 0xaa0003f5,
+        0xf90003ff, 0xb9000bff, 0x910003e1, 0xaa0203e0, 0x95234daa, 0xaa0003f4, 0x340000e0,
+        0xf9404aa0, 0xf9400008, 0xf9401508, 0x910003e2, 0xaa1303e1, 0xd63f0100, 0xaa1403e0,
+        0xa9437bfd, 0xa9424ff4, 0xa94157f6, 0x910103ff, 0xd65f03c0,
+    ];
+    let decode = |words: &[u32], field| {
+        binding_call(
+            &words
+                .iter()
+                .flat_map(|word| word.to_le_bytes())
+                .collect::<Vec<_>>(),
+            &[field],
+            CallKind::Setter,
+        )
+    };
+    for field in [128, 144, 256] {
+        let mut relocated = words;
+        relocated[14] = 0xf94002a0 | ((field as u32 / 8) << 10);
+        assert_eq!(decode(&relocated, field), Some((field, 40)));
+    }
+    for (index, replacement) in [
+        (8, 0x110023ff),  // ADD WSP actually writes the stack pointer.
+        (10, 0xaa0303e0), // Parser receives a different input.
+        (17, 0xaa1403e2), // Setter receives the status, not parsed storage.
+        (20, 0xaa1603e0), // Function does not return the parse result.
+    ] {
+        let mut invalid = words;
+        invalid[index] = replacement;
+        assert_eq!(decode(&invalid, 144), None, "invalid setter at {index}");
+    }
+}
+
+#[test]
+fn arm_enum_setter_preserves_stack_identity_across_flag_only_compares() {
+    // Verified LightingStyle text-setter instructions. The enum parser writes
+    // stack storage before the binding setter consumes it.
+    let words: [u32; 30] = [
+        0xd10103ff, 0xa90157f6, 0xa9024ff4, 0xa9037bfd, 0x9100c3fd, 0xaa0103f3, 0xaa0003f4,
+        0xf9405400, 0x39c05c48, 0xf9400049, 0x7100011f, // cmp w8,#0 (Rd=31 means WZR, not SP)
+        0x9a82b121, 0x910023e2, 0x94a8cd4d, 0xaa0003f5, 0x34000120, 0xb9400be8, 0xb9000fe8,
+        0xf9404e80, 0xf9400008, 0xf9401508, 0x910033e2, 0xaa1303e1, 0xd63f0100, 0xaa1503e0,
+        0xa9437bfd, 0xa9424ff4, 0xa94157f6, 0x910103ff, 0xd65f03c0,
+    ];
+    let decode = |words: &[u32], field| {
+        binding_call(
+            &words
+                .iter()
+                .flat_map(|word| word.to_le_bytes())
+                .collect::<Vec<_>>(),
+            &[field],
+            CallKind::Setter,
+        )
+    };
+    for field in [128, 152, 256] {
+        let mut relocated = words;
+        relocated[18] = 0xf9400280 | ((field as u32 / 8) << 10);
+        assert_eq!(decode(&relocated, field), Some((field, 40)));
+    }
+    for (index, replacement) in [
+        (10, 0x110003ff), // untracked add to WSP must still invalidate SP
+        (11, 0x9a80b121), // one string arm no longer carries the input
+        (24, 0xaa1703e0), // returned value is not the parse result
+    ] {
+        let mut invalid = words;
+        invalid[index] = replacement;
+        assert_eq!(decode(&invalid, 152), None);
     }
 }

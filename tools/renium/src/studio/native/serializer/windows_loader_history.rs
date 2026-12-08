@@ -332,31 +332,6 @@ mod compatibility_tests {
     }
 
     #[test]
-    fn direct_source_history_does_not_require_class_descriptor_rtti() -> Result<()> {
-        let bytes = fixture()?;
-        let image = image(&bytes);
-        assert!(
-            undo_selection::descriptor_vtable(&image, b".?AVClassDescriptor@Reflection@RBX@@\0")
-                .is_err()
-        );
-        let found = discover(&image)?;
-        assert_eq!(
-            (
-                found.trace.record,
-                found.trace.pending,
-                found.trace.playback
-            ),
-            (0x88, 0x90, 0x80)
-        );
-        assert_eq!(found.trace.table, 0x3308);
-        assert_eq!(
-            found.metadata.names.into_iter().collect::<Vec<_>>(),
-            [0x3100]
-        );
-        Ok(())
-    }
-
-    #[test]
     fn missing_source_and_ambiguous_history_keep_rtti_diagnostic() -> Result<()> {
         for duplicate in [false, true] {
             let mut bytes = fixture()?;

@@ -474,72 +474,6 @@ mod tests {
     }
 
     #[test]
-    fn signal_append_distinguishes_node_and_connection_arguments() -> Result<()> {
-        assert_eq!(
-            append_abi(
-                &instructions("488BD7498B8E00070000"),
-                Register::R14,
-                0x700,
-                Register::RDI
-            )?,
-            AppendAbi::Node
-        );
-        for (code, field) in [
-            ("488D542440498B8E30070000", 0x730),
-            ("488D55D0498B8E98090000", 0x998),
-        ] {
-            assert_eq!(
-                append_abi(&instructions(code), Register::R14, field, Register::R8)?,
-                AppendAbi::Connection
-            );
-            assert!(append_abi(&instructions(code), Register::R15, field, Register::R8).is_err());
-            assert!(
-                append_abi(&instructions(code), Register::R14, field + 8, Register::R8).is_err()
-            );
-            assert!(append_abi(&instructions(code), Register::R14, field, Register::R9).is_err());
-        }
-        for code in [
-            "",
-            "488B542440498B8E30070000",
-            "488D542440498B9630070000",
-            "488D543840498B8E30070000",
-        ] {
-            assert!(append_abi(&instructions(code), Register::R14, 0x730, Register::R8).is_err());
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn relay_discovers_member_field_and_shared_instance_argument() -> Result<()> {
-        let original = "488BF2488BE9488B014889442420488B4108488944242848638D900000004803CE488D542420E800010000";
-        let (field, target) = relay_call(&instructions(original))?;
-        assert_eq!(field, 0x90);
-        assert_eq!(target, 0x112b);
-        let moved = original
-            .replace("8D90000000", "8DB0000000")
-            .replace("442420", "442440")
-            .replace("442428", "442448")
-            .replace("542420", "542440");
-        assert_eq!(relay_call(&instructions(&moved))?, (0xb0, target));
-        for (from, to) in [
-            ("488BF2", "488BF1"),         // instance no longer comes from RDX
-            ("488BE9", "488BEA"),         // descriptor no longer comes from RCX
-            ("8D90000000", "8D91000000"), // unaligned descriptor member
-            ("488B4108", "488B4110"),     // not the shared owner's second word
-            ("4889442428", "4889442430"), // incomplete shared pair
-            ("488D542420", "488D542428"), // dispatch points at the owner
-            ("4803CE", "4803CF"),         // wrong signal receiver
-        ] {
-            assert!(
-                relay_call(&instructions(&original.replace(from, to))).is_err(),
-                "accepted {from}"
-            );
-        }
-        assert!(relay_call(&instructions(&format!("{original}{original}"))).is_err());
-        Ok(())
-    }
-
-    #[test]
     fn connection_append_requires_output_and_both_owner_references() {
         let original = "498BF84C8BF2488BF1F0FF0748897E0849893EF0FF4704498BC6C3";
         assert!(connection_append_contract(&instructions(original)));
@@ -602,6 +536,72 @@ mod tests {
             status.success(),
             "signal append ownership test failed: {status}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn signal_append_distinguishes_node_and_connection_arguments() -> Result<()> {
+        assert_eq!(
+            append_abi(
+                &instructions("488BD7498B8E00070000"),
+                Register::R14,
+                0x700,
+                Register::RDI
+            )?,
+            AppendAbi::Node
+        );
+        for (code, field) in [
+            ("488D542440498B8E30070000", 0x730),
+            ("488D55D0498B8E98090000", 0x998),
+        ] {
+            assert_eq!(
+                append_abi(&instructions(code), Register::R14, field, Register::R8)?,
+                AppendAbi::Connection
+            );
+            assert!(append_abi(&instructions(code), Register::R15, field, Register::R8).is_err());
+            assert!(
+                append_abi(&instructions(code), Register::R14, field + 8, Register::R8).is_err()
+            );
+            assert!(append_abi(&instructions(code), Register::R14, field, Register::R9).is_err());
+        }
+        for code in [
+            "",
+            "488B542440498B8E30070000",
+            "488D542440498B9630070000",
+            "488D543840498B8E30070000",
+        ] {
+            assert!(append_abi(&instructions(code), Register::R14, 0x730, Register::R8).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn relay_discovers_member_field_and_shared_instance_argument() -> Result<()> {
+        let original = "488BF2488BE9488B014889442420488B4108488944242848638D900000004803CE488D542420E800010000";
+        let (field, target) = relay_call(&instructions(original))?;
+        assert_eq!(field, 0x90);
+        assert_eq!(target, 0x112b);
+        let moved = original
+            .replace("8D90000000", "8DB0000000")
+            .replace("442420", "442440")
+            .replace("442428", "442448")
+            .replace("542420", "542440");
+        assert_eq!(relay_call(&instructions(&moved))?, (0xb0, target));
+        for (from, to) in [
+            ("488BF2", "488BF1"),         // instance no longer comes from RDX
+            ("488BE9", "488BEA"),         // descriptor no longer comes from RCX
+            ("8D90000000", "8D91000000"), // unaligned descriptor member
+            ("488B4108", "488B4110"),     // not the shared owner's second word
+            ("4889442428", "4889442430"), // incomplete shared pair
+            ("488D542420", "488D542428"), // dispatch points at the owner
+            ("4803CE", "4803CF"),         // wrong signal receiver
+        ] {
+            assert!(
+                relay_call(&instructions(&original.replace(from, to))).is_err(),
+                "accepted {from}"
+            );
+        }
+        assert!(relay_call(&instructions(&format!("{original}{original}"))).is_err());
         Ok(())
     }
 }

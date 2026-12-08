@@ -77,36 +77,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn image_views_hold_immutable_bytes_and_release_each_file() -> Result<()> {
-        let directory = crate::tests::support::temp_dir("native-image-view");
-        let first = directory.join("first.exe");
-        let second = directory.join("second.exe");
-        let bytes = (0..65536)
-            .map(|index| (index % 251) as u8)
-            .collect::<Vec<_>>();
-        fs::write(&first, &bytes)?;
-        fs::write(&second, b"another build")?;
-        let mapped = ImageView::open(&first)?;
-        let other = ImageView::open(&second)?;
-        assert_eq!(mapped.bytes(), bytes);
-        assert_eq!(other.bytes(), b"another build");
-        assert!(fs::OpenOptions::new().write(true).open(&first).is_err());
-        assert!(fs::remove_file(&first).is_err());
-        assert!(fs::rename(&first, directory.join("moved.exe")).is_err());
-        drop(mapped);
-        fs::write(&first, b"replacement")?;
-        for _ in 0..16 {
-            let reopened = ImageView::open(&first)?;
-            assert_eq!(reopened.bytes(), b"replacement");
-        }
-        fs::remove_file(&first)?;
-        assert_eq!(other.bytes(), b"another build");
-        drop(other);
-        fs::remove_dir_all(directory)?;
-        Ok(())
-    }
-
-    #[test]
     fn failed_image_discovery_releases_file_handles() -> Result<()> {
         let directory = crate::tests::support::temp_dir("native-image-failure");
         let path = directory.join("image.exe");

@@ -523,72 +523,6 @@ fn prepare_model_function(
 mod tests {
     use super::*;
     #[test]
-    fn root_lookup_ignores_unreadable_unrelated_labels() -> Result<()> {
-        // Synthetic objects in this test process exercise the real memory
-        // readers and resolve_paths. No Studio process or installed layout.
-        let string = |text: &str| {
-            let mut bytes = Box::new([0u8; 32]);
-            bytes[..text.len()].copy_from_slice(text.as_bytes());
-            bytes[16..24].copy_from_slice(&(text.len() as u64).to_le_bytes());
-            bytes[24..32].copy_from_slice(&15u64.to_le_bytes());
-            bytes
-        };
-        let class = string("Workspace");
-        let label = string("ordinary");
-        let descriptor = Box::new([0usize, class.as_ptr() as usize]);
-        let service = Box::new([descriptor.as_ptr() as usize, 0]);
-        let ordinary = Box::new([0usize, label.as_ptr() as usize]);
-        let unreadable = Box::new([0usize; 2]);
-        let model = ActiveDataModel {
-            outer: 0,
-            owner: 0,
-            roots: [&unreadable, &service, &ordinary]
-                .into_iter()
-                .map(|row| SharedEntry {
-                    instance: row.as_ptr() as usize,
-                    owner: 0,
-                })
-                .collect(),
-            layout: InstanceLayout {
-                class_descriptor: 0,
-                name: 8,
-                data_model_instance: 0,
-                self_pointer: 0,
-                children: 0,
-            },
-        };
-        let memory = ProcessMemory::open_read_only(std::process::id())?;
-        for (name, expected) in [
-            ("Workspace", service.as_ptr() as usize),
-            ("ordinary", ordinary.as_ptr() as usize),
-        ] {
-            let names = vec![name.to_string()];
-            let found = resolve_paths(
-                &memory,
-                &model,
-                &[NativePropertyPath {
-                    segments: &names,
-                    ordinals: &[1],
-                }],
-                Instant::now() + Duration::from_secs(1),
-            )?;
-            assert_eq!(found[0][0].instance, expected);
-        }
-        assert!(
-            resolve_paths(
-                &memory,
-                &model,
-                &[NativePropertyPath {
-                    segments: &["missing".into()],
-                    ordinals: &[1]
-                }],
-                Instant::now() + Duration::from_secs(1)
-            )
-            .is_err()
-        );
-        Ok(())
-    }
-    #[test]
     fn batch_paths_scan_shared_ancestors_once_and_require_exact_ordinals() -> Result<()> {
         let names = vec!["Workspace".into(), "same".into(), "leaf".into()];
         let first = vec![1, 1, 1];
@@ -666,6 +600,73 @@ mod tests {
                 Instant::now() + Duration::from_secs(1),
                 |_| Ok(vec![entry(1)]),
                 |_| bail!("hierarchy changed")
+            )
+            .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn root_lookup_ignores_unreadable_unrelated_labels() -> Result<()> {
+        // Synthetic objects in this test process exercise the real memory
+        // readers and resolve_paths. No Studio process or installed layout.
+        let string = |text: &str| {
+            let mut bytes = Box::new([0u8; 32]);
+            bytes[..text.len()].copy_from_slice(text.as_bytes());
+            bytes[16..24].copy_from_slice(&(text.len() as u64).to_le_bytes());
+            bytes[24..32].copy_from_slice(&15u64.to_le_bytes());
+            bytes
+        };
+        let class = string("Workspace");
+        let label = string("ordinary");
+        let descriptor = Box::new([0usize, class.as_ptr() as usize]);
+        let service = Box::new([descriptor.as_ptr() as usize, 0]);
+        let ordinary = Box::new([0usize, label.as_ptr() as usize]);
+        let unreadable = Box::new([0usize; 2]);
+        let model = ActiveDataModel {
+            outer: 0,
+            owner: 0,
+            roots: [&unreadable, &service, &ordinary]
+                .into_iter()
+                .map(|row| SharedEntry {
+                    instance: row.as_ptr() as usize,
+                    owner: 0,
+                })
+                .collect(),
+            layout: InstanceLayout {
+                class_descriptor: 0,
+                name: 8,
+                data_model_instance: 0,
+                self_pointer: 0,
+                children: 0,
+            },
+        };
+        let memory = ProcessMemory::open_read_only(std::process::id())?;
+        for (name, expected) in [
+            ("Workspace", service.as_ptr() as usize),
+            ("ordinary", ordinary.as_ptr() as usize),
+        ] {
+            let names = vec![name.to_string()];
+            let found = resolve_paths(
+                &memory,
+                &model,
+                &[NativePropertyPath {
+                    segments: &names,
+                    ordinals: &[1],
+                }],
+                Instant::now() + Duration::from_secs(1),
+            )?;
+            assert_eq!(found[0][0].instance, expected);
+        }
+        assert!(
+            resolve_paths(
+                &memory,
+                &model,
+                &[NativePropertyPath {
+                    segments: &["missing".into()],
+                    ordinals: &[1]
+                }],
+                Instant::now() + Duration::from_secs(1)
             )
             .is_err()
         );

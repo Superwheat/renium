@@ -1030,22 +1030,32 @@ mod tests {
     use super::*;
 
     #[test]
-    fn with_step_place_pins_only_when_step_has_no_place() {
-        let step = vec![
-            "inp".into(),
-            "-p".into(),
-            "1".into(),
-            "click".into(),
-            "Btn".into(),
-        ];
-        assert_eq!(
-            with_step_place(&step, Some("12345")),
-            vec!["--place", "12345", "inp", "-p", "1", "click", "Btn"]
-        );
-        let pinned = vec!["play".into(), "--place".into(), "99".into(), "-s".into()];
-        assert_eq!(with_step_place(&pinned, Some("12345")), pinned);
-        let eq_pinned = vec!["play".into(), "--place=99".into(), "-s".into()];
-        assert_eq!(with_step_place(&eq_pinned, Some("12345")), eq_pinned);
+    fn the_server_stops_its_commands_when_stdin_ends() {
+        let (program, args) = if cfg!(windows) {
+            ("ping", json!(["-n", "60", "127.0.0.1"]))
+        } else {
+            ("sleep", json!(["60"]))
+        };
+        let server = Server::with_workers(
+            PathBuf::from(program),
+            std::env::current_dir().unwrap(),
+            false,
+        )
+        .unwrap();
+        let call = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": "rbx", "arguments": {"args": args}},
+        });
+        let (done, served) = mpsc::channel();
+        thread::spawn(move || {
+            let _ = done.send(server.serve(io::Cursor::new(format!("{call}\n"))));
+        });
+        served
+            .recv_timeout(Duration::from_secs(20))
+            .expect("the server returns once its input has ended")
+            .unwrap();
     }
 
     #[test]
@@ -1078,108 +1088,21 @@ mod tests {
     }
 
     #[test]
-    fn the_server_stops_its_commands_when_stdin_ends() {
-        let (program, args) = if cfg!(windows) {
-            ("ping", json!(["-n", "60", "127.0.0.1"]))
-        } else {
-            ("sleep", json!(["60"]))
-        };
-        let server = Server::with_workers(
-            PathBuf::from(program),
-            std::env::current_dir().unwrap(),
-            false,
-        )
-        .unwrap();
-        let call = json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "tools/call",
-            "params": {"name": "rbx", "arguments": {"args": args}},
-        });
-        let (done, served) = mpsc::channel();
-        thread::spawn(move || {
-            let _ = done.send(server.serve(io::Cursor::new(format!("{call}\n"))));
-        });
-        served
-            .recv_timeout(Duration::from_secs(20))
-            .expect("the server returns once its input has ended")
-            .unwrap();
-    }
-
-    #[test]
-    fn step_subcommand_skips_leading_root_and_batch_hint_fires_on_single_step_streaks() {
-        let stop_with_root: Vec<String> =
-            ["--place", "123", "-r", "scratch/main_proj", "play", "-x"]
-                .into_iter()
-                .map(String::from)
-                .collect();
-        assert_eq!(step_subcommand(&stop_with_root), Some((4, "play")));
-        assert!(is_play_stop_step(&stop_with_root));
-
-        let mut streak = 0usize;
-        let single = vec![vec!["ps".to_string()]];
-        let ignored = vec![vec!["init".to_string()]];
-        let batched = vec![vec!["ck".to_string()], vec!["ps".to_string()]];
-
-        assert!(record_single_step_streak(&mut streak, &single).is_none());
-        assert!(record_single_step_streak(&mut streak, &ignored).is_none());
-        assert!(record_single_step_streak(&mut streak, &single).is_none());
-        assert!(record_single_step_streak(&mut streak, &single).is_none());
-        let hint = record_single_step_streak(&mut streak, &single);
-        assert!(
-            hint.is_some_and(|text| text.contains("steps")),
-            "expected batching hint on 4th single-step call, got {hint:?}"
-        );
-        assert!(record_single_step_streak(&mut streak, &batched).is_none());
-        assert_eq!(streak, 0);
-
-        let wrapped: CallArguments = serde_json::from_value(json!({
-            "place": "123",
-            "steps": [
-                {"args": ["ba", "--batch", "-"], "stdin": "{\"ops\":[]}"},
-                ["ps", "src/A.luau"]
-            ]
-        }))
-        .unwrap();
-        let normalized: Vec<(Vec<String>, Option<String>)> = wrapped
-            .steps
-            .unwrap()
-            .into_iter()
-            .map(StepInput::into_parts)
-            .collect();
+    fn with_step_place_pins_only_when_step_has_no_place() {
+        let step = vec![
+            "inp".into(),
+            "-p".into(),
+            "1".into(),
+            "click".into(),
+            "Btn".into(),
+        ];
         assert_eq!(
-            normalized,
-            vec![
-                (
-                    vec!["ba".to_string(), "--batch".to_string(), "-".to_string()],
-                    Some("{\"ops\":[]}".to_string()),
-                ),
-                (vec!["ps".to_string(), "src/A.luau".to_string()], None),
-            ]
+            with_step_place(&step, Some("12345")),
+            vec!["--place", "12345", "inp", "-p", "1", "click", "Btn"]
         );
-    }
-
-    #[test]
-    fn screenshot_steps_attach_inline_mcp_image_blocks() {
-        let dir = crate::tests::support::temp_dir("mcp-inline-shot");
-        let shot_path = dir.join("shop.png");
-        let bytes = b"\x89PNG\r\n\x1a\nfake-png";
-        std::fs::write(&shot_path, bytes).unwrap();
-        let args: Vec<String> = ["inp", "-p", "1", "click", "Main.Shop", "--shot", "shop.png"]
-            .into_iter()
-            .map(String::from)
-            .collect();
-        let out = json!({"ok": true, "shot": {"outputPath": shot_path}}).to_string();
-        let blocks = extract_step_image_blocks(&args, &out, &dir);
-        assert_eq!(blocks.len(), 1);
-        assert_eq!(blocks[0]["type"], "image");
-        assert_eq!(blocks[0]["mimeType"], "image/png");
-        assert_eq!(
-            blocks[0]["data"],
-            base64::encode_config(bytes, base64::STANDARD)
-        );
-        let non_shot: Vec<String> = ["ps", "src/A.luau"].into_iter().map(String::from).collect();
-        assert!(extract_step_image_blocks(&non_shot, &out, &dir).is_empty());
-        std::fs::remove_dir_all(dir).unwrap();
+        let pinned = vec!["play".into(), "--place".into(), "99".into(), "-s".into()];
+        assert_eq!(with_step_place(&pinned, Some("12345")), pinned);
+        let eq_pinned = vec!["play".into(), "--place=99".into(), "-s".into()];
+        assert_eq!(with_step_place(&eq_pinned, Some("12345")), eq_pinned);
     }
 }

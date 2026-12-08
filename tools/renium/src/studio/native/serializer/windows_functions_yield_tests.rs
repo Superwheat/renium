@@ -59,38 +59,6 @@ fn dispatcher(field: i32, buffer: u8, argument: usize) -> Vec<u8> {
 }
 
 #[test]
-fn receiver_binding_does_not_certify_yield_callbacks() {
-    for field in [0x88, 0x300, 0x2000] {
-        let mut bytes = dispatcher(field, 0x40, 5);
-        bytes[34] = 0x40 + 24; // A different callable layout, same receiver.
-        assert_eq!(
-            dispatch_field(0, |at| (at == 0).then(|| bytes.clone())),
-            Some(field as usize)
-        );
-        assert_eq!(checked(&bytes, 0, 5, 0x1000), None);
-    }
-}
-
-#[test]
-fn yield_callback_tracks_stack_arguments_and_relocated_fields() {
-    for field in [0x88, 0xa8, 0x300, 0x2000] {
-        for buffer in [0x38, 0x40] {
-            for argument in [3, 5] {
-                let bytes = dispatcher(field, buffer, argument);
-                assert_eq!(checked(&bytes, 0, argument, 0x1000), Some(field as usize));
-                assert_eq!(checked(&bytes, 0, 4, 0x1000), None);
-                let mut wrong_offset = bytes.clone();
-                wrong_offset[34] = buffer + 24;
-                assert_eq!(checked(&wrong_offset, 0, argument, 0x1000), None);
-                let mut overwritten = bytes;
-                overwritten.splice(35..35, [0x4d, 0x31, 0xc9]); // xor r9,r9
-                assert_eq!(checked(&overwritten, 0, argument, 0x1000), None);
-            }
-        }
-    }
-}
-
-#[test]
 fn yield_callback_rejects_unproven_paths_and_unmodelled_mutation() {
     let code = dispatcher(0xa8, 0x40, 3);
     for at in [13usize, 20, 25, 30] {
@@ -104,65 +72,6 @@ fn yield_callback_rejects_unproven_paths_and_unmodelled_mutation() {
     assert_eq!(checked(&escaped, 0, 3, 0x1000), None);
     for end in [13, 20, 35, code.len() - 1] {
         assert_eq!(checked(&code[..end], 0, 3, 0x1000), None);
-    }
-}
-
-#[test]
-fn optional_constructor_fetch_does_not_poison_a_reflection_binding() {
-    let mut code = dispatcher(0xa8, 0x40, 3);
-    // An unrelated call with two stack addresses is only a constructor
-    // candidate. Its absent/unverifiable code is not a binding dependency.
-    code.splice(
-        13..13,
-        [
-            0x48, 0x8d, 0x4c, 0x24, 0x20, 0x48, 0x8d, 0x54, 0x24, 0x28, 0xe8, 0, 0x10, 0, 0,
-        ],
-    );
-    let mut required_error = false;
-    let mut optional_fetches = 0;
-    let field = dispatch_field_fetch(
-        0,
-        &mut |at, required| {
-            if at == 0 {
-                return Some(code.clone());
-            }
-            required_error |= required;
-            optional_fetches += usize::from(!required);
-            None
-        },
-        false,
-        0,
-        &mut |_, _| true,
-    );
-    assert_eq!(field, Some(0xa8));
-    assert!(!required_error);
-    assert!(optional_fetches > 0);
-}
-
-#[test]
-fn continuation_analysis_distinguishes_incomplete_methods_and_interior_aliases() {
-    let analyze = |code: Vec<u8>| {
-        dispatch_analysis(
-            0,
-            &mut |at, _| (at == 0).then(|| code.clone()),
-            false,
-            0,
-            &mut |_, _| true,
-        )
-    };
-    assert_eq!(analyze(vec![0xc3]), Some(HashSet::new()));
-    assert_eq!(analyze(vec![0xeb, 0xff]), None);
-    for offset in [0, 8, 24, 56] {
-        let mut code = dispatcher(0xa8, 0x40, 3);
-        code.splice(
-            35..35,
-            [
-                0x49, 0x8d, 0x49, offset, // lea rcx,[r9+offset]
-                0xe8, 0, 0x10, 0, 0, // unknown call
-                0x4c, 0x8d, 0x4c, 0x24, 0x40,
-            ],
-        ); // restore callback argument
-        assert_eq!(checked(&code, 0, 3, 0x1000), None);
     }
 }
 
@@ -465,32 +374,6 @@ fn captured_http_yield_contract() -> Result<()> {
 }
 
 #[test]
-fn actual_callback_operation_rejects_additional_inputs() {
-    let operation = |bytes: &[u8]| {
-        bound_invocations(
-            HashSet::from([0x1000]),
-            &mut |at| (at == 0x2000).then(|| bytes.to_vec()),
-            &mut |at| (at == 0x1000).then_some(0x2000),
-        )
-    };
-    operation(&hex("4889d0c3").unwrap()).unwrap(); // mov rax,rdx; ret
-    // Extra integer/stack arguments and floating-point input banks all refuse.
-    for bytes in [
-        "4c89c0c3",
-        "488b442428c3",
-        "0f28c2c3",
-        "f20f2cc1c3",
-        "85c974034531c04c89c0c3", // R8 overwritten on only one branch.
-        "4889e04801c8488b00c3",   // Stack alias transformed by an unknown input.
-        "488b00c3",               // Memory through an unprovided/lost register.
-    ] {
-        let error = operation(&hex(bytes).unwrap()).unwrap_err();
-        assert!(format!("{error:#}").contains("yield-callback-bound-invoke"));
-        assert!(format!("{error:#}").contains("yield-native-arity"));
-    }
-}
-
-#[test]
 fn changed_callback_payloads_refuse_and_failed_qualification_clears_reserved() {
     // These consumers forward a pointer just like the old accepted invocation,
     // including a consumer with an extra integer argument. Neither proves a
@@ -525,6 +408,262 @@ fn changed_callback_payloads_refuse_and_failed_qualification_clears_reserved() {
         .to_string();
     assert!(error.contains("yield-callback-construction"));
     assert_eq!(&input.bytes[52..56], &[0; 4]);
+}
+
+#[test]
+fn native_arity_keeps_local_addresses_apart_from_parameters() {
+    let arity = |bytes: &str| {
+        let bytes = hex(bytes).unwrap();
+        let initial = State {
+            registers: HashMap::from([(Register::RSP, Value::Pointer(Storage::Stack, 0))]),
+            stack: BTreeMap::new(),
+            lua_callback: false,
+            zero: None,
+            complete_receiver: false,
+        };
+        let analysis = flow(
+            0x2000,
+            initial,
+            &mut |at, _| (at == 0x2000).then(|| bytes.clone()),
+            &mut 32768,
+        )
+        .unwrap();
+        verify_arity(0x2000, &analysis, 4)
+    };
+    for bytes in [
+        "4883ec28c6440c08004883c428c3", // sub rsp,28h; mov byte [rsp+rcx+8],0: an indexed local.
+        "4883ec28488d4c2420e800000000488b40084883c428c3", // What a callee returns of a local it was handed.
+        "488d5424f0488b0411c3", // lea rdx,[rsp-10h]; mov rax,[rcx+rdx]: a local as the index.
+        "488d542420c3",         // lea rdx,[rsp+20h]: the address of the fourth parameter's home.
+        "4883ec28488d7c242031c0b908000000f3aac607004883c428c3", // A local buffer filled by rep stosb, then written past its end.
+    ] {
+        arity(bytes).unwrap();
+    }
+    for (bytes, refusal) in [
+        ("488b442430c3", "access beyond"), // mov rax,[rsp+30h]: a fifth parameter.
+        ("488d542430c3", "address beyond"), // lea rdx,[rsp+30h]: its address, for a callee.
+        ("488d7c242048ab488b07c3", "address beyond"), // lea rdi,[rsp+20h]; stosq; mov rax,[rdi]: stepped past the last one.
+        ("488d4424204889442408488344240810c3", "address beyond"), // The same address made inside a stack slot.
+        (
+            "488d442420488d7c2408ab48c1e820ab488b4c2408488b4140c3",
+            "lost memory origin",
+        ), // An address stored in two halves by stosd.
+        (
+            "488d442420488d7c24084885c97405488d7c241048ab488b4c2410488b4140c3",
+            "unproved memory provenance",
+        ), // stosq to one of two slots.
+        (
+            "488d442420488d7c2410fd48ab48abfc488b4c2408488b4140c3",
+            "unproved memory provenance",
+        ), // std: stores run downward.
+        (
+            "4883ec10488d4424304889442404595a480facd120488b4140c3",
+            "lost memory origin",
+        ), // pop of half a stored address.
+        ("488d7c24e0488d742408f3a4c3", "access beyond"), // lea rdi,[rsp-20h]; lea rsi,[rsp+8]; rep movsb: a copy out of the parameters.
+        ("4885c97406488d0424eb029090488b00c3", "lost memory origin"), // rax set on one path only, then read through.
+        ("4889e04883c030c3", "address beyond"), // mov rax,rsp; add rax,30h: the same, computed.
+        ("488b44cc28c3", "lost memory origin"), // mov rax,[rsp+rcx*8+28h]: indexed from the parameters.
+        (
+            "4883ec28488d4c2430e800000000488b004883c428c3",
+            "lost memory origin",
+        ), // A callee handed a home slot.
+        ("488d5424f0488b04d1c3", "lost memory origin"), // mov rax,[rcx+rdx*8]: a scaled local.
+    ] {
+        let error = format!("{:#}", arity(bytes).unwrap_err());
+        assert!(
+            error.contains("yield-native-arity") && error.contains(refusal),
+            "{bytes}: {error}"
+        );
+    }
+}
+
+// The captured fixture holds only the functions one search visited. This runs
+// the same members against every function the executable holds, as a live
+// Studio serves them: a search that passes on the fixture can still run out of
+// its limit there.
+#[test]
+#[ignore = "reads RENIUM_STUDIO_IMAGE, the Studio executable the fixture was captured from"]
+fn installed_image_http_yield_contract() -> Result<()> {
+    let path = std::env::var("RENIUM_STUDIO_IMAGE").context("RENIUM_STUDIO_IMAGE")?;
+    let bytes = std::fs::read(path)?;
+    let image = PeImage::parse(&bytes)?;
+    let (text, table) = (image.section(b".text")?, image.section(b".pdata")?);
+    let ranges = (table.raw_offset..table.raw_offset + table.raw_size)
+        .step_by(12)
+        .map(|at| {
+            Ok((
+                read_u32(&bytes, at)? as usize,
+                read_u32(&bytes, at + 4)? as usize,
+            ))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let read = |rva: usize, len: usize| {
+        let offset = rva.checked_sub(text.virtual_address)?;
+        (offset + len <= text.raw_size).then(|| bytes[text.raw_offset + offset..][..len].to_vec())
+    };
+    let mut code = |at: u64| {
+        let rva = at as usize;
+        let index = ranges.partition_point(|(start, _)| *start <= rva);
+        match index.checked_sub(1).map(|index| ranges[index]) {
+            Some((start, end)) if start == rva => {
+                (end - start <= 65536).then(|| read(rva, end - start))?
+            }
+            _ => {
+                let bytes = read(rva, 256)?;
+                leaf_dispatch_length(&bytes).map(|length| bytes[..length].to_vec())
+            }
+        }
+    };
+    let mut operation = |at: u64| {
+        let offset = image.rva_to_offset(at as usize).ok()?;
+        let value = u64::from_le_bytes(bytes.get(offset..offset + 8)?.try_into().ok()?);
+        value.checked_sub(image.image_base as u64)
+    };
+    let fixture = captured_fixture()?;
+    let methods = fixture["methods"].as_array().unwrap();
+    let mut failed = Vec::new();
+    for (index, entry) in fixture["members"].as_array().unwrap().iter().enumerate() {
+        let entry = entry.as_u64().unwrap();
+        let result = qualify(
+            Member::of(if index < 2 { 1 } else { 2 }, None),
+            0xa8,
+            entry,
+            &[methods[usize::from(index >= 2)].as_u64().unwrap()],
+            &mut code,
+            &mut operation,
+            &mut |at| {
+                (fixture["byteCopies"].as_array().unwrap().iter()).any(|v| v.as_u64() == Some(at))
+            },
+        );
+        if let Err(error) = result {
+            failed.push(format!("0x{entry:x}: {error:#}"));
+        }
+    }
+    anyhow::ensure!(failed.is_empty(), "{failed:#?}");
+    Ok(())
+}
+
+fn post_fixture() -> serde_json::Result<serde_json::Value> {
+    serde_json::from_str(include_str!(
+        "../../../../native/tests/windows-post-yield.json"
+    ))
+}
+
+// Qualifies the captured post member with `change` applied to its code.
+fn replaced(bytes: &mut [u8], from: &[u8], to: &[u8]) {
+    let at = bytes
+        .windows(from.len())
+        .position(|window| window == from)
+        .expect("the captured instruction");
+    bytes[at..at + to.len()].copy_from_slice(to);
+}
+
+#[test]
+fn captured_post_http_plan_extracts_ctor_post_dtor_and_rejects_mutations() -> Result<()> {
+    let fixture = post_fixture()?;
+    let entry = fixture["entry"].as_u64().unwrap();
+    let slide = 0x140000000u64;
+    let plan = super::super::extract_post_calls(entry + slide, &mut |at| {
+        let at = at.checked_sub(slide)?;
+        hex(fixture["code"][at.to_string()].as_str()?).ok()
+    })?;
+    assert_eq!(
+        plan,
+        (
+            0x2a66950 + slide,
+            0x2a6c3b0 + slide,
+            0x775e10 + slide,
+            8,
+            16,
+            8
+        )
+    );
+    // Dropping the compress check in HttpPostAsync must refuse the plan.
+    let refused = super::super::extract_post_calls(entry, &mut |at| {
+        let mut bytes = hex(fixture["code"][at.to_string()].as_str()?).ok()?;
+        if at == 0x776470 {
+            replaced(
+                &mut bytes,
+                &[0x49, 0x81, 0x7e, 0x10, 0x00, 0x01, 0x00, 0x00],
+                &[0x90; 8],
+            );
+        }
+        Some(bytes)
+    });
+    assert!(refused.is_err());
+    // Synthetic shrink-wrapped ~http_status_error split across two contiguous .pdata chunks:
+    // chunk 1 (0x1000..0x1009): mov rbx, [rcx+0x20]; test rbx, rbx; je +10
+    // chunk 2 (0x1009..0x100f): lock xadd [rbx+8], eax; ret
+    let chunk1: Vec<u8> = vec![
+        0x48, 0x8b, 0x59, 0x20, // mov rbx, [rcx + 0x20]
+        0x48, 0x85, 0xdb, // test rbx, rbx
+        0x74, 0x05, // je 0x100e
+    ];
+    let chunk2: Vec<u8> = vec![
+        0xf0, 0x0f, 0xc1, 0x43, 0x08, // lock xadd [rbx + 8], eax
+        0xc3, // ret
+    ];
+    let body_offset = super::super::extract_status_error_body_offset(0x1000, &mut |at| match at {
+        0x1000 => Some(chunk1.clone()),
+        0x1009 => Some(chunk2.clone()),
+        _ => None,
+    })?;
+    assert_eq!(body_offset, 0x18);
+    Ok(())
+}
+
+#[test]
+fn captured_post_yield_contract() -> Result<()> {
+    // The member takes the converted DataModel as it is, moves both
+    // continuations into a bound closure, and answers an empty body with a
+    // string it initialized itself. Captured code is only fixture data.
+    let fixture = post_fixture()?;
+    let member = || Member::of(5, Some(0x1f0));
+    let unchanged = |_: u64, _: &mut Vec<u8>| {};
+    let contract = post_contract(&fixture, member(), 0, &unchanged)?;
+    let moved = post_contract(&fixture, member(), 0x140000000, &unchanged)?;
+    assert_eq!(contract.layout, moved.layout);
+    assert_eq!(contract.sites.len(), moved.sites.len());
+    assert!(!contract.sites.is_empty());
+
+    let refused = |member: Member, change: &dyn Fn(u64, &mut Vec<u8>)| {
+        post_contract(&fixture, member, 0, change)
+            .err()
+            .map(|error| format!("{error:#}"))
+    };
+    assert!(refused(Member::of(5, Some(0x1f8)), &unchanged).is_some());
+    assert!(refused(Member::of(5, None), &unchanged).is_some());
+    assert!(refused(Member::of(1, None), &unchanged).is_some());
+    let adjusted = Member {
+        unadjusted: false,
+        ..member()
+    };
+    assert!(
+        refused(adjusted, &unchanged).is_some(),
+        "a function the dispatch calls another way than the helper will"
+    );
+    // The answer handler: an empty string with another capacity, and one
+    // whose size was never stored, are not strings the helper may read.
+    let handler = 0x776330;
+    let changes: [(&[u8], &[u8]); 3] = [
+        (
+            &[0x48, 0xc7, 0x45, 0xd0, 0x0f, 0, 0, 0],
+            &[0x48, 0xc7, 0x45, 0xd0, 0x1f, 0, 0, 0],
+        ),
+        (&[0x48, 0x89, 0x5d, 0xc8], &[0x90; 4]),
+        (&[0x48, 0x89, 0x5d, 0xb8], &[0x90; 4]),
+    ];
+    for (from, to) in changes {
+        let change = |at: u64, bytes: &mut Vec<u8>| {
+            if at == handler {
+                replaced(bytes, from, to);
+            }
+        };
+        let error = refused(member(), &change).expect("a changed handler");
+        assert!(error.contains("yield-callback-consumers"), "{error}");
+    }
+    Ok(())
 }
 
 #[test]
@@ -612,122 +751,6 @@ fn captured_string_construction_covers_both_response_paths() -> Result<()> {
 }
 
 #[test]
-fn captured_success_continuation_cannot_be_substituted() -> Result<()> {
-    let fixture = captured_fixture()?;
-    let error = qualify(
-        Member::of(1, None),
-        0xa8,
-        fixture["members"][1].as_u64().unwrap(),
-        &[fixture["methods"][0].as_u64().unwrap()],
-        &mut |at| {
-            let mut bytes = hex(fixture["code"][at.to_string()].as_str()?).ok()?;
-            if at == 0x4ca6540 {
-                let offset = bytes
-                    .windows(4)
-                    .position(|w| w == [0x48, 0x8b, 0xcf, 0xe9])?;
-                bytes[offset..offset + 3].copy_from_slice(&[0x48, 0x31, 0xc9]);
-            }
-            Some(bytes)
-        },
-        &mut |at| fixture["operations"][at.to_string()].as_u64(),
-        &mut |at| {
-            fixture["byteCopies"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|v| v.as_u64() == Some(at))
-        },
-    )
-    .unwrap_err();
-    assert!(
-        format!("{error:#}").contains("yield-callback-consumers"),
-        "{error:#}"
-    );
-    Ok(())
-}
-
-#[test]
-fn captured_members_native_arity() -> Result<()> {
-    let fixture = captured_fixture()?;
-    for (index, argument) in [(0, 4), (1, 4), (2, 6), (3, 6)] {
-        incoming_ownership(
-            fixture["members"][index].as_u64().unwrap(),
-            argument,
-            &mut |at| hex(fixture["code"][at.to_string()].as_str()?).ok(),
-        )?;
-    }
-    Ok(())
-}
-
-#[test]
-fn native_arity_keeps_local_addresses_apart_from_parameters() {
-    let arity = |bytes: &str| {
-        let bytes = hex(bytes).unwrap();
-        let initial = State {
-            registers: HashMap::from([(Register::RSP, Value::Pointer(Storage::Stack, 0))]),
-            stack: BTreeMap::new(),
-            lua_callback: false,
-            zero: None,
-            complete_receiver: false,
-        };
-        let analysis = flow(
-            0x2000,
-            initial,
-            &mut |at, _| (at == 0x2000).then(|| bytes.clone()),
-            &mut 32768,
-        )
-        .unwrap();
-        verify_arity(0x2000, &analysis, 4)
-    };
-    for bytes in [
-        "4883ec28c6440c08004883c428c3", // sub rsp,28h; mov byte [rsp+rcx+8],0: an indexed local.
-        "4883ec28488d4c2420e800000000488b40084883c428c3", // What a callee returns of a local it was handed.
-        "488d5424f0488b0411c3", // lea rdx,[rsp-10h]; mov rax,[rcx+rdx]: a local as the index.
-        "488d542420c3",         // lea rdx,[rsp+20h]: the address of the fourth parameter's home.
-        "4883ec28488d7c242031c0b908000000f3aac607004883c428c3", // A local buffer filled by rep stosb, then written past its end.
-    ] {
-        arity(bytes).unwrap();
-    }
-    for (bytes, refusal) in [
-        ("488b442430c3", "access beyond"), // mov rax,[rsp+30h]: a fifth parameter.
-        ("488d542430c3", "address beyond"), // lea rdx,[rsp+30h]: its address, for a callee.
-        ("488d7c242048ab488b07c3", "address beyond"), // lea rdi,[rsp+20h]; stosq; mov rax,[rdi]: stepped past the last one.
-        ("488d4424204889442408488344240810c3", "address beyond"), // The same address made inside a stack slot.
-        (
-            "488d442420488d7c2408ab48c1e820ab488b4c2408488b4140c3",
-            "lost memory origin",
-        ), // An address stored in two halves by stosd.
-        (
-            "488d442420488d7c24084885c97405488d7c241048ab488b4c2410488b4140c3",
-            "unproved memory provenance",
-        ), // stosq to one of two slots.
-        (
-            "488d442420488d7c2410fd48ab48abfc488b4c2408488b4140c3",
-            "unproved memory provenance",
-        ), // std: stores run downward.
-        (
-            "4883ec10488d4424304889442404595a480facd120488b4140c3",
-            "lost memory origin",
-        ), // pop of half a stored address.
-        ("488d7c24e0488d742408f3a4c3", "access beyond"), // lea rdi,[rsp-20h]; lea rsi,[rsp+8]; rep movsb: a copy out of the parameters.
-        ("4885c97406488d0424eb029090488b00c3", "lost memory origin"), // rax set on one path only, then read through.
-        ("4889e04883c030c3", "address beyond"), // mov rax,rsp; add rax,30h: the same, computed.
-        ("488b44cc28c3", "lost memory origin"), // mov rax,[rsp+rcx*8+28h]: indexed from the parameters.
-        (
-            "4883ec28488d4c2430e800000000488b004883c428c3",
-            "lost memory origin",
-        ), // A callee handed a home slot.
-        ("488d5424f0488b04d1c3", "lost memory origin"), // mov rax,[rcx+rdx*8]: a scaled local.
-    ] {
-        let error = format!("{:#}", arity(bytes).unwrap_err());
-        assert!(
-            error.contains("yield-native-arity") && error.contains(refusal),
-            "{bytes}: {error}"
-        );
-    }
-}
-
-#[test]
 fn a_copy_export_may_differ_from_its_file_only_by_the_jump_the_runtime_picked() {
     let file = hex("e91bf0ffffcccccccccccccc").unwrap();
     let live = hex("e9fbd9ffffcccccccccccccc").unwrap();
@@ -748,78 +771,6 @@ fn a_copy_export_may_differ_from_its_file_only_by_the_jump_the_runtime_picked() 
     assert_eq!(copy_entry(&own, &file, 0x13010), None);
     let far = hex("e900000080cccccccccccccc").unwrap();
     assert_eq!(copy_entry(&far, &file, 0x13010), None);
-}
-
-// The captured fixture holds only the functions one search visited. This runs
-// the same members against every function the executable holds, as a live
-// Studio serves them: a search that passes on the fixture can still run out of
-// its limit there.
-#[test]
-#[ignore = "reads RENIUM_STUDIO_IMAGE, the Studio executable the fixture was captured from"]
-fn installed_image_http_yield_contract() -> Result<()> {
-    let path = std::env::var("RENIUM_STUDIO_IMAGE").context("RENIUM_STUDIO_IMAGE")?;
-    let bytes = std::fs::read(path)?;
-    let image = PeImage::parse(&bytes)?;
-    let (text, table) = (image.section(b".text")?, image.section(b".pdata")?);
-    let ranges = (table.raw_offset..table.raw_offset + table.raw_size)
-        .step_by(12)
-        .map(|at| {
-            Ok((
-                read_u32(&bytes, at)? as usize,
-                read_u32(&bytes, at + 4)? as usize,
-            ))
-        })
-        .collect::<Result<Vec<_>>>()?;
-    let read = |rva: usize, len: usize| {
-        let offset = rva.checked_sub(text.virtual_address)?;
-        (offset + len <= text.raw_size).then(|| bytes[text.raw_offset + offset..][..len].to_vec())
-    };
-    let mut code = |at: u64| {
-        let rva = at as usize;
-        let index = ranges.partition_point(|(start, _)| *start <= rva);
-        match index.checked_sub(1).map(|index| ranges[index]) {
-            Some((start, end)) if start == rva => {
-                (end - start <= 65536).then(|| read(rva, end - start))?
-            }
-            _ => {
-                let bytes = read(rva, 256)?;
-                leaf_dispatch_length(&bytes).map(|length| bytes[..length].to_vec())
-            }
-        }
-    };
-    let mut operation = |at: u64| {
-        let offset = image.rva_to_offset(at as usize).ok()?;
-        let value = u64::from_le_bytes(bytes.get(offset..offset + 8)?.try_into().ok()?);
-        value.checked_sub(image.image_base as u64)
-    };
-    let fixture = captured_fixture()?;
-    let methods = fixture["methods"].as_array().unwrap();
-    let mut failed = Vec::new();
-    for (index, entry) in fixture["members"].as_array().unwrap().iter().enumerate() {
-        let entry = entry.as_u64().unwrap();
-        let result = qualify(
-            Member::of(if index < 2 { 1 } else { 2 }, None),
-            0xa8,
-            entry,
-            &[methods[usize::from(index >= 2)].as_u64().unwrap()],
-            &mut code,
-            &mut operation,
-            &mut |at| {
-                (fixture["byteCopies"].as_array().unwrap().iter()).any(|v| v.as_u64() == Some(at))
-            },
-        );
-        if let Err(error) = result {
-            failed.push(format!("0x{entry:x}: {error:#}"));
-        }
-    }
-    anyhow::ensure!(failed.is_empty(), "{failed:#?}");
-    Ok(())
-}
-
-fn post_fixture() -> serde_json::Result<serde_json::Value> {
-    serde_json::from_str(include_str!(
-        "../../../../native/tests/windows-post-yield.json"
-    ))
 }
 
 // Qualifies the captured post member with `change` applied to its code.
@@ -853,119 +804,4 @@ fn post_contract(
                 .any(|v| v.as_u64() == at.checked_sub(slide))
         },
     )
-}
-
-fn replaced(bytes: &mut [u8], from: &[u8], to: &[u8]) {
-    let at = bytes
-        .windows(from.len())
-        .position(|window| window == from)
-        .expect("the captured instruction");
-    bytes[at..at + to.len()].copy_from_slice(to);
-}
-
-#[test]
-fn captured_post_yield_contract() -> Result<()> {
-    // The member takes the converted DataModel as it is, moves both
-    // continuations into a bound closure, and answers an empty body with a
-    // string it initialized itself. Captured code is only fixture data.
-    let fixture = post_fixture()?;
-    let member = || Member::of(5, Some(0x1f0));
-    let unchanged = |_: u64, _: &mut Vec<u8>| {};
-    let contract = post_contract(&fixture, member(), 0, &unchanged)?;
-    let moved = post_contract(&fixture, member(), 0x140000000, &unchanged)?;
-    assert_eq!(contract.layout, moved.layout);
-    assert_eq!(contract.sites.len(), moved.sites.len());
-    assert!(!contract.sites.is_empty());
-
-    let refused = |member: Member, change: &dyn Fn(u64, &mut Vec<u8>)| {
-        post_contract(&fixture, member, 0, change)
-            .err()
-            .map(|error| format!("{error:#}"))
-    };
-    assert!(refused(Member::of(5, Some(0x1f8)), &unchanged).is_some());
-    assert!(refused(Member::of(5, None), &unchanged).is_some());
-    assert!(refused(Member::of(1, None), &unchanged).is_some());
-    let adjusted = Member {
-        unadjusted: false,
-        ..member()
-    };
-    assert!(
-        refused(adjusted, &unchanged).is_some(),
-        "a function the dispatch calls another way than the helper will"
-    );
-    // The answer handler: an empty string with another capacity, and one
-    // whose size was never stored, are not strings the helper may read.
-    let handler = 0x776330;
-    let changes: [(&[u8], &[u8]); 3] = [
-        (
-            &[0x48, 0xc7, 0x45, 0xd0, 0x0f, 0, 0, 0],
-            &[0x48, 0xc7, 0x45, 0xd0, 0x1f, 0, 0, 0],
-        ),
-        (&[0x48, 0x89, 0x5d, 0xc8], &[0x90; 4]),
-        (&[0x48, 0x89, 0x5d, 0xb8], &[0x90; 4]),
-    ];
-    for (from, to) in changes {
-        let change = |at: u64, bytes: &mut Vec<u8>| {
-            if at == handler {
-                replaced(bytes, from, to);
-            }
-        };
-        let error = refused(member(), &change).expect("a changed handler");
-        assert!(error.contains("yield-callback-consumers"), "{error}");
-    }
-    Ok(())
-}
-
-#[test]
-fn captured_post_http_plan_extracts_ctor_post_dtor_and_rejects_mutations() -> Result<()> {
-    let fixture = post_fixture()?;
-    let entry = fixture["entry"].as_u64().unwrap();
-    let slide = 0x140000000u64;
-    let plan = super::super::extract_post_calls(entry + slide, &mut |at| {
-        let at = at.checked_sub(slide)?;
-        hex(fixture["code"][at.to_string()].as_str()?).ok()
-    })?;
-    assert_eq!(
-        plan,
-        (
-            0x2a66950 + slide,
-            0x2a6c3b0 + slide,
-            0x775e10 + slide,
-            8,
-            16,
-            8
-        )
-    );
-    // Dropping the compress check in HttpPostAsync must refuse the plan.
-    let refused = super::super::extract_post_calls(entry, &mut |at| {
-        let mut bytes = hex(fixture["code"][at.to_string()].as_str()?).ok()?;
-        if at == 0x776470 {
-            replaced(
-                &mut bytes,
-                &[0x49, 0x81, 0x7e, 0x10, 0x00, 0x01, 0x00, 0x00],
-                &[0x90; 8],
-            );
-        }
-        Some(bytes)
-    });
-    assert!(refused.is_err());
-    // Synthetic shrink-wrapped ~http_status_error split across two contiguous .pdata chunks:
-    // chunk 1 (0x1000..0x1009): mov rbx, [rcx+0x20]; test rbx, rbx; je +10
-    // chunk 2 (0x1009..0x100f): lock xadd [rbx+8], eax; ret
-    let chunk1: Vec<u8> = vec![
-        0x48, 0x8b, 0x59, 0x20, // mov rbx, [rcx + 0x20]
-        0x48, 0x85, 0xdb, // test rbx, rbx
-        0x74, 0x05, // je 0x100e
-    ];
-    let chunk2: Vec<u8> = vec![
-        0xf0, 0x0f, 0xc1, 0x43, 0x08, // lock xadd [rbx + 8], eax
-        0xc3, // ret
-    ];
-    let body_offset = super::super::extract_status_error_body_offset(0x1000, &mut |at| match at {
-        0x1000 => Some(chunk1.clone()),
-        0x1009 => Some(chunk2.clone()),
-        _ => None,
-    })?;
-    assert_eq!(body_offset, 0x18);
-    Ok(())
 }

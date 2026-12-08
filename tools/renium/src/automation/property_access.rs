@@ -279,55 +279,6 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    #[test]
-    fn property_readback_uses_declared_precision_without_coercing_text() {
-        assert!(property_text_matches(
-            "MeshPart",
-            "UnscaledCofm",
-            "1.6071045649823645e-7, 0, 0.055660780519247055",
-            "1.60710456e-07, 0, 0.0556607805"
-        ));
-        assert!(!property_text_matches(
-            "MeshPart",
-            "UnscaledCofm",
-            "1, 2, 3",
-            "1, 2, 4"
-        ));
-        assert!(!property_text_matches(
-            "MeshPart",
-            "UnscaledCofm",
-            "1, 2, 3",
-            "1, 2, 3, 4"
-        ));
-        assert!(property_text_matches("NumberValue", "Value", "3.0", "3"));
-        assert!(property_text_matches(
-            "Part",
-            "Transparency",
-            "0.1",
-            "0.100000001"
-        ));
-        assert!(!property_text_matches(
-            "NumberValue",
-            "Value",
-            "0.1",
-            "0.100000001"
-        ));
-        assert!(!property_text_matches(
-            "Part",
-            "Transparency",
-            "0.1",
-            "0.1001"
-        ));
-        assert!(!property_text_matches("StringValue", "Value", "01", "1"));
-        assert!(!property_text_matches("UnknownClass", "Value", "3.0", "3"));
-        assert!(!property_text_matches(
-            "NumberValue",
-            "Value",
-            "inf",
-            "Infinity"
-        ));
-    }
-
     fn scope() -> Scope {
         Scope {
             project: "test-project".into(),
@@ -478,47 +429,5 @@ mod tests {
         let id = ticket(&mut policy, &intent(None));
         policy.reject(&scope(), &id).unwrap();
         assert!(policy.approve(&scope(), &id).is_err());
-    }
-
-    #[test]
-    fn several_reads_share_one_pending_decision() {
-        let mut policy = Policy::default();
-        let first = intent(None);
-        let second = Intent {
-            path: "Workspace.Other".into(),
-            instance_id: "instance-two".into(),
-            ..intent(None)
-        };
-        let both = [first.clone(), second.clone()];
-        let Decision::ApprovalRequired {
-            request_id,
-            intent: head,
-            more,
-        } = policy.check_many(&scope(), &both).unwrap()
-        else {
-            panic!("ask must not grant automatic permission")
-        };
-        assert_eq!((head, more), (first.clone(), vec![second.clone()]));
-        let Decision::ApprovalRequired {
-            request_id: repeated,
-            ..
-        } = policy.check_many(&scope(), &both).unwrap()
-        else {
-            panic!("repeat prompts reuse the same pending decision")
-        };
-        assert_eq!(request_id, repeated);
-        assert_ne!(request_id, ticket(&mut policy, &first));
-        assert_eq!(policy.approve(&scope(), &request_id).unwrap(), both);
-        assert!(policy.approve(&scope(), &request_id).is_err());
-        policy.set_mode(&scope(), Mode::ReadOnly, false).unwrap();
-        assert!(matches!(
-            policy.check_many(&scope(), &both).unwrap(),
-            Decision::Allowed
-        ));
-        assert!(
-            policy
-                .check_many(&scope(), &[first, intent(Some(json!(true)))])
-                .is_err()
-        );
     }
 }

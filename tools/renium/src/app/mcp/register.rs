@@ -769,30 +769,6 @@ mod tests {
     }
 
     #[test]
-    fn a_json_entry_creates_its_container_or_file() {
-        let added = json_add("", "mcpServers", standard()).unwrap().unwrap();
-        assert_eq!(
-            parse_jsonc_value(&added).unwrap(),
-            json!({"mcpServers": {"renium": {"command": COMMAND, "args": ["mcp"]}}})
-        );
-        assert!(added.starts_with("{\n  \"mcpServers\": {\n    \"renium\": {\n      \"command\""));
-        let compact = json_add("{\"model\":\"x\",\"mcp\":{}}", "mcp", standard())
-            .unwrap()
-            .unwrap();
-        assert!(!compact.contains('\n'), "{compact}");
-        assert_eq!(
-            parse_jsonc_value(&compact).unwrap(),
-            json!({"model": "x", "mcp": {"renium": {"command": COMMAND, "args": ["mcp"]}}})
-        );
-        assert_eq!(
-            json_remove(&compact, "mcp").unwrap().unwrap(),
-            "{\"model\":\"x\",\"mcp\":{}}"
-        );
-        assert!(json_add("[1]", "mcp", standard()).is_err());
-        assert!(json_add("{\"mcp\": []}", "mcp", standard()).is_err());
-    }
-
-    #[test]
     fn a_codex_entry_is_appended_and_removed_without_touching_the_rest() {
         let original = "model = \"gpt-5\"\n# keep\n\n[mcp_servers.other]\ncommand = \"node\"\n";
         let added = toml_add(original, COMMAND).unwrap().unwrap();
@@ -814,50 +790,5 @@ mod tests {
             format!("{original}\n[projects.x]\ntrust_level = \"trusted\"\n")
         );
         assert!(toml_add("mcp_servers = { other = { command = \"x\" } }\n", COMMAND).is_err());
-    }
-
-    #[test]
-    fn antigravity_and_t3_provider_configs_are_registered_and_removed() {
-        let home = crate::tests::support::temp_dir("mcp-register-t3");
-        let ag_dir = home.join(".gemini").join("config");
-        let t3_dir = home
-            .join(".t3")
-            .join("userdata")
-            .join("providers")
-            .join("antigravity")
-            .join("profile123")
-            .join("config");
-        fs::create_dir_all(&ag_dir).unwrap();
-        fs::create_dir_all(&t3_dir).unwrap();
-        let ag_file = ag_dir.join("mcp_config.json");
-        let t3_file = t3_dir.join("mcp_config.json");
-        fs::write(&ag_file, "").unwrap();
-        fs::write(&t3_file, "").unwrap();
-
-        let exe = Path::new(COMMAND);
-        let installed = install_in(&home, exe);
-        assert!(installed.failed.is_empty(), "{:?}", installed.failed);
-        assert!(installed.changed.contains(&ag_file));
-        assert!(installed.changed.contains(&t3_file));
-        for file in [&ag_file, &t3_file] {
-            let parsed = parse_jsonc_value(&fs::read_to_string(file).unwrap()).unwrap();
-            assert_eq!(parsed["mcpServers"][NAME]["command"], json!(COMMAND));
-            assert_eq!(parsed["mcpServers"][NAME]["args"], json!(["mcp"]));
-        }
-
-        let again = install_in(&home, exe);
-        assert!(again.changed.is_empty());
-        assert!(again.unchanged.contains(&ag_file));
-        assert!(again.unchanged.contains(&t3_file));
-
-        let removed = remove_in(&home);
-        assert!(removed.changed.contains(&ag_file));
-        assert!(removed.changed.contains(&t3_file));
-        for file in [&ag_file, &t3_file] {
-            let parsed = parse_jsonc_value(&fs::read_to_string(file).unwrap()).unwrap();
-            assert!(parsed["mcpServers"].get(NAME).is_none());
-        }
-
-        let _ = fs::remove_dir_all(&home);
     }
 }

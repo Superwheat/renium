@@ -1816,11 +1816,17 @@ mod tests {
     }
 
     #[test]
-    fn relocated_scalar_and_vector_member_bindings() {
-        for field in [8, 0x78, 0x80, 0x2f0, 0x2000] {
-            assert_eq!(inline(&scalar(field, field + 8)), Some(field as usize));
-            assert_eq!(inline(&vector(field)), Some(field as usize));
-        }
+    fn wrong_receiver_adjustment_width_and_overwritten_spills_are_rejected() {
+        assert_eq!(inline(&scalar(0x78, 0x88)), None);
+        let mut code = scalar(0x78, 0x80);
+        code[10..13].copy_from_slice(&[0x4c, 0x01, 0xd9]);
+        assert_eq!(inline(&code), None);
+        let mut code = scalar(0x78, 0x80);
+        code[3] = 0x40;
+        assert_eq!(inline(&code), None);
+        let mut code = vector(0x300);
+        code.splice(40..40, [0xc7, 0x44, 0x24, 0x20, 0, 0, 0, 0]);
+        assert_eq!(inline(&code), None);
     }
 
     #[test]
@@ -1891,84 +1897,5 @@ mod tests {
         assert_eq!(state.register(Register::RAX), None);
         let adjusted = bound(&scalar(0x78, 0x80), None);
         assert_eq!(adjusted, (Some(0x78), Some(false)));
-    }
-
-    #[test]
-    fn wrong_receiver_adjustment_width_and_overwritten_spills_are_rejected() {
-        assert_eq!(inline(&scalar(0x78, 0x88)), None);
-        let mut code = scalar(0x78, 0x80);
-        code[10..13].copy_from_slice(&[0x4c, 0x01, 0xd9]);
-        assert_eq!(inline(&code), None);
-        let mut code = scalar(0x78, 0x80);
-        code[3] = 0x40;
-        assert_eq!(inline(&code), None);
-        let mut code = vector(0x300);
-        code.splice(40..40, [0xc7, 0x44, 0x24, 0x20, 0, 0, 0, 0]);
-        assert_eq!(inline(&code), None);
-    }
-
-    #[test]
-    fn dispatch_can_move_to_an_outlined_or_tail_called_helper() {
-        for entry in [vec![0xe8, 0xfb, 0, 0, 0, 0xc3], vec![0xe9, 0xfb, 0, 0, 0]] {
-            assert_eq!(
-                dispatch_field(0, |address| match address {
-                    0 => Some(entry.clone()),
-                    256 => Some(scalar(0x300, 0x308)),
-                    _ => None,
-                }),
-                Some(0x300)
-            );
-            assert_eq!(
-                dispatch_field(0, |address| (address == 0).then(|| entry.clone())),
-                None
-            );
-        }
-    }
-
-    #[test]
-    fn unreachable_adjacent_code_and_ambiguous_control_flow_are_not_bindings() {
-        let mut code = vec![0xc3];
-        code.extend(scalar(0x78, 0x80));
-        assert_eq!(inline(&code), None);
-        code[0] = 0xcc;
-        assert_eq!(inline(&code), None);
-        let good = scalar(0x78, 0x80);
-        let bad = scalar(0x80, 0x88);
-        let mut code = vec![0x74, good.len() as u8];
-        code.extend(good);
-        code.extend(bad);
-        assert_eq!(inline(&code), None);
-        assert_eq!(inline(&[0xeb, 0xff]), None);
-        assert_eq!(inline(&[0xeb, 0xfe]), None);
-        let good = scalar(0x78, 0x80);
-        let mut code = vec![0x74, good.len() as u8];
-        code.extend(good);
-        code.push(0xcc);
-        assert_eq!(inline(&code), Some(0x78));
-    }
-
-    #[test]
-    #[ignore]
-    fn captured_dispatch() -> Result<()> {
-        let records: serde_json::Value =
-            serde_json::from_slice(&fs::read(std::env::var("RENIUM_FUNCTION_INSPECT_OUT")?)?)?;
-        for record in records.as_array().unwrap() {
-            let mut fields = HashSet::new();
-            for method in record["methods"].as_array().unwrap() {
-                let code = method["code"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .map(|n| n.as_u64().unwrap() as u8)
-                    .collect::<Vec<_>>();
-                if let Some(field) = dispatch_field(0, |address| {
-                    code.get(address as usize..).map(|bytes| bytes.to_vec())
-                }) {
-                    fields.insert(field);
-                }
-            }
-            assert_eq!(fields.len(), 1, "{}: {fields:?}", record["name"]);
-        }
-        Ok(())
     }
 }

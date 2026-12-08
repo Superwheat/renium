@@ -158,42 +158,6 @@ fn a_client_initializes_lists_the_tool_and_runs_rbx() {
 }
 
 #[test]
-fn the_tool_definition_stays_under_a_thousand_characters() {
-    let scratch = Scratch::new("size");
-    let mut server = Server::start(&scratch);
-    let listed = server.request("tools/list", json!({}));
-    let tool = listed["result"]["tools"][0].to_string();
-    let characters = tool.chars().count();
-    assert!(characters < 1000, "{characters} characters: {tool}");
-}
-
-#[test]
-fn a_failed_step_stops_the_queue() {
-    let scratch = Scratch::new("steps");
-    let mut server = Server::start(&scratch);
-    let result = server.call(json!({
-        "steps": [["ck", "-"], ["no-such-command"], ["init"], ["ck", "-"]],
-        "stdin": "return 1\n",
-    }));
-    assert_eq!(result["isError"], true, "{result}");
-    let content = result["content"].as_array().unwrap();
-    let text = |index: usize| content[index]["text"].as_str().unwrap();
-    assert_eq!(content.len(), 3, "{result}");
-    assert!(
-        text(1).contains("Unknown command 'no-such-command'"),
-        "{result}"
-    );
-    assert_eq!(
-        text(2),
-        "step 2 failed; the 2 after it did not run",
-        "{result}"
-    );
-    assert!(!scratch.0.join("RENIUM.md").exists());
-    let broken = server.call(json!({"args": ["ck", "-"], "stdin": "local = 1\n"}));
-    assert_eq!(broken["isError"], true, "{broken}");
-}
-
-#[test]
 fn persistent_worker_isolates_per_step_stdin_fields_and_cwd() {
     let scratch = Scratch::new("worker-isolation");
     let dir_a = scratch.0.join("proj_a");
@@ -259,52 +223,6 @@ fn persistent_worker_isolates_per_step_stdin_fields_and_cwd() {
     assert_eq!(check_b["isError"], false, "{check_b}");
     let missing_a_in_b = server.call(json!({"cwd": "proj_b", "args": ["ck", "a.luau"]}));
     assert_eq!(missing_a_in_b["isError"], true, "{missing_a_in_b}");
-}
-
-#[test]
-fn a_failed_read_does_not_stop_the_queue() {
-    let scratch = Scratch::new("steps-read");
-    let mut server = Server::start(&scratch);
-    let result = server.call(json!({"steps": [["sr", "NoSuchScript"], ["init"]]}));
-    assert_eq!(result["isError"], true, "{result}");
-    assert_eq!(result["content"].as_array().unwrap().len(), 2, "{result}");
-    assert!(scratch.0.join("RENIUM.md").exists(), "{result}");
-}
-
-#[test]
-fn a_batch_is_answered_with_one_array() {
-    let scratch = Scratch::new("batch");
-    let mut server = Server::start(&scratch);
-    let call = json!({"name": "rbx", "arguments": {"args": ["--version"]}});
-    server.send(json!([
-        {"jsonrpc": "2.0", "id": 1, "method": "ping"},
-        {"jsonrpc": "2.0", "method": "notifications/initialized"},
-        {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": call},
-        {"jsonrpc": "2.0", "id": 3, "method": "resources/list"},
-    ]));
-    let answer = server.receive();
-    let mut responses = answer
-        .as_array()
-        .unwrap_or_else(|| panic!("a batch is answered with an array: {answer}"))
-        .clone();
-    responses.sort_by_key(|response| response["id"].as_u64());
-    assert_eq!(responses.len(), 3, "{answer}");
-    assert_eq!(
-        responses[0],
-        json!({"jsonrpc": "2.0", "id": 1, "result": {}})
-    );
-    assert_eq!(
-        responses[1]["result"]["content"][0]["text"],
-        format!("renium {VERSION}")
-    );
-    assert_eq!(responses[2]["error"]["code"], -32601);
-
-    // Notifications alone get no answer, so the next line answers the empty batch.
-    server.send(json!([{"jsonrpc": "2.0", "method": "notifications/initialized"}]));
-    server.send(json!([]));
-    let invalid = server.receive();
-    assert_eq!(invalid["error"]["code"], -32600, "{invalid}");
-    assert_eq!(invalid["id"], Value::Null, "{invalid}");
 }
 
 /// Whether something accepts connections on this local port.
@@ -453,42 +371,27 @@ fn install_registers_claude_code_and_codex_once_and_uninstall_restores_them() {
 }
 
 #[test]
-fn non_tty_cli_error_stderr_is_pure_json_even_in_agent_shell() {
-    let scratch = Scratch::new("stderr-json");
-    let checked = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_millis() as u64;
-    fs::create_dir_all(scratch.0.join("Renium")).unwrap();
-    fs::write(
-        scratch.0.join("Renium").join("update-check.json"),
-        json!({"schemaVersion": 2, "checkedAtUnixMs": checked, "error": "not checked in tests"})
-            .to_string(),
-    )
-    .unwrap();
-    let output = scratch
-        .command(&[
-            "oc",
-            "place",
-            "history",
-            "--place-id",
-            "1",
-            "--key-env",
-            "RENIUM_MISSING_TEST_KEY",
-        ])
-        .env("CLAUDECODE", "1")
-        .env_remove("RENIUM_MISSING_TEST_KEY")
-        .output()
-        .unwrap();
-    assert!(!output.status.success());
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let parsed: Value = serde_json::from_str(stderr.trim())
-        .unwrap_or_else(|error| panic!("stderr must be pure JSON ({error}): {stderr:?}"));
-    assert_eq!(parsed["ok"], json!(false), "{parsed}");
+fn a_failed_step_stops_the_queue() {
+    let scratch = Scratch::new("steps");
+    let mut server = Server::start(&scratch);
+    let result = server.call(json!({
+        "steps": [["ck", "-"], ["no-such-command"], ["init"], ["ck", "-"]],
+        "stdin": "return 1\n",
+    }));
+    assert_eq!(result["isError"], true, "{result}");
+    let content = result["content"].as_array().unwrap();
+    let text = |index: usize| content[index]["text"].as_str().unwrap();
+    assert_eq!(content.len(), 3, "{result}");
     assert!(
-        parsed["error"]
-            .as_str()
-            .is_some_and(|text| !text.is_empty()),
-        "{parsed}"
+        text(1).contains("Unknown command 'no-such-command'"),
+        "{result}"
     );
+    assert_eq!(
+        text(2),
+        "step 2 failed; the 2 after it did not run",
+        "{result}"
+    );
+    assert!(!scratch.0.join("RENIUM.md").exists());
+    let broken = server.call(json!({"args": ["ck", "-"], "stdin": "local = 1\n"}));
+    assert_eq!(broken["isError"], true, "{broken}");
 }

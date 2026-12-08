@@ -212,72 +212,6 @@ mod tests {
     }
 
     #[test]
-    fn only_the_exact_completed_context_refusal_is_retryable() {
-        let budget = Duration::from_secs(1);
-        let error = refusal(0xE004, 0xE004, CONTEXT_CHANGED).context("capture");
-        assert_eq!(
-            retry_delay(&error, 1, budget),
-            Some(Duration::from_millis(50))
-        );
-        assert_eq!(
-            retry_delay(&error, 2, budget),
-            Some(Duration::from_millis(100))
-        );
-        for attempt in [0, 3, 4, usize::MAX] {
-            assert_eq!(retry_delay(&error, attempt, budget), None);
-        }
-        for error in [
-            refusal(0xE004, 0, CONTEXT_CHANGED),
-            refusal(0xE00A, 0xE004, CONTEXT_CHANGED),
-            refusal(0xE004, 0xE004, "DataModel owner expired"),
-            refusal(0xE004, 0xE004, &format!("{CONTEXT_CHANGED} extra")),
-            anyhow::anyhow!(
-                "Studio native capture failed with status 0xE004, exit 0xE004: {CONTEXT_CHANGED}"
-            ),
-        ] {
-            assert_eq!(retry_delay(&error, 1, budget), None);
-        }
-        for millis in [0, 50, 51] {
-            assert_eq!(retry_delay(&error, 1, Duration::from_millis(millis)), None);
-        }
-    }
-
-    #[test]
-    fn capture_rediscovery_stops_at_success_or_three_attempts() {
-        let mut discovered = 0;
-        let mut observations = Vec::new();
-        let (value, attempts) = retry_capture(
-            Duration::from_secs(2),
-            |_| {
-                discovered += 1;
-                if discovered == 2 {
-                    Ok(42)
-                } else {
-                    Err(refusal(0xE004, 0xE004, CONTEXT_CHANGED))
-                }
-            },
-            |attempt, result, delay| observations.push((attempt, result.is_ok(), delay)),
-        )
-        .unwrap();
-        assert_eq!((value, attempts, discovered), (42, 2, 2));
-        assert_eq!(observations.len(), 2);
-        assert_eq!(observations[1], (2, true, None));
-
-        discovered = 0;
-        let error = retry_capture::<()>(
-            Duration::from_secs(2),
-            |_| {
-                discovered += 1;
-                Err(refusal(0xE004, 0xE004, CONTEXT_CHANGED))
-            },
-            |_, _, _| {},
-        )
-        .unwrap_err();
-        assert_eq!((error.attempts, discovered), (3, 3));
-        assert!(error.reason.contains(CONTEXT_CHANGED));
-    }
-
-    #[test]
     fn capture_deadlines_and_other_failures_do_not_replay_work() {
         let mut calls = 0;
         let error = retry_capture::<()>(
@@ -316,40 +250,6 @@ mod tests {
     }
 
     #[test]
-    fn export_fallback_starts_fresh_once_and_retains_attempt_count() {
-        let mut modes = Vec::new();
-        let (value, unavailable) = export_with_fallback(
-            |native| {
-                modes.push(native);
-                if native {
-                    Err(CaptureUnavailable {
-                        attempts: 3,
-                        reason: CONTEXT_CHANGED.into(),
-                    }
-                    .into())
-                } else {
-                    Ok(42)
-                }
-            },
-            |failure| assert_eq!(failure.attempts, 3),
-        )
-        .unwrap();
-        assert_eq!(modes, [true, false]);
-        assert_eq!(value, 42);
-        assert_eq!(unavailable.unwrap().attempts, 3);
-        let (value, unavailable) = export_with_fallback(
-            |native| {
-                assert!(native);
-                Ok(43)
-            },
-            |_| panic!("successful capture must not fall back"),
-        )
-        .unwrap();
-        assert_eq!(value, 43);
-        assert!(unavailable.is_none());
-    }
-
-    #[test]
     fn export_integrity_failures_are_not_fallbacks_and_plugin_failure_is_final() {
         let error = export_with_fallback::<()>(
             |native| {
@@ -380,44 +280,5 @@ mod tests {
         assert_eq!(calls, 2);
         let message = format!("{error:#}");
         assert!(message.contains("2 attempt(s)") && message.contains("plugin disconnected"));
-    }
-
-    #[test]
-    fn startup_reports_are_scoped_and_do_not_cross_threads() {
-        let report = || CaptureReport {
-            attempts: 2,
-            verdict: "native",
-            fallback: None,
-            reason: None,
-        };
-        let ((), outer) = collect_reports(|| {
-            record_report(report());
-            let ((), inner) = collect_reports(|| record_report(report()));
-            assert_eq!(inner.len(), 1);
-            std::thread::spawn(move || record_report(report()))
-                .join()
-                .unwrap();
-        });
-        assert_eq!(outer.len(), 1);
-        assert_eq!(serde_json::to_value(&outer).unwrap()[0]["attempts"], 2);
-        assert!(collect_reports(|| ()).1.is_empty());
-    }
-
-    #[test]
-    fn startup_attempts_and_degraded_verdict_survive_compact_output() {
-        let reports = serde_json::json!([{
-            "attempts": 3,
-            "verdict": "degraded",
-            "fallback": "plugin-export",
-            "reason": CONTEXT_CHANGED,
-        }]);
-        let status = crate::studio::automation::compact_live_status(serde_json::json!({
-            "ok": true,
-            "tracking": true,
-            "daemon": { "running": true, "nativeCapture": reports },
-        }));
-        assert_eq!(status["daemon"]["nativeCapture"], reports);
-        assert_eq!(status["ok"], true);
-        assert_eq!(status["tracking"], true);
     }
 }

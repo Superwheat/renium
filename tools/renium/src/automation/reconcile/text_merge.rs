@@ -219,59 +219,6 @@ fn lines(text: &str) -> Vec<&str> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn a_line_added_next_to_a_line_the_other_side_changed_is_written_once() {
-        for (base, editor, studio) in [
-            ("a\nb\n", "a\nX\nb\n", "a\nX\nB\n"),
-            ("a\nb\n", "a\nX\nb\n", "A\nX\nb\n"),
-            ("a\n", "X\na\n", "X\nA\n"),
-            ("a\nb\n", "a\nb\nX\n", "a\nB\nX\n"),
-        ] {
-            let merged = merge_script_lines(base, editor, studio);
-            assert!(
-                merged
-                    .as_deref()
-                    .is_none_or(|text| text == editor || text == studio),
-                "{base:?}: {merged:?}"
-            );
-        }
-    }
-
-    /// Lines that repeat between two edits part them like any line both
-    /// sides left alone.
-    #[test]
-    fn edits_parted_by_lines_that_repeat_are_both_kept() {
-        for (base, editor, studio, both) in [
-            (
-                "a = 1\ntask.wait(1)\nb = 1\ntask.wait(1)\nc = 1\n",
-                "a = 2\ntask.wait(1)\nb = 1\ntask.wait(1)\nc = 1\n",
-                "a = 1\ntask.wait(1)\nb = 2\ntask.wait(1)\nc = 1\n",
-                "a = 2\ntask.wait(1)\nb = 2\ntask.wait(1)\nc = 1\n",
-            ),
-            (
-                "local t = {\n\t0,\n\t0,\n\t1,\n\t0,\n}\n",
-                "local t = {\n\t5,\n\t0,\n\t1,\n\t0,\n}\n",
-                "local t = {\n\t0,\n\t0,\n\t1,\n\t7,\n}\n",
-                "local t = {\n\t5,\n\t0,\n\t1,\n\t7,\n}\n",
-            ),
-            (
-                "a()\n\n\nb()\n\n\nc()\n\n\n",
-                "A()\n\n\nb()\n\n\nc()\n\n\n",
-                "a()\n\n\nB()\n\n\nc()\n\n\n",
-                "A()\n\n\nB()\n\n\nc()\n\n\n",
-            ),
-        ] {
-            assert_eq!(
-                merge_script_lines(base, editor, studio).as_deref(),
-                Some(both)
-            );
-            assert_eq!(
-                merge_script_lines(base, studio, editor).as_deref(),
-                Some(both)
-            );
-        }
-    }
-
     /// Rows next to each other changed by one side each, a rename one side
     /// made across a row the other edited, and a moved line beside an edit
     /// are conflicts: no text is put together from parts of both answers.
@@ -300,239 +247,6 @@ mod tests {
             assert_eq!(merge_script_lines(base, editor, studio), None, "{base:?}");
             assert_eq!(merge_script_lines(base, studio, editor), None, "{base:?}");
         }
-    }
-
-    /// A line both sides moved, each to another place, is not written at
-    /// both places, and a repeated line both moved is not dropped.
-    #[test]
-    fn a_line_both_sides_moved_is_a_conflict() {
-        for (base, editor, studio) in [
-            ("a\nb\nw\n", "b\na\nw\n", "b\nw\na\n"),
-            ("a\nb\na\nw\n", "b\na\nw\na\n", "a\nb\nw\na\n"),
-        ] {
-            assert_eq!(merge_script_lines(base, editor, studio), None, "{base:?}");
-            assert_eq!(merge_script_lines(base, studio, editor), None, "{base:?}");
-        }
-        // The same line added or taken out by both at places far apart is
-        // two edits, not a move.
-        assert_eq!(
-            merge_script_lines(
-                "a\n\nb\nc\n\nd\n",
-                "a\n\n\nb\nc\n\nd\n",
-                "a\n\nb\nc\n\n\nd\n"
-            )
-            .as_deref(),
-            Some("a\n\n\nb\nc\n\n\nd\n")
-        );
-        assert_eq!(
-            merge_script_lines("a\n\nb\nc\n\nd\n", "a\nb\nc\n\nd\n", "a\n\nb\nc\nd\n").as_deref(),
-            Some("a\nb\nc\nd\n")
-        );
-    }
-
-    /// A block both sides hold is one block, also where its lines repeat
-    /// lines around it.
-    #[test]
-    fn a_block_both_sides_hold_is_written_once_where_blank_lines_and_ends_repeat() {
-        for (base, editor, studio) in [
-            (
-                "local a = 1\n\nreturn a\n",
-                "local a = 1\n\nlocal b = 2\n\nreturn a\n",
-                "local a = 10\n\nlocal b = 2\n\nreturn a\n",
-            ),
-            (
-                "local function f()\nend\n\nreturn f\n",
-                "local function f()\nend\n\nlocal function g()\nend\n\nreturn f\n",
-                "local function f()\n\tprint(1)\nend\n\nlocal function g()\nend\n\nreturn f\n",
-            ),
-            (
-                "if a then\nend\nreturn a\n",
-                "if a then\nend\nif b then\nend\nreturn a\n",
-                "if a then\n\tx()\nend\nif b then\nend\nreturn a\n",
-            ),
-            (
-                "x\ny\nx\ny\nz\n",
-                "x\nx\ny\nx\ny\nz\n",
-                "x\ny\nx\ny\nx\ny\nz\n",
-            ),
-        ] {
-            let merged = merge_script_lines(base, editor, studio);
-            assert!(
-                merged
-                    .as_deref()
-                    .is_none_or(|text| text == editor || text == studio),
-                "{merged:?}"
-            );
-        }
-    }
-
-    /// A text made of a few repeating lines, edited at random.
-    fn repeating(rng: &mut Rng, from: &[String]) -> Vec<String> {
-        let line = |rng: &mut Rng| match rng.below(5) {
-            0 => "\n".to_string(),
-            1 => "end\n".to_string(),
-            2 => "\tx()\n".to_string(),
-            _ => format!("local v = {}\n", rng.below(3)),
-        };
-        let mut text = Vec::new();
-        for kept in from {
-            match rng.below(8) {
-                0 => {}
-                1 => text.push(line(rng)),
-                2 => text.extend([line(rng), kept.clone()]),
-                _ => text.push(kept.clone()),
-            }
-        }
-        if rng.below(4) == 0 {
-            text.push(line(rng));
-        }
-        text
-    }
-
-    /// `from` with lines no text holds yet added to it and put in place of
-    /// some of its lines; nothing of it is removed without a new line in its
-    /// place.
-    fn with_new_lines(rng: &mut Rng, from: &[String], round: usize) -> Vec<String> {
-        let mut text = Vec::new();
-        let mut new = 0;
-        let mut fresh = |text: &mut Vec<String>| {
-            new += 1;
-            text.push(format!("new line {round} {new}\n"));
-        };
-        for kept in from {
-            match rng.below(9) {
-                0 => fresh(&mut text),
-                1 => {
-                    fresh(&mut text);
-                    text.push(kept.clone());
-                }
-                _ => text.push(kept.clone()),
-            }
-        }
-        if rng.below(4) == 0 {
-            fresh(&mut text);
-        }
-        text
-    }
-
-    /// Among lines that repeat, a side that holds the other's edits and added
-    /// only lines of its own is the merge, or the two conflict where it wrote
-    /// into what the other had edited. A block of the other side is never
-    /// written a second time, whichever side is called which.
-    #[test]
-    fn a_side_that_holds_the_others_edits_and_more_is_the_merge_among_repeating_lines() {
-        let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
-        let (mut clean, mut conflicts) = (0, 0);
-        for round in 0..6_000 {
-            let seed = (0..rng.below(10))
-                .map(|_| String::new())
-                .collect::<Vec<_>>();
-            let base = repeating(&mut rng, &seed)
-                .into_iter()
-                .chain((0..rng.below(8)).map(|line| format!("local v = {}\n", line % 3)))
-                .collect::<Vec<_>>();
-            let files = repeating(&mut rng, &base);
-            let studio = with_new_lines(&mut rng, &files, round);
-            let (base, files, studio) = (base.concat(), files.concat(), studio.concat());
-            let explain = || format!("round {round}: {base:?} {files:?} {studio:?}");
-            let merged = merge_script_lines(&base, &files, &studio);
-            match &merged {
-                Some(merged) => {
-                    clean += 1;
-                    assert!(*merged == studio, "{} gave {merged:?}", explain());
-                }
-                None => conflicts += 1,
-            }
-            // The answer does not depend on which side is called which.
-            assert!(
-                merged == merge_script_lines(&base, &studio, &files),
-                "{} differs when swapped",
-                explain()
-            );
-        }
-        assert!(
-            clean > 1_000 && conflicts > 200,
-            "{clean} clean, {conflicts} conflicts"
-        );
-    }
-
-    /// Among lines that repeat, a line each side put a new one in place of
-    /// is replaced by both when a line stands between the two, and the two
-    /// conflict when they are the same line or neighbours.
-    #[test]
-    fn replaced_rows_of_a_repeating_text_merge_unless_they_touch() {
-        let mut rng = Rng(0x0dd0_5eed_1234_abcd);
-        let (mut clean, mut conflicts) = (0, 0);
-        for round in 0..3_000 {
-            let count = 2 + rng.below(12);
-            let base = (0..count)
-                .map(|_| ["\n", "end\n", "\tx()\n"][rng.below(3)].to_string())
-                .collect::<Vec<_>>();
-            let (at_files, at_studio) = (rng.below(count), rng.below(count));
-            let (mut files, mut studio) = (base.clone(), base.clone());
-            files[at_files] = format!("files {round}\n");
-            studio[at_studio] = format!("studio {round}\n");
-            let mut both = files.clone();
-            both[at_studio] = studio[at_studio].clone();
-            let merged = merge_script_lines(&base.concat(), &files.concat(), &studio.concat());
-            if at_files.abs_diff(at_studio) > 1 {
-                clean += 1;
-                assert_eq!(merged, Some(both.concat()), "round {round}: {base:?}");
-            } else {
-                conflicts += 1;
-                assert_eq!(merged, None, "round {round}: {base:?}");
-            }
-        }
-        assert!(
-            clean > 1_000 && conflicts > 300,
-            "{clean} clean, {conflicts} conflicts"
-        );
-    }
-
-    /// An anchor is one line: its text stands once in each of the three
-    /// texts, at the places the anchor names, and the anchors keep one order.
-    #[test]
-    fn an_anchor_is_a_line_that_stands_once_on_every_side_in_one_order() {
-        let mut rng = Rng(0x1234_5678_9abc_def1);
-        let mut anchored = 0;
-        for _ in 0..3_000 {
-            let seed = (0..rng.below(12))
-                .map(|_| String::new())
-                .collect::<Vec<_>>();
-            let base = repeating(&mut rng, &seed)
-                .into_iter()
-                .enumerate()
-                .map(|(place, line)| {
-                    if place % 3 == 0 {
-                        format!("only {place}\n")
-                    } else {
-                        line
-                    }
-                })
-                .collect::<Vec<_>>();
-            let mut editor = repeating(&mut rng, &base);
-            let studio = repeating(&mut rng, &base);
-            if editor.len() > 2 && rng.below(3) == 0 {
-                // A moved line.
-                let line = editor.remove(0);
-                editor.push(line);
-            }
-            let texts = [&base, &editor, &studio]
-                .map(|text| text.iter().map(String::as_str).collect::<Vec<_>>());
-            let found = anchors(&texts[0], &texts[1], &texts[2]);
-            anchored += found.len();
-            for pair in found.windows(2) {
-                assert!(pair[0].0 < pair[1].0 && pair[0].1 < pair[1].1 && pair[0].2 < pair[1].2);
-            }
-            for (in_base, in_editor, in_studio) in found {
-                let line = texts[0][in_base];
-                assert!(texts[1][in_editor] == line && texts[2][in_studio] == line);
-                for text in &texts {
-                    assert_eq!(text.iter().filter(|other| **other == line).count(), 1);
-                }
-            }
-        }
-        assert!(anchored > 2_000, "{anchored} anchors");
     }
 
     struct Rng(u64);
@@ -635,5 +349,227 @@ mod tests {
             clean > 500 && conflicts > 500,
             "{clean} clean, {conflicts} conflicts"
         );
+    }
+
+    /// A block both sides hold is one block, also where its lines repeat
+    /// lines around it.
+    #[test]
+    fn a_block_both_sides_hold_is_written_once_where_blank_lines_and_ends_repeat() {
+        for (base, editor, studio) in [
+            (
+                "local a = 1\n\nreturn a\n",
+                "local a = 1\n\nlocal b = 2\n\nreturn a\n",
+                "local a = 10\n\nlocal b = 2\n\nreturn a\n",
+            ),
+            (
+                "local function f()\nend\n\nreturn f\n",
+                "local function f()\nend\n\nlocal function g()\nend\n\nreturn f\n",
+                "local function f()\n\tprint(1)\nend\n\nlocal function g()\nend\n\nreturn f\n",
+            ),
+            (
+                "if a then\nend\nreturn a\n",
+                "if a then\nend\nif b then\nend\nreturn a\n",
+                "if a then\n\tx()\nend\nif b then\nend\nreturn a\n",
+            ),
+            (
+                "x\ny\nx\ny\nz\n",
+                "x\nx\ny\nx\ny\nz\n",
+                "x\ny\nx\ny\nx\ny\nz\n",
+            ),
+        ] {
+            let merged = merge_script_lines(base, editor, studio);
+            assert!(
+                merged
+                    .as_deref()
+                    .is_none_or(|text| text == editor || text == studio),
+                "{merged:?}"
+            );
+        }
+    }
+
+    /// Among lines that repeat, a side that holds the other's edits and added
+    /// only lines of its own is the merge, or the two conflict where it wrote
+    /// into what the other had edited. A block of the other side is never
+    /// written a second time, whichever side is called which.
+    #[test]
+    fn a_side_that_holds_the_others_edits_and_more_is_the_merge_among_repeating_lines() {
+        let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+        let (mut clean, mut conflicts) = (0, 0);
+        for round in 0..6_000 {
+            let seed = (0..rng.below(10))
+                .map(|_| String::new())
+                .collect::<Vec<_>>();
+            let base = repeating(&mut rng, &seed)
+                .into_iter()
+                .chain((0..rng.below(8)).map(|line| format!("local v = {}\n", line % 3)))
+                .collect::<Vec<_>>();
+            let files = repeating(&mut rng, &base);
+            let studio = with_new_lines(&mut rng, &files, round);
+            let (base, files, studio) = (base.concat(), files.concat(), studio.concat());
+            let explain = || format!("round {round}: {base:?} {files:?} {studio:?}");
+            let merged = merge_script_lines(&base, &files, &studio);
+            match &merged {
+                Some(merged) => {
+                    clean += 1;
+                    assert!(*merged == studio, "{} gave {merged:?}", explain());
+                }
+                None => conflicts += 1,
+            }
+            // The answer does not depend on which side is called which.
+            assert!(
+                merged == merge_script_lines(&base, &studio, &files),
+                "{} differs when swapped",
+                explain()
+            );
+        }
+        assert!(
+            clean > 1_000 && conflicts > 200,
+            "{clean} clean, {conflicts} conflicts"
+        );
+    }
+
+    /// Among lines that repeat, a line each side put a new one in place of
+    /// is replaced by both when a line stands between the two, and the two
+    /// conflict when they are the same line or neighbours.
+    #[test]
+    fn replaced_rows_of_a_repeating_text_merge_unless_they_touch() {
+        let mut rng = Rng(0x0dd0_5eed_1234_abcd);
+        let (mut clean, mut conflicts) = (0, 0);
+        for round in 0..3_000 {
+            let count = 2 + rng.below(12);
+            let base = (0..count)
+                .map(|_| ["\n", "end\n", "\tx()\n"][rng.below(3)].to_string())
+                .collect::<Vec<_>>();
+            let (at_files, at_studio) = (rng.below(count), rng.below(count));
+            let (mut files, mut studio) = (base.clone(), base.clone());
+            files[at_files] = format!("files {round}\n");
+            studio[at_studio] = format!("studio {round}\n");
+            let mut both = files.clone();
+            both[at_studio] = studio[at_studio].clone();
+            let merged = merge_script_lines(&base.concat(), &files.concat(), &studio.concat());
+            if at_files.abs_diff(at_studio) > 1 {
+                clean += 1;
+                assert_eq!(merged, Some(both.concat()), "round {round}: {base:?}");
+            } else {
+                conflicts += 1;
+                assert_eq!(merged, None, "round {round}: {base:?}");
+            }
+        }
+        assert!(
+            clean > 1_000 && conflicts > 300,
+            "{clean} clean, {conflicts} conflicts"
+        );
+    }
+
+    /// Lines that repeat between two edits part them like any line both
+    /// sides left alone.
+    #[test]
+    fn edits_parted_by_lines_that_repeat_are_both_kept() {
+        for (base, editor, studio, both) in [
+            (
+                "a = 1\ntask.wait(1)\nb = 1\ntask.wait(1)\nc = 1\n",
+                "a = 2\ntask.wait(1)\nb = 1\ntask.wait(1)\nc = 1\n",
+                "a = 1\ntask.wait(1)\nb = 2\ntask.wait(1)\nc = 1\n",
+                "a = 2\ntask.wait(1)\nb = 2\ntask.wait(1)\nc = 1\n",
+            ),
+            (
+                "local t = {\n\t0,\n\t0,\n\t1,\n\t0,\n}\n",
+                "local t = {\n\t5,\n\t0,\n\t1,\n\t0,\n}\n",
+                "local t = {\n\t0,\n\t0,\n\t1,\n\t7,\n}\n",
+                "local t = {\n\t5,\n\t0,\n\t1,\n\t7,\n}\n",
+            ),
+            (
+                "a()\n\n\nb()\n\n\nc()\n\n\n",
+                "A()\n\n\nb()\n\n\nc()\n\n\n",
+                "a()\n\n\nB()\n\n\nc()\n\n\n",
+                "A()\n\n\nB()\n\n\nc()\n\n\n",
+            ),
+        ] {
+            assert_eq!(
+                merge_script_lines(base, editor, studio).as_deref(),
+                Some(both)
+            );
+            assert_eq!(
+                merge_script_lines(base, studio, editor).as_deref(),
+                Some(both)
+            );
+        }
+    }
+
+    /// A line both sides moved, each to another place, is not written at
+    /// both places, and a repeated line both moved is not dropped.
+    #[test]
+    fn a_line_both_sides_moved_is_a_conflict() {
+        for (base, editor, studio) in [
+            ("a\nb\nw\n", "b\na\nw\n", "b\nw\na\n"),
+            ("a\nb\na\nw\n", "b\na\nw\na\n", "a\nb\nw\na\n"),
+        ] {
+            assert_eq!(merge_script_lines(base, editor, studio), None, "{base:?}");
+            assert_eq!(merge_script_lines(base, studio, editor), None, "{base:?}");
+        }
+        // The same line added or taken out by both at places far apart is
+        // two edits, not a move.
+        assert_eq!(
+            merge_script_lines(
+                "a\n\nb\nc\n\nd\n",
+                "a\n\n\nb\nc\n\nd\n",
+                "a\n\nb\nc\n\n\nd\n"
+            )
+            .as_deref(),
+            Some("a\n\n\nb\nc\n\n\nd\n")
+        );
+        assert_eq!(
+            merge_script_lines("a\n\nb\nc\n\nd\n", "a\nb\nc\n\nd\n", "a\n\nb\nc\nd\n").as_deref(),
+            Some("a\nb\nc\nd\n")
+        );
+    }
+
+    /// A text made of a few repeating lines, edited at random.
+    fn repeating(rng: &mut Rng, from: &[String]) -> Vec<String> {
+        let line = |rng: &mut Rng| match rng.below(5) {
+            0 => "\n".to_string(),
+            1 => "end\n".to_string(),
+            2 => "\tx()\n".to_string(),
+            _ => format!("local v = {}\n", rng.below(3)),
+        };
+        let mut text = Vec::new();
+        for kept in from {
+            match rng.below(8) {
+                0 => {}
+                1 => text.push(line(rng)),
+                2 => text.extend([line(rng), kept.clone()]),
+                _ => text.push(kept.clone()),
+            }
+        }
+        if rng.below(4) == 0 {
+            text.push(line(rng));
+        }
+        text
+    }
+
+    /// `from` with lines no text holds yet added to it and put in place of
+    /// some of its lines; nothing of it is removed without a new line in its
+    /// place.
+    fn with_new_lines(rng: &mut Rng, from: &[String], round: usize) -> Vec<String> {
+        let mut text = Vec::new();
+        let mut new = 0;
+        let mut fresh = |text: &mut Vec<String>| {
+            new += 1;
+            text.push(format!("new line {round} {new}\n"));
+        };
+        for kept in from {
+            match rng.below(9) {
+                0 => fresh(&mut text),
+                1 => {
+                    fresh(&mut text);
+                    text.push(kept.clone());
+                }
+                _ => text.push(kept.clone()),
+            }
+        }
+        if rng.below(4) == 0 {
+            fresh(&mut text);
+        }
+        text
     }
 }

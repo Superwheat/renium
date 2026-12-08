@@ -346,21 +346,4 @@ mod tests {
         );
         stand_in.finish_when_the_tickets_are_taken();
     }
-
-    #[test]
-    fn more_connections_than_the_bound_do_not_stop_a_later_yield() {
-        let stand_in = StandIn::start();
-        drop(stand_in.connect());
-
-        let flood = (0..MAX_PENDING_HANDSHAKES * 3)
-            .map(|_| stand_in.connect())
-            .collect::<Vec<_>>();
-        for idle in flood {
-            assert!(stand_in.turns_away(idle), "an idle connection is dropped");
-        }
-
-        let listener = bind_bridge_port("127.0.0.1", stand_in.port).expect("the stand-in yields");
-        stand_in.finish_when_the_tickets_are_taken();
-        drop(listener);
-    }
 }

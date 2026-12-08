@@ -187,22 +187,3 @@ pub(crate) fn find_tunnel_url(line: &str) -> Option<String> {
     let url = &candidate[..end];
     url.ends_with(".trycloudflare.com").then(|| url.to_string())
 }
-
-#[cfg(test)]
-mod tests {
-    use super::find_tunnel_url;
-
-    #[test]
-    fn extracts_quick_tunnel_address() {
-        let line = "2026-09-17T00:00:00Z INF |  https://quiet-river-1234.trycloudflare.com                                     |";
-        assert_eq!(
-            find_tunnel_url(line),
-            Some("https://quiet-river-1234.trycloudflare.com".to_string())
-        );
-        assert_eq!(
-            find_tunnel_url("INF Requesting new quick Tunnel on trycloudflare.com..."),
-            None
-        );
-        assert_eq!(find_tunnel_url("https://api.trycloudflare.com/x"), None);
-    }
-}

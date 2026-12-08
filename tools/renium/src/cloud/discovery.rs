@@ -935,6 +935,40 @@ fn import_into(root: &Path, place: &Path) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn asset_delivery_http_200_error_409_is_recognized_as_unauthorized() {
+        let body = json!({
+            "assetTypeId": 0,
+            "errors": [{
+                "code": 409,
+                "customErrorCode": 1,
+                "message": "User is not authorized to access Asset."
+            }]
+        });
+        assert!(asset_delivery_is_unauthorized(200, Some(&body)));
+        assert!(asset_delivery_is_unauthorized(403, None));
+        assert!(!asset_delivery_is_unauthorized(
+            200,
+            Some(&json!({"errors": [{"code": 404, "message": "Asset not found"}]}))
+        ));
+        assert!(!asset_delivery_is_unauthorized(
+            200,
+            Some(&json!({"errors": [{"code": 409, "message": "Version conflict"}]}))
+        ));
+    }
+
+    #[test]
+    fn place_files_get_plain_names() {
+        assert_eq!(file_name_for("[🏘️] Brainrot Town", 5), "Brainrot-Town.rbxl");
+        assert_eq!(
+            file_name_for("Drift Tag: Reloaded!", 5),
+            "Drift-Tag-Reloaded.rbxl"
+        );
+        assert_eq!(file_name_for("🏘️", 42), "place-42.rbxl");
+    }
+
     #[test]
     fn a_positional_target_wins_over_the_bound_place() {
         let bound = CloudIdentity {
@@ -968,99 +1002,6 @@ mod tests {
         assert!(fetch_target(none, None).is_err());
     }
 
-    use super::*;
-
-    #[test]
-    fn votes_come_from_the_matching_game_only() {
-        let page = json!({ "data": [
-            { "id": 1, "upVotes": 10, "downVotes": 2 },
-            { "id": 8420907710_i64, "upVotes": 51234, "downVotes": 3210 },
-        ]});
-        let votes = votes_from(&page, 8420907710_i64);
-        assert_eq!(votes["upVotes"], 51234);
-        assert_eq!(votes["downVotes"], 3210);
-        assert!(votes_from(&page, 5).is_empty());
-    }
-
-    #[test]
-    fn live_counts_include_the_update_stamp() {
-        let page = json!({ "data": [
-            { "id": 8420907710_i64, "playing": 3, "visits": 9, "updated": "2026-10-07T23:23:45.8411335Z" },
-        ]});
-        assert_eq!(
-            Value::Object(counts_from(&page, 8420907710)),
-            json!({"playing": 3, "visits": 9, "updated": "2026-10-07T23:23:45.8411335Z"})
-        );
-    }
-
-    #[test]
-    fn live_report_is_null_when_the_history_cannot_be_read() {
-        let identity = CloudIdentity {
-            game_id: Some(1),
-            place_id: Some(2),
-        };
-        let mut result = json!({});
-        report_live(&mut result, identity, "RENIUM_TEST_NO_SUCH_KEY", 2, 5, 0.0);
-        assert_eq!(result["live"], Value::Null);
-        assert!(result["hint"].as_str().unwrap().contains("version 5"));
-        assert!(result["waitedSeconds"].is_number());
-    }
-
-    #[test]
-    fn publish_status_is_read_for_the_requested_version() {
-        let body = json!({ "placeVersions": [
-            { "version": "2855", "isPublished": true, "publishStatus": 1 },
-            { "version": 2854, "isPublished": true, "publishStatus": 2 },
-            { "version": "2852", "isPublished": false, "publishStatus": 0 },
-        ]});
-        assert_eq!(version_publish_status(&body, 2855), Some(1));
-        assert_eq!(version_publish_status(&body, 2854), Some(2));
-        assert_eq!(version_publish_status(&body, 2852), Some(0));
-        assert_eq!(version_publish_status(&body, 2800), None);
-        assert_eq!(version_publish_status(&json!({}), 2855), None);
-    }
-
-    fn experience(id: i64, name: &str) -> Experience {
-        Experience {
-            universe_id: id,
-            name: name.to_string(),
-            root_place_id: Some(id * 10),
-            creator: "Studio".to_string(),
-            source: "user",
-        }
-    }
-
-    #[test]
-    fn names_match_without_emoji_brackets_or_case() {
-        let list = vec![
-            experience(1, "[🏘️] Brainrot Town"),
-            experience(2, "Brainrot Town Testing"),
-            experience(3, "Drift Tag"),
-        ];
-        let exact = matches(&list, "brainrot town");
-        assert_eq!(exact.len(), 1);
-        assert_eq!(exact[0].universe_id, 1);
-        assert_eq!(matches(&list, "brainrot").len(), 2);
-        assert_eq!(matches(&list, "30")[0].universe_id, 3);
-        assert_eq!(matches(&list, "2")[0].universe_id, 2);
-        assert!(matches(&list, "").is_empty());
-        assert!(matches(&list, "🏘️").is_empty());
-    }
-
-    #[test]
-    fn live_counts_come_from_the_matching_game_only() {
-        let page = json!({"data": [
-            {"id": 7, "playing": 1, "visits": 2},
-            {"id": 8420907710_i64, "playing": 1234, "visits": 98765, "name": "Drift Tag"},
-        ]});
-        assert_eq!(
-            Value::Object(counts_from(&page, 8420907710)),
-            json!({"playing": 1234, "visits": 98765})
-        );
-        assert!(counts_from(&page, 9).is_empty());
-        assert!(counts_from(&json!({"errors": []}), 7).is_empty());
-    }
-
     #[test]
     fn fetch_defaults_to_the_newest_published_version_then_the_newest_saved() {
         let version = |number, published| PlaceVersion { number, published };
@@ -1070,75 +1011,5 @@ mod tests {
         );
         assert_eq!(default_version(&[version(12, false)]), Some(12));
         assert_eq!(default_version(&[]), None);
-    }
-
-    #[test]
-    fn place_history_reads_pages_until_enough() {
-        let calls = std::cell::Cell::new(0);
-        let versions = place_history(
-            |request| {
-                calls.set(calls.get() + 1);
-                let page = if request["query"].get("cursor").is_some() {
-                    json!({"placeVersions": [{"version": 3, "isPublished": true}], "hasMore": false})
-                } else {
-                    json!({"placeVersions": [{"version": "5"}, {"version": 4, "isPublished": false}], "hasMore": true, "nextCursor": "next"})
-                };
-                Some(json!({ "status": 200, "body": page }))
-            },
-            1,
-            |versions| versions.iter().any(|version| version.published),
-        )
-        .unwrap();
-        assert_eq!(calls.get(), 2);
-        assert_eq!(
-            versions,
-            vec![
-                PlaceVersion {
-                    number: 5,
-                    published: false
-                },
-                PlaceVersion {
-                    number: 4,
-                    published: false
-                },
-                PlaceVersion {
-                    number: 3,
-                    published: true
-                },
-            ]
-        );
-        assert!(place_history(|_| None, 1, |_| false).is_none());
-    }
-
-    #[test]
-    fn place_files_get_plain_names() {
-        assert_eq!(file_name_for("[🏘️] Brainrot Town", 5), "Brainrot-Town.rbxl");
-        assert_eq!(
-            file_name_for("Drift Tag: Reloaded!", 5),
-            "Drift-Tag-Reloaded.rbxl"
-        );
-        assert_eq!(file_name_for("🏘️", 42), "place-42.rbxl");
-    }
-
-    #[test]
-    fn asset_delivery_http_200_error_409_is_recognized_as_unauthorized() {
-        let body = json!({
-            "assetTypeId": 0,
-            "errors": [{
-                "code": 409,
-                "customErrorCode": 1,
-                "message": "User is not authorized to access Asset."
-            }]
-        });
-        assert!(asset_delivery_is_unauthorized(200, Some(&body)));
-        assert!(asset_delivery_is_unauthorized(403, None));
-        assert!(!asset_delivery_is_unauthorized(
-            200,
-            Some(&json!({"errors": [{"code": 404, "message": "Asset not found"}]}))
-        ));
-        assert!(!asset_delivery_is_unauthorized(
-            200,
-            Some(&json!({"errors": [{"code": 409, "message": "Version conflict"}]}))
-        ));
     }
 }

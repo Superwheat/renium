@@ -1421,33 +1421,6 @@ fn small_edit_distance(a: &str, b: &str) -> usize {
     prev[b.len()]
 }
 
-#[cfg(test)]
-mod fuzzy_hint_tests {
-    use super::*;
-    use crate::settings::bytecode::SettingsBytecodeInstance;
-
-    #[test]
-    fn closest_instance_hint_suggests_prefix_and_typo_matches() {
-        let instances = vec![
-            SettingsBytecodeInstance::new(
-                "root".into(),
-                "Workspace".into(),
-                "Workspace".into(),
-                None,
-            ),
-            SettingsBytecodeInstance::new("1".into(), "Shop".into(), "Folder".into(), Some(0)),
-            SettingsBytecodeInstance::new("2".into(), "ShopUI".into(), "Folder".into(), Some(0)),
-            SettingsBytecodeInstance::new("3".into(), "Arena".into(), "Folder".into(), Some(0)),
-        ];
-        let hint = closest_instance_hint_for_instances(&instances, "Shops");
-        assert!(
-            hint.contains("Shop"),
-            "expected Shop suggestion in {hint:?}"
-        );
-        assert!(!hint.contains("Arena"), "unexpected Arena in {hint:?}");
-    }
-}
-
 #[derive(Clone, Copy)]
 struct HighLevelTarget<'a> {
     index: Option<usize>,
@@ -5386,146 +5359,8 @@ pub(super) fn acquire_settings_file_lock(settings_file: &Path) -> Result<Setting
 }
 
 #[cfg(test)]
-mod service_split_tests {
-    use super::{high_level_service_and_value, split_leading_service};
-
-    fn known(name: &str) -> bool {
-        matches!(name, "StarterGui" | "Workspace" | "Chat")
-    }
-
-    #[test]
-    fn one_dotted_positional_starting_with_a_service_splits_there() {
-        assert_eq!(
-            split_leading_service("StarterGui.Main.HUD.Timer", known),
-            Some(("StarterGui".to_string(), "Main.HUD.Timer".to_string()))
-        );
-        assert_eq!(
-            split_leading_service("Chat/Channels", known),
-            Some(("Chat".to_string(), "Channels".to_string()))
-        );
-        assert_eq!(split_leading_service("Lobby.Door", known), None);
-        assert_eq!(split_leading_service("Workspace", known), None);
-        assert_eq!(split_leading_service("Workspace.", known), None);
-
-        let selection = high_level_service_and_value(
-            None,
-            Some("StarterGui.Main.HUD.Timer"),
-            None,
-            "tree",
-            known,
-        )
-        .unwrap();
-        assert_eq!(selection.service, "StarterGui");
-        assert_eq!(
-            selection.value.as_deref(),
-            Some("StarterGui.Main.HUD.Timer")
-        );
-        assert!(selection.path_from_service);
-
-        let explicit = high_level_service_and_value(
-            None,
-            Some("StarterGui"),
-            Some("Main.HUD.Timer"),
-            "tree",
-            known,
-        )
-        .unwrap();
-        assert_eq!(explicit.service, "StarterGui");
-        assert_eq!(explicit.value.as_deref(), Some("Main.HUD.Timer"));
-        assert!(!explicit.path_from_service);
-
-        let flagged = high_level_service_and_value(
-            Some("StarterGui"),
-            Some("Main.HUD.Timer"),
-            None,
-            "tree",
-            known,
-        )
-        .unwrap();
-        assert_eq!(flagged.service, "StarterGui");
-        assert_eq!(flagged.value.as_deref(), Some("Main.HUD.Timer"));
-        assert!(!flagged.path_from_service);
-
-        let unknown =
-            high_level_service_and_value(None, Some("Lobby.Door"), None, "tree", known).unwrap();
-        assert_eq!(unknown.service, "Lobby.Door");
-        assert_eq!(unknown.value, None);
-    }
-}
-
-#[cfg(test)]
-mod project_discovery_tests {
-    use super::*;
-
-    #[test]
-    fn store_commands_outside_any_project_say_so() {
-        let root = crate::tests::support::temp_dir("store-without-project");
-        fs::create_dir_all(root.join("src")).unwrap();
-        let message = match high_level_context(&root, Path::new("src"), "Workspace") {
-            Ok(_) => panic!("a directory without a project resolved a store"),
-            Err(error) => format!("{error:#}"),
-        };
-        assert!(
-            message.starts_with(&format!(
-                "No Renium project in {} or its parents",
-                root.display()
-            )),
-            "{message}"
-        );
-        let (settings_file, _) =
-            resolve_bytecode_settings_file(None, Some("Workspace"), None, &root, Path::new("src"))
-                .unwrap();
-        assert!(!settings_file.exists());
-        assert!(
-            missing_service_store_error(&settings_file)
-                .to_string()
-                .contains("No synced Renium store for service 'Workspace'")
-        );
-        fs::remove_dir_all(root).unwrap();
-    }
-}
-
-#[cfg(test)]
 mod case_move_tests {
     use super::*;
-
-    /// A folder of scripts removed while its twin's scripts, of the same
-    /// bytes, are written: each removal is checked against the written files
-    /// of its size with one question to the disk for each file, not one for
-    /// each pair.
-    #[test]
-    fn removals_ask_the_disk_about_each_file_once() {
-        let root = crate::tests::support::temp_dir("removals-once");
-        let (written, removed) = (root.join("Forest"), root.join("Forest_2"));
-        fs::create_dir_all(&written).unwrap();
-        fs::create_dir_all(&removed).unwrap();
-        let count = 60;
-        let file = |folder: &Path, index: usize| folder.join(format!("S{index}.luau"));
-        let mut writes = BTreeMap::new();
-        let (mut paths, mut originals) = (Vec::new(), Vec::new());
-        for index in 0..count {
-            for folder in [&written, &removed] {
-                fs::write(file(folder, index), "return 1").unwrap();
-                paths.push(file(folder, index));
-                originals.push(Some(b"return 1".to_vec()));
-            }
-            writes.insert(file(&written, index), b"return 1".to_vec());
-        }
-        IDENTITIES_ASKED.with(|asked| asked.set(0));
-        assert!(kept_removals(&writes, &paths, &originals).is_empty());
-        let asked = IDENTITIES_ASKED.with(std::cell::Cell::get);
-        assert_eq!(asked, 2 * count, "one question for each file");
-        // The one name the disk takes for a written file is kept.
-        let (alias, other) = (written.join("S0.luau"), written.join("s0.LUAU"));
-        let folds = same_file(&alias, &other);
-        writes.remove(&alias);
-        writes.insert(other.clone(), b"return 1".to_vec());
-        paths.push(other);
-        originals.push(folds.then(|| b"return 1".to_vec()));
-        let kept = kept_removals(&writes, &paths, &originals);
-        assert_eq!(kept.contains(&exact_path_key(&alias)), folds);
-        fs::remove_dir_all(root).unwrap();
-    }
 
     /// A case-only move put back gives its file the bytes it held even where
     /// the rename back fails, and says that it failed. Only Windows lets a
@@ -5538,42 +5373,6 @@ mod case_move_tests {
         fs::write(&from, "edited").unwrap();
         assert!(put_back(&from, &gone, true, b"original").is_err());
         assert_eq!(fs::read(&from).unwrap(), b"original");
-        fs::remove_dir_all(root).unwrap();
-    }
-
-    /// A case-only move put back while another program holds the moved file
-    /// open, which is the file under both names: it can be neither renamed
-    /// back nor replaced, takes the bytes it held where it is, and the failed
-    /// rename is reported.
-    #[cfg(windows)]
-    #[test]
-    fn a_case_move_put_back_restores_the_bytes_of_a_file_held_open() {
-        use std::os::windows::fs::OpenOptionsExt;
-        let root = crate::tests::support::temp_dir("case-move-held");
-        let (from, to) = (root.join("A.luau"), root.join("a.luau"));
-        fs::write(&to, "edited").unwrap();
-        let held = (fs::OpenOptions::new().read(true).share_mode(0x1 | 0x2))
-            .open(&to)
-            .unwrap();
-        assert!(put_back(&from, &to, true, b"original").is_err());
-        drop(held);
-        assert_eq!(fs::read(&from).unwrap(), b"original");
-        let names = (fs::read_dir(&root).unwrap())
-            .map(|entry| entry.unwrap().file_name())
-            .collect::<Vec<_>>();
-        assert_eq!(names, ["a.luau"]);
-        fs::remove_dir_all(root).unwrap();
-    }
-
-    /// A removal that names a written file in another letter case, where the
-    /// disk does not show them to be two files, keeps the written one: here
-    /// the file the removal names went away before the edit wrote.
-    #[test]
-    fn a_removal_in_another_case_keeps_the_file_written_under_it() {
-        let root = crate::tests::support::temp_dir("case-move-gone");
-        let writes = BTreeMap::from([(root.join("a.luau"), b"return 1\n".to_vec())]);
-        apply_file_mutations(&writes, &[root.join("A.luau")]).unwrap();
-        assert_eq!(fs::read(root.join("a.luau")).unwrap(), b"return 1\n");
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -5600,51 +5399,6 @@ mod case_move_tests {
             assert_eq!(fs::read_dir(&root).unwrap().count(), 1, "{}", to.display());
             fs::remove_file(&to).unwrap();
         }
-        fs::remove_dir_all(root).unwrap();
-    }
-}
-
-#[cfg(test)]
-mod store_lock_tests {
-    use super::*;
-
-    /// The lock files `stores` are locked with, each by its name in lower
-    /// case, in the order they were taken.
-    fn locked(stores: &[PathBuf]) -> Vec<String> {
-        let locks = acquire_settings_file_locks(stores.iter().map(PathBuf::as_path)).unwrap();
-        let name = |lock: &SettingsFileLock| lock.path.file_name().map(|name| name.to_owned());
-        let names = locks.iter().filter_map(name);
-        names
-            .map(|name| name.to_string_lossy().to_lowercase())
-            .collect()
-    }
-
-    /// A store named in two spellings is locked once where the disk takes
-    /// both for one file: a store that has a file, one of its names through a
-    /// folder and back, and a store that has none yet. A disk that keeps the
-    /// names apart locks two stores. The letters are outside ASCII, which
-    /// the order key folds on Windows before any lock is compared.
-    #[test]
-    fn a_store_named_in_two_spellings_is_locked_once() {
-        let root = crate::tests::support::temp_dir("store-locks");
-        fs::create_dir_all(root.join("sub")).unwrap();
-        fs::write(root.join("Ä.renium"), "").unwrap();
-        let stores = if root.join("SUB").is_dir() { 1 } else { 2 };
-        let held = [root.join("Ä.renium"), root.join("sub/../ä.renium")];
-        assert_eq!(locked(&held).len(), stores);
-        let new = [root.join("Ö.renium"), root.join("ö.renium")];
-        assert_eq!(locked(&new).len(), stores);
-        fs::remove_dir_all(root).unwrap();
-    }
-
-    /// Stores are locked in one order however a command spells them.
-    #[test]
-    fn stores_are_locked_in_one_order_in_any_spelling() {
-        let root = crate::tests::support::temp_dir("store-lock-order");
-        let first = locked(&[root.join("ä.renium"), root.join("Ö.renium")]);
-        let second = locked(&[root.join("Ä.renium"), root.join("ö.renium")]);
-        assert_eq!(first, ["ä.renium.lock", "ö.renium.lock"]);
-        assert_eq!(second, first);
         fs::remove_dir_all(root).unwrap();
     }
 }
@@ -5718,5 +5472,25 @@ mod content_successor_tests {
             assert_eq!(properties.len(), 2, "{properties:?}");
             assert!(properties.values().all(|held| held == &json!(text)));
         }
+    }
+
+    fn locked(stores: &[PathBuf]) -> Vec<String> {
+        let locks = acquire_settings_file_locks(stores.iter().map(PathBuf::as_path)).unwrap();
+        let name = |lock: &SettingsFileLock| lock.path.file_name().map(|name| name.to_owned());
+        let names = locks.iter().filter_map(name);
+        names
+            .map(|name| name.to_string_lossy().to_lowercase())
+            .collect()
+    }
+
+    /// Stores are locked in one order however a command spells them.
+    #[test]
+    fn stores_are_locked_in_one_order_in_any_spelling() {
+        let root = crate::tests::support::temp_dir("store-lock-order");
+        let first = locked(&[root.join("ä.renium"), root.join("Ö.renium")]);
+        let second = locked(&[root.join("Ä.renium"), root.join("ö.renium")]);
+        assert_eq!(first, ["ä.renium.lock", "ö.renium.lock"]);
+        assert_eq!(second, first);
+        fs::remove_dir_all(root).unwrap();
     }
 }

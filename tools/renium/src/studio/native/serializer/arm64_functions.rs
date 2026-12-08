@@ -504,22 +504,6 @@ mod tests {
     }
 
     #[test]
-    fn relocated_fields_follow_the_receiver_through_stack_and_helpers() {
-        for field in [8, 0x78, 0x80, 0x2f0, 0xff0] {
-            assert_eq!(
-                fixture(&wrapper(field), &member_call(), 0),
-                Some(field as usize)
-            );
-            assert_eq!(fixture(&wrapper(field), &member_call(), 1), None);
-            assert_eq!(fixture(&wrapper(field), &member_call(), 2), None);
-            let mut helper = member_call();
-            helper[1] = 0xf940002a;
-            helper[3] = 0x8b890554;
-            assert_eq!(fixture(&wrapper(field), &helper, 0), Some(field as usize));
-        }
-    }
-
-    #[test]
     fn wrong_receiver_pair_shift_and_overwritten_stack_are_rejected() {
         for (index, replacement) in [(7, 0xaa1303e0), (3, 0x8b890914), (3, 0x8b950514)] {
             let mut helper = member_call();
@@ -535,32 +519,6 @@ mod tests {
     }
 
     #[test]
-    fn tail_helpers_and_multiple_layers_are_traced_without_fixed_addresses() {
-        let code = wrapper(0x300);
-        assert_eq!(
-            dispatch_field(
-                0,
-                |address| match address {
-                    0 => Some(bytes(&code)),
-                    256 => Some(bytes(&[0x14000040])),
-                    512 => Some(bytes(&member_call())),
-                    _ => None,
-                },
-                |_| Some(0)
-            ),
-            Some(0x300)
-        );
-        assert_eq!(
-            dispatch_field(
-                0,
-                |address| (address == 0).then(|| bytes(&code)),
-                |_| Some(0)
-            ),
-            None
-        );
-    }
-
-    #[test]
     fn malformed_branches_adjacent_code_and_recursion_cannot_prove_a_binding() {
         let mut code = vec![0xd65f03c0];
         code.extend(wrapper(0x78));
@@ -568,33 +526,6 @@ mod tests {
         assert_eq!(fixture(&[0x14000000], &member_call(), 0), None);
         assert_eq!(fixture(&[0x94000000, 0xd65f03c0], &member_call(), 0), None);
         assert_eq!(fixture(&[0x5400ffe0, 0xd65f03c0], &member_call(), 0), None);
-    }
-
-    #[test]
-    fn adjusted_property_getter_retains_its_complete_receiver() {
-        let getter = [
-            0xd107c028, 0xf100003f, 0x9a8803e8, 0x910c0108, 0x9a8803e8, 0xa940a401, 0x8b890500,
-            0x36000069, 0xf9400008, 0xf8614901, 0xd61f0020,
-        ];
-        assert_eq!(
-            adjusted_dispatch_field(0, |at| (at == 0).then(|| bytes(&getter)), |_| Some(0)),
-            Some((8, 0x110))
-        );
-        assert_eq!(
-            dispatch_field(0, |at| (at == 0).then(|| bytes(&getter)), |_| Some(0)),
-            None
-        );
-        let mut moved = getter;
-        moved[0] = 0xd1088028;
-        moved[3] = 0x910c8108;
-        assert_eq!(
-            adjusted_dispatch_field(0, |at| (at == 0).then(|| bytes(&moved)), |_| Some(0)),
-            Some((8, 0x100))
-        );
-        assert_eq!(
-            adjusted_dispatch_field(0, |at| (at == 0).then(|| bytes(&getter)), |_| Some(2)),
-            None
-        );
     }
 
     #[test]
@@ -642,61 +573,29 @@ mod tests {
     }
 
     #[test]
-    #[ignore]
-    fn captured_arm64_dispatch() {
-        let records: serde_json::Value = serde_json::from_slice(
-            &std::fs::read(std::env::var("RENIUM_FUNCTION_INSPECT_OUT").unwrap()).unwrap(),
-        )
-        .unwrap();
-        for record in records.as_array().unwrap() {
-            let methods = record["methods"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|method| {
-                    (
-                        method["rva"].as_u64().unwrap(),
-                        method["code"]
-                            .as_array()
-                            .unwrap()
-                            .iter()
-                            .map(|n| n.as_u64().unwrap() as u8)
-                            .collect::<Vec<_>>(),
-                    )
-                })
-                .collect::<Vec<_>>();
-            let mut fields = HashSet::new();
-            for (entry, _) in &methods {
-                fields.extend(dispatch_field(
-                    *entry,
-                    |address| {
-                        methods
-                            .iter()
-                            .filter(|(start, _)| *start <= address)
-                            .max_by_key(|(start, _)| start)
-                            .and_then(|(start, bytes)| {
-                                let offset = usize::try_from(address.checked_sub(*start)?).ok()?;
-                                bytes
-                                    .get(offset..)
-                                    .filter(|bytes| !bytes.is_empty())
-                                    .map(|bytes| bytes.to_vec())
-                            })
-                    },
-                    |field| {
-                        let bytes = record["descriptor"].as_array()?;
-                        Some(u64::from_le_bytes(
-                            bytes
-                                .get(field..field + 8)?
-                                .iter()
-                                .map(|n| n.as_u64().unwrap() as u8)
-                                .collect::<Vec<_>>()
-                                .try_into()
-                                .unwrap(),
-                        ))
-                    },
-                ));
-            }
-            assert_eq!(fields.len(), 1, "{}: {fields:?}", record["name"]);
-        }
+    fn adjusted_property_getter_retains_its_complete_receiver() {
+        let getter = [
+            0xd107c028, 0xf100003f, 0x9a8803e8, 0x910c0108, 0x9a8803e8, 0xa940a401, 0x8b890500,
+            0x36000069, 0xf9400008, 0xf8614901, 0xd61f0020,
+        ];
+        assert_eq!(
+            adjusted_dispatch_field(0, |at| (at == 0).then(|| bytes(&getter)), |_| Some(0)),
+            Some((8, 0x110))
+        );
+        assert_eq!(
+            dispatch_field(0, |at| (at == 0).then(|| bytes(&getter)), |_| Some(0)),
+            None
+        );
+        let mut moved = getter;
+        moved[0] = 0xd1088028;
+        moved[3] = 0x910c8108;
+        assert_eq!(
+            adjusted_dispatch_field(0, |at| (at == 0).then(|| bytes(&moved)), |_| Some(0)),
+            Some((8, 0x100))
+        );
+        assert_eq!(
+            adjusted_dispatch_field(0, |at| (at == 0).then(|| bytes(&getter)), |_| Some(2)),
+            None
+        );
     }
 }

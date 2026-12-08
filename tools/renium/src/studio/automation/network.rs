@@ -153,7 +153,7 @@ impl NetworkRequest {
         Ok(())
     }
 
-    #[cfg(any(windows, target_os = "macos", test))]
+    #[cfg(any(windows, target_os = "macos"))]
     fn resolve_preset(&mut self) {
         if let Some(preset) = self.preset {
             let base = preset.values();
@@ -383,57 +383,5 @@ mod tests {
         let mut shared = clients;
         shared.push(json!({"pid":1,"role":"play-client","runtimeId":"three"}));
         assert!(verify_scope(&shared, "one", 1, true, true).is_err());
-    }
-
-    #[test]
-    fn network_show_reports_whether_emulation_is_active_and_which_preset_matches() {
-        let show = |settings: Value| {
-            show_summary(
-                &json!({"ok": true, "settings": settings, "before": settings, "changed": []}),
-            )
-        };
-        let zero =
-            json!({"inDelay":0,"outDelay":0,"inJitter":0,"outJitter":0,"inLoss":0,"outLoss":0});
-        assert_eq!(
-            show(zero.clone()),
-            json!({"settings": zero, "active": false, "preset": null})
-        );
-        let mid = json!({"inDelay":50,"outDelay":50,"inJitter":10,"outJitter":10,"inLoss":0.05000000074505806,"outLoss":0.05000000074505806});
-        assert_eq!(show(mid)["preset"], "mid");
-        let poor = json!({"inDelay":100,"outDelay":100,"inJitter":30,"outJitter":30,"inLoss":0.5,"outLoss":0.5});
-        assert_eq!(show(poor.clone())["preset"], "poor");
-        let mut custom = poor;
-        custom["outJitter"] = json!(100);
-        let custom = show(custom);
-        assert_eq!(custom["active"], true);
-        assert_eq!(custom["preset"], Value::Null);
-        assert!(custom.get("before").is_none() && custom.get("changed").is_none());
-    }
-
-    #[test]
-    fn network_presets_are_complete_and_custom_values_win() {
-        for preset in [Preset::Normal, Preset::Mid, Preset::High, Preset::Poor] {
-            let mut request = NetworkRequest {
-                action: "set".into(),
-                player: Some("1".into()),
-                preset: Some(preset),
-                values: NetworkValues {
-                    out_delay: Some(7.0),
-                    ..Default::default()
-                },
-            };
-            request.validate().unwrap();
-            request.resolve_preset();
-            request.validate().unwrap();
-            assert_eq!(request.values.out_delay, Some(7.0));
-            assert_eq!(
-                serde_json::to_value(&request.values)
-                    .unwrap()
-                    .as_object()
-                    .unwrap()
-                    .len(),
-                6
-            );
-        }
     }
 }

@@ -478,9 +478,6 @@ pub(crate) fn move_no_replace(from: &Path, to: &Path) -> io::Result<()> {
     fs::rename(from, to)
 }
 
-#[cfg(all(test, windows))]
-mod replacement_tests {}
-
 pub(crate) fn sibling_temp_path(path: &Path) -> PathBuf {
     static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
     let sequence = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);

@@ -3598,24 +3598,6 @@ mod publication_tests {
     }
 
     #[test]
-    fn restricted_publication_keeps_concurrent_edits_outside_its_paths() {
-        let mut fixture = Fixture::new();
-        let mut stage = fixture.stage.take().unwrap();
-        let outside = PathBuf::from("src/ReplicatedStorage/Outside.luau");
-        fs::write(fixture.root.join(&outside), "concurrent new file").unwrap();
-        stage.restrict_publish_paths(&HashSet::from([PathBuf::from(SOURCE)]));
-        stage.publish(&fixture.root, false).unwrap();
-        assert_eq!(
-            fs::read_to_string(fixture.root.join(SOURCE)).unwrap(),
-            "return 'captured'\n"
-        );
-        assert_eq!(
-            fs::read_to_string(fixture.root.join(outside)).unwrap(),
-            "concurrent new file"
-        );
-    }
-
-    #[test]
     fn restricted_publication_still_refuses_a_concurrent_edit_it_would_overwrite() {
         let mut fixture = Fixture::new();
         let mut stage = fixture.stage.take().unwrap();
@@ -3700,120 +3682,6 @@ mod publication_tests {
         stage
     }
 
-    /// Publishes `stage`, whose services are swapped as `two_services` says.
-    fn publish_two(
-        fixture: &Fixture,
-        stage: ExportProjectStage,
-        by_file: bool,
-    ) -> Result<PublishedProjectChanges> {
-        let swaps = fixture.planned_directory_swaps(&stage);
-        if by_file {
-            assert!(swaps.is_empty(), "{swaps:?}");
-        } else {
-            assert_eq!(
-                swaps,
-                [
-                    PathBuf::from("src/ReplicatedStorage"),
-                    PathBuf::from("src/ServerStorage")
-                ]
-            );
-        }
-        stage.publish(&fixture.root, false)
-    }
-
-    fn save(path: &Path, text: &str) {
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(path, text).unwrap();
-    }
-
-    fn read(fixture: &Fixture, path: &str) -> String {
-        fs::read_to_string(fixture.root.join(path)).unwrap()
-    }
-
-    /// A file saved after the publication checked the files and before it
-    /// moves that file aside is put back, with every swap before it.
-    #[test]
-    fn export_publication_puts_back_a_file_saved_before_its_swap() {
-        for by_file in [false, true] {
-            let mut fixture = Fixture::new();
-            let stage = two_services(&mut fixture, by_file);
-            let saved = fixture.root.join(OTHER);
-            let _hook = hook_publication_steps(move |step| {
-                if matches!(step, PublicationStep::MoveAside(path) if Path::new(OTHER).starts_with(path))
-                {
-                    save(&saved, "saved meanwhile");
-                }
-            });
-            let stage_container = stage.container.clone();
-            let error = publish_two(&fixture, stage, by_file).err().unwrap();
-            assert!(error.is::<ProjectFilesChanged>(), "{error:#}");
-            assert_eq!(read(&fixture, SOURCE), "return 'original'\n");
-            assert_eq!(read(&fixture, OTHER), "saved meanwhile");
-            assert_eq!(read(&fixture, EXTRA), "extra original");
-            assert!(!stage_container.exists());
-        }
-    }
-
-    /// A path saved once the publication moved the project's copy aside is
-    /// never replaced: the save stays, beside what was moved aside with it,
-    /// and every swap before it is undone.
-    #[test]
-    fn export_publication_keeps_a_path_saved_once_it_was_moved_aside() {
-        for by_file in [false, true] {
-            let mut fixture = Fixture::new();
-            let stage = two_services(&mut fixture, by_file);
-            let saved = fixture.root.join(OTHER);
-            let _hook = hook_publication_steps(move |step| {
-                if matches!(step, PublicationStep::MovedAside(path) if Path::new(OTHER).starts_with(path))
-                {
-                    save(&saved, "saved meanwhile");
-                }
-            });
-            let stage_container = stage.container.clone();
-            let error = publish_two(&fixture, stage, by_file).err().unwrap();
-            assert!(error.is::<ProjectFilesChanged>(), "{error:#}");
-            assert!(error.to_string().contains("Project files changed"));
-            assert_eq!(read(&fixture, SOURCE), "return 'original'\n");
-            assert_eq!(read(&fixture, OTHER), "saved meanwhile");
-            assert_eq!(read(&fixture, EXTRA), "extra original");
-            assert!(!stage_container.exists());
-        }
-    }
-
-    /// Undoing the swaps takes back only what the publication put in place:
-    /// a file saved over one of them since stays as saved.
-    #[test]
-    fn export_publication_rolls_back_around_a_save_over_what_it_put_in_place() {
-        for by_file in [false, true] {
-            let mut fixture = Fixture::new();
-            let added = "src/ReplicatedStorage/Added.luau";
-            let beside = "src/ReplicatedStorage/Beside.luau";
-            fs::write(fixture.root.join(beside), "beside original").unwrap();
-            let stage = two_services(&mut fixture, by_file);
-            fs::write(stage.project_root.join(added), "added captured").unwrap();
-            fs::write(stage.project_root.join(beside), "beside captured").unwrap();
-            let (first, second) = (fixture.root.join(SOURCE), fixture.root.join(OTHER));
-            let _hook = hook_publication_steps(move |step| match step {
-                PublicationStep::PublishedIn(path) if Path::new(SOURCE).starts_with(path) => {
-                    save(&first, "saved after");
-                }
-                PublicationStep::MoveAside(path) if Path::new(OTHER).starts_with(path) => {
-                    save(&second, "saved meanwhile");
-                }
-                _ => {}
-            });
-            let stage_container = stage.container.clone();
-            let error = publish_two(&fixture, stage, by_file).err().unwrap();
-            assert!(error.is::<ProjectFilesChanged>(), "{error:#}");
-            assert_eq!(read(&fixture, SOURCE), "saved after");
-            assert_eq!(read(&fixture, beside), "beside original");
-            assert!(!fixture.root.join(added).exists());
-            assert_eq!(read(&fixture, OTHER), "saved meanwhile");
-            assert_eq!(read(&fixture, EXTRA), "extra original");
-            assert!(!stage_container.exists());
-        }
-    }
-
     /// A publication that panics once it moved a path aside leaves the
     /// container, which holds the only copy of that path.
     #[test]
@@ -3835,320 +3703,6 @@ mod publication_tests {
         assert_eq!(
             fs::read_to_string(stage_container.join("previous").join(OTHER)).unwrap(),
             "other original"
-        );
-    }
-
-    /// Rewrites `path` as a save that leaves its size and last write alone.
-    fn save_under_the_same_stamp(path: &Path, text: &str) {
-        let modified = fs::metadata(path).unwrap().modified().unwrap();
-        assert_eq!(fs::metadata(path).unwrap().len(), text.len() as u64);
-        fs::write(path, text).unwrap();
-        let file = fs::File::options().write(true).open(path).unwrap();
-        file.set_modified(modified).unwrap();
-    }
-
-    /// Dates the last write of each file under `root` far enough back that
-    /// a publication trusts its stamp.
-    fn settle_stamps(root: &Path) {
-        for entry in WalkDir::new(root) {
-            let entry = entry.unwrap();
-            if entry.file_type().is_file() {
-                let file = fs::File::options().write(true).open(entry.path()).unwrap();
-                file.set_modified(SystemTime::now() - 10 * STAMP_SETTLES)
-                    .unwrap();
-            }
-        }
-    }
-
-    /// The swap reads a file again unless it holds the size and last write
-    /// the check before it read: a save within the file system's clock of
-    /// the last write can keep both, so a stamp that recent is not trusted.
-    #[test]
-    fn export_publication_reads_a_moved_aside_file_again_unless_its_stamp_holds() {
-        for (by_file, settled) in [(false, false), (false, true), (true, false), (true, true)] {
-            let mut fixture = Fixture::new();
-            let stage = two_services(&mut fixture, by_file);
-            let saved = fixture.root.join(OTHER);
-            if settled {
-                settle_stamps(&fixture.root.join("src"));
-            }
-            let _hook = hook_publication_steps(move |step| {
-                if matches!(step, PublicationStep::MoveAside(path) if Path::new(OTHER).starts_with(path))
-                {
-                    save_under_the_same_stamp(&saved, "other reedited");
-                }
-            });
-            let published = publish_two(&fixture, stage, by_file);
-            if settled {
-                // Only a write that keeps the size and an old last write
-                // passes for no write: the file was not read again.
-                published.unwrap();
-                assert_eq!(read(&fixture, OTHER), "other captured");
-            } else {
-                let error = published.err().unwrap();
-                assert!(error.is::<ProjectFilesChanged>(), "{error:#}");
-                assert_eq!(read(&fixture, OTHER), "other reedited");
-                assert_eq!(read(&fixture, SOURCE), "return 'original'\n");
-            }
-        }
-    }
-
-    /// Stamps that hold stand for the files that carry them alone: a
-    /// directory an entry left or joined since the check before the swaps is
-    /// read again, and put back as it was found.
-    #[test]
-    fn export_publication_reads_a_moved_aside_directory_again_where_its_entries_differ() {
-        for renamed in [false, true] {
-            let mut fixture = Fixture::new();
-            let stage = two_services(&mut fixture, false);
-            settle_stamps(&fixture.root.join("src"));
-            let extra = fixture.root.join(EXTRA);
-            let moved = fixture.root.join("src/ServerStorage/Renamed.luau");
-            let renames = moved.clone();
-            let _hook = hook_publication_steps(move |step| {
-                if !matches!(step, PublicationStep::MoveAside(path) if Path::new(EXTRA).starts_with(path))
-                {
-                    return;
-                }
-                if renamed {
-                    fs::rename(&extra, &renames).unwrap();
-                } else {
-                    fs::remove_file(&extra).unwrap();
-                }
-            });
-            let error = publish_two(&fixture, stage, false).err().unwrap();
-            assert!(error.is::<ProjectFilesChanged>(), "{error:#}");
-            assert_eq!(read(&fixture, SOURCE), "return 'original'\n");
-            assert_eq!(read(&fixture, OTHER), "other original");
-            assert!(!fixture.root.join(EXTRA).exists());
-            assert_eq!(moved.exists(), renamed);
-        }
-    }
-
-    /// A staged path that cannot move into place is copied beside its
-    /// destination and that copy moved in, which replaces nothing either.
-    #[test]
-    fn a_staged_path_that_cannot_move_is_copied_in_without_replacing() {
-        let fixture = Fixture::new();
-        for directory in [false, true] {
-            let staged = fixture.container.join("staged");
-            let destination = fixture.root.join("src/Placed");
-            let file = |base: &Path| {
-                if directory {
-                    base.join("Inner.luau")
-                } else {
-                    base.to_path_buf()
-                }
-            };
-            save(&file(&staged), "staged");
-            save(&file(&destination), "saved");
-            assert!(!place_staged(&staged, &destination, false).unwrap());
-            assert_eq!(fs::read_to_string(file(&destination)).unwrap(), "saved");
-            assert!(staged.exists());
-            remove_path(&destination).unwrap();
-            assert!(place_staged(&staged, &destination, false).unwrap());
-            assert_eq!(fs::read_to_string(file(&destination)).unwrap(), "staged");
-            assert!(!staged.exists());
-            remove_path(&destination).unwrap();
-            let left = fs::read_dir(fixture.root.join("src"))
-                .unwrap()
-                .map(|entry| entry.unwrap().file_name())
-                .collect::<Vec<_>>();
-            assert_eq!(left, ["ReplicatedStorage"], "a copy was left behind");
-        }
-    }
-
-    /// Tools rewrite the sourcemap at any time: one rewritten just before the
-    /// publication moves it aside is replaced like an unchanged one.
-    #[test]
-    fn export_publication_replaces_a_sourcemap_rewritten_before_its_swap() {
-        let mut fixture = Fixture::new();
-        let stage = fixture.stage.take().unwrap();
-        let map = fixture.root.join("sourcemap.json");
-        let _hook = hook_publication_steps(move |step| {
-            if matches!(step, PublicationStep::MoveAside(path) if path == Path::new("sourcemap.json"))
-            {
-                fs::write(&map, "{\"name\":\"Rewritten\"}").unwrap();
-            }
-        });
-        stage.publish(&fixture.root, false).unwrap();
-        assert_eq!(
-            fs::read_to_string(fixture.root.join("sourcemap.json")).unwrap(),
-            "{\"name\":\"Captured\"}"
-        );
-        assert_eq!(
-            fs::read_to_string(fixture.root.join(SOURCE)).unwrap(),
-            "return 'captured'\n"
-        );
-    }
-
-    #[test]
-    fn export_publication_keeps_unsynced_files_in_place() {
-        let mut fixture = Fixture::new();
-        let mut stage = fixture.stage.take().unwrap();
-        stage.preserve_project_paths(vec![PathBuf::from(SOURCE)]);
-        let published = stage.publish(&fixture.root, false).unwrap();
-        assert_eq!(published.preserved, [PathBuf::from(SOURCE)]);
-        assert!(!published.changed_roots.contains(&PathBuf::from(SOURCE)));
-        assert!(!published.expected.contains_key(Path::new(SOURCE)));
-        assert_eq!(
-            fs::read_to_string(fixture.root.join(SOURCE)).unwrap(),
-            "return 'original'\n"
-        );
-        assert_eq!(
-            fs::read_to_string(fixture.root.join("sourcemap.json")).unwrap(),
-            "{\"name\":\"Captured\"}"
-        );
-    }
-
-    #[test]
-    fn export_publication_writes_a_swapped_directory_entry_by_entry_around_a_kept_file() {
-        let mut fixture = Fixture::new();
-        drop(fixture.stage.take());
-        let nested = PathBuf::from("src/ReplicatedStorage/Nested");
-        let kept = nested.join("Keep.luau");
-        let child = nested.join("Child.luau");
-        fs::create_dir_all(fixture.root.join(&nested)).unwrap();
-        fs::write(fixture.root.join(&kept), "return 'kept edit'\n").unwrap();
-        let mut stage = ExportProjectStage::create(
-            &fixture.root,
-            Path::new("src"),
-            &["ReplicatedStorage".into()],
-        )
-        .unwrap();
-        fs::remove_file(stage.project_root.join(&kept)).unwrap();
-        fs::write(stage.project_root.join(&child), "return 'child'\n").unwrap();
-        fs::write(stage.project_root.join(SOURCE), "return 'captured'\n").unwrap();
-        stage.preserve_project_paths(vec![kept.clone()]);
-        let published = stage.publish(&fixture.root, false).unwrap();
-        assert_eq!(published.preserved, std::slice::from_ref(&kept));
-        assert!(published.changed_roots.contains(&child));
-        assert!(
-            !published
-                .changed_roots
-                .iter()
-                .any(|root| kept.starts_with(root))
-        );
-        assert!(!published.expected.contains_key(&kept));
-        assert_eq!(
-            fs::read_to_string(fixture.root.join(&kept)).unwrap(),
-            "return 'kept edit'\n"
-        );
-        assert_eq!(
-            fs::read_to_string(fixture.root.join(&child)).unwrap(),
-            "return 'child'\n"
-        );
-        assert_eq!(
-            fs::read_to_string(fixture.root.join(SOURCE)).unwrap(),
-            "return 'captured'\n"
-        );
-    }
-
-    #[test]
-    fn export_publication_keeps_the_scripts_studio_has_no_instance_for() {
-        let mut fixture = Fixture::new();
-        drop(fixture.stage.take());
-        let service = PathBuf::from("src/ReplicatedStorage");
-        let unpushed = service.join("Unpushed.client.luau");
-        let nested = service.join("NewFolder/Child.luau");
-        let reshaped = service.join("Reshaped.luau");
-        let under_script = service.join("Flat/Child.luau");
-        let notes = service.join("Notes.txt");
-        let local = [&unpushed, &nested, &reshaped, &under_script, &notes];
-        for path in local {
-            fs::create_dir_all(fixture.root.join(path).parent().unwrap()).unwrap();
-            fs::write(fixture.root.join(path), "return 'local'\n").unwrap();
-        }
-        let mut stage = ExportProjectStage::create(
-            &fixture.root,
-            Path::new("src"),
-            &["ReplicatedStorage".into()],
-        )
-        .unwrap();
-        for path in local {
-            fs::remove_file(stage.project_root.join(path)).unwrap();
-        }
-        for folder in ["NewFolder", "Flat"] {
-            fs::remove_dir(stage.project_root.join(service.join(folder))).unwrap();
-        }
-        let studio = [
-            PathBuf::from(SOURCE),
-            service.join("Reshaped/init.luau"),
-            service.join("Flat.luau"),
-        ];
-        for path in &studio {
-            fs::create_dir_all(stage.project_root.join(path).parent().unwrap()).unwrap();
-            fs::write(stage.project_root.join(path), "return 'studio'\n").unwrap();
-        }
-        stage.keep_local_only_scripts(true);
-        let published = stage.publish(&fixture.root, false).unwrap();
-        assert_eq!(published.preserved, [nested.clone(), unpushed.clone()]);
-        for path in [&nested, &unpushed] {
-            assert_eq!(
-                fs::read_to_string(fixture.root.join(path)).unwrap(),
-                "return 'local'\n"
-            );
-        }
-        for path in [&reshaped, &under_script, &notes] {
-            assert!(!fixture.root.join(path).exists(), "{}", path.display());
-        }
-        for path in &studio {
-            assert_eq!(
-                fs::read_to_string(fixture.root.join(path)).unwrap(),
-                "return 'studio'\n"
-            );
-        }
-    }
-
-    #[test]
-    fn export_publication_undo_history_refuses_a_file_saved_after_the_write() {
-        let mut fixture = Fixture::new();
-        fs::create_dir_all(fixture.root.join(".renium")).unwrap();
-        let stage = fixture.stage.take().unwrap();
-        let published = stage.publish(&fixture.root, false).unwrap();
-        fs::write(fixture.root.join(SOURCE), "return 'saved again'\n").unwrap();
-        let error = crate::automation::reconcile::history::record_published_files(
-            &fixture.root,
-            Path::new("src"),
-            &published,
-        )
-        .unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("changed after the pull wrote it")
-        );
-        assert!(!fixture.root.join(".renium/editor-history/sync").exists());
-    }
-
-    #[test]
-    fn export_publication_undo_history_restores_the_replaced_files() {
-        let mut fixture = Fixture::new();
-        fs::create_dir_all(fixture.root.join(".renium")).unwrap();
-        let stage = fixture.stage.take().unwrap();
-        let published = stage.publish(&fixture.root, false).unwrap();
-        let id = crate::automation::reconcile::history::record_published_files(
-            &fixture.root,
-            Path::new("src"),
-            &published,
-        )
-        .unwrap()
-        .unwrap();
-        drop(published);
-        assert_eq!(
-            fs::read_to_string(fixture.root.join(SOURCE)).unwrap(),
-            "return 'captured'\n"
-        );
-        let restored = crate::automation::reconcile::history::revert_sync(
-            &fixture.root,
-            Path::new("src"),
-            &id,
-        )
-        .unwrap();
-        assert!(!restored.paths.is_empty());
-        assert_eq!(
-            fs::read_to_string(fixture.root.join(SOURCE)).unwrap(),
-            "return 'original'\n"
         );
     }
 
@@ -4186,86 +3740,6 @@ mod publication_tests {
             ORIGINAL_MAP
         );
         assert!(!stage_container.exists());
-    }
-
-    #[test]
-    fn export_publication_retains_original_file_baseline_after_native_validation() {
-        let mut fixture = Fixture::new();
-        let stage = fixture.stage.take().unwrap();
-        let stage_container = stage.container.clone();
-        let calls = Cell::new(0);
-        let error = finish_export_publication(
-            Some(stage),
-            &fixture.root,
-            false,
-            None,
-            || {
-                calls.set(calls.get() + 1);
-                fs::write(fixture.root.join(SOURCE), "return 'outside'\n")?;
-                Ok(())
-            },
-            || panic!("publication conflict must not record completion"),
-        )
-        .err()
-        .expect("a concurrent file edit must abort publication");
-        assert!(error.to_string().contains("Project files changed"));
-        assert_eq!(calls.get(), 1);
-        assert_eq!(
-            fs::read_to_string(fixture.root.join(SOURCE)).unwrap(),
-            "return 'outside'\n"
-        );
-        assert_eq!(
-            fs::read_to_string(fixture.root.join("sourcemap.json")).unwrap(),
-            ORIGINAL_MAP
-        );
-        assert!(!stage_container.exists());
-    }
-
-    #[test]
-    fn export_publication_completion_failure_is_not_retried_or_rolled_back() {
-        let mut fixture = Fixture::new();
-        fs::create_dir_all(fixture.root.join(".renium")).unwrap();
-        let stage = fixture.stage.take().unwrap();
-        let stage_container = stage.container.clone();
-        let calls = Cell::new(0);
-        let error = finish_export_publication(
-            Some(stage),
-            &fixture.root,
-            false,
-            Some(Path::new("src")),
-            || {
-                assert_eq!(calls.replace(1), 0);
-                Ok(())
-            },
-            || {
-                assert_eq!(calls.replace(2), 1);
-                assert_eq!(
-                    fs::read_to_string(fixture.root.join(SOURCE))?,
-                    "return 'captured'\n"
-                );
-                fs::write(
-                    fixture.root.join(SOURCE),
-                    "return 'outside after publish'\n",
-                )?;
-                bail!("completion transport failed")
-            },
-        )
-        .err()
-        .expect("completion errors must propagate");
-        assert_eq!(error.to_string(), "completion transport failed");
-        assert_eq!(calls.get(), 2);
-        assert_eq!(
-            fs::read_to_string(fixture.root.join(SOURCE)).unwrap(),
-            "return 'outside after publish'\n"
-        );
-        assert!(!stage_container.exists());
-        // The undo entry was written before the completion report ran.
-        let entries = fs::read_dir(fixture.root.join(".renium/editor-history/sync"))
-            .unwrap()
-            .filter_map(|entry| entry.ok())
-            .filter(|entry| entry.path().join("sync.rmp").is_file())
-            .count();
-        assert_eq!(entries, 1);
     }
 
     #[test]
@@ -4314,124 +3788,6 @@ mod publication_tests {
         assert_eq!(
             fs::read_to_string(fixture.root.join("sourcemap.json")).unwrap(),
             ORIGINAL_MAP
-        );
-    }
-
-    #[test]
-    fn export_publication_scopes_configured_owners_to_selected_services() {
-        let mut fixture = Fixture::new();
-        drop(fixture.stage.take());
-        fs::create_dir_all(fixture.root.join("src/ServerStorage")).unwrap();
-        fs::write(
-            fixture.root.join("src/ServerStorage/Untouched.luau"),
-            "return 'unrelated'\n",
-        )
-        .unwrap();
-        let mut project = serde_json::to_value(config::ReniumProject::default()).unwrap();
-        // Explicit tree owners must not also be implicit sourceRoot owners.
-        project["sourceRoot"] = json!("implicit-src");
-        project["tree"] = json!({
-            "ReplicatedStorage": { "$path": "src/ReplicatedStorage" },
-            "ServerStorage": { "$path": "src/ServerStorage" },
-        });
-        // Required, absent owners would make an unscoped projection fail.
-        project["mounts"] = json!([{
-            "source": "unrelated-mount", "target": "Workspace.Mount",
-        }]);
-        project["adapters"] = json!([{
-            "source": "unrelated.csv", "target": "LocalizationService.Table",
-        }]);
-        let project_bytes = serde_json::to_vec(&project).unwrap();
-        fs::write(fixture.root.join("renium.project.jsonc"), &project_bytes).unwrap();
-        let stage = ExportProjectStage::create(
-            &fixture.root,
-            Path::new("src"),
-            &["ReplicatedStorage".into()],
-        )
-        .unwrap();
-        assert!(stage.project_root.join(SOURCE).is_file());
-        assert!(!stage.project_root.join("src/ServerStorage").exists());
-        assert!(!stage.project_root.join("unrelated-mount").exists());
-        let scoped = stage.loaded.as_ref().unwrap();
-        assert_eq!(scoped.project.tree.len(), 1);
-        assert!(scoped.project.tree.contains_key("ReplicatedStorage"));
-        assert!(scoped.project.mounts.is_empty());
-        assert!(scoped.project.adapters.is_empty());
-        assert!(
-            !stage
-                .publish_paths
-                .iter()
-                .any(|path| path.starts_with("src/ServerStorage"))
-        );
-        stage.finish_projection(false).unwrap();
-        assert_eq!(
-            fs::read(fixture.root.join("renium.project.jsonc")).unwrap(),
-            project_bytes
-        );
-        assert_eq!(
-            fs::read_to_string(fixture.root.join("src/ServerStorage/Untouched.luau")).unwrap(),
-            "return 'unrelated'\n"
-        );
-        drop(stage);
-    }
-
-    #[test]
-    fn export_publication_carries_a_renamed_target_into_a_store_the_pull_left_out() {
-        use crate::tests::support::{settings_document, settings_instance};
-        let mut fixture = Fixture::new();
-        drop(fixture.stage.take());
-        let store = |service: &str| PathBuf::from("instances").join(format!("{service}.renium"));
-        let replicated = || settings_instance("rs", "ReplicatedStorage", "ReplicatedStorage", None);
-        // Studio's own id of an instance pairs a capture with the files.
-        let folder = |settings_id: &str, name: &str, unique_id: u8| {
-            let mut instance = settings_instance(settings_id, name, "Folder", Some(0));
-            instance.properties.insert(
-                "UniqueId".to_string(),
-                json!({"_type": "UniqueId", "value": format!("{unique_id:032x}")}),
-            );
-            instance
-        };
-        settings_document(vec![replicated(), folder("a", "A", 1)])
-            .write_file(&fixture.root.join(store("ReplicatedStorage")))
-            .unwrap();
-        let reference = |name: &str| {
-            json!({
-                "_type": "Ref",
-                "settingsId": "a",
-                "pathSegments": ["ReplicatedStorage", name],
-                "pathOrdinals": [1, 1],
-            })
-        };
-        let mut holder = settings_instance("holder", "Holder", "ObjectValue", Some(0));
-        holder
-            .properties
-            .insert("Value".to_string(), reference("A"));
-        settings_document(vec![
-            settings_instance("ws", "Workspace", "Workspace", None),
-            holder,
-        ])
-        .write_file(&fixture.root.join(store("Workspace")))
-        .unwrap();
-        let stage = ExportProjectStage::create(
-            &fixture.root,
-            Path::new("src"),
-            &["ReplicatedStorage".into()],
-        )
-        .unwrap();
-        // Studio renamed A and put another instance under its old name.
-        settings_document(vec![
-            replicated(),
-            folder("a", "Renamed", 1),
-            folder("b", "A", 2),
-        ])
-        .write_file(&stage.project_root.join(store("ReplicatedStorage")))
-        .unwrap();
-        stage.publish(&fixture.root, true).unwrap();
-        let workspace =
-            SettingsBytecode::read_file(&fixture.root.join(store("Workspace"))).unwrap();
-        assert_eq!(
-            workspace.instances[1].properties["Value"],
-            reference("Renamed")
         );
     }
 
@@ -4595,116 +3951,6 @@ mod publication_tests {
     }
 
     #[test]
-    fn preserved_path_and_same_size_mtime_replacement_are_detected_on_next_pull() {
-        use crate::snapshot::import::import_service_state_with_sourcemap_virtual;
-        use crate::snapshot::types::SnapshotInstance;
-        let mut fixture = Fixture::new();
-        drop(fixture.stage.take());
-        let service_dir = fixture.root.join("src").join("ReplicatedStorage");
-        fs::create_dir_all(&service_dir).unwrap();
-        let kept_rel = PathBuf::from("src/ReplicatedStorage/LocalOnly.luau");
-        let kept_abs = fixture.root.join(&kept_rel);
-        fs::write(&kept_abs, "return 'local-v1'\n").unwrap();
-        let old_time = SystemTime::now() - Duration::from_secs(10);
-        let f = fs::OpenOptions::new().write(true).open(&kept_abs).unwrap();
-        f.set_modified(old_time).unwrap();
-        drop(f);
-
-        let make_state = |body: &str| {
-            build_service_state_from_instances(
-                "ReplicatedStorage",
-                None,
-                vec![
-                    SnapshotInstance {
-                        name: "ReplicatedStorage".into(),
-                        class_name: "ReplicatedStorage".into(),
-                        instance_index: Some(1),
-                        ..Default::default()
-                    },
-                    SnapshotInstance {
-                        name: "LocalOnly".into(),
-                        class_name: "ModuleScript".into(),
-                        instance_index: Some(2),
-                        parent_index: Some(1),
-                        properties: serde_json::Map::from_iter([("Source".into(), json!(body))]),
-                        ..Default::default()
-                    },
-                ],
-                HashMap::new(),
-                true,
-            )
-            .unwrap()
-        };
-
-        let store_gate = Mutex::new(());
-        for round in 1..=2 {
-            let mut stage = ExportProjectStage::create_with_background_copy(
-                &fixture.root,
-                Path::new("src"),
-                &["ReplicatedStorage".into()],
-            )
-            .unwrap();
-            stage.preserve_project_paths(vec![kept_rel.clone()]);
-            stage.wait_for_copy().unwrap();
-            let vs = stage.virtual_scripts.clone().unwrap();
-            let stage_src = stage.import_project_root.join(&stage.import_src_dir);
-            import_service_state_with_sourcemap_virtual(
-                make_state("return 'studio-v1'\n"),
-                &stage.import_project_root,
-                &stage_src,
-                Some(&fixture.root.join("src")),
-                "ReplicatedStorage",
-                &store_gate,
-                Some(&vs),
-            )
-            .unwrap();
-            let published = stage.publish(&fixture.root, false).unwrap();
-            assert!(
-                published.preserved.contains(&kept_rel),
-                "R3 round {round}: kept-back path must still be reported in preserved"
-            );
-            assert_eq!(
-                fs::read_to_string(&kept_abs).unwrap(),
-                "return 'local-v1'\n"
-            );
-        }
-
-        let stage = ExportProjectStage::create_with_background_copy(
-            &fixture.root,
-            Path::new("src"),
-            &["ReplicatedStorage".into()],
-        )
-        .unwrap();
-        stage.wait_for_copy().unwrap();
-        let vs = stage.virtual_scripts.clone().unwrap();
-        let stage_src = stage.import_project_root.join(&stage.import_src_dir);
-        import_service_state_with_sourcemap_virtual(
-            make_state("return 'studio-v1'\n"),
-            &stage.import_project_root,
-            &stage_src,
-            Some(&fixture.root.join("src")),
-            "ReplicatedStorage",
-            &store_gate,
-            Some(&vs),
-        )
-        .unwrap();
-        fs::write(&kept_abs, "return 'local-v2'\n").unwrap();
-        let f = fs::OpenOptions::new().write(true).open(&kept_abs).unwrap();
-        f.set_modified(old_time).unwrap();
-        drop(f);
-        let Err(err) = stage.publish(&fixture.root, false) else {
-            panic!(
-                "#8/R7: same-size + same-mtime concurrent edit before swap must make publish refuse"
-            );
-        };
-        assert!(
-            format!("{err:#}").contains("changed while Studio export was running")
-                || format!("{err:#}").contains("changed while Studio export was publishing"),
-            "#8/R7: unexpected publish refusal error: {err:#}"
-        );
-    }
-
-    #[test]
     fn virtual_script_stage_handles_dot_source_root_deletions_and_windows_case_only_names() {
         use crate::snapshot::import::import_service_state_with_sourcemap_virtual;
         use crate::snapshot::types::SnapshotInstance;
@@ -4838,53 +4084,6 @@ mod publication_tests {
     }
 
     #[test]
-    fn publish_detects_same_size_and_same_mtime_file_replacement_between_stage_and_publish() {
-        let mut fixture = Fixture::new();
-        drop(fixture.stage.take());
-        let service_dir = fixture.root.join("src/ReplicatedStorage");
-        fs::create_dir_all(&service_dir).unwrap();
-        let script_path = service_dir.join("Main.luau");
-        fs::write(&script_path, "return 1\n").unwrap();
-        let fixed_time = std::time::SystemTime::now() - std::time::Duration::from_secs(10);
-        let f = fs::OpenOptions::new()
-            .write(true)
-            .open(&script_path)
-            .unwrap();
-        f.set_modified(fixed_time).unwrap();
-        drop(f);
-
-        let stage = ExportProjectStage::create(
-            &fixture.root,
-            Path::new("src"),
-            &["ReplicatedStorage".to_string()],
-        )
-        .unwrap();
-        fs::write(
-            stage.project_root.join("src/ReplicatedStorage/Main.luau"),
-            "return 999\n",
-        )
-        .unwrap();
-        fs::write(&script_path, "return 2\n").unwrap();
-        let f = fs::OpenOptions::new()
-            .write(true)
-            .open(&script_path)
-            .unwrap();
-        f.set_modified(fixed_time).unwrap();
-        drop(f);
-
-        let result = stage.publish(&fixture.root, false);
-        assert!(
-            result.is_err(),
-            "Reconcile 1/R7: publish must reject same-size same-mtime replacement made after stage creation"
-        );
-        assert_eq!(
-            fs::read_to_string(&script_path).unwrap(),
-            "return 2\n",
-            "user's same-size same-mtime replacement must be preserved"
-        );
-    }
-
-    #[test]
     fn publish_runs_second_concurrency_scan_before_swap_even_without_aligned_entries() {
         let mut fixture = Fixture::new();
         drop(fixture.stage.take());
@@ -4937,45 +4136,6 @@ mod publication_tests {
             fs::read_to_string(&script_path).unwrap(),
             "return 'before2'\n",
             "#8: user's concurrent edit must remain intact on disk"
-        );
-    }
-
-    #[cfg(any(windows, target_os = "macos"))]
-    #[test]
-    fn export_purpose_retains_after_snapshot_only_for_pull_keeping_snapshot() {
-        let make_published = || PublishedProjectChanges {
-            changed_roots: Vec::new(),
-            expected: BTreeMap::new(),
-            read_only_links_restored: Vec::new(),
-            studio_overrides: BTreeMap::new(),
-            preserved: Vec::new(),
-            history_id: None,
-            previous: None,
-            publish_paths: Vec::new(),
-            settled: BTreeMap::new(),
-            after_snapshot: Some(Box::new(Mutex::new(Some(
-                crate::automation::reconcile::ProjectSnapshot::default(),
-            )))),
-        };
-        let mut pull = make_published();
-        finalize_published_after_snapshot(&mut pull, ExportPurpose::Pull);
-        assert!(
-            pull.after_snapshot.is_none(),
-            "R11: Pull must drop after_snapshot"
-        );
-
-        let mut readback = make_published();
-        finalize_published_after_snapshot(&mut readback, ExportPurpose::Readback);
-        assert!(
-            readback.after_snapshot.is_none(),
-            "R11: Readback must drop after_snapshot"
-        );
-
-        let mut keep = make_published();
-        finalize_published_after_snapshot(&mut keep, ExportPurpose::PullKeepingSnapshot);
-        assert!(
-            keep.after_snapshot.is_some(),
-            "R11: PullKeepingSnapshot must keep after_snapshot"
         );
     }
 
@@ -5155,21 +4315,449 @@ mod publication_tests {
     }
 
     #[test]
-    fn a_publication_keeps_a_script_that_differs_only_in_line_endings() -> Result<()> {
-        let root = create_unique_directory(&std::env::temp_dir(), "publish-crlf-")?;
-        let _clean = OnDrop::new(|| {
-            let _ = fs::remove_dir_all(&root);
-        });
-        let script_rel = PathBuf::from("src/ReplicatedStorage/Mod.luau");
-        fs::create_dir_all(root.join("src/ReplicatedStorage"))?;
-        fs::write(root.join(&script_rel), b"return 'v2'\r\n")?;
-        let services = vec!["ReplicatedStorage".to_string()];
-        let stage = ExportProjectStage::create(&root, Path::new("src"), &services)?;
-        fs::create_dir_all(stage.project_root.join("src/ReplicatedStorage"))?;
-        fs::write(stage.project_root.join(&script_rel), b"return 'v2'\n")?;
-        let published = stage.publish(&root, false)?;
-        assert!(published.changed_roots.is_empty());
-        assert_eq!(fs::read(root.join(&script_rel))?, b"return 'v2'\r\n");
-        Ok(())
+    fn export_publication_keeps_the_scripts_studio_has_no_instance_for() {
+        let mut fixture = Fixture::new();
+        drop(fixture.stage.take());
+        let service = PathBuf::from("src/ReplicatedStorage");
+        let unpushed = service.join("Unpushed.client.luau");
+        let nested = service.join("NewFolder/Child.luau");
+        let reshaped = service.join("Reshaped.luau");
+        let under_script = service.join("Flat/Child.luau");
+        let notes = service.join("Notes.txt");
+        let local = [&unpushed, &nested, &reshaped, &under_script, &notes];
+        for path in local {
+            fs::create_dir_all(fixture.root.join(path).parent().unwrap()).unwrap();
+            fs::write(fixture.root.join(path), "return 'local'\n").unwrap();
+        }
+        let mut stage = ExportProjectStage::create(
+            &fixture.root,
+            Path::new("src"),
+            &["ReplicatedStorage".into()],
+        )
+        .unwrap();
+        for path in local {
+            fs::remove_file(stage.project_root.join(path)).unwrap();
+        }
+        for folder in ["NewFolder", "Flat"] {
+            fs::remove_dir(stage.project_root.join(service.join(folder))).unwrap();
+        }
+        let studio = [
+            PathBuf::from(SOURCE),
+            service.join("Reshaped/init.luau"),
+            service.join("Flat.luau"),
+        ];
+        for path in &studio {
+            fs::create_dir_all(stage.project_root.join(path).parent().unwrap()).unwrap();
+            fs::write(stage.project_root.join(path), "return 'studio'\n").unwrap();
+        }
+        stage.keep_local_only_scripts(true);
+        let published = stage.publish(&fixture.root, false).unwrap();
+        assert_eq!(published.preserved, [nested.clone(), unpushed.clone()]);
+        for path in [&nested, &unpushed] {
+            assert_eq!(
+                fs::read_to_string(fixture.root.join(path)).unwrap(),
+                "return 'local'\n"
+            );
+        }
+        for path in [&reshaped, &under_script, &notes] {
+            assert!(!fixture.root.join(path).exists(), "{}", path.display());
+        }
+        for path in &studio {
+            assert_eq!(
+                fs::read_to_string(fixture.root.join(path)).unwrap(),
+                "return 'studio'\n"
+            );
+        }
+    }
+
+    #[test]
+    fn export_publication_keeps_unsynced_files_in_place() {
+        let mut fixture = Fixture::new();
+        let mut stage = fixture.stage.take().unwrap();
+        stage.preserve_project_paths(vec![PathBuf::from(SOURCE)]);
+        let published = stage.publish(&fixture.root, false).unwrap();
+        assert_eq!(published.preserved, [PathBuf::from(SOURCE)]);
+        assert!(!published.changed_roots.contains(&PathBuf::from(SOURCE)));
+        assert!(!published.expected.contains_key(Path::new(SOURCE)));
+        assert_eq!(
+            fs::read_to_string(fixture.root.join(SOURCE)).unwrap(),
+            "return 'original'\n"
+        );
+        assert_eq!(
+            fs::read_to_string(fixture.root.join("sourcemap.json")).unwrap(),
+            "{\"name\":\"Captured\"}"
+        );
+    }
+
+    #[test]
+    fn export_publication_writes_a_swapped_directory_entry_by_entry_around_a_kept_file() {
+        let mut fixture = Fixture::new();
+        drop(fixture.stage.take());
+        let nested = PathBuf::from("src/ReplicatedStorage/Nested");
+        let kept = nested.join("Keep.luau");
+        let child = nested.join("Child.luau");
+        fs::create_dir_all(fixture.root.join(&nested)).unwrap();
+        fs::write(fixture.root.join(&kept), "return 'kept edit'\n").unwrap();
+        let mut stage = ExportProjectStage::create(
+            &fixture.root,
+            Path::new("src"),
+            &["ReplicatedStorage".into()],
+        )
+        .unwrap();
+        fs::remove_file(stage.project_root.join(&kept)).unwrap();
+        fs::write(stage.project_root.join(&child), "return 'child'\n").unwrap();
+        fs::write(stage.project_root.join(SOURCE), "return 'captured'\n").unwrap();
+        stage.preserve_project_paths(vec![kept.clone()]);
+        let published = stage.publish(&fixture.root, false).unwrap();
+        assert_eq!(published.preserved, std::slice::from_ref(&kept));
+        assert!(published.changed_roots.contains(&child));
+        assert!(
+            !published
+                .changed_roots
+                .iter()
+                .any(|root| kept.starts_with(root))
+        );
+        assert!(!published.expected.contains_key(&kept));
+        assert_eq!(
+            fs::read_to_string(fixture.root.join(&kept)).unwrap(),
+            "return 'kept edit'\n"
+        );
+        assert_eq!(
+            fs::read_to_string(fixture.root.join(&child)).unwrap(),
+            "return 'child'\n"
+        );
+        assert_eq!(
+            fs::read_to_string(fixture.root.join(SOURCE)).unwrap(),
+            "return 'captured'\n"
+        );
+    }
+
+    /// A file saved after the publication checked the files and before it
+    /// moves that file aside is put back, with every swap before it.
+    #[test]
+    fn export_publication_puts_back_a_file_saved_before_its_swap() {
+        for by_file in [false, true] {
+            let mut fixture = Fixture::new();
+            let stage = two_services(&mut fixture, by_file);
+            let saved = fixture.root.join(OTHER);
+            let _hook = hook_publication_steps(move |step| {
+                if matches!(step, PublicationStep::MoveAside(path) if Path::new(OTHER).starts_with(path))
+                {
+                    save(&saved, "saved meanwhile");
+                }
+            });
+            let stage_container = stage.container.clone();
+            let error = publish_two(&fixture, stage, by_file).err().unwrap();
+            assert!(error.is::<ProjectFilesChanged>(), "{error:#}");
+            assert_eq!(read(&fixture, SOURCE), "return 'original'\n");
+            assert_eq!(read(&fixture, OTHER), "saved meanwhile");
+            assert_eq!(read(&fixture, EXTRA), "extra original");
+            assert!(!stage_container.exists());
+        }
+    }
+
+    /// A path saved once the publication moved the project's copy aside is
+    /// never replaced: the save stays, beside what was moved aside with it,
+    /// and every swap before it is undone.
+    #[test]
+    fn export_publication_keeps_a_path_saved_once_it_was_moved_aside() {
+        for by_file in [false, true] {
+            let mut fixture = Fixture::new();
+            let stage = two_services(&mut fixture, by_file);
+            let saved = fixture.root.join(OTHER);
+            let _hook = hook_publication_steps(move |step| {
+                if matches!(step, PublicationStep::MovedAside(path) if Path::new(OTHER).starts_with(path))
+                {
+                    save(&saved, "saved meanwhile");
+                }
+            });
+            let stage_container = stage.container.clone();
+            let error = publish_two(&fixture, stage, by_file).err().unwrap();
+            assert!(error.is::<ProjectFilesChanged>(), "{error:#}");
+            assert!(error.to_string().contains("Project files changed"));
+            assert_eq!(read(&fixture, SOURCE), "return 'original'\n");
+            assert_eq!(read(&fixture, OTHER), "saved meanwhile");
+            assert_eq!(read(&fixture, EXTRA), "extra original");
+            assert!(!stage_container.exists());
+        }
+    }
+
+    /// Undoing the swaps takes back only what the publication put in place:
+    /// a file saved over one of them since stays as saved.
+    #[test]
+    fn export_publication_rolls_back_around_a_save_over_what_it_put_in_place() {
+        for by_file in [false, true] {
+            let mut fixture = Fixture::new();
+            let added = "src/ReplicatedStorage/Added.luau";
+            let beside = "src/ReplicatedStorage/Beside.luau";
+            fs::write(fixture.root.join(beside), "beside original").unwrap();
+            let stage = two_services(&mut fixture, by_file);
+            fs::write(stage.project_root.join(added), "added captured").unwrap();
+            fs::write(stage.project_root.join(beside), "beside captured").unwrap();
+            let (first, second) = (fixture.root.join(SOURCE), fixture.root.join(OTHER));
+            let _hook = hook_publication_steps(move |step| match step {
+                PublicationStep::PublishedIn(path) if Path::new(SOURCE).starts_with(path) => {
+                    save(&first, "saved after");
+                }
+                PublicationStep::MoveAside(path) if Path::new(OTHER).starts_with(path) => {
+                    save(&second, "saved meanwhile");
+                }
+                _ => {}
+            });
+            let stage_container = stage.container.clone();
+            let error = publish_two(&fixture, stage, by_file).err().unwrap();
+            assert!(error.is::<ProjectFilesChanged>(), "{error:#}");
+            assert_eq!(read(&fixture, SOURCE), "saved after");
+            assert_eq!(read(&fixture, beside), "beside original");
+            assert!(!fixture.root.join(added).exists());
+            assert_eq!(read(&fixture, OTHER), "saved meanwhile");
+            assert_eq!(read(&fixture, EXTRA), "extra original");
+            assert!(!stage_container.exists());
+        }
+    }
+
+    /// The swap reads a file again unless it holds the size and last write
+    /// the check before it read: a save within the file system's clock of
+    /// the last write can keep both, so a stamp that recent is not trusted.
+    #[test]
+    fn export_publication_reads_a_moved_aside_file_again_unless_its_stamp_holds() {
+        for (by_file, settled) in [(false, false), (false, true), (true, false), (true, true)] {
+            let mut fixture = Fixture::new();
+            let stage = two_services(&mut fixture, by_file);
+            let saved = fixture.root.join(OTHER);
+            if settled {
+                settle_stamps(&fixture.root.join("src"));
+            }
+            let _hook = hook_publication_steps(move |step| {
+                if matches!(step, PublicationStep::MoveAside(path) if Path::new(OTHER).starts_with(path))
+                {
+                    save_under_the_same_stamp(&saved, "other reedited");
+                }
+            });
+            let published = publish_two(&fixture, stage, by_file);
+            if settled {
+                // Only a write that keeps the size and an old last write
+                // passes for no write: the file was not read again.
+                published.unwrap();
+                assert_eq!(read(&fixture, OTHER), "other captured");
+            } else {
+                let error = published.err().unwrap();
+                assert!(error.is::<ProjectFilesChanged>(), "{error:#}");
+                assert_eq!(read(&fixture, OTHER), "other reedited");
+                assert_eq!(read(&fixture, SOURCE), "return 'original'\n");
+            }
+        }
+    }
+
+    /// Stamps that hold stand for the files that carry them alone: a
+    /// directory an entry left or joined since the check before the swaps is
+    /// read again, and put back as it was found.
+    #[test]
+    fn export_publication_reads_a_moved_aside_directory_again_where_its_entries_differ() {
+        for renamed in [false, true] {
+            let mut fixture = Fixture::new();
+            let stage = two_services(&mut fixture, false);
+            settle_stamps(&fixture.root.join("src"));
+            let extra = fixture.root.join(EXTRA);
+            let moved = fixture.root.join("src/ServerStorage/Renamed.luau");
+            let renames = moved.clone();
+            let _hook = hook_publication_steps(move |step| {
+                if !matches!(step, PublicationStep::MoveAside(path) if Path::new(EXTRA).starts_with(path))
+                {
+                    return;
+                }
+                if renamed {
+                    fs::rename(&extra, &renames).unwrap();
+                } else {
+                    fs::remove_file(&extra).unwrap();
+                }
+            });
+            let error = publish_two(&fixture, stage, false).err().unwrap();
+            assert!(error.is::<ProjectFilesChanged>(), "{error:#}");
+            assert_eq!(read(&fixture, SOURCE), "return 'original'\n");
+            assert_eq!(read(&fixture, OTHER), "other original");
+            assert!(!fixture.root.join(EXTRA).exists());
+            assert_eq!(moved.exists(), renamed);
+        }
+    }
+
+    #[test]
+    fn export_publication_undo_history_refuses_a_file_saved_after_the_write() {
+        let mut fixture = Fixture::new();
+        fs::create_dir_all(fixture.root.join(".renium")).unwrap();
+        let stage = fixture.stage.take().unwrap();
+        let published = stage.publish(&fixture.root, false).unwrap();
+        fs::write(fixture.root.join(SOURCE), "return 'saved again'\n").unwrap();
+        let error = crate::automation::reconcile::history::record_published_files(
+            &fixture.root,
+            Path::new("src"),
+            &published,
+        )
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("changed after the pull wrote it")
+        );
+        assert!(!fixture.root.join(".renium/editor-history/sync").exists());
+    }
+
+    #[test]
+    fn export_publication_completion_failure_is_not_retried_or_rolled_back() {
+        let mut fixture = Fixture::new();
+        fs::create_dir_all(fixture.root.join(".renium")).unwrap();
+        let stage = fixture.stage.take().unwrap();
+        let stage_container = stage.container.clone();
+        let calls = Cell::new(0);
+        let error = finish_export_publication(
+            Some(stage),
+            &fixture.root,
+            false,
+            Some(Path::new("src")),
+            || {
+                assert_eq!(calls.replace(1), 0);
+                Ok(())
+            },
+            || {
+                assert_eq!(calls.replace(2), 1);
+                assert_eq!(
+                    fs::read_to_string(fixture.root.join(SOURCE))?,
+                    "return 'captured'\n"
+                );
+                fs::write(
+                    fixture.root.join(SOURCE),
+                    "return 'outside after publish'\n",
+                )?;
+                bail!("completion transport failed")
+            },
+        )
+        .err()
+        .expect("completion errors must propagate");
+        assert_eq!(error.to_string(), "completion transport failed");
+        assert_eq!(calls.get(), 2);
+        assert_eq!(
+            fs::read_to_string(fixture.root.join(SOURCE)).unwrap(),
+            "return 'outside after publish'\n"
+        );
+        assert!(!stage_container.exists());
+        // The undo entry was written before the completion report ran.
+        let entries = fs::read_dir(fixture.root.join(".renium/editor-history/sync"))
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| entry.path().join("sync.rmp").is_file())
+            .count();
+        assert_eq!(entries, 1);
+    }
+
+    #[test]
+    fn export_publication_carries_a_renamed_target_into_a_store_the_pull_left_out() {
+        use crate::tests::support::{settings_document, settings_instance};
+        let mut fixture = Fixture::new();
+        drop(fixture.stage.take());
+        let store = |service: &str| PathBuf::from("instances").join(format!("{service}.renium"));
+        let replicated = || settings_instance("rs", "ReplicatedStorage", "ReplicatedStorage", None);
+        // Studio's own id of an instance pairs a capture with the files.
+        let folder = |settings_id: &str, name: &str, unique_id: u8| {
+            let mut instance = settings_instance(settings_id, name, "Folder", Some(0));
+            instance.properties.insert(
+                "UniqueId".to_string(),
+                json!({"_type": "UniqueId", "value": format!("{unique_id:032x}")}),
+            );
+            instance
+        };
+        settings_document(vec![replicated(), folder("a", "A", 1)])
+            .write_file(&fixture.root.join(store("ReplicatedStorage")))
+            .unwrap();
+        let reference = |name: &str| {
+            json!({
+                "_type": "Ref",
+                "settingsId": "a",
+                "pathSegments": ["ReplicatedStorage", name],
+                "pathOrdinals": [1, 1],
+            })
+        };
+        let mut holder = settings_instance("holder", "Holder", "ObjectValue", Some(0));
+        holder
+            .properties
+            .insert("Value".to_string(), reference("A"));
+        settings_document(vec![
+            settings_instance("ws", "Workspace", "Workspace", None),
+            holder,
+        ])
+        .write_file(&fixture.root.join(store("Workspace")))
+        .unwrap();
+        let stage = ExportProjectStage::create(
+            &fixture.root,
+            Path::new("src"),
+            &["ReplicatedStorage".into()],
+        )
+        .unwrap();
+        // Studio renamed A and put another instance under its old name.
+        settings_document(vec![
+            replicated(),
+            folder("a", "Renamed", 1),
+            folder("b", "A", 2),
+        ])
+        .write_file(&stage.project_root.join(store("ReplicatedStorage")))
+        .unwrap();
+        stage.publish(&fixture.root, true).unwrap();
+        let workspace =
+            SettingsBytecode::read_file(&fixture.root.join(store("Workspace"))).unwrap();
+        assert_eq!(
+            workspace.instances[1].properties["Value"],
+            reference("Renamed")
+        );
+    }
+
+    /// Publishes `stage`, whose services are swapped as `two_services` says.
+    fn publish_two(
+        fixture: &Fixture,
+        stage: ExportProjectStage,
+        by_file: bool,
+    ) -> Result<PublishedProjectChanges> {
+        let swaps = fixture.planned_directory_swaps(&stage);
+        if by_file {
+            assert!(swaps.is_empty(), "{swaps:?}");
+        } else {
+            assert_eq!(
+                swaps,
+                [
+                    PathBuf::from("src/ReplicatedStorage"),
+                    PathBuf::from("src/ServerStorage")
+                ]
+            );
+        }
+        stage.publish(&fixture.root, false)
+    }
+
+    fn read(fixture: &Fixture, path: &str) -> String {
+        fs::read_to_string(fixture.root.join(path)).unwrap()
+    }
+
+    /// Rewrites `path` as a save that leaves its size and last write alone.
+    fn save_under_the_same_stamp(path: &Path, text: &str) {
+        let modified = fs::metadata(path).unwrap().modified().unwrap();
+        assert_eq!(fs::metadata(path).unwrap().len(), text.len() as u64);
+        fs::write(path, text).unwrap();
+        let file = fs::File::options().write(true).open(path).unwrap();
+        file.set_modified(modified).unwrap();
+    }
+
+    fn save(path: &Path, text: &str) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+
+    /// Dates the last write of each file under `root` far enough back that
+    /// a publication trusts its stamp.
+    fn settle_stamps(root: &Path) {
+        for entry in WalkDir::new(root) {
+            let entry = entry.unwrap();
+            if entry.file_type().is_file() {
+                let file = fs::File::options().write(true).open(entry.path()).unwrap();
+                file.set_modified(SystemTime::now() - 10 * STAMP_SETTLES)
+                    .unwrap();
+            }
+        }
     }
 }

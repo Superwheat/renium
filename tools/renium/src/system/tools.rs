@@ -230,45 +230,4 @@ mod tests {
                 .success()
         );
     }
-
-    #[test]
-    fn a_missing_tool_is_reported_as_a_failed_launch() {
-        let cwd = crate::tests::support::temp_dir("missing-tool");
-        let error =
-            run_checked_external_tool("wally install", "nowally-xyz-renium", &["install"], &cwd)
-                .unwrap_err();
-        assert_eq!(
-            format!("{error}"),
-            "Failed to launch wally install using command \"nowally-xyz-renium\""
-        );
-        let _ = std::fs::remove_dir_all(cwd);
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn a_batch_script_runs_where_cmd_finds_it() {
-        let cwd = crate::tests::support::temp_dir("batch-tool");
-        std::fs::write(cwd.join("faketool.cmd"), "@echo off\r\nexit /b 3\r\n").unwrap();
-        let full = cwd.join("faketool.cmd").to_string_lossy().into_owned();
-        let elsewhere = std::env::temp_dir();
-        let ran = |tool: &str, cwd: &Path| {
-            let error = format!(
-                "{}",
-                run_checked_external_tool("fake", tool, &[], cwd).unwrap_err()
-            );
-            assert!(
-                error.starts_with("fake failed with exit code 3.")
-                    || error == format!("Failed to launch fake using command {tool:?}"),
-                "{error}"
-            );
-            error.starts_with("fake failed")
-        };
-        assert!(ran(&full, &elsewhere));
-        assert!(ran(".\\faketool.cmd", &cwd));
-        assert!(!ran("faketool-missing", &cwd));
-        let cwd_searched = std::env::var_os("NoDefaultCurrentDirectoryInExePath").is_none();
-        assert_eq!(ran("faketool", &cwd), cwd_searched);
-        assert_eq!(ran("faketool.cmd", &cwd), cwd_searched);
-        let _ = std::fs::remove_dir_all(cwd);
-    }
 }

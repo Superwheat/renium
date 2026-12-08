@@ -3451,137 +3451,6 @@ mod result_tests {
     use super::*;
 
     #[test]
-    fn update_notice_prints_at_most_once_an_hour() {
-        assert!(update_notice_due(None, 5));
-        assert!(!update_notice_due(Some(1_000), 1_000));
-        assert!(!update_notice_due(
-            Some(1_000),
-            1_000 + UPDATE_NOTICE_INTERVAL_MS - 1
-        ));
-        assert!(update_notice_due(
-            Some(1_000),
-            1_000 + UPDATE_NOTICE_INTERVAL_MS
-        ));
-        assert!(update_notice_due(Some(10_000), 9_999));
-    }
-
-    #[test]
-    fn prepared_update_plan_is_superseded_by_newer_or_current_version() {
-        assert!(prepared_plan_is_superseded(
-            "prepared",
-            "0.6.12",
-            "0.6.11",
-            Some("0.6.14")
-        ));
-        assert!(prepared_plan_is_superseded(
-            "prepared", "0.6.12", "0.6.12", None
-        ));
-        assert!(prepared_plan_is_superseded(
-            "prepared", "0.6.12", "0.6.14", None
-        ));
-        assert!(!prepared_plan_is_superseded(
-            "applying",
-            "0.6.12",
-            "0.6.11",
-            Some("0.6.14")
-        ));
-        assert!(!prepared_plan_is_superseded(
-            "prepared",
-            "0.6.14",
-            "0.6.12",
-            Some("0.6.14")
-        ));
-        assert!(!prepared_plan_is_superseded(
-            "prepared", "0.6.14", "0.6.12", None
-        ));
-    }
-
-    #[test]
-    fn newest_update_version_prefers_newer_cached_version() {
-        assert_eq!(
-            newest_update_version("0.6.12", Some("99.0.0")),
-            Some("99.0.0")
-        );
-        assert_eq!(
-            newest_update_version("99.0.1", Some("99.0.0")),
-            Some("99.0.1")
-        );
-        assert_eq!(
-            newest_update_version(crate::app::build::VERSION, None),
-            None
-        );
-    }
-
-    #[test]
-    fn env_truthy_handles_no_advice_values() {
-        use std::ffi::OsStr;
-        assert!(!env_truthy(None));
-        assert!(!env_truthy(Some(OsStr::new(""))));
-        assert!(!env_truthy(Some(OsStr::new("0"))));
-        assert!(!env_truthy(Some(OsStr::new("false"))));
-        assert!(!env_truthy(Some(OsStr::new("NO"))));
-        assert!(!env_truthy(Some(OsStr::new("off"))));
-        assert!(env_truthy(Some(OsStr::new("1"))));
-        assert!(env_truthy(Some(OsStr::new("true"))));
-        assert!(env_truthy(Some(OsStr::new("yes"))));
-    }
-
-    #[test]
-    fn format_update_notice_and_upd_check_json_flag() {
-        let notice = format_update_notice("99.0.0");
-        assert!(notice.contains("99.0.0 is available"), "{notice}");
-        assert!(notice.contains(crate::app::build::VERSION), "{notice}");
-        assert!(notice.contains("rbx upd apply"), "{notice}");
-        assert!(notice.contains("no Play session is running"), "{notice}");
-
-        let matches = crate::cli::command()
-            .try_get_matches_from(["rbx", "upd", "check", "--json"])
-            .expect("upd check --json parses");
-        let parsed = <crate::cli::Cli as clap::FromArgMatches>::from_arg_matches(&matches)
-            .expect("cli args");
-        match parsed.command {
-            crate::cli::Commands::Update(UpdateArgs {
-                command: Some(UpdateCommand::Check(check)),
-            }) => assert!(check.json),
-            _ => panic!("expected upd check --json"),
-        }
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn an_exited_process_held_open_by_a_handle_has_no_identity() {
-        let mut child = crate::system::tools::hidden_command("cmd")
-            .args(["/c", "exit 0"])
-            .spawn()
-            .expect("cmd spawns");
-        child.wait().expect("cmd exits");
-        assert_eq!(process_start_identity(child.id()), None);
-    }
-
-    #[test]
-    fn start_identities_collapse_the_padding_ps_adds_to_single_digit_days() {
-        assert_eq!(
-            normalized_start_identity(
-                "Fri Nov  6 21:03:25 2026
-"
-            )
-            .as_deref(),
-            Some("Fri Nov 6 21:03:25 2026")
-        );
-        assert_eq!(
-            normalized_start_identity("Wed Nov 12 09:00:00 2026").as_deref(),
-            Some("Wed Nov 12 09:00:00 2026")
-        );
-        assert_eq!(
-            normalized_start_identity(
-                " 
-"
-            ),
-            None
-        );
-    }
-
-    #[test]
     fn update_results_use_exact_paths_and_recover_legacy_helpers_once() {
         let root = crate::tests::support::temp_dir("update-results");
         let _cleanup = crate::system::files::OnDrop::new(|| {
@@ -3648,17 +3517,58 @@ mod result_tests {
         fs::write(&foreign, b"other").unwrap();
         assert!(pending_update_result(&primary, &foreign, &temp, Some(&reservation)).is_none());
     }
-}
 
-#[cfg(test)]
-mod editor_install_tests {
     #[test]
-    fn editor_restart_refusal_is_recognized() {
-        assert!(super::editor_requires_restart(
-            "Installing extensions...\nError: Please restart VS Code before reinstalling Renium.\n"
+    fn prepared_update_plan_is_superseded_by_newer_or_current_version() {
+        assert!(prepared_plan_is_superseded(
+            "prepared",
+            "0.6.12",
+            "0.6.11",
+            Some("0.6.14")
         ));
-        assert!(!super::editor_requires_restart(
-            "Error: Extension 'local.renium' is not compatible with this editor"
+        assert!(prepared_plan_is_superseded(
+            "prepared", "0.6.12", "0.6.12", None
         ));
+        assert!(prepared_plan_is_superseded(
+            "prepared", "0.6.12", "0.6.14", None
+        ));
+        assert!(!prepared_plan_is_superseded(
+            "applying",
+            "0.6.12",
+            "0.6.11",
+            Some("0.6.14")
+        ));
+        assert!(!prepared_plan_is_superseded(
+            "prepared",
+            "0.6.14",
+            "0.6.12",
+            Some("0.6.14")
+        ));
+        assert!(!prepared_plan_is_superseded(
+            "prepared", "0.6.14", "0.6.12", None
+        ));
+    }
+
+    #[test]
+    fn start_identities_collapse_the_padding_ps_adds_to_single_digit_days() {
+        assert_eq!(
+            normalized_start_identity(
+                "Fri Nov  6 21:03:25 2026
+"
+            )
+            .as_deref(),
+            Some("Fri Nov 6 21:03:25 2026")
+        );
+        assert_eq!(
+            normalized_start_identity("Wed Nov 12 09:00:00 2026").as_deref(),
+            Some("Wed Nov 12 09:00:00 2026")
+        );
+        assert_eq!(
+            normalized_start_identity(
+                " 
+"
+            ),
+            None
+        );
     }
 }

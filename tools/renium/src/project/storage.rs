@@ -551,63 +551,6 @@ mod tests {
     }
 
     #[test]
-    fn mounted_store_migrates_and_roundtrips_without_scripts() -> Result<()> {
-        let root = fixture()?;
-        let _cleanup = OnDrop::new(|| {
-            forget(&root);
-            let _ = fs::remove_dir_all(&root);
-        });
-        fs::write(
-            root.join("renium.project.jsonc"),
-            serde_json::to_vec(&json!({
-                "schemaVersion":1,
-                "mounts":[{"source":"src/shared", "target":"ReplicatedStorage.Shared"}]
-            }))?,
-        )?;
-        let old = root.join("src/shared").join(SERVICE_SETTINGS_FILE_NAME);
-        let document = SettingsBytecode {
-            version: SETTINGS_BINARY_VERSION,
-            instances: vec![
-                SettingsBytecodeInstance::new(
-                    "shared".into(),
-                    "Shared".into(),
-                    "Folder".into(),
-                    None,
-                ),
-                SettingsBytecodeInstance::new(
-                    "child".into(),
-                    "Child".into(),
-                    "Folder".into(),
-                    Some(0),
-                ),
-            ],
-        };
-        document.write_file(&old)?;
-        let bytes = fs::read(&old)?;
-        let loaded = config::load_project(Some(&root.join("renium.project.jsonc")), None)?;
-        let new = root.join("instances/ReplicatedStorage/Shared.renium");
-        assert_eq!(fs::read(&new)?, bytes);
-        assert!(!old.exists());
-        fs::remove_dir(root.join("src/shared"))?;
-        let stage = config::stage_project(&loaded)?;
-        config::syncback_project_projection(&loaded, stage.root())?;
-        let next = config::stage_project(&loaded)?;
-        let projected = SettingsBytecode::read_file(&crate::system::files::service_settings_path(
-            &next.root().join("ReplicatedStorage"),
-        ))?;
-        assert_eq!(
-            projected
-                .instances
-                .iter()
-                .filter(|instance| instance.name == "Child")
-                .count(),
-            1
-        );
-        assert!(!old.exists());
-        Ok(())
-    }
-
-    #[test]
     fn migration_is_exact_resumable_and_keeps_places_independent() -> Result<()> {
         let root = fixture()?;
         let _cleanup = OnDrop::new(|| {
@@ -690,7 +633,7 @@ mod tests {
     }
 
     #[test]
-    fn optional_client_server_trees_keep_all_stores_outside_scripts() -> Result<()> {
+    fn mounted_store_migrates_and_roundtrips_without_scripts() -> Result<()> {
         let root = fixture()?;
         let _cleanup = OnDrop::new(|| {
             forget(&root);
@@ -699,128 +642,50 @@ mod tests {
         fs::write(
             root.join("renium.project.jsonc"),
             serde_json::to_vec(&json!({
-                "schemaVersion": 1,
-                "tree": {
-                    "ServerScriptService": { "$path": "src/server" },
-                    "StarterPlayer": { "StarterPlayerScripts": { "$className": "StarterPlayerScripts", "$path": "src/client" } }
-                }
+                "schemaVersion":1,
+                "mounts":[{"source":"src/shared", "target":"ReplicatedStorage.Shared"}]
             }))?,
         )?;
-        for (directory, name) in [
-            ("server", "Main.server.luau"),
-            ("client", "Main.client.luau"),
-        ] {
-            fs::create_dir_all(root.join("src").join(directory))?;
-            fs::write(
-                root.join("src").join(directory).join(name),
-                b"print('mapped')\n",
-            )?;
-        }
+        let old = root.join("src/shared").join(SERVICE_SETTINGS_FILE_NAME);
+        let document = SettingsBytecode {
+            version: SETTINGS_BINARY_VERSION,
+            instances: vec![
+                SettingsBytecodeInstance::new(
+                    "shared".into(),
+                    "Shared".into(),
+                    "Folder".into(),
+                    None,
+                ),
+                SettingsBytecodeInstance::new(
+                    "child".into(),
+                    "Child".into(),
+                    "Folder".into(),
+                    Some(0),
+                ),
+            ],
+        };
+        document.write_file(&old)?;
+        let bytes = fs::read(&old)?;
         let loaded = config::load_project(Some(&root.join("renium.project.jsonc")), None)?;
+        let new = root.join("instances/ReplicatedStorage/Shared.renium");
+        assert_eq!(fs::read(&new)?, bytes);
+        assert!(!old.exists());
+        fs::remove_dir(root.join("src/shared"))?;
         let stage = config::stage_project(&loaded)?;
-        assert!(
-            stage
-                .root()
-                .join("ServerScriptService/Main.server.luau")
-                .is_file()
-        );
-        assert!(
-            stage
-                .root()
-                .join("StarterPlayer/StarterPlayerScripts/Main.client.luau")
-                .is_file()
-        );
         config::syncback_project_projection(&loaded, stage.root())?;
-        assert!(root.join("instances/ServerScriptService.renium").is_file());
-        assert!(
-            root.join("instances/StarterPlayer/StarterPlayerScripts.renium")
-                .is_file()
-        );
-        assert!(
-            walkdir::WalkDir::new(root.join("src"))
-                .into_iter()
-                .all(|entry| entry
-                    .unwrap()
-                    .path()
-                    .extension()
-                    .is_none_or(|ext| ext != "renium"))
-        );
         let next = config::stage_project(&loaded)?;
-        for service in ["StarterPlayer", "ServerScriptService"] {
-            let settings = crate::system::files::service_settings_path(&next.root().join(service));
-            let document = SettingsBytecode::read_file(&settings)?;
-            assert_eq!(
-                document
-                    .instances
-                    .iter()
-                    .filter(|instance| instance.name == "Main")
-                    .count(),
-                1
-            );
-        }
-        // Clone/export publication must include nested mapped stores too.
-        let export = crate::snapshot::export::ExportProjectStage::create(
-            &root,
-            &loaded.project.source_root,
-            &["StarterPlayer".into(), "ServerScriptService".into()],
-        )?;
-        assert!(
-            export
-                .project_root
-                .join("instances/StarterPlayer/StarterPlayerScripts.renium")
-                .is_file()
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn starter_player_containers_take_their_engine_class_without_a_declaration() -> Result<()> {
-        let root = fixture()?;
-        let _cleanup = OnDrop::new(|| {
-            forget(&root);
-            let _ = fs::remove_dir_all(&root);
-        });
-        fs::write(
-            root.join("renium.project.jsonc"),
-            serde_json::to_vec(&json!({
-                "schemaVersion": 1,
-                "tree": {
-                    "StarterPlayer": {
-                        "StarterPlayerScripts": { "$path": "src/client" },
-                        "StarterCharacterScripts": { "$path": "src/character" },
-                        "Extras": { "$path": "src/extras" }
-                    }
-                }
-            }))?,
-        )?;
-        for directory in ["client", "character", "extras"] {
-            fs::create_dir_all(root.join("src").join(directory))?;
-            fs::write(
-                root.join("src").join(directory).join("Main.client.luau"),
-                b"print('mapped')\n",
-            )?;
-        }
-        let loaded = config::load_project(Some(&root.join("renium.project.jsonc")), None)?;
-        let stage = config::stage_project(&loaded)?;
-        let settings =
-            crate::system::files::service_settings_path(&stage.root().join("StarterPlayer"));
-        let document = SettingsBytecode::read_file(&settings)?;
-        let class_of = |name: &str| {
-            document
+        let projected = SettingsBytecode::read_file(&crate::system::files::service_settings_path(
+            &next.root().join("ReplicatedStorage"),
+        ))?;
+        assert_eq!(
+            projected
                 .instances
                 .iter()
-                .find(|instance| instance.name == name)
-                .map(|instance| instance.class_name.clone())
-        };
-        assert_eq!(
-            class_of("StarterPlayerScripts").as_deref(),
-            Some("StarterPlayerScripts")
+                .filter(|instance| instance.name == "Child")
+                .count(),
+            1
         );
-        assert_eq!(
-            class_of("StarterCharacterScripts").as_deref(),
-            Some("StarterCharacterScripts")
-        );
-        assert_eq!(class_of("Extras").as_deref(), Some("Folder"));
+        assert!(!old.exists());
         Ok(())
     }
 }

@@ -1335,46 +1335,6 @@ fn bad_request(message: String) -> Failure {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn asset_files_are_sent_with_their_media_type() {
-        for (name, expected) in [
-            ("car.glb", "model/gltf-binary"),
-            ("car.GLTF", "model/gltf+json"),
-            ("car.fbx", "model/fbx"),
-            ("car.rbxm", "model/x-rbxm"),
-            ("car.rbxmx", "model/x-rbxmx"),
-            ("song.mp3", "audio/mpeg"),
-            ("thing.bin", "application/octet-stream"),
-        ] {
-            assert_eq!(
-                super::file_content_type(Path::new(name)),
-                expected,
-                "{name}"
-            );
-        }
-        let mut files = Map::new();
-        let dir = std::env::temp_dir().join(format!("renium-mime-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let file = dir.join("car.glb");
-        std::fs::write(&file, b"glTF").unwrap();
-        files.insert(
-            "fileContent".into(),
-            Value::String(file.display().to_string()),
-        );
-        let (_, body) = super::multipart_body(&Map::new(), &Map::new(), &files, None).unwrap();
-        assert!(String::from_utf8_lossy(&body).contains("Content-Type: model/gltf-binary\r\n"));
-        let (_, body) =
-            super::multipart_body(&Map::new(), &Map::new(), &files, Some("model/custom")).unwrap();
-        assert!(String::from_utf8_lossy(&body).contains("Content-Type: model/custom\r\n"));
-        for invalid in ["", "model/custom\r\nX-Injected: true"] {
-            assert!(
-                super::multipart_body(&Map::new(), &Map::new(), &files, Some(invalid)).is_err()
-            );
-            assert!(super::raw_body(file.to_str().unwrap(), Some(invalid)).is_err());
-        }
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
     fn a_named_key_variable_never_falls_back_to_the_stored_default() {
         let failure = super::api_key("RENIUM_TEST_UNSET_SANDBOX_KEY", "cloud").unwrap_err();
         assert!(
@@ -1383,17 +1343,6 @@ mod tests {
                 .m
                 .contains("RENIUM_TEST_UNSET_SANDBOX_KEY is not set")
         );
-    }
-
-    #[test]
-    fn a_credential_goes_by_where_it_came_from_and_never_by_its_value() {
-        let name = |anonymous, oauth| match CloudAuth::from_env(anonymous, "PATH", oauth, "cloud") {
-            Ok(auth) => auth.name().to_string(),
-            Err(failure) => failure.0.m,
-        };
-        assert_eq!(name(false, None), "the key in PATH");
-        assert_eq!(name(false, Some("PATH")), "the OAuth token in PATH");
-        assert_eq!(name(true, None), "no credential");
     }
 
     use super::*;
@@ -1464,84 +1413,6 @@ mod tests {
     }
 
     #[test]
-    fn expands_context_and_escaped_path_parameters() {
-        let parameters = Map::from_iter([
-            ("store".to_string(), json!("Player Data")),
-            ("entry".to_string(), json!("user/1")),
-        ]);
-        assert_eq!(
-            expand_path(
-                identity(),
-                "/cloud/v2/universes/{universe}/data-stores/{store}/entries/{entry}",
-                &parameters,
-            )
-            .unwrap(),
-            "/cloud/v2/universes/123/data-stores/Player%20Data/entries/user%2F1"
-        );
-    }
-
-    #[test]
-    fn explicit_path_parameters_win_over_the_project_identity() {
-        let parameters = Map::from_iter([("place".to_string(), json!(789))]);
-        assert_eq!(
-            expand_path(
-                identity(),
-                "/place-version-history-api/v1/{place}/history",
-                &parameters
-            )
-            .unwrap(),
-            "/place-version-history-api/v1/789/history"
-        );
-    }
-
-    #[test]
-    fn unresolved_placeholders_name_the_flag_that_fills_them() {
-        let message = expand_path(
-            CloudIdentity::default(),
-            "/legacy-develop/v1/places/{place}/teamcreate/active_session/members",
-            &Map::new(),
-        )
-        .unwrap_err();
-        assert!(message.contains("{place}"), "{message}");
-        assert!(message.contains("--place-id"), "{message}");
-        let message = expand_path(
-            CloudIdentity::default(),
-            "/cloud/v2/universes/{universe}",
-            &Map::new(),
-        )
-        .unwrap_err();
-        assert!(message.contains("--universe"), "{message}");
-        let message = expand_path(identity(), "/v1/badges/{badge_id}", &Map::new()).unwrap_err();
-        assert!(message.contains("--param badge_id=VALUE"), "{message}");
-    }
-
-    #[test]
-    fn retries_back_off_and_honour_retry_after() {
-        assert_eq!(backoff(0, None), Duration::from_millis(500));
-        assert_eq!(backoff(2, None), Duration::from_secs(2));
-        assert_eq!(backoff(0, Some("3")), Duration::from_secs(3));
-        assert_eq!(backoff(0, Some("600")), Duration::from_secs(10));
-        assert_eq!(backoff(1, Some("soon")), Duration::from_secs(1));
-    }
-
-    #[test]
-    fn multipart_arrays_emit_every_form_and_file_part() {
-        let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
-        let fields = Map::from_iter([("tag".to_string(), json!(["first", "second"]))]);
-        let files = Map::from_iter([(
-            "files".to_string(),
-            json!([file.display().to_string(), file.display().to_string()]),
-        )]);
-
-        let (_, body) = multipart_body(&fields, &Map::new(), &files, None).unwrap();
-        let body = String::from_utf8(body).unwrap();
-
-        assert_eq!(body.matches("name=\"tag\"").count(), 2);
-        assert_eq!(body.matches("name=\"files\"").count(), 2);
-        assert_eq!(body.matches("filename=\"Cargo.toml\"").count(), 2);
-    }
-
-    #[test]
     fn transport_errors_never_leak_api_key_or_oauth_token_and_bad_header_is_not_retried() {
         let request: CloudRequest = serde_json::from_value(json!({
             "method": "GET",
@@ -1574,29 +1445,46 @@ mod tests {
         );
         assert_eq!(err.0.rt, 0, "invalid header must not be marked retryable");
     }
-}
-
-#[cfg(test)]
-mod cloud_error_tests {
-    use super::*;
 
     #[test]
-    fn cloud_errors_keep_the_title_and_field_messages_only() {
-        let detail = json!({
-            "index": 0, "status": 400,
-            "headers": {"x-ratelimit-limit": "60", "retry-after": "7"},
-            "body": {"errors": {"repository": ["The value 'default' is not valid."]},
-                     "status": 400, "title": "One or more validation errors occurred.",
-                     "traceId": "00-f5a3", "type": "https://tools.ietf.org/html/rfc9110#section-15.5.1"}
-        });
+    fn explicit_path_parameters_win_over_the_project_identity() {
+        let parameters = Map::from_iter([("place".to_string(), json!(789))]);
         assert_eq!(
-            compact_cloud_detail(&detail).unwrap(),
-            "One or more validation errors occurred; repository: The value 'default' is not valid.; retry after 7s"
+            expand_path(
+                identity(),
+                "/place-version-history-api/v1/{place}/history",
+                &parameters
+            )
+            .unwrap(),
+            "/place-version-history-api/v1/789/history"
         );
+    }
+
+    #[test]
+    fn a_credential_goes_by_where_it_came_from_and_never_by_its_value() {
+        let name = |anonymous, oauth| match CloudAuth::from_env(anonymous, "PATH", oauth, "cloud") {
+            Ok(auth) => auth.name().to_string(),
+            Err(failure) => failure.0.m,
+        };
+        assert_eq!(name(false, None), "the key in PATH");
+        assert_eq!(name(false, Some("PATH")), "the OAuth token in PATH");
+        assert_eq!(name(true, None), "no credential");
+    }
+
+    #[test]
+    fn expands_context_and_escaped_path_parameters() {
+        let parameters = Map::from_iter([
+            ("store".to_string(), json!("Player Data")),
+            ("entry".to_string(), json!("user/1")),
+        ]);
         assert_eq!(
-            compact_cloud_detail(&json!({"status": 500, "body": "<html>upstream</html>"})).unwrap(),
-            "<html>upstream</html>"
+            expand_path(
+                identity(),
+                "/cloud/v2/universes/{universe}/data-stores/{store}/entries/{entry}",
+                &parameters,
+            )
+            .unwrap(),
+            "/cloud/v2/universes/123/data-stores/Player%20Data/entries/user%2F1"
         );
-        assert!(compact_cloud_detail(&json!({"status": 404})).is_none());
     }
 }

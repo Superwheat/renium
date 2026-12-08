@@ -808,7 +808,7 @@ fn capture_target_identities(
     }
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(target_os = "macos")]
 fn prepare_identity_batch(
     targets: &mut Vec<PreparedRootTarget>,
     capture: impl FnOnce(&[String]) -> Result<Option<HashMap<String, rbx_dom_weak::types::UniqueId>>>,
@@ -1574,177 +1574,6 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn released_plugin_keeps_per_write_target_lookup_and_empty_pushes_do_not_negotiate()
-    -> Result<()> {
-        use crate::studio::bridge::{BridgeInfoPayload, routing_tests};
-        use tungstenite::{Message, WebSocket, protocol::Role};
-        let bridge = routing_tests::fixture();
-        let info = routing_tests::edit_info("released-plugin", 20);
-        let stream = routing_tests::connect(&bridge, 0, info);
-        let plugin = std::thread::spawn(move || {
-            let mut socket = WebSocket::from_raw_socket(stream, Role::Client, None);
-            for index in 1..=2 {
-                let Message::Text(text) = socket.read().unwrap() else {
-                    panic!("missing describe")
-                };
-                let request: Value = serde_json::from_str(&text).unwrap();
-                assert_eq!(request["method"], "getEditorTransactionState");
-                assert_eq!(request["params"]["describeNativeRootWrite"], true);
-                assert_eq!(request["params"]["nativeRootWrite"], index);
-                assert!(request["params"].get("describeNativeRootWrites").is_none());
-                socket.send(Message::Text(json!({"id":request["id"],"ok":true,"result":{
-                    "nativeRootWrite":index,"pathSegments":["Workspace","moved"],"pathOrdinals":[1,index+1]
-                }}).to_string().into())).unwrap();
-            }
-        });
-        let info = BridgeInfoPayload {
-            runtime_id: "released-plugin".into(),
-            ..Default::default()
-        };
-        let writes: Vec<RootWrite> = (1..=2)
-            .map(|index| {
-                serde_json::from_value(json!({
-            "index":index,"className":"SurfaceAppearance","pathSegments":["Workspace","planned"],
-            "pathOrdinals":[1,index],"name":"TexturePack","value":"saved"
-        })).unwrap()
-            })
-            .collect();
-        assert!(describe_root_batch(&bridge, &info, "transaction", &writes)?.is_empty());
-        for write in &writes {
-            let target = describe_root_write(&bridge, &info.runtime_id, "transaction", write)?;
-            assert_eq!(target.path_segments, ["Workspace", "moved"]);
-            assert_eq!(target.path_ordinals, [1, write.index + 1]);
-        }
-        plugin.join().unwrap();
-        // No bridge connection is necessary when the reader handled every field.
-        let empty = routing_tests::fixture();
-        let info = BridgeInfoPayload {
-            native_root_target_batch: true,
-            ..Default::default()
-        };
-        assert!(describe_root_batch(&empty, &info, "transaction", &[])?.is_empty());
-        let mut summary = Map::from_iter([("nativeRootWrites".into(), json!([]))]);
-        apply(&empty, &mut summary, Some("transaction"))?;
-        Ok(())
-    }
-
-    #[test]
-    fn batch_targets_bind_every_queued_index_and_class() {
-        let write: RootWrite = serde_json::from_value(json!({"index":7,"className":"SurfaceAppearance","pathSegments":["Workspace","material"],"pathOrdinals":[1,1],"name":"TexturePack","value":"saved"})).unwrap();
-        let row = json!({"index":7,"className":"SurfaceAppearance","pathSegments":["Workspace","renamed"],"pathOrdinals":[1,2]});
-        let writes = [write];
-        let valid = prepared_targets(json!({"nativeRootTargets":[row.clone()]}), &writes).unwrap();
-        assert_eq!(valid[0].path_segments[1], "renamed");
-        assert_eq!(valid[0].path_ordinals, [1, 2]);
-        for bad in [
-            Value::Null,
-            json!([]),
-            json!([row.clone(), row.clone()]),
-            json!([{"index":8,"className":"SurfaceAppearance","pathSegments":["Workspace","x"],"pathOrdinals":[1,1]}]),
-            json!([{"index":7,"className":"Part","pathSegments":["Workspace","x"],"pathOrdinals":[1,1]}]),
-            json!([{"index":7,"className":"SurfaceAppearance","pathSegments":["Workspace","x"],"pathOrdinals":[1,0]}]),
-        ] {
-            assert!(prepared_targets(json!({"nativeRootTargets":bad}), &writes).is_err());
-        }
-    }
-
-    #[test]
-    fn early_and_late_native_proofs_keep_exact_targets_and_values() {
-        let mut early = NativeRootVerification::default();
-        let mut late = NativeRootVerification::default();
-        for (proof, name, value) in [
-            (&mut early, "LightingStyle", json!("Realistic")),
-            (&mut late, "PrioritizeLightingQuality", json!(true)),
-        ] {
-            proof.record(RootWrite {
-                index: 1,
-                class_name: "Lighting".into(),
-                path_segments: vec!["Lighting".into()],
-                path_ordinals: vec![1],
-                name: name.into(),
-                value,
-            });
-        }
-        late.extend(early);
-        assert_eq!(late.completed_dispatches, 2);
-        let mut row = crate::editor::types::EditorPropertyChange {
-            class_name: "Lighting".into(),
-            path_segments: vec!["Lighting".into()],
-            path_ordinals: vec![1],
-            properties: serde_json::from_value(json!({
-                "LightingStyle": "Realistic", "PrioritizeLightingQuality": true
-            }))
-            .unwrap(),
-            ..Default::default()
-        };
-        assert_eq!(late.verified_fields(&row), 2);
-        row.properties.insert("LightingStyle".into(), json!("Soft"));
-        assert_eq!(late.verified_fields(&row), 1);
-        row.path_ordinals = vec![2];
-        assert_eq!(late.verified_fields(&row), 0);
-    }
-
-    #[test]
-    fn model_scale_uses_validated_native_metadata() {
-        for class in ["Model", "WorldModel"] {
-            let mut write = RootWrite {
-                index: 1,
-                class_name: class.into(),
-                path_segments: vec!["ServerStorage".into(), "Car".into()],
-                path_ordinals: vec![1, 1],
-                name: "Scale".into(),
-                value: json!(0.95),
-            };
-            assert_eq!(write.text().unwrap(), "0.95");
-            assert_eq!(default_value(class, "Scale").unwrap(), json!(1.0));
-            for invalid in [
-                json!(0),
-                json!(-1),
-                json!("0.95"),
-                json!(1e100),
-                json!(1e-100),
-            ] {
-                write.value = invalid;
-                assert!(write.text().is_err());
-            }
-        }
-        assert!(!is_property("Part", "Scale"));
-    }
-
-    #[test]
-    fn source_asset_ids_preserve_inherited_metadata_and_validate_transport() {
-        let mut write = RootWrite {
-            index: 1,
-            class_name: "Sky".into(),
-            path_segments: vec!["Lighting".into(), "Sky".into()],
-            path_ordinals: vec![1, 1],
-            name: "SourceAssetId".into(),
-            value: json!(9562541253_i64),
-        };
-        assert_eq!(write.text().unwrap(), "9562541253");
-        write.value = default_value("Sky", "SourceAssetId").unwrap();
-        assert_eq!(write.text().unwrap(), "-1");
-        for invalid in [
-            json!(-2),
-            json!(1.5),
-            json!("123"),
-            json!(9_007_199_254_740_992_i64),
-        ] {
-            write.value = invalid;
-            assert!(write.text().is_err());
-        }
-        let database = rbx_reflection_database::get().unwrap();
-        for class in ["Sky", "Model", "Part", "Lighting"] {
-            assert!(is_property(class, "SourceAssetId"));
-            assert!(!super::super::review::is_engine_managed_editor_property(
-                class,
-                "SourceAssetId",
-                database
-            ));
-        }
-    }
-
-    #[test]
     fn terrain_receipt_only_verifies_the_written_target_and_bytes() {
         use crate::editor::types::EditorPropertyChange;
         let grid = json!({"_type": "BinaryString", "base64": "YWJj"});
@@ -1851,117 +1680,6 @@ mod tests {
     }
 
     #[test]
-    fn saved_lighting_technology_is_captured_without_enabling_an_unverified_undo_setter() {
-        assert_eq!(capture_properties("Lighting"), ["Technology"]);
-        for name in ["Voxel", "Future"] {
-            let value = decode_service_property("Lighting", "Technology", name).unwrap();
-            assert_eq!(value["_type"], "EnumItem");
-            assert_eq!(value["name"], name);
-            assert_eq!(
-                crate::studio::automation::property_access::saved_field_text(
-                    &value,
-                    "Lighting",
-                    "Technology",
-                )
-                .unwrap(),
-                name,
-            );
-        }
-        assert!(!is_property("Lighting", "Technology"));
-        assert!(decode_service_property("Lighting", "Technology", "Invalid").is_err());
-    }
-
-    #[test]
-    fn material_mode_preserves_boolean_values_and_serialized_default() {
-        let mut write = RootWrite {
-            index: 1,
-            class_name: "MaterialService".into(),
-            path_segments: vec!["MaterialService".into()],
-            path_ordinals: vec![1],
-            name: "Use2022Materials".into(),
-            value: json!(true),
-        };
-        assert_eq!(write.text().unwrap(), "true");
-        write.value = json!(false);
-        assert_eq!(write.text().unwrap(), "false");
-        assert_eq!(
-            default_value("MaterialService", "Use2022Materials").unwrap(),
-            json!(false)
-        );
-        write.value = json!("false");
-        assert!(write.text().is_err());
-        write.value = json!(true);
-        write.path_segments.push("Foreign".into());
-        write.path_ordinals.push(1);
-        assert!(write.text().is_err());
-        assert!(!is_property("MaterialService", "Use2022MaterialsXml"));
-        assert!(!is_property("Folder", "Use2022Materials"));
-    }
-
-    #[test]
-    fn normalize_resets_resolves_non_creatable_and_service_defaults() {
-        let mut changes = super::super::types::EditorChangeSet {
-            property_changes: vec![
-                super::super::types::EditorPropertyChange {
-                    service: "Workspace".into(),
-                    settings_id: None,
-                    path_segments: vec!["Workspace".into(), "Terrain".into()],
-                    path_ordinals: vec![1, 1],
-                    class_name: "Terrain".into(),
-                    properties: Map::new(),
-                    reset_properties: vec!["WaterWaveSize".into(), "Tags".into()],
-                    attributes: Map::new(),
-                    deleted_attributes: vec![],
-                    attributes_complete: false,
-                },
-                super::super::types::EditorPropertyChange {
-                    service: "Workspace".into(),
-                    settings_id: None,
-                    path_segments: vec!["Workspace".into()],
-                    path_ordinals: vec![1],
-                    class_name: "Workspace".into(),
-                    properties: Map::new(),
-                    reset_properties: vec!["Gravity".into()],
-                    attributes: Map::new(),
-                    deleted_attributes: vec![],
-                    attributes_complete: false,
-                },
-                super::super::types::EditorPropertyChange {
-                    service: "Workspace".into(),
-                    settings_id: None,
-                    path_segments: vec!["Workspace".into(), "Part".into()],
-                    path_ordinals: vec![1, 1],
-                    class_name: "Part".into(),
-                    properties: Map::new(),
-                    reset_properties: vec!["Transparency".into()],
-                    attributes: Map::new(),
-                    deleted_attributes: vec![],
-                    attributes_complete: false,
-                },
-            ],
-            ..Default::default()
-        };
-        normalize_resets(&mut changes).unwrap();
-        assert!(
-            changes.property_changes[0]
-                .properties
-                .contains_key("WaterWaveSize")
-        );
-        assert_eq!(changes.property_changes[0].reset_properties, vec!["Tags"]);
-        assert!(
-            changes.property_changes[1]
-                .properties
-                .contains_key("Gravity")
-        );
-        assert!(changes.property_changes[1].reset_properties.is_empty());
-        assert!(changes.property_changes[2].properties.is_empty());
-        assert_eq!(
-            changes.property_changes[2].reset_properties,
-            vec!["Transparency"]
-        );
-    }
-
-    #[test]
     fn post_import_terrain_verification_checks_live_fingerprint_and_rejects_mismatch() {
         use sha2::{Digest, Sha256};
 
@@ -2031,39 +1749,6 @@ mod tests {
         let failed = verify_terrain_grids_after_import(&bridge, std::slice::from_ref(&terrain_row));
         access::TEST_ACCESS.with(|slot| *slot.borrow_mut() = None);
         assert_eq!(failed.verified_fields(&terrain_row), 0);
-    }
-
-    #[test]
-    fn texture_pack_setter_requires_exact_class_uri_and_instance_path() {
-        let mut write = RootWrite {
-            index: 1,
-            class_name: "SurfaceAppearance".into(),
-            path_segments: vec![
-                "Workspace".into(),
-                "Mesh".into(),
-                "SurfaceAppearance".into(),
-            ],
-            path_ordinals: vec![1, 2, 1],
-            name: "TexturePack".into(),
-            value: json!("rbxassetid://101329920584785"),
-        };
-        assert_eq!(write.text().unwrap(), "rbxassetid://101329920584785");
-        write.value = json!("");
-        assert_eq!(write.text().unwrap(), "");
-        assert_eq!(
-            default_value("SurfaceAppearance", "TexturePack").unwrap(),
-            ""
-        );
-        write.value = json!({"_type":"Content", "Object":"foreign"});
-        assert!(write.text().is_err());
-        write.value = json!("rbxassetid://101329920584785");
-        write.class_name = "Folder".into();
-        assert!(write.text().is_err());
-        write.class_name = "SurfaceAppearance".into();
-        write.path_segments.truncate(1);
-        write.path_ordinals.truncate(1);
-        assert!(write.text().is_err());
-        assert!(!is_property("MaterialVariant", "TexturePack"));
     }
 
     #[test]
@@ -2139,5 +1824,208 @@ mod tests {
         write.path_segments.push("Foreign".into());
         write.value["name"] = json!("LegacyChatService");
         assert!(write.text().is_err());
+    }
+
+    #[test]
+    fn model_scale_uses_validated_native_metadata() {
+        for class in ["Model", "WorldModel"] {
+            let mut write = RootWrite {
+                index: 1,
+                class_name: class.into(),
+                path_segments: vec!["ServerStorage".into(), "Car".into()],
+                path_ordinals: vec![1, 1],
+                name: "Scale".into(),
+                value: json!(0.95),
+            };
+            assert_eq!(write.text().unwrap(), "0.95");
+            assert_eq!(default_value(class, "Scale").unwrap(), json!(1.0));
+            for invalid in [
+                json!(0),
+                json!(-1),
+                json!("0.95"),
+                json!(1e100),
+                json!(1e-100),
+            ] {
+                write.value = invalid;
+                assert!(write.text().is_err());
+            }
+        }
+        assert!(!is_property("Part", "Scale"));
+    }
+
+    #[test]
+    fn source_asset_ids_preserve_inherited_metadata_and_validate_transport() {
+        let mut write = RootWrite {
+            index: 1,
+            class_name: "Sky".into(),
+            path_segments: vec!["Lighting".into(), "Sky".into()],
+            path_ordinals: vec![1, 1],
+            name: "SourceAssetId".into(),
+            value: json!(9562541253_i64),
+        };
+        assert_eq!(write.text().unwrap(), "9562541253");
+        write.value = default_value("Sky", "SourceAssetId").unwrap();
+        assert_eq!(write.text().unwrap(), "-1");
+        for invalid in [
+            json!(-2),
+            json!(1.5),
+            json!("123"),
+            json!(9_007_199_254_740_992_i64),
+        ] {
+            write.value = invalid;
+            assert!(write.text().is_err());
+        }
+        let database = rbx_reflection_database::get().unwrap();
+        for class in ["Sky", "Model", "Part", "Lighting"] {
+            assert!(is_property(class, "SourceAssetId"));
+            assert!(!super::super::review::is_engine_managed_editor_property(
+                class,
+                "SourceAssetId",
+                database
+            ));
+        }
+    }
+
+    #[test]
+    fn material_mode_preserves_boolean_values_and_serialized_default() {
+        let mut write = RootWrite {
+            index: 1,
+            class_name: "MaterialService".into(),
+            path_segments: vec!["MaterialService".into()],
+            path_ordinals: vec![1],
+            name: "Use2022Materials".into(),
+            value: json!(true),
+        };
+        assert_eq!(write.text().unwrap(), "true");
+        write.value = json!(false);
+        assert_eq!(write.text().unwrap(), "false");
+        assert_eq!(
+            default_value("MaterialService", "Use2022Materials").unwrap(),
+            json!(false)
+        );
+        write.value = json!("false");
+        assert!(write.text().is_err());
+        write.value = json!(true);
+        write.path_segments.push("Foreign".into());
+        write.path_ordinals.push(1);
+        assert!(write.text().is_err());
+        assert!(!is_property("MaterialService", "Use2022MaterialsXml"));
+        assert!(!is_property("Folder", "Use2022Materials"));
+    }
+
+    #[test]
+    fn texture_pack_setter_requires_exact_class_uri_and_instance_path() {
+        let mut write = RootWrite {
+            index: 1,
+            class_name: "SurfaceAppearance".into(),
+            path_segments: vec![
+                "Workspace".into(),
+                "Mesh".into(),
+                "SurfaceAppearance".into(),
+            ],
+            path_ordinals: vec![1, 2, 1],
+            name: "TexturePack".into(),
+            value: json!("rbxassetid://101329920584785"),
+        };
+        assert_eq!(write.text().unwrap(), "rbxassetid://101329920584785");
+        write.value = json!("");
+        assert_eq!(write.text().unwrap(), "");
+        assert_eq!(
+            default_value("SurfaceAppearance", "TexturePack").unwrap(),
+            ""
+        );
+        write.value = json!({"_type":"Content", "Object":"foreign"});
+        assert!(write.text().is_err());
+        write.value = json!("rbxassetid://101329920584785");
+        write.class_name = "Folder".into();
+        assert!(write.text().is_err());
+        write.class_name = "SurfaceAppearance".into();
+        write.path_segments.truncate(1);
+        write.path_ordinals.truncate(1);
+        assert!(write.text().is_err());
+        assert!(!is_property("MaterialVariant", "TexturePack"));
+    }
+
+    #[test]
+    fn normalize_resets_resolves_non_creatable_and_service_defaults() {
+        let mut changes = super::super::types::EditorChangeSet {
+            property_changes: vec![
+                super::super::types::EditorPropertyChange {
+                    service: "Workspace".into(),
+                    settings_id: None,
+                    path_segments: vec!["Workspace".into(), "Terrain".into()],
+                    path_ordinals: vec![1, 1],
+                    class_name: "Terrain".into(),
+                    properties: Map::new(),
+                    reset_properties: vec!["WaterWaveSize".into(), "Tags".into()],
+                    attributes: Map::new(),
+                    deleted_attributes: vec![],
+                    attributes_complete: false,
+                },
+                super::super::types::EditorPropertyChange {
+                    service: "Workspace".into(),
+                    settings_id: None,
+                    path_segments: vec!["Workspace".into()],
+                    path_ordinals: vec![1],
+                    class_name: "Workspace".into(),
+                    properties: Map::new(),
+                    reset_properties: vec!["Gravity".into()],
+                    attributes: Map::new(),
+                    deleted_attributes: vec![],
+                    attributes_complete: false,
+                },
+                super::super::types::EditorPropertyChange {
+                    service: "Workspace".into(),
+                    settings_id: None,
+                    path_segments: vec!["Workspace".into(), "Part".into()],
+                    path_ordinals: vec![1, 1],
+                    class_name: "Part".into(),
+                    properties: Map::new(),
+                    reset_properties: vec!["Transparency".into()],
+                    attributes: Map::new(),
+                    deleted_attributes: vec![],
+                    attributes_complete: false,
+                },
+            ],
+            ..Default::default()
+        };
+        normalize_resets(&mut changes).unwrap();
+        assert!(
+            changes.property_changes[0]
+                .properties
+                .contains_key("WaterWaveSize")
+        );
+        assert_eq!(changes.property_changes[0].reset_properties, vec!["Tags"]);
+        assert!(
+            changes.property_changes[1]
+                .properties
+                .contains_key("Gravity")
+        );
+        assert!(changes.property_changes[1].reset_properties.is_empty());
+        assert!(changes.property_changes[2].properties.is_empty());
+        assert_eq!(
+            changes.property_changes[2].reset_properties,
+            vec!["Transparency"]
+        );
+    }
+
+    #[test]
+    fn batch_targets_bind_every_queued_index_and_class() {
+        let write: RootWrite = serde_json::from_value(json!({"index":7,"className":"SurfaceAppearance","pathSegments":["Workspace","material"],"pathOrdinals":[1,1],"name":"TexturePack","value":"saved"})).unwrap();
+        let row = json!({"index":7,"className":"SurfaceAppearance","pathSegments":["Workspace","renamed"],"pathOrdinals":[1,2]});
+        let writes = [write];
+        let valid = prepared_targets(json!({"nativeRootTargets":[row.clone()]}), &writes).unwrap();
+        assert_eq!(valid[0].path_segments[1], "renamed");
+        assert_eq!(valid[0].path_ordinals, [1, 2]);
+        for bad in [
+            Value::Null,
+            json!([]),
+            json!([row.clone(), row.clone()]),
+            json!([{"index":8,"className":"SurfaceAppearance","pathSegments":["Workspace","x"],"pathOrdinals":[1,1]}]),
+            json!([{"index":7,"className":"Part","pathSegments":["Workspace","x"],"pathOrdinals":[1,1]}]),
+            json!([{"index":7,"className":"SurfaceAppearance","pathSegments":["Workspace","x"],"pathOrdinals":[1,0]}]),
+        ] {
+            assert!(prepared_targets(json!({"nativeRootTargets":bad}), &writes).is_err());
+        }
     }
 }

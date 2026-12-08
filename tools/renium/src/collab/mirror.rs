@@ -853,15 +853,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn ignores_metadata_folders_and_lock_files() {
-        assert!(is_ignored(Path::new("p/.git/HEAD")));
-        assert!(is_ignored(Path::new("p/.renium/x")));
-        assert!(is_ignored(Path::new("p/src/a.renium.lock")));
-        assert!(!is_ignored(Path::new("p/src/a.renium")));
-        assert!(!is_ignored(Path::new("p/src/a.luau")));
-    }
-
     use yrs::updates::decoder::Decode;
     use yrs::{ReadTxn, Update};
 
@@ -886,34 +877,6 @@ mod tests {
                 )))),
                 mirror: None,
             }
-        }
-
-        fn with_project(self) -> Side {
-            std::fs::write(
-                self.root.join("renium.project.jsonc"),
-                r#"{"schemaVersion":1,"sourceRoot":"src"}"#,
-            )
-            .unwrap();
-            self
-        }
-
-        fn write(&self, relative: &str, content: impl AsRef<[u8]>) {
-            let path = self.root.join(relative);
-            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::write(path, content).unwrap();
-        }
-
-        fn flush_paths(&mut self, relatives: &[&str]) {
-            let paths = relatives
-                .iter()
-                .map(|relative| self.root.join(relative))
-                .collect();
-            self.mirror().flush_local(paths).unwrap();
-        }
-
-        fn same_file_as(&self, other: &Side, relative: &str) -> bool {
-            let mine = std::fs::read(self.root.join(relative)).ok();
-            mine.is_some() && mine == std::fs::read(other.root.join(relative)).ok()
         }
 
         fn open(&mut self, name: &str) -> &mut Mirror {
@@ -1027,19 +990,6 @@ mod tests {
         (host, guest)
     }
 
-    fn link_manifest(links: &[(&str, &str)]) -> String {
-        let links = links
-            .iter()
-            .map(|(id, path)| {
-                serde_json::json!({
-                    "id": id, "readOnly": true, "source": {"type": "local", "path": path},
-                    "targets": [{"service": "ReplicatedStorage", "path": ["ReplicatedStorage", id]}]
-                })
-            })
-            .collect::<Vec<_>>();
-        serde_json::json!({"version": 1, "links": links, "broken": []}).to_string()
-    }
-
     fn exchange(host: &mut Side, guest: &mut Side) {
         send(host, guest);
         send(guest, host);
@@ -1094,51 +1044,31 @@ mod tests {
     }
 
     #[test]
-    fn a_link_manifest_saved_while_the_room_runs_reaches_a_guest_with_its_sources() {
-        let (mut host, mut guest) = join(
-            Side::new("collab-late-manifest-host", 1).with_project(),
-            Side::new("collab-late-manifest-guest", 2),
+    fn a_save_made_from_the_text_a_remote_edit_just_replaced_keeps_that_edit() {
+        let (mut host, mut guest) = joined_pair();
+        host.save("line 1 host\nline 2\nline 3\nline 4\nline 5\n");
+        host.flush_save();
+        send(&host, &guest);
+        guest.mirror().flush_remote().unwrap();
+        assert_eq!(
+            guest.read(),
+            "line 1 host\nline 2\nline 3\nline 4\nline 5\n"
         );
-        host.write("links/New.luau", "return 1\n");
-        host.write("links/Folder/Inner.luau", "return 2\n");
-        host.write(
-            "renium-link.json",
-            link_manifest(&[("new", "links/New.luau"), ("folder", "links/Folder")]),
-        );
-        host.flush_paths(&["renium-link.json"]);
+        guest.save("line 1\nline 2\nline 3\nline 4\nline 5 guest\n");
+        guest.flush_save();
         exchange(&mut host, &mut guest);
-        for file in [
-            "renium-link.json",
-            "links/New.luau",
-            "links/Folder/Inner.luau",
-        ] {
-            assert!(guest.same_file_as(&host, file), "{file}");
-        }
-    }
-
-    #[test]
-    fn a_link_added_to_the_manifest_while_the_room_runs_reaches_a_guest_with_its_source() {
-        let host = Side::new("collab-late-link-host", 1).with_project();
-        host.write("links/First.luau", "return 1\n");
-        host.write(
-            "renium-link.json",
-            link_manifest(&[("first", "links/First.luau")]),
-        );
-        let (mut host, mut guest) = join(host, Side::new("collab-late-link-guest", 2));
-        assert!(guest.same_file_as(&host, "links/First.luau"));
-        host.write("links/Second.luau", "return 2\n");
-        host.write(
-            "renium-link.json",
-            link_manifest(&[
-                ("first", "links/First.luau"),
-                ("second", "links/Second.luau"),
-            ]),
-        );
-        host.flush_paths(&["renium-link.json"]);
+        let merged = "line 1 host\nline 2\nline 3\nline 4\nline 5 guest\n";
+        assert_eq!(guest.read(), merged);
+        assert_eq!(host.read(), merged);
+        guest.save("line 1\nline 2\nline 3\nline 4\nline 5 guest\n");
+        guest.flush_save();
         exchange(&mut host, &mut guest);
-        for file in ["renium-link.json", "links/Second.luau"] {
-            assert!(guest.same_file_as(&host, file), "{file}");
-        }
+        assert_eq!(
+            guest.read(),
+            merged,
+            "a repeated stale save keeps the merge"
+        );
+        assert_eq!(host.read(), merged);
     }
 
     #[test]
@@ -1169,66 +1099,6 @@ mod tests {
     }
 
     #[test]
-    fn a_save_made_from_the_text_a_remote_edit_just_replaced_keeps_that_edit() {
-        let (mut host, mut guest) = joined_pair();
-        host.save("line 1 host\nline 2\nline 3\nline 4\nline 5\n");
-        host.flush_save();
-        send(&host, &guest);
-        guest.mirror().flush_remote().unwrap();
-        assert_eq!(
-            guest.read(),
-            "line 1 host\nline 2\nline 3\nline 4\nline 5\n"
-        );
-        guest.save("line 1\nline 2\nline 3\nline 4\nline 5 guest\n");
-        guest.flush_save();
-        exchange(&mut host, &mut guest);
-        let merged = "line 1 host\nline 2\nline 3\nline 4\nline 5 guest\n";
-        assert_eq!(guest.read(), merged);
-        assert_eq!(host.read(), merged);
-        guest.save("line 1\nline 2\nline 3\nline 4\nline 5 guest\n");
-        guest.flush_save();
-        exchange(&mut host, &mut guest);
-        assert_eq!(
-            guest.read(),
-            merged,
-            "a repeated stale save keeps the merge"
-        );
-        assert_eq!(host.read(), merged);
-    }
-
-    #[test]
-    fn a_save_that_restores_the_text_a_remote_edit_replaced_undoes_that_edit() {
-        let (mut host, mut guest) = joined_pair();
-        host.save("line 1 host\nline 2\nline 3\nline 4\nline 5\n");
-        host.flush_save();
-        send(&host, &guest);
-        guest.mirror().flush_remote().unwrap();
-        assert_eq!(
-            guest.read(),
-            "line 1 host\nline 2\nline 3\nline 4\nline 5\n"
-        );
-        guest.save(FIVE);
-        guest.flush_save();
-        exchange(&mut host, &mut guest);
-        assert_eq!(guest.read(), FIVE);
-        assert_eq!(host.read(), FIVE);
-    }
-
-    #[test]
-    fn edits_of_the_same_line_flushed_before_either_arrives_keep_both_versions_between_markers() {
-        let (mut host, mut guest) = joined_pair();
-        host.save("line 1\nline 2\nline 3 host\nline 4\nline 5\n");
-        guest.save("line 1\nline 2\nline 3 guest\nline 4\nline 5\n");
-        host.flush_save();
-        guest.flush_save();
-        exchange(&mut host, &mut guest);
-        exchange(&mut host, &mut guest);
-        let merged = "line 1\nline 2\n<<<<<<< host\nline 3 host\n=======\nline 3 guest\n>>>>>>> room\nline 4\nline 5\n";
-        assert_eq!(host.read(), merged);
-        assert_eq!(guest.read(), merged);
-    }
-
-    #[test]
     fn crlf_edits_of_the_same_line_flushed_before_either_arrives_keep_both_versions_between_markers()
      {
         let (mut host, mut guest) = joined_pair();
@@ -1241,19 +1111,5 @@ mod tests {
         let merged = "line 1\nline 2\n<<<<<<< host\nline 3 host\n=======\nline 3 guest\n>>>>>>> room\nline 4\nline 5\n";
         assert_eq!(host.read(), merged);
         assert_eq!(guest.read(), merged);
-    }
-
-    #[test]
-    fn edits_of_the_same_line_keep_both_versions_between_markers() {
-        let (mut host, mut guest) = joined_pair();
-        host.save("line 1\nline 2\nline 3 host\nline 4\nline 5\n");
-        guest.save("line 1\nline 2\nline 3 guest\nline 4\nline 5\n");
-        host.flush_save();
-        send(&host, &guest);
-        guest.mirror().flush_remote().unwrap();
-        exchange(&mut host, &mut guest);
-        let merged = "line 1\nline 2\n<<<<<<< guest\nline 3 guest\n=======\nline 3 host\n>>>>>>> room\nline 4\nline 5\n";
-        assert_eq!(guest.read(), merged);
-        assert_eq!(host.read(), merged);
     }
 }

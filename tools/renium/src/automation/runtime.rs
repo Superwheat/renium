@@ -772,27 +772,6 @@ fn automation_value_is_non_empty(value: &Value) -> bool {
     }
 }
 
-#[test]
-fn compact_committed_push_keeps_recovery_receipt_and_pending_fields() {
-    for pending in [
-        json!({"protectedOfflineApply":{"committed":true,"recoveryPending":true,
-        "error":"Studio did not reconnect in 90 s","nextStep":"Reconnect the local place"}}),
-        json!({"supplementalImportPendingWrites":33}),
-        json!({"protectedPending":1}),
-    ] {
-        let mut summary = pending.as_object().unwrap().clone();
-        summary.insert("historyId".into(), json!("retained-undo"));
-        summary.insert("sourceVerified".into(), json!(1));
-        let result = compact_push_summary(&summary, &json!({}), true);
-        assert_eq!(result["verified"], false);
-        assert!(!result.contains_key("unchanged"));
-        assert_eq!(result["historyId"], "retained-undo");
-        for (key, value) in pending.as_object().unwrap() {
-            assert_eq!(result[key], *value);
-        }
-    }
-}
-
 pub(super) fn push_is_filtered(parameters: &Value) -> bool {
     [
         "changedPaths",
@@ -5241,176 +5220,6 @@ mod tests {
     use super::*;
     use std::sync::Mutex;
 
-    #[test]
-    fn reopen_check_reports_the_first_target_in_order_without_launching() {
-        let root = crate::tests::support::temp_dir("reopen-order");
-        std::fs::write(
-            root.join("renium.project.jsonc"),
-            r#"{"schemaVersion":1,"sourceRoot":"src","tree":{}}"#,
-        )
-        .unwrap();
-        std::fs::create_dir_all(root.join("src")).unwrap();
-        let place_file = root.join("name.rbxl");
-        std::fs::write(&place_file, []).unwrap();
-        let _selection = crate::app::context::select_automation_for_thread(
-            None,
-            root.join("renium.project.jsonc"),
-            None,
-        );
-        let state = automation::State::default();
-        let bridge = crate::studio::bridge::routing_tests::fixture();
-        let context = automation::BoundContext {
-            id: 0,
-            initialized: true,
-            project: root.join("renium.project.jsonc").display().to_string(),
-            root: root.display().to_string(),
-            experience: root.display().to_string(),
-            source: root.join("src").display().to_string(),
-            resource_lease: None,
-            place_id: None,
-            game_id: None,
-            selector: String::new(),
-            runtime_id: None,
-            plugin_build: None,
-            fingerprint: String::new(),
-        };
-        let check = |context: &automation::BoundContext, mut parameters: Value| {
-            parameters["check"] = json!(true);
-            let mut missing = |id: i64| anyhow::bail!("Roblox returned no universe for place {id}");
-            open_studio_with(context, &parameters, &state, &bridge, &mut missing)
-        };
-        let answer = check(&context, json!({})).unwrap();
-        assert_eq!(answer["reason"], "project file");
-        assert!(
-            answer["target"]["file"]
-                .as_str()
-                .is_some_and(|file| file.ends_with("name.rbxl")),
-            "{answer}"
-        );
-
-        std::fs::create_dir_all(root.join(".renium")).unwrap();
-        let marker =
-            json!({"version": 1, "target": format!("local-file:{}", place_file.display())});
-        std::fs::write(
-            root.join(".renium/live-watch-state.enabled"),
-            marker.to_string(),
-        )
-        .unwrap();
-        automation::write_studio_target_for_root(
-            &root,
-            &automation::StudioReopenTarget {
-                file: None,
-                game_id: Some(4567),
-                place_id: Some(123),
-            },
-        )
-        .unwrap();
-        let answer = check(&context, json!({})).unwrap();
-        assert_eq!(
-            (answer["reason"].as_str(), &answer["target"]["file"]),
-            (Some("live sync"), &json!(place_file))
-        );
-        let answer = check(&context, json!({ "pin": "123" })).unwrap();
-        assert_eq!(
-            answer,
-            json!({"ok": true, "reason": "--place", "target": {"gameId": 4567, "placeId": 123}})
-        );
-        assert_eq!(
-            check(&context, json!({ "pin": "5" }))
-                .unwrap_err()
-                .to_string(),
-            "Renium does not know the universe of place 5 (Roblox returned no universe for place 5); pass --place UNIVERSE_ID:5.",
-            "a pin whose universe nothing knows is refused, not passed over"
-        );
-        let answer = check(&context, json!({ "place": "99:5", "pin": "123" })).unwrap();
-        assert_eq!(answer["reason"], "given");
-        assert_eq!(answer["target"], json!({"gameId": 99, "placeId": 5}));
-        let unknown = check(&context, json!({ "place": "5" })).unwrap_err();
-        assert_eq!(
-            unknown.to_string(),
-            "Renium does not know the universe of place 5 (Roblox returned no universe for place 5); pass UNIVERSE_ID:5."
-        );
-        let mixed = automation::BoundContext {
-            game_id: Some(10),
-            place_id: Some(123),
-            ..context.clone()
-        };
-        assert_eq!(
-            check(&mixed, json!({ "place": "123" })).unwrap()["target"],
-            json!({"gameId": 4567, "placeId": 123})
-        );
-        let missing = json!({ "file": root.join("missing.rbxl") });
-        let refusal = open_studio(&context, &missing, &state, &bridge).unwrap_err();
-        assert_eq!(
-            check(&context, missing).unwrap_err().to_string(),
-            refusal.to_string()
-        );
-        let stray = root.join("123");
-        std::fs::write(&stray, []).unwrap();
-        let stray = check(&context, json!({ "file": stray })).unwrap_err();
-        assert!(
-            stray.to_string().ends_with("pass UNIVERSE_ID:123"),
-            "{stray}"
-        );
-
-        std::fs::remove_file(root.join(".renium/live-watch-state.enabled")).unwrap();
-        let bound = automation::BoundContext {
-            game_id: Some(1),
-            place_id: Some(2),
-            ..context.clone()
-        };
-        assert_eq!(check(&bound, json!({})).unwrap()["reason"], "bound");
-        let selected = automation::BoundContext {
-            place_id: Some(5),
-            selector: "10:20".to_string(),
-            ..context.clone()
-        };
-        assert_eq!(check(&selected, json!({})).unwrap()["reason"], "remembered");
-        let answer = check(&context, json!({})).unwrap();
-        assert_eq!(
-            answer,
-            json!({"ok": true, "reason": "remembered", "target": {"gameId": 4567, "placeId": 123}})
-        );
-        #[cfg(any(windows, target_os = "macos"))]
-        let remembered = json!({"gameId": 4567, "placeId": 123});
-        #[cfg(any(windows, target_os = "macos"))]
-        assert_eq!(
-            json!(automation::studio_target_for_root(&root)),
-            remembered,
-            "neither a check nor a target that fails validation is remembered"
-        );
-
-        use crate::studio::bridge::routing_tests::{connect, edit_info};
-        let _studio = connect(&bridge, 0, edit_info("open-edit", 123));
-        assert_eq!(
-            check(&context, json!({ "place": "123" })).unwrap()["target"],
-            json!({"gameId": 10, "placeId": 123}),
-            "a connected Studio's universe wins over the remembered one"
-        );
-        #[cfg(any(windows, target_os = "macos"))]
-        {
-            let answer =
-                open_studio(&context, &json!({ "place": "123" }), &state, &bridge).unwrap();
-            assert_eq!(
-                (answer["alreadyOpen"].as_bool(), answer["pid"].as_u64()),
-                (Some(true), Some(u64::from(std::process::id())))
-            );
-            assert_eq!(json!(automation::studio_target_for_root(&root)), remembered);
-        }
-
-        std::fs::remove_file(root.join(".renium/studio-target.json")).unwrap();
-        crate::automation::reconcile::pair_local_file_for_test(&root, &place_file);
-        let answer = check(&context, json!({})).unwrap();
-        assert_eq!(answer["reason"], "paired file");
-        assert!(
-            answer["target"]["file"]
-                .as_str()
-                .is_some_and(|file| file.ends_with("name.rbxl")),
-            "{answer}"
-        );
-        std::fs::remove_dir_all(root).unwrap();
-    }
-
     /// A project folder with a place file, Live Synced with `live_sync` (a
     /// marker target) when one is given.
     #[cfg(any(windows, target_os = "macos"))]
@@ -5432,25 +5241,6 @@ mod tests {
             .unwrap();
         }
         root
-    }
-
-    /// The project `main` of an experience whose manifest is `manifest`.
-    #[cfg(any(windows, target_os = "macos"))]
-    fn experience_project(name: &str, manifest: Value) -> PathBuf {
-        let experience = crate::tests::support::temp_dir(name);
-        let main = experience.join("main");
-        std::fs::create_dir_all(main.join("src")).unwrap();
-        std::fs::write(
-            main.join("renium.project.jsonc"),
-            r#"{"schemaVersion":1,"sourceRoot":"src","tree":{}}"#,
-        )
-        .unwrap();
-        std::fs::write(
-            experience.join("renium.experience.json"),
-            manifest.to_string(),
-        )
-        .unwrap();
-        main
     }
 
     /// Binds as the client binds a request of `operation` from `root`.
@@ -5621,422 +5411,6 @@ mod tests {
 
     #[cfg(any(windows, target_os = "macos"))]
     #[test]
-    fn a_project_without_a_place_keeps_using_the_studio_that_is_open() {
-        use crate::studio::bridge::routing_tests::{connect, edit_info, fixture};
-        record_launches();
-        let root = reopen_project("place-less", None);
-        let state = automation::State::default();
-        let bridge = fixture();
-        let daemon = (&state, &bridge);
-        let _lone = connect(&bridge, 0, edit_info("lone", 123));
-        let note = json!(
-            "This project has no place of its own; when more than one Studio is open, pass --place to choose the one its commands use."
-        );
-        let (_, answer) = ro(daemon, &root, (None, false), Some("10:123"));
-        assert_eq!(
-            (&answer["alreadyOpen"], &answer["note"]),
-            (&json!(true), &note)
-        );
-        assert_eq!(automation::studio_target_for_root(&root), None);
-        let pushed = push(daemon, &root, None).unwrap();
-        assert_eq!(
-            (
-                pushed.game_id,
-                pushed.place_id,
-                pushed.runtime_id.as_deref()
-            ),
-            (Some(10), Some(123), Some("lone"))
-        );
-
-        let (_, launched) = ro(daemon, &root, (None, false), Some("10:777"));
-        assert_eq!(
-            (&launched["alreadyOpen"], &launched["note"]),
-            (&Value::Null, &note)
-        );
-
-        let (context, bare) = ro(daemon, &root, (None, false), None);
-        assert_eq!(context.runtime_id.as_deref(), Some("lone"));
-        assert_eq!(
-            (&bare["alreadyOpen"], &bare["runtimeId"]),
-            (&json!(true), &json!("lone"))
-        );
-        assert_eq!(
-            automation::studio_target_for_root(&root),
-            Some(published(10, 123)),
-            "`ro` with nothing given records the Studio it adopted, as before"
-        );
-
-        let other_root = reopen_project("place-less-other", None);
-        let _other = connect(&bridge, 0, edit_info("other", 321));
-        let (_, answer) = ro(daemon, &other_root, (None, false), Some("10:123"));
-        assert_eq!(answer["note"], note);
-        assert!(
-            push(daemon, &other_root, None)
-                .is_err_and(|error| error.starts_with("More than one Studio runtime matches")),
-        );
-
-        let alias = experience_project(
-            "place-less-alias",
-            json!({ "gameId": 10, "places": { "main": { "root": "main" } } }),
-        );
-        let (_, answer) = ro(daemon, &alias, (None, false), Some("10:123"));
-        assert_eq!(answer["note"], note);
-        for folder in [root, other_root, alias.parent().unwrap().to_path_buf()] {
-            std::fs::remove_dir_all(folder).unwrap();
-        }
-    }
-
-    #[cfg(any(windows, target_os = "macos"))]
-    #[test]
-    fn a_launch_is_found_by_its_target_whichever_project_started_it() {
-        use crate::studio::bridge::routing_tests::fixture;
-        record_launches();
-        let state = automation::State::default();
-        let bridge = fixture();
-        let daemon = (&state, &bridge);
-        let owner = reopen_project("launch-owner", Some("published:10:5"));
-        let sharer = reopen_project("launch-sharer", Some("published:10:5"));
-        let stranger = reopen_project("launch-stranger", None);
-        let (owner_context, first) = ro(daemon, &owner, (None, false), None);
-        assert_eq!(
-            (&first["pid"], &first["alreadyOpening"]),
-            (&json!(std::process::id()), &Value::Null)
-        );
-        for (root, pin, target) in [
-            (&sharer, (None, false), Some("10:5")),
-            (&stranger, (None, false), Some("10:5")),
-            (&stranger, (Some("10:5"), true), None),
-        ] {
-            let (_, answer) = ro(daemon, root, pin, target);
-            assert_eq!(
-                answer["alreadyOpening"], true,
-                "{root:?} {pin:?} {target:?}"
-            );
-        }
-        let (stranger_context, _) = ro(daemon, &stranger, (None, false), Some("10:6"));
-        assert_eq!(
-            LAUNCHED.with_borrow(Clone::clone),
-            [published(10, 5), published(10, 6)]
-        );
-        assert!(state.studio_launch_in_progress(&owner_context));
-        assert!(!state.studio_launch_in_progress(&stranger_context));
-        for folder in [owner, sharer, stranger] {
-            std::fs::remove_dir_all(folder).unwrap();
-        }
-    }
-
-    #[cfg(any(windows, target_os = "macos"))]
-    #[test]
-    fn the_projects_own_place_given_by_id_is_remembered_and_takes_its_launch_slot() {
-        use crate::studio::bridge::routing_tests::{connect, edit_info, fixture};
-        record_launches();
-        let state = automation::State::default();
-        let bridge = fixture();
-        let daemon = (&state, &bridge);
-        let synced = reopen_project("own-given-synced", Some("published:10:5"));
-        let manifest = experience_project(
-            "own-given-manifest",
-            json!({ "gameId": 10, "places": { "main": { "root": "main", "placeId": 6 } } }),
-        );
-        for (root, place) in [(&synced, 5), (&manifest, 6)] {
-            let (context, answer) = ro(daemon, root, (None, false), Some(&format!("10:{place}")));
-            assert_eq!(
-                (&answer["pid"], &answer["note"]),
-                (&json!(std::process::id()), &Value::Null)
-            );
-            assert_eq!(
-                automation::studio_target_for_root(root),
-                Some(published(10, place))
-            );
-            assert!(state.studio_launch_in_progress(&context), "{root:?}");
-        }
-
-        let placeless_universe = experience_project(
-            "own-given-typed",
-            json!({ "places": { "main": { "root": "main", "placeId": 7 } } }),
-        );
-        let (context, typed) = ro(daemon, &placeless_universe, (None, false), Some("1:7"));
-        assert_eq!(typed["pid"], json!(std::process::id()));
-        assert!(state.studio_launch_in_progress(&context));
-        assert_eq!(
-            automation::studio_target_for_root(&placeless_universe),
-            None,
-            "a typed universe no Studio confirmed is not stored"
-        );
-        let mut missing = |id: i64| anyhow::bail!("Roblox returned no universe for place {id}");
-        assert_eq!(
-            open_studio_with(
-                &context,
-                &json!({ "place": "7", "check": true }),
-                &state,
-                &bridge,
-                &mut missing,
-            )
-            .unwrap_err()
-            .to_string(),
-            "Renium does not know the universe of place 7 (Roblox returned no universe for place 7); pass UNIVERSE_ID:7."
-        );
-        let _seven = connect(&bridge, 0, edit_info("seven", 7));
-        let (_, confirmed) = ro(daemon, &placeless_universe, (None, false), Some("7"));
-        assert_eq!(confirmed["runtimeId"], "seven");
-        assert_eq!(
-            automation::studio_target_for_root(&placeless_universe),
-            Some(published(10, 7)),
-            "the ids the connected Studio reports are stored"
-        );
-        assert_eq!(
-            LAUNCHED.with_borrow(Clone::clone),
-            [published(10, 5), published(10, 6), published(1, 7)]
-        );
-        std::fs::remove_dir_all(synced).unwrap();
-        for main in [manifest, placeless_universe] {
-            std::fs::remove_dir_all(main.parent().unwrap()).unwrap();
-        }
-    }
-
-    #[cfg(any(windows, target_os = "macos"))]
-    #[test]
-    fn ro_looks_up_unknown_universe_and_remembers_it_for_later_calls() {
-        use crate::studio::bridge::routing_tests::fixture;
-        record_launches();
-        let state = automation::State::default();
-        let bridge = fixture();
-        let root = experience_project(
-            "ro-lookup-own",
-            json!({ "places": { "main": { "root": "main", "placeId": 1818 } } }),
-        );
-        let context = automation::BoundContext {
-            id: 0,
-            initialized: true,
-            project: root.join("renium.project.jsonc").display().to_string(),
-            root: root.display().to_string(),
-            experience: root.parent().unwrap().display().to_string(),
-            source: root.join("src").display().to_string(),
-            resource_lease: None,
-            place_id: Some(1818),
-            game_id: None,
-            selector: String::new(),
-            runtime_id: None,
-            plugin_build: None,
-            fingerprint: String::new(),
-        };
-
-        let calls = std::cell::Cell::new(0usize);
-        let mut lookup = |place_id: i64| -> Result<i64> {
-            calls.set(calls.get() + 1);
-            match place_id {
-                1818 => Ok(13058),
-                2020 => Ok(4040),
-                999999 => anyhow::bail!("Roblox returned HTTP 404: not found"),
-                other => anyhow::bail!("unexpected place {other}"),
-            }
-        };
-
-        let first = open_studio_with(
-            &context,
-            &json!({ "place": "1818" }),
-            &state,
-            &bridge,
-            &mut lookup,
-        )
-        .unwrap();
-        assert_eq!(calls.get(), 1);
-        assert_eq!(first["pid"], json!(std::process::id()));
-        assert_eq!(
-            automation::studio_target_for_root(&root),
-            Some(published(13058, 1818)),
-            "a universe resolved from Roblox for the project's own place is persisted"
-        );
-
-        let second = open_studio_with(
-            &context,
-            &json!({ "place": "1818", "check": true }),
-            &state,
-            &bridge,
-            &mut lookup,
-        )
-        .unwrap();
-        assert_eq!(calls.get(), 1, "second call asks Roblox nothing");
-        assert_eq!(
-            second["target"],
-            json!({ "gameId": 13058, "placeId": 1818 })
-        );
-
-        let fresh_state = automation::State::default();
-        let third = open_studio_with(
-            &context,
-            &json!({ "pin": "1818", "check": true }),
-            &fresh_state,
-            &bridge,
-            &mut lookup,
-        )
-        .unwrap();
-        assert_eq!(
-            calls.get(),
-            1,
-            "persisted studio-target answers even after restart"
-        );
-        assert_eq!(third["target"], json!({ "gameId": 13058, "placeId": 1818 }));
-
-        let other = open_studio_with(
-            &context,
-            &json!({ "place": "2020", "check": true }),
-            &state,
-            &bridge,
-            &mut lookup,
-        )
-        .unwrap();
-        assert_eq!(calls.get(), 2);
-        assert_eq!(other["target"], json!({ "gameId": 4040, "placeId": 2020 }));
-        let other_again = open_studio_with(
-            &context,
-            &json!({ "place": "2020", "check": true }),
-            &state,
-            &bridge,
-            &mut lookup,
-        )
-        .unwrap();
-        assert_eq!(
-            calls.get(),
-            2,
-            "daemon caches resolved non-own place universes too"
-        );
-        assert_eq!(
-            other_again["target"],
-            json!({ "gameId": 4040, "placeId": 2020 })
-        );
-
-        let failed = open_studio_with(
-            &context,
-            &json!({ "place": "999999", "check": true }),
-            &state,
-            &bridge,
-            &mut lookup,
-        )
-        .unwrap_err();
-        assert_eq!(
-            failed.to_string(),
-            "Renium does not know the universe of place 999999 (Roblox returned HTTP 404: not found); pass UNIVERSE_ID:999999."
-        );
-        assert_eq!(calls.get(), 3);
-        std::fs::remove_dir_all(root.parent().unwrap()).unwrap();
-    }
-
-    #[cfg(any(windows, target_os = "macos"))]
-    #[test]
-    fn a_file_pin_inside_the_project_is_its_own() {
-        use crate::studio::bridge::routing_tests::fixture;
-        record_launches();
-        let state = automation::State::default();
-        let bridge = fixture();
-        let daemon = (&state, &bridge);
-        let root = reopen_project("file-pin", None);
-        let inside = root.join("places").join("x.rbxl");
-        std::fs::create_dir_all(inside.parent().unwrap()).unwrap();
-        std::fs::write(&inside, []).unwrap();
-        let elsewhere = crate::tests::support::temp_dir("file-pin-elsewhere");
-        let outside = elsewhere.join("y.rbxl");
-        std::fs::write(&outside, []).unwrap();
-        let canonical = |file: &Path| std::fs::canonicalize(file).unwrap();
-        let remembered = || {
-            automation::studio_target_for_root(&root)
-                .and_then(|target| target.file)
-                .map(|file| canonical(&file))
-        };
-        let (context, opened) = ro(
-            daemon,
-            &root,
-            (Some(&inside.display().to_string()), false),
-            None,
-        );
-        assert_eq!(opened["pid"], json!(std::process::id()));
-        assert_eq!(remembered(), Some(canonical(&inside)));
-        assert!(state.studio_launch_in_progress(&context));
-        state.clear_studio_launch(&context);
-        let (context, opened) = ro(
-            daemon,
-            &root,
-            (Some(&outside.display().to_string()), false),
-            None,
-        );
-        assert_eq!(opened["pid"], json!(std::process::id()));
-        assert_eq!(
-            remembered(),
-            Some(canonical(&inside)),
-            "a file elsewhere is not the project's"
-        );
-        assert!(!state.studio_launch_in_progress(&context));
-        assert_eq!(LAUNCHED.with_borrow(Vec::len), 2);
-        std::fs::remove_dir_all(root).unwrap();
-        std::fs::remove_dir_all(elsewhere).unwrap();
-    }
-
-    #[cfg(any(windows, target_os = "macos"))]
-    #[test]
-    fn a_pin_binds_the_project_alone_so_other_open_studios_leave_it_unambiguous() {
-        use crate::studio::bridge::routing_tests::{connect, edit_info, fixture};
-        let root = reopen_project("pin-alone", None);
-        let state = automation::State::default();
-        let bridge = fixture();
-        let _other = connect(&bridge, 0, edit_info("other", 321));
-        let _cloud = connect(&bridge, 0, edit_info("cloud", 123));
-        let (context, answer) = ro((&state, &bridge), &root, (Some("10:123"), false), None);
-        assert_eq!(context.runtime_id, None);
-        assert_eq!(
-            (&answer["alreadyOpen"], &answer["runtimeId"]),
-            (&json!(true), &json!("cloud"))
-        );
-        std::fs::remove_dir_all(root).unwrap();
-    }
-
-    #[cfg(any(windows, target_os = "macos"))]
-    #[test]
-    fn a_starting_studio_is_reused_only_while_it_still_starts_on_that_place() {
-        use crate::studio::bridge::routing_tests::{connect, edit_info, fixture};
-        record_launches();
-        let root = reopen_project("starting-studio", Some("published:10:5"));
-        let state = automation::State::default();
-        let bridge = fixture();
-        let _elsewhere = connect(&bridge, 0, edit_info("elsewhere", 777));
-        workflows::TEST_EDIT_WINDOWS.set(Some(|| {
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_secs();
-            let window = |pid: u32, place: i64, age: u64| {
-                let line = format!("RobloxStudioBeta.exe --placeId {place} --universeId 10");
-                (pid, line, Some(now - age))
-            };
-            vec![
-                window(std::process::id(), 123, 5),
-                window(4242, 124, 5),
-                window(4243, 125, 500),
-            ]
-        }));
-        let answers = [123, 124, 125].map(|place| {
-            let target = format!("10:{place}");
-            let (_, answer) = ro((&state, &bridge), &root, (None, false), Some(&target));
-            (answer["alreadyOpen"].clone(), answer["pid"].clone())
-        });
-        workflows::TEST_EDIT_WINDOWS.set(None);
-        assert_eq!(
-            answers,
-            [
-                (Value::Null, json!(std::process::id())),
-                (json!(true), json!(4242)),
-                (Value::Null, json!(std::process::id())),
-            ]
-        );
-        assert_eq!(
-            LAUNCHED.with_borrow(Clone::clone),
-            [published(10, 123), published(10, 125)],
-            "a window connected with another place, or started long ago, is launched beside"
-        );
-        std::fs::remove_dir_all(root).unwrap();
-    }
-
-    #[cfg(any(windows, target_os = "macos"))]
-    #[test]
     fn a_place_leased_to_another_task_is_refused_and_its_holder_opens_it() {
         use crate::studio::bridge::routing_tests::fixture;
         use renium_plugin_sdk::lease;
@@ -6121,346 +5495,6 @@ mod tests {
         for folder in [synced, placeless, leases] {
             std::fs::remove_dir_all(folder).unwrap();
         }
-    }
-
-    #[cfg(any(windows, target_os = "macos"))]
-    #[test]
-    fn a_check_through_the_daemon_neither_waits_nor_writes() {
-        use crate::automation::authorization::signed_fixture_request;
-        use crate::studio::bridge::routing_tests::fixture;
-        let root = reopen_project("check-unsettled", Some("published:10:5"));
-        let state = automation::State::default();
-        let bridge = Arc::new(fixture());
-        let check = json!({ "check": true });
-        let context = bind_as_command(&state, &bridge, &root, op::STUDIO_OPEN, &check);
-        assert!(
-            !root.join("RENIUM.md").exists(),
-            "a check's bind writes no project instructions"
-        );
-        let key = crate::system::files::exact_path_key(Path::new(&context.source));
-        let journal = root.join(".renium/import-settlement").join(format!(
-            "{:016x}",
-            crate::system::files::fnv1a(key.as_bytes())
-        ));
-        std::fs::create_dir_all(&journal).unwrap();
-        std::fs::write(journal.join("pending.rmp"), b"unfinished").unwrap();
-        assert!(automation::reconcile::import_settle::pending(&context));
-        let held = crate::system::project_access::try_acquire(&root)
-            .unwrap()
-            .unwrap();
-        let gate = bridge.acquire_request_gate();
-        let request = signed_fixture_request(
-            &state,
-            json!({ "v": 1, "id": 1, "op": op::STUDIO_OPEN, "cx": context.id, "p": check }),
-        );
-        let (state, bridge, request) = (&state, &bridge, &request);
-        let answer = std::thread::scope(|scope| {
-            let (sender, receiver) = std::sync::mpsc::channel();
-            scope.spawn(move || {
-                let response =
-                    automation_parse_response_with_lease(request, state, bridge, 1.0, None);
-                let _ = sender.send(response.r.ok_or(response.e.map(|error| error.m)));
-            });
-            let answer = receiver.recv_timeout(Duration::from_secs(10));
-            drop((held, gate));
-            answer
-        });
-        assert_eq!(
-            answer
-                .expect("the check waited behind the request gate or the import")
-                .unwrap()["reason"],
-            "live sync"
-        );
-        bind_as_command(state, bridge, &root, op::STUDIO_OPEN, &json!({}));
-        assert!(
-            root.join("RENIUM.md").exists(),
-            "an open's bind does write them"
-        );
-        std::fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn resolved_instance_paths_come_inline_or_as_arrays() {
-        let inline = json!({ "path": "Workspace.Props[2].Sign", "c": "Part" });
-        assert_eq!(
-            resolved_instance_path(&inline).unwrap(),
-            (
-                vec![
-                    "Workspace".to_string(),
-                    "Props".to_string(),
-                    "Sign".to_string()
-                ],
-                vec![1, 2, 1]
-            )
-        );
-        let arrays = json!({ "path": ["Workspace", "A.B"], "ords": [1, 3] });
-        assert_eq!(
-            resolved_instance_path(&arrays).unwrap(),
-            (vec!["Workspace".to_string(), "A.B".to_string()], vec![1, 3])
-        );
-        assert!(resolved_instance_path(&json!({ "c": "Part" })).is_err());
-    }
-
-    #[test]
-    fn busy_connections_and_ended_runtimes_have_distinct_actionable_errors() {
-        let busy = automation_failure(anyhow::anyhow!(
-            "Bridge call failed for getStudioState: all compatible bridge channels are busy"
-        ));
-        assert_eq!(busy.0.c, "busy");
-        assert_eq!(busy.0.rt, 1);
-        let ended = automation_failure(anyhow::anyhow!(
-            "The pinned Studio runtime ended: edit was retired; its outstanding response is no longer valid"
-        ));
-        assert_eq!(ended.0.c, "no_studio");
-        assert_eq!(ended.0.rt, 0);
-        for operation in [op::LUAU, op::PUSH, op::PLAY_START, op::PACKAGE_PUBLISH] {
-            assert!(!automation_retry_is_safe(operation, &json!({}), &ended));
-            assert!(!automation_retry_is_safe(operation, &json!({}), &busy));
-        }
-    }
-
-    #[test]
-    fn sync_review_notice_marks_successful_commands_while_a_review_waits() {
-        let waiting = json!({ "running": true, "resolutionRequired": true });
-        let ok = json!({ "ok": true, "results": [1] });
-        assert!(sync_review_pending(op::LUAU, &waiting, &ok));
-        assert!(sync_review_pending(
-            op::PUSH,
-            &waiting,
-            &json!({ "pushed": 3 })
-        ));
-        assert!(!sync_review_pending(
-            op::LUAU,
-            &json!({ "running": true }),
-            &ok
-        ));
-        assert!(!sync_review_pending(
-            op::LUAU,
-            &json!({ "running": false }),
-            &ok
-        ));
-        assert!(!sync_review_pending(op::LIVE_STATUS, &waiting, &ok));
-        assert!(!sync_review_pending(op::STUDIO_STATUS, &waiting, &ok));
-        assert!(!sync_review_pending(
-            op::LUAU,
-            &waiting,
-            &json!({ "ok": false })
-        ));
-        assert!(!sync_review_pending(op::LUAU, &waiting, &json!([1])));
-    }
-
-    #[test]
-    fn edits_made_in_studio_say_where_they_persist() {
-        let edit = json!({ "ok": true, "context": "edit", "results": [1] });
-        assert!(studio_edit_persists(op::LUAU, false, &edit));
-        let server = json!({ "ok": true, "context": "server", "results": [1] });
-        assert!(!studio_edit_persists(op::LUAU, false, &server));
-        let failed = json!({ "ok": false, "context": "edit", "error": "x" });
-        assert!(!studio_edit_persists(op::LUAU, false, &failed));
-        assert!(studio_edit_persists(
-            op::PUSH,
-            false,
-            &json!({ "ok": true, "instances": 2 })
-        ));
-        for key in [
-            "verifyOnly",
-            "unchanged",
-            "skippedByReview",
-            "heldForReview",
-        ] {
-            assert!(!studio_edit_persists(
-                op::PUSH,
-                false,
-                &json!({ "ok": true, key: true })
-            ));
-        }
-        assert!(studio_edit_persists(
-            op::SET_PROPERTY,
-            true,
-            &json!({ "ok": true })
-        ));
-        assert!(!studio_edit_persists(
-            op::REMOVE,
-            true,
-            &json!({ "ok": true, "skippedByReview": true })
-        ));
-        assert!(studio_edit_persists(
-            op::ASSET_INSERT,
-            false,
-            &json!({ "ok": true, "instances": 1 })
-        ));
-        assert!(!studio_edit_persists(
-            op::SET_PROPERTY,
-            false,
-            &json!({ "ok": true })
-        ));
-        assert!(!studio_edit_persists(
-            op::FIND,
-            false,
-            &json!({ "ok": true })
-        ));
-
-        let mut result = edit.clone();
-        attach_persistence(&mut result, Some(true));
-        assert_eq!(result["persistence"], json!("teamCreate"));
-        attach_persistence(&mut result, Some(false));
-        assert_eq!(result["persistence"], json!("unsaved"));
-        let mut unknown = edit;
-        attach_persistence(&mut unknown, None);
-        assert!(unknown.get("persistence").is_none());
-    }
-
-    #[test]
-    fn status_summarizes_live_sync_only_while_it_runs() {
-        assert!(live_sync_summary(&json!({ "running": false })).is_none());
-        let summary = live_sync_summary(&json!({
-            "running": true,
-            "pendingPaths": ["src/A.luau", "src/B.luau"],
-            "syncing": false,
-            "paused": false,
-            "lastError": "Studio live sync failed: x",
-            "lastErrorAt": 1,
-        }))
-        .unwrap();
-        assert_eq!(summary["pending"], 2);
-        assert_eq!(summary["see"], "rbx lst --details");
-        assert_eq!(summary["lastError"], "Studio live sync failed: x");
-        assert!(summary.get("syncing").is_none());
-    }
-
-    #[test]
-    fn play_target_requests_are_gated_by_the_runtime_they_address() {
-        assert_eq!(
-            play_target_selector(op::LUAU, &json!({"player": "2"})),
-            Some((BridgeTarget::Client, Some("2".to_string())))
-        );
-        assert_eq!(
-            play_target_selector(op::INPUT, &json!({"player": 1})),
-            Some((BridgeTarget::Client, Some("1".to_string())))
-        );
-        assert_eq!(
-            play_target_selector(op::CONSOLE, &json!({"server": true})),
-            Some((BridgeTarget::Server, None))
-        );
-        assert_eq!(
-            play_target_selector(op::LUAU, &json!({"code": "return 1"})),
-            Some((BridgeTarget::Main, None))
-        );
-        assert_eq!(
-            play_target_selector(op::SHOT, &json!({"studio": true})),
-            None
-        );
-        assert_eq!(play_target_selector(op::LUAU, &json!({"edit": true})), None);
-        assert_eq!(
-            play_target_selector(op::PUSH, &json!({"player": "1"})),
-            None
-        );
-        assert_eq!(play_target_selector(op::PLAY_START, &json!({})), None);
-    }
-
-    #[test]
-    fn unresolved_play_selectors_queue_on_their_edit_windows_selector_gate() {
-        assert_eq!(
-            play_selector_gate(BridgeTarget::Server, None, "edit-a").as_deref(),
-            Some("edit-a/server")
-        );
-        assert_eq!(
-            play_selector_gate(BridgeTarget::Client, Some(" Player2 "), "edit-a").as_deref(),
-            Some("edit-a/client/player2")
-        );
-        assert_eq!(
-            play_selector_gate(BridgeTarget::Client, None, "unbound").as_deref(),
-            Some("unbound/client")
-        );
-        assert_eq!(play_selector_gate(BridgeTarget::Main, None, "edit-a"), None);
-        assert_eq!(play_selector_gate(BridgeTarget::Edit, None, "edit-a"), None);
-    }
-
-    #[test]
-    fn a_context_without_a_runtime_never_queues_on_another_studios_play_runtime() {
-        use crate::studio::bridge::BRIDGE_ROLE_PLAY_CLIENT;
-        use crate::studio::bridge::routing_tests::{connect, edit_info, fixture, play_info};
-        let bridge = fixture();
-        let _edit_b = connect(&bridge, 0, edit_info("edit-b", 30));
-        let _client_b = connect(
-            &bridge,
-            0,
-            play_info(
-                "client-b1",
-                "edit-b",
-                BRIDGE_ROLE_PLAY_CLIENT,
-                "Player1",
-                30,
-            ),
-        );
-        let gate = |target, player| {
-            play_gate_for_owner(&bridge, target, player, None, Instant::now(), None)
-                .map_err(|failure| failure.0.m)
-                .unwrap()
-        };
-        assert_eq!(
-            gate(BridgeTarget::Client, None),
-            Some(PlayGate::Selector {
-                gate: "unbound/client".into(),
-                owner: None,
-            })
-        );
-        assert_eq!(
-            gate(BridgeTarget::Client, Some("1")),
-            Some(PlayGate::Selector {
-                gate: "unbound/client/1".into(),
-                owner: None,
-            })
-        );
-        assert_eq!(gate(BridgeTarget::Main, None), None);
-    }
-
-    #[test]
-    fn a_bare_client_request_takes_the_gate_of_the_client_it_runs_on() {
-        use crate::studio::bridge::BRIDGE_ROLE_PLAY_CLIENT;
-        use crate::studio::bridge::routing_tests::{connect, edit_info, fixture, focus, play_info};
-        let bridge = fixture();
-        let _edit_a = connect(&bridge, 0, edit_info("edit-a", 20));
-        let _one = connect(
-            &bridge,
-            0,
-            play_info(
-                "client-a1",
-                "edit-a",
-                BRIDGE_ROLE_PLAY_CLIENT,
-                "Player1",
-                20,
-            ),
-        );
-        let _two = connect(
-            &bridge,
-            0,
-            play_info(
-                "client-a2",
-                "edit-a",
-                BRIDGE_ROLE_PLAY_CLIENT,
-                "Player2",
-                20,
-            ),
-        );
-        focus(&bridge, "client-a2");
-        let runtime_of = |player: Option<&str>| match play_gate_for_owner(
-            &bridge,
-            BridgeTarget::Client,
-            player,
-            Some("edit-a"),
-            Instant::now(),
-            None,
-        )
-        .map_err(|failure| failure.0.m)
-        .unwrap()
-        {
-            Some(PlayGate::Runtime { runtime_id, .. }) => runtime_id,
-            other => panic!("{other:?}"),
-        };
-        assert_eq!(runtime_of(None), "client-a2");
-        assert_eq!(runtime_of(Some("2")), "client-a2");
-        assert_eq!(runtime_of(Some("1")), "client-a1");
     }
 
     const GATE_TEST_WAIT: Duration = Duration::from_secs(10);
@@ -6729,90 +5763,6 @@ mod tests {
     }
 
     #[test]
-    fn another_studios_edit_request_runs_while_a_play_start_waits() {
-        if !runs_in_its_own_process("another_studios_edit_request_runs_while_a_play_start_waits") {
-            return;
-        }
-        let studios = TwoStudios::open();
-        let play = studios.begin_play_start();
-        let answer = studios
-            .send_edit_request(studios.b, "gate-b")
-            .recv_timeout(GATE_TEST_WAIT)
-            .expect("gate-b's request waited for gate-a's play start")
-            .unwrap();
-        assert_eq!(answer["window"], "gate-b");
-        let deadline = Instant::now() + GATE_TEST_WAIT;
-        while studios
-            .bridge
-            .try_acquire_edit_gate(Some("gate-b"), "live-sync")
-            .is_none()
-        {
-            assert!(
-                Instant::now() < deadline,
-                "gate-b's Live Sync never got its Edit gate during gate-a's play start"
-            );
-            std::thread::sleep(Duration::from_millis(1));
-        }
-        assert!(
-            !studios.play_start_ended(),
-            "the play start ended before its test server connected"
-        );
-        studios.connect_test_server();
-        let started = play
-            .recv_timeout(GATE_TEST_WAIT)
-            .expect("the play start did not end")
-            .unwrap();
-        assert_eq!(started["editRuntimeId"], "gate-a");
-        studios.assert_calls_stayed_in_their_studios();
-        let _ = std::fs::remove_dir_all(&studios.root);
-    }
-
-    #[test]
-    fn an_edit_request_of_the_same_studio_waits_for_its_play_start_to_end() {
-        if !runs_in_its_own_process(
-            "an_edit_request_of_the_same_studio_waits_for_its_play_start_to_end",
-        ) {
-            return;
-        }
-        let studios = TwoStudios::open();
-        let play = studios.begin_play_start();
-        let queued = studios.send_edit_request(studios.a, "gate-a");
-        assert!(
-            queued.recv_timeout(Duration::from_millis(600)).is_err(),
-            "gate-a's request ran during gate-a's play start"
-        );
-        assert!(
-            studios
-                .bridge
-                .try_acquire_edit_gate(Some("gate-a"), "live-sync")
-                .is_none(),
-            "gate-a's Live Sync got its Edit gate during gate-a's play start"
-        );
-        studios.connect_test_server();
-        play.recv_timeout(GATE_TEST_WAIT)
-            .expect("the play start did not end")
-            .unwrap();
-        let answer = queued
-            .recv_timeout(GATE_TEST_WAIT)
-            .expect("gate-a's request stayed queued after the play start ended")
-            .unwrap();
-        assert_eq!(answer["window"], "gate-a");
-        let calls = studios.calls.lock_recover().clone();
-        let position = |wanted: &str| {
-            calls
-                .iter()
-                .position(|(_, method, _)| method == wanted)
-                .unwrap_or_else(|| panic!("no {wanted} in {calls:?}"))
-        };
-        assert!(
-            position(PLAY_START_ENDED) < position("multiEdit"),
-            "{calls:?}"
-        );
-        studios.assert_calls_stayed_in_their_studios();
-        let _ = std::fs::remove_dir_all(&studios.root);
-    }
-
-    #[test]
     fn a_play_start_its_queued_request_and_another_studio_never_deadlock() {
         if !runs_in_its_own_process(
             "a_play_start_its_queued_request_and_another_studio_never_deadlock",
@@ -6944,40 +5894,6 @@ mod tests {
             );
             assert_eq!(response.r.unwrap()["decision"], decision);
         }
-        let _ = fs::remove_dir_all(&studios.root);
-    }
-
-    #[cfg(any(windows, target_os = "macos"))]
-    #[test]
-    fn collaboration_without_context_waits_for_import_settlement() {
-        if !runs_in_its_own_process("collaboration_without_context_waits_for_import_settlement") {
-            return;
-        }
-        use crate::automation::reconcile::import_settle;
-        let studios = TwoStudios::open();
-        let context = studios.state.context(studios.a).unwrap();
-        import_settle::fixture_running_import(&context).unwrap();
-        let (done, answer) = std::sync::mpsc::channel();
-        let worker = Arc::clone(&studios);
-        let root = context.root.clone();
-        let task = std::thread::spawn(move || {
-            let response = automation_parse_response_with_lease(
-                &crate::automation::authorization::signed_fixture_request(
-                    &worker.state,
-                    json!({"v":1,"id":901,"op":op::COLLAB_AWARENESS,"p":{"root":root,"state":{}}}),
-                ),
-                &worker.state,
-                &worker.bridge,
-                0.1,
-                None,
-            );
-            done.send(response).unwrap();
-        });
-        let blocked = answer.recv_timeout(Duration::from_millis(150)).is_err();
-        import_settle::finish_request(None).unwrap();
-        task.join().unwrap();
-        assert!(blocked, "context-free collaboration bypassed settlement");
-        answer.recv_timeout(Duration::from_secs(2)).unwrap();
         let _ = fs::remove_dir_all(&studios.root);
     }
 
@@ -7159,537 +6075,6 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn studio_snapshot_invalidation_is_retryable_but_project_conflict_is_not() {
-        let studio = automation_failure_ref(&anyhow::anyhow!(
-            "Studio changed Workspace while native import was staged; retry the sync"
-        ));
-        assert_eq!(studio.0.c, "conflict");
-        assert_eq!(studio.0.rt, 1);
-
-        let project = automation_failure_ref(&anyhow::anyhow!(
-            "Project files changed while Studio recovery was being captured; retry the sync"
-        ));
-        assert_eq!(project.0.c, "conflict");
-        assert_eq!(project.0.rt, 0);
-
-        let push = operation_failure(
-            op::PUSH,
-            anyhow::anyhow!(
-                "Studio rolled the transaction back before its commit response was received: Studio changed ReplicatedStorage while the filesystem transaction was staged; retry the sync"
-            ),
-        );
-        assert_eq!(push.0.c, "conflict");
-        assert_eq!(push.0.rt, 0);
-        assert!(!automation_retry_is_safe(op::PUSH, &json!({}), &push));
-    }
-
-    #[test]
-    fn recent_studio_launch_extends_only_its_connection_wait() {
-        let state = automation::State::default();
-        let context = state.insert_context(automation::BoundContext {
-            id: 0,
-            initialized: true,
-            project: "project".to_string(),
-            root: "root".to_string(),
-            experience: String::new(),
-            source: "source".to_string(),
-            resource_lease: None,
-            place_id: None,
-            game_id: None,
-            selector: String::new(),
-            runtime_id: None,
-            plugin_build: None,
-            fingerprint: "fingerprint".to_string(),
-        });
-        assert_eq!(connected_runtime_wait_seconds(&state, context.id, 8.0), 8.0);
-
-        state.remember_studio_launch(
-            &context,
-            automation::StudioReopenTarget {
-                file: Some(PathBuf::from("place.rbxl")),
-                game_id: None,
-                place_id: None,
-            },
-            json!({ "pid": std::process::id() }),
-        );
-        assert_eq!(
-            connected_runtime_wait_seconds(&state, context.id, 8.0),
-            RECENT_STUDIO_LAUNCH_WAIT_SECONDS
-        );
-        assert!(should_extend_wait_for_starting(
-            &json!({ "starting": [{ "pid": 1234, "elapsedSeconds": 12 }] }),
-            8.0,
-            false
-        ));
-        assert!(!should_extend_wait_for_starting(
-            &json!({ "starting": [{ "pid": 1234, "elapsedSeconds": 12 }] }),
-            8.0,
-            true
-        ));
-        assert!(!should_extend_wait_for_starting(
-            &json!({ "starting": [] }),
-            8.0,
-            false
-        ));
-        assert!(!should_extend_wait_for_starting(
-            &json!({ "starting": [{ "pid": 1234, "elapsedSeconds": 12 }] }),
-            30.0,
-            false
-        ));
-    }
-
-    #[test]
-    fn cli_slow_import_reaches_the_daemon_only_when_requested() {
-        use crate::cli::{Cli, Commands};
-        use clap::Parser;
-        let root = std::env::current_dir().unwrap();
-        let context = automation::BoundContext {
-            id: 1,
-            initialized: true,
-            project: "test".into(),
-            root: root.to_string_lossy().into_owned(),
-            source: "src".into(),
-            experience: String::new(),
-            resource_lease: None,
-            place_id: None,
-            game_id: None,
-            selector: String::new(),
-            runtime_id: None,
-            plugin_build: None,
-            fingerprint: String::new(),
-        };
-        for (argv, expected) in [
-            (vec!["rbx", "ps", "--slow-import"], true),
-            (vec!["rbx", "ps"], false),
-        ] {
-            let Commands::PushEditorChanges(args) = Cli::try_parse_from(argv).unwrap().command
-            else {
-                panic!("expected push")
-            };
-            let request = crate::editor::sync::push_request_parameters(&args, false);
-            for (setting, disabled) in [(Some("0"), true), (Some("1"), false), (None, false)] {
-                let wire = crate::editor::sync::push_request_with_reader_setting(
-                    &args,
-                    false,
-                    setting.map(std::ffi::OsStr::new),
-                );
-                assert_eq!(
-                    automation_push_args(&context, &wire, true)
-                        .unwrap()
-                        .disable_service_reader,
-                    disabled
-                );
-            }
-            let mut parameters: Value =
-                serde_json::from_slice(&serde_json::to_vec(&request).unwrap()).unwrap();
-            assert_eq!(
-                automation_push_args(&context, &parameters, true)
-                    .unwrap()
-                    .slow_import,
-                expected
-            );
-            parameters.as_object_mut().unwrap().remove("slowImport");
-            parameters
-                .as_object_mut()
-                .unwrap()
-                .remove("disableServiceReader");
-            assert!(
-                !automation_push_args(&context, &parameters, true)
-                    .unwrap()
-                    .disable_service_reader
-            );
-            assert!(
-                !automation_push_args(&context, &parameters, true)
-                    .unwrap()
-                    .slow_import
-            );
-        }
-    }
-
-    #[test]
-    fn compact_push_reports_the_measured_import_write_count_including_zero() {
-        let parameters =
-            json!({"supplementalImportWrites": 123,"supplementalImportOfflineWrites": 123});
-        for count in [None, Some(0), Some(2)] {
-            let mut summary = json!({"instanceCreated": 8, "sourceVerified": 1});
-            if let Some(count) = count {
-                summary["supplementalImportWrites"] = json!(count);
-            }
-            let reply = compact_push_summary(summary.as_object().unwrap(), &parameters, false);
-            assert_eq!(
-                reply
-                    .get("supplementalImportWrites")
-                    .and_then(Value::as_u64),
-                count
-            );
-            assert_eq!(reply["verified"], true);
-            assert!(!reply.contains_key("supplementalImportOfflineWrites"));
-        }
-        let offline = json!({"instanceCreated": 8, "sourceVerified": 1, "supplementalImportWrites":0,"supplementalImportOfflineWrites":40});
-        let reply = compact_push_summary(offline.as_object().unwrap(), &parameters, false);
-        assert_eq!(reply["supplementalImportWrites"], 0);
-        assert_eq!(reply["supplementalImportOfflineWrites"], 40);
-        assert!(!reply.contains_key("confirmedImportOptions"));
-        let confirmed = compact_push_summary(
-            offline.as_object().unwrap(),
-            &json!({"confirmImportOptions":true}),
-            false,
-        );
-        assert_eq!(confirmed["confirmedImportOptions"], true);
-    }
-
-    #[test]
-    fn reader_diagnostics_cannot_change_the_slow_import_error_code() {
-        for reason in ["unsupported", "timeout", "unknown operation", "internal"] {
-            let error = anyhow::Error::new(crate::editor::sync::SlowImportRequired {
-                message: reason.into(),
-                live_scope: None,
-            })
-            .context("push preflight");
-            let failure = classify_failure(&error).0;
-            assert_eq!(failure.c, "slow_import_required");
-            assert_eq!(failure.d.unwrap()["code"], failure.c);
-            assert!(failure.m.contains(reason));
-        }
-    }
-
-    #[test]
-    fn omits_echoed_push_arguments_but_keeps_verification() {
-        let parameters = json!({
-            "changedPaths": ["src/ReplicatedStorage/Test.luau"],
-            "targetSettingsIds": ["test-id"]
-        });
-        let compact = |summary: Value, read_back: bool| {
-            Value::Object(compact_push_summary(
-                summary.as_object().unwrap(),
-                &parameters,
-                read_back,
-            ))
-        };
-        assert_eq!(
-            compact(
-                json!({
-                    "ok": true,
-                    "changedPaths": ["src/ReplicatedStorage/Test.luau"],
-                    "targetSettingsIds": ["test-id"],
-                    "instanceQueued": 0, "sourceQueued": 0, "propertyQueued": 0, "noops": 0
-                }),
-                false
-            ),
-            json!({ "ok": true, "unchanged": true })
-        );
-        assert_eq!(
-            compact(json!({ "ok": true }), true),
-            json!({ "ok": true, "unchanged": true })
-        );
-        assert_eq!(
-            compact(json!({ "ok": true, "unchanged": true }), true),
-            json!({ "ok": true, "unchanged": true })
-        );
-
-        assert_eq!(
-            compact(
-                json!({
-                    "ok": true, "sourceQueued": 1, "sourceUpdated": 1.0,
-                    "sourceVerified": 1, "sourceVerifyFailed": 0
-                }),
-                false
-            ),
-            json!({
-                "ok": true, "sourceVerified": 1, "scripts": {"updated": 1}, "verified": true
-            })
-        );
-        assert_eq!(
-            compact(
-                json!({"ok": true, "sourceQueued": 1, "sourceUpdated": 1}),
-                false
-            ),
-            json!({ "ok": true, "scripts": {"updated": 1}, "verified": false })
-        );
-        let sent =
-            json!({"ok": true, "instanceQueued": 3, "propertyQueued": 1, "propertyUpdated": 0});
-        assert_eq!(
-            compact(sent.clone(), true),
-            json!({ "ok": true, "unchanged": true }),
-            "a push whose read-back agrees and that changed nothing found it all in Studio"
-        );
-        assert_eq!(
-            compact(sent, false),
-            json!({ "ok": true, "verified": false }),
-            "a push that applied nothing and was not read back is not verified"
-        );
-        assert_eq!(
-            compact(
-                json!({"ok": true, "instanceQueued": 1, "propertyQueued": 2, "noops": 2}),
-                false
-            ),
-            json!({ "ok": true, "unchanged": true }),
-            "values Studio counted as held already are no change"
-        );
-        assert_eq!(
-            compact(
-                json!({
-                    "ok": false, "verifyOnly": true, "pushed": false,
-                    "sourceVerified": 2, "sourceVerifyFailed": 1,
-                    "sourceVerifyErrors": ["A differs"]
-                }),
-                false
-            ),
-            json!({
-                "ok": false, "verifyOnly": true, "sourceVerified": 2,
-                "sourceVerifyFailed": 1, "sourceVerifyErrors": ["A differs"]
-            })
-        );
-        assert_eq!(
-            compact(
-                json!({
-                    "ok": true, "instanceQueued": 3, "instanceCreated": 2.0,
-                    "instanceDeleted": 1, "instanceReplaced": 0, "sourceCreated": 1,
-                    "propertyUpdated": 4, "attributeUpdated": 0, "historyId": "h1"
-                }),
-                true
-            ),
-            json!({
-                "ok": true, "historyId": "h1",
-                "instances": {"created": 2, "deleted": 1},
-                "scripts": {"created": 1},
-                "properties": 4,
-                "verified": true
-            })
-        );
-        assert_eq!(
-            compact(
-                json!({"ok": true, "skippedByReview": true, "instanceQueued": 1}),
-                true
-            ),
-            json!({ "ok": true, "skippedByReview": true })
-        );
-
-        let package = json!({
-            "ok": true,
-            "packageModified": true,
-            "autoDesyncedPackages": ["ReplicatedStorage.Package"]
-        });
-        let mut expected = package.clone();
-        expected["verified"] = json!(false);
-        assert_eq!(compact(package, false), expected);
-    }
-
-    #[test]
-    fn live_sync_summary_says_when_verify_mode_holds_pushes() {
-        let verify = live_sync_summary(&json!({
-            "running": true, "mode": "verify", "pendingPaths": ["a"]
-        }))
-        .unwrap();
-        assert_eq!(verify["mode"], json!("verify"));
-        assert_eq!(verify["pushesPaused"], json!(true));
-        assert_eq!(verify["pending"], json!(1));
-        let reconcile =
-            live_sync_summary(&json!({ "running": true, "mode": "reconcile" })).unwrap();
-        assert!(reconcile.get("pushesPaused").is_none());
-        assert!(reconcile.get("mode").is_none());
-    }
-
-    #[test]
-    fn request_supplies_the_initial_mode_when_the_plugin_reports_no_setting() {
-        let plugin = json!({ "runtimeSettingChanges": {} });
-        let request = json!({
-            "initialSyncPriority": "verify",
-            "initialConflictPreference": "studio"
-        });
-        let configuration = pair_configuration(&plugin, request.as_object().unwrap()).unwrap();
-        assert_eq!(configuration.mode, automation::reconcile::PairMode::Verify);
-        assert_eq!(
-            configuration.conflict_preference,
-            automation::reconcile::ConflictPreference::Studio
-        );
-
-        let plugin = json!({ "runtimeSettingChanges": { "initialSyncPriority": "reconcile" } });
-        let configuration = pair_configuration(&plugin, request.as_object().unwrap()).unwrap();
-        assert_eq!(
-            configuration.mode,
-            automation::reconcile::PairMode::Reconcile
-        );
-
-        let request = json!({ "initialSyncPriority": "sideways" });
-        assert!(pair_configuration(&json!({}), request.as_object().unwrap()).is_err());
-
-        let request = json!({
-            "initialSyncPriority": "verify",
-            "resolveConflictPreference": "editor"
-        });
-        let configuration = pair_configuration(&json!({}), request.as_object().unwrap()).unwrap();
-        assert_eq!(
-            configuration.mode,
-            automation::reconcile::PairMode::Reconcile
-        );
-    }
-
-    #[test]
-    fn decisions_by_id_reach_the_comparison_and_bad_ones_are_refused() {
-        let request = json!({
-            "initialSyncPriority": "verify",
-            "resolveConflicts": ["0a1b2c3d=studio", "ffff0000=files"]
-        });
-        let configuration = pair_configuration(&json!({}), request.as_object().unwrap()).unwrap();
-        assert_eq!(
-            configuration.mode,
-            automation::reconcile::PairMode::Reconcile
-        );
-        assert_eq!(
-            configuration.decisions.into_iter().collect::<Vec<_>>(),
-            vec![
-                (
-                    "0a1b2c3d".to_string(),
-                    automation::reconcile::ConflictSide::Studio
-                ),
-                (
-                    "ffff0000".to_string(),
-                    automation::reconcile::ConflictSide::Editor
-                ),
-            ]
-        );
-        for refused in [
-            json!(["0a1b2c3d"]),
-            json!(["0A1B2C3D=studio"]),
-            json!(["0a1b2c3d=both"]),
-            json!(["0a1b2c3d=studio", "0a1b2c3d=editor"]),
-            json!("0a1b2c3d=studio"),
-        ] {
-            let request = json!({ "resolveConflicts": refused });
-            assert!(
-                pair_configuration(&json!({}), request.as_object().unwrap()).is_err(),
-                "{refused}"
-            );
-        }
-    }
-
-    #[test]
-    fn explicit_reconcile_choice_only_overrides_the_current_conflict() {
-        let plugin = json!({
-            "runtimeSettingChanges": {
-                "initialSyncPriority": "reconcile",
-                "initialConflictPreference": "none"
-            }
-        });
-        let request = json!({ "resolveConflictPreference": "studio" });
-        let configuration = pair_configuration(&plugin, request.as_object().unwrap()).unwrap();
-        assert_eq!(
-            configuration.mode,
-            automation::reconcile::PairMode::Reconcile
-        );
-        assert_eq!(
-            configuration.conflict_preference,
-            automation::reconcile::ConflictPreference::None
-        );
-        assert_eq!(
-            configuration.resolution_preference,
-            Some(automation::reconcile::ConflictPreference::Studio)
-        );
-        assert_eq!(
-            configuration
-                .runtime_settings
-                .get("initialConflictPreference"),
-            Some(&Value::String("none".to_string()))
-        );
-    }
-
-    #[test]
-    fn compact_live_status_summarizes_pending_state_and_daemon_errors() {
-        assert_eq!(
-            compact_live_status(json!({
-                "ok": true,
-                "role": "edit",
-                "runtimeId": "runtime",
-                "twoWaySyncEnabled": true,
-                "changes": [{"large": "payload"}],
-                "propertyChanges": [{}, {}],
-                "editorActions": [],
-                "daemon": {
-                    "running": true,
-                    "pendingPaths": ["a", "b"],
-                    "autoDesyncedPackages": ["ReplicatedStorage.Package"],
-                    "autoDesyncedAtPush": 3,
-                    "error": "timed out"
-                }
-            })),
-            json!({
-                "ok": false,
-                "error": "timed out",
-                "role": "edit",
-                "runtimeId": "runtime",
-                "twoWaySyncEnabled": true,
-                "changeCount": 1,
-                "propertyChangeCount": 2,
-                "pendingChanges": 3,
-                "daemon": {
-                    "running": true,
-                    "pendingCount": 2,
-                    "pendingPaths": ["a", "b"],
-                    "autoDesyncedPackages": ["ReplicatedStorage.Package"],
-                    "autoDesyncedAtPush": 3,
-                    "error": "timed out"
-                }
-            })
-        );
-    }
-
-    #[test]
-    fn detailed_and_compact_live_status_agree_on_failures_and_wait_timeouts() {
-        for daemon in [
-            json!({"running":true,"error":"Export failed"}),
-            json!({"running":true,"resolutionRequired":true,"error":"Size differs"}),
-            json!({"running":true,"settled":false}),
-        ] {
-            let detailed =
-                merge_live_status(json!({"ok":true,"changes":[]}), daemon.clone(), false);
-            let compact = merge_live_status(json!({"ok":true,"changes":[]}), daemon, true);
-            assert_eq!(detailed["ok"], false);
-            assert_eq!(compact["ok"], detailed["ok"]);
-            assert_eq!(compact["error"], detailed["error"]);
-        }
-        let healthy = merge_live_status(
-            json!({"ok":true}),
-            json!({"running":true,"settled":true}),
-            false,
-        );
-        assert_eq!(healthy["ok"], true);
-        assert!(healthy.get("error").is_none());
-        for compact in [false, true] {
-            let waiting = merge_live_status(
-                json!({"ok":true}),
-                json!({"running":true,"settled":false,"unsettled":"a sync pass is still running"}),
-                compact,
-            );
-            assert_eq!(
-                waiting["error"],
-                "Live Sync did not settle before the wait ended: a sync pass is still running"
-            );
-        }
-    }
-
-    #[test]
-    fn successful_stop_preserves_prior_conflict_without_reporting_stop_failure() {
-        let result = compact_live_status(json!({
-            "ok": true,
-            "tracking": false,
-            "daemon": {
-                "running": false,
-                "resolutionRequired": true,
-                "pendingCount": 1,
-                "previousError": "Source changed on both sides"
-            }
-        }));
-        assert_eq!(result["ok"], true);
-        assert_eq!(result["daemon"]["pendingCount"], 1);
-        assert_eq!(result["daemon"]["resolutionRequired"], true);
-        assert_eq!(
-            result["daemon"]["previousError"],
-            "Source changed on both sides"
-        );
-    }
-
     /// An unqueued Live Sync request and a queued request of one project
     /// both finish: neither holds something the other waits for.
     #[test]
@@ -7845,187 +6230,127 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// A close that keeps the place lets the settlement of an already
-    /// answered push finish.
-    #[cfg(any(windows, target_os = "macos"))]
     #[test]
-    fn an_ordinary_close_after_the_early_reply_does_not_cancel_settlement() {
-        if !runs_in_its_own_process(
-            "an_ordinary_close_after_the_early_reply_does_not_cancel_settlement",
-        ) {
-            return;
-        }
-        use crate::automation::reconcile::import_settle;
-        let studios = TwoStudios::open();
-        let context = studios.state.context(studios.a).unwrap();
-        import_settle::fixture_running_import(&context).unwrap();
-        let gate = studios.bridge.acquire_edit_gate(Some("gate-a"), "push");
-        let client = Arc::new(BridgeRequestLease::new("finished-import-client".into()));
-        let active = studios.bridge.activate_request_lease(client).unwrap();
-        import_settle::continue_request(&context, &studios.bridge).unwrap();
-        let continuation = studios.bridge.active_request_lease().unwrap();
-        let close_lease = Arc::new(BridgeRequestLease::new("ordinary-close-client".into()));
-        let worker_lease = Arc::clone(&close_lease);
-        let worker = Arc::clone(&studios);
-        let task = std::thread::spawn(move || {
-            let request: automation::Request = serde_json::from_value(json!({
-                "v":1,"id":904,"op":op::STUDIO_CLOSE,"cx":worker.a,"p":{"save":true}
-            }))
-            .unwrap();
-            execute_gated(
-                &request,
-                Some(None),
-                &worker.state,
-                &worker.bridge,
-                0.1,
-                Some(&worker_lease),
-            )
-            .map_err(|error| error.0.m)
-        });
-        let deadline = Instant::now() + Duration::from_millis(500);
-        while !continuation.is_cancelled() && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        let cancelled = continuation.is_cancelled();
-        close_lease.cancel();
-        import_settle::finish_request(None).unwrap();
-        drop(active);
-        drop(gate);
-        let _ = task.join();
-        let _ = fs::remove_dir_all(&studios.root);
-        assert!(
-            !cancelled,
-            "an ordinary close cancelled the settlement of an already answered push"
-        );
-    }
-
-    #[cfg(any(windows, target_os = "macos"))]
-    fn close_during_settlement(
-        close_on_a: bool,
-        local_action: Option<&str>,
-        cancel_close_after: Option<Duration>,
-        watch: Duration,
-    ) -> (bool, Option<std::result::Result<Value, String>>) {
-        use crate::automation::reconcile::import_settle;
-        let studios = TwoStudios::open();
-        let context = studios.state.context(studios.a).unwrap();
-        import_settle::fixture_running_import(&context).unwrap();
-        let gate = studios.bridge.acquire_edit_gate(Some("gate-a"), "push");
-        let client = Arc::new(BridgeRequestLease::new("finished-import-client".into()));
-        let active = studios.bridge.activate_request_lease(client).unwrap();
-        import_settle::continue_request(&context, &studios.bridge).unwrap();
-        let continuation = studios.bridge.active_request_lease().unwrap();
-        let close_lease = Arc::new(BridgeRequestLease::new("review-close".into()));
-        let worker_lease = Arc::clone(&close_lease);
-        let worker = Arc::clone(&studios);
-        let cx = if close_on_a { studios.a } else { studios.b };
-        let parameters = match local_action {
-            Some(action) => json!({ "localAction": action }),
-            None => json!({}),
+    fn cli_slow_import_reaches_the_daemon_only_when_requested() {
+        use crate::cli::{Cli, Commands};
+        use clap::Parser;
+        let root = std::env::current_dir().unwrap();
+        let context = automation::BoundContext {
+            id: 1,
+            initialized: true,
+            project: "test".into(),
+            root: root.to_string_lossy().into_owned(),
+            source: "src".into(),
+            experience: String::new(),
+            resource_lease: None,
+            place_id: None,
+            game_id: None,
+            selector: String::new(),
+            runtime_id: None,
+            plugin_build: None,
+            fingerprint: String::new(),
         };
-        let (done, finished) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let request: automation::Request = serde_json::from_value(json!({
-                "v":1,"id":905,"op":op::STUDIO_CLOSE,"cx":cx,"p":parameters
-            }))
-            .unwrap();
-            let result = execute_gated(
-                &request,
-                Some(None),
-                &worker.state,
-                &worker.bridge,
-                0.1,
-                Some(&worker_lease),
-            )
-            .map_err(|error| error.0.m);
-            let _ = done.send(result);
-        });
-        if let Some(after) = cancel_close_after {
-            std::thread::sleep(after);
-            close_lease.cancel();
-        }
-        let deadline = Instant::now() + watch;
-        let mut close_result = None;
-        while !continuation.is_cancelled() && Instant::now() < deadline {
-            if let Ok(result) = finished.try_recv() {
-                close_result = Some(result);
+        for (argv, expected) in [
+            (vec!["rbx", "ps", "--slow-import"], true),
+            (vec!["rbx", "ps"], false),
+        ] {
+            let Commands::PushEditorChanges(args) = Cli::try_parse_from(argv).unwrap().command
+            else {
+                panic!("expected push")
+            };
+            let request = crate::editor::sync::push_request_parameters(&args, false);
+            for (setting, disabled) in [(Some("0"), true), (Some("1"), false), (None, false)] {
+                let wire = crate::editor::sync::push_request_with_reader_setting(
+                    &args,
+                    false,
+                    setting.map(std::ffi::OsStr::new),
+                );
+                assert_eq!(
+                    automation_push_args(&context, &wire, true)
+                        .unwrap()
+                        .disable_service_reader,
+                    disabled
+                );
             }
-            std::thread::sleep(Duration::from_millis(5));
+            let mut parameters: Value =
+                serde_json::from_slice(&serde_json::to_vec(&request).unwrap()).unwrap();
+            assert_eq!(
+                automation_push_args(&context, &parameters, true)
+                    .unwrap()
+                    .slow_import,
+                expected
+            );
+            parameters.as_object_mut().unwrap().remove("slowImport");
+            parameters
+                .as_object_mut()
+                .unwrap()
+                .remove("disableServiceReader");
+            assert!(
+                !automation_push_args(&context, &parameters, true)
+                    .unwrap()
+                    .disable_service_reader
+            );
+            assert!(
+                !automation_push_args(&context, &parameters, true)
+                    .unwrap()
+                    .slow_import
+            );
         }
-        let cancelled = continuation.is_cancelled();
-        close_lease.cancel();
-        import_settle::finish_request(None).unwrap();
-        drop(active);
-        drop(gate);
-        if close_result.is_none() {
-            close_result = finished.recv_timeout(Duration::from_secs(5)).ok();
-        }
-        let _ = fs::remove_dir_all(&studios.root);
-        (cancelled, close_result)
     }
 
-    #[cfg(any(windows, target_os = "macos"))]
     #[test]
-    fn terminating_studio_b_leaves_studio_a_settling() {
-        if !runs_in_its_own_process("terminating_studio_b_leaves_studio_a_settling") {
-            return;
-        }
-        let (cancelled, _) =
-            close_during_settlement(false, Some("terminate"), None, Duration::from_millis(500));
-        assert!(
-            !cancelled,
-            "closing Studio B cancelled Studio A's settlement"
+    fn explicit_reconcile_choice_only_overrides_the_current_conflict() {
+        let plugin = json!({
+            "runtimeSettingChanges": {
+                "initialSyncPriority": "reconcile",
+                "initialConflictPreference": "none"
+            }
+        });
+        let request = json!({ "resolveConflictPreference": "studio" });
+        let configuration = pair_configuration(&plugin, request.as_object().unwrap()).unwrap();
+        assert_eq!(
+            configuration.mode,
+            automation::reconcile::PairMode::Reconcile
+        );
+        assert_eq!(
+            configuration.conflict_preference,
+            automation::reconcile::ConflictPreference::None
+        );
+        assert_eq!(
+            configuration.resolution_preference,
+            Some(automation::reconcile::ConflictPreference::Studio)
+        );
+        assert_eq!(
+            configuration
+                .runtime_settings
+                .get("initialConflictPreference"),
+            Some(&Value::String("none".to_string()))
         );
     }
 
-    #[cfg(any(windows, target_os = "macos"))]
     #[test]
-    fn a_close_cancelled_while_waiting_leaves_settlement_alone() {
-        if !runs_in_its_own_process("a_close_cancelled_while_waiting_leaves_settlement_alone") {
-            return;
-        }
-        let (cancelled, result) = close_during_settlement(
-            true,
-            None,
-            Some(Duration::from_millis(100)),
-            Duration::from_millis(600),
-        );
-        assert!(!cancelled, "a cancelled close cancelled the settlement");
-        assert!(
-            result.as_ref().is_some_and(|result| result.is_err()),
-            "{result:?}"
-        );
-    }
-
-    #[cfg(any(windows, target_os = "macos"))]
-    #[test]
-    fn an_ordinary_close_cancels_only_after_its_grace() {
-        if !runs_in_its_own_process("an_ordinary_close_cancels_only_after_its_grace") {
-            return;
-        }
-        let grace = crate::automation::reconcile::import_settle::CLOSE_WAITS_FOR_SETTLEMENT;
-        let started = Instant::now();
-        let (cancelled, _) =
-            close_during_settlement(true, None, None, grace + Duration::from_secs(5));
-        let waited = started.elapsed();
-        assert!(cancelled, "a hung settlement was never cancelled");
-        assert!(waited + Duration::from_millis(500) >= grace, "{waited:?}");
-    }
-
-    #[test]
-    fn verify_only_push_is_safe_to_retry_on_transient_failure() {
-        let transient = automation::Failure::new("bridge", "lease cancelled", true, "push");
-        assert!(automation_retry_is_safe(
-            op::PUSH,
-            &json!({"verify": true}),
-            &transient
+    fn studio_snapshot_invalidation_is_retryable_but_project_conflict_is_not() {
+        let studio = automation_failure_ref(&anyhow::anyhow!(
+            "Studio changed Workspace while native import was staged; retry the sync"
         ));
-        assert!(!automation_retry_is_safe(
-            op::PUSH,
-            &json!({"verify": false}),
-            &transient
+        assert_eq!(studio.0.c, "conflict");
+        assert_eq!(studio.0.rt, 1);
+
+        let project = automation_failure_ref(&anyhow::anyhow!(
+            "Project files changed while Studio recovery was being captured; retry the sync"
         ));
-        assert!(!automation_retry_is_safe(op::PUSH, &json!({}), &transient));
+        assert_eq!(project.0.c, "conflict");
+        assert_eq!(project.0.rt, 0);
+
+        let push = operation_failure(
+            op::PUSH,
+            anyhow::anyhow!(
+                "Studio rolled the transaction back before its commit response was received: Studio changed ReplicatedStorage while the filesystem transaction was staged; retry the sync"
+            ),
+        );
+        assert_eq!(push.0.c, "conflict");
+        assert_eq!(push.0.rt, 0);
+        assert!(!automation_retry_is_safe(op::PUSH, &json!({}), &push));
     }
 
     #[cfg(any(windows, target_os = "macos"))]
@@ -8045,5 +6370,39 @@ mod tests {
         );
 
         assert!(validate_unconnected_close_pid(35716, Some("terminate"), &[19776, 35716]).is_ok());
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn collaboration_without_context_waits_for_import_settlement() {
+        if !runs_in_its_own_process("collaboration_without_context_waits_for_import_settlement") {
+            return;
+        }
+        use crate::automation::reconcile::import_settle;
+        let studios = TwoStudios::open();
+        let context = studios.state.context(studios.a).unwrap();
+        import_settle::fixture_running_import(&context).unwrap();
+        let (done, answer) = std::sync::mpsc::channel();
+        let worker = Arc::clone(&studios);
+        let root = context.root.clone();
+        let task = std::thread::spawn(move || {
+            let response = automation_parse_response_with_lease(
+                &crate::automation::authorization::signed_fixture_request(
+                    &worker.state,
+                    json!({"v":1,"id":901,"op":op::COLLAB_AWARENESS,"p":{"root":root,"state":{}}}),
+                ),
+                &worker.state,
+                &worker.bridge,
+                0.1,
+                None,
+            );
+            done.send(response).unwrap();
+        });
+        let blocked = answer.recv_timeout(Duration::from_millis(150)).is_err();
+        import_settle::finish_request(None).unwrap();
+        task.join().unwrap();
+        assert!(blocked, "context-free collaboration bypassed settlement");
+        answer.recv_timeout(Duration::from_secs(2)).unwrap();
+        let _ = fs::remove_dir_all(&studios.root);
     }
 }

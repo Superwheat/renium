@@ -35,11 +35,6 @@ struct CachedLoader {
 }
 static LOADERS: OnceLock<Mutex<HashMap<PathBuf, CachedLoader>>> = OnceLock::new();
 
-#[cfg(test)]
-pub(super) fn prepare(path: &Path) -> Result<LoaderTrace> {
-    Ok(prepared(path)?.trace)
-}
-
 #[derive(Clone)]
 struct PreparedLoader {
     trace: LoaderTrace,
@@ -740,16 +735,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn loader_anchor_candidates_keep_both_rex_prefixes_and_reject_truncation() -> Result<()> {
-        let bytes = hex(
-            "8D90488D05000000004C8D3D00000000408D0500000000488B0500000000488D0400000000488D05",
-        )?;
-        assert_eq!(rip_relative_leas(&bytes).collect::<Vec<_>>(), [2, 9]);
-        assert_eq!(rip_relative_leas(&[]).count(), 0);
-        Ok(())
-    }
-
-    #[test]
     fn reader_tracks_saved_registers_and_vector_zero_initialization() -> Result<()> {
         let original = "4C8BDC49895B08574881ECC00000000F57C0F30F7F442460488B8424F800000049894390498D4398498943884533D2458953804C89542440488B8424F0000000488944243844894C24304C895424284C895424204D8BC84C8BC2488BD1498D4BC0E81AD1FFFF9080BC24B0000000007421";
         let code = hex(original)?;
@@ -865,6 +850,16 @@ mod tests {
         for end in [0, 20, 88, code.len() - 1] {
             assert!(reader_call(&code[..end], 0x10000).is_none());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn loader_anchor_candidates_keep_both_rex_prefixes_and_reject_truncation() -> Result<()> {
+        let bytes = hex(
+            "8D90488D05000000004C8D3D00000000408D0500000000488B0500000000488D0400000000488D05",
+        )?;
+        assert_eq!(rip_relative_leas(&bytes).collect::<Vec<_>>(), [2, 9]);
+        assert_eq!(rip_relative_leas(&[]).count(), 0);
         Ok(())
     }
 

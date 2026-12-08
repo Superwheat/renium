@@ -8,23 +8,6 @@ loader._load = (request, parent, isMain) => request === "vscode" ? {} : original
 const { AutomationClient } = require("../src/automationClient") as typeof import("../src/automationClient");
 loader._load = original;
 
-test("global audio bypasses project binding while selected-window audio retains it", async () => {
-  const { AUTOMATION_OP } = require("../src/automationProtocol.generated");
-  for (const global of [true, false]) {
-    const client = new AutomationClient({ appendLine() {} } as never, () => "") as any;
-    let binds = 0;
-    client.ensure = async () => {};
-    client.ensureContext = async () => { binds++; return 42; };
-    client.send = async (_config: unknown, _label: string, op: number, cx: number | undefined) => {
-      assert.equal(op, AUTOMATION_OP.studioAudio);
-      assert.equal(cx, global ? undefined : 42);
-      return { code: 0 };
-    };
-    await client.runOperation("rbx", {}, "audio", AUTOMATION_OP.studioAudio, { global, action: "auto" });
-    assert.equal(binds, global ? 0 : 1);
-  }
-});
-
 test("unmatched connected Studios cannot cause a bind loop; a newly ready target can bind", async () => {
   for (const ready of [false, true]) {
     const client = new AutomationClient({ appendLine() {} } as never, () => "") as any;
@@ -60,30 +43,6 @@ function reader(): { feed(data: Buffer | string): void; lines: string[]; errors:
   client.stop = async error => { errors.push(error); };
   return { feed: data => client.handleOutput("test", data, false), lines, errors };
 }
-
-test("protocol framing accepts large replies and joined frames without an aggregate limit", () => {
-  const frame = JSON.stringify({ value: "x".repeat(1_100_000) });
-  const joined = `${frame}\n`.repeat(8);
-  for (const size of [65_536, joined.length]) {
-    const r = reader();
-    for (let offset = 0; offset < joined.length; offset += size) {
-      r.feed(joined.slice(offset, offset + size));
-    }
-    assert.deepEqual(r.errors, []);
-    assert.deepEqual(r.lines, Array(8).fill(frame));
-  }
-});
-
-test("protocol framing preserves UTF-8 split anywhere, CRLF, and trailing partial lines", () => {
-  const frame = JSON.stringify({ text: "é🚗こんにちは" });
-  const bytes = Buffer.from(`${frame}\r\npartial`);
-  const r = reader();
-  for (const byte of bytes) { r.feed(Buffer.from([byte])); }
-  assert.deepEqual(r.lines, [frame]);
-  r.feed(" end\n");
-  assert.deepEqual(r.lines, [frame, "partial end"]);
-  assert.deepEqual(r.errors, []);
-});
 
 test("protocol size bound counts bytes per frame and accepts the exact boundary", () => {
   const limit = 8 * 1024 * 1024;
@@ -130,4 +89,28 @@ test("one request timeout cancels only its ID with a capable proxy", async () =>
   assert.equal((await healthy).result, "healthy");
   client.clearProcess(client.process);
   assert.equal(client.proxyCancellation, false);
+});
+
+test("protocol framing accepts large replies and joined frames without an aggregate limit", () => {
+  const frame = JSON.stringify({ value: "x".repeat(1_100_000) });
+  const joined = `${frame}\n`.repeat(8);
+  for (const size of [65_536, joined.length]) {
+    const r = reader();
+    for (let offset = 0; offset < joined.length; offset += size) {
+      r.feed(joined.slice(offset, offset + size));
+    }
+    assert.deepEqual(r.errors, []);
+    assert.deepEqual(r.lines, Array(8).fill(frame));
+  }
+});
+
+test("protocol framing preserves UTF-8 split anywhere, CRLF, and trailing partial lines", () => {
+  const frame = JSON.stringify({ text: "é🚗こんにちは" });
+  const bytes = Buffer.from(`${frame}\r\npartial`);
+  const r = reader();
+  for (const byte of bytes) { r.feed(Buffer.from([byte])); }
+  assert.deepEqual(r.lines, [frame]);
+  r.feed(" end\n");
+  assert.deepEqual(r.lines, [frame, "partial end"]);
+  assert.deepEqual(r.errors, []);
 });

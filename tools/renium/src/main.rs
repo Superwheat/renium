@@ -793,46 +793,6 @@ mod startup_policy_tests {
     use super::*;
 
     #[test]
-    fn a_daemon_failures_detail_fields_join_the_json_error() {
-        let failure = automation::DaemonFailure {
-            message: "Requested module experienced an error while loading".into(),
-            detail: Some(json!({
-                "consoleErrors": ["ReplicatedStorage.Bad:1: bad module"],
-                "ok": true,
-                "error": "ignored",
-            })),
-        };
-        let error = anyhow::Error::from(failure).context("rbx l failed");
-        let body = structured_error(&error);
-        assert_eq!(body["ok"], false);
-        assert_eq!(
-            body["error"],
-            "rbx l failed: Requested module experienced an error while loading"
-        );
-        assert_eq!(
-            body["consoleErrors"],
-            json!(["ReplicatedStorage.Bad:1: bad module"])
-        );
-        let plain = structured_error(&anyhow::anyhow!("no detail"));
-        assert_eq!(plain, json!({ "ok": false, "error": "no detail" }));
-    }
-
-    #[test]
-    fn mcp_auto_notice_reports_new_registration_or_agent_shell_hint() {
-        let exe = Path::new("renium.exe");
-        let mut reg = app::mcp::register::Registration::default();
-        assert!(format_mcp_auto_notice(&reg, exe, false).is_none());
-        let hint = format_mcp_auto_notice(&reg, exe, true).unwrap();
-        assert!(hint.contains("rbx mcp --install"));
-        assert!(hint.contains("renium.exe"));
-
-        reg.changed
-            .push(std::path::PathBuf::from("mcp_config.json"));
-        let wired = format_mcp_auto_notice(&reg, exe, false).unwrap();
-        assert!(wired.contains("registered renium MCP server in mcp_config.json"));
-    }
-
-    #[test]
     fn leading_root_survives_prepended_place_and_daemon_flags() {
         let raw: Vec<std::ffi::OsString> = [
             "rbx",

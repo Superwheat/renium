@@ -542,8 +542,6 @@ pub(crate) struct Resolved {
     pub(crate) locked: Vec<Option<usize>>,
     pub(crate) proven: Vec<bool>,
     reference_values: Vec<(usize, bool, String, Value)>,
-    #[cfg(test)]
-    pub(crate) reference_comparisons: usize,
 }
 
 impl Resolved {
@@ -602,8 +600,6 @@ pub(crate) fn resolve(editor: &SettingsBytecode, studio: &SettingsBytecode) -> R
         locked,
         proven,
         reference_values,
-        #[cfg(test)]
-        reference_comparisons: editor.reference_comparisons.get(),
     }
 }
 

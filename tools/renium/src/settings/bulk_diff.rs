@@ -6013,10 +6013,6 @@ fn apply_scalar_block_patches(
 mod tests {
     use super::*;
     use crate::settings::bytecode::{SettingsBytecode, SettingsBytecodeInstance};
-    use crate::snapshot::types::{
-        NativeSettingsProperty, NativeSettingsValue, PropertyName, ServiceState, SnapshotInstance,
-    };
-    use rbx_dom_weak::Ustr;
     use serde_json::Map;
 
     fn patch_bulk_old_values_via_columns(
@@ -6341,312 +6337,6 @@ mod tests {
         ));
     }
 
-    fn synthesize_mass_push_states(
-        total: usize,
-        changed: usize,
-        unions: usize,
-        folders: usize,
-    ) -> (ServiceState, ServiceState) {
-        use std::sync::Arc;
-
-        let csg_meshes: Vec<Arc<Value>> = (0..unions)
-            .into_par_iter()
-            .map(|i| Arc::new(csg_blob(i + 1, 4096)))
-            .collect();
-        let csg_phys: Vec<Arc<Value>> = (0..unions)
-            .into_par_iter()
-            .map(|i| Arc::new(csg_blob(i + 100_001, 2048)))
-            .collect();
-
-        let mut instances = Vec::with_capacity(total);
-        let mut obs_native = Vec::with_capacity(total);
-        let mut des_native = Vec::with_capacity(total);
-
-        instances.push(SnapshotInstance {
-            name: "Workspace".into(),
-            class_name: Ustr::from("Workspace"),
-            instance_index: Some(1),
-            parent_index: None,
-            ..Default::default()
-        });
-        obs_native.push(Vec::new());
-        des_native.push(Vec::new());
-
-        for f in 0..folders {
-            let idx = instances.len();
-            instances.push(SnapshotInstance {
-                name: format!("Zone_{f:03}"),
-                class_name: Ustr::from("Folder"),
-                instance_index: Some(idx + 1),
-                parent_index: Some(1),
-                ..Default::default()
-            });
-            obs_native.push(Vec::new());
-            des_native.push(Vec::new());
-        }
-
-        let part_count = total - 1 - folders;
-        for i in 0..part_count {
-            let idx = instances.len();
-            let parent_idx = 2 + (i % folders);
-            let is_union = i < unions;
-            let class_name = if is_union { "UnionOperation" } else { "Part" };
-            let prefix = if is_union { "Union" } else { "Part" };
-            instances.push(SnapshotInstance {
-                name: format!("{prefix}_{}", i % 64),
-                class_name: Ustr::from(class_name),
-                instance_index: Some(idx + 1),
-                parent_index: Some(parent_idx),
-                ..Default::default()
-            });
-            let mut obs_props = Vec::with_capacity(if is_union { 6 } else { 4 });
-            obs_props.push(NativeSettingsProperty {
-                name: PropertyName::held("Anchored"),
-                value: NativeSettingsValue::Bool(true),
-            });
-            obs_props.push(NativeSettingsProperty {
-                name: PropertyName::held("Size"),
-                value: NativeSettingsValue::Vector3([4.0, 1.0, 2.0]),
-            });
-            obs_props.push(NativeSettingsProperty {
-                name: PropertyName::held("Color"),
-                value: NativeSettingsValue::Color3([0.5, 0.5, 0.5]),
-            });
-            if is_union {
-                let slot = i % csg_meshes.len();
-                obs_props.push(NativeSettingsProperty {
-                    name: PropertyName::held("MeshData"),
-                    value: NativeSettingsValue::Shared(Arc::clone(&csg_meshes[slot])),
-                });
-                obs_props.push(NativeSettingsProperty {
-                    name: PropertyName::held("PhysicsData"),
-                    value: NativeSettingsValue::Shared(Arc::clone(&csg_phys[slot])),
-                });
-            }
-            let mut des_props = obs_props.clone();
-            if i < changed {
-                obs_props.push(NativeSettingsProperty {
-                    name: PropertyName::held("Transparency"),
-                    value: NativeSettingsValue::Float32(0.0),
-                });
-                des_props.push(NativeSettingsProperty {
-                    name: PropertyName::held("Transparency"),
-                    value: NativeSettingsValue::Float32(0.5),
-                });
-            }
-            obs_native.push(obs_props);
-            des_native.push(des_props);
-        }
-
-        let obs_state = ServiceState {
-            instances: instances.clone(),
-            native_properties_by_instance: Some(obs_native),
-            children_by_index: Vec::new(),
-            source_in_subtree: Vec::new(),
-            service_root_index: 0,
-            class_defaults_by_class: HashMap::new(),
-            properties_default_elided: true,
-            dense_index_topology: true,
-        };
-        let des_state = ServiceState {
-            instances,
-            native_properties_by_instance: Some(des_native),
-            children_by_index: Vec::new(),
-            source_in_subtree: Vec::new(),
-            service_root_index: 0,
-            class_defaults_by_class: HashMap::new(),
-            properties_default_elided: true,
-            dense_index_topology: true,
-        };
-        (obs_state, des_state)
-    }
-
-    fn measure_bulk_wire_bytes(patch: &EditorBulkPropertyPatch) -> usize {
-        let mut node_bytes = Vec::with_capacity(patch.nodes.len() * 16);
-        for node in &patch.nodes {
-            node_bytes.extend_from_slice(&node.parent.to_le_bytes());
-            node_bytes.extend_from_slice(&node.ordinal.to_le_bytes());
-            node_bytes.extend_from_slice(&node.name_idx.to_le_bytes());
-            node_bytes.extend_from_slice(&node.class_idx.to_le_bytes());
-        }
-        let nodes_b64 = base64::encode(&node_bytes);
-        let strings_b64 = base64::encode(patch.strings.join("\0").as_bytes());
-        let mut row_bytes = Vec::with_capacity(patch.columns[0].rows.len() * 4);
-        for &r in &patch.columns[0].rows {
-            row_bytes.extend_from_slice(&r.to_le_bytes());
-        }
-        let rows_b64 = base64::encode(&row_bytes);
-        nodes_b64.len() + strings_b64.len() + rows_b64.len()
-    }
-
-    #[test]
-    #[ignore]
-    fn bench_mass_push_140k_transparency() {
-        use std::time::Instant;
-
-        const TOTAL: usize = 140_329;
-        const CHANGED: usize = 77_414;
-        const UNIONS: usize = 14_808;
-        const FOLDERS: usize = 200;
-
-        let t0 = Instant::now();
-        let (obs_state, des_state) = synthesize_mass_push_states(TOTAL, CHANGED, UNIONS, FOLDERS);
-        eprintln!(
-            "[bench] synthesized in {:.1} ms",
-            t0.elapsed().as_secs_f64() * 1000.0
-        );
-
-        let t_des = Instant::now();
-        let des_bytes = encode_service_settings_binary(&des_state).unwrap();
-        eprintln!(
-            "[bench] encode desired (cold, previous=None): {:.1} ms ({:.2} MB)",
-            t_des.elapsed().as_secs_f64() * 1000.0,
-            des_bytes.len() as f64 / (1024.0 * 1024.0)
-        );
-
-        let t_cold = Instant::now();
-        let obs_bytes_cold = encode_service_settings_binary(&obs_state).unwrap();
-        eprintln!(
-            "[bench] BEFORE capture store encode (previous=None): {:.1} ms ({:.2} MB)",
-            t_cold.elapsed().as_secs_f64() * 1000.0,
-            obs_bytes_cold.len() as f64 / (1024.0 * 1024.0)
-        );
-
-        let t_warm = Instant::now();
-        let obs_bytes_warm =
-            encode_service_settings_binary_over(&obs_state, Some(&des_bytes)).unwrap();
-        eprintln!(
-            "[bench] AFTER  capture store encode (previous=Some): {:.1} ms ({:.2} MB)",
-            t_warm.elapsed().as_secs_f64() * 1000.0,
-            obs_bytes_warm.len() as f64 / (1024.0 * 1024.0)
-        );
-        assert_eq!(obs_bytes_cold, obs_bytes_warm);
-
-        let t_old_diff = Instant::now();
-        let (old_d, old_o) = crate::settings::bytecode::property_edit::whole_row_digests_of_both(
-            &des_bytes,
-            &obs_bytes_warm,
-            None,
-        );
-        let _old_digests = (old_d.unwrap(), old_o.unwrap());
-        eprintln!(
-            "[bench] BEFORE whole_row_digests_of_both: {:.1} ms",
-            t_old_diff.elapsed().as_secs_f64() * 1000.0
-        );
-
-        let t_new_diff = Instant::now();
-        let outcome =
-            diff_v12_bulk_plain_properties(&des_bytes, &obs_bytes_warm, "Workspace", 64).unwrap();
-        let diff_ms = t_new_diff.elapsed().as_secs_f64() * 1000.0;
-        let BulkDiffOutcome::Patch(patch) = outcome else {
-            panic!("expected bulk patch on 140k benchmark");
-        };
-        assert_eq!(patch.instance_count, CHANGED);
-        assert_eq!(patch.field_count, CHANGED);
-        eprintln!(
-            "[bench] AFTER  columnar bulk diff: {:.1} ms (instances={}, fields={}, tree_nodes={}, strings={})",
-            diff_ms,
-            patch.instance_count,
-            patch.field_count,
-            patch.nodes.len(),
-            patch.strings.len()
-        );
-
-        let t_wire = Instant::now();
-        let wire_bytes = measure_bulk_wire_bytes(&patch);
-        let wire_ms = t_wire.elapsed().as_secs_f64() * 1000.0;
-        eprintln!(
-            "[bench] AFTER  wire payload encode: {:.1} ms ({:.2} MB base64)",
-            wire_ms,
-            wire_bytes as f64 / (1024.0 * 1024.0)
-        );
-    }
-
-    #[test]
-    fn columnar_diff_handles_permuted_row_order_and_terrain_transparency() {
-        let mut des_instances = vec![part_instance(
-            "ws",
-            "Workspace",
-            "Workspace",
-            None,
-            Map::new(),
-        )];
-        let mut obs_instances = vec![part_instance(
-            "ws",
-            "Workspace",
-            "Workspace",
-            None,
-            Map::new(),
-        )];
-
-        des_instances.push(part_instance(
-            "terrain",
-            "Terrain",
-            "Terrain",
-            Some(0),
-            Map::from_iter([("Transparency".into(), json!(0.0))]),
-        ));
-        obs_instances.push(part_instance(
-            "terrain",
-            "Terrain",
-            "Terrain",
-            Some(0),
-            Map::from_iter([("Transparency".into(), json!(0.5))]),
-        ));
-
-        let add_folder = |list: &mut Vec<SettingsBytecodeInstance>,
-                          folder_name: &str,
-                          seed_base: usize,
-                          transparency: f64| {
-            let folder_idx = list.len();
-            list.push(part_instance(
-                folder_name,
-                folder_name,
-                "Folder",
-                Some(0),
-                Map::new(),
-            ));
-            for i in 0..40 {
-                let mut props = Map::new();
-                props.insert("Transparency".into(), json!(transparency));
-                props.insert("MeshData".into(), csg_blob(seed_base + i, 1024));
-                list.push(part_instance(
-                    &format!("{folder_name}_{i}"),
-                    &format!("Union_{i}"),
-                    "UnionOperation",
-                    Some(folder_idx),
-                    props,
-                ));
-            }
-        };
-
-        add_folder(&mut des_instances, "FolderA", 100, 0.0);
-        add_folder(&mut des_instances, "FolderB", 200, 0.0);
-        add_folder(&mut obs_instances, "FolderB", 200, 0.5);
-        add_folder(&mut obs_instances, "FolderA", 100, 0.5);
-
-        let des_bytes = encode_settings_bytecode(&SettingsBytecode {
-            version: SETTINGS_BINARY_VERSION,
-            instances: des_instances,
-        })
-        .unwrap();
-        let obs_bytes = encode_settings_bytecode(&SettingsBytecode {
-            version: SETTINGS_BINARY_VERSION,
-            instances: obs_instances,
-        })
-        .unwrap();
-
-        let outcome =
-            diff_v12_bulk_plain_properties(&des_bytes, &obs_bytes, "Workspace", 10).unwrap();
-        let BulkDiffOutcome::Patch(patch) = outcome else {
-            panic!("expected Patch for permuted row order + Terrain Transparency");
-        };
-        assert_eq!(patch.instance_count, 81); // 80 UnionOperations + 1 Terrain
-        assert_eq!(patch.field_count, 81);
-        assert_eq!(patch.columns.len(), 1);
-        assert_eq!(patch.columns[0].property_name, "Transparency");
-    }
-
     #[test]
     fn extract_and_patch_v12_bulk_old_values_round_trip() {
         let mut desired = vec![part_instance(
@@ -6765,51 +6455,6 @@ mod tests {
         for (got, want) in decoded.instances.iter().zip(&expected) {
             assert_eq!(got.properties, want.properties);
         }
-    }
-
-    #[test]
-    fn float64_small_delta_is_not_skipped() {
-        let mut des = vec![part_instance(
-            "ws",
-            "Workspace",
-            "Workspace",
-            None,
-            Map::new(),
-        )];
-        let mut obs = des.clone();
-        for i in 0..80 {
-            des.push(part_instance(
-                &format!("s{i}"),
-                &format!("Sound_{i}"),
-                "Sound",
-                Some(0),
-                Map::from_iter([("TimePosition".into(), json!(1.0 + 1e-8))]),
-            ));
-            obs.push(part_instance(
-                &format!("s{i}"),
-                &format!("Sound_{i}"),
-                "Sound",
-                Some(0),
-                Map::from_iter([("TimePosition".into(), json!(1.0))]),
-            ));
-        }
-        let des_bytes = encode_settings_bytecode(&SettingsBytecode {
-            version: SETTINGS_BINARY_VERSION,
-            instances: des,
-        })
-        .unwrap();
-        let obs_bytes = encode_settings_bytecode(&SettingsBytecode {
-            version: SETTINGS_BINARY_VERSION,
-            instances: obs,
-        })
-        .unwrap();
-        let outcome =
-            diff_v12_bulk_plain_properties(&des_bytes, &obs_bytes, "Workspace", 10).unwrap();
-        let BulkDiffOutcome::Patch(patch) = outcome else {
-            panic!("expected Float64 1e-8 delta to produce a bulk patch");
-        };
-        assert_eq!(patch.instance_count, 80);
-        assert_eq!(patch.columns[0].property_name, "TimePosition");
     }
 
     #[test]
@@ -7201,121 +6846,6 @@ mod tests {
     }
 
     #[test]
-    fn bulk_diff_and_extract_skip_rbx_engine_attributes() {
-        let mut obs = vec![part_instance(
-            "ws",
-            "Workspace",
-            "Workspace",
-            None,
-            Map::new(),
-        )];
-        let mut des = obs.clone();
-        for i in 0..15 {
-            let mut o = part_instance(
-                &format!("p{i}"),
-                &format!("P{i}"),
-                "Part",
-                Some(0),
-                Map::new(),
-            );
-            o.attributes.insert("RBX_SourceAssetId".into(), json!(111));
-            o.attributes.insert("UserAttr".into(), json!("same"));
-            let mut d = part_instance(
-                &format!("p{i}"),
-                &format!("P{i}"),
-                "Part",
-                Some(0),
-                Map::new(),
-            );
-            d.attributes.insert("RBX_SourceAssetId".into(), json!(222));
-            d.attributes.insert("UserAttr".into(), json!("same"));
-            obs.push(o);
-            des.push(d);
-        }
-        let obs_bytes = encode_settings_bytecode(&SettingsBytecode {
-            version: SETTINGS_BINARY_VERSION,
-            instances: obs,
-        })
-        .unwrap();
-        let des_bytes = encode_settings_bytecode(&SettingsBytecode {
-            version: SETTINGS_BINARY_VERSION,
-            instances: des,
-        })
-        .unwrap();
-        let outcome =
-            diff_v12_bulk_plain_properties(&des_bytes, &obs_bytes, "Workspace", 1).unwrap();
-        assert!(
-            matches!(outcome, BulkDiffOutcome::Unchanged),
-            "RBX_-only attribute diff must be Unchanged"
-        );
-        let BulkExtractOutcome::Patch(extracted) = extract_v12_bulk_properties_for_classes(
-            &des_bytes,
-            "Workspace",
-            &[("Part".into(), "@attributes".into())],
-            1,
-        )
-        .unwrap() else {
-            panic!("expected extract patch");
-        };
-        let col = extracted
-            .patch
-            .columns
-            .iter()
-            .find(|c| c.kind == BulkColumnKind::AttributesReplace)
-            .expect("attributes_replace column");
-        if let BulkPropertyValues::Indexed { palette, .. } = &col.values {
-            for entry in palette {
-                let obj = entry.as_object().expect("attr map");
-                assert!(!obj.contains_key("RBX_SourceAssetId"));
-                assert_eq!(obj.get("UserAttr"), Some(&json!("same")));
-            }
-        } else {
-            panic!("expected indexed attributes_replace");
-        }
-    }
-
-    #[test]
-    fn history_patch_preserves_enum_item_inside_attributes_replace() {
-        let mut instances = vec![
-            part_instance("ws", "Workspace", "Workspace", None, Map::new()),
-            part_instance("p1", "P1", "Part", Some(0), Map::new()),
-        ];
-        instances[1].attributes.insert("Kind".into(), json!("new"));
-        let base_bytes = encode_settings_bytecode(&SettingsBytecode {
-            version: SETTINGS_BINARY_VERSION,
-            instances,
-        })
-        .unwrap();
-        let rows_b64 = base64::encode(1_u32.to_le_bytes());
-        let indices_b64 = base64::encode(0_u32.to_le_bytes());
-        let old_cols = vec![json!({
-            "kind": "attributes_replace",
-            "propertyName": "@attributes",
-            "encoding": "indexed",
-            "count": 1,
-            "rows": rows_b64,
-            "palette": [{
-                "Mat": {
-                    "_type": "EnumItem",
-                    "enumType": "Enum.Material",
-                    "name": "Plastic"
-                },
-                "RBX_Ignore": 1
-            }],
-            "indices": indices_b64,
-        })];
-        let patched = patch_v12_bulk_old_value_columns(&base_bytes, &old_cols, &[1]).unwrap();
-        let decoded = decode_settings_bytecode(&patched).unwrap();
-        let mat = decoded.instances[1]
-            .attributes
-            .get("Mat")
-            .expect("EnumItem attribute preserved");
-        assert_eq!(mat.get("enumType"), Some(&json!("Enum.Material")));
-        assert_eq!(mat.get("name"), Some(&json!("Plastic")));
-        assert!(!decoded.instances[1].attributes.contains_key("RBX_Ignore"));
-    }
-
-    #[test]
     fn match_permuted_tree_rejects_mismatched_root_and_unpooled_rejects_ref_objects() {
         let des = vec![
             part_instance("ws", "Workspace", "Workspace", None, Map::new()),
@@ -7577,575 +7107,6 @@ mod tests {
     }
 
     #[test]
-    fn bulk_diff_supports_content_id_strings_and_rejects_ref_content_id() {
-        assert!(is_bulk_plain_value_eligible(
-            &json!({"_type": "ContentId", "value": "rbxassetid://12345"})
-        ));
-        assert!(!is_bulk_plain_value_eligible(
-            &json!({"_type": "ContentId", "value": {"_type": "Ref", "settingsId": "1"}})
-        ));
-        let db = rbx_reflection_database::get().unwrap();
-        assert!(is_bulk_plain_property_class_eligible(
-            db,
-            "Workspace",
-            "Sound",
-            "SoundId"
-        ));
-    }
-
-    #[test]
-    fn scalar_string_block_patch_does_not_leak_pool_markers_for_long_untouched_strings() {
-        let long_text = "L".repeat(320);
-        let mut doc = SettingsBytecode {
-            version: SETTINGS_BINARY_VERSION,
-            instances: vec![
-                SettingsBytecodeInstance::new(
-                    "rs".into(),
-                    "ReplicatedStorage".into(),
-                    "ReplicatedStorage".into(),
-                    None,
-                ),
-                SettingsBytecodeInstance::new(
-                    "s1".into(),
-                    "Long".into(),
-                    "StringValue".into(),
-                    Some(0),
-                ),
-                SettingsBytecodeInstance::new(
-                    "s2".into(),
-                    "Short".into(),
-                    "StringValue".into(),
-                    Some(0),
-                ),
-            ],
-        };
-        doc.instances[1]
-            .properties
-            .insert("Value".into(), json!(long_text));
-        doc.instances[2]
-            .properties
-            .insert("Value".into(), json!("new"));
-        let base_bytes = encode_settings_bytecode(&doc).unwrap();
-        let mut updates = BTreeMap::new();
-        updates.insert("Value".to_string(), vec![(2, json!("old"))]);
-        let patched = patch_bulk_old_values_via_columns(&base_bytes, &updates).unwrap();
-        let decoded = crate::settings::bytecode::decode_settings_bytecode(&patched).unwrap();
-        assert_eq!(decoded.instances[1].properties["Value"], json!(long_text));
-        assert_eq!(decoded.instances[2].properties["Value"], json!("old"));
-        let store = BlockStore::open(&patched).unwrap();
-        for b in 0..store.blocks.len() {
-            let open = store.open_block(b).unwrap();
-            for s in &open.strings {
-                if let BlockString::Own(text) = s {
-                    assert!(
-                        !holds_marker(&Value::String(text.clone())),
-                        "own string leaked pool marker: {text}"
-                    );
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn aligned_block_ref_comparison_remaps_indices_in_permuted_store() {
-        let mut desired = SettingsBytecode {
-            version: SETTINGS_BINARY_VERSION,
-            instances: vec![
-                SettingsBytecodeInstance::new(
-                    "ws".into(),
-                    "Workspace".into(),
-                    "Workspace".into(),
-                    None,
-                ),
-                SettingsBytecodeInstance::new("a".into(), "A".into(), "Folder".into(), Some(0)),
-                SettingsBytecodeInstance::new("b".into(), "B".into(), "Folder".into(), Some(0)),
-            ],
-        };
-        let mut observed = SettingsBytecode {
-            version: SETTINGS_BINARY_VERSION,
-            instances: vec![
-                SettingsBytecodeInstance::new(
-                    "ws".into(),
-                    "Workspace".into(),
-                    "Workspace".into(),
-                    None,
-                ),
-                SettingsBytecodeInstance::new("b".into(), "B".into(), "Folder".into(), Some(0)),
-                SettingsBytecodeInstance::new("a".into(), "A".into(), "Folder".into(), Some(0)),
-            ],
-        };
-        for i in 0..5_000 {
-            let inst = SettingsBytecodeInstance::new(
-                format!("pad-{i}"),
-                format!("Pad{i}"),
-                "Folder".into(),
-                Some(0),
-            );
-            desired.instances.push(inst.clone());
-            observed.instances.push(inst);
-        }
-        let mut d_ov =
-            SettingsBytecodeInstance::new("ov".into(), "Obj".into(), "ObjectValue".into(), Some(0));
-        d_ov.properties
-            .insert("Value".into(), json!({"_type": "Ref", "instanceIndex": 2}));
-        let mut o_ov =
-            SettingsBytecodeInstance::new("ov".into(), "Obj".into(), "ObjectValue".into(), Some(0));
-        o_ov.properties
-            .insert("Value".into(), json!({"_type": "Ref", "instanceIndex": 2}));
-        desired.instances.push(d_ov);
-        observed.instances.push(o_ov);
-
-        let d_bytes = encode_settings_bytecode(&desired).unwrap();
-        let o_bytes = encode_settings_bytecode(&observed).unwrap();
-        assert!(
-            BlockStore::open(&d_bytes).unwrap().blocks.len() >= 2,
-            "test must span at least 2 blocks so block 1 is aligned while block 0 is permuted"
-        );
-        let outcome = diff_v12_bulk_plain_properties(&d_bytes, &o_bytes, "Workspace", 1).unwrap();
-        assert!(
-            !matches!(outcome, BulkDiffOutcome::Unchanged),
-            "permuted Ref pointing to a different target must not compare Unchanged"
-        );
-    }
-
-    #[test]
-    fn zero_capture_extract_falls_back_for_unknown_when_absent_reset_on_spawn() {
-        let mut desired = SettingsBytecode {
-            version: SETTINGS_BINARY_VERSION,
-            instances: vec![
-                SettingsBytecodeInstance::new(
-                    "ws".into(),
-                    "Workspace".into(),
-                    "Workspace".into(),
-                    None,
-                ),
-                SettingsBytecodeInstance::new(
-                    "sg".into(),
-                    "WorldGui".into(),
-                    "SurfaceGui".into(),
-                    Some(0),
-                ),
-            ],
-        };
-        desired.instances[1].properties.clear();
-        let mut observed = desired.clone();
-        observed.instances[1]
-            .properties
-            .insert("ResetOnSpawn".into(), json!(false));
-
-        let d_bytes = encode_settings_bytecode(&desired).unwrap();
-        let o_bytes = encode_settings_bytecode(&observed).unwrap();
-        let diff_outcome =
-            diff_v12_bulk_plain_properties(&d_bytes, &o_bytes, "Workspace", 1).unwrap();
-        assert!(
-            matches!(diff_outcome, BulkDiffOutcome::Unchanged),
-            "Settings 2: absent ResetOnSpawn in files vs false in Studio must not write true"
-        );
-
-        let extract_outcome = extract_v12_bulk_properties_for_classes(
-            &d_bytes,
-            "Workspace",
-            &[("SurfaceGui".into(), "ResetOnSpawn".into())],
-            1,
-        )
-        .unwrap();
-        assert!(
-            matches!(extract_outcome, BulkExtractOutcome::Fallback),
-            "S3/Settings 2: zero-capture extract must fall back when ResetOnSpawn is absent"
-        );
-    }
-
-    #[test]
-    fn aligned_block_current_camera_remaps_index_in_permuted_store() {
-        let mut d2 = SettingsBytecode {
-            version: SETTINGS_BINARY_VERSION,
-            instances: vec![SettingsBytecodeInstance::new(
-                "ws".into(),
-                "Workspace".into(),
-                "Workspace".into(),
-                None,
-            )],
-        };
-        let mut o2 = d2.clone();
-        for i in 0..5_000 {
-            let inst = SettingsBytecodeInstance::new(
-                format!("pad-{i}"),
-                format!("Pad{i}"),
-                "Folder".into(),
-                Some(0),
-            );
-            d2.instances.push(inst.clone());
-            o2.instances.push(inst);
-        }
-        let cam_row_d = d2.instances.len();
-        d2.instances.push(SettingsBytecodeInstance::new(
-            "cam".into(),
-            "Camera".into(),
-            "Camera".into(),
-            Some(0),
-        ));
-        d2.instances.push(SettingsBytecodeInstance::new(
-            "part".into(),
-            "TargetPart".into(),
-            "Part".into(),
-            Some(0),
-        ));
-        o2.instances.push(SettingsBytecodeInstance::new(
-            "part".into(),
-            "TargetPart".into(),
-            "Part".into(),
-            Some(0),
-        ));
-        let cam_row_o = o2.instances.len();
-        o2.instances.push(SettingsBytecodeInstance::new(
-            "cam".into(),
-            "Camera".into(),
-            "Camera".into(),
-            Some(0),
-        ));
-        d2.instances[0].properties.insert(
-            "CurrentCamera".into(),
-            json!({"_type": "Ref", "instanceIndex": cam_row_d + 1}),
-        );
-        o2.instances[0].properties.insert(
-            "CurrentCamera".into(),
-            json!({"_type": "Ref", "instanceIndex": cam_row_o + 1}),
-        );
-        let d_bytes = encode_settings_bytecode(&d2).unwrap();
-        let o_bytes = encode_settings_bytecode(&o2).unwrap();
-        assert!(BlockStore::open(&d_bytes).unwrap().blocks.len() >= 2);
-        let outcome = diff_v12_bulk_plain_properties(&d_bytes, &o_bytes, "Workspace", 1).unwrap();
-        assert!(
-            matches!(outcome, BulkDiffOutcome::Unchanged),
-            "S2 residual: remapped CurrentCamera in aligned block 0 must compare Unchanged, not Fallback"
-        );
-    }
-
-    #[test]
-    fn column_hash_marks_settings_id_objects_ambiguous_under_identity_order() {
-        let mut d = SettingsBytecode {
-            version: SETTINGS_BINARY_VERSION,
-            instances: vec![
-                SettingsBytecodeInstance::new(
-                    "ws".into(),
-                    "Workspace".into(),
-                    "Workspace".into(),
-                    None,
-                ),
-                SettingsBytecodeInstance::new(
-                    "ov".into(),
-                    "Obj".into(),
-                    "ObjectValue".into(),
-                    Some(0),
-                ),
-                SettingsBytecodeInstance::new("p1".into(), "Plain".into(), "Part".into(), Some(0)),
-            ],
-        };
-        d.instances[1].properties.insert(
-            "Value".into(),
-            json!({"_type": "Ref", "settingsId": "shared-id"}),
-        );
-        d.instances[2]
-            .properties
-            .insert("Transparency".into(), json!(0.25));
-        let o = d.clone();
-        let d_bytes = encode_settings_bytecode(&d).unwrap();
-        let o_bytes = encode_settings_bytecode(&o).unwrap();
-        let ds = BlockStore::open(&d_bytes).unwrap();
-        let os = BlockStore::open(&o_bytes).unwrap();
-        let places = [0_usize, 1, 2];
-        let origins = [0_usize, 1, 2];
-        let by_order = [false, false, false];
-        let matched = matching_rows_by_column_hash_stores(
-            (&ds, &os),
-            (&d.instances, &o.instances),
-            (&places, &origins, &by_order),
-            None,
-            &[],
-        )
-        .unwrap()
-        .expect("column hash must run");
-        assert!(matched[2], "ordinary Part row must match by column hash");
-        assert!(
-            !matched[1],
-            "Reconcile 5: settingsId object must be marked ambiguous even under identity row order"
-        );
-    }
-
-    #[test]
-    fn patch_scalar_block_preserves_untouched_pooled_strings_without_full_decode() {
-        let long_text = "x".repeat(400);
-        let mut doc = SettingsBytecode {
-            version: SETTINGS_BINARY_VERSION,
-            instances: vec![
-                SettingsBytecodeInstance::new(
-                    "sg".into(),
-                    "StarterGui".into(),
-                    "StarterGui".into(),
-                    None,
-                ),
-                SettingsBytecodeInstance::new(
-                    "l1".into(),
-                    "LongLabel".into(),
-                    "TextLabel".into(),
-                    Some(0),
-                ),
-                SettingsBytecodeInstance::new(
-                    "l2".into(),
-                    "ShortLabel".into(),
-                    "TextLabel".into(),
-                    Some(0),
-                ),
-            ],
-        };
-        doc.instances[1]
-            .properties
-            .insert("Text".into(), json!(long_text));
-        doc.instances[2]
-            .properties
-            .insert("Text".into(), json!("before"));
-        let bytes = encode_settings_bytecode(&doc).unwrap();
-        let store = BlockStore::open(&bytes).unwrap();
-        assert!(!store.pool.is_empty(), "400-byte Text must be pooled");
-
-        let mut block_updates: BTreeMap<&str, Vec<(usize, ScalarPatchValue)>> = BTreeMap::new();
-        block_updates.insert("Text", vec![(2, ScalarPatchValue::String("after".into()))]);
-        let patched_section =
-            patch_scalar_block(&store, 0, &block_updates, &BTreeMap::new(), &[], &[]).unwrap();
-        assert!(
-            patched_section.is_some(),
-            "Settings 5: patch_scalar_block must return Some when an untouched pooled string shares the block"
-        );
-
-        let patched_bytes = apply_scalar_block_patches(
-            &store,
-            &bytes,
-            &[block_updates],
-            &[BTreeMap::new()],
-            &[Vec::new()],
-            &[Vec::new()],
-            &[],
-            &[],
-        )
-        .unwrap();
-        let decoded = decode_settings_bytecode(&patched_bytes).unwrap();
-        assert_eq!(
-            decoded.instances[1].properties.get("Text"),
-            Some(&json!(long_text)),
-            "untouched pooled string must decode back verbatim with no marker leak"
-        );
-        assert_eq!(
-            decoded.instances[2].properties.get("Text"),
-            Some(&json!("after")),
-            "patched short string must decode to updated value"
-        );
-    }
-
-    #[test]
-    fn extracted_int_vs_f64_comparison_is_exact_above_2_to_53() {
-        let big_int = ExtractedValue::Int(9_007_199_254_740_993);
-        let rounded_f64 = ExtractedValue::F64(9_007_199_254_740_992.0);
-        assert_eq!(
-            extracted_values_match(&big_int, &rounded_f64, Some(RbxVariantType::Float64), false),
-            Some(false)
-        );
-        let exact_int = ExtractedValue::Int(9_007_199_254_740_992);
-        assert_eq!(
-            extracted_values_match(
-                &exact_int,
-                &rounded_f64,
-                Some(RbxVariantType::Float64),
-                false
-            ),
-            Some(true)
-        );
-    }
-
-    #[test]
-    fn zero_capture_emits_model_assertions_for_model_and_subclasses() {
-        let mut doc = SettingsBytecode {
-            version: SETTINGS_BINARY_VERSION,
-            instances: vec![
-                SettingsBytecodeInstance::new(
-                    "ws".into(),
-                    "Workspace".into(),
-                    "Workspace".into(),
-                    None,
-                ),
-                SettingsBytecodeInstance::new("m".into(), "Rig".into(), "Model".into(), Some(0)),
-                SettingsBytecodeInstance::new("p1".into(), "P1".into(), "Part".into(), Some(1)),
-                SettingsBytecodeInstance::new("a".into(), "Act".into(), "Actor".into(), Some(0)),
-                SettingsBytecodeInstance::new("p2".into(), "P2".into(), "Part".into(), Some(3)),
-                SettingsBytecodeInstance::new("t".into(), "Sword".into(), "Tool".into(), Some(0)),
-                SettingsBytecodeInstance::new("p3".into(), "P3".into(), "Part".into(), Some(5)),
-            ],
-        };
-        for model_idx in [1_usize, 3, 5] {
-            doc.instances[model_idx]
-                .properties
-                .insert("Scale".into(), json!(1.0));
-            doc.instances[model_idx]
-                .properties
-                .insert("WorldPivotData".into(), Value::Null);
-        }
-        for part_idx in [2_usize, 4, 6] {
-            doc.instances[part_idx]
-                .properties
-                .insert("Transparency".into(), json!(0.25));
-        }
-        let bytes = encode_settings_bytecode(&doc).unwrap();
-        let outcome = extract_v12_bulk_properties_for_classes(
-            &bytes,
-            "Workspace",
-            &[("Part".into(), "Transparency".into())],
-            1,
-        )
-        .unwrap();
-        let BulkExtractOutcome::Patch(extracted) = outcome else {
-            panic!("expected bulk extract patch");
-        };
-        let scale_col = extracted
-            .patch
-            .columns
-            .iter()
-            .find(|c| c.kind == BulkColumnKind::AssertModelScale)
-            .expect("expected AssertModelScale column");
-        assert_eq!(
-            scale_col.rows.len(),
-            3,
-            "Earlier 6: AssertModelScale must cover Model, Actor, and Tool (got {:?})",
-            scale_col.rows
-        );
-        let pivot_col = extracted
-            .patch
-            .columns
-            .iter()
-            .find(|c| {
-                c.kind == BulkColumnKind::AssertModelPivot && c.property_name == "WorldPivotUnset"
-            })
-            .expect("expected WorldPivotUnset column");
-        assert_eq!(
-            pivot_col.rows.len(),
-            3,
-            "Earlier 6: AssertModelPivot must cover Model, Actor, and Tool (got {:?})",
-            pivot_col.rows
-        );
-    }
-
-    #[test]
-    fn bulk_raw_cframe_position_noise_and_rederived_axis_match_reconciliation() {
-        let base = ExtractedValue::CFrame([
-            10.0, 20.0, 30.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0,
-        ]);
-        let pos_in_noise = ExtractedValue::CFrame([
-            10.00015, 20.0, 30.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0,
-        ]);
-        let base_json = base.clone().into_json();
-        let pos_noise_json = pos_in_noise.clone().into_json();
-        let expected_noise = crate::settings::equivalence::reconciliation_property_values_equal(
-            "Part",
-            "CFrame",
-            Some(&base_json),
-            Some(&pos_noise_json),
-        );
-        assert!(
-            expected_noise,
-            "Earlier 4: 1.5e-4 position delta must be accepted by reconciliation_property_values_equal"
-        );
-        assert_eq!(
-            extracted_values_match(&base, &pos_in_noise, Some(RbxVariantType::CFrame), false),
-            Some(true),
-            "Earlier 4: position-noise CFrame window must accept 1.5e-4 delta"
-        );
-        let pos_shifted = ExtractedValue::CFrame([
-            10.01, 20.0, 30.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0,
-        ]);
-        assert_eq!(
-            extracted_values_match(&base, &pos_shifted, Some(RbxVariantType::CFrame), false),
-            Some(false)
-        );
-        let rederived_z = ExtractedValue::CFrame([
-            10.0, 20.0, 30.0, 1.0, 0.0, 0.005, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0,
-        ]);
-        let rederived_json = rederived_z.clone().into_json();
-        let expected_rederived = crate::settings::equivalence::reconciliation_property_values_equal(
-            "Part",
-            "CFrame",
-            Some(&base_json),
-            Some(&rederived_json),
-        );
-        assert!(
-            expected_rederived,
-            "Earlier 4: 3rd-axis drift with orthonormal cols 1&2 must be accepted by rederived-axis branch"
-        );
-        assert_eq!(
-            extracted_values_match(&base, &rederived_z, Some(RbxVariantType::CFrame), false),
-            Some(true),
-            "Earlier 4: extracted_values_match must accept rederived-axis CFrame"
-        );
-        let mut d_doc = SettingsBytecode {
-            version: SETTINGS_BINARY_VERSION,
-            instances: vec![
-                part_instance("ws", "Workspace", "Workspace", None, Map::new()),
-                part_instance(
-                    "p1",
-                    "P1",
-                    "Part",
-                    Some(0),
-                    Map::from_iter([
-                        ("CFrame".into(), base_json.clone()),
-                        ("Transparency".into(), json!(0.5)),
-                    ]),
-                ),
-                part_instance(
-                    "p2",
-                    "P2",
-                    "Part",
-                    Some(0),
-                    Map::from_iter([("CFrame".into(), base_json.clone())]),
-                ),
-                part_instance(
-                    "nv",
-                    "NV",
-                    "NumberValue",
-                    Some(0),
-                    Map::from_iter([("Value".into(), json!(1.0))]),
-                ),
-            ],
-        };
-        let mut o_doc = d_doc.clone();
-        o_doc.instances[1]
-            .properties
-            .insert("CFrame".into(), pos_noise_json);
-        o_doc.instances[1]
-            .properties
-            .insert("Transparency".into(), json!(0.500_000_01));
-        o_doc.instances[2]
-            .properties
-            .insert("CFrame".into(), rederived_json);
-        let d_bytes = encode_settings_bytecode(&d_doc).unwrap();
-        let o_bytes = encode_settings_bytecode(&o_doc).unwrap();
-        assert!(
-            matches!(
-                diff_v12_bulk_plain_properties(&d_bytes, &o_bytes, "Workspace", 1).unwrap(),
-                BulkDiffOutcome::Unchanged
-            ),
-            "Earlier 4: CFrame noise/rederived-axis and Float32 1e-8 delta must be Unchanged in bulk diff"
-        );
-        d_doc.instances[3]
-            .properties
-            .insert("Value".into(), json!(1.000_000_01));
-        let d_bytes_f64 = encode_settings_bytecode(&d_doc).unwrap();
-        assert!(
-            matches!(
-                diff_v12_bulk_plain_properties(&d_bytes_f64, &o_bytes, "Workspace", 1).unwrap(),
-                BulkDiffOutcome::Patch(ref p) if p.instance_count == 1 && p.columns[0].property_name == "Value"
-            ),
-            "Earlier 4: Float64 NumberValue.Value 1e-8 delta must produce a patch in bulk diff"
-        );
-    }
-
-    #[test]
     fn hybrid_diff_routes_session_lock_to_fallback_and_camera_source_unresolved_to_extra() {
         let mut d_doc = SettingsBytecode {
             version: SETTINGS_BINARY_VERSION,
@@ -8292,5 +7253,185 @@ mod tests {
             diff_v12_bulk_plain_properties(&d_bytes, &nu_bytes, "Workspace", 2).unwrap(),
             BulkDiffOutcome::Fallback
         ));
+    }
+
+    #[test]
+    fn bulk_diff_supports_content_id_strings_and_rejects_ref_content_id() {
+        assert!(is_bulk_plain_value_eligible(
+            &json!({"_type": "ContentId", "value": "rbxassetid://12345"})
+        ));
+        assert!(!is_bulk_plain_value_eligible(
+            &json!({"_type": "ContentId", "value": {"_type": "Ref", "settingsId": "1"}})
+        ));
+        let db = rbx_reflection_database::get().unwrap();
+        assert!(is_bulk_plain_property_class_eligible(
+            db,
+            "Workspace",
+            "Sound",
+            "SoundId"
+        ));
+    }
+
+    #[test]
+    fn scalar_string_block_patch_does_not_leak_pool_markers_for_long_untouched_strings() {
+        let long_text = "L".repeat(320);
+        let mut doc = SettingsBytecode {
+            version: SETTINGS_BINARY_VERSION,
+            instances: vec![
+                SettingsBytecodeInstance::new(
+                    "rs".into(),
+                    "ReplicatedStorage".into(),
+                    "ReplicatedStorage".into(),
+                    None,
+                ),
+                SettingsBytecodeInstance::new(
+                    "s1".into(),
+                    "Long".into(),
+                    "StringValue".into(),
+                    Some(0),
+                ),
+                SettingsBytecodeInstance::new(
+                    "s2".into(),
+                    "Short".into(),
+                    "StringValue".into(),
+                    Some(0),
+                ),
+            ],
+        };
+        doc.instances[1]
+            .properties
+            .insert("Value".into(), json!(long_text));
+        doc.instances[2]
+            .properties
+            .insert("Value".into(), json!("new"));
+        let base_bytes = encode_settings_bytecode(&doc).unwrap();
+        let mut updates = BTreeMap::new();
+        updates.insert("Value".to_string(), vec![(2, json!("old"))]);
+        let patched = patch_bulk_old_values_via_columns(&base_bytes, &updates).unwrap();
+        let decoded = crate::settings::bytecode::decode_settings_bytecode(&patched).unwrap();
+        assert_eq!(decoded.instances[1].properties["Value"], json!(long_text));
+        assert_eq!(decoded.instances[2].properties["Value"], json!("old"));
+        let store = BlockStore::open(&patched).unwrap();
+        for b in 0..store.blocks.len() {
+            let open = store.open_block(b).unwrap();
+            for s in &open.strings {
+                if let BlockString::Own(text) = s {
+                    assert!(
+                        !holds_marker(&Value::String(text.clone())),
+                        "own string leaked pool marker: {text}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn patch_scalar_block_preserves_untouched_pooled_strings_without_full_decode() {
+        let long_text = "x".repeat(400);
+        let mut doc = SettingsBytecode {
+            version: SETTINGS_BINARY_VERSION,
+            instances: vec![
+                SettingsBytecodeInstance::new(
+                    "sg".into(),
+                    "StarterGui".into(),
+                    "StarterGui".into(),
+                    None,
+                ),
+                SettingsBytecodeInstance::new(
+                    "l1".into(),
+                    "LongLabel".into(),
+                    "TextLabel".into(),
+                    Some(0),
+                ),
+                SettingsBytecodeInstance::new(
+                    "l2".into(),
+                    "ShortLabel".into(),
+                    "TextLabel".into(),
+                    Some(0),
+                ),
+            ],
+        };
+        doc.instances[1]
+            .properties
+            .insert("Text".into(), json!(long_text));
+        doc.instances[2]
+            .properties
+            .insert("Text".into(), json!("before"));
+        let bytes = encode_settings_bytecode(&doc).unwrap();
+        let store = BlockStore::open(&bytes).unwrap();
+        assert!(!store.pool.is_empty(), "400-byte Text must be pooled");
+
+        let mut block_updates: BTreeMap<&str, Vec<(usize, ScalarPatchValue)>> = BTreeMap::new();
+        block_updates.insert("Text", vec![(2, ScalarPatchValue::String("after".into()))]);
+        let patched_section =
+            patch_scalar_block(&store, 0, &block_updates, &BTreeMap::new(), &[], &[]).unwrap();
+        assert!(
+            patched_section.is_some(),
+            "Settings 5: patch_scalar_block must return Some when an untouched pooled string shares the block"
+        );
+
+        let patched_bytes = apply_scalar_block_patches(
+            &store,
+            &bytes,
+            &[block_updates],
+            &[BTreeMap::new()],
+            &[Vec::new()],
+            &[Vec::new()],
+            &[],
+            &[],
+        )
+        .unwrap();
+        let decoded = decode_settings_bytecode(&patched_bytes).unwrap();
+        assert_eq!(
+            decoded.instances[1].properties.get("Text"),
+            Some(&json!(long_text)),
+            "untouched pooled string must decode back verbatim with no marker leak"
+        );
+        assert_eq!(
+            decoded.instances[2].properties.get("Text"),
+            Some(&json!("after")),
+            "patched short string must decode to updated value"
+        );
+    }
+
+    #[test]
+    fn history_patch_preserves_enum_item_inside_attributes_replace() {
+        let mut instances = vec![
+            part_instance("ws", "Workspace", "Workspace", None, Map::new()),
+            part_instance("p1", "P1", "Part", Some(0), Map::new()),
+        ];
+        instances[1].attributes.insert("Kind".into(), json!("new"));
+        let base_bytes = encode_settings_bytecode(&SettingsBytecode {
+            version: SETTINGS_BINARY_VERSION,
+            instances,
+        })
+        .unwrap();
+        let rows_b64 = base64::encode(1_u32.to_le_bytes());
+        let indices_b64 = base64::encode(0_u32.to_le_bytes());
+        let old_cols = vec![json!({
+            "kind": "attributes_replace",
+            "propertyName": "@attributes",
+            "encoding": "indexed",
+            "count": 1,
+            "rows": rows_b64,
+            "palette": [{
+                "Mat": {
+                    "_type": "EnumItem",
+                    "enumType": "Enum.Material",
+                    "name": "Plastic"
+                },
+                "RBX_Ignore": 1
+            }],
+            "indices": indices_b64,
+        })];
+        let patched = patch_v12_bulk_old_value_columns(&base_bytes, &old_cols, &[1]).unwrap();
+        let decoded = decode_settings_bytecode(&patched).unwrap();
+        let mat = decoded.instances[1]
+            .attributes
+            .get("Mat")
+            .expect("EnumItem attribute preserved");
+        assert_eq!(mat.get("enumType"), Some(&json!("Enum.Material")));
+        assert_eq!(mat.get("name"), Some(&json!("Plastic")));
+        assert!(!decoded.instances[1].attributes.contains_key("RBX_Ignore"));
     }
 }

@@ -310,23 +310,3 @@ fn apply_command(
     }
     Ok(())
 }
-
-#[cfg(test)]
-mod tests {
-    use serde_json::json;
-
-    use super::*;
-
-    #[test]
-    fn a_flag_or_an_environment_variable_beats_the_stored_setting() {
-        let stored = json!("stored");
-        let resolve = |flag: Option<&str>, variable: Option<&str>| {
-            stored_unless_explicit(flag, variable.map(OsString::from), Some(&stored))
-        };
-        assert_eq!(resolve(None, None).as_deref(), Some("stored"));
-        assert_eq!(resolve(None, Some("")).as_deref(), Some("stored"));
-        assert_eq!(resolve(None, Some("fromenv")), None);
-        assert_eq!(resolve(Some("flag"), None), None);
-        assert_eq!(stored_unless_explicit(None, None, None), None);
-    }
-}

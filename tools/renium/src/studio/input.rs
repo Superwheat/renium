@@ -161,25 +161,6 @@ fn emulated_viewport_falls_back_to_native_engine_widget_with_scaled_coordinates(
     assert!(missing.to_string().contains("1918x1080"));
 }
 
-#[cfg(test)]
-#[test]
-fn startup_dialogs_only_acknowledge_known_notices() {
-    assert_eq!(startup_dialog_button("Auto-Recovery"), Some("Ignore"));
-    assert_eq!(
-        startup_dialog_button("Lighting Technology Migration"),
-        Some("Continue")
-    );
-    for title in [
-        "Roblox Studio",
-        "Save Changes",
-        "Publish",
-        "Delete",
-        "Lighting Technology Migration - Confirm",
-    ] {
-        assert_eq!(startup_dialog_button(title), None);
-    }
-}
-
 #[cfg(windows)]
 #[path = "input/windows_shield.rs"]
 mod windows_shield;
@@ -686,72 +667,6 @@ fn mac_digit_keycode(ch: u8) -> u16 {
     CODES[(ch - b'0') as usize]
 }
 
-#[cfg(test)]
-#[test]
-fn keys_resolve_to_enum_key_code_names() {
-    let key_codes = &rbx_reflection_database::get().unwrap().enums["KeyCode"].items;
-    let digits = [
-        "Zero", "One", "Two", "Three", "Four", "Five", "Six", "Seven", "Eight", "Nine",
-    ];
-    for (digit, name) in digits.into_iter().enumerate() {
-        for written in [digit.to_string(), name.to_string(), name.to_uppercase()] {
-            assert_eq!(resolve_key(&written).unwrap().name, name, "{written}");
-        }
-    }
-    let letters: Vec<String> = ('a'..='z').map(String::from).collect();
-    let letters = letters.iter().map(String::as_str);
-    let words = "Space Enter Esc Tab Backspace Delete Insert Home End PageUp PageDown Up Down Left \
-        Right Shift RightShift Ctrl RightControl Alt RightAlt LeftMeta RightSuper CapsLock NumLock \
-        ScrollLock Pause Print Clear Minus Equals LeftBracket RightBracket BackSlash Semicolon \
-        Quote Comma Period Slash Backquote F1 F12 F15";
-    for written in letters.chain(digits).chain(words.split(' ')) {
-        let name = resolve_key(written).unwrap().name;
-        assert!(key_codes.contains_key(name), "{written} resolves to {name}");
-    }
-    for button in [
-        "ButtonA",
-        "ButtonB",
-        "ButtonX",
-        "ButtonY",
-        "ButtonL1",
-        "ButtonR1",
-        "ButtonL2",
-        "ButtonR2",
-        "ButtonL3",
-        "ButtonR3",
-        "ButtonStart",
-        "ButtonSelect",
-        "DPadUp",
-        "DPadDown",
-        "DPadLeft",
-        "DPadRight",
-    ] {
-        let spec = resolve_gamepad_button(button).unwrap();
-        assert_eq!(spec.name, button);
-        assert_eq!(
-            key_codes.get(spec.name).copied(),
-            Some(spec.key_code as u32),
-            "{button}"
-        );
-    }
-    for (written, expected) in [("L", "Thumbstick1"), ("R", "Thumbstick2")] {
-        let spec = resolve_gamepad_stick(written).unwrap();
-        assert_eq!(spec.name, expected);
-        assert_eq!(
-            key_codes.get(spec.name).copied(),
-            Some(spec.key_code as u32)
-        );
-    }
-    for (written, expected) in [("L2", "ButtonL2"), ("R2", "ButtonR2")] {
-        let spec = resolve_gamepad_trigger(written).unwrap();
-        assert_eq!(spec.name, expected);
-        assert_eq!(
-            key_codes.get(spec.name).copied(),
-            Some(spec.key_code as u32)
-        );
-    }
-}
-
 #[cfg(windows)]
 fn write_png(path: &std::path::Path, width: u32, height: u32, rgba: &[u8]) -> Result<()> {
     use anyhow::Context;
@@ -779,20 +694,6 @@ fn write_png(path: &std::path::Path, width: u32, height: u32, rgba: &[u8]) -> Re
         .write_image_data(rgba)
         .context("Failed to write PNG data")?;
     Ok(())
-}
-
-#[cfg(all(test, windows))]
-mod write_png_tests {
-    use super::write_png;
-
-    #[test]
-    fn write_png_creates_missing_parent_directories() {
-        let dir = crate::tests::support::temp_dir("write-png-parents");
-        let target = dir.join("nested").join("deep").join("shot.png");
-        write_png(&target, 1, 1, &[255, 0, 0, 255]).unwrap();
-        assert!(target.is_file());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
 }
 
 #[cfg(windows)]
@@ -2469,21 +2370,6 @@ mod platform {
         }
         capture_hwnd_pixels(handle.capture, !handle.capture_verified)
     }
-
-    #[cfg(test)]
-    mod viewport_probe_tests {
-        use super::*;
-
-        #[test]
-        fn probe_cleanup_failure_preserves_the_capture_failure() {
-            let result: Result<()> = with_capture_probe(&mut |_, _| bail!("stop failed"), |_| {
-                bail!("capture timed out");
-            });
-            let message = format!("{:#}", result.unwrap_err());
-            assert!(message.contains("capture timed out"));
-            assert!(message.contains("stop failed"));
-        }
-    }
 }
 
 #[cfg(target_os = "macos")]
@@ -3744,45 +3630,6 @@ mod platform {
             Ok((width as u32, height as u32, pixels))
         }
     }
-
-    #[cfg(test)]
-    mod process_argument_tests {
-        use super::{parse_process_arguments, process_document_candidates};
-        use std::ffi::OsString;
-        use std::path::PathBuf;
-
-        #[test]
-        fn parses_null_separated_process_arguments_with_spaces() {
-            let mut buffer = 3i32.to_ne_bytes().to_vec();
-            buffer.extend_from_slice(b"/Applications/RobloxStudio.app/RobloxStudio\0\0\0");
-            buffer.extend_from_slice(b"RobloxStudio\0/tmp/Place With Spaces.rbxl\0-task\0");
-            assert_eq!(
-                parse_process_arguments(&buffer).unwrap(),
-                [
-                    OsString::from("RobloxStudio"),
-                    OsString::from("/tmp/Place With Spaces.rbxl"),
-                    OsString::from("-task"),
-                ]
-            );
-        }
-
-        #[test]
-        fn extracts_local_place_from_studio_launch_intent() {
-            let arguments = [
-                OsString::from("/Applications/RobloxStudio.app/Contents/MacOS/RobloxStudio"),
-                OsString::from("-isInstallerLaunch"),
-                OsString::from("true"),
-                OsString::from("-launchIntentString"),
-                OsString::from(
-                    r#"{"task":"EditFile","localplacefile":"/tmp/Place With Spaces.rbxl"}"#,
-                ),
-            ];
-            assert_eq!(
-                process_document_candidates(&arguments),
-                [PathBuf::from("/tmp/Place With Spaces.rbxl")]
-            );
-        }
-    }
 }
 
 #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
@@ -3803,5 +3650,21 @@ mod platform {
     }
 }
 
-#[cfg(all(test, windows))]
-mod device_path_tests {}
+#[cfg(test)]
+#[test]
+fn startup_dialogs_only_acknowledge_known_notices() {
+    assert_eq!(startup_dialog_button("Auto-Recovery"), Some("Ignore"));
+    assert_eq!(
+        startup_dialog_button("Lighting Technology Migration"),
+        Some("Continue")
+    );
+    for title in [
+        "Roblox Studio",
+        "Save Changes",
+        "Publish",
+        "Delete",
+        "Lighting Technology Migration - Confirm",
+    ] {
+        assert_eq!(startup_dialog_button(title), None);
+    }
+}

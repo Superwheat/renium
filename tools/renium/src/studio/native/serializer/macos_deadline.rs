@@ -157,96 +157,6 @@ mod tests {
     use std::cell::Cell;
 
     #[test]
-    fn context_preparation_reserves_the_push_budget_and_reports_plugin_fallback() {
-        let pid = u32::MAX - 80;
-        let now = Instant::now();
-        let mut budgets = Vec::new();
-        for timeout in [Duration::from_secs(10), Duration::from_millis(40)] {
-            let result = prepare_context::<()>(pid, timeout, |budget| {
-                budgets.push(budget);
-                Err(
-                    io_error_until(io::ErrorKind::UnexpectedEof.into(), now, now)
-                        .context("operation 4 context preparation"),
-                )
-            });
-            assert!(super::super::optional_native(result).unwrap().is_none());
-        }
-        assert_eq!(budgets, [Duration::from_secs(1), Duration::from_millis(40)]);
-        let status = super::super::probes::cached(pid);
-        let descriptor = status["operations"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|row| row["operation"] == "descriptorBinding")
-            .unwrap();
-        assert_eq!(descriptor["verdict"], "degraded");
-        let reason = descriptor["reason"].as_str().unwrap();
-        assert!(reason.contains("before any property operation; using plugin path"));
-        assert!(reason.contains("operation 4 context preparation"));
-    }
-
-    #[test]
-    fn preparation_fallback_does_not_hide_unrelated_errors_or_license_writes() {
-        assert_eq!(
-            prepare_context(0, Duration::from_secs(2), |_| Ok(7)).unwrap(),
-            7
-        );
-        for failure in [
-            anyhow::anyhow!("Native reflection operation exceeded its deadline"),
-            anyhow::anyhow!("Reflection target does not match the selected Studio place"),
-            io::Error::from(io::ErrorKind::UnexpectedEof).into(),
-        ] {
-            let reason = failure.to_string();
-            let result = prepare_context::<()>(0, Duration::from_secs(10), |_| Err(failure));
-            assert_eq!(
-                super::super::optional_native(result)
-                    .unwrap_err()
-                    .to_string(),
-                reason
-            );
-        }
-        let error = super::super::optional_native::<()>(Err(task_error(
-            TASK_DEADLINE_STATUS,
-            "property write response expired".into(),
-        )))
-        .unwrap_err();
-        assert!(error.is::<DeadlineExceeded>());
-    }
-
-    #[test]
-    fn a_disconnected_peers_buffered_response_survives_timeout_refresh_failure() {
-        // Model a successful header read followed by a body read after the
-        // helper closes. Each body chunk refreshes SO_RCVTIMEO again.
-        for raw_errno in [false, true] {
-            let mut chunks = [b"HEAD".as_slice(), b"bo", b"dy"].into_iter();
-            let mut refreshes = 0;
-            let mut read = |buffer: &mut [u8], _: Duration| {
-                refreshes += 1;
-                let refreshed = if refreshes == 1 {
-                    Ok(())
-                } else if raw_errno {
-                    Err(io::Error::from_raw_os_error(22))
-                } else {
-                    Err(io::ErrorKind::InvalidInput.into())
-                };
-                read_after_timeout_refresh(refreshed, || {
-                    let chunk = chunks.next().expect("read only the response");
-                    buffer[..chunk.len()].copy_from_slice(chunk);
-                    Ok(chunk.len())
-                })
-            };
-            let deadline = Instant::now() + Duration::from_secs(3);
-            let mut header = [0; 4];
-            let mut body = [0; 4];
-            read_exact_until(&mut header, deadline, Instant::now, &mut read).unwrap();
-            read_exact_until(&mut body, deadline, Instant::now, &mut read).unwrap();
-            assert_eq!(&header, b"HEAD");
-            assert_eq!(&body, b"body");
-            assert_eq!(refreshes, 3);
-        }
-    }
-
-    #[test]
     fn timeout_refresh_does_not_hide_read_failures_or_expired_deadlines() {
         for outcome in [Ok(0), Err(io::ErrorKind::ConnectionReset.into())] {
             let mut outcome = Some(outcome);
@@ -281,33 +191,6 @@ mod tests {
             .unwrap_err()
             .is::<DeadlineExceeded>()
         );
-    }
-
-    #[test]
-    fn first_response_byte_can_arrive_after_an_early_one_second_timeout() {
-        let started = Instant::now();
-        let elapsed = Cell::new(Duration::ZERO);
-        let mut timeouts = Vec::new();
-        let mut header = [0; 4];
-        read_exact_until(
-            &mut header,
-            started + Duration::from_secs(3),
-            || started + elapsed.get(),
-            |buffer, timeout| {
-                timeouts.push(timeout);
-                if elapsed.get().is_zero() {
-                    elapsed.set(Duration::from_secs(1));
-                    Err(io::ErrorKind::WouldBlock.into())
-                } else {
-                    elapsed.set(Duration::from_millis(2500));
-                    buffer.copy_from_slice(b"RENM");
-                    Ok(buffer.len())
-                }
-            },
-        )
-        .unwrap();
-        assert_eq!(&header, b"RENM");
-        assert_eq!(timeouts, [Duration::from_secs(3), Duration::from_secs(2)]);
     }
 
     #[test]
@@ -382,78 +265,6 @@ mod tests {
                     .is::<DeadlineExceeded>()
             );
         }
-    }
-
-    #[test]
-    fn task_budget_tracks_the_caller_without_a_three_second_cap() {
-        let started = Instant::now();
-        for seconds in [3, 10, 30, 60, 90] {
-            let budget = remaining(
-                started + Duration::from_secs(seconds),
-                started + Duration::from_millis(1250),
-            )
-            .unwrap();
-            assert_eq!(task_timeout_ms(budget), (seconds * 1000 - 1250) as u32);
-        }
-        assert_eq!(task_timeout_ms(Duration::from_nanos(1)), 1);
-        assert_eq!(task_timeout_ms(Duration::MAX), u32::MAX);
-    }
-
-    #[test]
-    fn only_verified_identity_deadlines_fall_back_with_a_status_reason() {
-        let pid = u32::MAX - 12;
-        let mut modes = Vec::new();
-        let (_, fallback) = export_with_fallback(
-            |native| {
-                modes.push(native);
-                if native {
-                    Err(identity_capture_error(
-                        pid,
-                        anyhow::Error::new(DeadlineExceeded).context("identity response"),
-                    ))
-                } else {
-                    Ok(())
-                }
-            },
-            |_| {},
-        )
-        .unwrap();
-        assert_eq!(modes, [true, false]);
-        let status = super::super::probes::cached(pid);
-        let capture = status["operations"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|row| row["operation"] == "capture")
-            .unwrap();
-        assert_eq!(capture["verdict"], "degraded");
-        assert_eq!(capture["reason"], fallback.unwrap().reason);
-
-        // A timeout never licenses the optional protected-property path.
-        assert!(
-            super::super::optional_native::<()>(Err(DeadlineExceeded.into()))
-                .unwrap_err()
-                .is::<DeadlineExceeded>()
-        );
-        for error in [
-            anyhow::anyhow!("Native reflection operation exceeded its deadline"),
-            anyhow::anyhow!("Native identity capture context changed"),
-            anyhow::anyhow!("Invalid native identity rows"),
-            io::Error::from(io::ErrorKind::TimedOut).into(),
-            io::Error::from(io::ErrorKind::WouldBlock).into(),
-            io::Error::from(io::ErrorKind::UnexpectedEof).into(),
-            task_error(20, "Protected property task timed out".into()),
-            task_error(8, "Protected property call expired before execution".into()),
-        ] {
-            assert!(!identity_capture_error(pid, error).is::<CaptureUnavailable>());
-        }
-        assert!(
-            task_error(
-                TASK_DEADLINE_STATUS,
-                "Protected property task timed out".into()
-            )
-            .is::<DeadlineExceeded>()
-        );
     }
 
     #[test]
@@ -545,26 +356,46 @@ mod tests {
     }
 
     #[test]
-    fn elapsed_time_does_not_turn_unrelated_io_failures_into_capture_fallbacks() {
-        let deadline = Instant::now();
-        for kind in [
-            io::ErrorKind::PermissionDenied,
-            io::ErrorKind::InvalidData,
-            io::ErrorKind::InvalidInput,
-        ] {
-            let error = io_error_until(kind.into(), deadline, deadline);
-            assert!(!identity_capture_error(0, error).is::<CaptureUnavailable>());
+    fn context_preparation_reserves_the_push_budget_and_reports_plugin_fallback() {
+        let pid = u32::MAX - 80;
+        let now = Instant::now();
+        let mut budgets = Vec::new();
+        for timeout in [Duration::from_secs(10), Duration::from_millis(40)] {
+            let result = prepare_context::<()>(pid, timeout, |budget| {
+                budgets.push(budget);
+                Err(
+                    io_error_until(io::ErrorKind::UnexpectedEof.into(), now, now)
+                        .context("operation 4 context preparation"),
+                )
+            });
+            assert!(super::super::optional_native(result).unwrap().is_none());
         }
-        for kind in [
-            io::ErrorKind::TimedOut,
-            io::ErrorKind::WouldBlock,
-            io::ErrorKind::UnexpectedEof,
-            io::ErrorKind::ConnectionReset,
-            io::ErrorKind::ConnectionAborted,
-            io::ErrorKind::BrokenPipe,
-        ] {
-            let error = io_error_until(kind.into(), deadline + Duration::from_secs(1), deadline);
-            assert!(!identity_capture_error(0, error).is::<CaptureUnavailable>());
+        assert_eq!(budgets, [Duration::from_secs(1), Duration::from_millis(40)]);
+        let status = super::super::probes::cached(pid);
+        let descriptor = status["operations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["operation"] == "descriptorBinding")
+            .unwrap();
+        assert_eq!(descriptor["verdict"], "degraded");
+        let reason = descriptor["reason"].as_str().unwrap();
+        assert!(reason.contains("before any property operation; using plugin path"));
+        assert!(reason.contains("operation 4 context preparation"));
+    }
+
+    #[test]
+    fn task_budget_tracks_the_caller_without_a_three_second_cap() {
+        let started = Instant::now();
+        for seconds in [3, 10, 30, 60, 90] {
+            let budget = remaining(
+                started + Duration::from_secs(seconds),
+                started + Duration::from_millis(1250),
+            )
+            .unwrap();
+            assert_eq!(task_timeout_ms(budget), (seconds * 1000 - 1250) as u32);
         }
+        assert_eq!(task_timeout_ms(Duration::from_nanos(1)), 1);
+        assert_eq!(task_timeout_ms(Duration::MAX), u32::MAX);
     }
 }

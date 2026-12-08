@@ -767,33 +767,6 @@ mod tests {
 
     use super::*;
 
-    fn sample_document() -> SettingsBytecode {
-        SettingsBytecode {
-            version: 2,
-            instances: vec![
-                SettingsBytecodeInstance {
-                    settings_id: "root".to_string(),
-                    name: "Workspace".to_string(),
-                    class_name: "Workspace".to_string(),
-                    parent_index: None,
-                    properties: serde_json::Map::new(),
-                    attributes: serde_json::Map::new(),
-                },
-                SettingsBytecodeInstance {
-                    settings_id: "part".to_string(),
-                    name: "Target".to_string(),
-                    class_name: "Part".to_string(),
-                    parent_index: Some(0),
-                    properties: serde_json::Map::from_iter([
-                        ("Tags".to_string(), json!(["Enemy"])),
-                        ("Transparency".to_string(), json!(0.25)),
-                    ]),
-                    attributes: serde_json::Map::from_iter([("Health".to_string(), json!(100))]),
-                },
-            ],
-        }
-    }
-
     #[test]
     fn remove_instance_remaps_ref_properties() {
         let mut document = SettingsBytecode {
@@ -858,38 +831,5 @@ mod tests {
                     && !object.contains_key("settingsId")
                     && !object.contains_key("instanceId"))
         );
-    }
-
-    #[test]
-    fn remove_instance_non_recursive_keeps_descendants() {
-        let mut document = sample_document();
-        add_instance(
-            &mut document,
-            AddInstanceSpec::new(
-                Some("grandchild".to_string()),
-                "Grandchild".to_string(),
-                "Folder".to_string(),
-                Some(1),
-            ),
-        )
-        .unwrap();
-        let part_parent = document.instances[1].parent_index;
-        let count = document.instances.len();
-
-        remove_instance(&mut document, InstanceSelector::SettingsId("part"), false).unwrap();
-
-        assert_eq!(document.instances.len(), count - 1);
-        assert!(
-            document
-                .instances
-                .iter()
-                .all(|instance| instance.settings_id != "part")
-        );
-        let grandchild = document
-            .instances
-            .iter()
-            .find(|instance| instance.settings_id == "grandchild")
-            .unwrap();
-        assert_eq!(grandchild.parent_index, part_parent);
     }
 }

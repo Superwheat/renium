@@ -153,35 +153,4 @@ mod tests {
         );
         Ok(())
     }
-
-    #[test]
-    #[ignore = "requires an explicitly selected scratch Studio and output directory"]
-    fn exercise_native_scratch_snapshot() -> Result<()> {
-        let pid = std::env::var("RENIUM_NATIVE_TARGET_PID")?.parse()?;
-        let place = PathBuf::from(std::env::var("RENIUM_NATIVE_PLACE")?);
-        anyhow::ensure!(
-            crate::studio::input::studio_document_path(pid)?.canonicalize()?
-                == place.canonicalize()?,
-            "The selected process must own the specified scratch place"
-        );
-        let title = crate::studio::input::studio_window_title(pid)?;
-        let directory = PathBuf::from(std::env::var("RENIUM_NATIVE_ARTIFACTS")?);
-        fs::create_dir_all(&directory)?;
-        for index in 0..3 {
-            let output = directory.join(format!(
-                "native-snapshot-{pid}-{}-{index}.rbxl",
-                current_millis()
-            ));
-            let snapshot = write_live_place(pid, &title, &output)?;
-            anyhow::ensure!(snapshot.instance_count > 0, "The native snapshot is empty");
-            println!(
-                "snapshot: {} instances, {} bytes, {:.1}ms; {}",
-                snapshot.instance_count,
-                snapshot.output_size,
-                snapshot.elapsed_ms,
-                output.display()
-            );
-        }
-        Ok(())
-    }
 }

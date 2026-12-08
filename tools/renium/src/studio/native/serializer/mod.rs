@@ -20,8 +20,6 @@ mod macos_write;
 pub(crate) mod probes;
 #[cfg(windows)]
 mod windows;
-#[cfg(all(windows, test))]
-pub(crate) use windows::drain_ring_bytes;
 #[cfg(windows)]
 pub(crate) use windows::{
     AudioOutputGate, AudioPacket, AudioSampleFormat, AudioTap, FpsController, GamepadAction,

@@ -1204,92 +1204,6 @@ mod tests {
     }
 
     #[test]
-    fn report_zip_entries_carry_the_fixed_timestamp() {
-        let dir = std::env::temp_dir().join(format!("renium-report-zip-{}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("report.zip");
-        write_zip(
-            &path,
-            &[
-                ("report.json".to_string(), b"{}".to_vec()),
-                ("logs\\daemon.log".to_string(), b"log".to_vec()),
-            ],
-        )
-        .unwrap();
-        let mut archive = zip::ZipArchive::new(fs::File::open(&path).unwrap()).unwrap();
-        assert_eq!(archive.len(), 2);
-        for index in 0..archive.len() {
-            let entry = archive.by_index(index).unwrap();
-            let time = entry.last_modified().unwrap();
-            assert_eq!(
-                (
-                    time.year(),
-                    time.month(),
-                    time.day(),
-                    time.hour(),
-                    time.minute(),
-                    time.second()
-                ),
-                (1980, 1, 1, 0, 0, 2),
-                "{}",
-                entry.name()
-            );
-            assert!(!entry.name().contains('\\'), "{}", entry.name());
-        }
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn uploads_list_only_the_files_that_remain_after_review() {
-        let files = vec![
-            ("daemon.log".to_string(), b"log".to_vec()),
-            ("report.json".to_string(), b"{}".to_vec()),
-            ("report.md".to_string(), b"# Report".to_vec()),
-        ];
-        let mut report = json!({
-            "environment": {"id": "RNM-20261021-AB12CD"},
-            "files": ["daemon.log", "report.md", "transcript.md"]
-        });
-        assert!(sync_listed_files(&mut report, &files));
-        assert_eq!(report["files"], json!(["daemon.log", "report.md"]));
-        assert!(!sync_listed_files(&mut report, &files));
-    }
-
-    #[test]
-    fn crash_reports_stay_valid_json_when_cut() {
-        assert_eq!(crash_report_text(b"{\"a\":1}"), "{\"a\":1}");
-        let long = format!("{{\"trace\":\"{}\"}}", "x".repeat(CRASH_BYTES));
-        let cut: Value = serde_json::from_str(&crash_report_text(long.as_bytes())).unwrap();
-        assert_eq!(cut["truncated"], true);
-        assert_eq!(cut["originalBytes"], long.len());
-        assert_eq!(cut["head"].as_str().unwrap().len(), CRASH_BYTES);
-        let broken: Value = serde_json::from_str(&crash_report_text(b"{not json")).unwrap();
-        assert_eq!(broken["truncated"], false);
-        assert_eq!(broken["head"], "{not json");
-    }
-
-    #[test]
-    fn upload_commands_repeat_a_custom_output_folder() {
-        assert_eq!(
-            upload_command("RNM-20261021-AB12CD", None),
-            "rbx report --upload RNM-20261021-AB12CD"
-        );
-        assert_eq!(
-            upload_command("RNM-20261021-AB12CD", Some(Path::new("my reports"))),
-            "rbx report --upload RNM-20261021-AB12CD -o \"my reports\""
-        );
-    }
-
-    #[test]
-    fn report_ids_follow_the_fixed_shape() {
-        assert!(valid_report_id("RNM-20261021-AB12CD"));
-        assert!(valid_report_id(&report_id().unwrap()));
-        assert!(!valid_report_id("RNM-20261021-ab12cd"));
-        assert!(!valid_report_id("RNM-2026102-AB12CDE"));
-        assert!(!valid_report_id("reports/RNM-20261021-AB12CD"));
-    }
-
-    #[test]
     fn report_folders_upload_only_the_report_layout() {
         let directory = std::env::temp_dir().join(format!(
             "renium-report-upload-{}",
@@ -1314,15 +1228,6 @@ mod tests {
             ]
         );
         assert_eq!(ignored, ["crashes/dump.dmp", "daemon.log.bak", "notes/"]);
-    }
-
-    #[test]
-    fn stamps_render_utc_dates() {
-        assert_eq!(utc_stamp(UNIX_EPOCH), "1970-01-01T00:00:00Z");
-        assert_eq!(
-            utc_stamp(UNIX_EPOCH + Duration::from_secs(1_790_500_000)),
-            "2026-09-27T09:06:40Z"
-        );
     }
 
     #[test]

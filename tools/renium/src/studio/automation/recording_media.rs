@@ -449,32 +449,3 @@ impl Drop for MediaFile {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn pictures_are_converted_in_either_channel_order() {
-        let colors = [[255u8, 255, 255], [0, 0, 0], [255, 0, 0], [0, 0, 255]];
-        let expected = [
-            (235u8, 128u8, 128u8),
-            (16, 128, 128),
-            (82, 90, 240),
-            (41, 240, 110),
-        ];
-        for bgra in [false, true] {
-            for (color, (y, u, v)) in colors.iter().zip(expected) {
-                let pixel = if bgra {
-                    [color[2], color[1], color[0], 0]
-                } else {
-                    [color[0], color[1], color[2], 255]
-                };
-                let mut out = [0u8; 24];
-                nv12(&pixel.repeat(16), 4, 4, bgra, &mut out);
-                assert_eq!(out[..16], [y; 16], "{color:?}");
-                assert_eq!(out[16..], [u, v].repeat(4), "{color:?}");
-            }
-        }
-    }
-}

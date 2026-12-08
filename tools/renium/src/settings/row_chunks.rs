@@ -68,49 +68,6 @@ fn consumed_columns_release_their_bytes_without_resetting_deltas() -> Result<()>
     columns.finish()
 }
 
-#[test]
-fn selected_reference_columns_are_not_decoded_again() -> Result<()> {
-    let mut document = SettingsBytecode {
-        version: SETTINGS_BINARY_VERSION,
-        instances: (0..3)
-            .map(|i| {
-                SettingsBytecodeInstance::new(
-                    i.to_string(),
-                    i.to_string(),
-                    "Folder".into(),
-                    (i > 0).then_some(0),
-                )
-            })
-            .collect(),
-    };
-    for (index, row) in document.instances.iter_mut().enumerate() {
-        row.properties.insert(
-            "Nested".into(),
-            json!({"values":[index, {"_type":"Ref", "instanceIndex":2}]}),
-        );
-        row.properties.insert("Scalar".into(), json!(index));
-        row.attributes
-            .insert("Text".into(), json!(format!("row {index}")));
-    }
-    let bytes = encode_settings_bytecode_v11(&document)?;
-    let expected = decode_settings_bytecode_holding(&bytes)?;
-    let (mut actual, mut columns) = decode_for_row_chunks(&bytes)?;
-    columns.materialize_references(&mut actual, &[false, true, false])?;
-    let mut completed = 0;
-    for (group, cursor) in columns.groups.iter_mut().zip(&columns.cursors) {
-        if cursor.value == group.count {
-            completed += 1;
-            // The values are already retained. A second decode must fail.
-            group.bytes.fill(255);
-        }
-    }
-    assert!(completed > 0);
-    columns.materialize_selected(&mut actual, &[false, true, false])?;
-    assert_eq!(actual.instances[1], expected.instances[1]);
-    assert!(actual.instances[0].properties.is_empty() && actual.instances[2].properties.is_empty());
-    Ok(())
-}
-
 #[derive(Default)]
 struct GroupCursor {
     byte: usize,

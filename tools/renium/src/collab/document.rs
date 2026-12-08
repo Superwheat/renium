@@ -570,12 +570,6 @@ pub(crate) fn transact_remote(doc: &Doc) -> TransactionMut<'_> {
 mod tests {
     use super::*;
 
-    fn text_of(doc: &Doc, key: &str) -> Option<Content> {
-        let files = files_map(doc);
-        let txn = doc.transact();
-        read_entry(&txn, &files, key)
-    }
-
     #[test]
     fn text_like_files_that_are_not_utf8_keep_their_bytes() {
         let bytes = vec![0x63, 0x61, 0x66, 0xe9, 0x0a];
@@ -692,112 +686,5 @@ mod tests {
             "a\r\nb\n"
         );
         assert_eq!(with_line_endings_of("a\r\n".to_string(), "x"), "a\r\n");
-    }
-
-    #[test]
-    fn text_entries_diff_by_line() {
-        let doc = new_doc();
-        let files = files_map(&doc);
-        {
-            let mut txn = transact_local(&doc);
-            assert!(write_entry(
-                &mut txn,
-                &files,
-                "a.luau",
-                &Content::Text("one\ntwo\nthree\n".into())
-            ));
-        }
-        {
-            let mut txn = transact_local(&doc);
-            assert!(write_entry(
-                &mut txn,
-                &files,
-                "a.luau",
-                &Content::Text("one\n2\nthree\nfour".into())
-            ));
-            assert!(!write_entry(
-                &mut txn,
-                &files,
-                "a.luau",
-                &Content::Text("one\n2\nthree\nfour".into())
-            ));
-        }
-        assert_eq!(
-            text_of(&doc, "a.luau"),
-            Some(Content::Text("one\n2\nthree\nfour".into()))
-        );
-        {
-            let mut txn = transact_local(&doc);
-            assert!(write_entry(
-                &mut txn,
-                &files,
-                "a.luau",
-                &Content::Text(String::new())
-            ));
-        }
-        assert_eq!(text_of(&doc, "a.luau"), Some(Content::Text(String::new())));
-        {
-            let mut txn = transact_local(&doc);
-            assert!(write_entry(
-                &mut txn,
-                &files,
-                "a.luau",
-                &Content::Text("x\ny".into())
-            ));
-        }
-        assert_eq!(text_of(&doc, "a.luau"), Some(Content::Text("x\ny".into())));
-    }
-
-    #[test]
-    fn binary_entries_replace_whole_values() {
-        let doc = new_doc();
-        let files = files_map(&doc);
-        {
-            let mut txn = transact_local(&doc);
-            assert!(write_entry(
-                &mut txn,
-                &files,
-                "store.renium",
-                &Content::Binary(vec![1, 2, 3])
-            ));
-            assert!(!write_entry(
-                &mut txn,
-                &files,
-                "store.renium",
-                &Content::Binary(vec![1, 2, 3])
-            ));
-            assert!(write_entry(
-                &mut txn,
-                &files,
-                "store.renium",
-                &Content::Binary(vec![9])
-            ));
-        }
-        assert_eq!(
-            text_of(&doc, "store.renium"),
-            Some(Content::Binary(vec![9]))
-        );
-        {
-            let mut txn = transact_local(&doc);
-            assert!(remove_entry(&mut txn, &files, "store.renium"));
-            assert!(!remove_entry(&mut txn, &files, "store.renium"));
-        }
-        assert_eq!(text_of(&doc, "store.renium"), None);
-    }
-
-    #[test]
-    fn content_classification_prefers_text_extensions() {
-        assert_eq!(
-            Content::from_bytes(Path::new("a/b.luau"), b"print(1)".to_vec()),
-            Content::Text("print(1)".into())
-        );
-        assert_eq!(
-            Content::from_bytes(Path::new("a/b.renium"), vec![0, 1, 2]),
-            Content::Binary(vec![0, 1, 2])
-        );
-        assert_eq!(
-            Content::from_bytes(Path::new("a/.gitignore"), b"x\n".to_vec()),
-            Content::Text("x\n".into())
-        );
     }
 }

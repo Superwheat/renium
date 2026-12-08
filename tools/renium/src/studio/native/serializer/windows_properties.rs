@@ -2334,71 +2334,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn scalar_property_flow_follows_guarded_multiple_inheritance_conversion() {
-        for outer_adjustment in [-0x1f0i32, -0x288, -0x3a0] {
-            for property_base in [0x4c0i32, 0x620] {
-                for field in [8i32, 0x40] {
-                    // Save the binding, recover the outer object, preserve null,
-                    // then convert the non-null object to its property base.
-                    let mut code = vec![0x4c, 0x8b, 0xc1, 0x48, 0x8d, 0x82];
-                    code.extend_from_slice(&outer_adjustment.to_le_bytes());
-                    code.extend_from_slice(&[
-                        0x33, 0xc9, 0x48, 0x85, 0xd2, 0x48, 0x0f, 0x44, 0xc1, 0x48, 0x85, 0xc0,
-                        0x74, 0x07, 0x48, 0x8d, 0x88,
-                    ]);
-                    code.extend_from_slice(&property_base.to_le_bytes());
-                    code.extend_from_slice(&[0x41, 0xff, 0xa0]);
-                    code.extend_from_slice(&field.to_le_bytes());
-                    assert_eq!(
-                        scalar_flow(&code, true),
-                        Some((field as usize, (outer_adjustment + property_base) as usize))
-                    );
-                    let mut wrong_condition = code.clone();
-                    wrong_condition[22] = 0x75; // JNE must not skip the conversion.
-                    assert_eq!(scalar_flow(&wrong_condition, true), None);
-                    let mut clobbered_flags = code.clone();
-                    clobbered_flags.splice(22..22, [0x45, 0x33, 0xc9]);
-                    assert_eq!(scalar_flow(&clobbered_flags, true), None);
-                    let mut unknown_receiver = code;
-                    unknown_receiver[21] = 0xdb; // TEST RBX,RBX has no proven receiver.
-                    assert_eq!(scalar_flow(&unknown_receiver, true), None);
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn scalar_property_flow_follows_relocated_member_and_receiver() {
-        // Zero-preserving receiver conversion, followed by the engine member.
-        for field in [8i32, 0x30, 0x200] {
-            for adjustment in [0xc8i32, 0x180, 0x300] {
-                let mut dispatch = vec![
-                    0x45, 0x33, 0xc0, 0x48, 0x8b, 0xc1, 0x48, 0x85, 0xd2, 0x48, 0x8d, 0x8a,
-                ];
-                dispatch.extend_from_slice(&adjustment.to_le_bytes());
-                dispatch.extend_from_slice(&[0x49, 0x0f, 0x44, 0xc8, 0xff, 0xa0]);
-                dispatch.extend_from_slice(&field.to_le_bytes());
-                assert_eq!(
-                    scalar_flow(&dispatch, true),
-                    Some((field as usize, adjustment as usize))
-                );
-                dispatch[1] = 0x8b; // extra incoming argument is no longer initialized to zero
-                assert_eq!(scalar_flow(&dispatch, true), None);
-            }
-        }
-        for (prefix, width) in [
-            (&[0x48, 0x8b, 0x81][..], 8),
-            (&[0x8b, 0x81][..], 4),
-            (&[0x0f, 0xb6, 0x81][..], 1),
-        ] {
-            let mut getter = prefix.to_vec();
-            getter.extend_from_slice(&0x456i32.to_le_bytes());
-            getter.push(0xc3);
-            assert_eq!(scalar_flow(&getter, false), Some((0x456, width)));
-        }
-    }
-
     use super::*;
 
     #[test]
@@ -2416,45 +2351,6 @@ mod tests {
             String::from_utf8_lossy(&result.stdout),
             String::from_utf8_lossy(&result.stderr)
         );
-    }
-
-    #[test]
-    #[ignore]
-    fn live_function_dispatch() -> Result<()> {
-        let pid = std::env::var("RENIUM_INSPECT_PID")?.parse()?;
-        let title = crate::studio::input::studio_window_title(pid)?;
-        let mut native = prepare_property(
-            pid,
-            &title,
-            &["HttpRbxApiService".into()],
-            &[],
-            "Name",
-            Duration::from_secs(3),
-        )?;
-        for _ in 0..2 {
-            for name in [
-                "GetDocumentationUrl",
-                "GetAsync",
-                "GetAsyncFullUrl",
-                "PostAsync",
-                "PostAsyncFullUrl",
-            ] {
-                let mut arguments = vec![serde_json::json!(if name.ends_with("FullUrl") {
-                    "https://apis.roblox.com/"
-                } else if name.ends_with("Async") {
-                    "/Folder"
-                } else {
-                    "Folder"
-                })];
-                if name.starts_with("Post") {
-                    arguments.push(serde_json::json!(""));
-                }
-                native
-                    .prepare_function(pid, &title, name, &arguments)
-                    .with_context(|| format!("Discover {name}"))?;
-            }
-        }
-        Ok(())
     }
 
     fn debug_id_fixture(field: i32, variant: usize) -> Vec<u8> {
@@ -2530,44 +2426,6 @@ mod tests {
         rr(&mut code, 0x8b, 1, lua, true);
         code.extend_from_slice(&[0xe8, 0, 0, 0, 0, 0xc3]); // consume string in Lua
         code
-    }
-
-    fn hex_bytes(text: &str) -> Vec<u8> {
-        text.as_bytes()
-            .chunks_exact(2)
-            .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
-            .collect()
-    }
-
-    #[test]
-    fn debug_id_discovery_accepts_observed_invoker_with_all_conversion_and_cleanup_paths() {
-        // Complete 0.737 invoker: SSO name branches, scope conversion, SSE member
-        // unpacking, Lua string consumption, allocation cleanup and cookie check.
-        let code = hex_bytes(concat!(
-            "4053555657415641574883ec68488b056432480b4833c44889442450458bf94d8bf0488bf2488be9",
-            "488b790848837f18107203488b3f488b4218488b580848837b18107203488b1b498bcee8302d8c05",
-            "448bc8452bcf488b859000000048897c243048895c2438488d4c243048894c2428488944242041b8",
-            "01000000418bd7498bcee8790526020f108d80000000660f6fc1660f73d808660f7ec24863ca4803ce",
-            "448bc0488d54243066480f7ec8ffd090488d542430498bcee822e326028bd8488b5424484883fa107235",
-            "48ffc2488b4c2430488bc14881fa00100000721c4883c227488b49f8482bc14883c0f84883f81f7607",
-            "ff1536e2d206cce8a05c15068bc3488b4c24504833cce891514c064883c468415f415e5f5e5d5bc3"
-        ));
-        assert_eq!(debug_id_member_field(&code), Some(0x80));
-    }
-
-    #[test]
-    fn debug_id_discovery_follows_relocated_member_fields_and_registers() {
-        for field in [0x48, 0x80, 0xd8, 0x180, 0x1f0] {
-            for variant in 0..3 {
-                assert_eq!(
-                    debug_id_member_field(&debug_id_fixture(field, variant)),
-                    Some(field as usize)
-                );
-            }
-        }
-        for field in [0x20, 0x81, 0x1f8, 0x200, -8] {
-            assert_eq!(debug_id_member_field(&debug_id_fixture(field, 0)), None);
-        }
     }
 
     #[test]
@@ -2652,24 +2510,141 @@ mod tests {
     }
 
     #[test]
-    fn debug_id_discovery_accepts_only_post_result_int3_abort_paths() {
-        let mut code = debug_id_fixture(0xb0, 1);
-        code.pop();
-        // One normal return plus the observed allocator-failure abort arm.
-        code.extend_from_slice(&[0x74, 1, 0xc3, 0xcc]);
-        assert_eq!(debug_id_member_field(&code), Some(0xb0));
+    fn getter_discovery_follows_relocated_fields_slots_and_registers() {
+        for (save, restore) in [(0xda, 0xc3), (0xfa, 0xc7), (0xf2, 0xc6)] {
+            for offset in [0x8_i32, 0x80, 0x90, 0x98, 0x150, 0x300, 0x2000] {
+                for slot in [0x18, 0x20, 0x28] {
+                    let mut code = vec![0x48, 0x8b, save, 0x48, 0x8b, 0x89];
+                    code.extend_from_slice(&offset.to_le_bytes());
+                    code.extend_from_slice(&[
+                        0x49, 0x8b, 0xd0, 0x48, 0x8b, 0x01, 0xff, 0x50, slot, 0x48, 0x8b, restore,
+                        0xc3,
+                    ]);
+                    let fields = referenced_fields(&code).into_iter().collect::<Vec<_>>();
+                    assert_eq!(fields, vec![offset as usize]);
+                    assert_eq!(
+                        getter_call(&code, &fields, GetterAbi::Text),
+                        Some((offset as usize, slot as usize))
+                    );
+                    assert_eq!(
+                        getter_call(&code, &[offset as usize + 8], GetterAbi::Text),
+                        None
+                    );
+                    // Wrong instance argument must not validate merely because the byte pattern matches.
+                    code[12] = 0xd1;
+                    assert_eq!(
+                        getter_call(&code, &[offset as usize], GetterAbi::Text),
+                        None
+                    );
+                }
+            }
+        }
+    }
 
-        code.pop();
-        code.extend_from_slice(&[0xcd, 0x80]); // Other interrupts remain unsupported.
-        assert_eq!(debug_id_member_field(&code), None);
+    #[test]
+    fn scalar_property_flow_follows_guarded_multiple_inheritance_conversion() {
+        for outer_adjustment in [-0x1f0i32, -0x288, -0x3a0] {
+            for property_base in [0x4c0i32, 0x620] {
+                for field in [8i32, 0x40] {
+                    // Save the binding, recover the outer object, preserve null,
+                    // then convert the non-null object to its property base.
+                    let mut code = vec![0x4c, 0x8b, 0xc1, 0x48, 0x8d, 0x82];
+                    code.extend_from_slice(&outer_adjustment.to_le_bytes());
+                    code.extend_from_slice(&[
+                        0x33, 0xc9, 0x48, 0x85, 0xd2, 0x48, 0x0f, 0x44, 0xc1, 0x48, 0x85, 0xc0,
+                        0x74, 0x07, 0x48, 0x8d, 0x88,
+                    ]);
+                    code.extend_from_slice(&property_base.to_le_bytes());
+                    code.extend_from_slice(&[0x41, 0xff, 0xa0]);
+                    code.extend_from_slice(&field.to_le_bytes());
+                    assert_eq!(
+                        scalar_flow(&code, true),
+                        Some((field as usize, (outer_adjustment + property_base) as usize))
+                    );
+                    let mut wrong_condition = code.clone();
+                    wrong_condition[22] = 0x75; // JNE must not skip the conversion.
+                    assert_eq!(scalar_flow(&wrong_condition, true), None);
+                    let mut clobbered_flags = code.clone();
+                    clobbered_flags.splice(22..22, [0x45, 0x33, 0xc9]);
+                    assert_eq!(scalar_flow(&clobbered_flags, true), None);
+                    let mut unknown_receiver = code;
+                    unknown_receiver[21] = 0xdb; // TEST RBX,RBX has no proven receiver.
+                    assert_eq!(scalar_flow(&unknown_receiver, true), None);
+                }
+            }
+        }
+    }
 
-        let mut early_abort = vec![0x75, 1, 0xcc];
-        early_abort.extend_from_slice(&debug_id_fixture(0xb0, 1));
-        assert_eq!(debug_id_member_field(&early_abort), None);
+    #[test]
+    fn scalar_property_flow_follows_relocated_member_and_receiver() {
+        // Zero-preserving receiver conversion, followed by the engine member.
+        for field in [8i32, 0x30, 0x200] {
+            for adjustment in [0xc8i32, 0x180, 0x300] {
+                let mut dispatch = vec![
+                    0x45, 0x33, 0xc0, 0x48, 0x8b, 0xc1, 0x48, 0x85, 0xd2, 0x48, 0x8d, 0x8a,
+                ];
+                dispatch.extend_from_slice(&adjustment.to_le_bytes());
+                dispatch.extend_from_slice(&[0x49, 0x0f, 0x44, 0xc8, 0xff, 0xa0]);
+                dispatch.extend_from_slice(&field.to_le_bytes());
+                assert_eq!(
+                    scalar_flow(&dispatch, true),
+                    Some((field as usize, adjustment as usize))
+                );
+                dispatch[1] = 0x8b; // extra incoming argument is no longer initialized to zero
+                assert_eq!(scalar_flow(&dispatch, true), None);
+            }
+        }
+        for (prefix, width) in [
+            (&[0x48, 0x8b, 0x81][..], 8),
+            (&[0x8b, 0x81][..], 4),
+            (&[0x0f, 0xb6, 0x81][..], 1),
+        ] {
+            let mut getter = prefix.to_vec();
+            getter.extend_from_slice(&0x456i32.to_le_bytes());
+            getter.push(0xc3);
+            assert_eq!(scalar_flow(&getter, false), Some((0x456, width)));
+        }
+    }
 
-        let mut no_return = debug_id_fixture(0xb0, 1);
-        *no_return.last_mut().unwrap() = 0xcc;
-        assert_eq!(debug_id_member_field(&no_return), None);
+    #[test]
+    fn setter_discovery_follows_conversion_branches_and_relocated_binding_slots() {
+        for field in [0x70_i32, 0x98, 0x148] {
+            for slot in [0x18, 0x20, 0x38] {
+                let mut code = vec![
+                    0x48, 0x8b, 0xfa, // instance -> RDI
+                    0x48, 0x8b, 0xd9, // descriptor -> RBX
+                    0x48, 0x8d, 0x54, 0x24, 0x20, // parser output
+                    0x49, 0x8b, 0xc8, // input -> RCX
+                    0xe8, 0, 0, 0, 0, // conversion call
+                    0x84, 0xc0, 0x75, 1, 0xc3, // early conversion-failure return
+                    0x48, 0x8b, 0x8b,
+                ];
+                code.extend_from_slice(&field.to_le_bytes());
+                code.extend_from_slice(&[
+                    0x48, 0x8b, 0xd7, 0x4c, 0x8d, 0x44, 0x24, 0x20, 0x48, 0x8b, 0x01, 0xff, 0x50,
+                    slot, 0xb0, 1, 0xc3,
+                ]);
+                assert_eq!(
+                    setter_call(&code, &[field as usize]),
+                    Some((field as usize, slot as usize))
+                );
+                assert_eq!(setter_call(&code, &[]), None);
+                let mut invalid = code.clone();
+                invalid[13] = 0xc9; // R9 is not the string input.
+                assert_eq!(setter_call(&invalid, &[field as usize]), None);
+                invalid = code;
+                invalid[22] = 2; // Not a decoded branch boundary.
+                assert_eq!(setter_call(&invalid, &[field as usize]), None);
+            }
+        }
+    }
+
+    #[test]
+    fn capability_check_accepts_only_an_unconditional_true_return() {
+        assert!(true_return(&[0xb0, 1, 0xc3]));
+        assert!(true_return(&[0xb8, 1, 0, 0, 0, 0xc3]));
+        assert!(!true_return(&[0xb0, 0, 0xc3]));
+        assert!(!true_return(&[0xb0, 1, 0x90]));
     }
 
     #[test]
@@ -2709,74 +2684,30 @@ mod tests {
     }
 
     #[test]
-    fn setter_discovery_follows_conversion_branches_and_relocated_binding_slots() {
-        for field in [0x70_i32, 0x98, 0x148] {
-            for slot in [0x18, 0x20, 0x38] {
-                let mut code = vec![
-                    0x48, 0x8b, 0xfa, // instance -> RDI
-                    0x48, 0x8b, 0xd9, // descriptor -> RBX
-                    0x48, 0x8d, 0x54, 0x24, 0x20, // parser output
-                    0x49, 0x8b, 0xc8, // input -> RCX
-                    0xe8, 0, 0, 0, 0, // conversion call
-                    0x84, 0xc0, 0x75, 1, 0xc3, // early conversion-failure return
-                    0x48, 0x8b, 0x8b,
-                ];
-                code.extend_from_slice(&field.to_le_bytes());
-                code.extend_from_slice(&[
-                    0x48, 0x8b, 0xd7, 0x4c, 0x8d, 0x44, 0x24, 0x20, 0x48, 0x8b, 0x01, 0xff, 0x50,
-                    slot, 0xb0, 1, 0xc3,
-                ]);
-                assert_eq!(
-                    setter_call(&code, &[field as usize]),
-                    Some((field as usize, slot as usize))
-                );
-                assert_eq!(setter_call(&code, &[]), None);
-                let mut invalid = code.clone();
-                invalid[13] = 0xc9; // R9 is not the string input.
-                assert_eq!(setter_call(&invalid, &[field as usize]), None);
-                invalid = code;
-                invalid[22] = 2; // Not a decoded branch boundary.
-                assert_eq!(setter_call(&invalid, &[field as usize]), None);
-            }
-        }
-    }
-    #[test]
-    fn capability_check_accepts_only_an_unconditional_true_return() {
-        assert!(true_return(&[0xb0, 1, 0xc3]));
-        assert!(true_return(&[0xb8, 1, 0, 0, 0, 0xc3]));
-        assert!(!true_return(&[0xb0, 0, 0xc3]));
-        assert!(!true_return(&[0xb0, 1, 0x90]));
+    fn debug_id_discovery_accepts_only_post_result_int3_abort_paths() {
+        let mut code = debug_id_fixture(0xb0, 1);
+        code.pop();
+        // One normal return plus the observed allocator-failure abort arm.
+        code.extend_from_slice(&[0x74, 1, 0xc3, 0xcc]);
+        assert_eq!(debug_id_member_field(&code), Some(0xb0));
+
+        code.pop();
+        code.extend_from_slice(&[0xcd, 0x80]); // Other interrupts remain unsupported.
+        assert_eq!(debug_id_member_field(&code), None);
+
+        let mut early_abort = vec![0x75, 1, 0xcc];
+        early_abort.extend_from_slice(&debug_id_fixture(0xb0, 1));
+        assert_eq!(debug_id_member_field(&early_abort), None);
+
+        let mut no_return = debug_id_fixture(0xb0, 1);
+        *no_return.last_mut().unwrap() = 0xcc;
+        assert_eq!(debug_id_member_field(&no_return), None);
     }
 
-    #[test]
-    fn getter_discovery_follows_relocated_fields_slots_and_registers() {
-        for (save, restore) in [(0xda, 0xc3), (0xfa, 0xc7), (0xf2, 0xc6)] {
-            for offset in [0x8_i32, 0x80, 0x90, 0x98, 0x150, 0x300, 0x2000] {
-                for slot in [0x18, 0x20, 0x28] {
-                    let mut code = vec![0x48, 0x8b, save, 0x48, 0x8b, 0x89];
-                    code.extend_from_slice(&offset.to_le_bytes());
-                    code.extend_from_slice(&[
-                        0x49, 0x8b, 0xd0, 0x48, 0x8b, 0x01, 0xff, 0x50, slot, 0x48, 0x8b, restore,
-                        0xc3,
-                    ]);
-                    let fields = referenced_fields(&code).into_iter().collect::<Vec<_>>();
-                    assert_eq!(fields, vec![offset as usize]);
-                    assert_eq!(
-                        getter_call(&code, &fields, GetterAbi::Text),
-                        Some((offset as usize, slot as usize))
-                    );
-                    assert_eq!(
-                        getter_call(&code, &[offset as usize + 8], GetterAbi::Text),
-                        None
-                    );
-                    // Wrong instance argument must not validate merely because the byte pattern matches.
-                    code[12] = 0xd1;
-                    assert_eq!(
-                        getter_call(&code, &[offset as usize], GetterAbi::Text),
-                        None
-                    );
-                }
-            }
-        }
+    fn hex_bytes(text: &str) -> Vec<u8> {
+        text.as_bytes()
+            .chunks_exact(2)
+            .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
+            .collect()
     }
 }

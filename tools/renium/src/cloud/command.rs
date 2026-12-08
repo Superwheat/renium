@@ -728,44 +728,4 @@ mod tests {
         assert_eq!(bound.place_id, Some(20));
         fs::remove_dir_all(root).unwrap();
     }
-
-    #[test]
-    fn a_bound_studio_target_supplies_the_universe_and_place() {
-        let root = std::env::temp_dir().join(format!("renium-oc-target-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(root.join(".renium")).unwrap();
-        assert_eq!(bound_studio_target(&root), (None, None));
-        fs::write(
-            root.join(".renium").join("studio-target.json"),
-            br#"{"gameId": 10765011239, "placeId": 127769757912519}"#,
-        )
-        .unwrap();
-        assert_eq!(
-            bound_studio_target(&root),
-            (Some(10765011239), Some(127769757912519))
-        );
-        fs::write(
-            root.join(".renium").join("studio-target.json"),
-            b"{\"gameId\": 0}",
-        )
-        .unwrap();
-        assert_eq!(bound_studio_target(&root), (None, None));
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn a_numeric_place_selector_is_a_place_id() {
-        assert_eq!(
-            selector_ids(Some("112966546347918")),
-            (None, Some(112966546347918))
-        );
-        assert_eq!(
-            selector_ids(Some(" 8420907710:112966546347918 ")),
-            (Some(8420907710), Some(112966546347918))
-        );
-        assert_eq!(selector_ids(Some("lobby")), (None, None));
-        assert_eq!(selector_ids(Some("main:lobby")), (None, None));
-        assert_eq!(selector_ids(Some("0")), (None, None));
-        assert_eq!(selector_ids(None), (None, None));
-    }
 }

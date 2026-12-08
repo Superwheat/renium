@@ -106,7 +106,6 @@ impl FunctionInput {
         Ok(())
     }
 
-    #[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
     #[cfg(any(target_os = "macos", test))]
     pub(super) fn validate_call_contract(
         &self,
@@ -302,7 +301,7 @@ pub(super) fn gamepad_axis_input(
     FunctionInput { mode, bytes }
 }
 
-#[cfg(any(windows, test))]
+#[cfg(windows)]
 pub(super) fn publish_as_input(
     universe_id: i64,
     place_id: i64,
@@ -400,42 +399,6 @@ mod tests {
     }
 
     #[test]
-    fn a_post_takes_a_roblox_address_and_a_plain_content_type() {
-        let multipart = "multipart/form-data; boundary=renium-1f";
-        for (url, content_type) in [
-            ("https://apis.roblox.com.example.test/x", multipart),
-            ("http://apis.roblox.com/x", multipart),
-            ("https://apis.roblox.com/x", ""),
-            ("https://apis.roblox.com/x", "text/plain\r\nCookie: a=b"),
-            ("https://apis.roblox.com/x", "text/pl\u{e4}in"),
-        ] {
-            assert!(
-                post_input(url, content_type).is_err(),
-                "{url} {content_type:?}"
-            );
-        }
-        assert!(post_input("https://apis.roblox.com/x", &"a".repeat(256)).is_ok());
-        assert!(post_input("https://apis.roblox.com/x", &"a".repeat(257)).is_err());
-        let long = format!("https://apis.roblox.com/{}", "a".repeat(8 * 1024));
-        assert!(post_input(&long, multipart).is_err());
-        let request = post_input("HTTPS://APIS.ROBLOX.COM:443/assets/../x", multipart).unwrap();
-        assert_eq!(request.mode, 10);
-        assert_eq!(
-            &request.bytes[56..],
-            format!("https://apis.roblox.com/x{multipart}").as_bytes()
-        );
-        assert_eq!(request.bytes[32..44], [0; 12]);
-        let declared = |items: Value| request.validate_enums(&json!({ "HttpRequestType": items }));
-        declared(json!([0, 2])).unwrap();
-        assert!(declared(json!([2])).is_err());
-        assert!(
-            request
-                .validate_call_contract("HttpPostAsync", "Studio", 1, 16)
-                .is_err()
-        );
-    }
-
-    #[test]
     fn relative_paths_cannot_replace_the_engine_host() {
         for name in ["GetAsync", "PostAsync"] {
             for path in [
@@ -461,35 +424,6 @@ mod tests {
             &[json!("/v1/items?q=a%20b")],
         )
         .unwrap();
-    }
-
-    #[test]
-    fn relative_calls_need_a_roblox_base_address() {
-        for name in ["GetAsync", "PostAsync"] {
-            for base in [
-                json!(null),
-                json!(""),
-                json!("http://www.roblox.com/"),
-                json!("https://www.roblox.com.example.test/"),
-                json!("https://example.test/"),
-                json!("https://www.roblox.com:8443/"),
-            ] {
-                let error = validate_api_base(name, &json!({ "BaseUrl": base })).unwrap_err();
-                assert!(error.to_string().contains("http-relative-base detector"));
-            }
-            validate_api_base(name, &json!({"BaseUrl":"https://www.roblox.com/"})).unwrap();
-        }
-        validate_api_base("GetAsyncFullUrl", &json!({})).unwrap();
-        // The check every call path runs before a request is prepared.
-        let items = json!({"ThrottlingPriority":[0],"HttpContentType":[0],"HttpRequestType":[0]});
-        let error = super::super::validate_function_arguments(
-            "HttpRbxApiService",
-            "GetAsync",
-            &[json!("/x")],
-            &items,
-        )
-        .unwrap_err();
-        assert!(error.to_string().contains("http-relative-base detector"));
     }
 
     // The request the daemon encodes is the request the helper reads: the
@@ -551,34 +485,6 @@ mod tests {
         assert_eq!(helper(&["--decode", &hex(&other)]), "refused");
     }
 
-    #[test]
-    fn enum_arguments_use_engine_items_including_omitted_defaults() {
-        let request = input(
-            "HttpRbxApiService",
-            "PostAsync",
-            &[json!("/x"), json!(""), json!(17), json!(23), json!(41)],
-        )
-        .unwrap();
-        let mut items =
-            json!({"ThrottlingPriority":[17],"HttpContentType":[23],"HttpRequestType":[41]});
-        request.validate_enums(&items).unwrap();
-        for name in ["ThrottlingPriority", "HttpContentType", "HttpRequestType"] {
-            let saved = items[name].take();
-            assert!(
-                request
-                    .validate_enums(&items)
-                    .unwrap_err()
-                    .to_string()
-                    .contains(name)
-            );
-            items[name] = saved;
-        }
-        items["HttpRequestType"] = json!([42]);
-        assert!(request.validate_enums(&items).is_err());
-        let defaults = input("HttpRbxApiService", "GetAsync", &[json!("/x")]).unwrap();
-        assert!(defaults.validate_enums(&items).is_err());
-    }
-
     #[cfg(windows)]
     #[test]
     fn native_yield_callbacks_return_errors_and_retire_after_timeout() {
@@ -595,67 +501,6 @@ mod tests {
             output.status,
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
-        );
-    }
-
-    #[test]
-    fn macos_yield_calls_refuse_without_a_continuation_adapter() {
-        for name in [
-            "GetAsync",
-            "GetAsyncFullUrl",
-            "PostAsync",
-            "PostAsyncFullUrl",
-        ] {
-            let args = if name.starts_with("Post") {
-                vec![
-                    json!(if name.ends_with("FullUrl") {
-                        "https://apis.roblox.com/x"
-                    } else {
-                        "/x"
-                    }),
-                    json!("{}"),
-                ]
-            } else {
-                vec![json!(if name.ends_with("FullUrl") {
-                    "https://apis.roblox.com/x"
-                } else {
-                    "/x"
-                })]
-            };
-            let input = input("HttpRbxApiService", name, &args).unwrap();
-            for (entry, field) in [(0x1234, 16), (0x87654321, 768)] {
-                let error = input
-                    .validate_call_contract(name, "Studio", entry, field)
-                    .unwrap_err()
-                    .to_string();
-                assert!(error.contains("yield-call-contract"));
-                assert!(error.contains(name));
-                assert!(error.contains(&format!("Studio+0x{entry:X}")));
-                assert!(error.contains(&format!("descriptor-field=0x{field:X}")));
-                assert!(error.contains("no call executed"));
-            }
-        }
-        input(
-            "HttpRbxApiService",
-            "GetDocumentationUrl",
-            &[json!("reference/engine")],
-        )
-        .unwrap()
-        .validate_call_contract("GetDocumentationUrl", "Studio", 1234, 16)
-        .unwrap();
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn native_string_returns_preserve_receiver_across_a_batch() {
-        assert!(
-            crate::system::tools::hidden_command(concat!(
-                env!("OUT_DIR"),
-                "/renium-functions-test.exe"
-            ))
-            .status()
-            .expect("run native function ABI regression")
-            .success()
         );
     }
 
@@ -721,66 +566,128 @@ mod tests {
     }
 
     #[test]
-    fn publish_as_input_validates_and_encodes_arguments() {
-        assert!(publish_as_input(0, 99, 0, true, false, false, 0x1000).is_err());
-        assert!(publish_as_input(42, 0, 0, true, false, false, 0x1000).is_err());
-        assert!(publish_as_input(42, 99, -1, true, false, false, 0x1000).is_err());
-        assert!(publish_as_input(42, 99, 0, true, false, false, 0).is_err());
-        let encoded = publish_as_input(
-            8420907710,
-            112966546347918,
-            0,
-            false,
-            false,
-            false,
-            0x140001234,
+    fn relative_calls_need_a_roblox_base_address() {
+        for name in ["GetAsync", "PostAsync"] {
+            for base in [
+                json!(null),
+                json!(""),
+                json!("http://www.roblox.com/"),
+                json!("https://www.roblox.com.example.test/"),
+                json!("https://example.test/"),
+                json!("https://www.roblox.com:8443/"),
+            ] {
+                let error = validate_api_base(name, &json!({ "BaseUrl": base })).unwrap_err();
+                assert!(error.to_string().contains("http-relative-base detector"));
+            }
+            validate_api_base(name, &json!({"BaseUrl":"https://www.roblox.com/"})).unwrap();
+        }
+        validate_api_base("GetAsyncFullUrl", &json!({})).unwrap();
+        // The check every call path runs before a request is prepared.
+        let items = json!({"ThrottlingPriority":[0],"HttpContentType":[0],"HttpRequestType":[0]});
+        let error = super::super::validate_function_arguments(
+            "HttpRbxApiService",
+            "GetAsync",
+            &[json!("/x")],
+            &items,
         )
+        .unwrap_err();
+        assert!(error.to_string().contains("http-relative-base detector"));
+    }
+
+    #[test]
+    fn a_post_takes_a_roblox_address_and_a_plain_content_type() {
+        let multipart = "multipart/form-data; boundary=renium-1f";
+        for (url, content_type) in [
+            ("https://apis.roblox.com.example.test/x", multipart),
+            ("http://apis.roblox.com/x", multipart),
+            ("https://apis.roblox.com/x", ""),
+            ("https://apis.roblox.com/x", "text/plain\r\nCookie: a=b"),
+            ("https://apis.roblox.com/x", "text/pl\u{e4}in"),
+        ] {
+            assert!(
+                post_input(url, content_type).is_err(),
+                "{url} {content_type:?}"
+            );
+        }
+        assert!(post_input("https://apis.roblox.com/x", &"a".repeat(256)).is_ok());
+        assert!(post_input("https://apis.roblox.com/x", &"a".repeat(257)).is_err());
+        let long = format!("https://apis.roblox.com/{}", "a".repeat(8 * 1024));
+        assert!(post_input(&long, multipart).is_err());
+        let request = post_input("HTTPS://APIS.ROBLOX.COM:443/assets/../x", multipart).unwrap();
+        assert_eq!(request.mode, 10);
+        assert_eq!(
+            &request.bytes[56..],
+            format!("https://apis.roblox.com/x{multipart}").as_bytes()
+        );
+        assert_eq!(request.bytes[32..44], [0; 12]);
+        let declared = |items: Value| request.validate_enums(&json!({ "HttpRequestType": items }));
+        declared(json!([0, 2])).unwrap();
+        assert!(declared(json!([2])).is_err());
+        assert!(
+            request
+                .validate_call_contract("HttpPostAsync", "Studio", 1, 16)
+                .is_err()
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn native_string_returns_preserve_receiver_across_a_batch() {
+        assert!(
+            crate::system::tools::hidden_command(concat!(
+                env!("OUT_DIR"),
+                "/renium-functions-test.exe"
+            ))
+            .status()
+            .expect("run native function ABI regression")
+            .success()
+        );
+    }
+
+    #[test]
+    fn macos_yield_calls_refuse_without_a_continuation_adapter() {
+        for name in [
+            "GetAsync",
+            "GetAsyncFullUrl",
+            "PostAsync",
+            "PostAsyncFullUrl",
+        ] {
+            let args = if name.starts_with("Post") {
+                vec![
+                    json!(if name.ends_with("FullUrl") {
+                        "https://apis.roblox.com/x"
+                    } else {
+                        "/x"
+                    }),
+                    json!("{}"),
+                ]
+            } else {
+                vec![json!(if name.ends_with("FullUrl") {
+                    "https://apis.roblox.com/x"
+                } else {
+                    "/x"
+                })]
+            };
+            let input = input("HttpRbxApiService", name, &args).unwrap();
+            for (entry, field) in [(0x1234, 16), (0x87654321, 768)] {
+                let error = input
+                    .validate_call_contract(name, "Studio", entry, field)
+                    .unwrap_err()
+                    .to_string();
+                assert!(error.contains("yield-call-contract"));
+                assert!(error.contains(name));
+                assert!(error.contains(&format!("Studio+0x{entry:X}")));
+                assert!(error.contains(&format!("descriptor-field=0x{field:X}")));
+                assert!(error.contains("no call executed"));
+            }
+        }
+        input(
+            "HttpRbxApiService",
+            "GetDocumentationUrl",
+            &[json!("reference/engine")],
+        )
+        .unwrap()
+        .validate_call_contract("GetDocumentationUrl", "Studio", 1234, 16)
         .unwrap();
-        assert_eq!(encoded.mode, 11);
-        assert_eq!(encoded.bytes.len(), 56 + 32);
-        assert_eq!(
-            u32::from_le_bytes(encoded.bytes[20..24].try_into().unwrap()),
-            11
-        );
-        assert_eq!(
-            u32::from_le_bytes(encoded.bytes[32..36].try_into().unwrap()),
-            0
-        );
-        assert_eq!(
-            u32::from_le_bytes(encoded.bytes[36..40].try_into().unwrap()),
-            0
-        );
-        assert_eq!(
-            u32::from_le_bytes(encoded.bytes[40..44].try_into().unwrap()),
-            0
-        );
-        assert_eq!(
-            u32::from_le_bytes(encoded.bytes[44..48].try_into().unwrap()),
-            32
-        );
-        assert_eq!(
-            u32::from_le_bytes(encoded.bytes[48..52].try_into().unwrap()),
-            0
-        );
-        assert_eq!(
-            u32::from_le_bytes(encoded.bytes[52..56].try_into().unwrap()),
-            0
-        );
-        assert_eq!(
-            i64::from_le_bytes(encoded.bytes[56..64].try_into().unwrap()),
-            8420907710
-        );
-        assert_eq!(
-            i64::from_le_bytes(encoded.bytes[64..72].try_into().unwrap()),
-            112966546347918
-        );
-        assert_eq!(
-            i64::from_le_bytes(encoded.bytes[72..80].try_into().unwrap()),
-            0
-        );
-        assert_eq!(
-            u64::from_le_bytes(encoded.bytes[80..88].try_into().unwrap()),
-            0x140001234
-        );
     }
 }

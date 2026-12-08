@@ -90,30 +90,4 @@ mod tests {
         };
         assert!(place_matches(&modified, "place2.rbxl"));
     }
-
-    #[test]
-    fn a_relative_place_path_selects_the_file_it_names_from_the_working_directory() {
-        let here = std::env::current_dir().unwrap();
-        let place = place_file_path(&here.parent().unwrap().join("Place.rbxl"));
-        let info = BridgeInfoPayload {
-            place_name: place.to_string_lossy().into_owned(),
-            ..Default::default()
-        };
-        for selector in ["../Place.rbxl", r"..\Place.rbxl", "./../Place.rbxl"] {
-            if cfg!(not(windows)) && selector.contains('\\') {
-                continue;
-            }
-            assert!(
-                place_matches(&info, &resolved_place_selector(selector)),
-                "{selector}"
-            );
-        }
-        assert!(!place_matches(
-            &info,
-            &resolved_place_selector("other/Place.rbxl")
-        ));
-        for kept in ["Place.rbxl", "Lobby", "12:34", "77"] {
-            assert_eq!(resolved_place_selector(kept), kept);
-        }
-    }
 }

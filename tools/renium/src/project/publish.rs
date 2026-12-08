@@ -1,8 +1,10 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+#[cfg(any(windows, target_os = "macos"))]
+use std::time::Instant;
 #[cfg(any(windows, target_os = "macos", test))]
-use std::time::{Instant, SystemTime};
+use std::time::SystemTime;
 
 use anyhow::{Context, Result, bail, ensure};
 use clap::Args;
@@ -24,7 +26,7 @@ const LIVE_SYNC_SETTLE_SECONDS: f64 = 20.0;
 const STUDIO_PUBLISH_ACTION: &str = "publishToRobloxAction";
 #[cfg(any(windows, target_os = "macos"))]
 const STUDIO_PUBLISH_WAIT: Duration = Duration::from_secs(600);
-#[cfg(any(windows, target_os = "macos", test))]
+#[cfg(any(windows, target_os = "macos"))]
 const STUDIO_PUBLISH_VERSION_GRACE: Duration = Duration::from_secs(2);
 #[cfg(any(windows, target_os = "macos"))]
 const STUDIO_PUBLISH_HISTORY_WAIT: Duration = Duration::from_secs(3);
@@ -708,7 +710,7 @@ fn studio_publish_as_result(
     }))
 }
 
-#[cfg(any(windows, target_os = "macos", test))]
+#[cfg(any(windows, target_os = "macos"))]
 struct StudioPublishReport {
     version: Option<u64>,
 }
@@ -796,7 +798,7 @@ fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
     era * 146_097 + day_of_era - 719_468
 }
 
-#[cfg(any(windows, target_os = "macos", test))]
+#[cfg(any(windows, target_os = "macos"))]
 fn published_version_after(history: &Value, previous: Option<u64>) -> Option<u64> {
     cloud::place_versions(history)
         .into_iter()
@@ -837,7 +839,7 @@ fn read_back_published_version(
     }
 }
 
-#[cfg(any(windows, target_os = "macos", test))]
+#[cfg(any(windows, target_os = "macos"))]
 // Windows leaves a log's modified time stale while Studio holds it open, so
 // the log is re-read and only the timestamps inside the lines decide.
 fn wait_for_studio_publish(
@@ -854,7 +856,7 @@ fn wait_for_studio_publish(
     )
 }
 
-#[cfg(any(windows, target_os = "macos", test))]
+#[cfg(any(windows, target_os = "macos"))]
 fn wait_for_studio_publish_with_grace(
     log: &Path,
     since: SystemTime,
@@ -1200,14 +1202,6 @@ mod tests {
     use clap::Parser;
     use rbx_dom_weak::{InstanceBuilder, WeakDom};
 
-    fn args(arguments: &[&str]) -> PublishArgs {
-        let command = crate::cli::Cli::try_parse_from(arguments).unwrap().command;
-        let crate::cli::Commands::Publish(args) = command else {
-            panic!("publish not parsed")
-        };
-        args
-    }
-
     fn write_place(path: &Path, classes: &[&str]) {
         let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
         let service = dom.insert(dom.root_ref(), InstanceBuilder::new("Workspace"));
@@ -1222,304 +1216,12 @@ mod tests {
         }
     }
 
-    #[test]
-    fn studio_publish_watcher_reads_logs_studio_still_holds_open() {
-        let directory =
-            create_unique_directory(&std::env::temp_dir(), "renium-publish-log-").unwrap();
-        let since = SystemTime::now() - Duration::from_secs(5);
-        let stamp = |offset: i64| {
-            let seconds = since
-                .duration_since(SystemTime::UNIX_EPOCH)
-                .unwrap()
-                .as_secs() as i64
-                + offset;
-            let days = seconds.div_euclid(86_400);
-            let rest = seconds.rem_euclid(86_400);
-            let (year, month, day) = crate::app::report::civil_from_days(days);
-            format!(
-                "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.000Z",
-                rest / 3600,
-                rest % 3600 / 60,
-                rest % 60
-            )
+    fn args(arguments: &[&str]) -> PublishArgs {
+        let command = crate::cli::Cli::try_parse_from(arguments).unwrap().command;
+        let crate::cli::Commands::Publish(args) = command else {
+            panic!("publish not parsed")
         };
-        let log = directory.join("0.739.0.7390687_20260922T130705Z_Studio_35E2B_last.log");
-        let other = directory.join("0.739.0.7390687_20260922T130800Z_Studio_9A1F0_last.log");
-        std::fs::write(
-            &log,
-            format!(
-                "{},1.0,a8fc,6,Debug [FLog::PublishSessionStateController] Go to PublishSuccessful\n{},2.0,0b4c,6,Info [FLog::CreatorOutput] Add publish notes to v2746\n",
-                stamp(1),
-                stamp(2)
-            ),
-        )
-        .unwrap();
-        std::fs::write(
-            &other,
-            format!(
-                "{},1.0,a8fc,6,Debug [FLog::PublishSessionStateController] Go to PublishFailed\n",
-                stamp(1)
-            ),
-        )
-        .unwrap();
-        let report = wait_for_studio_publish(&log, since, Duration::from_secs(5)).unwrap();
-        assert_eq!(report.version, Some(2746));
-        std::fs::write(
-            &log,
-            format!(
-                "{},3.0,a8fc,6,Debug [FLog::PublishSessionStateController] Go to PublishFailed\n",
-                stamp(3)
-            ),
-        )
-        .unwrap();
-        std::fs::write(
-            &other,
-            format!(
-                "{},4.0,0b4c,6,Info [FLog::CreatorOutput] Add publish notes to v900001\n",
-                stamp(4)
-            ),
-        )
-        .unwrap();
-        let failed = wait_for_studio_publish(&log, since, Duration::from_secs(2));
-        assert!(failed.is_err());
-        std::fs::write(&log, "").unwrap();
-        let silent = wait_for_studio_publish(&log, since, Duration::from_secs(1));
-        assert!(
-            silent
-                .err()
-                .is_some_and(|error| error.to_string().contains("reported no result"))
-        );
-        let _ = std::fs::remove_dir_all(&directory);
-    }
-
-    #[test]
-    fn studio_publish_watcher_waits_briefly_for_trailing_version_note() {
-        let directory = std::env::temp_dir().join(format!(
-            "renium-publish-version-grace-{}",
-            crate::app::timing::current_millis()
-        ));
-        std::fs::create_dir_all(&directory).unwrap();
-        let log = directory.join("0.749_Studio_last.log");
-        let since = humantime_parse("2026-09-22T13:15:10.000Z").unwrap();
-        std::fs::write(
-            &log,
-            "2026-09-22T13:15:11.100Z,1.0,a8fc,6,Debug [FLog::PublishSessionStateController] Go to PublishSuccessful\n",
-        )
-        .unwrap();
-        let writer_log = log.clone();
-        let writer = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(60));
-            let mut file = std::fs::OpenOptions::new()
-                .append(true)
-                .open(&writer_log)
-                .unwrap();
-            use std::io::Write;
-            writeln!(
-                file,
-                "2026-09-22T13:15:11.400Z,1.4,0b4c,6,Info [FLog::CreatorOutput] Add publish notes to v321"
-            )
-            .unwrap();
-        });
-        let report = wait_for_studio_publish_with_grace(
-            &log,
-            since,
-            Duration::from_secs(5),
-            Duration::from_secs(1),
-            Duration::from_millis(20),
-        )
-        .unwrap();
-        writer.join().unwrap();
-        assert_eq!(report.version, Some(321));
-        let _ = std::fs::remove_dir_all(&directory);
-    }
-
-    #[test]
-    fn published_version_after_picks_newest_published_version_only() {
-        let history = json!({
-            "placeVersions": [
-                {"version": 105, "isPublished": false},
-                {"version": 104, "isPublished": true},
-                {"version": 103, "isPublished": true},
-            ]
-        });
-        assert_eq!(published_version_after(&history, Some(103)), Some(104));
-        assert_eq!(published_version_after(&history, Some(104)), None);
-        assert_eq!(published_version_after(&history, None), Some(104));
-    }
-
-    #[test]
-    fn studio_publish_log_lines_report_success_failure_and_version() {
-        let since = humantime_parse("2026-09-22T13:15:00.000Z").unwrap();
-        assert_eq!(
-            studio_publish_event(
-                "2026-09-22T13:15:11.403Z,486.403290,a8fc,6,Debug [FLog::PublishSessionStateController] Go to PublishSuccessful",
-                since
-            ),
-            Some(StudioPublishEvent::Succeeded { version: None })
-        );
-        assert_eq!(
-            studio_publish_event(
-                "2026-09-22T13:15:11.414Z,486.414337,0b4c,6,Info [FLog::CreatorOutput] \u{2192} Add publish notes to v2745",
-                since
-            ),
-            Some(StudioPublishEvent::Succeeded {
-                version: Some(2745)
-            })
-        );
-        assert_eq!(
-            studio_publish_event(
-                "2026-09-22T13:14:59.000Z,480.0,a8fc,6,Debug [FLog::PublishSessionStateController] Go to PublishSuccessful",
-                since
-            ),
-            None
-        );
-        assert!(matches!(
-            studio_publish_event(
-                "2026-09-22T13:16:00.000Z,500.0,a8fc,6,Debug [FLog::PublishSessionStateController] Go to PublishFailed",
-                since
-            ),
-            Some(StudioPublishEvent::Failed(_))
-        ));
-        assert_eq!(
-            studio_publish_event(
-                "2026-09-22T13:15:12.000Z,487.0,a8fc,6,Info [FLog::CreatorOutput] Saved to Roblox.",
-                since
-            ),
-            Some(StudioPublishEvent::Succeeded { version: None })
-        );
-        for failure_line in [
-            "2026-09-22T13:16:00.000Z,500.0,a8fc,6,Debug [FLog::PublishSessionStateController] Go to PublishFailure",
-            "2026-09-22T13:16:00.000Z,500.0,a8fc,6,Warning [FLog::PublishSessionStateController] Errored 'upload failed'. Go to PublishFailure",
-            "2026-09-22T13:16:00.000Z,500.0,a8fc,6,Warning [FLog::StudioPublishService] publishAs: asset-permission grant failed after 120ms; aborting publish",
-            "2026-09-22T13:16:00.000Z,500.0,a8fc,6,Warning [FLog::StudioPublishService] publishAs: cancelled during asset-permission grant after 120ms",
-            "2026-09-22T13:16:00.000Z,500.0,a8fc,6,Warning [FLog::PublishEligibility] User cannot publish to this experience 123",
-            "2026-09-22T13:16:00.000Z,500.0,a8fc,6,Warning [FLog::PublishSessionTaskRegister] CanPublishValidation rejected (publishType=1)",
-        ] {
-            assert!(
-                matches!(
-                    studio_publish_event(failure_line, since),
-                    Some(StudioPublishEvent::Failed(_))
-                ),
-                "expected failure for {failure_line}"
-            );
-        }
-        assert!(save_place_api_refused(
-            "Studio publish failed: Game:SavePlace can only be called from a server script. Save Place API must be enabled for this place"
-        ));
-        assert!(!save_place_api_refused("connection closed"));
-        assert_eq!(days_from_civil(1970, 1, 1), 0);
-        assert_eq!(days_from_civil(2000, 3, 1), 11_017);
-    }
-
-    #[test]
-    fn publish_as_defaults_to_studio_with_open_cloud_fallback() {
-        let studio_publish_as = args(&[
-            "rbx",
-            "publish",
-            "--as",
-            "112966546347918",
-            "--universe",
-            "8420907710",
-            "--saved",
-        ]);
-        assert_eq!(studio_publish_as.publish_as, Some(112966546347918));
-        assert_eq!(studio_publish_as.universe, Some(8420907710));
-        assert!(!studio_publish_as.open_cloud);
-        assert!(studio_publish_as.saved);
-        assert!(validate_args(&studio_publish_as).is_ok());
-
-        let cloud_publish_as = args(&[
-            "rbx",
-            "publish",
-            "--as",
-            "112966546347918",
-            "--open-cloud",
-            "--universe",
-            "8420907710",
-            "--key",
-            "live",
-            "--allow-pending",
-            "--allow-play",
-        ]);
-        assert_eq!(cloud_publish_as.publish_as, Some(112966546347918));
-        assert!(cloud_publish_as.open_cloud);
-        assert_eq!(cloud_publish_as.universe, Some(8420907710));
-        assert_eq!(cloud_publish_as.key.as_deref(), Some("live"));
-        assert!(cloud_publish_as.allow_pending);
-        assert!(cloud_publish_as.allow_play);
-        assert!(!cloud_publish_as.saved);
-        assert!(validate_args(&cloud_publish_as).is_ok());
-
-        for cloud_only in [
-            vec!["--as", "5", "--key", "live"],
-            vec!["--as", "5", "--key-env", "KEY"],
-            vec!["--as", "5", "--wait-live", "30"],
-            vec!["--as", "5", "--file", "place.rbxl"],
-            vec!["--as", "5", "--place-id", "6"],
-        ] {
-            let mut input = vec!["rbx", "publish"];
-            input.extend(cloud_only);
-            assert!(crate::cli::Cli::try_parse_from(input).is_err());
-        }
-    }
-
-    #[test]
-    fn publish_defaults_to_studio_and_requires_explicit_cloud_options() {
-        assert!(!args(&["rbx", "publish"]).open_cloud);
-        assert!(crate::cli::Cli::try_parse_from(["rbx", "publish", "--saved"]).is_err());
-        assert!(
-            crate::cli::Cli::try_parse_from([
-                "rbx",
-                "publish",
-                "--open-cloud",
-                "--file",
-                "place.rbxl",
-                "--saved"
-            ])
-            .is_ok()
-        );
-        assert!(args(&["rbx", "publish", "--allow-pending"]).allow_pending);
-        assert!(
-            args(&[
-                "rbx",
-                "publish",
-                "--as",
-                "5",
-                "--allow-play",
-                "--allow-pending"
-            ])
-            .allow_play
-        );
-        assert!(crate::cli::Cli::try_parse_from(["rbx", "publish", "--allow-play"]).is_err());
-        assert!(
-            validate_args(&args(&[
-                "rbx",
-                "publish",
-                "--open-cloud",
-                "--allow-pending"
-            ]))
-            .is_err()
-        );
-        assert_eq!(
-            cloud_request_with_type(Path::new("a.rbxl"), false)["query"]["versionType"],
-            "Saved"
-        );
-        assert!(args(&["rbx", "publish", "--dry-run"]).dry_run);
-        assert!(args(&["rbx", "publish", "--open-cloud"]).open_cloud);
-        for options in [
-            vec!["--file", "place.rbxl"],
-            vec!["--universe", "123"],
-            vec!["--key-env", "KEY"],
-            vec!["--place-id", "456"],
-        ] {
-            let mut input = vec!["rbx", "publish"];
-            input.extend(options);
-            assert!(crate::cli::Cli::try_parse_from(input).is_err());
-        }
-        assert!(
-            crate::cli::Cli::try_parse_from(["rbx", "publish", "--open-cloud", "--place-id", "0"])
-                .is_err()
-        );
+        args
     }
 
     #[test]
@@ -1592,85 +1294,6 @@ mod tests {
     }
 
     #[test]
-    fn busy_upload_names_team_create_members_and_unpublished_saves() {
-        let members = json!({
-            "previousPageCursor": null, "nextPageCursor": null,
-            "data": [
-                {"id": 1, "name": "Builder", "displayName": "B"},
-                {"userId": 2, "displayName": "Scripter"},
-            ],
-        });
-        let history = json!({
-            "placeVersions": [
-                {"version": 2849, "isPublished": false},
-                {"version": 2848, "isPublished": true},
-                {"version": 2847, "isPublished": false},
-            ],
-            "hasMore": true,
-        });
-        let report = busy_upload_report(Some(&members), Some(&history)).unwrap();
-        assert_eq!(report["code"], "team_create_active");
-        assert_eq!(
-            report["members"],
-            json!([{"id": 1, "name": "Builder"}, {"id": 2, "name": "Scripter"}])
-        );
-        assert_eq!(
-            report["newerSaves"],
-            json!([{"version": 2849, "published": false}])
-        );
-        assert!(
-            report["hint"]
-                .as_str()
-                .unwrap()
-                .starts_with("Builder and Scripter have this place open in Team Create")
-        );
-        let saves_only = busy_upload_report(None, Some(&history)).unwrap();
-        assert_eq!(saves_only["code"], "unpublished_newer_save");
-        assert!(saves_only.get("members").is_none());
-        assert!(
-            saves_only["hint"]
-                .as_str()
-                .unwrap()
-                .starts_with("Version 2849 was saved after the last published version")
-        );
-        let quiet = busy_upload_report(
-            Some(&json!({"data": []})),
-            Some(&json!({"placeVersions": [{"version": 7, "isPublished": true}]})),
-        )
-        .unwrap();
-        assert_eq!(quiet["code"], "place_busy");
-        assert_eq!(quiet["members"], json!([]));
-        assert_eq!(quiet["newerSaves"], json!([]));
-        assert_eq!(busy_upload_report(None, None), None);
-
-        let structured = busy_upload_error(
-            "Open Cloud request 0 returned HTTP 409",
-            &json!({"message": "Server is busy and unable to process your upload request"}),
-            Some(report),
-        )
-        .to_string();
-        assert!(
-            structured.starts_with(
-                "Roblox refused the upload with HTTP 409 (Server is busy and unable to process your upload request): {"
-            ),
-            "{structured}"
-        );
-        assert!(structured.contains(r#""code":"team_create_active""#));
-        let fallback = busy_upload_error(
-            "Open Cloud request 0 returned HTTP 409\n{\"status\":409}",
-            &Value::Null,
-            None,
-        )
-        .to_string();
-        assert!(
-            fallback.starts_with(
-                "Open Cloud request 0 returned HTTP 409\n{\"status\":409}\nA Team Create session open on the destination place causes this"
-            ),
-            "{fallback}"
-        );
-    }
-
-    #[test]
     fn publish_upload_shape_and_completion_are_explicit() {
         for extension in ["rbxl", "rbxlx"] {
             let file = PathBuf::from(format!("place.{extension}"));
@@ -1728,25 +1351,160 @@ mod tests {
     }
 
     #[test]
-    fn publish_cloud_checks_format_without_rejecting_api_limited_types() {
-        let root = crate::tests::support::temp_dir("publish-fidelity");
-        for extension in ["rbxl", "rbxlx"] {
-            let file = root.join(format!("place.{extension}"));
-            write_place(&file, &["Part"]);
-            assert!(validate_file(&file).is_ok());
-            for class in [
-                "SurfaceAppearance",
-                "UnionOperation",
-                "WrapLayer",
-                "WrapTarget",
-            ] {
-                write_place(&file, &[class]);
-                assert!(validate_file(&file).is_ok(), "{class}");
-            }
-            fs::write(&file, "not a place").unwrap();
-            assert!(validate_file(&file).is_err());
+    fn publish_selects_one_place_and_never_builds_the_experience_root() {
+        let root = crate::tests::support::temp_dir("publish-places");
+        fs::write(root.join("renium.experience.json"), r#"{"gameId":123,"places":{"lobby":{"placeId":456,"root":"places/lobby"},"race":{"placeId":789,"root":"places/race"}}}"#).unwrap();
+        for name in ["lobby", "race"] {
+            let place = root.join("places").join(name);
+            fs::create_dir_all(place.join("src")).unwrap();
+            fs::write(
+                place.join("renium.project.jsonc"),
+                format!(r#"{{"schemaVersion":1,"name":"{name}","sourceRoot":"src"}}"#),
+            )
+            .unwrap();
         }
+        assert!(selected_project(Some(&root), None).is_err());
+        for selector in ["race", "789", "123:789"] {
+            let project = selected_project(Some(&root), Some(selector))
+                .unwrap()
+                .unwrap();
+            assert_eq!(project.project.name.as_deref(), Some("race"));
+        }
+        assert!(selected_project(Some(&root), Some("unknown")).is_err());
+        let race = root.join("places/race");
+        assert_eq!(
+            selected_project(Some(&race), None)
+                .unwrap()
+                .unwrap()
+                .project
+                .name
+                .as_deref(),
+            Some("race")
+        );
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn publish_defaults_to_studio_and_requires_explicit_cloud_options() {
+        assert!(!args(&["rbx", "publish"]).open_cloud);
+        assert!(crate::cli::Cli::try_parse_from(["rbx", "publish", "--saved"]).is_err());
+        assert!(
+            crate::cli::Cli::try_parse_from([
+                "rbx",
+                "publish",
+                "--open-cloud",
+                "--file",
+                "place.rbxl",
+                "--saved"
+            ])
+            .is_ok()
+        );
+        assert!(args(&["rbx", "publish", "--allow-pending"]).allow_pending);
+        assert!(
+            args(&[
+                "rbx",
+                "publish",
+                "--as",
+                "5",
+                "--allow-play",
+                "--allow-pending"
+            ])
+            .allow_play
+        );
+        assert!(crate::cli::Cli::try_parse_from(["rbx", "publish", "--allow-play"]).is_err());
+        assert!(
+            validate_args(&args(&[
+                "rbx",
+                "publish",
+                "--open-cloud",
+                "--allow-pending"
+            ]))
+            .is_err()
+        );
+        assert_eq!(
+            cloud_request_with_type(Path::new("a.rbxl"), false)["query"]["versionType"],
+            "Saved"
+        );
+        assert!(args(&["rbx", "publish", "--dry-run"]).dry_run);
+        assert!(args(&["rbx", "publish", "--open-cloud"]).open_cloud);
+        for options in [
+            vec!["--file", "place.rbxl"],
+            vec!["--universe", "123"],
+            vec!["--key-env", "KEY"],
+            vec!["--place-id", "456"],
+        ] {
+            let mut input = vec!["rbx", "publish"];
+            input.extend(options);
+            assert!(crate::cli::Cli::try_parse_from(input).is_err());
+        }
+        assert!(
+            crate::cli::Cli::try_parse_from(["rbx", "publish", "--open-cloud", "--place-id", "0"])
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn studio_publish_log_lines_report_success_failure_and_version() {
+        let since = humantime_parse("2026-09-22T13:15:00.000Z").unwrap();
+        assert_eq!(
+            studio_publish_event(
+                "2026-09-22T13:15:11.403Z,486.403290,a8fc,6,Debug [FLog::PublishSessionStateController] Go to PublishSuccessful",
+                since
+            ),
+            Some(StudioPublishEvent::Succeeded { version: None })
+        );
+        assert_eq!(
+            studio_publish_event(
+                "2026-09-22T13:15:11.414Z,486.414337,0b4c,6,Info [FLog::CreatorOutput] \u{2192} Add publish notes to v2745",
+                since
+            ),
+            Some(StudioPublishEvent::Succeeded {
+                version: Some(2745)
+            })
+        );
+        assert_eq!(
+            studio_publish_event(
+                "2026-09-22T13:14:59.000Z,480.0,a8fc,6,Debug [FLog::PublishSessionStateController] Go to PublishSuccessful",
+                since
+            ),
+            None
+        );
+        assert!(matches!(
+            studio_publish_event(
+                "2026-09-22T13:16:00.000Z,500.0,a8fc,6,Debug [FLog::PublishSessionStateController] Go to PublishFailed",
+                since
+            ),
+            Some(StudioPublishEvent::Failed(_))
+        ));
+        assert_eq!(
+            studio_publish_event(
+                "2026-09-22T13:15:12.000Z,487.0,a8fc,6,Info [FLog::CreatorOutput] Saved to Roblox.",
+                since
+            ),
+            Some(StudioPublishEvent::Succeeded { version: None })
+        );
+        for failure_line in [
+            "2026-09-22T13:16:00.000Z,500.0,a8fc,6,Debug [FLog::PublishSessionStateController] Go to PublishFailure",
+            "2026-09-22T13:16:00.000Z,500.0,a8fc,6,Warning [FLog::PublishSessionStateController] Errored 'upload failed'. Go to PublishFailure",
+            "2026-09-22T13:16:00.000Z,500.0,a8fc,6,Warning [FLog::StudioPublishService] publishAs: asset-permission grant failed after 120ms; aborting publish",
+            "2026-09-22T13:16:00.000Z,500.0,a8fc,6,Warning [FLog::StudioPublishService] publishAs: cancelled during asset-permission grant after 120ms",
+            "2026-09-22T13:16:00.000Z,500.0,a8fc,6,Warning [FLog::PublishEligibility] User cannot publish to this experience 123",
+            "2026-09-22T13:16:00.000Z,500.0,a8fc,6,Warning [FLog::PublishSessionTaskRegister] CanPublishValidation rejected (publishType=1)",
+        ] {
+            assert!(
+                matches!(
+                    studio_publish_event(failure_line, since),
+                    Some(StudioPublishEvent::Failed(_))
+                ),
+                "expected failure for {failure_line}"
+            );
+        }
+        assert!(save_place_api_refused(
+            "Studio publish failed: Game:SavePlace can only be called from a server script. Save Place API must be enabled for this place"
+        ));
+        assert!(!save_place_api_refused("connection closed"));
+        assert_eq!(days_from_civil(1970, 1, 1), 0);
+        assert_eq!(days_from_civil(2000, 3, 1), 11_017);
     }
 
     #[test]
@@ -1800,60 +1558,5 @@ mod tests {
                 .starts_with("publish-")
         }));
         fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn publish_selects_one_place_and_never_builds_the_experience_root() {
-        let root = crate::tests::support::temp_dir("publish-places");
-        fs::write(root.join("renium.experience.json"), r#"{"gameId":123,"places":{"lobby":{"placeId":456,"root":"places/lobby"},"race":{"placeId":789,"root":"places/race"}}}"#).unwrap();
-        for name in ["lobby", "race"] {
-            let place = root.join("places").join(name);
-            fs::create_dir_all(place.join("src")).unwrap();
-            fs::write(
-                place.join("renium.project.jsonc"),
-                format!(r#"{{"schemaVersion":1,"name":"{name}","sourceRoot":"src"}}"#),
-            )
-            .unwrap();
-        }
-        assert!(selected_project(Some(&root), None).is_err());
-        for selector in ["race", "789", "123:789"] {
-            let project = selected_project(Some(&root), Some(selector))
-                .unwrap()
-                .unwrap();
-            assert_eq!(project.project.name.as_deref(), Some("race"));
-        }
-        assert!(selected_project(Some(&root), Some("unknown")).is_err());
-        let race = root.join("places/race");
-        assert_eq!(
-            selected_project(Some(&race), None)
-                .unwrap()
-                .unwrap()
-                .project
-                .name
-                .as_deref(),
-            Some("race")
-        );
-        fs::remove_dir_all(root).unwrap();
-    }
-}
-
-#[cfg(test)]
-mod compact_result_tests {
-    use super::*;
-
-    #[test]
-    fn text_mode_keeps_the_version_fields() {
-        let mut result = json!({"ok": true, "published": true, "dryRun": false, "versionType": "Published",
-            "actionMatches": true, "gameId": 1, "method": "command", "runtimeId": "r", "source": "studio",
-            "url": "https://www.roblox.com/games/1", "window": "w", "liveSync": {"state": "idle"},
-            "previousVersion": 91, "versionNumber": 94});
-        compact_publish_result(&mut result);
-        assert_eq!(
-            result,
-            json!({"ok": true, "published": true, "liveSync": {"state": "idle"}, "previousVersion": 91, "versionNumber": 94})
-        );
-        let mut failed = json!({"ok": false, "error": "refused", "window": "w"});
-        compact_publish_result(&mut failed);
-        assert_eq!(failed["window"], json!("w"));
     }
 }

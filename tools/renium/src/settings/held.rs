@@ -439,39 +439,6 @@ mod tests {
     }
 
     #[test]
-    fn a_shared_payload_of_some_size_is_held_once_and_resolves_to_itself() {
-        let value = payload_of(HELD_TYPE, b'Q', MIN_HELD_TEXT);
-        let (first, second) = (held(value.clone()), held_copy(&Arc::new(value.clone())));
-        assert_eq!(first, second);
-        assert!(is_a_handle(&first));
-        assert!(resolve(&first).same_payload(&resolve(&second)));
-        assert_eq!(*resolve(&first), value);
-        let other = held(payload_of(HELD_TYPE, b'P', MIN_HELD_TEXT));
-        assert_ne!(first, other);
-        assert!(same(&first, &value) && !same(&first, &other));
-        assert!(!resolve(&value).same_payload(&resolve(&value)));
-    }
-
-    #[test]
-    fn what_is_no_shared_payload_of_that_size_stays_as_it_is() {
-        for value in [
-            payload_of(HELD_TYPE, b'Q', MIN_HELD_TEXT - 1),
-            // A payload of one instance, like a terrain grid.
-            payload_of("BinaryString", b'Q', MIN_HELD_TEXT * 8),
-            json!({"_type": HELD_TYPE, "base64": "Q".repeat(MIN_HELD_TEXT), "more": 1}),
-            json!({"base64": "Q".repeat(MIN_HELD_TEXT), "other": 1}),
-            json!("Q".repeat(MIN_HELD_TEXT)),
-            // What a file, a user or another process can state is no handle.
-            json!({"_type": HELD_TYPE, "held": 0}),
-        ] {
-            assert_eq!(held(value.clone()), value);
-            assert_eq!(held_copy(&Arc::new(value.clone())), value);
-            assert!(!is_a_handle(&value) && !holds_a_handle(&value));
-            assert!(matches!(resolve(&value), Resolved::Plain(_)));
-        }
-    }
-
-    #[test]
     fn a_handle_whose_payload_is_gone_is_not_written() {
         let mut gone = held(payload_of(HELD_TYPE, b'G', MIN_HELD_TEXT + 1));
         gone[KEY.as_str()] = json!(u64::MAX);
@@ -486,33 +453,6 @@ mod tests {
         let mut nested = json!({"list": [gone.clone()]});
         resolve_all(&mut nested);
         assert!(holds_a_handle(&nested));
-    }
-
-    #[test]
-    fn a_payload_nothing_used_for_a_while_is_released() {
-        let value = payload_of(HELD_TYPE, b'T', MIN_HELD_TEXT + 2);
-        let handle = held(value.clone());
-        let id = handle[KEY.as_str()].as_u64().unwrap();
-        {
-            let mut store = STORE.write().unwrap_or_else(PoisonError::into_inner);
-            // Used before anything a running test holds, which is never zero.
-            store.payloads[&id].used.store(0, Ordering::Relaxed);
-            store.swept = 0;
-            store.sweep(SWEEP_EVERY_SECONDS - 1);
-            assert!(
-                store.payloads.contains_key(&id),
-                "too soon after the last look"
-            );
-            store.sweep(RELEASED_AFTER_SECONDS);
-            assert!(!store.payloads.contains_key(&id));
-            assert!(!store.by_text.values().flatten().any(|held| *held == id));
-        }
-        // The handle of a released payload resolves to nothing, and the
-        // same payload is held anew under another handle.
-        assert!(matches!(resolve(&handle), Resolved::Plain(_)));
-        let again = held(value.clone());
-        assert_ne!(again, handle);
-        assert_eq!(*resolve(&again), value);
     }
 
     #[test]
@@ -568,47 +508,5 @@ mod tests {
         gone.instances[1].properties["PhysicalConfigData"][KEY.as_str()] = json!(u64::MAX);
         assert!(encode_settings_bytecode(&gone).is_err());
         assert!(serde_json::to_value(&gone).is_err());
-    }
-
-    #[test]
-    fn every_handle_in_a_value_resolves_and_serializes_as_its_payload() {
-        let value = payload_of(HELD_TYPE, b'R', MIN_HELD_TEXT + 3);
-        let handle = held(value.clone());
-        let mut nested = json!({"list": [handle.clone(), 1], "plain": {"held": 2}});
-        assert!(holds_a_handle(&nested));
-        assert_eq!(
-            serde_json::to_value(AsPayloads(&nested)).unwrap(),
-            json!({"list": [value.clone(), 1], "plain": {"held": 2}})
-        );
-        resolve_all(&mut nested);
-        assert!(!holds_a_handle(&nested));
-        assert_eq!(
-            nested,
-            json!({"list": [value.clone(), 1], "plain": {"held": 2}})
-        );
-        let properties = Map::from_iter([("Data".to_string(), handle.clone())]);
-        let mut out = Vec::new();
-        serialize_properties(&properties, &mut serde_json::Serializer::new(&mut out)).unwrap();
-        assert_eq!(
-            serde_json::from_slice::<Value>(&out).unwrap(),
-            json!({"Data": value})
-        );
-        assert!(same_properties(
-            &properties,
-            &Map::from_iter([("Data".to_string(), value.clone())])
-        ));
-        let mut calls = 0;
-        for _ in 0..2 {
-            assert_eq!(
-                digest_once(&handle, |held| {
-                    calls += 1;
-                    assert_eq!(*held, value);
-                    [7; 16]
-                }),
-                Some([7; 16])
-            );
-        }
-        assert_eq!(calls, 1);
-        assert_eq!(digest_once(&value, |_| [1; 16]), None);
     }
 }

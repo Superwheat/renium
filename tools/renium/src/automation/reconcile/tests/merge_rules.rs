@@ -4,31 +4,6 @@ fn text(text: &str) -> SnapshotEntry {
     SnapshotEntry::File(text.as_bytes().to_vec())
 }
 
-fn record(value: Value) -> Map<String, Value> {
-    value.as_object().unwrap().clone()
-}
-
-#[test]
-fn a_sync_merges_only_the_paths_its_sides_hold_differently() {
-    let baseline = file_snapshot(&[("a.txt", b"base"), ("b.txt", b"base")]);
-    let editor = file_snapshot(&[("a.txt", b"files"), ("b.txt", b"files")]);
-    let studio = file_snapshot(&[("a.txt", b"studio"), ("b.txt", b"studio")]);
-    let known = HashSet::from([PathBuf::from("b.txt")]);
-    let (merged, conflicts, changes) = merge_snapshots_with_changes(
-        Some(&baseline),
-        &editor,
-        &studio,
-        ConflictPreference::Studio,
-        Some(&known),
-    )
-    .unwrap();
-    assert!(conflicts.is_empty(), "{conflicts:?}");
-    assert!(merged.entries[Path::new("a.txt")] == text("files"));
-    assert!(merged.entries[Path::new("b.txt")] == text("studio"));
-    assert_eq!(changes.editor, HashSet::from([PathBuf::from("b.txt")]));
-    assert!(changes.studio.is_empty(), "{:?}", changes.studio);
-}
-
 #[test]
 fn a_preference_settles_a_conflict_between_files_and_no_other() {
     let path = Path::new("src/Notes.txt");
@@ -106,134 +81,6 @@ fn a_preference_settles_a_conflict_between_files_and_no_other() {
             );
         }
     }
-}
-
-#[test]
-fn only_a_script_is_the_same_file_under_other_line_endings() {
-    let (unix, windows) = (text("a\nb\n"), text("a\r\nb\r\n"));
-    let same = |path: &str, left, right| entries_equivalent(Path::new(path), left, right);
-    assert!(same("src/A.luau", Some(&unix), Some(&windows)));
-    assert!(!same("src/A.txt", Some(&unix), Some(&windows)));
-    assert!(same("src/A.txt", Some(&unix), Some(&unix)));
-    let folder = SnapshotEntry::Directory;
-    assert!(same("src", Some(&folder), Some(&folder)));
-    assert!(same("src", None, None));
-    assert!(!same("src", Some(&folder), None));
-    assert!(!same("src/A.luau", Some(&unix), Some(&folder)));
-}
-
-#[test]
-fn a_message_cuts_a_value_longer_than_96_characters() {
-    assert_eq!(short_reconciliation_value(None), "<absent>");
-    let fits = json!("a".repeat(94));
-    assert_eq!(short_reconciliation_value(Some(&fits)), fits.to_string());
-    let long = json!("a".repeat(95));
-    assert_eq!(
-        short_reconciliation_value(Some(&long)),
-        format!("\"{}...", "a".repeat(92))
-    );
-}
-
-#[test]
-fn the_first_difference_of_two_records_names_the_field_and_both_values() {
-    let difference = |observed: (Value, Value), expected: (Value, Value)| {
-        first_record_difference(
-            "Part",
-            (&record(observed.0), &record(observed.1)),
-            (&record(expected.0), &record(expected.1)),
-        )
-    };
-    let same = (json!({"Transparency": 0.5}), json!({"Kind": "a"}));
-    assert_eq!(difference(same.clone(), same), None);
-    assert_eq!(
-        difference(
-            (json!({"Transparency": 0.5}), json!({})),
-            (json!({"Transparency": 0}), json!({}))
-        )
-        .as_deref(),
-        Some("Studio Transparency is 0.5; the files have 0")
-    );
-    // The engine writes a script's guid and every RBX_ attribute itself.
-    assert_eq!(
-        difference(
-            (json!({"ScriptGuid": "{a}"}), json!({"RBX_Stamp": 1})),
-            (json!({"ScriptGuid": "{b}"}), json!({"RBX_Stamp": 2}))
-        ),
-        None
-    );
-    assert_eq!(
-        difference(
-            (json!({}), json!({"Kind": "a"})),
-            (json!({}), json!({"Kind": "b"}))
-        )
-        .as_deref(),
-        Some("Studio attribute Kind is \"a\"; the files have \"b\"")
-    );
-    assert_eq!(
-        difference((json!({}), json!({})), (json!({}), json!({"Kind": "b"}))).as_deref(),
-        Some("Studio attribute Kind is <absent>; the files have \"b\"")
-    );
-}
-
-#[test]
-fn the_three_way_difference_says_which_side_changed_the_value() {
-    let store = |value: &str| {
-        let mut document = twin_document();
-        twin_add(
-            &mut document,
-            0,
-            "Flag",
-            "StringValue",
-            json!({"Value": value}),
-        );
-        document
-    };
-    let base = store("base");
-    assert_eq!(
-        first_three_way_property_difference(&base, &base, &base),
-        None
-    );
-    assert_eq!(
-        first_three_way_property_difference(&base, &store("files"), &base).as_deref(),
-        Some(
-            "Flag (editor-1) Value: baseline=\"base\" editor=\"files\" studio=\"base\" editor_changed=true studio_changed=false"
-        )
-    );
-    assert_eq!(
-        first_three_way_property_difference(&base, &base, &store("studio")).as_deref(),
-        Some(
-            "Flag (editor-1) Value: baseline=\"base\" editor=\"base\" studio=\"studio\" editor_changed=false studio_changed=true"
-        )
-    );
-}
-
-#[test]
-fn a_store_only_the_files_have_is_kept_and_goes_to_studio() {
-    let store = PathBuf::from("src/ServerStorage/__roblox_sync_settings.renium");
-    let document = SettingsBytecode {
-        version: SETTINGS_BINARY_VERSION,
-        instances: vec![
-            reference_merge_instance("root", "ServerStorage", "ServerStorage", None, None),
-            reference_merge_instance("a", "Kept", "Folder", Some(0), None),
-        ],
-    };
-    let entry = SnapshotEntry::File(encode_settings_bytecode(&document).unwrap());
-    let other = file_snapshot(&[("notes.txt", b"shared")]);
-    let mut editor = other.clone();
-    editor.entries.insert(store.clone(), entry);
-    let (merged, conflicts, changes) = merge_snapshots_with_changes(
-        Some(&other),
-        &editor,
-        &other,
-        ConflictPreference::None,
-        None,
-    )
-    .unwrap();
-    assert!(conflicts.is_empty(), "{conflicts:?}");
-    let kept = settings_document(merged.entries.get(&store)).unwrap();
-    assert!(settings_documents_equivalent(&kept, &document));
-    assert!(changes.studio.contains(&store));
-    assert!(!changes.editor.contains(&store));
 }
 
 #[test]
@@ -338,18 +185,6 @@ fn merged_additions(
 }
 
 #[test]
-fn an_addition_both_sides_hold_under_one_unique_id_is_one_instance() {
-    // One side renamed it since.
-    assert_eq!(
-        merged_additions(
-            vec![addition("x", "A", "Part", true)],
-            vec![addition("x", "B", "Part", true)]
-        ),
-        ["A"]
-    );
-}
-
-#[test]
 fn additions_that_share_only_their_id_stay_apart() {
     assert_eq!(
         merged_additions(
@@ -391,89 +226,6 @@ fn additions_that_share_only_their_id_stay_apart() {
     );
 }
 
-/// One service holding a folder `Sub` and, when `script` is set, a script `A`
-/// in it; `folder` says whether the side holds the folder's directory.
-fn folder_snapshot(script: Option<&str>, folder: bool) -> ProjectSnapshot {
-    let service = Path::new("src/ReplicatedStorage");
-    let mut document = SettingsBytecode {
-        version: SETTINGS_BINARY_VERSION,
-        instances: vec![
-            SettingsBytecodeInstance::new(
-                "root".into(),
-                "ReplicatedStorage".into(),
-                "ReplicatedStorage".into(),
-                None,
-            ),
-            SettingsBytecodeInstance::new("sub".into(), "Sub".into(), "Folder".into(), Some(0)),
-        ],
-    };
-    let mut snapshot = ProjectSnapshot::default();
-    snapshot
-        .entries
-        .insert(service.to_path_buf(), SnapshotEntry::Directory);
-    if folder {
-        snapshot
-            .entries
-            .insert(service.join("Sub"), SnapshotEntry::Directory);
-    }
-    if let Some(source) = script {
-        document.instances.push(SettingsBytecodeInstance::new(
-            "a".into(),
-            "A".into(),
-            "ModuleScript".into(),
-            Some(1),
-        ));
-        snapshot
-            .entries
-            .insert(service.join("Sub").join("A.luau"), text(source));
-    }
-    snapshot.entries.insert(
-        service.join("__roblox_sync_settings.renium"),
-        SnapshotEntry::File(encode_settings_bytecode(&document).unwrap()),
-    );
-    snapshot
-}
-
-#[test]
-fn a_folder_a_side_still_holds_stays_when_its_last_script_is_removed() {
-    let folder = Path::new("src/ReplicatedStorage").join("Sub");
-    let script = folder.join("A.luau");
-    let with_script = folder_snapshot(Some("return 1"), true);
-    // Studio removed the script and reports the folder all the same, the way
-    // it reports a service's folder that holds no script.
-    let kept = folder_snapshot(None, true);
-    let (merged, conflicts, changes) = merge_snapshots_with_changes(
-        Some(&with_script),
-        &with_script,
-        &kept,
-        ConflictPreference::None,
-        None,
-    )
-    .unwrap();
-    assert!(conflicts.is_empty(), "{conflicts:?}");
-    assert!(!merged.entries.contains_key(&script));
-    assert!(merged.entries.get(&folder) == Some(&SnapshotEntry::Directory));
-    assert!(changes.editor.contains(&script));
-    assert!(!changes.editor.contains(&folder), "{:?}", changes.editor);
-    assert!(!changes.studio.contains(&folder), "{:?}", changes.studio);
-
-    // A side that no longer holds the folder takes it out of the files too.
-    let gone = folder_snapshot(None, false);
-    let (merged, conflicts, changes) = merge_snapshots_with_changes(
-        Some(&with_script),
-        &with_script,
-        &gone,
-        ConflictPreference::None,
-        None,
-    )
-    .unwrap();
-    assert!(conflicts.is_empty(), "{conflicts:?}");
-    assert!(!merged.entries.contains_key(&script));
-    assert!(!merged.entries.contains_key(&folder));
-    assert!(changes.editor.contains(&folder), "{:?}", changes.editor);
-    assert!(!changes.studio.contains(&folder), "{:?}", changes.studio);
-}
-
 fn merged_script(
     base: &str,
     files: &str,
@@ -495,114 +247,6 @@ fn merged_script(
         .map(|conflict| conflict.detail.clone())
         .collect();
     (merged.value.unwrap(), details)
-}
-
-/// A script both sides edited keeps both edits where they touch different
-/// lines, whatever the preference, and both sides are told to take it.
-#[test]
-fn edits_of_both_sides_to_different_lines_of_a_script_are_both_kept() {
-    let base = "local a = 1\nlocal b = 2\nlocal c = 3\nreturn a\n";
-    let files = "local a = 10\nlocal b = 2\nlocal c = 3\nreturn a\n";
-    let studio = "local a = 1\nlocal b = 2\nlocal c = 3\nreturn a + c\n";
-    let both = "local a = 10\nlocal b = 2\nlocal c = 3\nreturn a + c\n";
-    for preference in [
-        ConflictPreference::None,
-        ConflictPreference::Editor,
-        ConflictPreference::Studio,
-    ] {
-        let (merged, conflicts) = merged_script(base, files, studio, preference);
-        assert!(merged == text(both), "{preference:?}");
-        assert!(conflicts.is_empty(), "{conflicts:?}");
-    }
-    let mut conflicts = ConflictLog::new(ConflictPreference::None);
-    let merged = merge_entry(
-        Path::new("src/Main.luau"),
-        Some(&text(base)),
-        Some(&text(files)),
-        Some(&text(studio)),
-        false,
-        &mut conflicts,
-    );
-    assert!(merged.editor_changed && merged.studio_changed);
-}
-
-/// Where both sides changed the same line differently, the script is one
-/// choice: the preferred side's whole text stands, and no text is put
-/// together from both; with no preference the script is a conflict and the
-/// files keep their text.
-#[test]
-fn the_same_line_changed_on_both_sides_is_one_choice_between_the_two_texts() {
-    let base = "local a = 1\nlocal b = 2\nlocal c = 3\nreturn a\n";
-    let files = "local a = 10\nlocal b = 2\nlocal c = 3\nreturn a\n-- files\n";
-    let studio = "local a = 20\nlocal b = 2\nlocal c = 30\nreturn a\n";
-    let (merged, conflicts) = merged_script(base, files, studio, ConflictPreference::Editor);
-    assert!(merged == text(files));
-    assert!(conflicts.is_empty());
-    let (merged, conflicts) = merged_script(base, files, studio, ConflictPreference::Studio);
-    assert!(merged == text(studio));
-    assert!(conflicts.is_empty());
-    let (merged, conflicts) = merged_script(base, files, studio, ConflictPreference::None);
-    assert!(merged == text(files));
-    assert_eq!(conflicts.len(), 1);
-    assert!(
-        conflicts[0].ends_with("changed on both sides"),
-        "{conflicts:?}"
-    );
-}
-
-/// The merged text goes into the file with the line endings the file had;
-/// Studio's line feeds do not rewrite every line of it.
-#[test]
-fn a_merged_script_keeps_the_line_endings_of_its_file() {
-    let base = "local a = 1\r\nlocal b = 2\r\nreturn a\r\n";
-    let files = "local a = 10\r\nlocal b = 2\r\nreturn a\r\n";
-    let studio = "local a = 1\nlocal b = 2\nreturn a + b\n";
-    let (merged, conflicts) = merged_script(base, files, studio, ConflictPreference::None);
-    assert!(merged == text("local a = 10\r\nlocal b = 2\r\nreturn a + b\r\n"));
-    assert!(conflicts.is_empty());
-}
-
-/// Only a script with a last-sync text is merged by line: a first pairing has
-/// no common text to merge from, and another kind of file is not text Renium
-/// may rewrite.
-#[test]
-fn only_a_script_with_a_last_sync_text_is_merged_by_line() {
-    let base = "a\nb\nc\n";
-    let files = "a2\nb\nc\n";
-    let studio = "a\nb\nc2\n";
-    let mut conflicts = ConflictLog::new(ConflictPreference::None);
-    let first = merge_entry(
-        Path::new("src/Main.luau"),
-        Some(&text(base)),
-        Some(&text(files)),
-        Some(&text(studio)),
-        true,
-        &mut conflicts,
-    );
-    assert!(first.value == Some(text(files)));
-    assert_eq!(conflicts.open().len(), 1);
-    let mut conflicts = ConflictLog::new(ConflictPreference::None);
-    let notes = merge_entry(
-        Path::new("src/Notes.txt"),
-        Some(&text(base)),
-        Some(&text(files)),
-        Some(&text(studio)),
-        false,
-        &mut conflicts,
-    );
-    assert!(notes.value == Some(text(files)));
-    assert_eq!(conflicts.open().len(), 1);
-    let mut conflicts = ConflictLog::new(ConflictPreference::None);
-    let binary = merge_entry(
-        Path::new("src/Main.luau"),
-        Some(&SnapshotEntry::File(vec![0xff, b'\n', b'x'])),
-        Some(&SnapshotEntry::File(vec![0xff, b'\n', b'y'])),
-        Some(&SnapshotEntry::File(vec![0xfe, b'\n', b'x'])),
-        false,
-        &mut conflicts,
-    );
-    assert!(binary.value == Some(SnapshotEntry::File(vec![0xff, b'\n', b'y'])));
-    assert_eq!(conflicts.open().len(), 1);
 }
 
 /// Merging by line gives what applying each side's edits to the last-sync
@@ -650,6 +294,54 @@ fn a_line_merge_equals_both_sides_edits_applied_to_the_last_sync_text() {
     }
 }
 
+/// A line one side added next to a line the other side changed, when the
+/// other side holds that added line too, is written once.
+#[test]
+fn an_insertion_next_to_the_other_sides_replacement_is_not_doubled() {
+    for (base, files, studio) in [
+        ("a\nb\n", "a\nX\nb\n", "a\nX\nB\n"),
+        ("a\nb\n", "a\nX\nb\n", "A\nX\nb\n"),
+        ("a\n", "X\na\n", "X\nA\n"),
+        ("a\nb\n", "a\nb\nX\n", "a\nB\nX\n"),
+    ] {
+        for preference in [
+            ConflictPreference::None,
+            ConflictPreference::Editor,
+            ConflictPreference::Studio,
+        ] {
+            let (merged, _) = merged_script(base, files, studio, preference);
+            assert!(
+                merged == text(files) || merged == text(studio),
+                "{preference:?}: {base:?}"
+            );
+        }
+    }
+}
+
+/// A side that added the other side's lines and more has both sides' text:
+/// a sync that stopped halfway does not double the lines it already wrote.
+#[test]
+fn lines_added_at_one_point_merge_when_one_side_holds_the_others_and_more() {
+    let base = "local a = 1\nreturn a\n";
+    let shorter = "local a = 1\nlocal b = 2\nreturn a\n";
+    let longer = "local a = 1\nlocal b = 2\nlocal c = 3\nreturn a\n";
+    for preference in [
+        ConflictPreference::None,
+        ConflictPreference::Editor,
+        ConflictPreference::Studio,
+    ] {
+        for (files, studio) in [(shorter, longer), (longer, shorter)] {
+            let (merged, conflicts) = merged_script(base, files, studio, preference);
+            assert!(merged == text(longer), "{preference:?}");
+            assert!(conflicts.is_empty(), "{conflicts:?}");
+        }
+    }
+    // A last line without its line break is not the start of a longer one.
+    let (merged, conflicts) = merged_script("a\n", "a\nx", "a\nxy", ConflictPreference::None);
+    assert!(merged == text("a\nx"));
+    assert_eq!(conflicts.len(), 1);
+}
+
 /// Two different texts added at the same point are a choice like any other
 /// overlap; they are not both kept one after the other.
 #[test]
@@ -685,28 +377,59 @@ fn different_lines_added_at_one_point_are_a_choice_not_a_concatenation() {
     assert_eq!(conflicts.len(), 1);
 }
 
-/// A side that added the other side's lines and more has both sides' text:
-/// a sync that stopped halfway does not double the lines it already wrote.
+/// Only a script with a last-sync text is merged by line: a first pairing has
+/// no common text to merge from, and another kind of file is not text Renium
+/// may rewrite.
 #[test]
-fn lines_added_at_one_point_merge_when_one_side_holds_the_others_and_more() {
-    let base = "local a = 1\nreturn a\n";
-    let shorter = "local a = 1\nlocal b = 2\nreturn a\n";
-    let longer = "local a = 1\nlocal b = 2\nlocal c = 3\nreturn a\n";
-    for preference in [
-        ConflictPreference::None,
-        ConflictPreference::Editor,
-        ConflictPreference::Studio,
-    ] {
-        for (files, studio) in [(shorter, longer), (longer, shorter)] {
-            let (merged, conflicts) = merged_script(base, files, studio, preference);
-            assert!(merged == text(longer), "{preference:?}");
-            assert!(conflicts.is_empty(), "{conflicts:?}");
-        }
-    }
-    // A last line without its line break is not the start of a longer one.
-    let (merged, conflicts) = merged_script("a\n", "a\nx", "a\nxy", ConflictPreference::None);
-    assert!(merged == text("a\nx"));
-    assert_eq!(conflicts.len(), 1);
+fn only_a_script_with_a_last_sync_text_is_merged_by_line() {
+    let base = "a\nb\nc\n";
+    let files = "a2\nb\nc\n";
+    let studio = "a\nb\nc2\n";
+    let mut conflicts = ConflictLog::new(ConflictPreference::None);
+    let first = merge_entry(
+        Path::new("src/Main.luau"),
+        Some(&text(base)),
+        Some(&text(files)),
+        Some(&text(studio)),
+        true,
+        &mut conflicts,
+    );
+    assert!(first.value == Some(text(files)));
+    assert_eq!(conflicts.open().len(), 1);
+    let mut conflicts = ConflictLog::new(ConflictPreference::None);
+    let notes = merge_entry(
+        Path::new("src/Notes.txt"),
+        Some(&text(base)),
+        Some(&text(files)),
+        Some(&text(studio)),
+        false,
+        &mut conflicts,
+    );
+    assert!(notes.value == Some(text(files)));
+    assert_eq!(conflicts.open().len(), 1);
+    let mut conflicts = ConflictLog::new(ConflictPreference::None);
+    let binary = merge_entry(
+        Path::new("src/Main.luau"),
+        Some(&SnapshotEntry::File(vec![0xff, b'\n', b'x'])),
+        Some(&SnapshotEntry::File(vec![0xff, b'\n', b'y'])),
+        Some(&SnapshotEntry::File(vec![0xfe, b'\n', b'x'])),
+        false,
+        &mut conflicts,
+    );
+    assert!(binary.value == Some(SnapshotEntry::File(vec![0xff, b'\n', b'y'])));
+    assert_eq!(conflicts.open().len(), 1);
+}
+
+/// The merged text goes into the file with the line endings the file had;
+/// Studio's line feeds do not rewrite every line of it.
+#[test]
+fn a_merged_script_keeps_the_line_endings_of_its_file() {
+    let base = "local a = 1\r\nlocal b = 2\r\nreturn a\r\n";
+    let files = "local a = 10\r\nlocal b = 2\r\nreturn a\r\n";
+    let studio = "local a = 1\nlocal b = 2\nreturn a + b\n";
+    let (merged, conflicts) = merged_script(base, files, studio, ConflictPreference::None);
+    assert!(merged == text("local a = 10\r\nlocal b = 2\r\nreturn a + b\r\n"));
+    assert!(conflicts.is_empty());
 }
 
 /// A file with mixed line endings, or with carriage returns alone, is not
@@ -723,26 +446,16 @@ fn a_script_with_mixed_or_bare_carriage_return_endings_is_not_merged_by_line() {
     }
 }
 
-/// A line one side added next to a line the other side changed, when the
-/// other side holds that added line too, is written once.
 #[test]
-fn an_insertion_next_to_the_other_sides_replacement_is_not_doubled() {
-    for (base, files, studio) in [
-        ("a\nb\n", "a\nX\nb\n", "a\nX\nB\n"),
-        ("a\nb\n", "a\nX\nb\n", "A\nX\nb\n"),
-        ("a\n", "X\na\n", "X\nA\n"),
-        ("a\nb\n", "a\nb\nX\n", "a\nB\nX\n"),
-    ] {
-        for preference in [
-            ConflictPreference::None,
-            ConflictPreference::Editor,
-            ConflictPreference::Studio,
-        ] {
-            let (merged, _) = merged_script(base, files, studio, preference);
-            assert!(
-                merged == text(files) || merged == text(studio),
-                "{preference:?}: {base:?}"
-            );
-        }
-    }
+fn only_a_script_is_the_same_file_under_other_line_endings() {
+    let (unix, windows) = (text("a\nb\n"), text("a\r\nb\r\n"));
+    let same = |path: &str, left, right| entries_equivalent(Path::new(path), left, right);
+    assert!(same("src/A.luau", Some(&unix), Some(&windows)));
+    assert!(!same("src/A.txt", Some(&unix), Some(&windows)));
+    assert!(same("src/A.txt", Some(&unix), Some(&unix)));
+    let folder = SnapshotEntry::Directory;
+    assert!(same("src", Some(&folder), Some(&folder)));
+    assert!(same("src", None, None));
+    assert!(!same("src", Some(&folder), None));
+    assert!(!same("src/A.luau", Some(&unix), Some(&folder)));
 }

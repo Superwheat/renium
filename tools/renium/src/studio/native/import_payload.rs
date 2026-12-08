@@ -154,24 +154,6 @@ fn import_identity_tree_preserves_duplicate_ordinals_and_omits_retained_payloads
 }
 
 #[test]
-fn import_identity_metadata_is_linear_for_deep_place_sized_trees() -> Result<()> {
-    let mut dom = RbxWeakDom::new(RbxInstanceBuilder::new("Folder").with_name("Node"));
-    let mut ids = HashMap::new();
-    let mut parent = dom.root_ref();
-    for index in 0..20_000 {
-        ids.insert(parent, format!("editor:{index:x}"));
-        if index != 19_999 {
-            parent = dom.insert(parent, RbxInstanceBuilder::new("Folder").with_name("Node"));
-        }
-    }
-    let receipt = instance_identities(&dom, &[dom.root_ref()], &ids, &HashSet::new())?.unwrap();
-    assert_eq!(base64::decode(&receipt.nodes)?.len(), 20 * 20_000);
-    assert_eq!(receipt.strings.len(), 20_002);
-    assert!(serde_json::to_vec(&receipt)?.len() < 900_000);
-    Ok(())
-}
-
-#[test]
 fn pending_native_import_encode_drop_joins_thread() {
     let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let finished = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -191,56 +173,6 @@ fn pending_native_import_encode_drop_joins_thread() {
     ready.wait();
     drop(pending);
     assert!(finished.load(std::sync::atomic::Ordering::Acquire));
-}
-
-#[test]
-fn native_import_paths_preserve_ordinals_in_wide_mixed_class_siblings() -> Result<()> {
-    let mut dom = RbxWeakDom::new(RbxInstanceBuilder::new("DataModel"));
-    let service = dom.insert(
-        dom.root_ref(),
-        RbxInstanceBuilder::new("Workspace").with_name("Renamed service"),
-    );
-    let count = 4096;
-    for index in 0..count {
-        dom.insert(
-            service,
-            RbxInstanceBuilder::new(if index % 2 == 0 { "Folder" } else { "Part" })
-                .with_name(if index % 3 == 0 { "Other" } else { "Duplicate" }),
-        );
-    }
-    let services = vec![("Workspace".to_string(), service)];
-    let groups = pending_editor_binary_groups(&dom, &services)?;
-    let plan = EditorPackageGroupPlan {
-        retained_roots: Vec::new(),
-        package_roots: Vec::new(),
-        mutation_package_roots: Vec::new(),
-        change_generation: None,
-    };
-    let (groups, pending) = encode_services(
-        dom,
-        services,
-        &HashMap::new(),
-        groups,
-        vec![plan],
-        &mut HashMap::new(),
-    )?;
-    let _ = pending.finish()?;
-    assert_eq!(groups.len(), 1);
-    assert_eq!(groups[0].root_paths.len(), count);
-    let mut duplicate = 0;
-    let mut other = 0;
-    for (index, path) in groups[0].root_paths.iter().enumerate() {
-        let (name, ordinal) = if index % 3 == 0 {
-            other += 1;
-            ("Other", other)
-        } else {
-            duplicate += 1;
-            ("Duplicate", duplicate)
-        };
-        assert_eq!(path.path_segments, ["Workspace", name]);
-        assert_eq!(path.path_ordinals, [1, ordinal]);
-    }
-    Ok(())
 }
 
 #[test]
@@ -290,135 +222,6 @@ fn native_import_parallel_metadata_preserves_service_order_and_identity_scopes()
                 group.service == name
             );
         }
-    }
-    Ok(())
-}
-
-#[test]
-fn native_import_records_additive_root_class_and_ordinal_for_non_bound_roots() -> Result<()> {
-    let mut dom = RbxWeakDom::new(RbxInstanceBuilder::new("DataModel"));
-    let workspace = dom.insert(dom.root_ref(), RbxInstanceBuilder::new("Workspace"));
-    let added = dom.insert(
-        workspace,
-        RbxInstanceBuilder::new("Folder").with_name("PullTarget"),
-    );
-    let child = dom.insert(added, RbxInstanceBuilder::new("Folder").with_name("Nested"));
-    let ids = HashMap::from([
-        (added, "editor:pull-target".to_string()),
-        (child, "editor:nested".to_string()),
-    ]);
-    let services = vec![("Workspace".to_string(), workspace)];
-    let mut groups = pending_editor_binary_groups(&dom, &services)?;
-    groups[0].additive = true;
-    groups[0].roots = vec![added];
-    groups[0].root_settings_ids = vec!["editor:pull-target".to_string()];
-    let plans = vec![EditorPackageGroupPlan {
-        retained_roots: Vec::new(),
-        package_roots: Vec::new(),
-        mutation_package_roots: Vec::new(),
-        change_generation: None,
-    }];
-    let (_, pending) = encode_services(dom, services, &ids, groups, plans, &mut HashMap::new())?;
-    let (_, replacement, _) = pending.finish()?;
-    assert_eq!(replacement.additive_roots.len(), 1);
-    let root = &replacement.additive_roots[0];
-    assert_eq!(root.service, "Workspace");
-    assert_eq!(root.settings_id, "editor:pull-target");
-    assert_eq!(root.path_segments, ["Workspace", "PullTarget"]);
-    assert_eq!(root.path_ordinals, [1, 1]);
-    assert_eq!(
-        replacement.plan.classes[root.class_index as usize].name,
-        "Folder"
-    );
-    assert!(root.ordinal < replacement.plan.classes[root.class_index as usize].count);
-    Ok(())
-}
-
-#[test]
-fn import_identity_tree_covers_a_subtree_across_native_batches() -> Result<()> {
-    let mut dom = RbxWeakDom::new(RbxInstanceBuilder::new("DataModel"));
-    let service = dom.insert(dom.root_ref(), RbxInstanceBuilder::new("Workspace"));
-    let root = dom.insert(service, RbxInstanceBuilder::new("Folder").with_name("Bulk"));
-    assert_eq!(NATIVE_IMPORT_BATCH_INSTANCES, 32_768);
-    let count = NATIVE_IMPORT_BATCH_INSTANCES + 100;
-    let names = (0..count)
-        .map(|index| format!("Part{index:05}{}", "x".repeat(91)))
-        .collect::<Vec<_>>();
-    let mut ids = HashMap::from([(root, "editor:bulk".to_string())]);
-    for (index, name) in names.iter().enumerate() {
-        let part = dom.insert(root, RbxInstanceBuilder::new("Part").with_name(name));
-        ids.insert(part, format!("editor:part{index}"));
-    }
-    let services = vec![("Workspace".to_string(), service)];
-    let groups = pending_editor_binary_groups(&dom, &services)?;
-    let plans = vec![EditorPackageGroupPlan {
-        retained_roots: Vec::new(),
-        package_roots: Vec::new(),
-        mutation_package_roots: Vec::new(),
-        change_generation: None,
-    }];
-    let (groups, pending) =
-        encode_services(dom, services, &ids, groups, plans, &mut HashMap::new())?;
-    let (bytes, replacement, _) = pending.finish()?;
-    assert!(replacement.batches.len() > 1);
-    assert_eq!(
-        replacement.plan.aliases.len(),
-        replacement.batches.len() - 1
-    );
-    for alias in &replacement.plan.aliases {
-        assert_eq!(
-            replacement.plan.classes[alias.class_index as usize].name,
-            "Folder"
-        );
-        assert_eq!(alias.source_ordinal, 0);
-    }
-    let serialized_count = replacement
-        .batches
-        .iter()
-        .map(|batch| {
-            u32::from_le_bytes(
-                bytes[batch.bytes.start + 20..batch.bytes.start + 24]
-                    .try_into()
-                    .unwrap(),
-            ) as usize
-        })
-        .sum::<usize>();
-    // Each batch references Workspace and (after the first) the same Bulk.
-    assert_eq!(
-        serialized_count,
-        ids.len() + replacement.batches.len() * 2 - 1
-    );
-    assert_eq!(
-        replacement
-            .plan
-            .classes
-            .iter()
-            .find(|class| class.name == "Part")
-            .unwrap()
-            .count as usize,
-        count
-    );
-    assert_eq!(groups.len(), 1);
-    let identities = groups[0].instance_identities.as_ref().unwrap();
-    let rows = base64::decode(&identities.nodes)?;
-    assert_eq!(rows.len(), ids.len() * 20);
-    for (index, row) in rows.as_chunks::<20>().0.iter().enumerate() {
-        let word =
-            |offset| u32::from_le_bytes(row[offset..offset + 4].try_into().unwrap()) as usize;
-        let (name, class, id) = if index == 0 {
-            ("Bulk", "Folder", "editor:bulk".to_string())
-        } else {
-            (
-                names[index - 1].as_str(),
-                "Part",
-                format!("editor:part{}", index - 1),
-            )
-        };
-        assert_eq!(word(0), usize::from(index != 0));
-        assert_eq!(word(4), 1);
-        assert_eq!(identities.strings[word(8)], name);
-        assert_eq!(identities.strings[word(12)], class);
-        assert_eq!(identities.strings[word(16)], id);
     }
     Ok(())
 }
@@ -1264,6 +1067,185 @@ fn remove_excluded_children(
                 dom.destroy(child);
             }
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn native_import_paths_preserve_ordinals_in_wide_mixed_class_siblings() -> Result<()> {
+    let mut dom = RbxWeakDom::new(RbxInstanceBuilder::new("DataModel"));
+    let service = dom.insert(
+        dom.root_ref(),
+        RbxInstanceBuilder::new("Workspace").with_name("Renamed service"),
+    );
+    let count = 4096;
+    for index in 0..count {
+        dom.insert(
+            service,
+            RbxInstanceBuilder::new(if index % 2 == 0 { "Folder" } else { "Part" })
+                .with_name(if index % 3 == 0 { "Other" } else { "Duplicate" }),
+        );
+    }
+    let services = vec![("Workspace".to_string(), service)];
+    let groups = pending_editor_binary_groups(&dom, &services)?;
+    let plan = EditorPackageGroupPlan {
+        retained_roots: Vec::new(),
+        package_roots: Vec::new(),
+        mutation_package_roots: Vec::new(),
+        change_generation: None,
+    };
+    let (groups, pending) = encode_services(
+        dom,
+        services,
+        &HashMap::new(),
+        groups,
+        vec![plan],
+        &mut HashMap::new(),
+    )?;
+    let _ = pending.finish()?;
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0].root_paths.len(), count);
+    let mut duplicate = 0;
+    let mut other = 0;
+    for (index, path) in groups[0].root_paths.iter().enumerate() {
+        let (name, ordinal) = if index % 3 == 0 {
+            other += 1;
+            ("Other", other)
+        } else {
+            duplicate += 1;
+            ("Duplicate", duplicate)
+        };
+        assert_eq!(path.path_segments, ["Workspace", name]);
+        assert_eq!(path.path_ordinals, [1, ordinal]);
+    }
+    Ok(())
+}
+
+#[test]
+fn native_import_records_additive_root_class_and_ordinal_for_non_bound_roots() -> Result<()> {
+    let mut dom = RbxWeakDom::new(RbxInstanceBuilder::new("DataModel"));
+    let workspace = dom.insert(dom.root_ref(), RbxInstanceBuilder::new("Workspace"));
+    let added = dom.insert(
+        workspace,
+        RbxInstanceBuilder::new("Folder").with_name("PullTarget"),
+    );
+    let child = dom.insert(added, RbxInstanceBuilder::new("Folder").with_name("Nested"));
+    let ids = HashMap::from([
+        (added, "editor:pull-target".to_string()),
+        (child, "editor:nested".to_string()),
+    ]);
+    let services = vec![("Workspace".to_string(), workspace)];
+    let mut groups = pending_editor_binary_groups(&dom, &services)?;
+    groups[0].additive = true;
+    groups[0].roots = vec![added];
+    groups[0].root_settings_ids = vec!["editor:pull-target".to_string()];
+    let plans = vec![EditorPackageGroupPlan {
+        retained_roots: Vec::new(),
+        package_roots: Vec::new(),
+        mutation_package_roots: Vec::new(),
+        change_generation: None,
+    }];
+    let (_, pending) = encode_services(dom, services, &ids, groups, plans, &mut HashMap::new())?;
+    let (_, replacement, _) = pending.finish()?;
+    assert_eq!(replacement.additive_roots.len(), 1);
+    let root = &replacement.additive_roots[0];
+    assert_eq!(root.service, "Workspace");
+    assert_eq!(root.settings_id, "editor:pull-target");
+    assert_eq!(root.path_segments, ["Workspace", "PullTarget"]);
+    assert_eq!(root.path_ordinals, [1, 1]);
+    assert_eq!(
+        replacement.plan.classes[root.class_index as usize].name,
+        "Folder"
+    );
+    assert!(root.ordinal < replacement.plan.classes[root.class_index as usize].count);
+    Ok(())
+}
+
+#[test]
+fn import_identity_tree_covers_a_subtree_across_native_batches() -> Result<()> {
+    let mut dom = RbxWeakDom::new(RbxInstanceBuilder::new("DataModel"));
+    let service = dom.insert(dom.root_ref(), RbxInstanceBuilder::new("Workspace"));
+    let root = dom.insert(service, RbxInstanceBuilder::new("Folder").with_name("Bulk"));
+    assert_eq!(NATIVE_IMPORT_BATCH_INSTANCES, 32_768);
+    let count = NATIVE_IMPORT_BATCH_INSTANCES + 100;
+    let names = (0..count)
+        .map(|index| format!("Part{index:05}{}", "x".repeat(91)))
+        .collect::<Vec<_>>();
+    let mut ids = HashMap::from([(root, "editor:bulk".to_string())]);
+    for (index, name) in names.iter().enumerate() {
+        let part = dom.insert(root, RbxInstanceBuilder::new("Part").with_name(name));
+        ids.insert(part, format!("editor:part{index}"));
+    }
+    let services = vec![("Workspace".to_string(), service)];
+    let groups = pending_editor_binary_groups(&dom, &services)?;
+    let plans = vec![EditorPackageGroupPlan {
+        retained_roots: Vec::new(),
+        package_roots: Vec::new(),
+        mutation_package_roots: Vec::new(),
+        change_generation: None,
+    }];
+    let (groups, pending) =
+        encode_services(dom, services, &ids, groups, plans, &mut HashMap::new())?;
+    let (bytes, replacement, _) = pending.finish()?;
+    assert!(replacement.batches.len() > 1);
+    assert_eq!(
+        replacement.plan.aliases.len(),
+        replacement.batches.len() - 1
+    );
+    for alias in &replacement.plan.aliases {
+        assert_eq!(
+            replacement.plan.classes[alias.class_index as usize].name,
+            "Folder"
+        );
+        assert_eq!(alias.source_ordinal, 0);
+    }
+    let serialized_count = replacement
+        .batches
+        .iter()
+        .map(|batch| {
+            u32::from_le_bytes(
+                bytes[batch.bytes.start + 20..batch.bytes.start + 24]
+                    .try_into()
+                    .unwrap(),
+            ) as usize
+        })
+        .sum::<usize>();
+    // Each batch references Workspace and (after the first) the same Bulk.
+    assert_eq!(
+        serialized_count,
+        ids.len() + replacement.batches.len() * 2 - 1
+    );
+    assert_eq!(
+        replacement
+            .plan
+            .classes
+            .iter()
+            .find(|class| class.name == "Part")
+            .unwrap()
+            .count as usize,
+        count
+    );
+    assert_eq!(groups.len(), 1);
+    let identities = groups[0].instance_identities.as_ref().unwrap();
+    let rows = base64::decode(&identities.nodes)?;
+    assert_eq!(rows.len(), ids.len() * 20);
+    for (index, row) in rows.as_chunks::<20>().0.iter().enumerate() {
+        let word =
+            |offset| u32::from_le_bytes(row[offset..offset + 4].try_into().unwrap()) as usize;
+        let (name, class, id) = if index == 0 {
+            ("Bulk", "Folder", "editor:bulk".to_string())
+        } else {
+            (
+                names[index - 1].as_str(),
+                "Part",
+                format!("editor:part{}", index - 1),
+            )
+        };
+        assert_eq!(word(0), usize::from(index != 0));
+        assert_eq!(word(4), 1);
+        assert_eq!(identities.strings[word(8)], name);
+        assert_eq!(identities.strings[word(12)], class);
+        assert_eq!(identities.strings[word(16)], id);
     }
     Ok(())
 }

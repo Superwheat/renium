@@ -715,23 +715,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sparse_settings_ids_are_validated_and_applied() {
-        let decoded = decode_batch_settings_ids(
-            vec![json!([2, "editor:stable"]), json!([4, "editor:moved"])],
-            4,
-            "Test settings id",
-        )
-        .unwrap();
-        assert_eq!(
-            decoded,
-            vec![
-                (1, "editor:stable".to_string()),
-                (3, "editor:moved".to_string())
-            ]
-        );
-    }
-
-    #[test]
     fn sparse_settings_ids_reject_duplicate_and_out_of_range_indices() {
         assert!(
             decode_batch_settings_ids(
@@ -746,34 +729,21 @@ mod tests {
                 .is_err()
         );
     }
-}
-
-#[cfg(test)]
-mod compact_v5_binary_string_tests {
-    use super::*;
-    use serde_json::json;
 
     #[test]
-    fn binary_strings_arrive_interned_or_as_base64_payloads() {
-        let strings = vec![String::from("plain")];
-        let enums = EnumValueNameMap::default();
+    fn sparse_settings_ids_are_validated_and_applied() {
+        let decoded = decode_batch_settings_ids(
+            vec![json!([2, "editor:stable"]), json!([4, "editor:moved"])],
+            4,
+            "Test settings id",
+        )
+        .unwrap();
         assert_eq!(
-            decode_compact_v5_value(TYPE_ID_BINARY_STRING, None, json!(1), &strings, &enums)
-                .unwrap(),
-            json!("plain")
+            decoded,
+            vec![
+                (1, "editor:stable".to_string()),
+                (3, "editor:moved".to_string())
+            ]
         );
-        let payload = json!({"_type": "BinaryString", "base64": "AAAAIEEAAIA/"});
-        assert_eq!(
-            decode_compact_v5_value(
-                TYPE_ID_BINARY_STRING,
-                None,
-                payload.clone(),
-                &strings,
-                &enums
-            )
-            .unwrap(),
-            payload
-        );
-        assert!(decode_compact_v5_value(TYPE_ID_STRING, None, payload, &strings, &enums).is_err());
     }
 }

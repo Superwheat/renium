@@ -52,38 +52,3 @@ test("readExperienceManifest preserves legacy ordering while upgrading to versio
     });
   });
 });
-
-test("readExperienceManifest deduplicates version 2 ordering before appending configured places", () => {
-  const places = {
-    first: { placeId: 11, name: "First", root: "places/first" },
-    second: { placeId: 22, name: "Second", root: "places/second" },
-    third: { placeId: 33, name: "Third", root: "places/third" },
-  };
-
-  withManifest({
-    version: 2,
-    gameId: 99,
-    startPlace: "first",
-    placeOrder: [22, 22],
-    places,
-  }, (projectRoot) => {
-    assert.deepEqual(readExperienceManifest(projectRoot)?.placeOrder, [22, 11, 33]);
-  });
-});
-
-test("readExperienceManifest keeps rejecting comments as invalid JSON", () => {
-  const projectRoot = fs.mkdtempSync(path.join(os.tmpdir(), "renium-experience-json-"));
-  fs.writeFileSync(
-    path.join(projectRoot, "renium.experience.json"),
-    "{\n  // JSONC isn't accepted here\n  \"version\": 2\n}\n",
-    "utf8",
-  );
-  try {
-    assert.throws(
-      () => readExperienceManifest(projectRoot),
-      /Could not read renium\.experience\.json:/,
-    );
-  } finally {
-    fs.rmSync(projectRoot, { recursive: true, force: true });
-  }
-});

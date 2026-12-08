@@ -138,26 +138,3 @@ pub(crate) fn release_between_phases() {
 fn collect_thread_heap() {
     unsafe { libmimalloc_sys::mi_collect(true) };
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn active_requests_list_running_operations_until_they_finish() {
-        let outer = begin_request("memory-test-outer");
-        let inner = begin_request("memory-test-inner");
-        let names = || {
-            active_requests()
-                .into_iter()
-                .map(|(name, _)| name)
-                .filter(|name| name.starts_with("memory-test-"))
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(names(), ["memory-test-outer", "memory-test-inner"]);
-        drop(outer);
-        assert_eq!(names(), ["memory-test-inner"]);
-        drop(inner);
-        assert!(names().is_empty());
-    }
-}

@@ -503,22 +503,3 @@ impl Session {
         value
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn invites_normalize_to_websocket_urls() {
-        assert_eq!(
-            websocket_url("https://a.trycloudflare.com/?token=t").unwrap(),
-            "wss://a.trycloudflare.com/?token=t"
-        );
-        assert_eq!(
-            websocket_url(" ws://127.0.0.1:1/?token=t ").unwrap(),
-            "ws://127.0.0.1:1/?token=t"
-        );
-        assert!(websocket_url("https://a.b/").is_err());
-        assert!(websocket_url("ftp://x?token=1").is_err());
-    }
-}

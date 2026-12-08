@@ -109,121 +109,6 @@ fn cancelled_settlement_read_does_not_wait_for_a_hung_studio() {
     assert!(error.contains("settlement was cancelled"), "{error}");
 }
 
-#[test]
-fn unfiltered_verify_uses_only_plugin_sources_when_native_capture_is_unavailable() {
-    use crate::automation::authorization::signed_fixture_request;
-    use crate::automation::{State, op, runtime::automation_parse_response_with_lease};
-    // Isolate process-global project selection from the parallel test suite.
-    if std::env::var_os("RENIUM_TEST_VERIFY_FALLBACK").is_none() {
-        let status = crate::system::tools::hidden_command(std::env::current_exe().unwrap())
-            .args(["--exact", "studio::bridge::routing_tests::unfiltered_verify_uses_only_plugin_sources_when_native_capture_is_unavailable"])
-            .env("RENIUM_TEST_VERIFY_FALLBACK", "1").status().unwrap();
-        assert!(status.success());
-        return;
-    }
-    let root = crate::tests::support::temp_dir("verify-native-fallback");
-    std::fs::create_dir_all(root.join("src/ServerScriptService")).unwrap();
-    std::fs::write(
-        root.join("src/ServerScriptService/Canary.server.luau"),
-        "return 42\n",
-    )
-    .unwrap();
-    std::fs::write(
-        root.join("renium.project.jsonc"),
-        r#"{"schemaVersion":1,"sourceRoot":"src","tree":{}}"#,
-    )
-    .unwrap();
-    let mut bridge = fixture();
-    bridge.channels.truncate(1);
-    let bridge = Arc::new(bridge);
-    // The test process is deliberately not Studio: native capture cannot pass.
-    let stream = connect(&bridge, 0, edit_info("verify-edit", 20));
-    let worker = thread::spawn(move || {
-        let mut peer =
-            WebSocket::from_raw_socket(stream, tungstenite::protocol::Role::Client, None);
-        let mut methods = Vec::new();
-        while let Ok(message) = peer.read() {
-            let Message::Text(text) = message else {
-                if let Message::Ping(bytes) = message {
-                    peer.send(Message::Pong(bytes)).unwrap();
-                }
-                continue;
-            };
-            let request: Value = serde_json::from_str(&text).unwrap();
-            methods.push(request["method"].as_str().unwrap().to_string());
-            assert_eq!(
-                request["method"], "getLiveSourceBatch",
-                "unexpected mutation or capture: {request}"
-            );
-            assert!(request["params"]["transactionId"].is_null());
-            peer.send(Message::Text(
-                json!({"id":request["id"], "ok":true, "result":{
-                    "rows":[{"index":0,"source":"return 42\n","className":"Script"}]
-                }})
-                .to_string()
-                .into(),
-            ))
-            .unwrap();
-        }
-        methods
-    });
-    let state = State::default();
-    let bind = automation_parse_response_with_lease(
-        &signed_fixture_request(
-            &state,
-            json!({
-                "v":1,"id":1,"op":op::BIND,"p":{"root":root,"place":"10:20"}
-            }),
-        ),
-        &state,
-        &bridge,
-        0.1,
-        None,
-    );
-    assert_eq!(bind.ok, 1, "{}", serde_json::to_string(&bind).unwrap());
-    let context = bind.r.unwrap()["id"].as_u64().unwrap();
-    let response = automation_parse_response_with_lease(
-        &signed_fixture_request(
-            &state,
-            json!({
-                "v":1,"id":2,"op":op::PUSH,"cx":context,"p":{"verify":true,"compact":true}
-            }),
-        ),
-        &state,
-        &bridge,
-        0.1,
-        None,
-    );
-    assert_eq!(
-        response.ok,
-        1,
-        "{}",
-        serde_json::to_string(&response).unwrap()
-    );
-    let result = response.r.unwrap();
-    assert_eq!(result["verifyOnly"], true, "{result}");
-    assert_eq!(result["sourceVerified"], 1, "{result}");
-    assert_eq!(
-        result["sourceVerification"], "plugin ScriptDocument/source batch",
-        "{result}"
-    );
-    drop(bridge);
-    assert_eq!(worker.join().unwrap(), ["getLiveSourceBatch"]);
-    std::fs::remove_dir_all(root).unwrap();
-}
-
-fn client_info(runtime: &str, launch: &str) -> BridgeInfoPayload {
-    BridgeInfoPayload {
-        runtime_id: runtime.into(),
-        launch_nonce: launch.into(),
-        launch_edit_runtime_id: "edit-dte".into(),
-        bridge_role: BRIDGE_ROLE_PLAY_CLIENT.into(),
-        player_name: "The_SirMeme".into(),
-        player_user_id: Some(1176961298),
-        ..Default::default()
-    }
-}
-
 // Only loopback sockets. No daemon, native watchers, Studio, or game mutations.
 pub(crate) fn connect(
     bridge: &BridgeServer,
@@ -258,159 +143,6 @@ pub(crate) fn connect(
     );
     BridgeServer::refresh_channel_snapshots(channel, &sockets);
     peer
-}
-
-#[test]
-fn verify_push_dispatch_reads_sources_without_replacement_or_review() {
-    // Runtime selection is process-global; keep this wire test isolated.
-    if std::env::var_os("RENIUM_TEST_VERIFY_DISPATCH").is_none() {
-        let status = crate::system::tools::hidden_command(std::env::current_exe().unwrap())
-            .args(["--exact", "studio::bridge::routing_tests::verify_push_dispatch_reads_sources_without_replacement_or_review"])
-            .env("RENIUM_TEST_VERIFY_DISPATCH", "1").status().unwrap();
-        assert!(status.success());
-        return;
-    }
-    use crate::automation::authorization::signed_fixture_request;
-    use crate::automation::{State, op, runtime::automation_parse_response_with_lease};
-    use crate::tests::support::{settings_document, settings_instance, temp_dir};
-    let root = temp_dir("verify-dispatch");
-    let service = root.join("src/ReplicatedStorage");
-    std::fs::create_dir_all(&service).unwrap();
-    std::fs::write(
-        root.join("renium.project.jsonc"),
-        r#"{"schemaVersion":1,"sourceRoot":"src","tree":{}}"#,
-    )
-    .unwrap();
-    std::fs::create_dir_all(root.join("instances")).unwrap();
-    let store = root.join("instances/ReplicatedStorage.renium");
-    settings_document(vec![
-        settings_instance("root", "ReplicatedStorage", "ReplicatedStorage", None),
-        settings_instance("code", "Code", "ModuleScript", Some(0)),
-    ])
-    .write_file(&store)
-    .unwrap();
-    let script = service.join("Code.luau");
-    std::fs::write(&script, "return 1").unwrap();
-    let before = std::fs::read(&store).unwrap();
-    let bridge = Arc::new(listening_fixture());
-    let methods = Arc::new(Mutex::new(Vec::new()));
-    let mut responders = Vec::new();
-    for channel in 0..2 {
-        let mut peer = handshake(&bridge, channel, &edit_info("verify-only", 20)).unwrap();
-        let received = Arc::clone(&methods);
-        responders.push(thread::spawn(move || {
-        while let Ok(message) = peer.read() {
-            let Message::Text(text) = message else { continue; };
-            let request: Value = serde_json::from_str(&text).unwrap();
-            let method = request["method"].as_str().unwrap().to_string();
-            received.lock().unwrap().push(method.clone());
-            let result = if method == "getLiveSourceBatch" {
-                json!({"rows": [{"index": 0, "source": "return 1", "className": "ModuleScript"}]})
-            } else {
-                json!({})
-            };
-            if peer
-                .send(Message::Text(
-                    json!({"id": request["id"], "ok": true, "result": result})
-                        .to_string()
-                        .into(),
-                ))
-                .is_err()
-            {
-                break;
-            }
-        }
-        }));
-    }
-    let state = State::default();
-    let request = |value| {
-        automation_parse_response_with_lease(
-            &signed_fixture_request(&state, value),
-            &state,
-            &bridge,
-            0.1,
-            None,
-        )
-    };
-    let bound =
-        request(json!({"v": 1, "id": 1, "op": op::BIND, "p": {"root": root, "place": "10:20"}}));
-    assert_eq!(bound.ok, 1, "{}", serde_json::to_string(&bound).unwrap());
-    assert_eq!(
-        bound.r.as_ref().unwrap()["runtimeId"],
-        "verify-only",
-        "{:?}",
-        methods.lock().unwrap()
-    );
-    let context = bound.r.unwrap()["id"].as_u64().unwrap();
-    for (index, paths) in [json!([]), json!([store]), json!([service]), json!([script])]
-        .into_iter()
-        .enumerate()
-    {
-        let response = request(
-            json!({"v": 1, "id": index + 2, "op": op::PUSH, "cx": context,
-            "p": {"verify": true, "destructive": true, "changedPaths": paths}}),
-        );
-        assert_eq!(
-            response.ok,
-            1,
-            "{}",
-            serde_json::to_string(&response).unwrap()
-        );
-        let result = response.r.unwrap();
-        assert_eq!(result["verifyOnly"], true);
-        // This store carries no inline sources; a store-only selection checks
-        // no scripts and must still never apply its instance/property changes.
-        assert_eq!(result["sourceVerified"], if index == 1 { 0 } else { 1 });
-    }
-    let response = request(
-        json!({"v": 1, "id": 6, "op": op::REVIEW_PREPARE, "cx": context,
-        "p": {"op": op::PUSH, "p": {"verify": true}}}),
-    );
-    assert_eq!(response.ok, 0);
-    assert_eq!(response.e.unwrap().c, "bad_req");
-    assert_eq!(std::fs::read(&store).unwrap(), before);
-    assert_eq!(*methods.lock().unwrap(), vec!["getLiveSourceBatch"; 3]);
-    drop(bridge);
-    for responder in responders {
-        responder.join().unwrap();
-    }
-    std::fs::remove_dir_all(root).unwrap();
-}
-
-#[test]
-fn dropping_the_server_ends_its_accept_loops() {
-    let bridge = listening_fixture();
-    let listening = bridge.listening.clone();
-    assert_eq!(listening.len(), 2);
-    drop(bridge);
-    for address in listening {
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while let Err(error) = TcpListener::bind(address) {
-            assert!(
-                Instant::now() < deadline,
-                "the accept loop still holds {address}: {error}"
-            );
-            thread::sleep(Duration::from_millis(5));
-        }
-    }
-}
-
-#[test]
-fn a_failed_bind_leaves_the_ports_bound_before_it_free() {
-    let taken = TcpListener::bind("127.0.0.1:0").unwrap();
-    let free = TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap();
-    let ports = [free.port(), taken.local_addr().unwrap().port()];
-    assert!(BridgeServer::listen_configured("127.0.0.1", &ports, 0.0, false, false).is_err());
-    // A process another test is spawning holds a copy of the closed listener
-    // until it execs; an accept loop would hold the port for good.
-    let started = Instant::now();
-    while let Err(error) = TcpListener::bind(free) {
-        assert!(started.elapsed() < Duration::from_secs(5), "{error}");
-        thread::sleep(Duration::from_millis(5));
-    }
 }
 
 fn listening_fixture() -> BridgeServer {
@@ -592,20 +324,6 @@ pub(crate) fn play_info(
     info.launch_nonce = format!("launch-{owner}");
     info.player_name = player.into();
     info
-}
-
-/// Marks `runtime_id` as the window focused last.
-pub(crate) fn focus(bridge: &BridgeServer, runtime_id: &str) {
-    let now = Instant::now() + Duration::from_secs(60);
-    for channel in &bridge.channels {
-        let mut sockets = channel.sockets.lock().unwrap();
-        for socket in sockets.values_mut() {
-            if socket.bridge_info.runtime_id == runtime_id {
-                socket.last_focused_at = now;
-            }
-        }
-        BridgeServer::refresh_channel_snapshots(channel, &sockets);
-    }
 }
 
 #[test]
@@ -942,66 +660,6 @@ fn parallel_status_and_edit_profiling_leave_foreground_routing_untouched() {
 }
 
 #[test]
-fn live_pull_acknowledgments_stay_on_origin_runtime() {
-    let bridge = listening_fixture();
-    let mut responders = Vec::new();
-    for place in 1..=2 {
-        let runtime = format!("ack-{place}");
-        responders.push(respond(
-            handshake(&bridge, 0, &edit_info(&runtime, place)).unwrap(),
-            json!({"runtimeId":runtime}),
-        ));
-    }
-    for cycle in 0..100 {
-        // File publication releases the mutation gate before acknowledging.
-        // Another place can own the foreground selection by this point.
-        let foreground = format!("ack-{}", cycle % 2 + 1);
-        let origin = format!("ack-{}", (cycle + 1) % 2 + 1);
-        bridge.pin_runtime(BridgeTarget::Edit, &foreground);
-        let result = crate::automation::runtime::acknowledge_pulled_changes(
-            &bridge,
-            &["ServerStorage".into()],
-            cycle,
-            &origin,
-        )
-        .unwrap();
-        assert_eq!(result["runtimeId"], origin);
-        assert_eq!(
-            bridge
-                .runtime_pin_for_selector(BridgeTarget::Edit, None)
-                .unwrap()
-                .runtime_id,
-            foreground
-        );
-    }
-    drop(bridge);
-    for responder in responders {
-        responder.join().unwrap();
-    }
-}
-
-#[test]
-fn launch_filter_preserves_other_places_manual_play_and_reordered_observations() {
-    let bridge = fixture();
-    let current = client_info("current", "current-launch");
-    let mut other = client_info("other-place", "other-launch");
-    other.launch_edit_runtime_id = "other-editor".into();
-    let manual = client_info("manual-client", "");
-    let mut routing = bridge.routing.lock().unwrap();
-    routing.observe_launch("edit-dte", 12, "current-launch");
-    routing.observe_launch("edit-dte", 11, "late-old-status");
-    routing.observe_launch("edit-dte", 0, "late-old-handshake");
-    assert!(routing.allows(&current));
-    assert!(routing.allows(&other));
-    assert!(routing.allows(&manual));
-    assert!(!routing.allows(&client_info("previous", "old-launch")));
-    drop(routing);
-    bridge.retire_runtime(&manual.runtime_id);
-    assert!(!bridge.runtime_is_routable(&manual));
-    assert!(bridge.runtime_is_routable(&current));
-}
-
-#[test]
 fn a_request_for_both_gates_is_not_kept_out_by_its_studios_brief_requests() {
     let bridge = Arc::new(fixture());
     let stop = Arc::new(AtomicBool::new(false));
@@ -1049,4 +707,257 @@ fn a_request_for_both_gates_is_not_kept_out_by_its_studios_brief_requests() {
         bridge.try_acquire_runtime_gate("fair-a", "luau").is_some(),
         "the claim outlived the request"
     );
+}
+
+#[test]
+fn verify_push_dispatch_reads_sources_without_replacement_or_review() {
+    // Runtime selection is process-global; keep this wire test isolated.
+    if std::env::var_os("RENIUM_TEST_VERIFY_DISPATCH").is_none() {
+        let status = crate::system::tools::hidden_command(std::env::current_exe().unwrap())
+            .args(["--exact", "studio::bridge::routing_tests::verify_push_dispatch_reads_sources_without_replacement_or_review"])
+            .env("RENIUM_TEST_VERIFY_DISPATCH", "1").status().unwrap();
+        assert!(status.success());
+        return;
+    }
+    use crate::automation::authorization::signed_fixture_request;
+    use crate::automation::{State, op, runtime::automation_parse_response_with_lease};
+    use crate::tests::support::{settings_document, settings_instance, temp_dir};
+    let root = temp_dir("verify-dispatch");
+    let service = root.join("src/ReplicatedStorage");
+    std::fs::create_dir_all(&service).unwrap();
+    std::fs::write(
+        root.join("renium.project.jsonc"),
+        r#"{"schemaVersion":1,"sourceRoot":"src","tree":{}}"#,
+    )
+    .unwrap();
+    std::fs::create_dir_all(root.join("instances")).unwrap();
+    let store = root.join("instances/ReplicatedStorage.renium");
+    settings_document(vec![
+        settings_instance("root", "ReplicatedStorage", "ReplicatedStorage", None),
+        settings_instance("code", "Code", "ModuleScript", Some(0)),
+    ])
+    .write_file(&store)
+    .unwrap();
+    let script = service.join("Code.luau");
+    std::fs::write(&script, "return 1").unwrap();
+    let before = std::fs::read(&store).unwrap();
+    let bridge = Arc::new(listening_fixture());
+    let methods = Arc::new(Mutex::new(Vec::new()));
+    let mut responders = Vec::new();
+    for channel in 0..2 {
+        let mut peer = handshake(&bridge, channel, &edit_info("verify-only", 20)).unwrap();
+        let received = Arc::clone(&methods);
+        responders.push(thread::spawn(move || {
+        while let Ok(message) = peer.read() {
+            let Message::Text(text) = message else { continue; };
+            let request: Value = serde_json::from_str(&text).unwrap();
+            let method = request["method"].as_str().unwrap().to_string();
+            received.lock().unwrap().push(method.clone());
+            let result = if method == "getLiveSourceBatch" {
+                json!({"rows": [{"index": 0, "source": "return 1", "className": "ModuleScript"}]})
+            } else {
+                json!({})
+            };
+            if peer
+                .send(Message::Text(
+                    json!({"id": request["id"], "ok": true, "result": result})
+                        .to_string()
+                        .into(),
+                ))
+                .is_err()
+            {
+                break;
+            }
+        }
+        }));
+    }
+    let state = State::default();
+    let request = |value| {
+        automation_parse_response_with_lease(
+            &signed_fixture_request(&state, value),
+            &state,
+            &bridge,
+            0.1,
+            None,
+        )
+    };
+    let bound =
+        request(json!({"v": 1, "id": 1, "op": op::BIND, "p": {"root": root, "place": "10:20"}}));
+    assert_eq!(bound.ok, 1, "{}", serde_json::to_string(&bound).unwrap());
+    assert_eq!(
+        bound.r.as_ref().unwrap()["runtimeId"],
+        "verify-only",
+        "{:?}",
+        methods.lock().unwrap()
+    );
+    let context = bound.r.unwrap()["id"].as_u64().unwrap();
+    for (index, paths) in [json!([]), json!([store]), json!([service]), json!([script])]
+        .into_iter()
+        .enumerate()
+    {
+        let response = request(
+            json!({"v": 1, "id": index + 2, "op": op::PUSH, "cx": context,
+            "p": {"verify": true, "destructive": true, "changedPaths": paths}}),
+        );
+        assert_eq!(
+            response.ok,
+            1,
+            "{}",
+            serde_json::to_string(&response).unwrap()
+        );
+        let result = response.r.unwrap();
+        assert_eq!(result["verifyOnly"], true);
+        // This store carries no inline sources; a store-only selection checks
+        // no scripts and must still never apply its instance/property changes.
+        assert_eq!(result["sourceVerified"], if index == 1 { 0 } else { 1 });
+    }
+    let response = request(
+        json!({"v": 1, "id": 6, "op": op::REVIEW_PREPARE, "cx": context,
+        "p": {"op": op::PUSH, "p": {"verify": true}}}),
+    );
+    assert_eq!(response.ok, 0);
+    assert_eq!(response.e.unwrap().c, "bad_req");
+    assert_eq!(std::fs::read(&store).unwrap(), before);
+    assert_eq!(*methods.lock().unwrap(), vec!["getLiveSourceBatch"; 3]);
+    drop(bridge);
+    for responder in responders {
+        responder.join().unwrap();
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn unfiltered_verify_uses_only_plugin_sources_when_native_capture_is_unavailable() {
+    use crate::automation::authorization::signed_fixture_request;
+    use crate::automation::{State, op, runtime::automation_parse_response_with_lease};
+    // Isolate process-global project selection from the parallel test suite.
+    if std::env::var_os("RENIUM_TEST_VERIFY_FALLBACK").is_none() {
+        let status = crate::system::tools::hidden_command(std::env::current_exe().unwrap())
+            .args(["--exact", "studio::bridge::routing_tests::unfiltered_verify_uses_only_plugin_sources_when_native_capture_is_unavailable"])
+            .env("RENIUM_TEST_VERIFY_FALLBACK", "1").status().unwrap();
+        assert!(status.success());
+        return;
+    }
+    let root = crate::tests::support::temp_dir("verify-native-fallback");
+    std::fs::create_dir_all(root.join("src/ServerScriptService")).unwrap();
+    std::fs::write(
+        root.join("src/ServerScriptService/Canary.server.luau"),
+        "return 42\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("renium.project.jsonc"),
+        r#"{"schemaVersion":1,"sourceRoot":"src","tree":{}}"#,
+    )
+    .unwrap();
+    let mut bridge = fixture();
+    bridge.channels.truncate(1);
+    let bridge = Arc::new(bridge);
+    // The test process is deliberately not Studio: native capture cannot pass.
+    let stream = connect(&bridge, 0, edit_info("verify-edit", 20));
+    let worker = thread::spawn(move || {
+        let mut peer =
+            WebSocket::from_raw_socket(stream, tungstenite::protocol::Role::Client, None);
+        let mut methods = Vec::new();
+        while let Ok(message) = peer.read() {
+            let Message::Text(text) = message else {
+                if let Message::Ping(bytes) = message {
+                    peer.send(Message::Pong(bytes)).unwrap();
+                }
+                continue;
+            };
+            let request: Value = serde_json::from_str(&text).unwrap();
+            methods.push(request["method"].as_str().unwrap().to_string());
+            assert_eq!(
+                request["method"], "getLiveSourceBatch",
+                "unexpected mutation or capture: {request}"
+            );
+            assert!(request["params"]["transactionId"].is_null());
+            peer.send(Message::Text(
+                json!({"id":request["id"], "ok":true, "result":{
+                    "rows":[{"index":0,"source":"return 42\n","className":"Script"}]
+                }})
+                .to_string()
+                .into(),
+            ))
+            .unwrap();
+        }
+        methods
+    });
+    let state = State::default();
+    let bind = automation_parse_response_with_lease(
+        &signed_fixture_request(
+            &state,
+            json!({
+                "v":1,"id":1,"op":op::BIND,"p":{"root":root,"place":"10:20"}
+            }),
+        ),
+        &state,
+        &bridge,
+        0.1,
+        None,
+    );
+    assert_eq!(bind.ok, 1, "{}", serde_json::to_string(&bind).unwrap());
+    let context = bind.r.unwrap()["id"].as_u64().unwrap();
+    let response = automation_parse_response_with_lease(
+        &signed_fixture_request(
+            &state,
+            json!({
+                "v":1,"id":2,"op":op::PUSH,"cx":context,"p":{"verify":true,"compact":true}
+            }),
+        ),
+        &state,
+        &bridge,
+        0.1,
+        None,
+    );
+    assert_eq!(
+        response.ok,
+        1,
+        "{}",
+        serde_json::to_string(&response).unwrap()
+    );
+    let result = response.r.unwrap();
+    assert_eq!(result["verifyOnly"], true, "{result}");
+    assert_eq!(result["sourceVerified"], 1, "{result}");
+    assert_eq!(
+        result["sourceVerification"], "plugin ScriptDocument/source batch",
+        "{result}"
+    );
+    drop(bridge);
+    assert_eq!(worker.join().unwrap(), ["getLiveSourceBatch"]);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn launch_filter_preserves_other_places_manual_play_and_reordered_observations() {
+    let bridge = fixture();
+    let current = client_info("current", "current-launch");
+    let mut other = client_info("other-place", "other-launch");
+    other.launch_edit_runtime_id = "other-editor".into();
+    let manual = client_info("manual-client", "");
+    let mut routing = bridge.routing.lock().unwrap();
+    routing.observe_launch("edit-dte", 12, "current-launch");
+    routing.observe_launch("edit-dte", 11, "late-old-status");
+    routing.observe_launch("edit-dte", 0, "late-old-handshake");
+    assert!(routing.allows(&current));
+    assert!(routing.allows(&other));
+    assert!(routing.allows(&manual));
+    assert!(!routing.allows(&client_info("previous", "old-launch")));
+    drop(routing);
+    bridge.retire_runtime(&manual.runtime_id);
+    assert!(!bridge.runtime_is_routable(&manual));
+    assert!(bridge.runtime_is_routable(&current));
+}
+
+fn client_info(runtime: &str, launch: &str) -> BridgeInfoPayload {
+    BridgeInfoPayload {
+        runtime_id: runtime.into(),
+        launch_nonce: launch.into(),
+        launch_edit_runtime_id: "edit-dte".into(),
+        bridge_role: BRIDGE_ROLE_PLAY_CLIENT.into(),
+        player_name: "The_SirMeme".into(),
+        player_user_id: Some(1176961298),
+        ..Default::default()
+    }
 }

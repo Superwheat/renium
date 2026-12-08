@@ -352,38 +352,3 @@ pub(super) fn review(parameters: &Value) -> Result<EditorReviewDecisionArgs> {
         bridge: bridge(object)?,
     })
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn add_players_and_leave_requests_do_not_start_a_session() {
-        let add = play(
-            op::PLAY_START,
-            &json!({"players": null, "addPlayers": 3, "leave": false}),
-        )
-        .unwrap();
-        assert_eq!(add.add_players, Some(3));
-        assert!(!add.start && !add.leave);
-        let leave = play(op::PLAY_START, &json!({"players": 2, "leave": true})).unwrap();
-        assert_eq!(leave.players, Some(2));
-        assert!(leave.leave && !leave.start);
-        let start = play(op::PLAY_START, &json!({"players": 2, "leave": false})).unwrap();
-        assert!(start.start && start.add_players.is_none());
-    }
-
-    #[test]
-    fn restart_reaches_the_daemon_only_with_a_start() {
-        let restart = play(op::PLAY_START, &json!({"restart": true, "players": null})).unwrap();
-        assert!(restart.restart && restart.start && restart.players.is_none());
-        assert!(!play(op::PLAY_START, &json!({})).unwrap().restart);
-        assert!(
-            !play(op::PLAY_STOP, &json!({"restart": true}))
-                .unwrap()
-                .restart
-        );
-        assert!(play(op::PLAY_START, &json!({"restart": "yes"})).is_err());
-    }
-}

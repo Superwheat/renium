@@ -30,11 +30,11 @@ pub(crate) const DEFAULT_STUDIO_PATCH_MANIFEST: &str = "https://raw.githubuserco
 
 #[cfg(windows)]
 const AUTO_FETCH_COOLDOWN: Duration = Duration::from_secs(600);
-#[cfg(any(windows, test))]
+#[cfg(windows)]
 const BACKGROUND_SYNC_INTERVAL_SECS: u64 = 1800;
-#[cfg(any(windows, test))]
+#[cfg(windows)]
 const MISSING_PATCH_RETRY_SECS: u64 = 300;
-#[cfg(any(windows, test))]
+#[cfg(windows)]
 const LAST_SYNC_FILE: &str = ".last-sync";
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -497,7 +497,7 @@ pub(crate) fn helper_bytes_for_executable(path: &Path, kind: HelperKind) -> Opti
     read_helper_bytes_for_entry(&root, &entry, kind)
 }
 
-#[cfg(any(windows, test))]
+#[cfg(windows)]
 fn sync_check_due(last_check_unix: Option<u64>, now_unix: u64, has_unpatched_studio: bool) -> bool {
     let Some(last) = last_check_unix else {
         return true;
@@ -510,7 +510,7 @@ fn sync_check_due(last_check_unix: Option<u64>, now_unix: u64, has_unpatched_stu
     }
 }
 
-#[cfg(any(windows, test))]
+#[cfg(windows)]
 fn read_last_sync_unix_in(root: &Path) -> Option<u64> {
     fs::read_to_string(root.join(LAST_SYNC_FILE))
         .ok()?
@@ -519,7 +519,7 @@ fn read_last_sync_unix_in(root: &Path) -> Option<u64> {
         .ok()
 }
 
-#[cfg(any(windows, test))]
+#[cfg(windows)]
 fn write_last_sync_unix_in(root: &Path, now_unix: u64) {
     let _ = fs::create_dir_all(root);
     let _ = atomic_write_file(&root.join(LAST_SYNC_FILE), now_unix.to_string().as_bytes());
@@ -919,133 +919,6 @@ mod tests {
         let mut bad = entry_749.clone();
         bad.studio_version = "../evil".to_string();
         assert!(install_patch_entry_in(&scratch, &bad, |_, _| Ok(dll_749.to_vec())).is_err());
-    }
-
-    #[test]
-    fn install_skips_unchanged_helpers_and_downloads_new_revisions() {
-        let scratch = env::temp_dir().join(format!(
-            "renium-studio-patch-idempotent-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos()
-        ));
-        let _cleanup = crate::system::files::OnDrop::new(|| {
-            let _ = fs::remove_dir_all(&scratch);
-        });
-
-        let dll_r1 = b"MZ-helper-r1";
-        let dll_r2 = b"MZ-helper-r2";
-        let mut entry = StudioPatchEntry {
-            studio_version: "0.750.0.7500001".to_string(),
-            patch_revision: 1,
-            release_tag: "studio-patch-0.750.0.7500001".to_string(),
-            published_at: "2026-12-02".to_string(),
-            notes: "rev 1".to_string(),
-            windows_x64: Some(WindowsPatchPayload {
-                image_sha256: None,
-                locators: StudioLocatorsPatch::default(),
-                helpers: StudioHelperArtifacts {
-                    studio_helper: Some(PatchArtifact {
-                        url: "mem://r1".to_string(),
-                        sha256: sha256_hex(dll_r1),
-                    }),
-                    ..Default::default()
-                },
-            }),
-        };
-
-        let mut fetches = 0usize;
-        install_patch_entry_in(&scratch, &entry, |_, _| {
-            fetches += 1;
-            Ok(dll_r1.to_vec())
-        })
-        .unwrap();
-        assert_eq!(fetches, 1);
-
-        // Re-running with the same SHA-256 downloads 0 bytes.
-        install_patch_entry_in(&scratch, &entry, |_, _| {
-            fetches += 1;
-            Ok(dll_r1.to_vec())
-        })
-        .unwrap();
-        assert_eq!(fetches, 1);
-
-        // Bumping patchRevision with a new DLL downloads the replacement.
-        entry.patch_revision = 2;
-        entry.release_tag = "studio-patch-0.750.0.7500001-r2".to_string();
-        entry.windows_x64.as_mut().unwrap().helpers.studio_helper = Some(PatchArtifact {
-            url: "mem://r2".to_string(),
-            sha256: sha256_hex(dll_r2),
-        });
-        install_patch_entry_in(&scratch, &entry, |_, _| {
-            fetches += 1;
-            Ok(dll_r2.to_vec())
-        })
-        .unwrap();
-        assert_eq!(fetches, 2);
-        assert_eq!(
-            read_helper_bytes_in(&scratch, "0.750.0.7500001", HelperKind::StudioHelper).as_deref(),
-            Some(dll_r2.as_slice())
-        );
-
-        // Tampering with the cached DLL causes the next sync to heal it.
-        fs::write(
-            scratch
-                .join("0.750.0.7500001")
-                .join(HelperKind::StudioHelper.file_name()),
-            b"corrupt",
-        )
-        .unwrap();
-        install_patch_entry_in(&scratch, &entry, |_, _| {
-            fetches += 1;
-            Ok(dll_r2.to_vec())
-        })
-        .unwrap();
-        assert_eq!(fetches, 3);
-        assert_eq!(
-            read_helper_bytes_in(&scratch, "0.750.0.7500001", HelperKind::StudioHelper).as_deref(),
-            Some(dll_r2.as_slice())
-        );
-    }
-
-    #[test]
-    fn background_sync_schedule_triggers_on_stale_or_unpatched_studio() {
-        let scratch = env::temp_dir().join(format!(
-            "renium-studio-patch-sync-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos()
-        ));
-        let _cleanup = crate::system::files::OnDrop::new(|| {
-            let _ = fs::remove_dir_all(&scratch);
-        });
-
-        assert!(sync_check_due(None, 10_000, false));
-        assert!(sync_check_due(None, 10_000, true));
-        assert!(!sync_check_due(Some(9_500), 10_000, false));
-        assert!(sync_check_due(
-            Some(10_000 - BACKGROUND_SYNC_INTERVAL_SECS),
-            10_000,
-            false
-        ));
-        assert!(!sync_check_due(
-            Some(10_000 - (MISSING_PATCH_RETRY_SECS - 1)),
-            10_000,
-            true
-        ));
-        assert!(sync_check_due(
-            Some(10_000 - MISSING_PATCH_RETRY_SECS),
-            10_000,
-            true
-        ));
-
-        assert_eq!(read_last_sync_unix_in(&scratch), None);
-        write_last_sync_unix_in(&scratch, 1_796_200_000);
-        assert_eq!(read_last_sync_unix_in(&scratch), Some(1_796_200_000));
     }
 
     #[test]

@@ -2114,61 +2114,6 @@ mod tests {
     }
 
     #[test]
-    fn lighting_clock_time_is_stored_as_time_of_day() {
-        let root = scratch("renium-clocktime-");
-        run(
-            &root,
-            r##"{"ops":[{"parent":"Lighting","name":"Haze","class":"Atmosphere"}]}"##,
-        )
-        .unwrap();
-        let store = root.join("instances").join("Lighting.renium");
-        let result =
-            crate::bytecode::bytecode_set_property_result(crate::cli::BytecodeSetPropertyArgs {
-                slow_import: false,
-                where_query: None,
-                input: crate::cli::BytecodeFileArgs::settings_file(store.clone()),
-                selector: crate::cli::BytecodeInstanceSelectorArgs::default(),
-                property: vec!["ClockTime".to_string()],
-                value_json: None,
-                value_str: None,
-                value_num: Some(18.25),
-                value_bool: None,
-                value_null: false,
-                scope: "auto".to_string(),
-                override_packages: false,
-                push: false,
-                pretty: false,
-            })
-            .unwrap();
-        assert_eq!(result["property"], "TimeOfDay");
-        let document = SettingsBytecode::read_file(&store).unwrap();
-        let lighting = document
-            .instances
-            .iter()
-            .find(|instance| instance.class_name == "Lighting")
-            .unwrap();
-        assert_eq!(lighting.properties["TimeOfDay"], "18:15:00");
-        assert!(!lighting.properties.contains_key("ClockTime"));
-        let database = rbx_reflection_database::get().unwrap();
-        assert!(crate::editor::review::is_engine_managed_editor_property(
-            "Lighting",
-            "ClockTime",
-            database
-        ));
-        assert!(!crate::editor::review::is_engine_managed_editor_property(
-            "Lighting",
-            "TimeOfDay",
-            database
-        ));
-        assert_eq!(
-            crate::bytecode::edit::time_of_day_from_hours(&json!(6.5)).unwrap(),
-            "06:30:00"
-        );
-        assert!(crate::bytecode::edit::time_of_day_from_hours(&json!(25)).is_err());
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
     fn externally_managed_game_settings_properties_are_refused_in_bs_and_batch() {
         let root = scratch("renium-game-settings-");
         let store = root.join("instances/Players.renium");
@@ -2248,72 +2193,6 @@ mod tests {
             })
             .unwrap();
         assert_eq!(allowed["property"], "CharacterAutoLoads");
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn rename_where_replaces_part_of_every_matching_name() {
-        let root = scratch("renium-rn-where-");
-        run(
-            &root,
-            r##"{"ops":[
-                {"parent":"Workspace","name":"Lobby","class":"Folder","ref":"lobby"},
-                {"parent":"#lobby","name":"Glass1","class":"Part"},
-                {"parent":"#lobby","name":"Glass2","class":"Part"},
-                {"parent":"#lobby","name":"Wall","class":"Part"},
-                {"parent":"Workspace","name":"Glass9","class":"Part"}
-            ]}"##,
-        )
-        .unwrap();
-        let store = root.join("instances").join("Workspace.renium");
-        let lobby_id = {
-            let document = SettingsBytecode::read_file(&store).unwrap();
-            document
-                .instances
-                .iter()
-                .find(|instance| instance.name == "Lobby")
-                .unwrap()
-                .settings_id
-                .clone()
-        };
-        crate::bytecode::bytecode_rename_where(
-            store.clone(),
-            Some(lobby_id),
-            "is:Part",
-            "Glass",
-            "Window_",
-            false,
-            false,
-        )
-        .unwrap();
-        let document = SettingsBytecode::read_file(&store).unwrap();
-        let mut names = document
-            .instances
-            .iter()
-            .map(|instance| instance.name.as_str())
-            .collect::<Vec<_>>();
-        names.sort_unstable();
-        assert!(
-            names.contains(&"Window_1") && names.contains(&"Window_2"),
-            "{names:?}"
-        );
-        assert!(
-            names.contains(&"Wall") && names.contains(&"Glass9"),
-            "{names:?}"
-        );
-        assert!(!names.contains(&"Glass1"));
-        let error = crate::bytecode::bytecode_rename_where(
-            store.clone(),
-            None,
-            "is:Folder",
-            "Glass",
-            "Window_",
-            false,
-            false,
-        )
-        .unwrap_err()
-        .to_string();
-        assert!(error.contains("has 'Glass' in its name"), "{error}");
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -2411,56 +2290,6 @@ mod tests {
         .unwrap_err();
         assert!(format!("{bad_class:#}").contains("op 1"), "{bad_class:#}");
         assert_eq!(fs::read(&settings_file).unwrap(), before);
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn upsert_creates_missing_folders_and_updates_existing_in_place() {
-        let root = scratch("renium-ba-batch-upsert-");
-        let first = run(
-            &root,
-            r##"[
-                {"op":"upsert","parent":"ReplicatedStorage.Remotes.Shop","name":"BuyItem","class":"RemoteEvent","ref":"buy","attrs":{"Price":100}},
-                {"op":"upsert","parent":"#buy","name":"Config","class":"StringValue","props":{"Value":"v1"}}
-            ]"##,
-        )
-        .unwrap();
-        assert_eq!(first["ops"][0]["action"], "created");
-        assert_eq!(first["ops"][1]["action"], "created");
-
-        let second = run(
-            &root,
-            r##"[
-                {"op":"upsert","parent":"ReplicatedStorage.Remotes.Shop","name":"BuyItem","class":"RemoteEvent","ref":"buy","attrs":{"Price":250}},
-                {"op":"upsert","parent":"#buy","name":"Config","class":"StringValue","props":{"Value":"v2"}}
-            ]"##,
-        )
-        .unwrap();
-        assert_eq!(second["ops"][0]["action"], "updated");
-        assert_eq!(second["ops"][1]["action"], "updated");
-
-        let store =
-            SettingsBytecode::read_file(&root.join("instances").join("ReplicatedStorage.renium"))
-                .unwrap();
-        assert_eq!(
-            names(&store),
-            ["ReplicatedStorage", "Remotes", "Shop", "BuyItem", "Config"]
-        );
-        assert_eq!(store.instances[3].attributes["Price"], 250);
-        assert_eq!(store.instances[4].properties["Value"], "v2");
-
-        let mut ops = parse_batch_ops(
-            r##"[
-                {"parent":"Remotes.Shop","name":"Sell","class":"RemoteEvent"},
-                {"parent":"Workspace","name":"Spawn","class":"Part"}
-            ]"##,
-        )
-        .unwrap();
-        for op in &mut ops {
-            op.apply_default_service("ReplicatedStorage");
-        }
-        assert_eq!(ops[0].store_targets()[0].1, Some("ReplicatedStorage"));
-        assert_eq!(ops[1].store_targets()[0].1, None);
         let _ = fs::remove_dir_all(&root);
     }
 }

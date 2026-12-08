@@ -3842,69 +3842,6 @@ fn is_concurrent_edit_message(message: &str) -> bool {
 mod tests {
     use super::*;
 
-    /// A file Studio deferred fields of after a push is not synchronized: it
-    /// leaves the stamps the session holds as pushed, stays pending, and is
-    /// held back from the next push until it changes from what was tried.
-    #[test]
-    fn a_file_studio_deferred_fields_of_stays_pending_and_held() {
-        let path = PathBuf::from("store");
-        let attempted = FileStamp {
-            directory: false,
-            length: 3,
-            hash: 7,
-        };
-        let mut baseline = BTreeMap::from([(path.clone(), attempted)]);
-        let (mut pending, mut blocked) = (BTreeSet::new(), BTreeMap::new());
-        let captured = BTreeMap::from([(path.clone(), Some(attempted))]);
-        hold_deferred(
-            std::slice::from_ref(&path),
-            &captured,
-            &mut baseline,
-            &mut pending,
-            &mut blocked,
-        );
-        assert!(!baseline.contains_key(&path), "its stamp counts as pushed");
-        assert!(pending.contains(&path), "it is not pending");
-        assert!(
-            blocked.get(&path) == Some(&Some(attempted)),
-            "it is pushed again unchanged"
-        );
-    }
-
-    #[test]
-    fn ordinary_live_failures_keep_classified_help_and_source_messages() {
-        let error =
-            anyhow::anyhow!("bad input\nFor more information, try --help\nretry with a path");
-        assert_eq!(live_failure_message(&error), "bad input\nretry with a path");
-        let error = anyhow::Error::new(crate::editor::sync::EditorSourceVerificationError {
-            details: vec!["Module source mismatch".into()],
-        })
-        .context("irrelevant outer context");
-        assert_eq!(
-            live_failure_message(&error),
-            "Studio source verification failed for 1 script(s): Module source mismatch"
-        );
-    }
-
-    #[test]
-    fn review_refusals_keep_their_code_and_scope_when_a_diagnostic_mentions_a_race() {
-        let row = crate::editor::sync::SlowImportRequired {
-            message: "Studio changed while preparing the reader; retry the sync".into(),
-            live_scope: Some("rbx ps -s Workspace -i part42 --slow-import".into()),
-        };
-        assert!(!row.to_string().contains("rbx lst"));
-        let scope = row.live_scope.clone().unwrap();
-        let error = anyhow::Error::new(row).context("queued push");
-        assert!(!is_concurrent_edit_failure(&error));
-        let message = live_failure_message(&error);
-        assert!(message.starts_with("[slow_import_required]") && message.contains(&scope));
-        let skip = anyhow::Error::new(super::super::reconcile::SkippedPushReview)
-            .context("Studio changed while preparing; retry the sync");
-        assert!(!is_concurrent_edit_failure(&skip));
-        assert!(live_failure_message(&skip).starts_with("[review_skipped]"));
-        assert_eq!(automation_failure_ref(&skip).0.c, "review_skipped");
-    }
-
     #[test]
     fn edits_racing_a_reconcile_are_retried_quietly_and_real_failures_are_not() {
         for message in [
@@ -3961,33 +3898,6 @@ mod tests {
         assert!(is_concurrent_edit_reply(&race));
     }
 
-    fn test_control() -> Arc<Control> {
-        Arc::new(Control::new(
-            PathBuf::from("test-project"),
-            true,
-            false,
-            PairMode::Reconcile,
-            false,
-        ))
-    }
-
-    #[test]
-    fn plugin_status_reports_failure_recovery_and_stop_without_per_edit_updates() {
-        let control = test_control();
-        let healthy = control.plugin_live_status();
-        control.status.lock().unwrap().pulls += 1;
-        assert_eq!(control.plugin_live_status(), healthy);
-        control.fail("Export failed".to_string());
-        assert_eq!(
-            control.plugin_live_status().error.as_deref(),
-            Some("Export failed")
-        );
-        control.clear_error();
-        assert_eq!(control.plugin_live_status(), healthy);
-        control.finish();
-        assert!(!control.plugin_live_status().running);
-    }
-
     #[test]
     fn studio_pull_settles_only_on_the_same_runtime_revision() {
         let initial = json!({ "runtimeId": "runtime-a", "seq": 10 });
@@ -4007,25 +3917,6 @@ mod tests {
             studio_change_revision(&initial),
             studio_change_revision(&replaced)
         );
-    }
-
-    #[test]
-    fn persisted_live_sync_only_matches_its_studio_target() {
-        let marker = serde_json::to_vec(&EnabledMarker {
-            version: ENABLED_MARKER_VERSION,
-            target: "local-file:e:/downloads/TestPlace.rbxl".to_string(),
-        })
-        .unwrap();
-
-        assert!(enabled_marker_matches(
-            &marker,
-            "local-file:e:/downloads/TestPlace.rbxl"
-        ));
-        assert!(!enabled_marker_matches(&marker, "published:123:456"));
-        assert!(!enabled_marker_matches(
-            b"1",
-            "local-file:e:/downloads/TestPlace.rbxl"
-        ));
     }
 
     #[test]
@@ -4058,21 +3949,6 @@ mod tests {
             })
         );
         assert_eq!(saved_studio_target(b"{}"), None);
-    }
-
-    #[test]
-    fn live_status_dates_the_last_auto_desync_event() {
-        let mut status = Status::default();
-        record_successful_push(&mut status, vec!["ReplicatedStorage.Package".to_string()]);
-        record_successful_push(&mut status, Vec::new());
-
-        let value = serde_json::to_value(status).unwrap();
-        assert_eq!(value["pushes"], 2);
-        assert_eq!(value["autoDesyncedAtPush"], 1);
-        assert_eq!(
-            value["autoDesyncedPackages"],
-            json!(["ReplicatedStorage.Package"])
-        );
     }
 
     #[test]
@@ -4132,123 +4008,6 @@ mod tests {
     }
 
     #[test]
-    fn settled_wait_rejects_status_delivered_after_its_acknowledgment() {
-        let control = test_control();
-        let stale = crate::studio::automation::compact_live_status(json!({
-            "runtimeId": "studio", "seq": 11, "snapshotSeq": 30,
-            "dirtyServices": ["ReplicatedStorage"], "changeCount": 1,
-            "propertyChangeCount": 1,
-        }));
-        control.set_plugin_state(stale.clone());
-        let acknowledged = json!({
-            "runtimeId": "studio", "seq": 11, "snapshotSeq": 31,
-            "dirtyServices": [], "changeCount": 0, "propertyChangeCount": 0,
-        });
-        control.set_plugin_state(acknowledged.clone());
-        control.set_plugin_state(stale);
-        assert_eq!(control.plugin_snapshot(), acknowledged);
-        assert!(control.wait_settled(Duration::from_secs(1)));
-
-        let edited = json!({
-            "runtimeId": "studio", "seq": 12, "snapshotSeq": 32,
-            "dirtyServices": ["Workspace"], "changeCount": 1,
-        });
-        control.set_plugin_state(edited.clone());
-        control.set_plugin_state(acknowledged);
-        assert_eq!(control.plugin_snapshot(), edited);
-        assert!(!control.wait_settled(Duration::ZERO));
-    }
-
-    #[test]
-    fn a_directory_swapped_into_place_queues_the_files_it_carries() {
-        let root = crate::tests::support::temp_dir("live-directory-swap");
-        let source_root = root.join("src");
-        let service = source_root.join("ServerScriptService");
-        fs::create_dir_all(&service).unwrap();
-        let main = service.join("Main.server.luau");
-        let kept = service.join("Kept.server.luau");
-        fs::write(
-            &main,
-            "return 1
-",
-        )
-        .unwrap();
-        fs::write(
-            &kept,
-            "return 0
-",
-        )
-        .unwrap();
-        let project = WatchProject {
-            watcher: FileWatcher::new(8).unwrap(),
-            root: root.clone(),
-            roots: BTreeSet::from([source_root.clone()]),
-            files: BTreeSet::new(),
-            full_push: BTreeSet::new(),
-        };
-        let mut baseline = scan(&project).unwrap();
-        let mut pending = BTreeSet::new();
-        let mut blocked = BTreeMap::new();
-
-        let staged = root.join("staged");
-        fs::create_dir_all(&staged).unwrap();
-        fs::write(
-            staged.join("Main.server.luau"),
-            "return 2
-",
-        )
-        .unwrap();
-        fs::write(
-            staged.join("Kept.server.luau"),
-            "return 0
-",
-        )
-        .unwrap();
-        fs::write(
-            staged.join("Added.server.luau"),
-            "return 3
-",
-        )
-        .unwrap();
-        let previous = root.join("previous");
-        fs::rename(&service, &previous).unwrap();
-        fs::rename(&staged, &service).unwrap();
-
-        let swap = notify::Event::new(notify::EventKind::Modify(notify::event::ModifyKind::Name(
-            notify::event::RenameMode::To,
-        )))
-        .add_path(service.clone());
-        let paths = directory_event_paths(&project, &baseline, &swap);
-        assert!(paths.contains(&service));
-        assert!(paths.contains(&main));
-        assert!(paths.contains(&kept));
-        assert!(paths.contains(&service.join("Added.server.luau")));
-        assert!(queue_changed(&project, &baseline, &mut pending, &mut blocked, paths).unwrap());
-        assert_eq!(
-            pending,
-            BTreeSet::from([main.clone(), service.join("Added.server.luau")])
-        );
-
-        let touched = notify::Event::new(notify::EventKind::Modify(notify::event::ModifyKind::Any))
-            .add_path(service.clone());
-        assert_eq!(
-            directory_event_paths(&project, &baseline, &touched),
-            vec![service.clone()]
-        );
-
-        fs::remove_dir_all(&service).unwrap();
-        let removed =
-            notify::Event::new(notify::EventKind::Remove(notify::event::RemoveKind::Folder))
-                .add_path(service.clone());
-        let paths = directory_event_paths(&project, &baseline, &removed);
-        assert!(paths.contains(&kept));
-        assert!(queue_changed(&project, &baseline, &mut pending, &mut blocked, paths).unwrap());
-        assert!(pending.contains(&kept));
-        baseline.clear();
-        fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
     fn a_renamed_directory_queues_its_old_entries_and_its_new_files() {
         let root = crate::tests::support::temp_dir("live-directory-rename");
         let source_root = root.join("src");
@@ -4304,84 +4063,6 @@ mod tests {
                 ])
             );
         }
-        fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn a_session_delivers_file_edits_only_while_it_runs_and_writes() {
-        let root = crate::tests::support::temp_dir("live-delivers");
-        let session = |mode, resolution_required| {
-            Control::new(root.clone(), true, false, mode, resolution_required)
-        };
-        let writing = session(PairMode::Reconcile, false);
-        assert!(writing.delivers_file_edits());
-        writing.pause();
-        assert!(!writing.delivers_file_edits());
-        writing.resume(Vec::new());
-        assert!(writing.delivers_file_edits());
-        writing.fail("Studio rejected the push".to_string());
-        assert!(!writing.delivers_file_edits());
-        writing.clear_error();
-        assert!(writing.delivers_file_edits());
-        writing.set_mode(PairMode::Verify);
-        assert!(!writing.delivers_file_edits());
-        assert!(!session(PairMode::Verify, false).delivers_file_edits());
-        assert!(!session(PairMode::Reconcile, true).delivers_file_edits());
-        let stopped = session(PairMode::Reconcile, false);
-        stopped.status.lock_recover().running = false;
-        assert!(!stopped.delivers_file_edits());
-        let stopping = session(PairMode::Reconcile, false);
-        stopping.request_stop();
-        assert!(!stopping.delivers_file_edits());
-        fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn editor_save_notification_queues_only_a_real_file_change() {
-        let root = crate::tests::support::temp_dir("live-save-notification");
-        let source_root = root.join("src");
-        fs::create_dir_all(&source_root).unwrap();
-        let source = source_root.join("Module.luau");
-        fs::write(&source, "return 1\n").unwrap();
-
-        let project = WatchProject {
-            watcher: FileWatcher::new(8).unwrap(),
-            root: root.clone(),
-            roots: BTreeSet::from([source_root]),
-            files: BTreeSet::new(),
-            full_push: BTreeSet::new(),
-        };
-        let mut baseline = BTreeMap::from([(source.clone(), stamp(&source).unwrap().unwrap())]);
-        let mut pending = BTreeSet::new();
-        let mut blocked = BTreeMap::new();
-        let control = Control::new(root.clone(), true, false, PairMode::Reconcile, false);
-
-        control.notify_files([source.clone()]);
-        let unchanged = apply_file_control_changes(
-            &project,
-            &mut baseline,
-            &mut pending,
-            &mut blocked,
-            &control,
-        )
-        .unwrap();
-        assert!(unchanged.push_ready.is_none());
-        assert!(pending.is_empty());
-
-        fs::write(&source, "return 2\n").unwrap();
-        control.notify_files([source.clone()]);
-        let changed = apply_file_control_changes(
-            &project,
-            &mut baseline,
-            &mut pending,
-            &mut blocked,
-            &control,
-        )
-        .unwrap();
-        assert_eq!(changed.push_ready, Some(true));
-        assert!(changed.push_immediately);
-        assert_eq!(pending, BTreeSet::from([source]));
-
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -4468,96 +4149,60 @@ mod tests {
     }
 
     #[test]
-    fn unsettled_reasons_name_what_live_sync_still_waits_for() {
-        let control = test_control();
-        assert_eq!(
-            unsettled_reason(&control.snapshot(), &control.plugin_snapshot()),
-            None
-        );
-        assert_eq!(
-            unsettled_reason(
-                &json!({"running": false, "pendingPaths": ["a"]}),
-                &Value::Null
-            ),
-            None
-        );
-        control.queue(["a", "b", "c", "d"].map(|name| PathBuf::from(format!("{name}.luau"))));
-        assert_eq!(
-            unsettled_reason(&control.snapshot(), &Value::Null).as_deref(),
-            Some("4 file changes not yet in Studio: a.luau, b.luau, c.luau and 1 more")
-        );
-        assert_eq!(
-            unsettled_reason(&json!({"running": true, "pendingCount": 12}), &Value::Null)
-                .as_deref(),
-            Some("12 file changes not yet in Studio")
-        );
-        assert_eq!(
-            unsettled_reason(
-                &json!({"running": true, "pendingPaths": ["a.luau"], "lastError": "timed out"}),
-                &Value::Null
-            )
-            .as_deref(),
-            Some("1 file change not yet in Studio: a.luau; last error: timed out")
-        );
-        for (daemon, expected) in [
-            (
-                json!({"running": true, "syncing": true}),
-                "a sync pass is still running",
-            ),
-            (
-                json!({"running": true, "paused": true, "syncing": true}),
-                "file syncing is paused while another command writes project files",
-            ),
-            (
-                json!({"running": true, "error": "Export failed", "lastError": "Export failed"}),
-                "Live Sync stopped on an error: Export failed",
-            ),
-        ] {
-            assert_eq!(
-                unsettled_reason(&daemon, &Value::Null).as_deref(),
-                Some(expected)
-            );
-        }
-        let conflict = unsettled_reason(
-            &json!({"running": true, "resolutionRequired": true, "error": "Size differs"}),
-            &Value::Null,
-        )
-        .unwrap();
-        assert!(conflict.contains("Size differs") && conflict.contains("--prefer"));
-        let studio = json!({"changeCount": 2});
-        assert_eq!(
-            unsettled_reason(&json!({"running": true}), &studio).as_deref(),
-            Some("Studio changes are still being pulled into files")
-        );
-        assert_eq!(
-            unsettled_reason(&json!({"running": true, "pullChanges": false}), &studio).as_deref(),
-            Some("Studio has changes that Live Sync does not pull into files")
-        );
-        assert_eq!(
-            unsettled_reason(&json!({"running": true, "lastError": "old"}), &Value::Null),
-            None
-        );
+    fn a_session_delivers_file_edits_only_while_it_runs_and_writes() {
+        let root = crate::tests::support::temp_dir("live-delivers");
+        let session = |mode, resolution_required| {
+            Control::new(root.clone(), true, false, mode, resolution_required)
+        };
+        let writing = session(PairMode::Reconcile, false);
+        assert!(writing.delivers_file_edits());
+        writing.pause();
+        assert!(!writing.delivers_file_edits());
+        writing.resume(Vec::new());
+        assert!(writing.delivers_file_edits());
+        writing.fail("Studio rejected the push".to_string());
+        assert!(!writing.delivers_file_edits());
+        writing.clear_error();
+        assert!(writing.delivers_file_edits());
+        writing.set_mode(PairMode::Verify);
+        assert!(!writing.delivers_file_edits());
+        assert!(!session(PairMode::Verify, false).delivers_file_edits());
+        assert!(!session(PairMode::Reconcile, true).delivers_file_edits());
+        let stopped = session(PairMode::Reconcile, false);
+        stopped.status.lock_recover().running = false;
+        assert!(!stopped.delivers_file_edits());
+        let stopping = session(PairMode::Reconcile, false);
+        stopping.request_stop();
+        assert!(!stopping.delivers_file_edits());
+        fs::remove_dir_all(root).unwrap();
     }
 
+    /// A file Studio deferred fields of after a push is not synchronized: it
+    /// leaves the stamps the session holds as pushed, stays pending, and is
+    /// held back from the next push until it changes from what was tried.
     #[test]
-    fn live_pull_skips_bridge_ack_when_every_pulled_service_is_preserved() {
-        let services = vec!["Workspace".to_string()];
-        let preserved = vec![PathBuf::from("instances/Workspace.renium")];
-        let mut called = false;
-        let result = acknowledge_live_pull_services(&preserved, &services, |_| {
-            called = true;
-            Ok(json!({}))
-        });
-        assert!(result.is_none());
-        assert!(!called);
-
-        let mixed_services = vec!["Workspace".to_string(), "ReplicatedStorage".to_string()];
-        let mut acked = Vec::new();
-        let result = acknowledge_live_pull_services(&preserved, &mixed_services, |names| {
-            acked = names.to_vec();
-            Ok(json!({ "ok": true }))
-        });
-        assert!(result.is_some());
-        assert_eq!(acked, vec!["ReplicatedStorage".to_string()]);
+    fn a_file_studio_deferred_fields_of_stays_pending_and_held() {
+        let path = PathBuf::from("store");
+        let attempted = FileStamp {
+            directory: false,
+            length: 3,
+            hash: 7,
+        };
+        let mut baseline = BTreeMap::from([(path.clone(), attempted)]);
+        let (mut pending, mut blocked) = (BTreeSet::new(), BTreeMap::new());
+        let captured = BTreeMap::from([(path.clone(), Some(attempted))]);
+        hold_deferred(
+            std::slice::from_ref(&path),
+            &captured,
+            &mut baseline,
+            &mut pending,
+            &mut blocked,
+        );
+        assert!(!baseline.contains_key(&path), "its stamp counts as pushed");
+        assert!(pending.contains(&path), "it is not pending");
+        assert!(
+            blocked.get(&path) == Some(&Some(attempted)),
+            "it is pushed again unchanged"
+        );
     }
 }

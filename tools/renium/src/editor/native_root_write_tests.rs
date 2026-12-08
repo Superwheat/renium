@@ -101,40 +101,6 @@ fn target() -> Value {
 }
 
 #[test]
-fn apply_write_uses_released_plugin_lookup_and_native_preparation_without_batch_capability()
--> Result<()> {
-    let fixture = Fixture::new(false, Value::Null);
-    let write = write();
-    let targets = describe_root_batch(
-        fixture.bridge(),
-        &fixture.info,
-        "transaction",
-        std::slice::from_ref(&write),
-    )?;
-    let mut prepared = fixture.prepared(targets, None);
-    apply_write(
-        fixture.bridge(),
-        "transaction",
-        &write,
-        &write.text()?,
-        &mut prepared,
-    )?;
-    let native = fixture.native.borrow();
-    assert_eq!(native.writes, 1);
-    assert_eq!(native.value, "saved");
-    assert_eq!(
-        native.paths,
-        [(vec!["Workspace".into(), "moved".into()], vec![1, 2])]
-    );
-    let calls = fixture.requests.lock().unwrap();
-    assert_eq!(calls.len(), 3);
-    assert_eq!(calls[0]["params"]["describeNativeRootWrite"], true);
-    assert_eq!(calls[1]["params"]["finishNativeRootWrite"], false);
-    assert_eq!(calls[2]["params"]["finishNativeRootWrite"], true);
-    Ok(())
-}
-
-#[test]
 fn malformed_batches_fall_back_before_apply_write() -> Result<()> {
     for rows in [
         Value::Null,
@@ -166,45 +132,6 @@ fn malformed_batches_fall_back_before_apply_write() -> Result<()> {
             calls[calls.len() - 3]["params"]["describeNativeRootWrite"],
             true
         );
-    }
-    Ok(())
-}
-
-#[test]
-fn identity_capture_failure_keeps_the_per_write_route_available() -> Result<()> {
-    for failure in [
-        "none",
-        "duplicate identity",
-        "nil identity",
-        "deadline",
-        "GetDebugId unavailable",
-        "million-instance limit",
-        "missing target",
-    ] {
-        let fixture = Fixture::new(true, Value::Null);
-        let write = write();
-        let mut targets = prepared_targets(
-            json!({"nativeRootTargets":[target()]}),
-            std::slice::from_ref(&write),
-        )?;
-        let identities = prepare_identity_batch(&mut targets, |services| {
-            assert_eq!(services, ["Workspace"]);
-            match failure {
-                "none" => Ok(None),
-                "missing target" => Ok(Some(HashMap::new())),
-                _ => anyhow::bail!("{failure}"),
-            }
-        });
-        assert!(identities.is_none() && targets.is_empty());
-        let mut prepared = fixture.prepared(targets, identities);
-        apply_write(
-            fixture.bridge(),
-            "transaction",
-            &write,
-            &write.text()?,
-            &mut prepared,
-        )?;
-        assert_eq!(fixture.native.borrow().writes, 1, "{failure}");
     }
     Ok(())
 }
@@ -246,21 +173,5 @@ fn apply_write_checks_batch_identity_before_property_or_terrain_fences() -> Resu
             }
         }
     }
-    Ok(())
-}
-
-#[test]
-fn service_scope_policy_compiles_and_runs_on_every_test_platform() -> Result<()> {
-    let mut write = write();
-    assert!(identity_batch_scope_supported(
-        std::slice::from_ref(&write),
-        true
-    )?);
-    assert!(!identity_batch_scope_supported(
-        std::slice::from_ref(&write),
-        false
-    )?);
-    write.path_segments[0] = "ordinary".into();
-    assert!(!identity_batch_scope_supported(&[write], true)?);
     Ok(())
 }

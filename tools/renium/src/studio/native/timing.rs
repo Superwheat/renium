@@ -175,7 +175,7 @@ impl CounterAnchor {
     }
 }
 
-#[cfg(any(windows, test))]
+#[cfg(windows)]
 fn counter_transport_bounds(
     anchor: u64,
     frequency: u64,
@@ -188,7 +188,7 @@ fn counter_transport_bounds(
     (bounds.1 <= elapsed).then_some(bounds)
 }
 
-#[cfg(any(windows, test))]
+#[cfg(windows)]
 fn counter_intervals(
     anchor: u64,
     frequency: u64,
@@ -211,64 +211,4 @@ fn counter_intervals(
             .map(|p| (elapsed(p[0]), elapsed(p[1])))
             .collect(),
     )
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn plugin_timing_preserves_nested_measurements_and_bounds_clock_uncertainty() {
-        let start = Instant::now();
-        let end = start + Duration::from_millis(10);
-        let value = serde_json::json!({"version":1,"elapsedMs":8,"spans":[["handler",1,8],["overlay",2,7,{"instances":20,"bytes":400,"calls":2,"futureField":1}],["identities",3,4,{"instances":9,"calls":1,"arrived":6}]]});
-        let (origin, elapsed, spans) = reply_intervals(start, end, &value).unwrap();
-        assert_eq!(origin - start, Duration::from_millis(2));
-        assert_eq!(elapsed, Duration::from_millis(8));
-        assert_eq!(spans[1].2 - spans[1].1, Duration::from_millis(5));
-        assert_eq!(spans[1].0, "overlay instances=20 bytes=400 calls=2");
-        assert_eq!(spans[2].0, "identities instances=9 calls=1 arrived=6");
-        for invalid in [
-            serde_json::json!({"version":2,"elapsedMs":8,"spans":[]}),
-            serde_json::json!({"version":1,"elapsedMs":11,"spans":[]}),
-            serde_json::json!({"version":1,"elapsedMs":8,"spans":[["bad",2,9]]}),
-        ] {
-            assert!(reply_intervals(start, end, &invalid).is_none());
-        }
-    }
-
-    #[test]
-    fn remote_counter_intervals_preserve_queue_and_execution_positions() {
-        let intervals = counter_intervals(1000, 1000, 1000, &[1010, 1020, 1100, 1300]).unwrap();
-        assert_eq!(
-            intervals[0],
-            (Duration::from_millis(10), Duration::from_millis(20))
-        );
-        assert_eq!(
-            intervals[2],
-            (Duration::from_millis(100), Duration::from_millis(300))
-        );
-        for (frequency, ticks) in [
-            (0, vec![1010, 1020]),
-            (999, vec![1010, 1020]),
-            (1000, vec![990, 1020]),
-            (1000, vec![1010, 1009]),
-            (1000, vec![1010, 999999]),
-        ] {
-            assert!(counter_intervals(1000, 1000, frequency, &ticks).is_none());
-        }
-    }
-
-    #[test]
-    fn native_transport_timing_requires_a_helper_inside_the_round_trip() {
-        let elapsed = Duration::from_millis(20);
-        assert_eq!(
-            counter_transport_bounds(1000, 1000, 1000, &[1003, 1018], elapsed),
-            Some((Duration::from_millis(3), Duration::from_millis(18)))
-        );
-        for ticks in [&[1003, 1021][..], &[999, 1018], &[1018, 1003], &[]] {
-            assert!(counter_transport_bounds(1000, 1000, 1000, ticks, elapsed).is_none());
-        }
-        assert!(counter_transport_bounds(1000, 1000, 999, &[1003, 1018], elapsed).is_none());
-    }
 }

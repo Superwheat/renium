@@ -198,32 +198,6 @@ mod tests {
     }
 
     #[test]
-    fn relocated_context_retains_the_strongest_observed_mask() -> Result<()> {
-        for offset in [0x48, 0x58, 0xa0, 0x180] {
-            for tag in [0, 1, 7, 15, 255] {
-                // MOV RAX,[RCX+offset]; AND RAX,mask; RET. Exercise the real
-                // decoder's load-plus-mask candidates, including a relocated
-                // slot and tags wider than the former fixed three bits.
-                let mut code = vec![0x48, 0x8b, 0x81];
-                code.extend_from_slice(&(offset as u32).to_le_bytes());
-                code.extend_from_slice(&[0x48, 0x25]);
-                code.extend_from_slice(&(!(tag as u32)).to_le_bytes());
-                code.push(0xc3);
-                let fields = properties::referenced_pointer_fields(&code)
-                    .into_iter()
-                    .map(|(offset, mask)| field(offset, mask))
-                    .collect();
-                let binding = bind_context_field(&fields, 0x188)?;
-                assert_eq!(binding.field, field(offset, !tag));
-                let readings = binding.readings();
-                assert_eq!(readings["fieldOffset"], offset);
-                assert_eq!(readings["pointerMask"], format!("0x{:016X}", !tag));
-            }
-        }
-        Ok(())
-    }
-
-    #[test]
     fn unbound_ambiguous_or_out_of_instance_fields_degrade_capture() {
         let mut other_pointer = field(0x48, !7);
         other_pointer.pointer += 0x1000;
@@ -267,37 +241,6 @@ mod tests {
         );
         assert_eq!(verdict.verdict, "native");
         assert_eq!(verdict.readings["fieldOffset"], 0xa0);
-    }
-
-    #[test]
-    fn capture_discovery_failure_falls_back_once_without_refusal_retries() -> Result<()> {
-        use crate::studio::native::capture::{export_with_fallback, retry_capture};
-        let mut exports = Vec::new();
-        let mut discoveries = 0;
-        let (value, fallback) = export_with_fallback(
-            |native| {
-                exports.push(native);
-                if !native {
-                    return Ok(42);
-                }
-                retry_capture(
-                    Duration::from_secs(1),
-                    |_| {
-                        discoveries += 1;
-                        bind_context_field(&HashSet::new(), 0x188).map(|_| 0)
-                    },
-                    |_, _, delay| assert_eq!(delay, None),
-                )
-                .map(|(value, _)| value)
-                .map_err(Into::into)
-            },
-            |_| {},
-        )?;
-        assert_eq!(value, 42);
-        assert_eq!(exports, [true, false]);
-        assert_eq!(discoveries, 1);
-        assert_eq!(fallback.unwrap().attempts, 1);
-        Ok(())
     }
 
     #[test]

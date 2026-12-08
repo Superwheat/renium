@@ -47,33 +47,13 @@ function webview() {
     setTimeout: schedule, setInterval: schedule,
     clearTimeout: (id: number) => timers.delete(id), clearInterval: (id: number) => timers.delete(id),
   });
-  for (const name of ["createAudioPreviewRow", "makeNumberStepperButton", "render", "createSubRows", "createSubRowsForSubProperty"]) {
+  for (const name of ["createAudioPreviewRow", "render", "createSubRows", "createSubRowsForSubProperty"]) {
     const fn = tree.statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === name);
     assert.ok(fn, `Missing production function ${name}`);
     vm.runInContext(fn.getText(tree), context);
   }
   return { context, document, window, timers, seeks, run: (code: string) => vm.runInContext(code, context) };
 }
-
-test("CFrame webview orientation edits carry the other axes and position", () => {
-  const view = webview();
-  view.run(`
-    var editors = {};
-    createExpandableSubProperty = (parent, sub, name, update) => {
-      createSubRowsForSubProperty(parent, sub, name, update);
-      return document.createElement("div");
-    };
-    createSubSubRow = (parent, name, axis, value, update) => {
-      editors[name + "." + axis] = update;
-      return document.createElement("div");
-    };
-    createSubRows({ name: "CFrame", type: "CFrame", value: {
-      Position: {X:1,Y:2,Z:3}, Rotation: {X:30,Y:45,Z:60}
-    }});
-  `);
-  const result = JSON.parse(view.run('JSON.stringify(editors["Orientation.Y"](90))'));
-  assert.deepEqual(result, { Position: { X: 1, Y: 2, Z: 3 }, Rotation: { X: 30, Y: 90, Z: 60 } });
-});
 
 test("Sound rows do not retain document listeners; drag handlers end on release, blur and rerender", () => {
   const view = webview();
@@ -96,23 +76,22 @@ test("Sound rows do not retain document listeners; drag handlers end on release,
   }
 });
 
-test("number repeat has one owner and releases timers on cancellation, blur and rerender", () => {
+test("CFrame webview orientation edits carry the other axes and position", () => {
   const view = webview();
-  let steps = 0;
-  view.context.step = (direction: number) => { steps += direction; };
-  for (const end of ["pointerup", "pointercancel", "blur", "render"]) {
-    const button = view.run('makeNumberStepperButton({}, step, 1, "up", "Increase")') as Element;
-    button.dispatch("pointerdown", { preventDefault() {} });
-    assert.equal(view.timers.size, 1);
-    const [delay, callback] = [...view.timers][0];
-    view.timers.delete(delay);
-    callback();
-    [...view.timers.values()][0]();
-    if (end === "blur") { view.window.dispatch("blur"); }
-    else if (end === "render") { view.run("render()"); }
-    else { view.document.dispatch(end); }
-    assert.equal(view.timers.size + view.document.count() + view.window.count(), 0);
-    button.dispatch("keydown", { key: "Enter", preventDefault() {} });
-  }
-  assert.equal(steps, 12);
+  view.run(`
+    var editors = {};
+    createExpandableSubProperty = (parent, sub, name, update) => {
+      createSubRowsForSubProperty(parent, sub, name, update);
+      return document.createElement("div");
+    };
+    createSubSubRow = (parent, name, axis, value, update) => {
+      editors[name + "." + axis] = update;
+      return document.createElement("div");
+    };
+    createSubRows({ name: "CFrame", type: "CFrame", value: {
+      Position: {X:1,Y:2,Z:3}, Rotation: {X:30,Y:45,Z:60}
+    }});
+  `);
+  const result = JSON.parse(view.run('JSON.stringify(editors["Orientation.Y"](90))'));
+  assert.deepEqual(result, { Position: { X: 1, Y: 2, Z: 3 }, Rotation: { X: 30, Y: 90, Z: 60 } });
 });

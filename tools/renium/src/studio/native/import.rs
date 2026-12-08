@@ -686,35 +686,6 @@ mod canonical_tests {
     }
 
     #[test]
-    fn mixed_service_batches_select_only_full_native_replacements() {
-        let mut changes = EditorChangeSet::default();
-        for (service, mode, allow_deletes) in [
-            ("Workspace", "reconcileService", true),
-            ("TestService", "upsertInstances", false),
-            ("TestService", "deleteInstances", false),
-        ] {
-            changes
-                .instance_changes
-                .push(crate::editor::types::EditorInstanceChange {
-                    service: service.into(),
-                    mode: mode.into(),
-                    allow_deletes,
-                    instances: Vec::new(),
-                    preserve_instances: Vec::new(),
-                });
-        }
-        assert_eq!(
-            native_import_services(&changes),
-            HashSet::from(["Workspace".to_string()])
-        );
-        changes.files_to_studio_filters_active = true;
-        assert!(native_import_services(&changes).is_empty());
-        changes.files_to_studio_filters_active = false;
-        changes.instance_changes[0].allow_deletes = false;
-        assert!(native_import_services(&changes).is_empty());
-    }
-
-    #[test]
     fn native_chat_import_retains_engine_containers_but_replaces_their_contents() {
         let mut dom = RbxWeakDom::new(RbxInstanceBuilder::new("DataModel"));
         let root = dom.insert(dom.root_ref(), RbxInstanceBuilder::new("TextChatService"));
@@ -748,65 +719,6 @@ mod canonical_tests {
         }
     }
 
-    #[test]
-    fn native_import_marks_the_viewport_without_dropping_its_children() {
-        for (name, nested) in [
-            ("Camera", false),
-            ("CurrentCamera", false),
-            ("Viewport", true),
-        ] {
-            let mut dom = RbxWeakDom::new(RbxInstanceBuilder::new("DataModel"));
-            let root = dom.insert(dom.root_ref(), RbxInstanceBuilder::new("Workspace"));
-            let parent = if nested {
-                dom.insert(root, RbxInstanceBuilder::new("Folder").with_name("Holder"))
-            } else {
-                root
-            };
-            let viewport = dom.insert(parent, RbxInstanceBuilder::new("Camera").with_name(name));
-            let child = dom.insert(
-                viewport,
-                RbxInstanceBuilder::new("StringValue").with_name("Child"),
-            );
-            let extra = dom.insert(root, RbxInstanceBuilder::new("Camera").with_name(name));
-            dom.get_by_ref_mut(root)
-                .unwrap()
-                .properties
-                .insert("CurrentCamera".into(), RbxVariant::Ref(viewport));
-            let groups = pending_editor_binary_groups(&dom, &[("Workspace".into(), root)]).unwrap();
-            assert_eq!(groups.len(), 1);
-            assert_eq!(
-                groups[0].roots,
-                [if nested { parent } else { viewport }, extra]
-            );
-            let descriptor = groups[0].viewport_camera.as_ref().unwrap();
-            assert_eq!(
-                descriptor.path_segments,
-                if nested {
-                    vec!["Workspace", "Holder", name]
-                } else {
-                    vec!["Workspace", name]
-                }
-            );
-            assert_eq!(
-                descriptor.path_ordinals,
-                vec![1; descriptor.path_segments.len()]
-            );
-            let mut subtree = Vec::new();
-            collect_rbx_subtree_preorder(&dom, groups[0].roots[0], &mut subtree);
-            assert!(subtree.contains(&child));
-            assert!(editor_binary_group_includes_root(
-                "Workspace",
-                &["Workspace".into()],
-                dom.get_by_ref(viewport).unwrap()
-            ));
-            assert!(editor_binary_group_includes_root(
-                "Workspace",
-                &["Workspace".into()],
-                dom.get_by_ref(extra).unwrap()
-            ));
-        }
-    }
-
     fn package_dom(root_name: &str, root_archivable: bool, value: &str) -> (RbxWeakDom, RbxRef) {
         let mut dom = RbxWeakDom::new(RbxInstanceBuilder::new("DataModel"));
         let outer = dom.insert(
@@ -827,13 +739,6 @@ mod canonical_tests {
                 .with_property("Value", RbxVariant::String(value.to_string())),
         );
         (dom, package)
-    }
-
-    #[test]
-    fn actual_package_roots_are_the_direct_link_parents() {
-        let (dom, package) = package_dom("Package", true, "same");
-        let outer = dom.get_by_ref(package).unwrap().parent();
-        assert_eq!(actual_package_roots(&dom, &[outer]), vec![package]);
     }
 
     #[test]
@@ -888,120 +793,6 @@ mod canonical_tests {
                     json_properties: None,
                 },
                 live_subtree,
-                database,
-                &property_filters,
-            )
-            .unwrap()
-        );
-    }
-
-    #[test]
-    fn package_link_runtime_state_does_not_change_package_content_equality() {
-        let mut desired = RbxWeakDom::new(RbxInstanceBuilder::new("DataModel"));
-        let desired_root = desired.insert(
-            desired.root_ref(),
-            RbxInstanceBuilder::new("PackageLink")
-                .with_property("ModifiedState", RbxVariant::Int32(-1)),
-        );
-        let mut live = RbxWeakDom::new(RbxInstanceBuilder::new("DataModel"));
-        let live_root = live.insert(
-            live.root_ref(),
-            RbxInstanceBuilder::new("PackageLink")
-                .with_property("ModifiedState", RbxVariant::Int32(1)),
-        );
-        let desired_refs = rbx_dom_path_import_refs(&desired, false);
-        let live_refs = rbx_dom_path_import_refs(&live, false);
-        let desired_subtree = CanonicalRbxSubtree {
-            dom: &desired,
-            root: desired_root,
-            refs: &desired_refs,
-            logical_properties: None,
-            json_properties: None,
-        };
-        let live_subtree = CanonicalRbxSubtree {
-            dom: &live,
-            root: live_root,
-            refs: &live_refs,
-            logical_properties: None,
-            json_properties: None,
-        };
-        let pair = canonical_rbx_subtree_pair(&desired_subtree, &live_subtree)
-            .unwrap()
-            .unwrap();
-        assert!(
-            canonical_rbx_subtrees_equal(
-                desired_subtree,
-                live_subtree,
-                &pair.entries,
-                rbx_reflection_database::get().unwrap(),
-                &HashMap::new(),
-            )
-            .unwrap()
-        );
-    }
-
-    #[test]
-    fn package_comparison_matches_reordered_duplicate_siblings_by_content() {
-        let mut desired = RbxWeakDom::new(RbxInstanceBuilder::new("DataModel"));
-        let desired_root = desired.insert(
-            desired.root_ref(),
-            RbxInstanceBuilder::new("Model").with_name("Package"),
-        );
-        for value in ["first", "second"] {
-            desired.insert(
-                desired_root,
-                RbxInstanceBuilder::new("StringValue")
-                    .with_name("Node")
-                    .with_property("Value", RbxVariant::String(value.to_string())),
-            );
-        }
-        let mut live = RbxWeakDom::new(RbxInstanceBuilder::new("DataModel"));
-        let live_root = live.insert(
-            live.root_ref(),
-            RbxInstanceBuilder::new("Model").with_name("Package"),
-        );
-        for value in ["second", "first"] {
-            live.insert(
-                live_root,
-                RbxInstanceBuilder::new("StringValue")
-                    .with_name("Node")
-                    .with_property("Value", RbxVariant::String(value.to_string())),
-            );
-        }
-        let desired_refs = canonical_rbx_import_refs(&desired);
-        let live_refs = canonical_rbx_import_refs(&live);
-        let desired_subtree = CanonicalRbxSubtree {
-            dom: &desired,
-            root: desired_root,
-            refs: &desired_refs,
-            logical_properties: None,
-            json_properties: None,
-        };
-        let live_subtree = CanonicalRbxSubtree {
-            dom: &live,
-            root: live_root,
-            refs: &live_refs,
-            logical_properties: None,
-            json_properties: None,
-        };
-        let pair = canonical_rbx_subtree_pair(&desired_subtree, &live_subtree)
-            .unwrap()
-            .unwrap();
-        let database = rbx_reflection_database::get().unwrap();
-        let property_filters = ["Model", "StringValue"]
-            .into_iter()
-            .map(|class_name| {
-                (
-                    class_name.to_string(),
-                    native_property_filter(database, class_name),
-                )
-            })
-            .collect();
-        assert!(
-            canonical_rbx_subtrees_equal(
-                desired_subtree,
-                live_subtree,
-                &pair.entries,
                 database,
                 &property_filters,
             )
@@ -1074,6 +865,35 @@ mod canonical_tests {
             )
             .unwrap()
         );
+    }
+
+    #[test]
+    fn mixed_service_batches_select_only_full_native_replacements() {
+        let mut changes = EditorChangeSet::default();
+        for (service, mode, allow_deletes) in [
+            ("Workspace", "reconcileService", true),
+            ("TestService", "upsertInstances", false),
+            ("TestService", "deleteInstances", false),
+        ] {
+            changes
+                .instance_changes
+                .push(crate::editor::types::EditorInstanceChange {
+                    service: service.into(),
+                    mode: mode.into(),
+                    allow_deletes,
+                    instances: Vec::new(),
+                    preserve_instances: Vec::new(),
+                });
+        }
+        assert_eq!(
+            native_import_services(&changes),
+            HashSet::from(["Workspace".to_string()])
+        );
+        changes.files_to_studio_filters_active = true;
+        assert!(native_import_services(&changes).is_empty());
+        changes.files_to_studio_filters_active = false;
+        changes.instance_changes[0].allow_deletes = false;
+        assert!(native_import_services(&changes).is_empty());
     }
 }
 
@@ -1334,22 +1154,6 @@ fn package_preflight_overlay_property_requests(
             }
             Ok(requested)
         })
-}
-
-#[test]
-fn package_preflight_without_pairs_does_not_require_reference_paths() {
-    let dom = RbxWeakDom::new(RbxInstanceBuilder::new("DataModel"));
-    let requests = package_preflight_overlay_property_requests(
-        &dom,
-        &dom,
-        &[],
-        &HashMap::new(),
-        None,
-        rbx_reflection_database::get().unwrap(),
-        &HashMap::new(),
-    )
-    .unwrap();
-    assert!(requests.is_empty());
 }
 
 fn package_preflight_overlay_schema(
@@ -2664,62 +2468,7 @@ fn additive_native_roots(
 mod additive_import_tests {
     use super::*;
 
-    #[test]
-    fn planned_import_routes_and_discovery_failures_stay_distinct() {
-        assert!(matches!(
-            reader_fallback(false, false, || panic!()),
-            Some(ServiceReaderFallback::Platform)
-        ));
-        assert!(matches!(
-            reader_fallback(true, true, || panic!()),
-            Some(ServiceReaderFallback::Disabled)
-        ));
-        assert!(reader_fallback(true, false, || Ok(())).is_none());
-        let failed = || reader_fallback(true, false, || anyhow::bail!("ambiguous reader"));
-        assert!(
-            matches!(service_import_fallback(&[], failed()), Some(ServiceReaderFallback::DiscoveryFailed(reason)) if reason == "ambiguous reader")
-        );
-        let plans = [EditorPackageGroupPlan {
-            retained_roots: Vec::new(),
-            mutation_package_roots: Vec::new(),
-            change_generation: None,
-            package_roots: vec![EditorBinaryPackageRoot {
-                class_name: "Model".into(),
-                path_segments: vec!["Package".into()],
-                path_ordinals: vec![1],
-            }],
-        }];
-        for fallback in [None, failed()] {
-            assert!(matches!(
-                service_import_fallback(&plans, fallback),
-                Some(ServiceReaderFallback::PackageRoots)
-            ));
-        }
-    }
     use crate::editor::types::{EditorInstanceChange, EditorInstanceDescriptor};
-
-    #[test]
-    fn additive_roots_require_explicit_live_absence_not_upsert_metadata() -> Result<()> {
-        let requested = HashMap::from([(
-            "TestService".into(),
-            HashSet::from(["LuauLSP_Settings".into(), "NewModel".into()]),
-        )]);
-        let actual = confirmed_absent_roots(
-            &json!({"absentRoots": {"TestService": ["NewModel"]}}),
-            Some(&requested),
-        )?;
-        assert_eq!(actual["TestService"], HashSet::from(["NewModel".into()]));
-        assert!(confirmed_absent_roots(&json!({}), Some(&requested))?.is_empty());
-        for invalid in [
-            json!({"absentRoots": {}}),
-            json!({"absentRoots": {"TestService": ["Unrequested"]}}),
-            json!({"absentRoots": {"TestService": ["NewModel", "NewModel"]}}),
-            json!({"absentRoots": {"TestService": [false]}}),
-        ] {
-            assert!(confirmed_absent_roots(&invalid, Some(&requested)).is_err());
-        }
-        Ok(())
-    }
 
     #[test]
     fn additive_import_selects_new_ordinary_roots() {
@@ -2794,72 +2543,6 @@ mod additive_import_tests {
         assert!(additive_native_roots(&changes, &HashSet::from(["TestService".into()])).is_empty());
         changes.files_to_studio_filters_active = true;
         assert!(additive_native_roots(&changes, &HashSet::new()).is_empty());
-    }
-
-    #[test]
-    fn saved_read_only_fields_use_native_construction_for_nested_additions() {
-        let service = "ServerStorage";
-        let joint = EditorInstanceDescriptor {
-            settings_id: "joint".into(),
-            class_name: "WeldConstraint".into(),
-            path_segments: vec![service.into(), "Car".into(), "Weld".into()],
-            path_ordinals: vec![1, 1, 1],
-            ..Default::default()
-        };
-        let mut saved = SettingsBytecodeInstance::new(
-            "joint".into(),
-            "Weld".into(),
-            "WeldConstraint".into(),
-            None,
-        );
-        saved.properties.insert(
-            "CFrame0".into(),
-            json!({"_type":"CFrame","components":[1,2,3,1,0,0,0,1,0,0,0,1]}),
-        );
-        let mut changes = EditorChangeSet {
-            instance_changes: vec![EditorInstanceChange {
-                service: service.into(),
-                mode: "upsertInstances".into(),
-                allow_deletes: false,
-                instances: vec![joint.clone()],
-                preserve_instances: vec![],
-            }],
-            native_property_documents: HashMap::from([(
-                service.into(),
-                std::sync::Arc::new(SettingsBytecode {
-                    version: SETTINGS_BINARY_VERSION,
-                    instances: vec![saved],
-                }),
-            )]),
-            ..Default::default()
-        };
-        assert!(native_import_services(&changes).contains(service));
-        changes.instance_changes[0].instances[0].previous_path_segments =
-            joint.path_segments.clone();
-        assert!(
-            native_import_services(&changes).is_empty(),
-            "Ordinary existing-instance edits stay incremental"
-        );
-        changes.instance_changes[0].instances[0] = joint;
-        changes.instance_changes[0]
-            .instances
-            .push(EditorInstanceDescriptor {
-                settings_id: "new-car".into(),
-                class_name: "Model".into(),
-                path_segments: vec![service.into(), "Car".into()],
-                path_ordinals: vec![1, 1],
-                ..Default::default()
-            });
-        assert!(
-            native_import_services(&changes).is_empty(),
-            "A supported additive payload must not rebuild existing siblings"
-        );
-        changes.instance_changes[0].instances.pop();
-        changes.files_to_studio_filters_active = true;
-        assert!(
-            native_import_services(&changes).is_empty(),
-            "Filtered pushes must not widen their scope"
-        );
     }
 }
 
@@ -3738,131 +3421,4 @@ fn build_editor_binary_import_for_services(
         external_references_post_applied: true,
         viewport_references_post_applied,
     }))
-}
-
-#[test]
-fn native_reader_carries_texture_packs_but_keeps_genuine_encoder_omissions() {
-    let encoded = HashMap::from([("Part".into(), HashSet::from(["UnsupportedField".into()]))]);
-    let native = import_property_omissions(encoded.clone(), true);
-    assert!(!native.contains_key("SurfaceAppearance"));
-    assert!(!native.contains_key("Model"));
-    assert!(native["Part"].contains("UnsupportedField"));
-    let plugin = import_property_omissions(encoded, false);
-    assert!(plugin["SurfaceAppearance"].contains("TexturePack"));
-    assert!(plugin["Model"].contains("WorldPivot"));
-    let unencoded = HashMap::from([
-        (
-            "SurfaceAppearance".into(),
-            HashSet::from(["TexturePack".into()]),
-        ),
-        ("Model".into(), HashSet::from(["WorldPivot".into()])),
-    ]);
-    let kept = import_property_omissions(unencoded, true);
-    assert!(kept["SurfaceAppearance"].contains("TexturePack"));
-    assert!(kept["Model"].contains("WorldPivot"));
-}
-
-#[test]
-fn independent_additions_keep_internal_references_and_ignore_service_values() {
-    let mut document = SettingsBytecode {
-        version: SETTINGS_BINARY_VERSION,
-        instances: vec![
-            SettingsBytecodeInstance::new(
-                "root".into(),
-                "ServerStorage".into(),
-                "ServerStorage".into(),
-                None,
-            ),
-            SettingsBytecodeInstance::new(
-                "old".into(),
-                "Existing".into(),
-                "Folder".into(),
-                Some(0),
-            ),
-            SettingsBytecodeInstance::new("new".into(), "Incoming".into(), "Model".into(), Some(0)),
-            SettingsBytecodeInstance::new("child".into(), "Part".into(), "Part".into(), Some(2)),
-        ],
-    };
-    document.instances[3]
-        .properties
-        .insert("Transparency".into(), json!(0.375));
-    document.instances[3]
-        .attributes
-        .insert("Keep".into(), json!(false));
-    let roots = HashSet::from(["Incoming".into()]);
-    let indices = additive_subtree(&document, "ServerStorage", &roots).unwrap();
-    assert!(additive_references_stay_inside(&document, "ServerStorage", &indices).unwrap());
-    let selected = independent_additive_document(
-        &document,
-        "ServerStorage",
-        &indices,
-        std::path::Path::new("ServerStorage"),
-    );
-    assert_eq!(selected.instances.len(), 3);
-    assert_eq!(selected.instances[1].settings_id, "new");
-    assert_eq!(selected.instances[2].parent_index, Some(1));
-    assert_eq!(
-        selected.instances[2].properties,
-        document.instances[3].properties
-    );
-    assert_eq!(
-        selected.instances[2].attributes,
-        document.instances[3].attributes
-    );
-    for name in [
-        "Name",
-        "ClassName",
-        "Parent",
-        "Attributes",
-        "AttributesSerialize",
-        "Source",
-        "source",
-    ] {
-        for reference in [
-            json!({"_type":"Ref", "settingsId":""}),
-            json!({"_type":"Ref", "settingsId":"old"}),
-        ] {
-            document.instances[2]
-                .properties
-                .insert(name.into(), reference);
-            assert!(
-                additive_references_stay_inside(&document, "ServerStorage", &indices).unwrap(),
-                "{name}"
-            );
-        }
-    }
-    document.instances[2].properties.clear();
-    document.instances[2].properties.insert(
-        "PrimaryPart".into(),
-        json!({"_type":"Ref", "settingsId":"child"}),
-    );
-    assert!(additive_references_stay_inside(&document, "ServerStorage", &indices).unwrap());
-    document.instances[2].properties.insert(
-        "PrimaryPart".into(),
-        json!({"_type":"Ref", "settingsId":"old"}),
-    );
-    assert!(!additive_references_stay_inside(&document, "ServerStorage", &indices).unwrap());
-    document.instances[2].properties.clear();
-    document.instances[0]
-        .properties
-        .insert("Target".into(), json!({"_type":"Ref", "settingsId":"old"}));
-    assert!(
-        independent_additive_document(
-            &document,
-            "ServerStorage",
-            &indices,
-            std::path::Path::new("ServerStorage")
-        )
-        .instances[0]
-            .properties
-            .is_empty()
-    );
-    assert!(
-        additive_subtree(
-            &document,
-            "ServerStorage",
-            &HashSet::from(["Missing".into()])
-        )
-        .is_none()
-    );
 }

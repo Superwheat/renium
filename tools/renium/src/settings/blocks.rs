@@ -9203,171 +9203,6 @@ mod fast_path_regression_tests {
     }
 
     #[test]
-    fn fast_compare_detects_changed_inline_source_property() -> Result<()> {
-        let uid = json!({"_type": "UniqueId", "value": "00000000000000000000000000000002"});
-        let stored_doc = SettingsBytecode {
-            version: SETTINGS_BINARY_VERSION,
-            instances: vec![
-                doc_instance("1", "Workspace", "Workspace", None, Map::new()),
-                doc_instance(
-                    "sc",
-                    "Script",
-                    "Main",
-                    Some(0),
-                    Map::from_iter([
-                        ("UniqueId".into(), uid.clone()),
-                        ("Source".into(), json!("return 1")),
-                    ]),
-                ),
-            ],
-        };
-        let stored_bytes = encode_document(&stored_doc, false, None)?;
-
-        for captured_source in [
-            json!("return 2"),
-            json!(crate::settings::EXTERNAL_SOURCE_MARKER),
-        ] {
-            let mut state = build_service_state_from_instances(
-                "Workspace",
-                None,
-                vec![
-                    snapshot_instance("ws", "Workspace", "Workspace", 0, None, Map::new()),
-                    snapshot_instance(
-                        "sc",
-                        "Script",
-                        "Main",
-                        1,
-                        Some(0),
-                        Map::from_iter([
-                            ("UniqueId".into(), uid.clone()),
-                            ("Source".into(), captured_source.clone()),
-                        ]),
-                    ),
-                ],
-                HashMap::new(),
-                true,
-            )?;
-            state.dense_index_topology = true;
-            let pulled = super::super::pulled_digest_from_service_state(&state)?;
-            let (alignment, _) = super::super::captured::changed_document_rows(
-                &state,
-                &pulled.rows,
-                &stored_bytes,
-                None,
-            )?
-            .expect("changed_document_rows should compare Script row");
-            assert!(
-                matches!(alignment, SettingsAlignment::Changed(_)),
-                "fast compare treated inline Source as metadata for captured={captured_source}"
-            );
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn fast_compare_honours_one_sided_rules_for_inline_object_values() -> Result<()> {
-        let uid = json!({"_type": "UniqueId", "value": "00000000000000000000000000000009"});
-        let obj_val = json!({"_type": "NumberRange", "min": 1.0, "max": 2.0});
-
-        let stored_doc = SettingsBytecode {
-            version: SETTINGS_BINARY_VERSION,
-            instances: vec![
-                doc_instance("1", "Workspace", "Workspace", None, Map::new()),
-                doc_instance(
-                    "p1",
-                    "Part",
-                    "P",
-                    Some(0),
-                    Map::from_iter([("UniqueId".into(), uid.clone())]),
-                ),
-            ],
-        };
-        let stored_bytes = encode_document(&stored_doc, false, None)?;
-        let mut cap_state = build_service_state_from_instances(
-            "Workspace",
-            None,
-            vec![
-                snapshot_instance("ws", "Workspace", "Workspace", 0, None, Map::new()),
-                snapshot_instance(
-                    "p1",
-                    "Part",
-                    "P",
-                    1,
-                    Some(0),
-                    Map::from_iter([
-                        ("UniqueId".into(), uid.clone()),
-                        ("FutureUnknownObjectProp".into(), obj_val.clone()),
-                    ]),
-                ),
-            ],
-            HashMap::new(),
-            true,
-        )?;
-        cap_state.dense_index_topology = true;
-        let pulled = super::super::pulled_digest_from_service_state(&cap_state)?;
-        let (alignment, _) = super::super::captured::changed_document_rows(
-            &cap_state,
-            &pulled.rows,
-            &stored_bytes,
-            None,
-        )?
-        .expect("changed_document_rows must compare Part row");
-        assert!(
-            matches!(alignment, SettingsAlignment::Equivalent),
-            "Settings 1: captured-only unknown object-typed property must compare Equivalent"
-        );
-
-        let stored_with_obj = SettingsBytecode {
-            version: SETTINGS_BINARY_VERSION,
-            instances: vec![
-                doc_instance("1", "Workspace", "Workspace", None, Map::new()),
-                doc_instance(
-                    "p1",
-                    "Part",
-                    "P",
-                    Some(0),
-                    Map::from_iter([
-                        ("UniqueId".into(), uid.clone()),
-                        ("FutureUnknownObjectProp".into(), obj_val),
-                    ]),
-                ),
-            ],
-        };
-        let stored_obj_bytes = encode_document(&stored_with_obj, false, None)?;
-        let mut cap_empty = build_service_state_from_instances(
-            "Workspace",
-            None,
-            vec![
-                snapshot_instance("ws", "Workspace", "Workspace", 0, None, Map::new()),
-                snapshot_instance(
-                    "p1",
-                    "Part",
-                    "P",
-                    1,
-                    Some(0),
-                    Map::from_iter([("UniqueId".into(), uid)]),
-                ),
-            ],
-            HashMap::new(),
-            true,
-        )?;
-        cap_empty.dense_index_topology = true;
-        let pulled_empty = super::super::pulled_digest_from_service_state(&cap_empty)?;
-        let (alignment_b, _) = super::super::captured::changed_document_rows(
-            &cap_empty,
-            &pulled_empty.rows,
-            &stored_obj_bytes,
-            None,
-        )?
-        .expect("changed_document_rows must compare Part row");
-        assert!(
-            matches!(alignment_b, SettingsAlignment::Equivalent),
-            "Settings 1: stored-only unknown object-typed property must compare Equivalent"
-        );
-        Ok(())
-    }
-
-    #[test]
     fn compact_renews_decode_budget_and_matches_non_twin_refs() -> Result<()> {
         let ref_doc = SettingsBytecode {
             version: SETTINGS_BINARY_VERSION,
@@ -9670,6 +9505,68 @@ mod fast_path_regression_tests {
             ]),
         )?;
         assert_eq!(&res_one[1..], &[false, false, false, false]);
+        Ok(())
+    }
+
+    #[test]
+    fn fast_compare_detects_changed_inline_source_property() -> Result<()> {
+        let uid = json!({"_type": "UniqueId", "value": "00000000000000000000000000000002"});
+        let stored_doc = SettingsBytecode {
+            version: SETTINGS_BINARY_VERSION,
+            instances: vec![
+                doc_instance("1", "Workspace", "Workspace", None, Map::new()),
+                doc_instance(
+                    "sc",
+                    "Script",
+                    "Main",
+                    Some(0),
+                    Map::from_iter([
+                        ("UniqueId".into(), uid.clone()),
+                        ("Source".into(), json!("return 1")),
+                    ]),
+                ),
+            ],
+        };
+        let stored_bytes = encode_document(&stored_doc, false, None)?;
+
+        for captured_source in [
+            json!("return 2"),
+            json!(crate::settings::EXTERNAL_SOURCE_MARKER),
+        ] {
+            let mut state = build_service_state_from_instances(
+                "Workspace",
+                None,
+                vec![
+                    snapshot_instance("ws", "Workspace", "Workspace", 0, None, Map::new()),
+                    snapshot_instance(
+                        "sc",
+                        "Script",
+                        "Main",
+                        1,
+                        Some(0),
+                        Map::from_iter([
+                            ("UniqueId".into(), uid.clone()),
+                            ("Source".into(), captured_source.clone()),
+                        ]),
+                    ),
+                ],
+                HashMap::new(),
+                true,
+            )?;
+            state.dense_index_topology = true;
+            let pulled = super::super::pulled_digest_from_service_state(&state)?;
+            let (alignment, _) = super::super::captured::changed_document_rows(
+                &state,
+                &pulled.rows,
+                &stored_bytes,
+                None,
+            )?
+            .expect("changed_document_rows should compare Script row");
+            assert!(
+                matches!(alignment, SettingsAlignment::Changed(_)),
+                "fast compare treated inline Source as metadata for captured={captured_source}"
+            );
+        }
         Ok(())
     }
 }

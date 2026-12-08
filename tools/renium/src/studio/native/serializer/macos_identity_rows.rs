@@ -71,14 +71,6 @@ mod tests {
     }
 
     #[test]
-    fn unique_rows_preserve_native_word_order_and_debug_id_mapping() {
-        let parsed = decode_identities(&[row(20, "0_42"), row(21, "0_41")].concat()).unwrap();
-        assert_eq!(parsed.len(), 2);
-        assert_eq!(parsed["0_42"], UniqueId::new(20, 10, 0x1234567887654321));
-        assert_eq!(parsed["0_41"], UniqueId::new(21, 10, 0x1234567887654321));
-    }
-
-    #[test]
     fn nil_and_duplicate_rows_fall_back_once_with_visible_counts() {
         for (serials, nil, duplicates) in [
             (vec![1, 0], 1, 0),
@@ -169,5 +161,13 @@ mod tests {
                 assert!(!error.is::<AmbiguousCaptureUniqueIds>());
             }
         }
+    }
+
+    #[test]
+    fn unique_rows_preserve_native_word_order_and_debug_id_mapping() {
+        let parsed = decode_identities(&[row(20, "0_42"), row(21, "0_41")].concat()).unwrap();
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed["0_42"], UniqueId::new(20, 10, 0x1234567887654321));
+        assert_eq!(parsed["0_41"], UniqueId::new(21, 10, 0x1234567887654321));
     }
 }

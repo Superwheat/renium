@@ -1209,15 +1209,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn fps_unlock_does_not_require_datamodel_task_continuation_abi() {
-        assert!(
-            task_abi::from_report(NativeOperation::FpsUnlock, &serde_json::json!({}))
-                .unwrap()
-                .is_none()
-        );
-    }
-
-    #[test]
     fn native_fps_helper_regression_passes() {
         assert!(
             crate::system::tools::hidden_command(

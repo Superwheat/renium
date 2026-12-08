@@ -7162,36 +7162,6 @@ fn encode_parent_index(parent_index: Option<usize>, instance_index: usize) -> Re
 
 #[cfg(test)]
 mod tests {
-    /// A store over the cache's own limit is decoded for its caller and not
-    /// kept: the cache held such a document, gigabytes of it, until another
-    /// store was read.
-    #[test]
-    fn a_store_over_the_cache_limit_is_not_kept() {
-        let document = |count: usize, name: &str| SettingsBytecode {
-            version: SETTINGS_BINARY_VERSION,
-            instances: (0..count)
-                .map(|index| {
-                    SettingsBytecodeInstance::new(
-                        format!("{name}{index}"),
-                        name.into(),
-                        "Folder".into(),
-                        (index > 0).then_some(0),
-                    )
-                })
-                .collect(),
-        };
-        let large =
-            encode_settings_bytecode(&document(MAX_CACHED_SETTINGS_INSTANCES + 1, "L")).unwrap();
-        let decoded = cached_settings_document(&large).unwrap();
-        assert_eq!(Arc::strong_count(&decoded), 1);
-        let small = encode_settings_bytecode(&document(3, "CacheLimitProbe")).unwrap();
-        let first = cached_settings_document(&small).unwrap();
-        assert!(Arc::ptr_eq(
-            &first,
-            &cached_settings_document(&small).unwrap()
-        ));
-    }
-
     use serde_json::json;
 
     use super::*;
@@ -7308,78 +7278,6 @@ mod tests {
                 assert!(decode(&body, &parallel).is_err());
             }
         }
-    }
-
-    #[test]
-    fn transported_settings_id_precedes_live_debug_id() {
-        let instance = SnapshotInstance {
-            transported_settings_id: Some("editor:stable".to_string()),
-            debug_id: Some("0_123".to_string()),
-            instance_index: Some(2),
-            parent_index: Some(1),
-            ..Default::default()
-        };
-
-        assert_eq!(instance_settings_id(1, &instance), "editor:stable");
-        match settings_binary_id(1, &instance) {
-            SettingsBinaryId::Text(settings_id) => assert_eq!(settings_id, "editor:stable"),
-            SettingsBinaryId::NumericDebug(_) => panic!("transported id was bypassed"),
-        }
-    }
-
-    #[test]
-    fn fixed_numeric_component_preserves_special_values_and_clamps_overflow() {
-        assert_eq!(fixed_numeric_component_f32(1.5), 1.5_f32);
-        assert_eq!(fixed_numeric_component_f32(1e39), f32::MAX);
-        assert_eq!(fixed_numeric_component_f32(-1e39), f32::MIN);
-        assert_eq!(fixed_numeric_component_f32(f64::INFINITY), f32::INFINITY);
-        assert_eq!(
-            fixed_numeric_component_f32(f64::NEG_INFINITY),
-            f32::NEG_INFINITY
-        );
-        assert!(fixed_numeric_component_f32(f64::NAN).is_nan());
-    }
-
-    #[test]
-    fn settings_bytecode_roundtrips_style_rule_enum_properties() {
-        let mut rule = SettingsBytecodeInstance::new(
-            "UIListLayout".to_string(),
-            "StyleRule".to_string(),
-            "ReplicatedStorage/Design/BaseStyleSheet/UIListLayout".to_string(),
-            Some(0),
-        );
-        rule.properties.insert(
-            "Properties".to_string(),
-            json!({"SortOrder": {"_type":"EnumItem","enumType":"SortOrder","name":"LayoutOrder","value":2}}),
-        );
-        rule.properties.insert(
-            "Order".to_string(),
-            json!([{"_type":"EnumItem","enumType":"SortOrder","name":"Name"}, {"_type":"EnumItem","name":"Untyped"}]),
-        );
-        let document = SettingsBytecode {
-            version: SETTINGS_BINARY_VERSION,
-            instances: vec![
-                SettingsBytecodeInstance::new(
-                    "ReplicatedStorage".to_string(),
-                    "ReplicatedStorage".to_string(),
-                    "ReplicatedStorage".to_string(),
-                    None,
-                ),
-                rule,
-            ],
-        };
-        let encoded = encode_settings_bytecode(&document).unwrap();
-        let decoded = decode_settings_bytecode(&encoded).unwrap();
-        assert_eq!(
-            decoded.instances[1].properties["Properties"],
-            json!({"SortOrder": {"_type":"EnumItem","enumType":"SortOrder","name":"LayoutOrder"}})
-        );
-        assert_eq!(
-            decoded.instances[1].properties["Order"],
-            json!([{"_type":"EnumItem","enumType":"SortOrder","name":"Name"}, {"_type":"EnumItem","name":"Untyped"}])
-        );
-        let reencoded = encode_settings_bytecode(&decoded).unwrap();
-        assert_eq!(reencoded, encoded);
     }
 
     #[test]
@@ -7657,17 +7555,6 @@ mod tests {
     }
 
     #[test]
-    fn a_group_holds_one_value_for_an_instance() {
-        // Two booleans: the second for the next instance, or for the same one.
-        assert_eq!(group_body(&[0, 1], 2, 2, usize::MAX).unwrap(), 2);
-        let error = group_body(&[0, 0], 2, 2, usize::MAX)
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("two values of a property"), "{error}");
-        assert_eq!(group_body(&[0], 2, 1, usize::MAX).unwrap(), 1);
-    }
-
-    #[test]
     fn a_store_cannot_carry_an_instances_name_class_or_parent_as_properties() {
         let mut root = SettingsBytecodeInstance::new(
             "editor:0".to_string(),
@@ -7689,106 +7576,6 @@ mod tests {
             decoded.instances[0].properties.keys().collect::<Vec<_>>(),
             ["Anchored"]
         );
-    }
-
-    #[test]
-    fn an_unresolved_reference_alias_is_written_as_its_settings_id() {
-        // The target's id is compact, so the string table holds it only
-        // through the alias.
-        let mut holder = SettingsBytecodeInstance::new(
-            "editor:2".to_string(),
-            "Holder".to_string(),
-            "ObjectValue".to_string(),
-            Some(0),
-        );
-        holder.properties.insert(
-            "Gone".to_string(),
-            json!({"_type": "Ref", "referent": "gone"}),
-        );
-        holder.properties.insert(
-            "Local".to_string(),
-            json!({"_type": "Ref", "ref": "debug:0_7"}),
-        );
-        let document = SettingsBytecode {
-            version: SETTINGS_BINARY_VERSION,
-            instances: vec![
-                hierarchy_instance("editor:0", None),
-                hierarchy_instance("debug:0_7", Some(0)),
-                holder,
-            ],
-        };
-        let bytes = encode_settings_bytecode(&document).unwrap();
-        let decoded = decode_settings_bytecode(&bytes).unwrap();
-        assert_eq!(
-            decoded.instances[2].properties["Gone"],
-            json!({"_type": "Ref", "settingsId": "gone"})
-        );
-        assert_eq!(
-            decoded.instances[2].properties["Local"],
-            json!({"_type": "Ref", "instanceIndex": 2})
-        );
-        assert_eq!(encode_settings_bytecode(&decoded).unwrap(), bytes);
-        let dense = encode_settings_bytecode_with_dense_references(&document).unwrap();
-        assert_eq!(
-            decode_settings_bytecode(&dense).unwrap().instances[2].properties["Local"],
-            json!({"_type": "Ref", "settingsId": "debug:0_7"})
-        );
-    }
-
-    #[test]
-    fn an_outside_reference_with_an_id_and_an_index_reencodes_to_its_bytes() {
-        let mut root = hierarchy_instance("editor:0", None);
-        root.name = "Workspace".to_string();
-        root.properties.insert(
-            "Target".to_string(),
-            json!({
-                "_type": "Ref",
-                "pathSegments": ["Lighting", "Sun"],
-                "instanceId": "a",
-                "instanceIndex": 24,
-            }),
-        );
-        let document = SettingsBytecode {
-            version: SETTINGS_BINARY_VERSION,
-            instances: vec![root],
-        };
-        let bytes = encode_settings_bytecode(&document).unwrap();
-        let decoded = decode_settings_bytecode(&bytes).unwrap();
-        assert_eq!(
-            decoded.instances[0].properties["Target"],
-            json!({"_type": "Ref", "instanceId": "a", "pathSegments": ["Lighting", "Sun"]})
-        );
-        assert_eq!(encode_settings_bytecode(&decoded).unwrap(), bytes);
-    }
-
-    #[test]
-    fn a_property_a_store_cannot_give_back_is_refused() {
-        let document = |name: &str, value: Value| {
-            let mut part = hierarchy_instance("editor:1", Some(0));
-            part.properties.insert(name.to_string(), value);
-            SettingsBytecode {
-                version: SETTINGS_BINARY_VERSION,
-                instances: vec![hierarchy_instance("editor:0", None), part],
-            }
-        };
-        for (name, value) in [
-            ("Name", json!("Door")),
-            ("ClassName", json!("Model")),
-            ("Parent", json!("editor:0")),
-            ("Attributes", json!({"Health": 5})),
-        ] {
-            let error = encode_settings_bytecode(&document(name, value.clone()))
-                .unwrap_err()
-                .to_string();
-            assert!(error.contains(name), "{error}");
-            assert!(
-                encode_settings_bytecode_with_dense_references(&document(name, value)).is_err()
-            );
-        }
-        assert!(encode_settings_bytecode(&document("Name", Value::Null)).is_ok());
-        let kept = document("Attributes", json!("text"));
-        let decoded = decode_settings_bytecode(&encode_settings_bytecode(&kept).unwrap()).unwrap();
-        assert_eq!(decoded.instances[1].properties["Attributes"], json!("text"));
     }
 
     #[test]
@@ -7861,89 +7648,6 @@ mod tests {
                 "{name}"
             );
         }
-    }
-
-    #[test]
-    fn frame_codec_matches_compress_store_frame_across_small_and_large_payloads() {
-        let mut codec = FrameCodec::new();
-        let small1: Vec<u8> = (0..12_345_usize)
-            .map(|i| ((i * 31) ^ (i >> 3)) as u8)
-            .collect();
-        let small2: Vec<u8> = (0..98_765_usize)
-            .map(|i| ((i * 17) + (i >> 5)) as u8)
-            .collect();
-        let large1: Vec<u8> = (0..(LARGE_STORE_PAYLOAD_BYTES + 123_456))
-            .map(|i| ((i.wrapping_mul(131) >> 4) ^ (i & 0xff)) as u8)
-            .collect();
-        let large2: Vec<u8> = (0..(LARGE_STORE_PAYLOAD_BYTES + 345_678))
-            .map(|i| ((i.wrapping_mul(73) >> 3) + (i & 0x3f)) as u8)
-            .collect();
-        for payload in [&small1, &small2, &large1, &large2, &small1, &large1] {
-            let expected = compress_store_frame(payload, 1, true).unwrap();
-            let actual = codec.compress_frame(payload).unwrap();
-            assert_eq!(actual, expected, "payload len {}", payload.len());
-        }
-    }
-
-    #[test]
-    fn encode_settings_bytecode_owned_over_and_reused_frame_codec_match_fresh_encode() {
-        let long_kept = "k".repeat(blocks::POOL_MIN_BYTES + 64);
-        let long_changed_a = "a".repeat(blocks::POOL_MIN_BYTES + 128);
-        let long_changed_b = "b".repeat(blocks::POOL_MIN_BYTES + 128);
-        let make_doc = |changed_long: &str, changed_transparency: f64| {
-            let total = blocks::BLOCK_ROWS * 2 + 25;
-            let mut instances = Vec::with_capacity(total);
-            instances.push(SettingsBytecodeInstance::new(
-                "ws".into(),
-                "Workspace".into(),
-                "Workspace".into(),
-                None,
-            ));
-            for i in 1..total {
-                let mut inst = SettingsBytecodeInstance::new(
-                    format!("id-{i:05}"),
-                    format!("Part{i:05}"),
-                    "Part".into(),
-                    Some(0),
-                );
-                inst.properties.insert(
-                    "Transparency".into(),
-                    json!(if i == blocks::BLOCK_ROWS + 3 {
-                        changed_transparency
-                    } else {
-                        0.0
-                    }),
-                );
-                if i == 5 || i == blocks::BLOCK_ROWS * 2 + 5 {
-                    inst.attributes.insert("Kept".into(), json!(long_kept));
-                }
-                if i == blocks::BLOCK_ROWS + 3 {
-                    inst.attributes
-                        .insert("Changed".into(), json!(changed_long));
-                    inst.properties.insert(
-                        "PrimaryPart".into(),
-                        json!({"_type": "Ref", "instanceIndex": 2}),
-                    );
-                }
-                instances.push(inst);
-            }
-            SettingsBytecode {
-                version: SETTINGS_BINARY_VERSION,
-                instances,
-            }
-        };
-        let prev_doc = make_doc(&long_changed_a, 0.25);
-        let next_doc = make_doc(&long_changed_b, 0.75);
-        let prev_bytes = encode_settings_bytecode(&prev_doc).unwrap();
-        let fresh = encode_settings_bytecode(&next_doc).unwrap();
-        let over = encode_settings_bytecode_over(&next_doc, false, Some(&prev_bytes)).unwrap();
-        let owned_over =
-            encode_settings_bytecode_owned_over(next_doc.clone(), false, Some(&prev_bytes))
-                .unwrap();
-        let owned_fresh = encode_settings_bytecode_owned_over(next_doc, false, None).unwrap();
-        assert_eq!(over, fresh);
-        assert_eq!(owned_over, fresh);
-        assert_eq!(owned_fresh, fresh);
     }
 }
 

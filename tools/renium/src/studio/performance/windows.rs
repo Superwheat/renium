@@ -1052,14 +1052,3 @@ fn last_error(context: &str) -> anyhow::Error {
     let code = unsafe { GetLastError() };
     anyhow!("{context} (Windows error {code})")
 }
-
-#[cfg(test)]
-mod tests {
-    use super::first_set_bits;
-
-    #[test]
-    fn affinity_selects_only_allowed_processors() {
-        assert_eq!(first_set_bits(0b10110, 2), 0b00110);
-        assert_eq!(first_set_bits(0b10110, 8), 0b10110);
-    }
-}

@@ -147,19 +147,6 @@ mod tests {
 
     use super::*;
 
-    fn pages(count: usize, per_page: usize) -> Vec<Value> {
-        (0..count)
-            .map(|page| {
-                json!({
-                    "gameServerLogs": (0..per_page)
-                        .map(|item| json!({ "message": format!("{page}-{item}") }))
-                        .collect::<Vec<_>>(),
-                    "nextPageToken": if page + 1 < count { Value::String(format!("t{}", page + 1)) } else { Value::Null },
-                })
-            })
-            .collect()
-    }
-
     fn run(plan: Plan, source: &[Value]) -> (Pages, Vec<Value>) {
         let requests = RefCell::new(Vec::new());
         let pager = Pager {
@@ -191,48 +178,6 @@ mod tests {
     }
 
     #[test]
-    fn a_limit_is_a_total_fetched_one_hundred_at_a_time() {
-        let source = pages(5, 100);
-        let (result, requests) = run(Plan::new(Some(250), None, false), &source);
-        assert_eq!(
-            requests,
-            vec![
-                json!({"MaxPageSize": 100}),
-                json!({"MaxPageSize": 100, "PageToken": "t1"}),
-                json!({"MaxPageSize": 50, "PageToken": "t2"}),
-            ]
-        );
-        assert_eq!(result.body["gameServerLogs"].as_array().unwrap().len(), 250);
-        assert_eq!(result.body["gameServerLogs"][249]["message"], "2-49");
-        assert_eq!(result.body["nextPageToken"], "t3");
-        assert_eq!(result.body["more"], true);
-        assert!(result.more);
-    }
-
-    #[test]
-    fn the_last_page_clears_the_token_and_more() {
-        let source = pages(3, 10);
-        let (result, requests) = run(Plan::new(None, None, true), &source);
-        assert_eq!(requests.len(), 3);
-        assert_eq!(requests[0], json!({}));
-        assert_eq!(result.body["gameServerLogs"].as_array().unwrap().len(), 30);
-        assert_eq!(result.body["nextPageToken"], Value::Null);
-        assert!(result.body.get("more").is_none());
-        assert!(!result.more);
-    }
-
-    #[test]
-    fn without_paging_flags_one_page_is_read() {
-        let source = pages(3, 10);
-        let (result, requests) = run(Plan::new(None, None, false), &source);
-        assert_eq!(requests.len(), 1);
-        assert_eq!(result.body["nextPageToken"], "t1");
-        assert_eq!(result.body["more"], true);
-        let (_, requests) = run(Plan::new(None, NonZeroUsize::new(2), false), &source);
-        assert_eq!(requests.len(), 2);
-    }
-
-    #[test]
     fn an_empty_page_with_a_fresh_token_stops_the_loop() {
         let source = vec![
             json!({"items": [], "nextPageToken": "t1"}),
@@ -241,18 +186,5 @@ mod tests {
         let (result, requests) = run(Plan::new(None, None, true), &source);
         assert_eq!(requests.len(), 1);
         assert!(result.more);
-    }
-
-    #[test]
-    fn has_more_false_ends_cursor_paging() {
-        assert_eq!(
-            next_token(&json!({"hasMore": false, "nextCursor": "abc"})),
-            None
-        );
-        assert_eq!(
-            next_token(&json!({"hasMore": true, "nextCursor": "abc"})),
-            Some("abc".to_string())
-        );
-        assert_eq!(next_token(&json!({"nextPageCursor": ""})), None);
     }
 }

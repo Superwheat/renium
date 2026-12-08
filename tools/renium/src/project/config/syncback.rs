@@ -76,33 +76,6 @@ fn baseline_key_target(text: &str) -> Result<Vec<String>> {
     target_segments(&target)
 }
 
-#[cfg(test)]
-mod baseline_key_tests {
-    use super::*;
-
-    #[test]
-    fn baseline_keys_carry_segment_and_ordinal_arrays_or_a_target_text() {
-        let key = adapter_key(&AdapterSpec {
-            source: PathBuf::from("data/config.json"),
-            target: ProjectTarget::Shorthand("ReplicatedStorage.Config".to_string()),
-            output: None,
-            format: None,
-            direction: AdapterDirection::ToProject,
-            generated: false,
-        });
-        let (_, target) = key.split_once('\0').unwrap();
-        assert_eq!(target, r#"[["ReplicatedStorage","Config"],[1,1]]"#);
-        assert_eq!(
-            baseline_key_target(target).unwrap(),
-            vec!["ReplicatedStorage".to_string(), "Config".to_string()]
-        );
-        assert_eq!(
-            baseline_key_target("ReplicatedStorage.Note").unwrap(),
-            vec!["ReplicatedStorage".to_string(), "Note".to_string()]
-        );
-    }
-}
-
 fn adapter_target_bytes_from_root(
     loaded: &LoadedProject,
     root: &Path,

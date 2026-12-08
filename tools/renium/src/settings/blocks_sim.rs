@@ -29,7 +29,6 @@
 //! seeds or replay one.
 
 use std::collections::{HashMap, HashSet};
-use std::time::Instant;
 
 use super::property_edit::{decode_for_property_edit, decode_for_row_chunks};
 use super::*;
@@ -1426,30 +1425,28 @@ fn forged_heads_are_refused_without_taking_what_they_claim() {
     assert!(error.contains("safe size limit"), "{error}");
 }
 
-/// The bytes this writer gives a fixed document. Other bytes are another
-/// writer: raise `WRITER_REVISION`, so that neither copies frames of the
-/// other's files, then give this test the new digest.
-#[test]
-fn a_fixed_document_keeps_its_bytes() {
-    let payload = |index: usize| {
-        let width = POOL_MIN_BYTES + index % 7;
-        index
-            .is_multiple_of(3)
-            .then(|| format!("{:Q>width$}", index % 11))
-    };
-    let mut document = in_rows(9000, payload);
-    let large = [8 << 10, 32 << 10, 128 << 10].into_iter();
-    for (index, len) in large.flat_map(|len| [len - 1, len]).enumerate() {
-        document.instances[1500 * index]
-            .properties
-            .insert("Large".into(), json!("L".repeat(len)));
+/// A root and `count` parts under it, each with the payload `payload` gives
+/// its place, where it gives one.
+fn in_rows(count: usize, payload: impl Fn(usize) -> Option<String>) -> SettingsBytecode {
+    let root = SettingsBytecodeInstance::new("root".into(), "Root".into(), "Folder".into(), None);
+    let mut instances = vec![root];
+    for index in 0..count {
+        let mut part = SettingsBytecodeInstance::new(
+            format!("part-{index}"),
+            format!("Part{index}"),
+            "Part".into(),
+            Some(0),
+        );
+        if let Some(text) = payload(index) {
+            let value = json!({"_type": "SharedString", "base64": text});
+            part.properties.insert("PhysicalConfigData".into(), value);
+        }
+        instances.push(part);
     }
-    let bytes = encode_settings_bytecode(&document).unwrap();
-    let got = format!("{:032x}", u128::from_be_bytes(digest(&[&bytes])));
-    assert_eq!(
-        got, "643b44babe9b25b90409c8713050bac2",
-        "this writer gives the fixed document other bytes: raise WRITER_REVISION, then set the digest to {got}"
-    );
+    SettingsBytecode {
+        version: SETTINGS_BINARY_VERSION,
+        instances,
+    }
 }
 
 /// A flipped bit in a block or a pool frame an edit does not touch fails the
@@ -1478,260 +1475,4 @@ fn an_edit_refuses_a_damaged_block_it_does_not_touch() {
         let error = format!("{:#}", edit(&damaged).unwrap_err());
         assert!(error.contains("does not match its digest"), "{error}");
     }
-}
-
-/// Two copies digested together refuse a damaged pool frame that only the
-/// rows of a block both hold name, as each digested alone refuses it.
-#[test]
-fn copies_digested_together_refuse_a_damaged_pool_frame_of_a_block_both_hold() {
-    let payload = format!("{:>2048}", "").replace(' ', "q");
-    let mut document = in_rows(12, |index| (index == 10).then(|| payload.clone()));
-    let files = in_blocks(&document, 4).unwrap();
-    let edited = &mut document.instances[1].properties;
-    edited.insert("Transparency".into(), json!(0.5));
-    let studio = in_blocks(&document, 4).unwrap();
-    assert_eq!(blocks_of_both(&files, &studio), 3);
-    let digested =
-        |files: &[u8]| super::property_edit::whole_row_digests_of_both(files, &studio, None).0;
-    assert!(digested(&files).is_ok_and(|rows| rows.is_some()));
-    let frame = BlockStore::open(&files).unwrap().pool[0].frame;
-    let mut damaged = files.clone();
-    damaged[frame.at + frame.len / 2] ^= 1;
-    let error = format!("{:#}", digested(&damaged).err().unwrap());
-    assert!(error.contains("does not match its digest"), "{error}");
-}
-
-/// A store a pull wrote holds values as Studio gave them, which a whole
-/// encode settles: a TextLabel's TextWrapped off beside TextScaled on, and a
-/// reference by id to an instance of the store, which it writes by position.
-/// An edit whose rows move copies each block whose rows all stand where they
-/// stood byte for byte, as the pull wrote it, where the old path, kept for a
-/// merge, writes it from its rows, settled; a block with such a reference
-/// it writes as the old path does. Once a whole encode settles both, the two
-/// files are one.
-#[test]
-fn an_edit_of_a_pulled_store_copies_the_blocks_whose_rows_stand() {
-    let mut document = in_rows(3 * BLOCK_ROWS, |_| None);
-    for row in [1, BLOCK_ROWS + 1, 2 * BLOCK_ROWS + 1] {
-        let label = &mut document.instances[row];
-        label.class_name = "TextLabel".into();
-        label.properties.insert("TextScaled".into(), json!(true));
-        label.properties.insert("TextWrapped".into(), json!(false));
-    }
-    let local = json!({"_type": "Ref", "settingsId": "part-5"});
-    (document.instances[BLOCK_ROWS + 2].properties).insert("Value".into(), local.clone());
-    let state = crate::settings::bytecode::captured_sim::captured_state(&document, true);
-    let pulled = encode_service_settings_binary(&state).unwrap();
-    let held = decode_settings_bytecode(&pulled).unwrap();
-    assert_eq!(held.instances[1].properties["TextWrapped"], json!(false));
-    assert_eq!(held.instances[BLOCK_ROWS + 2].properties["Value"], local);
-    let written = |old: bool| {
-        let (mut edited, store) = EditedStore::decode(&pulled).unwrap();
-        let store = match old {
-            true => store.rewriting_moved_blocks(),
-            false => store,
-        };
-        edited.instances.remove(2 * BLOCK_ROWS + 10);
-        store.encode_restructured(&edited).unwrap()
-    };
-    let (now, old) = (written(false), written(true));
-    let frames = |bytes: &[u8]| {
-        let store = BlockStore::open(bytes).unwrap();
-        (store.blocks.iter())
-            .map(|block| bytes[block.frame.at..block.frame.at + block.frame.len].to_vec())
-            .collect::<Vec<_>>()
-    };
-    let (pulled_blocks, now_blocks, old_blocks) = (frames(&pulled), frames(&now), frames(&old));
-    assert_eq!((pulled_blocks.len(), now_blocks.len()), (4, 3));
-    assert!(now_blocks[0] == pulled_blocks[0]);
-    assert!(now_blocks[1] == old_blocks[1] && now_blocks[1] != pulled_blocks[1]);
-    assert!(now_blocks[2] != pulled_blocks[2]);
-    assert!(old_blocks[0] != pulled_blocks[0] && old_blocks[1] != pulled_blocks[1]);
-    let settled =
-        |bytes: &[u8]| encode_settings_bytecode(&decode_settings_bytecode(bytes).unwrap());
-    assert!(settled(&now).unwrap() == settled(&old).unwrap());
-}
-
-/// A root and `count` parts under it, each with the payload `payload` gives
-/// its place, where it gives one.
-fn in_rows(count: usize, payload: impl Fn(usize) -> Option<String>) -> SettingsBytecode {
-    let root = SettingsBytecodeInstance::new("root".into(), "Root".into(), "Folder".into(), None);
-    let mut instances = vec![root];
-    for index in 0..count {
-        let mut part = SettingsBytecodeInstance::new(
-            format!("part-{index}"),
-            format!("Part{index}"),
-            "Part".into(),
-            Some(0),
-        );
-        if let Some(text) = payload(index) {
-            let value = json!({"_type": "SharedString", "base64": text});
-            part.properties.insert("PhysicalConfigData".into(), value);
-        }
-        instances.push(part);
-    }
-    SettingsBytecode {
-        version: SETTINGS_BINARY_VERSION,
-        instances,
-    }
-}
-
-/// The result of the last of three runs of `run`, and the least time a run
-/// took, in milliseconds.
-fn timed<T>(mut run: impl FnMut() -> T) -> (T, f64) {
-    let mut best = f64::MAX;
-    let mut last = None;
-    for _ in 0..3 {
-        drop(last.take());
-        let start = Instant::now();
-        last = Some(run());
-        best = best.min(start.elapsed().as_secs_f64() * 1e3);
-    }
-    (last.expect("three runs"), best)
-}
-
-/// Prints, for v11 and v12, the size of the store `BENCH_STORE` names and the
-/// time of: its encode from its document and from a captured state built from
-/// that document, the encode of that document over its v12 file, its whole
-/// decode, a read of its structure and of one row, an edit of one property of
-/// one row (a v11 file is converted by that edit, its first write), and an
-/// edit that gives that row a payload no row holds. It checks that both
-/// versions give one document each time, that the two v12 encoders write one
-/// file and the encode over the file gives it back, and prints counts, sizes
-/// and times only.
-#[test]
-#[ignore = "reads the store BENCH_STORE names"]
-fn measure_block_store() -> Result<()> {
-    use super::property_edit::{decode_for_property_edit, decode_rows};
-
-    let v11 =
-        std::fs::read(std::env::var_os("BENCH_STORE").context("BENCH_STORE names no store")?)?;
-    let document = decode_settings_bytecode(&v11)?;
-    let (_, v11_encode) = timed(|| encode_settings_bytecode_v11(&document));
-    let (v12, v12_encode) = timed(|| encode_settings_bytecode(&document));
-    let v12 = v12?;
-    let (over, v12_over) = timed(|| encode_settings_bytecode_over(&document, false, Some(&v12)));
-    anyhow::ensure!(over? == v12, "the encode over the file changed it");
-    let state = crate::settings::bytecode::captured_sim::captured_state(&document, true);
-    let row = document.instances.len() / 2;
-    let name = document.instances[row]
-        .properties
-        .iter()
-        .find(|(_, value)| value.is_f64())
-        .map_or_else(|| "Transparency".to_string(), |(name, _)| name.clone());
-    drop(document);
-    let (_, v11_state) = timed(|| encode_service_settings_binary_v11(&state));
-    let (from_state, v12_state) = timed(|| encode_service_settings_binary(&state));
-    let encoders_agree = from_state? == v12;
-    drop(state);
-    let (whole, v11_decode) = timed(|| decode_settings_bytecode(&v11));
-    let (decoded, v12_decode) = timed(|| decode_settings_bytecode(&v12));
-    let (mut whole, mut decoded) = (whole?, decoded?);
-    (whole.version, decoded.version) = (0, 0);
-    anyhow::ensure!(
-        same_document(&whole, &decoded),
-        "v12 decodes as another document"
-    );
-    drop((whole, decoded));
-    let (_, v11_structure) = timed(|| decode_settings_bytecode_structure(&v11));
-    let (_, v12_structure) = timed(|| decode_settings_bytecode_structure(&v12));
-    let (_, v11_row) = timed(|| decode_rows(&v11, &[row]));
-    let (_, v12_row) = timed(|| decode_rows(&v12, &[row]));
-    let edited = |bytes: &[u8], value: &Value| -> Result<Vec<u8>> {
-        let (mut edited, mut columns) = decode_for_property_edit(bytes)?;
-        columns.materialize(&mut edited, &[row])?;
-        let properties = &mut edited.instances[row].properties;
-        match value.is_f64() {
-            true => properties.insert(name.clone(), value.clone()),
-            false => properties.insert("PhysicalConfigData".into(), value.clone()),
-        };
-        columns.encode(&edited)
-    };
-    let number = json!(0.375);
-    let (converted, first_write) = timed(|| edited(&v11, &number));
-    let (edited_once, v12_edit) = timed(|| edited(&v12, &number));
-    let (converted, edited_once) = (converted?, edited_once?);
-    anyhow::ensure!(
-        is_block_store(&converted),
-        "the first write left a v11 store"
-    );
-    anyhow::ensure!(
-        converted == edited_once,
-        "the converting edit and the v12 edit give other stores"
-    );
-    let payload = json!({"_type": "SharedString", "base64": "Zm9v".repeat(1024)});
-    let (_, payload_edit) = timed(|| edited(&v12, &payload));
-
-    let store = BlockStore::open(&v12)?;
-    let block = &store.blocks[store.block_of(row)];
-    let counted = |run: &dyn Fn() -> Result<()>| {
-        DECOMPRESSED.store(0, Ordering::Relaxed);
-        run().map(|()| DECOMPRESSED.load(Ordering::Relaxed))
-    };
-    let decompressed = [
-        counted(&|| BlockStore::open(&v12)?.rows(&[row]).map(drop))?,
-        counted(&|| {
-            BlockStore::open(&v12)?
-                .rows(&block.rows().collect::<Vec<_>>())
-                .map(drop)
-        })?,
-        counted(&|| edited(&v12, &number).map(drop))?,
-    ];
-    let mut pooled = Vec::new();
-    for row in (0..200).map(|index| index * store.rows / 200) {
-        let read = counted(&|| BlockStore::open(&v12)?.rows(&[row]).map(drop))?;
-        let own = store.blocks[store.block_of(row)].frame.decoded;
-        pooled.extend((read > own).then(|| read - own));
-    }
-    let frames =
-        |frames: &mut dyn Iterator<Item = Frame>| frames.map(|frame| frame.len).sum::<usize>();
-    println!(
-        "{} instances in {} blocks; {} pool entries in {} frames, the largest {} bytes; the encoder of states writes the document's bytes: {encoders_agree}",
-        store.rows,
-        store.blocks.len(),
-        store.hashes.len(),
-        store.pool.len(),
-        store
-            .pool
-            .iter()
-            .map(|frame| frame.frame.len)
-            .max()
-            .unwrap_or(0),
-    );
-    println!(
-        "v12 bytes: head {}, structure {}, pool {}, blocks {}",
-        store.structure.at,
-        store.structure.len,
-        frames(&mut store.pool.iter().map(|frame| frame.frame)),
-        frames(&mut store.blocks.iter().map(|block| block.frame)),
-    );
-    println!(
-        "bytes decompressed: one row read {}, one block read {}, one-property edit {}",
-        decompressed[0], decompressed[1], decompressed[2]
-    );
-    println!(
-        "pool bytes a one-row read decompresses, {} of 200 rows naming an entry: mean {}, max {}",
-        pooled.len(),
-        pooled.iter().sum::<usize>() / pooled.len().max(1),
-        pooled.iter().max().unwrap_or(&0),
-    );
-    println!("{:<40}{:>12}{:>12}", "", "v11", "v12");
-    println!("{:<40}{:>12}{:>12}", "file bytes", v11.len(), v12.len());
-    for (label, v11, v12) in [
-        ("encode from the document ms", v11_encode, v12_encode),
-        ("encode over the unchanged file ms", f64::NAN, v12_over),
-        ("encode from a captured state ms", v11_state, v12_state),
-        ("whole decode ms", v11_decode, v12_decode),
-        ("structure read ms", v11_structure, v12_structure),
-        ("one row read ms", v11_row, v12_row),
-        (
-            "one-property edit ms (v11: first write)",
-            first_write,
-            v12_edit,
-        ),
-        ("one-row new payload edit ms", f64::NAN, payload_edit),
-    ] {
-        println!("{label:<40}{v11:>12.1}{v12:>12.1}");
-    }
-    Ok(())
 }

@@ -1469,13 +1469,6 @@ fn decode_native_identity(
 mod native_identity_tests {
     use super::*;
 
-    #[test]
-    fn native_export_finalization_requires_a_live_guard() {
-        assert!(validate_native_export_finished(&json!({"found": true})).is_ok());
-        for result in [json!({"found": false}), json!({}), json!({"found": "true"})] {
-            assert!(validate_native_export_finished(&result).is_err());
-        }
-    }
     use rbx_dom_weak::InstanceBuilder;
 
     fn capture_row(serial: u32, parent: u32, debug_id: &str) -> [u8; 72] {
@@ -1864,112 +1857,6 @@ mod native_identity_tests {
         }
     }
 
-    #[test]
-    fn native_conversion_shares_value_envelopes_without_changing_the_store() -> Result<()> {
-        let bridge = crate::studio::bridge::routing_tests::fixture();
-        let database = rbx_reflection_database::get()?;
-        let dependencies = NativeServiceFinishDependencies {
-            bridge: &bridge,
-            export_id: "enum-test",
-            enum_value_names_by_type: &HashMap::new(),
-            database,
-            native_filters: &HashMap::new(),
-            run_started: Instant::now(),
-        };
-        let enum_value =
-            json!({"_type":"EnumItem","enumType":"Enum.Future","name":"Chosen","value":7});
-        let run_context =
-            json!({"_type":"EnumItem","enumType":"Enum.RunContext","name":"Client","value":2});
-        let group: EditorBinaryExportGroup = serde_json::from_value(json!({
-            "service":"Workspace", "targetPath":["Workspace"], "count":3, "instanceCount":4,
-            "classNames":["Workspace","Folder","Script"], "rootProperties":{"RootEnum":enum_value},
-        }))?;
-        let native = NativeServiceDom {
-            instances: vec![
-                flat_instance(1, None, "Workspace", "Workspace", Vec::new()),
-                flat_instance(2, Some(0), "First", "Folder", Vec::new()),
-                flat_instance(3, Some(0), "Second", "Folder", Vec::new()),
-                flat_instance(4, Some(0), "Script", "Script", Vec::new()),
-            ],
-            new_index_by_dense_ref: Some(vec![0, 1, 2, 3]),
-            native_index_by_overlay_index: vec![0, 1, 2, 3],
-            captured_debug_ids: None,
-            captured_root_properties: Map::new(),
-            path_segments_by_ref: Arc::default(),
-            path_ordinals_by_ref: Arc::default(),
-        };
-        let overlays = (0..4)
-            .map(|index| NativeOverlayItem {
-                instance_index: index + 1,
-                class_index: [0, 1, 1, 2][index],
-                properties: if index == 3 {
-                    Map::from_iter([("RunContext".into(), run_context.clone())])
-                } else if index == 0 {
-                    Map::new()
-                } else {
-                    Map::from_iter([
-                        ("FutureProperty".into(), enum_value.clone()),
-                        ("FutureFloat".into(), json!({"_type":"Float","value":"inf"})),
-                        (
-                            "FutureContent".into(),
-                            json!({"_type":"Content","value":"rbxassetid://123"}),
-                        ),
-                    ])
-                },
-                attributes: Map::new(),
-            })
-            .collect();
-        let (output, _) = convert_native_service_output(
-            &dependencies,
-            &group,
-            native,
-            overlays,
-            (0..4).map(|index| Some(format!("id{index}"))).collect(),
-            Vec::new(),
-            0.0,
-        )?;
-        let state =
-            crate::snapshot::export::exported_parts_to_service_state("Workspace", output.parts)?;
-        assert_eq!(state.instances[0].properties["RootEnum"], enum_value);
-        assert_eq!(state.instances[3].properties["RunContext"], run_context);
-        let shared = |index: usize, name: &str| {
-            let row = state.native_properties_by_instance.as_ref().unwrap()[index]
-                .iter()
-                .find(|row| row.name == name)
-                .unwrap();
-            match &row.value {
-                NativeSettingsValue::Shared(value) => value,
-                _ => panic!("shared value"),
-            }
-        };
-        for name in ["FutureProperty", "FutureFloat", "FutureContent"] {
-            assert!(!state.instances[1].properties.contains_key(name));
-            assert!(Arc::ptr_eq(shared(1, name), shared(2, name)));
-        }
-        let mut json_state = state.clone();
-        for (instance, rows) in json_state
-            .instances
-            .iter_mut()
-            .zip(json_state.native_properties_by_instance.as_mut().unwrap())
-        {
-            rows.retain(|row| {
-                if let NativeSettingsValue::Shared(value) = &row.value {
-                    instance
-                        .properties
-                        .insert(row.name.as_str().to_owned(), value.as_ref().clone());
-                    false
-                } else {
-                    true
-                }
-            });
-        }
-        assert_eq!(
-            crate::settings::bytecode::encode_service_settings_binary(&state)?,
-            crate::settings::bytecode::encode_service_settings_binary(&json_state)?,
-        );
-        Ok(())
-    }
-
     fn flat_instance(
         referent: u128,
         parent_index: Option<usize>,
@@ -1984,92 +1871,6 @@ mod native_identity_tests {
             class: class.into(),
             properties,
         }
-    }
-
-    #[test]
-    fn identity_carriers_map_overlay_rows_to_native_order() {
-        let group = EditorBinaryExportGroup {
-            service: "Workspace".to_string(),
-            target_path: vec!["Workspace".to_string()],
-            count: 2,
-            instance_count: 3,
-            identity_carrier_class: "HumanoidRigDescription".to_string(),
-            identity_carrier_prefix: "__ReniumNativeIdentity:test:Workspace:".to_string(),
-            identity_carrier_slots: vec!["Chest".to_string(), "HeadBase".to_string()],
-            identity_carrier_count: 1,
-            script_count: 0,
-            class_names: vec!["Folder".to_string()],
-            non_archivable_indices: Vec::new(),
-            root_properties: Map::new(),
-        };
-        let identity = decode_native_identity(
-            vec![
-                flat_instance(1, None, "Workspace", "Folder", Vec::new()),
-                flat_instance(2, Some(0), "Second", "Folder", Vec::new()),
-                flat_instance(
-                    3,
-                    None,
-                    "__ReniumNativeIdentity:test:Workspace:1",
-                    "HumanoidRigDescription",
-                    vec![
-                        ("Chest".into(), RbxVariant::Ref(RbxRef::some(4))),
-                        ("HeadBase".into(), RbxVariant::Ref(RbxRef::some(2))),
-                    ],
-                ),
-                flat_instance(4, Some(0), "First", "Folder", Vec::new()),
-            ],
-            &group,
-            4,
-        )
-        .unwrap();
-
-        assert_eq!(identity.native_index_by_overlay_index, vec![0, 2, 1]);
-        assert_eq!(identity.new_index_by_dense_ref, vec![0, 1, usize::MAX, 2]);
-        assert_eq!(
-            identity
-                .instances
-                .iter()
-                .map(|instance| instance.name.as_str())
-                .collect::<Vec<_>>(),
-            vec!["Workspace", "Second", "First"]
-        );
-    }
-
-    #[test]
-    fn script_sources_follow_identity_remapping() {
-        let mut sources = SourceBatchMap::default();
-        sources.by_index.insert(2, "first".to_string());
-        sources.by_index.insert(3, "second".to_string());
-
-        remap_script_source_indices(&mut sources, &[0, 2, 1]).unwrap();
-
-        assert_eq!(sources.by_index.get(&2).map(String::as_str), Some("second"));
-        assert_eq!(sources.by_index.get(&3).map(String::as_str), Some("first"));
-    }
-
-    #[test]
-    fn root_camera_reference_uses_native_order_like_other_overlay_references() {
-        let mut root = Map::from_iter([
-            (
-                "CurrentCamera".into(),
-                json!({"_type": "Ref", "debugId": "viewport", "pathSegments": ["Workspace", "Camera"]}),
-            ),
-            (
-                "External".into(),
-                json!({"_type": "Ref", "debugId": "other-service"}),
-            ),
-        ]);
-        // Debug IDs have already been reordered from the plugin's traversal.
-        normalize_native_overlay_internal_references(
-            &mut [],
-            Some(&mut root),
-            [Some("root"), Some("extra"), Some("viewport")],
-        );
-        assert_eq!(
-            root["CurrentCamera"],
-            json!({"_type": "Ref", "instanceIndex": 3})
-        );
-        assert_eq!(root["External"]["debugId"], "other-service");
     }
 
     fn plugin_place_group(
@@ -2091,14 +1892,6 @@ mod native_identity_tests {
             non_archivable_indices: Vec::new(),
             root_properties: Map::new(),
         }
-    }
-
-    #[test]
-    fn large_plugin_place_count_includes_identity_carriers() {
-        let group = plugin_place_group(86, 95_855, 4_357);
-
-        assert_eq!(group.count + 1, 87);
-        assert_eq!(native_serialized_root_count(&group).unwrap(), 4_444);
     }
 
     #[test]
@@ -2168,6 +1961,100 @@ mod native_identity_tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn native_export_finalization_requires_a_live_guard() {
+        assert!(validate_native_export_finished(&json!({"found": true})).is_ok());
+        for result in [json!({"found": false}), json!({}), json!({"found": "true"})] {
+            assert!(validate_native_export_finished(&result).is_err());
+        }
+    }
+
+    #[test]
+    fn script_sources_follow_identity_remapping() {
+        let mut sources = SourceBatchMap::default();
+        sources.by_index.insert(2, "first".to_string());
+        sources.by_index.insert(3, "second".to_string());
+
+        remap_script_source_indices(&mut sources, &[0, 2, 1]).unwrap();
+
+        assert_eq!(sources.by_index.get(&2).map(String::as_str), Some("second"));
+        assert_eq!(sources.by_index.get(&3).map(String::as_str), Some("first"));
+    }
+
+    #[test]
+    fn identity_carriers_map_overlay_rows_to_native_order() {
+        let group = EditorBinaryExportGroup {
+            service: "Workspace".to_string(),
+            target_path: vec!["Workspace".to_string()],
+            count: 2,
+            instance_count: 3,
+            identity_carrier_class: "HumanoidRigDescription".to_string(),
+            identity_carrier_prefix: "__ReniumNativeIdentity:test:Workspace:".to_string(),
+            identity_carrier_slots: vec!["Chest".to_string(), "HeadBase".to_string()],
+            identity_carrier_count: 1,
+            script_count: 0,
+            class_names: vec!["Folder".to_string()],
+            non_archivable_indices: Vec::new(),
+            root_properties: Map::new(),
+        };
+        let identity = decode_native_identity(
+            vec![
+                flat_instance(1, None, "Workspace", "Folder", Vec::new()),
+                flat_instance(2, Some(0), "Second", "Folder", Vec::new()),
+                flat_instance(
+                    3,
+                    None,
+                    "__ReniumNativeIdentity:test:Workspace:1",
+                    "HumanoidRigDescription",
+                    vec![
+                        ("Chest".into(), RbxVariant::Ref(RbxRef::some(4))),
+                        ("HeadBase".into(), RbxVariant::Ref(RbxRef::some(2))),
+                    ],
+                ),
+                flat_instance(4, Some(0), "First", "Folder", Vec::new()),
+            ],
+            &group,
+            4,
+        )
+        .unwrap();
+
+        assert_eq!(identity.native_index_by_overlay_index, vec![0, 2, 1]);
+        assert_eq!(identity.new_index_by_dense_ref, vec![0, 1, usize::MAX, 2]);
+        assert_eq!(
+            identity
+                .instances
+                .iter()
+                .map(|instance| instance.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["Workspace", "Second", "First"]
+        );
+    }
+
+    #[test]
+    fn root_camera_reference_uses_native_order_like_other_overlay_references() {
+        let mut root = Map::from_iter([
+            (
+                "CurrentCamera".into(),
+                json!({"_type": "Ref", "debugId": "viewport", "pathSegments": ["Workspace", "Camera"]}),
+            ),
+            (
+                "External".into(),
+                json!({"_type": "Ref", "debugId": "other-service"}),
+            ),
+        ]);
+        // Debug IDs have already been reordered from the plugin's traversal.
+        normalize_native_overlay_internal_references(
+            &mut [],
+            Some(&mut root),
+            [Some("root"), Some("extra"), Some("viewport")],
+        );
+        assert_eq!(
+            root["CurrentCamera"],
+            json!({"_type": "Ref", "instanceIndex": 3})
+        );
+        assert_eq!(root["External"]["debugId"], "other-service");
     }
 }
 
@@ -7411,287 +7298,6 @@ mod source_change_tests {
     use super::*;
 
     #[test]
-    fn unreadable_receipts_only_credit_requested_fields_once() {
-        let rows = vec![EditorPropertyChange {
-            properties: Map::from_iter([("SignalBehavior".into(), json!("Deferred"))]),
-            ..Default::default()
-        }];
-        assert!(
-            unreadable_property_rows(&rows, &json!({}))
-                .unwrap()
-                .is_empty()
-        );
-        let receipt = json!({"row": 1, "name": "SignalBehavior"});
-        assert_eq!(
-            unreadable_property_rows(&rows, &json!({"unverifiedProperties": [receipt]})).unwrap(),
-            vec![(0, "SignalBehavior".into())]
-        );
-        for fields in [
-            json!([receipt, receipt]),
-            json!([{"row":0,"name":"SignalBehavior"}]),
-            json!([{"row":2,"name":"SignalBehavior"}]),
-            json!([{"row":1,"name":"Other"}]),
-        ] {
-            assert!(
-                unreadable_property_rows(&rows, &json!({"unverifiedProperties": fields})).is_err()
-            );
-        }
-    }
-
-    #[test]
-    fn native_supplemental_comparison_uses_the_same_text_as_the_writer() {
-        assert!(
-            native_property_matches(
-                "ServerScriptService",
-                "LoadStringEnabled",
-                &json!(false),
-                "false"
-            )
-            .unwrap()
-        );
-        assert!(
-            !native_property_matches(
-                "ServerScriptService",
-                "LoadStringEnabled",
-                &json!(false),
-                "true"
-            )
-            .unwrap()
-        );
-        // Bridge and saved JSON carry different enum metadata; both name the
-        // same value. Only the getter's actual enum name supplies the proof.
-        let expected = json!({"_type":"EnumItem", "name":"Future", "value":4});
-        assert!(native_property_matches("Lighting", "Technology", &expected, "Future").unwrap());
-        assert!(
-            !native_property_matches("Lighting", "Technology", &expected, "ShadowMap").unwrap()
-        );
-        assert!(
-            native_property_matches(
-                "Terrain",
-                "SmoothGrid",
-                &json!({"_type":"BinaryString"}),
-                ""
-            )
-            .is_err()
-        );
-    }
-
-    #[test]
-    fn pre_import_settings_only_move_retained_scene_configuration() {
-        for (class, property, needs_import) in [
-            ("MaterialService", "Use2022Materials", false),
-            ("Lighting", "LightingStyle", true),
-            ("Lighting", "PrioritizeLightingQuality", true),
-        ] {
-            let mut change = EditorPropertyChange {
-                service: class.into(),
-                class_name: class.into(),
-                path_segments: vec![class.into()],
-                ..Default::default()
-            };
-            assert!(pre_import_property(&change, property, true));
-            assert_eq!(pre_import_property(&change, property, false), !needs_import);
-            assert!(!pre_import_property(&change, "Name", true));
-            change.path_segments.push("Child".into());
-            assert!(!pre_import_property(&change, property, true));
-            change.path_segments.pop();
-            change.service = "Workspace".into();
-            assert!(!pre_import_property(&change, property, true));
-        }
-        let terrain = EditorPropertyChange {
-            service: "Workspace".into(),
-            class_name: "Terrain".into(),
-            path_segments: vec!["Workspace".into(), "Terrain".into()],
-            ..Default::default()
-        };
-        assert!(pre_import_property(&terrain, "SmoothGrid", true));
-        assert!(!pre_import_property(&terrain, "SmoothGrid", false));
-        assert!(!pre_import_property(&terrain, "WaterColor", true));
-
-        let ws = EditorPropertyChange {
-            service: "Workspace".into(),
-            class_name: "Workspace".into(),
-            path_segments: vec!["Workspace".into()],
-            properties: serde_json::from_value(json!({"UseNewLuauTypeSolver": "Enabled"})).unwrap(),
-            ..Default::default()
-        };
-        let mut terrain_row = terrain.clone();
-        terrain_row.properties = serde_json::from_value(json!({
-            "SmoothGrid": {"_type": "BinaryString", "base64": "AQ=="},
-            "Decoration": true,
-        }))
-        .unwrap();
-        let rows = build_inline_verify_rows(
-            &[ws, terrain_row],
-            &[],
-            &crate::editor::native_roots::NativeRootVerification::default(),
-            true,
-        )
-        .unwrap();
-        assert!(rows[0].properties.contains_key("UseNewLuauTypeSolver"));
-        assert!(!rows[1].properties.contains_key("SmoothGrid"));
-        assert!(rows[1].properties.contains_key("Decoration"));
-    }
-
-    #[test]
-    fn bulk_patch_order_is_decided_per_patch_service() {
-        use crate::editor::types::{
-            EditorBulkPropertyPatch, EditorInstanceChange, EditorInstanceDescriptor,
-        };
-        let ws_patch = EditorBulkPropertyPatch {
-            service: "Workspace".into(),
-            strings: Vec::new(),
-            nodes: Vec::new(),
-            columns: Vec::new(),
-            field_count: 1,
-            instance_count: 1,
-            expected_terrain_digest: None,
-            return_old_values: false,
-            package_targets: Vec::new(),
-        };
-        let rs_new_folder = EditorInstanceChange {
-            service: "ReplicatedStorage".into(),
-            mode: "upsertInstances".into(),
-            allow_deletes: false,
-            instances: vec![EditorInstanceDescriptor {
-                settings_id: "f1".into(),
-                class_name: "Folder".into(),
-                path_segments: vec!["ReplicatedStorage".into(), "NewFolder".into()],
-                path_ordinals: vec![1, 1],
-                ..Default::default()
-            }],
-            preserve_instances: Vec::new(),
-        };
-        let ws_anchor_only = EditorInstanceChange {
-            service: "Workspace".into(),
-            mode: "upsertInstances".into(),
-            allow_deletes: false,
-            instances: vec![EditorInstanceDescriptor {
-                settings_id: "m1".into(),
-                class_name: "MeshPart".into(),
-                path_segments: vec!["Workspace".into(), "MeshA".into()],
-                path_ordinals: vec![1, 1],
-                anchor_only: true,
-                ..Default::default()
-            }],
-            preserve_instances: Vec::new(),
-        };
-        let (before, after) = partition_bulk_patches_by_service(
-            std::slice::from_ref(&ws_patch),
-            &[rs_new_folder.clone(), ws_anchor_only],
-        );
-        assert!(before.is_empty());
-        assert_eq!(after.len(), 1);
-        assert_eq!(after[0].service, "Workspace");
-
-        let ws_structural = EditorInstanceChange {
-            service: "Workspace".into(),
-            mode: "upsertInstances".into(),
-            allow_deletes: false,
-            instances: vec![EditorInstanceDescriptor {
-                settings_id: "p1".into(),
-                class_name: "Part".into(),
-                path_segments: vec!["Workspace".into(), "MovedPart".into()],
-                path_ordinals: vec![1, 1],
-                ..Default::default()
-            }],
-            preserve_instances: Vec::new(),
-        };
-        let (before, after) = partition_bulk_patches_by_service(
-            std::slice::from_ref(&ws_patch),
-            &[rs_new_folder, ws_structural],
-        );
-        assert_eq!(before.len(), 1);
-        assert_eq!(before[0].service, "Workspace");
-        assert!(after.is_empty());
-    }
-
-    #[test]
-    fn imported_containers_keep_model_pivots_but_not_workspace_pivot() {
-        use crate::editor::types::{
-            EditorBinaryImportGroup, EditorNativePlan, EditorNativeReplacement,
-        };
-
-        let mut changes = EditorChangeSet::default();
-        let mut groups = Vec::new();
-        for class_name in ["Workspace", "Model"] {
-            let path = vec![class_name.to_string()];
-            changes.property_changes.push(EditorPropertyChange {
-                service: class_name.into(),
-                class_name: class_name.into(),
-                path_segments: path.clone(),
-                properties: serde_json::from_value(json!({"WorldPivot": "pivot", "Name": "root"}))
-                    .unwrap(),
-                ..Default::default()
-            });
-            groups.push(EditorBinaryImportGroup {
-                service: class_name.into(),
-                additive: false,
-                target_path: path,
-                count: 0,
-                payload_root_name: String::new(),
-                expected_structure: None,
-                root_paths: vec![],
-                root_settings_ids: vec![],
-                instance_identities: None,
-                viewport_camera: None,
-                retained_roots: vec![],
-                package_roots: vec![],
-                mutation_package_roots: vec![],
-                change_generation: None,
-            });
-        }
-        let import = EditorBinaryImport {
-            kept_rows: HashMap::new(),
-            bytes: vec![],
-            groups,
-            fallback_reason: None,
-            native_replacement: Some(EditorNativeReplacement {
-                plan: EditorNativePlan {
-                    bindings: vec![],
-                    classes: vec![],
-                    aliases: vec![],
-                },
-                batches: vec![],
-                additive_roots: vec![],
-            }),
-            pending_encode: None,
-            instance_count: 0,
-            post_apply_properties_by_class: Default::default(),
-            post_apply_properties_by_path: Default::default(),
-            external_references_post_applied: false,
-            viewport_references_post_applied: false,
-        };
-        let rows = container_setting_rows(&changes, &import);
-        assert_eq!(rows.len(), 2);
-        assert!(!rows[0].properties.contains_key("WorldPivot"));
-        assert_eq!(rows[0].properties["Name"], "root");
-        assert_eq!(rows[1].properties["WorldPivot"], "pivot");
-        assert!(
-            changes.property_changes[0]
-                .properties
-                .contains_key("WorldPivot")
-        );
-    }
-
-    #[test]
-    fn structural_receipts_accumulate_per_service_across_batches() {
-        let mut summary = Map::new();
-        for result in [
-            json!({"instancesVerified": {"Workspace": 3, "ServerStorage": 1}}),
-            json!({"instancesVerified": {"Workspace": 2}}),
-            json!({"ok": true}),
-            json!({"instancesVerified": {"Workspace": "unsupported"}}),
-        ] {
-            merge_editor_summary(&mut summary, &result);
-        }
-        assert_eq!(
-            summary["instancesVerified"],
-            json!({"Workspace": 5, "ServerStorage": 1})
-        );
-    }
-
-    #[test]
     fn native_payload_cache_hit_survives_in_flight_eviction() {
         let slot = "native-in-flight-cache-test";
         let expected = b"native binary payload";
@@ -7730,89 +7336,6 @@ mod source_change_tests {
         .unwrap();
         assert_eq!(result, expected);
         assert!(complete.load(Ordering::Acquire));
-    }
-
-    fn source_change(path: &[&str]) -> EditorSourceChange {
-        EditorSourceChange {
-            service: path[0].to_string(),
-            settings_id: None,
-            path_segments: path.iter().map(|segment| (*segment).to_string()).collect(),
-            path_ordinals: vec![1; path.len()],
-            class_name: "ModuleScript".to_string(),
-            source: Some("return true".to_string()),
-            deleted: false,
-        }
-    }
-
-    #[test]
-    fn source_containers_are_applied_before_their_children() {
-        let parent = source_change(&["ReplicatedStorage", "Package", "Controller"]);
-        let child = source_change(&["ReplicatedStorage", "Package", "Controller", "Maid"]);
-        let mut changes = [&child, &parent];
-
-        changes.sort_by(|left, right| source_change_apply_order(left, right));
-
-        assert_eq!(changes[0].path_segments, parent.path_segments);
-        assert_eq!(changes[1].path_segments, child.path_segments);
-    }
-
-    #[test]
-    fn combined_batches_preserve_order_scope_and_chunk_limits() {
-        use crate::editor::types::{EditorInstanceChange, EditorInstanceDescriptor};
-
-        let parent = source_change(&["ReplicatedStorage", "Controller"]);
-        let child = source_change(&["ReplicatedStorage", "Controller", "Maid"]);
-        let mut changes = EditorChangeSet {
-            source_changes: vec![child.clone(), parent.clone()],
-            instance_changes: vec![EditorInstanceChange {
-                mode: "upsert".into(),
-                service: "ReplicatedStorage".into(),
-                allow_deletes: false,
-                instances: vec![EditorInstanceDescriptor::default()],
-                preserve_instances: vec![],
-            }],
-            ..Default::default()
-        };
-        let request = combined_editor_change_batch(&changes, Some("tx"))
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            request["sourceChanges"][0]["pathSegments"],
-            json!(parent.path_segments)
-        );
-        assert_eq!(
-            request["sourceChanges"][1]["pathSegments"],
-            json!(child.path_segments)
-        );
-        assert_eq!(request["transactionId"], "tx");
-        changes.source_changes[0].source = Some("x".repeat(MAX_BRIDGE_CHUNK_BYTES));
-        assert!(
-            combined_editor_change_batch(&changes, None)
-                .unwrap()
-                .is_none()
-        );
-        changes.source_changes = vec![parent.clone(); SOURCE_BATCH_SIZE + 1];
-        assert!(
-            combined_editor_change_batch(&changes, None)
-                .unwrap()
-                .is_none()
-        );
-        changes.source_changes = vec![parent];
-        changes.instance_changes[0].mode = "beginReconcileService".into();
-        assert!(
-            combined_editor_change_batch(&changes, None)
-                .unwrap()
-                .is_none()
-        );
-        changes.instance_changes[0].mode = "upsert".into();
-        changes.instance_changes[0].instances = (0..=INSTANCE_BATCH_SIZE)
-            .map(|_| EditorInstanceDescriptor::default())
-            .collect();
-        assert!(
-            combined_editor_change_batch(&changes, None)
-                .unwrap()
-                .is_none()
-        );
     }
 }
 

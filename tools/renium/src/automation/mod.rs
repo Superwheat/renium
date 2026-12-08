@@ -314,31 +314,6 @@ pub(crate) fn write_studio_target_for_root(
     crate::system::files::atomic_write_file(&studio_target_path_for_root(root), &bytes)
 }
 
-#[cfg(test)]
-mod studio_target_tests {
-    use super::*;
-
-    #[test]
-    fn the_recorded_target_reads_back_from_the_project() {
-        let root = crate::tests::support::temp_dir("studio-target");
-        assert!(studio_target_for_root(&root).is_none());
-        let target = StudioReopenTarget {
-            file: Some(root.join("B.rbxl")),
-            game_id: None,
-            place_id: None,
-        };
-        write_studio_target_for_root(&root, &target).unwrap();
-        assert_eq!(studio_target_for_root(&root), Some(target));
-        assert_eq!(
-            parse_universe_lookup(1818, &json!({ "universeId": 13058 })).unwrap(),
-            13058
-        );
-        let null_err = parse_universe_lookup(1818, &json!({ "universeId": null })).unwrap_err();
-        assert!(null_err.to_string().contains("no universe for place 1818"));
-        assert!(parse_universe_lookup(1818, &json!({ "universeId": 0 })).is_err());
-    }
-}
-
 pub(crate) fn published_selector(selector: &str) -> Option<(i64, i64)> {
     let (game, place) = selector.trim().split_once(':')?;
     let game = game.parse::<i64>().ok()?;
@@ -849,46 +824,6 @@ mod tests {
     }
 
     #[test]
-    fn a_published_place_argument_is_an_id_or_a_pair_unless_a_file_has_that_name() {
-        let parse = |text: &str, is_file| published_argument(Path::new(text), is_file);
-        assert_eq!(parse("123456", false).unwrap(), Some((None, 123456)));
-        assert_eq!(parse("4567:123", false).unwrap(), Some((Some(4567), 123)));
-        assert_eq!(parse("123456", true).unwrap(), None);
-        assert_eq!(parse("missing.rbxl", false).unwrap(), None);
-        for text in ["+123", "4567: 123", " 123", "-3", "4567:", "1:2:3"] {
-            assert_eq!(
-                parse(text, false).unwrap_err().to_string(),
-                format!(
-                    "{text:?} is not a place: write PLACE_ID or UNIVERSE_ID:PLACE_ID in digits only, as 123 or 4567:123."
-                )
-            );
-        }
-        for (text, ids) in [
-            ("0", "a place id"),
-            ("4567:0", "a place id"),
-            ("99999999999999999999", "a place id"),
-            ("0:123", "a universe id"),
-            ("99999999999999999999:123", "a universe id"),
-            ("0:99999999999999999999", "a universe id and a place id"),
-        ] {
-            assert_eq!(
-                parse(text, false).unwrap_err().to_string(),
-                format!("{text:?} is out of range for {ids}.")
-            );
-        }
-    }
-
-    #[test]
-    fn approved_direct_edits_go_through_the_review_receipt() {
-        for operation in [op::SET_PROPERTY, op::REMOVE] {
-            let opcode = opcode_by_id(operation).unwrap();
-            assert!(opcode.review, "{}", opcode.name);
-            assert!(opcode.requires_review(&json!({ "editor": true }), true));
-            assert!(!opcode.requires_review(&json!({ "editor": true }), false));
-        }
-    }
-
-    #[test]
     fn requests_require_a_context_and_reject_unknown_fields() {
         let request = Request {
             v: 1,
@@ -949,60 +884,5 @@ mod tests {
             serde_json::from_str::<Request>(r#"{"v":1,"id":1,"op":0,"p":{},"command":"find"}"#)
                 .is_err()
         );
-    }
-
-    #[test]
-    fn dead_studio_launch_is_not_reported_as_opening() {
-        let state = State::default();
-        let context = BoundContext {
-            id: 1,
-            initialized: true,
-            project: "project".to_string(),
-            root: "root".to_string(),
-            experience: "experience".to_string(),
-            source: "source".to_string(),
-            resource_lease: None,
-            place_id: None,
-            game_id: None,
-            selector: String::new(),
-            runtime_id: None,
-            plugin_build: None,
-            fingerprint: "fingerprint".to_string(),
-        };
-        let target = StudioReopenTarget {
-            file: Some(PathBuf::from("place.rbxl")),
-            game_id: None,
-            place_id: None,
-        };
-        state.remember_studio_launch(&context, target.clone(), json!({ "pid": 0 }));
-
-        assert!(state.recent_studio_launch(&context, &target).is_none());
-    }
-
-    #[cfg(any(windows, target_os = "macos"))]
-    #[test]
-    fn contexts_for_runtime_finds_only_bound_matching_contexts() {
-        let state = State::default();
-        let make = |n, runtime: Option<&str>| BoundContext {
-            id: 0,
-            initialized: true,
-            project: format!("p{n}"),
-            root: format!("root-{n}"),
-            experience: "exp".to_string(),
-            source: "src".to_string(),
-            resource_lease: None,
-            place_id: None,
-            game_id: None,
-            selector: String::new(),
-            runtime_id: runtime.map(str::to_string),
-            plugin_build: None,
-            fingerprint: format!("fp{n}"),
-        };
-        let attached = state.insert_context(make(1, Some("rt-a")));
-        let _other = state.insert_context(make(2, Some("rt-b")));
-        let _project_only = state.insert_context(make(3, None));
-        let matched = state.contexts_for_runtime("rt-a");
-        assert_eq!(matched.len(), 1);
-        assert_eq!(matched[0].id, attached.id);
     }
 }

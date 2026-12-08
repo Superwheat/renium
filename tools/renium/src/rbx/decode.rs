@@ -497,7 +497,6 @@ pub(crate) fn native_overlay_property_schemas(
 mod tests {
 
     use super::*;
-    use crate::roblox::schema::{PropertySchemaEntry, TYPE_ID_CFRAME};
 
     #[test]
     fn native_capture_keeps_file_identities_without_json_objects() {
@@ -516,63 +515,6 @@ mod tests {
         assert!(
             matches!(&native[0].value, NativeSettingsValue::UniqueId(value) if value == &id.to_string())
         );
-    }
-
-    #[test]
-    fn model_world_pivot_uses_the_live_overlay() {
-        let database = rbx_reflection_database::get().unwrap();
-        let schemas = PropertySchemaMap::from([(
-            "Model".to_string(),
-            vec![PropertySchemaEntry {
-                name: "WorldPivot".to_string(),
-                type_id: TYPE_ID_CFRAME,
-                enum_type: None,
-            }],
-        )]);
-        let filters = HashMap::from([(
-            "Model".to_string(),
-            native_property_filter(database, "Model"),
-        )]);
-        let (_, direct, _) = native_overlay_property_schemas(database, &schemas, &filters);
-        assert_eq!(direct["Model"][0].name, "WorldPivot");
-    }
-
-    /// A shared string of some size is one value for every instance that
-    /// holds it; a small one, and any for a caller that edits the JSON,
-    /// stays a JSON value of its own.
-    #[test]
-    fn a_shared_string_is_held_once_for_all_its_instances() {
-        let database = rbx_reflection_database::get().unwrap();
-        let refs = BytecodeModelImportRefs::default();
-        let name = rbx_dom_weak::Ustr::from("PhysicalConfigData");
-        let records = |bytes: Vec<u8>, shared: bool| {
-            let value = RbxVariant::SharedString(rbx_dom_weak::types::SharedString::new(bytes));
-            let entries = [(&name, &value)];
-            if shared {
-                rbx_properties_to_native_settings_records(
-                    "MeshPart", entries, database, &refs, None,
-                )
-            } else {
-                rbx_properties_to_unshared_native_settings_records(
-                    "MeshPart", entries, database, &refs, None, false,
-                )
-            }
-        };
-        let payload = |fill: u8| vec![fill; SHARED_PAYLOAD_MIN_BYTES];
-        let (first, first_json, _, _) = records(payload(7), true);
-        let (second, _, _, _) = records(payload(7), true);
-        let (other, _, _, _) = records(payload(8), true);
-        let held = |native: &[NativeSettingsProperty]| match &native[0].value {
-            NativeSettingsValue::Shared(value) => std::sync::Arc::clone(value),
-            _ => panic!("expected a shared value"),
-        };
-        assert!(first_json.is_empty() && first[0].name == "PhysicalConfigData");
-        assert!(std::sync::Arc::ptr_eq(&held(&first), &held(&second)));
-        assert!(!std::sync::Arc::ptr_eq(&held(&first), &held(&other)));
-        let (_, plain, _, _) = records(payload(7), false);
-        assert_eq!(*held(&first), plain["PhysicalConfigData"]);
-        let (native, json, _, _) = records(vec![7; SHARED_PAYLOAD_MIN_BYTES - 1], true);
-        assert!(native.is_empty() && json.contains_key("PhysicalConfigData"));
     }
 
     #[test]

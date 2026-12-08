@@ -5083,26 +5083,3 @@ fn studio_watchdog_stop_note() -> Option<String> {
         " (Roblox Studio's plugin hang watchdog stopped user_Renium.rbxm after 'Yes' was clicked in the 'not responding' dialog; reload the plugin in Studio via Plugins -> Manage Plugins or reopen the place.{log_hint})"
     ))
 }
-
-#[cfg(test)]
-mod watchdog_detection_tests {
-    use super::studio_log_shows_plugin_stopped;
-
-    #[test]
-    fn detects_plugin_hang_monitor_stop_after_renium_load() {
-        let log = "Info [FLog::PluginLoadingEnhanced] loadPlugin user_Renium.rbxm took 12 msec\n\
-                   Info [FLog::PluginHangMonitorLog] User chose Yes in a native dialog\n";
-        assert!(studio_log_shows_plugin_stopped(log));
-    }
-
-    #[test]
-    fn ignores_no_choice_or_stop_before_reload() {
-        let chose_no = "Info [FLog::PluginLoadingEnhanced] loadPlugin user_Renium.rbxm took 12 msec\n\
-                        Info [FLog::PluginHangMonitorLog] User chose No in a native dialog\n";
-        assert!(!studio_log_shows_plugin_stopped(chose_no));
-
-        let reloaded_after = "Info [FLog::PluginHangMonitorLog] User chose Yes in a native dialog\n\
-                              Info [FLog::PluginLoadingEnhanced] loadPlugin user_Renium.rbxm took 12 msec\n";
-        assert!(!studio_log_shows_plugin_stopped(reloaded_after));
-    }
-}

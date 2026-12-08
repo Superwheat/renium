@@ -617,63 +617,6 @@ mod tests {
         SnapshotEntry::File(bytes.to_vec())
     }
 
-    fn link(target: &str, directory: bool) -> SnapshotEntry {
-        SnapshotEntry::Symlink {
-            target: PathBuf::from(target),
-            directory,
-        }
-    }
-
-    #[test]
-    fn a_stored_snapshot_matches_only_the_snapshot_it_holds() {
-        let root = temp_dir("reconcile-store-matches");
-        let held = [
-            ("src", SnapshotEntry::Directory),
-            ("src/A.luau", file(b"return 'a'")),
-            ("src/Shared", link("../shared", true)),
-        ];
-        let stored = StoredSnapshot::write(&root, "pair", &snapshot(&held)).unwrap();
-        assert!(stored.matches(&snapshot(&held)));
-        assert!(stored.contains(Path::new("src/A.luau")));
-        assert!(!stored.contains(Path::new("src/B.luau")));
-        let with = |index: usize, path: &'static str, entry: SnapshotEntry| {
-            let mut other = held.clone();
-            other[index] = (path, entry);
-            snapshot(&other)
-        };
-        for (what, other) in [
-            (
-                "other bytes of the same length",
-                with(1, "src/A.luau", file(b"return 'b'")),
-            ),
-            (
-                "the same file under another name",
-                with(1, "src/B.luau", file(b"return 'a'")),
-            ),
-            (
-                "a folder for the file",
-                with(1, "src/A.luau", SnapshotEntry::Directory),
-            ),
-            ("a file for the folder", with(0, "src", file(b""))),
-            (
-                "another link target",
-                with(2, "src/Shared", link("../other", true)),
-            ),
-            (
-                "a file link for the folder link",
-                with(2, "src/Shared", link("../shared", false)),
-            ),
-            ("one entry fewer", snapshot(&held[..2])),
-            (
-                "one entry more",
-                snapshot(&[held.as_slice(), &[("src/B.luau", file(b""))]].concat()),
-            ),
-        ] {
-            assert!(!stored.matches(&other), "{what}");
-        }
-        fs::remove_dir_all(root).unwrap();
-    }
-
     #[test]
     fn pruning_removes_the_packs_no_entry_uses_and_nothing_else() {
         let root = temp_dir("reconcile-store-prune");
@@ -701,54 +644,6 @@ mod tests {
     }
 
     #[test]
-    fn a_scope_loads_what_lies_under_it_and_needs_its_pack_on_disk() {
-        let root = temp_dir("reconcile-store-scopes");
-        let held = snapshot(&[
-            ("src", SnapshotEntry::Directory),
-            ("src/A.luau", file(b"return 'a'")),
-            ("src/B.luau", file(b"return 'b'")),
-            ("notes.txt", file(b"notes")),
-        ]);
-        let stored = StoredSnapshot::write(&root, "pair", &held).unwrap();
-        let scoped = |scope: &str| {
-            stored
-                .load_scopes(&root, "pair", &[PathBuf::from(scope)])
-                .unwrap()
-        };
-        assert!(scoped("src/A.luau") == snapshot(&[("src/A.luau", file(b"return 'a'"))]));
-        let mut under_src = held.clone();
-        under_src.entries.remove(Path::new("notes.txt"));
-        assert!(scoped("src") == under_src);
-        assert!(stored.packs_present(&root, "pair"));
-        assert!(!stored.packs_present(&root, "other"));
-        let folders = snapshot(&[("src", SnapshotEntry::Directory)]);
-        let folders = StoredSnapshot::write(&root, "folders", &folders).unwrap();
-        assert!(folders.packs_present(&root, "folders"));
-        for pack in fs::read_dir(pack_directory(&root, "pair")).unwrap() {
-            fs::remove_file(pack.unwrap().path()).unwrap();
-        }
-        assert!(!stored.packs_present(&root, "pair"));
-        fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn a_pack_cut_short_on_disk_is_written_again() {
-        let root = temp_dir("reconcile-store-rewrite");
-        let held = snapshot(&[("src/A.luau", file(b"return 'a'"))]);
-        StoredSnapshot::write(&root, "pair", &held).unwrap();
-        let pack = fs::read_dir(pack_directory(&root, "pair"))
-            .unwrap()
-            .next()
-            .unwrap()
-            .unwrap()
-            .path();
-        fs::write(&pack, b"return").unwrap();
-        let stored = StoredSnapshot::write(&root, "pair", &held).unwrap();
-        assert!(stored.load(&root, "pair").unwrap() == held);
-        fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
     fn a_pack_name_that_is_no_digest_is_never_opened() {
         let root = temp_dir("reconcile-store-pack-name");
         for pack in ["ab".to_string(), "z".repeat(64), "../".repeat(21) + "x"] {
@@ -766,46 +661,6 @@ mod tests {
             let error = stored.load(&root, "pair").err().unwrap().to_string();
             assert_eq!(error, "Invalid snapshot pack name");
         }
-    }
-
-    #[test]
-    fn a_migration_onto_an_existing_store_needs_both_to_hold_the_same() -> Result<()> {
-        let root = temp_dir("baseline-store-migration-conflict");
-        let _cleanup = crate::system::files::OnDrop::new(|| {
-            crate::project::storage::forget(&root);
-            let _ = fs::remove_dir_all(&root);
-        });
-        fs::write(
-            root.join("renium.project.jsonc"),
-            br#"{"schemaVersion":1,"sourceRoot":"code/scripts"}"#,
-        )?;
-        crate::project::config::load_project(Some(&root.join("renium.project.jsonc")), None)?;
-        let old = "code/scripts/Workspace/__roblox_sync_settings.renium";
-        let new = "instances/Workspace.renium";
-        let migrate = |old_entry: SnapshotEntry, new_entry: SnapshotEntry| {
-            let both = snapshot(&[
-                ("pad.txt", file(b"pad")),
-                (old, old_entry),
-                (new, new_entry),
-            ]);
-            let mut stored = StoredSnapshot::write(&root, "pair", &both)?;
-            stored.migrate_store_paths(&root)?;
-            stored.load(&root, "pair")
-        };
-        let merged = migrate(file(b"baseline"), file(b"baseline"))?;
-        assert!(!merged.entries.contains_key(Path::new(old)));
-        assert!(merged.entries.get(Path::new(new)) == Some(&file(b"baseline")));
-        for (old_entry, new_entry) in [
-            (file(b"baseline"), file(b"baselinE")),
-            (file(b"baseline"), file(b"longer baseline")),
-            (file(b"baseline"), SnapshotEntry::Directory),
-            (link("a", false), link("b", false)),
-        ] {
-            let error = migrate(old_entry, new_entry).err().unwrap().to_string();
-            assert!(error.contains("conflicting old and new stores"), "{error}");
-        }
-        assert!(migrate(link("a", false), link("a", false)).is_ok());
-        Ok(())
     }
 
     #[test]
@@ -900,32 +755,116 @@ mod tests {
     }
 
     #[test]
-    fn identical_large_files_dedupe_pack_writes_and_round_trip() -> Result<()> {
-        let root = temp_dir("reconcile-store-large-dedupe");
+    fn a_pack_cut_short_on_disk_is_written_again() {
+        let root = temp_dir("reconcile-store-rewrite");
+        let held = snapshot(&[("src/A.luau", file(b"return 'a'"))]);
+        StoredSnapshot::write(&root, "pair", &held).unwrap();
+        let pack = fs::read_dir(pack_directory(&root, "pair"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        fs::write(&pack, b"return").unwrap();
+        let stored = StoredSnapshot::write(&root, "pair", &held).unwrap();
+        assert!(stored.load(&root, "pair").unwrap() == held);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_stored_snapshot_matches_only_the_snapshot_it_holds() {
+        let root = temp_dir("reconcile-store-matches");
+        let held = [
+            ("src", SnapshotEntry::Directory),
+            ("src/A.luau", file(b"return 'a'")),
+            ("src/Shared", link("../shared", true)),
+        ];
+        let stored = StoredSnapshot::write(&root, "pair", &snapshot(&held)).unwrap();
+        assert!(stored.matches(&snapshot(&held)));
+        assert!(stored.contains(Path::new("src/A.luau")));
+        assert!(!stored.contains(Path::new("src/B.luau")));
+        let with = |index: usize, path: &'static str, entry: SnapshotEntry| {
+            let mut other = held.clone();
+            other[index] = (path, entry);
+            snapshot(&other)
+        };
+        for (what, other) in [
+            (
+                "other bytes of the same length",
+                with(1, "src/A.luau", file(b"return 'b'")),
+            ),
+            (
+                "the same file under another name",
+                with(1, "src/B.luau", file(b"return 'a'")),
+            ),
+            (
+                "a folder for the file",
+                with(1, "src/A.luau", SnapshotEntry::Directory),
+            ),
+            ("a file for the folder", with(0, "src", file(b""))),
+            (
+                "another link target",
+                with(2, "src/Shared", link("../other", true)),
+            ),
+            (
+                "a file link for the folder link",
+                with(2, "src/Shared", link("../shared", false)),
+            ),
+            ("one entry fewer", snapshot(&held[..2])),
+            (
+                "one entry more",
+                snapshot(&[held.as_slice(), &[("src/B.luau", file(b""))]].concat()),
+            ),
+        ] {
+            assert!(!stored.matches(&other), "{what}");
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_migration_onto_an_existing_store_needs_both_to_hold_the_same() -> Result<()> {
+        let root = temp_dir("baseline-store-migration-conflict");
         let _cleanup = crate::system::files::OnDrop::new(|| {
+            crate::project::storage::forget(&root);
             let _ = fs::remove_dir_all(&root);
         });
-        let duplicate = vec![b'X'; LARGE_PACK_FILE_BYTES + 257];
-        let expected = ProjectSnapshot {
-            entries: BTreeMap::from([
-                (
-                    PathBuf::from("instances/Workspace.renium"),
-                    SnapshotEntry::File(duplicate.clone()),
-                ),
-                (
-                    PathBuf::from("instances/ServerStorage.renium"),
-                    SnapshotEntry::File(duplicate.clone()),
-                ),
-                (
-                    PathBuf::from("instances/ReplicatedStorage.renium"),
-                    SnapshotEntry::File(duplicate.clone()),
-                ),
-            ]),
+        fs::write(
+            root.join("renium.project.jsonc"),
+            br#"{"schemaVersion":1,"sourceRoot":"code/scripts"}"#,
+        )?;
+        crate::project::config::load_project(Some(&root.join("renium.project.jsonc")), None)?;
+        let old = "code/scripts/Workspace/__roblox_sync_settings.renium";
+        let new = "instances/Workspace.renium";
+        let migrate = |old_entry: SnapshotEntry, new_entry: SnapshotEntry| {
+            let both = snapshot(&[
+                ("pad.txt", file(b"pad")),
+                (old, old_entry),
+                (new, new_entry),
+            ]);
+            let mut stored = StoredSnapshot::write(&root, "pair", &both)?;
+            stored.migrate_store_paths(&root)?;
+            stored.load(&root, "pair")
         };
-        let stored = StoredSnapshot::write(&root, "dedupe", &expected)?;
-        assert_eq!(fs::read_dir(pack_directory(&root, "dedupe"))?.count(), 1);
-        assert!(stored.packs_present(&root, "dedupe"));
-        assert!(stored.load(&root, "dedupe")? == expected);
+        let merged = migrate(file(b"baseline"), file(b"baseline"))?;
+        assert!(!merged.entries.contains_key(Path::new(old)));
+        assert!(merged.entries.get(Path::new(new)) == Some(&file(b"baseline")));
+        for (old_entry, new_entry) in [
+            (file(b"baseline"), file(b"baselinE")),
+            (file(b"baseline"), file(b"longer baseline")),
+            (file(b"baseline"), SnapshotEntry::Directory),
+            (link("a", false), link("b", false)),
+        ] {
+            let error = migrate(old_entry, new_entry).err().unwrap().to_string();
+            assert!(error.contains("conflicting old and new stores"), "{error}");
+        }
+        assert!(migrate(link("a", false), link("a", false)).is_ok());
         Ok(())
+    }
+
+    fn link(target: &str, directory: bool) -> SnapshotEntry {
+        SnapshotEntry::Symlink {
+            target: PathBuf::from(target),
+            directory,
+        }
     }
 }

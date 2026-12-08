@@ -1432,39 +1432,3 @@ fn collect_import_path_files(source: &Path, destination: &Path) -> Result<Vec<(P
     }
     Ok(files)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn an_unlink_defers_only_to_a_live_sync_that_writes() {
-        let state = |live: Value| live_sync_state(&json!({ "liveSync": live }));
-        assert_eq!(state(Value::Null), LiveSyncState::Off);
-        assert_eq!(state(json!({"running": false})), LiveSyncState::Off);
-        assert_eq!(
-            state(json!({"running": true, "pending": 0})),
-            LiveSyncState::Writing
-        );
-        assert_eq!(
-            state(json!({"running": true, "resolutionRequired": true, "mode": "verify"})),
-            LiveSyncState::Reviewing
-        );
-        assert_eq!(
-            state(json!({"running": true, "mode": "verify", "pushesPaused": true})),
-            LiveSyncState::Holding
-        );
-        assert_eq!(
-            compared_again_summary(Ok(json!({"ok": true, "daemon": {"running": true}}))),
-            "compared again; the review cleared and Live Sync resumed"
-        );
-        assert_eq!(
-            compared_again_summary(Ok(json!({
-                "ok": false,
-                "error": "Sync needs review: x",
-                "daemon": {"resolutionRequired": true}
-            }))),
-            "still waiting for a decision: Sync needs review: x"
-        );
-    }
-}

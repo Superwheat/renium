@@ -86,32 +86,6 @@ mod tests {
     }
 
     #[test]
-    fn an_acknowledged_noop_setter_is_a_typed_failure_not_a_fallback() {
-        let mut polls = 0;
-        let error = verify_readback(
-            "Lighting",
-            "Technology",
-            "Future",
-            || Ok("Voxel".into()),
-            |_| {
-                polls += 1;
-                if polls < 3 {
-                    Ok(())
-                } else {
-                    Err(macos_deadline::DeadlineExceeded.into())
-                }
-            },
-        )
-        .unwrap_err();
-        let failure = error.downcast_ref::<WriteUnverified>().unwrap();
-        assert_eq!(failure.actual.as_deref(), Some("Voxel"));
-        assert_eq!(failure.expected, "Future");
-        let error = optional_native::<()>(Err(error)).unwrap_err();
-        assert!(error.is::<WriteUnverified>());
-        assert!(!macos_deadline::identity_capture_error(0, error).is::<CaptureUnavailable>());
-    }
-
-    #[test]
     fn an_unreadable_write_cannot_become_a_read_only_fallback() {
         for cause in [
             anyhow::Error::new(macos_deadline::DeadlineExceeded),

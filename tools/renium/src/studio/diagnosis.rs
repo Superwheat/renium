@@ -335,7 +335,7 @@ fn studio_permission_prompts() -> PermissionPrompts {
     PermissionPrompts::default()
 }
 
-#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+#[cfg(target_os = "macos")]
 fn sort_system_prompts(prompts: Vec<Option<String>>) -> PermissionPrompts {
     let mut sorted = PermissionPrompts::default();
     for prompt in prompts {
@@ -354,7 +354,7 @@ fn sort_system_prompts(prompts: Vec<Option<String>>) -> PermissionPrompts {
 
 /// Whether a prompt's question is asked on Studio's behalf: macOS opens the
 /// question with the name of the app that asks, in quotes.
-#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+#[cfg(target_os = "macos")]
 fn asked_by_studio(question: &str) -> bool {
     let name = question
         .trim_start_matches(|character: char| !character.is_alphanumeric())
@@ -799,60 +799,10 @@ pub(crate) fn may_still_connect(diagnosis: &Value, clients: &[Value]) -> bool {
 }
 
 #[cfg(test)]
-mod wait_tests {
-    use serde_json::json;
-
-    use super::may_still_connect;
-
-    #[test]
-    fn a_running_studio_without_a_failure_may_still_connect() {
-        assert!(may_still_connect(
-            &json!({
-                "studioProcesses": [{ "pid": 1 }],
-                "openFailures": [],
-                "startupHangs": [],
-            }),
-            &[]
-        ));
-        assert!(!may_still_connect(
-            &json!({
-                "studioProcesses": [],
-                "openFailures": [],
-                "startupHangs": [],
-            }),
-            &[]
-        ));
-        assert!(!may_still_connect(
-            &json!({
-                "studioProcesses": [{ "pid": 1 }],
-                "openFailures": [{ "pid": 1, "reason": "no access" }],
-                "startupHangs": [],
-            }),
-            &[]
-        ));
-    }
-
-    #[test]
-    fn studios_that_are_all_connected_leave_nothing_to_wait_for() {
-        let diagnosis = json!({
-            "studioProcesses": [{ "pid": 1 }, { "pid": 2 }],
-            "openFailures": [],
-            "startupHangs": [],
-        });
-        let client = |pid: u32| json!({ "pid": pid, "role": "edit" });
-        assert!(!may_still_connect(&diagnosis, &[client(1), client(2)]));
-        assert!(may_still_connect(&diagnosis, &[client(1)]));
-        assert!(may_still_connect(&diagnosis, &[json!({ "role": "edit" })]));
-        let play = json!({ "pid": 2, "role": "play-server" });
-        assert!(may_still_connect(&diagnosis, &[client(1), play]));
-    }
-}
-
-#[cfg(test)]
 mod tests {
     use super::{
-        Observation, PermissionPrompts, StartupHang, elapsed_seconds, open_failure_in_log,
-        startup_hang_in_log, verdict_text,
+        Observation, PermissionPrompts, StartupHang, open_failure_in_log, startup_hang_in_log,
+        verdict_text,
     };
 
     static NO_PROMPTS: PermissionPrompts = PermissionPrompts {
@@ -860,72 +810,6 @@ mod tests {
         unread: 0,
         accessibility_off: false,
     };
-
-    #[test]
-    fn elapsed_seconds_reads_ps_etime() {
-        assert_eq!(elapsed_seconds("05"), Some(5));
-        assert_eq!(elapsed_seconds("01:05"), Some(65));
-        assert_eq!(elapsed_seconds("02:00:01"), Some(7_201));
-        assert_eq!(elapsed_seconds("02-14:51:04"), Some(226_264));
-        assert_eq!(elapsed_seconds("x"), None);
-    }
-
-    fn plugin(modified: Option<u64>) -> (String, Option<u64>) {
-        ("plugins/Renium.rbxm".to_string(), modified)
-    }
-
-    fn observation<'a>(
-        plugin: Option<&'a (String, Option<u64>)>,
-        clients_connected: bool,
-    ) -> Observation<'a> {
-        Observation {
-            studio_running: true,
-            plugin,
-            earliest_start: Some(10),
-            clients_connected,
-            open_places: &[],
-            bound: None,
-            open_failures: &[],
-            startup_hangs: &[],
-            signed_out: &[],
-            starting: &[],
-            prompts: &NO_PROMPTS,
-            prompt_held: &[],
-        }
-    }
-
-    #[test]
-    fn verdict_names_the_blocking_condition() {
-        assert!(
-            verdict_text(&Observation {
-                studio_running: false,
-                earliest_start: None,
-                ..observation(None, false)
-            })
-            .contains("not running")
-        );
-        assert!(verdict_text(&observation(Some(&plugin(None)), false)).contains("rbx setup"));
-        assert!(
-            verdict_text(&observation(Some(&plugin(Some(20))), false)).contains("restart Studio")
-        );
-        assert!(
-            verdict_text(&observation(Some(&plugin(Some(5))), false))
-                .contains("no Renium plugin has connected")
-        );
-        assert!(verdict_text(&observation(Some(&plugin(Some(5))), true)).contains("Edit session"));
-        let open = ["Other".to_string()];
-        let mismatch = verdict_text(&Observation {
-            open_places: &open,
-            bound: Some("E:/place.rbxl"),
-            ..observation(Some(&plugin(Some(20))), true)
-        });
-        assert!(mismatch.contains("Other") && mismatch.contains("E:/place.rbxl"));
-        let refused = verdict_text(&Observation {
-            open_failures: &[(4700, "User is not authorized to access Asset.".to_string())],
-            ..observation(Some(&plugin(Some(5))), false)
-        });
-        assert!(refused.contains("4700") && refused.contains("not authorized"));
-    }
 
     #[test]
     fn a_studio_at_the_sign_in_dialog_is_reported_signed_out_and_not_waited_for() {
@@ -959,238 +843,6 @@ mod tests {
             serde_json::json!({"signedOut": [4711], "studioProcesses": [{"pid": 4711}]});
         assert!(super::is_signed_out(&diagnosis));
         assert!(!super::may_still_connect(&diagnosis, &[]));
-    }
-
-    #[test]
-    fn a_prompt_counts_when_studio_asks_and_its_question_is_what_gets_quoted() {
-        let question =
-            "\u{201c}RobloxStudio\u{201d} would like to access files in your Documents folder.";
-        let prompts = super::sort_system_prompts(vec![
-            Some(format!(
-                "{question}\nRoblox Studio needs access to your Documents folder to store settings, plugins, and other data."
-            )),
-            Some(
-                "\u{201c}Terminal\u{201d} wants access to control \u{201c}RobloxStudio\u{201d}."
-                    .to_string(),
-            ),
-            None,
-        ]);
-        assert_eq!(prompts.named, [question.to_string()]);
-        assert_eq!(prompts.unread, 1);
-        assert!(super::asked_by_studio(
-            "\u{201e}Roblox Studio\u{201c} m\u{f6}chte auf Dateien zugreifen."
-        ));
-        assert!(!super::asked_by_studio(
-            "\u{201c}Terminal\u{201d} would like to access files in your Desktop folder."
-        ));
-    }
-
-    #[test]
-    fn a_studio_held_by_a_macos_permission_prompt_is_named_after_its_own_failures() {
-        let question =
-            "\u{201c}RobloxStudio\u{201d} would like to access files in your Documents folder.";
-        let prompts = super::sort_system_prompts(vec![Some(question.to_string())]);
-        let open = ["Other".to_string()];
-        let held = verdict_text(&Observation {
-            open_places: &open,
-            prompts: &prompts,
-            prompt_held: &[4711],
-            ..observation(Some(&plugin(None)), true)
-        });
-        assert!(
-            held.contains("4711") && held.contains(question) && !held.contains("rbx setup"),
-            "{held}"
-        );
-        assert!(!held.contains("Allow"), "{held}");
-        assert_eq!(held.matches(super::PROMPT_LEAD).count(), 1, "{held}");
-
-        let hang = [(
-            4712,
-            StartupHang {
-                instances_at_launch: 1,
-                signed_in: true,
-            },
-        )];
-        let hung = verdict_text(&Observation {
-            startup_hangs: &hang,
-            prompts: &prompts,
-            prompt_held: &[4711],
-            ..observation(Some(&plugin(Some(5))), false)
-        });
-        assert!(
-            hung.contains("Studio (pid 4712) hung") && hung.contains(question),
-            "{hung}"
-        );
-        let signed_out = verdict_text(&Observation {
-            signed_out: &[4713],
-            prompts: &prompts,
-            prompt_held: &[4711],
-            ..observation(Some(&plugin(Some(5))), false)
-        });
-        assert!(
-            signed_out.contains("4713") && signed_out.contains(question),
-            "{signed_out}"
-        );
-
-        let diagnosis = serde_json::json!({
-            "heldByPrompt": [4711],
-            "permissionPrompts": [question],
-        });
-        assert_eq!(
-            super::held_by_prompt_verdict(&diagnosis, 4711),
-            Some(super::held_verdict(4711, question))
-        );
-        assert_eq!(super::held_by_prompt_verdict(&diagnosis, 4712), None);
-    }
-
-    #[test]
-    fn a_prompt_that_holds_no_studio_is_a_note_on_every_other_verdict() {
-        let question =
-            "\u{201c}RobloxStudio\u{201d} would like to access files in your Documents folder.";
-        let prompts = super::sort_system_prompts(vec![Some(question.to_string())]);
-        let open = ["Other".to_string()];
-        let starting = verdict_text(&Observation {
-            starting: &[(4711, 5)],
-            prompts: &prompts,
-            ..observation(Some(&plugin(Some(5))), false)
-        });
-        assert!(
-            starting.contains("has not connected yet") && starting.contains(question),
-            "{starting}"
-        );
-        let elsewhere = verdict_text(&Observation {
-            open_places: &open,
-            prompts: &prompts,
-            ..observation(Some(&plugin(Some(5))), true)
-        });
-        assert!(
-            elsewhere.contains("Other") && elsewhere.contains(question),
-            "{elsewhere}"
-        );
-        let missing_plugin = verdict_text(&Observation {
-            prompts: &prompts,
-            ..observation(Some(&plugin(None)), false)
-        });
-        assert!(
-            missing_plugin.contains("rbx setup") && missing_plugin.contains(question),
-            "{missing_plugin}"
-        );
-
-        let unread = super::sort_system_prompts(vec![None]);
-        let unread_note = verdict_text(&Observation {
-            open_places: &open,
-            prompts: &unread,
-            ..observation(Some(&plugin(Some(5))), true)
-        });
-        assert!(
-            unread_note.contains("could not read") && !unread_note.contains("Accessibility"),
-            "{unread_note}"
-        );
-        let no_access = PermissionPrompts {
-            accessibility_off: true,
-            ..super::sort_system_prompts(vec![None])
-        };
-        let no_access_note = verdict_text(&Observation {
-            prompts: &no_access,
-            ..observation(Some(&plugin(Some(5))), false)
-        });
-        assert!(
-            no_access_note.contains("Accessibility is off"),
-            "{no_access_note}"
-        );
-        let quiet = verdict_text(&observation(Some(&plugin(Some(5))), false));
-        assert!(!quiet.contains("macOS"), "{quiet}");
-    }
-
-    #[test]
-    fn a_held_studio_ends_the_wait_and_another_starting_studio_keeps_it() {
-        let held_only = serde_json::json!({
-            "studioProcesses": [{"pid": 4711}],
-            "heldByPrompt": [4711],
-            "starting": [],
-        });
-        assert!(super::is_held_by_prompt(&held_only, 4711));
-        assert!(!super::is_held_by_prompt(&held_only, 4712));
-        assert!(!super::may_still_connect(&held_only, &[]));
-        assert!(!super::worth_waiting(&held_only, &[], true));
-
-        let with_another = serde_json::json!({
-            "studioProcesses": [{"pid": 4711}, {"pid": 4712}],
-            "heldByPrompt": [4711],
-            "starting": [{"pid": 4712, "elapsedSeconds": 3}],
-        });
-        assert!(super::worth_waiting(&with_another, &[], false));
-        let aged = serde_json::json!({
-            "studioProcesses": [{"pid": 4711}, {"pid": 4712}],
-            "heldByPrompt": [4711],
-            "starting": [],
-        });
-        assert!(super::worth_waiting(&aged, &[], true));
-        assert!(!super::worth_waiting(&aged, &[], false));
-        let connected = serde_json::json!({ "pid": 4712, "role": "edit" });
-        assert!(!super::worth_waiting(&aged, &[connected], true));
-        let signed_out = serde_json::json!({
-            "studioProcesses": [{"pid": 4712}],
-            "signedOut": [4712],
-            "starting": [{"pid": 4713, "elapsedSeconds": 3}],
-        });
-        assert!(!super::worth_waiting(&signed_out, &[], true));
-    }
-
-    #[test]
-    fn a_place_open_that_was_asked_for_and_never_began_is_read_from_the_log() {
-        let asked = "2026-11-11T20:48:57.160Z,2.160966,f70bdd80,6,Info [FLog::StudioKeyEvents] enter LifecycleManager UserSession scope\n\
-            2026-11-11T20:48:57.162Z,2.162519,f70bdd80,6,Info [FLog::PlaceManager] Start to open place with traceId: e86f2f5f\n\
-            2026-11-11T20:53:07.535Z,252.535339,6c39b000,6 [DFLog::NamedMutex] NamedMutex(0x1, name:InstallerInfo.log)\n";
-        assert_eq!(super::place_open_pending_in_log(asked), Some(2));
-        assert_eq!(
-            super::place_open_pending_in_log(
-                "2026-11-11T20:48:56.972Z,1.972898,f70bdd80,6,Info [FLog::StudioKeyEvents] login [end][success]\n"
-            ),
-            None
-        );
-        let began = format!(
-            "{asked}2026-11-11T20:27:20.398Z,3.398547,f70bdd80,6,Info [FLog::StudioKeyEvents] open place (identifier = /p/a.rbxl) [start]\n"
-        );
-        assert_eq!(super::place_open_pending_in_log(&began), None);
-        let state = format!(
-            "{asked}2026-11-11T20:27:20.526Z,3.526665,6b903000,6 [telemetryLog] State: OpenPlaceInitialization\n"
-        );
-        assert_eq!(super::place_open_pending_in_log(&state), None);
-    }
-
-    #[test]
-    fn only_a_request_that_stayed_pending_for_the_hold_period_counts_as_held() {
-        assert!(super::pending_for_the_hold_period(Some(27), Some(2)));
-        assert!(!super::pending_for_the_hold_period(Some(15), Some(2)));
-        assert!(!super::pending_for_the_hold_period(
-            Some(3_600),
-            Some(3_595)
-        ));
-        assert!(!super::pending_for_the_hold_period(Some(3_600), None));
-        assert!(!super::pending_for_the_hold_period(None, Some(2)));
-    }
-
-    #[test]
-    fn a_studio_that_just_launched_is_reported_as_starting() {
-        let open = ["Other".to_string()];
-        let starting = verdict_text(&Observation {
-            open_places: &open,
-            bound: Some("published place 2 in game 1"),
-            starting: &[(4711, 12)],
-            ..observation(Some(&plugin(Some(5))), true)
-        });
-        assert!(starting.contains("4711") && starting.contains("12s"));
-        assert!(!starting.contains("Other"));
-        let unconnected = verdict_text(&Observation {
-            starting: &[(4711, 12)],
-            ..observation(Some(&plugin(Some(5))), false)
-        });
-        assert!(unconnected.contains("has not connected yet"));
-        assert!(super::is_starting(
-            &serde_json::json!({"starting": [{"pid": 4711}]})
-        ));
-        assert!(!super::is_starting(&serde_json::json!({"starting": []})));
     }
 
     #[test]

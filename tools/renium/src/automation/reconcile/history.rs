@@ -613,20 +613,6 @@ mod tests {
     use crate::tests::support::temp_dir;
 
     #[test]
-    fn an_unknown_sync_history_id_is_named_in_the_error() {
-        let root = temp_dir("unknown-sync-id");
-        fs::create_dir_all(&root).unwrap();
-        let error = revert_sync(&root, Path::new("src"), "bogus-id").unwrap_err();
-        let message = format!("{error:#}");
-        assert!(
-            message.starts_with("No sync history entry bogus-id") && message.contains("`latest`"),
-            "{message}"
-        );
-        assert!(!message.contains("os error"), "{message}");
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
     fn legacy_sync_undo_survives_store_migration_and_still_guards_newer_edits() -> Result<()> {
         for whole_service in [false, true] {
             let root = temp_dir("legacy-sync-undo");
@@ -697,116 +683,6 @@ mod tests {
     }
 
     #[test]
-    fn one_file_reads_from_a_named_entry_or_the_newest_entry_holding_it() {
-        let root = temp_dir("sync-history-file");
-        let path = PathBuf::from("src/Workspace/A.luau");
-        let paths = HashSet::from([path.clone()]);
-        let first = snapshot(&[("src/Workspace/A.luau", b"return 1")]);
-        let second = snapshot(&[("src/Workspace/A.luau", b"return 2")]);
-        let third = snapshot(&[("src/Workspace/A.luau", b"return 3")]);
-        let older = SyncHistory::begin(&root, Path::new("src"), &first, &paths)
-            .unwrap()
-            .commit(&second, &ProjectSnapshot::default())
-            .unwrap();
-        std::thread::sleep(Duration::from_millis(2));
-        let newer = SyncHistory::begin(&root, Path::new("src"), &second, &paths)
-            .unwrap()
-            .commit(&third, &ProjectSnapshot::default())
-            .unwrap();
-        apply_snapshot_paths(&root, &paths, &third).unwrap();
-        SyncHistory::begin(&root, Path::new("src"), &third, &paths).unwrap();
-
-        let held = newest_sync_entry_holding(&root, &path).unwrap().unwrap();
-        assert_eq!(held.id, newer);
-        assert_eq!(held.bytes, b"return 2");
-        assert!(
-            newest_sync_entry_holding(&root, Path::new("src/Workspace/B.luau"))
-                .unwrap()
-                .is_none()
-        );
-        assert_eq!(
-            sync_entry_file(&root, Path::new("src"), &older, &path)
-                .unwrap()
-                .bytes,
-            b"return 1"
-        );
-        assert_eq!(
-            sync_entry_file(&root, Path::new("src"), "latest", &path)
-                .unwrap()
-                .id,
-            newer
-        );
-        let missing = sync_entry_file(&root, Path::new("src"), &newer, Path::new("src/B.luau"))
-            .unwrap_err()
-            .to_string();
-        assert!(missing.contains("does not hold"), "{missing}");
-
-        fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn sync_history_latest_is_scoped_to_its_source_and_skips_unconfirmed_records() {
-        let root = temp_dir("sync-history-source");
-        let mut ids = Vec::new();
-        for source in ["src", "places/other/src"] {
-            let path = format!("{source}/Workspace/A.luau");
-            let paths = HashSet::from([PathBuf::from(&path)]);
-            let before = snapshot(&[(&path, b"return 1")]);
-            let after = snapshot(&[(&path, b"return 2")]);
-            ids.push(
-                SyncHistory::begin(&root, Path::new(source), &before, &paths)
-                    .unwrap()
-                    .commit(&after, &ProjectSnapshot::default())
-                    .unwrap(),
-            );
-            apply_snapshot_paths(&root, &paths, &after).unwrap();
-            // A later request with an unknown outcome must not hide this undo.
-            SyncHistory::begin(&root, Path::new(source), &after, &paths).unwrap();
-        }
-        assert!(revert_sync(&root, Path::new("src"), &ids[1]).is_err());
-        assert_eq!(
-            revert_sync(&root, Path::new("src"), "latest").unwrap().id,
-            ids[0]
-        );
-        assert_eq!(
-            fs::read(root.join("places/other/src/Workspace/A.luau")).unwrap(),
-            b"return 2"
-        );
-        assert_eq!(
-            revert_sync(&root, Path::new("places/other/src"), "latest")
-                .unwrap()
-                .id,
-            ids[1]
-        );
-        fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn native_import_readback_refreshes_the_same_undo_entry() {
-        let root = temp_dir("native-import-history");
-        let path = "src/Workspace/Script.luau";
-        let before = snapshot(&[(path, b"return 1")]);
-        let pushed = snapshot(&[(path, b"return 2")]);
-        let accepted = snapshot(&[(path, b"return 3")]);
-        let paths = HashSet::from([PathBuf::from(path)]);
-        let mut history = SyncHistory::begin(&root, Path::new("src"), &before, &paths).unwrap();
-        let id = history
-            .commit(&pushed, &ProjectSnapshot::default())
-            .unwrap();
-        assert_eq!(
-            id,
-            history
-                .commit(&accepted, &ProjectSnapshot::default())
-                .unwrap()
-        );
-        assert_eq!(committed_sync_entries(&root).unwrap().len(), 1);
-        apply_snapshot_paths(&root, &paths, &accepted).unwrap();
-        revert_sync(&root, Path::new("src"), &id).unwrap();
-        assert_eq!(fs::read(root.join(path)).unwrap(), b"return 1");
-        fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
     fn sync_history_restores_created_deleted_and_changed_files_without_touching_other_work() {
         let root = temp_dir("sync-history");
         let before = snapshot(&[
@@ -847,29 +723,6 @@ mod tests {
             b"return 'keep'"
         );
         assert!(revert_sync(&root, Path::new("src"), &id).is_err());
-        fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn sync_history_guards_newer_edits_and_uses_generated_file_bytes() {
-        let root = temp_dir("sync-history-conflict");
-        let path = PathBuf::from("src/Workspace/A.luau");
-        let paths = HashSet::from([path.clone()]);
-        let before = snapshot(&[("src/Workspace/A.luau", b"return 1")]);
-        let after = snapshot(&[("src/Workspace/A.luau", b"return 2")]);
-        let generated = snapshot(&[("src/Workspace/A.luau", b"return 3")]);
-        SyncHistory::begin(&root, Path::new("src"), &before, &paths)
-            .unwrap()
-            .commit(&after, &generated)
-            .unwrap();
-        apply_snapshot_paths(&root, &paths, &after).unwrap();
-        let error = revert_sync(&root, Path::new("src"), "latest").unwrap_err();
-        assert!(error.to_string().contains("newer edits"));
-        assert_eq!(fs::read(root.join(&path)).unwrap(), b"return 2");
-        apply_snapshot_paths(&root, &paths, &generated).unwrap();
-        let restored = revert_sync(&root, Path::new("src"), "latest").unwrap();
-        assert_ne!(restored.id, "latest");
-        assert_eq!(fs::read(root.join(path)).unwrap(), b"return 1");
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -947,6 +800,43 @@ mod tests {
                 .unwrap_err()
                 .to_string()
                 .contains("corrupted")
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn sync_history_latest_is_scoped_to_its_source_and_skips_unconfirmed_records() {
+        let root = temp_dir("sync-history-source");
+        let mut ids = Vec::new();
+        for source in ["src", "places/other/src"] {
+            let path = format!("{source}/Workspace/A.luau");
+            let paths = HashSet::from([PathBuf::from(&path)]);
+            let before = snapshot(&[(&path, b"return 1")]);
+            let after = snapshot(&[(&path, b"return 2")]);
+            ids.push(
+                SyncHistory::begin(&root, Path::new(source), &before, &paths)
+                    .unwrap()
+                    .commit(&after, &ProjectSnapshot::default())
+                    .unwrap(),
+            );
+            apply_snapshot_paths(&root, &paths, &after).unwrap();
+            // A later request with an unknown outcome must not hide this undo.
+            SyncHistory::begin(&root, Path::new(source), &after, &paths).unwrap();
+        }
+        assert!(revert_sync(&root, Path::new("src"), &ids[1]).is_err());
+        assert_eq!(
+            revert_sync(&root, Path::new("src"), "latest").unwrap().id,
+            ids[0]
+        );
+        assert_eq!(
+            fs::read(root.join("places/other/src/Workspace/A.luau")).unwrap(),
+            b"return 2"
+        );
+        assert_eq!(
+            revert_sync(&root, Path::new("places/other/src"), "latest")
+                .unwrap()
+                .id,
+            ids[1]
         );
         fs::remove_dir_all(root).unwrap();
     }

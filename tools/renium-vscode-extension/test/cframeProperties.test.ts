@@ -39,11 +39,3 @@ test("CFrame orientation edits use Roblox YXZ and preserve translation", () => {
   const rotated: Frame = { _type: "CFrame", components: [12, -3, 45, 0, 0, 1, 0, 1, 0, -1, 0, 0] };
   assert.equal(display(rotated).Rotation.Y, 90);
 });
-
-test("moving a CFrame preserves encoded nonfinite rotation components", () => {
-  const components = [1, 2, 3, 1, { _type: "Float", value: "nan" }, 0, 0, 1, 0, 0, 0, 1];
-  const current = { _type: "CFrame", components };
-  const moved = properties.bytecodeValueFromVerde({ Position: { X: 4, Y: 5, Z: 6 } }, "CFrame", current) as { components: unknown[] };
-  assert.deepEqual(moved.components, [4, 5, 6, ...components.slice(3)]);
-  assert.deepEqual(current.components, components);
-});

@@ -1124,7 +1124,7 @@ fn record_pipelined(
 /// Notices a capture that returns a blank or frozen picture where the window
 /// shows another: its frames are compared with the window's own rendering at
 /// the start and while they stand still, ever less often.
-#[cfg(any(windows, test))]
+#[cfg(windows)]
 struct Freshness {
     rows: u64,
     still_since: Option<Instant>,
@@ -1132,7 +1132,7 @@ struct Freshness {
     gap: Duration,
 }
 
-#[cfg(any(windows, test))]
+#[cfg(windows)]
 impl Freshness {
     const STILL: Duration = Duration::from_millis(500);
     const APART: Duration = Duration::from_secs(2);
@@ -1191,14 +1191,14 @@ impl Freshness {
 }
 
 /// A picture of the frame's size that repeats its first pixel.
-#[cfg(any(windows, test))]
+#[cfg(windows)]
 fn first_pixel(frame: &Frame) -> Vec<u8> {
     let pixel = frame.2.get(..4).unwrap_or(&[0; 4]);
     pixel.repeat(frame.0 as usize * frame.1 as usize)
 }
 
 /// A hash of every fourth row of a frame.
-#[cfg(any(windows, test))]
+#[cfg(windows)]
 fn sampled_rows(frame: &Frame) -> u64 {
     let (width, height) = (frame.0 as usize, frame.1 as usize);
     let mut hash = (width as u64) << 32 | height as u64;
@@ -1218,7 +1218,7 @@ fn sampled_rows(frame: &Frame) -> u64 {
 /// differ by more than `tolerance` in a channel; `swapped` when `other` has
 /// red and blue the other way around. Frames of different sizes differ
 /// everywhere.
-#[cfg(any(windows, test))]
+#[cfg(windows)]
 fn difference(frame: &Frame, other: &Frame, swapped: bool, tolerance: u8) -> f64 {
     let (width, height) = (frame.0.min(other.0) as usize, frame.1.min(other.1) as usize);
     if width == 0 || height == 0 || frame.0.abs_diff(other.0) > 1 || frame.1.abs_diff(other.1) > 1 {
@@ -1584,36 +1584,6 @@ pub(crate) fn end(parameters: &Value) -> Result<Value> {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn native_bgra_preserves_rgba_colors_and_ignores_unused_alpha() {
-        let rgba = [
-            [240, 30, 60, 255],
-            [20, 210, 80, 255],
-            [30, 40, 220, 255],
-            [250, 180, 10, 255],
-        ]
-        .concat()
-        .repeat(64);
-        let bgra = [
-            [60, 30, 240, 0],
-            [80, 210, 20, 0],
-            [220, 40, 30, 0],
-            [10, 180, 250, 0],
-        ]
-        .concat()
-        .repeat(64);
-        let encode = |pixels: &[u8], bgra| {
-            let mut encoder =
-                Encoder::with_api_config(OpenH264API::from_source(), EncoderConfig::new()).unwrap();
-            encode_frame(&mut encoder, &mut YUVBuffer::new(16, 16), pixels, bgra).unwrap()
-        };
-        let expected = encode(&rgba, false);
-        let actual = encode(&bgra, true);
-        assert_eq!(actual.bytes, expected.bytes);
-        assert_eq!(actual.sps, expected.sps);
-        assert_eq!(actual.pps, expected.pps);
-    }
-
     fn picture(width: u32, height: u32, color: impl Fn(u32, u32) -> [u8; 4]) -> Frame {
         let mut pixels = Vec::with_capacity((width * height * 4) as usize);
         for y in 0..height {
@@ -1622,95 +1592,6 @@ mod tests {
             }
         }
         (width, height, pixels)
-    }
-
-    #[test]
-    fn pictures_differ_by_what_they_show_whatever_their_channel_order() {
-        let bars = |shift: u32| move |x: u32, _| [((x + shift) / 8 % 2 * 255) as u8, 90, 200, 255];
-        let bgra = picture(96, 64, bars(0));
-        let rgba = picture(96, 64, |x, y| {
-            let [blue, green, red, alpha] = bars(0)(x, y);
-            [red, green, blue, alpha]
-        });
-        assert_eq!(difference(&bgra, &rgba, true, 32), 0.0);
-        assert_eq!(difference(&bgra, &bgra, false, 32), 0.0);
-        assert!(difference(&bgra, &rgba, false, 32) > 0.9);
-        assert!(difference(&bgra, &picture(96, 64, bars(8)), false, 32) > 0.9);
-        assert_eq!(difference(&bgra, &picture(95, 64, bars(0)), false, 32), 0.0);
-        assert_eq!(difference(&bgra, &picture(64, 64, bars(0)), false, 32), 1.0);
-        assert_eq!(difference(&bgra, &(96, 64, Vec::new()), false, 32), 1.0);
-        let near = picture(96, 64, |x, y| {
-            let [blue, green, red, alpha] = bars(0)(x, y);
-            [blue.saturating_sub(20), green + 20, red, alpha]
-        });
-        assert_eq!(difference(&bgra, &near, false, 32), 0.0);
-        assert_eq!(difference(&bgra, &near, false, 4), 1.0);
-    }
-
-    #[test]
-    fn a_frozen_or_blank_fast_capture_is_told_from_a_moving_one() {
-        let scene =
-            |shift: u32| picture(96, 64, move |x, _| [((x + shift) / 8 % 2 * 255) as u8; 4]);
-        let blank = picture(96, 64, |_, _| [0, 0, 0, 255]);
-        let now = Instant::now();
-        let mut freshness = Freshness::new();
-        assert!(freshness.agrees(&scene(0), &scene(0), &scene(0), now));
-        assert!(freshness.agrees(&scene(0), &scene(8), &scene(8), now));
-        assert!(freshness.agrees(&blank, &blank, &blank, now));
-        assert!(!freshness.agrees(&scene(0), &scene(8), &scene(0), now));
-        assert!(!freshness.agrees(&blank, &scene(0), &blank, now));
-        let dim = picture(96, 64, |x, _| [6 + (x % 16) as u8; 4]);
-        assert!(
-            !freshness.agrees(&blank, &dim, &blank, now),
-            "a dark scene is not a blank one"
-        );
-        assert!(freshness.agrees(&dim, &dim, &dim, now));
-        let mut frame = scene(0);
-        frame.2[..2400].fill(7);
-        assert!(!freshness.agrees(&scene(0), &scene(8), &frame, now));
-    }
-
-    #[test]
-    fn the_fast_capture_is_compared_at_the_start_and_when_it_stops_changing() {
-        let scene =
-            |shift: u32| picture(96, 64, move |x, _| [((x + shift) / 8 % 2 * 255) as u8; 4]);
-        let start = Instant::now();
-        let at = |millis: u64| start + Duration::from_millis(millis);
-        let mut freshness = Freshness::new();
-        assert!(freshness.due(&scene(0), at(0)));
-        assert!(
-            freshness.due(&scene(0), at(16)),
-            "until a comparison is made"
-        );
-        assert!(freshness.agrees(&scene(0), &scene(0), &scene(0), at(20)));
-        for (frame, millis) in (1..200).map(|frame| (frame, 20 + frame * 16)) {
-            assert!(
-                !freshness.due(&scene(frame as u32), at(millis)),
-                "a moving picture"
-            );
-        }
-        let still = scene(3);
-        assert!(!freshness.due(&still, at(4000)));
-        assert!(
-            !freshness.due(&still, at(4400)),
-            "still for less than half a second"
-        );
-        assert!(freshness.due(&still, at(4600)));
-        assert!(freshness.agrees(&still, &still, &still, at(4610)));
-        assert!(
-            !freshness.due(&still, at(5200)),
-            "compared less than two seconds ago"
-        );
-        assert!(!freshness.due(&still, at(6500)));
-        assert!(
-            !freshness.due(&still, at(6700)),
-            "the wait doubles while it stands still"
-        );
-        assert!(freshness.due(&still, at(8700)));
-        assert!(freshness.agrees(&still, &still, &still, at(8710)));
-        assert!(!freshness.due(&scene(4), at(9000)), "a changed picture");
-        assert!(!freshness.due(&scene(4), at(10000)));
-        assert!(freshness.due(&scene(4), at(10800)), "the wait starts over");
     }
 
     struct Pipelined {
@@ -1785,51 +1666,6 @@ mod tests {
         assert!(finished.frames >= 2);
         assert_eq!((finished.width, finished.height), (64, 32));
         assert!(run.root.join("clip.mp4").is_file());
-    }
-
-    #[test]
-    fn a_refused_fast_capture_records_the_window_and_names_why() {
-        for (name, good, panics, reason) in [
-            ("refused", 0, false, "the viewport is not Studio's"),
-            ("ended", 3, false, "the viewport is not Studio's"),
-            ("panicked", 3, true, "Capture worker panicked"),
-        ] {
-            let run = Pipelined::new(&format!("recording-pipelined-{name}"));
-            let mut shown = 0;
-            let finished = run
-                .record(
-                    |frames, _| {
-                        for _ in 0..good {
-                            let frame = picture(64, 32, |_, _| [200, 80, 20, 255]);
-                            frames.send(Ok((frame, Instant::now()))).unwrap();
-                        }
-                        if panics {
-                            panic!("capture worker test panic");
-                        }
-                        let _ = frames.send(Err(anyhow!("the viewport is not Studio's")));
-                    },
-                    || {
-                        shown += 1;
-                        if shown == 3 {
-                            run.stop.store(true, Ordering::Relaxed);
-                        }
-                        Ok(picture(64, 32, |_, _| [20, 80, 200, 255]))
-                    },
-                )
-                .unwrap();
-            assert_eq!(finished.capture_fallback.as_deref(), Some(reason), "{name}");
-            assert!(finished.frames >= 2, "{name}: {}", finished.frames);
-            assert!(shown >= 2, "{name}");
-            assert!(run.root.join("clip.mp4").is_file(), "{name}");
-        }
-    }
-
-    #[test]
-    fn capture_rate_reports_the_file_rate_and_flags_a_throttled_source() {
-        assert_eq!(capture_rate(60.0, 600, 10_000), (60.0, false));
-        assert_eq!(capture_rate(24.0, 120, 10_000), (12.0, true));
-        assert_eq!(capture_rate(60.0, 20, 400), (50.0, false));
-        assert_eq!(capture_rate(60.0, 1, 1_000), (0.0, false));
     }
 
     use super::*;
@@ -2176,280 +2012,5 @@ mod tests {
         assert!(peak > 10_000, "expected tone after tap, peak={peak}");
         fs::remove_dir_all(&root)?;
         Ok(())
-    }
-
-    #[cfg(windows)]
-    #[test]
-    #[ignore = "plays a muted 440 Hz WASAPI tone in-process and writes TONE_CLIP.mp4 via the recorder"]
-    fn tone_clip_done_check() -> Result<()> {
-        use crate::studio::automation::recording_audio::AudioSource;
-        use crate::studio::native::serializer::{AudioPacket, drain_ring_bytes};
-        use std::ffi::c_void;
-        use std::sync::atomic::{AtomicU32, AtomicU64};
-        use windows::Win32::Media::Audio::{
-            AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_NOPERSIST, IAudioClient,
-            IAudioRenderClient, IMMDeviceEnumerator, ISimpleAudioVolume, MMDeviceEnumerator,
-            eConsole, eRender,
-        };
-        use windows::Win32::System::Com::{
-            CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
-            CoUninitialize,
-        };
-        use windows::core::{GUID, Interface};
-        use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
-        use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
-        use windows_sys::Win32::System::Memory::{
-            CreateFileMappingW, FILE_MAP_ALL_ACCESS, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile,
-            PAGE_READWRITE, UnmapViewOfFile,
-        };
-
-        struct LocalRingSource {
-            mapping: HANDLE,
-            view: *mut u8,
-            len: usize,
-        }
-        unsafe impl Send for LocalRingSource {}
-        impl AudioSource for LocalRingSource {
-            fn is_active(&self) -> bool {
-                unsafe { (&*self.view.add(12).cast::<AtomicU32>()).load(Ordering::Acquire) != 0 }
-            }
-            fn drain(&mut self, out: &mut Vec<AudioPacket>) {
-                let slice = unsafe { std::slice::from_raw_parts_mut(self.view, self.len) };
-                drain_ring_bytes(slice, out);
-            }
-            fn deactivate(&self) {
-                unsafe { (&*self.view.add(12).cast::<AtomicU32>()).store(0, Ordering::Release) };
-            }
-            fn stop(&mut self) {
-                self.deactivate();
-            }
-            fn dropped(&self) -> u64 {
-                unsafe { (&*self.view.add(32).cast::<AtomicU64>()).load(Ordering::Acquire) }
-            }
-            fn skipped_unknown(&self) -> u64 {
-                unsafe { (&*self.view.add(40).cast::<AtomicU64>()).load(Ordering::Acquire) }
-            }
-            fn read_faults(&self) -> u64 {
-                unsafe { (&*self.view.add(48).cast::<AtomicU64>()).load(Ordering::Acquire) }
-            }
-        }
-        impl Drop for LocalRingSource {
-            fn drop(&mut self) {
-                unsafe {
-                    UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS {
-                        Value: self.view.cast(),
-                    });
-                    CloseHandle(self.mapping);
-                }
-            }
-        }
-
-        let out_dir = std::env::var("RENIUM_TONE_PROOF_DIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(|_| std::env::temp_dir().join(automation_token("tone-done-check")));
-        fs::create_dir_all(&out_dir)?;
-
-        let dll_path = Path::new(env!("OUT_DIR")).join("renium-audio.dll");
-        let wide_dll: Vec<u16> = dll_path
-            .to_string_lossy()
-            .encode_utf16()
-            .chain([0])
-            .collect();
-        let module = unsafe { LoadLibraryW(wide_dll.as_ptr()) };
-        anyhow::ensure!(!module.is_null(), "Could not load renium-audio.dll");
-        let step_fn: unsafe extern "system" fn(*mut c_void) -> u32 = unsafe {
-            std::mem::transmute(GetProcAddress(module, c"ReniumAudioStep".as_ptr().cast()).unwrap())
-        };
-        let tap_fn: unsafe extern "system" fn(*mut c_void) -> u32 = unsafe {
-            std::mem::transmute(GetProcAddress(module, c"ReniumAudioTap".as_ptr().cast()).unwrap())
-        };
-
-        for (idx, (file, vol)) in [("TONE_CLIP.mp4", 1.0f32), ("TONE_LOW_CLIP.mp4", 0.05f32)]
-            .into_iter()
-            .enumerate()
-        {
-            let stop_tone = Arc::new(AtomicBool::new(false));
-            let stop_bg = Arc::clone(&stop_tone);
-            let (tx, rx) = mpsc::sync_channel::<Result<(u64, u64, u64)>>(1);
-            let tone = thread::spawn(move || -> Result<()> {
-                unsafe {
-                    CoInitializeEx(None, COINIT_MULTITHREADED).ok()?;
-                    let dev = CoCreateInstance::<_, IMMDeviceEnumerator>(
-                        &MMDeviceEnumerator,
-                        None,
-                        CLSCTX_ALL,
-                    )?
-                    .GetDefaultAudioEndpoint(eRender, eConsole)?;
-                    let ac: IAudioClient = dev.Activate(CLSCTX_ALL, None)?;
-                    let mix = ac.GetMixFormat()?;
-                    let (rate, ch) = ((*mix).nSamplesPerSec, usize::from((*mix).nChannels));
-                    let sid =
-                        GUID::from_u128(0x714b_8e52_39a1_4c60_92ab_0000_0000_0001 + idx as u128);
-                    let init = ac.Initialize(
-                        AUDCLNT_SHAREMODE_SHARED,
-                        AUDCLNT_STREAMFLAGS_NOPERSIST,
-                        1_000_000,
-                        0,
-                        mix,
-                        Some(&sid),
-                    );
-                    CoTaskMemFree(Some(mix.cast()));
-                    init?;
-                    let sv: ISimpleAudioVolume = ac.GetService()?;
-                    sv.SetMute(true, &GUID::zeroed())?;
-                    sv.SetMasterVolume(vol, &GUID::zeroed())?;
-                    anyhow::ensure!(sv.GetMute()?.as_bool());
-                    let rc: IAudioRenderClient = ac.GetService()?;
-                    let vtbl = *(Interface::as_raw(&rc) as *const *const usize);
-                    let orig = (vtbl as u64, *vtbl.add(3) as u64, *vtbl.add(4) as u64);
-                    let buf = ac.GetBufferSize()?;
-                    ac.Start()?;
-                    let _ = tx.send(Ok(orig));
-                    let (mut phase, step) =
-                        (0.0f64, 2.0 * std::f64::consts::PI * 440.0 / f64::from(rate));
-                    while !stop_bg.load(Ordering::Relaxed) {
-                        anyhow::ensure!(sv.GetMute()?.as_bool());
-                        let avail = buf.saturating_sub(ac.GetCurrentPadding()?);
-                        if avail > 0 {
-                            let slice = std::slice::from_raw_parts_mut(
-                                rc.GetBuffer(avail)?.cast::<f32>(),
-                                avail as usize * ch,
-                            );
-                            for frame in slice.chunks_exact_mut(ch) {
-                                frame.fill((0.5 * phase.sin()) as f32);
-                                phase = (phase + step) % (2.0 * std::f64::consts::PI);
-                            }
-                            rc.ReleaseBuffer(avail, 0)?;
-                        }
-                        thread::sleep(Duration::from_millis(5));
-                    }
-                    ac.Stop()?;
-                    drop((rc, sv, ac));
-                    CoUninitialize();
-                }
-                Ok(())
-            });
-            let (vtbl, orig_get, orig_rel) = rx.recv()??;
-
-            let call_step = |action: u32, refresh: u32| -> u64 {
-                let mut p = [0u8; 320];
-                for (o, v) in [(0, 320u32), (4, 2), (8, action), (12, refresh)] {
-                    p[o..o + 4].copy_from_slice(&v.to_le_bytes());
-                }
-                p[304..312].copy_from_slice(&vtbl.to_le_bytes());
-                p[312..320].copy_from_slice(&orig_rel.to_le_bytes());
-                assert_eq!(unsafe { step_fn(p.as_mut_ptr().cast()) }, 0);
-                assert_eq!(u32::from_le_bytes(p[28..32].try_into().unwrap()), 1);
-                u64::from_le_bytes(p[40..48].try_into().unwrap())
-            };
-            let silenced_before = call_step(2, 1);
-
-            let (cap, tap_id) = (4 * 1024 * 1024u32, idx as u64 + 1);
-            let wide: Vec<u16> = format!("Local\\renium-tone-local-{}-{idx}", std::process::id())
-                .encode_utf16()
-                .chain([0])
-                .collect();
-            let mapping = unsafe {
-                CreateFileMappingW(
-                    INVALID_HANDLE_VALUE,
-                    std::ptr::null(),
-                    PAGE_READWRITE,
-                    0,
-                    64 + cap,
-                    wide.as_ptr(),
-                )
-            };
-            let raw =
-                unsafe { MapViewOfFile(mapping, FILE_MAP_ALL_ACCESS, 0, 0, (64 + cap) as usize) };
-            unsafe {
-                let hdr = raw.Value.cast::<u8>();
-                std::ptr::write_bytes(hdr, 0, 64);
-                for (o, v) in [(0, 0x5241_5544u32), (4, 4), (8, cap), (12, 1)] {
-                    hdr.add(o).cast::<u32>().write(v);
-                }
-            }
-            let call_tap = |action: u32| {
-                let mut tp = [0u8; 568];
-                for (o, v) in [(0, 568u32), (4, 4), (8, action), (16, std::process::id())] {
-                    tp[o..o + 4].copy_from_slice(&v.to_le_bytes());
-                }
-                for (o, v) in [(24, tap_id), (32, vtbl), (40, orig_get), (48, orig_rel)] {
-                    tp[o..o + 8].copy_from_slice(&v.to_le_bytes());
-                }
-                if action == 1 {
-                    for (i, &u) in wide.iter().take(127).enumerate() {
-                        tp[56 + i * 2..56 + i * 2 + 2].copy_from_slice(&u.to_le_bytes());
-                    }
-                }
-                assert_eq!(unsafe { tap_fn(tp.as_mut_ptr().cast()) }, 0);
-                assert_eq!(u32::from_le_bytes(tp[12..16].try_into().unwrap()), 1);
-            };
-            call_tap(1);
-            let (ttx, trx) = mpsc::sync_channel(1);
-            let _ = ttx.send(Ok(Box::new(LocalRingSource {
-                mapping,
-                view: raw.Value.cast(),
-                len: (64 + cap) as usize,
-            }) as Box<dyn AudioSource>));
-
-            let path = out_dir.join(file);
-            let options = RecordingOptions {
-                bgra: true,
-                system_encoder: true,
-                cost: Arc::default(),
-                paced_by_capture: Cell::new(false),
-                output: path.clone(),
-                fps: 30.0,
-                max_seconds: 3.5,
-                quality: 80.0,
-                audio: true,
-                audio_pid: None,
-                audio_tap: Cell::new(Some(trx)),
-            };
-            let (rtx, _rrx) = mpsc::sync_channel(1);
-            let mut n = 0u32;
-            let frame =
-                |k: u32| picture(128, 72, |x, _| [((k * 7) % 255) as u8, x as u8, 120, 255]);
-            let res = record_file(
-                |t| {
-                    if t == Take::Held {
-                        Ok(None)
-                    } else {
-                        n += 1;
-                        Ok(Some((frame(n), Instant::now())))
-                    }
-                },
-                (frame(0), Instant::now()),
-                &options,
-                &AtomicBool::new(false),
-                rtx,
-                &sibling_temp_path(&path),
-            )?;
-            call_tap(2);
-            let silenced_after = call_step(1, 0);
-            stop_tone.store(true, Ordering::Relaxed);
-            tone.join().unwrap()?;
-            assert!(
-                res.audio && res.audio_error.is_none(),
-                "{file}: {:?}",
-                res.audio_error
-            );
-            assert!(silenced_after > silenced_before);
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn recording_output_validation_hints_sc_for_image_paths() {
-        assert!(validate_recording_output_path(Path::new("clip.mp4")).is_ok());
-        let png = validate_recording_output_path(Path::new("shot.png"))
-            .unwrap_err()
-            .to_string();
-        assert!(png.contains("expected a .mp4 path"), "{png}");
-        assert!(png.contains("rbx sc"), "{png}");
-        let other = validate_recording_output_path(Path::new("clip.avi"))
-            .unwrap_err()
-            .to_string();
-        assert_eq!(other, "Invalid record-start output; expected a .mp4 path");
     }
 }

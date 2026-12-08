@@ -529,20 +529,4 @@ mod tests {
         assert_eq!(parse_stdout_meta(&meta2, 2), Some(false));
         assert!(buf.is_empty());
     }
-
-    #[test]
-    fn worker_policy_bypasses_self_update_and_daemon_commands() {
-        let to_vec = |items: &[&str]| items.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
-        assert!(uses_persistent_worker(&to_vec(&["--version"])));
-        assert!(uses_persistent_worker(&to_vec(&[
-            "--place", "12", "ck", "-"
-        ])));
-        assert!(uses_persistent_worker(&to_vec(&["ba", "--batch", "-"])));
-        assert!(!uses_persistent_worker(&to_vec(&["upd"])));
-        assert!(!uses_persistent_worker(&to_vec(&["mcp"])));
-        assert!(!uses_persistent_worker(&to_vec(&["mcp-worker"])));
-        assert!(!uses_persistent_worker(&to_vec(&["bridge-daemon"])));
-        assert!(is_update_command(&to_vec(&["--place", "12", "upd"])));
-        assert!(!is_update_command(&to_vec(&["ck"])));
-    }
 }

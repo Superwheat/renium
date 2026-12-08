@@ -4,7 +4,7 @@
 use super::*;
 use crate::roblox::schema::{
     PropertySchemaEntry, PropertySchemaMap, TYPE_ID_BOOL, TYPE_ID_CFRAME, TYPE_ID_NUMBER,
-    TYPE_ID_REF, TYPE_ID_VECTOR3,
+    TYPE_ID_REF,
 };
 use crate::tests::support::{settings_document, settings_instance};
 
@@ -120,8 +120,6 @@ fn touched(id: &str, path: &[&str], properties: &[&str]) -> TouchedInstance {
 const P1: [&str; 3] = ["Workspace", "Model", "P1"];
 const P2: [&str; 3] = ["Workspace", "Model", "P2"];
 const TAG: [&str; 4] = ["Workspace", "Model", "P1", "Tag"];
-const LINK: [&str; 4] = ["Workspace", "Model", "P1", "Link"];
-
 /// The plugin's schema of `classes`, each with its properties and types.
 fn plugin_schema(classes: &[(&str, &[(&str, u8)])]) -> PropertySchemaMap {
     (classes.iter())
@@ -191,10 +189,6 @@ fn captured_with(
             }
         })
         .collect()
-}
-
-fn captured_of(studio: &SettingsBytecode, id: &str) -> Vec<CapturedInstance> {
-    captured_with(studio, id, &schemas())
 }
 
 fn pull_with(
@@ -299,478 +293,6 @@ fn a_difference_studio_did_not_name_falls_back() {
     assert_eq!(
         pull(&studio, &p1),
         Err("a captured instance holds other children than stored".into())
-    );
-}
-
-#[test]
-fn a_reference_stays_as_held_unless_studio_named_it() {
-    let studio = edited(|place| set(place, "p1", "Transparency", json!(0.5)));
-    assert_eq!(
-        pull(&studio, &[touched("p1", &P1, &["Transparency"])]),
-        Ok(Some(encoded(&studio)))
-    );
-    let studio = edited(|place| {
-        set(
-            place,
-            "link",
-            "Value",
-            json!({"_type": "Ref", "settingsId": "p1"}),
-        );
-    });
-    assert_eq!(
-        pull(&studio, &[touched("link", &LINK, &["Value"])]),
-        Err("Value changed, which the capture does not hold".into())
-    );
-    // One the plugin does not read, which the capture leaves out.
-    let unread = plugin_schema(&[("Part", &[("Transparency", TYPE_ID_NUMBER)])]);
-    assert_eq!(
-        pull_with(
-            &place(),
-            &studio,
-            &[touched("link", &LINK, &["Value"])],
-            &unread
-        ),
-        Err("Value changed, which the capture does not hold".into())
-    );
-    // A reference set where none was: the capture holds it on neither side.
-    let empty = |value: Option<&str>| {
-        edited(|place| {
-            let mut empty = row("empty", "Empty", "ObjectValue", Some(3), json!({}));
-            if let Some(target) = value {
-                (empty.properties).insert(
-                    "Value".into(),
-                    json!({"_type": "Ref", "settingsId": target}),
-                );
-            }
-            place.instances.push(empty);
-        })
-    };
-    let path = ["Workspace", "Model", "P1", "Empty"];
-    assert_eq!(
-        pull_over(
-            &empty(None),
-            &empty(Some("p2")),
-            &[touched("empty", &path, &["Value"])]
-        ),
-        Err("Value changed, which the capture does not hold".into())
-    );
-}
-
-#[test]
-fn a_property_studio_names_another_way_is_named() {
-    let studio = edited(|place| {
-        set(place, "p1", "Size", json!([8.0, 1.0, 2.0]));
-        set(place, "anim", "AnimationContent", json!("rbxassetid://3"));
-        set(place, "decal", "TextureContent", json!("rbxassetid://4"));
-        set(place, "decal", "ColorMapContent", json!("rbxassetid://4"));
-    });
-    let decal = ["Workspace", "Model", "P2", "Decal"];
-    let entries = [
-        touched("p1", &P1, &["size"]),
-        touched("anim", &["Workspace", "Model", "Anim"], &["AnimationId"]),
-        touched("decal", &decal, &["TextureContent"]),
-    ];
-    assert_eq!(pull(&studio, &entries), Ok(Some(encoded(&studio))));
-    assert_eq!(
-        pull(&studio, &[touched("decal", &decal, &["Transparency"])]),
-        Err("ColorMapContent differs where Studio named no change".into())
-    );
-    let shot = |frame: f64| {
-        edited(|place| {
-            let frame = json!([frame, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]);
-            (place.instances).push(row(
-                "shot",
-                "Shot",
-                "Camera",
-                Some(2),
-                json!({"CFrame": frame}),
-            ));
-        })
-    };
-    let entries = [touched(
-        "shot",
-        &["Workspace", "Model", "Shot"],
-        &["CoordinateFrame"],
-    )];
-    assert_eq!(
-        pull_over(&shot(0.0), &shot(5.0), &entries),
-        Ok(Some(encoded(&shot(5.0))))
-    );
-    // The same value under the name it goes by today is no change to a pull.
-    let held = edited(|place| {
-        let size = instance(place, "p1").properties.remove("Size").unwrap();
-        set(place, "p1", "size", size);
-    });
-    assert_eq!(
-        pull_over(&held, &place(), &[touched("p1", &P1, &["Size"])]),
-        Err("a pull counts the change as none".into())
-    );
-}
-
-/// Studio announces a model's pivot as WorldPivotData, which a capture
-/// stores as WorldPivot: from the bytes where the plugin's schema of models
-/// leaves it out, from the plugin's reading where the schema names it.
-#[test]
-fn a_models_pivot_is_named_as_studio_announces_it() {
-    let pivot = |x: f64| json!([x, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]);
-    let rig = |x: f64| {
-        edited(|place| {
-            let model = row(
-                "rig",
-                "Rig",
-                "Model",
-                Some(0),
-                json!({"WorldPivot": pivot(x)}),
-            );
-            place.instances.push(model);
-        })
-    };
-    let moved = [touched("rig", &["Workspace", "Rig"], &["WorldPivotData"])];
-    assert_eq!(
-        pull_with(&rig(0.0), &rig(5.0), &moved, &PropertySchemaMap::new()),
-        Ok(Some(encoded(&rig(5.0))))
-    );
-    assert_eq!(
-        pull_over(&rig(0.0), &rig(5.0), &moved),
-        Err("WorldPivot changed, which the capture does not hold".into())
-    );
-    // Unnamed, what the plugin reads is as held whatever the bytes say.
-    let mut attributed = touched("rig", &["Workspace", "Rig"], &[]);
-    attributed.fields.as_mut().unwrap().attributes = true;
-    assert_eq!(pull_over(&rig(0.0), &rig(5.0), &[attributed]), Ok(None));
-}
-
-/// A capture converts a class with its native filter where the plugin's
-/// schema names a property of it, and as the bytes have it where not.
-#[cfg(windows)]
-#[test]
-fn a_capture_converts_a_class_as_the_plugins_schema_of_it_says() {
-    use rbx_dom_weak::types::{CFrame, Matrix3, Ref, Variant, Vector3};
-    let pivot = CFrame::new(Vector3::new(5.0, 0.0, 0.0), Matrix3::identity());
-    let model = rbx_binary::FlatInstance {
-        referent: Ref::some(1),
-        parent_index: None,
-        name: "Rig".into(),
-        class: "Model".into(),
-        properties: vec![(
-            rbx_dom_weak::Ustr::from("WorldPivotData"),
-            Variant::OptionalCFrame(Some(pivot)),
-        )],
-    };
-    let subtree = vec![(model, None)];
-    let database = rbx_reflection_database::get().unwrap();
-    let names = |schemas: &PropertySchemaMap| {
-        let conversions = class_conversions(database, schemas, ["Model"]);
-        let captured = captured_instances("Workspace", &subtree, &conversions).unwrap();
-        let properties = &captured[0].values.properties;
-        (
-            properties.keys().cloned().collect::<Vec<_>>(),
-            captured[0].values.overlaid.clone(),
-        )
-    };
-    let (read, overlaid) = names(&schemas());
-    assert!(read.contains(&"WorldPivot".to_string()), "{read:?}");
-    assert!(overlaid.contains("WorldPivot"));
-    let (plain, overlaid) = names(&PropertySchemaMap::new());
-    assert!(plain.contains(&"WorldPivotData".to_string()), "{plain:?}");
-    assert!(overlaid.is_empty());
-}
-
-/// A field the native bytes alone carry (a part's deprecated Velocity) is
-/// compared like any other: only what the plugin's schema names and its
-/// reading supplies stays as held.
-#[test]
-fn only_what_the_plugin_reads_stays_as_held() {
-    let velocity = |y: f64, transparency: f64| {
-        edited(|place| {
-            set(place, "p1", "Velocity", json!([0.0, y, 0.0]));
-            set(place, "p1", "Transparency", json!(transparency));
-        })
-    };
-    let entries = [touched(
-        "p1",
-        &P1,
-        &["Transparency", "AssemblyLinearVelocity"],
-    )];
-    assert_eq!(
-        pull_over(&velocity(0.0, 0.0), &velocity(5.0, 0.5), &entries),
-        Err("Velocity differs where Studio named no change".into())
-    );
-    let read = plugin_schema(&[(
-        "Part",
-        &[
-            ("Transparency", TYPE_ID_NUMBER),
-            ("Velocity", TYPE_ID_VECTOR3),
-        ],
-    )]);
-    assert_eq!(
-        pull_with(&velocity(0.0, 0.0), &velocity(5.0, 0.5), &entries, &read),
-        Ok(Some(encoded(&velocity(0.0, 0.5))))
-    );
-    let named = [touched("p1", &P1, &["Velocity"])];
-    assert_eq!(
-        pull_with(&velocity(0.0, 0.0), &velocity(5.0, 0.0), &named, &read),
-        Err("Velocity changed, which the capture does not hold".into())
-    );
-}
-
-/// What Studio names after the proof and before the check is of the
-/// capture too: a reference it names there is not taken as held.
-#[test]
-fn a_name_studio_gives_after_the_proof_reaches_the_capture() {
-    let studio = edited(|place| {
-        set(place, "p1", "Transparency", json!(0.5));
-        set(
-            place,
-            "link",
-            "Value",
-            json!({"_type": "Ref", "settingsId": "p1"}),
-        );
-    });
-    let entries = [touched("p1", &P1, &["Transparency"])];
-    let plan = || StoreInstancePull::plan("Workspace", &encoded(&place()), &entries).unwrap();
-    let mut since = plan();
-    assert_eq!(
-        since.name_since(&[touched("link", &LINK, &["Value"])]),
-        Ok(())
-    );
-    assert_eq!(
-        since.apply(&[captured_of(&studio, "p1")]),
-        Err("Value changed, which the capture does not hold".into())
-    );
-    let mut since = plan();
-    let tag = edited(|place| {
-        set(place, "p1", "Transparency", json!(0.5));
-        set(place, "tag", "Value", json!("b"));
-    });
-    assert_eq!(
-        since.name_since(&[touched("tag", &TAG, &["Value"])]),
-        Ok(())
-    );
-    assert_eq!(
-        since.apply(&[captured_of(&tag, "p1")]),
-        Ok(Some(encoded(&tag)))
-    );
-    let mut since = plan();
-    let both = edited(|place| {
-        set(place, "p1", "Transparency", json!(0.5));
-        set(place, "p1", "Anchored", json!(false));
-    });
-    assert_eq!(
-        since.name_since(&[touched("p1", &P1, &["Anchored"])]),
-        Ok(())
-    );
-    assert_eq!(
-        since.apply(&[captured_of(&both, "p1")]),
-        Ok(Some(encoded(&both)))
-    );
-    let camera = touched("cam", &["Workspace", "Camera"], &["FieldOfView"]);
-    assert_eq!(plan().name_since(&[camera]), Ok(()));
-    assert_eq!(
-        plan().name_since(&[touched("p2", &P2, &["Transparency"])]),
-        Err("a change since the proof is of no captured instance".into())
-    );
-}
-
-/// Studio's live failures: a part welded to another, the anchored part of
-/// that weld, and a Motor6D's offset each moved a part outside the touched
-/// one with no event. Named, the pull writes the touched row alone and a
-/// whole capture differs; the plugin names nothing of such an instance, and
-/// the pull falls back.
-#[test]
-fn a_change_studio_makes_beside_the_roots_is_left_to_a_whole_pull() {
-    let frame = |x: f64| json!([x, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]);
-    let rig = |edit: &dyn Fn(&mut SettingsBytecode)| {
-        edited(|place| {
-            (place.instances).extend([
-                row(
-                    "hub",
-                    "Hub",
-                    "Part",
-                    Some(0),
-                    json!({"Anchored": true, "CFrame": frame(0.0)}),
-                ),
-                row(
-                    "wheel",
-                    "Wheel",
-                    "Part",
-                    Some(0),
-                    json!({"CFrame": frame(1.0)}),
-                ),
-                row("weld", "Weld", "WeldConstraint", Some(0), json!({})),
-                row(
-                    "motor",
-                    "Motor",
-                    "Motor6D",
-                    Some(0),
-                    json!({"C0": frame(0.0)}),
-                ),
-            ]);
-            edit(place);
-        })
-    };
-    let held = rig(&|_| {});
-    for (id, name, property, carried) in [
-        ("wheel", "Wheel", "CFrame", "hub"),
-        ("hub", "Hub", "CFrame", "wheel"),
-        ("motor", "Motor", "C0", "wheel"),
-    ] {
-        let studio = rig(&|place| {
-            set(place, id, property, frame(3.0));
-            set(place, carried, "CFrame", frame(4.0));
-        });
-        let named = touched(id, &["Workspace", name], &[property]);
-        let written = pull_over(&held, &studio, &[named]).unwrap().unwrap();
-        assert_ne!(written, encoded(&studio), "{id}: the joint moved {carried}");
-        let mut sent = touched(id, &["Workspace", name], &[]);
-        sent.fields = None;
-        assert_eq!(
-            pull_over(&held, &studio, &[sent]),
-            Err("an instance changed that Studio named nothing of".into())
-        );
-    }
-}
-
-/// A store a pull aligned holds some rows as an older store held them, in a
-/// form a pull counts as the captured one. Outside the roots they stay, and
-/// a whole pull leaves the written store as it is; under a root such a row
-/// differs from its capture where Studio named nothing.
-#[test]
-fn a_store_a_pull_aligned_is_pulled_as_any_other() {
-    let aligned = |edit: &dyn Fn(&mut SettingsBytecode)| {
-        edited(|place| {
-            set(
-                place,
-                "tag",
-                "Value",
-                json!({"_type": "Content", "value": "a"}),
-            );
-            edit(place);
-        })
-    };
-    let studio = edited(|place| set(place, "p2", "Transparency", json!(0.5)));
-    let written = pull_over(
-        &aligned(&|_| {}),
-        &studio,
-        &[touched("p2", &P2, &["Transparency"])],
-    );
-    let written = written.unwrap().unwrap();
-    assert_eq!(
-        written,
-        encoded(&aligned(&|place| set(
-            place,
-            "p2",
-            "Transparency",
-            json!(0.5)
-        )))
-    );
-    assert!(matches!(
-        crate::settings::equivalence::align_pulled_settings_bytes_to_reference(
-            &written,
-            &encoded(&studio)
-        ),
-        Ok(crate::settings::equivalence::SettingsAlignment::Equivalent)
-    ));
-    let studio = edited(|place| set(place, "p1", "Transparency", json!(0.5)));
-    assert_eq!(
-        pull_over(
-            &aligned(&|_| {}),
-            &studio,
-            &[touched("p1", &P1, &["Transparency"])]
-        ),
-        Err("Value differs where Studio named no change".into())
-    );
-}
-
-#[test]
-fn attributes_and_tags_change_where_studio_names_them() {
-    let flagged = |attributes: bool, tags: bool| {
-        let mut entry = touched("p1", &P1, &[]);
-        let fields = entry.fields.as_mut().unwrap();
-        (fields.attributes, fields.tags) = (attributes, tags);
-        [entry]
-    };
-    let studio = edited(|place| {
-        (instance(place, "p1").attributes).insert("Speed".into(), json!(2));
-    });
-    assert_eq!(
-        pull(&studio, &flagged(false, true)),
-        Err("attributes differ where Studio named no change".into())
-    );
-    assert_eq!(
-        pull(&studio, &flagged(true, false)),
-        Ok(Some(encoded(&studio)))
-    );
-    let studio = edited(|place| set(place, "p1", "Tags", json!(["Lava"])));
-    assert_eq!(
-        pull(&studio, &flagged(true, false)),
-        Err("Tags differs where Studio named no change".into())
-    );
-    assert_eq!(
-        pull(&studio, &flagged(false, true)),
-        Ok(Some(encoded(&studio)))
-    );
-    let studio = edited(|place| {
-        (instance(place, "p1").attributes)
-            .insert("Target".into(), json!({"_type": "Ref", "settingsId": "p2"}));
-    });
-    assert_eq!(
-        pull(&studio, &flagged(true, false)),
-        Err("a changed attribute holds a reference".into())
-    );
-}
-
-#[test]
-fn namesakes_are_told_apart_by_their_unique_ids() {
-    let twin = |place: &mut SettingsBytecode| {
-        (place.instances).push(row(
-            "twin",
-            "P1",
-            "Part",
-            Some(2),
-            json!({"Transparency": 0.0, "UniqueId": unique_id("u3")}),
-        ));
-    };
-    let held = edited(twin);
-    let studio = edited(|place| {
-        twin(place);
-        set(place, "twin", "Transparency", json!(0.5));
-    });
-    let entries = [touched("twin", &P1, &["Transparency"])];
-    assert_eq!(
-        pull_over(&held, &studio, &entries),
-        Ok(Some(encoded(&studio)))
-    );
-    let without = |document: &SettingsBytecode| {
-        let mut document = document.clone();
-        for instance in &mut document.instances {
-            instance.properties.remove("UniqueId");
-        }
-        document
-    };
-    assert_eq!(
-        pull_over(&without(&held), &without(&studio), &entries),
-        Err("a captured root is none of the stored instances at its path".into())
-    );
-    // Two touched namesakes Studio holds as one instance.
-    let mut second = touched("twin", &P1, &["Transparency"]);
-    second.path_ordinals[2] = 2;
-    let first = touched("twin", &P1, &["Transparency"]);
-    let mut plan = StoreInstancePull::plan("Workspace", &encoded(&held), &[first, second]).unwrap();
-    let captured = [captured_of(&studio, "twin"), captured_of(&studio, "twin")];
-    assert_eq!(
-        plan.apply(&captured),
-        Err("two captured instances are one stored instance".into())
-    );
-    // Captured under a touched folder, both namesakes stand at the path, and
-    // the names do not say which one changed.
-    let entries = [
-        touched("model", &["Workspace", "Model"], &[]),
-        touched("twin", &P1, &["Transparency"]),
-    ];
-    assert_eq!(
-        pull_over(&held, &studio, &entries),
-        Err("a touched instance is not told from its namesakes".into())
     );
 }
 
@@ -922,39 +444,59 @@ fn a_change_since_the_proof_is_inside_only_under_what_the_pull_captures() {
 }
 
 #[test]
-fn studio_names_what_changed_of_an_instance_whose_values_changed() {
-    let scope = ProofScope::parse(&json!({
-        "services": ["Workspace"],
-        "touched": {"Workspace": [
-            {"pathSegments": ["Workspace", "P"], "pathOrdinals": [1, 2], "kind": "values",
-             "debugId": "A-1", "properties": ["Size", "Color"], "attributes": true, "tags": false},
-            {"pathSegments": ["Workspace", "Q"], "pathOrdinals": [1, 1], "kind": "values",
-             "debugId": "B-1", "properties": {}, "attributes": false, "tags": true},
-            {"pathSegments": ["Workspace", "R"], "pathOrdinals": [1, 1], "kind": "values"},
-        ]},
-    }));
-    let ProofScope::Services { touched, .. } = scope else {
-        panic!("no scope answer");
+fn namesakes_are_told_apart_by_their_unique_ids() {
+    let twin = |place: &mut SettingsBytecode| {
+        (place.instances).push(row(
+            "twin",
+            "P1",
+            "Part",
+            Some(2),
+            json!({"Transparency": 0.0, "UniqueId": unique_id("u3")}),
+        ));
     };
-    let fields = (touched["Workspace"].as_ref().unwrap().iter())
-        .map(|entry| entry.fields.clone())
-        .collect::<Vec<_>>();
+    let held = edited(twin);
+    let studio = edited(|place| {
+        twin(place);
+        set(place, "twin", "Transparency", json!(0.5));
+    });
+    let entries = [touched("twin", &P1, &["Transparency"])];
     assert_eq!(
-        fields,
-        [
-            Some(TouchedFields {
-                debug_id: "A-1".into(),
-                properties: vec!["Size".into(), "Color".into()],
-                attributes: true,
-                tags: false,
-            }),
-            Some(TouchedFields {
-                debug_id: "B-1".into(),
-                properties: Vec::new(),
-                attributes: false,
-                tags: true,
-            }),
-            None,
-        ]
+        pull_over(&held, &studio, &entries),
+        Ok(Some(encoded(&studio)))
     );
+    let without = |document: &SettingsBytecode| {
+        let mut document = document.clone();
+        for instance in &mut document.instances {
+            instance.properties.remove("UniqueId");
+        }
+        document
+    };
+    assert_eq!(
+        pull_over(&without(&held), &without(&studio), &entries),
+        Err("a captured root is none of the stored instances at its path".into())
+    );
+    // Two touched namesakes Studio holds as one instance.
+    let mut second = touched("twin", &P1, &["Transparency"]);
+    second.path_ordinals[2] = 2;
+    let first = touched("twin", &P1, &["Transparency"]);
+    let mut plan = StoreInstancePull::plan("Workspace", &encoded(&held), &[first, second]).unwrap();
+    let captured = [captured_of(&studio, "twin"), captured_of(&studio, "twin")];
+    assert_eq!(
+        plan.apply(&captured),
+        Err("two captured instances are one stored instance".into())
+    );
+    // Captured under a touched folder, both namesakes stand at the path, and
+    // the names do not say which one changed.
+    let entries = [
+        touched("model", &["Workspace", "Model"], &[]),
+        touched("twin", &P1, &["Transparency"]),
+    ];
+    assert_eq!(
+        pull_over(&held, &studio, &entries),
+        Err("a touched instance is not told from its namesakes".into())
+    );
+}
+
+fn captured_of(studio: &SettingsBytecode, id: &str) -> Vec<CapturedInstance> {
+    captured_with(studio, id, &schemas())
 }

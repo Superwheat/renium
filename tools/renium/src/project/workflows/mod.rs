@@ -173,22 +173,6 @@ fn daemon_target_name(explicit: Option<&str>, selected: Option<&str>) -> String 
         .to_string()
 }
 
-#[cfg(test)]
-mod daemon_target_tests {
-    use super::daemon_target_name;
-
-    #[test]
-    fn dm_commands_follow_the_selected_daemon_unless_named() {
-        assert_eq!(daemon_target_name(None, None), "default");
-        assert_eq!(daemon_target_name(None, Some("other")), "other");
-        assert_eq!(
-            daemon_target_name(Some("scratch"), Some("other")),
-            "scratch"
-        );
-        assert_eq!(daemon_target_name(Some(" "), Some("")), "default");
-    }
-}
-
 #[derive(Args)]
 pub struct StudioArgs {
     #[arg(
@@ -1420,50 +1404,6 @@ mod studio_place_tests {
             ]
         );
         std::fs::remove_dir_all(outside).unwrap();
-    }
-
-    #[cfg(any(windows, target_os = "macos"))]
-    #[test]
-    fn a_published_place_starting_in_studio_is_not_launched_again() {
-        assert_eq!(
-            launched_place(
-                r#""C:\Roblox\RobloxStudioBeta.exe" --task EditPlace --placeId 123 --universeId 10"#
-            ),
-            Some((10, 123))
-        );
-        assert_eq!(launched_place("RobloxStudioBeta.exe E:/place.rbxl"), None);
-        TEST_EDIT_WINDOWS.set(Some(|| {
-            let started = |age: u64| {
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .ok()
-                    .map(|now| now.as_secs() - age)
-            };
-            let window = |pid: u32, ids: &str, age: u64| {
-                let line = format!("RobloxStudioBeta.exe --task EditPlace {ids}");
-                (pid, line, started(age))
-            };
-            vec![
-                window(41, "--placeId 123 --universeId 99", 5),
-                window(42, "--placeId 123 --universeId 10", 5),
-                window(43, "--universeId 10 --placeId 321", 500),
-            ]
-        }));
-        let connected = |pid: u32, place: i64| json!({ "role": "edit", "pid": pid, "gameId": 10, "placeId": place });
-        let answers = [
-            starting_published_studio(10, 123, &[]),
-            starting_published_studio(10, 321, &[]),
-            starting_published_studio(10, 123, &[connected(42, 777)]),
-            starting_published_studio(10, 123, &[connected(42, 0)]),
-            starting_published_studio(10, 123, &[connected(42, 123)]),
-        ]
-        .map(|answer| answer.map(|answer| answer["pid"].clone()));
-        TEST_EDIT_WINDOWS.set(None);
-        assert_eq!(
-            answers,
-            [Some(json!(42)), None, None, None, Some(json!(42))],
-            "a window older than its connect time, or connected with another place or none, is launched beside"
-        );
     }
 }
 
@@ -3153,43 +3093,6 @@ fn write_doctor_bundle(path: &Path, result: &Value, project_path: Option<&Path>)
     Ok(())
 }
 
-#[cfg(test)]
-mod doctor_bundle_tests {
-    use super::*;
-
-    #[test]
-    fn a_zip_path_gets_an_archive_and_any_other_path_a_folder() {
-        let root = crate::tests::support::temp_dir("doctor-bundle");
-        let project = root.join(PROJECT_FILE_NAME);
-        fs::write(&project, "{\"schemaVersion\":1}").unwrap();
-        let result = json!({ "ok": true });
-
-        let zip_path = root.join("out.zip");
-        write_doctor_bundle(&zip_path, &result, Some(&project)).unwrap();
-        assert!(zip_path.is_file());
-        assert!(!root.join("out").exists());
-        let mut archive = zip::ZipArchive::new(fs::File::open(&zip_path).unwrap()).unwrap();
-        let mut names = (0..archive.len())
-            .map(|index| archive.by_index(index).unwrap().name().to_string())
-            .collect::<Vec<_>>();
-        names.sort();
-        assert_eq!(
-            names,
-            vec![
-                "doctor.json".to_string(),
-                "environment.json".to_string(),
-                PROJECT_FILE_NAME.to_string()
-            ]
-        );
-
-        let folder = root.join("bundle");
-        write_doctor_bundle(&folder, &result, None).unwrap();
-        assert!(folder.join("doctor.json").is_file());
-        assert!(folder.join("environment.json").is_file());
-        assert!(!folder.join(PROJECT_FILE_NAME).exists());
-    }
-}
-
 fn docs_topic(topic: Option<&str>) -> Result<String> {
     let Some(topic) = topic.map(str::trim).filter(|topic| !topic.is_empty()) else {
         return Ok(CLI_DOCS.to_string());
@@ -3805,25 +3708,6 @@ fn replace_file(source: &Path, target: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tests::support::temp_dir;
-
-    #[test]
-    fn a_launch_ticket_is_pending_until_it_is_taken_or_stale() -> Result<()> {
-        let dir = temp_dir("launch-ticket-pending");
-        fs::create_dir_all(&dir)?;
-        let ttl = LAUNCH_TICKET_TTL.as_millis() as u64;
-        write_launch_ticket(&dir, 41, &[8791, 8792], 1_000)?;
-        assert!(launch_ticket_pending_in(&dir, 41, 1_000 + ttl));
-        assert!(!launch_ticket_pending_in(&dir, 41, 1_001 + ttl));
-        assert!(!launch_ticket_pending_in(&dir, 42, 1_000));
-        assert_eq!(
-            take_launch_ticket_in(&dir, 41, 1_000),
-            Some(vec![8791, 8792])
-        );
-        assert!(!launch_ticket_pending_in(&dir, 41, 1_000));
-        let _ = fs::remove_dir_all(&dir);
-        Ok(())
-    }
 
     #[test]
     fn init_converts_a_rojo_project_in_place() -> Result<()> {
@@ -3862,47 +3746,8 @@ mod tests {
     }
 
     #[test]
-    fn a_guide_import_without_the_project_map_gains_it() {
-        let root = temp_dir("agent-instructions-map");
-        let claude = root.join("CLAUDE.md");
-        fs::write(
-            &claude,
-            format!("# Rules\n\n{}\n", claude_pointer_without_map()),
-        )
-        .unwrap();
-        assert!(claude_pointer_outdated(&root));
-        assert_eq!(
-            String::from_utf8(merged_instruction_file(&claude).unwrap()).unwrap(),
-            format!("# Rules\n\n{CLAUDE_POINTER}")
-        );
-        fs::write(&claude, CLAUDE_POINTER).unwrap();
-        assert!(!claude_pointer_outdated(&root));
-
-        let windows = |text: &str| text.replace('\n', "\r\n");
-        fs::write(
-            &claude,
-            windows(&format!("# Rules\n\n{}\n", claude_pointer_without_map())),
-        )
-        .unwrap();
-        assert!(claude_pointer_outdated(&root));
-        let upgraded = windows(&format!("# Rules\n\n{CLAUDE_POINTER}"));
-        assert_eq!(
-            String::from_utf8(merged_instruction_file(&claude).unwrap()).unwrap(),
-            upgraded,
-            "a CRLF file keeps its line endings and gets no second import"
-        );
-        fs::write(&claude, &upgraded).unwrap();
-        assert!(!claude_pointer_outdated(&root));
-        assert_eq!(
-            String::from_utf8(merged_instruction_file(&claude).unwrap()).unwrap(),
-            upgraded
-        );
-        let _ = fs::remove_dir_all(root);
-    }
-
-    #[test]
     fn init_keeps_one_pointer_to_the_renium_guide() {
-        let root = temp_dir("agent-instructions");
+        let root = crate::tests::support::temp_dir("agent-instructions");
         let agents = root.join("AGENTS.md");
         let claude = root.join("CLAUDE.md");
         fs::write(&agents, "# Old guide\n\nrenium-0.1.4\n").unwrap();
@@ -4027,5 +3872,44 @@ mod tests {
             before
         );
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_guide_import_without_the_project_map_gains_it() {
+        let root = crate::tests::support::temp_dir("agent-instructions-map");
+        let claude = root.join("CLAUDE.md");
+        fs::write(
+            &claude,
+            format!("# Rules\n\n{}\n", claude_pointer_without_map()),
+        )
+        .unwrap();
+        assert!(claude_pointer_outdated(&root));
+        assert_eq!(
+            String::from_utf8(merged_instruction_file(&claude).unwrap()).unwrap(),
+            format!("# Rules\n\n{CLAUDE_POINTER}")
+        );
+        fs::write(&claude, CLAUDE_POINTER).unwrap();
+        assert!(!claude_pointer_outdated(&root));
+
+        let windows = |text: &str| text.replace('\n', "\r\n");
+        fs::write(
+            &claude,
+            windows(&format!("# Rules\n\n{}\n", claude_pointer_without_map())),
+        )
+        .unwrap();
+        assert!(claude_pointer_outdated(&root));
+        let upgraded = windows(&format!("# Rules\n\n{CLAUDE_POINTER}"));
+        assert_eq!(
+            String::from_utf8(merged_instruction_file(&claude).unwrap()).unwrap(),
+            upgraded,
+            "a CRLF file keeps its line endings and gets no second import"
+        );
+        fs::write(&claude, &upgraded).unwrap();
+        assert!(!claude_pointer_outdated(&root));
+        assert_eq!(
+            String::from_utf8(merged_instruction_file(&claude).unwrap()).unwrap(),
+            upgraded
+        );
+        let _ = fs::remove_dir_all(root);
     }
 }

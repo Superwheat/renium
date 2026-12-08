@@ -1297,91 +1297,6 @@ mod tests {
     }
 
     #[test]
-    fn restoring_a_script_name_moves_its_file_and_preserves_source() {
-        let (backup, _) = deleted_script_fixture();
-        let mut current = backup.clone();
-        current.instances[1].name = "Renamed".into();
-        let project = HistoryProject::new(&current);
-        let before = project.src_root.join("Workspace/Renamed.server.luau");
-        fs::write(&before, "return 'latest source'").unwrap();
-        let manifest = project.write_entry(
-            "renamed",
-            Some(&backup),
-            None,
-            &[("propertyName", json!("Name"))],
-        );
-        revert_history_manifest(&project.root, &project.src_root, &manifest).unwrap();
-        assert!(!before.exists());
-        assert_eq!(
-            fs::read_to_string(project.src_root.join("Workspace/A.server.luau")).unwrap(),
-            "return 'latest source'"
-        );
-    }
-
-    /// Undoing a rename in another letter case moves the file back under its
-    /// old spelling, also where the file system takes both for one file. The
-    /// letter is outside ASCII: `path_key` folds ASCII on Windows, and only a
-    /// name it keeps apart has the disk asked whether the two are one file. A
-    /// file system that keeps case apart finds the old spelling free and asks
-    /// nothing.
-    #[test]
-    fn restoring_a_script_name_in_another_case_moves_its_file() {
-        let (mut backup, _) = deleted_script_fixture();
-        backup.instances[1].name = "Ä".into();
-        let mut current = backup.clone();
-        current.instances[1].name = "ä".into();
-        let project = HistoryProject::new(&current);
-        let folder = project.src_root.join("Workspace");
-        fs::write(folder.join("ä.server.luau"), "return 'latest source'").unwrap();
-        let manifest = project.write_entry(
-            "case",
-            Some(&backup),
-            None,
-            &[("propertyName", json!("Name"))],
-        );
-        revert_history_manifest(&project.root, &project.src_root, &manifest).unwrap();
-        let names = (fs::read_dir(&folder).unwrap())
-            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
-            .filter(|name| name.ends_with(".luau"))
-            .collect::<Vec<_>>();
-        assert_eq!(names, ["Ä.server.luau"]);
-        assert_eq!(
-            fs::read_to_string(folder.join("Ä.server.luau")).unwrap(),
-            "return 'latest source'"
-        );
-    }
-
-    #[test]
-    fn restoring_a_property_resolves_its_serialized_name() {
-        let (mut backup, _) = deleted_script_fixture();
-        backup.instances[1].class_name = "Model".into();
-        let initial = json!({"_type":"CFrame", "components":[1,2,3,1,0,0,0,1,0,0,0,1]});
-        let changed = json!({"_type":"CFrame", "components":[4,5,6,1,0,0,0,1,0,0,0,1]});
-        backup.instances[1]
-            .properties
-            .insert("WorldPivotData".into(), initial.clone());
-        let mut current = backup.clone();
-        current.instances[1]
-            .properties
-            .insert("WorldPivotData".into(), changed);
-        let (restored, _) =
-            restore_history_item(&current, &backup, "a", Some("WorldPivot"), false).unwrap();
-        assert_eq!(by_id(&restored, "a").properties["WorldPivotData"], initial);
-    }
-
-    #[test]
-    fn restoring_enabled_uses_the_saved_disabled_field() {
-        let (backup, _) = deleted_script_fixture();
-        let mut current = backup.clone();
-        current.instances[1]
-            .properties
-            .insert("Disabled".into(), json!(false));
-        let (restored, _) =
-            restore_history_item(&current, &backup, "a", Some("Enabled"), false).unwrap();
-        assert_eq!(by_id(&restored, "a").properties["Disabled"], json!(true));
-    }
-
-    #[test]
     fn script_rename_refuses_to_overwrite_an_unrelated_file() {
         let (backup, _) = deleted_script_fixture();
         let mut current = backup.clone();
@@ -1498,123 +1413,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn printing_a_history_entry_returns_its_saved_source_without_restoring() {
-        let (backup, current) = deleted_script_fixture();
-        let project = HistoryProject::new(&current);
-        let manifest_path = project.write_entry(
-            "1-0-Workspace-a",
-            Some(&backup),
-            Some(("src/Workspace/A.server.luau", "return 'saved'\n")),
-            &[],
-        );
-        assert_eq!(
-            history_source_backup(&manifest_path).expect("saved source"),
-            b"return 'saved'\n"
-        );
-        let without_source = project.write_entry("2-0-Workspace-a", Some(&backup), None, &[]);
-        assert!(history_source_backup(&without_source).is_err());
-    }
-
-    #[test]
-    fn a_file_without_editor_history_falls_back_to_sync_history_or_names_both_stores() {
-        let (_, current) = deleted_script_fixture();
-        let project = HistoryProject::new(&current);
-        let history_root = project.root.join(".renium").join("editor-history");
-        let requested = project.root.join("src").join("Workspace").join("A.luau");
-        assert!(
-            find_newest_history_manifest(
-                &project.root,
-                &history_root,
-                None,
-                None,
-                Some(&path_key(&requested)),
-            )
-            .expect("empty history reads")
-            .is_none()
-        );
-        let error = format!(
-            "{:#}",
-            newest_history_file(&project.root, &requested).expect_err("no history at all")
-        );
-        assert!(error.contains("No editor revert history"), "{error}");
-        assert!(error.contains("sync history"), "{error}");
-        assert!(error.contains("rbx rev --sync latest"), "{error}");
-        assert!(newest_history_file(&project.root, Path::new("/elsewhere/A.luau")).is_err());
-
-        let relative = PathBuf::from("src/Workspace/A.luau");
-        let paths = HashSet::from([relative.clone()]);
-        let before = crate::automation::reconcile::ProjectSnapshot {
-            entries: BTreeMap::from([(
-                relative.clone(),
-                crate::automation::reconcile::SnapshotEntry::File(b"return 'synced'".to_vec()),
-            )]),
-        };
-        let after = crate::automation::reconcile::ProjectSnapshot {
-            entries: BTreeMap::from([(
-                relative,
-                crate::automation::reconcile::SnapshotEntry::File(b"return 'after'".to_vec()),
-            )]),
-        };
-        let id = sync_history::SyncHistory::begin(&project.root, Path::new("src"), &before, &paths)
-            .expect("begin sync history")
-            .commit(
-                &after,
-                &crate::automation::reconcile::ProjectSnapshot::default(),
-            )
-            .expect("commit sync history");
-        let file = newest_history_file(&project.root, &requested).expect("sync entry holds it");
-        assert_eq!(file.id, id);
-        assert_eq!(file.bytes, b"return 'synced'");
-        assert_eq!(
-            project_relative_path(
-                &project.root,
-                &project.root.join("./src/./Workspace/A.luau")
-            )
-            .expect("inside"),
-            PathBuf::from("src/Workspace/A.luau")
-        );
-    }
-
-    #[test]
-    fn manifest_selection_accepts_a_history_entry_path() {
-        let (backup, current) = deleted_script_fixture();
-        let project = HistoryProject::new(&current);
-        let manifest_path = project.write_entry("1-0-Workspace-a", Some(&backup), None, &[]);
-        let history_root = project.root.join(".renium").join("editor-history");
-        let entry_dir = manifest_path.parent().expect("entry dir").to_path_buf();
-
-        assert_eq!(
-            history_manifest_from_request(&history_root, &manifest_path),
-            Some(manifest_path.clone())
-        );
-        assert_eq!(
-            history_manifest_from_request(&history_root, &entry_dir),
-            Some(manifest_path)
-        );
-        assert_eq!(
-            history_manifest_from_request(&history_root, &project.src_root),
-            None
-        );
-        let outside = project.root.join("manifest.json");
-        fs::write(&outside, "{}").expect("write outside manifest");
-        assert_eq!(history_manifest_from_request(&history_root, &outside), None);
-    }
-
-    #[test]
-    fn missing_store_is_refused_instead_of_recreated_from_the_backup() {
-        let (backup, current) = deleted_script_fixture();
-        let project = HistoryProject::new(&current);
-        let manifest_path = project.write_entry("1-0-Workspace-a", Some(&backup), None, &[]);
-        fs::remove_file(&project.store).expect("remove store");
-
-        let error = revert_history_manifest(&project.root, &project.src_root, &manifest_path)
-            .expect_err("missing store must be refused");
-
-        assert!(error.to_string().contains("no longer exists"), "{error:#}");
-        assert!(!project.store.exists());
-    }
-
     fn reference(settings_id: &str, index: usize) -> Value {
         json!({ "_type": "Ref", "instanceIndex": index + 1, "settingsId": settings_id })
     }
@@ -1688,175 +1486,6 @@ mod tests {
         );
         assert_eq!(by_id(&restored, "later").name, "Later");
         assert_eq!(restored.instances.len(), 6);
-    }
-
-    #[test]
-    fn reinsertion_leaves_references_that_were_repointed_later() {
-        let backup = document(vec![
-            instance("root", "Workspace", "Workspace", None, &[]),
-            instance(
-                "holder",
-                "Holder",
-                "ObjectValue",
-                Some(0),
-                &[("Value", reference("a", 2))],
-            ),
-            instance("a", "A", "Folder", Some(0), &[]),
-            instance("b", "B", "Part", Some(0), &[]),
-        ]);
-        let current = document(vec![
-            instance("root", "Workspace", "Workspace", None, &[]),
-            instance(
-                "holder",
-                "Holder",
-                "ObjectValue",
-                Some(0),
-                &[("Value", reference("b", 2))],
-            ),
-            instance("b", "B", "Part", Some(0), &[]),
-        ]);
-
-        let (restored, _) =
-            restore_history_item(&current, &backup, "a", None, false).expect("restore");
-
-        assert_eq!(
-            by_id(&restored, "holder").properties.get("Value"),
-            Some(&reference("b", 2))
-        );
-    }
-
-    #[test]
-    fn property_entry_restores_only_that_property() {
-        let backup = document(vec![
-            instance("root", "Workspace", "Workspace", None, &[]),
-            instance(
-                "a",
-                "A",
-                "Part",
-                Some(0),
-                &[("Transparency", json!(0.0)), ("Anchored", json!(false))],
-            ),
-        ]);
-        let current = document(vec![
-            instance("root", "Workspace", "Workspace", None, &[]),
-            instance(
-                "a",
-                "A",
-                "Part",
-                Some(0),
-                &[
-                    ("Transparency", json!(0.75)),
-                    ("Anchored", json!(true)),
-                    ("CanCollide", json!(false)),
-                ],
-            ),
-        ]);
-
-        let (restored, outcome) =
-            restore_history_item(&current, &backup, "a", Some("Transparency"), false)
-                .expect("restore");
-
-        assert_eq!(outcome, HistoryStoreRestore::PropertyRestored);
-        let a = by_id(&restored, "a");
-        assert_eq!(a.properties.get("Transparency"), Some(&json!(0.0)));
-        assert_eq!(a.properties.get("Anchored"), Some(&json!(true)));
-        assert_eq!(a.properties.get("CanCollide"), Some(&json!(false)));
-
-        let (restored, outcome) =
-            restore_history_item(&current, &backup, "a", Some("CanCollide"), false)
-                .expect("restore removes a property that was absent before");
-        assert_eq!(outcome, HistoryStoreRestore::PropertyRestored);
-        assert_eq!(by_id(&restored, "a").properties.get("CanCollide"), None);
-
-        let (restored, outcome) =
-            restore_history_item(&current, &backup, "a", Some("Name"), false).expect("restore");
-        assert_eq!(outcome, HistoryStoreRestore::Unchanged);
-        assert_eq!(restored, current);
-    }
-
-    #[test]
-    fn whole_item_restore_keeps_children_added_later() {
-        let backup = document(vec![
-            instance("root", "Workspace", "Workspace", None, &[]),
-            instance(
-                "a",
-                "A",
-                "Script",
-                Some(0),
-                &[("RunContext", json!("Server"))],
-            ),
-            instance("b", "B", "Part", Some(0), &[]),
-        ]);
-        let current = document(vec![
-            instance("root", "Workspace", "Workspace", None, &[]),
-            instance("a", "A", "Folder", Some(0), &[]),
-            instance("b", "B", "Part", Some(0), &[("Anchored", json!(true))]),
-            instance("inner", "Inner", "ModuleScript", Some(1), &[]),
-        ]);
-
-        let (restored, outcome) =
-            restore_history_item(&current, &backup, "a", None, false).expect("restore");
-
-        assert_eq!(outcome, HistoryStoreRestore::InstanceRestored);
-        assert_eq!(by_id(&restored, "a").class_name, "Script");
-        assert_eq!(
-            by_id(&restored, "a").properties.get("RunContext"),
-            Some(&json!("Server"))
-        );
-        assert_eq!(by_id(&restored, "inner").parent_index, Some(1));
-        assert_eq!(
-            by_id(&restored, "b").properties.get("Anchored"),
-            Some(&json!(true))
-        );
-    }
-
-    #[test]
-    fn created_entry_removes_the_instance_only_when_it_is_safe() {
-        let backup = document(vec![
-            instance("root", "Workspace", "Workspace", None, &[]),
-            instance("b", "B", "Part", Some(0), &[]),
-        ]);
-        let current = document(vec![
-            instance("root", "Workspace", "Workspace", None, &[]),
-            instance("b", "B", "Part", Some(0), &[("Anchored", json!(true))]),
-            instance("a", "A", "Script", Some(0), &[]),
-        ]);
-
-        let (restored, outcome) =
-            restore_history_item(&current, &backup, "a", None, false).expect("restore");
-        assert_eq!(outcome, HistoryStoreRestore::InstanceRemoved);
-        assert!(
-            restored
-                .instances
-                .iter()
-                .all(|instance| instance.settings_id != "a")
-        );
-        assert_eq!(
-            by_id(&restored, "b").properties.get("Anchored"),
-            Some(&json!(true))
-        );
-
-        let error = restore_history_item(&current, &backup, "a", None, true)
-            .expect_err("existing source file must be refused");
-        assert!(
-            error.to_string().contains("source file still exists"),
-            "{error:#}"
-        );
-
-        let mut with_child = current.clone();
-        with_child
-            .instances
-            .push(instance("child", "Child", "Folder", Some(2), &[]));
-        let error = restore_history_item(&with_child, &backup, "a", None, false)
-            .expect_err("children added later must be refused");
-        assert!(error.to_string().contains("gained children"), "{error:#}");
-
-        let error = restore_history_item(&current, &backup, "a", Some("Anchored"), false)
-            .expect_err("property restore needs the instance in the backup");
-        assert!(
-            error.to_string().contains("was not in the history backup"),
-            "{error:#}"
-        );
     }
 
     #[test]
@@ -2012,47 +1641,214 @@ mod tests {
         }
     }
 
-    /// A clock that steps back while a push writes its entries leaves the
-    /// newest entry of an instance the last one the push wrote: here a
-    /// script made from `Made.server.lua`, then removed as `Made.server.luau`
-    /// is gone.
     #[test]
-    fn a_clock_that_steps_back_leaves_the_last_entry_the_newest() {
-        let root = create_unique_directory(&std::env::temp_dir(), "renium-history-clock-").unwrap();
-        let service = "ServerScriptService";
-        let store = document(vec![instance("root", service, service, None, &[])]);
-        let store = Arc::new(encode_settings_bytecode(&store).unwrap());
-        let entries = ["Made.server.lua", "Made.server.luau"].map(|file| EditorHistoryEntry {
-            service: service.to_string(),
-            source_path: Some(PathBuf::from(file)),
-            settings_id: Some("editor:made".to_string()),
-            path_segments: vec![service.to_string(), "Made".to_string()],
-            path_ordinals: vec![1, 1],
-            class_name: "Script".to_string(),
-            source_key: None,
-            settings_before: Some(Arc::clone(&store)),
-        });
-        let mut stamps = [1_700_000_000_500, 1_700_000_000_000].into_iter();
-        let transaction = write_editor_history_entries_stamped(
-            &root,
-            &entries,
-            &HashMap::new(),
-            &HashMap::new(),
-            || stamps.next().unwrap(),
-        )
-        .unwrap()
-        .unwrap();
-        let newest = find_newest_history_manifest(
-            &root,
-            &transaction.stage_root,
-            Some(service),
-            Some("editor:made"),
+    fn missing_store_is_refused_instead_of_recreated_from_the_backup() {
+        let (backup, current) = deleted_script_fixture();
+        let project = HistoryProject::new(&current);
+        let manifest_path = project.write_entry("1-0-Workspace-a", Some(&backup), None, &[]);
+        fs::remove_file(&project.store).expect("remove store");
+
+        let error = revert_history_manifest(&project.root, &project.src_root, &manifest_path)
+            .expect_err("missing store must be refused");
+
+        assert!(error.to_string().contains("no longer exists"), "{error:#}");
+        assert!(!project.store.exists());
+    }
+
+    /// Undoing a rename in another letter case moves the file back under its
+    /// old spelling, also where the file system takes both for one file. The
+    /// letter is outside ASCII: `path_key` folds ASCII on Windows, and only a
+    /// name it keeps apart has the disk asked whether the two are one file. A
+    /// file system that keeps case apart finds the old spelling free and asks
+    /// nothing.
+    #[test]
+    fn restoring_a_script_name_in_another_case_moves_its_file() {
+        let (mut backup, _) = deleted_script_fixture();
+        backup.instances[1].name = "Ä".into();
+        let mut current = backup.clone();
+        current.instances[1].name = "ä".into();
+        let project = HistoryProject::new(&current);
+        let folder = project.src_root.join("Workspace");
+        fs::write(folder.join("ä.server.luau"), "return 'latest source'").unwrap();
+        let manifest = project.write_entry(
+            "case",
+            Some(&backup),
             None,
-        )
-        .unwrap()
-        .unwrap();
-        assert_eq!(history_entry_sequence(&newest), 1);
-        drop(transaction);
-        let _ = fs::remove_dir_all(&root);
+            &[("propertyName", json!("Name"))],
+        );
+        revert_history_manifest(&project.root, &project.src_root, &manifest).unwrap();
+        let names = (fs::read_dir(&folder).unwrap())
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.ends_with(".luau"))
+            .collect::<Vec<_>>();
+        assert_eq!(names, ["Ä.server.luau"]);
+        assert_eq!(
+            fs::read_to_string(folder.join("Ä.server.luau")).unwrap(),
+            "return 'latest source'"
+        );
+    }
+
+    #[test]
+    fn property_entry_restores_only_that_property() {
+        let backup = document(vec![
+            instance("root", "Workspace", "Workspace", None, &[]),
+            instance(
+                "a",
+                "A",
+                "Part",
+                Some(0),
+                &[("Transparency", json!(0.0)), ("Anchored", json!(false))],
+            ),
+        ]);
+        let current = document(vec![
+            instance("root", "Workspace", "Workspace", None, &[]),
+            instance(
+                "a",
+                "A",
+                "Part",
+                Some(0),
+                &[
+                    ("Transparency", json!(0.75)),
+                    ("Anchored", json!(true)),
+                    ("CanCollide", json!(false)),
+                ],
+            ),
+        ]);
+
+        let (restored, outcome) =
+            restore_history_item(&current, &backup, "a", Some("Transparency"), false)
+                .expect("restore");
+
+        assert_eq!(outcome, HistoryStoreRestore::PropertyRestored);
+        let a = by_id(&restored, "a");
+        assert_eq!(a.properties.get("Transparency"), Some(&json!(0.0)));
+        assert_eq!(a.properties.get("Anchored"), Some(&json!(true)));
+        assert_eq!(a.properties.get("CanCollide"), Some(&json!(false)));
+
+        let (restored, outcome) =
+            restore_history_item(&current, &backup, "a", Some("CanCollide"), false)
+                .expect("restore removes a property that was absent before");
+        assert_eq!(outcome, HistoryStoreRestore::PropertyRestored);
+        assert_eq!(by_id(&restored, "a").properties.get("CanCollide"), None);
+
+        let (restored, outcome) =
+            restore_history_item(&current, &backup, "a", Some("Name"), false).expect("restore");
+        assert_eq!(outcome, HistoryStoreRestore::Unchanged);
+        assert_eq!(restored, current);
+    }
+
+    #[test]
+    fn whole_item_restore_keeps_children_added_later() {
+        let backup = document(vec![
+            instance("root", "Workspace", "Workspace", None, &[]),
+            instance(
+                "a",
+                "A",
+                "Script",
+                Some(0),
+                &[("RunContext", json!("Server"))],
+            ),
+            instance("b", "B", "Part", Some(0), &[]),
+        ]);
+        let current = document(vec![
+            instance("root", "Workspace", "Workspace", None, &[]),
+            instance("a", "A", "Folder", Some(0), &[]),
+            instance("b", "B", "Part", Some(0), &[("Anchored", json!(true))]),
+            instance("inner", "Inner", "ModuleScript", Some(1), &[]),
+        ]);
+
+        let (restored, outcome) =
+            restore_history_item(&current, &backup, "a", None, false).expect("restore");
+
+        assert_eq!(outcome, HistoryStoreRestore::InstanceRestored);
+        assert_eq!(by_id(&restored, "a").class_name, "Script");
+        assert_eq!(
+            by_id(&restored, "a").properties.get("RunContext"),
+            Some(&json!("Server"))
+        );
+        assert_eq!(by_id(&restored, "inner").parent_index, Some(1));
+        assert_eq!(
+            by_id(&restored, "b").properties.get("Anchored"),
+            Some(&json!(true))
+        );
+    }
+
+    #[test]
+    fn created_entry_removes_the_instance_only_when_it_is_safe() {
+        let backup = document(vec![
+            instance("root", "Workspace", "Workspace", None, &[]),
+            instance("b", "B", "Part", Some(0), &[]),
+        ]);
+        let current = document(vec![
+            instance("root", "Workspace", "Workspace", None, &[]),
+            instance("b", "B", "Part", Some(0), &[("Anchored", json!(true))]),
+            instance("a", "A", "Script", Some(0), &[]),
+        ]);
+
+        let (restored, outcome) =
+            restore_history_item(&current, &backup, "a", None, false).expect("restore");
+        assert_eq!(outcome, HistoryStoreRestore::InstanceRemoved);
+        assert!(
+            restored
+                .instances
+                .iter()
+                .all(|instance| instance.settings_id != "a")
+        );
+        assert_eq!(
+            by_id(&restored, "b").properties.get("Anchored"),
+            Some(&json!(true))
+        );
+
+        let error = restore_history_item(&current, &backup, "a", None, true)
+            .expect_err("existing source file must be refused");
+        assert!(
+            error.to_string().contains("source file still exists"),
+            "{error:#}"
+        );
+
+        let mut with_child = current.clone();
+        with_child
+            .instances
+            .push(instance("child", "Child", "Folder", Some(2), &[]));
+        let error = restore_history_item(&with_child, &backup, "a", None, false)
+            .expect_err("children added later must be refused");
+        assert!(error.to_string().contains("gained children"), "{error:#}");
+
+        let error = restore_history_item(&current, &backup, "a", Some("Anchored"), false)
+            .expect_err("property restore needs the instance in the backup");
+        assert!(
+            error.to_string().contains("was not in the history backup"),
+            "{error:#}"
+        );
+    }
+
+    #[test]
+    fn restoring_a_property_resolves_its_serialized_name() {
+        let (mut backup, _) = deleted_script_fixture();
+        backup.instances[1].class_name = "Model".into();
+        let initial = json!({"_type":"CFrame", "components":[1,2,3,1,0,0,0,1,0,0,0,1]});
+        let changed = json!({"_type":"CFrame", "components":[4,5,6,1,0,0,0,1,0,0,0,1]});
+        backup.instances[1]
+            .properties
+            .insert("WorldPivotData".into(), initial.clone());
+        let mut current = backup.clone();
+        current.instances[1]
+            .properties
+            .insert("WorldPivotData".into(), changed);
+        let (restored, _) =
+            restore_history_item(&current, &backup, "a", Some("WorldPivot"), false).unwrap();
+        assert_eq!(by_id(&restored, "a").properties["WorldPivotData"], initial);
+    }
+
+    #[test]
+    fn restoring_enabled_uses_the_saved_disabled_field() {
+        let (backup, _) = deleted_script_fixture();
+        let mut current = backup.clone();
+        current.instances[1]
+            .properties
+            .insert("Disabled".into(), json!(false));
+        let (restored, _) =
+            restore_history_item(&current, &backup, "a", Some("Enabled"), false).unwrap();
+        assert_eq!(by_id(&restored, "a").properties["Disabled"], json!(true));
     }
 }

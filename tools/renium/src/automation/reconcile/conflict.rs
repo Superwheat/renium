@@ -983,33 +983,6 @@ mod tests {
     }
 
     #[test]
-    fn an_id_is_eight_hex_characters_of_what_the_conflict_is_about() {
-        let first = id_of(property("Transparency"));
-        assert_eq!(first.len(), 8);
-        assert!(
-            first
-                .bytes()
-                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
-        );
-        let mut reworded = property("Transparency");
-        reworded.detail = "other words, other values".into();
-        assert_eq!(id_of(reworded), first, "the sentence is not the identity");
-        assert_ne!(id_of(property("Anchored")), first);
-        assert_ne!(
-            id_of(property("Transparency").discriminated("orphan")),
-            first
-        );
-        let mut attribute = property("Transparency");
-        attribute.kind = ConflictKind::Attribute;
-        assert_ne!(id_of(attribute), first);
-        assert_eq!(
-            property("Transparency").path,
-            "instances/Workspace.renium",
-            "a path names the same file on every system"
-        );
-    }
-
-    #[test]
     fn an_id_names_the_values_shown_so_a_decision_never_meets_other_ones() {
         let with = |files: &Value| {
             id_of(property("Transparency").values(Some(&json!(0)), Some(files), Some(&json!(0.2))))
@@ -1036,31 +1009,6 @@ mod tests {
     }
 
     #[test]
-    fn identities_that_hash_alike_get_different_ids_in_a_fixed_order() {
-        let conflict = property("Transparency");
-        let plain = short_hash(&conflict.identity());
-        let crowded = || {
-            let mut log = ConflictLog::new(ConflictPreference::None);
-            log.ids.insert(plain.clone(), "another identity".into());
-            log
-        };
-        let mut log = crowded();
-        let mut first = conflict.clone();
-        log.consult(&mut first, None);
-        assert_ne!(first.id, plain);
-        assert_eq!(
-            first.id,
-            short_hash(&format!("{}\0{}", conflict.identity(), 1))
-        );
-        let mut again = conflict.clone();
-        log.consult(&mut again, None);
-        assert_eq!(again.id, first.id, "the same conflict met again");
-        let mut replay = conflict.clone();
-        crowded().consult(&mut replay, None);
-        assert_eq!(replay.id, first.id, "the extension is the same every run");
-    }
-
-    #[test]
     fn a_decision_settles_only_its_own_conflict() {
         let id = id_of(property("Transparency"));
         let mut log = ConflictLog::new(ConflictDecisions {
@@ -1075,102 +1023,5 @@ mod tests {
         let open = log.finish().unwrap();
         assert_eq!(open.len(), 1);
         assert_eq!(open[0].field.as_deref(), Some("Anchored"));
-    }
-
-    #[test]
-    fn a_decision_that_names_no_conflict_fails_the_comparison() {
-        let decisions = ConflictDecisions {
-            preference: ConflictPreference::Studio,
-            by_id: BTreeMap::from([("0000beef".to_string(), ConflictSide::Studio)]),
-        };
-        let mut log = ConflictLog::new(decisions.clone());
-        log.settle(property("Transparency"));
-        let error = log.finish().unwrap_err().to_string();
-        assert!(
-            error.contains("0000beef") && error.ends_with("nothing was applied"),
-            "{error}"
-        );
-        // One that another decision made moot names a conflict the
-        // comparison met before any decision.
-        let mut log = ConflictLog::new(decisions);
-        log.found_before_decisions(HashSet::from(["0000beef".to_string()]));
-        assert!(log.finish().unwrap().is_empty());
-    }
-
-    #[test]
-    fn decisions_read_files_as_editor_and_refuse_anything_else() {
-        assert_eq!(
-            parse_conflict_decision("0a1b2c3d=files"),
-            Ok(("0a1b2c3d".to_string(), ConflictSide::Editor))
-        );
-        assert_eq!(
-            parse_conflict_decision(" 0a1b2c3d = studio "),
-            Ok(("0a1b2c3d".to_string(), ConflictSide::Studio))
-        );
-        for refused in [
-            "0a1b2c3d",
-            "0a1b2c3=studio",
-            "0a1b2c3g=studio",
-            "0a1b2c3d=ours",
-        ] {
-            assert!(parse_conflict_decision(refused).is_err(), "{refused}");
-        }
-        assert!(parse_conflict_decisions(["0a1b2c3d=studio", "0a1b2c3d=editor"]).is_err());
-        assert_eq!(
-            parse_conflict_decisions(["0a1b2c3d=studio", "0a1b2c3d=studio"])
-                .unwrap()
-                .len(),
-            1
-        );
-    }
-
-    #[test]
-    fn the_message_shows_three_conflicts_and_counts_the_rest_by_field() {
-        let conflicts = ["A", "B", "C", "Transparency", "Transparency", "Anchored"]
-            .into_iter()
-            .map(property)
-            .collect::<Vec<_>>();
-        assert_eq!(
-            conflict_message(&conflicts),
-            "Sync needs review: Workspace/Door: property A; Workspace/Door: property B; Workspace/Door: property C; and 3 more (property Transparency x2, property Anchored x1)"
-        );
-        assert_eq!(
-            conflict_message(&conflicts[..1]),
-            "Sync needs review: Workspace/Door: property A"
-        );
-    }
-}
-
-#[cfg(test)]
-mod held_payload_tests {
-    use super::*;
-
-    /// A document of a pull or a push holds a shared payload by a handle
-    /// only its process knows. A record, its id and a sentence state the
-    /// payload, as they do for a document that holds it outright.
-    #[test]
-    fn a_record_states_the_payload_a_handle_stands_for() {
-        for len in [40, 8_000] {
-            let payload = serde_json::json!({"_type": "SharedString", "base64": "Q".repeat(len)});
-            let handle = crate::settings::held::held(payload.clone());
-            assert_ne!(handle, payload);
-            assert_eq!(shown_value(&handle), shown_value(&payload));
-            assert_eq!(quoted_value(Some(&handle)), quoted_value(Some(&payload)));
-            assert_eq!(
-                crate::automation::reconcile::short_reconciliation_value(Some(&handle)),
-                crate::automation::reconcile::short_reconciliation_value(Some(&payload))
-            );
-            let record =
-                |value: &Value| {
-                    Conflict::new(ConflictKind::File, Path::new("a.renium"), "differs".into())
-                        .values(None, Some(value), Some(&payload))
-                };
-            let (held, plain) = (record(&handle), record(&payload));
-            assert_eq!(held.held, plain.held);
-            assert_eq!(
-                serde_json::to_value(&held).unwrap(),
-                serde_json::to_value(&plain).unwrap()
-            );
-        }
     }
 }

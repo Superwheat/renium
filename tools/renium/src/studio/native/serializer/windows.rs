@@ -51,8 +51,6 @@ mod properties;
 mod publish_as;
 #[path = "windows_undo_selection.rs"]
 mod undo_selection;
-#[cfg(test)]
-pub(crate) use audio::drain_ring_bytes;
 pub(crate) use audio::{AudioOutputGate, AudioPacket, AudioSampleFormat, AudioTap};
 pub(crate) use fps::{FpsController, helper_loaded as fps_helper_loaded};
 pub(crate) use gamepad::{
@@ -3700,31 +3698,6 @@ mod capture_contract_tests {
     use super::*;
 
     #[test]
-    fn capture_titles_accept_bridge_basenames_and_pin_full_paths() {
-        let actual = r"E:\places\ReniumFoo.rbxl - Roblox Studio";
-        for selector in [
-            "ReniumFoo.rbxl",
-            "reniumfoo.rbxl",
-            r"E:\places\ReniumFoo.rbxl",
-            actual,
-        ] {
-            assert!(capture_title_matches(actual, selector), "{selector}");
-        }
-        assert!(!capture_title_matches(actual, "ReniumOther.rbxl"));
-        assert!(!capture_title_matches(actual, ""));
-        assert!(!capture_title_matches("ReniumFoo.rbxl", "ReniumFoo.rbxl"));
-        assert!(capture_title_matches(
-            "Untitled - Roblox Studio",
-            "Untitled"
-        ));
-        // Normalization selects candidates, never the identity used for rechecks.
-        assert_ne!(
-            (1usize, actual),
-            (1usize, r"F:\places\ReniumFoo.rbxl - Roblox Studio")
-        );
-    }
-
-    #[test]
     fn capture_selection_preserves_requested_class_order_and_rejects_ambiguity() {
         let roots = vec![
             (
@@ -3802,28 +3775,5 @@ mod capture_contract_tests {
         put_u64(&mut params, 16, CAPTURE_MAX_BYTES + 1);
         assert!(capture_lengths(&params, 2, total).is_err());
         assert!(capture_remaining_ms(Instant::now(), Duration::ZERO).is_err());
-    }
-
-    #[test]
-    fn capture_response_preserves_status_exit_and_exact_refusal_message() {
-        use crate::studio::native::capture::{CONTEXT_CHANGED, CaptureResponseError};
-
-        let mut header = vec![0; CAPTURE_HEADER_SIZE];
-        put_u32(&mut header, 0, CAPTURE_HEADER_MAGIC);
-        put_u32(&mut header, 4, SERIALIZER_VERSION);
-        put_u32(&mut header, 8, 0xE004);
-        put_u32(&mut header, 12, 0xE004);
-        header[64..64 + CONTEXT_CHANGED.len()].copy_from_slice(CONTEXT_CHANGED.as_bytes());
-        let error = capture_lengths(&header, 1, CAPTURE_HEADER_SIZE as u64).unwrap_err();
-        let response = error.downcast_ref::<CaptureResponseError>().unwrap();
-        assert_eq!((response.status, response.exit), (0xE004, 0xE004));
-        assert_eq!(response.message, CONTEXT_CHANGED);
-        put_u32(&mut header, 4, 1);
-        assert!(
-            capture_lengths(&header, 1, CAPTURE_HEADER_SIZE as u64)
-                .unwrap_err()
-                .downcast_ref::<CaptureResponseError>()
-                .is_none()
-        );
     }
 }

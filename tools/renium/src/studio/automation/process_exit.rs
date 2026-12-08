@@ -140,6 +140,3 @@ pub(super) fn wait(processes: &[ProcessExit], deadline: Instant) -> Result<()> {
     }
     Ok(())
 }
-
-#[cfg(test)]
-mod tests {}

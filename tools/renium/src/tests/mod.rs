@@ -1,84 +1,64 @@
 use super::*;
 
-mod bulk_bench;
 mod offline;
 pub(crate) mod support;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{BufReader, BufWriter};
 use std::path::{Path, PathBuf};
 
+use crate::bytecode::bytecode_set_property;
 use crate::bytecode::edit::{
     bytecode_desync_package_link, bytecode_remove_instance, clone_stored_instance,
 };
-use crate::bytecode::{bytecode_get_property, bytecode_set_property};
-use crate::cli::args::VcInitArgs;
 use crate::cli::{
     BridgeConnectionArgs, BytecodeDesyncPackageLinkArgs, BytecodeExportModelArgs,
-    BytecodeExportPlaceArgs, BytecodeFileArgs, BytecodeGetPropertyArgs,
-    BytecodeInstanceSelectorArgs, BytecodeRemoveInstanceArgs, BytecodeSetPropertyArgs,
-    MoveInstanceArgs, ProjectInstanceArgs, ProjectSourceArgs, PushEditorChangesArgs,
+    BytecodeExportPlaceArgs, BytecodeFileArgs, BytecodeInstanceSelectorArgs,
+    BytecodeRemoveInstanceArgs, BytecodeSetPropertyArgs, ProjectSourceArgs, PushEditorChangesArgs,
 };
-use crate::editor::diff::{append_editor_instance_reconcile, append_editor_property_changes};
-use crate::editor::document::ensure_editor_source_target_in_bytecode;
-use crate::editor::paths::{build_editor_source_paths_by_index, infer_editor_source_path_spec};
+use crate::editor::diff::append_editor_property_changes;
+use crate::editor::paths::build_editor_source_paths_by_index;
 use crate::editor::review::{
-    editor_review_payload, is_engine_managed_editor_property,
-    is_externally_managed_editor_property, is_externally_managed_protected_write,
-    is_user_facing_protected_write, normalize_editor_bridge_value, patch_place_protected_writes,
-    protected_write_matches_previous, protected_write_rows_with_previous_values,
+    editor_review_payload, is_externally_managed_editor_property,
+    is_externally_managed_protected_write, normalize_editor_bridge_value,
+    patch_place_protected_writes, protected_write_matches_previous,
+    protected_write_rows_with_previous_values,
 };
 use crate::editor::sync::{EditorSettingsTransaction, collect_editor_changes};
 use crate::editor::types::{
     EditorChangeSet, EditorInstanceChange, EditorInstanceDescriptor, EditorInstancePath,
-    EditorPropertyChange, EditorPropertyFilter, take_pre_routed_protected_writes,
+    EditorPropertyFilter,
 };
-use crate::project::commands::move_instance_command;
-use crate::project::structural::{
-    move_instance_between_service_stores, moved_references_between_documents,
-};
-use crate::project::version_control::{merge_settings_documents, vc_init};
+use crate::project::structural::move_instance_between_service_stores;
+use crate::project::version_control::merge_settings_documents;
 use crate::rbx::decode::rbx_variant_to_persisted_settings_json;
 use crate::rbx::encode::{
-    collect_rbx_subtree_preorder, json_to_rbx_axes, json_to_rbx_color_sequence, json_to_rbx_faces,
-    json_to_rbx_property_variant, json_to_rbx_ray, model_property_name_is_skipped,
-    rbx_model_top_level_refs, synthesized_mesh_initial_size_for_rbx_export_class,
+    collect_rbx_subtree_preorder, json_to_rbx_axes, json_to_rbx_faces,
+    json_to_rbx_property_variant, json_to_rbx_ray, rbx_model_top_level_refs,
+    synthesized_mesh_initial_size_for_rbx_export_class,
 };
 use crate::rbx::model::{
     BytecodeModelExportRefs, BytecodeModelImportRefs, bytecode_export_model, bytecode_export_place,
 };
 use crate::roblox::schema::{
-    EnumValueNameMap, MATERIAL_SERVICE_CLASS, MESH_INITIAL_SIZE_PROPERTY,
-    MESH_SIZE_TRANSPORT_PROPERTY, TRIANGLE_MESH_PART_CLASS, TYPE_ID_AXES, TYPE_ID_CONTENT_ID,
-    TYPE_ID_FACES, TYPE_ID_RAY, TYPE_ID_VECTOR3, USE_2022_MATERIALS_PROPERTY,
-    collect_rbx_dom_properties_for_class,
+    EnumValueNameMap, MESH_INITIAL_SIZE_PROPERTY, MESH_SIZE_TRANSPORT_PROPERTY,
+    TRIANGLE_MESH_PART_CLASS, TYPE_ID_AXES, TYPE_ID_FACES, TYPE_ID_RAY,
 };
 use crate::settings::bytecode::{
     SettingsBytecode, SettingsBytecodeInstance, is_default_property_value,
     write_fresh_service_settings_binary_file,
 };
 use crate::snapshot::codec::decode_compact_v5_value;
-use crate::snapshot::export::{
-    fetch_text_chunks, fetch_text_chunks_with_cache, parse_bridge_chunk,
-};
-use crate::snapshot::import::{
-    remove_stale_import_paths, state_with_preserved_material_service_settings,
-};
+use crate::snapshot::export::{fetch_text_chunks, parse_bridge_chunk};
 use crate::snapshot::types::{ServiceState, SnapshotInstance};
-use crate::studio::automation::{cooperative_luau, validate_luau_syntax};
-use crate::studio::bridge::{MAX_BRIDGE_REASSEMBLY_BYTES, parse_bridge_raw_chunk};
-use crate::studio::native::editor::{
-    encode_service_root_property_values, merge_live_service_root_property_values,
-    rbx_dom_service_root_property_values,
-};
+use crate::studio::bridge::MAX_BRIDGE_REASSEMBLY_BYTES;
+use crate::studio::native::editor::rbx_dom_service_root_property_values;
 use crate::system::files::{
     SERVICE_SETTINGS_FILE_NAME, service_settings_path, write_json_streaming,
 };
 use crate::tests::support::{settings_document, settings_instance, temp_dir};
 use clap::Parser;
-use rbx_dom_weak::types::{
-    Color3 as RbxColor3, Content as RbxContent, Variant as RbxVariant, Vector3 as RbxVector3,
-};
+use rbx_dom_weak::types::{Content as RbxContent, Variant as RbxVariant, Vector3 as RbxVector3};
 use rbx_dom_weak::{InstanceBuilder as RbxInstanceBuilder, WeakDom as RbxWeakDom};
 use rbx_reflection::ReflectionDatabase;
 use serde::Serialize;
@@ -171,194 +151,6 @@ fn a_pushed_reference_into_another_service_carries_its_targets_current_path() {
     let _ = fs::remove_dir_all(project_root);
 }
 
-#[test]
-fn get_property_accepts_the_properties_after_the_target() {
-    let names = |arguments: &[&str]| {
-        let mut args = BytecodeGetPropertyArgs::try_parse_from(
-            std::iter::once("bg").chain(arguments.iter().copied()),
-        )
-        .unwrap();
-        let properties =
-            crate::bytecode::get_property_names(&mut args).map_err(|error| error.to_string());
-        (properties, args.selector.target)
-    };
-    let one = |name: &str| Ok(vec![name.to_string()]);
-    assert_eq!(
-        names(&["Workspace", "Lobby.Door", "Anchored"]),
-        (one("Anchored"), Some("Lobby.Door".into()))
-    );
-    assert_eq!(
-        names(&["Workspace", "Lobby.Door", "-p", "Anchored"]),
-        (one("Anchored"), Some("Lobby.Door".into()))
-    );
-    assert_eq!(
-        names(&["Workspace", "-p", "Gravity"]),
-        (one("Gravity"), None)
-    );
-    assert_eq!(
-        names(&["Workspace", "-i", "editor:door", "Anchored"]),
-        (one("Anchored"), None)
-    );
-    // Several names, flagged or positional, read in one call without repeats.
-    assert_eq!(
-        names(&[
-            "Workspace",
-            "Lobby.Door",
-            "Anchored",
-            "Transparency",
-            "Anchored"
-        ]),
-        (
-            Ok(vec!["Anchored".to_string(), "Transparency".to_string()]),
-            Some("Lobby.Door".into())
-        )
-    );
-    assert_eq!(
-        names(&["Workspace", "Lobby.Door", "Anchored", "-p", "Name"]).0,
-        Ok(vec!["Name".to_string(), "Anchored".to_string()])
-    );
-    let (missing, target) = names(&["Workspace", "Gravity"]);
-    assert!(
-        missing
-            .unwrap_err()
-            .contains("rbx bg SERVICE TARGET PROPERTY")
-    );
-    assert_eq!(target, Some("Gravity".into()));
-}
-
-#[test]
-fn get_property_without_a_property_asks_for_the_stored_ones() {
-    let request = |arguments: &[&str]| {
-        let args = BytecodeGetPropertyArgs::try_parse_from(
-            std::iter::once("bg").chain(arguments.iter().copied()),
-        )
-        .unwrap();
-        crate::bytecode::stored_properties_request(&args).map(|inspect| {
-            let target = inspect.target;
-            assert_eq!((inspect.fields.as_str(), inspect.depth), ("props", None));
-            (
-                target.service_or_target,
-                target.target,
-                target.settings_id,
-                target.ords,
-            )
-        })
-    };
-    let workspace = Some("Workspace".to_string());
-    assert_eq!(
-        request(&["Workspace", "Lobby.Door"]),
-        Some((workspace.clone(), Some("Lobby.Door".into()), None, None))
-    );
-    assert_eq!(
-        request(&["Workspace", "-i", "editor:door"]),
-        Some((workspace.clone(), None, Some("editor:door".into()), None))
-    );
-    assert_eq!(
-        request(&["Workspace", "--path", "Lobby.Border", "--ords", "[1,2]"]),
-        Some((workspace, None, None, Some("[1,2]".into())))
-    );
-    assert_eq!(request(&["Workspace"]), None);
-    assert_eq!(request(&["Workspace", "Lobby.Door", "Anchored"]), None);
-    assert_eq!(
-        request(&["Workspace", "Lobby.Door", "-p", "Anchored"]),
-        None
-    );
-    assert_eq!(request(&["Workspace", "-i", "editor:door", "Name"]), None);
-    assert_eq!(request(&["-f", "instances/Workspace.renium", "Door"]), None);
-    assert_eq!(request(&["instances/Workspace.renium", "Door"]), None);
-}
-
-#[test]
-fn inspect_prints_one_array_for_several_targets_and_get_one_object_for_several_properties() {
-    use clap::Parser;
-    let dir = temp_dir("inspect-several-targets");
-    let service_dir = dir.join("src").join("Workspace");
-    fs::create_dir_all(&service_dir).unwrap();
-    let settings_file = service_settings_path(&service_dir);
-    let mut door = settings_instance("editor:door", "Door", "Part", Some(0));
-    door.properties
-        .insert("Anchored".to_string(), serde_json::json!(true));
-    door.properties
-        .insert("Transparency".to_string(), serde_json::json!(0.5));
-    let gate = settings_instance("editor:gate", "Gate", "Part", Some(0));
-    settings_document(vec![
-        settings_instance("root", "Workspace", "Workspace", None),
-        door,
-        gate,
-    ])
-    .write_file(&settings_file)
-    .unwrap();
-    let root = dir.to_str().unwrap();
-    let several = crate::app::output::capture_json_output(|| {
-        crate::bytecode::inspect_command(
-            crate::cli::InspectArgs::try_parse_from([
-                "in",
-                "-r",
-                root,
-                "Workspace",
-                "Door",
-                "Gate",
-                "-F",
-                "n,c",
-            ])
-            .unwrap(),
-        )
-    })
-    .unwrap();
-    assert_eq!(
-        several,
-        serde_json::json!([{"n": "Door", "c": "Part"}, {"n": "Gate", "c": "Part"}])
-    );
-    let one = crate::app::output::capture_json_output(|| {
-        crate::bytecode::inspect_command(
-            crate::cli::InspectArgs::try_parse_from([
-                "in",
-                "-r",
-                root,
-                "Workspace",
-                "Door",
-                "-F",
-                "n",
-            ])
-            .unwrap(),
-        )
-    })
-    .unwrap();
-    assert_eq!(one, serde_json::json!({"n": "Door"}));
-    let values = crate::app::output::capture_json_output(|| {
-        bytecode_get_property(
-            BytecodeGetPropertyArgs::try_parse_from([
-                "bg",
-                settings_file.to_str().unwrap(),
-                "-i",
-                "editor:door",
-                "Anchored",
-                "Transparency",
-            ])
-            .unwrap(),
-        )
-    })
-    .unwrap();
-    assert_eq!(
-        values,
-        serde_json::json!({"Anchored": true, "Transparency": 0.5})
-    );
-    fs::remove_dir_all(dir).unwrap();
-}
-
-fn get_source_property_args(settings_file: &Path) -> BytecodeGetPropertyArgs {
-    BytecodeGetPropertyArgs::try_parse_from([
-        "bytecode-get-property",
-        "-f",
-        settings_file.to_string_lossy().as_ref(),
-        "-n",
-        "Mod",
-        "-p",
-        "Source",
-    ])
-    .unwrap()
-}
-
 fn synthesized_mesh_initial_size_for_rbx_export(
     document: &SettingsBytecode,
     index: usize,
@@ -372,15 +164,6 @@ fn synthesized_mesh_initial_size_for_rbx_export(
     )
 }
 
-fn single_mesh_document(class_name: &str, properties: Map<String, Value>) -> SettingsBytecode {
-    let mut mesh = settings_instance("mesh", class_name, class_name, Some(0));
-    mesh.properties = properties;
-    settings_document(vec![
-        settings_instance("root", "Workspace", "Workspace", None),
-        mesh,
-    ])
-}
-
 fn rbx_class_is_a(
     database: &ReflectionDatabase<'_>,
     class_name: &str,
@@ -392,48 +175,6 @@ fn rbx_class_is_a(
     database
         .superclasses_iter(class_descriptor)
         .any(|class| class.name == superclass_name)
-}
-
-#[test]
-fn stale_import_paths_are_deleted() {
-    let root = temp_dir("import-cleanup");
-    let service_dir = root.join("src").join("Workspace");
-    let stale_dir = service_dir.join("Old");
-    let stale_file = service_dir.join("loose.luau");
-    fs::create_dir_all(&stale_dir).unwrap();
-    fs::write(stale_dir.join("child.luau"), "return 1").unwrap();
-    fs::write(&stale_file, "return 2").unwrap();
-
-    remove_stale_import_paths(
-        &service_dir,
-        &[stale_dir.join("child.luau"), stale_file.clone()],
-        std::slice::from_ref(&stale_dir),
-    )
-    .unwrap();
-
-    assert!(!stale_dir.exists());
-    assert!(!stale_file.exists());
-    fs::remove_dir_all(root).unwrap();
-}
-
-#[test]
-fn agent_luau_loops_receive_cooperative_checkpoints() {
-    let source = "for _, child in game:GetChildren() do while child.Parent do repeat child = child.Parent until child == game end end\nfor index = 1, 10 do print(index) end";
-    let instrumented = cooperative_luau(source).unwrap();
-    assert_eq!(instrumented.matches("__reniumCooperate();").count(), 4);
-    assert!(instrumented.contains("coroutine.isyieldable()"));
-    assert!(instrumented.contains("task.wait()"));
-    validate_luau_syntax(&instrumented).unwrap();
-}
-
-#[test]
-fn agent_luau_instrumentation_leaves_loop_free_code_and_user_names_alone() {
-    let source = "return game.PlaceId";
-    assert_eq!(cooperative_luau(source).unwrap(), source);
-    let source = "local __reniumCooperate = true; while true do break end";
-    let instrumented = cooperative_luau(source).unwrap();
-    assert!(instrumented.contains("__reniumCooperate_();"));
-    validate_luau_syntax(&instrumented).unwrap();
 }
 
 #[test]
@@ -539,134 +280,6 @@ fn importing_a_model_refuses_to_overwrite_an_untracked_script() {
 }
 
 #[test]
-fn get_property_source_falls_back_to_externalized_mirror() {
-    let dir = temp_dir("get-source-mirror");
-    let service_dir = dir.join("src").join("ReplicatedStorage");
-    fs::create_dir_all(&service_dir).unwrap();
-    let settings_file = service_settings_path(&service_dir);
-    settings_document(vec![
-        settings_instance("root", "ReplicatedStorage", "ReplicatedStorage", None),
-        settings_instance("editor:1", "Mod", "ModuleScript", Some(0)),
-    ])
-    .write_file(&settings_file)
-    .unwrap();
-    fs::write(service_dir.join("Mod.luau"), "return 123\n").unwrap();
-    assert!(bytecode_get_property(get_source_property_args(&settings_file)).is_ok());
-
-    fs::remove_file(service_dir.join("Mod.luau")).unwrap();
-    let err = bytecode_get_property(get_source_property_args(&settings_file)).unwrap_err();
-    assert!(err.to_string().contains("Property not found"), "{err}");
-    fs::remove_dir_all(dir).unwrap();
-}
-
-#[test]
-fn missing_property_error_names_the_closest_stored_and_class_properties() {
-    let dir = temp_dir("get-property-candidates");
-    let service_dir = dir.join("src").join("Workspace");
-    fs::create_dir_all(&service_dir).unwrap();
-    let settings_file = service_settings_path(&service_dir);
-    let mut thing = settings_instance("editor:1", "Thing", "Model", Some(0));
-    for (name, value) in [
-        ("Asset", Value::String("rbxassetid://1".to_string())),
-        ("AssetType", Value::String("Mesh".to_string())),
-        ("Transparency", Value::from(0.0)),
-    ] {
-        thing.properties.insert(name.to_string(), value);
-    }
-    settings_document(vec![
-        settings_instance("root", "Workspace", "Workspace", None),
-        thing,
-    ])
-    .write_file(&settings_file)
-    .unwrap();
-    let property = |name: &str| {
-        BytecodeGetPropertyArgs::try_parse_from([
-            "bytecode-get-property",
-            "-f",
-            settings_file.to_string_lossy().as_ref(),
-            "-n",
-            "Thing",
-            "-p",
-            name,
-        ])
-        .unwrap()
-    };
-    let err = bytecode_get_property(property("AssetId"))
-        .unwrap_err()
-        .to_string();
-    assert!(
-        err.starts_with("Property not found: AssetId; stored properties include Asset, AssetType"),
-        "{err}"
-    );
-    assert!(
-        err.ends_with("(rbx in Workspace Thing -F props lists all)"),
-        "{err}"
-    );
-    let err = bytecode_get_property(property("WorldPivo"))
-        .unwrap_err()
-        .to_string();
-    assert!(err.contains("Model properties include WorldPivot"), "{err}");
-    fs::remove_dir_all(dir).unwrap();
-}
-
-#[test]
-fn get_property_returns_the_nil_default_for_an_unset_reference() {
-    let dir = temp_dir("get-unset-reference");
-    let service_dir = dir.join("src").join("Workspace");
-    fs::create_dir_all(&service_dir).unwrap();
-    let settings_file = service_settings_path(&service_dir);
-    settings_document(vec![
-        settings_instance("root", "Workspace", "Workspace", None),
-        settings_instance("editor:1", "Reference", "ObjectValue", Some(0)),
-    ])
-    .write_file(&settings_file)
-    .unwrap();
-    let args = BytecodeGetPropertyArgs::try_parse_from([
-        "bytecode-get-property",
-        settings_file.to_str().unwrap(),
-        "-i",
-        "editor:1",
-        "-p",
-        "Value",
-    ])
-    .unwrap();
-
-    assert!(bytecode_get_property(args).is_ok());
-    fs::remove_dir_all(dir).unwrap();
-}
-
-#[test]
-fn get_property_reads_a_migrated_property_by_its_legacy_name() {
-    let dir = temp_dir("get-migrated-property");
-    let service_dir = dir.join("src").join("StarterGui");
-    fs::create_dir_all(&service_dir).unwrap();
-    let settings_file = service_settings_path(&service_dir);
-    let mut button = settings_instance("editor:1", "Vote", "ImageButton", Some(0));
-    button.properties.insert(
-        "ImageContent".to_string(),
-        serde_json::json!("rbxassetid://129956776090795"),
-    );
-    settings_document(vec![
-        settings_instance("root", "StarterGui", "StarterGui", None),
-        button,
-    ])
-    .write_file(&settings_file)
-    .unwrap();
-    let args = BytecodeGetPropertyArgs::try_parse_from([
-        "bytecode-get-property",
-        settings_file.to_str().unwrap(),
-        "-i",
-        "editor:1",
-        "-p",
-        "Image",
-    ])
-    .unwrap();
-    let output = crate::app::output::capture_json_output(|| bytecode_get_property(args)).unwrap();
-    assert_eq!(output, serde_json::json!("rbxassetid://129956776090795"));
-    fs::remove_dir_all(dir).unwrap();
-}
-
-#[test]
 fn set_property_rejects_an_ambiguous_cross_service_reference() {
     let dir = temp_dir("set-ambiguous-reference");
     let src = dir.join("src");
@@ -709,63 +322,6 @@ fn set_property_rejects_an_ambiguous_cross_service_reference() {
 }
 
 #[test]
-fn parse_bridge_raw_chunk_preserves_payload() {
-    let payload = r#"{"items":[1,"two",{"three":3}]}"#;
-    let frame = format!("RBS2 42 1 33 32 12.5 3.25 1\n{payload}");
-    let (id, chunk) = parse_bridge_raw_chunk(frame).unwrap().unwrap();
-
-    assert_eq!(id, 42);
-    assert_eq!(chunk.next_start, 33);
-    assert_eq!(chunk.total, 32);
-    assert_eq!(chunk.chunk, payload);
-    assert_eq!(chunk.plugin_server_ms, Some(12.5));
-    assert_eq!(chunk.plugin_encode_ms, Some(3.25));
-    assert!(chunk.serialization_complete);
-}
-
-#[test]
-fn profiled_bridge_chunks_preserve_binary_text_and_legacy_metadata() {
-    let header = serde_json::json!({"id":9,"start":1,"nextStart":6,"total":5,
-        "pluginServerMs":3.0,"pluginEncodeMs":1.0,"serializationComplete":true,
-        "nativeProfile":{"version":1,"elapsedMs":3.0,"spans":[["overlay",0,2]]}});
-    let payload = "a\nb\0c";
-    let (id, chunk) = parse_bridge_raw_chunk(format!("RBS5 {header}\n{payload}"))
-        .unwrap()
-        .unwrap();
-    assert_eq!(id, 9);
-    assert_eq!(chunk.chunk, payload);
-    assert!(chunk.serialization_complete);
-    assert_eq!(chunk.plugin_server_ms, Some(3.0));
-    assert!(parse_bridge_raw_chunk("RBS5 {}".into()).is_err());
-    assert!(parse_bridge_raw_chunk("RBS5 {}\n".into()).is_err());
-}
-
-#[test]
-fn parse_bridge_raw_chunk_accepts_payload_cache_hits() {
-    let frame = "RBS3 43 1 1 5543299 0.75 0 1 1 Ymxha2Uz\n".to_string();
-    let (id, chunk) = parse_bridge_raw_chunk(frame).unwrap().unwrap();
-
-    assert_eq!(id, 43);
-    assert_eq!(chunk.total, 5_543_299);
-    assert!(chunk.chunk.is_empty());
-    assert_eq!(chunk.payload_hash.as_deref(), Some("Ymxha2Uz"));
-    assert!(chunk.payload_cache_hit);
-    assert!(chunk.serialization_complete);
-}
-
-#[test]
-fn parse_bridge_raw_chunk_accepts_compressed_payloads() {
-    let frame = "RBS4 44 1 9 8 1.25 0.5 1 0 Ymxha2Uz zstd-base64-v1 32\nYWJjZA==".to_string();
-    let (id, chunk) = parse_bridge_raw_chunk(frame).unwrap().unwrap();
-
-    assert_eq!(id, 44);
-    assert_eq!(chunk.chunk, "YWJjZA==");
-    assert_eq!(chunk.compression.as_deref(), Some("zstd-base64-v1"));
-    assert_eq!(chunk.uncompressed_bytes, Some(32));
-    assert_eq!(chunk.payload_hash.as_deref(), Some("Ymxha2Uz"));
-}
-
-#[test]
 fn fetch_text_chunks_decompresses_negotiated_payload() {
     let expected = r#"{"items":[1,"two",{"three":3}]}"#;
     let compressed = zstd::bulk::compress(expected.as_bytes(), 1).unwrap();
@@ -793,75 +349,6 @@ fn fetch_text_chunks_decompresses_negotiated_payload() {
     .unwrap();
 
     assert_eq!(text, expected);
-}
-
-#[test]
-fn fetch_text_chunks_reuses_verified_payload_cache_hits() {
-    let expected = r#"{"cached":true}"#;
-    let compressed = base64::encode(zstd::bulk::compress(expected.as_bytes(), 1).unwrap());
-    let hash = "test-overlay-cache-hash";
-    let slot = "test-overlay-cache-slot";
-    let compressed_len = compressed.len();
-    let (first, _) = fetch_text_chunks_with_cache(compressed_len, slot, |start, _, known| {
-        assert_eq!(start, 1);
-        assert!(known.is_none());
-        Ok(crate::studio::bridge::BridgeChunk {
-            start: 1,
-            next_start: compressed_len + 1,
-            total: compressed_len,
-            chunk: compressed.clone(),
-            plugin_server_ms: None,
-            plugin_encode_ms: None,
-            serialization_complete: true,
-            payload_hash: Some(hash.to_string()),
-            payload_cache_hit: false,
-            compression: Some("zstd-base64-v1".to_string()),
-            uncompressed_bytes: Some(expected.len()),
-        })
-    })
-    .unwrap();
-    assert_eq!(first, expected);
-
-    let (second, _) = fetch_text_chunks_with_cache(256, slot, |start, _, known| {
-        assert_eq!(start, 1);
-        assert_eq!(known, Some(hash));
-        // Other service replies can fill the shared cache while this request
-        // is in flight. Its advertised payload must survive that eviction.
-        for index in 0..65 {
-            let pressure_hash = format!("test-cache-pressure-{index}");
-            fetch_text_chunks_with_cache(256, &pressure_hash, |_, _, _| {
-                Ok(crate::studio::bridge::BridgeChunk {
-                    start: 1,
-                    next_start: 2,
-                    total: 1,
-                    chunk: "x".into(),
-                    plugin_server_ms: None,
-                    plugin_encode_ms: None,
-                    serialization_complete: true,
-                    payload_hash: Some(pressure_hash.clone()),
-                    payload_cache_hit: false,
-                    compression: None,
-                    uncompressed_bytes: None,
-                })
-            })
-            .unwrap();
-        }
-        Ok(crate::studio::bridge::BridgeChunk {
-            start: 1,
-            next_start: 1,
-            total: expected.len(),
-            chunk: String::new(),
-            plugin_server_ms: None,
-            plugin_encode_ms: None,
-            serialization_complete: true,
-            payload_hash: Some(hash.to_string()),
-            payload_cache_hit: true,
-            compression: None,
-            uncompressed_bytes: None,
-        })
-    })
-    .unwrap();
-    assert_eq!(second, expected);
 }
 
 #[test]
@@ -906,286 +393,6 @@ fn assert_rbx_vector3_close(value: RbxVector3, expected_x: f32, expected_y: f32,
         value.z,
         expected_z
     );
-}
-
-fn assert_rbx_color3_close(value: RbxColor3, expected_r: f32, expected_g: f32, expected_b: f32) {
-    let epsilon = 0.0001_f32;
-    assert!(
-        (value.r - expected_r).abs() <= epsilon,
-        "r: {} != {}",
-        value.r,
-        expected_r
-    );
-    assert!(
-        (value.g - expected_g).abs() <= epsilon,
-        "g: {} != {}",
-        value.g,
-        expected_g
-    );
-    assert!(
-        (value.b - expected_b).abs() <= epsilon,
-        "b: {} != {}",
-        value.b,
-        expected_b
-    );
-}
-
-fn vector3_json(x: f32, y: f32, z: f32) -> Value {
-    json!({ "_type": "Vector3", "x": x, "y": y, "z": z })
-}
-
-fn sample_service_state(service: &str, properties: Map<String, Value>) -> ServiceState {
-    ServiceState {
-        instances: vec![SnapshotInstance {
-            path: service.to_string(),
-            path_segments: vec![service.to_string()],
-            name: service.to_string(),
-            class_name: service.into(),
-            properties,
-            instance_index: Some(1),
-            ..Default::default()
-        }],
-        native_properties_by_instance: None,
-        children_by_index: vec![Vec::new()],
-        source_in_subtree: vec![false],
-        service_root_index: 0,
-        class_defaults_by_class: HashMap::new(),
-        properties_default_elided: false,
-        dense_index_topology: true,
-    }
-}
-
-#[test]
-fn json_to_rbx_color_sequence_reads_legacy_color_arrays() {
-    let sequence = json_to_rbx_color_sequence(&json!({
-        "ColorSequence": {
-            "keypoints": [
-                { "time": 0, "color": [0.25, 0.5, 1.0] },
-                { "time": 1, "value": { "r": 1.0, "g": 0.125, "b": 0.0 } }
-            ]
-        }
-    }))
-    .expect("legacy color arrays should decode");
-
-    assert_eq!(sequence.keypoints.len(), 2);
-    assert_eq!(sequence.keypoints[0].time, 0.0);
-    assert_rbx_color3_close(sequence.keypoints[0].color, 0.25, 0.5, 1.0);
-    assert_eq!(sequence.keypoints[1].time, 1.0);
-    assert_rbx_color3_close(sequence.keypoints[1].color, 1.0, 0.125, 0.0);
-}
-
-#[test]
-fn place_export_borrows_prepared_documents_without_changing_source_merge_semantics() {
-    use crate::settings::bytecode::encode_settings_bytecode;
-
-    let root = temp_dir("place-prepared-document");
-    let service_dir = root.join("ReplicatedFirst");
-    fs::create_dir_all(service_dir.join("Prepared")).unwrap();
-    fs::write(
-        service_dir.join("Prepared/init.client.luau"),
-        "return true\n",
-    )
-    .unwrap();
-    let disk = settings_document(vec![
-        settings_instance("root", "ReplicatedFirst", "ReplicatedFirst", None),
-        settings_instance("child", "Disk", "Folder", Some(0)),
-    ]);
-    let settings_path = service_settings_path(&service_dir);
-    disk.write_file(&settings_path).unwrap();
-    let disk_before = fs::read(&settings_path).unwrap();
-    let mut prepared = disk.clone();
-    prepared.instances[1].name = "Prepared".into();
-    let prepared_before = encode_settings_bytecode(&prepared).unwrap();
-    let overrides = HashMap::from([("ReplicatedFirst".into(), &prepared)]);
-
-    for merge_sources in [false, true] {
-        let build = crate::rbx::model::build_rbx_place(
-            &root,
-            vec!["ReplicatedFirst".into()],
-            Some(&overrides),
-            false,
-            false,
-            merge_sources,
-        )
-        .unwrap();
-        let service = build.dom.get_by_ref(build.service_roots[0].1).unwrap();
-        assert_eq!(service.children().len(), 1);
-        let child = build.dom.get_by_ref(service.children()[0]).unwrap();
-        assert_eq!(child.name, "Prepared");
-        assert_eq!(
-            child.class.as_str(),
-            if merge_sources {
-                "LocalScript"
-            } else {
-                "Folder"
-            }
-        );
-        if merge_sources {
-            assert_eq!(
-                child.properties.get(&"Source".into()),
-                Some(&RbxVariant::String("return true\n".into()))
-            );
-        }
-        assert_eq!(
-            encode_settings_bytecode(&prepared).unwrap(),
-            prepared_before
-        );
-        assert_eq!(fs::read(&settings_path).unwrap(), disk_before);
-    }
-    fs::remove_dir_all(root).unwrap();
-}
-
-#[test]
-fn place_export_preserves_lighting_clock_time() {
-    assert!(!model_property_name_is_skipped("ClockTime"));
-    assert!(!model_property_name_is_skipped("TimeOfDay"));
-    let root = temp_dir("lighting-clock-time");
-    fs::create_dir_all(root.join("Lighting")).unwrap();
-    let mut lighting = settings_instance("root", "Lighting", "Lighting", None);
-    lighting.properties.insert("ClockTime".into(), json!(17.5));
-    settings_document(vec![lighting])
-        .write_file(&service_settings_path(&root.join("Lighting")))
-        .unwrap();
-    let build = crate::rbx::model::build_rbx_place(
-        &root,
-        vec!["Lighting".into()],
-        None,
-        false,
-        false,
-        false,
-    )
-    .unwrap();
-    for extension in ["rbxl", "rbxlx"] {
-        let path = root.join(format!("Lighting.{extension}"));
-        let format = crate::rbx::model::RbxPlaceFormat::from_path(&path).unwrap();
-        format
-            .write(&path, &build.dom, &[build.service_roots[0].1])
-            .unwrap();
-        let decoded = format.read(&path).unwrap();
-        let lighting = decoded.get_by_ref(decoded.root().children()[0]).unwrap();
-        assert_eq!(
-            lighting.properties.get(&"ClockTime".into()),
-            Some(&RbxVariant::Float32(17.5)),
-            "{extension}"
-        );
-    }
-    fs::remove_dir_all(root).unwrap();
-}
-
-#[test]
-fn material_service_settings_preserve_use_2022_materials_when_bridge_omits_it() {
-    let project_root = temp_dir("preserve-use-2022-materials");
-    let service_dir = project_root.join("MaterialService");
-    fs::create_dir_all(&service_dir).unwrap();
-    let settings_path = service_settings_path(&service_dir);
-    settings_document(vec![SettingsBytecodeInstance {
-        settings_id: "1".to_string(),
-        name: MATERIAL_SERVICE_CLASS.to_string(),
-        class_name: MATERIAL_SERVICE_CLASS.to_string(),
-        parent_index: None,
-        properties: Map::from_iter([(USE_2022_MATERIALS_PROPERTY.to_string(), json!(true))]),
-        attributes: Map::new(),
-    }])
-    .write_file(&settings_path)
-    .unwrap();
-
-    let incoming = sample_service_state(MATERIAL_SERVICE_CLASS, Map::new());
-    let preserved = state_with_preserved_material_service_settings(
-        MATERIAL_SERVICE_CLASS,
-        &incoming,
-        &settings_path,
-    )
-    .unwrap()
-    .expect("existing protected value should be preserved");
-
-    assert_eq!(
-        preserved.instances[0]
-            .properties
-            .get(USE_2022_MATERIALS_PROPERTY),
-        Some(&json!(true))
-    );
-
-    let incoming_false = sample_service_state(
-        MATERIAL_SERVICE_CLASS,
-        Map::from_iter([(USE_2022_MATERIALS_PROPERTY.to_string(), json!(false))]),
-    );
-    assert!(
-        state_with_preserved_material_service_settings(
-            MATERIAL_SERVICE_CLASS,
-            &incoming_false,
-            &settings_path,
-        )
-        .unwrap()
-        .is_none(),
-        "an explicit bridge value should not be overwritten"
-    );
-
-    let _ = fs::remove_dir_all(project_root);
-}
-
-fn rbx_dom_property_json(value_type: &str, tags: &[&str], serialization: &str) -> Value {
-    json!({
-        "DataType": { "Value": value_type },
-        "Tags": tags,
-        "Kind": {
-            "Canonical": {
-                "Serialization": serialization,
-            }
-        }
-    })
-}
-
-#[test]
-fn rbx_dom_schema_keeps_serializing_read_only_package_id() {
-    let classes: Map<String, Value> = serde_json::from_value(json!({
-        "Instance": {
-            "Properties": {}
-        },
-        "PackageLink": {
-            "Superclass": "Instance",
-            "Properties": {
-                "PackageAssetName": {
-                    "DataType": { "Value": "String" },
-                    "Tags": ["NotReplicated", "NotScriptable", "ReadOnly"],
-                    "Kind": { "Canonical": { "Serialization": "DoesNotSerialize" } }
-                },
-                "PackageId": {
-                    "DataType": { "Value": "ContentId" },
-                    "Tags": ["NotReplicated", "ReadOnly"],
-                    "Kind": {
-                        "Canonical": {
-                            "Serialization": { "SerializesAs": "PackageIdSerialize" }
-                        }
-                    }
-                },
-                "PackageIdSerialize": {
-                    "DataType": { "Value": "ContentId" },
-                    "Tags": ["Hidden", "NotScriptable"],
-                    "Kind": { "Alias": { "AliasFor": "PackageId" } }
-                }
-            }
-        }
-    }))
-    .unwrap();
-
-    let mut memo = HashMap::new();
-    let mut visiting = HashSet::new();
-    let entries =
-        collect_rbx_dom_properties_for_class("PackageLink", &classes, &mut memo, &mut visiting);
-
-    let package_id = entries
-        .iter()
-        .find(|entry| entry.name == "PackageId")
-        .expect(
-            "PackageLink.PackageId should be exported because it serializes as PackageIdSerialize",
-        );
-    assert_eq!(package_id.type_id, TYPE_ID_CONTENT_ID);
-    assert!(
-        !entries
-            .iter()
-            .any(|entry| entry.name == "PackageIdSerialize")
-    );
-    assert!(!entries.iter().any(|entry| entry.name == "PackageAssetName"));
 }
 
 #[test]
@@ -1447,166 +654,6 @@ fn check_cross_service_move(separate_stores: bool) {
 }
 
 #[test]
-fn move_command_defaults_to_the_target_service_root() {
-    let project_root = temp_dir("cross-service-root-move");
-    let src_root = project_root.join("src");
-    let source_file = service_settings_path(&src_root.join("Workspace"));
-    let target_file = service_settings_path(&src_root.join("ReplicatedStorage"));
-    fs::create_dir_all(source_file.parent().unwrap()).unwrap();
-    fs::create_dir_all(target_file.parent().unwrap()).unwrap();
-    settings_document(vec![
-        settings_instance("workspace-root", "Workspace", "Workspace", None),
-        settings_instance("item", "Item", "Folder", Some(0)),
-    ])
-    .write_file(&source_file)
-    .unwrap();
-    settings_document(vec![settings_instance(
-        "replicated-root",
-        "ReplicatedStorage",
-        "ReplicatedStorage",
-        None,
-    )])
-    .write_file(&target_file)
-    .unwrap();
-
-    move_instance_command(
-        MoveInstanceArgs {
-            target: ProjectInstanceArgs {
-                service: "Workspace".to_string(),
-                settings_id: "item".to_string(),
-                project_root: project_root.clone(),
-            },
-            target_service: Some("ReplicatedStorage".to_string()),
-            parent_settings_id: None,
-            src_root: Some(PathBuf::from("src")),
-            override_packages: false,
-            push: false,
-        },
-        None,
-    )
-    .unwrap();
-
-    assert!(!source_file.exists());
-    let target = SettingsBytecode::read_file(&target_file).unwrap();
-    let item = target
-        .instances
-        .iter()
-        .find(|instance| instance.name == "Item")
-        .unwrap();
-    assert_eq!(item.parent_index, Some(0));
-}
-
-#[test]
-fn moved_reference_detection_handles_duplicate_ids_with_one_unchanged_instance() {
-    let before = BTreeMap::from([
-        (
-            "ReplicatedStorage".to_string(),
-            settings_document(vec![
-                settings_instance(
-                    "replicated-root",
-                    "ReplicatedStorage",
-                    "ReplicatedStorage",
-                    None,
-                ),
-                settings_instance("duplicate", "Moving", "Folder", Some(0)),
-                settings_instance("duplicate", "Stable", "Folder", Some(0)),
-            ]),
-        ),
-        (
-            "ServerStorage".to_string(),
-            settings_document(vec![settings_instance(
-                "server-root",
-                "ServerStorage",
-                "ServerStorage",
-                None,
-            )]),
-        ),
-    ]);
-    let after = BTreeMap::from([
-        (
-            "ReplicatedStorage".to_string(),
-            settings_document(vec![
-                settings_instance(
-                    "replicated-root",
-                    "ReplicatedStorage",
-                    "ReplicatedStorage",
-                    None,
-                ),
-                settings_instance("duplicate", "Stable", "Folder", Some(0)),
-            ]),
-        ),
-        (
-            "ServerStorage".to_string(),
-            settings_document(vec![
-                settings_instance("server-root", "ServerStorage", "ServerStorage", None),
-                settings_instance("duplicate", "Moving", "Folder", Some(0)),
-            ]),
-        ),
-    ]);
-
-    let moved = moved_references_between_documents(&before, &after);
-
-    assert_eq!(moved.len(), 1);
-    let target = moved.values().next().unwrap();
-    assert_eq!(target.settings_id, "duplicate");
-    assert_eq!(target.path_segments, ["ServerStorage", "Moving"]);
-    assert_eq!(target.path_ordinals, [1, 1]);
-}
-
-#[test]
-fn bytecode_desync_package_link_removes_direct_package_link_child() {
-    let project_root = temp_dir("desync-package-link");
-    let service_dir = project_root.join("src").join("Workspace");
-    fs::create_dir_all(&service_dir).unwrap();
-    let settings_path = service_settings_path(&service_dir);
-    settings_document(vec![
-        settings_instance("root", "Workspace", "Workspace", None),
-        settings_instance("garage", "Garage", "Model", Some(0)),
-        SettingsBytecodeInstance {
-            settings_id: "package-link".to_string(),
-            name: "PackageLink".to_string(),
-            class_name: "PackageLink".to_string(),
-            parent_index: Some(1),
-            properties: Map::from_iter([(
-                "PackageId".to_string(),
-                json!("rbxassetid://123456789"),
-            )]),
-            attributes: Map::new(),
-        },
-        settings_instance("door", "Door", "Part", Some(1)),
-    ])
-    .write_file(&settings_path)
-    .unwrap();
-
-    bytecode_desync_package_link(BytecodeDesyncPackageLinkArgs {
-        input: BytecodeFileArgs::settings_file(settings_path.clone()),
-        service: "Workspace".to_string(),
-        selector: BytecodeInstanceSelectorArgs {
-            path_segments_json: Some("Workspace.Garage".to_string()),
-            ..Default::default()
-        },
-        pretty: false,
-    })
-    .unwrap();
-
-    let decoded = SettingsBytecode::read_file(&settings_path).unwrap();
-    assert!(
-        decoded
-            .instances
-            .iter()
-            .all(|instance| instance.class_name != "PackageLink")
-    );
-    let door = decoded
-        .instances
-        .iter()
-        .find(|instance| instance.settings_id == "door")
-        .expect("ordinary children should remain");
-    assert_eq!(door.parent_index, Some(1));
-
-    let _ = fs::remove_dir_all(project_root);
-}
-
-#[test]
 fn unlink_package_preserves_script_source_when_last_child_is_removed() {
     for class in ["ModuleScript", "Script", "LocalScript"] {
         for retain_child in [false, true] {
@@ -1762,182 +809,6 @@ fn ordinary_remove_rejects_package_bearing_instances_and_links() {
     let _ = fs::remove_dir_all(project_root);
 }
 
-#[cfg(windows)]
-#[test]
-fn short_windows_names_expand_to_their_long_form() {
-    use std::os::windows::ffi::{OsStrExt, OsStringExt};
-    use windows_sys::Win32::Storage::FileSystem::GetShortPathNameW;
-
-    let root = temp_dir("short-names");
-    let long = root.join("LongProjectFolderName");
-    fs::create_dir_all(&long).unwrap();
-    let wide = long
-        .as_os_str()
-        .encode_wide()
-        .chain(Some(0))
-        .collect::<Vec<_>>();
-    let mut buffer = vec![0u16; 1024];
-    let length =
-        unsafe { GetShortPathNameW(wide.as_ptr(), buffer.as_mut_ptr(), buffer.len() as u32) }
-            as usize;
-    buffer.truncate(length);
-    let short = PathBuf::from(std::ffi::OsString::from_wide(&buffer));
-    if length > 0 && short != long {
-        let missing = Path::new("instances").join("ReplicatedStorage.renium");
-        assert_eq!(
-            crate::system::files::expand_short_names(short.join(&missing)),
-            crate::system::files::expand_short_names(long.clone()).join(&missing),
-        );
-    }
-    let _ = fs::remove_dir_all(root);
-}
-
-#[test]
-fn store_writes_keep_composite_property_values_typed() {
-    let project_root = temp_dir("typed-store-values");
-    let service_dir = project_root.join("src").join("Workspace");
-    fs::create_dir_all(&service_dir).unwrap();
-    let settings_path = service_settings_path(&service_dir);
-    settings_document(vec![
-        settings_instance("root", "Workspace", "Workspace", None),
-        settings_instance("step", "Step", "Part", Some(0)),
-    ])
-    .write_file(&settings_path)
-    .unwrap();
-    let set = |property: &str, value: &str| {
-        bytecode_set_property(BytecodeSetPropertyArgs {
-            slow_import: false,
-            where_query: None,
-            input: BytecodeFileArgs::settings_file(settings_path.clone()),
-            selector: BytecodeInstanceSelectorArgs::by_settings_id(Some("step".into())),
-            property: vec![property.to_string()],
-            push: false,
-            value_json: Some(value.to_string()),
-            value_str: None,
-            value_num: None,
-            value_bool: None,
-            value_null: false,
-            scope: "auto".to_string(),
-            override_packages: false,
-            pretty: false,
-        })
-    };
-
-    set("Size", r#"{"x":6,"y":1,"z":6}"#).unwrap();
-    set("Transparency", "0.3").unwrap();
-    let error = set("CFrame", r#"{"x":1}"#).unwrap_err();
-    assert!(
-        error.to_string().contains("CFrame needs a CFrame value"),
-        "{error}"
-    );
-
-    let decoded = SettingsBytecode::read_file(&settings_path).unwrap();
-    let properties = &decoded.instances[1].properties;
-    assert_eq!(
-        properties["Size"],
-        json!({"_type": "Vector3", "x": 6.0, "y": 1.0, "z": 6.0})
-    );
-    assert_eq!(properties["Transparency"], json!(0.3));
-    assert!(!properties.contains_key("CFrame"));
-
-    let _ = fs::remove_dir_all(project_root);
-}
-
-fn read_exported_rbx_dom(output_path: &Path, format: &str) -> RbxWeakDom {
-    let file = File::open(output_path).unwrap();
-    let reader = BufReader::new(file);
-    match format {
-        "rbxm" | "rbxl" => rbx_binary::from_reader(reader).unwrap(),
-        "rbxmx" | "rbxlx" => rbx_xml::from_reader_default(reader).unwrap(),
-        other => panic!("unsupported test format {other}"),
-    }
-}
-
-fn exported_mesh_instance(dom: &RbxWeakDom) -> &rbx_dom_weak::Instance {
-    let mut refs = Vec::new();
-    for root_ref in rbx_model_top_level_refs(dom) {
-        collect_rbx_subtree_preorder(dom, root_ref, &mut refs);
-    }
-    refs.iter()
-        .filter_map(|referent| dom.get_by_ref(*referent))
-        .find(|instance| instance.class.as_str() == "MeshPart")
-        .expect("exported MeshPart should exist")
-}
-
-fn assert_exported_mesh_initial_size_without_mesh_size(
-    dom: &RbxWeakDom,
-    expected_x: f32,
-    expected_y: f32,
-    expected_z: f32,
-) {
-    let mesh = exported_mesh_instance(dom);
-    let initial_size = mesh
-        .properties
-        .iter()
-        .find_map(|(name, value)| (name.as_str() == MESH_INITIAL_SIZE_PROPERTY).then_some(value))
-        .expect("exported MeshPart should include InitialSize");
-    match initial_size {
-        RbxVariant::Vector3(value) => {
-            assert_rbx_vector3_close(*value, expected_x, expected_y, expected_z)
-        }
-        other => panic!("InitialSize should be Vector3, got {:?}", other.ty()),
-    }
-    assert!(
-        mesh.properties
-            .iter()
-            .all(|(name, _)| name.as_str() != MESH_SIZE_TRANSPORT_PROPERTY),
-        "exported MeshPart should not serialize MeshSize"
-    );
-}
-
-#[test]
-fn rbx_dom_schema_includes_mesh_size_for_triangle_mesh_descendants() {
-    let classes: Map<String, Value> = serde_json::from_value(json!({
-            "BasePart": {
-                "Properties": {
-                    "Size": rbx_dom_property_json("Vector3", &[], "Serializes")
-                }
-            },
-            "TriangleMeshPart": {
-                "Superclass": "BasePart",
-                "Properties": {
-                    "MeshSize": rbx_dom_property_json("Vector3", &["NotReplicated", "ReadOnly"], "DoesNotSerialize")
-                }
-            },
-            "MeshPart": {
-                "Superclass": "TriangleMeshPart",
-                "Properties": {}
-            },
-            "PartOperation": {
-                "Superclass": "TriangleMeshPart",
-                "Properties": {}
-            },
-            "UnionOperation": {
-                "Superclass": "PartOperation",
-                "Properties": {}
-            }
-        }))
-        .unwrap();
-
-    let mut memo = HashMap::new();
-    let mut visiting = HashSet::new();
-    for class_name in [
-        TRIANGLE_MESH_PART_CLASS,
-        "MeshPart",
-        "PartOperation",
-        "UnionOperation",
-    ] {
-        let entries =
-            collect_rbx_dom_properties_for_class(class_name, &classes, &mut memo, &mut visiting);
-        let mesh_size = entries
-            .iter()
-            .find(|entry| entry.name == MESH_SIZE_TRANSPORT_PROPERTY)
-            .unwrap_or_else(|| panic!("{class_name} should include MeshSize"));
-        assert_eq!(mesh_size.type_id, TYPE_ID_VECTOR3, "{class_name}");
-        assert_eq!(mesh_size.enum_type, None, "{class_name}");
-    }
-}
-
 #[test]
 fn synthesized_mesh_initial_size_uses_cumulative_model_scale() {
     let mut outer_model_properties = Map::new();
@@ -1983,386 +854,6 @@ fn synthesized_mesh_initial_size_uses_cumulative_model_scale() {
         synthesized_mesh_initial_size_for_rbx_export(&document, 3, database).unwrap();
 
     assert_rbx_vector3_close(initial_size, 16.0, 32.0, 48.0);
-}
-
-#[test]
-fn synthesized_mesh_initial_size_prefers_mesh_size_over_scale_fallback() {
-    let mut model_properties = Map::new();
-    model_properties.insert("Scale".to_string(), json!(0.25));
-    let mut mesh_properties = Map::new();
-    mesh_properties.insert("Size".to_string(), vector3_json(2.0, 4.0, 6.0));
-    mesh_properties.insert(
-        MESH_SIZE_TRANSPORT_PROPERTY.to_string(),
-        vector3_json(7.0, 8.0, 9.0),
-    );
-
-    let document = settings_document(vec![
-        settings_instance("root", "Workspace", "Workspace", None),
-        SettingsBytecodeInstance {
-            settings_id: "model".to_string(),
-            name: "ScaledModel".to_string(),
-            class_name: "Model".to_string(),
-            parent_index: Some(0),
-            properties: model_properties,
-            attributes: Map::new(),
-        },
-        SettingsBytecodeInstance {
-            settings_id: "union".to_string(),
-            name: "Union".to_string(),
-            class_name: "UnionOperation".to_string(),
-            parent_index: Some(1),
-            properties: mesh_properties,
-            attributes: Map::new(),
-        },
-    ]);
-    let database = rbx_reflection_database::get().unwrap();
-
-    let initial_size =
-        synthesized_mesh_initial_size_for_rbx_export(&document, 2, database).unwrap();
-
-    assert_rbx_vector3_close(initial_size, 7.0, 8.0, 9.0);
-}
-
-#[test]
-fn synthesized_mesh_initial_size_handles_metadata_states() {
-    let database = rbx_reflection_database::get().unwrap();
-    for (class_name, properties, expected) in [
-        (
-            "PartOperation",
-            Map::from_iter([
-                (
-                    MESH_INITIAL_SIZE_PROPERTY.to_string(),
-                    vector3_json(0.0, 0.0, 0.0),
-                ),
-                (
-                    MESH_SIZE_TRANSPORT_PROPERTY.to_string(),
-                    vector3_json(3.0, 6.0, 9.0),
-                ),
-            ]),
-            Some((3.0, 6.0, 9.0)),
-        ),
-        (
-            "MeshPart",
-            Map::from_iter([
-                (
-                    MESH_INITIAL_SIZE_PROPERTY.to_string(),
-                    vector3_json(1.0, 2.0, 3.0),
-                ),
-                (
-                    MESH_SIZE_TRANSPORT_PROPERTY.to_string(),
-                    vector3_json(7.0, 8.0, 9.0),
-                ),
-            ]),
-            None,
-        ),
-        (
-            "MeshPart",
-            Map::from_iter([("Size".to_string(), vector3_json(4.0, 5.0, 6.0))]),
-            Some((4.0, 5.0, 6.0)),
-        ),
-    ] {
-        let document = single_mesh_document(class_name, properties);
-        let actual = synthesized_mesh_initial_size_for_rbx_export(&document, 1, database);
-        match expected {
-            Some((x, y, z)) => assert_rbx_vector3_close(actual.unwrap(), x, y, z),
-            None => assert!(actual.is_none()),
-        }
-    }
-}
-
-fn write_mesh_export_fixture(
-    tag: &str,
-    model_scale: Option<f64>,
-    mesh_properties: Map<String, Value>,
-) -> (PathBuf, PathBuf) {
-    let project_root = temp_dir(tag);
-    let service_dir = project_root.join("src").join("Workspace");
-    fs::create_dir_all(&service_dir).unwrap();
-    let settings_path = service_settings_path(&service_dir);
-    let mut model_properties = Map::new();
-    if let Some(scale) = model_scale {
-        model_properties.insert("Scale".to_string(), json!(scale));
-    }
-    settings_document(vec![
-        settings_instance("root", "Workspace", "Workspace", None),
-        SettingsBytecodeInstance {
-            settings_id: "model".to_string(),
-            name: "Model".to_string(),
-            class_name: "Model".to_string(),
-            parent_index: Some(0),
-            properties: model_properties,
-            attributes: Map::new(),
-        },
-        SettingsBytecodeInstance {
-            settings_id: "mesh".to_string(),
-            name: "Mesh".to_string(),
-            class_name: "MeshPart".to_string(),
-            parent_index: Some(1),
-            properties: mesh_properties,
-            attributes: Map::new(),
-        },
-    ])
-    .write_file(&settings_path)
-    .unwrap();
-    (project_root, settings_path)
-}
-
-fn assert_mesh_exports(project_root: &Path, settings_path: &Path, expected: (f32, f32, f32)) {
-    for format in ["rbxmx", "rbxm"] {
-        let output_path = project_root.join(format!("mesh-model.{format}"));
-        bytecode_export_model(BytecodeExportModelArgs {
-            input: BytecodeFileArgs::settings_file(settings_path.to_path_buf()),
-            service: "Workspace".to_string(),
-            selector: BytecodeInstanceSelectorArgs::by_settings_id(Some("model".to_string())),
-            output: output_path.clone(),
-            format: Some(format.to_string()),
-            pretty: false,
-        })
-        .unwrap();
-        let dom = read_exported_rbx_dom(&output_path, format);
-        assert_exported_mesh_initial_size_without_mesh_size(
-            &dom, expected.0, expected.1, expected.2,
-        );
-    }
-    for format in ["rbxlx", "rbxl"] {
-        let output_path = project_root.join(format!("mesh-place.{format}"));
-        bytecode_export_place(BytecodeExportPlaceArgs {
-            project: ProjectSourceArgs {
-                project_root: project_root.to_path_buf(),
-                src_root: PathBuf::from("src"),
-            },
-            services: "Workspace".to_string(),
-            output: output_path.clone(),
-            format: Some(format.to_string()),
-            base: None,
-            pretty: false,
-        })
-        .unwrap();
-        let dom = read_exported_rbx_dom(&output_path, format);
-        assert_exported_mesh_initial_size_without_mesh_size(
-            &dom, expected.0, expected.1, expected.2,
-        );
-    }
-}
-
-#[test]
-fn base_place_numbers_take_the_declared_width_before_writing() {
-    let mut dom = RbxWeakDom::new(RbxInstanceBuilder::new("DataModel"));
-    let root = dom.root_ref();
-    let workspace = dom.insert(
-        root,
-        RbxInstanceBuilder::new("Workspace")
-            .with_property("SimulationRate", RbxVariant::Float64(1.0))
-            .with_property("FallenPartsDestroyHeight", RbxVariant::Float64(-500.0))
-            .with_property("Gravity", RbxVariant::Float32(196.2)),
-    );
-    crate::rbx::model::coerce_numeric_property_widths(&mut dom);
-    let properties = &dom.get_by_ref(workspace).unwrap().properties;
-    assert_eq!(
-        properties.get(&"SimulationRate".into()),
-        Some(&RbxVariant::Float32(1.0))
-    );
-    assert_eq!(
-        properties.get(&"FallenPartsDestroyHeight".into()),
-        Some(&RbxVariant::Float32(-500.0))
-    );
-    assert_eq!(
-        properties.get(&"Gravity".into()),
-        Some(&RbxVariant::Float32(196.2))
-    );
-    let mut output = Vec::new();
-    rbx_binary::to_writer(&mut output, &dom, &[workspace]).unwrap();
-}
-
-/// A model exported from a store and imported into it again is other
-/// instances than the ones it was made from: none keeps a UniqueId the store
-/// holds. In another store the instances keep theirs.
-#[test]
-fn a_model_imported_into_its_own_store_keeps_no_unique_id_of_it() {
-    let mut properties = Map::new();
-    properties.insert("Size".to_string(), vector3_json(4.0, 5.0, 6.0));
-    properties.insert(
-        "UniqueId".to_string(),
-        json!({ "_type": "UniqueId", "value": format!("{:032x}", 9) }),
-    );
-    let (project_root, settings_path) =
-        write_mesh_export_fixture("model-own-store", None, properties);
-    let model = project_root.join("model.rbxm");
-    bytecode_export_model(BytecodeExportModelArgs {
-        input: BytecodeFileArgs::settings_file(settings_path.clone()),
-        service: "Workspace".to_string(),
-        selector: BytecodeInstanceSelectorArgs::by_settings_id(Some("model".to_string())),
-        output: model.clone(),
-        format: Some("rbxm".to_string()),
-        pretty: false,
-    })
-    .unwrap();
-    let unique_ids = |document: &SettingsBytecode| {
-        document
-            .instances
-            .iter()
-            .map(|instance| instance.properties.contains_key("UniqueId"))
-            .collect::<Vec<_>>()
-    };
-    let mut own = SettingsBytecode::read_file(&settings_path).unwrap();
-    crate::rbx::model::import_rbx_model_into_document(
-        &mut own,
-        &settings_path,
-        "Workspace",
-        &model,
-        Some(0),
-    )
-    .unwrap();
-    assert_eq!(unique_ids(&own), [false, false, true, false, false]);
-    let mut other = settings_document(vec![settings_instance(
-        "root",
-        "Workspace",
-        "Workspace",
-        None,
-    )]);
-    crate::rbx::model::import_rbx_model_into_document(
-        &mut other,
-        &settings_path,
-        "Workspace",
-        &model,
-        Some(0),
-    )
-    .unwrap();
-    assert_eq!(unique_ids(&other), [false, false, true]);
-    let _ = fs::remove_dir_all(project_root);
-}
-
-#[test]
-fn bytecode_export_uses_size_for_file_created_meshes_in_all_formats() {
-    let mut properties = Map::new();
-    properties.insert("Size".to_string(), vector3_json(4.0, 5.0, 6.0));
-    let (project_root, settings_path) =
-        write_mesh_export_fixture("file-created-mesh", None, properties);
-    assert_mesh_exports(&project_root, &settings_path, (4.0, 5.0, 6.0));
-    let _ = fs::remove_dir_all(project_root);
-}
-
-#[test]
-fn bytecode_export_uses_transport_mesh_size_in_all_formats() {
-    let mut properties = Map::new();
-    properties.insert("Size".to_string(), vector3_json(2.0, 4.0, 6.0));
-    properties.insert(
-        MESH_INITIAL_SIZE_PROPERTY.to_string(),
-        vector3_json(0.0, 0.0, 0.0),
-    );
-    properties.insert(
-        MESH_SIZE_TRANSPORT_PROPERTY.to_string(),
-        vector3_json(7.0, 8.0, 9.0),
-    );
-    let (project_root, settings_path) =
-        write_mesh_export_fixture("transport-mesh-size", Some(0.25), properties);
-    assert_mesh_exports(&project_root, &settings_path, (7.0, 8.0, 9.0));
-    let _ = fs::remove_dir_all(project_root);
-}
-
-#[test]
-fn append_editor_property_changes_preserves_native_mesh_size() {
-    let mut mesh_properties = Map::new();
-    mesh_properties.insert("meshSize".to_string(), vector3_json(7.0, 8.0, 9.0));
-    mesh_properties.insert("Size".to_string(), vector3_json(1.0, 2.0, 3.0));
-
-    let document = settings_document(vec![
-        settings_instance("root", "Workspace", "Workspace", None),
-        SettingsBytecodeInstance {
-            settings_id: "mesh".to_string(),
-            name: "Mesh".to_string(),
-            class_name: "MeshPart".to_string(),
-            parent_index: Some(0),
-            properties: mesh_properties,
-            attributes: Map::new(),
-        },
-    ]);
-
-    let mut changes = EditorChangeSet::default();
-    append_editor_property_changes(
-        &mut changes,
-        &document,
-        "Workspace",
-        &HashMap::new(),
-        &EditorPropertyFilter::default(),
-        rbx_reflection_database::get().unwrap(),
-    );
-
-    assert_eq!(changes.property_changes.len(), 1);
-    let properties = &changes.property_changes[0].properties;
-    assert!(properties.contains_key("Size"));
-    assert_eq!(
-        properties.get("MeshSize"),
-        Some(&vector3_json(7.0, 8.0, 9.0))
-    );
-}
-
-#[test]
-fn hidden_serialized_content_is_not_discarded_from_editor_changes() {
-    let database = rbx_reflection_database::get().unwrap();
-    for (class, name) in [
-        ("SurfaceAppearance", "ColorMapContent"),
-        ("SurfaceAppearance", "MetalnessMapContent"),
-        ("SurfaceAppearance", "NormalMapContent"),
-        ("SurfaceAppearance", "RoughnessMapContent"),
-        ("Sound", "AudioContent"),
-    ] {
-        let mut instance = settings_instance("target", "Target", class, Some(0));
-        instance
-            .properties
-            .insert(name.into(), json!("rbxassetid://12345"));
-        let document = settings_document(vec![
-            settings_instance("root", "Workspace", "Workspace", None),
-            instance,
-        ]);
-        let mut changes = EditorChangeSet::default();
-        append_editor_property_changes(
-            &mut changes,
-            &document,
-            "Workspace",
-            &HashMap::new(),
-            &EditorPropertyFilter::default(),
-            database,
-        );
-        assert_eq!(changes.property_changes.len(), 1, "{class}.{name}");
-        assert_eq!(
-            changes.property_changes[0].properties[name],
-            json!("rbxassetid://12345")
-        );
-    }
-    assert!(is_engine_managed_editor_property(
-        "Workspace",
-        "CurrentCamera",
-        database
-    ));
-    assert!(is_engine_managed_editor_property(
-        "Instance", "UniqueId", database
-    ));
-}
-
-#[test]
-fn default_property_elision_never_skips_mesh_size_transport_property() {
-    let mesh_size = vector3_json(7.0, 8.0, 9.0);
-    let mut mesh_defaults = Map::new();
-    mesh_defaults.insert(MESH_SIZE_TRANSPORT_PROPERTY.to_string(), mesh_size.clone());
-    let mut class_defaults_by_class = HashMap::new();
-    class_defaults_by_class.insert("MeshPart".to_string(), mesh_defaults);
-
-    let state = ServiceState {
-        instances: Vec::new(),
-        native_properties_by_instance: None,
-        children_by_index: Vec::new(),
-        source_in_subtree: Vec::new(),
-        service_root_index: 0,
-        class_defaults_by_class,
-        properties_default_elided: false,
-        dense_index_topology: false,
-    };
-
-    assert!(
-        !is_default_property_value(&state, "MeshPart", "meshSize", &mesh_size),
-        "MeshSize transport metadata should never be default-elided"
-    );
 }
 
 #[test]
@@ -2480,296 +971,6 @@ fn clone_instance_rebinds_internal_ref_properties() {
     let _ = fs::remove_dir_all(project_root);
 }
 
-/// A project whose two stores a pull wrote, each as the state encoder writes
-/// a capture: its values as Studio gave them, which a whole encode settles
-/// (a TextLabel's TextWrapped off beside TextScaled on). The Workspace store
-/// holds more rows than a block: a model with a script, a label and
-/// references, a folder of the name its copy takes holding a script, a
-/// camera its root does not name, and parts after them. The
-/// ReplicatedStorage store holds the item a reference of the model names by
-/// its id alone.
-fn pulled_copy_project(tag: &str) -> PathBuf {
-    let root = temp_dir(tag);
-    let workspace = root.join("src").join("Workspace");
-    let replicated = root.join("src").join("ReplicatedStorage");
-    fs::create_dir_all(&workspace).unwrap();
-    fs::create_dir_all(&replicated).unwrap();
-    let mut model = settings_instance("model", "Model", "Model", Some(0));
-    let stale = json!({
-        "_type": "Ref",
-        "settingsId": "item",
-        "pathSegments": ["ReplicatedStorage", "Stale"],
-        "pathOrdinals": [1, 1],
-    });
-    model.properties.insert("Elsewhere".into(), stale);
-    model.properties.insert(
-        "PrimaryPart".into(),
-        json!({"_type": "Ref", "instanceIndex": 3}),
-    );
-    let mut weld = settings_instance("weld", "Weld", "WeldConstraint", Some(1));
-    weld.properties
-        .insert("Part0".into(), json!({"_type": "Ref", "instanceIndex": 3}));
-    weld.properties
-        .insert("Part1".into(), json!({"_type": "Ref", "instanceIndex": 6}));
-    let mut label = settings_instance("label", "Label", "TextLabel", Some(1));
-    label.properties.insert("TextScaled".into(), json!(true));
-    label.properties.insert("TextWrapped".into(), json!(false));
-    let mut instances = vec![
-        settings_instance("root", "Workspace", "Workspace", None),
-        model,
-        settings_instance("part", "Part", "Part", Some(1)),
-        settings_instance("module", "Module", "ModuleScript", Some(1)),
-        weld,
-        settings_instance("outside", "Outside", "Part", Some(0)),
-        settings_instance("taken", "Renamed", "Folder", Some(0)),
-        settings_instance("inner", "Inner", "ModuleScript", Some(6)),
-        label,
-        settings_instance("camera", "Cam", "Camera", Some(0)),
-    ];
-    instances.extend((0..4100).map(|index| {
-        settings_instance(
-            format!("filler-{index}"),
-            format!("Filler{index}"),
-            "Part",
-            Some(0),
-        )
-    }));
-    let document = settings_document(instances);
-    let pulled = |document: &SettingsBytecode| {
-        let state = crate::settings::bytecode::captured_sim::captured_state(document, true);
-        crate::settings::bytecode::encode_service_settings_binary(&state).unwrap()
-    };
-    fs::write(service_settings_path(&workspace), pulled(&document)).unwrap();
-    let paths = build_editor_source_paths_by_index(&document, "Workspace", &workspace);
-    for path in paths.into_iter().flatten() {
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(&path, format!("return {:?}", path.file_name().unwrap())).unwrap();
-    }
-    let item = settings_document(vec![
-        settings_instance("root", "ReplicatedStorage", "ReplicatedStorage", None),
-        settings_instance("item", "Item", "Folder", Some(0)),
-    ]);
-    fs::write(service_settings_path(&replicated), pulled(&item)).unwrap();
-    root
-}
-
-/// Each file of a project but its locks and `.renium` folder, by its path
-/// from `root`.
-fn project_files(root: &Path) -> BTreeMap<String, Vec<u8>> {
-    let mut found = BTreeMap::new();
-    let mut pending = vec![root.to_path_buf()];
-    while let Some(dir) = pending.pop() {
-        for entry in fs::read_dir(&dir).unwrap() {
-            let path = entry.unwrap().path();
-            if path.is_dir() {
-                pending.push(path);
-            } else if path.extension().is_none_or(|extension| extension != "lock") {
-                let relative = path.strip_prefix(root).unwrap().to_string_lossy();
-                let relative = relative.replace('\\', "/");
-                if !relative.starts_with(".renium/") {
-                    found.insert(relative, fs::read(&path).unwrap());
-                }
-            }
-        }
-    }
-    found
-}
-
-/// The sha256 of each file of a project: of the document a store decodes
-/// to, which holds its values as written, and of a script's bytes.
-fn project_digests(root: &Path) -> BTreeMap<String, String> {
-    use sha2::{Digest, Sha256};
-    let digest = |path: &str, bytes: Vec<u8>| {
-        let bytes = match path.ends_with(SERVICE_SETTINGS_FILE_NAME) {
-            true => serde_json::to_vec(
-                &crate::settings::bytecode::decode_settings_bytecode(&bytes).unwrap(),
-            )
-            .unwrap(),
-            false => bytes,
-        };
-        format!("{:x}", Sha256::digest(bytes))
-    };
-    (project_files(root).into_iter())
-        .map(|(path, bytes)| (path.clone(), digest(&path, bytes)))
-        .collect()
-}
-
-/// A command's answer with the project's folder as ROOT and every path
-/// separator as `/`.
-fn answer_in(root: &Path, answer: &Value) -> String {
-    let text = serde_json::to_string(answer).unwrap();
-    let prefix = serde_json::to_string(&root.to_string_lossy()).unwrap();
-    let text = text.replace(prefix.trim_matches('"'), "ROOT");
-    text.replace("\\\\", "/")
-}
-
-/// `cp -n` of stores a pull wrote answers and writes what it did as two
-/// steps, a copy and then a rename of the copy as `rbx bs` gives it a Name,
-/// as recorded from those steps at commit 8f748512: the stores, whose
-/// documents keep each value as the pull wrote it where the steps kept it,
-/// the script files the name moves (of the copy and of the instance whose
-/// name it takes), and a reference the copy holds by its selectors alone,
-/// which the rename brought to its target's path. The answer names the copy
-/// and its files as the command leaves them, where the steps gave the copy's
-/// path ordinals, changed paths and script copy before the rename (a file the
-/// rename moved away). A copy the rename refuses (a camera
-/// under a root that names no camera) is refused as the rename refused it
-/// and writes nothing, where the two steps left the unnamed copy.
-#[test]
-fn a_named_copy_writes_what_a_copy_and_its_rename_wrote() {
-    const ANSWER: &str = concat!(
-        r#"{"changedPaths":["ROOT/src/Workspace/Renamed_2/Module.luau","#,
-        r#""ROOT/src/Workspace/__roblox_sync_settings.renium"],"className":"Model","#,
-        r#""name":"Renamed","ok":true,"pathOrdinals":[1,2],"#,
-        r#""pathSegments":["Workspace","Renamed"],"rootSettingsId":"editor:100e","#,
-        r#""service":"Workspace","#,
-        r#""settingsFile":"ROOT/src/Workspace/__roblox_sync_settings.renium","#,
-        r#""settingsIds":["editor:100e","editor:100f","editor:1010","editor:1011","#,
-        r#""editor:1012"],"sourceCopies":[{"from":"ROOT/src/Workspace/Model/Module.luau","#,
-        r#""to":"ROOT/src/Workspace/Renamed_2/Module.luau"}]}"#,
-    );
-    const DIGESTS: [(&str, &str); 5] = [
-        (
-            "src/ReplicatedStorage/__roblox_sync_settings.renium",
-            "1f6e4377c1936362f0f78b8cd6686021bed7c7ac25875f88e67ab72c469454ab",
-        ),
-        (
-            "src/Workspace/Model/Module.luau",
-            "928ef7236e1028dc0263dfa25b3f4660d5e93caeaafb36f1d5c3e2066965c4fa",
-        ),
-        (
-            "src/Workspace/Renamed/Inner.luau",
-            "d69b41b2c1b44988c8279ee463daef003000fb539fc5b2fb8a3623ee82eea6be",
-        ),
-        (
-            "src/Workspace/Renamed_2/Module.luau",
-            "928ef7236e1028dc0263dfa25b3f4660d5e93caeaafb36f1d5c3e2066965c4fa",
-        ),
-        (
-            "src/Workspace/__roblox_sync_settings.renium",
-            "ccf99a142bddcc971a97ed76b153f9e330016eb2103e3e7c028378d7b4740b8d",
-        ),
-    ];
-    const REFUSAL: &str = "Cam Copy is the Workspace viewport camera, which Studio owns; \
-        Renium does not sync it, so its properties cannot be set in the store";
-
-    let root = pulled_copy_project("clone-named-pulled");
-    let store = service_settings_path(&root.join("src").join("Workspace"));
-    let pulled = SettingsBytecode::read_file(&store).unwrap();
-    assert_eq!(pulled.instances[8].properties["TextWrapped"], json!(false));
-    let parent = pulled.instances[0].settings_id.clone();
-    let named = clone_stored_instance(&store, "Workspace", "model", &parent, Some("Renamed"));
-    let named = named.unwrap();
-    assert_eq!(answer_in(&root, &named), ANSWER);
-    let changed = named["changedPaths"].as_array().unwrap();
-    assert!(
-        changed
-            .iter()
-            .all(|path| Path::new(path.as_str().unwrap()).is_file())
-    );
-    let digests = (DIGESTS.iter())
-        .map(|(path, digest)| (path.to_string(), digest.to_string()))
-        .collect::<BTreeMap<_, _>>();
-    assert_eq!(project_digests(&root), digests);
-    let written = SettingsBytecode::read_file(&store).unwrap();
-    let elsewhere = (written.instances.iter())
-        .filter(|instance| instance.name == "Renamed" && instance.class_name == "Model")
-        .map(|instance| &instance.properties["Elsewhere"]["pathSegments"])
-        .collect::<Vec<_>>();
-    assert_eq!(elsewhere, [&json!(["ReplicatedStorage", "Item"])]);
-
-    let before = project_files(&root);
-    let camera = clone_stored_instance(&store, "Workspace", "camera", &parent, Some("Viewer"));
-    assert_eq!(format!("{:#}", camera.unwrap_err()), REFUSAL);
-    assert!(project_files(&root) == before, "a refused copy wrote files");
-    let _ = fs::remove_dir_all(root);
-}
-
-/// `mv --push` in one store and into another, and the push after a store
-/// edit of a script (`cp`, `rn`, `ba`, `bs` and `br` with `--push`), decode
-/// no store whole: the paths the place is sent and the script files a push
-/// carries come from a store's instances and the rows of the scripts and of
-/// the instances above them. A move in one store is pushed with the path the
-/// instance had before it; a move into another store sets the parent in the
-/// place. The daemon answers as the place would, and the project the push
-/// resolves is the test's.
-#[test]
-fn pushes_of_store_edits_decode_no_store_whole() {
-    use crate::bytecode::edit::{PushedScope, push_stored_instance_reading, stored_instances_push};
-    use crate::settings::bytecode::blocks::WHOLE_DECODES;
-    thread_local! {
-        static REPARENTS: std::cell::RefCell<Vec<String>> =
-            const { std::cell::RefCell::new(Vec::new()) };
-        static PREVIOUS: std::cell::RefCell<Vec<Value>> =
-            const { std::cell::RefCell::new(Vec::new()) };
-    }
-
-    let root = pulled_copy_project("pushed-edits-whole");
-    let config = root.join("renium.project.jsonc");
-    fs::write(&config, "{\n  \"schemaVersion\": 1\n}\n").unwrap();
-    crate::project::config::load_project(Some(&config), None).unwrap();
-    let store = root.join("instances").join("Workspace.renium");
-    let _selection = crate::app::context::select_automation_for_thread(None, root.clone(), None);
-    crate::daemon::TEST_DAEMON.set(Some(|_, parameters| {
-        let code = parameters["code"].as_str().unwrap_or_default();
-        if let Some((_, moved)) = code.split_once("local inst, parent = ")
-            && let Some((targets, _)) = moved.split_once(" if not inst")
-        {
-            REPARENTS.with_borrow_mut(|sent| sent.push(targets.to_string()));
-        }
-        if let Some(previous) = parameters.get("previousInstancePaths")
-            && previous.as_object().is_some_and(|paths| !paths.is_empty())
-        {
-            PREVIOUS.with_borrow_mut(|sent| sent.push(previous.clone()));
-        }
-        json!({"results": ["moved"]})
-    }));
-    WHOLE_DECODES.set(0);
-    let moved = |id: &str, service: &str, parent: Option<&str>| {
-        let target = ProjectInstanceArgs {
-            service: "Workspace".to_string(),
-            settings_id: id.to_string(),
-            project_root: root.clone(),
-        };
-        let args = MoveInstanceArgs {
-            target,
-            target_service: Some(service.to_string()),
-            parent_settings_id: parent.map(str::to_string),
-            src_root: None,
-            override_packages: false,
-            push: true,
-        };
-        move_instance_command(args, None)
-    };
-    moved("filler-0", "Workspace", Some("model")).unwrap();
-    moved("filler-1", "ReplicatedStorage", None).unwrap();
-    let mut edited = json!({"settingsFile": store, "settingsId": "inner"});
-    push_stored_instance_reading(&mut edited, &[], &[], PushedScope::Instance, false, None)
-        .unwrap();
-    let pushed = stored_instances_push(store.clone(), vec!["inner".into()], PushedScope::Instance);
-    crate::daemon::TEST_DAEMON.set(None);
-
-    assert_eq!(WHOLE_DECODES.get(), 0);
-    let inner = root
-        .join("src")
-        .join("Workspace")
-        .join("Renamed")
-        .join("Inner.luau");
-    assert_eq!(pushed.changed_paths, [store.clone(), inner]);
-    assert_eq!(
-        PREVIOUS.take(),
-        [json!({"filler-0": [["Workspace", "Filler0"], [1, 1]]})]
-    );
-    assert_eq!(
-        REPARENTS.take(),
-        [r#"at({ {"Workspace", "Filler1"}, {1, 1} }), at({ {"ReplicatedStorage"}, {1} })"#]
-    );
-    SettingsBytecode::read_file(&store).unwrap();
-    assert_eq!(WHOLE_DECODES.get(), 1);
-    crate::project::storage::forget(&root);
-    let _ = fs::remove_dir_all(root);
-}
-
 fn assert_ref_index(value: Option<&Value>, expected_one_based_index: usize) {
     let object = value
         .and_then(Value::as_object)
@@ -2779,230 +980,6 @@ fn assert_ref_index(value: Option<&Value>, expected_one_based_index: usize) {
         object.get("instanceIndex").and_then(Value::as_u64),
         Some(expected_one_based_index as u64)
     );
-}
-
-#[test]
-fn reconcile_instance_changes_describe_ambiguous_siblings() {
-    let document = settings_document(vec![
-        settings_instance("root", "Workspace", "Workspace", None),
-        SettingsBytecodeInstance {
-            settings_id: "first".to_string(),
-            name: "Value".to_string(),
-            class_name: "StringValue".to_string(),
-            parent_index: Some(0),
-            properties: Map::from_iter([
-                ("Value".to_string(), json!("first")),
-                (
-                    "Target".to_string(),
-                    json!({ "_type": "Ref", "instanceIndex": 3 }),
-                ),
-            ]),
-            attributes: Map::from_iter([("Marker".to_string(), json!("one"))]),
-        },
-        SettingsBytecodeInstance {
-            settings_id: "second".to_string(),
-            name: "Value".to_string(),
-            class_name: "StringValue".to_string(),
-            parent_index: Some(0),
-            properties: Map::from_iter([("Value".to_string(), json!("second"))]),
-            attributes: Map::from_iter([("Marker".to_string(), json!("two"))]),
-        },
-        SettingsBytecodeInstance {
-            settings_id: "unique".to_string(),
-            name: "Unique".to_string(),
-            class_name: "StringValue".to_string(),
-            parent_index: Some(0),
-            properties: Map::from_iter([("Value".to_string(), json!("unique"))]),
-            attributes: Map::new(),
-        },
-        SettingsBytecodeInstance {
-            settings_id: "other-class".to_string(),
-            name: "Value".to_string(),
-            class_name: "Folder".to_string(),
-            parent_index: Some(0),
-            properties: Map::new(),
-            attributes: Map::new(),
-        },
-    ]);
-    let mut changes = EditorChangeSet::default();
-
-    append_editor_instance_reconcile(&mut changes, &document, "Workspace");
-
-    let instances = &changes.instance_changes[0].instances;
-    let first = instances
-        .iter()
-        .find(|instance| instance.settings_id == "first")
-        .unwrap();
-    assert!(first.ambiguous_siblings);
-    assert_eq!(first.match_properties.get("Value"), Some(&json!("first")));
-    assert!(!first.match_properties.contains_key("Target"));
-    assert_eq!(first.match_attributes.get("Marker"), Some(&json!("one")));
-    let unique = instances
-        .iter()
-        .find(|instance| instance.settings_id == "unique")
-        .unwrap();
-    assert!(!unique.ambiguous_siblings);
-    assert!(unique.match_properties.is_empty());
-    let other_class = instances
-        .iter()
-        .find(|instance| instance.settings_id == "other-class")
-        .unwrap();
-    assert!(other_class.ambiguous_siblings);
-    let payload = serde_json::to_value(first).unwrap();
-    assert_eq!(payload.get("ambiguousSiblings"), Some(&json!(true)));
-    assert_eq!(
-        payload.pointer("/matchProperties/Value"),
-        Some(&json!("first"))
-    );
-}
-
-#[test]
-fn reconcile_duplicate_matching_includes_implicit_sibling_defaults() {
-    let mut front = settings_instance("front", "Texture", "Texture", Some(0));
-    front.properties.insert(
-        "UniqueId".into(),
-        json!({"_type":"UniqueId", "value":"00000000000000000000000000000000"}),
-    );
-    let mut right = settings_instance("right", "Texture", "Texture", Some(0));
-    right
-        .properties
-        .insert("Face".into(), json!({"_type":"EnumItem", "name":"Right"}));
-    let document = settings_document(vec![
-        settings_instance("root", "Workspace", "Workspace", None),
-        front,
-        right,
-    ]);
-    let mut changes = EditorChangeSet::default();
-    append_editor_instance_reconcile(&mut changes, &document, "Workspace");
-    let front = changes.instance_changes[0]
-        .instances
-        .iter()
-        .find(|entry| entry.settings_id == "front")
-        .unwrap();
-    assert_eq!(front.match_properties["Face"]["name"], "Front");
-    assert!(!front.match_properties.contains_key("UniqueId"));
-    assert!(
-        !front.match_properties.contains_key("Transparency"),
-        "Do not inflate matching with unrelated defaults"
-    );
-    let right = changes.instance_changes[0]
-        .instances
-        .iter()
-        .find(|entry| entry.settings_id == "right")
-        .unwrap();
-    assert_eq!(right.match_properties["Face"]["name"], "Right");
-}
-
-#[test]
-fn a_part_position_becomes_the_translation_of_its_cframe() {
-    use crate::bytecode::edit::cframe_from_parts;
-    let cframe_at_position = |current: Option<&Value>, position: &Value| {
-        cframe_from_parts(current, Some(position), None)
-    };
-    let fresh = cframe_at_position(
-        None,
-        &json!({"_type": "Vector3", "x": 24, "y": 0.5, "z": -12}),
-    )
-    .unwrap();
-    assert_eq!(
-        fresh["components"],
-        json!([
-            24.0, 0.5, -12.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0
-        ])
-    );
-    let rotated = json!({"_type": "CFrame", "components": [0, 0, 0, 0, 0, 1, 0, 1, 0, -1, 0, 0]});
-    let moved = cframe_at_position(Some(&rotated), &json!([1, 2, 3])).unwrap();
-    assert_eq!(
-        moved["components"],
-        json!([1.0, 2.0, 3.0, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0, -1.0, 0.0, 0.0])
-    );
-    assert!(cframe_at_position(None, &json!({"x": 1})).is_err());
-}
-
-#[test]
-fn editor_review_payload_counts_a_new_instance_with_its_properties_once() {
-    let changes = EditorChangeSet {
-        instance_changes: vec![EditorInstanceChange {
-            mode: "upsertInstances".to_string(),
-            service: "Workspace".to_string(),
-            allow_deletes: false,
-            instances: vec![EditorInstanceDescriptor {
-                settings_id: "editor:24".to_string(),
-                path_segments: vec!["Lobby".to_string(), "Pad".to_string()],
-                path_ordinals: Vec::new(),
-                class_name: "Part".to_string(),
-                ..EditorInstanceDescriptor::default()
-            }],
-            preserve_instances: Vec::new(),
-        }],
-        property_changes: vec![
-            EditorPropertyChange {
-                service: "Workspace".to_string(),
-                settings_id: Some("editor:24".to_string()),
-                path_segments: vec!["Lobby".to_string(), "Pad".to_string()],
-                path_ordinals: Vec::new(),
-                class_name: "Part".to_string(),
-                properties: Map::from_iter([
-                    ("Anchored".to_string(), json!(true)),
-                    ("Transparency".to_string(), json!(0.5)),
-                ]),
-                ..EditorPropertyChange::default()
-            },
-            EditorPropertyChange {
-                service: "Workspace".to_string(),
-                settings_id: Some("editor:3".to_string()),
-                path_segments: vec!["Lobby".to_string(), "Door".to_string()],
-                path_ordinals: Vec::new(),
-                class_name: "Part".to_string(),
-                properties: Map::from_iter([("Anchored".to_string(), json!(false))]),
-                ..EditorPropertyChange::default()
-            },
-        ],
-        ..EditorChangeSet::default()
-    };
-
-    let (change_count, rows) = editor_review_payload(&changes);
-
-    assert_eq!(
-        change_count, 2,
-        "the new instance and the existing part's edit"
-    );
-    assert_eq!(rows.len(), 2);
-}
-
-#[test]
-fn editor_review_payload_keeps_every_instance_row() {
-    let instances = (0..5001)
-        .map(|index| EditorInstanceDescriptor {
-            settings_id: format!("editor:{index}"),
-            path_segments: vec!["Workspace".to_string(), format!("Part{index}")],
-            path_ordinals: Vec::new(),
-            class_name: "Part".to_string(),
-            ..EditorInstanceDescriptor::default()
-        })
-        .collect();
-    let changes = EditorChangeSet {
-        instance_changes: vec![EditorInstanceChange {
-            mode: "reconcileService".to_string(),
-            service: "Workspace".to_string(),
-            allow_deletes: true,
-            instances,
-            preserve_instances: Vec::new(),
-        }],
-        ..EditorChangeSet::default()
-    };
-
-    let (change_count, rows) = editor_review_payload(&changes);
-
-    assert_eq!(change_count, 5001);
-    assert_eq!(rows.len(), 5001);
-    assert!(rows.iter().all(|row| {
-        row.get("entries")
-            .and_then(Value::as_array)
-            .and_then(|entries| entries.first())
-            .and_then(|entry| entry.get("kind"))
-            == Some(&json!("instanceReconcile"))
-    }));
 }
 
 #[test]
@@ -3053,83 +1030,6 @@ fn editor_ref_transport_preserves_duplicate_path_ordinals() {
         assert_eq!(normalized.get("pathOrdinals"), Some(&json!([1, 1, 2])));
         assert_eq!(normalized.get("settingsId"), Some(&json!("second-ad")));
     }
-}
-
-#[test]
-fn editor_ref_transport_keeps_a_reference_into_another_service() {
-    let paths = vec![
-        Some(EditorInstancePath {
-            path_segments: vec!["Workspace".to_string()],
-            path_ordinals: vec![1],
-        }),
-        Some(EditorInstancePath {
-            path_segments: vec!["Workspace".to_string(), "Ads".to_string()],
-            path_ordinals: vec![1, 1],
-        }),
-    ];
-    // ReplicatedStorage.Shared has the settings id that Workspace.Ads has in
-    // its own store.
-    let outside = json!({
-        "_type": "Ref",
-        "settingsId": "ads",
-        "pathSegments": ["ReplicatedStorage", "Shared"],
-        "pathOrdinals": [1, 1],
-    });
-    let ids = crate::editor::review::EditorReferenceIds::new(["root", "ads"]);
-    assert_eq!(
-        normalize_editor_bridge_value(&outside, None, &paths, &ids.in_service("Workspace")),
-        outside
-    );
-}
-
-#[test]
-fn editor_material_colors_transport_decodes_the_saved_binary_palette() {
-    let mut colors = rbx_dom_weak::types::MaterialColors::new();
-    colors.set_color(
-        rbx_dom_weak::types::TerrainMaterials::Grass,
-        rbx_dom_weak::types::Color3uint8::new(12, 34, 56),
-    );
-    let value = crate::rbx::encode::binary_payload_json("MaterialColors", &colors.encode());
-    let normalized = normalize_editor_bridge_value(&value, None, &[], &Default::default());
-    assert_eq!(normalized["colors"]["Grass"], json!([12, 34, 56]));
-    assert_eq!(normalized["colors"].as_object().unwrap().len(), 21);
-    assert!(normalized.get("base64").is_none());
-    let invalid = json!({"_type":"MaterialColors","base64":"AA=="});
-    assert_eq!(
-        normalize_editor_bridge_value(&invalid, None, &[], &Default::default()),
-        invalid
-    );
-}
-
-#[test]
-fn primary_part_models_preserve_their_separate_serialized_pivot() {
-    use rbx_dom_weak::types::{CFrame, Matrix3, Vector3};
-    let database = rbx_reflection_database::get().unwrap();
-    let mut dom = RbxWeakDom::new(RbxInstanceBuilder::new("Model"));
-    let part = dom.insert(dom.root_ref(), RbxInstanceBuilder::new("Part"));
-    let pivot = RbxVariant::OptionalCFrame(Some(CFrame::new(
-        Vector3::new(1.0, 2.0, 3.0),
-        Matrix3::identity(),
-    )));
-    dom.root_mut()
-        .properties
-        .insert("PrimaryPart".into(), RbxVariant::Ref(part));
-    dom.root_mut()
-        .properties
-        .insert("WorldPivotData".into(), pivot.clone());
-    let refs = crate::rbx::model::rbx_dom_path_import_refs(&dom, true);
-    let filter = crate::rbx::decode::native_property_filter(database, "Model");
-    let (properties, _, _) = crate::rbx::decode::rbx_instance_to_settings_records(
-        dom.root(),
-        database,
-        &refs,
-        Some(&filter),
-    );
-    assert!(!properties.contains_key("WorldPivotData"));
-    assert_eq!(
-        properties["WorldPivot"],
-        crate::rbx::decode::rbx_variant_to_settings_json(&pivot, None, database, &refs).unwrap()
-    );
 }
 
 #[test]
@@ -3244,144 +1144,6 @@ fn place_export_parallel_chunks_preserve_order_references_and_source() {
 }
 
 #[test]
-fn prepared_dom_leaves_preserve_values_order_references_and_unique_ids() {
-    use rbx_dom_weak::types::{Ref, UniqueId};
-    let root_id = Ref::new();
-    let first = Ref::new();
-    let second = Ref::new();
-    let unique = UniqueId::now().unwrap();
-    let mut dom = RbxWeakDom::new(
-        RbxInstanceBuilder::new("Folder")
-            .with_referent(root_id)
-            .with_property("UniqueId", unique),
-    );
-    for (id, target) in [(first, second), (second, first)] {
-        let prepared = RbxInstanceBuilder::new("ObjectValue")
-            .with_referent(id)
-            .with_name("Duplicate")
-            .with_property("Value", target)
-            .with_property("UniqueId", unique)
-            .with_property("Archivable", true)
-            .with_property("Archivable", false)
-            .build_leaf(0);
-        dom.insert_leaf(root_id, prepared);
-    }
-    assert_eq!(dom.root().children(), &[first, second]);
-    let ids = [root_id, first, second].map(|id| dom.get_unique_id(id).unwrap());
-    assert_eq!(ids[0], unique);
-    assert_ne!(ids[0], ids[1]);
-    assert_ne!(ids[1], ids[2]);
-    for (id, target) in [(first, second), (second, first)] {
-        let node = dom.get_by_ref(id).unwrap();
-        assert_eq!(node.parent(), root_id);
-        assert_eq!(node.properties[&"Value".into()], RbxVariant::Ref(target));
-        assert_eq!(
-            node.properties[&"Archivable".into()],
-            RbxVariant::Bool(false)
-        );
-    }
-}
-
-#[test]
-fn place_export_preserves_modern_lighting_without_remigrating_it() {
-    let root = temp_dir("place-lighting-migration");
-    fs::create_dir_all(root.join("Lighting")).unwrap();
-    for modern in [false, true] {
-        for explicit_technology in [None, Some(4)] {
-            for explicit_migration in [None, Some(false), Some(true)] {
-                let mut lighting = settings_instance("root", "Lighting", "Lighting", None);
-                lighting.properties.insert("Brightness".into(), json!(3));
-                lighting.attributes.insert("Authored".into(), json!("keep"));
-                if let Some(value) = explicit_technology {
-                    lighting.properties.insert(
-                        "Technology".into(),
-                        json!({"_type":"EnumItem","enumType":"Enum.Technology","name":"Future","value":value}),
-                    );
-                }
-                if modern {
-                    lighting.properties.insert(
-                        "LightingStyle".into(),
-                        json!({"_type":"EnumItem","name":"Realistic"}),
-                    );
-                    lighting
-                        .properties
-                        .insert("PrioritizeLightingQuality".into(), json!(true));
-                }
-                let markers = ["RBX_LightingTechnologyUnifiedMigration"];
-                if let Some(value) = explicit_migration {
-                    for name in markers {
-                        lighting.attributes.insert(name.into(), json!(value));
-                    }
-                }
-                settings_document(vec![lighting])
-                    .write_file(&service_settings_path(&root.join("Lighting")))
-                    .unwrap();
-                let build = crate::rbx::model::build_rbx_place(
-                    &root,
-                    vec!["Lighting".into()],
-                    None,
-                    false,
-                    false,
-                    false,
-                )
-                .unwrap();
-                for extension in ["rbxl", "rbxlx"] {
-                    let path = root.join(format!("Lighting.{extension}"));
-                    let format = crate::rbx::model::RbxPlaceFormat::from_path(&path).unwrap();
-                    format
-                        .write(&path, &build.dom, &[build.service_roots[0].1])
-                        .unwrap();
-                    let decoded = format.read(&path).unwrap();
-                    let lighting = decoded.get_by_ref(decoded.root().children()[0]).unwrap();
-                    assert_eq!(
-                        lighting.properties.get(&"Brightness".into()),
-                        Some(&RbxVariant::Float32(3.0))
-                    );
-                    let Some(RbxVariant::Attributes(attributes)) =
-                        lighting.properties.get(&"Attributes".into())
-                    else {
-                        panic!("{extension} lost attributes");
-                    };
-                    assert_eq!(
-                        attributes.get("Authored"),
-                        Some(&RbxVariant::BinaryString(b"keep".to_vec().into()))
-                    );
-                    for name in markers {
-                        let expected = explicit_migration
-                            .or(modern.then_some(true))
-                            .map(RbxVariant::Bool);
-                        assert_eq!(
-                            attributes.get(name),
-                            expected.as_ref(),
-                            "{extension}: {name}"
-                        );
-                    }
-                    let technology = explicit_technology
-                        .or(modern.then_some(5))
-                        .map(|value| RbxVariant::Enum(rbx_dom_weak::types::Enum::from_u32(value)));
-                    assert_eq!(
-                        lighting.properties.get(&"Technology".into()),
-                        technology.as_ref()
-                    );
-                    if modern {
-                        assert_eq!(
-                            lighting.properties.get(&"LightingStyle".into()),
-                            Some(&RbxVariant::Enum(rbx_dom_weak::types::Enum::from_u32(0)))
-                        );
-                        assert_eq!(
-                            lighting.properties.get(&"PrioritizeLightingQuality".into()),
-                            Some(&RbxVariant::Bool(true))
-                        );
-                    }
-                    assert!(lighting.children().is_empty());
-                }
-            }
-        }
-    }
-    fs::remove_dir_all(root).unwrap();
-}
-
-#[test]
 fn place_export_prevents_legacy_pivot_migration_without_dropping_primary_part_pivots() {
     let root = temp_dir("place-pivot-migration");
     fs::create_dir_all(root.join("Workspace")).unwrap();
@@ -3446,62 +1208,6 @@ fn place_export_prevents_legacy_pivot_migration_without_dropping_primary_part_pi
         }
     }
     fs::remove_dir_all(root).unwrap();
-}
-
-#[test]
-fn starter_player_script_containers_keep_real_classes() {
-    let mut document = settings_document(vec![settings_instance(
-        "root",
-        "StarterPlayer",
-        "StarterPlayer",
-        None,
-    )]);
-    let spec = infer_editor_source_path_spec(
-        Path::new("project/src"),
-        "StarterPlayer",
-        Path::new("project/src/StarterPlayer/StarterCharacterScripts/ArmsInVehicles.client.luau"),
-    )
-    .unwrap();
-
-    let ensured = ensure_editor_source_target_in_bytecode(&mut document, &spec).unwrap();
-
-    assert!(ensured.changed);
-    assert_eq!(document.instances[1].name, "StarterCharacterScripts");
-    assert_eq!(document.instances[1].class_name, "StarterCharacterScripts");
-    assert_eq!(document.instances[2].name, "ArmsInVehicles");
-    assert_eq!(document.instances[2].class_name, "LocalScript");
-    assert_eq!(
-        ensured.target.path_segments,
-        vec!["StarterPlayer", "StarterCharacterScripts", "ArmsInVehicles"]
-    );
-}
-
-#[test]
-fn a_packed_link_script_is_not_demoted_when_its_package_cannot_be_read() {
-    use crate::editor::paths::merge_editor_source_files_into_document;
-    let project_root = temp_dir("packed-link-package-unreadable");
-    let service_dir = crate::tests::support::write_packed_link_project(&project_root);
-    fs::write(
-        project_root.join("links").join("shared.renium"),
-        b"not a settings store",
-    )
-    .unwrap();
-    let mut document =
-        SettingsBytecode::read_file(&project_root.join("instances/ReplicatedStorage.renium"))
-            .unwrap();
-    let error = format!(
-        "{:#}",
-        merge_editor_source_files_into_document(&mut document, "ReplicatedStorage", &service_dir)
-            .unwrap_err()
-    );
-    assert!(error.contains("shared.renium"), "{error}");
-    let util = document
-        .instances
-        .iter()
-        .find(|instance| instance.name == "Util")
-        .unwrap();
-    assert_eq!(util.class_name, "ModuleScript");
-    fs::remove_dir_all(project_root).unwrap();
 }
 
 #[test]
@@ -3733,79 +1439,6 @@ fn vc_merge_keeps_parallel_additions_with_colliding_ids() {
 }
 
 #[test]
-fn vc_merge_leaves_a_reference_into_another_service_out_of_an_id_collision() {
-    let outside = json!({
-        "_type": "Ref",
-        "settingsId": "fresh",
-        "pathSegments": ["ReplicatedStorage", "External"],
-        "pathOrdinals": [1, 1],
-    });
-    let inside = json!({
-        "_type": "Ref",
-        "settingsId": "fresh",
-        "pathSegments": ["Workspace", "Theirs"],
-        "pathOrdinals": [1, 1],
-    });
-    let document = |added: &str, outside: &Value, inside: &Value| {
-        let mut instances = vec![
-            vc_test_instance("ws", "Workspace", "Workspace", None, &[]),
-            vc_test_instance(
-                "outside",
-                "Outside",
-                "ObjectValue",
-                Some(0),
-                &[("Value", outside.clone())],
-            ),
-            vc_test_instance(
-                "inside",
-                "Inside",
-                "ObjectValue",
-                Some(0),
-                &[("Value", inside.clone())],
-            ),
-        ];
-        if !added.is_empty() {
-            instances.push(vc_test_instance("fresh", added, "Folder", Some(0), &[]));
-        }
-        settings_document(instances)
-    };
-    let empty = json!({"_type": "Ref"});
-    // Both sides add a Workspace instance under the id `fresh`, which is
-    // also the id of ReplicatedStorage.External in its own store.
-    let (merged, conflicts) = merge_settings_documents(
-        &document("", &empty, &empty),
-        &document("Ours", &empty, &empty),
-        &document("Theirs", &outside, &inside),
-        None,
-    );
-    assert!(conflicts.is_empty());
-    let merged = crate::settings::bytecode::decode_settings_bytecode(
-        &crate::settings::bytecode::encode_settings_bytecode(&merged).unwrap(),
-    )
-    .unwrap();
-    let by_name = |name: &str| {
-        merged
-            .instances
-            .iter()
-            .find(|instance| instance.name == name)
-            .unwrap()
-    };
-    assert_eq!(by_name("Ours").settings_id, "fresh");
-    let theirs = by_name("Theirs").settings_id.clone();
-    assert_ne!(theirs, "fresh");
-    assert_eq!(by_name("Outside").properties["Value"], outside);
-    let theirs_index = merged
-        .instances
-        .iter()
-        .position(|instance| instance.settings_id == theirs)
-        .unwrap();
-    assert_eq!(
-        by_name("Inside").properties["Value"],
-        json!({"_type": "Ref", "instanceIndex": theirs_index + 1})
-    );
-}
-
-#[test]
 fn vc_merge_applies_clean_deletions_and_flags_delete_modify() {
     let base = settings_document(vec![
         vc_test_instance("root", "S", "Folder", None, &[]),
@@ -3829,49 +1462,6 @@ fn vc_merge_applies_clean_deletions_and_flags_delete_modify() {
     let (merged, conflicts) = merge_settings_documents(&base, &ours_modified, &theirs, Some(true));
     assert!(conflicts.is_empty());
     assert_eq!(merged.instances.len(), 2, "prefer ours keeps modification");
-}
-
-#[test]
-fn vc_init_writes_policy_files_idempotently() {
-    let dir = temp_dir("vc-init");
-    fs::write(dir.join(".gitattributes"), "*.txt text\n").unwrap();
-    fs::write(dir.join(".gitignore"), "custom-output/\n").unwrap();
-    fs::create_dir_all(dir.join(".renium")).unwrap();
-    fs::write(dir.join(".renium").join(".gitignore"), "custom-state/\n").unwrap();
-    vc_init(VcInitArgs {
-        project_root: dir.clone(),
-        skip_git: true,
-        remote: None,
-        git_path: "git".into(),
-        pretty: false,
-    })
-    .unwrap();
-    let attributes = fs::read_to_string(dir.join(".gitattributes")).unwrap();
-    assert!(attributes.contains("*.txt text"));
-    assert!(attributes.contains("*.renium binary diff=renium merge=renium"));
-    let ignore = fs::read_to_string(dir.join(".gitignore")).unwrap();
-    assert!(ignore.contains("custom-output/"));
-    assert!(ignore.contains("/sourcemap.json"));
-    let renium_ignore = fs::read_to_string(dir.join(".renium").join(".gitignore")).unwrap();
-    assert!(renium_ignore.contains("custom-state/"));
-    assert!(renium_ignore.contains("editor-history/"));
-    assert!(renium_ignore.contains("reconcile/"));
-    assert!(renium_ignore.contains("studio-target.json"));
-
-    vc_init(VcInitArgs {
-        project_root: dir.clone(),
-        skip_git: true,
-        remote: None,
-        git_path: "git".into(),
-        pretty: false,
-    })
-    .unwrap();
-    assert_eq!(fs::read_to_string(dir.join(".gitignore")).unwrap(), ignore);
-    assert_eq!(
-        fs::read_to_string(dir.join(".gitattributes")).unwrap(),
-        attributes
-    );
-    fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -4028,88 +1618,6 @@ fn protected_place_writes_patch_binary_properties_and_attributes() {
 }
 
 #[test]
-fn material_mode_uses_native_transaction_instead_of_place_reopen() {
-    let mut changes = EditorChangeSet {
-        property_changes: vec![EditorPropertyChange {
-            service: "MaterialService".into(),
-            settings_id: None,
-            path_segments: vec!["MaterialService".into()],
-            path_ordinals: vec![1],
-            class_name: "MaterialService".into(),
-            properties: Map::from_iter([("Use2022Materials".into(), json!(true))]),
-            reset_properties: Vec::new(),
-            attributes: Map::new(),
-            deleted_attributes: Vec::new(),
-            attributes_complete: false,
-        }],
-        ..EditorChangeSet::default()
-    };
-    assert!(take_pre_routed_protected_writes(&mut changes, None).is_empty());
-    assert_eq!(
-        changes.property_changes[0].properties["Use2022Materials"],
-        true
-    );
-    changes.property_changes[0].properties.clear();
-    changes.property_changes[0]
-        .reset_properties
-        .push("Use2022Materials".into());
-    crate::editor::native_roots::normalize_resets(&mut changes).unwrap();
-    assert_eq!(
-        changes.property_changes[0].properties["Use2022Materials"],
-        false
-    );
-    assert!(changes.property_changes[0].reset_properties.is_empty());
-    for class in ["Workspace", "StarterPlayer"] {
-        for name in crate::editor::native_roots::capture_properties(class) {
-            let row = &mut changes.property_changes[0];
-            row.service = class.into();
-            row.class_name = class.into();
-            row.path_segments = vec![class.into()];
-            row.properties.clear();
-            row.reset_properties = vec![(*name).into()];
-            crate::editor::native_roots::normalize_resets(&mut changes).unwrap();
-            assert!(take_pre_routed_protected_writes(&mut changes, None).is_empty());
-            assert!(changes.property_changes[0].properties.contains_key(*name));
-        }
-    }
-}
-
-#[test]
-fn protected_review_reads_migrated_mesh_id_value() {
-    let dir = temp_dir("protected-mesh-review");
-    let path = dir.join("place.rbxl");
-    let mesh = RbxInstanceBuilder::new("MeshPart")
-        .with_name("Mesh")
-        .with_property(
-            "MeshContent",
-            RbxContent::from_uri("rbxassetid://93436871821239"),
-        );
-    let dom = RbxWeakDom::new(mesh);
-    let output = File::create(&path).unwrap();
-    rbx_binary::to_writer(BufWriter::new(output), &dom, &[dom.root_ref()]).unwrap();
-    let rows = vec![json!({
-        "kind": "property",
-        "pathSegments": ["Mesh"],
-        "pathOrdinals": [1],
-        "name": "MeshId",
-        "value": "rbxassetid://131536866771677",
-    })];
-    let review_rows = protected_write_rows_with_previous_values(&path, &rows).unwrap();
-    assert_eq!(
-        review_rows[0].get("oldValue"),
-        Some(&json!("rbxassetid://93436871821239"))
-    );
-    assert!(review_rows[0].get("oldValueMissing").is_none());
-    assert_eq!(patch_place_protected_writes(&path, &rows).unwrap(), 1);
-    let patched_rows = protected_write_rows_with_previous_values(&path, &rows).unwrap();
-    assert_eq!(
-        patched_rows[0].get("oldValue"),
-        Some(&json!("rbxassetid://131536866771677"))
-    );
-    let _ = fs::remove_dir_all(dir);
-}
-
-#[test]
 fn unknown_property_types_survive_settings_and_binary_round_trips() {
     let database = rbx_reflection_database::get().unwrap();
     let import_refs = BytecodeModelImportRefs::default();
@@ -4153,73 +1661,6 @@ fn unknown_property_types_survive_settings_and_binary_round_trips() {
 }
 
 #[test]
-fn renamed_service_root_properties_do_not_come_from_a_namesake_folder() {
-    let mut dom = support::renamed_service_place();
-    let service_names = HashSet::from(["Workspace".to_string(), "ServerStorage".to_string()]);
-    let database = rbx_reflection_database::get().unwrap();
-    let values = rbx_dom_service_root_property_values(&dom, &service_names, database);
-    assert_eq!(values["ServerStorage"]["SourceAssetId"], json!(42));
-    assert_eq!(values.len(), 2);
-    let service = dom
-        .descendants()
-        .find(|node| node.class == "ServerStorage")
-        .unwrap()
-        .referent();
-    dom.destroy(service);
-    let values = rbx_dom_service_root_property_values(&dom, &service_names, database);
-    assert!(
-        !values.contains_key("ServerStorage"),
-        "a namesake cannot supply an absent service's fields"
-    );
-}
-
-#[test]
-fn live_snapshot_preserves_unrelated_service_root_properties() {
-    let database = rbx_reflection_database::get().unwrap();
-    let mut dom = RbxWeakDom::new(RbxInstanceBuilder::new("DataModel"));
-    let mut lighting = RbxInstanceBuilder::new("Lighting").with_name("Lighting");
-    lighting.add_property("Brightness", RbxVariant::Float32(1.75));
-    dom.insert(dom.root_ref(), lighting);
-    let mut players = RbxInstanceBuilder::new("Players").with_name("Players");
-    players.add_property("CharacterAutoLoads", RbxVariant::Bool(false));
-    dom.insert(dom.root_ref(), players);
-    let service_names = HashSet::from(["Lighting".to_string(), "Players".to_string()]);
-    let mut values = rbx_dom_service_root_property_values(&dom, &service_names, database);
-    let mut live_lighting = Map::new();
-    live_lighting.insert("Brightness".to_string(), json!(3.5));
-    merge_live_service_root_property_values(
-        "Lighting",
-        values.get_mut("Lighting").unwrap(),
-        &live_lighting,
-        database,
-    );
-    assert_eq!(
-        values
-            .get("Players")
-            .and_then(|properties| properties.get("CharacterAutoLoads")),
-        Some(&json!(false))
-    );
-    let mut live_players = Map::new();
-    live_players.insert("MaxPlayers".to_string(), json!(60));
-    live_players.insert("PreferredPlayers".to_string(), json!(60));
-    merge_live_service_root_property_values(
-        "Players",
-        values.get_mut("Players").unwrap(),
-        &live_players,
-        database,
-    );
-    assert!(!values["Players"].contains_key("MaxPlayersInternal"));
-    assert!(!values["Players"].contains_key("PreferredPlayersInternal"));
-    let refs = BytecodeModelExportRefs::default();
-    let encoded =
-        encode_service_root_property_values("Players", &values["Players"], database, &refs);
-    assert_eq!(
-        encoded.get(&rbx_dom_weak::Ustr::from("CharacterAutoLoads")),
-        Some(&RbxVariant::Bool(false))
-    );
-}
-
-#[test]
 fn game_settings_properties_are_not_sent_or_patched() {
     let path = vec!["Players".to_string()];
     assert!(is_externally_managed_editor_property(
@@ -4253,191 +1694,493 @@ fn game_settings_properties_are_not_sent_or_patched() {
 }
 
 #[test]
-fn a_protected_write_is_already_in_place_only_when_the_place_holds_its_value() {
-    let item = |fields: Value| {
-        let mut item = json!({"_type": "EnumItem"});
-        item.as_object_mut()
-            .unwrap()
-            .extend(fields.as_object().unwrap().clone());
-        item
+fn editor_review_payload_keeps_every_instance_row() {
+    let instances = (0..5001)
+        .map(|index| EditorInstanceDescriptor {
+            settings_id: format!("editor:{index}"),
+            path_segments: vec!["Workspace".to_string(), format!("Part{index}")],
+            path_ordinals: Vec::new(),
+            class_name: "Part".to_string(),
+            ..EditorInstanceDescriptor::default()
+        })
+        .collect();
+    let changes = EditorChangeSet {
+        instance_changes: vec![EditorInstanceChange {
+            mode: "reconcileService".to_string(),
+            service: "Workspace".to_string(),
+            allow_deletes: true,
+            instances,
+            preserve_instances: Vec::new(),
+        }],
+        ..EditorChangeSet::default()
     };
-    // (the place's value, the requested value, the same)
-    let cases = [
-        (json!(1), json!(1), true),
-        (json!(1), json!(2), false),
-        (
-            item(json!({"enumType": "Material", "name": "Plastic", "value": 256})),
-            item(json!({"name": "Plastic"})),
-            true,
-        ),
-        (
-            item(json!({"enumType": "Material", "name": "Plastic", "value": 256})),
-            item(json!({"enumType": "Material", "name": "Plastic"})),
-            true,
-        ),
-        (
-            item(json!({"enumType": "Material", "name": "Plastic"})),
-            item(json!({"enumType": "Material", "name": "Wood"})),
-            false,
-        ),
-        (
-            item(json!({"enumType": "Material", "name": "Plastic"})),
-            item(json!({"enumType": "SurfaceType", "name": "Plastic", "value": 1})),
-            false,
-        ),
-        (
-            item(json!({"value": 2})),
-            item(json!({"enumType": "Material", "value": 2})),
-            true,
-        ),
-        (
-            item(json!({"value": 2})),
-            item(json!({"enumType": "Material", "value": 3})),
-            false,
-        ),
-        (
-            item(json!({"name": "Plastic"})),
-            item(json!({"enumType": "Material"})),
-            false,
-        ),
-        (
-            item(json!({"name": "Plastic"})),
-            json!({"name": "Plastic", "value": 256}),
-            false,
-        ),
-        (
-            json!({"name": "Plastic", "value": 256}),
-            item(json!({"name": "Plastic"})),
-            false,
-        ),
-        (item(json!({"name": "Plastic"})), json!("Plastic"), false),
-    ];
-    for (index, (previous, requested, same)) in cases.into_iter().enumerate() {
-        let row = json!({"oldValueKnown": true, "oldValue": previous, "value": requested});
-        assert_eq!(protected_write_matches_previous(&row), same, "case {index}");
-        let mut unknown = row.clone();
-        unknown["oldValueKnown"] = json!(false);
-        assert!(!protected_write_matches_previous(&unknown), "case {index}");
-    }
-    // A removal is in place when the place holds no value.
-    for (missing, same) in [(true, true), (false, false)] {
-        let row = json!({
-            "oldValueKnown": true,
-            "oldValueMissing": missing,
-            "oldValue": 1,
-            "deleted": true,
-        });
-        assert_eq!(protected_write_matches_previous(&row), same);
-    }
+
+    let (change_count, rows) = editor_review_payload(&changes);
+
+    assert_eq!(change_count, 5001);
+    assert_eq!(rows.len(), 5001);
+    assert!(rows.iter().all(|row| {
+        row.get("entries")
+            .and_then(Value::as_array)
+            .and_then(|entries| entries.first())
+            .and_then(|entry| entry.get("kind"))
+            == Some(&json!("instanceReconcile"))
+    }));
 }
 
 #[test]
-fn protected_review_only_keeps_user_facing_properties() {
-    let database = rbx_reflection_database::get().unwrap();
-    assert!(!is_engine_managed_editor_property(
-        "Terrain",
-        "MaterialColors",
-        database
-    ));
-    assert!(!is_engine_managed_editor_property(
-        "MaterialVariant",
-        "TexturePack",
-        database
-    ));
-    assert!(!is_user_facing_protected_write(&json!({
-        "kind": "attribute",
-        "className": "Lighting",
-        "name": "RBX_OriginalTechnologyOnFileLoad",
-    })));
-    assert!(!is_user_facing_protected_write(&json!({
-        "kind": "property",
-        "className": "Lighting",
-        "name": "ExtendLightRangeTo120",
-    })));
-    assert!(!is_user_facing_protected_write(&json!({
-        "kind": "property",
-        "className": "Workspace",
-        "name": "CollisionGroupData",
-    })));
-    assert!(!is_user_facing_protected_write(&json!({
-        "kind": "property",
-        "className": "Lighting",
-        "name": "Technology",
-    })));
-    assert!(is_user_facing_protected_write(&json!({
-        "kind": "property",
-        "className": "MeshPart",
-        "name": "MeshId",
-    })));
-    assert!(is_user_facing_protected_write(&json!({
-        "kind": "property",
-        "className": "MaterialVariant",
-        "name": "TexturePack",
-    })));
-    assert!(is_user_facing_protected_write(&json!({
-        "kind": "attribute",
-        "className": "Part",
-        "name": "CreatorNote",
-    })));
-    for (class, property) in [
-        ("Workspace", "ModelStreamingBehavior"),
-        ("Lighting", "LightingStyle"),
-        ("Terrain", "SmoothGrid"),
-        ("MeshPart", "UnscaledVolume"),
-        ("Model", "Scale"),
-    ] {
-        assert!(is_user_facing_protected_write(
-            &json!({"className": class, "name": property})
-        ));
-    }
-}
-
-#[test]
-fn the_material_service_switch_is_user_facing_only_on_the_service_itself() {
-    let row = |class: &str, service: &str, path: Value| json!({"className": class, "name": "Use2022Materials", "service": service, "pathSegments": path});
-    let service = "MaterialService";
-    assert!(is_user_facing_protected_write(&row(
-        service,
-        service,
-        json!([service])
-    )));
-    for other in [
-        row(service, "Workspace", json!([service])),
-        row(service, service, json!([service, "Copy"])),
-        row(service, service, json!(["Workspace"])),
-        row(service, service, json!([])),
-        row("Part", service, json!([service])),
-        json!({"className": service, "service": service, "pathSegments": [service]}),
-        json!({"name": "TexturePack"}),
-    ] {
-        assert!(!is_user_facing_protected_write(&other), "{other}");
-    }
-    assert!(!is_user_facing_protected_write(
-        &json!({"className": "MaterialService", "name": "AsphaltName"})
-    ));
-}
-
-#[test]
-fn protected_snapshot_retains_native_service_field_values() {
-    let dir = temp_dir("protected-native-service-fields");
-    let path = dir.join("place.rbxl");
-    let dom = RbxWeakDom::new(
+fn base_place_numbers_take_the_declared_width_before_writing() {
+    let mut dom = RbxWeakDom::new(RbxInstanceBuilder::new("DataModel"));
+    let root = dom.root_ref();
+    let workspace = dom.insert(
+        root,
         RbxInstanceBuilder::new("Workspace")
-            .with_name("Workspace")
-            .with_property("StreamingTargetRadius", RbxVariant::Int32(1024)),
+            .with_property("SimulationRate", RbxVariant::Float64(1.0))
+            .with_property("FallenPartsDestroyHeight", RbxVariant::Float64(-500.0))
+            .with_property("Gravity", RbxVariant::Float32(196.2)),
     );
-    rbx_binary::to_writer(
-        BufWriter::new(File::create(&path).unwrap()),
-        &dom,
-        &[dom.root_ref()],
+    crate::rbx::model::coerce_numeric_property_widths(&mut dom);
+    let properties = &dom.get_by_ref(workspace).unwrap().properties;
+    assert_eq!(
+        properties.get(&"SimulationRate".into()),
+        Some(&RbxVariant::Float32(1.0))
+    );
+    assert_eq!(
+        properties.get(&"FallenPartsDestroyHeight".into()),
+        Some(&RbxVariant::Float32(-500.0))
+    );
+    assert_eq!(
+        properties.get(&"Gravity".into()),
+        Some(&RbxVariant::Float32(196.2))
+    );
+    let mut output = Vec::new();
+    rbx_binary::to_writer(&mut output, &dom, &[workspace]).unwrap();
+}
+
+#[test]
+fn bytecode_export_uses_size_for_file_created_meshes_in_all_formats() {
+    let mut properties = Map::new();
+    properties.insert("Size".to_string(), vector3_json(4.0, 5.0, 6.0));
+    let (project_root, settings_path) =
+        write_mesh_export_fixture("file-created-mesh", None, properties);
+    assert_mesh_exports(&project_root, &settings_path, (4.0, 5.0, 6.0));
+    let _ = fs::remove_dir_all(project_root);
+}
+
+#[test]
+fn bytecode_export_uses_transport_mesh_size_in_all_formats() {
+    let mut properties = Map::new();
+    properties.insert("Size".to_string(), vector3_json(2.0, 4.0, 6.0));
+    properties.insert(
+        MESH_INITIAL_SIZE_PROPERTY.to_string(),
+        vector3_json(0.0, 0.0, 0.0),
+    );
+    properties.insert(
+        MESH_SIZE_TRANSPORT_PROPERTY.to_string(),
+        vector3_json(7.0, 8.0, 9.0),
+    );
+    let (project_root, settings_path) =
+        write_mesh_export_fixture("transport-mesh-size", Some(0.25), properties);
+    assert_mesh_exports(&project_root, &settings_path, (7.0, 8.0, 9.0));
+    let _ = fs::remove_dir_all(project_root);
+}
+
+#[test]
+fn synthesized_mesh_initial_size_prefers_mesh_size_over_scale_fallback() {
+    let mut model_properties = Map::new();
+    model_properties.insert("Scale".to_string(), json!(0.25));
+    let mut mesh_properties = Map::new();
+    mesh_properties.insert("Size".to_string(), vector3_json(2.0, 4.0, 6.0));
+    mesh_properties.insert(
+        MESH_SIZE_TRANSPORT_PROPERTY.to_string(),
+        vector3_json(7.0, 8.0, 9.0),
+    );
+
+    let document = settings_document(vec![
+        settings_instance("root", "Workspace", "Workspace", None),
+        SettingsBytecodeInstance {
+            settings_id: "model".to_string(),
+            name: "ScaledModel".to_string(),
+            class_name: "Model".to_string(),
+            parent_index: Some(0),
+            properties: model_properties,
+            attributes: Map::new(),
+        },
+        SettingsBytecodeInstance {
+            settings_id: "union".to_string(),
+            name: "Union".to_string(),
+            class_name: "UnionOperation".to_string(),
+            parent_index: Some(1),
+            properties: mesh_properties,
+            attributes: Map::new(),
+        },
+    ]);
+    let database = rbx_reflection_database::get().unwrap();
+
+    let initial_size =
+        synthesized_mesh_initial_size_for_rbx_export(&document, 2, database).unwrap();
+
+    assert_rbx_vector3_close(initial_size, 7.0, 8.0, 9.0);
+}
+
+#[test]
+fn synthesized_mesh_initial_size_handles_metadata_states() {
+    let database = rbx_reflection_database::get().unwrap();
+    for (class_name, properties, expected) in [
+        (
+            "PartOperation",
+            Map::from_iter([
+                (
+                    MESH_INITIAL_SIZE_PROPERTY.to_string(),
+                    vector3_json(0.0, 0.0, 0.0),
+                ),
+                (
+                    MESH_SIZE_TRANSPORT_PROPERTY.to_string(),
+                    vector3_json(3.0, 6.0, 9.0),
+                ),
+            ]),
+            Some((3.0, 6.0, 9.0)),
+        ),
+        (
+            "MeshPart",
+            Map::from_iter([
+                (
+                    MESH_INITIAL_SIZE_PROPERTY.to_string(),
+                    vector3_json(1.0, 2.0, 3.0),
+                ),
+                (
+                    MESH_SIZE_TRANSPORT_PROPERTY.to_string(),
+                    vector3_json(7.0, 8.0, 9.0),
+                ),
+            ]),
+            None,
+        ),
+        (
+            "MeshPart",
+            Map::from_iter([("Size".to_string(), vector3_json(4.0, 5.0, 6.0))]),
+            Some((4.0, 5.0, 6.0)),
+        ),
+    ] {
+        let document = single_mesh_document(class_name, properties);
+        let actual = synthesized_mesh_initial_size_for_rbx_export(&document, 1, database);
+        match expected {
+            Some((x, y, z)) => assert_rbx_vector3_close(actual.unwrap(), x, y, z),
+            None => assert!(actual.is_none()),
+        }
+    }
+}
+
+#[test]
+fn append_editor_property_changes_preserves_native_mesh_size() {
+    let mut mesh_properties = Map::new();
+    mesh_properties.insert("meshSize".to_string(), vector3_json(7.0, 8.0, 9.0));
+    mesh_properties.insert("Size".to_string(), vector3_json(1.0, 2.0, 3.0));
+
+    let document = settings_document(vec![
+        settings_instance("root", "Workspace", "Workspace", None),
+        SettingsBytecodeInstance {
+            settings_id: "mesh".to_string(),
+            name: "Mesh".to_string(),
+            class_name: "MeshPart".to_string(),
+            parent_index: Some(0),
+            properties: mesh_properties,
+            attributes: Map::new(),
+        },
+    ]);
+
+    let mut changes = EditorChangeSet::default();
+    append_editor_property_changes(
+        &mut changes,
+        &document,
+        "Workspace",
+        &HashMap::new(),
+        &EditorPropertyFilter::default(),
+        rbx_reflection_database::get().unwrap(),
+    );
+
+    assert_eq!(changes.property_changes.len(), 1);
+    let properties = &changes.property_changes[0].properties;
+    assert!(properties.contains_key("Size"));
+    assert_eq!(
+        properties.get("MeshSize"),
+        Some(&vector3_json(7.0, 8.0, 9.0))
+    );
+}
+
+#[test]
+fn default_property_elision_never_skips_mesh_size_transport_property() {
+    let mesh_size = vector3_json(7.0, 8.0, 9.0);
+    let mut mesh_defaults = Map::new();
+    mesh_defaults.insert(MESH_SIZE_TRANSPORT_PROPERTY.to_string(), mesh_size.clone());
+    let mut class_defaults_by_class = HashMap::new();
+    class_defaults_by_class.insert("MeshPart".to_string(), mesh_defaults);
+
+    let state = ServiceState {
+        instances: Vec::new(),
+        native_properties_by_instance: None,
+        children_by_index: Vec::new(),
+        source_in_subtree: Vec::new(),
+        service_root_index: 0,
+        class_defaults_by_class,
+        properties_default_elided: false,
+        dense_index_topology: false,
+    };
+
+    assert!(
+        !is_default_property_value(&state, "MeshPart", "meshSize", &mesh_size),
+        "MeshSize transport metadata should never be default-elided"
+    );
+}
+
+/// A model exported from a store and imported into it again is other
+/// instances than the ones it was made from: none keeps a UniqueId the store
+/// holds. In another store the instances keep theirs.
+#[test]
+fn a_model_imported_into_its_own_store_keeps_no_unique_id_of_it() {
+    let mut properties = Map::new();
+    properties.insert("Size".to_string(), vector3_json(4.0, 5.0, 6.0));
+    properties.insert(
+        "UniqueId".to_string(),
+        json!({ "_type": "UniqueId", "value": format!("{:032x}", 9) }),
+    );
+    let (project_root, settings_path) =
+        write_mesh_export_fixture("model-own-store", None, properties);
+    let model = project_root.join("model.rbxm");
+    bytecode_export_model(BytecodeExportModelArgs {
+        input: BytecodeFileArgs::settings_file(settings_path.clone()),
+        service: "Workspace".to_string(),
+        selector: BytecodeInstanceSelectorArgs::by_settings_id(Some("model".to_string())),
+        output: model.clone(),
+        format: Some("rbxm".to_string()),
+        pretty: false,
+    })
+    .unwrap();
+    let unique_ids = |document: &SettingsBytecode| {
+        document
+            .instances
+            .iter()
+            .map(|instance| instance.properties.contains_key("UniqueId"))
+            .collect::<Vec<_>>()
+    };
+    let mut own = SettingsBytecode::read_file(&settings_path).unwrap();
+    crate::rbx::model::import_rbx_model_into_document(
+        &mut own,
+        &settings_path,
+        "Workspace",
+        &model,
+        Some(0),
     )
     .unwrap();
-    let rows = vec![json!({
-        "kind": "property", "pathSegments": ["Workspace"], "pathOrdinals": [1],
-        "name": "StreamingTargetRadius", "value": 256.0,
-    })];
-    assert_eq!(patch_place_protected_writes(&path, &rows).unwrap(), 1);
-    let readback = protected_write_rows_with_previous_values(&path, &rows).unwrap();
-    assert_eq!(readback[0]["oldValue"], json!(256));
-    let _ = fs::remove_dir_all(dir);
+    assert_eq!(unique_ids(&own), [false, false, true, false, false]);
+    let mut other = settings_document(vec![settings_instance(
+        "root",
+        "Workspace",
+        "Workspace",
+        None,
+    )]);
+    crate::rbx::model::import_rbx_model_into_document(
+        &mut other,
+        &settings_path,
+        "Workspace",
+        &model,
+        Some(0),
+    )
+    .unwrap();
+    assert_eq!(unique_ids(&other), [false, false, true]);
+    let _ = fs::remove_dir_all(project_root);
+}
+
+#[test]
+fn prepared_dom_leaves_preserve_values_order_references_and_unique_ids() {
+    use rbx_dom_weak::types::{Ref, UniqueId};
+    let root_id = Ref::new();
+    let first = Ref::new();
+    let second = Ref::new();
+    let unique = UniqueId::now().unwrap();
+    let mut dom = RbxWeakDom::new(
+        RbxInstanceBuilder::new("Folder")
+            .with_referent(root_id)
+            .with_property("UniqueId", unique),
+    );
+    for (id, target) in [(first, second), (second, first)] {
+        let prepared = RbxInstanceBuilder::new("ObjectValue")
+            .with_referent(id)
+            .with_name("Duplicate")
+            .with_property("Value", target)
+            .with_property("UniqueId", unique)
+            .with_property("Archivable", true)
+            .with_property("Archivable", false)
+            .build_leaf(0);
+        dom.insert_leaf(root_id, prepared);
+    }
+    assert_eq!(dom.root().children(), &[first, second]);
+    let ids = [root_id, first, second].map(|id| dom.get_unique_id(id).unwrap());
+    assert_eq!(ids[0], unique);
+    assert_ne!(ids[0], ids[1]);
+    assert_ne!(ids[1], ids[2]);
+    for (id, target) in [(first, second), (second, first)] {
+        let node = dom.get_by_ref(id).unwrap();
+        assert_eq!(node.parent(), root_id);
+        assert_eq!(node.properties[&"Value".into()], RbxVariant::Ref(target));
+        assert_eq!(
+            node.properties[&"Archivable".into()],
+            RbxVariant::Bool(false)
+        );
+    }
+}
+
+#[test]
+fn renamed_service_root_properties_do_not_come_from_a_namesake_folder() {
+    let mut dom = support::renamed_service_place();
+    let service_names = HashSet::from(["Workspace".to_string(), "ServerStorage".to_string()]);
+    let database = rbx_reflection_database::get().unwrap();
+    let values = rbx_dom_service_root_property_values(&dom, &service_names, database);
+    assert_eq!(values["ServerStorage"]["SourceAssetId"], json!(42));
+    assert_eq!(values.len(), 2);
+    let service = dom
+        .descendants()
+        .find(|node| node.class == "ServerStorage")
+        .unwrap()
+        .referent();
+    dom.destroy(service);
+    let values = rbx_dom_service_root_property_values(&dom, &service_names, database);
+    assert!(
+        !values.contains_key("ServerStorage"),
+        "a namesake cannot supply an absent service's fields"
+    );
+}
+
+fn assert_mesh_exports(project_root: &Path, settings_path: &Path, expected: (f32, f32, f32)) {
+    for format in ["rbxmx", "rbxm"] {
+        let output_path = project_root.join(format!("mesh-model.{format}"));
+        bytecode_export_model(BytecodeExportModelArgs {
+            input: BytecodeFileArgs::settings_file(settings_path.to_path_buf()),
+            service: "Workspace".to_string(),
+            selector: BytecodeInstanceSelectorArgs::by_settings_id(Some("model".to_string())),
+            output: output_path.clone(),
+            format: Some(format.to_string()),
+            pretty: false,
+        })
+        .unwrap();
+        let dom = read_exported_rbx_dom(&output_path, format);
+        assert_exported_mesh_initial_size_without_mesh_size(
+            &dom, expected.0, expected.1, expected.2,
+        );
+    }
+    for format in ["rbxlx", "rbxl"] {
+        let output_path = project_root.join(format!("mesh-place.{format}"));
+        bytecode_export_place(BytecodeExportPlaceArgs {
+            project: ProjectSourceArgs {
+                project_root: project_root.to_path_buf(),
+                src_root: PathBuf::from("src"),
+            },
+            services: "Workspace".to_string(),
+            output: output_path.clone(),
+            format: Some(format.to_string()),
+            base: None,
+            pretty: false,
+        })
+        .unwrap();
+        let dom = read_exported_rbx_dom(&output_path, format);
+        assert_exported_mesh_initial_size_without_mesh_size(
+            &dom, expected.0, expected.1, expected.2,
+        );
+    }
+}
+
+fn single_mesh_document(class_name: &str, properties: Map<String, Value>) -> SettingsBytecode {
+    let mut mesh = settings_instance("mesh", class_name, class_name, Some(0));
+    mesh.properties = properties;
+    settings_document(vec![
+        settings_instance("root", "Workspace", "Workspace", None),
+        mesh,
+    ])
+}
+
+fn vector3_json(x: f32, y: f32, z: f32) -> Value {
+    json!({ "_type": "Vector3", "x": x, "y": y, "z": z })
+}
+
+fn write_mesh_export_fixture(
+    tag: &str,
+    model_scale: Option<f64>,
+    mesh_properties: Map<String, Value>,
+) -> (PathBuf, PathBuf) {
+    let project_root = temp_dir(tag);
+    let service_dir = project_root.join("src").join("Workspace");
+    fs::create_dir_all(&service_dir).unwrap();
+    let settings_path = service_settings_path(&service_dir);
+    let mut model_properties = Map::new();
+    if let Some(scale) = model_scale {
+        model_properties.insert("Scale".to_string(), json!(scale));
+    }
+    settings_document(vec![
+        settings_instance("root", "Workspace", "Workspace", None),
+        SettingsBytecodeInstance {
+            settings_id: "model".to_string(),
+            name: "Model".to_string(),
+            class_name: "Model".to_string(),
+            parent_index: Some(0),
+            properties: model_properties,
+            attributes: Map::new(),
+        },
+        SettingsBytecodeInstance {
+            settings_id: "mesh".to_string(),
+            name: "Mesh".to_string(),
+            class_name: "MeshPart".to_string(),
+            parent_index: Some(1),
+            properties: mesh_properties,
+            attributes: Map::new(),
+        },
+    ])
+    .write_file(&settings_path)
+    .unwrap();
+    (project_root, settings_path)
+}
+
+fn read_exported_rbx_dom(output_path: &Path, format: &str) -> RbxWeakDom {
+    let file = File::open(output_path).unwrap();
+    let reader = BufReader::new(file);
+    match format {
+        "rbxm" | "rbxl" => rbx_binary::from_reader(reader).unwrap(),
+        "rbxmx" | "rbxlx" => rbx_xml::from_reader_default(reader).unwrap(),
+        other => panic!("unsupported test format {other}"),
+    }
+}
+
+fn exported_mesh_instance(dom: &RbxWeakDom) -> &rbx_dom_weak::Instance {
+    let mut refs = Vec::new();
+    for root_ref in rbx_model_top_level_refs(dom) {
+        collect_rbx_subtree_preorder(dom, root_ref, &mut refs);
+    }
+    refs.iter()
+        .filter_map(|referent| dom.get_by_ref(*referent))
+        .find(|instance| instance.class.as_str() == "MeshPart")
+        .expect("exported MeshPart should exist")
+}
+
+fn assert_exported_mesh_initial_size_without_mesh_size(
+    dom: &RbxWeakDom,
+    expected_x: f32,
+    expected_y: f32,
+    expected_z: f32,
+) {
+    let mesh = exported_mesh_instance(dom);
+    let initial_size = mesh
+        .properties
+        .iter()
+        .find_map(|(name, value)| (name.as_str() == MESH_INITIAL_SIZE_PROPERTY).then_some(value))
+        .expect("exported MeshPart should include InitialSize");
+    match initial_size {
+        RbxVariant::Vector3(value) => {
+            assert_rbx_vector3_close(*value, expected_x, expected_y, expected_z)
+        }
+        other => panic!("InitialSize should be Vector3, got {:?}", other.ty()),
+    }
+    assert!(
+        mesh.properties
+            .iter()
+            .all(|(name, _)| name.as_str() != MESH_SIZE_TRANSPORT_PROPERTY),
+        "exported MeshPart should not serialize MeshSize"
+    );
 }

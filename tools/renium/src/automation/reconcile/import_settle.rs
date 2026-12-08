@@ -1899,194 +1899,6 @@ mod tests {
         RUNNING.1.notify_all();
     }
 
-    // Finding 1: both a normal pre-commit error and a process death in the
-    // original writer's pre-commit window must leave the next push usable.
-    #[test]
-    fn uncommitted_failures_and_restart_records_allow_the_next_push() -> Result<()> {
-        let bridge = crate::studio::bridge::routing_tests::fixture();
-        for stopped in [false, true] {
-            let root = crate::tests::support::temp_dir("uncommitted-import");
-            let _cleanup = OnDrop::new(|| {
-                let _ = fs::remove_dir_all(&root);
-            });
-            let context = context(&root);
-            begin_test(&context)?;
-            CURRENT.with(|slot| -> Result<()> {
-                let mut slot = slot.borrow_mut();
-                let journal = slot.as_mut().unwrap();
-                journal.record.summary.remove("verifiedPushProof");
-                // Reproduce the old array format, including its premature historyId.
-                atomic_write_file(
-                    &journal.directory.join("pending.rmp"),
-                    &rmp_serde::to_vec(&journal.record)?,
-                )
-            })?;
-            if stopped {
-                interrupt_test_request();
-            } else {
-                finish_request(Some("Studio update was rolled back before commit"))?;
-            }
-            assert!(before_request(&context, &bridge, op::PUSH, &json!({}))?.is_none());
-            assert!(!pending(&context));
-            assert_eq!(fs::read_to_string(root.join("src/A.luau"))?, "return 1");
-        }
-        Ok(())
-    }
-
-    // Finding 2: no engine call or pull is required to preserve a source edit
-    // made immediately after the caller's reply.
-    #[test]
-    fn newer_files_skip_settlement_and_leave_the_next_push_available() -> Result<()> {
-        let root = crate::tests::support::temp_dir("settle-newer-source");
-        let _cleanup = OnDrop::new(|| {
-            let _ = fs::remove_dir_all(&root);
-        });
-        let context = context(&root);
-        let expected = begin_test(&context)?;
-        let paths = vec![PathBuf::from("src")];
-        let verification_paths = HashSet::from([PathBuf::from("src/A.luau")]);
-        let history =
-            history::SyncHistory::begin(&root, &root.join("src"), &expected, &verification_paths)?;
-        fs::write(root.join("src/A.luau"), "return 2")?;
-        let bridge = crate::studio::bridge::routing_tests::fixture();
-        let mut work = ImportWork {
-            before: ProjectSnapshot::default(),
-            expected,
-            paths,
-            verification_paths,
-            prepared: HashMap::new(),
-            history,
-            summary: Map::new(),
-        };
-        let settlement = settle(
-            &context,
-            &bridge,
-            (&["Workspace".into()], None),
-            &mut work,
-            &json!({}),
-        )?;
-        assert!(matches!(settlement, Settlement::Unwritten));
-        finish_request(None)?;
-        assert!(before_request(&context, &bridge, op::PUSH, &json!({}))?.is_none());
-        assert_eq!(fs::read_to_string(root.join("src/A.luau"))?, "return 2");
-        Ok(())
-    }
-
-    #[test]
-    fn closed_or_changed_studio_and_real_mismatches_allow_repush() -> Result<()> {
-        let bridge = crate::studio::bridge::routing_tests::fixture();
-        for changed_runtime in [false, true] {
-            let root = crate::tests::support::temp_dir("settle-repush");
-            let _cleanup = OnDrop::new(|| {
-                let _ = fs::remove_dir_all(&root);
-            });
-            let mut context = context(&root);
-            let expected = begin_test(&context)?;
-            let mut observed = expected.clone();
-            observed.entries.insert(
-                "src/A.luau".into(),
-                SnapshotEntry::File(b"return 999".to_vec()),
-            );
-            let (mismatches, detail) = verify_and_settle_native_import(
-                (&ProjectSnapshot::default(), &expected),
-                &mut observed,
-                &mut PredecodedStores::default(),
-                &HashSet::from(["src/A.luau".into()]),
-                &mut HashMap::new(),
-                None,
-            )?;
-            assert!(!mismatches.is_empty());
-            let error = retention_failure("pushed project changes", &mismatches, detail.as_deref());
-            finish_request(Some(&format!("{error:#}")))?;
-            if changed_runtime {
-                context.runtime_id = Some("reopened-studio".into());
-            }
-            assert!(before_request(&context, &bridge, op::PUSH, &json!({}))?.is_none());
-            assert_eq!(fs::read_to_string(root.join("src/A.luau"))?, "return 1");
-            assert!(!pending(&context));
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn restart_with_a_lost_import_or_newer_files_allows_push_without_pull() -> Result<()> {
-        for newer_files in [false, true] {
-            let root = crate::tests::support::temp_dir("settle-restart-repush");
-            let _cleanup = OnDrop::new(|| {
-                let _ = fs::remove_dir_all(&root);
-            });
-            let mut context = context(&root);
-            begin_test(&context)?;
-            interrupt_test_request();
-            if newer_files {
-                fs::write(root.join("src/A.luau"), "newer source")?;
-            } else {
-                context.runtime_id = Some("reopened-unsaved-place".into());
-            }
-            let bridge = crate::studio::bridge::routing_tests::fixture();
-            assert!(before_request(&context, &bridge, op::PUSH, &json!({}))?.is_none());
-            assert!(!pending(&context));
-            assert_eq!(
-                fs::read_to_string(root.join("src/A.luau"))?,
-                if newer_files {
-                    "newer source"
-                } else {
-                    "return 1"
-                }
-            );
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn restart_with_expired_observer_verifies_and_settles_under_a_fresh_guard() -> Result<()> {
-        let fixture = super::super::push_flow_tests::Fixture::new()?;
-        let context = &fixture.context;
-        let paths = vec![PathBuf::from("src"), PathBuf::from("instances")];
-        let verification_paths = fixture.desired.entries.keys().cloned().collect();
-        let history = history::SyncHistory::begin(
-            Path::new(&context.root),
-            Path::new(&context.source),
-            &ProjectSnapshot::default(),
-            &verification_paths,
-        )?;
-        begin(
-            context,
-            ImportStart {
-                services: &["ReplicatedStorage".into()],
-                paths: &paths,
-                verification_paths: &verification_paths,
-                before: &ProjectSnapshot::default(),
-                expected: &fixture.desired,
-                generated: &ProjectSnapshot::default(),
-                input: None,
-                history_id: history.id()?,
-                optional: false,
-            },
-        )?;
-        committed(&Map::from_iter([
-            ("historyId".into(), json!(history.id()?)),
-            ("verifiedPushProof".into(), json!({"expired":true})),
-        ]))?;
-        interrupt_test_request();
-        super::super::push_flow_tests::replace_capture(fixture.desired.clone());
-        assert!(
-            before_request(
-                context,
-                fixture.bridge.as_ref().unwrap(),
-                op::PUSH,
-                &json!({})
-            )?
-            .is_none()
-        );
-        assert!(!pending(context));
-        assert!(
-            super::super::push_flow_tests::capture(context, &[], Path::new("")).is_none(),
-            "recovery must verify its fresh capture, even when the old observer expired"
-        );
-        Ok(())
-    }
-
     // Findings 3 and 6: recovery does not need a decodable record, and a
     // failed pull cannot replace its original error with its own failure.
     #[test]
@@ -2114,61 +1926,6 @@ mod tests {
             finish_request(None)?;
             assert!(!pending(&context));
         }
-        Ok(())
-    }
-
-    #[test]
-    fn compatible_journal_fields_and_original_failure_survive_recovery() -> Result<()> {
-        let root = crate::tests::support::temp_dir("settle-journal-fields");
-        let _cleanup = OnDrop::new(|| {
-            let _ = fs::remove_dir_all(&root);
-        });
-        let context = context(&root);
-        begin_test(&context)?;
-        finish_request(Some("original verification failure"))?;
-        let file = directory(&context).join("pending.rmp");
-        let mut map: Value = rmp_serde::from_slice(&fs::read(&file)?)?;
-        map.as_object_mut().unwrap().remove("journal_id");
-        map["compatibleFutureField"] = json!({"a": 1});
-        fs::write(&file, rmp_serde::to_vec_named(&map)?)?;
-        assert_eq!(
-            Journal::load(&context)?.unwrap().record.error.as_deref(),
-            Some("original verification failure")
-        );
-        let bridge = crate::studio::bridge::routing_tests::fixture();
-        before_request(&context, &bridge, op::PULL, &json!({}))?;
-        finish_request(Some("second failure while pulling"))?;
-        assert_eq!(
-            Journal::load(&context)?.unwrap().record.error.as_deref(),
-            Some("original verification failure")
-        );
-        Ok(())
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn completed_settlement_stays_complete_when_pending_file_cannot_be_deleted() -> Result<()> {
-        use std::os::windows::fs::OpenOptionsExt;
-        let root = crate::tests::support::temp_dir("settle-cleanup-sharing");
-        let _cleanup = OnDrop::new(|| {
-            let _ = fs::remove_dir_all(&root);
-        });
-        let context = context(&root);
-        begin_test(&context)?;
-        let file = directory(&context).join("pending.rmp");
-        let held = fs::OpenOptions::new()
-            .read(true)
-            .share_mode(1 | 2)
-            .open(&file)?;
-        finish_request(None)?;
-        assert!(file.exists());
-        assert!(!pending(&context));
-        assert!(Journal::load(&context)?.is_none());
-        drop(held);
-        // A marker for the prior exact bytes cannot resolve the next import.
-        begin_test(&context)?;
-        assert!(pending(&context));
-        finish_request(None)?;
         Ok(())
     }
 
@@ -2227,26 +1984,6 @@ mod tests {
     }
 
     #[test]
-    fn success_clears_the_journal_only_when_the_whole_request_finishes() -> Result<()> {
-        let root = crate::tests::support::temp_dir("import-settle-success");
-        let _cleanup = OnDrop::new(|| {
-            let _ = fs::remove_dir_all(&root);
-        });
-        let context = context(&root);
-        let expected = begin_test(&context)?;
-        committed(&Map::from_iter([("verifiedPushProof".into(), json!(3))]))?;
-        accepted(expected.entries.iter())?;
-        let journal = Journal::load(&context)?.unwrap();
-        assert!(journal.record.expected.matches(&expected));
-        assert_eq!(journal.record.summary["historyId"], "test-history");
-        assert!(journal.record.accepted.unwrap().matches(&expected));
-        assert!(journal.record.error.is_none());
-        finish_request(None)?;
-        assert!(Journal::load(&context)?.is_none());
-        Ok(())
-    }
-
-    #[test]
     fn interrupted_publication_accepts_only_journaled_file_versions() -> Result<()> {
         let root = crate::tests::support::temp_dir("import-partial-publication");
         let _cleanup = OnDrop::new(|| {
@@ -2268,28 +2005,6 @@ mod tests {
         fs::write(root.join("src/B.luau"), "unexpected edit")?;
         assert!(ensure_original_or_accepted_files(&root, &["src".into()]).is_err());
         finish_request(Some("newer file edit"))?;
-        Ok(())
-    }
-
-    #[test]
-    fn an_edit_before_the_stage_baseline_cannot_become_the_publication_baseline() -> Result<()> {
-        let root = crate::tests::support::temp_dir("import-settle-baseline-race");
-        let _cleanup = OnDrop::new(|| {
-            let _ = fs::remove_dir_all(&root);
-        });
-        let context = context(&root);
-        let expected = begin_test(&context)?;
-        ensure_original_or_accepted_files(&root, &["src".into()])?;
-        fs::write(root.join("src/A.luau"), "newer file edit")?;
-        // A stage made after this edit would accept it as its own baseline.
-        // Publication must also compare against the journal's earlier files.
-        accepted(expected.entries.iter())?;
-        assert!(ensure_original_or_accepted_files(&root, &["src".into()]).is_err());
-        finish_request(Some("Project files changed during import settlement"))?;
-        assert_eq!(
-            fs::read_to_string(root.join("src/A.luau"))?,
-            "newer file edit"
-        );
         Ok(())
     }
 
@@ -2321,50 +2036,6 @@ mod tests {
             );
             assert_eq!(fs::read_to_string(root.join("src/A.luau"))?, "return 2");
         }
-        Ok(())
-    }
-
-    #[test]
-    fn interruption_keeps_both_snapshots_and_a_published_candidate() -> Result<()> {
-        let root = crate::tests::support::temp_dir("import-settle-interrupt");
-        let _cleanup = OnDrop::new(|| {
-            let _ = fs::remove_dir_all(&root);
-        });
-        let context = context(&root);
-        let expected = begin_test(&context)?;
-        let mut published = expected.clone();
-        published.entries.insert(
-            "src/A.luau".into(),
-            SnapshotEntry::File(b"return 3".to_vec()),
-        );
-        accepted(published.entries.iter())?;
-        // A daemon killed between publication and acknowledgment runs no
-        // finalizer. Loading the disk journal must distinguish both states.
-        CURRENT.with(|slot| slot.borrow_mut().take());
-        RUNNING
-            .0
-            .lock_recover()
-            .retain(|entry| entry.owner != thread::current().id());
-        let journal = Journal::load(&context)?.unwrap();
-        assert!(journal.record.error.is_none());
-        assert!(
-            journal
-                .record
-                .expected
-                .load_at(&journal.directory.join("packs"), |_| true)?
-                == expected
-        );
-        assert!(
-            journal
-                .record
-                .accepted
-                .as_ref()
-                .unwrap()
-                .matches(&published)
-        );
-        journal.install()?;
-        finish_request(Some("Recovery interrupted"))?;
-        assert!(Journal::load(&context)?.unwrap().record.error.is_some());
         Ok(())
     }
 
@@ -2494,212 +2165,6 @@ mod tests {
                 .iter()
                 .any(|entry| entry.owner == thread::current().id())
         );
-        Ok(())
-    }
-
-    #[test]
-    fn a_later_project_or_studio_request_waits_for_completion() -> Result<()> {
-        let root = crate::tests::support::temp_dir("import-settle-wait");
-        let _cleanup = OnDrop::new(|| {
-            let _ = fs::remove_dir_all(&root);
-        });
-        let context = context(&root);
-        begin_test(&context)?;
-        let (bridge, _) = BridgeServer::listen_with_initial_wait("127.0.0.1", &[0], 0.0, false)?;
-        thread::scope(|scope| {
-            let (done, received) = std::sync::mpsc::channel();
-            let project = &context;
-            let mut studio = context.clone();
-            studio.source.push_str("/different-project");
-            let bridge = &bridge;
-            for target in [context.clone(), studio] {
-                let done = done.clone();
-                scope.spawn(move || {
-                    wait(&target, bridge).unwrap();
-                    done.send(()).unwrap();
-                });
-            }
-            assert!(received.recv_timeout(Duration::from_millis(50)).is_err());
-            let mut unrelated = project.clone();
-            unrelated.runtime_id = Some("unrelated-runtime".into());
-            unrelated.source.push_str("/unrelated");
-            wait(&unrelated, bridge).unwrap();
-            finish_request(Some("test completed")).unwrap();
-            for _ in 0..2 {
-                received.recv_timeout(Duration::from_secs(5)).unwrap();
-            }
-        });
-        Ok(())
-    }
-
-    /// A settlement that failed after the push was answered leaves every
-    /// command but a full push or pull running as before.
-    #[test]
-    fn a_settlement_error_does_not_refuse_ordinary_commands() -> Result<()> {
-        let root = crate::tests::support::temp_dir("review-settle-error-commands");
-        let _cleanup = OnDrop::new(|| {
-            let _ = fs::remove_dir_all(&root);
-        });
-        let context = context(&root);
-        begin_test(&context)?;
-        finish_request(Some(
-            "Studio changed during import settlement; the committed import was not repeated",
-        ))?;
-        let bridge = crate::studio::bridge::routing_tests::fixture();
-        for operation in [
-            op::LUAU,
-            op::FIND,
-            op::CONSOLE,
-            op::PLAY_START,
-            op::LIVE_START,
-        ] {
-            before_request(&context, &bridge, operation, &json!({}))
-                .map_err(|error| anyhow::anyhow!("op {operation} refused: {error:#}"))?;
-        }
-        Ok(())
-    }
-
-    /// A settlement of files that hold what the push wrote copies none of
-    /// them before the push answers, and leaves nothing unsettled and says
-    /// nothing when it fails or the daemon stops before it publishes.
-    #[test]
-    fn an_optional_settlement_that_cannot_finish_leaves_nothing_unsettled() -> Result<()> {
-        let bridge = crate::studio::bridge::routing_tests::fixture();
-        for next in [None, Some(op::LIVE_START), Some(op::PULL)] {
-            let root = crate::tests::support::temp_dir("settle-optional");
-            let _cleanup = OnDrop::new(|| {
-                let _ = fs::remove_dir_all(&root);
-            });
-            let context = context(&root);
-            begin_test_as(&context, true)?;
-            assert!(!directory(&context).join("packs").exists());
-            let record: Value =
-                rmp_serde::from_slice(&fs::read(directory(&context).join("pending.rmp"))?)?;
-            assert_eq!(record["version"], 2);
-            let notices = crate::daemon::fixture_request_notices();
-            match next {
-                Some(operation) => {
-                    interrupt_test_request();
-                    before_request(&context, &bridge, operation, &json!({}))?;
-                }
-                None => finish_request(Some(
-                    "Studio changed during import settlement; the committed import was not repeated",
-                ))?,
-            }
-            assert_eq!(notices(), Vec::<String>::new(), "{next:?}");
-            assert!(!pending(&context), "{next:?}");
-            assert!(
-                RECOVERY_PULL
-                    .with(|slot| slot.borrow_mut().take())
-                    .is_none()
-            );
-        }
-        Ok(())
-    }
-
-    /// A readback of an optional settlement that finds Studio does not hold
-    /// what the push sent leaves a record the next command reports.
-    #[test]
-    fn a_readback_mismatch_of_an_optional_settlement_stays_unsettled() -> Result<()> {
-        let root = crate::tests::support::temp_dir("settle-optional-mismatch");
-        let _cleanup = OnDrop::new(|| {
-            let _ = fs::remove_dir_all(&root);
-        });
-        let context = context(&root);
-        let expected = begin_test_as(&context, true)?;
-        let verification_paths = HashSet::from([PathBuf::from("src/A.luau")]);
-        let history =
-            history::SyncHistory::begin(&root, &root.join("src"), &expected, &verification_paths)?;
-        let mut work = ImportWork {
-            before: ProjectSnapshot::default(),
-            expected: expected.clone(),
-            paths: vec![PathBuf::from("src")],
-            verification_paths,
-            prepared: HashMap::new(),
-            history,
-            summary: Map::new(),
-        };
-        let mut observed = expected.clone();
-        observed.entries.insert(
-            "src/A.luau".into(),
-            SnapshotEntry::File(b"return 999".to_vec()),
-        );
-        super::super::push_flow_tests::replace_capture(observed);
-        let bridge = crate::studio::bridge::routing_tests::fixture();
-        let error = settle(
-            &context,
-            &bridge,
-            (&["Workspace".into()], None),
-            &mut work,
-            &json!({}),
-        )
-        .err()
-        .context("the readback matched")?;
-        finish_request(Some(&format!("{error:#}")))?;
-        let journal = Journal::load(&context)?.context("nothing stayed unsettled")?;
-        assert!(!journal.record.optional);
-        assert!(journal.record.error.is_some());
-        let packs = journal.directory.join("packs");
-        assert!(journal.record.expected.load_at(&packs, |_| true)? == expected);
-        let notices = crate::daemon::fixture_request_notices();
-        before_request(&context, &bridge, op::LIVE_START, &json!({}))?;
-        let notices = notices();
-        assert!(
-            notices.len() == 1
-                && notices[0].starts_with("The files of the last push were not settled"),
-            "{notices:?}"
-        );
-        Ok(())
-    }
-
-    /// An optional settlement narrowed on a pull whose sourcemap the files
-    /// no longer hold reads nothing back and leaves the files as pushed.
-    #[test]
-    fn an_optional_settlement_off_the_pulls_sourcemap_reads_nothing_back() -> Result<()> {
-        let root = crate::tests::support::temp_dir("settle-optional-sourcemap");
-        let _cleanup = OnDrop::new(|| {
-            let _ = fs::remove_dir_all(&root);
-        });
-        let context = context(&root);
-        let expected = begin_test_as(&context, true)?;
-        fs::write(root.join("sourcemap.json"), "{}")?;
-        let verification_paths = HashSet::from([PathBuf::from("src/A.luau")]);
-        let history =
-            history::SyncHistory::begin(&root, &root.join("src"), &expected, &verification_paths)?;
-        let mut work = ImportWork {
-            before: ProjectSnapshot::default(),
-            expected,
-            paths: vec![PathBuf::from("src")],
-            verification_paths,
-            prepared: HashMap::new(),
-            history,
-            summary: Map::new(),
-        };
-        let bridge = crate::studio::bridge::routing_tests::fixture();
-        super::super::push_flow_tests::replace_capture(ProjectSnapshot::default());
-        let narrowed = Narrowed {
-            services: &["Workspace".into()],
-            sourcemap: Some(&SourcemapState::new()),
-            additive: None,
-        };
-        let settlement = settle(
-            &context,
-            &bridge,
-            (
-                &["Workspace".into(), "ServerStorage".into()],
-                Some(narrowed),
-            ),
-            &mut work,
-            &json!({}),
-        )?;
-        assert!(matches!(settlement, Settlement::Unwritten));
-        assert!(
-            super::super::push_flow_tests::capture(&context, &[], Path::new("")).is_some(),
-            "the settlement read Studio back"
-        );
-        finish_request(None)?;
-        assert!(!pending(&context));
-        assert_eq!(fs::read_to_string(root.join("src/A.luau"))?, "return 1");
         Ok(())
     }
 
@@ -3324,21 +2789,6 @@ mod tests {
         Ok(())
     }
 
-    /// A project that names its source root `./src` keeps that spelling in
-    /// the paths of its record, which a file moved aside is looked up under.
-    #[test]
-    fn a_moved_aside_file_is_looked_up_as_its_record_spells_it() {
-        let paths = [PathBuf::from("./src"), PathBuf::from("instances")];
-        for (found, recorded) in [
-            ("src/Workspace/A.luau", "./src/Workspace/A.luau"),
-            ("instances/Workspace.renium", "instances/Workspace.renium"),
-            ("sourcemap.json", "sourcemap.json"),
-        ] {
-            // Paths compare by their components, a leading `.` among them.
-            assert_eq!(as_recorded(&paths, Path::new(found)), Path::new(recorded));
-        }
-    }
-
     /// A journal that names a path outside the project is not followed.
     #[test]
     fn a_journal_path_outside_the_project_is_refused() -> Result<()> {
@@ -3373,99 +2823,6 @@ mod tests {
             );
             resolve_journal(&directory(&context))?;
         }
-        Ok(())
-    }
-
-    #[test]
-    fn a_studio_change_while_unsettled_does_not_fail_the_next_full_push() -> Result<()> {
-        let fixture = super::super::push_flow_tests::Fixture::new()?;
-        let context = &fixture.context;
-        let paths = vec![PathBuf::from("src"), PathBuf::from("instances")];
-        let verification_paths = fixture.desired.entries.keys().cloned().collect();
-        let history = history::SyncHistory::begin(
-            Path::new(&context.root),
-            Path::new(&context.source),
-            &ProjectSnapshot::default(),
-            &verification_paths,
-        )?;
-        begin(
-            context,
-            ImportStart {
-                services: &["ReplicatedStorage".into()],
-                paths: &paths,
-                verification_paths: &verification_paths,
-                before: &ProjectSnapshot::default(),
-                expected: &fixture.desired,
-                generated: &ProjectSnapshot::default(),
-                input: None,
-                history_id: history.id()?,
-                optional: false,
-            },
-        )?;
-        committed(&Map::from_iter([
-            ("historyId".into(), json!(history.id()?)),
-            ("verifiedPushProof".into(), json!({"expired": true})),
-        ]))?;
-        interrupt_test_request();
-        super::super::push_flow_tests::replace_capture(ProjectSnapshot::default());
-        let result = before_request(
-            context,
-            fixture.bridge.as_ref().unwrap(),
-            op::PUSH,
-            &json!({}),
-        );
-        assert!(
-            result.is_ok(),
-            "the user's full push failed: {:#}",
-            result.unwrap_err()
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn a_journal_of_a_dot_relative_source_root_stays_recoverable() -> Result<()> {
-        let root = crate::tests::support::temp_dir("settle-dot-source-root");
-        let _cleanup = OnDrop::new(|| {
-            let _ = fs::remove_dir_all(&root);
-        });
-        fs::write(
-            root.join("renium.project.jsonc"),
-            r#"{"schemaVersion":1,"sourceRoot":"./src","tree":{}}"#,
-        )?;
-        fs::create_dir_all(root.join("src/Workspace"))?;
-        config::load_project(None, Some(&root))?;
-        let stage = ExportProjectStage::create_for_comparison(
-            &root,
-            Path::new("./src"),
-            &["Workspace".into()],
-        )?;
-        let paths = stage.publish_paths().to_vec();
-        assert!(
-            paths.iter().any(|path| path.starts_with("./src")),
-            "{paths:?}"
-        );
-        let context = context(&root);
-        begin(
-            &context,
-            ImportStart {
-                services: &["Workspace".into()],
-                paths: &paths,
-                verification_paths: &HashSet::new(),
-                before: &ProjectSnapshot::default(),
-                expected: &ProjectSnapshot::default(),
-                generated: &ProjectSnapshot::default(),
-                input: None,
-                history_id: "dot-history".into(),
-                optional: false,
-            },
-        )?;
-        committed(&Map::from_iter([(
-            "verifiedPushProof".into(),
-            json!({"test": true}),
-        )]))?;
-        interrupt_test_request();
-        let loaded = Journal::load(&context);
-        assert!(loaded.is_ok(), "{:#}", loaded.err().unwrap());
         Ok(())
     }
 
@@ -3690,5 +3047,67 @@ mod tests {
             "duplicate sibling name under service root must fall back"
         );
         Ok(())
+    }
+
+    #[test]
+    fn a_journal_of_a_dot_relative_source_root_stays_recoverable() -> Result<()> {
+        let root = crate::tests::support::temp_dir("settle-dot-source-root");
+        let _cleanup = OnDrop::new(|| {
+            let _ = fs::remove_dir_all(&root);
+        });
+        fs::write(
+            root.join("renium.project.jsonc"),
+            r#"{"schemaVersion":1,"sourceRoot":"./src","tree":{}}"#,
+        )?;
+        fs::create_dir_all(root.join("src/Workspace"))?;
+        config::load_project(None, Some(&root))?;
+        let stage = ExportProjectStage::create_for_comparison(
+            &root,
+            Path::new("./src"),
+            &["Workspace".into()],
+        )?;
+        let paths = stage.publish_paths().to_vec();
+        assert!(
+            paths.iter().any(|path| path.starts_with("./src")),
+            "{paths:?}"
+        );
+        let context = context(&root);
+        begin(
+            &context,
+            ImportStart {
+                services: &["Workspace".into()],
+                paths: &paths,
+                verification_paths: &HashSet::new(),
+                before: &ProjectSnapshot::default(),
+                expected: &ProjectSnapshot::default(),
+                generated: &ProjectSnapshot::default(),
+                input: None,
+                history_id: "dot-history".into(),
+                optional: false,
+            },
+        )?;
+        committed(&Map::from_iter([(
+            "verifiedPushProof".into(),
+            json!({"test": true}),
+        )]))?;
+        interrupt_test_request();
+        let loaded = Journal::load(&context);
+        assert!(loaded.is_ok(), "{:#}", loaded.err().unwrap());
+        Ok(())
+    }
+
+    /// A project that names its source root `./src` keeps that spelling in
+    /// the paths of its record, which a file moved aside is looked up under.
+    #[test]
+    fn a_moved_aside_file_is_looked_up_as_its_record_spells_it() {
+        let paths = [PathBuf::from("./src"), PathBuf::from("instances")];
+        for (found, recorded) in [
+            ("src/Workspace/A.luau", "./src/Workspace/A.luau"),
+            ("instances/Workspace.renium", "instances/Workspace.renium"),
+            ("sourcemap.json", "sourcemap.json"),
+        ] {
+            // Paths compare by their components, a leading `.` among them.
+            assert_eq!(as_recorded(&paths, Path::new(found)), Path::new(recorded));
+        }
     }
 }

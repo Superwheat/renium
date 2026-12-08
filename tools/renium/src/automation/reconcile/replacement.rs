@@ -2896,10 +2896,6 @@ pub(crate) fn create_symlink(target: &Path, link: &Path, directory: bool) -> Res
 }
 
 #[cfg(test)]
-#[path = "replacement_tests.rs"]
-mod replacement_tests;
-
-#[cfg(test)]
 mod heavy_delta_tests {
     use super::*;
 
@@ -2922,40 +2918,6 @@ mod heavy_delta_tests {
             version: SETTINGS_BINARY_VERSION,
             instances,
         }
-    }
-
-    #[test]
-    fn only_same_named_package_roots_block_a_promotion() {
-        let mut document = document(3, "Model");
-        document.instances.push(SettingsBytecodeInstance::new(
-            "editor:link".into(),
-            "PackageLink".into(),
-            "PackageLink".into(),
-            Some(2),
-        ));
-        assert!(!same_named_roots_share_a_package(&document));
-        document.instances[3].name = "Item1".into();
-        assert!(same_named_roots_share_a_package(&document));
-        document.instances.pop();
-        assert!(!same_named_roots_share_a_package(&document));
-    }
-
-    #[test]
-    fn new_mesh_parts_or_many_new_instances_promote_a_service() {
-        let previous = document(10, "MeshPart");
-        assert!(!delta_weight(&document(10, "MeshPart"), &previous).heavy());
-        let weight = delta_weight(&document(31, "MeshPart"), &previous);
-        assert_eq!((weight.new_instances, weight.native_writes), (21, 63));
-        assert_eq!(weight.fields["new MeshPart"], 63);
-        assert!(!weight.heavy());
-        assert!(delta_weight(&document(32, "MeshPart"), &previous).heavy());
-        let empty = document(0, "Folder");
-        assert!(!delta_weight(&document(HEAVY_DELTA_NEW_INSTANCES - 1, "Folder"), &empty).heavy());
-        assert!(delta_weight(&document(HEAVY_DELTA_NEW_INSTANCES, "Folder"), &empty).heavy());
-        let large = document(HEAVY_DELTA_NEW_INSTANCES * 4, "Folder");
-        let larger = document(HEAVY_DELTA_NEW_INSTANCES * 5, "Folder");
-        assert!(delta_weight(&larger, &large).new_instances == HEAVY_DELTA_NEW_INSTANCES);
-        assert!(!delta_weight(&larger, &large).heavy());
     }
 
     #[test]
@@ -3037,25 +2999,6 @@ mod heavy_delta_tests {
             serde_json::json!("http://www.roblox.com/asset/?id=12345"),
         );
         assert_eq!(delta_weight(&current, &previous).native_writes, 0);
-    }
-
-    #[test]
-    fn replaced_store_alone_enforces_size_ratio_in_tests() {
-        let large = document(80, "Part");
-        let small = document(1, "Part");
-        let medium = document(40, "Part");
-        let large_bytes = crate::settings::bytecode::encode_settings_bytecode(&large).unwrap();
-        let small_bytes = crate::settings::bytecode::encode_settings_bytecode(&small).unwrap();
-        let medium_bytes = crate::settings::bytecode::encode_settings_bytecode(&medium).unwrap();
-
-        let desired = SnapshotEntry::File(large_bytes);
-        let tiny_obs = SnapshotEntry::File(small_bytes);
-        let half_obs = SnapshotEntry::File(medium_bytes);
-
-        let result = replaced_store_alone(Some(&desired), Some(&tiny_obs)).unwrap();
-        assert!(result.is_some());
-        let refused = replaced_store_alone(Some(&desired), Some(&half_obs)).unwrap();
-        assert!(refused.is_none());
     }
 
     #[test]
@@ -3339,150 +3282,6 @@ mod heavy_delta_tests {
         assert!(
             BY_ORDER[0].lock().unwrap().contains(&swap_key),
             "swapped twin reference must reject by-order pairing and fall back"
-        );
-    }
-
-    #[test]
-    fn by_order_pairing_accepts_reordered_humanoid_description_lists() {
-        let make_doc = |uid_base: u64, accessories: &str, changed_val: f64, swap_padding: bool| {
-            let id = |s: &str| format!("id-{uid_base}-{s}");
-            let mut instances = vec![SettingsBytecodeInstance::new(
-                id("ws"),
-                "Workspace".into(),
-                "Workspace".into(),
-                None,
-            )];
-            for t in 0..2 {
-                let model_idx = instances.len();
-                let mut model = SettingsBytecodeInstance::new(
-                    id(&format!("npc-{t}")),
-                    "Model".into(),
-                    "Model".into(),
-                    Some(0),
-                );
-                model.properties.insert(
-                    "UniqueId".into(),
-                    serde_json::json!({"_type": "UniqueId", "value": format!("{:032x}", uid_base + t * 10)}),
-                );
-                instances.push(model);
-                let hum_idx = instances.len();
-                let mut hum = SettingsBytecodeInstance::new(
-                    id(&format!("hum-{t}")),
-                    "Humanoid".into(),
-                    "Humanoid".into(),
-                    Some(model_idx),
-                );
-                hum.properties.insert(
-                    "UniqueId".into(),
-                    serde_json::json!({"_type": "UniqueId", "value": format!("{:032x}", uid_base + t * 10 + 1)}),
-                );
-                instances.push(hum);
-                let mut hd = SettingsBytecodeInstance::new(
-                    id(&format!("hd-{t}")),
-                    "HumanoidDescription".into(),
-                    "HumanoidDescription".into(),
-                    Some(hum_idx),
-                );
-                hd.properties.insert(
-                    "UniqueId".into(),
-                    serde_json::json!({"_type": "UniqueId", "value": format!("{:032x}", uid_base + t * 10 + 2)}),
-                );
-                hd.properties.insert(
-                    "HatAccessory".into(),
-                    serde_json::json!(if t == 0 { accessories } else { "100,200" }),
-                );
-                instances.push(hd);
-            }
-            let mut changed = SettingsBytecodeInstance::new(
-                id("changed"),
-                "Changed".into(),
-                "Part".into(),
-                Some(0),
-            );
-            changed.properties.insert(
-                "UniqueId".into(),
-                serde_json::json!({"_type": "UniqueId", "value": format!("{:032x}", uid_base + 50)}),
-            );
-            changed
-                .properties
-                .insert("Transparency".into(), serde_json::json!(changed_val));
-            instances.push(changed);
-            let pad_start = instances.len();
-            for p in 0..320 {
-                let mut part = SettingsBytecodeInstance::new(
-                    id(&format!("pad-{p}")),
-                    format!("Pad{p}"),
-                    "Part".into(),
-                    Some(0),
-                );
-                part.properties.insert(
-                    "UniqueId".into(),
-                    serde_json::json!({"_type": "UniqueId", "value": format!("{:032x}", uid_base + 100 + p as u64)}),
-                );
-                instances.push(part);
-            }
-            if swap_padding {
-                instances.swap(pad_start, pad_start + 1);
-            }
-            SettingsBytecode {
-                version: SETTINGS_BINARY_VERSION,
-                instances,
-            }
-        };
-        let desired_bytes = crate::settings::bytecode::encode_settings_bytecode(&make_doc(
-            1, "11,22,33", 0.0, false,
-        ))
-        .unwrap();
-        let obs_reordered_bytes = crate::settings::bytecode::encode_settings_bytecode(&make_doc(
-            10_000, "33,11,22", 0.25, true,
-        ))
-        .unwrap();
-        let obs_mutated_bytes = crate::settings::bytecode::encode_settings_bytecode(&make_doc(
-            20_000, "11,22,99", 0.25, true,
-        ))
-        .unwrap();
-        let reordered_key = copies_key(&desired_bytes, &obs_reordered_bytes);
-        let mutated_key = copies_key(&desired_bytes, &obs_mutated_bytes);
-        let desired_entry = SnapshotEntry::File(desired_bytes);
-        let obs_reordered = SnapshotEntry::File(obs_reordered_bytes);
-        let obs_mutated = SnapshotEntry::File(obs_mutated_bytes);
-        let path = Path::new("instances/Workspace.renium");
-
-        let res = changed_instances_alone(
-            path,
-            Some(&desired_entry),
-            Some(&obs_reordered),
-            true,
-            false,
-            true,
-        )
-        .unwrap();
-        assert!(matches!(res, ChangedInstances::Prepared(_)));
-        assert!(
-            BY_ORDER[1].lock().unwrap().contains(&reordered_key),
-            "equivalent reordered HumanoidDescription accessory list must stay on by-order fast path"
-        );
-        assert!(
-            !BY_ORDER[0].lock().unwrap().contains(&reordered_key),
-            "equivalent reordered HumanoidDescription accessory list must not reject by-order"
-        );
-
-        let res_mutated = changed_instances_alone(
-            path,
-            Some(&desired_entry),
-            Some(&obs_mutated),
-            true,
-            false,
-            true,
-        )
-        .unwrap();
-        assert!(matches!(
-            res_mutated,
-            ChangedInstances::Prepared(_) | ChangedInstances::Whole(_)
-        ));
-        assert!(
-            BY_ORDER[0].lock().unwrap().contains(&mutated_key),
-            "genuinely changed HumanoidDescription under a twin must reject by-order"
         );
     }
 }

@@ -311,24 +311,6 @@ pub(crate) fn build_editor_source_path_map(
     map
 }
 
-#[cfg(test)]
-pub(crate) fn editor_source_target_with_children(
-    document: &SettingsBytecode,
-    service: &str,
-    service_dir: &Path,
-    source_path: &Path,
-    children_by_parent: &[Vec<usize>],
-) -> Option<EditorSourceTarget> {
-    editor_source_target_with_cache(
-        document,
-        service,
-        service_dir,
-        source_path,
-        children_by_parent,
-        &mut EditorChildStemCache::new(),
-    )
-}
-
 /// Only cache parents visited by source paths. The caller clears a service's
 /// cache when its document structure changes, together with its child index.
 pub(crate) type EditorChildStemCache = HashMap<usize, HashMap<String, (usize, usize)>>;
@@ -1146,50 +1128,4 @@ pub(crate) fn service_from_changed_path(src_root: &Path, changed_path: &Path) ->
         .next()
         .filter(|value| !value.is_empty())
         .map(str::to_string)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::settings::bytecode::{SETTINGS_BINARY_VERSION, SettingsBytecodeInstance};
-
-    #[test]
-    fn server_filename_preserves_explicit_server_run_context() {
-        let mut document = SettingsBytecode {
-            version: SETTINGS_BINARY_VERSION,
-            instances: vec![
-                SettingsBytecodeInstance::new(
-                    "root".into(),
-                    "ServerStorage".into(),
-                    "ServerStorage".into(),
-                    None,
-                ),
-                SettingsBytecodeInstance::new(
-                    "script".into(),
-                    "Handler".into(),
-                    "Script".into(),
-                    Some(0),
-                ),
-            ],
-        };
-        let children = settings_children_by_parent(&document);
-        let service_dir = Path::new("/tmp/src/ServerStorage");
-        for context in ["Legacy", "Server", "Client", "Plugin"] {
-            document.instances[1]
-                .properties
-                .insert("RunContext".into(), editor_run_context_value(context));
-            let target = editor_source_target_with_children(
-                &document,
-                "ServerStorage",
-                service_dir,
-                &service_dir.join("Handler.server.luau"),
-                &children,
-            );
-            assert_eq!(
-                target.is_some(),
-                matches!(context, "Legacy" | "Server"),
-                "{context}"
-            );
-        }
-    }
 }

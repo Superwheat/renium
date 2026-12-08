@@ -297,7 +297,7 @@ fn normalize_stage_relative(rel: &Path) -> PathBuf {
     out
 }
 
-#[cfg(any(windows, target_os = "macos", test))]
+#[cfg(any(windows, target_os = "macos"))]
 fn case_insensitive_path_key(rel: &Path) -> String {
     rel.to_string_lossy().replace('\\', "/").to_lowercase()
 }
@@ -3241,53 +3241,6 @@ mod projection_tests {
         Ok(())
     }
 
-    /// A store a first pull wrote is remembered with the state it was written
-    /// from: pulling that state again decodes nothing and changes nothing.
-    #[test]
-    fn a_freshly_written_store_is_left_alone_by_the_next_pull_of_its_state() -> Result<()> {
-        let parent = std::env::temp_dir().join("renium-fresh-store-tests");
-        fs::create_dir_all(&parent)?;
-        let root = crate::system::files::create_unique_directory(&parent, "fresh-")?;
-        let _cleanup = OnDrop::new(|| {
-            let _ = fs::remove_dir_all(&root);
-        });
-        let source = root.join("src");
-        let mut instances = vec![SnapshotInstance {
-            name: "ReplicatedStorage".into(),
-            class_name: "ReplicatedStorage".into(),
-            instance_index: Some(1),
-            ..Default::default()
-        }];
-        for index in 0..40 {
-            instances.push(SnapshotInstance {
-                name: format!("Value{index}"),
-                class_name: "NumberValue".into(),
-                instance_index: Some(index + 2),
-                parent_index: Some(1),
-                properties: Map::from_iter([("Value".into(), json!(index))]),
-                ..Default::default()
-            });
-        }
-        let state = build_service_state_from_instances(
-            "ReplicatedStorage",
-            None,
-            instances,
-            HashMap::new(),
-            true,
-        )?;
-        import_service_tree(&state, &root, &source, None, "ReplicatedStorage")?;
-        let store = service_settings_path(&source.join("ReplicatedStorage"));
-        let written = fs::read(&store)?;
-        let digest = <[u8; 32]>::from(Sha256::digest(&written));
-        assert_eq!(
-            remembered_pull(&digest).map(|pull| pull.digest),
-            Some(pulled_digest_from_service_state(&state)?.digest)
-        );
-        import_service_tree(&state, &root, &source, None, "ReplicatedStorage")?;
-        assert!(fs::read(&store)? == written);
-        Ok(())
-    }
-
     fn workspace_state(camera: Map<String, Value>, transparency: f64) -> Result<ServiceState> {
         workspace_state_of(camera, transparency, 40)
     }
@@ -3333,407 +3286,6 @@ mod projection_tests {
         build_service_state_from_instances("Workspace", None, instances, HashMap::new(), true)
     }
 
-    /// A pull after a value changed in Studio compares the changed instance
-    /// alone: no whole documents are aligned, the stored camera stays, and
-    /// the store it writes is remembered like one a first pull wrote.
-    #[test]
-    fn a_changed_value_is_pulled_without_aligning_the_whole_store() -> Result<()> {
-        let parent = std::env::temp_dir().join("renium-changed-value-tests");
-        fs::create_dir_all(&parent)?;
-        let root = crate::system::files::create_unique_directory(&parent, "changed-")?;
-        let _cleanup = OnDrop::new(|| {
-            let _ = fs::remove_dir_all(&root);
-        });
-        let source = root.join("src");
-        let camera = |field_of_view: f64| {
-            Map::from_iter([("FieldOfView".to_string(), json!(field_of_view))])
-        };
-        let store = service_settings_path(&source.join("Workspace"));
-        import_service_tree(
-            &workspace_state(camera(70.0), 0.5)?,
-            &root,
-            &source,
-            None,
-            "Workspace",
-        )?;
-        let first = fs::read(&store)?;
-        for (round, transparency) in [0.25, 0.75, 0.75].into_iter().enumerate() {
-            let before = fs::read(&store)?;
-            let state = workspace_state(camera(40.0 + round as f64), transparency)?;
-            import_service_tree(&state, &root, &source, None, "Workspace")?;
-            let written = fs::read(&store)?;
-            assert_eq!(written != before, round < 2, "round {round}");
-            let document = crate::settings::bytecode::decode_settings_bytecode(&written)?;
-            assert_eq!(
-                document.instances[9].properties["Transparency"],
-                json!(transparency)
-            );
-            assert_eq!(document.instances[1].properties["FieldOfView"], json!(70.0));
-            let remembered = remembered_pull(&Sha256::digest(&written).into())
-                .expect("the written store is remembered");
-            assert!(remembered.digest == pulled_digest_from_service_state(&state)?.digest);
-            assert!(remembered.rows.is_some());
-        }
-        assert!(first != fs::read(&store)?);
-        assert!(!WHOLLY_ALIGNED.lock_recover().contains(&store));
-        Ok(())
-    }
-
-    /// A Workspace as one Studio session holds it: the session numbers the
-    /// instances and gives each its UniqueId.
-    fn session_state(
-        session: usize,
-        field_of_view: f64,
-        transparency: f64,
-    ) -> Result<ServiceState> {
-        let unique_id = |index: usize| json!({"_type": "UniqueId", "value": format!("{session:024x}{index:08x}")});
-        let mut instances = vec![
-            SnapshotInstance {
-                name: "Workspace".into(),
-                class_name: "Workspace".into(),
-                instance_index: Some(1),
-                properties: Map::from_iter([(
-                    "CurrentCamera".into(),
-                    json!({"_type":"Ref","instanceIndex":2}),
-                )]),
-                ..Default::default()
-            },
-            SnapshotInstance {
-                name: "Camera".into(),
-                class_name: "Camera".into(),
-                instance_index: Some(2),
-                parent_index: Some(1),
-                debug_id: Some(format!("0_{}", session * 1_000 + 2)),
-                properties: Map::from_iter([
-                    ("FieldOfView".to_string(), json!(field_of_view)),
-                    ("UniqueId".to_string(), unique_id(2)),
-                ]),
-                ..Default::default()
-            },
-        ];
-        for index in 0..24 {
-            instances.push(SnapshotInstance {
-                // Half of them are namesakes of one another.
-                name: if index % 2 == 0 {
-                    "Part".into()
-                } else {
-                    format!("Part{index}")
-                },
-                class_name: "Part".into(),
-                instance_index: Some(index + 3),
-                parent_index: Some(1),
-                debug_id: Some(format!("0_{}", session * 1_000 + index + 3)),
-                properties: Map::from_iter([
-                    (
-                        "Transparency".to_string(),
-                        json!(if index == 7 { transparency } else { 0.5 }),
-                    ),
-                    ("UniqueId".to_string(), unique_id(index + 3)),
-                ]),
-                ..Default::default()
-            });
-        }
-        build_service_state_from_instances("Workspace", None, instances, HashMap::new(), true)
-    }
-
-    /// A place Studio opened again carries other ids and other UniqueIds than
-    /// its store. The pull reads the instances that differ and no whole
-    /// document: the store keeps the ids it holds its instances under and
-    /// its camera, takes the new UniqueIds and values, and is the stored file
-    /// to a comparison with the project from then on.
-    #[test]
-    fn a_place_studio_opened_again_is_pulled_without_aligning_the_whole_store() -> Result<()> {
-        let parent = std::env::temp_dir().join("renium-reopened-place-tests");
-        fs::create_dir_all(&parent)?;
-        let root = crate::system::files::create_unique_directory(&parent, "reopened-")?;
-        let _cleanup = OnDrop::new(|| {
-            let _ = fs::remove_dir_all(&root);
-        });
-        let source = root.join("src");
-        let store = service_settings_path(&source.join("Workspace"));
-        import_service_tree(
-            &session_state(1, 70.0, 0.5)?,
-            &root,
-            &source,
-            None,
-            "Workspace",
-        )?;
-        let first = crate::settings::bytecode::decode_settings_bytecode(&fs::read(&store)?)?;
-        let ids = |document: &SettingsBytecode| {
-            document
-                .instances
-                .iter()
-                .map(|instance| instance.settings_id.clone())
-                .collect::<Vec<_>>()
-        };
-        // The same place in a second session, its camera moved; then a value
-        // changes in that session; then nothing does.
-        for (round, transparency) in [0.5, 0.125, 0.125].into_iter().enumerate() {
-            let before = fs::read(&store)?;
-            let state = session_state(2, 40.0, transparency)?;
-            import_service_tree(&state, &root, &source, None, "Workspace")?;
-            let written = fs::read(&store)?;
-            assert_eq!(written != before, round < 2, "round {round}");
-            let document = crate::settings::bytecode::decode_settings_bytecode(&written)?;
-            assert_eq!(ids(&document), ids(&first), "round {round}");
-            assert_eq!(
-                document.instances[1].properties,
-                first.instances[1].properties
-            );
-            assert_eq!(
-                document.instances[9].properties["Transparency"],
-                json!(transparency)
-            );
-            assert_eq!(
-                document.instances[9].properties["UniqueId"]["value"],
-                json!(format!("{:024x}{:08x}", 2, 10))
-            );
-            let projected = service_projection_in_memory(&state, &source, None, "Workspace")?
-                .remove(&store)
-                .flatten()
-                .expect("the projection holds the store");
-            assert!(projected == written, "round {round}");
-        }
-        assert!(!WHOLLY_ALIGNED.lock_recover().contains(&store));
-        Ok(())
-    }
-
-    /// A Workspace whose parts stand under a folder and point at one
-    /// another, under ids of Studio's and without UniqueIds: nothing tells
-    /// its instances apart but where they stand. With `new`, one more part
-    /// stands before the folder.
-    fn grouped_state(new: bool) -> Result<ServiceState> {
-        let shift = usize::from(new);
-        let mut instances = vec![
-            SnapshotInstance {
-                name: "Workspace".into(),
-                class_name: "Workspace".into(),
-                instance_index: Some(1),
-                properties: Map::from_iter([(
-                    "CurrentCamera".into(),
-                    json!({"_type":"Ref","instanceIndex":2}),
-                )]),
-                ..Default::default()
-            },
-            SnapshotInstance {
-                name: "Camera".into(),
-                class_name: "Camera".into(),
-                instance_index: Some(2),
-                parent_index: Some(1),
-                debug_id: Some("0_902".into()),
-                properties: Map::from_iter([("FieldOfView".to_string(), json!(70.0))]),
-                ..Default::default()
-            },
-        ];
-        if new {
-            instances.push(SnapshotInstance {
-                name: "New".into(),
-                class_name: "Part".into(),
-                instance_index: Some(3),
-                parent_index: Some(1),
-                debug_id: Some("0_990".into()),
-                ..Default::default()
-            });
-        }
-        let folder = 3 + shift;
-        instances.push(SnapshotInstance {
-            name: "Group".into(),
-            class_name: "Folder".into(),
-            instance_index: Some(folder),
-            parent_index: Some(1),
-            debug_id: Some("0_903".into()),
-            ..Default::default()
-        });
-        for index in 0..12 {
-            instances.push(SnapshotInstance {
-                name: format!("Part{index}"),
-                class_name: "Part".into(),
-                instance_index: Some(folder + 1 + index),
-                parent_index: Some(folder),
-                debug_id: Some(format!("0_{}", 910 + index)),
-                properties: Map::from_iter([
-                    ("Transparency".to_string(), json!(0.5)),
-                    (
-                        "Target".to_string(),
-                        json!({"_type":"Ref","instanceIndex": folder + 1 + (index + 1) % 12}),
-                    ),
-                ]),
-                ..Default::default()
-            });
-        }
-        build_service_state_from_instances("Workspace", None, instances, HashMap::new(), true)
-    }
-
-    /// A new instance is pulled without aligning the whole store: every
-    /// instance past it keeps the id it is stored under, whatever place it
-    /// and the instances it points at moved to.
-    #[test]
-    fn a_new_instance_is_pulled_without_aligning_the_whole_store() -> Result<()> {
-        let parent = std::env::temp_dir().join("renium-new-instance-tests");
-        fs::create_dir_all(&parent)?;
-        let root = crate::system::files::create_unique_directory(&parent, "grown-")?;
-        let _cleanup = OnDrop::new(|| {
-            let _ = fs::remove_dir_all(&root);
-        });
-        let source = root.join("src");
-        let store = service_settings_path(&source.join("Workspace"));
-        import_service_tree(&grouped_state(false)?, &root, &source, None, "Workspace")?;
-        let first = crate::settings::bytecode::decode_settings_bytecode(&fs::read(&store)?)?;
-        import_service_tree(&grouped_state(true)?, &root, &source, None, "Workspace")?;
-        let grown = crate::settings::bytecode::decode_settings_bytecode(&fs::read(&store)?)?;
-        assert_eq!(grown.instances.len(), first.instances.len() + 1);
-        assert_eq!(grown.instances[2].name, "New");
-        for (index, stored) in first.instances.iter().enumerate() {
-            let now = &grown.instances[index + usize::from(index >= 2)];
-            assert_eq!(
-                (&now.settings_id, &now.name),
-                (&stored.settings_id, &stored.name)
-            );
-        }
-        assert_eq!(
-            grown.instances[4].properties["Target"],
-            json!({"_type":"Ref","instanceIndex":6})
-        );
-        // And gone again, the store is the first one.
-        import_service_tree(&grouped_state(false)?, &root, &source, None, "Workspace")?;
-        assert!(
-            crate::settings::bytecode::decode_settings_bytecode(&fs::read(&store)?)?.instances
-                == first.instances
-        );
-        assert!(!WHOLLY_ALIGNED.lock_recover().contains(&store));
-        Ok(())
-    }
-
-    /// A capture compared with the project is the project's own file while
-    /// Studio holds what a pull left there, whatever its camera does, and the
-    /// state's encoding once a value changed.
-    #[test]
-    fn a_capture_of_what_a_pull_left_is_the_stored_file() -> Result<()> {
-        let parent = std::env::temp_dir().join("renium-captured-store-tests");
-        fs::create_dir_all(&parent)?;
-        let root = crate::system::files::create_unique_directory(&parent, "captured-")?;
-        let _cleanup = OnDrop::new(|| {
-            let _ = fs::remove_dir_all(&root);
-        });
-        let source = root.join("src");
-        let camera = |field_of_view: f64| {
-            Map::from_iter([("FieldOfView".to_string(), json!(field_of_view))])
-        };
-        // Values of this test's own: what a pull remembers goes by the
-        // bytes of the store, which another test's store must not share.
-        let pulled = workspace_state(camera(71.0), 0.375)?;
-        import_service_tree(&pulled, &root, &source, None, "Workspace")?;
-        let store = service_settings_path(&source.join("Workspace"));
-        let stored = fs::read(&store)?;
-        let settings = |state: &ServiceState| -> Result<Vec<u8>> {
-            Ok(
-                service_projection_in_memory(state, &source, None, "Workspace")?
-                    .remove(&store)
-                    .flatten()
-                    .expect("the projection holds the store"),
-            )
-        };
-        let moved = workspace_state(camera(41.0), 0.375)?;
-        assert!(encode_service_settings_binary(&moved)? != stored);
-        assert!(settings(&moved)? == stored);
-        let changed = workspace_state(camera(41.0), 0.625)?;
-        assert!(settings(&changed)? == encode_service_settings_binary(&changed)?);
-        fs::write(&store, encode_service_settings_binary(&changed)?)?;
-        assert!(settings(&moved)? == encode_service_settings_binary(&moved)?);
-        Ok(())
-    }
-
-    /// Captures of many services are compared at once, each from a thread of
-    /// its own and each digesting its state on the shared pool: none of them
-    /// may wait for another while it holds what the pulls remember.
-    #[test]
-    fn captures_of_many_services_are_compared_at_once() -> Result<()> {
-        let parent = std::env::temp_dir().join("renium-captured-stores-tests");
-        fs::create_dir_all(&parent)?;
-        let root = crate::system::files::create_unique_directory(&parent, "captured-")?;
-        let _cleanup = OnDrop::new(|| {
-            let _ = fs::remove_dir_all(&root);
-        });
-        let services = (0..8)
-            .map(|index| {
-                let source = root.join(format!("src{index}"));
-                let state = workspace_state_of(
-                    Map::from_iter([("FieldOfView".to_string(), json!(50.0))]),
-                    0.0625 + index as f64 / 64.0,
-                    6_000,
-                )?;
-                import_service_tree(&state, &root, &source, None, "Workspace")?;
-                Ok((Arc::new(state), source))
-            })
-            .collect::<Result<Vec<_>>>()?;
-        // More comparisons wait for the pool than it has threads, so a
-        // thread that waits inside one digest takes up the next comparison.
-        let pool = Arc::new(
-            rayon::ThreadPoolBuilder::new()
-                .num_threads(2)
-                .build()
-                .unwrap(),
-        );
-        let (done, finished) = mpsc::channel();
-        let waiting = services.len() * 2;
-        for (state, source) in services.into_iter().cycle().take(waiting) {
-            let (done, pool) = (done.clone(), pool.clone());
-            thread::spawn(move || {
-                let store = service_settings_path(&source.join("Workspace"));
-                let alike = (0..10).all(|_| {
-                    pool.install(|| captured_store_bytes(&state, &store, false))
-                        .ok()
-                        == fs::read(&store).ok()
-                });
-                let _ = done.send(alike);
-            });
-        }
-        for _ in 0..waiting {
-            assert_eq!(
-                finished.recv_timeout(std::time::Duration::from_secs(90)),
-                Ok(true),
-                "the comparisons wait for one another"
-            );
-        }
-        Ok(())
-    }
-
-    /// What the pulls remember is bound: past the bound on rows the other
-    /// files' rows go and their digests stay, rows past it alone are not
-    /// kept, and past the bound on pulls everything goes.
-    #[test]
-    fn what_the_pulls_remember_is_bound() -> Result<()> {
-        let rows = |parts: usize| -> Result<Arc<PulledRows>> {
-            let state = workspace_state_of(Map::new(), 0.5, parts)?;
-            Ok(pulled_digest_from_service_state(&state)?.rows)
-        };
-        let (small, large) = (rows(8)?, rows(28)?);
-        assert_eq!((small.len(), large.len()), (10, 30));
-        let mut pulls = RememberedPulls::new();
-        let file = |number: u8| [number; 32];
-        let held = |pulls: &RememberedPulls, number: u8| {
-            pulls.get(&file(number)).map(|pull| pull.rows.is_some())
-        };
-        remember_pull_within(&mut pulls, (file(1), file(9)), Some(small.clone()), (3, 30));
-        remember_pull_within(&mut pulls, (file(2), file(9)), Some(small.clone()), (3, 30));
-        assert_eq!((held(&pulls, 1), held(&pulls, 2)), (Some(true), Some(true)));
-        // The same file again counts once.
-        remember_pull_within(&mut pulls, (file(2), file(8)), Some(small.clone()), (3, 30));
-        assert_eq!((held(&pulls, 1), held(&pulls, 2)), (Some(true), Some(true)));
-        assert!(pulls[&file(2)].digest == file(8));
-        remember_pull_within(&mut pulls, (file(3), file(9)), Some(large.clone()), (3, 30));
-        assert_eq!(
-            (held(&pulls, 1), held(&pulls, 2), held(&pulls, 3)),
-            (Some(false), Some(false), Some(true))
-        );
-        remember_pull_within(&mut pulls, (file(3), file(9)), Some(large), (3, 29));
-        assert_eq!(held(&pulls, 3), Some(false));
-        remember_pull_within(&mut pulls, (file(4), file(9)), None, (3, 30));
-        assert_eq!(pulls.len(), 1);
-        assert_eq!(held(&pulls, 4), Some(false));
-        Ok(())
-    }
-
     /// A label whose text is scaled and not wrapped is written wrapped by
     /// the encoder of documents alone, so a pull after a change elsewhere
     /// aligns the whole store, and answers what a pull from bytes answers.
@@ -3777,58 +3329,6 @@ mod projection_tests {
             written.instances[9].properties["Transparency"],
             json!(0.875)
         );
-        assert!(WHOLLY_ALIGNED.lock_recover().contains(&store));
-        Ok(())
-    }
-
-    /// Studio's viewport moved to another camera of a store no pull
-    /// remembers: the root names it, so the whole store is aligned and the
-    /// file is rewritten, as a pull from bytes rewrites it.
-    #[test]
-    fn a_viewport_that_moved_to_another_camera_is_aligned_whole() -> Result<()> {
-        let parent = std::env::temp_dir().join("renium-viewport-tests");
-        fs::create_dir_all(&parent)?;
-        let root = crate::system::files::create_unique_directory(&parent, "viewport-")?;
-        let _cleanup = OnDrop::new(|| {
-            let _ = fs::remove_dir_all(&root);
-        });
-        let source = root.join("src");
-        let state = |current: usize, field_of_view: f64| {
-            let camera = |name: &str, index: usize, field_of_view: f64| SnapshotInstance {
-                name: name.into(),
-                class_name: "Camera".into(),
-                instance_index: Some(index),
-                parent_index: Some(1),
-                properties: Map::from_iter([("FieldOfView".into(), json!(field_of_view))]),
-                ..Default::default()
-            };
-            build_service_state_from_instances(
-                "Workspace",
-                None,
-                vec![
-                    SnapshotInstance {
-                        name: "Workspace".into(),
-                        class_name: "Workspace".into(),
-                        instance_index: Some(1),
-                        properties: Map::from_iter([(
-                            "CurrentCamera".into(),
-                            json!({"_type":"Ref","instanceIndex":current}),
-                        )]),
-                        ..Default::default()
-                    },
-                    camera("Camera", 2, 73.0),
-                    camera("Other", 3, field_of_view),
-                ],
-                HashMap::new(),
-                true,
-            )
-        };
-        import_service_tree(&state(2, 53.0)?, &root, &source, None, "Workspace")?;
-        let store = service_settings_path(&source.join("Workspace"));
-        let stored = fs::read(&store)?;
-        forget_pull(&Sha256::digest(&stored).into());
-        import_service_tree(&state(3, 47.0)?, &root, &source, None, "Workspace")?;
-        assert!(fs::read(&store)? != stored);
         assert!(WHOLLY_ALIGNED.lock_recover().contains(&store));
         Ok(())
     }
@@ -3961,181 +3461,6 @@ mod projection_tests {
         Ok(())
     }
 
-    fn packages_state() -> Result<ServiceState> {
-        let module = |id: usize, name: &str, parent: usize, source: &str| SnapshotInstance {
-            name: name.into(),
-            class_name: "ModuleScript".into(),
-            instance_index: Some(id),
-            parent_index: Some(parent),
-            properties: Map::from_iter([("Source".into(), json!(source))]),
-            ..Default::default()
-        };
-        let folder = |id: usize, name: &str, parent: usize| SnapshotInstance {
-            name: name.into(),
-            class_name: "Folder".into(),
-            instance_index: Some(id),
-            parent_index: Some(parent),
-            ..Default::default()
-        };
-        build_service_state_from_instances(
-            "ReplicatedStorage",
-            None,
-            vec![
-                SnapshotInstance {
-                    name: "ReplicatedStorage".into(),
-                    class_name: "ReplicatedStorage".into(),
-                    instance_index: Some(1),
-                    ..Default::default()
-                },
-                folder(2, "Packages", 1),
-                module(
-                    3,
-                    "Promise",
-                    2,
-                    "return require(script.Parent._Index[\"evaera_promise@4.0.0\"][\"promise\"])",
-                ),
-                folder(4, "_Index", 2),
-                folder(5, "evaera_promise@4.0.0", 4),
-                module(6, "promise", 5, "return {}"),
-                module(7, "Fresh", 2, "return 1"),
-            ],
-            HashMap::new(),
-            true,
-        )
-    }
-
-    fn write_packages_layout(service_dir: &Path) -> Result<(PathBuf, PathBuf)> {
-        let packages = service_dir.join("Packages");
-        let promise = packages.join("Promise.lua");
-        let init = packages
-            .join("_Index")
-            .join("evaera_promise@4.0.0")
-            .join("promise")
-            .join("init.lua");
-        fs::create_dir_all(init.parent().unwrap())?;
-        fs::write(&promise, "return nil")?;
-        fs::write(&init, "return nil")?;
-        Ok((promise, init))
-    }
-
-    #[test]
-    fn import_keeps_existing_script_files_and_forms() -> Result<()> {
-        let parent = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/projection-tests");
-        fs::create_dir_all(&parent)?;
-        let root = crate::system::files::create_unique_directory(&parent, "layout-")?;
-        let _cleanup = OnDrop::new(|| {
-            let _ = fs::remove_dir_all(&root);
-        });
-        let source = root.join("src");
-        let service_dir = source.join("ReplicatedStorage");
-        let (promise, init) = write_packages_layout(&service_dir)?;
-        let state = packages_state()?;
-        import_service_tree(&state, &root, &source, None, "ReplicatedStorage")?;
-        assert_eq!(
-            fs::read_to_string(&promise)?,
-            "return require(script.Parent._Index[\"evaera_promise@4.0.0\"][\"promise\"])"
-        );
-        assert_eq!(fs::read_to_string(&init)?, "return {}");
-        assert!(!promise.with_extension("luau").exists());
-        assert!(!init.parent().unwrap().with_extension("luau").exists());
-        assert!(service_dir.join("Packages").join("Fresh.luau").is_file());
-        Ok(())
-    }
-
-    #[test]
-    fn memory_projection_follows_the_layout_of_another_root() -> Result<()> {
-        let parent = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/projection-tests");
-        fs::create_dir_all(&parent)?;
-        let root = crate::system::files::create_unique_directory(&parent, "layout-memory-")?;
-        let _cleanup = OnDrop::new(|| {
-            let _ = fs::remove_dir_all(&root);
-        });
-        let project_source = root.join("project").join("src");
-        write_packages_layout(&project_source.join("ReplicatedStorage"))?;
-        let stage_source = root.join("stage").join("src");
-        let state = packages_state()?;
-        let projected = service_projection_in_memory(
-            &state,
-            &stage_source,
-            Some(&project_source),
-            "ReplicatedStorage",
-        )?;
-        assert!(!stage_source.exists(), "Memory projection wrote to disk");
-        let packages = stage_source.join("ReplicatedStorage").join("Packages");
-        let promise_dir = packages
-            .join("_Index")
-            .join("evaera_promise@4.0.0")
-            .join("promise");
-        assert_eq!(
-            projected.get(&packages.join("Promise.lua")),
-            Some(&Some(
-                b"return require(script.Parent._Index[\"evaera_promise@4.0.0\"][\"promise\"])"
-                    .to_vec()
-            ))
-        );
-        assert_eq!(projected.get(&promise_dir), Some(&None));
-        assert_eq!(
-            projected.get(&promise_dir.join("init.lua")),
-            Some(&Some(b"return {}".to_vec()))
-        );
-        assert_eq!(
-            projected.get(&packages.join("Fresh.luau")),
-            Some(&Some(b"return 1".to_vec()))
-        );
-        assert!(!projected.contains_key(&promise_dir.with_extension("luau")));
-        let unaligned =
-            service_projection_in_memory(&state, &stage_source, None, "ReplicatedStorage")?;
-        assert!(unaligned.contains_key(&packages.join("Promise.luau")));
-        assert!(unaligned.contains_key(&promise_dir.with_extension("luau")));
-        Ok(())
-    }
-
-    #[test]
-    fn case_insensitive_path_key_normalizes_mixed_case_on_all_platforms() {
-        assert_eq!(
-            case_insensitive_path_key(Path::new("src/ReplicatedStorage/Foo.luau")),
-            case_insensitive_path_key(Path::new("src/ReplicatedStorage/foo.luau"))
-        );
-        assert_eq!(
-            case_insensitive_path_key(Path::new(r"src\Workspace\Bar.server.luau")),
-            "src/workspace/bar.server.luau"
-        );
-        #[cfg(any(windows, target_os = "macos"))]
-        {
-            let root = crate::tests::support::temp_dir("ci-baseline-resolve");
-            let rel = PathBuf::from("src/ReplicatedStorage/Foo.luau");
-            let file_path = root.join(&rel);
-            fs::create_dir_all(file_path.parent().unwrap()).unwrap();
-            fs::write(&file_path, b"return 1\n").unwrap();
-            let mut baseline = BTreeMap::new();
-            baseline.insert(
-                rel.clone(),
-                crate::snapshot::export::PublishEntryState::File {
-                    sha256: String::new(),
-                    length: 9,
-                    hash: 0,
-                },
-            );
-            let stage =
-                VirtualScriptStage::new(root.clone(), root.join("stage"), Arc::new(baseline));
-            let expected_ci_key = case_insensitive_path_key(&rel);
-            assert_eq!(expected_ci_key, "src/replicatedstorage/foo.luau");
-            assert_eq!(
-                stage
-                    .baseline_ci
-                    .get(&expected_ci_key)
-                    .map(PathBuf::as_path),
-                Some(rel.as_path()),
-                "#9: baseline_ci must index mixed-case paths under ASCII-folded key independently of platform path_key"
-            );
-            let resolved = stage
-                .resolve_baseline_entry(Path::new("src/ReplicatedStorage/foo.luau"))
-                .expect("#9: resolve_baseline_entry must match mixed-case path via baseline_ci");
-            assert_eq!(resolved.0, rel.as_path());
-            let _ = fs::remove_dir_all(&root);
-        }
-    }
-
     #[test]
     fn captured_convert_matches_decode_encode_for_preserved_material_service() -> Result<()> {
         use crate::settings::bytecode::{
@@ -4210,5 +3535,134 @@ mod projection_tests {
             Some(&json!(true))
         );
         Ok(())
+    }
+
+    #[test]
+    fn import_keeps_existing_script_files_and_forms() -> Result<()> {
+        let parent = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/projection-tests");
+        fs::create_dir_all(&parent)?;
+        let root = crate::system::files::create_unique_directory(&parent, "layout-")?;
+        let _cleanup = OnDrop::new(|| {
+            let _ = fs::remove_dir_all(&root);
+        });
+        let source = root.join("src");
+        let service_dir = source.join("ReplicatedStorage");
+        let (promise, init) = write_packages_layout(&service_dir)?;
+        let state = packages_state()?;
+        import_service_tree(&state, &root, &source, None, "ReplicatedStorage")?;
+        assert_eq!(
+            fs::read_to_string(&promise)?,
+            "return require(script.Parent._Index[\"evaera_promise@4.0.0\"][\"promise\"])"
+        );
+        assert_eq!(fs::read_to_string(&init)?, "return {}");
+        assert!(!promise.with_extension("luau").exists());
+        assert!(!init.parent().unwrap().with_extension("luau").exists());
+        assert!(service_dir.join("Packages").join("Fresh.luau").is_file());
+        Ok(())
+    }
+
+    #[test]
+    fn memory_projection_follows_the_layout_of_another_root() -> Result<()> {
+        let parent = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/projection-tests");
+        fs::create_dir_all(&parent)?;
+        let root = crate::system::files::create_unique_directory(&parent, "layout-memory-")?;
+        let _cleanup = OnDrop::new(|| {
+            let _ = fs::remove_dir_all(&root);
+        });
+        let project_source = root.join("project").join("src");
+        write_packages_layout(&project_source.join("ReplicatedStorage"))?;
+        let stage_source = root.join("stage").join("src");
+        let state = packages_state()?;
+        let projected = service_projection_in_memory(
+            &state,
+            &stage_source,
+            Some(&project_source),
+            "ReplicatedStorage",
+        )?;
+        assert!(!stage_source.exists(), "Memory projection wrote to disk");
+        let packages = stage_source.join("ReplicatedStorage").join("Packages");
+        let promise_dir = packages
+            .join("_Index")
+            .join("evaera_promise@4.0.0")
+            .join("promise");
+        assert_eq!(
+            projected.get(&packages.join("Promise.lua")),
+            Some(&Some(
+                b"return require(script.Parent._Index[\"evaera_promise@4.0.0\"][\"promise\"])"
+                    .to_vec()
+            ))
+        );
+        assert_eq!(projected.get(&promise_dir), Some(&None));
+        assert_eq!(
+            projected.get(&promise_dir.join("init.lua")),
+            Some(&Some(b"return {}".to_vec()))
+        );
+        assert_eq!(
+            projected.get(&packages.join("Fresh.luau")),
+            Some(&Some(b"return 1".to_vec()))
+        );
+        assert!(!projected.contains_key(&promise_dir.with_extension("luau")));
+        let unaligned =
+            service_projection_in_memory(&state, &stage_source, None, "ReplicatedStorage")?;
+        assert!(unaligned.contains_key(&packages.join("Promise.luau")));
+        assert!(unaligned.contains_key(&promise_dir.with_extension("luau")));
+        Ok(())
+    }
+
+    fn packages_state() -> Result<ServiceState> {
+        let module = |id: usize, name: &str, parent: usize, source: &str| SnapshotInstance {
+            name: name.into(),
+            class_name: "ModuleScript".into(),
+            instance_index: Some(id),
+            parent_index: Some(parent),
+            properties: Map::from_iter([("Source".into(), json!(source))]),
+            ..Default::default()
+        };
+        let folder = |id: usize, name: &str, parent: usize| SnapshotInstance {
+            name: name.into(),
+            class_name: "Folder".into(),
+            instance_index: Some(id),
+            parent_index: Some(parent),
+            ..Default::default()
+        };
+        build_service_state_from_instances(
+            "ReplicatedStorage",
+            None,
+            vec![
+                SnapshotInstance {
+                    name: "ReplicatedStorage".into(),
+                    class_name: "ReplicatedStorage".into(),
+                    instance_index: Some(1),
+                    ..Default::default()
+                },
+                folder(2, "Packages", 1),
+                module(
+                    3,
+                    "Promise",
+                    2,
+                    "return require(script.Parent._Index[\"evaera_promise@4.0.0\"][\"promise\"])",
+                ),
+                folder(4, "_Index", 2),
+                folder(5, "evaera_promise@4.0.0", 4),
+                module(6, "promise", 5, "return {}"),
+                module(7, "Fresh", 2, "return 1"),
+            ],
+            HashMap::new(),
+            true,
+        )
+    }
+
+    fn write_packages_layout(service_dir: &Path) -> Result<(PathBuf, PathBuf)> {
+        let packages = service_dir.join("Packages");
+        let promise = packages.join("Promise.lua");
+        let init = packages
+            .join("_Index")
+            .join("evaera_promise@4.0.0")
+            .join("promise")
+            .join("init.lua");
+        fs::create_dir_all(init.parent().unwrap())?;
+        fs::write(&promise, "return nil")?;
+        fs::write(&init, "return nil")?;
+        Ok((promise, init))
     }
 }

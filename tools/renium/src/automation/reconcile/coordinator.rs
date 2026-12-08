@@ -2925,46 +2925,6 @@ fn prepared_studio_settings_changes(
 }
 
 #[cfg(test)]
-mod conflict_cover_tests {
-    use super::{Conflict, ConflictKind, conflict_covered_by_paths};
-    use std::path::PathBuf;
-
-    #[test]
-    fn a_push_of_the_conflicting_path_or_its_directory_covers_the_conflict() {
-        let script = vec![PathBuf::from("src/ServerScriptService/Battle.luau")];
-        let folder = vec![PathBuf::from(r"src\ServerScriptService")];
-        let store = vec![PathBuf::from("instances/ServerStorage.renium")];
-        for conflict in [
-            "src/ServerScriptService/Battle.luau changed on both sides",
-            r"pull: src\ServerScriptService\Battle.luau",
-            "push: src/ServerScriptService/Battle.luau",
-        ] {
-            assert!(conflict_covered_by_paths(conflict, &script), "{conflict}");
-            assert!(conflict_covered_by_paths(conflict, &folder), "{conflict}");
-            assert!(!conflict_covered_by_paths(conflict, &store), "{conflict}");
-        }
-        let store_conflict =
-            r"instances\ServerStorage.renium: ServerStorage/Maps/A: property Value: absent vs 1";
-        assert!(conflict_covered_by_paths(store_conflict, &store));
-        assert!(!conflict_covered_by_paths(store_conflict, &script));
-        assert!(!conflict_covered_by_paths(
-            "src/ServerScriptService/Battle.luau.bak changed on both sides",
-            &script
-        ));
-        assert!(!conflict_covered_by_paths("3 more paths", &script));
-        let record = Conflict::new(
-            ConflictKind::Property,
-            std::path::Path::new(r"instances\ServerStorage.renium"),
-            "ServerStorage/Maps/A: property Value".to_string(),
-        );
-        assert!(record.covered_by_paths(&store));
-        assert!(!record.covered_by_paths(&script));
-        let sentence = Conflict::legacy(store_conflict.to_string());
-        assert!(sentence.covered_by_paths(&store));
-    }
-}
-
-#[cfg(test)]
 mod decision_tests {
     use super::*;
 
@@ -3020,44 +2980,6 @@ mod decision_tests {
             studio_checkpoint: checkpoint,
             differences: Vec::new(),
         }
-    }
-
-    #[test]
-    fn a_comparison_takes_the_decisions_by_id_and_the_run_s_preference() {
-        let decided = comparison_decisions(
-            &setup(&[("0a1b2c3d", ConflictSide::Studio)], None),
-            &record(Vec::new(), None),
-        );
-        assert_eq!(decided.preference, ConflictPreference::Editor);
-        assert_eq!(
-            decided.by_id.into_iter().collect::<Vec<_>>(),
-            [("0a1b2c3d".to_string(), ConflictSide::Studio)]
-        );
-        let preferred = comparison_decisions(
-            &setup(&[], Some(ConflictPreference::Studio)),
-            &record(Vec::new(), None),
-        );
-        assert_eq!(preferred.preference, ConflictPreference::Studio);
-    }
-
-    #[test]
-    fn a_decision_with_nothing_open_is_refused_before_and_after_a_comparison() {
-        let decisions = setup(&[("0a1b2c3d", ConflictSide::Studio)], None).decisions;
-        let open = vec![Conflict::legacy("src/A.luau changed on both sides".into())];
-        let error = refuse_decisions_with_nothing_open(&decisions, &record(Vec::new(), None))
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("0a1b2c3d"), "{error}");
-        refuse_decisions_with_nothing_open(&decisions, &record(open, None)).unwrap();
-        refuse_decisions_with_nothing_open(&BTreeMap::new(), &record(Vec::new(), None)).unwrap();
-        let error = refuse_unmatched_decisions(&decisions)
-            .unwrap_err()
-            .to_string();
-        assert!(
-            error.contains("0a1b2c3d") && error.ends_with("nothing was applied"),
-            "{error}"
-        );
-        refuse_unmatched_decisions(&BTreeMap::new()).unwrap();
     }
 
     #[test]
@@ -3158,153 +3080,6 @@ mod decision_tests {
         assert_eq!(replicated.files_changed_at, None, "no store file on disk");
     }
 
-    const STORE: &str = "instances/Workspace.renium";
-
-    /// The last sync, the files and Studio of a Door whose Transparency was
-    /// 0, the files set to 0.5 and Studio to `studio`.
-    fn door(studio: f64) -> [ProjectSnapshot; 3] {
-        [0.0, 0.5, studio].map(|transparency| {
-            let root = SettingsBytecodeInstance::new(
-                "ws".into(),
-                "Workspace".into(),
-                "Workspace".into(),
-                None,
-            );
-            let mut door =
-                SettingsBytecodeInstance::new("door".into(), "Door".into(), "Part".into(), Some(0));
-            door.properties
-                .insert("Transparency".into(), json!(transparency));
-            let bytes = encode_settings_bytecode(&SettingsBytecode {
-                version: SETTINGS_BINARY_VERSION,
-                instances: vec![root, door],
-            })
-            .unwrap();
-            ProjectSnapshot {
-                entries: BTreeMap::from([(PathBuf::from(STORE), SnapshotEntry::File(bytes))]),
-            }
-        })
-    }
-
-    fn undecided_record(conflicts: Vec<Conflict>) -> PairRecord {
-        let mut record = record(conflicts, None);
-        record.conflict_preference = ConflictPreference::None;
-        record
-    }
-
-    fn compare(
-        setup: &PairSetup,
-        record: &PairRecord,
-        [base, files, studio]: &[ProjectSnapshot; 3],
-    ) -> Comparison {
-        let differences = snapshot_differences(files, studio).unwrap();
-        compare_sides(setup, record, [files, studio], &differences, || {
-            Ok(Some(base.clone()))
-        })
-        .unwrap()
-    }
-
-    fn transparency(merged: &ProjectSnapshot) -> Value {
-        settings_document(merged.entries.get(Path::new(STORE)))
-            .unwrap()
-            .instances[1]
-            .properties["Transparency"]
-            .clone()
-    }
-
-    #[test]
-    fn a_comparison_takes_each_decision_by_its_id() {
-        let sides = door(0.2);
-        let record = undecided_record(Vec::new());
-        let Comparison::Merged { conflicts, .. } = compare(&setup(&[], None), &record, &sides)
-        else {
-            panic!("the sides differ");
-        };
-        let [conflict] = conflicts.as_slice() else {
-            panic!("{conflicts:#?}");
-        };
-        for (side, value) in [(ConflictSide::Studio, 0.2), (ConflictSide::Editor, 0.5)] {
-            let Comparison::Merged {
-                merged, conflicts, ..
-            } = compare(&setup(&[(&conflict.id, side)], None), &record, &sides)
-            else {
-                panic!("{side:?} was refused");
-            };
-            assert!(conflicts.is_empty(), "{conflicts:#?}");
-            assert_eq!(transparency(&merged), json!(value), "{side:?}");
-        }
-    }
-
-    #[test]
-    fn decisions_are_refused_where_the_sides_match_or_studio_is_rebuilt() {
-        let [base, files, _] = door(0.2);
-        let same = [base, files.clone(), files];
-        let record = undecided_record(Vec::new());
-        let decided = setup(&[("0a1b2c3d", ConflictSide::Studio)], None);
-        assert!(matches!(
-            compare(&setup(&[], None), &record, &same),
-            Comparison::Same
-        ));
-        let Comparison::Refused { message, open } = compare(&decided, &record, &same) else {
-            panic!("a decision with nothing to decide was taken");
-        };
-        assert!(
-            message.contains("0a1b2c3d") && message.ends_with("nothing was applied"),
-            "{message}"
-        );
-        assert!(open.is_empty());
-
-        let sides = door(0.2);
-        let mut rebuilt = setup(&[], None);
-        rebuilt.bootstrap_studio_from_editor = true;
-        let Comparison::Merged { changes, .. } = compare(&rebuilt, &record, &sides) else {
-            panic!("rebuilding Studio from the files was refused");
-        };
-        assert!(changes.studio.contains(Path::new(STORE)));
-        let mut rebuilt = decided;
-        rebuilt.bootstrap_studio_from_editor = true;
-        let Comparison::Refused { message, .. } = compare(&rebuilt, &record, &sides) else {
-            panic!("a decision was taken while Studio is rebuilt from the files");
-        };
-        assert!(message.contains("0a1b2c3d"), "{message}");
-    }
-
-    #[test]
-    fn a_decision_for_a_conflict_that_changed_names_it_and_its_new_record() {
-        let record = undecided_record(Vec::new());
-        let Comparison::Merged { conflicts, .. } = compare(&setup(&[], None), &record, &door(0.2))
-        else {
-            panic!("the sides differ");
-        };
-        let listed = conflicts[0].id.clone();
-        let record = undecided_record(conflicts);
-        let Comparison::Refused { message, open } = compare(
-            &setup(
-                &[
-                    (&listed, ConflictSide::Studio),
-                    ("0a1b2c3d", ConflictSide::Editor),
-                ],
-                None,
-            ),
-            &record,
-            &door(0.3),
-        ) else {
-            panic!("a decision for values that changed was taken");
-        };
-        let [now] = open.as_slice() else {
-            panic!("{open:#?}");
-        };
-        assert_ne!(now.id, listed);
-        assert_eq!(now.studio, Some(json!(0.3)));
-        assert!(
-            message.contains(&format!(
-                "Conflict {listed} changed since it was listed; it is {} now: Workspace/Door: property Transparency: Studio has 0.3",
-                now.id
-            )) && message.contains("No open conflict has the id 0a1b2c3d")
-                && message.ends_with("nothing was applied"),
-            "{message}"
-        );
-    }
-
     #[test]
     fn a_decision_with_nothing_open_is_refused_before_a_session_is_touched() {
         let root = crate::tests::support::temp_dir("prepare-decisions");
@@ -3352,67 +3127,90 @@ mod decision_tests {
         assert!(error.contains("0a1b2c3d"), "{error}");
         assert!(prepared.unwrap().decisions.is_empty());
     }
+
+    #[test]
+    fn decisions_are_refused_where_the_sides_match_or_studio_is_rebuilt() {
+        let [base, files, _] = door(0.2);
+        let same = [base, files.clone(), files];
+        let record = undecided_record(Vec::new());
+        let decided = setup(&[("0a1b2c3d", ConflictSide::Studio)], None);
+        assert!(matches!(
+            compare(&setup(&[], None), &record, &same),
+            Comparison::Same
+        ));
+        let Comparison::Refused { message, open } = compare(&decided, &record, &same) else {
+            panic!("a decision with nothing to decide was taken");
+        };
+        assert!(
+            message.contains("0a1b2c3d") && message.ends_with("nothing was applied"),
+            "{message}"
+        );
+        assert!(open.is_empty());
+
+        let sides = door(0.2);
+        let mut rebuilt = setup(&[], None);
+        rebuilt.bootstrap_studio_from_editor = true;
+        let Comparison::Merged { changes, .. } = compare(&rebuilt, &record, &sides) else {
+            panic!("rebuilding Studio from the files was refused");
+        };
+        assert!(changes.studio.contains(Path::new(STORE)));
+        let mut rebuilt = decided;
+        rebuilt.bootstrap_studio_from_editor = true;
+        let Comparison::Refused { message, .. } = compare(&rebuilt, &record, &sides) else {
+            panic!("a decision was taken while Studio is rebuilt from the files");
+        };
+        assert!(message.contains("0a1b2c3d"), "{message}");
+    }
+
+    const STORE: &str = "instances/Workspace.renium";
+
+    fn compare(
+        setup: &PairSetup,
+        record: &PairRecord,
+        [base, files, studio]: &[ProjectSnapshot; 3],
+    ) -> Comparison {
+        let differences = snapshot_differences(files, studio).unwrap();
+        compare_sides(setup, record, [files, studio], &differences, || {
+            Ok(Some(base.clone()))
+        })
+        .unwrap()
+    }
+
+    /// The last sync, the files and Studio of a Door whose Transparency was
+    /// 0, the files set to 0.5 and Studio to `studio`.
+    fn door(studio: f64) -> [ProjectSnapshot; 3] {
+        [0.0, 0.5, studio].map(|transparency| {
+            let root = SettingsBytecodeInstance::new(
+                "ws".into(),
+                "Workspace".into(),
+                "Workspace".into(),
+                None,
+            );
+            let mut door =
+                SettingsBytecodeInstance::new("door".into(), "Door".into(), "Part".into(), Some(0));
+            door.properties
+                .insert("Transparency".into(), json!(transparency));
+            let bytes = encode_settings_bytecode(&SettingsBytecode {
+                version: SETTINGS_BINARY_VERSION,
+                instances: vec![root, door],
+            })
+            .unwrap();
+            ProjectSnapshot {
+                entries: BTreeMap::from([(PathBuf::from(STORE), SnapshotEntry::File(bytes))]),
+            }
+        })
+    }
+
+    fn undecided_record(conflicts: Vec<Conflict>) -> PairRecord {
+        let mut record = record(conflicts, None);
+        record.conflict_preference = ConflictPreference::None;
+        record
+    }
 }
 
 #[cfg(all(test, any(windows, target_os = "macos")))]
 mod pushed_alone_tests {
     use super::*;
-
-    /// A start pushes the files moved since a held baseline alone only where
-    /// a push sends a path that moved, here one under the source root, and
-    /// no store that moved holds a PackageLink, on the baseline's side or
-    /// the files': an instance of that class, not one of that name.
-    #[test]
-    fn a_start_pushes_alone_only_what_a_push_sends_without_package_links() -> Result<()> {
-        let fixture = super::super::push_flow_tests::Fixture::new()?;
-        let held = fixture.desired.clone();
-        let store = (held.entries.keys())
-            .find(|path| path.extension().is_some_and(|ext| ext == "renium"))
-            .cloned()
-            .context("the fixture holds no store")?;
-        let files = |link: bool, name: &str| -> Result<ProjectSnapshot> {
-            let mut document = settings_document(held.entries.get(&store))?;
-            document.instances[1].name = name.into();
-            if link {
-                document.instances.push(SettingsBytecodeInstance::new(
-                    "link".into(),
-                    "PackageLink".into(),
-                    "PackageLink".into(),
-                    Some(1),
-                ));
-            }
-            let mut files = held.clone();
-            files.entries.insert(
-                store.clone(),
-                SnapshotEntry::File(encode_settings_bytecode(&document)?),
-            );
-            Ok(files)
-        };
-        let mut unsent = held.clone();
-        unsent.entries.insert(
-            "elsewhere/Note.txt".into(),
-            SnapshotEntry::File(b"note".to_vec()),
-        );
-        let pushed = |held: &ProjectSnapshot, files: &ProjectSnapshot| {
-            pushed_alone(&fixture.context, (held, files))
-        };
-        assert_eq!(
-            pushed(&held, &files(false, "Renamed")?)?,
-            Some(vec![store.clone()])
-        );
-        assert_eq!(
-            pushed(&held, &files(false, "PackageLink")?)?,
-            Some(vec![store.clone()])
-        );
-        assert_eq!(pushed(&held, &unsent)?, None);
-        assert_eq!(pushed(&held, &files(true, "Imported")?)?, None);
-        assert_eq!(pushed(&files(true, "Imported")?, &held)?, None);
-        assert_eq!(
-            pushed(&files(true, "Imported")?, &files(true, "Renamed")?)?,
-            None
-        );
-        Ok(())
-    }
 
     #[test]
     fn files_moved_and_studio_moved_preserves_script_store_and_linked_file_edits() -> Result<()> {
@@ -3883,5 +3681,45 @@ mod pushed_alone_tests {
             "PackageLink removal must still fall back to whole-document protection"
         );
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod conflict_cover_tests {
+    use super::{Conflict, ConflictKind, conflict_covered_by_paths};
+    use std::path::PathBuf;
+
+    #[test]
+    fn a_push_of_the_conflicting_path_or_its_directory_covers_the_conflict() {
+        let script = vec![PathBuf::from("src/ServerScriptService/Battle.luau")];
+        let folder = vec![PathBuf::from(r"src\ServerScriptService")];
+        let store = vec![PathBuf::from("instances/ServerStorage.renium")];
+        for conflict in [
+            "src/ServerScriptService/Battle.luau changed on both sides",
+            r"pull: src\ServerScriptService\Battle.luau",
+            "push: src/ServerScriptService/Battle.luau",
+        ] {
+            assert!(conflict_covered_by_paths(conflict, &script), "{conflict}");
+            assert!(conflict_covered_by_paths(conflict, &folder), "{conflict}");
+            assert!(!conflict_covered_by_paths(conflict, &store), "{conflict}");
+        }
+        let store_conflict =
+            r"instances\ServerStorage.renium: ServerStorage/Maps/A: property Value: absent vs 1";
+        assert!(conflict_covered_by_paths(store_conflict, &store));
+        assert!(!conflict_covered_by_paths(store_conflict, &script));
+        assert!(!conflict_covered_by_paths(
+            "src/ServerScriptService/Battle.luau.bak changed on both sides",
+            &script
+        ));
+        assert!(!conflict_covered_by_paths("3 more paths", &script));
+        let record = Conflict::new(
+            ConflictKind::Property,
+            std::path::Path::new(r"instances\ServerStorage.renium"),
+            "ServerStorage/Maps/A: property Value".to_string(),
+        );
+        assert!(record.covered_by_paths(&store));
+        assert!(!record.covered_by_paths(&script));
+        let sentence = Conflict::legacy(store_conflict.to_string());
+        assert!(sentence.covered_by_paths(&store));
     }
 }

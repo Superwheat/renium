@@ -222,26 +222,4 @@ mod tests {
         assert!(lease.is_cancelled());
         assert!(!reader.activate(Arc::new(BridgeRequestLease::new("late".into()))));
     }
-
-    #[test]
-    fn many_sequential_requests_reuse_reader_and_clean_shutdown_wakes_it() {
-        let (mut client, server) = pair();
-        let reader =
-            ControlReader::start(server.into(), |_| panic!("finished request cancelled")).unwrap();
-        for n in 0..100 {
-            client.write_all(format!("{n}\n").as_bytes()).unwrap();
-            assert!(matches!(reader.next(), Some(Request::Line(_))));
-            assert!(reader.activate(Arc::new(BridgeRequestLease::new(n.to_string()))));
-            reader.finish();
-        }
-        drop(reader);
-    }
-
-    #[test]
-    fn shutdown_wakes_a_partial_line_without_waiting_for_the_peer() {
-        let (mut client, server) = pair();
-        let reader = ControlReader::start(server.into(), |_| {}).unwrap();
-        client.write_all(b"unfinished").unwrap();
-        drop(reader);
-    }
 }

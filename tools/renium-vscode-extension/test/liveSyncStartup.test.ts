@@ -60,16 +60,6 @@ function fixture(options: { running?: boolean; unresolved?: boolean; fail?: stri
   return { flow, calls, waiting, release };
 }
 
-test("fresh and already-running Live Sync share startup without repeating pause or Studio start", async () => {
-  for (const running of [false, true]) {
-    const { flow, calls } = fixture({ running });
-    await flow.startLiveSync({ silent: true });
-    assert.deepEqual(calls, running ? ["daemon-on", "reconcile"] : ["serve", "daemon-paused", "reconcile", "runtime", "resume"]);
-    assert.equal(flow.liveSyncStartupInProgress, false);
-    assert.equal(flow.liveSyncStartupFilePauseHeld, false);
-  }
-});
-
 test("startup conflicts and failures stop sync without leaving file writes paused", async () => {
   for (const options of [{ unresolved: true }, { fail: "runtime" }, { fail: "reconcile" }]) {
     const { flow, calls } = fixture(options);
@@ -96,4 +86,14 @@ test("rapid duplicate starts coalesce and stopping during reconciliation cannot 
   assert.equal(flow.editorLiveSyncRuntimeEnabled, false);
   assert.equal(flow.daemonFileSyncEnabled, false);
   assert.equal(flow.liveSyncStartupFilePauseHeld, false);
+});
+
+test("fresh and already-running Live Sync share startup without repeating pause or Studio start", async () => {
+  for (const running of [false, true]) {
+    const { flow, calls } = fixture({ running });
+    await flow.startLiveSync({ silent: true });
+    assert.deepEqual(calls, running ? ["daemon-on", "reconcile"] : ["serve", "daemon-paused", "reconcile", "runtime", "resume"]);
+    assert.equal(flow.liveSyncStartupInProgress, false);
+    assert.equal(flow.liveSyncStartupFilePauseHeld, false);
+  }
 });

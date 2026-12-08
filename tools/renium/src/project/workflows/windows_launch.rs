@@ -831,44 +831,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn studio_launch_preserves_quoted_unicode_and_trailing_slash_arguments() {
-        for (argument, expected) in [
-            ("", "\"\""),
-            (
-                "C:\\places\\terrain test.rbxl",
-                "\"C:\\places\\terrain test.rbxl\"",
-            ),
-            ("雪.rbxl", "\"雪.rbxl\""),
-            ("a\\\"b\\", "\"a\\\\\\\"b\\\\\""),
-        ] {
-            let mut output = Vec::new();
-            append_argument(&mut output, OsStr::new(argument)).unwrap();
-            assert_eq!(String::from_utf16(&output).unwrap(), expected);
-        }
-        assert!(append_argument(&mut Vec::new(), OsStr::new("bad\0path")).is_err());
-    }
-
-    #[test]
-    fn unicode_environment_removes_scoped_variables_case_insensitively() {
-        let block = build_unicode_environment(
-            [
-                ("RENIUM_PLACE", "old.rbxl"),
-                ("renium_resource_lease", "lease-1"),
-                ("Path", "C:\\Windows"),
-                ("ALPHA", "1"),
-            ],
-            &["RENIUM_RESOURCE_LEASE", "RENIUM_PLACE"],
-        );
-        let decoded = String::from_utf16(&block).unwrap();
-        let entries: Vec<&str> = decoded
-            .split('\0')
-            .filter(|entry| !entry.is_empty())
-            .collect();
-        assert_eq!(entries, vec!["ALPHA=1", "Path=C:\\Windows"]);
-        assert!(block.ends_with(&[0, 0]));
-    }
-
-    #[test]
     fn launch_guard_policy_binary_passes() {
         use std::os::windows::process::CommandExt;
         let test_exe = Path::new(env!("OUT_DIR")).join("renium-launch-policy-test.exe");
@@ -938,6 +900,44 @@ mod tests {
                 symbol
             );
         }
+    }
+
+    #[test]
+    fn studio_launch_preserves_quoted_unicode_and_trailing_slash_arguments() {
+        for (argument, expected) in [
+            ("", "\"\""),
+            (
+                "C:\\places\\terrain test.rbxl",
+                "\"C:\\places\\terrain test.rbxl\"",
+            ),
+            ("雪.rbxl", "\"雪.rbxl\""),
+            ("a\\\"b\\", "\"a\\\\\\\"b\\\\\""),
+        ] {
+            let mut output = Vec::new();
+            append_argument(&mut output, OsStr::new(argument)).unwrap();
+            assert_eq!(String::from_utf16(&output).unwrap(), expected);
+        }
+        assert!(append_argument(&mut Vec::new(), OsStr::new("bad\0path")).is_err());
+    }
+
+    #[test]
+    fn unicode_environment_removes_scoped_variables_case_insensitively() {
+        let block = build_unicode_environment(
+            [
+                ("RENIUM_PLACE", "old.rbxl"),
+                ("renium_resource_lease", "lease-1"),
+                ("Path", "C:\\Windows"),
+                ("ALPHA", "1"),
+            ],
+            &["RENIUM_RESOURCE_LEASE", "RENIUM_PLACE"],
+        );
+        let decoded = String::from_utf16(&block).unwrap();
+        let entries: Vec<&str> = decoded
+            .split('\0')
+            .filter(|entry| !entry.is_empty())
+            .collect();
+        assert_eq!(entries, vec!["ALPHA=1", "Path=C:\\Windows"]);
+        assert!(block.ends_with(&[0, 0]));
     }
 
     #[test]

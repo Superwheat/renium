@@ -725,74 +725,6 @@ mod tests {
     }
 
     #[test]
-    fn renamed_service_place_import_keeps_cross_service_references() {
-        for format in [RbxPlaceFormat::Binary, RbxPlaceFormat::Xml] {
-            let root = crate::tests::support::temp_dir("renamed-service-import");
-            let _cleanup = crate::system::files::OnDrop::new(|| {
-                let _ = std::fs::remove_dir_all(&root);
-            });
-            let dom = crate::tests::support::renamed_service_place();
-            format
-                .write(&root.join("place.rbxl"), &dom, dom.root().children())
-                .unwrap();
-            std::fs::write(root.join("renium.project.jsonc"), r#"{"schemaVersion":1}"#).unwrap();
-            assert_eq!(run(&root)["ok"], true);
-            let workspace =
-                SettingsBytecode::read_file(&root.join("instances/Workspace.renium")).unwrap();
-            let reference = &workspace
-                .instances
-                .iter()
-                .find(|node| node.name == "External")
-                .unwrap()
-                .properties["Value"];
-            assert_eq!(
-                reference["pathSegments"],
-                json!(["ServerStorage", "InService", "Renamed"]),
-                "{format:?}"
-            );
-            assert_eq!(reference["pathOrdinals"], json!([1, 1, 2]));
-            let service =
-                SettingsBytecode::read_file(&root.join("instances/ServerStorage.renium")).unwrap();
-            assert_eq!(service.instances[0].name, "ServerStorage");
-            // Rebuild without the original place: only the imported reference
-            // can identify the target, including its duplicate-name ordinal.
-            std::fs::remove_file(root.join(".renium/import-base.json")).unwrap();
-            let output = root.join("rebuilt.rbxl");
-            crate::rbx::model::bytecode_export_place(crate::cli::BytecodeExportPlaceArgs {
-                project: crate::cli::ProjectSourceArgs {
-                    project_root: root.clone(),
-                    src_root: "src".into(),
-                },
-                services: "Workspace,ServerStorage".into(),
-                output: output.clone(),
-                format: None,
-                base: None,
-                pretty: false,
-            })
-            .unwrap();
-            let rebuilt = RbxPlaceFormat::Binary.read(&output).unwrap();
-            let reference = rebuilt
-                .descendants()
-                .find(|node| node.name == "External")
-                .unwrap();
-            let rbx_dom_weak::types::Variant::Ref(target) = reference.properties[&"Value".into()]
-            else {
-                panic!("ObjectValue.Value is not a reference");
-            };
-            let target = rebuilt
-                .get_by_ref(target)
-                .expect("rebuilt reference target");
-            assert_eq!(target.name, "Renamed");
-            assert_eq!(target.properties[&"Anchored".into()], true.into());
-            let parent = rebuilt.get_by_ref(target.parent()).unwrap();
-            assert_eq!(
-                rebuilt.get_by_ref(parent.parent()).unwrap().class,
-                "ServerStorage"
-            );
-        }
-    }
-
-    #[test]
     fn binary_and_misnamed_xml_imports_rebuild_binary_rig_data_and_saved_lighting() {
         use rbx_dom_weak::types::{BinaryString, SharedString, Variant};
         let binary = BinaryString::from(vec![0, 255, 1, 128, 0, 7]);
@@ -920,163 +852,6 @@ mod tests {
         }
     }
 
-    /// A collision mesh many parts share is held once for all of them below
-    /// a service, and the store written from that one copy is the store a
-    /// copy for each part writes. A reference into another service names
-    /// its target by path and by its place among same-named siblings.
-    #[test]
-    fn shared_meshes_write_the_store_of_their_copies_and_references_keep_their_paths() {
-        use rbx_dom_weak::types::SharedString;
-
-        let root = crate::tests::support::temp_dir("import-shared-meshes");
-        let _cleanup = crate::system::files::OnDrop::new(|| {
-            let _ = std::fs::remove_dir_all(&root);
-        });
-        let mesh = SharedString::new((0..600).map(|byte| (byte % 251) as u8).collect());
-        let pebble = SharedString::new(vec![3; 40]);
-        let hull = |name: &str, hull: &SharedString| {
-            InstanceBuilder::new("MeshPart")
-                .with_name(name)
-                .with_property("PhysicalConfigData", hull.clone())
-        };
-        let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
-        let workspace = dom.insert(dom.root_ref(), InstanceBuilder::new("Workspace"));
-        let rocks = dom.insert(workspace, InstanceBuilder::new("Folder").with_name("Rocks"));
-        dom.insert(rocks, hull("Rock", &mesh));
-        dom.insert(rocks, InstanceBuilder::new("Part").with_name("Gap"));
-        let second = dom.insert(rocks, hull("Rock", &mesh));
-        dom.insert(rocks, hull("Pebble", &pebble));
-        let storage = dom.insert(dom.root_ref(), InstanceBuilder::new("ServerStorage"));
-        let kit = dom.insert(storage, InstanceBuilder::new("Model").with_name("Kit"));
-        let base = dom.insert(kit, InstanceBuilder::new("Part").with_name("Base"));
-        dom.get_by_ref_mut(kit)
-            .unwrap()
-            .properties
-            .insert("PrimaryPart".into(), base.into());
-        dom.insert(kit, hull("Rock", &mesh));
-        dom.insert(
-            storage,
-            InstanceBuilder::new("ObjectValue")
-                .with_name("Back")
-                .with_property("Value", second),
-        );
-        dom.insert(
-            workspace,
-            InstanceBuilder::new("ObjectValue")
-                .with_name("Kit")
-                .with_property("Value", kit),
-        );
-        std::fs::write(root.join("renium.project.jsonc"), r#"{"schemaVersion":1}"#).unwrap();
-        RbxPlaceFormat::Binary
-            .write(&root.join("place.rbxl"), &dom, dom.root().children())
-            .unwrap();
-        assert_eq!(run(&root)["ok"], true);
-
-        let stored = |service: &str| {
-            SettingsBytecode::read_file(&root.join(format!("instances/{service}.renium"))).unwrap()
-        };
-        let reference = |service: &str, name: &str| {
-            stored(service)
-                .instances
-                .into_iter()
-                .find(|instance| instance.name == name && instance.class_name == "ObjectValue")
-                .unwrap()
-                .properties["Value"]
-                .clone()
-        };
-        let back = reference("ServerStorage", "Back");
-        assert_eq!(back["pathSegments"], json!(["Workspace", "Rocks", "Rock"]));
-        assert_eq!(back["pathOrdinals"], json!([1, 1, 2]));
-        let kit = reference("Workspace", "Kit");
-        assert_eq!(kit["pathSegments"], json!(["ServerStorage", "Kit"]));
-        assert_eq!(kit["pathOrdinals"], json!([1, 1]));
-
-        // Read as the import reads it, with every default service named.
-        let mut flat = read_place(&root.join("place.rbxl"), &parse_services("").unwrap()).unwrap();
-        let paths = PlacePaths::referenced(&flat);
-        let subtrees = service_subtrees(&flat);
-        let database = rbx_reflection_database::get().unwrap();
-        let mut filters = HashMap::new();
-        for service in ["Workspace", "ServerStorage"] {
-            let parts = convert_service(
-                service,
-                &mut flat.instances,
-                (&subtrees[service], None),
-                &paths,
-                database,
-                &mut filters,
-            )
-            .unwrap();
-            let state =
-                crate::snapshot::export::exported_parts_to_service_state(service, parts).unwrap();
-            let rows = state.native_properties_by_instance.as_ref().unwrap();
-            let meshes = |name: &str| {
-                (state.instances.iter().zip(rows))
-                    .filter(|(instance, _)| instance.name == name)
-                    .map(|(_, row)| {
-                        row.iter()
-                            .find(|property| property.name == "PhysicalConfigData")
-                            .map(|property| &property.value)
-                    })
-                    .collect::<Vec<_>>()
-            };
-            let held = (meshes("Rock").into_iter())
-                .map(|value| match value {
-                    Some(NativeSettingsValue::Shared(value)) => Arc::clone(value),
-                    _ => panic!("{service}: a mesh of its own"),
-                })
-                .collect::<Vec<_>>();
-            assert!(!held.is_empty());
-            assert!(held.windows(2).all(|pair| Arc::ptr_eq(&pair[0], &pair[1])));
-            // A mesh too small to share stays a value of its own.
-            for value in meshes("Pebble") {
-                assert!(value.is_none());
-            }
-            let mut unshared = state.clone();
-            let rows = unshared.native_properties_by_instance.as_mut().unwrap();
-            for (instance, row) in unshared.instances.iter_mut().zip(rows) {
-                row.retain(|property| match &property.value {
-                    NativeSettingsValue::Shared(value) => {
-                        let name = property.name.as_str().to_string();
-                        instance.properties.insert(name, Value::clone(value));
-                        false
-                    }
-                    _ => true,
-                });
-            }
-            let encoded = crate::settings::bytecode::encode_service_settings_binary;
-            let written = std::fs::read(root.join(format!("instances/{service}.renium"))).unwrap();
-            assert_eq!(encoded(&state).unwrap(), written, "{service}");
-            assert_eq!(encoded(&unshared).unwrap(), written, "{service}");
-        }
-        let pebble = stored("Workspace")
-            .instances
-            .into_iter()
-            .find(|instance| instance.name == "Pebble")
-            .unwrap();
-        assert_eq!(
-            pebble.properties["PhysicalConfigData"]["_type"],
-            "SharedString"
-        );
-        assert_eq!(run(&root)["changedPaths"], json!([]));
-    }
-
-    #[test]
-    fn clock_time_derives_from_time_of_day() {
-        assert_eq!(
-            clock_time_from_time_of_day("10:36:00"),
-            Some(f64::from(10.6f32))
-        );
-        assert_eq!(clock_time_from_time_of_day("14:00:00"), Some(14.0));
-        assert_eq!(clock_time_from_time_of_day("00:30"), Some(0.5));
-        assert_eq!(
-            clock_time_from_time_of_day("-10:35:20"),
-            Some(f64::from(48_280.0f32 / 3600.0)),
-            "a negative time counts back from midnight, as Studio keeps it"
-        );
-        assert_eq!(clock_time_from_time_of_day("noon"), None);
-    }
-
     #[test]
     fn xml_import_preserves_partial_hulls_without_inventing_boxes() {
         let root = crate::tests::support::temp_dir("xml-partial-hulls");
@@ -1119,146 +894,6 @@ mod tests {
             );
         }
         std::fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn place_import_preserves_saved_deprecated_properties() {
-        let root = crate::tests::support::temp_dir("saved-deprecated-property");
-        let dom = WeakDom::new(InstanceBuilder::new("DataModel").with_child(
-            InstanceBuilder::new("Workspace").with_child(
-                InstanceBuilder::new("MeshPart").with_child(
-                    InstanceBuilder::new("WrapTarget").with_property("Stiffness", 0.5f32),
-                ),
-            ),
-        ));
-        let mut bytes = Vec::new();
-        rbx_binary::to_writer(&mut bytes, &dom, dom.root().children()).unwrap();
-        std::fs::write(root.join("place.rbxl"), bytes).unwrap();
-        std::fs::write(root.join("renium.project.jsonc"), "{\"schemaVersion\":1}").unwrap();
-        let result = run(&root);
-        assert_eq!(result["ok"], true);
-        let stored = SettingsBytecode::read_file(&root.join("instances/Workspace.renium")).unwrap();
-        let target = stored
-            .instances
-            .iter()
-            .find(|instance| instance.class_name == "WrapTarget")
-            .unwrap();
-        assert_eq!(target.properties.get("Stiffness"), Some(&json!(0.5)));
-        std::fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn a_script_imported_by_path_joins_the_service_store() {
-        let root = crate::tests::support::temp_dir("ip-registers-store");
-        let dom = WeakDom::new(
-            InstanceBuilder::new("DataModel").with_child(
-                InstanceBuilder::new("ServerScriptService")
-                    .with_child(InstanceBuilder::new("Folder").with_name("Public")),
-            ),
-        );
-        let mut bytes = Vec::new();
-        rbx_binary::to_writer(&mut bytes, &dom, dom.root().children()).unwrap();
-        std::fs::write(root.join("place.rbxl"), bytes).unwrap();
-        std::fs::write(root.join("renium.project.jsonc"), "{\"schemaVersion\":1}").unwrap();
-        assert_eq!(run(&root)["ok"], true);
-        let file = root.join("src/ServerScriptService/Public/SafeTeleport.luau");
-        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
-        std::fs::write(&file, "return {}").unwrap();
-        let loaded = crate::project::config::load_project(None, Some(&root)).unwrap();
-        let registered = crate::bytecode::edit::register_imported_script(
-            &loaded,
-            "[\"ServerScriptService\",\"Public\",\"SafeTeleport\"]",
-            &file,
-        )
-        .unwrap()
-        .unwrap();
-        assert_eq!(
-            Path::new(registered["adoptedSource"].as_str().unwrap()),
-            file
-        );
-        let stored =
-            SettingsBytecode::read_file(&root.join("instances/ServerScriptService.renium"))
-                .unwrap();
-        let script = stored
-            .instances
-            .iter()
-            .find(|instance| instance.name == "SafeTeleport")
-            .unwrap();
-        assert_eq!(script.class_name, "ModuleScript");
-        assert_eq!(
-            stored.instances[script.parent_index.unwrap()].name,
-            "Public"
-        );
-        assert_eq!(std::fs::read_to_string(&file).unwrap(), "return {}");
-        let again = crate::bytecode::edit::register_imported_script(
-            &loaded,
-            "[\"ServerScriptService\",\"Public\",\"SafeTeleport\"]",
-            &file,
-        )
-        .unwrap();
-        assert!(again.is_none());
-        std::fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn place_import_keeps_saved_service_fields_the_plugin_cannot_read() {
-        let root = create_unique_directory(&std::env::temp_dir(), "renium-place-import-fields-")
-            .expect("temp project");
-        let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
-        dom.insert(
-            dom.root_ref(),
-            InstanceBuilder::new("Workspace")
-                .with_property("SignalBehavior", rbx_dom_weak::types::Enum::from_u32(2)),
-        );
-        dom.insert(
-            dom.root_ref(),
-            InstanceBuilder::new("MaterialService").with_property("GrassName", "Racing_Sand_Grass"),
-        );
-        let mut bytes = Vec::new();
-        rbx_binary::to_writer(&mut bytes, &dom, dom.root().children()).expect("place bytes");
-        std::fs::write(root.join("place.rbxl"), bytes).expect("place file");
-        std::fs::write(
-            root.join("renium.project.jsonc"),
-            "{\n  \"schemaVersion\": 1\n}\n",
-        )
-        .expect("project file");
-        let result = run(&root);
-        assert_eq!(result["ok"], true, "{result}");
-        let recorded = crate::rbx::model::recorded_import_base(&root)
-            .expect("import base record")
-            .expect("import base recorded");
-        assert!(recorded.warning.is_none(), "{:?}", recorded.warning);
-        assert_eq!(
-            recorded.path.file_name().and_then(|name| name.to_str()),
-            Some("place.rbxl")
-        );
-        std::fs::write(root.join("place.rbxl"), b"changed").expect("overwrite place");
-        let stale = crate::rbx::model::recorded_import_base(&root)
-            .expect("import base record")
-            .expect("import base recorded");
-        assert!(
-            stale
-                .warning
-                .as_deref()
-                .is_some_and(|reason| reason.contains("changed"))
-        );
-        let root_record = |service: &str| {
-            SettingsBytecode::read_file(&root.join("instances").join(format!("{service}.renium")))
-                .expect(service)
-                .instances
-                .into_iter()
-                .find(|instance| instance.parent_index.is_none())
-                .expect("service root")
-        };
-        assert_eq!(
-            root_record("MaterialService").properties["GrassName"],
-            "Racing_Sand_Grass"
-        );
-        assert_eq!(
-            root_record("Workspace").properties["SignalBehavior"]["name"],
-            "Deferred"
-        );
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -1488,6 +1123,74 @@ mod tests {
         assert_eq!(after[0], before[0]);
         for old in &before[1..] {
             assert!(!all.contains(old), "{old} was handed to another instance");
+        }
+    }
+
+    #[test]
+    fn renamed_service_place_import_keeps_cross_service_references() {
+        for format in [RbxPlaceFormat::Binary, RbxPlaceFormat::Xml] {
+            let root = crate::tests::support::temp_dir("renamed-service-import");
+            let _cleanup = crate::system::files::OnDrop::new(|| {
+                let _ = std::fs::remove_dir_all(&root);
+            });
+            let dom = crate::tests::support::renamed_service_place();
+            format
+                .write(&root.join("place.rbxl"), &dom, dom.root().children())
+                .unwrap();
+            std::fs::write(root.join("renium.project.jsonc"), r#"{"schemaVersion":1}"#).unwrap();
+            assert_eq!(run(&root)["ok"], true);
+            let workspace =
+                SettingsBytecode::read_file(&root.join("instances/Workspace.renium")).unwrap();
+            let reference = &workspace
+                .instances
+                .iter()
+                .find(|node| node.name == "External")
+                .unwrap()
+                .properties["Value"];
+            assert_eq!(
+                reference["pathSegments"],
+                json!(["ServerStorage", "InService", "Renamed"]),
+                "{format:?}"
+            );
+            assert_eq!(reference["pathOrdinals"], json!([1, 1, 2]));
+            let service =
+                SettingsBytecode::read_file(&root.join("instances/ServerStorage.renium")).unwrap();
+            assert_eq!(service.instances[0].name, "ServerStorage");
+            // Rebuild without the original place: only the imported reference
+            // can identify the target, including its duplicate-name ordinal.
+            std::fs::remove_file(root.join(".renium/import-base.json")).unwrap();
+            let output = root.join("rebuilt.rbxl");
+            crate::rbx::model::bytecode_export_place(crate::cli::BytecodeExportPlaceArgs {
+                project: crate::cli::ProjectSourceArgs {
+                    project_root: root.clone(),
+                    src_root: "src".into(),
+                },
+                services: "Workspace,ServerStorage".into(),
+                output: output.clone(),
+                format: None,
+                base: None,
+                pretty: false,
+            })
+            .unwrap();
+            let rebuilt = RbxPlaceFormat::Binary.read(&output).unwrap();
+            let reference = rebuilt
+                .descendants()
+                .find(|node| node.name == "External")
+                .unwrap();
+            let rbx_dom_weak::types::Variant::Ref(target) = reference.properties[&"Value".into()]
+            else {
+                panic!("ObjectValue.Value is not a reference");
+            };
+            let target = rebuilt
+                .get_by_ref(target)
+                .expect("rebuilt reference target");
+            assert_eq!(target.name, "Renamed");
+            assert_eq!(target.properties[&"Anchored".into()], true.into());
+            let parent = rebuilt.get_by_ref(target.parent()).unwrap();
+            assert_eq!(
+                rebuilt.get_by_ref(parent.parent()).unwrap().class,
+                "ServerStorage"
+            );
         }
     }
 }

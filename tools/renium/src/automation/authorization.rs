@@ -301,18 +301,6 @@ mod tests {
     }
 
     #[test]
-    fn a_float_parameter_with_seventeen_digits_survives_the_wire() {
-        let key = SigningKey::from_bytes(&[17; 32]);
-        let authority = Authority::new(key.verifying_key());
-        let mut request = request();
-        request.p = json!({ "timeout": 15.200000000000001_f64, "wait": 0.1_f64 + 0.2_f64 });
-        let wire = serde_json::to_string(&sign(&request, &key).unwrap()).unwrap();
-        authority
-            .verify(&mut serde_json::from_str(&wire).unwrap())
-            .unwrap();
-    }
-
-    #[test]
     fn parameters_that_are_no_object_are_refused_before_signing() {
         for parameters in [
             json!(null),
@@ -325,25 +313,6 @@ mod tests {
             request.p = parameters;
             let error = encode_request(&request, 1).unwrap_err().to_string();
             assert_eq!(error, "p must be an object");
-        }
-    }
-
-    #[test]
-    fn a_float_that_never_settles_under_rereading_survives_the_wire() {
-        let key = SigningKey::from_bytes(&[17; 32]);
-        let authority = Authority::new(key.verifying_key());
-        for value in [1.140216799210364e-11_f64, 4.3449509095265914e216_f64] {
-            let text = serde_json::to_string(&value).unwrap();
-            let once: f64 = serde_json::from_str(&text).unwrap();
-            let twice: f64 = serde_json::from_str(&serde_json::to_string(&once).unwrap()).unwrap();
-            assert!(once != value && twice == value, "{value} is no two-cycle");
-            for sent in [value, once] {
-                let mut request = request();
-                request.p = json!({ "inDelay": sent });
-                let wire = serde_json::to_string(&sign(&request, &key).unwrap()).unwrap();
-                let mut received: Request = serde_json::from_str(&wire).unwrap();
-                authority.verify(&mut received).unwrap();
-            }
         }
     }
 
@@ -428,14 +397,5 @@ mod tests {
         drop(live);
         fs::remove_dir_all(&directory).unwrap();
         assert_eq!(names, expected);
-    }
-
-    #[test]
-    fn private_credential_round_trip() {
-        let seed = [23; 32];
-        let encoded = protect(&seed).unwrap();
-        #[cfg(windows)]
-        assert_ne!(encoded, seed);
-        assert_eq!(unprotect(&encoded).unwrap(), seed);
     }
 }

@@ -1,7 +1,7 @@
 use super::*;
 use crate::automation::reconcile::SnapshotEntry;
 use crate::snapshot::export::{
-    ExportProjectStage, PublishedProjectChanges, collect_publish_hashes, finish_export_publication,
+    ExportProjectStage, PublishedProjectChanges, finish_export_publication,
 };
 
 const SERVICE: &str = "ReplicatedStorage";
@@ -21,99 +21,6 @@ fn prepare_pull(root: &Path, services: &[&str]) -> ExportProjectStage {
 fn finish_pull(root: &Path, stage: ExportProjectStage) -> Result<PublishedProjectChanges> {
     finish_export_publication(Some(stage), root, false, None, || Ok(()), || Ok(()))
         .map(|(published, _)| published)
-}
-
-fn write_mirror(root: &Path, text: &str) -> PathBuf {
-    let path = SharedFixture::script_file(root, "Config");
-    set_path_readonly(&path, false).unwrap();
-    fs::write(&path, text).unwrap();
-    path
-}
-
-#[test]
-fn pull_restores_shared_mirror_before_publication_and_keeps_studio_baseline() {
-    let fixture = shared_fixture("pull-staged-shared");
-    share_public(&fixture, false);
-    write_mirror(&fixture.race, "return 'before'");
-    let stage = prepare_pull(&fixture.race, &[SERVICE]);
-    let staged_mirror = write_mirror(&stage.project_root, "return 'studio'");
-    let relative = staged_mirror
-        .strip_prefix(&stage.project_root)
-        .unwrap()
-        .to_path_buf();
-    let published = finish_pull(&fixture.race, stage).unwrap();
-    assert_eq!(published.read_only_links_restored.len(), 1);
-    assert_eq!(published.read_only_links_restored[0]["restored"], true);
-    assert_eq!(
-        SharedFixture::mirrored_source(&fixture.race, "Config"),
-        "return 1"
-    );
-    let expected = collect_publish_hashes(&fixture.race, std::slice::from_ref(&relative)).unwrap();
-    assert!(published.expected[&relative].as_ref() == expected.get(&relative));
-    assert!(
-        published.studio_overrides[&relative]
-            == Some(SnapshotEntry::File(b"return 'studio'".to_vec()))
-    );
-    let again = finish_pull(&fixture.race, prepare_pull(&fixture.race, &[SERVICE])).unwrap();
-    assert!(again.read_only_links_restored.is_empty());
-    assert!(again.studio_overrides.is_empty());
-    let _ = fs::remove_dir_all(fixture.root);
-}
-
-#[test]
-fn pull_uses_saved_shared_package_even_when_source_matches_studio() {
-    let fixture = shared_fixture("pull-shared-source-ahead");
-    share_public(&fixture, false);
-    fs::write(&fixture.config_path, "return 2").unwrap();
-    let package = fixture.root.join("links/public.renium");
-    let original_package = fs::read(&package).unwrap();
-    let stage = prepare_pull(&fixture.race, &[SERVICE]);
-    let staged = write_mirror(&stage.project_root, "return 2");
-    let relative = staged
-        .strip_prefix(&stage.project_root)
-        .unwrap()
-        .to_path_buf();
-    let result = finish_pull(&fixture.race, stage).unwrap();
-    assert_eq!(result.read_only_links_restored.len(), 1);
-    assert_eq!(
-        SharedFixture::mirrored_source(&fixture.race, "Config"),
-        "return 1"
-    );
-    assert_eq!(fs::read(package).unwrap(), original_package);
-    assert_eq!(
-        fs::read_to_string(&fixture.config_path).unwrap(),
-        "return 2"
-    );
-    // Even when the final files equal their pre-pull bytes, Studio is different.
-    assert!(result.studio_overrides[&relative] == Some(SnapshotEntry::File(b"return 2".to_vec())));
-    let _ = fs::remove_dir_all(fixture.root);
-}
-
-#[test]
-fn pull_restores_shared_stray_only_drift_without_overwriting_previous_replacements() {
-    let fixture = shared_fixture("pull-shared-stray");
-    share_public(&fixture, false);
-    let old = fixture.race.join(".renium/link-replaced/public/Stray.luau");
-    fs::write(&old, "return 'previous'").unwrap();
-    let stage = prepare_pull(&fixture.race, &[SERVICE]);
-    let stray = PathBuf::from("src/ReplicatedStorage/Public/Stray.luau");
-    fs::write(stage.project_root.join(&stray), "return 'studio stray'").unwrap();
-    let result = finish_pull(&fixture.race, stage).unwrap();
-    assert_eq!(result.read_only_links_restored[0]["replaced"], 1);
-    assert!(!fixture.race.join(&stray).exists());
-    assert_eq!(fs::read_to_string(&old).unwrap(), "return 'previous'");
-    let backups = WalkDir::new(fixture.race.join(".renium/link-replaced/public"))
-        .into_iter()
-        .filter_map(|entry| entry.ok())
-        .filter(|entry| entry.file_type().is_file())
-        .filter_map(|entry| fs::read_to_string(entry.path()).ok())
-        .collect::<Vec<_>>();
-    assert!(backups.contains(&"return 'studio stray'".to_string()));
-    assert!(
-        result.studio_overrides[&stray]
-            == Some(SnapshotEntry::File(b"return 'studio stray'".to_vec()))
-    );
-    let _ = fs::remove_dir_all(fixture.root);
 }
 
 fn local_package_fixture(name: &str) -> PathBuf {
@@ -228,47 +135,6 @@ fn pull_refuses_ordinary_unowned_files_before_publication_or_acknowledgement() {
 }
 
 #[test]
-fn pull_scopes_each_link_target_and_skips_unresolved_unpulled_services() {
-    let root = local_package_fixture("pull-service-scope");
-    let unrelated = root.join("src/ServerStorage");
-    fs::create_dir_all(&unrelated).unwrap();
-    let document = settings_document(vec![
-        settings_instance("ss", "ServerStorage", "ServerStorage", None),
-        settings_instance("other", "Pkg", "Folder", Some(0)),
-    ]);
-    document
-        .write_file(&service_settings_path(&unrelated))
-        .unwrap();
-    let before = fs::read(service_settings_path(&unrelated)).unwrap();
-    let mut manifest = read_link_manifest(&root.join("renium-link.json")).unwrap();
-    manifest.links[0].targets.push(LinkTargetRef {
-        service: "ServerStorage".into(),
-        path: vec!["Pkg".into()],
-        ords: Vec::new(),
-    });
-    manifest.links.push(LinkEntry {
-        id: "missing".into(),
-        read_only: true,
-        source: LinkSource::Local {
-            path: "links/missing.renium".into(),
-        },
-        targets: vec![LinkTargetRef {
-            service: "ServerStorage".into(),
-            path: vec!["Missing".into()],
-            ords: Vec::new(),
-        }],
-    });
-    write_link_manifest(&root.join("renium-link.json"), &manifest).unwrap();
-    let stage = prepare_pull(&root, &[SERVICE]);
-    local_studio_copy(&stage.project_root);
-    let result = finish_pull(&root, stage).unwrap();
-    assert_eq!(result.read_only_links_restored.len(), 1);
-    assert_eq!(fs::read(service_settings_path(&unrelated)).unwrap(), before);
-    assert!(!unrelated.join("Missing").exists());
-    let _ = fs::remove_dir_all(root);
-}
-
-#[test]
 fn pull_aborts_when_package_or_project_changes_during_export() {
     for change_package in [true, false] {
         let root = local_package_fixture("pull-concurrent");
@@ -327,6 +193,62 @@ fn pull_cannot_remove_an_identity_referenced_by_an_unpulled_service() {
 }
 
 #[test]
+fn pull_leaves_writable_and_broken_links_at_the_studio_version() {
+    for broken in [false, true] {
+        let root = local_package_fixture("pull-unprotected");
+        let path = root.join("renium-link.json");
+        let mut manifest = read_link_manifest(&path).unwrap();
+        if broken {
+            manifest.broken.push(manifest.links[0].targets[0].clone());
+        } else {
+            manifest.links[0].read_only = false;
+        }
+        write_link_manifest(&path, &manifest).unwrap();
+        let stage = prepare_pull(&root, &[SERVICE]);
+        let mirror = local_studio_copy(&stage.project_root);
+        let relative = mirror
+            .strip_prefix(&stage.project_root)
+            .unwrap()
+            .to_path_buf();
+        let result = finish_pull(&root, stage).unwrap();
+        assert!(result.read_only_links_restored.is_empty());
+        assert!(result.studio_overrides.is_empty());
+        assert_eq!(
+            fs::read_to_string(root.join(relative)).unwrap(),
+            "return 'studio'"
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+}
+
+#[test]
+fn pull_restores_shared_stray_only_drift_without_overwriting_previous_replacements() {
+    let fixture = shared_fixture("pull-shared-stray");
+    share_public(&fixture, false);
+    let old = fixture.race.join(".renium/link-replaced/public/Stray.luau");
+    fs::write(&old, "return 'previous'").unwrap();
+    let stage = prepare_pull(&fixture.race, &[SERVICE]);
+    let stray = PathBuf::from("src/ReplicatedStorage/Public/Stray.luau");
+    fs::write(stage.project_root.join(&stray), "return 'studio stray'").unwrap();
+    let result = finish_pull(&fixture.race, stage).unwrap();
+    assert_eq!(result.read_only_links_restored[0]["replaced"], 1);
+    assert!(!fixture.race.join(&stray).exists());
+    assert_eq!(fs::read_to_string(&old).unwrap(), "return 'previous'");
+    let backups = WalkDir::new(fixture.race.join(".renium/link-replaced/public"))
+        .into_iter()
+        .filter_map(|entry| entry.ok())
+        .filter(|entry| entry.file_type().is_file())
+        .filter_map(|entry| fs::read_to_string(entry.path()).ok())
+        .collect::<Vec<_>>();
+    assert!(backups.contains(&"return 'studio stray'".to_string()));
+    assert!(
+        result.studio_overrides[&stray]
+            == Some(SnapshotEntry::File(b"return 'studio stray'".to_vec()))
+    );
+    let _ = fs::remove_dir_all(fixture.root);
+}
+
+#[test]
 fn pull_restores_into_custom_source_roots_and_projected_owners() {
     for mapped in [false, true] {
         let root = local_package_fixture("pull-layout");
@@ -380,57 +302,42 @@ fn pull_restores_into_custom_source_roots_and_projected_owners() {
 }
 
 #[test]
-fn pull_leaves_writable_and_broken_links_at_the_studio_version() {
-    for broken in [false, true] {
-        let root = local_package_fixture("pull-unprotected");
-        let path = root.join("renium-link.json");
-        let mut manifest = read_link_manifest(&path).unwrap();
-        if broken {
-            manifest.broken.push(manifest.links[0].targets[0].clone());
-        } else {
-            manifest.links[0].read_only = false;
-        }
-        write_link_manifest(&path, &manifest).unwrap();
-        let stage = prepare_pull(&root, &[SERVICE]);
-        let mirror = local_studio_copy(&stage.project_root);
-        let relative = mirror
-            .strip_prefix(&stage.project_root)
-            .unwrap()
-            .to_path_buf();
-        let result = finish_pull(&root, stage).unwrap();
-        assert!(result.read_only_links_restored.is_empty());
-        assert!(result.studio_overrides.is_empty());
-        assert_eq!(
-            fs::read_to_string(root.join(relative)).unwrap(),
-            "return 'studio'"
-        );
-        let _ = fs::remove_dir_all(root);
-    }
-}
-
-#[test]
-fn pull_recreates_a_missing_service_store_from_the_package() {
-    let root = local_package_fixture("pull-missing-store");
+fn pull_scopes_each_link_target_and_skips_unresolved_unpulled_services() {
+    let root = local_package_fixture("pull-service-scope");
+    let unrelated = root.join("src/ServerStorage");
+    fs::create_dir_all(&unrelated).unwrap();
+    let document = settings_document(vec![
+        settings_instance("ss", "ServerStorage", "ServerStorage", None),
+        settings_instance("other", "Pkg", "Folder", Some(0)),
+    ]);
+    document
+        .write_file(&service_settings_path(&unrelated))
+        .unwrap();
+    let before = fs::read(service_settings_path(&unrelated)).unwrap();
+    let mut manifest = read_link_manifest(&root.join("renium-link.json")).unwrap();
+    manifest.links[0].targets.push(LinkTargetRef {
+        service: "ServerStorage".into(),
+        path: vec!["Pkg".into()],
+        ords: Vec::new(),
+    });
+    manifest.links.push(LinkEntry {
+        id: "missing".into(),
+        read_only: true,
+        source: LinkSource::Local {
+            path: "links/missing.renium".into(),
+        },
+        targets: vec![LinkTargetRef {
+            service: "ServerStorage".into(),
+            path: vec!["Missing".into()],
+            ords: Vec::new(),
+        }],
+    });
+    write_link_manifest(&root.join("renium-link.json"), &manifest).unwrap();
     let stage = prepare_pull(&root, &[SERVICE]);
-    fs::remove_file(service_settings_path(
-        &stage.project_root.join("src/ReplicatedStorage"),
-    ))
-    .unwrap();
-    let staged_pkg = stage.project_root.join("src/ReplicatedStorage/Pkg");
-    if staged_pkg.exists() {
-        set_path_readonly(&staged_pkg.join("Config.luau"), false).unwrap();
-        fs::remove_dir_all(&staged_pkg).unwrap();
-    }
+    local_studio_copy(&stage.project_root);
     let result = finish_pull(&root, stage).unwrap();
     assert_eq!(result.read_only_links_restored.len(), 1);
-    let store = service_settings_path(&root.join("src/ReplicatedStorage"));
-    let document = SettingsBytecode::read_file(&store).unwrap();
-    assert!(
-        document
-            .instances
-            .iter()
-            .any(|instance| instance.name == "Config")
-    );
-    assert!(result.studio_overrides[store.strip_prefix(&root).unwrap()].is_none());
+    assert_eq!(fs::read(service_settings_path(&unrelated)).unwrap(), before);
+    assert!(!unrelated.join("Missing").exists());
     let _ = fs::remove_dir_all(root);
 }

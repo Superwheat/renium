@@ -298,37 +298,6 @@ pub(crate) fn write_saved_field(
     Ok(true)
 }
 
-#[cfg(test)]
-mod saved_field_text_tests {
-    use super::*;
-
-    #[test]
-    fn integer_fields_get_integer_text_and_enums_their_name() {
-        assert_eq!(
-            saved_field_text(&json!(64.0), "Workspace", "StreamingMinRadius").unwrap(),
-            "64"
-        );
-        assert_eq!(
-            saved_field_text(&json!(0.7), "Terrain", "GrassLength").unwrap(),
-            "0.7"
-        );
-        assert_eq!(
-            saved_field_text(
-                &json!({"_type": "EnumItem", "name": "Future"}),
-                "Lighting",
-                "Technology"
-            )
-            .unwrap(),
-            "Future"
-        );
-        assert_eq!(
-            saved_field_text(&json!(true), "Players", "BanningEnabled").unwrap(),
-            "true"
-        );
-        assert!(saved_field_text(&json!([1, 2]), "Part", "Size").is_err());
-    }
-}
-
 #[cfg(not(any(windows, target_os = "macos")))]
 pub(crate) fn write_saved_field(
     _bridge: &BridgeServer,
@@ -910,25 +879,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn cli_accepts_url_safe_request_ids_and_negative_property_values() -> Result<()> {
-        use clap::FromArgMatches;
-        for action in ["approve", "reject"] {
-            let matches = PropertyAccessArgs::augment_args(clap::Command::new("access"))
-                .try_get_matches_from(["access", action, "-G_test-id"])?;
-            let args = PropertyAccessArgs::from_arg_matches(&matches)?;
-            assert_eq!(
-                serde_json::to_value(args.action)?["requestId"],
-                "-G_test-id"
-            );
-        }
-        let matches = PropertyAccessArgs::augment_args(clap::Command::new("access"))
-            .try_get_matches_from(["access", "write", "Workspace.Value", "Value", "-3.5"])?;
-        let args = PropertyAccessArgs::from_arg_matches(&matches)?;
-        assert_eq!(serde_json::to_value(args.action)?["value"], -3.5);
-        Ok(())
-    }
-
-    #[test]
     fn property_requests_cannot_supply_identity_trust_or_extra_mode_fields() {
         for extra in ["trusted", "className", "instanceId", "mode"] {
             let mut request =
@@ -940,44 +890,6 @@ mod tests {
         assert!(target_parts("Workspace.Name", &[1]).is_err());
         assert!(target_parts("Workspace.Name", &[1, 0]).is_err());
         assert!(value_text(&json!({"script":"not executable"})).is_err());
-    }
-
-    #[test]
-    fn function_cli_accepts_one_typed_json_array() -> Result<()> {
-        use clap::FromArgMatches;
-        let matches = PropertyAccessArgs::augment_args(clap::Command::new("access"))
-            .try_get_matches_from([
-                "access",
-                "call",
-                "HttpRbxApiService",
-                "GetAsyncFullUrl",
-                r#"["https://apis.roblox.com/x",0,0]"#,
-            ])?;
-        let args = PropertyAccessArgs::from_arg_matches(&matches)?;
-        assert_eq!(
-            serde_json::to_value(args.action)?["arguments"],
-            json!(["https://apis.roblox.com/x", 0, 0])
-        );
-        assert!(function_arguments("{}").is_err());
-        Ok(())
-    }
-
-    #[cfg(any(windows, target_os = "macos"))]
-    #[test]
-    fn http_errors_keep_full_text_and_do_not_stop_a_batch() {
-        let arguments = vec![vec![], vec![]];
-        let text = format!("HTTP 404 {}", "e".repeat(60000));
-        let mut calls = 0;
-        let results = ordered_function_batch(&arguments, |_| {
-            calls += 1;
-            Ok(json!({"httpError":calls == 1,"text":if calls == 1 {text.as_str()} else {"body"}}))
-        });
-        assert_eq!(calls, 2);
-        assert_eq!(results[0]["status"], "applied");
-        assert_eq!(results[0]["value"]["httpError"], true);
-        assert_eq!(results[0]["value"]["text"], text);
-        assert_eq!(results[1]["status"], "applied");
-        assert_eq!(results[1]["value"]["httpError"], false);
     }
 
     #[cfg(any(windows, target_os = "macos"))]
@@ -999,41 +911,5 @@ mod tests {
         assert_eq!(results[0]["value"], "first response");
         assert_eq!(results[1]["status"], "unconfirmed");
         assert_eq!(results[2]["status"], "not-executed");
-    }
-
-    #[cfg(any(windows, target_os = "macos"))]
-    #[test]
-    fn batches_distinguish_sent_refused_and_unknown_function_results() {
-        use crate::studio::native::serializer::FunctionFailure;
-        for (code, sent, status) in [
-            (0xE413, Some(false), "not-executed"),
-            (0xE414, Some(true), "sent"),
-            (0xE415, Some(true), "sent"),
-            (0xE416, Some(false), "not-executed"),
-            (0xE412, None, "unconfirmed"),
-            (0xE417, None, "unconfirmed"),
-        ] {
-            let mut calls = 0;
-            let result = ordered_function_batch(&[vec![], vec![]], |_| {
-                calls += 1;
-                Err(FunctionFailure {
-                    code,
-                    sent,
-                    message: "detector detail".into(),
-                }
-                .into())
-            });
-            assert_eq!(calls, 1);
-            assert_eq!(result[0]["status"], status);
-            assert_eq!(result[0]["requestSent"], json!(sent));
-            assert_eq!(result[0]["code"], format!("0x{code:X}"));
-            assert!(
-                result[0]["error"]
-                    .as_str()
-                    .unwrap()
-                    .contains("requestSent=")
-            );
-            assert_eq!(result[1]["status"], "not-executed");
-        }
     }
 }

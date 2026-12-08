@@ -383,85 +383,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn command_lines_name_the_test_role() {
-        assert_eq!(
-            test_role_from_command_line(
-                r#""C:\Roblox\Versions\v\RobloxStudioBeta.exe" -task StartServer -studiotestservicemode -placeId 1"#
-            ),
-            Some(BRIDGE_ROLE_PLAY_SERVER)
-        );
-        assert_eq!(
-            test_role_from_command_line(
-                "RobloxStudioBeta.exe -task startclient -studiotestservicemode"
-            ),
-            Some(BRIDGE_ROLE_PLAY_CLIENT)
-        );
-        for edit in [
-            r#""C:\Roblox\RobloxStudioBeta.exe" -task EditFile -localPlaceFile "E:\a b\x.rbxl""#,
-            "RobloxStudioBeta.exe",
-            "RobloxStudioBeta.exe -task",
-            r#"RobloxStudioBeta.exe -localPlaceFile "E:\StartServer.rbxl""#,
-        ] {
-            assert_eq!(test_role_from_command_line(edit), None, "{edit}");
-        }
-    }
-
-    #[test]
-    fn mac_process_lines_keep_paths_and_roles() {
-        let mut table = parse_ps_processes(
-            "  1     0 /sbin/launchd\n\
-             500     1 /Applications/RobloxStudio.app/Contents/MacOS/RobloxStudio\n\
-             501   500 /Applications/RobloxStudio.app/Contents/MacOS/RobloxStudio\n\
-             502   501 /Applications/RobloxStudio.app/Contents/MacOS/RobloxStudio\n\
-             503     1 /usr/bin/grep\n\
-             504     1 /Applications/My Tools/RobloxStudio Notes\n",
-        );
-        apply_ps_command_lines(
-            &mut table,
-            "500 /Applications/RobloxStudio.app/Contents/MacOS/RobloxStudio roblox-studio:1+launchmode:edit\n\
-             501 /Applications/RobloxStudio.app/Contents/MacOS/RobloxStudio -task StartServer -studiotestservicemode\n\
-             502 /Applications/RobloxStudio.app/Contents/MacOS/RobloxStudio -task StartClient\n\
-             503 /usr/bin/grep -task StartServer\n",
-        );
-        assert_eq!(
-            table,
-            vec![
-                other(1, 0),
-                process(500, 1, None),
-                process(501, 500, Some(BRIDGE_ROLE_PLAY_SERVER)),
-                process(502, 501, Some(BRIDGE_ROLE_PLAY_CLIENT)),
-                other(503, 1),
-                other(504, 1),
-            ]
-        );
-        assert_eq!(
-            edit_window_pids(&table),
-            vec![500],
-            "a test server or client showing the place is not a window with it open"
-        );
-    }
-
-    #[test]
-    fn descendants_list_only_test_processes_of_that_window() {
-        let processes = [
-            other(4, 0),
-            process(10, 4, None),
-            process(11, 10, Some(BRIDGE_ROLE_PLAY_SERVER)),
-            process(12, 11, Some(BRIDGE_ROLE_PLAY_CLIENT)),
-            other(13, 10),
-            process(14, 13, Some(BRIDGE_ROLE_PLAY_CLIENT)),
-            process(15, 10, None),
-            process(20, 4, None),
-            process(21, 20, Some(BRIDGE_ROLE_PLAY_SERVER)),
-        ];
-        let mut found = test_descendants(&processes, 10);
-        found.sort_unstable();
-        assert_eq!(found, [11, 12, 14]);
-        assert_eq!(studio_descendants(&processes, 10).len(), 4);
-        assert_eq!(test_descendants(&processes, 20), [21]);
-    }
-
     fn client(role: &str, runtime: &str, pid: u32, launch_edit: &str) -> Value {
         json!({
             "role": role,
@@ -515,26 +436,6 @@ mod tests {
     }
 
     #[test]
-    fn a_connected_edit_runtime_or_edit_process_keeps_its_tests() {
-        let processes = [
-            process(11, 10, Some(BRIDGE_ROLE_PLAY_SERVER)),
-            process(12, 11, Some(BRIDGE_ROLE_PLAY_CLIENT)),
-            process(50, 1, Some(BRIDGE_ROLE_PLAY_SERVER)),
-        ];
-        let clients = [
-            client(BRIDGE_ROLE_EDIT, "edit-old", 99, ""),
-            client(BRIDGE_ROLE_PLAY_SERVER, "server-old", 11, "edit-old"),
-            client(BRIDGE_ROLE_PLAY_CLIENT, "client-old", 12, "edit-old"),
-            client(BRIDGE_ROLE_EDIT, "edit-in-50", 50, ""),
-        ];
-        assert!(orphan_test_processes(&processes, &clients).is_empty());
-        let unknown_parent = [process(60, 60, Some(BRIDGE_ROLE_PLAY_SERVER))];
-        assert_eq!(orphan_test_processes(&unknown_parent, &[]).len(), 1);
-        let edit_without_role = [process(70, 1, None), other(1, 0)];
-        assert!(orphan_test_processes(&edit_without_role, &[]).is_empty());
-    }
-
-    #[test]
     fn a_reused_parent_id_does_not_adopt_a_test_of_an_exited_window() {
         // The exited Edit window's id 10 now belongs to a WebView2 helper of a
         // newer Studio window.
@@ -554,6 +455,50 @@ mod tests {
         let mut adopted = processes.clone();
         adopted[2].parent_reused = false;
         assert!(orphan_test_processes(&adopted, &[]).is_empty());
+    }
+
+    #[test]
+    fn descendants_list_only_test_processes_of_that_window() {
+        let processes = [
+            other(4, 0),
+            process(10, 4, None),
+            process(11, 10, Some(BRIDGE_ROLE_PLAY_SERVER)),
+            process(12, 11, Some(BRIDGE_ROLE_PLAY_CLIENT)),
+            other(13, 10),
+            process(14, 13, Some(BRIDGE_ROLE_PLAY_CLIENT)),
+            process(15, 10, None),
+            process(20, 4, None),
+            process(21, 20, Some(BRIDGE_ROLE_PLAY_SERVER)),
+        ];
+        let mut found = test_descendants(&processes, 10);
+        found.sort_unstable();
+        assert_eq!(found, [11, 12, 14]);
+        assert_eq!(studio_descendants(&processes, 10).len(), 4);
+        assert_eq!(test_descendants(&processes, 20), [21]);
+    }
+
+    #[test]
+    fn command_lines_name_the_test_role() {
+        assert_eq!(
+            test_role_from_command_line(
+                r#""C:\Roblox\Versions\v\RobloxStudioBeta.exe" -task StartServer -studiotestservicemode -placeId 1"#
+            ),
+            Some(BRIDGE_ROLE_PLAY_SERVER)
+        );
+        assert_eq!(
+            test_role_from_command_line(
+                "RobloxStudioBeta.exe -task startclient -studiotestservicemode"
+            ),
+            Some(BRIDGE_ROLE_PLAY_CLIENT)
+        );
+        for edit in [
+            r#""C:\Roblox\RobloxStudioBeta.exe" -task EditFile -localPlaceFile "E:\a b\x.rbxl""#,
+            "RobloxStudioBeta.exe",
+            "RobloxStudioBeta.exe -task",
+            r#"RobloxStudioBeta.exe -localPlaceFile "E:\StartServer.rbxl""#,
+        ] {
+            assert_eq!(test_role_from_command_line(edit), None, "{edit}");
+        }
     }
 
     #[test]
@@ -582,23 +527,58 @@ mod tests {
         assert!(!same_place(&json!({}), &local));
     }
 
-    #[cfg(windows)]
     #[test]
-    fn reads_a_live_process_command_line() {
-        let command_line = crate::studio::performance::process_command_line(std::process::id())
-            .expect("own command line");
-        let executable = std::env::current_exe().unwrap();
-        let name = executable
-            .file_stem()
-            .unwrap()
-            .to_string_lossy()
-            .to_string();
-        assert!(command_line.contains(&name), "{command_line}");
-        assert!(
-            crate::studio::performance::process_entries()
-                .unwrap()
-                .iter()
-                .any(|entry| entry.pid == std::process::id() && !entry.studio)
+    fn a_connected_edit_runtime_or_edit_process_keeps_its_tests() {
+        let processes = [
+            process(11, 10, Some(BRIDGE_ROLE_PLAY_SERVER)),
+            process(12, 11, Some(BRIDGE_ROLE_PLAY_CLIENT)),
+            process(50, 1, Some(BRIDGE_ROLE_PLAY_SERVER)),
+        ];
+        let clients = [
+            client(BRIDGE_ROLE_EDIT, "edit-old", 99, ""),
+            client(BRIDGE_ROLE_PLAY_SERVER, "server-old", 11, "edit-old"),
+            client(BRIDGE_ROLE_PLAY_CLIENT, "client-old", 12, "edit-old"),
+            client(BRIDGE_ROLE_EDIT, "edit-in-50", 50, ""),
+        ];
+        assert!(orphan_test_processes(&processes, &clients).is_empty());
+        let unknown_parent = [process(60, 60, Some(BRIDGE_ROLE_PLAY_SERVER))];
+        assert_eq!(orphan_test_processes(&unknown_parent, &[]).len(), 1);
+        let edit_without_role = [process(70, 1, None), other(1, 0)];
+        assert!(orphan_test_processes(&edit_without_role, &[]).is_empty());
+    }
+
+    #[test]
+    fn mac_process_lines_keep_paths_and_roles() {
+        let mut table = parse_ps_processes(
+            "  1     0 /sbin/launchd\n\
+             500     1 /Applications/RobloxStudio.app/Contents/MacOS/RobloxStudio\n\
+             501   500 /Applications/RobloxStudio.app/Contents/MacOS/RobloxStudio\n\
+             502   501 /Applications/RobloxStudio.app/Contents/MacOS/RobloxStudio\n\
+             503     1 /usr/bin/grep\n\
+             504     1 /Applications/My Tools/RobloxStudio Notes\n",
+        );
+        apply_ps_command_lines(
+            &mut table,
+            "500 /Applications/RobloxStudio.app/Contents/MacOS/RobloxStudio roblox-studio:1+launchmode:edit\n\
+             501 /Applications/RobloxStudio.app/Contents/MacOS/RobloxStudio -task StartServer -studiotestservicemode\n\
+             502 /Applications/RobloxStudio.app/Contents/MacOS/RobloxStudio -task StartClient\n\
+             503 /usr/bin/grep -task StartServer\n",
+        );
+        assert_eq!(
+            table,
+            vec![
+                other(1, 0),
+                process(500, 1, None),
+                process(501, 500, Some(BRIDGE_ROLE_PLAY_SERVER)),
+                process(502, 501, Some(BRIDGE_ROLE_PLAY_CLIENT)),
+                other(503, 1),
+                other(504, 1),
+            ]
+        );
+        assert_eq!(
+            edit_window_pids(&table),
+            vec![500],
+            "a test server or client showing the place is not a window with it open"
         );
     }
 }

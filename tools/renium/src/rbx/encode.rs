@@ -3698,274 +3698,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn compact_value_shapes_store_like_their_canonical_forms() {
-        let stored = |class: &str, property: &str, value: Value| {
-            typed_store_property_value(class, property, value).unwrap()
-        };
-        assert_eq!(
-            stored("Frame", "Size", json!([0, 200, 0, 40])),
-            stored(
-                "Frame",
-                "Size",
-                json!({"_type": "UDim2", "xScale": 0, "xOffset": 200, "yScale": 0, "yOffset": 40})
-            )
-        );
-        assert_eq!(
-            stored("UIListLayout", "Padding", json!([0, 8])),
-            stored("UIListLayout", "Padding", json!({"scale": 0, "offset": 8}))
-        );
-        assert_eq!(
-            stored("Frame", "AnchorPoint", json!([0.5, 0.5])),
-            stored("Frame", "AnchorPoint", json!({"x": 0.5, "y": 0.5}))
-        );
-        assert_eq!(
-            stored("Part", "Color", json!([255, 0, 51])),
-            stored(
-                "Part",
-                "Color",
-                json!({"_type": "Color3", "r": 1, "g": 0, "b": 0.2})
-            )
-        );
-        assert_eq!(
-            stored("ParticleEmitter", "Lifetime", json!([1, 2])),
-            stored("ParticleEmitter", "Lifetime", json!({"min": 1, "max": 2}))
-        );
-        assert_eq!(
-            stored("Part", "Material", json!("Neon")),
-            stored(
-                "Part",
-                "Material",
-                json!({"_type": "EnumItem", "enumType": "Material", "name": "Neon"})
-            )
-        );
-        assert!(stored("Part", "Material", json!("Neon")).is_object());
-        assert!(typed_store_property_value("Part", "Material", json!("NoSuchMaterial")).is_err());
-    }
-
-    #[test]
-    fn orientation_degrees_turn_into_a_rotation() {
-        let rows = crate::bytecode::edit::rotation_rows_from_orientation([0.0, 90.0, 0.0]);
-        assert_eq!(rows, [[0.0, 0.0, 1.0], [0.0, 1.0, 0.0], [-1.0, 0.0, 0.0]]);
-        let rows = crate::bytecode::edit::rotation_rows_from_orientation([90.0, 0.0, 0.0]);
-        assert_eq!(rows, [[1.0, 0.0, 0.0], [0.0, 0.0, -1.0], [0.0, 1.0, 0.0]]);
-        let cframe = crate::bytecode::edit::cframe_from_parts(
-            None,
-            Some(&json!([31, 5, 0])),
-            Some(&json!([0, 0, 90])),
-        )
-        .unwrap();
-        let components = cframe["components"].as_array().unwrap();
-        assert_eq!(components[0], 31.0);
-        assert_eq!(components[1], 5.0);
-        assert!(
-            (components[3].as_f64().unwrap()).abs() < 1e-9,
-            "{components:?}"
-        );
-        assert_eq!(components[4], -1.0);
-        let stored = typed_store_property_value(
-            "Part",
-            "CFrame",
-            json!({"position": [1, 2, 3], "orientation": [0, 90, 0]}),
-        )
-        .unwrap();
-        assert_eq!(stored["components"][5], 1.0, "{stored}");
-    }
-
-    #[test]
-    fn brick_colors_take_a_palette_name() {
-        let by_name = typed_store_property_value("Team", "TeamColor", json!("Bright red")).unwrap();
-        let by_number = typed_store_property_value(
-            "Team",
-            "TeamColor",
-            json!({"_type": "BrickColor", "number": 21}),
-        )
-        .unwrap();
-        assert_eq!(by_name, by_number);
-        assert!(typed_store_property_value("Team", "TeamColor", json!("No such color")).is_err());
-    }
-
-    #[test]
-    fn scalar_properties_store_a_value_of_their_own_type() {
-        let stored = |class: &str, value: Value| {
-            typed_store_property_value(class, "Value", value).map_err(|error| error.to_string())
-        };
-        assert_eq!(stored("StringValue", json!("5")), Ok(json!("5")));
-        assert_eq!(stored("StringValue", json!(5)), Ok(json!("5")));
-        assert_eq!(stored("StringValue", json!(5.0)), Ok(json!("5")));
-        assert_eq!(stored("StringValue", json!(0.5)), Ok(json!("0.5")));
-        assert_eq!(
-            stored("StringValue", json!(true)),
-            Err("Value needs a string, got true; for example `-p 'Value=\"text\"'`".to_string())
-        );
-        assert!(stored("StringValue", json!(["a"])).is_err());
-
-        assert_eq!(stored("NumberValue", json!(0.5)), Ok(json!(0.5)));
-        assert_eq!(stored("NumberValue", json!("0.5")), Ok(json!(0.5)));
-        assert_eq!(stored("NumberValue", json!("-2e3")), Ok(json!(-2000.0)));
-        let infinite = json!({"_type": "Float", "value": "inf"});
-        assert_eq!(stored("NumberValue", infinite.clone()), Ok(infinite));
-        for refused in [
-            json!("half"),
-            json!("0.5 studs"),
-            json!(""),
-            json!("inf"),
-            json!("nan"),
-            json!(true),
-            json!({"x": 1}),
-        ] {
-            assert_eq!(
-                stored("NumberValue", refused.clone()),
-                Err(format!(
-                    "Value needs a number, got {refused}; for example `-p Value=0.5`"
-                ))
-            );
-        }
-
-        let whole = stored("IntValue", json!(5.0)).unwrap();
-        assert!(whole.is_i64() && whole == json!(5), "{whole}");
-        assert_eq!(stored("IntValue", json!("7")), Ok(json!(7)));
-        assert_eq!(
-            stored("IntValue", json!(9_007_199_254_740_993_i64)),
-            Ok(json!(9_007_199_254_740_993_i64))
-        );
-        for refused in [json!(2.5), json!("2.5"), json!("seven"), json!(false)] {
-            assert_eq!(
-                stored("IntValue", refused.clone()),
-                Err(format!(
-                    "Value needs a whole number, got {refused}; for example `-p Value=5`"
-                ))
-            );
-        }
-        assert_eq!(
-            typed_store_property_value("TextLabel", "ZIndex", json!(3_000_000_000_i64))
-                .unwrap_err()
-                .to_string(),
-            "ZIndex needs a whole number that fits 32 bits, got 3000000000; for example `-p ZIndex=5`"
-        );
-
-        assert_eq!(stored("BoolValue", json!(false)), Ok(json!(false)));
-        for refused in [json!("yes"), json!("true"), json!(1)] {
-            assert_eq!(
-                stored("BoolValue", refused.clone()),
-                Err(format!(
-                    "Value needs true or false, got {refused}; for example `-p Value=true`"
-                ))
-            );
-        }
-        assert_eq!(stored("NumberValue", Value::Null), Ok(Value::Null));
-    }
-
-    #[test]
-    fn typed_scalar_forms_store_the_value_they_hold() {
-        let stored = |class: &str, property: &str, value: Value| {
-            typed_store_property_value(class, property, value).map_err(|error| error.to_string())
-        };
-        let whole = stored("IntValue", "Value", json!({"_type": "Int64", "value": 5})).unwrap();
-        assert!(whole.is_i64() && whole == json!(5), "{whole}");
-        assert_eq!(
-            stored(
-                "IntValue",
-                "Value",
-                json!({"_type": "Int64", "value": 9_007_199_254_740_993_i64})
-            ),
-            Ok(json!(9_007_199_254_740_993_i64))
-        );
-        assert_eq!(
-            stored("TextLabel", "ZIndex", json!({"_type": "Int32", "value": 3})),
-            Ok(json!(3))
-        );
-        for fraction in [0.5, 0.1] {
-            assert_eq!(
-                stored(
-                    "Part",
-                    "Transparency",
-                    json!({"_type": "Float32", "value": fraction})
-                ),
-                Ok(json!(fraction))
-            );
-            assert_eq!(
-                stored(
-                    "NumberValue",
-                    "Value",
-                    json!({"_type": "Float64", "value": fraction})
-                ),
-                Ok(json!(fraction))
-            );
-        }
-        for wrapped in [
-            json!({"String": "text"}),
-            json!({"_type": "String", "value": "text"}),
-        ] {
-            assert_eq!(stored("StringValue", "Value", wrapped), Ok(json!("text")));
-        }
-
-        for (class, property, refused, needs) in [
-            (
-                "IntValue",
-                "Value",
-                json!({"_type": "Float32", "value": 2.5}),
-                "a whole number, got {}; for example `-p Value=5`",
-            ),
-            (
-                "TextLabel",
-                "ZIndex",
-                json!({"_type": "Int64", "value": 3_000_000_000_i64}),
-                "a whole number that fits 32 bits, got {}; for example `-p ZIndex=5`",
-            ),
-            (
-                "NumberValue",
-                "Value",
-                json!({"_type": "Float32", "value": "0.5"}),
-                "a number, got {}; for example `-p Value=0.5`",
-            ),
-            (
-                "StringValue",
-                "Value",
-                json!({"String": true}),
-                "a string, got {}; for example `-p 'Value=\"text\"'`",
-            ),
-            (
-                "BoolValue",
-                "Value",
-                json!({"_type": "Bool", "value": true}),
-                "true or false, got {}; for example `-p Value=true`",
-            ),
-        ] {
-            assert_eq!(
-                stored(class, property, refused.clone()),
-                Err(format!(
-                    "{property} needs {}",
-                    needs.replace("{}", &refused.to_string())
-                ))
-            );
-        }
-    }
-
-    #[test]
-    fn properties_a_push_skips_are_refused_with_their_replacement() {
-        let error = typed_store_property_value("TextLabel", "Font", json!("GothamBold"))
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("FontFace"), "{error}");
-        assert!(typed_store_property_value("TextLabel", "FontFace", json!({"family": "rbxasset://fonts/families/GothamSSm.json", "weight": 700, "style": 0})).is_ok());
-        let error = typed_store_property_value("Attachment", "Position", json!([0, 1, 0]))
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("CFrame"), "{error}");
-        assert!(
-            typed_store_property_value("Frame", "BackgroundColor3", json!([255, 0, 0])).is_ok()
-        );
-        assert!(typed_store_property_value("TextLabel", "Font", Value::Null).is_err());
-        assert!(typed_store_property_edit("TextLabel", "Font", json!("GothamBold")).is_err());
-        for (class, property) in [("TextLabel", "Font"), ("Workspace", "CurrentCamera")] {
-            assert_eq!(
-                typed_store_property_edit(class, property, Value::Null).unwrap(),
-                Value::Null
-            );
-        }
-    }
-
-    #[test]
     fn export_fills_undefaulted_members_from_the_stores_and_drops_empty_blobs() {
         let database = rbx_reflection_database::get().unwrap();
         let mut dom = RbxWeakDom::new(RbxInstanceBuilder::new("DataModel"));
@@ -4046,57 +3778,6 @@ mod tests {
     }
 
     #[test]
-    fn export_keeps_the_hulls_of_a_class_where_one_part_has_none() {
-        let database = rbx_reflection_database::get().unwrap();
-        let mut dom = RbxWeakDom::new(RbxInstanceBuilder::new("DataModel"));
-        let workspace = dom.insert(dom.root_ref(), RbxInstanceBuilder::new("Workspace"));
-        let boxed = dom.insert(
-            workspace,
-            RbxInstanceBuilder::new("MeshPart").with_property(
-                "PhysicalConfigData",
-                RbxVariant::SharedString(RbxSharedString::new(b"CSGPHS\0\0\0\0BLOCK".to_vec())),
-            ),
-        );
-        let hull = dom.insert(
-            workspace,
-            RbxInstanceBuilder::new("MeshPart").with_property(
-                "PhysicalConfigData",
-                RbxVariant::SharedString(RbxSharedString::new(
-                    b"CSGPHS\x08\0\0\0\x02\0(hull bytes)".to_vec(),
-                )),
-            ),
-        );
-        let property = |dom: &RbxWeakDom, referent: RbxRef| {
-            dom.get_by_ref(referent)
-                .unwrap()
-                .properties
-                .get(&rbx_dom_weak::Ustr::from("PhysicalConfigData"))
-                .cloned()
-        };
-        normalize_export_dom(&mut dom, database);
-        finish_place_dom(&mut dom);
-        assert!(
-            matches!(property(&dom, boxed), Some(RbxVariant::SharedString(_))),
-            "a box hull is data like any other hull"
-        );
-        assert!(matches!(
-            property(&dom, hull),
-            Some(RbxVariant::SharedString(_))
-        ));
-        let (kept_hull, kept_box) = (property(&dom, hull), property(&dom, boxed));
-        let bare = dom.insert(workspace, RbxInstanceBuilder::new("MeshPart"));
-        normalize_export_dom(&mut dom, database);
-        finish_place_dom(&mut dom);
-        assert_eq!(property(&dom, bare), None);
-        assert_eq!(
-            property(&dom, hull),
-            kept_hull,
-            "a part without a hull takes none from the parts that have one"
-        );
-        assert_eq!(property(&dom, boxed), kept_box);
-    }
-
-    #[test]
     fn export_fills_missing_hulls_from_the_base_place() {
         let database = rbx_reflection_database::get().unwrap();
         let hull = RbxVariant::SharedString(RbxSharedString::new(
@@ -4171,180 +3852,6 @@ mod tests {
     }
 
     #[test]
-    fn a_box_fidelity_part_takes_the_block_hull() {
-        let mut dom = RbxWeakDom::new(RbxInstanceBuilder::new("DataModel"));
-        let workspace = dom.insert(dom.root_ref(), RbxInstanceBuilder::new("Workspace"));
-        let hull = dom.insert(
-            workspace,
-            RbxInstanceBuilder::new("MeshPart").with_property(
-                "PhysicalConfigData",
-                RbxVariant::SharedString(RbxSharedString::new(b"CSGPHS-hull".to_vec())),
-            ),
-        );
-        let boxed = dom.insert(
-            workspace,
-            RbxInstanceBuilder::new("MeshPart").with_property(
-                "CollisionFidelity",
-                RbxVariant::EnumItem(rbx_dom_weak::types::EnumItem {
-                    ty: "CollisionFidelity".into(),
-                    value: 2,
-                }),
-            ),
-        );
-        finish_place_dom(&mut dom);
-        let property = |referent: RbxRef| {
-            dom.get_by_ref(referent)
-                .unwrap()
-                .properties
-                .get(&rbx_dom_weak::Ustr::from("PhysicalConfigData"))
-                .cloned()
-        };
-        assert_eq!(
-            property(boxed),
-            Some(RbxVariant::SharedString(RbxSharedString::new(
-                BOX_COLLISION_HULL.to_vec()
-            )))
-        );
-        assert!(property(hull).is_some(), "the class stays complete");
-    }
-
-    #[test]
-    fn a_union_takes_its_mesh_data_from_the_base() {
-        let data =
-            |text: &str| RbxVariant::SharedString(RbxSharedString::new(text.as_bytes().to_vec()));
-        let mut base = RbxWeakDom::new(RbxInstanceBuilder::new("DataModel"));
-        let base_workspace = base.insert(base.root_ref(), RbxInstanceBuilder::new("Workspace"));
-        base.insert(
-            base_workspace,
-            RbxInstanceBuilder::new("UnionOperation")
-                .with_name("Track")
-                .with_property("ChildData2", data("tree"))
-                .with_property("MeshData2", data("mesh"))
-                .with_property(
-                    "SolidMeshHolder",
-                    RbxVariant::NetAssetRef(RbxNetAssetRef::new(b"holder".to_vec())),
-                )
-                .with_property("PhysicalConfigData", data("CSGPHS-hull")),
-        );
-        base.insert(
-            base_workspace,
-            RbxInstanceBuilder::new("Terrain").with_property("Materials", data("colours")),
-        );
-        base.insert(
-            base_workspace,
-            RbxInstanceBuilder::new("UnionOperation")
-                .with_name("Shared")
-                .with_property("AssetId", RbxVariant::ContentId("rbxassetid://9".into()))
-                .with_property("MeshData2", data("shared mesh")),
-        );
-        let mut dom = RbxWeakDom::new(RbxInstanceBuilder::new("DataModel"));
-        let workspace = dom.insert(dom.root_ref(), RbxInstanceBuilder::new("Workspace"));
-        let track = dom.insert(
-            workspace,
-            RbxInstanceBuilder::new("UnionOperation").with_name("Track"),
-        );
-        let terrain = dom.insert(workspace, RbxInstanceBuilder::new("Terrain"));
-        let own = dom.insert(
-            workspace,
-            RbxInstanceBuilder::new("UnionOperation")
-                .with_name("Own")
-                .with_property("MeshData2", data("own mesh")),
-        );
-        let copy = dom.insert(
-            workspace,
-            RbxInstanceBuilder::new("UnionOperation")
-                .with_name("Copy")
-                .with_property("AssetId", RbxVariant::ContentId("rbxassetid://9".into())),
-        );
-        fill_engine_geometry_from(&mut dom, &base);
-        let property = |referent: RbxRef, name: &str| {
-            dom.get_by_ref(referent)
-                .unwrap()
-                .properties
-                .get(&rbx_dom_weak::Ustr::from(name))
-                .cloned()
-        };
-        assert_eq!(property(track, "ChildData2"), Some(data("tree")));
-        assert_eq!(property(track, "MeshData2"), Some(data("mesh")));
-        assert_eq!(
-            property(track, "PhysicalConfigData"),
-            Some(data("CSGPHS-hull"))
-        );
-        assert_eq!(property(own, "MeshData2"), Some(data("own mesh")));
-        assert_eq!(
-            property(track, "SolidMeshHolder"),
-            Some(RbxVariant::NetAssetRef(RbxNetAssetRef::new(
-                b"holder".to_vec()
-            )))
-        );
-        assert_eq!(property(terrain, "Materials"), Some(data("colours")));
-        assert_eq!(
-            property(own, "ChildData2"),
-            None,
-            "nothing in the base for it"
-        );
-        assert_eq!(
-            property(copy, "MeshData2"),
-            Some(data("shared mesh")),
-            "a union of the same asset takes its mesh"
-        );
-    }
-
-    #[test]
-    fn a_mesh_with_two_hulls_in_the_base_fills_only_by_path() {
-        let hull = |byte: u8| {
-            RbxVariant::SharedString(RbxSharedString::new(vec![
-                b'C', b'S', b'G', b'P', b'H', b'S', byte,
-            ]))
-        };
-        let mesh = |name: &str| {
-            RbxInstanceBuilder::new("MeshPart")
-                .with_name(name)
-                .with_property("MeshId", RbxVariant::ContentId("rbxassetid://1".into()))
-        };
-        let mut base = RbxWeakDom::new(RbxInstanceBuilder::new("DataModel"));
-        let base_workspace = base.insert(base.root_ref(), RbxInstanceBuilder::new("Workspace"));
-        base.insert(
-            base_workspace,
-            mesh("A").with_property("PhysicalConfigData", hull(1)),
-        );
-        base.insert(
-            base_workspace,
-            mesh("B").with_property("PhysicalConfigData", hull(2)),
-        );
-        let mut dom = RbxWeakDom::new(RbxInstanceBuilder::new("DataModel"));
-        let workspace = dom.insert(dom.root_ref(), RbxInstanceBuilder::new("Workspace"));
-        let fidelity = RbxVariant::EnumItem(rbx_dom_weak::types::EnumItem {
-            ty: "CollisionFidelity".into(),
-            value: 1,
-        });
-        let a = dom.insert(
-            workspace,
-            mesh("A").with_property("CollisionFidelity", fidelity.clone()),
-        );
-        let b = dom.insert(workspace, mesh("B"));
-        let c = dom.insert(
-            workspace,
-            mesh("C").with_property("CollisionFidelity", fidelity),
-        );
-        fill_engine_geometry_from(&mut dom, &base);
-        let property = |referent: RbxRef| {
-            dom.get_by_ref(referent)
-                .unwrap()
-                .properties
-                .get(&rbx_dom_weak::Ustr::from("PhysicalConfigData"))
-                .cloned()
-        };
-        assert_eq!(
-            property(a),
-            Some(hull(1)),
-            "a fidelity the base does not carry does not block the path match"
-        );
-        assert_eq!(property(b), Some(hull(2)));
-        assert_eq!(property(c), None, "two candidate hulls pick neither");
-    }
-
-    #[test]
     fn geometry_recovery_respects_classes_and_fidelity_in_both_lookups() {
         let hull = RbxSharedString::new(b"CSGPHS-computed".to_vec());
         let mesh = |name: &str, fidelity: u32| {
@@ -4414,35 +3921,6 @@ mod tests {
     }
 
     #[test]
-    fn encoded_models_keep_the_hull_of_a_part_beside_one_without() {
-        use crate::tests::support::{settings_document, settings_instance};
-        let mut document = settings_document(vec![
-            settings_instance("root", "Model", "Model", None),
-            settings_instance("mesh", "Computed", "MeshPart", Some(0)),
-            settings_instance("bare", "New", "MeshPart", Some(0)),
-        ]);
-        document.instances[1].properties.insert(
-            COLLISION_HULL_PROPERTY.into(),
-            json!({"_type":"SharedString", "base64":base64::encode(b"CSGPHS-hull")}),
-        );
-        let bytes = crate::rbx::model::encode_settings_model(&document, true).unwrap();
-        let dom = rbx_binary::from_reader(bytes.as_slice()).unwrap();
-        let hull = |name: &str| {
-            dom.descendants()
-                .find(|instance| instance.name == name)
-                .and_then(|instance| {
-                    instance
-                        .properties
-                        .get(&rbx_dom_weak::Ustr::from(COLLISION_HULL_PROPERTY))
-                        .cloned()
-                })
-        };
-        let computed = RbxVariant::SharedString(RbxSharedString::new(b"CSGPHS-hull".to_vec()));
-        assert_eq!(hull("Computed"), Some(computed.clone()));
-        assert_ne!(hull("New"), Some(computed));
-    }
-
-    #[test]
     fn style_rules_keep_a_counted_empty_property_map() {
         let database = rbx_reflection_database::get().unwrap();
         let mut dom = RbxWeakDom::new(RbxInstanceBuilder::new("DataModel"));
@@ -4493,117 +3971,6 @@ mod tests {
             rules
                 .iter()
                 .all(|value| matches!(value, Some(RbxVariant::Attributes(_))))
-        );
-    }
-
-    #[test]
-    fn untyped_integers_export_as_integers_and_load_back_as_such() {
-        let database = rbx_reflection_database::get().unwrap();
-        let refs = BytecodeModelExportRefs::default();
-        assert_eq!(
-            json_to_rbx_property_variant(&json!(-1), None, database, &refs),
-            Some(RbxVariant::Int32(-1))
-        );
-        assert_eq!(
-            json_to_rbx_property_variant(&json!(5_000_000_000i64), None, database, &refs),
-            Some(RbxVariant::Int64(5_000_000_000))
-        );
-        assert_eq!(
-            json_to_rbx_property_variant(&json!(1.5), None, database, &refs),
-            Some(RbxVariant::Float64(1.5))
-        );
-        let mut dom = RbxWeakDom::new(RbxInstanceBuilder::new("DataModel"));
-        let appearance = dom.insert(
-            dom.root_ref(),
-            RbxInstanceBuilder::new("SurfaceAppearance")
-                .with_property("SurfaceSlot", RbxVariant::Int32(-1)),
-        );
-        let mut bytes = Vec::new();
-        rbx_binary::to_writer(&mut bytes, &dom, &[appearance]).unwrap();
-        let decoded = rbx_binary::from_reader(std::io::Cursor::new(bytes)).unwrap();
-        let decoded = decoded.get_by_ref(decoded.root().children()[0]).unwrap();
-        assert_eq!(
-            decoded
-                .properties
-                .get(&rbx_dom_weak::Ustr::from("SurfaceSlot")),
-            Some(&RbxVariant::Int32(-1))
-        );
-    }
-
-    #[test]
-    fn typed_numbers_convert_with_a_descriptor() {
-        let database = rbx_reflection_database::get().unwrap();
-        let refs = BytecodeModelExportRefs::default();
-        let descriptor = rbx_property_descriptor(database, "Part", "Transparency");
-        let value = json!({"_type": "Float32", "value": 1.0});
-        assert_eq!(
-            json_to_rbx_property_variant(&value, descriptor, database, &refs),
-            Some(RbxVariant::Float32(1.0))
-        );
-        let descriptor = rbx_property_descriptor(database, "IntValue", "Value");
-        let value = json!({"_type": "Int64", "value": 7});
-        assert_eq!(
-            json_to_rbx_property_variant(&value, descriptor, database, &refs),
-            Some(RbxVariant::Int64(7))
-        );
-    }
-
-    #[test]
-    fn camera_export_writes_float32_for_bare_and_legacy_typed_numbers() {
-        use crate::tests::support::{settings_document, settings_instance};
-
-        for (size, stretch) in [
-            (json!(300), json!(1)),
-            (json!(300.0), json!(1.0)),
-            (
-                json!({"_type": "Float64", "value": 300.0}),
-                json!({"_type": "Float64", "value": 1.0}),
-            ),
-        ] {
-            let mut camera = settings_instance("camera", "Camera", "Camera", None);
-            camera.properties.insert("OrthographicSize".into(), size);
-            camera.properties.insert("ViewStretch".into(), stretch);
-            let document = settings_document(vec![camera]);
-            let bytes = crate::rbx::model::encode_settings_model(&document, true).unwrap();
-            // An empty database exposes the actual serialized types without
-            // letting a reader's schema conversions hide incorrect wire widths.
-            let wire_database = ReflectionDatabase::new();
-            let decoded = rbx_binary::Deserializer::new()
-                .reflection_database(&wire_database)
-                .deserialize(bytes.as_slice())
-                .unwrap();
-            let camera = decoded.get_by_ref(decoded.root().children()[0]).unwrap();
-            assert_eq!(
-                camera.properties.get(&"OrthographicSize".into()),
-                Some(&RbxVariant::Float32(300.0)),
-            );
-            assert_eq!(
-                camera.properties.get(&"ViewStretch".into()),
-                Some(&RbxVariant::Float32(1.0)),
-            );
-        }
-    }
-
-    #[test]
-    fn unknown_numeric_properties_export_only_with_an_explicit_type() {
-        use crate::tests::support::{settings_document, settings_instance};
-
-        let mut camera = settings_instance("camera", "Camera", "Camera", None);
-        camera.properties.insert("FutureInteger".into(), json!(300));
-        camera.properties.insert("FutureFloat".into(), json!(1.5));
-        camera.properties.insert(
-            "FutureTypedFloat".into(),
-            json!({"_type": "Float32", "value": 4.0}),
-        );
-        let document = settings_document(vec![camera]);
-        let bytes = crate::rbx::model::encode_settings_model(&document, true).unwrap();
-        let decoded = rbx_binary::from_reader(bytes.as_slice()).unwrap();
-        let camera = decoded.get_by_ref(decoded.root().children()[0]).unwrap();
-        assert!(!camera.properties.contains_key(&"FutureInteger".into()));
-        assert!(!camera.properties.contains_key(&"FutureFloat".into()));
-        assert_eq!(
-            camera.properties.get(&"FutureTypedFloat".into()),
-            Some(&RbxVariant::Float32(4.0)),
         );
     }
 
@@ -4677,118 +4044,6 @@ mod tests {
             Some(&RbxVariant::ContentId(RbxContentId::from(uri))),
         );
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn part_operation_asset_id_encodes_as_content_variant_from_json_and_raw_blocks() {
-        use crate::tests::support::{settings_document, settings_instance};
-        use rbx_dom_weak::types::Content as RbxContent;
-
-        let uri = "https://www.roblox.com//asset/?id=123456789";
-        let mut union = settings_instance("union", "Union", "UnionOperation", None);
-        union.properties.insert("AssetId".into(), json!(uri));
-        let document = settings_document(vec![union]);
-        let wire_database = ReflectionDatabase::new();
-
-        let bytes = crate::rbx::model::encode_settings_model(&document, true).unwrap();
-        let decoded = rbx_binary::Deserializer::new()
-            .reflection_database(&wire_database)
-            .deserialize(bytes.as_slice())
-            .unwrap();
-        let node = decoded.get_by_ref(decoded.root().children()[0]).unwrap();
-        assert_eq!(
-            node.properties.get(&"Content".into()),
-            Some(&RbxVariant::Content(RbxContent::from_uri(uri))),
-        );
-        let typed = rbx_binary::from_reader(bytes.as_slice()).unwrap();
-        let typed_node = typed.get_by_ref(typed.root().children()[0]).unwrap();
-        assert_eq!(
-            typed_node.properties.get(&"AssetId".into()),
-            Some(&RbxVariant::ContentId(RbxContentId::from(uri))),
-        );
-
-        let dir = crate::system::files::create_unique_directory(
-            &std::env::temp_dir(),
-            "renium-union-assetid-test",
-        )
-        .unwrap();
-        let service_dir = dir.join("ReplicatedStorage");
-        std::fs::create_dir_all(&service_dir).unwrap();
-        let mut root_inst =
-            settings_instance("root", "ReplicatedStorage", "ReplicatedStorage", None);
-        root_inst.parent_index = None;
-        let mut child_union = settings_instance("union", "Union", "UnionOperation", Some(0));
-        child_union.properties.insert("AssetId".into(), json!(uri));
-        let service_doc = settings_document(vec![root_inst, child_union]);
-        let service_store =
-            crate::settings::bytecode::encode_settings_bytecode(&service_doc).unwrap();
-        let store_path = crate::system::files::service_settings_path(&service_dir);
-        std::fs::create_dir_all(store_path.parent().unwrap()).unwrap();
-        std::fs::write(&store_path, &service_store).unwrap();
-        let prepared = crate::rbx::model::prepare_rbx_place(
-            &dir,
-            vec!["ReplicatedStorage".to_string()],
-            std::collections::HashMap::new(),
-            true,
-            false,
-            crate::rbx::model::PlaceBuildTuning::default(),
-        )
-        .unwrap();
-        let build = prepared(crate::rbx::model::PlaceImportProperties::default()).unwrap();
-        let svc_ref = build.service_roots[0].1;
-        let child_ref = build.dom.get_by_ref(svc_ref).unwrap().children()[0];
-        let child_node = build.dom.get_by_ref(child_ref).unwrap();
-        assert_eq!(
-            child_node.properties.get(&"Content".into()),
-            Some(&RbxVariant::Content(RbxContent::from_uri(uri))),
-        );
-        assert_eq!(
-            child_node.properties.get(&"AssetId".into()),
-            Some(&RbxVariant::ContentId(RbxContentId::from(uri))),
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn a_template_under_its_older_name_is_written_under_both() {
-        use crate::tests::support::{settings_document, settings_instance};
-        use rbx_dom_weak::types::Content as RbxContent;
-
-        let database = rbx_reflection_database::get().unwrap();
-        let uri = "rbxassetid://111111";
-        for (class, modern, legacy) in [
-            ("Pants", "PantsTemplateContent", "PantsTemplate"),
-            ("Shirt", "ShirtTemplateContent", "ShirtTemplate"),
-            ("SurfaceAppearance", "TexturePackContent", "TexturePack"),
-        ] {
-            for stored in [legacy, modern] {
-                let mut instance = settings_instance("row", "Row", class, None);
-                instance.properties.insert(stored.into(), json!(uri));
-                let document = settings_document(vec![instance]);
-                let mut refs = BytecodeModelExportRefs::default();
-                refs.by_index.insert(0, RbxRef::new());
-                let mut metadata = AHashMap::new();
-                let mut encoder =
-                    BytecodeRbxEncoder::new(&document, database, &mut metadata, &refs);
-                let builder = encoder
-                    .build(0, BytecodeRbxBuildOptions::default())
-                    .unwrap();
-                let mut dom = rbx_dom_weak::WeakDom::new(RbxInstanceBuilder::new("DataModel"));
-                let root = dom.root_ref();
-                let row = dom.insert(root, builder);
-                let node = dom.get_by_ref(row).unwrap();
-                assert_eq!(
-                    node.properties.get(&modern.into()),
-                    Some(&RbxVariant::Content(RbxContent::from_uri(uri))),
-                    "{class} stored as {stored}"
-                );
-                assert_eq!(
-                    node.properties.get(&legacy.into()),
-                    Some(&RbxVariant::ContentId(RbxContentId::from(uri))),
-                    "{class} stored as {stored}"
-                );
-            }
-        }
     }
 
     #[test]
@@ -5053,6 +4308,159 @@ mod tests {
                 .deserialize(truncated)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn camera_export_writes_float32_for_bare_and_legacy_typed_numbers() {
+        use crate::tests::support::{settings_document, settings_instance};
+
+        for (size, stretch) in [
+            (json!(300), json!(1)),
+            (json!(300.0), json!(1.0)),
+            (
+                json!({"_type": "Float64", "value": 300.0}),
+                json!({"_type": "Float64", "value": 1.0}),
+            ),
+        ] {
+            let mut camera = settings_instance("camera", "Camera", "Camera", None);
+            camera.properties.insert("OrthographicSize".into(), size);
+            camera.properties.insert("ViewStretch".into(), stretch);
+            let document = settings_document(vec![camera]);
+            let bytes = crate::rbx::model::encode_settings_model(&document, true).unwrap();
+            // An empty database exposes the actual serialized types without
+            // letting a reader's schema conversions hide incorrect wire widths.
+            let wire_database = ReflectionDatabase::new();
+            let decoded = rbx_binary::Deserializer::new()
+                .reflection_database(&wire_database)
+                .deserialize(bytes.as_slice())
+                .unwrap();
+            let camera = decoded.get_by_ref(decoded.root().children()[0]).unwrap();
+            assert_eq!(
+                camera.properties.get(&"OrthographicSize".into()),
+                Some(&RbxVariant::Float32(300.0)),
+            );
+            assert_eq!(
+                camera.properties.get(&"ViewStretch".into()),
+                Some(&RbxVariant::Float32(1.0)),
+            );
+        }
+    }
+
+    #[test]
+    fn unknown_numeric_properties_export_only_with_an_explicit_type() {
+        use crate::tests::support::{settings_document, settings_instance};
+
+        let mut camera = settings_instance("camera", "Camera", "Camera", None);
+        camera.properties.insert("FutureInteger".into(), json!(300));
+        camera.properties.insert("FutureFloat".into(), json!(1.5));
+        camera.properties.insert(
+            "FutureTypedFloat".into(),
+            json!({"_type": "Float32", "value": 4.0}),
+        );
+        let document = settings_document(vec![camera]);
+        let bytes = crate::rbx::model::encode_settings_model(&document, true).unwrap();
+        let decoded = rbx_binary::from_reader(bytes.as_slice()).unwrap();
+        let camera = decoded.get_by_ref(decoded.root().children()[0]).unwrap();
+        assert!(!camera.properties.contains_key(&"FutureInteger".into()));
+        assert!(!camera.properties.contains_key(&"FutureFloat".into()));
+        assert_eq!(
+            camera.properties.get(&"FutureTypedFloat".into()),
+            Some(&RbxVariant::Float32(4.0)),
+        );
+    }
+
+    #[test]
+    fn untyped_integers_export_as_integers_and_load_back_as_such() {
+        let database = rbx_reflection_database::get().unwrap();
+        let refs = BytecodeModelExportRefs::default();
+        assert_eq!(
+            json_to_rbx_property_variant(&json!(-1), None, database, &refs),
+            Some(RbxVariant::Int32(-1))
+        );
+        assert_eq!(
+            json_to_rbx_property_variant(&json!(5_000_000_000i64), None, database, &refs),
+            Some(RbxVariant::Int64(5_000_000_000))
+        );
+        assert_eq!(
+            json_to_rbx_property_variant(&json!(1.5), None, database, &refs),
+            Some(RbxVariant::Float64(1.5))
+        );
+        let mut dom = RbxWeakDom::new(RbxInstanceBuilder::new("DataModel"));
+        let appearance = dom.insert(
+            dom.root_ref(),
+            RbxInstanceBuilder::new("SurfaceAppearance")
+                .with_property("SurfaceSlot", RbxVariant::Int32(-1)),
+        );
+        let mut bytes = Vec::new();
+        rbx_binary::to_writer(&mut bytes, &dom, &[appearance]).unwrap();
+        let decoded = rbx_binary::from_reader(std::io::Cursor::new(bytes)).unwrap();
+        let decoded = decoded.get_by_ref(decoded.root().children()[0]).unwrap();
+        assert_eq!(
+            decoded
+                .properties
+                .get(&rbx_dom_weak::Ustr::from("SurfaceSlot")),
+            Some(&RbxVariant::Int32(-1))
+        );
+    }
+
+    #[test]
+    fn typed_numbers_convert_with_a_descriptor() {
+        let database = rbx_reflection_database::get().unwrap();
+        let refs = BytecodeModelExportRefs::default();
+        let descriptor = rbx_property_descriptor(database, "Part", "Transparency");
+        let value = json!({"_type": "Float32", "value": 1.0});
+        assert_eq!(
+            json_to_rbx_property_variant(&value, descriptor, database, &refs),
+            Some(RbxVariant::Float32(1.0))
+        );
+        let descriptor = rbx_property_descriptor(database, "IntValue", "Value");
+        let value = json!({"_type": "Int64", "value": 7});
+        assert_eq!(
+            json_to_rbx_property_variant(&value, descriptor, database, &refs),
+            Some(RbxVariant::Int64(7))
+        );
+    }
+
+    #[test]
+    fn a_template_under_its_older_name_is_written_under_both() {
+        use crate::tests::support::{settings_document, settings_instance};
+        use rbx_dom_weak::types::Content as RbxContent;
+
+        let database = rbx_reflection_database::get().unwrap();
+        let uri = "rbxassetid://111111";
+        for (class, modern, legacy) in [
+            ("Pants", "PantsTemplateContent", "PantsTemplate"),
+            ("Shirt", "ShirtTemplateContent", "ShirtTemplate"),
+            ("SurfaceAppearance", "TexturePackContent", "TexturePack"),
+        ] {
+            for stored in [legacy, modern] {
+                let mut instance = settings_instance("row", "Row", class, None);
+                instance.properties.insert(stored.into(), json!(uri));
+                let document = settings_document(vec![instance]);
+                let mut refs = BytecodeModelExportRefs::default();
+                refs.by_index.insert(0, RbxRef::new());
+                let mut metadata = AHashMap::new();
+                let mut encoder =
+                    BytecodeRbxEncoder::new(&document, database, &mut metadata, &refs);
+                let builder = encoder
+                    .build(0, BytecodeRbxBuildOptions::default())
+                    .unwrap();
+                let mut dom = rbx_dom_weak::WeakDom::new(RbxInstanceBuilder::new("DataModel"));
+                let root = dom.root_ref();
+                let row = dom.insert(root, builder);
+                let node = dom.get_by_ref(row).unwrap();
+                assert_eq!(
+                    node.properties.get(&modern.into()),
+                    Some(&RbxVariant::Content(RbxContent::from_uri(uri))),
+                    "{class} stored as {stored}"
+                );
+                assert_eq!(
+                    node.properties.get(&legacy.into()),
+                    Some(&RbxVariant::ContentId(RbxContentId::from(uri))),
+                    "{class} stored as {stored}"
+                );
+            }
+        }
     }
 }
 

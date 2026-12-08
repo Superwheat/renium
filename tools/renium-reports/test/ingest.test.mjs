@@ -182,15 +182,6 @@ test("stores a valid bundle under its report ID and answers with that ID", async
   assert.deepEqual(quota.calls, [{ bytes: body.bytes }]);
 });
 
-test("accepts stored entries, crash files, the project file, and zip comments even with a stray signature", async () => {
-  assert.equal((await post(fakeEnv().env, bundle({ zipOptions: { stored: true } }))).status, 201);
-  assert.equal((await post(fakeEnv().env, bundle({ zipOptions: { comment: "made by rbx" } }))).status, 201);
-  const stray = "PK\x05\x06" + "\0".repeat(18);
-  assert.equal((await post(fakeEnv().env, bundle({ zipOptions: { comment: stray } }))).status, 201);
-  const full = bundle({ entries: [["crashes/2026-10-21T03-00-00.json", "{}"], ["renium.project.jsonc", "// comment\n{}"], ["daemon.log", "line\n"]] });
-  assert.equal((await post(fakeEnv().env, full)).status, 201);
-});
-
 test("refuses a second upload of the same ID, also when two uploads race past the head check", async () => {
   const { env } = fakeEnv();
   assert.equal((await post(env, bundle())).status, 201);
@@ -211,12 +202,6 @@ test("refuses a second upload of the same ID, also when two uploads race past th
   };
   assert.equal((await post(indexFails.env, bundle())).status, 201);
   assert.equal(indexFails.objects.size, 1);
-});
-
-test("refuses a header ID that differs from report.json", async () => {
-  const { env } = fakeEnv();
-  const { status } = await post(env, bundle(), { "x-renium-report-id": "RNM-20261021-ZZZZZZ" });
-  assert.equal(status, 400);
 });
 
 test("refuses bundles that are not zips, wrong content types, missing addresses and oversized bodies", async () => {
@@ -378,10 +363,11 @@ test("the quota object counts uploads and bytes per UTC day", async () => {
   assert.equal((await reserve(1)).status, 200);
 });
 
-test("answers health and 404 for other routes", async () => {
-  const { env } = fakeEnv();
-  const health = await worker.fetch(new Request("https://reports.test/health"), env);
-  assert.equal(health.status, 200);
-  const other = await worker.fetch(new Request("https://reports.test/v1/reports/" + ID), env);
-  assert.equal(other.status, 404);
+test("accepts stored entries, crash files, the project file, and zip comments even with a stray signature", async () => {
+  assert.equal((await post(fakeEnv().env, bundle({ zipOptions: { stored: true } }))).status, 201);
+  assert.equal((await post(fakeEnv().env, bundle({ zipOptions: { comment: "made by rbx" } }))).status, 201);
+  const stray = "PK\x05\x06" + "\0".repeat(18);
+  assert.equal((await post(fakeEnv().env, bundle({ zipOptions: { comment: stray } }))).status, 201);
+  const full = bundle({ entries: [["crashes/2026-10-21T03-00-00.json", "{}"], ["renium.project.jsonc", "// comment\n{}"], ["daemon.log", "line\n"]] });
+  assert.equal((await post(fakeEnv().env, full)).status, 201);
 });

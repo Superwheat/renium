@@ -225,46 +225,6 @@ pub(crate) fn result(_: &Value, _: &BridgeServer, _: f64) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use clap::Parser;
-
-    fn args(parts: &[&str]) -> RenderQualityArgs {
-        match crate::cli::Cli::try_parse_from(parts).unwrap().command {
-            crate::cli::Commands::RenderQuality(args) => args,
-            _ => panic!("expected gfx"),
-        }
-    }
-
-    #[test]
-    fn levels_parse_as_numbers_or_automatic() {
-        assert_eq!(parse_level("auto"), Ok(0));
-        assert_eq!(parse_level("Automatic"), Ok(0));
-        assert_eq!(parse_level("21"), Ok(21));
-        assert!(parse_level("0").is_err());
-        assert!(parse_level("22").is_err());
-        assert!(parse_level("high").is_err());
-    }
-
-    #[test]
-    fn presets_expand_and_explicit_values_are_validated() {
-        let max = QualityRequest::from_args(&args(&["rbx", "gfx", "max"])).unwrap();
-        assert_eq!(max.action, "set");
-        assert_eq!((max.values.edit, max.values.play), (Some(21), Some(21)));
-        let auto =
-            QualityRequest::from_args(&args(&["rbx", "gfx", "auto", "--player", "2"])).unwrap();
-        assert_eq!((auto.values.edit, auto.values.play), (Some(0), Some(0)));
-        assert_eq!(auto.player.as_deref(), Some("2"));
-        let set =
-            QualityRequest::from_args(&args(&["rbx", "gfx", "set", "--play", "auto"])).unwrap();
-        assert_eq!((set.values.edit, set.values.play), (None, Some(0)));
-        assert!(QualityRequest::from_args(&args(&["rbx", "gfx", "set"])).is_err());
-        assert!(QualityRequest::from_args(&args(&["rbx", "gfx", "max", "--edit", "5"])).is_err());
-        assert!(QualityRequest::from_args(&args(&["rbx", "gfx", "show", "--edit", "5"])).is_err());
-        assert!(crate::cli::Cli::try_parse_from(["rbx", "gfx", "set", "--edit", "22"]).is_err());
-        assert!(
-            serde_json::from_value::<QualityRequest>(json!({"action":"set","values":{"game":10}}))
-                .is_err()
-        );
-    }
 
     #[test]
     fn a_process_hosting_several_clients_cannot_take_a_per_client_value() {

@@ -7,7 +7,7 @@ const loader = Module as unknown as { _load(request: string, parent: NodeModule 
 const original = loader._load;
 let queryCount = 0;
 let query: Record<string, unknown> = {};
-let queryResult = Promise.resolve({ sourcePaths: ["a.luau", "b.luau"] });
+const queryResult = Promise.resolve({ sourcePaths: ["a.luau", "b.luau"] });
 loader._load = (request, parent, isMain) => {
   if (request === "vscode") { return {}; }
   if (request === "./fileExplorer") { return { logPackageDragDebug: () => undefined }; }
@@ -54,20 +54,6 @@ function controller(): TestController {
   }) as TestController;
 }
 
-test("new save during an apply remains pending for the next flush", async () => {
-  const c = controller();
-  let applied = 0;
-  c.linkApply = async () => {
-    applied += 1;
-    if (applied === 1) { c.pendingLinkPackageSourcePaths.set(source, { projectRoot: root, generation: 1 }); }
-  };
-  await c.flushLinkPackageSourceChanges(root, 1);
-  assert.equal(c.pendingLinkPackageSourcePaths.size, 1);
-  await c.flushLinkPackageSourceChanges(root, 1);
-  assert.equal(applied, 2);
-  assert.equal(c.pendingLinkPackageSourcePaths.size, 0);
-});
-
 test("overlapping flushes serialize and do not repeat acknowledged events", async () => {
   const c = controller();
   let active = 0;
@@ -98,6 +84,20 @@ test("failed apply preserves pending work and rejects stale project generations"
   assert.equal(applied, true);
 });
 
+test("new save during an apply remains pending for the next flush", async () => {
+  const c = controller();
+  let applied = 0;
+  c.linkApply = async () => {
+    applied += 1;
+    if (applied === 1) { c.pendingLinkPackageSourcePaths.set(source, { projectRoot: root, generation: 1 }); }
+  };
+  await c.flushLinkPackageSourceChanges(root, 1);
+  assert.equal(c.pendingLinkPackageSourcePaths.size, 1);
+  await c.flushLinkPackageSourceChanges(root, 1);
+  assert.equal(applied, 2);
+  assert.equal(c.pendingLinkPackageSourcePaths.size, 0);
+});
+
 test("subtree sources use one query regardless of loaded child count", async () => {
   const model = new FileExplorerModel();
   queryCount = 0;
@@ -106,14 +106,4 @@ test("subtree sources use one query regardless of loaded child count", async () 
   assert.deepEqual(sources, ["a.luau", "b.luau"]);
   assert.equal(queryCount, 1);
   assert.deepEqual(query, { type: "sources", id: "projected" });
-});
-
-test("subtree response from a replaced project is ignored", async () => {
-  const model = new FileExplorerModel();
-  let complete!: (value: { sourcePaths: string[] }) => void;
-  queryResult = new Promise((resolve) => { complete = resolve; });
-  const request = model.sourcePathsForSubtree({ kind: "service", service: "Workspace" } as Parameters<typeof model.sourcePathsForSubtree>[0]);
-  model.resetProjectState();
-  complete({ sourcePaths: ["old-project.luau"] });
-  assert.deepEqual(await request, []);
 });

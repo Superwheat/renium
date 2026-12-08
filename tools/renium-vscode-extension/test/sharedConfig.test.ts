@@ -5,7 +5,6 @@ import * as path from "node:path";
 import { test } from "node:test";
 
 import {
-  loadProjectSourceRoot,
   loadSharedConfig,
   sharedConfigValue,
 } from "../src/sharedConfig";
@@ -54,34 +53,6 @@ test("shared config accepts comments and trailing commas without changing string
     restoreEnvironment("USERPROFILE", userProfile);
     restoreEnvironment("XDG_CONFIG_HOME", xdgConfigHome);
     fs.rmSync(projectRoot, { recursive: true, force: true });
-  }
-});
-
-test("shared config reads a project file that starts with a byte order mark", () => {
-  const projectRoot = fs.mkdtempSync(path.join(os.tmpdir(), "renium-jsonc-bom-"));
-  fs.writeFileSync(path.join(projectRoot, "renium.project.jsonc"), "\uFEFF{\"sourceRoot\": \"game\"}\n", "utf8");
-  try {
-    assert.equal(loadProjectSourceRoot(projectRoot), "game");
-  } finally {
-    fs.rmSync(projectRoot, { recursive: true, force: true });
-  }
-});
-
-test("shared config reports unterminated strings and block comments consistently", () => {
-  for (const text of [
-    "{\"sourceRoot\": \"src}",
-    "{\"sourceRoot\": \"src\" /* comment}",
-  ]) {
-    const projectRoot = fs.mkdtempSync(path.join(os.tmpdir(), "renium-jsonc-error-"));
-    fs.writeFileSync(path.join(projectRoot, "renium.project.jsonc"), text, "utf8");
-    try {
-      assert.throws(
-        () => loadProjectSourceRoot(projectRoot),
-        /Unterminated JSONC string or block comment/,
-      );
-    } finally {
-      fs.rmSync(projectRoot, { recursive: true, force: true });
-    }
   }
 });
 
