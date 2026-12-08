@@ -2920,9 +2920,20 @@ fn build_project_file(
         Some(_) => Ok(None),
         None => crate::rbx::model::recorded_import_base(project_root),
     };
-    let ahead = crate::rbx::model::read_base_ahead(None, &recorded, src_root, &services);
-    let mut build =
-        crate::rbx::model::build_rbx_place(src_root, services, None, false, false, false)?;
+    let (ahead, build) = rayon::join(
+        || crate::rbx::model::read_base_ahead(None, &recorded, src_root, &services),
+        || {
+            crate::rbx::model::build_rbx_place(
+                src_root,
+                services.clone(),
+                None,
+                false,
+                false,
+                false,
+            )
+        },
+    );
+    let mut build = build?;
     let mut dom = std::mem::replace(
         &mut build.dom,
         rbx_dom_weak::WeakDom::new(rbx_dom_weak::InstanceBuilder::new("DataModel")),
@@ -2935,6 +2946,8 @@ fn build_project_file(
         let (merged, refs) = crate::rbx::model::merge_build_into_read_base(&build, dom, ahead?)?;
         dom = merged;
         base_roots = Some(refs);
+    } else {
+        crate::rbx::encode::finish_place_dom(&mut dom);
     }
     if let Some(parent) = output
         .parent()
@@ -2967,7 +2980,8 @@ fn build_project_file(
             .map(|(_, referent)| *referent)
             .collect::<Vec<_>>()
     };
-    crate::rbx::encode::finish_place_dom(&mut dom);
+    drop(build);
+    crate::daemon::memory::release_between_phases();
     let instances = roots.iter().map(|root| rbx_subtree_size(&dom, *root)).sum();
     match format {
         "rbxl" | "rbxm" => rbx_binary::to_writer(&mut writer, &dom, &roots)?,

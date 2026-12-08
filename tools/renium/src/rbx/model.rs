@@ -2731,8 +2731,8 @@ pub(crate) fn recorded_import_base(root: &Path) -> Result<Option<ImportBase>> {
     }))
 }
 
-/// A base place read before the build that goes into it, so that the two do
-/// not stand whole in memory together: the engine geometry of its parts, and
+/// A base place read beside the build that goes into it, never whole, so that
+/// the two do not stand whole in memory together: the engine geometry of its parts, and
 /// the place without the values under the services the build brings.
 pub(crate) struct PlaceBase {
     path: PathBuf,
@@ -2741,7 +2741,7 @@ pub(crate) struct PlaceBase {
     emptied: Vec<String>,
 }
 
-/// The base a build will go into, read ahead of it: the one given, or the
+/// The base a build will go into, read while it is built: the one given, or the
 /// recorded one that is still the imported file. The build brings the
 /// services among `services` that have a store under `src_root`.
 pub(crate) fn read_base_ahead(
@@ -2823,8 +2823,8 @@ pub(crate) fn merge_build_into_read_base(
     Ok(merge_build_into_base_dom(build, dom, base_dom, geometry))
 }
 
-/// Moves the built service roots into the base place, keeping the base's
-/// other services and the root fields the build does not carry. Engine
+/// Moves the base's other services into the build and gives each built
+/// service root the fields of the base's that the build does not carry. Engine
 /// geometry the build lacks (collision hulls, union meshes) comes from the
 /// same part in the base.
 pub(crate) fn merge_build_into_base_dom(
@@ -2838,14 +2838,18 @@ pub(crate) fn merge_build_into_base_dom(
     drop(geometry);
     drop(fill);
     let services = crate::app::profile::span("save merge services");
-    let base_root = base_dom.root_ref();
+    // Only a number from the base can be wider than declared, and the base is
+    // the small side: its other services move into the build, not the build
+    // into the base.
+    coerce_numeric_property_widths(&mut base_dom);
+    let mut kept = base_dom.root().children().to_vec();
     for (service, referent) in &build.service_roots {
-        let existing = base_dom.root().children().iter().copied().find(|child| {
+        let existing = kept.iter().position(|child| {
             base_dom
                 .get_by_ref(*child)
                 .is_some_and(|instance| instance.class.as_str() == service)
         });
-        if let Some(existing) = existing {
+        if let Some(existing) = existing.map(|index| kept.remove(index)) {
             let base_properties = base_dom
                 .get_by_ref(existing)
                 .map(|instance| instance.properties.clone())
@@ -2869,18 +2873,19 @@ pub(crate) fn merge_build_into_base_dom(
                     }
                 }
             }
-            base_dom.destroy(existing);
         }
-        dom.transfer(*referent, &mut base_dom, base_root);
     }
+    let root = dom.root_ref();
+    for service in &kept {
+        base_dom.transfer(*service, &mut dom, root);
+    }
+    kept.extend(build.service_roots.iter().map(|(_, referent)| *referent));
+    drop(base_dom);
     drop(services);
     let finish = crate::app::profile::span("save normalize merged values");
-    let top_level_refs = base_dom.root().children().to_vec();
-    coerce_numeric_property_widths(&mut base_dom);
-    crate::rbx::encode::finish_place_dom(&mut base_dom);
-    drop(dom);
+    crate::rbx::encode::finish_place_dom(&mut dom);
     drop(finish);
-    (base_dom, top_level_refs)
+    (dom, kept)
 }
 
 pub(crate) fn bytecode_export_place(mut args: BytecodeExportPlaceArgs) -> Result<()> {
@@ -2907,8 +2912,11 @@ pub(crate) fn bytecode_export_place(mut args: BytecodeExportPlaceArgs) -> Result
         Some(_) => Ok(None),
         None => recorded_import_base(&project_root),
     };
-    let ahead = read_base_ahead(args.base.as_deref(), &recorded, active_root, &services);
-    let mut build = build_rbx_place(active_root, services, None, false, false, false)?;
+    let (ahead, build) = rayon::join(
+        || read_base_ahead(args.base.as_deref(), &recorded, active_root, &services),
+        || build_rbx_place(active_root, services.clone(), None, false, false, false),
+    );
+    let mut build = build?;
     let mut top_level_refs = build
         .service_roots
         .iter()
@@ -2934,8 +2942,9 @@ pub(crate) fn bytecode_export_place(mut args: BytecodeExportPlaceArgs) -> Result
         let (merged, refs) = merge_build_into_read_base(&build, dom, ahead?)?;
         dom = merged;
         top_level_refs = refs;
+    } else {
+        crate::rbx::encode::finish_place_dom(&mut dom);
     }
-    crate::rbx::encode::finish_place_dom(&mut dom);
     format.write(&args.output, &dom, &top_level_refs)?;
     let exported_services = build
         .service_roots

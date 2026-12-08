@@ -538,7 +538,7 @@ impl<'db, R: Read> DeserializerState<'db, R> {
             if let Some(class) = self.deserializer.database.classes.get(type_name.as_str()) {
                 (
                     Some(class),
-                    if self.deserializer.elide_defaults {
+                    if self.deserializer.elide_defaults || self.deserializer.keep_below.is_some() {
                         0
                     } else {
                         class.default_properties.len()
@@ -766,6 +766,9 @@ This may cause unexpected or broken behavior in your final results if you rely o
                 (migration.new_property_names().iter()).any(|name| kept.contains(*name))
             });
             property.kept_bare = migrated || kept.contains(property.name.as_str());
+            if !property.kept_bare && instances.iter().all(|instance| instance.bare) {
+                return Ok(());
+            }
         }
         if self.deserializer.elide_defaults
             && !self
