@@ -7973,7 +7973,7 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 			end
 			local namesAreArray, count = denseArrayLength(descriptor.names)
 			local ordinalsAreArray, ordinalCount = denseArrayLength(descriptor.ordinals)
-			if not namesAreArray or not ordinalsAreArray or count ~= ordinalCount or count == 0 then
+			if not namesAreArray or not ordinalsAreArray or count ~= ordinalCount then
 				error(`Editor transaction mutation roots {index} must pair names with ordinals`)
 			end
 			restrictedServices[serviceName] = true

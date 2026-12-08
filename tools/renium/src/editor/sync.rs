@@ -786,6 +786,32 @@ impl<'a> EditorTransaction<'a> {
             .collect::<Vec<_>>();
         // A descriptor names roots of one service by name and ordinal under it,
         // at most 1,024 of them so an upload row stays small.
+        let bulk_only_services = changes
+            .bulk_property_patches
+            .iter()
+            .map(|patch| patch.service.as_str())
+            .filter(|service| {
+                !changes
+                    .instance_changes
+                    .iter()
+                    .any(|change| change.service == *service)
+                    && !changes
+                        .source_changes
+                        .iter()
+                        .any(|change| change.service == *service)
+                    && !changes
+                        .property_changes
+                        .iter()
+                        .any(|change| change.service == *service)
+                    && !changes
+                        .deferred_native_rows
+                        .iter()
+                        .any(|change| change.service == *service)
+                    && !binary_import.is_some_and(|import| {
+                        import.groups.iter().any(|group| group.service == *service)
+                    })
+            })
+            .collect::<BTreeSet<_>>();
         let mutation_roots = mutation_root_names
             .iter()
             .flat_map(|(service, names, ordinals)| {
@@ -796,6 +822,11 @@ impl<'a> EditorTransaction<'a> {
                         json!({ "service": service, "names": names, "ordinals": ordinals })
                     })
             })
+            .chain(
+                bulk_only_services
+                    .into_iter()
+                    .map(|service| json!({ "service": service, "names": [], "ordinals": [] })),
+            )
             .collect::<Vec<_>>();
         json!({
             "transactionId": id,
@@ -10343,5 +10374,52 @@ mod named_script_tests {
             "R6: validate_project error must win before EditorTransaction::begin talks to Studio; got: {err:#}"
         );
         let _ = fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod bulk_only_service_tests {
+    use super::*;
+
+    #[test]
+    fn a_service_with_only_a_bulk_patch_gets_no_rollback_snapshot_roots() {
+        let patch = |service: &str| crate::editor::types::EditorBulkPropertyPatch {
+            service: service.into(),
+            strings: Vec::new(),
+            nodes: Vec::new(),
+            columns: Vec::new(),
+            field_count: 1,
+            instance_count: 1,
+            expected_terrain_digest: None,
+            return_old_values: false,
+            package_targets: Vec::new(),
+        };
+        let changes = EditorChangeSet {
+            bulk_property_patches: vec![patch("Workspace"), patch("ServerScriptService")],
+            source_changes: vec![EditorSourceChange {
+                service: "ServerScriptService".into(),
+                settings_id: None,
+                path_segments: vec!["ServerScriptService".into(), "Honk".into()],
+                path_ordinals: Vec::new(),
+                class_name: "Script".into(),
+                source: Some(String::new()),
+                deleted: false,
+            }],
+            ..Default::default()
+        };
+        let parameters = EditorTransaction::parameters(
+            &changes,
+            None,
+            "id",
+            vec!["Workspace".into(), "ServerScriptService".into()],
+            None,
+        );
+        assert_eq!(
+            parameters["mutationRoots"],
+            json!([
+                { "service": "ServerScriptService", "names": ["Honk"], "ordinals": [1] },
+                { "service": "Workspace", "names": [], "ordinals": [] },
+            ])
+        );
     }
 }
