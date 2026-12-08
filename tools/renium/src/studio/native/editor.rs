@@ -23,7 +23,7 @@ use crate::bytecode::edit::instance_path_parts_key;
 use crate::bytecode::edit::{insert_unique_rbx_path, instance_path_key};
 #[cfg(any(windows, target_os = "macos"))]
 use crate::cli::PushEditorChangesArgs;
-#[cfg(any(windows, target_os = "macos", test))]
+#[cfg(any(windows, target_os = "macos"))]
 use crate::editor::review::is_externally_managed_editor_property;
 #[cfg(any(windows, target_os = "macos"))]
 use crate::editor::review::{studio_pid_for_bridge, studio_title_for_bridge};
@@ -41,13 +41,13 @@ use crate::rbx::decode::{
 #[cfg(any(windows, target_os = "macos", test))]
 use crate::rbx::encode::collect_rbx_subtree_preorder;
 use crate::rbx::encode::json_i64;
-#[cfg(any(windows, target_os = "macos", test))]
+#[cfg(any(windows, target_os = "macos"))]
 use crate::rbx::encode::json_to_rbx_property_variant;
-#[cfg(any(windows, target_os = "macos", test))]
+#[cfg(any(windows, target_os = "macos"))]
 use crate::rbx::encode::rbx_canonical_property_descriptor_for_serialized_name;
 #[cfg(any(windows, target_os = "macos", test))]
 use crate::rbx::encode::{rbx_model_property_descriptor, rbx_model_top_level_refs};
-#[cfg(any(windows, target_os = "macos", test))]
+#[cfg(any(windows, target_os = "macos"))]
 use crate::rbx::model::BytecodeModelExportRefs;
 use crate::rbx::model::BytecodeModelImportRefs;
 #[cfg(any(windows, target_os = "macos"))]
@@ -4121,7 +4121,7 @@ pub(crate) fn read_live_service_root_property_values(
     result
 }
 
-#[cfg(any(windows, target_os = "macos", test))]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn merge_live_service_root_property_values(
     service: &str,
     values: &mut Map<String, Value>,
@@ -4143,7 +4143,7 @@ pub(crate) fn merge_live_service_root_property_values(
     }
 }
 
-#[cfg(any(windows, target_os = "macos", test))]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn encode_service_root_property_values(
     service: &str,
     values: &Map<String, Value>,
@@ -6896,7 +6896,7 @@ fn verify_native_property_rows(
     Ok(verified)
 }
 
-#[cfg(any(windows, target_os = "macos", test))]
+#[cfg(any(windows, target_os = "macos"))]
 fn unreadable_property_rows(
     rows: &[EditorPropertyChange],
     result: &Value,
@@ -7083,7 +7083,7 @@ fn verify_unreadable_properties(
     Ok(verified)
 }
 
-#[cfg(any(windows, target_os = "macos", test))]
+#[cfg(any(windows, target_os = "macos"))]
 fn native_property_matches(
     class: &str,
     name: &str,

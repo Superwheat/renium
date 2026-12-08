@@ -205,11 +205,10 @@ fn tail_text(text: &str, max_chars: usize) -> String {
         .collect()
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 mod tests {
     use super::*;
 
-    #[cfg(windows)]
     #[test]
     fn hidden_children_have_no_console() {
         const MARK: &str = "RENIUM_TEST_NO_CONSOLE";

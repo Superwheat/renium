@@ -4240,7 +4240,7 @@ impl LinkEnforcement {
     }
 }
 
-#[cfg(any(windows, target_os = "macos", test))]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn link_cache_fingerprint(
     project_root: &Path,
     src_root: &Path,

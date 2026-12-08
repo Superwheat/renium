@@ -1936,6 +1936,7 @@ fn virtual_input_result_at(
 mod tests {
     use super::*;
 
+    #[cfg(windows)]
     fn action(value: Value) -> InputAction {
         serde_json::from_value(value).unwrap()
     }
