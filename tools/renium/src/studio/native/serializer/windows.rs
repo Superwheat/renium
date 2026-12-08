@@ -958,10 +958,12 @@ fn serializer_callback_target(image: &PeImage<'_>, callback: usize) -> Option<us
             {
                 registers.insert(i.op0_register().full_register(), Value::StackPtr(rsp_delta));
             }
+            // An 8- or 16-bit xor leaves the upper bits of the register as they were.
             Mnemonic::Xor
                 if i.op0_kind() == OpKind::Register
                     && i.op1_kind() == OpKind::Register
-                    && i.op0_register() == i.op1_register() =>
+                    && i.op0_register() == i.op1_register()
+                    && i.op0_register().size() >= 4 =>
             {
                 registers.insert(i.op0_register().full_register(), Value::Zero);
             }
