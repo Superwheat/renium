@@ -917,12 +917,25 @@ fn serializer_callback_methods(image: &PeImage<'_>, wrapper: usize) -> Result<Ha
 
 fn serializer_callback_target(image: &PeImage<'_>, callback: usize) -> Option<usize> {
     use iced_x86::{Mnemonic, OpKind, Register};
-    // Track the captured fields forwarded to the helper's eleven-argument ABI.
+    #[derive(Clone, Copy, Eq, PartialEq)]
+    enum Value {
+        Capture(u64, usize),
+        Zero,
+        StackPtr(i64),
+    }
+    #[derive(Clone, Copy, Eq, PartialEq)]
+    enum StackArg {
+        Capture(u64, usize),
+        Zero,
+    }
+    // Track the captured fields forwarded to the helper's serializer ABI.
     // Field positions are relative to the first capture: a callable may have a
-    // vptr header (0.744), no header (0.745), or move the captures together.
+    // vptr header (0.744), no header (0.745), address outgoing slots via an
+    // entry-RSP alias register, or pass a second trailing null argument (0.750).
     let mut registers = HashMap::new();
     let mut stack = HashMap::new();
     let mut frame = None;
+    let mut rsp_delta = 0i64;
     for i in decoded_function(image, callback).ok()? {
         match i.mnemonic() {
             Mnemonic::Sub
@@ -933,7 +946,34 @@ fn serializer_callback_target(image: &PeImage<'_>, callback: usize) -> Option<us
                     )
                     && frame.is_none() =>
             {
-                frame = Some(i.immediate(1));
+                let size = i.immediate(1);
+                rsp_delta = rsp_delta.checked_sub(i64::try_from(size).ok()?)?;
+                frame = Some(size);
+            }
+            Mnemonic::Mov
+                if i.op0_kind() == OpKind::Register
+                    && i.op1_kind() == OpKind::Register
+                    && i.op1_register() == Register::RSP
+                    && i.op0_register() != Register::RSP =>
+            {
+                registers.insert(i.op0_register().full_register(), Value::StackPtr(rsp_delta));
+            }
+            Mnemonic::Xor
+                if i.op0_kind() == OpKind::Register
+                    && i.op1_kind() == OpKind::Register
+                    && i.op0_register() == i.op1_register() =>
+            {
+                registers.insert(i.op0_register().full_register(), Value::Zero);
+            }
+            Mnemonic::Mov
+                if i.op0_kind() == OpKind::Register
+                    && matches!(
+                        i.op1_kind(),
+                        OpKind::Immediate32 | OpKind::Immediate32to64 | OpKind::Immediate64
+                    )
+                    && i.immediate(1) == 0 =>
+            {
+                registers.insert(i.op0_register().full_register(), Value::Zero);
             }
             Mnemonic::Mov
                 if i.op0_kind() == OpKind::Register
@@ -944,42 +984,72 @@ fn serializer_callback_target(image: &PeImage<'_>, callback: usize) -> Option<us
             {
                 registers.insert(
                     i.op0_register().full_register(),
-                    (i.memory_displacement64(), i.memory_size().size()),
+                    Value::Capture(i.memory_displacement64(), i.memory_size().size()),
                 );
             }
             Mnemonic::Mov
-                if i.op0_kind() == OpKind::Memory
-                    && i.memory_base() == Register::RSP
-                    && i.memory_index() == Register::None =>
+                if i.op0_kind() == OpKind::Memory && i.memory_index() == Register::None =>
             {
+                let base_delta = if i.memory_base() == Register::RSP {
+                    rsp_delta
+                } else if let Some(&Value::StackPtr(delta)) =
+                    registers.get(&i.memory_base().full_register())
+                {
+                    delta
+                } else {
+                    return None;
+                };
+                let slot = u64::try_from(
+                    base_delta
+                        .checked_sub(rsp_delta)?
+                        .checked_add(i.memory_displacement64() as i64)?,
+                )
+                .ok()?;
                 let value = match i.op1_kind() {
-                    OpKind::Register => {
-                        let field = *registers.get(&i.op1_register().full_register())?;
-                        (field.1 == i.memory_size().size()).then_some(Some(field))?
+                    OpKind::Register => match *registers.get(&i.op1_register().full_register())? {
+                        Value::Capture(offset, size) if size == i.memory_size().size() => {
+                            StackArg::Capture(offset, size)
+                        }
+                        Value::Zero if i.memory_size().size() == 8 => StackArg::Zero,
+                        _ => return None,
+                    },
+                    OpKind::Immediate32to64
+                        if i.immediate32to64() == 0 && i.memory_size().size() == 8 =>
+                    {
+                        StackArg::Zero
                     }
-                    OpKind::Immediate32to64 if i.immediate32to64() == 0 => None,
                     _ => return None,
                 };
-                stack.insert(i.memory_displacement64(), value);
+                stack.insert(slot, value);
             }
             Mnemonic::Call if i.op0_kind() == OpKind::NearBranch64 => {
-                let &(base, width) = registers.get(&Register::RCX)?;
+                let Some(&Value::Capture(base, width)) = registers.get(&Register::RCX) else {
+                    return None;
+                };
                 base.checked_add(0x48)?;
                 let register_args = [Register::RCX, Register::RDX, Register::R8, Register::R9];
-                let valid_registers = register_args
-                    .iter()
-                    .enumerate()
-                    .all(|(n, reg)| registers.get(reg) == Some(&(base + n as u64 * 8, 8)));
+                let valid_registers = register_args.iter().enumerate().all(|(n, reg)| {
+                    registers.get(reg) == Some(&Value::Capture(base + n as u64 * 8, 8))
+                });
                 let valid_stack = (0..6).all(|n| {
                     stack.get(&(0x20 + n * 8))
-                        == Some(&Some((base + 0x20 + n * 8, if n == 0 { 4 } else { 8 })))
+                        == Some(&StackArg::Capture(
+                            base + 0x20 + n * 8,
+                            if n == 0 { 4 } else { 8 },
+                        ))
                 });
+                let trailing_zeros = match (stack.len(), stack.get(&0x50), stack.get(&0x58)) {
+                    (7, Some(&StackArg::Zero), None) => Some(0x58u64),
+                    (8, Some(&StackArg::Zero), Some(&StackArg::Zero)) => Some(0x60u64),
+                    _ => None,
+                };
                 let target = i.near_branch_target() as usize;
                 return (width == 8
-                    && frame.is_some_and(|size| size >= 0x58 && size % 16 == 8)
+                    && trailing_zeros.is_some_and(|min_frame| {
+                        frame.is_some_and(|size| size >= min_frame && size % 16 == 8)
+                    })
                     && valid_registers
                     && valid_stack
-                    && stack.get(&0x50) == Some(&None)
                     && image.require_executable_rva(target).is_ok())
                 .then_some(target);
             }
@@ -1562,6 +1632,49 @@ fn read_rtti_type(
     }
     let name = read_c_string(memory, module_base + type_rva + 16, 4096)?;
     name.starts_with(".?A").then_some(name)
+}
+
+/// Match MSVC RTTI for `BoundFuncDesc` / `BoundYieldFuncDesc` across builds
+/// where an extra `std::string` template parameter sits between the flags and
+/// arity arguments (introduced in Studio 0.750) and may be backreferenced.
+pub(super) fn matches_bound_func_rtti(actual: &str, expected: &str) -> bool {
+    if actual == expected {
+        return true;
+    }
+    if !(expected.starts_with(".?AV?$BoundFuncDesc@")
+        || expected.starts_with(".?AV?$BoundYieldFuncDesc@"))
+        || !expected.ends_with("@Reflection@RBX@@")
+    {
+        return false;
+    }
+    let Some(arity_pos) = expected.rfind('$') else {
+        return false;
+    };
+    let (prefix, suffix) = expected.split_at(arity_pos);
+    if !suffix.starts_with("$0") {
+        return false;
+    }
+    let Some(middle) = actual
+        .strip_prefix(prefix)
+        .and_then(|rest| rest.strip_suffix(suffix))
+    else {
+        return false;
+    };
+    const STD_STRING_PREFIX: &str = "V?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@";
+    if let Some(rest) = middle.strip_prefix(STD_STRING_PREFIX) {
+        if rest == "std@@" {
+            return true;
+        }
+        let bytes = rest.as_bytes();
+        return bytes.len() == 2 && bytes[0].is_ascii_digit() && bytes[1] == b'@';
+    }
+    let bytes = middle.as_bytes();
+    bytes.len() == 4
+        && bytes[0] == b'V'
+        && bytes[1].is_ascii_digit()
+        && bytes[2].is_ascii_digit()
+        && bytes[3] == b'@'
+        && prefix.contains(STD_STRING_PREFIX)
 }
 
 fn read_instance_class_at(

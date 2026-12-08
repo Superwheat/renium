@@ -208,7 +208,10 @@ pub(super) fn probe_binding(
     let kind = read_rtti_type(memory, descriptor, studio.base, studio.size)
         .context("Missing history descriptor type")?;
     anyhow::ensure!(
-        kind == ".?AV?$BoundFuncDesc@VChangeHistoryService@RBX@@$$A6AXV?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@W4FinishRecordingOperation@Enums@2@V?$optional@V?$shared_ptr@$$CBVValueTable@Reflection@RBX@@@std@@@4@@Z$0A@$02@Reflection@RBX@@",
+        matches_bound_func_rtti(
+            &kind,
+            ".?AV?$BoundFuncDesc@VChangeHistoryService@RBX@@$$A6AXV?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@W4FinishRecordingOperation@Enums@2@V?$optional@V?$shared_ptr@$$CBVValueTable@Reflection@RBX@@@std@@@4@@Z$0A@$02@Reflection@RBX@@",
+        ),
         "Unsupported FinishRecording calling convention"
     );
     let mapped = ImageView::open(&studio.path)?;

@@ -8,8 +8,8 @@ use crate::system::LockRecover;
 
 const SELECTION_SET_DESCRIPTOR: &[u8] =
     b".?AV?$BoundFuncDesc@VSelection@RBX@@$$A6AXV?$shared_ptr@$$CBV?$vector@";
-const HISTORY_VOID_DESCRIPTOR: &[u8] =
-    b".?AV?$BoundFuncDesc@VChangeHistoryService@RBX@@$$A6AXXZ$0A@$0A@@Reflection@RBX@@";
+const HISTORY_VOID_DESCRIPTOR: &str =
+    ".?AV?$BoundFuncDesc@VChangeHistoryService@RBX@@$$A6AXXZ$0A@$0A@@Reflection@RBX@@";
 const UNDO_NAME: &[u8] = b"Undo\0";
 const NOP5: [u8; 5] = [0x0f, 0x1f, 0x44, 0x00, 0x00];
 
@@ -26,6 +26,27 @@ struct CachedLayout {
 }
 static LAYOUTS: OnceLock<Mutex<HashMap<PathBuf, CachedLayout>>> = OnceLock::new();
 
+fn bound_func_descriptor_vtable(image: &PeImage<'_>, expected: &str) -> Result<usize> {
+    let arity_pos = expected
+        .rfind('$')
+        .context("BoundFuncDesc RTTI is missing arity token")?;
+    let prefix = expected[..arity_pos].as_bytes();
+    let names = memmem::find_iter(image.bytes, prefix)
+        .filter(|&offset| {
+            image
+                .offset_to_rva(offset)
+                .ok()
+                .and_then(|rva| probes::image_string(image, rva).ok())
+                .is_some_and(|name| matches_bound_func_rtti(name, expected))
+        })
+        .collect::<Vec<_>>();
+    anyhow::ensure!(
+        names.len() == 1,
+        "Studio reflection descriptor {expected} is not unique"
+    );
+    vtable_for_type_descriptor_name(image, names[0], expected)
+}
+
 pub(super) fn descriptor_vtable(image: &PeImage<'_>, name_prefix: &[u8]) -> Result<usize> {
     let names = memmem::find_iter(image.bytes, name_prefix).collect::<Vec<_>>();
     anyhow::ensure!(
@@ -33,8 +54,16 @@ pub(super) fn descriptor_vtable(image: &PeImage<'_>, name_prefix: &[u8]) -> Resu
         "Studio reflection descriptor {} is not unique",
         String::from_utf8_lossy(name_prefix)
     );
+    vtable_for_type_descriptor_name(image, names[0], &String::from_utf8_lossy(name_prefix))
+}
+
+fn vtable_for_type_descriptor_name(
+    image: &PeImage<'_>,
+    name_offset: usize,
+    label: &str,
+) -> Result<usize> {
     let type_descriptor = image.offset_to_rva(
-        names[0]
+        name_offset
             .checked_sub(16)
             .context("Studio reflection descriptor precedes its type")?,
     )?;
@@ -56,8 +85,7 @@ pub(super) fn descriptor_vtable(image: &PeImage<'_>, name_prefix: &[u8]) -> Resu
     vtables.dedup();
     anyhow::ensure!(
         vtables.len() == 1,
-        "Studio reflection descriptor {} resolved {} vtables",
-        String::from_utf8_lossy(name_prefix),
+        "Studio reflection descriptor {label} resolved {} vtables",
         vtables.len()
     );
     Ok(vtables[0])
@@ -123,7 +151,7 @@ fn discover(image: &PeImage<'_>) -> Result<Layout> {
         .context("Studio Selection.Set registration has no bound function")?
     };
     let undo = {
-        let vtable = descriptor_vtable(image, HISTORY_VOID_DESCRIPTOR)?;
+        let vtable = bound_func_descriptor_vtable(image, HISTORY_VOID_DESCRIPTOR)?;
         let mut functions = Vec::new();
         for site in lea_xrefs(image, vtable)? {
             let named = preceding_lea(image, site, |target| {

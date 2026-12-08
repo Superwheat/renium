@@ -56,6 +56,39 @@ fn source_class(image: &PeImage<'_>, rva: usize, class_table: Option<usize>) -> 
     metadata::source(image, rva, class_table?)
 }
 
+fn optional_entry_capture_call(code: &[Instruction], calls: &[(usize, &Instruction)]) -> bool {
+    let (at3, at4, at5) = (calls[3].0, calls[4].0, calls[5].0);
+    let Some(after5) = code.get(at5 + 1) else {
+        return false;
+    };
+    let Some(entry_reg) = code[at3 + 1..at4].iter().find_map(|i| {
+        (i.mnemonic() == Mnemonic::Mov
+            && i.op0_kind() == OpKind::Register
+            && i.op1_kind() == OpKind::Register
+            && i.op1_register() == Register::RAX
+            && !matches!(i.op0_register(), Register::RCX | Register::RDX))
+        .then_some(i.op0_register())
+    }) else {
+        return false;
+    };
+    let Some(window) = code.get(at4 + 1..at5) else {
+        return false;
+    };
+    window.len() == 3
+        && window[0].mnemonic() == Mnemonic::Cmp
+        && window[0].is_ip_rel_memory_operand()
+        && window[0].memory_size().size() == 1
+        && window[0].op1_kind() == OpKind::Immediate8
+        && window[0].immediate8() == 0
+        && window[1].mnemonic() == Mnemonic::Je
+        && window[1].near_branch_target() == after5.ip()
+        && window[2].mnemonic() == Mnemonic::Mov
+        && window[2].op0_kind() == OpKind::Register
+        && window[2].op1_kind() == OpKind::Register
+        && window[2].op0_register() == Register::RCX
+        && window[2].op1_register() == entry_reg
+}
+
 fn history_field(i: &Instruction, size: usize) -> Option<usize> {
     let offset = i.memory_displacement64() as usize;
     (i.memory_base() == Register::RCX
@@ -139,7 +172,10 @@ fn insertion(
         .enumerate()
         .filter(|(_, i)| i.mnemonic() == Mnemonic::Call && i.op0_kind() == OpKind::NearBranch64)
         .collect::<Vec<_>>();
-    if calls.len() != 9 || calls[1].1.near_branch_target() != calls[7].1.near_branch_target() {
+    let has_optional_capture = calls.len() == 10 && optional_entry_capture_call(&code, &calls);
+    if (calls.len() != 9 && !has_optional_capture)
+        || calls[1].1.near_branch_target() != calls[calls.len() - 2].1.near_branch_target()
+    {
         return None;
     }
     let sources = calls
@@ -153,9 +189,10 @@ fn insertion(
     let [(source_index, source_at, evidence)] = sources.as_slice() else {
         return None;
     };
-    // Admission, identity context, entry and capture precede the script-only
+    // Admission, identity context, entry and capture (plus an optional
+    // flag-gated history-entry capture call in 0.750) precede the script-only
     // tail. After it: ScriptGuid setup, identity restore, shared_ptr release.
-    if *source_index != 5 {
+    if *source_index + 4 != calls.len() {
         return None;
     }
     let tail = code.get(source_at + 1..source_at + 6)?;
@@ -329,6 +366,56 @@ mod compatibility_tests {
             })
             .collect(),
         }
+    }
+
+    #[test]
+    fn optional_flag_gated_history_entry_capture_matches_and_unverified_tenth_call_rejects()
+    -> Result<()> {
+        // 9-call (0.749) baseline succeeds.
+        assert!(discover(&image(&fixture()?)).is_ok());
+
+        // 10-call (0.750) form with saved entry + flag-gated capture succeeds.
+        let build_ten = |flag_gated: bool, match_entry_reg: bool| -> Result<Vec<u8>> {
+            let mut bytes = fixture()?;
+            let mut code = hex(
+                "33C03881800000007400488B998800000048399990000000488BB190000000480F45DE488B12",
+            )?;
+            let push_call = |code: &mut Vec<u8>, target: i32| {
+                let next = 0x1000 + code.len() as i32 + 5;
+                code.push(0xe8);
+                code.extend_from_slice(&(target - next).to_le_bytes());
+            };
+            push_call(&mut code, 0x1300); // 0: admission
+            push_call(&mut code, 0x1300); // 1: identity push
+            push_call(&mut code, 0x1300); // 2: entry helper
+            push_call(&mut code, 0x1300); // 3: record entry (returns rax)
+            code.extend([0x48, 0x8b, 0xf8]); // mov rdi, rax
+            push_call(&mut code, 0x1300); // 4: capture
+            if flag_gated {
+                // cmp byte ptr [rip + 0], 0; je +8; mov rcx, rdi/rsi; call 0x1300
+                code.extend([0x80, 0x3d, 0x00, 0x00, 0x00, 0x00, 0x00]);
+                code.extend([0x74, 0x08]);
+            }
+            code.extend(if match_entry_reg {
+                [0x48, 0x8b, 0xcf] // mov rcx, rdi
+            } else {
+                [0x48, 0x8b, 0xce] // mov rcx, rsi (wrong register)
+            });
+            push_call(&mut code, 0x1300); // 5: optional entry capture
+            push_call(&mut code, 0x1200); // 6: LuaSourceContainer
+            code.extend(hex("0FB74B100FB750102BCA0FB740123BC87700")?);
+            push_call(&mut code, 0x1300); // 7: ScriptGuid
+            push_call(&mut code, 0x1300); // 8: identity restore (matches call 1)
+            push_call(&mut code, 0x1300); // 9: shared_ptr release
+            code.push(0xc3);
+            bytes[0x1000..0x1100].fill(0x90);
+            bytes[0x1000..0x1000 + code.len()].copy_from_slice(&code);
+            Ok(bytes)
+        };
+        assert!(discover(&image(&build_ten(true, true)?)).is_ok());
+        assert!(discover(&image(&build_ten(false, true)?)).is_err());
+        assert!(discover(&image(&build_ten(true, false)?)).is_err());
+        Ok(())
     }
 
     #[test]

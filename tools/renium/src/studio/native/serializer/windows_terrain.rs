@@ -188,10 +188,12 @@ fn terrain_bindings(
     }
     let clear = find_class_member_descriptor(memory, instance, model.layout, "Clear")?;
     anyhow::ensure!(
-        read_rtti_type(memory, clear, studio.base, studio.size).as_deref()
-            == Some(
-                ".?AV?$BoundFuncDesc@VMegaClusterInstance@RBX@@$$A6AXXZ$0A@$0A@@Reflection@RBX@@"
-            ),
+        read_rtti_type(memory, clear, studio.base, studio.size)
+            .as_deref()
+            .is_some_and(|kind| matches_bound_func_rtti(
+                kind,
+                ".?AV?$BoundFuncDesc@VMegaClusterInstance@RBX@@$$A6AXXZ$0A@$0A@@Reflection@RBX@@",
+            )),
         "Unsupported Terrain Clear ABI"
     );
     let clear_table = memory.read_u64(clear)? as usize;

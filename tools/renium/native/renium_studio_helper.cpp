@@ -60,6 +60,7 @@ using Serializer = void*(__fastcall*)(
     void*,
     void*,
     void*,
+    void*,
     void*);
 
 struct RunState
@@ -476,6 +477,7 @@ static DWORD RunCore(RunState* state)
             nullptr,
             nullptr,
             nullptr,
+            nullptr,
             nullptr);
     }
     else
@@ -487,6 +489,7 @@ static DWORD RunCore(RunState* state)
             state->context,
             0,
             state->collectedRoots,
+            nullptr,
             nullptr,
             nullptr,
             nullptr,

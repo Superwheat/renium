@@ -153,6 +153,98 @@ fn serializer_discovery_validates_all_forwarded_arguments_and_binary_format() ->
     Ok(())
 }
 
+#[test]
+fn serializer_discovery_accepts_frame_alias_and_twelve_arg_abi_but_rejects_thirteenth() -> Result<()>
+{
+    let mut fixture = SerializerFixture::new(0)?;
+    fixture.relative(0x1020, &[0xe8], 0x1100);
+    fixture.relative(0x1140, &[0x48, 0x8d, 0x0d], 0x3000);
+    fixture.pointer(0x3000, 0x1200);
+    // 0.750-style callback: mov r11, rsp; sub rsp, 0x68; xor eax, eax;
+    // stores [r11 - 0x10] (= [rsp + 0x58]) and [r11 - 0x18] (= [rsp + 0x50]) = 0,
+    // plus captured fields via [r11 - disp] and [rsp + 0x20].
+    let mut code = hex("4c8bdc4883ec684c8b491833c04c8b4110488b5108\
+         498943f0498943e8\
+         488b4148498943e0\
+         488b4140498943d8\
+         488b4138498943d0\
+         488b4130498943c8\
+         488b4128498943c0\
+         8b4120488b0989442420")?;
+    let offset = fixture.image().rva_to_offset(0x1200)?;
+    fixture.bytes[offset..offset + 0x80].fill(0x90);
+    fixture.bytes[offset..offset + code.len()].copy_from_slice(&code);
+    fixture.relative(0x1200 + code.len(), &[0xe8], 0x1300);
+    fixture.bytes[offset + code.len() + 5..offset + code.len() + 10]
+        .copy_from_slice(&[0x48, 0x83, 0xc4, 0x68, 0xc3]);
+    assert_eq!(serializer_implementation(&fixture.image(), 0x1000)?, 0x1300);
+
+    // Adding a 13th stack argument at [r11 - 0x08] (= [rsp + 0x60]) must be rejected.
+    let mut thirteen = SerializerFixture {
+        bytes: fixture.bytes.clone(),
+    };
+    code = hex("4c8bdc4883ec684c8b491833c04c8b4110488b5108\
+         498943f8498943f0498943e8\
+         488b4148498943e0\
+         488b4140498943d8\
+         488b4138498943d0\
+         488b4130498943c8\
+         488b4128498943c0\
+         8b4120488b0989442420")?;
+    thirteen.bytes[offset..offset + 0x80].fill(0x90);
+    thirteen.bytes[offset..offset + code.len()].copy_from_slice(&code);
+    thirteen.relative(0x1200 + code.len(), &[0xe8], 0x1300);
+    thirteen.bytes[offset + code.len() + 5..offset + code.len() + 10]
+        .copy_from_slice(&[0x48, 0x83, 0xc4, 0x68, 0xc3]);
+    assert_eq!(serializer_callback_target(&thirteen.image(), 0x1200), None);
+    Ok(())
+}
+
+#[test]
+fn bound_func_rtti_matcher_accepts_749_and_750_and_rejects_mismatches() {
+    let cases = [
+        (
+            ".?AV?$BoundFuncDesc@VChangeHistoryService@RBX@@$$A6AXXZ$0A@$0A@@Reflection@RBX@@",
+            ".?AV?$BoundFuncDesc@VChangeHistoryService@RBX@@$$A6AXXZ$0A@V?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@$0A@@Reflection@RBX@@",
+        ),
+        (
+            ".?AV?$BoundFuncDesc@VVirtualInputManager@RBX@@$$A6AXH@Z$0A@$00@Reflection@RBX@@",
+            ".?AV?$BoundFuncDesc@VVirtualInputManager@RBX@@$$A6AXH@Z$0A@V?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@$00@Reflection@RBX@@",
+        ),
+        (
+            ".?AV?$BoundFuncDesc@VInstance@RBX@@$$A6A?AV?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@H@Z$0A@$00@Reflection@RBX@@",
+            ".?AV?$BoundFuncDesc@VInstance@RBX@@$$A6A?AV?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@H@Z$0A@V34@$00@Reflection@RBX@@",
+        ),
+        (
+            ".?AV?$BoundYieldFuncDesc@VDataModel@RBX@@$$A6A?AV?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@V34@00W4HttpRequestType@2@@Z$00$03@Reflection@RBX@@",
+            ".?AV?$BoundYieldFuncDesc@VDataModel@RBX@@$$A6A?AV?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@V34@00W4HttpRequestType@2@@Z$00V34@$03@Reflection@RBX@@",
+        ),
+        (
+            ".?AV?$BoundFuncDesc@VSelection@RBX@@$$A6AXV?$shared_ptr@$$CBV?$vector@V?$shared_ptr@VInstance@RBX@@@std@@V?$allocator@V?$shared_ptr@VInstance@RBX@@@std@@@2@@std@@@std@@@Z$0A@$00@Reflection@RBX@@",
+            ".?AV?$BoundFuncDesc@VSelection@RBX@@$$A6AXV?$shared_ptr@$$CBV?$vector@V?$shared_ptr@VInstance@RBX@@@std@@V?$allocator@V?$shared_ptr@VInstance@RBX@@@std@@@2@@std@@@std@@@Z$0A@V?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@4@$00@Reflection@RBX@@",
+        ),
+    ];
+    for (v749, v750) in cases {
+        assert!(matches_bound_func_rtti(v749, v749), "{v749}");
+        assert!(matches_bound_func_rtti(v750, v749), "{v750}");
+    }
+    // Wrong arity, non-string extra template param, and backref without prior std::string must fail.
+    let expected =
+        ".?AV?$BoundFuncDesc@VVirtualInputManager@RBX@@$$A6AXH@Z$0A@$00@Reflection@RBX@@";
+    assert!(!matches_bound_func_rtti(
+        ".?AV?$BoundFuncDesc@VVirtualInputManager@RBX@@$$A6AXH@Z$0A@V?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@$01@Reflection@RBX@@",
+        expected,
+    ));
+    assert!(!matches_bound_func_rtti(
+        ".?AV?$BoundFuncDesc@VVirtualInputManager@RBX@@$$A6AXH@Z$0A@H$00@Reflection@RBX@@",
+        expected,
+    ));
+    assert!(!matches_bound_func_rtti(
+        ".?AV?$BoundFuncDesc@VVirtualInputManager@RBX@@$$A6AXH@Z$0A@V34@$00@Reflection@RBX@@",
+        expected,
+    ));
+}
+
 struct SerializerFixture {
     bytes: Vec<u8>,
 }

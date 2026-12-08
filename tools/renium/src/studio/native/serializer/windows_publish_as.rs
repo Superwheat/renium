@@ -49,7 +49,7 @@ fn verify_publish_as_binding(
     let signature = read_rtti_type(memory, descriptor, studio.base, studio.size)
         .context("StudioPublishService.PublishAs has no RTTI")?;
     anyhow::ensure!(
-        signature == PUBLISH_AS_RTTI,
+        matches_bound_func_rtti(&signature, PUBLISH_AS_RTTI),
         "StudioPublishService.PublishAs signature mismatch on this Studio version ({signature})"
     );
     let table = memory.read_u64(descriptor)? as usize;

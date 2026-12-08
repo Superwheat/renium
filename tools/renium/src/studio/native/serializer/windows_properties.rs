@@ -610,13 +610,13 @@ impl NativeProperty {
             ),
             _ => ("BoundFuncDesc", "V34@@Z$0A@$00@Reflection@RBX@@"),
         };
+        let expected_signature = match input.mode {
+            4 => ".?AV?$BoundFuncDesc@VDataModel@RBX@@$$A6A_NV?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@@Z$0A@$00@Reflection@RBX@@".to_string(),
+            5 | 10 => format!(".?AV?${kind}@VDataModel@RBX@@$$A6A{string}{tail}"),
+            _ => format!(".?AV?${kind}@VHttpRbxApiService@RBX@@$$A6A{string}{tail}"),
+        };
         anyhow::ensure!(
-            signature
-                == match input.mode {
-                    4 => ".?AV?$BoundFuncDesc@VDataModel@RBX@@$$A6A_NV?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@@Z$0A@$00@Reflection@RBX@@".to_string(),
-                    5 | 10 => format!(".?AV?${kind}@VDataModel@RBX@@$$A6A{string}{tail}"),
-                    _ => format!(".?AV?${kind}@VHttpRbxApiService@RBX@@$$A6A{string}{tail}"),
-                },
+            matches_bound_func_rtti(&signature, &expected_signature),
             NativeError::Unsupported(format!(
                 "function-signature detector: unsupported native function signature: {signature}"
             ))
@@ -1829,10 +1829,14 @@ pub(super) fn debug_id_function(
     );
     let descriptor = find_class_member_descriptor(memory, instance, model.layout, "GetDebugId")?;
     anyhow::ensure!(
-        read_rtti_type(memory, descriptor, studio.base, studio.size).as_deref()
-            == Some(concat!(
-                ".?AV?$BoundFuncDesc@VInstance@RBX@@$$A6A?AV?$basic_string@DU?$char_traits@D@std@@",
-                "V?$allocator@D@2@@std@@H@Z$0A@$00@Reflection@RBX@@"
+        read_rtti_type(memory, descriptor, studio.base, studio.size)
+            .as_deref()
+            .is_some_and(|kind| matches_bound_func_rtti(
+                kind,
+                concat!(
+                    ".?AV?$BoundFuncDesc@VInstance@RBX@@$$A6A?AV?$basic_string@DU?$char_traits@D@std@@",
+                    "V?$allocator@D@2@@std@@H@Z$0A@$00@Reflection@RBX@@"
+                ),
             )),
         "Studio GetDebugId has an unsupported method signature"
     );

@@ -64,10 +64,12 @@ fn prepared(
     let descriptor =
         find_class_member_descriptor(memory, history.instance, model.layout, "SetEnabled")?;
     anyhow::ensure!(
-        read_rtti_type(memory, descriptor, studio.base, studio.size).as_deref()
-            == Some(
-                ".?AV?$BoundFuncDesc@VChangeHistoryService@RBX@@$$A6AX_N@Z$0A@$00@Reflection@RBX@@"
-            ),
+        read_rtti_type(memory, descriptor, studio.base, studio.size)
+            .as_deref()
+            .is_some_and(|kind| matches_bound_func_rtti(
+                kind,
+                ".?AV?$BoundFuncDesc@VChangeHistoryService@RBX@@$$A6AX_N@Z$0A@$00@Reflection@RBX@@",
+            )),
         "Studio SetEnabled signature changed"
     );
     let layout = package_layout(&studio.path)?;

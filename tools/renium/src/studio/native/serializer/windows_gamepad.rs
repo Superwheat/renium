@@ -919,7 +919,7 @@ fn verify_member_binding(
         },
     )?;
     anyhow::ensure!(
-        signature == expected_rtti,
+        matches_bound_func_rtti(&signature, expected_rtti),
         "Virtual gamepad is not supported on this Studio version: VirtualInputManager.{member_name} signature mismatch ({signature})"
     );
     let table = memory.read_u64(descriptor)? as usize;
