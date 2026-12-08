@@ -129,7 +129,8 @@ pub(crate) fn is_engine_managed_editor_property(
         return true;
     }
     let Some(descriptor) = rbx_property_descriptor(database, class_name, property_name) else {
-        return false;
+        // A newer Studio's computed field is unknown here and no plugin can write it.
+        return crate::settings::equivalence::reconciliation_property_is_derived(property_name);
     };
     // Modern Content fields replace visible legacy ContentId properties, but
     // Roblox marks them Hidden. They remain saved, editable data, not computed
