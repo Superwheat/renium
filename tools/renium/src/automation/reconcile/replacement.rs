@@ -712,29 +712,34 @@ pub(super) fn prepare_hybrid_bulk_delta(
             }
         }
     }
-    if has_structural_changes {
-        let has_post_delta_native_write = read_des_indices.iter().any(|&d_idx| {
-            let d_inst = &current.instances[d_idx];
-            let o_inst = des_to_obs[d_idx].map(|o_idx| &previous.instances[o_idx]);
-            d_inst.properties.iter().any(|(name, val)| {
-                is_native_side_effect_property(&d_inst.class_name, name)
-                    && o_inst.and_then(|o| o.properties.get(name)) != Some(val)
-            }) || o_inst.is_some_and(|o| {
-                o.properties.keys().any(|name| {
-                    is_native_side_effect_property(&o.class_name, name)
-                        && !d_inst.properties.contains_key(name)
-                })
+    let database = rbx_reflection_database::get()?;
+    let resizes_descendants = |class: &str, name: &str| {
+        name == "Scale" && crate::rbx::decode::rbx_reflection_class_is_a(database, class, "Model")
+    };
+    let has_post_delta_native_write = read_des_indices.iter().any(|&d_idx| {
+        let d_inst = &current.instances[d_idx];
+        let o_inst = des_to_obs[d_idx].map(|o_idx| &previous.instances[o_idx]);
+        let falls_back = |class: &str, name: &str| {
+            resizes_descendants(class, name)
+                || has_structural_changes && is_native_side_effect_property(class, name)
+        };
+        d_inst.properties.iter().any(|(name, val)| {
+            falls_back(&d_inst.class_name, name)
+                && o_inst.and_then(|o| o.properties.get(name)) != Some(val)
+        }) || o_inst.is_some_and(|o| {
+            o.properties.keys().any(|name| {
+                falls_back(&o.class_name, name) && !d_inst.properties.contains_key(name)
             })
-        });
-        if has_post_delta_native_write {
-            crate::app::output::log_global(
-                4,
-                format_args!(
-                    "[renium] hybrid prepare fallback ({service}): structural edit alongside native root/geometry write"
-                ),
-            );
-            return Ok(None);
-        }
+        })
+    });
+    if has_post_delta_native_write {
+        crate::app::output::log_global(
+            4,
+            format_args!(
+                "[renium] hybrid prepare fallback ({service}): model scale or structural edit alongside native root/geometry write"
+            ),
+        );
+        return Ok(None);
     }
     inherit_workspace_viewport_reference(&mut current, &previous);
     if delta_weight(&current, &previous).heavy() {
@@ -3155,6 +3160,65 @@ mod heavy_delta_tests {
             .get("CurrentCamera")
             .unwrap();
         assert_eq!(prev_cam["settingsId"], "cam");
+    }
+
+    #[test]
+    fn hybrid_bulk_delta_leaves_a_model_scale_change_to_the_whole_diff() {
+        use crate::settings::bytecode::blocks::bulk_diff::{
+            BulkDiffOutcome, diff_v12_bulk_plain_properties,
+        };
+        let mut desired = SettingsBytecode {
+            version: SETTINGS_BINARY_VERSION,
+            instances: vec![
+                SettingsBytecodeInstance::new(
+                    "ws".into(),
+                    "Workspace".into(),
+                    "Workspace".into(),
+                    None,
+                ),
+                SettingsBytecodeInstance::new(
+                    "model".into(),
+                    "Scaled".into(),
+                    "Model".into(),
+                    Some(0),
+                ),
+            ],
+        };
+        for i in 0..40 {
+            let mut part = SettingsBytecodeInstance::new(
+                format!("part-{i}"),
+                format!("P{i}"),
+                "Part".into(),
+                Some(1),
+            );
+            part.properties.insert(
+                "Size".into(),
+                serde_json::json!({"_type": "Vector3", "x": 4.0, "y": 2.0, "z": 4.0}),
+            );
+            desired.instances.push(part);
+        }
+        let mut observed = desired.clone();
+        observed.instances[1]
+            .properties
+            .insert("Scale".into(), serde_json::json!(2.0));
+        for part in observed.instances.iter_mut().skip(2) {
+            part.properties.insert(
+                "Size".into(),
+                serde_json::json!({"_type": "Vector3", "x": 8.0, "y": 4.0, "z": 8.0}),
+            );
+        }
+        let des_bytes = crate::settings::bytecode::encode_settings_bytecode(&desired).unwrap();
+        let obs_bytes = crate::settings::bytecode::encode_settings_bytecode(&observed).unwrap();
+        let BulkDiffOutcome::Hybrid(hybrid) =
+            diff_v12_bulk_plain_properties(&des_bytes, &obs_bytes, "Workspace", 8).unwrap()
+        else {
+            panic!("expected Hybrid outcome for a scaled model with 40 resized parts");
+        };
+        assert!(
+            prepare_hybrid_bulk_delta(&des_bytes, &obs_bytes, *hybrid, false)
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]
