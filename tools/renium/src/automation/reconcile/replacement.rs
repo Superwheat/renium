@@ -71,7 +71,7 @@ pub(crate) fn settings_path_service_name(path: &Path) -> Option<&str> {
 
 /// Minimum number of changed instances before switching from ordinary per-row
 /// JSON property edits to the compact columnar bulk plain-property path.
-pub(crate) const BULK_PROPERTY_MIN_INSTANCES: usize = 64;
+pub(crate) const BULK_PROPERTY_MIN_INSTANCES: usize = 1;
 
 /// The services of the stores a push imports anew. Every instance of such a
 /// service is a new object, as in one `promote_heavy_deltas_to_replacement`
