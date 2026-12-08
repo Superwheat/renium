@@ -1,0 +1,35 @@
+name: README badges
+on:
+  release:
+    types: [published]
+  workflow_run:
+    workflows: [Studio native canary]
+    types: [completed]
+  workflow_dispatch:
+permissions:
+  contents: write
+  actions: read
+concurrency:
+  group: readme-badges
+  cancel-in-progress: false
+jobs:
+  badges:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Render badges from shields.io onto the badges branch
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          tag=$(gh api "repos/$REPO/releases/latest" --jq .tag_name)
+          conclusion=$(gh api "repos/$REPO/actions/workflows/native-canary.yml/runs?status=completed&per_page=30" \
+            --jq '[.workflow_runs[] | select(.conclusion == "success" or .conclusion == "failure")][0].conclusion')
+          if [ "$conclusion" = success ]; then canary=passing-brightgreen; else canary=failing-red; fi
+          mkdir out && cd out
+          curl -fsS --retry 5 -o release.svg "https://img.shields.io/badge/release-${tag//-/--}-blue?style=for-the-badge"
+          curl -fsS --retry 5 -o canary.svg "https://img.shields.io/badge/studio%20canary-${canary}?style=for-the-badge"
+          git init -q -b badges
+          git add release.svg canary.svg
+          git -c user.name="github-actions[bot]" -c user.email="41898299+github-actions[bot]@users.noreply.github.com" commit -qm "Update README badges"
+          git push -qf "https://x-access-token:${GH_TOKEN}@github.com/${REPO}.git" badges

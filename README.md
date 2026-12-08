@@ -13,7 +13,7 @@ _Native Roblox Studio sync, background playtesting, and MCP automation for large
 
 **2.2× fewer tokens** and **40% faster** than Roblox's default Studio MCP.
 
-[![GitHub Release](assets/readme/badge-release.svg)](https://github.com/Superwheat/renium/releases/latest) [![Studio Canary](https://github.com/Superwheat/renium/actions/workflows/native-canary.yml/badge.svg)](https://github.com/Superwheat/renium/actions/workflows/native-canary.yml) [![Discord](assets/readme/badge-discord.svg)](https://discord.gg/wwTFHSSNn3)
+[![GitHub Release](https://github.com/Superwheat/renium/raw/badges/release.svg)](https://github.com/Superwheat/renium/releases/latest) [![Studio Canary](https://github.com/Superwheat/renium/raw/badges/canary.svg)](https://github.com/Superwheat/renium/actions/workflows/native-canary.yml) [![Discord](assets/readme/badge-discord.svg)](https://discord.gg/wwTFHSSNn3)
 
 ---
 

@@ -49,10 +49,6 @@ jobs:
           if ($runtime -notmatch ('BRIDGE_VERSION\s*=\s*"' + [regex]::Escape($version) + '"')) {
             throw "Studio plugin version does not match $version"
           }
-          $releaseBadge = Get-Content assets/readme/badge-release.svg -Raw
-          if ($releaseBadge -notmatch [regex]::Escape("v$version")) {
-            throw "README release badge version does not match v$version"
-          }
           "version=$version" >> $env:GITHUB_OUTPUT
 
       # A tag cut again for the same version, after the whole matrix ran on
