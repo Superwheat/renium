@@ -2612,9 +2612,7 @@ struct ClassCacheEntry<'db> {
     modern_uri: Option<(&'static str, &'static str)>,
     canonical: AHashMap<String, PropertyCanonical<'db>>,
     one_sided: AHashMap<String, OneSidedRule>,
-    verify_one_sided: AHashMap<String, OneSidedRule>,
     uses_f32: AHashMap<String, bool>,
-    color3uint8: AHashMap<String, bool>,
 }
 
 /// Per-worker cache for property canonicalization, default-elision, and f32 tolerance checks.
@@ -2655,9 +2653,7 @@ impl<'db> CanonicalizeCache<'db> {
                     modern_uri,
                     canonical: AHashMap::new(),
                     one_sided: AHashMap::new(),
-                    verify_one_sided: AHashMap::new(),
                     uses_f32: AHashMap::new(),
-                    color3uint8: AHashMap::new(),
                 },
             );
         }
@@ -2719,130 +2715,6 @@ impl<'db> CanonicalizeCache<'db> {
             });
         entry.uses_f32.insert(name.to_string(), is_f32);
         is_f32
-    }
-
-    pub(crate) fn property_is_color3uint8(&mut self, class_name: &str, name: &str) -> bool {
-        let Some(database) = self.database else {
-            return false;
-        };
-        let entry = self.class_entry(class_name).unwrap();
-        if let Some(&cached) = entry.color3uint8.get(name) {
-            return cached;
-        }
-        let is_byte_color =
-            rbx_model_property_descriptor(database, class_name, name).is_some_and(|descriptor| {
-                matches!(
-                    descriptor.data_type,
-                    RbxDataType::Value(RbxVariantType::Color3uint8)
-                )
-            });
-        entry.color3uint8.insert(name.to_string(), is_byte_color);
-        is_byte_color
-    }
-
-    /// Stricter one-sided rule for push verification (`expected_map_mismatch` /
-    /// `changed_map_mismatch`): only marks a property `Ignored` when it is metadata,
-    /// always-engine-state, `capture_may_omit`, or `studio_recomputed_value_is_absent_elsewhere`
-    /// (never `reconciliation_property_is_unknown_when_absent`).
-    pub(crate) fn verify_one_sided_rule(&mut self, class_name: &str, name: &str) -> OneSidedRule {
-        let Some(database) = self.database else {
-            return OneSidedRule::Default(FastDefaultVal::Other);
-        };
-        let is_f32 = self.property_uses_f32(class_name, name);
-        let entry = self.class_entry(class_name).unwrap();
-        if let Some(cached) = entry.verify_one_sided.get(name) {
-            return cached.clone();
-        }
-        let rule = if matches!(name, "UniqueId" | "CurrentCamera" | "HistoryId")
-            || reconciliation_property_is_always_engine_state(Some(database), class_name, name)
-            || capture_may_omit(class_name, name)
-            || studio_recomputed_value_is_absent_elsewhere(class_name, name)
-        {
-            OneSidedRule::Ignored
-        } else if entry.is_base_script && name == "Enabled" {
-            OneSidedRule::Default(FastDefaultVal::Bool(true))
-        } else {
-            match reflection_default_settings_value(database, class_name, name) {
-                None => OneSidedRule::NoDefault,
-                Some(default) => {
-                    let parsed = match &default {
-                        Value::Bool(b) => FastDefaultVal::Bool(*b),
-                        Value::Number(n) => match n.as_f64() {
-                            Some(v) if v.is_finite() => FastDefaultVal::Number {
-                                value: v,
-                                uses_f32: is_f32,
-                            },
-                            _ => FastDefaultVal::Other,
-                        },
-                        Value::String(s) => FastDefaultVal::Str(s.clone()),
-                        Value::Object(obj) => {
-                            let f = |k: &str| obj.get(k).and_then(Value::as_f64).map(|v| v as f32);
-                            match obj.get("_type").and_then(Value::as_str) {
-                                Some("EnumItem") => obj
-                                    .get("name")
-                                    .and_then(Value::as_str)
-                                    .map_or(FastDefaultVal::Other, |s| {
-                                        FastDefaultVal::Enum(s.to_string())
-                                    }),
-                                Some("Vector2") => match (f("x"), f("y")) {
-                                    (Some(x), Some(y)) => FastDefaultVal::Vec2([x, y]),
-                                    _ => FastDefaultVal::Other,
-                                },
-                                Some("Vector3") => match (f("x"), f("y"), f("z")) {
-                                    (Some(x), Some(y), Some(z)) => FastDefaultVal::Vec3([x, y, z]),
-                                    _ => FastDefaultVal::Other,
-                                },
-                                Some("UDim") => match (f("scale"), f("offset")) {
-                                    (Some(s), Some(o)) => FastDefaultVal::UDim([s, o]),
-                                    _ => FastDefaultVal::Other,
-                                },
-                                Some("UDim2") => {
-                                    match (f("xScale"), f("xOffset"), f("yScale"), f("yOffset")) {
-                                        (Some(xs), Some(xo), Some(ys), Some(yo)) => {
-                                            FastDefaultVal::UDim2([xs, xo, ys, yo])
-                                        }
-                                        _ => FastDefaultVal::Other,
-                                    }
-                                }
-                                Some("Color3") => match (f("r"), f("g"), f("b")) {
-                                    (Some(r), Some(g), Some(b)) => {
-                                        FastDefaultVal::Color3([r, g, b])
-                                    }
-                                    _ => FastDefaultVal::Other,
-                                },
-                                Some("Rect") => {
-                                    match (f("minX"), f("minY"), f("maxX"), f("maxY")) {
-                                        (Some(a), Some(b), Some(c), Some(d)) => {
-                                            FastDefaultVal::Rect([a, b, c, d])
-                                        }
-                                        _ => FastDefaultVal::Other,
-                                    }
-                                }
-                                Some("CFrame") => obj
-                                    .get("components")
-                                    .and_then(Value::as_array)
-                                    .filter(|c| c.len() == 12)
-                                    .and_then(|c| {
-                                        let mut out = [0.0_f64; 12];
-                                        for (i, v) in c.iter().enumerate() {
-                                            out[i] = v.as_f64()?;
-                                        }
-                                        Some(FastDefaultVal::CFrame(out))
-                                    })
-                                    .unwrap_or(FastDefaultVal::Other),
-                                _ => FastDefaultVal::Other,
-                            }
-                        }
-                        _ => FastDefaultVal::Other,
-                    };
-                    OneSidedRule::Default(parsed)
-                }
-            }
-        };
-        entry
-            .verify_one_sided
-            .insert(name.to_string(), rule.clone());
-        rule
     }
 
     pub(crate) fn one_sided_rule(&mut self, class_name: &str, name: &str) -> OneSidedRule {
