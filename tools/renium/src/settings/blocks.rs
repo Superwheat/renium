@@ -2517,15 +2517,8 @@ impl<'a> BlockStore<'a> {
         kept: Option<usize>,
         moved: Option<Moved>,
     ) -> Result<StoreRows> {
-        use super::captured::{
-            UNIQUE_ID, document_row_digest, value_digest, whole_document_row_digest,
-        };
+        use super::captured::{UNIQUE_ID, value_digest};
         let kept = kept.filter(|kept| *kept < instances.len());
-        let digest_of: fn(&SettingsBytecodeInstance) -> ([u8; 16], [u8; 16]) = if whole {
-            whole_document_row_digest
-        } else {
-            document_row_digest
-        };
         // The rows of a shared block are not read, and neither is a pool
         // frame they alone name: a damaged one fails here as it fails their
         // read.
@@ -2567,7 +2560,7 @@ impl<'a> BlockStore<'a> {
                         .collect();
                     return Ok((block_rows, pool_entries));
                 }
-                if let Some(streamed) = self.digest_block_streaming(
+                let streamed = self.digest_block_streaming(
                     &open,
                     block,
                     rows,
@@ -2577,71 +2570,8 @@ impl<'a> BlockStore<'a> {
                         moved: moved.as_ref(),
                         database,
                     },
-                )? {
-                    return Ok((streamed, pool_entries));
-                }
-                self.block_into(&open, rows, |_| true, Texts::All)?;
-                let mut digests = Vec::with_capacity(rows.len());
-                for (row, instance) in (block.first..).zip(rows) {
-                    let named = whole
-                        && instance
-                            .properties
-                            .values()
-                            .chain(instance.attributes.values())
-                            .any(names_an_instance_by_id);
-                    let orig_parent = instance.parent_index;
-                    let (sum, unique_id, engine) = match &moved {
-                        Some(moved) => {
-                            moved.parent_in_state(instance);
-                            let (properties, attributes) = (
-                                moved.values_in_state(&instance.properties),
-                                moved.values_in_state(&instance.attributes),
-                            );
-                            let properties = properties
-                                .map(|placed| std::mem::replace(&mut instance.properties, placed));
-                            let attributes = attributes
-                                .map(|placed| std::mem::replace(&mut instance.attributes, placed));
-                            let (sum, uid) = digest_of(instance);
-                            let engine = if whole {
-                                [0; 16]
-                            } else {
-                                engine_state_digest(database, instance)
-                            };
-                            if let Some(properties) = properties {
-                                instance.properties = properties;
-                            }
-                            if let Some(attributes) = attributes {
-                                instance.attributes = attributes;
-                            }
-                            if !whole {
-                                instance.parent_index = orig_parent;
-                            }
-                            (sum, uid, engine)
-                        }
-                        None => {
-                            let (sum, uid) = digest_of(instance);
-                            let engine = if whole {
-                                [0; 16]
-                            } else {
-                                engine_state_digest(database, instance)
-                            };
-                            (sum, uid, engine)
-                        }
-                    };
-                    digests.push((sum, unique_id, engine, named.then_some(row)));
-                    if kept == Some(row) {
-                        instance
-                            .properties
-                            .values_mut()
-                            .for_each(crate::settings::held::resolve_all);
-                    } else {
-                        instance
-                            .properties
-                            .retain(|name, _| whole && name == UNIQUE_ID);
-                        instance.attributes.clear();
-                    }
-                }
-                Ok((digests, pool_entries))
+                )?;
+                Ok((streamed, pool_entries))
             })
             .collect::<Result<Vec<_>>>()?;
         drop(blocks);
@@ -2721,7 +2651,7 @@ impl<'a> BlockStore<'a> {
         block: &Block,
         rows: &mut [SettingsBytecodeInstance],
         opts: DigestBlockOpts<'_>,
-    ) -> Result<Option<Vec<StreamedRowDigest>>> {
+    ) -> Result<Vec<StreamedRowDigest>> {
         use super::captured::{
             EMPTY_ATTRIBUTES_DIGEST, RowHasher, StrOrHash, UNIQUE_ID, row_digest_header,
         };
@@ -2903,7 +2833,7 @@ impl<'a> BlockStore<'a> {
             let named_row = (opts.whole && state.named_flags[row]).then_some(block.first + row);
             digests.push((h.finish(), state.unique_ids[row], engine, named_row));
         }
-        Ok(Some(digests))
+        Ok(digests)
     }
 
     fn load_digest_prop_pool(
@@ -3241,18 +3171,7 @@ impl<'a> BlockStore<'a> {
                 reader.set_position(save_pos);
                 self.digest_fallback_wire_value(reader, 8, row, state, opts, get_resolved_refs)
             }
-            _ => {
-                let str_refs = get_resolved_refs()?;
-                let scope = ValueScope::from_borrowed(str_refs, self.rows, &self.budget, None);
-                let value = decode_raw_value_payload(reader, kind, scope, 0)?;
-                if opts.whole && names_an_instance_by_id(&value) {
-                    state.named_flags[row] = true;
-                }
-                Ok(match opts.moved.and_then(|m| m.value_in_state(&value)) {
-                    Some(placed) => value_digest(&placed),
-                    None => value_digest(&value),
-                })
-            }
+            _ => self.digest_fallback_wire_value(reader, kind, row, state, opts, get_resolved_refs),
         }
     }
 
@@ -8354,25 +8273,6 @@ pub(crate) fn fast_verify_aligned_v12_rows(
     Ok(Some(verified))
 }
 
-/// Digest of the engine-state properties (skipped by `document_row_digest`) of an instance.
-fn engine_state_digest(
-    database: Option<&rbx_reflection::ReflectionDatabase<'_>>,
-    instance: &SettingsBytecodeInstance,
-) -> [u8; 16] {
-    use super::captured::{RowHasher, UNIQUE_ID, is_digested_with_db, value_digest};
-    use crate::settings::equivalence::digest_text;
-    let mut eh: Option<RowHasher> = None;
-    for (name, value) in &instance.properties {
-        if name.as_str() != UNIQUE_ID && !is_digested_with_db(database, &instance.class_name, name)
-        {
-            let h = eh.get_or_insert_with(RowHasher::new);
-            h.update(&[1]);
-            digest_text(h, name);
-            h.update(&value_digest(value));
-        }
-    }
-    eh.map_or([0; 16], RowHasher::finish)
-}
 
 /// A v12 store that an edit reads and writes for `RetainedPropertyColumns`:
 /// the instances it makes complete come from their blocks, and only the
