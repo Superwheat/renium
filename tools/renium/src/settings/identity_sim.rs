@@ -211,12 +211,16 @@ fn parallel_subtree_keys_match_interned_keys_on_seeded_trees() {
         let exact = pool.install(|| {
             compute_subtree_keys(
                 &reference,
-                &ref_graph,
                 ref_required,
                 &observed,
-                &obs_graph,
                 &obs_tree,
                 obs_required,
+                &DecodedContent {
+                    reference: &reference,
+                    ref_graph: &ref_graph,
+                    observed: &observed,
+                    obs_graph: &obs_graph,
+                },
             )
         });
         let (actual_ref, actual_obs) = (&exact.keys.0, &exact.keys.1);

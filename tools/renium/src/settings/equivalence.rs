@@ -720,316 +720,51 @@ fn persistent_identity_index_from_slice(
     result
 }
 
-fn compute_subtree_keys_compact(
-    reference: &SettingsBytecode,
-    ref_meta: &[CompactRowMeta],
-    ref_required: Vec<bool>,
-    observed: &SettingsBytecode,
-    obs_meta: &[CompactRowMeta],
-    obs_tree: &DocTree,
-    obs_required: Vec<bool>,
-) -> ExactSubtreeKeys {
-    use std::hash::{Hash as _, Hasher as _};
-    const OBS_BIT: u32 = 1 << 31;
-    const IDX_MASK: u32 = !OBS_BIT;
+/// The rows of two compact documents, told apart by the exact digest each row carries.
+struct CompactContent<'a> {
+    reference: &'a SettingsBytecode,
+    ref_meta: &'a [CompactRowMeta],
+    observed: &'a SettingsBytecode,
+    obs_meta: &'a [CompactRowMeta],
+}
 
-    let ref_count = reference.instances.len();
-    let obs_count = observed.instances.len();
-    assert!(ref_count < (OBS_BIT as usize) && obs_count < (OBS_BIT as usize));
-
-    let ((ref_tree, (ref_in_levels, ref_levels)), (obs_in_levels, obs_levels)) = rayon::join(
-        || {
-            let tree = DocTree::build(reference);
-            let prepared = prepare_subtree_levels(reference, &tree, ref_required);
-            (tree, prepared)
-        },
-        || prepare_subtree_levels(observed, obs_tree, obs_required),
-    );
-
-    let parallel = ref_count + obs_count >= 512 && rayon::current_num_threads() > 1;
-    let hash_self = |inst: &SettingsBytecodeInstance, digest: &[u8; 16]| -> u64 {
+impl CompactContent<'_> {
+    fn hash(instance: &SettingsBytecodeInstance, digest: &[u8; 16]) -> u64 {
+        use std::hash::{Hash as _, Hasher as _};
         let mut hasher = fixed_identity_hasher();
-        inst.name.hash(&mut hasher);
-        inst.class_name.hash(&mut hasher);
+        instance.name.hash(&mut hasher);
+        instance.class_name.hash(&mut hasher);
         digest.hash(&mut hasher);
         hasher.finish()
-    };
-    let ((ref_self_hash, ref_reflexive), obs_self_hash) = rayon::join(
-        || {
-            let hashes: Vec<u64> = if parallel {
-                (0..ref_count)
-                    .into_par_iter()
-                    .map(|i| {
-                        if ref_in_levels[i] {
-                            hash_self(&reference.instances[i], &ref_meta[i].exact_digest)
-                        } else {
-                            0
-                        }
-                    })
-                    .collect()
-            } else {
-                (0..ref_count)
-                    .map(|i| {
-                        if ref_in_levels[i] {
-                            hash_self(&reference.instances[i], &ref_meta[i].exact_digest)
-                        } else {
-                            0
-                        }
-                    })
-                    .collect()
-            };
-            let refl = (0..ref_count)
-                .map(|i| ref_in_levels[i] && ref_meta[i].reflexive)
-                .collect::<Vec<_>>();
-            (hashes, refl)
-        },
-        || {
-            if parallel {
-                (0..obs_count)
-                    .into_par_iter()
-                    .map(|i| {
-                        if obs_in_levels[i] {
-                            hash_self(&observed.instances[i], &obs_meta[i].exact_digest)
-                        } else {
-                            0
-                        }
-                    })
-                    .collect::<Vec<_>>()
-            } else {
-                (0..obs_count)
-                    .map(|i| {
-                        if obs_in_levels[i] {
-                            hash_self(&observed.instances[i], &obs_meta[i].exact_digest)
-                        } else {
-                            0
-                        }
-                    })
-                    .collect::<Vec<_>>()
-            }
-        },
-    );
-    drop(ref_in_levels);
-    drop(obs_in_levels);
-
-    let mut ref_child_keys: Vec<u32> = vec![0; ref_tree.child_indices.len()];
-    let mut obs_child_keys: Vec<u32> = vec![0; obs_tree.child_indices.len()];
-    let mut ref_result: Vec<usize> = vec![0; ref_count];
-    let mut obs_result: Vec<usize> = vec![0; obs_count];
-    let mut next_id = 1usize;
-
-    let max_levels = ref_levels.len().max(obs_levels.len());
-    for height in 0..max_levels {
-        let r_nodes: &[u32] = ref_levels.get(height).map_or(&[], Vec::as_slice);
-        let o_nodes: &[u32] = obs_levels.get(height).map_or(&[], Vec::as_slice);
-        let total = r_nodes.len() + o_nodes.len();
-        if total == 0 {
-            continue;
-        }
-
-        if height > 0 {
-            for &node in r_nodes {
-                let idx = node as usize;
-                let s = ref_tree.child_offsets[idx] as usize;
-                let e = ref_tree.child_offsets[idx + 1] as usize;
-                let dst = &mut ref_child_keys[s..e];
-                for (slot, &child) in dst.iter_mut().zip(&ref_tree.child_indices[s..e]) {
-                    *slot = ref_result[child as usize] as u32;
-                }
-                dst.sort_unstable();
-            }
-            for &node in o_nodes {
-                let idx = node as usize;
-                let s = obs_tree.child_offsets[idx] as usize;
-                let e = obs_tree.child_offsets[idx + 1] as usize;
-                let dst = &mut obs_child_keys[s..e];
-                for (slot, &child) in dst.iter_mut().zip(&obs_tree.child_indices[s..e]) {
-                    *slot = obs_result[child as usize] as u32;
-                }
-                dst.sort_unstable();
-            }
-        }
-
-        let full_hash_ref = |node: u32| -> u64 {
-            let idx = node as usize;
-            let mut h = ref_self_hash[idx];
-            if height > 0 {
-                let s = ref_tree.child_offsets[idx] as usize;
-                let e = ref_tree.child_offsets[idx + 1] as usize;
-                let mut hasher = fixed_identity_hasher();
-                h.hash(&mut hasher);
-                ref_child_keys[s..e].hash(&mut hasher);
-                h = hasher.finish();
-            }
-            h
-        };
-        let full_hash_obs = |node: u32| -> u64 {
-            let idx = node as usize;
-            let mut h = obs_self_hash[idx];
-            if height > 0 {
-                let s = obs_tree.child_offsets[idx] as usize;
-                let e = obs_tree.child_offsets[idx + 1] as usize;
-                let mut hasher = fixed_identity_hasher();
-                h.hash(&mut hasher);
-                obs_child_keys[s..e].hash(&mut hasher);
-                h = hasher.finish();
-            }
-            h
-        };
-
-        let num_shards = if total >= 512 && rayon::current_num_threads() > 1 {
-            64usize
-        } else {
-            1usize
-        };
-        let mut shards: Vec<Vec<(u64, u32)>> = if num_shards == 1 {
-            vec![Vec::with_capacity(total)]
-        } else {
-            let per = (total / num_shards).saturating_add(16);
-            (0..num_shards).map(|_| Vec::with_capacity(per)).collect()
-        };
-        if num_shards == 1 {
-            let shard = &mut shards[0];
-            for &node in r_nodes {
-                shard.push((full_hash_ref(node), node));
-            }
-            for &node in o_nodes {
-                shard.push((full_hash_obs(node), node | OBS_BIT));
-            }
-        } else {
-            for &node in r_nodes {
-                let h = full_hash_ref(node);
-                shards[(h >> 58) as usize].push((h, node));
-            }
-            for &node in o_nodes {
-                let h = full_hash_obs(node);
-                shards[(h >> 58) as usize].push((h, node | OBS_BIT));
-            }
-        }
-
-        let nodes_equal = |left_packed: u32, right_packed: u32| -> bool {
-            let (left_obs, left_idx) = (
-                (left_packed & OBS_BIT) != 0,
-                (left_packed & IDX_MASK) as usize,
-            );
-            let (right_obs, right_idx) = (
-                (right_packed & OBS_BIT) != 0,
-                (right_packed & IDX_MASK) as usize,
-            );
-            let left_inst = if left_obs {
-                &observed.instances[left_idx]
-            } else {
-                &reference.instances[left_idx]
-            };
-            let right_inst = if right_obs {
-                &observed.instances[right_idx]
-            } else {
-                &reference.instances[right_idx]
-            };
-            if left_inst.name != right_inst.name || left_inst.class_name != right_inst.class_name {
-                return false;
-            }
-            let left_digest = if left_obs {
-                obs_meta[left_idx].exact_digest
-            } else {
-                ref_meta[left_idx].exact_digest
-            };
-            let right_digest = if right_obs {
-                obs_meta[right_idx].exact_digest
-            } else {
-                ref_meta[right_idx].exact_digest
-            };
-            if left_digest != right_digest {
-                return false;
-            }
-            if height > 0 {
-                let left_kids = if left_obs {
-                    let s = obs_tree.child_offsets[left_idx] as usize;
-                    let e = obs_tree.child_offsets[left_idx + 1] as usize;
-                    &obs_child_keys[s..e]
-                } else {
-                    let s = ref_tree.child_offsets[left_idx] as usize;
-                    let e = ref_tree.child_offsets[left_idx + 1] as usize;
-                    &ref_child_keys[s..e]
-                };
-                let right_kids = if right_obs {
-                    let s = obs_tree.child_offsets[right_idx] as usize;
-                    let e = obs_tree.child_offsets[right_idx + 1] as usize;
-                    &obs_child_keys[s..e]
-                } else {
-                    let s = ref_tree.child_offsets[right_idx] as usize;
-                    let e = ref_tree.child_offsets[right_idx + 1] as usize;
-                    &ref_child_keys[s..e]
-                };
-                if left_kids != right_kids {
-                    return false;
-                }
-            }
-            true
-        };
-
-        let intern_shard = |shard: &mut Vec<(u64, u32)>| -> usize {
-            shard.sort_unstable_by_key(|&(h, _)| h);
-            let mut local_next = 0usize;
-            let mut reps: Vec<(u32, usize)> = Vec::new();
-            let mut pos = 0usize;
-            while pos < shard.len() {
-                let h = shard[pos].0;
-                let mut end = pos + 1;
-                while end < shard.len() && shard[end].0 == h {
-                    end += 1;
-                }
-                if end == pos + 1 {
-                    shard[pos].0 = local_next as u64;
-                    local_next += 1;
-                } else {
-                    reps.clear();
-                    for item in &mut shard[pos..end] {
-                        let packed = item.1;
-                        let found = reps
-                            .iter()
-                            .find(|&&(rep, _)| nodes_equal(packed, rep))
-                            .map(|&(_, id)| id);
-                        let id = match found {
-                            Some(id) => id,
-                            None => {
-                                let id = local_next;
-                                local_next += 1;
-                                reps.push((packed, id));
-                                id
-                            }
-                        };
-                        item.0 = id as u64;
-                    }
-                }
-                pos = end;
-            }
-            local_next
-        };
-
-        let counts: Vec<usize> = if num_shards > 1 {
-            shards.par_iter_mut().map(intern_shard).collect()
-        } else {
-            shards.iter_mut().map(intern_shard).collect()
-        };
-
-        for (shard, count) in shards.into_iter().zip(counts) {
-            let base = next_id;
-            next_id += count;
-            for (local_id, packed) in shard {
-                let id = base + local_id as usize;
-                let idx = (packed & IDX_MASK) as usize;
-                if (packed & OBS_BIT) != 0 {
-                    obs_result[idx] = id;
-                } else {
-                    ref_result[idx] = id;
-                }
-            }
-        }
     }
 
-    ExactSubtreeKeys {
-        keys: (ref_result, obs_result),
-        ref_reflexive,
+    fn digest(&self, (observed, index): (bool, usize)) -> &[u8; 16] {
+        if observed {
+            &self.obs_meta[index].exact_digest
+        } else {
+            &self.ref_meta[index].exact_digest
+        }
+    }
+}
+
+impl SubtreeContent for CompactContent<'_> {
+    fn reference(&self, index: usize) -> (u64, bool) {
+        let meta = &self.ref_meta[index];
+        (
+            Self::hash(&self.reference.instances[index], &meta.exact_digest),
+            meta.reflexive,
+        )
+    }
+
+    fn observed(&self, index: usize) -> u64 {
+        Self::hash(
+            &self.observed.instances[index],
+            &self.obs_meta[index].exact_digest,
+        )
+    }
+
+    fn same(&self, left: (bool, usize), right: (bool, usize)) -> bool {
+        self.digest(left) == self.digest(right)
     }
 }
 
@@ -4857,14 +4592,76 @@ fn exact_stable_map_eq(
     }
 }
 
+/// What a row of either document holds itself, apart from its name, class and children.
+/// A row is named by its side (`true` for the observed document) and its index.
+trait SubtreeContent: Sync {
+    /// The hash of a reference row's content, and whether that content equals itself.
+    fn reference(&self, index: usize) -> (u64, bool);
+    fn observed(&self, index: usize) -> u64;
+    fn same(&self, left: (bool, usize), right: (bool, usize)) -> bool;
+}
+
+/// The rows of two decoded documents, told apart by their values.
+struct DecodedContent<'a> {
+    reference: &'a SettingsBytecode,
+    ref_graph: &'a ReferenceGraph,
+    observed: &'a SettingsBytecode,
+    obs_graph: &'a ReferenceGraph,
+}
+
+impl DecodedContent<'_> {
+    /// The row and whether it names no other instance.
+    fn row(&self, (observed, index): (bool, usize)) -> (&SettingsBytecodeInstance, bool) {
+        if observed {
+            (
+                &self.observed.instances[index],
+                !self.obs_graph.has_outgoing(index),
+            )
+        } else {
+            (
+                &self.reference.instances[index],
+                !self.ref_graph.has_outgoing(index),
+            )
+        }
+    }
+}
+
+impl SubtreeContent for DecodedContent<'_> {
+    fn reference(&self, index: usize) -> (u64, bool) {
+        let (instance, no_refs) = self.row((false, index));
+        hash_instance_self_content(instance, no_refs, true)
+    }
+
+    fn observed(&self, index: usize) -> u64 {
+        let (instance, no_refs) = self.row((true, index));
+        hash_instance_self_content(instance, no_refs, false).0
+    }
+
+    fn same(&self, left: (bool, usize), right: (bool, usize)) -> bool {
+        let ((left, left_no_refs), (right, right_no_refs)) = (self.row(left), self.row(right));
+        exact_stable_map_eq(
+            &left.properties,
+            &right.properties,
+            true,
+            left_no_refs,
+            right_no_refs,
+        ) && exact_stable_map_eq(
+            &left.attributes,
+            &right.attributes,
+            false,
+            left_no_refs,
+            right_no_refs,
+        )
+    }
+}
+
 fn compute_subtree_keys(
     reference: &SettingsBytecode,
-    ref_graph: &ReferenceGraph,
     ref_required: Vec<bool>,
     observed: &SettingsBytecode,
-    obs_graph: &ReferenceGraph,
     obs_tree: &DocTree,
     obs_required: Vec<bool>,
+    content: &impl SubtreeContent,
 ) -> ExactSubtreeKeys {
     use std::hash::{Hash as _, Hasher as _};
     const OBS_BIT: u32 = 1 << 31;
@@ -4890,11 +4687,7 @@ fn compute_subtree_keys(
                 if !ref_in_levels[index] {
                     (0u64, false)
                 } else {
-                    hash_instance_self_content(
-                        &reference.instances[index],
-                        !ref_graph.has_outgoing(index),
-                        true,
-                    )
+                    content.reference(index)
                 }
             };
             let pairs: Vec<(u64, bool)> = if parallel {
@@ -4915,12 +4708,7 @@ fn compute_subtree_keys(
                 if !obs_in_levels[index] {
                     0u64
                 } else {
-                    hash_instance_self_content(
-                        &observed.instances[index],
-                        !obs_graph.has_outgoing(index),
-                        false,
-                    )
-                    .0
+                    content.observed(index)
                 }
             };
             if parallel {
@@ -5089,29 +4877,7 @@ fn compute_subtree_keys(
                     return false;
                 }
             }
-            let left_no_refs = if left_obs {
-                !obs_graph.has_outgoing(left_idx)
-            } else {
-                !ref_graph.has_outgoing(left_idx)
-            };
-            let right_no_refs = if right_obs {
-                !obs_graph.has_outgoing(right_idx)
-            } else {
-                !ref_graph.has_outgoing(right_idx)
-            };
-            exact_stable_map_eq(
-                &left_inst.properties,
-                &right_inst.properties,
-                true,
-                left_no_refs,
-                right_no_refs,
-            ) && exact_stable_map_eq(
-                &left_inst.attributes,
-                &right_inst.attributes,
-                false,
-                left_no_refs,
-                right_no_refs,
-            )
+            content.same((left_obs, left_idx), (right_obs, right_idx))
         };
 
         let intern_shard = |shard: &mut Vec<(u64, u32)>| -> usize {
@@ -7879,23 +7645,31 @@ fn match_settings_ids_inner(
                 .map(|index| !state.is_assigned(index))
                 .collect();
             match compact {
-                Some(compact) => compute_subtree_keys_compact(
+                Some(compact) => compute_subtree_keys(
                     reference,
-                    compact.ref_meta,
                     ref_required,
                     observed,
-                    compact.obs_meta,
                     &observed_tree,
                     obs_required,
+                    &CompactContent {
+                        reference,
+                        ref_meta: compact.ref_meta,
+                        observed,
+                        obs_meta: compact.obs_meta,
+                    },
                 ),
                 None => compute_subtree_keys(
                     reference,
-                    &reference_graph,
                     ref_required,
                     observed,
-                    &observed_graph,
                     &observed_tree,
                     obs_required,
+                    &DecodedContent {
+                        reference,
+                        ref_graph: &reference_graph,
+                        observed,
+                        obs_graph: &observed_graph,
+                    },
                 ),
             }
         });

@@ -3056,7 +3056,7 @@ impl<'a> BlockStore<'a> {
             digest_cframe_f64_value, digest_enum_value, digest_f64_value,
             digest_fixed_floats_value, digest_i64_value, digest_long_string_hash,
             digest_ref_one_based, digest_string_value, digest_two_string_object_with_hashes,
-            digest_u64_value, value_digest,
+            digest_u64_value,
         };
 
         match kind {
@@ -8272,7 +8272,6 @@ pub(crate) fn fast_verify_aligned_v12_rows(
     }
     Ok(Some(verified))
 }
-
 
 /// A v12 store that an edit reads and writes for `RetainedPropertyColumns`:
 /// the instances it makes complete come from their blocks, and only the
