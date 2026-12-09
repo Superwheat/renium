@@ -1889,16 +1889,7 @@ fn compact_positional_values_equivalent(
             if !ref_m.has_ref && !obs_m.has_ref {
                 continue;
             }
-            if reconciliation_maps_equal_with_ids(
-                &ref_inst.class_name,
-                &ref_inst.properties,
-                &obs_inst.properties,
-                ids,
-            ) && reconciliation_values_map_equal_with_ids(
-                &ref_inst.attributes,
-                &obs_inst.attributes,
-                ids,
-            ) {
+            if values_equal_with_ids(ref_inst, obs_inst, ids) {
                 continue;
             }
         }
@@ -1910,9 +1901,11 @@ fn compact_positional_values_equivalent(
     }
 
     let check_chunk = |chunk: &[usize]| -> Result<Option<usize>> {
-        let (ref_res, obs_res) = rayon::join(|| hydrate_ref(chunk), || hydrate_obs(chunk));
-        let ref_rows: AHashMap<usize, SettingsBytecodeInstance> = ref_res?.into_iter().collect();
-        let obs_rows: AHashMap<usize, SettingsBytecodeInstance> = obs_res?.into_iter().collect();
+        let (ref_rows, obs_rows) = rayon::join(
+            || hydrated(hydrate_ref, chunk),
+            || hydrated(hydrate_obs, chunk),
+        );
+        let (ref_rows, obs_rows) = (ref_rows?, obs_rows?);
         Ok(chunk.par_iter().copied().find_any(|&i| {
             let ref_inst = &ref_rows[&i];
             let obs_inst = match kept_camera {
@@ -1924,38 +1917,19 @@ fn compact_positional_values_equivalent(
             {
                 return true;
             }
-            !(reconciliation_maps_equal_with_ids(
-                &ref_inst.class_name,
-                &ref_inst.properties,
-                &obs_inst.properties,
-                ids,
-            ) && reconciliation_values_map_equal_with_ids(
-                &ref_inst.attributes,
-                &obs_inst.attributes,
-                ids,
-            ))
+            !values_equal_with_ids(ref_inst, obs_inst, ids)
         }))
     };
 
     let check_slice = |rows: &[usize], label: &str| -> Result<bool> {
-        if rows.len() > 512 {
-            let sample_len = 256usize;
-            let step = rows.len() / sample_len;
-            let sample: Vec<usize> = (0..sample_len).map(|k| rows[k * step]).collect();
-            if let Some(row) = check_chunk(&sample)? {
-                log_global(
-                    4,
-                    format_args!(
-                        "[renium] positional check mismatch ({label} sample): high={} low={} row={row} class={}",
-                        high_prio.len(),
-                        low_prio.len(),
-                        reference.document.instances[row].class_name,
-                    ),
-                );
-                return Ok(false);
-            }
-        }
-        for chunk in rows.chunks(COMPACT_HYDRATE_BATCH) {
+        // A sample of a long list finds a store that differs throughout
+        // before every row of it is read.
+        let sample = (rows.len() > 512).then(|| {
+            let step = rows.len() / 256;
+            (0..256).map(|at| rows[at * step]).collect::<Vec<_>>()
+        });
+        let chunks = (sample.iter().map(Vec::as_slice)).chain(rows.chunks(COMPACT_HYDRATE_BATCH));
+        for chunk in chunks {
             if let Some(row) = check_chunk(chunk)? {
                 log_global(
                     4,
@@ -1991,10 +1965,8 @@ fn compact_positions_add_enum_types(
         .filter_map(|(i, meta)| meta.has_untyped_enum.then_some(i))
         .collect();
     for chunk in candidates.chunks(COMPACT_HYDRATE_BATCH) {
-        let ref_rows: AHashMap<usize, SettingsBytecodeInstance> =
-            hydrate_ref(chunk)?.into_iter().collect();
-        let obs_rows: AHashMap<usize, SettingsBytecodeInstance> =
-            hydrate_obs(chunk)?.into_iter().collect();
+        let ref_rows = hydrated(hydrate_ref, chunk)?;
+        let obs_rows = hydrated(hydrate_obs, chunk)?;
         let adds = chunk.par_iter().any(|&i| {
             let obs_inst = match kept_camera {
                 Some((cam_idx, saved)) if cam_idx == i => saved,
@@ -2086,16 +2058,7 @@ fn compact_final_documents_equivalent(
         if reference.meta[ref_idx].full_digest == observed.meta[obs_idx].full_digest
             && !reference.meta[ref_idx].has_untyped_enum
             && ((!reference.meta[ref_idx].has_ref && !observed.meta[obs_idx].has_ref)
-                || (reconciliation_maps_equal_with_ids(
-                    &ref_inst.class_name,
-                    &ref_inst.properties,
-                    &obs_inst.properties,
-                    ids,
-                ) && reconciliation_values_map_equal_with_ids(
-                    &ref_inst.attributes,
-                    &obs_inst.attributes,
-                    ids,
-                )))
+                || values_equal_with_ids(ref_inst, obs_inst, ids))
         {
             continue;
         }
@@ -2160,17 +2123,7 @@ fn compact_final_documents_equivalent(
                 return true;
             }
             ref_inst.properties.get("UniqueId") == obs_inst.properties.get("UniqueId")
-                && reconciliation_maps_equal_with_ids(
-                    &ref_inst.class_name,
-                    &ref_inst.properties,
-                    &obs_inst.properties,
-                    ids,
-                )
-                && reconciliation_values_map_equal_with_ids(
-                    &ref_inst.attributes,
-                    &obs_inst.attributes,
-                    ids,
-                )
+                && values_equal_with_ids(ref_inst, obs_inst, ids)
         });
         if !batch_ok {
             return Ok(false);
@@ -2622,17 +2575,7 @@ pub(crate) fn pulled_instance_values_unchanged_with_cache(
         right: &no_ids,
     };
     let unchanged = |reference: &SettingsBytecodeInstance, observed: &SettingsBytecodeInstance| {
-        reference.class_name == "PackageLink"
-            || reconciliation_maps_equal_with_ids(
-                &reference.class_name,
-                &reference.properties,
-                &observed.properties,
-                ids,
-            ) && reconciliation_values_map_equal_with_ids(
-                &reference.attributes,
-                &observed.attributes,
-                ids,
-            )
+        reference.class_name == "PackageLink" || values_equal_with_ids(reference, observed, ids)
     };
     let as_held = unchanged(reference, observed);
     if !cache.needs_canonicalize(reference) && !cache.needs_canonicalize(observed) {
@@ -7536,16 +7479,7 @@ fn positional_values_equivalent(
             || preserve_viewport
                 && is_reconciliation_protected_workspace_camera(reference, index)
                 && is_reconciliation_protected_workspace_camera(observed, observed_index)
-            || reconciliation_maps_equal_with_ids(
-                &reference_instance.class_name,
-                &reference_instance.properties,
-                &observed_instance.properties,
-                ids,
-            ) && reconciliation_values_map_equal_with_ids(
-                &reference_instance.attributes,
-                &observed_instance.attributes,
-                ids,
-            )
+            || values_equal_with_ids(reference_instance, observed_instance, ids)
     };
     if observed.instances.len() >= 2_048 && rayon::current_num_threads() > 1 {
         observed.instances.par_iter().enumerate().all(equivalent)
@@ -7804,17 +7738,7 @@ fn align_settings_ids_for_contiguous_structural_change(
         let (reference_index, observed_index) = index_map.pair_at(position);
         let reference = &reference.instances[reference_index];
         let observed = &observed.instances[observed_index];
-        reference.class_name == "PackageLink"
-            || reconciliation_maps_equal_with_ids(
-                &reference.class_name,
-                &reference.properties,
-                &observed.properties,
-                ids,
-            ) && reconciliation_values_map_equal_with_ids(
-                &reference.attributes,
-                &observed.attributes,
-                ids,
-            )
+        reference.class_name == "PackageLink" || values_equal_with_ids(reference, observed, ids)
     };
     let common_matches = if common_len >= 2_048 && rayon::current_num_threads() > 1 {
         (0..common_len).into_par_iter().all(equivalent)
@@ -8382,16 +8306,7 @@ fn settings_documents_match(
                     || preserve_viewport
                         && is_reconciliation_protected_workspace_camera(left, left_index)
                         && is_reconciliation_protected_workspace_camera(right, right_index)
-                    || reconciliation_maps_equal_with_ids(
-                        &left_instance.class_name,
-                        &left_instance.properties,
-                        &right_instance.properties,
-                        ids,
-                    ) && reconciliation_values_map_equal_with_ids(
-                        &left_instance.attributes,
-                        &right_instance.attributes,
-                        ids,
-                    ))
+                    || values_equal_with_ids(left_instance, right_instance, ids))
         })
 }
 
@@ -8635,6 +8550,17 @@ fn value_trivially_self_equal(value: &Value) -> bool {
         },
         Value::Array(_) => false,
     }
+}
+
+/// Whether two instances hold the same properties and attributes, a
+/// reference read as the instance its id is paired with.
+fn values_equal_with_ids(
+    left: &SettingsBytecodeInstance,
+    right: &SettingsBytecodeInstance,
+    ids: PairedStoreIds<'_>,
+) -> bool {
+    reconciliation_maps_equal_with_ids(&left.class_name, &left.properties, &right.properties, ids)
+        && reconciliation_values_map_equal_with_ids(&left.attributes, &right.attributes, ids)
 }
 
 fn reconciliation_maps_equal_with_ids(
