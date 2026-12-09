@@ -1,7 +1,6 @@
 use std::fs;
 use std::io::{Read, Seek, Write};
 use std::path::PathBuf;
-use std::sync::OnceLock;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -20,27 +19,18 @@ const CACHE_INTERVAL_MS: u128 = 5 * 60 * 1000;
 const LOCK_TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_RESPONSE_BYTES: u64 = 1024 * 1024;
 const REFRESH_RESERVATION_MS: u128 = 30_000;
-static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+const LATEST_RELEASE: &str = "https://github.com/Superwheat/renium/releases/latest";
+const RELEASE_DOWNLOADS: &str = "https://github.com/Superwheat/renium/releases/download";
 
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Cache {
     schema_version: u32,
     checked_at_unix_ms: u128,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    etag: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     manifest: Option<SignedUpdateManifest>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     error: Option<String>,
-}
-
-enum ManifestResponse {
-    Modified {
-        manifest: SignedUpdateManifest,
-        etag: Option<String>,
-    },
-    NotModified,
 }
 
 struct Lock {
@@ -117,14 +107,24 @@ impl Drop for Lock {
     }
 }
 
-fn agent() -> &'static ureq::Agent {
-    AGENT.get_or_init(|| {
-        ureq::AgentBuilder::new()
-            .timeout_connect(Duration::from_secs(5))
-            .timeout_read(Duration::from_secs(10))
-            .timeout_write(Duration::from_secs(10))
-            .build()
-    })
+/// The answer to a request, which follows no more than `redirects` redirects.
+fn answer(url: &str, redirects: u32) -> Result<ureq::Response> {
+    let agent = ureq::AgentBuilder::new()
+        .redirects(redirects)
+        .timeout_connect(Duration::from_secs(5))
+        .timeout_read(Duration::from_secs(10))
+        .timeout_write(Duration::from_secs(10))
+        .build();
+    let request = agent
+        .get(url)
+        .set("User-Agent", concat!("Renium/", env!("CARGO_PKG_VERSION")));
+    match request.call() {
+        Ok(response) => Ok(response),
+        Err(ureq::Error::Status(status, _)) => {
+            bail!("GitHub release check returned HTTP {status}")
+        }
+        Err(ureq::Error::Transport(error)) => Err(error).context("GitHub release check failed"),
+    }
 }
 
 fn read_response(response: ureq::Response, label: &str) -> Result<Vec<u8>> {
@@ -140,29 +140,33 @@ fn read_response(response: ureq::Response, label: &str) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn fetch_https_manifest(source: &str, etag: Option<&str>) -> Result<ManifestResponse> {
-    let mut request = agent()
-        .get(source)
-        .set("User-Agent", concat!("Renium/", env!("CARGO_PKG_VERSION")));
-    if let Some(etag) = etag {
-        request = request.set("If-None-Match", etag);
+/// The version of the latest release. GitHub answers a request for the
+/// latest release's page with a redirect to the page of its tag, so asking
+/// downloads no release file.
+fn latest_release() -> Result<String> {
+    let response = answer(LATEST_RELEASE, 0)?;
+    let version = response.header("Location").and_then(tagged_version);
+    version.context("GitHub named no latest release")
+}
+
+fn tagged_version(location: &str) -> Option<String> {
+    let version = location.rsplit_once("/releases/tag/v")?.1;
+    Version::parse(version).ok()?;
+    Some(version.to_string())
+}
+
+/// The manifest of the release `version`, which is a file of that release.
+fn release_manifest(version: &str) -> Result<SignedUpdateManifest> {
+    let url = format!("{RELEASE_DOWNLOADS}/v{version}/update-manifest.json");
+    let manifest = parse_manifest(&read_response(answer(&url, 5)?, "update manifest")?)?;
+    verify_manifest(&manifest)?;
+    if manifest.payload.version != version {
+        bail!(
+            "The update manifest of release {version} names version {}",
+            manifest.payload.version
+        );
     }
-    let response = match request.call() {
-        Ok(response) if response.status() == 304 => {
-            return Ok(ManifestResponse::NotModified);
-        }
-        Ok(response) => response,
-        Err(ureq::Error::Status(304, _)) => return Ok(ManifestResponse::NotModified),
-        Err(ureq::Error::Status(status, _)) => {
-            bail!("GitHub release check returned HTTP {status}")
-        }
-        Err(ureq::Error::Transport(error)) => {
-            return Err(error).context("GitHub release check failed");
-        }
-    };
-    let etag = response.header("ETag").map(str::to_owned);
-    let manifest = parse_manifest(&read_response(response, "update manifest")?)?;
-    Ok(ManifestResponse::Modified { manifest, etag })
+    Ok(manifest)
 }
 
 fn cache_path() -> Result<PathBuf> {
@@ -277,47 +281,25 @@ pub(super) fn manifest(source: &str) -> Result<SignedUpdateManifest> {
         Some(cache) if is_fresh(&cache) => return cached_manifest(cache),
         cache => cache,
     };
-    let response = fetch_https_manifest(
-        DEFAULT_UPDATE_MANIFEST,
-        previous.as_ref().and_then(|cache| cache.etag.as_deref()),
-    );
-    let response = match response {
-        Ok(response) => response,
-        Err(error) => {
-            let cache = Cache {
-                schema_version: 2,
-                checked_at_unix_ms: current_millis(),
-                etag: previous.as_ref().and_then(|cache| cache.etag.clone()),
-                manifest: previous.and_then(|cache| cache.manifest),
-                error: Some(format!("{error:#}")),
-            };
-            if let Err(cache_error) = write_cache(&cache) {
-                eprintln!("[renium] warning: failed to cache update check: {cache_error:#}");
-            }
-            return cached_manifest(cache);
+    let held = previous.and_then(|cache| cache.manifest);
+    let fetched = latest_release().and_then(|version| {
+        if held
+            .as_ref()
+            .is_some_and(|held| held.payload.version == version)
+        {
+            return Ok(None);
         }
-    };
-    let (manifest, etag) = match response {
-        ManifestResponse::Modified { manifest, etag } => {
-            verify_manifest(&manifest)?;
-            (manifest, etag)
-        }
-        ManifestResponse::NotModified => {
-            let cache = previous.context("GitHub returned 304 without a cached update manifest")?;
-            (
-                cache
-                    .manifest
-                    .context("GitHub returned 304 without a cached update manifest")?,
-                cache.etag,
-            )
-        }
+        release_manifest(&version).map(Some)
+    });
+    let (manifest, error) = match fetched {
+        Ok(fresh) => (fresh.or(held), None),
+        Err(error) => (held, Some(format!("{error:#}"))),
     };
     let cache = Cache {
         schema_version: 2,
         checked_at_unix_ms: current_millis(),
-        etag,
-        manifest: Some(manifest),
-        error: None,
+        manifest,
+        error,
     };
     if let Err(error) = write_cache(&cache) {
         eprintln!("[renium] warning: failed to cache update check: {error:#}");
@@ -328,6 +310,14 @@ pub(super) fn manifest(source: &str) -> Result<SignedUpdateManifest> {
 #[cfg(test)]
 mod reservation_tests {
     use super::*;
+
+    #[test]
+    fn latest_release_is_read_from_the_redirect_to_its_tag() {
+        let page = "https://github.com/Superwheat/renium/releases/tag/v0.6.15";
+        assert_eq!(tagged_version(page).as_deref(), Some("0.6.15"));
+        assert_eq!(tagged_version("https://github.com/login"), None);
+        assert_eq!(tagged_version("https://x/releases/tag/vnext"), None);
+    }
 
     #[test]
     fn admission_is_exclusive_recovers_and_cancels_failed_launches() {
