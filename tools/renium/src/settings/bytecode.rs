@@ -3985,7 +3985,7 @@ pub(crate) fn write_fresh_service_settings_binary_file(
     let write_file = || -> Result<[u8; 32]> {
         let writer = {
             let _span = crate::app::profile::span("captured store encode");
-            blocks::encode_state(state, (&instances, &lookup), None, None)?
+            blocks::encode_state(state, (&instances, &lookup), None, None, None)?
         };
         let digest: [u8; 32] = Sha256::digest(&writer).into();
         let mut file = OpenOptions::new()
@@ -4031,7 +4031,7 @@ pub(crate) fn encode_service_settings_binary_over(
     let _span = crate::app::profile::span("captured store encode");
     let instances = collect_service_settings_binary_instances(state);
     let lookup = build_settings_binary_instance_lookup(state, &instances);
-    blocks::encode_state(state, (&instances, &lookup), None, previous)
+    blocks::encode_state(state, (&instances, &lookup), None, previous, None)
 }
 
 /// The payload of a captured store before it is compressed: in a v12 store,

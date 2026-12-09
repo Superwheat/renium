@@ -631,30 +631,26 @@ pub(super) fn encode_with_lookup(
     block_rows: usize,
 ) -> Result<Vec<u8>> {
     let ranges = block_ranges(document.instances.len(), block_rows);
-    let owned_entries = Mutex::new(BTreeMap::<[u8; 16], (usize, Option<String>)>::new());
-    let (structure, contents) = rayon::join(
-        || structure_content(document, lookup),
-        || {
-            ranges
-                .par_iter()
-                .map(|range| {
-                    let block = prepared(&document.instances[range.clone()], lookup)?;
-                    let content = block.content(lookup)?;
-                    record_owned_entries(&owned_entries, &block)?;
-                    Ok((block.rows, content))
-                })
-                .collect::<Result<Vec<_>>>()
-        },
-    );
-    let owned_entries = owned_entries
-        .into_inner()
-        .unwrap_or_else(|e| e.into_inner());
-    encode_contents(structure?, contents?, &owned_entries, previous)
+    over_previous(previous, None, |previous: Option<&BlockStore<'_>>| {
+        write_store(
+            &ranges,
+            previous,
+            || {
+                let content = structure_content(document, lookup)?;
+                framed_with(&content, held_structure(previous), &mut FrameCodec::new())
+            },
+            |codec, at, range| {
+                let block = prepared(&document.instances[range.clone()], lookup)?;
+                block.framed(lookup, held_block(previous, at), codec)
+            },
+        )
+    })
 }
 
-/// Optional hints from `changed_rows` so `encode_state_with_hint` can reuse the
-/// already-opened previous store, copy unchanged structure/value blocks verbatim,
-/// and avoid re-decompressing unchanged blocks just to count their pool entries.
+/// What a pull that compared the capture with the store already knows of
+/// both: the store opened, the blocks and the structure that stand as they
+/// are, the pool entries each of those blocks names, and the hashes of the
+/// capture's long strings.
 pub(super) struct EncodeStateHint<'a> {
     pub(super) previous: Option<&'a BlockStore<'a>>,
     pub(super) structure_unchanged: bool,
@@ -674,38 +670,12 @@ pub(super) fn encode_state<'a>(
     ),
     replaced: Option<ReplacedRow<'a>>,
     previous: Option<&[u8]>,
+    hint: Option<EncodeStateHint<'_>>,
 ) -> Result<Vec<u8>> {
-    encode_state_in_blocks_with_hint(state, records, replaced, previous, None, BLOCK_ROWS)
+    encode_state_in_blocks(state, records, replaced, previous, hint, BLOCK_ROWS)
 }
 
-pub(super) fn encode_state_with_hint<'a>(
-    state: &'a ServiceState,
-    records: (
-        &'a [SettingsBinaryInstance<'a>],
-        &SettingsBinaryInstanceLookup<'_>,
-    ),
-    replaced: Option<ReplacedRow<'a>>,
-    previous: Option<&[u8]>,
-    hint: EncodeStateHint<'_>,
-) -> Result<Vec<u8>> {
-    encode_state_in_blocks_with_hint(state, records, replaced, previous, Some(hint), BLOCK_ROWS)
-}
-
-#[cfg(test)]
 fn encode_state_in_blocks<'a>(
-    state: &'a ServiceState,
-    records: (
-        &'a [SettingsBinaryInstance<'a>],
-        &SettingsBinaryInstanceLookup<'_>,
-    ),
-    replaced: Option<ReplacedRow<'a>>,
-    previous: Option<&[u8]>,
-    block_rows: usize,
-) -> Result<Vec<u8>> {
-    encode_state_in_blocks_with_hint(state, records, replaced, previous, None, block_rows)
-}
-
-fn encode_state_in_blocks_with_hint<'a>(
     state: &'a ServiceState,
     (records, lookup): (
         &'a [SettingsBinaryInstance<'a>],
@@ -716,256 +686,139 @@ fn encode_state_in_blocks_with_hint<'a>(
     hint: Option<EncodeStateHint<'_>>,
     block_rows: usize,
 ) -> Result<Vec<u8>> {
-    let owned_prev = if hint.as_ref().and_then(|h| h.previous).is_some() {
-        None
-    } else {
-        previous
-            .and_then(|bytes| BlockStore::open(bytes).ok())
-            .filter(|store| store.writer == writer())
-    };
-    let prev_store = hint
-        .as_ref()
-        .and_then(|h| h.previous)
-        .filter(|store| store.writer == writer())
-        .or(owned_prev.as_ref());
-
-    if let Some(store) = prev_store
-        && let Ok(bytes) = encode_state_streaming(
-            state,
-            (records, lookup),
-            replaced,
-            Some(store),
-            hint.as_ref(),
-            block_rows,
-        )
-    {
-        return Ok(bytes);
-    }
-    encode_state_streaming(state, (records, lookup), replaced, None, None, block_rows)
-}
-
-type BlockEncoded<'a, 's> = (
-    usize,
-    Section<'s>,
-    Vec<([u8; 16], Option<SettingsString<'a>>)>,
-);
-
-/// Streams `encode_state` block by block: each block collects, builds its table,
-/// serializes its content, drops its intermediate tables, and compresses/copies its
-/// frame before moving on, bounding peak memory and reusing zstd contexts per worker.
-fn encode_state_streaming<'a, 's>(
-    state: &'a ServiceState,
-    (records, lookup): (
-        &'a [SettingsBinaryInstance<'a>],
-        &SettingsBinaryInstanceLookup<'_>,
-    ),
-    replaced: Option<ReplacedRow<'a>>,
-    previous: Option<&'s BlockStore<'s>>,
-    hint: Option<&EncodeStateHint<'_>>,
-    block_rows: usize,
-) -> Result<Vec<u8>> {
     let _total_span = crate::app::profile::span("encode_state total");
     let ranges = block_ranges(records.len(), block_rows);
-    let structure_unchanged = previous.is_some() && hint.is_some_and(|h| h.structure_unchanged);
-    let unchanged_blocks = previous
-        .filter(|_| hint.is_some())
-        .and_then(|_| hint.and_then(|h| h.unchanged_blocks));
-    let block_pool_entries = hint.and_then(|h| h.block_pool_entries);
-    let owned_long_hashes;
-    let long_hashes: &ShardedMap<(usize, usize), [u8; 16]> = match hint.and_then(|h| h.long_hashes)
-    {
-        Some(existing) => existing,
-        None => {
-            owned_long_hashes = ShardedMap::new();
-            &owned_long_hashes
-        }
-    };
-
-    let encode_blocks = || -> Result<Vec<BlockEncoded<'a, 's>>> {
-        ranges
-            .par_iter()
-            .enumerate()
-            .map_init(FrameCodec::new, |codec, (at, range)| {
-                if let Some(store) = previous
-                    && unchanged_blocks.and_then(|u| u.get(at).copied()) == Some(true)
-                    && let Some(prev_block) = store.blocks.get(at)
-                    && prev_block.rows() == *range
-                {
-                    let section = store.raw(prev_block.frame)?;
-                    let pooled = if let Some(entries) = block_pool_entries.and_then(|e| e.get(at)) {
-                        entries
-                            .iter()
-                            .map(|&entry| (store.hashes[entry], None))
-                            .collect()
-                    } else if store.hashes.is_empty() {
-                        Vec::new()
-                    } else {
-                        let open = store.open_block(at)?;
-                        open.pool_entries()
-                            .map(|entry| (store.hashes[entry], None))
-                            .collect()
-                    };
-                    return Ok((range.len(), section, pooled));
+    let fresh = ShardedMap::new();
+    let long_hashes = (hint.as_ref())
+        .and_then(|hint| hint.long_hashes)
+        .unwrap_or(&fresh);
+    let opened = hint.as_ref().and_then(|hint| hint.previous);
+    over_previous(previous, opened, |previous: Option<&BlockStore<'_>>| {
+        let hint = hint.as_ref().filter(|_| previous.is_some());
+        write_store(
+            &ranges,
+            previous,
+            || match previous.filter(|_| hint.is_some_and(|hint| hint.structure_unchanged)) {
+                Some(store) => store.raw(store.structure),
+                None => {
+                    let collected =
+                        collected_records(records, collect_settings_binary_record_strings);
+                    let content = encode_prepared_service_payload(records, lookup, collected)?;
+                    framed_with(&content, held_structure(previous), &mut FrameCodec::new())
                 }
-
+            },
+            |codec, at, range| {
+                if let Some(store) = previous
+                    && hint.and_then(|hint| hint.unchanged_blocks?.get(at).copied()) == Some(true)
+                    && let Some(held) = store.blocks.get(at)
+                    && held.rows() == *range
+                {
+                    let named = |entry: usize| (store.hashes[entry], None);
+                    let pooled = match hint.and_then(|hint| hint.block_pool_entries?.get(at)) {
+                        Some(entries) => entries.iter().copied().map(named).collect(),
+                        None if store.hashes.is_empty() => Vec::new(),
+                        None => store.open_block(at)?.pool_entries().map(named).collect(),
+                    };
+                    return Ok((store.raw(held.frame)?, pooled));
+                }
                 let mut collected = SettingsBinaryCollection::default();
                 for (row, record) in records[range.clone()].iter().enumerate() {
-                    let source = (state, lookup);
                     collect_settings_binary_record_values(
                         &mut collected,
-                        source,
+                        (state, lookup),
                         row,
                         record,
                         replaced,
                     )?;
                 }
-                let properties = Table::of_with_cache(collected.property_counts, long_hashes)?;
-                let property_ids = properties.ids();
-                let groups =
-                    sorted_settings_property_groups(collected.property_groups, &property_ids);
-                let strings = Table::of_with_cache(collected.string_counts, long_hashes)?;
-                let string_ids = strings.ids();
-
-                let mut content = Vec::with_capacity(range.len().saturating_mul(64));
-                write_var_u64(&mut content, strings.texts.len() as u64)?;
-                for text in &strings.texts[..strings.short] {
-                    write_var_u64(&mut content, (text.len() as u64) << 1)?;
-                    content.extend_from_slice(text.as_bytes());
-                }
-                for hash in &strings.hashes {
-                    write_var_u64(&mut content, 1)?;
-                    content.extend_from_slice(hash);
-                }
-                write_var_u64(&mut content, properties.texts.len() as u64)?;
-                for name in &properties.texts {
-                    let id = *string_ids
-                        .get(name.as_ref())
-                        .with_context(|| format!("Missing binary string id for {name:?}"))?;
-                    write_var_u64(&mut content, id)?;
-                }
-                write_settings_binary_property_groups(
-                    &mut content,
-                    &groups,
-                    &property_ids,
-                    &string_ids,
+                Prepared::of(range.len(), collected, Some(long_hashes))?.framed(
                     lookup,
-                )?;
-
-                drop(string_ids);
-                drop(property_ids);
-                drop(properties);
-                drop(groups);
-                let pooled = strings
-                    .texts
-                    .into_iter()
-                    .skip(strings.short)
-                    .zip(strings.hashes)
-                    .map(|(text, hash)| {
-                        let held = marked(&text).is_none().then_some(text);
-                        (hash, held)
-                    })
-                    .collect::<Vec<_>>();
-
-                let held = previous.and_then(|store| Some((store, store.blocks.get(at)?.frame)));
-                let section = framed_with(&content, held, codec)?;
-                drop(content);
-                Ok((range.len(), section, pooled))
-            })
-            .collect()
-    };
-
-    let (structure_section, encoded_blocks) = if structure_unchanged {
-        let store = previous.expect("structure_unchanged requires previous store");
-        (store.raw(store.structure), encode_blocks())
-    } else {
-        rayon::join(
-            || -> Result<Section<'s>> {
-                let collected = collected_records(records, collect_settings_binary_record_strings);
-                let content = encode_prepared_service_payload(records, lookup, collected)?;
-                let mut codec = FrameCodec::new();
-                framed_with(
-                    &content,
-                    previous.map(|store| (store, store.structure)),
-                    &mut codec,
+                    held_block(previous, at),
+                    codec,
                 )
             },
-            encode_blocks,
         )
-    };
-    let structure_section = structure_section?;
-    let encoded_blocks = encoded_blocks?;
+    })
+}
 
+/// What `write` gives over the store `previous` holds, which is `opened`
+/// where the caller has it open, and over none where that store is another
+/// writer's or cannot be written over.
+fn over_previous(
+    previous: Option<&[u8]>,
+    opened: Option<&BlockStore<'_>>,
+    write: impl Fn(Option<&BlockStore<'_>>) -> Result<Vec<u8>>,
+) -> Result<Vec<u8>> {
+    let read = match opened {
+        Some(_) => None,
+        None => previous.and_then(|bytes| BlockStore::open(bytes).ok()),
+    };
+    if let Some(store) = (opened.or(read.as_ref())).filter(|store| store.writer == writer())
+        && let Ok(bytes) = write(Some(store))
+    {
+        return Ok(bytes);
+    }
+    write(None)
+}
+
+fn held_structure<'s, 'b>(
+    previous: Option<&'s BlockStore<'b>>,
+) -> Option<(&'s BlockStore<'b>, Frame)> {
+    previous.map(|store| (store, store.structure))
+}
+
+fn held_block<'s, 'b>(
+    previous: Option<&'s BlockStore<'b>>,
+    at: usize,
+) -> Option<(&'s BlockStore<'b>, Frame)> {
+    previous.and_then(|store| Some((store, store.blocks.get(at)?.frame)))
+}
+
+/// The long strings a block names, each by its hash and with its text where
+/// the block holds it.
+type Pooled<'a> = Vec<([u8; 16], Option<SettingsString<'a>>)>;
+
+/// The file of the frame `structure` gives and of the block `block` gives for
+/// each of `ranges`, with the pool of the long strings the blocks name. Each
+/// block is framed as it is made, and a pool frame `previous` holds with the
+/// same entries is copied.
+fn write_store<'a, 's>(
+    ranges: &[Range<usize>],
+    previous: Option<&'s BlockStore<'_>>,
+    structure: impl FnOnce() -> Result<Section<'s>> + Send,
+    block: impl Fn(&mut FrameCodec, usize, &Range<usize>) -> Result<(Section<'s>, Pooled<'a>)> + Sync,
+) -> Result<Vec<u8>> {
+    let (structure, written) = rayon::join(structure, || {
+        (ranges.par_iter().enumerate())
+            .map_init(FrameCodec::new, |codec, (at, range)| {
+                block(codec, at, range)
+            })
+            .collect::<Result<Vec<_>>>()
+    });
+    let (structure, written) = (structure?, written?);
     let _pool_span = crate::app::profile::span("encode_state pool+assemble");
-    let mut owned_entries: BTreeMap<[u8; 16], (usize, Option<SettingsString<'a>>)> =
-        BTreeMap::new();
-    let mut blocks = Vec::with_capacity(encoded_blocks.len());
-    for (rows, section, pooled) in encoded_blocks {
+    let mut named = BTreeMap::<[u8; 16], (usize, Option<SettingsString<'a>>)>::new();
+    let mut blocks = Vec::with_capacity(ranges.len());
+    for (range, (section, pooled)) in ranges.iter().zip(written) {
         for (hash, text) in pooled {
-            let (count, held) = owned_entries.entry(hash).or_default();
+            let (count, held) = named.entry(hash).or_default();
             *count += 1;
             anyhow::ensure!(
-                held.as_deref()
-                    .zip(text.as_deref())
-                    .is_none_or(|(held, text)| held == text),
+                (held.as_deref().zip(text.as_deref())).is_none_or(|(held, text)| held == text),
                 "Two strings of a store share a hash"
             );
             if held.is_none() {
                 *held = text;
             }
         }
-        blocks.push((rows, section));
+        blocks.push((range.len(), section));
     }
-
-    let entries: PoolEntries<'_> = owned_entries
-        .iter()
+    let entries: PoolEntries<'_> = (named.iter())
         .map(|(hash, (count, text))| (*hash, (*count, text.as_deref())))
         .collect();
     let listed = listed(&entries, previous)?;
     let pool = pool_frames(&entries, &listed, previous)?;
-    assemble(structure_section, &listed, &pool, &blocks)
-}
-
-type OwnedPoolEntries = BTreeMap<[u8; 16], (usize, Option<String>)>;
-
-fn record_owned_entries(target: &Mutex<OwnedPoolEntries>, block: &Prepared<'_>) -> Result<()> {
-    let mut guard = target.lock_recover();
-    for (hash, text) in block.strings.pooled() {
-        let (count, held) = guard.entry(hash).or_default();
-        *count += 1;
-        anyhow::ensure!(
-            held.as_deref()
-                .zip(text)
-                .is_none_or(|(held, text)| held == text),
-            "Two strings of a store share a hash"
-        );
-        if held.is_none()
-            && let Some(text) = text
-        {
-            *held = Some(text.to_string());
-        }
-    }
-    Ok(())
-}
-
-fn encode_contents(
-    structure: Vec<u8>,
-    contents: Vec<(usize, Vec<u8>)>,
-    owned_entries: &OwnedPoolEntries,
-    previous: Option<&[u8]>,
-) -> Result<Vec<u8>> {
-    let entries: PoolEntries<'_> = owned_entries
-        .iter()
-        .map(|(&hash, (count, text))| (hash, (*count, text.as_deref())))
-        .collect();
-    let previous = previous
-        .and_then(|bytes| BlockStore::open(bytes).ok())
-        .filter(|store| store.writer == writer());
-    if let Some(store) = &previous
-        && let Ok(bytes) = written(&structure, &contents, &entries, Some(store))
-    {
-        return Ok(bytes);
-    }
-    written(&structure, &contents, &entries, None)
+    assemble(structure, &listed, &pool, &blocks)
 }
 
 /// A provable lower bound on the compressed v12 file size of `records` and its
@@ -1036,43 +889,6 @@ fn collected_records<'a, T: Sync>(
         })
 }
 
-/// The file of a structure's content, the blocks `contents` with their row
-/// counts and the pool `entries`, each frame copied from `previous` where it
-/// holds the same content at the same place.
-fn written(
-    structure: &[u8],
-    contents: &[(usize, Vec<u8>)],
-    entries: &PoolEntries<'_>,
-    previous: Option<&BlockStore<'_>>,
-) -> Result<Vec<u8>> {
-    let listed = listed(entries, previous)?;
-    let (structure, (blocks, pool)) = rayon::join(
-        || {
-            let mut codec = FrameCodec::new();
-            framed_with(
-                structure,
-                previous.map(|store| (store, store.structure)),
-                &mut codec,
-            )
-        },
-        || {
-            rayon::join(
-                || {
-                    (contents.par_iter().enumerate())
-                        .map_init(FrameCodec::new, |codec, (at, (rows, content))| {
-                            let held = previous
-                                .and_then(|store| Some((store, store.blocks.get(at)?.frame)));
-                            Ok((*rows, framed_with(content, held, codec)?))
-                        })
-                        .collect::<Result<Vec<_>>>()
-                },
-                || pool_frames(entries, &listed, previous),
-            )
-        },
-    );
-    assemble(structure?, &listed, &pool?, &blocks?)
-}
-
 /// `content` as a frame: the frame `held` of its store where that holds the
 /// same content, else compressed, reusing `codec`'s zstd contexts and avoiding
 /// a duplicate SHA-256 verification when copying `held`.
@@ -1136,24 +952,14 @@ fn prepared<'a>(
     for (row, instance) in rows.iter().enumerate() {
         collect_settings_instance_values(&mut collected, lookup, row, instance)?;
     }
-    Prepared::of(rows.len(), collected)
+    Prepared::of(rows.len(), collected, None)
 }
 
 impl<'a> Table<'a> {
     /// The table of the texts `counts` counts. Two texts of one hash are the
-    /// same string: one of them a marker, or else the store is refused.
-    fn of(counts: SettingsStringCounts<'a>) -> Result<Self> {
-        Self::of_inner(counts, None)
-    }
-
-    fn of_with_cache(
-        counts: SettingsStringCounts<'a>,
-        long_hashes: &ShardedMap<(usize, usize), [u8; 16]>,
-    ) -> Result<Self> {
-        Self::of_inner(counts, Some(long_hashes))
-    }
-
-    fn of_inner(
+    /// same string: one of them a marker, or else the store is refused. The
+    /// hash of a long text a capture holds is read from `long_hashes`.
+    fn of(
         counts: SettingsStringCounts<'a>,
         long_hashes: Option<&ShardedMap<(usize, usize), [u8; 16]>>,
     ) -> Result<Self> {
@@ -1223,12 +1029,16 @@ impl<'a> Table<'a> {
 impl<'a> Prepared<'a> {
     /// A block of `rows` rows whose values are `collected`, over row indices
     /// that start at 0. A property name is never a marker.
-    fn of(rows: usize, collected: SettingsBinaryCollection<'a>) -> Result<Self> {
-        let properties = Table::of(collected.property_counts)?;
+    fn of(
+        rows: usize,
+        collected: SettingsBinaryCollection<'a>,
+        long_hashes: Option<&ShardedMap<(usize, usize), [u8; 16]>>,
+    ) -> Result<Self> {
+        let properties = Table::of(collected.property_counts, long_hashes)?;
         let groups = sorted_settings_property_groups(collected.property_groups, &properties.ids());
         Ok(Prepared {
             rows,
-            strings: Table::of(collected.string_counts)?,
+            strings: Table::of(collected.string_counts, long_hashes)?,
             properties,
             groups,
         })
@@ -1238,7 +1048,7 @@ impl<'a> Prepared<'a> {
     fn content(&self, lookup: &SettingsBinaryInstanceLookup<'_>) -> Result<Vec<u8>> {
         let string_ids = self.strings.ids();
         let property_ids = self.properties.ids();
-        let mut content = Vec::new();
+        let mut content = Vec::with_capacity(self.rows.saturating_mul(64));
         write_var_u64(&mut content, self.strings.texts.len() as u64)?;
         for text in &self.strings.texts[..self.strings.short] {
             write_var_u64(&mut content, (text.len() as u64) << 1)?;
@@ -1260,6 +1070,30 @@ impl<'a> Prepared<'a> {
             lookup,
         )?;
         Ok(content)
+    }
+
+    /// The block's frame, which is the frame `held` where that holds the
+    /// same content, and the long strings the block names. Its tables are
+    /// dropped before the frame is compressed.
+    fn framed<'s>(
+        self,
+        lookup: &SettingsBinaryInstanceLookup<'_>,
+        held: Option<(&'s BlockStore<'_>, Frame)>,
+        codec: &mut FrameCodec,
+    ) -> Result<(Section<'s>, Pooled<'a>)> {
+        let content = self.content(lookup)?;
+        let Prepared {
+            strings,
+            properties,
+            groups,
+            ..
+        } = self;
+        drop((properties, groups));
+        let pooled = (strings.texts.into_iter().skip(strings.short))
+            .zip(strings.hashes)
+            .map(|(text, hash)| (hash, marked(&text).is_none().then_some(text)))
+            .collect();
+        Ok((framed_with(&content, held, codec)?, pooled))
     }
 }
 
@@ -4084,6 +3918,85 @@ pub(crate) fn decode_if_contains(
     store.decode_opened(structure, opened).map(Some)
 }
 
+impl BlockStore<'_> {
+    /// `text` as the store's values hold it: the pooled string a marker names.
+    fn text(&self, text: &str) -> Result<String> {
+        match marked(text) {
+            Some(hash) => self.pool_text(&hash),
+            None => Ok(text.to_string()),
+        }
+    }
+
+    /// The path a reference names, or none where a segment of it is no text.
+    fn reference_path(&self, reference: &Map<String, Value>) -> Result<Option<Vec<String>>> {
+        let Some(segments) = reference.get("pathSegments").and_then(Value::as_array) else {
+            return Ok(None);
+        };
+        (segments.iter())
+            .map(|segment| segment.as_str().map(|text| self.text(text)).transpose())
+            .collect()
+    }
+
+    /// What `visit` gathers of each reference the values of the store hold,
+    /// read a batch of blocks at a time and only from the property groups
+    /// that can hold one. A block `wanted` refuses is not read, and nothing
+    /// more is once `stop` answers true.
+    fn references<T: Send>(
+        &self,
+        stop: impl Fn() -> bool + Sync,
+        wanted: impl Fn(&OpenBlock) -> bool + Sync,
+        visit: impl Fn(&Map<String, Value>, &mut Vec<T>) -> Result<()> + Sync,
+    ) -> Result<Vec<T>> {
+        let mut gathered = Vec::new();
+        let indices = (0..self.blocks.len()).collect::<Vec<_>>();
+        for batch in indices.chunks(STANDING_BATCH) {
+            if stop() {
+                break;
+            }
+            self.budget.renew(self.bytes.len());
+            let found = batch
+                .par_iter()
+                .map(|&index| -> Result<Vec<T>> {
+                    let mut found = Vec::new();
+                    if stop() {
+                        return Ok(found);
+                    }
+                    let open = self.open_block(index)?;
+                    if !wanted(&open) {
+                        return Ok(found);
+                    }
+                    let mut values = (0..self.blocks[index].count)
+                        .map(|_| DecodedRowValues::default())
+                        .collect::<Vec<_>>();
+                    let holds_references =
+                        |name: &str, kind: u8| matches!(kind, 7 | 8 | 10) && name != "UniqueId";
+                    self.values(
+                        &open,
+                        &mut values,
+                        |_| true,
+                        holds_references,
+                        Texts::Marked,
+                    )?;
+                    let mut failed = None;
+                    for value in values
+                        .iter()
+                        .flat_map(|row| row.properties.values().chain(row.attributes.values()))
+                    {
+                        for_each_reference(value, &mut |reference| {
+                            if failed.is_none() && !stop() {
+                                failed = visit(reference, &mut found).err();
+                            }
+                        });
+                    }
+                    failed.map_or(Ok(found), Err)
+                })
+                .collect::<Result<Vec<_>>>()?;
+            gathered.extend(found.into_iter().flatten());
+        }
+        Ok(gathered)
+    }
+}
+
 /// Whether any reference in a v12 block store has `pathSegments` matching
 /// `matches`, scanning only blocks whose string table contains every exact
 /// string of at least one set in `required` and decoding only property groups
@@ -4103,93 +4016,40 @@ pub(crate) fn has_reference_path_matching(
         .map(|needle| (needle.as_str(), digest(&[needle.as_bytes()])))
         .collect();
     let found = std::sync::atomic::AtomicBool::new(false);
-    let indices = (0..store.blocks.len()).collect::<Vec<_>>();
-    for batch in indices.chunks(STANDING_BATCH) {
-        if found.load(Ordering::Relaxed) {
-            return Ok(true);
+    let holds_required = |open: &OpenBlock| {
+        if required.is_empty() {
+            return true;
         }
-        store.budget.renew(store.bytes.len());
-        batch.par_iter().try_for_each(|&index| -> Result<()> {
-            if found.load(Ordering::Relaxed) {
-                return Ok(());
-            }
-            let open = store.open_block(index)?;
-            if !required.is_empty() {
-                let mut own = AHashSet::with_capacity(open.strings.len());
-                let mut pooled = AHashSet::new();
-                for string in &open.strings {
-                    match string {
-                        BlockString::Own(text) => {
-                            own.insert(text.as_str());
-                        }
-                        BlockString::Pool(entry) => {
-                            pooled.insert(store.hashes[*entry]);
-                        }
-                    }
+        let mut own = AHashSet::with_capacity(open.strings.len());
+        let mut pooled = AHashSet::new();
+        for string in &open.strings {
+            match string {
+                BlockString::Own(text) => {
+                    own.insert(text.as_str());
                 }
-                let block_matches = required.iter().any(|set| {
-                    set.iter()
-                        .all(|needle| match long_hashes.get(needle.as_str()) {
-                            Some(hash) => pooled.contains(hash),
-                            None => own.contains(needle.as_str()),
-                        })
-                });
-                if !block_matches {
-                    return Ok(());
+                BlockString::Pool(entry) => {
+                    pooled.insert(store.hashes[*entry]);
                 }
             }
-            let block = &store.blocks[index];
-            let mut values = (0..block.count)
-                .map(|_| DecodedRowValues::default())
-                .collect::<Vec<_>>();
-            let ref_groups =
-                |name: &str, kind: u8| matches!(kind, 7 | 8 | 10) && name != "UniqueId";
-            store.values(&open, &mut values, |_| true, ref_groups, Texts::Marked)?;
-            let mut scan_error: Option<anyhow::Error> = None;
-            for value in values
-                .iter()
-                .flat_map(|row| row.properties.values().chain(row.attributes.values()))
-            {
-                if found.load(Ordering::Relaxed) || scan_error.is_some() {
-                    break;
-                }
-                for_each_reference(value, &mut |reference| {
-                    if found.load(Ordering::Relaxed) || scan_error.is_some() {
-                        return;
-                    }
-                    let Some(raw_segments) =
-                        reference.get("pathSegments").and_then(Value::as_array)
-                    else {
-                        return;
-                    };
-                    let mut segments = Vec::with_capacity(raw_segments.len());
-                    for seg in raw_segments {
-                        let Some(text) = seg.as_str() else {
-                            return;
-                        };
-                        if let Some(hash) = marked(text) {
-                            match store.pool_text(&hash) {
-                                Ok(resolved) => segments.push(resolved),
-                                Err(error) => {
-                                    scan_error = Some(error);
-                                    return;
-                                }
-                            }
-                        } else {
-                            segments.push(text.to_string());
-                        }
-                    }
-                    if matches(&segments) {
-                        found.store(true, Ordering::Relaxed);
-                    }
-                });
-            }
-            if let Some(error) = scan_error {
-                return Err(error);
+        }
+        required.iter().any(|set| {
+            set.iter()
+                .all(|needle| match long_hashes.get(needle.as_str()) {
+                    Some(hash) => pooled.contains(hash),
+                    None => own.contains(needle.as_str()),
+                })
+        })
+    };
+    store.references(
+        || found.load(Ordering::Relaxed),
+        holds_required,
+        |reference, _: &mut Vec<()>| {
+            if (store.reference_path(reference)?).is_some_and(|path| matches(&path)) {
+                found.store(true, Ordering::Relaxed);
             }
             Ok(())
-        })?;
-    }
+        },
+    )?;
     Ok(found.load(Ordering::Relaxed))
 }
 
@@ -4218,124 +4078,45 @@ pub(crate) fn external_reference_targets(
         .iter()
         .map(|inst| inst.settings_id.as_str())
         .collect();
-    let resolve_text = |text: &str| -> Result<String> {
-        match marked(text) {
-            Some(hash) => store.pool_text(&hash),
-            None => Ok(text.to_string()),
-        }
-    };
-    let mut results = Vec::new();
-    let indices = (0..store.blocks.len()).collect::<Vec<_>>();
-    for batch in indices.chunks(STANDING_BATCH) {
-        store.budget.renew(store.bytes.len());
-        let batch_refs = batch
-            .par_iter()
-            .map(|&index| -> Result<Vec<ExternalRefTarget>> {
-                let open = store.open_block(index)?;
-                let block = &store.blocks[index];
-                let mut values = (0..block.count)
-                    .map(|_| DecodedRowValues::default())
-                    .collect::<Vec<_>>();
-                let ref_groups =
-                    |name: &str, kind: u8| matches!(kind, 7 | 8 | 10) && name != "UniqueId";
-                store.values(&open, &mut values, |_| true, ref_groups, Texts::Marked)?;
-                let mut found = Vec::new();
-                let mut scan_error: Option<anyhow::Error> = None;
-                for value in values
-                    .iter()
-                    .flat_map(|row| row.properties.values().chain(row.attributes.values()))
-                {
-                    if scan_error.is_some() {
-                        break;
+    let targets = store.references(
+        || false,
+        |_| true,
+        |reference, found| {
+            let segments = (store.reference_path(reference)?).filter(|path| !path.is_empty());
+            let target = segments.as_ref().map(|path| path[0].as_str());
+            if let (Some(target), Some(excluded)) = (target, excluded_service)
+                && target != excluded
+            {
+                return Ok(());
+            }
+            let leaves_by_path = target.is_some_and(|target| service.as_deref() != Some(target));
+            let mut ids = Vec::new();
+            for selector in ["settingsId", "instanceId"] {
+                if let Some(id) = reference.get(selector).and_then(Value::as_str) {
+                    let id = store.text(id)?;
+                    if leaves_by_path || !local.contains(id.as_str()) {
+                        ids.push(id);
                     }
-                    for_each_reference(value, &mut |reference| {
-                        if scan_error.is_some() {
-                            return;
-                        }
-                        let mut segments = None;
-                        if let Some(raw_segments) =
-                            reference.get("pathSegments").and_then(Value::as_array)
-                        {
-                            let mut parsed = Vec::with_capacity(raw_segments.len());
-                            for seg in raw_segments {
-                                let Some(text) = seg.as_str() else {
-                                    parsed.clear();
-                                    break;
-                                };
-                                match resolve_text(text) {
-                                    Ok(resolved) => parsed.push(resolved),
-                                    Err(error) => {
-                                        scan_error = Some(error);
-                                        return;
-                                    }
-                                }
-                            }
-                            if !parsed.is_empty() {
-                                segments = Some(parsed);
-                            }
-                        }
-                        let target_service = segments
-                            .as_ref()
-                            .and_then(|segs| segs.first())
-                            .map(String::as_str);
-                        if let (Some(target), Some(excluded)) = (target_service, excluded_service)
-                            && target != excluded
-                        {
-                            return;
-                        }
-                        let mut ids = Vec::new();
-                        for selector in ["settingsId", "instanceId"] {
-                            if let Some(raw) = reference.get(selector).and_then(Value::as_str) {
-                                match resolve_text(raw) {
-                                    Ok(resolved) => {
-                                        let defined_locally = local.contains(resolved.as_str());
-                                        let leaves = !defined_locally
-                                            || target_service.is_some_and(|target| {
-                                                service.as_deref() != Some(target)
-                                            });
-                                        if leaves {
-                                            ids.push(resolved);
-                                        }
-                                    }
-                                    Err(error) => {
-                                        scan_error = Some(error);
-                                        return;
-                                    }
-                                }
-                            }
-                        }
-                        let leaves_by_path =
-                            target_service.is_some_and(|target| service.as_deref() != Some(target));
-                        if ids.is_empty() && !leaves_by_path {
-                            return;
-                        }
-                        let path_ordinals = reference
-                            .get("pathOrdinals")
-                            .and_then(Value::as_array)
-                            .and_then(|items| {
-                                items
-                                    .iter()
-                                    .map(|item| item.as_u64().map(|value| value as usize))
-                                    .collect::<Option<Vec<_>>>()
-                            });
-                        found.push(ExternalRefTarget {
-                            ids,
-                            path_segments: segments,
-                            path_ordinals,
-                        });
+                }
+            }
+            if !ids.is_empty() || leaves_by_path {
+                let path_ordinals = (reference.get("pathOrdinals"))
+                    .and_then(Value::as_array)
+                    .and_then(|items| {
+                        (items.iter())
+                            .map(|item| item.as_u64().map(|value| value as usize))
+                            .collect()
                     });
-                }
-                if let Some(error) = scan_error {
-                    return Err(error);
-                }
-                Ok(found)
-            })
-            .collect::<Result<Vec<_>>>()?;
-        for group in batch_refs {
-            results.extend(group);
-        }
-    }
-    Ok((service, results))
+                found.push(ExternalRefTarget {
+                    ids,
+                    path_segments: segments,
+                    path_ordinals,
+                });
+            }
+            Ok(())
+        },
+    )?;
+    Ok((service, targets))
 }
 
 /// Whether a whole decode refuses the file at `path` where a read of some

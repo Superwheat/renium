@@ -103,7 +103,7 @@ pub(crate) fn pulled_in_blocks(document: &SettingsBytecode, block_rows: usize) -
     let state = crate::settings::bytecode::captured_sim::captured_state(document, true);
     let records = crate::settings::bytecode::collect_service_settings_binary_instances(&state);
     let lookup = crate::settings::bytecode::build_settings_binary_instance_lookup(&state, &records);
-    encode_state_in_blocks(&state, (&records, &lookup), None, None, block_rows)
+    encode_state_in_blocks(&state, (&records, &lookup), None, None, None, block_rows)
 }
 
 /// `pulled_in_blocks` as a store of version 11.

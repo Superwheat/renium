@@ -35,7 +35,7 @@ pub(super) fn convert(state: &ServiceState) -> Result<SettingsBytecode> {
             if records.len() >= 32_768 {
                 crate::daemon::memory::release_between_phases();
             }
-            let encoded = blocks::encode_state(state, (&records, &lookup), None, None)?;
+            let encoded = blocks::encode_state(state, (&records, &lookup), None, None, None)?;
             if records.len() >= 32_768 {
                 crate::daemon::memory::release_between_phases();
             }
@@ -1062,6 +1062,7 @@ pub(super) fn align_captured_store_streaming(
                 (&aligned_records, &aligned_lookup),
                 replaced,
                 Some(stored),
+                None,
             )?;
             crate::app::profile::record(
                 &format!("settings alignment of {instance_count} instances: encode"),
@@ -1120,7 +1121,7 @@ struct ReadStore<'a> {
     /// in every digested property, UniqueId, and engine-state property.
     exact_row_match: Option<Vec<bool>>,
     /// Precomputed SHA-256 hashes of borrowed long strings (`>= POOL_MIN_BYTES`) in `state`,
-    /// reused by `fast_compare_changed` and `encode_state_streaming`.
+    /// reused by `fast_compare_changed` and `encode_state`.
     long_hashes: Option<Arc<LongHashMap>>,
 }
 
@@ -2597,7 +2598,13 @@ fn changed_rows<'a>(
             block_pool_entries: (!block_pool_entries.is_empty()).then_some(&block_pool_entries),
             long_hashes: long_hashes.as_deref(),
         };
-        blocks::encode_state_with_hint(state, (&records, lookup), kept_camera, Some(file), hint)
+        blocks::encode_state(
+            state,
+            (&records, lookup),
+            kept_camera,
+            Some(file),
+            Some(hint),
+        )
     };
     // Where the store holds the same rows in the same blocks, the store a
     // pull writes is encoded first, and the changed rows are compared in the
