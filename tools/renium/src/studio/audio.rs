@@ -301,6 +301,7 @@ pub(crate) fn run_worker(args: WorkerArgs) -> Result<()> {
         let mut last_request = String::new();
         let mut mode = Action::Off;
         let mut last_bytes = Vec::new();
+        let mut last_event = String::new();
         loop {
             #[cfg(windows)]
             let exited = !backend.is_running();
@@ -337,6 +338,23 @@ pub(crate) fn run_worker(args: WorkerArgs) -> Result<()> {
             }
             .to_string();
             let idle = mode == Action::Off && status.pending_restores == 0;
+            let settled = status.error.is_none() && status.pending_restores == 0;
+            let event = format!(
+                "{} focused={} sessions={} muted={}{}",
+                status.mode,
+                status.focused,
+                status.sessions,
+                status.muted_sessions,
+                status
+                    .error
+                    .as_ref()
+                    .map(|error| format!(" error={error}"))
+                    .unwrap_or_default()
+            );
+            if event != last_event {
+                record(&dir, &event);
+                last_event = event;
+            }
             let bytes = serde_json::to_vec(&Reply {
                 request: last_request.clone(),
                 status,
@@ -360,13 +378,33 @@ pub(crate) fn run_worker(args: WorkerArgs) -> Result<()> {
                     }
                 }
             }
-            std::thread::sleep(Duration::from_millis(200));
+            backend.wait(settled, || {
+                fs::read(dir.join("request.json"))
+                    .ok()
+                    .and_then(|bytes| serde_json::from_slice::<Request>(&bytes).ok())
+                    .is_some_and(|request| request.id != last_request)
+            });
         }
     }
     #[cfg(not(any(windows, target_os = "macos")))]
     {
         let _ = args;
         bail!("Studio audio control is supported on Windows and macOS")
+    }
+}
+
+/// Adds a dated line to the history of one Studio's audio control, which
+/// says afterwards when its sound was let through and why.
+#[cfg(any(windows, target_os = "macos"))]
+fn record(dir: &std::path::Path, event: &str) {
+    use std::io::Write;
+    let path = dir.join("history.log");
+    if fs::metadata(&path).is_ok_and(|file| file.len() > 256 * 1024) {
+        let _ = fs::rename(&path, dir.join("history.1.log"));
+    }
+    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
+        let now = crate::app::report::utc_stamp(std::time::SystemTime::now());
+        let _ = writeln!(file, "{now} {event}");
     }
 }
 

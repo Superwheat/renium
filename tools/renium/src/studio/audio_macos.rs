@@ -13,6 +13,10 @@ impl Backend {
     pub(super) fn step(&mut self, action: Action) -> Result<Status> {
         crate::studio::native::serializer::studio_audio(self.pid, action)
     }
+
+    pub(super) fn wait(&self, _settled: bool, _asked: impl Fn() -> bool) {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
 }
 
 impl Drop for Backend {

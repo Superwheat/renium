@@ -228,10 +228,23 @@ pub(crate) fn run_worker() -> Result<()> {
                 });
             }
         }
+        let asked = fs::read_to_string(dir.join(ASKED))
+            .ok()
+            .and_then(|text| text.parse::<u128>().ok())
+            .unwrap_or(0);
         std::thread::scope(|scope| {
             for process in processes.values_mut() {
                 let running = process.revision == setting.revision && refresh(process);
                 if !needs_apply(process, &setting, running) {
+                    if asked >= written.1 && process.status.mode != "off" {
+                        scope.spawn(move || {
+                            if let Ok(value) = super::command(process.pid, Action::Status)
+                                && let Ok(status) = serde_json::from_value(value)
+                            {
+                                process.status = status;
+                            }
+                        });
+                    }
                     continue;
                 }
                 if attempted.get(&process.pid).is_some_and(
@@ -268,10 +281,6 @@ pub(crate) fn run_worker() -> Result<()> {
             processes: processes.values().cloned().collect(),
         };
         let state = state_without_counters(&snapshot)?;
-        let asked = fs::read_to_string(dir.join(ASKED))
-            .ok()
-            .and_then(|text| text.parse::<u128>().ok())
-            .unwrap_or(0);
         let now = current_millis();
         if state != written.0 || asked >= written.1 || now >= written.1 + OLDER_COMMANDS_WAIT_MILLIS
         {

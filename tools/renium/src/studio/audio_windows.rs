@@ -12,7 +12,19 @@ use windows::Win32::System::Com::{
     CoUninitialize,
 };
 use windows::core::{GUID, Interface};
-use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, HANDLE, HWND, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
+};
+use windows_sys::Win32::Storage::FileSystem::{
+    FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE, FindCloseChangeNotification,
+    FindFirstChangeNotificationW, FindNextChangeNotification,
+};
+use windows_sys::Win32::System::Threading::INFINITE;
+use windows_sys::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    DispatchMessageW, EVENT_SYSTEM_FOREGROUND, GetForegroundWindow, GetWindowThreadProcessId,
+    MsgWaitForMultipleObjects, PM_REMOVE, PeekMessageW, QS_ALLINPUT, WINEVENT_OUTOFCONTEXT,
+};
 
 use super::{Action, Status};
 use crate::studio::native::serializer::AudioOutputGate;
@@ -63,11 +75,25 @@ impl RestoreJournal {
 
 pub(super) struct Backend {
     pid: u32,
-    process: windows_sys::Win32::Foundation::HANDLE,
+    process: HANDLE,
+    changes: HANDLE,
+    foreground: HWINEVENTHOOK,
     sessions: HashMap<String, Session>,
     journal: RestoreJournal,
     gate: Option<AudioOutputGate>,
     gate_sessions: HashSet<String>,
+    attached: bool,
+}
+
+unsafe extern "system" fn foreground_changed(
+    _: HWINEVENTHOOK,
+    _: u32,
+    _: HWND,
+    _: i32,
+    _: i32,
+    _: u32,
+    _: u32,
+) {
 }
 
 impl Backend {
@@ -97,18 +123,82 @@ impl Backend {
         );
         unsafe {
             if let Err(error) = CoInitializeEx(None, COINIT_MULTITHREADED).ok() {
-                windows_sys::Win32::Foundation::CloseHandle(process);
+                CloseHandle(process);
                 return Err(error.into());
             }
         }
+        let folder: Vec<u16> = std::os::windows::ffi::OsStrExt::encode_wide(dir.as_os_str())
+            .chain([0])
+            .collect();
+        let (changes, foreground) = unsafe {
+            (
+                FindFirstChangeNotificationW(
+                    folder.as_ptr(),
+                    0,
+                    FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_LAST_WRITE,
+                ),
+                SetWinEventHook(
+                    EVENT_SYSTEM_FOREGROUND,
+                    EVENT_SYSTEM_FOREGROUND,
+                    std::ptr::null_mut(),
+                    Some(foreground_changed),
+                    0,
+                    0,
+                    WINEVENT_OUTOFCONTEXT,
+                ),
+            )
+        };
         Ok(Self {
             pid,
             process,
+            changes,
+            foreground,
             sessions: HashMap::new(),
             journal,
             gate: None,
             gate_sessions: HashSet::new(),
+            attached: false,
         })
+    }
+
+    /// Returns when Studio exits, another window comes to the front, or a
+    /// file of the state folder changes and `asked` then finds a request.
+    /// Until output is muted from within Studio and the last step is
+    /// `settled`, it returns after 200 ms at the latest, so that the step is
+    /// tried again.
+    pub(super) fn wait(&self, settled: bool, asked: impl Fn() -> bool) {
+        let handles = [self.process, self.changes];
+        let watched = self.changes != INVALID_HANDLE_VALUE && !self.foreground.is_null();
+        let timeout = if settled && self.attached && watched {
+            INFINITE
+        } else {
+            200
+        };
+        loop {
+            let count = if self.changes == INVALID_HANDLE_VALUE {
+                1
+            } else {
+                2
+            };
+            let woke = unsafe {
+                let woke =
+                    MsgWaitForMultipleObjects(count, handles.as_ptr(), 0, timeout, QS_ALLINPUT);
+                let mut message = std::mem::zeroed();
+                while PeekMessageW(&mut message, std::ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
+                    DispatchMessageW(&message);
+                }
+                woke
+            };
+            if count == 1 || woke != WAIT_OBJECT_0 + 1 {
+                return;
+            }
+            unsafe {
+                FindNextChangeNotification(self.changes);
+            }
+            if asked() {
+                return;
+            }
+        }
     }
 
     fn discover(&mut self) -> Result<HashSet<String>> {
@@ -174,6 +264,7 @@ impl Backend {
                 HashSet::new()
             }
         };
+        self.attached = !matches!(action, Action::Mute | Action::Auto);
         if self.gate.is_none() && matches!(action, Action::Mute | Action::Auto) {
             match AudioOutputGate::new(self.pid) {
                 Ok(gate) => self.gate = Some(gate),
@@ -190,6 +281,7 @@ impl Backend {
                 output.hooks != 0 || found.is_empty(),
                 "No supported Studio output stream was found"
             );
+            self.attached |= output.hooks != 0;
             status.focused = output.focused;
             status.output_buffers = output.buffers;
             status.suppressed_buffers = output.silenced;
@@ -254,7 +346,9 @@ impl Drop for Backend {
         self.sessions.clear();
         unsafe {
             CoUninitialize();
-            windows_sys::Win32::Foundation::CloseHandle(self.process);
+            UnhookWinEvent(self.foreground);
+            FindCloseChangeNotification(self.changes);
+            CloseHandle(self.process);
         }
     }
 }
@@ -448,7 +542,7 @@ mod tests {
 
     #[test]
     #[ignore = "requires a real Windows output; uses isolated silent processes without moving focus"]
-    fn audio_real_output_gate_preserves_mixer_and_recovers_without_controller() -> Result<()> {
+    fn audio_real_output_gate_preserves_mixer_and_holds_without_renewal() -> Result<()> {
         let dir = temp_dir("audio-output-gate");
         let id = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)?
@@ -474,10 +568,10 @@ mod tests {
         let muted = backend.step(Action::Mute)?;
         std::thread::sleep(std::time::Duration::from_millis(3200));
         assert_eq!(child.tick("tick")?, (false, 0.23));
-        let expired = backend.step(Action::Status)?;
-        assert_eq!(expired.muted_sessions, 0);
-        assert!(expired.output_buffers > muted.output_buffers);
-        assert_eq!(expired.suppressed_buffers, muted.suppressed_buffers);
+        let held = backend.step(Action::Status)?;
+        assert_eq!(held.muted_sessions, 1);
+        assert!(held.output_buffers > muted.output_buffers);
+        assert!(held.suppressed_buffers > muted.suppressed_buffers);
         assert_eq!(unrelated.tick("tick")?, (false, 0.23));
         assert_eq!(child.tick("legacy-mute")?, (true, 0.23));
         let focused = backend.step_with_focus(Action::Auto, true)?;

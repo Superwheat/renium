@@ -4,7 +4,7 @@ use super::*;
 use crate::studio::audio::Action;
 
 const HELPER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/renium-audio.dll"));
-const SIZE: usize = 320;
+const SIZE: usize = 328;
 const TAP_SIZE: usize = 568;
 const TAP_MAGIC: u32 = 0x5241_5544;
 const TAP_VERSION: u32 = 4;
@@ -218,7 +218,7 @@ impl AudioOutputGate {
     pub(crate) fn step(&self, action: Action, refresh: bool) -> Result<OutputState> {
         let mut bytes = [0; SIZE];
         put_u32(&mut bytes, 0, SIZE as u32);
-        put_u32(&mut bytes, 4, 2);
+        put_u32(&mut bytes, 4, 3);
         put_u32(
             &mut bytes,
             8,
@@ -233,6 +233,7 @@ impl AudioOutputGate {
         put_u32(&mut bytes, 12, u32::from(refresh));
         bytes[304..312].copy_from_slice(&self.render_vtbl.to_le_bytes());
         bytes[312..320].copy_from_slice(&self.system_release.to_le_bytes());
+        bytes[320..328].copy_from_slice(&u64::from(std::process::id()).to_le_bytes());
         let mut remote = self.process.allocate(SIZE)?;
         self.process.write(remote.address, &bytes)?;
         let result = remote.run(self.entry, 3_000)?;

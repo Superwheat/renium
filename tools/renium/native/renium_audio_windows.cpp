@@ -103,6 +103,8 @@ struct State {
     PendingSlot pending_buffers[kTableCapacity]{};
     TapSlot taps[kMaxTaps]{};
     HANDLE watcher_thread = nullptr, watcher_wake = nullptr;
+    HANDLE controller = nullptr, controller_wait = nullptr;
+    DWORD controller_pid = 0;
     bool tap_hooks_installed = false;
     unsigned count = 0;
 };
@@ -767,6 +769,35 @@ struct ParametersV2 {
 };
 static_assert(sizeof(ParametersV2) == 320);
 
+struct ParametersV3 {
+    ParametersV2 base;
+    ULONGLONG controller_pid;
+};
+static_assert(sizeof(ParametersV3) == 328);
+
+void CALLBACK ControllerExited(void*, BOOLEAN) {
+    GetState().mode.store(0, std::memory_order_release);
+}
+
+// Output stays muted for as long as the process that asked for it runs: its exit ends the mute.
+void FollowControllerLocked(State& state, DWORD pid) {
+    if (state.controller && state.controller_pid == pid &&
+        WaitForSingleObject(state.controller, 0) == WAIT_TIMEOUT) return;
+    if (state.controller_wait) UnregisterWaitEx(state.controller_wait, INVALID_HANDLE_VALUE);
+    if (state.controller) CloseHandle(state.controller);
+    state.controller_wait = nullptr;
+    state.controller = OpenProcess(SYNCHRONIZE, FALSE, pid);
+    if (!state.controller) ThrowWinError("Could not watch the audio controller");
+    state.controller_pid = pid;
+    if (!RegisterWaitForSingleObject(&state.controller_wait, state.controller, ControllerExited,
+            nullptr, INFINITE, WT_EXECUTEONLYONCE)) {
+        const DWORD error = GetLastError();
+        CloseHandle(state.controller);
+        state.controller = nullptr;
+        ThrowWinError("Could not watch the audio controller", error);
+    }
+}
+
 struct TapParameters {
     unsigned size, version, action, status, recorder_pid, reserved;
     ULONGLONG tap_id, render_vtbl, system_get_buffer, system_release_buffer;
@@ -781,9 +812,10 @@ extern "C" __declspec(dllexport) DWORD WINAPI ReniumAudioStep(void* input) {
     if (!params || params->action > 4) return ERROR_INVALID_PARAMETER;
     const bool v1 = params->version == 1 && params->size == sizeof(Parameters);
     const bool v2 = params->version == 2 && params->size == sizeof(ParametersV2);
-    if (!v1 && !v2) return ERROR_INVALID_PARAMETER;
-    const ULONGLONG expected_vtbl = v2 ? static_cast<ParametersV2*>(input)->render_vtbl : 0;
-    const ULONGLONG system_rel = v2 ? static_cast<ParametersV2*>(input)->system_release_buffer : 0;
+    const bool v3 = params->version == 3 && params->size == sizeof(ParametersV3);
+    if (!v1 && !v2 && !v3) return ERROR_INVALID_PARAMETER;
+    const ULONGLONG expected_vtbl = v1 ? 0 : static_cast<ParametersV2*>(input)->render_vtbl;
+    const ULONGLONG system_rel = v1 ? 0 : static_cast<ParametersV2*>(input)->system_release_buffer;
     auto& state = GetState();
     std::lock_guard<std::mutex> lock(state.mutex);
     const auto com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
@@ -793,8 +825,13 @@ extern "C" __declspec(dllexport) DWORD WINAPI ReniumAudioStep(void* input) {
         if (params->action != 0) {
             if (params->action == 2 || params->action == 4) {
                 if (params->refresh || !state.count) DiscoverGate(expected_vtbl, system_rel);
-                state.deadline.store(GetTickCount64() + 3000, std::memory_order_release);
+                // A caller that names its process holds the mute until it exits; an older one renews it.
+                if (v3) FollowControllerLocked(state,
+                    static_cast<DWORD>(static_cast<ParametersV3*>(input)->controller_pid));
+                state.deadline.store(v3 ? ~0ULL : GetTickCount64() + 3000, std::memory_order_release);
                 state.mode.store(params->action, std::memory_order_release);
+                if (v3 && WaitForSingleObject(state.controller, 0) != WAIT_TIMEOUT)
+                    state.mode.store(0, std::memory_order_release);
             } else {
                 state.mode.store(0, std::memory_order_release);
             }

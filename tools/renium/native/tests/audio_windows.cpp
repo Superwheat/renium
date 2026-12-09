@@ -425,6 +425,30 @@ int main(int argc, char** argv) try {
             }
             CHECK(reaped);
 
+            PROCESS_INFORMATION controller{};
+            std::wstring controller_cmd = std::wstring(L"\"") + self_exe + L"\" --sleep";
+            CHECK(CreateProcessW(nullptr, controller_cmd.data(), nullptr, nullptr, FALSE,
+                CREATE_NO_WINDOW, nullptr, nullptr, &si, &controller));
+            ParametersV3 kept{};
+            kept.base = gp;
+            kept.base.base.size = sizeof(kept);
+            kept.base.base.version = 3;
+            kept.base.base.refresh = 0;
+            kept.controller_pid = controller.dwProcessId;
+            CHECK(ReniumAudioStep(&kept) == 0 && kept.base.base.status == 1 && kept.base.base.muted == 1);
+            Sleep(3200);
+            kept.base.base.action = 0;
+            CHECK(ReniumAudioStep(&kept) == 0 && kept.base.base.status == 1 && kept.base.base.muted == 1);
+            CHECK(TerminateProcess(controller.hProcess, 1));
+            const ULONGLONG release_deadline = GetTickCount64() + 3000;
+            while (kept.base.base.muted == 1 && GetTickCount64() < release_deadline) {
+                Sleep(20);
+                CHECK(ReniumAudioStep(&kept) == 0 && kept.base.base.status == 1);
+            }
+            CHECK(kept.base.base.muted == 0);
+            CloseHandle(controller.hThread);
+            CloseHandle(controller.hProcess);
+
             CHECK(SUCCEEDED(vol.value->lpVtbl->GetMute(vol.value, &muted_now)) && muted_now == TRUE);
             IAudioClient_Stop(ac.value);
         }
