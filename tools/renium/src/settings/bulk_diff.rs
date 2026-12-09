@@ -21,7 +21,6 @@ use crate::settings::equivalence::{
 };
 
 type PropertyGroupSlice<'a> = (u8, usize, &'a [u8]);
-type BlockPartition = (Vec<(usize, usize)>, Vec<(usize, usize)>);
 #[cfg(any(windows, target_os = "macos", test))]
 type RawBlockGroup<'a> = (usize, u8, usize, &'a [u8]);
 
@@ -68,7 +67,6 @@ struct BulkDiffContext<'a> {
     observed: &'a BlockStore<'a>,
     desired_rows: &'a [SettingsBytecodeInstance],
     obs_to_des_opt: Vec<Option<usize>>,
-    is_identity_perm: bool,
     is_twin: &'a [bool],
     database: &'a ReflectionDatabase<'a>,
     service: &'a str,
@@ -247,36 +245,23 @@ pub(crate) fn diff_v12_bulk_plain_properties(
         }
         return Ok(BulkDiffOutcome::Fallback);
     }
-    let same_structure_frame = desired.structure.decoded == observed.structure.decoded
-        && desired.structure.digest == observed.structure.digest;
-    if same_structure_frame {
+    let is_service_root =
+        |row: &SettingsBytecodeInstance| row.parent_index.is_none() && row.class_name == service;
+    if desired.structure.decoded == observed.structure.decoded
+        && desired.structure.digest == observed.structure.digest
+    {
         let Some(topo) = cached_store_topology(&desired)? else {
             return Ok(BulkDiffOutcome::Fallback);
         };
-        if topo.rows[0].parent_index.is_some() || topo.rows[0].class_name != service {
+        if !is_service_root(&topo.rows[0]) {
             return Ok(BulkDiffOutcome::Fallback);
         }
-        let same_block_layout = desired.blocks.len() == observed.blocks.len()
-            && desired
-                .blocks
-                .iter()
-                .zip(&observed.blocks)
-                .all(|(d, o)| d.first == o.first && d.count == o.count);
-        let identity_map = if !same_block_layout {
-            (0..desired.rows).collect::<Vec<_>>()
-        } else {
-            Vec::new()
-        };
         return diff_v12_bulk_with_topology(
             &desired,
             &observed,
-            &topo.rows,
-            None,
-            &topo.sibling_ordinals,
-            &identity_map,
-            true,
-            &topo.is_twin,
-            &topo.package_root_of,
+            (&topo.rows, None),
+            (&topo.sibling_ordinals, &topo.package_root_of, &topo.is_twin),
+            Vec::new(),
             service,
         );
     }
@@ -284,11 +269,16 @@ pub(crate) fn diff_v12_bulk_plain_properties(
         rayon::join(|| desired.structure(), || observed.structure());
     let desired_rows = desired_struct?.instances;
     let observed_rows = observed_struct?.instances;
-    if !bulk_roots_match(&desired_rows, &observed_rows, desired.rows, service) {
+    if desired_rows.len() != desired.rows
+        || observed_rows.len() != desired.rows
+        || !is_service_root(&desired_rows[0])
+        || !is_service_root(&observed_rows[0])
+    {
         return Ok(BulkDiffOutcome::Fallback);
     }
-
-    let Some(topology) = build_bulk_topology(&desired_rows, &observed_rows, service) else {
+    let Some(((sibling_ordinals, package_root_of, is_twin), obs_to_des)) =
+        build_bulk_topology(&desired_rows, &observed_rows, service)
+    else {
         return diff_v12_bulk_hybrid_structural(
             &desired,
             &observed,
@@ -299,98 +289,63 @@ pub(crate) fn diff_v12_bulk_plain_properties(
     diff_v12_bulk_with_topology(
         &desired,
         &observed,
-        &desired_rows,
-        Some(&observed_rows),
-        &topology.sibling_ordinals,
-        &topology.obs_to_des,
-        topology.is_identity_perm,
-        &topology.is_twin,
-        &topology.package_root_of,
+        (&desired_rows, Some(&observed_rows)),
+        (&sibling_ordinals, &package_root_of, &is_twin),
+        obs_to_des,
         service,
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 fn diff_v12_bulk_with_topology(
     desired: &BlockStore<'_>,
     observed: &BlockStore<'_>,
-    desired_rows: &[SettingsBytecodeInstance],
-    observed_rows: Option<&[SettingsBytecodeInstance]>,
-    sibling_ordinals: &[u32],
-    obs_to_des: &[usize],
-    is_identity_perm: bool,
-    is_twin: &[bool],
-    package_root_of: &[Option<usize>],
+    (desired_rows, observed_rows): (
+        &[SettingsBytecodeInstance],
+        Option<&[SettingsBytecodeInstance]>,
+    ),
+    (sibling_ordinals, package_root_of, is_twin): (&[u32], &[Option<usize>], &[bool]),
+    obs_to_des: Vec<Option<usize>>,
     service: &str,
 ) -> Result<BulkDiffOutcome> {
-    let (aligned_blocks, permuted_pairs) =
-        partition_bulk_blocks(desired, observed, obs_to_des, is_identity_perm, service);
-
     let database = rbx_reflection_database::get()?;
-    let obs_to_des_opt = if is_identity_perm {
-        Vec::new()
-    } else {
-        obs_to_des.iter().copied().map(Some).collect()
-    };
     let ctx = BulkDiffContext {
         desired,
         observed,
         desired_rows,
-        obs_to_des_opt,
-        is_identity_perm,
+        obs_to_des_opt: obs_to_des,
         is_twin,
         database,
         service,
     };
-    let block_results = aligned_blocks
-        .par_iter()
-        .map(|&(d_block_index, o_block_index)| {
-            diff_aligned_block(&ctx, d_block_index, o_block_index)
-        })
-        .collect::<Result<Vec<_>>>()?;
-
-    let mut all_edits = Vec::new();
-    let mut extra_pairs = Vec::new();
-    for result in block_results {
-        match result {
-            BlockResult::Fallback => return Ok(BulkDiffOutcome::Fallback),
-            BlockResult::Edits(mut block_edits, mut block_extra) => {
-                all_edits.append(&mut block_edits);
-                extra_pairs.append(&mut block_extra);
-            }
-        }
-    }
-    if !permuted_pairs.is_empty() {
-        let Some((mut permuted_edits, mut permuted_extra)) =
-            diff_permuted_pairs(&ctx, &permuted_pairs, false)?
-        else {
-            return Ok(BulkDiffOutcome::Fallback);
-        };
-        all_edits.append(&mut permuted_edits);
-        extra_pairs.append(&mut permuted_extra);
-    }
+    let Some((mut all_edits, mut extra_pairs)) = diff_paired_rows(&ctx, &[], false)? else {
+        return Ok(BulkDiffOutcome::Fallback);
+    };
+    let build = |edits| {
+        build_bulk_property_patch_with_rows(
+            desired_rows,
+            sibling_ordinals,
+            package_root_of,
+            edits,
+            database,
+            service,
+        )
+    };
     if extra_pairs.is_empty() {
         if all_edits.is_empty() {
             return Ok(BulkDiffOutcome::Unchanged);
         }
-        return Ok(build_bulk_property_patch(
-            desired_rows,
-            sibling_ordinals,
-            package_root_of,
-            all_edits,
-            database,
-            service,
-        ));
+        return Ok(
+            build(all_edits).map_or(BulkDiffOutcome::Fallback, |(patch, _)| {
+                BulkDiffOutcome::Patch(patch)
+            }),
+        );
     }
     extra_pairs.sort_unstable();
     extra_pairs.dedup();
     if extra_pairs.len() > MAX_HYBRID_EXTRA_ROWS {
-        crate::app::output::log_global(
-            4,
-            format_args!(
-                "[renium] bulk diff fallback ({service}): hybrid extra rows {} exceeds limit",
-                extra_pairs.len()
-            ),
+        log_fallback(
+            service,
+            format_args!("hybrid extra rows {} exceeds limit", extra_pairs.len()),
         );
         return Ok(BulkDiffOutcome::Fallback);
     }
@@ -406,18 +361,8 @@ fn diff_v12_bulk_with_topology(
     all_edits.retain(|edit| {
         !extra_des_to_obs.contains_key(&edit.row()) || matches!(edit, BulkEdit::Property(..))
     });
-    let Some((patch, _)) = build_bulk_property_patch_with_rows(
-        desired_rows,
-        sibling_ordinals,
-        package_root_of,
-        all_edits,
-        database,
-        service,
-    ) else {
-        crate::app::output::log_global(
-            4,
-            format_args!("[renium] bulk diff fallback ({service}): hybrid patch below threshold"),
-        );
+    let Some((patch, _)) = build(all_edits) else {
+        log_fallback(service, format_args!("hybrid patch below threshold"));
         return Ok(BulkDiffOutcome::Fallback);
     };
     crate::app::output::log_global(
@@ -428,22 +373,19 @@ fn diff_v12_bulk_with_topology(
             extra_pairs.len()
         ),
     );
-    let extra_desired_rows: Vec<usize> = extra_pairs.iter().map(|&(d, _)| d).collect();
-    let extra_observed_rows: Vec<usize> = extra_pairs.iter().map(|&(_, o)| o).collect();
-    let full_obs_to_des = if is_identity_perm {
+    let obs_to_des = if ctx.obs_to_des_opt.is_empty() {
         (0..desired_rows.len()).map(Some).collect()
     } else {
-        obs_to_des.iter().copied().map(Some).collect()
+        ctx.obs_to_des_opt
     };
-    let observed_skeleton = observed_rows.map_or_else(|| desired_rows.to_vec(), ToOwned::to_owned);
     Ok(BulkDiffOutcome::Hybrid(Box::new(BulkHybridDelta {
         patch,
-        extra_desired_rows,
-        extra_observed_rows,
+        extra_desired_rows: extra_pairs.iter().map(|&(d, _)| d).collect(),
+        extra_observed_rows: extra_pairs.iter().map(|&(_, o)| o).collect(),
         bulk_handled_on_extra,
-        obs_to_des: full_obs_to_des,
+        obs_to_des,
         desired_skeleton: desired_rows.to_vec(),
-        observed_skeleton,
+        observed_skeleton: observed_rows.unwrap_or(desired_rows).to_vec(),
     })))
 }
 
@@ -868,195 +810,102 @@ pub(crate) fn matching_rows_by_column_hash_stores(
     Ok(any.then_some(matched))
 }
 
-fn bulk_roots_match(
-    desired_rows: &[SettingsBytecodeInstance],
-    observed_rows: &[SettingsBytecodeInstance],
-    expected_rows: usize,
-    service: &str,
-) -> bool {
-    desired_rows.len() == expected_rows
-        && observed_rows.len() == expected_rows
-        && desired_rows[0].parent_index.is_none()
-        && desired_rows[0].class_name == service
-        && observed_rows[0].parent_index.is_none()
-        && observed_rows[0].class_name == service
-}
-
-struct BulkTopology {
-    sibling_ordinals: Vec<u32>,
-    obs_to_des: Vec<usize>,
-    is_identity_perm: bool,
-    is_twin: Vec<bool>,
-    package_root_of: Vec<Option<usize>>,
-}
-
 fn build_bulk_topology(
     desired_rows: &[SettingsBytecodeInstance],
     observed_rows: &[SettingsBytecodeInstance],
     service: &str,
-) -> Option<BulkTopology> {
-    let row_count = desired_rows.len();
-    let mut sibling_ordinals = vec![1_u32; row_count];
-    let mut name_counts: AHashMap<(Option<usize>, &str), u32> = AHashMap::with_capacity(row_count);
-    let mut twin_first: AHashMap<(Option<usize>, &str, &str), usize> =
-        AHashMap::with_capacity(row_count);
-    let mut is_twin = vec![false; row_count];
-    let mut is_package_root = vec![false; row_count];
-    let mut is_identity_perm = true;
-
-    for (index, (d, o)) in desired_rows.iter().zip(observed_rows).enumerate() {
-        if index > 0 && (d.parent_index.is_none() || o.parent_index.is_none()) {
-            return None;
-        }
-        if is_identity_perm
-            && (d.name != o.name
-                || d.class_name != o.class_name
-                || d.parent_index != o.parent_index)
-        {
-            is_identity_perm = false;
-        }
-        if let Some(parent) = d.parent_index {
-            let entry = name_counts
-                .entry((Some(parent), d.name.as_str()))
-                .or_insert(0);
-            *entry += 1;
-            sibling_ordinals[index] = *entry;
-            if d.class_name == "PackageLink" {
-                is_package_root[parent] = true;
-            }
-        }
-        if let Some(first) = twin_first.insert(
-            (d.parent_index, d.name.as_str(), d.class_name.as_str()),
-            index,
-        ) {
-            is_twin[first] = true;
-            is_twin[index] = true;
-        }
+) -> Option<(SingleStoreTopology, Vec<Option<usize>>)> {
+    if observed_rows
+        .iter()
+        .skip(1)
+        .any(|o| o.parent_index.is_none())
+    {
+        return None;
     }
-
-    let obs_to_des = if is_identity_perm {
-        (0..row_count).collect()
-    } else {
-        match match_permuted_tree(desired_rows, &sibling_ordinals, observed_rows) {
-            Some(mapping) => mapping,
-            None => {
-                crate::app::output::log_global(
-                    4,
-                    format_args!(
-                        "[renium] bulk diff fallback ({service}): permuted tree mismatch across {row_count} rows"
-                    ),
-                );
-                return None;
-            }
-        }
+    let topology = compute_single_store_topology(desired_rows)?;
+    let same_order = desired_rows.iter().zip(observed_rows).all(|(d, o)| {
+        d.name == o.name && d.class_name == o.class_name && d.parent_index == o.parent_index
+    });
+    if same_order {
+        return Some((topology, Vec::new()));
+    }
+    let Some(mapping) = match_permuted_tree(desired_rows, &topology.0, observed_rows) else {
+        log_fallback(
+            service,
+            format_args!("permuted tree mismatch across {} rows", desired_rows.len()),
+        );
+        return None;
     };
-
-    let mut package_root_of = vec![None; row_count];
-    let mut visited = vec![false; row_count];
-    let mut chain = Vec::with_capacity(64);
-    for index in 0..row_count {
-        if visited[index] {
-            continue;
-        }
-        chain.clear();
-        let mut cursor = Some(index);
-        let mut parent_pkg = None;
-        let mut parent_twin = false;
-        while let Some(node) = cursor {
-            if node >= row_count || chain.len() > row_count {
-                return None;
-            }
-            if visited[node] {
-                parent_pkg = package_root_of[node];
-                parent_twin = is_twin[node];
-                break;
-            }
-            chain.push(node);
-            cursor = desired_rows[node].parent_index;
-        }
-        for &node in chain.iter().rev() {
-            if is_package_root[node] {
-                parent_pkg = Some(node);
-            }
-            if is_twin[node] {
-                parent_twin = true;
-            }
-            package_root_of[node] = parent_pkg;
-            is_twin[node] = parent_twin;
-            visited[node] = true;
-        }
-    }
-
-    Some(BulkTopology {
-        sibling_ordinals,
-        obs_to_des,
-        is_identity_perm,
-        is_twin,
-        package_root_of,
-    })
+    Some((topology, mapping.into_iter().map(Some).collect()))
 }
 
-fn partition_bulk_blocks(
-    desired: &BlockStore<'_>,
-    observed: &BlockStore<'_>,
-    obs_to_des: &[usize],
-    is_identity_perm: bool,
-    service: &str,
-) -> BlockPartition {
-    let same_block_layout = desired.blocks.len() == observed.blocks.len()
-        && desired
-            .blocks
-            .iter()
-            .zip(&observed.blocks)
-            .all(|(d, o)| d.first == o.first && d.count == o.count);
-
-    let des_blocks_by_span: AHashMap<(usize, usize), usize> = if same_block_layout {
-        AHashMap::new()
-    } else {
-        desired
-            .blocks
-            .iter()
-            .enumerate()
-            .map(|(idx, b)| ((b.first, b.count), idx))
-            .collect()
+fn diff_paired_rows(
+    ctx: &BulkDiffContext<'_>,
+    unaligned: &[bool],
+    target_observed: bool,
+) -> Result<Option<PermutedDiffResult>> {
+    let pair_of = |o: usize| {
+        if ctx.obs_to_des_opt.is_empty() {
+            Some(o)
+        } else {
+            ctx.obs_to_des_opt[o]
+        }
     };
-
+    let desired_block_at: AHashMap<(usize, usize), usize> = ctx
+        .desired
+        .blocks
+        .iter()
+        .enumerate()
+        .map(|(index, block)| ((block.first, block.count), index))
+        .collect();
     let mut aligned_blocks = Vec::new();
-    let mut permuted_pairs = Vec::new();
-    if is_identity_perm && same_block_layout {
-        aligned_blocks.extend((0..observed.blocks.len()).map(|i| (i, i)));
-    } else {
-        for (o_block_index, block) in observed.blocks.iter().enumerate() {
-            let d_block_index = if same_block_layout {
-                Some(o_block_index)
-            } else {
-                des_blocks_by_span.get(&(block.first, block.count)).copied()
-            };
-            let slice = &obs_to_des[block.first..block.first + block.count];
-            let aligned = d_block_index.is_some()
-                && (is_identity_perm
-                    || slice
-                        .iter()
-                        .enumerate()
-                        .all(|(offset, &d)| d == block.first + offset));
-            if let (Some(d_idx), true) = (d_block_index, aligned) {
-                aligned_blocks.push((d_idx, o_block_index));
-            } else {
-                for (offset, &d) in slice.iter().enumerate() {
-                    permuted_pairs.push((d, block.first + offset));
-                }
+    let mut pairs = Vec::new();
+    for (o_block, block) in ctx.observed.blocks.iter().enumerate() {
+        let mut rows = block.first..block.first + block.count;
+        match desired_block_at.get(&(block.first, block.count)) {
+            Some(&d_block)
+                if rows
+                    .clone()
+                    .all(|o| pair_of(o) == Some(o) && unaligned.get(o) != Some(&true)) =>
+            {
+                aligned_blocks.push((d_block, o_block));
             }
+            _ => pairs.extend(rows.by_ref().filter_map(|o| Some((pair_of(o)?, o)))),
         }
     }
     crate::app::output::log_global(
         5,
         format_args!(
-            "[renium] bulk diff layout ({service}): identity={is_identity_perm} same_blocks={same_block_layout} aligned_blocks={} permuted_rows={}",
+            "[renium] bulk diff layout ({}): identity={} aligned_blocks={} permuted_rows={}",
+            ctx.service,
+            ctx.obs_to_des_opt.is_empty(),
             aligned_blocks.len(),
-            permuted_pairs.len()
+            pairs.len()
         ),
     );
-    (aligned_blocks, permuted_pairs)
+    let mut edits = Vec::new();
+    let mut extra = Vec::new();
+    let block_results = aligned_blocks
+        .par_iter()
+        .map(|&(d_block, o_block)| diff_aligned_block(ctx, d_block, o_block))
+        .collect::<Result<Vec<_>>>()?;
+    for result in block_results {
+        let BlockResult::Edits(mut block_edits, mut block_extra) = result else {
+            return Ok(None);
+        };
+        edits.append(&mut block_edits);
+        extra.append(&mut block_extra);
+    }
+    if !pairs.is_empty() {
+        let Some((mut pair_edits, mut pair_extra)) =
+            diff_permuted_pairs(ctx, &pairs, target_observed)?
+        else {
+            return Ok(None);
+        };
+        edits.append(&mut pair_edits);
+        extra.append(&mut pair_extra);
+    }
+    Ok(Some((edits, extra)))
 }
 
 fn diff_aligned_block(
@@ -1066,7 +915,7 @@ fn diff_aligned_block(
 ) -> Result<BlockResult> {
     let d_block = &ctx.desired.blocks[d_block_index];
     let o_block = &ctx.observed.blocks[o_block_index];
-    if ctx.is_identity_perm
+    if ctx.obs_to_des_opt.is_empty()
         && d_block.frame.digest == o_block.frame.digest
         && ctx.desired.bytes[d_block.frame.at..d_block.frame.at + d_block.frame.len]
             == ctx.observed.bytes[o_block.frame.at..o_block.frame.at + o_block.frame.len]
@@ -1101,7 +950,7 @@ fn diff_aligned_block(
     let block_count = d_block.count;
     let mut edits = Vec::new();
     let mut extra = Vec::new();
-    let mut eligible_cache: AHashMap<(&str, &str), bool> = AHashMap::new();
+    let mut cells = Cells::new(ctx.database, ctx.service);
     let mut d_strings_cache: Option<Vec<String>> = None;
     let mut o_strings_cache: Option<Vec<String>> = None;
 
@@ -1151,7 +1000,7 @@ fn diff_aligned_block(
                 o_groups,
                 block_count,
             )?;
-            if !ctx.is_identity_perm
+            if !ctx.obs_to_des_opt.is_empty()
                 && let Some(val) = o_vals.get_mut(&0)
             {
                 remap_ref_indices_in_value(val, &ctx.obs_to_des_opt);
@@ -1166,114 +1015,97 @@ fn diff_aligned_block(
             continue;
         }
         if prop_name == "Attributes" {
-            let d_attrs = decode_block_attributes(
+            let d_attrs = by_row(decode_block_attributes(
                 ctx.desired,
                 &open_d,
                 &mut d_strings_cache,
                 d_groups,
                 block_count,
-            )?;
-            let o_attrs = decode_block_attributes(
+            )?);
+            let o_attrs = by_row(decode_block_attributes(
                 ctx.observed,
                 &open_o,
                 &mut o_strings_cache,
                 o_groups,
                 block_count,
-            )?;
-            if !diff_aligned_attributes_column(
-                ctx,
-                &d_attrs,
-                &o_attrs,
-                block_first,
-                &mut edits,
-                &mut extra,
-            ) {
-                return Ok(BlockResult::Fallback);
+            )?);
+            for (local_row, d_map, o_map) in joined(rows_of(&d_attrs), rows_of(&o_attrs)) {
+                let row = block_first + local_row;
+                let Some(is_extra) = attribute_edits(
+                    (&ctx.desired_rows[row], ctx.service, row),
+                    d_map,
+                    o_map,
+                    &mut edits,
+                ) else {
+                    return Ok(BlockResult::Fallback);
+                };
+                if is_extra && !push_extra_row(ctx.service, &mut extra, row, prop_name) {
+                    return Ok(BlockResult::Fallback);
+                }
             }
             continue;
         }
-        if prop_name == "Tags" {
-            let d_vals = decode_block_property(
-                ctx.desired,
-                &open_d,
-                &mut d_strings_cache,
-                prop_name,
-                d_groups,
-                block_count,
-            )?;
-            let o_vals = decode_block_property(
-                ctx.observed,
-                &open_o,
-                &mut o_strings_cache,
-                prop_name,
-                o_groups,
-                block_count,
-            )?;
-            if !diff_aligned_tags_column(ctx, &d_vals, &o_vals, block_first, &mut edits, &mut extra)
+        let raw = if matches!(prop_name, "Tags" | "Source" | "LinkedSource" | "Archivable") {
+            None
+        } else {
+            decode_block_raw_extracted_opt(d_groups, &open_d, block_count)?.zip(
+                decode_block_raw_extracted_opt(o_groups, &open_o, block_count)?,
+            )
+        };
+        let mut cell = |local_row: usize, d: Option<Held<'_>>, o: Option<Held<'_>>| {
+            let row = block_first + local_row;
+            let class_name = ctx.desired_rows[row].class_name.as_str();
+            match cells.cell(class_name, prop_name, d, o) {
+                Cell::Same => true,
+                Cell::Extra => push_extra_row(ctx.service, &mut extra, row, prop_name),
+                Cell::Write(value) => {
+                    edits.push(BulkEdit::Property(row, prop_name.to_string(), value));
+                    true
+                }
+            }
+        };
+        if let Some((d_raw, o_raw)) = raw {
+            if !joined(rows_of(&d_raw), rows_of(&o_raw))
+                .all(|(row, d, o)| cell(row, d.map(Held::Typed), o.map(Held::Typed)))
             {
                 return Ok(BlockResult::Fallback);
             }
             continue;
         }
-        if !matches!(
-            prop_name,
-            "Source" | "LinkedSource" | "Name" | "Parent" | "ClassName" | "Archivable"
-        ) && !reconciliation_property_is_derived(prop_name)
-            && let (Some(d_raw), Some(o_raw)) = (
-                decode_block_raw_extracted_opt(d_groups, &open_d, block_count)?,
-                decode_block_raw_extracted_opt(o_groups, &open_o, block_count)?,
-            )
-        {
-            if !diff_aligned_raw_column(
-                ctx,
-                (prop_name, block_first),
-                (&d_raw, &o_raw),
-                &mut eligible_cache,
-                (&mut edits, &mut extra),
-            ) {
-                return Ok(BlockResult::Fallback);
-            }
-            continue;
-        }
-
-        if matches!(prop_name, "Name" | "Parent" | "ClassName") {
-            crate::app::output::log_global(
-                4,
-                format_args!(
-                    "[renium] bulk diff fallback ({}): structural property column {prop_name}",
-                    ctx.service
-                ),
-            );
-            return Ok(BlockResult::Fallback);
-        }
-        let d_vals = decode_block_property(
+        let d_vals = by_row(decode_block_property(
             ctx.desired,
             &open_d,
             &mut d_strings_cache,
             prop_name,
             d_groups,
             block_count,
-        )?;
-        let mut o_vals = decode_block_property(
+        )?);
+        let mut o_vals = by_row(decode_block_property(
             ctx.observed,
             &open_o,
             &mut o_strings_cache,
             prop_name,
             o_groups,
             block_count,
-        )?;
-        if !ctx.is_identity_perm {
-            for val in o_vals.values_mut() {
-                remap_ref_indices_in_value(val, &ctx.obs_to_des_opt);
+        )?);
+        if !ctx.obs_to_des_opt.is_empty() {
+            for (_, value) in &mut o_vals {
+                remap_ref_indices_in_value(value, &ctx.obs_to_des_opt);
             }
         }
-        if !diff_aligned_decoded_column(
-            ctx,
-            (prop_name, block_first),
-            (&d_vals, &o_vals),
-            &mut eligible_cache,
-            (&mut edits, &mut extra),
-        ) {
+        if prop_name == "Tags" {
+            for (local_row, d_val, o_val) in joined(rows_of(&d_vals), rows_of(&o_vals)) {
+                let row = block_first + local_row;
+                let class_name = ctx.desired_rows[row].class_name.as_str();
+                if tag_edits(class_name, row, d_val, o_val, &mut edits)
+                    && !push_extra_row(ctx.service, &mut extra, row, prop_name)
+                {
+                    return Ok(BlockResult::Fallback);
+                }
+            }
+        } else if !joined(rows_of(&d_vals), rows_of(&o_vals))
+            .all(|(row, d, o)| cell(row, d.map(Held::Json), o.map(Held::Json)))
+        {
             return Ok(BlockResult::Fallback);
         }
     }
@@ -1291,7 +1123,7 @@ fn groups_equal_unpooled(
     if d_groups.is_empty() || d_groups.len() != o_groups.len() {
         return Ok(false);
     }
-    let remap = (!ctx.is_identity_perm).then_some(ctx.obs_to_des_opt.as_slice());
+    let remap = (!ctx.obs_to_des_opt.is_empty()).then_some(ctx.obs_to_des_opt.as_slice());
     for (&(dk, dc, db), &(ok, oc, ob)) in d_groups.iter().zip(o_groups.iter()) {
         if dk != ok
             || dc != oc
@@ -1381,242 +1213,230 @@ fn extracted_values_match(
     }
 }
 
-fn cached_default_extracted(
-    database: &ReflectionDatabase<'_>,
-    class_name: &str,
-    prop_name: &str,
-) -> Option<Option<ExtractedValue>> {
-    if crate::settings::equivalence::reconciliation_property_is_unknown_when_absent(
-        Some(database),
-        class_name,
-        prop_name,
-    ) {
-        return Some(None);
-    }
-    let default_val = reflection_default_json(database, class_name, prop_name)?;
-    if !reconciliation_property_values_equal(class_name, prop_name, None, Some(&default_val)) {
-        return None;
-    }
-    Some(Some(ExtractedValue::from_json(default_val)))
+enum Held<'v> {
+    Typed(&'v ExtractedValue),
+    Json(&'v Value),
 }
 
-type ExtractedColumn<'b> = &'b [(usize, ExtractedValue)];
+impl Held<'_> {
+    fn json(&self) -> std::borrow::Cow<'_, Value> {
+        match self {
+            Self::Typed(value) => std::borrow::Cow::Owned((*value).clone().into_json()),
+            Self::Json(value) => std::borrow::Cow::Borrowed(value),
+        }
+    }
+}
 
-fn diff_aligned_raw_column<'a>(
-    ctx: &'a BulkDiffContext<'a>,
-    (prop_name, block_first): (&'a str, usize),
-    (d_raw, o_raw): (ExtractedColumn<'_>, ExtractedColumn<'_>),
-    eligible_cache: &mut AHashMap<(&'a str, &'a str), bool>,
-    (edits, extra): (&mut Vec<BulkEdit>, &mut Vec<(usize, usize)>),
-) -> bool {
-    let mut default_cache: AHashMap<&str, Option<Option<ExtractedValue>>> = AHashMap::new();
-    let mut vtype_cache: AHashMap<&str, (Option<RbxVariantType>, bool)> = AHashMap::new();
-    let mut di = 0_usize;
-    let mut oi = 0_usize;
+enum Cell {
+    Same,
+    Extra,
+    Write(ExtractedValue),
+}
 
-    while di < d_raw.len() || oi < o_raw.len() {
-        let (local_row, d_val, o_val) =
-            if di < d_raw.len() && (oi >= o_raw.len() || d_raw[di].0 < o_raw[oi].0) {
-                let (r, ref v) = d_raw[di];
-                di += 1;
-                (r, Some(v), None)
-            } else if oi < o_raw.len() && (di >= d_raw.len() || o_raw[oi].0 < d_raw[di].0) {
-                let (r, ref v) = o_raw[oi];
-                oi += 1;
-                (r, None, Some(v))
-            } else {
-                let (r, ref dv) = d_raw[di];
-                let (_, ref ov) = o_raw[oi];
-                di += 1;
-                oi += 1;
-                (r, Some(dv), Some(ov))
-            };
-        let global_row = block_first + local_row;
-        let class_name = ctx.desired_rows[global_row].class_name.as_str();
-        let (variant_type, is_byte_color) = *vtype_cache.entry(class_name).or_insert_with(|| {
-            let vt = match crate::rbx::encode::rbx_model_property_descriptor(
-                ctx.database,
-                class_name,
-                prop_name,
-            )
-            .map(|d| &d.data_type)
+enum Absent {
+    Unknown,
+    Unresolved,
+    Default(Value, ExtractedValue),
+}
+
+struct Cells<'d, 'k> {
+    database: &'d ReflectionDatabase<'d>,
+    service: &'k str,
+    kinds: AHashMap<(&'k str, &'k str), (Option<RbxVariantType>, bool)>,
+    absent: AHashMap<(&'k str, &'k str), Absent>,
+    eligible: AHashMap<(&'k str, &'k str), bool>,
+}
+
+impl<'d, 'k> Cells<'d, 'k> {
+    fn new(database: &'d ReflectionDatabase<'d>, service: &'k str) -> Self {
+        Self {
+            database,
+            service,
+            kinds: AHashMap::new(),
+            absent: AHashMap::new(),
+            eligible: AHashMap::new(),
+        }
+    }
+
+    fn cell(
+        &mut self,
+        class: &'k str,
+        prop: &'k str,
+        d: Option<Held<'_>>,
+        o: Option<Held<'_>>,
+    ) -> Cell {
+        if reconciliation_property_is_derived(prop) {
+            return Cell::Same;
+        }
+        let database = self.database;
+        let (kind, byte_color) = *self.kinds.entry((class, prop)).or_insert_with(|| {
+            match crate::rbx::encode::rbx_model_property_descriptor(database, class, prop)
+                .map(|descriptor| &descriptor.data_type)
             {
-                Some(RbxDataType::Value(vt)) => Some(*vt),
-                _ => None,
-            };
-            let byte_color = crate::rbx::encode::rbx_model_property_descriptor(
-                ctx.database,
-                class_name,
-                prop_name,
-            )
-            .is_some_and(|d| {
-                matches!(d.data_type, RbxDataType::Value(RbxVariantType::Color3uint8))
-            });
-            (vt, byte_color)
+                Some(RbxDataType::Value(kind)) => {
+                    (Some(*kind), *kind == RbxVariantType::Color3uint8)
+                }
+                _ => (None, false),
+            }
         });
-        if let (Some(dv), Some(ov)) = (d_val, o_val) {
-            match extracted_values_match(dv, ov, variant_type, is_byte_color) {
-                Some(true) => continue,
-                Some(false) => {}
-                None => {
-                    let dj = dv.clone().into_json();
-                    let oj = ov.clone().into_json();
-                    if reconciliation_property_values_equal(
-                        class_name,
-                        prop_name,
-                        Some(&dj),
-                        Some(&oj),
-                    ) {
-                        continue;
-                    }
+        let typed =
+            |a: &ExtractedValue, b: &ExtractedValue| extracted_values_match(a, b, kind, byte_color);
+        match (&d, &o) {
+            (Some(Held::Typed(d)), Some(Held::Typed(o))) => {
+                let equal = typed(d, o).unwrap_or_else(|| {
+                    reconciliation_property_values_equal(
+                        class,
+                        prop,
+                        Some(&(*d).clone().into_json()),
+                        Some(&(*o).clone().into_json()),
+                    )
+                });
+                if equal {
+                    return Cell::Same;
+                }
+            }
+            (Some(Held::Typed(_)) | None, Some(Held::Typed(_)) | None) => {}
+            _ => {
+                let (d, o) = (d.as_ref().map(Held::json), o.as_ref().map(Held::json));
+                let (d, o) = (d.as_deref(), o.as_deref());
+                if d == o {
+                    return Cell::Same;
+                }
+                if d.is_some_and(holds_marker) || o.is_some_and(holds_marker) {
+                    return Cell::Extra;
+                }
+                if reconciliation_property_values_equal(class, prop, d, o) {
+                    return Cell::Same;
                 }
             }
         }
-        let target_val = match d_val {
-            Some(dv) => {
-                if o_val.is_none() {
-                    let def_opt = default_cache.entry(class_name).or_insert_with(|| {
-                        cached_default_extracted(ctx.database, class_name, prop_name)
-                    });
-                    if let Some(Some(def)) = def_opt
-                        && extracted_values_match(dv, def, variant_type, is_byte_color)
-                            == Some(true)
-                    {
-                        continue;
-                    }
-                }
-                dv.clone()
+        if class == "PackageLink" {
+            return Cell::Same;
+        }
+        let absent = self.absent.entry((class, prop)).or_insert_with(|| {
+            if crate::settings::equivalence::reconciliation_property_is_unknown_when_absent(
+                Some(database),
+                class,
+                prop,
+            ) {
+                return Absent::Unknown;
             }
-            None => {
-                let def_opt = default_cache.entry(class_name).or_insert_with(|| {
-                    cached_default_extracted(ctx.database, class_name, prop_name)
-                });
-                match def_opt {
-                    None => {
-                        if !push_hybrid_extra(extra, (global_row, global_row)) {
-                            log_fallback(
-                                ctx.service,
-                                format_args!(
-                                    "raw unresolved-default extra limit prop={prop_name} class={class_name}"
-                                ),
-                            );
-                            return false;
-                        }
-                        continue;
-                    }
-                    Some(None) => continue,
-                    Some(Some(def)) => {
-                        if let Some(ov) = o_val
-                            && extracted_values_match(def, ov, variant_type, is_byte_color)
-                                == Some(true)
-                        {
-                            continue;
-                        }
-                        def.clone()
-                    }
+            match reflection_default_json(database, class, prop) {
+                Some(default)
+                    if reconciliation_property_values_equal(class, prop, None, Some(&default)) =>
+                {
+                    let typed = ExtractedValue::from_json(default.clone());
+                    Absent::Default(default, typed)
                 }
+                _ => Absent::Unresolved,
+            }
+        });
+        let target = match (&d, &o, &*absent) {
+            (Some(Held::Typed(d)), None, Absent::Default(_, default))
+                if typed(d, default) == Some(true) =>
+            {
+                return Cell::Same;
+            }
+            (Some(Held::Typed(d)), ..) => Some((*d).clone()),
+            (Some(Held::Json(d)), ..) => {
+                is_bulk_plain_value_eligible(d).then(|| ExtractedValue::from_json((*d).clone()))
+            }
+            (None, _, Absent::Unknown) => return Cell::Same,
+            (None, _, Absent::Unresolved) => None,
+            (None, o, Absent::Default(json, default)) => {
+                let equal = match o {
+                    Some(Held::Typed(o)) => typed(default, o) == Some(true),
+                    Some(Held::Json(o)) => {
+                        reconciliation_property_values_equal(class, prop, Some(json), Some(o))
+                    }
+                    None => true,
+                };
+                if equal {
+                    return Cell::Same;
+                }
+                Some(default.clone())
             }
         };
-        if class_name == "PackageLink" {
-            continue;
+        let service = self.service;
+        let eligible = *self.eligible.entry((class, prop)).or_insert_with(|| {
+            is_bulk_plain_property_class_eligible(database, service, class, prop)
+        });
+        match target {
+            Some(target) if class != "Camera" && eligible => Cell::Write(target),
+            _ => Cell::Extra,
         }
-        if class_name == "Camera" {
-            if !push_hybrid_extra(extra, (global_row, global_row)) {
-                log_fallback(
-                    ctx.service,
-                    format_args!("raw camera extra limit prop={prop_name}"),
-                );
-                return false;
-            }
-            continue;
-        }
-        let class_prop_eligible = *eligible_cache
-            .entry((class_name, prop_name))
-            .or_insert_with(|| {
-                is_bulk_plain_property_class_eligible(
-                    ctx.database,
-                    ctx.service,
-                    class_name,
-                    prop_name,
-                )
-            });
-        if !class_prop_eligible {
-            if !push_hybrid_extra(extra, (global_row, global_row)) {
-                log_fallback(
-                    ctx.service,
-                    format_args!("raw ineligible extra limit prop={prop_name} class={class_name}"),
-                );
-                return false;
-            }
-            continue;
-        }
-        edits.push(BulkEdit::Property(
-            global_row,
-            prop_name.to_string(),
-            target_val,
-        ));
     }
-    true
+}
+
+fn joined<K: Ord + Copy, T>(
+    d: impl Iterator<Item = (K, T)>,
+    o: impl Iterator<Item = (K, T)>,
+) -> impl Iterator<Item = (K, Option<T>, Option<T>)> {
+    use std::cmp::Ordering::{Greater, Less};
+    let (mut d, mut o) = (d.peekable(), o.peekable());
+    std::iter::from_fn(move || {
+        let order = match (d.peek(), o.peek()) {
+            (None, None) => return None,
+            (Some(_), None) => Less,
+            (None, Some(_)) => Greater,
+            (Some(d), Some(o)) => d.0.cmp(&o.0),
+        };
+        let d = if order == Greater { None } else { d.next() };
+        let o = if order == Less { None } else { o.next() };
+        let key = d.as_ref().or(o.as_ref())?.0;
+        Some((key, d.map(|(_, value)| value), o.map(|(_, value)| value)))
+    })
+}
+
+fn by_name(values: &DecodedRowValues) -> impl Iterator<Item = (&str, &Value)> {
+    values
+        .properties
+        .iter()
+        .map(|(name, value)| (name.as_str(), value))
+}
+
+fn by_row<T>(values: AHashMap<usize, T>) -> Vec<(usize, T)> {
+    let mut values = values.into_iter().collect::<Vec<_>>();
+    values.sort_unstable_by_key(|(row, _)| *row);
+    values
+}
+
+fn rows_of<T>(values: &[(usize, T)]) -> impl Iterator<Item = (usize, &T)> {
+    values.iter().map(|(row, value)| (*row, value))
+}
+
+fn push_extra_row(service: &str, extra: &mut Vec<(usize, usize)>, row: usize, what: &str) -> bool {
+    let pushed = push_hybrid_extra(extra, (row, row));
+    if !pushed {
+        log_fallback(
+            service,
+            format_args!("extra row limit at {what} of row {row}"),
+        );
+    }
+    pushed
 }
 
 fn is_bulk_attribute_value_eligible(value: &Value) -> bool {
     !holds_marker(value) && is_bulk_plain_value_eligible(value)
 }
 
-fn diff_aligned_attributes_column(
-    ctx: &BulkDiffContext<'_>,
-    d_attrs: &AHashMap<usize, serde_json::Map<String, Value>>,
-    o_attrs: &AHashMap<usize, serde_json::Map<String, Value>>,
-    block_first: usize,
+fn attribute_edits(
+    (instance, service, edit_row): (&SettingsBytecodeInstance, &str, usize),
+    d_map: Option<&serde_json::Map<String, Value>>,
+    o_map: Option<&serde_json::Map<String, Value>>,
     edits: &mut Vec<BulkEdit>,
-    extra: &mut Vec<(usize, usize)>,
-) -> bool {
-    let mut touched_local: Vec<usize> = Vec::with_capacity(d_attrs.len().max(o_attrs.len()));
-    touched_local.extend(d_attrs.keys().copied());
-    for &k in o_attrs.keys() {
-        if !d_attrs.contains_key(&k) {
-            touched_local.push(k);
-        }
+) -> Option<bool> {
+    if d_map == o_map || instance.class_name == "PackageLink" {
+        return Some(false);
     }
-    touched_local.sort_unstable();
-    for local_row in touched_local {
-        let global_row = block_first + local_row;
-        let row = &ctx.desired_rows[global_row];
-        let d_map = d_attrs.get(&local_row);
-        let o_map = o_attrs.get(&local_row);
-        if d_map == o_map {
-            continue;
-        }
-        if row.class_name == "PackageLink" {
-            continue;
-        }
-        if row.name == "__Renium_SessionLock" {
-            crate::app::output::log_global(
-                4,
-                format_args!(
-                    "[renium] bulk diff fallback ({}): session lock attribute on row={global_row}",
-                    ctx.service
-                ),
-            );
-            return false;
-        }
-        if row.class_name == "Camera"
-            || !append_attribute_map_diffs(global_row, d_map, o_map, edits)
-        {
-            if !push_hybrid_extra(extra, (global_row, global_row)) {
-                crate::app::output::log_global(
-                    4,
-                    format_args!(
-                        "[renium] bulk diff fallback ({}): attr ineligible/limit class={} name={}",
-                        ctx.service, row.class_name, row.name
-                    ),
-                );
-                return false;
-            }
-            continue;
-        }
+    if instance.name == "__Renium_SessionLock" {
+        log_fallback(service, format_args!("session lock attribute"));
+        return None;
     }
-    true
+    Some(
+        instance.class_name == "Camera"
+            || !append_attribute_map_diffs(edit_row, d_map, o_map, edits),
+    )
 }
 
 fn append_attribute_map_diffs(
@@ -1706,185 +1526,16 @@ fn append_tag_diffs(
     true
 }
 
-fn diff_aligned_tags_column(
-    ctx: &BulkDiffContext<'_>,
-    d_vals: &AHashMap<usize, Value>,
-    o_vals: &AHashMap<usize, Value>,
-    block_first: usize,
-    edits: &mut Vec<BulkEdit>,
-    extra: &mut Vec<(usize, usize)>,
-) -> bool {
-    let mut touched_local: Vec<usize> = Vec::with_capacity(d_vals.len().max(o_vals.len()));
-    touched_local.extend(d_vals.keys().copied());
-    for &k in o_vals.keys() {
-        if !d_vals.contains_key(&k) {
-            touched_local.push(k);
-        }
-    }
-    touched_local.sort_unstable();
-    for local_row in touched_local {
-        let global_row = block_first + local_row;
-        let class_name = ctx.desired_rows[global_row].class_name.as_str();
-        let d_val = d_vals.get(&local_row);
-        let o_val = o_vals.get(&local_row);
-        if d_val == o_val {
-            continue;
-        }
-        if class_name == "PackageLink" {
-            continue;
-        }
-        if class_name == "Camera" || !append_tag_diffs(global_row, d_val, o_val, edits) {
-            if !push_hybrid_extra(extra, (global_row, global_row)) {
-                log_fallback(
-                    ctx.service,
-                    format_args!("tags extra limit class={class_name}"),
-                );
-                return false;
-            }
-            continue;
-        }
-    }
-    true
-}
-
-fn diff_aligned_decoded_column<'a>(
-    ctx: &'a BulkDiffContext<'a>,
-    (prop_name, block_first): (&'a str, usize),
-    (d_vals, o_vals): (&AHashMap<usize, Value>, &AHashMap<usize, Value>),
-    eligible_cache: &mut AHashMap<(&'a str, &'a str), bool>,
-    (edits, extra): (&mut Vec<BulkEdit>, &mut Vec<(usize, usize)>),
-) -> bool {
-    let mut touched_local: Vec<usize> = Vec::with_capacity(d_vals.len().max(o_vals.len()));
-    touched_local.extend(d_vals.keys().copied());
-    for &k in o_vals.keys() {
-        if !d_vals.contains_key(&k) {
-            touched_local.push(k);
-        }
-    }
-    touched_local.sort_unstable();
-
-    for local_row in touched_local {
-        let global_row = block_first + local_row;
-        let class_name = ctx.desired_rows[global_row].class_name.as_str();
-        let d_val = d_vals.get(&local_row);
-        let o_val = o_vals.get(&local_row);
-        if d_val.is_some_and(holds_marker) || o_val.is_some_and(holds_marker) {
-            if d_val == o_val {
-                continue;
-            }
-            if !push_hybrid_extra(extra, (global_row, global_row)) {
-                log_fallback(
-                    ctx.service,
-                    format_args!("decoded marker extra limit prop={prop_name} class={class_name}"),
-                );
-                return false;
-            }
-            continue;
-        }
-        if reconciliation_property_values_equal(class_name, prop_name, d_val, o_val)
-            || reconciliation_property_is_derived(prop_name)
-        {
-            continue;
-        }
-        if class_name == "PackageLink" {
-            continue;
-        }
-        if class_name == "Camera" {
-            if !push_hybrid_extra(extra, (global_row, global_row)) {
-                log_fallback(
-                    ctx.service,
-                    format_args!("decoded camera extra limit prop={prop_name}"),
-                );
-                return false;
-            }
-            continue;
-        }
-        let target_value = match resolve_target_property_value(
-            ctx.database,
-            class_name,
-            prop_name,
-            d_val,
-            o_val,
-        ) {
-            TargetProperty::Skip => continue,
-            TargetProperty::Fallback => {
-                if !push_hybrid_extra(extra, (global_row, global_row)) {
-                    log_fallback(
-                        ctx.service,
-                        format_args!(
-                            "decoded unresolved-default extra limit prop={prop_name} class={class_name}"
-                        ),
-                    );
-                    return false;
-                }
-                continue;
-            }
-            TargetProperty::Write(val) => val,
-        };
-        let class_prop_eligible = *eligible_cache
-            .entry((class_name, prop_name))
-            .or_insert_with(|| {
-                is_bulk_plain_property_class_eligible(
-                    ctx.database,
-                    ctx.service,
-                    class_name,
-                    prop_name,
-                )
-            });
-        if !class_prop_eligible || !is_bulk_plain_value_eligible(&target_value) {
-            if !push_hybrid_extra(extra, (global_row, global_row)) {
-                log_fallback(
-                    ctx.service,
-                    format_args!(
-                        "decoded ineligible extra limit prop={prop_name} class={class_name}"
-                    ),
-                );
-                return false;
-            }
-            continue;
-        }
-        edits.push(BulkEdit::Property(
-            global_row,
-            prop_name.to_string(),
-            ExtractedValue::from_json(target_value),
-        ));
-    }
-    true
-}
-
-enum TargetProperty {
-    Skip,
-    Fallback,
-    Write(Value),
-}
-
-fn resolve_target_property_value(
-    database: &ReflectionDatabase<'_>,
+fn tag_edits(
     class_name: &str,
-    prop_name: &str,
+    edit_row: usize,
     d_val: Option<&Value>,
     o_val: Option<&Value>,
-) -> TargetProperty {
-    if let Some(val) = d_val {
-        return TargetProperty::Write(val.clone());
-    }
-    if crate::settings::equivalence::reconciliation_property_is_unknown_when_absent(
-        Some(database),
-        class_name,
-        prop_name,
-    ) {
-        return TargetProperty::Skip;
-    }
-    let Some(default_val) = reflection_default_json(database, class_name, prop_name) else {
-        return TargetProperty::Fallback;
-    };
-    if !reconciliation_property_values_equal(class_name, prop_name, None, Some(&default_val)) {
-        return TargetProperty::Fallback;
-    }
-    if reconciliation_property_values_equal(class_name, prop_name, Some(&default_val), o_val) {
-        return TargetProperty::Skip;
-    }
-    TargetProperty::Write(default_val)
+    edits: &mut Vec<BulkEdit>,
+) -> bool {
+    d_val != o_val
+        && class_name != "PackageLink"
+        && (class_name == "Camera" || !append_tag_diffs(edit_row, d_val, o_val, edits))
 }
 
 fn build_bulk_package_target(
@@ -1920,27 +1571,6 @@ fn build_bulk_package_target(
         path_segments,
         path_ordinals,
     })
-}
-
-fn build_bulk_property_patch(
-    desired_rows: &[SettingsBytecodeInstance],
-    sibling_ordinals: &[u32],
-    package_root_of: &[Option<usize>],
-    all_edits: Vec<BulkEdit>,
-    database: &ReflectionDatabase<'_>,
-    service: &str,
-) -> BulkDiffOutcome {
-    match build_bulk_property_patch_with_rows(
-        desired_rows,
-        sibling_ordinals,
-        package_root_of,
-        all_edits,
-        database,
-        service,
-    ) {
-        Some((patch, _)) => BulkDiffOutcome::Patch(patch),
-        None => BulkDiffOutcome::Fallback,
-    }
 }
 
 fn build_bulk_property_patch_with_rows<'a>(
@@ -2589,7 +2219,7 @@ fn diff_permuted_pairs(
             .map(|chunk| -> Result<ChunkResult> {
                 let mut chunk_edits = Vec::new();
                 let mut chunk_extra = Vec::new();
-                let mut eligible_cache: AHashMap<(&str, &str), bool> = AHashMap::new();
+                let mut cells = Cells::new(database, service);
                 for &(d_row, o_row) in chunk {
                     let Some(d_vals) = des_table.get(&d_row) else {
                         return Ok(ChunkResult::Fallback);
@@ -2598,163 +2228,59 @@ fn diff_permuted_pairs(
                         return Ok(ChunkResult::Fallback);
                     };
                     let edit_row = if target_observed { o_row } else { d_row };
-                    let row_inst = &desired_rows[d_row];
-                    let class_name = row_inst.class_name.as_str();
+                    let instance = &desired_rows[d_row];
+                    let class_name = instance.class_name.as_str();
                     if class_name == "PackageLink" {
                         continue;
                     }
-                    let mut row_extra = false;
-                    if d_vals.attributes != o_vals.attributes {
-                        if row_inst.name == "__Renium_SessionLock" {
-                            log_fallback(service, format_args!("permuted session lock attribute row={d_row}"));
-                            return Ok(ChunkResult::Fallback);
-                        }
-                        if class_name == "Camera"
-                            || !append_attribute_map_diffs(
-                                edit_row,
-                                (!d_vals.attributes.is_empty()).then_some(&d_vals.attributes),
-                                (!o_vals.attributes.is_empty()).then_some(&o_vals.attributes),
-                                &mut chunk_edits,
-                            )
-                        {
-                            row_extra = true;
-                        }
-                    }
+                    let Some(mut row_extra) = attribute_edits(
+                        (instance, service, edit_row),
+                        (!d_vals.attributes.is_empty()).then_some(&d_vals.attributes),
+                        (!o_vals.attributes.is_empty()).then_some(&o_vals.attributes),
+                        &mut chunk_edits,
+                    ) else {
+                        return Ok(ChunkResult::Fallback);
+                    };
                     if !target_observed
                         && is_twin[d_row]
                         && d_vals.properties.get(UNIQUE_ID) != o_vals.properties.get(UNIQUE_ID)
                     {
-                        log_fallback(service, format_args!("permuted twin UniqueId mismatch row={d_row}"));
+                        log_fallback(
+                            service,
+                            format_args!("permuted twin UniqueId mismatch row={d_row}"),
+                        );
                         return Ok(ChunkResult::Fallback);
                     }
-                    let mut d_iter = d_vals.properties.iter().peekable();
-                    let mut o_iter = o_vals.properties.iter().peekable();
-                    loop {
-                        let (prop_name, d_val, o_val) = match (d_iter.peek(), o_iter.peek()) {
-                            (None, None) => break,
-                            (Some(&(dk, _)), None) => {
-                                let (_, dv) = d_iter.next().unwrap();
-                                (dk.as_str(), Some(dv), None)
-                            }
-                            (None, Some(&(ok, _))) => {
-                                let (_, ov) = o_iter.next().unwrap();
-                                (ok.as_str(), None, Some(ov))
-                            }
-                            (Some(&(dk, _)), Some(&(ok, _))) => match dk.cmp(ok) {
-                                std::cmp::Ordering::Less => {
-                                    let (_, dv) = d_iter.next().unwrap();
-                                    (dk.as_str(), Some(dv), None)
-                                }
-                                std::cmp::Ordering::Greater => {
-                                    let (_, ov) = o_iter.next().unwrap();
-                                    (ok.as_str(), None, Some(ov))
-                                }
-                                std::cmp::Ordering::Equal => {
-                                    let (_, dv) = d_iter.next().unwrap();
-                                    let (_, ov) = o_iter.next().unwrap();
-                                    (dk.as_str(), Some(dv), Some(ov))
-                                }
-                            },
-                        };
+                    for (prop_name, d_val, o_val) in joined(by_name(d_vals), by_name(o_vals)) {
                         if prop_name == UNIQUE_ID {
                             continue;
                         }
                         if prop_name == "CurrentCamera" && service == "Workspace" && d_row == 0 {
-                            if d_val != o_val && d_val.is_some() && o_val.is_some() {
-                                row_extra = true;
-                            }
-                            continue;
-                        }
-                        if d_val == o_val {
+                            row_extra |= d_val != o_val && d_val.is_some() && o_val.is_some();
                             continue;
                         }
                         if prop_name == "Tags" {
-                            if class_name == "Camera"
-                                || class_name == "PackageLink"
-                                || !append_tag_diffs(edit_row, d_val, o_val, &mut chunk_edits)
-                            {
-                                row_extra = true;
-                            }
+                            row_extra |=
+                                tag_edits(class_name, edit_row, d_val, o_val, &mut chunk_edits);
                             continue;
                         }
-                        if d_val.is_some_and(holds_marker) || o_val.is_some_and(holds_marker) {
-                            row_extra = true;
-                            continue;
+                        match cells.cell(
+                            class_name,
+                            prop_name,
+                            d_val.map(Held::Json),
+                            o_val.map(Held::Json),
+                        ) {
+                            Cell::Same => {}
+                            Cell::Extra => row_extra = true,
+                            Cell::Write(value) => chunk_edits.push(BulkEdit::Property(
+                                edit_row,
+                                prop_name.to_string(),
+                                value,
+                            )),
                         }
-                        if reconciliation_property_values_equal(class_name, prop_name, d_val, o_val)
-                        {
-                            continue;
-                        }
-                        if reconciliation_property_is_derived(prop_name) {
-                            continue;
-                        }
-                        if class_name == "Camera" || class_name == "PackageLink" {
-                            row_extra = true;
-                            continue;
-                        }
-                        let target_value = match d_val {
-                            Some(val) => val.clone(),
-                            None => {
-                                if crate::settings::equivalence::reconciliation_property_is_unknown_when_absent(
-                                    Some(database),
-                                    class_name,
-                                    prop_name,
-                                ) {
-                                    continue;
-                                }
-                                let Some(default_val) =
-                                    reflection_default_json(database, class_name, prop_name)
-                                else {
-                                    row_extra = true;
-                                    continue;
-                                };
-                                if !reconciliation_property_values_equal(
-                                    class_name,
-                                    prop_name,
-                                    None,
-                                    Some(&default_val),
-                                ) {
-                                    row_extra = true;
-                                    continue;
-                                }
-                                if reconciliation_property_values_equal(
-                                    class_name,
-                                    prop_name,
-                                    Some(&default_val),
-                                    o_val,
-                                ) {
-                                    continue;
-                                }
-                                default_val
-                            }
-                        };
-                        let class_prop_eligible = *eligible_cache
-                            .entry((class_name, prop_name))
-                            .or_insert_with(|| {
-                                is_bulk_plain_property_class_eligible(
-                                    database,
-                                    service,
-                                    class_name,
-                                    prop_name,
-                                )
-                            });
-                        if !class_prop_eligible || !is_bulk_plain_value_eligible(&target_value) {
-                            row_extra = true;
-                            continue;
-                        }
-                        chunk_edits.push(BulkEdit::Property(
-                            edit_row,
-                            prop_name.to_string(),
-                            ExtractedValue::from_json(target_value),
-                        ));
                     }
                     if row_extra && !push_hybrid_extra(&mut chunk_extra, (d_row, o_row)) {
-                        crate::app::output::log_global(
-                            4,
-                            format_args!(
-                                "[renium] bulk diff fallback ({service}): permuted extra limit exceeded"
-                            ),
-                        );
+                        log_fallback(service, format_args!("permuted extra limit exceeded"));
                         return Ok(ChunkResult::Fallback);
                     }
                 }
@@ -2769,11 +2295,9 @@ fn diff_permuted_pairs(
                     edits.append(&mut chunk_edits);
                     for pair in chunk_extra.drain(..) {
                         if !push_hybrid_extra(&mut extra, pair) {
-                            crate::app::output::log_global(
-                                4,
-                                format_args!(
-                                    "[renium] bulk diff fallback ({service}): permuted combined extra limit exceeded"
-                                ),
+                            log_fallback(
+                                service,
+                                format_args!("permuted combined extra limit exceeded"),
                             );
                             return Ok(None);
                         }
@@ -2801,10 +2325,7 @@ fn match_hybrid_by_unique_id(
         if let Some(uid) = uid_opt.as_deref()
             && des_by_uid.insert(uid, d_idx).is_some()
         {
-            crate::app::output::log_global(
-                4,
-                format_args!("[renium] bulk diff fallback ({service}): duplicate desired UniqueId"),
-            );
+            log_fallback(service, format_args!("duplicate desired UniqueId"));
             return None;
         }
     }
@@ -2819,20 +2340,15 @@ fn match_hybrid_by_unique_id(
             continue;
         };
         if !seen_obs_uid.insert(uid) {
-            crate::app::output::log_global(
-                4,
-                format_args!(
-                    "[renium] bulk diff fallback ({service}): duplicate observed UniqueId"
-                ),
-            );
+            log_fallback(service, format_args!("duplicate observed UniqueId"));
             return None;
         }
         if let Some(&d_idx) = des_by_uid.get(uid) {
             if desired_rows[d_idx].class_name != observed_rows[o_idx].class_name {
-                crate::app::output::log_global(
-                    4,
+                log_fallback(
+                    service,
                     format_args!(
-                        "[renium] bulk diff fallback ({service}): class change on matched UniqueId ({} -> {})",
+                        "class change on matched UniqueId ({} -> {})",
                         observed_rows[o_idx].class_name, desired_rows[d_idx].class_name
                     ),
                 );
@@ -2900,10 +2416,10 @@ fn match_hybrid_by_unique_id(
             if let Some(d_parent) = row.parent_index.and_then(|p| obs_to_des[p])
                 && unmatched_des_by_parent_name.contains(&(d_parent, row.name.as_str()))
             {
-                crate::app::output::log_global(
-                    4,
+                log_fallback(
+                    service,
                     format_args!(
-                        "[renium] bulk diff fallback ({service}): unmatched same-parent/name class change ({})",
+                        "unmatched same-parent/name class change ({})",
                         row.class_name
                     ),
                 );
@@ -2912,10 +2428,10 @@ fn match_hybrid_by_unique_id(
         } else if let Some(parent) = row.parent_index
             && obs_to_des[parent].is_none()
         {
-            crate::app::output::log_global(
-                4,
+            log_fallback(
+                service,
                 format_args!(
-                    "[renium] bulk diff fallback ({service}): surviving child under unmatched parent ({})",
+                    "surviving child under unmatched parent ({})",
                     observed_rows[parent].class_name
                 ),
             );
@@ -2950,10 +2466,7 @@ fn diff_v12_bulk_hybrid_structural(
         || observed_rows[0].class_name != service
         || desired_rows[0].name != observed_rows[0].name
     {
-        crate::app::output::log_global(
-            4,
-            format_args!("[renium] bulk diff fallback ({service}): structural root mismatch"),
-        );
+        log_fallback(service, format_args!("structural root mismatch"));
         return Ok(BulkDiffOutcome::Fallback);
     }
 
@@ -3000,19 +2513,17 @@ fn diff_v12_bulk_hybrid_structural(
         }
     }
     if extra_des.is_empty() && extra_obs.is_empty() {
-        crate::app::output::log_global(
-            4,
-            format_args!(
-                "[renium] bulk diff fallback ({service}): structural diff found no structural rows"
-            ),
+        log_fallback(
+            service,
+            format_args!("structural diff found no structural rows"),
         );
         return Ok(BulkDiffOutcome::Fallback);
     }
     if extra_des.len().max(extra_obs.len()) > MAX_HYBRID_EXTRA_ROWS {
-        crate::app::output::log_global(
-            4,
+        log_fallback(
+            service,
             format_args!(
-                "[renium] bulk diff fallback ({service}): structural extra rows des={} obs={} exceeds limit",
+                "structural extra rows des={} obs={} exceeds limit",
                 extra_des.len(),
                 extra_obs.len()
             ),
@@ -3024,41 +2535,9 @@ fn diff_v12_bulk_hybrid_structural(
         compute_single_store_topology(&observed_rows),
         compute_single_store_topology(&desired_rows),
     ) else {
-        crate::app::output::log_global(
-            4,
-            format_args!("[renium] bulk diff fallback ({service}): structural topology invalid"),
-        );
+        log_fallback(service, format_args!("structural topology invalid"));
         return Ok(BulkDiffOutcome::Fallback);
     };
-
-    let des_blocks_by_span: AHashMap<(usize, usize), usize> = desired
-        .blocks
-        .iter()
-        .enumerate()
-        .map(|(idx, b)| ((b.first, b.count), idx))
-        .collect();
-    let mut aligned_blocks = Vec::new();
-    let mut permuted_pairs = Vec::new();
-    for (o_block_index, block) in observed.blocks.iter().enumerate() {
-        let d_block_index = des_blocks_by_span.get(&(block.first, block.count)).copied();
-        let aligned = d_block_index.is_some()
-            && (block.first..block.first + block.count)
-                .all(|o| obs_to_des[o] == Some(o) && !extra_obs_mask[o]);
-        if let (Some(d_idx), true) = (d_block_index, aligned) {
-            aligned_blocks.push((d_idx, o_block_index));
-        } else {
-            for (o, &mapped) in obs_to_des
-                .iter()
-                .enumerate()
-                .skip(block.first)
-                .take(block.count)
-            {
-                if let Some(d) = mapped {
-                    permuted_pairs.push((d, o));
-                }
-            }
-        }
-    }
 
     let database = rbx_reflection_database::get()?;
     let ctx = BulkDiffContext {
@@ -3066,39 +2545,14 @@ fn diff_v12_bulk_hybrid_structural(
         observed,
         desired_rows: &desired_rows,
         obs_to_des_opt: obs_to_des,
-        is_identity_perm: false,
         is_twin: &des_is_twin,
         database,
         service,
     };
-
-    let block_results = aligned_blocks
-        .par_iter()
-        .map(|&(d_block_index, o_block_index)| {
-            diff_aligned_block(&ctx, d_block_index, o_block_index)
-        })
-        .collect::<Result<Vec<_>>>()?;
-
-    let mut all_edits = Vec::new();
-    let mut non_bulk_extra = Vec::new();
-    for result in block_results {
-        match result {
-            BlockResult::Fallback => return Ok(BulkDiffOutcome::Fallback),
-            BlockResult::Edits(mut block_edits, mut block_extra) => {
-                all_edits.append(&mut block_edits);
-                non_bulk_extra.append(&mut block_extra);
-            }
-        }
-    }
-    if !permuted_pairs.is_empty() {
-        let Some((mut permuted_edits, mut permuted_extra)) =
-            diff_permuted_pairs(&ctx, &permuted_pairs, true)?
-        else {
-            return Ok(BulkDiffOutcome::Fallback);
-        };
-        all_edits.append(&mut permuted_edits);
-        non_bulk_extra.append(&mut permuted_extra);
-    }
+    let Some((mut all_edits, non_bulk_extra)) = diff_paired_rows(&ctx, &extra_obs_mask, true)?
+    else {
+        return Ok(BulkDiffOutcome::Fallback);
+    };
 
     for (d_row, o_row) in non_bulk_extra {
         extra_des.push(d_row);
@@ -3110,10 +2564,10 @@ fn diff_v12_bulk_hybrid_structural(
     extra_obs.sort_unstable();
     extra_obs.dedup();
     if extra_des.len().max(extra_obs.len()) > MAX_HYBRID_EXTRA_ROWS {
-        crate::app::output::log_global(
-            4,
+        log_fallback(
+            service,
             format_args!(
-                "[renium] bulk diff fallback ({service}): structural combined extra rows des={} obs={} exceeds limit",
+                "structural combined extra rows des={} obs={} exceeds limit",
                 extra_des.len(),
                 extra_obs.len()
             ),
@@ -3165,11 +2619,9 @@ fn diff_v12_bulk_hybrid_structural(
         obs_pkg_root[o_row].is_some()
             || ctx.obs_to_des_opt[o_row].is_some_and(|d_row| des_pkg_root[d_row].is_some())
     }) {
-        crate::app::output::log_global(
-            4,
-            format_args!(
-                "[renium] bulk diff fallback ({service}): structural edit inside linked package"
-            ),
+        log_fallback(
+            service,
+            format_args!("structural edit inside linked package"),
         );
         return Ok(BulkDiffOutcome::Fallback);
     }
@@ -3181,11 +2633,9 @@ fn diff_v12_bulk_hybrid_structural(
         database,
         service,
     ) else {
-        crate::app::output::log_global(
-            4,
-            format_args!(
-                "[renium] bulk diff fallback ({service}): structural hybrid patch below threshold"
-            ),
+        log_fallback(
+            service,
+            format_args!("structural hybrid patch below threshold"),
         );
         return Ok(BulkDiffOutcome::Fallback);
     };
