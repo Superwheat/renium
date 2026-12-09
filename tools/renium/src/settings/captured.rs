@@ -290,7 +290,6 @@ fn validate_records_and_camera(
         return Ok((None, false));
     };
     if root_inst.class_name != "Workspace" || cameras.is_empty() {
-        let _ = (root_idx, camera_index_of);
         return Ok((None, false));
     }
     if let Some(current_cam) = root_inst.properties.get("CurrentCamera")
@@ -964,9 +963,7 @@ fn hydrate_captured_rows(
     sorted
         .par_chunks(64)
         .map(|chunk| {
-            let batch: Vec<SettingsBinaryInstance<'_>> =
-                chunk.iter().map(|&row| records[row].clone()).collect();
-            let converted = convert_chunk(state, &batch, scope)?;
+            let converted = convert_chunk(state, chunk.iter().map(|&row| &records[row]), scope)?;
             Ok(chunk
                 .iter()
                 .copied()
@@ -2234,11 +2231,6 @@ pub(super) fn value_digest(value: &Value) -> [u8; 16] {
 }
 
 pub(super) fn attributes_digest(attributes: &Map<String, Value>) -> [u8; 16] {
-    if attributes.is_empty() {
-        let mut digest = RowHasher::new();
-        crate::settings::equivalence::digest_map(&mut digest, attributes);
-        return digest.finish();
-    }
     let mut digest = RowHasher::new();
     crate::settings::equivalence::digest_map(&mut digest, attributes);
     digest.finish()
@@ -3644,63 +3636,17 @@ fn convert_rows_parallel<'a>(
         return Ok(Vec::new());
     }
     const CHUNK: usize = 128;
+    let scope = ConversionScope {
+        wire_bytes: None,
+        ..scope
+    };
+    let converted =
+        |rows: &[usize]| convert_chunk(state, rows.iter().map(|&row| &records[row]), scope);
     if row_indices.len() <= CHUNK {
-        return convert_selected_rows(state, records, row_indices, scope);
+        return converted(row_indices);
     }
-    let chunks = row_indices
-        .par_chunks(CHUNK)
-        .map(|chunk| convert_selected_rows(state, records, chunk, scope))
-        .collect::<Result<Vec<_>>>()?;
-    let mut out = Vec::with_capacity(row_indices.len());
-    for chunk in chunks {
-        out.extend(chunk);
-    }
-    Ok(out)
-}
-
-fn convert_selected_rows<'a>(
-    state: &'a ServiceState,
-    records: &[SettingsBinaryInstance<'a>],
-    row_indices: &[usize],
-    scope: ConversionScope<'_, '_>,
-) -> Result<Vec<SettingsBytecodeInstance>> {
-    let mut sources = Vec::new();
-    let mut scratch = Vec::new();
-    let mut instances = Vec::with_capacity(row_indices.len());
-    for &row in row_indices {
-        let record = &records[row];
-        let mut instance = bare_instance(record, scope.budget)?;
-        visit_settings_binary_properties(state, record, scope.lookup, |name, kind, source| {
-            if !SETTINGS_RECORD_FIELDS.contains(&name) {
-                sources.push((name, kind, source));
-            }
-            Ok(())
-        })?;
-        sources.sort_unstable_by(|left, right| (left.0, left.1).cmp(&(right.0, right.1)));
-        if sources
-            .windows(2)
-            .any(|pair| (pair[0].0, pair[0].1) == (pair[1].0, pair[1].1))
-        {
-            next_group_instance(0, 0, 1)?;
-        }
-        for (name, kind, source) in sources.drain(..) {
-            if name == "Attributes" && kind == 8 {
-                let Value::Object(attributes) =
-                    normalize_complex(&source, kind, true, scope, &mut scratch)?
-                else {
-                    bail!("Expected decoded attributes");
-                };
-                instance.attributes = attributes;
-            } else {
-                let value = normalize_source(&source, kind, scope, &mut scratch)?;
-                instance
-                    .properties
-                    .insert(name.to_string(), crate::settings::held::held(value));
-            }
-        }
-        instances.push(instance);
-    }
-    Ok(instances)
+    let chunks = (row_indices.par_chunks(CHUNK).map(converted)).collect::<Result<Vec<_>>>()?;
+    Ok(chunks.into_iter().flatten().collect())
 }
 
 fn convert_chunk_budgeted<'a>(
@@ -3739,18 +3685,19 @@ fn convert_chunk_budgeted<'a>(
     }
 }
 
-fn convert_chunk<'a>(
+fn convert_chunk<'a: 'r, 'r>(
     state: &'a ServiceState,
-    records: &[SettingsBinaryInstance<'a>],
+    records: impl IntoIterator<Item = &'r SettingsBinaryInstance<'a>>,
     scope: ConversionScope<'_, '_>,
 ) -> Result<Vec<SettingsBytecodeInstance>> {
+    let records = records.into_iter();
     let mut sources = Vec::new();
     let mut scratch = Vec::new();
     let mut wire = SizeWriter::default();
     let (mut table, mut groups) = (SettingsStringCounts::default(), AHashSet::new());
     let mut seen_wire_shared = AHashSet::<usize>::new();
     let mut held_shared_cache = AHashMap::<usize, Option<u64>>::new();
-    let mut instances = Vec::with_capacity(records.len());
+    let mut instances = Vec::with_capacity(records.size_hint().0);
     for record in records {
         let mut instance = bare_instance(record, scope.budget)?;
         visit_settings_binary_properties(state, record, scope.lookup, |name, kind, source| {

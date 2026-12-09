@@ -2374,7 +2374,7 @@ impl<'a> BlockStore<'a> {
                     }
                 }
             }
-            let Some((str_opts, _, prop_names)) = build_block_string_meta(&open) else {
+            let Some((str_opts, prop_names)) = build_block_string_meta(&open) else {
                 return self.extract_block_unique_ids_fallback(index, &open, root_cameras);
             };
             let (specs, _, _) = parse_block_group_specs(&open, &prop_names)?;
@@ -4464,7 +4464,7 @@ fn extract_two_field_unique_id<'a>(
     }
 }
 
-type BlockStringMeta<'a> = (Vec<Option<&'a str>>, Vec<Option<usize>>, Vec<&'a str>);
+type BlockStringMeta<'a> = (Vec<Option<&'a str>>, Vec<&'a str>);
 
 fn build_block_string_meta(open: &OpenBlock) -> Option<BlockStringMeta<'_>> {
     let str_opts: Vec<Option<&str>> = open
@@ -4475,19 +4475,11 @@ fn build_block_string_meta(open: &OpenBlock) -> Option<BlockStringMeta<'_>> {
             BlockString::Pool(_) => None,
         })
         .collect();
-    let str_pool: Vec<Option<usize>> = open
-        .strings
-        .iter()
-        .map(|s| match s {
-            BlockString::Own(_) => None,
-            BlockString::Pool(e) => Some(*e),
-        })
-        .collect();
     let mut prop_names: Vec<&str> = Vec::with_capacity(open.properties.len());
     for &id in &open.properties {
         prop_names.push(str_opts[id]?);
     }
-    Some((str_opts, str_pool, prop_names))
+    Some((str_opts, prop_names))
 }
 
 /// Whether every attribute of a group of attributes is a boolean, a number
