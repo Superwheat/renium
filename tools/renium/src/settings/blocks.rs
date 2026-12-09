@@ -228,7 +228,6 @@ struct DigestBlockOpts<'a> {
 
 type StreamedRowDigest = ([u8; 16], [u8; 16], [u8; 16], Option<usize>);
 type BlockGroupSpec<'a> = (&'a str, u8, usize, &'a [u8]);
-type FastCompareOutcome = Option<(super::captured::ComparedPair, (bool, bool))>;
 
 struct StreamDigestState {
     hashers: Vec<super::captured::RowHasher>,
@@ -385,47 +384,6 @@ fn try_digest_two_string_object_wire(
             .entry((k0_id, v0_id, k1_id, v1_id))
             .or_insert_with(|| digest_two_string_object_with_hashes(k0, v0, k1, v1)),
     )
-}
-
-fn skip_group_value_fast(
-    reader: &mut BytecodeReader<'_>,
-    kind: u8,
-    cframe: &CFrameGroupDecoder,
-    total_rows: usize,
-    prev_ref: &mut usize,
-) -> Result<()> {
-    match kind {
-        0..=2 => {}
-        3 | 4 | 6 | 19 => {
-            reader.read_var_u64()?;
-        }
-        5 | 11 | 13 => {
-            reader.read_bytes(8)?;
-        }
-        20 => {
-            reader.read_bytes(4)?;
-        }
-        12 | 15 => {
-            reader.read_bytes(12)?;
-        }
-        14 | 18 => {
-            reader.read_bytes(16)?;
-        }
-        16 => match cframe {
-            CFrameGroupDecoder::Inline => {
-                reader.read_bytes(48)?;
-            }
-            CFrameGroupDecoder::RotationTable(_) => {
-                reader.read_bytes(12)?;
-                reader.read_var_u64()?;
-            }
-        },
-        17 => {
-            let _ = decode_resolved_ref_target(reader, total_rows, prev_ref)?;
-        }
-        _ => skip_raw_value_payload_fast(reader, kind, 0)?,
-    }
-    Ok(())
 }
 
 /// The bucket of the pool that holds the entry of hash `hash`.
@@ -1465,7 +1423,6 @@ fn read_digest(reader: &mut BytecodeReader<'_>) -> Result<[u8; 16]> {
 }
 
 type BlockUniqueIds = (Vec<Option<Box<str>>>, Vec<(usize, Value)>);
-type BlockCompareRun<'a> = (&'a [(usize, usize, usize)], bool, u32, &'a mut [u32]);
 
 impl<'a> BlockStore<'a> {
     pub(crate) fn open(bytes: impl Into<Cow<'a, [u8]>>) -> Result<Self> {
@@ -4515,1155 +4472,170 @@ impl<'a> RowBatches<'a> {
         rows_of(&self.store, &self.structure, rows)
     }
 
-    pub(super) fn fast_compare_changed(
+    /// What each of `changed` and the stored row at its place say of each
+    /// other, where `encoded` holds the same rows in the same blocks. Both are
+    /// read in the property groups that differ between a block and the one at
+    /// its place, with those that can hold a reference or go by a name of
+    /// another day, each pool entry as its marker. None for a row whose
+    /// answer takes more than that: one whose properties change names, or
+    /// one where a collision hull, a terrain cache or a pool entry differs.
+    pub(super) fn compare_changed(
         &self,
-        state: &ServiceState,
+        encoded: &[u8],
         records: &[SettingsBinaryInstance<'_>],
-        lookup: &SettingsBinaryInstanceLookup<'_>,
-        (changed, stored_at, moved): (&[usize], &[usize], Option<&super::captured::Moved>),
+        changed: &[usize],
         root_service: Option<&str>,
-        long_hashes: Option<&super::captured::LongHashMap>,
-    ) -> Result<Vec<FastCompareOutcome>> {
+    ) -> Result<Vec<super::captured::FastCompareEntry>> {
+        use crate::settings::equivalence::CanonicalizeCache;
+        let _span = crate::app::profile::span("changed rows fast compare");
         self.store.budget.renew(self.store.bytes.len());
-        self.store.fast_compare_changed(FastCompareInput {
-            structure: &self.structure,
-            state,
-            records,
-            lookup,
-            changed,
-            stored_at,
-            moved,
-            root_service,
-            long_hashes,
-        })
+        let new = BlockStore::open(encoded)?;
+        let mut order = (0..changed.len()).collect::<Vec<_>>();
+        order.sort_unstable_by_key(|at| changed[*at]);
+        let block_of = |at: &usize| self.store.block_of(changed[*at]);
+        let read = order
+            .chunk_by(|left, right| block_of(left) == block_of(right))
+            .collect::<Vec<_>>()
+            .into_par_iter()
+            .map_init(CanonicalizeCache::new, |cache, at| {
+                self.compare_block(&new, records, (changed, at), root_service, cache)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let mut out = vec![None; changed.len()];
+        for (at, entry) in read.into_iter().flatten() {
+            out[at] = entry;
+        }
+        Ok(out)
     }
-}
 
-#[derive(Clone, Copy)]
-enum FastCapVal<'a> {
-    Bool(bool),
-    I64(i64),
-    U64(u64),
-    F64(f64),
-    Str(&'a str),
-    Enum(&'a str),
-    Vec2([f32; 2]),
-    Vec3([f32; 3]),
-    UDim([f32; 2]),
-    UDim2([f32; 4]),
-    Color3([f32; 3]),
-    Rect([f32; 4]),
-    CFrame(&'a [f32; 12]),
-    Ref(usize),
-    Payload { ty: &'a str, b64: &'a str },
-    Json(&'a Value),
-    Tags(&'a [Value]),
-    SkipCompare,
-}
-
-#[inline]
-fn is_known_default_fast(name: &str, val: FastCapVal<'_>) -> bool {
-    matches!(
-        (name, val),
-        ("Archivable" | "CharacterAutoLoads", FastCapVal::Bool(true))
-            | ("Sandboxed", FastCapVal::Bool(false))
-    )
-}
-
-fn compare_number_default(
-    a: f64,
-    value: f64,
-    uses_f32: bool,
-    allow_nonfinite: bool,
-) -> Option<bool> {
-    use crate::settings::equivalence::{f32_values_definitely_differ, f32_values_match};
-    if a == value || (uses_f32 && f32_values_match(a, value)) {
-        Some(true)
-    } else if f32_values_definitely_differ(a, value)
-        || (!uses_f32 && (allow_nonfinite || a.is_finite()))
-    {
-        Some(false)
-    } else {
-        None
-    }
-}
-
-fn compare_f32_slice_default(a: &[f32], b: &[f32]) -> Option<bool> {
-    use crate::settings::equivalence::{f32_values_definitely_differ, f32_values_match};
-    if a.iter()
-        .zip(b)
-        .all(|(&x, &y)| f32_values_match(f64::from(x), f64::from(y)))
-    {
-        Some(true)
-    } else if a
-        .iter()
-        .zip(b)
-        .any(|(&x, &y)| f32_values_definitely_differ(f64::from(x), f64::from(y)))
-    {
-        Some(false)
-    } else {
-        None
-    }
-}
-
-fn fast_val_matches_one_sided(
-    name: &str,
-    val: FastCapVal<'_>,
-    rule: &crate::settings::equivalence::OneSidedRule,
-) -> Option<bool> {
-    use crate::settings::equivalence::{
-        FastDefaultVal, OneSidedRule, cframes_definitely_differ, cframes_match_reconciliation,
-        f32_values_definitely_differ, f32_values_match,
-    };
-
-    if matches!(val, FastCapVal::SkipCompare) {
-        return matches!(rule, OneSidedRule::Ignored).then_some(true);
-    }
-    match rule {
-        OneSidedRule::Ignored => Some(true),
-        OneSidedRule::NoDefault => Some(is_known_default_fast(name, val)),
-        OneSidedRule::Default(def) => {
-            if is_known_default_fast(name, val) {
-                return Some(true);
-            }
-            match (val, def) {
-                (FastCapVal::Bool(a), FastDefaultVal::Bool(b)) => Some(a == *b),
-                (FastCapVal::F64(a), FastDefaultVal::Number { value, uses_f32 }) => {
-                    compare_number_default(a, *value, *uses_f32, false)
+    fn compare_block(
+        &self,
+        new: &BlockStore<'_>,
+        records: &[SettingsBinaryInstance<'_>],
+        (changed, at): (&[usize], &[usize]),
+        root_service: Option<&str>,
+        cache: &mut crate::settings::equivalence::CanonicalizeCache<'_>,
+    ) -> Result<Vec<(usize, super::captured::FastCompareEntry)>> {
+        use crate::rbx::encode::COLLISION_HULL_PROPERTY;
+        use crate::settings::held::{resolve, same};
+        let index = self.store.block_of(changed[at[0]]);
+        let (first, count) = (
+            self.store.blocks[index].first,
+            self.store.blocks[index].count,
+        );
+        let (open_stored, open_new) = (self.store.open_block(index)?, new.open_block(index)?);
+        let classes =
+            (at.iter().map(|at| records[changed[*at]].class_name)).collect::<AHashSet<_>>();
+        let names = bulk_diff::block_property_names(&self.store, &open_stored)?;
+        let mut references = vec![(false, false); count];
+        let mut unscanned = AHashSet::new();
+        let mut groups = BytecodeReader::new(&open_stored.content[open_stored.rest..]);
+        for (name, kind, values, body) in read_settings_property_groups(&mut groups, &names)? {
+            let scanned = match (name.as_str(), kind) {
+                ("Attributes", 8) => plain_attributes(values, body)?,
+                ("Attributes", _) => false,
+                (_, 7 | 8 | 17) => {
+                    scan_references(&open_stored, (kind, values, body), &mut references)?
                 }
-                (FastCapVal::I64(a), FastDefaultVal::Number { value, uses_f32 }) => {
-                    compare_number_default(a as f64, *value, *uses_f32, true)
-                }
-                (FastCapVal::U64(a), FastDefaultVal::Number { value, uses_f32 }) => {
-                    compare_number_default(a as f64, *value, *uses_f32, true)
-                }
-                (FastCapVal::Str(a), FastDefaultVal::Str(b)) => Some(a == b.as_str()),
-                (FastCapVal::Enum(a), FastDefaultVal::Enum(b)) => {
-                    if a == b.as_str() {
-                        Some(true)
-                    } else if a.parse::<u64>().is_err() && b.parse::<u64>().is_err() {
-                        Some(false)
-                    } else {
-                        None
-                    }
-                }
-                (FastCapVal::Vec2(a), FastDefaultVal::Vec2(b)) => compare_f32_slice_default(&a, b),
-                (FastCapVal::Vec3(a), FastDefaultVal::Vec3(b)) => compare_f32_slice_default(&a, b),
-                (FastCapVal::Rect(a), FastDefaultVal::Rect(b)) => compare_f32_slice_default(&a, b),
-                (FastCapVal::UDim(a), FastDefaultVal::UDim(b)) => {
-                    if f32_values_match(f64::from(a[0]), f64::from(b[0])) && a[1] == b[1] {
-                        Some(true)
-                    } else if f32_values_definitely_differ(f64::from(a[0]), f64::from(b[0]))
-                        || f32_values_definitely_differ(f64::from(a[1]), f64::from(b[1]))
-                    {
-                        Some(false)
-                    } else {
-                        None
-                    }
-                }
-                (FastCapVal::UDim2(a), FastDefaultVal::UDim2(b)) => {
-                    if f32_values_match(f64::from(a[0]), f64::from(b[0]))
-                        && a[1] == b[1]
-                        && f32_values_match(f64::from(a[2]), f64::from(b[2]))
-                        && a[3] == b[3]
-                    {
-                        Some(true)
-                    } else if (0..4)
-                        .any(|i| f32_values_definitely_differ(f64::from(a[i]), f64::from(b[i])))
-                    {
-                        Some(false)
-                    } else {
-                        None
-                    }
-                }
-                (FastCapVal::Color3(a), FastDefaultVal::Color3(b)) => {
-                    if (0..3).all(|i| f32_values_match(f64::from(a[i]), f64::from(b[i]))) {
-                        Some(true)
-                    } else if (0..3).any(|i| {
-                        f32_values_definitely_differ(f64::from(a[i]), f64::from(b[i]))
-                            && (a[i].clamp(0.0, 1.0) * 255.0).round() as u8
-                                != (b[i].clamp(0.0, 1.0) * 255.0).round() as u8
-                    }) {
-                        Some(false)
-                    } else {
-                        None
-                    }
-                }
-                (FastCapVal::CFrame(a), FastDefaultVal::CFrame(b)) => {
-                    let a64 = a.map(f64::from);
-                    if cframes_match_reconciliation(&a64, b) {
-                        Some(true)
-                    } else if cframes_definitely_differ(&a64, b) {
-                        Some(false)
-                    } else {
-                        None
-                    }
-                }
-                _ => None,
-            }
-        }
-    }
-}
-
-fn skip_raw_value_payload_fast(
-    reader: &mut BytecodeReader<'_>,
-    kind: u8,
-    depth: usize,
-) -> Result<()> {
-    if depth > MAX_SETTINGS_VALUE_DEPTH {
-        bail!("Settings bytecode value nesting exceeds safe depth of {MAX_SETTINGS_VALUE_DEPTH}");
-    }
-    match kind {
-        0..=2 => Ok(()),
-        3 | 4 | 6 | 17 | 19 => {
-            reader.read_var_u64()?;
-            Ok(())
-        }
-        5 => {
-            reader.read_bytes(8)?;
-            Ok(())
-        }
-        20 => {
-            reader.read_bytes(4)?;
-            Ok(())
-        }
-        11 | 13 => {
-            reader.read_bytes(8)?;
-            Ok(())
-        }
-        12 | 15 => {
-            reader.read_bytes(12)?;
-            Ok(())
-        }
-        14 | 18 => {
-            reader.read_bytes(16)?;
-            Ok(())
-        }
-        16 => {
-            reader.read_bytes(48)?;
-            Ok(())
-        }
-        9 => {
-            let len = reader.read_len("numeric array length")?;
-            let bytes = len
-                .checked_mul(8)
-                .context("Numeric array byte length overflow")?;
-            reader.read_bytes(bytes)?;
-            Ok(())
-        }
-        21 => {
-            let len = reader.read_len("f32 numeric array length")?;
-            let bytes = len
-                .checked_mul(4)
-                .context("f32 numeric array byte length overflow")?;
-            reader.read_bytes(bytes)?;
-            Ok(())
-        }
-        NESTED_ENUM_ITEM_KIND => {
-            reader.read_var_u64()?;
-            reader.read_var_u64()?;
-            Ok(())
-        }
-        7 => {
-            let len = reader.read_collection_len("array length")?;
-            for _ in 0..len {
-                let item_kind = reader.read_u8().context("Missing value kind")?;
-                skip_raw_value_payload_fast(reader, item_kind, depth + 1)?;
-            }
-            Ok(())
-        }
-        8 => {
-            let len = reader.read_collection_len("object field count")?;
-            for _ in 0..len {
-                reader.read_var_u64()?;
-                let val_kind = reader.read_u8().context("Missing value kind")?;
-                skip_raw_value_payload_fast(reader, val_kind, depth + 1)?;
-            }
-            Ok(())
-        }
-        10 => {
-            let flags = reader.read_u8().context("Missing ref fallback flags")?;
-            if flags & 1 != 0 {
-                reader.read_var_u64()?;
-            }
-            if flags & 2 != 0 {
-                reader.read_var_u64()?;
-            }
-            if flags & 4 != 0 {
-                let len = reader.read_collection_len("ref path segment count")?;
-                for _ in 0..len {
-                    reader.read_var_u64()?;
-                }
-            }
-            if flags & 8 != 0 {
-                reader.read_var_u64()?;
-            }
-            if flags & 16 != 0 {
-                reader.read_var_u64()?;
-            }
-            if flags & 32 != 0 {
-                let len = reader.read_collection_len("ref path ordinal count")?;
-                for _ in 0..len {
-                    reader.read_var_u64()?;
-                }
-            }
-            Ok(())
-        }
-        _ => bail!("Unknown settings value kind {kind}"),
-    }
-}
-
-/// Scans a stored wire value payload in `fast_compare_changed` without allocating JSON.
-/// Always consumes the complete payload from `reader` and returns `true` only when the
-/// value is proven to contain no references, no `EnumItem`s, and nothing that fails
-/// `values_encode_alike` (`references_alike`).
-fn stored_value_is_safe(
-    reader: &mut BytecodeReader<'_>,
-    kind: u8,
-    str_opts: &[Option<&str>],
-    depth: usize,
-) -> Result<bool> {
-    if depth > MAX_SETTINGS_VALUE_DEPTH {
-        bail!("Settings bytecode value nesting exceeds safe depth of {MAX_SETTINGS_VALUE_DEPTH}");
-    }
-    match kind {
-        0..=2 => Ok(true),
-        3 | 4 | 6 => {
-            reader.read_var_u64()?;
-            Ok(true)
-        }
-        5 | 11 | 13 => {
-            reader.read_bytes(8)?;
-            Ok(true)
-        }
-        20 => {
-            reader.read_bytes(4)?;
-            Ok(true)
-        }
-        12 | 15 => {
-            reader.read_bytes(12)?;
-            Ok(true)
-        }
-        14 | 18 => {
-            reader.read_bytes(16)?;
-            Ok(true)
-        }
-        16 => {
-            reader.read_bytes(48)?;
-            Ok(true)
-        }
-        9 => {
-            let len = reader.read_len("numeric array length")?;
-            let bytes = len
-                .checked_mul(8)
-                .context("Numeric array byte length overflow")?;
-            reader.read_bytes(bytes)?;
-            Ok(true)
-        }
-        21 => {
-            let len = reader.read_len("f32 numeric array length")?;
-            let bytes = len
-                .checked_mul(4)
-                .context("f32 numeric array byte length overflow")?;
-            reader.read_bytes(bytes)?;
-            Ok(true)
-        }
-        10 | 17 | 19 | NESTED_ENUM_ITEM_KIND => {
-            skip_raw_value_payload_fast(reader, kind, depth)?;
-            Ok(false)
-        }
-        7 => {
-            let len = reader.read_collection_len("array length")?;
-            let mut safe = true;
-            for _ in 0..len {
-                let item_kind = reader.read_u8().context("Missing value kind")?;
-                if !stored_value_is_safe(reader, item_kind, str_opts, depth + 1)? {
-                    safe = false;
-                }
-            }
-            Ok(safe)
-        }
-        8 => {
-            let len = reader.read_collection_len("object field count")?;
-            let mut safe = true;
-            for _ in 0..len {
-                let key_id = reader.read_len("object key string id")?;
-                let key = str_opts.get(key_id).copied().flatten();
-                let val_kind = reader.read_u8().context("Missing value kind")?;
-                match key {
-                    Some(k) => {
-                        if k == "Ref" || SETTINGS_REFERENCE_SELECTOR_KEYS[1..].contains(&k) {
-                            safe = false;
-                            skip_raw_value_payload_fast(reader, val_kind, depth + 1)?;
-                        } else if k == "_type" {
-                            if val_kind == 6 {
-                                let val_id = reader.read_len("value string id")?;
-                                match str_opts.get(val_id).copied().flatten() {
-                                    Some(t) if t != "Ref" && t != "EnumItem" => {}
-                                    _ => safe = false,
-                                }
-                            } else {
-                                safe = false;
-                                skip_raw_value_payload_fast(reader, val_kind, depth + 1)?;
-                            }
-                        } else if !stored_value_is_safe(reader, val_kind, str_opts, depth + 1)? {
-                            safe = false;
-                        }
-                    }
-                    None => {
-                        safe = false;
-                        skip_raw_value_payload_fast(reader, val_kind, depth + 1)?;
-                    }
-                }
-            }
-            Ok(safe)
-        }
-        _ => bail!("Unknown settings value kind {kind}"),
-    }
-}
-
-struct FastCompareInput<'a> {
-    structure: &'a [SettingsBytecodeInstance],
-    state: &'a ServiceState,
-    records: &'a [SettingsBinaryInstance<'a>],
-    lookup: &'a SettingsBinaryInstanceLookup<'a>,
-    changed: &'a [usize],
-    stored_at: &'a [usize],
-    moved: Option<&'a super::captured::Moved>,
-    root_service: Option<&'a str>,
-    long_hashes: Option<&'a super::captured::LongHashMap>,
-}
-
-struct FastCompareBlockState<'a> {
-    row_to_slot: Vec<u32>,
-    eligible: Vec<bool>,
-    found_diff: Vec<bool>,
-    all_same: Vec<bool>,
-    holds_ref: Vec<bool>,
-    stored_had_attrs: Vec<bool>,
-    cap_unique_id: Vec<Option<&'a str>>,
-    stored_unique_id_matched: Vec<Option<bool>>,
-    cap_props: Vec<(&'a str, FastCapVal<'a>, bool)>,
-    cap_ranges: Vec<(usize, usize)>,
-    cap_canon_targets: AHashMap<usize, Vec<&'a str>>,
-}
-
-struct FastCompareShared<'a> {
-    input: FastCompareInput<'a>,
-    database: Option<&'a rbx_reflection::ReflectionDatabase<'a>>,
-    long_hashes: &'a super::captured::LongHashMap,
-    hull_fidelities: &'a ShardedMap<usize, Option<u8>>,
-}
-
-struct FastCompareGroupMeta<'r, 'b> {
-    str_opts: &'r [Option<&'b str>],
-    str_pool_entry: &'r [Option<usize>],
-    block_prop_names: &'r AHashSet<&'b str>,
-    count: usize,
-}
-
-struct FastCompareGroupMut<'r, 'a, 'b> {
-    st: &'r mut FastCompareBlockState<'a>,
-    cap_seen: &'r mut [bool],
-    cursors: &'r mut [usize],
-    stored_canon_targets: &'r mut AHashMap<usize, Vec<&'a str>>,
-    scratch: &'r mut FastComparePropScratch<'a, 'b>,
-}
-
-#[derive(Default)]
-struct FastComparePropScratch<'a, 'b> {
-    class_engine_state: AHashMap<&'a str, bool>,
-    class_asset_ref: AHashMap<&'a str, bool>,
-    tag_left_buf: Vec<&'b str>,
-    tag_right_buf: Vec<&'a str>,
-}
-
-#[derive(Clone, Copy)]
-struct FastPropFlags {
-    is_unique_id: bool,
-    is_forced: bool,
-    is_hull_prop: bool,
-    is_meta_name: bool,
-    is_source: bool,
-    is_special: bool,
-}
-
-impl FastPropFlags {
-    fn of(name: &str) -> Self {
-        let is_unique_id = name == super::captured::UNIQUE_ID;
-        let is_forced = name == "TextScaled" || name == "TextWrapped";
-        let is_hull_prop = name == crate::rbx::encode::COLLISION_HULL_PROPERTY;
-        let is_meta_name = matches!(name, "UniqueId" | "CurrentCamera" | "HistoryId");
-        let is_source = name == "Source";
-        let is_special = is_unique_id
-            || is_forced
-            || name == "Attributes"
-            || is_meta_name
-            || is_source
-            || matches!(
-                name,
-                "Tags" | "CollisionFidelity" | "PhysicsGrid" | "TexturePack" | "TriangleCount"
-            )
-            || is_hull_prop;
-        Self {
-            is_unique_id,
-            is_forced,
-            is_hull_prop,
-            is_meta_name,
-            is_source,
-            is_special,
-        }
-    }
-}
-
-fn fast_compare_skip_class(class_name: &str) -> bool {
-    matches!(
-        class_name,
-        "PackageLink" | "AnimationRigData" | "Terrain" | "HumanoidDescription" | "Lighting"
-    )
-}
-
-fn fast_cap_val_from_source<'a>(
-    name: &str,
-    kind: u8,
-    source: &SettingsBinaryValueSource<'a>,
-    lookup: &SettingsBinaryInstanceLookup<'_>,
-    shared_safe: &mut AHashMap<usize, bool>,
-) -> Option<(FastCapVal<'a>, bool)> {
-    if kind == 17 {
-        let ref_val = match source {
-            SettingsBinaryValueSource::Native(NativeSettingsValue::Ref(idx)) => {
-                FastCapVal::Ref(*idx)
-            }
-            SettingsBinaryValueSource::Property(v) => ref_payload_object(v)
-                .and_then(|r| resolve_ref_index(r, lookup).ok().flatten())
-                .map_or(FastCapVal::SkipCompare, FastCapVal::Ref),
-            _ => FastCapVal::SkipCompare,
-        };
-        return Some((ref_val, true));
-    }
-    if matches!(kind, 10 | NESTED_ENUM_ITEM_KIND) {
-        return None;
-    }
-    if matches!(kind, 9 | 21) {
-        return Some((FastCapVal::SkipCompare, false));
-    }
-    if kind == 7 {
-        return fast_cap_val_array(name, source).map(|v| (v, false));
-    }
-    if kind == 8 {
-        return fast_cap_val_object(source, shared_safe).map(|v| (v, false));
-    }
-    fast_cap_val_scalar(kind, source).map(|v| (v, false))
-}
-
-fn fast_cap_val_array<'a>(
-    name: &str,
-    source: &SettingsBinaryValueSource<'a>,
-) -> Option<FastCapVal<'a>> {
-    use crate::settings::equivalence::{
-        reconciliation_value_contains_reference as holds_reference, value_contains_enum_item,
-    };
-    match source {
-        SettingsBinaryValueSource::Property(v)
-            if !holds_reference(v) && !value_contains_enum_item(v) =>
-        {
-            if name == "Tags"
-                && let Some(items) = v.as_array()
-                && items.iter().all(Value::is_string)
-            {
-                Some(FastCapVal::Tags(items.as_slice()))
-            } else {
-                Some(FastCapVal::SkipCompare)
-            }
-        }
-        SettingsBinaryValueSource::Settled(v)
-            if !holds_reference(v) && !value_contains_enum_item(v) =>
-        {
-            Some(FastCapVal::SkipCompare)
-        }
-        _ => None,
-    }
-}
-
-fn fast_cap_val_object<'a>(
-    source: &SettingsBinaryValueSource<'a>,
-    shared_safe: &mut AHashMap<usize, bool>,
-) -> Option<FastCapVal<'a>> {
-    use crate::settings::equivalence::{
-        reconciliation_value_contains_reference as holds_reference, value_contains_enum_item,
-    };
-    match source {
-        SettingsBinaryValueSource::Native(NativeSettingsValue::Shared(arc)) => {
-            let ptr = std::sync::Arc::as_ptr(arc) as usize;
-            let safe = *shared_safe
-                .entry(ptr)
-                .or_insert_with(|| !holds_reference(arc) && !value_contains_enum_item(arc));
-            if !safe {
-                return None;
-            }
-            Some(extract_payload_from_value(arc).map_or_else(
-                || FastCapVal::Json(arc.as_ref()),
-                |(ty, b64)| FastCapVal::Payload { ty, b64 },
-            ))
-        }
-        SettingsBinaryValueSource::Property(v) => {
-            if let Some((ty, b64)) = extract_payload_from_value(v) {
-                Some(FastCapVal::Payload { ty, b64 })
-            } else if !holds_reference(v) && !value_contains_enum_item(v) {
-                Some(FastCapVal::Json(v))
-            } else {
-                None
-            }
-        }
-        SettingsBinaryValueSource::Settled(v)
-            if !holds_reference(v) && !value_contains_enum_item(v) =>
-        {
-            Some(FastCapVal::SkipCompare)
-        }
-        _ => None,
-    }
-}
-
-fn extract_payload_from_value(v: &Value) -> Option<(&str, &str)> {
-    let o = v.as_object()?;
-    if o.len() != 2 {
-        return None;
-    }
-    let ty = o.get("_type").and_then(Value::as_str)?;
-    if !matches!(ty, "SharedString" | "BinaryString") {
-        return None;
-    }
-    let b64 = o.get("base64").and_then(Value::as_str)?;
-    Some((ty, b64))
-}
-
-fn fast_cap_val_scalar<'a>(
-    kind: u8,
-    source: &SettingsBinaryValueSource<'a>,
-) -> Option<FastCapVal<'a>> {
-    match source {
-        SettingsBinaryValueSource::Native(n) => match n {
-            NativeSettingsValue::Bool(b) => Some(FastCapVal::Bool(*b)),
-            NativeSettingsValue::Int(i) => Some(FastCapVal::I64(*i)),
-            NativeSettingsValue::Float32(f) => Some(FastCapVal::F64(f64::from(*f))),
-            NativeSettingsValue::Float64(f) => Some(FastCapVal::F64(*f)),
-            NativeSettingsValue::String(s) => Some(FastCapVal::Str(s.as_str())),
-            NativeSettingsValue::Enum(s) => Some(FastCapVal::Enum(s.as_str())),
-            NativeSettingsValue::Vector2(v) => Some(FastCapVal::Vec2(*v)),
-            NativeSettingsValue::Vector3(v) => Some(FastCapVal::Vec3(*v)),
-            NativeSettingsValue::UDim(v) => Some(FastCapVal::UDim(*v)),
-            NativeSettingsValue::UDim2(v) => Some(FastCapVal::UDim2(*v)),
-            NativeSettingsValue::Color3(v) => Some(FastCapVal::Color3(*v)),
-            NativeSettingsValue::Rect(v) => Some(FastCapVal::Rect(*v)),
-            NativeSettingsValue::CFrame(cf) => Some(FastCapVal::CFrame(cf.as_ref())),
-            NativeSettingsValue::Shared(_) => Some(FastCapVal::SkipCompare),
-            NativeSettingsValue::UniqueId(_) | NativeSettingsValue::Ref(_) => None,
-        },
-        SettingsBinaryValueSource::Property(v) => match kind {
-            0 | 11..=16 | 18 => Some(FastCapVal::SkipCompare),
-            1 => Some(FastCapVal::Bool(false)),
-            2 => Some(FastCapVal::Bool(true)),
-            3 => Some(v.as_i64().map_or(FastCapVal::SkipCompare, FastCapVal::I64)),
-            4 => Some(v.as_u64().map_or(FastCapVal::SkipCompare, FastCapVal::U64)),
-            5 | 20 => Some(settings_number(v).map_or(FastCapVal::SkipCompare, FastCapVal::F64)),
-            6 => Some(raw_string_payload(v).map_or(FastCapVal::SkipCompare, FastCapVal::Str)),
-            19 => Some(raw_string_payload(v).map_or(FastCapVal::SkipCompare, FastCapVal::Enum)),
-            _ => None,
-        },
-        SettingsBinaryValueSource::Settled(v) => match kind {
-            0 | 6 | 19 | 11..=16 | 18 => Some(FastCapVal::SkipCompare),
-            1 => Some(FastCapVal::Bool(false)),
-            2 => Some(FastCapVal::Bool(true)),
-            3 => Some(v.as_i64().map_or(FastCapVal::SkipCompare, FastCapVal::I64)),
-            4 => Some(v.as_u64().map_or(FastCapVal::SkipCompare, FastCapVal::U64)),
-            5 | 20 => Some(settings_number(v).map_or(FastCapVal::SkipCompare, FastCapVal::F64)),
-            _ => None,
-        },
-        SettingsBinaryValueSource::Attributes(_) => None,
-    }
-}
-
-fn decode_stored_scalar_val<'a>(
-    reader: &mut BytecodeReader<'_>,
-    kind: u8,
-    str_opts: &[Option<&'a str>],
-) -> Result<Option<Option<FastCapVal<'a>>>> {
-    let val = match kind {
-        0 => None,
-        1 => Some(FastCapVal::Bool(false)),
-        2 => Some(FastCapVal::Bool(true)),
-        3 => Some(FastCapVal::I64(unzigzag_i64(reader.read_var_u64()?))),
-        4 => Some(FastCapVal::U64(reader.read_var_u64()?)),
-        5 => Some(FastCapVal::F64(read_f64(reader)?)),
-        20 => Some(FastCapVal::F64(f64::from(read_f32(reader)?))),
-        6 => {
-            let id = reader.read_len("value string id")?;
-            let entry = *str_opts
-                .get(id)
-                .with_context(|| format!("Invalid value string id {id}"))?;
-            entry.map(FastCapVal::Str)
-        }
-        19 => {
-            let id = reader.read_len("enum item string id")?;
-            let entry = *str_opts
-                .get(id)
-                .with_context(|| format!("Invalid enum item string id {id}"))?;
-            match entry {
-                Some(s) => Some(FastCapVal::Enum(s)),
-                None => return Ok(None),
-            }
-        }
-        11 => Some(FastCapVal::Vec2([read_f32(reader)?, read_f32(reader)?])),
-        12 => Some(FastCapVal::Vec3([
-            read_f32(reader)?,
-            read_f32(reader)?,
-            read_f32(reader)?,
-        ])),
-        13 => Some(FastCapVal::UDim([read_f32(reader)?, read_f32(reader)?])),
-        14 => Some(FastCapVal::UDim2([
-            read_f32(reader)?,
-            read_f32(reader)?,
-            read_f32(reader)?,
-            read_f32(reader)?,
-        ])),
-        15 => Some(FastCapVal::Color3([
-            read_f32(reader)?,
-            read_f32(reader)?,
-            read_f32(reader)?,
-        ])),
-        18 => Some(FastCapVal::Rect([
-            read_f32(reader)?,
-            read_f32(reader)?,
-            read_f32(reader)?,
-            read_f32(reader)?,
-        ])),
-        _ => return Ok(None),
-    };
-    Ok(Some(val))
-}
-
-fn decode_cframe_f64(
-    reader: &mut BytecodeReader<'_>,
-    cframe: &CFrameGroupDecoder,
-) -> Result<[f64; 12]> {
-    match cframe {
-        CFrameGroupDecoder::Inline => {
-            let mut c = [0.0_f64; 12];
-            for x in &mut c {
-                *x = f64::from(read_f32(reader)?);
-            }
-            Ok(c)
-        }
-        CFrameGroupDecoder::RotationTable(rotations) => {
-            let p0 = f64::from(read_f32(reader)?);
-            let p1 = f64::from(read_f32(reader)?);
-            let p2 = f64::from(read_f32(reader)?);
-            let rot_idx = reader.read_len("CFrame rotation index")?;
-            let rot = rotations
-                .get(rot_idx)
-                .with_context(|| format!("Invalid CFrame rotation index {rot_idx}"))?;
-            Ok([
-                p0, p1, p2, rot[0], rot[1], rot[2], rot[3], rot[4], rot[5], rot[6], rot[7], rot[8],
-            ])
-        }
-    }
-}
-
-fn compare_f32_slices_pair(a: &[f32], b: &[f32], can_prove_diff: bool) -> (bool, bool) {
-    use crate::settings::equivalence::{f32_values_definitely_differ, f32_values_match};
-    if a.iter()
-        .zip(b)
-        .all(|(&x, &y)| f32_values_match(f64::from(x), f64::from(y)))
-    {
-        return (true, false);
-    }
-    let diff = can_prove_diff
-        && a.iter()
-            .zip(b)
-            .any(|(&x, &y)| f32_values_definitely_differ(f64::from(x), f64::from(y)));
-    (false, diff)
-}
-
-#[derive(Clone, Copy)]
-enum FastNum {
-    I64(i64),
-    U64(u64),
-    F64(f64),
-}
-
-impl FastNum {
-    fn as_f64(self) -> f64 {
-        match self {
-            Self::I64(x) => x as f64,
-            Self::U64(x) => x as f64,
-            Self::F64(x) => x,
-        }
-    }
-}
-
-fn exact_fast_numbers_equal(left: FastNum, right: FastNum) -> bool {
-    match (left, right) {
-        (FastNum::I64(a), FastNum::I64(b)) => a == b,
-        (FastNum::U64(a), FastNum::U64(b)) => a == b,
-        (FastNum::I64(a), FastNum::U64(b)) | (FastNum::U64(b), FastNum::I64(a)) => {
-            i128::from(a) == i128::from(b)
-        }
-        (FastNum::F64(a), FastNum::F64(b)) => a == b,
-        (FastNum::F64(f), FastNum::I64(i)) | (FastNum::I64(i), FastNum::F64(f)) => {
-            f.is_finite() && f.fract() == 0.0 && i128::from(i) == (f as i128)
-        }
-        (FastNum::F64(f), FastNum::U64(u)) | (FastNum::U64(u), FastNum::F64(f)) => {
-            f.is_finite() && f.fract() == 0.0 && f >= 0.0 && i128::from(u) == (f as i128)
-        }
-    }
-}
-
-fn compare_fast_pair_values(
-    class_name: &str,
-    name: &str,
-    (sv, cv): (FastCapVal<'_>, FastCapVal<'_>),
-    (can_prove_diff, is_asset): (bool, bool),
-    cache: &mut crate::settings::equivalence::CanonicalizeCache,
-) -> (bool, bool) {
-    use crate::settings::equivalence::{
-        canonical_asset_text, f32_values_definitely_differ, f32_values_match,
-    };
-
-    if name == "TriangleCount"
-        && matches!(
-            class_name,
-            "UnionOperation" | "NegateOperation" | "IntersectOperation"
-        )
-        && matches!(
-            sv,
-            FastCapVal::I64(_) | FastCapVal::U64(_) | FastCapVal::F64(_)
-        )
-        && matches!(
-            cv,
-            FastCapVal::I64(_) | FastCapVal::U64(_) | FastCapVal::F64(_)
-        )
-    {
-        return (true, false);
-    }
-    if name == "CollisionFidelity"
-        && crate::rbx::encode::is_solid_model_operation(class_name)
-        && let (FastCapVal::Enum(a), FastCapVal::Enum(b)) = (sv, cv)
-        && matches!(a, "Box" | "Default")
-        && matches!(b, "Box" | "Default")
-    {
-        return (true, false);
-    }
-    match (sv, cv) {
-        (FastCapVal::Bool(a), FastCapVal::Bool(b)) => (a == b, a != b && can_prove_diff),
-        (
-            FastCapVal::I64(_) | FastCapVal::U64(_) | FastCapVal::F64(_),
-            FastCapVal::I64(_) | FastCapVal::U64(_) | FastCapVal::F64(_),
-        ) => {
-            let to_num = |v| match v {
-                FastCapVal::I64(x) => FastNum::I64(x),
-                FastCapVal::U64(x) => FastNum::U64(x),
-                FastCapVal::F64(x) => FastNum::F64(x),
-                _ => unreachable!(),
+                _ => true,
             };
-            let (left, right) = (to_num(sv), to_num(cv));
-            let (a, b) = (left.as_f64(), right.as_f64());
-            if exact_fast_numbers_equal(left, right) {
-                (true, false)
-            } else if can_prove_diff && f32_values_definitely_differ(a, b) {
-                (false, true)
-            } else if cache.property_uses_f32(class_name, name) && f32_values_match(a, b) {
-                (true, false)
-            } else {
-                (false, false)
+            if !scanned {
+                unscanned.insert(name.as_str());
             }
         }
-        (FastCapVal::Str(a), FastCapVal::Str(b)) => {
-            if a == b || (is_asset && canonical_asset_text(a) == canonical_asset_text(b)) {
-                (true, false)
-            } else {
-                (false, can_prove_diff)
-            }
-        }
-        (FastCapVal::Enum(a), FastCapVal::Enum(b)) => {
-            if a == b {
-                (true, false)
-            } else {
-                (
-                    false,
-                    can_prove_diff && a.parse::<u64>().is_err() && b.parse::<u64>().is_err(),
-                )
-            }
-        }
-        (FastCapVal::Vec2(a), FastCapVal::Vec2(b)) => {
-            compare_f32_slices_pair(&a, &b, can_prove_diff)
-        }
-        (FastCapVal::Vec3(a), FastCapVal::Vec3(b)) => {
-            compare_f32_slices_pair(&a, &b, can_prove_diff)
-        }
-        (FastCapVal::Rect(a), FastCapVal::Rect(b)) => {
-            compare_f32_slices_pair(&a, &b, can_prove_diff)
-        }
-        (FastCapVal::UDim(a), FastCapVal::UDim(b)) => {
-            if f32_values_match(f64::from(a[0]), f64::from(b[0])) && a[1] == b[1] {
-                (true, false)
-            } else {
-                let diff = can_prove_diff
-                    && (f32_values_definitely_differ(f64::from(a[0]), f64::from(b[0]))
-                        || f32_values_definitely_differ(f64::from(a[1]), f64::from(b[1])));
-                (false, diff)
-            }
-        }
-        (FastCapVal::UDim2(a), FastCapVal::UDim2(b)) => {
-            if f32_values_match(f64::from(a[0]), f64::from(b[0]))
-                && a[1] == b[1]
-                && f32_values_match(f64::from(a[2]), f64::from(b[2]))
-                && a[3] == b[3]
-            {
-                (true, false)
-            } else {
-                let diff = can_prove_diff
-                    && (0..4)
-                        .any(|i| f32_values_definitely_differ(f64::from(a[i]), f64::from(b[i])));
-                (false, diff)
-            }
-        }
-        (FastCapVal::Color3(a), FastCapVal::Color3(b)) => {
-            if (0..3).all(|i| f32_values_match(f64::from(a[i]), f64::from(b[i]))) {
-                (true, false)
-            } else {
-                let diff = can_prove_diff
-                    && (0..3).any(|i| {
-                        f32_values_definitely_differ(f64::from(a[i]), f64::from(b[i]))
-                            && (a[i].clamp(0.0, 1.0) * 255.0).round() as u8
-                                != (b[i].clamp(0.0, 1.0) * 255.0).round() as u8
-                    });
-                (false, diff)
-            }
-        }
-        _ => (false, false),
-    }
-}
-
-fn read_inline_number(reader: &mut BytecodeReader<'_>, kind: u8) -> Option<f64> {
-    match kind {
-        3 => Some(unzigzag_i64(reader.read_var_u64().ok()?) as f64),
-        4 => Some(reader.read_var_u64().ok()? as f64),
-        5 => read_f64(reader).ok(),
-        20 => read_f32(reader).ok().map(f64::from),
-        _ => None,
-    }
-}
-
-fn compare_inline_physical_properties(
-    reader: &mut BytecodeReader<'_>,
-    str_opts: &[Option<&str>],
-    cap_obj: &Map<String, Value>,
-) -> Option<bool> {
-    use crate::settings::equivalence::{f32_values_definitely_differ, f32_values_match};
-
-    let cap_vals = [
-        cap_obj.get("density")?.as_f64()?,
-        cap_obj.get("friction")?.as_f64()?,
-        cap_obj.get("elasticity")?.as_f64()?,
-        cap_obj.get("frictionWeight")?.as_f64()?,
-        cap_obj.get("elasticityWeight")?.as_f64()?,
-    ];
-    let mut is_pp = false;
-    let mut seen = 0u8;
-    let mut stored_vals = [0.0f64; 5];
-    for _ in 0..6 {
-        let key_id = reader.read_len("object key string id").ok()?;
-        let key = (*str_opts.get(key_id)?)?;
-        let vk = reader.read_u8().ok()?;
-        match key {
-            "_type" if vk == 6 => {
-                let sid = reader.read_len("value string id").ok()?;
-                if (*str_opts.get(sid)?)? != "PhysicalProperties" {
-                    return None;
+        let mut columns = bulk_diff::changed_columns(
+            (&self.store, &open_stored),
+            (new, &open_new),
+            None,
+            |name, kind| {
+                kind == 10
+                    || matches!(name, "TextScaled" | "TextWrapped")
+                    || unscanned.contains(name)
+            },
+        )?;
+        let new_names = bulk_diff::block_property_names(new, &open_new)?;
+        let mut together = AHashSet::new();
+        for class in &classes {
+            for name in names.iter().chain(&new_names) {
+                let (renamed, with) = cache.rewritten(class, name);
+                if *renamed || !with.is_empty() {
+                    together.insert(name.clone());
+                    together.extend(with.iter().cloned());
                 }
-                is_pp = true;
             }
-            "density" => {
-                stored_vals[0] = read_inline_number(reader, vk)?;
-                seen |= 1;
-            }
-            "friction" => {
-                stored_vals[1] = read_inline_number(reader, vk)?;
-                seen |= 2;
-            }
-            "elasticity" => {
-                stored_vals[2] = read_inline_number(reader, vk)?;
-                seen |= 4;
-            }
-            "frictionWeight" => {
-                stored_vals[3] = read_inline_number(reader, vk)?;
-                seen |= 8;
-            }
-            "elasticityWeight" => {
-                stored_vals[4] = read_inline_number(reader, vk)?;
-                seen |= 16;
-            }
-            _ => return None,
         }
-    }
-    if !is_pp || seen != 31 {
-        return None;
-    }
-    if (0..5).all(|i| f32_values_match(stored_vals[i], cap_vals[i])) {
-        Some(true)
-    } else if (0..5).any(|i| f32_values_definitely_differ(stored_vals[i], cap_vals[i])) {
-        Some(false)
-    } else {
-        None
-    }
-}
-
-fn compare_inline_brick_color(
-    reader: &mut BytecodeReader<'_>,
-    str_opts: &[Option<&str>],
-    cap_obj: &Map<String, Value>,
-) -> Option<bool> {
-    let cap_num = cap_obj.get("number")?.as_i64()?;
-    let mut is_bc = false;
-    let mut stored_num: Option<i64> = None;
-    for _ in 0..2 {
-        let key_id = reader.read_len("object key string id").ok()?;
-        let key = (*str_opts.get(key_id)?)?;
-        let vk = reader.read_u8().ok()?;
-        match key {
-            "_type" if vk == 6 => {
-                let sid = reader.read_len("value string id").ok()?;
-                if (*str_opts.get(sid)?)? != "BrickColor" {
-                    return None;
+        if columns.iter().any(|name| together.contains(name)) {
+            columns.extend(together);
+        }
+        let mut mask = vec![false; count];
+        for at in at {
+            mask[changed[*at] - first] = true;
+        }
+        let values = |store: &BlockStore<'_>, open: &OpenBlock| {
+            let mut values = (0..count)
+                .map(|_| DecodedRowValues::default())
+                .collect::<Vec<_>>();
+            store.values(
+                open,
+                &mut values,
+                |row| mask[row],
+                |name, _| columns.contains(name),
+                Texts::Marked,
+            )?;
+            anyhow::Ok(values)
+        };
+        let (mut stored, mut captured) =
+            (values(&self.store, &open_stored)?, values(new, &open_new)?);
+        let unread = |values: &Map<String, Value>, other: &Map<String, Value>| {
+            values.iter().any(|(name, value)| {
+                !other.get(name).is_some_and(|other| same(value, other))
+                    && (name == COLLISION_HULL_PROPERTY
+                        || name == "PhysicsGrid"
+                        || holds_marker(&resolve(value)))
+            })
+        };
+        at.iter()
+            .map(|at| {
+                let row = changed[*at];
+                let give = |values: &mut [DecodedRowValues], bare: SettingsBytecodeInstance| {
+                    let values = std::mem::take(&mut values[row - first]);
+                    SettingsBytecodeInstance {
+                        properties: values.properties,
+                        attributes: values.attributes,
+                        ..bare
+                    }
+                };
+                let record = &records[row];
+                let stored = give(&mut stored, self.structure[row].bare());
+                let captured = give(
+                    &mut captured,
+                    SettingsBytecodeInstance::new(
+                        String::new(),
+                        record.name.to_string(),
+                        record.class_name.to_string(),
+                        record.parent_index,
+                    ),
+                );
+                let (holds_reference, odd) = references[row - first];
+                if odd
+                    || unread(&stored.properties, &captured.properties)
+                    || unread(&captured.properties, &stored.properties)
+                    || unread(&stored.attributes, &captured.attributes)
+                    || unread(&captured.attributes, &stored.attributes)
+                {
+                    return Ok((*at, None));
                 }
-                is_bc = true;
-            }
-            "number" => {
-                stored_num = match vk {
-                    3 => Some(unzigzag_i64(reader.read_var_u64().ok()?)),
-                    4 => i64::try_from(reader.read_var_u64().ok()?).ok(),
-                    _ => return None,
-                };
-            }
-            _ => return None,
-        }
+                let (mut pair, compared) =
+                    super::captured::compared_pair(&stored, &captured, root_service, cache);
+                pair.holds_reference |= holds_reference;
+                Ok((*at, compared?.map(|compared| (pair, compared))))
+            })
+            .collect()
     }
-    if !is_bc {
-        return None;
-    }
-    Some(stored_num? == cap_num)
-}
 
-fn compare_inline_typed_object(
-    reader: &mut BytecodeReader<'_>,
-    str_opts: &[Option<&str>],
-    cap_val: &Value,
-) -> Option<bool> {
-    let cap_obj = cap_val.as_object()?;
-    let cap_ty = cap_obj.get("_type").and_then(Value::as_str)?;
-    let len = reader.read_collection_len("object field count").ok()?;
-    match cap_ty {
-        "PhysicalProperties" if len == 6 => {
-            compare_inline_physical_properties(reader, str_opts, cap_obj)
-        }
-        "BrickColor" if len == 2 => compare_inline_brick_color(reader, str_opts, cap_obj),
-        _ => None,
+    pub(crate) fn store(&self) -> &BlockStore<'a> {
+        &self.store
     }
-}
-
-fn decode_inline_fast_object(
-    reader: &mut BytecodeReader<'_>,
-    str_opts: &[Option<&str>],
-    depth: usize,
-) -> Result<Option<Value>> {
-    if depth > MAX_SETTINGS_VALUE_DEPTH {
-        return Ok(None);
-    }
-    let len = reader.read_collection_len("object field count")?;
-    let mut map = Map::with_capacity(len);
-    for _ in 0..len {
-        let key_id = reader.read_len("object key string id")?;
-        let Some(key) = str_opts.get(key_id).copied().flatten() else {
-            return Ok(None);
-        };
-        let val_kind = reader.read_u8().context("Missing value kind")?;
-        let Some(val) = decode_inline_fast_value(reader, val_kind, str_opts, depth + 1)? else {
-            return Ok(None);
-        };
-        map.insert(key.to_string(), val);
-    }
-    Ok(Some(Value::Object(map)))
-}
-
-fn decode_inline_fast_value(
-    reader: &mut BytecodeReader<'_>,
-    kind: u8,
-    str_opts: &[Option<&str>],
-    depth: usize,
-) -> Result<Option<Value>> {
-    if depth > MAX_SETTINGS_VALUE_DEPTH {
-        return Ok(None);
-    }
-    let val = match kind {
-        0 => Value::Null,
-        1 => Value::Bool(false),
-        2 => Value::Bool(true),
-        3 => json!(unzigzag_i64(reader.read_var_u64()?)),
-        4 => json!(reader.read_var_u64()?),
-        5 => json_number_f64(read_f64(reader)?),
-        20 => json_number_f64(f64::from(read_f32(reader)?)),
-        6 => {
-            let id = reader.read_len("value string id")?;
-            let Some(s) = str_opts.get(id).copied().flatten() else {
-                return Ok(None);
-            };
-            Value::String(s.to_string())
-        }
-        7 => {
-            let len = reader.read_collection_len("array length")?;
-            let mut items = Vec::with_capacity(len);
-            for _ in 0..len {
-                let item_kind = reader.read_u8().context("Missing array item kind")?;
-                let Some(item) = decode_inline_fast_value(reader, item_kind, str_opts, depth + 1)?
-                else {
-                    return Ok(None);
-                };
-                items.push(item);
-            }
-            Value::Array(items)
-        }
-        8 => return decode_inline_fast_object(reader, str_opts, depth),
-        9 => {
-            let len = reader.read_len("numeric array length")?;
-            let mut items = Vec::with_capacity(len);
-            for _ in 0..len {
-                items.push(json_number_f64(read_f64(reader)?));
-            }
-            Value::Array(items)
-        }
-        21 => {
-            let len = reader.read_len("f32 numeric array length")?;
-            let mut items = Vec::with_capacity(len);
-            for _ in 0..len {
-                items.push(json_number_f64(f64::from(read_f32(reader)?)));
-            }
-            Value::Array(items)
-        }
-        11 => decode_fixed_numeric_payload(reader, "Vector2", &["x", "y"])?,
-        12 => decode_fixed_numeric_payload(reader, "Vector3", &["x", "y", "z"])?,
-        13 => decode_fixed_numeric_payload(reader, "UDim", &["scale", "offset"])?,
-        14 => decode_fixed_numeric_payload(
-            reader,
-            "UDim2",
-            &["xScale", "xOffset", "yScale", "yOffset"],
-        )?,
-        15 => decode_fixed_numeric_payload(reader, "Color3", &["r", "g", "b"])?,
-        16 => decode_cframe_payload(reader)?,
-        18 => decode_fixed_numeric_payload(reader, "Rect", &["minX", "minY", "maxX", "maxY"])?,
-        _ => return Ok(None),
-    };
-    Ok(Some(val))
 }
 
 fn read_two_string_object_header<'a>(
@@ -5691,173 +4663,6 @@ fn read_two_string_object_header<'a>(
     ))
 }
 
-fn check_stored_prop_canonical<'a, 'b>(
-    cache: &mut crate::settings::equivalence::CanonicalizeCache<'a>,
-    class_name: &str,
-    name: &'b str,
-    is_forced: bool,
-    (slot, block_prop_names): (usize, &AHashSet<&'b str>),
-    st: &mut FastCompareBlockState<'a>,
-    stored_canon_targets: &mut AHashMap<usize, Vec<&'a str>>,
-) -> bool {
-    use crate::settings::equivalence::PropertyCanonical;
-    if is_forced || name == "Attributes" {
-        st.eligible[slot] = false;
-        return false;
-    }
-    match cache.property_canonical(class_name, name) {
-        PropertyCanonical::Unchanged => {
-            if st
-                .cap_canon_targets
-                .get(&slot)
-                .is_some_and(|ts| ts.contains(&name))
-            {
-                st.eligible[slot] = false;
-            }
-            false
-        }
-        PropertyCanonical::Renamed(target) => {
-            let (cs, ce) = st.cap_ranges[slot];
-            let conflict = block_prop_names.contains(target)
-                || st.cap_props[cs..ce]
-                    .binary_search_by_key(&target, |p| p.0)
-                    .is_ok();
-            let ts = stored_canon_targets.entry(slot).or_default();
-            if conflict || ts.contains(&target) {
-                st.eligible[slot] = false;
-                false
-            } else {
-                ts.push(target);
-                true
-            }
-        }
-        PropertyCanonical::Migrated(targets) => {
-            let (cs, ce) = st.cap_ranges[slot];
-            let conflict = targets.iter().any(|target| {
-                block_prop_names.contains(target)
-                    || st.cap_props[cs..ce]
-                        .binary_search_by_key(target, |p| p.0)
-                        .is_ok()
-            });
-            let ts = stored_canon_targets.entry(slot).or_default();
-            if conflict || targets.iter().any(|t| ts.contains(t)) {
-                st.eligible[slot] = false;
-                false
-            } else {
-                ts.extend_from_slice(targets);
-                true
-            }
-        }
-        PropertyCanonical::Complex => {
-            st.eligible[slot] = false;
-            false
-        }
-    }
-}
-
-fn advance_cap_cursor<'a>(
-    st: &FastCompareBlockState<'a>,
-    cap_seen: &mut [bool],
-    cursors: &mut [usize],
-    slot: usize,
-    name: &str,
-) -> Option<(FastCapVal<'a>, bool)> {
-    let end = st.cap_ranges[slot].1;
-    let mut c = cursors[slot];
-    while c < end && st.cap_props[c].0 < name {
-        c += 1;
-    }
-    cursors[slot] = c;
-    if c < end && st.cap_props[c].0 == name {
-        cap_seen[c] = true;
-        Some((st.cap_props[c].1, st.cap_props[c].2))
-    } else {
-        None
-    }
-}
-
-fn compare_stored_array_value<'a, 'b>(
-    reader: &mut BytecodeReader<'_>,
-    str_opts: &[Option<&'b str>],
-    (slot, name, is_unique_id): (usize, &str, bool),
-    cap_match: Option<(FastCapVal<'a>, bool)>,
-    (st, scratch): (
-        &mut FastCompareBlockState<'a>,
-        &mut FastComparePropScratch<'a, 'b>,
-    ),
-) -> Result<()> {
-    if is_unique_id {
-        st.eligible[slot] = false;
-        skip_raw_value_payload_fast(reader, 7, 0)?;
-        return Ok(());
-    }
-    if name == "Tags" {
-        if let Some((FastCapVal::Tags(cap_tags), _)) = cap_match {
-            let save_pos = reader.position();
-            let tags_ok = (|| -> Option<bool> {
-                let arr_len = reader.read_collection_len("array length").ok()?;
-                scratch.tag_left_buf.clear();
-                for _ in 0..arr_len {
-                    if reader.read_u8().ok()? != 6 {
-                        return None;
-                    }
-                    let id = reader.read_len("value string id").ok()?;
-                    scratch.tag_left_buf.push((*str_opts.get(id)?)?);
-                }
-                scratch.tag_right_buf.clear();
-                for v in cap_tags {
-                    scratch.tag_right_buf.push(v.as_str()?);
-                }
-                scratch.tag_left_buf.sort_unstable();
-                scratch.tag_left_buf.dedup();
-                scratch.tag_right_buf.sort_unstable();
-                scratch.tag_right_buf.dedup();
-                Some(scratch.tag_left_buf == scratch.tag_right_buf)
-            })();
-            match tags_ok {
-                Some(true) => return Ok(()),
-                Some(false) => {
-                    st.found_diff[slot] = true;
-                    st.all_same[slot] = false;
-                    return Ok(());
-                }
-                None => reader.set_position(save_pos),
-            }
-        } else if cap_match.is_none() {
-            let save_pos = reader.position();
-            let non_empty_string_tags = (|| -> Option<bool> {
-                let arr_len = reader.read_collection_len("array length").ok()?;
-                for _ in 0..arr_len {
-                    if reader.read_u8().ok()? != 6 {
-                        return None;
-                    }
-                    let id = reader.read_len("value string id").ok()?;
-                    let _ = (*str_opts.get(id)?)?;
-                }
-                Some(arr_len > 0)
-            })();
-            match non_empty_string_tags {
-                Some(true) => {
-                    st.found_diff[slot] = true;
-                    st.all_same[slot] = false;
-                    return Ok(());
-                }
-                Some(false) => {
-                    st.all_same[slot] = false;
-                    return Ok(());
-                }
-                None => reader.set_position(save_pos),
-            }
-        }
-    }
-    if !stored_value_is_safe(reader, 7, str_opts, 0)? {
-        st.eligible[slot] = false;
-    } else {
-        st.all_same[slot] = false;
-    }
-    Ok(())
-}
-
 fn extract_two_field_unique_id<'a>(
     str_opts: &[Option<&'a str>],
     k0: &str,
@@ -5875,1141 +4680,6 @@ fn extract_two_field_unique_id<'a>(
         str_opts.get(v0_id).copied().flatten()
     } else {
         None
-    }
-}
-
-fn extract_two_field_payload_id<'a>(
-    str_opts: &[Option<&'a str>],
-    k0: &str,
-    v0_id: usize,
-    k1: &str,
-    v1_id: usize,
-) -> Option<(&'a str, usize)> {
-    let (ty_id, b64_id) = if k0 == "_type" && k1 == "base64" {
-        (v0_id, v1_id)
-    } else if k1 == "_type" && k0 == "base64" {
-        (v1_id, v0_id)
-    } else {
-        return None;
-    };
-    str_opts
-        .get(ty_id)
-        .copied()
-        .flatten()
-        .filter(|t| matches!(*t, "SharedString" | "BinaryString"))
-        .map(|ty| (ty, b64_id))
-}
-
-fn compare_stored_cframe_value(
-    cache: &mut crate::settings::equivalence::CanonicalizeCache,
-    (slot, class_name, name, is_special, is_stored_canon): (usize, &str, &str, bool, bool),
-    a: &[f64; 12],
-    cap_match: Option<(FastCapVal<'_>, bool)>,
-    st: &mut FastCompareBlockState<'_>,
-) {
-    use crate::settings::equivalence::{
-        FastDefaultVal, OneSidedRule, cframes_definitely_differ, cframes_match_reconciliation,
-    };
-    match cap_match {
-        Some((FastCapVal::CFrame(b), _)) => {
-            let b64 = b.map(f64::from);
-            if !is_special && !is_stored_canon && cframes_definitely_differ(a, &b64) {
-                st.found_diff[slot] = true;
-                st.all_same[slot] = false;
-            } else if !cframes_match_reconciliation(a, &b64) {
-                st.all_same[slot] = false;
-            }
-        }
-        None if !is_stored_canon => match cache.one_sided_rule(class_name, name) {
-            OneSidedRule::Ignored => {}
-            OneSidedRule::Default(FastDefaultVal::CFrame(ref def)) => {
-                if !is_special && cframes_definitely_differ(a, def) {
-                    st.found_diff[slot] = true;
-                    st.all_same[slot] = false;
-                } else if !cframes_match_reconciliation(a, def) {
-                    st.all_same[slot] = false;
-                }
-            }
-            OneSidedRule::NoDefault => {
-                if !is_special {
-                    st.found_diff[slot] = true;
-                }
-                st.all_same[slot] = false;
-            }
-            _ => st.all_same[slot] = false,
-        },
-        _ => st.all_same[slot] = false,
-    }
-}
-
-fn apply_fast_scalar_comparison(
-    cache: &mut crate::settings::equivalence::CanonicalizeCache,
-    (slot, class_name, name, is_special, is_stored_canon, is_asset): (
-        usize,
-        &str,
-        &str,
-        bool,
-        bool,
-        bool,
-    ),
-    (stored_val, cap_match): (Option<FastCapVal<'_>>, Option<(FastCapVal<'_>, bool)>),
-    st: &mut FastCompareBlockState<'_>,
-) {
-    match (stored_val, cap_match) {
-        (Some(sv), Some((cv, _))) => {
-            let can_prove_diff = !is_special && !is_stored_canon && !is_asset;
-            let (same, diff) = compare_fast_pair_values(
-                class_name,
-                name,
-                (sv, cv),
-                (can_prove_diff, is_asset),
-                cache,
-            );
-            if !same {
-                st.all_same[slot] = false;
-            }
-            if diff {
-                st.found_diff[slot] = true;
-            }
-        }
-        (Some(sv), None) => {
-            if is_stored_canon {
-                st.all_same[slot] = false;
-            } else {
-                let rule = cache.one_sided_rule(class_name, name);
-                match fast_val_matches_one_sided(name, sv, &rule) {
-                    Some(true) => {}
-                    Some(false) => {
-                        st.all_same[slot] = false;
-                        if !is_special && !is_asset {
-                            st.found_diff[slot] = true;
-                        }
-                    }
-                    None => st.all_same[slot] = false,
-                }
-            }
-        }
-        (None, _) => st.all_same[slot] = false,
-    }
-}
-
-fn check_unmatched_captured_props(
-    shared: &FastCompareShared<'_>,
-    cache: &mut crate::settings::equivalence::CanonicalizeCache,
-    block_items: &[(usize, usize, usize)],
-    st: &mut FastCompareBlockState<'_>,
-    cap_seen: &[bool],
-) {
-    use crate::settings::equivalence::is_asset_reference_property;
-    for (slot, &(_, obs_row, _)) in block_items.iter().enumerate() {
-        if !st.eligible[slot] {
-            continue;
-        }
-        let class_name = shared.input.records[obs_row].class_name;
-        let (start, end) = st.cap_ranges[slot];
-        for (idx, &seen) in cap_seen.iter().enumerate().take(end).skip(start) {
-            if seen {
-                continue;
-            }
-            let (name, val, is_canon) = st.cap_props[idx];
-            if is_canon {
-                st.all_same[slot] = false;
-                continue;
-            }
-            if name == "Source"
-                && matches!(
-                    val,
-                    FastCapVal::Str(crate::settings::EXTERNAL_SOURCE_MARKER)
-                )
-            {
-                continue;
-            }
-            if name == "Tags"
-                && let FastCapVal::Tags(items) = val
-            {
-                st.all_same[slot] = false;
-                if !items.is_empty() {
-                    st.found_diff[slot] = true;
-                }
-                continue;
-            }
-            let rule = cache.one_sided_rule(class_name, name);
-            if matches!(rule, crate::settings::equivalence::OneSidedRule::Ignored) {
-                continue;
-            }
-            if let FastCapVal::Json(cap_val) = val {
-                let is_special = matches!(
-                    name,
-                    "CurrentCamera"
-                        | "HistoryId"
-                        | "Source"
-                        | "Tags"
-                        | "CollisionFidelity"
-                        | "PhysicsGrid"
-                        | "TexturePack"
-                        | "TriangleCount"
-                ) || name == crate::rbx::encode::COLLISION_HULL_PROPERTY
-                    || is_asset_reference_property(class_name, name);
-                if !is_special
-                    && crate::settings::equivalence::reconciliation_store_property_values_equal(
-                        shared.input.root_service,
-                        class_name,
-                        name,
-                        None,
-                        Some(cap_val),
-                    )
-                {
-                    continue;
-                }
-                st.all_same[slot] = false;
-                continue;
-            }
-            match fast_val_matches_one_sided(name, val, &rule) {
-                Some(true) => {}
-                Some(false) => {
-                    st.all_same[slot] = false;
-                    let is_special = matches!(
-                        name,
-                        "CurrentCamera"
-                            | "HistoryId"
-                            | "Source"
-                            | "Tags"
-                            | "CollisionFidelity"
-                            | "PhysicsGrid"
-                            | "TexturePack"
-                            | "TriangleCount"
-                    ) || name == crate::rbx::encode::COLLISION_HULL_PROPERTY
-                        || is_asset_reference_property(class_name, name);
-                    if !is_special {
-                        st.found_diff[slot] = true;
-                    }
-                }
-                None => st.all_same[slot] = false,
-            }
-        }
-    }
-}
-
-impl BlockStore<'_> {
-    fn pool_hull_fidelity(
-        &self,
-        entry: usize,
-        cache: &ShardedMap<usize, Option<u8>>,
-    ) -> Result<Option<u8>> {
-        if let Some(cached) = cache.get(&entry) {
-            return Ok(cached);
-        }
-        let (frame, place) = self.slots[entry];
-        let texts = self.pool_frame(frame)?;
-        let code = crate::settings::equivalence::hull_fidelity_from_b64_prefix(&texts[place]);
-        cache.insert(entry, code);
-        Ok(code)
-    }
-
-    fn fast_compare_changed(&self, input: FastCompareInput<'_>) -> Result<Vec<FastCompareOutcome>> {
-        use crate::settings::equivalence::CanonicalizeCache;
-
-        let _span = crate::app::profile::span("changed rows fast compare");
-        if input.changed.is_empty() {
-            return Ok(Vec::new());
-        }
-        let database = rbx_reflection_database::get().ok();
-        let mut indexed: Vec<(usize, usize, usize)> = input
-            .changed
-            .iter()
-            .copied()
-            .zip(input.stored_at.iter().copied())
-            .enumerate()
-            .map(|(pos, (obs_row, stored_row))| (pos, obs_row, stored_row))
-            .collect();
-        if !indexed.is_sorted_by_key(|&(_, _, stored_row)| stored_row) {
-            indexed.sort_unstable_by_key(|&(_, _, stored_row)| stored_row);
-        }
-        let by_block: Vec<&[(usize, usize, usize)]> = indexed
-            .chunk_by(|a, b| self.block_of(a.2) == self.block_of(b.2))
-            .collect();
-        let owned_long_hashes;
-        let long_hashes = match input.long_hashes {
-            Some(existing) => existing,
-            None => {
-                owned_long_hashes = ShardedMap::new();
-                &owned_long_hashes
-            }
-        };
-        let hull_fidelities = ShardedMap::<usize, Option<u8>>::new();
-        let shared = FastCompareShared {
-            input,
-            database,
-            long_hashes,
-            hull_fidelities: &hull_fidelities,
-        };
-
-        let block_results = by_block
-            .into_par_iter()
-            .map_init(CanonicalizeCache::new, |cache, block_items| {
-                self.fast_compare_block(&shared, cache, block_items)
-            })
-            .collect::<Result<Vec<_>>>()?;
-
-        let mut out = vec![None; shared.input.changed.len()];
-        for block in block_results {
-            for (pos, pair) in block {
-                out[pos] = pair;
-            }
-        }
-        Ok(out)
-    }
-
-    fn fast_compare_block<'a>(
-        &self,
-        shared: &FastCompareShared<'a>,
-        cache: &mut crate::settings::equivalence::CanonicalizeCache<'a>,
-        block_items: &[(usize, usize, usize)],
-    ) -> Result<Vec<(usize, FastCompareOutcome)>> {
-        use super::captured::ComparedPair;
-        use crate::settings::equivalence::is_engine_managed_attribute;
-
-        let block_idx = self.block_of(block_items[0].2);
-        let block = &self.blocks[block_idx];
-        let mut st = self.fast_compare_collect_captured(shared, cache, block, block_items)?;
-        if !st.eligible.iter().any(|&e| e) {
-            return Ok(block_items.iter().map(|&(pos, _, _)| (pos, None)).collect());
-        }
-
-        let open = self.open_block(block_idx)?;
-        let Some((str_opts, str_pool_entry, prop_names)) = build_block_string_meta(&open) else {
-            return Ok(block_items.iter().map(|&(pos, _, _)| (pos, None)).collect());
-        };
-        let (specs, attr_groups, prop_order) = parse_block_group_specs(&open, &prop_names)?;
-        if !attr_groups.is_empty() {
-            self.fast_compare_attr_groups(
-                shared,
-                &open,
-                &specs,
-                &attr_groups,
-                block_items,
-                &mut st,
-            )?;
-        }
-        let m = block_items.len();
-        for (slot, &(_, obs_row, _)) in block_items.iter().enumerate() {
-            if st.eligible[slot] && !st.stored_had_attrs[slot] {
-                let cap_attrs = &shared.input.state.instances
-                    [shared.input.records[obs_row].source_index]
-                    .attributes;
-                if cap_attrs.keys().any(|k| !is_engine_managed_attribute(k)) {
-                    st.found_diff[slot] = true;
-                    st.all_same[slot] = false;
-                }
-            }
-        }
-
-        let mut cap_seen = vec![false; st.cap_props.len()];
-        let block_prop_names: AHashSet<&str> = prop_names.iter().copied().collect();
-        self.fast_compare_prop_groups(
-            shared,
-            cache,
-            (&str_opts, &str_pool_entry, &block_prop_names),
-            (&specs, &prop_order, block.count),
-            block_items,
-            (&mut st, &mut cap_seen),
-        )?;
-        check_unmatched_captured_props(shared, cache, block_items, &mut st, &cap_seen);
-
-        Ok((0..m)
-            .map(|slot| {
-                let pos = block_items[slot].0;
-                let resolved = if !st.eligible[slot] {
-                    None
-                } else if st.found_diff[slot] || st.all_same[slot] {
-                    let flags = if st.found_diff[slot] {
-                        (false, false)
-                    } else {
-                        (true, true)
-                    };
-                    Some((
-                        ComparedPair {
-                            placed: true,
-                            same_class: true,
-                            written_as_today: true,
-                            same_unique_id: st.stored_unique_id_matched[slot]
-                                .unwrap_or(st.cap_unique_id[slot].is_none()),
-                            holds_reference: st.holds_ref[slot],
-                        },
-                        flags,
-                    ))
-                } else {
-                    None
-                };
-                (pos, resolved)
-            })
-            .collect())
-    }
-
-    fn fast_compare_collect_captured<'a>(
-        &self,
-        shared: &FastCompareShared<'a>,
-        cache: &mut crate::settings::equivalence::CanonicalizeCache<'a>,
-        block: &Block,
-        block_items: &[(usize, usize, usize)],
-    ) -> Result<FastCompareBlockState<'a>> {
-        use super::captured::UNIQUE_ID;
-        use crate::settings::equivalence::{
-            PropertyCanonical, reconciliation_value_contains_reference as holds_reference,
-        };
-
-        let m = block_items.len();
-        let mut st = FastCompareBlockState {
-            row_to_slot: vec![u32::MAX; block.count],
-            eligible: vec![true; m],
-            found_diff: vec![false; m],
-            all_same: vec![true; m],
-            holds_ref: vec![false; m],
-            stored_had_attrs: vec![false; m],
-            cap_unique_id: vec![None; m],
-            stored_unique_id_matched: vec![None; m],
-            cap_props: Vec::with_capacity(m * 16),
-            cap_ranges: Vec::with_capacity(m),
-            cap_canon_targets: AHashMap::new(),
-        };
-        let mut slot_targets: Vec<&str> = Vec::new();
-        let mut shared_safe: AHashMap<usize, bool> = AHashMap::new();
-
-        for (slot, &(_, obs_row, stored_row)) in block_items.iter().enumerate() {
-            st.row_to_slot[stored_row - block.first] = slot as u32;
-            let row = &shared.input.structure[stored_row];
-            let rec = &shared.input.records[obs_row];
-            let stored_parent = match (row.parent_index, shared.input.moved) {
-                (Some(parent), Some(moved)) => moved.in_state(parent),
-                (parent, None) => parent,
-                (None, Some(_)) => None,
-            };
-            if row.name != rec.name
-                || row.class_name != rec.class_name
-                || stored_parent != rec.parent_index
-                || fast_compare_skip_class(rec.class_name)
-            {
-                st.eligible[slot] = false;
-                st.cap_ranges.push((0, 0));
-                continue;
-            }
-
-            let start = st.cap_props.len();
-            slot_targets.clear();
-            let mut ok = true;
-            visit_settings_binary_properties(
-                shared.input.state,
-                rec,
-                shared.input.lookup,
-                |name, kind, source| {
-                    if !ok || SETTINGS_RECORD_FIELDS.contains(&name) {
-                        return Ok(());
-                    }
-                    if name == "TextScaled" || name == "TextWrapped" {
-                        ok = false;
-                        return Ok(());
-                    }
-                    if name == "Attributes" {
-                        if kind != 8
-                            || shared.input.state.instances[rec.source_index]
-                                .attributes
-                                .values()
-                                .any(holds_reference)
-                        {
-                            ok = false;
-                        }
-                        return Ok(());
-                    }
-                    let is_canon = match cache.property_canonical(rec.class_name, name) {
-                        PropertyCanonical::Unchanged => false,
-                        PropertyCanonical::Renamed(target) => {
-                            if slot_targets.contains(&target) {
-                                ok = false;
-                                return Ok(());
-                            }
-                            slot_targets.push(target);
-                            true
-                        }
-                        PropertyCanonical::Migrated(targets) => {
-                            for &target in targets {
-                                if slot_targets.contains(&target) {
-                                    ok = false;
-                                    return Ok(());
-                                }
-                                slot_targets.push(target);
-                            }
-                            true
-                        }
-                        PropertyCanonical::Complex => {
-                            ok = false;
-                            return Ok(());
-                        }
-                    };
-                    if name == UNIQUE_ID {
-                        if st.cap_unique_id[slot].is_some() {
-                            ok = false;
-                            return Ok(());
-                        }
-                        let uid = match source {
-                            SettingsBinaryValueSource::Native(NativeSettingsValue::UniqueId(s)) => {
-                                Some(s.as_str())
-                            }
-                            SettingsBinaryValueSource::Property(v) => v
-                                .as_object()
-                                .filter(|o| {
-                                    o.len() == 2
-                                        && o.get("_type").and_then(Value::as_str)
-                                            == Some("UniqueId")
-                                })
-                                .and_then(|o| o.get("value").and_then(Value::as_str)),
-                            _ => None,
-                        };
-                        match uid {
-                            Some(s) => st.cap_unique_id[slot] = Some(s),
-                            None => ok = false,
-                        }
-                        return Ok(());
-                    }
-                    match fast_cap_val_from_source(
-                        name,
-                        kind,
-                        &source,
-                        shared.input.lookup,
-                        &mut shared_safe,
-                    ) {
-                        Some((val, is_ref)) => {
-                            if is_ref {
-                                st.holds_ref[slot] = true;
-                            }
-                            st.cap_props.push((name, val, is_canon));
-                        }
-                        None => ok = false,
-                    }
-                    Ok(())
-                },
-            )?;
-
-            let end = st.cap_props.len();
-            if ok {
-                st.cap_props[start..end].sort_unstable_by(|a, b| a.0.cmp(b.0));
-                if st.cap_props[start..end]
-                    .windows(2)
-                    .any(|w| w[0].0 == w[1].0)
-                {
-                    ok = false;
-                } else if !slot_targets.is_empty() {
-                    if slot_targets.iter().any(|target| {
-                        st.cap_props[start..end]
-                            .binary_search_by_key(target, |p| p.0)
-                            .is_ok()
-                    }) {
-                        ok = false;
-                    } else {
-                        st.cap_canon_targets.insert(slot, slot_targets.clone());
-                    }
-                }
-            }
-            st.eligible[slot] = ok;
-            st.cap_ranges.push((start, end));
-        }
-        Ok(st)
-    }
-
-    fn fast_compare_attr_groups(
-        &self,
-        shared: &FastCompareShared<'_>,
-        open: &OpenBlock,
-        specs: &[BlockGroupSpec<'_>],
-        attr_groups: &[usize],
-        block_items: &[(usize, usize, usize)],
-        st: &mut FastCompareBlockState<'_>,
-    ) -> Result<()> {
-        use crate::settings::equivalence::{
-            reconciliation_store_values_map_equal,
-            reconciliation_value_contains_reference as holds_reference, value_contains_enum_item,
-        };
-
-        let marked_strings: Vec<Cow<'_, str>> = open
-            .strings
-            .iter()
-            .map(|s| match s {
-                BlockString::Own(text) => Cow::Borrowed(text.as_str()),
-                BlockString::Pool(entry) => Cow::Owned(marker(&self.hashes[*entry])),
-            })
-            .collect();
-        let marked_refs: Vec<&str> = marked_strings.iter().map(Cow::as_ref).collect();
-        let scope = ValueScope::from_borrowed(&marked_refs, self.rows, &self.budget, None);
-        let empty_props = Map::new();
-        let count = st.row_to_slot.len();
-        for &group_idx in attr_groups {
-            let (_, kind, value_count, body) = specs[group_idx];
-            let mut reader = BytecodeReader::new(body);
-            let _ = decode_cframe_group_header(kind, &mut reader)?;
-            let mut prev_row = 0_usize;
-            for position in 0..value_count {
-                let row = next_group_instance(
-                    prev_row,
-                    reader.read_len("property instance index")?,
-                    position,
-                )?;
-                prev_row = row;
-                anyhow::ensure!(
-                    row < count,
-                    "A value block gives a value to a row it does not hold"
-                );
-                let slot_raw = st.row_to_slot[row];
-                if slot_raw == u32::MAX || !st.eligible[slot_raw as usize] {
-                    skip_raw_value_payload_fast(&mut reader, 8, 0)?;
-                    continue;
-                }
-                let slot = slot_raw as usize;
-                if st.stored_had_attrs[slot] {
-                    st.eligible[slot] = false;
-                    skip_raw_value_payload_fast(&mut reader, 8, 0)?;
-                    continue;
-                }
-                let attributes = decode_attributes_payload(&mut reader, scope)?;
-                if attributes
-                    .values()
-                    .any(|v| holds_marker(v) || holds_reference(v) || value_contains_enum_item(v))
-                    || !values_encode_alike(&empty_props, &attributes, shared.input.root_service)
-                {
-                    st.eligible[slot] = false;
-                    continue;
-                }
-                st.stored_had_attrs[slot] = true;
-                let cap_attrs = &shared.input.state.instances
-                    [shared.input.records[block_items[slot].1].source_index]
-                    .attributes;
-                if !reconciliation_store_values_map_equal(
-                    shared.input.root_service,
-                    &attributes,
-                    cap_attrs,
-                ) {
-                    st.found_diff[slot] = true;
-                    st.all_same[slot] = false;
-                }
-            }
-            reader.finish()?;
-        }
-        Ok(())
-    }
-
-    fn fast_compare_prop_groups<'a, 'b>(
-        &self,
-        shared: &FastCompareShared<'a>,
-        cache: &mut crate::settings::equivalence::CanonicalizeCache<'a>,
-        (str_opts, str_pool_entry, block_prop_names): (
-            &[Option<&'b str>],
-            &[Option<usize>],
-            &AHashSet<&'b str>,
-        ),
-        (specs, prop_order, count): (&[BlockGroupSpec<'b>], &[usize], usize),
-        block_items: &[(usize, usize, usize)],
-        (st, cap_seen): (&mut FastCompareBlockState<'a>, &mut [bool]),
-    ) -> Result<()> {
-        let m = block_items.len();
-        let mut cursors: Vec<usize> = st.cap_ranges.iter().map(|&(s, _)| s).collect();
-        let mut stored_canon_targets: AHashMap<usize, Vec<&str>> = AHashMap::new();
-        let mut seen_in_run: Vec<u32> = Vec::new();
-        let mut run_id: u32 = 0;
-        let mut scratch = FastComparePropScratch::default();
-
-        let mut run_start = 0_usize;
-        while run_start < prop_order.len() {
-            let name = specs[prop_order[run_start]].0;
-            let mut run_end = run_start + 1;
-            while run_end < prop_order.len() && specs[prop_order[run_end]].0 == name {
-                run_end += 1;
-            }
-            let multi = run_end - run_start > 1;
-            if multi {
-                if seen_in_run.len() != m {
-                    seen_in_run.resize(m, 0);
-                }
-                run_id += 1;
-            }
-            scratch.class_engine_state.clear();
-            scratch.class_asset_ref.clear();
-
-            let meta = FastCompareGroupMeta {
-                str_opts,
-                str_pool_entry,
-                block_prop_names,
-                count,
-            };
-            for &group_idx in &prop_order[run_start..run_end] {
-                let mut state = FastCompareGroupMut {
-                    st,
-                    cap_seen,
-                    cursors: &mut cursors,
-                    stored_canon_targets: &mut stored_canon_targets,
-                    scratch: &mut scratch,
-                };
-                self.fast_compare_single_group(
-                    shared,
-                    cache,
-                    specs[group_idx],
-                    &meta,
-                    (block_items, multi, run_id, &mut seen_in_run),
-                    &mut state,
-                )?;
-            }
-            run_start = run_end;
-        }
-        Ok(())
-    }
-
-    fn fast_compare_single_group<'a, 'b>(
-        &self,
-        shared: &FastCompareShared<'a>,
-        cache: &mut crate::settings::equivalence::CanonicalizeCache<'a>,
-        (name, kind, value_count, body): BlockGroupSpec<'b>,
-        meta: &FastCompareGroupMeta<'_, 'b>,
-        (block_items, multi, run_id, seen_in_run): BlockCompareRun<'_>,
-        state: &mut FastCompareGroupMut<'_, 'a, 'b>,
-    ) -> Result<()> {
-        use crate::settings::equivalence::{
-            is_asset_reference_property, reconciliation_property_is_always_engine_state,
-        };
-
-        let flags = FastPropFlags::of(name);
-        let mut reader = BytecodeReader::new(body);
-        let cframe = decode_cframe_group_header(kind, &mut reader)?;
-        let mut prev_row = 0_usize;
-        let mut prev_ref = 0_usize;
-
-        for position in 0..value_count {
-            let row = next_group_instance(
-                prev_row,
-                reader.read_len("property instance index")?,
-                position,
-            )?;
-            prev_row = row;
-            anyhow::ensure!(
-                row < meta.count,
-                "A value block gives a value to a row it does not hold"
-            );
-            let slot_raw = state.st.row_to_slot[row];
-            if slot_raw == u32::MAX || !state.st.eligible[slot_raw as usize] {
-                skip_group_value_fast(&mut reader, kind, &cframe, self.rows, &mut prev_ref)?;
-                continue;
-            }
-            let slot = slot_raw as usize;
-            if multi {
-                if seen_in_run[slot] == run_id {
-                    state.st.eligible[slot] = false;
-                } else {
-                    seen_in_run[slot] = run_id;
-                }
-            }
-            let class_name = shared.input.records[block_items[slot].1].class_name;
-            let is_stored_canon = check_stored_prop_canonical(
-                cache,
-                class_name,
-                name,
-                flags.is_forced,
-                (slot, meta.block_prop_names),
-                state.st,
-                state.stored_canon_targets,
-            );
-            if !state.st.eligible[slot] || matches!(kind, 10 | NESTED_ENUM_ITEM_KIND) {
-                state.st.eligible[slot] = false;
-                skip_group_value_fast(&mut reader, kind, &cframe, self.rows, &mut prev_ref)?;
-                continue;
-            }
-
-            let cap_match = if flags.is_unique_id {
-                None
-            } else {
-                advance_cap_cursor(state.st, state.cap_seen, state.cursors, slot, name)
-            };
-            if kind == 17 {
-                self.fast_compare_ref_value(
-                    &mut reader,
-                    &mut prev_ref,
-                    shared,
-                    (slot, class_name, name, flags.is_meta_name, is_stored_canon),
-                    cap_match,
-                    (state.st, state.scratch),
-                )?;
-                continue;
-            }
-            if matches!(kind, 9 | 21) {
-                skip_raw_value_payload_fast(&mut reader, kind, 0)?;
-                state.st.all_same[slot] = false;
-                continue;
-            }
-            if kind == 7 {
-                compare_stored_array_value(
-                    &mut reader,
-                    meta.str_opts,
-                    (slot, name, flags.is_unique_id),
-                    cap_match,
-                    (state.st, state.scratch),
-                )?;
-                continue;
-            }
-            if kind == 8 {
-                self.fast_compare_object_value(
-                    (&mut reader, cache),
-                    shared,
-                    meta,
-                    (slot, class_name, name, flags, is_stored_canon),
-                    cap_match,
-                    (state.st, state.scratch),
-                )?;
-                continue;
-            }
-            if flags.is_unique_id {
-                state.st.eligible[slot] = false;
-                skip_raw_value_payload_fast(&mut reader, kind, 0)?;
-                continue;
-            }
-            let is_engine = flags.is_meta_name
-                || *state
-                    .scratch
-                    .class_engine_state
-                    .entry(class_name)
-                    .or_insert_with(|| {
-                        reconciliation_property_is_always_engine_state(
-                            shared.database,
-                            class_name,
-                            name,
-                        )
-                    });
-            if kind == 16 {
-                let a = decode_cframe_f64(&mut reader, &cframe)?;
-                if !is_engine {
-                    compare_stored_cframe_value(
-                        cache,
-                        (slot, class_name, name, flags.is_special, is_stored_canon),
-                        &a,
-                        cap_match,
-                        state.st,
-                    );
-                }
-                continue;
-            }
-            let Some(stored_val) = decode_stored_scalar_val(&mut reader, kind, meta.str_opts)?
-            else {
-                state.st.eligible[slot] = false;
-                if kind != 19 {
-                    skip_raw_value_payload_fast(&mut reader, kind, 0)?;
-                }
-                continue;
-            };
-            if is_engine || !state.st.eligible[slot] {
-                continue;
-            }
-            if flags.is_source {
-                let stored_ext = matches!(
-                    stored_val,
-                    Some(FastCapVal::Str(crate::settings::EXTERNAL_SOURCE_MARKER))
-                );
-                let cap_ext = matches!(
-                    cap_match,
-                    Some((FastCapVal::Str(crate::settings::EXTERNAL_SOURCE_MARKER), _))
-                );
-                if stored_ext && (cap_match.is_none() || cap_ext) {
-                    continue;
-                }
-                if stored_ext || cap_ext {
-                    state.st.all_same[slot] = false;
-                    continue;
-                }
-            }
-            let is_asset = *state
-                .scratch
-                .class_asset_ref
-                .entry(class_name)
-                .or_insert_with(|| is_asset_reference_property(class_name, name));
-            apply_fast_scalar_comparison(
-                cache,
-                (
-                    slot,
-                    class_name,
-                    name,
-                    flags.is_special,
-                    is_stored_canon,
-                    is_asset,
-                ),
-                (stored_val, cap_match),
-                state.st,
-            );
-        }
-        reader.finish()?;
-        Ok(())
-    }
-
-    fn fast_compare_ref_value<'a, 'b>(
-        &self,
-        reader: &mut BytecodeReader<'_>,
-        prev_ref: &mut usize,
-        shared: &FastCompareShared<'a>,
-        (slot, class_name, name, is_meta_name, is_stored_canon): (usize, &'a str, &str, bool, bool),
-        cap_match: Option<(FastCapVal<'a>, bool)>,
-        (st, scratch): (
-            &mut FastCompareBlockState<'a>,
-            &mut FastComparePropScratch<'a, 'b>,
-        ),
-    ) -> Result<()> {
-        use crate::settings::equivalence::reconciliation_property_is_always_engine_state;
-        let target = decode_resolved_ref_target(reader, self.rows, prev_ref)?;
-        st.holds_ref[slot] = true;
-        if is_meta_name {
-            return Ok(());
-        }
-        let is_engine = *scratch
-            .class_engine_state
-            .entry(class_name)
-            .or_insert_with(|| {
-                reconciliation_property_is_always_engine_state(shared.database, class_name, name)
-            });
-        if is_engine {
-            return Ok(());
-        }
-        let target_in_state = match shared.input.moved {
-            Some(moved) => moved.in_state(target),
-            None => Some(target),
-        };
-        match cap_match {
-            Some((FastCapVal::Ref(cap_target), _)) if target_in_state == Some(cap_target) => {}
-            Some((FastCapVal::Ref(_), _)) => {
-                st.all_same[slot] = false;
-                if !is_stored_canon {
-                    st.found_diff[slot] = true;
-                }
-            }
-            _ => st.all_same[slot] = false,
-        }
-        Ok(())
-    }
-
-    fn fast_compare_object_value<'a, 'b>(
-        &self,
-        (reader, cache): (
-            &mut BytecodeReader<'_>,
-            &mut crate::settings::equivalence::CanonicalizeCache<'a>,
-        ),
-        shared: &FastCompareShared<'a>,
-        meta: &FastCompareGroupMeta<'_, 'b>,
-        (slot, class_name, name, flags, is_stored_canon): (
-            usize,
-            &'a str,
-            &str,
-            FastPropFlags,
-            bool,
-        ),
-        cap_match: Option<(FastCapVal<'a>, bool)>,
-        (st, scratch): (
-            &mut FastCompareBlockState<'a>,
-            &mut FastComparePropScratch<'a, 'b>,
-        ),
-    ) -> Result<()> {
-        let (str_opts, str_pool_entry) = (meta.str_opts, meta.str_pool_entry);
-        use super::captured::cached_long_hash;
-        use crate::settings::equivalence::{
-            OneSidedRule, hull_fidelity_from_b64_prefix,
-            reconciliation_property_is_always_engine_state,
-        };
-
-        let save_pos = reader.position();
-        if let Some((k0, v0_id, k1, v1_id)) = read_two_string_object_header(reader, str_opts) {
-            if flags.is_unique_id {
-                let uid = extract_two_field_unique_id(str_opts, k0, v0_id, k1, v1_id);
-                match uid {
-                    Some(s) => {
-                        st.stored_unique_id_matched[slot] = Some(st.cap_unique_id[slot] == Some(s))
-                    }
-                    None => st.eligible[slot] = false,
-                }
-                return Ok(());
-            }
-            if let Some((stored_ty, b64_id)) =
-                extract_two_field_payload_id(str_opts, k0, v0_id, k1, v1_id)
-            {
-                let is_engine =
-                    *scratch
-                        .class_engine_state
-                        .entry(class_name)
-                        .or_insert_with(|| {
-                            reconciliation_property_is_always_engine_state(
-                                shared.database,
-                                class_name,
-                                name,
-                            )
-                        });
-                if !is_engine && st.all_same[slot] {
-                    match cap_match {
-                        Some((
-                            FastCapVal::Payload {
-                                ty: cap_ty,
-                                b64: cap_b64,
-                            },
-                            _,
-                        )) if stored_ty == cap_ty => {
-                            let same_payload =
-                                if let Some(stored_b64) = str_opts.get(b64_id).copied().flatten() {
-                                    stored_b64 == cap_b64
-                                } else if let Some(entry) =
-                                    str_pool_entry.get(b64_id).copied().flatten()
-                                {
-                                    cap_b64.len() >= POOL_MIN_BYTES
-                                        && self.hashes[entry]
-                                            == cached_long_hash(cap_b64, shared.long_hashes)
-                                } else {
-                                    false
-                                };
-                            if !same_payload {
-                                let hull_ok = flags.is_hull_prop
-                                    && self.payload_hull_matches(
-                                        cap_b64,
-                                        str_opts.get(b64_id).copied().flatten(),
-                                        str_pool_entry.get(b64_id).copied().flatten(),
-                                        shared.hull_fidelities,
-                                        hull_fidelity_from_b64_prefix,
-                                    )?;
-                                if !hull_ok {
-                                    st.all_same[slot] = false;
-                                }
-                            }
-                        }
-                        None if !is_stored_canon
-                            && matches!(
-                                cache.one_sided_rule(class_name, name),
-                                OneSidedRule::Ignored
-                            ) => {}
-                        _ => st.all_same[slot] = false,
-                    }
-                }
-                return Ok(());
-            }
-        }
-        reader.set_position(save_pos);
-        if flags.is_unique_id || !stored_value_is_safe(reader, 8, str_opts, 0)? {
-            st.eligible[slot] = false;
-            return Ok(());
-        }
-        let end_pos = reader.position();
-        if cap_match.is_none()
-            && !is_stored_canon
-            && matches!(
-                cache.one_sided_rule(class_name, name),
-                OneSidedRule::Ignored
-            )
-        {
-            return Ok(());
-        }
-        self.compare_inline_object_value(
-            reader,
-            (save_pos, end_pos),
-            (shared, str_opts),
-            (slot, class_name, name, flags, is_stored_canon),
-            cap_match,
-            (st, scratch),
-        )
-    }
-
-    fn compare_inline_object_value<'a, 'b>(
-        &self,
-        reader: &mut BytecodeReader<'_>,
-        (save_pos, end_pos): (usize, usize),
-        (shared, str_opts): (&FastCompareShared<'a>, &[Option<&'b str>]),
-        (slot, class_name, name, flags, is_stored_canon): (
-            usize,
-            &'a str,
-            &str,
-            FastPropFlags,
-            bool,
-        ),
-        cap_match: Option<(FastCapVal<'a>, bool)>,
-        (st, scratch): (
-            &mut FastCompareBlockState<'a>,
-            &mut FastComparePropScratch<'a, 'b>,
-        ),
-    ) -> Result<()> {
-        use crate::settings::equivalence::{
-            is_asset_reference_property, reconciliation_property_is_always_engine_state,
-            reconciliation_store_property_values_equal,
-        };
-        let is_engine = flags.is_meta_name
-            || *scratch
-                .class_engine_state
-                .entry(class_name)
-                .or_insert_with(|| {
-                    reconciliation_property_is_always_engine_state(
-                        shared.database,
-                        class_name,
-                        name,
-                    )
-                });
-        if is_engine {
-            return Ok(());
-        }
-        let is_asset = *scratch
-            .class_asset_ref
-            .entry(class_name)
-            .or_insert_with(|| is_asset_reference_property(class_name, name));
-        let cap_obj = match cap_match {
-            Some((FastCapVal::Json(v), false)) => Some(v),
-            _ => None,
-        };
-        if !st.found_diff[slot]
-            && !flags.is_special
-            && !is_stored_canon
-            && !is_asset
-            && let Some(cap_obj) = cap_obj
-        {
-            reader.set_position(save_pos);
-            let fast = compare_inline_typed_object(reader, str_opts, cap_obj);
-            reader.set_position(end_pos);
-            if let Some(eq) = fast {
-                if !eq {
-                    st.all_same[slot] = false;
-                    st.found_diff[slot] = true;
-                }
-                return Ok(());
-            }
-            reader.set_position(save_pos);
-            let decoded = decode_inline_fast_object(reader, str_opts, 0)?;
-            reader.set_position(end_pos);
-            if let Some(stored_val) = decoded {
-                let eq = reconciliation_store_property_values_equal(
-                    shared.input.root_service,
-                    class_name,
-                    name,
-                    Some(&stored_val),
-                    Some(cap_obj),
-                );
-                if !eq {
-                    st.all_same[slot] = false;
-                    st.found_diff[slot] = true;
-                }
-                return Ok(());
-            }
-        }
-        st.all_same[slot] = false;
-        Ok(())
-    }
-
-    fn payload_hull_matches(
-        &self,
-        cap_b64: &str,
-        stored_b64: Option<&str>,
-        pool_entry: Option<usize>,
-        hull_fidelities: &ShardedMap<usize, Option<u8>>,
-        parse_fidelity: fn(&str) -> Option<u8>,
-    ) -> Result<bool> {
-        let cap_code = parse_fidelity(cap_b64);
-        let stored_code = if let Some(b64) = stored_b64 {
-            parse_fidelity(b64)
-        } else if let Some(entry) = pool_entry {
-            self.pool_hull_fidelity(entry, hull_fidelities)?
-        } else {
-            None
-        };
-        Ok(cap_code.is_some() && cap_code == stored_code)
     }
 }
 
@@ -7039,9 +4709,100 @@ fn build_block_string_meta(open: &OpenBlock) -> Option<BlockStringMeta<'_>> {
     Some((str_opts, str_pool, prop_names))
 }
 
-/// A v12 store that an edit reads and writes for `RetainedPropertyColumns`:
-/// the instances it makes complete come from their blocks, and only the
-/// blocks the edit changes are written anew.
+/// Whether every attribute of a group of attributes is a boolean, a number
+/// or a string, which a store holds as documents write them today.
+fn plain_attributes(values: usize, body: &[u8]) -> Result<bool> {
+    let mut reader = BytecodeReader::new(body);
+    for _ in 0..values {
+        reader.read_var_u64()?;
+        for _ in 0..reader.read_len("collection length")? {
+            reader.read_var_u64()?;
+            match reader.read_u8().context("Missing value kind")? {
+                1 | 2 => {}
+                3 | 4 | 6 => drop(reader.read_var_u64()?),
+                5 => drop(reader.read_bytes(8)?),
+                _ => return Ok(false),
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// Marks each row a group of arrays, objects or references by position gives
+/// a value: whether the value holds a reference, and whether it holds one in
+/// a form that only its decoded value tells how a store writes today. False
+/// where the group holds a value this reading cannot follow.
+fn scan_references(
+    open: &OpenBlock,
+    (kind, values, body): (u8, usize, &[u8]),
+    rows: &mut [(bool, bool)],
+) -> Result<bool> {
+    fn value(
+        open: &OpenBlock,
+        reader: &mut BytecodeReader<'_>,
+        kind: u8,
+        found: &mut (bool, bool),
+    ) -> Result<bool> {
+        let text = |id: usize| match open.strings.get(id) {
+            Some(BlockString::Own(text)) => text.as_str(),
+            _ => "",
+        };
+        let fixed = match kind {
+            0..=2 => 0,
+            20 => 4,
+            5 | 11 | 13 => 8,
+            12 | 15 => 12,
+            14 | 18 => 16,
+            16 => 48,
+            9 => reader.read_len("numeric array length")? * 8,
+            21 => reader.read_len("numeric array length")? * 4,
+            3 | 4 | 6 | 17 | 19 | NESTED_ENUM_ITEM_KIND => {
+                for _ in 0..if kind == NESTED_ENUM_ITEM_KIND { 2 } else { 1 } {
+                    reader.read_var_u64()?;
+                }
+                found.0 |= kind == 17;
+                return Ok(true);
+            }
+            7 | 8 => {
+                for _ in 0..reader.read_len("collection length")? {
+                    let key = if kind == 8 {
+                        text(reader.read_len("object key string id")?)
+                    } else {
+                        ""
+                    };
+                    let nested = reader.read_u8().context("Missing value kind")?;
+                    if key == "Ref" || SETTINGS_REFERENCE_SELECTOR_KEYS.contains(&key) {
+                        *found = (true, true);
+                    }
+                    if key == "_type" && nested == 6 {
+                        if text(reader.read_len("value string id")?) == "Ref" {
+                            *found = (true, true);
+                        }
+                    } else if !value(open, reader, nested, found)? {
+                        return Ok(false);
+                    }
+                }
+                return Ok(true);
+            }
+            _ => return Ok(false),
+        };
+        reader.read_bytes(fixed)?;
+        Ok(true)
+    }
+    let mut reader = BytecodeReader::new(body);
+    let mut row = 0;
+    for position in 0..values {
+        row = next_group_instance(row, reader.read_len("property instance index")?, position)?;
+        let found = rows
+            .get_mut(row)
+            .context("A value block gives a value to a row it does not hold")?;
+        if !value(open, &mut reader, kind, found)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 impl BlockStore<'static> {
     pub(crate) fn settle_ids_and_rows(
         self,

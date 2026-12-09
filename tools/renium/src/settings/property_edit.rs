@@ -164,13 +164,6 @@ impl<'a> RowBatches<'a> {
         Self::Blocks(Box::new(batches))
     }
 
-    pub(crate) fn structure(&self) -> Option<&[SettingsBytecodeInstance]> {
-        match self {
-            Self::Blocks(batches) => Some(batches.structure()),
-            Self::Columns(_) => None,
-        }
-    }
-
     pub(crate) fn into_block_store(self) -> Option<super::blocks::BlockStore<'a>> {
         match self {
             Self::Blocks(batches) => Some(batches.into_store()),

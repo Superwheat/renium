@@ -262,12 +262,16 @@ pub(crate) fn diff_v12_bulk_plain_properties(
             database,
             service,
         };
-        return diff_paired(
+        let outcome = diff_paired(
             &sides,
             (&topology.sibling_ordinals, &topology.package_root_of),
             &topology.package_root_of,
-        );
+        )?;
+        return Ok(with_rows(outcome, || {
+            [topology.rows.clone(), topology.rows.clone()]
+        }));
     }
+    let paired = crate::app::profile::span("bulk diff rows paired");
     let (desired_rows, observed_rows) =
         rayon::join(|| desired.structure(), || observed.structure());
     let (mut desired_rows, mut observed_rows) = (desired_rows?.instances, observed_rows?.instances);
@@ -294,10 +298,12 @@ pub(crate) fn diff_v12_bulk_plain_properties(
     ) else {
         return Ok(BulkDiffOutcome::Fallback);
     };
-    let (Some((ordinals, observed_packages, _)), Some((_, desired_packages, is_twin))) = (
-        compute_single_store_topology(&observed_rows),
-        compute_single_store_topology(&desired_rows),
-    ) else {
+    let (Some((ordinals, observed_packages, _)), Some((_, desired_packages, is_twin))) =
+        rayon::join(
+            || compute_single_store_topology(&observed_rows),
+            || compute_single_store_topology(&desired_rows),
+        )
+    else {
         log_fallback(service, format_args!("topology invalid"));
         return Ok(BulkDiffOutcome::Fallback);
     };
@@ -311,7 +317,9 @@ pub(crate) fn diff_v12_bulk_plain_properties(
         database,
         service,
     };
-    diff_paired(&sides, (&ordinals, &observed_packages), &desired_packages)
+    drop(paired);
+    let outcome = diff_paired(&sides, (&ordinals, &observed_packages), &desired_packages)?;
+    Ok(with_rows(outcome, || [desired_rows, observed_rows]))
 }
 
 type IdentifiedRows<'a> = (&'a [SettingsBytecodeInstance], &'a [Option<Box<str>>]);
@@ -368,6 +376,8 @@ fn pair_rows(
     for (row, instance) in observed.iter().enumerate().skip(1) {
         children.get_mut(instance.parent_index?)?.push(row);
     }
+    let mut keyed = vec![false; observed.len()];
+    let mut loose = false;
     let mut queue = std::collections::VecDeque::from([0_usize]);
     while let Some(parent) = queue.pop_front() {
         let desired_parent = obs_to_des[parent];
@@ -382,6 +392,11 @@ fn pair_rows(
                 ))
             {
                 obs_to_des[row] = list.pop_front();
+                keyed[row] = true;
+                loose |= keyed[parent]
+                    || observed_ids[row].is_some()
+                    || !list.is_empty()
+                    || obs_to_des[row].is_none_or(|partner| desired_ids[partner].is_some());
             } else if obs_to_des[row].is_some() && desired_parent.is_none() {
                 log_fallback(
                     service,
@@ -391,6 +406,21 @@ fn pair_rows(
             }
             queue.push_back(row);
         }
+    }
+    let same_tree = desired.len() == observed.len()
+        && observed.iter().enumerate().skip(1).all(|(row, instance)| {
+            obs_to_des[row].is_some_and(|partner| {
+                desired[partner].name == instance.name
+                    && desired[partner].parent_index
+                        == instance.parent_index.and_then(|parent| obs_to_des[parent])
+            })
+        });
+    if loose && !same_tree {
+        log_fallback(
+            service,
+            format_args!("row paired by place in a changed tree"),
+        );
+        return None;
     }
     let unpaired: AHashSet<(usize, &str)> = free
         .iter()
@@ -409,8 +439,8 @@ fn pair_rows(
     Some(obs_to_des)
 }
 
-fn diff_paired(
-    sides: &Sides<'_>,
+fn diff_paired<'a>(
+    sides: &Sides<'a>,
     (ordinals, observed_packages): (&[u32], &[Option<usize>]),
     desired_packages: &[Option<usize>],
 ) -> Result<BulkDiffOutcome> {
@@ -442,7 +472,11 @@ fn diff_paired(
         return Ok(BulkDiffOutcome::Fallback);
     }
 
-    let found = changed_rows(sides, &left_observed, |rows| compare(sides, rows))?;
+    let compared = crate::app::profile::span("bulk diff columns compared");
+    let found = changed_rows(sides, &left_observed, true, |columns| {
+        compare(sides, columns)
+    })?;
+    drop(compared);
     let mut edits = Vec::new();
     for unit in found {
         let Some((mut unit_edits, left)) = unit else {
@@ -457,6 +491,7 @@ fn diff_paired(
     left_desired.sort_unstable();
     left_desired.dedup();
     let build = |edits| {
+        let _built = crate::app::profile::span("bulk diff patch built");
         build_bulk_property_patch_with_rows(
             observed_rows,
             ordinals,
@@ -480,8 +515,8 @@ fn diff_paired(
         log_fallback(service, format_args!("extra rows exceed limit"));
         return Ok(BulkDiffOutcome::Fallback);
     }
-    let name_of = |row: &'_ SettingsBytecodeInstance| (row.parent_index, row.name.clone());
-    let mut names: AHashSet<(bool, Option<usize>, String)> = AHashSet::new();
+    let name_of = |row: &'a SettingsBytecodeInstance| (row.parent_index, row.name.as_str());
+    let mut names: AHashSet<(bool, Option<usize>, &str)> = AHashSet::new();
     for &d in &left_desired {
         let (parent, name) = name_of(&desired_rows[d]);
         names.insert((true, parent, name));
@@ -547,17 +582,31 @@ fn diff_paired(
         obs_to_des: (0..observed_rows.len())
             .map(|o| sides.desired_of(o))
             .collect(),
-        desired_skeleton: desired_rows.to_vec(),
-        observed_skeleton: observed_rows.to_vec(),
+        desired_skeleton: Vec::new(),
+        observed_skeleton: Vec::new(),
     })))
 }
 
-type RowPair = (usize, usize, DecodedRowValues, DecodedRowValues);
+fn with_rows(
+    mut outcome: BulkDiffOutcome,
+    rows: impl FnOnce() -> [Vec<SettingsBytecodeInstance>; 2],
+) -> BulkDiffOutcome {
+    if let BulkDiffOutcome::Hybrid(delta) = &mut outcome {
+        [delta.desired_skeleton, delta.observed_skeleton] = rows();
+    }
+    outcome
+}
+
+/// What the two stores hold for one instance under one name: its row in
+/// each, and its value in each that holds one.
+type Held = (usize, usize, Option<ExtractedValue>, Option<ExtractedValue>);
+type Column = (String, Vec<Held>);
 
 fn changed_rows<T: Send>(
     sides: &Sides<'_>,
     apart: &[bool],
-    unit: impl Fn(&[RowPair]) -> Result<T> + Sync,
+    plain: bool,
+    unit: impl Fn(&[Column]) -> Result<T> + Sync,
 ) -> Result<Vec<T>> {
     let desired_block: AHashMap<(usize, usize), usize> = (sides.desired.blocks.iter().enumerate())
         .map(|(index, block)| ((block.first, block.count), index))
@@ -592,20 +641,26 @@ fn changed_rows<T: Send>(
     );
     let mut found = aligned
         .par_iter()
-        .map(|&(d_block, o_block)| unit(&block_pairs(sides, d_block, o_block)?))
+        .map(|&blocks| unit(&block_columns(sides, blocks, plain)?))
         .collect::<Result<Vec<_>>>()?;
     for window in pairs.chunks(BLOCK_ROWS * 4) {
         let units = window.par_chunks(BLOCK_ROWS);
         found.extend(
             units
-                .map(|pairs| unit(&row_pairs(sides, pairs)?))
+                .map(|pairs| unit(&pair_columns(sides, pairs)?))
                 .collect::<Result<Vec<_>>>()?,
         );
     }
     Ok(found)
 }
 
-fn block_pairs(sides: &Sides<'_>, d_block: usize, o_block: usize) -> Result<Vec<RowPair>> {
+/// The columns that differ between a block and the one at its place, each
+/// with the cells either block holds.
+fn block_columns(
+    sides: &Sides<'_>,
+    (d_block, o_block): (usize, usize),
+    plain: bool,
+) -> Result<Vec<Column>> {
     let (d, o) = (
         &sides.desired.blocks[d_block],
         &sides.observed.blocks[o_block],
@@ -619,29 +674,194 @@ fn block_pairs(sides: &Sides<'_>, d_block: usize, o_block: usize) -> Result<Vec<
     }
     let open_d = sides.desired.open_block(d_block)?;
     let open_o = sides.observed.open_block(o_block)?;
-    let changed = changed_columns(sides, &open_d, &open_o)?;
+    let changed = changed_columns(
+        (sides.desired, &open_d),
+        (sides.observed, &open_o),
+        sides.remap(),
+        |_, _| false,
+    )?;
     if changed.is_empty() {
         return Ok(Vec::new());
     }
-    let rows = (d.first..d.first + d.count).collect::<Vec<_>>();
-    let desired = decoded(sides.desired, d_block, &open_d, &rows, Some(&changed), None)?;
-    let observed = decoded(
+    let mut desired = held_columns(sides.desired, (&open_d, d.count), &changed, plain, None)?;
+    let mut observed = held_columns(
         sides.observed,
-        o_block,
-        &open_o,
-        &rows,
-        Some(&changed),
+        (&open_o, o.count),
+        &changed,
+        plain,
         sides.remap(),
     )?;
-    Ok((rows.into_iter().zip(desired).zip(observed))
-        .map(|((row, d), o)| (row, row, d, o))
-        .collect())
+    let mut names = changed.into_iter().collect::<Vec<_>>();
+    names.sort_unstable();
+    let column = |name: String| {
+        let cells = joined(
+            desired.remove(&name).unwrap_or_default().into_iter(),
+            observed.remove(&name).unwrap_or_default().into_iter(),
+        );
+        let cells =
+            cells.map(|(row, desired, observed)| (d.first + row, o.first + row, desired, observed));
+        let cells = cells.collect();
+        (name, cells)
+    };
+    Ok(names.into_iter().map(column).collect())
 }
 
-fn changed_columns(
-    sides: &Sides<'_>,
-    open_d: &OpenBlock,
-    open_o: &OpenBlock,
+/// The values a block holds under the names `changed`, by name and row: as a
+/// typed column carries them where `plain` and the group is of such a kind,
+/// as a document holds them otherwise, a pool entry as its marker.
+fn held_columns(
+    store: &BlockStore<'_>,
+    (open, rows): (&OpenBlock, usize),
+    changed: &AHashSet<String>,
+    plain: bool,
+    remap: Option<&[Option<usize>]>,
+) -> Result<AHashMap<String, Vec<(usize, ExtractedValue)>>> {
+    let names = block_property_names(store, open)?;
+    let budget = store.budget.not_holding();
+    let has_pool = open.pool_entries().next().is_some();
+    let key_text = |hash: [u8; 16], key: bool| match key {
+        true => store.pool_text(&hash).map(Some),
+        false => Ok(None),
+    };
+    let mut marked: Option<Vec<Cow<'_, str>>> = None;
+    let mut out: AHashMap<String, Vec<(usize, ExtractedValue)>> = AHashMap::new();
+    let mut groups = BytecodeReader::new(&open.content[open.rest..]);
+    for (name, kind, count, body) in read_settings_property_groups(&mut groups, &names)? {
+        if !changed.contains(name) {
+            continue;
+        }
+        let typed = plain
+            && !matches!(
+                name.as_str(),
+                UNIQUE_ID | "CurrentCamera" | "Attributes" | "Tags" | "Source" | "LinkedSource"
+            );
+        let cells = out.entry(name.clone()).or_default();
+        if typed && let Some(values) = plain_group(open, (kind, count, body), rows)? {
+            cells.extend(values);
+            continue;
+        }
+        let marked = marked.get_or_insert_with(|| {
+            (open.strings.iter())
+                .map(|string| match string {
+                    BlockString::Own(text) => Cow::Borrowed(text.as_str()),
+                    BlockString::Pool(entry) => Cow::Owned(marker(&store.hashes[*entry])),
+                })
+                .collect()
+        });
+        let strings = marked.iter().map(Cow::as_ref).collect::<Vec<_>>();
+        let scope = ValueScope::from_borrowed(&strings, store.rows, &budget, None);
+        let entries = decode_property_group_body_filtered(
+            body,
+            name,
+            kind,
+            count,
+            scope,
+            Some(rows),
+            |_| true,
+        )?;
+        for entry in entries {
+            let (row, mut value) = match entry {
+                DecodedGroupEntry::Property(row, value) => (row, value),
+                DecodedGroupEntry::Attributes(_, attributes) if attributes.is_empty() => continue,
+                DecodedGroupEntry::Attributes(row, attributes) => (row, Value::Object(attributes)),
+            };
+            if has_pool {
+                unmark_value(&mut value, &key_text)?;
+            }
+            if let Some(remap) = remap {
+                remap_ref_indices_in_value(&mut value, remap);
+            }
+            cells.push((row, ExtractedValue::Json(value)));
+        }
+    }
+    for cells in out.values_mut() {
+        if !cells.is_sorted_by(|before, after| before.0 < after.0) {
+            cells.sort_by_key(|(row, _)| *row);
+            cells.reverse();
+            cells.dedup_by_key(|(row, _)| *row);
+            cells.reverse();
+        }
+    }
+    Ok(out)
+}
+
+/// The values of a property group as a typed column carries them, by row:
+/// none where the group holds a kind or a value no typed column carries.
+fn plain_group(
+    open: &OpenBlock,
+    (kind, count, body): (u8, usize, &[u8]),
+    rows: usize,
+) -> Result<Option<Vec<(usize, ExtractedValue)>>> {
+    if !matches!(kind, 1..=6 | 12 | 15 | 16 | 19 | 20) {
+        return Ok(None);
+    }
+    let own = |id: usize| match open.strings.get(id) {
+        Some(BlockString::Own(text)) => Some(text.clone()),
+        _ => None,
+    };
+    let mut out = Vec::with_capacity(count);
+    let mut reader = BytecodeReader::new(body);
+    let rotations = decode_cframe_group_header(kind, &mut reader)?;
+    let mut row = 0;
+    for position in 0..count {
+        row = next_group_instance(row, reader.read_len("property instance index")?, position)?;
+        anyhow::ensure!(
+            row < rows,
+            "A value block gives a value to a row it does not hold"
+        );
+        let value = match (kind, &rotations) {
+            (1 | 2, _) => ExtractedValue::Bool(kind == 2),
+            (3, _) => ExtractedValue::Int(unzigzag_i64(reader.read_var_u64()?)),
+            (4, _) => match i64::try_from(reader.read_var_u64()?) {
+                Ok(value) => ExtractedValue::Int(value),
+                Err(_) => return Ok(None),
+            },
+            (5, _) => ExtractedValue::F64(f64::from_le_bytes(reader.read_bytes(8)?.try_into()?)),
+            (20, _) => ExtractedValue::F64(floats::<1>(reader.read_bytes(4)?)[0].into()),
+            (12, _) => ExtractedValue::Vec3(floats(reader.read_bytes(12)?)),
+            (15, _) => ExtractedValue::Color3(floats(reader.read_bytes(12)?)),
+            (16, CFrameGroupDecoder::Inline) => {
+                ExtractedValue::CFrame(floats(reader.read_bytes(48)?))
+            }
+            (16, CFrameGroupDecoder::RotationTable(table)) => {
+                let position: [f32; 3] = floats(reader.read_bytes(12)?);
+                let rotation = table
+                    .get(reader.read_len("CFrame rotation index")?)
+                    .context("Invalid CFrame rotation index")?;
+                ExtractedValue::CFrame(std::array::from_fn(|at| match at {
+                    0..3 => position[at],
+                    _ => rotation[at - 3] as f32,
+                }))
+            }
+            (6 | 19, _) => match own(reader.read_len("string id")?) {
+                Some(text) if kind == 6 => ExtractedValue::String(text),
+                Some(text) => ExtractedValue::EnumItem(text),
+                None => return Ok(None),
+            },
+            _ => return Ok(None),
+        };
+        let finite = match &value {
+            ExtractedValue::F64(value) => value.is_finite(),
+            ExtractedValue::Vec3(value) | ExtractedValue::Color3(value) => {
+                value.iter().all(|part| part.is_finite())
+            }
+            ExtractedValue::CFrame(value) => value.iter().all(|part| part.is_finite()),
+            _ => true,
+        };
+        if !finite {
+            return Ok(None);
+        }
+        out.push((row, value));
+    }
+    reader.finish()?;
+    Ok(Some(out))
+}
+
+pub(super) fn changed_columns(
+    (desired, open_d): (&BlockStore<'_>, &OpenBlock),
+    (observed, open_o): (&BlockStore<'_>, &OpenBlock),
+    remap: Option<&[Option<usize>]>,
+    mut also: impl FnMut(&str, u8) -> bool,
 ) -> Result<AHashSet<String>> {
     type Groups<'a> = AHashMap<&'a str, Vec<(u8, usize, &'a [u8])>>;
     fn groups<'a>(open: &'a OpenBlock, names: &'a [String]) -> Result<Groups<'a>> {
@@ -656,29 +876,138 @@ fn changed_columns(
         reader.finish()?;
         Ok(by_name)
     }
-    let text = |store: &BlockStore<'_>, string: &BlockString| match string {
-        BlockString::Own(text) => (text.clone(), [0; 16]),
-        BlockString::Pool(entry) => (String::new(), store.hashes[*entry]),
-    };
+    fn key<'a>(store: &BlockStore<'_>, string: &'a BlockString) -> Result<&'a str, [u8; 16]> {
+        match string {
+            BlockString::Own(text) => Ok(text),
+            BlockString::Pool(entry) => Err(store.hashes[*entry]),
+        }
+    }
     let same_strings = open_d.strings.len() == open_o.strings.len()
         && (open_d.strings.iter().zip(&open_o.strings))
-            .all(|(d, o)| text(sides.desired, d) == text(sides.observed, o));
-    let same_rows = sides.obs_to_des.is_empty();
-    let d_names = block_property_names(sides.desired, open_d)?;
-    let o_names = block_property_names(sides.observed, open_o)?;
-    let (d, o) = (groups(open_d, &d_names)?, groups(open_o, &o_names)?);
-    let told_by_bytes = |kind: u8| match kind {
-        7 | 8 | 10 | 17 => same_strings && same_rows,
-        6 | 19 | 22 => same_strings,
-        _ => true,
+            .all(|(d, o)| key(desired, d) == key(observed, o));
+    let known = vec![std::cell::Cell::new(usize::MAX); open_d.strings.len()];
+    let same = |kind: u8, d: usize, o: usize| {
+        if kind == 17 {
+            return remap.map_or(d == o, |remap| remap.get(o) == Some(&Some(d)));
+        }
+        let Some(known) = known.get(d) else {
+            return false;
+        };
+        let moved = kind == 8
+            && remap.is_some()
+            && !matches!(&open_d.strings[d], BlockString::Own(key) if key != "instanceIndex");
+        let same = !moved && known.get() == o
+            || !moved
+                && (open_o.strings.get(o))
+                    .is_some_and(|other| key(desired, &open_d.strings[d]) == key(observed, other));
+        known.set(if same { o } else { known.get() });
+        same
     };
-    Ok(d.keys()
-        .chain(o.keys())
-        .filter(|name| {
-            d.get(*name) != o.get(*name) || d[*name].iter().any(|(kind, ..)| !told_by_bytes(*kind))
-        })
-        .map(|name| name.to_string())
-        .collect())
+    let same_group = |d: &(u8, usize, &[u8]), o: &(u8, usize, &[u8])| {
+        let (by_rows, by_strings) = (
+            remap.is_some() && matches!(d.0, 7 | 8 | 17),
+            matches!(d.0, 6..=8 | 19 | 22),
+        );
+        if d.0 == 10 && (remap.is_some() || !same_strings) || (d.0, d.1) != (o.0, o.1) {
+            return Ok(false);
+        }
+        if !by_rows && (same_strings || !by_strings) {
+            return Ok(d.2 == o.2);
+        }
+        let (mut d_reader, mut o_reader) = (BytecodeReader::new(d.2), BytecodeReader::new(o.2));
+        let (mut d_target, mut o_target) = (0, 0);
+        for _ in 0..d.1 {
+            if d_reader.read_len("property instance index")?
+                != o_reader.read_len("property instance index")?
+            {
+                return Ok(false);
+            }
+            let alike = if d.0 == 17 {
+                same(
+                    17,
+                    decode_resolved_ref_target(&mut d_reader, desired.rows, &mut d_target)?,
+                    decode_resolved_ref_target(&mut o_reader, observed.rows, &mut o_target)?,
+                )
+            } else {
+                same_value((&mut d_reader, &mut o_reader), d.0, &same)?
+            };
+            if !alike {
+                return Ok(false);
+            }
+        }
+        anyhow::Ok(true)
+    };
+    let d_names = block_property_names(desired, open_d)?;
+    let o_names = block_property_names(observed, open_o)?;
+    let (d, o) = (groups(open_d, &d_names)?, groups(open_o, &o_names)?);
+    let mut changed = AHashSet::new();
+    for name in d.keys().chain(o.keys()) {
+        let mut same = d.get(name).map(Vec::len) == o.get(name).map(Vec::len);
+        for (d, o) in (d.get(name).into_iter().flatten()).zip(o.get(name).into_iter().flatten()) {
+            same = same && same_group(d, o)? && !also(name, d.0);
+        }
+        if !same {
+            changed.insert(name.to_string());
+        }
+    }
+    Ok(changed)
+}
+
+/// Whether the next value of kind `kind` is the same in both readers, where
+/// `same` says whether an id of the first reader's block and one of the
+/// second's mean one thing: a text for kind 6, the key of an object for kind
+/// 8, a row for kind 17. False also where the two cannot be told alike this
+/// way.
+fn same_value(
+    (d, o): (&mut BytecodeReader<'_>, &mut BytecodeReader<'_>),
+    kind: u8,
+    same: &impl Fn(u8, usize, usize) -> bool,
+) -> Result<bool> {
+    let id = |kind: u8, d: &mut BytecodeReader<'_>, o: &mut BytecodeReader<'_>| {
+        anyhow::Ok(same(kind, d.read_len("id")?, o.read_len("id")?))
+    };
+    let fixed = match kind {
+        0..=2 => Some(0),
+        20 => Some(4),
+        5 | 11 | 13 => Some(8),
+        12 | 15 => Some(12),
+        14 | 18 => Some(16),
+        16 => Some(48),
+        9 | 21 => {
+            let len = d.read_len("numeric array length")?;
+            if len != o.read_len("numeric array length")? {
+                return Ok(false);
+            }
+            Some(len * if kind == 9 { 8 } else { 4 })
+        }
+        _ => None,
+    };
+    Ok(match (kind, fixed) {
+        (_, Some(len)) => d.read_bytes(len)? == o.read_bytes(len)?,
+        (3 | 4, _) => d.read_var_u64()? == o.read_var_u64()?,
+        (17, _) => id(17, d, o)?,
+        (6 | 19, _) => id(6, d, o)?,
+        (22, _) => id(6, d, o)? && id(6, d, o)?,
+        (7 | 8, _) => {
+            let len = d.read_len("collection length")?;
+            if len != o.read_len("collection length")? {
+                return Ok(false);
+            }
+            for _ in 0..len {
+                if kind == 8 && !id(8, d, o)? {
+                    return Ok(false);
+                }
+                let nested = d.read_u8().context("Missing value kind")?;
+                if nested != o.read_u8().context("Missing value kind")?
+                    || !same_value((d, o), nested, same)?
+                {
+                    return Ok(false);
+                }
+            }
+            true
+        }
+        _ => false,
+    })
 }
 
 fn decoded(
@@ -686,7 +1015,7 @@ fn decoded(
     block: usize,
     open: &OpenBlock,
     rows: &[usize],
-    columns: Option<&AHashSet<String>>,
+    groups: &(dyn Fn(&str, u8) -> bool + Sync),
     remap: Option<&[Option<usize>]>,
 ) -> Result<Vec<DecodedRowValues>> {
     let (first, count) = (store.blocks[block].first, store.blocks[block].count);
@@ -697,7 +1026,7 @@ fn decoded(
         open,
         &mut values,
         |local| rows.len() == count || rows.binary_search(&(first + local)).is_ok(),
-        |name, _| columns.is_none_or(|columns| columns.contains(name)),
+        groups,
         Texts::Marked,
     )?;
     Ok(rows
@@ -714,7 +1043,9 @@ fn decoded(
         .collect())
 }
 
-fn row_pairs(sides: &Sides<'_>, pairs: &[(usize, usize)]) -> Result<Vec<RowPair>> {
+/// The columns of instances that stand at other rows in the two stores, each
+/// instance read whole.
+fn pair_columns(sides: &Sides<'_>, pairs: &[(usize, usize)]) -> Result<Vec<Column>> {
     let read = |store: &BlockStore<'_>, rows: Vec<usize>, remap: Option<&[Option<usize>]>| {
         let mut by_block: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
         for row in rows {
@@ -724,7 +1055,7 @@ fn row_pairs(sides: &Sides<'_>, pairs: &[(usize, usize)]) -> Result<Vec<RowPair>
         for (block, mut rows) in by_block {
             rows.sort_unstable();
             let open = store.open_block(block)?;
-            let values = decoded(store, block, &open, &rows, None, remap)?;
+            let values = decoded(store, block, &open, &rows, &|_, _| true, remap)?;
             table.extend(rows.into_iter().zip(values));
         }
         anyhow::Ok(table)
@@ -739,61 +1070,86 @@ fn row_pairs(sides: &Sides<'_>, pairs: &[(usize, usize)]) -> Result<Vec<RowPair>
         pairs.iter().map(|pair| pair.1).collect(),
         sides.remap(),
     )?;
-    Ok((pairs.iter())
-        .filter_map(|&(d, o)| Some((d, o, desired.remove(&d)?, observed.remove(&o)?)))
-        .collect())
+    let mut columns: BTreeMap<String, Vec<Held>> = BTreeMap::new();
+    for &(d, o) in pairs {
+        let (Some(desired), Some(observed)) = (desired.remove(&d), observed.remove(&o)) else {
+            continue;
+        };
+        let fields = |values: DecodedRowValues| {
+            let attributes = (!values.attributes.is_empty())
+                .then(|| ("Attributes".to_string(), Value::Object(values.attributes)));
+            (values.properties.into_iter().chain(attributes))
+                .map(|(name, value)| (name, ExtractedValue::Json(value)))
+        };
+        let mut cells: BTreeMap<String, (Option<ExtractedValue>, Option<ExtractedValue>)> =
+            BTreeMap::new();
+        for (name, value) in fields(desired) {
+            cells.entry(name).or_default().0 = Some(value);
+        }
+        for (name, value) in fields(observed) {
+            cells.entry(name).or_default().1 = Some(value);
+        }
+        for (name, (desired, observed)) in cells {
+            columns
+                .entry(name)
+                .or_default()
+                .push((d, o, desired, observed));
+        }
+    }
+    Ok(columns.into_iter().collect())
 }
 
-fn compare(sides: &Sides<'_>, rows: &[RowPair]) -> Result<Option<Found>> {
+fn compare(sides: &Sides<'_>, columns: &[Column]) -> Result<Option<Found>> {
+    use ExtractedValue::Json;
     let mut cells = Cells::new(sides.database, sides.service);
     let (mut edits, mut left) = (Vec::new(), Vec::new());
-    for (d_row, o_row, desired, observed) in rows {
-        let (d_row, o_row) = (*d_row, *o_row);
-        let instance = &sides.desired_rows[d_row];
-        let class = instance.class_name.as_str();
-        if class == "PackageLink" {
-            continue;
-        }
-        fn attributes(values: &DecodedRowValues) -> Option<&serde_json::Map<String, Value>> {
-            (!values.attributes.is_empty()).then_some(&values.attributes)
-        }
-        let Some(mut is_left) = attribute_edits(
-            (instance, sides.service, o_row),
-            attributes(desired),
-            attributes(observed),
-            &mut edits,
-        ) else {
-            return Ok(None);
-        };
-        if sides.is_twin[d_row]
-            && desired.properties.get(UNIQUE_ID) != observed.properties.get(UNIQUE_ID)
-        {
-            log_fallback(
-                sides.service,
-                format_args!("UniqueId differs on a same-named sibling, row {d_row}"),
-            );
-            return Ok(None);
-        }
-        for (name, d, o) in joined(by_name(desired), by_name(observed)) {
-            if name == UNIQUE_ID {
+    for (name, column) in columns {
+        for (d_row, o_row, desired, observed) in column {
+            let (d_row, o_row) = (*d_row, *o_row);
+            let instance = &sides.desired_rows[d_row];
+            let class = instance.class_name.as_str();
+            if class == "PackageLink" {
                 continue;
             }
-            if name == "CurrentCamera" && sides.service == "Workspace" && d_row == 0 {
-                is_left |= d != o && d.is_some() && o.is_some();
-            } else if name == "Tags" {
-                is_left |= tag_edits(class, o_row, d, o, &mut edits);
-            } else {
-                match cells.cell(class, name, d, o) {
-                    Cell::Same => {}
-                    Cell::Extra => is_left = true,
-                    Cell::Write(value) => {
-                        edits.push(BulkEdit::Property(o_row, name.to_string(), value));
+            let cell = if matches!(desired, Some(Json(_))) || matches!(observed, Some(Json(_))) {
+                let d = desired.as_ref().map(ExtractedValue::as_json);
+                let o = observed.as_ref().map(ExtractedValue::as_json);
+                let (d, o) = (d.as_deref(), o.as_deref());
+                let extra_if = |extra: bool| if extra { Cell::Extra } else { Cell::Same };
+                match name.as_str() {
+                    UNIQUE_ID if sides.is_twin[d_row] && d != o => {
+                        log_fallback(
+                            sides.service,
+                            format_args!("UniqueId differs on a same-named sibling, row {d_row}"),
+                        );
+                        return Ok(None);
                     }
+                    UNIQUE_ID => Cell::Same,
+                    "Attributes" if [d, o].into_iter().flatten().all(Value::is_object) => {
+                        let Some(extra) = attribute_edits(
+                            (instance, sides.service, o_row),
+                            d.and_then(Value::as_object),
+                            o.and_then(Value::as_object),
+                            &mut edits,
+                        ) else {
+                            return Ok(None);
+                        };
+                        extra_if(extra)
+                    }
+                    "CurrentCamera" if sides.service == "Workspace" && d_row == 0 => {
+                        extra_if(d != o && d.is_some() && o.is_some())
+                    }
+                    "Tags" => extra_if(tag_edits(class, o_row, d, o, &mut edits)),
+                    _ => cells.cell(class, name, d, o),
                 }
+            } else {
+                cells.plain(class, name, desired.as_ref(), observed.as_ref())
+            };
+            match cell {
+                Cell::Same => {}
+                Cell::Extra => left.push((d_row, o_row)),
+                Cell::Write(value) => edits.push(BulkEdit::Property(o_row, name.clone(), value)),
             }
-        }
-        if is_left {
-            left.push((d_row, o_row));
         }
     }
     Ok(Some((edits, left)))
@@ -837,22 +1193,24 @@ pub(crate) fn matching_rows_by_column_hash_stores(
             _ => false,
         }
     }
-    let differs = |(d_row, _, d, o): &RowPair| {
-        fn plain(values: &DecodedRowValues) -> impl Iterator<Item = (&String, &Value)> + Clone {
-            (values.properties.iter()).filter(|(name, _)| name.as_str() != UNIQUE_ID)
+    let unequal = changed_rows(&sides, &[], false, |columns| {
+        let mut rows = Vec::new();
+        for (name, cells) in columns {
+            for (d_row, _, d, o) in cells {
+                let d = d.as_ref().map(ExtractedValue::as_json);
+                let o = o.as_ref().map(ExtractedValue::as_json);
+                let differs = match (name.as_str(), d.as_deref()) {
+                    (UNIQUE_ID, d) => by_order[*d_row] && o.is_some() && d.is_none(),
+                    (_, d) if d != o.as_deref() => true,
+                    ("Attributes", Some(Value::Object(held))) => held.values().any(unsettled),
+                    (_, d) => d.is_some_and(unsettled),
+                };
+                if differs {
+                    rows.push(*d_row);
+                }
+            }
         }
-        let has_id = |values: &DecodedRowValues| values.properties.contains_key(UNIQUE_ID);
-        d.attributes != o.attributes
-            || !plain(d).eq(plain(o))
-            || (plain(d).map(|(_, value)| value))
-                .chain(d.attributes.values())
-                .any(unsettled)
-            || by_order[*d_row] && has_id(o) && !has_id(d)
-    };
-    let unequal = changed_rows(&sides, &[], |rows| {
-        Ok((rows.iter().filter(|row| differs(row)))
-            .map(|row| row.0)
-            .collect::<Vec<_>>())
+        Ok(rows)
     })?;
     let mut matched = (0..count)
         .map(|d| {
@@ -885,12 +1243,13 @@ enum Cell {
 enum Absent {
     Unknown,
     Unresolved,
-    Default(Value),
+    Default(Value, ExtractedValue),
 }
 
 struct Cells<'d, 'k> {
     database: &'d ReflectionDatabase<'d>,
     service: &'k str,
+    kinds: AHashMap<(&'k str, &'k str), (Option<RbxVariantType>, bool)>,
     absent: AHashMap<(&'k str, &'k str), Absent>,
     eligible: AHashMap<(&'k str, &'k str), bool>,
 }
@@ -900,6 +1259,7 @@ impl<'d, 'k> Cells<'d, 'k> {
         Self {
             database,
             service,
+            kinds: AHashMap::new(),
             absent: AHashMap::new(),
             eligible: AHashMap::new(),
         }
@@ -926,7 +1286,7 @@ impl<'d, 'k> Cells<'d, 'k> {
             None => match self.absent(class, prop) {
                 Absent::Unknown => return Cell::Same,
                 Absent::Unresolved => None,
-                Absent::Default(default) => {
+                Absent::Default(default, _) => {
                     if reconciliation_property_values_equal(class, prop, Some(default), o) {
                         return Cell::Same;
                     }
@@ -934,14 +1294,67 @@ impl<'d, 'k> Cells<'d, 'k> {
                 }
             },
         };
+        self.write(class, prop, target.map(ExtractedValue::from_json))
+    }
+
+    /// `cell` of two plain values, compared as the values they are.
+    fn plain(
+        &mut self,
+        class: &'k str,
+        prop: &'k str,
+        d: Option<&ExtractedValue>,
+        o: Option<&ExtractedValue>,
+    ) -> Cell {
+        if reconciliation_property_is_derived(prop) || class == "PackageLink" {
+            return Cell::Same;
+        }
+        let database = self.database;
+        let (kind, byte_color) = *self.kinds.entry((class, prop)).or_insert_with(|| {
+            match crate::rbx::encode::rbx_model_property_descriptor(database, class, prop)
+                .map(|descriptor| &descriptor.data_type)
+            {
+                Some(RbxDataType::Value(kind)) => {
+                    (Some(*kind), *kind == RbxVariantType::Color3uint8)
+                }
+                _ => (None, false),
+            }
+        });
+        let same = |a: &ExtractedValue, b: &ExtractedValue| a.matches(b, kind, byte_color);
+        if let (Some(d), Some(o)) = (d, o) {
+            let json = || {
+                let (d, o) = (d.clone().into_json(), o.clone().into_json());
+                reconciliation_property_values_equal(class, prop, Some(&d), Some(&o))
+            };
+            if same(d, o).unwrap_or_else(json) {
+                return Cell::Same;
+            }
+        }
+        let target = match (d, self.absent(class, prop)) {
+            (Some(d), Absent::Default(_, default))
+                if o.is_none() && same(d, default) == Some(true) =>
+            {
+                return Cell::Same;
+            }
+            (Some(d), _) => Some(d.clone()),
+            (None, Absent::Unknown) => return Cell::Same,
+            (None, Absent::Unresolved) => None,
+            (None, Absent::Default(_, default)) => {
+                if o.is_none_or(|o| same(default, o) == Some(true)) {
+                    return Cell::Same;
+                }
+                Some(default.clone())
+            }
+        };
+        self.write(class, prop, target)
+    }
+
+    fn write(&mut self, class: &'k str, prop: &'k str, target: Option<ExtractedValue>) -> Cell {
         let (database, service) = (self.database, self.service);
         let eligible = *self.eligible.entry((class, prop)).or_insert_with(|| {
             is_bulk_plain_property_class_eligible(database, service, class, prop)
         });
         match target {
-            Some(target) if class != "Camera" && eligible => {
-                Cell::Write(ExtractedValue::from_json(target))
-            }
+            Some(target) if class != "Camera" && eligible => Cell::Write(target),
             _ => Cell::Extra,
         }
     }
@@ -960,7 +1373,8 @@ impl<'d, 'k> Cells<'d, 'k> {
                 Some(default)
                     if reconciliation_property_values_equal(class, prop, None, Some(&default)) =>
                 {
-                    Absent::Default(default)
+                    let plain = ExtractedValue::from_json(default.clone());
+                    Absent::Default(default, plain)
                 }
                 _ => Absent::Unresolved,
             }
@@ -986,13 +1400,6 @@ fn joined<K: Ord + Copy, T>(
         let key = d.as_ref().or(o.as_ref())?.0;
         Some((key, d.map(|(_, value)| value), o.map(|(_, value)| value)))
     })
-}
-
-fn by_name(values: &DecodedRowValues) -> impl Iterator<Item = (&str, &Value)> {
-    values
-        .properties
-        .iter()
-        .map(|(name, value)| (name.as_str(), value))
 }
 
 fn is_bulk_attribute_value_eligible(value: &Value) -> bool {
@@ -1375,7 +1782,10 @@ fn build_bulk_property_patch_with_rows<'a>(
     ))
 }
 
-fn block_property_names<'a>(store: &'a BlockStore<'_>, open: &'a OpenBlock) -> Result<Vec<String>> {
+pub(super) fn block_property_names<'a>(
+    store: &'a BlockStore<'_>,
+    open: &'a OpenBlock,
+) -> Result<Vec<String>> {
     let pooled = open
         .properties
         .iter()
@@ -1627,6 +2037,56 @@ pub(crate) enum BulkExtractOutcome {
 }
 
 impl ExtractedValue {
+    fn as_json(&self) -> Cow<'_, Value> {
+        match self {
+            ExtractedValue::Json(value) => Cow::Borrowed(value),
+            other => Cow::Owned(other.clone().into_json()),
+        }
+    }
+
+    /// Whether a push holds the two for one value of a property of type
+    /// `kind`; none where they are of two kinds.
+    fn matches(
+        &self,
+        other: &Self,
+        kind: Option<RbxVariantType>,
+        byte_color: bool,
+    ) -> Option<bool> {
+        use crate::settings::equivalence::{cframes_match_reconciliation, f32_values_match};
+        let single = kind == Some(RbxVariantType::Float32);
+        let floats = |x: &[f32], y: &[f32]| {
+            (x.iter().zip(y)).all(|(x, y)| f32_values_match((*x).into(), (*y).into()))
+        };
+        let whole = |int: i64, float: f64| {
+            float.fract() == 0.0
+                && (-(2f64.powi(63))..2f64.powi(63)).contains(&float)
+                && float as i64 == int
+        };
+        Some(match (self, other) {
+            (Self::Bool(x), Self::Bool(y)) => x == y,
+            (Self::Int(x), Self::Int(y)) => x == y,
+            (Self::F64(x), Self::F64(y)) if single => f32_values_match(*x, *y),
+            (Self::F64(x), Self::F64(y)) => x == y,
+            (Self::Int(x), Self::F64(y)) | (Self::F64(y), Self::Int(x)) if single => {
+                f32_values_match(*x as f64, *y)
+            }
+            (Self::Int(x), Self::F64(y)) | (Self::F64(y), Self::Int(x)) => whole(*x, *y),
+            (Self::String(x), Self::String(y)) | (Self::EnumItem(x), Self::EnumItem(y)) => {
+                return (x == y).then_some(true);
+            }
+            (Self::Vec3(x), Self::Vec3(y)) => floats(x, y),
+            (Self::Color3(x), Self::Color3(y)) if byte_color => {
+                let byte = |part: &f32| (part.clamp(0.0, 1.0) * 255.0).round() as u8;
+                x.iter().map(byte).eq(y.iter().map(byte))
+            }
+            (Self::Color3(x), Self::Color3(y)) => floats(x, y),
+            (Self::CFrame(x), Self::CFrame(y)) => {
+                cframes_match_reconciliation(&x.map(f64::from), &y.map(f64::from))
+            }
+            _ => return None,
+        })
+    }
+
     fn from_json(val: Value) -> Self {
         match &val {
             Value::Bool(b) => Self::Bool(*b),
@@ -2168,9 +2628,7 @@ pub(crate) fn extract_v12_bulk_properties_for_classes(
                                 && is_bulk_plain_value_eligible(&value))
                             .then(|| ExtractedValue::from_json(value)),
                             None => match cells.absent(class, name) {
-                                Absent::Default(value) => {
-                                    Some(ExtractedValue::from_json(value.clone()))
-                                }
+                                Absent::Default(_, value) => Some(value.clone()),
                                 _ => None,
                             },
                         };

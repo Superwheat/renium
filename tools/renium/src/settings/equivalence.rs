@@ -2559,67 +2559,17 @@ pub(crate) fn match_block_stores_compact(
     match_opened_block_stores_compact(&ref_store, &obs_store)
 }
 
-/// Whether a pull holds the values of the observed instance for the stored
-/// one's, for two instances that stand at one position under one id, name,
-/// class and parent: first as the two hold them, which is how the alignment
-/// compares instances by their places, then under the names their
-/// properties go by today, which is how it compares what it aligned. Their
-/// UniqueIds are the caller's to compare. `None` where an enum item gains
-/// its type, which takes the whole documents to say.
-/// Cached reflection default value for one-sided (default-elided) property comparison.
-#[derive(Clone)]
-pub(crate) enum FastDefaultVal {
-    Bool(bool),
-    Number { value: f64, uses_f32: bool },
-    Str(String),
-    Enum(String),
-    Vec2([f32; 2]),
-    Vec3([f32; 3]),
-    UDim([f32; 2]),
-    UDim2([f32; 4]),
-    Color3([f32; 3]),
-    Rect([f32; 4]),
-    CFrame([f64; 12]),
-    Other,
-}
-
-/// How a property present on only one side (stored or captured) affects reconciliation.
-#[derive(Clone)]
-pub(crate) enum OneSidedRule {
-    /// Engine state or unknown when absent: one-sided presence is ignored.
-    Ignored,
-    /// Property has a reflection default value (or `BaseScript.Enabled = true`).
-    Default(FastDefaultVal),
-    /// Property is compared when one-sided and has no reflection default.
-    NoDefault,
-}
-
-/// How `canonicalize_instances` affects a property on a given class.
-#[derive(Clone, Copy)]
-pub(crate) enum PropertyCanonical<'db> {
-    /// Property is not renamed, migrated, or content-URI-aliased.
-    Unchanged,
-    /// Property is renamed to a single canonical name (which itself is not migrated).
-    Renamed(&'db str),
-    /// Property is migrated to one or more canonical replacement names (or `BaseScript.Disabled` -> `Enabled`).
-    Migrated(&'db [&'db str]),
-    /// Chained rename+migration or missing reflection DB: fall back.
-    Complex,
-}
-
-struct ClassCacheEntry<'db> {
-    is_base_script: bool,
-    modern_uri: Option<(&'static str, &'static str)>,
-    canonical: AHashMap<String, PropertyCanonical<'db>>,
-    one_sided: AHashMap<String, OneSidedRule>,
-    uses_f32: AHashMap<String, bool>,
-}
-
-/// Per-worker cache for property canonicalization, default-elision, and f32 tolerance checks.
-/// Avoids cloning instances and repeating reflection database lookups across thousands of rows.
+/// What `canonicalize_instances` does to the properties of each class, kept
+/// by a worker that compares many instances.
 pub(crate) struct CanonicalizeCache<'db> {
     database: Option<&'db rbx_reflection::ReflectionDatabase<'db>>,
-    classes: AHashMap<String, ClassCacheEntry<'db>>,
+    classes: AHashMap<String, ClassCacheEntry>,
+}
+
+struct ClassCacheEntry {
+    is_base_script: bool,
+    uri: Option<(&'static str, &'static str)>,
+    rewritten: AHashMap<String, (bool, Vec<String>)>,
 }
 
 impl<'db> CanonicalizeCache<'db> {
@@ -2630,242 +2580,81 @@ impl<'db> CanonicalizeCache<'db> {
         }
     }
 
-    fn class_entry(&mut self, class_name: &str) -> Option<&mut ClassCacheEntry<'db>> {
-        let database = self.database?;
+    fn class(&mut self, class_name: &str) -> &mut ClassCacheEntry {
         if !self.classes.contains_key(class_name) {
-            let is_base_script =
-                crate::rbx::decode::rbx_reflection_class_is_a(database, class_name, "BaseScript");
-            let modern_uri = match class_name {
-                class if crate::roblox::schema::has_protected_texture_pack(class) => {
-                    Some(("TexturePackContent", "TexturePack"))
-                }
-                "PartOperation" | "UnionOperation" | "NegateOperation" | "IntersectOperation" => {
-                    Some(("Content", "AssetId"))
-                }
-                "Shirt" => Some(("ShirtTemplateContent", "ShirtTemplate")),
-                "Pants" => Some(("PantsTemplateContent", "PantsTemplate")),
-                _ => None,
+            let entry = ClassCacheEntry {
+                is_base_script: self.database.is_some_and(|database| {
+                    crate::rbx::decode::rbx_reflection_class_is_a(
+                        database,
+                        class_name,
+                        "BaseScript",
+                    )
+                }),
+                uri: content_uri_alias(class_name),
+                rewritten: AHashMap::new(),
             };
-            self.classes.insert(
-                class_name.to_string(),
-                ClassCacheEntry {
-                    is_base_script,
-                    modern_uri,
-                    canonical: AHashMap::new(),
-                    one_sided: AHashMap::new(),
-                    uses_f32: AHashMap::new(),
-                },
-            );
+            self.classes.insert(class_name.to_string(), entry);
         }
-        self.classes.get_mut(class_name)
+        self.classes.get_mut(class_name).expect("inserted above")
     }
 
-    pub(crate) fn property_canonical(
-        &mut self,
-        class_name: &str,
-        name: &str,
-    ) -> PropertyCanonical<'db> {
-        let Some(database) = self.database else {
-            return PropertyCanonical::Complex;
-        };
-        let entry = self.class_entry(class_name).unwrap();
-        if let Some((modern, legacy)) = entry.modern_uri
-            && name == modern
-        {
-            return PropertyCanonical::Renamed(legacy);
-        }
-        if entry.is_base_script && name == "Disabled" {
-            return PropertyCanonical::Migrated(&["Enabled"]);
-        }
-        if let Some(&cached) = entry.canonical.get(name) {
-            return cached;
-        }
-        let info = if let Some(canonical) = serialized_only_logical_name(database, class_name, name)
-            .or_else(|| rbx_logical_property_name(database, class_name, name))
-            .filter(|canonical| *canonical != name)
-        {
-            if legacy_property_migration(database, class_name, canonical).is_some() {
-                PropertyCanonical::Complex
-            } else {
-                PropertyCanonical::Renamed(canonical)
-            }
-        } else if let Some((_, migration)) = legacy_property_migration(database, class_name, name) {
-            PropertyCanonical::Migrated(migration.new_property_names())
-        } else {
-            PropertyCanonical::Unchanged
-        };
-        entry.canonical.insert(name.to_string(), info);
-        info
-    }
-
-    pub(crate) fn property_uses_f32(&mut self, class_name: &str, name: &str) -> bool {
-        let Some(database) = self.database else {
-            return false;
-        };
-        let entry = self.class_entry(class_name).unwrap();
-        if let Some(&cached) = entry.uses_f32.get(name) {
-            return cached;
-        }
-        let is_f32 =
-            rbx_model_property_descriptor(database, class_name, name).is_some_and(|descriptor| {
-                matches!(
-                    descriptor.data_type,
-                    RbxDataType::Value(RbxVariantType::Float32)
-                )
-            });
-        entry.uses_f32.insert(name.to_string(), is_f32);
-        is_f32
-    }
-
-    pub(crate) fn one_sided_rule(&mut self, class_name: &str, name: &str) -> OneSidedRule {
-        let Some(database) = self.database else {
-            return OneSidedRule::Default(FastDefaultVal::Other);
-        };
-        let is_f32 = self.property_uses_f32(class_name, name);
-        let entry = self.class_entry(class_name).unwrap();
-        if let Some(cached) = entry.one_sided.get(name) {
-            return cached.clone();
-        }
-        let rule = if matches!(name, "UniqueId" | "CurrentCamera" | "HistoryId")
-            || reconciliation_property_is_always_engine_state(Some(database), class_name, name)
-            || reconciliation_property_is_unknown_when_absent(Some(database), class_name, name)
-        {
-            OneSidedRule::Ignored
-        } else if entry.is_base_script && name == "Enabled" {
-            OneSidedRule::Default(FastDefaultVal::Bool(true))
-        } else {
-            match reflection_default_settings_value(database, class_name, name) {
-                None => OneSidedRule::NoDefault,
-                Some(default) => {
-                    let parsed = match &default {
-                        Value::Bool(b) => FastDefaultVal::Bool(*b),
-                        Value::Number(n) => match n.as_f64() {
-                            Some(v) if v.is_finite() => FastDefaultVal::Number {
-                                value: v,
-                                uses_f32: is_f32,
-                            },
-                            _ => FastDefaultVal::Other,
-                        },
-                        Value::String(s) => FastDefaultVal::Str(s.clone()),
-                        Value::Object(obj) => {
-                            let f = |k: &str| obj.get(k).and_then(Value::as_f64).map(|v| v as f32);
-                            match obj.get("_type").and_then(Value::as_str) {
-                                Some("EnumItem") => obj
-                                    .get("name")
-                                    .and_then(Value::as_str)
-                                    .map_or(FastDefaultVal::Other, |s| {
-                                        FastDefaultVal::Enum(s.to_string())
-                                    }),
-                                Some("Vector2") => match (f("x"), f("y")) {
-                                    (Some(x), Some(y)) => FastDefaultVal::Vec2([x, y]),
-                                    _ => FastDefaultVal::Other,
-                                },
-                                Some("Vector3") => match (f("x"), f("y"), f("z")) {
-                                    (Some(x), Some(y), Some(z)) => FastDefaultVal::Vec3([x, y, z]),
-                                    _ => FastDefaultVal::Other,
-                                },
-                                Some("UDim") => match (f("scale"), f("offset")) {
-                                    (Some(s), Some(o)) => FastDefaultVal::UDim([s, o]),
-                                    _ => FastDefaultVal::Other,
-                                },
-                                Some("UDim2") => {
-                                    match (f("xScale"), f("xOffset"), f("yScale"), f("yOffset")) {
-                                        (Some(xs), Some(xo), Some(ys), Some(yo)) => {
-                                            FastDefaultVal::UDim2([xs, xo, ys, yo])
-                                        }
-                                        _ => FastDefaultVal::Other,
-                                    }
-                                }
-                                Some("Color3") => match (f("r"), f("g"), f("b")) {
-                                    (Some(r), Some(g), Some(b)) => {
-                                        FastDefaultVal::Color3([r, g, b])
-                                    }
-                                    _ => FastDefaultVal::Other,
-                                },
-                                Some("Rect") => {
-                                    match (f("minX"), f("minY"), f("maxX"), f("maxY")) {
-                                        (Some(a), Some(b), Some(c), Some(d)) => {
-                                            FastDefaultVal::Rect([a, b, c, d])
-                                        }
-                                        _ => FastDefaultVal::Other,
-                                    }
-                                }
-                                Some("CFrame") => obj
-                                    .get("components")
-                                    .and_then(Value::as_array)
-                                    .filter(|a| a.len() == 12)
-                                    .and_then(|a| {
-                                        let mut c = [0.0_f64; 12];
-                                        for (dst, v) in c.iter_mut().zip(a) {
-                                            *dst = v.as_f64().filter(|x| x.is_finite())?;
-                                        }
-                                        Some(FastDefaultVal::CFrame(c))
-                                    })
-                                    .unwrap_or(FastDefaultVal::Other),
-                                _ => FastDefaultVal::Other,
-                            }
-                        }
-                        _ => FastDefaultVal::Other,
+    /// Whether the reflection database gives the property another name, or
+    /// other properties in its place, and the properties that
+    /// `canonicalize_instances` reads or writes along with it.
+    pub(crate) fn rewritten(&mut self, class_name: &str, name: &str) -> &(bool, Vec<String>) {
+        let database = self.database;
+        let entry = self.class(class_name);
+        if !entry.rewritten.contains_key(name) {
+            let (renamed, mut with) = match database {
+                None => (true, Vec::new()),
+                Some(database) => {
+                    let renamed = serialized_only_logical_name(database, class_name, name)
+                        .or_else(|| rbx_logical_property_name(database, class_name, name))
+                        .filter(|canonical| *canonical != name);
+                    let migrated = |name: &str| {
+                        legacy_property_migration(database, class_name, name)
+                            .map(|(_, migration)| migration.new_property_names())
                     };
-                    OneSidedRule::Default(parsed)
+                    let own = migrated(name);
+                    let replaced = own.or_else(|| renamed.and_then(migrated));
+                    let with = renamed.into_iter();
+                    let with = with.chain(replaced.into_iter().flatten().copied());
+                    (renamed.is_some() || own.is_some(), with.collect())
                 }
+            };
+            if entry.is_base_script && matches!(name, "Disabled" | "Enabled") {
+                with.extend(["Disabled", "Enabled"]);
             }
-        };
-        entry.one_sided.insert(name.to_string(), rule.clone());
-        rule
+            if let Some((modern, legacy)) = entry.uri
+                && (name == modern || name == legacy)
+            {
+                with.extend([modern, legacy]);
+            }
+            let with = with.into_iter().map(str::to_string).collect();
+            entry.rewritten.insert(name.to_string(), (renamed, with));
+        }
+        &entry.rewritten[name]
     }
 
-    fn needs_canonicalize(&mut self, instance: &SettingsBytecodeInstance) -> bool {
-        let Some(database) = self.database else {
-            return true;
-        };
-        let entry = self.class_entry(&instance.class_name).unwrap();
-        if let Some((modern, _)) = entry.modern_uri
-            && instance
-                .properties
-                .get(modern)
-                .map(typed_scalar)
-                .is_some_and(Value::is_string)
-        {
-            return true;
-        }
-        if entry.is_base_script && instance.properties.contains_key("Disabled") {
-            return true;
-        }
-        for name in instance.properties.keys() {
-            let info = if let Some(&cached) = entry.canonical.get(name.as_str()) {
-                cached
-            } else {
-                let computed = if let Some(canonical) =
-                    serialized_only_logical_name(database, &instance.class_name, name)
-                        .or_else(|| rbx_logical_property_name(database, &instance.class_name, name))
-                        .filter(|canonical| *canonical != name)
-                {
-                    if legacy_property_migration(database, &instance.class_name, canonical)
-                        .is_some()
-                    {
-                        PropertyCanonical::Complex
-                    } else {
-                        PropertyCanonical::Renamed(canonical)
-                    }
-                } else if let Some((_, migration)) =
-                    legacy_property_migration(database, &instance.class_name, name)
-                {
-                    PropertyCanonical::Migrated(migration.new_property_names())
-                } else {
-                    PropertyCanonical::Unchanged
-                };
-                entry.canonical.insert(name.clone(), computed);
-                computed
-            };
-            if !matches!(info, PropertyCanonical::Unchanged) {
-                return true;
-            }
-        }
-        false
+    pub(crate) fn needs_canonicalize(&mut self, instance: &SettingsBytecodeInstance) -> bool {
+        let class = instance.class_name.as_str();
+        let entry = self.class(class);
+        let modern = entry
+            .uri
+            .and_then(|(modern, _)| instance.properties.get(modern));
+        modern.map(typed_scalar).is_some_and(Value::is_string)
+            || entry.is_base_script && instance.properties.contains_key("Disabled")
+            || (instance.properties.keys()).any(|name| self.rewritten(class, name).0)
     }
 }
 
+/// Whether a pull holds the values of the observed instance for the stored
+/// one's, for two instances that stand at one position under one id, name,
+/// class and parent: first as the two hold them, which is how the alignment
+/// compares instances by their places, then under the names their
+/// properties go by today, which is how it compares what it aligned. Their
+/// UniqueIds are the caller's to compare. `None` where an enum item gains
+/// its type, which takes the whole documents to say.
 pub(crate) fn pulled_instance_values_unchanged(
     reference: &SettingsBytecodeInstance,
     observed: &SettingsBytecodeInstance,
@@ -8140,17 +7929,25 @@ pub(crate) fn serialized_only_logical_name(
     }
 }
 
-fn canonicalize_content_uri_alias(instance: &mut SettingsBytecodeInstance) -> Result<()> {
-    let (modern, legacy) = match instance.class_name.as_str() {
+/// The property a class holds a content URI under today, and the one it
+/// held it under before.
+fn content_uri_alias(class_name: &str) -> Option<(&'static str, &'static str)> {
+    match class_name {
         class if crate::roblox::schema::has_protected_texture_pack(class) => {
-            ("TexturePackContent", "TexturePack")
+            Some(("TexturePackContent", "TexturePack"))
         }
         "PartOperation" | "UnionOperation" | "NegateOperation" | "IntersectOperation" => {
-            ("Content", "AssetId")
+            Some(("Content", "AssetId"))
         }
-        "Shirt" => ("ShirtTemplateContent", "ShirtTemplate"),
-        "Pants" => ("PantsTemplateContent", "PantsTemplate"),
-        _ => return Ok(()),
+        "Shirt" => Some(("ShirtTemplateContent", "ShirtTemplate")),
+        "Pants" => Some(("PantsTemplateContent", "PantsTemplate")),
+        _ => None,
+    }
+}
+
+fn canonicalize_content_uri_alias(instance: &mut SettingsBytecodeInstance) -> Result<()> {
+    let Some((modern, legacy)) = content_uri_alias(&instance.class_name) else {
+        return Ok(());
     };
     let Some(value) = instance
         .properties
@@ -9003,15 +8800,6 @@ pub(crate) fn hull_fidelity_code(value: &Value) -> Option<u8> {
     (version >= 7 && bytes.len() >= 12).then(|| bytes[10])
 }
 
-/// Sound one-sided numeric difference check: returns `true` only when two finite numbers
-/// exceed both exact equality and the approximate f32 tolerance used by reconciliation.
-#[inline]
-pub(crate) fn f32_values_definitely_differ(a: f64, b: f64) -> bool {
-    a.is_finite()
-        && b.is_finite()
-        && (a - b).abs() > 4.0 * f64::from(f32::EPSILON) * a.abs().max(b.abs()).max(1.0)
-}
-
 /// Returns `true` when two finite numbers match under f32 reconciliation tolerance.
 #[inline]
 pub(crate) fn f32_values_match(a: f64, b: f64) -> bool {
@@ -9049,76 +8837,6 @@ pub(crate) fn cframes_match_reconciliation(a: &[f64; 12], b: &[f64; 12]) -> bool
             .zip(&rot_b)
             .all(|(x, y)| (x - y).abs() <= CFRAME_ROTATION_NOISE)
 }
-
-/// Zero-allocation extraction of a cooked `CSGPHS` collision hull's fidelity byte (or v0 BLOCK placeholder)
-/// from its base64 text. Only decodes the first 16 base64 characters (12 bytes) for v7+ hulls.
-pub(crate) fn hull_fidelity_from_b64_prefix(b64: &str) -> Option<u8> {
-    if b64.len() < 16 {
-        return None;
-    }
-    let mut prefix = [0u8; 16];
-    let n =
-        base64::decode_config_slice(&b64.as_bytes()[..16], base64::STANDARD, &mut prefix).ok()?;
-    if n < 12 || &prefix[..6] != b"CSGPHS" {
-        return None;
-    }
-    let version = u32::from_le_bytes([prefix[6], prefix[7], prefix[8], prefix[9]]);
-    if version >= 7 {
-        return Some(prefix[10]);
-    }
-    if version == 0 && b64.len() <= 32 {
-        let bytes = base64::decode(b64).ok()?;
-        if bytes.ends_with(b"BLOCK") {
-            return Some(2);
-        }
-    }
-    None
-}
-
-/// Sound one-sided CFrame difference check: returns `true` only when two CFrames cannot
-/// match under either `reconciliation_values_equal_with_ids` or `cframes_match_when_rederived`.
-#[inline]
-pub(crate) fn cframes_definitely_differ(a: &[f64; 12], b: &[f64; 12]) -> bool {
-    if a.iter().chain(b.iter()).any(|v| !v.is_finite()) {
-        return false;
-    }
-    for i in 0..3 {
-        let diff = (a[i] - b[i]).abs();
-        let tol = CFRAME_POSITION_NOISE
-            .max(4.0 * f64::from(f32::EPSILON) * a[i].abs().max(b[i].abs()).max(1.0));
-        if diff > tol {
-            return true;
-        }
-    }
-    let rot_tol = CFRAME_ROTATION_EPSILON.max(CFRAME_ROTATION_NOISE);
-    let rot_differs = (3..12).any(|i| (a[i] - b[i]).abs() > rot_tol);
-    if !rot_differs {
-        return false;
-    }
-    let (Some(rot_a), Some(rot_b)) = (rederived_rotation(a), rederived_rotation(b)) else {
-        return true;
-    };
-    if !(third_axis_rewritten(a, &rot_a) || third_axis_rewritten(b, &rot_b)) {
-        return true;
-    }
-    rot_a
-        .iter()
-        .zip(&rot_b)
-        .any(|(x, y)| (x - y).abs() > CFRAME_ROTATION_NOISE)
-}
-
-/// Whether `value` contains any `EnumItem` object anywhere within it.
-pub(crate) fn value_contains_enum_item(value: &Value) -> bool {
-    match value {
-        Value::Object(map) => {
-            map.get("_type").and_then(Value::as_str) == Some("EnumItem")
-                || map.values().any(value_contains_enum_item)
-        }
-        Value::Array(items) => items.iter().any(value_contains_enum_item),
-        _ => false,
-    }
-}
-
 /// Values Studio issues itself and rewrites on every save or load: the
 /// packed texture asset of a SurfaceAppearance (a new `rbxassetid://` each
 /// time it repacks) and a union's triangle count (recounted when its mesh

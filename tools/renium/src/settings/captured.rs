@@ -1087,8 +1087,8 @@ struct StoredRows<'a> {
 
 pub(super) type LongHashMap = blocks::ShardedMap<(usize, usize), [u8; 16]>;
 type CapturedRowDigest = ([u8; 16], [u8; 16], [u8; 16]);
-type FastCompareEntry = Option<(ComparedPair, (bool, bool))>;
-type ComparedRowResult = Result<Option<(bool, bool)>>;
+pub(super) type FastCompareEntry = Option<(ComparedPair, (bool, bool))>;
+pub(super) type ComparedRowResult = Result<Option<(bool, bool)>>;
 
 /// What the digests of two documents say beside which instances differ.
 struct ReadStore<'a> {
@@ -2251,63 +2251,35 @@ pub(super) fn half_digest(digest: Sha256) -> [u8; 16] {
 fn split_fast_fallback(
     fast_results: Option<&[FastCompareEntry]>,
     changed: &[usize],
-    rows: &[usize],
     stored_at: &[usize],
 ) -> (Vec<usize>, Vec<usize>, Vec<usize>) {
     let Some(fast) = fast_results else {
-        return (Vec::new(), rows.to_vec(), stored_at.to_vec());
+        return (Vec::new(), changed.to_vec(), stored_at.to_vec());
     };
-    let mut fpos = Vec::new();
-    let mut frows = Vec::new();
-    let mut fstored = Vec::new();
-    for (pos, res) in fast.iter().enumerate() {
-        if res.is_none() {
-            fpos.push(pos);
-            frows.push(changed[pos]);
-            fstored.push(stored_at[pos]);
-        }
-    }
-    (fpos, frows, fstored)
+    let left = (0..fast.len()).filter(|pos| fast[*pos].is_none());
+    let left = left.collect::<Vec<_>>();
+    let rows = left.iter().map(|pos| changed[*pos]).collect();
+    let stored = left.iter().map(|pos| stored_at[*pos]).collect();
+    (left, rows, stored)
 }
 
 fn merge_fast_compare_results(
     fast_results: Option<Vec<FastCompareEntry>>,
     fallback_pos: Vec<usize>,
-    fallback_pairs: Vec<ComparedPair>,
-    fallback_compared: Vec<ComparedRowResult>,
+    fallback: Vec<(ComparedPair, ComparedRowResult)>,
 ) -> (Vec<ComparedPair>, Vec<ComparedRowResult>) {
     let Some(fast) = fast_results else {
-        return (fallback_pairs, fallback_compared);
+        return fallback.into_iter().unzip();
     };
-    let mut pairs: Vec<Option<ComparedPair>> = Vec::with_capacity(fast.len());
-    let mut compared: Vec<ComparedRowResult> = Vec::with_capacity(fast.len());
-    for item in fast {
-        match item {
-            Some((pair, flags)) => {
-                pairs.push(Some(pair));
-                compared.push(Ok(Some(flags)));
-            }
-            None => {
-                pairs.push(None);
-                compared.push(Ok(None));
-            }
-        }
+    let mut merged = (fast.into_iter())
+        .map(|entry| entry.map(|(pair, compared)| (pair, Ok(Some(compared)))))
+        .collect::<Vec<_>>();
+    for (pos, entry) in fallback_pos.into_iter().zip(fallback) {
+        merged[pos] = Some(entry);
     }
-    for ((pos, pair), cmp) in fallback_pos
-        .into_iter()
-        .zip(fallback_pairs)
-        .zip(fallback_compared)
-    {
-        pairs[pos] = Some(pair);
-        compared[pos] = cmp;
-    }
-    (
-        pairs
-            .into_iter()
-            .map(|p| p.expect("every changed row resolved"))
-            .collect(),
-        compared,
-    )
+    (merged.into_iter())
+        .map(|entry| entry.expect("every changed row resolved"))
+        .unzip()
 }
 
 /// The answer for a store whose instances are the stored ones but for
@@ -2349,7 +2321,7 @@ fn plan_unchanged_blocks(
     Some(unchanged)
 }
 
-fn build_camera_compared_pair(
+fn pair_of(
     stored: &SettingsBytecodeInstance,
     captured: &SettingsBytecodeInstance,
     root_service: Option<&str>,
@@ -2377,6 +2349,34 @@ fn build_camera_compared_pair(
         same_unique_id: stored.properties.get(UNIQUE_ID) == captured.properties.get(UNIQUE_ID),
         holds_reference: holds_a_reference(stored) || holds_a_reference(captured),
     }
+}
+
+/// What a stored instance and the captured one at its place say of each
+/// other, and whether the two hold the same values as a pull counts them.
+pub(super) fn compared_pair(
+    stored: &SettingsBytecodeInstance,
+    captured: &SettingsBytecodeInstance,
+    root_service: Option<&str>,
+    cache: &mut CanonicalizeCache<'_>,
+) -> (ComparedPair, ComparedRowResult) {
+    let values = crate::settings::equivalence::pulled_instance_values_unchanged_with_cache(
+        stored,
+        captured,
+        root_service,
+        cache,
+    );
+    (pair_of(stored, captured, root_service), values)
+}
+
+fn opened<'s, 'a>(
+    batches: &'s mut Option<crate::settings::bytecode::property_edit::RowBatches<'a>>,
+    file: &'a [u8],
+) -> Result<&'s crate::settings::bytecode::property_edit::RowBatches<'a>> {
+    use crate::settings::bytecode::property_edit::RowBatches;
+    if batches.is_none() {
+        *batches = Some(RowBatches::open_holding(file)?);
+    }
+    Ok(batches.as_ref().expect("opened above"))
 }
 
 fn precheck_namesakes_in_place(
@@ -2425,7 +2425,6 @@ fn changed_rows<'a>(
     use crate::settings::bytecode::property_edit::RowBatches;
     use crate::settings::equivalence::{
         instance_lacks_enum_types, pulled_instance_values_unchanged,
-        pulled_instance_values_unchanged_with_cache,
         reconciliation_value_contains_reference as holds_reference,
     };
 
@@ -2493,21 +2492,14 @@ fn changed_rows<'a>(
     });
     let mut stored_batches = preopened.map(RowBatches::from_blocks);
     let mut first_stored_from_legacy: Option<Vec<SettingsBytecodeInstance>> = None;
-    let can_fast_compare = !changed.is_empty();
     let ids = if let Some(read) = read.as_mut() {
         std::mem::take(&mut read.ids)
     } else {
-        if stored_batches.is_none() {
-            stored_batches = Some(RowBatches::open_holding(file)?);
-        }
-        match stored_batches.as_ref().unwrap() {
+        match opened(&mut stored_batches, file)? {
             RowBatches::Blocks(blocks_batches) => blocks_batches.ids(),
-            RowBatches::Columns(_) => {
-                let first_end = rows.len().min(COMPARED_AT_ONCE);
-                let (stored_rows, ids) = stored_batches
-                    .as_ref()
-                    .unwrap()
-                    .first(&stored_at[..first_end])?;
+            legacy @ RowBatches::Columns(_) => {
+                let first_end = changed.len().min(COMPARED_AT_ONCE);
+                let (stored_rows, ids) = legacy.first(&stored_at[..first_end])?;
                 first_stored_from_legacy = Some(in_state(stored_rows));
                 ids
             }
@@ -2547,20 +2539,86 @@ fn changed_rows<'a>(
             .any(holds_reference)
     };
     let long_hashes = read.as_mut().and_then(|r| r.long_hashes.take());
-    let fast_results: Option<Vec<FastCompareEntry>> = if can_fast_compare
-        && !changed.is_empty()
-        && let Some(blocks_batches) = stored_batches.as_ref().and_then(RowBatches::as_blocks)
-    {
-        Some(blocks_batches.fast_compare_changed(
-            state,
-            &records,
-            lookup,
-            (changed, &stored_at[..changed.len()], moved),
-            root_service,
-            long_hashes.as_deref(),
-        )?)
-    } else {
-        None
+    let exact_row_match = read.as_mut().and_then(|r| r.exact_row_match.take());
+    let block_pool_entries = read
+        .as_mut()
+        .map(|r| std::mem::take(&mut r.block_pool_entries))
+        .unwrap_or_default();
+    let from_remembered = read.is_none();
+    let camera_pair = match now.viewport_camera {
+        Some(row) => {
+            let stored = match camera {
+                Some(camera) => camera,
+                None => {
+                    let stored = opened(&mut stored_batches, file)?;
+                    in_state(stored.read(&[stored_at[changed.len()]])?)
+                        .pop()
+                        .context("Missing viewport camera row")?
+                }
+            };
+            let _converted = crate::app::profile::span("changed rows converted");
+            let captured = convert_rows_parallel(state, &records, &[row], scope)?.pop();
+            Some((stored, captured.context("Missing viewport camera row")?))
+        }
+        None => None,
+    };
+    // A pull keeps the stored viewport camera whatever the captured one says.
+    let kept_camera = (now.viewport_camera.zip(camera_pair.as_ref()))
+        .filter(|(_, (stored, captured))| {
+            !crate::settings::held::same_properties(&stored.properties, &captured.properties)
+                || stored.attributes != captured.attributes
+        })
+        .map(|(camera, (stored, _))| ReplacedRow {
+            source_index: camera,
+            instance: stored,
+        });
+    let encode = |stored_batches: Option<&RowBatches<'_>>| {
+        let previous = stored_batches.and_then(RowBatches::as_blocks);
+        let structure_unchanged = moved.is_none()
+            && !paired
+            && previous.is_some_and(|previous| {
+                (!from_remembered || stand_alike(previous.structure(), &records))
+                    && previous.store().of_this_writer()
+                    && previous.store().cut_whole()
+            });
+        let unchanged_blocks = plan_unchanged_blocks(
+            structure_unchanged,
+            records.len(),
+            exact_row_match.as_deref(),
+            from_remembered,
+            changed,
+            now.viewport_camera,
+        );
+        let _store_guard = store_gate.map(LockRecover::lock_recover);
+        let hint = blocks::EncodeStateHint {
+            previous: previous.map(|previous| previous.store()),
+            structure_unchanged,
+            unchanged_blocks: unchanged_blocks.as_deref(),
+            block_pool_entries: (!block_pool_entries.is_empty()).then_some(&block_pool_entries),
+            long_hashes: long_hashes.as_deref(),
+        };
+        blocks::encode_state_with_hint(state, (&records, lookup), kept_camera, Some(file), hint)
+    };
+    // Where the store holds the same rows in the same blocks, the store a
+    // pull writes is encoded first, and the changed rows are compared in the
+    // property groups that differ between the two.
+    let stored_blocks = stored_batches.as_ref().and_then(RowBatches::as_blocks);
+    let encoded = match stored_blocks {
+        Some(stored)
+            if !changed.is_empty()
+                && moved.is_none()
+                && stored.store().cut_whole()
+                && stored.structure().len() == records.len() =>
+        {
+            Some(encode(stored_batches.as_ref())?)
+        }
+        _ => None,
+    };
+    let fast_results = match (&encoded, stored_blocks) {
+        (Some(encoded), Some(stored)) => {
+            Some(stored.compare_changed(encoded, &records, changed, root_service)?)
+        }
+        _ => None,
     };
 
     if let (Some(fast), Some(namesakes_vec)) = (
@@ -2575,78 +2633,30 @@ fn changed_rows<'a>(
         return whole("nothing tells every instance for the stored one at its place");
     }
 
-    let (fallback_pos, fallback_rows, fallback_stored_at) =
-        split_fast_fallback(fast_results.as_deref(), changed, &rows, &stored_at);
-    let mut fallback_pairs = Vec::with_capacity(fallback_rows.len());
-    let mut fallback_compared = Vec::with_capacity(fallback_rows.len());
-    let mut last = None;
-    let compare_limit = if fast_results.is_some() {
-        fallback_rows.len()
-    } else {
-        changed.len()
-    };
-    let mut compare_pair_batch = |mut stored_rows: Vec<SettingsBytecodeInstance>,
-                                  mut captured_rows: Vec<SettingsBytecodeInstance>,
-                                  out_pairs: &mut Vec<ComparedPair>,
-                                  out_compared: &mut Vec<ComparedRowResult>,
-                                  keep_last: bool| {
+    let (fallback_pos, fallback_rows, fallback_stored_at) = split_fast_fallback(
+        fast_results.as_deref(),
+        changed,
+        &stored_at[..changed.len()],
+    );
+    let compare_batch = |stored_rows: Vec<SettingsBytecodeInstance>,
+                         captured_rows: Vec<SettingsBytecodeInstance>| {
         let _span = crate::app::profile::span("changed rows compared");
-        let unchanged = compare_limit.saturating_sub(out_compared.len());
-        let (said, values): (Vec<_>, Vec<_>) = stored_rows
-            .par_iter()
-            .zip(captured_rows.par_iter())
-            .enumerate()
-            .map_init(
-                CanonicalizeCache::new,
-                |cache, (index, (stored, captured))| {
-                    let pair = ComparedPair {
-                        placed: stored.name == captured.name
-                            && stored.class_name == captured.class_name
-                            && stored.parent_index == captured.parent_index,
-                        same_class: stored.class_name == captured.class_name,
-                        written_as_today: !crate::settings::equivalence::forced_property_differs(
-                            &stored.properties,
-                        ) && values_encode_alike(
-                            &stored.properties,
-                            &stored.attributes,
-                            root_service,
-                        ),
-                        same_unique_id: stored.properties.get(UNIQUE_ID)
-                            == captured.properties.get(UNIQUE_ID),
-                        holds_reference: holds_a_reference(stored) || holds_a_reference(captured),
-                    };
-                    let values = (index < unchanged).then(|| {
-                        pulled_instance_values_unchanged_with_cache(
-                            stored,
-                            captured,
-                            root_service,
-                            cache,
-                        )
-                    });
-                    (pair, values)
-                },
-            )
-            .unzip();
-        out_pairs.extend(said);
-        out_compared.extend(values.into_iter().flatten());
-        if keep_last {
-            last = stored_rows.pop().zip(captured_rows.pop());
-        }
+        let compared = (stored_rows.par_iter().zip(captured_rows.par_iter()))
+            .map_init(CanonicalizeCache::new, |cache, (stored, captured)| {
+                compared_pair(stored, captured, root_service, cache)
+            })
+            .collect::<Vec<_>>();
         if stored_rows.len() >= 256 {
             rayon::join(
                 || stored_rows.into_par_iter().for_each(drop),
                 || captured_rows.into_par_iter().for_each(drop),
             );
         }
-        anyhow::Ok(())
+        compared
     };
-
-    let keep_last = fast_results.is_none();
+    let mut fallback = Vec::with_capacity(fallback_rows.len());
     if !fallback_rows.is_empty() {
-        if stored_batches.is_none() {
-            stored_batches = Some(RowBatches::open_holding(file)?);
-        }
-        let stored_batches_ref = stored_batches.as_ref().context("No store was opened")?;
+        let stored = opened(&mut stored_batches, file)?;
         let mut batches = (fallback_rows.chunks(COMPARED_AT_ONCE))
             .zip(fallback_stored_at.chunks(COMPARED_AT_ONCE));
         if let Some(first_stored) = first_stored_from_legacy {
@@ -2654,76 +2664,23 @@ fn changed_rows<'a>(
             let converted = crate::app::profile::span("changed rows converted");
             let first_captured = convert_rows_parallel(state, &records, first_rows, scope)?;
             drop(converted);
-            compare_pair_batch(
-                first_stored,
-                first_captured,
-                &mut fallback_pairs,
-                &mut fallback_compared,
-                keep_last,
-            )?;
+            fallback.extend(compare_batch(first_stored, first_captured));
         }
         for (batch_rows, batch_stored_at) in batches {
             let (stored_rows, captured_rows) = rayon::join(
-                || stored_batches_ref.read(batch_stored_at).map(&in_state),
+                || stored.read(batch_stored_at).map(&in_state),
                 || {
                     let _converted = crate::app::profile::span("changed rows converted");
                     convert_rows_parallel(state, &records, batch_rows, scope)
                 },
             );
-            compare_pair_batch(
-                stored_rows?,
-                captured_rows?,
-                &mut fallback_pairs,
-                &mut fallback_compared,
-                keep_last,
-            )?;
+            fallback.extend(compare_batch(stored_rows?, captured_rows?));
         }
     }
-
-    let used_fast = fast_results.is_some();
-    let (mut pairs, compared) = merge_fast_compare_results(
-        fast_results,
-        fallback_pos,
-        fallback_pairs,
-        fallback_compared,
-    );
-
-    let camera_pair = if used_fast {
-        if let Some(cam_row) = now.viewport_camera {
-            let stored_cam = match camera {
-                Some(c) => c,
-                None => {
-                    let stored_cam_row = stored_at[changed.len()];
-                    let stored_batches_ref =
-                        stored_batches.as_ref().context("No store was opened")?;
-                    let mut read_cam = in_state(stored_batches_ref.read(&[stored_cam_row])?);
-                    read_cam.pop().context("Missing viewport camera row")?
-                }
-            };
-            let converted = crate::app::profile::span("changed rows converted");
-            let mut captured_cam = convert_rows_parallel(state, &records, &[cam_row], scope)?;
-            drop(converted);
-            let captured = captured_cam.pop().expect("single camera row converted");
-            pairs.push(build_camera_compared_pair(
-                &stored_cam,
-                &captured,
-                root_service,
-            ));
-            Some((stored_cam, captured))
-        } else {
-            None
-        }
-    } else {
-        if let (Some(camera), Some(row)) = (camera, now.viewport_camera) {
-            let converted = crate::app::profile::span("changed rows converted");
-            let mut captured_cam = convert_rows_parallel(state, &records, &[row], scope)?;
-            drop(converted);
-            let captured = captured_cam.pop().expect("single camera row converted");
-            pairs.push(build_camera_compared_pair(&camera, &captured, root_service));
-            last = Some((camera, captured));
-        }
-        last.filter(|_| now.viewport_camera.is_some())
-    };
+    let (mut pairs, compared) = merge_fast_compare_results(fast_results, fallback_pos, fallback);
+    if let Some((stored, captured)) = &camera_pair {
+        pairs.push(pair_of(stored, captured, root_service));
+    }
     if pairs
         .iter()
         .enumerate()
@@ -2867,63 +2824,15 @@ fn changed_rows<'a>(
             return whole("instances that hold the stored values compare otherwise by name");
         }
     }
-    // A pull keeps the stored viewport camera whatever the captured one says.
-    let kept_camera_index = now.viewport_camera.filter(|_| {
-        camera_pair.as_ref().is_some_and(|(stored, captured)| {
-            !crate::settings::held::same_properties(&stored.properties, &captured.properties)
-                || stored.attributes != captured.attributes
-        })
-    });
-    let kept_camera = kept_camera_index.zip(camera_pair.map(|(stored, _)| stored));
-    let exact_row_match = read.as_mut().and_then(|r| r.exact_row_match.take());
-    let block_pool_entries = read
-        .as_mut()
-        .map(|r| std::mem::take(&mut r.block_pool_entries))
-        .unwrap_or_default();
-    let from_remembered = read.is_none();
-    let structure_stands = if moved.is_none() && !paired {
-        if !from_remembered {
-            true
-        } else {
-            stored_batches
-                .as_ref()
-                .and_then(|b| b.structure())
-                .is_some_and(|s| stand_alike(s, &records))
+    let encoded = match encoded {
+        Some(encoded) => encoded,
+        None => {
+            drop(read);
+            encode(stored_batches.as_ref())?
         }
-    } else {
-        false
     };
-    let prev_store = stored_batches.and_then(|b| b.into_block_store());
-    drop(read);
-
-    let structure_unchanged = structure_stands
-        && prev_store
-            .as_ref()
-            .is_some_and(|s| s.of_this_writer() && s.cut_whole());
-    let unchanged_blocks = plan_unchanged_blocks(
-        structure_unchanged,
-        records.len(),
-        exact_row_match.as_deref(),
-        from_remembered,
-        changed,
-        now.viewport_camera,
-    );
-
-    let kept_camera = kept_camera.as_ref().map(|(camera, stored)| ReplacedRow {
-        source_index: *camera,
-        instance: stored,
-    });
-    let _store_guard = store_gate.map(LockRecover::lock_recover);
-    let hint = blocks::EncodeStateHint {
-        previous: prev_store.as_ref(),
-        structure_unchanged,
-        unchanged_blocks: unchanged_blocks.as_deref(),
-        block_pool_entries: (!block_pool_entries.is_empty()).then_some(&block_pool_entries),
-        long_hashes: long_hashes.as_deref(),
-    };
-    Ok(Some(SettingsAlignment::Changed(
-        blocks::encode_state_with_hint(state, (&records, lookup), kept_camera, Some(file), hint)?,
-    )))
+    drop(stored_batches.and_then(RowBatches::into_block_store));
+    Ok(Some(SettingsAlignment::Changed(encoded)))
 }
 
 /// Where the alignment leaves the instances of a state, as far as the state
