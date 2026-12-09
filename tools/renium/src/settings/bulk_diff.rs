@@ -896,10 +896,10 @@ pub(super) fn changed_columns(
         let moved = kind == 8
             && remap.is_some()
             && !matches!(&open_d.strings[d], BlockString::Own(key) if key != "instanceIndex");
-        let same = !moved && known.get() == o
-            || !moved
-                && (open_o.strings.get(o))
-                    .is_some_and(|other| key(desired, &open_d.strings[d]) == key(observed, other));
+        let same = !moved
+            && (known.get() == o
+                || (open_o.strings.get(o))
+                    .is_some_and(|other| key(desired, &open_d.strings[d]) == key(observed, other)));
         known.set(if same { o } else { known.get() });
         same
     };
@@ -2907,7 +2907,6 @@ pub(crate) fn patch_v12_bulk_old_value_columns(
     edited.encode_patched(&document, Some((&touched, &patch)))
 }
 
-#[cfg(any(windows, target_os = "macos", test))]
 fn floats<const N: usize>(bytes: &[u8]) -> [f32; N] {
     std::array::from_fn(|at| f32::from_le_bytes(bytes[at * 4..at * 4 + 4].try_into().unwrap()))
 }
