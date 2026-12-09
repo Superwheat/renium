@@ -5642,9 +5642,11 @@ function TransactionState.rollbackSession(session: { [string]: any }, ctx: { [st
 			session.historyRecording = nil
 		end
 		local suppressUndo = session.nativeHistorySuppress == true
-		local withSuppressed = if suppressUndo and BridgeEditorSync and BridgeEditorSync._undoHistory
+		local withSuppressed = if BridgeEditorSync and BridgeEditorSync._undoHistory
 			then BridgeEditorSync._undoHistory.withSuppressed
-			else function(_, callback, ...) return callback(...) end
+			else function(_, callback, ...)
+				return callback(...)
+			end
 		if session.mutated ~= true then
 			local records = TransactionState.finishJournal(session, ctx)
 			withSuppressed(suppressUndo, function()
@@ -8381,9 +8383,11 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 		end
 		assertStudioUnchanged()
 		local suppressUndo = session.nativeHistorySuppress == true
-		local withSuppressed = if suppressUndo and BridgeEditorSync and BridgeEditorSync._undoHistory
+		local withSuppressed = if BridgeEditorSync and BridgeEditorSync._undoHistory
 			then BridgeEditorSync._undoHistory.withSuppressed
-			else function(_, callback, ...) return callback(...) end
+			else function(_, callback, ...)
+				return callback(...)
+			end
 		if session.nativeUndo ~= nil and not session.commitPrepared then
 			setTrackedOperationPhase(operation, "nativeCommit")
 			ReferenceOverlay.chainReplacements(session.instanceReplacements, session.nativeUndo.replacements)
