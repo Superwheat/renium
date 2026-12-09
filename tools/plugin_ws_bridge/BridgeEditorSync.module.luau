@@ -11609,7 +11609,7 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 							end
 							palette[slot] = map
 						elseif colKind == "attribute" and (raw == nil or (type(raw) == "table" and raw._type == "AttributeDelete")) then
-							palette[slot] = ATTR_NIL
+							palette[slot] = nil
 						else
 							palette[slot] = decoded(raw, propName)
 							isEnumPalette = isEnumPalette and typeof(palette[slot]) == "EnumItem"
@@ -11780,7 +11780,7 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 				cframe = cframesClose,
 			}
 
-			local function trackedAttributes(instance: Instance): any
+			local function writeAttribute(instance: Instance, key: string, value: any)
 				local expectedAttrs = bulkExpected["@attributes"]
 				if expectedAttrs == nil then
 					expectedAttrs = {}
@@ -11791,13 +11791,11 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 					perInst = { keys = {}, relayPending = 0, relaySnapshot = nil, nilSentinel = ATTR_NIL }
 					expectedAttrs[instance] = perInst
 				end
-				if perInst.relaySnapshot == nil then
-					perInst.relaySnapshot = instance:GetAttributes()
+				local snapshot = perInst.relaySnapshot
+				if snapshot == nil then
+					snapshot = instance:GetAttributes()
+					perInst.relaySnapshot = snapshot
 				end
-				return perInst
-			end
-
-			local function setTrackedAttribute(instance: Instance, perInst: any, key: string, value: any)
 				perInst.keys[key] = if value == nil then ATTR_NIL else value
 				activeBulkWrite[1] = instance
 				activeBulkWrite[2] = "@attribute"
@@ -11809,73 +11807,32 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 					perInst.relayPending += 1
 				end
 				activeBulkWrite[1] = nil
-				perInst.relaySnapshot[key] = value
+				snapshot[key] = value
 			end
 
 			local function applyColumn(col: any, first: number, last: number)
 				local colKind, propName, encoding = col.kind, col.propName, col.encoding
 				local rowsBuf, desiredValues, skipIdx = col.rowsBuf, col.desired, col.skipIdx
-				local get: ((any) -> any)? = nil
-				local put: ((any, any, any) -> ())? = nil
+				local isProperty, isAttribute, isTag = colKind == "property", colKind == "attribute", colKind == "tag"
 				local same: ((any, any, any) -> boolean)? = nil
-				local expectedForProp: { [any]: any } = nil :: any
-				if colKind == "tag" then
+				local expectedFor: { [any]: any } = nil :: any
+				if isTag then
 					bulkExpected["@tags"] = bulkExpected["@tags"] or {}
-					local expectedForTag = bulkExpected["@tags"][propName] or {}
-					bulkExpected["@tags"][propName] = expectedForTag
-					get = function(instance)
-						return CollectionService:HasTag(instance, propName)
-					end
-					put = function(instance, desired)
-						expectedForTag[instance] = desired
-						activeBulkWrite[1] = instance
-						activeBulkWrite[2] = "Tags"
-						activeBulkWrite[3] = nil
-						if desired then
-							CollectionService:AddTag(instance, propName)
-						else
-							CollectionService:RemoveTag(instance, propName)
-						end
-						activeBulkWrite[1] = nil
-					end
-				elseif colKind == "attribute" then
-					get = function(instance)
-						return instance:GetAttribute(propName)
-					end
-					same = function(current, desired)
-						return attrValuesEqual(current, if desired == ATTR_NIL then nil else desired)
-					end
-					put = function(instance, desired)
-						local value = if desired == ATTR_NIL then nil else desired
-						setTrackedAttribute(instance, trackedAttributes(instance), propName, value)
-					end
-				elseif colKind == "attributes_replace" then
-					get = function(instance)
-						return instance:GetAttributes()
-					end
-					same = attrMapsEqual
-					put = function(instance, desiredMap, cur)
-						local perInst = trackedAttributes(instance)
-						for k in pairs(cur) do
-							if not isEngineManagedAttribute(k) and desiredMap[k] == nil then
-								setTrackedAttribute(instance, perInst, k, nil)
-							end
-						end
-						for k, v in pairs(desiredMap) do
-							if not isEngineManagedAttribute(k) and not attrValuesEqual(cur[k], v) then
-								setTrackedAttribute(instance, perInst, k, v)
-							end
-						end
-					end
-				else
-					expectedForProp = bulkExpected[propName] or {}
-					bulkExpected[propName] = expectedForProp
+					expectedFor = bulkExpected["@tags"][propName] or {}
+					bulkExpected["@tags"][propName] = expectedFor
+				elseif isAttribute then
+					same = attrValuesEqual
+				elseif isProperty then
+					expectedFor = bulkExpected[propName] or {}
+					bulkExpected[propName] = expectedFor
 					same = sameByEncoding[encoding]
 					if encoding == "indexed" and not col.isEnumPalette then
 						same = function(current, desired, instance)
 							return propertyValuesEqual(instance, propName, current, desired)
 						end
 					end
+				else
+					same = attrMapsEqual
 				end
 				if ctx.noteBulkExportChange then
 					ctx.noteBulkExportChange(
@@ -11883,8 +11840,8 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 						if colKind == "tag" then "Tags" elseif colKind == "property" then propName else "Attributes"
 					)
 				end
-				local isCFrame = colKind == "property" and encoding == "cframe"
-				local mayBeByteColor = colKind == "property" and encoding == "color3" and propName == "Color"
+				local isCFrame = isProperty and encoding == "cframe"
+				local mayBeByteColor = isProperty and encoding == "color3" and propName == "Color"
 				local yields = last > first
 				local rollbackInstances = col.rollbackInstances
 				local rollbackOldValues = col.rollbackOldValues
@@ -11897,7 +11854,7 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 						local nodeId = buffer.readu32(rowsBuf, (idx - 1) * 4)
 						local instance = if nodeId == 0 then service else resolved[nodeId]
 						if instance ~= nil then
-							expectedForProp[instance] = desiredValues[idx]
+							expectedFor[instance] = desiredValues[idx]
 						end
 					end
 				end
@@ -11914,7 +11871,16 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 						error(`Bulk {colKind} column {propName} references missing tree node {nodeId}`)
 					end
 					local desired = desiredValues[idx]
-					local current = if get ~= nil then get(instance) else instance[propName]
+					local current
+					if isProperty then
+						current = instance[propName]
+					elseif isAttribute then
+						current = instance:GetAttribute(propName)
+					elseif isTag then
+						current = CollectionService:HasTag(instance, propName)
+					else
+						current = instance:GetAttributes()
+					end
 					if current == desired or (same ~= nil and same(current, desired, instance)) then
 						noops += 1
 						verified += 1
@@ -11925,28 +11891,54 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 					end
 					rollbackCount += 1
 					rollbackInstances[rollbackCount] = instance
-					rollbackOldValues[rollbackCount] = if put ~= nil and current == nil then ATTR_NIL else current
+					rollbackOldValues[rollbackCount] = if current == nil and not isProperty then ATTR_NIL else current
 					col.rollbackCount = rollbackCount
 					snapEntry.count = rollbackCount
 					if returnOldValues then
 						rollbackNodeIds[rollbackCount] = nodeId
 					end
 					session.mutated = true
-					if put ~= nil then
-						put(instance, desired, current)
-					else
-						expectedForProp[instance] = desired
+					updated += 1
+					local after
+					if isProperty then
+						expectedFor[instance] = desired
 						activeBulkWrite[1] = instance
 						activeBulkWrite[2] = propName
 						activeBulkWrite[3] = desired
 						instance[propName] = desired
 						activeBulkWrite[1] = nil
+						if isCFrame then
+							continue
+						end
+						after = instance[propName]
+					elseif isAttribute then
+						writeAttribute(instance, propName, desired)
+						after = instance:GetAttribute(propName)
+					elseif isTag then
+						expectedFor[instance] = desired
+						activeBulkWrite[1] = instance
+						activeBulkWrite[2] = "Tags"
+						activeBulkWrite[3] = nil
+						if desired then
+							CollectionService:AddTag(instance, propName)
+						else
+							CollectionService:RemoveTag(instance, propName)
+						end
+						activeBulkWrite[1] = nil
+						after = CollectionService:HasTag(instance, propName)
+					else
+						for k in pairs(current) do
+							if not isEngineManagedAttribute(k) and desired[k] == nil then
+								writeAttribute(instance, k, nil)
+							end
+						end
+						for k, v in pairs(desired) do
+							if not isEngineManagedAttribute(k) and not attrValuesEqual(current[k], v) then
+								writeAttribute(instance, k, v)
+							end
+						end
+						after = instance:GetAttributes()
 					end
-					updated += 1
-					if isCFrame then
-						continue
-					end
-					local after = if get ~= nil then get(instance) else instance[propName]
 					if after == desired or (same ~= nil and same(after, desired, instance)) then
 						verified += 1
 					elseif mayBeByteColor and instance:IsA("BasePart") and colorBytesEqual(after, desired) then
@@ -11972,7 +11964,7 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 						if cframesClose(instance[propName], desired) then
 							verified += 1
 						else
-							expectedForProp[instance] = desired
+							expectedFor[instance] = desired
 							activeBulkWrite[1] = instance
 							activeBulkWrite[2] = propName
 							activeBulkWrite[3] = desired
