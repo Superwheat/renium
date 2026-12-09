@@ -1258,14 +1258,69 @@ fn log_slow_identity_group(
     }
 }
 
-fn compact_group_has_ambiguous_pair(
-    fallback: &[(usize, usize)],
-    rep_index: &RepKeysIndex,
-    compact: &CompactMatching<'_>,
-) -> bool {
-    fallback
-        .iter()
-        .any(|&(_, obs_idx)| rep_index.is_obs_ambiguous(compact.obs_meta[obs_idx]))
+type HydratedRows = AHashMap<usize, SettingsBytecodeInstance>;
+
+/// The rows `hydrate` reads of `rows`, by their index.
+fn hydrated(hydrate: HydrateRowsFn<'_>, rows: &[usize]) -> Result<HydratedRows> {
+    Ok(hydrate(rows)?.into_iter().collect())
+}
+
+/// What an exact subtree says of `observed` among `candidates`, by position
+/// in `observed`, and the positions it leaves to scoring.
+fn first_pass(
+    inputs: &ScoreInputs<'_, '_>,
+    assigned_observed: &[Option<usize>],
+    observed: &[usize],
+    candidates: &[usize],
+) -> (Vec<Option<usize>>, Vec<(usize, usize)>) {
+    match inputs.subtree_keys {
+        Some(exact) => exact_subtree_fast_proposals(
+            inputs.reference_graph,
+            inputs.observed_graph,
+            assigned_observed,
+            exact,
+            observed,
+            candidates,
+        ),
+        None => (
+            vec![None; observed.len()],
+            observed.iter().copied().enumerate().collect(),
+        ),
+    }
+}
+
+/// Each instance of `observed` with the candidate `results` gives its place.
+fn proposals(observed: &[usize], results: &[Option<usize>]) -> Vec<(usize, usize)> {
+    (observed.iter().zip(results))
+        .filter_map(|(&index, candidate)| candidate.map(|candidate| (index, candidate)))
+        .collect()
+}
+
+/// `score_fallback_entries` of `entries` over rows read from their stores.
+fn score_hydrated(
+    inputs: &ScoreInputs<'_, '_>,
+    (assigned_reference, assigned_observed): (&[Option<usize>], &[Option<usize>]),
+    (reference, observed): (&HydratedRows, &HydratedRows),
+    (representatives, multiplicities): (&[usize], &AHashMap<usize, usize>),
+    content_index: Option<&IdentityCandidateIndex>,
+    entries: &[(usize, usize)],
+) -> Vec<(usize, usize)> {
+    let context = IdentityScoreContext {
+        reference: RowSource::Hydrated(reference),
+        observed: RowSource::Hydrated(observed),
+        reference_graph: inputs.reference_graph,
+        observed_graph: inputs.observed_graph,
+        assigned_reference,
+        assigned_observed,
+        subtree_keys: inputs.subtree_keys.map(|exact| &exact.keys),
+    };
+    score_fallback_entries(
+        &context,
+        representatives,
+        multiplicities,
+        content_index,
+        entries,
+    )
 }
 
 fn score_compact_with_content_check(
@@ -1366,19 +1421,11 @@ fn try_score_compact_from_cache(
     {
         let content_index =
             IdentityCandidateIndex::build(RowSource::Hydrated(&cache.ref_rows), representatives);
-        let context = IdentityScoreContext {
-            reference: RowSource::Hydrated(&cache.ref_rows),
-            observed: RowSource::Hydrated(&cache.obs_rows),
-            reference_graph: inputs.reference_graph,
-            observed_graph: inputs.observed_graph,
-            assigned_reference: assignments.0,
-            assigned_observed: assignments.1,
-            subtree_keys: inputs.subtree_keys.map(|exact| &exact.keys),
-        };
-        return Some(score_fallback_entries(
-            &context,
-            representatives,
-            multiplicities,
+        return Some(score_hydrated(
+            inputs,
+            assignments,
+            (&cache.ref_rows, &cache.obs_rows),
+            (representatives, multiplicities),
             content_index.as_ref(),
             fallback,
         ));
@@ -1430,35 +1477,9 @@ fn score_compact_single_group(
     compact: &CompactMatching<'_>,
     cache: Option<(&mut CompactRefBearingCache<'_>, usize)>,
 ) -> Result<Vec<(usize, usize)>> {
-    let (assigned_reference, assigned_observed) = assignments;
-    let (mut results, fallback) = if let Some(exact) = inputs.subtree_keys {
-        exact_subtree_fast_proposals(
-            inputs.reference_graph,
-            inputs.observed_graph,
-            assigned_observed,
-            exact,
-            observed_group,
-            candidates,
-        )
-    } else {
-        (
-            vec![None; observed_group.len()],
-            observed_group
-                .iter()
-                .enumerate()
-                .map(|(pos, &idx)| (pos, idx))
-                .collect(),
-        )
-    };
-    let finish = |results: Vec<Option<usize>>| {
-        observed_group
-            .iter()
-            .zip(results)
-            .filter_map(|(&index, candidate)| candidate.map(|candidate| (index, candidate)))
-            .collect()
-    };
+    let (mut results, fallback) = first_pass(inputs, assignments.1, observed_group, candidates);
     if fallback.is_empty() {
-        return Ok(finish(results));
+        return Ok(proposals(observed_group, &results));
     }
     let (representatives, multiplicities) = compact_candidate_representatives(
         inputs.reference_graph,
@@ -1467,7 +1488,7 @@ fn score_compact_single_group(
         candidates,
     );
     let rep_index = RepKeysIndex::build(&representatives, compact.ref_meta);
-    if !compact_group_has_ambiguous_pair(&fallback, &rep_index, compact) {
+    if !(fallback.iter()).any(|&(_, index)| rep_index.is_obs_ambiguous(compact.obs_meta[index])) {
         score_compact_with_content_check(
             &fallback,
             &representatives,
@@ -1480,7 +1501,7 @@ fn score_compact_single_group(
                 ref_m.reflexive && ref_m.exact_digest == compact.obs_meta[obs_idx].exact_digest
             },
         );
-        return Ok(finish(results));
+        return Ok(proposals(observed_group, &results));
     }
 
     if let Some((cache, group_idx)) = cache {
@@ -1497,47 +1518,30 @@ fn score_compact_single_group(
             for (pos, candidate) in resolved {
                 results[pos] = Some(candidate);
             }
-            return Ok(finish(results));
+            return Ok(proposals(observed_group, &results));
         }
     }
 
-    let ref_rows: AHashMap<usize, SettingsBytecodeInstance> =
-        (compact.hydrate_ref)(&representatives)?
-            .into_iter()
-            .collect();
-    let content_index = if representatives.len() > 1
-        && fallback
-            .iter()
-            .any(|&(_, index)| !inputs.observed_graph.has_edges(index))
-    {
-        IdentityCandidateIndex::build(RowSource::Hydrated(&ref_rows), &representatives)
-    } else {
-        None
-    };
+    let ref_rows = hydrated(compact.hydrate_ref, &representatives)?;
+    let content_index = (representatives.len() > 1
+        && (fallback.iter()).any(|&(_, index)| !inputs.observed_graph.has_edges(index)))
+    .then(|| IdentityCandidateIndex::build(RowSource::Hydrated(&ref_rows), &representatives))
+    .flatten();
     for chunk in fallback.chunks(COMPACT_HYDRATE_BATCH) {
-        let obs_indices: Vec<usize> = chunk.iter().map(|&(_, idx)| idx).collect();
-        let obs_rows: AHashMap<usize, SettingsBytecodeInstance> =
-            (compact.hydrate_obs)(&obs_indices)?.into_iter().collect();
-        let context = IdentityScoreContext {
-            reference: RowSource::Hydrated(&ref_rows),
-            observed: RowSource::Hydrated(&obs_rows),
-            reference_graph: inputs.reference_graph,
-            observed_graph: inputs.observed_graph,
-            assigned_reference,
-            assigned_observed,
-            subtree_keys: inputs.subtree_keys.map(|exact| &exact.keys),
-        };
-        for (pos, candidate) in score_fallback_entries(
-            &context,
-            &representatives,
-            &multiplicities,
+        let wanted = chunk.iter().map(|&(_, index)| index).collect::<Vec<_>>();
+        let obs_rows = hydrated(compact.hydrate_obs, &wanted)?;
+        for (pos, candidate) in score_hydrated(
+            inputs,
+            assignments,
+            (&ref_rows, &obs_rows),
+            (&representatives, &multiplicities),
             content_index.as_ref(),
             chunk,
         ) {
             results[pos] = Some(candidate);
         }
     }
-    Ok(finish(results))
+    Ok(proposals(observed_group, &results))
 }
 
 fn score_compact_ref_free_jobs(
@@ -1548,217 +1552,155 @@ fn score_compact_ref_free_jobs(
     assigned_observed: &[Option<usize>],
     compact: &CompactMatching<'_>,
 ) -> Result<Vec<ScoredProposals>> {
-    struct PendingFallback {
+    struct Pending<'g> {
         slot: usize,
-        observed_group: Vec<usize>,
+        observed: &'g [usize],
         results: Vec<Option<usize>>,
         fallback: Vec<(usize, usize)>,
         representatives: Vec<usize>,
         multiplicities: AHashMap<usize, usize>,
-        min_ref_row: usize,
     }
 
-    let mut final_results: Vec<Option<ScoredProposals>> = vec![None; ref_free_jobs.len()];
+    let assignments = (assigned_reference, assigned_observed);
     let fast_pass = |(slot, (group_idx, candidates)): (usize, &(usize, Vec<usize>))| {
         let started = Instant::now();
-        let observed_slice = groups[*group_idx].1.as_slice();
-        let (results, fallback) = if let Some(exact) = inputs.subtree_keys {
-            exact_subtree_fast_proposals(
-                inputs.reference_graph,
-                inputs.observed_graph,
-                assigned_observed,
-                exact,
-                observed_slice,
-                candidates,
-            )
+        let observed = groups[*group_idx].1.as_slice();
+        let (results, fallback) = first_pass(inputs, assigned_observed, observed, candidates);
+        let (fallback, representatives, multiplicities) = if fallback.is_empty() {
+            (fallback, Vec::new(), AHashMap::new())
         } else {
-            (
-                vec![None; observed_slice.len()],
-                observed_slice
-                    .iter()
-                    .enumerate()
-                    .map(|(pos, &idx)| (pos, idx))
-                    .collect(),
-            )
-        };
-        if fallback.is_empty() {
-            let proposals = observed_slice
-                .iter()
-                .zip(results)
-                .filter_map(|(&index, candidate)| candidate.map(|candidate| (index, candidate)))
-                .collect();
-            return (slot, Ok((proposals, started.elapsed())));
-        }
-        let (representatives, multiplicities) = compact_candidate_representatives(
-            inputs.reference_graph,
-            inputs.subtree_keys,
-            compact.ref_meta,
-            candidates,
-        );
-        let (fallback, representatives) = prune_ref_free_fallback(
-            fallback,
-            representatives,
-            &multiplicities,
-            inputs.subtree_keys,
-            compact.ref_meta,
-            compact.obs_meta,
-        );
-        if fallback.is_empty() || representatives.is_empty() {
-            let proposals = observed_slice
-                .iter()
-                .zip(results)
-                .filter_map(|(&index, candidate)| candidate.map(|candidate| (index, candidate)))
-                .collect();
-            return (slot, Ok((proposals, started.elapsed())));
-        }
-        let min_ref_row = representatives.iter().copied().min().unwrap_or(0);
-        (
-            slot,
-            Err(PendingFallback {
-                slot,
-                observed_group: observed_slice.to_vec(),
-                results,
+            let (representatives, multiplicities) = compact_candidate_representatives(
+                inputs.reference_graph,
+                inputs.subtree_keys,
+                compact.ref_meta,
+                candidates,
+            );
+            let (fallback, representatives) = prune_ref_free_fallback(
                 fallback,
                 representatives,
-                multiplicities,
-                min_ref_row,
-            }),
-        )
+                &multiplicities,
+                inputs.subtree_keys,
+                compact.ref_meta,
+                compact.obs_meta,
+            );
+            (fallback, representatives, multiplicities)
+        };
+        if fallback.is_empty() || representatives.is_empty() {
+            return Ok((slot, (proposals(observed, &results), started.elapsed())));
+        }
+        Err(Box::new(Pending {
+            slot,
+            observed,
+            results,
+            fallback,
+            representatives,
+            multiplicities,
+        }))
     };
     let outcomes: Vec<_> = if ref_free_jobs.len() >= 2 && rayon::current_num_threads() > 1 {
-        ref_free_jobs
-            .par_iter()
-            .enumerate()
+        (ref_free_jobs.par_iter().enumerate())
             .map(fast_pass)
             .collect()
     } else {
         ref_free_jobs.iter().enumerate().map(fast_pass).collect()
     };
 
-    let mut pending: Vec<PendingFallback> = Vec::new();
-    for (slot, outcome) in outcomes {
+    let mut scored: Vec<Option<ScoredProposals>> = vec![None; ref_free_jobs.len()];
+    let mut pending = Vec::new();
+    for outcome in outcomes {
         match outcome {
-            Ok(done) => final_results[slot] = Some(done),
-            Err(job) => pending.push(job),
+            Ok((slot, done)) => scored[slot] = Some(done),
+            Err(job) => pending.push(*job),
         }
     }
-    pending.sort_unstable_by_key(|job| job.min_ref_row);
+    pending.sort_by_cached_key(|job| job.representatives.iter().copied().min().unwrap_or(0));
 
+    let index_of = |rows: &AHashMap<usize, SettingsBytecodeInstance>, job: &Pending<'_>| {
+        (job.representatives.len() > 1)
+            .then(|| IdentityCandidateIndex::build(RowSource::Hydrated(rows), &job.representatives))
+            .flatten()
+    };
     let mut cursor = 0usize;
     while cursor < pending.len() {
+        // A group too large for one batch reads its observed rows a batch
+        // at a time; smaller groups share the rows of one read.
         if pending[cursor].fallback.len() > COMPACT_HYDRATE_BATCH {
             let job = &mut pending[cursor];
             let started = Instant::now();
-            let ref_rows: AHashMap<usize, SettingsBytecodeInstance> =
-                (compact.hydrate_ref)(&job.representatives)?
-                    .into_iter()
-                    .collect();
-            let content_index = if job.representatives.len() > 1 {
-                IdentityCandidateIndex::build(RowSource::Hydrated(&ref_rows), &job.representatives)
-            } else {
-                None
-            };
+            let ref_rows = hydrated(compact.hydrate_ref, &job.representatives)?;
+            let content_index = index_of(&ref_rows, job);
             for chunk in job.fallback.chunks(COMPACT_HYDRATE_BATCH) {
-                let obs_indices: Vec<usize> = chunk.iter().map(|&(_, idx)| idx).collect();
-                let obs_rows: AHashMap<usize, SettingsBytecodeInstance> =
-                    (compact.hydrate_obs)(&obs_indices)?.into_iter().collect();
-                let context = IdentityScoreContext {
-                    reference: RowSource::Hydrated(&ref_rows),
-                    observed: RowSource::Hydrated(&obs_rows),
-                    reference_graph: inputs.reference_graph,
-                    observed_graph: inputs.observed_graph,
-                    assigned_reference,
-                    assigned_observed,
-                    subtree_keys: inputs.subtree_keys.map(|exact| &exact.keys),
-                };
-                for (pos, candidate) in score_fallback_entries(
-                    &context,
-                    &job.representatives,
-                    &job.multiplicities,
+                let wanted = chunk.iter().map(|&(_, index)| index).collect::<Vec<_>>();
+                let obs_rows = hydrated(compact.hydrate_obs, &wanted)?;
+                for (pos, candidate) in score_hydrated(
+                    inputs,
+                    assignments,
+                    (&ref_rows, &obs_rows),
+                    (&job.representatives, &job.multiplicities),
                     content_index.as_ref(),
                     chunk,
                 ) {
                     job.results[pos] = Some(candidate);
                 }
             }
-            let proposals = job
-                .observed_group
-                .iter()
-                .zip(job.results.iter().copied())
-                .filter_map(|(&index, candidate)| candidate.map(|candidate| (index, candidate)))
-                .collect();
-            final_results[job.slot] = Some((proposals, started.elapsed()));
+            scored[job.slot] = Some((proposals(job.observed, &job.results), started.elapsed()));
             cursor += 1;
             continue;
         }
 
         let batch_start = cursor;
-        let mut ref_set = Vec::new();
-        let mut obs_set = Vec::new();
+        let (mut wanted_reference, mut wanted_observed) = (Vec::new(), Vec::new());
         while cursor < pending.len() {
-            let add_ref = pending[cursor].representatives.len();
-            let add_obs = pending[cursor].fallback.len();
+            let job = &pending[cursor];
             if cursor > batch_start
-                && ref_set.len() + obs_set.len() + add_ref + add_obs > COMPACT_HYDRATE_BATCH
+                && wanted_reference.len()
+                    + wanted_observed.len()
+                    + job.representatives.len()
+                    + job.fallback.len()
+                    > COMPACT_HYDRATE_BATCH
             {
                 break;
             }
-            ref_set.extend_from_slice(&pending[cursor].representatives);
-            obs_set.extend(pending[cursor].fallback.iter().map(|&(_, idx)| idx));
+            wanted_reference.extend_from_slice(&job.representatives);
+            wanted_observed.extend(job.fallback.iter().map(|&(_, index)| index));
             cursor += 1;
         }
-        let (ref_res, obs_res) = rayon::join(
-            || (compact.hydrate_ref)(&ref_set),
-            || (compact.hydrate_obs)(&obs_set),
+        let (ref_rows, obs_rows) = rayon::join(
+            || hydrated(compact.hydrate_ref, &wanted_reference),
+            || hydrated(compact.hydrate_obs, &wanted_observed),
         );
-        let ref_rows: AHashMap<usize, SettingsBytecodeInstance> = ref_res?.into_iter().collect();
-        let obs_rows: AHashMap<usize, SettingsBytecodeInstance> = obs_res?.into_iter().collect();
-        let context = IdentityScoreContext {
-            reference: RowSource::Hydrated(&ref_rows),
-            observed: RowSource::Hydrated(&obs_rows),
-            reference_graph: inputs.reference_graph,
-            observed_graph: inputs.observed_graph,
-            assigned_reference,
-            assigned_observed,
-            subtree_keys: inputs.subtree_keys.map(|exact| &exact.keys),
-        };
-        let batch_slice = &mut pending[batch_start..cursor];
-        let score_one = |job: &mut PendingFallback| {
+        let (ref_rows, obs_rows) = (ref_rows?, obs_rows?);
+        let batch = &mut pending[batch_start..cursor];
+        let score_one = |job: &mut Pending<'_>| {
             let started = Instant::now();
-            let content_index = if job.representatives.len() > 1 {
-                IdentityCandidateIndex::build(RowSource::Hydrated(&ref_rows), &job.representatives)
-            } else {
-                None
-            };
-            for (pos, candidate) in score_fallback_entries(
-                &context,
-                &job.representatives,
-                &job.multiplicities,
+            let content_index = index_of(&ref_rows, job);
+            for (pos, candidate) in score_hydrated(
+                inputs,
+                assignments,
+                (&ref_rows, &obs_rows),
+                (&job.representatives, &job.multiplicities),
                 content_index.as_ref(),
                 &job.fallback,
             ) {
                 job.results[pos] = Some(candidate);
             }
-            let proposals = job
-                .observed_group
-                .iter()
-                .zip(job.results.iter().copied())
-                .filter_map(|(&index, candidate)| candidate.map(|candidate| (index, candidate)))
-                .collect();
-            (job.slot, (proposals, started.elapsed()))
+            (
+                job.slot,
+                (proposals(job.observed, &job.results), started.elapsed()),
+            )
         };
-        let scored: Vec<(usize, ScoredProposals)> =
-            if batch_slice.len() >= 2 && rayon::current_num_threads() > 1 {
-                batch_slice.par_iter_mut().map(score_one).collect()
+        let done: Vec<(usize, ScoredProposals)> =
+            if batch.len() >= 2 && rayon::current_num_threads() > 1 {
+                batch.par_iter_mut().map(score_one).collect()
             } else {
-                batch_slice.iter_mut().map(score_one).collect()
+                batch.iter_mut().map(score_one).collect()
             };
-        for (slot, result) in scored {
-            final_results[slot] = Some(result);
+        for (slot, result) in done {
+            scored[slot] = Some(result);
         }
     }
 
-    Ok(final_results.into_iter().map(Option::unwrap).collect())
+    Ok(scored.into_iter().map(Option::unwrap).collect())
 }
 
 fn compact_persistent_identities_follow_mapping(
