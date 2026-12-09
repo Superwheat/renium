@@ -3768,11 +3768,9 @@ fn verify_pushed_sources(
     bridge: &BridgeServer,
     changes: &EditorChangeSet,
     transaction_id: Option<&str>,
-    prefetched: Option<Value>,
     summary: &mut Map<String, Value>,
 ) -> Result<()> {
-    let mut verification =
-        verify_editor_source_changes_with_prefetched(bridge, changes, transaction_id, prefetched)?;
+    let mut verification = verify_editor_source_changes(bridge, changes, transaction_id)?;
     if !verification.failed_indexes.is_empty() {
         let retry_changes = EditorChangeSet {
             source_changes: verification
@@ -4498,7 +4496,7 @@ fn push_with_reader_platform(
             rerouted_fields,
             offline_route,
         );
-        let (mut summary, mut inline_commit_result, mut inline_release_result, post_import_sources) = {
+        let (mut summary, mut inline_commit_result, mut inline_release_result) = {
             let transaction_id = transaction.as_ref().map(|value| value.id.as_str());
             let phase_started = Instant::now();
             let result = crate::studio::native::editor::send_editor_change_batches_with_options(
@@ -4513,12 +4511,7 @@ fn push_with_reader_platform(
             );
             log_timing("native editor change batches", phase_started);
             let batch = result?;
-            (
-                batch.summary,
-                batch.commit_result,
-                batch.release_result,
-                batch.post_import_sources,
-            )
+            (batch.summary, batch.commit_result, batch.release_result)
         };
         if handle_bulk_fallback_capture(&summary, transaction.as_mut())? {
             return Ok(summary);
@@ -4529,7 +4522,6 @@ fn push_with_reader_platform(
                 bridge,
                 &changes,
                 transaction.as_ref().map(|value| value.id.as_str()),
-                post_import_sources,
                 &mut summary,
             )?;
         }
@@ -5916,42 +5908,10 @@ fn drop_unchanged_source_changes(
     Ok((unchanged.len(), inexact))
 }
 
-fn parse_live_source_batch_rows(
-    batch: &[usize],
-    response: LiveSourceBatch,
-) -> HashMap<usize, std::result::Result<LiveSource, String>> {
-    let batch_indexes = batch.iter().copied().collect::<HashSet<_>>();
-    let mut sources = HashMap::with_capacity(response.rows.len().min(batch.len()));
-    for row in response.rows {
-        if !batch_indexes.contains(&row.index) || sources.contains_key(&row.index) {
-            continue;
-        }
-        let value = match (row.source, row.error) {
-            (Some(source), _) => Ok(LiveSource {
-                source,
-                class_name: row.class_name,
-            }),
-            (None, Some(error)) => Err(error),
-            (None, None) => Err("Studio did not return the script Source".to_string()),
-        };
-        sources.insert(row.index, value);
-    }
-    sources
-}
-
 fn verify_editor_source_changes(
     bridge: &BridgeServer,
     changes: &EditorChangeSet,
     transaction_id: Option<&str>,
-) -> Result<EditorSourceVerification> {
-    verify_editor_source_changes_with_prefetched(bridge, changes, transaction_id, None)
-}
-
-fn verify_editor_source_changes_with_prefetched(
-    bridge: &BridgeServer,
-    changes: &EditorChangeSet,
-    transaction_id: Option<&str>,
-    mut prefetched: Option<Value>,
 ) -> Result<EditorSourceVerification> {
     let mut pending = changes
         .source_changes
@@ -5972,31 +5932,17 @@ fn verify_editor_source_changes_with_prefetched(
         if !delay.is_zero() {
             std::thread::sleep(delay);
         }
-        let mut sources = prefetched
-            .take()
-            .and_then(|value| serde_json::from_value::<LiveSourceBatch>(value).ok())
-            .map(|batch| parse_live_source_batch_rows(&pending, batch))
-            .unwrap_or_default();
-        let remaining = pending
-            .iter()
-            .copied()
-            .filter(|index| !sources.contains_key(index))
-            .collect::<Vec<_>>();
-        if !remaining.is_empty() {
-            let fetched =
-                match fetch_live_editor_sources(bridge, changes, &remaining, transaction_id) {
-                    Ok(fetched) => fetched,
-                    Err(error) if attempt + 1 < retry_delays.len() => {
-                        crate::log_global(
-                            3,
-                            format_args!("Studio source verification read will retry: {error:#}"),
-                        );
-                        continue;
-                    }
-                    Err(error) => return Err(error),
-                };
-            sources.extend(fetched);
-        }
+        let sources = match fetch_live_editor_sources(bridge, changes, &pending, transaction_id) {
+            Ok(sources) => sources,
+            Err(error) if attempt + 1 < retry_delays.len() => {
+                crate::log_global(
+                    3,
+                    format_args!("Studio source verification read will retry: {error:#}"),
+                );
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
         pending.retain(|index| {
             let change = &changes.source_changes[*index];
             let expected = change.source.as_deref().unwrap_or_default();

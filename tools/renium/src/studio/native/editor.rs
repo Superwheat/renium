@@ -4712,20 +4712,11 @@ pub(crate) fn wait_for_editor_review_decision(
     Ok(false)
 }
 
-#[derive(Default)]
-#[cfg_attr(not(windows), allow(dead_code))]
-struct InlinePostImport<'a> {
-    properties: Option<&'a [EditorPropertyChange]>,
-    verify_properties: Option<&'a [EditorPropertyChange]>,
-    verify_source_selectors: Option<&'a [Value]>,
-}
-
 fn send_editor_binary_import(
     bridge: &BridgeServer,
     binary_import: &EditorBinaryImport,
     transaction_id: &str,
     container_settings: &[EditorPropertyChange],
-    inline: InlinePostImport<'_>,
 ) -> Result<Value> {
     #[cfg(windows)]
     if binary_import.native_replacement.is_some() {
@@ -4734,10 +4725,9 @@ fn send_editor_binary_import(
             binary_import,
             transaction_id,
             container_settings,
-            inline,
         );
     }
-    let _ = (container_settings, inline);
+    let _ = container_settings;
     const RAW_CHUNK_BYTES: usize = 2 * 1024 * 1024;
     let import_id = format!("{}-{}", current_millis(), fnv1a_hex(&binary_import.bytes));
     let total_chunks = binary_import.bytes.len().div_ceil(RAW_CHUNK_BYTES);
@@ -4810,7 +4800,6 @@ fn send_editor_service_replacement(
     import: &EditorBinaryImport,
     transaction_id: &str,
     container_settings: &[EditorPropertyChange],
-    inline: InlinePostImport<'_>,
 ) -> Result<Value> {
     let plan = import
         .native_replacement
@@ -4965,10 +4954,6 @@ fn send_editor_service_replacement(
             .get("nativeInlineReceiptChunks")
             .and_then(Value::as_bool)
             == Some(true);
-        let inline_post_import = begin
-            .get("nativeInlinePostImportProperties")
-            .and_then(Value::as_bool)
-            == Some(true);
         let mut final_receipt = None;
         let mut final_receipt_chunks = None;
         let chunks = chunks
@@ -5018,20 +5003,6 @@ fn send_editor_service_replacement(
         }
         if let Some(chunks) = final_receipt_chunks {
             finish_params["nativeReceiptChunks"] = Value::Array(chunks);
-        }
-        if inline_post_import {
-            if let Some(props) = inline.properties {
-                finish_params["postImportPropertyChanges"] = serde_json::to_value(props)?;
-                finish_params["nativeRootTargetIds"] = json!(cfg!(target_os = "macos"));
-                if let Some(verify_rows) = inline.verify_properties {
-                    finish_params["verifyPropertyChanges"] = serde_json::to_value(verify_rows)?;
-                }
-            }
-            if let Some(selectors) = inline.verify_source_selectors
-                && !selectors.is_empty()
-            {
-                finish_params["verifySourceSelectors"] = Value::Array(selectors.to_vec());
-            }
         }
         let response = bridge.call("finishEditorBinaryImport", finish_params);
         log_timing("native import complete", import_step_started);
@@ -5264,95 +5235,11 @@ fn collect_post_import_property_changes(
     property_changes
 }
 
-fn has_post_import_instance_or_source_changes(
-    changes: &EditorChangeSet,
-    import: &EditorBinaryImport,
-) -> bool {
-    let has_instances = changes.instance_changes.iter().any(|change| {
-        if import.imports_service(&change.service) {
-            return false;
-        }
-        if change.mode != "upsertInstances" {
-            return true;
-        }
-        change.instances.iter().any(|instance| {
-            !import.imports_path(
-                &change.service,
-                &instance.path_segments,
-                &instance.path_ordinals,
-            )
-        })
-    });
-    if has_instances {
-        return true;
-    }
-    changes.source_changes.iter().any(|change| {
-        !import.imports_path(
-            &change.service,
-            &change.path_segments,
-            &change.path_ordinals,
-        )
-    })
-}
-
-fn build_inline_verify_rows(
-    container_settings: &[EditorPropertyChange],
-    property_changes: &[EditorPropertyChange],
-    pre_import_verification: &crate::editor::native_roots::NativeRootVerification,
-    strip_terrain_grids: bool,
-) -> Option<Vec<EditorPropertyChange>> {
-    let total = container_settings.len() + property_changes.len();
-    if total == 0 || total > PROPERTY_BATCH_MAX_ITEMS {
-        return None;
-    }
-    let mut rows = Vec::with_capacity(total);
-    for row in container_settings.iter().chain(property_changes.iter()) {
-        let mut row = row.clone();
-        pre_import_verification.remove_verified_properties(&mut row);
-        if strip_terrain_grids && row.class_name == "Terrain" {
-            row.properties
-                .retain(|name, _| !matches!(name.as_str(), "SmoothGrid" | "PhysicsGrid"));
-        }
-        rows.push(row);
-    }
-    Some(rows)
-}
-
-const INLINE_VERIFY_SOURCE_MAX_ITEMS: usize = 2_000;
-const INLINE_VERIFY_SOURCE_MAX_BYTES: usize = 4 * 1024 * 1024;
-
-fn build_inline_verify_source_selectors(changes: &EditorChangeSet) -> Option<Vec<Value>> {
-    let mut selectors = Vec::new();
-    let mut total_bytes = 0usize;
-    for (index, change) in changes.source_changes.iter().enumerate() {
-        if change.deleted {
-            continue;
-        }
-        let Some(source) = change.source.as_ref() else {
-            continue;
-        };
-        if selectors.len() >= INLINE_VERIFY_SOURCE_MAX_ITEMS
-            || (!selectors.is_empty()
-                && total_bytes.saturating_add(source.len()) > INLINE_VERIFY_SOURCE_MAX_BYTES)
-        {
-            break;
-        }
-        total_bytes = total_bytes.saturating_add(source.len());
-        selectors.push(json!({
-            "index": index,
-            "pathSegments": &change.path_segments,
-            "pathOrdinals": &change.path_ordinals,
-        }));
-    }
-    (!selectors.is_empty()).then_some(selectors)
-}
-
 pub(crate) struct EditorBatchResult {
     pub(crate) summary: Map<String, Value>,
     pub(crate) individual_dispatches: usize,
     pub(crate) commit_result: Option<Value>,
     pub(crate) release_result: Option<Value>,
-    pub(crate) post_import_sources: Option<Value>,
 }
 
 pub(crate) fn send_editor_change_batches(
@@ -5421,90 +5308,24 @@ fn apply_pre_import_root_changes(
     Ok((pre_import_changes, pre_import_verification))
 }
 
-#[derive(Default)]
-struct BinaryImportOutcome {
-    payload_verified_services: std::collections::BTreeSet<String>,
-    inline_property_summary: Option<Value>,
-    inline_verify_summary: Option<Value>,
-    inline_native_root_targets: Option<Value>,
-    inline_post_import_sources: Option<Value>,
-    inline_verify_rows_kept: Option<Vec<EditorPropertyChange>>,
-    inline_verify_rows_sent: bool,
-}
-
 fn run_editor_binary_import(
     bridge: &BridgeServer,
     binary_import: &mut EditorBinaryImport,
     changes: &EditorChangeSet,
-    (property_changes, pre_import_verification, native_import): (
-        &[EditorPropertyChange],
-        &crate::editor::native_roots::NativeRootVerification,
-        bool,
-    ),
     transaction_id: Option<&str>,
     summary: &mut Map<String, Value>,
-) -> Result<BinaryImportOutcome> {
+) -> Result<std::collections::BTreeSet<String>> {
     binary_import.finish_encode()?;
     let transaction_id =
         transaction_id.context("Native editor import requires an active transaction")?;
     let container_settings = container_setting_rows(changes, binary_import);
-    let no_post_import_instances_or_sources =
-        !has_post_import_instance_or_source_changes(changes, binary_import);
-    let can_inline_properties = binary_import.native_replacement.is_some()
-        && no_post_import_instances_or_sources
-        && !property_changes.is_empty()
-        && property_changes.len() <= PROPERTY_BATCH_MAX_ITEMS;
-    let inline_verify_rows = if can_inline_properties {
-        build_inline_verify_rows(
-            &container_settings,
-            property_changes,
-            pre_import_verification,
-            native_import,
-        )
-    } else {
-        None
-    };
-    let inline_verify_source_selectors =
-        if binary_import.native_replacement.is_some() && no_post_import_instances_or_sources {
-            build_inline_verify_source_selectors(changes)
-        } else {
-            None
-        };
-    let mut out = BinaryImportOutcome {
-        inline_verify_rows_sent: inline_verify_rows.is_some(),
-        ..Default::default()
-    };
-    let mut response = send_editor_binary_import(
-        bridge,
-        binary_import,
-        transaction_id,
-        &container_settings,
-        InlinePostImport {
-            properties: can_inline_properties.then_some(property_changes),
-            verify_properties: inline_verify_rows.as_deref(),
-            verify_source_selectors: inline_verify_source_selectors.as_deref(),
-        },
-    )?;
-    out.inline_verify_rows_kept = inline_verify_rows;
-    let mut additive_native_roots = None;
-    if let Some(object) = response.as_object_mut() {
-        out.inline_property_summary = object
-            .remove("postImportPropertySummary")
-            .filter(|value| !value.is_null());
-        out.inline_verify_summary = object
-            .remove("postImportVerifySummary")
-            .filter(|value| !value.is_null());
-        out.inline_native_root_targets = object
-            .remove("postImportNativeRootTargets")
-            .filter(|value| !value.is_null());
-        out.inline_post_import_sources = object
-            .remove("postImportSources")
-            .filter(|value| !value.is_null());
-        additive_native_roots = object
-            .remove("_additiveNativeRoots")
-            .filter(|value| !value.is_null());
-    }
-    out.payload_verified_services = verified_payload_services(binary_import, &response);
+    let mut response =
+        send_editor_binary_import(bridge, binary_import, transaction_id, &container_settings)?;
+    let additive_native_roots = response
+        .as_object_mut()
+        .and_then(|object| object.remove("_additiveNativeRoots"))
+        .filter(|value| !value.is_null());
+    let payload_verified_services = verified_payload_services(binary_import, &response);
     merge_editor_summary_checked(summary, &response)?;
     if let Some(roots) = additive_native_roots {
         summary.insert("_additiveNativeRoots".to_string(), roots);
@@ -5517,7 +5338,7 @@ fn run_editor_binary_import(
         "binaryInstances".to_string(),
         json!(binary_import.instance_count as u64),
     );
-    Ok(out)
+    Ok(payload_verified_services)
 }
 
 pub(crate) fn send_editor_change_batches_with_options(
@@ -5561,7 +5382,6 @@ pub(crate) fn send_editor_change_batches_with_options(
             individual_dispatches: 0,
             commit_result: None,
             release_result: None,
-            post_import_sources: None,
         });
     }
 
@@ -5581,25 +5401,11 @@ pub(crate) fn send_editor_change_batches_with_options(
 
     let property_changes =
         collect_post_import_property_changes(changes, binary_import.as_deref(), native_import);
-    let BinaryImportOutcome {
-        payload_verified_services,
-        inline_property_summary,
-        inline_verify_summary,
-        inline_native_root_targets,
-        inline_post_import_sources,
-        inline_verify_rows_kept,
-        inline_verify_rows_sent,
-    } = if let Some(binary_import) = binary_import.as_deref_mut() {
-        run_editor_binary_import(
-            bridge,
-            binary_import,
-            changes,
-            (&property_changes, &pre_import_verification, native_import),
-            transaction_id,
-            &mut summary,
-        )?
-    } else {
-        BinaryImportOutcome::default()
+    let payload_verified_services = match binary_import.as_deref_mut() {
+        Some(binary_import) => {
+            run_editor_binary_import(bridge, binary_import, changes, transaction_id, &mut summary)?
+        }
+        None => Default::default(),
     };
 
     let has_other_changes = binary_import.is_some()
@@ -5631,7 +5437,6 @@ pub(crate) fn send_editor_change_batches_with_options(
                 individual_dispatches: 0,
                 commit_result: None,
                 release_result: None,
-                post_import_sources: None,
             });
         }
     }
@@ -5680,7 +5485,6 @@ pub(crate) fn send_editor_change_batches_with_options(
             individual_dispatches: native_root_verification.completed_dispatches,
             commit_result: None,
             release_result: None,
-            post_import_sources: None,
         });
     }
 
@@ -5856,14 +5660,7 @@ pub(crate) fn send_editor_change_batches_with_options(
         json!((property_changes.len() + pre_import_changes.len()) as u64),
     );
     let started = Instant::now();
-    if let Some(prop_summary) = inline_property_summary {
-        merge_editor_summary_checked(&mut summary, &prop_summary)?;
-        if let Some(targets) = inline_native_root_targets {
-            summary.insert("nativeRootTargets".to_string(), targets);
-        }
-    } else {
-        send_property_batches(bridge, &property_changes, transaction_id, &mut summary)?;
-    }
+    send_property_batches(bridge, &property_changes, transaction_id, &mut summary)?;
     log_timing("native editor property batches", started);
 
     // Native mesh writes rebuild geometry, which moves welded neighbours and
@@ -5872,36 +5669,6 @@ pub(crate) fn send_editor_change_batches_with_options(
     let mesh_writes = post_writes.mesh;
     let root_writes = post_writes.root;
     let geometry_writes = post_writes.geometry;
-    let reusable_inline_verify = post_writes.select_inline_verify_summary(
-        inline_verify_summary.as_ref(),
-        inline_verify_rows_sent,
-        binary_import
-            .as_deref()
-            .is_some_and(|import| import.native_replacement.is_some()),
-    );
-    #[cfg(any(windows, target_os = "macos"))]
-    let pre_verified_unreadable = if let (Some(verify_rows), Some(verify_summary)) =
-        (inline_verify_rows_kept.as_deref(), reusable_inline_verify)
-        && verify_summary["ok"] == true
-        && verify_summary["verifyOnly"] == true
-        && verify_summary["errors"].as_f64() == Some(0.0)
-        && verify_summary["verifyMismatches"]
-            .as_array()
-            .is_some_and(Vec::is_empty)
-    {
-        Some(verify_unreadable_properties(
-            bridge,
-            verify_rows,
-            verify_summary,
-        )?)
-    } else {
-        None
-    };
-    #[cfg(not(any(windows, target_os = "macos")))]
-    let pre_verified_unreadable: Option<u64> = {
-        let _ = &inline_verify_rows_kept;
-        None
-    };
     if native_import && !pre_import_changes.is_empty() {
         let terrain_started = Instant::now();
         pre_import_verification = crate::editor::native_roots::verify_terrain_grids_after_import(
@@ -5966,24 +5733,13 @@ pub(crate) fn send_editor_change_batches_with_options(
             rows.extend(pre_import_changes);
             rows.retain(|row| payload_verified_services.contains(&row.service));
         }
-        let verified_fields = if let Some(verify_summary) = reusable_inline_verify {
-            verify_inline_native_property_rows(
-                bridge,
-                &rows,
-                verify_summary,
-                &native_root_verification,
-                pre_verified_unreadable,
-                &mut summary,
-            )?
-        } else {
-            verify_native_property_rows(
-                bridge,
-                &rows,
-                transaction_id.context("Native verification requires a transaction")?,
-                &native_root_verification,
-                &mut summary,
-            )?
-        };
+        let verified_fields = verify_native_property_rows(
+            bridge,
+            &rows,
+            transaction_id.context("Native verification requires a transaction")?,
+            &native_root_verification,
+            &mut summary,
+        )?;
         let expected_fields = rows
             .iter()
             .map(|row| row.properties.len() + row.attributes.len() + row.deleted_attributes.len())
@@ -6060,7 +5816,6 @@ pub(crate) fn send_editor_change_batches_with_options(
         individual_dispatches: native_root_verification.completed_dispatches,
         commit_result,
         release_result,
-        post_import_sources: inline_post_import_sources,
     })
 }
 
@@ -6757,69 +6512,6 @@ fn container_setting_rows(
         .collect()
 }
 
-fn verify_inline_native_property_rows(
-    bridge: &BridgeServer,
-    rows: &[EditorPropertyChange],
-    result: &Value,
-    native_roots: &crate::editor::native_roots::NativeRootVerification,
-    pre_verified_unreadable: Option<u64>,
-    summary: &mut Map<String, Value>,
-) -> Result<u64> {
-    if rows.is_empty() {
-        return Ok(0);
-    }
-    anyhow::ensure!(
-        result["ok"] == true
-            && result["verifyOnly"] == true
-            && result["errors"].as_f64() == Some(0.0),
-        "Studio did not complete read-only native property verification: {result}"
-    );
-    let mut verified = rows
-        .iter()
-        .map(|row| native_roots.verified_fields(row))
-        .sum::<u64>();
-    verified += result["verified"]
-        .as_u64()
-        .context("Studio omitted the verified property count")?;
-    let mut mismatches = Vec::new();
-    for mismatch in result["verifyMismatches"]
-        .as_array()
-        .context("Studio omitted container verification results")?
-    {
-        mismatches.push(
-            mismatch
-                .as_str()
-                .context("Invalid container verification result")?
-                .to_string(),
-        );
-    }
-    #[cfg(any(windows, target_os = "macos"))]
-    if mismatches.is_empty() {
-        if let Some(count) = pre_verified_unreadable {
-            verified += count;
-        } else {
-            let remaining = rows
-                .iter()
-                .cloned()
-                .map(|mut row| {
-                    native_roots.remove_verified_properties(&mut row);
-                    row
-                })
-                .collect::<Vec<_>>();
-            verified += verify_unreadable_properties(bridge, &remaining, result)?;
-        }
-    }
-    #[cfg(not(any(windows, target_os = "macos")))]
-    let _ = (bridge, pre_verified_unreadable);
-    anyhow::ensure!(
-        mismatches.is_empty(),
-        "Studio did not retain native supplemental properties: {}",
-        mismatches.join(", ")
-    );
-    summary.insert("nativePropertiesVerified".to_string(), json!(verified));
-    Ok(verified)
-}
-
 fn verify_native_property_rows(
     bridge: &BridgeServer,
     rows: &[EditorPropertyChange],
@@ -7400,17 +7092,6 @@ impl NativePostWriteCounts {
             mesh,
         }
     }
-
-    fn select_inline_verify_summary<'a>(
-        &self,
-        inline_verify_summary: Option<&'a Value>,
-        inline_verify_rows_sent: bool,
-        has_native_replacement: bool,
-    ) -> Option<&'a Value> {
-        (self.root == 0 && self.geometry == 0 && inline_verify_rows_sent && has_native_replacement)
-            .then_some(inline_verify_summary)
-            .flatten()
-    }
 }
 
 #[cfg(test)]
@@ -7418,66 +7099,7 @@ mod export_worker_tests {
     use std::sync::mpsc;
     use std::time::Duration;
 
-    use super::{NativePostWriteCounts, run_workers_and_drain};
-
-    #[test]
-    fn inline_native_verify_is_rejected_when_root_or_geometry_writes_follow() {
-        let ok_verify = serde_json::json!({
-            "ok": true,
-            "verifyOnly": true,
-            "errors": 0,
-            "verifyMismatches": [],
-        });
-        let empty = serde_json::Map::new();
-        let with_root = serde_json::Map::from_iter([(
-            "nativeRootWrites".into(),
-            serde_json::json!([{ "className": "MeshPart" }]),
-        )]);
-        let with_geometry = serde_json::Map::from_iter([(
-            "nativeGeometryWrites".into(),
-            serde_json::json!([{ "className": "UnionOperation" }]),
-        )]);
-        let with_both = serde_json::Map::from_iter([
-            (
-                "nativeRootWrites".into(),
-                serde_json::json!([{ "className": "MeshPart" }]),
-            ),
-            (
-                "nativeGeometryWrites".into(),
-                serde_json::json!([{ "className": "UnionOperation" }]),
-            ),
-        ]);
-        assert!(
-            NativePostWriteCounts::from_summary(&empty)
-                .select_inline_verify_summary(Some(&ok_verify), true, true)
-                .is_some()
-        );
-        assert!(
-            NativePostWriteCounts::from_summary(&with_root)
-                .select_inline_verify_summary(Some(&ok_verify), true, true)
-                .is_none()
-        );
-        assert!(
-            NativePostWriteCounts::from_summary(&with_geometry)
-                .select_inline_verify_summary(Some(&ok_verify), true, true)
-                .is_none()
-        );
-        assert!(
-            NativePostWriteCounts::from_summary(&with_both)
-                .select_inline_verify_summary(Some(&ok_verify), true, true)
-                .is_none()
-        );
-        assert!(
-            NativePostWriteCounts::from_summary(&empty)
-                .select_inline_verify_summary(Some(&ok_verify), false, true)
-                .is_none()
-        );
-        assert!(
-            NativePostWriteCounts::from_summary(&empty)
-                .select_inline_verify_summary(Some(&ok_verify), true, false)
-                .is_none()
-        );
-    }
+    use super::run_workers_and_drain;
 
     #[cfg(windows)]
     #[test]

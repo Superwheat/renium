@@ -9989,8 +9989,7 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 			nativeHandoff = if wholeServices then 1 else nil,
 			nativeReceiptFormat = if wholeServices then 2 else nil,
 			nativeInlineReceipt = if wholeServices then true else nil,
-			nativeInlineReceiptChunks = if wholeServices then true else nil,
-			nativeInlinePostImportProperties = if wholeServices then true else nil }
+			nativeInlineReceiptChunks = if wholeServices then true else nil }
 	end
 
 	function api.appendBinaryImport(params: { [string]: any }): { [string]: any }
@@ -10361,72 +10360,8 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 		transaction.nativeStats = {
 			requests = 1, instanceCreated = native.receivedCreated, lastMs = (os.clock() - native.started) * 1000,
 		}
-		local postImportPropertySummary = nil
-		local postImportVerifySummary = nil
-		local postImportNativeRootTargets = nil
-		local postImportSources = nil
-		if type(params.postImportPropertyChanges) == "table" and #params.postImportPropertyChanges > 0 then
-			postImportPropertySummary = api.applyChanges({
-				instanceChanges = {},
-				sourceChanges = {},
-				propertyChanges = params.postImportPropertyChanges,
-				transactionId = transaction.transactionId,
-			})
-			finishPhase("postImportProperties")
-			if
-				postImportPropertySummary.ok == true
-				and (tonumber(postImportPropertySummary.errors) or 0) == 0
-				and type(postImportPropertySummary.nativeRootWrites) == "table"
-				and #postImportPropertySummary.nativeRootWrites > 0
-			then
-				local rootIndices = table.create(#postImportPropertySummary.nativeRootWrites)
-				for idx, write in ipairs(postImportPropertySummary.nativeRootWrites) do
-					rootIndices[idx] = write.index
-				end
-				local okTargets, describedTargets = pcall(
-					describeNativeRootTargets,
-					transaction,
-					rootIndices,
-					params.nativeRootTargetIds == true
-				)
-				if okTargets and type(describedTargets) == "table" then
-					postImportNativeRootTargets = describedTargets
-				end
-			end
-			if
-				type(params.verifyPropertyChanges) == "table"
-				and #params.verifyPropertyChanges > 0
-				and postImportPropertySummary.ok == true
-				and (tonumber(postImportPropertySummary.errors) or 0) == 0
-				and (type(postImportPropertySummary.nativeRootWrites) ~= "table" or #postImportPropertySummary.nativeRootWrites == 0)
-				and (type(postImportPropertySummary.nativeGeometryWrites) ~= "table" or #postImportPropertySummary.nativeGeometryWrites == 0)
-			then
-				postImportVerifySummary = api.applyChanges({
-					verifyOnly = true,
-					instanceChanges = {},
-					sourceChanges = {},
-					propertyChanges = params.verifyPropertyChanges,
-					transactionId = transaction.transactionId,
-				})
-				finishPhase("postImportVerify")
-			end
-		end
-		if type(params.verifySourceSelectors) == "table" and #params.verifySourceSelectors > 0 then
-			local okSources, sourceResult = pcall(api.getLiveSourceBatch, {
-				selectors = params.verifySourceSelectors,
-				transactionId = transaction.transactionId,
-			})
-			if okSources and type(sourceResult) == "table" then
-				postImportSources = sourceResult
-			end
-			finishPhase("postImportSources")
-		end
 		return { ok = true, requests = 1, instanceCreated = native.receivedCreated,
-			binaryBytes = session.totalBytes, nativeInserted = true, nativeCompleteTimings = timings,
-			postImportPropertySummary = postImportPropertySummary,
-			postImportVerifySummary = postImportVerifySummary,
-			postImportNativeRootTargets = postImportNativeRootTargets,
-			postImportSources = postImportSources }
+			binaryBytes = session.totalBytes, nativeInserted = true, nativeCompleteTimings = timings }
 	end
 
 	function api.finishBinaryImport(params: { [string]: any }): { [string]: any }
