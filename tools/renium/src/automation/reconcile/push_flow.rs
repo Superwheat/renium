@@ -519,6 +519,22 @@ fn scoped_push_capture_services(
     None
 }
 
+/// The folder and the store of each of `services`, as paths under `root`.
+fn service_scopes(context: &BoundContext, root: &Path, services: &[String]) -> Result<ScopeSet> {
+    let mut scopes = Vec::with_capacity(services.len() * 2);
+    for service in services {
+        let folder = Path::new(&context.source).join(service);
+        for path in [service_settings_path(&folder), folder] {
+            let path = path.strip_prefix(root);
+            scopes.push(
+                path.context("A pushed service is outside its project root")?
+                    .to_path_buf(),
+            );
+        }
+    }
+    Ok(ScopeSet::new(&scopes))
+}
+
 fn capture_scoped_push_baseline(
     context: &BoundContext,
     bridge: &BridgeServer,
@@ -537,20 +553,7 @@ fn capture_scoped_push_baseline(
     let (captured_moved, _) = capture_studio_services_in_memory_options(
         context, bridge, moved, stage, false, true, None,
     )?;
-    let source = Path::new(&context.source)
-        .strip_prefix(root)
-        .context("Project source is outside its root")?;
-    let mut scopes = Vec::with_capacity(moved.len() * 2);
-    for service in moved {
-        scopes.push(source.join(service));
-        scopes.push(
-            service_settings_path(&Path::new(&context.source).join(service))
-                .strip_prefix(root)
-                .context("Scoped push capture store is outside its project root")?
-                .to_path_buf(),
-        );
-    }
-    let scope_set = ScopeSet::new(&scopes);
+    let scope_set = service_scopes(context, root, moved)?;
     baseline.entries.retain(|path, _| !scope_set.contains(path));
     baseline.entries.extend(captured_moved.entries);
     Ok(baseline)
@@ -763,20 +766,7 @@ fn merge_zero_capture_scoped_services(
     extra_before: &mut BTreeMap<PathBuf, SnapshotEntry>,
     extra_mutation_paths: &mut HashSet<PathBuf>,
 ) -> Result<bool> {
-    let source = Path::new(&zctx.context.source)
-        .strip_prefix(zctx.root)
-        .context("Project source is outside its root")?;
-    let mut scopes = Vec::with_capacity(capture_services.len() * 2);
-    for service in capture_services {
-        scopes.push(source.join(service));
-        scopes.push(
-            service_settings_path(&Path::new(&zctx.context.source).join(service))
-                .strip_prefix(zctx.root)
-                .context("Scoped push capture store is outside its project root")?
-                .to_path_buf(),
-        );
-    }
-    let scope_set = ScopeSet::new(&scopes);
+    let scope_set = service_scopes(zctx.context, zctx.root, capture_services)?;
     let scoped_desired = ProjectSnapshot {
         entries: held_project
             .entries
@@ -1185,14 +1175,16 @@ pub(super) fn verified_push_services(summary: &Map<String, Value>) -> Option<Has
     {
         return None;
     }
-    Some(
-        ["nativeVerifiedServices", "fieldVerifiedServices"]
-            .into_iter()
-            .filter_map(|name| summary.get(name).and_then(Value::as_array))
-            .flatten()
-            .filter_map(Value::as_str)
-            .collect(),
-    )
+    Some(services_verified_by(summary).collect())
+}
+
+/// The services a push's summary says Studio verified as it wrote them.
+fn services_verified_by(summary: &Map<String, Value>) -> impl Iterator<Item = &str> {
+    ["nativeVerifiedServices", "fieldVerifiedServices"]
+        .into_iter()
+        .filter_map(|name| summary.get(name).and_then(Value::as_array))
+        .flatten()
+        .filter_map(Value::as_str)
 }
 
 #[cfg(any(windows, target_os = "macos"))]
@@ -1353,19 +1345,9 @@ pub(super) fn try_zero_capture_bulk_restore(
         .loaded
         .as_ref()
         .is_some_and(|loaded| !loaded.project.adapters.is_empty());
-    let pending_fields: Vec<crate::editor::types::PendingImportFields> = pushed
-        .summary
-        .get("supplementalImportPendingFields")
-        .cloned()
-        .map(serde_json::from_value)
-        .transpose()?
-        .unwrap_or_default();
-    let has_pending_or_unsupported = !pending_fields.is_empty()
-        || pushed.summary.contains_key("protectedPending")
-        || pushed
-            .summary
-            .contains_key("supplementalImportPendingWrites")
-        || pushed.summary.contains_key("unsupportedProperties");
+    let pending_fields = super::coordinator::deferred_fields(&pushed.summary)?;
+    let has_pending_or_unsupported =
+        !pending_fields.is_empty() || summary_has_pending_or_unsupported(&pushed.summary);
     let generated_paths: HashSet<PathBuf> = pushed.generated.entries.keys().cloned().collect();
     let has_extra_mutations = !extracted.extra_mutation_paths.is_empty();
     let (disk_check, before_and_history) = std::thread::scope(|scope| {
@@ -1978,7 +1960,6 @@ fn all_paths_in_verified_services(
         })
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 fn finish_fast_verified_push(
     bridge: &BridgeServer,
     services: &[String],
@@ -1988,6 +1969,9 @@ fn finish_fast_verified_push(
     stage: ExportProjectStage,
 ) -> Result<()> {
     std::thread::scope(|scope| {
+        // No remaining readback consumes these trees. Release their large
+        // allocations on the existing parallel path while Studio closes the
+        // observation lease; join cleanup before returning to the caller.
         scope.spawn(move || {
             prepared_verification
                 .into_par_iter()
@@ -2063,22 +2047,37 @@ pub(super) fn build_pushed_from_pull(
     for service in prior_structural {
         structural.insert(service, vec![StructuralPathChange::WholeService]);
     }
+    pushed_over(
+        held_pull.map(|((sourcemap, _), _)| sourcemap),
+        held_pushed_from_pull,
+        pushed_services,
+        structural,
+    )
+}
+
+/// What a push of `services` leaves of the pull it follows: over the pull's
+/// `sourcemap`, or added to what the pushes since that pull left.
+#[cfg(any(windows, target_os = "macos"))]
+fn pushed_over(
+    sourcemap: Option<Box<SourcemapState>>,
+    prior: Option<Box<PushedFromPull>>,
+    services: BTreeSet<String>,
+    structural: StructuralChanges,
+) -> Option<Box<PushedFromPull>> {
     let paths_moved: BTreeSet<String> = structural.keys().cloned().collect();
-    if let Some(((sm, _), _)) = held_pull {
-        Some(Box::new(PushedFromPull {
-            sourcemap: *sm,
-            services: pushed_services,
+    if let Some(sourcemap) = sourcemap {
+        return Some(Box::new(PushedFromPull {
+            sourcemap: *sourcemap,
+            services,
             paths_moved,
             structural,
-        }))
-    } else if let Some(mut prior) = held_pushed_from_pull {
-        prior.services.extend(pushed_services);
-        prior.paths_moved.extend(paths_moved);
-        merge_structural_changes(&mut prior.structural, structural);
-        Some(prior)
-    } else {
-        None
+        }));
     }
+    let mut prior = prior?;
+    prior.services.extend(services);
+    prior.paths_moved.extend(paths_moved);
+    merge_structural_changes(&mut prior.structural, structural);
+    Some(prior)
 }
 
 #[cfg(any(windows, target_os = "macos"))]
@@ -2857,13 +2856,7 @@ pub(crate) fn push_project(
     );
     log_reconcile_timing("full push mutation", phase);
 
-    let pending_fields: Vec<crate::editor::types::PendingImportFields> = pushed
-        .summary
-        .get("supplementalImportPendingFields")
-        .cloned()
-        .map(serde_json::from_value)
-        .transpose()?
-        .unwrap_or_default();
+    let pending_fields = super::coordinator::deferred_fields(&pushed.summary)?;
 
     if pushed
         .summary
@@ -3058,12 +3051,7 @@ pub(crate) fn push_project(
         return Ok(work.summary);
     }
 
-    let verified_services = ["nativeVerifiedServices", "fieldVerifiedServices"]
-        .into_iter()
-        .filter_map(|name| pushed.summary.get(name).and_then(Value::as_array))
-        .flatten()
-        .filter_map(Value::as_str)
-        .collect::<HashSet<_>>();
+    let verified_services = services_verified_by(&pushed.summary).collect::<HashSet<_>>();
     let allow_fast_verify_skip = !settle_native_import
         && pushed
             .summary
@@ -3166,28 +3154,14 @@ pub(crate) fn push_project(
         } else {
             tracking_release.retained_proof = None;
         }
-        std::thread::scope(|scope| {
-            // No remaining readback consumes these trees. Release their large
-            // allocations on the existing parallel path while Studio closes the
-            // observation lease; join cleanup before returning to the caller.
-            scope.spawn(move || {
-                prepared_verification
-                    .into_par_iter()
-                    .for_each(|(_, verified)| {
-                        if let Some(desired) = verified.desired.and_then(Arc::into_inner) {
-                            drop_settings_documents(verified.previous, desired);
-                        } else {
-                            drop_settings_document(verified.previous);
-                        }
-                    });
-                drop(stage);
-            });
-            if tracking_release.guard_id.is_some() {
-                acknowledge_verified_push(bridge, services, &guard, &mut tracking_release)
-            } else {
-                Ok(())
-            }
-        })?;
+        finish_fast_verified_push(
+            bridge,
+            services,
+            &guard,
+            &mut tracking_release,
+            prepared_verification,
+            stage,
+        )?;
         #[cfg(any(windows, target_os = "macos"))]
         {
             let matched_prior = (initial_state["pushProofMatches"] == true || had_scoped_moved)
@@ -3392,22 +3366,16 @@ pub(super) fn retain_targeted_baseline_scope(
                 project,
                 None,
             );
-            let paths_moved: BTreeSet<String> = structural.keys().cloned().collect();
-            if let Some(sm) = held.sourcemap.take() {
-                Some(Box::new(PushedFromPull {
-                    sourcemap: *sm,
-                    services: pushed_services,
-                    paths_moved,
-                    structural,
-                }))
-            } else if let Some(mut prior) = held.pushed_from_pull.take() {
-                prior.services.extend(pushed_services);
-                prior.paths_moved.extend(paths_moved);
-                merge_structural_changes(&mut prior.structural, structural);
-                Some(prior)
-            } else {
-                None
-            }
+            let prior = held
+                .sourcemap
+                .is_none()
+                .then(|| held.pushed_from_pull.take());
+            pushed_over(
+                held.sourcemap.take(),
+                prior.flatten(),
+                pushed_services,
+                structural,
+            )
         }
     };
     (kept_sm, kept_pushed)
@@ -3757,12 +3725,7 @@ pub(crate) fn targeted_baseline(
     if push_applied_nothing(summary) {
         return Ok(held.clone());
     }
-    let verified = ["nativeVerifiedServices", "fieldVerifiedServices"]
-        .into_iter()
-        .filter_map(|key| summary.get(key).and_then(Value::as_array))
-        .flatten()
-        .filter_map(Value::as_str)
-        .collect::<Vec<_>>();
+    let verified = services_verified_by(summary).collect::<Vec<_>>();
     let is_store = |path: &Path| {
         path.file_name()
             .and_then(|name| name.to_str())
@@ -4080,12 +4043,7 @@ fn committed_import_proof(
     services: &[String],
     native: bool,
 ) -> Option<Value> {
-    let verified = ["nativeVerifiedServices", "fieldVerifiedServices"]
-        .into_iter()
-        .filter_map(|key| summary.get(key).and_then(Value::as_array))
-        .flatten()
-        .filter_map(Value::as_str)
-        .collect::<HashSet<_>>();
+    let verified = services_verified_by(summary).collect::<HashSet<_>>();
     let covered = services_for_snapshot_paths(context, paths)
         .iter()
         .all(|service| verified.contains(service.as_str()));

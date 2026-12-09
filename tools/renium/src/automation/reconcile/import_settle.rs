@@ -732,6 +732,8 @@ const ADDITIVE_SETTLE_MAX_ROWS: usize = 4_096;
 #[cfg(windows)]
 const ADDITIVE_SETTLE_MAX_ROOTS: usize = 256;
 
+/// A store whose push only added the subtrees under `roots`, each with the
+/// row of its root, and deleted rows nothing still refers to.
 #[cfg(windows)]
 struct AdditiveServicePlan {
     service: String,
@@ -750,6 +752,7 @@ fn plan_additive_service_settle(
     expected_bytes: &[u8],
     roots_for_service: &[AdditiveSettleRoot],
 ) -> Result<Option<AdditiveServicePlan>> {
+    use crate::editor::sync::is_lua_source_class as script;
     use crate::settings::bytecode::property_edit::decode_for_property_edit;
     use crate::settings::equivalence::reconciliation_value_contains_reference as refers;
 
@@ -758,122 +761,103 @@ fn plan_additive_service_settle(
     {
         return Ok(None);
     }
-    let Ok((mut document, mut retained)) = decode_for_property_edit(expected_bytes) else {
+    let (Ok((mut document, mut retained)), Ok(before)) = (
+        decode_for_property_edit(expected_bytes),
+        SettingsBytecode::decode_structure(before_bytes),
+    ) else {
         return Ok(None);
     };
-    let count = document.instances.len();
+    let rows = &document.instances;
     let Some(service_root) = crate::settings::tree::editor_service_root_index(&document, service)
     else {
         return Ok(None);
     };
-    let mut children = vec![Vec::new(); count];
-    for (row, instance) in document.instances.iter().enumerate() {
+    let mut children = vec![Vec::new(); rows.len()];
+    for (row, instance) in rows.iter().enumerate() {
         match instance.parent_index {
-            Some(parent) if parent < count => children[parent].push(row),
+            Some(parent) if parent < rows.len() => children[parent].push(row),
             Some(_) => return Ok(None),
             None => {}
         }
     }
-    let mut planned_roots = Vec::with_capacity(roots_for_service.len());
-    let mut added_rows = Vec::new();
-    let mut seen = vec![false; count];
+    // A root is the one row of its id, and the one child of the service of
+    // its name: the path the capture asks for names no other instance.
+    let mut roots = Vec::with_capacity(roots_for_service.len());
+    let mut added = Vec::new();
+    let mut is_added = vec![false; rows.len()];
     for root in roots_for_service {
-        let mut matches = document
-            .instances
-            .iter()
-            .enumerate()
-            .filter(|(_, inst)| inst.settings_id == root.settings_id)
-            .map(|(idx, _)| idx);
-        let (Some(row), None) = (matches.next(), matches.next()) else {
+        let mut held = (0..rows.len()).filter(|&row| rows[row].settings_id == root.settings_id);
+        let (Some(row), None) = (held.next(), held.next()) else {
             return Ok(None);
         };
-        if document.instances[row].parent_index != Some(service_root)
-            || root.path_segments.last().map(String::as_str)
-                != Some(document.instances[row].name.as_str())
-            || children[service_root]
-                .iter()
-                .filter(|&&child| document.instances[child].name == document.instances[row].name)
+        let name = &rows[row].name;
+        if rows[row].parent_index != Some(service_root)
+            || root.path_segments.last() != Some(name)
+            || (children[service_root].iter())
+                .filter(|&&child| rows[child].name == *name)
                 .count()
                 != 1
         {
             return Ok(None);
         }
-        planned_roots.push((root.clone(), row));
-        let mut stack = vec![row];
-        while let Some(idx) = stack.pop() {
-            if std::mem::replace(&mut seen[idx], true) {
-                return Ok(None);
-            }
-            let class = document.instances[idx].class_name.as_str();
-            if matches!(
-                class,
-                "Terrain" | "PackageLink" | "Camera" | "SurfaceAppearance"
-            ) || crate::editor::sync::is_lua_source_class(class)
+        roots.push((root.clone(), row));
+        let mut below = vec![row];
+        while let Some(row) = below.pop() {
+            let class = rows[row].class_name.as_str();
+            if std::mem::replace(&mut is_added[row], true)
+                || matches!(
+                    class,
+                    "Terrain" | "PackageLink" | "Camera" | "SurfaceAppearance"
+                )
+                || script(class)
+                || added.len() == ADDITIVE_SETTLE_MAX_ROWS
             {
                 return Ok(None);
             }
-            added_rows.push(idx);
-            if added_rows.len() > ADDITIVE_SETTLE_MAX_ROWS {
-                return Ok(None);
-            }
-            stack.extend(&children[idx]);
+            added.push(row);
+            below.extend(&children[row]);
         }
     }
-    let Ok(before_structure) = SettingsBytecode::decode_structure(before_bytes) else {
+    // Every other row was there before, and no row left refers to one that
+    // is gone.
+    let class_before = (before.instances.iter())
+        .map(|row| (row.settings_id.as_str(), row.class_name.as_str()))
+        .collect::<HashMap<_, _>>();
+    let held = (rows.iter().zip(&is_added))
+        .map(|(row, added)| {
+            let id = row.settings_id.as_str();
+            (*added || class_before.get(id) == Some(&row.class_name.as_str())).then_some(id)
+        })
+        .collect::<Option<HashSet<_>>>();
+    let Some(held) = held else {
         return Ok(None);
     };
-    let before_by_id: HashMap<&str, &str> = before_structure
-        .instances
-        .iter()
-        .map(|inst| (inst.settings_id.as_str(), inst.class_name.as_str()))
-        .collect();
-    if (0..count).filter(|&idx| !seen[idx]).any(|idx| {
-        let inst = &document.instances[idx];
-        before_by_id.get(inst.settings_id.as_str()) != Some(&inst.class_name.as_str())
-    }) {
+    let deleted = (before.instances.iter())
+        .filter(|row| !held.contains(row.settings_id.as_str()))
+        .map(|row| {
+            let class = row.class_name.as_str();
+            (!matches!(class, "Terrain" | "PackageLink" | "Camera") && !script(class))
+                .then(|| vec![row.settings_id.clone()])
+        })
+        .collect::<Option<Vec<_>>>();
+    let Some(deleted) = deleted else {
         return Ok(None);
-    }
-    let expected_ids: HashSet<&str> = document
-        .instances
-        .iter()
-        .map(|inst| inst.settings_id.as_str())
-        .collect();
-    let mut deleted_id_sets = Vec::new();
-    for inst in &before_structure.instances {
-        if !expected_ids.contains(inst.settings_id.as_str()) {
-            let class = inst.class_name.as_str();
-            if matches!(class, "Terrain" | "PackageLink" | "Camera")
-                || crate::editor::sync::is_lua_source_class(class)
-            {
-                return Ok(None);
-            }
-            deleted_id_sets.push(vec![inst.settings_id.clone()]);
-        }
-    }
-    if !deleted_id_sets.is_empty()
-        && crate::settings::bytecode::holds_any_string_set(expected_bytes, &deleted_id_sets)
+    };
+    if !deleted.is_empty()
+        && crate::settings::bytecode::holds_any_string_set(expected_bytes, &deleted)
     {
         return Ok(None);
     }
-    let mut to_materialize = added_rows.clone();
-    for (idx, inst) in document.instances.iter().enumerate() {
-        if crate::editor::sync::is_lua_source_class(&inst.class_name) {
-            to_materialize.push(idx);
-        }
-    }
-    to_materialize.sort_unstable();
-    to_materialize.dedup();
-    if retained
-        .materialize(&mut document, &to_materialize)
-        .is_err()
+    let mut wanted = added.clone();
+    wanted.extend((0..rows.len()).filter(|&row| script(&rows[row].class_name)));
+    wanted.sort_unstable();
+    if retained.materialize(&mut document, &wanted).is_err()
+        || added.iter().any(|&row| {
+            let row = &document.instances[row];
+            (row.properties.values().chain(row.attributes.values())).any(refers)
+        })
     {
         return Ok(None);
-    }
-    for &idx in &added_rows {
-        let inst = &document.instances[idx];
-        if inst.properties.values().any(refers) || inst.attributes.values().any(refers) {
-            return Ok(None);
-        }
     }
     Ok(Some(AdditiveServicePlan {
         service: service.to_string(),
@@ -881,10 +865,12 @@ fn plan_additive_service_settle(
         document,
         retained,
         children,
-        roots: planned_roots,
+        roots,
     }))
 }
 
+/// The store of `plan` with the values Studio holds for its added rows, or
+/// nothing where the captured subtrees are not the rows the push added.
 #[cfg(windows)]
 fn apply_captured_additive_subtrees(
     plan: &mut AdditiveServicePlan,
@@ -893,115 +879,99 @@ fn apply_captured_additive_subtrees(
 ) -> Result<Option<Vec<u8>>> {
     use crate::settings::equivalence::reconciliation_value_contains_reference as refers;
 
-    if plan.roots.is_empty() {
+    if plan.roots.is_empty() || captured_roots.len() != plan.roots.len() {
         return Ok(None);
     }
-    if captured_roots.len() != plan.roots.len() {
-        return Ok(None);
-    }
-    let mut paired: Vec<(usize, &super::types::instance_pull::CapturedInstance)> = Vec::new();
-    let mut used_rows = HashSet::new();
-    for ((_, root_row), captured) in plan.roots.iter().zip(captured_roots) {
-        if captured.is_empty() || captured[0].parent.is_some() {
+    let rows = &plan.document.instances;
+    let same = |row: usize, captured: &super::types::instance_pull::CapturedInstance| {
+        rows[row].name == captured.name && rows[row].class_name == captured.class_name
+    };
+    let mut paired = Vec::new();
+    let mut used = HashSet::new();
+    for ((_, root), captured) in plan.roots.iter().zip(captured_roots) {
+        if captured.first().is_none_or(|top| top.parent.is_some()) {
             return Ok(None);
         }
         let mut below = vec![Vec::new(); captured.len()];
-        for (at, inst) in captured.iter().enumerate().skip(1) {
-            let Some(parent) = inst.parent.filter(|&p| p < at) else {
+        for (at, instance) in captured.iter().enumerate().skip(1) {
+            let Some(parent) = instance.parent.filter(|&parent| parent < at) else {
                 return Ok(None);
             };
             below[parent].push(at);
         }
-        let mut queue = std::collections::VecDeque::from([(0usize, *root_row)]);
+        let mut queue = std::collections::VecDeque::from([(0, *root)]);
         while let Some((at, row)) = queue.pop_front() {
-            if !used_rows.insert(row) {
-                return Ok(None);
-            }
-            let expected = &plan.document.instances[row];
-            let cap = &captured[at];
-            if expected.name != cap.name
-                || expected.class_name != cap.class_name
+            if !used.insert(row)
+                || !same(row, &captured[at])
                 || plan.children[row].len() != below[at].len()
             {
                 return Ok(None);
             }
-            paired.push((row, cap));
-            let mut remaining = plan.children[row].clone();
-            for &child_at in &below[at] {
-                let child_cap = &captured[child_at];
-                let Some(pos) = remaining.iter().position(|&cand| {
-                    let cand_inst = &plan.document.instances[cand];
-                    cand_inst.name == child_cap.name && cand_inst.class_name == child_cap.class_name
-                }) else {
+            paired.push((row, &captured[at]));
+            let mut left = plan.children[row].clone();
+            for &child in &below[at] {
+                let Some(found) = left.iter().position(|&row| same(row, &captured[child])) else {
                     return Ok(None);
                 };
-                let child_row = remaining.remove(pos);
-                queue.push_back((child_at, child_row));
+                queue.push_back((child, left.remove(found)));
             }
         }
     }
-    let mut updates = Vec::with_capacity(paired.len());
-    for (row, cap) in paired {
-        let expected = &plan.document.instances[row];
-        if !cap.values.overlaid.is_empty()
-            || cap.values.properties.values().any(refers)
-            || cap.values.attributes.values().any(refers)
+    let version = plan.document.version;
+    let mut settled = Vec::with_capacity(paired.len());
+    for (row, captured) in paired {
+        let (expected, values) = (&rows[row], &captured.values);
+        let Some(parent) = expected.parent_index.map(|parent| &rows[parent]) else {
+            return Ok(None);
+        };
+        if !values.overlaid.is_empty()
+            || (values.properties.values().chain(values.attributes.values())).any(refers)
         {
             return Ok(None);
         }
-        let parent_stub = expected
-            .parent_index
-            .map(|parent| {
-                let p = &plan.document.instances[parent];
-                SettingsBytecodeInstance::new(
-                    p.settings_id.clone(),
-                    p.name.clone(),
-                    p.class_name.clone(),
-                    None,
-                )
-            })
-            .unwrap_or_else(|| {
-                SettingsBytecodeInstance::new(
-                    plan.service.clone(),
-                    plan.service.clone(),
-                    plan.service.clone(),
-                    None,
-                )
-            });
-        let mut desired_check = expected.clone();
-        desired_check.parent_index = Some(0);
-        let mut observed_row = SettingsBytecodeInstance::new(
+        let above = SettingsBytecodeInstance::new(
+            parent.settings_id.clone(),
+            parent.name.clone(),
+            parent.class_name.clone(),
+            None,
+        );
+        let mut wanted = expected.clone();
+        wanted.parent_index = Some(0);
+        let mut observed = SettingsBytecodeInstance::new(
             expected.settings_id.clone(),
             expected.name.clone(),
             expected.class_name.clone(),
             Some(0),
         );
-        observed_row.properties = cap.values.properties.clone();
-        observed_row.attributes = cap.values.attributes.clone();
-        let desired_doc = SettingsBytecode {
-            version: plan.document.version,
-            instances: vec![parent_stub.clone(), desired_check],
+        observed.properties.clone_from(&values.properties);
+        observed.attributes.clone_from(&values.attributes);
+        let wanted = SettingsBytecode {
+            version,
+            instances: vec![above.clone(), wanted],
         };
-        let mut observed_doc = SettingsBytecode {
-            version: plan.document.version,
-            instances: vec![parent_stub, observed_row],
+        let mut observed = SettingsBytecode {
+            version,
+            instances: vec![above, observed],
         };
         if new_instance_values
-            .mismatch(None, (&desired_doc, 1), (&mut observed_doc, 1))
+            .mismatch(None, (&wanted, 1), (&mut observed, 1))
             .is_some()
         {
             return Ok(None);
         }
-        let mut settled_row = observed_doc.instances.pop().unwrap();
-        settled_row.parent_index = expected.parent_index;
-        updates.push((row, settled_row));
+        let mut held = observed.instances.swap_remove(1);
+        held.parent_index = expected.parent_index;
+        settled.push((row, held));
     }
-    for (row, settled_row) in updates {
-        plan.document.instances[row] = settled_row;
+    for (row, held) in settled {
+        plan.document.instances[row] = held;
     }
     Ok(plan.retained.encode(&plan.document).ok())
 }
 
+/// What Studio holds of `services` after a push that added roots, read from
+/// the added subtrees alone where a store's push did nothing else; the other
+/// services are read back whole. Nothing where no store can be read so.
 #[cfg(windows)]
 fn try_settle_additive_subtrees(
     context: &BoundContext,
@@ -1012,6 +982,7 @@ fn try_settle_additive_subtrees(
     work: &mut ImportWork,
     proof: &Value,
 ) -> Result<Option<ProjectSnapshot>> {
+    use super::types::instance_pull;
     use crate::studio::native::serializer;
 
     let started = Instant::now();
@@ -1025,83 +996,59 @@ fn try_settle_additive_subtrees(
     let Some(runtime) = context.runtime_id.as_deref() else {
         return not_taken("missing runtime id");
     };
-    let rel_source = bound_context::source_dir(context)?;
-    let service_prefix_of = |service: &str| {
-        if rel_source == Path::new(".") {
+    let source = bound_context::source_dir(context)?;
+    let folder = |service: &str| {
+        if source == Path::new(".") {
             PathBuf::from(service)
         } else {
-            rel_source.join(service)
+            source.join(service)
         }
     };
-    let mut fast_plans = Vec::new();
-    let mut fallback_services = Vec::new();
+    let owners =
+        |path: &PathBuf| services_for_snapshot_paths(context, &HashSet::from([path.clone()]));
+    let (before, expected) = (&work.before.entries, &work.expected.entries);
+    let mut plans = Vec::new();
+    let mut whole = Vec::new();
     for service in services {
-        if !scope.field_verified.contains(service.as_str()) {
-            fallback_services.push(service.clone());
-            continue;
-        }
-        let service_prefix = service_prefix_of(service);
-        let Some(store_rel) = work
-            .expected
-            .entries
-            .keys()
-            .find(|path| {
-                path.file_name()
-                    .and_then(|name| name.to_str())
-                    .is_some_and(is_service_settings_file_name)
-                    && services_for_snapshot_paths(context, &HashSet::from([(*path).clone()]))
-                        .iter()
-                        .any(|owner| owner == service)
-            })
-            .cloned()
-        else {
-            fallback_services.push(service.clone());
-            continue;
+        let plan = || -> Result<Option<AdditiveServicePlan>> {
+            let store = scope.field_verified.contains(service).then(|| {
+                expected.keys().find(|path| {
+                    (path.file_name().and_then(|name| name.to_str()))
+                        .is_some_and(is_service_settings_file_name)
+                        && owners(path).contains(service)
+                })
+            });
+            let Some(store) = store.flatten() else {
+                return Ok(None);
+            };
+            let folder = folder(service);
+            let others_differ = (before.keys().chain(expected.keys()))
+                .filter(|path| path.starts_with(&folder) && *path != store)
+                .any(|path| before.get(path) != expected.get(path));
+            let (false, Some(SnapshotEntry::File(before)), Some(SnapshotEntry::File(expected))) =
+                (others_differ, before.get(store), expected.get(store))
+            else {
+                return Ok(None);
+            };
+            let roots = (scope.roots.iter())
+                .filter(|root| root.service == *service)
+                .cloned()
+                .collect::<Vec<_>>();
+            plan_additive_service_settle(service, store.clone(), before, expected, &roots)
         };
-        let scripts_differ = work
-            .before
-            .entries
-            .keys()
-            .chain(work.expected.entries.keys())
-            .filter(|path| path.starts_with(&service_prefix) && **path != store_rel)
-            .any(|path| work.before.entries.get(path) != work.expected.entries.get(path));
-        if scripts_differ {
-            fallback_services.push(service.clone());
-            continue;
-        }
-        let (Some(SnapshotEntry::File(before_bytes)), Some(SnapshotEntry::File(expected_bytes))) = (
-            work.before.entries.get(&store_rel),
-            work.expected.entries.get(&store_rel),
-        ) else {
-            fallback_services.push(service.clone());
-            continue;
-        };
-        let roots_for_service = scope
-            .roots
-            .iter()
-            .filter(|entry| entry.service == *service)
-            .cloned()
-            .collect::<Vec<_>>();
-        match plan_additive_service_settle(
-            service,
-            store_rel,
-            before_bytes,
-            expected_bytes,
-            &roots_for_service,
-        )? {
-            Some(plan) => fast_plans.push(plan),
-            None => fallback_services.push(service.clone()),
+        match plan()? {
+            Some(plan) => plans.push(plan),
+            None => whole.push(service.clone()),
         }
     }
-    if fast_plans.is_empty() {
+    let total_roots: usize = plans.iter().map(|plan| plan.roots.len()).sum();
+    if plans.is_empty() {
         return not_taken("no eligible service plan");
     }
-    let total_roots: usize = fast_plans.iter().map(|plan| plan.roots.len()).sum();
     if total_roots > ADDITIVE_SETTLE_MAX_ROOTS {
         return not_taken("root count exceeds limit");
     }
-    let mut settled_bytes_by_service: HashMap<String, Option<Vec<u8>>> = HashMap::new();
-    let mut demoted_services = HashSet::new();
+    let mut settled = HashMap::new();
     if total_roots > 0 {
         let Ok(info) = bridge.cached_bridge_info_for_runtime(BridgeTarget::Edit, runtime) else {
             return not_taken("missing cached bridge info");
@@ -1112,9 +1059,7 @@ fn try_settle_additive_subtrees(
         let Ok(title) = serializer::target_name(pid, &info.place_name) else {
             return not_taken("missing target name");
         };
-        let asked = fast_plans
-            .iter()
-            .flat_map(|plan| &plan.roots)
+        let asked = (plans.iter().flat_map(|plan| &plan.roots))
             .map(|(root, _)| serializer::NativeCaptureRoot {
                 path: serializer::NativePropertyPath {
                     segments: &root.path_segments,
@@ -1124,29 +1069,15 @@ fn try_settle_additive_subtrees(
                 expected_debug_id: &root.debug_id,
             })
             .collect::<Vec<_>>();
-        let capture =
-            match serializer::capture_live_instances(pid, &title, &asked, Duration::from_secs(5)) {
-                Ok(capture) => capture,
-                Err(error) => {
-                    return not_taken(&format!("capture_live_instances failed: {error:#}"));
-                }
-            };
-        let mut all_subtrees =
-            match super::types::instance_pull::captured_subtrees(capture, asked.len()) {
-                Ok(subtrees) => subtrees.into_iter(),
-                Err(error) => {
-                    return not_taken(&format!("captured_subtrees failed: {error:#}"));
-                }
-            };
-        let per_plan_subtrees: Vec<Vec<super::types::instance_pull::CapturedSubtree>> = fast_plans
-            .iter()
-            .map(|plan| (&mut all_subtrees).take(plan.roots.len()).collect())
-            .collect();
-        let classes = per_plan_subtrees
-            .iter()
-            .flatten()
-            .flatten()
-            .map(|(inst, _)| inst.class.as_str())
+        let subtrees =
+            serializer::capture_live_instances(pid, &title, &asked, Duration::from_secs(5))
+                .and_then(|capture| instance_pull::captured_subtrees(capture, asked.len()));
+        let subtrees = match subtrees {
+            Ok(subtrees) => subtrees,
+            Err(error) => return not_taken(&format!("subtree capture failed: {error:#}")),
+        };
+        let classes = (subtrees.iter().flatten())
+            .map(|(instance, _)| instance.class.as_str())
             .collect::<BTreeSet<_>>();
         let state = bridge
             .call_for_runtime_with_timeout(
@@ -1171,83 +1102,63 @@ fn try_settle_additive_subtrees(
         else {
             return not_taken("missing propertySchemaByClass");
         };
-        let conversions = super::types::instance_pull::class_conversions(
-            rbx_reflection_database::get()?,
-            &schemas,
-            classes,
-        );
+        let conversions =
+            instance_pull::class_conversions(rbx_reflection_database::get()?, &schemas, classes);
         let new_instance_values = NewInstanceValues::of(bridge, Some(runtime));
-        for (plan, subtrees) in fast_plans.iter_mut().zip(&per_plan_subtrees) {
-            if plan.roots.is_empty() {
-                settled_bytes_by_service.insert(plan.service.clone(), None);
-                continue;
-            }
-            let captured = subtrees
-                .iter()
+        let mut next = 0;
+        let mut kept = Vec::with_capacity(plans.len());
+        for mut plan in plans {
+            let of_plan = subtrees.get(next..next + plan.roots.len());
+            next += plan.roots.len();
+            let bytes = (of_plan.unwrap_or_default().iter())
                 .map(|subtree| {
-                    super::types::instance_pull::captured_instances(
-                        &plan.service,
-                        subtree,
-                        &conversions,
-                    )
+                    instance_pull::captured_instances(&plan.service, subtree, &conversions)
                 })
-                .collect::<Result<Vec<_>>>();
-            let Ok(captured) = captured else {
-                demoted_services.insert(plan.service.clone());
-                continue;
-            };
-            match apply_captured_additive_subtrees(plan, &captured, &new_instance_values)? {
+                .collect::<Result<Vec<_>>>()
+                .ok()
+                .map(|captured| {
+                    apply_captured_additive_subtrees(&mut plan, &captured, &new_instance_values)
+                })
+                .transpose()?
+                .flatten();
+            match bytes {
                 Some(bytes) => {
-                    settled_bytes_by_service.insert(plan.service.clone(), Some(bytes));
+                    settled.insert(plan.service.clone(), bytes);
                 }
-                None => {
-                    demoted_services.insert(plan.service.clone());
+                None if !plan.roots.is_empty() => {
+                    whole.push(plan.service);
+                    continue;
                 }
+                None => {}
             }
+            kept.push(plan);
         }
-    } else {
-        for plan in &fast_plans {
-            settled_bytes_by_service.insert(plan.service.clone(), None);
+        plans = kept;
+        if plans.is_empty() {
+            return not_taken("all services demoted during subtree apply");
         }
-    }
-    for service in &demoted_services {
-        fallback_services.push(service.clone());
-    }
-    fast_plans.retain(|plan| !demoted_services.contains(&plan.service));
-    if fast_plans.is_empty() {
-        return not_taken("all services demoted during subtree apply");
     }
     let mut readback = ProjectSnapshot::default();
-    if !fallback_services.is_empty() {
-        let (mut fallback_readback, observed_documents) =
-            capture_studio_services_in_memory_options(
-                context,
-                bridge,
-                &fallback_services,
-                stage,
-                true,
-                true,
-                Some(super::verify::rows::MIN_ROWS),
-            )?;
-        let mut stores = PredecodedStores {
-            observed: observed_documents,
-        };
-        let fallback_set: HashSet<&str> = fallback_services.iter().map(String::as_str).collect();
-        let fallback_verification_paths: HashSet<PathBuf> = work
-            .verification_paths
-            .iter()
-            .filter(|path| {
-                services_for_snapshot_paths(context, &HashSet::from([(*path).clone()]))
-                    .iter()
-                    .any(|svc| fallback_set.contains(svc.as_str()))
-            })
+    if !whole.is_empty() {
+        let observed;
+        (readback, observed) = capture_studio_services_in_memory_options(
+            context,
+            bridge,
+            &whole,
+            stage,
+            true,
+            true,
+            Some(super::verify::rows::MIN_ROWS),
+        )?;
+        let paths = (work.verification_paths.iter())
+            .filter(|path| owners(path).iter().any(|service| whole.contains(service)))
             .cloned()
             .collect();
         let (mismatches, details) = verify_and_settle_native_import(
             (&work.before, &work.expected),
-            &mut fallback_readback,
-            &mut stores,
-            &fallback_verification_paths,
+            &mut readback,
+            &mut PredecodedStores { observed },
+            &paths,
             &mut work.prepared,
             Some(&NewInstanceValues::of(bridge, Some(runtime))),
         )?;
@@ -1259,40 +1170,32 @@ fn try_settle_additive_subtrees(
                 details.as_deref(),
             ));
         }
-        readback.entries.extend(fallback_readback.entries);
     }
     let writer =
         crate::snapshot::import::SourcemapWriter::start(stage.project_root.clone(), false, None);
-    for plan in &fast_plans {
-        let service_prefix = service_prefix_of(&plan.service);
-        let mut existing_files = HashSet::new();
-        for (path, entry) in &work.expected.entries {
-            if path.starts_with(&service_prefix) && *path != plan.store_rel {
+    for plan in &plans {
+        let folder = folder(&plan.service);
+        let mut scripts = HashSet::new();
+        for (path, entry) in expected {
+            if path.starts_with(&folder) && *path != plan.store_rel {
                 if matches!(entry, SnapshotEntry::File(_)) && is_source_path(path) {
-                    existing_files.insert(path.clone());
+                    scripts.insert(path.clone());
                 }
                 readback.entries.insert(path.clone(), entry.clone());
             }
         }
-        if let Some(Some(bytes)) = settled_bytes_by_service.remove(&plan.service) {
-            readback
-                .entries
-                .insert(plan.store_rel.clone(), SnapshotEntry::File(bytes));
-        } else if let Some(entry) = work.expected.entries.get(&plan.store_rel) {
-            readback
-                .entries
-                .insert(plan.store_rel.clone(), entry.clone());
-        }
-        let service_dir = stage
-            .import_project_root
-            .join(&stage.import_src_dir)
-            .join(&plan.service);
+        let store = (settled.remove(&plan.service).map(SnapshotEntry::File))
+            .or_else(|| expected.get(&plan.store_rel).cloned());
+        (readback.entries).extend(store.map(|entry| (plan.store_rel.clone(), entry)));
         let node = crate::project::sourcemap::build_service_sourcemap_from_settings_with_files(
             &plan.document,
             &plan.service,
             &stage.import_project_root,
-            &service_dir,
-            &existing_files,
+            &stage
+                .import_project_root
+                .join(&stage.import_src_dir)
+                .join(&plan.service),
+            &scripts,
         )?;
         writer
             .sender()
@@ -1308,8 +1211,8 @@ fn try_settle_additive_subtrees(
         4,
         format_args!(
             "[renium] import settlement settled {} service(s) by subtree ({total_roots} root(s)), {} fallback service(s)",
-            fast_plans.len(),
-            fallback_services.len()
+            plans.len(),
+            whole.len()
         ),
     );
     Ok(Some(readback))

@@ -1024,10 +1024,7 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 	-- service's store then holds as no value; no service answers for it. One
 	-- created since the proof cannot be: nothing referred to it before it
 	-- existed, and a reference set since moved its holder's service.
-	local exportCacheEpochByService: { [string]: number } = {}
-
 	local function noteStructure(serviceName: string, instance: Instance, included: boolean?, added: boolean)
-		exportCacheEpochByService[serviceName] = (exportCacheEpochByService[serviceName] or 0) + 1
 		if included == false then return end
 		local proof = verifiedPushProof
 		if not added then
@@ -1134,7 +1131,6 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 	local propertyReadNamesByClass: { [string]: { [string]: string } } = {}
 	local propertyCacheKeysByClass: { [string]: { [string]: string } } = {}
 	local propertyPrimingPlansByClass: { [string]: PropertyPrimingPlan } = {}
-	local refPrimingPlansByClass: { [string]: any } = {}
 	local valuePropertySignalNamesByClass: { [string]: { string } } = {}
 	local propertyEventRelevanceByClass: { [string]: { [string]: boolean } } = {}
 	local leasedWaits: { [BindableEvent]: { leaseId: string, cancel: () -> () } } = {}
@@ -2733,7 +2729,6 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 			count += 1
 		end
 		state.archivableByInstance[instance] = if current then nil else false
-		exportCacheEpochByService[serviceName] = (exportCacheEpochByService[serviceName] or 0) + 1
 		state.nonArchivableCountByService[serviceName] = count
 	end
 
@@ -2771,7 +2766,6 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 		if not allowedServices[serviceName] then
 			return
 		end
-		exportCacheEpochByService[serviceName] = (exportCacheEpochByService[serviceName] or 0) + 1
 		state.exportInstancesByService[serviceName] = nil
 	end
 
@@ -5426,9 +5420,6 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 		table.clear(propertyReadNamesByClass)
 		table.clear(propertyCacheKeysByClass)
 		table.clear(propertyPrimingPlansByClass)
-		if refPrimingPlansByClass ~= nil then
-			table.clear(refPrimingPlansByClass)
-		end
 		if type(rawCandidatesByClass) ~= "table" then
 			state.propertyNamesByClass = nil
 			state.propertyFilterClassCount = 0

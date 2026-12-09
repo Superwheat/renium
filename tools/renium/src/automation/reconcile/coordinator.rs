@@ -731,7 +731,7 @@ pub(super) fn pull_what_studio_moved(
 
 /// The fields a push's summary says Studio deferred: those of instances it
 /// imported whose write after the import failed.
-fn deferred_fields(
+pub(super) fn deferred_fields(
     summary: &Map<String, Value>,
 ) -> Result<Vec<crate::editor::types::PendingImportFields>> {
     Ok((summary.get("supplementalImportPendingFields").cloned())

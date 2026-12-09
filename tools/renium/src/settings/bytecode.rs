@@ -4880,19 +4880,11 @@ fn write_property_group_instance_index<W: Write + ?Sized>(
 fn build_cframe_rotation_table(
     values: &[SettingsBinaryValue<'_>],
 ) -> Result<Option<CFrameRotationTable>> {
-    build_cframe_rotation_table_inner(values, true)
-}
-
-fn build_cframe_rotation_table_inner(
-    values: &[SettingsBinaryValue<'_>],
-    allow_parallel: bool,
-) -> Result<Option<CFrameRotationTable>> {
     let mut rotation_ids: AHashMap<[u32; 9], usize> = AHashMap::new();
     let mut rotations = Vec::new();
     let mut table_values = Vec::with_capacity(values.len());
 
-    let components = if allow_parallel
-        && values.len() >= SETTINGS_BINARY_PARALLEL_CHUNK_SIZE
+    let components = if values.len() >= SETTINGS_BINARY_PARALLEL_CHUNK_SIZE
         && rayon::current_num_threads() > 1
     {
         Some(
