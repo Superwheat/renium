@@ -18,7 +18,11 @@ local MAX_REQUEST_SLICE_SECONDS = 0.5
 -- a large import a frame takes 50 to 200 ms) would otherwise leave the work
 -- 8 ms of every frame and stretch a one-second loop to half a minute, while a
 -- frame of its own length more costs it nothing a person notices.
-function BridgeParallel.newWorkBudget(sliceSeconds: number?, observeWait: ((number) -> ())?)
+function BridgeParallel.newWorkBudget(
+	sliceSeconds: number?,
+	observeWait: ((number) -> ())?,
+	wrapWait: ((() -> ()) -> ())?
+)
 	local slice = sliceSeconds or MIN_SLICE_SECONDS
 	local deadline = os.clock() + slice
 	return function()
@@ -26,7 +30,11 @@ function BridgeParallel.newWorkBudget(sliceSeconds: number?, observeWait: ((numb
 			return false
 		end
 		local started = os.clock()
-		task.wait()
+		if wrapWait then
+			wrapWait(task.wait)
+		else
+			task.wait()
+		end
 		local resumed = os.clock()
 		if observeWait then
 			observeWait(started)
@@ -46,14 +54,18 @@ end
 -- did, within those bounds, so the work never holds Studio near the 5 s at
 -- which Studio reports it as not responding. Each check may name the observer
 -- that its wait is charged to, and returns true when it yielded.
-function BridgeParallel.newRequestBudget()
+function BridgeParallel.newRequestBudget(wrapWait: ((() -> ()) -> ())?)
 	local deadline = os.clock() + REQUEST_SLICE_SECONDS
 	return function(observeWait: ((number) -> ())?)
 		if os.clock() < deadline then
 			return false
 		end
 		local started = os.clock()
-		task.wait()
+		if wrapWait then
+			wrapWait(task.wait)
+		else
+			task.wait()
+		end
 		local resumed = os.clock()
 		if observeWait then
 			observeWait(started)

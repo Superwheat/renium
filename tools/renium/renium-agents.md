@@ -46,6 +46,6 @@ Fix and verify defects in requested work. Report `autoDesyncedPackages`. Publish
 
 - Pass arguments or pipe JSON/code; no payload files. Luau through a shell: write strings as `[[text]]`, not quotes.
 - Open any place (local `.rbxl` or published/Team Create) ONLY with `rbx so <FILE|PLACE_ID|UNIVERSE_ID:PLACE_ID>` or `rbx --place <ID> ro` — never `Start-Process`, `roblox-studio:` URIs, or `RobloxStudioBeta.exe` directly (those bypass Renium's background launch guard and pop Studio in front of the user). Never take focus or global input.
-- No project backups: `rbx rev` restores files; Studio undo covers pushes.
+- No project backups: `rbx rev` restores files; Renium pushes are not recorded in Studio undo (revert files and push again instead).
 - When Renium reports a newer version is available (or when asked), run `rbx upd apply` at the next point no Play session is running, then reread any updated guides.
 - On a Renium failure follow `RENIUM/bug-reports.md`: write, scrub private data, upload, return the ID.

@@ -944,9 +944,38 @@ impl<'a> EditorTransaction<'a> {
             let _profile = crate::app::profile::span("native transaction property capability");
             super::native_roots::available(bridge)?
         };
+        #[cfg(any(windows, target_os = "macos"))]
+        let native_history_suppress = {
+            #[cfg(test)]
+            let mocked = crate::editor::native_roots::RECORDED_WRITES.with_borrow(Option::is_some);
+            #[cfg(not(test))]
+            let mocked = false;
+            if mocked {
+                false
+            } else {
+                bridge
+                    .cached_bridge_info_for_target(BridgeTarget::Edit)
+                    .ok()
+                    .and_then(|info| {
+                        let pid = bridge
+                            .studio_pid_for_runtime(BridgeTarget::Edit, &info.runtime_id)
+                            .ok()?;
+                        let title =
+                            crate::studio::native::serializer::target_name(pid, &info.place_name)
+                                .ok()?;
+                        Some((pid, title))
+                    })
+                    .is_some_and(|(pid, title)| {
+                        crate::studio::native::serializer::ensure_history_suppression(pid, &title)
+                    })
+            }
+        };
+        #[cfg(not(any(windows, target_os = "macos")))]
+        let native_history_suppress = false;
         let parameters = |services| {
             let mut parameters = Self::parameters(changes, binary_import, &id, services, guard);
             parameters["nativePropertiesAvailable"] = json!(native_properties_available);
+            parameters["nativeHistorySuppress"] = json!(native_history_suppress);
             parameters
         };
         if let Some(started) = mutation_started {
@@ -1093,18 +1122,24 @@ impl<'a> EditorTransaction<'a> {
         }
 
         #[cfg(any(windows, target_os = "macos"))]
-        if binary_import.is_some()
-            || package_mutation
-            || !changes.instance_changes.is_empty()
+        if (!native_history_suppress
+            && (binary_import.is_some()
+                || package_mutation
+                || !changes.instance_changes.is_empty()
+                || changes.property_changes.iter().any(|change| {
+                    change
+                        .properties
+                        .keys()
+                        .chain(change.reset_properties.iter())
+                        .any(|name| super::native_roots::is_property(&change.class_name, name))
+                })))
             || changes.property_changes.iter().any(|change| {
-                change
-                    .properties
-                    .keys()
-                    .chain(change.reset_properties.iter())
-                    .any(|name| {
-                        super::native_roots::is_property(&change.class_name, name)
-                            || change.class_name == "Terrain" && name == "SmoothGrid"
-                    })
+                change.class_name == "Terrain"
+                    && change
+                        .properties
+                        .keys()
+                        .chain(change.reset_properties.iter())
+                        .any(|name| matches!(name.as_str(), "SmoothGrid" | "PhysicsGrid"))
             })
         {
             #[cfg(test)]
@@ -1112,13 +1147,6 @@ impl<'a> EditorTransaction<'a> {
             #[cfg(not(test))]
             let mocked = false;
             if !mocked {
-                let token = result
-                    .get("historyRecording")
-                    .and_then(Value::as_str)
-                    .context("Studio plugin needs updating for safe Terrain history")?;
-                let info = bridge.cached_bridge_info_for_target(BridgeTarget::Edit)?;
-                let pid = bridge.studio_pid_for_runtime(BridgeTarget::Edit, &info.runtime_id)?;
-                let title = crate::studio::native::serializer::target_name(pid, &info.place_name)?;
                 let terrain_write = changes.property_changes.iter().any(|change| {
                     change.class_name == "Terrain"
                         && change
@@ -1127,77 +1155,99 @@ impl<'a> EditorTransaction<'a> {
                             .chain(change.reset_properties.iter())
                             .any(|name| matches!(name.as_str(), "SmoothGrid" | "PhysicsGrid"))
                 });
-                #[cfg(windows)]
-                let mut registered_terrain = false;
-                #[cfg(windows)]
-                if terrain_write
-                    && native_properties_available
-                    && let Some(change) = changes.property_changes.iter().find(|change| {
-                        change.class_name == "Terrain"
-                            && change
-                                .properties
-                                .keys()
-                                .chain(change.reset_properties.iter())
-                                .any(|name| matches!(name.as_str(), "SmoothGrid" | "PhysicsGrid"))
-                    })
-                {
-                    let (mut batch, mut terrain) = match prewarmed_terrain.take() {
-                        Some(Ok(prepared)) => prepared,
-                        Some(Err(error)) => return Err(error),
-                        None => {
-                            let paths = [crate::studio::native::serializer::NativePropertyPath {
-                                segments: &change.path_segments,
-                                ordinals: &change.path_ordinals,
-                            }];
-                            let mut batch =
-                                crate::studio::native::serializer::NativePropertyBatch::new(
-                                    pid,
-                                    &title,
-                                    &paths,
-                                    Duration::from_secs(3),
-                                    None,
-                                )?;
-                            let terrain =
-                                batch.prepare_terrain(0, &title, Duration::from_secs(3))?;
-                            (batch, terrain)
-                        }
-                    };
-                    batch.register_history_token(pid, &title, token, true)?;
-                    terrain.write(token, None, None)?;
-                    bridge.call_for_runtime_with_timeout("getEditorTransactionState", json!({"transactionId":transaction.id,"nativeTerrainBaseline":terrain.fingerprint()}), BridgeTarget::Edit, &info.runtime_id, Some(Duration::from_secs(2)))?;
-                    registered_terrain = true;
-                }
-                #[cfg(not(windows))]
-                let registered_terrain = false;
-                if !registered_terrain {
-                    crate::studio::native::serializer::register_history_if_available(
-                        pid,
-                        &title,
-                        token,
-                        terrain_write && native_properties_available,
-                    )?;
-                    for change in changes
-                        .property_changes
-                        .iter()
-                        .filter(|_| native_properties_available)
+                let token = match result.get("historyRecording").and_then(Value::as_str) {
+                    Some(token) => Some(token),
+                    None if terrain_write && native_properties_available => {
+                        anyhow::bail!(
+                            "Terrain sync needs the Studio history hook; reload the plugin or check native compatibility"
+                        );
+                    }
+                    None => None,
+                };
+                if let Some(token) = token {
+                    let info = bridge.cached_bridge_info_for_target(BridgeTarget::Edit)?;
+                    let pid =
+                        bridge.studio_pid_for_runtime(BridgeTarget::Edit, &info.runtime_id)?;
+                    let title =
+                        crate::studio::native::serializer::target_name(pid, &info.place_name)?;
+                    #[cfg(windows)]
+                    let mut registered_terrain = false;
+                    #[cfg(windows)]
+                    if terrain_write
+                        && native_properties_available
+                        && let Some(change) = changes.property_changes.iter().find(|change| {
+                            change.class_name == "Terrain"
+                                && change
+                                    .properties
+                                    .keys()
+                                    .chain(change.reset_properties.iter())
+                                    .any(|name| {
+                                        matches!(name.as_str(), "SmoothGrid" | "PhysicsGrid")
+                                    })
+                        })
                     {
-                        if change.class_name == "Terrain"
-                            && change
-                                .properties
-                                .keys()
-                                .chain(change.reset_properties.iter())
-                                .any(|name| matches!(name.as_str(), "SmoothGrid" | "PhysicsGrid"))
+                        let (mut batch, mut terrain) = match prewarmed_terrain.take() {
+                            Some(Ok(prepared)) => prepared,
+                            Some(Err(error)) => return Err(error),
+                            None => {
+                                let paths =
+                                    [crate::studio::native::serializer::NativePropertyPath {
+                                        segments: &change.path_segments,
+                                        ordinals: &change.path_ordinals,
+                                    }];
+                                let mut batch =
+                                    crate::studio::native::serializer::NativePropertyBatch::new(
+                                        pid,
+                                        &title,
+                                        &paths,
+                                        Duration::from_secs(3),
+                                        None,
+                                    )?;
+                                let terrain =
+                                    batch.prepare_terrain(0, &title, Duration::from_secs(3))?;
+                                (batch, terrain)
+                            }
+                        };
+                        batch.register_history_token(pid, &title, token, true)?;
+                        terrain.write(token, None, None)?;
+                        bridge.call_for_runtime_with_timeout("getEditorTransactionState", json!({"transactionId":transaction.id,"nativeTerrainBaseline":terrain.fingerprint()}), BridgeTarget::Edit, &info.runtime_id, Some(Duration::from_secs(2)))?;
+                        registered_terrain = true;
+                    }
+                    #[cfg(not(windows))]
+                    let registered_terrain = false;
+                    if !registered_terrain {
+                        crate::studio::native::serializer::register_history_if_available(
+                            pid,
+                            &title,
+                            token,
+                            terrain_write && native_properties_available,
+                        )?;
+                        for change in changes
+                            .property_changes
+                            .iter()
+                            .filter(|_| native_properties_available)
                         {
-                            let mut terrain = crate::studio::native::serializer::prepare_terrain(
-                                pid,
-                                &title,
-                                &change.path_segments,
-                                &change.path_ordinals,
-                                Duration::from_secs(3),
-                            )?;
-                            terrain.write(token, None, None)?;
-                            bridge.call_for_runtime_with_timeout("getEditorTransactionState", json!({"transactionId":transaction.id,"nativeTerrainBaseline":terrain.fingerprint()}), BridgeTarget::Edit, &info.runtime_id, Some(Duration::from_secs(2)))?;
-                            break;
+                            if change.class_name == "Terrain"
+                                && change
+                                    .properties
+                                    .keys()
+                                    .chain(change.reset_properties.iter())
+                                    .any(|name| {
+                                        matches!(name.as_str(), "SmoothGrid" | "PhysicsGrid")
+                                    })
+                            {
+                                let mut terrain =
+                                    crate::studio::native::serializer::prepare_terrain(
+                                        pid,
+                                        &title,
+                                        &change.path_segments,
+                                        &change.path_ordinals,
+                                        Duration::from_secs(3),
+                                    )?;
+                                terrain.write(token, None, None)?;
+                                bridge.call_for_runtime_with_timeout("getEditorTransactionState", json!({"transactionId":transaction.id,"nativeTerrainBaseline":terrain.fingerprint()}), BridgeTarget::Edit, &info.runtime_id, Some(Duration::from_secs(2)))?;
+                                break;
+                            }
                         }
                     }
                 }

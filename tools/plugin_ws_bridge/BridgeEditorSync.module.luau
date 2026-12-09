@@ -362,24 +362,99 @@ armSessionExpiry = function(values: { [any]: any }, key: any, session: { [any]: 
 	task.delay(SESSION_TTL_SECONDS, expireWhenIdle)
 end
 
-local function beginHistoryRecording(label: string): any?
-	local boundary = ChangeHistoryService:TryBeginRecording(
-		`Renium:boundary:{os.clock()}`,
-		"Renium: Preserve current Studio state"
-	)
-	if boundary == nil then
-		return nil
+BridgeEditorSync._undoHistory = {
+	pauseToken = "__ReniumPause",
+	resumeToken = "__ReniumResume",
+	nextId = 0,
+	depth = 0,
+}
+
+function BridgeEditorSync._undoHistory.pause(): boolean
+	local state = BridgeEditorSync._undoHistory
+	if state.depth > 0 then
+		state.depth += 1
+		return true
 	end
-	local boundaryOk = pcall(
+	local ok = pcall(
 		ChangeHistoryService.FinishRecording,
 		ChangeHistoryService,
-		boundary,
-		Enum.FinishRecordingOperation.Commit
+		state.pauseToken,
+		Enum.FinishRecordingOperation.Cancel
 	)
-	if not boundaryOk then
+	if not ok then
+		return false
+	end
+	state.depth = 1
+	return true
+end
+
+function BridgeEditorSync._undoHistory.resume()
+	local state = BridgeEditorSync._undoHistory
+	if state.depth <= 0 then
+		return
+	end
+	state.depth -= 1
+	if state.depth == 0 then
+		pcall(
+			ChangeHistoryService.FinishRecording,
+			ChangeHistoryService,
+			state.resumeToken,
+			Enum.FinishRecordingOperation.Commit
+		)
+	end
+end
+
+function BridgeEditorSync._undoHistory.withSuppressed(enabled: boolean, callback, ...)
+	if not enabled then
+		return callback(...)
+	end
+	if not BridgeEditorSync._undoHistory.pause() then
+		return callback(...)
+	end
+	local results = table.pack(pcall(callback, ...))
+	BridgeEditorSync._undoHistory.resume()
+	if not results[1] then
+		error(results[2], 0)
+	end
+	return table.unpack(results, 2, results.n)
+end
+
+function BridgeEditorSync._undoHistory.withUnpaused(waitFn)
+	local state = BridgeEditorSync._undoHistory
+	local savedDepth = state.depth
+	if savedDepth > 0 then
+		state.depth = 0
+		pcall(
+			ChangeHistoryService.FinishRecording,
+			ChangeHistoryService,
+			state.resumeToken,
+			Enum.FinishRecordingOperation.Commit
+		)
+	end
+	local results = table.pack(pcall(waitFn))
+	if savedDepth > 0 then
+		local rePaused = pcall(
+			ChangeHistoryService.FinishRecording,
+			ChangeHistoryService,
+			state.pauseToken,
+			Enum.FinishRecordingOperation.Cancel
+		)
+		if rePaused then
+			state.depth = savedDepth
+		end
+	end
+	if not results[1] then
+		error(results[2], 0)
+	end
+	return table.unpack(results, 2, results.n)
+end
+
+local function beginHistoryRecording(_label: string, nativeHistorySuppress: boolean?): any?
+	if nativeHistorySuppress ~= true then
 		return nil
 	end
-	return ChangeHistoryService:TryBeginRecording(`Renium:{label}:{os.clock()}`, "Renium: " .. label)
+	BridgeEditorSync._undoHistory.nextId += 1
+	return string.format("__RTx:%08x", BridgeEditorSync._undoHistory.nextId)
 end
 
 local function finishHistoryRecording(recording: any?, operation: any?)
@@ -5566,19 +5641,25 @@ function TransactionState.rollbackSession(session: { [string]: any }, ctx: { [st
 			finishHistoryRecording(session.historyRecording)
 			session.historyRecording = nil
 		end
+		local suppressUndo = session.nativeHistorySuppress == true
+		local withSuppressed = if suppressUndo and BridgeEditorSync and BridgeEditorSync._undoHistory
+			then BridgeEditorSync._undoHistory.withSuppressed
+			else function(_, callback, ...) return callback(...) end
 		if session.mutated ~= true then
 			local records = TransactionState.finishJournal(session, ctx)
-			TransactionState.replayJournal(records, {}, ctx)
-			session.changeJournal = nil
-			if session.nativeUndo ~= nil then
-				local incoming = ReferenceOverlay.rollbackNative(session.nativeUndo, ctx)
-				for _, instance in ipairs(incoming) do
-					if instance.Parent == nil then
-						TransactionState.destroyOwned(instance, ctx)
+			withSuppressed(suppressUndo, function()
+				TransactionState.replayJournal(records, {}, ctx)
+				session.changeJournal = nil
+				if session.nativeUndo ~= nil then
+					local incoming = ReferenceOverlay.rollbackNative(session.nativeUndo, ctx)
+					for _, instance in ipairs(incoming) do
+						if instance.Parent == nil then
+							TransactionState.destroyOwned(instance, ctx)
+						end
 					end
+					session.nativeUndo = nil
 				end
-				session.nativeUndo = nil
-			end
+			end)
 			return {}
 		end
 		ctx.assertSessionOwnership(session.ownershipGeneration)
@@ -5586,22 +5667,23 @@ function TransactionState.rollbackSession(session: { [string]: any }, ctx: { [st
 			local records = TransactionState.drainJournal(session, ctx)
 			TransactionState.prepareJournalRollback(session, records, ctx)
 		end
-		local replacements = TransactionState.rollback(session, ctx, preservePendingJournalChanges)
+		local replacements = withSuppressed(suppressUndo, function()
+			return TransactionState.rollback(session, ctx, preservePendingJournalChanges)
+		end)
 		ctx.assertSessionOwnership(session.ownershipGeneration)
 		-- A replay failure must not lose identities already restored by rollback.
 		session.rollbackReplacements = replacements
 		local records = TransactionState.finishJournal(session, ctx)
-		TransactionState.replayJournal(records, replacements, ctx)
-		if session.nativeUndo and session.nativeUndo.retainedParent then
-			if #session.nativeUndo.retainedParent:GetChildren() > 0 then
-				error("Rollback still owns roots in its holding folder")
+		withSuppressed(suppressUndo, function()
+			TransactionState.replayJournal(records, replacements, ctx)
+			if session.nativeUndo and session.nativeUndo.retainedParent then
+				if #session.nativeUndo.retainedParent:GetChildren() > 0 then
+					error("Rollback still owns roots in its holding folder")
+				end
+				session.nativeUndo.retainedParent:Destroy()
+				session.nativeUndo.retainedParent = nil
 			end
-			session.nativeUndo.retainedParent:Destroy()
-			session.nativeUndo.retainedParent = nil
-		end
-		-- Restore explicit snapshots and retained roots before committing so
-		-- Undo/Redo cannot revive failed own writes. Engine Cancel would also
-		-- undo outside voxels that ordinary property journals cannot observe.
+		end)
 		finishHistoryRecording(session.historyRecording)
 		session.historyRecording = nil
 		if session.nativeUndo ~= nil then
@@ -5615,7 +5697,7 @@ function TransactionState.rollbackSession(session: { [string]: any }, ctx: { [st
 					for _, instance in ipairs(group.outgoing) do
 						if instance.Parent ~= group.target then
 							stable = false
-							local restored, restoreError = pcall(setParentForSync, instance, group.target, ctx)
+							local restored, restoreError = pcall(withSuppressed, suppressUndo, setParentForSync, instance, group.target, ctx)
 							if not restored then
 								firstError = firstError or restoreError
 							end
@@ -8174,7 +8256,8 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 			packageSnapshotRoots = packageSnapshotRoots,
 			postCommitPropertyChanges = postCommitPropertyChanges,
 			studioGenerations = studioGenerations,
-			historyRecording = beginHistoryRecording("Sync from filesystem"),
+			nativeHistorySuppress = params.nativeHistorySuppress == true,
+			historyRecording = beginHistoryRecording("Sync from filesystem", params.nativeHistorySuppress == true),
 			journalActive = false,
 		}
 		local okJournal, journalError = pcall(ctx.beginStudioChangeJournal, transactionId, serviceNames)
@@ -8297,6 +8380,10 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 			end
 		end
 		assertStudioUnchanged()
+		local suppressUndo = session.nativeHistorySuppress == true
+		local withSuppressed = if suppressUndo and BridgeEditorSync and BridgeEditorSync._undoHistory
+			then BridgeEditorSync._undoHistory.withSuppressed
+			else function(_, callback, ...) return callback(...) end
 		if session.nativeUndo ~= nil and not session.commitPrepared then
 			setTrackedOperationPhase(operation, "nativeCommit")
 			ReferenceOverlay.chainReplacements(session.instanceReplacements, session.nativeUndo.replacements)
@@ -8309,7 +8396,7 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 				and session.nativeServiceImport == nil
 				and next(session.snapshot.groups or {}) == nil
 				and next(session.nativeRootWrites or {}) == nil
-			ReferenceOverlay.commitNative(session.nativeUndo, ctx)
+			withSuppressed(suppressUndo, ReferenceOverlay.commitNative, session.nativeUndo, ctx)
 			assertCommitActive()
 			-- Live native insertion already bound every validated identity in
 			-- complete. Commit reparents staged imports; live insertion's objects
@@ -8337,16 +8424,20 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 		setTrackedOperationPhase(operation, "postCommitProperties")
 		if not session.commitPrepared then
 			local releasedAnchored = false
-			for instance in pairs(session.heldAnchored) do
-				if instance.Parent ~= nil then
-					local okWrite, writeError = writePropertyForSync(instance, "Anchored", false, ctx)
-					if not okWrite then
-						error(`Failed to write Anchored on {instance:GetFullName()}: {writeError}`)
+			if next(session.heldAnchored) ~= nil then
+				withSuppressed(suppressUndo, function()
+					for instance in pairs(session.heldAnchored) do
+						if instance.Parent ~= nil then
+							local okWrite, writeError = writePropertyForSync(instance, "Anchored", false, ctx)
+							if not okWrite then
+								error(`Failed to write Anchored on {instance:GetFullName()}: {writeError}`)
+							end
+							releasedAnchored = true
+						end
 					end
-					releasedAnchored = true
-				end
+				end)
+				table.clear(session.heldAnchored)
 			end
-			table.clear(session.heldAnchored)
 			if releasedAnchored and #session.postCommitPropertyChanges == 0 and task.defer ~= nil then
 				local flushed = false
 				local thread = coroutine.running()
@@ -8371,7 +8462,7 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 			-- handler it triggers could have changed the hierarchy.
 			local childIndex = BridgeIdentity.newChildIndex()
 			ctx.resolveChildIndex = childIndex
-			local okPivots, pivotError = pcall(function()
+			local okPivots, pivotError = pcall(withSuppressed, suppressUndo, function()
 				for _, change in ipairs(postCommitPropertyChanges) do
 					assertCommitActive()
 					local _, service = validatedChangeService(change, ctx)
@@ -8457,7 +8548,9 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 		assertStudioUnchanged()
 		setTrackedOperationPhase(operation, "journal")
 		local records = TransactionState.finishJournal(session, ctx)
-		TransactionState.replayJournal(records, session.instanceReplacements, ctx)
+		if #records > 0 then
+			withSuppressed(suppressUndo, TransactionState.replayJournal, records, session.instanceReplacements, ctx)
+		end
 		assertCommitActive()
 		setTrackedOperationPhase(operation, "history")
 		assertCommitActive()
@@ -10097,10 +10190,17 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 			phaseStarted = os.clock()
 			-- Keep the original trees themselves. No per-descendant undo copy.
 			runWithStudioChangeSuppression(ctx, function()
-				for _, group in ipairs(prepared) do
-					for _, instance in ipairs(group.outgoing) do
-						removeInstanceForUndo(instance, ctx)
+				local function detachOutgoing()
+					for _, group in ipairs(prepared) do
+						for _, instance in ipairs(group.outgoing) do
+							removeInstanceForUndo(instance, ctx)
+						end
 					end
+				end
+				if transaction.nativeHistorySuppress == true then
+					BridgeEditorSync._undoHistory.withSuppressed(true, detachOutgoing)
+				else
+					detachOutgoing()
 				end
 			end)
 			BridgeConnection.profileStep("native prepare: old roots detached", phaseStarted)
@@ -10218,7 +10318,10 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 		if params.nativeStatus ~= 4 or params.nativeState ~= 14 or native.receivedCreated ~= native.expectedCreated then
 			error(`Native insertion failed: {tostring(params.nativeError or params.nativeStatus)}`)
 		end
-		transaction.historyRecording = beginHistoryRecording("Sync properties from filesystem")
+		transaction.historyRecording = beginHistoryRecording(
+			"Sync properties from filesystem",
+			transaction.nativeHistorySuppress == true
+		)
 		finishPhase("rootsAndHistory")
 		for _, group in ipairs(undo.prepared) do
 			local byName, indices, ordered = {}, {}, {}
@@ -10272,7 +10375,11 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 		native.identitiesRegistered = true
 		finishPhase("identityRegistration")
 		runWithStudioChangeSuppression(ctx, function()
-			ReferenceOverlay.apply(native.referenceOverlay, undo.replacements, ctx)
+			if transaction.nativeHistorySuppress == true then
+				BridgeEditorSync._undoHistory.withSuppressed(true, ReferenceOverlay.apply, native.referenceOverlay, undo.replacements, ctx)
+			else
+				ReferenceOverlay.apply(native.referenceOverlay, undo.replacements, ctx)
+			end
 		end)
 		finishPhase("references")
 		transaction.state = "prepared"
@@ -10572,7 +10679,9 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 			end
 			assertImportActive()
 			ReferenceOverlay.assertNativeGuard(transaction.nativeGuard)
-			local retention = ReferenceOverlay.prepareRetained(
+			local retention = BridgeEditorSync._undoHistory.withSuppressed(
+				transaction.nativeHistorySuppress == true,
+				ReferenceOverlay.prepareRetained,
 				prepared, ctx, session.externalReferencesPostApplied, session.viewportReferencesPostApplied
 			)
 			transaction.nativeUndo = {
@@ -10595,7 +10704,11 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 			transaction.resolveStagedPath = retention.resolveStagedPath
 			assertImportActive()
 			setTrackedOperationPhase(operation, "applyOverlay")
-			ReferenceOverlay.apply(retention.referenceOverlay, retention.replacements, nil)
+			BridgeEditorSync._undoHistory.withSuppressed(
+				transaction.nativeHistorySuppress == true,
+				ReferenceOverlay.apply,
+				retention.referenceOverlay, retention.replacements, nil
+			)
 			assertImportActive()
 			local elapsed = (os.clock() - started) * 1000
 			local createdInstanceCount = math.max(
@@ -10637,7 +10750,7 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 			local rollbackError = nil
 			if transaction.nativeUndo ~= nil then
 				local undo = transaction.nativeUndo
-				local rolledBack, result = pcall(ReferenceOverlay.rollbackNative, undo, ctx)
+				local rolledBack, result = pcall(BridgeEditorSync._undoHistory.withSuppressed, transaction.nativeHistorySuppress == true, ReferenceOverlay.rollbackNative, undo, ctx)
 				if rolledBack then
 					transaction.nativeUndo = nil
 				else
@@ -10647,16 +10760,18 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 			ReferenceOverlay.finishNativeGuard(transaction.nativeGuard)
 			transaction.nativeGuard = nil
 			if rollbackError == nil then
-				for _, root in ipairs(roots) do
-					if root.Parent == nil then
-						root:Destroy()
+				BridgeEditorSync._undoHistory.withSuppressed(transaction.nativeHistorySuppress == true, function()
+					for _, root in ipairs(roots) do
+						if root.Parent == nil then
+							root:Destroy()
+						end
 					end
-				end
-				for _, root in ipairs(detachedRoots) do
-					if root.Parent == nil then
-						root:Destroy()
+					for _, root in ipairs(detachedRoots) do
+						if root.Parent == nil then
+							root:Destroy()
+						end
 					end
-				end
+				end)
 			else
 				error(`{responseOrError}\nNative import rollback failed: {rollbackError}`, 0)
 			end
@@ -10904,7 +11019,10 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 				end
 			end
 		end
-		local yieldForBudget = BridgeParallel.newWorkBudget()
+		local nativeHistorySuppress = if outerTransaction ~= nil
+			then outerTransaction.nativeHistorySuppress == true
+			else params.nativeHistorySuppress == true
+		local yieldForBudget = BridgeParallel.newWorkBudget(nil, nil, BridgeEditorSync._undoHistory.withUnpaused)
 		ctx.yieldForBudget = function()
 			local yielded = yieldForBudget()
 			if yielded then
@@ -10916,7 +11034,7 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 		ctx.unreadablePropertyNames = if activeSnapshot ~= nil then activeSnapshot.unreadablePropertyNames else nil
 		local historyRecording = if outerTransaction ~= nil
 			then outerTransaction.historyRecording
-			else beginHistoryRecording("Sync from filesystem")
+			else beginHistoryRecording("Sync from filesystem", nativeHistorySuppress)
 		local stats = {
 			ok = true,
 			requests = 1,
@@ -10939,7 +11057,15 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 		local touchedServices = {}
 		local aborted = false
 		local function runStep(step, ...): boolean
-			local ok, err = pcall(runWithSessionOwnership, operationGeneration, assertReconcileActive, step, ...)
+			local ok, err = pcall(
+				BridgeEditorSync._undoHistory.withSuppressed,
+				nativeHistorySuppress and not verifyOnly,
+				runWithSessionOwnership,
+				operationGeneration,
+				assertReconcileActive,
+				step,
+				...
+			)
 			if not ok then
 				stats.ok = false
 				stats.errors += 1
@@ -11039,7 +11165,7 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 			if chunkSessionKey ~= nil then
 				reconcileSessions[chunkSessionKey] = nil
 			end
-			local okRollback, replacements = pcall(function()
+			local okRollback, replacements = pcall(BridgeEditorSync._undoHistory.withSuppressed, nativeHistorySuppress, function()
 				if TransactionState.topologyMatchesSnapshot(transactionSnapshot) then
 					TransactionState.restoreSnapshotState(transactionSnapshot, selectionReplacements, ctx)
 					return selectionReplacements
@@ -11409,9 +11535,10 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 				error("Editor transaction is no longer active")
 			end
 		end
-		local yieldForBudget = BridgeParallel.newRequestBudget()
+		local yieldForBudget = BridgeParallel.newRequestBudget(BridgeEditorSync._undoHistory.withUnpaused)
 		beginSessionOperation(session)
 		local okApply, applyErr = xpcall(function()
+			return BridgeEditorSync._undoHistory.withSuppressed(session.nativeHistorySuppress == true, function()
 			local expectedTerrainDigest = if type(params.expectedTerrainDigest) == "string"
 					and params.expectedTerrainDigest ~= ""
 				then params.expectedTerrainDigest
@@ -11887,7 +12014,7 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 						end
 					end
 				end
-				local okT, digest = pcall(ctx.captureTerrainProof)
+				local okT, digest = pcall(BridgeEditorSync._undoHistory.withUnpaused, ctx.captureTerrainProof)
 				if expectedTerrainDigest ~= nil then
 					if not okT or type(digest) ~= "string" or digest ~= expectedTerrainDigest then
 						for index = #terrainWrites, 1, -1 do
@@ -12958,6 +13085,7 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 			if preTerrainDigest ~= nil then
 				stats._preTerrainDigest = preTerrainDigest
 			end
+			end)
 		end, debug.traceback)
 		if session.activeBulkWrite ~= nil then
 			session.activeBulkWrite[1] = nil

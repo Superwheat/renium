@@ -27,10 +27,14 @@
 namespace renium_history {
 struct Binding {
     std::uintptr_t descriptor, table, memberOffset, finish, voxelUndo;
-    std::uint32_t prefixSize, reserved;
+    std::uint32_t prefixSize, playbackOffset;
     unsigned char prefix[32];
 };
 static_assert(sizeof(Binding) == 80);
+inline constexpr const char* kInitToken = "__ReniumInit";
+inline constexpr const char* kPauseToken = "__ReniumPause";
+inline constexpr const char* kResumeToken = "__ReniumResume";
+inline constexpr const char* kSyntheticPrefix = "__RTx:";
 using Options = std::optional<std::shared_ptr<const void>>;
 // Nontrivial by-value arguments are indirect on the supported native ABIs.
 // Preserve those exact argument objects and their destruction responsibility:
@@ -78,9 +82,20 @@ struct Registration {
     bool terrainWritten = false;
     std::shared_ptr<void> preparedTerrain;
 };
+struct SuppressState {
+    std::size_t depth = 0;
+    unsigned char savedPlayback = 0;
+};
+struct ModelHistory {
+    void* history;
+    std::shared_ptr<WeakOwner> modelOwner;
+};
 static std::mutex registrationsMutex;
 static std::mutex installationMutex;
+static std::mutex suppressMutex;
 static std::unordered_map<std::string, Registration> registrations;
+static std::unordered_map<std::uintptr_t, ModelHistory> modelHistories;
+static std::unordered_map<void*, SuppressState> suppressedHistories;
 #if defined(_WIN32)
 #define RENIUM_HISTORY_EXPORT __declspec(dllexport)
 #else
@@ -110,8 +125,64 @@ struct CancellationScope {
     }
 };
 
+static bool HasPlaybackOffset() {
+    return installed.playbackOffset >= 0x80 && installed.playbackOffset < 0x800;
+}
+
+static void SuppressEnter(void* history) {
+    if (!history || !HasPlaybackOffset()) return;
+    std::lock_guard lock(suppressMutex);
+    auto& state = suppressedHistories[history];
+    if (state.depth == 0) {
+        auto* flag = static_cast<unsigned char*>(history) + installed.playbackOffset;
+        state.savedPlayback = *flag;
+        *flag = 1;
+    }
+    ++state.depth;
+}
+
+static void SuppressExit(void* history) {
+    if (!history || !HasPlaybackOffset()) return;
+    std::lock_guard lock(suppressMutex);
+    const auto found = suppressedHistories.find(history);
+    if (found == suppressedHistories.end()) return;
+    if (--found->second.depth == 0) {
+        auto* flag = static_cast<unsigned char*>(history) + installed.playbackOffset;
+        *flag = found->second.savedPlayback;
+        suppressedHistories.erase(found);
+    }
+}
+
+static void* HistoryForModel(std::uintptr_t model) {
+    std::lock_guard lock(registrationsMutex);
+    const auto found = modelHistories.find(model);
+    if (found != modelHistories.end() && found->second.modelOwner->Alive())
+        return found->second.history;
+    return nullptr;
+}
+
+struct SuppressionGuard {
+    void* history;
+    explicit SuppressionGuard(void* value) : history(value) { SuppressEnter(history); }
+    ~SuppressionGuard() { SuppressExit(history); }
+    SuppressionGuard(const SuppressionGuard&) = delete;
+    SuppressionGuard& operator=(const SuppressionGuard&) = delete;
+};
+
+static bool SameHookBinding(const Binding& left, const Binding& right) {
+    return left.descriptor == right.descriptor
+        && left.table == right.table
+        && left.memberOffset == right.memberOffset
+        && left.finish == right.finish
+        && left.voxelUndo == right.voxelUndo
+        && left.prefixSize == right.prefixSize
+        && std::memcmp(left.prefix, right.prefix, sizeof(left.prefix)) == 0;
+}
+
 static void Prune() {
     std::vector<Registration> expired;
+    std::vector<ModelHistory> expiredModels;
+    std::vector<void*> deadHistories;
     {
         std::lock_guard lock(registrationsMutex);
         for (auto it = registrations.begin(); it != registrations.end();) {
@@ -120,6 +191,17 @@ static void Prune() {
                 it = registrations.erase(it);
             } else ++it;
         }
+        for (auto it = modelHistories.begin(); it != modelHistories.end();) {
+            if (!it->second.modelOwner->Alive()) {
+                deadHistories.push_back(it->second.history);
+                expiredModels.push_back(std::move(it->second));
+                it = modelHistories.erase(it);
+            } else ++it;
+        }
+    }
+    if (!deadHistories.empty()) {
+        std::lock_guard lock(suppressMutex);
+        for (void* history : deadHistories) suppressedHistories.erase(history);
     }
     // Releasing an engine object can run callbacks; never do it under our lock.
 }
@@ -149,7 +231,7 @@ static Finish CertifiedPredecessor(std::uintptr_t current, const Binding& bindin
     const auto hook = symbol("ReniumHistoryFinish");
     const auto active = reinterpret_cast<bool (*)()>(symbol("ReniumHistoryHasRegistrations"));
     if (!version || *version != 2 || !previous || !active || reinterpret_cast<std::uintptr_t>(hook) != current
-        || std::memcmp(previous, &binding, sizeof(binding))) return nullptr;
+        || !SameHookBinding(*previous, binding)) return nullptr;
     // Preserve pending older-generation Terrain rollbacks. An idle predecessor
     // can be bypassed immediately, so routine reconnects do not grow a chain.
     return reinterpret_cast<Finish>(active() ? current : binding.finish);
@@ -172,7 +254,19 @@ static void UndoVoxels(void* entry, bool backwards) {
 }
 
 extern "C" RENIUM_HISTORY_EXPORT void ReniumHistoryFinish(void* history, std::string* engineToken, std::uint32_t operation, Options* options) {
+    const bool noOptions = !options || !options->has_value();
+    if (noOptions && engineToken) {
+        if (*engineToken == kPauseToken) {
+            SuppressEnter(history);
+            return;
+        }
+        if (*engineToken == kResumeToken) {
+            SuppressExit(history);
+            return;
+        }
+    }
     const std::string token(*engineToken);
+    const bool synthetic = noOptions && token.rfind(kSyntheticPrefix, 0) == 0;
     std::optional<Registration> registration;
     {
         std::lock_guard lock(registrationsMutex);
@@ -193,6 +287,13 @@ extern "C" RENIUM_HISTORY_EXPORT void ReniumHistoryFinish(void* history, std::st
             registrations.erase(token);
         }
     } erase{token, registration.has_value()};
+    if (synthetic) {
+        if (registration && operation == 0 && registration->rollbackTerrain) {
+            SuppressionGuard suppress(history);
+            registration->rollbackTerrain();
+        }
+        return;
+    }
     {
         // Skipping the engine's voxel playback is only an optimization; the
         // explicit restoration below is the final voxel state either way.
@@ -402,6 +503,7 @@ static void Register(const Binding& binding, void* history, std::uintptr_t model
     std::lock_guard installationLock(installationMutex);
     if (token.empty() || token.size() > 256 || binding.memberOffset < 8 || binding.memberOffset > 65520 ||
         binding.memberOffset % 8 ||
+        (binding.playbackOffset && (binding.playbackOffset < 0x80 || binding.playbackOffset >= 0x800)) ||
         (binding.voxelUndo && (binding.prefixSize < Jump(0).size() || binding.prefixSize > sizeof(binding.prefix))))
         throw std::runtime_error("Invalid Studio history binding");
     if (!originalFinish) {
@@ -430,9 +532,14 @@ static void Register(const Binding& binding, void* history, std::uintptr_t model
             .store(reinterpret_cast<std::uintptr_t>(&ReniumHistoryFinish), std::memory_order_release);
     } else if (binding.descriptor != installed.descriptor || binding.voxelUndo != installed.voxelUndo) {
         throw std::runtime_error("Studio history registration targets another engine binding");
+    } else if (!installed.playbackOffset && binding.playbackOffset) {
+        installed.playbackOffset = binding.playbackOffset;
     }
     std::lock_guard lock(registrationsMutex);
-    const auto result = registrations.emplace(std::move(token), Registration{history, model, std::make_shared<WeakOwner>(modelOwner), {}, {}, false, {}});
+    auto owner = std::make_shared<WeakOwner>(modelOwner);
+    modelHistories[model] = ModelHistory{history, owner};
+    if (token == kInitToken) return;
+    const auto result = registrations.emplace(std::move(token), Registration{history, model, std::move(owner), {}, {}, false, {}});
     if (!result.second && result.first->second.history != history)
         throw std::runtime_error("Studio history token is already registered");
 }

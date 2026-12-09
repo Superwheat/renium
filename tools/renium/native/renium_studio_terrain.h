@@ -171,6 +171,7 @@ static Result Apply(void* terrain, std::shared_ptr<void> owner, std::uintptr_t m
         !read((dispatcher ? write->clear.table : write->clear.descriptor) + offset, &member, sizeof(member)) || member != write->clear.function)
         throw std::runtime_error("Terrain Clear binding changed before execution");
     if (flags & 1) Index(smooth); // Reject malformed or unsupported formats before mutation.
+    void* history = nullptr;
     if (!probeOnly) {
         std::function<void()> check;
         {
@@ -178,6 +179,7 @@ static Result Apply(void* terrain, std::shared_ptr<void> owner, std::uintptr_t m
             const auto found = renium_history::registrations.find(token);
             if (found == renium_history::registrations.end() || found->second.model != model)
                 throw std::runtime_error("Terrain write has no registered history transaction");
+            history = found->second.history;
             check = found->second.checkTerrain;
         }
         if (check) check();
@@ -200,6 +202,7 @@ static Result Apply(void* terrain, std::shared_ptr<void> owner, std::uintptr_t m
         if ((flags & 1) && !CheckPostClear(prepared->beforeSmooth, currentSmooth, smooth))
             throw std::runtime_error("Terrain changed outside this sync transaction");
         try {
+            renium_history::SuppressionGuard suppressHistory(history);
             renium_terrain_observation::OwnWrite own(terrain);
             if ((flags & 1) && currentSmooth != smooth) {
                 prepared->ReplaceSmooth(currentSmooth, smooth);
@@ -236,7 +239,11 @@ static Result Apply(void* terrain, std::shared_ptr<void> owner, std::uintptr_t m
         if (found == renium_history::registrations.end() || found->second.model != model)
             throw std::runtime_error("Terrain write has no registered history transaction");
         const auto previous = found->second.rollbackTerrain;
-        found->second.rollbackTerrain = [write, previous] { write->Rollback(); if (previous) previous(); };
+        found->second.rollbackTerrain = [write, previous, history] {
+            renium_history::SuppressionGuard suppressHistory(history);
+            write->Rollback();
+            if (previous) previous();
+        };
         found->second.preparedTerrain = write;
         return {false, fingerprint};
     }
@@ -250,11 +257,16 @@ static Result Apply(void* terrain, std::shared_ptr<void> owner, std::uintptr_t m
         if (found == renium_history::registrations.end() || found->second.model != model)
             throw std::runtime_error("Terrain write has no registered history transaction");
         const auto previous = found->second.rollbackTerrain;
-        found->second.rollbackTerrain = [write, previous] { write->Rollback(); if (previous) previous(); };
+        found->second.rollbackTerrain = [write, previous, history] {
+            renium_history::SuppressionGuard suppressHistory(history);
+            write->Rollback();
+            if (previous) previous();
+        };
     }
     // Capture the actual accepted state even if an engine setter throws. A
     // daemon timeout cannot drop the restoration stored with its history token.
     try {
+        renium_history::SuppressionGuard suppressHistory(history);
         renium_terrain_observation::OwnWrite own(terrain);
         if (changeSmooth) {
             write->ReplaceSmooth(write->beforeSmooth, smooth);

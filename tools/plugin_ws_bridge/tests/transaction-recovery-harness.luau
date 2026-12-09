@@ -96,8 +96,13 @@ local function harness(mutate, trackJournalOwnership, enumOverride)
 	h.scriptEditor = { FindScriptDocument = function() return nil end, GetEditorSource = function(_, instance) return instance.Source end }
 	local realGame = roblox.Instance.new("DataModel")
 	local historyService = {
-		TryBeginRecording = function(_, name) return name end,
+		TryBeginRecording = function()
+			error("Renium must never call ChangeHistoryService:TryBeginRecording", 0)
+		end,
 		FinishRecording = function(_, recording, operation)
+			if recording == "__ReniumPause" or recording == "__ReniumResume" then
+				return
+			end
 			table.insert(h.history, { recording = recording, operation = operation })
 			if h.failHistory then error("engine FinishRecording rejected", 0) end
 		end,
@@ -215,7 +220,7 @@ return BridgeEditorSync
 	end
 	h.game, h.realGame, h.env, h.modules = fakeGame, realGame, env, modules
 	function h.begin(id)
-		h.api.withRequestLease("owner", false, h.api.beginTransaction, { transactionId = id, services = { "Workspace" } })
+		h.api.withRequestLease("owner", false, h.api.beginTransaction, { transactionId = id, services = { "Workspace" }, nativeHistorySuppress = true })
 		return h.r.sessions[id]
 	end
 	function h.advance(untilTime)

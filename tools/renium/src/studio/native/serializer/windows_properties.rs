@@ -108,9 +108,13 @@ pub(super) fn register_history_prepared(
         .map_err(|error| {
             crate::studio::native::serializer::HistoryHookUnavailable(format!("{error:#}"))
         })?;
-    prepared.invoke(6)?;
-    let mut binding = prepared.parameters[96..176].to_vec();
-    if binding.iter().all(|byte| *byte == 0) {
+    let mut binding = if super::super::history_token_registered(pid, "__ReniumInit") {
+        prepared.invoke(6)?;
+        prepared.parameters[96..176].to_vec()
+    } else {
+        vec![0; 80]
+    };
+    if binding.iter().all(|byte| *byte == 0) || read_u32(&binding, 44)? == 0 {
         binding = history::binding(prepared, pid, title).map_err(|error| {
             crate::studio::native::serializer::HistoryHookUnavailable(format!("{error:#}"))
         })?;

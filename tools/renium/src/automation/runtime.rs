@@ -1981,6 +1981,18 @@ fn studio_status_result(
     result
 }
 
+fn ensure_edit_history_suppression(bridge: &BridgeServer) {
+    #[cfg(any(windows, target_os = "macos"))]
+    if let Ok(info) = bridge.cached_bridge_info_for_target(BridgeTarget::Edit)
+        && let Ok(pid) = bridge.studio_pid_for_runtime(BridgeTarget::Edit, &info.runtime_id)
+        && let Ok(title) = crate::studio::native::serializer::target_name(pid, &info.place_name)
+    {
+        let _ = crate::studio::native::serializer::ensure_history_suppression(pid, &title);
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let _ = bridge;
+}
+
 fn creator_operation_result(
     operation: u16,
     parameters: &Value,
@@ -1994,6 +2006,9 @@ fn creator_operation_result(
         op::JOB_STATUS => "creatorJob",
         _ => unreachable!(),
     };
+    if matches!(operation, op::ASSET_INSERT | op::GENERATE_MODEL) {
+        ensure_edit_history_suppression(bridge);
+    }
     let wait_seconds = if operation == op::JOB_STATUS {
         parameters
             .get("waitSeconds")
@@ -2253,6 +2268,7 @@ fn automation_dispatch_operation(
         }
         op::MULTI_EDIT => {
             bridge.wait_for_target(bridge_wait_seconds, BridgeTarget::Edit)?;
+            ensure_edit_history_suppression(bridge);
             let result =
                 bridge.call_for_target("multiEdit", parameters.clone(), BridgeTarget::Edit)?;
             ensure_plugin_api_ok(&result)?;

@@ -163,8 +163,12 @@ pub(crate) fn register_history(pid: u32, title: &str, token: &str) -> Result<()>
         "Name",
         Duration::from_secs(3),
     )?;
-    let mut binding = prepared.invoke(6)?[16..].to_vec();
-    if binding.iter().all(|byte| *byte == 0) {
+    let mut binding = if super::super::history_token_registered(pid, "__ReniumInit") {
+        prepared.invoke(6)?[16..].to_vec()
+    } else {
+        vec![0; 80]
+    };
+    if binding.iter().all(|byte| *byte == 0) || read_u32(&binding, 44).unwrap_or(0) == 0 {
         binding = history::binding(&prepared).map_err(|error| {
             crate::studio::native::serializer::HistoryHookUnavailable(format!("{error:#}"))
         })?;

@@ -303,4 +303,60 @@ int main() {
         renium_terrain::Apply(&terrain, model, modelAddr, makePayload({}, 16 | 3, gOne, "one physics"), readMem);
     }));
     renium_history::ReniumHistoryFinish(&history, &token, 0, &options);
+
+    // Undo history suppression: pause/resume refcounting and synthetic __RTx:
+    // tokens never invoke Studio's original FinishRecording.
+    const auto check = [](bool ok) {
+        if (!ok) std::abort();
+    };
+    alignas(8) unsigned char fakeHistory[0x200]{};
+    const auto savedBinding = renium_history::installed;
+    renium_history::installed.playbackOffset = 0x168;
+    const auto callsBefore = history;
+    std::string pauseToken = renium_history::kPauseToken;
+    std::string resumeToken = renium_history::kResumeToken;
+    renium_history::ReniumHistoryFinish(fakeHistory, &pauseToken, 0, &options);
+    check(fakeHistory[0x168] == 1 && history == callsBefore);
+    renium_history::ReniumHistoryFinish(fakeHistory, &pauseToken, 0, &options);
+    check(fakeHistory[0x168] == 1 && history == callsBefore);
+    renium_history::ReniumHistoryFinish(fakeHistory, &resumeToken, 1, &options);
+    check(fakeHistory[0x168] == 1 && history == callsBefore);
+    renium_history::ReniumHistoryFinish(fakeHistory, &resumeToken, 1, &options);
+    check(fakeHistory[0x168] == 0 && history == callsBefore);
+
+    // Synthetic transaction token runs checkTerrain on Commit and rollbackTerrain
+    // under playback suppression on Cancel, never forwarding to originalFinish.
+    std::string synthToken = "__RTx:00000001";
+    bool checked = false;
+    bool rolledBack = false;
+    bool rollbackSawSuppressed = false;
+    renium_history::registrations.emplace(synthToken, renium_history::Registration{
+        fakeHistory, modelAddr, weak,
+        [&] { rolledBack = true; rollbackSawSuppressed = fakeHistory[0x168] == 1; },
+        [&] { checked = true; },
+        true, {}});
+    renium_history::ReniumHistoryFinish(fakeHistory, &synthToken, 1, &options);
+    check(checked && !rolledBack && history == callsBefore && !renium_history::registrations.contains(synthToken));
+
+    renium_history::registrations.emplace(synthToken, renium_history::Registration{
+        fakeHistory, modelAddr, weak,
+        [&] { rolledBack = true; rollbackSawSuppressed = fakeHistory[0x168] == 1; },
+        {},
+        true, {}});
+    renium_history::ReniumHistoryFinish(fakeHistory, &synthToken, 0, &options);
+    check(rolledBack && rollbackSawSuppressed && fakeHistory[0x168] == 0
+        && history == callsBefore && !renium_history::registrations.contains(synthToken));
+
+    std::string unusedSynth = "__RTx:00000002";
+    renium_history::ReniumHistoryFinish(fakeHistory, &unusedSynth, 1, &options);
+    check(history == callsBefore);
+
+    // Predecessor compatibility ignores playbackOffset so an older helper with
+    // playbackOffset == 0 upgrades cleanly.
+    auto older = savedBinding;
+    older.playbackOffset = 0;
+    auto newer = savedBinding;
+    newer.playbackOffset = 0x168;
+    check(renium_history::SameHookBinding(older, newer));
+    renium_history::installed = savedBinding;
 }

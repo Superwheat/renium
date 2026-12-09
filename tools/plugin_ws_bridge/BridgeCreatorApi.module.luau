@@ -75,13 +75,29 @@ local function instanceResult(instance: Instance): { [string]: any }
 	}
 end
 
-local function finishRecording(history: ChangeHistoryService, recording: string?, commit: boolean)
-	if recording then
-		history:FinishRecording(
-			recording,
-			if commit then Enum.FinishRecordingOperation.Commit else Enum.FinishRecordingOperation.Cancel
+local PAUSE_HISTORY_TOKEN = "__ReniumPause"
+local RESUME_HISTORY_TOKEN = "__ReniumResume"
+
+local function withNoUndoHistory(history: ChangeHistoryService, callback, ...)
+	local paused = pcall(
+		history.FinishRecording,
+		history,
+		PAUSE_HISTORY_TOKEN,
+		Enum.FinishRecordingOperation.Cancel
+	)
+	local results = table.pack(pcall(callback, ...))
+	if paused then
+		pcall(
+			history.FinishRecording,
+			history,
+			RESUME_HISTORY_TOKEN,
+			Enum.FinishRecordingOperation.Commit
 		)
 	end
+	if not results[1] then
+		error(results[2], 0)
+	end
+	return table.unpack(results, 2, results.n)
 end
 
 local function replaceText(source: string, old: string, new: string, replaceAll: boolean): string
@@ -244,7 +260,6 @@ function BridgeCreatorApi.create(runtimeContext)
 		local parent = resolvePath(params.parentPath)
 		local assetType = tostring(params.assetType or "")
 		local name = tostring(params.assetName or params.name or ("Asset" .. assetId))
-		local recording = nil
 		local loadedInstance = nil
 		local ok, result = pcall(function()
 			if assetType == "" then
@@ -287,15 +302,17 @@ function BridgeCreatorApi.create(runtimeContext)
 			end
 			loadedInstance = instance
 			assertRequestLeaseActive()
-			recording = history:TryBeginRecording("ReniumInsertAsset", "Insert asset")
-			instance.Name = name
-			instance.Parent = parent
-			return instanceResult(instance)
+			return withNoUndoHistory(history, function()
+				instance.Name = name
+				instance.Parent = parent
+				return instanceResult(instance)
+			end)
 		end)
-		finishRecording(history, recording, ok)
 		if not ok then
 			if loadedInstance ~= nil then
-				loadedInstance:Destroy()
+				withNoUndoHistory(history, function()
+					loadedInstance:Destroy()
+				end)
 			end
 			return { ok = false, error = tostring(result) }
 		end
@@ -311,26 +328,22 @@ function BridgeCreatorApi.create(runtimeContext)
 		if path == "" or type(edits) ~= "table" or #edits == 0 then
 			return { ok = false, error = "multiEdit requires filePath and edits" }
 		end
-		local recording = history:TryBeginRecording("ReniumMultiEdit", "Edit script")
 		local found, script = pcall(resolvePath, path)
 		local created = false
 		local createdParent = nil
 		if not found then
 			local className = tostring(params.className or "")
 			if className ~= "Script" and className ~= "LocalScript" and className ~= "ModuleScript" then
-				finishRecording(history, recording, false)
 				return { ok = false, error = "className must be Script, LocalScript, or ModuleScript for a new script" }
 			end
 			local segments = splitPath(path)
 			local leaf = table.remove(segments)
 			local name, ordinal = parseSegment(leaf or "")
 			if name == "" or ordinal ~= nil or #segments == 0 then
-				finishRecording(history, recording, false)
 				return { ok = false, error = "New script path must end in one unambiguous name" }
 			end
 			local parentFound, parent = pcall(resolvePath, table.concat(segments, "."))
 			if not parentFound then
-				finishRecording(history, recording, false)
 				return { ok = false, error = tostring(parent) }
 			end
 			script = Instance.new(className)
@@ -339,7 +352,6 @@ function BridgeCreatorApi.create(runtimeContext)
 			created = true
 		end
 		if not script:IsA("LuaSourceContainer") then
-			finishRecording(history, recording, false)
 			return { ok = false, error = path .. " is not a script" }
 		end
 		local originalSource = nil
@@ -369,10 +381,12 @@ function BridgeCreatorApi.create(runtimeContext)
 		local ok, result = pcall(function()
 			if created then
 				assertRequestLeaseActive()
-				local writableScript = script :: any
-				writableScript.Source = applyEdits("")
-				assertRequestLeaseActive()
-				script.Parent = createdParent
+				withNoUndoHistory(history, function()
+					local writableScript = script :: any
+					writableScript.Source = applyEdits("")
+					assertRequestLeaseActive()
+					script.Parent = createdParent
+				end)
 			else
 				game:GetService("ScriptEditorService"):UpdateSourceAsync(script, function(source)
 					assertRequestLeaseActive()
@@ -388,7 +402,9 @@ function BridgeCreatorApi.create(runtimeContext)
 		end)
 		if not ok then
 			if created then
-				script:Destroy()
+				withNoUndoHistory(history, function()
+					script:Destroy()
+				end)
 			elseif updateApplied and originalSource ~= nil then
 				local okRestore, restoreError = pcall(function()
 					game:GetService("ScriptEditorService"):UpdateSourceAsync(script, function()
@@ -399,10 +415,8 @@ function BridgeCreatorApi.create(runtimeContext)
 					result = tostring(result) .. "; script rollback failed: " .. tostring(restoreError)
 				end
 			end
-			finishRecording(history, recording, false)
 			return { ok = false, error = tostring(result) }
 		end
-		finishRecording(history, recording, true)
 		result.ok = true
 		result.edits = #edits
 		return result
@@ -474,22 +488,22 @@ function BridgeCreatorApi.create(runtimeContext)
 			else
 				schema = { PredefinedSchema = "Body1" }
 			end
-			local recording = history:TryBeginRecording("ReniumGenerateModel", "Generate model")
 			local ok, generated, metadata = pcall(function()
 				local model, generationMetadata = game:GetService("GenerationService")
 					:GenerateModelAsync(inputs, schema)
-				if params.anchored ~= false then
-					for _, descendant in ipairs(model:GetDescendants()) do
-						if descendant:IsA("BasePart") then
-							descendant.Anchored = true
+				return withNoUndoHistory(history, function()
+					if params.anchored ~= false then
+						for _, descendant in ipairs(model:GetDescendants()) do
+							if descendant:IsA("BasePart") then
+								descendant.Anchored = true
+							end
 						end
 					end
-				end
-				model.Name = name
-				model.Parent = resolvePath(parentPath)
-				return model, generationMetadata
+					model.Name = name
+					model.Parent = resolvePath(parentPath)
+					return model, generationMetadata
+				end)
 			end)
-			finishRecording(history, recording, ok)
 			if not ok then
 				error(generated)
 			end

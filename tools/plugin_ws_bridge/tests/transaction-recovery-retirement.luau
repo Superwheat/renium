@@ -269,7 +269,7 @@ do
 	local s = h.begin("healthy-ttl")
 	s.commitPrepared = true
 	h.api.withRequestLease("owner", false, h.api.commitTransaction, { transactionId = s.transactionId })
-	assert(#h.history == 2 and h.history[1].operation == h.history[2].operation)
+	assert(#h.history == 1 and string.sub(h.history[1].recording, 1, 6) == "__RTx:" and h.history[1].operation == h.env.Enum.FinishRecordingOperation.Commit)
 	h.advance(299.999)
 	assert(h.api.getTransactionState({ transactionId = s.transactionId }).state == "committed")
 	h.advance(300)

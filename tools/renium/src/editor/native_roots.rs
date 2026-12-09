@@ -1319,14 +1319,16 @@ fn apply_write(
             .as_str()
             .context("Studio omitted the native write recording")?;
         // A native import can start a new recording after its insertion phase.
-        #[cfg(windows)]
-        if let Some(properties) = &mut prepared.properties {
-            properties.register_history_token(pid, title, token, is_terrain)?;
-        } else {
+        if is_terrain || !token.starts_with("__RTx:") {
+            #[cfg(windows)]
+            if let Some(properties) = &mut prepared.properties {
+                properties.register_history_token(pid, title, token, is_terrain)?;
+            } else {
+                access::register_history(pid, title, token, is_terrain)?;
+            }
+            #[cfg(not(windows))]
             access::register_history(pid, title, token, is_terrain)?;
         }
-        #[cfg(not(windows))]
-        access::register_history(pid, title, token, is_terrain)?;
         if let Some(terrain) = &mut terrain {
             terrain.expect(
                 begin["terrainBaseline"]

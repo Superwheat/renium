@@ -100,25 +100,17 @@ struct HistoryContract
     std::uint32_t target, slots, insertion, record, pending, playback;
 };
 
-// This shadow table and forwarding callback outlive a fetched vptr. Only the
-// active reader's first owned, non-script insertion avoids Studio's undo copy.
-// Other insertions and every property/removal callback retain normal behavior.
+// Suppress all ChangeHistoryService recording during the native binary load by
+// setting its validated playback guard for the bounded DataModel task and
+// restoring it unconditionally on exit or fault.
 namespace history {
-using Insert = void(__fastcall*)(void*, const SharedInstance*);
 struct State
 {
     SRWLOCK lock = SRWLOCK_INIT;
     void* object = nullptr;
-    void* record = nullptr;
-    void** original = nullptr;
-    void* shadow[513]{};
-    Insert forward = nullptr;
     HistoryContract contract{};
-    // Entries live only until the first insertion. Reuse their storage across
-    // bounded reader batches instead of allocating once for every instance.
-    std::pmr::unsynchronized_pool_resource pendingStorage;
-    std::pmr::unordered_map<void*, void*> pending{&pendingStorage};
     std::uint64_t skipped = 0;
+    unsigned char savedPlayback = 0;
     bool enabled = false, restored = true;
 };
 inline State state;
@@ -131,31 +123,7 @@ template<class T> T Field(void* object, std::uint32_t offset)
 {
     return *reinterpret_cast<T*>(static_cast<unsigned char*>(object) + offset);
 }
-inline void __fastcall OnInsert(void* object, const SharedInstance* input)
-{
-    Insert forward;
-    bool skip = false;
-    {
-        Lock lock;
-        forward = state.forward;
-        if (state.enabled && object == state.object && input
-            && !Field<unsigned char>(object, state.contract.playback)
-            && Field<void*>(object, state.contract.record) == state.record
-            && !Field<void*>(object, state.contract.pending))
-        {
-            const auto found = state.pending.find(input->instance);
-            if (found != state.pending.end() && found->second == input->owner)
-            {
-                state.pending.erase(found); // consume before any reentry
-                ++state.skipped;
-                skip = true;
-            }
-        }
-    }
-    if (skip) ReleaseOwnerReference(input->owner); // original consumes its shared_ptr argument
-    else forward(object, input);
-}
-inline void Prepare(void* object, HistoryContract contract, std::size_t count)
+inline void Prepare(void* object, HistoryContract contract, std::size_t)
 {
     Lock lock;
     if (state.enabled || !state.restored || !contract.table || !contract.slots || contract.slots > 512
@@ -164,35 +132,24 @@ inline void Prepare(void* object, HistoryContract contract, std::size_t count)
         || contract.record % 8 || contract.pending % 8 || contract.playback < 0x80 || contract.playback >= 0x800)
         throw std::runtime_error("Invalid or active native insertion history scope");
     const auto table = Field<void**>(object, 0);
-    if (table != reinterpret_cast<void**>(contract.table)
-        || (state.forward && state.original != table))
+    if (table != reinterpret_cast<void**>(contract.table))
         throw std::runtime_error("Native insertion history identity changed");
     const auto record = Field<void*>(object, contract.record);
     if (!record || Field<void*>(object, contract.pending) || Field<unsigned char>(object, contract.playback))
         throw std::runtime_error("Studio history is not in its ordinary edit mode");
-    state.pending.clear();
-    state.pending.reserve(count);
-    if (!state.forward)
-    {
-        for (std::size_t i = 0; i <= contract.slots; ++i)
-            state.shadow[i] = table[static_cast<std::ptrdiff_t>(i) - 1];
-        state.forward = reinterpret_cast<Insert>(table[contract.insertion]);
-        state.shadow[contract.insertion + 1] = reinterpret_cast<void*>(&OnInsert);
-    }
     state.object = object;
-    state.original = table;
-    state.record = record;
     state.contract = contract;
     state.skipped = 0;
-    if (InterlockedCompareExchangePointer(reinterpret_cast<void* volatile*>(object), &state.shadow[1], table) != table)
-        throw std::runtime_error("Studio history changed during native reader preparation");
+    auto* flag = static_cast<unsigned char*>(object) + contract.playback;
+    state.savedPlayback = *flag;
+    *flag = 1;
     state.restored = false;
     state.enabled = true;
 }
-inline void Created(const SharedInstance& object)
+inline void Created(const SharedInstance&)
 {
     Lock lock;
-    state.pending.emplace(object.instance, object.owner);
+    if (state.enabled) ++state.skipped;
 }
 inline bool Restore(std::uint64_t& skipped) noexcept
 {
@@ -200,10 +157,9 @@ inline bool Restore(std::uint64_t& skipped) noexcept
     state.enabled = false;
     skipped = state.skipped;
     if (state.restored) return true;
-    const auto previous = InterlockedCompareExchangePointer(reinterpret_cast<void* volatile*>(state.object),
-        state.original, &state.shadow[1]);
-    state.restored = previous == &state.shadow[1] || previous == state.original;
-    return state.restored;
+    *reinterpret_cast<unsigned char*>(static_cast<unsigned char*>(state.object) + state.contract.playback) = state.savedPlayback;
+    state.restored = true;
+    return true;
 }
 }
 

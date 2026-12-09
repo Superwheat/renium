@@ -1489,14 +1489,19 @@ static void ExecutePropertyCall(const std::shared_ptr<PropertyCallTask>& task)
                         throw std::runtime_error("Binary property changed before the conditional write");
                     const std::string input(p.input + sizeof(expectedSize) + expectedSize,
                         p.inputSize - sizeof(expectedSize) - expectedSize);
-                    if (input != current)
+                    if (input != current) {
+                        renium_history::SuppressionGuard suppressHistory(
+                            renium_history::HistoryForModel(p.ancestors[p.ancestorCount - 1]));
                         reinterpret_cast<void (*)(void*, void*, const std::string*)>(p.setter)(
                             reinterpret_cast<void*>(p.descriptor), reinterpret_cast<void*>(p.instance), &input);
+                    }
                 }
                 else if (p.operation == 2)
                 {
                     if (!p.setter) throw std::runtime_error("This property has no supported setter");
                     const std::string input(p.input, p.inputSize);
+                    renium_history::SuppressionGuard suppressHistory(
+                        renium_history::HistoryForModel(p.ancestors[p.ancestorCount - 1]));
                     if (!reinterpret_cast<bool (*)(void*, void*, const std::string*)>(p.setter)(
                             reinterpret_cast<void*>(p.descriptor), reinterpret_cast<void*>(p.instance), &input))
                         throw std::runtime_error("Studio rejected the property value");

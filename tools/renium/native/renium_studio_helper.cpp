@@ -1603,6 +1603,8 @@ static void ReadPropertyCore(PropertyReadTask* task)
             using Setter = bool(__fastcall*)(void*, void*, const std::string*);
             task->stage = "setter";
             task->entry = p.setter;
+            renium_history::SuppressionGuard suppressHistory(
+                renium_history::HistoryForModel(p.ancestors[p.ancestorCount - 1]));
             if (!reinterpret_cast<Setter>(p.setter)(
                     reinterpret_cast<void*>(p.descriptor), reinterpret_cast<void*>(p.target), &input))
                 throw std::runtime_error("Studio rejected this property's text value");

@@ -315,4 +315,38 @@ do
 	end
 end
 
+-- Undo history suppression pauses around writes, unpauses around yields, and
+-- restores depth on error without ever calling TryBeginRecording.
+do
+	local h = harness()
+	local events = {}
+	local history = h.game:GetService("ChangeHistoryService")
+	local origFinish = history.FinishRecording
+	history.FinishRecording = function(self, recording, operation)
+		table.insert(events, recording)
+		return origFinish(self, recording, operation)
+	end
+	local undo = h.modules.BridgeEditorSync._undoHistory
+	undo.withSuppressed(true, function()
+		table.insert(events, "write1")
+		undo.withUnpaused(function()
+			table.insert(events, "yield")
+		end)
+		table.insert(events, "write2")
+	end)
+	assert(#events == 7
+		and events[1] == "__ReniumPause"
+		and events[2] == "write1"
+		and events[3] == "__ReniumResume"
+		and events[4] == "yield"
+		and events[5] == "__ReniumPause"
+		and events[6] == "write2"
+		and events[7] == "__ReniumResume"
+		and undo.depth == 0)
+	local okErr = pcall(undo.withSuppressed, true, function()
+		error("boom", 0)
+	end)
+	assert(not okErr and undo.depth == 0 and events[#events] == "__ReniumResume")
+end
+
 print("Full-module transaction recovery workloads passed")

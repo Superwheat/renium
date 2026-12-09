@@ -360,7 +360,7 @@ pub(crate) fn native_capture_verified(pid: u32) -> bool {
         .is_ok()
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn history_token_registered(pid: u32, token: &str) -> bool {
     let key = (pid, token.to_string());
     crate::system::LockRecover::lock_recover(&REGISTERED_HISTORY_TOKENS).contains(&key)
@@ -434,4 +434,9 @@ pub(crate) fn register_history_if_available(
         .map_err(|error| anyhow::Error::new(HistoryHookUnavailable(format!("{error:#}"))))
         .and_then(|_| register_history(pid, title, token));
     finish_register_history(pid, token, terrain, result)
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+pub(crate) fn ensure_history_suppression(pid: u32, title: &str) -> bool {
+    register_history_if_available(pid, title, "__ReniumInit", false).unwrap_or(false)
 }
