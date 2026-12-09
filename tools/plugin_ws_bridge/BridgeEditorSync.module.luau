@@ -11519,92 +11519,105 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 				if not isAssertColumn then
 					stats.expectedFields += count
 				end
-				local rowsBuf = EncodingService:Base64Decode(buffer.fromstring(column.rows))
-				if buffer.len(rowsBuf) ~= count * 4 then
-					error(`Bulk property row buffer size mismatch for {propName}`)
+				local function sized(field: string, bytes: number): buffer
+					local decoded = EncodingService:Base64Decode(buffer.fromstring(column[field]))
+					if buffer.len(decoded) ~= bytes then
+						error(`Bulk property {field} buffer size mismatch for {propName}`)
+					end
+					return decoded
 				end
-				local valBuf: buffer? = nil
-				local constValue: any = nil
-				local decodedPalette: { [number]: any }? = nil
+				local rowsBuf = sized("rows", count * 4)
+				local desired: { any }
 				local isEnumPalette = false
-				local idxBuf: buffer? = nil
 				if encoding == "f32_const" or encoding == "f64_const" or encoding == "bool_const" then
-					constValue = column.value
-				elseif encoding == "f32" or encoding == "i32" then
-					valBuf = EncodingService:Base64Decode(buffer.fromstring(column.values))
-					if buffer.len(valBuf :: buffer) ~= count * 4 then
-						error(`Bulk property value buffer size mismatch for {propName}`)
+					desired = table.create(count, column.value)
+					encoding = string.sub(encoding, 1, -7)
+				elseif encoding == "f32" then
+					local values = sized("values", count * 4)
+					desired = table.create(count)
+					for idx = 1, count do
+						desired[idx] = buffer.readf32(values, (idx - 1) * 4)
+					end
+				elseif encoding == "i32" then
+					local values = sized("values", count * 4)
+					desired = table.create(count)
+					for idx = 1, count do
+						desired[idx] = buffer.readi32(values, (idx - 1) * 4)
 					end
 				elseif encoding == "f64" then
-					valBuf = EncodingService:Base64Decode(buffer.fromstring(column.values))
-					if buffer.len(valBuf :: buffer) ~= count * 8 then
-						error(`Bulk property value buffer size mismatch for {propName}`)
+					local values = sized("values", count * 8)
+					desired = table.create(count)
+					for idx = 1, count do
+						desired[idx] = buffer.readf64(values, (idx - 1) * 8)
 					end
 				elseif encoding == "bool" then
-					valBuf = EncodingService:Base64Decode(buffer.fromstring(column.values))
-					if buffer.len(valBuf :: buffer) ~= count then
-						error(`Bulk property value buffer size mismatch for {propName}`)
+					local values = sized("values", count)
+					desired = table.create(count)
+					for idx = 1, count do
+						desired[idx] = buffer.readu8(values, idx - 1) ~= 0
 					end
 				elseif encoding == "vector3" or encoding == "color3" then
-					valBuf = EncodingService:Base64Decode(buffer.fromstring(column.values))
-					if buffer.len(valBuf :: buffer) ~= count * 12 then
-						error(`Bulk property value buffer size mismatch for {propName}`)
+					local values = sized("values", count * 12)
+					local new: (number, number, number) -> any = if encoding == "vector3" then Vector3.new else Color3.new
+					desired = table.create(count)
+					for idx = 1, count do
+						local at = (idx - 1) * 12
+						desired[idx] =
+							new(buffer.readf32(values, at), buffer.readf32(values, at + 4), buffer.readf32(values, at + 8))
 					end
 				elseif encoding == "cframe" then
-					valBuf = EncodingService:Base64Decode(buffer.fromstring(column.values))
-					if buffer.len(valBuf :: buffer) ~= count * 48 then
-						error(`Bulk property value buffer size mismatch for {propName}`)
+					local values = sized("values", count * 48)
+					desired = table.create(count)
+					for idx = 1, count do
+						local at = (idx - 1) * 48
+						desired[idx] = CFrame.new(
+							buffer.readf32(values, at),
+							buffer.readf32(values, at + 4),
+							buffer.readf32(values, at + 8),
+							buffer.readf32(values, at + 12),
+							buffer.readf32(values, at + 16),
+							buffer.readf32(values, at + 20),
+							buffer.readf32(values, at + 24),
+							buffer.readf32(values, at + 28),
+							buffer.readf32(values, at + 32),
+							buffer.readf32(values, at + 36),
+							buffer.readf32(values, at + 40),
+							buffer.readf32(values, at + 44)
+						)
 					end
 				elseif encoding == "indexed" then
 					local rawPalette = column.palette
 					if type(rawPalette) ~= "table" then
 						error(`Bulk property indexed column missing palette for {propName}`)
 					end
-					idxBuf = EncodingService:Base64Decode(buffer.fromstring(column.indices))
-					if buffer.len(idxBuf :: buffer) ~= count * 4 then
-						error(`Bulk property index buffer size mismatch for {propName}`)
+					local indices = sized("indices", count * 4)
+					local function decoded(raw: any, name: string): any
+						local okDecode, value = decodeValue(raw, name)
+						if not okDecode then
+							error(`Failed to decode bulk {colKind} value for {name}: {value}`)
+						end
+						return value
 					end
-					decodedPalette = table.create(#rawPalette)
-					if colKind == "attributes_replace" then
-						for pIndex = 1, #rawPalette do
-							local rawMap = rawPalette[pIndex]
-							local decodedMap: { [string]: any } = {}
-							if type(rawMap) == "table" then
-								for attrKey, rawAttrVal in pairs(rawMap) do
-									local okDecode, decoded = decodeValue(rawAttrVal, tostring(attrKey))
-									if not okDecode then
-										error(`Failed to decode bulk attribute value for {attrKey}: {decoded}`)
-									end
-									decodedMap[tostring(attrKey)] = decoded
-								end
+					local palette = table.create(#rawPalette)
+					isEnumPalette = colKind == "property" and #rawPalette > 0
+					for slot = 1, #rawPalette do
+						local raw = rawPalette[slot]
+						if colKind == "attributes_replace" then
+							local map: { [string]: any } = {}
+							for attrKey, rawAttrVal in pairs(if type(raw) == "table" then raw else {}) do
+								map[tostring(attrKey)] = decoded(rawAttrVal, tostring(attrKey))
 							end
-							(decodedPalette :: { [number]: any })[pIndex] = decodedMap
+							palette[slot] = map
+						elseif colKind == "attribute" and (raw == nil or (type(raw) == "table" and raw._type == "AttributeDelete")) then
+							palette[slot] = ATTR_NIL
+						else
+							palette[slot] = decoded(raw, propName)
+							isEnumPalette = isEnumPalette and typeof(palette[slot]) == "EnumItem"
 						end
-					elseif colKind == "attribute" then
-						for pIndex = 1, #rawPalette do
-							local rawVal = rawPalette[pIndex]
-							if rawVal == nil or (type(rawVal) == "table" and rawVal._type == "AttributeDelete") then
-								(decodedPalette :: { [number]: any })[pIndex] = ATTR_NIL
-							else
-								local okDecode, decoded = decodeValue(rawVal, propName)
-								if not okDecode then
-									error(`Failed to decode bulk attribute value for {propName}: {decoded}`)
-								end
-								(decodedPalette :: { [number]: any })[pIndex] = decoded
-							end
-						end
-					else
-						isEnumPalette = #rawPalette > 0
-						for pIndex = 1, #rawPalette do
-							local okDecode, decoded = decodeValue(rawPalette[pIndex], propName)
-							if not okDecode then
-								error(`Failed to decode bulk property value for {propName}: {decoded}`)
-							end
-							if typeof(decoded) ~= "EnumItem" then
-								isEnumPalette = false
-							end
-							(decodedPalette :: { [number]: any })[pIndex] = decoded
-						end
+					end
+					desired = table.create(count)
+					for idx = 1, count do
+						desired[idx] = palette[buffer.readu32(indices, (idx - 1) * 4) + 1]
 					end
 				else
 					error(`Unsupported bulk property encoding {encoding}`)
@@ -11615,11 +11628,8 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 					encoding = encoding,
 					count = count,
 					rowsBuf = rowsBuf,
-					valBuf = valBuf,
-					constValue = constValue,
-					decodedPalette = decodedPalette,
+					desired = desired,
 					isEnumPalette = isEnumPalette,
-					idxBuf = idxBuf,
 					skipIdx = nil :: number?,
 					rollbackInstances = table.create(count),
 					rollbackOldValues = table.create(count),
@@ -11629,63 +11639,7 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 			end
 			BridgeConnection.profileStep("bulk: decode columns", stepStarted)
 
-			local function readColumnDesired(col: any, idx: number): any
-				local encoding = col.encoding
-				if encoding == "f32_const" or encoding == "f64_const" or encoding == "bool_const" then
-					return col.constValue
-				elseif encoding == "f32" then
-					return buffer.readf32(col.valBuf, (idx - 1) * 4)
-				elseif encoding == "f64" then
-					return buffer.readf64(col.valBuf, (idx - 1) * 8)
-				elseif encoding == "bool" then
-					return buffer.readu8(col.valBuf, idx - 1) ~= 0
-				elseif encoding == "i32" then
-					return buffer.readi32(col.valBuf, (idx - 1) * 4)
-				elseif encoding == "vector3" then
-					local vOff = (idx - 1) * 12
-					return Vector3.new(
-						buffer.readf32(col.valBuf, vOff),
-						buffer.readf32(col.valBuf, vOff + 4),
-						buffer.readf32(col.valBuf, vOff + 8)
-					)
-				elseif encoding == "color3" then
-					local cOff = (idx - 1) * 12
-					return Color3.new(
-						buffer.readf32(col.valBuf, cOff),
-						buffer.readf32(col.valBuf, cOff + 4),
-						buffer.readf32(col.valBuf, cOff + 8)
-					)
-				elseif encoding == "cframe" then
-					local cfOff = (idx - 1) * 48
-					return CFrame.new(
-						buffer.readf32(col.valBuf, cfOff),
-						buffer.readf32(col.valBuf, cfOff + 4),
-						buffer.readf32(col.valBuf, cfOff + 8),
-						buffer.readf32(col.valBuf, cfOff + 12),
-						buffer.readf32(col.valBuf, cfOff + 16),
-						buffer.readf32(col.valBuf, cfOff + 20),
-						buffer.readf32(col.valBuf, cfOff + 24),
-						buffer.readf32(col.valBuf, cfOff + 28),
-						buffer.readf32(col.valBuf, cfOff + 32),
-						buffer.readf32(col.valBuf, cfOff + 36),
-						buffer.readf32(col.valBuf, cfOff + 40),
-						buffer.readf32(col.valBuf, cfOff + 44)
-					)
-				else
-					local paletteIdx = buffer.readu32(col.idxBuf, (idx - 1) * 4)
-					return col.decodedPalette[paletteIdx + 1]
-				end
-			end
-
 			local abs = math.abs
-			local readu32 = buffer.readu32
-			local readf32 = buffer.readf32
-			local readf64 = buffer.readf64
-			local readi32 = buffer.readi32
-			local readu8 = buffer.readu8
-			local Vec3New = Vector3.new
-			local Color3New = Color3.new
-			local CFrameNew = CFrame.new
 			local FLOAT32_EPSILON = 2 ^ -23
 
 			local function f32NumbersEqual(a: number, b: number): boolean
@@ -11764,294 +11718,115 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 				return entry
 			end
 
+			local function nodeInstance(col: any, idx: number): (any, number)
+				local nodeId = buffer.readu32(col.rowsBuf, (idx - 1) * 4)
+				local instance = if nodeId == 0 then service else resolved[nodeId]
+				if instance == nil then
+					error(`Bulk {col.kind} column {col.propName} references missing tree node {nodeId}`)
+				end
+				return instance, nodeId
+			end
+
 			for _, col in ipairs(decodedColumns) do
-				local colKind = col.kind
-				if colKind == "assert_model_scale" then
-					local count = col.count
-					local rowsBuf = col.rowsBuf
-					local isF32Const = col.encoding == "f32_const"
-					local constScale: number = if isF32Const then col.constValue else 1
-					local vb = col.valBuf :: buffer
-					for idx = 1, count do
-						local rowOff = (idx - 1) * 4
-						local nodeId = readu32(rowsBuf, rowOff)
-						local instance = if nodeId == 0 then service else resolved[nodeId]
-						if instance == nil then
-							error(`Bulk assert_model_scale references missing tree node {nodeId}`)
-						end
-						local expectedScale = if isF32Const then constScale else readf32(vb, rowOff)
-						local okScale, actualScale = pcall((instance :: any).GetScale, instance)
-						if not okScale or type(actualScale) ~= "number" or not f32NumbersEqual(actualScale, expectedScale) then
+				if col.kind ~= "assert_model_scale" and col.kind ~= "assert_model_pivot" then
+					continue
+				end
+				for idx = 1, col.count do
+					local instance = nodeInstance(col, idx)
+					local expected = col.desired[idx]
+					if col.kind == "assert_model_scale" then
+						local okScale, actualScale = pcall(instance.GetScale, instance)
+						if not okScale or type(actualScale) ~= "number" or not f32NumbersEqual(actualScale, expected) then
 							stats.fallbackFullCapture = true
 							stats.fallbackReason = "model_scale"
 							return
 						end
-					end
-				elseif colKind == "assert_model_pivot" then
-					local count = col.count
-					local rowsBuf = col.rowsBuf
-					if col.propName == "WorldPivotUnset" then
+					elseif col.propName == "WorldPivotUnset" then
 						session.unsetPivotChecks = session.unsetPivotChecks or {}
-						local checks = session.unsetPivotChecks
-						for idx = 1, count do
-							local nodeId = readu32(rowsBuf, (idx - 1) * 4)
-							local instance = if nodeId == 0 then service else resolved[nodeId]
-							if instance == nil then
-								error(`Bulk assert_model_pivot references missing tree node {nodeId}`)
-							end
-							checks[#checks + 1] = {
-								model = instance,
-								prePivot = (instance :: any).WorldPivot,
-							}
-						end
-					else
-						local vb = col.valBuf :: buffer
-						for idx = 1, count do
-							local nodeId = readu32(rowsBuf, (idx - 1) * 4)
-							local instance = if nodeId == 0 then service else resolved[nodeId]
-							if instance == nil then
-								error(`Bulk assert_model_pivot references missing tree node {nodeId}`)
-							end
-							local cfOff = (idx - 1) * 48
-							local expectedPivot = CFrameNew(
-								readf32(vb, cfOff),
-								readf32(vb, cfOff + 4),
-								readf32(vb, cfOff + 8),
-								readf32(vb, cfOff + 12),
-								readf32(vb, cfOff + 16),
-								readf32(vb, cfOff + 20),
-								readf32(vb, cfOff + 24),
-								readf32(vb, cfOff + 28),
-								readf32(vb, cfOff + 32),
-								readf32(vb, cfOff + 36),
-								readf32(vb, cfOff + 40),
-								readf32(vb, cfOff + 44)
-							)
-							local actualPivot = (instance :: any).WorldPivot
-							if not cframesClose(actualPivot, expectedPivot) then
-								stats.fallbackFullCapture = true
-								stats.fallbackReason = "model_pivot"
-								return
-							end
-						end
+						table.insert(session.unsetPivotChecks, { model = instance, prePivot = instance.WorldPivot })
+					elseif not cframesClose(instance.WorldPivot, expected) then
+						stats.fallbackFullCapture = true
+						stats.fallbackReason = "model_pivot"
+						return
 					end
 				end
 			end
 
 			local preTerrainDigest: string? = nil
 			local noYieldUntil = 0
-			if (params.commit == true or expectedTerrainDigest ~= nil) and type(ctx.captureTerrainProof) == "function" then
-				local treeState = session.bulkTrees[serviceName]
-				local terrainNodeId = if treeState ~= nil then treeState.terrainNodeId else nil
-				local prevMutated = session.mutated
-				local preTerrainSnapshotStart = #session.snapshot.bulkProperties
-				local terrainWrites: { { col: any, instance: Instance, propName: string, oldValue: any } } = {}
-				if terrainNodeId ~= nil then
-					for _, col in ipairs(decodedColumns) do
-						if col.kind ~= "property" then
-							continue
-						end
-						local lo, hi = 1, col.count
-						local foundIdx: number? = nil
-						local rowsBuf = col.rowsBuf
-						while lo <= hi do
-							local mid = bit32.rshift(lo + hi, 1)
-							local nodeId = buffer.readu32(rowsBuf, (mid - 1) * 4)
-							if nodeId == terrainNodeId then
-								foundIdx = mid
-								break
-							elseif nodeId < terrainNodeId then
-								lo = mid + 1
-							else
-								hi = mid - 1
-							end
-						end
-						if foundIdx ~= nil then
-							local propName = col.propName
-							local expectedForProp = bulkExpected[propName]
-							if expectedForProp == nil then
-								expectedForProp = {}
-								bulkExpected[propName] = expectedForProp
-							end
-							if ctx.noteBulkExportChange then
-								ctx.noteBulkExportChange(serviceName, propName)
-							end
-							local instance = resolved[terrainNodeId]
-							local desiredValue = readColumnDesired(col, foundIdx)
-							local encoding = col.encoding
-							local isF32Approx = encoding == "f32_const" or encoding == "f32"
-							local isExactScalar = encoding == "f64_const" or encoding == "f64" or encoding == "i32" or encoding == "bool_const" or encoding == "bool"
-							local target: any = instance
-							local current = target[propName]
-							if
-								current == desiredValue
-								or (isF32Approx and type(current) == "number" and f32NumbersEqual(current, desiredValue))
-								or (not isF32Approx and not isExactScalar and propertyValuesEqual(instance, propName, current, desiredValue))
-							then
-								stats.noops += 1
-								stats.verified += 1
-							else
-								local snapEntry = ensureColumnSnapshotEntry(col)
-								col.rollbackCount += 1
-								col.rollbackInstances[col.rollbackCount] = instance
-								col.rollbackOldValues[col.rollbackCount] = current
-								snapEntry.count = col.rollbackCount
-								if returnOldValues then
-									col.rollbackNodeIds[col.rollbackCount] = terrainNodeId
-								end
-								terrainWrites[#terrainWrites + 1] = {
-									col = col,
-									instance = instance,
-									propName = propName,
-									oldValue = current,
-								}
-								session.mutated = true
-								expectedForProp[instance] = desiredValue
-								target[propName] = desiredValue
-								stats.propertyUpdated += 1
-								local after = target[propName]
-								if
-									after == desiredValue
-									or (isF32Approx and type(after) == "number" and f32NumbersEqual(after, desiredValue))
-									or (not isF32Approx and not isExactScalar and propertyValuesEqual(instance, propName, after, desiredValue))
-								then
-									stats.verified += 1
-								else
-									error(`Studio did not retain {propName} on {instance:GetFullName()}`)
-								end
-							end
-							col.skipIdx = foundIdx
-						end
-					end
-				end
-				local okT, digest = pcall(BridgeEditorSync._undoHistory.withUnpaused, ctx.captureTerrainProof)
-				if expectedTerrainDigest ~= nil then
-					if not okT or type(digest) ~= "string" or digest ~= expectedTerrainDigest then
-						for index = #terrainWrites, 1, -1 do
-							local entry = terrainWrites[index]
-							local expectedForProp = bulkExpected[entry.propName]
-							if expectedForProp ~= nil then
-								expectedForProp[entry.instance] = entry.oldValue
-							end
-							(entry.instance :: any)[entry.propName] = entry.oldValue
-							entry.col.rollbackCount = 0
-							entry.col.snapshotEntry = nil
-							table.clear(entry.col.rollbackInstances)
-							table.clear(entry.col.rollbackOldValues)
-							table.clear(entry.col.rollbackNodeIds)
-						end
-						local bulkSnapshots = session.snapshot.bulkProperties
-						for snapIdx = #bulkSnapshots, preTerrainSnapshotStart + 1, -1 do
-							bulkSnapshots[snapIdx] = nil
-						end
-						session.mutated = prevMutated
-						stats.propertyUpdated = 0
-						stats.noops = 0
-						stats.verified = 0
-						stats.fallbackFullCapture = true
-						stats.fallbackReason = "terrain_digest"
-						return
-					end
-				end
-				if okT and type(digest) == "string" then
-					assertActive()
-					preTerrainDigest = digest
-					noYieldUntil = os.clock() + 0.50
-				end
-			end
-
 			local function maybeYield()
 				if noYieldUntil > 0 then
-					if os.clock() >= noYieldUntil then
-						preTerrainDigest = nil
-						noYieldUntil = 0
-						if yieldForBudget() then
-							assertActive()
-						end
+					if os.clock() < noYieldUntil then
+						return
 					end
-				else
-					if yieldForBudget() then
-						assertActive()
-					end
+					preTerrainDigest = nil
+					noYieldUntil = 0
+				end
+				if yieldForBudget() then
+					assertActive()
 				end
 			end
 
-			stepStarted = os.clock()
-			if preTerrainDigest ~= nil or (initialNoYieldUntil ~= nil and os.clock() < initialNoYieldUntil) then
-				if noYieldUntil == 0 and initialNoYieldUntil ~= nil then
-					noYieldUntil = initialNoYieldUntil
+			local sameByEncoding: { [string]: (any, any) -> boolean } = {
+				f32 = function(a: any, b: number): boolean
+					return type(a) == "number" and f32NumbersEqual(a, b)
+				end,
+				vector3 = function(a: any, b: Vector3): boolean
+					return f32NumbersEqual(a.X, b.X) and f32NumbersEqual(a.Y, b.Y) and f32NumbersEqual(a.Z, b.Z)
+				end,
+				color3 = function(a: any, b: Color3): boolean
+					return f32NumbersEqual(a.R, b.R) and f32NumbersEqual(a.G, b.G) and f32NumbersEqual(a.B, b.B)
+				end,
+				cframe = cframesClose,
+			}
+
+			local function trackedAttributes(instance: Instance): any
+				local expectedAttrs = bulkExpected["@attributes"]
+				if expectedAttrs == nil then
+					expectedAttrs = {}
+					bulkExpected["@attributes"] = expectedAttrs
 				end
+				local perInst = expectedAttrs[instance]
+				if perInst == nil then
+					perInst = { keys = {}, relayPending = 0, relaySnapshot = nil, nilSentinel = ATTR_NIL }
+					expectedAttrs[instance] = perInst
+				end
+				if perInst.relaySnapshot == nil then
+					perInst.relaySnapshot = instance:GetAttributes()
+				end
+				return perInst
 			end
 
-			for _, col in ipairs(decodedColumns) do
-				local colKind = col.kind
-				if colKind == "assert_model_scale" or colKind == "assert_model_pivot" then
-					continue
+			local function setTrackedAttribute(instance: Instance, perInst: any, key: string, value: any)
+				perInst.keys[key] = if value == nil then ATTR_NIL else value
+				activeBulkWrite[1] = instance
+				activeBulkWrite[2] = "@attribute"
+				activeBulkWrite[3] = key
+				activeBulkWrite[4] = value
+				activeBulkWrite[5] = false
+				instance:SetAttribute(key, value)
+				if activeBulkWrite[5] ~= true then
+					perInst.relayPending += 1
 				end
-				local propName = col.propName
-				local encoding = col.encoding
-				local count = col.count
-				local rowsBuf = col.rowsBuf
-				local valBuf: buffer? = col.valBuf
-				local constValue: any = col.constValue
-				local decodedPalette: { [number]: any }? = col.decodedPalette
-				local idxBuf: buffer? = col.idxBuf
-				local skipIdx = col.skipIdx
+				activeBulkWrite[1] = nil
+				perInst.relaySnapshot[key] = value
+			end
 
-				local rollbackInstances = col.rollbackInstances
-				local rollbackOldValues = col.rollbackOldValues
-				local rollbackNodeIds = col.rollbackNodeIds
-				local rollbackCount = col.rollbackCount
-				local snapEntry = col.snapshotEntry
-				local updated = 0
-				local noops = 0
-				local verified = 0
-
+			local function applyColumn(col: any, first: number, last: number)
+				local colKind, propName, encoding = col.kind, col.propName, col.encoding
+				local rowsBuf, desiredValues, skipIdx = col.rowsBuf, col.desired, col.skipIdx
+				local get: ((any) -> any)? = nil
+				local put: ((any, any, any) -> ())? = nil
+				local same: ((any, any, any) -> boolean)? = nil
+				local expectedForProp: { [any]: any } = nil :: any
 				if colKind == "tag" then
-					local bulkTags = bulkExpected["@tags"]
-					if bulkTags == nil then
-						bulkTags = {}
-						bulkExpected["@tags"] = bulkTags
+					bulkExpected["@tags"] = bulkExpected["@tags"] or {}
+					local expectedForTag = bulkExpected["@tags"][propName] or {}
+					bulkExpected["@tags"][propName] = expectedForTag
+					get = function(instance)
+						return CollectionService:HasTag(instance, propName)
 					end
-					local expectedForTag = bulkTags[propName]
-					if expectedForTag == nil then
-						expectedForTag = {}
-						bulkTags[propName] = expectedForTag
-					end
-					if ctx.noteBulkExportChange then
-						ctx.noteBulkExportChange(serviceName, "Tags")
-					end
-					local isBoolConst = encoding == "bool_const"
-					local constBool = constValue == true
-					local vb = valBuf :: buffer
-					for idx = 1, count do
-						if idx % 2048 == 0 then
-							maybeYield()
-						end
-						local nodeId = readu32(rowsBuf, (idx - 1) * 4)
-						local instance = if nodeId == 0 then service else resolved[nodeId]
-						if instance == nil then
-							error(`Bulk tag column {propName} references missing tree node {nodeId}`)
-						end
-						local desired = if isBoolConst then constBool else readu8(vb, idx - 1) ~= 0
-						local hasTag = CollectionService:HasTag(instance, propName)
-						if hasTag == desired then
-							noops += 1
-							verified += 1
-							continue
-						end
-						if snapEntry == nil then
-							snapEntry = ensureColumnSnapshotEntry(col)
-						end
-						rollbackCount += 1
-						rollbackInstances[rollbackCount] = instance
-						rollbackOldValues[rollbackCount] = hasTag
-						col.rollbackCount = rollbackCount
-						snapEntry.count = rollbackCount
-						if returnOldValues then
-							rollbackNodeIds[rollbackCount] = nodeId
-						end
-						session.mutated = true
+					put = function(instance, desired)
 						expectedForTag[instance] = desired
 						activeBulkWrite[1] = instance
 						activeBulkWrite[2] = "Tags"
@@ -12062,600 +11837,239 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 							CollectionService:RemoveTag(instance, propName)
 						end
 						activeBulkWrite[1] = nil
-						updated += 1
-						if CollectionService:HasTag(instance, propName) == desired then
-							verified += 1
-						else
-							error(`Studio did not retain tag {propName} on {instance:GetFullName()}`)
-						end
 					end
 				elseif colKind == "attribute" then
-					if isEngineManagedAttribute(propName) then
-						noops += count
-						verified += count
-					else
-						local expectedAttrs = bulkExpected["@attributes"]
-						if expectedAttrs == nil then
-							expectedAttrs = {}
-							bulkExpected["@attributes"] = expectedAttrs
-						end
-						if ctx.noteBulkExportChange then
-							ctx.noteBulkExportChange(serviceName, "Attributes")
-						end
-						local palette = decodedPalette :: { [number]: any }
-						local ib = idxBuf :: buffer
-						for idx = 1, count do
-							if idx % 2048 == 0 then
-								maybeYield()
-							end
-							local rowOff = (idx - 1) * 4
-							local nodeId = readu32(rowsBuf, rowOff)
-							local instance = if nodeId == 0 then service else resolved[nodeId]
-							if instance == nil then
-								error(`Bulk attribute column {propName} references missing tree node {nodeId}`)
-							end
-							local rawDesired = palette[readu32(ib, rowOff) + 1]
-							local desired = if rawDesired == ATTR_NIL then nil else rawDesired
-							local current = instance:GetAttribute(propName)
-							if attrValuesEqual(current, desired) then
-								noops += 1
-								verified += 1
-								continue
-							end
-							if snapEntry == nil then
-								snapEntry = ensureColumnSnapshotEntry(col)
-							end
-							rollbackCount += 1
-							rollbackInstances[rollbackCount] = instance
-							rollbackOldValues[rollbackCount] = if current == nil then ATTR_NIL else current
-							col.rollbackCount = rollbackCount
-							snapEntry.count = rollbackCount
-							if returnOldValues then
-								rollbackNodeIds[rollbackCount] = nodeId
-							end
-							session.mutated = true
-							local perInst = expectedAttrs[instance]
-							if perInst == nil then
-								perInst = { keys = {}, relayPending = 0, relaySnapshot = nil, nilSentinel = ATTR_NIL }
-								expectedAttrs[instance] = perInst
-							end
-							if perInst.relaySnapshot == nil then
-								perInst.relaySnapshot = instance:GetAttributes()
-							end
-							perInst.keys[propName] = if desired == nil then ATTR_NIL else desired
-							activeBulkWrite[1] = instance
-							activeBulkWrite[2] = "@attribute"
-							activeBulkWrite[3] = propName
-							activeBulkWrite[4] = desired
-							activeBulkWrite[5] = false
-							instance:SetAttribute(propName, desired)
-							local syncRelayConsumed = activeBulkWrite[5] == true
-							activeBulkWrite[1] = nil
-							perInst.relaySnapshot[propName] = desired
-							if not syncRelayConsumed then
-								perInst.relayPending += 1
-							end
-							updated += 1
-							local after = instance:GetAttribute(propName)
-							if attrValuesEqual(after, desired) then
-								verified += 1
-							else
-								error(`Studio did not retain attribute {propName} on {instance:GetFullName()}`)
-							end
-						end
+					get = function(instance)
+						return instance:GetAttribute(propName)
+					end
+					same = function(current, desired)
+						return attrValuesEqual(current, if desired == ATTR_NIL then nil else desired)
+					end
+					put = function(instance, desired)
+						local value = if desired == ATTR_NIL then nil else desired
+						setTrackedAttribute(instance, trackedAttributes(instance), propName, value)
 					end
 				elseif colKind == "attributes_replace" then
-					local expectedAttrs = bulkExpected["@attributes"]
-					if expectedAttrs == nil then
-						expectedAttrs = {}
-						bulkExpected["@attributes"] = expectedAttrs
+					get = function(instance)
+						return instance:GetAttributes()
 					end
-					if ctx.noteBulkExportChange then
-						ctx.noteBulkExportChange(serviceName, "Attributes")
-					end
-					local palette = decodedPalette :: { [number]: any }
-					local ib = idxBuf :: buffer
-					for idx = 1, count do
-						if idx % 2048 == 0 then
-							maybeYield()
-						end
-						local rowOff = (idx - 1) * 4
-						local nodeId = readu32(rowsBuf, rowOff)
-						local instance = if nodeId == 0 then service else resolved[nodeId]
-						if instance == nil then
-							error(`Bulk attributes column references missing tree node {nodeId}`)
-						end
-						local desiredMap = palette[readu32(ib, rowOff) + 1] :: { [string]: any }
-						local cur = instance:GetAttributes()
-						if attrMapsEqual(cur, desiredMap) then
-							noops += 1
-							verified += 1
-							continue
-						end
-						if snapEntry == nil then
-							snapEntry = ensureColumnSnapshotEntry(col)
-						end
-						rollbackCount += 1
-						rollbackInstances[rollbackCount] = instance
-						rollbackOldValues[rollbackCount] = cur
-						col.rollbackCount = rollbackCount
-						snapEntry.count = rollbackCount
-						if returnOldValues then
-							rollbackNodeIds[rollbackCount] = nodeId
-						end
-						session.mutated = true
-						local perInst = expectedAttrs[instance]
-						if perInst == nil then
-							perInst = { keys = {}, relayPending = 0, relaySnapshot = nil, nilSentinel = ATTR_NIL }
-							expectedAttrs[instance] = perInst
-						end
-						if perInst.relaySnapshot == nil then
-							perInst.relaySnapshot = table.clone(cur)
-						end
-						local asyncWrites = 0
+					same = attrMapsEqual
+					put = function(instance, desiredMap, cur)
+						local perInst = trackedAttributes(instance)
 						for k in pairs(cur) do
 							if not isEngineManagedAttribute(k) and desiredMap[k] == nil then
-								perInst.keys[k] = ATTR_NIL
-								activeBulkWrite[1] = instance
-								activeBulkWrite[2] = "@attribute"
-								activeBulkWrite[3] = k
-								activeBulkWrite[4] = nil
-								activeBulkWrite[5] = false
-								instance:SetAttribute(k, nil)
-								if activeBulkWrite[5] ~= true then
-									asyncWrites += 1
-								end
-								activeBulkWrite[1] = nil
-								perInst.relaySnapshot[k] = nil
+								setTrackedAttribute(instance, perInst, k, nil)
 							end
 						end
 						for k, v in pairs(desiredMap) do
 							if not isEngineManagedAttribute(k) and not attrValuesEqual(cur[k], v) then
-								perInst.keys[k] = v
-								activeBulkWrite[1] = instance
-								activeBulkWrite[2] = "@attribute"
-								activeBulkWrite[3] = k
-								activeBulkWrite[4] = v
-								activeBulkWrite[5] = false
-								instance:SetAttribute(k, v)
-								if activeBulkWrite[5] ~= true then
-									asyncWrites += 1
-								end
-								activeBulkWrite[1] = nil
-								perInst.relaySnapshot[k] = v
+								setTrackedAttribute(instance, perInst, k, v)
 							end
-						end
-						if asyncWrites > 0 then
-							perInst.relayPending += asyncWrites
-						end
-						updated += 1
-						if attrMapsEqual(instance:GetAttributes(), desiredMap) then
-							verified += 1
-						else
-							error(`Studio did not retain attributes on {instance:GetFullName()}`)
 						end
 					end
 				else
-					local expectedForProp = bulkExpected[propName]
-					if expectedForProp == nil then
-						expectedForProp = {}
-						bulkExpected[propName] = expectedForProp
-					end
-					if ctx.noteBulkExportChange then
-						ctx.noteBulkExportChange(serviceName, propName)
-					end
-					local isF32Const = encoding == "f32_const"
-					local isF64Const = encoding == "f64_const"
-					local isBoolConst = encoding == "bool_const"
-					local isF32 = encoding == "f32"
-					local isF64 = encoding == "f64"
-					local isBool = encoding == "bool"
-					local isI32 = encoding == "i32"
-					local isVec3 = encoding == "vector3"
-					local isColor3 = encoding == "color3"
-					local isCFrame = encoding == "cframe"
-
-					if isCFrame then
-						local vb = valBuf :: buffer
-						local cfDesired = table.create(count)
-						local cfInstances = table.create(count)
-						for idx = 1, count do
-							if idx % 2048 == 0 then
-								maybeYield()
-							end
-							local rowByteOffset = (idx - 1) * 4
-							local nodeId = readu32(rowsBuf, rowByteOffset)
-							local instance = if nodeId == 0 then service else resolved[nodeId]
-							if instance == nil then
-								error(`Bulk property column {propName} references missing tree node {nodeId}`)
-							end
-							local cfOff = (idx - 1) * 48
-							local desiredValue = CFrameNew(
-								readf32(vb, cfOff),
-								readf32(vb, cfOff + 4),
-								readf32(vb, cfOff + 8),
-								readf32(vb, cfOff + 12),
-								readf32(vb, cfOff + 16),
-								readf32(vb, cfOff + 20),
-								readf32(vb, cfOff + 24),
-								readf32(vb, cfOff + 28),
-								readf32(vb, cfOff + 32),
-								readf32(vb, cfOff + 36),
-								readf32(vb, cfOff + 40),
-								readf32(vb, cfOff + 44)
-							)
-							cfInstances[idx] = instance
-							cfDesired[idx] = desiredValue
-							expectedForProp[instance] = desiredValue
-						end
-						for idx = 1, count do
-							if idx == skipIdx then
-								continue
-							end
-							if idx % 2048 == 0 then
-								maybeYield()
-							end
-							local instance = cfInstances[idx]
-							local desiredValue = cfDesired[idx]
-							local target: any = instance
-							local current = target[propName]
-							if cframesClose(current, desiredValue) then
-								noops += 1
-								continue
-							end
-							if snapEntry == nil then
-								snapEntry = ensureColumnSnapshotEntry(col)
-							end
-							rollbackCount += 1
-							rollbackInstances[rollbackCount] = instance
-							rollbackOldValues[rollbackCount] = current
-							col.rollbackCount = rollbackCount
-							snapEntry.count = rollbackCount
-							if returnOldValues then
-								rollbackNodeIds[rollbackCount] = readu32(rowsBuf, (idx - 1) * 4)
-							end
-							session.mutated = true
-							expectedForProp[instance] = desiredValue
-							activeBulkWrite[1] = instance
-							activeBulkWrite[2] = propName
-							activeBulkWrite[3] = desiredValue
-							target[propName] = desiredValue
-							activeBulkWrite[1] = nil
-							updated += 1
-						end
-						if updated == 0 then
-							verified += count - (if skipIdx ~= nil then 1 else 0)
-						else
-							local retryIndices = {}
-							for idx = 1, count do
-								if idx == skipIdx then
-									continue
-								end
-								if idx % 2048 == 0 then
-									maybeYield()
-								end
-								local instance = cfInstances[idx]
-								local desiredValue = cfDesired[idx]
-								local target: any = instance
-								local after = target[propName]
-								if cframesClose(after, desiredValue) then
-									verified += 1
-								else
-									expectedForProp[instance] = desiredValue
-									activeBulkWrite[1] = instance
-									activeBulkWrite[2] = propName
-									activeBulkWrite[3] = desiredValue
-									target[propName] = desiredValue
-									activeBulkWrite[1] = nil
-									retryIndices[#retryIndices + 1] = idx
-								end
-							end
-							for _, idx in ipairs(retryIndices) do
-								local instance = cfInstances[idx]
-								local desiredValue = cfDesired[idx]
-								local target: any = instance
-								local after = target[propName]
-								if cframesClose(after, desiredValue) then
-									verified += 1
-								else
-									error(`Studio did not retain {propName} on {instance:GetFullName()}`)
-								end
-							end
-						end
-					elseif isF32Const or isF32 then
-						local vb = valBuf :: buffer
-						for idx = 1, count do
-							if idx == skipIdx then
-								continue
-							end
-							if idx % 2048 == 0 then
-								maybeYield()
-							end
-							local rowOff = (idx - 1) * 4
-							local nodeId = readu32(rowsBuf, rowOff)
-							local instance = if nodeId == 0 then service else resolved[nodeId]
-							if instance == nil then
-								error(`Bulk property column {propName} references missing tree node {nodeId}`)
-							end
-							local desiredValue: number = if isF32Const then constValue else readf32(vb, rowOff)
-							local target: any = instance
-							local current = target[propName]
-							if current == desiredValue or (type(current) == "number" and f32NumbersEqual(current, desiredValue)) then
-								noops += 1
-								verified += 1
-								continue
-							end
-							if snapEntry == nil then
-								snapEntry = ensureColumnSnapshotEntry(col)
-							end
-							rollbackCount += 1
-							rollbackInstances[rollbackCount] = instance
-							rollbackOldValues[rollbackCount] = current
-							col.rollbackCount = rollbackCount
-							snapEntry.count = rollbackCount
-							if returnOldValues then
-								rollbackNodeIds[rollbackCount] = nodeId
-							end
-							session.mutated = true
-							expectedForProp[instance] = desiredValue
-							activeBulkWrite[1] = instance
-							activeBulkWrite[2] = propName
-							activeBulkWrite[3] = desiredValue
-							target[propName] = desiredValue
-							activeBulkWrite[1] = nil
-							updated += 1
-							local after = target[propName]
-							if after == desiredValue or (type(after) == "number" and f32NumbersEqual(after, desiredValue)) then
-								verified += 1
-							else
-								error(`Studio did not retain {propName} on {instance:GetFullName()}`)
-							end
-						end
-					elseif isBoolConst or isBool then
-						local vb = valBuf :: buffer
-						for idx = 1, count do
-							if idx == skipIdx then
-								continue
-							end
-							if idx % 2048 == 0 then
-								maybeYield()
-							end
-							local nodeId = readu32(rowsBuf, (idx - 1) * 4)
-							local instance = if nodeId == 0 then service else resolved[nodeId]
-							if instance == nil then
-								error(`Bulk property column {propName} references missing tree node {nodeId}`)
-							end
-							local desiredValue: boolean = if isBoolConst then constValue else readu8(vb, idx - 1) ~= 0
-							local target: any = instance
-							local current = target[propName]
-							if current == desiredValue then
-								noops += 1
-								verified += 1
-								continue
-							end
-							if snapEntry == nil then
-								snapEntry = ensureColumnSnapshotEntry(col)
-							end
-							rollbackCount += 1
-							rollbackInstances[rollbackCount] = instance
-							rollbackOldValues[rollbackCount] = current
-							col.rollbackCount = rollbackCount
-							snapEntry.count = rollbackCount
-							if returnOldValues then
-								rollbackNodeIds[rollbackCount] = nodeId
-							end
-							session.mutated = true
-							expectedForProp[instance] = desiredValue
-							activeBulkWrite[1] = instance
-							activeBulkWrite[2] = propName
-							activeBulkWrite[3] = desiredValue
-							target[propName] = desiredValue
-							activeBulkWrite[1] = nil
-							updated += 1
-							if target[propName] == desiredValue then
-								verified += 1
-							else
-								error(`Studio did not retain {propName} on {instance:GetFullName()}`)
-							end
-						end
-					elseif isVec3 then
-						local vb = valBuf :: buffer
-						for idx = 1, count do
-							if idx == skipIdx then
-								continue
-							end
-							if idx % 2048 == 0 then
-								maybeYield()
-							end
-							local nodeId = readu32(rowsBuf, (idx - 1) * 4)
-							local instance = if nodeId == 0 then service else resolved[nodeId]
-							if instance == nil then
-								error(`Bulk property column {propName} references missing tree node {nodeId}`)
-							end
-							local vOff = (idx - 1) * 12
-							local dx = readf32(vb, vOff)
-							local dy = readf32(vb, vOff + 4)
-							local dz = readf32(vb, vOff + 8)
-							local target: any = instance
-							local current = target[propName]
-							if
-								f32NumbersEqual(current.X, dx)
-								and f32NumbersEqual(current.Y, dy)
-								and f32NumbersEqual(current.Z, dz)
-							then
-								noops += 1
-								verified += 1
-								continue
-							end
-							local desiredValue = Vec3New(dx, dy, dz)
-							if snapEntry == nil then
-								snapEntry = ensureColumnSnapshotEntry(col)
-							end
-							rollbackCount += 1
-							rollbackInstances[rollbackCount] = instance
-							rollbackOldValues[rollbackCount] = current
-							col.rollbackCount = rollbackCount
-							snapEntry.count = rollbackCount
-							if returnOldValues then
-								rollbackNodeIds[rollbackCount] = nodeId
-							end
-							session.mutated = true
-							expectedForProp[instance] = desiredValue
-							activeBulkWrite[1] = instance
-							activeBulkWrite[2] = propName
-							activeBulkWrite[3] = desiredValue
-							target[propName] = desiredValue
-							activeBulkWrite[1] = nil
-							updated += 1
-							local after = target[propName]
-							if
-								after == desiredValue
-								or (f32NumbersEqual(after.X, dx) and f32NumbersEqual(after.Y, dy) and f32NumbersEqual(after.Z, dz))
-							then
-								verified += 1
-							else
-								error(`Studio did not retain {propName} on {instance:GetFullName()}`)
-							end
-						end
-					elseif isColor3 then
-						local vb = valBuf :: buffer
-						local mayBeByteColor = propName == "Color"
-						for idx = 1, count do
-							if idx == skipIdx then
-								continue
-							end
-							if idx % 2048 == 0 then
-								maybeYield()
-							end
-							local nodeId = readu32(rowsBuf, (idx - 1) * 4)
-							local instance = if nodeId == 0 then service else resolved[nodeId]
-							if instance == nil then
-								error(`Bulk property column {propName} references missing tree node {nodeId}`)
-							end
-							local cOff = (idx - 1) * 12
-							local dr = readf32(vb, cOff)
-							local dg = readf32(vb, cOff + 4)
-							local db = readf32(vb, cOff + 8)
-							local target: any = instance
-							local current = target[propName]
-							if
-								f32NumbersEqual(current.R, dr)
-								and f32NumbersEqual(current.G, dg)
-								and f32NumbersEqual(current.B, db)
-							then
-								noops += 1
-								verified += 1
-								continue
-							end
-							local desiredValue = Color3New(dr, dg, db)
-							if snapEntry == nil then
-								snapEntry = ensureColumnSnapshotEntry(col)
-							end
-							rollbackCount += 1
-							rollbackInstances[rollbackCount] = instance
-							rollbackOldValues[rollbackCount] = current
-							col.rollbackCount = rollbackCount
-							snapEntry.count = rollbackCount
-							if returnOldValues then
-								rollbackNodeIds[rollbackCount] = nodeId
-							end
-							session.mutated = true
-							expectedForProp[instance] = desiredValue
-							activeBulkWrite[1] = instance
-							activeBulkWrite[2] = propName
-							activeBulkWrite[3] = desiredValue
-							target[propName] = desiredValue
-							activeBulkWrite[1] = nil
-							updated += 1
-							local after = target[propName]
-							if
-								after == desiredValue
-								or (f32NumbersEqual(after.R, dr) and f32NumbersEqual(after.G, dg) and f32NumbersEqual(after.B, db))
-							then
-								verified += 1
-							elseif mayBeByteColor and instance:IsA("BasePart") and colorBytesEqual(after, desiredValue) then
-								stats.exactRetained = false
-								verified += 1
-							else
-								error(`Studio did not retain {propName} on {instance:GetFullName()}`)
-							end
-						end
-					else
-						local isExactScalar = isF64Const or isF64 or isI32 or col.isEnumPalette == true
-						local vb = valBuf :: buffer
-						local ib = idxBuf :: buffer
-						local palette = decodedPalette :: { [number]: any }
-						for idx = 1, count do
-							if idx == skipIdx then
-								continue
-							end
-							if idx % 2048 == 0 then
-								maybeYield()
-							end
-							local rowOff = (idx - 1) * 4
-							local nodeId = readu32(rowsBuf, rowOff)
-							local instance = if nodeId == 0 then service else resolved[nodeId]
-							if instance == nil then
-								error(`Bulk property column {propName} references missing tree node {nodeId}`)
-							end
-							local desiredValue: any
-							if isF64Const then
-								desiredValue = constValue
-							elseif isF64 then
-								desiredValue = readf64(vb, (idx - 1) * 8)
-							elseif isI32 then
-								desiredValue = readi32(vb, rowOff)
-							else
-								desiredValue = palette[readu32(ib, rowOff) + 1]
-							end
-							local target: any = instance
-							local current = target[propName]
-							local sameBefore = current == desiredValue
-							if not sameBefore and not isExactScalar then
-								sameBefore = propertyValuesEqual(instance, propName, current, desiredValue)
-							end
-							if sameBefore then
-								noops += 1
-								verified += 1
-								continue
-							end
-							if snapEntry == nil then
-								snapEntry = ensureColumnSnapshotEntry(col)
-							end
-							rollbackCount += 1
-							rollbackInstances[rollbackCount] = instance
-							rollbackOldValues[rollbackCount] = current
-							col.rollbackCount = rollbackCount
-							snapEntry.count = rollbackCount
-							if returnOldValues then
-								rollbackNodeIds[rollbackCount] = nodeId
-							end
-							session.mutated = true
-							expectedForProp[instance] = desiredValue
-							activeBulkWrite[1] = instance
-							activeBulkWrite[2] = propName
-							activeBulkWrite[3] = desiredValue
-							target[propName] = desiredValue
-							activeBulkWrite[1] = nil
-							updated += 1
-							local after = target[propName]
-							local sameAfter = after == desiredValue
-							if not sameAfter and not isExactScalar then
-								sameAfter = propertyValuesEqual(instance, propName, after, desiredValue)
-							end
-							if sameAfter then
-								verified += 1
-							else
-								error(`Studio did not retain {propName} on {instance:GetFullName()}`)
-							end
+					expectedForProp = bulkExpected[propName] or {}
+					bulkExpected[propName] = expectedForProp
+					same = sameByEncoding[encoding]
+					if encoding == "indexed" and not col.isEnumPalette then
+						same = function(current, desired, instance)
+							return propertyValuesEqual(instance, propName, current, desired)
 						end
 					end
 				end
-
+				if ctx.noteBulkExportChange then
+					ctx.noteBulkExportChange(
+						serviceName,
+						if colKind == "tag" then "Tags" elseif colKind == "property" then propName else "Attributes"
+					)
+				end
+				local isCFrame = colKind == "property" and encoding == "cframe"
+				local mayBeByteColor = colKind == "property" and encoding == "color3" and propName == "Color"
+				local yields = last > first
+				local rollbackInstances = col.rollbackInstances
+				local rollbackOldValues = col.rollbackOldValues
+				local rollbackNodeIds = col.rollbackNodeIds
+				local rollbackCount = col.rollbackCount
+				local snapEntry = col.snapshotEntry
+				local updated, noops, verified = 0, 0, 0
+				if isCFrame then
+					for idx = first, last do
+						local nodeId = buffer.readu32(rowsBuf, (idx - 1) * 4)
+						local instance = if nodeId == 0 then service else resolved[nodeId]
+						if instance ~= nil then
+							expectedForProp[instance] = desiredValues[idx]
+						end
+					end
+				end
+				for idx = first, last do
+					if idx == skipIdx then
+						continue
+					end
+					if yields and idx % 2048 == 0 then
+						maybeYield()
+					end
+					local nodeId = buffer.readu32(rowsBuf, (idx - 1) * 4)
+					local instance: any = if nodeId == 0 then service else resolved[nodeId]
+					if instance == nil then
+						error(`Bulk {colKind} column {propName} references missing tree node {nodeId}`)
+					end
+					local desired = desiredValues[idx]
+					local current = if get ~= nil then get(instance) else instance[propName]
+					if current == desired or (same ~= nil and same(current, desired, instance)) then
+						noops += 1
+						verified += 1
+						continue
+					end
+					if snapEntry == nil then
+						snapEntry = ensureColumnSnapshotEntry(col)
+					end
+					rollbackCount += 1
+					rollbackInstances[rollbackCount] = instance
+					rollbackOldValues[rollbackCount] = if put ~= nil and current == nil then ATTR_NIL else current
+					col.rollbackCount = rollbackCount
+					snapEntry.count = rollbackCount
+					if returnOldValues then
+						rollbackNodeIds[rollbackCount] = nodeId
+					end
+					session.mutated = true
+					if put ~= nil then
+						put(instance, desired, current)
+					else
+						expectedForProp[instance] = desired
+						activeBulkWrite[1] = instance
+						activeBulkWrite[2] = propName
+						activeBulkWrite[3] = desired
+						instance[propName] = desired
+						activeBulkWrite[1] = nil
+					end
+					updated += 1
+					if isCFrame then
+						continue
+					end
+					local after = if get ~= nil then get(instance) else instance[propName]
+					if after == desired or (same ~= nil and same(after, desired, instance)) then
+						verified += 1
+					elseif mayBeByteColor and instance:IsA("BasePart") and colorBytesEqual(after, desired) then
+						stats.exactRetained = false
+						verified += 1
+					else
+						error(`Studio did not retain {colKind} {propName} on {instance:GetFullName()}`)
+					end
+				end
+				if isCFrame and updated > 0 then
+					verified = 0
+					local retried = {}
+					for idx = first, last do
+						if idx == skipIdx then
+							continue
+						end
+						if yields and idx % 2048 == 0 then
+							maybeYield()
+						end
+						local nodeId = buffer.readu32(rowsBuf, (idx - 1) * 4)
+						local instance: any = if nodeId == 0 then service else resolved[nodeId]
+						local desired = desiredValues[idx]
+						if cframesClose(instance[propName], desired) then
+							verified += 1
+						else
+							expectedForProp[instance] = desired
+							activeBulkWrite[1] = instance
+							activeBulkWrite[2] = propName
+							activeBulkWrite[3] = desired
+							instance[propName] = desired
+							activeBulkWrite[1] = nil
+							retried[#retried + 1] = idx
+						end
+					end
+					for _, idx in ipairs(retried) do
+						local instance = nodeInstance(col, idx)
+						if cframesClose(instance[propName], desiredValues[idx]) then
+							verified += 1
+						else
+							error(`Studio did not retain {propName} on {instance:GetFullName()}`)
+						end
+					end
+				end
 				col.rollbackCount = rollbackCount
 				stats.propertyUpdated += updated
 				stats.noops += noops
 				stats.verified += verified
+			end
+
+			if (params.commit == true or expectedTerrainDigest ~= nil) and type(ctx.captureTerrainProof) == "function" then
+				local treeState = session.bulkTrees[serviceName]
+				local terrainNodeId = if treeState ~= nil then treeState.terrainNodeId else nil
+				local prevMutated = session.mutated
+				local preTerrainSnapshotStart = #session.snapshot.bulkProperties
+				local terrainColumns = {}
+				for _, col in ipairs(decodedColumns) do
+					if terrainNodeId == nil or col.kind ~= "property" then
+						continue
+					end
+					local lo, hi = 1, col.count
+					while lo <= hi do
+						local mid = bit32.rshift(lo + hi, 1)
+						local nodeId = buffer.readu32(col.rowsBuf, (mid - 1) * 4)
+						if nodeId == terrainNodeId then
+							applyColumn(col, mid, mid)
+							col.skipIdx = mid
+							terrainColumns[#terrainColumns + 1] = col
+							break
+						elseif nodeId < terrainNodeId then
+							lo = mid + 1
+						else
+							hi = mid - 1
+						end
+					end
+				end
+				local okT, digest = pcall(BridgeEditorSync._undoHistory.withUnpaused, ctx.captureTerrainProof)
+				if expectedTerrainDigest ~= nil and (not okT or digest ~= expectedTerrainDigest) then
+					for index = #terrainColumns, 1, -1 do
+						local col = terrainColumns[index]
+						if col.rollbackCount > 0 then
+							local instance, oldValue = col.rollbackInstances[1], col.rollbackOldValues[1]
+							bulkExpected[col.propName][instance] = oldValue
+							instance[col.propName] = oldValue
+							col.rollbackCount = 0
+							col.snapshotEntry = nil
+							table.clear(col.rollbackInstances)
+							table.clear(col.rollbackOldValues)
+							table.clear(col.rollbackNodeIds)
+						end
+					end
+					local bulkSnapshots = session.snapshot.bulkProperties
+					for snapIdx = #bulkSnapshots, preTerrainSnapshotStart + 1, -1 do
+						bulkSnapshots[snapIdx] = nil
+					end
+					session.mutated = prevMutated
+					stats.propertyUpdated = 0
+					stats.noops = 0
+					stats.verified = 0
+					stats.fallbackFullCapture = true
+					stats.fallbackReason = "terrain_digest"
+					return
+				end
+				if okT and type(digest) == "string" then
+					assertActive()
+					preTerrainDigest = digest
+					noYieldUntil = os.clock() + 0.50
+				end
+			end
+
+			stepStarted = os.clock()
+			if noYieldUntil == 0 and initialNoYieldUntil ~= nil and os.clock() < initialNoYieldUntil then
+				noYieldUntil = initialNoYieldUntil
+			end
+			for _, col in ipairs(decodedColumns) do
+				if col.kind == "assert_model_scale" or col.kind == "assert_model_pivot" then
+					continue
+				end
+				if col.kind == "attribute" and isEngineManagedAttribute(col.propName) then
+					stats.noops += col.count
+					stats.verified += col.count
+				else
+					applyColumn(col, 1, col.count)
+				end
 			end
 			if stats.propertyUpdated > 0 and type(session.unsetPivotChecks) == "table" then
 				for _, entry in ipairs(session.unsetPivotChecks) do
@@ -12713,6 +12127,26 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 					local text = tostring(val)
 					return "o" .. typeof(val) .. ":" .. tostring(#text) .. ":" .. text
 				end
+				local function serializedAttributes(oldMap: { [string]: any }): ({ [string]: any }, string)
+					local serializedMap: { [string]: any } = {}
+					local keys = {}
+					for k in pairs(oldMap) do
+						if not isEngineManagedAttribute(k) then
+							keys[#keys + 1] = k
+						end
+					end
+					table.sort(keys)
+					local keyParts = table.create(#keys)
+					for kIdx, k in ipairs(keys) do
+						local sv = ctx.serializeValue(oldMap[k])
+						serializedMap[k] = sv
+						keyParts[kIdx] = "k" .. tostring(#k) .. ":" .. k .. "=" .. canonicalSerializedKey(sv)
+					end
+					return serializedMap, table.concat(keyParts, ";")
+				end
+				local function encoded(target: buffer): string
+					return buffer.tostring(EncodingService:Base64Encode(target))
+				end
 				stepStarted = os.clock()
 				local oldValueColumns = {}
 				for _, col in ipairs(decodedColumns) do
@@ -12722,272 +12156,95 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 					end
 					maybeYield()
 					local colKind = col.kind
-					local encoding = col.encoding
-					local nodeIds = col.rollbackNodeIds
+					local encoding = if colKind == "tag" then "bool" elseif colKind == "property" then col.encoding else "indexed"
 					local oldVals = col.rollbackOldValues
 					local outRows = buffer.create(rc * 4)
 					for i = 1, rc do
-						if i % 2048 == 0 then
-							maybeYield()
-						end
-						buffer.writeu32(outRows, (i - 1) * 4, nodeIds[i])
+						buffer.writeu32(outRows, (i - 1) * 4, col.rollbackNodeIds[i])
 					end
-					local rowsB64 = buffer.tostring(EncodingService:Base64Encode(outRows))
-					if colKind == "tag" then
-						local outVals = buffer.create(rc)
-						for i = 1, rc do
-							if i % 2048 == 0 then
-								maybeYield()
-							end
-							buffer.writeu8(outVals, i - 1, if oldVals[i] then 1 else 0)
-						end
-						oldValueColumns[#oldValueColumns + 1] = {
-							kind = "tag",
-							propertyName = col.propName,
-							encoding = "bool",
-							count = rc,
-							rows = rowsB64,
-							values = buffer.tostring(EncodingService:Base64Encode(outVals)),
-						}
-					elseif colKind == "attribute" then
+					local out: { [string]: any } = {
+						kind = if colKind == "property" then nil else colKind,
+						propertyName = if colKind == "attributes_replace" then "@attributes" else col.propName,
+						encoding = encoding,
+						count = rc,
+						rows = encoded(outRows),
+					}
+					if encoding == "indexed" then
 						local palette = {}
-						local paletteIndexByValue: { [any]: number } = {}
+						local slots: { [any]: number } = {}
 						local outIndices = buffer.create(rc * 4)
 						for i = 1, rc do
 							if i % 2048 == 0 then
 								maybeYield()
 							end
 							local v = oldVals[i]
-							local key = if v == nil then NIL_SENTINEL elseif v ~= v then NAN_SENTINEL else v
-							local pIdx = paletteIndexByValue[key]
-							if pIdx == nil then
-								pIdx = #palette
-								palette[pIdx + 1] = if v == ATTR_NIL
-									then { _type = "AttributeDelete" }
+							local serialized, key: any = nil, nil
+							if colKind == "attributes_replace" then
+								serialized, key = serializedAttributes(v)
+							else
+								key = if v == nil then NIL_SENTINEL elseif v ~= v then NAN_SENTINEL else v
+							end
+							local slot = slots[key]
+							if slot == nil then
+								slot = #palette
+								palette[slot + 1] = if colKind == "attributes_replace"
+									then serialized
+									elseif v == ATTR_NIL then { _type = "AttributeDelete" }
 									else ctx.serializeValue(v)
-								paletteIndexByValue[key] = pIdx
+								slots[key] = slot
 							end
-							buffer.writeu32(outIndices, (i - 1) * 4, pIdx)
+							buffer.writeu32(outIndices, (i - 1) * 4, slot)
 						end
-						oldValueColumns[#oldValueColumns + 1] = {
-							kind = "attribute",
-							propertyName = col.propName,
-							encoding = "indexed",
-							count = rc,
-							rows = rowsB64,
-							palette = palette,
-							indices = buffer.tostring(EncodingService:Base64Encode(outIndices)),
-						}
-					elseif colKind == "attributes_replace" then
-						local palette = {}
-						local paletteIndexByKey: { [string]: number } = {}
-						local outIndices = buffer.create(rc * 4)
-						for i = 1, rc do
-							if i % 2048 == 0 then
-								maybeYield()
-							end
-							local oldMap = oldVals[i] :: { [string]: any }
-							local serializedMap: { [string]: any } = {}
-							local keys = {}
-							for k in pairs(oldMap) do
-								if not isEngineManagedAttribute(k) then
-									keys[#keys + 1] = k
-								end
-							end
-							table.sort(keys)
-							local keyParts = table.create(#keys)
-							for kIdx = 1, #keys do
-								local k = keys[kIdx]
-								local sv = ctx.serializeValue(oldMap[k])
-								serializedMap[k] = sv
-								keyParts[kIdx] = "k" .. tostring(#k) .. ":" .. k .. "=" .. canonicalSerializedKey(sv)
-							end
-							local mapKey = table.concat(keyParts, ";")
-							local pIdx = paletteIndexByKey[mapKey]
-							if pIdx == nil then
-								pIdx = #palette
-								palette[pIdx + 1] = serializedMap
-								paletteIndexByKey[mapKey] = pIdx
-							end
-							buffer.writeu32(outIndices, (i - 1) * 4, pIdx)
-						end
-						oldValueColumns[#oldValueColumns + 1] = {
-							kind = "attributes_replace",
-							propertyName = "@attributes",
-							encoding = "indexed",
-							count = rc,
-							rows = rowsB64,
-							palette = palette,
-							indices = buffer.tostring(EncodingService:Base64Encode(outIndices)),
-						}
-					elseif encoding == "f32" or encoding == "f32_const" then
-						local outVals = buffer.create(rc * 4)
-						for i = 1, rc do
-							if i % 2048 == 0 then
-								maybeYield()
-							end
-							buffer.writef32(outVals, (i - 1) * 4, oldVals[i])
-						end
-						oldValueColumns[#oldValueColumns + 1] = {
-							propertyName = col.propName,
-							encoding = "f32",
-							count = rc,
-							rows = rowsB64,
-							values = buffer.tostring(EncodingService:Base64Encode(outVals)),
-						}
-					elseif encoding == "f64" or encoding == "f64_const" then
-						local outVals = buffer.create(rc * 8)
-						for i = 1, rc do
-							if i % 2048 == 0 then
-								maybeYield()
-							end
-							buffer.writef64(outVals, (i - 1) * 8, oldVals[i])
-						end
-						oldValueColumns[#oldValueColumns + 1] = {
-							propertyName = col.propName,
-							encoding = "f64",
-							count = rc,
-							rows = rowsB64,
-							values = buffer.tostring(EncodingService:Base64Encode(outVals)),
-						}
-					elseif encoding == "i32" then
-						local outVals = buffer.create(rc * 4)
-						for i = 1, rc do
-							if i % 2048 == 0 then
-								maybeYield()
-							end
-							buffer.writei32(outVals, (i - 1) * 4, oldVals[i])
-						end
-						oldValueColumns[#oldValueColumns + 1] = {
-							propertyName = col.propName,
-							encoding = "i32",
-							count = rc,
-							rows = rowsB64,
-							values = buffer.tostring(EncodingService:Base64Encode(outVals)),
-						}
-					elseif encoding == "bool" or encoding == "bool_const" then
-						local outVals = buffer.create(rc)
-						for i = 1, rc do
-							if i % 2048 == 0 then
-								maybeYield()
-							end
-							buffer.writeu8(outVals, i - 1, if oldVals[i] then 1 else 0)
-						end
-						oldValueColumns[#oldValueColumns + 1] = {
-							propertyName = col.propName,
-							encoding = "bool",
-							count = rc,
-							rows = rowsB64,
-							values = buffer.tostring(EncodingService:Base64Encode(outVals)),
-						}
-					elseif encoding == "vector3" then
-						local outVals = buffer.create(rc * 12)
-						for i = 1, rc do
-							if i % 2048 == 0 then
-								maybeYield()
-							end
-							local v = oldVals[i]
-							local off = (i - 1) * 12
-							buffer.writef32(outVals, off, v.X)
-							buffer.writef32(outVals, off + 4, v.Y)
-							buffer.writef32(outVals, off + 8, v.Z)
-						end
-						oldValueColumns[#oldValueColumns + 1] = {
-							propertyName = col.propName,
-							encoding = "vector3",
-							count = rc,
-							rows = rowsB64,
-							values = buffer.tostring(EncodingService:Base64Encode(outVals)),
-						}
-					elseif encoding == "color3" then
-						local outVals = buffer.create(rc * 12)
-						for i = 1, rc do
-							if i % 2048 == 0 then
-								maybeYield()
-							end
-							local c = oldVals[i]
-							local off = (i - 1) * 12
-							buffer.writef32(outVals, off, c.R)
-							buffer.writef32(outVals, off + 4, c.G)
-							buffer.writef32(outVals, off + 8, c.B)
-						end
-						oldValueColumns[#oldValueColumns + 1] = {
-							propertyName = col.propName,
-							encoding = "color3",
-							count = rc,
-							rows = rowsB64,
-							values = buffer.tostring(EncodingService:Base64Encode(outVals)),
-						}
-					elseif encoding == "cframe" then
-						local outVals = buffer.create(rc * 48)
-						for i = 1, rc do
-							if i % 2048 == 0 then
-								maybeYield()
-							end
-							local x, y, z, r00, r01, r02, r10, r11, r12, r20, r21, r22 = oldVals[i]:GetComponents()
-							local off = (i - 1) * 48
-							buffer.writef32(outVals, off, x)
-							buffer.writef32(outVals, off + 4, y)
-							buffer.writef32(outVals, off + 8, z)
-							buffer.writef32(outVals, off + 12, r00)
-							buffer.writef32(outVals, off + 16, r01)
-							buffer.writef32(outVals, off + 20, r02)
-							buffer.writef32(outVals, off + 24, r10)
-							buffer.writef32(outVals, off + 28, r11)
-							buffer.writef32(outVals, off + 32, r12)
-							buffer.writef32(outVals, off + 36, r20)
-							buffer.writef32(outVals, off + 40, r21)
-							buffer.writef32(outVals, off + 44, r22)
-						end
-						oldValueColumns[#oldValueColumns + 1] = {
-							propertyName = col.propName,
-							encoding = "cframe",
-							count = rc,
-							rows = rowsB64,
-							values = buffer.tostring(EncodingService:Base64Encode(outVals)),
-						}
-					elseif encoding == "indexed" then
-						local palette = {}
-						local paletteIndexByValue: { [any]: number } = {}
-						local outIndices = buffer.create(rc * 4)
-						for i = 1, rc do
-							if i % 2048 == 0 then
-								maybeYield()
-							end
-							local v = oldVals[i]
-							local key = if v == nil then NIL_SENTINEL elseif v ~= v then NAN_SENTINEL else v
-							local pIdx = paletteIndexByValue[key]
-							if pIdx == nil then
-								pIdx = #palette
-								palette[pIdx + 1] = ctx.serializeValue(v)
-								paletteIndexByValue[key] = pIdx
-							end
-							buffer.writeu32(outIndices, (i - 1) * 4, pIdx)
-						end
-						oldValueColumns[#oldValueColumns + 1] = {
-							propertyName = col.propName,
-							encoding = "indexed",
-							count = rc,
-							rows = rowsB64,
-							palette = palette,
-							indices = buffer.tostring(EncodingService:Base64Encode(outIndices)),
-						}
+						out.palette = palette
+						out.indices = encoded(outIndices)
 					else
-						local serialized = table.create(rc)
+						local width = if encoding == "bool"
+							then 1
+							elseif encoding == "f64" then 8
+							elseif encoding == "cframe" then 48
+							elseif encoding == "vector3" or encoding == "color3" then 12
+							else 4
+						local outVals = buffer.create(rc * width)
 						for i = 1, rc do
 							if i % 2048 == 0 then
 								maybeYield()
 							end
-							serialized[i] = ctx.serializeValue(oldVals[i])
+							local v, at = oldVals[i], (i - 1) * width
+							if encoding == "f32" then
+								buffer.writef32(outVals, at, v)
+							elseif encoding == "f64" then
+								buffer.writef64(outVals, at, v)
+							elseif encoding == "i32" then
+								buffer.writei32(outVals, at, v)
+							elseif encoding == "bool" then
+								buffer.writeu8(outVals, at, if v then 1 else 0)
+							elseif encoding == "vector3" then
+								buffer.writef32(outVals, at, v.X)
+								buffer.writef32(outVals, at + 4, v.Y)
+								buffer.writef32(outVals, at + 8, v.Z)
+							elseif encoding == "color3" then
+								buffer.writef32(outVals, at, v.R)
+								buffer.writef32(outVals, at + 4, v.G)
+								buffer.writef32(outVals, at + 8, v.B)
+							else
+								local x, y, z, r00, r01, r02, r10, r11, r12, r20, r21, r22 = v:GetComponents()
+								buffer.writef32(outVals, at, x)
+								buffer.writef32(outVals, at + 4, y)
+								buffer.writef32(outVals, at + 8, z)
+								buffer.writef32(outVals, at + 12, r00)
+								buffer.writef32(outVals, at + 16, r01)
+								buffer.writef32(outVals, at + 20, r02)
+								buffer.writef32(outVals, at + 24, r10)
+								buffer.writef32(outVals, at + 28, r11)
+								buffer.writef32(outVals, at + 32, r12)
+								buffer.writef32(outVals, at + 36, r20)
+								buffer.writef32(outVals, at + 40, r21)
+								buffer.writef32(outVals, at + 44, r22)
+							end
 						end
-						oldValueColumns[#oldValueColumns + 1] = {
-							propertyName = col.propName,
-							encoding = "json",
-							count = rc,
-							rows = rowsB64,
-							values = serialized,
-						}
+						out.values = encoded(outVals)
 					end
+					oldValueColumns[#oldValueColumns + 1] = out
 				end
 				stats.oldValueColumns = oldValueColumns
 				BridgeConnection.profileStep("bulk: encode old values", stepStarted)
