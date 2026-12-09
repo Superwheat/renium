@@ -2,3018 +2,1319 @@ local fs = require("@lune/fs")
 local luau = require("@lune/luau")
 local roblox = require("@lune/roblox")
 
-local B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
-local B64_DEC = {}
-for i = 1, #B64 do
-	B64_DEC[string.byte(B64, i)] = i - 1
+local ROOT = "tools/plugin_ws_bridge/"
+local ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+local WS = { "Workspace" }
+local LAZY_RELAY = { "nativeAttributeRelay", "deferNativeTracking", "lazyTracking", "syncbackProperties" }
+local SUPER = { Part = { "BasePart" }, UnionOperation = { "TriangleMeshPart", "BasePart" }, Accessory = { "Accoutrement" } }
+
+local function noop() end
+
+local function empty()
+	return {}
 end
 
-local function base64Encode(buf: buffer): string
-	local len = buffer.len(buf)
-	local out = table.create(math.ceil(len / 3) * 4)
-	local n = 0
-	for i = 0, len - 1, 3 do
-		local b0 = buffer.readu8(buf, i)
-		local b1 = if i + 1 < len then buffer.readu8(buf, i + 1) else 0
-		local b2 = if i + 2 < len then buffer.readu8(buf, i + 2) else 0
-		local triple = bit32.lshift(b0, 16) + bit32.lshift(b1, 8) + b2
-		n += 1
-		out[n] = string.sub(B64, bit32.rshift(triple, 18) + 1, bit32.rshift(triple, 18) + 1)
-		n += 1
-		out[n] = string.sub(B64, bit32.band(bit32.rshift(triple, 12), 63) + 1, bit32.band(bit32.rshift(triple, 12), 63) + 1)
-		n += 1
-		out[n] = if i + 1 < len
-			then string.sub(B64, bit32.band(bit32.rshift(triple, 6), 63) + 1, bit32.band(bit32.rshift(triple, 6), 63) + 1)
-			else "="
-		n += 1
-		out[n] = if i + 2 < len
-			then string.sub(B64, bit32.band(triple, 63) + 1, bit32.band(triple, 63) + 1)
-			else "="
+local function always()
+	return true
+end
+
+local function near(a: number, b: number): boolean
+	return math.abs(a - b) < 1e-5
+end
+
+local function base64Encode(bytes: buffer): string
+	local size, out = buffer.len(bytes), {}
+	for at = 0, size - 1, 3 do
+		local have, triple = math.min(3, size - at), 0
+		for i = 0, 2 do
+			triple = triple * 256 + (if i < have then buffer.readu8(bytes, at + i) else 0)
+		end
+		for i = 0, 3 do
+			local digit = bit32.extract(triple, 18 - 6 * i, 6) + 1
+			table.insert(out, if i <= have then string.sub(ALPHABET, digit, digit) else "=")
+		end
 	end
 	return table.concat(out)
 end
 
-local function base64Decode(buf: buffer): buffer
-	local text = buffer.tostring(buf)
-	local len = #text
-	if len == 0 then
-		return buffer.create(0)
-	end
-	local pad = 0
-	if string.sub(text, len, len) == "=" then pad += 1 end
-	if len >= 2 and string.sub(text, len - 1, len - 1) == "=" then pad += 1 end
-	local outLen = math.floor(len / 4) * 3 - pad
-	local out = buffer.create(outLen)
-	local w = 0
-	for i = 1, len, 4 do
-		local c0 = B64_DEC[string.byte(text, i)] or 0
-		local c1 = B64_DEC[string.byte(text, i + 1)] or 0
-		local c2 = B64_DEC[string.byte(text, i + 2)] or 0
-		local c3 = B64_DEC[string.byte(text, i + 3)] or 0
-		local triple = bit32.lshift(c0, 18) + bit32.lshift(c1, 12) + bit32.lshift(c2, 6) + c3
-		if w < outLen then
-			buffer.writeu8(out, w, bit32.band(bit32.rshift(triple, 16), 255))
-			w += 1
-		end
-		if w < outLen then
-			buffer.writeu8(out, w, bit32.band(bit32.rshift(triple, 8), 255))
-			w += 1
-		end
-		if w < outLen then
-			buffer.writeu8(out, w, bit32.band(triple, 255))
-			w += 1
+local function base64Decode(text: buffer): buffer
+	local digits = string.gsub(buffer.tostring(text), "=", "")
+	local out = buffer.create(#digits * 3 // 4)
+	local bits, held, at = 0, 0, 0
+	for i = 1, #digits do
+		local digit = string.find(ALPHABET, string.sub(digits, i, i), 1, true) :: number
+		bits = bit32.band(bits * 64 + digit - 1, 0xFFFFFF)
+		held += 6
+		if held >= 8 then
+			held -= 8
+			buffer.writeu8(out, at, bit32.extract(bits, held, 8))
+			at += 1
 		end
 	end
 	return out
 end
 
-local function packNodes(nodes: { { number } }): string
-	local buf = buffer.create(#nodes * 16)
-	for i, node in ipairs(nodes) do
-		local off = (i - 1) * 16
-		buffer.writeu32(buf, off, node[1])
-		buffer.writeu32(buf, off + 4, node[2])
-		buffer.writeu32(buf, off + 8, node[3])
-		buffer.writeu32(buf, off + 12, node[4])
+local function pack(width: number, write: (buffer, number, any) -> (), values: { any }): string
+	local bytes = buffer.create(#values * width)
+	for i, value in values do
+		write(bytes, (i - 1) * width, value)
 	end
-	return base64Encode(buf)
+	return base64Encode(bytes)
 end
 
-local function packU32(values: { number }): string
-	local buf = buffer.create(#values * 4)
-	for i, v in ipairs(values) do
-		buffer.writeu32(buf, (i - 1) * 4, v)
-	end
-	return base64Encode(buf)
+local function u32s(values: { number }): string
+	return pack(4, buffer.writeu32, values)
 end
 
-local function packF32(values: { number }): string
-	local buf = buffer.create(#values * 4)
-	for i, v in ipairs(values) do
-		buffer.writef32(buf, (i - 1) * 4, v)
-	end
-	return base64Encode(buf)
+local function f32s(values: { number }): string
+	return pack(4, buffer.writef32, values)
 end
 
-local function packBool(values: { boolean }): string
-	local buf = buffer.create(#values)
-	for i, v in ipairs(values) do
-		buffer.writeu8(buf, i - 1, if v then 1 else 0)
+local function flat(rows: { { number } }): { number }
+	local out = {}
+	for _, row in rows do
+		table.move(row, 1, #row, #out + 1, out)
 	end
-	return base64Encode(buf)
+	return out
 end
 
-local function packVec3(values: { { number } }): string
-	local buf = buffer.create(#values * 12)
-	for i, v in ipairs(values) do
-		local off = (i - 1) * 12
-		buffer.writef32(buf, off, v[1])
-		buffer.writef32(buf, off + 4, v[2])
-		buffer.writef32(buf, off + 8, v[3])
-	end
-	return base64Encode(buf)
+local function tree(strings: { string }, nodes: { { number } }, cacheKey: string?)
+	return {
+		strings = base64Encode(buffer.fromstring(table.concat(strings, "\0"))),
+		stringCount = #strings,
+		nodeOffset = 0,
+		nodeCount = #nodes,
+		totalNodes = #nodes,
+		cacheKey = cacheKey,
+		nodes = u32s(flat(nodes)),
+	}
 end
 
-local function buildHarness()
-	local realGame = roblox.Instance.new("DataModel")
-	local workspace = realGame:GetService("Workspace")
-	local history = {}
-	local exportNotices = {}
-	local activeBulkExpected = nil
-	local fakeGame = {
-		GetService = function(_, name)
-			if name == "EncodingService" then
-				return {
-					Base64Encode = function(_, b) return buffer.fromstring(base64Encode(b)) end,
-					Base64Decode = function(_, b) return base64Decode(b) end,
-				}
+local function column(propertyName: string, encoding: string, rows: { number }, data: any, kind: string?)
+	local out: any = { kind = kind, propertyName = propertyName, encoding = encoding, count = #rows, rows = u32s(rows) }
+	if encoding == "indexed" then
+		out.palette, out.indices = { data }, u32s({ 0 })
+	elseif string.find(encoding, "_const", 1, true) then
+		out.value = data
+	elseif encoding == "bool" then
+		out.values = pack(1, function(bytes, at, value)
+			buffer.writeu8(bytes, at, if value then 1 else 0)
+		end, data)
+	else
+		out.values = f32s(if type(data[1]) == "table" then flat(data) else data)
+	end
+	return out
+end
+
+local function change(name: string, className: string, properties: { [string]: any })
+	return {
+		service = "Workspace",
+		pathSegments = { "Workspace", name },
+		pathOrdinals = { 1, 1 },
+		className = className,
+		properties = properties,
+	}
+end
+
+local function transaction(api: any, id: string, services: { string }?, plain: boolean?)
+	local function call(method: string, payload: { [string]: any }?)
+		local request = payload or {}
+		request.transactionId = id
+		return api.withRequestLease("lease-" .. id, false, api[method], request)
+	end
+	return call, call("beginTransaction", { services = services or { "Workspace" }, hasBulkPropertyPatches = not plain or nil })
+end
+
+local function bulk(call: any, shape: any, columns: { any }, extra: { [string]: any }?)
+	local request = extra or {}
+	request.service = request.service or "Workspace"
+	request.tree, request.columns = shape, columns
+	return call("applyBulkProperties", request)
+end
+
+local function make(className: string, parent: any, props: { [string]: any }): any
+	local instance: any = roblox.Instance.new(className)
+	for key, value in props do
+		instance[key] = value
+	end
+	instance.Parent = parent
+	return instance
+end
+
+local quiet = {
+	Connect = function()
+		return { Disconnect = noop }
+	end,
+}
+
+local function signal()
+	local listeners = {}
+	return {
+		listeners = listeners,
+		Connect = function(_, listener)
+			table.insert(listeners, listener)
+			return {
+				Disconnect = function()
+					local at = table.find(listeners, listener)
+					if at then
+						table.remove(listeners, at)
+					end
+				end,
+			}
+		end,
+		fire = function(...)
+			for _, listener in table.clone(listeners) do
+				listener(...)
 			end
-			if name == "HttpService" then
-				return {
-					GenerateGUID = function() return "00000000-0000-0000-0000-000000000000" end,
-					JSONEncode = function(_, v) return tostring(v) end,
-				}
-			end
-			if name == "ScriptEditorService" then
-				return {
-					FindScriptDocument = function() return nil end,
-					GetScriptDocuments = function() return {} end,
-				}
-			end
-			if name == "RunService" then
-				return { Heartbeat = { Wait = function() end } }
-			end
-			if name == "CollectionService" then
-				return { GetTags = function() return {} end }
-			end
-			if name == "ChangeHistoryService" then
-				return {
-					TryBeginRecording = function(_, recName) return recName end,
-					FinishRecording = function(_, rec, op)
-						table.insert(history, { rec = rec, op = op })
-					end,
-				}
-			end
-			if name == "EncodingService" then
-				return {
-					Base64Encode = function(_, b) return buffer.fromstring(base64Encode(b)) end,
-					Base64Decode = function(_, b) return base64Decode(b) end,
-				}
-			end
-			if name == "SerializationService" then
-				return {}
-			end
-			if name == "Selection" then
-				return { Get = function() return {} end, Set = function() end }
-			end
-			return realGame:GetService(name)
 		end,
 	}
-	local env: { [string]: any } = {
-		game = fakeGame,
+end
+
+local function fake(props: { [string]: any }, methods: { [string]: any }?, onSet: (({ [string]: any }, string, any) -> ())?): any
+	local base = {
+		GetChildren = empty,
+		GetDescendants = empty,
+		GetFullName = function()
+			return (if props.Parent then props.Parent.Name .. "." else "") .. props.Name
+		end,
+		IsA = function(_, kind)
+			return kind == props.ClassName or table.find(SUPER[props.ClassName] or {}, kind) ~= nil
+		end,
+		IsDescendantOf = function(_, ancestor)
+			local at = props.Parent
+			while at ~= nil do
+				if at == ancestor then
+					return true
+				end
+				at = at.Parent
+			end
+			return false
+		end,
+	}
+	local self: any
+	self = setmetatable({}, {
+		__index = function(_, key)
+			if key == 1 then
+				return self
+			end
+			local value = props[key]
+			if value == nil and methods then
+				value = methods[key]
+			end
+			if value == nil then
+				value = base[key]
+			end
+			return value
+		end,
+		__newindex = function(_, key, value)
+			if onSet then
+				onSet(props, key, value)
+			else
+				props[key] = value
+			end
+		end,
+	})
+	return self
+end
+
+local function tracked(id: string, attrs: { [string]: any }?, set: ((string, any) -> ())?)
+	local held = attrs or {}
+	return {
+		GetDebugId = function()
+			return id
+		end,
+		GetTags = empty,
+		GetAttributes = function()
+			return table.clone(held)
+		end,
+		GetAttribute = function(_, key)
+			return held[key]
+		end,
+		SetAttribute = set and function(_, key, value)
+			set(key, value)
+		end,
+		AttributeChanged = signal(),
+		Changed = quiet,
+	}
+end
+
+local function part(name: string, parent: any, id: string, attrs: { [string]: any }?)
+	return fake({ Name = name, ClassName = "Part", Parent = parent, Archivable = true, Transparency = 0 }, tracked(id, attrs))
+end
+
+local function byteColor(props: { [string]: any }, key: string, value: any)
+	local function snap(channel: number)
+		return math.floor(channel * 255 + 1e-4) / 255
+	end
+	props[key] = if key == "Color" and props.ClassName == "Part"
+		then roblox.Color3.new(snap(value.R), snap(value.G), snap(value.B))
+		else value
+end
+
+local function root(children: { any }, name: string?): any
+	local label = name or "Workspace"
+	return {
+		Name = label,
+		ClassName = label,
+		children = children,
+		GetChildren = function()
+			return children
+		end,
+		GetFullName = function()
+			return label
+		end,
+		FindFirstChildOfClass = noop,
+		FindFirstChild = function(_, wanted)
+			for _, child in children do
+				if child.Name == wanted then
+					return child
+				end
+			end
+			return nil
+		end,
+	}
+end
+
+local function service(name: string, game: any, children: { any }?): any
+	local self = root(children or {}, name)
+	self.Parent, self.Archivable = game, true
+	self.GetDescendants = function()
+		return table.clone(self.children)
+	end
+	self.GetDebugId = function()
+		return "dbg-" .. name
+	end
+	self.GetAttributes, self.GetTags = empty, empty
+	self.IsA = function(_, kind)
+		return kind == name
+	end
+	self.IsDescendantOf = function(_, ancestor)
+		return ancestor == game
+	end
+	self.DescendantAdded, self.DescendantRemoving = signal(), signal()
+	self.AttributeChanged, self.Changed = quiet, quiet
+	return self
+end
+
+local function world(options: { [string]: any }?): any
+	local opts = options or {}
+	local self: any = {
+		real = roblox.Instance.new("DataModel"),
+		roots = opts.roots or {},
+		itemChanged = signal(),
+		relayChanged = signal(),
+	}
+	local known = {
+		EncodingService = {
+			Base64Encode = function(_, bytes)
+				return buffer.fromstring(base64Encode(bytes))
+			end,
+			Base64Decode = function(_, text)
+				return base64Decode(text)
+			end,
+		},
+		HttpService = {
+			GenerateGUID = opts.guid or function()
+				return "00000000-0000-0000-0000-000000000000"
+			end,
+			JSONEncode = function(_, value)
+				return tostring(value)
+			end,
+		},
+		ScriptEditorService = {
+			FindScriptDocument = noop,
+			GetScriptDocuments = empty,
+			TextDocumentDidChange = quiet,
+			TextDocumentDidOpen = quiet,
+			TextDocumentDidClose = quiet,
+		},
+		RunService = { Heartbeat = { Wait = noop, Connect = quiet.Connect } },
+		CollectionService = {
+			GetTags = empty,
+			GetAllTags = empty,
+			GetTagged = empty,
+			HasTag = function()
+				return false
+			end,
+			AddTag = noop,
+			RemoveTag = noop,
+			TagAdded = quiet,
+			TagRemoved = quiet,
+			GetInstanceAddedSignal = function()
+				return quiet
+			end,
+			GetInstanceRemovedSignal = function()
+				return quiet
+			end,
+		},
+		ChangeHistoryService = {
+			TryBeginRecording = function(_, name)
+				return if opts.recording then name else nil
+			end,
+			FinishRecording = noop,
+		},
+		SerializationService = {},
+		Selection = { Get = empty, Set = noop },
+	}
+	self.game = {
+		ItemChanged = self.itemChanged,
+		GetService = function(_, name)
+			local found = self.roots[name] or known[name]
+			if found == nil then
+				found = if opts.stub or opts.fakes
+					then { GetChildren = empty, GetDescendants = empty }
+					else self.real:GetService(name)
+			end
+			return found
+		end,
+	}
+	if opts.fakes then
+		for _, name in opts.fakes do
+			self.roots[name] = service(name, self.game)
+		end
+		self.roots.CoreGui = { Name = "CoreGui", ClassName = "CoreGui", GetChildren = empty }
+	end
+	local isInstance = opts.isInstance or (opts.fakes and function(value)
+		return type(value) == "table" and value.ClassName ~= nil
+	end)
+	self.env = {
+		game = self.game,
+		typeof = isInstance and function(value)
+			return if isInstance(value) then "Instance" else typeof(value)
+		end,
 		Enum = roblox.Enum,
 		Instance = {
-			new = function(className: string)
+			new = function(className)
 				if className == "BindableEvent" then
-					return {
-						Event = { Connect = function() return { Disconnect = function() end } end },
-						Fire = function() end,
-						Destroy = function() end,
-					}
+					return { Event = quiet, Fire = noop, Destroy = noop }
+				end
+				if className == "ObjectValue" and opts.fakes then
+					self.relay = { Name = "ObjectValue", Archivable = true, Changed = self.relayChanged, SetAttribute = noop, Destroy = noop }
+					return self.relay
 				end
 				return roblox.Instance.new(className)
 			end,
 		},
-		Vector3 = roblox.Vector3,
-		CFrame = roblox.CFrame,
-		Color3 = roblox.Color3,
-		script = { Parent = setmetatable({}, { __index = function(_, name) return name end }) },
-		os = os,
+		script = { Parent = setmetatable({}, {
+			__index = function(_, name)
+				return name
+			end,
+		}) },
+		os = if opts.clock then { clock = opts.clock, time = os.time } else os,
 		task = {
-			delay = function() end,
-			defer = function(fn) fn() end,
+			wait = noop,
+			delay = noop,
+			defer = function(fn)
+				fn()
+			end,
 		},
 	}
-	local modules: { [string]: any } = {
-		RbxDom = {
-			findCanonicalPropertyDescriptor = function() return nil end,
-			getContentPropertyAliases = function() return {} end,
-		},
-	}
-	local function loadModule(name: string)
-		if modules[name] then return modules[name] end
-		local source = fs.readFile("tools/plugin_ws_bridge/" .. name .. ".module.luau"):gsub("\r\n", "\n")
-		modules[name] = luau.load(source, { environment = env, debugName = name })()
-		return modules[name]
+	for name in string.gmatch("Vector3 Vector2 CFrame Color3 UDim UDim2 BrickColor NumberRange NumberSequence NumberSequenceKeypoint ColorSequence ColorSequenceKeypoint Rect PhysicalProperties Font", "%w+") do
+		self.env[name] = (roblox :: any)[name]
 	end
-	env.require = loadModule
-	local EditorSync = loadModule("BridgeEditorSync")
-	local stats = {
-		requests = 0, lastMs = 0, lastAtUnix = 0, lastOk = true,
-		propertyUpdated = 0, attributeUpdated = 0, noops = 0, errors = 0,
-		sourceCreated = 0, sourceUpdated = 0, sourceDeleted = 0,
-		instanceCreated = 0, instanceReplaced = 0, instanceDeleted = 0,
+	local loaded: { [string]: any } = {
+		RbxDom = {
+			findCanonicalPropertyDescriptor = function(_, name)
+				return if opts.dataType then { name = name, scriptability = "ReadWrite", dataType = opts.dataType } else nil
+			end,
+			getContentPropertyAliases = empty,
+			getPropertyNames = opts.names and function()
+				return opts.names
+			end,
+			getReferencePropertyNames = empty,
+		},
 	}
-	local ctx = {
-		stats = stats,
+	function self.require(name: string)
+		if loaded[name] == nil then
+			local source = string.gsub(fs.readFile(ROOT .. name .. ".module.luau"), "\r\n", "\n")
+			loaded[name] = luau.load(source, { environment = self.env, debugName = name })()
+		end
+		return loaded[name]
+	end
+	self.env.require = self.require
+	return self
+end
+
+local EDITING = {
+	bridgeRole = "edit",
+	shouldIgnoreInstance = function()
+		return false
+	end,
+	invalidateRuntimeExportCache = noop,
+}
+local EXPORTING = {
+	exportInclusionUnder = function()
+		return always
+	end,
+}
+
+local function track(w: any, services: { [string]: boolean }, ...: { [string]: any })
+	local config: { [string]: any } = {
+		LUA_SOURCE_CLASS = { Script = true, LocalScript = true, ModuleScript = true },
+		bridgeRuntimeId = "bulk-test-tracker",
+		loadPendingStudioChanges = noop,
+		savePendingStudioChanges = noop,
+	}
+	for _, extra in { ... } do
+		for key, value in extra do
+			config[key] = value
+		end
+	end
+	return w.require("BridgeStudioChanges").create(config, services)
+end
+
+local function start(tracker: any, guard: string, services: { string }, flags: { string })
+	local request: { [string]: any } = { start = true, trackingGuardId = guard, services = services }
+	for _, flag in flags do
+		request[flag] = true
+	end
+	return tracker.getState(request)
+end
+
+local function relayed(w: any, tracker: any, guard: string, services: { string }, first: { string }, second: { string })
+	start(tracker, guard, services, first)
+	assert(w.relay ~= nil, "the attribute relay must be created")
+	w.relayChanged.fire(w.relay)
+	start(tracker, guard, services, second)
+end
+
+local function editorSync(w: any, overrides: { [string]: any }): any
+	local ctx: { [string]: any } = {
+		stats = { lastOk = true },
 		allowedServices = { Workspace = true },
 		maxChangesPerRequest = 5000,
 		runtimeId = "bulk-test-session",
-		assertSessionOwnership = function() end,
-		captureSessionOwnership = function() return 1 end,
-		currentSessionOwnership = function() return 1 end,
-		withSessionOwnership = function(_, fn) return fn() end,
-		studioChangeGeneration = function() return 0 end,
-		nativeExportGeneration = function() return 0 end,
-		attributeObservation = function() return { active = true, generation = 0 } end,
-		beginStudioChangeJournal = function() end,
-		drainStudioChangeJournal = function() return {} end,
-		retireStudioChangeJournal = function() end,
-		expireStudioChangeJournal = function() end,
-		finishStudioChangeJournal = function() return {} end,
-		finishEditorTransactionExpectation = function() end,
-		invalidateService = function() end,
-		beginStudioChangeSuppression = function() end,
-		endStudioChangeSuppression = function() end,
-		expectParentChange = function() end,
-		expectPropertyEvent = function() end,
-		expectAttributeEvent = function() end,
-		cancelExpectedEvent = function() end,
-		samplePropertyChange = function() end,
-		beginNativeImportObservations = function() end,
-		finishNativeImportObservations = function() return {} end,
-		updateStatus = function() end,
-		setBulkExpectedProperties = function(expected) activeBulkExpected = expected end,
-		noteBulkExportChange = function(serviceName, propName)
-			table.insert(exportNotices, serviceName .. "." .. propName)
+		captureSessionOwnership = function()
+			return 1
+		end,
+		currentSessionOwnership = function()
+			return 1
+		end,
+		withSessionOwnership = function(_, fn)
+			return fn()
+		end,
+		studioChangeGeneration = function()
+			return 0
+		end,
+		nativeExportGeneration = function()
+			return 0
+		end,
+		attributeObservation = function()
+			return { active = true, generation = 0 }
 		end,
 	}
-	local api = EditorSync.create(ctx)
-	return api, workspace, function() return activeBulkExpected end, exportNotices
+	for name in string.gmatch("requests lastMs lastAtUnix propertyUpdated attributeUpdated noops errors sourceCreated sourceUpdated sourceDeleted instanceCreated instanceReplaced instanceDeleted", "%a+") do
+		ctx.stats[name] = 0
+	end
+	for name in string.gmatch("assertSessionOwnership beginStudioChangeJournal retireStudioChangeJournal expireStudioChangeJournal finishEditorTransactionExpectation invalidateService beginStudioChangeSuppression endStudioChangeSuppression expectParentChange expectPropertyEvent expectAttributeEvent cancelExpectedEvent samplePropertyChange beginNativeImportObservations updateStatus noteBulkExportChange", "%a+") do
+		ctx[name] = noop
+	end
+	for name in string.gmatch("drainStudioChangeJournal finishStudioChangeJournal finishNativeImportObservations", "%a+") do
+		ctx[name] = empty
+	end
+	for name, value in overrides do
+		ctx[name] = value
+	end
+	return w.require("BridgeEditorSync").create(ctx)
+end
+
+local function sync(review: { [string]: any }?): any
+	local w = world({ roots = { Workspace = review and review.workspace }, recording = true })
+	local self: any = { world = w, notices = {}, generation = { Workspace = 0, ServerStorage = 0 } }
+	local extra: { [string]: any } = {
+		setBulkExpectedProperties = function(expected)
+			self.expected = expected
+		end,
+		noteBulkExportChange = function(serviceName, propertyName)
+			table.insert(self.notices, serviceName .. "." .. propertyName)
+		end,
+	}
+	if review then
+		extra.allowedServices = { Workspace = true, ServerStorage = true }
+		extra.serializeValue = function(value)
+			return value
+		end
+		extra.structureGeneration = function(serviceName)
+			return self.generation[serviceName] or 0
+		end
+		extra.captureTerrainProof = review.terrain and function()
+			return review.terrain
+		end
+		extra.afterBridgeExclusiveIdle = function(fn)
+			fn()
+		end
+	end
+	self.workspace = w.game:GetService("Workspace")
+	self.storage = w.game:GetService("ServerStorage")
+	self.api = editorSync(w, extra)
+	return self
 end
 
 do
-	local api, workspace, getBulkExpected, exportNotices = buildHarness()
-	local folder = roblox.Instance.new("Folder")
-	folder.Name = "Props"
-	folder.Parent = workspace
-
+	local h = sync()
+	local folder = make("Folder", h.workspace, { Name = "Props" })
 	local parts = {}
 	for i = 1, 5 do
-		local p = roblox.Instance.new("Part")
-		p.Name = "Twin"
-		p.Transparency = if i == 5 then 0.5 else 0
-		p.CanCollide = true
-		p.Color = roblox.Color3.new(1, 0, 0)
-		p.Size = roblox.Vector3.new(4, 1, 2)
-		p.Parent = folder
-		parts[i] = p
+		parts[i] = make("Part", folder, {
+			Name = "Twin",
+			Transparency = if i == 5 then 0.5 else 0,
+			CanCollide = true,
+			Color = roblox.Color3.new(1, 0, 0),
+			Size = roblox.Vector3.new(4, 1, 2),
+		})
 	end
-
-	local begin = api.withRequestLease("lease-1", false, api.beginTransaction, {
-		transactionId = "tx-bulk-1",
-		services = { "Workspace" },
-		hasBulkPropertyPatches = true,
-	})
-	assert(begin.ok == true, "bulk transaction begin failed")
-
-	local stringsB64 = base64Encode(buffer.fromstring("Props\0Folder\0Twin\0Part"))
-	local nodes = {
-		{ 0, 1, 0, 1 },
-		{ 1, 1, 2, 3 },
-		{ 1, 2, 2, 3 },
-		{ 1, 3, 2, 3 },
-		{ 1, 4, 2, 3 },
-		{ 1, 5, 2, 3 },
-	}
-	local result = api.withRequestLease("lease-1", false, api.applyBulkProperties, {
-		transactionId = "tx-bulk-1",
-		service = "Workspace",
-		tree = {
-			strings = stringsB64,
-			stringCount = 4,
-			nodeOffset = 0,
-			nodeCount = #nodes,
-			totalNodes = #nodes,
-			nodes = packNodes(nodes),
-		},
-		columns = {
-			{
-				propertyName = "Transparency",
-				encoding = "f32_const",
-				count = 5,
-				rows = packU32({ 2, 3, 4, 5, 6 }),
-				value = 0.5,
-			},
-			{
-				propertyName = "CanCollide",
-				encoding = "bool",
-				count = 3,
-				rows = packU32({ 2, 3, 4 }),
-				values = packBool({ false, true, false }),
-			},
-			{
-				propertyName = "Size",
-				encoding = "vector3",
-				count = 2,
-				rows = packU32({ 2, 6 }),
-				values = packVec3({ { 2, 3, 4 }, { 8, 9, 10 } }),
-			},
-			{
-				propertyName = "Color",
-				encoding = "color3",
-				count = 1,
-				rows = packU32({ 3 }),
-				values = packVec3({ { 0, 0.5, 1 } }),
-			},
-		},
+	local call, begun = transaction(h.api, "tx-bulk-1")
+	assert(begun.ok == true, "bulk transaction begin failed")
+	local nodes = { { 0, 1, 0, 1 }, { 1, 1, 2, 3 }, { 1, 2, 2, 3 }, { 1, 3, 2, 3 }, { 1, 4, 2, 3 }, { 1, 5, 2, 3 } }
+	local result = bulk(call, tree({ "Props", "Folder", "Twin", "Part" }, nodes), {
+		column("Transparency", "f32_const", { 2, 3, 4, 5, 6 }, 0.5),
+		column("CanCollide", "bool", { 2, 3, 4 }, { false, true, false }),
+		column("Size", "vector3", { 2, 6 }, { { 2, 3, 4 }, { 8, 9, 10 } }),
+		column("Color", "color3", { 3 }, { { 0, 0.5, 1 } }),
 	})
 	assert(result.ok == true, "bulk apply failed")
 	assert(result.expectedFields == 11, "expectedFields mismatch: " .. tostring(result.expectedFields))
 	assert(result.verified == 11, "verified mismatch: " .. tostring(result.verified))
 	assert(result.noops == 2, "expected 2 noops (Twin[5].Transparency and Twin[2].CanCollide), got " .. tostring(result.noops))
 	assert(result.propertyUpdated == 9, "expected 9 updates, got " .. tostring(result.propertyUpdated))
-	assert(getBulkExpected() ~= nil, "bulk expectations stay armed until commit drain")
-	assert(#exportNotices == 4, "export invalidated once per column")
-
+	assert(h.expected ~= nil, "bulk expectations stay armed until commit drain")
+	assert(#h.notices == 4, "export invalidated once per column")
 	for i = 1, 5 do
-		assert(math.abs(parts[i].Transparency - 0.5) < 1e-5, "Transparency mismatch on part " .. i)
+		assert(near(parts[i].Transparency, 0.5), "Transparency mismatch on part " .. i)
 	end
 	assert(parts[1].CanCollide == false and parts[2].CanCollide == true and parts[3].CanCollide == false)
 	assert(parts[1].Size == roblox.Vector3.new(2, 3, 4) and parts[5].Size == roblox.Vector3.new(8, 9, 10))
 
-	local result2 = api.withRequestLease("lease-1", false, api.applyBulkProperties, {
-		transactionId = "tx-bulk-1",
-		service = "Workspace",
-		columns = {
-			{
-				propertyName = "Reflectance",
-				encoding = "f32",
-				count = 2,
-				rows = packU32({ 2, 3 }),
-				values = packF32({ 0.25, 0.75 }),
-			},
-		},
-	})
-	assert(result2.ok == true and result2.verified == 2 and result2.propertyUpdated == 2)
-	assert(math.abs(parts[1].Reflectance - 0.25) < 1e-5 and math.abs(parts[2].Reflectance - 0.75) < 1e-5)
-
-	local commit = api.withRequestLease("lease-1", false, api.commitTransaction, {
-		transactionId = "tx-bulk-1",
-	})
+	local second = bulk(call, nil, { column("Reflectance", "f32", { 2, 3 }, { 0.25, 0.75 }) })
+	assert(second.ok == true and second.verified == 2 and second.propertyUpdated == 2)
+	assert(near(parts[1].Reflectance, 0.25) and near(parts[2].Reflectance, 0.75))
+	local commit = call("commitTransaction")
 	assert(commit.ok == true and commit.state == "committed", "bulk commit failed")
-	assert(getBulkExpected() == nil, "bulk expectations cleared on commit")
+	assert(h.expected == nil, "bulk expectations cleared on commit")
 end
 
 do
-	local api, workspace, getBulkExpected = buildHarness()
-	local part = roblox.Instance.new("Part")
-	part.Name = "Box"
-	part.Transparency = 0.25
-	part.CanCollide = true
-	part.Parent = workspace
-
-	api.withRequestLease("lease-2", false, api.beginTransaction, {
-		transactionId = "tx-bulk-rb",
-		services = { "Workspace" },
-		hasBulkPropertyPatches = true,
+	local h = sync()
+	local box = make("Part", h.workspace, { Name = "Box", Transparency = 0.25, CanCollide = true })
+	local call = transaction(h.api, "tx-bulk-rb")
+	bulk(call, tree({ "Box", "Part" }, { { 0, 1, 0, 1 } }), {
+		column("Transparency", "f32_const", { 1 }, 0.75),
+		column("CanCollide", "bool_const", { 1 }, false),
 	})
-	local stringsB64 = base64Encode(buffer.fromstring("Box\0Part"))
-	api.withRequestLease("lease-2", false, api.applyBulkProperties, {
-		transactionId = "tx-bulk-rb",
-		service = "Workspace",
-		tree = {
-			strings = stringsB64,
-			stringCount = 2,
-			nodeOffset = 0,
-			nodeCount = 1,
-			totalNodes = 1,
-			nodes = packNodes({ { 0, 1, 0, 1 } }),
-		},
-		columns = {
-			{
-				propertyName = "Transparency",
-				encoding = "f32_const",
-				count = 1,
-				rows = packU32({ 1 }),
-				value = 0.75,
-			},
-			{
-				propertyName = "CanCollide",
-				encoding = "bool_const",
-				count = 1,
-				rows = packU32({ 1 }),
-				value = false,
-			},
-		},
-	})
-	assert(math.abs(part.Transparency - 0.75) < 1e-5 and part.CanCollide == false)
-
-	local rb = api.withRequestLease("lease-2", false, api.rollbackTransaction, {
-		transactionId = "tx-bulk-rb",
-	})
-	assert(rb.ok == true and rb.state == "rolledBack", "bulk rollback failed")
-	assert(math.abs(part.Transparency - 0.25) < 1e-5, "Transparency not restored on rollback")
-	assert(part.CanCollide == true, "CanCollide not restored on rollback")
-	assert(getBulkExpected() == nil, "bulk expectations cleared on rollback")
+	assert(near(box.Transparency, 0.75) and box.CanCollide == false)
+	local rolled = call("rollbackTransaction")
+	assert(rolled.ok == true and rolled.state == "rolledBack", "bulk rollback failed")
+	assert(near(box.Transparency, 0.25), "Transparency not restored on rollback")
+	assert(box.CanCollide == true, "CanCollide not restored on rollback")
+	assert(h.expected == nil, "bulk expectations cleared on rollback")
 end
 
-do
-	local api, workspace = buildHarness()
-	local model = roblox.Instance.new("Model")
-	model.Name = "PkgModel"
-	model.Parent = workspace
-	local link = roblox.Instance.new("PackageLink")
-	link.Name = "PackageLink"
-	link.Parent = model
-	local part = roblox.Instance.new("Part")
-	part.Name = "Inside"
-	part.Parent = model
-
-	api.withRequestLease("lease-3", false, api.beginTransaction, {
-		transactionId = "tx-bulk-pkg",
-		services = { "Workspace" },
-		hasBulkPropertyPatches = true,
-	})
-	local stringsB64 = base64Encode(buffer.fromstring("PkgModel\0Model\0Inside\0Part"))
-	local ok, err = pcall(api.withRequestLease, "lease-3", false, api.applyBulkProperties, {
-		transactionId = "tx-bulk-pkg",
-		service = "Workspace",
-		tree = {
-			strings = stringsB64,
-			stringCount = 4,
-			nodeOffset = 0,
-			nodeCount = 2,
-			totalNodes = 2,
-			nodes = packNodes({ { 0, 1, 0, 1 }, { 1, 1, 2, 3 } }),
-		},
-		columns = {
-			{
-				propertyName = "Transparency",
-				encoding = "f32_const",
-				count = 1,
-				rows = packU32({ 2 }),
-				value = 0.5,
-			},
-		},
-	})
-	assert(not ok and string.find(tostring(err), "PackageLink", 1, true) ~= nil, "PackageLink must be rejected")
-	api.withRequestLease("lease-3", false, api.rollbackTransaction, { transactionId = "tx-bulk-pkg" })
-end
-
-do
-	local itemChangedCallbacks = {}
-	local itemChangedSignal = {
-		Connect = function(_, cb)
-			itemChangedCallbacks[cb] = true
-			return { Disconnect = function() itemChangedCallbacks[cb] = nil end }
-		end,
-		Fire = function(_, inst, prop)
-			for cb in pairs(table.clone(itemChangedCallbacks)) do
-				cb(inst, prop)
-			end
-		end,
-	}
-	local exportEvents = {}
-	local trackedSource = fs.readFile("tools/plugin_ws_bridge/BridgeStudioChanges.module.luau"):gsub("\r\n", "\n")
-	local realGame = roblox.Instance.new("DataModel")
-	local workspace = realGame:GetService("Workspace")
-	local part = roblox.Instance.new("Part")
-	part.Name = "BulkObserved"
-	part.Transparency = 0
-	part.Parent = workspace
-
-	local fakeWorkspace = {
-		ClassName = "Workspace",
-		Name = "Workspace",
-		DescendantAdded = { Connect = function() return { Disconnect = function() end } end },
-		DescendantRemoving = { Connect = function() return { Disconnect = function() end } end },
-		Changed = { Connect = function() return { Disconnect = function() end } end },
-		GetChildren = function() return { part } end,
-		GetDescendants = function() return { part } end,
-		GetFullName = function() return "Workspace" end,
-	}
-	local fakeGame = {
-		ItemChanged = itemChangedSignal,
-		GetService = function(_, name)
-			if name == "Workspace" then
-				return fakeWorkspace
-			end
-			if name == "CollectionService" then
-				return {
-					GetTags = function() return {} end,
-					GetInstanceAddedSignal = function() return { Connect = function() return { Disconnect = function() end } end } end,
-					GetInstanceRemovedSignal = function() return { Connect = function() return { Disconnect = function() end } end } end,
-				}
-			end
-			if name == "RunService" then
-				return { Heartbeat = { Connect = function() return { Disconnect = function() end } end } }
-			end
-			if name == "EncodingService" then
-				return {
-					Base64Encode = function(_, b) return buffer.fromstring(base64Encode(b)) end,
-					Base64Decode = function(_, b) return base64Decode(b) end,
-				}
-			end
-			if name == "HttpService" then
-				return {
-					GenerateGUID = function() return "00000000-0000-0000-0000-000000000000" end,
-					JSONEncode = function(_, v) return tostring(v) end,
-				}
-			end
-			if name == "ScriptEditorService" then
-				return {
-					GetScriptDocuments = function() return {} end,
-					FindScriptDocument = function() return nil end,
-					TextDocumentDidChange = { Connect = function() return { Disconnect = function() end } end },
-					TextDocumentDidOpen = { Connect = function() return { Disconnect = function() end } end },
-					TextDocumentDidClose = { Connect = function() return { Disconnect = function() end } end },
-				}
-			end
-			if name == "ChangeHistoryService" then
-				return {
-					TryBeginRecording = function() return nil end,
-					FinishRecording = function() end,
-				}
-			end
-			if name == "Selection" then
-				return {
-					Get = function() return {} end,
-					Set = function() end,
-				}
-			end
-			return realGame:GetService(name)
-		end,
-	}
-
-	local modules: { [string]: any } = {
-		RbxDom = {
-			findCanonicalPropertyDescriptor = function() return nil end,
-			getContentPropertyAliases = function() return {} end,
-			getPropertyNames = function() return { "Transparency", "Reflectance" } end,
-		},
-	}
-	local env: { [string]: any } = {
-		game = fakeGame,
-		Enum = roblox.Enum,
-		Instance = {
-			new = function(className: string)
-				if className == "BindableEvent" then
-					return {
-						Event = { Connect = function() return { Disconnect = function() end } end },
-						Fire = function() end,
-						Destroy = function() end,
-					}
-				end
-				return roblox.Instance.new(className)
-			end,
-		},
-		Vector3 = roblox.Vector3,
-		CFrame = roblox.CFrame,
-		Color3 = roblox.Color3,
-		script = { Parent = setmetatable({}, { __index = function(_, name) return name end }) },
-		os = os,
-		task = {
-			delay = function() end,
-			defer = function(fn) fn() end,
-		},
-	}
-	local function loadModule(name: string)
-		if modules[name] then return modules[name] end
-		local source = fs.readFile("tools/plugin_ws_bridge/" .. name .. ".module.luau"):gsub("\r\n", "\n")
-		modules[name] = luau.load(source, { environment = env, debugName = name })()
-		return modules[name]
+for _, allowed in { false, true } do
+	local h = sync()
+	local model = make("Model", h.workspace, { Name = "PkgModel" })
+	make("PackageLink", model, { Name = "PackageLink" })
+	local inside = make("Part", model, { Name = "Inside", Transparency = 0 })
+	local call = transaction(h.api, "tx-bulk-pkg")
+	local ok, result = pcall(
+		bulk,
+		call,
+		tree({ "PkgModel", "Model", "Inside", "Part" }, { { 0, 1, 0, 1 }, { 1, 1, 2, 3 } }),
+		{ column("Transparency", "f32_const", { 2 }, 0.5) },
+		{ hasPackageTargets = allowed or nil }
+	)
+	if allowed then
+		assert(ok and result.ok == true and result.propertyUpdated == 1 and result.verified == 1, "bulk patch with hasPackageTargets must edit package descendant")
+		assert(near(inside.Transparency, 0.5), "package descendant property not updated")
+		local commit = call("commitTransaction")
+		assert(commit.ok == true and commit.state == "committed", "package bulk commit failed")
+	else
+		assert(not ok and string.find(tostring(result), "PackageLink", 1, true), "PackageLink must be rejected")
+		call("rollbackTransaction")
 	end
-	env.require = loadModule
-	local StudioChanges = luau.load(trackedSource, { environment = env, debugName = "BridgeStudioChanges" })()
-	local tracker = StudioChanges.create({
-		LUA_SOURCE_CLASS = { Script = true, LocalScript = true, ModuleScript = true },
-		bridgeRuntimeId = "bulk-test-tracker",
-		loadPendingStudioChanges = function() return nil end,
-		savePendingStudioChanges = function() return nil end,
-	}, { Workspace = true })
-	tracker.observeExports(function() return true end, function(inst, prop)
-		table.insert(exportEvents, inst.Name .. "." .. tostring(prop))
+end
+
+do
+	local w = world({ names = { "Transparency", "Reflectance" } })
+	local observed = make("Part", w.real:GetService("Workspace"), { Name = "BulkObserved", Transparency = 0 })
+	w.roots.Workspace = service("Workspace", nil, { observed })
+	local tracker = track(w, { Workspace = true })
+	local seen = {}
+	tracker.observeExports(always, function(instance, property)
+		table.insert(seen, instance.Name .. "." .. tostring(property))
 	end)
 
-	local expected = { Transparency = { [part] = 0.5 } }
+	local expected = { Transparency = { [observed] = 0.5 } }
 	tracker.setBulkExpectedProperties(expected)
-	part.Transparency = 0.5
-	itemChangedSignal:Fire(part, "Transparency")
-	assert(#exportEvents == 0, "expected bulk write must be suppressed in ItemChanged fast path")
-	assert(expected.Transparency[part] == nil, "matched bulk expectation must be consumed")
+	observed.Transparency = 0.5
+	w.itemChanged.fire(observed, "Transparency")
+	assert(#seen == 0, "expected bulk write must be suppressed in ItemChanged fast path")
+	assert(expected.Transparency[observed] == nil, "matched bulk expectation must be consumed")
 
-	part.Reflectance = 0.25
-	itemChangedSignal:Fire(part, "Reflectance")
-	assert(#exportEvents == 1 and exportEvents[1] == "BulkObserved.Reflectance", "outside property edit must not be suppressed")
+	observed.Reflectance = 0.25
+	w.itemChanged.fire(observed, "Reflectance")
+	assert(#seen == 1 and seen[1] == "BulkObserved.Reflectance", "outside property edit must not be suppressed")
 
-	expected.Transparency[part] = 0.25
-	part.Transparency = 0.9
-	itemChangedSignal:Fire(part, "Transparency")
-	assert(#exportEvents == 2 and exportEvents[2] == "BulkObserved.Transparency", "outside value mismatch must not be suppressed")
+	expected.Transparency[observed] = 0.25
+	observed.Transparency = 0.9
+	w.itemChanged.fire(observed, "Transparency")
+	assert(#seen == 2 and seen[2] == "BulkObserved.Transparency", "outside value mismatch must not be suppressed")
 
 	tracker.setBulkExpectedProperties(nil)
 	tracker.stop()
 end
 
-
-local function buildReviewHarness(opts: { [string]: any }?)
-	opts = opts or {}
-	local realGame = roblox.Instance.new("DataModel")
-	local workspace = opts.workspace or realGame:GetService("Workspace")
-	local serverStorage = opts.serverStorage or realGame:GetService("ServerStorage")
-	local structureGen = opts.structureGen or { Workspace = 0, ServerStorage = 0 }
-	local terrainDigest = opts.terrainDigest
-	local activeBulkExpected = nil
-	local activeBulkWrite = nil
-	local fakeGame = {
-		GetService = function(_, name)
-			if name == "Workspace" then
-				return workspace
-			end
-			if name == "ServerStorage" then
-				return serverStorage
-			end
-			if name == "EncodingService" then
-				return {
-					Base64Encode = function(_, b) return buffer.fromstring(base64Encode(b)) end,
-					Base64Decode = function(_, b) return base64Decode(b) end,
-				}
-			end
-			if name == "HttpService" then
-				return {
-					GenerateGUID = function() return "00000000-0000-0000-0000-000000000000" end,
-					JSONEncode = function(_, v) return tostring(v) end,
-				}
-			end
-			if name == "ScriptEditorService" then
-				return {
-					FindScriptDocument = function() return nil end,
-					GetScriptDocuments = function() return {} end,
-				}
-			end
-			if name == "RunService" then
-				return { Heartbeat = { Wait = function() end } }
-			end
-			if name == "CollectionService" then
-				return {
-					GetTags = function() return {} end,
-					HasTag = function() return false end,
-					AddTag = function() end,
-					RemoveTag = function() end,
-				}
-			end
-			if name == "ChangeHistoryService" then
-				return {
-					TryBeginRecording = function(_, recName) return recName end,
-					FinishRecording = function() end,
-				}
-			end
-			if name == "SerializationService" then
-				return {}
-			end
-			if name == "Selection" then
-				return { Get = function() return {} end, Set = function() end }
-			end
-			return realGame:GetService(name)
-		end,
-	}
-	local env: { [string]: any } = {
-		game = fakeGame,
-		Enum = roblox.Enum,
-		Instance = {
-			new = function(className: string)
-				if className == "BindableEvent" then
-					return {
-						Event = { Connect = function() return { Disconnect = function() end } end },
-						Fire = function() end,
-						Destroy = function() end,
-					}
-				end
-				return roblox.Instance.new(className)
-			end,
-		},
-		Vector3 = roblox.Vector3,
-		CFrame = roblox.CFrame,
-		Color3 = roblox.Color3,
-		script = { Parent = setmetatable({}, { __index = function(_, name) return name end }) },
-		os = opts.os or os,
-		task = opts.task or {
-			delay = function() end,
-			defer = function(fn) fn() end,
-		},
-	}
-	local modules: { [string]: any } = {
-		RbxDom = {
-			findCanonicalPropertyDescriptor = function() return nil end,
-			getContentPropertyAliases = function() return {} end,
-		},
-	}
-	local function loadModule(name: string)
-		if modules[name] then return modules[name] end
-		local source = fs.readFile("tools/plugin_ws_bridge/" .. name .. ".module.luau"):gsub("\r\n", "\n")
-		modules[name] = luau.load(source, { environment = env, debugName = name })()
-		return modules[name]
-	end
-	env.require = loadModule
-	local EditorSync = loadModule("BridgeEditorSync")
-	local stats = {
-		requests = 0, lastMs = 0, lastAtUnix = 0, lastOk = true,
-		propertyUpdated = 0, attributeUpdated = 0, noops = 0, errors = 0,
-		sourceCreated = 0, sourceUpdated = 0, sourceDeleted = 0,
-		instanceCreated = 0, instanceReplaced = 0, instanceDeleted = 0,
-	}
-	local ctx = {
-		stats = stats,
-		allowedServices = { Workspace = true, ServerStorage = true },
-		maxChangesPerRequest = 5000,
-		runtimeId = "bulk-review-session",
-		serializeValue = function(v) return v end,
-		assertSessionOwnership = function() end,
-		captureSessionOwnership = function() return 1 end,
-		currentSessionOwnership = function() return 1 end,
-		withSessionOwnership = function(_, fn) return fn() end,
-		studioChangeGeneration = function() return 0 end,
-		nativeExportGeneration = function() return 0 end,
-		structureGeneration = function(svc) return structureGen[svc] or 0 end,
-		captureTerrainProof = if terrainDigest ~= nil then function() return terrainDigest end else nil,
-		attributeObservation = function() return { active = true, generation = 0 } end,
-		beginStudioChangeJournal = function() end,
-		drainStudioChangeJournal = function() return {} end,
-		retireStudioChangeJournal = function() end,
-		expireStudioChangeJournal = function() end,
-		finishStudioChangeJournal = function() return {} end,
-		finishEditorTransactionExpectation = function() end,
-		invalidateService = function() end,
-		beginStudioChangeSuppression = function() end,
-		endStudioChangeSuppression = function() end,
-		expectParentChange = function() end,
-		expectPropertyEvent = function() end,
-		expectAttributeEvent = function() end,
-		cancelExpectedEvent = function() end,
-		samplePropertyChange = function() end,
-		beginNativeImportObservations = function() end,
-		finishNativeImportObservations = function() return {} end,
-		updateStatus = function() end,
-		setBulkExpectedProperties = function(expected, active)
-			activeBulkExpected = expected
-			activeBulkWrite = active
-		end,
-		noteBulkExportChange = function() end,
-		afterBridgeExclusiveIdle = function(fn) fn() end,
-	}
-	return EditorSync.create(ctx), workspace, serverStorage, structureGen, function()
-		return activeBulkExpected, activeBulkWrite
-	end
-end
-
 do
-	local api, workspace, _, structureGen = buildReviewHarness()
-	local folder = roblox.Instance.new("Folder")
-	folder.Name = "Sibs"
-	folder.Parent = workspace
-	local p1 = roblox.Instance.new("Part")
-	p1.Name = "Part"
-	p1.Transparency = 0
-	p1.Parent = folder
-	local p2 = roblox.Instance.new("Part")
-	p2.Name = "Part"
-	p2.Transparency = 0
-	p2.Parent = folder
-	local p3 = roblox.Instance.new("Part")
-	p3.Name = "Part"
-	p3.Transparency = 0
-	p3.Parent = folder
+	local h = sync({})
+	local folder = make("Folder", h.workspace, { Name = "Sibs" })
+	local p1 = make("Part", folder, { Name = "Part", Transparency = 0 })
+	local p2 = make("Part", folder, { Name = "Part", Transparency = 0 })
+	local p3 = make("Part", folder, { Name = "Part", Transparency = 0 })
 
-	local n5ItemChanged: { (any, any) -> () } = {}
-	local n5WsProxy: any = setmetatable({}, {
-		__index = function(_, k)
-			if k == "DescendantAdded" or k == "DescendantRemoving" or k == "AttributeChanged" or k == "Changed" then
-				return { Connect = function() return { Disconnect = function() end } end }
+	local stubs = {
+		DescendantAdded = quiet,
+		DescendantRemoving = quiet,
+		AttributeChanged = quiet,
+		Changed = quiet,
+		GetAttributes = empty,
+		GetChildren = empty,
+		GetDescendants = empty,
+		IsDescendantOf = always,
+		GetDebugId = function()
+			return "dbg-n5-ws"
+		end,
+	}
+	local proxy: any = setmetatable({}, {
+		__index = function(_, key)
+			local stub = stubs[key]
+			if stub ~= nil then
+				return stub
 			end
-			if k == "GetAttributes" then return function() return {} end end
-			if k == "GetDebugId" then return function() return "dbg-n5-ws" end end
-			if k == "GetChildren" then return function() return {} end end
-			if k == "GetDescendants" then return function() return {} end end
-			if k == "IsDescendantOf" then return function() return true end end
-			return (workspace :: any)[k]
+			return h.workspace[key]
 		end,
 	})
-	local n5FakeGame: any = {
-		ItemChanged = {
-			Connect = function(_, cb)
-				n5ItemChanged[#n5ItemChanged + 1] = cb
-				return { Disconnect = function() end }
-			end,
-		},
-		GetService = function(_, name: string)
-			if name == "Workspace" then return n5WsProxy end
-			if name == "CollectionService" then
-				return {
-					GetAllTags = function() return {} end,
-					GetTagged = function() return {} end,
-					GetTags = function() return {} end,
-					TagAdded = { Connect = function() return { Disconnect = function() end } end },
-					TagRemoved = { Connect = function() return { Disconnect = function() end } end },
-					GetInstanceAddedSignal = function() return { Connect = function() return { Disconnect = function() end } end } end,
-					GetInstanceRemovedSignal = function() return { Connect = function() return { Disconnect = function() end } end } end,
-				}
-			end
-			if name == "RunService" then
-				return { Heartbeat = { Connect = function() return { Disconnect = function() end } end } }
-			end
-			if name == "ScriptEditorService" then
-				return {
-					GetScriptDocuments = function() return {} end,
-					FindScriptDocument = function() return nil end,
-					TextDocumentDidChange = { Connect = function() return { Disconnect = function() end } end },
-					TextDocumentDidOpen = { Connect = function() return { Disconnect = function() end } end },
-					TextDocumentDidClose = { Connect = function() return { Disconnect = function() end } end },
-				}
-			end
-			if name == "ChangeHistoryService" then
-				return {
-					TryBeginRecording = function() return nil end,
-					FinishRecording = function() end,
-				}
-			end
-			if name == "Selection" then
-				return {
-					Get = function() return {} end,
-					Set = function() end,
-				}
-			end
-			return { GetChildren = function() return {} end, GetDescendants = function() return {} end }
+	local w = world({
+		roots = { Workspace = proxy },
+		stub = true,
+		names = { "Name", "Parent", "Transparency" },
+		dataType = "String",
+		isInstance = function(value)
+			return value == proxy
 		end,
-	}
-	local n5Env: { [string]: any } = {
-		game = n5FakeGame,
-		typeof = function(v: any)
-			if v == n5WsProxy then return "Instance" end
-			return typeof(v)
-		end,
-		Enum = roblox.Enum,
-		Instance = {
-			new = function(className: string)
-				if className == "BindableEvent" then
-					return {
-						Event = { Connect = function() return { Disconnect = function() end } end },
-						Fire = function() end,
-						Destroy = function() end,
-					}
-				end
-				return roblox.Instance.new(className)
-			end,
-		},
-		Vector3 = roblox.Vector3,
-		CFrame = roblox.CFrame,
-		Color3 = roblox.Color3,
-		script = { Parent = setmetatable({}, { __index = function(_, name) return name end }) },
-		os = os,
-		task = { delay = function() end, defer = function(fn) fn() end },
-	}
-	local n5Modules: { [string]: any } = {
-		RbxDom = {
-			findCanonicalPropertyDescriptor = function(_, propName)
-				return { name = propName, scriptability = "ReadWrite", dataType = "String" }
-			end,
-			getContentPropertyAliases = function() return {} end,
-			getPropertyNames = function() return { "Name", "Parent", "Transparency" } end,
-		},
-	}
-	local function loadN5(name: string)
-		if n5Modules[name] then return n5Modules[name] end
-		local src = fs.readFile("tools/plugin_ws_bridge/" .. name .. ".module.luau"):gsub("\r\n", "\n")
-		n5Modules[name] = luau.load(src, { environment = n5Env, debugName = name })()
-		return n5Modules[name]
-	end
-	n5Env.require = loadN5
-	local n5Tracker = loadN5("BridgeStudioChanges").create({
-		LUA_SOURCE_CLASS = { Script = true, LocalScript = true, ModuleScript = true },
-		bridgeRole = "edit",
-		bridgeRuntimeId = "n5-rename-tracker",
-		shouldIgnoreInstance = function() return false end,
-		invalidateRuntimeExportCache = function() end,
-		loadPendingStudioChanges = function() return nil end,
-		savePendingStudioChanges = function() return nil end,
-	}, { Workspace = true })
-	local prSource = fs.readFile("tools/plugin_ws_bridge/BridgePluginRuntime.module.luau"):gsub("\r\n", "\n")
-	local prFirst = assert(prSource:find("local nativeStructureGenerationByService:", 1, true))
-	local prLast = assert(prSource:find("function Config.updateStatusText()", prFirst, true))
-	local prConfig = {
-		studioChanges = setmetatable({
-			trackedServiceRoot = function(inst: any)
-				if inst == workspace or (typeof(inst) == "Instance" and inst:IsDescendantOf(workspace)) then
-					return workspace
-				end
-				return n5Tracker.trackedServiceRoot(inst)
-			end,
-		}, { __index = n5Tracker }),
-	}
-	local prGetStructureGen = luau.load(
-		prSource:sub(prFirst, prLast - 1)
-			.. "\nreturn function(svc) return nativeStructureGenerationByService[svc] end",
+	})
+	local tracker = track(w, { Workspace = true }, EDITING)
+	local source = string.gsub(fs.readFile(ROOT .. "BridgePluginRuntime.module.luau"), "\r\n", "\n")
+	local first = assert(string.find(source, "local nativeStructureGenerationByService:", 1, true))
+	local last = assert(string.find(source, "function Config.updateStatusText()", first, true))
+	local generation = luau.load(
+		string.sub(source, first, last - 1) .. "\nreturn function(svc) return nativeStructureGenerationByService[svc] end",
 		{
+			debugName = "BridgePluginRuntime-N5",
 			environment = {
-				Config = prConfig,
+				Config = {
+					studioChanges = setmetatable({
+						trackedServiceRoot = function(instance: any)
+							if instance == h.workspace or (typeof(instance) == "Instance" and instance:IsDescendantOf(h.workspace)) then
+								return h.workspace
+							end
+							return tracker.trackedServiceRoot(instance)
+						end,
+					}, { __index = tracker }),
+				},
 				PropertySchemaModule = {
 					makeExportPropertyFilter = function()
-						return function(_, propName: string)
-							return propName == "Name" or propName == "Parent" or propName == "Archivable"
+						return function(_, name: string)
+							return name == "Name" or name == "Parent" or name == "Archivable"
 						end
 					end,
 				},
 				ALLOWED_SERVICES = { Workspace = true },
-				game = setmetatable({
+				game = {
 					GetService = function(_, name: string)
-						if name == "Workspace" then return workspace end
-						return n5FakeGame:GetService(name)
+						return if name == "Workspace" then h.workspace else w.game:GetService(name)
 					end,
-				}, {}),
-				typeof = function(v: any)
-					if v == n5WsProxy then return "Instance" end
-					return typeof(v)
-				end,
-				includeExportInstance = function() return true end,
-				string = string,
-				tostring = tostring,
-				pairs = pairs,
-				type = type,
+				},
+				typeof = w.env.typeof,
+				includeExportInstance = always,
 			},
-			debugName = "BridgePluginRuntime-N5",
 		}
 	)()
-	n5Tracker.getState({ start = true, trackingGuardId = "n5-guard", services = { "Workspace" }, syncbackProperties = true })
-	local function syncN5StructureGen()
-		structureGen.Workspace = prGetStructureGen("Workspace")
+	start(tracker, "n5-guard", WS, { "syncbackProperties" })
+	h.generation.Workspace = generation("Workspace")
+
+	local function push(id: string, value: number)
+		local call = transaction(h.api, id)
+		local result = bulk(
+			call,
+			tree({ "Sibs", "Folder", "Part" }, { { 0, 1, 0, 1 }, { 1, 2, 2, 2 } }, "sibs-only-p2"),
+			{ column("Transparency", "f32_const", { 2 }, value) }
+		)
+		call("commitTransaction")
+		return result
 	end
-	syncN5StructureGen()
+	assert(push("tx-rename-1", 0.25).treeCacheHit ~= true, "first push must populate cache")
+	assert(near(p2.Transparency, 0.25), "Part[2] before rename must target p2")
+	assert(push("tx-rename-hit", 0.4).treeCacheHit == true, "unchanged second push with same cacheKey must hit persistentBulkTreeCache")
+	assert(near(p2.Transparency, 0.4), "same-key cache hit must resolve p2")
 
-	local stringsB64 = base64Encode(buffer.fromstring("Sibs\0Folder\0Part"))
-	local nodesOnlyP2 = packNodes({ { 0, 1, 0, 1 }, { 1, 2, 2, 2 } })
-	api.withRequestLease("l-rename-1", false, api.beginTransaction, {
-		transactionId = "tx-rename-1",
-		services = { "Workspace" },
-		hasBulkPropertyPatches = true,
-	})
-	local r1 = api.withRequestLease("l-rename-1", false, api.applyBulkProperties, {
-		transactionId = "tx-rename-1",
-		service = "Workspace",
-		tree = {
-			strings = stringsB64,
-			stringCount = 3,
-			nodeOffset = 0,
-			nodeCount = 2,
-			totalNodes = 2,
-			cacheKey = "sibs-only-p2",
-			nodes = nodesOnlyP2,
-		},
-		columns = {
-			{ propertyName = "Transparency", encoding = "f32_const", count = 1, rows = packU32({ 2 }), value = 0.25 },
-		},
-	})
-	assert(r1.treeCacheHit ~= true, "first push must populate cache")
-	assert(math.abs(p2.Transparency - 0.25) < 1e-5, "Part[2] before rename must target p2")
-	api.withRequestLease("l-rename-1", false, api.commitTransaction, { transactionId = "tx-rename-1" })
-
-	api.withRequestLease("l-rename-hit", false, api.beginTransaction, {
-		transactionId = "tx-rename-hit",
-		services = { "Workspace" },
-		hasBulkPropertyPatches = true,
-	})
-	local rHit = api.withRequestLease("l-rename-hit", false, api.applyBulkProperties, {
-		transactionId = "tx-rename-hit",
-		service = "Workspace",
-		tree = {
-			strings = stringsB64,
-			stringCount = 3,
-			nodeOffset = 0,
-			nodeCount = 2,
-			totalNodes = 2,
-			cacheKey = "sibs-only-p2",
-			nodes = nodesOnlyP2,
-		},
-		columns = {
-			{ propertyName = "Transparency", encoding = "f32_const", count = 1, rows = packU32({ 2 }), value = 0.4 },
-		},
-	})
-	assert(rHit.treeCacheHit == true, "unchanged second push with same cacheKey must hit persistentBulkTreeCache")
-	assert(math.abs(p2.Transparency - 0.4) < 1e-5, "same-key cache hit must resolve p2")
-	api.withRequestLease("l-rename-hit", false, api.commitTransaction, { transactionId = "tx-rename-hit" })
-
-	local genBeforeRename = prGetStructureGen("Workspace")
+	local before = generation("Workspace")
 	p1.Name = "Renamed"
-	for _, cb in ipairs(table.clone(n5ItemChanged)) do
-		cb(p1, "Name")
-	end
-	syncN5StructureGen()
-	assert(structureGen.Workspace > genBeforeRename, "N5: ItemChanged(Name) through real BridgePluginRuntime must bump nativeStructureGenerationByService")
-
-	api.withRequestLease("l-rename-2", false, api.beginTransaction, {
-		transactionId = "tx-rename-2",
-		services = { "Workspace" },
-		hasBulkPropertyPatches = true,
-	})
-	local r2 = api.withRequestLease("l-rename-2", false, api.applyBulkProperties, {
-		transactionId = "tx-rename-2",
-		service = "Workspace",
-		tree = {
-			strings = stringsB64,
-			stringCount = 3,
-			nodeOffset = 0,
-			nodeCount = 2,
-			totalNodes = 2,
-			cacheKey = "sibs-only-p2",
-			nodes = nodesOnlyP2,
-		},
-		columns = {
-			{ propertyName = "Transparency", encoding = "f32_const", count = 1, rows = packU32({ 2 }), value = 0.75 },
-		},
-	})
-	assert(r2.treeCacheHit ~= true, "N5: rename must invalidate persistentBulkTreeCache even for same cacheKey and same totalNodes")
-	api.withRequestLease("l-rename-2", false, api.commitTransaction, { transactionId = "tx-rename-2" })
-	assert(math.abs(p3.Transparency - 0.75) < 1e-5, "N5: Part[2] after rename must target p3")
-	assert(math.abs(p2.Transparency - 0.4) < 1e-5, "N5: p2 (now Part[1]) must stay untouched at 0.4")
-	n5Tracker.stop()
+	w.itemChanged.fire(p1, "Name")
+	h.generation.Workspace = generation("Workspace")
+	assert(h.generation.Workspace > before, "N5: ItemChanged(Name) through real BridgePluginRuntime must bump nativeStructureGenerationByService")
+	assert(push("tx-rename-2", 0.75).treeCacheHit ~= true, "N5: rename must invalidate persistentBulkTreeCache even for same cacheKey and same totalNodes")
+	assert(near(p3.Transparency, 0.75), "N5: Part[2] after rename must target p3")
+	assert(near(p2.Transparency, 0.4), "N5: p2 (now Part[1]) must stay untouched at 0.4")
+	tracker.stop()
 end
 
 do
-	local function makeFakePart(name: string, parent: any, initialTransparency: number, rejectWrite: boolean)
-		local props: { [string]: any } = {
-			Name = name,
-			ClassName = "Part",
-			Parent = parent,
-			Transparency = initialTransparency,
-		}
-		local obj: any
-		obj = setmetatable({}, {
-			__index = function(_, k)
-				if k == 1 then return obj end
-				if k == "GetChildren" then return function() return {} end end
-				if k == "GetFullName" then return function() return "Workspace." .. props.Name end end
-				if k == "IsA" then return function(_, c) return c == "Part" or c == "BasePart" end end
-				if k == "IsDescendantOf" then return function(_, p) return p == props.Parent end end
-				return props[k]
-			end,
-			__newindex = function(_, k, v)
-				if k == "Transparency" and rejectWrite then
-					return -- Studio did not retain
-				end
-				props[k] = v
-			end,
-		})
-		return obj
+	local ws = root({})
+	for i, rejects in { false, true } do
+		ws.children[i] = fake({ Name = "P" .. i, ClassName = "Part", Parent = ws, Transparency = i / 10 }, nil, function(props, key, value)
+			if not (rejects and key == "Transparency") then
+				props[key] = value
+			end
+		end)
 	end
-	local children = {}
-	local fakeWs: any = {
-		Name = "Workspace",
-		ClassName = "Workspace",
-		GetChildren = function() return children end,
-		FindFirstChildOfClass = function() return nil end,
-		GetFullName = function() return "Workspace" end,
-	}
-	local goodPart = makeFakePart("P1", fakeWs, 0.1, false)
-	local badPart = makeFakePart("P2", fakeWs, 0.2, true)
-	table.insert(children, goodPart)
-	table.insert(children, badPart)
-
-	local api = buildReviewHarness({ workspace = fakeWs })
-	api.withRequestLease("l-mid", false, api.beginTransaction, {
-		transactionId = "tx-mid",
-		services = { "Workspace" },
-		hasBulkPropertyPatches = true,
-	})
-	local stringsB64 = base64Encode(buffer.fromstring("P1\0Part\0P2"))
-	local ok, err = pcall(api.withRequestLease, "l-mid", false, api.applyBulkProperties, {
-		transactionId = "tx-mid",
-		service = "Workspace",
-		tree = {
-			strings = stringsB64,
-			stringCount = 3,
-			nodeOffset = 0,
-			nodeCount = 2,
-			totalNodes = 2,
-			nodes = packNodes({ { 0, 1, 0, 1 }, { 0, 1, 2, 1 } }),
-		},
-		columns = {
-			{ propertyName = "Transparency", encoding = "f32_const", count = 2, rows = packU32({ 1, 2 }), value = 0.8 },
-		},
-	})
-	assert(not ok and string.find(tostring(err), "did not retain", 1, true) ~= nil, "expected retention failure mid-column")
-	assert(math.abs(goodPart.Transparency - 0.8) < 1e-5, "P1 was written before P2 failed")
-	local rb = api.withRequestLease("l-mid", false, api.rollbackTransaction, { transactionId = "tx-mid" })
-	assert(rb.ok == true and rb.state == "rolledBack")
-	assert(math.abs(goodPart.Transparency - 0.1) < 1e-5, "P1 must be restored by rollback after mid-column error")
+	local good = ws.children[1]
+	local call = transaction(sync({ workspace = ws }).api, "tx-mid")
+	local ok, err = pcall(
+		bulk,
+		call,
+		tree({ "P1", "Part", "P2" }, { { 0, 1, 0, 1 }, { 0, 1, 2, 1 } }),
+		{ column("Transparency", "f32_const", { 1, 2 }, 0.8) }
+	)
+	assert(not ok and string.find(tostring(err), "did not retain", 1, true), "expected retention failure mid-column")
+	assert(near(good.Transparency, 0.8), "P1 was written before P2 failed")
+	local rolled = call("rollbackTransaction")
+	assert(rolled.ok == true and rolled.state == "rolledBack")
+	assert(near(good.Transparency, 0.1), "P1 must be restored by rollback after mid-column error")
 end
 
 do
-	local function makeTruncatingPart(name: string, parent: any)
-		local props: { [string]: any } = {
-			Name = name,
-			ClassName = "Part",
-			Parent = parent,
-			Color = roblox.Color3.new(0, 0, 0),
-			Size = roblox.Vector3.new(4, 1, 2),
-			CFrame = roblox.CFrame.new(0, 0, 0),
-		}
-		local obj: any
-		obj = setmetatable({}, {
-			__index = function(_, k)
-				if k == 1 then return obj end
-				if k == "GetChildren" then return function() return {} end end
-				if k == "GetFullName" then return function() return "Workspace." .. props.Name end end
-				if k == "IsA" then return function(_, c) return c == "Part" or c == "BasePart" end end
-				if k == "IsDescendantOf" then return function(_, p) return p == props.Parent end end
-				return props[k]
-			end,
-			__newindex = function(_, k, v)
-				if k == "Color" then
-					props.Color = roblox.Color3.new(
-						math.floor(v.R * 255) / 255,
-						math.floor(v.G * 255) / 255,
-						math.floor(v.B * 255) / 255
-					)
-				else
-					props[k] = v
-				end
-			end,
-		})
-		return obj
-	end
-	local children = {}
-	local fakeWs: any = {
-		Name = "Workspace",
-		ClassName = "Workspace",
-		GetChildren = function() return children end,
-		FindFirstChildOfClass = function() return nil end,
-		GetFullName = function() return "Workspace" end,
-	}
-	local bp = makeTruncatingPart("BytePart", fakeWs)
-	local light = roblox.Instance.new("PointLight")
-	light.Name = "FloatLight"
-	light.Color = roblox.Color3.new(0.5, 0.5, 0.5)
-	table.insert(children, bp)
-	table.insert(children, light)
-
-	local api = buildReviewHarness({ workspace = fakeWs })
-	api.withRequestLease("l-eq", false, api.beginTransaction, {
-		transactionId = "tx-eq",
-		services = { "Workspace" },
-		hasBulkPropertyPatches = true,
+	local ws = root({})
+	ws.children[1] = fake({
+		Name = "BytePart",
+		ClassName = "Part",
+		Parent = ws,
+		Color = roblox.Color3.new(0, 0, 0),
+		Size = roblox.Vector3.new(4, 1, 2),
+		CFrame = roblox.CFrame.new(0, 0, 0),
+	}, nil, byteColor)
+	ws.children[2] = make("PointLight", nil, { Name = "FloatLight", Color = roblox.Color3.new(0.5, 0.5, 0.5) })
+	local call = transaction(sync({ workspace = ws }).api, "tx-eq")
+	local c, s = math.cos(5e-5), math.sin(5e-5)
+	local result = bulk(call, tree({ "BytePart", "Part", "FloatLight", "PointLight" }, { { 0, 1, 0, 1 }, { 0, 1, 2, 3 } }), {
+		column("Color", "color3", { 1, 2 }, { { 0.5, 0.5, 0.5 }, { 0.50005, 0.5, 0.5 } }),
+		column("Size", "vector3", { 1 }, { { 4.00005, 1, 2 } }),
+		column("CFrame", "cframe", { 1 }, { 0, 0, 0, c, -s, 0, s, c, 0, 0, 0, 1 }),
 	})
-	local stringsB64 = base64Encode(buffer.fromstring("BytePart\0Part\0FloatLight\0PointLight"))
-	local cfBuf = buffer.create(48)
-	local angle = 5e-5
-	local c, s = math.cos(angle), math.sin(angle)
-	local comps = { 0, 0, 0, c, -s, 0, s, c, 0, 0, 0, 1 }
-	for i, v in ipairs(comps) do
-		buffer.writef32(cfBuf, (i - 1) * 4, v)
-	end
-	local res = api.withRequestLease("l-eq", false, api.applyBulkProperties, {
-		transactionId = "tx-eq",
-		service = "Workspace",
-		tree = {
-			strings = stringsB64,
-			stringCount = 4,
-			nodeOffset = 0,
-			nodeCount = 2,
-			totalNodes = 2,
-			nodes = packNodes({ { 0, 1, 0, 1 }, { 0, 1, 2, 3 } }),
-		},
-		columns = {
-			{ propertyName = "Color", encoding = "color3", count = 2, rows = packU32({ 1, 2 }), values = packVec3({ { 0.5, 0.5, 0.5 }, { 0.50005, 0.5, 0.5 } }) },
-			{ propertyName = "Size", encoding = "vector3", count = 1, rows = packU32({ 1 }), values = packVec3({ { 4.00005, 1, 2 } }) },
-			{ propertyName = "CFrame", encoding = "cframe", count = 1, rows = packU32({ 1 }), values = base64Encode(cfBuf) },
-		},
-	})
-	assert(res.ok == true and res.verified == 4 and res.propertyUpdated == 4, "all 4 edits (byte color, sub-1e-4 float color, sub-1e-4 size, sub-1e-4 rotation) must be written & verified")
-	assert(res.exactRetained == false, "byte-truncated BasePart.Color=0.5 must mark exactRetained=false")
-	api.withRequestLease("l-eq", false, api.commitTransaction, { transactionId = "tx-eq" })
+	assert(result.ok == true and result.verified == 4 and result.propertyUpdated == 4, "all 4 edits (byte color, sub-1e-4 float color, sub-1e-4 size, sub-1e-4 rotation) must be written & verified")
+	assert(result.exactRetained == false, "byte-truncated BasePart.Color=0.5 must mark exactRetained=false")
+	call("commitTransaction")
 end
 
 do
-	local api, workspace = buildReviewHarness()
-	local part = roblox.Instance.new("Part")
-	part.Name = "BigAttrPart"
-	part:SetAttribute("BigId", 4023948573)
-	part.Parent = workspace
-
-	api.withRequestLease("l-attr5", false, api.beginTransaction, {
-		transactionId = "tx-attr5",
-		services = { "Workspace" },
-		hasBulkPropertyPatches = true,
+	local h = sync({})
+	local big = make("Part", h.workspace, { Name = "BigAttrPart" })
+	big:SetAttribute("BigId", 4023948573)
+	local call = transaction(h.api, "tx-attr5")
+	local result = bulk(call, tree({ "BigAttrPart", "Part" }, { { 0, 1, 0, 1 } }), {
+		column("BigId", "indexed", { 1 }, 4023948571, "attribute"),
 	})
-	local stringsB64 = base64Encode(buffer.fromstring("BigAttrPart\0Part"))
-	local res = api.withRequestLease("l-attr5", false, api.applyBulkProperties, {
-		transactionId = "tx-attr5",
-		service = "Workspace",
-		tree = {
-			strings = stringsB64,
-			stringCount = 2,
-			nodeOffset = 0,
-			nodeCount = 1,
-			totalNodes = 1,
-			nodes = packNodes({ { 0, 1, 0, 1 } }),
-		},
-		columns = {
-			{
-				kind = "attribute",
-				propertyName = "BigId",
-				encoding = "indexed",
-				count = 1,
-				rows = packU32({ 1 }),
-				palette = { 4023948571 },
-				indices = packU32({ 0 }),
-			},
-		},
-	})
-	assert(res.ok == true and res.propertyUpdated == 1 and res.noops == 0, "4023948573 vs 4023948571 must not match as noop")
-	assert(part:GetAttribute("BigId") == 4023948571, "exact attribute integer must be written")
-	api.withRequestLease("l-attr5", false, api.commitTransaction, { transactionId = "tx-attr5" })
+	assert(result.ok == true and result.propertyUpdated == 1 and result.noops == 0, "4023948573 vs 4023948571 must not match as noop")
+	assert(big:GetAttribute("BigId") == 4023948571, "exact attribute integer must be written")
+	call("commitTransaction")
 end
 
 do
-	local part = roblox.Instance.new("Part")
-	part.Name = "Leaf"
-	part.Size = roblox.Vector3.new(8, 2, 4)
-	local model: any
-	model = {
+	local leaf = make("Part", nil, { Name = "Leaf", Size = roblox.Vector3.new(8, 2, 4) })
+	local model: any = {
 		Name = "ScaledModel",
 		ClassName = "Model",
 		WorldPivot = roblox.CFrame.new(10, 0, 0),
-		PrimaryPart = nil,
-		GetScale = function() return 2 end,
-		GetChildren = function() return { part } end,
-		GetFullName = function() return "Workspace.ScaledModel" end,
+		GetScale = function()
+			return 2
+		end,
+		GetChildren = function()
+			return { leaf }
+		end,
+		GetFullName = function()
+			return "Workspace.ScaledModel"
+		end,
 	}
 	model[1] = model
-	local fakeWs: any = {
-		Name = "Workspace",
-		ClassName = "Workspace",
-		GetChildren = function() return { model } end,
-		FindFirstChildOfClass = function() return nil end,
-		GetFullName = function() return "Workspace" end,
-	}
-	local api = buildReviewHarness({ workspace = fakeWs })
-	api.withRequestLease("l-scale", false, api.beginTransaction, {
-		transactionId = "tx-scale",
-		services = { "Workspace" },
-		hasBulkPropertyPatches = true,
+	local call = transaction(sync({ workspace = root({ model }) }).api, "tx-scale")
+	local result = bulk(call, tree({ "ScaledModel", "Model", "Leaf", "Part" }, { { 0, 1, 0, 1 }, { 1, 1, 2, 3 } }), {
+		column("Scale", "f32_const", { 1 }, 1.0, "assert_model_scale"),
+		column("Size", "vector3", { 2 }, { { 4, 1, 2 } }),
 	})
-	local stringsB64 = base64Encode(buffer.fromstring("ScaledModel\0Model\0Leaf\0Part"))
-	local res = api.withRequestLease("l-scale", false, api.applyBulkProperties, {
-		transactionId = "tx-scale",
-		service = "Workspace",
-		tree = {
-			strings = stringsB64,
-			stringCount = 4,
-			nodeOffset = 0,
-			nodeCount = 2,
-			totalNodes = 2,
-			nodes = packNodes({ { 0, 1, 0, 1 }, { 1, 1, 2, 3 } }),
-		},
-		columns = {
-			{ kind = "assert_model_scale", propertyName = "Scale", encoding = "f32_const", count = 1, rows = packU32({ 1 }), value = 1.0 },
-			{ propertyName = "Size", encoding = "vector3", count = 1, rows = packU32({ 2 }), values = packVec3({ { 4, 1, 2 } }) },
-		},
-	})
-	assert(res.fallbackFullCapture == true and res.fallbackReason == "model_scale", "Model scale mismatch must fall back")
-	assert(part.Size == roblox.Vector3.new(8, 2, 4), "assert_model_scale fallback must happen before mutating parts")
-	api.withRequestLease("l-scale", false, api.rollbackTransaction, { transactionId = "tx-scale" })
+	assert(result.fallbackFullCapture == true and result.fallbackReason == "model_scale", "Model scale mismatch must fall back")
+	assert(leaf.Size == roblox.Vector3.new(8, 2, 4), "assert_model_scale fallback must happen before mutating parts")
+	call("rollbackTransaction")
 end
 
 do
 	local attrs: { [string]: any } = { RBX_Engine = 1, User = "old", NanMetric = 0 / 0 }
-	local fakePart: any
-	local fakeWs: any
-	fakePart = setmetatable({}, {
-		__index = function(_, k)
-			if k == 1 then return fakePart end
-			if k == "Name" then return "AttrPart" end
-			if k == "ClassName" then return "Part" end
-			if k == "Parent" then return fakeWs end
-			if k == "GetChildren" then return function() return {} end end
-			if k == "GetFullName" then return function() return "Workspace.AttrPart" end end
-			if k == "GetAttribute" then return function(_, ak) return attrs[ak] end end
-			if k == "GetAttributes" then return function() return table.clone(attrs) end end
-			if k == "SetAttribute" then
-				return function(_, ak, av)
-					if string.sub(tostring(ak), 1, 4) == "RBX_" then
-						error("cannot write RBX_ attribute: " .. tostring(ak))
-					end
-					attrs[ak] = av
-				end
-			end
-			return nil
-		end,
-	})
-	fakeWs = {
-		Name = "Workspace",
-		ClassName = "Workspace",
-		GetChildren = function() return { fakePart } end,
-		FindFirstChildOfClass = function() return nil end,
-		GetFullName = function() return "Workspace" end,
-	}
-	local api = buildReviewHarness({ workspace = fakeWs })
-	api.withRequestLease("l-rbx", false, api.beginTransaction, {
-		transactionId = "tx-rbx",
-		services = { "Workspace" },
-		hasBulkPropertyPatches = true,
-	})
-	local stringsB64 = base64Encode(buffer.fromstring("AttrPart\0Part"))
-	local res = api.withRequestLease("l-rbx", false, api.applyBulkProperties, {
-		transactionId = "tx-rbx",
-		service = "Workspace",
-		returnOldValues = true,
-		tree = {
-			strings = stringsB64,
-			stringCount = 2,
-			nodeOffset = 0,
-			nodeCount = 1,
-			totalNodes = 1,
-			nodes = packNodes({ { 0, 1, 0, 1 } }),
-		},
-		columns = {
-			{ kind = "attribute", propertyName = "RBX_Engine", encoding = "indexed", count = 1, rows = packU32({ 1 }), palette = { 2 }, indices = packU32({ 0 }) },
-			{ kind = "attribute", propertyName = "NanMetric", encoding = "indexed", count = 1, rows = packU32({ 1 }), palette = { 42 }, indices = packU32({ 0 }) },
-			{ kind = "attributes_replace", propertyName = "@attributes", encoding = "indexed", count = 1, rows = packU32({ 1 }), palette = { { User = "new", NanMetric = 42, RBX_Other = 9 } }, indices = packU32({ 0 }) },
-		},
-	})
-	assert(res.ok == true and attrs.RBX_Engine == 1 and attrs.RBX_Other == nil and attrs.User == "new" and attrs.NanMetric == 42)
-	local rb = api.withRequestLease("l-rbx", false, api.rollbackTransaction, { transactionId = "tx-rbx" })
-	assert(rb.ok == true and attrs.RBX_Engine == 1 and attrs.User == "old" and attrs.NanMetric ~= attrs.NanMetric, "rollback must skip RBX_ and restore NaN/User")
+	local ws = root({})
+	ws.children[1] = fake({ Name = "AttrPart", ClassName = "Part", Parent = ws }, tracked("dbg-attr", attrs, function(key, value)
+		assert(string.sub(tostring(key), 1, 4) ~= "RBX_", "cannot write RBX_ attribute: " .. tostring(key))
+		attrs[key] = value
+	end))
+	local call = transaction(sync({ workspace = ws }).api, "tx-rbx")
+	local result = bulk(call, tree({ "AttrPart", "Part" }, { { 0, 1, 0, 1 } }), {
+		column("RBX_Engine", "indexed", { 1 }, 2, "attribute"),
+		column("NanMetric", "indexed", { 1 }, 42, "attribute"),
+		column("@attributes", "indexed", { 1 }, { User = "new", NanMetric = 42, RBX_Other = 9 }, "attributes_replace"),
+	}, { returnOldValues = true })
+	assert(result.ok == true and attrs.RBX_Engine == 1 and attrs.RBX_Other == nil and attrs.User == "new" and attrs.NanMetric == 42)
+	local rolled = call("rollbackTransaction")
+	assert(rolled.ok == true and attrs.RBX_Engine == 1 and attrs.User == "old" and attrs.NanMetric ~= attrs.NanMetric, "rollback must skip RBX_ and restore NaN/User")
 end
 
 do
-	local api, workspace, serverStorage = buildReviewHarness({ terrainDigest = "actual-digest" })
-	local ssPart = roblox.Instance.new("Part")
-	ssPart.Name = "SSPart"
-	ssPart.Transparency = 0.2
-	ssPart.Parent = serverStorage
-	local wsPart = roblox.Instance.new("Part")
-	wsPart.Name = "WSPart"
-	wsPart.Transparency = 0.3
-	wsPart.Parent = workspace
-
-	api.withRequestLease("l-terr8", false, api.beginTransaction, {
-		transactionId = "tx-terr8",
-		services = { "ServerStorage", "Workspace" },
-		hasBulkPropertyPatches = true,
-	})
-	api.withRequestLease("l-terr8", false, api.applyBulkProperties, {
-		transactionId = "tx-terr8",
-		service = "ServerStorage",
-		tree = {
-			strings = base64Encode(buffer.fromstring("SSPart\0Part")),
-			stringCount = 2,
-			nodeOffset = 0,
-			nodeCount = 1,
-			totalNodes = 1,
-			nodes = packNodes({ { 0, 1, 0, 1 } }),
-		},
-		columns = {
-			{ propertyName = "Transparency", encoding = "f32_const", count = 1, rows = packU32({ 1 }), value = 0.9 },
-		},
-	})
-	assert(math.abs(ssPart.Transparency - 0.9) < 1e-5)
-	local wsRes = api.withRequestLease("l-terr8", false, api.applyBulkProperties, {
-		transactionId = "tx-terr8",
-		service = "Workspace",
-		expectedTerrainDigest = "different-digest",
-		tree = {
-			strings = base64Encode(buffer.fromstring("WSPart\0Part")),
-			stringCount = 2,
-			nodeOffset = 0,
-			nodeCount = 1,
-			totalNodes = 1,
-			nodes = packNodes({ { 0, 1, 0, 1 } }),
-		},
-		columns = {
-			{ propertyName = "Transparency", encoding = "f32_const", count = 1, rows = packU32({ 1 }), value = 0.8 },
-		},
-	})
-	assert(wsRes.fallbackFullCapture == true and wsRes.fallbackReason == "terrain_digest")
-	local rb = api.withRequestLease("l-terr8", false, api.rollbackTransaction, { transactionId = "tx-terr8" })
-	assert(rb.ok == true and rb.state == "rolledBack")
-	assert(math.abs(ssPart.Transparency - 0.2) < 1e-5, "ServerStorage mutation must still roll back after Workspace terrain fallback")
+	local h = sync({ terrain = "actual-digest" })
+	local stored = make("Part", h.storage, { Name = "SSPart", Transparency = 0.2 })
+	make("Part", h.workspace, { Name = "WSPart", Transparency = 0.3 })
+	local call = transaction(h.api, "tx-terr8", { "ServerStorage", "Workspace" })
+	bulk(call, tree({ "SSPart", "Part" }, { { 0, 1, 0, 1 } }), { column("Transparency", "f32_const", { 1 }, 0.9) }, { service = "ServerStorage" })
+	assert(near(stored.Transparency, 0.9))
+	local result = bulk(
+		call,
+		tree({ "WSPart", "Part" }, { { 0, 1, 0, 1 } }),
+		{ column("Transparency", "f32_const", { 1 }, 0.8) },
+		{ expectedTerrainDigest = "different-digest" }
+	)
+	assert(result.fallbackFullCapture == true and result.fallbackReason == "terrain_digest")
+	local rolled = call("rollbackTransaction")
+	assert(rolled.ok == true and rolled.state == "rolledBack")
+	assert(near(stored.Transparency, 0.2), "ServerStorage mutation must still roll back after Workspace terrain fallback")
 end
 
-
-
-
 do
-	local function makeColorInst(name: string, className: string, parent: any, colorProp: string, isBasePart: boolean)
-		local props: { [string]: any } = {
-			Name = name,
-			ClassName = className,
-			Parent = parent,
-			[colorProp] = roblox.Color3.fromRGB(100, 100, 100),
-		}
-		local obj: any
-		obj = setmetatable({}, {
-			__index = function(_, k)
-				if k == 1 then return obj end
-				if k == "GetChildren" then return function() return {} end end
-				if k == "GetFullName" then return function() return "Workspace." .. props.Name end end
-				if k == "IsA" then return function(_, c) return c == className or (isBasePart and c == "BasePart") end end
-				if k == "IsDescendantOf" then return function() return true end end
-				return props[k]
-			end,
-			__newindex = function(_, k, v)
-				if isBasePart and k == "Color" then
-					props.Color = roblox.Color3.new(
-						math.floor(v.R * 255 + 1e-4) / 255,
-						math.floor(v.G * 255 + 1e-4) / 255,
-						math.floor(v.B * 255 + 1e-4) / 255
-					)
-				else
-					props[k] = v
-				end
-			end,
-		})
-		return obj
+	local ws = root({})
+	local grey = roblox.Color3.fromRGB(100, 100, 100)
+	local step = { 101 / 255, 100 / 255, 100 / 255 }
+	local target = { _type = "Color3", r = step[1], g = step[2], b = step[3] }
+	local kinds = { { "StepPart", "Part", "Color" }, { "StepDecal", "Decal", "Color3" }, { "StepLight", "PointLight", "Color" }, { "StepLabel", "TextLabel", "TextColor3" } }
+	local changes = {}
+	local function red(i: number): number
+		return math.round(ws.children[i][kinds[i][3]].R * 255)
 	end
-	local fakeChildren = {}
-	local fakeWs: any = {
-		Name = "Workspace",
-		ClassName = "Workspace",
-		GetChildren = function() return fakeChildren end,
-		FindFirstChild = function(_, name)
-			for _, child in ipairs(fakeChildren) do
-				if child.Name == name then return child end
-			end
-			return nil
-		end,
-		FindFirstChildOfClass = function() return nil end,
-		GetFullName = function() return "Workspace" end,
-	}
-	local part = makeColorInst("StepPart", "Part", fakeWs, "Color", true)
-	local decal = makeColorInst("StepDecal", "Decal", fakeWs, "Color3", false)
-	local light = makeColorInst("StepLight", "PointLight", fakeWs, "Color", false)
-	local label = makeColorInst("StepLabel", "TextLabel", fakeWs, "TextColor3", false)
-	fakeChildren[1] = part
-	fakeChildren[2] = decal
-	fakeChildren[3] = light
-	fakeChildren[4] = label
+	for i, kind in kinds do
+		ws.children[i] = fake({ Name = kind[1], ClassName = kind[2], Parent = ws, [kind[3]] = grey }, { IsDescendantOf = always }, byteColor)
+		changes[i] = change(kind[1], kind[2], { [kind[3]] = target })
+	end
+	local api = sync({ workspace = ws }).api
 
-	local api = buildReviewHarness({ workspace = fakeWs })
-	api.withRequestLease("l-p2-inst", false, api.beginTransaction, {
-		transactionId = "tx-p2-inst",
-		services = { "Workspace" },
-	})
-	local targetColor = { _type = "Color3", r = 101 / 255, g = 100 / 255, b = 100 / 255 }
-	local instRes = api.withRequestLease("l-p2-inst", false, api.applyChanges, {
-		transactionId = "tx-p2-inst",
-		services = { "Workspace" },
-		propertyChanges = {
-			{ service = "Workspace", pathSegments = { "Workspace", "StepPart" }, pathOrdinals = { 1, 1 }, className = "Part", properties = { Color = targetColor } },
-			{ service = "Workspace", pathSegments = { "Workspace", "StepDecal" }, pathOrdinals = { 1, 1 }, className = "Decal", properties = { Color3 = targetColor } },
-			{ service = "Workspace", pathSegments = { "Workspace", "StepLight" }, pathOrdinals = { 1, 1 }, className = "PointLight", properties = { Color = targetColor } },
-			{ service = "Workspace", pathSegments = { "Workspace", "StepLabel" }, pathOrdinals = { 1, 1 }, className = "TextLabel", properties = { TextColor3 = targetColor } },
-		},
-	})
-	assert(instRes.propertyUpdated == 4 and instRes.noops == 0, `P2: per-instance 100/255->101/255 must update all 4 (got updated={instRes.propertyUpdated}, noops={instRes.noops}, errors={tostring(instRes.errors)}, detail={tostring(instRes.error or (instRes.errorDetails and instRes.errorDetails[1] and (instRes.errorDetails[1].error or instRes.errorDetails[1].message)))})`)
-	assert(math.round(part.Color.R * 255) == 101, "P2: per-instance write must move Part.Color to 101/255")
-	assert(math.round(decal.Color3.R * 255) == 101, "P2: per-instance write must move Decal.Color3 to 101/255")
-	assert(math.round(light.Color.R * 255) == 101, "P2: per-instance write must move PointLight.Color to 101/255")
-	assert(math.round(label.TextColor3.R * 255) == 101, "P2: per-instance write must move TextLabel.TextColor3 to 101/255")
-	api.withRequestLease("l-p2-inst", false, api.commitTransaction, { transactionId = "tx-p2-inst" })
-	part.Color = roblox.Color3.fromRGB(100, 100, 100)
-	decal.Color3 = roblox.Color3.fromRGB(100, 100, 100)
-	light.Color = roblox.Color3.fromRGB(100, 100, 100)
-	label.TextColor3 = roblox.Color3.fromRGB(100, 100, 100)
+	local call = transaction(api, "tx-p2-inst", nil, true)
+	local single = call("applyChanges", { services = { "Workspace" }, propertyChanges = changes })
+	assert(single.propertyUpdated == 4 and single.noops == 0, `P2: per-instance 100/255->101/255 must update all 4 (got updated={single.propertyUpdated}, noops={single.noops}, errors={tostring(single.errors)})`)
+	for i, kind in kinds do
+		assert(red(i) == 101, `P2: per-instance write must move {kind[2]}.{kind[3]} to 101/255`)
+		ws.children[i][kind[3]] = grey
+	end
+	call("commitTransaction")
 
-	local stringsB64 = base64Encode(buffer.fromstring("StepPart\0Part\0StepDecal\0Decal\0StepLight\0PointLight\0StepLabel\0TextLabel"))
-	api.withRequestLease("l-p2-bulk", false, api.beginTransaction, {
-		transactionId = "tx-p2-bulk",
-		services = { "Workspace" },
-		hasBulkPropertyPatches = true,
+	call = transaction(api, "tx-p2-bulk")
+	local strings = { "StepPart", "Part", "StepDecal", "Decal", "StepLight", "PointLight", "StepLabel", "TextLabel" }
+	local mass = bulk(call, tree(strings, { { 0, 1, 0, 1 }, { 0, 1, 2, 3 }, { 0, 1, 4, 5 }, { 0, 1, 6, 7 } }), {
+		column("Color", "color3", { 1, 3 }, { step, step }),
+		column("Color3", "color3", { 2 }, { step }),
+		column("TextColor3", "color3", { 4 }, { step }),
 	})
-	local bulkRes = api.withRequestLease("l-p2-bulk", false, api.applyBulkProperties, {
-		transactionId = "tx-p2-bulk",
-		service = "Workspace",
-		tree = {
-			strings = stringsB64,
-			stringCount = 8,
-			nodeOffset = 0,
-			nodeCount = 4,
-			totalNodes = 4,
-			nodes = packNodes({ { 0, 1, 0, 1 }, { 0, 1, 2, 3 }, { 0, 1, 4, 5 }, { 0, 1, 6, 7 } }),
-		},
-		columns = {
-			{ propertyName = "Color", encoding = "color3", count = 2, rows = packU32({ 1, 3 }), values = packVec3({ { 101 / 255, 100 / 255, 100 / 255 }, { 101 / 255, 100 / 255, 100 / 255 } }) },
-			{ propertyName = "Color3", encoding = "color3", count = 1, rows = packU32({ 2 }), values = packVec3({ { 101 / 255, 100 / 255, 100 / 255 } }) },
-			{ propertyName = "TextColor3", encoding = "color3", count = 1, rows = packU32({ 4 }), values = packVec3({ { 101 / 255, 100 / 255, 100 / 255 } }) },
-		},
-	})
-	assert(bulkRes.propertyUpdated == 4, "P2: bulk 100/255->101/255 must update all 4")
-	local rb = api.withRequestLease("l-p2-bulk", false, api.rollbackTransaction, { transactionId = "tx-p2-bulk" })
-	assert(rb.ok == true and rb.state == "rolledBack")
-	assert(math.round(part.Color.R * 255) == 100, "P2: bulk rollback must restore Part.Color to 100/255")
-	assert(math.round(decal.Color3.R * 255) == 100, "P2: bulk rollback must restore Decal.Color3 to 100/255")
-	assert(math.round(light.Color.R * 255) == 100, "P2: bulk rollback must restore PointLight.Color to 100/255")
-	assert(math.round(label.TextColor3.R * 255) == 100, "P2: bulk rollback must restore TextLabel.TextColor3 to 100/255")
-end
-
-
-do
-	local api, workspace = buildHarness()
-	local model = roblox.Instance.new("Model")
-	model.Name = "EditablePkg"
-	model.Parent = workspace
-	local link = roblox.Instance.new("PackageLink")
-	link.Name = "PackageLink"
-	link.Parent = model
-	local part = roblox.Instance.new("Part")
-	part.Name = "Inside"
-	part.Transparency = 0
-	part.Parent = model
-
-	api.withRequestLease("lease-pkg-ok", false, api.beginTransaction, {
-		transactionId = "tx-bulk-pkg-ok",
-		services = { "Workspace" },
-		hasBulkPropertyPatches = true,
-	})
-	local stringsB64 = base64Encode(buffer.fromstring("EditablePkg\0Model\0Inside\0Part"))
-	local res = api.withRequestLease("lease-pkg-ok", false, api.applyBulkProperties, {
-		transactionId = "tx-bulk-pkg-ok",
-		service = "Workspace",
-		hasPackageTargets = true,
-		tree = {
-			strings = stringsB64,
-			stringCount = 4,
-			nodeOffset = 0,
-			nodeCount = 2,
-			totalNodes = 2,
-			nodes = packNodes({ { 0, 1, 0, 1 }, { 1, 1, 2, 3 } }),
-		},
-		columns = {
-			{
-				propertyName = "Transparency",
-				encoding = "f32_const",
-				count = 1,
-				rows = packU32({ 2 }),
-				value = 0.5,
-			},
-		},
-	})
-	assert(res.ok == true and res.propertyUpdated == 1 and res.verified == 1, "bulk patch with hasPackageTargets must edit package descendant")
-	assert(math.abs(part.Transparency - 0.5) < 1e-5, "package descendant property not updated")
-	local commit = api.withRequestLease("lease-pkg-ok", false, api.commitTransaction, {
-		transactionId = "tx-bulk-pkg-ok",
-	})
-	assert(commit.ok == true and commit.state == "committed", "package bulk commit failed")
+	assert(mass.propertyUpdated == 4, "P2: bulk 100/255->101/255 must update all 4")
+	local rolled = call("rollbackTransaction")
+	assert(rolled.ok == true and rolled.state == "rolledBack")
+	for i, kind in kinds do
+		assert(red(i) == 100, `P2: bulk rollback must restore {kind[2]}.{kind[3]} to 100/255`)
+	end
 end
 
 do
-	local props: { [string]: any } = {
+	local ws = root({})
+	local union = fake({
 		Name = "Solid",
 		ClassName = "UnionOperation",
+		Parent = ws,
 		CollisionFidelity = roblox.Enum.CollisionFidelity.Default,
-	}
-	local fakeWs: any
-	local union: any
-	union = setmetatable({}, {
-		__index = function(_, k)
-			if k == 1 then return union end
-			if k == "Parent" then return fakeWs end
-			if k == "GetChildren" then return function() return {} end end
-			if k == "GetFullName" then return function() return "Workspace.Solid" end end
-			if k == "IsA" then return function(_, c) return c == "UnionOperation" or c == "TriangleMeshPart" or c == "BasePart" end end
-			if k == "IsDescendantOf" then return function() return true end end
-			return props[k]
-		end,
-		__newindex = function(_, k, v)
-			props[k] = v
-		end,
-	})
-	fakeWs = {
-		Name = "Workspace",
-		ClassName = "Workspace",
-		GetChildren = function() return { union } end,
-		FindFirstChild = function(_, name) return if name == "Solid" then union else nil end,
-		FindFirstChildOfClass = function() return nil end,
-		GetFullName = function() return "Workspace" end,
-	}
-	local api = buildReviewHarness({ workspace = fakeWs })
-	api.withRequestLease("lease-solid-cf", false, api.beginTransaction, {
-		transactionId = "tx-solid-cf",
-		services = { "Workspace" },
-	})
-	local verifyRes = api.withRequestLease("lease-solid-cf", false, api.applyChanges, {
-		transactionId = "tx-solid-cf",
-		services = { "Workspace" },
-		verifyOnly = true,
-		propertyChanges = {
-			{
-				service = "Workspace",
-				pathSegments = { "Workspace", "Solid" },
-				pathOrdinals = { 1, 1 },
-				className = "UnionOperation",
-				properties = {
+	}, { IsDescendantOf = always })
+	ws.children[1] = union
+	local call = transaction(sync({ workspace = ws }).api, "tx-solid-cf", nil, true)
+	local function apply(verifyOnly: boolean?)
+		return call("applyChanges", {
+			services = { "Workspace" },
+			verifyOnly = verifyOnly,
+			propertyChanges = {
+				change("Solid", "UnionOperation", {
 					CollisionFidelity = { _type = "EnumItem", enumType = "Enum.CollisionFidelity", name = "Box" },
-				},
+				}),
 			},
-		},
-	})
-	assert(
-		#(verifyRes.verifyMismatches or {}) == 1,
-		`P4: UnionOperation Default vs Box must report a verify mismatch (got mismatches={tostring(verifyRes.verifyMismatches and #verifyRes.verifyMismatches)})`
-	)
-	local applyRes = api.withRequestLease("lease-solid-cf", false, api.applyChanges, {
-		transactionId = "tx-solid-cf",
-		services = { "Workspace" },
-		propertyChanges = {
-			{
-				service = "Workspace",
-				pathSegments = { "Workspace", "Solid" },
-				pathOrdinals = { 1, 1 },
-				className = "UnionOperation",
-				properties = {
-					CollisionFidelity = { _type = "EnumItem", enumType = "Enum.CollisionFidelity", name = "Box" },
-				},
-			},
-		},
-	})
-	assert(applyRes.propertyUpdated == 1 and applyRes.noops == 0, `P4: Default -> Box on UnionOperation must be written, not treated as a no-op (updated={tostring(applyRes.propertyUpdated)} noops={tostring(applyRes.noops)} errors={tostring(applyRes.errors)} detail={tostring(applyRes.error or (applyRes.errorDetails and applyRes.errorDetails[1] and (applyRes.errorDetails[1].error or applyRes.errorDetails[1].message)))})`)
+		})
+	end
+	assert(#(apply(true).verifyMismatches or {}) == 1, "P4: UnionOperation Default vs Box must report a verify mismatch")
+	local applied = apply()
+	assert(applied.propertyUpdated == 1 and applied.noops == 0, `P4: Default -> Box on UnionOperation must be written, not treated as a no-op (updated={tostring(applied.propertyUpdated)} noops={tostring(applied.noops)} errors={tostring(applied.errors)})`)
 	assert(union.CollisionFidelity == roblox.Enum.CollisionFidelity.Box, "P4: UnionOperation.CollisionFidelity must become Box")
-	api.withRequestLease("lease-solid-cf", false, api.commitTransaction, {
-		transactionId = "tx-solid-cf",
-	})
+	call("commitTransaction")
 end
 
 do
-	local itemChangedCbs: { (any, any) -> () } = {}
-	local notifyChangedCbs: { (any) -> () } = {}
-	local relayNotify: any = nil
-	local coupledProps: { [string]: any } = { Name = "CoupledPart", ClassName = "Part", Transparency = 0, Reflectance = 0, Archivable = true }
-	local attrMap: { [string]: any } = { A = 1, B = 1, C = 1 }
-	local fakeWs: any
-	local coupledPart: any
-	local attrPart: any
-	coupledPart = setmetatable({}, {
-		__index = function(_, k)
-			if k == 1 then return coupledPart end
-			if k == "Parent" then return fakeWs end
-			if k == "GetChildren" then return function() return {} end end
-			if k == "GetDescendants" then return function() return {} end end
-			if k == "GetFullName" then return function() return "Workspace.CoupledPart" end end
-			if k == "GetDebugId" then return function() return "dbg-coupled" end end
-			if k == "GetAttributes" then return function() return {} end end
-			if k == "GetAttribute" then return function() return nil end end
-			if k == "IsA" then return function(_, c) return c == "Part" or c == "BasePart" end end
-			if k == "IsDescendantOf" then return function(_, a) return a == fakeWs or a == fakeWs.Parent end end
-			if k == "AttributeChanged" then return { Connect = function() return { Disconnect = function() end } end } end
-			return coupledProps[k]
-		end,
-		__newindex = function(_, k, v)
-			coupledProps[k] = v
-			for _, cb in ipairs(table.clone(itemChangedCbs)) do
-				cb(coupledPart, k)
-			end
-			if k == "Transparency" then
-				coupledProps.Reflectance = 0.77
-				for _, cb in ipairs(table.clone(itemChangedCbs)) do
-					cb(coupledPart, "Reflectance")
-				end
-			end
-		end,
-	})
-	attrPart = setmetatable({}, {
-		__index = function(_, k)
-			if k == 1 then return attrPart end
-			if k == "Name" then return "AttrPart" end
-			if k == "ClassName" then return "Part" end
-			if k == "Archivable" then return true end
-			if k == "Parent" then return fakeWs end
-			if k == "GetChildren" then return function() return {} end end
-			if k == "GetDescendants" then return function() return {} end end
-			if k == "GetFullName" then return function() return "Workspace.AttrPart" end end
-			if k == "GetDebugId" then return function() return "dbg-attr" end end
-			if k == "GetAttributes" then return function() return table.clone(attrMap) end end
-			if k == "GetAttribute" then return function(_, ak) return attrMap[ak] end end
-			if k == "SetAttribute" then
-				return function(_, ak, av)
-					attrMap[ak] = av
-					if ak == "A" then
-						attrMap.B = 99
-					end
-				end
-			end
-			if k == "IsA" then return function(_, c) return c == "Part" or c == "BasePart" end end
-			if k == "IsDescendantOf" then return function(_, a) return a == fakeWs or a == fakeWs.Parent end end
-			if k == "AttributeChanged" then return { Connect = function() return { Disconnect = function() end } end } end
-			return nil
-		end,
-	})
-	local wsKids = { coupledPart, attrPart }
-	fakeWs = {
-		Name = "Workspace",
-		ClassName = "Workspace",
+	local w = world({ fakes = WS, names = { "Transparency", "Reflectance" }, dataType = "Float32" })
+	local ws = w.roots.Workspace
+	local coupled: any
+	local unsignalled = tracked("dbg-coupled")
+	unsignalled.Changed = nil
+	coupled = fake({
+		Name = "CoupledPart",
+		ClassName = "Part",
+		Parent = ws,
+		Transparency = 0,
+		Reflectance = 0,
 		Archivable = true,
-		GetChildren = function() return wsKids end,
-		GetDescendants = function() return wsKids end,
-		FindFirstChildOfClass = function() return nil end,
-		GetFullName = function() return "Workspace" end,
-		GetDebugId = function() return "dbg-ws" end,
-		IsDescendantOf = function(_, a) return a == fakeWs.Parent end,
-		IsA = function(_, c) return c == "Workspace" end,
-		DescendantAdded = { Connect = function() return { Disconnect = function() end } end },
-		DescendantRemoving = { Connect = function() return { Disconnect = function() end } end },
-		AttributeChanged = { Connect = function() return { Disconnect = function() end } end },
-		Changed = { Connect = function() return { Disconnect = function() end } end },
-		GetAttributes = function() return {} end,
-	}
-	local fakeCoreGui = {
-		Name = "CoreGui",
-		ClassName = "CoreGui",
-		GetChildren = function() return {} end,
-	}
-	local fakeGame: any = {
-		ItemChanged = {
-			Connect = function(_, cb)
-				itemChangedCbs[#itemChangedCbs + 1] = cb
-				return {
-					Disconnect = function()
-						for idx, fn in ipairs(itemChangedCbs) do
-							if fn == cb then
-								table.remove(itemChangedCbs, idx)
-								break
-							end
-						end
-					end,
-				}
-			end,
-		},
-		GetService = function(_, name: string)
-			if name == "Workspace" then return fakeWs end
-			if name == "CoreGui" then return fakeCoreGui end
-			if name == "HttpService" then return { GenerateGUID = function() return "p3p5-guid" end } end
-			if name == "RunService" then return { Heartbeat = { Connect = function() return { Disconnect = function() end } end } } end
-			if name == "EncodingService" then
-				return {
-					Base64Encode = function(_, b) return buffer.fromstring(base64Encode(b)) end,
-					Base64Decode = function(_, b) return base64Decode(b) end,
-				}
-			end
-			if name == "CollectionService" then
-				return {
-					GetAllTags = function() return {} end,
-					GetTagged = function() return {} end,
-					GetTags = function() return {} end,
-					TagAdded = { Connect = function() return { Disconnect = function() end } end },
-					TagRemoved = { Connect = function() return { Disconnect = function() end } end },
-					GetInstanceAddedSignal = function() return { Connect = function() return { Disconnect = function() end } end } end,
-					GetInstanceRemovedSignal = function() return { Connect = function() return { Disconnect = function() end } end } end,
-				}
-			end
-			if name == "ScriptEditorService" then
-				return {
-					GetScriptDocuments = function() return {} end,
-					FindScriptDocument = function() return nil end,
-					TextDocumentDidChange = { Connect = function() return { Disconnect = function() end } end },
-					TextDocumentDidOpen = { Connect = function() return { Disconnect = function() end } end },
-					TextDocumentDidClose = { Connect = function() return { Disconnect = function() end } end },
-				}
-			end
-			if name == "ChangeHistoryService" then
-				return {
-					TryBeginRecording = function() return nil end,
-					FinishRecording = function() end,
-				}
-			end
-			if name == "Selection" then
-				return {
-					Get = function() return {} end,
-					Set = function() end,
-				}
-			end
-			return { GetChildren = function() return {} end, GetDescendants = function() return {} end }
-		end,
-	}
-	fakeWs.Parent = fakeGame
-	local p3Env: { [string]: any } = {
-		game = fakeGame,
-		typeof = function(v: any)
-			if v == coupledPart or v == attrPart or v == fakeWs or v == fakeCoreGui then return "Instance" end
-			return typeof(v)
-		end,
-		Enum = roblox.Enum,
-		Instance = {
-			new = function(className: string)
-				if className == "BindableEvent" then
-					return {
-						Event = { Connect = function() return { Disconnect = function() end } end },
-						Fire = function() end,
-						Destroy = function() end,
-					}
-				end
-				if className == "ObjectValue" then
-					local obj: any = {
-						Name = "ObjectValue",
-						Archivable = true,
-						Changed = {
-							Connect = function(_, cb)
-								notifyChangedCbs[#notifyChangedCbs + 1] = cb
-								return { Disconnect = function() end }
-							end,
-						},
-						SetAttribute = function() end,
-						Destroy = function() end,
-					}
-					relayNotify = obj
-					return obj
-				end
-				return roblox.Instance.new(className)
-			end,
-		},
-		Vector3 = roblox.Vector3,
-		Vector2 = roblox.Vector2,
-		CFrame = roblox.CFrame,
-		Color3 = roblox.Color3,
-		UDim = roblox.UDim,
-		UDim2 = roblox.UDim2,
-		BrickColor = roblox.BrickColor,
-		NumberRange = roblox.NumberRange,
-		NumberSequence = roblox.NumberSequence,
-		NumberSequenceKeypoint = roblox.NumberSequenceKeypoint,
-		ColorSequence = roblox.ColorSequence,
-		ColorSequenceKeypoint = roblox.ColorSequenceKeypoint,
-		Rect = roblox.Rect,
-		PhysicalProperties = roblox.PhysicalProperties,
-		Font = roblox.Font,
-		buffer = buffer,
-		bit32 = bit32,
-		script = { Parent = setmetatable({}, { __index = function(_, name) return name end }) },
-		os = os,
-		task = { wait = function() end, delay = function() end, defer = function(fn) fn() end },
-	}
-	local p3Mods: { [string]: any } = {
-		RbxDom = {
-			findCanonicalPropertyDescriptor = function(_, propName)
-				return { name = propName, scriptability = "ReadWrite", dataType = "Float32" }
-			end,
-			getContentPropertyAliases = function() return {} end,
-			getPropertyNames = function() return { "Transparency", "Reflectance" } end,
-			getReferencePropertyNames = function() return {} end,
-		},
-	}
-	local function loadP3(name: string)
-		if p3Mods[name] then return p3Mods[name] end
-		local src = fs.readFile("tools/plugin_ws_bridge/" .. name .. ".module.luau"):gsub("\r\n", "\n")
-		p3Mods[name] = luau.load(src, { environment = p3Env, debugName = name })()
-		return p3Mods[name]
-	end
-	p3Env.require = loadP3
-	local tracker = loadP3("BridgeStudioChanges").create({
-		LUA_SOURCE_CLASS = { Script = true, LocalScript = true, ModuleScript = true },
-		bridgeRole = "edit",
-		bridgeRuntimeId = "p3-p5-real-bulk",
-		shouldIgnoreInstance = function() return false end,
-		invalidateRuntimeExportCache = function() end,
-		loadPendingStudioChanges = function() return nil end,
-		savePendingStudioChanges = function() return nil end,
-	}, { Workspace = true })
-	tracker.getState({
-		start = true,
-		trackingGuardId = "p3p5-guard",
-		services = { "Workspace" },
-		nativeAttributeRelay = true,
-		deferNativeTracking = true,
-		lazyTracking = true,
-		syncbackProperties = true,
-	})
-	assert(relayNotify ~= nil, "P3/P5: relay must be created")
-	for _, cb in ipairs(notifyChangedCbs) do
-		cb(relayNotify)
-	end
-	tracker.getState({
-		start = true,
-		trackingGuardId = "p3p5-guard",
-		services = { "Workspace" },
-		lazyTracking = true,
-	})
-	local syncApi = loadP3("BridgeEditorSync").create({
-		stats = {
-			requests = 0, lastMs = 0, lastAtUnix = 0, lastOk = true,
-			propertyUpdated = 0, attributeUpdated = 0, noops = 0, errors = 0,
-			sourceCreated = 0, sourceUpdated = 0, sourceDeleted = 0,
-			instanceCreated = 0, instanceReplaced = 0, instanceDeleted = 0,
-		},
-		allowedServices = { Workspace = true },
-		maxChangesPerRequest = 5000,
-		runtimeId = "p3-p5-session",
-		assertSessionOwnership = function() end,
-		captureSessionOwnership = function() return 1 end,
-		currentSessionOwnership = function() return 1 end,
-		withSessionOwnership = function(_, fn) return fn() end,
-		studioChangeGeneration = function(s) return tracker.serviceGeneration(s) end,
-		nativeExportGeneration = function() return 0 end,
-		attributeObservation = function() return { active = true, generation = 0 } end,
+	}, unsignalled, function(props, key, value)
+		assert(key ~= "Parent", "P3: a rollback must leave an instance the transaction did not create")
+		props[key] = value
+		w.itemChanged.fire(coupled, key)
+		if key == "Transparency" then
+			props.Reflectance = 0.77
+			w.itemChanged.fire(coupled, "Reflectance")
+		end
+	end)
+	local attrs: { [string]: any } = { A = 1, B = 1, C = 1 }
+	local attributed = fake({ Name = "AttrPart", ClassName = "Part", Parent = ws, Archivable = true }, tracked("dbg-attr", attrs, function(key, value)
+		attrs[key] = value
+		if key == "A" then
+			attrs.B = 99
+		end
+	end))
+	ws.children[1], ws.children[2] = coupled, attributed
+
+	local tracker = track(w, { Workspace = true }, EDITING)
+	relayed(w, tracker, "p3p5-guard", WS, LAZY_RELAY, { "lazyTracking" })
+	local api = editorSync(w, {
+		studioChangeGeneration = tracker.serviceGeneration,
 		beginStudioChangeJournal = tracker.beginChangeJournal,
 		drainStudioChangeJournal = tracker.drainChangeJournal,
 		retireStudioChangeJournal = tracker.retireChangeJournal,
 		expireStudioChangeJournal = tracker.expireChangeJournal,
 		finishStudioChangeJournal = tracker.finishChangeJournal,
-		finishEditorTransactionExpectation = function() end,
-		invalidateService = function() end,
-		beginStudioChangeSuppression = function() end,
-		endStudioChangeSuppression = function() end,
-		expectParentChange = function() end,
-		expectPropertyEvent = function() end,
 		expectAttributeEvent = tracker.expectAttributeEvent,
 		cancelExpectedEvent = tracker.cancelExpectedEvent,
-		samplePropertyChange = function() end,
-		beginNativeImportObservations = function() end,
-		finishNativeImportObservations = function() return {} end,
-		updateStatus = function() end,
 		setBulkExpectedProperties = tracker.setBulkExpectedProperties,
 		setBulkPropertySignalPaused = tracker.setBulkPropertySignalPaused,
 		hasBulkSideEffectObserved = tracker.hasBulkSideEffectObserved,
 		isItemChangedActive = tracker.isItemChangedActive,
-		captureTerrainProof = function() return "terrain-ok" end,
 		noteBulkExportChange = tracker.noteBulkExportChange,
-		structureGeneration = function() return 1 end,
+		captureTerrainProof = function()
+			return "terrain-ok"
+		end,
+		structureGeneration = function()
+			return 1
+		end,
 	})
-
-	local genBeforeP3 = tracker.serviceGeneration("Workspace")
-	local stringsP3 = base64Encode(buffer.fromstring("CoupledPart\0Part\0AttrPart"))
-	syncApi.withRequestLease("l-p3", false, syncApi.beginTransaction, {
-		transactionId = "tx-p3-real",
-		services = { "Workspace" },
-		hasBulkPropertyPatches = true,
-	})
-	local resP3 = syncApi.withRequestLease("l-p3", false, syncApi.applyBulkProperties, {
-		transactionId = "tx-p3-real",
-		service = "Workspace",
-		tree = {
-			strings = stringsP3,
-			stringCount = 3,
-			nodeOffset = 0,
-			nodeCount = 2,
-			totalNodes = 2,
-			nodes = packNodes({ { 0, 1, 0, 1 }, { 0, 1, 2, 1 } }),
-		},
-		columns = {
-			{ propertyName = "Transparency", encoding = "f32_const", count = 1, rows = packU32({ 1 }), value = 0.5 },
-		},
-	})
-	assert(resP3.ok == true and resP3.propertyUpdated == 1, "P3: real bulk Transparency write must succeed")
-	assert(
-		tracker.serviceGeneration("Workspace") > genBeforeP3,
-		"P3: coupled serialized Reflectance fired inside real applyBulkProperties must NOT be suppressed"
-	)
-	local okCommitP3, errCommitP3 = pcall(syncApi.withRequestLease, "l-p3", false, syncApi.commitTransaction, { transactionId = "tx-p3-real" })
-	assert(not okCommitP3 and string.find(tostring(errCommitP3), "Reflectance", 1, true) ~= nil, `P3: commitTransaction must reject coupled Reflectance conflict (got ok={okCommitP3}, err={tostring(errCommitP3)})`)
-	syncApi.withRequestLease("l-p3", false, syncApi.rollbackTransaction, { transactionId = "tx-p3-real" })
-
-	coupledPart.Transparency = 0
-	coupledPart.Reflectance = 0
-	syncApi.withRequestLease("l-p3-inline", false, syncApi.beginTransaction, {
-		transactionId = "tx-p3-inline",
-		services = { "Workspace" },
-		hasBulkPropertyPatches = true,
-	})
-	local resInlineP3 = syncApi.withRequestLease("l-p3-inline", false, syncApi.applyBulkProperties, {
-		transactionId = "tx-p3-inline",
-		service = "Workspace",
-		commit = true,
-		expectedTerrainDigest = "terrain-ok",
-		tree = {
-			strings = stringsP3,
-			stringCount = 3,
-			nodeOffset = 0,
-			nodeCount = 2,
-			totalNodes = 2,
-			nodes = packNodes({ { 0, 1, 0, 1 }, { 0, 1, 2, 1 } }),
-		},
-		columns = {
-			{ propertyName = "Transparency", encoding = "f32_const", count = 1, rows = packU32({ 1 }), value = 0.5 },
-		},
-	})
-	assert(
-		resInlineP3.ok == true and resInlineP3.sideEffectObserved == true and resInlineP3.exactRetained == false,
-		`P3b: commit=true bulk write must flag sideEffectObserved and exactRetained=false (got sideEffect={tostring(resInlineP3.sideEffectObserved)}, exact={tostring(resInlineP3.exactRetained)})`
-	)
-	local okInlineP3, errInlineP3 = pcall(syncApi.withRequestLease, "l-p3-inline", false, syncApi.commitTransaction, { transactionId = "tx-p3-inline" })
-	assert(
-		not okInlineP3 and string.find(tostring(errInlineP3), "Reflectance", 1, true) ~= nil,
-		`P3b: commitTransaction after commit=true bulk write must reject coupled Reflectance conflict (got ok={okInlineP3}, err={tostring(errInlineP3)})`
-	)
-	syncApi.withRequestLease("l-p3-inline", false, syncApi.rollbackTransaction, { transactionId = "tx-p3-inline" })
-
-	syncApi.withRequestLease("l-p5", false, syncApi.beginTransaction, {
-		transactionId = "tx-p5-real",
-		services = { "Workspace" },
-		hasBulkPropertyPatches = true,
-	})
-	local genBeforeP5 = tracker.serviceGeneration("Workspace")
-	local resP5 = syncApi.withRequestLease("l-p5", false, syncApi.applyBulkProperties, {
-		transactionId = "tx-p5-real",
-		service = "Workspace",
-		tree = {
-			strings = stringsP3,
-			stringCount = 3,
-			nodeOffset = 0,
-			nodeCount = 2,
-			totalNodes = 2,
-			nodes = packNodes({ { 0, 1, 0, 1 }, { 0, 1, 2, 1 } }),
-		},
-		columns = {
-			{ kind = "attribute", propertyName = "A", encoding = "indexed", count = 1, rows = packU32({ 2 }), palette = { 2 }, indices = packU32({ 0 }) },
-			{ kind = "attribute", propertyName = "C", encoding = "indexed", count = 1, rows = packU32({ 2 }), palette = { 3 }, indices = packU32({ 0 }) },
-		},
-	})
-	assert(resP5.ok == true and resP5.propertyUpdated == 2, "P5: real bulk attribute columns A and C must both update")
-	for _, cb in ipairs(notifyChangedCbs) do
-		cb(attrPart)
+	local function push(id: string, columns: { any }, extra: { [string]: any }?)
+		local call = transaction(api, id)
+		return call, bulk(call, tree({ "CoupledPart", "Part", "AttrPart" }, { { 0, 1, 0, 1 }, { 0, 1, 2, 1 } }), columns, extra)
 	end
+
+	local before = tracker.serviceGeneration("Workspace")
+	local call, result = push("tx-p3-real", { column("Transparency", "f32_const", { 1 }, 0.5) })
+	assert(result.ok == true and result.propertyUpdated == 1, "P3: real bulk Transparency write must succeed")
+	assert(tracker.serviceGeneration("Workspace") > before, "P3: coupled serialized Reflectance fired inside real applyBulkProperties must NOT be suppressed")
+	local ok, err = pcall(call, "commitTransaction")
+	assert(not ok and string.find(tostring(err), "Reflectance", 1, true), `P3: commitTransaction must reject coupled Reflectance conflict (got ok={ok}, err={tostring(err)})`)
+	call("rollbackTransaction")
+
+	coupled.Transparency = 0
+	coupled.Reflectance = 0
+	call, result = push("tx-p3-inline", { column("Transparency", "f32_const", { 1 }, 0.5) }, { commit = true, expectedTerrainDigest = "terrain-ok" })
 	assert(
-		tracker.serviceGeneration("Workspace") > genBeforeP5,
-		"P5: real applyBulkProperties must not absorb user edit B=99 made between bulk attribute writes A and C"
+		result.ok == true and result.sideEffectObserved == true and result.exactRetained == false,
+		`P3b: commit=true bulk write must flag sideEffectObserved and exactRetained=false (got sideEffect={tostring(result.sideEffectObserved)}, exact={tostring(result.exactRetained)})`
 	)
-	local okCommitP5 = pcall(syncApi.withRequestLease, "l-p5", false, syncApi.commitTransaction, { transactionId = "tx-p5-real" })
-	assert(not okCommitP5, "P5: commitTransaction must reject concurrent user attribute edit B=99")
-	syncApi.withRequestLease("l-p5", false, syncApi.rollbackTransaction, { transactionId = "tx-p5-real" })
+	ok, err = pcall(call, "commitTransaction")
+	assert(not ok and string.find(tostring(err), "Reflectance", 1, true), `P3b: commitTransaction after commit=true bulk write must reject coupled Reflectance conflict (got ok={ok}, err={tostring(err)})`)
+	call("rollbackTransaction")
+
+	before = tracker.serviceGeneration("Workspace")
+	call, result = push("tx-p5-real", {
+		column("A", "indexed", { 2 }, 2, "attribute"),
+		column("C", "indexed", { 2 }, 3, "attribute"),
+	})
+	assert(result.ok == true and result.propertyUpdated == 2, "P5: real bulk attribute columns A and C must both update")
+	w.relayChanged.fire(attributed)
+	assert(tracker.serviceGeneration("Workspace") > before, "P5: real applyBulkProperties must not absorb user edit B=99 made between bulk attribute writes A and C")
+	assert(not pcall(call, "commitTransaction"), "P5: commitTransaction must reject concurrent user attribute edit B=99")
+	call("rollbackTransaction")
 	tracker.stop()
 end
 
 do
-	local function makeTrackerHarness(opts: { onWait: (() -> ())? })
-		local itemChangedCbs: { (any, any) -> () } = {}
-		local notifyChangedCbs: { (any) -> () } = {}
-		local addedCbs: { [string]: { [any]: (any) -> () } } = { Workspace = {}, ReplicatedStorage = {} }
-		local removingCbs: { [string]: { [any]: (any) -> () } } = { Workspace = {}, ReplicatedStorage = {} }
-		local fakeClock = 100.0
-		local relayNotify: any = nil
-		local wsDescs: { any } = {}
-		local repDescs: { any } = {}
-		local fakeWs: any
-		local fakeRep: any
-		local function makeSignal(tbl: { [any]: (any) -> () })
-			return {
-				Connect = function(_, cb)
-					local tok = {}
-					tbl[tok] = cb
-					return { Disconnect = function() tbl[tok] = nil end }
-				end,
-			}
-		end
-		local function makeFakeInst(name: string, parent: any, dbgId: string, attrs: { [string]: any }?)
-			local attrMap = attrs or {}
-			local attrCbs: { [any]: (string) -> () } = {}
-			local parentRef = parent
-			local inst: any
-			inst = setmetatable({
-				_attrCbs = attrCbs,
-				_fireAttr = function(k: string, v: any)
-					attrMap[k] = v
-					for _, cb in pairs(table.clone(attrCbs)) do
-						cb(k)
-					end
-				end,
-			}, {
-				__index = function(_, k)
-					if k == "Name" then return name end
-					if k == "ClassName" then return "Part" end
-					if k == "Archivable" then return true end
-					if k == "Parent" then return parentRef end
-					if k == "GetDebugId" then return function() return dbgId end end
-					if k == "GetChildren" then return function() return {} end end
-					if k == "GetDescendants" then return function() return {} end end
-					if k == "GetFullName" then return function() return (if parentRef then parentRef.Name .. "." else "") .. name end end
-					if k == "GetAttributes" then return function() return table.clone(attrMap) end end
-					if k == "GetTags" then return function() return {} end end
-					if k == "GetAttribute" then return function(_, ak) return attrMap[ak] end end
-					if k == "IsA" then return function(_, c) return c == "Part" or c == "BasePart" end end
-					if k == "IsDescendantOf" then
-						return function(_, ancestor)
-							local cur = parentRef
-							while cur ~= nil do
-								if cur == ancestor then return true end
-								cur = cur.Parent
-							end
-							return false
-						end
-					end
-					if k == "AttributeChanged" then
-						return makeSignal(attrCbs)
-					end
-					return nil
-				end,
-				__newindex = function(_, k, v)
-					if k == "Parent" then
-						parentRef = v
-					end
-				end,
-			})
-			return inst
-		end
-		fakeWs = {
-			Name = "Workspace",
-			ClassName = "Workspace",
-			Archivable = true,
-			GetChildren = function() return wsDescs end,
-			GetDescendants = function() return table.clone(wsDescs) end,
-			GetDebugId = function() return "dbg-ws-root" end,
-			GetFullName = function() return "Workspace" end,
-			GetAttributes = function() return {} end,
-			GetTags = function() return {} end,
-			IsA = function(_, c) return c == "Workspace" end,
-			IsDescendantOf = function(_, a) return a == fakeWs.Parent end,
-			DescendantAdded = makeSignal(addedCbs.Workspace),
-			DescendantRemoving = makeSignal(removingCbs.Workspace),
-			AttributeChanged = { Connect = function() return { Disconnect = function() end } end },
-			Changed = { Connect = function() return { Disconnect = function() end } end },
-		}
-		fakeRep = {
-			Name = "ReplicatedStorage",
-			ClassName = "ReplicatedStorage",
-			Archivable = true,
-			GetChildren = function() return repDescs end,
-			GetDescendants = function() return table.clone(repDescs) end,
-			GetDebugId = function() return "dbg-rep-root" end,
-			GetFullName = function() return "ReplicatedStorage" end,
-			GetAttributes = function() return {} end,
-			GetTags = function() return {} end,
-			IsA = function(_, c) return c == "ReplicatedStorage" end,
-			IsDescendantOf = function(_, a) return a == fakeRep.Parent end,
-			DescendantAdded = makeSignal(addedCbs.ReplicatedStorage),
-			DescendantRemoving = makeSignal(removingCbs.ReplicatedStorage),
-			AttributeChanged = { Connect = function() return { Disconnect = function() end } end },
-			Changed = { Connect = function() return { Disconnect = function() end } end },
-		}
-		local fakeCoreGui = { Name = "CoreGui", ClassName = "CoreGui", GetChildren = function() return {} end }
-		local fakeGame: any = {
-			ItemChanged = {
-				Connect = function(_, cb)
-					itemChangedCbs[#itemChangedCbs + 1] = cb
-					return { Disconnect = function() end }
-				end,
-			},
-			GetService = function(_, name: string)
-				if name == "Workspace" then return fakeWs end
-				if name == "ReplicatedStorage" then return fakeRep end
-				if name == "CoreGui" then return fakeCoreGui end
-				if name == "HttpService" then return { GenerateGUID = function() return "n-guid-" .. tostring(math.floor(fakeClock * 1000)) end } end
-				if name == "RunService" then return { Heartbeat = { Connect = function() return { Disconnect = function() end } end } } end
-				if name == "CollectionService" then
-					return {
-						GetAllTags = function() return {} end,
-						GetTagged = function() return {} end,
-						GetTags = function() return {} end,
-						TagAdded = { Connect = function() return { Disconnect = function() end } end },
-						TagRemoved = { Connect = function() return { Disconnect = function() end } end },
-						GetInstanceAddedSignal = function() return { Connect = function() return { Disconnect = function() end } end } end,
-						GetInstanceRemovedSignal = function() return { Connect = function() return { Disconnect = function() end } end } end,
-					}
-				end
-				if name == "ScriptEditorService" then
-					return {
-						GetScriptDocuments = function() return {} end,
-						TextDocumentDidChange = { Connect = function() return { Disconnect = function() end } end },
-						TextDocumentDidOpen = { Connect = function() return { Disconnect = function() end } end },
-						TextDocumentDidClose = { Connect = function() return { Disconnect = function() end } end },
-					}
-				end
-				return { GetChildren = function() return {} end, GetDescendants = function() return {} end }
+	local both = { "Workspace", "ReplicatedStorage" }
+	local function harness()
+		local clock = 100
+		local w = world({
+			fakes = both,
+			names = { "Name", "Transparency" },
+			dataType = "Float32",
+			clock = function()
+				clock += 0.02
+				return clock
 			end,
-		}
-		fakeWs.Parent = fakeGame
-		fakeRep.Parent = fakeGame
-		local env: { [string]: any } = {
-			game = fakeGame,
-			typeof = function(v: any)
-				if type(v) == "table" and (v == fakeWs or v == fakeRep or v == fakeCoreGui or v.ClassName == "Part") then
-					return "Instance"
-				end
-				return typeof(v)
-			end,
-			Enum = roblox.Enum,
-			Instance = {
-				new = function(className: string)
-					if className == "BindableEvent" then
-						return {
-							Event = { Connect = function() return { Disconnect = function() end } end },
-							Fire = function() end,
-							Destroy = function() end,
-						}
-					end
-					if className == "ObjectValue" then
-						local obj: any = {
-							Name = "ObjectValue",
-							Archivable = true,
-							Changed = {
-								Connect = function(_, cb)
-									notifyChangedCbs[#notifyChangedCbs + 1] = cb
-									return { Disconnect = function() end }
-								end,
-							},
-							SetAttribute = function() end,
-							Destroy = function() end,
-						}
-						relayNotify = obj
-						return obj
-					end
-					return roblox.Instance.new(className)
-				end,
-			},
-			Vector3 = roblox.Vector3,
-			CFrame = roblox.CFrame,
-			Color3 = roblox.Color3,
-			script = { Parent = setmetatable({}, { __index = function(_, name) return name end }) },
-			os = {
-				clock = function()
-					fakeClock += opts.clockStep or 0.02
-					return fakeClock
-				end,
-				time = os.time,
-			},
-			task = {
-				wait = function()
-					if opts.onWait then
-						opts.onWait()
-					end
-				end,
-				delay = function() end,
-				defer = function(fn) fn() end,
-			},
-		}
-		local mods: { [string]: any } = {
-			RbxDom = {
-				findCanonicalPropertyDescriptor = function(_, propName)
-					return { name = propName, scriptability = "ReadWrite", dataType = "Float32" }
-				end,
-				getContentPropertyAliases = function() return {} end,
-				getPropertyNames = function() return { "Name", "Transparency" } end,
-				getReferencePropertyNames = function() return {} end,
-			},
-		}
-		local function loadMod(name: string)
-			if mods[name] then return mods[name] end
-			local src = fs.readFile("tools/plugin_ws_bridge/" .. name .. ".module.luau"):gsub("\r\n", "\n")
-			mods[name] = luau.load(src, { environment = env, debugName = name })()
-			return mods[name]
-		end
-		env.require = loadMod
-		local tracker = loadMod("BridgeStudioChanges").create({
-			LUA_SOURCE_CLASS = { Script = true, LocalScript = true, ModuleScript = true },
-			bridgeRole = "edit",
-			bridgeRuntimeId = "n1-n4-n6-tracker",
-			shouldIgnoreInstance = function() return false end,
-			exportInclusionUnder = function()
-				return function() return true end
-			end,
-			exportProofGeneration = function() return 1, nil end,
-			captureTerrainProof = function() return "terrain-digest" end,
-			observeProofDocuments = function() return {} end,
-			invalidateRuntimeExportCache = function() end,
-			loadPendingStudioChanges = function() return nil end,
-			savePendingStudioChanges = function() return nil end,
-		}, { Workspace = true, ReplicatedStorage = true })
-		return {
-			tracker = tracker,
-			fakeWs = fakeWs,
-			fakeRep = fakeRep,
-			wsDescs = wsDescs,
-			repDescs = repDescs,
-			addedCbs = addedCbs,
-			removingCbs = removingCbs,
-			notifyChangedCbs = notifyChangedCbs,
-			getRelayNotify = function() return relayNotify end,
-			makeFakeInst = makeFakeInst,
-			fireAdded = function(svc: string, inst: any)
-				for _, cb in pairs(table.clone(addedCbs[svc])) do
-					cb(inst)
-				end
-			end,
-			fireRemoving = function(svc: string, inst: any)
-				for _, cb in pairs(table.clone(removingCbs[svc])) do
-					cb(inst)
-				end
-			end,
-		}
-	end
-
-	local hAdd = makeTrackerHarness({})
-	hAdd.tracker.getState({
-		start = true,
-		trackingGuardId = "add-guard",
-		services = { "Workspace" },
-		nativeAttributeRelay = true,
-		deferNativeTracking = true,
-		lazyTracking = true,
-		syncbackProperties = true,
-	})
-	for _, cb in ipairs(hAdd.notifyChangedCbs) do
-		cb(hAdd.getRelayNotify())
-	end
-	hAdd.tracker.getState({ start = true, trackingGuardId = "add-guard", services = { "Workspace" }, lazyTracking = true })
-	hAdd.tracker.beginChangeJournal("tx-add", { "Workspace" })
-	hAdd.tracker.beginNativeImportObservations("tx-add", nil, {})
-	assert(
-		next(hAdd.addedCbs.Workspace) ~= nil,
-		"SC:2118: additive import must keep DescendantAdded connected regardless of existing count"
-	)
-	hAdd.tracker.finishNativeImportObservations("tx-add", {})
-	hAdd.tracker.finishChangeJournal("tx-add")
-	hAdd.tracker.stop()
-
-	local hN4 = makeTrackerHarness({})
-	local n4Part = hN4.makeFakeInst("LazyAttr", hN4.fakeWs, "dbg-n4", { Score = 1 })
-	hN4.wsDescs[1] = n4Part
-	hN4.tracker.getState({
-		start = true,
-		trackingGuardId = "n4-guard",
-		services = { "Workspace" },
-		nativeAttributeRelay = true,
-		deferNativeTracking = true,
-		lazyTracking = true,
-		syncbackProperties = true,
-	})
-	for _, cb in ipairs(hN4.notifyChangedCbs) do
-		cb(hN4.getRelayNotify())
-	end
-	hN4.tracker.getState({ start = true, trackingGuardId = "n4-guard", services = { "Workspace" }, lazyTracking = true })
-	local tokN4 = hN4.tracker.expectAttributeEvent(n4Part, "Score", 2)
-	hN4.tracker.cancelExpectedEvent(tokN4)
-	hN4.tracker.beginChangeJournal("tx-n4", { "Workspace" })
-	hN4.tracker.beginNativeImportObservations("tx-n4", nil, {})
-	hN4.tracker.finishNativeImportObservations("tx-n4", {})
-	hN4.tracker.finishChangeJournal("tx-n4")
-	hN4.tracker.stop()
-	local activeAttrListeners = 0
-	for _ in pairs(n4Part._attrCbs) do
-		activeAttrListeners += 1
-	end
-	assert(
-		activeAttrListeners == 0,
-		`N4: stopping tracking after lazy promote + native import must leave 0 attribute listeners (got {activeAttrListeners})`
-	)
-
-	local hN6 = makeTrackerHarness({})
-	local repPart = hN6.makeFakeInst("RepAttr", hN6.fakeRep, "dbg-n6-rep", { Flag = false })
-	hN6.repDescs[1] = repPart
-	hN6.tracker.getState({
-		start = true,
-		trackingGuardId = "n6-guard-1",
-		services = { "Workspace", "ReplicatedStorage" },
-		nativeAttributeRelay = true,
-		deferNativeTracking = true,
-		lazyTracking = true,
-		syncbackProperties = true,
-	})
-	for _, cb in ipairs(hN6.notifyChangedCbs) do
-		cb(hN6.getRelayNotify())
-	end
-	hN6.tracker.getState({
-		start = true,
-		trackingGuardId = "n6-guard-1",
-		services = { "Workspace", "ReplicatedStorage" },
-		lazyTracking = true,
-		syncbackProperties = true,
-	})
-	local proofRes = hN6.tracker.getState({ start = false, capturePushProof = true })
-	assert(proofRes.verifiedPushProof ~= nil, "N6: capturePushProof must succeed in test harness")
-	hN6.tracker.getState({
-		start = true,
-		trackingGuardId = "n6-guard-2",
-		services = { "Workspace", "ReplicatedStorage" },
-		lazyTracking = true,
-	})
-	local retainRes = hN6.tracker.getState({
-		start = false,
-		releaseTrackingGuardId = "n6-guard-1",
-		retainPushProof = proofRes.verifiedPushProof,
-		retainSeconds = 60,
-	})
-	assert(retainRes.retainedPushProof == proofRes.verifiedPushProof, "N6: retainPushProof must cache relay")
-	hN6.tracker.getState({
-		start = true,
-		trackingGuardId = "n6-guard-3",
-		services = { "Workspace" },
-		nativeAttributeRelay = true,
-		lazyTracking = true,
-	})
-	local genBeforeN6 = hN6.tracker.serviceGeneration("ReplicatedStorage")
-	repPart._fireAttr("Flag", true)
-	assert(
-		hN6.tracker.serviceGeneration("ReplicatedStorage") > genBeforeN6,
-		"N6: lazy ReplicatedStorage outside new request must still observe attribute edits after cached relay destruction"
-	)
-	hN6.tracker.stop()
-end
-
-
-do
-	local function makeRigNode(name: string, className: string, parent: any, dbgId: string, children: { any }?)
-		local childList = children or {}
-		local parentRef = parent
-		local node: any
-		node = setmetatable({}, {
-			__index = function(_, k)
-				if k == "Name" then return name end
-				if k == "ClassName" then return className end
-				if k == "Archivable" then return true end
-				if k == "Parent" then return parentRef end
-				if k == "GetDebugId" then return function() return dbgId end end
-				if k == "GetChildren" then return function() return childList end end
-				if k == "GetDescendants" then return function() return childList end end
-				if k == "GetFullName" then return function() return (if parentRef then parentRef.Name .. "." else "") .. name end end
-				if k == "GetAttributes" then return function() return {} end end
-				if k == "GetTags" then return function() return {} end end
-				if k == "FindFirstChildOfClass" then
-					return function(_, targetClass)
-						for _, ch in ipairs(childList) do
-							if ch.ClassName == targetClass then return ch end
-						end
-						return nil
-					end
-				end
-				if k == "IsA" then
-					return function(_, c)
-						if c == className then return true end
-						if className == "Part" and c == "BasePart" then return true end
-						if className == "Accessory" and c == "Accoutrement" then return true end
-						return false
-					end
-				end
-				if k == "IsDescendantOf" then
-					return function(_, anc)
-						local cur = parentRef
-						while cur ~= nil do
-							if cur == anc then return true end
-							cur = cur.Parent
-						end
-						return false
-					end
-				end
-				if k == "AttributeChanged" or k == "Changed" then
-					return { Connect = function() return { Disconnect = function() end } end }
-				end
-				return nil
-			end,
-			__newindex = function(_, k, v)
-				if k == "Parent" then parentRef = v end
+			guid = function()
+				return "n-guid-" .. tostring(math.floor(clock * 1000))
 			end,
 		})
-		if parent ~= nil and type(parent) == "table" and type(parent._children) == "table" then
-			parent._children[#parent._children + 1] = node
+		return w, track(w, { Workspace = true, ReplicatedStorage = true }, EDITING, EXPORTING, {
+			exportProofGeneration = function()
+				return 1, nil
+			end,
+			captureTerrainProof = function()
+				return "terrain-digest"
+			end,
+			observeProofDocuments = empty,
+		})
+	end
+	local function import(tracker: any, id: string)
+		tracker.beginChangeJournal(id, WS)
+		tracker.beginNativeImportObservations(id, nil, {})
+		return function()
+			tracker.finishNativeImportObservations(id, {})
+			tracker.finishChangeJournal(id)
+			tracker.stop()
 		end
-		return node
 	end
 
-	local addedCbs: { [any]: (any) -> () } = {}
-	local wsDescs: { any } = {}
-	local fakeWs: any
-	local fakeGame: any
-	fakeWs = {
-		Name = "Workspace",
-		ClassName = "Workspace",
-		Archivable = true,
-		GetChildren = function() return wsDescs end,
-		GetDescendants = function() return table.clone(wsDescs) end,
-		GetDebugId = function() return "dbg-rig-ws" end,
-		GetFullName = function() return "Workspace" end,
-		GetAttributes = function() return {} end,
-		GetTags = function() return {} end,
-		IsA = function(_, c) return c == "Workspace" end,
-		IsDescendantOf = function(_, a) return a == fakeGame end,
-		DescendantAdded = {
-			Connect = function(_, cb)
-				local tok = {}
-				addedCbs[tok] = cb
-				return { Disconnect = function() addedCbs[tok] = nil end }
-			end,
-		},
-		DescendantRemoving = { Connect = function() return { Disconnect = function() end } end },
-		AttributeChanged = { Connect = function() return { Disconnect = function() end } end },
-		Changed = { Connect = function() return { Disconnect = function() end } end },
-	}
-	fakeGame = {
-		ItemChanged = { Connect = function() return { Disconnect = function() end } end },
-		GetService = function(_, name: string)
-			if name == "Workspace" then return fakeWs end
-			if name == "CoreGui" then return { Name = "CoreGui", ClassName = "CoreGui", GetChildren = function() return {} end } end
-			if name == "HttpService" then return { GenerateGUID = function() return "rig-guid" end } end
-			if name == "RunService" then return { Heartbeat = { Connect = function() return { Disconnect = function() end } end } } end
-			if name == "CollectionService" then
-				return {
-					GetAllTags = function() return {} end,
-					GetTagged = function() return {} end,
-					GetTags = function() return {} end,
-					TagAdded = { Connect = function() return { Disconnect = function() end } end },
-					TagRemoved = { Connect = function() return { Disconnect = function() end } end },
-					GetInstanceAddedSignal = function() return { Connect = function() return { Disconnect = function() end } end } end,
-					GetInstanceRemovedSignal = function() return { Connect = function() return { Disconnect = function() end } end } end,
-				}
-			end
-			return { GetChildren = function() return {} end, GetDescendants = function() return {} end }
-		end,
-	}
-	fakeWs.Parent = fakeGame
-	local rigEnv: { [string]: any } = {
-		game = fakeGame,
-		typeof = function(v: any)
-			if type(v) == "table" and v.ClassName ~= nil then return "Instance" end
-			return typeof(v)
-		end,
-		Enum = roblox.Enum,
-		Instance = {
-			new = function(cls: string)
-				if cls == "BindableEvent" then
-					return {
-						Event = { Connect = function() return { Disconnect = function() end } end },
-						Fire = function() end,
-						Destroy = function() end,
-					}
+	local w, tracker = harness()
+	relayed(w, tracker, "add-guard", WS, LAZY_RELAY, { "lazyTracking" })
+	local finish = import(tracker, "tx-add")
+	assert(#w.roots.Workspace.DescendantAdded.listeners > 0, "SC:2118: additive import must keep DescendantAdded connected regardless of existing count")
+	finish()
+
+	w, tracker = harness()
+	local scored = part("LazyAttr", w.roots.Workspace, "dbg-n4", { Score = 1 })
+	w.roots.Workspace.children[1] = scored
+	relayed(w, tracker, "n4-guard", WS, LAZY_RELAY, { "lazyTracking" })
+	tracker.cancelExpectedEvent(tracker.expectAttributeEvent(scored, "Score", 2))
+	import(tracker, "tx-n4")()
+	local listeners = #scored.AttributeChanged.listeners
+	assert(listeners == 0, `N4: stopping tracking after lazy promote + native import must leave 0 attribute listeners (got {listeners})`)
+
+	w, tracker = harness()
+	local flags = { Flag = false }
+	local stored = part("RepAttr", w.roots.ReplicatedStorage, "dbg-n6-rep", flags)
+	w.roots.ReplicatedStorage.children[1] = stored
+	relayed(w, tracker, "n6-guard-1", both, LAZY_RELAY, { "lazyTracking", "syncbackProperties" })
+	local proof = tracker.getState({ start = false, capturePushProof = true }).verifiedPushProof
+	assert(proof ~= nil, "N6: capturePushProof must succeed in test harness")
+	start(tracker, "n6-guard-2", both, { "lazyTracking" })
+	local retained = tracker.getState({
+		start = false,
+		releaseTrackingGuardId = "n6-guard-1",
+		retainPushProof = proof,
+		retainSeconds = 60,
+	})
+	assert(retained.retainedPushProof == proof, "N6: retainPushProof must cache relay")
+	start(tracker, "n6-guard-3", WS, { "nativeAttributeRelay", "lazyTracking" })
+	local before = tracker.serviceGeneration("ReplicatedStorage")
+	flags.Flag = true
+	stored.AttributeChanged.fire("Flag")
+	assert(tracker.serviceGeneration("ReplicatedStorage") > before, "N6: lazy ReplicatedStorage outside new request must still observe attribute edits after cached relay destruction")
+	tracker.stop()
+end
+
+do
+	local w = world({ fakes = WS, names = { "Name" }, dataType = "Float32" })
+	local ws = w.roots.Workspace
+	local kids: { [any]: { any } } = {}
+	local function node(name: string, className: string, parent: any, id: string, attached: boolean?)
+		local children = {}
+		local methods = tracked(id)
+		methods.GetChildren = function()
+			return children
+		end
+		methods.GetDescendants = methods.GetChildren
+		methods.FindFirstChildOfClass = function(_, kind)
+			for _, child in children do
+				if child.ClassName == kind then
+					return child
 				end
-				return roblox.Instance.new(cls)
-			end,
-		},
-		Vector3 = roblox.Vector3,
-		CFrame = roblox.CFrame,
-		Color3 = roblox.Color3,
-		script = { Parent = setmetatable({}, { __index = function(_, n) return n end }) },
-		os = os,
-		task = { wait = function() end, delay = function() end, defer = function(fn) fn() end },
-	}
-	local rigMods: { [string]: any } = {
-		RbxDom = {
-			findCanonicalPropertyDescriptor = function(_, p) return { name = p, scriptability = "ReadWrite", dataType = "Float32" } end,
-			getContentPropertyAliases = function() return {} end,
-			getPropertyNames = function() return { "Name" } end,
-			getReferencePropertyNames = function() return {} end,
-		},
-	}
-	local function loadRigMod(n: string)
-		if rigMods[n] then return rigMods[n] end
-		local src = fs.readFile("tools/plugin_ws_bridge/" .. n .. ".module.luau"):gsub("\r\n", "\n")
-		rigMods[n] = luau.load(src, { environment = rigEnv, debugName = n })()
-		return rigMods[n]
+			end
+			return nil
+		end
+		local self = fake({ Name = name, ClassName = className, Parent = parent, Archivable = true }, methods)
+		kids[self] = children
+		if attached then
+			table.insert(kids[parent] or ws.children, self)
+		end
+		return self
 	end
-	rigEnv.require = loadRigMod
-	local rigTracker = loadRigMod("BridgeStudioChanges").create({
-		LUA_SOURCE_CLASS = { Script = true, LocalScript = true, ModuleScript = true },
-		bridgeRole = "edit",
-		bridgeRuntimeId = "rig-accessory-test",
-		shouldIgnoreInstance = function() return false end,
-		exportInclusionUnder = function() return function() return true end end,
-		invalidateRuntimeExportCache = function() end,
-		loadPendingStudioChanges = function() return nil end,
-		savePendingStudioChanges = function() return nil end,
-	}, { Workspace = true })
-	rigTracker.getState({ start = true, trackingGuardId = "rig-g", services = { "Workspace" }, syncbackProperties = true })
-	rigTracker.beginChangeJournal("tx-rig", { "Workspace" })
-	rigTracker.beginNativeImportObservations("tx-rig", nil, { Workspace = true })
-	local rigChildren = {}
-	local rigModel = makeRigNode("Rig", "Model", fakeWs, "dbg-rig-model", rigChildren)
-	local hum = makeRigNode("Humanoid", "Humanoid", rigModel, "dbg-rig-hum", {})
-	local accChildren = {}
-	local acc = makeRigNode("Hat", "Accessory", rigModel, "dbg-rig-acc", accChildren)
-	local handleChildren = {}
-	local handle = makeRigNode("Handle", "Part", acc, "dbg-rig-handle", handleChildren)
-	local engineWeld = makeRigNode("AccessoryWeld", "Weld", handle, "dbg-engine-weld-unowned", {})
-	table.insert(rigChildren, hum)
-	table.insert(rigChildren, acc)
-	table.insert(accChildren, handle)
-	table.insert(handleChildren, engineWeld)
-	wsDescs = { rigModel, hum, acc, handle, engineWeld }
-	local createdById = {
-		["dbg-rig-model"] = "Model",
-		["dbg-rig-hum"] = "Humanoid",
-		["dbg-rig-acc"] = "Accessory",
-		["dbg-rig-handle"] = "Part",
-	}
-	local genBeforeRig = rigTracker.serviceGeneration("Workspace")
-	local rigAdditions = rigTracker.finishNativeImportObservations(
+	local function observe(tracker: any, id: string)
+		tracker.beginChangeJournal(id, WS)
+		tracker.beginNativeImportObservations(id, nil, { Workspace = true })
+		return tracker.serviceGeneration("Workspace")
+	end
+
+	local tracker = track(w, { Workspace = true }, EDITING, EXPORTING)
+	start(tracker, "rig-g", WS, { "syncbackProperties" })
+	tracker.beginChangeJournal("tx-rig", WS)
+	tracker.beginNativeImportObservations("tx-rig", nil, { Workspace = true })
+	local model = node("Rig", "Model", ws, "dbg-rig-model", true)
+	local humanoid = node("Humanoid", "Humanoid", model, "dbg-rig-hum", true)
+	local accessory = node("Hat", "Accessory", model, "dbg-rig-acc", true)
+	local handle = node("Handle", "Part", accessory, "dbg-rig-handle", true)
+	local engineWeld = node("AccessoryWeld", "Weld", handle, "dbg-engine-weld-unowned", true)
+	for _, descendant in { humanoid, accessory, handle, engineWeld } do
+		table.insert(ws.children, descendant)
+	end
+	local before = tracker.serviceGeneration("Workspace")
+	local additions = tracker.finishNativeImportObservations(
 		"tx-rig",
-		createdById,
+		{ ["dbg-rig-model"] = "Model", ["dbg-rig-hum"] = "Humanoid", ["dbg-rig-acc"] = "Accessory", ["dbg-rig-handle"] = "Part" },
 		nil,
 		{ ["dbg-engine-weld-unowned"] = true, ["dbg-engine-weld-deferred"] = true }
 	)
-	assert(
-		rigTracker.serviceGeneration("Workspace") == genBeforeRig,
-		"Rig Part 1: lock-time engine-created instance inside imported tree must not dirty Workspace"
-	)
-	assert(
-		rigAdditions.Workspace[engineWeld] == nil,
-		"Rig Part 1: lock-time engine-created instance must not be misclassified as a receipted payload node"
-	)
-	local deferredWeld = makeRigNode("AnyEngineJoint", "Motor6D", handle, "dbg-engine-weld-deferred", {})
-	for _, cb in pairs(table.clone(addedCbs)) do
-		cb(deferredWeld)
-	end
-	assert(
-		rigTracker.serviceGeneration("Workspace") == genBeforeRig,
-		"Rig Part 1: deferred-frame signal for lock-time engine-created instance must not dirty Workspace"
-	)
-	local userPart = makeRigNode("AccessoryWeld", "Weld", handle, "dbg-user-weld", {})
-	for _, cb in pairs(table.clone(addedCbs)) do
-		cb(userPart)
-	end
-	assert(
-		rigTracker.serviceGeneration("Workspace") > genBeforeRig,
-		"Rig Part 1: user-inserted Weld not in lock-time engineCreatedById must still dirty Workspace"
-	)
-	rigTracker.finishChangeJournal("tx-rig")
+	assert(tracker.serviceGeneration("Workspace") == before, "Rig Part 1: lock-time engine-created instance inside imported tree must not dirty Workspace")
+	assert(additions.Workspace[engineWeld] == nil, "Rig Part 1: lock-time engine-created instance must not be misclassified as a receipted payload node")
+	ws.DescendantAdded.fire(node("AnyEngineJoint", "Motor6D", handle, "dbg-engine-weld-deferred"))
+	assert(tracker.serviceGeneration("Workspace") == before, "Rig Part 1: deferred-frame signal for lock-time engine-created instance must not dirty Workspace")
+	ws.DescendantAdded.fire(node("AccessoryWeld", "Weld", handle, "dbg-user-weld"))
+	assert(tracker.serviceGeneration("Workspace") > before, "Rig Part 1: user-inserted Weld not in lock-time engineCreatedById must still dirty Workspace")
+	tracker.finishChangeJournal("tx-rig")
+	tracker.stop()
 
-	local removingCbs: { [number]: (any) -> () } = {}
-	local nextRemId = 0
-	fakeWs.DescendantRemoving = {
-		Connect = function(_, fn)
-			nextRemId += 1
-			local id = nextRemId
-			removingCbs[id] = fn
-			return { Disconnect = function() removingCbs[id] = nil end }
-		end,
-	}
-	rigTracker.stop()
-	rigTracker = loadRigMod("BridgeStudioChanges").create({
-		LUA_SOURCE_CLASS = { Script = true, LocalScript = true, ModuleScript = true },
-		bridgeRole = "edit",
-		bridgeRuntimeId = "rig-rem-test",
-		shouldIgnoreInstance = function() return false end,
-		exportInclusionUnder = function() return function() return true end end,
-		invalidateRuntimeExportCache = function() end,
-		loadPendingStudioChanges = function() return nil end,
-		savePendingStudioChanges = function() return nil end,
-	}, { Workspace = true })
-	rigTracker.getState({ start = true, trackingGuardId = "rig-g2", services = { "Workspace" }, syncbackProperties = true })
-	local savedWeld = makeRigNode("HeadWeld", "Weld", handle, "dbg-saved-headweld", {})
-	local genRemOk = rigTracker.serviceGeneration("Workspace")
-	rigTracker.beginChangeJournal("tx-rig-rem-ok", { "Workspace" })
-	rigTracker.beginNativeImportObservations("tx-rig-rem-ok", nil, { Workspace = true })
-	for _, cb in pairs(table.clone(removingCbs)) do
-		cb(savedWeld)
-	end
-	savedWeld.Parent = nil
-	rigTracker.finishNativeImportObservations(
+	tracker = track(w, { Workspace = true }, EDITING, EXPORTING)
+	start(tracker, "rig-g2", WS, { "syncbackProperties" })
+	local saved = node("HeadWeld", "Weld", handle, "dbg-saved-headweld")
+	before = observe(tracker, "tx-rig-rem-ok")
+	ws.DescendantRemoving.fire(saved)
+	saved.Parent = nil
+	tracker.finishNativeImportObservations(
 		"tx-rig-rem-ok",
-		{
-			["dbg-rig-model"] = "Model",
-			["dbg-rig-acc"] = "Accessory",
-			["dbg-rig-handle"] = "Part",
-			["dbg-saved-headweld"] = "Weld",
-		},
+		{ ["dbg-rig-model"] = "Model", ["dbg-rig-acc"] = "Accessory", ["dbg-rig-handle"] = "Part", ["dbg-saved-headweld"] = "Weld" },
 		{ ["dbg-saved-headweld"] = true },
 		nil
 	)
-	assert(
-		rigTracker.serviceGeneration("Workspace") == genRemOk,
-		"Rig Part 1b: lock-time engine removal of saved HeadWeld must not dirty Workspace"
-	)
-	rigTracker.finishChangeJournal("tx-rig-rem-ok")
+	assert(tracker.serviceGeneration("Workspace") == before, "Rig Part 1b: lock-time engine removal of saved HeadWeld must not dirty Workspace")
+	tracker.finishChangeJournal("tx-rig-rem-ok")
 
-	local unownedWeld = makeRigNode("AccessoryWeld", "Weld", handle, "dbg-unowned-weld", {})
-	local genRemBad = rigTracker.serviceGeneration("Workspace")
-	rigTracker.beginChangeJournal("tx-rig-rem-bad", { "Workspace" })
-	rigTracker.beginNativeImportObservations("tx-rig-rem-bad", nil, { Workspace = true })
-	for _, cb in pairs(table.clone(removingCbs)) do
-		cb(unownedWeld)
+	before = observe(tracker, "tx-rig-rem-bad")
+	ws.DescendantRemoving.fire(node("AccessoryWeld", "Weld", handle, "dbg-unowned-weld"))
+	tracker.finishNativeImportObservations("tx-rig-rem-bad", {}, nil, nil)
+	assert(tracker.serviceGeneration("Workspace") > before, "Rig Part 1b: removal not in lock-time engineRemovedById must fail closed and dirty Workspace")
+	tracker.finishChangeJournal("tx-rig-rem-bad")
+	tracker.stop()
+
+	local recovery = require("./transaction-recovery-harness")
+	local h = recovery.harness(nil, false)
+	local live = h.game:GetService("Workspace")
+	local function rollback(id: string, names: { string }, debugId: string, journal: { [string]: any }, marks: { [string]: any })
+		local nodes, parent = {}, live
+		for i, name in names do
+			nodes[i] = recovery.outsideNode(h, name, parent)
+			parent = nodes[i]
+		end
+		nodes[3].GetDebugId = function()
+			return debugId
+		end
+		local session = h.begin(id)
+		session.mutated = true
+		session.snapshot.rootCount, session.snapshot.instanceCount = 0, 0
+		session.nativeUndo = {
+			prepared = { { serviceName = "Workspace", target = live, incoming = { nodes[1] }, outgoing = {}, retainedLiveRoots = {} } },
+			replacements = {},
+			explicitRollback = true,
+		}
+		for key, value in marks do
+			session[key] = value
+		end
+		journal.service, journal.instance, journal.currentInstance, journal.parent = "Workspace", nodes[3], nodes[3], nodes[2]
+		journal.parentPathSegments, journal.attributes = { "Workspace", names[1], names[2] }, {}
+		session.changeJournal = { journal }
+		local ok, outcome = pcall(h.api.withRequestLease, "owner", false, h.api.rollbackTransaction, { transactionId = id })
+		return session, nodes, ok, outcome
 	end
-	rigTracker.finishNativeImportObservations("tx-rig-rem-bad", {}, nil, nil)
-	assert(
-		rigTracker.serviceGeneration("Workspace") > genRemBad,
-		"Rig Part 1b: removal not in lock-time engineRemovedById must fail closed and dirty Workspace"
+
+	local session, nodes, ok, outcome = rollback(
+		"tx-rig-rollback",
+		{ "ImportedRig", "Handle", "AccessoryWeld" },
+		"dbg-inc-weld",
+		{ structural = true, properties = {} },
+		{ nativeEngineCreatedById = { ["dbg-inc-weld"] = true } }
 	)
-	rigTracker.finishChangeJournal("tx-rig-rem-bad")
-	rigTracker.stop()
+	assert(ok and outcome.state == "rolledBack", "Rig Part 2: rollback with proven engine-created child under incoming parent must succeed")
+	assert(session.rollbackFailed == nil, "Rig Part 2: rollbackFailed must remain nil")
+	assert(h.r.sessions["tx-rig-rollback"] == nil, "Rig Part 2: rolled-back transaction must be retired")
+	assert(nodes[1].Parent == nil and nodes[3].Parent == nil and nodes[3].destroyed == true, "Rig Part 2: incoming model and its proven engine-created child must both be removed on rollback")
 
-	local recoveryHarness = require("./transaction-recovery-harness")
-	local hRig = recoveryHarness.harness(nil, false)
-	local ws = hRig.game:GetService("Workspace")
-	local incModel = recoveryHarness.outsideNode(hRig, "ImportedRig", ws)
-	local incHandle = recoveryHarness.outsideNode(hRig, "Handle", incModel)
-	local incWeld = recoveryHarness.outsideNode(hRig, "AccessoryWeld", incHandle)
-	incWeld.GetDebugId = function() return "dbg-inc-weld" end
-	local sRig = hRig.begin("tx-rig-rollback")
-	sRig.mutated = true
-	sRig.snapshot.rootCount = 0
-	sRig.snapshot.instanceCount = 0
-	sRig.nativeUndo = {
-		prepared = {
-			{
-				serviceName = "Workspace",
-				target = ws,
-				incoming = { incModel },
-				outgoing = {},
-				retainedLiveRoots = {},
-			},
-		},
-		replacements = {},
-		explicitRollback = true,
-	}
-	sRig.nativeEngineCreatedById = {
-		["dbg-inc-weld"] = true,
-	}
-	sRig.changeJournal = {
-		{
-			service = "Workspace",
-			instance = incWeld,
-			currentInstance = incWeld,
-			parent = incHandle,
-			parentPathSegments = { "Workspace", "ImportedRig", "Handle" },
-			structural = true,
-			properties = {},
-			attributes = {},
-		},
-	}
-	local rbRes = hRig.api.withRequestLease("owner", false, hRig.api.rollbackTransaction, { transactionId = "tx-rig-rollback" })
-	assert(rbRes.state == "rolledBack", "Rig Part 2: rollback with proven engine-created child under incoming parent must succeed")
-	assert(sRig.rollbackFailed == nil, "Rig Part 2: rollbackFailed must remain nil")
-	assert(hRig.r.sessions["tx-rig-rollback"] == nil, "Rig Part 2: rolled-back transaction must be retired")
-	assert(incModel.Parent == nil and incWeld.Parent == nil and incWeld.destroyed == true,
-		"Rig Part 2: incoming model and its proven engine-created child must both be removed on rollback")
-
-	local incModelProp = recoveryHarness.outsideNode(hRig, "ImportedRigProp", ws)
-	local incHat = recoveryHarness.outsideNode(hRig, "DeputyHat", incModelProp)
-	local incHandleProp = recoveryHarness.outsideNode(hRig, "Handle", incHat)
-	incHandleProp.GetDebugId = function() return "dbg-inc-handle" end
-	local sProp = hRig.begin("tx-rig-prop-rollback")
-	sProp.mutated = true
-	sProp.snapshot.rootCount = 0
-	sProp.snapshot.instanceCount = 0
-	sProp.nativeUndo = {
-		prepared = {
-			{
-				serviceName = "Workspace",
-				target = ws,
-				incoming = { incModelProp },
-				outgoing = {},
-				retainedLiveRoots = {},
-			},
-		},
-		replacements = {},
-		explicitRollback = true,
-	}
-	sProp.nativeCreatedById = {
-		["dbg-inc-handle"] = "Part",
-	}
-	sProp.changeJournal = {
-		{
-			service = "Workspace",
-			instance = incHandleProp,
-			currentInstance = incHandleProp,
-			parent = incHat,
-			parentPathSegments = { "Workspace", "ImportedRigProp", "DeputyHat" },
-			structural = nil,
-			properties = { CanCollide = false },
-			attributes = {},
-		},
-	}
-	local rbPropRes = hRig.api.withRequestLease("owner", false, hRig.api.rollbackTransaction, { transactionId = "tx-rig-prop-rollback" })
-	assert(rbPropRes.state == "rolledBack", "Rig Part 2c: rollback with property-only engine edit on native-created child must succeed")
-	assert(sProp.rollbackFailed == nil, "Rig Part 2c: rollbackFailed must remain nil")
-	assert(incModelProp.Parent == nil and incHandleProp.Parent == nil and incHandleProp.destroyed == true,
-		"Rig Part 2c: incoming model and its property-touched native child must both be removed on rollback")
-
-	local incModel2 = recoveryHarness.outsideNode(hRig, "ImportedRig2", ws)
-	local incHandle2 = recoveryHarness.outsideNode(hRig, "Handle2", incModel2)
-	local userChild = recoveryHarness.outsideNode(hRig, "UserScript", incHandle2)
-	userChild.GetDebugId = function() return "dbg-user-child" end
-	local sUser = hRig.begin("tx-rig-user-child")
-	sUser.mutated = true
-	sUser.snapshot.rootCount = 0
-	sUser.snapshot.instanceCount = 0
-	sUser.nativeUndo = {
-		prepared = {
-			{
-				serviceName = "Workspace",
-				target = ws,
-				incoming = { incModel2 },
-				outgoing = {},
-				retainedLiveRoots = {},
-			},
-		},
-		replacements = {},
-		explicitRollback = true,
-	}
-	sUser.changeJournal = {
-		{
-			service = "Workspace",
-			instance = userChild,
-			currentInstance = userChild,
-			parent = incHandle2,
-			parentPathSegments = { "Workspace", "ImportedRig2", "Handle2" },
-			structural = true,
-			properties = {},
-			attributes = {},
-		},
-	}
-	local okUserRb, errUserRb = pcall(hRig.api.withRequestLease, "owner", false, hRig.api.rollbackTransaction, { transactionId = "tx-rig-user-child" })
-	assert(
-		not okUserRb and tostring(errUserRb):find("Could not preserve concurrent Studio edit", 1, true) ~= nil,
-		`D1: rollback must refuse to destroy user-created child under incoming parent (got ok={tostring(okUserRb)}, err={tostring(errUserRb)})`
+	session, nodes, ok, outcome = rollback(
+		"tx-rig-prop-rollback",
+		{ "ImportedRigProp", "DeputyHat", "Handle" },
+		"dbg-inc-handle",
+		{ properties = { CanCollide = false } },
+		{ nativeCreatedById = { ["dbg-inc-handle"] = "Part" } }
 	)
-	assert(userChild.destroyed ~= true, "D1: user-created child must be preserved, not destroyed")
-	hRig.r.sessions["tx-rig-user-child"] = nil
+	assert(ok and outcome.state == "rolledBack", "Rig Part 2c: rollback with property-only engine edit on native-created child must succeed")
+	assert(session.rollbackFailed == nil, "Rig Part 2c: rollbackFailed must remain nil")
+	assert(nodes[1].Parent == nil and nodes[3].Parent == nil and nodes[3].destroyed == true, "Rig Part 2c: incoming model and its property-touched native child must both be removed on rollback")
 
-	local sFailed = hRig.begin("tx-failed-export-block")
-	sFailed.rollbackFailed = "injected failed rollback"
-	local okExp, expErr = pcall(function()
-		return hRig.api.withRequestLease("pull-lease", false, hRig.api.beginBinaryExport, { exportId = "exp-blocked" })
-	end)
+	session, nodes, ok, outcome = rollback(
+		"tx-rig-user-child",
+		{ "ImportedRig2", "Handle2", "UserScript" },
+		"dbg-user-child",
+		{ structural = true, properties = {} },
+		{}
+	)
 	assert(
-		not okExp and tostring(expErr):find("failed rollback retained for recovery", 1, true) ~= nil,
-		`Rig Part 3: beginBinaryExport must refuse while rollbackFailed is retained (got ok={tostring(okExp)}, err={tostring(expErr)})`
+		not ok and string.find(tostring(outcome), "Could not preserve concurrent Studio edit", 1, true),
+		`D1: rollback must refuse to destroy user-created child under incoming parent (got ok={tostring(ok)}, err={tostring(outcome)})`
+	)
+	assert(nodes[3].destroyed ~= true, "D1: user-created child must be preserved, not destroyed")
+	h.r.sessions["tx-rig-user-child"] = nil
+
+	h.begin("tx-failed-export-block").rollbackFailed = "injected failed rollback"
+	ok, outcome = pcall(h.api.withRequestLease, "pull-lease", false, h.api.beginBinaryExport, { exportId = "exp-blocked" })
+	assert(
+		not ok and string.find(tostring(outcome), "failed rollback retained for recovery", 1, true),
+		`Rig Part 3: beginBinaryExport must refuse while rollbackFailed is retained (got ok={tostring(ok)}, err={tostring(outcome)})`
 	)
 end
 
-
 do
-	local itemChangedCbs: { [number]: (any, any) -> () } = {}
-	local addedCbs: { [number]: (any) -> () } = {}
-	local notifyChangedCbs: { (any) -> () } = {}
-	local nextId = 0
-	local fakeClock = 100.0
-	local onWaitCb: (() -> ())? = nil
-	local relayNotify: any = nil
-	local wsDescs: { any } = {}
-	local fakeWs: any
-	local fakeGame: any
-	local function makeSig(tbl: { [number]: (any) -> () })
-		return {
-			Connect = function(_, fn)
-				nextId += 1
-				local id = nextId
-				tbl[id] = fn
-				return { Disconnect = function() tbl[id] = nil end }
-			end,
-		}
-	end
-	local tagsByInstance: { [any]: { string } } = {}
-	local function makePart(name: string, parent: any, dbgId: string)
-		local props: { [string]: any } = { Name = name, ClassName = "Part", Parent = parent, Archivable = true, Transparency = 0 }
-		local obj: any
-		obj = setmetatable({}, {
-			__index = function(_, k)
-				if k == "GetDebugId" then return function() return dbgId end end
-				if k == "GetChildren" or k == "GetDescendants" then return function() return {} end end
-				if k == "GetFullName" then return function() return "Workspace." .. props.Name end end
-				if k == "GetAttributes" then return function() return {} end end
-				if k == "GetTags" then return function() return table.clone(tagsByInstance[obj] or {}) end end
-				if k == "IsA" then return function(_, c) return c == "Part" or c == "BasePart" end end
-				if k == "IsDescendantOf" then return function(_, a) return props.Parent == a or (props.Parent ~= nil and a == fakeGame) end end
-				if k == "AttributeChanged" or k == "Changed" then return { Connect = function() return { Disconnect = function() end } end } end
-				return props[k]
-			end,
-			__newindex = function(_, k, v) props[k] = v end,
-		})
-		return obj
-	end
-	fakeWs = {
-		Name = "Workspace", ClassName = "Workspace", Archivable = true,
-		GetChildren = function() return wsDescs end,
-		GetDescendants = function() return table.clone(wsDescs) end,
-		GetDebugId = function() return "dbg-d2-ws" end,
-		GetFullName = function() return "Workspace" end,
-		GetAttributes = function() return {} end,
-		GetTags = function() return table.clone(tagsByInstance[fakeWs] or {}) end,
-		IsA = function(_, c) return c == "Workspace" end,
-		IsDescendantOf = function(_, a) return a == fakeGame end,
-		DescendantAdded = makeSig(addedCbs),
-		DescendantRemoving = { Connect = function() return { Disconnect = function() end } end },
-		AttributeChanged = { Connect = function() return { Disconnect = function() end } end },
-		Changed = { Connect = function() return { Disconnect = function() end } end },
-	}
-	fakeGame = {
-		ItemChanged = {
-			Connect = function(_, fn)
-				nextId += 1
-				local id = nextId
-				itemChangedCbs[id] = fn
-				return { Disconnect = function() itemChangedCbs[id] = nil end }
-			end,
-		},
-		GetService = function(_, name: string)
-			if name == "Workspace" then return fakeWs end
-			if name == "CoreGui" then return { Name = "CoreGui", ClassName = "CoreGui", GetChildren = function() return {} end } end
-			if name == "HttpService" then return { GenerateGUID = function() return "d2-guid" end } end
-			if name == "RunService" then return { Heartbeat = { Connect = function() return { Disconnect = function() end } end } } end
-			if name == "CollectionService" then
-				return {
-					GetAllTags = function() return {} end,
-					GetTagged = function() return {} end,
-					GetTags = function(_, inst) return table.clone(tagsByInstance[inst] or {}) end,
-					TagAdded = { Connect = function() return { Disconnect = function() end } end },
-					TagRemoved = { Connect = function() return { Disconnect = function() end } end },
-					GetInstanceAddedSignal = function() return { Connect = function() return { Disconnect = function() end } end } end,
-					GetInstanceRemovedSignal = function() return { Connect = function() return { Disconnect = function() end } end } end,
-				}
-			end
-			if name == "ScriptEditorService" then
-				return {
-					GetScriptDocuments = function() return {} end, FindScriptDocument = function() return nil end,
-					TextDocumentDidChange = { Connect = function() return { Disconnect = function() end } end },
-					TextDocumentDidOpen = { Connect = function() return { Disconnect = function() end } end },
-					TextDocumentDidClose = { Connect = function() return { Disconnect = function() end } end },
-				}
-			end
-			return { GetChildren = function() return {} end, GetDescendants = function() return {} end }
+	local w = world({
+		fakes = WS,
+		names = { "Name", "Transparency" },
+		dataType = "Float32",
+		clock = function()
+			return 100
 		end,
-	}
-	fakeWs.Parent = fakeGame
-	local d2Env: { [string]: any } = {
-		game = fakeGame,
-		typeof = function(v: any)
-			if type(v) == "table" and v.ClassName ~= nil then return "Instance" end
-			return typeof(v)
-		end,
-		Enum = roblox.Enum,
-		Instance = {
-			new = function(cls: string)
-				if cls == "BindableEvent" then
-					return { Event = { Connect = function() return { Disconnect = function() end } end }, Fire = function() end, Destroy = function() end }
-				end
-				if cls == "ObjectValue" then
-					local obj: any = {
-						Name = "ObjectValue", Archivable = true,
-						Changed = { Connect = function(_, cb) notifyChangedCbs[#notifyChangedCbs + 1] = cb return { Disconnect = function() end } end },
-						SetAttribute = function() end, Destroy = function() end,
-					}
-					relayNotify = obj
-					return obj
-				end
-				return roblox.Instance.new(cls)
-			end,
-		},
-		Vector3 = roblox.Vector3, CFrame = roblox.CFrame, Color3 = roblox.Color3,
-		script = { Parent = setmetatable({}, { __index = function(_, n) return n end }) },
-		os = { clock = function() return fakeClock end, time = os.time },
-		task = {
-			delay = function() end,
-			defer = function(fn) fn() end,
-			wait = function()
-				if onWaitCb ~= nil then
-					local cb = onWaitCb
-					onWaitCb = nil
-					cb()
-				end
-			end,
-		},
-	}
-	local d2Mods: { [string]: any } = {
-		RbxDom = {
-			findCanonicalPropertyDescriptor = function(_, p) return { name = p, scriptability = "ReadWrite", dataType = "Float32" } end,
-			getContentPropertyAliases = function() return {} end,
-			getPropertyNames = function() return { "Name", "Transparency" } end,
-			getReferencePropertyNames = function() return {} end,
-		},
-	}
-	local function loadD2(n: string)
-		if d2Mods[n] then return d2Mods[n] end
-		local src = fs.readFile("tools/plugin_ws_bridge/" .. n .. ".module.luau"):gsub("\r\n", "\n")
-		d2Mods[n] = luau.load(src, { environment = d2Env, debugName = n })()
-		return d2Mods[n]
-	end
-	d2Env.require = loadD2
-	local d2Tracker = loadD2("BridgeStudioChanges").create({
-		LUA_SOURCE_CLASS = { Script = true, LocalScript = true, ModuleScript = true },
-		bridgeRole = "edit", bridgeRuntimeId = "d2-tracker",
-		shouldIgnoreInstance = function() return false end,
-		exportInclusionUnder = function() return function() return true end end,
-		invalidateRuntimeExportCache = function() end,
-		loadPendingStudioChanges = function() return nil end,
-		savePendingStudioChanges = function() return nil end,
-	}, { Workspace = true })
-	d2Tracker.configurePropertyCandidates({
+	})
+	local tracker = track(w, { Workspace = true }, EDITING, EXPORTING)
+	tracker.configurePropertyCandidates({
 		Part = { "Name", "Transparency", "Attachment0" },
 		Workspace = { "Name", "Gravity" },
 	})
-	d2Tracker.getState({
-		start = true, trackingGuardId = "d2-g", services = { "Workspace" },
-		nativeAttributeRelay = true, deferNativeTracking = true, syncbackProperties = true,
-	})
-	for _, cb in ipairs(notifyChangedCbs) do cb(relayNotify) end
-	d2Tracker.getState({ start = true, trackingGuardId = "d2-g", services = { "Workspace" }, syncbackProperties = true })
-
-	wsDescs = {}
-	d2Tracker.beginChangeJournal("tx-det-ok", { "Workspace" })
-	d2Tracker.beginNativeImportObservations("tx-det-ok", nil, {})
-	local genDetOk = d2Tracker.serviceGeneration("Workspace")
-	local detachedEngine = makePart("DetEngine", nil, "dbg-det-eng-rem")
-	for _, cb in pairs(table.clone(addedCbs)) do cb(detachedEngine) end
-	d2Tracker.finishNativeImportObservations("tx-det-ok", {}, { ["dbg-det-eng-rem"] = true }, nil)
+	relayed(w, tracker, "d2-g", WS, { "nativeAttributeRelay", "deferNativeTracking", "syncbackProperties" }, { "syncbackProperties" })
+	local function detached(id: string, name: string, debugId: string, removed: { [string]: boolean }?): number
+		tracker.beginChangeJournal(id, WS)
+		tracker.beginNativeImportObservations(id, nil, {})
+		local before = tracker.serviceGeneration("Workspace")
+		w.roots.Workspace.DescendantAdded.fire(part(name, nil, debugId))
+		tracker.finishNativeImportObservations(id, {}, removed, nil)
+		local moved = tracker.serviceGeneration("Workspace") - before
+		tracker.finishChangeJournal(id)
+		return moved
+	end
 	assert(
-		d2Tracker.serviceGeneration("Workspace") == genDetOk,
+		detached("tx-det-ok", "DetEngine", "dbg-det-eng-rem", { ["dbg-det-eng-rem"] = true }) == 0,
 		"Detached DescendantAdded with engine-removed debugId must stay clean"
 	)
-	d2Tracker.finishChangeJournal("tx-det-ok")
-
-	d2Tracker.beginChangeJournal("tx-det-bad", { "Workspace" })
-	d2Tracker.beginNativeImportObservations("tx-det-bad", nil, {})
-	local genDetBad = d2Tracker.serviceGeneration("Workspace")
-	local detachedUser = makePart("DetUser", nil, "dbg-det-user-unowned")
-	for _, cb in pairs(table.clone(addedCbs)) do cb(detachedUser) end
-	d2Tracker.finishNativeImportObservations("tx-det-bad", {}, nil, nil)
 	assert(
-		d2Tracker.serviceGeneration("Workspace") > genDetBad,
+		detached("tx-det-bad", "DetUser", "dbg-det-user-unowned", nil) > 0,
 		"Detached DescendantAdded not in created/engine sets must mark Workspace dirty"
 	)
-	d2Tracker.finishChangeJournal("tx-det-bad")
-	d2Tracker.stop()
+	tracker.stop()
 end
-
 
 print("Bulk plain-property workloads: tree ordinals, binary columns, cache reuse, rollback, ItemChanged fast path, PackageLink guard and review regressions passed")
