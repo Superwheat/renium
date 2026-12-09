@@ -3108,183 +3108,34 @@ impl Places {
     ) -> Result<Option<Self>> {
         let _span = crate::app::profile::span("captured store places");
         let budget = DecodeBudget::for_file(stored_len);
-        let (ids, charged): (Vec<String>, usize) = if records.len()
-            >= SETTINGS_BINARY_PARALLEL_MIN_INSTANCES
-            && rayon::current_num_threads() > 1
-        {
-            let chunks = records
-                .par_chunks(SETTINGS_BINARY_PARALLEL_CHUNK_SIZE)
-                .map(|chunk| -> Result<(Vec<String>, usize)> {
-                    let mut out = Vec::with_capacity(chunk.len());
-                    let mut bytes = 0_usize;
-                    for record in chunk {
-                        let id = match &record.settings_id {
-                            SettingsBinaryId::Text(text) => {
-                                check_settings_string_len(text.len())?;
-                                text.to_string()
-                            }
-                            SettingsBinaryId::NumericDebug(id) => format_debug_id(*id),
-                        };
-                        check_settings_string_len(record.name.len())?;
-                        check_settings_string_len(record.class_name.len())?;
-                        bytes = bytes
-                            .saturating_add(id.len() + record.name.len() + record.class_name.len());
-                        out.push(id);
-                    }
-                    Ok((out, bytes))
-                })
-                .collect::<Result<Vec<_>>>()?;
-            let mut ids = Vec::with_capacity(records.len());
-            let mut total = 0_usize;
-            for (chunk_ids, bytes) in chunks {
-                ids.extend(chunk_ids);
-                total = total.saturating_add(bytes);
-            }
-            (ids, total)
-        } else {
-            let mut ids = Vec::with_capacity(records.len());
-            let mut total = 0_usize;
-            for record in records {
-                let id = match &record.settings_id {
-                    SettingsBinaryId::Text(text) => {
-                        check_settings_string_len(text.len())?;
-                        text.to_string()
-                    }
-                    SettingsBinaryId::NumericDebug(id) => format_debug_id(*id),
-                };
-                check_settings_string_len(record.name.len())?;
-                check_settings_string_len(record.class_name.len())?;
-                total =
-                    total.saturating_add(id.len() + record.name.len() + record.class_name.len());
-                ids.push(id);
-            }
-            (ids, total)
-        };
-        budget.take(charged)?;
-
-        let check_unique_ids = || -> bool {
-            let mut prev_debug: Option<u64> = None;
-            let mut all_debug = true;
-            let mut strictly_inc = true;
-            for record in records {
-                match record.settings_id {
-                    SettingsBinaryId::NumericDebug(id) => {
-                        if prev_debug.is_some_and(|p| id <= p) {
-                            strictly_inc = false;
-                        }
-                        prev_debug = Some(id);
-                    }
-                    SettingsBinaryId::Text(_) => {
-                        all_debug = false;
-                        strictly_inc = false;
-                        break;
-                    }
-                }
-            }
-            if strictly_inc {
-                return true;
-            }
-            if all_debug {
-                let mut seen = AHashSet::with_capacity(records.len());
-                return records.iter().all(|r| match r.settings_id {
-                    SettingsBinaryId::NumericDebug(id) => seen.insert(id),
-                    SettingsBinaryId::Text(_) => unreachable!(),
-                });
-            }
-            let mut seen = AHashSet::with_capacity(ids.len());
-            ids.iter().all(|id| seen.insert(id.as_str()))
-        };
-        let build_told_alone = || -> Vec<bool> {
-            let mut told_alone = vec![false; records.len()];
-            let n = state.instances.len();
-            if n >= SETTINGS_BINARY_PARALLEL_MIN_INSTANCES && rayon::current_num_threads() > 1 {
-                const PARTS: usize = 16;
-                let chunk_count = n.div_ceil(SETTINGS_BINARY_PARALLEL_CHUNK_SIZE);
-                let chunk_buckets: Vec<[Vec<(&str, usize)>; PARTS]> = (0..chunk_count)
-                    .into_par_iter()
-                    .map(|chunk_idx| {
-                        let start = chunk_idx * SETTINGS_BINARY_PARALLEL_CHUNK_SIZE;
-                        let end = (start + SETTINGS_BINARY_PARALLEL_CHUNK_SIZE).min(n);
-                        let mut buckets: [Vec<(&str, usize)>; PARTS] =
-                            std::array::from_fn(|_| Vec::new());
-                        for index in start..end {
-                            if let Some(id) = captured_persistent_identity(state, index) {
-                                let mut h = ROW_HASH_A.build_hasher();
-                                h.write(id.as_bytes());
-                                let b = (h.finish() as usize) & (PARTS - 1);
-                                buckets[b].push((id, index));
-                            }
-                        }
-                        buckets
-                    })
-                    .collect();
-                let unique_indices: Vec<Vec<usize>> = (0..PARTS)
-                    .into_par_iter()
-                    .map(|part| {
-                        let total: usize = chunk_buckets.iter().map(|c| c[part].len()).sum();
-                        let mut seen: AHashMap<&str, Option<usize>> =
-                            AHashMap::with_capacity(total);
-                        for chunk in &chunk_buckets {
-                            for &(id, index) in &chunk[part] {
-                                seen.entry(id)
-                                    .and_modify(|prev| *prev = None)
-                                    .or_insert(Some(index));
-                            }
-                        }
-                        seen.into_values().flatten().collect()
-                    })
-                    .collect();
-                for indices in unique_indices {
-                    for index in indices {
-                        if index < told_alone.len() {
-                            told_alone[index] = true;
-                        }
-                    }
-                }
-            } else {
-                let mut unique: AHashMap<&str, Option<usize>> =
-                    AHashMap::with_capacity(records.len());
-                for index in 0..n {
+        let ids = (records.par_iter())
+            .map(|record| Ok(bare_instance(record, &budget)?.settings_id))
+            .collect::<Result<Vec<_>>>()?;
+        let (distinct, unique) = rayon::join(
+            || ids.iter().collect::<AHashSet<_>>().len() == ids.len(),
+            || {
+                let mut unique = AHashMap::with_capacity(records.len());
+                for index in 0..state.instances.len() {
                     if let Some(id) = captured_persistent_identity(state, index) {
-                        match unique.entry(id) {
-                            std::collections::hash_map::Entry::Vacant(entry) => {
-                                entry.insert(Some(index));
-                                if index < told_alone.len() {
-                                    told_alone[index] = true;
-                                }
-                            }
-                            std::collections::hash_map::Entry::Occupied(mut entry) => {
-                                if let Some(prev) = entry.get_mut().take()
-                                    && prev < told_alone.len()
-                                {
-                                    told_alone[prev] = false;
-                                }
-                            }
-                        }
+                        unique
+                            .entry(id)
+                            .and_modify(|at| *at = None)
+                            .or_insert(Some(index));
                     }
                 }
-            }
-            if let Some(cam) = now.viewport_camera
-                && cam < told_alone.len()
-            {
-                told_alone[cam] = true;
-            }
-            told_alone
-        };
-
-        let (all_unique, told_alone) = if records.len() >= SETTINGS_BINARY_PARALLEL_MIN_INSTANCES
-            && rayon::current_num_threads() > 1
-        {
-            rayon::join(check_unique_ids, build_told_alone)
-        } else {
-            if !check_unique_ids() {
-                return Ok(None);
-            }
-            (true, build_told_alone())
-        };
-        if !all_unique {
+                unique
+            },
+        );
+        if !distinct {
             return Ok(None);
         }
+        let told_alone = (0..records.len())
+            .map(|index| {
+                now.viewport_camera == Some(index)
+                    || captured_persistent_identity(state, index)
+                        .is_some_and(|id| unique[id] == Some(index))
+            })
+            .collect();
         let mut roots = records
             .iter()
             .enumerate()

@@ -850,12 +850,17 @@ fn encode_state_streaming<'a, 's>(
                     return Ok((range.len(), section, pooled));
                 }
 
-                let collected = collect_block_record_values_fast(
-                    state,
-                    lookup,
-                    &records[range.clone()],
-                    replaced,
-                )?;
+                let mut collected = SettingsBinaryCollection::default();
+                for (row, record) in records[range.clone()].iter().enumerate() {
+                    let source = (state, lookup);
+                    collect_settings_binary_record_values(
+                        &mut collected,
+                        source,
+                        row,
+                        record,
+                        replaced,
+                    )?;
+                }
                 let properties = Table::of_with_cache(collected.property_counts, long_hashes)?;
                 let property_ids = properties.ids();
                 let groups =
@@ -864,29 +869,28 @@ fn encode_state_streaming<'a, 's>(
                 let string_ids = strings.ids();
 
                 let mut content = Vec::with_capacity(range.len().saturating_mul(64));
-                push_var_u64(&mut content, strings.texts.len() as u64);
+                write_var_u64(&mut content, strings.texts.len() as u64)?;
                 for text in &strings.texts[..strings.short] {
-                    push_var_u64(&mut content, (text.len() as u64) << 1);
+                    write_var_u64(&mut content, (text.len() as u64) << 1)?;
                     content.extend_from_slice(text.as_bytes());
                 }
                 for hash in &strings.hashes {
-                    push_var_u64(&mut content, 1);
+                    write_var_u64(&mut content, 1)?;
                     content.extend_from_slice(hash);
                 }
-                push_var_u64(&mut content, properties.texts.len() as u64);
+                write_var_u64(&mut content, properties.texts.len() as u64)?;
                 for name in &properties.texts {
                     let id = *string_ids
                         .get(name.as_ref())
                         .with_context(|| format!("Missing binary string id for {name:?}"))?;
-                    push_var_u64(&mut content, id);
+                    write_var_u64(&mut content, id)?;
                 }
-                write_settings_binary_property_groups_serial(
+                write_settings_binary_property_groups(
                     &mut content,
                     &groups,
                     &property_ids,
                     &string_ids,
                     lookup,
-                    &mut codec.body_scratch,
                 )?;
 
                 drop(string_ids);
@@ -2027,7 +2031,13 @@ impl<'a> BlockStore<'a> {
             let mut held = (0..block.count)
                 .map(|_| DecodedRowValues::default())
                 .collect::<Vec<_>>();
-            self.values(&open, &mut held, |_| true, |name, _| names(name), Texts::Marked)?;
+            self.values(
+                &open,
+                &mut held,
+                |_| true,
+                |name, _| names(name),
+                Texts::Marked,
+            )?;
             let mut held = (held.into_iter())
                 .map(|values| SettingsBytecodeInstance {
                     settings_id: String::new(),
@@ -2067,7 +2077,12 @@ impl<'a> BlockStore<'a> {
                     named.push(name.as_ref());
                 }
             }
-            for text in collected.string_counts.keys().map(Cow::as_ref).chain(named.iter().copied()) {
+            for text in collected
+                .string_counts
+                .keys()
+                .map(Cow::as_ref)
+                .chain(named.iter().copied())
+            {
                 if !string_ids.contains_key(text) {
                     refers |= text.len() >= POOL_MIN_BYTES;
                     string_ids.insert(text, (table.len() + added.len()) as u64);
@@ -2087,7 +2102,11 @@ impl<'a> BlockStore<'a> {
                 for string in &open.strings {
                     let from = reader.position();
                     match string {
-                        BlockString::Own(_) => drop(reader.read_len("string").and_then(|tag| reader.read_bytes(tag >> 1))?),
+                        BlockString::Own(_) => drop(
+                            reader
+                                .read_len("string")
+                                .and_then(|tag| reader.read_bytes(tag >> 1))?,
+                        ),
                         BlockString::Pool(_) => drop(reader.read_bytes(1 + 16)?),
                     }
                     content.extend_from_slice(&open.content[from..reader.position()]);
@@ -2097,7 +2116,9 @@ impl<'a> BlockStore<'a> {
                     content.extend_from_slice(text.as_bytes());
                 }
                 write_var_u64(&mut content, (open.properties.len() + named.len()) as u64)?;
-                for id in (open.properties.iter().map(|id| *id as u64)).chain(named.iter().map(|name| string_ids[name])) {
+                for id in (open.properties.iter().map(|id| *id as u64))
+                    .chain(named.iter().map(|name| string_ids[name]))
+                {
                     write_var_u64(&mut content, id)?;
                 }
             }
@@ -2112,13 +2133,21 @@ impl<'a> BlockStore<'a> {
                 let body = reader.read_len("property group byte length")?;
                 reader.read_bytes(body)?;
                 if !names(&table[open.properties[property]]) {
-                    kept.extend_from_slice(&open.content[open.rest + from..open.rest + reader.position()]);
+                    kept.extend_from_slice(
+                        &open.content[open.rest + from..open.rest + reader.position()],
+                    );
                     count += 1;
                 }
             }
             let groups = sorted_settings_property_groups(collected.property_groups, &property_ids);
             let mut anew = Vec::new();
-            write_settings_binary_property_groups(&mut anew, &groups, &property_ids, &string_ids, &lookup)?;
+            write_settings_binary_property_groups(
+                &mut anew,
+                &groups,
+                &property_ids,
+                &string_ids,
+                &lookup,
+            )?;
             let mut reader = BytecodeReader::new(&anew);
             reader.read_var_u64()?;
             write_var_u64(&mut content, (count + groups.len()) as u64)?;
@@ -2135,7 +2164,8 @@ impl<'a> BlockStore<'a> {
         let entries = (0..self.hashes.len())
             .map(|entry| (self.hashes[entry], self.counts[entry], self.alone[entry]))
             .collect::<Vec<_>>();
-        let pool = (self.pool.iter().map(|held| self.raw(held.frame))).collect::<Result<Vec<_>>>()?;
+        let pool =
+            (self.pool.iter().map(|held| self.raw(held.frame))).collect::<Result<Vec<_>>>()?;
         assemble(self.raw(self.structure)?, &entries, &pool, &blocks).map(Some)
     }
 
