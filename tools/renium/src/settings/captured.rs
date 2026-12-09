@@ -646,91 +646,6 @@ pub(super) fn changed_document_rows(
                 return whole("nothing tells every instance for the stored one at its place");
             }
         }
-        if records.len() >= 1_024 {
-            let mut probe_pairs: Vec<(usize, usize)> = records
-                .iter()
-                .enumerate()
-                .filter(|(index, record)| {
-                    record.parent_index.is_none() && now.viewport_camera != Some(*index)
-                })
-                .filter_map(|(index, _)| {
-                    let stored_idx = moved.as_ref().map_or(Some(index), |m| m.in_store(index))?;
-                    Some((index, stored_idx))
-                })
-                .collect();
-            if own_ids {
-                for index in 0..records.len().min(32) {
-                    if now.viewport_camera != Some(index)
-                        && !probe_pairs.iter().any(|&(o, _)| o == index)
-                    {
-                        probe_pairs.push((index, index));
-                    }
-                }
-            }
-            if !probe_pairs.is_empty() {
-                let stored_probe_indices: Vec<usize> =
-                    probe_pairs.iter().map(|&(_, s)| s).collect();
-                let budget = DecodeBudget::for_file(stored.len());
-                let scope = ConversionScope {
-                    lookup: &lookup,
-                    instance_count: records.len(),
-                    budget: &budget,
-                    string_ids: &SettingsStringIdMap::default(),
-                    wire_bytes: None,
-                };
-                let stored_probe_rows: AHashMap<usize, DecodedRowValues> =
-                    store.rows(&stored_probe_indices)?.into_iter().collect();
-                let mut root_differs = false;
-                let mut probed_renamed = false;
-                for &(obs_idx, stored_idx) in &probe_pairs {
-                    let Some(values) = stored_probe_rows.get(&stored_idx) else {
-                        continue;
-                    };
-                    let base = &instances[stored_idx];
-                    let mut stored_inst = SettingsBytecodeInstance {
-                        settings_id: base.settings_id.clone(),
-                        name: base.name.clone(),
-                        class_name: base.class_name.clone(),
-                        parent_index: base.parent_index,
-                        properties: values.properties.clone(),
-                        attributes: values.attributes.clone(),
-                    };
-                    if let Some(m) = moved.as_ref() {
-                        m.in_state_whole(&mut stored_inst);
-                    }
-                    let obs_inst =
-                        convert_chunk(state, std::slice::from_ref(&records[obs_idx]), scope)?
-                            .into_iter()
-                            .next()
-                            .context("Expected converted probed instance")?;
-                    let (stored_val, stored_uid) = document_row_digest(&stored_inst);
-                    let (obs_val, obs_uid) = document_row_digest(&obs_inst);
-                    if stored_val != obs_val {
-                        if records[obs_idx].parent_index.is_none() {
-                            root_differs = true;
-                            break;
-                        }
-                    } else if stored_uid != obs_uid {
-                        probed_renamed = true;
-                    }
-                }
-                if root_differs {
-                    return whole("a root differs");
-                }
-                if own_ids && probed_renamed {
-                    let in_place =
-                        told_alone_in_block_store(store, &mut instances, state, &records, &lookup)
-                            .is_some_and(|(m, _)| {
-                                (0..records.len()).all(|i| m.in_store(i) == Some(i))
-                            });
-                    if !in_place {
-                        return whole(
-                            "nothing tells every instance for the stored one at its place",
-                        );
-                    }
-                }
-            }
-        }
         let (stored_rows, captured_res) = rayon::join(
             || {
                 let _span = crate::app::profile::span("store instance digests");
@@ -2226,6 +2141,7 @@ fn digest_captured_source(
 /// digest comes beside it (all zero where the instance has none). The id is
 /// no part of either, and the UniqueId stands apart, because Studio gives
 /// the instances of a place new ones each time it opens the place.
+#[cfg(test)]
 pub(super) fn document_row_digest(instance: &SettingsBytecodeInstance) -> ([u8; 16], [u8; 16]) {
     instance_digest(instance, false)
 }
@@ -2352,51 +2268,6 @@ fn split_fast_fallback(
         }
     }
     (fpos, frows, fstored)
-}
-
-fn plan_compare_batches(
-    fallback_rows: &[usize],
-    fallback_stored_at: &[usize],
-    blocks_ref: Option<&blocks::RowBatches<'_>>,
-) -> Vec<std::ops::Range<usize>> {
-    if fallback_rows.is_empty() {
-        return Vec::new();
-    }
-    let batch_size = COMPARED_AT_ONCE;
-    if let Some(blocks_ref) = blocks_ref
-        && fallback_stored_at.windows(2).all(|w| w[0] < w[1])
-    {
-        let mut ranges = Vec::new();
-        let mut start = 0;
-        while start < fallback_stored_at.len() {
-            let mut end = start;
-            let mut last_block = blocks_ref.block_of(fallback_stored_at[start]);
-            let mut last_boundary = start;
-            while end < fallback_stored_at.len() && end - start < batch_size {
-                let blk = blocks_ref.block_of(fallback_stored_at[end]);
-                if blk != last_block {
-                    last_boundary = end;
-                    last_block = blk;
-                }
-                end += 1;
-            }
-            let cut = if end < fallback_stored_at.len()
-                && blocks_ref.block_of(fallback_stored_at[end]) == last_block
-                && last_boundary > start
-            {
-                last_boundary
-            } else {
-                end
-            };
-            ranges.push(start..cut);
-            start = cut;
-        }
-        return ranges;
-    }
-    (0..fallback_rows.len())
-        .step_by(batch_size)
-        .map(|start| start..(start + batch_size).min(fallback_rows.len()))
-        .collect()
 }
 
 fn merge_fast_compare_results(
@@ -2706,12 +2577,6 @@ fn changed_rows<'a>(
 
     let (fallback_pos, fallback_rows, fallback_stored_at) =
         split_fast_fallback(fast_results.as_deref(), changed, &rows, &stored_at);
-    let batch_ranges = plan_compare_batches(
-        &fallback_rows,
-        &fallback_stored_at,
-        stored_batches.as_ref().and_then(RowBatches::as_blocks),
-    );
-
     let mut fallback_pairs = Vec::with_capacity(fallback_rows.len());
     let mut fallback_compared = Vec::with_capacity(fallback_rows.len());
     let mut last = None;
@@ -2777,17 +2642,13 @@ fn changed_rows<'a>(
     };
 
     let keep_last = fast_results.is_none();
-    if !batch_ranges.is_empty() {
+    if !fallback_rows.is_empty() {
         if stored_batches.is_none() {
             stored_batches = Some(RowBatches::open_holding(file)?);
         }
         let stored_batches_ref = stored_batches.as_ref().context("No store was opened")?;
-        let mut batches = batch_ranges.iter().map(|range| {
-            (
-                &fallback_rows[range.clone()],
-                &fallback_stored_at[range.clone()],
-            )
-        });
+        let mut batches = (fallback_rows.chunks(COMPARED_AT_ONCE))
+            .zip(fallback_stored_at.chunks(COMPARED_AT_ONCE));
         if let Some(first_stored) = first_stored_from_legacy {
             let (first_rows, _) = batches.next().unwrap();
             let converted = crate::app::profile::span("changed rows converted");

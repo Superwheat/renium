@@ -4483,10 +4483,6 @@ impl<'a> RowBatches<'a> {
         Self { store, structure }
     }
 
-    pub(crate) fn block_of(&self, row: usize) -> usize {
-        self.store.block_of(row)
-    }
-
     pub(crate) fn structure(&self) -> &[SettingsBytecodeInstance] {
         &self.structure
     }
