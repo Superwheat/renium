@@ -223,10 +223,6 @@ type State = {
 	archivableByInstance: { [Instance]: boolean },
 	nonArchivableCountByService: { [string]: number },
 	exportInstancesByService: { [string]: { Instance } },
-	exportDebugIdsByService: { [string]: { string } },
-	exportDebugIdBufferByService: { [string]: buffer },
-	exportClassNamesByService: { [string]: { string } },
-	exportNonArchivableIndicesByService: { [string]: { number } },
 	changeJournal: any?,
 }
 
@@ -366,10 +362,6 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 		archivableByInstance = setmetatable({}, { __mode = "k" }) :: any,
 		nonArchivableCountByService = {},
 		exportInstancesByService = {},
-		exportDebugIdsByService = {},
-		exportDebugIdBufferByService = {},
-		exportClassNamesByService = {},
-		exportNonArchivableIndicesByService = {},
 		changeJournal = nil,
 	}
 
@@ -1671,51 +1663,6 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 		return instances
 	end
 
-	function api.exportDebugIds(serviceName: string): { string }?
-		if not api.isTracking(serviceName) then
-			return nil
-		end
-		return state.exportDebugIdsByService[serviceName]
-	end
-
-	function api.exportDebugIdBuffer(serviceName: string): buffer?
-		if not api.isTracking(serviceName) then
-			return nil
-		end
-		return state.exportDebugIdBufferByService[serviceName]
-	end
-
-	function api.exportClassNames(serviceName: string): { string }?
-		if not api.isTracking(serviceName) then
-			return nil
-		end
-		return state.exportClassNamesByService[serviceName]
-	end
-
-	function api.exportNonArchivableIndices(serviceName: string): { number }?
-		if not api.isTracking(serviceName) then
-			return nil
-		end
-		return state.exportNonArchivableIndicesByService[serviceName]
-	end
-
-	function api.rememberExportMetadata(
-		serviceName: string,
-		instances: { Instance }?,
-		debugIdBuffer: buffer?,
-		classNames: { string }?
-	)
-		if not api.isTracking(serviceName) or instances == nil or state.exportInstancesByService[serviceName] ~= instances then
-			return
-		end
-		if debugIdBuffer ~= nil then
-			state.exportDebugIdBufferByService[serviceName] = debugIdBuffer
-		end
-		if classNames ~= nil and #classNames == #instances then
-			state.exportClassNamesByService[serviceName] = classNames
-		end
-	end
-
 	function api.beginChangeJournal(transactionId: string, services: { string })
 		if state.changeJournal ~= nil then
 			error("Another Studio change journal is already active")
@@ -2550,10 +2497,6 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 			for serviceName, sampleInstance in pairs(dirtyExportServices) do
 				anyDirty = true
 				state.exportInstancesByService[serviceName] = nil
-				state.exportDebugIdsByService[serviceName] = nil
-				state.exportDebugIdBufferByService[serviceName] = nil
-				state.exportClassNamesByService[serviceName] = nil
-				state.exportNonArchivableIndicesByService[serviceName] = nil
 				if exportStructureObserver then
 					exportStructureObserver(serviceName, sampleInstance)
 				end
@@ -2792,7 +2735,6 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 		state.archivableByInstance[instance] = if current then nil else false
 		exportCacheEpochByService[serviceName] = (exportCacheEpochByService[serviceName] or 0) + 1
 		state.nonArchivableCountByService[serviceName] = count
-		state.exportNonArchivableIndicesByService[serviceName] = nil
 	end
 
 	local function removeTrackedArchivable(instance: Instance, serviceName: string)
@@ -2809,31 +2751,19 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 		descendants: { Instance }?
 	): { Instance }
 		local instances = { service }
-		local classNames = { service.ClassName }
-		local nonArchivableIndices = {}
 		local count = 0
-		if not service.Archivable then
-			nonArchivableIndices[1] = 1
-		end
 		for _, instance in ipairs(descendants or service:GetDescendants()) do
 			if includeExportInstance(serviceName, instance) then
-				local idx = #instances + 1
-				instances[idx] = instance
-				classNames[idx] = instance.ClassName
+				instances[#instances + 1] = instance
 				local archivable = instance.Archivable
 				state.archivableByInstance[instance] = if archivable then nil else false
 				if not archivable then
 					count += 1
-					nonArchivableIndices[#nonArchivableIndices + 1] = idx
 				end
 			end
 		end
 		state.nonArchivableCountByService[serviceName] = count
 		state.exportInstancesByService[serviceName] = instances
-		state.exportDebugIdsByService[serviceName] = nil
-		state.exportDebugIdBufferByService[serviceName] = nil
-		state.exportClassNamesByService[serviceName] = classNames
-		state.exportNonArchivableIndicesByService[serviceName] = nonArchivableIndices
 		return instances
 	end
 
@@ -2843,10 +2773,6 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 		end
 		exportCacheEpochByService[serviceName] = (exportCacheEpochByService[serviceName] or 0) + 1
 		state.exportInstancesByService[serviceName] = nil
-		state.exportDebugIdsByService[serviceName] = nil
-		state.exportDebugIdBufferByService[serviceName] = nil
-		state.exportClassNamesByService[serviceName] = nil
-		state.exportNonArchivableIndicesByService[serviceName] = nil
 	end
 
 	local function isLuaSourceInstance(instance: Instance): boolean
@@ -5084,10 +5010,6 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 		signals.added = function(instance: Instance, exportIncluded: boolean?)
 			local journal = state.changeJournal
 			state.exportInstancesByService[serviceName] = nil
-			state.exportDebugIdsByService[serviceName] = nil
-			state.exportDebugIdBufferByService[serviceName] = nil
-			state.exportClassNamesByService[serviceName] = nil
-			state.exportNonArchivableIndicesByService[serviceName] = nil
 			updateTrackedArchivable(instance, serviceName, exportIncluded)
 			local additions = if journal and journal.nativeAdditions then journal.nativeAdditions[serviceName] else nil
 			local fastInclude = if additions ~= nil and journal and journal.nativeFastInclusion
@@ -5164,10 +5086,6 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 		end
 		signals.removing = function(instance: Instance)
 			state.exportInstancesByService[serviceName] = nil
-			state.exportDebugIdsByService[serviceName] = nil
-			state.exportDebugIdBufferByService[serviceName] = nil
-			state.exportClassNamesByService[serviceName] = nil
-			state.exportNonArchivableIndicesByService[serviceName] = nil
 			local removingParent = instance.Parent
 			local ignored = shouldIgnoreInstance(instance, serviceName)
 			local wasCodeRelevant = not state.onlyCodeMode or hasLuaSourceDescendant(instance)
@@ -5302,10 +5220,6 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 		end
 		state.nonArchivableCountByService[serviceName] = nil
 		state.exportInstancesByService[serviceName] = nil
-		state.exportDebugIdsByService[serviceName] = nil
-		state.exportDebugIdBufferByService[serviceName] = nil
-		state.exportClassNamesByService[serviceName] = nil
-		state.exportNonArchivableIndicesByService[serviceName] = nil
 		state.watchedServices[serviceName] = nil
 		state.lazyObservedServices[serviceName] = nil
 		state.serviceRoots[serviceName] = nil
@@ -5384,10 +5298,6 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 		table.clear(state.archivableByInstance)
 		table.clear(state.nonArchivableCountByService)
 		table.clear(state.exportInstancesByService)
-		table.clear(state.exportDebugIdsByService)
-		table.clear(state.exportDebugIdBufferByService)
-		table.clear(state.exportClassNamesByService)
-		table.clear(state.exportNonArchivableIndicesByService)
 		state.connectedInstanceCount = 0
 		if exportPropertyObserver == nil and propertySignal ~= nil then
 			propertySignal:Disconnect()

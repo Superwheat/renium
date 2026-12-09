@@ -9,7 +9,6 @@ type ServiceState = {
 	nonArchivableInstances: { Instance },
 	originalNonArchivableInstances: { [Instance]: boolean }?,
 	nativeDebugIdBuffer: buffer?,
-	exportCacheKey: { Instance }?,
 	nativeRootPropertyValues: { [string]: any }?,
 	classNames: { string },
 	classIdByName: { [string]: number },
@@ -3199,56 +3198,7 @@ function BridgePluginRuntime.start(context)
 				nativeNonArchivableIndices[1] = 1
 			end
 		end
-		local cachedDebugIdBuffer = if nativeExport
-				and not nativeSnapshot
-				and providedInstances == nativeInstancesOverride
-				and type(Config.studioChanges.exportDebugIdBuffer) == "function"
-			then Config.studioChanges.exportDebugIdBuffer(serviceName)
-			else nil
-		local cachedDebugIds = if cachedDebugIdBuffer == nil
-				and nativeExport
-				and not nativeSnapshot
-				and providedInstances == nativeInstancesOverride
-				and type(Config.studioChanges.exportDebugIds) == "function"
-			then Config.studioChanges.exportDebugIds(serviceName)
-			else nil
-		local cachedClassNames = if nativeExport
-				and not nativeSnapshot
-				and providedInstances == nativeInstancesOverride
-				and type(Config.studioChanges.exportClassNames) == "function"
-			then Config.studioChanges.exportClassNames(serviceName)
-			else nil
-		local cachedNonArchivableIndices = if nativeExport
-				and not nativeSnapshot
-				and providedInstances == nativeInstancesOverride
-				and type(Config.studioChanges.exportNonArchivableIndices) == "function"
-			then Config.studioChanges.exportNonArchivableIndices(serviceName)
-			else nil
-		if cachedDebugIds ~= nil and #cachedDebugIds ~= expectedCount then
-			cachedDebugIds = nil
-			cachedNonArchivableIndices = nil
-		end
-		if cachedClassNames ~= nil and #cachedClassNames ~= expectedCount then
-			cachedClassNames = nil
-		end
-		if cachedNonArchivableIndices ~= nil then
-			descendantsAreArchivable = true
-			for _, nonArchIndex in ipairs(cachedNonArchivableIndices) do
-				if nonArchIndex > 1 and nonArchIndex <= expectedCount then
-					local inst = providedInstances[nonArchIndex]
-					nonArchivableInstance = nonArchivableInstance or inst
-					nonArchivableInstances[#nonArchivableInstances + 1] = inst
-					if nativeNonArchivableIndices then
-						nativeNonArchivableIndices[#nativeNonArchivableIndices + 1] = nonArchIndex
-					end
-				end
-			end
-		end
-		local nativeDebugIdData = if nativeSnapshot
-			then nativeSnapshot.debugIdBuffer
-			elseif cachedDebugIdBuffer ~= nil then cachedDebugIdBuffer
-			elseif cachedDebugIds ~= nil then buffer.fromstring(table.concat(cachedDebugIds, "\0"))
-			else nil
+		local nativeDebugIdData = if nativeSnapshot then nativeSnapshot.debugIdBuffer else nil
 		instanceIdByInstance[stateRoot] = 1
 		nameByIndex[1] = serviceName
 		classNameByIndex[1] = serviceClassName
@@ -3272,7 +3222,7 @@ function BridgePluginRuntime.start(context)
 				instanceIdByInstance[inst] = instanceCount
 			end
 
-			local className = if cachedClassNames ~= nil then cachedClassNames[instanceCount] else inst.ClassName
+			local className = inst.ClassName
 			if classIdByName[className] == nil then
 				classNames[#classNames + 1] = className
 				classIdByName[className] = #classNames - 1
@@ -3314,20 +3264,6 @@ function BridgePluginRuntime.start(context)
 				end
 			end
 		end
-		if
-			nativeExport
-			and not nativeSnapshot
-			and providedInstances ~= nil
-			and providedInstances == nativeInstancesOverride
-			and type(Config.studioChanges.rememberExportMetadata) == "function"
-		then
-			Config.studioChanges.rememberExportMetadata(
-				serviceName,
-				providedInstances,
-				if cachedDebugIdBuffer == nil then nativeDebugIdData else nil,
-				if cachedClassNames == nil then classNameByIndex else nil
-			)
-		end
 
 		-- Native debug ids are positional; a snapshot taken against a tree
 		-- that has since changed would stamp every later object with a
@@ -3355,9 +3291,6 @@ function BridgePluginRuntime.start(context)
 			nonArchivableInstance = nonArchivableInstance,
 			nonArchivableInstances = nonArchivableInstances,
 			nativeDebugIdBuffer = nativeDebugIdData,
-			exportCacheKey = if nativeExport and not nativeSnapshot and providedInstances == nativeInstancesOverride
-				then providedInstances
-				else nil,
 			nativeRootPropertyValues = if nativeSnapshot then nativeSnapshot.rootPropertyValues else nil,
 			classNames = classNames,
 			classIdByName = classIdByName,
@@ -3918,17 +3851,6 @@ function BridgePluginRuntime.start(context)
 					and count == total
 				then
 					state.nativeDebugIdBuffer = debugIdBuffer
-					if
-						state.exportCacheKey ~= nil
-						and type(Config.studioChanges.rememberExportMetadata) == "function"
-					then
-						Config.studioChanges.rememberExportMetadata(
-							serviceName,
-							state.exportCacheKey,
-							debugIdBuffer,
-							nil
-						)
-					end
 				end
 				return {
 					format = "native-overlay-v3",
