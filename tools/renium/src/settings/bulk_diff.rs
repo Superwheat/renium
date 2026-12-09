@@ -20,7 +20,6 @@ use crate::settings::equivalence::{
     reconciliation_property_is_derived, reconciliation_property_values_equal,
 };
 
-type PropertyGroupSlice<'a> = (u8, usize, &'a [u8]);
 #[derive(Clone)]
 enum ExtractedValue {
     Bool(bool),
@@ -52,23 +51,6 @@ impl BulkEdit {
     }
 }
 
-const MAX_HYBRID_EXTRA_ROWS: usize = 256;
-
-enum BlockResult {
-    Fallback,
-    Edits(Vec<BulkEdit>, Vec<(usize, usize)>),
-}
-
-struct BulkDiffContext<'a> {
-    desired: &'a BlockStore<'a>,
-    observed: &'a BlockStore<'a>,
-    desired_rows: &'a [SettingsBytecodeInstance],
-    obs_to_des_opt: Vec<Option<usize>>,
-    is_twin: &'a [bool],
-    database: &'a ReflectionDatabase<'a>,
-    service: &'a str,
-}
-
 pub(crate) struct BulkHybridDelta {
     pub(crate) patch: EditorBulkPropertyPatch,
     pub(crate) extra_desired_rows: Vec<usize>,
@@ -95,16 +77,6 @@ fn log_fallback(service: &str, detail: std::fmt::Arguments<'_>) {
         4,
         format_args!("[renium] bulk diff fallback ({service}): {detail}"),
     );
-}
-
-fn push_hybrid_extra(extra: &mut Vec<(usize, usize)>, pair: (usize, usize)) -> bool {
-    if !extra.contains(&pair) {
-        if extra.len() >= MAX_HYBRID_EXTRA_ROWS {
-            return false;
-        }
-        extra.push(pair);
-    }
-    true
 }
 
 struct CachedStoreTopology {
@@ -219,6 +191,35 @@ fn cached_store_topology(store: &BlockStore<'_>) -> Result<Option<Arc<CachedStor
     Ok(Some(built))
 }
 
+const MAX_EXTRA_ROWS: usize = 256;
+
+type Found = (Vec<BulkEdit>, Vec<(usize, usize)>);
+
+struct Sides<'a> {
+    desired: &'a BlockStore<'a>,
+    observed: &'a BlockStore<'a>,
+    desired_rows: &'a [SettingsBytecodeInstance],
+    observed_rows: &'a [SettingsBytecodeInstance],
+    obs_to_des: &'a [Option<usize>],
+    is_twin: &'a [bool],
+    database: &'a ReflectionDatabase<'a>,
+    service: &'a str,
+}
+
+impl Sides<'_> {
+    fn desired_of(&self, observed: usize) -> Option<usize> {
+        if self.obs_to_des.is_empty() {
+            Some(observed)
+        } else {
+            self.obs_to_des[observed]
+        }
+    }
+
+    fn remap(&self) -> Option<&[Option<usize>]> {
+        (!self.obs_to_des.is_empty()).then_some(self.obs_to_des)
+    }
+}
+
 pub(crate) fn diff_v12_bulk_plain_properties(
     desired_bytes: &[u8],
     observed_bytes: &[u8],
@@ -233,995 +234,646 @@ pub(crate) fn diff_v12_bulk_plain_properties(
     ) else {
         return Ok(BulkDiffOutcome::Fallback);
     };
-    if desired.rows == 0 || observed.rows == 0 {
+    if desired.rows == 0
+        || observed.rows == 0
+        || desired.rows.abs_diff(observed.rows) > MAX_EXTRA_ROWS
+    {
         return Ok(BulkDiffOutcome::Fallback);
     }
-    if desired.rows != observed.rows {
-        if desired.rows.abs_diff(observed.rows) <= MAX_HYBRID_EXTRA_ROWS {
-            return diff_v12_bulk_hybrid_structural(&desired, &observed, None, service);
-        }
-        return Ok(BulkDiffOutcome::Fallback);
-    }
+    let database = rbx_reflection_database::get()?;
     let is_service_root =
         |row: &SettingsBytecodeInstance| row.parent_index.is_none() && row.class_name == service;
     if desired.structure.decoded == observed.structure.decoded
         && desired.structure.digest == observed.structure.digest
     {
-        let Some(topo) = cached_store_topology(&desired)? else {
+        let Some(topology) = cached_store_topology(&desired)? else {
             return Ok(BulkDiffOutcome::Fallback);
         };
-        if !is_service_root(&topo.rows[0]) {
+        if !is_service_root(&topology.rows[0]) {
             return Ok(BulkDiffOutcome::Fallback);
         }
-        return diff_v12_bulk_with_topology(
-            &desired,
-            &observed,
-            (&topo.rows, None),
-            (&topo.sibling_ordinals, &topo.package_root_of, &topo.is_twin),
-            Vec::new(),
+        let sides = Sides {
+            desired: &desired,
+            observed: &observed,
+            desired_rows: &topology.rows,
+            observed_rows: &topology.rows,
+            obs_to_des: &[],
+            is_twin: &topology.is_twin,
+            database,
             service,
+        };
+        return diff_paired(
+            &sides,
+            (&topology.sibling_ordinals, &topology.package_root_of),
+            &topology.package_root_of,
         );
     }
-    let (desired_struct, observed_struct) =
+    let (desired_rows, observed_rows) =
         rayon::join(|| desired.structure(), || observed.structure());
-    let desired_rows = desired_struct?.instances;
-    let observed_rows = observed_struct?.instances;
+    let (mut desired_rows, mut observed_rows) = (desired_rows?.instances, observed_rows?.instances);
     if desired_rows.len() != desired.rows
-        || observed_rows.len() != desired.rows
+        || observed_rows.len() != observed.rows
         || !is_service_root(&desired_rows[0])
         || !is_service_root(&observed_rows[0])
+        || desired_rows[0].name != observed_rows[0].name
     {
+        log_fallback(service, format_args!("root mismatch"));
         return Ok(BulkDiffOutcome::Fallback);
     }
-    let Some(((sibling_ordinals, package_root_of, is_twin), obs_to_des)) =
-        build_bulk_topology(&desired_rows, &observed_rows, service)
-    else {
-        return diff_v12_bulk_hybrid_structural(
-            &desired,
-            &observed,
-            Some((desired_rows, observed_rows)),
-            service,
-        );
-    };
-    diff_v12_bulk_with_topology(
-        &desired,
-        &observed,
-        (&desired_rows, Some(&observed_rows)),
-        (&sibling_ordinals, &package_root_of, &is_twin),
-        obs_to_des,
+    let (desired_ids, observed_ids) = rayon::join(
+        || desired.extract_unique_ids_and_root_camera(&mut desired_rows),
+        || observed.extract_unique_ids_and_root_camera(&mut observed_rows),
+    );
+    let (desired_ids, observed_ids) = (desired_ids?, observed_ids?);
+    desired_rows[0].properties.clear();
+    observed_rows[0].properties.clear();
+    let Some(obs_to_des) = pair_rows(
+        (&desired_rows, &desired_ids),
+        (&observed_rows, &observed_ids),
         service,
-    )
-}
-
-fn diff_v12_bulk_with_topology(
-    desired: &BlockStore<'_>,
-    observed: &BlockStore<'_>,
-    (desired_rows, observed_rows): (
-        &[SettingsBytecodeInstance],
-        Option<&[SettingsBytecodeInstance]>,
-    ),
-    (sibling_ordinals, package_root_of, is_twin): (&[u32], &[Option<usize>], &[bool]),
-    obs_to_des: Vec<Option<usize>>,
-    service: &str,
-) -> Result<BulkDiffOutcome> {
-    let database = rbx_reflection_database::get()?;
-    let ctx = BulkDiffContext {
-        desired,
-        observed,
-        desired_rows,
-        obs_to_des_opt: obs_to_des,
-        is_twin,
+    ) else {
+        return Ok(BulkDiffOutcome::Fallback);
+    };
+    let (Some((ordinals, observed_packages, _)), Some((_, desired_packages, is_twin))) = (
+        compute_single_store_topology(&observed_rows),
+        compute_single_store_topology(&desired_rows),
+    ) else {
+        log_fallback(service, format_args!("topology invalid"));
+        return Ok(BulkDiffOutcome::Fallback);
+    };
+    let sides = Sides {
+        desired: &desired,
+        observed: &observed,
+        desired_rows: &desired_rows,
+        observed_rows: &observed_rows,
+        obs_to_des: &obs_to_des,
+        is_twin: &is_twin,
         database,
         service,
     };
-    let Some((mut all_edits, mut extra_pairs)) = diff_paired_rows(&ctx, &[], false)? else {
+    diff_paired(&sides, (&ordinals, &observed_packages), &desired_packages)
+}
+
+type IdentifiedRows<'a> = (&'a [SettingsBytecodeInstance], &'a [Option<Box<str>>]);
+
+fn pair_rows(
+    (desired, desired_ids): IdentifiedRows<'_>,
+    (observed, observed_ids): IdentifiedRows<'_>,
+    service: &str,
+) -> Option<Vec<Option<usize>>> {
+    let mut by_id: AHashMap<&str, usize> = AHashMap::with_capacity(desired.len());
+    for (row, id) in desired_ids.iter().enumerate().skip(1) {
+        if let Some(id) = id.as_deref()
+            && by_id.insert(id, row).is_some()
+        {
+            log_fallback(service, format_args!("duplicate desired UniqueId"));
+            return None;
+        }
+    }
+    let mut obs_to_des = vec![None; observed.len()];
+    let mut paired = vec![false; desired.len()];
+    obs_to_des[0] = Some(0);
+    paired[0] = true;
+    let mut seen: AHashSet<&str> = AHashSet::with_capacity(observed.len());
+    for (row, id) in observed_ids.iter().enumerate().skip(1) {
+        let Some(id) = id.as_deref() else {
+            continue;
+        };
+        if !seen.insert(id) {
+            log_fallback(service, format_args!("duplicate observed UniqueId"));
+            return None;
+        }
+        if let Some(&partner) = by_id.get(id) {
+            if desired[partner].class_name != observed[row].class_name {
+                log_fallback(service, format_args!("class change on matched UniqueId"));
+                return None;
+            }
+            obs_to_des[row] = Some(partner);
+            paired[partner] = true;
+        }
+    }
+    let mut free: AHashMap<(usize, &str, &str), std::collections::VecDeque<usize>> =
+        AHashMap::new();
+    for (row, instance) in desired.iter().enumerate().skip(1) {
+        if !paired[row] {
+            let key = (
+                instance.parent_index?,
+                instance.name.as_str(),
+                instance.class_name.as_str(),
+            );
+            free.entry(key).or_default().push_back(row);
+        }
+    }
+    let mut children = vec![Vec::new(); observed.len()];
+    for (row, instance) in observed.iter().enumerate().skip(1) {
+        children.get_mut(instance.parent_index?)?.push(row);
+    }
+    let mut queue = std::collections::VecDeque::from([0_usize]);
+    while let Some(parent) = queue.pop_front() {
+        let desired_parent = obs_to_des[parent];
+        for &row in &children[parent] {
+            let instance = &observed[row];
+            if obs_to_des[row].is_none()
+                && let Some(desired_parent) = desired_parent
+                && let Some(list) = free.get_mut(&(
+                    desired_parent,
+                    instance.name.as_str(),
+                    instance.class_name.as_str(),
+                ))
+            {
+                obs_to_des[row] = list.pop_front();
+            } else if obs_to_des[row].is_some() && desired_parent.is_none() {
+                log_fallback(
+                    service,
+                    format_args!("surviving child under unmatched parent"),
+                );
+                return None;
+            }
+            queue.push_back(row);
+        }
+    }
+    let unpaired: AHashSet<(usize, &str)> = free
+        .iter()
+        .filter(|(_, rows)| !rows.is_empty())
+        .map(|((parent, name, _), _)| (*parent, *name))
+        .collect();
+    for (row, instance) in observed.iter().enumerate().skip(1) {
+        if obs_to_des[row].is_none()
+            && let Some(parent) = instance.parent_index.and_then(|parent| obs_to_des[parent])
+            && unpaired.contains(&(parent, instance.name.as_str()))
+        {
+            log_fallback(service, format_args!("class change at one parent and name"));
+            return None;
+        }
+    }
+    Some(obs_to_des)
+}
+
+fn diff_paired(
+    sides: &Sides<'_>,
+    (ordinals, observed_packages): (&[u32], &[Option<usize>]),
+    desired_packages: &[Option<usize>],
+) -> Result<BulkDiffOutcome> {
+    let (desired_rows, observed_rows, service) =
+        (sides.desired_rows, sides.observed_rows, sides.service);
+    let mut left_desired = Vec::new();
+    let mut left_observed = vec![false; observed_rows.len()];
+    if !sides.obs_to_des.is_empty() {
+        let mut paired = vec![false; desired_rows.len()];
+        for (o, row) in observed_rows.iter().enumerate() {
+            let Some(d) = sides.obs_to_des[o] else {
+                left_observed[o] = true;
+                continue;
+            };
+            paired[d] = true;
+            let parent = row.parent_index.and_then(|parent| sides.obs_to_des[parent]);
+            if o > 0 && (desired_rows[d].name != row.name || desired_rows[d].parent_index != parent)
+            {
+                left_desired.push(d);
+                left_observed[o] = true;
+            }
+        }
+        left_desired.extend((0..desired_rows.len()).filter(|d| !paired[*d]));
+    }
+    let count = |left: &[bool]| left.iter().filter(|left| **left).count();
+    let structural = !left_desired.is_empty() || left_observed.contains(&true);
+    if left_desired.len().max(count(&left_observed)) > MAX_EXTRA_ROWS {
+        log_fallback(service, format_args!("structural rows exceed limit"));
         return Ok(BulkDiffOutcome::Fallback);
-    };
+    }
+
+    let found = changed_rows(sides, &left_observed, |rows| compare(sides, rows))?;
+    let mut edits = Vec::new();
+    for unit in found {
+        let Some((mut unit_edits, left)) = unit else {
+            return Ok(BulkDiffOutcome::Fallback);
+        };
+        edits.append(&mut unit_edits);
+        for (d, o) in left {
+            left_desired.push(d);
+            left_observed[o] = true;
+        }
+    }
+    left_desired.sort_unstable();
+    left_desired.dedup();
     let build = |edits| {
         build_bulk_property_patch_with_rows(
-            desired_rows,
-            sibling_ordinals,
-            package_root_of,
+            observed_rows,
+            ordinals,
+            observed_packages,
             edits,
-            database,
+            sides.database,
             service,
         )
     };
-    if extra_pairs.is_empty() {
-        if all_edits.is_empty() {
+    if left_desired.is_empty() && !left_observed.contains(&true) {
+        if edits.is_empty() {
             return Ok(BulkDiffOutcome::Unchanged);
         }
         return Ok(
-            build(all_edits).map_or(BulkDiffOutcome::Fallback, |(patch, _)| {
+            build(edits).map_or(BulkDiffOutcome::Fallback, |(patch, _)| {
                 BulkDiffOutcome::Patch(patch)
             }),
         );
     }
-    extra_pairs.sort_unstable();
-    extra_pairs.dedup();
-    if extra_pairs.len() > MAX_HYBRID_EXTRA_ROWS {
+    if left_desired.len().max(count(&left_observed)) > MAX_EXTRA_ROWS {
+        log_fallback(service, format_args!("extra rows exceed limit"));
+        return Ok(BulkDiffOutcome::Fallback);
+    }
+    let name_of = |row: &'_ SettingsBytecodeInstance| (row.parent_index, row.name.clone());
+    let mut names: AHashSet<(bool, Option<usize>, String)> = AHashSet::new();
+    for &d in &left_desired {
+        let (parent, name) = name_of(&desired_rows[d]);
+        names.insert((true, parent, name));
+    }
+    for (o, row) in observed_rows.iter().enumerate() {
+        if left_observed[o] {
+            let (parent, name) = name_of(row);
+            names.insert((false, parent, name));
+        }
+    }
+    let handled = |o: usize| {
+        let (parent, name) = name_of(&observed_rows[o]);
+        left_observed[o]
+            || names.contains(&(false, parent, name))
+            || sides.desired_of(o).is_some_and(|d| {
+                let (parent, name) = name_of(&desired_rows[d]);
+                names.contains(&(true, parent, name))
+            })
+    };
+    let mut bulk_handled_on_extra = Vec::new();
+    for edit in &edits {
+        if let BulkEdit::Property(o, name, _) = edit
+            && handled(*o)
+        {
+            bulk_handled_on_extra.push((*o, name.clone()));
+        }
+    }
+    edits.retain(|edit| !left_observed[edit.row()] || matches!(edit, BulkEdit::Property(..)));
+    if structural
+        && edits.iter().any(|edit| {
+            let o = edit.row();
+            observed_packages[o].is_some()
+                || (sides.desired_of(o)).is_some_and(|d| desired_packages[d].is_some())
+        })
+    {
         log_fallback(
             service,
-            format_args!("hybrid extra rows {} exceeds limit", extra_pairs.len()),
+            format_args!("structural edit inside linked package"),
         );
         return Ok(BulkDiffOutcome::Fallback);
     }
-    let extra_des_to_obs: AHashMap<usize, usize> = extra_pairs.iter().copied().collect();
-    let mut bulk_handled_on_extra = Vec::new();
-    for edit in &all_edits {
-        if let BulkEdit::Property(row, prop_name, _) = edit
-            && let Some(&o_row) = extra_des_to_obs.get(row)
-        {
-            bulk_handled_on_extra.push((o_row, prop_name.clone()));
-        }
-    }
-    all_edits.retain(|edit| {
-        !extra_des_to_obs.contains_key(&edit.row()) || matches!(edit, BulkEdit::Property(..))
-    });
-    let Some((patch, _)) = build(all_edits) else {
+    let Some((patch, _)) = build(edits) else {
         log_fallback(service, format_args!("hybrid patch below threshold"));
         return Ok(BulkDiffOutcome::Fallback);
     };
+    let extra_observed_rows = (0..observed_rows.len())
+        .filter(|o| left_observed[*o])
+        .collect::<Vec<_>>();
     crate::app::output::log_global(
         4,
         format_args!(
-            "[renium] bulk diff hybrid ({service}): aligned bulk_instances={} extra_rows={}",
+            "[renium] bulk diff hybrid ({service}): bulk_instances={} extra_des={} extra_obs={}",
             patch.instance_count,
-            extra_pairs.len()
+            left_desired.len(),
+            extra_observed_rows.len(),
         ),
     );
-    let obs_to_des = if ctx.obs_to_des_opt.is_empty() {
-        (0..desired_rows.len()).map(Some).collect()
-    } else {
-        ctx.obs_to_des_opt
-    };
     Ok(BulkDiffOutcome::Hybrid(Box::new(BulkHybridDelta {
         patch,
-        extra_desired_rows: extra_pairs.iter().map(|&(d, _)| d).collect(),
-        extra_observed_rows: extra_pairs.iter().map(|&(_, o)| o).collect(),
+        extra_desired_rows: left_desired,
+        extra_observed_rows,
         bulk_handled_on_extra,
-        obs_to_des,
+        obs_to_des: (0..observed_rows.len())
+            .map(|o| sides.desired_of(o))
+            .collect(),
         desired_skeleton: desired_rows.to_vec(),
-        observed_skeleton: observed_rows.unwrap_or(desired_rows).to_vec(),
+        observed_skeleton: observed_rows.to_vec(),
     })))
 }
 
-struct RowColumnHashes {
-    h1: Vec<u64>,
-    h2: Vec<u64>,
-    hx: Vec<u64>,
-    count: Vec<u32>,
-    has_unique_id: Vec<bool>,
-    ambiguous: Vec<bool>,
-}
+type RowPair = (usize, usize, DecodedRowValues, DecodedRowValues);
 
-struct RawHashCtx<'a> {
-    string_hashes: &'a [(u64, u64)],
-    is_settings_id: &'a [bool],
-    remap: Option<&'a [usize]>,
-}
-
-fn mix64(mut x: u64) -> u64 {
-    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-    x ^ (x >> 31)
-}
-
-fn hash_bytes_128(tag: u64, bytes: &[u8]) -> (u64, u64) {
-    let s1 = ahash::RandomState::with_seeds(
-        0x9e37_79b9_7f4a_7c15,
-        0xbf58_476d_1ce4_e5b9,
-        0x94d0_49bb_1331_11eb,
-        0x517c_c1b7_2722_0a95,
-    );
-    let s2 = ahash::RandomState::with_seeds(
-        0xd6e8_feb8_6659_fd93,
-        0xa076_1d64_78bd_642f,
-        0xe703_7ed1_a0b4_28db,
-        0x8ebc_6af0_9c88_c6e3,
-    );
-    (s1.hash_one((tag, bytes)), s2.hash_one((tag, bytes)))
-}
-
-fn combine_128(a: (u64, u64), b: (u64, u64)) -> (u64, u64) {
-    (
-        mix64(a.0 ^ mix64(b.0.wrapping_add(0x9e37_79b9_7f4a_7c15))),
-        mix64(a.1 ^ mix64(b.1.wrapping_add(0xd6e8_feb8_6659_fd93))),
-    )
-}
-
-fn block_string_hashes(store: &BlockStore<'_>, open: &OpenBlock) -> (Vec<(u64, u64)>, Vec<bool>) {
-    let mut hashes = Vec::with_capacity(open.strings.len());
-    let mut is_settings_id = Vec::with_capacity(open.strings.len());
-    for entry in &open.strings {
-        match entry {
-            BlockString::Own(text) => {
-                hashes.push(hash_bytes_128(0, text.as_bytes()));
-                is_settings_id.push(text == "settingsId");
-            }
-            BlockString::Pool(idx) => {
-                hashes.push(hash_bytes_128(1, &store.hashes[*idx]));
-                is_settings_id.push(false);
-            }
-        }
-    }
-    (hashes, is_settings_id)
-}
-
-fn hash_ref_fallback(
-    r: &mut BytecodeReader<'_>,
-    ambiguous: &mut bool,
-) -> Result<Option<(u64, u64)>> {
-    let flags = r.read_var_u64().context("Missing ref flags")?;
-    if flags & !63 != 0 {
-        return Ok(None);
-    }
-    if flags == 0 {
-        return Ok(Some((mix64(10), mix64(0x10_u64))));
-    }
-    if flags & 1 != 0 {
-        let _ = r.read_len("ref instance id")?;
-    }
-    if flags & 2 != 0 {
-        let _ = r.read_len("ref debug id")?;
-    }
-    if flags & 4 != 0 {
-        let len = r.read_collection_len("ref path segment count")?;
-        for _ in 0..len {
-            let _ = r.read_len("ref path segment")?;
-        }
-    }
-    if flags & 8 != 0 {
-        let _ = r.read_len("ref path")?;
-    }
-    if flags & 16 != 0 {
-        let _ = r.read_len("ref settings id")?;
-    }
-    if flags & 32 != 0 {
-        let len = r.read_collection_len("ref path ordinal count")?;
-        for _ in 0..len {
-            let _ = r.read_var_u64().context("Missing ref path ordinal")?;
-        }
-    }
-    *ambiguous = true;
-    Ok(Some((0, 0)))
-}
-
-fn hash_raw_value(
-    ctx: &RawHashCtx<'_>,
-    kind: u8,
-    r: &mut BytecodeReader<'_>,
-    depth: usize,
-    ambiguous: &mut bool,
-) -> Result<Option<(u64, u64)>> {
-    if depth > 64 {
-        return Ok(None);
-    }
-    let k = u64::from(kind);
-    let value = match kind {
-        0..=2 => (mix64(k), mix64(k.wrapping_add(1))),
-        3 | 4 => {
-            let v = r.read_var_u64()?;
-            (mix64(k ^ v), mix64(v.rotate_left(13) ^ k))
-        }
-        5 => {
-            let v = u64::from_le_bytes(r.read_bytes(8)?.try_into().unwrap());
-            (mix64(k ^ v), mix64(v.rotate_left(19) ^ k))
-        }
-        20 => {
-            let v = u64::from(u32::from_le_bytes(r.read_bytes(4)?.try_into().unwrap()));
-            (mix64(k ^ v), mix64(v.rotate_left(11) ^ k))
-        }
-        6 | 19 => {
-            let id = r.read_len("string id")?;
-            let Some(&sh) = ctx.string_hashes.get(id) else {
-                return Ok(None);
-            };
-            combine_128((k, k.rotate_left(7)), sh)
-        }
-        NESTED_ENUM_ITEM_KIND => {
-            let ta = r.read_len("enum type string id")?;
-            let na = r.read_len("enum name string id")?;
-            let (Some(&th), Some(&nh)) = (ctx.string_hashes.get(ta), ctx.string_hashes.get(na))
-            else {
-                return Ok(None);
-            };
-            combine_128(combine_128((k, 0), th), nh)
-        }
-        7 => {
-            let len = r.read_collection_len("array length")?;
-            let mut acc = (mix64(k ^ len as u64), mix64(len as u64));
-            for _ in 0..len {
-                let item_kind = r.read_u8().context("Missing array item kind")?;
-                let Some(item_hash) = hash_raw_value(ctx, item_kind, r, depth + 1, ambiguous)?
-                else {
-                    return Ok(None);
-                };
-                acc = combine_128(acc, item_hash);
-            }
-            acc
-        }
-        8 => {
-            let len = r.read_collection_len("object length")?;
-            let mut h1 = mix64(k ^ len as u64);
-            let mut h2 = mix64(len as u64 ^ 0x517c_c1b7_2722_0a95);
-            for _ in 0..len {
-                let key_id = r.read_len("object key string id")?;
-                let Some(&kh) = ctx.string_hashes.get(key_id) else {
-                    return Ok(None);
-                };
-                if ctx.is_settings_id.get(key_id).copied().unwrap_or(false) {
-                    *ambiguous = true;
-                }
-                let val_kind = r.read_u8().context("Missing object value kind")?;
-                let Some(vh) = hash_raw_value(ctx, val_kind, r, depth + 1, ambiguous)? else {
-                    return Ok(None);
-                };
-                let entry = combine_128(kh, vh);
-                h1 = h1.wrapping_add(entry.0);
-                h2 = h2.wrapping_add(entry.1);
-            }
-            (mix64(h1), mix64(h2))
-        }
-        9 => {
-            let len = r.read_len("numeric array length")?;
-            hash_bytes_128(k, r.read_bytes(len.saturating_mul(8))?)
-        }
-        10 => {
-            let Some(vh) = hash_ref_fallback(r, ambiguous)? else {
-                return Ok(None);
-            };
-            vh
-        }
-        21 => {
-            let len = r.read_len("f32 numeric array length")?;
-            hash_bytes_128(k, r.read_bytes(len.saturating_mul(4))?)
-        }
-        11 | 13 => hash_bytes_128(k, r.read_bytes(8)?),
-        12 | 15 => hash_bytes_128(k, r.read_bytes(12)?),
-        14 | 18 => hash_bytes_128(k, r.read_bytes(16)?),
-        16 => hash_bytes_128(k, r.read_bytes(48)?),
-        17 => {
-            let ref_idx = r.read_len("resolved ref index")?;
-            let mapped = match ctx.remap {
-                Some(map) => match map.get(ref_idx).copied() {
-                    Some(v) => v,
-                    None => {
-                        *ambiguous = true;
-                        ref_idx
-                    }
-                },
-                None => ref_idx,
-            };
-            (
-                mix64(k ^ mapped as u64),
-                mix64((mapped as u64).rotate_left(23) ^ k),
-            )
-        }
-        _ => return Ok(None),
-    };
-    Ok(Some(value))
-}
-
-fn read_cframe_group_rotations(
-    kind: u8,
-    gr: &mut BytecodeReader<'_>,
-) -> Result<Option<Vec<[u8; 36]>>> {
-    if kind != 16 {
-        return Ok(None);
-    }
-    let mode = gr.read_u8().context("Missing CFrame group codec")?;
-    match mode {
-        0 => Ok(None),
-        1 => {
-            let rotation_count =
-                checked_cframe_rotation_count(gr.read_len("CFrame rotation table count")?)?;
-            let mut rotations = Vec::with_capacity(gr.capacity(rotation_count, 36));
-            for _ in 0..rotation_count {
-                let bytes = gr.read_bytes(36)?;
-                rotations.push(bytes.try_into().unwrap());
-            }
-            Ok(Some(rotations))
-        }
-        _ => bail!("Unknown CFrame group codec {mode}"),
-    }
-}
-
-fn hash_block_columns(
-    store: &BlockStore<'_>,
-    block_index: usize,
-    remap: Option<&[usize]>,
-) -> Result<RowColumnHashes> {
-    let block = &store.blocks[block_index];
-    let count = block.count;
-    let mut out = RowColumnHashes {
-        h1: vec![0; count],
-        h2: vec![0; count],
-        hx: vec![0; count],
-        count: vec![0; count],
-        has_unique_id: vec![false; count],
-        ambiguous: vec![false; count],
-    };
-    let open = store.open_block(block_index)?;
-    let prop_names = block_property_names(store, &open)?;
-    let (string_hashes, is_settings_id) = block_string_hashes(store, &open);
-    let ctx = RawHashCtx {
-        string_hashes: &string_hashes,
-        is_settings_id: &is_settings_id,
-        remap,
-    };
-    let mut reader = BytecodeReader::new(&open.content[open.rest..]);
-    let specs = read_settings_property_groups(&mut reader, &prop_names)?;
-    reader.finish()?;
-
-    for (prop_name, kind, group_count, body) in specs {
-        let is_unique_id = prop_name == UNIQUE_ID;
-        let prop_hash = if is_unique_id {
-            (0, 0)
-        } else {
-            hash_bytes_128(0x7072_6f70, prop_name.as_bytes())
-        };
-        let mut gr = BytecodeReader::new(body);
-        let cframe_rotations = read_cframe_group_rotations(kind, &mut gr)?;
-        let mut local = 0_usize;
-        let mut prev_ref = 0_usize;
-        let mut group_failed = false;
-        for pos in 0..group_count {
-            local = next_group_instance(local, gr.read_len("property instance index")?, pos)?;
-            anyhow::ensure!(
-                local < count,
-                "A value block gives a value to a row it does not hold"
-            );
-            let mut row_ambiguous = false;
-            let val_hash = if kind == 17 {
-                let ref_idx = decode_resolved_ref_target(&mut gr, store.rows, &mut prev_ref)?;
-                let mapped = match remap {
-                    Some(map) => match map.get(ref_idx).copied() {
-                        Some(v) => v,
-                        None => {
-                            row_ambiguous = true;
-                            ref_idx
-                        }
-                    },
-                    None => ref_idx,
-                };
-                Some((
-                    mix64(17 ^ mapped as u64),
-                    mix64((mapped as u64).rotate_left(23) ^ 17),
-                ))
-            } else if let Some(rotations) = cframe_rotations.as_deref() {
-                let pos_bytes = gr.read_bytes(12)?;
-                let rot_index = gr.read_len("CFrame rotation index")?;
-                let rot_bytes = rotations
-                    .get(rot_index)
-                    .with_context(|| format!("Invalid CFrame rotation index {rot_index}"))?;
-                let mut full = [0u8; 48];
-                full[..12].copy_from_slice(pos_bytes);
-                full[12..].copy_from_slice(rot_bytes);
-                Some(hash_bytes_128(16, &full))
-            } else {
-                hash_raw_value(&ctx, kind, &mut gr, 0, &mut row_ambiguous)?
-            };
-            let Some(vh) = val_hash else {
-                group_failed = true;
-                break;
-            };
-            if is_unique_id {
-                out.has_unique_id[local] = true;
-                continue;
-            }
-            if row_ambiguous {
-                out.ambiguous[local] = true;
-            }
-            let entry = combine_128(prop_hash, vh);
-            out.h1[local] = out.h1[local].wrapping_add(entry.0);
-            out.h2[local] = out.h2[local].wrapping_add(entry.1);
-            out.hx[local] ^= entry.0.rotate_left(17) ^ entry.1;
-            out.count[local] = out.count[local].saturating_add(1);
-        }
-        if group_failed {
-            out.ambiguous.fill(true);
-        } else {
-            gr.finish()?;
-        }
-    }
-    Ok(out)
-}
-
-fn hash_store_rows(store: &BlockStore<'_>, remap: Option<&[usize]>) -> Result<RowColumnHashes> {
-    let block_hashes = (0..store.blocks.len())
-        .into_par_iter()
-        .map(|block_idx| hash_block_columns(store, block_idx, remap))
-        .collect::<Result<Vec<_>>>()?;
-    let mut out = RowColumnHashes {
-        h1: Vec::with_capacity(store.rows),
-        h2: Vec::with_capacity(store.rows),
-        hx: Vec::with_capacity(store.rows),
-        count: Vec::with_capacity(store.rows),
-        has_unique_id: Vec::with_capacity(store.rows),
-        ambiguous: Vec::with_capacity(store.rows),
-    };
-    for mut part in block_hashes {
-        out.h1.append(&mut part.h1);
-        out.h2.append(&mut part.h2);
-        out.hx.append(&mut part.hx);
-        out.count.append(&mut part.count);
-        out.has_unique_id.append(&mut part.has_unique_id);
-        out.ambiguous.append(&mut part.ambiguous);
-    }
-    Ok(out)
-}
-
-pub(crate) fn matching_rows_by_column_hash_stores(
-    stores: (&BlockStore<'_>, &BlockStore<'_>),
-    rows: (&[SettingsBytecodeInstance], &[SettingsBytecodeInstance]),
-    mapping: (&[usize], &[usize], &[bool]),
-    protected: Option<usize>,
-    pending_rows: &[usize],
-) -> Result<Option<Vec<bool>>> {
-    let (desired, observed) = stores;
-    let (desired_rows, observed_rows) = rows;
-    let (places, origins, by_order) = mapping;
-    let row_count = desired.rows;
-    if row_count == 0 || row_count != observed.rows || row_count != desired_rows.len() {
-        return Ok(None);
-    }
-    let is_identity_perm = places.iter().enumerate().all(|(i, &p)| p == i);
-    let remap = (!is_identity_perm).then_some(origins);
-    let (des, obs) = rayon::join(
-        || hash_store_rows(desired, None),
-        || hash_store_rows(observed, remap),
-    );
-    let (des, obs) = (des?, obs?);
-    let mut pending_mask = vec![false; row_count];
-    for &row in pending_rows {
-        if row < row_count {
-            pending_mask[row] = true;
-        }
-    }
-    let mut matched = vec![false; row_count];
-    let mut any = false;
-    for d in 0..row_count {
-        let o = places[d];
-        let d_row = &desired_rows[d];
-        let o_row = &observed_rows[o];
-        let ok = d_row.parent_index.is_some()
-            && o_row.parent_index.is_some()
-            && protected != Some(o)
-            && !pending_mask[d]
-            && !des.ambiguous[d]
-            && !obs.ambiguous[o]
-            && d_row.name == o_row.name
-            && d_row.class_name == o_row.class_name
-            && d_row.parent_index == o_row.parent_index.map(|p| origins[p])
-            && !(by_order[d] && obs.has_unique_id[o] && !des.has_unique_id[d])
-            && des.count[d] == obs.count[o]
-            && des.h1[d] == obs.h1[o]
-            && des.h2[d] == obs.h2[o]
-            && des.hx[d] == obs.hx[o];
-        if ok {
-            matched[d] = true;
-            any = true;
-        }
-    }
-    Ok(any.then_some(matched))
-}
-
-fn build_bulk_topology(
-    desired_rows: &[SettingsBytecodeInstance],
-    observed_rows: &[SettingsBytecodeInstance],
-    service: &str,
-) -> Option<(SingleStoreTopology, Vec<Option<usize>>)> {
-    if observed_rows
-        .iter()
-        .skip(1)
-        .any(|o| o.parent_index.is_none())
-    {
-        return None;
-    }
-    let topology = compute_single_store_topology(desired_rows)?;
-    let same_order = desired_rows.iter().zip(observed_rows).all(|(d, o)| {
-        d.name == o.name && d.class_name == o.class_name && d.parent_index == o.parent_index
-    });
-    if same_order {
-        return Some((topology, Vec::new()));
-    }
-    let Some(mapping) = match_permuted_tree(desired_rows, &topology.0, observed_rows) else {
-        log_fallback(
-            service,
-            format_args!("permuted tree mismatch across {} rows", desired_rows.len()),
-        );
-        return None;
-    };
-    Some((topology, mapping.into_iter().map(Some).collect()))
-}
-
-fn diff_paired_rows(
-    ctx: &BulkDiffContext<'_>,
-    unaligned: &[bool],
-    target_observed: bool,
-) -> Result<Option<PermutedDiffResult>> {
-    let pair_of = |o: usize| {
-        if ctx.obs_to_des_opt.is_empty() {
-            Some(o)
-        } else {
-            ctx.obs_to_des_opt[o]
-        }
-    };
-    let desired_block_at: AHashMap<(usize, usize), usize> = ctx
-        .desired
-        .blocks
-        .iter()
-        .enumerate()
+fn changed_rows<T: Send>(
+    sides: &Sides<'_>,
+    apart: &[bool],
+    unit: impl Fn(&[RowPair]) -> Result<T> + Sync,
+) -> Result<Vec<T>> {
+    let desired_block: AHashMap<(usize, usize), usize> = (sides.desired.blocks.iter().enumerate())
         .map(|(index, block)| ((block.first, block.count), index))
         .collect();
-    let mut aligned_blocks = Vec::new();
+    let mut aligned = Vec::new();
     let mut pairs = Vec::new();
-    for (o_block, block) in ctx.observed.blocks.iter().enumerate() {
+    for (o_block, block) in sides.observed.blocks.iter().enumerate() {
         let mut rows = block.first..block.first + block.count;
-        match desired_block_at.get(&(block.first, block.count)) {
+        match desired_block.get(&(block.first, block.count)) {
             Some(&d_block)
                 if rows
                     .clone()
-                    .all(|o| pair_of(o) == Some(o) && unaligned.get(o) != Some(&true)) =>
+                    .all(|o| sides.desired_of(o) == Some(o) && apart.get(o) != Some(&true)) =>
             {
-                aligned_blocks.push((d_block, o_block));
+                aligned.push((d_block, o_block));
             }
-            _ => pairs.extend(rows.by_ref().filter_map(|o| Some((pair_of(o)?, o)))),
+            _ => pairs.extend(
+                rows.by_ref()
+                    .filter_map(|o| Some((sides.desired_of(o)?, o))),
+            ),
         }
     }
     crate::app::output::log_global(
         5,
         format_args!(
             "[renium] bulk diff layout ({}): identity={} aligned_blocks={} permuted_rows={}",
-            ctx.service,
-            ctx.obs_to_des_opt.is_empty(),
-            aligned_blocks.len(),
+            sides.service,
+            sides.obs_to_des.is_empty(),
+            aligned.len(),
             pairs.len()
         ),
     );
-    let mut edits = Vec::new();
-    let mut extra = Vec::new();
-    let block_results = aligned_blocks
+    let mut found = aligned
         .par_iter()
-        .map(|&(d_block, o_block)| diff_aligned_block(ctx, d_block, o_block))
+        .map(|&(d_block, o_block)| unit(&block_pairs(sides, d_block, o_block)?))
         .collect::<Result<Vec<_>>>()?;
-    for result in block_results {
-        let BlockResult::Edits(mut block_edits, mut block_extra) = result else {
-            return Ok(None);
-        };
-        edits.append(&mut block_edits);
-        extra.append(&mut block_extra);
+    for window in pairs.chunks(BLOCK_ROWS * 4) {
+        let units = window.par_chunks(BLOCK_ROWS);
+        found.extend(
+            units
+                .map(|pairs| unit(&row_pairs(sides, pairs)?))
+                .collect::<Result<Vec<_>>>()?,
+        );
     }
-    if !pairs.is_empty() {
-        let Some((mut pair_edits, mut pair_extra)) =
-            diff_permuted_pairs(ctx, &pairs, target_observed)?
-        else {
-            return Ok(None);
-        };
-        edits.append(&mut pair_edits);
-        extra.append(&mut pair_extra);
-    }
-    Ok(Some((edits, extra)))
+    Ok(found)
 }
 
-fn diff_aligned_block(
-    ctx: &BulkDiffContext<'_>,
-    d_block_index: usize,
-    o_block_index: usize,
-) -> Result<BlockResult> {
-    let d_block = &ctx.desired.blocks[d_block_index];
-    let o_block = &ctx.observed.blocks[o_block_index];
-    if ctx.obs_to_des_opt.is_empty()
-        && d_block.frame.digest == o_block.frame.digest
-        && ctx.desired.bytes[d_block.frame.at..d_block.frame.at + d_block.frame.len]
-            == ctx.observed.bytes[o_block.frame.at..o_block.frame.at + o_block.frame.len]
+fn block_pairs(sides: &Sides<'_>, d_block: usize, o_block: usize) -> Result<Vec<RowPair>> {
+    let (d, o) = (
+        &sides.desired.blocks[d_block],
+        &sides.observed.blocks[o_block],
+    );
+    if sides.obs_to_des.is_empty()
+        && d.frame.digest == o.frame.digest
+        && sides.desired.bytes[d.frame.at..d.frame.at + d.frame.len]
+            == sides.observed.bytes[o.frame.at..o.frame.at + o.frame.len]
     {
-        return Ok(BlockResult::Edits(Vec::new(), Vec::new()));
+        return Ok(Vec::new());
     }
-    let open_d = ctx.desired.open_block(d_block_index)?;
-    let open_o = ctx.observed.open_block(o_block_index)?;
-    let d_prop_names = block_property_names(ctx.desired, &open_d)?;
-    let o_prop_names = block_property_names(ctx.observed, &open_o)?;
-    let mut d_reader = BytecodeReader::new(&open_d.content[open_d.rest..]);
-    let d_specs = read_settings_property_groups(&mut d_reader, &d_prop_names)?;
-    d_reader.finish()?;
-    let mut o_reader = BytecodeReader::new(&open_o.content[open_o.rest..]);
-    let o_specs = read_settings_property_groups(&mut o_reader, &o_prop_names)?;
-    o_reader.finish()?;
-
-    let mut d_by_name: AHashMap<&str, Vec<PropertyGroupSlice<'_>>> = AHashMap::new();
-    for (name, kind, count, body) in d_specs {
-        d_by_name.entry(name).or_default().push((kind, count, body));
+    let open_d = sides.desired.open_block(d_block)?;
+    let open_o = sides.observed.open_block(o_block)?;
+    let changed = changed_columns(sides, &open_d, &open_o)?;
+    if changed.is_empty() {
+        return Ok(Vec::new());
     }
-    let mut o_by_name: AHashMap<&str, Vec<PropertyGroupSlice<'_>>> = AHashMap::new();
-    for (name, kind, count, body) in o_specs {
-        o_by_name.entry(name).or_default().push((kind, count, body));
-    }
-
-    let mut all_names = AHashSet::with_capacity(d_by_name.len() + o_by_name.len());
-    all_names.extend(d_by_name.keys().copied());
-    all_names.extend(o_by_name.keys().copied());
-
-    let block_first = d_block.first;
-    let block_count = d_block.count;
-    let mut edits = Vec::new();
-    let mut extra = Vec::new();
-    let mut cells = Cells::new(ctx.database, ctx.service);
-    let mut d_strings_cache: Option<Vec<String>> = None;
-    let mut o_strings_cache: Option<Vec<String>> = None;
-
-    for prop_name in all_names {
-        let d_groups = d_by_name.get(prop_name).map(Vec::as_slice).unwrap_or(&[]);
-        let o_groups = o_by_name.get(prop_name).map(Vec::as_slice).unwrap_or(&[]);
-
-        if groups_equal_unpooled(ctx, &open_d, &open_o, d_groups, o_groups)? {
-            continue;
-        }
-        if prop_name == UNIQUE_ID {
-            let d_vals = decode_block_property(
-                ctx.desired,
-                &open_d,
-                &mut d_strings_cache,
-                prop_name,
-                d_groups,
-                block_count,
-            )?;
-            let o_vals = decode_block_property(
-                ctx.observed,
-                &open_o,
-                &mut o_strings_cache,
-                prop_name,
-                o_groups,
-                block_count,
-            )?;
-            if !unique_ids_safe_for_positional(&d_vals, &o_vals, block_first, ctx.is_twin) {
-                return Ok(BlockResult::Fallback);
-            }
-            continue;
-        }
-        if prop_name == "CurrentCamera" && ctx.service == "Workspace" && block_first == 0 {
-            let d_vals = decode_block_property(
-                ctx.desired,
-                &open_d,
-                &mut d_strings_cache,
-                prop_name,
-                d_groups,
-                block_count,
-            )?;
-            let mut o_vals = decode_block_property(
-                ctx.observed,
-                &open_o,
-                &mut o_strings_cache,
-                prop_name,
-                o_groups,
-                block_count,
-            )?;
-            if !ctx.obs_to_des_opt.is_empty()
-                && let Some(val) = o_vals.get_mut(&0)
-            {
-                remap_ref_indices_in_value(val, &ctx.obs_to_des_opt);
-            }
-            if d_vals.get(&0) != o_vals.get(&0)
-                && d_vals.contains_key(&0)
-                && o_vals.contains_key(&0)
-                && !push_hybrid_extra(&mut extra, (0, 0))
-            {
-                return Ok(BlockResult::Fallback);
-            }
-            continue;
-        }
-        if prop_name == "Attributes" {
-            let d_attrs = by_row(decode_block_attributes(
-                ctx.desired,
-                &open_d,
-                &mut d_strings_cache,
-                d_groups,
-                block_count,
-            )?);
-            let o_attrs = by_row(decode_block_attributes(
-                ctx.observed,
-                &open_o,
-                &mut o_strings_cache,
-                o_groups,
-                block_count,
-            )?);
-            for (local_row, d_map, o_map) in joined(rows_of(&d_attrs), rows_of(&o_attrs)) {
-                let row = block_first + local_row;
-                let Some(is_extra) = attribute_edits(
-                    (&ctx.desired_rows[row], ctx.service, row),
-                    d_map,
-                    o_map,
-                    &mut edits,
-                ) else {
-                    return Ok(BlockResult::Fallback);
-                };
-                if is_extra && !push_extra_row(ctx.service, &mut extra, row, prop_name) {
-                    return Ok(BlockResult::Fallback);
-                }
-            }
-            continue;
-        }
-        let raw = if matches!(prop_name, "Tags" | "Source" | "LinkedSource" | "Archivable") {
-            None
-        } else {
-            decode_block_raw_extracted_opt(d_groups, &open_d, block_count)?.zip(
-                decode_block_raw_extracted_opt(o_groups, &open_o, block_count)?,
-            )
-        };
-        let mut cell = |local_row: usize, d: Option<Held<'_>>, o: Option<Held<'_>>| {
-            let row = block_first + local_row;
-            let class_name = ctx.desired_rows[row].class_name.as_str();
-            match cells.cell(class_name, prop_name, d, o) {
-                Cell::Same => true,
-                Cell::Extra => push_extra_row(ctx.service, &mut extra, row, prop_name),
-                Cell::Write(value) => {
-                    edits.push(BulkEdit::Property(row, prop_name.to_string(), value));
-                    true
-                }
-            }
-        };
-        if let Some((d_raw, o_raw)) = raw {
-            if !joined(rows_of(&d_raw), rows_of(&o_raw))
-                .all(|(row, d, o)| cell(row, d.map(Held::Typed), o.map(Held::Typed)))
-            {
-                return Ok(BlockResult::Fallback);
-            }
-            continue;
-        }
-        let d_vals = by_row(decode_block_property(
-            ctx.desired,
-            &open_d,
-            &mut d_strings_cache,
-            prop_name,
-            d_groups,
-            block_count,
-        )?);
-        let mut o_vals = by_row(decode_block_property(
-            ctx.observed,
-            &open_o,
-            &mut o_strings_cache,
-            prop_name,
-            o_groups,
-            block_count,
-        )?);
-        if !ctx.obs_to_des_opt.is_empty() {
-            for (_, value) in &mut o_vals {
-                remap_ref_indices_in_value(value, &ctx.obs_to_des_opt);
-            }
-        }
-        if prop_name == "Tags" {
-            for (local_row, d_val, o_val) in joined(rows_of(&d_vals), rows_of(&o_vals)) {
-                let row = block_first + local_row;
-                let class_name = ctx.desired_rows[row].class_name.as_str();
-                if tag_edits(class_name, row, d_val, o_val, &mut edits)
-                    && !push_extra_row(ctx.service, &mut extra, row, prop_name)
-                {
-                    return Ok(BlockResult::Fallback);
-                }
-            }
-        } else if !joined(rows_of(&d_vals), rows_of(&o_vals))
-            .all(|(row, d, o)| cell(row, d.map(Held::Json), o.map(Held::Json)))
-        {
-            return Ok(BlockResult::Fallback);
-        }
-    }
-
-    Ok(BlockResult::Edits(edits, extra))
+    let rows = (d.first..d.first + d.count).collect::<Vec<_>>();
+    let desired = decoded(sides.desired, d_block, &open_d, &rows, Some(&changed), None)?;
+    let observed = decoded(
+        sides.observed,
+        o_block,
+        &open_o,
+        &rows,
+        Some(&changed),
+        sides.remap(),
+    )?;
+    Ok((rows.into_iter().zip(desired).zip(observed))
+        .map(|((row, d), o)| (row, row, d, o))
+        .collect())
 }
 
-fn groups_equal_unpooled(
-    ctx: &BulkDiffContext<'_>,
+fn changed_columns(
+    sides: &Sides<'_>,
     open_d: &OpenBlock,
     open_o: &OpenBlock,
-    d_groups: &[PropertyGroupSlice<'_>],
-    o_groups: &[PropertyGroupSlice<'_>],
-) -> Result<bool> {
-    if d_groups.is_empty() || d_groups.len() != o_groups.len() {
-        return Ok(false);
+) -> Result<AHashSet<String>> {
+    type Groups<'a> = AHashMap<&'a str, Vec<(u8, usize, &'a [u8])>>;
+    fn groups<'a>(open: &'a OpenBlock, names: &'a [String]) -> Result<Groups<'a>> {
+        let mut reader = BytecodeReader::new(&open.content[open.rest..]);
+        let mut by_name = Groups::new();
+        for (name, kind, count, body) in read_settings_property_groups(&mut reader, names)? {
+            by_name
+                .entry(name.as_str())
+                .or_default()
+                .push((kind, count, body));
+        }
+        reader.finish()?;
+        Ok(by_name)
     }
-    let remap = (!ctx.obs_to_des_opt.is_empty()).then_some(ctx.obs_to_des_opt.as_slice());
-    for (&(dk, dc, db), &(ok, oc, ob)) in d_groups.iter().zip(o_groups.iter()) {
-        if dk != ok
-            || dc != oc
-            || !group_bodies_equal_unpooled(
-                dk,
-                dc,
-                db,
-                ob,
-                ctx.desired,
-                open_d,
-                ctx.observed,
-                open_o,
-                remap,
-            )?
+    let text = |store: &BlockStore<'_>, string: &BlockString| match string {
+        BlockString::Own(text) => (text.clone(), [0; 16]),
+        BlockString::Pool(entry) => (String::new(), store.hashes[*entry]),
+    };
+    let same_strings = open_d.strings.len() == open_o.strings.len()
+        && (open_d.strings.iter().zip(&open_o.strings))
+            .all(|(d, o)| text(sides.desired, d) == text(sides.observed, o));
+    let same_rows = sides.obs_to_des.is_empty();
+    let d_names = block_property_names(sides.desired, open_d)?;
+    let o_names = block_property_names(sides.observed, open_o)?;
+    let (d, o) = (groups(open_d, &d_names)?, groups(open_o, &o_names)?);
+    let told_by_bytes = |kind: u8| match kind {
+        7 | 8 | 10 | 17 => same_strings && same_rows,
+        6 | 19 | 22 => same_strings,
+        _ => true,
+    };
+    Ok(d.keys()
+        .chain(o.keys())
+        .filter(|name| {
+            d.get(*name) != o.get(*name) || d[*name].iter().any(|(kind, ..)| !told_by_bytes(*kind))
+        })
+        .map(|name| name.to_string())
+        .collect())
+}
+
+fn decoded(
+    store: &BlockStore<'_>,
+    block: usize,
+    open: &OpenBlock,
+    rows: &[usize],
+    columns: Option<&AHashSet<String>>,
+    remap: Option<&[Option<usize>]>,
+) -> Result<Vec<DecodedRowValues>> {
+    let (first, count) = (store.blocks[block].first, store.blocks[block].count);
+    let mut values = (0..count)
+        .map(|_| DecodedRowValues::default())
+        .collect::<Vec<_>>();
+    store.values(
+        open,
+        &mut values,
+        |local| rows.len() == count || rows.binary_search(&(first + local)).is_ok(),
+        |name, _| columns.is_none_or(|columns| columns.contains(name)),
+        Texts::Marked,
+    )?;
+    Ok(rows
+        .iter()
+        .map(|row| {
+            let mut held = std::mem::take(&mut values[row - first]);
+            if let Some(remap) = remap {
+                for value in (held.properties.values_mut()).chain(held.attributes.values_mut()) {
+                    remap_ref_indices_in_value(value, remap);
+                }
+            }
+            held
+        })
+        .collect())
+}
+
+fn row_pairs(sides: &Sides<'_>, pairs: &[(usize, usize)]) -> Result<Vec<RowPair>> {
+    let read = |store: &BlockStore<'_>, rows: Vec<usize>, remap: Option<&[Option<usize>]>| {
+        let mut by_block: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+        for row in rows {
+            by_block.entry(store.block_of(row)).or_default().push(row);
+        }
+        let mut table = AHashMap::new();
+        for (block, mut rows) in by_block {
+            rows.sort_unstable();
+            let open = store.open_block(block)?;
+            let values = decoded(store, block, &open, &rows, None, remap)?;
+            table.extend(rows.into_iter().zip(values));
+        }
+        anyhow::Ok(table)
+    };
+    let mut desired = read(
+        sides.desired,
+        pairs.iter().map(|pair| pair.0).collect(),
+        None,
+    )?;
+    let mut observed = read(
+        sides.observed,
+        pairs.iter().map(|pair| pair.1).collect(),
+        sides.remap(),
+    )?;
+    Ok((pairs.iter())
+        .filter_map(|&(d, o)| Some((d, o, desired.remove(&d)?, observed.remove(&o)?)))
+        .collect())
+}
+
+fn compare(sides: &Sides<'_>, rows: &[RowPair]) -> Result<Option<Found>> {
+    let mut cells = Cells::new(sides.database, sides.service);
+    let (mut edits, mut left) = (Vec::new(), Vec::new());
+    for (d_row, o_row, desired, observed) in rows {
+        let (d_row, o_row) = (*d_row, *o_row);
+        let instance = &sides.desired_rows[d_row];
+        let class = instance.class_name.as_str();
+        if class == "PackageLink" {
+            continue;
+        }
+        fn attributes(values: &DecodedRowValues) -> Option<&serde_json::Map<String, Value>> {
+            (!values.attributes.is_empty()).then_some(&values.attributes)
+        }
+        let Some(mut is_left) = attribute_edits(
+            (instance, sides.service, o_row),
+            attributes(desired),
+            attributes(observed),
+            &mut edits,
+        ) else {
+            return Ok(None);
+        };
+        if sides.is_twin[d_row]
+            && desired.properties.get(UNIQUE_ID) != observed.properties.get(UNIQUE_ID)
         {
-            return Ok(false);
+            log_fallback(
+                sides.service,
+                format_args!("UniqueId differs on a same-named sibling, row {d_row}"),
+            );
+            return Ok(None);
+        }
+        for (name, d, o) in joined(by_name(desired), by_name(observed)) {
+            if name == UNIQUE_ID {
+                continue;
+            }
+            if name == "CurrentCamera" && sides.service == "Workspace" && d_row == 0 {
+                is_left |= d != o && d.is_some() && o.is_some();
+            } else if name == "Tags" {
+                is_left |= tag_edits(class, o_row, d, o, &mut edits);
+            } else {
+                match cells.cell(class, name, d, o) {
+                    Cell::Same => {}
+                    Cell::Extra => is_left = true,
+                    Cell::Write(value) => {
+                        edits.push(BulkEdit::Property(o_row, name.to_string(), value));
+                    }
+                }
+            }
+        }
+        if is_left {
+            left.push((d_row, o_row));
         }
     }
-    Ok(true)
+    Ok(Some((edits, left)))
+}
+
+pub(crate) fn matching_rows_by_column_hash_stores(
+    (desired, observed): (&BlockStore<'_>, &BlockStore<'_>),
+    (desired_rows, observed_rows): (&[SettingsBytecodeInstance], &[SettingsBytecodeInstance]),
+    (places, origins, by_order): (&[usize], &[usize], &[bool]),
+    protected: Option<usize>,
+    pending_rows: &[usize],
+) -> Result<Option<Vec<bool>>> {
+    let count = desired.rows;
+    if count == 0 || count != observed.rows || count != desired_rows.len() {
+        return Ok(None);
+    }
+    let obs_to_des = if places.iter().enumerate().all(|(d, o)| d == *o) {
+        Vec::new()
+    } else {
+        origins.iter().map(|d| Some(*d)).collect()
+    };
+    let sides = Sides {
+        desired,
+        observed,
+        desired_rows,
+        observed_rows,
+        obs_to_des: &obs_to_des,
+        is_twin: &[],
+        database: rbx_reflection_database::get()?,
+        service: "",
+    };
+    fn unsettled(value: &Value) -> bool {
+        match value {
+            Value::Array(items) => items.iter().any(unsettled),
+            Value::Object(object) => {
+                object.contains_key("settingsId")
+                    || object.get("_type").and_then(Value::as_str) == Some("Ref")
+                        && !object.contains_key("instanceIndex")
+                    || object.values().any(unsettled)
+            }
+            _ => false,
+        }
+    }
+    let differs = |(d_row, _, d, o): &RowPair| {
+        fn plain(values: &DecodedRowValues) -> impl Iterator<Item = (&String, &Value)> + Clone {
+            (values.properties.iter()).filter(|(name, _)| name.as_str() != UNIQUE_ID)
+        }
+        let has_id = |values: &DecodedRowValues| values.properties.contains_key(UNIQUE_ID);
+        d.attributes != o.attributes
+            || !plain(d).eq(plain(o))
+            || (plain(d).map(|(_, value)| value))
+                .chain(d.attributes.values())
+                .any(unsettled)
+            || by_order[*d_row] && has_id(o) && !has_id(d)
+    };
+    let unequal = changed_rows(&sides, &[], |rows| {
+        Ok((rows.iter().filter(|row| differs(row)))
+            .map(|row| row.0)
+            .collect::<Vec<_>>())
+    })?;
+    let mut matched = (0..count)
+        .map(|d| {
+            let (d_row, o_row) = (&desired_rows[d], &observed_rows[places[d]]);
+            d_row.parent_index.is_some()
+                && protected != Some(places[d])
+                && d_row.name == o_row.name
+                && d_row.class_name == o_row.class_name
+                && d_row.parent_index == o_row.parent_index.map(|parent| origins[parent])
+        })
+        .collect::<Vec<_>>();
+    for row in (unequal.into_iter().flatten()).chain(pending_rows.iter().copied()) {
+        if let Some(matched) = matched.get_mut(row) {
+            *matched = false;
+        }
+    }
+    Ok(matched.contains(&true).then_some(matched))
 }
 
 fn is_engine_managed_attribute(name: &str) -> bool {
     name.starts_with("RBX_")
-}
-
-fn scalar_floats_match(a: f64, b: f64, is_f32: bool) -> bool {
-    if is_f32 {
-        crate::settings::equivalence::f32_values_match(a, b)
-    } else {
-        a == b
-    }
-}
-
-fn extracted_values_match(
-    a: &ExtractedValue,
-    b: &ExtractedValue,
-    variant_type: Option<RbxVariantType>,
-    is_byte_color: bool,
-) -> Option<bool> {
-    let is_f32 = variant_type == Some(RbxVariantType::Float32);
-    match (a, b) {
-        (ExtractedValue::Bool(x), ExtractedValue::Bool(y)) => Some(x == y),
-        (ExtractedValue::Int(x), ExtractedValue::Int(y)) => Some(x == y),
-        (ExtractedValue::F64(x), ExtractedValue::F64(y)) => {
-            Some(scalar_floats_match(*x, *y, is_f32))
-        }
-        (ExtractedValue::Int(x), ExtractedValue::F64(y))
-        | (ExtractedValue::F64(y), ExtractedValue::Int(x)) => {
-            if is_f32 {
-                Some(crate::settings::equivalence::f32_values_match(
-                    *x as f64, *y,
-                ))
-            } else {
-                let exact = y.is_finite()
-                    && y.fract() == 0.0
-                    && *y >= (i64::MIN as f64)
-                    && *y < 9_223_372_036_854_775_808.0_f64
-                    && (*y as i64) == *x;
-                Some(exact)
-            }
-        }
-        (ExtractedValue::String(x), ExtractedValue::String(y)) => (x == y).then_some(true),
-        (ExtractedValue::EnumItem(x), ExtractedValue::EnumItem(y)) => (x == y).then_some(true),
-        (ExtractedValue::Vec3(x), ExtractedValue::Vec3(y)) => {
-            Some(x.iter().zip(y).all(|(u, v)| {
-                crate::settings::equivalence::f32_values_match(f64::from(*u), f64::from(*v))
-            }))
-        }
-        (ExtractedValue::Color3(x), ExtractedValue::Color3(y)) => {
-            if is_byte_color {
-                let to_byte = |c: f32| (c.clamp(0.0, 1.0) * 255.0).round() as u8;
-                Some(x.iter().zip(y).all(|(u, v)| to_byte(*u) == to_byte(*v)))
-            } else {
-                Some(x.iter().zip(y).all(|(u, v)| {
-                    crate::settings::equivalence::f32_values_match(f64::from(*u), f64::from(*v))
-                }))
-            }
-        }
-        (ExtractedValue::CFrame(x), ExtractedValue::CFrame(y)) => {
-            let xa = x.map(f64::from);
-            let yb = y.map(f64::from);
-            Some(crate::settings::equivalence::cframes_match_reconciliation(
-                &xa, &yb,
-            ))
-        }
-        _ => None,
-    }
-}
-
-enum Held<'v> {
-    Typed(&'v ExtractedValue),
-    Json(&'v Value),
-}
-
-impl Held<'_> {
-    fn json(&self) -> std::borrow::Cow<'_, Value> {
-        match self {
-            Self::Typed(value) => std::borrow::Cow::Owned((*value).clone().into_json()),
-            Self::Json(value) => std::borrow::Cow::Borrowed(value),
-        }
-    }
 }
 
 enum Cell {
@@ -1233,13 +885,12 @@ enum Cell {
 enum Absent {
     Unknown,
     Unresolved,
-    Default(Value, ExtractedValue),
+    Default(Value),
 }
 
 struct Cells<'d, 'k> {
     database: &'d ReflectionDatabase<'d>,
     service: &'k str,
-    kinds: AHashMap<(&'k str, &'k str), (Option<RbxVariantType>, bool)>,
     absent: AHashMap<(&'k str, &'k str), Absent>,
     eligible: AHashMap<(&'k str, &'k str), bool>,
 }
@@ -1249,7 +900,6 @@ impl<'d, 'k> Cells<'d, 'k> {
         Self {
             database,
             service,
-            kinds: AHashMap::new(),
             absent: AHashMap::new(),
             eligible: AHashMap::new(),
         }
@@ -1259,95 +909,43 @@ impl<'d, 'k> Cells<'d, 'k> {
         &mut self,
         class: &'k str,
         prop: &'k str,
-        d: Option<Held<'_>>,
-        o: Option<Held<'_>>,
+        d: Option<&Value>,
+        o: Option<&Value>,
     ) -> Cell {
-        if reconciliation_property_is_derived(prop) {
+        if d == o || reconciliation_property_is_derived(prop) {
             return Cell::Same;
         }
-        let database = self.database;
-        let (kind, byte_color) = *self.kinds.entry((class, prop)).or_insert_with(|| {
-            match crate::rbx::encode::rbx_model_property_descriptor(database, class, prop)
-                .map(|descriptor| &descriptor.data_type)
-            {
-                Some(RbxDataType::Value(kind)) => {
-                    (Some(*kind), *kind == RbxVariantType::Color3uint8)
-                }
-                _ => (None, false),
-            }
-        });
-        let typed =
-            |a: &ExtractedValue, b: &ExtractedValue| extracted_values_match(a, b, kind, byte_color);
-        match (&d, &o) {
-            (Some(Held::Typed(d)), Some(Held::Typed(o))) => {
-                let equal = typed(d, o).unwrap_or_else(|| {
-                    reconciliation_property_values_equal(
-                        class,
-                        prop,
-                        Some(&(*d).clone().into_json()),
-                        Some(&(*o).clone().into_json()),
-                    )
-                });
-                if equal {
-                    return Cell::Same;
-                }
-            }
-            (Some(Held::Typed(_)) | None, Some(Held::Typed(_)) | None) => {}
-            _ => {
-                let (d, o) = (d.as_ref().map(Held::json), o.as_ref().map(Held::json));
-                let (d, o) = (d.as_deref(), o.as_deref());
-                if d == o {
-                    return Cell::Same;
-                }
-                if d.is_some_and(holds_marker) || o.is_some_and(holds_marker) {
-                    return Cell::Extra;
-                }
-                if reconciliation_property_values_equal(class, prop, d, o) {
-                    return Cell::Same;
-                }
-            }
+        if d.is_some_and(holds_marker) || o.is_some_and(holds_marker) {
+            return Cell::Extra;
         }
-        if class == "PackageLink" {
+        if reconciliation_property_values_equal(class, prop, d, o) || class == "PackageLink" {
             return Cell::Same;
         }
-        let target = match (&d, &o, self.absent(class, prop)) {
-            (Some(Held::Typed(d)), None, Absent::Default(_, default))
-                if typed(d, default) == Some(true) =>
-            {
-                return Cell::Same;
-            }
-            (Some(Held::Typed(d)), ..) => Some((*d).clone()),
-            (Some(Held::Json(d)), ..) => {
-                is_bulk_plain_value_eligible(d).then(|| ExtractedValue::from_json((*d).clone()))
-            }
-            (None, _, Absent::Unknown) => return Cell::Same,
-            (None, _, Absent::Unresolved) => None,
-            (None, o, Absent::Default(json, default)) => {
-                let equal = match o {
-                    Some(Held::Typed(o)) => typed(default, o) == Some(true),
-                    Some(Held::Json(o)) => {
-                        reconciliation_property_values_equal(class, prop, Some(json), Some(o))
+        let target = match d {
+            Some(d) => is_bulk_plain_value_eligible(d).then(|| d.clone()),
+            None => match self.absent(class, prop) {
+                Absent::Unknown => return Cell::Same,
+                Absent::Unresolved => None,
+                Absent::Default(default) => {
+                    if reconciliation_property_values_equal(class, prop, Some(default), o) {
+                        return Cell::Same;
                     }
-                    None => true,
-                };
-                if equal {
-                    return Cell::Same;
+                    Some(default.clone())
                 }
-                Some(default.clone())
-            }
+            },
         };
-        let service = self.service;
+        let (database, service) = (self.database, self.service);
         let eligible = *self.eligible.entry((class, prop)).or_insert_with(|| {
             is_bulk_plain_property_class_eligible(database, service, class, prop)
         });
         match target {
-            Some(target) if class != "Camera" && eligible => Cell::Write(target),
+            Some(target) if class != "Camera" && eligible => {
+                Cell::Write(ExtractedValue::from_json(target))
+            }
             _ => Cell::Extra,
         }
     }
-}
 
-impl<'k> Cells<'_, 'k> {
     fn absent(&mut self, class: &'k str, prop: &'k str) -> &Absent {
         let database = self.database;
         self.absent.entry((class, prop)).or_insert_with(|| {
@@ -1362,8 +960,7 @@ impl<'k> Cells<'_, 'k> {
                 Some(default)
                     if reconciliation_property_values_equal(class, prop, None, Some(&default)) =>
                 {
-                    let typed = ExtractedValue::from_json(default.clone());
-                    Absent::Default(default, typed)
+                    Absent::Default(default)
                 }
                 _ => Absent::Unresolved,
             }
@@ -1396,27 +993,6 @@ fn by_name(values: &DecodedRowValues) -> impl Iterator<Item = (&str, &Value)> {
         .properties
         .iter()
         .map(|(name, value)| (name.as_str(), value))
-}
-
-fn by_row<T>(values: AHashMap<usize, T>) -> Vec<(usize, T)> {
-    let mut values = values.into_iter().collect::<Vec<_>>();
-    values.sort_unstable_by_key(|(row, _)| *row);
-    values
-}
-
-fn rows_of<T>(values: &[(usize, T)]) -> impl Iterator<Item = (usize, &T)> {
-    values.iter().map(|(row, value)| (*row, value))
-}
-
-fn push_extra_row(service: &str, extra: &mut Vec<(usize, usize)>, row: usize, what: &str) -> bool {
-    let pushed = push_hybrid_extra(extra, (row, row));
-    if !pushed {
-        log_fallback(
-            service,
-            format_args!("extra row limit at {what} of row {row}"),
-        );
-    }
-    pushed
 }
 
 fn is_bulk_attribute_value_eligible(value: &Value) -> bool {
@@ -1817,955 +1393,6 @@ fn block_property_names<'a>(store: &'a BlockStore<'_>, open: &'a OpenBlock) -> R
         .collect()
 }
 
-fn block_strings_equal(
-    store_a: &BlockStore<'_>,
-    open_a: &OpenBlock,
-    id_a: usize,
-    store_b: &BlockStore<'_>,
-    open_b: &OpenBlock,
-    id_b: usize,
-) -> bool {
-    match (open_a.strings.get(id_a), open_b.strings.get(id_b)) {
-        (Some(BlockString::Own(a)), Some(BlockString::Own(b))) => a == b,
-        (Some(BlockString::Pool(a)), Some(BlockString::Pool(b))) => {
-            store_a.hashes[*a] == store_b.hashes[*b]
-        }
-        _ => false,
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn group_bodies_equal_unpooled(
-    kind: u8,
-    count: usize,
-    body_a: &[u8],
-    body_b: &[u8],
-    store_a: &BlockStore<'_>,
-    open_a: &OpenBlock,
-    store_b: &BlockStore<'_>,
-    open_b: &OpenBlock,
-    obs_to_des: Option<&[Option<usize>]>,
-) -> Result<bool> {
-    match kind {
-        0..=5 | 9 | 11..=16 | 18 | 20 | 21 => {
-            return Ok(body_a == body_b);
-        }
-        17 if obs_to_des.is_none() => return Ok(body_a == body_b),
-        10 => return Ok(false),
-        _ => {}
-    }
-    let mut ra = BytecodeReader::new(body_a);
-    let mut rb = BytecodeReader::new(body_b);
-    let mut prev_ref_a = 0_usize;
-    let mut prev_ref_b = 0_usize;
-    for pos in 0..count {
-        let da = ra.read_len("property instance index")?;
-        let db = rb.read_len("property instance index")?;
-        if da != db {
-            return Ok(false);
-        }
-        if kind == 17 {
-            let ref_a = if pos == 0 {
-                ra.read_len("resolved ref index")?
-            } else {
-                prev_ref_a
-                    .checked_add_signed(unzigzag_i64(ra.read_var_u64()?) as isize)
-                    .context("Ref delta overflow")?
-            };
-            let ref_b = if pos == 0 {
-                rb.read_len("resolved ref index")?
-            } else {
-                prev_ref_b
-                    .checked_add_signed(unzigzag_i64(rb.read_var_u64()?) as isize)
-                    .context("Ref delta overflow")?
-            };
-            prev_ref_a = ref_a;
-            prev_ref_b = ref_b;
-            let mapped_b = match obs_to_des {
-                Some(map) => match map.get(ref_b).copied().flatten() {
-                    Some(mapped) => mapped,
-                    None => return Ok(false),
-                },
-                None => ref_b,
-            };
-            if ref_a != mapped_b {
-                return Ok(false);
-            }
-            continue;
-        }
-        if !raw_values_equal_unpooled(
-            kind, &mut ra, &mut rb, store_a, open_a, store_b, open_b, obs_to_des, 0,
-        )? {
-            return Ok(false);
-        }
-    }
-    ra.finish()?;
-    rb.finish()?;
-    Ok(true)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn raw_values_equal_unpooled(
-    kind: u8,
-    ra: &mut BytecodeReader<'_>,
-    rb: &mut BytecodeReader<'_>,
-    store_a: &BlockStore<'_>,
-    open_a: &OpenBlock,
-    store_b: &BlockStore<'_>,
-    open_b: &OpenBlock,
-    obs_to_des: Option<&[Option<usize>]>,
-    depth: usize,
-) -> Result<bool> {
-    if depth > 64 {
-        return Ok(false);
-    }
-    match kind {
-        0..=2 => Ok(true),
-        3 | 4 => Ok(ra.read_var_u64()? == rb.read_var_u64()?),
-        5 => Ok(ra.read_bytes(8)? == rb.read_bytes(8)?),
-        20 => Ok(ra.read_bytes(4)? == rb.read_bytes(4)?),
-        6 | 19 => {
-            let sa = ra.read_len("string id")?;
-            let sb = rb.read_len("string id")?;
-            Ok(block_strings_equal(
-                store_a, open_a, sa, store_b, open_b, sb,
-            ))
-        }
-        NESTED_ENUM_ITEM_KIND => {
-            let ta = ra.read_len("enum type string id")?;
-            let tb = rb.read_len("enum type string id")?;
-            let na = ra.read_len("enum name string id")?;
-            let nb = rb.read_len("enum name string id")?;
-            Ok(
-                block_strings_equal(store_a, open_a, ta, store_b, open_b, tb)
-                    && block_strings_equal(store_a, open_a, na, store_b, open_b, nb),
-            )
-        }
-        7 => {
-            let la = ra.read_collection_len("array length")?;
-            let lb = rb.read_collection_len("array length")?;
-            if la != lb {
-                return Ok(false);
-            }
-            for _ in 0..la {
-                let ka = ra.read_u8().context("Missing array item kind")?;
-                let kb = rb.read_u8().context("Missing array item kind")?;
-                if ka != kb
-                    || !raw_values_equal_unpooled(
-                        ka,
-                        ra,
-                        rb,
-                        store_a,
-                        open_a,
-                        store_b,
-                        open_b,
-                        obs_to_des,
-                        depth + 1,
-                    )?
-                {
-                    return Ok(false);
-                }
-            }
-            Ok(true)
-        }
-        8 => {
-            let la = ra.read_collection_len("object length")?;
-            let lb = rb.read_collection_len("object length")?;
-            if la != lb {
-                return Ok(false);
-            }
-            for _ in 0..la {
-                let ka = ra.read_len("object key string id")?;
-                let kb = rb.read_len("object key string id")?;
-                if !block_strings_equal(store_a, open_a, ka, store_b, open_b, kb) {
-                    return Ok(false);
-                }
-                if obs_to_des.is_some() {
-                    let is_ref_key = match open_a.strings.get(ka) {
-                        Some(BlockString::Own(k)) => matches!(
-                            k.as_str(),
-                            "instanceIndex" | "settingsId" | "instanceId" | "debugId"
-                        ),
-                        _ => true,
-                    };
-                    if is_ref_key {
-                        return Ok(false);
-                    }
-                }
-                let va = ra.read_u8().context("Missing object value kind")?;
-                let vb = rb.read_u8().context("Missing object value kind")?;
-                if va != vb
-                    || !raw_values_equal_unpooled(
-                        va,
-                        ra,
-                        rb,
-                        store_a,
-                        open_a,
-                        store_b,
-                        open_b,
-                        obs_to_des,
-                        depth + 1,
-                    )?
-                {
-                    return Ok(false);
-                }
-            }
-            Ok(true)
-        }
-        9 => {
-            let la = ra.read_len("numeric array length")?;
-            let lb = rb.read_len("numeric array length")?;
-            if la != lb {
-                return Ok(false);
-            }
-            Ok(ra.read_bytes(la.saturating_mul(8))? == rb.read_bytes(lb.saturating_mul(8))?)
-        }
-        21 => {
-            let la = ra.read_len("f32 numeric array length")?;
-            let lb = rb.read_len("f32 numeric array length")?;
-            if la != lb {
-                return Ok(false);
-            }
-            Ok(ra.read_bytes(la.saturating_mul(4))? == rb.read_bytes(lb.saturating_mul(4))?)
-        }
-        11 | 13 => Ok(ra.read_bytes(8)? == rb.read_bytes(8)?),
-        12 | 15 => Ok(ra.read_bytes(12)? == rb.read_bytes(12)?),
-        14 | 18 => Ok(ra.read_bytes(16)? == rb.read_bytes(16)?),
-        16 => Ok(ra.read_bytes(48)? == rb.read_bytes(48)?),
-        17 => {
-            let ref_a = ra.read_len("resolved ref index")?;
-            let ref_b = rb.read_len("resolved ref index")?;
-            let mapped_b = match obs_to_des {
-                Some(map) => match map.get(ref_b).copied().flatten() {
-                    Some(mapped) => mapped,
-                    None => return Ok(false),
-                },
-                None => ref_b,
-            };
-            Ok(ref_a == mapped_b)
-        }
-        _ => Ok(false),
-    }
-}
-
-/// Pairs every observed row to its exact desired counterpart by matching top-down
-/// on `(mapped_parent, name, class_name, sibling_ordinal)`. Returns `None` if the
-/// two trees do not have identical hierarchy and sibling ordinals.
-fn match_permuted_tree(
-    desired_rows: &[SettingsBytecodeInstance],
-    desired_ordinals: &[u32],
-    observed_rows: &[SettingsBytecodeInstance],
-) -> Option<Vec<usize>> {
-    let n = desired_rows.len();
-    if observed_rows.len() != n || n == 0 {
-        return None;
-    }
-    if desired_rows[0].parent_index.is_some()
-        || observed_rows[0].parent_index.is_some()
-        || desired_rows[0].name != observed_rows[0].name
-        || desired_rows[0].class_name != observed_rows[0].class_name
-    {
-        return None;
-    }
-    let mut des_lookup: AHashMap<(usize, &str, &str, u32), usize> = AHashMap::with_capacity(n);
-    for (idx, row) in desired_rows.iter().enumerate().skip(1) {
-        let parent = row.parent_index?;
-        if des_lookup
-            .insert(
-                (
-                    parent,
-                    row.name.as_str(),
-                    row.class_name.as_str(),
-                    desired_ordinals[idx],
-                ),
-                idx,
-            )
-            .is_some()
-        {
-            return None;
-        }
-    }
-
-    let mut obs_children: Vec<Vec<usize>> = vec![Vec::new(); n];
-    let mut obs_ordinals = vec![1_u32; n];
-    let mut obs_name_counts: AHashMap<(usize, &str), u32> = AHashMap::with_capacity(n);
-    for (idx, row) in observed_rows.iter().enumerate().skip(1) {
-        let parent = row.parent_index?;
-        if parent >= n {
-            return None;
-        }
-        let ord = obs_name_counts
-            .entry((parent, row.name.as_str()))
-            .or_insert(0);
-        *ord += 1;
-        obs_ordinals[idx] = *ord;
-        obs_children[parent].push(idx);
-    }
-
-    let mut obs_to_des = vec![usize::MAX; n];
-    obs_to_des[0] = 0;
-    let mut matched = 1_usize;
-    let mut queue = std::collections::VecDeque::with_capacity(n);
-    queue.push_back(0_usize);
-    while let Some(o_parent) = queue.pop_front() {
-        let d_parent = obs_to_des[o_parent];
-        for &o_child in &obs_children[o_parent] {
-            let row = &observed_rows[o_child];
-            let &d_child = des_lookup.get(&(
-                d_parent,
-                row.name.as_str(),
-                row.class_name.as_str(),
-                obs_ordinals[o_child],
-            ))?;
-            if obs_to_des[o_child] != usize::MAX {
-                return None;
-            }
-            obs_to_des[o_child] = d_child;
-            matched += 1;
-            queue.push_back(o_child);
-        }
-    }
-    (matched == n).then_some(obs_to_des)
-}
-
-type PermutedDiffResult = (Vec<BulkEdit>, Vec<(usize, usize)>);
-
-fn diff_permuted_pairs(
-    ctx: &BulkDiffContext<'_>,
-    pairs: &[(usize, usize)],
-    target_observed: bool,
-) -> Result<Option<PermutedDiffResult>> {
-    // Bound decoded permuted rows in memory to four v12 storage blocks per pass.
-    const PERMUTED_WINDOW_ROWS: usize = super::BLOCK_ROWS * 4;
-    let desired = ctx.desired;
-    let observed = ctx.observed;
-    let desired_rows = ctx.desired_rows;
-    let is_twin = ctx.is_twin;
-    let database = ctx.database;
-    let service = ctx.service;
-
-    let read_marked = |store: &BlockStore<'_>,
-                       rows: &[usize],
-                       remap: Option<&[Option<usize>]>|
-     -> Result<AHashMap<usize, DecodedRowValues>> {
-        let mut by_block: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
-        for &row in rows {
-            by_block.entry(store.block_of(row)).or_default().push(row);
-        }
-        let blocks: Vec<(usize, Vec<usize>)> = by_block.into_iter().collect();
-        let parts = blocks
-            .par_iter()
-            .map(
-                |(block_idx, block_rows)| -> Result<Vec<(usize, DecodedRowValues)>> {
-                    let first = store.blocks[*block_idx].first;
-                    let count = store.blocks[*block_idx].count;
-                    let open = store.open_block(*block_idx)?;
-                    let mut values = (0..count)
-                        .map(|_| DecodedRowValues::default())
-                        .collect::<Vec<_>>();
-                    let keep_all = block_rows.len() == count;
-                    let keep = |local: usize| {
-                        keep_all || block_rows.binary_search(&(first + local)).is_ok()
-                    };
-                    store.values(&open, &mut values, keep, |_, _| true, Texts::Marked)?;
-                    let mut out = Vec::with_capacity(block_rows.len());
-                    for &row in block_rows {
-                        let mut vals = std::mem::take(&mut values[row - first]);
-                        if let Some(remap) = remap {
-                            for val in vals.properties.values_mut() {
-                                remap_ref_indices_in_value(val, remap);
-                            }
-                            for val in vals.attributes.values_mut() {
-                                remap_ref_indices_in_value(val, remap);
-                            }
-                        }
-                        out.push((row, vals));
-                    }
-                    Ok(out)
-                },
-            )
-            .collect::<Result<Vec<_>>>()?;
-        let mut table = AHashMap::with_capacity(rows.len());
-        for part in parts {
-            for (row, vals) in part {
-                table.insert(row, vals);
-            }
-        }
-        Ok(table)
-    };
-
-    enum ChunkResult {
-        Fallback,
-        Edits(Vec<BulkEdit>, Vec<(usize, usize)>),
-    }
-
-    let remap = (!ctx.obs_to_des_opt.is_empty()).then_some(ctx.obs_to_des_opt.as_slice());
-    let mut edits = Vec::new();
-    let mut extra = Vec::new();
-    for window in pairs.chunks(PERMUTED_WINDOW_ROWS) {
-        let mut des_needed: Vec<usize> = window.iter().map(|&(d, _)| d).collect();
-        let mut obs_needed: Vec<usize> = window.iter().map(|&(_, o)| o).collect();
-        des_needed.sort_unstable();
-        des_needed.dedup();
-        obs_needed.sort_unstable();
-        obs_needed.dedup();
-
-        let (des_table, obs_table) = rayon::join(
-            || read_marked(desired, &des_needed, None),
-            || read_marked(observed, &obs_needed, remap),
-        );
-        let des_table = des_table?;
-        let obs_table = obs_table?;
-
-        let chunk_results = window
-            .par_chunks(2048)
-            .map(|chunk| -> Result<ChunkResult> {
-                let mut chunk_edits = Vec::new();
-                let mut chunk_extra = Vec::new();
-                let mut cells = Cells::new(database, service);
-                for &(d_row, o_row) in chunk {
-                    let Some(d_vals) = des_table.get(&d_row) else {
-                        return Ok(ChunkResult::Fallback);
-                    };
-                    let Some(o_vals) = obs_table.get(&o_row) else {
-                        return Ok(ChunkResult::Fallback);
-                    };
-                    let edit_row = if target_observed { o_row } else { d_row };
-                    let instance = &desired_rows[d_row];
-                    let class_name = instance.class_name.as_str();
-                    if class_name == "PackageLink" {
-                        continue;
-                    }
-                    let Some(mut row_extra) = attribute_edits(
-                        (instance, service, edit_row),
-                        (!d_vals.attributes.is_empty()).then_some(&d_vals.attributes),
-                        (!o_vals.attributes.is_empty()).then_some(&o_vals.attributes),
-                        &mut chunk_edits,
-                    ) else {
-                        return Ok(ChunkResult::Fallback);
-                    };
-                    if !target_observed
-                        && is_twin[d_row]
-                        && d_vals.properties.get(UNIQUE_ID) != o_vals.properties.get(UNIQUE_ID)
-                    {
-                        log_fallback(
-                            service,
-                            format_args!("permuted twin UniqueId mismatch row={d_row}"),
-                        );
-                        return Ok(ChunkResult::Fallback);
-                    }
-                    for (prop_name, d_val, o_val) in joined(by_name(d_vals), by_name(o_vals)) {
-                        if prop_name == UNIQUE_ID {
-                            continue;
-                        }
-                        if prop_name == "CurrentCamera" && service == "Workspace" && d_row == 0 {
-                            row_extra |= d_val != o_val && d_val.is_some() && o_val.is_some();
-                            continue;
-                        }
-                        if prop_name == "Tags" {
-                            row_extra |=
-                                tag_edits(class_name, edit_row, d_val, o_val, &mut chunk_edits);
-                            continue;
-                        }
-                        match cells.cell(
-                            class_name,
-                            prop_name,
-                            d_val.map(Held::Json),
-                            o_val.map(Held::Json),
-                        ) {
-                            Cell::Same => {}
-                            Cell::Extra => row_extra = true,
-                            Cell::Write(value) => chunk_edits.push(BulkEdit::Property(
-                                edit_row,
-                                prop_name.to_string(),
-                                value,
-                            )),
-                        }
-                    }
-                    if row_extra && !push_hybrid_extra(&mut chunk_extra, (d_row, o_row)) {
-                        log_fallback(service, format_args!("permuted extra limit exceeded"));
-                        return Ok(ChunkResult::Fallback);
-                    }
-                }
-                Ok(ChunkResult::Edits(chunk_edits, chunk_extra))
-            })
-            .collect::<Result<Vec<_>>>()?;
-
-        for part in chunk_results {
-            match part {
-                ChunkResult::Fallback => return Ok(None),
-                ChunkResult::Edits(mut chunk_edits, mut chunk_extra) => {
-                    edits.append(&mut chunk_edits);
-                    for pair in chunk_extra.drain(..) {
-                        if !push_hybrid_extra(&mut extra, pair) {
-                            log_fallback(
-                                service,
-                                format_args!("permuted combined extra limit exceeded"),
-                            );
-                            return Ok(None);
-                        }
-                    }
-                }
-            }
-        }
-    }
-    Ok(Some((edits, extra)))
-}
-
-type RowMatchMaps = (Vec<Option<usize>>, Vec<Option<usize>>);
-
-fn match_hybrid_by_unique_id(
-    desired_rows: &[SettingsBytecodeInstance],
-    observed_rows: &[SettingsBytecodeInstance],
-    des_uids: &[Option<Box<str>>],
-    obs_uids: &[Option<Box<str>>],
-    service: &str,
-) -> Option<RowMatchMaps> {
-    let des_count = desired_rows.len();
-    let obs_count = observed_rows.len();
-    let mut des_by_uid: AHashMap<&str, usize> = AHashMap::with_capacity(des_count);
-    for (d_idx, uid_opt) in des_uids.iter().enumerate().skip(1) {
-        if let Some(uid) = uid_opt.as_deref()
-            && des_by_uid.insert(uid, d_idx).is_some()
-        {
-            log_fallback(service, format_args!("duplicate desired UniqueId"));
-            return None;
-        }
-    }
-    let mut obs_to_des = vec![None; obs_count];
-    let mut des_to_obs = vec![None; des_count];
-    obs_to_des[0] = Some(0);
-    des_to_obs[0] = Some(0);
-
-    let mut seen_obs_uid: AHashSet<&str> = AHashSet::with_capacity(obs_count);
-    for (o_idx, uid_opt) in obs_uids.iter().enumerate().skip(1) {
-        let Some(uid) = uid_opt.as_deref() else {
-            continue;
-        };
-        if !seen_obs_uid.insert(uid) {
-            log_fallback(service, format_args!("duplicate observed UniqueId"));
-            return None;
-        }
-        if let Some(&d_idx) = des_by_uid.get(uid) {
-            if desired_rows[d_idx].class_name != observed_rows[o_idx].class_name {
-                log_fallback(
-                    service,
-                    format_args!(
-                        "class change on matched UniqueId ({} -> {})",
-                        observed_rows[o_idx].class_name, desired_rows[d_idx].class_name
-                    ),
-                );
-                return None;
-            }
-            if des_to_obs[d_idx].is_none() {
-                obs_to_des[o_idx] = Some(d_idx);
-                des_to_obs[d_idx] = Some(o_idx);
-            }
-        }
-    }
-
-    let mut des_unmatched_by_key: AHashMap<(usize, &str, &str), Option<usize>> = AHashMap::new();
-    for (d_idx, row) in desired_rows.iter().enumerate().skip(1) {
-        if des_to_obs[d_idx].is_none()
-            && des_uids[d_idx].is_none()
-            && let Some(parent) = row.parent_index
-        {
-            let key = (parent, row.name.as_str(), row.class_name.as_str());
-            des_unmatched_by_key
-                .entry(key)
-                .and_modify(|slot| *slot = None)
-                .or_insert(Some(d_idx));
-        }
-    }
-    if !des_unmatched_by_key.is_empty() {
-        let mut obs_unmatched_by_key: AHashMap<(usize, &str, &str), Option<usize>> =
-            AHashMap::new();
-        for (o_idx, row) in observed_rows.iter().enumerate().skip(1) {
-            if obs_to_des[o_idx].is_none()
-                && obs_uids[o_idx].is_none()
-                && let Some(d_parent) = row.parent_index.and_then(|p| obs_to_des[p])
-            {
-                let key = (d_parent, row.name.as_str(), row.class_name.as_str());
-                obs_unmatched_by_key
-                    .entry(key)
-                    .and_modify(|slot| *slot = None)
-                    .or_insert(Some(o_idx));
-            }
-        }
-        for (key, o_opt) in obs_unmatched_by_key {
-            if let Some(o_idx) = o_opt
-                && let Some(Some(d_idx)) = des_unmatched_by_key.get(&key).copied()
-                && des_to_obs[d_idx].is_none()
-                && obs_to_des[o_idx].is_none()
-            {
-                obs_to_des[o_idx] = Some(d_idx);
-                des_to_obs[d_idx] = Some(o_idx);
-            }
-        }
-    }
-
-    // Class changes without UniqueIds and deleted parents with surviving children
-    // require full planner class-change/recreation handling.
-    let mut unmatched_des_by_parent_name: AHashSet<(usize, &str)> = AHashSet::new();
-    for (d_idx, row) in desired_rows.iter().enumerate().skip(1) {
-        if des_to_obs[d_idx].is_none()
-            && let Some(parent) = row.parent_index
-        {
-            unmatched_des_by_parent_name.insert((parent, row.name.as_str()));
-        }
-    }
-    for (o_idx, row) in observed_rows.iter().enumerate().skip(1) {
-        if obs_to_des[o_idx].is_none() {
-            if let Some(d_parent) = row.parent_index.and_then(|p| obs_to_des[p])
-                && unmatched_des_by_parent_name.contains(&(d_parent, row.name.as_str()))
-            {
-                log_fallback(
-                    service,
-                    format_args!(
-                        "unmatched same-parent/name class change ({})",
-                        row.class_name
-                    ),
-                );
-                return None;
-            }
-        } else if let Some(parent) = row.parent_index
-            && obs_to_des[parent].is_none()
-        {
-            log_fallback(
-                service,
-                format_args!(
-                    "surviving child under unmatched parent ({})",
-                    observed_rows[parent].class_name
-                ),
-            );
-            return None;
-        }
-    }
-
-    Some((obs_to_des, des_to_obs))
-}
-
-fn diff_v12_bulk_hybrid_structural(
-    desired: &BlockStore<'_>,
-    observed: &BlockStore<'_>,
-    predecoded_rows: Option<(Vec<SettingsBytecodeInstance>, Vec<SettingsBytecodeInstance>)>,
-    service: &str,
-) -> Result<BulkDiffOutcome> {
-    let (mut desired_rows, mut observed_rows) = match predecoded_rows {
-        Some(rows) => rows,
-        None => {
-            let (desired_struct, observed_struct) =
-                rayon::join(|| desired.structure(), || observed.structure());
-            (desired_struct?.instances, observed_struct?.instances)
-        }
-    };
-    if desired_rows.len() != desired.rows
-        || observed_rows.len() != observed.rows
-        || desired_rows.is_empty()
-        || observed_rows.is_empty()
-        || desired_rows[0].parent_index.is_some()
-        || observed_rows[0].parent_index.is_some()
-        || desired_rows[0].class_name != service
-        || observed_rows[0].class_name != service
-        || desired_rows[0].name != observed_rows[0].name
-    {
-        log_fallback(service, format_args!("structural root mismatch"));
-        return Ok(BulkDiffOutcome::Fallback);
-    }
-
-    let (des_uids, obs_uids) = rayon::join(
-        || desired.extract_unique_ids_and_root_camera(&mut desired_rows),
-        || observed.extract_unique_ids_and_root_camera(&mut observed_rows),
-    );
-    let des_uids = des_uids?;
-    let obs_uids = obs_uids?;
-    desired_rows[0].properties.clear();
-    observed_rows[0].properties.clear();
-
-    let Some((obs_to_des, des_to_obs)) =
-        match_hybrid_by_unique_id(&desired_rows, &observed_rows, &des_uids, &obs_uids, service)
-    else {
-        return Ok(BulkDiffOutcome::Fallback);
-    };
-
-    let mut extra_des = Vec::new();
-    let mut extra_obs = Vec::new();
-    let mut extra_obs_mask = vec![false; observed_rows.len()];
-    for (o_idx, &d_opt) in obs_to_des.iter().enumerate() {
-        match d_opt {
-            None => {
-                extra_obs.push(o_idx);
-                extra_obs_mask[o_idx] = true;
-            }
-            Some(d_idx) if o_idx > 0 => {
-                let d_row = &desired_rows[d_idx];
-                let o_row = &observed_rows[o_idx];
-                let mapped_o_parent = o_row.parent_index.and_then(|p| obs_to_des[p]);
-                if d_row.name != o_row.name || d_row.parent_index != mapped_o_parent {
-                    extra_des.push(d_idx);
-                    extra_obs.push(o_idx);
-                    extra_obs_mask[o_idx] = true;
-                }
-            }
-            Some(_) => {}
-        }
-    }
-    for (d_idx, &o_opt) in des_to_obs.iter().enumerate() {
-        if o_opt.is_none() {
-            extra_des.push(d_idx);
-        }
-    }
-    if extra_des.is_empty() && extra_obs.is_empty() {
-        log_fallback(
-            service,
-            format_args!("structural diff found no structural rows"),
-        );
-        return Ok(BulkDiffOutcome::Fallback);
-    }
-    if extra_des.len().max(extra_obs.len()) > MAX_HYBRID_EXTRA_ROWS {
-        log_fallback(
-            service,
-            format_args!(
-                "structural extra rows des={} obs={} exceeds limit",
-                extra_des.len(),
-                extra_obs.len()
-            ),
-        );
-        return Ok(BulkDiffOutcome::Fallback);
-    }
-
-    let (Some((obs_ordinals, obs_pkg_root, _)), Some((_, des_pkg_root, des_is_twin))) = (
-        compute_single_store_topology(&observed_rows),
-        compute_single_store_topology(&desired_rows),
-    ) else {
-        log_fallback(service, format_args!("structural topology invalid"));
-        return Ok(BulkDiffOutcome::Fallback);
-    };
-
-    let database = rbx_reflection_database::get()?;
-    let ctx = BulkDiffContext {
-        desired,
-        observed,
-        desired_rows: &desired_rows,
-        obs_to_des_opt: obs_to_des,
-        is_twin: &des_is_twin,
-        database,
-        service,
-    };
-    let Some((mut all_edits, non_bulk_extra)) = diff_paired_rows(&ctx, &extra_obs_mask, true)?
-    else {
-        return Ok(BulkDiffOutcome::Fallback);
-    };
-
-    for (d_row, o_row) in non_bulk_extra {
-        extra_des.push(d_row);
-        extra_obs.push(o_row);
-        extra_obs_mask[o_row] = true;
-    }
-    extra_des.sort_unstable();
-    extra_des.dedup();
-    extra_obs.sort_unstable();
-    extra_obs.dedup();
-    if extra_des.len().max(extra_obs.len()) > MAX_HYBRID_EXTRA_ROWS {
-        log_fallback(
-            service,
-            format_args!(
-                "structural combined extra rows des={} obs={} exceeds limit",
-                extra_des.len(),
-                extra_obs.len()
-            ),
-        );
-        return Ok(BulkDiffOutcome::Fallback);
-    }
-    // Include namesake siblings materialized by prepare_hybrid_bulk_delta so
-    // the delta does not emit duplicate resets for properties patch writes.
-    let mut handled_obs_mask = extra_obs_mask.clone();
-    let mut namesake_obs_keys: AHashSet<(Option<usize>, &str)> = AHashSet::new();
-    let mut namesake_des_keys: AHashSet<(Option<usize>, &str)> = AHashSet::new();
-    for &o_idx in &extra_obs {
-        if let Some(p) = observed_rows[o_idx].parent_index {
-            namesake_obs_keys.insert((Some(p), observed_rows[o_idx].name.as_str()));
-        }
-    }
-    for &d_idx in &extra_des {
-        if let Some(p) = desired_rows[d_idx].parent_index {
-            namesake_des_keys.insert((Some(p), desired_rows[d_idx].name.as_str()));
-        }
-    }
-    if !namesake_obs_keys.is_empty() {
-        for (o_idx, inst) in observed_rows.iter().enumerate() {
-            if namesake_obs_keys.contains(&(inst.parent_index, inst.name.as_str())) {
-                handled_obs_mask[o_idx] = true;
-            }
-        }
-    }
-    if !namesake_des_keys.is_empty() {
-        for (d_idx, inst) in desired_rows.iter().enumerate() {
-            if namesake_des_keys.contains(&(inst.parent_index, inst.name.as_str()))
-                && let Some(o_idx) = des_to_obs[d_idx]
-            {
-                handled_obs_mask[o_idx] = true;
-            }
-        }
-    }
-    let mut bulk_handled_on_extra = Vec::new();
-    for edit in &all_edits {
-        if let BulkEdit::Property(o_row, prop_name, _) = edit
-            && handled_obs_mask[*o_row]
-        {
-            bulk_handled_on_extra.push((*o_row, prop_name.clone()));
-        }
-    }
-    all_edits.retain(|edit| !extra_obs_mask[edit.row()] || matches!(edit, BulkEdit::Property(..)));
-    if all_edits.iter().any(|edit| {
-        let o_row = edit.row();
-        obs_pkg_root[o_row].is_some()
-            || ctx.obs_to_des_opt[o_row].is_some_and(|d_row| des_pkg_root[d_row].is_some())
-    }) {
-        log_fallback(
-            service,
-            format_args!("structural edit inside linked package"),
-        );
-        return Ok(BulkDiffOutcome::Fallback);
-    }
-    let Some((patch, _)) = build_bulk_property_patch_with_rows(
-        &observed_rows,
-        &obs_ordinals,
-        &obs_pkg_root,
-        all_edits,
-        database,
-        service,
-    ) else {
-        log_fallback(
-            service,
-            format_args!("structural hybrid patch below threshold"),
-        );
-        return Ok(BulkDiffOutcome::Fallback);
-    };
-
-    crate::app::output::log_global(
-        4,
-        format_args!(
-            "[renium] bulk diff hybrid ({service}): structural bulk_instances={} extra_des={} extra_obs={}",
-            patch.instance_count,
-            extra_des.len(),
-            extra_obs.len(),
-        ),
-    );
-    let obs_to_des = ctx.obs_to_des_opt;
-    Ok(BulkDiffOutcome::Hybrid(Box::new(BulkHybridDelta {
-        patch,
-        extra_desired_rows: extra_des,
-        extra_observed_rows: extra_obs,
-        bulk_handled_on_extra,
-        obs_to_des,
-        desired_skeleton: desired_rows,
-        observed_skeleton: observed_rows,
-    })))
-}
-
-fn decode_block_attributes(
-    store: &BlockStore<'_>,
-    open: &OpenBlock,
-    strings_cache: &mut Option<Vec<String>>,
-    groups: &[(u8, usize, &[u8])],
-    block_count: usize,
-) -> Result<AHashMap<usize, serde_json::Map<String, Value>>> {
-    if groups.is_empty() {
-        return Ok(AHashMap::new());
-    }
-    let strings: &[String] = strings_cache.get_or_insert_with(|| {
-        open.strings
-            .iter()
-            .map(|s| match s {
-                BlockString::Own(text) => text.clone(),
-                BlockString::Pool(entry) => marker(&store.hashes[*entry]),
-            })
-            .collect()
-    });
-    let budget = store.budget.not_holding();
-    let scope = ValueScope::from_owned(strings, store.rows, &budget);
-    let mut out = AHashMap::new();
-    for &(kind, count, body) in groups {
-        let entries = decode_property_group_body(body, "Attributes", kind, count, scope)?;
-        for entry in entries {
-            if let DecodedGroupEntry::Attributes(local_row, attrs) = entry {
-                anyhow::ensure!(
-                    local_row < block_count,
-                    "A value block gives attributes to a row it does not hold"
-                );
-                out.insert(local_row, attrs);
-            }
-        }
-    }
-    Ok(out)
-}
-
-fn decode_block_property(
-    store: &BlockStore<'_>,
-    open: &OpenBlock,
-    strings_cache: &mut Option<Vec<String>>,
-    prop_name: &str,
-    groups: &[(u8, usize, &[u8])],
-    block_count: usize,
-) -> Result<AHashMap<usize, Value>> {
-    if groups.is_empty() {
-        return Ok(AHashMap::new());
-    }
-    let needs_strings = groups
-        .iter()
-        .any(|&(kind, _, _)| !matches!(kind, 0 | 1 | 2 | 3 | 9 | 11..=16 | 17 | 18 | 20 | 21));
-    let strings: &[String] = if needs_strings {
-        strings_cache.get_or_insert_with(|| {
-            open.strings
-                .iter()
-                .map(|s| match s {
-                    BlockString::Own(text) => text.clone(),
-                    BlockString::Pool(entry) => marker(&store.hashes[*entry]),
-                })
-                .collect()
-        })
-    } else {
-        &[]
-    };
-    let budget = store.budget.not_holding();
-    let scope = ValueScope::from_owned(strings, store.rows, &budget);
-    let mut out = AHashMap::new();
-    for &(kind, count, body) in groups {
-        let entries = decode_property_group_body(body, prop_name, kind, count, scope)?;
-        for entry in entries {
-            if let DecodedGroupEntry::Property(local_row, value) = entry {
-                anyhow::ensure!(
-                    local_row < block_count,
-                    "A value block gives a value to a row it does not hold"
-                );
-                out.insert(local_row, value);
-            }
-        }
-    }
-    Ok(out)
-}
-
-fn unique_ids_safe_for_positional(
-    desired: &AHashMap<usize, Value>,
-    observed: &AHashMap<usize, Value>,
-    block_first: usize,
-    is_twin: &[bool],
-) -> bool {
-    for (&local_row, d_val) in desired {
-        let o_val = observed.get(&local_row);
-        if o_val != Some(d_val) && is_twin[block_first + local_row] {
-            return false;
-        }
-    }
-    for (&local_row, _) in observed {
-        if !desired.contains_key(&local_row) && is_twin[block_first + local_row] {
-            return false;
-        }
-    }
-    true
-}
-
 fn is_bulk_plain_property_class_eligible(
     database: &ReflectionDatabase<'_>,
     service: &str,
@@ -3080,121 +1707,6 @@ impl ExtractedValue {
             Self::Json(v) => v,
         }
     }
-}
-
-fn decode_block_raw_extracted_opt(
-    groups: &[PropertyGroupSlice<'_>],
-    open: &OpenBlock,
-    block_count: usize,
-) -> Result<Option<Vec<(usize, ExtractedValue)>>> {
-    if groups.is_empty() {
-        return Ok(Some(Vec::new()));
-    }
-    let all_fast = groups.iter().all(|&(k, _, body)| match k {
-        1..=6 | 12 | 15 | 19 | 20 => true,
-        16 => body.first() == Some(&0),
-        _ => false,
-    });
-    if !all_fast {
-        return Ok(None);
-    }
-    let total: usize = groups.iter().map(|&(_, c, _)| c).sum();
-    let mut out = Vec::with_capacity(total);
-    for &(kind, count, body) in groups {
-        let mut reader = BytecodeReader::new(body);
-        if kind == 16 {
-            let mode = reader.read_u8().context("Missing CFrame group mode")?;
-            if mode != 0 {
-                return Ok(None);
-            }
-        }
-        let mut row = 0_usize;
-        for pos in 0..count {
-            row = next_group_instance(row, reader.read_len("property instance index")?, pos)?;
-            anyhow::ensure!(row < block_count, "Block row out of range");
-            let val = match kind {
-                1 => ExtractedValue::Bool(false),
-                2 => ExtractedValue::Bool(true),
-                3 => ExtractedValue::Int(unzigzag_i64(reader.read_var_u64()?)),
-                4 => match i64::try_from(reader.read_var_u64()?) {
-                    Ok(i) => ExtractedValue::Int(i),
-                    Err(_) => return Ok(None),
-                },
-                5 => {
-                    let f = f64::from_le_bytes(reader.read_bytes(8)?.try_into().unwrap());
-                    if !f.is_finite() {
-                        return Ok(None);
-                    }
-                    ExtractedValue::F64(f)
-                }
-                6 => {
-                    let sid = reader.read_len("string id")?;
-                    match open.strings.get(sid) {
-                        Some(BlockString::Own(text)) => ExtractedValue::String(text.clone()),
-                        _ => return Ok(None),
-                    }
-                }
-                20 => {
-                    let f = f64::from(f32::from_le_bytes(
-                        reader.read_bytes(4)?.try_into().unwrap(),
-                    ));
-                    if !f.is_finite() {
-                        return Ok(None);
-                    }
-                    ExtractedValue::F64(f)
-                }
-                12 => {
-                    let b = reader.read_bytes(12)?;
-                    let v = [
-                        f32::from_le_bytes(b[0..4].try_into().unwrap()),
-                        f32::from_le_bytes(b[4..8].try_into().unwrap()),
-                        f32::from_le_bytes(b[8..12].try_into().unwrap()),
-                    ];
-                    if !v.iter().all(|c| c.is_finite()) {
-                        return Ok(None);
-                    }
-                    ExtractedValue::Vec3(v)
-                }
-                15 => {
-                    let b = reader.read_bytes(12)?;
-                    let v = [
-                        f32::from_le_bytes(b[0..4].try_into().unwrap()),
-                        f32::from_le_bytes(b[4..8].try_into().unwrap()),
-                        f32::from_le_bytes(b[8..12].try_into().unwrap()),
-                    ];
-                    if !v.iter().all(|c| c.is_finite()) {
-                        return Ok(None);
-                    }
-                    ExtractedValue::Color3(v)
-                }
-                16 => {
-                    let b = reader.read_bytes(48)?;
-                    let mut c = [0.0_f32; 12];
-                    for (i, slot) in c.iter_mut().enumerate() {
-                        *slot = f32::from_le_bytes(b[i * 4..i * 4 + 4].try_into().unwrap());
-                        if !slot.is_finite() {
-                            return Ok(None);
-                        }
-                    }
-                    ExtractedValue::CFrame(c)
-                }
-                19 => {
-                    let sid = reader.read_len("enum string id")?;
-                    match open.strings.get(sid) {
-                        Some(BlockString::Own(text)) => ExtractedValue::EnumItem(text.clone()),
-                        _ => return Ok(None),
-                    }
-                }
-                _ => return Ok(None),
-            };
-            out.push((row, val));
-        }
-        reader.finish()?;
-    }
-    if groups.len() > 1 {
-        out.sort_unstable_by_key(|(r, _)| *r);
-    }
-    Ok(Some(out))
 }
 
 #[cfg(any(windows, target_os = "macos"))]
@@ -3656,7 +2168,9 @@ pub(crate) fn extract_v12_bulk_properties_for_classes(
                                 && is_bulk_plain_value_eligible(&value))
                             .then(|| ExtractedValue::from_json(value)),
                             None => match cells.absent(class, name) {
-                                Absent::Default(_, value) => Some(value.clone()),
+                                Absent::Default(value) => {
+                                    Some(ExtractedValue::from_json(value.clone()))
+                                }
                                 _ => None,
                             },
                         };
@@ -4768,107 +3282,6 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(outcome, BulkExtractOutcome::Fallback));
-    }
-
-    #[test]
-    fn match_permuted_tree_rejects_mismatched_root_and_unpooled_rejects_ref_objects() {
-        let des = vec![
-            part_instance("ws", "Workspace", "Workspace", None, Map::new()),
-            part_instance("p1", "P1", "Part", Some(0), Map::new()),
-        ];
-        let obs = vec![
-            part_instance("ws", "RenamedWorkspace", "Workspace", None, Map::new()),
-            part_instance("p1", "P1", "Part", Some(0), Map::new()),
-        ];
-        assert!(match_permuted_tree(&des, &[1, 1], &obs).is_none());
-
-        let mut des_ref = vec![
-            part_instance("ws", "Workspace", "Workspace", None, Map::new()),
-            part_instance("a", "A", "Part", Some(0), Map::new()),
-            part_instance("b", "B", "Part", Some(0), Map::new()),
-        ];
-        des_ref[1]
-            .properties
-            .insert("CustomObj".into(), json!({"instanceIndex": 2}));
-        let mut obs_ref = vec![
-            part_instance("ws", "Workspace", "Workspace", None, Map::new()),
-            part_instance("b", "B", "Part", Some(0), Map::new()),
-            part_instance("a", "A", "Part", Some(0), Map::new()),
-        ];
-        obs_ref[2]
-            .properties
-            .insert("CustomObj".into(), json!({"instanceIndex": 2}));
-        let des_b = encode_settings_bytecode(&SettingsBytecode {
-            version: SETTINGS_BINARY_VERSION,
-            instances: des_ref,
-        })
-        .unwrap();
-        let obs_b = encode_settings_bytecode(&SettingsBytecode {
-            version: SETTINGS_BINARY_VERSION,
-            instances: obs_ref,
-        })
-        .unwrap();
-        let store_d = BlockStore::open(&des_b).unwrap();
-        let store_o = BlockStore::open(&obs_b).unwrap();
-        let open_d = store_d.open_block(0).unwrap();
-        let open_o = store_o.open_block(0).unwrap();
-        let mut body_out = Vec::new();
-        write_var_u64(&mut body_out, 0).unwrap();
-        write_var_u64(&mut body_out, 99).unwrap();
-        let mut body_a = Vec::new();
-        write_var_u64(&mut body_a, 0).unwrap();
-        write_var_u64(&mut body_a, 99).unwrap();
-        let eq = group_bodies_equal_unpooled(
-            17,
-            1,
-            &body_a,
-            &body_out,
-            &store_d,
-            &open_d,
-            &store_o,
-            &open_o,
-            Some(&[Some(0), Some(2), Some(1)]),
-        )
-        .unwrap();
-        assert!(!eq, "out-of-bounds ref_b under permutation must not match");
-        let idx_d = open_d
-            .strings
-            .iter()
-            .position(|s| matches!(s, BlockString::Own(t) if t == "instanceIndex"))
-            .expect("instanceIndex string in des");
-        let idx_o = open_o
-            .strings
-            .iter()
-            .position(|s| matches!(s, BlockString::Own(t) if t == "instanceIndex"))
-            .expect("instanceIndex string in obs");
-        let mut obj_a = Vec::new();
-        write_var_u64(&mut obj_a, 0).unwrap();
-        write_var_u64(&mut obj_a, 1).unwrap();
-        write_var_u64(&mut obj_a, idx_d as u64).unwrap();
-        obj_a.push(3_u8);
-        write_var_u64(&mut obj_a, zigzag_i64(2)).unwrap();
-        let mut obj_b = Vec::new();
-        write_var_u64(&mut obj_b, 0).unwrap();
-        write_var_u64(&mut obj_b, 1).unwrap();
-        write_var_u64(&mut obj_b, idx_o as u64).unwrap();
-        obj_b.push(3_u8);
-        write_var_u64(&mut obj_b, zigzag_i64(2)).unwrap();
-        let obj_eq = group_bodies_equal_unpooled(
-            8,
-            1,
-            &obj_a,
-            &obj_b,
-            &store_d,
-            &open_d,
-            &store_o,
-            &open_o,
-            Some(&[Some(0), Some(2), Some(1)]),
-        )
-        .unwrap();
-        assert!(
-            !obj_eq,
-            "kind-8 object with instanceIndex must not compare equal under permutation"
-        );
     }
 
     #[test]
