@@ -751,29 +751,26 @@ end
 -- first filled with those additions by parent and name (false for a name two
 -- of them share); the service's other groups reuse it.
 local function prepareImportedIdentities(group: any, budget: (((number) -> ())?) -> boolean,
-	additions: { [Instance]: Instance }?, byParent: { [Instance]: { [string]: any } }?, orderedByParent: boolean?,
-	classByInstance: { [Instance]: string }?)
+	additions: { [Instance]: Instance }?, byParent: { [Instance]: { [string]: any } }?)
 	local identities = group.instanceIdentities
 	if identities == nil then return end
 	local nodes, strings = identities.nodes, identities.strings
 	local bytes = buffer.len(nodes)
 	local readu32 = buffer.readu32
 	local instances, childrenByParent, seen, repeated = table.create(bytes // 20), {}, {}, {}
-	if not orderedByParent then
-		for offset = 4, bytes - 16, 20 do
-			if readu32(nodes, offset) > 1 then
-				local parent = readu32(nodes, offset - 4)
-				local names = repeated[parent] or {}
-				repeated[parent] = names
-				names[readu32(nodes, offset + 4)] = true
-			end
+	for offset = 4, bytes - 16, 20 do
+		if readu32(nodes, offset) > 1 then
+			local parent = readu32(nodes, offset - 4)
+			local names = repeated[parent] or {}
+			repeated[parent] = names
+			names[readu32(nodes, offset + 4)] = true
 		end
 	end
 	local started = os.clock()
 	local childCalls, arrived = 0, 0
 	local observeWait, finishWork = BridgeConnection.profileWaitObserver(
 		"import live identities: scheduler yield", "import live identities: validation work")
-	if not orderedByParent and byParent ~= nil and next(byParent) == nil then
+	if byParent ~= nil and next(byParent) == nil then
 		for addition, parent in pairs(additions or {}) do
 			budget(observeWait)
 			local named = byParent[parent]
@@ -785,39 +782,20 @@ local function prepareImportedIdentities(group: any, budget: (((number) -> ())?)
 			named[additionName] = if named[additionName] == nil then addition else false
 		end
 	end
-	local yielded = false
 	for offset = 0, bytes - 20, 20 do
-		if budget(observeWait) then
-			yielded = true
-		end
+		budget(observeWait)
 		local parent, ordinal = readu32(nodes, offset), readu32(nodes, offset + 4)
 		local nameIndex = readu32(nodes, offset + 8)
 		local name, class = strings[nameIndex + 1], strings[readu32(nodes, offset + 12) + 1]
 		local instance = nil
 		if parent ~= 0 and byParent ~= nil then
-			if orderedByParent then
-				local named = byParent[instances[parent]]
-				local siblings = if named ~= nil then named[name] else nil
-				local candidate = if typeof(siblings) == "Instance"
-					then (if ordinal == 1 then siblings else nil)
-					elseif siblings ~= nil then siblings[ordinal]
-					else nil
-				if candidate ~= nil and not seen[candidate]
-					and (if classByInstance ~= nil then classByInstance[candidate] or candidate.ClassName else candidate.ClassName) == class
-					and (not yielded or candidate.Parent == instances[parent])
-				then
-					instance = candidate
-					arrived += 1
-				end
-			else
-				local repeatedParent = repeated[parent]
-				local named = if not (repeatedParent ~= nil and repeatedParent[nameIndex])
-					then byParent[instances[parent]] else nil
-				local candidate = if named ~= nil then named[name] else nil
-				if candidate and not seen[candidate] and candidate.ClassName == class and candidate.Parent == instances[parent] then
-					instance = candidate
-					arrived += 1
-				end
+			local repeatedParent = repeated[parent]
+			local named = if not (repeatedParent ~= nil and repeatedParent[nameIndex])
+				then byParent[instances[parent]] else nil
+			local candidate = if named ~= nil then named[name] else nil
+			if candidate and not seen[candidate] and candidate.ClassName == class and candidate.Parent == instances[parent] then
+				instance = candidate
+				arrived += 1
 			end
 		end
 		if instance == nil then
@@ -10296,12 +10274,11 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 		local engineCreatedById = stringIdSet(params.nativeEngineCreated)
 		transaction.nativeEngineCreatedById = engineCreatedById
 		transaction.nativeCreatedById = native.createdById
-		local additions, orderedByParentByService, classByInstanceByService = ctx.finishNativeImportObservations(
+		local additions = ctx.finishNativeImportObservations(
 			transaction.transactionId,
 			native.createdById,
 			engineRemovedById,
-			engineCreatedById,
-			budget
+			engineCreatedById
 		)
 		finishPhase("observations")
 		transaction.assertOwnership()
@@ -10363,15 +10340,9 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 				error("Native insertion returned unexpected roots")
 			end
 			group.incoming = ordered
-			local orderedByParent = if orderedByParentByService ~= nil then orderedByParentByService[group.serviceName] else nil
-			if orderedByParent ~= nil then
-				local classByInstance = if classByInstanceByService ~= nil then classByInstanceByService[group.serviceName] else nil
-				prepareImportedIdentities(group, budget, additions[group.serviceName], orderedByParent, true, classByInstance)
-			else
-				local byParent = byParentByService[group.serviceName] or {}
-				byParentByService[group.serviceName] = byParent
-				prepareImportedIdentities(group, budget, additions[group.serviceName], byParent)
-			end
+			local byParent = byParentByService[group.serviceName] or {}
+			byParentByService[group.serviceName] = byParent
+			prepareImportedIdentities(group, budget, additions[group.serviceName], byParent)
 		end
 		finishPhase("identityValidation")
 		transaction.assertOwnership()

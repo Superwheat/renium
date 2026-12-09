@@ -12,7 +12,6 @@ local MAX_CHANGE_LOGS_PER_SERVICE = 1024
 local MAX_DIRECT_PROPERTY_CHANGES = 2048
 local MAX_DIRECT_PROPERTY_BYTES = 8 * 1024 * 1024
 local TRACKING_GUARD_TTL_SECONDS = 300
-local NATIVE_SCAN_SLICE_SECONDS = 0.25
 -- Past this many touched instances a service's answer is the whole service.
 local PROOF_TOUCHED_LIMIT = 256
 -- Past this many names one instance's entry names none.
@@ -1111,33 +1110,11 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 		end
 		return nil
 	end
-	local function activeNativeSuspendedServices(journal: any): { [string]: any }?
-		if journal == nil then
-			return nil
-		end
-		return journal.nativeSuspendedServices or journal.nativeScanningServices
-	end
-	local function isNativePreExisting(journal: any, serviceName: string, instance: Instance): boolean
-		local pre = if journal ~= nil and journal.nativePreExisting ~= nil
-			then journal.nativePreExisting[serviceName]
-			else nil
-		return pre ~= nil and pre[instance] == true
-	end
 	local function nativeIncomingTree(instance: Instance): boolean
 		if #nativeParentReceipts == 0 then return false end
-		local activeJournal = state.changeJournal
-		local suspended = activeNativeSuspendedServices(activeJournal)
 		local current: Instance? = instance
 		local depth = 0
 		while current ~= nil and current ~= game and depth < 256 do
-			if suspended ~= nil and current ~= instance then
-				local svc = state.serviceNameByRoot[current]
-				if svc ~= nil and suspended[svc] ~= nil then
-					if not isNativePreExisting(activeJournal, svc, instance) then
-						return true
-					end
-				end
-			end
 			for index = #nativeParentReceipts, 1, -1 do
 				for _, instances in pairs(nativeParentReceipts[index]) do
 					if instances[current] then return true end
@@ -1794,43 +1771,11 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 		return retired.records
 	end
 
-	local connectDescendantAdded: (Instance, string, any) -> RBXScriptConnection
-	local scanSuspendedNativeService: (
-		string,
-		Instance,
-		{ [Instance]: boolean },
-		{ [Instance]: Instance },
-		{ [string]: string }?,
-		{ [string]: boolean }?,
-		{ [Instance]: boolean },
-		(Instance, string) -> boolean,
-		Instance?,
-		boolean,
-		(() -> boolean)?
-	) -> (number, Instance?, { [Instance]: { [string]: any } }, { [Instance]: string })
-
-	local function restoreSuspendedNativeSignals(journal: any)
-		local suspended = if journal ~= nil then journal.nativeSuspendedServices else nil
-		if suspended == nil then
-			return
-		end
-		journal.nativeSuspendedServices = nil
-		for serviceName, service in pairs(suspended) do
-			local signals = serviceSignals[serviceName]
-			if signals ~= nil and signals.connections[1] == nil then
-				signals.connections[1] = connectDescendantAdded(service, serviceName, signals)
-			end
-		end
-	end
-
 	function api.retireChangeJournal(transactionId: string): { any }
 		-- Ownership changed. Hand off local records/observers without replay,
 		-- native receipt processing or touching a newer active journal.
 		local journal = state.changeJournal
 		if journal ~= nil and journal.id == transactionId then
-			journal.nativeScanningServices = nil
-			journal.nativePreExisting = nil
-			restoreSuspendedNativeSignals(journal)
 			retiringJournals[transactionId] = { records = journal.records, journal = journal }
 			state.changeJournal = nil
 		end
@@ -1849,9 +1794,6 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 		end
 		retiringJournals[transactionId] = nil
 		if journal ~= nil then
-			journal.nativeScanningServices = nil
-			journal.nativePreExisting = nil
-			restoreSuspendedNativeSignals(journal)
 			releaseJournalObservers(journal)
 		end
 	end
@@ -2148,10 +2090,7 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 		local fastInclusion = {}
 		local includedClasses = {}
 		local directServices = {}
-		local suspendedServices = {}
-		local preExisting = {}
 		local directConnect = nativeAttributeRelay ~= nil and nativeAttributeRelay.ready and state.itemChangedAvailable
-		local canSuspend = verifiedPushProof == nil and not state.onlyCodeMode and directConnect
 		for serviceName in pairs(journal.services) do
 			local isDirect = directConnect
 				and nativeAttributeRelay ~= nil
@@ -2168,20 +2107,6 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 				local included = config.exportInclusionUnder(serviceName, service)
 				if included ~= nil then
 					fastInclusion[serviceName] = included
-					if canSuspend and isDirect and wholeReplacedServices ~= nil and wholeReplacedServices[serviceName] == true then
-						local signals = serviceSignals[serviceName]
-						if signals ~= nil and signals.added ~= nil and signals.connections[1] ~= nil then
-							local existing = service:GetDescendants()
-							local existingSet = { [service] = true }
-							for _, item in ipairs(existing) do
-								existingSet[item] = true
-							end
-							signals.connections[1]:Disconnect()
-							signals.connections[1] = nil
-							suspendedServices[serviceName] = service
-							preExisting[serviceName] = existingSet
-						end
-					end
 				end
 			end
 		end
@@ -2193,8 +2118,6 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 		journal.nativeCurrentCamera = Workspace.CurrentCamera
 		journal.nativeDirtyExportServices = {}
 		journal.nativeDirectConnect = directConnect
-		journal.nativeSuspendedServices = if next(suspendedServices) ~= nil then suspendedServices else nil
-		journal.nativePreExisting = if next(preExisting) ~= nil then preExisting else nil
 		nativeParentReceipts[#nativeParentReceipts + 1] = additions
 	end
 
@@ -2570,27 +2493,20 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 		transactionId: string,
 		createdById: { [string]: string }?,
 		engineRemovedById: { [string]: boolean }?,
-		engineCreatedById: { [string]: boolean }?,
-		yieldForBudget: (() -> boolean)?
-	): ({ [string]: { [Instance]: Instance } }, { [string]: { [Instance]: { [string]: any } } }?, { [string]: { [Instance]: string } }?)
+		engineCreatedById: { [string]: boolean }?
+	): { [string]: { [Instance]: Instance } }
 		local journal = state.changeJournal
 		if journal == nil then
-			return {}, nil, nil
+			return {}
 		end
 		if journal.id ~= transactionId then
 			error("Native import observation belongs to another transaction")
 		end
 		local additions = journal.nativeAdditions
 		if additions == nil then
-			restoreSuspendedNativeSignals(journal)
-			return {}, nil, nil
+			return {}
 		end
 		local dirtyExportServices = journal.nativeDirtyExportServices
-		local addedCount = 0
-		local suspendedServices = journal.nativeSuspendedServices
-		local preExisting = journal.nativePreExisting
-		local fastInclusion = journal.nativeFastInclusion
-		local currentCamera = journal.nativeCurrentCamera
 		local obsStarted = os.clock()
 		journal.nativeAdditions = nil
 		journal.nativeUntaggedClasses = nil
@@ -2629,76 +2545,15 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 				end
 			end
 		end
-		journal.nativeScanningServices = suspendedServices
-		restoreSuspendedNativeSignals(journal)
-		local orderedByParentByService: { [string]: { [Instance]: { [string]: any } } }? = nil
-		local classByInstanceByService: { [string]: { [Instance]: string } }? = nil
-		if suspendedServices ~= nil then
-			local okScan, scanErr = pcall(function()
-				local orderedMap: { [string]: { [Instance]: { [string]: any } } } = {}
-				local classMap: { [string]: { [Instance]: string } } = {}
-				orderedByParentByService = orderedMap
-				classByInstanceByService = classMap
-				local taggedInstances: { [Instance]: boolean } = {}
-				local needTaggedScan = false
-				for serviceName in pairs(suspendedServices) do
-					local signals = serviceSignals[serviceName]
-					if signals ~= nil and signals.added ~= nil and not state.lazyObservedServices[serviceName] then
-						needTaggedScan = true
-						break
-					end
-				end
-				if needTaggedScan then
-					for _, tag in ipairs(CollectionService:GetAllTags()) do
-						for _, tagged in ipairs(CollectionService:GetTagged(tag)) do
-							taggedInstances[tagged] = true
-						end
-					end
-				end
-				for serviceName, service in pairs(suspendedServices) do
-					local signals = serviceSignals[serviceName]
-					local hasAdded = signals ~= nil and signals.added ~= nil
-					local count, sample, byParent, classByInstance = scanSuspendedNativeService(
-						serviceName,
-						service,
-						preExisting and preExisting[serviceName] or {},
-						additions[serviceName],
-						createdById,
-						engineCreatedById,
-						taggedInstances,
-						fastInclusion[serviceName],
-						currentCamera,
-						hasAdded,
-						yieldForBudget
-					)
-					addedCount += count
-					if sample ~= nil then
-						if dirtyExportServices == nil then
-							dirtyExportServices = {}
-						end
-						dirtyExportServices[serviceName] = sample
-					end
-					orderedMap[serviceName] = byParent
-					classMap[serviceName] = classByInstance
-				end
-			end)
-			journal.nativeScanningServices = nil
-			journal.nativePreExisting = nil
-			if not okScan then
-				error(scanErr, 0)
-			end
-		end
 		if dirtyExportServices ~= nil then
 			local anyDirty = false
 			for serviceName, sampleInstance in pairs(dirtyExportServices) do
 				anyDirty = true
-				if suspendedServices == nil or suspendedServices[serviceName] == nil then
-					state.exportInstancesByService[serviceName] = nil
-					state.exportDebugIdsByService[serviceName] = nil
-					state.exportDebugIdBufferByService[serviceName] = nil
-					state.exportClassNamesByService[serviceName] = nil
-					state.exportNonArchivableIndicesByService[serviceName] = nil
-				end
+				state.exportInstancesByService[serviceName] = nil
+				state.exportDebugIdsByService[serviceName] = nil
+				state.exportDebugIdBufferByService[serviceName] = nil
+				state.exportClassNamesByService[serviceName] = nil
+				state.exportNonArchivableIndicesByService[serviceName] = nil
 				if exportStructureObserver then
 					exportStructureObserver(serviceName, sampleInstance)
 				end
@@ -2709,9 +2564,6 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 			end
 		end
 		for serviceName, instances in pairs(additions) do
-			if suspendedServices ~= nil and suspendedServices[serviceName] ~= nil then
-				continue
-			end
 			if createdById ~= nil then
 				for instance, parent in pairs(instances) do
 					local debugId = instance:GetDebugId(32)
@@ -2735,11 +2587,9 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 			end
 		end
 		if type(config.profileStep) == "function" then
-			config.profileStep("native observations: signals", obsStarted, {
-				instances = addedCount,
-			})
+			config.profileStep("native observations: signals", obsStarted)
 		end
-		return additions, orderedByParentByService, classByInstanceByService
+		return additions
 	end
 
 	local function markDirectValue(
@@ -3565,10 +3415,6 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 		return propertyValueFingerprint(instance, readName, value)
 	end
 
-	local function readRawProperty(instance: Instance, propertyName: string): any
-		return (instance :: any)[propertyName]
-	end
-
 	local function readInstanceProperty(instance: Instance, propertyName: string): any
 		if propertyName == "Scale" and (instance:IsA("Model") or instance:IsA("WorldModel")) then
 			return (instance :: any):GetScale()
@@ -4061,19 +3907,14 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 			local connection = state.instanceConnections[instance]
 			if connection ~= nil and connection ~= nativeAttributeConnection then return end
 			local journal = state.changeJournal
-			local suspended = activeNativeSuspendedServices(journal)
-			local candidateService = if connection == nil
-					and (next(state.lazyObservedServices) ~= nil or suspended ~= nil)
+			local candidateService = if connection == nil and next(state.lazyObservedServices) ~= nil
 				then serviceNameForTrackedInstance(instance)
 				else nil
 			if
 				connection == nil
 				and (
 					candidateService == nil
-					or not (
-						state.lazyObservedServices[candidateService]
-						or (suspended ~= nil and suspended[candidateService] ~= nil)
-					)
+					or not state.lazyObservedServices[candidateService]
 				)
 				and (journal == nil or journal.nativeAdditions == nil)
 			then
@@ -4526,234 +4367,6 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 		state.connectedInstanceCount += 1
 	end
 
-	scanSuspendedNativeService = function(
-		serviceName: string,
-		service: Instance,
-		pre: { [Instance]: boolean },
-		serviceAdditions: { [Instance]: Instance },
-		createdById: { [string]: string }?,
-		engineCreatedById: { [string]: boolean }?,
-		taggedInstances: { [Instance]: boolean },
-		fastInclude: (Instance, string) -> boolean,
-		currentCamera: Instance?,
-		hasAdded: boolean,
-		yieldForBudget: (() -> boolean)?
-	): (number, Instance?, { [Instance]: { [string]: any } }, { [Instance]: string })
-		local startEpoch = exportCacheEpochByService[serviceName] or 0
-		local descendants = service:GetDescendants()
-		local count = #descendants
-		local exportList = table.create(count + 1)
-		local exportDebugIds = table.create(count + 1)
-		local exportClassNames = table.create(count + 1)
-		local exportNonArchivableIndices = {}
-		exportList[1] = service
-		exportDebugIds[1] = service:GetDebugId(32)
-		exportClassNames[1] = service.ClassName
-		if not service.Archivable then
-			exportNonArchivableIndices[1] = 1
-		end
-		local exportCount = 1
-		local nonArchivableCount = 0
-		local addedCount = 0
-		local connectedAdded = 0
-		local sampleInstance: Instance? = nil
-		local byParent: { [Instance]: { [string]: any } } = {}
-		local classByInstance: { [Instance]: string } = {}
-		local classCache: { [string]: boolean } = {}
-		local connService = state.connectionServiceByInstance
-		local instConns = state.instanceConnections
-		local archivableMap = state.archivableByInstance
-		local baselineMap = state.propertyBaselineByInstance
-		local fingerprintMap = state.propertyFingerprintByInstance
-		local unowned = false
-		local cacheValid = true
-		local yield = yieldForBudget
-		if yield == nil then
-			local nextYieldAt = os.clock() + NATIVE_SCAN_SLICE_SECONDS
-			yield = function()
-				if os.clock() < nextYieldAt then
-					return false
-				end
-				task.wait()
-				nextYieldAt = os.clock() + NATIVE_SCAN_SLICE_SECONDS
-				return true
-			end
-		end
-		for i = 1, count do
-			if i % 2048 == 0 then
-				yield()
-			end
-			local instance = descendants[i]
-			local parent = instance.Parent
-			if parent == nil or not instance:IsDescendantOf(service) then
-				cacheValid = false
-				continue
-			end
-			local className = instance.ClassName
-			local exportIncluded = classCache[className]
-			if exportIncluded == nil then
-				exportIncluded = fastInclude(instance, className)
-				classCache[className] = exportIncluded
-			end
-			if not exportIncluded then
-				continue
-			end
-			local debugId = instance:GetDebugId(32)
-			exportCount += 1
-			exportList[exportCount] = instance
-			exportDebugIds[exportCount] = debugId
-			exportClassNames[exportCount] = className
-			if not instance.Archivable then
-				nonArchivableCount += 1
-				archivableMap[instance] = false
-				exportNonArchivableIndices[#exportNonArchivableIndices + 1] = exportCount
-			else
-				archivableMap[instance] = nil
-			end
-			if pre[instance] or instance == currentCamera then
-				continue
-			end
-			if createdById == nil or createdById[debugId] ~= className then
-				if engineCreatedById ~= nil and engineCreatedById[debugId] == true then
-					if hasAdded and not state.lazyObservedServices[serviceName] then
-						connectInstance(instance, serviceName, true, true)
-					end
-					continue
-				end
-				unowned = true
-				local details = changeDetailsForInstance(instance, "added", nil, nil, "descendant added")
-				details.reason = `unowned native insertion: {instance.Name} ({className}), parent {tostring(parent)}`
-				markDirty(serviceName, details)
-				continue
-			end
-			serviceAdditions[instance] = parent
-			classByInstance[instance] = className
-			addedCount += 1
-			if sampleInstance == nil then
-				sampleInstance = instance
-			end
-			local named = byParent[parent]
-			if named == nil then
-				named = {}
-				byParent[parent] = named
-			end
-			local childName = instance.Name
-			local existing = named[childName]
-			if existing == nil then
-				named[childName] = instance
-			elseif typeof(existing) == "Instance" then
-				named[childName] = { existing, instance }
-			else
-				existing[#existing + 1] = instance
-			end
-			if hasAdded and not state.lazyObservedServices[serviceName] then
-				local simple = simpleNativeClassCache[className]
-				if simple == nil then
-					local isConstraint = constraintByClass[className]
-					if isConstraint == nil then
-						isConstraint = instance:IsA("Constraint")
-						constraintByClass[className] = isConstraint
-					end
-					local refProps = refPropsByClass[className]
-					if refProps == nil then
-						local names = RbxDomModule.getReferencePropertyNames(className)
-						refProps = if #names > 0 then names else false
-						refPropsByClass[className] = refProps
-					end
-					simple = (not isConstraint) and (refProps == false)
-					simpleNativeClassCache[className] = simple
-				end
-				if not taggedInstances[instance] then
-					if simple then
-						connService[instance] = serviceName
-						instConns[instance] = nativeAttributeConnection
-						connectedAdded += 1
-					elseif not constraintByClass[className] then
-						local refProps = refPropsByClass[className]
-						if refProps ~= false then
-							local refPlan = refPrimingPlansByClass[className]
-							if refPlan == nil then
-								local slots = {}
-								local built: any = { slots = slots }
-								for _, propertyName in ipairs(refProps) do
-									local key = propertyCacheKey(instance, propertyName)
-									if slots[key] == nil then
-										local readName = propertyReadNameForEvent(instance, propertyName)
-										local ok = pcall(readRawProperty, instance, readName)
-										if not ok and readName ~= propertyName then
-											readName = propertyName
-											ok = pcall(readRawProperty, instance, readName)
-										end
-										if ok then
-											local idx = #built + 1
-											built[idx] = { propertyName, readName, key }
-											slots[key] = idx + 1
-										end
-									end
-								end
-								refPrimingPlansByClass[className] = built
-								refPlan = built
-							end
-							local baselines = baselineMap[instance]
-							local fingerprints = fingerprintMap[instance]
-							local refSlots = refPlan.slots
-							local planLen = #refPlan
-							for slotIndex = 1, planLen do
-								local entry = refPlan[slotIndex]
-								local key = entry[3]
-								if (fingerprints ~= nil and fingerprints[key] ~= nil)
-									or (baselines ~= nil and baselines[1][key] ~= nil and baselines[baselines[1][key]] ~= nil)
-								then
-									continue
-								end
-								local value = (instance :: any)[entry[2]]
-								if baselines == nil then
-									baselines = table.create(planLen + 1)
-									baselines[1] = refSlots
-									baselineMap[instance] = baselines
-									baselines[slotIndex + 1] = if value == nil then NIL_PROPERTY_BASELINE else value
-								elseif baselines[1] == refSlots then
-									baselines[slotIndex + 1] = if value == nil then NIL_PROPERTY_BASELINE else value
-								else
-									if fingerprints == nil then
-										fingerprints = {}
-										fingerprintMap[instance] = fingerprints
-									end
-									fingerprints[key] = propertyValueFingerprint(instance, entry[2], value)
-								end
-							end
-						end
-						connService[instance] = serviceName
-						instConns[instance] = nativeAttributeConnection
-						connectedAdded += 1
-					else
-						connectInstance(instance, serviceName, true, true)
-					end
-				else
-					connectInstance(instance, serviceName, true, true)
-				end
-			end
-		end
-		if connectedAdded > 0 then
-			state.connectedInstanceCount += connectedAdded
-		end
-		if cacheValid and not unowned and (exportCacheEpochByService[serviceName] or 0) == startEpoch then
-			state.nonArchivableCountByService[serviceName] = nonArchivableCount
-			state.exportInstancesByService[serviceName] = exportList
-			state.exportDebugIdsByService[serviceName] = exportDebugIds
-			state.exportDebugIdBufferByService[serviceName] = nil
-			state.exportClassNamesByService[serviceName] = exportClassNames
-			state.exportNonArchivableIndicesByService[serviceName] = exportNonArchivableIndices
-		else
-			state.exportInstancesByService[serviceName] = nil
-			state.exportDebugIdsByService[serviceName] = nil
-			state.exportDebugIdBufferByService[serviceName] = nil
-			state.exportClassNamesByService[serviceName] = nil
-			state.exportNonArchivableIndicesByService[serviceName] = nil
-		end
-		return addedCount, sampleInstance, byParent, classByInstance
-	end
-
 	prepareParentObservers = function(instances: { Instance }, nextParent: Instance?, token: any, serializedInsertion: boolean?)
 		local serviceName = serviceNameForTrackedInstance(nextParent or instances[1])
 		if serviceName == nil then
@@ -4936,7 +4549,7 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 		end
 	end
 
-	connectDescendantAdded = function(service: Instance, serviceName: string, signals: any): RBXScriptConnection
+	local function connectDescendantAdded(service: Instance, serviceName: string, signals: any): RBXScriptConnection
 		return service.DescendantAdded:Connect(function(instance)
 			local journal = state.changeJournal
 			local nativeAdditions = if journal then journal.nativeAdditions else nil
@@ -5260,20 +4873,14 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 				local property = string.lower(tostring(propertyName or ""))
 				local trackedService = state.connectionServiceByInstance[instance]
 				if trackedService == nil then
-					local activeJournal = state.changeJournal
-					local suspended = activeNativeSuspendedServices(activeJournal)
-					if next(state.lazyObservedServices) ~= nil or suspended ~= nil then
+					if next(state.lazyObservedServices) ~= nil then
 						local candidate = serviceNameForTrackedInstance(instance)
 						if
 							candidate ~= nil
-							and (state.lazyObservedServices[candidate] or (suspended ~= nil and suspended[candidate] ~= nil))
+							and state.lazyObservedServices[candidate]
 							and not shouldIgnoreInstance(instance, candidate)
 						then
-							local isSuspendedNative = suspended ~= nil and suspended[candidate] ~= nil
-							local isPreExisting = isNativePreExisting(activeJournal, candidate, instance)
-							if not (property == "parent" and isSuspendedNative and not isPreExisting) then
-								trackedService = candidate
-							end
+							trackedService = candidate
 						end
 					end
 				end
@@ -5568,18 +5175,9 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 			local engineRemoved = false
 			if not ignored and wasCodeRelevant and activeJournal ~= nil and activeJournal.services[serviceName] then
 				if activeJournal.nativeAdditions ~= nil then
-					local pre = if activeJournal.nativePreExisting ~= nil
-						then activeJournal.nativePreExisting[serviceName]
-						else nil
 					local svcAdditions = activeJournal.nativeAdditions[serviceName]
-					local maybeEngineRemoval = (pre ~= nil and not pre[instance])
-						or (
-							pre == nil
-							and (
-								(svcAdditions ~= nil and svcAdditions[instance] ~= nil)
-								or state.connectionServiceByInstance[instance] == nil
-							)
-						)
+					local maybeEngineRemoval = (svcAdditions ~= nil and svcAdditions[instance] ~= nil)
+						or state.connectionServiceByInstance[instance] == nil
 					if maybeEngineRemoval and state.expectedStructuralByInstance[instance] == nil then
 						if activeJournal.pendingNativeRemovals == nil then
 							activeJournal.pendingNativeRemovals = {}

@@ -2892,67 +2892,6 @@ do
 	remove(userAddFolder)
 	observer.stop()
 
-	local savedDebugIds = {}
-	local function ensureDebugId(obj, id)
-		if obj.GetDebugId == nil then
-			savedDebugIds[obj] = true
-			function obj:GetDebugId() return id end
-		end
-	end
-	ensureDebugId(workspace, "ws-root-debug-id")
-	for idx, desc in ipairs(workspace:GetDescendants()) do
-		ensureDebugId(desc, "ws-pre-" .. tostring(idx))
-	end
-	local suspObserver = trackerModule.create(relayConfig, { Workspace = true })
-	suspObserver.getState({
-		start = true,
-		services = { "Workspace" },
-		trackingGuardId = "susp-engine-guard",
-		nativeAttributeRelay = true,
-		deferNativeTracking = true,
-		syncbackProperties = true,
-	})
-	local suspRelay = createdRelays[#createdRelays]
-	assert(suspRelay ~= nil, "suspended scan test must create native attribute relay")
-	suspRelay.Changed:Fire(suspRelay)
-	suspObserver.beginChangeJournal("susp-engine-ok", { "Workspace" })
-	suspObserver.beginNativeImportObservations("susp-engine-ok", nil, { Workspace = true })
-	local beforeSuspOk = suspObserver.serviceGeneration("Workspace")
-	local suspFolder, suspEngineNode = makeArbitraryEngineNode("suspok", "Motor6D", "ArbitraryEngineJoint")
-	suspObserver.finishNativeImportObservations(
-		"susp-engine-ok",
-		{ [suspFolder:GetDebugId()] = "Folder" },
-		nil,
-		{ [suspEngineNode:GetDebugId()] = true }
-	)
-	assert(
-		suspObserver.serviceGeneration("Workspace") == beforeSuspOk,
-		"suspended scan must accept lock-time engine-created instance of any class/name"
-	)
-	suspObserver.finishChangeJournal("susp-engine-ok")
-	remove(suspFolder)
-
-	suspObserver.beginChangeJournal("susp-user-insert", { "Workspace" })
-	suspObserver.beginNativeImportObservations("susp-user-insert", nil, { Workspace = true })
-	local beforeSuspBad = suspObserver.serviceGeneration("Workspace")
-	local suspBadFolder, suspBadNode = makeArbitraryEngineNode("suspbad", "Weld", "HeadWeld")
-	suspObserver.finishNativeImportObservations(
-		"susp-user-insert",
-		{ [suspBadFolder:GetDebugId()] = "Folder" },
-		nil,
-		nil
-	)
-	assert(
-		suspObserver.serviceGeneration("Workspace") > beforeSuspBad,
-		"suspended scan must reject user insertion absent from engineCreatedById"
-	)
-	suspObserver.finishChangeJournal("susp-user-insert")
-	remove(suspBadFolder)
-	suspObserver.stop()
-	for obj in pairs(savedDebugIds) do
-		obj.GetDebugId = nil
-	end
-
 	local holder = instance("Folder", "ExpiryHolder", storage)
 	local part = instance("Part", "ExpiryPart", holder)
 	local expiryObserver = trackerModule.create(relayConfig, { ReplicatedStorage = true, Workspace = true })
