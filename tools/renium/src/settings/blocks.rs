@@ -596,7 +596,16 @@ struct Rewrite<'r> {
     long: AHashSet<[u8; 16]>,
     dense: SettingsBinaryInstanceLookup<'r>,
     every: OnceLock<SettingsBinaryInstanceLookup<'r>>,
+    patch: Option<RowPatch<'r>>,
 }
+
+/// An edit of stored values made as their blocks are written: the rows it
+/// changes, and the function given each of them with its stored values, a
+/// marker for each pool entry.
+pub(crate) type RowPatch<'r> = (
+    &'r [bool],
+    &'r (dyn Fn(usize, &mut SettingsBytecodeInstance) + Sync),
+);
 
 impl<'r> Rewrite<'r> {
     /// The lookup that finds the instances the references of `rows` name:
@@ -1874,6 +1883,7 @@ impl<'a> BlockStore<'a> {
         placed: Placed<'_>,
         moved: &[&str],
         (whole, standing): (bool, bool),
+        patch: Option<RowPatch<'_>>,
     ) -> Result<Vec<u8>> {
         let settling = crate::app::profile::span("store document settled");
         let settled = settled_settings_document(document)?;
@@ -1901,6 +1911,7 @@ impl<'a> BlockStore<'a> {
             long,
             dense: document_reference_lookup(&settled, false),
             every: OnceLock::new(),
+            patch,
         };
         drop(prepared);
         let structure = || {
@@ -1993,6 +2004,141 @@ impl<'a> BlockStore<'a> {
         Ok((counts, brought, sections))
     }
 
+    /// The file after `patch` changed, in the rows `rows` marks, values of the
+    /// properties `names` takes, `Attributes` for the attributes: each block
+    /// of such a row keeps its table and its other property groups as they
+    /// stand and takes those properties written anew from its rows, so every
+    /// other frame is copied and no pool frame is read. None where a value it
+    /// would write is a long string or holds a reference, which the tables as
+    /// they stand cannot name: `EditedStore::encode_patched` writes those.
+    #[cfg(any(windows, target_os = "macos", test))]
+    pub(crate) fn patched(
+        &self,
+        rows: &[bool],
+        names: &(dyn Fn(&str) -> bool + Sync),
+        patch: &(dyn Fn(usize, &mut SettingsBytecodeInstance) + Sync),
+    ) -> Result<Option<Vec<u8>>> {
+        let lookup = SettingsBinaryInstanceLookup::default();
+        let written = |index: usize, block: &Block| -> Result<Option<Section<'_>>> {
+            if !rows[block.rows()].contains(&true) {
+                return self.raw(block.frame).map(Some);
+            }
+            let open = self.open_block(index)?;
+            let mut held = (0..block.count)
+                .map(|_| DecodedRowValues::default())
+                .collect::<Vec<_>>();
+            self.values(&open, &mut held, |_| true, |name, _| names(name), Texts::Marked)?;
+            let mut held = (held.into_iter())
+                .map(|values| SettingsBytecodeInstance {
+                    settings_id: String::new(),
+                    name: String::new(),
+                    class_name: String::new(),
+                    parent_index: None,
+                    properties: values.properties,
+                    attributes: values.attributes,
+                })
+                .collect::<Vec<_>>();
+            let mut refers = false;
+            for row in block.rows().filter(|row| rows[*row]) {
+                patch(row, &mut held[row - block.first]);
+            }
+            let mut collected = SettingsBinaryCollection::default();
+            for (row, instance) in held.iter().enumerate() {
+                let values = instance.properties.values();
+                for value in values.chain(instance.attributes.values()) {
+                    for_each_reference(value, &mut |_| refers = true);
+                }
+                collect_settings_instance_values(&mut collected, &lookup, row, instance)?;
+            }
+            let table = (open.strings.iter())
+                .map(|string| match string {
+                    BlockString::Own(text) => Cow::Borrowed(text.as_str()),
+                    BlockString::Pool(entry) => Cow::Owned(marker(&self.hashes[*entry])),
+                })
+                .collect::<Vec<_>>();
+            let mut string_ids = build_id_map(&table);
+            let mut property_ids = (open.properties.iter().zip(0..))
+                .map(|(id, place)| (table[*id].as_ref(), place))
+                .collect::<SettingsStringIdMap<'_>>();
+            let (mut added, mut named) = (Vec::new(), Vec::new());
+            for name in collected.property_counts.keys() {
+                if !property_ids.contains_key(name.as_ref()) {
+                    property_ids.insert(name, (open.properties.len() + named.len()) as u64);
+                    named.push(name.as_ref());
+                }
+            }
+            for text in collected.string_counts.keys().map(Cow::as_ref).chain(named.iter().copied()) {
+                if !string_ids.contains_key(text) {
+                    refers |= text.len() >= POOL_MIN_BYTES;
+                    string_ids.insert(text, (table.len() + added.len()) as u64);
+                    added.push(text);
+                }
+            }
+            if refers {
+                return Ok(None);
+            }
+            let mut content = Vec::with_capacity(open.content.len() + 64);
+            if added.is_empty() && named.is_empty() {
+                content.extend_from_slice(&open.content[..open.rest]);
+            } else {
+                let mut reader = BytecodeReader::new(&open.content);
+                reader.read_collection_len("string count")?;
+                write_var_u64(&mut content, (table.len() + added.len()) as u64)?;
+                for string in &open.strings {
+                    let from = reader.position();
+                    match string {
+                        BlockString::Own(_) => drop(reader.read_len("string").and_then(|tag| reader.read_bytes(tag >> 1))?),
+                        BlockString::Pool(_) => drop(reader.read_bytes(1 + 16)?),
+                    }
+                    content.extend_from_slice(&open.content[from..reader.position()]);
+                }
+                for text in &added {
+                    write_var_u64(&mut content, (text.len() as u64) << 1)?;
+                    content.extend_from_slice(text.as_bytes());
+                }
+                write_var_u64(&mut content, (open.properties.len() + named.len()) as u64)?;
+                for id in (open.properties.iter().map(|id| *id as u64)).chain(named.iter().map(|name| string_ids[name])) {
+                    write_var_u64(&mut content, id)?;
+                }
+            }
+            let mut reader = BytecodeReader::new(&open.content[open.rest..]);
+            let mut kept = Vec::new();
+            let mut count = 0;
+            for _ in 0..reader.read_collection_len("property group count")? {
+                let from = reader.position();
+                let property = reader.read_len("property id")?;
+                reader.read_u8()?;
+                reader.read_collection_len("property value count")?;
+                let body = reader.read_len("property group byte length")?;
+                reader.read_bytes(body)?;
+                if !names(&table[open.properties[property]]) {
+                    kept.extend_from_slice(&open.content[open.rest + from..open.rest + reader.position()]);
+                    count += 1;
+                }
+            }
+            let groups = sorted_settings_property_groups(collected.property_groups, &property_ids);
+            let mut anew = Vec::new();
+            write_settings_binary_property_groups(&mut anew, &groups, &property_ids, &string_ids, &lookup)?;
+            let mut reader = BytecodeReader::new(&anew);
+            reader.read_var_u64()?;
+            write_var_u64(&mut content, (count + groups.len()) as u64)?;
+            content.extend_from_slice(&kept);
+            content.extend_from_slice(&anew[reader.position()..]);
+            compressed(&content).map(Some)
+        };
+        let blocks = (self.blocks.par_iter().enumerate())
+            .map(|(index, block)| Ok(written(index, block)?.map(|section| (block.count, section))))
+            .collect::<Result<Option<Vec<_>>>>()?;
+        let Some(blocks) = blocks else {
+            return Ok(None);
+        };
+        let entries = (0..self.hashes.len())
+            .map(|entry| (self.hashes[entry], self.counts[entry], self.alone[entry]))
+            .collect::<Vec<_>>();
+        let pool = (self.pool.iter().map(|held| self.raw(held.frame))).collect::<Result<Vec<_>>>()?;
+        assemble(self.raw(self.structure)?, &entries, &pool, &blocks).map(Some)
+    }
+
     /// Block `index` of the file `edit` writes where the block the store
     /// holds there gives it without a write from its rows: none where that
     /// block stands as it is, its rows holding their stored values at their
@@ -2005,7 +2151,9 @@ impl<'a> BlockStore<'a> {
     fn standing(&self, edit: &Rewrite<'_>, index: usize) -> Result<Option<Option<Written<'_>>>> {
         let range = edit.ranges[index].clone();
         let Placed { from, to, held } = edit.placed;
-        let untouched = !edit.whole && edit.kept && !range.clone().any(|row| held[row]);
+        let patched = |row: usize| edit.patch.is_some_and(|(rows, _)| rows[row]);
+        let untouched =
+            !edit.whole && edit.kept && !range.clone().any(|row| held[row] || patched(row));
         let stays = edit.standing
             && !edit.whole
             && !edit.kept
@@ -2105,6 +2253,9 @@ impl<'a> BlockStore<'a> {
                 let instance = &mut rows[place][now - edit.ranges[batch[place]].start];
                 instance.properties = values.properties;
                 instance.attributes = values.attributes;
+                if let Some((_, patch)) = edit.patch.filter(|(rows, _)| rows[now]) {
+                    patch(now, instance);
+                }
             }
             blocks.push(open);
         }
@@ -4232,7 +4383,7 @@ pub(crate) fn encode_again_cut(bytes: &[u8], block_rows: usize) -> Result<Option
         to: &rows,
         held: &vec![false; store.rows],
     };
-    let written = store.rewrite(&store.structure()?, placed, &[], (true, false))?;
+    let written = store.rewrite(&store.structure()?, placed, &[], (true, false), None)?;
     Ok(Some(written))
 }
 
@@ -7045,9 +7196,20 @@ impl EditedStore {
     /// A file another writer wrote is written whole, since none of its frames
     /// may be copied.
     pub(crate) fn encode(&self, document: &SettingsBytecode) -> Result<Vec<u8>> {
+        self.encode_patched(document, None)
+    }
+
+    /// `encode` after `patch` changed the stored values of its rows, which
+    /// the document leaves incomplete: each is read with its block as that
+    /// is written, so an edit of every row holds a few blocks at a time.
+    pub(crate) fn encode_patched(
+        &self,
+        document: &SettingsBytecode,
+        patch: Option<RowPatch<'_>>,
+    ) -> Result<Vec<u8>> {
         self.in_place(document)?;
         let from = (0..self.records.len()).map(Some).collect::<Vec<_>>();
-        self.written(document, &from, true)
+        self.written(document, &from, true, patch)
     }
 
     /// `encode` of a document whose instances an edit added to, removed or
@@ -7065,7 +7227,7 @@ impl EditedStore {
             .map(|instance| rows.get(instance.settings_id.as_str()).copied())
             .collect::<Vec<_>>();
         drop((placing, rows));
-        self.written(document, &from, false)
+        self.written(document, &from, false, None)
     }
 
     /// The store of `document`, whose instance at each place is the row
@@ -7075,6 +7237,7 @@ impl EditedStore {
         document: &SettingsBytecode,
         from: &[Option<usize>],
         in_place: bool,
+        patch: Option<RowPatch<'_>>,
     ) -> Result<Vec<u8>> {
         let _span = crate::app::profile::span("store blocks write");
         let mut to = vec![None; self.records.len()];
@@ -7111,10 +7274,10 @@ impl EditedStore {
         drop(moving);
         self.store.budget.renew(self.store.bytes.len());
         if self.store.writer != writer() {
-            return self.whole(document, placed);
+            return self.whole(document, placed, patch);
         }
         self.store
-            .rewrite(document, placed, &moved, (false, self.standing))
+            .rewrite(document, placed, &moved, (false, self.standing), patch)
     }
 
     /// The strings by which a reference may name an instance that the
@@ -7156,7 +7319,12 @@ impl EditedStore {
 
     /// The store of `document` written whole, each instance not made
     /// complete with its stored values.
-    fn whole(&self, document: &SettingsBytecode, placed: Placed<'_>) -> Result<Vec<u8>> {
+    fn whole(
+        &self,
+        document: &SettingsBytecode,
+        placed: Placed<'_>,
+        patch: Option<RowPatch<'_>>,
+    ) -> Result<Vec<u8>> {
         let mut stored = self.store.decode()?;
         let mut whole = document.clone();
         for (now, instance) in whole.instances.iter_mut().enumerate() {
@@ -7168,6 +7336,9 @@ impl EditedStore {
             let values = instance.properties.values_mut();
             for value in values.chain(instance.attributes.values_mut()) {
                 remap_ref_indices_in_value(value, placed.to);
+            }
+            if let Some((_, patch)) = patch.filter(|(rows, _)| rows[now]) {
+                patch(now, instance);
             }
         }
         encode_document(&whole, true, None)

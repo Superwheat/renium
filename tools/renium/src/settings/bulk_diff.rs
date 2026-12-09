@@ -21,9 +21,6 @@ use crate::settings::equivalence::{
 };
 
 type PropertyGroupSlice<'a> = (u8, usize, &'a [u8]);
-#[cfg(any(windows, target_os = "macos", test))]
-type RawBlockGroup<'a> = (usize, u8, usize, &'a [u8]);
-
 #[derive(Clone)]
 enum ExtractedValue {
     Bool(bool),
@@ -1313,25 +1310,7 @@ impl<'d, 'k> Cells<'d, 'k> {
         if class == "PackageLink" {
             return Cell::Same;
         }
-        let absent = self.absent.entry((class, prop)).or_insert_with(|| {
-            if crate::settings::equivalence::reconciliation_property_is_unknown_when_absent(
-                Some(database),
-                class,
-                prop,
-            ) {
-                return Absent::Unknown;
-            }
-            match reflection_default_json(database, class, prop) {
-                Some(default)
-                    if reconciliation_property_values_equal(class, prop, None, Some(&default)) =>
-                {
-                    let typed = ExtractedValue::from_json(default.clone());
-                    Absent::Default(default, typed)
-                }
-                _ => Absent::Unresolved,
-            }
-        });
-        let target = match (&d, &o, &*absent) {
+        let target = match (&d, &o, self.absent(class, prop)) {
             (Some(Held::Typed(d)), None, Absent::Default(_, default))
                 if typed(d, default) == Some(true) =>
             {
@@ -1365,6 +1344,30 @@ impl<'d, 'k> Cells<'d, 'k> {
             Some(target) if class != "Camera" && eligible => Cell::Write(target),
             _ => Cell::Extra,
         }
+    }
+}
+
+impl<'k> Cells<'_, 'k> {
+    fn absent(&mut self, class: &'k str, prop: &'k str) -> &Absent {
+        let database = self.database;
+        self.absent.entry((class, prop)).or_insert_with(|| {
+            if crate::settings::equivalence::reconciliation_property_is_unknown_when_absent(
+                Some(database),
+                class,
+                prop,
+            ) {
+                return Absent::Unknown;
+            }
+            match reflection_default_json(database, class, prop) {
+                Some(default)
+                    if reconciliation_property_values_equal(class, prop, None, Some(&default)) =>
+                {
+                    let typed = ExtractedValue::from_json(default.clone());
+                    Absent::Default(default, typed)
+                }
+                _ => Absent::Unresolved,
+            }
+        })
     }
 }
 
@@ -2996,210 +2999,6 @@ pub(crate) enum BulkExtractOutcome {
     Fallback,
 }
 
-#[cfg(any(windows, target_os = "macos", test))]
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ExtractClassProp {
-    Absent,
-    Eligible,
-    Ineligible,
-}
-
-#[cfg(any(windows, target_os = "macos", test))]
-fn add_prop_bit(props: &mut Vec<String>, name: &str) -> Option<u32> {
-    if let Some(pos) = props.iter().position(|existing| existing == name) {
-        return Some(1_u32 << pos);
-    }
-    if props.len() >= 32 {
-        return None;
-    }
-    let bit = 1_u32 << props.len();
-    props.push(name.to_string());
-    Some(bit)
-}
-
-#[cfg(any(windows, target_os = "macos", test))]
-struct NormalizedZeroCaptureProps {
-    prop_names: Vec<String>,
-    class_masks: AHashMap<String, u32>,
-}
-
-#[cfg(any(windows, target_os = "macos", test))]
-fn is_edit_mode_rigid_joint_class(database: &ReflectionDatabase<'_>, class_name: &str) -> bool {
-    crate::rbx::decode::rbx_reflection_class_is_a(database, class_name, "JointInstance")
-        || crate::rbx::decode::rbx_reflection_class_is_a(database, class_name, "WeldConstraint")
-        || crate::rbx::decode::rbx_reflection_class_is_a(database, class_name, "RigidConstraint")
-}
-
-#[cfg(any(windows, target_os = "macos", test))]
-fn normalize_zero_capture_class_props(
-    rows: &[SettingsBytecodeInstance],
-    class_props: &[(String, String)],
-    database: &ReflectionDatabase<'_>,
-    service: &str,
-) -> Option<NormalizedZeroCaptureProps> {
-    if class_props.is_empty() {
-        return None;
-    }
-    let mut prop_names: Vec<String> = Vec::new();
-    let mut class_masks: AHashMap<String, u32> = AHashMap::new();
-    let mut expand_basepart_cframe = false;
-    let mut has_rigid_joints: Option<bool> = None;
-
-    for (class_name, raw_prop) in class_props {
-        if raw_prop == "@attributes"
-            || (raw_prop.starts_with("@tag:") && raw_prop.len() > "@tag:".len())
-        {
-            let bit = add_prop_bit(&mut prop_names, raw_prop)?;
-            *class_masks.entry(class_name.clone()).or_insert(0) |= bit;
-            continue;
-        }
-        if is_edit_mode_rigid_joint_class(database, class_name) {
-            return None;
-        }
-        let is_basepart =
-            crate::rbx::decode::rbx_reflection_class_is_a(database, class_name, "BasePart");
-        let is_attachment =
-            crate::rbx::decode::rbx_reflection_class_is_a(database, class_name, "Attachment");
-        let canonical = match raw_prop.as_str() {
-            "BrickColor" | "Color3uint8" if is_basepart => "Color",
-            "Position" | "Orientation" | "Rotation" | "CFrame" if is_basepart => {
-                expand_basepart_cframe = true;
-                "CFrame"
-            }
-            "Size" if is_basepart => "Size",
-            "Position" | "Orientation" | "Rotation" | "CFrame" | "Axis" | "SecondaryAxis"
-                if is_attachment =>
-            {
-                let service_has_rigid = *has_rigid_joints.get_or_insert_with(|| {
-                    let mut seen: AHashSet<&str> = AHashSet::new();
-                    rows.iter().any(|r| {
-                        seen.insert(r.class_name.as_str())
-                            && is_edit_mode_rigid_joint_class(database, r.class_name.as_str())
-                    })
-                });
-                if service_has_rigid {
-                    expand_basepart_cframe = true;
-                }
-                if matches!(raw_prop.as_str(), "Axis" | "SecondaryAxis") {
-                    raw_prop.as_str()
-                } else {
-                    "CFrame"
-                }
-            }
-            other => other,
-        };
-        if !is_bulk_plain_property_class_eligible(database, service, class_name, canonical) {
-            return None;
-        }
-        let bit = add_prop_bit(&mut prop_names, canonical)?;
-        *class_masks.entry(class_name.clone()).or_insert(0) |= bit;
-    }
-
-    if expand_basepart_cframe {
-        let cf_bit = add_prop_bit(&mut prop_names, "CFrame")?;
-        let mut seen_classes: AHashSet<&str> = AHashSet::new();
-        for row in rows {
-            let class_name = row.class_name.as_str();
-            if class_name != "Terrain"
-                && seen_classes.insert(class_name)
-                && crate::rbx::decode::rbx_reflection_class_is_a(database, class_name, "BasePart")
-            {
-                *class_masks.entry(class_name.to_string()).or_insert(0) |= cf_bit;
-            }
-        }
-    }
-
-    Some(NormalizedZeroCaptureProps {
-        prop_names,
-        class_masks,
-    })
-}
-
-#[cfg(any(windows, target_os = "macos", test))]
-fn classify_extract_targets<'a>(
-    rows: &'a [SettingsBytecodeInstance],
-    prop_names: &'a [String],
-    class_masks: &AHashMap<String, u32>,
-    database: &ReflectionDatabase<'_>,
-    service: &str,
-) -> Option<(Vec<u32>, usize)> {
-    let mut class_cache: AHashMap<(&'a str, &'a str), ExtractClassProp> = AHashMap::new();
-    let mut row_masks = vec![0_u32; rows.len()];
-    let mut target_count = 0_usize;
-    for (row_idx, row) in rows.iter().enumerate() {
-        let class_name = row.class_name.as_str();
-        let Some(&allowed_mask) = class_masks.get(class_name).filter(|&&m| m != 0) else {
-            continue;
-        };
-        let mut mask = 0_u32;
-        for (prop_bit, prop_name) in prop_names.iter().enumerate() {
-            let bit = 1_u32 << prop_bit;
-            if allowed_mask & bit == 0 {
-                continue;
-            }
-            if prop_name == "@attributes" || prop_name.starts_with("@tag:") {
-                if class_name == "Camera"
-                    || class_name == "PackageLink"
-                    || (prop_name == "@attributes" && row.name == "__Renium_SessionLock")
-                {
-                    return None;
-                }
-                mask |= bit;
-                continue;
-            }
-            let state = *class_cache
-                .entry((class_name, prop_name.as_str()))
-                .or_insert_with(|| {
-                    let has_prop = crate::rbx::encode::rbx_property_descriptor(
-                        database, class_name, prop_name,
-                    )
-                    .is_some_and(|d| {
-                        d.name == prop_name.as_str()
-                            && matches!(d.scriptability, RbxScriptability::ReadWrite)
-                    });
-                    if !has_prop {
-                        ExtractClassProp::Absent
-                    } else if is_bulk_plain_property_class_eligible(
-                        database, service, class_name, prop_name,
-                    ) {
-                        ExtractClassProp::Eligible
-                    } else {
-                        ExtractClassProp::Ineligible
-                    }
-                });
-            match state {
-                ExtractClassProp::Absent => return None,
-                ExtractClassProp::Ineligible => {
-                    crate::app::output::log_global(
-                        5,
-                        format_args!(
-                            "[renium] zero-capture fallback ({service}): ineligible {class_name}.{prop_name}"
-                        ),
-                    );
-                    return None;
-                }
-                ExtractClassProp::Eligible => {
-                    if class_name == "Camera" || class_name == "PackageLink" {
-                        crate::app::output::log_global(
-                            5,
-                            format_args!(
-                                "[renium] zero-capture fallback ({service}): row={row_idx} class={class_name}"
-                            ),
-                        );
-                        return None;
-                    }
-                    mask |= bit;
-                }
-            }
-        }
-        if mask != 0 {
-            row_masks[row_idx] = mask;
-            target_count += 1;
-        }
-    }
-    Some((row_masks, target_count))
-}
-
 impl ExtractedValue {
     fn from_json(val: Value) -> Self {
         match &val {
@@ -3266,11 +3065,12 @@ impl ExtractedValue {
             Self::Int(i) => json!(i),
             Self::F64(f) => json_number_f64(f),
             Self::String(s) => Value::String(s),
-            Self::Vec3([x, y, z]) => {
-                json!({"_type": "Vector3", "x": f64::from(x), "y": f64::from(y), "z": f64::from(z)})
-            }
-            Self::Color3([r, g, b]) => {
-                json!({"_type": "Color3", "r": f64::from(r), "g": f64::from(g), "b": f64::from(b)})
+            Self::Vec3(v) | Self::Color3(v) => {
+                let [x, y, z] = v.map(|part| json_number_f64(part.into()));
+                match self {
+                    Self::Vec3(_) => json!({"_type": "Vector3", "x": x, "y": y, "z": z}),
+                    _ => json!({"_type": "Color3", "r": x, "g": y, "b": z}),
+                }
             }
             Self::CFrame(c) => {
                 let comps: Vec<Value> = c.iter().map(|&v| json_number_f64(f64::from(v))).collect();
@@ -3280,12 +3080,6 @@ impl ExtractedValue {
             Self::Json(v) => v,
         }
     }
-}
-
-#[cfg(any(windows, target_os = "macos", test))]
-enum ExtractBlockResult {
-    Edits(Vec<BulkEdit>),
-    Fallback,
 }
 
 fn decode_block_raw_extracted_opt(
@@ -3403,207 +3197,6 @@ fn decode_block_raw_extracted_opt(
     Ok(Some(out))
 }
 
-#[cfg(any(windows, target_os = "macos", test))]
-fn extract_block_properties(
-    store: &BlockStore<'_>,
-    block_index: usize,
-    rows: &[SettingsBytecodeInstance],
-    row_masks: &[u32],
-    prop_names: &[String],
-    database: &ReflectionDatabase<'_>,
-) -> Result<ExtractBlockResult> {
-    let block = &store.blocks[block_index];
-    let block_first = block.first;
-    let block_count = block.count;
-    if !row_masks[block_first..block_first + block_count]
-        .iter()
-        .any(|&m| m != 0)
-    {
-        return Ok(ExtractBlockResult::Edits(Vec::new()));
-    }
-    let open = store.open_block(block_index)?;
-    let block_props = block_property_names(store, &open)?;
-    let mut reader = BytecodeReader::new(&open.content[open.rest..]);
-    let specs = read_settings_property_groups(&mut reader, &block_props)?;
-    reader.finish()?;
-
-    let want_attrs = prop_names.iter().any(|p| p == "@attributes");
-    let want_tags = prop_names.iter().any(|p| p.starts_with("@tag:"));
-    let mut by_name: AHashMap<&str, Vec<PropertyGroupSlice<'_>>> = AHashMap::new();
-    for (name, kind, count, body) in specs {
-        let keep = prop_names.iter().any(|p| p == name)
-            || (want_attrs && name == "Attributes")
-            || (want_tags && name == "Tags");
-        if keep {
-            by_name.entry(name).or_default().push((kind, count, body));
-        }
-    }
-
-    let mut strings_cache: Option<Vec<String>> = None;
-    let mut tags_cache: Option<AHashMap<usize, Value>> = None;
-    let mut edits = Vec::new();
-    for (prop_bit, prop_name) in prop_names.iter().enumerate() {
-        let bit = 1_u32 << prop_bit;
-        if prop_name == "@attributes" {
-            let groups = by_name.get("Attributes").map(Vec::as_slice).unwrap_or(&[]);
-            let decoded =
-                decode_block_attributes(store, &open, &mut strings_cache, groups, block_count)?;
-            for local_row in 0..block_count {
-                let global_row = block_first + local_row;
-                if row_masks[global_row] & bit == 0 {
-                    continue;
-                }
-                let map = match decoded.get(&local_row) {
-                    Some(attrs) => {
-                        let mut filtered = serde_json::Map::with_capacity(attrs.len());
-                        for (k, v) in attrs {
-                            if is_engine_managed_attribute(k) {
-                                continue;
-                            }
-                            if !is_bulk_attribute_value_eligible(v) {
-                                return Ok(ExtractBlockResult::Fallback);
-                            }
-                            filtered.insert(k.clone(), v.clone());
-                        }
-                        filtered
-                    }
-                    None => serde_json::Map::new(),
-                };
-                edits.push(BulkEdit::AttributesReplace(global_row, map));
-            }
-            continue;
-        }
-        if let Some(tag_name) = prop_name.strip_prefix("@tag:") {
-            if tags_cache.is_none() {
-                let groups = by_name.get("Tags").map(Vec::as_slice).unwrap_or(&[]);
-                tags_cache = Some(decode_block_property(
-                    store,
-                    &open,
-                    &mut strings_cache,
-                    "Tags",
-                    groups,
-                    block_count,
-                )?);
-            }
-            let decoded_tags = tags_cache.as_ref().expect("initialized above");
-            for local_row in 0..block_count {
-                let global_row = block_first + local_row;
-                if row_masks[global_row] & bit == 0 {
-                    continue;
-                }
-                let has_tag = match decoded_tags.get(&local_row) {
-                    Some(val) => {
-                        let Some(tags) = extract_tag_slice(Some(val)) else {
-                            return Ok(ExtractBlockResult::Fallback);
-                        };
-                        tags.contains(&tag_name)
-                    }
-                    None => false,
-                };
-                edits.push(BulkEdit::Tag(global_row, tag_name.to_string(), has_tag));
-            }
-            continue;
-        }
-        let groups = by_name
-            .get(prop_name.as_str())
-            .map(Vec::as_slice)
-            .unwrap_or(&[]);
-        let mut default_cache: AHashMap<&str, Option<ExtractedValue>> = AHashMap::new();
-        if let Some(raw_vals) = decode_block_raw_extracted_opt(groups, &open, block_count)? {
-            let mut ri = 0_usize;
-            for local_row in 0..block_count {
-                while ri < raw_vals.len() && raw_vals[ri].0 < local_row {
-                    ri += 1;
-                }
-                let global_row = block_first + local_row;
-                if row_masks[global_row] & bit == 0 {
-                    continue;
-                }
-                let value = if ri < raw_vals.len() && raw_vals[ri].0 == local_row {
-                    raw_vals[ri].1.clone()
-                } else {
-                    let class_name = rows[global_row].class_name.as_str();
-                    let Some(def) = default_cache
-                        .entry(class_name)
-                        .or_insert_with(|| {
-                            if crate::settings::equivalence::reconciliation_property_is_unknown_when_absent(
-                                Some(database),
-                                class_name,
-                                prop_name,
-                            ) {
-                                return None;
-                            }
-                            let default_val =
-                                reflection_default_json(database, class_name, prop_name)?;
-                            reconciliation_property_values_equal(
-                                class_name,
-                                prop_name,
-                                None,
-                                Some(&default_val),
-                            )
-                            .then(|| ExtractedValue::from_json(default_val))
-                        })
-                        .clone()
-                    else {
-                        return Ok(ExtractBlockResult::Fallback);
-                    };
-                    def
-                };
-                edits.push(BulkEdit::Property(global_row, prop_name.clone(), value));
-            }
-            continue;
-        }
-        let decoded = decode_block_property(
-            store,
-            &open,
-            &mut strings_cache,
-            prop_name,
-            groups,
-            block_count,
-        )?;
-        for local_row in 0..block_count {
-            let global_row = block_first + local_row;
-            if row_masks[global_row] & bit == 0 {
-                continue;
-            }
-            let value = if let Some(val) = decoded.get(&local_row) {
-                if holds_marker(val) || !is_bulk_plain_value_eligible(val) {
-                    return Ok(ExtractBlockResult::Fallback);
-                }
-                ExtractedValue::from_json(val.clone())
-            } else {
-                let class_name = rows[global_row].class_name.as_str();
-                let Some(def) = default_cache
-                    .entry(class_name)
-                    .or_insert_with(|| {
-                        if crate::settings::equivalence::reconciliation_property_is_unknown_when_absent(
-                            Some(database),
-                            class_name,
-                            prop_name,
-                        ) {
-                            return None;
-                        }
-                        let default_val = reflection_default_json(database, class_name, prop_name)?;
-                        reconciliation_property_values_equal(
-                            class_name,
-                            prop_name,
-                            None,
-                            Some(&default_val),
-                        )
-                        .then(|| ExtractedValue::from_json(default_val))
-                    })
-                    .clone()
-                else {
-                    return Ok(ExtractBlockResult::Fallback);
-                };
-                def
-            };
-            edits.push(BulkEdit::Property(global_row, prop_name.clone(), value));
-        }
-    }
-    Ok(ExtractBlockResult::Edits(edits))
-}
-
 #[cfg(any(windows, target_os = "macos"))]
 pub(crate) struct ExtractedTerrainVoxels {
     pub(crate) row_index: usize,
@@ -3696,37 +3289,6 @@ pub(crate) fn patch_v12_terrain_voxels(
         props.insert("PhysicsGrid".to_string(), physics);
     }
     edited.encode(&document)
-}
-
-#[cfg(any(windows, target_os = "macos", test))]
-#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
-pub(crate) fn extract_v12_bulk_properties_for_classes(
-    desired_bytes: &[u8],
-    service: &str,
-    class_props: &[(String, String)],
-) -> Result<BulkExtractOutcome> {
-    if class_props.is_empty() || !is_block_store(desired_bytes) {
-        return Ok(BulkExtractOutcome::Fallback);
-    }
-    let Ok(store) = BlockStore::open(desired_bytes) else {
-        return Ok(BulkExtractOutcome::Fallback);
-    };
-    if store.rows == 0 {
-        return Ok(BulkExtractOutcome::Fallback);
-    }
-    let Some(topo) = cached_store_topology(&store)? else {
-        return Ok(BulkExtractOutcome::Fallback);
-    };
-    let rows = &topo.rows;
-    if rows.len() != store.rows || rows[0].parent_index.is_some() || rows[0].class_name != service {
-        return Ok(BulkExtractOutcome::Fallback);
-    }
-    let database = rbx_reflection_database::get()?;
-    let Some(normalized) = normalize_zero_capture_class_props(rows, class_props, database, service)
-    else {
-        return Ok(BulkExtractOutcome::Fallback);
-    };
-    extract_v12_bulk_with_rows(&store, &topo, service, &normalized, database)
 }
 
 fn encode_extracted_columns<'a>(
@@ -3938,1498 +3500,444 @@ fn encode_extracted_columns<'a>(
     }
 }
 
+/// The names a zero-capture restore of `class_props` writes, each a bit, and
+/// the bits of each class. Studio reports a part's color and placement under
+/// several names; a placement change may move every part of the service.
 #[cfg(any(windows, target_os = "macos", test))]
-fn extract_model_assertion_columns(
+fn zero_capture_props(
+    rows: &[SettingsBytecodeInstance],
+    class_props: &[(String, String)],
+    database: &ReflectionDatabase<'_>,
+    service: &str,
+) -> Option<(Vec<String>, AHashMap<String, u32>)> {
+    let is_a = |class: &str, base: &str| {
+        crate::rbx::decode::rbx_reflection_class_is_a(database, class, base)
+    };
+    let rigid = |class: &str| {
+        (["JointInstance", "WeldConstraint", "RigidConstraint"].iter())
+            .any(|base| is_a(class, base))
+    };
+    let eligible = |class: &str, name: &str| {
+        is_bulk_plain_property_class_eligible(database, service, class, name)
+    };
+    let classes = (rows.iter().map(|row| row.class_name.as_str())).collect::<AHashSet<_>>();
+    let mut names = Vec::<String>::new();
+    let mut masks = AHashMap::<String, u32>::new();
+    let mut add = |class: &str, name: &str| {
+        let bit = match names.iter().position(|held| held == name) {
+            Some(bit) => bit,
+            None if names.len() < 32 => {
+                names.push(name.to_string());
+                names.len() - 1
+            }
+            None => return None,
+        };
+        *masks.entry(class.to_string()).or_default() |= 1 << bit;
+        Some(())
+    };
+    let mut moves_parts = false;
+    for (class, prop) in class_props {
+        if prop == "@attributes" || (prop.len() > 5 && prop.starts_with("@tag:")) {
+            add(class, prop)?;
+            continue;
+        }
+        let (part, attachment) = (is_a(class, "BasePart"), is_a(class, "Attachment"));
+        let placed = matches!(
+            prop.as_str(),
+            "Position" | "Orientation" | "Rotation" | "CFrame"
+        );
+        let name = match prop.as_str() {
+            "BrickColor" | "Color3uint8" if part => "Color",
+            _ if placed && (part || attachment) => "CFrame",
+            other => other,
+        };
+        moves_parts |= part && placed
+            || attachment
+                && (placed || matches!(name, "Axis" | "SecondaryAxis"))
+                && classes.iter().any(|class| rigid(class));
+        if rigid(class) || !eligible(class, name) {
+            return None;
+        }
+        add(class, name)?;
+    }
+    if moves_parts {
+        for class in classes {
+            if class != "Terrain" && is_a(class, "BasePart") {
+                eligible(class, "CFrame").then_some(())?;
+                add(class, "CFrame")?;
+            }
+        }
+    }
+    Some((names, masks))
+}
+
+/// The patch that gives every instance of the classes of `class_props` the
+/// values `desired_bytes` holds for those properties, without a capture.
+#[cfg(any(windows, target_os = "macos", test))]
+pub(crate) fn extract_v12_bulk_properties_for_classes(
+    desired_bytes: &[u8],
+    service: &str,
+    class_props: &[(String, String)],
+) -> Result<BulkExtractOutcome> {
+    let Some(store) = (is_block_store(desired_bytes).then(|| BlockStore::open(desired_bytes).ok()))
+        .flatten()
+        .filter(|store| store.rows > 0)
+    else {
+        return Ok(BulkExtractOutcome::Fallback);
+    };
+    let Some(topo) = cached_store_topology(&store)? else {
+        return Ok(BulkExtractOutcome::Fallback);
+    };
+    let rows = &topo.rows;
+    let database = rbx_reflection_database::get()?;
+    let Some((names, masks)) = (rows[0].parent_index.is_none() && rows[0].class_name == service)
+        .then(|| zero_capture_props(rows, class_props, database, service))
+        .flatten()
+    else {
+        return Ok(BulkExtractOutcome::Fallback);
+    };
+    let bit = |name: &str| names.iter().position(|held| held == name);
+    let masks = (rows.iter())
+        .map(|row| masks.get(row.class_name.as_str()).copied().unwrap_or(0))
+        .collect::<Vec<_>>();
+    let locked = |(row, mask): (&SettingsBytecodeInstance, &u32)| {
+        *mask != 0
+            && (matches!(row.class_name.as_str(), "Camera" | "PackageLink")
+                || row.name == "__Renium_SessionLock" && bit("@attributes").is_some())
+    };
+    if masks.iter().all(|mask| *mask == 0) || rows.iter().zip(&masks).any(locked) {
+        return Ok(BulkExtractOutcome::Fallback);
+    }
+    let wanted = |name: &str| match name {
+        "Attributes" => bit("@attributes").is_some(),
+        "Tags" => names.iter().any(|held| held.starts_with("@tag:")),
+        name => bit(name).is_some(),
+    };
+    let edits = (store.blocks.par_iter().enumerate())
+        .map(|(index, block)| -> Result<Option<Vec<BulkEdit>>> {
+            if masks[block.rows()].iter().all(|mask| *mask == 0) {
+                return Ok(Some(Vec::new()));
+            }
+            let open = store.open_block(index)?;
+            let mut held = (0..block.count)
+                .map(|_| DecodedRowValues::default())
+                .collect::<Vec<_>>();
+            let keep = |row: usize| masks[block.first + row] != 0;
+            store.values(
+                &open,
+                &mut held,
+                keep,
+                |name, _| wanted(name),
+                Texts::Marked,
+            )?;
+            let mut cells = Cells::new(database, service);
+            let mut edits = Vec::new();
+            for (row, mut values) in block.rows().zip(held) {
+                let class = rows[row].class_name.as_str();
+                for (_, name) in
+                    (names.iter().enumerate()).filter(|(bit, _)| masks[row] >> bit & 1 == 1)
+                {
+                    let edit = if name == "@attributes" {
+                        let kept = (values.attributes.iter())
+                            .filter(|(key, _)| !is_engine_managed_attribute(key));
+                        (kept
+                            .clone()
+                            .all(|(_, value)| is_bulk_attribute_value_eligible(value)))
+                        .then(|| {
+                            let kept = kept.map(|(key, value)| (key.clone(), value.clone()));
+                            BulkEdit::AttributesReplace(row, kept.collect())
+                        })
+                    } else if let Some(tag) = name.strip_prefix("@tag:") {
+                        extract_tag_slice(values.properties.get("Tags"))
+                            .map(|tags| BulkEdit::Tag(row, tag.to_string(), tags.contains(&tag)))
+                    } else {
+                        let value = match values.properties.remove(name) {
+                            Some(value) => (!holds_marker(&value)
+                                && is_bulk_plain_value_eligible(&value))
+                            .then(|| ExtractedValue::from_json(value)),
+                            None => match cells.absent(class, name) {
+                                Absent::Default(_, value) => Some(value.clone()),
+                                _ => None,
+                            },
+                        };
+                        value.map(|value| BulkEdit::Property(row, name.clone(), value))
+                    };
+                    match edit {
+                        Some(edit) => edits.push(edit),
+                        None => return Ok(None),
+                    }
+                }
+            }
+            Ok(Some(edits))
+        })
+        .collect::<Result<Option<Vec<_>>>>()?;
+    let Some((mut patch, node_to_row)) = edits.and_then(|edits| {
+        build_bulk_property_patch_with_rows(
+            rows,
+            &topo.sibling_ordinals,
+            &topo.package_root_of,
+            edits.into_iter().flatten().collect(),
+            database,
+            service,
+        )
+    }) else {
+        return Ok(BulkExtractOutcome::Fallback);
+    };
+    let Some(mut columns) = model_assertions(&store, rows, &node_to_row, database)? else {
+        return Ok(BulkExtractOutcome::Fallback);
+    };
+    columns.append(&mut patch.columns);
+    patch.columns = columns;
+    Ok(BulkExtractOutcome::Patch(BulkExtractedPatch {
+        patch,
+        node_to_row,
+    }))
+}
+
+/// The scale and pivot the store holds for each model among the nodes of a
+/// patch, as columns the plugin checks before it writes: a model that stands
+/// otherwise in Studio moved its parts, and the push captures after all.
+#[cfg(any(windows, target_os = "macos", test))]
+fn model_assertions(
     store: &BlockStore<'_>,
     rows: &[SettingsBytecodeInstance],
     node_to_row: &[usize],
     database: &ReflectionDatabase<'_>,
 ) -> Result<Option<Vec<BulkPropertyColumn>>> {
-    let mut by_block: BTreeMap<usize, Vec<(usize, u32)>> = BTreeMap::new();
-    let mut is_model_cache: AHashMap<&str, bool> = AHashMap::new();
-    for (idx, &row_idx) in node_to_row.iter().enumerate() {
-        let class_name = rows[row_idx].class_name.as_str();
-        let is_model = *is_model_cache.entry(class_name).or_insert_with(|| {
-            crate::rbx::decode::rbx_reflection_class_is_a(database, class_name, "Model")
-        });
-        if is_model {
-            let block_idx = store.block_of(row_idx);
-            let local_row = row_idx - store.blocks[block_idx].first;
-            by_block
-                .entry(block_idx)
-                .or_default()
-                .push((local_row, (idx + 1) as u32));
-        }
-    }
-    if by_block.is_empty() {
-        return Ok(Some(Vec::new()));
-    }
-    let blocks: Vec<(usize, Vec<(usize, u32)>)> = by_block.into_iter().collect();
-    type BlockModelRows = (Vec<(u32, f32)>, Vec<(u32, [f32; 12])>, Vec<u32>);
-    let block_results = blocks
-        .par_iter()
-        .map(|(block_idx, targets)| -> Result<Option<BlockModelRows>> {
-            let block_count = store.blocks[*block_idx].count;
-            let open = store.open_block(*block_idx)?;
-            let block_props = block_property_names(store, &open)?;
-            let mut reader = BytecodeReader::new(&open.content[open.rest..]);
-            let specs = read_settings_property_groups(&mut reader, &block_props)?;
-            reader.finish()?;
-            let mut scale_groups: Vec<PropertyGroupSlice<'_>> = Vec::new();
-            let mut pivot_groups: Vec<PropertyGroupSlice<'_>> = Vec::new();
-            for (name, kind, count, body) in specs {
-                if name == "Scale" {
-                    scale_groups.push((kind, count, body));
-                } else if name == "WorldPivot" || name == "WorldPivotData" {
-                    pivot_groups.push((kind, count, body));
-                }
+    let mut models = (node_to_row.iter().zip(1_u32..))
+        .filter(|(row, _)| {
+            let class = rows[**row].class_name.as_str();
+            crate::rbx::decode::rbx_reflection_class_is_a(database, class, "Model")
+        })
+        .map(|(row, node)| (*row, node))
+        .collect::<Vec<_>>();
+    models.sort_unstable();
+    let (mut scales, mut pivots, mut unset) = (Vec::new(), Vec::new(), Vec::new());
+    let mut whole = true;
+    let model_rows = models.iter().map(|(row, _)| *row).collect::<Vec<_>>();
+    let wanted = |name: &str| matches!(name, "Scale" | "WorldPivot" | "WorldPivotData");
+    store.read(
+        &model_rows,
+        rayon::current_num_threads(),
+        wanted,
+        |row, mut values| {
+            let node = models[models.partition_point(|(held, _)| *held < row)].1;
+            let scale = values
+                .properties
+                .get("Scale")
+                .map_or(Some(1.0), Value::as_f64);
+            let pivot = (values.properties.remove("WorldPivot"))
+                .or_else(|| values.properties.remove("WorldPivotData"))
+                .filter(|pivot| !pivot.is_null())
+                .map(ExtractedValue::from_json);
+            match (scale, pivot) {
+                (Some(_), None) => unset.push(node),
+                (Some(_), Some(ExtractedValue::CFrame(pivot))) => pivots.push((node, pivot)),
+                _ => whole = false,
             }
-            let mut strings_cache: Option<Vec<String>> = None;
-            let scale_map = decode_block_property(
-                store,
-                &open,
-                &mut strings_cache,
-                "Scale",
-                &scale_groups,
-                block_count,
-            )?;
-            let pivot_map = decode_block_property(
-                store,
-                &open,
-                &mut strings_cache,
-                "WorldPivot",
-                &pivot_groups,
-                block_count,
-            )?;
-            let mut scales = Vec::with_capacity(targets.len());
-            let mut pivots = Vec::new();
-            let mut unset_pivots = Vec::new();
-            for &(local_row, node_id) in targets {
-                let scale = match scale_map.get(&local_row) {
-                    Some(val) => match val.as_f64() {
-                        Some(f) if f.is_finite() => f as f32,
-                        _ => return Ok(None),
-                    },
-                    None => 1.0_f32,
-                };
-                scales.push((node_id, scale));
-                match pivot_map.get(&local_row) {
-                    Some(Value::Null) | None => unset_pivots.push(node_id),
-                    Some(pval) => match ExtractedValue::from_json(pval.clone()) {
-                        ExtractedValue::CFrame(cf) => pivots.push((node_id, cf)),
-                        _ => return Ok(None),
-                    },
-                }
-            }
-            Ok(Some((scales, pivots, unset_pivots)))
-        })
-        .collect::<Result<Vec<_>>>()?;
-
-    let mut all_scales: Vec<(u32, f32)> = Vec::new();
-    let mut all_pivots: Vec<(u32, [f32; 12])> = Vec::new();
-    let mut all_unset: Vec<u32> = Vec::new();
-    for part in block_results {
-        let Some((mut s, mut p, mut u)) = part else {
-            return Ok(None);
-        };
-        all_scales.append(&mut s);
-        all_pivots.append(&mut p);
-        all_unset.append(&mut u);
+            scales.extend(scale.map(|scale| (node, scale as f32)));
+            Ok(whole)
+        },
+    )?;
+    if !whole {
+        return Ok(None);
     }
-    let mut cols = Vec::new();
-    if !all_scales.is_empty() {
-        all_scales.sort_unstable_by_key(|&(node_id, _)| node_id);
-        let (rows_out, vals_out): (Vec<u32>, Vec<f32>) = all_scales.into_iter().unzip();
-        let first = vals_out[0];
-        let values = if vals_out.iter().all(|v| v.to_bits() == first.to_bits()) {
-            BulkPropertyValues::F32Const(first)
-        } else {
-            BulkPropertyValues::F32(vals_out)
-        };
-        cols.push(BulkPropertyColumn {
-            kind: BulkColumnKind::AssertModelScale,
-            property_name: "Scale".to_string(),
-            rows: rows_out,
-            values,
-        });
-    }
-    if !all_pivots.is_empty() {
-        all_pivots.sort_unstable_by_key(|&(node_id, _)| node_id);
-        let (rows_out, vals_out): (Vec<u32>, Vec<[f32; 12]>) = all_pivots.into_iter().unzip();
-        cols.push(BulkPropertyColumn {
-            kind: BulkColumnKind::AssertModelPivot,
-            property_name: "WorldPivot".to_string(),
-            rows: rows_out,
-            values: BulkPropertyValues::CFrame(vals_out),
-        });
-    }
-    if !all_unset.is_empty() {
-        all_unset.sort_unstable();
-        cols.push(BulkPropertyColumn {
-            kind: BulkColumnKind::AssertModelPivot,
-            property_name: "WorldPivotUnset".to_string(),
-            rows: all_unset,
-            values: BulkPropertyValues::BoolConst(true),
-        });
-    }
-    Ok(Some(cols))
-}
-
-#[cfg(any(windows, target_os = "macos", test))]
-fn extract_v12_bulk_with_rows(
-    store: &BlockStore<'_>,
-    topo: &CachedStoreTopology,
-    service: &str,
-    normalized: &NormalizedZeroCaptureProps,
-    database: &ReflectionDatabase<'_>,
-) -> Result<BulkExtractOutcome> {
-    let rows = &topo.rows;
-    let prop_names = &normalized.prop_names;
-    let class_masks = &normalized.class_masks;
-    let Some((row_masks, target_count)) =
-        classify_extract_targets(rows, prop_names, class_masks, database, service)
-    else {
-        return Ok(BulkExtractOutcome::Fallback);
-    };
-    if target_count == 0 {
-        return Ok(BulkExtractOutcome::Fallback);
-    }
-    let block_results = (0..store.blocks.len())
-        .into_par_iter()
-        .map(|block_index| {
-            extract_block_properties(store, block_index, rows, &row_masks, prop_names, database)
-        })
-        .collect::<Result<Vec<_>>>()?;
-    let total_edits: usize = block_results
-        .iter()
-        .map(|r| match r {
-            ExtractBlockResult::Edits(v) => v.len(),
-            ExtractBlockResult::Fallback => 0,
-        })
-        .sum();
-    let mut all_edits = Vec::with_capacity(total_edits);
-    for result in block_results {
-        match result {
-            ExtractBlockResult::Fallback => return Ok(BulkExtractOutcome::Fallback),
-            ExtractBlockResult::Edits(mut part) => all_edits.append(&mut part),
-        }
-    }
-    match build_bulk_property_patch_with_rows(
+    scales.sort_unstable_by_key(|(node, _)| *node);
+    pivots.sort_unstable_by_key(|(node, _)| *node);
+    unset.sort_unstable();
+    let column = |kind, name: &str, rows: Vec<u32>, values| BulkPropertyColumn {
+        kind,
+        property_name: name.to_string(),
         rows,
-        &topo.sibling_ordinals,
-        &topo.package_root_of,
-        all_edits,
-        database,
-        service,
-    ) {
-        Some((mut patch, node_to_row)) => {
-            let Some(mut assert_cols) =
-                extract_model_assertion_columns(store, rows, &node_to_row, database)?
-            else {
-                return Ok(BulkExtractOutcome::Fallback);
-            };
-            if !assert_cols.is_empty() {
-                assert_cols.append(&mut patch.columns);
-                patch.columns = assert_cols;
-            }
-            Ok(BulkExtractOutcome::Patch(BulkExtractedPatch {
-                patch,
-                node_to_row,
-            }))
-        }
-        None => Ok(BulkExtractOutcome::Fallback),
+        values,
+    };
+    let mut columns = Vec::new();
+    if let Some((_, first)) = scales.first().copied() {
+        let (rows, scales): (Vec<_>, Vec<f32>) = scales.into_iter().unzip();
+        let values = match scales
+            .iter()
+            .all(|scale| scale.to_bits() == first.to_bits())
+        {
+            true => BulkPropertyValues::F32Const(first),
+            false => BulkPropertyValues::F32(scales),
+        };
+        columns.push(column(
+            BulkColumnKind::AssertModelScale,
+            "Scale",
+            rows,
+            values,
+        ));
     }
-}
-
-#[cfg(any(windows, target_os = "macos", test))]
-#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
-fn push_scalar_or_fallback<'a>(
-    store: &BlockStore<'_>,
-    prop_name: &'a str,
-    global_row: usize,
-    scalar: ScalarPatchValue,
-    scalar_by_block: &mut [BTreeMap<&'a str, Vec<(usize, ScalarPatchValue)>>],
-) -> Result<()> {
-    anyhow::ensure!(global_row < store.rows, "Bulk patch row out of range");
-    let block_idx = store.block_of(global_row);
-    let local_row = global_row - store.blocks[block_idx].first;
-    scalar_by_block[block_idx]
-        .entry(prop_name)
-        .or_default()
-        .push((local_row, scalar));
-    Ok(())
-}
-
-#[cfg(any(windows, target_os = "macos", test))]
-#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
-fn decode_binary_old_scalars<'a>(
-    store: &BlockStore<'_>,
-    prop_name: &'a str,
-    encoding: &str,
-    count: usize,
-    val_bytes: &[u8],
-    resolve_row: &dyn Fn(usize) -> Result<usize>,
-    scalar_by_block: &mut [BTreeMap<&'a str, Vec<(usize, ScalarPatchValue)>>],
-) -> Result<()> {
-    match encoding {
-        "f32" => {
-            anyhow::ensure!(val_bytes.len() == count * 4, "Bulk f32 size mismatch");
-            for i in 0..count {
-                let f = f32::from_le_bytes(val_bytes[i * 4..i * 4 + 4].try_into().unwrap());
-                anyhow::ensure!(f.is_finite(), "Bulk old f32 value is non-finite");
-                push_scalar_or_fallback(
-                    store,
-                    prop_name,
-                    resolve_row(i)?,
-                    ScalarPatchValue::Float32(f),
-                    scalar_by_block,
-                )?;
-            }
-        }
-        "f64" => {
-            anyhow::ensure!(val_bytes.len() == count * 8, "Bulk f64 size mismatch");
-            for i in 0..count {
-                let f = f64::from_le_bytes(val_bytes[i * 8..i * 8 + 8].try_into().unwrap());
-                anyhow::ensure!(f.is_finite(), "Bulk old f64 value is non-finite");
-                let scalar = match exact_f32(f) {
-                    Some(v) => ScalarPatchValue::Float32(v),
-                    None => ScalarPatchValue::Float64(f),
-                };
-                push_scalar_or_fallback(
-                    store,
-                    prop_name,
-                    resolve_row(i)?,
-                    scalar,
-                    scalar_by_block,
-                )?;
-            }
-        }
-        "i32" => {
-            anyhow::ensure!(val_bytes.len() == count * 4, "Bulk i32 size mismatch");
-            for i in 0..count {
-                let v = i32::from_le_bytes(val_bytes[i * 4..i * 4 + 4].try_into().unwrap());
-                push_scalar_or_fallback(
-                    store,
-                    prop_name,
-                    resolve_row(i)?,
-                    ScalarPatchValue::Int(i64::from(v)),
-                    scalar_by_block,
-                )?;
-            }
-        }
-        "bool" => {
-            anyhow::ensure!(val_bytes.len() == count, "Bulk bool size mismatch");
-            for (i, &b) in val_bytes.iter().enumerate() {
-                push_scalar_or_fallback(
-                    store,
-                    prop_name,
-                    resolve_row(i)?,
-                    ScalarPatchValue::Bool(b != 0),
-                    scalar_by_block,
-                )?;
-            }
-        }
-        "vector3" => {
-            anyhow::ensure!(val_bytes.len() == count * 12, "Bulk vector3 size mismatch");
-            for i in 0..count {
-                let off = i * 12;
-                let v = [
-                    f32::from_le_bytes(val_bytes[off..off + 4].try_into().unwrap()),
-                    f32::from_le_bytes(val_bytes[off + 4..off + 8].try_into().unwrap()),
-                    f32::from_le_bytes(val_bytes[off + 8..off + 12].try_into().unwrap()),
-                ];
-                anyhow::ensure!(
-                    v.iter().all(|c| c.is_finite()),
-                    "Bulk old vector3 is non-finite"
-                );
-                push_scalar_or_fallback(
-                    store,
-                    prop_name,
-                    resolve_row(i)?,
-                    ScalarPatchValue::Vector3(v),
-                    scalar_by_block,
-                )?;
-            }
-        }
-        "color3" => {
-            anyhow::ensure!(val_bytes.len() == count * 12, "Bulk color3 size mismatch");
-            for i in 0..count {
-                let off = i * 12;
-                let c = [
-                    f32::from_le_bytes(val_bytes[off..off + 4].try_into().unwrap()),
-                    f32::from_le_bytes(val_bytes[off + 4..off + 8].try_into().unwrap()),
-                    f32::from_le_bytes(val_bytes[off + 8..off + 12].try_into().unwrap()),
-                ];
-                anyhow::ensure!(
-                    c.iter().all(|v| v.is_finite()),
-                    "Bulk old color3 is non-finite"
-                );
-                push_scalar_or_fallback(
-                    store,
-                    prop_name,
-                    resolve_row(i)?,
-                    ScalarPatchValue::Color3(c),
-                    scalar_by_block,
-                )?;
-            }
-        }
-        "cframe" => {
-            anyhow::ensure!(val_bytes.len() == count * 48, "Bulk cframe size mismatch");
-            for i in 0..count {
-                let off = i * 48;
-                let mut comps = [0.0_f32; 12];
-                for (c, slot) in comps.iter_mut().enumerate() {
-                    let bo = off + c * 4;
-                    *slot = f32::from_le_bytes(val_bytes[bo..bo + 4].try_into().unwrap());
-                    anyhow::ensure!(slot.is_finite(), "Bulk old cframe is non-finite");
-                }
-                push_scalar_or_fallback(
-                    store,
-                    prop_name,
-                    resolve_row(i)?,
-                    ScalarPatchValue::CFrame(comps),
-                    scalar_by_block,
-                )?;
-            }
-        }
-        _ => bail!("Unsupported bulk old value encoding {encoding}"),
+    if !pivots.is_empty() {
+        let (rows, pivots) = pivots.into_iter().unzip();
+        let values = BulkPropertyValues::CFrame(pivots);
+        columns.push(column(
+            BulkColumnKind::AssertModelPivot,
+            "WorldPivot",
+            rows,
+            values,
+        ));
     }
-    Ok(())
+    if !unset.is_empty() {
+        let values = BulkPropertyValues::BoolConst(true);
+        columns.push(column(
+            BulkColumnKind::AssertModelPivot,
+            "WorldPivotUnset",
+            unset,
+            values,
+        ));
+    }
+    Ok(Some(columns))
 }
 
+/// One value a bulk patch found in Studio before it wrote.
 #[cfg(any(windows, target_os = "macos", test))]
-#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
+enum Old<'c> {
+    Typed(ExtractedValue),
+    Json(&'c Value),
+    Tag(bool),
+    Attributes(&'c Value),
+}
+
+/// The store `base_bytes` with the old values a bulk patch returned in
+/// `columns` in place of the values it wrote: the state before the push.
+#[cfg(any(windows, target_os = "macos", test))]
 pub(crate) fn patch_v12_bulk_old_value_columns(
     base_bytes: &[u8],
     columns: &[Value],
     node_to_row: &[usize],
 ) -> Result<Vec<u8>> {
-    if columns.is_empty() {
-        return Ok(base_bytes.to_vec());
-    }
     let store = BlockStore::open(base_bytes)?;
-    let mut scalar_by_block: Vec<BTreeMap<&str, Vec<(usize, ScalarPatchValue)>>> =
-        (0..store.blocks.len()).map(|_| BTreeMap::new()).collect();
-    let mut json_by_block: Vec<BTreeMap<&str, Vec<(usize, Value)>>> =
-        (0..store.blocks.len()).map(|_| BTreeMap::new()).collect();
-    let mut tag_by_block: Vec<Vec<(usize, &str, bool)>> =
-        (0..store.blocks.len()).map(|_| Vec::new()).collect();
-    let mut attr_replace_by_block: Vec<Vec<(usize, serde_json::Map<String, Value>)>> =
-        (0..store.blocks.len()).map(|_| Vec::new()).collect();
-    let mut attr_key_updates: Vec<(usize, String, Option<Value>)> = Vec::new();
-    let mut fallback_updates: Vec<(usize, String, Value)> = Vec::new();
-    let mut any_row = false;
-
+    let mut touched = vec![false; store.rows];
+    let mut names = AHashSet::new();
+    let mut old = Vec::<(usize, &str, Old<'_>)>::new();
     for column in columns {
-        let col_kind = column
-            .get("kind")
-            .and_then(Value::as_str)
-            .unwrap_or("property");
-        let prop_name = column["propertyName"]
-            .as_str()
-            .context("Bulk old value column missing propertyName")?;
-        let encoding = column["encoding"]
-            .as_str()
-            .context("Bulk old value column missing encoding")?;
-        let count = column["count"]
-            .as_u64()
-            .context("Bulk old value column missing count")? as usize;
-        if count == 0 {
-            continue;
-        }
-        any_row = true;
-        let rows_b64 = column["rows"]
-            .as_str()
-            .context("Bulk old value column missing rows")?;
-        let row_bytes = base64::decode(rows_b64).context("Invalid bulk old value rows base64")?;
-        anyhow::ensure!(
-            row_bytes.len() == count * 4,
-            "Bulk old value rows size mismatch"
-        );
-        let resolve_row = |idx: usize| -> Result<usize> {
-            let off = idx * 4;
-            let node_id = u32::from_le_bytes(row_bytes[off..off + 4].try_into().unwrap()) as usize;
-            if node_id == 0 {
-                return Ok(0);
-            }
-            node_to_row
-                .get(node_id - 1)
-                .copied()
-                .with_context(|| format!("Bulk old value references unknown node {node_id}"))
+        let text = |key: &str| {
+            let text = column[key].as_str();
+            text.with_context(|| format!("A bulk old value column lacks its {key}"))
         };
-        if col_kind == "tag" {
-            let vals_b64 = column["values"]
-                .as_str()
-                .context("Bulk old tag column missing values")?;
-            let val_bytes =
-                base64::decode(vals_b64).context("Invalid bulk old tag values base64")?;
-            anyhow::ensure!(val_bytes.len() == count, "Bulk old tag size mismatch");
-            for (i, &b) in val_bytes.iter().enumerate() {
-                let row = resolve_row(i)?;
-                anyhow::ensure!(row < store.rows, "Bulk patch row out of range");
-                let block_idx = store.block_of(row);
-                let local_row = row - store.blocks[block_idx].first;
-                tag_by_block[block_idx].push((local_row, prop_name, b != 0));
-            }
-            continue;
-        }
-        if col_kind == "attributes_replace" || col_kind == "attribute" {
-            let palette = column["palette"]
-                .as_array()
-                .context("Bulk old attribute column missing palette")?;
-            let indices_b64 = column["indices"]
-                .as_str()
-                .context("Bulk old attribute column missing indices")?;
-            let idx_bytes =
-                base64::decode(indices_b64).context("Invalid bulk old attribute indices base64")?;
-            anyhow::ensure!(
-                idx_bytes.len() == count * 4,
-                "Bulk old attribute indices size mismatch"
-            );
-            for i in 0..count {
-                let row = resolve_row(i)?;
-                anyhow::ensure!(row < store.rows, "Bulk patch row out of range");
-                let p_idx =
-                    u32::from_le_bytes(idx_bytes[i * 4..i * 4 + 4].try_into().unwrap()) as usize;
-                anyhow::ensure!(
-                    p_idx < palette.len(),
-                    "Bulk old attribute palette index out of range"
-                );
-                if col_kind == "attributes_replace" {
-                    let map = palette[p_idx].as_object().cloned().unwrap_or_default();
-                    let block_idx = store.block_of(row);
-                    let local_row = row - store.blocks[block_idx].first;
-                    attr_replace_by_block[block_idx].push((local_row, map));
-                } else {
-                    let is_delete = palette[p_idx].is_null()
-                        || palette[p_idx]
-                            .as_object()
-                            .and_then(|o| o.get("_type"))
-                            .and_then(Value::as_str)
-                            == Some("AttributeDelete");
-                    let val = (!is_delete).then(|| palette[p_idx].clone());
-                    attr_key_updates.push((row, prop_name.to_string(), val));
-                }
-            }
-            continue;
-        }
-        if encoding == "indexed" {
-            let palette = column["palette"]
-                .as_array()
-                .context("Bulk old value indexed column missing palette")?;
-            let indices_b64 = column["indices"]
-                .as_str()
-                .context("Bulk old value indexed column missing indices")?;
-            let idx_bytes =
-                base64::decode(indices_b64).context("Invalid bulk old value indices base64")?;
-            anyhow::ensure!(
-                idx_bytes.len() == count * 4,
-                "Bulk old value indices size mismatch"
-            );
-            let scalar_palette: Vec<Option<ScalarPatchValue>> =
-                palette.iter().map(ScalarPatchValue::from_json).collect();
-            let plain_json_palette: Vec<bool> =
-                palette.iter().map(json_value_fits_block_inline).collect();
-            for i in 0..count {
-                let row = resolve_row(i)?;
-                anyhow::ensure!(row < store.rows, "Bulk patch row out of range");
-                let p_idx =
-                    u32::from_le_bytes(idx_bytes[i * 4..i * 4 + 4].try_into().unwrap()) as usize;
-                anyhow::ensure!(
-                    p_idx < palette.len(),
-                    "Bulk old value palette index out of range"
-                );
-                if let Some(scalar) = &scalar_palette[p_idx] {
-                    push_scalar_or_fallback(
-                        &store,
-                        prop_name,
-                        row,
-                        scalar.clone(),
-                        &mut scalar_by_block,
-                    )?;
-                } else if plain_json_palette[p_idx] {
-                    let block_idx = store.block_of(row);
-                    let local_row = row - store.blocks[block_idx].first;
-                    json_by_block[block_idx]
-                        .entry(prop_name)
-                        .or_default()
-                        .push((local_row, palette[p_idx].clone()));
-                } else {
-                    fallback_updates.push((row, prop_name.to_string(), palette[p_idx].clone()));
-                }
-            }
-        } else if encoding == "json" {
-            let values = column["values"]
-                .as_array()
-                .context("Bulk old value json column missing values array")?;
-            anyhow::ensure!(values.len() == count, "Bulk old value json length mismatch");
-            for (idx, val) in values.iter().enumerate() {
-                let row = resolve_row(idx)?;
-                anyhow::ensure!(row < store.rows, "Bulk patch row out of range");
-                if let Some(scalar) = ScalarPatchValue::from_json(val) {
-                    push_scalar_or_fallback(&store, prop_name, row, scalar, &mut scalar_by_block)?;
-                } else if json_value_fits_block_inline(val) {
-                    let block_idx = store.block_of(row);
-                    let local_row = row - store.blocks[block_idx].first;
-                    json_by_block[block_idx]
-                        .entry(prop_name)
-                        .or_default()
-                        .push((local_row, val.clone()));
-                } else {
-                    fallback_updates.push((row, prop_name.to_string(), val.clone()));
-                }
-            }
-        } else {
-            let vals_b64 = column["values"]
-                .as_str()
-                .context("Bulk old value column missing values")?;
-            let val_bytes =
-                base64::decode(vals_b64).context("Invalid bulk old value data base64")?;
-            decode_binary_old_scalars(
-                &store,
-                prop_name,
-                encoding,
-                count,
-                &val_bytes,
-                &resolve_row,
-                &mut scalar_by_block,
-            )?;
-        }
-    }
-
-    if !any_row {
-        return Ok(base_bytes.to_vec());
-    }
-    apply_scalar_block_patches(
-        &store,
-        base_bytes,
-        &scalar_by_block,
-        &json_by_block,
-        &tag_by_block,
-        &attr_replace_by_block,
-        &attr_key_updates,
-        &fallback_updates,
-    )
-}
-
-#[cfg(any(windows, target_os = "macos", test))]
-#[derive(Clone)]
-enum ScalarPatchValue {
-    Bool(bool),
-    Int(i64),
-    Float32(f32),
-    Float64(f64),
-    String(String),
-    RawStringId(usize),
-    Vector3([f32; 3]),
-    Color3([f32; 3]),
-    CFrame([f32; 12]),
-    EnumItem(Option<String>, String),
-}
-
-#[cfg(any(windows, target_os = "macos", test))]
-impl ScalarPatchValue {
-    fn from_json(value: &Value) -> Option<Self> {
-        match value {
-            Value::Bool(b) => Some(Self::Bool(*b)),
-            Value::Number(n) => {
-                if let Some(i) = n.as_i64() {
-                    Some(Self::Int(i))
-                } else {
-                    let f = n.as_f64()?;
-                    if !f.is_finite() {
-                        return None;
-                    }
-                    match exact_f32(f) {
-                        Some(f32_val) => Some(Self::Float32(f32_val)),
-                        None => Some(Self::Float64(f)),
-                    }
-                }
-            }
-            Value::String(s) if s.len() < POOL_MIN_BYTES && !holds_marker(value) => {
-                Some(Self::String(s.clone()))
-            }
-            Value::Object(obj) => {
-                let kind = obj.get("_type")?.as_str()?;
-                if kind == "Vector3" && obj.len() == 4 {
-                    let x = obj.get("x")?.as_f64()?;
-                    let y = obj.get("y")?.as_f64()?;
-                    let z = obj.get("z")?.as_f64()?;
-                    return (x.is_finite() && y.is_finite() && z.is_finite())
-                        .then_some(Self::Vector3([x as f32, y as f32, z as f32]));
-                }
-                if kind == "Color3" && obj.len() == 4 {
-                    let r = obj.get("r")?.as_f64()?;
-                    let g = obj.get("g")?.as_f64()?;
-                    let b = obj.get("b")?.as_f64()?;
-                    return (r.is_finite() && g.is_finite() && b.is_finite())
-                        .then_some(Self::Color3([r as f32, g as f32, b as f32]));
-                }
-                if kind == "CFrame"
-                    && let Some(arr) = obj.get("components").and_then(Value::as_array)
-                    && arr.len() == 12
-                    && let Some(vals) = arr
-                        .iter()
-                        .map(|v| v.as_f64().filter(|f| f.is_finite()).map(|f| f as f32))
-                        .collect::<Option<Vec<_>>>()
-                {
-                    return Some(Self::CFrame(vals.try_into().unwrap()));
-                }
-                if kind == "EnumItem"
-                    && let Some(name) = obj.get("name").and_then(Value::as_str)
-                    && !name.is_empty()
-                    && name.len() < POOL_MIN_BYTES
-                    && !holds_marker(value)
-                {
-                    let enum_type = obj
-                        .get("enumType")
-                        .and_then(Value::as_str)
-                        .map(str::to_string);
-                    return Some(Self::EnumItem(enum_type, name.to_string()));
-                }
-                None
-            }
-            _ => None,
-        }
-    }
-
-    fn to_json(&self) -> Value {
-        match self {
-            Self::Bool(b) => Value::Bool(*b),
-            Self::Int(v) => json!(*v),
-            Self::Float32(v) => json_number_f64(f64::from(*v)),
-            Self::Float64(v) => json_number_f64(*v),
-            Self::String(s) => Value::String(s.clone()),
-            Self::RawStringId(_) => {
-                unreachable!("RawStringId is only used inside patch_scalar_block")
-            }
-            Self::Vector3([x, y, z]) => {
-                json!({"_type": "Vector3", "x": f64::from(*x), "y": f64::from(*y), "z": f64::from(*z)})
-            }
-            Self::Color3([r, g, b]) => {
-                json!({"_type": "Color3", "r": f64::from(*r), "g": f64::from(*g), "b": f64::from(*b)})
-            }
-            Self::CFrame(c) => {
-                let comps: Vec<Value> = c.iter().map(|&v| json_number_f64(f64::from(v))).collect();
-                json!({"_type": "CFrame", "components": comps})
-            }
-            Self::EnumItem(Some(enum_type), name) => {
-                json!({"_type": "EnumItem", "enumType": enum_type, "name": name})
-            }
-            Self::EnumItem(None, name) => json!({"_type": "EnumItem", "name": name}),
-        }
-    }
-
-    fn kind(&self) -> u8 {
-        match self {
-            Self::Bool(false) => 1,
-            Self::Bool(true) => 2,
-            Self::Int(_) => 3,
-            Self::Float64(_) => 5,
-            Self::String(_) | Self::RawStringId(_) => 6,
-            Self::Vector3(_) => 12,
-            Self::Color3(_) => 15,
-            Self::CFrame(_) => 16,
-            Self::EnumItem(_, _) => 19,
-            Self::Float32(_) => 20,
-        }
-    }
-
-    fn write_payload(
-        &self,
-        out: &mut Vec<u8>,
-        intern: &mut impl FnMut(&str) -> usize,
-    ) -> Result<()> {
-        match self {
-            Self::Bool(_) => {}
-            Self::Int(v) => write_var_u64(out, zigzag_i64(*v))?,
-            Self::Float32(v) => out.extend_from_slice(&v.to_le_bytes()),
-            Self::Float64(v) => out.extend_from_slice(&v.to_le_bytes()),
-            Self::String(text) => {
-                let id = intern(text);
-                write_var_u64(out, id as u64)?;
-            }
-            Self::RawStringId(id) => {
-                write_var_u64(out, *id as u64)?;
-            }
-            Self::Vector3([x, y, z]) | Self::Color3([x, y, z]) => {
-                out.extend_from_slice(&x.to_le_bytes());
-                out.extend_from_slice(&y.to_le_bytes());
-                out.extend_from_slice(&z.to_le_bytes());
-            }
-            Self::CFrame(components) => {
-                for &c in components {
-                    out.extend_from_slice(&c.to_le_bytes());
-                }
-            }
-            Self::EnumItem(_, name) => {
-                let id = intern(name);
-                write_var_u64(out, id as u64)?;
-            }
-        }
-        Ok(())
-    }
-}
-
-#[cfg(any(windows, target_os = "macos", test))]
-fn is_scalar_group_kind(kind: u8) -> bool {
-    matches!(kind, 1 | 2 | 3 | 5 | 6 | 12 | 15 | 16 | 19 | 20)
-}
-
-#[cfg(any(windows, target_os = "macos", test))]
-fn read_raw_block_groups(bytes: &[u8]) -> Result<Vec<RawBlockGroup<'_>>> {
-    let mut reader = BytecodeReader::new(bytes);
-    let group_count = reader.read_collection_len("property group count")?;
-    let mut out = Vec::with_capacity(reader.capacity(group_count, 4));
-    for _ in 0..group_count {
-        let property_id = reader.read_len("property id")?;
-        let kind = reader.read_u8().context("Missing property kind")?;
-        let value_count = reader.read_collection_len("property value count")?;
-        let body_len = reader.read_len("property group byte length")?;
-        let body = reader.read_bytes(body_len)?;
-        out.push((property_id, kind, value_count, body));
-    }
-    reader.finish()?;
-    Ok(out)
-}
-
-#[cfg(any(windows, target_os = "macos", test))]
-enum PatchedGroup {
-    Fallback,
-    Empty,
-    Group(usize, Vec<u8>),
-}
-
-#[cfg(any(windows, target_os = "macos", test))]
-#[allow(clippy::too_many_arguments)]
-fn build_patched_tags_group(
-    store: &BlockStore<'_>,
-    open: &OpenBlock,
-    strings_cache: &mut Option<Vec<String>>,
-    tags_groups: &[PropertyGroupSlice<'_>],
-    block_count: usize,
-    tag_updates: &[(usize, &str, bool)],
-    extra_strings: &mut Vec<String>,
-    base_string_count: usize,
-) -> Result<PatchedGroup> {
-    let existing =
-        decode_block_property(store, open, strings_cache, "Tags", tags_groups, block_count)?;
-    let mut merged: BTreeMap<usize, Vec<String>> = BTreeMap::new();
-    for (row, val) in existing {
-        let Some(tags) = extract_tag_slice(Some(&val)) else {
-            return Ok(PatchedGroup::Fallback);
-        };
-        if tags.iter().any(|t| t.len() >= POOL_MIN_BYTES) {
-            return Ok(PatchedGroup::Fallback);
-        }
-        merged.insert(row, tags.into_iter().map(str::to_string).collect());
-    }
-    for &(local_row, tag_name, has_tag) in tag_updates {
-        if tag_name.len() >= POOL_MIN_BYTES {
-            return Ok(PatchedGroup::Fallback);
-        }
-        let entry = merged.entry(local_row).or_default();
-        if has_tag {
-            if !entry.iter().any(|t| t == tag_name) {
-                entry.push(tag_name.to_string());
-                entry.sort();
-            }
-        } else {
-            entry.retain(|t| t != tag_name);
-        }
-    }
-    let non_empty: Vec<(usize, Vec<String>)> = merged
-        .into_iter()
-        .filter(|(_, tags)| !tags.is_empty())
-        .collect();
-    if non_empty.is_empty() {
-        return Ok(PatchedGroup::Empty);
-    }
-    let mut body = Vec::with_capacity(non_empty.len() * 8);
-    let mut prev_row = 0_usize;
-    for (row, tags) in &non_empty {
-        write_property_group_instance_index(&mut body, &mut prev_row, *row)?;
-        write_var_u64(&mut body, tags.len() as u64)?;
-        for tag in tags {
-            body.push(6_u8);
-            let id = intern_block_own_string(open, extra_strings, base_string_count, tag);
-            write_var_u64(&mut body, id as u64)?;
-        }
-    }
-    Ok(PatchedGroup::Group(non_empty.len(), body))
-}
-
-#[cfg(any(windows, target_os = "macos", test))]
-fn json_value_fits_block_inline(value: &Value) -> bool {
-    match value {
-        Value::Null | Value::Bool(_) => true,
-        Value::Number(n) => {
-            n.as_i64().is_some() || n.as_u64().is_some() || n.as_f64().is_some_and(f64::is_finite)
-        }
-        Value::String(s) => s.len() < POOL_MIN_BYTES && !holds_marker(value),
-        Value::Array(items) => items.iter().all(json_value_fits_block_inline),
-        Value::Object(map) => {
-            if map.get("_type").and_then(Value::as_str) == Some("Ref") {
-                return false;
-            }
-            map.iter()
-                .all(|(k, v)| k.len() < POOL_MIN_BYTES && json_value_fits_block_inline(v))
-        }
-    }
-}
-
-#[cfg(any(windows, target_os = "macos", test))]
-fn plain_json_value_kind(value: &Value) -> Option<u8> {
-    match value {
-        Value::Null => Some(0),
-        Value::Bool(false) => Some(1),
-        Value::Bool(true) => Some(2),
-        Value::Number(n) => {
-            if n.as_i64().is_some() {
-                Some(3)
-            } else if n.as_u64().is_some() {
-                Some(4)
-            } else if n.as_f64().is_some_and(f64::is_finite) {
-                Some(5)
-            } else {
-                None
-            }
-        }
-        Value::String(_) => Some(6),
-        Value::Array(_) => Some(7),
-        Value::Object(_) => Some(8),
-    }
-}
-
-#[cfg(any(windows, target_os = "macos", test))]
-fn write_plain_json_value_payload(
-    value: &Value,
-    kind: u8,
-    body: &mut Vec<u8>,
-    intern_str: &mut impl FnMut(&str) -> usize,
-) -> Result<()> {
-    match (kind, value) {
-        (0..=2, _) => Ok(()),
-        (3, Value::Number(n)) => {
-            let v = n.as_i64().context("Expected i64 JSON value")?;
-            write_var_u64(body, zigzag_i64(v))
-        }
-        (4, Value::Number(n)) => {
-            let v = n.as_u64().context("Expected u64 JSON value")?;
-            write_var_u64(body, v)
-        }
-        (5, Value::Number(n)) => {
-            let v = n.as_f64().context("Expected f64 JSON value")?;
-            body.extend_from_slice(&v.to_le_bytes());
-            Ok(())
-        }
-        (6, Value::String(s)) => {
-            let id = intern_str(s);
-            write_var_u64(body, id as u64)
-        }
-        (7, Value::Array(items)) => {
-            write_var_u64(body, items.len() as u64)?;
-            for item in items {
-                let item_kind =
-                    plain_json_value_kind(item).context("Unsupported inline JSON array element")?;
-                body.push(item_kind);
-                write_plain_json_value_payload(item, item_kind, body, intern_str)?;
-            }
-            Ok(())
-        }
-        (8, Value::Object(map)) => {
-            write_var_u64(body, map.len() as u64)?;
-            for (k, v) in map {
-                let kid = intern_str(k);
-                write_var_u64(body, kid as u64)?;
-                let v_kind =
-                    plain_json_value_kind(v).context("Unsupported inline JSON object field")?;
-                body.push(v_kind);
-                write_plain_json_value_payload(v, v_kind, body, intern_str)?;
-            }
-            Ok(())
-        }
-        _ => anyhow::bail!("Mismatched inline JSON value kind {kind}"),
-    }
-}
-
-#[cfg(any(windows, target_os = "macos", test))]
-#[allow(clippy::too_many_arguments)]
-fn build_patched_attrs_group(
-    store: &BlockStore<'_>,
-    open: &OpenBlock,
-    strings_cache: &mut Option<Vec<String>>,
-    attrs_groups: &[PropertyGroupSlice<'_>],
-    block_count: usize,
-    attr_replaces: &[(usize, serde_json::Map<String, Value>)],
-    extra_strings: &mut Vec<String>,
-    base_string_count: usize,
-) -> Result<PatchedGroup> {
-    let existing = decode_block_attributes(store, open, strings_cache, attrs_groups, block_count)?;
-    let mut merged: BTreeMap<usize, serde_json::Map<String, Value>> = BTreeMap::new();
-    for (row, map) in existing {
-        if !map.is_empty() {
-            if !map
-                .iter()
-                .all(|(k, v)| k.len() < POOL_MIN_BYTES && json_value_fits_block_inline(v))
-            {
-                return Ok(PatchedGroup::Fallback);
-            }
-            merged.insert(row, map);
-        }
-    }
-    for (local_row, map) in attr_replaces {
-        let mut filtered = serde_json::Map::with_capacity(map.len());
-        for (k, v) in map {
-            if is_engine_managed_attribute(k) {
-                continue;
-            }
-            if k.len() >= POOL_MIN_BYTES || !json_value_fits_block_inline(v) {
-                return Ok(PatchedGroup::Fallback);
-            }
-            filtered.insert(k.clone(), v.clone());
-        }
-        if filtered.is_empty() {
-            merged.remove(local_row);
-        } else {
-            merged.insert(*local_row, filtered);
-        }
-    }
-    if merged.is_empty() {
-        return Ok(PatchedGroup::Empty);
-    }
-    let mut body = Vec::with_capacity(merged.len() * 16);
-    let mut prev_row = 0_usize;
-    let mut intern_str =
-        |text: &str| intern_block_own_string(open, extra_strings, base_string_count, text);
-    for (row, map) in &merged {
-        write_property_group_instance_index(&mut body, &mut prev_row, *row)?;
-        write_var_u64(&mut body, map.len() as u64)?;
-        for (k, val) in map {
-            let kid = intern_str(k);
-            write_var_u64(&mut body, kid as u64)?;
-            if let Some(scalar) = ScalarPatchValue::from_json(val)
-                && !matches!(scalar, ScalarPatchValue::EnumItem(_, _))
-            {
-                body.push(scalar.kind());
-                scalar.write_payload(&mut body, &mut intern_str)?;
-            } else {
-                let kind = plain_json_value_kind(val).context("Unsupported attribute JSON kind")?;
-                body.push(kind);
-                write_plain_json_value_payload(val, kind, &mut body, &mut intern_str)?;
-            }
-        }
-    }
-    Ok(PatchedGroup::Group(merged.len(), body))
-}
-
-#[cfg(any(windows, target_os = "macos", test))]
-fn intern_block_own_string(
-    open: &OpenBlock,
-    extra_strings: &mut Vec<String>,
-    base_string_count: usize,
-    text: &str,
-) -> usize {
-    if let Some(pos) = open.strings.iter().position(|s| match s {
-        BlockString::Own(existing) => existing == text,
-        BlockString::Pool(_) => false,
-    }) {
-        return pos;
-    }
-    if let Some(pos) = extra_strings.iter().position(|existing| existing == text) {
-        return base_string_count + pos;
-    }
-    let id = base_string_count + extra_strings.len();
-    extra_strings.push(text.to_string());
-    id
-}
-
-#[cfg(any(windows, target_os = "macos", test))]
-#[allow(clippy::too_many_arguments)]
-fn append_patched_json_groups<'a>(
-    store: &BlockStore<'_>,
-    open: &OpenBlock,
-    strings_cache: &mut Option<Vec<String>>,
-    block_count: usize,
-    json_target_prop_ids: &[(&str, usize)],
-    json_by_prop: &AHashMap<usize, Vec<PropertyGroupSlice<'_>>>,
-    block_updates: &BTreeMap<&str, Vec<(usize, ScalarPatchValue)>>,
-    json_updates: &BTreeMap<&str, Vec<(usize, Value)>>,
-    extra_strings: &mut Vec<String>,
-    base_string_count: usize,
-    kept_groups: &mut Vec<(usize, u8, usize, Cow<'a, [u8]>)>,
-) -> Result<bool> {
-    for &(prop_name, prop_id) in json_target_prop_ids {
-        let mut merged: BTreeMap<usize, Value> = BTreeMap::new();
-        if let Some(existing_groups) = json_by_prop.get(&prop_id) {
-            let existing = decode_block_property(
-                store,
-                open,
-                strings_cache,
-                prop_name,
-                existing_groups,
-                block_count,
-            )?;
-            for (row, val) in existing {
-                if !json_value_fits_block_inline(&val) {
-                    return Ok(false);
-                }
-                merged.insert(row, val);
-            }
-        }
-        if let Some(scalar_updates) = block_updates.get(prop_name) {
-            for (local_row, scalar) in scalar_updates {
-                merged.insert(*local_row, scalar.to_json());
-            }
-        }
-        for (local_row, val) in &json_updates[prop_name] {
-            merged.insert(*local_row, val.clone());
-        }
-        let mut by_kind: BTreeMap<u8, Vec<(usize, Value)>> = BTreeMap::new();
-        for (row, val) in merged {
-            let Some(kind) = plain_json_value_kind(&val) else {
-                return Ok(false);
+        let bytes = |key: &str| base64::decode(text(key)?).context("Invalid bulk old value data");
+        let name = text("propertyName")?;
+        let mut rows = Vec::new();
+        for node in bytes("rows")?.chunks_exact(4) {
+            let row = match u32::from_le_bytes(node.try_into().unwrap()) as usize {
+                0 => Some(0),
+                node => node_to_row.get(node - 1).copied(),
             };
-            by_kind.entry(kind).or_default().push((row, val));
+            let row = row.filter(|row| *row < touched.len());
+            rows.push(row.context("A bulk old value names an instance the store lacks")?);
+            touched[rows[rows.len() - 1]] = true;
         }
-        let mut intern_str =
-            |text: &str| intern_block_own_string(open, extra_strings, base_string_count, text);
-        for (kind, entries) in by_kind {
-            let mut body = Vec::with_capacity(entries.len() * 16);
-            let mut prev_row = 0_usize;
-            for (row, val) in &entries {
-                write_property_group_instance_index(&mut body, &mut prev_row, *row)?;
-                write_plain_json_value_payload(val, kind, &mut body, &mut intern_str)?;
+        let kind = column.get("kind").and_then(Value::as_str);
+        let values: Vec<Old<'_>> = match (kind.unwrap_or("property"), text("encoding")?) {
+            ("tag", _) => (bytes("values")?.iter().map(|has| Old::Tag(*has != 0))).collect(),
+            (kind @ ("property" | "attributes_replace"), "indexed") => {
+                let palette = column["palette"].as_array();
+                let palette = palette.context("A bulk old value column lacks its palette")?;
+                (bytes("indices")?.chunks_exact(4))
+                    .map(|index| {
+                        let index = u32::from_le_bytes(index.try_into().unwrap()) as usize;
+                        let value = palette
+                            .get(index)
+                            .context("A bulk old value lacks its palette entry")?;
+                        Ok(match kind {
+                            "property" => Old::Json(value),
+                            _ => Old::Attributes(value),
+                        })
+                    })
+                    .collect::<Result<_>>()?
             }
-            kept_groups.push((prop_id, kind, entries.len(), Cow::Owned(body)));
-        }
-    }
-    Ok(true)
-}
-
-#[cfg(any(windows, target_os = "macos", test))]
-fn write_patched_block_section(
-    store: &BlockStore<'_>,
-    open: &OpenBlock,
-    extra_strings: &[String],
-    prop_ids: &[usize],
-    kept_groups: Vec<(usize, u8, usize, Cow<'_, [u8]>)>,
-) -> Result<Section<'static>> {
-    let mut content = Vec::with_capacity(open.content.len() + 64);
-    if extra_strings.is_empty() && prop_ids.len() == open.properties.len() {
-        content.extend_from_slice(&open.content[..open.rest]);
-    } else {
-        let total_strings = open.strings.len() + extra_strings.len();
-        write_var_u64(&mut content, total_strings as u64)?;
-        for s in &open.strings {
-            match s {
-                BlockString::Own(text) => {
-                    write_var_u64(&mut content, (text.len() as u64) << 1)?;
-                    content.extend_from_slice(text.as_bytes());
-                }
-                BlockString::Pool(entry) => {
-                    write_var_u64(&mut content, 1)?;
-                    content.extend_from_slice(&store.hashes[*entry]);
-                }
-            }
-        }
-        for text in extra_strings {
-            write_var_u64(&mut content, (text.len() as u64) << 1)?;
-            content.extend_from_slice(text.as_bytes());
-        }
-        write_var_u64(&mut content, prop_ids.len() as u64)?;
-        for id in prop_ids {
-            write_var_u64(&mut content, *id as u64)?;
-        }
-    }
-    write_var_u64(&mut content, kept_groups.len() as u64)?;
-    for (prop_id, kind, count, body) in kept_groups {
-        write_var_u64(&mut content, prop_id as u64)?;
-        content.push(kind);
-        write_var_u64(&mut content, count as u64)?;
-        write_var_u64(&mut content, body.len() as u64)?;
-        content.extend_from_slice(&body);
-    }
-    compressed(&content)
-}
-
-#[cfg(any(windows, target_os = "macos", test))]
-#[allow(clippy::too_many_arguments)]
-fn patch_scalar_block(
-    store: &BlockStore<'_>,
-    block_index: usize,
-    block_updates: &BTreeMap<&str, Vec<(usize, ScalarPatchValue)>>,
-    json_updates: &BTreeMap<&str, Vec<(usize, Value)>>,
-    tag_updates: &[(usize, &str, bool)],
-    attr_replaces: &[(usize, serde_json::Map<String, Value>)],
-) -> Result<Option<Section<'static>>> {
-    let open = store.open_block(block_index)?;
-    let block_count = store.blocks[block_index].count;
-    let base_string_count = open.strings.len();
-    let mut extra_strings: Vec<String> = Vec::new();
-    let mut prop_ids = open.properties.clone();
-    let block_prop_names = block_property_names(store, &open)?;
-    let mut prop_name_to_id: AHashMap<String, usize> = block_prop_names
-        .iter()
-        .enumerate()
-        .map(|(idx, name)| (name.clone(), idx))
-        .collect();
-
-    let raw_groups = read_raw_block_groups(&open.content[open.rest..])?;
-    let mut ensure_prop_id = |prop_name: &str| -> usize {
-        if let Some(&id) = prop_name_to_id.get(prop_name) {
-            return id;
-        }
-        let str_id =
-            intern_block_own_string(&open, &mut extra_strings, base_string_count, prop_name);
-        let id = prop_ids.len();
-        prop_ids.push(str_id);
-        prop_name_to_id.insert(prop_name.to_string(), id);
-        id
-    };
-
-    let mut updated_prop_ids: AHashSet<usize> = AHashSet::new();
-    let mut json_prop_ids: AHashSet<usize> = AHashSet::new();
-    let mut target_prop_ids: Vec<(&str, usize)> = Vec::with_capacity(block_updates.len());
-    let mut json_target_prop_ids: Vec<(&str, usize)> = Vec::with_capacity(json_updates.len());
-    for &prop_name in json_updates.keys() {
-        let prop_id = ensure_prop_id(prop_name);
-        updated_prop_ids.insert(prop_id);
-        json_prop_ids.insert(prop_id);
-        json_target_prop_ids.push((prop_name, prop_id));
-    }
-    for &prop_name in block_updates.keys() {
-        if json_updates.contains_key(prop_name) {
-            continue;
-        }
-        let prop_id = ensure_prop_id(prop_name);
-        updated_prop_ids.insert(prop_id);
-        target_prop_ids.push((prop_name, prop_id));
-    }
-    let tags_prop_id = (!tag_updates.is_empty()).then(|| {
-        let id = ensure_prop_id("Tags");
-        updated_prop_ids.insert(id);
-        id
-    });
-    let attrs_prop_id = (!attr_replaces.is_empty()).then(|| {
-        let id = ensure_prop_id("Attributes");
-        updated_prop_ids.insert(id);
-        id
-    });
-
-    let mut kept_groups: Vec<(usize, u8, usize, Cow<'_, [u8]>)> = Vec::new();
-    let mut scalar_by_prop: AHashMap<usize, Vec<PropertyGroupSlice<'_>>> = AHashMap::new();
-    let mut json_by_prop: AHashMap<usize, Vec<PropertyGroupSlice<'_>>> = AHashMap::new();
-    let mut other_by_prop: AHashMap<usize, Vec<PropertyGroupSlice<'_>>> = AHashMap::new();
-    let mut tags_groups: Vec<PropertyGroupSlice<'_>> = Vec::new();
-    let mut attrs_groups: Vec<PropertyGroupSlice<'_>> = Vec::new();
-    for (prop_id, kind, value_count, body) in raw_groups {
-        if tags_prop_id == Some(prop_id) {
-            tags_groups.push((kind, value_count, body));
-        } else if attrs_prop_id == Some(prop_id) {
-            attrs_groups.push((kind, value_count, body));
-        } else if !updated_prop_ids.contains(&prop_id) {
-            kept_groups.push((prop_id, kind, value_count, Cow::Borrowed(body)));
-        } else if json_prop_ids.contains(&prop_id) {
-            json_by_prop
-                .entry(prop_id)
-                .or_default()
-                .push((kind, value_count, body));
-        } else if is_scalar_group_kind(kind) {
-            scalar_by_prop
-                .entry(prop_id)
-                .or_default()
-                .push((kind, value_count, body));
-        } else {
-            other_by_prop
-                .entry(prop_id)
-                .or_default()
-                .push((kind, value_count, body));
-            kept_groups.push((prop_id, kind, value_count, Cow::Borrowed(body)));
-        }
-    }
-
-    let mut strings_cache: Option<Vec<String>> = None;
-    for (prop_name, prop_id) in target_prop_ids {
-        let updates = &block_updates[prop_name];
-        if let Some(other_groups) = other_by_prop.get(&prop_id) {
-            let existing_other = decode_block_property(
-                store,
-                &open,
-                &mut strings_cache,
-                prop_name,
-                other_groups,
-                block_count,
-            )?;
-            if updates.iter().any(|(r, _)| existing_other.contains_key(r)) {
-                return Ok(None);
-            }
-        }
-        let mut merged: BTreeMap<usize, ScalarPatchValue> = BTreeMap::new();
-        if let Some(existing_groups) = scalar_by_prop.get(&prop_id) {
-            let mut non_string_groups: Vec<PropertyGroupSlice<'_>> = Vec::new();
-            for &(kind, count, body) in existing_groups {
-                if kind == 6 {
-                    let mut reader = BytecodeReader::new(body);
-                    let mut row = 0_usize;
-                    for pos in 0..count {
-                        row = next_group_instance(
-                            row,
-                            reader.read_len("property instance index")?,
-                            pos,
-                        )?;
-                        anyhow::ensure!(
-                            row < block_count,
-                            "A value block gives a value to a row it does not hold"
-                        );
-                        let str_id = reader.read_len("string index")?;
-                        anyhow::ensure!(
-                            str_id < base_string_count,
-                            "String index out of block bounds"
-                        );
-                        merged.insert(row, ScalarPatchValue::RawStringId(str_id));
-                    }
-                    reader.finish()?;
-                } else {
-                    non_string_groups.push((kind, count, body));
-                }
-            }
-            if !non_string_groups.is_empty() {
-                let existing = decode_block_property(
-                    store,
-                    &open,
-                    &mut strings_cache,
-                    prop_name,
-                    &non_string_groups,
-                    block_count,
-                )?;
-                for (row, val) in existing {
-                    let Some(scalar) = ScalarPatchValue::from_json(&val) else {
-                        return Ok(None);
-                    };
-                    merged.insert(row, scalar);
-                }
-            }
-        }
-        for (local_row, scalar) in updates {
-            merged.insert(*local_row, scalar.clone());
-        }
-        let mut by_kind: BTreeMap<u8, Vec<(usize, ScalarPatchValue)>> = BTreeMap::new();
-        for (row, scalar) in merged {
-            by_kind
-                .entry(scalar.kind())
-                .or_default()
-                .push((row, scalar));
-        }
-        let mut intern_str = |text: &str| {
-            intern_block_own_string(&open, &mut extra_strings, base_string_count, text)
-        };
-        for (kind, entries) in by_kind {
-            let mut body = Vec::with_capacity(entries.len() * 6 + 1);
-            if kind == 16 {
-                body.push(0_u8);
-            }
-            let mut prev_row = 0_usize;
-            for (row, scalar) in &entries {
-                write_property_group_instance_index(&mut body, &mut prev_row, *row)?;
-                scalar.write_payload(&mut body, &mut intern_str)?;
-            }
-            kept_groups.push((prop_id, kind, entries.len(), Cow::Owned(body)));
-        }
-    }
-
-    if !append_patched_json_groups(
-        store,
-        &open,
-        &mut strings_cache,
-        block_count,
-        &json_target_prop_ids,
-        &json_by_prop,
-        block_updates,
-        json_updates,
-        &mut extra_strings,
-        base_string_count,
-        &mut kept_groups,
-    )? {
-        return Ok(None);
-    }
-
-    if let Some(prop_id) = tags_prop_id {
-        match build_patched_tags_group(
-            store,
-            &open,
-            &mut strings_cache,
-            &tags_groups,
-            block_count,
-            tag_updates,
-            &mut extra_strings,
-            base_string_count,
-        )? {
-            PatchedGroup::Fallback => return Ok(None),
-            PatchedGroup::Empty => {}
-            PatchedGroup::Group(count, body) => {
-                kept_groups.push((prop_id, 7_u8, count, Cow::Owned(body)));
-            }
-        }
-    }
-
-    if let Some(prop_id) = attrs_prop_id {
-        match build_patched_attrs_group(
-            store,
-            &open,
-            &mut strings_cache,
-            &attrs_groups,
-            block_count,
-            attr_replaces,
-            &mut extra_strings,
-            base_string_count,
-        )? {
-            PatchedGroup::Fallback => return Ok(None),
-            PatchedGroup::Empty => {}
-            PatchedGroup::Group(count, body) => {
-                kept_groups.push((prop_id, 8_u8, count, Cow::Owned(body)));
-            }
-        }
-    }
-
-    Ok(Some(write_patched_block_section(
-        store,
-        &open,
-        &extra_strings,
-        &prop_ids,
-        kept_groups,
-    )?))
-}
-
-#[cfg(any(windows, target_os = "macos", test))]
-#[allow(clippy::too_many_arguments)]
-fn apply_scalar_block_patches(
-    store: &BlockStore<'_>,
-    base_bytes: &[u8],
-    scalar_by_block: &[BTreeMap<&str, Vec<(usize, ScalarPatchValue)>>],
-    json_by_block: &[BTreeMap<&str, Vec<(usize, Value)>>],
-    tag_by_block: &[Vec<(usize, &str, bool)>],
-    attr_replace_by_block: &[Vec<(usize, serde_json::Map<String, Value>)>],
-    attr_key_updates: &[(usize, String, Option<Value>)],
-    fallback_updates: &[(usize, String, Value)],
-) -> Result<Vec<u8>> {
-    let block_sections = (0..store.blocks.len())
-        .into_par_iter()
-        .map(|block_idx| -> Result<Option<Section<'_>>> {
-            let block_updates = &scalar_by_block[block_idx];
-            let json_updates = &json_by_block[block_idx];
-            let tags = &tag_by_block[block_idx];
-            let attrs = &attr_replace_by_block[block_idx];
-            if block_updates.is_empty()
-                && json_updates.is_empty()
-                && tags.is_empty()
-                && attrs.is_empty()
-            {
-                return Ok(Some(store.raw(store.blocks[block_idx].frame)?));
-            }
-            patch_scalar_block(store, block_idx, block_updates, json_updates, tags, attrs)
-        })
-        .collect::<Result<Vec<_>>>()?;
-
-    let all_fast = fallback_updates.is_empty()
-        && attr_key_updates.is_empty()
-        && block_sections.iter().all(Option::is_some);
-    if all_fast {
-        let structure = store.raw(store.structure)?;
-        let entries = (0..store.hashes.len())
-            .map(|idx| (store.hashes[idx], store.counts[idx], store.alone[idx]))
-            .collect::<Vec<_>>();
-        let pool = store
-            .pool
-            .iter()
-            .map(|pf| store.raw(pf.frame))
-            .collect::<Result<Vec<_>>>()?;
-        let blocks = store
-            .blocks
-            .iter()
-            .zip(block_sections)
-            .map(|(block, section)| (block.count, section.expect("checked above")))
-            .collect::<Vec<_>>();
-        return assemble(structure, &entries, &pool, &blocks);
-    }
-
-    let mut document = store.decode()?;
-    for (block_idx, block_updates) in scalar_by_block.iter().enumerate() {
-        let block_first = store.blocks[block_idx].first;
-        for (prop_name, rows) in block_updates {
-            for (local_row, scalar) in rows {
-                document.instances[block_first + *local_row]
-                    .properties
-                    .insert((*prop_name).to_string(), scalar.to_json());
-            }
-        }
-    }
-    for (block_idx, json_updates) in json_by_block.iter().enumerate() {
-        let block_first = store.blocks[block_idx].first;
-        for (prop_name, rows) in json_updates {
-            for (local_row, val) in rows {
-                document.instances[block_first + *local_row]
-                    .properties
-                    .insert((*prop_name).to_string(), val.clone());
-            }
-        }
-    }
-    for (block_idx, tags) in tag_by_block.iter().enumerate() {
-        let block_first = store.blocks[block_idx].first;
-        for &(local_row, tag_name, has_tag) in tags {
-            let props = &mut document.instances[block_first + local_row].properties;
-            let mut current: Vec<String> = props
-                .get("Tags")
-                .and_then(Value::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(Value::as_str)
-                        .map(str::to_string)
-                        .collect()
-                })
-                .unwrap_or_default();
-            if has_tag {
-                if !current.iter().any(|t| t == tag_name) {
-                    current.push(tag_name.to_string());
-                    current.sort();
-                }
-            } else {
-                current.retain(|t| t != tag_name);
-            }
-            if current.is_empty() {
-                props.remove("Tags");
-            } else {
-                props.insert(
-                    "Tags".to_string(),
-                    Value::Array(current.into_iter().map(Value::String).collect()),
+            ("property", encoding) => {
+                let (width, typed): (usize, fn(&[u8]) -> ExtractedValue) = match encoding {
+                    "f32" => (4, |v| ExtractedValue::F64(floats::<1>(v)[0].into())),
+                    "f64" => (8, |v| {
+                        ExtractedValue::F64(f64::from_le_bytes(v.try_into().unwrap()))
+                    }),
+                    "i32" => (4, |v| {
+                        ExtractedValue::Int(i32::from_le_bytes(v.try_into().unwrap()).into())
+                    }),
+                    "bool" => (1, |v| ExtractedValue::Bool(v[0] != 0)),
+                    "vector3" => (12, |v| ExtractedValue::Vec3(floats(v))),
+                    "color3" => (12, |v| ExtractedValue::Color3(floats(v))),
+                    "cframe" => (48, |v| ExtractedValue::CFrame(floats(v))),
+                    other => bail!("Unsupported bulk old value encoding {other}"),
+                };
+                let values = bytes("values")?;
+                anyhow::ensure!(
+                    values.len() == rows.len() * width,
+                    "A bulk old value column holds another count of values than of rows"
                 );
+                (values.chunks_exact(width))
+                    .map(|value| Old::Typed(typed(value)))
+                    .collect()
+            }
+            (kind, _) => bail!("Unsupported bulk old value column kind {kind}"),
+        };
+        anyhow::ensure!(
+            values.len() == rows.len(),
+            "A bulk old value column holds another count of values than of rows"
+        );
+        names.insert(match values.first() {
+            Some(Old::Tag(_)) => "Tags",
+            Some(Old::Attributes(_)) => "Attributes",
+            _ => name,
+        });
+        old.extend(
+            rows.into_iter()
+                .zip(values)
+                .map(|(row, value)| (row, name, value)),
+        );
+    }
+    old.sort_by_key(|(row, ..)| *row);
+    let patch = |row: usize, instance: &mut SettingsBytecodeInstance| {
+        let first = old.partition_point(|(held, ..)| *held < row);
+        for (_, name, value) in old[first..].iter().take_while(|(held, ..)| *held == row) {
+            let name = name.to_string();
+            match value {
+                Old::Typed(value) => {
+                    drop(instance.properties.insert(name, value.clone().into_json()))
+                }
+                Old::Json(value) => drop(instance.properties.insert(name, (*value).clone())),
+                Old::Attributes(held) => {
+                    let held = held.as_object().into_iter().flatten();
+                    instance.attributes = held
+                        .filter(|(key, _)| !is_engine_managed_attribute(key))
+                        .map(|(key, value)| (key.clone(), value.clone()))
+                        .collect();
+                }
+                Old::Tag(has) => {
+                    let mut tags = match instance.properties.remove("Tags") {
+                        Some(Value::Array(tags)) => tags,
+                        _ => Vec::new(),
+                    };
+                    let held = tags.iter().position(|tag| tag.as_str() == Some(&name));
+                    match (held, has) {
+                        (Some(held), false) => drop(tags.remove(held)),
+                        (None, true) => {
+                            tags.push(Value::String(name));
+                            tags.sort_by(|left, right| left.as_str().cmp(&right.as_str()));
+                        }
+                        _ => {}
+                    }
+                    if !tags.is_empty() {
+                        instance
+                            .properties
+                            .insert("Tags".to_string(), Value::Array(tags));
+                    }
+                }
             }
         }
+    };
+    if let Some(written) = store.patched(&touched, &|name| names.contains(name), &patch)? {
+        return Ok(written);
     }
-    for (block_idx, attrs) in attr_replace_by_block.iter().enumerate() {
-        let block_first = store.blocks[block_idx].first;
-        for (local_row, map) in attrs {
-            document.instances[block_first + *local_row].attributes = map.clone();
-        }
-    }
-    for (global_row, attr_name, val) in attr_key_updates {
-        match val {
-            Some(v) => {
-                document.instances[*global_row]
-                    .attributes
-                    .insert(attr_name.clone(), v.clone());
-            }
-            None => {
-                document.instances[*global_row].attributes.remove(attr_name);
-            }
-        }
-    }
-    for (global_row, prop_name, value) in fallback_updates {
-        document.instances[*global_row]
-            .properties
-            .insert(prop_name.clone(), value.clone());
-    }
-    encode_settings_bytecode_over(&document, false, Some(base_bytes))
+    let (document, edited) = EditedStore::decode(base_bytes)?;
+    edited.encode_patched(&document, Some((&touched, &patch)))
+}
+
+#[cfg(any(windows, target_os = "macos", test))]
+fn floats<const N: usize>(bytes: &[u8]) -> [f32; N] {
+    std::array::from_fn(|at| f32::from_le_bytes(bytes[at * 4..at * 4 + 4].try_into().unwrap()))
 }
 
 #[cfg(test)]
@@ -5446,18 +3954,21 @@ mod tests {
         let mut columns = Vec::with_capacity(updates.len());
         for (prop_name, rows) in updates {
             let mut row_bytes = Vec::with_capacity(rows.len() * 4);
-            let mut values = Vec::with_capacity(rows.len());
-            for (row, value) in rows {
+            let mut indices = Vec::with_capacity(rows.len() * 4);
+            let mut palette = Vec::with_capacity(rows.len());
+            for (index, (row, value)) in rows.iter().enumerate() {
                 max_row = max_row.max(*row);
                 row_bytes.extend_from_slice(&(*row as u32).to_le_bytes());
-                values.push(value.clone());
+                indices.extend_from_slice(&(index as u32).to_le_bytes());
+                palette.push(value.clone());
             }
             columns.push(json!({
                 "propertyName": prop_name,
-                "encoding": "json",
+                "encoding": "indexed",
                 "count": rows.len(),
                 "rows": base64::encode(row_bytes),
-                "values": values,
+                "indices": base64::encode(indices),
+                "palette": palette,
             }));
         }
         let node_to_row: Vec<usize> = (1..=max_row).collect();
@@ -6740,7 +5251,7 @@ mod tests {
     }
 
     #[test]
-    fn patch_scalar_block_preserves_untouched_pooled_strings_without_full_decode() {
+    fn old_value_patch_writes_a_long_string_through_the_whole_store() {
         let long_text = "x".repeat(400);
         let mut doc = SettingsBytecode {
             version: SETTINGS_BINARY_VERSION,
@@ -6772,40 +5283,14 @@ mod tests {
             .properties
             .insert("Text".into(), json!("before"));
         let bytes = encode_settings_bytecode(&doc).unwrap();
-        let store = BlockStore::open(&bytes).unwrap();
-        assert!(!store.pool.is_empty(), "400-byte Text must be pooled");
-
-        let mut block_updates: BTreeMap<&str, Vec<(usize, ScalarPatchValue)>> = BTreeMap::new();
-        block_updates.insert("Text", vec![(2, ScalarPatchValue::String("after".into()))]);
-        let patched_section =
-            patch_scalar_block(&store, 0, &block_updates, &BTreeMap::new(), &[], &[]).unwrap();
-        assert!(
-            patched_section.is_some(),
-            "Settings 5: patch_scalar_block must return Some when an untouched pooled string shares the block"
-        );
-
-        let patched_bytes = apply_scalar_block_patches(
-            &store,
-            &bytes,
-            &[block_updates],
-            &[BTreeMap::new()],
-            &[Vec::new()],
-            &[Vec::new()],
-            &[],
-            &[],
-        )
-        .unwrap();
-        let decoded = decode_settings_bytecode(&patched_bytes).unwrap();
-        assert_eq!(
-            decoded.instances[1].properties.get("Text"),
-            Some(&json!(long_text)),
-            "untouched pooled string must decode back verbatim with no marker leak"
-        );
-        assert_eq!(
-            decoded.instances[2].properties.get("Text"),
-            Some(&json!("after")),
-            "patched short string must decode to updated value"
-        );
+        let older = "y".repeat(500);
+        let mut updates = BTreeMap::new();
+        updates.insert("Text".to_string(), vec![(2, json!(older))]);
+        let patched = patch_bulk_old_values_via_columns(&bytes, &updates).unwrap();
+        let decoded = decode_settings_bytecode(&patched).unwrap();
+        assert_eq!(decoded.instances[1].properties["Text"], json!(long_text));
+        assert_eq!(decoded.instances[2].properties["Text"], json!(older));
+        assert_eq!(BlockStore::open(&patched).unwrap().pool.len(), 2);
     }
 
     #[test]
