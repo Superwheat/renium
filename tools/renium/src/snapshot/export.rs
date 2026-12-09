@@ -2710,7 +2710,6 @@ fn export_snapshots_core(
     purpose: ExportPurpose,
     before_publish: &mut dyn FnMut() -> Result<()>,
 ) -> Result<PublishedProjectChanges> {
-    let _deferred_state_drops = crate::snapshot::import::DeferredDropGuard::enter();
     let ExportPrelude {
         total_started,
         project_root,

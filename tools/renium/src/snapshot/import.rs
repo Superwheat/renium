@@ -411,32 +411,6 @@ pub(crate) fn script_io_pool() -> &'static rayon::ThreadPool {
     })
 }
 
-static DEFERRED_STATE_DROP: OnceLock<Mutex<Option<thread::JoinHandle<()>>>> = OnceLock::new();
-static DEFERRED_DROP_DEPTH: AtomicUsize = AtomicUsize::new(0);
-
-pub(crate) struct DeferredDropGuard;
-
-impl DeferredDropGuard {
-    pub(crate) fn enter() -> Self {
-        DEFERRED_DROP_DEPTH.fetch_add(1, Ordering::AcqRel);
-        Self
-    }
-}
-
-impl Drop for DeferredDropGuard {
-    fn drop(&mut self) {
-        if DEFERRED_DROP_DEPTH.fetch_sub(1, Ordering::AcqRel) == 1 {
-            let handle = DEFERRED_STATE_DROP
-                .get_or_init(|| Mutex::new(None))
-                .lock_recover()
-                .take();
-            if let Some(handle) = handle {
-                let _ = handle.join();
-            }
-        }
-    }
-}
-
 fn par_drop_service_state(mut state: ServiceState) {
     let instances = std::mem::take(&mut state.instances);
     let native = state.native_properties_by_instance.take();
@@ -453,26 +427,8 @@ fn par_drop_service_state(mut state: ServiceState) {
 
 fn finish_optional_service_state_drop(state: &mut Option<ServiceState>) {
     if let Some(state) = state.take() {
-        finish_service_state_drop(state);
+        par_drop_service_state(state);
     }
-}
-
-fn finish_service_state_drop(state: ServiceState) {
-    if state.instances.len() >= 4_096 && DEFERRED_DROP_DEPTH.load(Ordering::Acquire) > 0 {
-        let prev = DEFERRED_STATE_DROP
-            .get_or_init(|| Mutex::new(None))
-            .lock_recover()
-            .take();
-        if let Some(handle) = prev {
-            let _ = handle.join();
-        }
-        let handle = thread::spawn(move || par_drop_service_state(state));
-        *DEFERRED_STATE_DROP
-            .get_or_init(|| Mutex::new(None))
-            .lock_recover() = Some(handle);
-        return;
-    }
-    par_drop_service_state(state);
 }
 
 #[derive(Clone)]
@@ -1606,7 +1562,7 @@ fn import_service_tree_owned_with_store_gate(
         store_gate,
         virtual_scripts,
     );
-    finish_service_state_drop(state);
+    par_drop_service_state(state);
     result
 }
 
