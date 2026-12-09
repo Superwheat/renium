@@ -206,14 +206,14 @@ pub(crate) struct PredecodedStores {
 pub(crate) fn settings_delta_outcome(
     path: &Path,
     (before, desired, observed): (&SnapshotEntry, &SnapshotEntry, &SnapshotEntry),
-    (prepared, asked): (Option<PreparedPushVerification>, bool),
+    prepared: Option<PreparedPushVerification>,
     (pending, new_instance_values): (&[PendingImportFields], Option<&NewInstanceValues<'_>>),
     (settle, whole_documents): (bool, bool),
 ) -> Result<(Option<String>, Option<Vec<u8>>)> {
     let verified = settings_delta_verification(
         path,
         (Some(before), Some(desired), Some(observed)),
-        (prepared, asked),
+        prepared,
         None,
         Verification {
             settle,
@@ -678,10 +678,9 @@ fn verify_snapshot_delta(
     let jobs = job_paths
         .into_iter()
         .map(|path| {
-            let was_asked = asked.contains(&path);
             let prep = prepared.remove(&path);
             let obs_doc = stores.observed.remove(&path);
-            (path, (prep, was_asked), obs_doc)
+            (path, prep, obs_doc)
         })
         .collect::<Vec<_>>();
     let is_large_store = |path: &Path| {
@@ -696,7 +695,7 @@ fn verify_snapshot_delta(
         .into_iter()
         .partition(|(path, _, _)| is_large_store(path));
     let verify_job = |path: &Path,
-                      prepared: (Option<PreparedPushVerification>, bool),
+                      prepared: Option<PreparedPushVerification>,
                       observed_doc: Option<SettingsBytecode>| {
         let desired_entry = desired.entries.get(path);
         let result = if settings_path(path) {
@@ -768,7 +767,7 @@ pub(crate) fn settings_delta_mismatch(
     Ok(settings_delta_verification(
         path,
         (before, desired, observed),
-        (prepared, true),
+        prepared,
         None,
         Verification::default(),
     )?
@@ -859,7 +858,7 @@ fn settings_delta_verification(
         Option<&SnapshotEntry>,
         Option<&SnapshotEntry>,
     ),
-    (prepared, asked): (Option<PreparedPushVerification>, bool),
+    prepared: Option<PreparedPushVerification>,
     observed_doc: Option<SettingsBytecode>,
     policy: Verification<'_>,
 ) -> Result<SettingsVerification> {
@@ -886,7 +885,6 @@ fn settings_delta_verification(
                 desired_bytes,
                 observed_bytes,
                 policy,
-                false,
             )?
         {
             return Ok(verified);
@@ -912,7 +910,6 @@ fn settings_delta_verification(
             desired_bytes,
             observed_bytes,
             policy,
-            asked,
         )?
     {
         return Ok(verified);
@@ -941,8 +938,7 @@ fn settings_delta_verification(
             observed.instances[index].properties = original;
         }
         drop((before, desired));
-        let unprepared = (None, asked);
-        return settings_delta_verification(path, entries, unprepared, Some(observed), policy);
+        return settings_delta_verification(path, entries, None, Some(observed), policy);
     }
     let viewport = policy
         .settle
@@ -2351,7 +2347,6 @@ mod row_verify_tests {
             &desired_bytes,
             &obs_prop_bytes,
             policy,
-            true,
         )
         .unwrap()
         .expect("#1: large store must verify by rows without falling back to whole");
@@ -2375,7 +2370,6 @@ mod row_verify_tests {
             &desired_bytes,
             &obs_attr_bytes,
             policy,
-            true,
         )
         .unwrap()
         .expect("#1: large store must verify by rows without falling back to whole");
@@ -2399,7 +2393,6 @@ mod row_verify_tests {
             &desired_bytes,
             &obs_tag_bytes,
             policy,
-            true,
         )
         .unwrap()
         .expect("#1: large store must verify by rows without falling back to whole");
@@ -2436,7 +2429,6 @@ mod row_verify_tests {
             &desired_bytes,
             &obs_diff_bytes,
             Verification::of(false, &pending, &no_values),
-            false,
         )
         .unwrap()
         .expect("#2(a): differing row must verify by rows without returning None");
@@ -2464,7 +2456,6 @@ mod row_verify_tests {
             &desired_bytes,
             &obs_extra_bytes,
             Verification::of(true, &pending, &no_values),
-            false,
         )
         .unwrap()
         .expect("#2(b): differing row count with extra Studio instance must verify by rows without returning None");
@@ -2484,7 +2475,6 @@ mod row_verify_tests {
             &desired_bytes,
             &obs_removed_bytes,
             Verification::of(true, &pending, &no_values),
-            false,
         )
         .unwrap()
         .expect("#2(c): missing row must verify by rows without returning None");
@@ -2518,7 +2508,6 @@ mod row_verify_tests {
             &desired_bytes,
             &obs_diff_bytes,
             Verification::of(false, &pending_one, &no_values),
-            false,
         )
         .unwrap()
         .expect("sparse before + pending must verify by rows without returning None");
@@ -2538,7 +2527,6 @@ mod row_verify_tests {
             &desired_bytes,
             &obs_reordered_bytes,
             Verification::of(true, &pending, &no_values),
-            false,
         )
         .unwrap()
         .expect("sparse before + reordered settle must verify by rows without returning None");
@@ -2571,7 +2559,6 @@ mod row_verify_tests {
             &big_desired_bytes,
             &big_desired_bytes,
             Verification::of(true, &pending, &no_values),
-            false,
         )
         .unwrap()
         .expect(
@@ -2678,7 +2665,7 @@ mod row_verify_tests {
                 Some(&desired_entry),
                 Some(&observed_entry),
             ),
-            (Some(prepared_doc), true),
+            Some(prepared_doc),
             Some(observed),
             policy,
         )
@@ -2690,7 +2677,7 @@ mod row_verify_tests {
                 Some(&desired_entry),
                 Some(&observed_entry),
             ),
-            (Some(prepared_bytes), true),
+            Some(prepared_bytes),
             None,
             policy,
         )
@@ -2702,7 +2689,7 @@ mod row_verify_tests {
                 Some(&desired_entry),
                 Some(&observed_entry),
             ),
-            (None, true),
+            None,
             None,
             policy,
         )
@@ -2790,7 +2777,7 @@ mod row_verify_tests {
                 Some(&desired_entry),
                 Some(&observed_entry),
             ),
-            (None, true),
+            None,
             None,
             policy,
         )

@@ -5171,7 +5171,7 @@ fn a_pushed_store_verified_by_its_rows_is_verified_as_its_whole_documents_verify
                     &desired,
                     &observed,
                 ),
-                (prepared, !unasked),
+                prepared,
                 (&pending, left_out.as_ref().map(|(values, _)| values)),
                 (settle, whole_documents),
             )
@@ -5340,7 +5340,7 @@ fn a_lost_write_among_reordered_namesakes_is_refused_by_rows() {
         super::verify::settings_delta_outcome(
             &path,
             (&before, &files, &after),
-            (Some(prepared), true),
+            Some(prepared),
             (&[], None),
             (false, whole_documents),
         )

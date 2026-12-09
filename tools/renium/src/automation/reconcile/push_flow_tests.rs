@@ -3077,7 +3077,7 @@ fn imported_large_store_keeps_retained_previous_and_catches_unchanged_missing_fi
     let (mismatch_with_retained, _) = verify::settings_delta_outcome(
         &path,
         (&before_entry, &desired_entry, &observed_entry),
-        (Some(kept), true),
+        Some(kept),
         (&[], None),
         (false, false),
     )?;
