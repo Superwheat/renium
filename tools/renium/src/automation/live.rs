@@ -1611,6 +1611,20 @@ impl Manager {
         self.status(context_id)
     }
 
+    /// Keeps the session's last sync as the baseline for the commands after
+    /// its stop, where Studio and the files still hold it.
+    #[cfg(any(windows, target_os = "macos"))]
+    pub(crate) fn hold_last_sync(&self, context: &BoundContext, bridge: &BridgeServer) {
+        if let Some(key) = self.session_key(context.id)
+            && let Err(error) = self.coordinator.hold_last_sync(context, &key, bridge)
+        {
+            log_global(
+                5,
+                format_args!("[renium] baseline: not kept after live sync stop: {error:#}"),
+            );
+        }
+    }
+
     pub(crate) fn stop(&self, context_id: u64) -> Value {
         let Some(alias) = self.session_alias(context_id) else {
             return json!({ "running": false });
@@ -1846,17 +1860,11 @@ fn stamp(path: &Path) -> Result<Option<FileStamp>> {
 }
 
 fn scan(project: &WatchProject) -> Result<BTreeMap<PathBuf, FileStamp>> {
-    let mut stamps = BTreeMap::new();
-    for path in &project.files {
-        if let Some(value) = stamp(path)? {
-            stamps.insert(path.clone(), value);
-        }
-    }
+    use rayon::prelude::*;
+    let mut paths = project.files.iter().cloned().collect::<Vec<_>>();
     for root in &project.roots {
         if root.is_file() {
-            if let Some(value) = stamp(root)? {
-                stamps.insert(root.clone(), value);
-            }
+            paths.push(root.clone());
             continue;
         }
         for entry in WalkDir::new(root)
@@ -1864,12 +1872,14 @@ fn scan(project: &WatchProject) -> Result<BTreeMap<PathBuf, FileStamp>> {
             .filter_entry(|entry| !ignored_under(entry.path(), root))
         {
             let entry = entry.with_context(|| format!("Failed to scan {}", root.display()))?;
-            if let Some(value) = stamp(entry.path())? {
-                stamps.insert(entry.into_path(), value);
-            }
+            paths.push(entry.into_path());
         }
     }
-    Ok(stamps)
+    // A project's stores are few and large: reading them takes the scan.
+    paths
+        .into_par_iter()
+        .filter_map(|path| Some(stamp(&path).transpose()?.map(|value| (path, value))))
+        .collect()
 }
 
 fn capture_pending(

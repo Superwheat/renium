@@ -3094,7 +3094,11 @@ pub(crate) fn push_project(
             sourcemap_policy,
             &pushed.summary,
             &mut candidate_sourcemap,
-        );
+        )
+        .or_else(|| {
+            candidate_sourcemap
+                .filter(|_| sources_alone_as_pulled(&studio, &project, &pushed.summary))
+        });
         let matched_prior = (initial_state["pushProofMatches"] == true || had_scoped_moved)
             && pushed.generated.entries.is_empty();
         retain_push_project_scope(
@@ -3166,6 +3170,13 @@ pub(crate) fn push_project(
         {
             let matched_prior = (initial_state["pushProofMatches"] == true || had_scoped_moved)
                 && pushed.generated.entries.is_empty();
+            let kept_sourcemap = held_pull
+                .as_ref()
+                .filter(|_| {
+                    pushed.generated.entries.is_empty()
+                        && sources_alone_as_pulled(&studio, &project, &pushed.summary)
+                })
+                .map(|((sourcemap, _), _)| sourcemap.clone());
             retain_push_project_scope(
                 context,
                 bridge,
@@ -3173,7 +3184,7 @@ pub(crate) fn push_project(
                 &source_paths,
                 (project, &studio),
                 (
-                    None,
+                    kept_sourcemap,
                     matched_prior,
                     pushed_services_for_scope,
                     prior_structural_services,

@@ -3316,6 +3316,9 @@ fn automation_live_operation_result(
         let plugin = {
             let _gate =
                 bridge.acquire_edit_gate(context.runtime_id.as_deref(), operation_name(operation));
+            // Before the plugin stops tracking: its proof must cover the stop.
+            #[cfg(any(windows, target_os = "macos"))]
+            state.live_sync().hold_last_sync(context, bridge);
             automation_dispatch_with_retry(
                 operation,
                 context,

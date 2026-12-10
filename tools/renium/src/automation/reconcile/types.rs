@@ -140,8 +140,8 @@ pub(crate) struct VerifiedFullPush {
     /// sends: it sends no Game Settings and not the viewport's camera, so
     /// Studio may hold other values there, unless a settlement published
     /// them from its readback. A push of chosen paths keeps the sourcemap
-    /// only where it changed script sources alone, each held by Studio in
-    /// its file's bytes.
+    /// only where it changed script sources alone, each held by Studio with
+    /// its file's final line break.
     pub(crate) sourcemap: Option<Box<SourcemapState>>,
     pub(crate) pushed_from_pull: Option<Box<PushedFromPull>>,
     #[cfg(windows)]
@@ -565,39 +565,51 @@ pub(crate) fn settled_sourcemap(
 
 /// The sourcemap a baseline keeps after a push of chosen paths left its
 /// files as `project`. A pull maps stores and file names; a push that
-/// changed only script sources changes neither. A pull writes a script as
-/// Studio holds it, which its `summary` must say is the file byte for byte:
-/// Studio's copy passes for the file with other line breaks or without the
-/// file's final one.
+/// changed only script sources changes neither.
 #[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn sourcemap_after_push(
     held: &VerifiedFullPush,
     project: &ProjectSnapshot,
     summary: &Map<String, Value>,
 ) -> Option<Box<SourcemapState>> {
-    let sources_only = held.project.entries.len() == project.entries.len()
-        && held.project.entries.iter().all(|(path, entry)| {
+    held.sourcemap
+        .clone()
+        .filter(|_| sources_alone_as_pulled(&held.project, project, summary))
+}
+
+/// Whether a push that left the files of `before` as `project` changed only
+/// script sources, each of which a pull would leave as its file is. A pull
+/// keeps the file where Studio holds its text under other line breaks, so
+/// the push's `summary` must say only that none lost its file's final one.
+#[cfg(any(windows, target_os = "macos"))]
+pub(crate) fn sources_alone_as_pulled(
+    before: &ProjectSnapshot,
+    project: &ProjectSnapshot,
+    summary: &Map<String, Value>,
+) -> bool {
+    let sources_only = before.entries.len() == project.entries.len()
+        && before.entries.iter().all(|(path, entry)| {
             project
                 .entries
                 .get(path)
                 .is_some_and(|now| now == entry || super::merge::is_source_path(path))
         });
     let exact =
-        summary.get("sourceInexact").and_then(Value::as_u64) == Some(0) || held.project == *project;
-    if held.sourcemap.is_some() && !(sources_only && exact) {
+        summary.get("sourceInexact").and_then(Value::as_u64) == Some(0) || before == project;
+    if !(sources_only && exact) {
         log_global(
             5,
             format_args!(
                 "[renium] baseline: a pull on it captures every service: {}",
                 if sources_only {
-                    "Studio may hold a script the push wrote in other bytes than its file"
+                    "Studio may hold a script the push wrote without its file's final line break"
                 } else {
                     "the push changed more than script sources"
                 }
             ),
         );
     }
-    held.sourcemap.clone().filter(|_| sources_only && exact)
+    sources_only && exact
 }
 
 /// Whether the project's sourcemap is as `held` says the last pull on it

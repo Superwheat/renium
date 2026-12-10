@@ -2023,6 +2023,78 @@ impl Coordinator {
         write_record(context, key, &record)
     }
 
+    /// A session about to stop, with no review open and Studio at its last
+    /// sync: where only scripts moved since the held baseline, that sync
+    /// becomes the baseline under Studio's proof of now, so the next start
+    /// reads Studio again only where it moves after.
+    #[cfg(any(windows, target_os = "macos"))]
+    pub(crate) fn hold_last_sync(
+        &self,
+        context: &BoundContext,
+        key: &str,
+        bridge: &BridgeServer,
+    ) -> Result<()> {
+        let Some(runtime) = context.runtime_id.as_deref() else {
+            return Ok(());
+        };
+        let input = plain_push_input(&automation_push_args(context, &json!({}), false)?)?;
+        let pair_lock = self.pair_lock(key);
+        let _pair = pair_lock.lock_recover();
+        let record = load_record(context, key)?;
+        let Some((baseline, checkpoint)) = record
+            .as_ref()
+            .filter(|record| {
+                record.mode == PairMode::Reconcile
+                    && !record.has_open_review()
+                    && !record.resolution_required
+            })
+            .and_then(|record| {
+                record
+                    .baseline
+                    .as_ref()
+                    .zip(record.studio_checkpoint.as_ref())
+            })
+        else {
+            return Ok(());
+        };
+        let Some(mut held) = take_baseline(context, bridge, &input) else {
+            return Ok(());
+        };
+        let root = Path::new(&context.root);
+        let synced = (|| {
+            let moved = baseline.moved_paths(&held.project);
+            if !moved.iter().all(|path| super::merge::is_source_path(path))
+                || !sourcemap_as_left(root, &held)?
+            {
+                return Ok(());
+            }
+            let state = bridge.call_for_runtime_with_timeout(
+                "getStudioChangeState",
+                json!({"start": false, "includeGenerations": true, "capturePushProof": true}),
+                BridgeTarget::Edit,
+                runtime,
+                Some(Duration::from_secs(10)),
+            )?;
+            ensure_plugin_api_ok(&state)?;
+            let proof = &state["verifiedPushProof"];
+            if proof.is_null() || !checkpoint.matches_state(context, &state) {
+                return Ok(());
+            }
+            let files = baseline.load_scopes(root, key, &moved)?;
+            for path in moved {
+                match files.entries.get(&path) {
+                    Some(entry) => held.project.entries.insert(path, entry.clone()),
+                    None => held.project.entries.remove(&path),
+                };
+            }
+            held.proof = proof.clone();
+            held.renew();
+            Ok(())
+        })();
+        hold_again(bridge, runtime, held);
+        synced
+    }
+
     pub(crate) fn record_studio_checkpoint(
         &self,
         context: &BoundContext,
