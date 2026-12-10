@@ -91,11 +91,17 @@ debug = false
 overflow-checks = false
 
 [profile.release]
-lto = "thin"
+lto = false
 codegen-units = 16
 
+# Dependencies are built once and cached between releases, so one codegen unit
+# each costs nothing per release and stands in for cross-crate ThinLTO, which
+# took 60% of every release build.
+[profile.release.package."*"]
+codegen-units = 1
+
 [profile.release.package.renium]
-codegen-units = 64
+codegen-units = 256
 
 [profile.fast]
 inherits = "release"
@@ -106,3 +112,4 @@ incremental = true
 
 [profile.fast.package."*"]
 opt-level = 2
+codegen-units = 16

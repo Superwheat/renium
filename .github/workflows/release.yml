@@ -219,9 +219,6 @@ jobs:
               if ($line -match '^([^=]+)=(.*)$') { Set-Item -Path "env:$($matches[1])" -Value $matches[2] }
             }
           }
-          # Paths of the build machine never reach the binary or the logs.
-          $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $HOME ".cargo" }
-          $env:RUSTFLAGS = "--remap-path-prefix=$cargoHome=/cargo --remap-path-prefix=$PWD=/renium --remap-path-prefix=$HOME=/home"
           $target = "${{ matrix.target }}"
           $targetArgs = if ($target) { @("--target", $target) } else { @() }
           if ("${{ matrix.skip_tests }}" -ne "true") {
@@ -230,6 +227,10 @@ jobs:
             $env:RAYON_NUM_THREADS = "2"
             cargo test --locked --profile fast --manifest-path tools/renium/Cargo.toml @targetArgs
           }
+          # Set after the tests, which then reuse the build Verify left on the runner.
+          # Paths of the build machine never reach the binary or the logs.
+          $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $HOME ".cargo" }
+          $env:RUSTFLAGS = "--remap-path-prefix=$cargoHome=/cargo --remap-path-prefix=$PWD=/renium --remap-path-prefix=$HOME=/home"
           $env:CARGO_INCREMENTAL = "0"
           cargo build --locked --release --bin renium --manifest-path tools/renium/Cargo.toml @targetArgs
           $binaryDir = if ($target) { "tools/renium/target/$target/release" } else { "tools/renium/target/release" }
