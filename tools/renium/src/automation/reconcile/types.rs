@@ -76,6 +76,10 @@ pub(crate) enum StructuralPathChange {
 
 #[cfg(any(windows, target_os = "macos"))]
 impl StructuralPathChange {
+    fn whole() -> Vec<Self> {
+        vec![Self::WholeService]
+    }
+
     pub(crate) fn matches_ref_path(&self, service: &str, segments: &[String]) -> bool {
         if segments.first().map(String::as_str) != Some(service) {
             return false;
@@ -86,40 +90,25 @@ impl StructuralPathChange {
                 parent,
                 child_names,
             } => {
-                if segments.len() <= parent.len() || segments[..parent.len()] != parent[..] {
-                    return false;
-                }
-                match child_names {
-                    None => true,
-                    Some(names) => names.contains(&segments[parent.len()]),
-                }
+                segments.len() > parent.len()
+                    && segments.starts_with(parent)
+                    && (child_names.as_ref())
+                        .is_none_or(|names| names.contains(&segments[parent.len()]))
             }
         }
     }
 
     fn append_needles(&self, service: &str, needles: &mut Vec<Vec<String>>) {
         match self {
-            Self::WholeService => needles.push(vec![service.to_string()]),
             Self::Children {
                 parent,
-                child_names,
-            } => {
-                if parent.is_empty() {
-                    needles.push(vec![service.to_string()]);
-                    return;
-                }
-                match child_names {
-                    Some(names) if !names.is_empty() && names.len() <= 64 => {
-                        for name in names {
-                            let mut needle = Vec::with_capacity(parent.len() + 1);
-                            needle.extend(parent.iter().cloned());
-                            needle.push(name.clone());
-                            needles.push(needle);
-                        }
-                    }
-                    _ => needles.push(parent.clone()),
-                }
+                child_names: Some(names),
+            } if !parent.is_empty() && !names.is_empty() && names.len() <= 64 => {
+                let below = |name| [parent.as_slice(), std::slice::from_ref(name)].concat();
+                needles.extend(names.iter().map(below));
             }
+            Self::Children { parent, .. } if !parent.is_empty() => needles.push(parent.clone()),
+            _ => needles.push(vec![service.to_string()]),
         }
     }
 }
@@ -1143,72 +1132,40 @@ pub(crate) fn structural_changes_from_touched(
     paths_moved: &BTreeSet<String>,
     touched: &BTreeMap<String, Option<Vec<TouchedInstance>>>,
 ) -> StructuralChanges {
-    let mut out = StructuralChanges::new();
-    for service in paths_moved {
-        let Some(Some(entries)) = touched.get(service) else {
-            out.insert(service.clone(), vec![StructuralPathChange::WholeService]);
-            continue;
-        };
-        if entries.is_empty() {
-            out.insert(service.clone(), vec![StructuralPathChange::WholeService]);
-            continue;
-        }
-        let mut service_changes = Vec::new();
-        let mut whole = false;
-        for entry in entries {
-            if entry.path_segments.first().map(String::as_str) != Some(service.as_str()) {
-                whole = true;
-                break;
+    const LOCK: &str = "__Renium_SessionLock";
+    let of_service = |service: &String| -> Option<Vec<StructuralPathChange>> {
+        let mut changes = Vec::new();
+        for entry in touched.get(service)?.as_ref()? {
+            let path = entry.path_segments.as_slice();
+            if path.first() != Some(service) {
+                return None;
             }
-            match entry.kind.as_str() {
-                "values" => {
-                    if let Some(pos) = entry
-                        .path_segments
-                        .iter()
-                        .position(|segment| segment == "__Renium_SessionLock")
-                    {
-                        if pos == 0 {
-                            whole = true;
-                            break;
-                        }
-                        service_changes.push(StructuralPathChange::Children {
-                            parent: entry.path_segments[..pos].to_vec(),
-                            child_names: Some(BTreeSet::from(["__Renium_SessionLock".to_string()])),
-                        });
-                    }
-                }
-                "subtree" => {
-                    if let Some((last, parent)) = entry.path_segments.split_last()
-                        && !parent.is_empty()
-                    {
-                        service_changes.push(StructuralPathChange::Children {
-                            parent: parent.to_vec(),
-                            child_names: Some(BTreeSet::from([last.clone()])),
-                        });
-                    } else {
-                        whole = true;
-                        break;
-                    }
-                }
-                "children" => {
-                    service_changes.push(StructuralPathChange::Children {
-                        parent: entry.path_segments.clone(),
-                        child_names: None,
-                    });
-                }
-                _ => {
-                    whole = true;
-                    break;
-                }
-            }
+            let (parent, child) = match entry.kind.as_str() {
+                "values" => match path.iter().position(|segment| segment == LOCK) {
+                    None => continue,
+                    Some(0) => return None,
+                    Some(at) => (&path[..at], Some(LOCK.to_string())),
+                },
+                "subtree" => match path.split_last()? {
+                    (_, []) => return None,
+                    (last, parent) => (parent, Some(last.clone())),
+                },
+                "children" => (path, None),
+                _ => return None,
+            };
+            changes.push(StructuralPathChange::Children {
+                parent: parent.to_vec(),
+                child_names: child.map(|name| BTreeSet::from([name])),
+            });
         }
-        if whole || service_changes.is_empty() {
-            out.insert(service.clone(), vec![StructuralPathChange::WholeService]);
-        } else {
-            out.insert(service.clone(), service_changes);
-        }
-    }
-    out
+        (!changes.is_empty()).then_some(changes)
+    };
+    (paths_moved.iter())
+        .map(|service| {
+            let changes = of_service(service).unwrap_or_else(StructuralPathChange::whole);
+            (service.clone(), changes)
+        })
+        .collect()
 }
 
 #[cfg(any(windows, target_os = "macos"))]
@@ -1219,7 +1176,7 @@ pub(crate) fn merge_structural_changes(dst: &mut StructuralChanges, src: Structu
             continue;
         }
         if changes.contains(&StructuralPathChange::WholeService) {
-            *entry = vec![StructuralPathChange::WholeService];
+            *entry = StructuralPathChange::whole();
         } else {
             entry.extend(changes);
         }
@@ -1232,9 +1189,6 @@ pub(crate) fn referring_services_for_changes(
     stores: &BTreeMap<String, PathBuf>,
     changes: &StructuralChanges,
 ) -> Result<BTreeSet<String>> {
-    if changes.is_empty() {
-        return Ok(BTreeSet::new());
-    }
     let mut needles = Vec::new();
     for (service, service_changes) in changes {
         for change in service_changes {
@@ -1253,14 +1207,13 @@ pub(crate) fn referring_services_for_changes(
             };
             let refers =
                 SettingsBytecode::has_reference_path_matching(bytes, &needles, |segments| {
-                    let Some(target_service) = segments.first() else {
-                        return false;
-                    };
-                    changes.get(target_service).is_some_and(|service_changes| {
-                        service_changes
-                            .iter()
-                            .any(|change| change.matches_ref_path(target_service, segments))
-                    })
+                    let target = segments.first();
+                    (target.zip(target.and_then(|service| changes.get(service)))).is_some_and(
+                        |(service, changes)| {
+                            (changes.iter())
+                                .any(|change| change.matches_ref_path(service, segments))
+                        },
+                    )
                 })?;
             Ok(refers.then(|| service.clone()))
         })
@@ -1268,195 +1221,146 @@ pub(crate) fn referring_services_for_changes(
     Ok(referring.into_iter().flatten().collect())
 }
 
+/// The tree of a store: its rows without their values, the children of
+/// each, and the UniqueIds where the store gives them.
 #[cfg(any(windows, target_os = "macos"))]
-fn build_structure_children(doc: &SettingsBytecode) -> (Vec<usize>, Vec<Vec<usize>>) {
-    let mut children = vec![Vec::new(); doc.instances.len()];
-    let mut roots = Vec::new();
-    for (idx, inst) in doc.instances.iter().enumerate() {
-        if let Some(parent) = inst.parent_index.filter(|&p| p < doc.instances.len()) {
-            children[parent].push(idx);
-        } else {
-            roots.push(idx);
-        }
-    }
-    (roots, children)
+struct StoreTree {
+    document: SettingsBytecode,
+    unique_ids: Option<Vec<Option<Box<str>>>>,
+    roots: Vec<usize>,
+    children: Vec<Vec<usize>>,
 }
 
 #[cfg(any(windows, target_os = "macos"))]
-type UniqueIdSlice<'a> = Option<&'a [Option<Box<str>>]>;
+impl StoreTree {
+    fn of(bytes: &[u8]) -> Option<Self> {
+        let mut document = SettingsBytecode::decode_structure(bytes).ok()?;
+        let unique_ids = (crate::settings::bytecode::blocks::BlockStore::open(bytes).ok())
+            .and_then(|store| {
+                store
+                    .extract_unique_ids_and_root_camera(&mut document.instances)
+                    .ok()
+            });
+        let mut children = vec![Vec::new(); document.instances.len()];
+        let mut roots = Vec::new();
+        for (row, instance) in document.instances.iter().enumerate() {
+            match instance
+                .parent_index
+                .filter(|&parent| parent < children.len())
+            {
+                Some(parent) => children[parent].push(row),
+                None => roots.push(row),
+            }
+        }
+        Some(Self {
+            document,
+            unique_ids,
+            roots,
+            children,
+        })
+    }
 
-#[cfg(any(windows, target_os = "macos"))]
-fn diff_structure_children<'a>(
-    before: &'a SettingsBytecode,
-    after: &'a SettingsBytecode,
-    (b_children, a_children): (&[Vec<usize>], &[Vec<usize>]),
-    (b_uids, a_uids): (UniqueIdSlice<'_>, UniqueIdSlice<'_>),
-    (b_node, a_node): (usize, usize),
-    path: &mut Vec<&'a str>,
-    out: &mut Vec<StructuralPathChange>,
-) -> bool {
-    let bc = &b_children[b_node];
-    let ac = &a_children[a_node];
-    let same_node = |bi: usize, ai: usize| {
-        let b = &before.instances[bi];
-        let a = &after.instances[ai];
-        b.name == a.name
-            && b.class_name == a.class_name
-            && b.settings_id == a.settings_id
-            && match (b_uids, a_uids) {
-                (Some(bu), Some(au)) => bu.get(bi) == au.get(ai),
+    /// `rows` by the names of their instances, each name's in their order.
+    fn by_name(&self, rows: &[usize]) -> ahash::AHashMap<&str, Vec<usize>> {
+        let mut named = ahash::AHashMap::<&str, Vec<usize>>::new();
+        for &row in rows {
+            let name = self.document.instances[row].name.as_str();
+            named.entry(name).or_default().push(row);
+        }
+        named
+    }
+
+    /// Whether row `at` is the instance row `other_at` of `other` is.
+    fn same(&self, at: usize, other: &Self, other_at: usize, with_unique_ids: bool) -> bool {
+        let (left, right) = (
+            &self.document.instances[at],
+            &other.document.instances[other_at],
+        );
+        left.name == right.name
+            && left.class_name == right.class_name
+            && left.settings_id == right.settings_id
+            && match (&self.unique_ids, &other.unique_ids) {
+                (Some(ours), Some(theirs)) if with_unique_ids => {
+                    ours.get(at) == theirs.get(other_at)
+                }
                 _ => true,
             }
-    };
-    if bc.len() == ac.len() && bc.iter().zip(ac.iter()).all(|(&bi, &ai)| same_node(bi, ai)) {
-        for (&bi, &ai) in bc.iter().zip(ac.iter()) {
-            path.push(before.instances[bi].name.as_str());
-            let ok = diff_structure_children(
-                before,
-                after,
-                (b_children, a_children),
-                (b_uids, a_uids),
-                (bi, ai),
-                path,
-                out,
-            );
-            path.pop();
-            if !ok {
-                return false;
-            }
-        }
-        return true;
     }
 
-    let mut b_by_name: ahash::AHashMap<&'a str, Vec<usize>> = ahash::AHashMap::new();
-    for &bi in bc {
-        b_by_name
-            .entry(before.instances[bi].name.as_str())
-            .or_default()
-            .push(bi);
-    }
-    let mut a_by_name: ahash::AHashMap<&'a str, Vec<usize>> = ahash::AHashMap::new();
-    for &ai in ac {
-        a_by_name
-            .entry(after.instances[ai].name.as_str())
-            .or_default()
-            .push(ai);
-    }
-    let mut changed_names = BTreeSet::new();
-    let mut matched_pairs: Vec<(&'a str, usize, usize)> = Vec::new();
-    for (&name, b_list) in &b_by_name {
-        let Some(a_list) = a_by_name.get(name) else {
-            changed_names.insert(name.to_string());
-            continue;
-        };
-        let dup_unsafe = b_list.len() > 1
-            && (b_uids.is_none() || a_uids.is_none())
-            && b_list
-                .iter()
-                .any(|&bi| before.instances[bi].settings_id.is_empty());
-        if b_list.len() != a_list.len()
-            || dup_unsafe
-            || !b_list
-                .iter()
-                .zip(a_list.iter())
-                .all(|(&bi, &ai)| same_node(bi, ai))
-        {
-            changed_names.insert(name.to_string());
-        } else {
-            for (&bi, &ai) in b_list.iter().zip(a_list.iter()) {
-                matched_pairs.push((name, bi, ai));
+    /// Adds to `out` the children that came, went or changed places below
+    /// the paired rows `(at, after_at)`, by the path of their parent.
+    fn changed_below<'a>(
+        &'a self,
+        after: &Self,
+        (at, after_at): (usize, usize),
+        path: &mut Vec<&'a str>,
+        out: &mut Vec<StructuralPathChange>,
+    ) {
+        let rows = &self.document.instances;
+        let same = |&(row, after_row): &(usize, usize)| self.same(row, after, after_row, true);
+        let (ours, theirs) = (&self.children[at], &after.children[after_at]);
+        let mut pairs = (ours.iter().copied().zip(theirs.iter().copied())).collect::<Vec<_>>();
+        if ours.len() != theirs.len() || !pairs.iter().all(same) {
+            // Twins without ids pair by their order alone, which a store
+            // that gives no UniqueIds cannot confirm.
+            let told_apart = self.unique_ids.is_some() && after.unique_ids.is_some();
+            let (before_named, after_named) = (self.by_name(ours), after.by_name(theirs));
+            let mut changed = (after_named.keys())
+                .filter(|name| !before_named.contains_key(*name))
+                .map(|name| name.to_string())
+                .collect::<BTreeSet<_>>();
+            pairs.clear();
+            for (name, held) in &before_named {
+                let now = after_named.get(name).map_or(&[][..], Vec::as_slice);
+                let named = (held.iter().copied().zip(now.iter().copied())).collect::<Vec<_>>();
+                let unsafe_twins = held.len() > 1
+                    && !told_apart
+                    && held.iter().any(|&row| rows[row].settings_id.is_empty());
+                if held.len() == now.len() && !unsafe_twins && named.iter().all(same) {
+                    pairs.extend(named);
+                } else {
+                    changed.insert(name.to_string());
+                }
+            }
+            if !changed.is_empty() {
+                out.push(StructuralPathChange::Children {
+                    parent: path.iter().map(|name| name.to_string()).collect(),
+                    child_names: Some(changed),
+                });
             }
         }
-    }
-    for &name in a_by_name.keys() {
-        if !b_by_name.contains_key(name) {
-            changed_names.insert(name.to_string());
+        for (row, after_row) in pairs {
+            path.push(rows[row].name.as_str());
+            self.changed_below(after, (row, after_row), path, out);
+            path.pop();
         }
     }
-    if !changed_names.is_empty() {
-        out.push(StructuralPathChange::Children {
-            parent: path.iter().map(|s| (*s).to_string()).collect(),
-            child_names: Some(changed_names),
-        });
-    }
-    for (name, bi, ai) in matched_pairs {
-        path.push(name);
-        let ok = diff_structure_children(
-            before,
-            after,
-            (b_children, a_children),
-            (b_uids, a_uids),
-            (bi, ai),
-            path,
-            out,
-        );
-        path.pop();
-        if !ok {
-            return false;
-        }
-    }
-    true
 }
 
+/// Where the tree of `service` differs between two copies of its store, or
+/// nothing where it cannot be told by path.
 #[cfg(any(windows, target_os = "macos"))]
-fn diff_store_bytes_structure(
+fn store_structure_changes(
     service: &str,
-    before_bytes: &[u8],
-    after_bytes: &[u8],
-) -> Vec<StructuralPathChange> {
-    if before_bytes == after_bytes {
-        return Vec::new();
-    }
-    let (Ok(mut before_doc), Ok(mut after_doc)) = rayon::join(
-        || SettingsBytecode::decode_structure(before_bytes),
-        || SettingsBytecode::decode_structure(after_bytes),
-    ) else {
-        return vec![StructuralPathChange::WholeService];
-    };
-    let (b_uids, a_uids) = rayon::join(
-        || {
-            crate::settings::bytecode::blocks::BlockStore::open(before_bytes)
-                .ok()
-                .and_then(|s| {
-                    s.extract_unique_ids_and_root_camera(&mut before_doc.instances)
-                        .ok()
-                })
-        },
-        || {
-            crate::settings::bytecode::blocks::BlockStore::open(after_bytes)
-                .ok()
-                .and_then(|s| {
-                    s.extract_unique_ids_and_root_camera(&mut after_doc.instances)
-                        .ok()
-                })
-        },
-    );
-    let (b_roots, b_children) = build_structure_children(&before_doc);
-    let (a_roots, a_children) = build_structure_children(&after_doc);
-    if b_roots.len() != a_roots.len() {
-        return vec![StructuralPathChange::WholeService];
-    }
+    before: &[u8],
+    after: &[u8],
+) -> Option<Vec<StructuralPathChange>> {
     let mut changes = Vec::new();
-    for (&br, &ar) in b_roots.iter().zip(a_roots.iter()) {
-        let b = &before_doc.instances[br];
-        let a = &after_doc.instances[ar];
-        if b.name != a.name || b.class_name != a.class_name || b.settings_id != a.settings_id {
-            return vec![StructuralPathChange::WholeService];
-        }
-        let mut path = vec![service];
-        if !diff_structure_children(
-            &before_doc,
-            &after_doc,
-            (&b_children, &a_children),
-            (b_uids.as_deref(), a_uids.as_deref()),
-            (br, ar),
-            &mut path,
-            &mut changes,
-        ) {
-            return vec![StructuralPathChange::WholeService];
-        }
+    if before == after {
+        return Some(changes);
     }
-    changes
+    let (before, after) = rayon::join(|| StoreTree::of(before), || StoreTree::of(after));
+    let (before, after) = (before?, after?);
+    if before.roots.len() != after.roots.len() {
+        return None;
+    }
+    for (&root, &after_root) in before.roots.iter().zip(&after.roots) {
+        if !before.same(root, &after, after_root, false) {
+            return None;
+        }
+        before.changed_below(&after, (root, after_root), &mut vec![service], &mut changes);
+    }
+    Some(changes)
 }
 
 #[cfg(any(windows, target_os = "macos"))]
@@ -1468,90 +1372,69 @@ pub(crate) fn structural_changes_between_snapshots(
     generated: Option<&ProjectSnapshot>,
 ) -> StructuralChanges {
     let root = Path::new(&context.root);
-    let source = Path::new(&context.source);
-    let Ok(rel_source) = source.strip_prefix(root) else {
-        return services
-            .iter()
-            .map(|s| (s.clone(), vec![StructuralPathChange::WholeService]))
-            .collect();
-    };
-    let after_entry = |path: &PathBuf| {
+    let latest = |path: &PathBuf| {
         generated
-            .and_then(|g| g.entries.get(path))
+            .and_then(|generated| generated.entries.get(path))
             .or_else(|| after.entries.get(path))
     };
-    let mut out = StructuralChanges::new();
-    for service in services {
-        let mut service_changes = Vec::new();
-        let mut whole = false;
-        let folder = source.join(service);
-        let Ok(store_rel) = service_settings_path(&folder)
+    let of_service = |service: &String| -> Option<Vec<StructuralPathChange>> {
+        let folder = Path::new(&context.source).join(service);
+        let store = service_settings_path(&folder)
             .strip_prefix(root)
-            .map(Path::to_path_buf)
-        else {
-            out.insert(service.clone(), vec![StructuralPathChange::WholeService]);
-            continue;
+            .ok()?
+            .to_path_buf();
+        let folder = folder.strip_prefix(root).ok()?;
+        let mut changes = match (before.entries.get(&store), latest(&store)) {
+            (held, now) if held == now => Vec::new(),
+            (Some(SnapshotEntry::File(held)), Some(SnapshotEntry::File(now))) => {
+                store_structure_changes(service, held, now)?
+            }
+            _ => return None,
         };
-        let b_store = before.entries.get(&store_rel);
-        let a_store = after_entry(&store_rel);
-        if b_store != a_store {
-            match (b_store, a_store) {
-                (Some(SnapshotEntry::File(b_bytes)), Some(SnapshotEntry::File(a_bytes))) => {
-                    let store_diff = diff_store_bytes_structure(service, b_bytes, a_bytes);
-                    if store_diff.contains(&StructuralPathChange::WholeService) {
-                        whole = true;
-                    } else {
-                        service_changes.extend(store_diff);
-                    }
-                }
-                _ => whole = true,
-            }
-        }
-        if !whole {
-            let service_prefix = rel_source.join(service);
-            let mut extra_paths = before
-                .entries
-                .keys()
-                .chain(after.entries.keys())
-                .chain(generated.into_iter().flat_map(|g| g.entries.keys()))
-                .filter(|path| path.starts_with(&service_prefix) && **path != store_rel)
+        // A file that came or went beside the store changes the children
+        // of the instance its folder stands for.
+        let moved = (before.entries.keys())
+            .chain(after.entries.keys())
+            .chain(
+                generated
+                    .into_iter()
+                    .flat_map(|generated| generated.entries.keys()),
+            )
+            .filter(|path| path.starts_with(folder) && **path != store)
+            .filter(|path| before.entries.contains_key(*path) != latest(path).is_some())
+            .collect::<BTreeSet<_>>();
+        for path in moved {
+            let names = (path.strip_prefix(folder).ok()?.components())
+                .filter_map(|part| part.as_os_str().to_str())
                 .collect::<Vec<_>>();
-            extra_paths.sort();
-            extra_paths.dedup();
-            for path in extra_paths {
-                let b_has = before.entries.contains_key(path);
-                let a_has = after_entry(path).is_some();
-                if b_has == a_has {
-                    continue;
-                }
-                let Ok(rel_in_service) = path.strip_prefix(&service_prefix) else {
-                    whole = true;
-                    break;
-                };
-                let comps = rel_in_service
-                    .components()
-                    .filter_map(|c| c.as_os_str().to_str().map(str::to_string))
-                    .collect::<Vec<_>>();
-                if comps.is_empty() {
-                    continue;
-                }
-                let is_init = comps.last().is_some_and(|name| name.starts_with("init."));
-                let mut parent = vec![service.clone()];
-                let drop_tail = if is_init && comps.len() >= 2 { 2 } else { 1 };
-                parent.extend(comps[..comps.len() - drop_tail].iter().cloned());
-                service_changes.push(StructuralPathChange::Children {
-                    parent,
-                    child_names: None,
-                });
-            }
+            let Some(last) = names.last() else {
+                continue;
+            };
+            let own = if last.starts_with("init.") && names.len() >= 2 {
+                2
+            } else {
+                1
+            };
+            let parent = std::iter::once(service.as_str())
+                .chain(names[..names.len() - own].iter().copied())
+                .map(str::to_string)
+                .collect();
+            changes.push(StructuralPathChange::Children {
+                parent,
+                child_names: None,
+            });
         }
-        if whole {
-            out.insert(service.clone(), vec![StructuralPathChange::WholeService]);
-        } else if !service_changes.is_empty() {
-            out.insert(service.clone(), service_changes);
-        }
-    }
-    out
+        Some(changes)
+    };
+    (services.iter())
+        .filter_map(|service| match of_service(service) {
+            Some(changes) if changes.is_empty() => None,
+            changes => Some((
+                service.clone(),
+                changes.unwrap_or_else(StructuralPathChange::whole),
+            )),
+        })
+        .collect()
 }
 
 #[cfg(any(windows, target_os = "macos"))]
