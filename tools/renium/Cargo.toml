@@ -112,4 +112,4 @@ incremental = true
 
 [profile.fast.package."*"]
 opt-level = 2
-codegen-units = 16
+codegen-units = 256
