@@ -4758,15 +4758,22 @@ fn execute_gated(
     };
     let operation = operation_name(request.op);
     let gate_wait = crate::app::profile::span("wait for the request gate");
+    // A console read changes nothing in its play runtime, so it runs beside
+    // the request that holds that runtime's gate: `play -x` reads the errors
+    // of a server that a `wait` is still holding.
+    let console_read =
+        request.op == op::CONSOLE && request.p.get("clear").and_then(Value::as_bool) != Some(true);
     let _request_guard = match gate {
         None => None,
         // A play request holds a runtime gate, not the request gate, so it runs
         // beside requests of other Studios: its Edit window is bound to its
         // thread, which keeps its selection and its play targets its own.
         Some(Some(PlayGate::Selector { gate, owner })) => Some(RequestGuard::Runtime {
-            _held: bridge
-                .acquire_runtime_gate(&gate, operation, request_lease.map(Arc::as_ref))
-                .map_err(cancelled)?,
+            _held: Some(
+                bridge
+                    .acquire_runtime_gate(&gate, operation, request_lease.map(Arc::as_ref))
+                    .map_err(cancelled)?,
+            ),
             _bound: None,
             _edit: owner.as_deref().map(bind_request_edit_runtime),
         }),
@@ -4776,9 +4783,19 @@ fn execute_gated(
             runtime_id,
             owner,
         })) => Some(RequestGuard::Runtime {
-            _held: bridge
-                .acquire_runtime_gate(&runtime_id, operation, request_lease.map(Arc::as_ref))
-                .map_err(cancelled)?,
+            _held: if console_read {
+                None
+            } else {
+                Some(
+                    bridge
+                        .acquire_runtime_gate(
+                            &runtime_id,
+                            operation,
+                            request_lease.map(Arc::as_ref),
+                        )
+                        .map_err(cancelled)?,
+                )
+            },
             _bound: Some(crate::studio::bridge::bind_request_play_runtime(
                 target,
                 player.as_deref(),
@@ -4911,7 +4928,7 @@ enum RequestGuard<'a> {
         _bound: Option<RequestEditRuntime>,
     },
     Runtime {
-        _held: RuntimeGateGuard<'a>,
+        _held: Option<RuntimeGateGuard<'a>>,
         _bound: Option<crate::studio::bridge::RequestPlayRuntime>,
         _edit: Option<RequestEditRuntime>,
     },
