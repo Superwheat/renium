@@ -6995,6 +6995,7 @@ fn materialize_native_property_changes(
             },
         );
     }
+    changes.strip_unchanged_native_root_properties();
     log_editor_collection_timing("native supplemental properties", started);
     Ok(())
 }

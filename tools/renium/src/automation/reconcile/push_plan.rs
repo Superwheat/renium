@@ -398,34 +398,10 @@ pub(crate) fn amend_reconciled_changes(
             change.reset_properties.clear();
         }
     }
-    for change in &mut changes.property_changes {
-        if let Some(id) = &change.settings_id
-            && let Some(names) = plan
-                .unchanged_native_root_properties
-                .get(&(change.service.clone(), id.clone()))
-        {
-            use crate::editor::native_geometry::is_mesh_geometry_property as generated;
-            use crate::editor::native_roots::is_property as cooks;
-            for name in names {
-                if !generated(&change.class_name, name) {
-                    change.properties.remove(name);
-                }
-            }
-            // A value that cooks the mesh writes the generated fields anew,
-            // so the saved ones follow it; with none they are Studio's already.
-            let class = &change.class_name;
-            if !change.properties.keys().any(|name| cooks(class, name))
-                && !change
-                    .reset_properties
-                    .iter()
-                    .any(|name| cooks(class, name))
-            {
-                for name in names {
-                    change.properties.remove(name);
-                }
-            }
-        }
-    }
+    changes
+        .unchanged_native_root_properties
+        .extend(plan.unchanged_native_root_properties);
+    changes.strip_unchanged_native_root_properties();
     for change in &changes.property_changes {
         if let Some(id) = &change.settings_id
             && let Some(properties) = plan
@@ -746,6 +722,46 @@ pub(crate) fn settings_service_name(
         .with_context(|| format!("{} has no service root", path.display()))
 }
 
+fn collect_unchanged_native_properties(
+    instance: &crate::settings::bytecode::SettingsBytecodeInstance,
+    observed: &crate::settings::bytecode::SettingsBytecodeInstance,
+    database: &rbx_reflection::ReflectionDatabase,
+) -> Vec<String> {
+    let mut unchanged = instance
+        .properties
+        .iter()
+        .filter(|(name, value)| {
+            let unreadable = !matches!(name.as_str(), "Tags" | "Attributes")
+                && crate::rbx::encode::rbx_property_descriptor(
+                    database,
+                    &instance.class_name,
+                    name,
+                )
+                .is_some_and(|d| matches!(d.scriptability, rbx_reflection::Scriptability::None));
+            (unreadable
+                || crate::editor::native_roots::is_property(&instance.class_name, name)
+                || crate::editor::native_geometry::is_mesh_geometry_property(
+                    &instance.class_name,
+                    name,
+                ))
+                && reconciliation_property_values_equal(
+                    &instance.class_name,
+                    name,
+                    Some(value),
+                    observed.properties.get(name.as_str()),
+                )
+        })
+        .map(|(name, _)| name.clone())
+        .collect::<Vec<_>>();
+    let fidelity = crate::rbx::encode::stated_collision_fidelity;
+    if !unchanged.iter().any(|name| name == "CollisionFidelity")
+        && fidelity(&instance.properties) == fidelity(&observed.properties)
+    {
+        unchanged.push("CollisionFidelity".to_string());
+    }
+    unchanged
+}
+
 pub(crate) fn append_aligned_settings_push_plan(
     path: &Path,
     desired: &SettingsBytecode,
@@ -969,34 +985,8 @@ pub(crate) fn append_aligned_settings_push_plan(
             .in_place_instances
             .contains(&(service.clone(), instance.settings_id.clone()))
         {
-            // Studio's plugin cannot read these, so it writes each one it is
-            // sent through the engine: the comparison is made here.
-            let mut unchanged = instance
-                .properties
-                .iter()
-                .filter(|(name, value)| {
-                    (crate::editor::native_roots::is_property(&instance.class_name, name)
-                        || crate::editor::native_geometry::is_mesh_geometry_property(
-                            &instance.class_name,
-                            name,
-                        ))
-                        && reconciliation_property_values_equal(
-                            &instance.class_name,
-                            name,
-                            Some(value),
-                            observed_instance.properties.get(name.as_str()),
-                        )
-                })
-                .map(|(name, _)| name.clone())
-                .collect::<Vec<_>>();
-            // A record that states no fidelity holds the one its hull was
-            // cooked at, which the push sends for it.
-            let fidelity = crate::rbx::encode::stated_collision_fidelity;
-            if !unchanged.iter().any(|name| name == "CollisionFidelity")
-                && fidelity(&instance.properties) == fidelity(&observed_instance.properties)
-            {
-                unchanged.push("CollisionFidelity".to_string());
-            }
+            let unchanged =
+                collect_unchanged_native_properties(instance, observed_instance, database);
             if !unchanged.is_empty() {
                 plan.unchanged_native_root_properties
                     .insert((service.clone(), instance.settings_id.clone()), unchanged);
@@ -1019,6 +1009,32 @@ pub(crate) fn append_aligned_settings_push_plan(
                 delta.reset_properties,
                 delta.deleted_attributes,
             ));
+        }
+    }
+
+    if bootstrap {
+        for (i, inst) in desired.instances.iter().enumerate() {
+            let retained = inst.parent_index.is_none_or(|p| {
+                let root = &desired.instances[p];
+                root.parent_index.is_none()
+                    && crate::roblox::services::is_engine_managed_container(
+                        &root.class_name,
+                        &inst.class_name,
+                    )
+            });
+            if retained
+                && let Some(&o) = observed_by_id.get(inst.settings_id.as_str())
+                && inst.name == observed.instances[o].name
+                && inst.class_name == observed.instances[o].class_name
+                && settings_parent_id(desired, i) == settings_parent_id(observed, o)
+            {
+                let unchanged =
+                    collect_unchanged_native_properties(inst, &observed.instances[o], database);
+                if !unchanged.is_empty() {
+                    plan.unchanged_native_root_properties
+                        .insert((service.clone(), inst.settings_id.clone()), unchanged);
+                }
+            }
         }
     }
 
@@ -1949,6 +1965,69 @@ mod review_threshold_tests {
             )?,
             "nested roots must not double-count entries and hide missing files"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn bootstrap_retained_container_strips_unchanged_unreadable_defaults_only() -> Result<()> {
+        let mut desired_props = Map::new();
+        desired_props.insert("Gravity".to_string(), json!(120.0));
+        desired_props.insert(
+            "PrimalPhysicsSolver".to_string(),
+            json!({"_type": "EnumItem", "enumType": "Enum.PrimalPhysicsSolver", "name": "Default", "value": 0}),
+        );
+        desired_props.insert(
+            "StreamingIntegrityMode".to_string(),
+            json!({"_type": "EnumItem", "enumType": "Enum.StreamingIntegrityMode", "name": "MinimumRadiusPause", "value": 2}),
+        );
+        let desired = SettingsBytecode {
+            version: 1,
+            instances: vec![crate::settings::bytecode::SettingsBytecodeInstance {
+                settings_id: "ws-root".to_string(),
+                name: "Workspace".to_string(),
+                class_name: "Workspace".to_string(),
+                parent_index: None,
+                properties: desired_props.clone(),
+                attributes: Map::new(),
+            }],
+        };
+        let observed = SettingsBytecode {
+            version: 1,
+            instances: vec![crate::settings::bytecode::SettingsBytecodeInstance {
+                settings_id: "ws-root".to_string(),
+                name: "Workspace".to_string(),
+                class_name: "Workspace".to_string(),
+                parent_index: None,
+                properties: Map::from_iter([("Gravity".to_string(), json!(196.2))]),
+                attributes: Map::new(),
+            }],
+        };
+        let mut plan = ReconcilePushPlan {
+            initial_native_services: HashSet::from(["Workspace".to_string()]),
+            ..Default::default()
+        };
+        append_aligned_settings_push_plan(
+            Path::new("instances/Workspace.renium"),
+            &desired,
+            &observed,
+            &mut plan,
+        )?;
+        let mut changes = crate::editor::types::EditorChangeSet {
+            property_changes: vec![crate::editor::types::EditorPropertyChange {
+                service: "Workspace".to_string(),
+                settings_id: Some("ws-root".to_string()),
+                class_name: "Workspace".to_string(),
+                properties: desired_props,
+                ..Default::default()
+            }],
+            unchanged_native_root_properties: plan.unchanged_native_root_properties,
+            ..Default::default()
+        };
+        changes.strip_unchanged_native_root_properties();
+        let remaining = &changes.property_changes[0].properties;
+        assert!(!remaining.contains_key("PrimalPhysicsSolver"));
+        assert!(remaining.contains_key("StreamingIntegrityMode"));
+        assert!(remaining.contains_key("Gravity"));
         Ok(())
     }
 }

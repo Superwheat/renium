@@ -570,9 +570,42 @@ pub(crate) struct EditorChangeSet {
     pub(crate) virtual_files: Option<Arc<VirtualStageFiles>>,
     pub(crate) capture_before_terrain: bool,
     pub(crate) before_terrain_smooth: Option<Vec<u8>>,
+    pub(crate) unchanged_native_root_properties: HashMap<(String, String), Vec<String>>,
 }
 
 impl EditorChangeSet {
+    pub(crate) fn strip_unchanged_native_root_properties(&mut self) {
+        if self.unchanged_native_root_properties.is_empty() {
+            return;
+        }
+        use crate::editor::native_geometry::is_mesh_geometry_property as generated;
+        use crate::editor::native_roots::is_property as cooks;
+        for change in &mut self.property_changes {
+            if let Some(id) = &change.settings_id
+                && let Some(names) = self
+                    .unchanged_native_root_properties
+                    .get(&(change.service.clone(), id.clone()))
+            {
+                let re_cooks = change
+                    .properties
+                    .keys()
+                    .filter(|name| !names.iter().any(|unchanged| unchanged == *name))
+                    .chain(&change.reset_properties)
+                    .any(|name| cooks(&change.class_name, name));
+                for name in names {
+                    if !re_cooks || !generated(&change.class_name, name) {
+                        change.properties.remove(name);
+                    }
+                }
+            }
+        }
+        self.property_changes.retain(|change| {
+            !change.properties.is_empty()
+                || !change.reset_properties.is_empty()
+                || !change.attributes.is_empty()
+                || !change.deleted_attributes.is_empty()
+        });
+    }
     pub(crate) fn known_before_terrain(&self) -> Option<&[u8]> {
         (!self.capture_before_terrain)
             .then_some(self.before_terrain_smooth.as_deref())
