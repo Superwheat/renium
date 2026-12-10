@@ -483,6 +483,43 @@ pub(crate) fn installed_patch_for_executable(path: &Path) -> Option<StudioPatchE
     read_installed_patch_in(&root, &version)
 }
 
+/// Studio 0.750 refuses a new window once the open ones pass a count it
+/// derives from the machine's memory, which a test with several clients
+/// beside other open places reaches. Studio reads local flag values from
+/// this file beside its executable; a value the user set there stays.
+#[cfg(windows)]
+pub(crate) fn lift_instance_limit(executable: &Path) {
+    if env::var_os("RENIUM_NO_STUDIO_PATCHES").is_some_and(|v| v == "1") {
+        return;
+    }
+    let Some(directory) = executable.parent() else {
+        return;
+    };
+    let file = directory.join("ClientSettings/ClientAppSettings.json");
+    let mut flags = match fs::read(&file) {
+        Ok(bytes) => {
+            match serde_json::from_slice::<serde_json::Map<String, serde_json::Value>>(&bytes) {
+                Ok(flags) => flags,
+                Err(_) => return,
+            }
+        }
+        Err(_) => Default::default(),
+    };
+    let known = flags.len();
+    for (name, value) in [
+        ("FIntStudioMaxInstanceCount", "100000"),
+        ("FIntStudioPerInstanceMemoryMB", "1"),
+    ] {
+        flags.entry(name).or_insert_with(|| json!(value));
+    }
+    if flags.len() != known
+        && let Ok(bytes) = serde_json::to_vec_pretty(&flags)
+        && fs::create_dir_all(file.parent().unwrap_or(directory)).is_ok()
+    {
+        let _ = atomic_write_file(&file, &bytes);
+    }
+}
+
 #[cfg(windows)]
 pub(crate) fn helper_bytes_for_executable(path: &Path, kind: HelperKind) -> Option<Vec<u8>> {
     if env::var_os("RENIUM_NO_STUDIO_PATCHES").is_some_and(|v| v == "1") {
@@ -761,6 +798,34 @@ pub(crate) fn command(args: NativePatchArgs) -> Result<()> {
 mod tests {
     use super::*;
     use ed25519_dalek::{Signer, SigningKey};
+
+    #[cfg(windows)]
+    #[test]
+    fn instance_limit_flags_keep_what_the_user_set() {
+        let root = crate::tests::support::temp_dir("instance-limit");
+        let file = root.join("ClientSettings/ClientAppSettings.json");
+        let flags =
+            || -> serde_json::Value { serde_json::from_slice(&fs::read(&file).unwrap()).unwrap() };
+        lift_instance_limit(&root.join("RobloxStudioBeta.exe"));
+        assert_eq!(
+            flags(),
+            json!({"FIntStudioMaxInstanceCount": "100000", "FIntStudioPerInstanceMemoryMB": "1"})
+        );
+        fs::write(
+            &file,
+            r#"{"FIntStudioMaxInstanceCount":"4","FFlagOther":"True"}"#,
+        )
+        .unwrap();
+        lift_instance_limit(&root.join("RobloxStudioBeta.exe"));
+        assert_eq!(
+            flags(),
+            json!({"FIntStudioMaxInstanceCount": "4", "FFlagOther": "True", "FIntStudioPerInstanceMemoryMB": "1"})
+        );
+        fs::write(&file, "{ not json").unwrap();
+        lift_instance_limit(&root.join("RobloxStudioBeta.exe"));
+        assert_eq!(fs::read(&file).unwrap(), b"{ not json");
+        let _ = fs::remove_dir_all(root);
+    }
 
     fn signed_fixture(
         key: &SigningKey,

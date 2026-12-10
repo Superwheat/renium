@@ -659,7 +659,12 @@ impl NativeConnectionPreparation {
             return;
         }
         #[cfg(windows)]
-        let _ = (self.patch_notices)(pid);
+        {
+            let _ = (self.patch_notices)(pid);
+            if let Ok(executable) = crate::studio::input::process_executable_path(pid) {
+                crate::studio::native::patches::lift_instance_limit(&executable);
+            }
+        }
         // No bridge registry/socket lock is held. This read-only preparation
         // reads the flag worker's stored answer; the worker alone runs engine tasks.
         let started = Instant::now();

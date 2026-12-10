@@ -1928,6 +1928,7 @@ pub(crate) fn spawn_studio(
     space_studio_launches();
     #[cfg(windows)]
     {
+        crate::studio::native::patches::lift_instance_limit(executable);
         let pid = windows_launch::spawn(executable, arguments)?;
         crate::studio::input::watch_auto_recovery_dialog_for_pid(pid);
         Ok(pid)
