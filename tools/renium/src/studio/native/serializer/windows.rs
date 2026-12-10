@@ -264,8 +264,10 @@ impl ProcessMemory {
             );
         }
         let result = probes::check(self, self.pid, title, operation).and_then(|report| {
-            self.task_abi
-                .set(task_abi::from_report(operation, &report)?);
+            let abi = task_abi::from_report(operation, &report).map_err(|error| {
+                anyhow::Error::new(super::NativeOperationUnavailable(format!("{error:#}")))
+            })?;
+            self.task_abi.set(abi);
             Ok(report)
         });
         super::probes::record(self.pid, operation, &result);

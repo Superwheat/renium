@@ -43,6 +43,8 @@ impl NativePropertyBatch {
     ) -> Result<Self> {
         let started = Instant::now();
         let deadline = started + timeout;
+        let memory = Rc::new(ProcessMemory::open(pid)?);
+        memory.authorize(NativeOperation::DescriptorBinding, title)?;
         let mut current = modules(pid)?;
         let position = current
             .iter()
@@ -50,7 +52,6 @@ impl NativePropertyBatch {
             .context("Roblox Studio module was not found; reconnect the selected place")?;
         let studio = &current[position];
         let layout = package_layout(&studio.path)?;
-        let memory = Rc::new(ProcessMemory::open(pid)?);
         verify_loaded_image(&memory, studio, layout.image_stamp)?;
         let model =
             active_data_model_for_path(pid, &memory, studio, layout.data, title, model_path)?;
@@ -71,7 +72,6 @@ impl NativePropertyBatch {
         ] {
             put_u64(&mut common, offset, value);
         }
-        memory.authorize(NativeOperation::DescriptorBinding, title)?;
         let remaining = deadline
             .checked_duration_since(Instant::now())
             .context("Native target preparation exceeded its deadline; retry the push")?;

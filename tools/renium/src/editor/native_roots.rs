@@ -9,11 +9,19 @@ use crate::studio::bridge::BridgeServer;
 #[path = "native_root_access.rs"]
 mod access;
 
-#[cfg(target_os = "macos")]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn available(bridge: &BridgeServer) -> Result<bool> {
     use crate::studio::{bridge::BridgeTarget, native::serializer};
+    #[cfg(test)]
+    if RECORDED_WRITES.with_borrow(Option::is_some) {
+        return Ok(true);
+    }
     let info = bridge.cached_bridge_info_for_target(BridgeTarget::Edit)?;
     let pid = bridge.studio_pid_for_runtime(BridgeTarget::Edit, &info.runtime_id)?;
+    #[cfg(windows)]
+    if serializer::probes::has_passed(pid, serializer::probes::NativeOperation::DescriptorBinding) {
+        return Ok(true);
+    }
     let title = serializer::target_name(pid, &info.place_name)?;
     Ok(serializer::optional_native(serializer::probes::run(
         pid,
@@ -23,7 +31,7 @@ pub(crate) fn available(bridge: &BridgeServer) -> Result<bool> {
     .is_some())
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(windows, target_os = "macos")))]
 pub(crate) fn available(_bridge: &BridgeServer) -> Result<bool> {
     Ok(true)
 }

@@ -22,13 +22,28 @@ pub(super) fn check(
         studio.name.eq_ignore_ascii_case("RobloxStudioBeta.exe"),
         "Probe target is not Roblox Studio"
     );
+    check_locators(memory, pid, title, operation, &loaded, studio).map_err(|error| {
+        anyhow::Error::new(super::super::NativeOperationUnavailable(format!(
+            "{error:#}"
+        )))
+    })
+}
+
+fn check_locators(
+    memory: &ProcessMemory,
+    pid: u32,
+    title: &str,
+    operation: NativeOperation,
+    loaded: &[ModuleEntry],
+    studio: &ModuleEntry,
+) -> Result<Value> {
     match operation {
         NativeOperation::UndoSelection => return undo_selection::probe(memory, studio),
         NativeOperation::PackageNotices => return package_notice::probe(memory, studio),
-        NativeOperation::AudioGate => return audio_probe(memory, &loaded),
+        NativeOperation::AudioGate => return audio_probe(memory, loaded),
         NativeOperation::FpsUnlock => return fps::probe(memory, studio),
-        NativeOperation::StudioActions => return action_probe(memory, pid, title, &loaded),
-        NativeOperation::Gamepad => return gamepad::probe(memory, pid, title, &loaded),
+        NativeOperation::StudioActions => return action_probe(memory, pid, title, loaded),
+        NativeOperation::Gamepad => return gamepad::probe(memory, pid, title, loaded),
         NativeOperation::Input | NativeOperation::ViewportCapture => {
             let (window, _) = capture_window(pid, title)?;
             return Ok(
@@ -55,7 +70,7 @@ pub(super) fn check(
         64,
     )?;
     let task_abi = task_abi::resolve(memory, studio, &layout, context)?;
-    let allocator = allocator_probe(memory, studio, &loaded)?;
+    let allocator = allocator_probe(memory, studio, loaded)?;
     let details = engine_probe(memory, studio, &layout, &model, operation)?;
     Ok(json!({
         "imageStamp": layout.image_stamp, "imageBase": studio.base,

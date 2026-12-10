@@ -88,6 +88,13 @@ pub(crate) fn register_history(pid: u32, title: &str, token: &str) -> Result<()>
         &[],
         "Name",
         Duration::from_secs(3),
+    )
+    .map_err(
+        |error| match error.is::<super::super::NativeOperationUnavailable>() {
+            true => crate::studio::native::serializer::HistoryHookUnavailable(format!("{error:#}"))
+                .into(),
+            false => error,
+        },
     )?;
     register_history_prepared(&mut prepared, pid, title, token)
 }

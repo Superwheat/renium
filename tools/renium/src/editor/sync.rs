@@ -9744,6 +9744,10 @@ mod saved_field_review_tests {
         let root = project_with_threshold_zero("decline-optional-offline");
         let path = root.join("local.rbxlx");
         fs::write(&path, r#"<roblox version="4"></roblox>"#).unwrap();
+        crate::editor::native_roots::RECORDED_WRITES.replace(Some(Vec::new()));
+        let _native = crate::system::files::OnDrop::new(|| {
+            crate::editor::native_roots::RECORDED_WRITES.replace(None);
+        });
         let (bridge, calls, plugin) = reviewing_bridge_with_offline("apply", "skip");
         let args = PushEditorChangesArgs::new(
             ProjectSourceArgs {
