@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.6.16 - 2026-12-10
+
+### Improvements
+
+- **Faster small pushes:** A push of a few changed properties now takes the column route that mass edits use, about 0.3 s instead of 1.0 s on a 200,000-instance place, and a mass edit pushed beside a created or removed instance no longer serializes its whole service for rollback.
+- **Renium's writes stay out of Studio's undo history:** A push no longer adds undo steps of its own, and your own edits keep theirs (Windows and macOS).
+- **Update checks that do not count as downloads:** A check reads where the latest release page redirects and fetches the release manifest once per new version, not on every check.
+- **One route per operation in the store code:** The mass property diff, the comparison of a pull, the verification of a push by rows, the block-store writer and the settlement of added instances were each rewritten around a single route, at the same measured speed.
+
+### Bug fixes
+
+- **Studio 0.750 on Windows:** Renium finds Studio's native entry points and calls its serializer correctly again on Studio 0.750, so snapshots, captures, history and Terrain use the native routes instead of failing or falling back to the plugin.
+- **Pushes of scaled models:** A push that changes a model's scale no longer fails once 64 or more of its parts differ, and a push that touches a scaled or pivoted model is no longer rejected over the `SlimNormalizationData` field only Studio can write.
+- **Studio's mute during audio capture:** The mute inside Studio now lasts exactly as long as the audio worker runs, where it used to expire 3 seconds after the worker last renewed it (Windows).
+
 ## 0.6.15 - 2026-12-06
 
 ### Improvements
