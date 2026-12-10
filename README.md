@@ -23,7 +23,7 @@ _Native Roblox Studio sync, background playtesting, and MCP automation for large
 
 </div>
 
-Renium hands Studio its own binary format instead of scripting `Instance.new` one call at a time — syncing **202,553 instances** (37 MB `.rbxl`) in **3.2 s pull / 7.0 s push** under **1.3 GB** peak RAM, and pushing single script edits in **0.3 s**.
+Renium hands Studio its own binary format instead of scripting `Instance.new` one call at a time — syncing **202,553 instances** (37 MB `.rbxl`) in **2.4 s pull / 7.0 s push** under **1.4 GB** peak RAM, and pushing single script edits in **0.2 s**.
 
 <details>
 <summary>All 202k-place operation timings & raw benchmark tables</summary>
@@ -34,22 +34,22 @@ Renium hands Studio its own binary format instead of scripting `Instance.new` on
 
 | Action | Time | Peak memory |
 |---|---|---|
-| Check Studio and files when nothing changed | 0.2 s | 0.4 GB |
-| Send one changed script to Studio | 0.3 s | 0.5 GB |
+| Check Studio and files when nothing changed | 0.1 s | 0.4 GB |
+| Send one changed script to Studio | 0.2 s | 0.4 GB |
+| Send one changed property to Studio | 0.3 s | 0.4 GB |
 | Bring one Studio property change into files | 0.5 s | 0.5 GB |
-| Start Live Sync when nothing changed | 0.5 s | 0.7 GB |
-| Push a terrain edit (changed voxel chunks only) | 0.7 to 0.8 s | 0.8 GB |
-| Send one changed property to Studio | 1.0 s | 0.9 GB |
-| Save and close Studio (`rbx sx --save`) | 2.1 s | 1.2 GB |
-| Pull the entire place into an empty project | 3.2 s | 0.8 GB |
-| Push the entire project into an empty Studio place | 7.0 s | 1.3 GB |
+| Start Live Sync when nothing changed | 0.5 s | 0.5 GB |
+| Push a terrain edit (changed voxel chunks only) | 0.7 to 0.8 s | 0.7 GB |
+| Save and close Studio (`rbx sx --save`) | 2.1 s | 1.3 GB |
+| Pull the entire place into an empty project | 2.4 s | 0.8 GB |
+| Push the entire project into an empty Studio place | 7.0 s | 1.4 GB |
 
 | Operation | Renium | Argon 2.0.29 | Rojo 7.7 | Azul 2.5.0 |
 |---|---|---|---|---|
-| Live Studio → Files (202k instances) | ✅ 3.2 s (0.8 GB) | ❌ failed after 55 s (freezes Studio) | ❌ one-way only | ⚠️ 16.1 s scripts only; 31.0 s (3.3 GB) w/ `azul pack` |
-| Live Files → Studio (202k instances) | ✅ 7.0 s (1.3 GB) | ❌ OOM at 6.9 GB | ⚠️ plugin-limited (no Terrain/meshes/unions/locked props) | ❌ `Instance.new` at ~129/s (~26 min projected) |
-| Offline `.rbxl` import (202k) | ✅ 2.4 s cold / 1.2 s warm (0.8 GB) | ❌ none | ❌ failed on duplicate names (9.9 s after renaming 13.6k+) | ❌ none |
-| Offline `.rbxl` build (202k) | ✅ 3.7 s cold / 1.8 s warm (0.9 GB) | ❌ failed | ⚠️ 4.0 s (1.7 GB) on renamed copy (drops 8 root objects) | ❌ none |
+| Live Studio → Files (202k instances) | ✅ 2.4 s (0.8 GB) | ❌ failed after 55 s (freezes Studio) | ❌ one-way only | ⚠️ 16.1 s scripts only; 31.0 s (3.3 GB) w/ `azul pack` |
+| Live Files → Studio (202k instances) | ✅ 7.0 s (1.4 GB) | ❌ OOM at 6.9 GB | ⚠️ plugin-limited (no Terrain/meshes/unions/locked props) | ❌ `Instance.new` at ~129/s (~26 min projected) |
+| Offline `.rbxl` import (202k) | ✅ 1.4 s (0.9 GB) | ❌ none | ❌ failed on duplicate names (9.9 s after renaming 13.6k+) | ❌ none |
+| Offline `.rbxl` build (202k) | ✅ 1.4 s (1.0 GB) | ❌ failed | ⚠️ 4.0 s (1.7 GB) on renamed copy (drops 8 root objects) | ❌ none |
 
 </details>
 
