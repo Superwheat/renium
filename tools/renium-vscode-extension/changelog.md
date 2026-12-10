@@ -12,6 +12,8 @@
 ### Bug fixes
 
 - **Studio 0.750 on Windows:** Renium finds Studio's native entry points and calls its serializer correctly again on Studio 0.750, so snapshots, captures, history and Terrain use the native routes instead of failing or falling back to the plugin.
+- **Studio 0.750 on macOS:** Renium recognizes the reflection method types and the package notice flag of Studio 0.750, so a pull no longer fails with "Studio GetDebugId signature is unsupported" and the native routes work again; a busy Studio window can no longer hang a native request.
+- **Stopping Play during a wait:** `rbx play -x` no longer waits for a running `rbx wait --server` to time out before it stops Play.
 - **Pushes of scaled models:** A push that changes a model's scale no longer fails once 64 or more of its parts differ, and a push that touches a scaled or pivoted model is no longer rejected over the `SlimNormalizationData` field only Studio can write.
 - **Studio's mute during audio capture:** The mute inside Studio now lasts exactly as long as the audio worker runs, where it used to expire 3 seconds after the worker last renewed it (Windows).
 

@@ -9,7 +9,7 @@
         "0.750.0.7502041"
       ],
       "kind": "release",
-      "notes": "Studio 0.750 native discovery and serializer ABI on Windows, faster small pushes through the column route, Renium writes kept out of Studio's undo history, scaled-model push fixes, update checks without manifest downloads, and the store code rewritten around one route per operation."
+      "notes": "Studio 0.750 native discovery and serializer ABI on Windows, Studio 0.750 reflection method types on macOS, faster small pushes through the column route, Renium writes kept out of Studio's undo history, scaled-model push fixes, update checks without manifest downloads, and the store code rewritten around one route per operation."
     },
     {
       "reniumVersion": "0.6.15",
