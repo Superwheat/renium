@@ -20,6 +20,7 @@ jobs:
     outputs:
       version: ${{ steps.version.outputs.version }}
       scenarios: ${{ steps.scenarios.outputs.only }}
+      areas: ${{ steps.scenarios.outputs.areas }}
       hotfix: ${{ steps.hotfix.outputs.hotfix }}
       studio_version: ${{ steps.hotfix.outputs.studio_version }}
     steps:
@@ -51,22 +52,31 @@ jobs:
           }
           "version=$version" >> $env:GITHUB_OUTPUT
 
-      # A tag cut again for the same version, after the whole matrix ran on
-      # an earlier cut, may name the rows its matrix runs: a line
-      # `Scenarios: SYNC-001,PLAY-002` in the signed tag's message. Without
-      # that line every row runs.
+      # The signed tag's message may narrow the matrix. `Areas: sync,links`
+      # names the areas the commits since the last release can reach, and the
+      # other areas are skipped. `Scenarios: SYNC-001,PLAY-002` names the rows
+      # of a tag cut again for the same version, after the matrix ran on an
+      # earlier cut. Without either line every row runs.
       - id: scenarios
         shell: pwsh
         run: |
-          $lines = @(git tag -l --format='%(contents:body)' "${{ github.ref_name }}" | Where-Object { $_ -match '^\s*Scenarios:' })
-          if ($lines.Count -gt 1) { throw "The tag message names its scenarios more than once" }
-          $only = ""
-          if ($lines.Count -eq 1) {
-            $only = ($lines[0] -replace '^\s*Scenarios:', '') -replace '\s', ''
-            if ($only -notmatch '^[A-Z]+-\d+(,[A-Z]+-\d+)*$') { throw "The tag's Scenarios line is not a list of row ids: $only" }
+          $body = @(git tag -l --format='%(contents:body)' "${{ github.ref_name }}")
+          function Read-TagList($name, $pattern) {
+            $lines = @($body | Where-Object { $_ -match "^\s*${name}:" })
+            if ($lines.Count -gt 1) { throw "The tag message has more than one $name line" }
+            if ($lines.Count -eq 0) { return "" }
+            $value = ($lines[0] -replace "^\s*${name}:", '') -replace '\s', ''
+            if ($value -cnotmatch $pattern) { throw "The tag's $name line is not a list the matrix can read: $value" }
+            $value
+          }
+          $only = Read-TagList "Scenarios" '^[A-Z]+-\d+(,[A-Z]+-\d+)*$'
+          $areas = Read-TagList "Areas" '^[a-z_]+(,[a-z_]+)*$'
+          foreach ($area in @($areas -split ',' | Where-Object { $_ })) {
+            if (-not (Test-Path -LiteralPath "tools/renium/scenarios/areas/$area.py" -PathType Leaf)) { throw "The matrix has no area named $area" }
           }
           "only=$only" >> $env:GITHUB_OUTPUT
-          if ($only) { "The matrix runs: $only" } else { "The matrix runs every row" }
+          "areas=$areas" >> $env:GITHUB_OUTPUT
+          "The matrix runs: areas $(if ($areas) { $areas } else { 'all' }), rows $(if ($only) { $only } else { 'all' })"
 
       # A Studio native-compatibility hotfix tag carries `Hotfix: studio-0.749`
       # (and optionally `Studio-Version: 0.749.0.7491426`) in its signed tag
@@ -512,6 +522,7 @@ jobs:
     uses: ./.github/workflows/scenarios.yml
     with:
       only: ${{ needs.verify-tag.outputs.scenarios }}
+      area: ${{ needs.verify-tag.outputs.areas }}
 
   hotfix-canary:
     name: Studio native hotfix canary

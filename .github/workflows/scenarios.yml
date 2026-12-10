@@ -23,7 +23,7 @@ on:
         type: string
         default: ""
       area:
-        description: One area (sync, sync_live, play, lifecycle, links, plugins, ...); empty runs all
+        description: Comma-separated areas (sync, sync_live, play, lifecycle, links, plugins, ...); empty runs all
         type: string
         default: ""
       shards:
@@ -105,7 +105,7 @@ jobs:
           $env:RENIUM_SCENARIO_RBX = Join-Path $bin "rbx.exe"
           $arguments = @("--parallel", $env:SCENARIO_SHARDS, "--rerun-failed", "--brief")
           if ($env:SCENARIO_ONLY) { $arguments += @("--only", $env:SCENARIO_ONLY) }
-          if ($env:SCENARIO_AREA) { $arguments += @("--area", $env:SCENARIO_AREA) }
+          foreach ($area in @($env:SCENARIO_AREA -split ',' | Where-Object { $_ })) { $arguments += @("--area", $area) }
           python -I tools/renium/scenarios/run.py @arguments
           if ($LASTEXITCODE -ne 0) {
             throw "The scenario matrix did not pass. The report named above, in the scenario-reports folder on the runner, has the reason for every row."
@@ -127,6 +127,8 @@ jobs:
     # the maintainer's machine: the job log carries scenario names and seconds,
     # and every path and command stays in the speed-reports folder there.
     needs: windows
+    # A run narrowed to areas that are not sync has changed no sync path.
+    if: ${{ inputs.area == '' || contains(inputs.area, 'sync') }}
     runs-on: ["self-hosted", "Windows", "X64"]
     timeout-minutes: 60
     # Its Studio must not share the machine with a matrix run's Studios.
