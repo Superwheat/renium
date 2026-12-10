@@ -1,6 +1,8 @@
 #import <AppKit/AppKit.h>
 #include <libproc.h>
 #include <sys/proc_info.h>
+#include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstring>
 #include <memory>
@@ -8,6 +10,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <vector>
 #include <atomic>
 #include <dlfcn.h>
@@ -23,6 +26,45 @@ void ReniumStudioUiTask(void* context, void (*task)(void*)) {
 }
 
 namespace {
+template <typename Fn>
+void RunOnUiThread(Fn&& fn) {
+    if ([NSThread isMainThread]) {
+        fn();
+        return;
+    }
+    struct State {
+        std::mutex mutex;
+        std::condition_variable cv;
+        bool done = false;
+        bool abandoned = false;
+        std::string error;
+    };
+    auto state = std::make_shared<State>();
+    auto task = std::make_shared<std::decay_t<Fn>>(std::forward<Fn>(fn));
+    auto loop = CFRunLoopGetMain();
+    CFRunLoopPerformBlock(loop, kCFRunLoopCommonModes, ^{
+        std::unique_lock lock(state->mutex);
+        if (state->abandoned) return;
+        lock.unlock();
+        std::string failure;
+        @autoreleasepool {
+            try { (*task)(); }
+            catch (const std::exception& e) { failure = e.what(); }
+            catch (...) { failure = "Studio UI task raised an unknown exception"; }
+        }
+        lock.lock();
+        state->error = std::move(failure);
+        state->done = true;
+        state->cv.notify_one();
+    });
+    CFRunLoopWakeUp(loop);
+    std::unique_lock lock(state->mutex);
+    if (!state->cv.wait_for(lock, std::chrono::seconds(3), [&] { return state->done; })) {
+        state->abandoned = true;
+        throw std::runtime_error("Studio UI thread did not respond in time");
+    }
+    if (!state->error.empty()) throw std::runtime_error(state->error);
+}
 struct QtObjects {
     struct Data { std::atomic<int> refs; int allocated, begin, end; void* items[1]; };
     Data* data = static_cast<Data*>(dlsym(RTLD_DEFAULT, "_ZN9QListData11shared_nullE"));
@@ -87,83 +129,68 @@ void handle(Request& r) {
 // Resolve Qt's existing top-level widget to the Cocoa window already owned by
 // the daemon. Qt 5's public list/QString ABI is independent of Studio.
 void* ReniumStudioWindowWidget(std::uint32_t number) {
-    __block void* selected = nullptr;
-    __block std::string error;
-    auto find = ^{
-        try {
-            auto top = reinterpret_cast<QtObjects(*)()>(dlsym(RTLD_DEFAULT, "_ZN12QApplication15topLevelWidgetsEv"));
-            auto winId = reinterpret_cast<void*(*)(void*)>(dlsym(RTLD_DEFAULT, "_ZNK7QWidget5winIdEv"));
-            if (!top || !winId) throw std::runtime_error("Qt window lookup is unavailable");
-            const auto widgets = top();
-            auto data = widgets.checked();
-            for (int i = data->begin; i < data->end; ++i) {
-                auto widget = data->items[i];
-                auto view = static_cast<NSView*>(winId(widget));
-                if (view.window.windowNumber == number) {
-                    if (selected) throw std::runtime_error("Client has duplicate native windows");
-                    selected = widget;
-                }
+    auto selected = std::make_shared<void*>(nullptr);
+    RunOnUiThread([selected, number] {
+        auto top = reinterpret_cast<QtObjects(*)()>(dlsym(RTLD_DEFAULT, "_ZN12QApplication15topLevelWidgetsEv"));
+        auto winId = reinterpret_cast<void*(*)(void*)>(dlsym(RTLD_DEFAULT, "_ZNK7QWidget5winIdEv"));
+        if (!top || !winId) throw std::runtime_error("Qt window lookup is unavailable");
+        const auto widgets = top();
+        auto data = widgets.checked();
+        for (int i = data->begin; i < data->end; ++i) {
+            auto widget = data->items[i];
+            auto view = static_cast<NSView*>(winId(widget));
+            if (view.window.windowNumber == number) {
+                if (*selected) throw std::runtime_error("Client has duplicate native windows");
+                *selected = widget;
             }
-        } catch (const std::exception& failure) { error = failure.what(); }
-    };
-    if ([NSThread isMainThread]) find(); else dispatch_sync(dispatch_get_main_queue(), find);
-    if (!error.empty()) throw std::runtime_error(error);
-    return selected;
+        }
+    });
+    return *selected;
 }
 
 void ReniumStudioAction(const std::string& payload, std::vector<unsigned char>& output) {
     struct Action { std::uint32_t version, size, window, found; char name[96]; };
     static_assert(sizeof(Action) == 112);
     if (payload.size() != sizeof(Action)) throw std::runtime_error("Truncated Mac Studio action");
-    __block Action r{};
-    std::memcpy(&r, payload.data(), sizeof(r));
+    auto r = std::make_shared<Action>();
+    std::memcpy(r.get(), payload.data(), sizeof(*r));
     // Version 2 is a read-only lookup. Older helpers reject it before looking
     // up or activating an action, so a compatibility probe cannot start Play.
-    const bool probe = r.version == 2;
-    if ((!probe && r.version != 1) || r.size != sizeof(r) || !r.window || !r.name[0] || r.name[95])
+    const bool probe = r->version == 2;
+    if ((!probe && r->version != 1) || r->size != sizeof(*r) || !r->window || !r->name[0] || r->name[95])
         throw std::runtime_error("Invalid Mac Studio action");
-    __block std::string error;
-    dispatch_sync(dispatch_get_main_queue(), ^{
-        try {
-            auto root = ReniumStudioWindowWidget(r.window);
-            auto text = reinterpret_cast<QtText(*)(const char*, int)>(dlsym(RTLD_DEFAULT, "_ZN7QString15fromUtf8_helperEPKci"));
-            auto find = reinterpret_cast<void(*)(const void*, const QtText&, const void*, QtObjects*, int)>(
-                dlsym(RTLD_DEFAULT, "_Z23qt_qFindChildren_helperPK7QObjectRK7QStringRK11QMetaObjectP5QListIPvE6QFlagsIN2Qt15FindChildOptionEE"));
-            auto meta = dlsym(RTLD_DEFAULT, "_ZN7QAction16staticMetaObjectE");
-            auto enabled = reinterpret_cast<bool(*)(const void*)>(dlsym(RTLD_DEFAULT, "_ZNK7QAction9isEnabledEv"));
-            auto activate = reinterpret_cast<void(*)(void*, int)>(dlsym(RTLD_DEFAULT, "_ZN7QAction8activateENS_11ActionEventE"));
-            QtObjects actions;
-            if (!root || !text || !find || !meta || !enabled || !activate || !actions.data)
-                throw std::runtime_error("Qt named Studio action lookup is unavailable");
-            const auto name = text(r.name, static_cast<int>(std::strlen(r.name)));
-            find(root, name, meta, &actions, 1); // Qt::FindChildrenRecursively
-            const auto data = actions.checked();
-            r.found = static_cast<std::uint32_t>(data->end - data->begin);
-            if (r.found != 1) throw std::runtime_error("Studio action does not have one window owner");
-            auto action = data->items[data->begin];
-            if (!probe) {
-                if (!enabled(action)) throw std::runtime_error("Studio action is disabled right now");
-                activate(action, 0); // QAction::Trigger
-            }
-        } catch (const std::exception& failure) { error = failure.what(); }
+    RunOnUiThread([r, probe] {
+        auto root = ReniumStudioWindowWidget(r->window);
+        auto text = reinterpret_cast<QtText(*)(const char*, int)>(dlsym(RTLD_DEFAULT, "_ZN7QString15fromUtf8_helperEPKci"));
+        auto find = reinterpret_cast<void(*)(const void*, const QtText&, const void*, QtObjects*, int)>(
+            dlsym(RTLD_DEFAULT, "_Z23qt_qFindChildren_helperPK7QObjectRK7QStringRK11QMetaObjectP5QListIPvE6QFlagsIN2Qt15FindChildOptionEE"));
+        auto meta = dlsym(RTLD_DEFAULT, "_ZN7QAction16staticMetaObjectE");
+        auto enabled = reinterpret_cast<bool(*)(const void*)>(dlsym(RTLD_DEFAULT, "_ZNK7QAction9isEnabledEv"));
+        auto activate = reinterpret_cast<void(*)(void*, int)>(dlsym(RTLD_DEFAULT, "_ZN7QAction8activateENS_11ActionEventE"));
+        QtObjects actions;
+        if (!root || !text || !find || !meta || !enabled || !activate || !actions.data)
+            throw std::runtime_error("Qt named Studio action lookup is unavailable");
+        const auto name = text(r->name, static_cast<int>(std::strlen(r->name)));
+        find(root, name, meta, &actions, 1); // Qt::FindChildrenRecursively
+        const auto data = actions.checked();
+        r->found = static_cast<std::uint32_t>(data->end - data->begin);
+        if (r->found != 1) throw std::runtime_error("Studio action does not have one window owner");
+        auto action = data->items[data->begin];
+        if (!probe) {
+            if (!enabled(action)) throw std::runtime_error("Studio action is disabled right now");
+            activate(action, 0); // QAction::Trigger
+        }
     });
-    if (!error.empty()) throw std::runtime_error(error);
-    output.resize(sizeof(r)); std::memcpy(output.data(), &r, sizeof(r));
+    output.resize(sizeof(*r)); std::memcpy(output.data(), r.get(), sizeof(*r));
 }
 
 // AppKit work is restricted to reading this process's existing window on its
 // UI thread. No activation, ordering, resizing, or Accessibility permission is involved.
 void ReniumStudioWindow(const std::string& payload, std::vector<unsigned char>& output) {
     if (payload.size() != sizeof(Request)) throw std::runtime_error("Truncated Mac Studio window request");
-    __block Request r{};
-    std::memcpy(&r, payload.data(), sizeof(r));
-    __block std::string error;
-    dispatch_sync(dispatch_get_main_queue(), ^{
-        @autoreleasepool {
-            try { handle(r); } catch (const std::exception& e) { error = e.what(); }
-        }
-    });
-    if (!error.empty()) throw std::runtime_error(error);
-    output.resize(sizeof(r));
-    std::memcpy(output.data(), &r, sizeof(r));
+    auto r = std::make_shared<Request>();
+    std::memcpy(r.get(), payload.data(), sizeof(*r));
+    RunOnUiThread([r] { handle(*r); });
+    output.resize(sizeof(*r));
+    std::memcpy(output.data(), r.get(), sizeof(*r));
 }

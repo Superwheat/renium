@@ -78,11 +78,13 @@ fn validate_member_caller(code: &[u8]) -> bool {
 fn debug_binding(memory: &Memory, instance: u64, class_offset: u64) -> Result<[u64; 6]> {
     let descriptor = memory.member(instance, class_offset, "GetDebugId")?;
     anyhow::ensure!(
-        memory.rtti(descriptor)?
-            == concat!(
+        matches_bound_func_rtti(
+            &memory.rtti(descriptor)?,
+            concat!(
                 "N3RBX10Reflection13BoundFuncDescINS_8InstanceEFNSt3__112basic_stringIcNS3_",
                 "11char_traitsIcEENS3_9allocatorIcEEEEiELb0ELi1EEE"
             ),
+        ),
         "Studio GetDebugId signature is unsupported"
     );
     let table = memory.pointer(descriptor)?;

@@ -143,8 +143,10 @@ pub(super) fn binding(property: &NativeProperty) -> Result<Vec<u8>> {
         "Clear",
     )?;
     anyhow::ensure!(
-        memory.rtti(clear)?
-            == "N3RBX10Reflection13BoundFuncDescINS_19MegaClusterInstanceEFvvELb0ELi0EEE",
+        matches_bound_func_rtti(
+            &memory.rtti(clear)?,
+            "N3RBX10Reflection13BoundFuncDescINS_19MegaClusterInstanceEFvvELb0ELi0EEE",
+        ),
         "Unsupported Terrain Clear ABI"
     );
     let (offset, target) = memory.function_binding(clear, memory.pointer(clear)?)?;

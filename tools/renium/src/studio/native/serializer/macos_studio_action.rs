@@ -73,6 +73,10 @@ impl NativeMacStudioAction {
         Ok(response)
     }
 
+    pub(in super::super) fn window_title(pid: u32) -> Result<String> {
+        Self::window(pid).map(|(_, title)| title)
+    }
+
     fn window(pid: u32) -> Result<(isize, String)> {
         let mut query = Self::request(pid)?;
         let response = query.invoke(1)?;

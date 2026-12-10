@@ -1,6 +1,7 @@
 //! macOS reflection discovery lives in the Rust host. The in-process helper
 //! performs bounded memory copies and owns only the engine's C++ ABI calls.
 use super::super::TaskContextUnavailable;
+use super::super::arm64_functions::matches_bound_func_rtti;
 use super::super::macos_deadline;
 use super::*;
 use crate::system::LockRecover;
@@ -1373,10 +1374,12 @@ impl NativeProperty {
             _ => ("13BoundFuncDesc", "S9_ELb0ELi1EEE"),
         };
         anyhow::ensure!(
-            signature
-                == format!(
+            matches_bound_func_rtti(
+                &signature,
+                &format!(
                     "N3RBX10Reflection{kind}INS_17HttpRbxApiServiceEFNSt3__112basic_stringIcNS3_11char_traitsIcEENS3_9allocatorIcEEEE{tail}"
                 ),
+            ),
             "function-signature detector: unsupported native function signature: {signature}"
         );
         let table = self.memory.pointer(descriptor)?;

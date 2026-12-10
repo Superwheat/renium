@@ -19,12 +19,35 @@ use crate::studio::native::snapshot::{
 use crate::system::LockRecover;
 use crate::system::files::{atomic_write_file, sha256_hex};
 
+pub(super) fn window_title(pid: u32) -> Result<String> {
+    properties::studio_action::NativeMacStudioAction::window_title(pid)
+}
+
 pub(super) fn probe_operation(
     pid: u32,
     title: &str,
     operation: NativeOperation,
 ) -> Result<serde_json::Value> {
     use serde_json::json;
+    let resolved_title;
+    let title = if title.is_empty()
+        && matches!(
+            operation,
+            NativeOperation::DescriptorBinding
+                | NativeOperation::History
+                | NativeOperation::VoxelHistory
+                | NativeOperation::Terrain
+                | NativeOperation::TerrainObservation
+                | NativeOperation::Snapshot
+                | NativeOperation::Capture
+                | NativeOperation::PackageNotices
+                | NativeOperation::UndoSelection
+        ) {
+        resolved_title = super::target_name(pid, title).unwrap_or_default();
+        resolved_title.as_str()
+    } else {
+        title
+    };
     match operation {
         NativeOperation::DescriptorBinding
         | NativeOperation::History
@@ -271,10 +294,14 @@ impl<'a> MachImage<'a> {
                             .context("Studio __TEXT address is truncated")?,
                     );
                 }
+                let segment_flags = read_u32(bytes, cursor + 68)
+                    .context("Studio Mach-O segment flags are truncated")?;
                 if read_u32(bytes, cursor + 60)
                     .context("Studio Mach-O segment protection is truncated")?
                     & 2
                     != 0
+                    && segment_name != "__DATA_CONST"
+                    && segment_flags & 0x10 == 0
                 {
                     writable_segments.push((
                         read_u64(bytes, cursor + 24)
@@ -417,6 +444,15 @@ impl<'a> MachImage<'a> {
         self.sections.iter().find_map(|section| {
             let relative = offset.checked_sub(section.offset)?;
             (relative < section.size as usize).then_some(section.address + relative as u64)
+        })
+    }
+
+    fn offset_for_address(&self, address: u64) -> Option<usize> {
+        self.sections.iter().find_map(|section| {
+            let relative = address.checked_sub(section.address)?;
+            (relative < section.size)
+                .then(|| section.offset.checked_add(relative as usize))
+                .flatten()
         })
     }
 
@@ -777,6 +813,31 @@ fn package_notice_flag_rva(image: &MachImage<'_>) -> Result<u64> {
             && branch & 0xfc00_0000 == 0x1400_0000
             && image.is_writable_address(storage)
         {
+            registrations.push(storage);
+        }
+    }
+    // Studio 0.750+ registers flags via static data descriptors:
+    // `{ name_ptr, name_len, storage_ptr, (value_type << 32) | scope }`.
+    let name_len = (PACKAGE_NOTICE_FLAG.len() - 1) as u64;
+    for offset in memchr::memmem::find_iter(image.bytes, &name_address.to_le_bytes()) {
+        if offset % 8 != 0
+            || image
+                .address_for_offset(offset)
+                .is_none_or(|address| image.text_offset_for_address(address).is_some())
+            || read_u64(image.bytes, offset + 8) != Some(name_len)
+        {
+            continue;
+        }
+        let Some(storage) = read_u64(image.bytes, offset + 16) else {
+            continue;
+        };
+        let Some(flags) = read_u64(image.bytes, offset + 24) else {
+            continue;
+        };
+        let initial_ok = image
+            .offset_for_address(storage)
+            .is_none_or(|at| image.bytes.get(at).is_some_and(|&byte| byte <= 1));
+        if image.is_writable_address(storage) && flags >> 32 == 0 && initial_ok {
             registrations.push(storage);
         }
     }
@@ -2159,4 +2220,80 @@ pub fn setup_studio_patch(dry_run: bool) -> Result<PathBuf> {
     install_studio_patch(&studio, &state)?;
     remove_legacy_managed_studio()?;
     Ok(studio)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn package_notice_flag_resolves_static_descriptor_and_rejects_readonly_or_non_bool() {
+        let base = 0x1_0000_0000u64;
+        let text = MachSection {
+            address: base + 0x1000,
+            size: 0x100,
+            offset: 0x1000,
+            stub_size: 0,
+        };
+        let cstring = MachSection {
+            address: base + 0x2000,
+            size: 0x100,
+            offset: 0x2000,
+            stub_size: 0,
+        };
+        let data_const = MachSection {
+            address: base + 0x3000,
+            size: 0x100,
+            offset: 0x3000,
+            stub_size: 0,
+        };
+        let data = MachSection {
+            address: base + 0x4000,
+            size: 0x100,
+            offset: 0x4000,
+            stub_size: 0,
+        };
+        let mut bytes = vec![0u8; 0x4100];
+        bytes[0x2000..0x2000 + PACKAGE_NOTICE_FLAG.len()].copy_from_slice(PACKAGE_NOTICE_FLAG);
+        let name_addr = base + 0x2000;
+        let name_len = (PACKAGE_NOTICE_FLAG.len() - 1) as u64;
+        let storage_addr = base + 0x4020;
+        // Static descriptor in __DATA_CONST pointing to writable __DATA storage.
+        bytes[0x3010..0x3018].copy_from_slice(&name_addr.to_le_bytes());
+        bytes[0x3018..0x3020].copy_from_slice(&name_len.to_le_bytes());
+        bytes[0x3020..0x3028].copy_from_slice(&storage_addr.to_le_bytes());
+        bytes[0x3028..0x3030].copy_from_slice(&1u64.to_le_bytes());
+        // Flag object itself in __DATA (value byte = 0, followed by name ptr/len).
+        bytes[0x4028..0x4030].copy_from_slice(&name_addr.to_le_bytes());
+        bytes[0x4030..0x4038].copy_from_slice(&name_len.to_le_bytes());
+
+        let resolve = |buf: &[u8]| {
+            package_notice_flag_rva(&MachImage {
+                bytes: buf,
+                cpu: CPU_TYPE_ARM64,
+                image_base: base,
+                image_uuid: [0; 16],
+                text,
+                sections: vec![text, cstring, data_const, data],
+                writable_segments: vec![(base + 0x4000, 0x100)],
+                function_starts: vec![base + 0x1000],
+            })
+        };
+        assert_eq!(resolve(&bytes).unwrap(), 0x4020);
+
+        // Non-bool value type (high u32 != 0) must be rejected.
+        let mut non_bool = bytes.clone();
+        non_bool[0x3028..0x3030].copy_from_slice(&0x2_0000_0002u64.to_le_bytes());
+        assert!(resolve(&non_bool).is_err());
+
+        // Non-boolean initial byte (> 1) must be rejected.
+        let mut bad_init = bytes.clone();
+        bad_init[0x4020] = 2;
+        assert!(resolve(&bad_init).is_err());
+
+        // Storage pointing into read-only __DATA_CONST must be rejected.
+        let mut readonly = bytes;
+        readonly[0x3020..0x3028].copy_from_slice(&(base + 0x3040).to_le_bytes());
+        assert!(resolve(&readonly).is_err());
+    }
 }

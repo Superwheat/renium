@@ -464,9 +464,129 @@ fn analyze_dispatch(
     (descriptor(field + 8) == Some(0)).then_some((field, adjustment))
 }
 
+fn is_itanium_sub_id(bytes: &[u8]) -> bool {
+    bytes
+        .iter()
+        .all(|b| b.is_ascii_digit() || matches!(b, b'A'..=b'Z'))
+}
+
+fn is_itanium_error_type(middle: &str, prefix: &str) -> bool {
+    if let Some(sub) = middle.strip_prefix('S').and_then(|s| s.strip_suffix('_')) {
+        return is_itanium_sub_id(sub.as_bytes()) && prefix.contains("12basic_stringIc");
+    }
+    if let Some(rest) = middle
+        .strip_prefix("NSt3__")
+        .and_then(|s| {
+            s.as_bytes()
+                .first()
+                .is_some_and(u8::is_ascii_digit)
+                .then(|| s[1..].strip_prefix("12basic_stringIc"))
+                .flatten()
+        })
+        .or_else(|| {
+            let (sub, tail) = middle.strip_prefix("NS")?.split_once('_')?;
+            is_itanium_sub_id(sub.as_bytes())
+                .then(|| tail.strip_prefix("12basic_stringIc"))
+                .flatten()
+        })
+    {
+        return rest.ends_with("EE")
+            && (rest.contains("11char_traitsIcEE")
+                || (prefix.contains("11char_traitsIcE") && rest.starts_with('S')));
+    }
+    if let Some((sub, tail)) = middle.strip_prefix("NS").and_then(|s| s.split_once('_')) {
+        return is_itanium_sub_id(sub.as_bytes())
+            && matches!(tail, "3Lua15StructuredErrorE" | "15StructuredErrorE");
+    }
+    false
+}
+
+/// Match Itanium RTTI for `BoundFuncDesc` / `BoundYieldFuncDesc` across builds
+/// where an error-type template argument (e.g. `std::string` or its
+/// substitution, introduced in Studio 0.750) sits between the yield flag and
+/// arity arguments.
+pub(super) fn matches_bound_func_rtti(actual: &str, expected: &str) -> bool {
+    if actual == expected {
+        return true;
+    }
+    if !(expected.starts_with("N3RBX10Reflection13BoundFuncDescI")
+        || expected.starts_with("N3RBX10Reflection18BoundYieldFuncDescI"))
+        || !expected.ends_with("EEE")
+    {
+        return false;
+    }
+    let Some(arity_pos) = expected.rfind("Li") else {
+        return false;
+    };
+    let (prefix, suffix) = expected.split_at(arity_pos);
+    if !(prefix.ends_with("ELb0E") || prefix.ends_with("ELb1E"))
+        || !suffix
+            .strip_prefix("Li")
+            .and_then(|s| s.strip_suffix("EEE"))
+            .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return false;
+    }
+    let Some(middle) = actual
+        .strip_prefix(prefix)
+        .and_then(|rest| rest.strip_suffix(suffix))
+    else {
+        return false;
+    };
+    is_itanium_error_type(middle, prefix)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn itanium_bound_func_rtti_matcher_accepts_749_and_750_and_rejects_mismatches() {
+        let cases = [
+            (
+                "N3RBX10Reflection13BoundFuncDescINS_8InstanceEFNSt3__112basic_stringIcNS3_11char_traitsIcEENS3_9allocatorIcEEEEiELb0ELi1EEE",
+                "N3RBX10Reflection13BoundFuncDescINS_8InstanceEFNSt3__112basic_stringIcNS3_11char_traitsIcEENS3_9allocatorIcEEEEiELb0ES9_Li1EEE",
+            ),
+            (
+                "N3RBX10Reflection13BoundFuncDescINS_20ChangeHistoryServiceEFvNSt3__112basic_stringIcNS3_11char_traitsIcEENS3_9allocatorIcEEEENS_5Enums24FinishRecordingOperationENS3_8optionalINS3_10shared_ptrIKNS0_10ValueTableEEEEEELb0ELi3EEE",
+                "N3RBX10Reflection13BoundFuncDescINS_20ChangeHistoryServiceEFvNSt3__112basic_stringIcNS3_11char_traitsIcEENS3_9allocatorIcEEEENS_5Enums24FinishRecordingOperationENS3_8optionalINS3_10shared_ptrIKNS0_10ValueTableEEEEEELb0ES9_Li3EEE",
+            ),
+            (
+                "N3RBX10Reflection13BoundFuncDescINS_19MegaClusterInstanceEFvvELb0ELi0EEE",
+                "N3RBX10Reflection13BoundFuncDescINS_19MegaClusterInstanceEFvvELb0ENSt3__112basic_stringIcNS4_11char_traitsIcEENS4_9allocatorIcEEEELi0EEE",
+            ),
+            (
+                "N3RBX10Reflection18BoundYieldFuncDescINS_17HttpRbxApiServiceEFNSt3__112basic_stringIcNS3_11char_traitsIcEENS3_9allocatorIcEEEES9_NS_18ThrottlingPriorityENS_15HttpRequestTypeEELb0ELi3EEE",
+                "N3RBX10Reflection18BoundYieldFuncDescINS_17HttpRbxApiServiceEFNSt3__112basic_stringIcNS3_11char_traitsIcEENS3_9allocatorIcEEEES9_NS_18ThrottlingPriorityENS_15HttpRequestTypeEELb0ES9_Li3EEE",
+            ),
+            (
+                "N3RBX10Reflection13BoundFuncDescINS_19MegaClusterInstanceEFvvELb0ELi0EEE",
+                "N3RBX10Reflection13BoundFuncDescINS_19MegaClusterInstanceEFvvELb0ENS3_12basic_stringIcNS3_11char_traitsIcEES6_EELi0EEE",
+            ),
+            (
+                "N3RBX10Reflection13BoundFuncDescINS_19MegaClusterInstanceEFvvELb0ELi0EEE",
+                "N3RBX10Reflection13BoundFuncDescINS_19MegaClusterInstanceEFvvELb0ENS_3Lua15StructuredErrorELi0EEE",
+            ),
+        ];
+        for (v749, v750) in cases {
+            assert!(matches_bound_func_rtti(v749, v749), "{v749}");
+            assert!(matches_bound_func_rtti(v750, v749), "{v750}");
+        }
+        let expected = "N3RBX10Reflection13BoundFuncDescINS_19MegaClusterInstanceEFvvELb0ELi0EEE";
+        // Wrong arity, non-error extra param, and backref without prior std::string must fail.
+        assert!(!matches_bound_func_rtti(
+            "N3RBX10Reflection13BoundFuncDescINS_19MegaClusterInstanceEFvvELb0ENSt3__112basic_stringIcNS4_11char_traitsIcEENS4_9allocatorIcEEEELi1EEE",
+            expected,
+        ));
+        assert!(!matches_bound_func_rtti(
+            "N3RBX10Reflection13BoundFuncDescINS_19MegaClusterInstanceEFvvELb0EiLi0EEE",
+            expected,
+        ));
+        assert!(!matches_bound_func_rtti(
+            "N3RBX10Reflection13BoundFuncDescINS_19MegaClusterInstanceEFvvELb0ES9_Li0EEE",
+            expected,
+        ));
+    }
 
     fn bytes(words: &[u32]) -> Vec<u8> {
         words.iter().flat_map(|word| word.to_le_bytes()).collect()

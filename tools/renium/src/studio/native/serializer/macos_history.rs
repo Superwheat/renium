@@ -401,8 +401,10 @@ pub(super) fn binding(prepared: &NativeProperty) -> Result<Vec<u8>> {
         "FinishRecording",
     )?;
     anyhow::ensure!(
-        prepared.memory.rtti(descriptor)?
-            == "N3RBX10Reflection13BoundFuncDescINS_20ChangeHistoryServiceEFvNSt3__112basic_stringIcNS3_11char_traitsIcEENS3_9allocatorIcEEEENS_5Enums24FinishRecordingOperationENS3_8optionalINS3_10shared_ptrIKNS0_10ValueTableEEEEEELb0ELi3EEE",
+        matches_bound_func_rtti(
+            &prepared.memory.rtti(descriptor)?,
+            "N3RBX10Reflection13BoundFuncDescINS_20ChangeHistoryServiceEFvNSt3__112basic_stringIcNS3_11char_traitsIcEENS3_9allocatorIcEEEENS_5Enums24FinishRecordingOperationENS3_8optionalINS3_10shared_ptrIKNS0_10ValueTableEEEEEELb0ELi3EEE",
+        ),
         "Unsupported FinishRecording calling convention"
     );
     let table = prepared.memory.pointer(descriptor)?;

@@ -176,8 +176,11 @@ pub(crate) fn target_name(pid: u32, _place_name: &str) -> Result<String> {
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) fn target_name(_pid: u32, place_name: &str) -> Result<String> {
-    Ok(place_name.to_owned())
+pub(crate) fn target_name(pid: u32, place_name: &str) -> Result<String> {
+    if !place_name.is_empty() {
+        return Ok(place_name.to_owned());
+    }
+    crate::studio::input::studio_window_title(pid).or_else(|_| macos::window_title(pid))
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
