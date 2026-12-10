@@ -4155,6 +4155,8 @@ pub(crate) fn encode_again_cut(bytes: &[u8], block_rows: usize) -> Result<Option
     Ok(Some(written))
 }
 
+/// Whether two v12 files hold the same tree: the same structure frame.
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn same_structure_frame(left: &[u8], right: &[u8]) -> bool {
     let (Ok(left), Ok(right)) = (BlockStore::open(left), BlockStore::open(right)) else {
         return false;
@@ -4164,6 +4166,7 @@ pub(crate) fn same_structure_frame(left: &[u8], right: &[u8]) -> bool {
             == right.bytes[right.structure.at..right.structure.at + right.structure.len]
 }
 
+/// The instances at `rows` of a v12 file whose `structure` is already read.
 pub(crate) fn decode_rows_with_structure(
     bytes: &[u8],
     structure: &[SettingsBytecodeInstance],
