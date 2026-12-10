@@ -108,22 +108,26 @@ impl PlaceReferencePaths {
         referents: &AHashMap<usize, Ref>,
     ) {
         let start = self.nodes.len();
-        let indices = subtree
-            .iter()
-            .enumerate()
-            .map(|(offset, &index)| (index, start + offset))
-            .collect::<AHashMap<_, _>>();
+        let mut indices = vec![usize::MAX; document.instances.len()];
+        for (offset, &index) in subtree.iter().enumerate() {
+            indices[index] = start + offset;
+        }
+        self.nodes.reserve(subtree.len());
         self.nodes.extend(subtree.iter().map(|index| Node {
             referent: referents[index],
             children: AHashMap::new(),
         }));
         for &index in subtree {
             let row = &document.instances[index];
-            let node = indices[&index];
+            let node = indices[index];
             if index == root {
                 self.roots.entry(row.name.clone()).or_default().push(node);
-            } else if let Some(parent) = row.parent_index.and_then(|parent| indices.get(&parent)) {
-                self.nodes[*parent]
+            } else if let Some(parent) = row
+                .parent_index
+                .and_then(|parent| indices.get(parent).copied())
+                .filter(|&node| node != usize::MAX)
+            {
+                self.nodes[parent]
                     .children
                     .entry(row.name.clone())
                     .or_default()

@@ -331,16 +331,30 @@ fn holds_in_full(
     (index, place): (usize, usize),
 ) -> bool {
     let (wanted, held) = (&desired.instances[index], &observed.instances[place]);
-    let more = |held: &Map<String, Value>, wanted: &Map<String, Value>| {
-        held.keys().any(|name| !wanted.contains_key(name))
-    };
+    let database = rbx_reflection_database::get().ok();
+    let extra_property = held.properties.iter().any(|(name, value)| {
+        name != "UniqueId"
+            && !wanted.properties.contains_key(name)
+            && !crate::settings::equivalence::reconciliation_property_is_unknown_when_absent(
+                database,
+                &wanted.class_name,
+                name,
+            )
+            && !crate::settings::equivalence::reconciliation_property_values_equal(
+                &wanted.class_name,
+                name,
+                None,
+                Some(value),
+            )
+    });
+    let extra_attribute = held
+        .attributes
+        .keys()
+        .any(|name| !wanted.attributes.contains_key(name));
     let deferred_physics = pass.stored_before
         && wanted.class_name == "Terrain"
         && wanted.properties.get("PhysicsGrid") != held.properties.get("PhysicsGrid");
-    if deferred_physics
-        || more(&held.properties, &wanted.properties)
-        || more(&held.attributes, &wanted.attributes)
-    {
+    if deferred_physics || extra_property || extra_attribute {
         return false;
     }
     added_instance_mismatch(desired, index, observed, place).is_none()
@@ -593,12 +607,11 @@ fn by_places(
     for (index, place) in places.iter().enumerate() {
         origins[*place] = index;
     }
-    let uids = desired.clear();
+    let service = settings_service_name(path, &desired.document, &observed.document)?;
     let ids = (origins.iter())
         .map(|origin| desired.ids[*origin].clone())
         .collect::<Vec<_>>();
-    let service = settings_service_name(path, &desired.document, &observed.document)?;
-    observed.take_ids(&ids, &service);
+    let (uids, ()) = rayon::join(|| desired.clear(), || observed.take_ids(&ids, &service));
     drop(step);
     let pending = pending_fields(&service, &desired.document, policy.pending);
     let reference_ids = pending.as_ref().map(|_| desired.ids.clone());
@@ -1011,5 +1024,177 @@ mod tests {
         .expect("handled by rows");
         assert_eq!(verified.mismatch, None);
         assert!(verified.accepted.is_some());
+    }
+
+    #[test]
+    fn columnar_verify_accepts_studio_unique_id_and_default_fidelity_but_catches_wrong_values() {
+        use crate::settings::bytecode::encode_settings_bytecode;
+        let encode = |instances: Vec<SettingsBytecodeInstance>| {
+            encode_settings_bytecode(&SettingsBytecode {
+                version: crate::settings::bytecode::SETTINGS_BINARY_VERSION,
+                instances,
+            })
+            .expect("encode")
+        };
+        let make = |prefix: &str,
+                    extra: Option<(&str, Value)>,
+                    transparency: f64,
+                    unique_ids: bool,
+                    other_first: bool| {
+            let mut instances = vec![SettingsBytecodeInstance::new(
+                format!("{prefix}-root"),
+                "Workspace".into(),
+                "Workspace".into(),
+                None,
+            )];
+            let other = || {
+                SettingsBytecodeInstance::new(
+                    format!("{prefix}-other"),
+                    "Other".into(),
+                    "Folder".into(),
+                    Some(0),
+                )
+            };
+            if other_first {
+                instances.push(other());
+            }
+            for index in 0..4 {
+                let mut twin = SettingsBytecodeInstance::new(
+                    format!("{prefix}-{index}"),
+                    "Twin".into(),
+                    "MeshPart".into(),
+                    Some(0),
+                );
+                twin.properties
+                    .insert("Transparency".into(), json!(transparency));
+                if unique_ids {
+                    twin.properties.insert(
+                        "UniqueId".into(),
+                        json!({"_type": "UniqueId", "value": format!("0000000000000000000000000000000{index}")}),
+                    );
+                }
+                if let Some((k, v)) = &extra {
+                    twin.properties.insert((*k).into(), v.clone());
+                }
+                instances.push(twin);
+            }
+            if !other_first {
+                instances.push(other());
+            }
+            encode(instances)
+        };
+        let policy = Verification {
+            pending: &[],
+            new_instance_values: None,
+            settle: true,
+            whole_documents: false,
+        };
+        let default_cf = json!({
+            "_type": "EnumItem",
+            "enumType": "Enum.CollisionFidelity",
+            "name": "Default",
+            "value": 0
+        });
+        let desired = make("d", None, 0.25, false, false);
+        let observed_ok = make("o", Some(("CastShadow", json!(true))), 0.25, true, true);
+        let run_places = |observed_bytes: &[u8]| {
+            let d = Rows::project(Rows::open(&desired).expect("d open")).expect("d project");
+            let o = Rows::project(Rows::open(observed_bytes).expect("o open")).expect("o project");
+            let placed = instance_places(&d.document, &o.document).expect("placed");
+            assert!(placed.1[1..5].iter().all(|&b| b));
+            by_places(
+                Path::new("instances/Workspace.renium"),
+                (None, None),
+                (d, o),
+                placed,
+                policy,
+            )
+            .expect("by_places")
+        };
+
+        assert!(matches!(run_places(&observed_ok), Verdict::Held(Some(_))));
+
+        let observed_extra = make("o", Some(("CastShadow", json!(false))), 0.25, true, true);
+        assert!(
+            matches!(run_places(&observed_extra), Verdict::Untold),
+            "non-default extra property must not pass holds_in_full"
+        );
+
+        let observed_wrong = make("o", None, 0.75, true, true);
+        let wrong = verified_by_rows(
+            Path::new("instances/Workspace.renium"),
+            None,
+            None,
+            &desired,
+            &observed_wrong,
+            policy,
+        )
+        .expect("verify wrong")
+        .expect("handled by rows");
+        assert!(
+            wrong.mismatch.is_some(),
+            "wrong Transparency in Studio must be reported"
+        );
+
+        let check_matched = |desired_bytes: &[u8], observed_bytes: &[u8]| {
+            let (d_doc, d_cols) = Rows::open(desired_bytes).expect("d open");
+            let (o_doc, o_cols) = Rows::open(observed_bytes).expect("o open");
+            let places = [0, 2, 3, 4, 5, 1];
+            let origins = [0, 5, 1, 2, 3, 4];
+            crate::settings::bytecode::blocks::bulk_diff::matching_rows_by_column_hash_stores(
+                (
+                    d_cols.block_store().expect("d store"),
+                    o_cols.block_store().expect("o store"),
+                ),
+                (&d_doc.instances, &o_doc.instances),
+                (&places, &origins, &[false, true, true, true, true, false]),
+                None,
+                &[],
+            )
+            .expect("column hash")
+            .expect("matched mask")
+        };
+        assert!(
+            check_matched(&desired, &observed_ok)[1..5]
+                .iter()
+                .all(|&m| m),
+            "default CastShadow + Studio UniqueId should match without materializing"
+        );
+        assert!(
+            !check_matched(&desired, &observed_extra)[1],
+            "non-default CastShadow=false must not match absent"
+        );
+        let desired_cf = make(
+            "d",
+            Some(("CollisionFidelity", default_cf)),
+            0.25,
+            false,
+            false,
+        );
+        let hull_cf = json!({
+            "_type": "EnumItem",
+            "enumType": "Enum.CollisionFidelity",
+            "name": "Hull",
+            "value": 1
+        });
+        let observed_hull = make("o", Some(("CollisionFidelity", hull_cf)), 0.25, true, true);
+        assert!(
+            !check_matched(&desired_cf, &observed_hull)[1],
+            "wrong CollisionFidelity=Hull must be flagged when desired states Default"
+        );
+        let wrong_cf = verified_by_rows(
+            Path::new("instances/Workspace.renium"),
+            None,
+            None,
+            &desired_cf,
+            &observed_hull,
+            policy,
+        )
+        .expect("verify cf")
+        .expect("handled by rows");
+        assert!(
+            wrong_cf.mismatch.is_some(),
+            "wrong CollisionFidelity in Studio must be reported"
+        );
     }
 }

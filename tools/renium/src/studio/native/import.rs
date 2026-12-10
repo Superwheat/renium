@@ -3124,7 +3124,7 @@ fn build_editor_binary_import_for_services(
                 .get(&rbx_dom_weak::Ustr::from("CurrentCamera"))
         })
         .and_then(rbx_variant_referent);
-    let mut imported_refs = HashSet::new();
+    let mut imported_refs = HashSet::with_capacity(build.total_instances);
     for group in &pending_groups {
         for root in &group.roots {
             let mut subtree = Vec::new();

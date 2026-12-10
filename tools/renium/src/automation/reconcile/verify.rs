@@ -683,17 +683,6 @@ fn verify_snapshot_delta(
             (path, prep, obs_doc)
         })
         .collect::<Vec<_>>();
-    let is_large_store = |path: &Path| {
-        const LARGE_STORE_BYTES: usize = 4 * 1024 * 1024;
-        settings_path(path)
-            && [desired.entries.get(path), observed.entries.get(path)]
-                .into_iter()
-                .flatten()
-                .any(|entry| matches!(entry, SnapshotEntry::File(bytes) if bytes.len() >= LARGE_STORE_BYTES))
-    };
-    let (large_jobs, small_jobs): (Vec<_>, Vec<_>) = jobs
-        .into_iter()
-        .partition(|(path, _, _)| is_large_store(path));
     let verify_job = |path: &Path,
                       prepared: Option<PreparedPushVerification>,
                       observed_doc: Option<SettingsBytecode>| {
@@ -723,20 +712,14 @@ fn verify_snapshot_delta(
         };
         Ok::<_, anyhow::Error>(result)
     };
-    let mut results = small_jobs
+    let results = jobs
         .into_par_iter()
+        .with_max_len(1)
         .map(|(path, prepared, observed_doc)| {
             let outcome = verify_job(&path, prepared, observed_doc)?;
             Ok((path, outcome))
         })
         .collect::<Result<Vec<_>>>()?;
-    if !large_jobs.is_empty() {
-        crate::daemon::memory::release_between_phases();
-    }
-    for (path, prepared, observed_doc) in large_jobs {
-        let outcome = verify_job(&path, prepared, observed_doc)?;
-        results.push((path, outcome));
-    }
     let mut differences = Vec::new();
     let mut accepted = ProjectSnapshot::default();
     for (path, result) in results {

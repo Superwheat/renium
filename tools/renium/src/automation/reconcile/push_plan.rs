@@ -233,11 +233,13 @@ pub(crate) fn push_staged_project(
         return Err(SkippedPushReview.into());
     }
     let _span = crate::app::profile::span("imported documents released");
-    for document in initial_documents.into_values() {
-        if let Some(document) = Arc::into_inner(document) {
-            drop_settings_document(document);
+    rayon::spawn(move || {
+        for document in initial_documents.into_values() {
+            if let Some(document) = Arc::into_inner(document) {
+                drop_settings_document(document);
+            }
         }
-    }
+    });
     Ok(StagedPushResult { generated, summary })
 }
 

@@ -474,7 +474,7 @@ fn diff_paired<'a>(
     }
 
     let compared = crate::app::profile::span("bulk diff columns compared");
-    let found = changed_rows(sides, &left_observed, true, |columns| {
+    let found = changed_rows(sides, &left_observed, false, |columns| {
         compare(sides, columns)
     })?;
     drop(compared);
@@ -623,7 +623,7 @@ type Column = (String, Vec<Held>);
 fn changed_rows<T: Send>(
     sides: &Sides<'_>,
     apart: &[bool],
-    plain: bool,
+    skip_unique_id: bool,
     unit: impl Fn(&[Column]) -> Result<T> + Sync,
 ) -> Result<Vec<T>> {
     let desired_block: AHashMap<(usize, usize), usize> = (sides.desired.blocks.iter().enumerate())
@@ -659,13 +659,13 @@ fn changed_rows<T: Send>(
     );
     let mut found = aligned
         .par_iter()
-        .map(|&blocks| unit(&block_columns(sides, blocks, plain)?))
+        .map(|&blocks| unit(&block_columns(sides, blocks, skip_unique_id)?))
         .collect::<Result<Vec<_>>>()?;
-    for window in pairs.chunks(BLOCK_ROWS * 4) {
-        let units = window.par_chunks(BLOCK_ROWS);
+    if !pairs.is_empty() {
         found.extend(
-            units
-                .map(|pairs| unit(&pair_columns(sides, pairs)?))
+            pairs
+                .par_chunks(BLOCK_ROWS)
+                .map(|pairs| unit(&pair_columns(sides, pairs, skip_unique_id)?))
                 .collect::<Result<Vec<_>>>()?,
         );
     }
@@ -677,7 +677,7 @@ fn changed_rows<T: Send>(
 fn block_columns(
     sides: &Sides<'_>,
     (d_block, o_block): (usize, usize),
-    plain: bool,
+    skip_unique_id: bool,
 ) -> Result<Vec<Column>> {
     let (d, o) = (
         &sides.desired.blocks[d_block],
@@ -692,46 +692,84 @@ fn block_columns(
     }
     let open_d = sides.desired.open_block(d_block)?;
     let open_o = sides.observed.open_block(o_block)?;
-    let changed = changed_columns(
+    let mut changed = changed_columns(
         (sides.desired, &open_d),
         (sides.observed, &open_o),
         sides.remap(),
         |_, _| false,
     )?;
+    if skip_unique_id {
+        changed.remove(UNIQUE_ID);
+    }
     if changed.is_empty() {
         return Ok(Vec::new());
     }
-    let mut desired = held_columns(sides.desired, (&open_d, d.count), &changed, plain, None)?;
-    let mut observed = held_columns(
+    let desired = held_columns(
+        sides.desired,
+        (&open_d, d.count),
+        Some(&changed),
+        skip_unique_id,
+        d.count,
+        |_| true,
+        None,
+    )?;
+    let observed = held_columns(
         sides.observed,
         (&open_o, o.count),
-        &changed,
-        plain,
+        Some(&changed),
+        skip_unique_id,
+        o.count,
+        |_| true,
         sides.remap(),
     )?;
-    let mut names = changed.into_iter().collect::<Vec<_>>();
+    Ok(merge_columns(
+        changed.into_iter().collect(),
+        desired,
+        observed,
+        |row| (d.first + row, o.first + row),
+    ))
+}
+
+fn merge_columns(
+    mut names: Vec<String>,
+    mut desired: AHashMap<String, Vec<(usize, ExtractedValue)>>,
+    mut observed: AHashMap<String, Vec<(usize, ExtractedValue)>>,
+    map_row: impl Fn(usize) -> (usize, usize),
+) -> Vec<Column> {
     names.sort_unstable();
-    let column = |name: String| {
-        let cells = joined(
-            desired.remove(&name).unwrap_or_default().into_iter(),
-            observed.remove(&name).unwrap_or_default().into_iter(),
-        );
-        let cells =
-            cells.map(|(row, desired, observed)| (d.first + row, o.first + row, desired, observed));
-        let cells = cells.collect();
-        (name, cells)
-    };
-    Ok(names.into_iter().map(column).collect())
+    names
+        .into_iter()
+        .filter_map(|name| {
+            let cells = joined(
+                desired.remove(&name).unwrap_or_default().into_iter(),
+                observed.remove(&name).unwrap_or_default().into_iter(),
+            )
+            .filter_map(|(pos, d, o)| {
+                if let (Some(a), Some(b)) = (&d, &o)
+                    && !matches!(a, ExtractedValue::Json(_))
+                    && a.same_bits(b)
+                {
+                    return None;
+                }
+                let (d_row, o_row) = map_row(pos);
+                Some((d_row, o_row, d, o))
+            })
+            .collect::<Vec<_>>();
+            (!cells.is_empty()).then_some((name, cells))
+        })
+        .collect()
 }
 
 /// The values a block holds under the names `changed`, by name and row: as a
-/// typed column carries them where `plain` and the group is of such a kind,
+/// typed column carries them where the group is of such a kind,
 /// as a document holds them otherwise, a pool entry as its marker.
 fn held_columns(
     store: &BlockStore<'_>,
     (open, rows): (&OpenBlock, usize),
-    changed: &AHashSet<String>,
-    plain: bool,
+    changed: Option<&AHashSet<String>>,
+    skip_unique_id: bool,
+    cap: usize,
+    keep: impl Fn(usize) -> bool + Copy + Sync,
     remap: Option<&[Option<usize>]>,
 ) -> Result<AHashMap<String, Vec<(usize, ExtractedValue)>>> {
     let names = block_property_names(store, open)?;
@@ -745,19 +783,22 @@ fn held_columns(
     let mut out: AHashMap<String, Vec<(usize, ExtractedValue)>> = AHashMap::new();
     let mut groups = BytecodeReader::new(&open.content[open.rest..]);
     for (name, kind, count, body) in read_settings_property_groups(&mut groups, &names)? {
-        if !changed.contains(name) {
+        if (skip_unique_id && name == UNIQUE_ID) || changed.is_some_and(|set| !set.contains(name)) {
             continue;
         }
-        let typed = plain
-            && !matches!(
-                name.as_str(),
-                UNIQUE_ID | "CurrentCamera" | "Attributes" | "Tags" | "Source" | "LinkedSource"
-            );
+        let typed = !matches!(
+            name.as_str(),
+            UNIQUE_ID | "CurrentCamera" | "Attributes" | "Tags" | "Source" | "LinkedSource"
+        );
+        if typed && let Some(values) = plain_group(open, (kind, count, body), rows, cap, keep)? {
+            if let Some(existing) = out.get_mut(name) {
+                existing.extend(values);
+            } else {
+                out.insert(name.clone(), values);
+            }
+            continue;
+        }
         let cells = out.entry(name.clone()).or_default();
-        if typed && let Some(values) = plain_group(open, (kind, count, body), rows)? {
-            cells.extend(values);
-            continue;
-        }
         let marked = marked.get_or_insert_with(|| {
             (open.strings.iter())
                 .map(|string| match string {
@@ -768,15 +809,8 @@ fn held_columns(
         });
         let strings = marked.iter().map(Cow::as_ref).collect::<Vec<_>>();
         let scope = ValueScope::from_borrowed(&strings, store.rows, &budget, None);
-        let entries = decode_property_group_body_filtered(
-            body,
-            name,
-            kind,
-            count,
-            scope,
-            Some(rows),
-            |_| true,
-        )?;
+        let entries =
+            decode_property_group_body_filtered(body, name, kind, count, scope, Some(rows), keep)?;
         for entry in entries {
             let (row, mut value) = match entry {
                 DecodedGroupEntry::Property(row, value) => (row, value),
@@ -809,15 +843,13 @@ fn plain_group(
     open: &OpenBlock,
     (kind, count, body): (u8, usize, &[u8]),
     rows: usize,
+    cap: usize,
+    keep: impl Fn(usize) -> bool,
 ) -> Result<Option<Vec<(usize, ExtractedValue)>>> {
     if !matches!(kind, 1..=6 | 12 | 15 | 16 | 19 | 20) {
         return Ok(None);
     }
-    let own = |id: usize| match open.strings.get(id) {
-        Some(BlockString::Own(text)) => Some(text.clone()),
-        _ => None,
-    };
-    let mut out = Vec::with_capacity(count);
+    let mut out = Vec::with_capacity(count.min(cap));
     let mut reader = BytecodeReader::new(body);
     let rotations = decode_cframe_group_header(kind, &mut reader)?;
     let mut row = 0;
@@ -827,11 +859,13 @@ fn plain_group(
             row < rows,
             "A value block gives a value to a row it does not hold"
         );
+        let want = keep(row);
         let value = match (kind, &rotations) {
             (1 | 2, _) => ExtractedValue::Bool(kind == 2),
             (3, _) => ExtractedValue::Int(unzigzag_i64(reader.read_var_u64()?)),
             (4, _) => match i64::try_from(reader.read_var_u64()?) {
                 Ok(value) => ExtractedValue::Int(value),
+                Err(_) if !want => continue,
                 Err(_) => return Ok(None),
             },
             (5, _) => ExtractedValue::F64(f64::from_le_bytes(reader.read_bytes(8)?.try_into()?)),
@@ -851,13 +885,24 @@ fn plain_group(
                     _ => rotation[at - 3] as f32,
                 }))
             }
-            (6 | 19, _) => match own(reader.read_len("string id")?) {
-                Some(text) if kind == 6 => ExtractedValue::String(text),
-                Some(text) => ExtractedValue::EnumItem(text),
-                None => return Ok(None),
-            },
+            (6 | 19, _) => {
+                let id = reader.read_len("string id")?;
+                if !want {
+                    continue;
+                }
+                match open.strings.get(id) {
+                    Some(BlockString::Own(text)) if kind == 6 => {
+                        ExtractedValue::String(text.clone())
+                    }
+                    Some(BlockString::Own(text)) => ExtractedValue::EnumItem(text.clone()),
+                    _ => return Ok(None),
+                }
+            }
             _ => return Ok(None),
         };
+        if !want {
+            continue;
+        }
         let finite = match &value {
             ExtractedValue::F64(value) => value.is_finite(),
             ExtractedValue::Vec3(value) | ExtractedValue::Color3(value) => {
@@ -1028,93 +1073,85 @@ fn same_value(
     })
 }
 
-fn decoded(
-    store: &BlockStore<'_>,
-    block: usize,
-    open: &OpenBlock,
-    rows: &[usize],
-    groups: &(dyn Fn(&str, u8) -> bool + Sync),
-    remap: Option<&[Option<usize>]>,
-) -> Result<Vec<DecodedRowValues>> {
-    let (first, count) = (store.blocks[block].first, store.blocks[block].count);
-    let mut values = (0..count)
-        .map(|_| DecodedRowValues::default())
-        .collect::<Vec<_>>();
-    store.values(
-        open,
-        &mut values,
-        |local| rows.len() == count || rows.binary_search(&(first + local)).is_ok(),
-        groups,
-        Texts::Marked,
-    )?;
-    Ok(rows
-        .iter()
-        .map(|row| {
-            let mut held = std::mem::take(&mut values[row - first]);
-            if let Some(remap) = remap {
-                for value in (held.properties.values_mut()).chain(held.attributes.values_mut()) {
-                    remap_ref_indices_in_value(value, remap);
+/// The columns of instances that stand at other rows in the two stores.
+fn pair_columns(
+    sides: &Sides<'_>,
+    pairs: &[(usize, usize)],
+    skip_unique_id: bool,
+) -> Result<Vec<Column>> {
+    let read = |store: &BlockStore<'_>,
+                rows: Vec<(usize, usize)>,
+                remap: Option<&[Option<usize>]>|
+     -> Result<AHashMap<String, Vec<(usize, ExtractedValue)>>> {
+        let mut by_block: AHashMap<usize, Vec<(usize, usize)>> = AHashMap::new();
+        for (row, pos) in rows {
+            by_block
+                .entry(store.block_of(row))
+                .or_default()
+                .push((row, pos));
+        }
+        let mut merged: AHashMap<String, Vec<(usize, ExtractedValue)>> = AHashMap::new();
+        for (block, entries) in by_block {
+            let meta = &store.blocks[block];
+            let open = store.open_block(block)?;
+            let cap = entries.len();
+            let mut local_to_pos = vec![usize::MAX; meta.count];
+            for (row, pos) in entries {
+                local_to_pos[row - meta.first] = pos;
+            }
+            let cols = held_columns(
+                store,
+                (&open, meta.count),
+                None,
+                skip_unique_id,
+                cap,
+                |local| local_to_pos[local] != usize::MAX,
+                remap,
+            )?;
+            for (name, mut cells) in cols {
+                for (row, _) in &mut cells {
+                    *row = local_to_pos[*row];
+                }
+                if let Some(dest) = merged.get_mut(&name) {
+                    dest.extend(cells);
+                } else {
+                    merged.insert(name, cells);
                 }
             }
-            held
-        })
-        .collect())
-}
-
-/// The columns of instances that stand at other rows in the two stores, each
-/// instance read whole.
-fn pair_columns(sides: &Sides<'_>, pairs: &[(usize, usize)]) -> Result<Vec<Column>> {
-    let read = |store: &BlockStore<'_>, rows: Vec<usize>, remap: Option<&[Option<usize>]>| {
-        let mut by_block: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
-        for row in rows {
-            by_block.entry(store.block_of(row)).or_default().push(row);
         }
-        let mut table = AHashMap::new();
-        for (block, mut rows) in by_block {
-            rows.sort_unstable();
-            let open = store.open_block(block)?;
-            let values = decoded(store, block, &open, &rows, &|_, _| true, remap)?;
-            table.extend(rows.into_iter().zip(values));
+        for cells in merged.values_mut() {
+            if !cells.is_sorted_by(|a, b| a.0 < b.0) {
+                cells.sort_unstable_by_key(|(pos, _)| *pos);
+            }
         }
-        anyhow::Ok(table)
+        Ok(merged)
     };
-    let mut desired = read(
+    let desired = read(
         sides.desired,
-        pairs.iter().map(|pair| pair.0).collect(),
+        pairs
+            .iter()
+            .enumerate()
+            .map(|(pos, &(d, _))| (d, pos))
+            .collect(),
         None,
     )?;
-    let mut observed = read(
+    let observed = read(
         sides.observed,
-        pairs.iter().map(|pair| pair.1).collect(),
+        pairs
+            .iter()
+            .enumerate()
+            .map(|(pos, &(_, o))| (o, pos))
+            .collect(),
         sides.remap(),
     )?;
-    let mut columns: BTreeMap<String, Vec<Held>> = BTreeMap::new();
-    for &(d, o) in pairs {
-        let (Some(desired), Some(observed)) = (desired.remove(&d), observed.remove(&o)) else {
-            continue;
-        };
-        let fields = |values: DecodedRowValues| {
-            let attributes = (!values.attributes.is_empty())
-                .then(|| ("Attributes".to_string(), Value::Object(values.attributes)));
-            (values.properties.into_iter().chain(attributes))
-                .map(|(name, value)| (name, ExtractedValue::Json(value)))
-        };
-        let mut cells: BTreeMap<String, (Option<ExtractedValue>, Option<ExtractedValue>)> =
-            BTreeMap::new();
-        for (name, value) in fields(desired) {
-            cells.entry(name).or_default().0 = Some(value);
-        }
-        for (name, value) in fields(observed) {
-            cells.entry(name).or_default().1 = Some(value);
-        }
-        for (name, (desired, observed)) in cells {
-            columns
-                .entry(name)
-                .or_default()
-                .push((d, o, desired, observed));
-        }
-    }
-    Ok(columns.into_iter().collect())
+    let names = desired
+        .keys()
+        .chain(observed.keys())
+        .cloned()
+        .collect::<AHashSet<_>>()
+        .into_iter()
+        .collect();
+    Ok(merge_columns(names, desired, observed, |pos| pairs[pos]))
 }
 
 fn compare(sides: &Sides<'_>, columns: &[Column]) -> Result<Option<Found>> {
@@ -1176,7 +1213,7 @@ fn compare(sides: &Sides<'_>, columns: &[Column]) -> Result<Option<Found>> {
 pub(crate) fn matching_rows_by_column_hash_stores(
     (desired, observed): (&BlockStore<'_>, &BlockStore<'_>),
     (desired_rows, observed_rows): (&[SettingsBytecodeInstance], &[SettingsBytecodeInstance]),
-    (places, origins, by_order): (&[usize], &[usize], &[bool]),
+    (places, origins, _by_order): (&[usize], &[usize], &[bool]),
     protected: Option<usize>,
     pending_rows: &[usize],
 ) -> Result<Option<Vec<bool>>> {
@@ -1211,17 +1248,73 @@ pub(crate) fn matching_rows_by_column_hash_stores(
             _ => false,
         }
     }
-    let unequal = changed_rows(&sides, &[], false, |columns| {
+    let unequal = changed_rows(&sides, &[], true, |columns| {
         let mut rows = Vec::new();
+        let mut absent_cache: AHashMap<(&str, &str), Option<Option<ExtractedValue>>> =
+            AHashMap::new();
         for (name, cells) in columns {
+            let is_special = matches!(name.as_str(), "Attributes" | "Tags");
             for (d_row, _, d, o) in cells {
-                let d = d.as_ref().map(ExtractedValue::as_json);
-                let o = o.as_ref().map(ExtractedValue::as_json);
-                let differs = match (name.as_str(), d.as_deref()) {
-                    (UNIQUE_ID, d) => by_order[*d_row] && o.is_some() && d.is_none(),
-                    (_, d) if d != o.as_deref() => true,
-                    ("Attributes", Some(Value::Object(held))) => held.values().any(unsettled),
-                    (_, d) => d.is_some_and(unsettled),
+                let differs = match (d, o) {
+                    (Some(a), Some(b)) if a.same_bits(b) => match a {
+                        ExtractedValue::Json(v) if name == "Attributes" => {
+                            v.as_object().is_some_and(|h| h.values().any(unsettled))
+                        }
+                        ExtractedValue::Json(v) => unsettled(v),
+                        _ => false,
+                    },
+                    _ if is_special => true,
+                    _ => {
+                        let class = desired_rows[*d_row].class_name.as_str();
+                        let flagged = |v: &Option<ExtractedValue>| matches!(v, Some(ExtractedValue::Json(j)) if holds_marker(j) || unsettled(j));
+                        if class == "Terrain" || flagged(d) || flagged(o) {
+                            true
+                        } else if let (None, Some(o_val)) = (d, o)
+                            && match absent_cache.entry((class, name.as_str())).or_insert_with(
+                                || {
+                                    if let Some(def) =
+                                        reflection_default_json(sides.database, class, name)
+                                        && reconciliation_property_values_equal(
+                                            class,
+                                            name,
+                                            None,
+                                            Some(&def),
+                                        )
+                                    {
+                                        Some(Some(ExtractedValue::from_json(def)))
+                                    } else if crate::settings::equivalence::reconciliation_property_is_unknown_when_absent(
+                                        Some(sides.database),
+                                        class,
+                                        name,
+                                    ) {
+                                        None
+                                    } else {
+                                        Some(None)
+                                    }
+                                },
+                            ) {
+                                None => true,
+                                Some(Some(def)) => {
+                                    !matches!(o_val, ExtractedValue::Json(_))
+                                        && o_val.same_bits(def)
+                                }
+                                Some(None) => false,
+                            }
+                        {
+                            false
+                        } else {
+                            let (d_j, o_j) = (
+                                d.as_ref().map(ExtractedValue::as_json),
+                                o.as_ref().map(ExtractedValue::as_json),
+                            );
+                            !reconciliation_property_values_equal(
+                                class,
+                                name,
+                                d_j.as_deref(),
+                                o_j.as_deref(),
+                            )
+                        }
+                    }
                 };
                 if differs {
                     rows.push(*d_row);
@@ -2055,6 +2148,23 @@ pub(crate) enum BulkExtractOutcome {
 }
 
 impl ExtractedValue {
+    fn same_bits(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Bool(a), Self::Bool(b)) => a == b,
+            (Self::Int(a), Self::Int(b)) => a == b,
+            (Self::F64(a), Self::F64(b)) => a.to_bits() == b.to_bits(),
+            (Self::String(a), Self::String(b)) | (Self::EnumItem(a), Self::EnumItem(b)) => a == b,
+            (Self::Vec3(a), Self::Vec3(b)) | (Self::Color3(a), Self::Color3(b)) => {
+                a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits())
+            }
+            (Self::CFrame(a), Self::CFrame(b)) => {
+                a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits())
+            }
+            (Self::Json(a), Self::Json(b)) => a == b,
+            _ => false,
+        }
+    }
+
     fn as_json(&self) -> Cow<'_, Value> {
         match self {
             ExtractedValue::Json(value) => Cow::Borrowed(value),

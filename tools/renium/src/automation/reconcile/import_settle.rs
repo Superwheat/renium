@@ -616,15 +616,16 @@ pub(super) fn settle(
                 && matches!(entry, SnapshotEntry::File(bytes) if bytes.len() >= LARGE_STORE_BYTES)
         });
         let document_below_rows = (!has_large_store).then_some(super::verify::rows::MIN_ROWS);
-        let (mut readback, observed_documents) = capture_studio_services_in_memory_options(
-            context,
-            bridge,
-            services,
-            &stage,
-            true,
-            true,
-            document_below_rows,
-        )?;
+        let (mut readback, observed_documents, sourcemap) =
+            capture_studio_services_in_memory_options(
+                context,
+                bridge,
+                services,
+                &stage,
+                true,
+                true,
+                document_below_rows,
+            )?;
         log_reconcile_timing("full push readback", phase);
         crate::daemon::memory::release_between_phases();
         let phase = Instant::now();
@@ -655,6 +656,9 @@ pub(super) fn settle(
                 &mismatches,
                 details.as_deref(),
             ));
+        }
+        if let Some(writer) = sourcemap {
+            writer.join()?;
         }
         readback
     };
@@ -1140,8 +1144,8 @@ fn try_settle_additive_subtrees(
     }
     let mut readback = ProjectSnapshot::default();
     if !whole.is_empty() {
-        let observed;
-        (readback, observed) = capture_studio_services_in_memory_options(
+        let (observed, sourcemap);
+        (readback, observed, sourcemap) = capture_studio_services_in_memory_options(
             context,
             bridge,
             &whole,
@@ -1169,6 +1173,9 @@ fn try_settle_additive_subtrees(
                 &mismatches,
                 details.as_deref(),
             ));
+        }
+        if let Some(writer) = sourcemap {
+            writer.join()?;
         }
     }
     let writer =

@@ -2393,8 +2393,8 @@ pub(crate) fn capture_exported_services<T: Send>(
     let outputs = Mutex::new(Vec::with_capacity(prelude.services.len()));
     // Consume each exported service immediately. Waiting for the last export
     // before projecting the first would serialize two otherwise parallel stages.
-    let mut guard = std::thread::scope(|scope| {
-        editor_binary_export_parts(
+    std::thread::scope(|scope| -> Result<()> {
+        let mut guard = editor_binary_export_parts(
             bridge,
             &prelude.services,
             prelude.total_started,
@@ -2410,14 +2410,14 @@ pub(crate) fn capture_exported_services<T: Send>(
                 Ok(())
             },
             &mut || Ok(()),
-        )
+        )?;
+        finish_native_export(&mut guard)
     })?;
     let projected = outputs
         .into_inner()
         .unwrap_or_else(PoisonError::into_inner)
         .into_iter()
         .collect::<Result<Vec<_>>>()?;
-    finish_native_export(&mut guard)?;
     Ok(projected)
 }
 

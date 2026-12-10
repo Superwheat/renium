@@ -1576,7 +1576,7 @@ impl RbxPlaceDocument<'_> {
             Self::File { structure, .. } => Some(structure),
         };
         if let Some(document) = document {
-            crate::settings::equivalence::drop_settings_document(document);
+            rayon::spawn(move || crate::settings::equivalence::drop_settings_document(document));
         }
     }
 }
@@ -1962,55 +1962,34 @@ pub(crate) fn prepare_rbx_place<'a>(
         .map(|(service, ..)| service.clone())
         .zip(per_service_ids)
         .collect::<ServiceSettingsRefs>();
-    let mut global_settings_refs = AHashMap::with_capacity(total_instances);
-    for ((_, _, _, document, _, _, _, subtree, _), by_index) in
-        export_inputs.iter().zip(&per_service_refs)
-    {
-        for &index in subtree {
-            global_settings_refs
-                .entry(document.instances[index].settings_id.clone())
-                .and_modify(|referent| *referent = None)
-                .or_insert(Some(by_index[&index]));
-        }
-    }
-    // Duplicates within one service also remain ambiguous globally.
-    let global_unique_settings_refs = global_settings_refs
-        .into_iter()
-        .filter_map(|(id, referent)| referent.map(|referent| (id, referent)))
-        .collect::<AHashMap<_, _>>();
-    // Stable IDs are the normal reference route. Build the more expensive full
-    // path indexes only when a value can actually fall through to that route.
-    // Unknown IDs still need paths before their instance-index fallback.
-    let needs_paths =
-        export_inputs
-            .par_iter()
-            .any(|(service, _, _, document, _, _, _, subtree, _)| {
-                matches!(document, RbxPlaceDocument::File { .. })
-                    || subtree.par_chunks(4096).any(|chunk| {
-                        chunk.iter().any(|&index| {
-                            document.instances[index].properties.values().any(|value| {
-                                export_value_needs_path_refs(
-                                    value,
-                                    service,
-                                    &settings_ids_by_service,
-                                    &global_unique_settings_refs,
-                                )
-                            })
-                        })
-                    })
-            });
-    let mut global_path_refs = HashMap::new();
-    let mut global_path_segment_refs = HashMap::new();
-    let mut compact_paths = crate::rbx::place_paths::PlaceReferencePaths::default();
-    // Preserve the original separator-key behavior for names containing its
-    // separators. Normal names need only the parent/name relation once.
-    let legacy_path_keys = export_inputs.iter().any(|(_, _, _, document, ..)| {
+    let legacy_path_keys = export_inputs.par_iter().any(|(_, _, _, document, ..)| {
         document
             .instances
             .iter()
             .any(|row| row.name.contains(['\0', '\u{1}']))
     });
-    if needs_paths && !legacy_path_keys {
+    let any_file_doc = export_inputs
+        .iter()
+        .any(|(_, _, _, document, ..)| matches!(document, RbxPlaceDocument::File { .. }));
+    let build_global = || {
+        let mut global_settings_refs = AHashMap::with_capacity(total_instances);
+        for ((_, _, _, document, _, _, _, subtree, _), by_index) in
+            export_inputs.iter().zip(&per_service_refs)
+        {
+            for &index in subtree {
+                global_settings_refs
+                    .entry(document.instances[index].settings_id.clone())
+                    .and_modify(|referent| *referent = None)
+                    .or_insert(Some(by_index[&index]));
+            }
+        }
+        global_settings_refs
+            .into_iter()
+            .filter_map(|(id, referent)| referent.map(|referent| (id, referent)))
+            .collect::<AHashMap<_, _>>()
+    };
+    let build_compact = || {
+        let mut compact_paths = crate::rbx::place_paths::PlaceReferencePaths::default();
         for ((service, _, _, document, _, _, root, subtree, _), refs) in
             export_inputs.iter().zip(&per_service_refs)
         {
@@ -2018,6 +1997,37 @@ pub(crate) fn prepare_rbx_place<'a>(
                 compact_paths.add_service(document, *root, subtree, refs);
             }
         }
+        compact_paths
+    };
+    let (global_unique_settings_refs, mut compact_paths) = if any_file_doc && !legacy_path_keys {
+        rayon::join(build_global, build_compact)
+    } else {
+        (
+            build_global(),
+            crate::rbx::place_paths::PlaceReferencePaths::default(),
+        )
+    };
+    let needs_paths = any_file_doc
+        || export_inputs
+            .par_iter()
+            .any(|(service, _, _, document, _, _, _, subtree, _)| {
+                subtree.par_chunks(4096).any(|chunk| {
+                    chunk.iter().any(|&index| {
+                        document.instances[index].properties.values().any(|value| {
+                            export_value_needs_path_refs(
+                                value,
+                                service,
+                                &settings_ids_by_service,
+                                &global_unique_settings_refs,
+                            )
+                        })
+                    })
+                })
+            });
+    let mut global_path_refs = HashMap::new();
+    let mut global_path_segment_refs = HashMap::new();
+    if needs_paths && !legacy_path_keys && !any_file_doc {
+        compact_paths = build_compact();
     }
     if needs_paths && legacy_path_keys {
         global_path_refs.reserve(total_instances);
@@ -2564,10 +2574,8 @@ pub(crate) fn prepare_rbx_place<'a>(
         // Encoders and their borrowed metadata have ended. Only the converted
         // rows and the owned reference index are needed for DOM assembly.
         document.release();
-        drop(source_paths);
-        drop(children);
-        drop(subtree);
         drop(refs);
+        rayon::spawn(move || drop((source_paths, children, subtree)));
         log_timing(
             &format!("native editor place {service} converted and released"),
             service_started,
@@ -2582,10 +2590,14 @@ pub(crate) fn prepare_rbx_place<'a>(
         converted.sort_by_key(|(rank, ..)| *rank);
         // Conversion has released every encoder. These indexes have no reader in
         // DOM assembly; release them before allocating the final instance table.
-        drop(global_unique_settings_refs);
-        drop(global_path_refs);
-        drop(global_path_segment_refs);
-        drop(compact_paths);
+        rayon::spawn(move || {
+            drop((
+                global_unique_settings_refs,
+                global_path_refs,
+                global_path_segment_refs,
+                compact_paths,
+            ))
+        });
         let mut dom = RbxWeakDom::new(RbxInstanceBuilder::new("DataModel"));
         dom.reserve(total_instances);
         let join_span = crate::app::profile::span("place converted tree join");
@@ -2609,7 +2621,9 @@ pub(crate) fn prepare_rbx_place<'a>(
                 omitted_properties_by_ref.extend(service.omitted_properties_by_ref);
             }
             // Completion order and row ranges never change hierarchy preorder.
-            instances.sort_unstable_by_key(|(index, _, _)| order[*index]);
+            if !instances.is_sorted_by_key(|(index, _, _)| order[*index]) {
+                instances.sort_unstable_by_key(|(index, _, _)| order[*index]);
+            }
             for (_, parent_ref, builder) in instances {
                 dom.insert_leaf(parent_ref.unwrap_or_else(|| dom.root_ref()), builder);
             }
@@ -2629,11 +2643,16 @@ pub(crate) fn prepare_rbx_place<'a>(
         // Reimports need the source identities as well as logical properties.
         // Reuse the already prepared index; ordinary file builds need no copy.
         let settings_ids_by_ref = if capture_logical_properties {
-            Arc::try_unwrap(settings_ids_by_service)
+            let mut map = HashMap::with_capacity(total_instances);
+            for ids in Arc::try_unwrap(settings_ids_by_service)
                 .expect("all service reference indexes were released")
                 .into_values()
-                .flat_map(|ids| ids.into_iter().map(|(id, referent)| (referent, id)))
-                .collect()
+            {
+                for (id, referent) in ids {
+                    map.insert(referent, id);
+                }
+            }
+            map
         } else {
             HashMap::new()
         };

@@ -550,7 +550,7 @@ fn capture_scoped_push_baseline(
             moved.join(", ")
         ),
     );
-    let (captured_moved, _) = capture_studio_services_in_memory_options(
+    let (captured_moved, _, _) = capture_studio_services_in_memory_options(
         context, bridge, moved, stage, false, true, None,
     )?;
     let scope_set = service_scopes(context, root, moved)?;
@@ -780,7 +780,7 @@ fn merge_zero_capture_scoped_services(
             .map(|(path, entry)| (path.clone(), entry.clone()))
             .collect(),
     };
-    let (scoped_studio, _) = capture_studio_services_in_memory_options(
+    let (scoped_studio, _, _) = capture_studio_services_in_memory_options(
         zctx.context,
         zctx.bridge,
         capture_services,
@@ -4602,7 +4602,7 @@ pub(crate) fn capture_studio_services_in_memory(
     stage: &ExportProjectStage,
     preserve_saved_settings: bool,
 ) -> Result<ProjectSnapshot> {
-    capture_studio_services_in_memory_options(
+    let (snapshot, _, sourcemap) = capture_studio_services_in_memory_options(
         context,
         bridge,
         services,
@@ -4610,8 +4610,11 @@ pub(crate) fn capture_studio_services_in_memory(
         preserve_saved_settings,
         false,
         None,
-    )
-    .map(|(snapshot, _)| snapshot)
+    )?;
+    if let Some(writer) = sourcemap {
+        writer.join()?;
+    }
+    Ok(snapshot)
 }
 
 pub(crate) fn capture_studio_services_in_memory_options(
@@ -4622,10 +4625,14 @@ pub(crate) fn capture_studio_services_in_memory_options(
     preserve_saved_settings: bool,
     known_changed: bool,
     document_below_rows: Option<usize>,
-) -> Result<(ProjectSnapshot, HashMap<PathBuf, SettingsBytecode>)> {
+) -> Result<(
+    ProjectSnapshot,
+    HashMap<PathBuf, SettingsBytecode>,
+    Option<crate::snapshot::import::SourcemapWriter>,
+)> {
     #[cfg(all(test, any(windows, target_os = "macos")))]
     if let Some(result) = super::push_flow_tests::capture(context, services, &stage.project_root) {
-        return result.map(|snapshot| (snapshot, HashMap::new()));
+        return result.map(|snapshot| (snapshot, HashMap::new(), None));
     }
     pin_edit_runtime(context, bridge)?;
     let mut args = automation_pull_args(context, &json!({"services": services}))?;
@@ -4662,9 +4669,8 @@ pub(crate) fn capture_studio_services_in_memory_options(
         }
         Ok((projection, settings_path, store))
     })?;
-    if let Some(writer) = sourcemap {
+    if let Some(writer) = &sourcemap {
         writer.request_finish();
-        writer.join()?;
     }
     let mut entries = BTreeMap::new();
     let mut documents = HashMap::new();
@@ -4702,7 +4708,7 @@ pub(crate) fn capture_studio_services_in_memory_options(
             }
         }
     }
-    Ok((ProjectSnapshot { entries }, documents))
+    Ok((ProjectSnapshot { entries }, documents, sourcemap))
 }
 
 fn stage_captured_service_map(
