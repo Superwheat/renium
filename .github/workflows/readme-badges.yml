@@ -1,9 +1,9 @@
 name: README badges
 on:
-  release:
-    types: [published]
+  # The Release workflow publishes with the job's own token, and a release
+  # published that way starts no workflow, so its run ending is the signal.
   workflow_run:
-    workflows: [Studio native canary]
+    workflows: [Release, Studio native canary]
     types: [completed]
   workflow_dispatch:
 permissions:
