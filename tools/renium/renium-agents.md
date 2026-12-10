@@ -1,4 +1,4 @@
-<!-- renium-version: 0.6.16 -->
+<!-- renium-version: 0.6.17 -->
 # Renium for agents
 
 Call the `rbx` tool: the arguments as a list, or `steps` (lists or `{"args":[...],"stdin":"..."}` objects) to queue commands in one call. Queue everything you can already write, not one command per call: all the reads you need, or an edit with its whole test (`se`, `test` or `play -r` with its checks and `play -x`). Screenshots (`sc`, `--shot`) return inline as MCP images, so skip a follow-up file read. Every step answers on its own. A failed step stops the queue, since the rest builds on it, and Play is left as it is; a failed search or read does not, the steps after it still run. Load the tool first when it is deferred; `rbx` in a shell only without it. Act directly: commands report a missing Studio or a sync problem themselves, so skip `status`, `cs` and `lst`.

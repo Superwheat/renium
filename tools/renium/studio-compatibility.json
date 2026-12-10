@@ -2,6 +2,16 @@
   "schemaVersion": 1,
   "releases": [
     {
+      "reniumVersion": "0.6.17",
+      "tag": "v0.6.17",
+      "date": "2026-12-10",
+      "studioVersions": [
+        "0.750.0.7502041"
+      ],
+      "kind": "release",
+      "notes": "Studio's limit on open windows lifted through its local flags on Windows, the plugin route for pulls, pushes and script edits when native entry points are not found on Windows, Terrain grids compared without their chunks of air, and faster Live Sync starts, Terrain pushes and whole-project pushes."
+    },
+    {
       "reniumVersion": "0.6.16",
       "tag": "v0.6.16",
       "date": "2026-12-10",

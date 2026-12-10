@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.6.17 - 2026-12-10
+
+### Improvements
+
+- **Live Sync starts without reading Studio again after a push:** `rbx lon` after a script push, or after a Live Sync session that edited scripts, read every service again before it started: 2.8 s on a 202,553-instance place. A script Studio holds under other line endings than its file no longer makes Renium drop what it knows, and a session that stops leaves that knowledge for the next start, which now takes 0.5 s.
+- **A whole project pushed into an empty place returns in half the time:** 7.0 s instead of 14 s on the 202,553-instance place. Renium no longer sends Workspace's unchanged values that Studio's plugin cannot read, which made every such push wait for a full readback; the readback now runs after the push answers and takes 3.5 s.
+- **Terrain edits push faster:** 0.7 to 0.8 s instead of 1.2 to 1.7 s on the same place. A store whose only changes are values like a Terrain grid is no longer decoded row by row.
+- **Smaller pushes and pulls:** one changed property reaches Studio in 0.3 s and a whole-place pull takes 2.4 s on the 202,553-instance place.
+- **No limit on open Studio windows:** Studio 0.750 refuses a new window with "You have opened the maximum allowed Studio windows" once the open ones pass a count it derives from the machine's memory, which a test with several clients beside other open places reaches. Renium now sets Studio's two local flags for that limit when it launches Studio and when a Studio connects; a value you set yourself in `ClientSettings\ClientAppSettings.json` stays, and `RENIUM_NO_STUDIO_PATCHES=1` turns it off (Windows).
+
+### Bug fixes
+
+- **Pushing Terrain back to air:** A push whose Terrain grid lists a chunk of air alone, as a store holds it after terrain was cleared in Studio, failed with "Studio did not accept the complete Terrain voxel grid" and left the old terrain in place. Studio drops such chunks when it loads a grid; Renium now compares grids without them and clears the chunks the files hold as air.
+- **Pushes and pulls when a Studio build has no native support yet:** When Renium cannot find Studio's native entry points on Windows, pulls, pushes and script edits now take the plugin route, as `rbx dr` already said they would, instead of stopping with "Native DescriptorBinding unavailable".
+
 ## 0.6.16 - 2026-12-10
 
 ### Improvements
