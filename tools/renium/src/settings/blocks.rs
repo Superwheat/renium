@@ -4155,6 +4155,24 @@ pub(crate) fn encode_again_cut(bytes: &[u8], block_rows: usize) -> Result<Option
     Ok(Some(written))
 }
 
+pub(crate) fn same_structure_frame(left: &[u8], right: &[u8]) -> bool {
+    let (Ok(left), Ok(right)) = (BlockStore::open(left), BlockStore::open(right)) else {
+        return false;
+    };
+    left.structure.digest == right.structure.digest
+        && left.bytes[left.structure.at..left.structure.at + left.structure.len]
+            == right.bytes[right.structure.at..right.structure.at + right.structure.len]
+}
+
+pub(crate) fn decode_rows_with_structure(
+    bytes: &[u8],
+    structure: &[SettingsBytecodeInstance],
+    rows: &[usize],
+) -> Result<Vec<SettingsBytecodeInstance>> {
+    let store = BlockStore::open(bytes)?;
+    rows_of(&store, structure, rows)
+}
+
 /// `property_edit::decode_rows` of a v12 file: the instances at `rows`, each
 /// as the whole decode gives it, and the id of every instance.
 pub(crate) fn decode_rows(

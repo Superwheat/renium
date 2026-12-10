@@ -52,7 +52,8 @@ impl BulkEdit {
 }
 
 pub(crate) struct BulkHybridDelta {
-    pub(crate) patch: EditorBulkPropertyPatch,
+    pub(crate) service: String,
+    pub(crate) patch: Option<EditorBulkPropertyPatch>,
     pub(crate) extra_desired_rows: Vec<usize>,
     pub(crate) extra_observed_rows: Vec<usize>,
     /// `(observed_row, property_name)` entries on rows materialized by the hybrid
@@ -558,9 +559,25 @@ fn diff_paired<'a>(
         );
         return Ok(BulkDiffOutcome::Fallback);
     }
-    let Some((patch, _)) = build(edits) else {
-        log_fallback(service, format_args!("hybrid patch below threshold"));
-        return Ok(BulkDiffOutcome::Fallback);
+    let edit_obs_rows = edits.iter().map(BulkEdit::row).collect::<Vec<_>>();
+    let patch = match build(edits) {
+        Some((patch, _)) => Some(patch),
+        None => {
+            bulk_handled_on_extra.clear();
+            for o in edit_obs_rows {
+                if !left_observed[o] {
+                    left_observed[o] = true;
+                    if let Some(d) = sides.desired_of(o) {
+                        left_desired.push(d);
+                    }
+                }
+            }
+            if left_desired.len().max(count(&left_observed)) > MAX_EXTRA_ROWS {
+                log_fallback(service, format_args!("hybrid delta rows exceed limit"));
+                return Ok(BulkDiffOutcome::Fallback);
+            }
+            None
+        }
     };
     let extra_observed_rows = (0..observed_rows.len())
         .filter(|o| left_observed[*o])
@@ -569,12 +586,13 @@ fn diff_paired<'a>(
         4,
         format_args!(
             "[renium] bulk diff hybrid ({service}): bulk_instances={} extra_des={} extra_obs={}",
-            patch.instance_count,
+            patch.as_ref().map_or(0, |patch| patch.instance_count),
             left_desired.len(),
             extra_observed_rows.len(),
         ),
     );
     Ok(BulkDiffOutcome::Hybrid(Box::new(BulkHybridDelta {
+        service: service.to_string(),
         patch,
         extra_desired_rows: left_desired,
         extra_observed_rows,
@@ -4048,6 +4066,35 @@ mod tests {
             diff_v12_bulk_plain_properties(&d_bytes, &nu_bytes, "Workspace").unwrap(),
             BulkDiffOutcome::Fallback
         ));
+
+        let mut terrain_d = d_doc.clone();
+        let mut terrain = SettingsBytecodeInstance::new(
+            "ter".into(),
+            "Terrain".into(),
+            "Terrain".into(),
+            Some(0),
+        );
+        terrain.properties.insert(
+            "SmoothGrid".into(),
+            json!({"_type": "BinaryString", "base64": "AQV4"}),
+        );
+        terrain_d.instances.push(terrain);
+        let mut terrain_o = terrain_d.clone();
+        let last = terrain_o.instances.len() - 1;
+        terrain_o.instances[last].properties.insert(
+            "SmoothGrid".into(),
+            json!({"_type": "BinaryString", "base64": "AQV5"}),
+        );
+        let td_bytes = encode_settings_bytecode(&terrain_d).unwrap();
+        let to_bytes = encode_settings_bytecode(&terrain_o).unwrap();
+        let BulkDiffOutcome::Hybrid(terrain_hybrid) =
+            diff_v12_bulk_plain_properties(&td_bytes, &to_bytes, "Workspace").unwrap()
+        else {
+            panic!("expected delta-only Hybrid outcome for Terrain-only edit");
+        };
+        assert!(terrain_hybrid.patch.is_none());
+        assert_eq!(terrain_hybrid.extra_desired_rows, vec![last]);
+        assert_eq!(terrain_hybrid.extra_observed_rows, vec![last]);
     }
 
     #[test]

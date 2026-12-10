@@ -569,9 +569,15 @@ pub(crate) struct EditorChangeSet {
     pub(crate) whole_instances: Vec<(String, EditorInstancePath)>,
     pub(crate) virtual_files: Option<Arc<VirtualStageFiles>>,
     pub(crate) capture_before_terrain: bool,
+    pub(crate) before_terrain_smooth: Option<Vec<u8>>,
 }
 
 impl EditorChangeSet {
+    pub(crate) fn known_before_terrain(&self) -> Option<&[u8]> {
+        (!self.capture_before_terrain)
+            .then_some(self.before_terrain_smooth.as_deref())
+            .flatten()
+    }
     pub(crate) fn services(&self) -> impl Iterator<Item = &str> {
         self.instance_changes
             .iter()

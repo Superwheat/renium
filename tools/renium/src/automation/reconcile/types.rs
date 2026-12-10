@@ -1358,7 +1358,7 @@ fn store_structure_changes(
     after: &[u8],
 ) -> Option<Vec<StructuralPathChange>> {
     let mut changes = Vec::new();
-    if before == after {
+    if before == after || crate::settings::bytecode::blocks::same_structure_frame(before, after) {
         return Some(changes);
     }
     let (before, after) = rayon::join(|| StoreTree::of(before), || StoreTree::of(after));
@@ -1986,6 +1986,7 @@ pub(crate) struct ReconcilePushPlan {
     pub(crate) bulk_property_paths: Vec<PathBuf>,
     pub(crate) extra_property_changes: Vec<EditorPropertyChange>,
     pub(crate) capture_before_terrain: bool,
+    pub(crate) before_terrain_smooth: Option<Vec<u8>>,
 }
 
 pub(crate) struct PreparedEditorSettingsChange {

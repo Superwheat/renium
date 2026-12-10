@@ -939,6 +939,7 @@ pub(crate) fn apply(
     bridge: &BridgeServer,
     summary: &mut Map<String, Value>,
     transaction_id: Option<&str>,
+    known_before_terrain: Option<&[u8]>,
 ) -> Result<NativeRootVerification> {
     let mut verified = NativeRootVerification::default();
     let Some(rows) = summary.remove("nativeRootWrites") else {
@@ -963,7 +964,7 @@ pub(crate) fn apply(
         Some(PreparedRootWrites::new(bridge, transaction_id, &writes)?)
     };
     #[cfg(not(any(windows, target_os = "macos")))]
-    let _ = mocked;
+    let _ = (mocked, known_before_terrain);
     for (write, text) in writes.into_iter().zip(texts) {
         #[cfg(test)]
         if record_test_write(&write) {
@@ -979,6 +980,7 @@ pub(crate) fn apply(
             prepared
                 .as_mut()
                 .context("Native target batch is unavailable; retry the push")?,
+            known_before_terrain,
         )? {
             verified.before_terrain_grids = Some(before);
         }
@@ -1145,6 +1147,7 @@ fn apply_write(
     write: &RootWrite,
     text: &str,
     prepared: &mut PreparedRootWrites,
+    known_before_terrain: Option<&[u8]>,
 ) -> Result<Option<Value>> {
     use crate::studio::bridge::BridgeTarget;
     let started = std::time::Instant::now();
@@ -1301,7 +1304,7 @@ fn apply_write(
     }
     let state = |finish: bool, changed: bool, terrain_baseline: Option<String>| {
         let mut params = serde_json::json!({"transactionId":transaction_id, "nativeRootWrite":write.index, "finishNativeRootWrite":finish, "nativeRootChanged":changed, "nativeTerrainBaseline":terrain_baseline});
-        if !finish && is_terrain {
+        if !finish && is_terrain && known_before_terrain.is_none() {
             params["captureTerrainPayload"] = Value::Bool(true);
         }
         bridge.call_for_runtime_with_timeout(
@@ -1349,7 +1352,10 @@ fn apply_write(
                     .as_str()
                     .context("Studio omitted the Terrain baseline")?,
             )?;
-            let removed = match (before_smooth_raw.as_deref(), smooth.as_deref()) {
+            let removed = match (
+                before_smooth_raw.as_deref().or(known_before_terrain),
+                smooth.as_deref(),
+            ) {
                 (Some(before_bytes), Some(target_bytes)) => {
                     removed_smooth_grid_chunks(before_bytes, target_bytes)
                         .ok()

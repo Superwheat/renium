@@ -166,9 +166,10 @@ pub(crate) fn prepare_project_replacement_with_bulk(
                     crate::settings::bytecode::blocks::bulk_diff::BulkDiffOutcome::Hybrid(
                         hybrid,
                     ) => {
-                        let patch_instances = hybrid.patch.instance_count;
-                        let patch_fields = hybrid.patch.field_count;
-                        let patch_nodes = hybrid.patch.nodes.len();
+                        let (patch_instances, patch_fields, patch_nodes) = hybrid
+                            .patch
+                            .as_ref()
+                            .map_or((0, 0, 0), |p| (p.instance_count, p.field_count, p.nodes.len()));
                         let extra_count =
                             hybrid.extra_desired_rows.len() + hybrid.extra_observed_rows.len();
                         let patch = hybrid.patch.clone();
@@ -184,13 +185,21 @@ pub(crate) fn prepare_project_replacement_with_bulk(
                                 ),
                                 bulk_started,
                             );
-                            bulk_patches
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                .insert(path.clone(), patch);
+                            let has_patch = patch.is_some();
+                            if let Some(patch) = patch {
+                                bulk_patches
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                    .insert(path.clone(), patch);
+                            }
                             if settings_documents_equivalent(&prepared.current, &prepared.previous)
                             {
-                                return Ok((path.clone(), PreparedSlot::Bulk));
+                                let slot = if has_patch {
+                                    PreparedSlot::Bulk
+                                } else {
+                                    PreparedSlot::Unchanged
+                                };
+                                return Ok((path.clone(), slot));
                             }
                             return Ok((path.clone(), PreparedSlot::Prepared(prepared)));
                         }
@@ -524,10 +533,10 @@ pub(super) fn prepare_hybrid_bulk_delta(
     hybrid: crate::settings::bytecode::blocks::bulk_diff::BulkHybridDelta,
     has_changed_sources: bool,
 ) -> Result<Option<PreparedEditorSettingsChange>> {
-    use crate::settings::bytecode::property_edit::decode_rows;
+    use crate::settings::bytecode::blocks::decode_rows_with_structure;
     use crate::settings::equivalence::inherit_workspace_viewport_reference;
 
-    let service = hybrid.patch.service.clone();
+    let service = hybrid.service.clone();
     let des_count = hybrid.desired_skeleton.len();
     let obs_count = hybrid.observed_skeleton.len();
     if des_count == 0 || obs_count == 0 || hybrid.obs_to_des.len() != obs_count {
@@ -638,10 +647,10 @@ pub(super) fn prepare_hybrid_bulk_delta(
     }
 
     let (des_decoded, obs_decoded) = rayon::join(
-        || decode_rows(desired_bytes, &read_des_indices),
-        || decode_rows(observed_bytes, &read_obs_indices),
+        || decode_rows_with_structure(desired_bytes, &hybrid.desired_skeleton, &read_des_indices),
+        || decode_rows_with_structure(observed_bytes, &hybrid.observed_skeleton, &read_obs_indices),
     );
-    let (Ok((des_rows, _)), Ok((obs_rows, _))) = (des_decoded, obs_decoded) else {
+    let (Ok(des_rows), Ok(obs_rows)) = (des_decoded, obs_decoded) else {
         crate::app::output::log_global(
             4,
             format_args!("[renium] hybrid prepare fallback ({service}): row decode failed"),
@@ -664,35 +673,52 @@ pub(super) fn prepare_hybrid_bulk_delta(
         false,
     )?;
 
-    let mut used_ids: HashSet<String> = current
-        .instances
-        .iter()
-        .map(|inst| inst.settings_id.clone())
-        .collect();
-    let mut id_remap: HashMap<String, String> = HashMap::with_capacity(obs_count);
+    let mut used_ids: Option<HashSet<String>> = None;
+    let mut id_remap: HashMap<String, String> = HashMap::new();
     for (o_idx, inst) in previous.instances.iter_mut().enumerate() {
-        let old_id = inst.settings_id.clone();
-        if let Some(d_idx) = hybrid.obs_to_des[o_idx] {
-            inst.settings_id
-                .clone_from(&current.instances[d_idx].settings_id);
+        let new_id = if let Some(d_idx) = hybrid.obs_to_des[o_idx] {
+            if inst.settings_id == current.instances[d_idx].settings_id {
+                continue;
+            }
+            current.instances[d_idx].settings_id.clone()
         } else {
-            if used_ids.contains(&inst.settings_id) {
+            let used = used_ids.get_or_insert_with(|| {
+                current
+                    .instances
+                    .iter()
+                    .map(|inst| inst.settings_id.clone())
+                    .collect()
+            });
+            if used.contains(&inst.settings_id) {
                 let mut suffix = o_idx;
                 let fresh = loop {
                     let candidate = format!("hybrid-obs-{suffix}");
-                    if !used_ids.contains(&candidate) {
+                    if !used.contains(&candidate) {
                         break candidate;
                     }
                     suffix += 1;
                 };
-                inst.settings_id = fresh;
+                used.insert(fresh.clone());
+                fresh
+            } else {
+                used.insert(inst.settings_id.clone());
+                continue;
             }
-            used_ids.insert(inst.settings_id.clone());
-        }
-        id_remap.insert(old_id, inst.settings_id.clone());
+        };
+        let old_id = std::mem::replace(&mut inst.settings_id, new_id.clone());
+        id_remap.insert(old_id, new_id);
     }
-    let root_service = previous.instances[0].class_name.clone();
-    crate::settings::equivalence::remap_rows(&mut previous, 0..obs_count, &id_remap, &root_service);
+    if !id_remap.is_empty() {
+        let root_service = previous.instances[0].class_name.clone();
+        for &o_idx in &read_obs_indices {
+            crate::settings::equivalence::remap_rows(
+                &mut previous,
+                o_idx..o_idx + 1,
+                &id_remap,
+                &root_service,
+            );
+        }
+    }
     for (o_idx, prop_name) in &hybrid.bulk_handled_on_extra {
         if let Some(d_idx) = hybrid.obs_to_des[*o_idx] {
             match current.instances[d_idx].properties.get(prop_name).cloned() {
@@ -768,9 +794,40 @@ fn sparse_document(
         }
         document.instances[*index] = row;
     }
-    crate::settings::equivalence::stabilize_settings_reference_ids(&mut document);
-    if !as_stored {
-        canonicalize_settings_property_names(&mut document)?;
+    fn has_ref(value: &Value) -> bool {
+        match value {
+            Value::Object(map) => {
+                map.get("_type").and_then(Value::as_str) == Some("Ref") || map.values().any(has_ref)
+            }
+            Value::Array(items) => items.iter().any(has_ref),
+            _ => false,
+        }
+    }
+    let ids = read
+        .iter()
+        .any(|&i| {
+            let r = &document.instances[i];
+            r.properties
+                .values()
+                .chain(r.attributes.values())
+                .any(has_ref)
+        })
+        .then(|| {
+            document
+                .instances
+                .iter()
+                .map(|i| i.settings_id.clone())
+                .collect::<Vec<_>>()
+        });
+    for &index in read {
+        if let Some(ids) = &ids {
+            crate::settings::equivalence::stabilize_rows(&mut document, index..index + 1, ids);
+        }
+        if !as_stored {
+            crate::settings::equivalence::canonicalize_instances(
+                &mut document.instances[index..index + 1],
+            )?;
+        }
     }
     Ok(document)
 }

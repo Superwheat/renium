@@ -575,6 +575,7 @@ fn collect_delta_bulk_differences(
     });
     let mut non_bulk_project = project.clone();
     let mut non_bulk_studio = studio.clone();
+    let mut handled_diffs = Vec::new();
     for path in &paths {
         let is_store = path
             .file_name()
@@ -629,12 +630,15 @@ fn collect_delta_bulk_differences(
                         4,
                         format_args!(
                             "[renium] delta bulk route ({service_name}): hybrid bulk_instances={} delta={has_delta}",
-                            patch.instance_count
+                            patch.as_ref().map_or(0, |patch| patch.instance_count)
                         ),
                     );
-                    bulk_patches.insert(path.clone(), patch);
+                    if let Some(patch) = patch {
+                        bulk_patches.insert(path.clone(), patch);
+                    }
                     if has_delta {
                         prepared_settings.insert(path.clone(), prepared);
+                        handled_diffs.push(path.clone());
                     }
                     non_bulk_project.entries.remove(path);
                     non_bulk_studio.entries.remove(path);
@@ -664,6 +668,7 @@ fn collect_delta_bulk_differences(
         stores_read == StoresRead::ChangedOfBoth,
     )?;
     diffs.extend(bulk_patches.keys().cloned());
+    diffs.extend(handled_diffs);
     Ok(diffs)
 }
 

@@ -124,6 +124,7 @@ fn malformed_batches_fall_back_before_apply_write() -> Result<()> {
             &write,
             &write.text()?,
             &mut prepared,
+            None,
         )?;
         assert_eq!(fixture.native.borrow().writes, 1);
         let calls = fixture.requests.lock().unwrap();
@@ -161,6 +162,7 @@ fn apply_write_checks_batch_identity_before_property_or_terrain_fences() -> Resu
                 &write,
                 &write.text()?,
                 &mut prepared,
+                None,
             );
             if identity == "original-instance" {
                 result?;

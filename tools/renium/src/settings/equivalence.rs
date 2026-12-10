@@ -10000,22 +10000,21 @@ pub(crate) fn saved_field_differences(
     let studio_by_id = studio
         .instances
         .iter()
+        .filter(|instance| !crate::settings::held::stands_unchanged(&instance.properties))
         .map(|instance| (instance.settings_id.as_str(), instance))
-        .collect::<HashMap<_, _>>();
-    let mut sibling_counts: HashMap<(Option<usize>, &str), usize> = HashMap::new();
-    for instance in &files.instances {
-        *sibling_counts
-            .entry((instance.parent_index, instance.name.as_str()))
-            .or_default() += 1;
+        .collect::<AHashMap<_, _>>();
+    if studio_by_id.is_empty() {
+        return Vec::new();
     }
+    let mut sibling_counts: Option<AHashMap<(Option<usize>, &str), usize>> = None;
     let mut differences = Vec::new();
     for instance in &files.instances {
+        if crate::settings::held::stands_unchanged(&instance.properties) {
+            continue;
+        }
         let Some(observed) = studio_by_id.get(instance.settings_id.as_str()) else {
             continue;
         };
-        if crate::settings::held::stands_unchanged(&observed.properties) {
-            continue;
-        }
         let class_name = &instance.class_name;
         let mut path = None;
         for (name, value) in &instance.properties {
@@ -10030,13 +10029,22 @@ pub(crate) fn saved_field_differences(
             ) {
                 continue;
             }
+            let counts = sibling_counts.get_or_insert_with(|| {
+                let mut counts = AHashMap::with_capacity(files.instances.len());
+                for inst in &files.instances {
+                    *counts
+                        .entry((inst.parent_index, inst.name.as_str()))
+                        .or_default() += 1;
+                }
+                counts
+            });
             let (segments, ambiguous) = path
                 .get_or_insert_with(|| {
                     let mut segments = Vec::new();
                     let mut ambiguous = false;
                     let mut cursor = Some(instance);
                     while let Some(current) = cursor {
-                        ambiguous |= sibling_counts
+                        ambiguous |= counts
                             .get(&(current.parent_index, current.name.as_str()))
                             .is_some_and(|count| *count > 1);
                         segments.push(current.name.clone());

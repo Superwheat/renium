@@ -450,6 +450,9 @@ pub(crate) fn amend_reconciled_changes(
         .bulk_property_patches
         .append(&mut plan.bulk_property_patches);
     changes.capture_before_terrain |= plan.capture_before_terrain;
+    if changes.before_terrain_smooth.is_none() {
+        changes.before_terrain_smooth = plan.before_terrain_smooth.take();
+    }
     Ok(())
 }
 
@@ -517,6 +520,20 @@ pub(crate) fn reconciliation_push_plan_for_paths_with_prepared_settings(
             .is_some_and(is_service_settings_file_name)
         {
             if let Some(prepared) = prepared_settings.get(&path) {
+                if plan.before_terrain_smooth.is_none() {
+                    plan.before_terrain_smooth = prepared.previous.instances.iter().find_map(|i| {
+                        (i.class_name == "Terrain"
+                            && !crate::settings::held::stands_unchanged(&i.properties))
+                        .then(|| i.properties.get("SmoothGrid"))
+                        .flatten()
+                        .and_then(|v| {
+                            base64::decode(
+                                crate::settings::held::resolve(v).get("base64")?.as_str()?,
+                            )
+                            .ok()
+                        })
+                    });
+                }
                 let targets_before = plan.target_settings_ids.len();
                 let phase = Instant::now();
                 append_aligned_settings_push_plan(
