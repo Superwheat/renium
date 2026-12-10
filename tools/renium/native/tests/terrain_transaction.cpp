@@ -359,4 +359,83 @@ int main() {
     newer.playbackOffset = 0x168;
     check(renium_history::SameHookBinding(older, newer));
     renium_history::installed = savedBinding;
+
+    // Target SmoothGrid containing all-zero chunks (left by FillBlock(..., Air)):
+    // post-clear accepts cleared all-zero chunks and pruned readbacks, while
+    // BuildWriteDelta treats non-empty -> all-zero as chunk removal.
+    auto emptyCells = std::make_unique<renium_terrain::Cells>();
+    emptyCells->fill(0);
+    auto rockCells = std::make_unique<renium_terrain::Cells>();
+    rockCells->fill(0);
+    (*rockCells)[0] = 5; (*rockCells)[1] = 255;
+    std::string gKeepWithEmpty("\1\5", 2);
+    {
+        renium_terrain::Coordinate prev{};
+        auto c0 = std::make_unique<renium_terrain::Cells>();
+        c0->fill(0);
+        (*c0)[0] = 1; (*c0)[1] = 255;
+        renium_terrain::Append(gKeepWithEmpty, {0, 0, 0}, prev, renium_terrain::Encode(*c0));
+        renium_terrain::Append(gKeepWithEmpty, {1, 0, 0}, prev, renium_terrain::Encode(*emptyCells));
+    }
+    std::string gKeepWithRock("\1\5", 2);
+    {
+        renium_terrain::Coordinate prev{};
+        auto c0 = std::make_unique<renium_terrain::Cells>();
+        c0->fill(0);
+        (*c0)[0] = 1; (*c0)[1] = 255;
+        renium_terrain::Append(gKeepWithRock, {0, 0, 0}, prev, renium_terrain::Encode(*c0));
+        renium_terrain::Append(gKeepWithRock, {1, 0, 0}, prev, renium_terrain::Encode(*rockCells));
+    }
+    check(renium_terrain::EqualVoxels(gOne, gKeepWithEmpty));
+    check(!renium_terrain::EqualVoxels(gKeepWithRock, gKeepWithEmpty));
+    bool hasRemovedEmpty = false;
+    check(renium_terrain::BuildWriteDelta(gKeepWithRock, gKeepWithEmpty, &hasRemovedEmpty).empty());
+    check(hasRemovedEmpty);
+    check(renium_terrain::CheckPostClear(gKeepWithRock, gKeepWithEmpty, gKeepWithEmpty));
+    check(renium_terrain::CheckPostClear(gKeepWithRock, gOne, gKeepWithEmpty));
+
+    // Simulate Studio pruning all-zero chunks when SmoothGrid is written:
+    // Apply must accept the pruned readback instead of throwing 0xE404.
+    auto pruningSet = +[](void* obj, void* target, const std::string* value) {
+        auto& st = *static_cast<Terrain*>(target);
+        const auto member = static_cast<FakeProp*>(obj)->member;
+        if (member == &Terrain::smooth) {
+            std::string pruned("\1\5", 2);
+            renium_terrain::Coordinate prev{};
+            for (const auto& [coord, raw] : renium_terrain::Index(*value)) {
+                if (!renium_terrain::IsEmptyChunk(raw)) {
+                    renium_terrain::Append(pruned, coord, prev, raw);
+                }
+            }
+            st.smooth = pruned;
+            st.acquisition = "Legacy";
+        } else {
+            Set(&static_cast<FakeProp*>(obj)->member, target, value);
+        }
+    };
+    const auto savedSmoothSetter = smoothTable.setter;
+    smoothTable.setter = reinterpret_cast<std::uintptr_t>(pruningSet);
+    terrain.smooth = gKeepWithRock;
+    terrain.physics = "rock physics";
+    renium_history::registrations.emplace(token, renium_history::Registration{
+        &history, modelAddr, weak, {}, {}, false, {}});
+    const auto p5 = renium_terrain::Apply(&terrain, model, modelAddr, makePayload({}, 4, "", ""), readMem);
+    const auto prunedWrite = renium_terrain::Apply(
+        &terrain, model, modelAddr, makePayload(p5.fingerprint, 3, gKeepWithEmpty, "air physics"), readMem);
+    check(prunedWrite.changed && terrain.smooth == gOne && terrain.physics == "air physics");
+    renium_history::ReniumHistoryFinish(&history, &token, 1, &options);
+
+    // Post-clear path when FillRegion(..., Air) leaves all-zero chunks in Studio.
+    terrain.smooth = gKeepWithRock;
+    terrain.physics = "rock physics";
+    renium_history::registrations.emplace(token, renium_history::Registration{
+        &history, modelAddr, weak, {}, {}, false, {}});
+    const auto p6 = renium_terrain::Apply(&terrain, model, modelAddr, makePayload({}, 4, "", ""), readMem);
+    renium_terrain::Apply(&terrain, model, modelAddr, makePayload(p6.fingerprint, 8, "", ""), readMem);
+    terrain.smooth = gKeepWithEmpty;
+    const auto postClearEmpty = renium_terrain::Apply(
+        &terrain, model, modelAddr, makePayload({}, 16 | 3, gKeepWithEmpty, "air physics"), readMem);
+    check(postClearEmpty.changed && terrain.smooth == gKeepWithEmpty && terrain.physics == "air physics");
+    renium_history::ReniumHistoryFinish(&history, &token, 1, &options);
+    smoothTable.setter = savedSmoothSetter;
 }

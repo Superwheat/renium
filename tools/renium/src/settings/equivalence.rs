@@ -8599,6 +8599,10 @@ fn reconciliation_maps_equal_with_ids(
             Some(other)
                 if hulls_match(name, value, other)
                     && geometry_sources_equal(class_name, left, right) => {}
+            Some(other)
+                if class_name == "Terrain"
+                    && name == "SmoothGrid"
+                    && terrain_grids_match(value, other) => {}
             Some(_)
                 if name == "PhysicsGrid"
                     && terrain_physics_caches_match(class_name, left, right) => {}
@@ -8627,8 +8631,19 @@ fn reconciliation_maps_equal_with_ids(
     })
 }
 
+/// Whether two SmoothGrid values hold the same voxels.
+fn terrain_grids_match(left: &Value, right: &Value) -> bool {
+    let grid = |value: &Value| {
+        let value = crate::settings::held::resolve(value);
+        base64::decode(value.get("base64")?.as_str()?).ok()
+    };
+    left == right
+        || matches!((grid(left), grid(right)), (Some(left), Some(right))
+            if crate::editor::native_roots::smooth_grids_match(&left, &right))
+}
+
 /// Studio rebuilds Terrain's collision cache after loading voxels. Preserve
-/// the stored cache only when both records carry exactly the same voxel grid;
+/// the stored cache only when both records carry the same voxel grid;
 /// absent grids and property-only comparisons provide no such proof.
 pub(crate) fn terrain_physics_caches_match(
     class_name: &str,
@@ -8643,7 +8658,8 @@ pub(crate) fn terrain_physics_caches_match(
     class_name == "Terrain"
         && left
             .get("SmoothGrid")
-            .is_some_and(|grid| binary(grid) && right.get("SmoothGrid") == Some(grid))
+            .zip(right.get("SmoothGrid"))
+            .is_some_and(|(grid, other)| binary(grid) && terrain_grids_match(grid, other))
         && left.get("PhysicsGrid").is_some_and(binary)
         && right.get("PhysicsGrid").is_some_and(binary)
 }

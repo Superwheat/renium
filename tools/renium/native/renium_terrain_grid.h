@@ -175,12 +175,54 @@ inline std::string Rollback(std::string_view before, std::string_view written, s
     return output;
 }
 
+inline bool IsEmptyChunk(std::string_view raw) {
+    if (raw.empty()) return true;
+    Reader reader(raw);
+    std::size_t cell = 0;
+    while (cell < 32768) {
+        const auto tag = reader.Byte();
+        const auto material = static_cast<unsigned char>(tag & 63);
+        const auto solid = static_cast<unsigned char>((tag & 64) ? reader.Byte() : (material ? 255 : 0));
+        unsigned char liquid = 0;
+        std::size_t count = 1;
+        if (tag & 128) {
+            const auto repeat = reader.Byte();
+            if (repeat) count += repeat;
+            else liquid = reader.Byte();
+        }
+        if (count > 32768 - cell) throw std::runtime_error("Terrain run exceeds its chunk");
+        if (material != 0 || solid != 0 || liquid != 0) return false;
+        cell += count;
+    }
+    return reader.Done();
+}
+
+inline bool EqualVoxels(std::string_view a, std::string_view b) {
+    if (a == b) return true;
+    const auto left = Index(a), right = Index(b);
+    auto match = [](const Chunks& first, const Chunks& second) {
+        for (const auto& [coordinate, raw] : first) {
+            if (IsEmptyChunk(raw)) continue;
+            const auto other = Find(second, coordinate);
+            if (other == raw) continue;
+            if (IsEmptyChunk(other)) return false;
+            auto cells = std::make_unique<std::array<Cells, 2>>();
+            Decode(raw, (*cells)[0]);
+            Decode(other, (*cells)[1]);
+            if ((*cells)[0] != (*cells)[1]) return false;
+        }
+        return true;
+    };
+    return match(left, right) && match(right, left);
+}
+
 inline std::string BuildWriteDelta(std::string_view before, std::string_view target, bool* hasRemoved) {
     const auto old = Index(before), desired = Index(target);
     bool removed = false;
     for (const auto& [coordinate, raw] : old) {
-        (void)raw;
-        if (desired.find(coordinate) == desired.end()) {
+        if (IsEmptyChunk(raw)) continue;
+        const auto found = desired.find(coordinate);
+        if (found == desired.end() || IsEmptyChunk(found->second)) {
             removed = true;
             break;
         }
@@ -190,7 +232,9 @@ inline std::string BuildWriteDelta(std::string_view before, std::string_view tar
     std::string output;
     Coordinate previous{};
     for (const auto& [coordinate, raw] : desired) {
-        if (Find(old, coordinate) == raw) continue;
+        const auto prior = Find(old, coordinate);
+        if (prior == raw) continue;
+        if (IsEmptyChunk(raw) && IsEmptyChunk(prior)) continue;
         if (output.empty()) output.assign("\1\5", 2);
         Append(output, coordinate, previous, raw);
     }
@@ -200,11 +244,13 @@ inline std::string BuildWriteDelta(std::string_view before, std::string_view tar
 inline bool CheckPostClear(std::string_view original, std::string_view current, std::string_view target) {
     const auto orig = Index(original), now = Index(current), desired = Index(target);
     for (const auto& [coordinate, raw] : now) {
-        if (Find(orig, coordinate) != raw) return false;
+        if (Find(orig, coordinate) == raw) continue;
+        if (IsEmptyChunk(raw) && IsEmptyChunk(Find(desired, coordinate))) continue;
+        return false;
     }
     for (const auto& [coordinate, raw] : orig) {
-        (void)raw;
-        if (now.find(coordinate) == now.end() && desired.find(coordinate) != desired.end())
+        if (IsEmptyChunk(raw)) continue;
+        if (IsEmptyChunk(Find(now, coordinate)) && !IsEmptyChunk(Find(desired, coordinate)))
             return false;
     }
     return true;

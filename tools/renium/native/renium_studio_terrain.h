@@ -74,7 +74,7 @@ struct Write {
             throw std::runtime_error("Studio did not restore Terrain acquisition metadata");
     }
     void ReplaceSmooth(const std::string& current, const std::string& value) const {
-        if (current == value) return;
+        if (EqualVoxels(current, value)) return;
         // Loading SmoothGrid stamps AcquisitionMethod=Legacy. Grid transfer
         // must preserve that separate saved field, including during rollback.
         const auto method = Get(acquisition, terrain);
@@ -84,7 +84,7 @@ struct Write {
                 const auto delta = BuildWriteDelta(current, value, &hasRemoved);
                 if (!hasRemoved && !delta.empty()) {
                     Set(smooth, terrain, delta);
-                    if (Get(smooth, terrain) == value) {
+                    if (EqualVoxels(Get(smooth, terrain), value)) {
                         RestoreAcquisition(method);
                         return;
                     }
@@ -129,7 +129,7 @@ struct Write {
         if (currentSmooth == writtenSmooth && (beforeSmooth != writtenSmooth || currentPhysics == writtenPhysics)
             && currentPhysics != beforePhysics)
             Set(physics, terrain, beforePhysics);
-        if (Get(smooth, terrain) != restored)
+        if (!EqualVoxels(Get(smooth, terrain), restored))
             throw std::runtime_error("Studio did not restore the Terrain voxel grid");
     }
 };
@@ -204,7 +204,7 @@ static Result Apply(void* terrain, std::shared_ptr<void> owner, std::uintptr_t m
         try {
             renium_history::SuppressionGuard suppressHistory(history);
             renium_terrain_observation::OwnWrite own(terrain);
-            if ((flags & 1) && currentSmooth != smooth) {
+            if ((flags & 1) && !EqualVoxels(currentSmooth, smooth)) {
                 prepared->ReplaceSmooth(currentSmooth, smooth);
             }
             prepared->writtenSmooth = Get(prepared->smooth, terrain);
@@ -215,7 +215,7 @@ static Result Apply(void* terrain, std::shared_ptr<void> owner, std::uintptr_t m
             prepared->writtenPhysics = Get(prepared->physics, terrain);
             throw;
         }
-        if (((flags & 1) && prepared->writtenSmooth != smooth) || ((flags & 2) && prepared->writtenPhysics != physics))
+        if (((flags & 1) && !EqualVoxels(prepared->writtenSmooth, smooth)) || ((flags & 2) && prepared->writtenPhysics != physics))
             throw std::runtime_error("Studio did not accept the complete Terrain voxel grid");
         prepared->restorePhysicsOnCommit = (prepared->beforeSmooth != prepared->writtenSmooth) && (flags & 2) != 0;
         {
@@ -247,7 +247,7 @@ static Result Apply(void* terrain, std::shared_ptr<void> owner, std::uintptr_t m
         found->second.preparedTerrain = write;
         return {false, fingerprint};
     }
-    const bool changeSmooth = (flags & 1) && write->beforeSmooth != smooth;
+    const bool changeSmooth = (flags & 1) && !EqualVoxels(write->beforeSmooth, smooth);
     const bool changePhysics = (flags & 2) && write->beforePhysics != physics;
     if (!changeSmooth && !changePhysics) return {false, fingerprint};
     write->writtenSmooth = write->beforeSmooth; write->writtenPhysics = write->beforePhysics;
@@ -278,7 +278,7 @@ static Result Apply(void* terrain, std::shared_ptr<void> owner, std::uintptr_t m
         write->writtenSmooth = Get(write->smooth, terrain); write->writtenPhysics = Get(write->physics, terrain);
         throw;
     }
-    if (((flags & 1) && write->writtenSmooth != smooth) || ((flags & 2) && write->writtenPhysics != physics))
+    if (((flags & 1) && !EqualVoxels(write->writtenSmooth, smooth)) || ((flags & 2) && write->writtenPhysics != physics))
         throw std::runtime_error("Studio did not accept the complete Terrain voxel grid");
     write->restorePhysicsOnCommit = changeSmooth && (flags & 2) != 0;
     {

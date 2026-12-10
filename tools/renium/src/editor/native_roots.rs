@@ -1062,14 +1062,44 @@ pub(crate) fn smooth_grid_chunks(
     Ok(chunks)
 }
 
+/// A chunk whose cells all hold no material, occupancy or water. Studio
+/// drops such a chunk from a grid it loads.
+fn air_chunk(raw: &[u8]) -> bool {
+    let mut bytes = raw.iter();
+    while let Some(tag) = bytes.next() {
+        if tag & 63 != 0 || (tag & 64 != 0 && bytes.next() != Some(&0)) {
+            return false;
+        }
+        // A run length of zero is followed by the cell's water level.
+        if tag & 128 != 0 && bytes.next() == Some(&0) && bytes.next() != Some(&0) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether two grids hold the same voxels: the same chunks, those of air
+/// alone aside.
+pub(crate) fn smooth_grids_match(left: &[u8], right: &[u8]) -> bool {
+    let solid = |grid| {
+        smooth_grid_chunks(grid).map(|mut chunks| {
+            chunks.retain(|_, raw| !air_chunk(raw));
+            chunks
+        })
+    };
+    left == right || matches!((solid(left), solid(right)), (Ok(left), Ok(right)) if left == right)
+}
+
 #[cfg(any(windows, target_os = "macos", test))]
 fn removed_smooth_grid_chunks(before: &[u8], target: &[u8]) -> Result<Vec<[i32; 3]>> {
     let old = smooth_grid_chunks(before)?;
     let desired = smooth_grid_chunks(target)?;
     Ok(old
-        .keys()
-        .filter(|coord| !desired.contains_key(*coord))
-        .copied()
+        .iter()
+        .filter(|(coord, raw)| {
+            !air_chunk(raw) && desired.get(*coord).is_none_or(|raw| air_chunk(raw))
+        })
+        .map(|(coord, _)| *coord)
         .collect())
 }
 
@@ -2013,5 +2043,31 @@ mod tests {
         ] {
             assert!(prepared_targets(json!({"nativeRootTargets":bad}), &writes).is_err());
         }
+    }
+
+    #[test]
+    fn grids_match_but_for_chunks_of_air_alone() {
+        // A chunk is its coordinate's twelve bytes and 128 runs of 256 cells.
+        let chunk = |x: u8, material: u8| {
+            let mut bytes = vec![0; 12];
+            bytes[9] = x;
+            bytes.extend([material | 128, 255].repeat(128));
+            bytes
+        };
+        let grid = |chunks: &[Vec<u8>]| [&[1, 5][..], &chunks.concat()].concat();
+        let rock = grid(&[chunk(0, 1), chunk(1, 5)]);
+        let air = grid(&[chunk(0, 1), chunk(1, 0)]);
+        let pruned = grid(&[chunk(0, 1)]);
+        assert!(smooth_grids_match(&air, &pruned) && smooth_grids_match(&pruned, &air));
+        assert!(!smooth_grids_match(&rock, &air));
+        assert_eq!(
+            removed_smooth_grid_chunks(&rock, &air).unwrap(),
+            vec![[1, 0, 0]]
+        );
+        assert!(
+            removed_smooth_grid_chunks(&air, &pruned)
+                .unwrap()
+                .is_empty()
+        );
     }
 }
