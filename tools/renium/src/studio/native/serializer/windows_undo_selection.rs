@@ -30,7 +30,7 @@ fn bound_func_descriptor_vtable(image: &PeImage<'_>, expected: &str) -> Result<u
     let arity_pos = expected
         .rfind('$')
         .context("BoundFuncDesc RTTI is missing arity token")?;
-    let prefix = expected[..arity_pos].as_bytes();
+    let prefix = &expected.as_bytes()[..arity_pos];
     let names = memmem::find_iter(image.bytes, prefix)
         .filter(|&offset| {
             image

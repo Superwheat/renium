@@ -467,7 +467,7 @@ fn analyze_dispatch(
 fn is_itanium_sub_id(bytes: &[u8]) -> bool {
     bytes
         .iter()
-        .all(|b| b.is_ascii_digit() || matches!(b, b'A'..=b'Z'))
+        .all(|b| b.is_ascii_digit() || b.is_ascii_uppercase())
 }
 
 fn is_itanium_error_type(middle: &str, prefix: &str) -> bool {
