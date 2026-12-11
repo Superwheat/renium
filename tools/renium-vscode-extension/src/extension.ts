@@ -296,6 +296,7 @@ type SourcemapCache = {
 
 const CLI_BINARY = reniumBinaryName();
 const DEFAULT_COMMAND_TIMEOUT_MS = 30 * 60 * 1000;
+const UPDATE_RECHECK_INTERVAL_MS = 6 * 60 * 60 * 1000;
 const MAX_COMMAND_TIMEOUT_MS = 30 * 60 * 1000;
 
 function safePlaceFileName(name: string, format: RobloxPlaceFormat): string {
@@ -2507,7 +2508,8 @@ class RobloxSyncController {
     }
   }
 
-  public scheduleAutomaticUpdateCheck(): void {
+  // A window can stay open for days, so the check repeats for as long as it does.
+  public scheduleAutomaticUpdateCheck(delayMs = 1500): void {
     if (this.updateCheckTimer) {
       clearTimeout(this.updateCheckTimer);
       this.updateCheckTimer = undefined;
@@ -2524,8 +2526,9 @@ class RobloxSyncController {
         } catch (error) {
           this.output.appendLine(`[renium] update check skipped: ${error instanceof Error ? error.message : String(error)}`);
         }
+        this.scheduleAutomaticUpdateCheck(UPDATE_RECHECK_INTERVAL_MS);
       })();
-    }, 1500);
+    }, delayMs);
   }
 
   public async checkForUpdates(): Promise<void> {
@@ -2543,6 +2546,7 @@ class RobloxSyncController {
     } catch (error) {
       vscode.window.showErrorMessage(`Could not check for Renium updates. ${error instanceof Error ? error.message : String(error)}`);
     }
+    this.scheduleAutomaticUpdateCheck(UPDATE_RECHECK_INTERVAL_MS);
   }
 
   public async repairInstallation(): Promise<void> {

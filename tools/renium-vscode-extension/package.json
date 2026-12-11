@@ -576,7 +576,7 @@
         "renium.automaticUpdateChecks": {
           "type": "boolean",
           "default": true,
-          "description": "Check GitHub Releases when the editor opens and offer to install matching Renium extension and Studio plugin updates."
+          "description": "Check GitHub Releases when the editor opens and every six hours after, and offer to install matching Renium extension and Studio plugin updates."
         },
         "renium.localPlaceUpdateBehavior": {
           "type": "string",
