@@ -182,6 +182,44 @@ test("stores a valid bundle under its report ID and answers with that ID", async
   assert.deepEqual(quota.calls, [{ bytes: body.bytes }]);
 });
 
+test("announces a stored report to NOTIFY_URL, and stores it all the same when the notice fails", async () => {
+  const realFetch = globalThis.fetch;
+  const notices = [];
+  try {
+    for (const failing of [false, true]) {
+      globalThis.fetch = async (url, init) => {
+        notices.push({ url, body: JSON.parse(init.body) });
+        if (failing) {
+          throw new Error("unreachable");
+        }
+        return new Response("", { status: 202 });
+      };
+      const { env, objects } = fakeEnv();
+      env.NOTIFY_URL = "https://hooks.test/report";
+      const pending = [];
+      const request = new Request("https://reports.test/v1/reports", {
+        method: "POST",
+        body: bundle(),
+        headers: { "content-type": "application/zip", ...CLIENT, "x-renium-report-id": ID },
+      });
+      const response = await worker.fetch(request, env, { waitUntil: (promise) => pending.push(promise) });
+      assert.equal(response.status, 201);
+      assert.equal(pending.length, 1);
+      await pending[0];
+      assert.ok(objects.get(objectKey(ID)));
+    }
+    const notice = { url: "https://hooks.test/report", body: { reportId: ID, version: "0.4.9", os: "windows" } };
+    assert.deepEqual(notices, [notice, notice]);
+
+    globalThis.fetch = async () => assert.fail("a refused upload must not be announced");
+    const refused = fakeEnv();
+    refused.env.NOTIFY_URL = "https://hooks.test/report";
+    assert.equal((await post(refused.env, "not a zip")).status, 400);
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});
+
 test("refuses a second upload of the same ID, also when two uploads race past the head check", async () => {
   const { env } = fakeEnv();
   assert.equal((await post(env, bundle())).status, 201);

@@ -49,14 +49,14 @@ const ENTRY_NAME = /^[A-Za-z0-9._\/-]{1,128}$/;
 export { objectKey, indexKey, readCentralDirectory, validateEntries, crc32 };
 
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     const url = new URL(request.url);
     try {
       if (url.pathname === "/health") {
         return json({ ok: true }, 200);
       }
       if (url.pathname === "/v1/reports" && request.method === "POST") {
-        return await ingest(request, env);
+        return await ingest(request, env, ctx);
       }
       return json({ ok: false, error: "Not found" }, 404);
     } catch (error) {
@@ -109,7 +109,7 @@ function json(body, status, headers) {
   });
 }
 
-async function ingest(request, env) {
+async function ingest(request, env, ctx) {
   for (const binding of ["REPORTS", "UPLOADS", "GLOBAL", "QUOTA"]) {
     if (!env[binding]) {
       console.error(`renium-reports binding ${binding} is missing`);
@@ -182,7 +182,29 @@ async function ingest(request, env) {
   } catch (error) {
     console.error(`renium-reports index write failed for ${report.id}`, error);
   }
+  announce(env, ctx, { reportId: report.id, version: report.version, os: report.os });
   return json({ ok: true, id: report.id, key, bytes: bytes.length, sha256: digest, receivedAt }, 201);
+}
+
+// A stored report is announced to the address in the NOTIFY_URL secret. The
+// upload's answer neither waits for the notice nor depends on it.
+function announce(env, ctx, notice) {
+  if (!env.NOTIFY_URL) {
+    return;
+  }
+  const sent = fetch(env.NOTIFY_URL, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(notice),
+    signal: AbortSignal.timeout(10_000),
+  })
+    .then((response) => {
+      if (!response.ok) {
+        console.error(`renium-reports notice for ${notice.reportId} answered ${response.status}`);
+      }
+    })
+    .catch((error) => console.error(`renium-reports notice for ${notice.reportId} failed`, error));
+  ctx?.waitUntil(sent);
 }
 
 async function reserveQuota(namespace, bytes) {
