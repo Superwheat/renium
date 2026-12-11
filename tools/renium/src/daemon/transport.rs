@@ -251,6 +251,14 @@ pub(crate) fn pid_for_local_tcp_port(port: u16) -> Result<u32> {
     }
     pids.sort_unstable();
     pids.dedup();
+    // Under Wine the wineserver holds a copy of every socket its Windows
+    // processes open, so it shows up beside Studio as a second owner.
+    if pids.len() > 1 {
+        pids.retain(|pid| {
+            std::fs::read_to_string(format!("/proc/{pid}/comm"))
+                .map_or(true, |name| name.trim_end() != "wineserver")
+        });
+    }
     match pids.as_slice() {
         [pid] => Ok(*pid),
         [] => bail!("No process owns the TCP connection on local port {port}"),
@@ -294,4 +302,78 @@ pub(crate) fn local_tcp_ports_owned_by_pid(pid: u32) -> Vec<u16> {
     ports.sort_unstable();
     ports.dedup();
     ports
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod linux_tests {
+    use super::pid_for_local_tcp_port;
+    use std::net::{TcpListener, TcpStream};
+    use std::os::fd::AsRawFd;
+    use std::os::unix::process::CommandExt;
+    use std::process::{Child, Command, Stdio};
+
+    fn waiter_sharing(socket: &TcpStream, name: &str) -> Child {
+        let directory =
+            std::env::temp_dir().join(format!("renium-port-owner-{}-{name}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let program = directory.join(name);
+        let _ = std::fs::remove_file(&program);
+        std::os::unix::fs::symlink("/bin/sh", &program).unwrap();
+        let descriptor = socket.as_raw_fd();
+        let mut command = Command::new(&program);
+        command
+            .arg0("sh")
+            .args(["-c", "read line"])
+            .stdin(Stdio::piped());
+        unsafe {
+            command.pre_exec(move || {
+                let flags = libc::fcntl(descriptor, libc::F_GETFD);
+                if flags == -1
+                    || libc::fcntl(descriptor, libc::F_SETFD, flags & !libc::FD_CLOEXEC) == -1
+                {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let child = command.spawn().unwrap();
+        std::fs::remove_dir_all(&directory).unwrap();
+        child
+    }
+
+    // Another test's child holds every descriptor between fork and exec.
+    fn owner(port: u16) -> anyhow::Result<u32> {
+        for _ in 0..50 {
+            if let Ok(pid) = pid_for_local_tcp_port(port) {
+                return Ok(pid);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        pid_for_local_tcp_port(port)
+    }
+
+    #[test]
+    fn a_wineserver_holding_the_socket_does_not_hide_its_owner() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let socket = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let _accepted = listener.accept().unwrap();
+        let port = socket.local_addr().unwrap().port();
+        assert_eq!(owner(port).unwrap(), std::process::id());
+
+        let mut wineserver = waiter_sharing(&socket, "wineserver");
+        let with_wineserver = owner(port);
+        let mut other = waiter_sharing(&socket, "another");
+        let with_another = pid_for_local_tcp_port(port);
+        for child in [&mut wineserver, &mut other] {
+            child.kill().unwrap();
+            child.wait().unwrap();
+        }
+        assert_eq!(with_wineserver.unwrap(), std::process::id());
+        assert!(
+            with_another
+                .unwrap_err()
+                .to_string()
+                .contains("belongs to multiple processes")
+        );
+    }
 }
