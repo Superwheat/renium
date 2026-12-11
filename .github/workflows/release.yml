@@ -618,7 +618,8 @@ jobs:
             release-assets \
             "${{ needs.verify-tag.outputs.version }}" \
             "${{ github.repository }}" \
-            release-assets/update-manifest.json
+            release-assets/update-manifest.json \
+            tools/renium/minimum-version.txt
 
       - uses: actions/attest@v4
         with:

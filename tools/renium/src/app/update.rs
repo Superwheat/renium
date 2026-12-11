@@ -147,6 +147,21 @@ pub struct UpdateHelperArgs {
 struct SignedUpdateManifest {
     payload: UpdatePayload,
     signature: String,
+    /// Builds before this version stop running commands until they are
+    /// updated. It carries its own signature: builds before 0.6.18 verify the
+    /// payload's over the fields they know, so the payload cannot grow.
+    #[serde(
+        default,
+        rename = "minimumVersion",
+        skip_serializing_if = "Option::is_none"
+    )]
+    minimum_version: Option<String>,
+    #[serde(
+        default,
+        rename = "minimumVersionSignature",
+        skip_serializing_if = "Option::is_none"
+    )]
+    minimum_version_signature: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -800,8 +815,7 @@ pub fn run_update(args: UpdateArgs) -> Result<()> {
                 );
             }
             cleanup_orphaned_update_stages()?;
-            let manifest = fetch_manifest(&args.manifest)?;
-            verify_manifest(&manifest)?;
+            let manifest = check::manifest(&args.manifest)?;
             apply_update(manifest, &args, &lifecycle_lock)
         }
     }
@@ -1121,6 +1135,37 @@ pub(crate) fn verify_signed_bytes(payload: &[u8], signature_b64: &str) -> Result
         .or_else(|| option_env!("RENIUM_UPDATE_PUBLIC_KEY").map(str::to_string))
         .unwrap_or_else(|| UPDATE_PUBLIC_KEY.to_string());
     verify_signed_bytes_with_key(payload, signature_b64, &raw_key)
+}
+
+const MINIMUM_VERSION_DOMAIN: &str = "renium-minimum-version:";
+
+/// The oldest supported version a manifest names, when it is signed and not
+/// above the release that carries it.
+fn signed_minimum_version(manifest: &SignedUpdateManifest) -> Option<Version> {
+    minimum_version_verified(manifest, verify_signed_bytes)
+}
+
+fn minimum_version_verified(
+    manifest: &SignedUpdateManifest,
+    verify: impl Fn(&[u8], &str) -> Result<()>,
+) -> Option<Version> {
+    let version = manifest.minimum_version.as_deref()?;
+    let signature = manifest.minimum_version_signature.as_deref()?;
+    verify(
+        format!("{MINIMUM_VERSION_DOMAIN}{version}").as_bytes(),
+        signature,
+    )
+    .ok()?;
+    let minimum = Version::parse(version).ok()?;
+    let release = Version::parse(&manifest.payload.version).ok()?;
+    (minimum <= release).then_some(minimum)
+}
+
+/// The oldest supported version when the running build is older than it.
+pub(crate) fn unsupported_below() -> Option<String> {
+    let minimum = check::cached_minimum_version()?;
+    let current = Version::parse(crate::app::build::VERSION).ok()?;
+    (current < minimum).then(|| minimum.to_string())
 }
 
 fn verify_manifest(manifest: &SignedUpdateManifest) -> Result<()> {
@@ -3081,6 +3126,12 @@ fn platform_key() -> String {
     format!("{}-{}", env::consts::OS, env::consts::ARCH)
 }
 
+/// Whether the running CLI is the copy an editor extension carries: an update
+/// installs a new copy beside it, which the editor runs after a restart.
+pub(crate) fn runs_from_an_editor_extension() -> bool {
+    resolved_current_executable().is_ok_and(|path| cli_is_extension_owned(&path))
+}
+
 fn cli_is_extension_owned(path: &Path) -> bool {
     let normalized = path
         .to_string_lossy()
@@ -3657,6 +3708,78 @@ mod result_tests {
 "
             ),
             None
+        );
+    }
+}
+
+#[cfg(test)]
+mod minimum_version_tests {
+    use super::*;
+    use ed25519_dalek::{Signer, SigningKey};
+
+    fn manifest(
+        release: &str,
+        minimum: &str,
+        signed: &str,
+        key: &SigningKey,
+    ) -> SignedUpdateManifest {
+        SignedUpdateManifest {
+            payload: UpdatePayload {
+                schema_version: 1,
+                version: release.to_string(),
+                components: BTreeMap::new(),
+            },
+            signature: String::new(),
+            minimum_version: Some(minimum.to_string()),
+            minimum_version_signature: Some(base64::encode(
+                key.sign(format!("{MINIMUM_VERSION_DOMAIN}{signed}").as_bytes())
+                    .to_bytes(),
+            )),
+        }
+    }
+
+    #[test]
+    fn a_minimum_version_counts_only_when_signed_and_not_above_its_release() {
+        let key = SigningKey::from_bytes(&[7; 32]);
+        let public = base64::encode(key.verifying_key().to_bytes());
+        let read = |manifest: &SignedUpdateManifest| {
+            minimum_version_verified(manifest, |bytes, signature| {
+                verify_signed_bytes_with_key(bytes, signature, &public)
+            })
+            .map(|version| version.to_string())
+        };
+        assert_eq!(
+            read(&manifest("1.4.0", "1.3.2", "1.3.2", &key)).as_deref(),
+            Some("1.3.2")
+        );
+        assert_eq!(
+            read(&manifest("1.4.0", "1.4.0", "1.4.0", &key)).as_deref(),
+            Some("1.4.0")
+        );
+        assert_eq!(read(&manifest("1.4.0", "1.4.1", "1.4.1", &key)), None);
+        assert_eq!(read(&manifest("1.4.0", "1.3.9", "1.3.2", &key)), None);
+        let foreign = SigningKey::from_bytes(&[8; 32]);
+        assert_eq!(read(&manifest("1.4.0", "1.3.2", "1.3.2", &foreign)), None);
+        let mut unsigned = manifest("1.4.0", "1.3.2", "1.3.2", &key);
+        unsigned.minimum_version_signature = None;
+        assert_eq!(read(&unsigned), None);
+    }
+
+    #[test]
+    fn a_manifest_without_a_minimum_version_reads_and_writes_as_before() {
+        let text =
+            r#"{"payload":{"schemaVersion":1,"version":"1.4.0","components":{}},"signature":"s"}"#;
+        let manifest: SignedUpdateManifest = serde_json::from_str(text).unwrap();
+        assert!(manifest.minimum_version.is_none());
+        assert_eq!(serde_json::to_string(&manifest).unwrap(), text);
+        let with: SignedUpdateManifest = serde_json::from_str(
+            r#"{"payload":{"schemaVersion":1,"version":"1.4.0","components":{}},"signature":"s","minimumVersion":"1.3.2","minimumVersionSignature":"m"}"#,
+        )
+        .unwrap();
+        assert_eq!(with.minimum_version.as_deref(), Some("1.3.2"));
+        assert_eq!(
+            serde_json::to_string(&with.payload).unwrap(),
+            serde_json::to_string(&manifest.payload).unwrap()
         );
     }
 }

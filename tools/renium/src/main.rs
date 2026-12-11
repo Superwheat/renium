@@ -538,6 +538,19 @@ fn run_cli_from_args(
     context::set_cli_project(cli.project.clone());
     let keeps_agent_files = !is_plugin_child() && checks_agent_instructions(&cli.command);
     run_startup_hooks(&cli, keeps_agent_files, session);
+    if !runs_on_an_unsupported_version(&cli.command)
+        && let Some(minimum) = update::unsupported_below()
+    {
+        anyhow::bail!(
+            "Renium {} is no longer supported (the oldest supported version is {minimum}): run `rbx upd apply`{}, then repeat the command",
+            app::build::VERSION,
+            if update::runs_from_an_editor_extension() {
+                ", restart the editor whose Renium extension this is"
+            } else {
+                ""
+            }
+        );
+    }
     let project = cli.project.clone();
     let dispatched = app::profile::span("command");
     let result = cli::dispatch::dispatch(cli.command, project.as_deref());
@@ -593,6 +606,31 @@ fn checks_studio_patches(command: &Commands) -> bool {
             | Commands::CheckLuau(_)
             | Commands::RecordEnd(_)
             | Commands::RecordReview(_)
+            | Commands::BridgeDaemon(_)
+            | Commands::ExplorerDaemon(_)
+            | Commands::PerformanceWorker
+            | Commands::AudioWorker(_)
+            | Commands::AudioGlobalWorker
+            | Commands::FpsWorker(_)
+            | Commands::FpsGlobalWorker
+            | Commands::PerformanceHolder(_)
+            | Commands::CursorPoll(_)
+    )
+}
+
+/// What a build below the oldest supported version still runs: the update
+/// itself, what describes the install, and the processes Renium keeps.
+fn runs_on_an_unsupported_version(command: &Commands) -> bool {
+    matches!(
+        command,
+        Commands::Update(_)
+            | Commands::UpdateHelper(_)
+            | Commands::Setup(_)
+            | Commands::Doctor(_)
+            | Commands::Report(_)
+            | Commands::Help(_)
+            | Commands::Mcp(_)
+            | Commands::McpWorker
             | Commands::BridgeDaemon(_)
             | Commands::ExplorerDaemon(_)
             | Commands::PerformanceWorker

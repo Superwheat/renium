@@ -2,9 +2,25 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 
-const [artifactRoot, version, repository, outputPath] = process.argv.slice(2);
+const [artifactRoot, version, repository, outputPath, minimumVersionPath] = process.argv.slice(2);
 if (!artifactRoot || !version || !repository || !outputPath) {
-  throw new Error("Usage: node generate-update-manifest.mjs ARTIFACT_ROOT VERSION OWNER/REPO OUTPUT");
+  throw new Error("Usage: node generate-update-manifest.mjs ARTIFACT_ROOT VERSION OWNER/REPO OUTPUT [MINIMUM_VERSION_FILE]");
+}
+
+// The file names the oldest version that keeps working; builds before it
+// refuse commands until updated. No file, or an empty one, retires nothing.
+const minimumVersion =
+  minimumVersionPath && fs.existsSync(minimumVersionPath) ? fs.readFileSync(minimumVersionPath, "utf8").trim() : "";
+if (minimumVersion) {
+  const numbers = (text) => /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.exec(text)?.slice(1).map(Number);
+  const [minimum, release] = [numbers(minimumVersion), numbers(version)];
+  if (!minimum) {
+    throw new Error(`${minimumVersionPath} must hold one version like 1.2.3, not ${minimumVersion}`);
+  }
+  const differing = release ? minimum.findIndex((part, index) => part !== release[index]) : 0;
+  if (!release || (differing !== -1 && minimum[differing] > release[differing])) {
+    throw new Error(`The minimum version ${minimumVersion} is above the release ${version}`);
+  }
 }
 
 const privateKeyBase64 = process.env.RENIUM_UPDATE_PRIVATE_KEY?.trim();
@@ -87,4 +103,14 @@ if (rawPublicKey !== publicKeyBase64) {
   throw new Error("RENIUM_UPDATE_PUBLIC_KEY does not match the signing key");
 }
 const signature = crypto.sign(null, Buffer.from(JSON.stringify(payload)), privateKey).toString("base64");
-fs.writeFileSync(outputPath, `${JSON.stringify({ payload, signature }, null, 2)}\n`);
+const manifest = { payload, signature };
+// Signed apart from the payload: builds before 0.6.18 verify the payload's
+// signature over the fields they know, so a field added to it would stop
+// their updates.
+if (minimumVersion) {
+  manifest.minimumVersion = minimumVersion;
+  manifest.minimumVersionSignature = crypto
+    .sign(null, Buffer.from(`renium-minimum-version:${minimumVersion}`), privateKey)
+    .toString("base64");
+}
+fs.writeFileSync(outputPath, `${JSON.stringify(manifest, null, 2)}\n`);

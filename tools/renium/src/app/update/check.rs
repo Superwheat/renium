@@ -10,8 +10,8 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     DEFAULT_UPDATE_MANIFEST, SignedUpdateManifest, fetch_manifest, install_bytes,
-    lifecycle_lock_owner_is_alive, parse_lifecycle_lock_owner, parse_manifest,
-    process_start_identity, user_data_dir, verify_manifest,
+    lifecycle_lock_owner_is_alive, newer_than_running, parse_lifecycle_lock_owner, parse_manifest,
+    process_start_identity, signed_minimum_version, user_data_dir, verify_manifest,
 };
 use crate::app::timing::current_millis;
 
@@ -219,6 +219,15 @@ pub(super) fn cached_latest_version() -> (Option<String>, bool) {
     (cache.version().map(str::to_string), fresh)
 }
 
+/// The oldest supported version the cached manifest names, however old the
+/// cache is. A build before 0.6.18 that rewrites the cache drops it.
+pub(super) fn cached_minimum_version() -> Option<Version> {
+    read_cache()?
+        .manifest
+        .as_ref()
+        .and_then(signed_minimum_version)
+}
+
 fn write_cache(cache: &Cache) -> Result<()> {
     install_bytes(&cache_path()?, &serde_json::to_vec(cache)?)
 }
@@ -288,14 +297,14 @@ fn acquire_lock() -> Result<Lock> {
     }
 }
 
-/// The latest release's version. Asking reads a redirect and downloads no
-/// release file, so a check never counts as a download of the release.
+/// The latest release's version. Asking reads a redirect; the release's
+/// manifest is downloaded once, and only by a build older than that release,
+/// which needs it to update and to learn the oldest supported version.
 pub(super) fn latest_version() -> Result<String> {
     cached_version(checked(false)?)
 }
 
-/// The latest release's manifest, which `rbx upd` reads. It is a file of the
-/// release and is downloaded once per release.
+/// The latest release's manifest, which `rbx upd` reads.
 pub(super) fn manifest(source: &str) -> Result<SignedUpdateManifest> {
     if source != DEFAULT_UPDATE_MANIFEST {
         let manifest = fetch_manifest(source)?;
@@ -336,15 +345,15 @@ fn checked(with_manifest: bool) -> Result<Cache> {
 }
 
 /// The latest release's version. `held` ends as that release's manifest when
-/// it already was or `with_manifest` asks for it, and empty otherwise; a
-/// failure leaves it as it was.
+/// it already was, `with_manifest` asks for it or the running build is older
+/// than the release, and empty otherwise; a failure leaves it as it was.
 fn latest(held: &mut Option<SignedUpdateManifest>, with_manifest: bool) -> Result<String> {
     let version = latest_release()?;
     if held
         .as_ref()
         .is_none_or(|held| held.payload.version != version)
     {
-        *held = if with_manifest {
+        *held = if with_manifest || newer_than_running(&version) {
             Some(release_manifest(&version)?)
         } else {
             None
