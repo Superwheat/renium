@@ -1207,6 +1207,7 @@ def update_manifest_refusals(ctx: Context):
     """LIFE-064: upd check refuses a plain-HTTP manifest and a local manifest whose payload was edited; the unedited
     cached manifest verifies offline (the LIFE-063 fields)."""
     cache = DATA / "update-check.json"
+    ctx.rbx("upd", "check", timeout=60)
     ctx.expect(cache.is_file(), f"no cached update manifest at {cache}")
     manifest = json.loads(cache.read_text(encoding="utf-8"))["manifest"]
     ctx.write("real.json", json.dumps(manifest))

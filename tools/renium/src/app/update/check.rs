@@ -28,6 +28,8 @@ struct Cache {
     schema_version: u32,
     checked_at_unix_ms: u128,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    latest_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     manifest: Option<SignedUpdateManifest>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     error: Option<String>,
@@ -180,14 +182,25 @@ fn read_cache() -> Option<Cache> {
             .manifest
             .as_ref()
             .is_some_and(|manifest| verify_manifest(manifest).is_err())
-        || cache.manifest.is_none() && cache.error.is_none()
+        || cache.latest_version.is_none() && cache.manifest.is_none() && cache.error.is_none()
     {
         return None;
     }
-    if let Some(manifest) = cache.manifest.as_ref() {
-        Version::parse(&manifest.payload.version).ok()?;
+    if let Some(version) = cache.version() {
+        Version::parse(version).ok()?;
     }
     Some(cache)
+}
+
+impl Cache {
+    /// The latest release's version: a cache written by a build that always
+    /// fetched the manifest names it there alone.
+    fn version(&self) -> Option<&str> {
+        self.latest_version.as_deref().or(self
+            .manifest
+            .as_ref()
+            .map(|manifest| manifest.payload.version.as_str()))
+    }
 }
 
 fn is_fresh(cache: &Cache) -> bool {
@@ -195,7 +208,7 @@ fn is_fresh(cache: &Cache) -> bool {
     cache.checked_at_unix_ms <= now && now - cache.checked_at_unix_ms < CACHE_INTERVAL_MS
 }
 
-pub(super) fn cached_manifest_status() -> (Option<SignedUpdateManifest>, bool) {
+pub(super) fn cached_latest_version() -> (Option<String>, bool) {
     let Some(cache) = read_cache() else {
         return (None, false);
     };
@@ -203,7 +216,7 @@ pub(super) fn cached_manifest_status() -> (Option<SignedUpdateManifest>, bool) {
     if cache.error.is_some() {
         return (None, fresh);
     }
-    (cache.manifest, fresh)
+    (cache.version().map(str::to_string), fresh)
 }
 
 fn write_cache(cache: &Cache) -> Result<()> {
@@ -217,6 +230,14 @@ fn cached_manifest(cache: Cache) -> Result<SignedUpdateManifest> {
     cache
         .manifest
         .context("The last Renium update check failed")
+}
+
+fn cached_version(cache: Cache) -> Result<String> {
+    if let Some(error) = cache.error {
+        bail!("{error}");
+    }
+    let version = cache.version().map(str::to_string);
+    version.context("The last Renium update check failed")
 }
 
 fn acquire_lock() -> Result<Lock> {
@@ -267,44 +288,69 @@ fn acquire_lock() -> Result<Lock> {
     }
 }
 
+/// The latest release's version. Asking reads a redirect and downloads no
+/// release file, so a check never counts as a download of the release.
+pub(super) fn latest_version() -> Result<String> {
+    cached_version(checked(false)?)
+}
+
+/// The latest release's manifest, which `rbx upd` reads. It is a file of the
+/// release and is downloaded once per release.
 pub(super) fn manifest(source: &str) -> Result<SignedUpdateManifest> {
     if source != DEFAULT_UPDATE_MANIFEST {
         let manifest = fetch_manifest(source)?;
         verify_manifest(&manifest)?;
         return Ok(manifest);
     }
-    if let Some(cache) = read_cache().filter(is_fresh) {
-        return cached_manifest(cache);
+    cached_manifest(checked(true)?)
+}
+
+fn checked(with_manifest: bool) -> Result<Cache> {
+    let answers = |cache: &Cache| {
+        is_fresh(cache) && (cache.error.is_some() || !with_manifest || cache.manifest.is_some())
+    };
+    if let Some(cache) = read_cache().filter(answers) {
+        return Ok(cache);
     }
     let _lock = acquire_lock()?;
     let previous = match read_cache() {
-        Some(cache) if is_fresh(&cache) => return cached_manifest(cache),
+        Some(cache) if answers(&cache) => return Ok(cache),
         cache => cache,
     };
-    let held = previous.and_then(|cache| cache.manifest);
-    let fetched = latest_release().and_then(|version| {
-        if held
-            .as_ref()
-            .is_some_and(|held| held.payload.version == version)
-        {
-            return Ok(None);
-        }
-        release_manifest(&version).map(Some)
-    });
-    let (manifest, error) = match fetched {
-        Ok(fresh) => (fresh.or(held), None),
-        Err(error) => (held, Some(format!("{error:#}"))),
+    let (known, mut held) = match previous {
+        Some(cache) => (cache.version().map(str::to_string), cache.manifest),
+        None => (None, None),
     };
+    let latest = latest(&mut held, with_manifest);
     let cache = Cache {
         schema_version: 2,
         checked_at_unix_ms: current_millis(),
-        manifest,
-        error,
+        latest_version: latest.as_ref().ok().cloned().or(known),
+        manifest: held,
+        error: latest.err().map(|error| format!("{error:#}")),
     };
     if let Err(error) = write_cache(&cache) {
         eprintln!("[renium] warning: failed to cache update check: {error:#}");
     }
-    cached_manifest(cache)
+    Ok(cache)
+}
+
+/// The latest release's version. `held` ends as that release's manifest when
+/// it already was or `with_manifest` asks for it, and empty otherwise; a
+/// failure leaves it as it was.
+fn latest(held: &mut Option<SignedUpdateManifest>, with_manifest: bool) -> Result<String> {
+    let version = latest_release()?;
+    if held
+        .as_ref()
+        .is_none_or(|held| held.payload.version != version)
+    {
+        *held = if with_manifest {
+            Some(release_manifest(&version)?)
+        } else {
+            None
+        };
+    }
+    Ok(version)
 }
 
 #[cfg(test)]

@@ -50,6 +50,9 @@ pub struct UpdateCheckArgs {
     pub manifest: String,
     #[arg(long)]
     pub json: bool,
+    /// Record the latest release's version for later notices and print nothing.
+    #[arg(long, hide = true)]
+    pub version_only: bool,
 }
 
 #[derive(Args)]
@@ -662,6 +665,10 @@ pub fn run_update(args: UpdateArgs) -> Result<()> {
         .command
         .unwrap_or_else(|| UpdateCommand::Apply(UpdateApplyArgs::default()))
     {
+        UpdateCommand::Check(args) if args.version_only => {
+            check::latest_version()?;
+            Ok(())
+        }
         UpdateCommand::Check(args) => {
             let manifest = check::manifest(&args.manifest)?;
             let current = Version::parse(crate::app::build::VERSION).with_context(|| {
@@ -865,10 +872,7 @@ fn parse_manifest(bytes: &[u8]) -> Result<SignedUpdateManifest> {
 }
 
 pub(crate) fn latest_release_version() -> Result<String> {
-    let manifest = check::manifest(DEFAULT_UPDATE_MANIFEST)?;
-    Version::parse(&manifest.payload.version)
-        .with_context(|| format!("Invalid release version {}", manifest.payload.version))?;
-    Ok(manifest.payload.version)
+    check::latest_version()
 }
 
 pub(crate) fn available_release_version() -> Result<Option<String>> {
@@ -929,12 +933,12 @@ fn newest_update_version<'a>(candidate: &'a str, cached: Option<&'a str>) -> Opt
 }
 
 pub(crate) fn check_agent_update() {
-    let (manifest, fresh) = check::cached_manifest_status();
+    let (version, fresh) = check::cached_latest_version();
     if fresh
-        && let Some(manifest) = manifest
-        && newer_than_running(&manifest.payload.version)
+        && let Some(version) = version
+        && newer_than_running(&version)
     {
-        report_update_notice(&manifest.payload.version);
+        report_update_notice(&version);
     }
     if !fresh {
         spawn_agent_update_check();
@@ -942,13 +946,11 @@ pub(crate) fn check_agent_update() {
 }
 
 pub(crate) fn cached_available_update() -> Option<String> {
-    let (manifest, fresh) = check::cached_manifest_status();
+    let (version, fresh) = check::cached_latest_version();
     if !fresh {
         return None;
     }
-    manifest
-        .map(|manifest| manifest.payload.version)
-        .filter(|version| newer_than_running(version))
+    version.filter(|version| newer_than_running(version))
 }
 
 fn spawn_agent_update_check() {
@@ -960,7 +962,7 @@ fn spawn_agent_update_check() {
     };
     let mut command = Command::new(executable);
     command
-        .args(["upd", "check"])
+        .args(["upd", "check", "--version-only"])
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
@@ -1008,12 +1010,12 @@ pub(crate) fn take_mcp_update_notice() -> Option<String> {
     if advice_silenced() {
         return None;
     }
-    let (manifest, fresh) = check::cached_manifest_status();
+    let (version, fresh) = check::cached_latest_version();
     if !fresh {
         spawn_agent_update_check();
         return None;
     }
-    let version = manifest?.payload.version;
+    let version = version?;
     if !newer_than_running(&version) || !claim_update_notice_slot() {
         return None;
     }
