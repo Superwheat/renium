@@ -32,6 +32,8 @@ bundle.
   and generation time are well formed, and its `files` list names exactly
   the zip's other entries.
 - The ID is new; a second upload of the same ID answers 409.
+- The report comes from Renium `MIN_VERSION` or later; an older version is
+  answered 426 with the update command, which the CLI prints.
 - At most 6 uploads a minute per address and 30 a minute overall, and a
   daily budget (`DAILY_UPLOADS`, `DAILY_BYTES`: 200 uploads, 1 GiB) kept by
   the `Quota` Durable Object; past the budget the store answers 503 and the

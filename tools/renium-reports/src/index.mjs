@@ -144,6 +144,12 @@ async function ingest(request, env, ctx) {
   if (claimed && claimed !== report.id) {
     throw new RequestError(400, "Report ID header does not match report.json");
   }
+  if (olderThan(report.version, env.MIN_VERSION)) {
+    throw new RequestError(
+      426,
+      `Renium ${report.version} is out of date and its reports are no longer read: run \`rbx upd apply\`, try again, and send a new report if the problem is still there (reports are read from ${env.MIN_VERSION} on)`,
+    );
+  }
   const key = objectKey(report.id);
   if (await env.REPORTS.head(key)) {
     throw new RequestError(409, `Report ${report.id} was already uploaded`);
@@ -184,6 +190,18 @@ async function ingest(request, env, ctx) {
   }
   announce(env, ctx, { reportId: report.id, version: report.version, os: report.os });
   return json({ ok: true, id: report.id, key, bytes: bytes.length, sha256: digest, receivedAt }, 201);
+}
+
+// Whether `version` is a release before `floor`; with no floor configured,
+// or one that is no version, nothing is.
+function olderThan(version, floor) {
+  const numbers = (text) => /^(\d+)\.(\d+)\.(\d+)/.exec(text ?? "")?.slice(1).map(Number);
+  const [have, need] = [numbers(version), numbers(floor)];
+  if (!have || !need) {
+    return false;
+  }
+  const differing = need.findIndex((part, index) => part !== have[index]);
+  return differing !== -1 && have[differing] < need[differing];
 }
 
 // A stored report is announced to the address in the NOTIFY_URL secret. The

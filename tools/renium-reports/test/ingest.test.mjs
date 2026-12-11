@@ -220,6 +220,20 @@ test("announces a stored report to NOTIFY_URL, and stores it all the same when t
   }
 });
 
+test("refuses a report from a version before MIN_VERSION and names the update command", async () => {
+  for (const [floor, accepted] of [["0.4.9", true], ["0.4.8", true], ["0.3.20", true], [undefined, true], ["latest", true], ["0.4.10", false], ["0.5.0", false], ["1.0.0", false]]) {
+    const { env, objects, quota } = fakeEnv();
+    env.MIN_VERSION = floor;
+    const { status, body } = await post(env, bundle(), { "x-renium-report-id": ID });
+    assert.equal(status, accepted ? 201 : 426, `floor ${floor}`);
+    assert.equal(objects.size, accepted ? 2 : 0);
+    if (!accepted) {
+      assert.match(body.error, /Renium 0\.4\.9 is out of date.*`rbx upd apply`/);
+      assert.deepEqual(quota.calls, []);
+    }
+  }
+});
+
 test("refuses a second upload of the same ID, also when two uploads race past the head check", async () => {
   const { env } = fakeEnv();
   assert.equal((await post(env, bundle())).status, 201);
