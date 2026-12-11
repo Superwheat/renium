@@ -40,6 +40,7 @@ use crate::system::files::{absolutize_for_daemon, sanitize_ascii_identifier};
 
 const SHARED_DAEMON_START_TIMEOUT: Duration = Duration::from_secs(15);
 const DAEMON_UPDATE_CHECK_INTERVAL: Duration = Duration::from_secs(15 * 60);
+const DAEMON_UPDATE_INSTALL_INTERVAL: Duration = Duration::from_secs(60);
 static NEXT_CONTROL_LEASE_ID: AtomicU64 = AtomicU64::new(1);
 static CONTROL_LEASE_BOOT_ID: LazyLock<String> =
     LazyLock::new(|| format!("{:x}-{:x}", current_millis(), std::process::id()));
@@ -180,6 +181,7 @@ pub(super) fn bridge_daemon(args: BridgeDaemonArgs) -> Result<()> {
     }
     let mut studio_control_check = Instant::now();
     let mut update_check = Instant::now();
+    let mut update_install = Instant::now();
     while bridge.alive.load(Ordering::Relaxed) {
         if is_default_daemon() && studio_control_check.elapsed() >= Duration::from_secs(2) {
             let _ = crate::studio::audio::global::resume();
@@ -192,6 +194,18 @@ pub(super) fn bridge_daemon(args: BridgeDaemonArgs) -> Result<()> {
                 Arc::clone(&update_check_running),
             );
             update_check = Instant::now();
+        }
+        if is_default_daemon() && update_install.elapsed() >= DAEMON_UPDATE_INSTALL_INTERVAL {
+            if automation_state.collab().is_idle()
+                && let Some(version) = automation_state.available_update()
+            {
+                update::install_when_idle(
+                    &version,
+                    !bridge.list_bridge_clients().is_empty(),
+                    memory::quiet_for(),
+                );
+            }
+            update_install = Instant::now();
         }
         memory::release_when_idle();
         thread::sleep(Duration::from_millis(250));

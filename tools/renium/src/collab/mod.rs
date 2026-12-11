@@ -146,6 +146,10 @@ fn persisted(root: &Path) -> Option<PersistedSession> {
 }
 
 impl Manager {
+    pub(crate) fn is_idle(&self) -> bool {
+        self.sessions.lock_recover().is_empty()
+    }
+
     pub(crate) fn start(&self, root: &Path, options: StartOptions) -> Result<Value> {
         let root = canonical_root(root)?;
         if self.sessions.lock_recover().contains_key(&root) {

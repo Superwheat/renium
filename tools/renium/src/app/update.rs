@@ -29,8 +29,12 @@ const AGENT_GUIDES_DIRECTORY: &str = "renium-guides";
 const UPDATE_NOTICE_INTERVAL_MS: u128 = 60 * 60 * 1000;
 static UPDATE_NOTICE_PRINTED: AtomicBool = AtomicBool::new(false);
 
+#[path = "update/auto.rs"]
+mod auto;
 #[path = "update/check.rs"]
 mod check;
+
+pub(crate) use auto::{NO_STUDIO, install_when_idle};
 
 #[derive(Args)]
 pub struct UpdateArgs {
@@ -42,6 +46,20 @@ pub struct UpdateArgs {
 pub enum UpdateCommand {
     Check(UpdateCheckArgs),
     Apply(UpdateApplyArgs),
+    /// Show, or turn `on` or `off`, the installing of new releases while Renium is idle.
+    Auto(UpdateAutoArgs),
+}
+
+#[derive(Args)]
+pub struct UpdateAutoArgs {
+    #[arg(value_enum)]
+    pub state: Option<UpdateAutoState>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum UpdateAutoState {
+    On,
+    Off,
 }
 
 #[derive(Args)]
@@ -71,6 +89,9 @@ pub struct UpdateApplyArgs {
     pub editor_cli: Option<PathBuf>,
     #[arg(long, value_enum, default_value = "ask")]
     pub local_places: LocalPlaceUpdateBehavior,
+    /// Give up when a Studio is connected or another Renium process runs.
+    #[arg(long, hide = true)]
+    pub unattended: bool,
 }
 
 impl Default for UpdateApplyArgs {
@@ -83,6 +104,7 @@ impl Default for UpdateApplyArgs {
             extension_root: None,
             editor_cli: None,
             local_places: LocalPlaceUpdateBehavior::Ask,
+            unattended: false,
         }
     }
 }
@@ -212,6 +234,8 @@ struct DeferredUpdatePlan {
     studio_reopen_targets: Vec<crate::automation::StudioReopenTarget>,
     #[serde(default)]
     local_studios_left_open: usize,
+    #[serde(default)]
+    unattended: bool,
 }
 
 #[derive(Default, Deserialize)]
@@ -325,22 +349,22 @@ fn lifecycle_lock_owner_is_alive(owner: &LifecycleLockOwner) -> bool {
             .is_none_or(|expected| process_start_identity(owner.pid).as_ref() == Some(expected))
 }
 
+/// Calls `visit` for every running `rbx.exe` and `renium.exe` but this one,
+/// with its image path (empty when Windows does not tell it) and a handle
+/// opened with `access`, null when Windows gives none.
 #[cfg(windows)]
-fn stop_renium_processes_under(root: &Path) {
+fn each_renium_process(
+    access: u32,
+    mut visit: impl FnMut(u32, &str, windows_sys::Win32::Foundation::HANDLE),
+) {
     use std::mem::{size_of, zeroed};
     use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
         TH32CS_SNAPPROCESS,
     };
-    use windows_sys::Win32::System::Threading::{
-        OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
-        QueryFullProcessImageNameW, TerminateProcess,
-    };
+    use windows_sys::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNameW};
 
-    let root = root.to_string_lossy();
-    let root = root.strip_prefix(r"\\?\").unwrap_or(&root);
-    let prefix = format!("{}\\", root.trim_end_matches('\\')).to_ascii_lowercase();
     // SAFETY: CreateToolhelp32Snapshot returns a handle that is checked below.
     let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
     if snapshot == INVALID_HANDLE_VALUE {
@@ -362,13 +386,8 @@ fn stop_renium_processes_under(root: &Path) {
         let pid = entry.th32ProcessID;
         if pid != current && (name == "rbx.exe" || name == "renium.exe") {
             // SAFETY: OpenProcess returns a new handle or null; it is closed below.
-            let handle = unsafe {
-                OpenProcess(
-                    PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE,
-                    0,
-                    pid,
-                )
-            };
+            let handle = unsafe { OpenProcess(access, 0, pid) };
+            let mut image = String::new();
             if !handle.is_null() {
                 let mut buffer = vec![0u16; 32768];
                 let mut size = buffer.len() as u32;
@@ -377,13 +396,11 @@ fn stop_renium_processes_under(root: &Path) {
                     QueryFullProcessImageNameW(handle, 0, buffer.as_mut_ptr(), &mut size)
                 };
                 if queried != 0 {
-                    let image =
-                        String::from_utf16_lossy(&buffer[..size as usize]).to_ascii_lowercase();
-                    if image.starts_with(&prefix) {
-                        // SAFETY: the handle was opened with PROCESS_TERMINATE.
-                        unsafe { TerminateProcess(handle, 1) };
-                    }
+                    image = String::from_utf16_lossy(&buffer[..size as usize]);
                 }
+            }
+            visit(pid, &image, handle);
+            if !handle.is_null() {
                 // SAFETY: the handle came from OpenProcess above.
                 unsafe { CloseHandle(handle) };
             }
@@ -393,6 +410,38 @@ fn stop_renium_processes_under(root: &Path) {
     }
     // SAFETY: the snapshot handle came from CreateToolhelp32Snapshot above.
     unsafe { CloseHandle(snapshot) };
+}
+
+/// Every running `rbx.exe` and `renium.exe` but this one, with its image path.
+#[cfg(windows)]
+fn renium_processes() -> Vec<(u32, String)> {
+    use windows_sys::Win32::System::Threading::PROCESS_QUERY_LIMITED_INFORMATION;
+
+    let mut processes = Vec::new();
+    each_renium_process(PROCESS_QUERY_LIMITED_INFORMATION, |pid, image, _| {
+        processes.push((pid, image.to_string()));
+    });
+    processes
+}
+
+#[cfg(windows)]
+fn stop_renium_processes_under(root: &Path) {
+    use windows_sys::Win32::System::Threading::{
+        PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE, TerminateProcess,
+    };
+
+    let root = root.to_string_lossy();
+    let root = root.strip_prefix(r"\\?\").unwrap_or(&root);
+    let prefix = format!("{}\\", root.trim_end_matches('\\')).to_ascii_lowercase();
+    each_renium_process(
+        PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE,
+        |_, image, handle| {
+            if image.to_ascii_lowercase().starts_with(&prefix) {
+                // SAFETY: the handle is the one whose image was read, opened with PROCESS_TERMINATE.
+                unsafe { TerminateProcess(handle, 1) };
+            }
+        },
+    );
 }
 
 pub(crate) fn process_start_identity(pid: u32) -> Option<String> {
@@ -665,6 +714,20 @@ pub fn run_update(args: UpdateArgs) -> Result<()> {
         .command
         .unwrap_or_else(|| UpdateCommand::Apply(UpdateApplyArgs::default()))
     {
+        UpdateCommand::Auto(args) => {
+            if let Some(state) = args.state {
+                auto::set_enabled(state == UpdateAutoState::On)?;
+            }
+            let enabled = auto::enabled();
+            crate::app::output::emit_global_output(
+                &json!({ "ok": true, "automaticUpdates": enabled }),
+                if enabled {
+                    "Automatic updates are on: a new release is installed once no Studio is connected and no other Renium process runs"
+                } else {
+                    "Automatic updates are off"
+                },
+            )
+        }
         UpdateCommand::Check(args) if args.version_only => {
             check::latest_version()?;
             Ok(())
@@ -716,6 +779,11 @@ pub fn run_update(args: UpdateArgs) -> Result<()> {
             }
             let lifecycle_lock = acquire_lifecycle_lock()?;
             recover_running_core_install()?;
+            // Finishing an interrupted update stops daemons and reopens the
+            // Studios it had closed, which nobody asked an unattended one for.
+            if args.unattended && pending_update_transaction_path()?.is_file() {
+                bail!("An interrupted update waits to be finished: run `rbx upd apply`");
+            }
             if let Some(version) =
                 recover_pending_update_transaction(&lifecycle_lock, &args.manifest)?
             {
@@ -760,6 +828,9 @@ fn delegate_extension_owned_update(args: &UpdateApplyArgs) -> Result<bool> {
     }
     if args.force {
         command.arg("--force");
+    }
+    if args.unattended {
+        command.arg("--unattended");
     }
     if let Some(root) = args.extension_root.as_deref() {
         command.arg("--extension-root").arg(root);
@@ -808,15 +879,13 @@ fn find_user_wide_cli(current: &Path) -> Option<PathBuf> {
     })
 }
 
-fn prepare_connected_studios_for_update(
-    behavior: LocalPlaceUpdateBehavior,
-) -> Result<StudioUpdatePreparation> {
+fn prepare_connected_studios_for_update(local_action: &str) -> Result<StudioUpdatePreparation> {
     let request = crate::automation::Request {
         v: crate::automation::PROTOCOL_VERSION,
         id: current_millis().min(u128::from(u64::MAX)) as u64,
         op: crate::automation::op::UPDATE_STUDIOS,
         cx: None,
-        p: json!({ "localAction": behavior.protocol_value() }),
+        p: json!({ "localAction": local_action }),
     };
     let Some(response) = crate::automation::client::try_send_request(&request)? else {
         return Ok(StudioUpdatePreparation::default());
@@ -1072,8 +1141,12 @@ fn apply_update(
         extension_root,
         editor_cli,
         local_places,
+        unattended,
         ..
     } = args;
+    if *unattended {
+        auto::refuse_when_busy()?;
+    }
     let platform = platform_key();
     let components = manifest
         .payload
@@ -1347,6 +1420,7 @@ fn apply_update(
         components: requested.clone(),
         studio_reopen_targets: Vec::new(),
         local_studios_left_open: 0,
+        unattended: *unattended,
     };
     plan.originals = match prepare_update_originals(&plan) {
         Ok(originals) => Some(originals),
@@ -1355,16 +1429,20 @@ fn apply_update(
             return Err(error);
         }
     };
-    let studio_preparation = if update_plugin {
-        match prepare_connected_studios_for_update(*local_places) {
-            Ok(preparation) => preparation,
-            Err(error) => {
-                let _ = fs::remove_dir_all(&stage);
-                return Err(error);
-            }
-        }
+    let studio_preparation = if *unattended {
+        prepare_connected_studios_for_update(auto::NO_STUDIO)
+            .and_then(|preparation| auto::refuse_when_busy().map(|()| preparation))
+    } else if update_plugin {
+        prepare_connected_studios_for_update(local_places.protocol_value())
     } else {
-        StudioUpdatePreparation::default()
+        Ok(StudioUpdatePreparation::default())
+    };
+    let studio_preparation = match studio_preparation {
+        Ok(preparation) => preparation,
+        Err(error) => {
+            let _ = fs::remove_dir_all(&stage);
+            return Err(error);
+        }
     };
     plan.studio_reopen_targets = studio_preparation.reopen_targets;
     plan.local_studios_left_open = studio_preparation.left_open;
@@ -2769,6 +2847,14 @@ pub fn run_update_helper(args: UpdateHelperArgs) -> Result<()> {
     reservation.phase = "claimed".to_string();
     write_update_helper_reservation(&reservation)?;
     let outcome = (|| -> Result<Vec<String>> {
+        #[cfg(windows)]
+        if plan.unattended
+            && let Err(error) = auto::refuse_when_anything_runs()
+        {
+            let _ = clear_pending_update_transaction();
+            let _ = fs::remove_dir_all(&plan.stage);
+            return Err(error);
+        }
         crate::project::workflows::stop_all_daemons_for_update()?;
         if let Some(target_root) = managed_core_root(&plan.target) {
             recover_core_install(&target_root)?;

@@ -1011,6 +1011,29 @@ fn save_local_studio(studio: &ConnectedStudio, bridge: &BridgeServer) -> Result<
     Ok(())
 }
 
+/// An unattended update closes no Studio and ends no request: it is refused
+/// while a Studio is connected or the daemon serves anything but this.
+fn update_studios_result(parameters: &Value, bridge: &BridgeServer) -> Result<Value> {
+    if parameters.get("localAction").and_then(Value::as_str) != Some(crate::app::update::NO_STUDIO)
+    {
+        return prepare_studios_for_update(parameters, bridge);
+    }
+    let connected = bridge.list_bridge_clients().len();
+    if connected > 0 {
+        bail!(
+            "{connected} Studio runtime(s) are connected; the update waits until Studio is closed"
+        );
+    }
+    let own = automation::opcode_by_id(op::UPDATE_STUDIOS).map_or("unknown", |own| own.name);
+    if let Some((operation, _)) = crate::daemon::memory::active_requests()
+        .into_iter()
+        .find(|(operation, _)| *operation != own)
+    {
+        bail!("The daemon is running {operation}; the update waits until it has ended");
+    }
+    Ok(json!({ "reopenTargets": [], "localPlaces": 0, "leftOpen": 0 }))
+}
+
 #[cfg(any(windows, target_os = "macos"))]
 fn prepare_studios_for_update(parameters: &Value, bridge: &BridgeServer) -> Result<Value> {
     let local_action = parameters
@@ -4237,9 +4260,7 @@ fn automation_execute_request_inner(
             }
             Ok(result)
         }
-        op::UPDATE_STUDIOS => {
-            prepare_studios_for_update(&request.p, bridge).map_err(automation_failure)
-        }
+        op::UPDATE_STUDIOS => update_studios_result(&request.p, bridge).map_err(automation_failure),
         // Ending a recording stops a capture thread and makes no Studio call,
         // so it neither queues behind Studio work nor selects a context.
         op::RECORD_END => record_end_result(&request.p).map_err(automation_failure),

@@ -3375,6 +3375,16 @@ fn stop_all_daemons_internal(force: bool) -> Result<Vec<String>> {
     Ok(stopped)
 }
 
+/// The name and process of every daemon that runs.
+pub(crate) fn running_daemons() -> Vec<(String, u32)> {
+    read_daemon_discoveries()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|(_, daemon)| daemon.is_running())
+        .map(|(_, daemon)| (daemon.name, daemon.pid))
+        .collect()
+}
+
 fn read_daemon_discoveries() -> Result<Vec<(PathBuf, DaemonDiscovery)>> {
     let mut paths = BTreeSet::new();
     for path in crate::daemon::daemon_discovery_paths() {

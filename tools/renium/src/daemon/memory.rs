@@ -18,6 +18,7 @@ static NEXT_REQUEST: AtomicU64 = AtomicU64::new(0);
 static RELEASE_PENDING: AtomicBool = AtomicBool::new(false);
 static PAYLOAD_CACHES_HELD: AtomicBool = AtomicBool::new(false);
 static LAST_FINISHED: Mutex<Option<Instant>> = Mutex::new(None);
+static LAST_REQUEST: Mutex<Option<Instant>> = Mutex::new(None);
 
 pub(crate) struct RequestGuard {
     id: u64,
@@ -40,6 +41,7 @@ impl Drop for RequestGuard {
         ACTIVE_REQUESTS
             .lock_recover()
             .retain(|(id, _, _)| *id != self.id);
+        *LAST_REQUEST.lock_recover() = Some(Instant::now());
         if self.started.elapsed() >= HEAVY_REQUEST {
             note_work_finished();
         }
@@ -57,6 +59,15 @@ pub(crate) fn active_requests() -> Vec<(&'static str, Duration)> {
     drop(requests);
     active.sort_by_key(|entry| std::cmp::Reverse(entry.1));
     active
+}
+
+/// How long the daemon has served no request, or None while it serves one.
+pub(crate) fn quiet_for() -> Option<Duration> {
+    if !ACTIVE_REQUESTS.lock_recover().is_empty() {
+        return None;
+    }
+    let last = *LAST_REQUEST.lock_recover();
+    Some(last.map_or_else(uptime, |last| last.elapsed()))
 }
 
 pub(crate) fn after_background_work() {
