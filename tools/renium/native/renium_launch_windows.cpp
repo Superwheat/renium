@@ -4,9 +4,12 @@
 #include <cstdio>
 #include <cwchar>
 
+#pragma comment(lib, "advapi32.lib")
+
 static DWORD rootPid = 0;
 static wchar_t tracePath[32768] = {};
 static DWORD launchMonitor = 0;
+static bool restoreEditLayout = false;
 
 static volatile LONG userSelectedStudio = 0;
 static HWND foregroundHiddenWindow = nullptr;
@@ -263,6 +266,16 @@ static bool canBeExternallySelected(HWND window)
 
 static LRESULT CALLBACK launchWindowProc(HWND, UINT, WPARAM, LPARAM, UINT_PTR, DWORD_PTR);
 
+static bool isApplicationFrame(HWND window)
+{
+    const LONG_PTR style = GetWindowLongPtrW(window, GWL_STYLE);
+    constexpr LONG_PTR frame = WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+    return (style & frame) == frame
+        && !(style & (WS_CHILD | WS_POPUP))
+        && !(GetWindowLongPtrW(window, GWL_EXSTYLE) & (WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE))
+        && !GetWindow(window, GW_OWNER);
+}
+
 // Explorer's activation can reach WH_CBT before SWITCHEND / CAPTUREEND
 // (or without either event). The old queue has already lost foreground,
 // so GetForegroundWindow can be null until we accept this activation.
@@ -274,14 +287,52 @@ static bool isFrameHandoff(HWND window)
     if (foreground && !isTaskSwitcherWindow(foreground) && !isTaskbarOrTrayWindow(foreground))
         return false;
     DWORD_PTR shown = 0;
-    if (!GetWindowSubclass(window, launchWindowProc, 1, &shown) || !shown)
+    return GetWindowSubclass(window, launchWindowProc, 1, &shown) && shown && isApplicationFrame(window);
+}
+
+static bool savedMaximized()
+{
+    // Qt saveGeometry, either raw or wrapped in a UTF-16 @ByteArray(...).
+    wchar_t data[128]{};
+    DWORD size = sizeof(data);
+    if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\Roblox\\RobloxStudio\\LayoutSettings",
+            L"window_geometry_ribbon", RRF_RT_REG_BINARY, nullptr, data, &size) != ERROR_SUCCESS)
         return false;
-    const LONG_PTR style = GetWindowLongPtrW(window, GWL_STYLE);
-    constexpr LONG_PTR frame = WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
-    return (style & frame) == frame
-        && !(style & (WS_CHILD | WS_POPUP))
-        && !(GetWindowLongPtrW(window, GWL_EXSTYLE) & (WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE))
-        && !GetWindow(window, GW_OWNER);
+    const auto maximized = [](const auto* bytes, size_t count) {
+        return count > 44 && bytes[0] == 1 && bytes[1] == 0xD9 && bytes[2] == 0xD0
+            && bytes[3] == 0xCB && (bytes[44] & 2);
+    };
+    if (std::wcsncmp(data, L"@ByteArray(", 11) == 0)
+        return maximized(data + 11, size / sizeof(wchar_t) - 11);
+    return maximized(reinterpret_cast<const BYTE*>(data), size);
+}
+
+// Studio can save a maximized frame as a work-area-sized normal window.
+// Qt shifts it down to keep the title bar on screen, so compare sizes.
+static bool matchesWorkArea(RECT rect, RECT work)
+{
+    return rect.right - rect.left == work.right - work.left
+        && rect.bottom - rect.top == work.bottom - work.top;
+}
+
+static void restoreMaximized(HWND window)
+{
+    MONITORINFO info{sizeof(info)};
+    RECT rect{};
+    if (IsZoomed(window) || IsIconic(window) || !GetWindowRect(window, &rect)
+        || !GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST), &info))
+        return;
+    RECT work = info.rcWork;
+    if (!matchesWorkArea(rect, work) && !savedMaximized())
+        return;
+    // Include the invisible resize border without activating the window.
+    const UINT dpi = GetDpiForWindow(window);
+    const int padding = GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
+    InflateRect(&work, GetSystemMetricsForDpi(SM_CXSIZEFRAME, dpi) + padding,
+        GetSystemMetricsForDpi(SM_CYSIZEFRAME, dpi) + padding);
+    SetWindowLongPtrW(window, GWL_STYLE, GetWindowLongPtrW(window, GWL_STYLE) | WS_MAXIMIZE);
+    SetWindowPos(window, nullptr, work.left, work.top, work.right - work.left, work.bottom - work.top,
+        SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_NOZORDER | SWP_NOOWNERZORDER);
 }
 
 static bool shouldBlockBackgroundAction(HWND window, const CBTACTIVATESTRUCT* activation)
@@ -438,6 +489,17 @@ static LRESULT CALLBACK launchWindowProc(
         const auto flags = reinterpret_cast<const WINDOWPOS*>(lparam)->flags;
         if (flags & (SWP_SHOWWINDOW | SWP_HIDEWINDOW))
             SetWindowSubclass(window, launchWindowProc, id, IsWindowVisible(window));
+    }
+    // Studio applies the saved layout after showing its startup window.
+    else if (restoreEditLayout && message == WM_SETTEXT && lparam
+        && std::wcsstr(reinterpret_cast<LPCWSTR>(lparam), L" - Roblox Studio")
+        && isApplicationFrame(window))
+    {
+        restoreEditLayout = false;
+        const LRESULT result = DefSubclassProc(window, message, wparam, lparam);
+        if (!userSelectedStudio && IsWindowVisible(window))
+            restoreMaximized(window);
+        return result;
     }
     else if (message == WM_WINDOWPOSCHANGING
         && !(GetWindowLongPtrW(window, GWL_STYLE) & WS_CHILD))
@@ -636,6 +698,10 @@ extern "C" __declspec(dllexport) LRESULT CALLBACK ReniumBootstrapCbtHook(
 {
     if (!localHookInstalled)
     {
+        // Only Edit is launched with SW_SHOWNA. Play clients have their own layout.
+        STARTUPINFOW startup{};
+        GetStartupInfoW(&startup);
+        restoreEditLayout = (startup.dwFlags & STARTF_USESHOWWINDOW) && startup.wShowWindow == SW_SHOWNA;
         armCurrentThread();
         return handleCbtEvent(code, wparam, lparam);
     }

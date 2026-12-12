@@ -166,6 +166,10 @@ int main()
     REQUIRE(ReniumConfigureLaunch(selfPid));
     REQUIRE(!ReniumConfigureLaunch(selfPid + 1));
 
+    const RECT work{0, 0, 2560, 1380};
+    REQUIRE(matchesWorkArea({0, 25, 2560, 1405}, work));
+    REQUIRE(!matchesWorkArea({0, 0, 1280, 1380}, work));
+
     HWND mainWindow = reinterpret_cast<HWND>(3);
     HWND replacementWindow = reinterpret_cast<HWND>(7);
     CBTACTIVATESTRUCT activation{};
