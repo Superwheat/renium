@@ -1,5 +1,6 @@
 use super::*;
 use anyhow::ensure;
+use serde::{Deserialize, Serialize};
 
 const TOP_ENTRIES: usize = 10;
 const TOP_REFERENCES: usize = 15;
@@ -18,8 +19,8 @@ pub(super) fn save_report(path: &Path, result: &Value) -> Result<Value> {
         result["bytes"].as_u64() == Some(bytes.len() as u64) && !bytes.is_empty(),
         "Luau heap report was incomplete; no file was written"
     );
-    let report: Value = serde_json::from_slice(&bytes)
-        .context("Studio returned a Luau heap report that is not JSON")?;
+    let report: Snapshot =
+        serde_json::from_slice(&bytes).context("Invalid Luau heap report from Studio")?;
     let path = std::path::absolute(path)?;
     crate::system::files::atomic_write_file(&path, &bytes)?;
     Ok(json!({
@@ -29,94 +30,109 @@ pub(super) fn save_report(path: &Path, result: &Value) -> Result<Value> {
         "target": result["target"],
         "runtimeId": result["runtimeId"],
         "pid": result["pid"],
-        "summary": summarize(&report),
+        "summary": summarize(report),
         "hint": "unparentedInstanceReferences are Instances outside the DataModel that Luau still holds, with the paths keeping them alive; the file has the full per-script graph under Report.Graph and every root under Refs.Roots",
     }))
 }
 
-fn summarize(report: &Value) -> Value {
-    let heap = &report["Report"];
-    let refs = &report["Refs"];
+// Only materialize the levels the summary uses. serde_json skips unknown
+// fields iteratively, including arbitrarily deep descendants of each script.
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct Snapshot {
+    report: Report,
+    refs: References,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "PascalCase")]
+struct Report {
+    version: Value,
+    memcat_breakdown: Value,
+    tag_breakdown: Value,
+    userdata_breakdown: Value,
+    graph: Graph,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "PascalCase")]
+struct Graph {
+    total_size: Value,
+    children: Vec<Script>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all(deserialize = "PascalCase", serialize = "camelCase"))]
+struct Script {
+    name: String,
+    total_size: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source: Option<String>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "PascalCase")]
+struct References {
+    version: Option<u64>,
+    roots: Vec<Reference>,
+    unparented_references: Vec<Reference>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "PascalCase")]
+struct Reference {
+    name: String,
+    count: u64,
+    instances: u64,
+    paths: Vec<Vec<String>>,
+}
+
+fn summarize(snapshot: Snapshot) -> Value {
+    let Snapshot { report, refs } = snapshot;
+    let mut scripts = report.graph.children;
+    scripts.sort_by_key(|s| std::cmp::Reverse(s.total_size));
+    scripts.truncate(TOP_ENTRIES);
+    let root_count = refs.roots.len();
+    // Version 2 can list unparented Instances in Roots instead.
+    let mut entries =
+        if refs.unparented_references.is_empty() && refs.version.is_none_or(|v| v >= 2) {
+            refs.roots
+        } else {
+            refs.unparented_references
+        };
+    entries.sort_by_key(|r| std::cmp::Reverse(r.instances));
+    let references: Vec<_> = entries
+        .into_iter()
+        .take(TOP_REFERENCES)
+        .map(|r| {
+            let paths: Vec<_> = r
+                .paths
+                .iter()
+                .take(PATHS_PER_REFERENCE)
+                .map(|p| p.join(" > "))
+                .collect();
+            json!({"name": r.name, "count": r.count, "instances": r.instances, "paths": paths})
+        })
+        .collect();
     json!({
-        "version": heap["Version"],
-        "memoryCategories": top_stats(&heap["MemcatBreakdown"]),
-        "objectTags": top_stats(&heap["TagBreakdown"]),
-        "userdata": top_stats(&heap["UserdataBreakdown"]),
-        "graphTotalSize": heap["Graph"]["TotalSize"],
-        "largestScripts": largest_scripts(&heap["Graph"]),
-        "rootReferences": refs["Roots"].as_array().map_or(0, Vec::len),
-        "unparentedInstanceReferences": top_references(unparented_references(refs)),
+        "version": report.version,
+        "memoryCategories": top_stats(&report.memcat_breakdown),
+        "objectTags": top_stats(&report.tag_breakdown),
+        "userdata": top_stats(&report.userdata_breakdown),
+        "graphTotalSize": report.graph.total_size,
+        "largestScripts": scripts,
+        "rootReferences": root_count,
+        "unparentedInstanceReferences": references,
     })
 }
 
-/// Version 2 of Studio's reference report lists the Instances Luau holds
-/// outside the DataModel under `Roots` and leaves `UnparentedReferences`
-/// empty; version 1 filled the latter.
-fn unparented_references(refs: &Value) -> &Value {
-    let legacy = &refs["UnparentedReferences"];
-    if legacy.as_array().is_some_and(|entries| !entries.is_empty())
-        || refs["Version"].as_u64().is_some_and(|version| version < 2)
-    {
-        legacy
-    } else {
-        &refs["Roots"]
-    }
-}
-
-fn sorted_by<'a>(entries: &'a Value, key: &str) -> Vec<&'a Value> {
-    let mut entries: Vec<&Value> = entries.as_array().into_iter().flatten().collect();
-    entries.sort_by_key(|entry| std::cmp::Reverse(entry[key].as_u64().unwrap_or(0)));
-    entries
-}
-
 fn top_stats(entries: &Value) -> Vec<Value> {
-    sorted_by(entries, "Size")
+    let mut entries: Vec<_> = entries.as_array().into_iter().flatten().collect();
+    entries.sort_by_key(|entry| std::cmp::Reverse(entry["Size"].as_u64().unwrap_or(0)));
+    entries
         .into_iter()
         .take(TOP_ENTRIES)
         .map(|entry| json!({"name": entry["Name"], "size": entry["Size"], "count": entry["Count"]}))
-        .collect()
-}
-
-fn largest_scripts(graph: &Value) -> Vec<Value> {
-    sorted_by(&graph["Children"], "TotalSize")
-        .into_iter()
-        .take(TOP_ENTRIES)
-        .map(|entry| {
-            let mut script = json!({"name": entry["Name"], "totalSize": entry["TotalSize"]});
-            if entry["Source"].is_string() {
-                script["source"] = entry["Source"].clone();
-            }
-            script
-        })
-        .collect()
-}
-
-fn top_references(entries: &Value) -> Vec<Value> {
-    sorted_by(entries, "Instances")
-        .into_iter()
-        .take(TOP_REFERENCES)
-        .map(|entry| {
-            let paths: Vec<String> = entry["Paths"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .take(PATHS_PER_REFERENCE)
-                .map(|path| {
-                    path.as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter_map(Value::as_str)
-                        .collect::<Vec<_>>()
-                        .join(" > ")
-                })
-                .collect();
-            json!({
-                "name": entry["Name"],
-                "count": entry["Count"],
-                "instances": entry["Instances"],
-                "paths": paths,
-            })
-        })
         .collect()
 }
 
@@ -141,23 +157,29 @@ mod tests {
         let directory = std::env::temp_dir().join(format!("renium-heap-{}", std::process::id()));
         std::fs::create_dir_all(&directory).unwrap();
         let path = directory.join("heap.json");
+        let nested = format!("{}{{}}{}", r#"{"Children":["#.repeat(150), "]}".repeat(150));
+        let report = REPORT.replace(r#""Children":[]"#, &format!(r#""Children":[{nested}]"#));
         let result = json!({
-            "data": base64::encode(REPORT.as_bytes()),
-            "bytes": REPORT.len(),
+            "data": base64::encode(report.as_bytes()),
+            "bytes": report.len(),
             "target": "server",
             "runtimeId": "r1",
             "pid": 7,
         });
         let saved = save_report(&path, &result).unwrap();
         assert_eq!(saved["target"], "server");
-        assert_eq!(saved["bytes"], REPORT.len());
+        assert_eq!(saved["bytes"], report.len());
+        assert_eq!(
+            saved["summary"]["largestScripts"][0]["name"],
+            "RoundHandler"
+        );
         assert_eq!(
             saved["summary"]["unparentedInstanceReferences"][0]["name"],
             "Player"
         );
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), REPORT);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), report);
         let mut short = result.clone();
-        short["bytes"] = json!(REPORT.len() - 1);
+        short["bytes"] = json!(report.len() - 1);
         assert!(save_report(&path, &short).is_err());
         let mut text = result;
         text["data"] = json!(base64::encode(b"not json"));

@@ -10,10 +10,7 @@ const LIBMP_RELEASE_URL: &str = "https://api.github.com/repos/Roblox/libmp/relea
 const LIBMP_ASSET_NAME: &str = "LibMP.luau";
 const MAX_CAPTURE_BYTES: u64 = 128 * 1024 * 1024;
 const DUMP_MAGIC: &[u8] = b"A0BF";
-/// Studio keeps a fixed log per thread; frames whose entries were overwritten
-/// are dropped from a dump, so a busy place keeps fewer than the limit and
-/// can keep none.
-const NO_FRAMES_NOTE: &str = "The dump holds no complete frames: the engine's fixed per-thread profiler log held less than one frame of this runtime's data. Retry at a lighter moment or profile the server; use perf start for longer windows";
+const NO_FRAMES_NOTE: &str = "LibMP found no usable frame range. The dump may contain timings without thread logs. Retry at a lighter moment or use perf start for frame timings.";
 
 fn metadata_path(capture: &Path) -> PathBuf {
     let mut name = capture.as_os_str().to_owned();
@@ -85,7 +82,7 @@ pub(super) fn save_capture(path: &Path, result: &Value) -> Result<Value> {
     Ok(saved)
 }
 
-/// The number of complete frames a dump holds, when the parser is available
+/// The size of the frame range LibMP can analyze, when the parser is available
 /// and the bytes are a Studio dump; saving a capture never fails over this.
 fn frame_count(bytes: &[u8]) -> Option<u64> {
     if bytes.len() < 8 || &bytes[4..8] != DUMP_MAGIC {
