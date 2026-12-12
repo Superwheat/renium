@@ -84,8 +84,13 @@ local function pickUniqueIdentifier(source: string, base: string): string
 	end
 end
 
--- Injects cooperative loop-yield checks inline after every `do` and `repeat`
--- keyword without changing any line numbers in `source`.
+local signalMethods: { [string]: boolean } = { Connect = true, connect = true, ConnectParallel = true, Once = true }
+local keywords: { [string]: boolean } = {}
+for word in string.gmatch("and break do else elseif end false for function if in local nil not or repeat return then true until while", "%a+") do
+	keywords[word] = true
+end
+
+-- Insert loop checks and track signal connections without changing line numbers.
 function BridgeWatchdog.instrumentLuau(source: string, guardGlobalName: string): (string, string?, number)
 	if type(source) ~= "string" or source == "" then
 		return source, nil, 0
@@ -96,6 +101,19 @@ function BridgeWatchdog.instrumentLuau(source: string, guardGlobalName: string):
 
 	local guardLocal = pickUniqueIdentifier(source, "__rwd_g")
 	local insertPositions: { number } = {}
+	local snippets: { [number]: string } = {}
+	local function insert(at: number, text: string)
+		if not snippets[at] then
+			table.insert(insertPositions, at)
+		end
+		snippets[at] = (snippets[at] or "") .. text
+	end
+	-- Remember the start of a receiver across calls and indexing, e.g.
+	-- game:GetService("RunService").Heartbeat:Connect(callback).
+	local receiver: number? = nil
+	local receivers: { number } = {}
+	local tracking: { [number]: boolean } = {}
+	local declaration, signalMethod = false, false
 	local interpDepth = 0
 	local braceDepthStack: { number } = {}
 	local prevSignificantByte = 0
@@ -120,6 +138,8 @@ function BridgeWatchdog.instrumentLuau(source: string, guardGlobalName: string):
 				prevSignificantByte = 93
 				pos = skipLongBracket(source, afterOpen, eqCount)
 			else
+				table.insert(receivers, receiver or pos)
+				receiver = nil
 				prevSignificantByte = b
 				pos += 1
 			end
@@ -179,19 +199,36 @@ function BridgeWatchdog.instrumentLuau(source: string, guardGlobalName: string):
 			while pos <= len and isIdentPart(string.byte(source, pos)) do
 				pos += 1
 			end
+			local word = string.sub(source, wordStart, pos - 1)
+			signalMethod = prevSignificantByte == 58 and signalMethods[word] == true
 			if prevSignificantByte ~= 46 and prevSignificantByte ~= 58 then
-				local wordLen = pos - wordStart
-				if
-					(wordLen == 2 and string.sub(source, wordStart, pos - 1) == "do")
-					or (wordLen == 6 and string.sub(source, wordStart, pos - 1) == "repeat")
-				then
-					insertPositions[#insertPositions + 1] = pos
+				if word == "do" or word == "repeat" then
+					insert(pos, ` {guardLocal}();`)
 				end
+				receiver = if declaration or keywords[word] then nil else wordStart
+				declaration = word == "function"
 			end
 			prevSignificantByte = string.byte(source, pos - 1)
 		elseif b == 32 or b == 9 or b == 10 or b == 13 or b == 12 or b == 11 then
 			pos += 1
 		else
+			if b == 40 then
+				table.insert(receivers, receiver or pos)
+				if signalMethod and receiver then
+					insert(receiver, " " .. guardGlobalName .. "_track(")
+					tracking[#receivers] = true
+				end
+				receiver = nil
+			elseif b == 41 or b == 93 then
+				if tracking[#receivers] then
+					insert(pos + 1, ")")
+					tracking[#receivers] = nil
+				end
+				receiver = table.remove(receivers)
+			elseif b ~= 46 and b ~= 58 then
+				receiver = nil
+			end
+			signalMethod, declaration = false, false
 			prevSignificantByte = b
 			pos += 1
 		end
@@ -210,12 +247,12 @@ function BridgeWatchdog.instrumentLuau(source: string, guardGlobalName: string):
 	parts[outIndex] = `local {guardLocal}={guardGlobalName};`
 	outIndex += 1
 
-	local callSnippet = ` {guardLocal}();`
+	table.sort(insertPositions)
 	local last = startPos
 	for _, insertAt in ipairs(insertPositions) do
 		parts[outIndex] = string.sub(source, last, insertAt - 1)
 		outIndex += 1
-		parts[outIndex] = callSnippet
+		parts[outIndex] = snippets[insertAt]
 		outIndex += 1
 		last = insertAt
 	end

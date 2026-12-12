@@ -368,13 +368,19 @@ local function serializeApiValue(value, depth, seen)
 	return { _type = valueType, value = tostring(value) }
 end
 
-local function cancelTrackedThreads(threads)
-	for thread in pairs(threads) do
-		threads[thread] = nil
-		if coroutine.status(thread) ~= "dead" then
-			pcall(task.cancel, thread)
+local function stopEditWork(work)
+	if work.closed then
+		return
+	end
+	for item in pairs(work) do
+		work[item] = nil
+		if typeof(item) == "RBXScriptConnection" then
+			item:Disconnect()
+		elseif coroutine.status(item) ~= "dead" then
+			pcall(task.cancel, item)
 		end
 	end
+	work.closed = true
 end
 
 local MODULE_LOADING = {}
@@ -571,7 +577,7 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 	local deviceSimulatorStatusCache = nil
 	local captureProbeGui = nil
 	local captureProbeFrame = nil
-	local activeEditThreads = {}
+	local activeEditWork = {}
 	local editExecutionToken = 0
 	local activeEditExecutionThread = nil
 	local cancellationGeneration = 0
@@ -3717,8 +3723,8 @@ updateMouse()
 		local chunkName = if requestedChunkName == "" then "Renium" else requestedChunkName
 
 		local baseEnv = getfenv(0)
-		cancelTrackedThreads(activeEditThreads)
-		activeEditThreads = {}
+		stopEditWork(activeEditWork)
+		activeEditWork = {}
 		editExecutionToken += 1
 		local executionToken = editExecutionToken
 		local watchdog = runtimeContext.watchdog
@@ -3755,9 +3761,9 @@ updateMouse()
 			appendCapturedOutput(output, outputState, kind, ...)
 		end
 
-		local trackedThreads = {}
-		local trackedTask = createTrackedTaskProxy(trackedThreads, executionGuard)
-		local trackedCoroutine = createTrackedCoroutineProxy(trackedThreads)
+		local editWork = {}
+		local trackedTask = createTrackedTaskProxy(editWork, executionGuard)
+		local trackedCoroutine = createTrackedCoroutineProxy(editWork)
 		local baseGetfenv = getfenv
 		local baseSetfenv = setfenv
 		local env = setmetatable({}, { __index = baseEnv })
@@ -3768,6 +3774,18 @@ updateMouse()
 		env.delay = trackedTask.delay
 		if executionGuard ~= nil then
 			env[guardGlobalName] = executionGuard.check
+			env[guardGlobalName .. "_track"] = function(...)
+				local connection = ...
+				if typeof(connection) == "RBXScriptConnection" then
+					-- An already running callback can resume after disconnection.
+					if editWork.closed then
+						connection:Disconnect()
+					else
+						editWork[connection] = true
+					end
+				end
+				return ...
+			end
 			if type(baseEnv.wait) == "function" then
 				local baseLegacyWait = baseEnv.wait
 				env.wait = function(...)
@@ -3883,7 +3901,7 @@ updateMouse()
 			local sandboxKind, sandboxMessage = executionGuard.classifyError(packed[2])
 			if sandboxKind ~= nil then
 				activeEditExecutionThread = nil
-				cancelTrackedThreads(trackedThreads)
+				stopEditWork(editWork)
 				recordFinalWatchdog(sandboxSummary, "sandbox_abort")
 				local response: { [string]: any } = {
 					ok = false,
@@ -3912,7 +3930,7 @@ updateMouse()
 				pcall(task.cancel, executionThread)
 			end
 			activeEditExecutionThread = nil
-			cancelTrackedThreads(trackedThreads)
+			stopEditWork(editWork)
 			if operationGeneration == cancellationGeneration and cancellationError == nil then
 				recordFinalWatchdog(sandboxSummary, "sandbox_abort")
 			end
@@ -3939,7 +3957,7 @@ updateMouse()
 		activeEditExecutionThread = nil
 		local ownsOperation, ownershipError = pcall(assertOperationOwnership, operationGeneration)
 		if not ownsOperation then
-			cancelTrackedThreads(trackedThreads)
+			stopEditWork(editWork)
 			return {
 				ok = false,
 				error = tostring(ownershipError),
@@ -3949,7 +3967,7 @@ updateMouse()
 			}
 		end
 		if not packed[1] then
-			cancelTrackedThreads(trackedThreads)
+			stopEditWork(editWork)
 			recordFinalWatchdog(sandboxSummary, nil)
 			local response: { [string]: any } = {
 				ok = false,
@@ -3964,16 +3982,16 @@ updateMouse()
 			return response
 		end
 		if backgroundLifetimeSeconds then
-			activeEditThreads = trackedThreads
+			activeEditWork = editWork
 			task.delay(backgroundLifetimeSeconds, function()
 				if editExecutionToken == executionToken then
-					cancelTrackedThreads(activeEditThreads)
-					activeEditThreads = {}
+					stopEditWork(activeEditWork)
+					activeEditWork = {}
 				end
 			end)
 		else
-			cancelTrackedThreads(trackedThreads)
-			activeEditThreads = {}
+			stopEditWork(editWork)
+			activeEditWork = {}
 		end
 
 		recordFinalWatchdog(sandboxSummary, nil)
@@ -4429,8 +4447,8 @@ updateMouse()
 			pcall(task.cancel, activeEditExecutionThread)
 		end
 		activeEditExecutionThread = nil
-		cancelTrackedThreads(activeEditThreads)
-		activeEditThreads = {}
+		stopEditWork(activeEditWork)
+		activeEditWork = {}
 		for executionId, entry in pairs(retainedRunners) do
 			if entry.generation == cancelledGeneration then
 				retainedRunners[executionId] = nil

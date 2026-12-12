@@ -89,6 +89,17 @@ do
 	assert(fn() == 13, "user variable named __rwd_g must not collide")
 end
 
+-- Track the connection itself, even in a module with no loops.
+do
+	local code = Watchdog.instrumentLuau("return get().Heartbeat:Connect(function() end)", "__wd")
+	local signal = { Connect = function() return "connection" end }
+	local env = {
+		get = function() return { Heartbeat = signal } end,
+		__wd_track = function(c) return "tracked " .. c end,
+	}
+	assert(luau.load(code, { environment = env })() == "tracked connection")
+end
+
 -- 4. Execution guard: auto-yields long loop, records location, emits warning and incident.
 do
 	local now = 0
