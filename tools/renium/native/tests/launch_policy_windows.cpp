@@ -19,6 +19,7 @@ static bool observedLeftButtonHeld = false;
 static bool observedWindowVisible = true;
 static LONG_PTR observedWindowStyle = 0;
 static LONG_PTR observedWindowExStyle = 0;
+static HWND observedOwner = nullptr;
 static int subclassCalls = 0;
 static int removeSubclassCalls = 0;
 static bool invokeShowDuringSysCommand = false;
@@ -87,13 +88,21 @@ static SHORT WINAPI fakeGetAsyncKeyState(int vKey)
     return 0;
 }
 static BOOL WINAPI fakeIsWindowVisible(HWND) { return observedWindowVisible ? TRUE : FALSE; }
+static HWND WINAPI fakeGetWindow(HWND, UINT command) { return command == GW_OWNER ? observedOwner : nullptr; }
 static LONG_PTR WINAPI fakeGetWindowLongPtr(HWND, int index)
 {
     return index == GWL_EXSTYLE ? observedWindowExStyle : observedWindowStyle;
 }
 static LRESULT CALLBACK fakeDefault(HWND window, UINT message, WPARAM wparam, LPARAM lparam);
-static BOOL WINAPI fakeSetWindowSubclass(HWND, SUBCLASSPROC, UINT_PTR, DWORD_PTR)
+static HWND shownWindow = nullptr;
+static BOOL WINAPI fakeGetWindowSubclass(HWND window, SUBCLASSPROC, UINT_PTR, DWORD_PTR* shown)
 {
+    *shown = window == shownWindow;
+    return TRUE;
+}
+static BOOL WINAPI fakeSetWindowSubclass(HWND window, SUBCLASSPROC, UINT_PTR, DWORD_PTR shown)
+{
+    shownWindow = shown ? window : nullptr;
     ++subclassCalls;
     return TRUE;
 }
@@ -115,8 +124,10 @@ static BOOL WINAPI fakeRemoveWindowSubclass(HWND, SUBCLASSPROC, UINT_PTR)
 #define GetAsyncKeyState fakeGetAsyncKeyState
 #define IsWindowVisible fakeIsWindowVisible
 #define GetWindowLongPtrW fakeGetWindowLongPtr
+#define GetWindow fakeGetWindow
 #define DefSubclassProc fakeDefault
 #define SetWindowSubclass fakeSetWindowSubclass
+#define GetWindowSubclass fakeGetWindowSubclass
 #define RemoveWindowSubclass fakeRemoveWindowSubclass
 
 #include "../renium_launch_windows.cpp"
@@ -470,6 +481,55 @@ int main()
     // WM_NCDESTROY removes the window subclass cleanly.
     launchWindowProc(mainWindow, WM_NCDESTROY, 0, 0, 1, 0);
     REQUIRE(removeSubclassCalls == 1);
+
+    // Explorer can transfer activation before the out-of-context WinEvents
+    // run, after the mouse button / Alt key is already up. Repeated handoffs
+    // must work even with no previous successful selection.
+    InterlockedExchange(&userSelectedStudio, 0);
+    observedWindowStyle = WS_OVERLAPPEDWINDOW | WS_VISIBLE;
+    observedForegroundPid = 0;
+    // WS_VISIBLE alone is true during the initial ShowWindow activation.
+    REQUIRE(ReniumLaunchHook(HCBT_ACTIVATE, reinterpret_cast<WPARAM>(mainWindow), reinterpret_cast<LPARAM>(&activation)) == 1);
+    WINDOWPOS shown{};
+    shown.flags = SWP_SHOWWINDOW;
+    launchWindowProc(mainWindow, WM_WINDOWPOSCHANGED, 0, reinterpret_cast<LPARAM>(&shown), 1, 0);
+    REQUIRE(ReniumLaunchHook(HCBT_ACTIVATE, reinterpret_cast<WPARAM>(replacementWindow), reinterpret_cast<LPARAM>(&activation)) == 1);
+    for (int i = 0; i < 64; ++i)
+    {
+        launchWindowProc(mainWindow, WM_ACTIVATEAPP, FALSE, 0, 1, 0);
+        observedForegroundPid = i % 3 ? selfPid + 1 : 0;
+        observedForegroundClass = i % 3 == 1 ? L"MultitaskingViewFrame" : L"Shell_TrayWnd";
+        REQUIRE(ReniumLaunchHook(HCBT_ACTIVATE, reinterpret_cast<WPARAM>(mainWindow), reinterpret_cast<LPARAM>(&activation)) == 0);
+        WINDOWPOS move{};
+        move.hwndInsertAfter = HWND_TOP;
+        move.flags = SWP_NOMOVE | SWP_NOSIZE;
+        launchWindowProc(mainWindow, WM_WINDOWPOSCHANGING, 0, reinterpret_cast<LPARAM>(&move), 1, 0);
+        REQUIRE((move.flags & (SWP_NOACTIVATE | SWP_NOZORDER)) == 0);
+        REQUIRE(move.hwndInsertAfter == HWND_TOP);
+        REQUIRE(ReniumLaunchHook(HCBT_SETFOCUS, reinterpret_cast<WPARAM>(mainWindow), 0) == 0);
+        observedTime += 5;
+    }
+    launchWindowProc(mainWindow, WM_ACTIVATEAPP, FALSE, 0, 1, 0);
+    observedForegroundClass = L"Chrome_WidgetWin_1";
+    observedForegroundPid = selfPid + 1;
+    auto blocked = [&] {
+        return ReniumLaunchHook(HCBT_ACTIVATE, reinterpret_cast<WPARAM>(mainWindow), reinterpret_cast<LPARAM>(&activation)) == 1;
+    };
+    REQUIRE(blocked());
+    observedForegroundPid = 0;
+    observedWindowVisible = false;
+    REQUIRE(blocked());
+    observedWindowVisible = true;
+    observedOwner = replacementWindow;
+    REQUIRE(blocked());
+    observedOwner = nullptr;
+    observedWindowExStyle = WS_EX_TOOLWINDOW;
+    REQUIRE(blocked());
+    observedWindowExStyle = WS_EX_TOPMOST;
+    REQUIRE(blocked());
+    observedWindowExStyle = 0;
+    observedWindowStyle = WS_POPUP | WS_VISIBLE;
+    REQUIRE(blocked());
 
     std::puts("PASS: pure-hook launch guard policy");
     return 0;

@@ -261,6 +261,29 @@ static bool canBeExternallySelected(HWND window)
     return window && IsWindowVisible(window);
 }
 
+static LRESULT CALLBACK launchWindowProc(HWND, UINT, WPARAM, LPARAM, UINT_PTR, DWORD_PTR);
+
+// Explorer's activation can reach WH_CBT before SWITCHEND / CAPTUREEND
+// (or without either event). The old queue has already lost foreground,
+// so GetForegroundWindow can be null until we accept this activation.
+// Only allow that handoff for a visible, independent application frame.
+// Creating, showing and raising background windows remain guarded.
+static bool isFrameHandoff(HWND window)
+{
+    const HWND foreground = GetForegroundWindow();
+    if (foreground && !isTaskSwitcherWindow(foreground) && !isTaskbarOrTrayWindow(foreground))
+        return false;
+    DWORD_PTR shown = 0;
+    if (!GetWindowSubclass(window, launchWindowProc, 1, &shown) || !shown)
+        return false;
+    const LONG_PTR style = GetWindowLongPtrW(window, GWL_STYLE);
+    constexpr LONG_PTR frame = WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+    return (style & frame) == frame
+        && !(style & (WS_CHILD | WS_POPUP))
+        && !(GetWindowLongPtrW(window, GWL_EXSTYLE) & (WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE))
+        && !GetWindow(window, GW_OWNER);
+}
+
 static bool shouldBlockBackgroundAction(HWND window, const CBTACTIVATESTRUCT* activation)
 {
     if (!belongsToLaunch()
@@ -273,7 +296,8 @@ static bool shouldBlockBackgroundAction(HWND window, const CBTACTIVATESTRUCT* ac
         return false;
     }
     if (canBeExternallySelected(window)
-        && (isUserShellSelection() || externalActivationRequest()))
+        && (isUserShellSelection() || externalActivationRequest()
+            || (activation && isFrameHandoff(window))))
     {
         return false;
     }
@@ -407,6 +431,14 @@ static LRESULT CALLBACK launchWindowProc(
         noteForegroundLoss(window, false);
     else if (message == WM_DESTROY)
         noteForegroundLoss(window, true);
+    else if (message == WM_WINDOWPOSCHANGED && lparam)
+    {
+        // ShowWindow can request activation after WS_VISIBLE is set but
+        // before this notification. Track completed shows per HWND.
+        const auto flags = reinterpret_cast<const WINDOWPOS*>(lparam)->flags;
+        if (flags & (SWP_SHOWWINDOW | SWP_HIDEWINDOW))
+            SetWindowSubclass(window, launchWindowProc, id, IsWindowVisible(window));
+    }
     else if (message == WM_WINDOWPOSCHANGING
         && !(GetWindowLongPtrW(window, GWL_STYLE) & WS_CHILD))
     {
@@ -536,7 +568,7 @@ static BOOL CALLBACK subclassThreadWindow(HWND window, LPARAM)
 {
     if (!(GetWindowLongPtrW(window, GWL_STYLE) & WS_CHILD))
     {
-        SetWindowSubclass(window, launchWindowProc, 1, 0);
+        SetWindowSubclass(window, launchWindowProc, 1, IsWindowVisible(window));
         if (shouldBlockBackgroundAction(window, nullptr)
             && (!userSelectedStudio
                 || (GetWindowLongPtrW(window, GWL_EXSTYLE) & WS_EX_TOPMOST)))
