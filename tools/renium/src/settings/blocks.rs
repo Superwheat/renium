@@ -1,4 +1,4 @@
-//! Store version 12: a store in sections that are each their own compressed
+//! Store versions 12 and 13: a store in sections that are each their own compressed
 //! frame, so that reading the instances, reading a few rows or editing the
 //! values of a few rows decompresses and rewrites only what it needs.
 //!
@@ -13,7 +13,8 @@
 //!   those entries, followed by a frame for each of its longer entries. An
 //!   entry is its length shifted left by one, the low bit set where it is
 //!   held as the bytes of a base64 text that gives back exactly that text,
-//!   then those bytes or the text;
+//!   then those bytes or the text. In v13 a zero before a binary entry's
+//!   length marks packed words (see `pack_hull`);
 //! - the value blocks, one for each run of consecutive rows: a string table
 //!   of the texts shorter than `POOL_MIN_BYTES` by count and text, then the
 //!   hash of each pool entry the block names, rising; the property names,
@@ -39,7 +40,7 @@
 //! they stand. A zstd update changes the tag even where it gives the same
 //! bytes, so the first write after one is whole.
 //!
-//! Every store is written in this version, and a document has one file: each
+//! Writers emit v13. Readers also accept v12. A document has one file: each
 //! block's bytes come from its own rows, and the pool from the strings the
 //! blocks name, neither depending on any text but the block's own short
 //! ones. A writer that holds a file the same writer wrote copies each frame
@@ -55,7 +56,7 @@
 //! documents and the encoder of captured states both write it here, from the
 //! same collections they wrote v11 from, so the two write the same bytes
 //! where they did. The readers of `bytecode`, `property_edit` and
-//! `row_chunks` hand a v12 file to this module and give what they give for
+//! `row_chunks` hand a block store to this module and give what they give for
 //! the v11 file of the same document.
 
 use std::collections::BTreeMap;
@@ -90,7 +91,7 @@ const POOL_ALONE_BYTES: usize = 8 << 10;
 /// The revision of this writer, raised whenever it gives a document other
 /// bytes. A writer copies frames only from a file of its own revision and
 /// zstd version, since another compressor may give one content other bytes.
-const WRITER_REVISION: u64 = 1;
+const WRITER_REVISION: u64 = 2;
 /// The content a frame's read may reserve before it comes out: as much as its
 /// head gives, up to `FRAME_READ_RATIO` times its bytes or `FRAME_READ_START`,
 /// whichever is more; a read that needs more grows with what comes out.
@@ -165,12 +166,12 @@ pub(crate) fn store_payload_len(bytes: &[u8]) -> usize {
     }
 }
 
-/// Whether a file is a v12 store.
+/// Whether a file is a block store.
 pub(crate) fn is_block_store(bytes: &[u8]) -> bool {
     bytes
         .strip_prefix(SETTINGS_BINARY_MAGIC)
         .and_then(<[u8]>::first)
-        == Some(&SETTINGS_BINARY_VERSION)
+        .is_some_and(|version| matches!(*version, 12 | SETTINGS_BINARY_VERSION))
 }
 
 /// The first half of the SHA-256 of `parts`, one after another.
@@ -1158,21 +1159,59 @@ fn pool_frames<'s>(
 
 /// Appends a pool entry of `text` to a pool frame's content.
 fn write_pool_entry(content: &mut Vec<u8>, text: &str) -> Result<()> {
-    let looks_base64 = text.len().is_multiple_of(4)
-        && text
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='));
-    if looks_base64
+    // The standard decoder rejects invalid symbols, misplaced padding and
+    // nonzero trailing bits. Requiring full quartets rules out missing padding.
+    if text.len().is_multiple_of(4)
         && let Ok(bytes) = base64::decode(text)
-        && base64::encode(&bytes) == text
     {
-        write_var_u64(content, ((bytes.len() as u64) << 1) | 1)?;
-        content.extend_from_slice(&bytes);
+        let tag = ((bytes.len() as u64) << 1) | 1;
+        let packed = pack_hull(&bytes);
+        if packed.is_some() {
+            content.push(0);
+        }
+        write_var_u64(content, tag)?;
+        content.extend_from_slice(packed.as_deref().unwrap_or(&bytes));
     } else {
         write_var_u64(content, (text.len() as u64) << 1)?;
         content.extend_from_slice(text.as_bytes());
     }
     Ok(())
+}
+
+/// Collision hulls interleave runs of small triangle indices with coordinates.
+/// Align from the end to skip the variable-length prefix. Keep one byte per
+/// word, followed by the verbatim words that needed an escape. No float math.
+fn pack_hull(bytes: &[u8]) -> Option<Vec<u8>> {
+    if !matches!(bytes.strip_prefix(b"CSGPHS")?.first(), Some(6 | 7)) {
+        return None;
+    }
+    let (prefix, words) = bytes.as_rchunks::<4>();
+    let mut packed = Vec::with_capacity(bytes.len());
+    packed.extend_from_slice(prefix);
+    packed.resize(prefix.len() + words.len(), 0);
+    for (i, word) in words.iter().enumerate() {
+        let value = u32::from_le_bytes(*word);
+        if value >= 255 {
+            packed.extend_from_slice(word);
+        }
+        packed[prefix.len() + i] = value.min(255) as u8;
+    }
+    (packed.len() + 1 < bytes.len()).then_some(packed)
+}
+
+fn unpack_hull(reader: &mut BytecodeReader<'_>, len: usize) -> Result<Vec<u8>> {
+    let prefix = reader.read_bytes(len % 4)?;
+    let indices = reader.read_bytes(len / 4)?;
+    let mut bytes = Vec::with_capacity(len);
+    bytes.extend_from_slice(prefix);
+    for &index in indices {
+        if index == 255 {
+            bytes.extend_from_slice(reader.read_bytes(4)?);
+        } else {
+            bytes.extend_from_slice(&u32::from(index).to_le_bytes());
+        }
+    }
+    Ok(bytes)
 }
 
 fn compressed(content: &[u8]) -> Result<Section<'static>> {
@@ -1267,7 +1306,7 @@ impl<'a> BlockStore<'a> {
         let version = reader
             .read_u8()
             .context("Missing settings bytecode version")?;
-        if version != SETTINGS_BINARY_VERSION {
+        if !matches!(version, 12 | SETTINGS_BINARY_VERSION) {
             bail!("Settings bytecode version {version} is no block store");
         }
         let writer = [
@@ -1803,9 +1842,8 @@ impl<'a> BlockStore<'a> {
     /// properties `names` takes, `Attributes` for the attributes: each block
     /// of such a row keeps its table and its other property groups as they
     /// stand and takes those properties written anew from its rows, so every
-    /// other frame is copied and no pool frame is read. None where a value it
-    /// would write is a long string or holds a reference, which the tables as
-    /// they stand cannot name: `EditedStore::encode_patched` writes those.
+    /// other frame is copied and no pool frame is read. Another writer's file
+    /// or a new long string or reference needs `EditedStore::encode_patched`.
     #[cfg(any(windows, target_os = "macos", test))]
     pub(crate) fn patched(
         &self,
@@ -1813,6 +1851,9 @@ impl<'a> BlockStore<'a> {
         names: &(dyn Fn(&str) -> bool + Sync),
         patch: &(dyn Fn(usize, &mut SettingsBytecodeInstance) + Sync),
     ) -> Result<Option<Vec<u8>>> {
+        if !self.of_this_writer() {
+            return Ok(None);
+        }
         let lookup = SettingsBinaryInstanceLookup::default();
         let written = |index: usize, block: &Block| -> Result<Option<Section<'_>>> {
             if !rows[block.rows()].contains(&true) {
@@ -3358,14 +3399,22 @@ impl<'a> BlockStore<'a> {
         let mut reader = BytecodeReader::new(&content);
         let mut texts = Vec::with_capacity(reader.capacity(frame.entries.len(), 1));
         for _ in 0..frame.entries.len() {
-            let tag = reader.read_len("pool entry")?;
+            let mut tag = reader.read_len("pool entry")?;
+            let packed = tag == 0 && self.bytes[SETTINGS_BINARY_MAGIC.len()] >= 13;
+            if packed {
+                tag = reader.read_len("packed pool entry")?;
+                anyhow::ensure!(tag & 1 == 1, "Packed pool entry must be binary");
+            }
             let (len, binary) = (tag >> 1, tag & 1 == 1);
             check_settings_string_len(if binary { len.div_ceil(3) * 4 } else { len })?;
-            let bytes = reader.read_bytes(len)?;
-            let text = if binary {
-                base64::encode(bytes)
+            let text = if packed {
+                self.budget.take(len)?;
+                base64::encode(unpack_hull(&mut reader, len)?)
+            } else if binary {
+                base64::encode(reader.read_bytes(len)?)
             } else {
-                String::from_utf8(bytes.to_vec()).context("Invalid UTF-8 pool entry")?
+                String::from_utf8(reader.read_bytes(len)?.to_vec())
+                    .context("Invalid UTF-8 pool entry")?
             };
             anyhow::ensure!(
                 text.len() >= POOL_MIN_BYTES,

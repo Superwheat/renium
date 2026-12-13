@@ -1449,6 +1449,19 @@ fn in_rows(count: usize, payload: impl Fn(usize) -> Option<String>) -> SettingsB
     }
 }
 
+#[test]
+fn collision_hulls_pack_small_words_and_keep_every_bit() {
+    let mut hull = b"CSGPHS\x07\0\0\0\x01".to_vec();
+    for word in (0..256_u32).flat_map(|i| [i, 0xffff_ffff - i, i % 23]) {
+        hull.extend_from_slice(&word.to_le_bytes());
+    }
+    let document = in_rows(1, |_| Some(base64::encode(&hull)));
+    let bytes = in_blocks(&document, BLOCK_ROWS).unwrap();
+    let store = BlockStore::open(&bytes).unwrap();
+    assert!(store.pool[0].frame.decoded < hull.len());
+    assert_eq!(store.decode().unwrap(), document);
+}
+
 /// A flipped bit in a block or a pool frame an edit does not touch fails the
 /// edit, as it fails a read: the edit writes nothing, so the file stays as it
 /// was.

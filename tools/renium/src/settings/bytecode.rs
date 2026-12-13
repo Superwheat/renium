@@ -223,7 +223,7 @@ const SETTINGS_BINARY_MIN_VERSION: u8 = 10;
 /// The last version of a store in one frame (see `blocks` for the version
 /// every store is written in).
 const SETTINGS_COLUMN_VERSION: u8 = 11;
-pub(crate) const SETTINGS_BINARY_VERSION: u8 = 12;
+pub(crate) const SETTINGS_BINARY_VERSION: u8 = 13;
 pub(crate) const SETTINGS_REFERENCE_SELECTOR_KEYS: [&str; 9] = [
     "instanceIndex",
     "settingsId",
@@ -2518,6 +2518,9 @@ fn encode_settings_bytecode_payload_collected(
 /// matching on several threads takes the time level 1 took on one, and a
 /// large store comes out a sixth smaller.
 const STORE_COMPRESSION_LEVEL: i32 = 6;
+/// Match four-byte runs in the id and property columns even when zstd
+/// would choose a longer minimum for the size of the frame.
+const STORE_MIN_MATCH: u32 = 4;
 /// How far back a match may lie: a store repeats values megabytes apart.
 /// Every zstd reader accepts this window without being told to.
 const STORE_WINDOW_LOG: u32 = 27;
@@ -2534,6 +2537,14 @@ fn compression_workers() -> u32 {
 #[cfg(test)]
 fn compress_store_payload(payload: &[u8], workers: u32) -> Result<Vec<u8>> {
     compress_store_frame(payload, workers, false)
+}
+
+fn frame_compressor() -> Result<zstd::bulk::Compressor<'static>> {
+    use zstd::zstd_safe::CParameter;
+    let mut compressor = zstd::bulk::Compressor::new(STORE_COMPRESSION_LEVEL)?;
+    compressor.set_parameter(CParameter::MinMatch(STORE_MIN_MATCH))?;
+    compressor.set_parameter(CParameter::ChecksumFlag(true))?;
+    Ok(compressor)
 }
 
 /// Reusable per-worker zstd compression/decompression contexts.
@@ -2554,17 +2565,12 @@ impl FrameCodec {
     }
 
     pub(super) fn compress_frame(&mut self, payload: &[u8]) -> Result<Vec<u8>> {
-        use zstd::zstd_safe::CParameter;
         if payload.len() >= LARGE_STORE_PAYLOAD_BYTES {
             return compress_store_frame(payload, 1, true);
         }
         let compressor = match self.small_cctx.as_mut() {
             Some(compressor) => compressor,
-            None => {
-                let mut compressor = zstd::bulk::Compressor::new(STORE_COMPRESSION_LEVEL)?;
-                compressor.set_parameter(CParameter::ChecksumFlag(true))?;
-                self.small_cctx.insert(compressor)
-            }
+            None => self.small_cctx.insert(frame_compressor()?),
         };
         let bound = zstd::zstd_safe::compress_bound(payload.len());
         if self.piece.len() < bound {
@@ -2591,9 +2597,7 @@ fn compress_store_frame(payload: &[u8], workers: u32, checksum: bool) -> Result<
         if !checksum {
             return Ok(zstd::bulk::compress(payload, STORE_COMPRESSION_LEVEL)?);
         }
-        let mut compressor = zstd::bulk::Compressor::new(STORE_COMPRESSION_LEVEL)?;
-        compressor.set_parameter(CParameter::ChecksumFlag(true))?;
-        return Ok(compressor.compress(payload)?);
+        return Ok(frame_compressor()?.compress(payload)?);
     }
     // The frame leaves the compressor a piece at a time: one call with room
     // for the whole of it reserves as many bytes as the payload has, several
@@ -2602,6 +2606,7 @@ fn compress_store_frame(payload: &[u8], workers: u32, checksum: bool) -> Result<
     let mut context = CCtx::create();
     for parameter in [
         CParameter::CompressionLevel(STORE_COMPRESSION_LEVEL),
+        CParameter::MinMatch(STORE_MIN_MATCH),
         CParameter::EnableLongDistanceMatching(true),
         CParameter::WindowLog(STORE_WINDOW_LOG),
         CParameter::NbWorkers(workers.max(1)),
@@ -2633,6 +2638,7 @@ fn compress_store_payload_at_once(payload: &[u8], workers: u32) -> Result<Vec<u8
     use zstd::zstd_safe::CParameter;
     let mut compressor = zstd::bulk::Compressor::new(STORE_COMPRESSION_LEVEL)?;
     if payload.len() >= LARGE_STORE_PAYLOAD_BYTES {
+        compressor.set_parameter(CParameter::MinMatch(STORE_MIN_MATCH))?;
         compressor.set_parameter(CParameter::EnableLongDistanceMatching(true))?;
         compressor.set_parameter(CParameter::WindowLog(STORE_WINDOW_LOG))?;
         compressor.set_parameter(CParameter::NbWorkers(workers.max(1)))?;
