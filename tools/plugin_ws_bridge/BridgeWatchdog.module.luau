@@ -522,7 +522,7 @@ function BridgeWatchdog.new(options: {
 
 		local now = clock()
 		local warnKey = `{tostring(entry.kind)}:{tostring(entry.source)}`
-		if (lastWarnAtByKey[warnKey] or -math.huge) + WARN_COOLDOWN_SECONDS <= now then
+		if entry.kind ~= "auto_yield" and (lastWarnAtByKey[warnKey] or -math.huge) + WARN_COOLDOWN_SECONDS <= now then
 			lastWarnAtByKey[warnKey] = now
 			local detailText = if entry.phase then ` ({entry.phase})` else ""
 			local timingText = if type(entry.elapsedMs) == "number"

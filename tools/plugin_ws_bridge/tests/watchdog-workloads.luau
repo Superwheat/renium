@@ -255,6 +255,7 @@ end
 do
 	local now = 100
 	local emitted = {}
+	local warned = false
 	local wd = Watchdog.new({
 		clock = function()
 			return now
@@ -269,8 +270,11 @@ do
 		onIncident = function(inc)
 			table.insert(emitted, inc)
 		end,
-		warnFn = function() end,
+		warnFn = function() warned = true end,
 	})
+
+	wd.recordIncident({ kind = "auto_yield", source = "executeLuau" })
+	assert(not warned and emitted[1].kind == "auto_yield", "auto-yields should only appear in diagnostics")
 
 	local runs = 0
 	local flaky = wd.wrapCallback("TestCallback", function()
@@ -287,7 +291,7 @@ do
 			sawCircuit = true
 		end
 	end
-	assert(sawCircuit, "expected circuit_open incident")
+	assert(sawCircuit and warned, "expected circuit breaker incident and warning")
 
 	now += 11
 	flaky()
