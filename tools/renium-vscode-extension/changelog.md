@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.6.18 - 2026-12-13
+
+### Before opening a shared project
+
+Upgrade everyone who edits the project, including CI, before saving changes. Renium reads stores from v10 through v14 and writes v14 when you edit a store or run `rbx bpack`. Earlier public releases cannot read v14. No manual migration is required.
+
+### Improvements
+
+- **Game data storage** packs collision meshes more efficiently and speeds up repacking. Script files stay unchanged. Some older single-block stores can grow when converted for faster edits.
+- **Automatic updates** can install a new release when Renium is idle and Studio is disconnected. Use `rbx upd auto off` to opt out.
+
+### Bug fixes
+
+- On Windows, Alt+Tab and taskbar clicks can bring Studio forward again. Background launches restore maximized windows.
+- Edit-mode Luau commands clean up signal listeners when they finish, preventing repeated watchdog errors from callbacks in required modules.
+- Heap reports with deeply nested graphs load successfully. MicroProfiler explains when a dump contains no complete frames.
+- On Linux, `rbx inp` can identify the correct Studio process under Wine when the Wine server shares its socket.
+
 ## 0.6.17 - 2026-12-10
 
 ### Improvements

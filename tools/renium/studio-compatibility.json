@@ -2,6 +2,16 @@
   "schemaVersion": 1,
   "releases": [
     {
+      "reniumVersion": "0.6.18",
+      "tag": "v0.6.18",
+      "date": "2026-12-13",
+      "studioVersions": [
+        "0.750.0.7502041"
+      ],
+      "kind": "release",
+      "notes": "Store v14 with more compact collision meshes, Windows focus and maximized window fixes, Edit callback cleanup, deep heap reports and idle updates."
+    },
+    {
       "reniumVersion": "0.6.17",
       "tag": "v0.6.17",
       "date": "2026-12-10",
