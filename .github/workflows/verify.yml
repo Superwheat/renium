@@ -217,9 +217,16 @@ jobs:
       - name: Build and test the CLI
         env:
           RENIUM_NO_AUDIO_HELPERS: "1"
+          RUST_TEST_THREADS: "8"
+          RAYON_NUM_THREADS: "2"
           CARGO_INCREMENTAL: ${{ github.event_name == 'push' && '1' || '0' }}
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
+          # Leave room for Studio on the desktop runner, including during compilation
+          # and tests that create their own thread pools.
+          if ($env:GITHUB_EVENT_NAME -eq 'push' -and [Environment]::ProcessorCount -gt 8) {
+            [System.Diagnostics.Process]::GetCurrentProcess().ProcessorAffinity = 0xff
+          }
           # Paths of the build machine never reach the binary or the logs.
           $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $HOME ".cargo" }
           $env:RUSTFLAGS = "--remap-path-prefix=$cargoHome=/cargo --remap-path-prefix=$PWD=/renium --remap-path-prefix=$HOME=/home"
