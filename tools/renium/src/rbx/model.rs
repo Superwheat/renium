@@ -3368,15 +3368,15 @@ pub(crate) fn bytecode_repack(mut args: BytecodeRepackArgs) -> Result<()> {
             None => encode_settings_bytecode(&SettingsBytecode::read_file(&settings_file)?)?,
         };
         let changed = fs::read(&settings_file)? != encoded;
-        write_bytes_if_changed(&settings_file, &encoded)?;
+        if changed {
+            write_bytes_if_changed(&settings_file, &encoded)?;
+            changed_paths.push(settings_file.clone());
+        }
         let after = fs::metadata(&settings_file)
             .with_context(|| format!("Failed to stat {}", settings_file.display()))?
             .len();
         total_before += before;
         total_after += after;
-        if changed {
-            changed_paths.push(settings_file.clone());
-        }
         rewritten.push(json!({
             "path": settings_file,
             "changed": changed,

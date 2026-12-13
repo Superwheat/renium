@@ -1,4 +1,4 @@
-//! Store versions 12 and 13: a store in sections that are each their own compressed
+//! Store versions 12–14: a store in sections that are each their own compressed
 //! frame, so that reading the instances, reading a few rows or editing the
 //! values of a few rows decompresses and rewrites only what it needs.
 //!
@@ -13,8 +13,8 @@
 //!   those entries, followed by a frame for each of its longer entries. An
 //!   entry is its length shifted left by one, the low bit set where it is
 //!   held as the bytes of a base64 text that gives back exactly that text,
-//!   then those bytes or the text. In v13 a zero before a binary entry's
-//!   length marks packed words (see `pack_hull`);
+//!   then those bytes or the text. A zero before a binary entry's length
+//!   marks packed words (v13+), a one marks a collision mesh (v14+);
 //! - the value blocks, one for each run of consecutive rows: a string table
 //!   of the texts shorter than `POOL_MIN_BYTES` by count and text, then the
 //!   hash of each pool entry the block names, rising; the property names,
@@ -40,7 +40,7 @@
 //! they stand. A zstd update changes the tag even where it gives the same
 //! bytes, so the first write after one is whole.
 //!
-//! Writers emit v13. Readers also accept v12. A document has one file: each
+//! Writers emit v14. Readers also accept v12 and v13. A document has one file: each
 //! block's bytes come from its own rows, and the pool from the strings the
 //! blocks name, neither depending on any text but the block's own short
 //! ones. A writer that holds a file the same writer wrote copies each frame
@@ -64,6 +64,8 @@ use std::io::Read;
 use std::ops::Range;
 use std::sync::{LazyLock, OnceLock};
 
+use base64_fast::Engine as _;
+
 use super::captured::{Moved, half_digest};
 use super::property_edit::{StoreRows, names_an_instance_by_id};
 use super::*;
@@ -76,6 +78,22 @@ pub(crate) mod sim;
 
 #[path = "bulk_diff.rs"]
 pub(crate) mod bulk_diff;
+
+#[path = "hulls.rs"]
+mod hulls;
+
+#[cfg(any(
+    target_arch = "x86_64",
+    all(target_arch = "aarch64", target_feature = "neon")
+))]
+static BASE64: LazyLock<base64_fast::engine::Simd> = LazyLock::new(|| {
+    base64_fast::engine::Simd::standard(base64_fast::engine::general_purpose::PAD)
+});
+#[cfg(not(any(
+    target_arch = "x86_64",
+    all(target_arch = "aarch64", target_feature = "neon")
+)))]
+use base64_fast::engine::general_purpose::STANDARD as BASE64;
 
 /// The rows of a value block; the last block holds what is left.
 pub(super) const BLOCK_ROWS: usize = 4096;
@@ -91,7 +109,7 @@ const POOL_ALONE_BYTES: usize = 8 << 10;
 /// The revision of this writer, raised whenever it gives a document other
 /// bytes. A writer copies frames only from a file of its own revision and
 /// zstd version, since another compressor may give one content other bytes.
-const WRITER_REVISION: u64 = 2;
+const WRITER_REVISION: u64 = 3;
 /// The content a frame's read may reserve before it comes out: as much as its
 /// head gives, up to `FRAME_READ_RATIO` times its bytes or `FRAME_READ_START`,
 /// whichever is more; a read that needs more grows with what comes out.
@@ -171,7 +189,7 @@ pub(crate) fn is_block_store(bytes: &[u8]) -> bool {
     bytes
         .strip_prefix(SETTINGS_BINARY_MAGIC)
         .and_then(<[u8]>::first)
-        .is_some_and(|version| matches!(*version, 12 | SETTINGS_BINARY_VERSION))
+        .is_some_and(|version| (12..=SETTINGS_BINARY_VERSION).contains(version))
 }
 
 /// The first half of the SHA-256 of `parts`, one after another.
@@ -1159,18 +1177,20 @@ fn pool_frames<'s>(
 
 /// Appends a pool entry of `text` to a pool frame's content.
 fn write_pool_entry(content: &mut Vec<u8>, text: &str) -> Result<()> {
-    // The standard decoder rejects invalid symbols, misplaced padding and
-    // nonzero trailing bits. Requiring full quartets rules out missing padding.
+    // Only canonical, padded base64 can round-trip through the binary form.
     if text.len().is_multiple_of(4)
-        && let Ok(bytes) = base64::decode(text)
+        && let Ok(bytes) = BASE64.decode(text)
     {
         let tag = ((bytes.len() as u64) << 1) | 1;
         let packed = pack_hull(&bytes);
-        if packed.is_some() {
-            content.push(0);
-        }
+        let payload = if let Some((kind, ref data)) = packed {
+            content.push(kind);
+            data
+        } else {
+            &bytes
+        };
         write_var_u64(content, tag)?;
-        content.extend_from_slice(packed.as_deref().unwrap_or(&bytes));
+        content.extend_from_slice(payload);
     } else {
         write_var_u64(content, (text.len() as u64) << 1)?;
         content.extend_from_slice(text.as_bytes());
@@ -1181,9 +1201,12 @@ fn write_pool_entry(content: &mut Vec<u8>, text: &str) -> Result<()> {
 /// Collision hulls interleave runs of small triangle indices with coordinates.
 /// Align from the end to skip the variable-length prefix. Keep one byte per
 /// word, followed by the verbatim words that needed an escape. No float math.
-fn pack_hull(bytes: &[u8]) -> Option<Vec<u8>> {
+fn pack_hull(bytes: &[u8]) -> Option<(u8, Vec<u8>)> {
     if !matches!(bytes.strip_prefix(b"CSGPHS")?.first(), Some(6 | 7)) {
         return None;
+    }
+    if let Some(mesh) = hulls::pack(bytes) {
+        return Some((1, mesh));
     }
     let (prefix, words) = bytes.as_rchunks::<4>();
     let mut packed = Vec::with_capacity(bytes.len());
@@ -1196,7 +1219,7 @@ fn pack_hull(bytes: &[u8]) -> Option<Vec<u8>> {
         }
         packed[prefix.len() + i] = value.min(255) as u8;
     }
-    (packed.len() + 1 < bytes.len()).then_some(packed)
+    (packed.len() + 1 < bytes.len()).then_some((0, packed))
 }
 
 fn unpack_hull(reader: &mut BytecodeReader<'_>, len: usize) -> Result<Vec<u8>> {
@@ -1306,7 +1329,7 @@ impl<'a> BlockStore<'a> {
         let version = reader
             .read_u8()
             .context("Missing settings bytecode version")?;
-        if !matches!(version, 12 | SETTINGS_BINARY_VERSION) {
+        if !(12..=SETTINGS_BINARY_VERSION).contains(&version) {
             bail!("Settings bytecode version {version} is no block store");
         }
         let writer = [
@@ -1814,7 +1837,14 @@ impl<'a> BlockStore<'a> {
         for batch in rest.chunks(RESTRUCTURED_BATCH) {
             self.budget.renew(self.bytes.len());
             let _batch = crate::app::profile::span("store block batch written");
-            for (index, block) in batch.iter().zip(self.rewritten(edit, batch)?) {
+            // Blocks whose rows stay put can be read, rebuilt and dropped
+            // independently. Moved rows still share one read of their sources.
+            let group = if edit.kept { 1 } else { batch.len() };
+            let parts = batch
+                .par_chunks(group)
+                .map(|part| self.rewritten(edit, part))
+                .collect::<Result<Vec<_>>>()?;
+            for (index, block) in batch.iter().zip(parts.into_iter().flatten()) {
                 written[*index] = Some(Some(block));
             }
         }
@@ -3399,19 +3429,28 @@ impl<'a> BlockStore<'a> {
         let mut reader = BytecodeReader::new(&content);
         let mut texts = Vec::with_capacity(reader.capacity(frame.entries.len(), 1));
         for _ in 0..frame.entries.len() {
-            let mut tag = reader.read_len("pool entry")?;
-            let packed = tag == 0 && self.bytes[SETTINGS_BINARY_MAGIC.len()] >= 13;
-            if packed {
-                tag = reader.read_len("packed pool entry")?;
-                anyhow::ensure!(tag & 1 == 1, "Packed pool entry must be binary");
-            }
+            let first = reader.read_len("pool entry")?;
+            let tag = if first < 2 {
+                let tag = reader.read_len("packed pool entry")?;
+                anyhow::ensure!(
+                    self.bytes[SETTINGS_BINARY_MAGIC.len()] >= 13 + first as u8 && tag & 1 == 1,
+                    "Invalid packed pool entry"
+                );
+                tag
+            } else {
+                first
+            };
             let (len, binary) = (tag >> 1, tag & 1 == 1);
             check_settings_string_len(if binary { len.div_ceil(3) * 4 } else { len })?;
-            let text = if packed {
+            let text = if first < 2 {
                 self.budget.take(len)?;
-                base64::encode(unpack_hull(&mut reader, len)?)
+                BASE64.encode(if first == 0 {
+                    unpack_hull(&mut reader, len)?
+                } else {
+                    hulls::unpack(&mut reader, len)?
+                })
             } else if binary {
-                base64::encode(reader.read_bytes(len)?)
+                BASE64.encode(reader.read_bytes(len)?)
             } else {
                 String::from_utf8(reader.read_bytes(len)?.to_vec())
                     .context("Invalid UTF-8 pool entry")?

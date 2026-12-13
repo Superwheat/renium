@@ -1455,11 +1455,25 @@ fn collision_hulls_pack_small_words_and_keep_every_bit() {
     for word in (0..256_u32).flat_map(|i| [i, 0xffff_ffff - i, i % 23]) {
         hull.extend_from_slice(&word.to_le_bytes());
     }
-    let document = in_rows(1, |_| Some(base64::encode(&hull)));
-    let bytes = in_blocks(&document, BLOCK_ROWS).unwrap();
-    let store = BlockStore::open(&bytes).unwrap();
-    assert!(store.pool[0].frame.decoded < hull.len());
-    assert_eq!(store.decode().unwrap(), document);
+    let mut mesh = b"CSGPHS\x07".to_vec();
+    mesh.resize(51, 0);
+    for i in 0..32_u32 {
+        mesh.extend_from_slice(&[0; 40]);
+        let vertices = [9, 4, i, 0x80000000, 0x7fc00001, i, i + 1, 0, i + 2, i, i];
+        mesh.extend(
+            vertices
+                .into_iter()
+                .chain([6, 0, 1, 2, 0, 2, 1])
+                .flat_map(u32::to_le_bytes),
+        );
+    }
+    for (data, factor) in [(hull, 1), (mesh, 4)] {
+        let document = in_rows(1, |_| Some(base64::encode(&data)));
+        let bytes = in_blocks(&document, BLOCK_ROWS).unwrap();
+        let store = BlockStore::open(&bytes).unwrap();
+        assert!(store.pool[0].frame.decoded < data.len() / factor);
+        assert_eq!(store.decode().unwrap(), document);
+    }
 }
 
 /// A flipped bit in a block or a pool frame an edit does not touch fails the

@@ -223,7 +223,7 @@ const SETTINGS_BINARY_MIN_VERSION: u8 = 10;
 /// The last version of a store in one frame (see `blocks` for the version
 /// every store is written in).
 const SETTINGS_COLUMN_VERSION: u8 = 11;
-pub(crate) const SETTINGS_BINARY_VERSION: u8 = 13;
+pub(crate) const SETTINGS_BINARY_VERSION: u8 = 14;
 pub(crate) const SETTINGS_REFERENCE_SELECTOR_KEYS: [&str; 9] = [
     "instanceIndex",
     "settingsId",
