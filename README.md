@@ -1,156 +1,193 @@
-<p align="right">
-<a href="https://github.com/Superwheat/renium"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/icon-white.png"><source media="(prefers-color-scheme: light)" srcset="assets/icon-black.png"><img align="left" src="assets/icon-white.png" width="36" alt="Renium"></picture></a>
-<a href="tools/renium/README.md"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/readme/link-docs-dark.svg"><img alt="CLI Docs" src="assets/readme/link-docs-light.svg"></picture></a>
-<a href="https://discord.gg/wwTFHSSNn3"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/readme/link-discord-dark.svg"><img alt="Discord" src="assets/readme/link-discord-light.svg"></picture></a>
-<a href="https://github.com/Superwheat/renium/releases/latest"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/readme/link-download-dark.svg"><img alt="Download" src="assets/readme/link-download-light.svg"></picture></a>
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: light)" srcset="assets/icon-black.png">
+    <img src="assets/icon-white.png" alt="" width="68">
+  </picture>
 </p>
 
-<div align="center">
+<h1 align="center">Renium</h1>
+<p align="center"><strong>Two-way sync and playtesting for Roblox Studio</strong></p>
+<p align="center">
+  <a href="https://github.com/Superwheat/renium/releases/latest"><img alt="Download the latest release" src="https://github.com/Superwheat/renium/raw/badges/release.svg"></a>
+  <a href="https://github.com/Superwheat/renium/actions/workflows/native-canary.yml"><img alt="Studio compatibility checks" src="https://github.com/Superwheat/renium/raw/badges/canary.svg"></a>
+  <a href="https://discord.gg/wwTFHSSNn3"><img alt="Discord" src="assets/readme/badge-discord.svg"></a>
+</p>
 
-# Full two-way sync and Studio automation.
+Move a door in Studio and the change lands in your project folder. Save its controller in your editor and Studio picks up the new code. Renium keeps both sides in sync, including the references between them.
 
-_Native Roblox Studio sync, background playtesting, and MCP automation for large places and AI agents._
+Use `rbx` from your terminal, editor, or AI agent to build a place offline and run multiplayer tests in the background. **Syncing never publishes your game.**
 
-**2.2× fewer tokens** and **40% faster** than Roblox's default Studio MCP.
+On our [202k-instance benchmark](#benchmarks), Renium 0.6.18 pushed one script in **0.19 seconds** and stored a **37.09 MB** place in **27.45 MB** of project files.
 
-[![GitHub Release](https://github.com/Superwheat/renium/raw/badges/release.svg)](https://github.com/Superwheat/renium/releases/latest) [![Studio Canary](https://github.com/Superwheat/renium/raw/badges/canary.svg)](https://github.com/Superwheat/renium/actions/workflows/native-canary.yml) [![Discord](assets/readme/badge-discord.svg)](https://discord.gg/wwTFHSSNn3)
-
----
-
-### Native speed at any scale
-
-<img src="assets/benchmarks/tool-comparison-speed-memory.png" width="100%" alt="Whole-place sync: Renium vs Argon, Rojo, and Azul on a 202,553-instance place">
-
-</div>
-
-Renium hands Studio its own binary format instead of scripting `Instance.new` one call at a time — syncing **202,553 instances** (37 MB `.rbxl`) in **2.4 s pull / 7.0 s push** under **1.4 GB** peak RAM, and pushing single script edits in **0.2 s**.
-
-<details>
-<summary>All 202k-place operation timings & raw benchmark tables</summary>
-
-<br/>
-
-![Renium on a 202,553-instance place](assets/benchmarks/renium-202k-operations.png)
-
-| Action | Time | Peak memory |
-|---|---|---|
-| Check Studio and files when nothing changed | 0.1 s | 0.4 GB |
-| Send one changed script to Studio | 0.2 s | 0.4 GB |
-| Send one changed property to Studio | 0.3 s | 0.4 GB |
-| Bring one Studio property change into files | 0.5 s | 0.5 GB |
-| Start Live Sync when nothing changed | 0.5 s | 0.5 GB |
-| Push a terrain edit (changed voxel chunks only) | 0.7 to 0.8 s | 0.7 GB |
-| Save and close Studio (`rbx sx --save`) | 2.1 s | 1.3 GB |
-| Pull the entire place into an empty project | 2.4 s | 0.8 GB |
-| Push the entire project into an empty Studio place | 7.0 s | 1.4 GB |
-
-| Operation | Renium | Argon 2.0.29 | Rojo 7.7 | Azul 2.5.0 |
-|---|---|---|---|---|
-| Live Studio → Files (202k instances) | ✅ 2.4 s (0.8 GB) | ❌ failed after 55 s (freezes Studio) | ❌ one-way only | ⚠️ 16.1 s scripts only; 31.0 s (3.3 GB) w/ `azul pack` |
-| Live Files → Studio (202k instances) | ✅ 7.0 s (1.4 GB) | ❌ OOM at 6.9 GB | ⚠️ plugin-limited (no Terrain/meshes/unions/locked props) | ❌ `Instance.new` at ~129/s (~26 min projected) |
-| Offline `.rbxl` import (202k) | ✅ 1.4 s (0.9 GB) | ❌ none | ❌ failed on duplicate names (9.9 s after renaming 13.6k+) | ❌ none |
-| Offline `.rbxl` build (202k) | ✅ 1.4 s (1.0 GB) | ❌ failed | ⚠️ 4.0 s (1.7 GB) on renamed copy (drops 8 root objects) | ❌ none |
-
-</details>
-
----
-
-<div align="center">
-
-### Built for AI agents and efficient playtests
-
-<img src="assets/benchmarks/ai-real-tasks-speed.png" width="100%" alt="Real game tasks: Renium vs Roblox Studio MCP (40% less time, 2.2x fewer tokens, 12/12 tasks)">
-
-<div align="left">
-
-```bash
-# Open a published place in the background and pull all 202k instances (~3s)
-rbx ro 1234567890
-rbx pl
-
-# Edit a script, set a locked property plugins can't touch, and push live
-rbx se ShopHandler "price = 500" "price = 250"
-rbx bs Workspace BossMesh -p 'MeshId="rbxassetid://1818"' --push
-
-# Launch a 2-client Playtest, click UI in the background, capture a frame, check errors, stop
-rbx play -s -p 2 --at Workspace.Lobby.ShopPad --until 'return _G.ShopReady'
-rbx inp -p 1 click "Main.Shop.Open" click "Main.Shop.Buy" --shot shop.png
-rbx play -x --errors
-```
-
-</div>
-
-</div>
-
-Renium exposes **one compact MCP tool** (4.19× less upfront context than Roblox Studio MCP) that queues multi-step edits, playtests, background input, screenshots, and error checks — finishing real game tasks **40% faster** with **2.2× fewer tokens**.
-
-<details>
-<summary>Token cost breakdown across 30,000 live calls</summary>
-
-<br/>
-
-![AI agent token cost: Renium vs Roblox Studio MCP](assets/benchmarks/ai-tokens-comparison.png)
-
-</details>
-
----
-
-<div align="center">
-
-### Sync everything Studio actually saves
-
-<img src="assets/benchmarks/tool-comparison-disk-size.png" width="100%" alt="Full-place project size on disk: Renium 41 MB vs Rojo 153 MB vs Azul 367 MB">
-
-</div>
-
-Scripts stay plain `.luau` files. Non-script instances pack into **18 compressed binary stores** (41 MB total vs Rojo's 153 MB / 10,463 files or Azul's 367 MB JSON) that still diff and merge cleanly as text in Git.
-
-| Capability | Renium | Rojo | Argon | Azul | Studio MCP |
-|---|---|---|---|---|---|
-| Sync direction | ✅ Two-way + merge | ⚠️ One-way | ✅ Two-way | ✅ Two-way | ❌ Direct edits only |
-| Locked properties (`MeshId`, `CollisionFidelity`) | ✅ Read & write | ❌ | ❌ | ❌ | ❌ |
-| Terrain voxels, collision hulls & unions | ✅ Full two-way | ❌ | ⚠️ Partial | ❌ | ❌ |
-| Whole-place binary sync (200k+ instances) | ✅ 3–7 s, < 2 GB | ⚠️ Offline `.rbxl` | ❌ OOM / freeze | ❌ ~129/s | ❌ |
-| Compact Git-friendly project (202k place) | ✅ 41 MB (18 stores) | ⚠️ 153 MB (10,463 files) | ❌ Failed | ⚠️ 367 MB packed | ❌ |
-| Multiplayer Playtests & per-client Luau | ✅ | ❌ | ❌ | ⚠️ Console only | ⚠️ Single-session |
-| Background input (drags, touch, gamepad) | ✅ No focus steal | ❌ | ❌ | ❌ | ⚠️ Basic |
-| 60 FPS background video + muted game audio | ✅ Windows | ❌ | ❌ | ❌ | ❌ |
-| Background Studio FPS unlock (up to 240 FPS) | ✅ Windows | ❌ | ❌ | ❌ | ❌ |
-| Signed-in Roblox APIs & native `publish --as` | ✅ No API key | ❌ | ❌ | ❌ | ❌ |
-
----
-
-## What Renium handles
-
-- **Locked properties & raw geometry:** Read and write `MeshPart.MeshId`, `CollisionFidelity`, Terrain voxels, union geometry, and collision hulls.
-- **Safe two-way merging:** Non-overlapping Studio and file edits merge automatically; same-value conflicts return structured diffs so nothing is silently overwritten.
-- **Full Studio lifecycle:** Open, reopen, save, close, and auto-dismiss startup popups (auto-recovery, lighting migration, package notices, low-memory dialogs) without stealing focus.
-- **Background multiplayer & real input:** Run local server + N Play clients with per-client Luau, console logs, mouse drags, touch emulation, virtual gamepad, and purchase-prompt click guards.
-- **60 FPS video/audio & 240 FPS unlock (Windows):** Hardware H.264 capture + synchronized game audio while muted (`rbx audio mute`), plus `rbx fps unlock` for unfocused Studio windows.
-- **Signed-in Roblox APIs:** Upload local images (`rbx iu`), query creator inventory, and run Studio-native `rbx publish --as <PLACE_ID>` without an Open Cloud API key.
-- **Plugin hang watchdog & sandbox:** Edit-mode chunks and `require()`d `ModuleScript`s cooperatively yield and cleanly abort runaway loops/C-boundary stalls so Studio never freezes.
-- **Auto-setup for AI agents:** Installer registers Renium for Claude Code, Codex, Cursor, Windsurf, Gemini CLI, and OpenCode with a compact on-demand `RENIUM.md` (~2,500 tokens).
+[Install](#install) · [First sync](#first-sync) · [Playtests](#playtests) · [Benchmarks](#benchmarks) · [CLI reference](tools/renium/README.md) · [VS Code and Cursor](tools/renium-vscode-extension/readme.md)
 
 ## Install
 
-Download the installer for **Windows**, **macOS**, or **Linux** from [Releases](https://github.com/Superwheat/renium/releases/latest). It installs the `rbx` CLI, Studio plugin, VS Code / Cursor extension, and MCP registration in one step. Existing Rojo projects convert directly.
+Get the [latest release](https://github.com/Superwheat/renium/releases/latest) for your machine.
+
+| Platform | What to run |
+| --- | --- |
+| Windows | [Install-Renium.cmd](https://github.com/Superwheat/renium/releases/latest/download/Install-Renium.cmd) selects x64 or ARM64 automatically. |
+| macOS | Extract the ZIP for your Mac and open **Install Renium.command**. |
+| Linux | Extract the ZIP and run `./install.sh`. You can work on saved places without Studio. |
+
+The installer adds `rbx` to your path and offers the editor extension. On Windows and macOS it also installs the Studio plugin. Restart Studio and your editor, then run `rbx dr` in a new terminal to check the installation.
+
+> [!IMPORTANT]
+> **Upgrading a shared project?** Update teammates and CI to 0.6.18 or later before editing stores. Renium 0.6.18 reads v10–v14 and writes v14 on the next edit or `rbx bpack`. Earlier releases can’t open v14. You can leave existing stores in place.
+
+## First sync
+
+Open a terminal in a fresh folder with your `.rbxl` file. Replace `MyGame.rbxl` below with its name. For a published place, start in an empty folder and use the place ID instead.
+
+```sh
+rbx init
+rbx so MyGame.rbxl
+rbx lon --wait 120
+```
+
+Renium opens Studio in the background, pulls the place into the new project, and watches both sides. Save a script or move a part in Studio to try it. Run `rbx lst` to check sync and `rbx lof` to stop it.
+
+**Already have files?** Use `rbx lon --initial-sync-priority verify --wait 120` to review differences before applying changes. Renium merges independent edits and asks you to resolve competing changes. When several places are open, target one explicitly, for example `rbx --place 123456789 lst`.
 
 <details>
-<summary>How the native helper works & security model</summary>
+<summary>Project layout, Git, and existing Rojo projects</summary>
 
-<br/>
+```text
+renium.project.jsonc
+src/
+  ServerScriptService/DoorController.server.luau
+  ReplicatedStorage/DoorConfig.luau
+instances/
+  ServerScriptService.renium
+  ReplicatedStorage.renium
+  Workspace.renium
+```
 
-Roblox sandboxes Studio plugins from writing Terrain voxels, touching locked properties, calling signed-in web APIs, publishing packages without modals, unlocking unfocused FPS, or sending background input/captures. Renium's native helper bridges only those operations:
+Commit the project config, `src/`, and `instances/`. Scripts remain ordinary Luau files. Binary stores hold the instance tree, properties, attributes, references, Terrain, and geometry. `.renium/` contains local cache and undo data.
 
-- **Approval by default:** Reading/writing locked properties or calling signed-in Roblox APIs waits for your approval first.
-- **Windows:** Loads into the running Studio process without modifying any Studio files on disk.
-- **macOS:** Moves the engine to `Contents/MacOS/RobloxStudio.bin`, installs an ad-hoc signed launcher at `Contents/MacOS/RobloxStudio` (backing up the original under `~/Library/Application Support/Renium`), and restores cleanly on `rbx setup --uninstall`.
-- **Survives Studio updates:** Automatically re-discovers Studio internals after updates; if an update breaks discovery, only helper-backed commands pause with an error until updated.
+- Run `rbx vci` to configure Git for text diffs and Renium's merge driver. Use `rbx vct instances/Workspace.renium` to inspect one store.
+- In a Rojo project, `rbx ir --preview` shows the proposed configuration. `rbx init` writes it alongside the Rojo project.
+- A [multi-place experience](tools/renium/renium-guides/projects.md) can share packages across places while each place keeps its own folder.
 
 </details>
 
-## Links & License
+### Work on one change at a time
 
-- **Full CLI & sync reference:** [tools/renium/README.md](tools/renium/README.md) · **Editor extension:** [tools/renium-vscode-extension/readme.md](tools/renium-vscode-extension/readme.md) · **Contributing:** [AGENTS.md](AGENTS.md)
-- **Community & support:** [Discord](https://discord.gg/wwTFHSSNn3) · [GitHub Issues](https://github.com/Superwheat/renium/issues) (`rbx report -m "what went wrong"` creates an attachable diagnostics zip)
-- **License:** GNU Affero General Public License v3.0 with the Commons Clause condition. See [LICENSE](LICENSE).
+With Live Sync off, you choose what moves between the project and Studio.
+
+| Goal | Command |
+| --- | --- |
+| Pull the open place into the folder | `rbx pl` |
+| Push one script and verify its source | `rbx ps src/ServerScriptService/DoorController.server.luau` |
+| Find every saved instance named Door | `rbx f Workspace -n Door` |
+| Change a saved property without opening Studio | `rbx bs Workspace Lobby.Door -p Transparency --num 0.5` |
+| Import a place file offline | `rbx pi MyGame.rbxl` |
+| Build a new place file from the project | `rbx bep -o Build.rbxl` |
+
+A full pull replaces local files. A push without paths can remove objects that exist only in Studio. See [sync, review, and undo](tools/renium/renium-guides/sync.md) before reconciling a project with changes on both sides.
+
+## Playtests
+
+For a quick check, run `rbx test --shot client.png`. Renium starts Play, captures the client, reports console errors, and stops Play. Add `--push` to send pending changes first.
+
+For a multiplayer check, keep the session open between commands. This example starts two clients and has player one open a shop. Substitute the path to a button in your game.
+
+```sh
+rbx play -s --players 2
+rbx inp -p 1 wait-for "Main.Shop.Open" click "Main.Shop.Open" --shot shop.png
+rbx play -x --errors
+```
+
+Run Luau on the [server or a specific client](tools/renium/renium-guides/runtime.md), [simulate a device](tools/renium/renium-guides/capture-device.md), or [profile a slow frame](tools/renium/renium-guides/performance-profiler.md). On Windows you can record video with game audio even while `rbx audio mute` keeps your speakers quiet.
+
+### Save and publish
+
+Run `rbx status` to see how Studio saves the place. In Team Create, collaborators can see synced edits immediately. Save local places in Studio to keep the changes in the original file.
+
+When you’re ready to ship, `rbx publish --dry-run` checks the target without uploading. The [publishing guide](tools/renium/renium-guides/publishing.md) covers publishing from a signed-in Studio session and from CI.
+
+## AI agents
+
+Run `rbx mcp --install` to register Renium with detected agents. For a manual MCP setup, use `renium mcp` as the server command. The server exposes one tool, `rbx`. It accepts a single command or a sequence of steps and returns screenshots inline.
+
+An agent can search for `OpenDoor` and read its definition in `DoorController` in one call.
+
+```json
+{
+  "steps": [
+    ["sg", "OpenDoor", "--fn"],
+    ["sr", "DoorController", "--fn", "OpenDoor"]
+  ]
+}
+```
+
+`rbx init` writes a short `RENIUM.md` and topic guides into your project. They explain which checks can run against files and when to use a live test.
+
+## Benchmarks
+
+On our Windows x64 test machine, Renium 0.6.18 pulled the place into an empty project in **2.27 s**. Pushing everything into an empty place took **7.39 s**. Renium then spent another **3.20 s** reading the result back in the background.
+
+![Renium 0.6.18 sync times and peak working sets. One property took 0.25 s to push, a 200-script push took 0.54 s, and a full push peaked at 1.21 GiB.](assets/benchmarks/renium-202k-operations.png)
+
+### What changed in 0.6.18
+
+We imported the same 37.09 MB place with both releases. The new format reduced the stores from **33.07 MB to 23.51 MB**. All 684 Luau files were byte-for-byte identical. Together, scripts and stores came to **27.45 MB**, or **0.74×** the source file size.
+
+![A 37.09 MB place produced 37.00 MB of project files on 0.6.17 and 27.45 MB on 0.6.18.](assets/benchmarks/tool-comparison-disk-size.png)
+
+Store v14 packs collision meshes more tightly. The savings depend on your place. Older stores that compress an entire service in one block can grow when split into smaller blocks for editing.
+
+Import and repack times improved slightly. Build times varied enough that each release was faster in one batch.
+
+![Median offline import fell from 1.40 to 1.34 seconds, repacking from 0.68 to 0.63 seconds, and building from 1.47 to 1.30 seconds.](assets/benchmarks/tool-comparison-speed-memory.png)
+
+<details>
+<summary>How we measured speed, memory, and file size</summary>
+
+- **Live sync.** We ran the [speed suite](tools/renium/scenarios/speed.py) on private copies of a 202,552-instance place in Studio 0.750.0.7502041. Times are medians of three runs. The edit and pull tests add 500 parts and 200 scripts. The Terrain test fills and clears a 64-stud cube and reads the voxels back. Opening the place took another 13.74 s, excluded from the sync times.
+- **Memory.** We sampled the CLI and its daemon every 20 ms. Each figure is the largest working set observed for either process across the three runs. It excludes Studio.
+- **Offline.** We alternated the published Windows x64 binaries for four fresh imports (`pi`) and four repacks (`bpack`) per version. Each repack checked stores already in that version’s format and rewrote zero files. For builds (`bep --base`), the first four favored 0.6.17 and the next eight favored 0.6.18. The graph shows the combined medians. We also built eight times with 0.6.18 reading v12 stores. All 32 builds produced the same file hash, and a full comparison found no differences from the original place.
+- **Size.** We counted bytes in `src/` and `instances/` after import, using 1 MB = 1,000,000 bytes. Cache, filesystem padding, the original place, and generated files are excluded.
+
+The [chart source](assets/benchmarks/render.py) contains the plotted values. Run it with Python, Playwright, and Chrome to regenerate the PNGs.
+
+</details>
+
+<details>
+<summary>Earlier comparisons with Rojo, Argon, and Azul</summary>
+
+The [earlier comparisons](https://github.com/Superwheat/renium/tree/v0.6.17/assets/benchmarks) used an earlier copy of the place. The tools exported different subsets of the data.
+
+| Tool | Result on that fixture |
+| --- | --- |
+| Rojo 7.7.1 | Syncback stopped on duplicate and invalid names. After renaming over 13,600 instances on a copy, export took 9.9 s and produced 153 MB. The 4.0 s rebuild omitted eight root objects. |
+| Argon 2.0.29 | The Studio export stopped after 55 s. The push ran out of memory at 6.9 GB. |
+| Azul 2.5.0 | Live sync exported scripts in 16.1 s. Including `azul pack` took 31.0 s and produced 367 MB. That snapshot omitted Terrain, mesh geometry, and about 5,900 instances. |
+
+</details>
+
+<details>
+<summary>Earlier AI benchmarks with Roblox Studio MCP</summary>
+
+In November 2026 we gave agents 12 tasks and checked the results in Studio. Across the 11 tasks both tools completed, agents using Renium took **40% less time** in total. Studio MCP was faster on the What’s New panel. Only Renium finished the Skid Pad map.
+
+![Earlier agent trial with four Renium attempts per task and one Studio MCP attempt. Renium passed 46 of 48 runs and Studio MCP passed 11 of 12.](assets/benchmarks/ai-real-tasks-speed.png)
+
+A separate trial measured token use across 30,000 calls per tool. It used Renium 0.6.6 and the `o200k_base` tokenizer.
+
+![Mean tokens per call were 493 for Renium 0.6.6 and 774 for Studio MCP.](assets/benchmarks/ai-tokens-comparison.png)
+
+</details>
+
+## The native helper
+
+Some Studio operations need access beyond the plugin API. Renium uses a native helper for tasks such as reading protected properties and transferring large places. Outside a small allowlist, `rbx access` asks you to approve each operation. Use `rbx access mode read-only` to block protected writes.
+
+On Windows the helper loads into the running Studio process. On macOS, Renium installs a launcher in the Studio app bundle and backs up the original executable. Use `rbx setup --uninstall` to remove the integration. If a Studio update breaks a native operation, Renium uses the plugin where possible and reports anything it can’t transfer safely. [Native compatibility](tools/renium/renium-guides/native-compatibility.md) explains how to check your build.
+
+## Help and development
+
+- [CLI guide](tools/renium/README.md) · [Editor extension](tools/renium-vscode-extension/readme.md) · [Release notes](tools/renium-vscode-extension/changelog.md)
+- [Ask on Discord](https://discord.gg/wwTFHSSNn3) or [report an issue](https://github.com/Superwheat/renium/issues). Include your Renium version, Studio version, and steps to reproduce.
+- [Build from source](tools/renium/README.md#build-from-source) · [Contributor guidelines](AGENTS.md) · [GNU AGPLv3 with Commons Clause](LICENSE)
