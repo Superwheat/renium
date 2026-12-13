@@ -19,7 +19,7 @@ _Sync entire Roblox places, run multiplayer tests in the background, and give yo
 
 ### Native speed at any scale
 
-<img src="assets/benchmarks/tool-comparison-speed-memory.png" width="100%" alt="Median offline times for Renium 0.6.17 and 0.6.18 on the same 37.09 MB place. Import fell from 1.40 to 1.34 s and repacking from 0.68 to 0.63 s.">
+<img src="assets/benchmarks/tool-comparison-speed-memory.png" width="100%" alt="Renium 0.6.18, Argon, Rojo, and Azul on a 202k-instance place. Renium pulled in 2.27 s, pushed in 7.39 s, imported in 1.34 s, and built in 1.30 s.">
 
 </div>
 
@@ -50,7 +50,7 @@ Renium transfers a whole place in Studio’s binary format. In our **202,552-ins
 
 We ran the [speed suite](tools/renium/scenarios/speed.py) three times on Windows x64 with Studio 0.750.0.7502041 already open. The edit and pull tests added 500 parts and 200 scripts. Peak memory is the largest working set sampled every 20 ms for either the CLI or its daemon, excluding Studio.
 
-The other tools’ results come from [earlier tests](https://github.com/Superwheat/renium/tree/v0.6.17/assets/benchmarks) on a previous copy of the game. Each tool exported a different subset of the place.
+The other tools and the smaller subsets were tested on an earlier copy of the game. Each tool exported a different subset of the place.
 
 | Operation | Renium 0.6.18 | Argon 2.0.29 | Rojo 7.7.1 | Azul 2.5.0 |
 |---|---|---|---|---|
@@ -59,7 +59,7 @@ The other tools’ results come from [earlier tests](https://github.com/Superwhe
 | Import `.rbxl` | ✅ 1.34 s | ❌ | ⚠️ 9.9 s after renaming over 13,600 instances | ❌ |
 | Build `.rbxl` | ✅ 1.30 s | ❌ Build failed | ⚠️ 4.0 s on the renamed copy, missing eight root objects | ❌ |
 
-We alternated 0.6.17 and 0.6.18 for four imports, four repacks, and twelve builds per release. Each repack checked stores that were already up to date. Each release was faster in one of the two build batches. All 24 builds produced identical files, as did eight more builds with 0.6.18 reading older stores. The [chart generator](assets/benchmarks/render.py) includes the measured values.
+Offline times are medians of four imports and twelve builds with Renium 0.6.18. All twelve builds produced identical files.
 
 </details>
 
@@ -111,11 +111,11 @@ In our November 2026 benchmark, agents using Renium completed all 12 tasks. Acro
 
 ### Sync everything Studio actually saves
 
-<img src="assets/benchmarks/tool-comparison-disk-size.png" width="100%" alt="The same 37.09 MB place took 37.00 MB with Renium 0.6.17 and 27.45 MB with 0.6.18.">
+<img src="assets/benchmarks/tool-comparison-disk-size.png" width="100%" alt="Project size for a 37.09 MB place. Renium 0.6.18 used 27.45 MB, Rojo used 153 MB on a renamed copy, and Azul used 367 MB. Argon failed to finish.">
 
 </div>
 
-Scripts stay in plain `.luau` files. Renium packs the rest of the place into compressed stores that you can diff and merge in Git. On our 37.09 MB place, 0.6.18 cut project size by **26%** to **27.45 MB** across **18 stores** and **684 unchanged scripts**.
+Scripts stay in plain `.luau` files. Renium packs the rest of the place into compressed stores that you can diff and merge in Git. Our 37.09 MB place fits in **27.45 MB** across **18 stores** and **684 unchanged scripts**. That’s **0.74× the source size**.
 
 | Capability | Renium | Rojo | Argon | Azul | Studio MCP |
 |---|---|---|---|---|---|
