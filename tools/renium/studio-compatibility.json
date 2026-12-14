@@ -2,6 +2,16 @@
   "schemaVersion": 1,
   "releases": [
     {
+      "reniumVersion": "0.7.1",
+      "tag": "v0.7.1",
+      "date": "2026-12-14",
+      "studioVersions": [
+        "0.750.0.7502041"
+      ],
+      "kind": "release",
+      "notes": "Every collaborator's Renium stays connected in a Team Create place, only Live Sync runs in one at a time, and a Studio its panel keeps disconnected is explained."
+    },
+    {
       "reniumVersion": "0.7.0",
       "tag": "v0.7.0",
       "date": "2026-12-14",

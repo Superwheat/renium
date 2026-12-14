@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.7.1 - 2026-12-14
+
+### Improvements
+
+- **Team Create.** Every collaborator's Renium now stays connected to a Team Create place and can pull, push, run code and play at the same time. Only Live Sync runs in one Renium at a time, and the others see its edits through Team Create. `rbx lon` where a collaborator's Live Sync runs names them (display name, user name and id), how long it has run and their Renium version; `rbx lon --take-over` moves Live Sync to your session and ends theirs, and `rbx lst` shows the holder as `liveSyncHolder`. The session that lost Live Sync stays connected, and its `rbx lst` and panel say who took it. The panel's session action now shows who runs Live Sync for the place.
+- A Studio that its own Renium panel keeps disconnected is explained to the agent. `rbx status` and the "Studio has not connected" error now say that Disconnect was pressed in that Studio's panel (with the place and the time), that Auto connect or Auto reconnect is off, or that the panel's ports differ from the daemon's.
+
+### Bug fixes
+
+- A second collaborator's Studio is no longer locked out of a Team Create place. Before, the first Renium to connect held the place even with its Live Sync off, the other Studio stayed on "Another Renium session is active" in its panel, and commands there only reported that no plugin had connected.
+- A Studio no longer drops its connection with "Renium session ownership was lost" after a quick Disconnect and Connect.
+
 ## 0.7.0 - 2026-12-14
 
 ### Improvements
