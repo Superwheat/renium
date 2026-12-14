@@ -51,7 +51,7 @@ function BridgeStatus.view(state)
 			then "One Studio edit is waiting to sync."
 			else `{pendingEditCount} Studio edits are waiting to sync.`
 		elseif mode == "connected" or mode == "connecting" then ""
-		elseif connectionStatus == "Disconnected" or connectionStatus == "Another Renium session is active" then ""
+		elseif connectionStatus == "Disconnected" then ""
 		else connectionStatus
 	if mode == "connected" and liveSync ~= nil then
 		if liveSync.resolutionRequired then

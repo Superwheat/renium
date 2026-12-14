@@ -477,6 +477,144 @@ struct Observation<'a> {
     starting: &'a [(u32, u64)],
     prompts: &'a PermissionPrompts,
     prompt_held: &'a [u32],
+    panel: Option<&'a PanelFinding>,
+}
+
+/// What the Renium panel of a Studio that serves no command was told to do,
+/// from the plugin settings Studio keeps on disk: a Studio that is not
+/// connected cannot say it any other way.
+#[derive(Default)]
+struct PanelSettings {
+    auto_connect_off: bool,
+    ports: Option<Vec<u16>>,
+    records: Vec<PanelRecord>,
+}
+
+struct PanelRecord {
+    reason: String,
+    at: u64,
+    place: String,
+}
+
+/// Why a Studio's panel keeps it off this daemon; `of_a_place` where the
+/// panel of one named place said so, which holds beside connected Studios.
+struct PanelFinding {
+    text: String,
+    of_a_place: bool,
+}
+
+fn panel_settings_in(text: &str) -> Option<PanelSettings> {
+    let settings: Value = serde_json::from_str(text).ok()?;
+    let records = settings["Renium_panelState"]
+        .as_object()
+        .map(|records| {
+            records
+                .values()
+                .filter_map(|record| {
+                    Some(PanelRecord {
+                        reason: record["reason"].as_str()?.to_string(),
+                        at: record["at"].as_u64()?,
+                        place: record["place"].as_str().unwrap_or_default().to_string(),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    Some(PanelSettings {
+        auto_connect_off: settings["Renium_autoConnect"] == false,
+        ports: settings["Renium_ports"].as_array().map(|ports| {
+            ports
+                .iter()
+                .filter_map(|port| port.as_u64().and_then(|port| u16::try_from(port).ok()))
+                .collect()
+        }),
+        records,
+    })
+}
+
+/// The settings of the Studio user who used a plugin last: Studio keeps one
+/// settings file per signed-in user beside the Plugins folder.
+fn panel_settings() -> Option<PanelSettings> {
+    let root = roblox_plugins_dir().ok()?.parent()?.to_path_buf();
+    let newest = std::fs::read_dir(root)
+        .ok()?
+        .filter_map(|entry| {
+            let path = entry.ok()?.path().join("InstalledPlugins/0/settings.json");
+            let modified = std::fs::metadata(&path).ok()?.modified().ok()?;
+            Some((modified, path))
+        })
+        .max_by_key(|(modified, _)| *modified)?;
+    panel_settings_in(&std::fs::read_to_string(newest.1).ok()?)
+}
+
+fn clock_utc(unix: u64) -> String {
+    format!("{:02}:{:02} UTC", unix % 86400 / 3600, unix % 3600 / 60)
+}
+
+/// What the panel settings say of the running Studios (start time and window
+/// title) that have not connected to the daemon on `daemon_ports`. A record
+/// counts where one of them was running when it was written and shows its place.
+fn panel_finding(
+    settings: &PanelSettings,
+    studios: &[(Option<u64>, Option<&str>)],
+    daemon_ports: Option<&[u16]>,
+) -> Option<PanelFinding> {
+    if studios.is_empty() {
+        return None;
+    }
+    let record = settings
+        .records
+        .iter()
+        .filter(|record| {
+            studios.iter().any(|(started, title)| {
+                started.is_none_or(|started| record.at >= started)
+                    && title.is_none_or(|title| title.contains(&record.place))
+            })
+        })
+        .max_by_key(|record| record.at);
+    if let Some(record) = record {
+        let place = &record.place;
+        let at = clock_utc(record.at);
+        let text = match record.reason.as_str() {
+            "user" => format!(
+                "The Studio with \"{place}\" open was disconnected in its Renium panel at {at} (Disconnect was pressed there), so it serves no command. Ask the user to press Connect in that Studio's Renium panel, or reopen the place with `rbx ro`."
+            ),
+            "autoReconnectOff" => format!(
+                "The Studio with \"{place}\" open lost its connection at {at} and stays disconnected, because Auto reconnect is off in its Renium panel settings. Press Connect in that Studio's Renium panel, or reopen the place with `rbx ro`."
+            ),
+            _ => format!(
+                "The Studio with \"{place}\" open waits for Connect to be pressed in its Renium panel, because Auto connect is off in the panel's settings. Turn Auto connect on there to have Studio connect by itself."
+            ),
+        };
+        return Some(PanelFinding {
+            text,
+            of_a_place: true,
+        });
+    }
+    if let (Some(panel), Some(daemon)) = (settings.ports.as_deref(), daemon_ports)
+        && !panel.is_empty()
+        && panel != daemon
+    {
+        let list = |ports: &[u16]| {
+            ports
+                .iter()
+                .map(u16::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        return Some(PanelFinding {
+            text: format!(
+                "Studio is running, but its Renium panel is set to ports {} and this daemon listens on {}; a Studio that Renium did not open connects to the panel's ports. Set the ports back in the Renium panel's settings, or open the place with `rbx so` or `rbx ro`.",
+                list(panel),
+                list(daemon)
+            ),
+            of_a_place: false,
+        });
+    }
+    settings.auto_connect_off.then(|| PanelFinding {
+        text: "Studio is running, but Auto connect is off in the Renium panel's settings, so it waits for Connect to be pressed in the panel. Turn Auto connect on there to have Studio connect by itself.".to_string(),
+        of_a_place: false,
+    })
 }
 
 /// The lead of every sentence that quotes a macOS prompt; the scenario
@@ -567,6 +705,7 @@ fn connection_verdict(observation: &Observation<'_>) -> String {
         open_places,
         bound,
         starting,
+        panel,
         ..
     } = *observation;
     if let Some((path, None)) = plugin {
@@ -587,12 +726,19 @@ fn connection_verdict(observation: &Observation<'_>) -> String {
         );
     }
     if !clients_connected {
-        return "Studio is running with the plugin installed, but no Renium plugin has connected. In Studio, check the Renium panel's connect setting and that the plugin is enabled in the Plugins Manager.".to_string();
+        return match panel {
+            Some(panel) => panel.text.clone(),
+            None => "Studio is running with the plugin installed, but no Renium plugin has connected. In Studio, check the Renium panel's connect setting and that the plugin is enabled in the Plugins Manager.".to_string(),
+        };
     }
     if open_places.is_empty() {
         return "Only Play session clients are connected; an Edit session is needed.".to_string();
     }
-    match bound {
+    let disconnected = panel
+        .filter(|panel| panel.of_a_place)
+        .map(|panel| format!(" {}", panel.text))
+        .unwrap_or_default();
+    let unmatched = match bound {
         Some(bound) => format!(
             "Studio has {} open, but this project's Live Sync place is {bound}; `rbx ro` opens it (with a --place id or file, that place), `rbx ro PLACE_ID` or `rbx ro FILE` another, or run from its project.",
             open_places.join(", ")
@@ -601,7 +747,8 @@ fn connection_verdict(observation: &Observation<'_>) -> String {
             "Studio has {} open, but no connected Studio matches this project; `rbx ro` reopens the project's place (`rbx ro --check` names it), or pass --place.",
             open_places.join(", ")
         ),
-    }
+    };
+    format!("{unmatched}{disconnected}")
 }
 
 pub(crate) fn diagnose(clients: &[Value], project_root: Option<&Path>) -> Value {
@@ -681,6 +828,17 @@ pub(crate) fn diagnose(clients: &[Value], project_root: Option<&Path>) -> Value 
             (elapsed < STARTING_GRACE_SECONDS).then_some((process.pid, elapsed))
         })
         .collect::<Vec<_>>();
+    let waiting = unconnected
+        .iter()
+        .map(|process| (process.started_unix, process.title.as_deref()))
+        .collect::<Vec<_>>();
+    let panel = (!waiting.is_empty())
+        .then(panel_settings)
+        .flatten()
+        .and_then(|settings| {
+            let ports = crate::studio::bridge::daemon_bridge_ports();
+            panel_finding(&settings, &waiting, ports.as_deref())
+        });
     let verdict = verdict_text(&Observation {
         studio_running: !processes.is_empty(),
         plugin: plugin.as_ref(),
@@ -694,6 +852,7 @@ pub(crate) fn diagnose(clients: &[Value], project_root: Option<&Path>) -> Value 
         starting: &starting,
         prompts: &prompts,
         prompt_held: &prompt_held,
+        panel: panel.as_ref(),
     });
     json!({
         "studioProcesses": processes.iter().map(|process| json!({
@@ -834,6 +993,7 @@ mod tests {
             starting: &[(4711, 3)],
             prompts: &NO_PROMPTS,
             prompt_held: &[],
+            panel: None,
         });
         assert!(
             verdict.contains("4711") && verdict.contains("signed out"),
@@ -843,6 +1003,64 @@ mod tests {
             serde_json::json!({"signedOut": [4711], "studioProcesses": [{"pid": 4711}]});
         assert!(super::is_signed_out(&diagnosis));
         assert!(!super::may_still_connect(&diagnosis, &[]));
+    }
+
+    #[test]
+    fn a_studio_kept_off_by_its_panel_is_named_with_the_reason() {
+        let settings = super::panel_settings_in(
+            r#"{"Renium_ports":[8781,8782],"Renium_autoConnect":false,"Renium_panelState":{
+                "1:Old":{"reason":"user","at":100,"place":"Old","placeId":1},
+                "2:Arena":{"reason":"user","at":90061,"place":"Arena","placeId":2}}}"#,
+        )
+        .unwrap();
+        let verdict = |finding: Option<&super::PanelFinding>, connected: bool| {
+            let places = ["Lobby".to_string()];
+            verdict_text(&Observation {
+                studio_running: true,
+                plugin: None,
+                earliest_start: None,
+                clients_connected: connected,
+                open_places: if connected { &places } else { &[] },
+                bound: None,
+                open_failures: &[],
+                startup_hangs: &[],
+                signed_out: &[],
+                starting: &[],
+                prompts: &NO_PROMPTS,
+                prompt_held: &[],
+                panel: finding,
+            })
+        };
+        // The record of a Studio that is still running names its place and
+        // when Disconnect was pressed; one from before it started, or of a
+        // place no running Studio shows, does not.
+        let arena = [(Some(90000), Some("Arena - Roblox Studio"))];
+        let later = [(Some(100000), None)];
+        let other = [(Some(50), Some("Lobby - Roblox Studio"))];
+        let pressed = super::panel_finding(&settings, &arena, Some(&[8781, 8782])).unwrap();
+        let alone = verdict(Some(&pressed), false);
+        assert!(
+            alone.contains("\"Arena\"") && alone.contains("01:01 UTC") && !alone.contains("Old"),
+            "{alone}"
+        );
+        let beside = verdict(Some(&pressed), true);
+        assert!(
+            beside.contains("Lobby") && beside.contains("\"Arena\""),
+            "{beside}"
+        );
+        // Without a record of a running Studio the panel's ports come first,
+        // then its Auto connect setting.
+        let ports = super::panel_finding(&settings, &later, Some(&[8791, 8792])).unwrap();
+        assert!(ports.text.contains("8781, 8782") && ports.text.contains("8791, 8792"));
+        assert!(!verdict(Some(&ports), true).contains("8781"));
+        let auto = super::panel_finding(&settings, &later, Some(&[8781, 8782])).unwrap();
+        assert!(auto.text.contains("Auto connect is off"), "{}", auto.text);
+        let unshown = super::panel_finding(&settings, &other, Some(&[8781, 8782])).unwrap();
+        assert!(!unshown.of_a_place, "{}", unshown.text);
+        assert!(super::panel_finding(&settings, &[], Some(&[8791, 8792])).is_none());
+        let quiet = super::panel_settings_in(r#"{"Renium_ports":[8781,8782]}"#).unwrap();
+        assert!(super::panel_finding(&quiet, &later, Some(&[8781, 8782])).is_none());
+        assert!(verdict(None, false).contains("no Renium plugin has connected"));
     }
 
     #[test]

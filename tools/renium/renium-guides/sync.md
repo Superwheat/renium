@@ -19,6 +19,7 @@ If bulk reader discovery fails, keep the same `ps` arguments and add `--slow-imp
 
 Start once for sustained editing. Saved files and Studio edits sync both ways. Unsaved buffers do not sync; file edits during Play wait for Edit mode.
 `lon` returns while the first comparison still runs (`daemon.settled: false`); `rbx lon --wait 120` returns once it has settled, or `rbx lst --wait 120` later.
+In a Team Create place every collaborator's Renium stays connected and pulls, pushes, runs code and plays; one Renium at a time runs Live Sync there, and the others see its edits through Team Create. Where a collaborator's runs, `rbx lon` is refused with their name, user id, how long it has run and their Renium version, and `lst` shows them as `liveSyncHolder`. Tell the user; `rbx lon --take-over` moves Live Sync here and ends the collaborator's, so run it only on the user's word. A Live Sync that was taken over stops with the collaborator named in its error. `olderReniums` names collaborators on a Renium older than 0.7.1, which cannot say whether its Live Sync runs.
 
 Trust successful edits while Live Sync reports no problem. Don't poll, push, reread Studio, or launch Play after every save.
 Use `rbx lst --wait` (10 s, or a number up to 120) only when the next step needs completed sync, after a reported problem, or when asked.
@@ -28,7 +29,7 @@ On failure, inspect `rbx lst --details`, fix the cause, then retry with `rbx rp`
 
 ## First connection and conflicts
 
-`no_studio` and `rbx status` carry `diagnosis.verdict`: Studio closed or another place open means `rbx ro`; relay other verdicts unchanged.
+`no_studio` and `rbx status` carry `diagnosis.verdict`: Studio closed or another place open means `rbx ro`; relay other verdicts unchanged. The verdict also names a Studio that its own Renium panel keeps off: Disconnect was pressed there (with the place and the time), Auto connect or Auto reconnect is off, or the panel's ports differ from the daemon's. Those are the user's settings: say what the verdict says, or reopen the place with `rbx ro`.
 
 Live Sync compares each side with their last common Renium state: one-sided changes transfer, independent edits merge, conflicts wait without overwriting either side. Something you added that both sides now lack was deleted in Studio and synced; ask before restoring it.
 

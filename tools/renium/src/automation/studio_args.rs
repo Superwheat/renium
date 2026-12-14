@@ -116,6 +116,7 @@ pub(super) fn live(operation: u16, parameters: &Value) -> Result<StudioChangeSta
         resolve: strings(object, "resolveConflicts")?,
         initial_sync_priority: string(object, "initialSyncPriority"),
         initial_conflict_preference: string(object, "initialConflictPreference"),
+        take_over: boolean(object, "takeOver")?,
     })
 }
 

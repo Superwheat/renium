@@ -2224,6 +2224,7 @@ fn live_operation_parameters(args: &StudioChangeStateArgs) -> Value {
         "resolveConflicts": args.resolve,
         "initialSyncPriority": args.initial_sync_priority,
         "initialConflictPreference": args.initial_conflict_preference,
+        "takeOver": args.take_over,
         "compact": !args.details,
         "manageFiles": true,
         "bridgeWaitSeconds": args.bridge.wait_seconds,
@@ -2407,6 +2408,7 @@ pub(crate) fn studio_change_state_result(
             "waitSeconds": args.event_wait_seconds,
             "contextBound": args.context_bound,
             "compact": !details,
+            "liveSyncLock": args.no_start.then_some("inspect"),
         }),
         BridgeTarget::Edit,
         runtime_id,
@@ -2454,6 +2456,15 @@ pub(crate) fn normalize_live_status(mut value: Value) -> Value {
     value
 }
 
+/// The collaborator whose Renium runs Live Sync of this Team Create place,
+/// where that is not this session.
+fn live_sync_holder(status: &Map<String, Value>) -> Option<String> {
+    let lock = status.get("liveSyncLock")?;
+    let holder = lock.get("holder").filter(|holder| holder.is_object())?;
+    (lock["teamCreate"] == true && lock["held"] != true)
+        .then(|| crate::automation::live::live_sync_holder_text(holder))
+}
+
 pub(crate) fn compact_live_status(value: Value) -> Value {
     let value = normalize_live_status(value);
     let Some(source) = value.as_object() else {
@@ -2475,6 +2486,8 @@ pub(crate) fn compact_live_status(value: Value) -> Value {
         "conflictResolution",
         "dirtyServices",
         "fullSyncServices",
+        "liveSyncHolder",
+        "olderReniums",
     ] {
         if let Some(value) = source.get(key) {
             result.insert(key.to_string(), value.clone());
@@ -2505,6 +2518,9 @@ pub(crate) fn compact_live_status(value: Value) -> Value {
         }
     }
     result.insert("pendingChanges".to_string(), json!(pending_changes));
+    if let Some(holder) = live_sync_holder(source) {
+        result.insert("liveSyncHolder".to_string(), json!(holder));
+    }
 
     let daemon = source.get("daemon").map(compact_live_daemon_status);
     let mut ok = source.get("ok").and_then(Value::as_bool).unwrap_or(true);

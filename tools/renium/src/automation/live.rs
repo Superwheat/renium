@@ -147,6 +147,108 @@ fn send_plugin_live_status(
     ensure_plugin_api_ok(&result)
 }
 
+/// A collaborator as the lock names them: display name, user name and id.
+fn collaborator_text(person: &Value) -> String {
+    let id = person["userId"].as_u64().unwrap_or(0);
+    let name = person["name"].as_str().unwrap_or_default();
+    let display = person["displayName"].as_str().unwrap_or_default();
+    match (name.is_empty(), display.is_empty() || display == name) {
+        (true, _) if id > 0 => format!("user {id}"),
+        (true, _) => "another collaborator".to_string(),
+        (false, true) => format!("@{name} (user {id})"),
+        (false, false) => format!("{display} (@{name}, user {id})"),
+    }
+}
+
+/// The collaborator whose Renium runs Live Sync of a Team Create place, with
+/// how long and on which Renium.
+pub(crate) fn live_sync_holder_text(holder: &Value) -> String {
+    let mut text = collaborator_text(holder);
+    let now = (crate::app::timing::current_millis() / 1000) as u64;
+    if let Some(since) = holder["since"].as_u64().filter(|since| *since > 0) {
+        let minutes = now.saturating_sub(since) / 60;
+        text.push_str(&match minutes {
+            0 => ", for under a minute".to_string(),
+            1..=119 => format!(", for {minutes} min"),
+            _ => format!(", for {} h", minutes / 60),
+        });
+    }
+    if let Some(version) = holder["version"]
+        .as_str()
+        .filter(|version| !version.is_empty())
+    {
+        text.push_str(&format!(", Renium {version}"));
+    }
+    text
+}
+
+const STAYS_CONNECTED: &str = "One Renium at a time runs Live Sync of a Team Create place. This Studio stays connected and every other command works here (`rbx ps`, `rbx pl`, `rbx l`, Play); the holder's Live Sync carries a push into their files.";
+
+/// Why this session does not run Live Sync of its Team Create place, from
+/// the plugin's word on the place's Live Sync lock; None where it holds it or
+/// the place is not in Team Create.
+pub(crate) fn live_sync_refusal(lock: &Value) -> Option<String> {
+    if lock["teamCreate"] != true || lock["held"] == true {
+        return None;
+    }
+    let holder = lock.get("holder").filter(|holder| holder.is_object());
+    Some(match (lock.get("lost").filter(|lost| lost.is_object()), holder) {
+        (Some(_), Some(holder)) => format!(
+            "Live Sync stopped here: {} took it over for this Team Create place. {STAYS_CONNECTED} `rbx lon --take-over` takes it back and ends theirs.",
+            live_sync_holder_text(holder)
+        ),
+        (Some(_), None) => "Live Sync stopped here: a collaborator's Renium removed this session's claim on the Team Create place (a Renium older than 0.7.1 does that when its user takes the place over). `rbx lon` starts Live Sync again.".to_string(),
+        (None, Some(holder)) => format!(
+            "Live Sync of this Team Create place runs in a collaborator's Renium: {}. {STAYS_CONNECTED} `rbx lon --take-over` moves Live Sync here and ends theirs.",
+            live_sync_holder_text(holder)
+        ),
+        (None, None) => "This session's claim on Live Sync of the Team Create place did not hold; `rbx lon` claims it again.".to_string(),
+    })
+}
+
+fn live_sync_lock(bridge: &BridgeServer, runtime_id: &str, action: &str) -> Result<Value> {
+    let result = bridge.call_for_runtime_with_timeout(
+        "getStudioChangeState",
+        json!({ "compact": true, "start": false, "liveSyncLock": action }),
+        BridgeTarget::Edit,
+        runtime_id,
+        Some(Duration::from_secs(5)),
+    )?;
+    ensure_plugin_api_ok(&result)?;
+    Ok(result["liveSyncLock"].clone())
+}
+
+/// Claims Live Sync of the Edit window's place for this session before it
+/// starts. In a Team Create place a collaborator's Renium that runs Live
+/// Sync keeps it unless `take_over` ends theirs. Answers with the
+/// collaborators connected through a Renium older than 0.7.1, which cannot
+/// say whether its Live Sync runs.
+pub(crate) fn claim_live_sync(
+    bridge: &BridgeServer,
+    runtime_id: &str,
+    take_over: bool,
+) -> Result<Vec<String>> {
+    let action = if take_over { "takeOver" } else { "acquire" };
+    let lock = live_sync_lock(bridge, runtime_id, action)?;
+    if let Some(refusal) = live_sync_refusal(&lock) {
+        bail!(refusal);
+    }
+    Ok(lock["olderSessions"]
+        .as_array()
+        .map(|sessions| sessions.iter().map(collaborator_text).collect())
+        .unwrap_or_default())
+}
+
+/// Gives up this session's claim after a Live Sync start that failed.
+pub(crate) fn release_live_sync(bridge: &BridgeServer, runtime_id: &str) {
+    if let Err(error) = live_sync_lock(bridge, runtime_id, "release") {
+        log_global(
+            5,
+            format_args!("[renium] live sync claim release failed: {error:#}"),
+        );
+    }
+}
+
 pub(super) fn report_plugin_stopped(bridge: &BridgeServer, runtime_id: &str) -> Result<()> {
     send_plugin_live_status(
         bridge,
@@ -2242,6 +2344,7 @@ fn wait_for_studio_event(
             "waitSeconds": wait_seconds,
             "compact": true,
             "nativeTerrainRelay": true,
+            "liveSyncLock": "keep",
         }),
         BridgeTarget::Edit,
         runtime_id,
@@ -2323,6 +2426,9 @@ fn poll_studio_event(
     }
     match events.try_recv() {
         Ok(StudioEvent::State(payload)) => {
+            if let Some(moved) = live_sync_refusal(&payload["liveSyncLock"]) {
+                bail!(moved);
+            }
             control.set_plugin_state(payload.clone());
             control.clear_studio_wait_error();
             let has_changes = payload["dirtyServices"]
@@ -3927,6 +4033,47 @@ mod tests {
             studio_change_revision(&initial),
             studio_change_revision(&replaced)
         );
+    }
+
+    #[test]
+    fn a_team_create_place_names_who_runs_live_sync() {
+        for free in [
+            Value::Null,
+            json!({ "teamCreate": false, "held": false }),
+            json!({ "teamCreate": true, "held": true, "holder": { "userId": 11 } }),
+        ] {
+            assert!(live_sync_refusal(&free).is_none(), "{free}");
+        }
+        let since = (crate::app::timing::current_millis() / 1000) as u64 - 600;
+        let bob = json!({
+            "userId": 22, "name": "bob", "displayName": "Bob B", "since": since, "version": "0.7.1",
+        });
+        let held = live_sync_refusal(&json!({ "teamCreate": true, "held": false, "holder": bob }))
+            .unwrap();
+        assert!(
+            held.contains("Bob B (@bob, user 22), for 10 min, Renium 0.7.1")
+                && held.contains("`rbx lon --take-over`")
+                && held.contains("stays connected"),
+            "{held}"
+        );
+        let taken = live_sync_refusal(&json!({
+            "teamCreate": true, "held": false, "holder": bob, "lost": { "userId": 22, "at": since },
+        }))
+        .unwrap();
+        assert!(
+            taken.starts_with("Live Sync stopped here: Bob B (@bob, user 22)"),
+            "{taken}"
+        );
+        let removed = live_sync_refusal(&json!({
+            "teamCreate": true, "held": false, "lost": { "at": since },
+        }))
+        .unwrap();
+        assert!(removed.contains("older than 0.7.1"), "{removed}");
+        assert_eq!(
+            live_sync_holder_text(&json!({ "userId": 22, "name": "bob", "displayName": "bob" })),
+            "@bob (user 22)"
+        );
+        assert_eq!(live_sync_holder_text(&json!({ "userId": 22 })), "user 22");
     }
 
     #[test]

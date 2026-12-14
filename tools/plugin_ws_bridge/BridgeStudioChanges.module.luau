@@ -1813,7 +1813,8 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 			end
 		end
 		return type(config.hasPendingBridgeSettingChanges) == "function"
-			and config.hasPendingBridgeSettingChanges()
+				and config.hasPendingBridgeSettingChanges()
+			or type(config.hasLiveSyncLockNews) == "function" and config.hasLiveSyncLockNews()
 	end
 
 	local function waitForDirtyServices(services: { string }, waitSeconds: number?, leaseId: string?): (boolean, boolean)

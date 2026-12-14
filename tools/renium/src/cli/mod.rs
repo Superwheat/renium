@@ -2868,6 +2868,11 @@ pub(super) struct StudioChangeStateArgs {
         value_name = "none|studio|editor"
     )]
     pub(super) initial_conflict_preference: Option<String>,
+    #[arg(
+        help = "In a Team Create place, move Live Sync here from the collaborator whose Renium runs it; theirs stops",
+        long
+    )]
+    pub(super) take_over: bool,
 }
 
 impl StudioChangeStateArgs {
@@ -2895,6 +2900,7 @@ impl StudioChangeStateArgs {
             resolve: Vec::new(),
             initial_sync_priority: None,
             initial_conflict_preference: None,
+            take_over: false,
         }
     }
 }

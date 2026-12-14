@@ -180,9 +180,7 @@ function BridgeConnection.create(context)
 	local connectChannel
 	local releaseClient
 	local recoverClient
-	local handleSessionLockUnavailable
 	local pluginUnloading = false
-	local sessionTakeoverRequested = false
 	local stableConnectionSeconds = 1
 	local maxRequestBytes = context.maxRequestBytes
 	local maxQueuedExclusiveRequests = context.maxQueuedExclusiveRequests
@@ -324,6 +322,32 @@ function BridgeConnection.create(context)
 		if context.debugBridgeConnection or bridgeLogEnabled("debug") then
 			bridgeLog("debug", "bridge debug: " .. message)
 		end
+	end
+
+	-- Why this Studio serves no Renium, for the daemon to read from the plugin
+	-- settings file: a Studio that is not connected cannot say it any other
+	-- way. One record per place, cleared when the place connects again.
+	local panelStateKey = context.settingsPrefix .. "panelState"
+	local function recordPanelState(reason: string?)
+		if Config.startedInPlayMode then
+			return
+		end
+		local stored = plugin:GetSetting(panelStateKey)
+		local records = if type(stored) == "table" then stored else {}
+		local place = `{game.PlaceId}:{game.Name}`
+		if reason == nil and records[place] == nil then
+			return
+		end
+		local kept = {}
+		for key, record in pairs(records) do
+			if key ~= place and type(record) == "table" and os.time() - (tonumber(record.at) or 0) < 7 * 86400 then
+				kept[key] = record
+			end
+		end
+		if reason ~= nil then
+			kept[place] = { reason = reason, at = os.time(), place = game.Name, placeId = game.PlaceId }
+		end
+		plugin:SetSetting(panelStateKey, if next(kept) == nil then nil else kept)
 	end
 
 	local function conciseConnectionError(reason)
@@ -885,6 +909,7 @@ function BridgeConnection.create(context)
 				Config.bridgeConnectedOnce = false
 				Config.bridgeConnectDeadline = 0
 				Config.bridgeConnectionStatus = "Disconnected (auto reconnect is off)"
+				recordPanelState("autoReconnectOff")
 				updateStatusText()
 			end
 			return
@@ -1036,6 +1061,22 @@ function BridgeConnection.create(context)
 		drainExclusiveIdleCallbacks()
 	end
 
+	-- A daemon that stays away runs no Live Sync, so its claim on a Team
+	-- Create place ends; the daemon claims again when it starts Live Sync.
+	local liveSyncReleasePending = false
+	local function releaseLiveSyncWhenDaemonStaysAway()
+		if liveSyncReleasePending then
+			return
+		end
+		liveSyncReleasePending = true
+		task.delay(30, function()
+			liveSyncReleasePending = false
+			if not pluginUnloading and not Config.hasOpenChannel() then
+				context.releaseLiveSyncLock()
+			end
+		end)
+	end
+
 	function Config.disconnectAll(reason, unloading)
 		local isUnloading = unloading == true
 		shutdownRequests(isUnloading)
@@ -1095,18 +1136,14 @@ function BridgeConnection.create(context)
 		end
 		updateStatusText()
 		handleConnectionInterruption()
+		if not Config.hasOpenChannel() then
+			releaseLiveSyncWhenDaemonStaysAway()
+		end
 		scheduleReconnect(channel)
 	end
 
 	connectChannel = function(channel)
 		if not reconnectAllowed(channel) then
-			return
-		end
-		if
-			connectionSessionGeneration ~= nil
-			and not context.validateSessionLock(connectionSessionGeneration)
-		then
-			Config.disconnectAll("Renium session ownership was lost")
 			return
 		end
 		local now = os.clock()
@@ -1164,19 +1201,12 @@ function BridgeConnection.create(context)
 				releaseClient(channel, client, true)
 				return
 			end
-			if connectionSessionGeneration == nil then
-				local takeover = sessionTakeoverRequested
-				sessionTakeoverRequested = false
-				local acquired, details = context.acquireSessionLock(takeover)
-				if not acquired then
-					handleSessionLockUnavailable(details)
-					return
-				end
+			if
+				connectionSessionGeneration == nil
+				or not context.validateSessionLock(connectionSessionGeneration)
+			then
+				context.acquireSessionLock()
 				connectionSessionGeneration = context.captureSessionLock()
-			end
-			if not context.validateSessionLock(connectionSessionGeneration) then
-				Config.disconnectAll("Renium session ownership was lost")
-				return
 			end
 			channel.connecting = false
 			channel.open = true
@@ -1242,41 +1272,17 @@ function BridgeConnection.create(context)
 		end
 	end
 
-	local function sessionOwnerText(details)
-		local userId = tonumber(details.userId) or 0
-		return if userId > 0 then `user {userId}` else "another Studio session"
-	end
-
-	handleSessionLockUnavailable = function(details)
-		Config.disconnectAll("Another Renium session is active")
-		Config.bridgeConnectionStatus = "Another Renium session is active"
-		updateStatusText()
-		if runtimeSettings.notifications then
-			ui.notify(
-				"session-lock",
-				"Another Renium session is active",
-				sessionOwnerText(details),
-				"Take over",
-				function()
-					Config.connectAll(true)
-				end,
-				true
-			)
-		end
-	end
-
-	function Config.connectAll(takeover)
+	function Config.connectAll()
 		if pluginUnloading then
 			return
 		end
 		Config.bridgeConnectRequested = true
 		Config.bridgeConnectedOnce = false
 		Config.bridgeConnectSession += 1
-		sessionTakeoverRequested = takeover == true
 		local session = Config.bridgeConnectSession
 		Config.bridgeConnectionStatus = "Connecting..."
+		recordPanelState(nil)
 		updateStatusText()
-		ui.dismissNotification("session-lock")
 		Config.bridgeConnectDeadline = os.clock() + context.connectSessionTimeoutSeconds
 		for _, channel in ipairs(channels) do
 			channel.shouldReconnect = true
@@ -1409,6 +1415,7 @@ function BridgeConnection.create(context)
 			return
 		end
 		Config.disconnectAll("Disconnected")
+		recordPanelState("user")
 	end)
 	ui.actions.connect.Triggered:Connect(function()
 		if not pluginUnloading and Config.applyWidgetSettings(false) then
@@ -1418,38 +1425,47 @@ function BridgeConnection.create(context)
 	ui.actions.disconnect.Triggered:Connect(function()
 		if not pluginUnloading then
 			Config.disconnectAll("Disconnected")
+			recordPanelState("user")
 		end
 	end)
 	ui.actions.lock.Triggered:Connect(function()
 		if not pluginUnloading then
 			local details = context.inspectSessionLock()
-			if details.owned then
+			if not details.teamCreate then
 				ui.notify(
 					"session-info",
-					"This Studio owns the Renium session",
-					sessionOwnerText(details),
+					"This place is not in Team Create",
+					"Only this Studio's Renium works on it.",
 					nil,
 					nil,
 					false
 				)
-			elseif details.active then
+			elseif details.held then
 				ui.notify(
 					"session-info",
-					"Another Renium session is active",
-					sessionOwnerText(details),
-					"Take over",
-					function()
-						Config.connectAll(true)
-					end,
+					"This Studio runs Live Sync for the place",
+					"Collaborators' Reniums stay connected and see the edits through Team Create.",
+					nil,
+					nil,
+					false
+				)
+			elseif details.holder then
+				ui.notify(
+					"session-info",
+					"A collaborator runs Live Sync for the place",
+					context.sessionPersonText(details.holder)
+						.. ". This Studio stays connected; rbx lon --take-over moves Live Sync here.",
+					nil,
+					nil,
 					false
 				)
 			else
 				ui.notify(
 					"session-info",
-					"No Renium session is active",
-					"Connect to claim this place.",
-					"Connect",
-					Config.connectAll,
+					"Nobody runs Live Sync for the place",
+					"rbx lon starts it from this Studio's project.",
+					nil,
+					nil,
 					false
 				)
 			end
@@ -1515,6 +1531,8 @@ function BridgeConnection.create(context)
 	updateStatusText()
 	if runtimeSettings.autoConnect then
 		Config.connectAll()
+	else
+		recordPanelState("autoConnectOff")
 	end
 end
 

@@ -2974,6 +2974,7 @@ struct LiveOperationOptions {
     acknowledged_side: Option<BaselineSide>,
     file_writes: Option<String>,
     event_wait_seconds: Option<f64>,
+    take_over: bool,
 }
 
 impl LiveOperationOptions {
@@ -3009,6 +3010,7 @@ impl LiveOperationOptions {
         };
         Ok(Self {
             compact: automation_bool(object, "compact", false).map_err(automation_failure)?,
+            take_over: automation_bool(object, "takeOver", false).map_err(automation_failure)?,
             manage_files: automation_bool(object, "manageFiles", true)
                 .map_err(automation_failure)?,
             files_only: automation_bool(object, "filesOnly", false).map_err(automation_failure)?,
@@ -3370,7 +3372,8 @@ fn automation_live_operation_result(
             .live_sync()
             .ensure_target_available(context, bridge)
             .map_err(automation_failure)?;
-        return start_managed_live_operation(
+        let older = claim_live_sync(context, bridge, options.take_over)?;
+        let started = start_managed_live_operation(
             context,
             parameters,
             object,
@@ -3379,6 +3382,21 @@ fn automation_live_operation_result(
             bridge_wait_seconds,
             &options,
         );
+        return match started {
+            Ok(mut result) => {
+                if !older.is_empty() {
+                    result["olderReniums"] = json!(format!(
+                        "{} work in this Team Create place through a Renium older than 0.7.1, which cannot say whether its Live Sync runs; if it does, both sessions sync the place.",
+                        older.join(", ")
+                    ));
+                }
+                Ok(result)
+            }
+            Err(failure) => {
+                release_live_sync_claim(context, bridge);
+                Err(failure)
+            }
+        };
     }
     let daemon = state.live_sync().status(context.id);
     if operation == op::LIVE_STATUS
@@ -3468,6 +3486,7 @@ fn automation_live_operation_result(
             .ensure_target_available(context, bridge)
             .map_err(automation_failure)
             .map_err(restore_failed)?;
+        claim_live_sync(context, bridge, false).map_err(restore_failed)?;
     }
     if restore_files && plugin.get("tracking").and_then(Value::as_bool) != Some(true) {
         let mut start_parameters = parameters.clone();
@@ -3671,6 +3690,25 @@ fn restore_persisted_live_sync_for_request(
     };
     let context = bound_context::resolve(state, bridge, context_id)?;
     restore_persisted_live_sync(&context, state, bridge, bridge_wait_seconds)
+}
+
+/// Claims Live Sync of the Edit window's Team Create place for this session;
+/// a place outside Team Create has nothing to claim.
+fn claim_live_sync(
+    context: &automation::BoundContext,
+    bridge: &BridgeServer,
+    take_over: bool,
+) -> std::result::Result<Vec<String>, automation::Failure> {
+    let Some(runtime_id) = context.runtime_id.as_deref() else {
+        return Ok(Vec::new());
+    };
+    automation::live::claim_live_sync(bridge, runtime_id, take_over).map_err(automation_failure)
+}
+
+fn release_live_sync_claim(context: &automation::BoundContext, bridge: &BridgeServer) {
+    if let Some(runtime_id) = context.runtime_id.as_deref() {
+        automation::live::release_live_sync(bridge, runtime_id);
+    }
 }
 
 fn live_plugin_status(

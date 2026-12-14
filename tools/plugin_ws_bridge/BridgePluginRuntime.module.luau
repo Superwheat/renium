@@ -282,13 +282,16 @@ function BridgePluginRuntime.start(context)
 	local transactionExpectations = {}
 	local RbxDomModule = requireChildModule("RbxDom")
 	local RbxDomDatabase = requireModule(rootScript:FindFirstChild("RbxDom"), "database")
+	local reportLiveSyncMoved
 	sessionLock = SessionLockModule.create(
 		Config.bridgeRuntimeId,
-		function()
-			Config.disconnectAll("Another Renium session took ownership")
+		BRIDGE_VERSION,
+		function(details)
+			reportLiveSyncMoved(details)
 		end,
 		not Config.startedInPlayMode
 	)
+	Config.hasLiveSyncLockNews = sessionLock.liveSyncNews
 
 	local ui = UiModule.create(plugin, {
 		version = BRIDGE_VERSION,
@@ -296,6 +299,23 @@ function BridgePluginRuntime.start(context)
 		initiallyConnecting = initialRuntimeSettings.autoConnect,
 	})
 	ui.setPlayModeHidden(Config.isPlayModeActiveForBridge())
+	-- The daemon's waiting status request answers at once with who holds Live
+	-- Sync now; the panel says the same.
+	reportLiveSyncMoved = function(details)
+		if Config.studioChanges then
+			Config.studioChanges.signalChange()
+		end
+		if Config.getBridgeSettings().notifications ~= false then
+			ui.notify(
+				"live-sync-moved",
+				"Live Sync moved to another collaborator",
+				SessionLockModule.personText(details.lost) .. " runs it now. rbx lon --take-over brings it back.",
+				nil,
+				nil,
+				false
+			)
+		end
+	end
 
 	Config.bridgeHost = DEFAULT_HOST
 	Config.bridgePorts = DEFAULT_PORTS
@@ -4526,6 +4546,21 @@ function BridgePluginRuntime.start(context)
 			editorSyncStats.liveSync = p.liveSyncStatus
 			Config.updateStatusText()
 		end
+		-- The daemon claims Live Sync of a Team Create place before it starts,
+		-- keeps the claim with every wait, and gives it up when Live Sync stops.
+		-- The answer says how the claim stands once the wait is over, so a
+		-- claim that moves during the wait is in the answer it ends.
+		if p.liveSyncLock == "acquire" or p.liveSyncLock == "takeOver" then
+			sessionLock.holdLiveSync(p.liveSyncLock == "takeOver")
+			ui.dismissNotification("live-sync-moved")
+		elseif p.liveSyncLock == "keep" then
+			sessionLock.keepLiveSync()
+		elseif p.liveSyncLock == "release" or type(p.liveSyncStatus) == "table" and p.liveSyncStatus.running ~= true then
+			sessionLock.releaseLiveSync()
+		end
+		local function liveSyncLock()
+			return if p.liveSyncLock ~= nil or sessionLock.liveSyncNews() then sessionLock.liveSync() else nil
+		end
 		local runtimeSettings = Config.getBridgeSettings()
 		if tostring(p.runtimeId or "") == Config.bridgeRuntimeId then
 			Config.ackPendingBridgeSettingChanges(p.ackRuntimeSettingsSeq)
@@ -4568,6 +4603,7 @@ function BridgePluginRuntime.start(context)
 				editorActions = if compact then {} else pendingActions,
 				editorActionCount = #pendingActions,
 				operation = editorSync.operationState(),
+				liveSyncLock = liveSyncLock(),
 			}
 		end
 		local changeState = Config.studioChanges.getState(p, leaseId)
@@ -4590,6 +4626,7 @@ function BridgePluginRuntime.start(context)
 		changeState.editorActions = if compact then {} else pendingActions
 		changeState.editorActionCount = #pendingActions
 		changeState.operation = editorSync.operationState()
+		changeState.liveSyncLock = liveSyncLock()
 		return changeState
 	end
 
@@ -4883,7 +4920,9 @@ function BridgePluginRuntime.start(context)
 		onRequestLeaseDisconnected = cancelRequestLeaseResources,
 		acquireSessionLock = sessionLock.acquire,
 		releaseSessionLock = sessionLock.release,
+		releaseLiveSyncLock = sessionLock.releaseLiveSync,
 		inspectSessionLock = sessionLock.inspect,
+		sessionPersonText = SessionLockModule.personText,
 		captureSessionLock = sessionLock.capture,
 		validateSessionLock = sessionLock.validate,
 		setExclusiveSessionGeneration = function(generation)

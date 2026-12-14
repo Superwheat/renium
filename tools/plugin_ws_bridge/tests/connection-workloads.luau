@@ -53,6 +53,7 @@ local Connection = luau.load(fs.readFile("tools/plugin_ws_bridge/BridgeConnectio
 			}
 		end },
 		Enum = { WebStreamClientType = { WebSocket = "WebSocket" } },
+		game = { PlaceId = 7, Name = "Arena" },
 	},
 })()
 
@@ -63,9 +64,15 @@ local failSend = false
 local failMethod = false
 local lastResponse
 local settings = { autoConnect = false, autoReconnect = true, logLevel = "off" }
+local pluginSettings = {}
+local liveSyncReleases = 0
 local context = {
 	config = config,
-	plugin = { GetSetting = noop, Unloading = signal() },
+	plugin = {
+		GetSetting = function(_, key) return pluginSettings[key] end,
+		SetSetting = function(_, key, value) pluginSettings[key] = value end,
+		Unloading = signal(),
+	},
 	ui = {
 		hostBox = {}, portsBox = {},
 		panelConnectButton = { MouseButton1Click = signal() },
@@ -102,6 +109,9 @@ local context = {
 	captureSessionLock = function() return 1 end,
 	validateSessionLock = function() return true end,
 	releaseSessionLock = noop,
+	releaseLiveSyncLock = function() liveSyncReleases += 1 end,
+	inspectSessionLock = function() return { teamCreate = false, held = false } end,
+	sessionPersonText = function() return "" end,
 	requestShutdown = function() return noop end,
 	onRequestLeaseDisconnected = noop,
 	isReplayProtectedMethod = function() return false end,
@@ -118,7 +128,14 @@ local context = {
 context.settingsModule.formatWebSocketUrl = function(host, port) return `ws://{host}:{port}` end
 Connection.create(context)
 assert(#sockets == 0, "autoConnect=false must not open a socket")
+local function panelReason()
+	local record = (pluginSettings.testpanelState or {})["7:Arena"]
+	return record and record.reason
+end
+assert(panelReason() == "autoConnectOff", "a Studio that waits for Connect must say so on disk")
+assert(pluginSettings.testpanelState["7:Arena"].place == "Arena")
 config.connectAll()
+assert(pluginSettings.testpanelState == nil, "connecting clears the record of the place")
 sockets[1].Opened:Fire()
 assert(config.hasOpenChannel())
 assert(not config.bridgeChannels[1].ready, "an open socket is not a registered runtime")
@@ -131,6 +148,14 @@ assert(not config.bridgeChannels[1].ready)
 sockets[1].MessageReceived:Fire('{"id":0,"session_id":"new","method":"bridgeRegistered","params":{}}')
 assert(config.bridgeChannels[1].ready)
 
+local awayTimers = {}
+local function reconnectTimer()
+	local reconnects = {}
+	for _, timer in timers do
+		table.insert(if timer.seconds < 30 then reconnects else awayTimers, timer)
+	end
+	return #reconnects == 1 and reconnects[1].seconds < 1 and reconnects[1]
+end
 for _, failure in { "success-send", "error-send", "error-event", "closed-event" } do
 	local socket = sockets[#sockets]
 	table.clear(timers)
@@ -145,12 +170,24 @@ for _, failure in { "success-send", "error-send", "error-event", "closed-event" 
 	end
 	assert(not config.hasOpenChannel(), `{failure} must clear the dead channel`)
 	assert(not config.bridgeChannels[1].ready, "reconnect must not retain the previous registration")
-	assert(#timers == 1 and timers[1].seconds < 1, `{failure} must schedule one reconnect`)
+	local reconnect = assert(reconnectTimer(), `{failure} must schedule one reconnect`)
 	failSend = false
-	timers[1].callback()
+	reconnect.callback()
 	sockets[#sockets].Opened:Fire()
 	assert(config.hasOpenChannel(), `{failure} must recover`)
 end
+assert(#awayTimers == 1, "one stay-away check waits at a time")
+awayTimers[1].callback()
+assert(liveSyncReleases == 0, "a daemon that came back keeps its Live Sync claim")
+table.clear(timers)
+table.clear(awayTimers)
+sockets[#sockets].Closed:Fire()
+local reconnect = assert(reconnectTimer())
+awayTimers[1].callback()
+assert(liveSyncReleases == 1, "a daemon that stays away gives up its Live Sync claim")
+reconnect.callback()
+sockets[#sockets].Opened:Fire()
+assert(config.hasOpenChannel())
 failMethod = false
 sockets[#sockets].MessageReceived:Fire('{"id":2,"method":"getBridgeInfo","params":{}}')
 assert(config.bridgeChannels[1].ready, "legacy daemons become ready after the successful handshake")
@@ -228,9 +265,10 @@ scheduler.spawn(suspendedCommit)
 assert(commits == 2, "the next mutation must resume only after the first completes")
 
 table.clear(timers)
-config.disconnectAll("Disconnected")
+context.ui.panelDisconnectButton.MouseButton1Click:Fire()
 assert(not config.hasOpenChannel() and not config.bridgeConnectRequested)
 assert(#timers == 0, "intentional disconnect must not schedule a reconnect")
+assert(panelReason() == "user", "a pressed Disconnect must be on disk for the daemon")
 local Status = luau.load(fs.readFile("tools/plugin_ws_bridge/BridgeStatus.module.luau"), {
 	environment = { DateTime = { fromUnixTimestamp = function()
 		return { FormatLocalTime = function() return "12:00" end }

@@ -1826,7 +1826,7 @@ function BridgeUi.create(plugin, bridgeInfo)
 		lock = plugin:CreatePluginAction(
 			"ReniumSessionLock",
 			"Inspect Renium Session",
-			"Inspect or take over the active Renium session",
+			"Show who runs Live Sync for this Team Create place",
 			TOOLBAR_ICON,
 			true
 		),
