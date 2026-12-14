@@ -3605,6 +3605,7 @@ fn restore_persisted_live_sync(
     {
         return Ok(());
     }
+    let _serving = crate::daemon::memory::begin_request(operation_name(op::LIVE_START));
     // The restore reconciles the place; a collaborator editing during that
     // pass is ordinary activity, so try again briefly before giving up.
     let mut attempts = 0;

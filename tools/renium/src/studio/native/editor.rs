@@ -3369,179 +3369,171 @@ fn editor_binary_export_parts_once<'a>(
                                     conditional_ref_schema.contains_key(class_name)
                                 });
                             let (reference_sender, reference_receiver) = mpsc::sync_channel(1);
-                            let (native, overlay) = rayon::join(
-                                || -> Result<NativeServiceFetch> {
-                                    let (native, one_chunk) = if native_capture {
-                                        #[cfg(windows)]
-                                        {
-                                            let captured =
-                                                captured_native_services.get_or_init(|| {
-                                                    capture_native_export(
-                                                        bridge,
-                                                        service_groups,
-                                                        Arc::clone(native_decode_filter),
-                                                        serialization_complete_signal,
-                                                        capture_attempts,
-                                                        capture_serialized,
-                                                    )
-                                                    .map_err(Arc::new)
-                                                });
-                                            let captured = match captured {
-                                                Ok(captured) => captured,
-                                                Err(error) => {
-                                                    return Err(shared_capture_error(error));
-                                                }
-                                            };
-                                            let native = captured
-                                                .lock_recover()
-                                                .remove(&group.service)
-                                                .with_context(|| {
-                                                    format!(
-                                                        "Native capture omitted {}",
-                                                        group.service
-                                                    )
-                                                })?;
-                                            (native, false)
-                                        }
-                                        #[cfg(not(windows))]
-                                        {
-                                            bail!(
-                                                "Native service capture is unavailable on this platform"
-                                            );
-                                        }
-                                    } else if let Some(batch) =
-                                        serialization_batch_by_service.get(group.service.as_str())
+                            let overlay_task = reference_scope.spawn(move || {
+                                if let Some(receiver) =
+                                    overlay_receivers.get(group.service.as_str())
+                                {
+                                    receiver
+                                        .lock_recover()
+                                        .recv()
+                                        .context("Native overlay worker ended without a result")?
+                                } else {
+                                    fetch_overlay(group)
+                                }
+                            });
+                            let native = (|| -> Result<NativeServiceFetch> {
+                                let (native, one_chunk) = if native_capture {
+                                    #[cfg(windows)]
                                     {
-                                        let batch_doms = native_serialization_batches
-                                            .get(batch.id.as_str())
-                                            .context("Native serialization batch state is missing")?
-                                            .get_or_init(|| {
-                                                (|| -> Result<_> {
-                                                    let bytes = receive_editor_binary_export_bytes(
-                                                        bridge,
-                                                        export_id,
-                                                        Some(&batch.id),
-                                                        Some(serialization_complete_signal),
-                                                    )?;
-                                                    decode_native_serialization_batch(
-                                                        bytes,
-                                                        batch,
-                                                        service_groups,
-                                                        Arc::clone(native_decode_filter),
-                                                        None,
-                                                    )
-                                                    .map(Mutex::new)
-                                                })()
-                                                .map_err(|error| format!("{error:#}"))
-                                            });
-                                        let batch_doms = match batch_doms {
-                                            Ok(batch_doms) => batch_doms,
-                                            Err(error) => bail!("{error}"),
+                                        let captured = captured_native_services.get_or_init(|| {
+                                            capture_native_export(
+                                                bridge,
+                                                service_groups,
+                                                Arc::clone(native_decode_filter),
+                                                serialization_complete_signal,
+                                                capture_attempts,
+                                                capture_serialized,
+                                            )
+                                            .map_err(Arc::new)
+                                        });
+                                        let captured = match captured {
+                                            Ok(captured) => captured,
+                                            Err(error) => {
+                                                return Err(shared_capture_error(error));
+                                            }
                                         };
-                                        let native = batch_doms
+                                        let native = captured
                                             .lock_recover()
                                             .remove(&group.service)
                                             .with_context(|| {
-                                                format!(
-                                                    "Native serialization batch {} omitted {}",
-                                                    batch.id, group.service
-                                                )
+                                                format!("Native capture omitted {}", group.service)
                                             })?;
                                         (native, false)
-                                    } else if batched_service_set.contains(group.service.as_str()) {
-                                        let batches = native_binary_batches.get_or_init(|| {
-                                            receive_editor_binary_export_batches(
-                                                bridge,
-                                                export_id,
-                                                batched_service_names,
-                                                Some(serialization_complete_signal),
-                                            )
-                                            .map(Arc::new)
+                                    }
+                                    #[cfg(not(windows))]
+                                    {
+                                        bail!(
+                                            "Native service capture is unavailable on this platform"
+                                        );
+                                    }
+                                } else if let Some(batch) =
+                                    serialization_batch_by_service.get(group.service.as_str())
+                                {
+                                    let batch_doms = native_serialization_batches
+                                        .get(batch.id.as_str())
+                                        .context("Native serialization batch state is missing")?
+                                        .get_or_init(|| {
+                                            (|| -> Result<_> {
+                                                let bytes = receive_editor_binary_export_bytes(
+                                                    bridge,
+                                                    export_id,
+                                                    Some(&batch.id),
+                                                    Some(serialization_complete_signal),
+                                                )?;
+                                                decode_native_serialization_batch(
+                                                    bytes,
+                                                    batch,
+                                                    service_groups,
+                                                    Arc::clone(native_decode_filter),
+                                                    None,
+                                                )
+                                                .map(Mutex::new)
+                                            })()
                                             .map_err(|error| format!("{error:#}"))
                                         });
-                                        let batches = match batches {
-                                            Ok(batches) => batches,
-                                            Err(error) => bail!("{error}"),
-                                        };
-                                        let part = batches.parts.get(&group.service).with_context(
-                                            || {
-                                                format!(
-                                                    "Native binary batch omitted {}",
-                                                    group.service
-                                                )
-                                            },
-                                        )?;
-                                        (
-                                            decode_native_service_dom(
-                                                &part.bytes[part.start..part.end],
-                                                group,
-                                                Arc::clone(native_decode_filter),
-                                            )?,
-                                            false,
+                                    let batch_doms = match batch_doms {
+                                        Ok(batch_doms) => batch_doms,
+                                        Err(error) => bail!("{error}"),
+                                    };
+                                    let native = batch_doms
+                                        .lock_recover()
+                                        .remove(&group.service)
+                                        .with_context(|| {
+                                        format!(
+                                            "Native serialization batch {} omitted {}",
+                                            batch.id, group.service
                                         )
-                                    } else {
-                                        let bytes = receive_editor_binary_export_bytes(
+                                    })?;
+                                    (native, false)
+                                } else if batched_service_set.contains(group.service.as_str()) {
+                                    let batches = native_binary_batches.get_or_init(|| {
+                                        receive_editor_binary_export_batches(
                                             bridge,
                                             export_id,
-                                            Some(&group.service),
+                                            batched_service_names,
                                             Some(serialization_complete_signal),
-                                        )?;
-                                        let one_chunk = bytes.len() <= NATIVE_BINARY_CHUNK_BYTES;
-                                        (
-                                            decode_native_service_dom(
-                                                &bytes,
-                                                group,
-                                                Arc::clone(native_decode_filter),
-                                            )?,
-                                            one_chunk,
                                         )
+                                        .map(Arc::new)
+                                        .map_err(|error| format!("{error:#}"))
+                                    });
+                                    let batches = match batches {
+                                        Ok(batches) => batches,
+                                        Err(error) => bail!("{error}"),
                                     };
-                                    let reference_request = (selective_refs && !native_capture)
-                                        .then(|| {
-                                            conditional_ref_overlay_request(
-                                                &native.instances,
-                                                conditional_ref_schema,
-                                                &native.native_index_by_overlay_index,
-                                            )
-                                        })
-                                        .filter(|request| request.2 > 0);
-                                    let reference_prefetched =
-                                        one_chunk && reference_request.is_some();
-                                    if reference_prefetched {
-                                        let request = reference_request.clone().context(
-                                            "Native conditional-reference request is missing",
-                                        )?;
-                                        reference_scope.spawn(move || {
-                                            let result = fetch_native_conditional_overlay(
-                                                bridge,
-                                                export_id,
-                                                group,
-                                                enum_value_names_by_type,
-                                                request,
-                                            );
-                                            let _ = reference_sender.send(result);
-                                        });
-                                    }
-                                    Ok((
-                                        native,
-                                        reference_prefetched,
-                                        (!reference_prefetched)
-                                            .then_some(reference_request)
-                                            .flatten(),
-                                    ))
-                                },
-                                || {
-                                    if let Some(receiver) =
-                                        overlay_receivers.get(group.service.as_str())
-                                    {
-                                        receiver.lock_recover().recv().context(
-                                            "Native overlay worker ended without a result",
-                                        )?
-                                    } else {
-                                        fetch_overlay(group)
-                                    }
-                                },
-                            );
+                                    let part =
+                                        batches.parts.get(&group.service).with_context(|| {
+                                            format!("Native binary batch omitted {}", group.service)
+                                        })?;
+                                    (
+                                        decode_native_service_dom(
+                                            &part.bytes[part.start..part.end],
+                                            group,
+                                            Arc::clone(native_decode_filter),
+                                        )?,
+                                        false,
+                                    )
+                                } else {
+                                    let bytes = receive_editor_binary_export_bytes(
+                                        bridge,
+                                        export_id,
+                                        Some(&group.service),
+                                        Some(serialization_complete_signal),
+                                    )?;
+                                    let one_chunk = bytes.len() <= NATIVE_BINARY_CHUNK_BYTES;
+                                    (
+                                        decode_native_service_dom(
+                                            &bytes,
+                                            group,
+                                            Arc::clone(native_decode_filter),
+                                        )?,
+                                        one_chunk,
+                                    )
+                                };
+                                let reference_request = (selective_refs && !native_capture)
+                                    .then(|| {
+                                        conditional_ref_overlay_request(
+                                            &native.instances,
+                                            conditional_ref_schema,
+                                            &native.native_index_by_overlay_index,
+                                        )
+                                    })
+                                    .filter(|request| request.2 > 0);
+                                let reference_prefetched = one_chunk && reference_request.is_some();
+                                if reference_prefetched {
+                                    let request = reference_request.clone().context(
+                                        "Native conditional-reference request is missing",
+                                    )?;
+                                    reference_scope.spawn(move || {
+                                        let result = fetch_native_conditional_overlay(
+                                            bridge,
+                                            export_id,
+                                            group,
+                                            enum_value_names_by_type,
+                                            request,
+                                        );
+                                        let _ = reference_sender.send(result);
+                                    });
+                                }
+                                Ok((
+                                    native,
+                                    reference_prefetched,
+                                    (!reference_prefetched)
+                                        .then_some(reference_request)
+                                        .flatten(),
+                                ))
+                            })();
+                            let overlay =
+                                overlay_task.join().expect("native overlay fetch panicked");
                             if let Ok(overlay) = &overlay
                                 && verbose_timing_logs()
                             {
