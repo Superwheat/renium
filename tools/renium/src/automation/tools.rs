@@ -1,6 +1,7 @@
 use std::cell::OnceCell;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 use rayon::prelude::*;
 use serde::Deserialize;
@@ -80,6 +81,8 @@ struct ScriptGrep {
     offset: Option<usize>,
     #[serde(default, deserialize_with = "one_or_several")]
     not: Vec<String>,
+    #[serde(default)]
+    only_matching: bool,
 }
 
 /// A search scope or an excluded text given as one string or as a list of
@@ -326,6 +329,7 @@ fn push_script_lines(text: &mut String, result: &Value) -> u64 {
         text.push_str(&format!("does not parse ({error}); matching lines:\n"));
     }
     let mut lines = 0;
+    let mut counted = None;
     let mut functions = items(result, "functions").iter().peekable();
     let mut enclosing = items(result, "enclosing").iter().peekable();
     for hit in items(result, "hits") {
@@ -335,7 +339,10 @@ fn push_script_lines(text: &mut String, result: &Value) -> u64 {
         }
         let around = enclosing.next_if(|next| next["startLine"].as_u64() <= line);
         push_enclosed_line(text, hit, around);
-        lines += u64::from(hit["context"] != json!(true));
+        if hit["context"] != json!(true) && counted != line {
+            lines += 1;
+            counted = line;
+        }
     }
     for function in functions {
         lines += push_function(text, function);
@@ -461,6 +468,7 @@ pub(crate) fn script_grep_command(
         "body": args.body,
         "offset": args.offset,
         "not": args.not,
+        "onlyMatching": args.only_matching,
     });
     let text = crate::app::output::compact_text_output();
     print_script_hits(script_grep_printed(&root, &source, request, text))
@@ -1330,7 +1338,19 @@ fn script_grep_shaped(
             "script-grep",
         ));
     }
-    let matches = line_matcher(&request)?;
+    let context = request
+        .context
+        .or(request.before_context)
+        .or(request.after_context);
+    let other_form = request.count || request.functions || request.body || context.is_some();
+    if request.only_matching && other_form {
+        return Err(failure(
+            "script-grep takes onlyMatching without count, fn, body and context",
+            "script-grep",
+        ));
+    }
+    let query = Rc::new(Query::new(&request)?);
+    let matches = line_matcher(&request, Rc::clone(&query));
     let scopes = scope_prefixes(root, source, &request.scope)?;
     let excluded = excluded_text(&request);
     let files = script_files(source).into_iter().filter(|path| {
@@ -1365,7 +1385,8 @@ fn script_grep_shaped(
         before: request.before_context.unwrap_or(base),
         after: request.after_context.unwrap_or(base),
     };
-    script_grep_lines(root, files, &matches, window, text)
+    let only = request.only_matching.then_some(&*query);
+    script_grep_lines(root, files, &matches, only, window, text)
 }
 
 /// A grep that counts: per script its number of matching lines, for `limit`
@@ -1418,11 +1439,13 @@ struct HitWindow {
 /// A grep that returns lines: per script its `hits` inside the window, in
 /// line order with the context lines around them. `totalMatches` counts every
 /// matching line, and a window that starts after the first carries its
-/// `offset`.
+/// `offset`. With `only`, a matching line comes as one hit per part of it that
+/// query matches, each with that part as its text.
 fn script_grep_lines(
     root: &Path,
     files: impl Iterator<Item = PathBuf>,
     matches: &LineMatcher,
+    only: Option<&Query>,
     window: HitWindow,
     text: bool,
 ) -> Result<Value, Failure> {
@@ -1446,7 +1469,15 @@ fn script_grep_lines(
                 returned += 1;
                 let before = (index + 1).saturating_sub(window.before).max(listed + 1);
                 hits.extend((before..=index).map(around));
-                hits.push(json!({ "line": index + 1, "text": line }));
+                match only {
+                    Some(query) => hits.extend(
+                        query
+                            .parts(line)
+                            .into_iter()
+                            .map(|part| json!({ "line": index + 1, "text": part })),
+                    ),
+                    None => hits.push(json!({ "line": index + 1, "text": line })),
+                }
                 shown.push(index + 1);
                 (listed, after) = (index + 1, window.after);
             } else if after > 0 {
@@ -1697,13 +1728,12 @@ type LineMatcher = Box<dyn Fn(&str) -> bool>;
 
 /// The test a grep applies to each line: the query matches it and it holds
 /// none of the excluded texts.
-fn line_matcher(request: &ScriptGrep) -> Result<LineMatcher, Failure> {
-    let matches = query_matcher(request)?;
+fn line_matcher(request: &ScriptGrep, query: Rc<Query>) -> LineMatcher {
     if request.not.is_empty() {
-        return Ok(matches);
+        return Box::new(move |line| query.matches(line));
     }
     let excluded = excluded_text(request);
-    Ok(Box::new(move |line| matches(line) && !excluded(line)))
+    Box::new(move |line| query.matches(line) && !excluded(line))
 }
 
 /// Whether a line, or a script's path, holds one of the texts a grep leaves
@@ -1726,29 +1756,60 @@ fn excluded_text(request: &ScriptGrep) -> LineMatcher {
     })
 }
 
-/// The query as a test of one line: literal text, or a regular expression
-/// when asked, with or without regard to case.
-fn query_matcher(request: &ScriptGrep) -> Result<LineMatcher, Failure> {
-    if request.regex {
-        let pattern = regex::RegexBuilder::new(&request.query)
-            .case_insensitive(request.case_insensitive)
-            .build()
-            .map_err(|error| {
-                failure(
-                    format!("Invalid regular expression: {error}"),
-                    "script-grep",
-                )
-            })?;
-        return Ok(Box::new(move |line| pattern.is_match(line)));
+/// The query of a grep: literal text, or a regular expression when asked,
+/// with or without regard to case.
+enum Query {
+    Pattern(regex::Regex),
+    Folded(String),
+    Literal(String),
+}
+
+impl Query {
+    fn new(request: &ScriptGrep) -> Result<Self, Failure> {
+        if request.regex {
+            return regex::RegexBuilder::new(&request.query)
+                .case_insensitive(request.case_insensitive)
+                .build()
+                .map(Self::Pattern)
+                .map_err(|error| {
+                    failure(
+                        format!("Invalid regular expression: {error}"),
+                        "script-grep",
+                    )
+                });
+        }
+        Ok(match request.case_insensitive {
+            true => Self::Folded(request.query.to_ascii_lowercase()),
+            false => Self::Literal(request.query.clone()),
+        })
     }
-    if request.case_insensitive {
-        let needle = request.query.to_ascii_lowercase();
-        return Ok(Box::new(move |line| {
-            line.to_ascii_lowercase().contains(&needle)
-        }));
+
+    fn matches(&self, line: &str) -> bool {
+        match self {
+            Self::Pattern(pattern) => pattern.is_match(line),
+            Self::Folded(needle) => line.to_ascii_lowercase().contains(needle),
+            Self::Literal(needle) => line.contains(needle),
+        }
     }
-    let needle = request.query.clone();
-    Ok(Box::new(move |line| line.contains(&needle)))
+
+    /// The parts of a line the query matches, in order.
+    fn parts<'a>(&self, line: &'a str) -> Vec<&'a str> {
+        match self {
+            Self::Pattern(pattern) => pattern
+                .find_iter(line)
+                .map(|found| found.as_str())
+                .filter(|part| !part.is_empty())
+                .collect(),
+            Self::Folded(needle) => {
+                let folded = line.to_ascii_lowercase();
+                folded
+                    .match_indices(needle.as_str())
+                    .map(|(at, _)| &line[at..at + needle.len()])
+                    .collect()
+            }
+            Self::Literal(needle) => line.matches(needle.as_str()).collect(),
+        }
+    }
 }
 
 /// A `--in` path as the prefix a script's project-relative path is tested
@@ -1904,6 +1965,24 @@ mod tests {
             hits(&one_file),
             vec![("src/ServerOther/Wheel.luau".to_string(), 1)]
         );
+        let parts = grep(json!({
+            "query": "grant\\w+", "regex": true, "caseInsensitive": true, "onlyMatching": true,
+            "scope": "src/Server",
+        }))
+        .unwrap();
+        assert_eq!(parts["totalMatches"], json!(2), "{parts}");
+        assert_eq!(
+            script_hits_text(&parts),
+            "src/Server/Shop.server.luau\n1: grantSpins\n3: GrantSpins\n3: grantSpins"
+        );
+        let literal_parts =
+            grep(json!({ "query": "SPINS", "caseInsensitive": true, "onlyMatching": true }))
+                .unwrap();
+        assert_eq!(
+            script_hits_text(&literal_parts),
+            "src/Server/Shop.server.luau\n1: Spins\n3: Spins\n3: Spins"
+        );
+        assert!(grep(json!({ "query": "Grant", "onlyMatching": true, "count": true })).is_err());
         let around =
             grep(json!({ "query": "Grant", "scope": "src/Server", "context": 1 })).unwrap();
         let listed = around["results"][0]["hits"].as_array().unwrap();

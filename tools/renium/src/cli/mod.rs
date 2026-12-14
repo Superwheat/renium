@@ -1800,6 +1800,13 @@ pub(super) struct ScriptGrepArgs {
     )]
     pub(super) after_context: Option<usize>,
     #[arg(
+        help = "Print only the parts of each line that match, each as its own `LINE: match` row",
+        short = 'o',
+        long = "only-matching",
+        conflicts_with_all = ["count", "functions", "body", "context", "before_context", "after_context"]
+    )]
+    pub(super) only_matching: bool,
+    #[arg(
         help = "Print each function that holds a match once, whole, instead of its matching lines; one longer than 60 lines prints its matching lines with 3 lines around each unless its first line matches",
         long = "fn",
         conflicts_with = "count"
