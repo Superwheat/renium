@@ -2,6 +2,16 @@
   "schemaVersion": 1,
   "releases": [
     {
+      "reniumVersion": "0.6.19",
+      "tag": "v0.6.19",
+      "date": "2026-12-14",
+      "studioVersions": [
+        "0.750.0.7502041"
+      ],
+      "kind": "release",
+      "notes": "Sound in recordings of a background Studio on Windows, a daemon hang during pulls fixed, quieter watchdog."
+    },
+    {
       "reniumVersion": "0.6.18",
       "tag": "v0.6.18",
       "date": "2026-12-13",

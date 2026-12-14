@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.6.19 - 2026-12-14
+
+### Bug fixes
+
+- On Windows, a recording of a background Studio has its sound again. Studio mutes all sound once its window loses focus, so `rbx rs` could write a silent audio track while `re` reported `audio: true`. While a recording with sound runs, Renium now tells that Studio it is the active application. The real foreground window does not change, and `rbx audio auto` or `mute` keeps the speakers silent.
+- A pull can no longer hang the daemon. A read of several services could deadlock inside Renium, after which every command timed out with "the daemon is busy".
+- When a command restores Live Sync first, the busy message names that operation instead of saying the daemon "did not say which operation it is serving".
+- Routine watchdog pauses of a long Edit-mode Luau run no longer print warnings to Studio's Output.
+
 ## 0.6.18 - 2026-12-13
 
 ### Before opening a shared project
