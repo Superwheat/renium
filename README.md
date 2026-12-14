@@ -54,7 +54,7 @@ The other tools and the smaller subsets were tested on an earlier copy of the ga
 
 | Operation | Renium 0.6.18 | Argon 2.0.29 | Rojo 7.7.1 | Azul 2.5.0 |
 |---|---|---|---|---|
-| Studio → files | ✅ 2.27 s | ❌ Stopped after 55 s | ❌ No live pull | ⚠️ 16.1 s for scripts, 31.0 s with `azul pack` |
+| Studio → files | ✅ 2.27 s | ❌ Stopped after 55 s | ❌ No whole-place pull; experimental two-way sync writes back edits to existing instances only | ⚠️ 16.1 s for scripts, 31.0 s with `azul pack` |
 | Files → Studio | ✅ 7.39 s | ❌ Out of memory at 6.9 GB | ⚠️ Omits Terrain, mesh geometry, unions, and locked properties | ⚠️ About 129 instances/s |
 | Import `.rbxl` | ✅ 1.34 s | ❌ | ⚠️ 9.9 s after renaming over 13,600 instances | ❌ |
 | Build `.rbxl` | ✅ 1.30 s | ❌ Build failed | ⚠️ 4.0 s on the renamed copy, missing eight root objects | ❌ |
@@ -119,7 +119,7 @@ Scripts stay in plain `.luau` files. Renium packs the rest of the place into com
 
 | Capability | Renium | Rojo | Argon | Azul | Studio MCP |
 |---|---|---|---|---|---|
-| Sync direction | ✅ Two-way + merge | ⚠️ One-way | ✅ Two-way | ✅ Two-way | ❌ Direct edits only |
+| Sync direction | ✅ Two-way + merge | ⚠️ Files → Studio; experimental two-way for edits | ✅ Two-way | ✅ Two-way | ❌ Direct edits only |
 | Locked properties (`MeshId`, `CollisionFidelity`) | ✅ Read & write | ❌ | ❌ | ❌ | ❌ |
 | Terrain voxels, collision hulls & unions | ✅ Full two-way | ❌ | ⚠️ Partial | ❌ | ❌ |
 | Whole-place sync (202k instances) | ✅ 2.27 s pull, 7.39 s push | ⚠️ Offline `.rbxl` | ❌ Out of memory | ⚠️ ~129 instances/s | ❌ |
