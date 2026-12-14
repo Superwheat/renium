@@ -1423,6 +1423,11 @@ pub(crate) fn start(
     #[cfg(windows)]
     let audio_pid = window.recording_pid();
     #[cfg(windows)]
+    let heard = request
+        .audio
+        .then(|| input_inject::hear_in_background(&window))
+        .flatten();
+    #[cfg(windows)]
     let audio_tap = if request.audio {
         audio_pid.map(spawn_audio_tap)
     } else {
@@ -1448,8 +1453,11 @@ pub(crate) fn start(
         audio_tap: Cell::new(audio_tap),
     };
     let (ready_tx, ready_rx) = mpsc::sync_channel(1);
-    let worker =
-        thread::spawn(move || record(window, first, recording_options, thread_stop, ready_tx));
+    let worker = thread::spawn(move || {
+        #[cfg(windows)]
+        let _heard = heard;
+        record(window, first, recording_options, thread_stop, ready_tx)
+    });
     match ready_rx.recv() {
         Ok(Ok(())) => {}
         Ok(Err(error)) => {

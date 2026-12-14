@@ -254,6 +254,9 @@ pub(crate) fn studio_recording_window(pid: u32) -> Result<StudioWindow> {
 }
 
 #[cfg(windows)]
+pub(crate) use platform::hear_in_background;
+
+#[cfg(windows)]
 pub(crate) fn client_recording_window(
     pid: u32,
     viewport: Option<(i32, i32)>,
@@ -727,11 +730,12 @@ mod platform {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{MAPVK_VK_TO_VSC, MapVirtualKeyW};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CHILDID_SELF, EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_SHOW, EnumChildWindows, EnumWindows,
-        GA_ROOT, GW_OWNER, GetAncestor, GetClassNameW, GetClientRect, GetMessageW, GetWindow,
-        GetWindowTextW, GetWindowThreadProcessId, IsChild, IsIconic, IsWindowVisible, MSG,
-        OBJID_WINDOW, SMTO_ABORTIFHUNG, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-        SendMessageTimeoutW, SetWindowPos, ShowWindow, WINEVENT_OUTOFCONTEXT, WM_KEYDOWN, WM_KEYUP,
-        WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP,
+        GA_ROOT, GW_OWNER, GetAncestor, GetClassNameW, GetClientRect, GetForegroundWindow,
+        GetMessageW, GetWindow, GetWindowTextW, GetWindowThreadProcessId, IsChild, IsIconic,
+        IsWindowVisible, MSG, OBJID_WINDOW, SMTO_ABORTIFHUNG, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
+        SWP_NOMOVE, SWP_NOSIZE, SendMessageTimeoutW, SetWindowPos, ShowWindow,
+        WINEVENT_OUTOFCONTEXT, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP,
+        WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETFOCUS,
     };
 
     #[link(name = "user32")]
@@ -2076,6 +2080,63 @@ mod platform {
             label: window_label(pid, &title, restored),
             handle,
         })
+    }
+
+    static HEARD_WINDOWS: std::sync::Mutex<Vec<isize>> = std::sync::Mutex::new(Vec::new());
+
+    fn foreground_pid() -> u32 {
+        let mut pid = 0;
+        unsafe { GetWindowThreadProcessId(GetForegroundWindow(), &mut pid) };
+        pid
+    }
+
+    fn tell_focus(root: isize, message: u32) {
+        let mut result = 0;
+        unsafe {
+            SendMessageTimeoutW(
+                root as HWND,
+                message,
+                0,
+                0,
+                SMTO_ABORTIFHUNG,
+                2000,
+                &mut result,
+            )
+        };
+    }
+
+    /// Studio mutes its sound once its application turns inactive. While this
+    /// lives, a background Studio believes it is the active application, so a
+    /// recording hears it; the real foreground window does not change.
+    pub struct HeardInBackground {
+        root: isize,
+        pid: u32,
+    }
+
+    pub fn hear_in_background(window: &StudioWindow) -> Option<HeardInBackground> {
+        let pid = window.recording_pid()?;
+        let root = unsafe { GetAncestor(window.handle.capture as HWND, GA_ROOT) } as isize;
+        if root == 0 {
+            return None;
+        }
+        let mut heard = HEARD_WINDOWS.lock_recover();
+        if !heard.contains(&root) && foreground_pid() != pid {
+            tell_focus(root, WM_SETFOCUS);
+        }
+        heard.push(root);
+        Some(HeardInBackground { root, pid })
+    }
+
+    impl Drop for HeardInBackground {
+        fn drop(&mut self) {
+            let mut heard = HEARD_WINDOWS.lock_recover();
+            if let Some(index) = heard.iter().position(|root| *root == self.root) {
+                heard.swap_remove(index);
+            }
+            if !heard.contains(&self.root) && foreground_pid() != self.pid {
+                tell_focus(self.root, WM_KILLFOCUS);
+            }
+        }
     }
 
     // The document renderer is replaced during Play transitions. A Studio
