@@ -206,13 +206,18 @@ pub(crate) fn live_sync_refusal(lock: &Value) -> Option<String> {
     })
 }
 
-fn live_sync_lock(bridge: &BridgeServer, runtime_id: &str, action: &str) -> Result<Value> {
+fn live_sync_lock(
+    bridge: &BridgeServer,
+    runtime_id: &str,
+    action: &str,
+    limit: Option<Duration>,
+) -> Result<Value> {
     let result = bridge.call_for_runtime_with_timeout(
         "getStudioChangeState",
         json!({ "compact": true, "start": false, "liveSyncLock": action }),
         BridgeTarget::Edit,
         runtime_id,
-        Some(Duration::from_secs(5)),
+        limit,
     )?;
     ensure_plugin_api_ok(&result)?;
     Ok(result["liveSyncLock"].clone())
@@ -229,7 +234,7 @@ pub(crate) fn claim_live_sync(
     take_over: bool,
 ) -> Result<Vec<String>> {
     let action = if take_over { "takeOver" } else { "acquire" };
-    let lock = live_sync_lock(bridge, runtime_id, action)?;
+    let lock = live_sync_lock(bridge, runtime_id, action, None)?;
     if let Some(refusal) = live_sync_refusal(&lock) {
         bail!(refusal);
     }
@@ -241,7 +246,8 @@ pub(crate) fn claim_live_sync(
 
 /// Gives up this session's claim after a Live Sync start that failed.
 pub(crate) fn release_live_sync(bridge: &BridgeServer, runtime_id: &str) {
-    if let Err(error) = live_sync_lock(bridge, runtime_id, "release") {
+    if let Err(error) = live_sync_lock(bridge, runtime_id, "release", Some(Duration::from_secs(5)))
+    {
         log_global(
             5,
             format_args!("[renium] live sync claim release failed: {error:#}"),
