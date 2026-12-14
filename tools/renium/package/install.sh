@@ -884,21 +884,19 @@ if [ "$interactive" -eq 0 ]; then
     fi
   done
 fi
-if [ "$interactive" -eq 1 ]; then
+editor_count="$(awk 'END { print NR }' "$editor_installs")"
+if [ "$editor_count" -eq 0 ]; then
+  printf '\n%s\n' "No editor was found, so the editor extension is left out. To add it later, install Cursor, Visual Studio Code, or Windsurf and run this installer again."
+elif [ "$interactive" -eq 1 ]; then
   printf '\n%s\n' "Choose where to install the Renium extension:"
-  editor_count="$(awk 'END { print NR }' "$editor_installs")"
-  if [ "$editor_count" -eq 0 ]; then
-    printf '%s\n' "No supported editors were found. Install Cursor, Visual Studio Code, or Windsurf, then run this installer again."
-  else
-    awk -F '\t' '
-      $1 == "cursor" { name = "Cursor" }
-      $1 == "code" { name = "Visual Studio Code" }
-      $1 == "code-insiders" { name = "Visual Studio Code Insiders" }
-      $1 == "windsurf" { name = "Windsurf" }
-      $1 != "cursor" && $1 != "code" && $1 != "code-insiders" && $1 != "windsurf" { name = $1 }
-      { print NR ". " name }
-    ' "$editor_installs"
-  fi
+  awk -F '\t' '
+    $1 == "cursor" { name = "Cursor" }
+    $1 == "code" { name = "Visual Studio Code" }
+    $1 == "code-insiders" { name = "Visual Studio Code Insiders" }
+    $1 == "windsurf" { name = "Windsurf" }
+    $1 != "cursor" && $1 != "code" && $1 != "code-insiders" && $1 != "windsurf" { name = $1 }
+    { print NR ". " name }
+  ' "$editor_installs"
   printf '%s\n' "0. Exit"
   while :; do
     printf '%s' "Choose an option: "

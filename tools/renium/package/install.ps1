@@ -507,14 +507,6 @@ function Select-ReniumEditor {
     param([object[]]$Editors)
 
     Write-Host ""
-    if ($Editors.Count -eq 0) {
-        Write-Host "No supported editors were found. Install Cursor, Visual Studio Code, or Windsurf, then run this installer again."
-        Write-Host "0. Exit"
-        while ((Read-Host "Choose an option") -ne "0") {
-            Write-Host "Enter 0 to exit."
-        }
-        return @()
-    }
     Write-Host "Choose where to install the Renium extension:"
     for ($index = 0; $index -lt $Editors.Count; $index++) {
         Write-Host "$($index + 1). $(Get-EditorDisplayName $Editors[$index].Name)"
@@ -958,7 +950,11 @@ if (-not $Interactive) {
     }
 }
 $activeEditors = @($editorInstalls | Where-Object { $null -ne $_.Cli })
-if ($Interactive) {
+if ($activeEditors.Count -eq 0) {
+    Write-Host ""
+    Write-Host "No editor was found, so the editor extension is left out. To add it later, install Cursor, Visual Studio Code, or Windsurf and run this installer again."
+}
+elseif ($Interactive) {
     $activeEditors = @(Select-ReniumEditor $activeEditors)
     if ($activeEditors.Count -eq 0) {
         Write-Host "Installation cancelled."
@@ -1008,7 +1004,7 @@ try {
         Save-ReniumReleaseAsset $releaseManifest $manifestPlatform "plugin" "Renium.rbxm" $baseUrl $plugin
     }
     $vsixFiles = @{}
-    foreach ($editorArchitecture in @($activeEditors.Architecture | Sort-Object -Unique)) {
+    foreach ($editorArchitecture in @($activeEditors | ForEach-Object { $_.Architecture } | Sort-Object -Unique)) {
         $editorTarget = "win32-$editorArchitecture"
         $vsixName = "renium-$Version-$editorTarget.vsix"
         $bundledVsix = Join-Path $PSScriptRoot $vsixName
