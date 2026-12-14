@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.7.0 - 2026-12-14
+
+### Improvements
+
+- `rbx sg -o` (`--only-matching`) prints only the parts of each line that match, one `LINE: match` row each, as `grep -o` does. `rbx sg -oE 'Remotes\.\w+'` lists every remote name in use without the lines around them.
+
+### Bug fixes
+
+- The installer no longer needs an editor. Without Cursor, Visual Studio Code or Windsurf it installs `rbx`, the Studio plugin and the agent setup, and says that the editor extension was left out. Before, the Windows and macOS installers stopped at "No supported editors were found", and the Windows script failed outright when run without the menu. With an editor present nothing changes: the installer asks which one gets the extension. Run it again after installing an editor to add the extension.
+
 ## 0.6.19 - 2026-12-14
 
 ### Bug fixes

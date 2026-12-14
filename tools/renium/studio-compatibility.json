@@ -2,6 +2,16 @@
   "schemaVersion": 1,
   "releases": [
     {
+      "reniumVersion": "0.7.0",
+      "tag": "v0.7.0",
+      "date": "2026-12-14",
+      "studioVersions": [
+        "0.750.0.7502041"
+      ],
+      "kind": "release",
+      "notes": "The installer no longer needs an editor, and rbx sg -o prints only the matched parts."
+    },
+    {
       "reniumVersion": "0.6.19",
       "tag": "v0.6.19",
       "date": "2026-12-14",
