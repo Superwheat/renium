@@ -162,7 +162,7 @@ pub(super) const COMMAND_EXAMPLES: &[(&str, &str)] = &[
     ),
     (
         "play",
-        "Examples:\n  rbx play\n  rbx play -x\n  rbx play -s --until \"shared.RoundHandler.GameState == 'InRound'\" --result \"shared.RoundHandler:Snapshot()\"",
+        "Examples:\n  rbx play\n  rbx play -x\n  rbx play -s --until \"shared.RoundHandler ~= nil\" --result \"shared.RoundHandler:Snapshot()\"",
     ),
     (
         "test",
@@ -178,7 +178,7 @@ pub(super) const COMMAND_EXAMPLES: &[(&str, &str)] = &[
     ),
     (
         "wait",
-        "Examples:\n  rbx wait \"workspace:GetAttribute('Ready') ~= nil\" -c -t 20\n  rbx wait \"shared.RoundHandler.GameState == 'InRound'\" --result \"shared.RoundHandler:Snapshot()\"",
+        "Examples:\n  rbx wait \"workspace:GetAttribute('Ready') ~= nil\" -c -t 20\n  rbx wait \"shared.RoundHandler ~= nil\" --result \"shared.RoundHandler:Snapshot()\"",
     ),
     ("go", "Examples:\n  rbx go \"Workspace.Shop.Door\" -p 1"),
     ("sc", "Examples:\n  rbx sc --studio -o studio.png"),

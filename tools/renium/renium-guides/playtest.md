@@ -8,6 +8,8 @@ Use `rbx ck FILE...` for offline Luau syntax checks. Don't wrap source in `loads
 
 Start Play for a concrete runtime question that those checks cannot answer: replication between clients, input handling, physics, initialization, or an observed runtime failure. Choose the assertion or visual evidence before starting. Batch related checks and reuse a suitable running session; don't restart it for each edit.
 
+A Play test is yours to set up. Put the game in the state the check needs instead of waiting for its own flow to reach it: set the value or attribute, call the function, disable the script that runs the round or timer loop, reset or move the character, open the menu directly. Wait only for what cannot be set: loading, replication, an animation that has to finish. Never wait out a round, a countdown, a cooldown or a daily reset unless that flow itself is what you are testing.
+
 ## Sessions
 
 One-client checks (UI, HUD, menus, a single car) use ordinary Play: `rbx play -s`. `--players N` launches a separate local server plus N client windows, which costs memory and GPU the owner notices; use it only for a test that needs several players, and `rbx play -x` it as soon as that test ends (`play -r` restarts a session as it was started, clients included). `--players 1` requires explicit `--mode play` when a separate server and one client are needed.
@@ -17,7 +19,7 @@ rbx status
 rbx test --push --at Workspace.Lobby.Pad --until 'shared.RoundHandler ~= nil' --server 'return shared.RoundHandler.GameState' --shot check.png   # push, restart Play, check, screenshot, surface errors, always stop
 rbx play -s                         # ordinary Play: one window
 rbx play -s --players 2             # local server and two clients
-rbx play -s --players 2 --until 'shared.RoundHandler.GameState == "InRound"'
+rbx play -s --players 2 --until 'shared.RoundHandler ~= nil'   # wait for the game to load, then set the state the check needs
 rbx play -s --no-ready                 # return before the players have joined
 rbx play -s --until 'shared.RoundHandler ~= nil' --console 40 --shot check.png --stop-after   # return the console + screenshot, then stop
 rbx play -s --at Workspace.Lobby.Pad --until 'game.Players:GetPlayers()[1]:GetAttribute("Checkpoint") == 1' --console 20 --stop-after   # stand the player on a part first
