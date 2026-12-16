@@ -38,6 +38,8 @@ When the recipes do not cover the task, read the guide once; reread after a repo
 
 Single-place projects use `src`; experiences `places/<alias>/src`, and at the experience root add `--place <alias|placeId>`. Two Studios on one project: `--place <placeId|window name>` first.
 
+A place file to read, search or edit: `rbx pi FILE` imports the whole place into the project files without Studio (scripts under `src`, the map, the stores). Open it in Studio (`rbx so FILE`) only for what needs a running place: Play, live Luau, captures.
+
 Stores are compressed (no grep): `f`/`bg`/`bb` read saved data, `q` a closed place, `l` Studio (`l` tables over 128 keys are cut). After a failure check state first.
 
 Fix and verify defects in requested work. Report `autoDesyncedPackages`. Publishing needs authorization. Do not echo raw Renium fields (such as `verified: true`, place IDs, or `persistence`) to the user; only say "synced, not saved" when `persistence` is `unsaved` (a local file the user must save). Place- and experience-level settings (such as server size, permissions, and API access) are controlled by Roblox Game Settings / Creator Dashboard (`rbx oc`), not by values serialized in `.rbxl` or `.renium` files. Open Cloud uploads follow `RENIUM/publishing-validation.md`.

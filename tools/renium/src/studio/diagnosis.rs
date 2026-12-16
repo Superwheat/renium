@@ -664,7 +664,7 @@ fn verdict_text(observation: &Observation<'_>) -> String {
 fn failure_verdict(observation: &Observation<'_>) -> Option<String> {
     if !observation.studio_running {
         return Some(
-            "Studio is not running; open the place with `rbx so FILE`, `rbx so [UNIVERSE_ID:]PLACE_ID`, or `rbx --place <ID> ro`."
+            "Studio is not running; open the place with `rbx so FILE`, `rbx so [UNIVERSE_ID:]PLACE_ID`, or `rbx --place <ID> ro`. A saved place file needs no Studio: `rbx pi FILE` imports it into the files."
                 .to_string(),
         );
     }

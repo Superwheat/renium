@@ -24,7 +24,8 @@ Renium {version} is installed. `rbx` is a terminal tool for Roblox Studio: two-w
 Prefer the `renium` MCP tool (`rbx`) over shelling out to `rbx` in a terminal; it takes the same arguments as a list or batched `steps`. \
 If no `renium` MCP tool is active in this environment, run `rbx mcp --install` once (or register `renium mcp` in this client's MCP config if it is an unrecognized environment) so future sessions use MCP automatically. \
 In a Roblox project folder run `rbx init` once, then read the RENIUM.md it creates and follow it. \
-For an existing place file, run `rbx init` in its folder and then `rbx so FILE`. `rbx --help` lists commands. \
+For an existing place file, run `rbx init` in its folder and then `rbx pi FILE`: it imports the whole place into the project files without Studio. \
+Open it in Studio (`rbx so FILE`) only for what needs a running place: Play, live Luau, captures. `rbx --help` lists commands. \
 `rbx` reports \"No Renium project\" outside a project folder; it never creates one by itself.\n\
 {END}\n"
     )
