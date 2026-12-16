@@ -224,7 +224,7 @@ jobs:
         shell: pwsh
         run: ./tools/prune-rust-cache.ps1
 
-      - name: Build and test the CLI
+      - name: Build the CLI and its tests
         env:
           RENIUM_NO_AUDIO_HELPERS: "1"
           RUST_TEST_THREADS: "8"
@@ -240,8 +240,25 @@ jobs:
           # Paths of the build machine never reach the binary or the logs.
           $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $HOME ".cargo" }
           $env:RUSTFLAGS = "--remap-path-prefix=$cargoHome=/cargo --remap-path-prefix=$PWD=/renium --remap-path-prefix=$HOME=/home"
+          "RUSTFLAGS=$env:RUSTFLAGS" >> $env:GITHUB_ENV
           # Verification builds use opt-level 1 without LTO; cargo test also
           # builds target/fast/renium.exe via integration tests' CARGO_BIN_EXE_renium.
+          cargo test --locked --profile fast --manifest-path tools/renium/Cargo.toml --no-run
+
+      # The tests take about a minute. A test that hangs ends the job here
+      # instead of holding the runner until the job's own limit.
+      - name: Test the CLI
+        timeout-minutes: 8
+        env:
+          RENIUM_NO_AUDIO_HELPERS: "1"
+          RUST_TEST_THREADS: "8"
+          RAYON_NUM_THREADS: "2"
+          CARGO_INCREMENTAL: ${{ github.event_name == 'push' && '1' || '0' }}
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          if ($env:GITHUB_EVENT_NAME -eq 'push' -and [Environment]::ProcessorCount -gt 8) {
+            [System.Diagnostics.Process]::GetCurrentProcess().ProcessorAffinity = 0xff
+          }
           cargo test --locked --profile fast --manifest-path tools/renium/Cargo.toml
           node tools/renium/tests/automation-replay.mjs tools/renium/target/fast/renium.exe
           node tools/renium-vscode-extension/scripts/sync-assets.mjs --docs-only
