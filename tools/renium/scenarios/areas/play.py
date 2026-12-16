@@ -1461,7 +1461,7 @@ def device_simulator_edit_only(ctx: Context):
         ctx.expect(again.get("alreadyStopped") is True, f"second dev stop: {again.json}")
         _play(ctx)
         try:
-            ctx.expect_in("Stop Play", ctx.rbx("dev", "status", ok=False, timeout=60).error, "dev during Play")
+            ctx.expect_in("Device simulation requires Edit mode", ctx.rbx("dev", "status", ok=False, timeout=60).error, "dev during Play")
         finally:
             _stop(ctx)
     finally:
@@ -1484,7 +1484,7 @@ def device_errors(ctx: Context):
             ctx.expect_in(needle, ctx.rbx("dev", *args, ok=False, timeout=60).error, f"dev {' '.join(args)}")
         _play(ctx)
         try:
-            ctx.expect_in("Stop Play before reading or changing device simulation", ctx.rbx("dev", "status", ok=False, timeout=60).error, "dev status during Play")
+            ctx.expect_in("Device simulation requires Edit mode", ctx.rbx("dev", "status", ok=False, timeout=60).error, "dev status during Play")
             ctx.expect(ctx.rbx("dev", "list", timeout=60).ok, "dev list during Play")
         finally:
             _stop(ctx)
