@@ -364,10 +364,7 @@ mod tests {
         fs::create_dir_all(&directory).unwrap();
         let live = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let live_port = live.local_addr().unwrap().port();
-        let dead_port = {
-            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            listener.local_addr().unwrap().port()
-        };
+        let dead_port = 1;
         let own_port = {
             let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             listener.local_addr().unwrap().port()
