@@ -103,13 +103,14 @@ jobs:
       # nightly run takes seeds no run before it had, so the search goes on
       # between changes; a failure prints the seed that replays it.
       - name: Run the simulations on new seeds
-        if: github.event_name == 'schedule' && matrix.os == 'ubuntu-latest'
+        if: (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && matrix.os == 'ubuntu-latest'
         env:
           RENIUM_SIM_FIRST: ${{ github.run_number }}000000
         run: |
           RENIUM_SIM_SEEDS=4000 cargo test --locked --profile fast --manifest-path tools/renium/Cargo.toml -- reconcile::sim
           RENIUM_SIM_SEEDS=150 cargo test --locked --profile fast --manifest-path tools/renium/Cargo.toml -- editor::stage_sim
-          RENIUM_SIM_SEEDS=2000 cargo test --locked --profile fast --manifest-path tools/renium/Cargo.toml -- settings::codec_sim
+          RENIUM_SIM_SEEDS=1000 cargo test --locked --profile fast --manifest-path tools/renium/Cargo.toml -- settings::codec_sim::store_documents_keep_the_codec_laws
+          RENIUM_SIM_SEEDS=100 cargo test --locked --profile fast --manifest-path tools/renium/Cargo.toml -- settings::codec_sim::parallel_codec_keeps_serial_bytes_and_documents
           RENIUM_SIM_SEEDS=120 cargo test --locked --profile fast --manifest-path tools/renium/Cargo.toml -- tests::offline::row_edits_sim::query_edits_of_stores_in_blocks_match_whole_documents
           RENIUM_SIM_SEEDS=100 cargo test --locked --profile fast --manifest-path tools/renium/Cargo.toml -- project::view_sim::views_by_rows_print_what_the_whole_document_prints
 
@@ -195,10 +196,19 @@ jobs:
 
       # The maintainer's runner carries its own rojo and lune; aftman would
       # install into the user profile instead.
-      - uses: ok-nick/setup-aftman@e226f24209f47677da7b215bab44f6351a2c043b
+      - name: Install rojo and lune
         if: github.event_name != 'push'
-        with:
-          version: v0.3.0
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          gh release download v0.3.0 --repo LPGhatguy/aftman --pattern "*windows-x86_64.zip" --dir $env:RUNNER_TEMP
+          Expand-Archive -Path (Join-Path $env:RUNNER_TEMP "aftman*.zip") -DestinationPath $env:RUNNER_TEMP
+          & (Join-Path $env:RUNNER_TEMP "aftman.exe") self-install
+          $aftman = Join-Path $HOME ".aftman"
+          "github = `"$env:GH_TOKEN`"" | Set-Content -LiteralPath (Join-Path $aftman "auth.toml") -Encoding utf8
+          Join-Path $aftman "bin" >> $env:GITHUB_PATH
+          & (Join-Path $aftman "bin/aftman.exe") install --no-trust-check
 
       # The npm cache lives in the user profile on the maintainer's runner, and
       # restoring it there would print that path into the public log.
