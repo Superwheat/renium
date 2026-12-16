@@ -249,7 +249,7 @@ def lon_refused_from_another_project_on_the_same_place(ctx: Context):
     shutil.copytree(ctx.root, other, ignore=shutil.ignore_patterns(".renium", "*.lock", "*.rbxl.lock"))
     try:
         refused = ctx.rbx("lon", ok=False, timeout=120, cwd=other)
-        ctx.expect_in("owned", refused.error.lower(), "ownership refusal")
+        ctx.expect_in("synced by another project folder", refused.error.lower(), "ownership refusal")
         mine = ctx.rbx("lst", timeout=60)
         ctx.expect(mine.pointer("/daemon/running") is True, "the owning project lost its session")
     finally:

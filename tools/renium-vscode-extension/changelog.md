@@ -4,7 +4,7 @@
 
 ### Improvements
 
-- **A pull keeps local work.** `rbx pl` now takes Studio's changes and leaves files you edited, added or deleted since the last sync as they are. Paths that changed on both sides are reported as conflicts and stay yours; `rbx pl --replace-local` takes Studio's copy for the selected services. A first pull with no sync history takes Studio's copy and says so once. Before, a pull overwrote local edits without a word.
+- **A pull keeps local work.** `rbx pl` now takes Studio's changes and leaves files you edited, added or deleted since the last sync as they are. Paths that changed on both sides are reported as conflicts and stay yours; `rbx pl --replace-local` takes Studio's copy for the selected services. A first pull with no sync history takes Studio's copy and says so once. A deleted store file is written again. Before, a pull overwrote local edits without a word.
 - `rbx rev --list` shows the project's sync history with times, `--preview ID` checks every undo from the latest entry through ID without applying it, and `--through ID` restores that chain as one change.
 - **Play fixtures.** `rbx play` and `rbx test` take `--setup LUAU`, `--teardown LUAU` and `--fixture FILE` (JSON with `ready`, `setup`, `teardown` and `verify`). Setup runs on the Play server before the checks and teardown runs after them, also on failure. With `play -s --fixture` the setup stays while the session runs and `play -x --fixture` runs teardown and verify before the stop.
 - **Waiting for UI.** Input scripts gain `wait-for PATH [5s|300ms]`, `wait-any 'A|B'`, `wait-clickable PATH` and `click-if-visible PATH`. A bare number up to 60 is seconds. A click on a button that is still sliding in waits until it rests.

@@ -678,7 +678,7 @@ def text_results_are_short(ctx: Context):
     ctx.expect_in("--collect", ctx.rbx("l", "--collect", "none", "-a", "1", ok=False, timeout=60).error, "-a with --collect")
 
     long = text("local t = {} for i = 1, 900 do t[i] = ('line %d of a long listing'):format(i) end return t").splitlines()
-    named = re.search(r"all of it is in (\.renium/cache/luau-output-\d+-\d+\.txt)\)$", long[-1])
+    named = re.search(r"all of it is in (\.renium/cache/luau-output-\d+-\d+\.txt)\. Read with `rbx l --read-output \"\1\" --offset \d+`\)$", long[-1])
     ctx.expect(long[-1].startswith("... (cut: ") and named is not None, f"cut line: {long[-1]!r}")
     ctx.expect(sum(len(line) + 1 for line in long) < 12200 and long[-2].startswith("line "), "cut on a line end")
     ctx.expect((ctx.root / named.group(1)).read_text(encoding="utf-8").splitlines()[-1] == "line 900 of a long listing", "the whole result is kept")
