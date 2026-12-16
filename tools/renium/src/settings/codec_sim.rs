@@ -1309,6 +1309,8 @@ fn nodes(rng: &mut SimRng, count: usize, deepest: bool) -> Vec<Node> {
             };
             let parent = if deepest && index < MAX_DEPTH {
                 index - 1
+            } else if deepest {
+                rng.below(MAX_DEPTH - 1)
             } else {
                 rng.below(index)
             };
