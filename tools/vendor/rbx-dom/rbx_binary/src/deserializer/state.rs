@@ -1528,10 +1528,15 @@ rbx-dom may require changes to fully support this property. Please open an issue
             },
             Type::PhysicalProperties => match canonical_type {
                 VariantType::PhysicalProperties => {
+                    let acoustics_alone_carry_values =
+                        physical_properties_end_the_chunk(chunk, instances.len());
                     for instance in instances {
                         let discriminator = chunk.read_u8()?;
                         let value = match discriminator {
-                            0b00 | 0b10 => Variant::PhysicalProperties(PhysicalProperties::Default),
+                            0b00 => Variant::PhysicalProperties(PhysicalProperties::Default),
+                            0b10 if !acoustics_alone_carry_values => {
+                                Variant::PhysicalProperties(PhysicalProperties::Default)
+                            }
                             0b01 => Variant::PhysicalProperties(PhysicalProperties::Custom(
                                 CustomPhysicalProperties::new(
                                     chunk.read_le_f32()?,
@@ -1542,7 +1547,7 @@ rbx-dom may require changes to fully support this property. Please open an issue
                                     1.0,
                                 ),
                             )),
-                            0b11 => Variant::PhysicalProperties(PhysicalProperties::Custom(
+                            0b10 | 0b11 => Variant::PhysicalProperties(PhysicalProperties::Custom(
                                 CustomPhysicalProperties::new(
                                     chunk.read_le_f32()?,
                                     chunk.read_le_f32()?,
@@ -2247,6 +2252,22 @@ rbx-dom may require changes to fully support this property. Please open an issue
             instances,
         }
     }
+}
+
+/// Whether `count` values end `values` exactly when a flag of `0b10` is
+/// followed by six floats. Roblox writes custom values under that flag, while
+/// the format notes describe it with nothing after it.
+fn physical_properties_end_the_chunk(values: &[u8], count: usize) -> bool {
+    let mut at = 0usize;
+    for _ in 0..count {
+        at += match values.get(at) {
+            Some(0b00) => 1,
+            Some(0b01) => 21,
+            Some(0b10 | 0b11) => 25,
+            _ => return false,
+        };
+    }
+    at == values.len()
 }
 
 fn read_binary_slice<'a>(chunk: &mut &'a [u8]) -> Result<&'a [u8], io::Error> {

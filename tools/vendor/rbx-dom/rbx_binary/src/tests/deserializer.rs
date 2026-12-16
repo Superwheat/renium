@@ -89,3 +89,63 @@ fn strict_width_checks_cover_filtered_and_nonserialized_float_properties() {
         }
     }
 }
+
+#[test]
+fn physical_properties_flagged_for_acoustics_alone_keep_the_values_they_carry() {
+    use rbx_dom_weak::types::{CustomPhysicalProperties, PhysicalProperties};
+
+    let custom = PhysicalProperties::Custom(CustomPhysicalProperties::new(
+        1.25, 0.0, 0.0, 100.0, 1.0, 0.5,
+    ));
+    for (written, flag, read) in [
+        (custom, 0b11, custom),
+        (
+            PhysicalProperties::Default,
+            0b00,
+            PhysicalProperties::Default,
+        ),
+    ] {
+        let mut tree = WeakDom::new(InstanceBuilder::new("DataModel"));
+        for value in [PhysicalProperties::Default, written] {
+            tree.insert(
+                tree.root_ref(),
+                InstanceBuilder::new("Part").with_property("CustomPhysicalProperties", value),
+            );
+        }
+        let mut bytes = Vec::new();
+        Serializer::new()
+            .compression_type(crate::serializer::CompressionType::None)
+            .serialize(&mut bytes, &tree, tree.root().children())
+            .unwrap();
+        let marker = b"CustomPhysicalProperties\x19";
+        let values = bytes
+            .windows(marker.len())
+            .position(|window| window == marker)
+            .unwrap()
+            + marker.len();
+        assert_eq!(bytes[values..values + 2], [0b00, flag]);
+        bytes[values + 1] = 0b10;
+
+        let decoded = Deserializer::new().deserialize(bytes.as_slice()).unwrap();
+        let values = decoded
+            .root()
+            .children()
+            .iter()
+            .map(|part| {
+                decoded
+                    .get_by_ref(*part)
+                    .unwrap()
+                    .properties
+                    .get(&"CustomPhysicalProperties".into())
+                    .cloned()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            values,
+            [
+                Some(Variant::PhysicalProperties(PhysicalProperties::Default)),
+                Some(Variant::PhysicalProperties(read)),
+            ]
+        );
+    }
+}
