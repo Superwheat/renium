@@ -1713,6 +1713,16 @@ fn publish_digest(entry: Option<&PublishEntryState>) -> Option<&str> {
     }
 }
 
+/// A store file the project lost holds no local work and its absence can
+/// never reach Studio, so a pull writes it again.
+fn missing_store(path: &Path, local: &BTreeMap<PathBuf, PublishEntryState>) -> bool {
+    !local.contains_key(path)
+        && path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(is_service_settings_file_name)
+}
+
 impl PullGuard {
     fn changes(
         &self,
@@ -1728,6 +1738,7 @@ impl PullGuard {
             if crate::automation::reconcile::derived_project_path(path)
                 || local.get(path) == incoming.get(path)
                 || !path.ancestors().any(|a| self.files.scopes.contains(a))
+                || missing_store(path, local)
             {
                 continue;
             }
@@ -1842,6 +1853,16 @@ fn dirty_pull_paths_distinguish_add_delete_and_divergence() {
     );
     assert_eq!(dirty.len(), 4);
     assert_eq!(conflicts, [PathBuf::from("both.luau")]);
+    let store = PathBuf::from("instances/Lighting.renium");
+    let known = PullGuard {
+        files: Arc::new(SyncedFiles {
+            scopes: BTreeSet::from([PathBuf::new()]),
+            hashes: [(store.clone(), crate::system::files::sha256_hex(b"old"))].into(),
+        }),
+        ..guard.clone()
+    };
+    let studio = BTreeMap::from([(store, file_publish_state(b"old"))]);
+    assert!(known.changes(&BTreeMap::new(), &studio).0.is_empty());
 }
 
 /// The publication baseline of a stage's publish paths.

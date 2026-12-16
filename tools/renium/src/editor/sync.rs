@@ -1973,7 +1973,7 @@ fn add_service_store_paths(args: &mut PushEditorChangesArgs) -> Result<()> {
     for service in std::mem::take(&mut args.services) {
         let Some(path) = stores.get(&service) else {
             bail!(
-                "No store file for {service} under {}; `rbx pl -s {service} --replace-local` pulls it first",
+                "No store file for {service} under {}; `rbx pl -s {service}` pulls it first",
                 args.project.src_root.display()
             );
         };

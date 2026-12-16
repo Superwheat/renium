@@ -3211,9 +3211,7 @@ fn a_store_missing_from_the_files_is_a_conflict_not_a_deletion() {
             conflicts[0]
                 .detail
                 .contains("instances/Workspace.renium is missing")
-                && conflicts[0]
-                    .detail
-                    .contains("`rbx pl -s Workspace --replace-local`")
+                && conflicts[0].detail.contains("`rbx pl -s Workspace`")
                 && conflicts[0]
                     .detail
                     .contains("`rbx ps instances/Workspace.renium -u`"),
@@ -3254,7 +3252,7 @@ fn the_worker_refuses_a_vanished_store_and_names_an_undecodable_one() {
         };
     assert!(
         message.contains("instances/Workspace.renium is missing")
-            && message.contains("`rbx pl -s Workspace --replace-local`"),
+            && message.contains("`rbx pl -s Workspace`"),
         "{message}"
     );
     let garbage = file_snapshot(&[("instances/Workspace.renium", b"not a store")]);

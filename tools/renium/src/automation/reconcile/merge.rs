@@ -963,7 +963,7 @@ pub(crate) fn missing_store_message(path: &Path) -> String {
     let service =
         crate::project::storage::store_service_name(path).unwrap_or_else(|| "SERVICE".into());
     format!(
-        "{} is missing. A deleted store never empties its service in Studio. Restore the file and push it with `rbx ps {} -u`, or replace the service from Studio with `rbx pl -s {service} --replace-local`",
+        "{} is missing. A deleted store never empties its service in Studio. Restore the file and push it with `rbx ps {} -u`, or write it from Studio again with `rbx pl -s {service}`",
         path.display(),
         path.display()
     )
