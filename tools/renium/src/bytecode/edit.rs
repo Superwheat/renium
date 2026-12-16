@@ -336,21 +336,24 @@ pub(crate) fn push_stored_instance_reading(
         .and_then(Value::as_str)
         .map(str::to_string)
         .context("The store edit did not name its instance; push the store file with `rbx ps`")?;
-    let previous_paths = previous_path
-        .map(|path| {
-            HashMap::from([(
-                settings_id.clone(),
-                (path.path_segments, path.path_ordinals),
-            )])
-        })
-        .unwrap_or_default();
-    result["push"] = push_stored_instances(
-        settings_file.clone(),
-        vec![settings_id.clone()],
-        scope,
-        slow_import,
-        previous_paths,
-    )?;
+    let mut args = stored_instances_push(settings_file.clone(), vec![settings_id.clone()], scope);
+    if previous_path.is_some() || result["reparented"].is_string() {
+        args.moved_paths = result["changedPaths"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(PathBuf::from)
+            .filter(|path| !args.changed_paths.contains(path))
+            .collect();
+    }
+    if let Some(path) = previous_path {
+        args.previous_instance_paths.insert(
+            settings_id.clone(),
+            (path.path_segments, path.path_ordinals),
+        );
+    }
+    result["push"] = push_stored_instances(args, slow_import)?;
     let Some((document, index)) = read_store_for_instance(&settings_file, &settings_id)? else {
         return Ok(());
     };
@@ -600,15 +603,10 @@ pub(crate) fn read_back_many_from_studio(
 /// One scoped push of the given instances of one store, without a review;
 /// the summary is the push result.
 pub(crate) fn push_stored_instances(
-    settings_file: PathBuf,
-    settings_ids: Vec<String>,
-    scope: PushedScope,
+    mut args: crate::cli::PushEditorChangesArgs,
     slow_import: bool,
-    previous_instance_paths: HashMap<String, (Vec<String>, Vec<usize>)>,
 ) -> Result<Value> {
-    let mut args = stored_instances_push(settings_file, settings_ids, scope);
     args.slow_import = slow_import;
-    args.previous_instance_paths = previous_instance_paths;
     crate::editor::sync::push_editor_changes_result(args)
         .context("The store was written but the push failed; push it with `rbx ps`")
 }

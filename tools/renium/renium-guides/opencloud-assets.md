@@ -57,3 +57,13 @@ rbx js JOB_ID --wait-seconds 30
 `as --details` returns the store's full records (asset, creator, voting) including `hasScripts`; check them before inserting. Live Sync writes inserted assets to the project like any Studio edit: take what you need from inspection-only inserts and delete them in the same step.
 
 Use normal web tools for Roblox documentation.
+
+## Review metrics and assets
+
+Append `--wait --compact` to the analytics query above for labeled time series. A pending operation returns its poll command. Filter all-zero series with `--nonzero`, total by UTC day or hour with `--group-by day` or `--group-by hour`, or omit points with `--summary`.
+
+`rbx iu --manifest assets.json` uploads a JSON array such as `[{"source":"assets/shop.png","assetType":"Image","name":"Shop","groupId":42}]`. Supply either `groupId` or `userId`, or use `--group ID` or `--user ID` as defaults. The source path is relative to the project. Types are Image, Audio and Model. Optional fields include `sha256` and `description`. Use `rbx iu a.png b.png --group ID --journal .renium/uploads.json` for a file list. After authorization, rerun with the same journal (default `.renium/uploads.json`) to resume submitted operations. A file counts as uploaded by its bytes, asset type and creator, so a new name does not upload it twice. A refused upload (bad key, missing permission, rate limit) is not journaled: fix the cause and rerun. An upload that got no answer may exist: check the creator's inventory, then give its id as `assetId` in the manifest or rerun with `--resubmit`. `--details` keeps operation responses. `--upload-wait-seconds 120` bounds the wait for the whole batch. Pending `oc asset` operations support `--wait`.
+
+`rbx iu --verify` checks journaled assets without uploading. A manifest can also supply `assetId` as a string. Inspect availability, creator, type, name and moderation. Add `--moderation-wait 60` to wait for review independently of upload completion.
+
+On Windows, `rbx iu --stage --manifest assets.json` makes local `rbxasset://` URIs in the current Studio version's content folder. Keep `.renium/staged-assets.json`. Run `rbx iu --audit` to find saved-data references. After upload, `rbx iu --replace` replaces tracked URIs with matching journaled asset IDs in saved stores. Audit again before publishing. `rbx iu --clean` removes only unchanged owned files.

@@ -78,6 +78,26 @@ function RenderQuality.create(getSettings, getGameSettings, qualityLevels)
 		local service = getSettings()
 		local before = read(service)
 		if action == "restore" then
+			local guard = params.guard
+			if guard then
+				local restored, skipped = {}, {}
+				for _, property in properties do
+					local key, name = property[1], property[2]
+					if table.find(guard.changed, key) then
+						if written[key] == before[key] and before[key] == guard.settings[key] then
+							write(service, name, guard.before[key])
+							written[key] = guard.before[key]
+							if written[key] == baseline[key] then
+								baseline[key], written[key] = nil, nil
+							end
+							table.insert(restored, key)
+						else
+							table.insert(skipped, key)
+						end
+					end
+				end
+				return { ok = true, settings = read(service), restored = restored, skipped = skipped }
+			end
 			api.restore()
 			return { ok = true, settings = read(service), before = before, restored = true, maximum = maximum }
 		end

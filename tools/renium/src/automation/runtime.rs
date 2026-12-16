@@ -287,6 +287,8 @@ pub(super) fn automation_pull_args(
         export_all_properties: automation_bool(object, "exportAllProperties", false)?,
         quiet_timings: std::env::var_os("RENIUM_PROFILE_PULL").is_none(),
         preserve_paths: Vec::new(),
+        replace_local: automation_bool(object, "replaceLocal", false)?,
+        guard: None,
         keep_local_only_scripts: automation_bool(object, "keepLocalOnlyScripts", false)?,
         layout_src_root: None,
     })
@@ -308,6 +310,10 @@ pub(super) fn automation_push_args(
         automation_bridge(object, 2.0)?,
     );
     args.changed_paths = automation_strings(object, "changedPaths")
+        .into_iter()
+        .map(PathBuf::from)
+        .collect();
+    args.moved_paths = automation_strings(object, "movedPaths")
         .into_iter()
         .map(PathBuf::from)
         .collect();
@@ -866,25 +872,86 @@ fn automation_pull_operation(
     bridge.wait_for_all_target(bridge_wait_seconds, target)?;
     let mut args = automation_pull_args(context, parameters)?;
     args.preserve_paths = preserve_paths;
+    #[cfg(any(windows, target_os = "macos"))]
+    if parameters.get("protectLocal") == Some(&Value::Bool(true)) {
+        args.guard = Some(crate::automation::reconcile::pull_guard(
+            context,
+            bridge,
+            args.replace_local,
+        )?);
+    }
     let services = args.services.clone();
     let parsed_services = parse_services(&services)?;
     let info = bridge.cached_bridge_info_for_target(target)?;
     let pending_ack = pending_change_ack(bridge, &parsed_services)?;
-    let acknowledged_pending = pending_ack.is_some();
+    let guard = args.guard.clone();
+    let no_baseline = guard
+        .as_ref()
+        .is_some_and(|g| g.files.scopes.is_empty() && !g.replace);
     let published = pull_publication(context, bridge, &info, args)?;
-    if let Some((seq, runtime_id)) = pending_ack {
-        acknowledge_pulled_changes(bridge, &parsed_services, seq, &runtime_id)?;
+    #[cfg(any(windows, target_os = "macos"))]
+    if let Some(guard) = guard {
+        guard.remember(
+            &published.publish_paths,
+            &published.preserved,
+            &published.settled,
+        )?;
     }
-    let mut result = json!({
-        "ok": true,
-        "services": parsed_services.len(),
-        "pendingChangesAcknowledged": acknowledged_pending,
-    });
+    let mut result = pull_summary(&parsed_services, &published, no_baseline);
+    if let Some((seq, runtime_id)) = pending_ack {
+        let confirmed = pulled_services(context, parsed_services, &published.conflicts);
+        if !confirmed.is_empty() {
+            acknowledge_pulled_changes(bridge, &confirmed, seq, &runtime_id)?;
+            result["pendingChangesAcknowledged"] = json!(true);
+        }
+    }
+    Ok((result, published))
+}
+
+fn pulled_services(
+    context: &automation::BoundContext,
+    mut services: Vec<String>,
+    conflicts: &[PathBuf],
+) -> Vec<String> {
+    if !conflicts.is_empty() {
+        let dirty = automation::reconcile::services_for_snapshot_paths(
+            context,
+            &conflicts.iter().cloned().collect(),
+        );
+        services.retain(|name| !dirty.contains(name));
+    }
+    services
+}
+
+fn pull_summary(
+    services: &[String],
+    published: &PublishedProjectChanges,
+    no_baseline: bool,
+) -> Value {
+    let mut result = json!({"ok":true,"services":services.len()});
+    for (key, count, paths) in [
+        ("changedPaths", "changedPathCount", &published.changed_roots),
+        ("keptFiles", "keptFileCount", &published.preserved),
+        ("conflicts", "conflictCount", &published.conflicts),
+    ] {
+        if !paths.is_empty() {
+            result[key] = json!(&paths[..paths.len().min(20)]);
+            result[count] = json!(paths.len());
+        }
+    }
     if let Some(id) = published.history_id.as_deref() {
         result["historyId"] = json!(id);
+        result["recovery"] = json!(format!("rbx rev --preview {id}"));
     }
     if !published.preserved.is_empty() {
-        result["keptFiles"] = json!(published.preserved);
+        let scope = if services.len() == sync_services().len() {
+            String::new()
+        } else {
+            format!(" -s {}", services.join(","))
+        };
+        result["next"] = json!(format!(
+            "Inspect kept files. Send local edits with `rbx ps PATH` or take Studio's copy of the selected services with `rbx pl{scope} --replace-local`."
+        ));
     }
     if !published.read_only_links_restored.is_empty() {
         result["readOnlyLinksRestored"] = json!(published.read_only_links_restored);
@@ -892,8 +959,14 @@ fn automation_pull_operation(
             "These read-only mirrors differ from their saved packages; the files keep the package. This does not establish which copy is newer. Push the link path to apply it in Studio, or edit the source and run lk to update the package and its copies"
         );
     }
-    crate::app::output::drop_false(&mut result, &["pendingChangesAcknowledged"]);
-    Ok((result, published))
+    if no_baseline {
+        let note = "Local edits could not be checked because this project had no sync baseline yet. This pull recorded one.";
+        result["note"] = json!(match result["note"].as_str() {
+            Some(other) => format!("{note} {other}"),
+            None => note.into(),
+        });
+    }
+    result
 }
 
 #[cfg(any(windows, target_os = "macos"))]
@@ -1404,17 +1477,60 @@ fn check_open_with(
                 place_id: None,
             }
         });
-        return Ok(json!({ "ok": true, "target": target, "reason": "project file" }));
+        return Ok(open_status(target, "project file", clients));
     };
     if let Some(file) = target.file.as_deref() {
         workflows::resolve_studio_file(Some(file), None, false)?;
     }
-    Ok(json!({ "ok": true, "target": target, "reason": reason }))
+    Ok(open_status(Some(target), reason, clients))
+}
+
+fn open_status(
+    target: Option<automation::StudioReopenTarget>,
+    reason: &str,
+    clients: &[Value],
+) -> Value {
+    let mut result =
+        json!({"ok":true,"target":target,"reason":reason,"alreadyOpen":false,"connected":false});
+    let Some(target) = target else { return result };
+    #[cfg(any(windows, target_os = "macos"))]
+    let pid = if let Some(file) = &target.file {
+        workflows::studio_pid_with_file_open(file)
+    } else {
+        target
+            .game_id
+            .zip(target.place_id)
+            .and_then(|(game, place)| workflows::starting_published_studio(game, place, clients))
+            .and_then(|v| v["pid"].as_u64())
+            .and_then(|pid| u32::try_from(pid).ok())
+    };
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let pid: Option<u32> = None;
+    if let Some(pid) = pid {
+        result["pid"] = json!(pid);
+        result["alreadyOpen"] = json!(true);
+    }
+    let matched = clients.iter().find(|c| {
+        c["role"] == "edit"
+            && if target.file.is_some() {
+                pid.is_some_and(|p| c["pid"] == p)
+            } else {
+                target.place_id.is_some_and(|p| c["placeId"] == p)
+                    && target.game_id.is_none_or(|g| c["gameId"] == g)
+            }
+    });
+    if let Some(client) = matched {
+        result["alreadyOpen"] = json!(true);
+        result["connected"] = json!(true);
+        result["pid"] = client["pid"].clone();
+        result["runtimeId"] = client["runtimeId"].clone();
+    }
+    result
 }
 
 /// What `ro --check` answers when no daemon runs: what `ro` would open with
 /// no Studio connected, read from the project's files without writing any.
-/// `"daemon": false` says that no open Studio was considered.
+/// Without the daemon only a matching process can be detected.
 pub(crate) fn offline_open_check_with(
     project: Option<&Path>,
     parameters: &Value,
@@ -2131,6 +2247,55 @@ impl<'a> PlayStartWait<'a> {
     }
 }
 
+fn luau_operation(
+    context: &automation::BoundContext,
+    parameters: &Value,
+    bridge: &BridgeServer,
+    bridge_wait_seconds: f64,
+) -> Result<Value> {
+    if let Some(expected) = parameters.get("editRuntimeId").and_then(Value::as_str)
+        && context.runtime_id.as_deref() != Some(expected)
+    {
+        bail!("The session changed. Check `rbx cs` before running the fixture again.");
+    }
+    let parsed = studio_args::luau(Path::new(&context.root), parameters)?;
+    if parsed.player.is_none() {
+        let target = if parsed.server {
+            BridgeTarget::Server
+        } else if parsed.edit {
+            BridgeTarget::Edit
+        } else {
+            BridgeTarget::main_or_client(parsed.client)
+        };
+        let waited = wait_for_play_target(bridge, bridge_wait_seconds, target);
+        if parsed.server && waited.is_err() {
+            bail!(
+                "No play server is connected: Play is stopped or still starting. Start it with rbx play -s, or drop --server to run in the Edit window"
+            );
+        }
+        waited?;
+    }
+    if let Some(owned) = parameters["ownedLaunch"].as_str() {
+        let server = bridge.cached_bridge_info_for_target(BridgeTarget::Server)?;
+        anyhow::ensure!(
+            !owned.is_empty() && server.launch_nonce == owned,
+            "Play changed. Check `rbx cs` before running the fixture on another session"
+        );
+    }
+    let step =
+        parsed.runner.keep_alive && (parsed.server || parsed.client || parsed.player.is_some());
+    let mut answer = execute_luau_result(parsed, bridge)?;
+    if step {
+        crate::studio::automation::attach_step_errors(
+            &mut answer,
+            bridge,
+            parameters["player"].as_str(),
+            Path::new(&context.root),
+        );
+    }
+    Ok(answer)
+}
+
 fn automation_dispatch_operation(
     operation: u16,
     context: &automation::BoundContext,
@@ -2320,26 +2485,7 @@ fn automation_dispatch_operation(
         | op::PROJECT_INIT
         | op::PROJECT_VALIDATE => local::execute(operation, context, parameters),
         op::BATCH => automation_batch(context, parameters),
-        op::LUAU => {
-            let parsed = studio_args::luau(Path::new(&context.root), parameters)?;
-            if parsed.player.is_none() {
-                let target = if parsed.server {
-                    BridgeTarget::Server
-                } else if parsed.edit {
-                    BridgeTarget::Edit
-                } else {
-                    BridgeTarget::main_or_client(parsed.client)
-                };
-                let waited = wait_for_play_target(bridge, bridge_wait_seconds, target);
-                if parsed.server && waited.is_err() {
-                    bail!(
-                        "No play server is connected: Play is stopped or still starting. Start it with rbx play -s, or drop --server to run in the Edit window"
-                    );
-                }
-                waited?;
-            }
-            execute_luau_result(parsed, bridge)
-        }
+        op::LUAU => luau_operation(context, parameters, bridge, bridge_wait_seconds),
         op::CONSOLE => {
             let parsed = studio_args::console(parameters)?;
             if parsed.player.is_none() {
@@ -2430,7 +2576,7 @@ fn automation_dispatch_operation(
                 };
                 wait_for_play_target(bridge, bridge_wait_seconds, target)?;
             }
-            wait_until_result(&parsed, bridge)
+            wait_until_result(&parsed, bridge, &parameters["errorState"])
         }
         op::GOTO => {
             if parameters.get("player").is_none() {
@@ -2442,7 +2588,14 @@ fn automation_dispatch_operation(
             if parameters.get("player").is_none() {
                 wait_for_play_target(bridge, bridge_wait_seconds, BridgeTarget::Client)?;
             }
-            input_result(parameters, bridge)
+            let mut answer = input_result(parameters, bridge)?;
+            crate::studio::automation::attach_step_errors(
+                &mut answer,
+                bridge,
+                parameters["player"].as_str(),
+                Path::new(&context.root),
+            );
+            Ok(answer)
         }
         op::RECORD_START => {
             let target = if parameters.get("studio").and_then(Value::as_bool) == Some(true) {
@@ -2679,17 +2832,15 @@ fn automation_dispatch_managed(
     }
     let push_capture = if operation == op::PUSH {
         let changed_paths = parameters
-            .get("changedPaths")
-            .map(|value| match value {
-                Value::Array(values) => values
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .map(PathBuf::from)
-                    .collect(),
-                Value::String(value) => value.split(',').map(PathBuf::from).collect(),
-                _ => Vec::new(),
+            .as_object()
+            .into_iter()
+            .flat_map(|object| {
+                ["changedPaths", "movedPaths"]
+                    .into_iter()
+                    .flat_map(|key| automation_strings(object, key))
             })
-            .unwrap_or_default();
+            .map(PathBuf::from)
+            .collect::<Vec<_>>();
         let capture_paths = if push_is_filtered(parameters) {
             (!changed_paths.is_empty()).then_some(changed_paths.as_slice())
         } else {
@@ -2792,7 +2943,11 @@ fn automation_dispatch_managed(
                 state.live_sync().resume(context.id, std::iter::empty());
             }
         } else if operation == op::PUSH {
-            if let Some(captured) = push_capture {
+            if let Some(captured) = push_capture
+                && !result
+                    .as_object()
+                    .is_some_and(crate::automation::reconcile::push_applied_nothing)
+            {
                 state
                     .live_sync()
                     .acknowledge_then_resume_with_gate_held(
@@ -4151,6 +4306,13 @@ fn automation_execute_request(
     let request_guard = crate::daemon::memory::begin_request(
         automation::opcode_by_id(request.op).map_or("unknown", |operation| operation.name),
     );
+    crate::daemon::memory::request_phase(
+        "executing",
+        request
+            .cx
+            .and_then(|id| state.context(id))
+            .map(|c| c.project.clone()),
+    );
     let result = automation_execute_request_inner(request, state, bridge, bridge_wait_seconds);
     drop(request_guard);
     let name = request.validate().map_or_else(
@@ -4211,11 +4373,7 @@ fn automation_execute_request_inner(
     match operation.id {
         op::CAP => automation::capabilities()
             .map(|mut capabilities| {
-                capabilities["active"] = crate::daemon::memory::active_requests()
-                    .into_iter()
-                    .filter(|(name, _)| *name != operation.name)
-                    .map(|(name, elapsed)| json!({ "op": name, "seconds": elapsed.as_secs() }))
-                    .collect();
+                capabilities["active"] = crate::daemon::memory::request_status(operation.name);
                 capabilities["gates"] = bridge
                     .runtime_gate_holders()
                     .into_iter()
@@ -4820,6 +4978,13 @@ fn execute_gated(
         automation::Failure::new("cancelled", error.to_string(), false, "retry")
     };
     let operation = operation_name(request.op);
+    let queued = crate::daemon::memory::queue_request(
+        automation::opcode_by_id(request.op).map_or("unknown", |operation| operation.name),
+        request
+            .cx
+            .and_then(|id| state.context(id))
+            .map(|c| c.project.clone()),
+    );
     let gate_wait = crate::app::profile::span("wait for the request gate");
     // A console read changes nothing in its play runtime, so it runs beside
     // the request that holds that runtime's gate: `play -x` reads the errors
@@ -4875,6 +5040,7 @@ fn execute_gated(
         )?),
     };
     drop(gate_wait);
+    crate::daemon::memory::request_phase("queued for project", None);
     let _project_access = request_project_access(request, request_lease.map(Arc::as_ref))
         .map_err(automation_failure)?;
     let _lease_guard = match request_lease {
@@ -4887,6 +5053,7 @@ fn execute_gated(
     };
     #[cfg(any(windows, target_os = "macos"))]
     let _settlement_cleanup = automation::reconcile::import_settle::RequestCleanup;
+    drop(queued);
     let result = automation_execute_request(request, state, bridge, bridge_wait_seconds);
     #[cfg(any(windows, target_os = "macos"))]
     automation::reconcile::import_settle::finish_request(
@@ -4920,6 +5087,7 @@ fn edit_wait_in_slices(
     let timeout = parsed.timeout.clamp(0.1, 3600.0);
     let started = Instant::now();
     let mut detail = Value::Null;
+    let mut streak = Value::Null;
     loop {
         let remaining = timeout - started.elapsed().as_secs_f64();
         if remaining <= 0.0 {
@@ -4933,6 +5101,7 @@ fn edit_wait_in_slices(
         let mut parameters = request.p.clone();
         parameters["timeout"] = json!(remaining.min(EDIT_WAIT_SLICE_SECONDS));
         parameters["slice"] = json!(true);
+        parameters["errorState"] = streak;
         let slice = automation::Request {
             v: request.v,
             id: request.id,
@@ -4952,7 +5121,8 @@ fn edit_wait_in_slices(
             result["elapsedSeconds"] = json!(started.elapsed().as_secs_f64());
             return Ok(result);
         }
-        detail = result.get("value").cloned().unwrap_or(Value::Null);
+        detail = result["value"].take();
+        streak = result["errorState"].take();
         std::thread::sleep(EDIT_WAIT_SLICE_PAUSE);
     }
 }
@@ -5316,6 +5486,69 @@ mod tests {
     use super::*;
     use std::sync::Mutex;
 
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn only_services_without_pull_conflicts_are_acknowledged() {
+        use crate::studio::bridge::routing_tests::{connect, edit_info, fixture};
+        let root = reopen_project("pull-ack", Some("published:10:5"));
+        let _cleanup = crate::system::files::OnDrop::new(|| {
+            let _ = std::fs::remove_dir_all(&root);
+        });
+        let bridge = fixture();
+        let _own = connect(&bridge, 0, edit_info("own", 5));
+        let context = bind_as_command(
+            &automation::State::default(),
+            &bridge,
+            &root,
+            op::PULL,
+            &json!({}),
+        );
+        let conflicted = [PathBuf::from("instances/Workspace.renium")];
+        assert_eq!(
+            pulled_services(
+                &context,
+                vec!["Workspace".into(), "Lighting".into()],
+                &conflicted
+            ),
+            ["Lighting"]
+        );
+        assert!(pulled_services(&context, vec!["Workspace".into()], &conflicted).is_empty());
+    }
+
+    #[test]
+    fn pull_summary_counts_long_lists_and_explains_kept_deletions() {
+        let paths = (0..35)
+            .map(|i| PathBuf::from(format!("src/Workspace/{i}.luau")))
+            .collect::<Vec<_>>();
+        let mut published = PublishedProjectChanges {
+            changed_roots: paths.clone(),
+            preserved: paths.clone(),
+            conflicts: paths,
+            ..Default::default()
+        };
+        let services = ["Workspace".into()];
+        let result = pull_summary(&services, &published, true);
+        for key in ["changedPaths", "keptFiles", "conflicts"] {
+            assert_eq!(result[key].as_array().unwrap().len(), 20);
+        }
+        assert_eq!(result["conflictCount"], 35);
+        assert!(
+            result["note"]
+                .as_str()
+                .unwrap()
+                .contains("no sync baseline")
+        );
+        published.conflicts.clear();
+        let kept = pull_summary(&services, &published, false);
+        assert!(kept["note"].is_null());
+        assert!(
+            kept["next"]
+                .as_str()
+                .unwrap()
+                .contains("rbx pl -s Workspace --replace-local")
+        );
+    }
+
     /// A project folder with a place file, Live Synced with `live_sync` (a
     /// marker target) when one is given.
     #[cfg(any(windows, target_os = "macos"))]
@@ -5594,6 +5827,22 @@ mod tests {
     }
 
     const GATE_TEST_WAIT: Duration = Duration::from_secs(10);
+    #[test]
+    fn reopen_check_reports_only_the_matching_edit_window() {
+        let clients = [
+            json!({"pid":101,"role":"edit","placeId":2,"gameId":10}),
+            json!({"role":"client","placeId":3,"gameId":10}),
+        ];
+        assert_eq!(
+            open_status(Some(published(10, 2)), "given", &clients)["connected"],
+            true
+        );
+        assert_eq!(
+            open_status(Some(published(10, 3)), "given", &clients)["connected"],
+            false
+        );
+    }
+
     const PLAY_START_ENDED: &str = "play start ended";
 
     type Answer = std::sync::mpsc::Receiver<std::result::Result<Value, String>>;
@@ -5856,6 +6105,39 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn a_restarted_session_cannot_receive_fixture_luau() {
+        use crate::automation::authorization::signed_fixture_request;
+        if !runs_in_its_own_process("a_restarted_session_cannot_receive_fixture_luau") {
+            return;
+        }
+        let studios = TwoStudios::open();
+        studios.connect_test_server();
+        let reply = automation_parse_response_with_lease(
+            &signed_fixture_request(
+                &studios.state,
+                json!({
+                    "v":1, "id":90, "op":op::LUAU, "cx":studios.a,
+                    "p":{"server":true,"ownedLaunch":"previous-launch","code":"return true"}
+                }),
+            ),
+            &studios.state,
+            &studios.bridge,
+            0.1,
+            None,
+        );
+        let error = reply.e.expect("fixture should have been refused").m;
+        assert!(error.contains("Play changed"), "{error}");
+        assert!(
+            !studios
+                .calls
+                .lock_recover()
+                .iter()
+                .any(|(_, method, _)| method == "executeLuau")
+        );
+        let _ = std::fs::remove_dir_all(&studios.root);
     }
 
     #[test]

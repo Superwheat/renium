@@ -34,3 +34,9 @@ See [Open Cloud resource operations](opencloud-resources.md).
 ## Open Cloud assets and analytics
 
 See [Open Cloud assets and analytics](opencloud-assets.md).
+
+## Read data in bulk
+
+`rbx oc --key NAME --universe ID data get STORE 'key{00..15}' anotherKey --select profile.score --sum e,l --group-by 1,2` expands ascending inclusive ranges and reads up to 4096 distinct keys, four at a time. `--select` returns dotted fields per key. `--sum` adds numeric counters below each named field. `--group-by` selects one-based components of pipe-delimited counter names. Use `--sum '*'` for the entire value or `--raw` to keep full entries alongside totals. Check `missing` and `errors`. `--all` continues through empty pages while the cursor advances. `--pages N` bounds requests. Entry IDs in prefix filters include the scope. Use `rbx oc data entries STORE --filter 'id.startsWith("global/20261213")' --all`.
+
+For `oc fetch` or `oc place history` check the reported identity and credential source when delivery fails. Override defaults explicitly with `rbx oc --key NAME --universe ID --place-id ID fetch`.

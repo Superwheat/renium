@@ -50,6 +50,7 @@ pub(crate) fn record_published_files_with_snapshot(
     let after = capture_snapshot(root, &roots)?;
     ensure_published_state(published, &after)?;
     let mut history = SyncHistory::begin(root, source, &before, &scopes)?;
+    history.record.operation = "pull".into();
     let id = history.commit(&after, &ProjectSnapshot::default())?;
     #[cfg(any(windows, target_os = "macos"))]
     {
@@ -111,6 +112,8 @@ struct SyncHistoryRecord {
     reverted: bool,
     #[serde(default)]
     separate_stores: bool,
+    #[serde(default)]
+    operation: String,
 }
 
 impl SyncHistory {
@@ -123,6 +126,7 @@ impl SyncHistory {
     ) -> Result<Self> {
         let mut history = Self::begin(root, source, before, paths)?;
         let started = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        history.record.operation = "push".into();
         history.mutation_started = Some(Arc::clone(&started));
         args.mutation_started = Some(started);
         Ok(history)
@@ -203,6 +207,7 @@ impl SyncHistory {
                 expected: None,
                 reverted: false,
                 separate_stores: true,
+                operation: "sync".into(),
             },
         };
         history.save()?;
@@ -494,11 +499,168 @@ pub(crate) fn revert_sync(root: &Path, source: &Path, id: &str) -> Result<Revert
             "No sync history entry {id}; pass the historyId a push printed, or `latest` for the most recent sync"
         );
     }
-    let mut history = SyncHistory {
+    let history = SyncHistory {
         record: rmp_serde::from_slice(&fs::read(&record_path)?)?,
         mutation_started: None,
         directory,
     };
+    let id = entry_id(&history.directory);
+    let resolved = absolutize_under(root, source);
+    let stage = ExportProjectStage::create(root, resolved.strip_prefix(root)?, &sync_services())?;
+    let scopes = stage_undo(root, source, &stage, &history)?;
+    finish_undo(root, stage, vec![history])?;
+    Ok(RevertedSync {
+        id,
+        paths: scopes.into_iter().map(|path| root.join(path)).collect(),
+    })
+}
+
+fn history_range(
+    root: &Path,
+    relative: &Path,
+    id: Option<&str>,
+) -> Result<Vec<(PathBuf, SyncHistoryRecord)>> {
+    let mut records = committed_sync_entries(root)?;
+    records.retain(|(_, r)| r.source == relative && (id.is_none() || !r.reverted));
+    if let Some(id) = id {
+        let at = records
+            .iter()
+            .position(|(dir, _)| id == "latest" || entry_id(dir) == id)
+            .context("No unreverted entry here. Run `rbx rev --list`")?;
+        records.truncate(at + 1);
+    }
+    Ok(records)
+}
+
+pub(crate) fn history_command(
+    root: &Path,
+    source: &Path,
+    id: Option<&str>,
+    apply: bool,
+    limit: usize,
+) -> Result<Value> {
+    let resolved = absolutize_under(root, source);
+    let relative = resolved.strip_prefix(root)?;
+    let mut records = history_range(root, relative, id)?;
+    let total = records.len();
+    if id.is_none() {
+        records.truncate(limit);
+    }
+    let mut chain = Vec::new();
+    let mut rows = Vec::new();
+    for (directory, record) in records {
+        let scripts = record
+            .before
+            .script_paths()
+            .into_iter()
+            .chain(record.scopes.iter().filter(|p| is_source_path(p)))
+            .collect::<BTreeSet<_>>();
+        let services = record
+            .scopes
+            .iter()
+            .filter_map(|path| {
+                path.strip_prefix(relative)
+                    .ok()
+                    .and_then(|p| p.iter().next()?.to_str().map(str::to_string))
+                    .or_else(|| {
+                        crate::project::storage::service_for_store(&resolved, &root.join(path))
+                    })
+            })
+            .collect::<BTreeSet<_>>();
+        let mut row = json!({"id":entry_id(&directory),"time":crate::app::report::utc_stamp(std::time::UNIX_EPOCH + std::time::Duration::from_nanos(record.committed_at)),"operation":if record.operation.is_empty(){"sync"}else{&record.operation},"scopes":record.scopes,"services":services,"scripts":scripts,"reverted":record.reverted});
+        if id.is_some() {
+            let snapshot = record
+                .before
+                .load_at(&directory.join("packs"), |p| !is_source_path(p))?;
+            row["instancesBefore"] = json!(
+                snapshot
+                    .entries
+                    .values()
+                    .filter_map(|entry| {
+                        let SnapshotEntry::File(bytes) = entry else {
+                            return None;
+                        };
+                        decode_settings_bytecode(bytes)
+                            .ok()
+                            .map(|d| d.instances.len())
+                    })
+                    .sum::<usize>()
+            );
+        }
+        rows.push(row);
+        chain.push(SyncHistory {
+            directory,
+            record,
+            mutation_started: None,
+        });
+    }
+    let mut output = json!({"ok":true,"entries":rows,"applied":false});
+    if let Some(id) = id {
+        let preview = chain.last().unwrap().directory.join("preview.rmp");
+        let signature =
+            |dir: &Path, record: &SyncHistoryRecord| (entry_id(dir), record.committed_at);
+        let selected = chain
+            .iter()
+            .map(|h| signature(&h.directory, &h.record))
+            .collect::<Vec<_>>();
+        let encoded = rmp_serde::to_vec(&selected)?;
+        if apply && fs::read(&preview).ok().as_ref() != Some(&encoded) {
+            output["ok"] = json!(false);
+            output["reason"] = json!("No matching preview for this chain. No files were changed.");
+            output["next"] = json!(format!("rbx rev --preview {id}"));
+            return Ok(output);
+        }
+        let stage = ExportProjectStage::create(root, relative, &sync_services())?;
+        for entry in &chain {
+            if let Err(error) = stage_undo(root, source, &stage, entry) {
+                let blocked = entry_id(&entry.directory);
+                if apply {
+                    bail!("Cannot undo {blocked}: {error:#}. Run `rbx rev --preview {id}`");
+                }
+                output["ok"] = json!(false);
+                output["blockedBy"] = json!(blocked);
+                output["reason"] = json!(format!("{error:#}"));
+                return Ok(output);
+            }
+        }
+        if apply {
+            let latest = history_range(root, relative, Some(id))?
+                .iter()
+                .map(|(dir, record)| signature(dir, record))
+                .collect::<Vec<_>>();
+            if latest != selected {
+                output["ok"] = json!(false);
+                output["reason"] =
+                    json!("History changed during the check. No files were changed.");
+                output["entries"] = json!(
+                    latest
+                        .iter()
+                        .map(|(id, _)| json!({"id":id}))
+                        .collect::<Vec<_>>()
+                );
+                output["next"] = json!(format!("rbx rev --preview {id}"));
+                return Ok(output);
+            }
+            finish_undo(root, stage, chain)?;
+            output["applied"] = json!(true);
+        } else {
+            atomic_write_file(&preview, &encoded)?;
+        }
+    } else {
+        output["total"] = json!(total);
+        if total > limit {
+            output["next"] = json!(format!("rbx rev --list --limit {total}"));
+        }
+    }
+    Ok(output)
+}
+
+fn stage_undo(
+    root: &Path,
+    source: &Path,
+    stage: &ExportProjectStage,
+    history: &SyncHistory,
+) -> Result<Vec<PathBuf>> {
     if history.record.version != 1 || history.record.reverted {
         bail!("Sync history is unsupported or already reverted");
     }
@@ -547,7 +709,6 @@ pub(crate) fn revert_sync(root: &Path, source: &Path, id: &str) -> Result<Revert
         scopes.dedup();
     }
     validate_paths(root, &scopes)?;
-    let stage = ExportProjectStage::create(root, &history.record.source, &sync_services())?;
     if scopes.iter().any(|path| {
         !stage
             .publish_paths()
@@ -556,7 +717,8 @@ pub(crate) fn revert_sync(root: &Path, source: &Path, id: &str) -> Result<Revert
     }) {
         bail!("Project layout changed; sync history no longer belongs to the configured sources");
     }
-    let mut current = capture_snapshot(root, &scopes)?;
+    stage.wait_for_copy()?;
+    let mut current = capture_snapshot(&stage.project_root, &scopes)?;
     for (old, new) in &migrated {
         if let Some(entry) = current.entries.remove(new)
             && current.entries.insert(old.clone(), entry).is_some()
@@ -587,24 +749,20 @@ pub(crate) fn revert_sync(root: &Path, source: &Path, id: &str) -> Result<Revert
         &before.entries.keys().cloned().collect(),
         &before,
     )?;
+    Ok(scopes)
+}
+
+fn finish_undo(root: &Path, stage: ExportProjectStage, mut chain: Vec<SyncHistory>) -> Result<()> {
     generate_project_sourcemap_at(
         &stage.project_root,
-        &stage.project_root.join(&history.record.source),
+        &stage.project_root.join(&chain[0].record.source),
     )?;
     stage.publish(root, false)?;
-    history.record.reverted = true;
-    history
-        .save()
-        .context("Files were restored, but the sync history completion mark could not be saved")?;
-    Ok(RevertedSync {
-        id: history
-            .directory
-            .file_name()
-            .unwrap()
-            .to_string_lossy()
-            .into_owned(),
-        paths: scopes.into_iter().map(|path| root.join(path)).collect(),
-    })
+    for history in &mut chain {
+        history.record.reverted = true;
+        history.save().context("Files were restored, but the sync history completion mark could not be saved. Check `rbx rev --list`")?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -724,6 +882,51 @@ mod tests {
         );
         assert!(revert_sync(&root, Path::new("src"), &id).is_err());
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn range_preview_checks_the_entire_chain_before_writing() -> Result<()> {
+        let root = temp_dir("undo-range");
+        let source = root.join("src");
+        let file = "src/Workspace/A.luau";
+        let paths = HashSet::from([PathBuf::from(file)]);
+        let mut first = String::new();
+        for (old, new) in [("1", "2"), ("2", "3")] {
+            let before = snapshot(&[(file, old.as_bytes())]);
+            let after = snapshot(&[(file, new.as_bytes())]);
+            let id = SyncHistory::begin(&root, &source, &before, &paths)?
+                .commit(&after, &ProjectSnapshot::default())?;
+            if first.is_empty() {
+                first = id;
+            }
+            apply_snapshot_paths(&root, &paths, &after)?;
+        }
+        let preview = history_command(&root, &source, Some(&first), false, 20)?;
+        assert_eq!(preview["entries"].as_array().unwrap().len(), 2);
+        assert_eq!(preview["entries"][0]["services"], json!(["Workspace"]));
+        assert_eq!(preview["entries"][0]["instancesBefore"], 0);
+        assert_eq!(fs::read(root.join(file))?, b"3");
+        fs::write(root.join(file), "4")?;
+        assert!(history_command(&root, &source, Some(&first), true, 20).is_err());
+        assert_eq!(fs::read(root.join(file))?, b"4");
+        fs::write(root.join(file), "3")?;
+        let before = snapshot(&[(file, b"3")]);
+        let after = snapshot(&[(file, b"4")]);
+        SyncHistory::begin(&root, &source, &before, &paths)?
+            .commit(&after, &ProjectSnapshot::default())?;
+        apply_snapshot_paths(&root, &paths, &after)?;
+        let listing = history_command(&root, &source, None, false, 1)?;
+        assert_eq!(listing["entries"].as_array().unwrap().len(), 1);
+        assert_eq!(listing["total"], 3);
+        let refused = history_command(&root, &source, Some(&first), true, 20)?;
+        assert_eq!(refused["ok"], false);
+        assert_eq!(refused["entries"].as_array().unwrap().len(), 3);
+        assert_eq!(fs::read(root.join(file))?, b"4");
+        history_command(&root, &source, Some(&first), false, 20)?;
+        history_command(&root, &source, Some(&first), true, 20)?;
+        assert_eq!(fs::read(root.join(file))?, b"1");
+        fs::remove_dir_all(root)?;
+        Ok(())
     }
 
     #[test]

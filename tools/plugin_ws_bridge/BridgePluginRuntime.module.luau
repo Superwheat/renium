@@ -4632,6 +4632,7 @@ function BridgePluginRuntime.start(context)
 
 	Config.bridgeMethodHandlers.getConsoleOutput = RuntimeApi.getConsoleOutput
 	Config.bridgeMethodHandlers.getGuiBounds = RuntimeApi.getGuiBounds
+	Config.bridgeMethodHandlers.captureGui = RuntimeApi.captureGui
 	Config.bridgeMethodHandlers.getGuiInventory = RuntimeApi.getGuiInventory
 	Config.bridgeMethodHandlers.getWorldPoint = RuntimeApi.getWorldPoint
 	Config.bridgeMethodHandlers.getMouseLocation = RuntimeApi.getMouseLocation
@@ -4810,6 +4811,7 @@ function BridgePluginRuntime.start(context)
 		executeLuau = true,
 		startStopPlay = true,
 		cameraCapture = true,
+		captureGui = true,
 		insertAsset = true,
 		generateModel = true,
 		multiEdit = true,
@@ -4872,6 +4874,7 @@ function BridgePluginRuntime.start(context)
 		getStudioState = true,
 		getCreatorContext = true,
 		cameraCapture = true,
+		captureGui = true,
 		insertAsset = true,
 		generateModel = true,
 		creatorJob = true,

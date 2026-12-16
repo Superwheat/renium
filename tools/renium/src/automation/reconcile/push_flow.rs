@@ -2,8 +2,8 @@ use super::*;
 
 /// A push the Studio review held (`heldForReview`) or skipped applied no
 /// change, however many it listed.
-fn push_applied_nothing(summary: &Map<String, Value>) -> bool {
-    ["heldForReview", "skippedByReview"]
+pub(crate) fn push_applied_nothing(summary: &Map<String, Value>) -> bool {
+    ["heldForReview", "skippedByReview", "verifyOnly"]
         .iter()
         .any(|key| summary.get(*key) == Some(&Value::Bool(true)))
 }
@@ -1503,6 +1503,12 @@ pub(super) fn try_zero_capture_bulk_restore(
         if tracking_release.guard_id.is_some() {
             acknowledge_verified_push(zctx.bridge, zctx.services, &active_guard, tracking_release)?;
         }
+        remember_pushed(
+            active_context,
+            zctx.bridge,
+            zctx.source_paths,
+            &expected_after_push,
+        )?;
         retain_verified_full_push(
             zctx.bridge,
             zctx.cache_input,
@@ -2635,6 +2641,7 @@ pub(crate) fn push_project(
     if differences.is_empty() {
         tracking_release.proof = capture_push_proof(bridge, &guard)?;
         acknowledge_verified_push(bridge, services, &guard, &mut tracking_release)?;
+        remember_pushed(context, bridge, &source_paths, &project)?;
         #[cfg(any(windows, target_os = "macos"))]
         retain_verified_full_push(
             bridge,
@@ -2694,6 +2701,7 @@ pub(crate) fn push_project(
     if plan.is_empty() {
         tracking_release.proof = capture_push_proof(bridge, &guard)?;
         acknowledge_verified_push(bridge, services, &guard, &mut tracking_release)?;
+        remember_pushed(context, bridge, &source_paths, &project)?;
         #[cfg(any(windows, target_os = "macos"))]
         retain_verified_full_push(
             bridge,
@@ -3044,6 +3052,7 @@ pub(crate) fn push_project(
             }
             _ => return Ok(work.summary),
         };
+        remember_pushed(context, bridge, &source_paths, &kept.0)?;
         retain_full_push(
             bridge,
             cache_input.as_ref(),
@@ -3091,6 +3100,7 @@ pub(crate) fn push_project(
             prepared_verification,
             stage,
         )?;
+        remember_pushed(context, bridge, &source_paths, &project)?;
         let mut candidate_sourcemap = held_pull
             .as_ref()
             .map(|((sourcemap, _), _)| sourcemap.clone());
@@ -3171,6 +3181,7 @@ pub(crate) fn push_project(
             prepared_verification,
             stage,
         )?;
+        remember_pushed(context, bridge, &source_paths, &project)?;
         #[cfg(any(windows, target_os = "macos"))]
         {
             let matched_prior = (initial_state["pushProofMatches"] == true || had_scoped_moved)
@@ -3320,6 +3331,14 @@ pub(crate) fn push_project(
         tracking_release.proof = pushed.summary.remove("verifiedPushProof");
     }
     acknowledge_verified_push(bridge, services, &guard, &mut tracking_release)?;
+    remember_pushed(
+        context,
+        bridge,
+        &source_paths,
+        published
+            .as_ref()
+            .map_or(&expected_after_push, |_| &current),
+    )?;
     #[cfg(any(windows, target_os = "macos"))]
     {
         let kept_sourcemap = published.as_ref().and_then(import_settle::pulled_sourcemap);
@@ -3449,6 +3468,32 @@ pub(super) fn targeted_push_keeps_baseline_on_structure_change(
 
 #[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn push_targeted(
+    context: &BoundContext,
+    bridge: &BridgeServer,
+    args: PushEditorChangesArgs,
+) -> Result<Map<String, Value>> {
+    let root = Path::new(&context.root);
+    let paths = args
+        .changed_paths
+        .iter()
+        .chain(&args.moved_paths)
+        .filter_map(|path| {
+            absolutize_under(root, path)
+                .strip_prefix(root)
+                .ok()
+                .map(Path::to_path_buf)
+        })
+        .collect::<Vec<_>>();
+    let sent = crate::snapshot::export::collect_publish_hashes(root, &paths)?;
+    let summary = push_targeted_inner(context, bridge, args)?;
+    if !push_applied_nothing(&summary) && summary.get("verified") != Some(&Value::Bool(false)) {
+        pull_guard(context, bridge, false)?.remember(&paths, &[], &sent)?;
+    }
+    Ok(summary)
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+fn push_targeted_inner(
     context: &BoundContext,
     bridge: &BridgeServer,
     args: PushEditorChangesArgs,
@@ -5533,6 +5578,9 @@ mod review_hold_tests {
         )));
         assert!(push_applied_nothing(&summary(
             json!({ "ok": true, "skippedByReview": true })
+        )));
+        assert!(push_applied_nothing(&summary(
+            json!({ "ok": true, "verifyOnly": true })
         )));
         assert!(!push_applied_nothing(&summary(
             json!({ "ok": true, "instances": { "created": 8 } })

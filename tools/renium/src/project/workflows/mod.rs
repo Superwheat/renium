@@ -938,7 +938,7 @@ fn daemon_status_text(values: &[Value]) -> String {
         .iter()
         .map(|value| {
             format!(
-                "{} pid={} alive={} responsive={} {}:{}",
+                "{} pid={} alive={} responsive={} {}:{}{}",
                 value
                     .get("name")
                     .and_then(Value::as_str)
@@ -957,6 +957,11 @@ fn daemon_status_text(values: &[Value]) -> String {
                     .get("controlPort")
                     .and_then(Value::as_u64)
                     .unwrap_or(0),
+                ["active", "gates"]
+                    .into_iter()
+                    .filter(|k| value[*k].as_array().is_some_and(|a| !a.is_empty()))
+                    .map(|k| format!(" {k}={}", value[k]))
+                    .collect::<String>()
             )
         })
         .collect::<Vec<_>>()
@@ -1047,7 +1052,7 @@ pub fn run_studio(args: StudioArgs, global_project: Option<&Path>) -> Result<()>
             "Would open {} with {}{}",
             crate::automation::commands::target_name(target),
             executable.display(),
-            crate::automation::commands::offline_check_line(&answer)
+            crate::automation::commands::open_status_line(&answer)
         );
         let mut result = json!({ "ok": true, "executable": executable, "target": target });
         if let Some(daemon) = answer.get("daemon") {
@@ -1688,7 +1693,7 @@ fn remember_launched_place(project: Option<&Path>, result: &Value) {
 /// The Studio process that already has this place file open, so a repeated
 /// `so` reuses it instead of opening a second window on the same file.
 #[cfg(any(windows, target_os = "macos"))]
-fn studio_pid_with_file_open(file: &Path) -> Option<u32> {
+pub(crate) fn studio_pid_with_file_open(file: &Path) -> Option<u32> {
     let target = fs::canonicalize(file).unwrap_or_else(|_| file.to_path_buf());
     // The server and clients of a running test show the same file; only an
     // Edit window has it open, and a reopen beside orphaned test windows must
@@ -3164,17 +3169,18 @@ fn daemon_status_values(name: Option<&str>) -> Result<Vec<Value>> {
         }
         let alive = daemon.is_running();
         let endpoint = daemon_endpoint(&daemon).ok();
-        let responsive = endpoint.is_some_and(|endpoint| {
-            crate::automation::client::daemon_endpoint_available(
-                endpoint,
-                Duration::from_millis(250),
-            )
+        let activity = endpoint.and_then(|address| {
+            crate::automation::client::daemon_activity(address, Duration::from_millis(250))
         });
+        let responsive = activity.is_some();
+        let activity = activity.unwrap_or_default();
         result.push(json!({
             "name": daemon.name,
             "pid": daemon.pid,
             "alive": alive,
             "responsive": responsive,
+            "active":activity["active"],
+            "gates":activity["gates"],
             "host": daemon.host,
             "controlPort": daemon.control_port,
             "bridgePorts": daemon.bridge_ports,
@@ -3538,7 +3544,7 @@ pub(crate) fn resolve_studio_file(
     Ok(Some(output))
 }
 
-fn studio_executable() -> Result<PathBuf> {
+pub(crate) fn studio_executable() -> Result<PathBuf> {
     if cfg!(windows) {
         return newest_studio_executable(
             ["LOCALAPPDATA", "ProgramFiles", "ProgramFiles(x86)"]

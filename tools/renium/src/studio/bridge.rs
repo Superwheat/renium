@@ -1042,7 +1042,7 @@ impl BridgeRequestLease {
         if self.is_cancelled() {
             if self.continuation {
                 bail!(
-                    "Import settlement was cancelled; repeat rbx ps to reconcile your files, or rbx pl to take Studio's state"
+                    "Import settlement was cancelled; repeat rbx ps to reconcile your files, or rbx pl --replace-local to take Studio's state"
                 );
             }
             bail!("Renium request was cancelled because its client disconnected");

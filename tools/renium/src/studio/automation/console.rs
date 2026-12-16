@@ -14,6 +14,36 @@ use crate::daemon::{daemon_control_request, try_daemon_control_request};
 use crate::snapshot::export::is_transient_bridge_error;
 use crate::studio::bridge::{BridgeServer, BridgeTarget};
 
+pub(crate) fn attach_step_errors(
+    result: &mut Value,
+    bridge: &BridgeServer,
+    player: Option<&str>,
+    project: &std::path::Path,
+) {
+    for (side, target, selector) in [
+        ("server", BridgeTarget::Server, None),
+        ("client", BridgeTarget::Client, player),
+    ] {
+        let Some(runtime) = bridge.play_runtime_for_selector(target, selector) else {
+            continue;
+        };
+        let Ok(console) = bridge.call_for_selector_runtime_with_timeout(
+            "getConsoleOutput",
+            json!({"stepErrors":true}),
+            target,
+            selector,
+            Some(&runtime),
+            Some(Duration::from_millis(500)),
+        ) else {
+            continue;
+        };
+        if let Some(errors) = console["errors"].as_array().filter(|v| !v.is_empty()) {
+            result["stepErrors"][side] =
+                json!(play_console_lines_with_source(errors, Some(project)));
+        }
+    }
+}
+
 pub(crate) fn get_console_output_command(args: PluginConsoleOutputArgs) -> Result<()> {
     if args.follow {
         return follow_console_via_daemon(&args);
@@ -481,6 +511,7 @@ fn fetch_single_console(
         "getConsoleOutput",
         json!({
             "limit": if filtering { CONSOLE_FILTER_SCAN_LIMIT } else { args.limit },
+            "markStep": args.mark_step,
             "sinceSeq": args.since_seq,
             "fromOldest": args.from_oldest,
             "clear": args.clear,

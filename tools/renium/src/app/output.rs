@@ -511,7 +511,7 @@ pub(crate) fn ensure_plugin_api_ok(result: &Value) -> Result<()> {
 const RUNNER_TIMEOUT_HINT: &str =
     "pass -t SECONDS, or use --detach NAME for samplers and read them with --collect NAME";
 
-const LUAU_ERROR_HINTS: [(&str, &str); 4] = [
+const LUAU_ERROR_HINTS: [(&str, &str); 5] = [
     (
         "cannot read 'Source'",
         "a runner cannot read Script.Source; `rbx sr PATH` reads a script and `rbx sg TEXT` searches them",
@@ -522,10 +522,22 @@ const LUAU_ERROR_HINTS: [(&str, &str); 4] = [
     ),
     ("Luau runner timed out after", RUNNER_TIMEOUT_HINT),
     (
+        "Luau execution timed out after",
+        "raise the limit with `rbx l -t SECONDS` (up to 120 seconds)",
+    ),
+    (
         "is not a valid member of",
         "`rbx tr SERVICE.PATH` lists an instance's children and `rbx l \"return X.ClassName\"` its class",
     ),
 ];
+
+#[test]
+fn runner_and_edit_timeouts_name_the_limit_flag() {
+    for kind in ["runner", "execution"] {
+        let message = format!("Luau {kind} timed out after 2.0s and was stopped");
+        assert!(luau_error_hint(&message).unwrap().contains("-t SECONDS"));
+    }
+}
 
 fn luau_error_hint(text: &str) -> Option<&'static str> {
     LUAU_ERROR_HINTS
@@ -681,7 +693,16 @@ Studio logged during the run:
             );
             text.push_str(&console);
         }
-        if let Some(hint) = luau_error_hint(&text) {
+        if let Some((_, tail)) = message.split_once("is not a valid member of ")
+            && let Some(class) = tail.split_whitespace().next()
+        {
+            let command = match result["context"].as_str() {
+                Some("client" | "play-client") => "rbx lc",
+                Some("server" | "play-server") => "rbx l --server",
+                _ => "rbx l --edit",
+            };
+            text.push_str(&format!("\nHint: Inspect the {class} in this runtime with `{command} 'return instance.ClassName, instance:GetChildren()'`. For optional children use FindFirstChild."));
+        } else if let Some(hint) = luau_error_hint(&text) {
             text.push_str(
                 "
 Hint: ",

@@ -410,13 +410,26 @@ pub(super) struct RowPlan {
     pub(super) holds_payloads: bool,
 }
 
+impl RowPlan {
+    fn row_id(&self, node: &rbx_dom_weak::Instance, index: usize) -> String {
+        if self.elide_defaults
+            && let Some(Variant::UniqueId(id)) =
+                node.properties.get(&rbx_dom_weak::Ustr::from("UniqueId"))
+            && !id.is_nil()
+        {
+            return format!("uid:{id}");
+        }
+        format!("{}:{index}", self.prefix)
+    }
+}
+
 impl DomRows<'_> {
     /// The instances of `document` without their values.
     pub(super) fn structure(&self) -> SettingsBytecode {
         let bare = |(index, id): (usize, &Ref)| {
             let node = self.dom.get_by_ref(*id).unwrap();
             SettingsBytecodeInstance::new(
-                format!("{}:{index}", self.plan.prefix),
+                self.plan.row_id(node, index),
                 node.name.clone(),
                 node.class.to_string(),
                 self.plan.indices.get(&node.parent()).copied(),
@@ -559,7 +572,7 @@ fn records(
     keep: Option<&[String]>,
 ) -> Result<(Vec<SettingsBytecodeInstance>, BTreeMap<String, usize>)> {
     let &RowPlan {
-        prefix,
+        prefix: _,
         elide_defaults,
         database,
         ref refs,
@@ -580,7 +593,7 @@ fn records(
                 let mut omitted = Map::new();
                 let node = dom.get_by_ref(*id).unwrap();
                 let mut record = SettingsBytecodeInstance::new(
-                    format!("{prefix}:{index}"),
+                    plan.row_id(node, index),
                     node.name.clone(),
                     node.class.to_string(),
                     indices.get(&node.parent()).copied(),
@@ -881,6 +894,9 @@ fn difference_lines(result: &mut Value) {
             .cloned()
             .unwrap_or_default();
         let mut line = format!("{kind} {class} {path}");
+        if let Some(n) = difference["descendants"].as_u64() {
+            line.push_str(&format!(" (+{n} descendants)"));
+        }
         if let (Some((before_class, before_path)), Some(_)) = (&before, &after) {
             if *before_path != path {
                 line.push_str(&format!(" (from {before_path})"));
@@ -1312,11 +1328,14 @@ pub(super) fn compare(
     };
     let first = before()?;
     let of_first = scope(&first);
-    let mut kept = keep_rows(&first, "before", &of_first, reading);
+    // Bounds also need transforms and sizes of unchanged parts.
+    let mut kept = (!args.bounds)
+        .then(|| keep_rows(&first, "before", &of_first, reading).ok())
+        .flatten();
     // What a place gave up is handed back before the next is read: the
     // allocator would keep it beside what the next one takes.
     drop(first);
-    if let Ok((kept, _)) = &mut kept {
+    if let Some((kept, _)) = &mut kept {
         kept.settle();
     }
     release_between_phases();
@@ -1325,7 +1344,9 @@ pub(super) fn compare(
     let all = &of_first.union(&of_second).cloned().collect::<BTreeSet<_>>();
     // A comparison by rows that fails leaves the error, as every other
     // answer, to the whole documents.
-    let paired = kept.and_then(|(kept, _)| pair_rows(kept, &second, &of_second, reading));
+    let paired = kept
+        .map(|(kept, _)| pair_rows(kept, &second, &of_second, reading))
+        .unwrap_or(Ok(None));
     let second = match paired {
         Ok(Some(mut paired)) => {
             // The DOM goes while the first place is read again and the
@@ -2471,6 +2492,198 @@ pub(super) fn compare_documents(
     report(before, after, set_aside, services, args)
 }
 
+fn selected_stats(
+    document: &SettingsBytecode,
+    selected: &[bool],
+    bounds: bool,
+    database: &rbx_reflection::ReflectionDatabase<'_>,
+) -> Value {
+    use crate::settings::equivalence::reflection_default_settings_value;
+    let mut classes = BTreeMap::new();
+    let mut defaults = HashMap::new();
+    let mut low = [f64::INFINITY; 3];
+    let mut high = [f64::NEG_INFINITY; 3];
+    let mut parts = 0;
+    for (instance, _) in document
+        .instances
+        .iter()
+        .zip(selected)
+        .filter(|(_, selected)| **selected)
+    {
+        *classes.entry(&instance.class_name).or_insert(0usize) += 1;
+        if !bounds {
+            continue;
+        }
+        let class = instance.class_name.as_str();
+        let Some((default_size, default_frame)) = defaults.entry(class).or_insert_with(|| {
+            if class == "Terrain"
+                || !crate::rbx::decode::rbx_reflection_class_is_a(database, class, "BasePart")
+            {
+                return None;
+            }
+            Some((
+                reflection_default_settings_value(database, class, "Size"),
+                reflection_default_settings_value(database, class, "CFrame"),
+            ))
+        }) else {
+            continue;
+        };
+        let Some(size) = instance
+            .properties
+            .get("Size")
+            .or_else(|| instance.properties.get("size"))
+            .or(default_size.as_ref())
+        else {
+            continue;
+        };
+        let Some(frame) = instance
+            .properties
+            .get("CFrame")
+            .or(default_frame.as_ref())
+            .and_then(|v| v["components"].as_array())
+        else {
+            continue;
+        };
+        let extent = ["x", "y", "z"].map(|key| size[key].as_f64().unwrap_or_default() * 0.5);
+        if frame.len() != 12 || extent.contains(&0.) {
+            continue;
+        }
+        for axis in 0..3 {
+            let center = frame[axis].as_f64().unwrap_or_default();
+            let radius = (0..3)
+                .map(|k| frame[3 + 3 * axis + k].as_f64().unwrap_or_default().abs() * extent[k])
+                .sum::<f64>();
+            low[axis] = low[axis].min(center - radius);
+            high[axis] = high[axis].max(center + radius);
+        }
+        parts += 1;
+    }
+    let mut result = json!({"classes":classes,"count":classes.values().sum::<usize>()});
+    if bounds {
+        result["bounds"] =
+            json!({"parts":parts,"min":(parts>0).then_some(low),"max":(parts>0).then_some(high)});
+    }
+    result
+}
+
+fn selected_rows(
+    document: &SettingsBytecode,
+    paths: &[(Vec<String>, Vec<usize>)],
+    found: &mut [bool],
+) -> Vec<bool> {
+    if paths.is_empty() {
+        return vec![true; document.instances.len()];
+    }
+    let mut ordinals = Vec::new();
+    if paths.iter().any(|(_, ords)| !ords.is_empty()) {
+        let mut counts = HashMap::new();
+        for row in &document.instances {
+            let count = counts.entry((row.parent_index, &row.name)).or_insert(0);
+            *count += 1;
+            ordinals.push(*count);
+        }
+    }
+    let mut selected = vec![false; document.instances.len()];
+    for (index, row) in document.instances.iter().enumerate() {
+        selected[index] = row.parent_index.is_some_and(|p| selected[p]);
+        for ((names, ords), seen) in paths.iter().zip(found.iter_mut()) {
+            let mut here = Some(index);
+            if names.iter().enumerate().rev().all(|(depth, name)| {
+                let Some(i) = here else { return false };
+                here = document.instances[i].parent_index;
+                document.instances[i].name == *name
+                    && (ords.is_empty() || ordinals[i] == ords[depth])
+            }) && here.is_none()
+            {
+                *seen = true;
+                selected[index] = true;
+            }
+        }
+    }
+    selected
+}
+
+fn subtree_row(
+    parent: Option<usize>,
+    roots: &mut [Option<usize>],
+    index: usize,
+    rows: &mut [Value],
+    limit: usize,
+    expand: bool,
+) -> bool {
+    if !expand && let Some(root) = parent.and_then(|p| roots[p]) {
+        roots[index] = Some(root);
+        if let Some(entry) = rows.get_mut(root) {
+            entry["descendants"] = json!(entry["descendants"].as_u64().unwrap_or_default() + 1);
+        }
+        return false;
+    }
+    roots[index] = Some(rows.len());
+    rows.len() < limit
+}
+
+fn subtree_difference(
+    document: &SettingsBytecode,
+    index: usize,
+    kind: &str,
+    roots: &mut [Option<usize>],
+    rows: &mut Vec<Value>,
+    limit: usize,
+    args: &ComparePlaceArgs,
+) {
+    let instance = &document.instances[index];
+    let show = subtree_row(instance.parent_index, roots, index, rows, limit, args.rows);
+    let Some(root) = roots[index].filter(|&root| root < limit) else {
+        return;
+    };
+    if !show && !args.values {
+        return;
+    }
+    let side = if kind == "added" { "after" } else { "before" };
+    let mut entry = json!({});
+    if args.values {
+        let mut properties = instance.properties.clone();
+        if args.props.is_empty() {
+            entry["attributes"] = json!(instance.attributes);
+        } else {
+            properties.retain(|name, _| args.props.contains(name));
+        }
+        if !show
+            && properties.is_empty()
+            && (!args.props.is_empty() || instance.attributes.is_empty())
+        {
+            return;
+        }
+        entry["properties"] = Value::Object(properties);
+    }
+    entry[side] = location(document, index);
+    if show {
+        entry["kind"] = json!(kind);
+        rows.push(entry);
+    } else {
+        rows[root]
+            .as_object_mut()
+            .unwrap()
+            .entry("descendantValues")
+            .or_insert_with(|| json!([]))
+            .as_array_mut()
+            .unwrap()
+            .push(entry);
+    }
+}
+
+#[test]
+fn collapse_only_uninterrupted_added_or_removed_branches() {
+    let mut roots = vec![None; 4];
+    let mut rows = vec![];
+    assert!(subtree_row(None, &mut roots, 0, &mut rows, 10, false));
+    rows.push(json!({"kind":"removed"}));
+    assert!(!subtree_row(Some(0), &mut roots, 1, &mut rows, 10, false));
+    assert!(!subtree_row(Some(1), &mut roots, 2, &mut rows, 10, false));
+    assert_eq!(rows[0]["descendants"], 2);
+    assert!(subtree_row(Some(0), &mut roots, 3, &mut rows, 10, true));
+}
+
 /// The answer of a comparison of the documents of the `services` of two
 /// places, whose identities are aligned.
 fn report(
@@ -2490,6 +2703,22 @@ fn report(
         .map(|(i, instance)| (instance.settings_id.as_str(), i))
         .collect::<HashMap<_, _>>();
     let mut matched = vec![false; before.instances.len()];
+    let paths = args
+        .path
+        .iter()
+        .map(|path| {
+            crate::bytecode::parse_path_segments(path)
+                .map(crate::bytecode::split_inline_ordinals)
+                .with_context(|| format!("Invalid path {path:?}. Run `rbx cmp --help`"))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let mut found = vec![false; paths.len()];
+    let before_selected = selected_rows(&before, &paths, &mut found);
+    let after_selected = selected_rows(&after, &paths, &mut found);
+    if let Some((path, _)) = args.path.iter().zip(&found).find(|(_, seen)| !**seen) {
+        bail!("Path {path:?} was not found on either side. Check it with `rbx v FILE --json`");
+    }
+    let mut roots = vec![None; after.instances.len()];
     let mut differences = Vec::new();
     let (mut added, mut removed, mut changed, mut unchanged) = (0, 0, 0, 0);
     let limit = if args.all {
@@ -2590,7 +2819,12 @@ fn report(
     };
     let class_filter = args.class.as_deref();
     for (index, (instance, record)) in after.instances.iter().zip(records).enumerate() {
-        if class_filter.is_some_and(|class| instance.class_name != class) {
+        let selected_before = record
+            .as_ref()
+            .is_some_and(|(previous, ..)| before_selected[*previous]);
+        if (!after_selected[index] && !selected_before)
+            || class_filter.is_some_and(|class| instance.class_name != class)
+        {
             if let Some((previous, ..)) = &record {
                 matched[*previous] = true;
             }
@@ -2598,14 +2832,15 @@ fn report(
         }
         let Some((previous, properties, attributes, skipped)) = record else {
             added += 1;
-            if differences.len() < limit {
-                let mut entry = json!({"kind":"added","after":location(&after, index)});
-                if args.values {
-                    entry["properties"] = json!(instance.properties);
-                    entry["attributes"] = json!(instance.attributes);
-                }
-                differences.push(entry);
-            }
+            subtree_difference(
+                &after,
+                index,
+                "added",
+                &mut roots,
+                &mut differences,
+                limit,
+                args,
+            );
             continue;
         };
         matched[previous] = true;
@@ -2616,29 +2851,39 @@ fn report(
             };
             *bucket.entry(name).or_default() += 1;
         }
-        if properties.is_empty() && attributes.is_empty() {
+        let old = &before.instances[previous];
+        let moved = selected_before != after_selected[index]
+            || old.name != instance.name
+            || old.parent_index.map(|i| &before.instances[i].settings_id)
+                != instance
+                    .parent_index
+                    .map(|i| &after.instances[i].settings_id);
+        if !moved && properties.is_empty() && attributes.is_empty() {
             unchanged += 1;
         } else {
             changed += 1;
             if differences.len() < limit {
-                differences.push(json!({"kind":"changed","before":location(&before, previous),"after":location(&after, index),"properties":properties,"attributes":attributes}));
+                differences.push(json!({"kind":if moved {"moved"} else {"changed"},"before":location(&before, previous),"after":location(&after, index),"properties":properties,"attributes":attributes}));
             }
         }
     }
+    roots.clear();
+    roots.resize(before.instances.len(), None);
     for (index, was_matched) in matched.into_iter().enumerate() {
-        if !was_matched {
+        if !was_matched && before_selected[index] {
             if class_filter.is_some_and(|class| before.instances[index].class_name != class) {
                 continue;
             }
             removed += 1;
-            if differences.len() < limit {
-                let mut entry = json!({"kind":"removed","before":location(&before,index)});
-                if args.values {
-                    entry["properties"] = json!(before.instances[index].properties);
-                    entry["attributes"] = json!(before.instances[index].attributes);
-                }
-                differences.push(entry);
-            }
+            subtree_difference(
+                &before,
+                index,
+                "removed",
+                &mut roots,
+                &mut differences,
+                limit,
+                args,
+            );
         }
     }
     log_global(
@@ -2648,7 +2893,18 @@ fn report(
             started.elapsed().as_secs_f64() * 1000.0
         ),
     );
-    let mut result = json!({"ok":true,"scope":"full","direction":"input -> target","services":services,"matches":added+removed+changed == 0,"beforeInstances":before.instances.len(),"afterInstances":after.instances.len(),"added":added,"removed":removed,"changed":changed,"unchanged":unchanged,"differenceCount":added+removed+changed,"truncated":added+removed+changed > differences.len(),"differences":differences});
+    let shown = differences
+        .iter()
+        .map(|d| 1 + d["descendants"].as_u64().unwrap_or_default() as usize)
+        .sum::<usize>();
+    let mut result = json!({"ok":true,"scope":"full","direction":"input -> target","services":services,"matches":added+removed+changed == 0,"beforeInstances":before.instances.len(),"afterInstances":after.instances.len(),"added":added,"removed":removed,"changed":changed,"unchanged":unchanged,"differenceCount":added+removed+changed,"truncated":added+removed+changed > shown,"differences":differences});
+    if !args.path.is_empty() {
+        result["subtrees"] = json!({
+            "paths": args.path,
+            "before": selected_stats(&before, &before_selected, args.bounds, database),
+            "after": selected_stats(&after, &after_selected, args.bounds, database),
+        });
+    }
     crate::app::output::drop_false(&mut result, &["truncated"]);
     if !args.values && crate::app::output::compact_text_output() {
         difference_lines(&mut result);

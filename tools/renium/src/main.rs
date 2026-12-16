@@ -385,10 +385,104 @@ fn run_cli() -> Result<()> {
     run_cli_from_args(std::env::args_os().collect(), None)
 }
 
+#[test]
+fn command_repairs_point_to_the_right_selector() {
+    assert!(
+        cli::command()
+            .try_get_matches_from(["rbx", "ps", "Save.luau", "--wait", "180"])
+            .is_ok()
+    );
+    for command in ["pl", "cs"] {
+        let parsed = cli::command()
+            .try_get_matches_from(["rbx", command, "--wait", "30"])
+            .unwrap();
+        let option = if command == "cs" {
+            "wait"
+        } else {
+            "wait_seconds"
+        };
+        assert_eq!(
+            parsed
+                .subcommand_matches(command)
+                .unwrap()
+                .get_one::<f64>(option),
+            Some(&30.)
+        );
+    }
+    let args = ["rbx", "lc", "-p", "1", "--console", "30"]
+        .map(Into::into)
+        .to_vec();
+    let (cli, _) = parse_cli_args(args, true).unwrap().unwrap();
+    let cli::Commands::ExecuteClientLuau(client) = cli.command else {
+        panic!("expected lc")
+    };
+    assert!(
+        client
+            .into_luau_args()
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("rbx co --client -p 1 -n 30")
+    );
+    let args = ["rbx", "l", "--client", "1", "return 2"]
+        .map(Into::into)
+        .to_vec();
+    assert!(
+        parse_cli_args(args, true)
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("rbx l --client -p 1")
+    );
+}
+
+#[test]
+fn asset_wait_leaves_a_png_for_the_positional_output() {
+    for (args, seconds) in [
+        ("sc --wait-assets shot.png", 5.),
+        ("--place 12 screenshot --wait-assets 1.5 shot.png", 1.5),
+        ("shot --wait-assets=2 shot.png", 2.),
+    ] {
+        let arguments = std::iter::once("rbx")
+            .chain(args.split_whitespace())
+            .map(Into::into)
+            .collect();
+        let (cli, _) = parse_cli_args(arguments, true).unwrap().unwrap();
+        let Commands::Shot(shot) = cli.command else {
+            panic!("expected screenshot")
+        };
+        assert_eq!(shot.path, Some("shot.png".into()));
+        assert_eq!(shot.wait_assets, Some(seconds));
+    }
+}
+
 fn parse_cli_args(
-    arguments: Vec<std::ffi::OsString>,
+    mut arguments: Vec<std::ffi::OsString>,
     in_worker: bool,
 ) -> Result<Option<(Cli, clap::ArgMatches)>> {
+    if let Some(i) = arguments.windows(2).position(|pair| {
+        pair[0] == "--wait-assets"
+            && std::path::Path::new(&pair[1])
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("png"))
+    }) && arguments[..i]
+        .iter()
+        .any(|arg| matches!(arg.to_str(), Some("sc" | "shot" | "screenshot")))
+    {
+        arguments.swap(i, i + 1);
+    }
+    if let Some(window) = arguments.windows(4).find(|a| {
+        matches!(a[0].to_str(), Some("l" | "luau"))
+            && a[1] == "--client"
+            && a[2].to_str().is_some_and(|s| s.parse::<u32>().is_ok())
+            && !a[3].to_string_lossy().starts_with('-')
+    }) {
+        anyhow::bail!(
+            "Choose the player with `rbx l --client -p {} CODE` or `rbx lc {} CODE`",
+            window[2].to_string_lossy(),
+            window[2].to_string_lossy()
+        );
+    }
     let matches = if in_worker {
         match cli::command().try_get_matches_from(arguments) {
             Ok(matches) => matches,

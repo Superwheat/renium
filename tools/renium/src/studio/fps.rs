@@ -30,7 +30,7 @@ pub(crate) enum Action {
 #[derive(Args)]
 pub(crate) struct FpsArgs {
     #[arg(value_enum, default_value = "status")]
-    action: Action,
+    pub(crate) action: Action,
     #[arg(
         long,
         conflicts_with_all = ["pid", "player", "server"],
@@ -248,6 +248,46 @@ pub(crate) fn unlocked(pid: u32) -> bool {
             .ok()
             .and_then(|bytes| serde_json::from_slice::<Reply>(&bytes).ok())
             .is_some_and(|reply| reply.status.unlocked)
+}
+
+#[cfg(windows)]
+pub(crate) struct RecordingRate {
+    pid: u32,
+    identity: String,
+    restore: bool,
+}
+
+#[cfg(windows)]
+impl RecordingRate {
+    pub(crate) fn acquire(pid: u32) -> Result<Self> {
+        let identity = validate_studio(pid)?;
+        let restore = !unlocked(pid);
+        if restore {
+            command(pid, Action::Unlock)
+                .context("Could not lift the recording frame cap. Check `rbx fps status`")?;
+        }
+        Ok(Self {
+            pid,
+            identity,
+            restore,
+        })
+    }
+
+    pub(crate) fn restore(&mut self) -> Result<()> {
+        if std::mem::take(&mut self.restore) && identity(self.pid).as_ref() == Some(&self.identity)
+        {
+            command(self.pid, Action::Default)
+                .context("Could not restore the frame cap. Run `rbx fps default`")?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+impl Drop for RecordingRate {
+    fn drop(&mut self) {
+        let _ = self.restore();
+    }
 }
 
 pub(crate) fn command(pid: u32, action: Action) -> Result<Value> {

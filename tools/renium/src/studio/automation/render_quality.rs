@@ -8,10 +8,18 @@ const MAX_LEVEL: u8 = 21;
 pub(crate) struct RenderQualityArgs {
     #[arg(
         default_value = "show",
-        value_parser = ["show", "set", "max", "auto", "restore"],
-        help = "show, set, max (both levels 21), auto (both automatic) or restore"
+        value_parser = parse_action,
+        help = "show, set, max (both levels 21), auto (both automatic), restore, or a level 1-21 for both"
     )]
-    action: String,
+    pub(crate) action: String,
+    #[arg(long, hide = true)]
+    restore_guard: Option<String>,
+    #[arg(
+        value_name = "LEVEL",
+        value_parser = parse_level,
+        help = "With set: the level for both Edit and Play"
+    )]
+    level: Option<u8>,
     #[arg(
         short,
         long,
@@ -34,6 +42,17 @@ pub(crate) struct RenderQualityArgs {
     play: Option<u8>,
     #[command(flatten)]
     bridge: BridgeConnectionArgs,
+}
+
+fn parse_action(text: &str) -> std::result::Result<String, String> {
+    let known = ["show", "set", "max", "auto", "restore"].contains(&text);
+    if known || parse_level(text).is_ok_and(|level| level > 0) {
+        Ok(text.to_string())
+    } else {
+        Err(format!(
+            "use show, set, max, auto, restore or a level from 1 to {MAX_LEVEL}"
+        ))
+    }
 }
 
 fn parse_level(text: &str) -> std::result::Result<u8, String> {
@@ -60,6 +79,8 @@ struct QualityValues {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct QualityRequest {
     action: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    restore_guard: Option<Value>,
     player: Option<String>,
     #[serde(default)]
     values: QualityValues,
@@ -67,22 +88,21 @@ struct QualityRequest {
 
 impl QualityRequest {
     fn from_args(args: &RenderQualityArgs) -> Result<Self> {
-        let (action, values) = match args.action.as_str() {
-            "max" => (
-                "set",
-                QualityValues {
-                    edit: Some(MAX_LEVEL),
-                    play: Some(MAX_LEVEL),
-                },
+        let both = |level| QualityValues {
+            edit: Some(level),
+            play: Some(level),
+        };
+        let named = args.edit.is_some() || args.play.is_some();
+        let typed = parse_level(&args.action).ok().filter(|level| *level > 0);
+        let (action, values) = match (args.action.as_str(), typed.or(args.level)) {
+            ("max", None) => ("set", both(MAX_LEVEL)),
+            ("auto", None) => ("set", both(0)),
+            ("set", Some(level)) if !named => ("set", both(level)),
+            (_, Some(level)) if typed.is_some() && args.level.is_none() => ("set", both(level)),
+            (_, Some(_)) => bail!(
+                "A level after the action goes with set alone: `rbx gfx 5` or `rbx gfx set 5` sets both, `rbx gfx set --play 5` one"
             ),
-            "auto" => (
-                "set",
-                QualityValues {
-                    edit: Some(0),
-                    play: Some(0),
-                },
-            ),
-            action => (
+            (action, None) => (
                 action,
                 QualityValues {
                     edit: args.edit,
@@ -90,9 +110,7 @@ impl QualityRequest {
                 },
             ),
         };
-        if matches!(args.action.as_str(), "max" | "auto")
-            && (args.edit.is_some() || args.play.is_some())
-        {
+        if (typed.is_some() || matches!(args.action.as_str(), "max" | "auto")) && named {
             bail!(
                 "{} sets both levels itself; use set with --edit/--play for other values",
                 args.action
@@ -100,6 +118,11 @@ impl QualityRequest {
         }
         let request = Self {
             action: action.to_string(),
+            restore_guard: args
+                .restore_guard
+                .as_deref()
+                .map(serde_json::from_str)
+                .transpose()?,
             player: args.player.clone(),
             values,
         };
@@ -189,6 +212,11 @@ pub(crate) fn result(
         bridge.wait_for_target(wait_seconds, target)?;
     }
     let pin = bridge.runtime_pin_for_selector(target, request.player.as_deref())?;
+    if let Some(guard) = &request.restore_guard
+        && guard["runtimeId"] != pin.runtime_id
+    {
+        bail!("The graphics runtime changed. Check `rbx gfx show` in the original session");
+    }
     let pid = bridge.studio_pid_for_runtime(target, &pin.runtime_id)?;
     if client {
         let mut clients = bridge.list_bridge_clients();
@@ -204,7 +232,7 @@ pub(crate) fn result(
     let mut result = bridge
         .call_for_selector_runtime_with_timeout(
             "renderQuality",
-            json!({ "action": request.action, "values": request.values, "client": client }),
+            json!({ "action": request.action, "values": request.values, "client": client,"guard":request.restore_guard }),
             target,
             request.player.as_deref(),
             Some(&pin.runtime_id),
@@ -213,6 +241,7 @@ pub(crate) fn result(
         .context("Render quality failed; this command requires the updated Renium Studio plugin")?;
     ensure_plugin_api_ok(&result)?;
     result["pid"] = json!(pid);
+    result["runtimeId"] = json!(pin.runtime_id);
     result["player"] = json!(request.player);
     Ok(result)
 }

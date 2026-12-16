@@ -202,11 +202,8 @@ fn persistent_worker_isolates_per_step_stdin_fields_and_cwd() {
         step3["ok"], false,
         "step 3 must read its own broken stdin: {step3}"
     );
-    assert_eq!(
-        text(4),
-        "step 4 failed; the 1 after it did not run",
-        "{batch}"
-    );
+    let after_error: Value = serde_json::from_str(text(4)).unwrap();
+    assert_eq!(after_error["ok"], true, "{batch}");
 
     let recovered = server.call(json!({"args": ["ck", "-"], "stdin": "return 3\n"}));
     assert_eq!(recovered["isError"], false, "{recovered}");
@@ -371,26 +368,27 @@ fn install_registers_claude_code_and_codex_once_and_uninstall_restores_them() {
 }
 
 #[test]
-fn a_failed_step_stops_the_queue() {
+fn a_failed_step_skips_writes_and_runs_later_reads() {
     let scratch = Scratch::new("steps");
     let mut server = Server::start(&scratch);
     let result = server.call(json!({
-        "steps": [["ck", "-"], ["no-such-command"], ["init"], ["ck", "-"]],
+        "steps": [["ck", "-"], ["no-such-command"], ["init"], ["ps", "--help"], ["ck", "-"]],
         "stdin": "return 1\n",
     }));
     assert_eq!(result["isError"], true, "{result}");
     let content = result["content"].as_array().unwrap();
     let text = |index: usize| content[index]["text"].as_str().unwrap();
-    assert_eq!(content.len(), 3, "{result}");
+    assert_eq!(content.len(), 5, "{result}");
+    assert!(text(2).contains("Usage:"), "{result}");
     assert!(
         text(1).contains("Unknown command 'no-such-command'"),
         "{result}"
     );
     assert_eq!(
-        text(2),
-        "step 2 failed; the 2 after it did not run",
-        "{result}"
+        serde_json::from_str::<Value>(text(3)).unwrap()["checked"],
+        1
     );
+    assert_eq!(text(4), "step 2 failed; skipped steps 3", "{result}");
     assert!(!scratch.0.join("RENIUM.md").exists());
     let broken = server.call(json!({"args": ["ck", "-"], "stdin": "local = 1\n"}));
     assert_eq!(broken["isError"], true, "{broken}");

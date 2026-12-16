@@ -1,6 +1,6 @@
 # Sync
 
-`pl`: Studio → files (replaces the pulled files). `ps`: files → Studio. Live Sync handles both directions, and it is what a user who says sync or start sync asks for. First connection: `rbx lon` in a new project pulls every service; in a partly pulled one it pulls the services the folder lacks once the files it holds match Studio (a difference there waits as a conflict and nothing is written); a `pi`-imported project pulls once after Studio opens the place; an existing project runs only `rbx lon`.
+`rbx pl` brings Studio changes into the files and protects local work once a sync baseline exists. `rbx ps` sends files to Studio. Live Sync handles both directions, and it is what a user who says sync or start sync asks for. First connection: `rbx lon` in a new project pulls every service; in a partly pulled one it pulls the services the folder lacks once the files it holds match Studio (a difference there waits as a conflict and nothing is written); a `pi`-imported project pulls once after Studio opens the place; an existing project runs only `rbx lon`.
 
 ```powershell
 rbx pl
@@ -35,7 +35,7 @@ Live Sync compares each side with their last common Renium state: one-sided chan
 
 A place closed without saving can reopen older than the files: set `rbx cfg set liveSync.initialSyncPriority verify` before `rbx ro`, then read `rbx lst --details`.
 
-`rbx lon`/`rbx lst` list open conflicts as records: `id`, `kind`, `path`, `instance`, `field`, values `base` (last sync), `files`, `studio` (scripts: `filesDiff`/`studioDiff`), `absent`, evidence `filesChangedAt`/`studioChanged`. Decide each from its values: `rbx lon --resolve ID=studio|editor`, repeated, all in one run (any conflict left open: nothing applies); `--prefer studio|editor` decides all. Keep the side whose work you can account for: `studio` after just opening the place, `editor` when the files hold your edits; ask the user only where both sides hold work you cannot account for. `decidable: false` (PackageLink edits, ambiguous pairings): fix by hand. Decisions settle only what both sides changed; one-sided changes go over. Files you cannot account for (older copies, foreign folders): ask, or take Studio's service with `rbx lof`, `rbx pl -s SERVICE`, `rbx lon`; that pull removes scripts Studio lacks, and `rbx rev --sync ID` with its `historyId` restores them.
+`rbx lon`/`rbx lst` list open conflicts as records: `id`, `kind`, `path`, `instance`, `field`, values `base` (last sync), `files`, `studio` (scripts: `filesDiff`/`studioDiff`), `absent`, evidence `filesChangedAt`/`studioChanged`. Decide each from its values: `rbx lon --resolve ID=studio|editor`, repeated, all in one run (any conflict left open: nothing applies); `--prefer studio|editor` decides all. Keep the side whose work you can account for: `studio` after just opening the place, `editor` when the files hold your edits; ask the user only where both sides hold work you cannot account for. `decidable: false` (PackageLink edits, ambiguous pairings): fix by hand. Decisions settle only what both sides changed; one-sided changes go over. Files you cannot account for (older copies, foreign folders): ask, or take Studio's service with `rbx lof`, `rbx pl -s SERVICE --replace-local`, `rbx lon`. That pull removes scripts Studio lacks, and `rbx rev --sync ID` with its `historyId` restores them.
 
 `rbx cfg set liveSync.initialSyncPriority reconcile|verify`: `reconcile` applies the comparison; `verify` lists paths in `rbx lst --details` as `push:` (files differ) or `pull:` (Studio differs) and holds pushes and pulls (`pushesPaused`) until `rbx lon --prefer studio|editor`; without differences it continues in reconcile. `liveSync.initialConflictPreference`: `none`, `studio`, `editor`.
 
@@ -60,3 +60,15 @@ Live Sync transfers restored files; otherwise add `--apply-studio`. `--details` 
 ## Packages owned by others
 
 Pushes into Roblox packages this account does not own are refused. Revert to the package's content, or unlink it in Studio (right-click the root, Unlink from Package).
+
+## Protect local work
+
+`rbx pl -s StarterGui --wait 30` checks each script, store and adapter source against its latest pull, push or Live Sync. Local additions, edits, deletions and restored files stay in `keptFiles`. When Studio also changed a file, `conflicts` lists it and its service stays dirty. The result shows the first 20 paths in each list and totals in `changedPathCount`, `keptFileCount` and `conflictCount`. Without a sync baseline, the first pull takes Studio's copy and reports that it could not check for local edits. It saves the baseline for later pulls.
+
+Inspect the differences before choosing a side. Use `rbx ps PATH` to send local edits. To take Studio's copy of the entire selected service, including a locally deleted store, use `rbx pl -s StarterGui --replace-local`. `--wait 30` means `--wait-seconds 30` wherever the command has no other `--wait` option.
+
+`rbx rev --list` shows the latest 20 entries and the total. Use `rbx rev --list --limit 50` for more. `rbx rev --preview ID` checks and records the chain from the newest entry through ID. `rbx rev --through ID` rechecks and applies that chain locally. If the chain changed, it shows the current entries and stops. Review them with a fresh preview. Inspect one file with `rbx rev --sync ID --path FILE --print`.
+
+If `mv --push` loses its connection during the move or the following push, reconnect and run the returned MCP check. If only the source exists, run the returned reparent command, then check again. If only the destination exists, finish with the returned scoped `ps` command. Inspect both paths before proceeding in any other state.
+
+`rbx ro --check` reports the selected place, `alreadyOpen`, `connected` and the available runtime identity without launching. `rbx status` reports the window and available log evidence. `rbx dm status` includes active and queued requests, project, time in phase and held Studio gates.

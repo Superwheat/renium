@@ -18,3 +18,29 @@ pub(crate) use transport::{
     API_ROOT, CloudAuth, CloudIdentity, DEFAULT_KEY_ENV, agent, execute_one, execute_with_identity,
     introspect_key, read_response,
 };
+
+fn read_many<T: Sync, R: Send>(
+    items: &[T],
+    read: impl Fn(&T) -> anyhow::Result<R> + Sync,
+) -> impl Iterator<Item = (&T, anyhow::Result<R>)> {
+    items.chunks(4).flat_map(move |chunk| {
+        std::thread::scope(|scope| {
+            let workers = chunk
+                .iter()
+                .map(|item| scope.spawn(|| read(item)))
+                .collect::<Vec<_>>();
+            chunk
+                .iter()
+                .zip(workers)
+                .map(|(item, worker)| {
+                    (
+                        item,
+                        worker
+                            .join()
+                            .unwrap_or_else(|_| Err(anyhow::anyhow!("Open Cloud reader stopped"))),
+                    )
+                })
+                .collect::<Vec<_>>()
+        })
+    })
+}

@@ -13,7 +13,63 @@ const IDLE_BEFORE_RELEASE: Duration = Duration::from_secs(5);
 const HEAVY_REQUEST: Duration = Duration::from_millis(50);
 const PAYLOAD_CACHE_IDLE_LIMIT: Duration = Duration::from_secs(5 * 60);
 
-static ACTIVE_REQUESTS: Mutex<Vec<(u64, &'static str, Instant)>> = Mutex::new(Vec::new());
+struct ActiveRequest {
+    id: u64,
+    thread: std::thread::ThreadId,
+    operation: &'static str,
+    started: Instant,
+    project: Option<String>,
+    phase: &'static str,
+    progress: Instant,
+}
+static ACTIVE_REQUESTS: Mutex<Vec<ActiveRequest>> = Mutex::new(Vec::new());
+
+pub(crate) fn request_phase(phase: &'static str, project: Option<String>) {
+    let tid = std::thread::current().id();
+    if let Some(active) = ACTIVE_REQUESTS
+        .lock_recover()
+        .iter_mut()
+        .rev()
+        .find(|r| r.thread == tid)
+    {
+        if project.is_some() {
+            active.project = project;
+        }
+        active.phase = phase;
+        active.progress = Instant::now();
+    }
+}
+
+pub(crate) fn request_status(exclude: &str) -> serde_json::Value {
+    ACTIVE_REQUESTS.lock_recover().iter().filter(|r|r.operation!=exclude).map(|r|serde_json::json!({
+        "op":r.operation,"seconds":r.started.elapsed().as_secs(),"project":r.project,"phase":r.phase,"phaseMs":r.progress.elapsed().as_millis(),
+    })).collect()
+}
+
+#[test]
+fn queued_operations_retain_their_project_and_leave_on_drop() {
+    let guard = begin_request("test-project-query");
+    request_phase("queued for Studio", Some("test-project".to_owned()));
+    request_phase("queued for project", None);
+    let status = request_status("cap");
+    let row = status
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["op"] == "test-project-query")
+        .unwrap();
+    assert_eq!(row["project"], "test-project");
+    assert_eq!(row["phase"], "queued for project");
+    drop(guard);
+    assert!(
+        !request_status("cap")
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["op"] == "test-project-query")
+    );
+}
+
 static NEXT_REQUEST: AtomicU64 = AtomicU64::new(0);
 static RELEASE_PENDING: AtomicBool = AtomicBool::new(false);
 static PAYLOAD_CACHES_HELD: AtomicBool = AtomicBool::new(false);
@@ -30,17 +86,46 @@ pub(crate) fn begin_request(operation: &'static str) -> RequestGuard {
         id: NEXT_REQUEST.fetch_add(1, Ordering::Relaxed),
         started: Instant::now(),
     };
-    ACTIVE_REQUESTS
-        .lock_recover()
-        .push((guard.id, operation, guard.started));
+    ACTIVE_REQUESTS.lock_recover().push(ActiveRequest {
+        id: guard.id,
+        thread: std::thread::current().id(),
+        operation,
+        started: guard.started,
+        project: None,
+        phase: "binding",
+        progress: guard.started,
+    });
     guard
+}
+
+/// A request waiting for its turn, listed with the ones being served until
+/// it is dropped.
+pub(crate) struct QueuedRequest(u64);
+
+pub(crate) fn queue_request(operation: &'static str, project: Option<String>) -> QueuedRequest {
+    let id = NEXT_REQUEST.fetch_add(1, Ordering::Relaxed);
+    let now = Instant::now();
+    ACTIVE_REQUESTS.lock_recover().push(ActiveRequest {
+        id,
+        thread: std::thread::current().id(),
+        operation,
+        started: now,
+        project,
+        phase: "queued for Studio",
+        progress: now,
+    });
+    QueuedRequest(id)
+}
+
+impl Drop for QueuedRequest {
+    fn drop(&mut self) {
+        ACTIVE_REQUESTS.lock_recover().retain(|r| r.id != self.0);
+    }
 }
 
 impl Drop for RequestGuard {
     fn drop(&mut self) {
-        ACTIVE_REQUESTS
-            .lock_recover()
-            .retain(|(id, _, _)| *id != self.id);
+        ACTIVE_REQUESTS.lock_recover().retain(|r| r.id != self.id);
         *LAST_REQUEST.lock_recover() = Some(Instant::now());
         if self.started.elapsed() >= HEAVY_REQUEST {
             note_work_finished();
@@ -54,7 +139,7 @@ pub(crate) fn active_requests() -> Vec<(&'static str, Duration)> {
     let now = Instant::now();
     let mut active = requests
         .iter()
-        .map(|(_, operation, started)| (*operation, now.saturating_duration_since(*started)))
+        .map(|r| (r.operation, now.saturating_duration_since(r.started)))
         .collect::<Vec<_>>();
     drop(requests);
     active.sort_by_key(|entry| std::cmp::Reverse(entry.1));

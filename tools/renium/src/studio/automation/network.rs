@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Args)]
 pub(crate) struct NetworkArgs {
     #[arg(default_value = "show", value_parser = ["show", "set", "reset", "restore", "presets"])]
-    action: String,
+    pub(crate) action: String,
     #[arg(
         short,
         long,

@@ -794,6 +794,11 @@ pub(crate) fn fetch_command(
         .as_deref()
         .and_then(default_version)
     });
+    let requested = match version {
+        Some(number) if request.version.is_none() => format!("{number} (history)"),
+        Some(number) => format!("{number} (explicit)"),
+        None => "current (delivery default)".into(),
+    };
     let delivery_request = match version {
         Some(version) => json!({
             "method": "GET",
@@ -817,7 +822,7 @@ pub(crate) fn fetch_command(
                 .and_then(Value::as_u64);
             if matches!(status, Some(401 | 403)) {
                 bail!(
-                    "This API key may not read place {place_id} ({name}); use a key created for that experience or its group: `rbx oc key add NAME`, then `--key NAME`"
+                    "This API key may not read place {place_id} ({name}), version {requested}. Use a key created for that experience or its group: `rbx oc key add NAME`, then `--key NAME`"
                 );
             }
             return Err(super::command::cloud_error(failure));
@@ -840,11 +845,17 @@ pub(crate) fn fetch_command(
                 format!(" (stored keys: {})", stored.join(", "))
             };
             bail!(
-                "This API key may not read place {place_id} ({name}); use a key created for that experience or its group: `rbx oc key add NAME`, then `--key NAME`{available}"
+                "This API key may not read place {place_id} ({name}), version {requested}. Use a key created for that experience or its group: `rbx oc key add NAME`, then `--key NAME`{available}"
+            );
+        }
+        if let Some(error) = delivery.pointer("/body/errors/0") {
+            bail!(
+                "Asset delivery refused place {place_id} ({name}), version {requested}: {}. Check `rbx oc place history --place-id {place_id}`",
+                error
             );
         }
         bail!(
-            "Asset delivery for place {place_id} ({name}) returned HTTP {status} without a download location; the place or the requested version may not exist: {}",
+            "Asset delivery for place {place_id} ({name}), version {requested}, returned HTTP {status} without a download location; the place or the requested version may not exist: {}",
             delivery
                 .get("body")
                 .map(Value::to_string)

@@ -130,6 +130,9 @@ pub(super) fn luau(root: &Path, parameters: &Value) -> Result<ExecuteLuauArgs> {
         }
     });
     Ok(ExecuteLuauArgs {
+        read_output: None,
+        offset: 0,
+        grep: None,
         bridge: bridge(object)?,
         code: string(object, "code"),
         inline_code: None,
@@ -161,6 +164,7 @@ pub(super) fn luau(root: &Path, parameters: &Value) -> Result<ExecuteLuauArgs> {
 pub(super) fn console(parameters: &Value) -> Result<PluginConsoleOutputArgs> {
     let object = object(parameters)?;
     Ok(PluginConsoleOutputArgs {
+        mark_step: boolean(object, "markStep")?,
         bridge: bridge(object)?,
         limit: number(object, "limit", 200)?,
         since_seq: number(object, "sinceSeq", 0)?,
@@ -183,6 +187,8 @@ pub(super) fn play(operation: u16, parameters: &Value) -> Result<StartStopPlayAr
     let add_players = optional_number(object, "addPlayers")?;
     let leave = boolean(object, "leave")?;
     Ok(StartStopPlayArgs {
+        owned_launch: string(object, "ownedLaunch"),
+        fixture: Default::default(),
         bridge: bridge(object)?,
         start: operation == op::PLAY_START && add_players.is_none() && !leave,
         stop: operation == op::PLAY_STOP,
@@ -258,6 +264,11 @@ pub(super) fn shot(root: &Path, parameters: &Value) -> Result<ShotArgs> {
         bail!("shot studio cannot be combined with client or player");
     }
     Ok(ShotArgs {
+        preview: string(object, "preview"),
+        preview_set: strings(object, "previewSet")?,
+        crop: string(object, "crop"),
+        annotate: string(object, "annotate"),
+        wait_assets: optional_number(object, "waitAssets")?,
         bridge: bridge(object)?,
         output,
         path: None,
@@ -286,6 +297,15 @@ pub(super) fn device(parameters: &Value) -> Result<StudioDeviceArgs> {
 pub(super) fn ui(parameters: &Value) -> Result<UiArgs> {
     let object = object(parameters)?;
     Ok(UiArgs {
+        path: string(object, "path"),
+        depth: number(object, "depth", usize::MAX)?,
+        hierarchy: boolean(object, "hierarchy")?,
+        include: serde_json::from_value(
+            parameters
+                .get("include")
+                .cloned()
+                .unwrap_or_else(|| serde_json::json!([])),
+        )?,
         bridge: bridge(object)?,
         player: string(object, "player"),
         limit: number(object, "limit", 200)?,
@@ -320,6 +340,8 @@ pub(super) fn type_text(parameters: &Value) -> Result<TypeArgs> {
 pub(super) fn wait(parameters: &Value) -> Result<WaitUntilArgs> {
     let object = object(parameters)?;
     Ok(WaitUntilArgs {
+        strict: boolean(object, "strict")?,
+        tolerant: boolean(object, "tolerant")?,
         bridge: bridge(object)?,
         condition: required_string(object, "condition")?,
         player: string(object, "player"),

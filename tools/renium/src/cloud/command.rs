@@ -364,6 +364,70 @@ struct ImageUploadArgs {
     wait_seconds: f64,
 }
 
+use std::ops::ControlFlow::{self, Break, Continue};
+impl OpenCloudCommand {
+    /// The category and arguments of a command that runs one route of the
+    /// route table; any other command comes back as it was.
+    fn into_route(self) -> ControlFlow<Self, (&'static str, RouteArgs)> {
+        Continue(match self {
+            Self::Data(route) => ("data", route),
+            Self::Ordered(route) => ("ordered", route),
+            Self::Memory(route) => ("memory", route),
+            Self::Universe(route) => ("universe", route),
+            Self::Place(route) => ("place", route),
+            Self::Restriction(route) => ("restriction", route),
+            Self::Secret(route) => ("secret", route),
+            Self::Notification(route) => ("notification", route),
+            Self::Advertising(route) => ("advertising", route),
+            Self::Analytics(route) => ("analytics", route),
+            Self::Avatar(route) => ("avatar", route),
+            Self::Badge(route) => ("badge", route),
+            Self::Experiment(route) => ("experiment", route),
+            Self::Event(route) => ("event", route),
+            Self::Ai(route) => ("ai", route),
+            Self::Matchmaking(route) => ("matchmaking", route),
+            Self::Thumbnail(route) => ("thumbnail", route),
+            Self::User(route) => ("user", route),
+            Self::Group(route) => ("group", route),
+            Self::Localization(route) => ("localization", route),
+            Self::Interaction(route) => ("interaction", route),
+            Self::Team(route) => ("team", route),
+            Self::Asset(route) => ("asset", route),
+            Self::CreatorStore(route) => ("creator-store", route),
+            Self::Pass(route) => ("pass", route),
+            Self::Config(route) => ("config", route),
+            Self::Luau(route) => ("luau", route),
+            other => return Break(other),
+        })
+    }
+}
+
+impl OpenCloudArgs {
+    /// Whether the command only reads from Roblox and prints the answer, so
+    /// nothing a later command of a queue does can depend on it.
+    pub(crate) fn reads_only(self) -> bool {
+        match self.command.into_route() {
+            Continue((category, route)) => super::routes::reads_only(category, &route),
+            Break(OpenCloudCommand::Server(server)) => server.reads_only(),
+            Break(OpenCloudCommand::Request(args)) => {
+                args.output.is_none() && matches!(args.method, CloudMethod::Get | CloudMethod::Head)
+            }
+            Break(OpenCloudCommand::Product(action)) => {
+                use super::products::DeveloperProductCommand;
+                matches!(
+                    action,
+                    DeveloperProductCommand::Get(_) | DeveloperProductCommand::List(_)
+                )
+            }
+            Break(OpenCloudCommand::Key(key)) => matches!(key.action, None | Some(KeyAction::List)),
+            Break(command) => matches!(
+                command,
+                OpenCloudCommand::Routes(_) | OpenCloudCommand::Games(_)
+            ),
+        }
+    }
+}
+
 pub(crate) fn run(args: OpenCloudArgs, project: Option<&Path>) -> Result<()> {
     super::keys::select(args.key.clone());
     let (selected_universe, selected_place) =
@@ -375,13 +439,83 @@ pub(crate) fn run(args: OpenCloudArgs, project: Option<&Path>) -> Result<()> {
     let oauth_env = args.oauth_env.clone();
     let anonymous = args.anonymous;
     let access = |identity| Access::new(identity, &key_env, oauth_env.as_deref(), anonymous);
+    let context = |selected: CloudIdentity, fetch: bool| {
+        let credential = super::transport::CloudAuth::from_env(
+            anonymous,
+            &key_env,
+            oauth_env.as_deref(),
+            "rbx oc key list",
+        )
+        .map(|auth| auth.name().to_owned())
+        .unwrap_or_else(|_| {
+            args.key.as_ref().map_or_else(
+                || {
+                    format!(
+                        "unavailable credential in {}",
+                        oauth_env.as_deref().unwrap_or(&key_env)
+                    )
+                },
+                |name| format!("unavailable key {name}"),
+            )
+        });
+        let bound = config::try_load_project(project, None)
+            .ok()
+            .flatten()
+            .map(|loaded| bound_studio_target(&loaded.root))
+            .unwrap_or_default();
+        let source = |selected: Option<i64>,
+                      explicit: Option<i64>,
+                      pin: Option<i64>,
+                      stored: Option<i64>| {
+            if selected.is_none() {
+                "not supplied"
+            } else if selected == explicit {
+                "explicit"
+            } else if selected == pin {
+                "--place"
+            } else if selected == stored {
+                "project binding"
+            } else {
+                "experience"
+            }
+        };
+        let label = |id: Option<i64>| id.map_or_else(|| "unspecified".into(), |id| id.to_string());
+        let place = if fetch {
+            String::new()
+        } else {
+            format!(
+                "place {} ({}), ",
+                label(selected.place_id),
+                source(selected.place_id, args.place_id, selected_place, bound.1)
+            )
+        };
+        format!(
+            "Used {place}universe {} ({}), {credential}. Check `rbx oc key list` and select `--key NAME --universe ID --place-id ID`",
+            label(selected.game_id),
+            source(selected.game_id, args.universe, selected_universe, bound.0)
+        )
+    };
     let native = |category, mut route: RouteArgs| {
+        if category == "universe" && route.action.as_deref() == Some("migrate") {
+            let result = super::servers::migrate(&access(identity()?), &route)?;
+            return match route.output {
+                Some(path) => super::routes::write_output(&path, &result, false),
+                None => Ok(result),
+            };
+        }
         let action = super::routes::resolve_action(category, route.action.as_deref())?;
         route.action = Some(action.to_string());
-        super::routes::run(category, &access(identity()?), route, |_| {})
+        let selected = identity()?;
+        let result = super::routes::run(category, &access(selected), route, |_| {});
+        if category == "place" && action == "history" {
+            result.map_err(|error| anyhow::anyhow!("{error:#}. {}", context(selected, false)))
+        } else {
+            result
+        }
     };
-    let result = match args.command {
-        OpenCloudCommand::Key(key) => match key.action {
+    let result = match args.command.into_route() {
+        Continue((category, route)) => native(category, route)?,
+        Break(OpenCloudCommand::Key(key)) => match key.action {
             None => {
                 if anonymous || oauth_env.is_some() {
                     bail!("cloud key requires an API key");
@@ -396,13 +530,13 @@ pub(crate) fn run(args: OpenCloudArgs, project: Option<&Path>) -> Result<()> {
             Some(KeyAction::Remove { name }) => super::keys::remove(&name)?,
             Some(KeyAction::Use { name }) => super::keys::set_default(&name)?,
         },
-        OpenCloudCommand::Games(games) => {
+        Break(OpenCloudCommand::Games(games)) => {
             if anonymous || oauth_env.is_some() {
                 bail!("cloud games requires an API key");
             }
             super::discovery::games_command(&key_env, games.query.as_deref())?
         }
-        OpenCloudCommand::Fetch(fetch) => {
+        Break(OpenCloudCommand::Fetch(fetch)) => {
             if anonymous {
                 bail!("cloud fetch requires an API key");
             }
@@ -418,55 +552,29 @@ pub(crate) fn run(args: OpenCloudArgs, project: Option<&Path>) -> Result<()> {
                     project_root: fetch.project_root,
                     version: fetch.version,
                 },
-            )?
+            )
+            .map_err(|error| anyhow::anyhow!("{error:#}. {}", context(identity, true)))?
         }
-        OpenCloudCommand::Routes(routes) => super::routes::list(routes)?,
-        OpenCloudCommand::Data(route) => native("data", route)?,
-        OpenCloudCommand::Ordered(route) => native("ordered", route)?,
-        OpenCloudCommand::Memory(route) => native("memory", route)?,
-        OpenCloudCommand::Universe(route) => native("universe", route)?,
-        OpenCloudCommand::Place(route) => native("place", route)?,
-        OpenCloudCommand::Restriction(route) => native("restriction", route)?,
-        OpenCloudCommand::Secret(route) => native("secret", route)?,
-        OpenCloudCommand::Notification(route) => native("notification", route)?,
-        OpenCloudCommand::Advertising(route) => native("advertising", route)?,
-        OpenCloudCommand::Analytics(route) => native("analytics", route)?,
-        OpenCloudCommand::Avatar(route) => native("avatar", route)?,
-        OpenCloudCommand::Badge(route) => native("badge", route)?,
-        OpenCloudCommand::Experiment(route) => native("experiment", route)?,
-        OpenCloudCommand::Event(route) => native("event", route)?,
-        OpenCloudCommand::Ai(route) => native("ai", route)?,
-        OpenCloudCommand::Matchmaking(route) => native("matchmaking", route)?,
-        OpenCloudCommand::Thumbnail(route) => native("thumbnail", route)?,
-        OpenCloudCommand::User(route) => native("user", route)?,
-        OpenCloudCommand::Group(route) => native("group", route)?,
-        OpenCloudCommand::Localization(route) => native("localization", route)?,
-        OpenCloudCommand::Interaction(route) => native("interaction", route)?,
-        OpenCloudCommand::Team(route) => native("team", route)?,
-        OpenCloudCommand::Asset(route) => native("asset", route)?,
-        OpenCloudCommand::CreatorStore(route) => native("creator-store", route)?,
-        OpenCloudCommand::Pass(route) => native("pass", route)?,
-        OpenCloudCommand::Config(route) => native("config", route)?,
-        OpenCloudCommand::Luau(route) => native("luau", route)?,
-        OpenCloudCommand::Server(server) => {
+        Break(OpenCloudCommand::Routes(routes)) => super::routes::list(routes)?,
+        Break(OpenCloudCommand::Server(server)) => {
             let server = super::servers::prepare(server)?;
             super::servers::run(&access(identity()?), server)?
         }
-        OpenCloudCommand::Request(request) => request_command(
+        Break(OpenCloudCommand::Request(request)) => request_command(
             identity()?,
             &args.key_env,
             args.oauth_env.as_deref(),
             args.anonymous,
             *request,
         )?,
-        OpenCloudCommand::Batch(batch) => batch_command(
+        Break(OpenCloudCommand::Batch(batch)) => batch_command(
             identity()?,
             &args.key_env,
             args.oauth_env.as_deref(),
             args.anonymous,
             batch,
         )?,
-        OpenCloudCommand::Product(command) => {
+        Break(OpenCloudCommand::Product(command)) => {
             if args.anonymous {
                 bail!("Developer product commands require API key or OAuth authentication");
             }
@@ -484,7 +592,7 @@ pub(crate) fn run(args: OpenCloudArgs, project: Option<&Path>) -> Result<()> {
                 command,
             )?
         }
-        OpenCloudCommand::ImageUpload(upload) => {
+        Break(OpenCloudCommand::ImageUpload(upload)) => {
             if args.anonymous {
                 bail!("Image upload requires API key or OAuth authentication");
             }
@@ -510,6 +618,7 @@ pub(crate) fn run(args: OpenCloudArgs, project: Option<&Path>) -> Result<()> {
             )
             .map_err(cloud_error)?
         }
+        Break(_) => unreachable!("every other command is a route"),
     };
     let mut result = result;
     if app::output::compact_text_output() {

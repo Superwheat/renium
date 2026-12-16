@@ -687,14 +687,19 @@ fn execute_request(
         .map_err(Box::new)
     };
     let mut result = send();
-    if matches!(method.as_str(), "GET" | "HEAD") {
-        for attempt in 0..RETRIES {
-            let Some(wait) = transient_wait(&result, attempt) else {
-                break;
-            };
-            std::thread::sleep(wait);
-            result = send();
-        }
+    // A rate-limited request was not carried out, so any method is sent
+    // again; a failure in transit or on the server only when it is a read.
+    let reads = matches!(method.as_str(), "GET" | "HEAD");
+    for attempt in 0..RETRIES {
+        let rate_limited = matches!(
+            result.as_ref().err().map(Box::as_ref),
+            Some(ureq::Error::Status(429, _))
+        );
+        let Some(wait) = transient_wait(&result, attempt).filter(|_| reads || rate_limited) else {
+            break;
+        };
+        std::thread::sleep(wait);
+        result = send();
     }
     let response = match result {
         Ok(response) => response,
@@ -780,7 +785,7 @@ fn transient_wait(
     }
 }
 
-fn backoff(attempt: u32, retry_after: Option<&str>) -> Duration {
+pub(super) fn backoff(attempt: u32, retry_after: Option<&str>) -> Duration {
     retry_after
         .and_then(|value| value.trim().parse::<u64>().ok())
         .map(|seconds| Duration::from_secs(seconds.clamp(1, 10)))

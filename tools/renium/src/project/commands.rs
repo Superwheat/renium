@@ -615,18 +615,9 @@ fn move_between_stores(
         parent_settings_id,
     )?;
     if push {
-        if let Some((instance, parent)) = live {
-            result["reparented"] = reparent_live(&instance, &parent)?;
-        }
         result["settingsFile"] = result["targetSettingsFile"].clone();
-        crate::bytecode::edit::push_stored_instance_reading(
-            &mut result,
-            &[],
-            &[],
-            crate::bytecode::edit::PushedScope::Subtree,
-            false,
-            None,
-        )?;
+        let (source, parent) = live.unzip();
+        push_move(&mut result, source, parent.as_ref())?;
     }
     crate::app::output::print_json_output(&result, false)
 }
@@ -659,14 +650,7 @@ fn move_within_store(args: BytecodeSetPropertyArgs, push: bool) -> Result<()> {
             result["settingsId"] = json!(settings_id);
         }
         result["settingsFile"] = json!(settings_file);
-        crate::bytecode::edit::push_stored_instance_reading(
-            &mut result,
-            &[],
-            &[],
-            crate::bytecode::edit::PushedScope::Subtree,
-            false,
-            previous_path,
-        )?;
+        push_move(&mut result, previous_path, None)?;
         if let Some(moved) = move_state {
             result["reparented"] = json!(if moved.is_some() {
                 "moved"
@@ -676,6 +660,46 @@ fn move_within_store(args: BytecodeSetPropertyArgs, push: bool) -> Result<()> {
         }
     }
     crate::app::output::print_json_output(&result, false)
+}
+
+fn push_move(
+    result: &mut Value,
+    source: Option<EditorInstancePath>,
+    live_parent: Option<&EditorInstancePath>,
+) -> Result<()> {
+    let push = (|| {
+        if let (Some(instance), Some(parent)) = (&source, live_parent) {
+            result["reparented"] = reparent_live(instance, parent)?;
+        }
+        crate::bytecode::edit::push_stored_instance_reading(
+            result,
+            &[],
+            &[],
+            crate::bytecode::edit::PushedScope::Subtree,
+            false,
+            source.clone().filter(|_| live_parent.is_none()),
+        )
+    })();
+    let (Err(error), Some(source)) = (&push, source) else {
+        return push;
+    };
+    let id = result["settingsId"].as_str().unwrap_or_default();
+    let file = Path::new(result["settingsFile"].as_str().unwrap_or_default());
+    let document = SettingsBytecode::read_structure_file(file)?;
+    let service = crate::bytecode::edit::bytecode_service_name(&document, file, "");
+    let Some(destination) = stored_instance_path(&document, &service, id) else {
+        return push;
+    };
+    let reason = if result["reparented"].is_string() {
+        "Studio reparented the instance but the following push failed"
+    } else {
+        "Studio move outcome unknown"
+    };
+    bail!(
+        "{reason} ({}). {}",
+        error.root_cause(),
+        move_verification(&source, &destination, id)
+    )
 }
 
 /// The Edit window chunk that moves `instance` under `parent`; both are found
@@ -725,14 +749,39 @@ fn reparent_live(instance: &EditorInstancePath, parent: &EditorInstancePath) -> 
         None,
         json!({ "code": code, "edit": true, "bridgeWaitSeconds": 8.0, "bridgePorts": "8781,8782" }),
         false,
-    )
-    .context("The store was moved but Studio could not reparent the instance; push the store with `rbx ps`")?;
-    Ok(result
+    )?;
+    let status = result
         .get("results")
         .and_then(Value::as_array)
-        .and_then(|results| results.first())
+        .and_then(|v| v.first())
         .cloned()
-        .unwrap_or(result))
+        .unwrap_or(result);
+    match status.as_str() {
+        Some("unchanged" | "moved") => Ok(status),
+        _ => bail!("Studio reported {status}"),
+    }
+}
+
+pub(crate) fn move_verification(
+    instance: &EditorInstancePath,
+    destination: &EditorInstancePath,
+    id: &str,
+) -> String {
+    let mut parent = destination.clone();
+    parent.path_segments.pop();
+    parent.path_ordinals.pop();
+    let service = &destination.path_segments[0];
+    let request = |code: String| json!({"args":["l","--edit",code]});
+    let verify = request(format!(
+        "{LUAU_AT}return {{source=at({})~=nil,destination=at({})~=nil}}",
+        luau_target(instance),
+        luau_target(destination),
+    ));
+    let redo = request(reparent_luau(instance, &parent));
+    let push = json!({"args":["ps","-s",service,"-i",id]});
+    format!(
+        "The files already moved. Reconnect with `rbx ro` and check both paths with {verify}. If only source exists, redo the move with {redo} and check again. If only destination exists, finish the subtree push with {push}. If both or neither exist, inspect the paths before changing anything."
+    )
 }
 
 pub(crate) fn rename_instance_command(

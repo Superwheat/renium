@@ -36,6 +36,9 @@ use crate::studio::native::serializer::{
 pub(super) struct InputRequest {
     player: Option<String>,
     actions: Vec<InputAction>,
+    profile_seconds: Option<f64>,
+    #[serde(default)]
+    time_action: bool,
     #[serde(rename = "bridgePorts")]
     _bridge_ports: Option<String>,
     #[serde(rename = "bridgeWaitSeconds")]
@@ -46,6 +49,11 @@ pub(super) struct InputRequest {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct InputAction {
     action: InputActionKind,
+    #[serde(default)]
+    optional: bool,
+    #[serde(default)]
+    actionable: bool,
+    alternatives: Option<Vec<String>>,
     #[serde(alias = "key_code")]
     key: Option<String>,
     #[serde(alias = "text_inputs")]
@@ -157,7 +165,13 @@ fn verified_click_command(action: &InputAction, step: usize) -> Option<Value> {
         && !matches!(action.button, Some(MouseButton::Right))
         && action.x.is_none()
         && action.y.is_none();
-    verified.then(|| gui_click_command(path, action.ms.unwrap_or(30), step))
+    verified.then(|| {
+        let mut command = gui_click_command(path, action.ms.unwrap_or(30), step);
+        if action.optional {
+            command["optional"] = json!(true);
+        }
+        command
+    })
 }
 
 /// Where the pointer was left for an action that names no target of its own.
@@ -253,6 +267,9 @@ fn drag_end(action: &InputAction) -> InputAction {
         ms: None,
         stick: None,
         trigger: None,
+        optional: false,
+        actionable: false,
+        alternatives: None,
         axis_x: None,
         axis_y: None,
         value: None,
@@ -403,7 +420,7 @@ fn virtual_input_commands(
                     .context("wait-for action requires a GUI path")?;
                 commands.push(json!({
                     "type": "wait-for",
-                    "path": path,
+                    "path": path,"alternatives":action.alternatives,"actionable":action.actionable,
                     "ms": action.ms.unwrap_or(5_000).min(60_000),
                     "step": step,
                 }));
@@ -1288,17 +1305,24 @@ fn release_all_held_on_failure(bridge: &BridgeServer, player: Option<&str>, rele
 fn flush_non_gamepad_actions(
     actions: Vec<InputAction>,
     step_offset: usize,
-    player: Option<&str>,
-    bridge: &BridgeServer,
+    ctx: &GamepadRunContext<'_>,
+    measure: bool,
     sent: &mut bool,
 ) -> Result<Value> {
+    let bridge = ctx.bridge;
     let sub = InputRequest {
-        player: player.map(str::to_string),
+        player: ctx.player.map(str::to_string),
         actions,
+        profile_seconds: ctx.request.profile_seconds.filter(|_| measure),
+        time_action: measure && ctx.request.time_action,
         _bridge_ports: None,
         _bridge_wait_seconds: None,
     };
-    if os_input_preferred() && sub.actions.iter().any(needs_window) {
+    if os_input_preferred()
+        && !sub.time_action
+        && sub.profile_seconds.is_none()
+        && sub.actions.iter().any(needs_window)
+    {
         os_input_result_at(&sub, bridge, step_offset, sent)
     } else {
         virtual_input_result_at(&sub, bridge, step_offset, false, sent)
@@ -1337,6 +1361,7 @@ fn record_other_method(result: &Value, used_virtual: &mut bool, used_os: &mut bo
 
 #[cfg(windows)]
 struct GamepadRunContext<'a> {
+    request: &'a InputRequest,
     pid: u32,
     runtime_id: &'a str,
     player: Option<&'a str>,
@@ -1344,8 +1369,31 @@ struct GamepadRunContext<'a> {
 }
 
 #[cfg(windows)]
+impl GamepadRunContext<'_> {
+    fn profile(&self, id: &str, seconds: Option<f64>) -> Result<Value> {
+        let mut params = json!({"gamepadProfile": id});
+        if let Some(duration) = seconds {
+            params["seconds"] = json!(duration);
+        }
+        let result = self.bridge.call_for_selector_runtime_with_timeout(
+            "sendVirtualInput",
+            params,
+            BridgeTarget::Client,
+            self.player,
+            Some(self.runtime_id),
+            Some(Duration::from_secs(30)),
+        )?;
+        ensure_plugin_api_ok(&result)?;
+        Ok(result)
+    }
+}
+
+#[cfg(windows)]
 #[derive(Default)]
 struct GamepadSequenceState {
+    measured: bool,
+    profile: Option<String>,
+    action_ms: Option<u128>,
     slot: Option<String>,
     pending_other: Vec<InputAction>,
     other_start: Option<usize>,
@@ -1371,6 +1419,17 @@ impl GamepadSequenceState {
             }
         };
         let batch = std::mem::take(&mut self.pending_gamepad);
+        if !self.measured {
+            if let Some(seconds) = ctx.request.profile_seconds {
+                let id = crate::app::output::automation_token("gamepad-profile");
+                ctx.profile(&id, Some(seconds))?;
+                self.profile = Some(id);
+            }
+            if ctx.request.time_action {
+                self.action_ms = Some(crate::app::timing::current_millis());
+            }
+            self.measured = true;
+        }
         *sent = true;
         let state = execute_gamepad_actions(ctx.pid, ctx.runtime_id, &batch)
             .map_err(|(step_index, error)| gamepad_step_error(error, step_index))?;
@@ -1392,10 +1451,11 @@ impl GamepadSequenceState {
         let result = flush_non_gamepad_actions(
             std::mem::take(&mut self.pending_other),
             offset,
-            ctx.player,
-            ctx.bridge,
+            ctx,
+            !self.measured,
             sent,
         )?;
+        self.measured |= result["actionUnixMs"].is_number() || result["profile"].is_object();
         record_other_method(&result, &mut self.used_virtual, &mut self.used_os);
         *merged_other = Some(merge_segment_result(merged_other.take(), result));
         Ok(())
@@ -1430,6 +1490,7 @@ fn gamepad_input_result(request: &InputRequest, bridge: &BridgeServer) -> Result
     let pid = bridge.studio_pid_for_selector(BridgeTarget::Client, player)?;
 
     let ctx = GamepadRunContext {
+        request,
         pid,
         runtime_id: &pin.runtime_id,
         player,
@@ -1493,6 +1554,12 @@ fn run_gamepad_sequence(
     result["action"] = json!("input");
     result["actions"] = json!(actions.len());
     result["inputMethod"] = json!(combined_input_method(state.used_virtual, state.used_os));
+    if let Some(ms) = state.action_ms {
+        result["actionUnixMs"] = json!(ms);
+    }
+    if let Some(id) = state.profile {
+        result["profile"] = ctx.profile(&id, None)?["profile"].take();
+    }
     if let Some(report) = state.last_gamepad_state.as_ref() {
         apply_gamepad_state(
             &mut result,
@@ -1600,6 +1667,12 @@ pub(crate) fn input_result(parameters: &Value, bridge: &BridgeServer) -> Result<
     if request.actions.is_empty() || request.actions.len() > 256 {
         bail!("input requires 1 through 256 actions");
     }
+    if let Some(seconds) = request.profile_seconds {
+        anyhow::ensure!(
+            (0.25..=10.).contains(&seconds),
+            "Use `rbx inp --profile 1 click PATH` with 0.25 through 10 seconds"
+        );
+    }
     if let Some(player) = request.player.as_deref() {
         wait_for_player_bridge(bridge, player, 8.0)?;
     }
@@ -1610,7 +1683,14 @@ pub(crate) fn input_result(parameters: &Value, bridge: &BridgeServer) -> Result<
     #[cfg(windows)]
     {
         let mut sent = false;
-        let use_os = os_input_preferred() && request.actions.iter().any(needs_window);
+        let use_os = os_input_preferred()
+            && !request.time_action
+            && request.profile_seconds.is_none()
+            && !request
+                .actions
+                .iter()
+                .any(|a| a.optional || a.actionable || a.alternatives.is_some())
+            && request.actions.iter().any(needs_window);
         let outcome = if use_os {
             os_input_result_at(&request, bridge, 0, &mut sent)
         } else {
@@ -1797,7 +1877,7 @@ fn os_input_result_at(
                     .context("wait-for action requires a GUI path")?;
                 let command = json!({
                     "type": "wait-for",
-                    "path": path,
+                    "path": path,"alternatives":action.alternatives,"actionable":action.actionable,
                     "ms": action.ms.unwrap_or(5_000).min(60_000),
                     "step": step_offset + index + 1,
                 });
@@ -1899,12 +1979,22 @@ fn virtual_input_result_at(
         );
     }
     let player = request.player.as_deref();
-    let commands = virtual_input_commands(
+    let mut commands = virtual_input_commands(
         &request.actions,
         step_offset,
         allow_strict,
         &mut |action, previous| action_position(action, bridge, player, previous),
     )?;
+    if request.time_action
+        && let Some(first) = commands.first_mut()
+    {
+        first["timed"] = json!(true);
+    }
+    if let Some(seconds) = request.profile_seconds
+        && let Some(first) = commands.first_mut()
+    {
+        first["profileSeconds"] = json!(seconds);
+    }
     *sent = true;
     let response = send_virtual_input(bridge, player, commands, None)?;
     let mut result = json!({
@@ -1920,6 +2010,11 @@ fn virtual_input_result_at(
         "keysObserved",
         "verifiedClicks",
         "unconfirmedClicks",
+        "matches",
+        "skipped",
+        "hits",
+        "profile",
+        "actionUnixMs",
         "coreGui",
     ] {
         if let Some(value) = response.get(key).filter(|value| !value.is_null()) {
@@ -1959,6 +2054,8 @@ mod tests {
             Some(json!({
                 "actions": 1,
                 "heldKeys": ["W"],
+                "actionUnixMs": 3000,
+                "profile": {"action":{"samples":12}},
                 "keysObserved": { "W": true },
                 "verifiedClicks": 1,
                 "window": "Client"
@@ -1972,6 +2069,8 @@ mod tests {
             }),
         );
         assert_eq!(merged["heldKeys"], json!(["W"]));
+        assert_eq!(merged["actionUnixMs"], 3000);
+        assert_eq!(merged["profile"]["action"]["samples"], 12);
         assert_eq!(merged["keysObserved"], json!({ "W": true }));
         assert_eq!(merged["verifiedClicks"], json!(3));
         assert_eq!(merged["unconfirmedClicks"], json!(1));
@@ -2075,6 +2174,9 @@ mod tests {
             ms: None,
             stick: Some("L".to_string()),
             trigger: None,
+            optional: false,
+            actionable: false,
+            alternatives: None,
             axis_x: Some(x),
             axis_y: Some(y),
             value: None,
@@ -2093,6 +2195,9 @@ mod tests {
             ms: None,
             stick: None,
             trigger: Some("R2".to_string()),
+            optional: false,
+            actionable: false,
+            alternatives: None,
             axis_x: None,
             axis_y: None,
             value: Some(value),

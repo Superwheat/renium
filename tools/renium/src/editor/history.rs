@@ -382,6 +382,16 @@ pub(crate) fn editor_revert(mut args: EditorRevertArgs) -> Result<()> {
         .path
         .as_ref()
         .map(|path| absolutize_under(&project_root, path));
+    if args.list || args.preview.is_some() || args.through.is_some() {
+        let result = sync_history::history_command(
+            &project_root,
+            &src_root,
+            args.preview.or(args.through.clone()).as_deref(),
+            args.through.is_some(),
+            args.limit.map_or(20, |n| n.get()),
+        )?;
+        return print_json_output(&result, false);
+    }
     if let Some(id) = &args.sync {
         if let Some(path) = requested_path.as_deref() {
             let relative = project_relative_path(&project_root, path)?;

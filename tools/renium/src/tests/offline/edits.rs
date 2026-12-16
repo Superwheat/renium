@@ -1516,6 +1516,40 @@ fn pushed_edits_reach_the_same_named_sibling_the_store_names() {
 }
 
 #[test]
+fn interrupted_move_recovery_reparents_before_pushing_the_destination() {
+    let source = store_path(&["ServerStorage", "Item"], &[1, 1]);
+    let target = store_path(&["Workspace", "Spare", "Item"], &[1, 1, 1]);
+    let message = crate::project::commands::move_verification(&source, &target, "editor:1");
+    let requests = message
+        .split("{\"args\":")
+        .skip(1)
+        .map(|s| {
+            serde_json::Deserializer::from_str(s)
+                .into_iter::<Value>()
+                .next()
+                .unwrap()
+                .unwrap()
+        })
+        .collect::<Vec<_>>();
+    let place = mock_place();
+    let check = requests[0][2].as_str().unwrap();
+    assert_eq!(
+        run_in(&place, check),
+        json!({"source":true,"destination":false})
+    );
+    assert_eq!(run_in(&place, requests[1][2].as_str().unwrap()), "moved");
+    assert_eq!(
+        run_in(&place, check),
+        json!({"source":false,"destination":true})
+    );
+    assert_eq!(
+        requests[2],
+        json!(["ps", "-s", "Workspace", "-i", "editor:1"])
+    );
+    assert_eq!(children_in(&place, "Vault"), "");
+}
+
+#[test]
 fn pushed_moves_take_the_same_named_sibling_the_store_names() {
     use crate::bytecode::add_batch::StudioPrep;
     use crate::project::commands::reparent_luau;

@@ -430,6 +430,21 @@ pub(crate) fn load_record(context: &BoundContext, key: &str) -> Result<Option<Pa
     Ok(Some(record))
 }
 
+pub(super) fn write_full_record(
+    context: &BoundContext,
+    key: &str,
+    record: &PairRecord,
+) -> Result<()> {
+    write_record(context, key, record)?;
+    let path = pull_state_path(Path::new(&context.root), key);
+    if let Err(error) = fs::remove_file(path)
+        && error.kind() != io::ErrorKind::NotFound
+    {
+        return Err(error.into());
+    }
+    Ok(())
+}
+
 pub(crate) fn write_record(context: &BoundContext, key: &str, record: &PairRecord) -> Result<()> {
     let path = record_path(context, key);
     let encoded = rmp_serde::to_vec(record).context("Failed to encode reconciliation state")?;

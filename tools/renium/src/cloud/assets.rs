@@ -13,6 +13,9 @@ use crate::cloud::{API_ROOT, CloudAuth, agent, read_response};
 use crate::studio::automation::studio_login::StudioLogin;
 use crate::studio::bridge::{BridgeServer, BridgeTarget};
 
+mod batch;
+pub(crate) use batch::{BatchOptions, prepare_batch};
+
 const MAX_UPLOAD_BYTES: u64 = 20 * 1024 * 1024;
 
 #[derive(Deserialize)]
@@ -59,6 +62,7 @@ struct ImageUpload {
     #[serde(default = "default_upload_wait")]
     wait_seconds: f64,
     via: Option<String>,
+    batch: Option<batch::Batch>,
 }
 
 fn default_store_scope() -> String {
@@ -514,13 +518,25 @@ impl<'a> UploadRoute<'a> {
     fn create(&self, boundary: &str, body: &[u8]) -> Result<Value, Failure> {
         let content_type = format!("multipart/form-data; boundary={boundary}");
         match self {
-            Self::OpenCloud(auth) => checked_response(
-                auth.apply(agent().post(&format!("{API_ROOT}/assets/v1/assets")))
-                    .set("Content-Type", &content_type)
-                    .send_bytes(body),
-                auth,
-                "image-upload",
-            ),
+            Self::OpenCloud(auth) => {
+                let mut attempt = 0;
+                loop {
+                    let result = auth
+                        .apply(agent().post(&format!("{API_ROOT}/assets/v1/assets")))
+                        .set("Content-Type", &content_type)
+                        .send_bytes(body);
+                    match &result {
+                        Err(ureq::Error::Status(429, limited)) if attempt < 3 => {
+                            thread::sleep(super::transport::backoff(
+                                attempt,
+                                limited.header("retry-after"),
+                            ));
+                            attempt += 1;
+                        }
+                        _ => break checked_response(result, auth, "image-upload"),
+                    }
+                }
+            }
             Self::Login(login) => login_answer(login.post(
                 &format!("{API_ROOT}/assets/user-auth/v1/assets"),
                 &content_type,
@@ -694,6 +710,12 @@ pub(crate) fn upload(
             "image-upload",
         )
     })?;
+    if let Some(batch) = &request.batch {
+        let route = UploadRoute::choose(&request, bridge)?;
+        return batch
+            .run(root, &route, request.wait_seconds)
+            .map_err(|e| failure("asset_batch", format!("{e:#}"), false, "iu --manifest FILE"));
+    }
     if request.images.is_empty() || request.images.len() > 20 {
         return Err(failure(
             "bad_req",
@@ -804,6 +826,17 @@ where
                     "uri": asset_id_text.map(|id| format!("rbxassetid://{id}")),
                     "operation": operation,
                 });
+                if entry["operation"]["done"] == false
+                    && let Some(id) = entry["operation"]
+                        .get("operationId")
+                        .and_then(Value::as_str)
+                        .or_else(|| {
+                            operation_path(&entry["operation"])
+                                .map(|p| p.trim_start_matches("operations/"))
+                        })
+                {
+                    entry["next"] = json!(format!("rbx oc asset operation {id} --wait"));
+                }
                 if total > 1 {
                     entry["ok"] = Value::Bool(true);
                 }

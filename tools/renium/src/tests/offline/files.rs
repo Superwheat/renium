@@ -959,4 +959,6 @@ fn export_place_writes_asset_ids_in_the_form_studio_reads() {
         .text(&["cmp", &place, "--full", "--all", "--project", &project])
         .ok();
     assert_eq!(compared["differences"], json!([]));
+    let folder = fx.text(&["cmp", &place, &root, "--full", "--all"]).ok();
+    assert_eq!(folder, compared);
 }

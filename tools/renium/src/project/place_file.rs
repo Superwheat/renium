@@ -544,6 +544,9 @@ impl PlaceScripts {
     /// read for them alone: every instance by its name and class, and each
     /// script with its Source.
     pub(super) fn of_file(path: &Path) -> Result<Self> {
+        if path.is_dir() {
+            return Ok(Self::of_dom(&project_dom(path)?));
+        }
         if !path.is_file() {
             bail!("Place file does not exist: {}", path.display());
         }
@@ -659,11 +662,186 @@ fn difference_value(
     Value::Object(value)
 }
 
+fn project_dom(root: &Path) -> Result<RbxWeakDom> {
+    let loaded = config::load_project(None, Some(root))?;
+    let projection = config::stage_project(&loaded)?;
+    Ok(build_rbx_place(
+        projection.root(),
+        projected_services(projection.root())?,
+        None,
+        false,
+        false,
+        false,
+    )?
+    .dom)
+}
+
+fn side(path: &Path) -> Value {
+    let identity = if path.is_dir() {
+        config::load_project(None, Some(path))
+            .ok()
+            .and_then(|p| crate::cloud::command::discover_identity(Some(&p.path), None, None).ok())
+    } else if path.extension().is_some_and(|ext| ext == "jsonc") {
+        crate::cloud::command::discover_identity(Some(path), None, None).ok()
+    } else {
+        None
+    };
+    let version = path
+        .file_stem()
+        .and_then(|n| n.to_str())
+        .and_then(|n| n.rsplit_once("-v"))
+        .and_then(|(_, v)| v.parse::<u64>().ok());
+    json!({"path":path,"placeId":identity.and_then(|i|i.place_id),"universeId":identity.and_then(|i|i.game_id),"version":version,"versionSource":version.map(|_|"filename")})
+}
+
+fn snapshot_side(path: &Path, label: Option<&str>) -> Result<Value> {
+    let mut side = side(path);
+    if let Some(label) = label {
+        let (place,version)=label.split_once(':').and_then(|(p,v)|Some((p.parse::<u64>().ok()?,v.parse::<u64>().ok()?)))
+            .filter(|(p,v)|*p>0 && *v>0).context("Run `rbx cmp A B --full --path PATH --source-version ID:VERSION --target-version ID:VERSION`")?;
+        anyhow::ensure!(
+            side["placeId"].is_null() || side["placeId"] == place,
+            "Place ID conflicts with the project. Check `rbx cmp --help`"
+        );
+        side["placeId"] = json!(place);
+        side["version"] = json!(version);
+        side["versionSource"] = json!("argument");
+    }
+    Ok(side)
+}
+
+fn script_path(root: &Path, relative: &Path) -> Result<std::path::PathBuf> {
+    anyhow::ensure!(
+        crate::automation::reconcile::is_source_path(relative)
+            && relative
+                .components()
+                .all(|c| matches!(c, std::path::Component::Normal(_)))
+            && !relative.to_string_lossy().contains(':'),
+        "Use project-relative .luau or .lua paths with `rbx cmp --scripts`"
+    );
+    let mut path = root.to_path_buf();
+    for component in relative.components() {
+        path.push(component);
+        anyhow::ensure!(
+            !path.is_symlink(),
+            "Check linked script path {} with `rbx cmp --scripts`",
+            relative.display()
+        );
+        if path.try_exists()? {
+            anyhow::ensure!(
+                std::fs::canonicalize(&path)?.starts_with(root),
+                "Script path leaves its project: {}",
+                relative.display()
+            );
+        }
+    }
+    Ok(path)
+}
+
+fn selected_scripts(
+    left: &Path,
+    right: &Path,
+    files: &[std::path::PathBuf],
+    copy: bool,
+) -> Result<Value> {
+    use crate::system::files::{atomic_write_file, sha256_hex};
+    let root = |dir: &Path| -> Result<_> {
+        let loaded = config::load_project(None, Some(dir))?;
+        let canonical = std::fs::canonicalize(dir)?;
+        anyhow::ensure!(
+            std::fs::canonicalize(loaded.root)? == canonical,
+            "Use a Renium project root with `rbx cmp --scripts`"
+        );
+        Ok((canonical, loaded.project.source_root))
+    };
+    let ((a, source_root), (b, target_root)) = (root(left)?, root(right)?);
+    let mut entries = Vec::new();
+    let mut writes = Vec::new();
+    for path in files.iter().collect::<BTreeSet<_>>() {
+        let read = |path: &Path| -> Result<_> {
+            Ok(if path.try_exists()? {
+                Some(std::fs::read(path)?)
+            } else {
+                None
+            })
+        };
+        let source = read(&script_path(&a, path)?)?;
+        let inside = path.strip_prefix(&source_root).with_context(|| {
+            format!(
+                "Run `rbx cmp --scripts` with a script under {}",
+                source_root.display()
+            )
+        })?;
+        let target = script_path(&b, &target_root.join(inside))?;
+        let current = read(&target)?;
+        let status = match (&source, &current) {
+            (None, _) => "missing",
+            (_, None) => "added",
+            (Some(one), Some(other)) if one == other => "same",
+            _ => "changed",
+        };
+        entries.push(json!({"path":path,"status":status,"sourceHash":source.as_deref().map(sha256_hex),"targetHash":current.as_deref().map(sha256_hex)}));
+        if copy && status != "same" {
+            writes.push((
+                target,
+                source.with_context(|| {
+                    format!(
+                        "Missing {}. Inspect with `rbx cmp --scripts` before copying",
+                        path.display()
+                    )
+                })?,
+                current,
+            ));
+        }
+    }
+    for (target, bytes, previous) in &writes {
+        anyhow::ensure!(
+            if let Some(before) = previous {
+                std::fs::read(target)? == *before
+            } else {
+                !target.try_exists()?
+            },
+            "Target changed. Rerun `rbx cmp --scripts`"
+        );
+        std::fs::create_dir_all(target.parent().unwrap())?;
+        atomic_write_file(target, bytes)?;
+        anyhow::ensure!(
+            std::fs::read(target)? == *bytes,
+            "Copy verification failed. Run `rbx cmp --scripts`"
+        );
+    }
+    Ok(
+        json!({"source":side(left),"target":side(right),"scripts":entries,"copiedAndVerified":writes.len()}),
+    )
+}
+
+#[test]
+fn transfer_only_accepts_project_relative_scripts() {
+    for p in [
+        "../other.lua",
+        "renium.project.jsonc",
+        "/src/A.luau",
+        "C:/A.luau",
+    ] {
+        assert!(script_path(Path::new("."), Path::new(p)).is_err());
+    }
+}
+
 pub(crate) fn compare_place(mut args: ComparePlaceArgs, project: Option<&Path>) -> Result<()> {
     let started = std::time::Instant::now();
     if args.against.is_none() {
         args.against = args.other.take();
     }
+    if !args.scripts.is_empty() {
+        let target = args
+            .against
+            .as_deref()
+            .context("Run `rbx cmp SOURCE_DIR TARGET_DIR --scripts FILE...`")?;
+        let result = selected_scripts(&args.input, target, &args.scripts, args.copy)?;
+        return print_json_output(&result, args.pretty);
+    }
+    let folder = args.against.take_if(|path| path.is_dir());
+    let project = folder.as_deref().or(project);
     if !args.full {
         return compare_scripts(&args, project, started);
     }
@@ -671,7 +849,11 @@ pub(crate) fn compare_place(mut args: ComparePlaceArgs, project: Option<&Path>) 
     // Omit them during decoding instead of allocating then dropping them.
     let read = |path: &Path| -> Result<RbxWeakDom> {
         let read = std::time::Instant::now();
-        let dom = RbxPlaceFormat::from_path(path)?.read_for_comparison(path)?;
+        let dom = if path.is_dir() {
+            project_dom(path)?
+        } else {
+            RbxPlaceFormat::from_path(path)?.read_for_comparison(path)?
+        };
         // The file's bytes and what they unpacked to go back to the system.
         crate::daemon::memory::release_between_phases();
         crate::app::output::log_global(
@@ -774,6 +956,12 @@ pub(crate) fn compare_place(mut args: ComparePlaceArgs, project: Option<&Path>) 
     }
     result["input"] = json!(args.input);
     result["target"] = json!(project_path);
+    if !args.path.is_empty() {
+        result["sides"] = json!([
+            snapshot_side(&args.input, args.source_version.as_deref())?,
+            snapshot_side(&project_path, args.target_version.as_deref())?
+        ]);
+    }
     result["targetKind"] = json!(if args.against.is_some() {
         "place"
     } else {

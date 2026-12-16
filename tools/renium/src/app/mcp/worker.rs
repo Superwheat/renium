@@ -52,6 +52,7 @@ pub(super) struct Worker {
     stdout_rx: Receiver<PipeMessage>,
     stderr_rx: Receiver<PipeMessage>,
     seq: u64,
+    pub(super) version: Option<String>,
     alive: bool,
 }
 
@@ -69,6 +70,7 @@ impl Worker {
             .env("RENIUM_AGENT_CLI", "1")
             .env("RENIUM_VIA_MCP", "1")
             .env(WORKER_TOKEN_ENV, &token)
+            .env("RENIUM_MCP_VERSION_FRAME", "1")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -103,6 +105,7 @@ impl Worker {
             stdout_rx,
             stderr_rx,
             seq: 0,
+            version: None,
             alive: true,
         })
     }
@@ -166,7 +169,11 @@ impl Worker {
                     meta: err_meta,
                 },
             ) => {
-                let Some(ok) = parse_stdout_meta(&out_meta, seq) else {
+                let (meta, version) = out_meta
+                    .split_once('@')
+                    .map_or((out_meta.as_str(), None), |(m, v)| (m, Some(v.to_owned())));
+                self.version = version;
+                let Some(ok) = parse_stdout_meta(meta, seq) else {
                     self.terminate();
                     return Step {
                         text: join_output(&out_text, &err_text),
@@ -456,6 +463,11 @@ pub(crate) fn run_worker() -> Result<()> {
     crate::studio::audio::keep_standard_handles_private();
     let token =
         std::env::var(WORKER_TOKEN_ENV).context("mcp-worker must be started by `rbx mcp`")?;
+    let version = if std::env::var_os("RENIUM_MCP_VERSION_FRAME").is_some() {
+        format!("@{}", crate::app::build::VERSION)
+    } else {
+        String::new()
+    };
     let out_marker = stdout_marker(&token);
     let err_marker = stderr_marker(&token);
     let mut session = crate::WorkerSession::new();
@@ -483,7 +495,7 @@ pub(crate) fn run_worker() -> Result<()> {
         {
             let mut stdout = io::stdout().lock();
             let _ = stdout.flush();
-            let _ = writeln!(stdout, "{out_marker}{}:{code}", request.seq);
+            let _ = writeln!(stdout, "{out_marker}{}:{code}{version}", request.seq);
             let _ = stdout.flush();
         }
         {

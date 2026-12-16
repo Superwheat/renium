@@ -62,7 +62,7 @@ pub(crate) fn wait_for_launched_studio(
             );
             return Ok(());
         }
-        let diagnosis = crate::studio::diagnosis::diagnose(&clients, root);
+        let diagnosis = crate::studio::diagnosis::diagnose_pid(&clients, root, Some(pid));
         let verdict = diagnosis["verdict"].as_str().unwrap_or_default();
         let listed = |key: &str| {
             diagnosis[key]
@@ -78,6 +78,15 @@ pub(crate) fn wait_for_launched_studio(
             if empty_probes >= 2 {
                 bail!("Studio (pid {pid}) exited before it connected. {verdict}");
             }
+        }
+        if let Some(reason) = diagnosis["panelBlock"].as_str() {
+            bail!("{reason} Check the connection with `rbx ro --check`");
+        }
+        if diagnosis["lastProgress"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("Team Create disconnected"))
+        {
+            bail!("{verdict} Reconnect the place in Studio, then run `rbx ro --check`");
         }
         if listed("openFailures") || listed("startupHangs") {
             bail!("Studio (pid {pid}) could not open the place. {verdict}");
@@ -109,7 +118,7 @@ pub(crate) struct StudioReopenArgs {
     )]
     file: Option<PathBuf>,
     #[arg(help = "Report what would open and why without launching", long)]
-    check: bool,
+    pub(crate) check: bool,
     #[arg(
         help = "Return right after the launch instead of waiting for the place to connect",
         long
@@ -165,6 +174,20 @@ pub(crate) struct MultiEditArgs {
 
 #[derive(Args)]
 pub(crate) struct InputArgs {
+    #[arg(
+        long,
+        value_name = "SECONDS",
+        help = "Sample render frames before and after the first input (0.25 to 10 seconds per phase)"
+    )]
+    profile: Option<f64>,
+    #[arg(
+        long,
+        value_name = "0,100,250,600",
+        help = "Record input and return a contact sheet at the requested offsets"
+    )]
+    frames_ms: Option<String>,
+    #[arg(long, value_name = "PATH", help = "Capture the client if input fails")]
+    failure_shot: Option<PathBuf>,
     #[arg(short = 'p', long)]
     player: Option<String>,
     #[arg(
@@ -216,7 +239,9 @@ pub(crate) struct PlaceReorderArgs {
 
 #[derive(Args)]
 pub(crate) struct ImageUploadArgs {
-    #[arg(required = true, num_args = 1..)]
+    #[command(flatten)]
+    batch: cloud::assets::BatchOptions,
+    #[arg(required_unless_present_any=["manifest","audit","clean","replace","verify"], num_args = 1..)]
     images: Vec<String>,
     #[arg(long)]
     user: Option<u64>,
@@ -528,19 +553,18 @@ pub(crate) fn target_name(target: &Value) -> String {
 fn open_check_text(result: &Value) -> String {
     let named = target_name(&result["target"]);
     let reason = result["reason"].as_str().unwrap_or_default();
-    format!(
-        "Would open {named} ({reason}){}",
-        offline_check_line(result)
-    )
+    format!("Would open {named} ({reason}){}", open_status_line(result))
 }
 
-/// The line a check answered with no daemon running adds: it looked at no
-/// open Studio, which a real open may reuse or adopt.
-pub(crate) fn offline_check_line(answer: &Value) -> &'static str {
-    if answer["daemon"] == false {
-        "\nNo daemon is running, so no open Studio was considered; a real open may reuse or adopt one."
+pub(crate) fn open_status_line(answer: &Value) -> &'static str {
+    if answer["connected"] == true {
+        "\nAlready open and connected."
+    } else if answer["alreadyOpen"] == true {
+        "\nStudio is open or starting. It is not connected yet. Check `rbx status`."
+    } else if answer["daemon"] == false {
+        "\nNo matching Studio detected. No daemon is running."
     } else {
-        ""
+        "\nNo matching Studio detected or connected."
     }
 }
 
@@ -701,13 +725,13 @@ fn action(name: &str) -> &'static str {
         "up" | "mouse-up" => "mouse-up",
         "right-down" => "mouse-down",
         "right-up" => "mouse-up",
-        "click" => "click",
+        "click" | "click-if-visible" => "click",
         "right" | "right-click" => "click",
         "drag" | "right-drag" => "drag",
         "scroll-up" | "su" => "scroll-up",
         "scroll-down" | "sd" => "scroll-down",
         "wait" => "wait",
-        "wait-for" | "wf" => "wait-for",
+        "wait-for" | "wf" | "wait-clickable" | "wait-any" => "wait-for",
         "hold" => "hold",
         "stick" => "stick",
         "trigger" => "trigger",
@@ -772,6 +796,15 @@ fn wait_milliseconds(value: &str) -> Result<u64> {
     Ok(milliseconds.round() as u64)
 }
 
+fn gui_wait_milliseconds(token: &str) -> Option<u64> {
+    match token.trim().parse::<f64>() {
+        Ok(n) if n.is_finite() && n >= 0. => {
+            Some(if n <= 60. { n * 1000. } else { n }.round() as u64)
+        }
+        _ => wait_milliseconds(token).ok(),
+    }
+}
+
 fn input_actions(tokens: &[String]) -> Result<Vec<Value>> {
     let mut actions = Vec::new();
     let mut index = 0;
@@ -787,7 +820,7 @@ fn input_actions(tokens: &[String]) -> Result<Vec<Value>> {
                 );
             }
             bail!(
-                "Unknown input action '{command}'. Valid actions: click, right-click, move (hover), down, up, drag, scroll-up, scroll-down, key, key-down (kd), key-up (ku), hold, text, wait, wait-for, press, dismiss, stick, trigger"
+                "Unknown input action '{command}'. Valid actions: click, click-if-visible, right-click, move (hover), down, up, right-down, right-up, drag, right-drag, scroll-up, scroll-down, key, key-down (kd), key-up (ku), hold, text, wait, wait-for, wait-any, wait-clickable, press, dismiss, stick, trigger"
             );
         }
         if kind == "dismiss" {
@@ -880,11 +913,30 @@ fn input_actions(tokens: &[String]) -> Result<Vec<Value>> {
             entry.insert("action".to_string(), json!(kind));
             entry.insert("path".to_string(), json!(value));
             index += 2;
+            if command == "wait-clickable" {
+                entry.insert("actionable".into(), json!(true));
+            }
+            if command == "wait-any" {
+                let alternatives = value.split('|').map(str::trim).collect::<Vec<_>>();
+                anyhow::ensure!(
+                    (2..=12).contains(&alternatives.len())
+                        && alternatives.iter().all(|s| !s.is_empty()),
+                    "Use `rbx inp wait-any 'A|B' 5s` (2 to 12 paths)"
+                );
+                entry.insert("alternatives".into(), json!(alternatives));
+            }
             let ms = if let Some(parsed) = tokens
                 .get(index)
                 .filter(|token| action(token).is_empty())
-                .and_then(|token| wait_milliseconds(token).ok())
+                .and_then(|token| gui_wait_milliseconds(token))
             {
+                let token = &tokens[index];
+                if parsed > 60_000 {
+                    entry.insert(
+                        "warning".into(),
+                        json!(format!("{token} capped at 60000ms")),
+                    );
+                }
                 index += 1;
                 parsed
             } else {
@@ -896,6 +948,13 @@ fn input_actions(tokens: &[String]) -> Result<Vec<Value>> {
         }
         let mut entry = Map::new();
         entry.insert("action".to_string(), json!(kind));
+        if command == "click-if-visible" {
+            anyhow::ensure!(
+                point(value).is_none(),
+                "Use `rbx inp click-if-visible PATH`"
+            );
+            entry.insert("optional".into(), json!(true));
+        }
         let mut consumed = 2usize;
         match kind {
             "key-down" | "key-up" | "key-press" => {
@@ -943,6 +1002,9 @@ fn input_actions(tokens: &[String]) -> Result<Vec<Value>> {
 /// reads the same as the option-first order.
 #[derive(Default, PartialEq, Debug)]
 struct TrailingInputOptions {
+    profile: Option<f64>,
+    frames_ms: Option<String>,
+    failure_shot: Option<PathBuf>,
     actions: Vec<String>,
     player: Option<String>,
     result: Option<String>,
@@ -957,12 +1019,25 @@ fn lift_trailing_input_options(tokens: &[String]) -> Result<TrailingInputOptions
     let mut lifted = TrailingInputOptions::default();
     let mut iter = tokens.iter();
     while let Some(token) = iter.next() {
+        let (flag, inline) = token
+            .split_once('=')
+            .map_or((token.as_str(), None), |(key, value)| (key, Some(value)));
         let mut value = || {
-            iter.next()
-                .cloned()
-                .with_context(|| format!("{token} needs a value"))
+            inline
+                .map(str::to_owned)
+                .or_else(|| iter.next().cloned())
+                .with_context(|| format!("{flag} needs a value"))
         };
-        match token.as_str() {
+        match flag {
+            "--failure-shot" => lifted.failure_shot = Some(value()?.into()),
+            "--frames-ms" => lifted.frames_ms = Some(value()?),
+            "--profile" => {
+                lifted.profile = Some(
+                    value()?
+                        .parse()
+                        .context("Use `rbx inp click PATH --profile 1`")?,
+                )
+            }
             "--result" => lifted.result = Some(value()?),
             "--player" | "-p" => lifted.player = Some(value()?),
             "--shot" => lifted.shot = Some(PathBuf::from(value()?)),
@@ -976,26 +1051,105 @@ fn lift_trailing_input_options(tokens: &[String]) -> Result<TrailingInputOptions
             }
             "--bridge-ports" | "-P" => lifted.ports = Some(value()?),
             "--project" => lifted.project = Some(PathBuf::from(value()?)),
-            _ if token.starts_with("--place=") => {
-                lifted.place = Some(token["--place=".len()..].to_string());
-            }
-            _ if token.starts_with("--shot=") => {
-                lifted.shot = Some(PathBuf::from(&token["--shot=".len()..]));
-            }
-            _ if token.starts_with("--player=") => {
-                lifted.player = Some(token["--player=".len()..].to_string());
-            }
-            _ if token.starts_with("--result=") => {
-                lifted.result = Some(token["--result=".len()..].to_string());
-            }
             _ => lifted.actions.push(token.clone()),
         }
     }
     Ok(lifted)
 }
 
+fn frame_offsets(times: &str) -> Result<Vec<u64>> {
+    const USAGE: &str =
+        "Use `rbx inp --frames-ms 0,100,250,600 click PATH` (at most 12 offsets within 60 seconds)";
+    let offsets = times
+        .split(',')
+        .map(|s| s.trim().parse::<u64>())
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| anyhow::anyhow!(USAGE))?;
+    anyhow::ensure!(
+        (1..=12).contains(&offsets.len()) && offsets.iter().all(|ms| *ms <= 60_000),
+        USAGE
+    );
+    Ok(offsets)
+}
+
+fn record_input(
+    times: &str,
+    project: Option<&Path>,
+    player: Option<&str>,
+    dispatch: impl FnOnce() -> Result<Value>,
+) -> Result<Value> {
+    let offsets = frame_offsets(times)?;
+    let last = offsets.iter().max().copied().unwrap_or_default();
+    let started = Instant::now();
+    let recording = daemon_result(
+        op::RECORD_START,
+        project,
+        json!({"player":player,"client":true,"fps":60,"audio":false,"maxSeconds":120,"directory":std::env::current_dir()?}),
+        false,
+        None,
+    )?;
+    let id = recording["recordingId"]
+        .as_str()
+        .context("Missing recording ID. Run `rbx re`")?;
+    let action = Instant::now();
+    let outcome = dispatch();
+    if let Ok(result) = &outcome
+        && let Some(sent) = result["actionUnixMs"].as_u64()
+    {
+        let elapsed = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .saturating_sub(Duration::from_millis(sent));
+        thread::sleep(Duration::from_millis(last + 50).saturating_sub(elapsed));
+    }
+    let end = Instant::now();
+    let video =
+        crate::daemon::try_daemon_control_request(op::RECORD_END, json!({"recordingId":id}))?
+            .context("Recording ended before review. Use `rbx rf FILE`")?;
+    let mut result = outcome?;
+    let file = video["path"]
+        .as_str()
+        .context("Recording has no path. Check `rbx rf --help`")?;
+    let review = Instant::now();
+    let start = recording["startedUnixMs"]
+        .as_u64()
+        .context("Missing start time. Use `rbx rf FILE`")?;
+    let at = result
+        .as_object_mut()
+        .and_then(|r| r.remove("actionUnixMs"))
+        .and_then(|t| t.as_u64())
+        .with_context(|| {
+            format!("No input was sent. Review the recording with `rbx rf \"{file}\"`")
+        })?
+        .saturating_sub(start);
+    let sample = offsets.iter().map(|delay| at + delay).collect::<Vec<_>>();
+    let mut sheet = crate::studio::automation::recording_review::review_selected(
+        Path::new(file),
+        None,
+        None,
+        None,
+        &[],
+        &sample,
+    )?;
+    for frame in sheet["frames"].as_array_mut().into_iter().flatten() {
+        frame["relativeMs"] = json!(frame["timestampMs"].as_i64().unwrap_or_default() - at as i64);
+    }
+    sheet["actionMs"] = json!(at);
+    sheet["requestedMs"] = json!(offsets);
+    sheet["phasesMs"] = json!({"start":action.duration_since(started).as_millis(),"actionsAndCapture":end.duration_since(action).as_millis(),"encode":review.duration_since(end).as_millis(),"review":review.elapsed().as_millis()});
+    if let Some(warning) = video.get("frameCapWarning") {
+        result["frameCapWarning"] = warning.clone();
+    }
+    sheet["video"] = json!(file);
+    result["framesReview"] = sheet;
+    Ok(result)
+}
+
 pub(crate) fn input(mut args: InputArgs, project: Option<&Path>) -> Result<()> {
     let lifted = lift_trailing_input_options(&args.actions)?;
+    args.profile = lifted.profile.or(args.profile);
+    args.failure_shot = lifted.failure_shot.or(args.failure_shot);
+    args.frames_ms = lifted.frames_ms.or(args.frames_ms);
     args.player = lifted.player.or(args.player);
     args.result = lifted.result.or(args.result);
     args.shot = lifted.shot.or(args.shot);
@@ -1010,17 +1164,59 @@ pub(crate) fn input(mut args: InputArgs, project: Option<&Path>) -> Result<()> {
     }
     let project = lifted.project.as_deref().or(project);
     // Without actions the call only looks: `inp -p 1 --shot out.png`.
-    let mut result = if lifted.actions.is_empty() {
-        json!({ "ok": true, "actions": 0 })
-    } else {
+    let mut actions = input_actions(&lifted.actions)?;
+    anyhow::ensure!(
+        (args.profile.is_none() && args.frames_ms.is_none())
+            || actions
+                .iter()
+                .any(|a| !matches!(a["action"].as_str(), Some("wait" | "wait-for"))),
+        "Add an action, such as `rbx inp click PATH --frames-ms 0,250`"
+    );
+    let warnings = actions
+        .iter_mut()
+        .filter_map(|a| a.as_object_mut()?.remove("warning"))
+        .collect::<Vec<_>>();
+    let dispatch = || -> Result<Value> {
+        if actions.is_empty() {
+            return Ok(json!({"ok":true,"actions":0}));
+        }
         daemon_result(
             op::INPUT,
             project,
-            json!({ "player": args.player, "actions": input_actions(&lifted.actions)? }),
+            json!({"player":args.player,"actions":actions,"profileSeconds":args.profile,"timeAction":args.frames_ms.is_some()}),
             false,
             Some(&args.bridge),
-        )?
+        )
     };
+    let input = if let Some(times) = args.frames_ms.as_deref() {
+        record_input(times, project, args.player.as_deref(), dispatch)
+    } else {
+        dispatch()
+    };
+    let mut result = match input {
+        Ok(v) => v,
+        Err(e) if args.failure_shot.is_some() => json!({"ok":false,"error":format!("{e:#}")}),
+        Err(e) if !warnings.is_empty() => bail!("{e:#}. {}", warnings[0]),
+        Err(e) => return Err(e),
+    };
+    if !warnings.is_empty() {
+        result["warnings"] = json!(warnings);
+    }
+    if result["ok"] == false
+        && let Some(path) = &args.failure_shot
+    {
+        let output = crate::studio::automation::absolute_from_cwd(path.clone());
+        result["shot"] = daemon_result(
+            op::SHOT,
+            project,
+            json!({"output":output,"player":args.player,"client":true}),
+            false,
+            Some(&args.bridge),
+        )
+        .unwrap_or_else(|e| json!({"error":format!("{e:#}")}));
+        app::output::print_json_output(&result, false)?;
+        return Err(crate::app::output::ReportedFailure.into());
+    }
     let mut requested_shot = None;
     // The follow-ups run on the same client once the actions are in, so one
     // call covers "act, then look": a typed observation and a screenshot.
@@ -1117,7 +1313,7 @@ pub(crate) fn image_upload(args: ImageUploadArgs, project: Option<&Path>) -> Res
     }
     let keyed =
         !args.login && cloud::assets::has_credential(&args.key_env, args.oauth_env.as_deref());
-    let parameters = json!({
+    let mut parameters = json!({
         "images": args.images,
         "userId": args.user,
         "groupId": args.group,
@@ -1128,7 +1324,13 @@ pub(crate) fn image_upload(args: ImageUploadArgs, project: Option<&Path>) -> Res
         "waitSeconds": args.upload_wait_seconds,
         "via": upload_route(args.login, args.open_cloud, keyed),
     });
-    let named_creator = args.user.is_some() || args.group.is_some();
+    if args.batch.enabled() {
+        let loaded = config::load_project(daemon_project_root(project), None)?;
+        if let Some(result) = cloud::assets::prepare_batch(&loaded, &args.batch, &mut parameters)? {
+            return app::output::print_json_output(&result, false);
+        }
+    }
+    let named_creator = args.user.is_some() || args.group.is_some() || args.batch.enabled();
     if named_creator && keyed {
         let project = daemon_project_root(project);
         let root = config::try_load_project(project, None)?
@@ -1160,6 +1362,57 @@ fn upload_route(login: bool, open_cloud: bool, keyed: bool) -> Option<&'static s
 #[cfg(test)]
 mod open_check_tests {
     use super::*;
+
+    #[test]
+    fn input_waits_keep_units_and_alternatives() {
+        let words = |s: &str| {
+            s.split_ascii_whitespace()
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        };
+        let lifted=lift_trailing_input_options(&words("wait-for A 15 wait-any A|B 300ms wait-clickable B 90s click-if-visible B --frames-ms 0,250 --profile 1")).unwrap();
+        let actions = input_actions(&lifted.actions).unwrap();
+        assert_eq!(actions[0]["ms"], 15_000);
+        assert!(actions[0].get("warning").is_none());
+        assert_eq!(actions[1]["alternatives"], json!(["A", "B"]));
+        assert_eq!(actions[1]["ms"], 300);
+        assert_eq!(actions[2]["actionable"], true);
+        assert_eq!(actions[2]["ms"], 60000);
+        assert_eq!(actions[3]["optional"], true);
+        assert_eq!(lifted.frames_ms.as_deref(), Some("0,250"));
+        assert_eq!(lifted.profile, Some(1.));
+        let options = lift_trailing_input_options(&words(
+            "click X --frames-ms=0,250 --profile=1 --failure-shot=F",
+        ))
+        .unwrap();
+        assert_eq!(options.actions, ["click", "X"]);
+        assert_eq!(options.frames_ms, lifted.frames_ms);
+        assert_eq!(options.profile, lifted.profile);
+        assert_eq!(options.failure_shot, Some("F".into()));
+        assert!(
+            frame_offsets("0,100ms")
+                .unwrap_err()
+                .to_string()
+                .contains("rbx inp --frames-ms")
+        );
+        for (duration, ms) in [
+            ("5.0", 5000),
+            ("5", 5000),
+            ("60.0", 60000),
+            ("61", 61),
+            ("61.5", 62),
+            ("5ms", 5),
+        ] {
+            let actions = input_actions(&words(&format!("wait-for X {duration}"))).unwrap();
+            assert_eq!(actions[0]["ms"], ms);
+        }
+        let usage = input_actions(&words("no-such-action"))
+            .unwrap_err()
+            .to_string();
+        for action in ["wait-any", "wait-clickable", "click-if-visible"] {
+            assert!(usage.contains(action));
+        }
+    }
 
     #[test]
     fn ro_asks_for_the_given_file_or_place_else_the_place_pin() {
@@ -1282,9 +1535,17 @@ mod open_check_tests {
         )
         .unwrap();
         crate::daemon::TEST_DAEMON.set(None);
+        assert!(
+            open_status_line(&json!({"alreadyOpen":true,"connected":true}))
+                .contains("and connected")
+        );
+        assert!(
+            open_status_line(&json!({"alreadyOpen":true,"connected":false}))
+                .contains("not connected")
+        );
         assert_eq!(
             open_check_text(&offline),
-            "Would open place 5 of universe 77 (live sync)\nNo daemon is running, so no open Studio was considered; a real open may reuse or adopt one."
+            "Would open place 5 of universe 77 (live sync)\nNo matching Studio detected. No daemon is running."
         );
         assert_eq!(offline["daemon"], false);
         assert_eq!(

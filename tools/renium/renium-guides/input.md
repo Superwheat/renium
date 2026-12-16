@@ -6,6 +6,7 @@ Use runtime input only when the requested check needs interaction. For a saved U
 rbx ui -p 1
 rbx pr "Shop.BuyButton" -p 1
 rbx ty "hello" --path "Chat.Box" --enter -p 1
+rbx inp -p 1 move Shop.BuyButton
 rbx inp -p 1 click 450,323
 rbx inp -p 1 key E
 rbx inp -p 1 hold W 700            # holds up to 60 s
@@ -31,3 +32,11 @@ A gamepad works on a Windows Play client (`-p N`). Its buttons go through the ke
 rbx inp -p 1 key DPadDown wait 200 key ButtonA
 rbx inp -p 1 stick L 0,1 wait 500 stick L 0,0
 ```
+
+## Choose a visible target
+
+`rbx ui --path Shop --depth 3 --include visibility,layout,canvas,overlaps,label` includes hidden and noninteractive objects, clipping, display order, grid dimensions, canvas and window sizes, and center overlaps. `--hierarchy` includes the full PlayerGui. Use `Shop.Row[2].Buy` for duplicate names or `Shop::Buy` for one visible control with that label. A failed path lists the resolved parent and nearby ordinal names.
+
+`wait-for PATH [5s|300ms]` accepts explicit units. A bare number up to 60 is seconds (`5` and `5.0` both mean five seconds), a larger one is milliseconds, and the maximum is 60 seconds. `wait-any 'Menu.Play|Menu.Resume' 5s` returns the matched path. `wait-clickable Menu.Play 5s` also checks the hit test. `click-if-visible Popup::Close` reports absent and hidden targets in `skipped`, including duplicate matches that are all hidden. Multiple visible matches still need disambiguation. Label clicks wait for motion to settle. `rbx inp move Menu.Play click Menu.Play --failure-shot miss.png` captures failures. Coordinate clicks and moves include `hits` with the top GUI path or false.
+
+`rbx inp click Menu.Play --profile 1` samples a baseline, input window and steady state, each one second, including graphics settings, sample counts, FPS and frame times. Use a profiler capture for a deeper investigation. `rbx inp click Menu.Play --frames-ms 0,100,250,600` records the interaction and returns the sampled times and contact sheet. Timing and profiling begin at the first input after leading waits. Use integer milliseconds without suffixes. Trailing options also accept `=`, as in `rbx inp -p 1 key ButtonA --frames-ms=0,250 --profile=1 --failure-shot=miss.png` on Windows.

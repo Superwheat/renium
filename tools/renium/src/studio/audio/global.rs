@@ -98,6 +98,74 @@ pub(crate) fn resume() -> Result<()> {
     Ok(())
 }
 
+fn status_report(mut snapshot: Snapshot, action: Action) -> Result<Value> {
+    let mut waiting = snapshot.processes.is_empty();
+    for process in &mut snapshot.processes {
+        let status = &mut process.status;
+        if action == Action::Status
+            && status.output_buffers == 0
+            && status.error.as_ref().is_some_and(|s| {
+                s.contains("Windows audio client is not initialized")
+                    || s.contains("No supported Studio output stream was found")
+            })
+        {
+            status.error = None;
+            waiting = true;
+        }
+        waiting |= status.sessions == 0 && status.output_buffers == 0;
+    }
+    let errors: Vec<_> = snapshot
+        .processes
+        .iter()
+        .filter_map(|p| {
+            p.status
+                .error
+                .as_ref()
+                .map(|e| format!("PID {}: {e}", p.pid))
+        })
+        .collect();
+    if action != Action::Status && !errors.is_empty() {
+        bail!(
+            "Global Studio audio mode was saved, but some windows could not apply it: {}. Check `rbx audio status --global`",
+            errors.join("; ")
+        );
+    }
+    let mut value = json!({"scope":"global","mode":snapshot.mode,"ok":errors.is_empty(),"processes":snapshot.processes});
+    if waiting && errors.is_empty() {
+        value["note"] = json!(
+            "Waiting for a Studio audio stream. Run `rbx audio status --global` once sound plays."
+        );
+    }
+    Ok(value)
+}
+
+#[test]
+fn no_stream_is_idle_but_other_failures_remain_visible() {
+    let snapshot = |error: &str| Snapshot {
+        processes: vec![Process {
+            pid: 42,
+            identity: String::new(),
+            revision: String::new(),
+            status: Status {
+                error: Some(error.into()),
+                ..Default::default()
+            },
+        }],
+        ..Default::default()
+    };
+    let idle = status_report(
+        snapshot("Windows audio client is not initialized"),
+        Action::Status,
+    )
+    .unwrap();
+    assert_eq!(idle["ok"], true);
+    assert!(idle["note"].is_string());
+    assert_eq!(
+        status_report(snapshot("access denied"), Action::Status).unwrap()["ok"],
+        false
+    );
+}
+
 pub(crate) fn command(action: Action) -> Result<Value> {
     anyhow::ensure!(
         cfg!(any(windows, target_os = "macos")),
@@ -126,27 +194,7 @@ pub(crate) fn command(action: Action) -> Result<Value> {
             && snapshot.revision == setting.revision
             && snapshot.updated >= started
         {
-            let errors: Vec<_> = snapshot
-                .processes
-                .iter()
-                .filter_map(|process| {
-                    process
-                        .status
-                        .error
-                        .as_ref()
-                        .map(|error| format!("PID {}: {error}", process.pid))
-                })
-                .collect();
-            if action != Action::Status && !errors.is_empty() {
-                bail!(
-                    "Global Studio audio mode was saved, but some windows could not apply it: {}. Check `rbx audio status --global`",
-                    errors.join("; ")
-                );
-            }
-            return Ok(json!({
-                "scope": "global", "mode": snapshot.mode,
-                "ok": errors.is_empty(), "processes": snapshot.processes,
-            }));
+            return status_report(snapshot, action);
         }
         if Instant::now() >= deadline {
             bail!(

@@ -27,7 +27,22 @@ use crate::project::config as project_config;
 use crate::project::workflows;
 
 pub(crate) fn command() -> clap::Command {
-    let mut command = Cli::command();
+    let mut command = Cli::command().mut_subcommands(|cmd| {
+        if cmd
+            .get_arguments()
+            .any(|arg| arg.get_long() == Some("wait-seconds"))
+            && !cmd.get_arguments().any(|arg| {
+                arg.get_long() == Some("wait")
+                    || arg
+                        .get_all_aliases()
+                        .is_some_and(|aliases| aliases.contains(&"wait"))
+            })
+        {
+            cmd.mut_arg("wait_seconds", |arg| arg.visible_alias("wait"))
+        } else {
+            cmd
+        }
+    });
     for (name, examples) in examples::COMMAND_EXAMPLES {
         let subcommand = command
             .find_subcommand_mut(name)
@@ -163,6 +178,47 @@ pub(super) struct QueryPlaceArgs {
 
 #[derive(Parser)]
 pub(super) struct ComparePlaceArgs {
+    #[arg(
+        long,
+        requires = "path",
+        value_name = "PLACE_ID:VERSION",
+        help = "Label the input snapshot with its published identity"
+    )]
+    pub(super) source_version: Option<String>,
+    #[arg(
+        long,
+        requires = "path",
+        value_name = "PLACE_ID:VERSION",
+        help = "Label the target snapshot with its published identity"
+    )]
+    pub(super) target_version: Option<String>,
+    #[arg(
+        long,
+        requires = "full",
+        help = "List every added and removed descendant separately"
+    )]
+    pub(super) rows: bool,
+    #[arg(
+        long,
+        requires = "path",
+        help = "Include world-space bounding boxes of saved parts"
+    )]
+    pub(super) bounds: bool,
+    #[arg(
+        long,
+        requires = "full",
+        value_name = "PATH",
+        help = "Compare this instance subtree (repeatable)"
+    )]
+    pub(super) path: Vec<String>,
+    #[arg(long,value_name="FILE",num_args=1..,conflicts_with="full",help="Compare selected relative script paths between two project folders")]
+    pub(super) scripts: Vec<PathBuf>,
+    #[arg(
+        long,
+        requires = "scripts",
+        help = "Copy the selected scripts from the first project to the second"
+    )]
+    pub(super) copy: bool,
     #[arg(
         help = "Place file holding the before state",
         value_name = "PLACE.rbxl|PLACE.rbxlx"
@@ -451,6 +507,7 @@ pub(super) enum Commands {
         name = "co",
         alias = "get-console-output",
         alias = "console",
+        alias = "con",
         alias = "log",
         about = "Read Studio or play console output"
     )]
@@ -570,7 +627,7 @@ pub(super) enum Commands {
     StartStopPlay(StartStopPlayArgs),
     #[command(
         name = "test",
-        about = "Push (optional), run Play, check conditions/results/screenshot, surface errors, and always stop cleanly"
+        about = "Push (optional), run Play, check conditions/results/screenshot, surface errors, and stop the session it started unless --keep-open"
     )]
     Test(TestPlayArgs),
     #[command(
@@ -1124,6 +1181,20 @@ impl BridgeConnectionArgs {
 
 #[derive(Parser)]
 pub(super) struct FindArgs {
+    #[arg(
+        long,
+        value_name = "FIELD=TEXT",
+        help = "Match text inside a saved property or @attribute, ignoring case"
+    )]
+    pub(super) contains: Option<String>,
+    #[arg(long, help = "Search all saved services")]
+    pub(super) all_services: bool,
+    #[arg(
+        long,
+        value_name = "FIELD",
+        help = "Group matches by property or @attribute and count each value"
+    )]
+    pub(super) count_by: Option<String>,
     #[arg(help = "Service to search, or text when --service is given")]
     pub(super) query_or_service: Option<String>,
     #[arg(help = "Text to search for")]
@@ -1296,6 +1367,8 @@ pub(crate) struct InspectArgs {
 
 #[derive(Parser)]
 pub(super) struct PluginConsoleOutputArgs {
+    #[arg(skip)]
+    pub(super) mark_step: bool,
     #[command(flatten)]
     pub(super) bridge: BridgeConnectionArgs,
     #[arg(help = "Maximum entries", short = 'n', long, default_value_t = 50)]
@@ -1355,6 +1428,21 @@ pub(super) struct PluginConsoleOutputArgs {
 
 #[derive(Parser)]
 pub(super) struct ExecuteLuauArgs {
+    #[arg(long,value_name="CACHE_FILE",conflicts_with_all=["file","code","inline_code","collect","detach"],help="Read a cached Luau result without Studio")]
+    pub(super) read_output: Option<PathBuf>,
+    #[arg(
+        long,
+        default_value_t = 0,
+        requires = "read_output",
+        help = "Skip this many matching characters"
+    )]
+    pub(super) offset: usize,
+    #[arg(
+        long,
+        requires = "read_output",
+        help = "Only read cached lines containing this text"
+    )]
+    pub(super) grep: Option<String>,
     #[command(flatten)]
     pub(super) bridge: BridgeConnectionArgs,
     #[arg(
@@ -1477,6 +1565,13 @@ impl ExecuteClientLuauArgs {
     /// `--collect NAME` or `-f PATH`. Misplaced values are rejected with a
     /// corrected command instead of running a player index as code.
     pub(super) fn into_luau_args(mut self) -> anyhow::Result<ExecuteLuauArgs> {
+        if self.code.as_deref() == Some("--console") {
+            anyhow::bail!(
+                "Read console entries with `rbx co --client -p {} -n {}`",
+                self.player_flag.as_deref().unwrap_or("1"),
+                self.player.as_deref().unwrap_or("30")
+            );
+        }
         let player_hint = [
             self.player_flag.as_deref(),
             self.player.as_deref(),
@@ -1541,6 +1636,9 @@ impl ExecuteClientLuauArgs {
             }
         }
         Ok(ExecuteLuauArgs {
+            read_output: None,
+            offset: 0,
+            grep: None,
             bridge: self.bridge,
             code: self.code,
             inline_code: None,
@@ -1821,7 +1919,8 @@ pub(super) struct ScriptGrepArgs {
     #[arg(
         help = "Maximum matching lines (default 50), scripts with --count, or source lines with --fn/--body (default 200)",
         short,
-        long
+        long,
+        alias = "max"
     )]
     pub(super) limit: Option<usize>,
 }
@@ -1861,6 +1960,10 @@ pub(super) struct ScriptReadArgs {
 
 #[derive(Parser)]
 pub(super) struct StartStopPlayArgs {
+    #[arg(long, hide = true, requires = "stop")]
+    pub(crate) owned_launch: Option<String>,
+    #[command(flatten)]
+    pub(crate) fixture: FixtureArgs,
     #[command(flatten)]
     pub(super) bridge: BridgeConnectionArgs,
     #[arg(help = "Start a session", short, long)]
@@ -2022,8 +2125,34 @@ pub(super) struct StartStopPlayArgs {
     pub(super) stop_on_failure: bool,
 }
 
+#[derive(Default, clap::Args)]
+pub(crate) struct FixtureArgs {
+    #[arg(
+        long,
+        value_name = "FILE",
+        help = "Play fixture JSON with ready, setup, teardown and verify Luau"
+    )]
+    pub(crate) fixture: Option<PathBuf>,
+    #[arg(
+        long,
+        value_name = "LUAU",
+        help = "Run on the Play server before conditions and checks",
+        conflicts_with = "fixture"
+    )]
+    pub(crate) setup: Option<String>,
+    #[arg(
+        long,
+        value_name = "LUAU",
+        help = "Run on the Play server after checks, even on failure",
+        conflicts_with = "fixture"
+    )]
+    pub(crate) teardown: Option<String>,
+}
+
 #[derive(Parser)]
 pub(super) struct TestPlayArgs {
+    #[command(flatten)]
+    pub(crate) fixture: FixtureArgs,
     #[command(flatten)]
     pub(super) bridge: BridgeConnectionArgs,
     #[arg(help = "Push project changes to Studio before starting Play", long)]
@@ -2128,6 +2257,8 @@ impl TestPlayArgs {
     pub(super) fn into_play_args(self) -> StartStopPlayArgs {
         let restart = self.restart || self.push;
         StartStopPlayArgs {
+            owned_launch: None,
+            fixture: self.fixture,
             bridge: self.bridge,
             start: !restart,
             stop: false,
@@ -2459,6 +2590,21 @@ pub(super) struct PressArgs {
 
 #[derive(Parser)]
 pub(super) struct UiArgs {
+    #[arg(
+        long,
+        help = "Inspect a PlayerGui subtree, including noninteractive objects"
+    )]
+    pub(super) path: Option<String>,
+    #[arg(long,help="Maximum depth below the selected GUI",default_value_t=usize::MAX)]
+    pub(super) depth: usize,
+    #[arg(long, help = "Include noninteractive and hidden elements")]
+    pub(super) hierarchy: bool,
+    #[arg(
+        long,
+        value_delimiter = ',',
+        help = "Extra fields: visibility, layout, canvas, overlaps, label"
+    )]
+    pub(super) include: Vec<String>,
     #[command(flatten)]
     pub(super) bridge: BridgeConnectionArgs,
     #[arg(
@@ -2525,6 +2671,14 @@ pub(super) struct TypeArgs {
 
 #[derive(Parser)]
 pub(super) struct WaitUntilArgs {
+    #[arg(long, help = "Fail on the first expression error")]
+    pub(super) strict: bool,
+    #[arg(
+        long,
+        help = "Retry even repeated expression errors during startup",
+        conflicts_with = "strict"
+    )]
+    pub(super) tolerant: bool,
     #[command(flatten)]
     pub(super) bridge: BridgeConnectionArgs,
     #[arg(
@@ -2603,6 +2757,20 @@ pub(super) struct GotoArgs {
 
 #[derive(Parser)]
 pub(super) struct ShotArgs {
+    #[arg(long,conflicts_with_all=["client","player"],help="Clone a StarterGui screen for this Edit capture only")]
+    pub(super) preview: Option<String>,
+    #[arg(
+        long,
+        requires = "preview",
+        help = "Set PATH.Visible=true or PATH.Text=... on the clone"
+    )]
+    pub(super) preview_set: Vec<String>,
+    #[arg(long, help = "Crop the PNG to a GUI path")]
+    pub(super) crop: Option<String>,
+    #[arg(long, help = "Draw a border around a GUI path")]
+    pub(super) annotate: Option<String>,
+    #[arg(long,value_name="SECONDS",num_args=0..=1,default_missing_value="5",help="Wait up to this long for visible images (default 5 seconds)")]
+    pub(super) wait_assets: Option<f64>,
     #[command(flatten)]
     pub(super) bridge: BridgeConnectionArgs,
     #[arg(
@@ -2696,6 +2864,10 @@ pub(super) struct RecordReviewArgs {
     /// Extract one full-resolution frame (frames start at 1).
     #[arg(help = "Render one frame at full size", long, value_parser = clap::value_parser!(u32).range(1..))]
     pub(super) frame: Option<u32>,
+    #[arg(long,value_delimiter=',',conflicts_with_all=["page","frame","at_ms"],help="Contact sheet of up to 12 numbered frames")]
+    pub(super) frames: Vec<u32>,
+    #[arg(long,value_delimiter=',',conflicts_with_all=["page","frame"],help="Contact sheet at these elapsed milliseconds")]
+    pub(super) at_ms: Vec<u64>,
     /// Write the PNG here instead of beside the recording in its .review folder.
     #[arg(help = "Image path to write", short, long)]
     pub(super) output: Option<PathBuf>,
@@ -3069,6 +3241,13 @@ pub(crate) struct ImportPlaceArgs {
 #[derive(Parser)]
 pub(super) struct PullArgs {
     #[arg(
+        long,
+        help = "Replace even local edits and deletions in the selected services with Studio's copy"
+    )]
+    pub(crate) replace_local: bool,
+    #[arg(skip)]
+    pub(crate) guard: Option<crate::snapshot::export::PullGuard>,
+    #[arg(
         help = "Project root directory",
         short = 'r',
         long,
@@ -3171,6 +3350,9 @@ pub(super) struct PushEditorChangesArgs {
     #[arg(skip)]
     pub(crate) previous_instance_paths:
         std::collections::HashMap<String, (Vec<String>, Vec<usize>)>,
+    /// Stores and script paths the live reparent settles with the subtree.
+    #[arg(skip)]
+    pub(crate) moved_paths: Vec<PathBuf>,
     /// A user's `-i` narrows the named paths to those instances; the delta
     /// planner names changed paths and changed instances side by side, so
     /// every listed script file is pushed as well.
@@ -3267,6 +3449,7 @@ impl PushEditorChangesArgs {
             target_settings_id_files: Vec::new(),
             exact_target_ids: false,
             previous_instance_paths: std::collections::HashMap::new(),
+            moved_paths: Vec::new(),
             targets_extend_paths: false,
             link_project_root: None,
             defer_to_live_sync: false,
@@ -3384,6 +3567,18 @@ pub(super) struct ApplyEditorDeleteArgs {
 
 #[derive(Parser)]
 pub(super) struct EditorRevertArgs {
+    #[arg(long,conflicts_with_all=["sync","preview","through","path","settings_id","service","apply_studio"],help="List this project's sync history, newest first")]
+    pub(super) list: bool,
+    #[arg(
+        long,
+        requires = "list",
+        help = "Maximum history entries to list (default 20)"
+    )]
+    pub(super) limit: Option<NonZeroUsize>,
+    #[arg(long,value_name="ID",conflicts_with_all=["sync","through","path","settings_id","service","apply_studio"],help="Check every undo from latest through ID without applying")]
+    pub(super) preview: Option<String>,
+    #[arg(long,value_name="ID",conflicts_with_all=["sync","path","settings_id","service","apply_studio"],help="Restore latest through ID as one guarded local change")]
+    pub(super) through: Option<String>,
     #[arg(
         help = "Project root directory",
         long,
@@ -3512,6 +3707,8 @@ impl BytecodeInstanceSelectorArgs {
 
 #[derive(Parser)]
 pub(super) struct BytecodeGetPropertyArgs {
+    #[arg(long, help = "Return available fields and list missing names")]
+    pub(super) partial: bool,
     #[command(flatten)]
     pub(super) input: BytecodeFileArgs,
     #[command(flatten)]

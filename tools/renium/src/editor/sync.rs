@@ -1821,7 +1821,7 @@ fn name_script_paths(args: &mut PushEditorChangesArgs, invocation_root: &Path) -
     for path in args.paths.iter_mut().filter(|path| missing(path)) {
         let named = path
             .to_str()
-            .map(|name| crate::automation::tools::script_by_name(&root, &source, name))
+            .map(|name| crate::automation::tools::script_by_name(&root, &source, name, "ps"))
             .transpose()
             .map_err(anyhow::Error::msg)?
             .flatten();
@@ -1944,6 +1944,7 @@ pub(crate) fn push_request_with_reader_setting(
         "targetSettingsIds": args.target_settings_ids,
         "exactTargetIds": args.exact_target_ids,
         "previousInstancePaths": args.previous_instance_paths,
+        "movedPaths": args.moved_paths,
         "targetSettingsIdFiles": args.target_settings_id_files,
         "targetProperties": args.target_properties,
         "upsertInstancesOnly": args.upsert_instances_only,
@@ -1972,7 +1973,7 @@ fn add_service_store_paths(args: &mut PushEditorChangesArgs) -> Result<()> {
     for service in std::mem::take(&mut args.services) {
         let Some(path) = stores.get(&service) else {
             bail!(
-                "No store file for {service} under {}; `rbx pl -s {service}` pulls it first",
+                "No store file for {service} under {}; `rbx pl -s {service} --replace-local` pulls it first",
                 args.project.src_root.display()
             );
         };

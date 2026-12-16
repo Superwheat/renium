@@ -30,6 +30,30 @@ struct StoredFile {
 }
 
 impl StoredSnapshot {
+    pub(super) fn file_digests(
+        &self,
+        include: impl Fn(&Path) -> bool,
+    ) -> impl Iterator<Item = (PathBuf, String)> {
+        self.entries
+            .iter()
+            .filter(move |(p, _)| include(p))
+            .filter_map(|(p, e)| match e {
+                StoredEntry::File(f) => Some((
+                    p.clone(),
+                    format!("{:x}", sha2::digest::Output::<Sha256>::from(f.digest)),
+                )),
+                StoredEntry::Symlink { .. } => Some((p.clone(), "link".into())),
+                StoredEntry::Directory => None,
+            })
+    }
+
+    pub(super) fn script_paths(&self) -> Vec<&PathBuf> {
+        self.entries
+            .keys()
+            .filter(|path| super::is_source_path(path))
+            .collect()
+    }
+
     pub(super) fn migrate_store_paths(&mut self, root: &Path) -> Result<bool> {
         let moves = self
             .entries
@@ -232,6 +256,9 @@ impl StoredSnapshot {
             &pack_directory(root, key),
             current.entries.iter(),
         )?);
+        if let Some(guard) = super::saved_pull_guard(root, key)? {
+            guard.advance(scopes, &[], self.file_digests(|p| scope_set.contains(p)))?;
+        }
         Ok(())
     }
 

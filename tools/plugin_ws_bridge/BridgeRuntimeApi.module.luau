@@ -579,6 +579,7 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 	local captureProbeFrame = nil
 	local activeEditWork = {}
 	local editExecutionToken = 0
+	local editGlobals = nil
 	local activeEditExecutionThread = nil
 	local cancellationGeneration = 0
 	local retainedRunners = {}
@@ -836,6 +837,8 @@ end
 			code,
 			timeoutSeconds
 		)
+		local codeStart = string.find(wrapped, "\n" .. code .. "\n\tend, function(message)", 1, true)
+		local _, runnerOffset = string.gsub(string.sub(wrapped, 1, codeStart or 0), "\n", "")
 		setRunnerSource(scriptInstance, wrapped)
 		local deadline = os.clock() + timeoutSeconds + 1
 		while status == nil and logError == nil and scriptInstance.Parent ~= nil and os.clock() < deadline do
@@ -906,6 +909,7 @@ end
 				error = logError,
 				output = {},
 				consoleErrors = consoleErrors,
+				runnerOffset = runnerOffset,
 				runner = true,
 				path = path,
 				context = context,
@@ -917,6 +921,7 @@ end
 				error = tostring(values and values[1] or "Luau runner failed"),
 				output = if values and type(values[2]) == "table" then values[2] else {},
 				consoleErrors = consoleErrors,
+				runnerOffset = runnerOffset,
 				runner = true,
 				path = path,
 				context = context,
@@ -1286,7 +1291,19 @@ end
 		return if #paths > 0 then paths else nil
 	end
 
-	local function guiBoundsResult(current, root, matchedCount)
+	-- With `rest`, an element that is sliding or scaling in is read once it
+	-- has kept its place and size for three frames, within two seconds: a
+	-- window that skips a render leaves one frame's bounds unchanged mid-move.
+	local function guiBoundsResult(current, root, matchedCount, rest)
+		if rest then
+			local deadline = os.clock() + 2
+			local still = 0
+			repeat
+				local position, size = current.AbsolutePosition, current.AbsoluteSize
+				RunService.Heartbeat:Wait()
+				still = if current.AbsolutePosition == position and current.AbsoluteSize == size then still + 1 else 0
+			until still == 3 or os.clock() >= deadline
+		end
 		local absPos = current.AbsolutePosition
 		local absSize = current.AbsoluteSize
 		local centerX = absPos.X + absSize.X / 2
@@ -1320,7 +1337,28 @@ end
 		}
 	end
 
+	local function guiLabel(instance)
+		local text = if instance:IsA("TextButton") or instance:IsA("TextBox") or instance:IsA("TextLabel")
+			then instance.Text else ""
+		if text == "" then
+			local label = instance:FindFirstChildWhichIsA("TextLabel", true)
+			text = if label and isEffectivelyVisible(label) then label.Text else ""
+		end
+		return if text ~= "" then string.sub(text, 1, 80) else nil
+	end
+
 	function api.getGuiBounds(params)
+		local scope, label = string.match(tostring(params.path or ""), "^(.-)::(.+)$")
+		if label then
+			local inventory = guiInventory({ path = scope, label = label, limit = 2 })
+			if not inventory.ok then
+				return inventory
+			end
+			if #inventory.items ~= 1 then
+				return { ok = false, absent = #inventory.items == 0, error = `Expected one visible control labeled '{label}' under {scope}, found {if inventory.truncated then "more than 2" else #inventory.items}. Run rbx ui --path "{scope}" --include label` }
+			end
+			return api.getGuiBounds({ id = inventory.items[1].id, scroll = params.scroll, rest = params.rest })
+		end
 		local idText = tostring(params.id or "")
 		if idText ~= "" then
 			local localPlayerForId = game:GetService("Players").LocalPlayer
@@ -1336,7 +1374,7 @@ end
 					if params.scroll == true then
 						scrollGuiIntoView(descendant)
 					end
-					return guiBoundsResult(descendant, playerGui, 1)
+					return guiBoundsResult(descendant, playerGui, 1, params.rest)
 				end
 			end
 			return { ok = false, error = ("No PlayerGui descendant has id %s"):format(idText) }
@@ -1396,9 +1434,17 @@ end
 				end
 			end
 			if #nextFrontier == 0 then
+				local parent = frontier[1]
+				local nearby = {}
+				for _, child in parent:GetChildren() do
+					if #nearby == 8 then break end
+					table.insert(nearby, guiOrdinalPath(root, child))
+				end
+				local resolved = if parent == root then root.Name else guiOrdinalPath(root, parent)
 				return {
 					ok = false,
-					error = ("Path segment '%s' matched nothing under %s"):format(segments[index], pathText),
+					absent = true,
+					error = `Path segment '{segments[index]}' matched nothing under {resolved}. Nearby: {table.concat(nearby, ", ")}. Run rbx ui --path "{resolved}"`,
 				}
 			end
 			if #nextFrontier > 64 then
@@ -1445,8 +1491,9 @@ end
 					local candidateId = getInstanceDebugId(candidate)
 					local candidateVisible = isEffectivelyVisible(candidate)
 					local candidatePath = guiOrdinalPath(root, candidate)
+					local labelText = guiLabel(candidate)
 					listing[#listing + 1] = ("%s (visible=%s, id=%s)"):format(
-						candidatePath,
+						if labelText then candidatePath .. " " .. labelText else candidatePath,
 						tostring(candidateVisible),
 						tostring(candidateId)
 					)
@@ -1468,6 +1515,7 @@ end
 						reason,
 						table.concat(listing, "; ")
 					),
+					absent = #visibleCandidates == 0,
 					candidates = candidateInfos,
 				}
 			end
@@ -1475,7 +1523,7 @@ end
 		if params.scroll == true then
 			scrollGuiIntoView(current)
 		end
-		return guiBoundsResult(current, root, matchedCount)
+		return guiBoundsResult(current, root, matchedCount, params.rest)
 	end
 
 	-- The `ui` listing and, as a second result, the instance behind each item.
@@ -1607,28 +1655,59 @@ end
 		local instances = {}
 		local truncated = false
 		local includeOffscreen = params.includeOffscreen == true or params.includeOffScreen == true
-		for _, descendant in ipairs(playerGui:GetDescendants()) do
-			if descendant:IsA("GuiButton") or descendant:IsA("TextBox") then
-				local visible = inventoryVisibility(descendant)
-				if not visible then
+		local scope = playerGui
+		local hierarchy = params.hierarchy == true or (params.path ~= nil and params.label == nil)
+		local include = params.include or {}
+		local function wants(field)
+			return table.find(include, field) ~= nil
+		end
+		if params.path and params.path ~= "" then
+			for i, segment in splitAutomationPath(params.path) do
+				if i == 1 and segment == "PlayerGui" then continue end
+				local name, ordinal = parseGuiSegment(segment)
+				local matches = sameNameChildren(scope, name)
+				if (#matches > 1 and not ordinal) or not matches[ordinal or 1] then
+					local children = {}
+					for _, child in scope:GetChildren() do
+						if #children >= 8 then break end
+						table.insert(children, inventoryPath(child))
+					end
+					return { ok = false, absent = not matches[ordinal or 1], error = `Cannot resolve '{segment}' under {scope:GetFullName()}. Nearby: {table.concat(children, ", ")}. Run rbx ui --hierarchy` }
+				end
+				scope = matches[ordinal or 1]
+			end
+		end
+		local descendants = scope:GetDescendants()
+		if scope ~= playerGui then table.insert(descendants, 1, scope) end
+		for _, descendant in ipairs(descendants) do
+			if descendant:IsA("GuiButton") or descendant:IsA("TextBox") or (hierarchy and descendant:IsA("GuiObject")) then
+				local visible, screenGui = inventoryVisibility(descendant)
+				if not hierarchy and not visible then
 					continue
 				end
 				local absSize = descendant.AbsoluteSize
-				if absSize.X <= 0 or absSize.Y <= 0 then
+				if not hierarchy and (absSize.X <= 0 or absSize.Y <= 0) then
 					continue
 				end
+				local depth = 0
+				local ancestor = descendant
+				while ancestor and ancestor ~= scope do
+					depth += 1
+					ancestor = ancestor.Parent
+				end
+				if depth > (params.depth or 1000) then continue end
 				local offX, offY = insetX, insetY
-				if not includeOffscreen and not inventoryOnScreen(descendant, offX, offY) then
+				local onScreen = inventoryOnScreen(descendant, offX, offY)
+				if not hierarchy and not includeOffscreen and not onScreen then
 					continue
 				end
+				local text = guiLabel(descendant)
+				if params.label and params.label ~= text then continue end
 				if #items >= limit then
 					truncated = true
 					break
 				end
 				local absPos = descendant.AbsolutePosition
-				local text = if descendant:IsA("TextButton") or descendant:IsA("TextBox")
-					then string.sub(descendant.Text, 1, 60)
-					else nil
 				instances[#items + 1] = descendant
 				items[#items + 1] = {
 					p = inventoryPath(descendant),
@@ -1640,6 +1719,37 @@ end
 					w = math.floor(absSize.X + 0.5),
 					h = math.floor(absSize.Y + 0.5),
 				}
+				local item = items[#items]
+				if hierarchy or wants("visibility") then
+					item.depth, item.visible, item.onScreen = depth, visible, onScreen
+					item.reason = guiNotVisibleReason(descendant, playerGui, offX, offY, screen)
+					item.clip = inheritedClip(descendant)
+					item.displayOrder = if screenGui then screenGui.DisplayOrder else nil
+					item.zIndex = descendant.ZIndex
+				end
+				if wants("layout") then
+					item.order = descendant.LayoutOrder
+					local grid = descendant:FindFirstChildWhichIsA("UIGridStyleLayout")
+					if grid then
+						item.content = { grid.AbsoluteContentSize.X, grid.AbsoluteContentSize.Y }
+						if grid:IsA("UIGridLayout") then
+							item.cell = { grid.AbsoluteCellSize.X, grid.AbsoluteCellSize.Y }
+							item.grid = { grid.AbsoluteCellCount.X, grid.AbsoluteCellCount.Y }
+						end
+					end
+				end
+				if wants("canvas") and descendant:IsA("ScrollingFrame") then
+					item.canvas = { descendant.AbsoluteCanvasSize.X, descendant.AbsoluteCanvasSize.Y }
+					item.window = { descendant.AbsoluteWindowSize.X, descendant.AbsoluteWindowSize.Y }
+				end
+				if wants("overlaps") and onScreen then
+					local hits = {}
+					for _, other in playerGui:GetGuiObjectsAtPosition(item.x - offX, item.y - offY) do
+						if other ~= descendant then table.insert(hits, inventoryPath(other)) end
+						if #hits == 5 then break end
+					end
+					item.overlaps = hits
+				end
 			end
 		end
 		return { ok = true, items = items, count = #items, truncated = truncated }, instances
@@ -1647,6 +1757,115 @@ end
 
 	function api.getGuiInventory(params)
 		return (guiInventory(params))
+	end
+
+	local previews = {}
+	local function resolveGui(root, path)
+		local node = root
+		for i, segment in splitAutomationPath(path) do
+			local name, ordinal = parseGuiSegment(segment)
+			if i == 1 and (name == root.Name or name == root.ClassName) then continue end
+			local matches = sameNameChildren(node, name)
+			if (not ordinal and #matches ~= 1) or not matches[ordinal or 1] then
+				error(`Cannot resolve '{segment}' under {node:GetFullName()}. Add [n] ordinals or check rbx ui`, 0)
+			end
+			node = matches[ordinal or 1]
+		end
+		return node
+	end
+
+	local function imageReadiness(scope, seconds)
+		local provider = game:GetService("ContentProvider")
+		local deadline = os.clock() + math.clamp(seconds, 0, 60)
+		local images = scope:GetDescendants()
+		table.insert(images, scope)
+		local report
+		repeat
+			report = { loaded = 0, pending = 0, failed = 0, failures = {} }
+			for _, image in images do
+				if not (image:IsA("ImageLabel") or image:IsA("ImageButton")) or image.Image == "" or not isEffectivelyVisible(image) then continue end
+				if image.IsLoaded then
+					report.loaded += 1
+				else
+					local ok, status = pcall(provider.GetAssetFetchStatus, provider, image.Image)
+					if ok and (status.Name == "Failure" or status.Name == "TimedOut") then
+						report.failed += 1
+						if #report.failures < 20 then table.insert(report.failures, image:GetFullName()) end
+					else
+						report.pending += 1
+					end
+				end
+			end
+			if report.pending == 0 or os.clock() >= deadline then break end
+			task.wait(0.05)
+		until false
+		if report.pending + report.failed > 0 then report.warning = "Captured before all visible images loaded. Check paths or use rbx sc --wait-assets 10" end
+		return report
+	end
+
+	function api.captureGui(params)
+		local function remove(token)
+			if token and previews[token] then
+				previews[token]:Destroy()
+				previews[token] = nil
+			end
+		end
+		if params.remove then
+			remove(params.remove)
+			return { ok = true }
+		end
+		local token
+		local ok, result = pcall(function()
+			local player = game:GetService("Players").LocalPlayer
+			local root = if player then player:FindFirstChildOfClass("PlayerGui") else game:GetService("StarterGui")
+			if params.preview then
+				assert(not RunService:IsRunning(), "Stop Play with rbx play -x before previewing")
+				local source = resolveGui(game:GetService("StarterGui"), params.preview)
+				assert(source:IsA("ScreenGui"), "Use rbx sc --preview StarterGui.SCREEN")
+				local clone = assert(source:Clone(), "The preview source cannot be cloned. Check rbx tr StarterGui")
+				token = game:GetService("HttpService"):GenerateGUID(false)
+				previews[token] = clone
+				task.delay(75, function() remove(token) end)
+				for _, child in clone:GetDescendants() do
+					if child:IsA("LuaSourceContainer") then child:Destroy() end
+				end
+				clone.Enabled = true
+				clone.DisplayOrder = 1000000
+				for _, assignment in params.overrides or {} do
+					local path, key, value = string.match(assignment, "^(.+)%.(%w+)=(.*)$")
+					assert(path, "Use rbx sc --preview-set Frame.Visible=true")
+					local item = resolveGui(clone, path)
+					if key == "Text" or key == "Image" then
+						item[key] = value
+					else
+						assert((key == "Visible" or key == "Enabled") and (value == "true" or value == "false"), "Use Visible, Enabled, Image or Text in rbx sc --preview-set")
+						item[key] = value == "true"
+					end
+				end
+				clone.Parent = game:GetService("CoreGui")
+				root = clone
+				RunService.Heartbeat:Wait()
+				RunService.Heartbeat:Wait()
+			end
+			local dx, dy = guiScreenArea()
+			local size = workspace.CurrentCamera.ViewportSize
+			local info = { ok = true, token = token, persistentTouched = false, inset = { dx, dy }, viewportWidth = size.X, viewportHeight = size.Y }
+			local scope = root
+			for _, name in { "annotate", "crop" } do
+				if params[name] then
+					scope = resolveGui(root, params[name])
+					local p, s = scope.AbsolutePosition, scope.AbsoluteSize
+					info[name] = { path = params[name], left = p.X + dx, top = p.Y + dy, width = s.X, height = s.Y, x = p.X + dx + s.X / 2, y = p.Y + dy + s.Y / 2 }
+				end
+			end
+			if params.waitAssets then info.assets = imageReadiness(scope, params.waitAssets) end
+			return info
+		end)
+		if not ok then
+			remove(token)
+			return { ok = false, error = tostring(result) }
+		end
+		return result
 	end
 
 	function api.getWorldPoint(params)
@@ -1812,11 +2031,59 @@ updateMouse()
 		}
 	end
 
+	local function frameProfile(seconds)
+		if not seconds then return nil end
+		seconds = math.clamp(seconds, 0.25, 10)
+		local baseline, action, steady = {}, {}, {}
+		local phase = baseline
+		local connection = RunService.RenderStepped:Connect(function(dt)
+			table.insert(phase, dt * 1000)
+		end)
+		local function stats(samples)
+			local count, elapsed = #samples, 0
+			table.sort(samples)
+			for _, ms in samples do elapsed += ms end
+			local function tenths(value)
+				return if value then math.round(value * 10) / 10 else nil
+			end
+			return {
+				samples = count, elapsedMs = math.round(elapsed), fps = tenths(if elapsed > 0 then 1000 * count / elapsed else 0),
+				p50Ms = tenths(samples[math.ceil(count * 0.50)]), p95Ms = tenths(samples[math.ceil(count * 0.95)]), maxMs = tenths(samples[count]),
+			}
+		end
+		local quality = {}
+		pcall(function() quality.studio = tostring(settings().Rendering.QualityLevel) end)
+		pcall(function() quality.game = tostring(UserSettings():GetService("UserGameSettings").SavedQualityLevel) end)
+		task.wait(seconds)
+		phase = action
+		task.delay(seconds, function() phase = steady end)
+		local untilTime = os.clock() + seconds * 2
+		task.delay(seconds * 2, function() connection:Disconnect() end)
+		return function()
+			if os.clock() < untilTime then task.wait(untilTime - os.clock()) end
+			connection:Disconnect()
+			return { baseline = stats(baseline), action = stats(action), steady = stats(steady), graphics = quality }
+		end
+	end
+
+	local gamepadProfile
 	function api.sendVirtualInput(params)
 		local operationGeneration = cancellationGeneration
 		assertOperationOwnership(operationGeneration)
 		if not RunService:IsRunning() or not RunService:IsClient() then
 			return { ok = false, error = "Virtual input requires a Play client" }
+		end
+		if params.gamepadProfile then
+			if params.seconds then
+				gamepadProfile = { id = params.gamepadProfile, finish = frameProfile(params.seconds) }
+				return { ok = true }
+			end
+			if not gamepadProfile or gamepadProfile.id ~= params.gamepadProfile then
+				return { ok = false, error = "Gamepad profile expired. Repeat rbx inp --profile 1 key ButtonA" }
+			end
+			local finish = gamepadProfile.finish
+			gamepadProfile = nil
+			return { ok = true, profile = finish() }
 		end
 		local actions = params.actions
 		if type(actions) ~= "table" or #actions < 1 or #actions > 1024 then
@@ -2163,10 +2430,12 @@ updateMouse()
 				error(holdError, 0)
 			end
 		end
-		-- Returns whether the button fired Activated and MouseButton1Click
-		-- once. `lenient` leaves a button that fired neither (one that opens
-		-- a prompt or replaces itself on the press) unconfirmed, not failed.
-		local function clickButton(target, position, holdMs, lenient)
+		-- Returns whether the press reached the button: Activated or
+		-- MouseButton1Click fired, and neither more than once (a button the
+		-- game turns inactive on the press fires only the second). `lenient`
+		-- leaves a button that fired neither (one that opens a prompt or
+		-- replaces itself on the press) unconfirmed, not failed.
+		local function clickButton(target, position, holdMs, lenient, describe)
 			local activated = 0
 			local clicked = 0
 			local activatedConnection = target.Activated:Connect(function()
@@ -2188,11 +2457,14 @@ updateMouse()
 			if not okClick then
 				error(clickError, 0)
 			end
-			if activated ~= 1 or clicked ~= 1 then
+			if activated > 1 or clicked > 1 then
+				error(`Expected one Activated and MouseButton1Click event, got {activated} and {clicked}`, 0)
+			end
+			if activated == 0 and clicked == 0 then
 				if lenient then
 					return false
 				end
-				error(`Expected one Activated and MouseButton1Click event, got {activated} and {clicked}`, 0)
+				error(`Expected one Activated and MouseButton1Click event, got 0 and 0: {describe()}`, 0)
 			end
 			return true
 		end
@@ -2218,10 +2490,8 @@ updateMouse()
 		-- MouseButton1Click exactly once, a text box once it took focus; any
 		-- other element is clicked after the same visibility and cover checks
 		-- and not counted.
-		local function sendVerifiedClick(action)
-			assertOperationOwnership(operationGeneration)
-			refusedClickable = nil
-			local bounds = api.getGuiBounds({ path = action.path, id = action.id, scroll = true })
+		local function clickableBounds(action)
+			local bounds = api.getGuiBounds({ path = action.path, id = action.id, scroll = true, rest = true })
 			if bounds.ok ~= true then
 				error(tostring(bounds.error or "GUI target could not be resolved"), 0)
 			end
@@ -2238,12 +2508,36 @@ updateMouse()
 			if target == nil then
 				error("The GUI element is no longer available", 0)
 			end
+			return bounds, target
+		end
+		-- Why a press that fired no event may have missed, read after it.
+		local function missedPress(action, target, pressedAt)
+			local after = api.getGuiBounds({ path = action.path, id = action.id })
+			if after.ok ~= true or after.notVisible ~= nil then
+				return "the element went away on the press"
+			end
+			if after.hitTest ~= true then
+				return `{tostring(after.blockedBy or "another GUI element")} is over it now`
+			end
+			local now = Vector2.new(tonumber(after.x) or 0, tonumber(after.y) or 0)
+			if (now - pressedAt).Magnitude > 1 then
+				return `it moved during the press, from {math.round(pressedAt.X)},{math.round(pressedAt.Y)} to {math.round(now.X)},{math.round(now.Y)}`
+			end
+			return "it is in place and uncovered, so the game reads the press another way (MouseButton1Down, InputBegan) or the element sits under a GUI that takes input"
+		end
+		local function sendVerifiedClick(action)
+			assertOperationOwnership(operationGeneration)
+			refusedClickable = nil
+			local bounds, target = clickableBounds(action)
 			local position = Vector2.new(tonumber(bounds.x) or 0, tonumber(bounds.y) or 0)
 			if target:IsA("GuiButton") then
 				if target.Interactable == false then
 					error(`GUI element {bounds.ordinalPath} is disabled (Interactable is false); nothing was pressed`, 0)
 				end
-				if not clickButton(target, position, action.holdMs, action.lenient == true) then
+				local describe = function()
+					return missedPress(action, target, position)
+				end
+				if not clickButton(target, position, action.holdMs, action.lenient == true, describe) then
 					unconfirmedClicks += 1
 					return
 				end
@@ -2733,10 +3027,26 @@ updateMouse()
 			end
 			finishCoreGui(report)
 		end
+		local hits, matches, skipped = {}, {}, {}
 		local ok, result = xpcall(function()
+			local finishProfile, actionUnixMs
+			local measure = actions[1].timed or actions[1].profileSeconds
 			for _, action in actions do
 				assertOperationOwnership(operationGeneration)
 				local actionType = tostring(action.type or "")
+				if actionType == "click" and action.optional then
+					local bounds = api.getGuiBounds({ path = action.path })
+					if bounds.notVisible or bounds.absent then
+						table.insert(skipped, action.path)
+						continue
+					end
+				end
+				if measure and actionType ~= "wait" and actionType ~= "wait-for" then
+					finishProfile = frameProfile(actions[1].profileSeconds)
+					assertOperationOwnership(operationGeneration)
+					if actions[1].timed then actionUnixMs = DateTime.now().UnixTimestampMillis end
+					measure = false
+				end
 				if actionType == "wait" then
 					task.wait(math.clamp((tonumber(action.ms) or 0) / 1000, 0, 10))
 					assertOperationOwnership(operationGeneration)
@@ -2748,32 +3058,32 @@ updateMouse()
 					end
 					local timeoutSeconds = math.clamp((tonumber(action.ms) or 5000) / 1000, 0, 60)
 					local deadline = os.clock() + timeoutSeconds
-					local lastRefusal = nil
-					while true do
-						local bounds = api.getGuiBounds({ path = path })
-						if bounds.ok == true and bounds.notVisible == nil then
-							lastRefusal = nil
-							break
+					local lastRefusal, matched = nil, nil
+					repeat
+						for _, candidate in action.alternatives or { path } do
+							local bounds = api.getGuiBounds({ path = candidate })
+							if bounds.ok == true and not bounds.notVisible and (not action.actionable or bounds.hitTest == true) then
+								matched = bounds.ordinalPath or candidate
+								break
+							end
+							lastRefusal = bounds.error or bounds.notVisible or bounds.blockedBy or "not actionable"
 						end
-						if bounds.ok ~= true then
-							lastRefusal = tostring(bounds.error or "GUI target could not be resolved")
-						else
-							lastRefusal = `GUI element {bounds.ordinalPath} is not visible: {bounds.notVisible}`
-						end
-						if os.clock() >= deadline then
-							break
-						end
+						if matched or os.clock() >= deadline then break end
 						RunService.Heartbeat:Wait()
 						assertOperationOwnership(operationGeneration)
-					end
-					if lastRefusal ~= nil then
-						assertOperationOwnership(operationGeneration)
+					until false
+					if not matched then
+						local visible = guiInventory({ limit = 6 })
+						local alternatives = {}
+						for _, item in visible.items or {} do table.insert(alternatives, item.p) end
+						local duration = if timeoutSeconds < 1 then `{math.round(timeoutSeconds * 1000)}ms` else `{timeoutSeconds}s`
 						return {
 							ok = false,
-							error = `Timed out after {string.format("%.1fs", timeoutSeconds)} waiting for {path}: {lastRefusal}`,
+							error = `Timed out after {duration} waiting for {path}: {lastRefusal}. Visible: {table.concat(alternatives, ", ")}. Run rbx ui`,
 							failedStep = tonumber(action.step),
 						}
 					end
+					table.insert(matches, { step = action.step, path = matched })
 					pointerSentThisFrame = false
 				elseif actionType == "key" then
 					local keyCode = Enum.KeyCode[tostring(action.key or "")]
@@ -2903,6 +3213,19 @@ updateMouse()
 						assertOperationOwnership(operationGeneration)
 						return refused
 					end
+					local lastHit = hits[#hits]
+					if
+						action.x
+						and action.y
+						and (actionType == "move" or (actionType == "button" and action.down))
+						and not (lastHit and lastHit.x == position.X and lastHit.y == position.Y)
+					then
+						local player = game:GetService("Players").LocalPlayer
+						local playerGui = if player then player:FindFirstChildOfClass("PlayerGui") else nil
+						local dx, dy = guiScreenArea()
+						local target = if playerGui then playerGui:GetGuiObjectsAtPosition(position.X - dx, position.Y - dy)[1] else nil
+						table.insert(hits, { x = position.X, y = position.Y, path = if target then guiOrdinalPath(playerGui, target) else false })
+					end
 					if actionType == "move" then
 						sendMousePosition(position)
 					elseif actionType == "button" then
@@ -2927,7 +3250,7 @@ updateMouse()
 				end
 				activationConnection:Disconnect()
 				clickConnection:Disconnect()
-				if activationCount ~= 1 or clickCount ~= 1 then
+				if activationCount > 1 or clickCount > 1 or (activationCount == 0 and clickCount == 0) then
 					return {
 						ok = false,
 						error = `Expected one Activated and MouseButton1Click event, got {activationCount} and {clickCount}`,
@@ -2940,6 +3263,11 @@ updateMouse()
 			return {
 				ok = true,
 				actions = #actions,
+				hits = if #hits > 0 then hits else nil,
+				matches = if #matches > 0 then matches else nil,
+				skipped = if #skipped > 0 then skipped else nil,
+				profile = if finishProfile then finishProfile() else nil,
+				actionUnixMs = actionUnixMs,
 				verifiedClicks = verifiedClicks,
 				unconfirmedClicks = if unconfirmedClicks > 0 then unconfirmedClicks else nil,
 				textObserved = textObserved,
@@ -2983,7 +3311,21 @@ updateMouse()
 		return result
 	end
 
+	local lastStepSeq = 0
 	function api.getConsoleOutput(params)
+		if params.stepErrors then
+			local errors = {}
+			for position = consoleCount, 1, -1 do
+				local entry = consoleEntryAt(position)
+				if entry.seq <= lastStepSeq then break end
+				if string.find(string.lower(entry.type), "error", 1, true) then
+					table.insert(errors, 1, entry)
+				end
+			end
+			lastStepSeq = consoleSeq
+			return { ok = true, errors = errors }
+		end
+		if params.markStep then lastStepSeq = consoleSeq end
 		local limit = if params.clear == true
 			then CONSOLE_BUFFER_LIMIT
 			else math.clamp(tonumber(params.limit) or 200, 1, CONSOLE_BUFFER_LIMIT)
@@ -3171,7 +3513,10 @@ updateMouse()
 			end
 		end })
 		if action ~= "list" and action ~= "capture-status" and api.isPlayModeRunning() then
-			return { ok = false, error = "Stop Play before reading or changing device simulation" }
+			return {
+				ok = false,
+				error = "Device simulation requires Edit mode. Restart your own session with `rbx play -r --device NAME`. If someone else owns Play, wait or inspect with `rbx l --edit`",
+			}
 		end
 		if params.waitForStartup == true then
 			while os.clock() < deviceSimulatorReadyAt do
@@ -3218,6 +3563,22 @@ updateMouse()
 		local function status()
 			local function remember(result)
 				assertDeviceActive()
+				if action == "status" then
+					local fields = {}
+					local available, emulator = pcall(function() return game:FindService("PlayerEmulatorService") end)
+					if available and emulator then
+						for _, name in { "PlayerEmulationEnabled", "EmulatedCountryCode", "EmulatedGameLocale", "PrerollAdEnabled" } do
+							local readable, value = pcall(function() return emulator[name] end)
+							if readable then fields[name] = value end
+						end
+					end
+					result.playerEmulator = {
+						settings = fields,
+						prerollReadable = fields.PrerollAdEnabled ~= nil,
+						prerollWritable = false,
+						next = "In Studio's Player Emulator, enable Show Preroll Ad. Run rbx test --client-until 'game:IsLoaded()' to repeat the join check.",
+					}
+				end
 				deviceSimulatorStatusCache = table.clone(result)
 				return result
 			end
@@ -3332,7 +3693,18 @@ updateMouse()
 				return matches[1]
 			end
 			if #matches == 0 then
-				return nil, `Unknown device '{requested}'`
+				-- The devices of the same family, by the name's first word.
+				local family = normalized(string.match(tostring(requested), "^%s*(%S+)"))
+				local near = {}
+				for _, device in ipairs(devices) do
+					if family ~= "" and string.find(normalized(device.name), family, 1, true) == 1 then
+						near[#near + 1] = device.name
+					end
+				end
+				local hint = if #near > 0
+					then `; this Studio has {table.concat(near, ", ", 1, math.min(#near, 12))}`
+					else ""
+				return nil, `Unknown device '{requested}'{hint}; \`rbx dev list\` lists every device`
 			end
 			local names = {}
 			for _, device in ipairs(matches) do
@@ -3723,6 +4095,10 @@ updateMouse()
 		local chunkName = if requestedChunkName == "" then "Renium" else requestedChunkName
 
 		local baseEnv = getfenv(0)
+		-- `_G` is one table for every Edit run of this Studio session, as it
+		-- is for a game's own scripts, so a helper stored in it is there for
+		-- the next run.
+		editGlobals = editGlobals or setmetatable({}, { __index = baseEnv })
 		stopEditWork(activeEditWork)
 		activeEditWork = {}
 		editExecutionToken += 1
@@ -3802,7 +4178,7 @@ updateMouse()
 		env.warn = function(...)
 			capture("warn", ...)
 		end
-		env._G = env
+		env._G = editGlobals
 		env.getfenv = function(target)
 			local resolved = baseGetfenv(target)
 			return if resolved == baseEnv then env else resolved

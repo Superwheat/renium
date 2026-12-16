@@ -960,8 +960,10 @@ pub(crate) fn settings_document(entry: Option<&SnapshotEntry>) -> Result<Setting
 /// A store that the baseline knew and the files no longer hold says nothing
 /// about the service: Live Sync never reads it as "every instance deleted".
 pub(crate) fn missing_store_message(path: &Path) -> String {
+    let service =
+        crate::project::storage::store_service_name(path).unwrap_or_else(|| "SERVICE".into());
     format!(
-        "{} is missing; a deleted store never empties its service in Studio. Restore the file and push it with `rbx ps {} -u`, or write it from Studio with `rbx pl`",
+        "{} is missing. A deleted store never empties its service in Studio. Restore the file and push it with `rbx ps {} -u`, or replace the service from Studio with `rbx pl -s {service} --replace-local`",
         path.display(),
         path.display()
     )

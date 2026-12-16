@@ -1035,7 +1035,7 @@ impl Manager {
     ) -> Result<()> {
         if let Some(owner) = self.coordinator.target_owner(context, bridge)? {
             bail!(
-                "This Studio place is already owned by {owner}; stop that project's Live Sync first"
+                "This Studio place is synced by another project folder, {owner}: run from that folder (the `cwd` of the call) to work on the same files, or stop its Live Sync there first"
             );
         }
         Ok(())
@@ -1201,7 +1201,7 @@ impl Manager {
         drop(sessions);
         if let Some(owner) = self.coordinator.claim_setup_target(&setup) {
             bail!(
-                "This Studio place is already owned by {owner}; stop that project's Live Sync first"
+                "This Studio place is synced by another project folder, {owner}: run from that folder (the `cwd` of the call) to work on the same files, or stop its Live Sync there first"
             );
         }
         let phase = Instant::now();

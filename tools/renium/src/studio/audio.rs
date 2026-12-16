@@ -35,7 +35,7 @@ pub(crate) enum Action {
 #[derive(Args)]
 pub(crate) struct AudioArgs {
     #[arg(value_enum, default_value = "status")]
-    action: Action,
+    pub(crate) action: Action,
     #[arg(long, conflicts_with_all = ["pid", "player"], help = "Remember the mode for all current and future Studio windows")]
     global: bool,
     #[arg(long, help = "Target an exact local Studio process")]

@@ -306,7 +306,7 @@ impl Fixture {
             project: root.join("renium.project.jsonc").display().to_string(),
             root: root.display().to_string(),
             source: root.join("src").display().to_string(),
-            experience: String::new(),
+            experience: root.display().to_string(),
             resource_lease: None,
             place_id: Some(20),
             game_id: Some(10),
@@ -424,6 +424,67 @@ fn summary(verified: bool) -> Map<String, Value> {
         summary.insert("verifiedPushProof".into(), json!({"test":true}));
     }
     summary
+}
+
+#[test]
+fn pull_protection_tracks_the_latest_sync_of_each_path() -> Result<()> {
+    use crate::snapshot::export::file_publish_state;
+    let fixture = Fixture::new()?;
+    let context = &fixture.context;
+    let bridge = fixture.bridge.as_ref().unwrap();
+    let root = Path::new(&context.root);
+    let key = PairIdentity::from_context(context, bridge)?.pair_key();
+    let service = PathBuf::from("src/ReplicatedStorage");
+    let file = service.join("New.luau");
+    let store = PathBuf::from("instances/ReplicatedStorage.renium");
+    let guard = || pull_guard(context, bridge, false);
+    assert!(guard()?.files.scopes.is_empty());
+    let paths = vec![service.clone(), store.clone()];
+    remember_pushed(context, bridge, &paths, &fixture.desired)?;
+    bridge.verified_full_pushes.lock_recover().insert(
+        "push-fixture".into(),
+        VerifiedFullPush {
+            connections: bridge.runtime_connection_signature("push-fixture"),
+            input: json!({"root":context.root}),
+            project: fixture.desired.clone(),
+            paths,
+            proof: json!({"id":1}),
+            expires: Instant::now() + Duration::from_secs(60),
+            sourcemap: None,
+            pushed_from_pull: None,
+            #[cfg(windows)]
+            relay: None,
+        },
+    );
+    guard()?.remember(
+        &[service],
+        &[],
+        &BTreeMap::from([(file.clone(), file_publish_state(b"new"))]),
+    )?;
+    let snapshot = |bytes: &[u8]| ProjectSnapshot {
+        entries: BTreeMap::from([(store.clone(), SnapshotEntry::File(bytes.to_vec()))]),
+    };
+    remember_pushed(
+        context,
+        bridge,
+        std::slice::from_ref(&store),
+        &snapshot(b"manual"),
+    )?;
+    assert_eq!(
+        guard()?.files.hashes[&store],
+        crate::system::files::sha256_hex(b"manual")
+    );
+    let mut live = StoredSnapshot::write(root, &key, &fixture.desired)?;
+    live.replace_scopes(root, &key, std::slice::from_ref(&store), &snapshot(b"live"))?;
+    assert_eq!(
+        guard()?.files.hashes[&store],
+        crate::system::files::sha256_hex(b"live")
+    );
+    assert_eq!(
+        guard()?.files.hashes[&file],
+        crate::system::files::sha256_hex(b"new")
+    );
+    Ok(())
 }
 
 #[test]

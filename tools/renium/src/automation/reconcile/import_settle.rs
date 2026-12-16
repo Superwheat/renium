@@ -96,8 +96,9 @@ impl Journal {
         }
         // Read the version before interpreting fields. Named fields allow
         // compatible additions; arrays are the original version-one format.
-        let header: Value = rmp_serde::from_slice(&bytes)
-            .context("Cannot read the import settlement journal; run rbx pl to recover")?;
+        let header: Value = rmp_serde::from_slice(&bytes).context(
+            "Cannot read the import settlement journal; run rbx pl --replace-local to recover",
+        )?;
         let version = header
             .get("version")
             .or_else(|| header.get(0))
@@ -106,13 +107,14 @@ impl Journal {
             version == Some(1) || version == Some(OPTIONAL_VERSION.into()),
             "Unsupported import settlement journal; run a full pull to recover"
         );
-        let record: Record = rmp_serde::from_slice(&bytes)
-            .context("Cannot decode the import settlement journal; run rbx pl to recover")?;
+        let record: Record = rmp_serde::from_slice(&bytes).context(
+            "Cannot decode the import settlement journal; run rbx pl --replace-local to recover",
+        )?;
         anyhow::ensure!(
             record.paths.iter().all(|path| path
                 .components()
                 .all(|part| matches!(part, Component::Normal(_) | Component::CurDir))),
-            "The import settlement journal names a path outside the project; run rbx pl to recover"
+            "The import settlement journal names a path outside the project; run rbx pl --replace-local to recover"
         );
         Ok(Some(Self {
             directory,
@@ -199,7 +201,7 @@ pub(super) fn begin(context: &BoundContext, start: ImportStart<'_>) -> Result<()
     let directory = directory(context);
     anyhow::ensure!(
         !pending(context),
-        "An earlier import still needs settlement; run rbx pl"
+        "An earlier import still needs settlement; run rbx pl --replace-local"
     );
     let packs = directory.join("packs");
     let mut nonce = [0u8; 16];
@@ -1534,7 +1536,7 @@ fn unsettled_notice(operation: u16, reason: &str) {
         op::PUSH | op::PULL | op::LIVE_START | op::STUDIO_CLOSE | op::STUDIO_OPEN
     ) {
         crate::daemon::emit_request_notice(&format!(
-            "The files of the last push were not settled: {reason}. Repeat rbx ps to reconcile your files, or run rbx pl to take Studio's state."
+            "The files of the last push were not settled: {reason}. Repeat rbx ps to reconcile your files, or run rbx pl --replace-local to take Studio's state."
         ));
     }
 }
@@ -1553,7 +1555,7 @@ fn restore_moved_aside(root: &Path, record: &Record) -> Result<()> {
                 .file_name()
                 .and_then(|name| name.to_str())
                 .is_some_and(|name| name.starts_with(".renium-export-")),
-        "The import settlement journal names a stage outside the project; run rbx pl to recover"
+        "The import settlement journal names a stage outside the project; run rbx pl --replace-local to recover"
     );
     let staged = container.join(root.file_name().context("Project root has no name")?);
     let previous = container.join("previous");
@@ -1661,7 +1663,7 @@ fn restore_missing(backup: &Path, root: &Path, staged: &Path) -> Result<()> {
 }
 
 fn root_history(context: &BoundContext, summary: &Map<String, Value>) -> Result<PathBuf> {
-    let id = summary.get("historyId").and_then(Value::as_str).context("The daemon stopped before the import commit was recorded. Run rbx pl to recover; no import will be repeated")?;
+    let id = summary.get("historyId").and_then(Value::as_str).context("The daemon stopped before the import commit was recorded. Run rbx pl --replace-local to recover; no import will be repeated")?;
     anyhow::ensure!(
         Path::new(id).components().count() == 1
             && matches!(
@@ -1705,13 +1707,14 @@ fn recover(
         release.retain_until = attributes.as_ref().map(|relay: &NativeRelay| relay.ends);
     }
     let proof = capture_push_proof(bridge, &guard)?
-        .context("Studio cannot prove a stable recovery capture; run rbx pl")?;
+        .context("Studio cannot prove a stable recovery capture; run rbx pl --replace-local")?;
     let settlement = settle(context, bridge, (services, None), &mut work, &proof)?;
     release.proof = Some(proof);
     acknowledge_verified_push(bridge, services, &guard, &mut release)?;
     let Settlement::Published(current) = settlement else {
         return Ok(false);
     };
+    remember_pushed(context, bridge, &work.paths, &current.0)?;
     retain_full_push(
         bridge,
         input.as_ref(),
@@ -2464,7 +2467,7 @@ mod tests {
                 assert_eq!(
                     notices,
                     [
-                        "The files of the last push were not settled: the daemon stopped before settlement finished. Repeat rbx ps to reconcile your files, or run rbx pl to take Studio's state."
+                        "The files of the last push were not settled: the daemon stopped before settlement finished. Repeat rbx ps to reconcile your files, or run rbx pl --replace-local to take Studio's state."
                     ],
                     "{case}"
                 );

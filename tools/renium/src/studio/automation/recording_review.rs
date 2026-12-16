@@ -403,11 +403,58 @@ pub(crate) fn review(
     frame: Option<u32>,
     output: Option<&Path>,
 ) -> Result<Value> {
+    review_selected(file, page, frame, output, &[], &[])
+}
+
+fn sample_frames(times: &[u64], frames: &[u32], at_ms: &[u64]) -> Result<Vec<u32>> {
+    let mut selected = frames.to_vec();
+    selected.extend(
+        at_ms
+            .iter()
+            .map(|t| times.partition_point(|time| time <= t).max(1) as u32),
+    );
+    selected.sort_unstable();
+    selected.dedup();
+    anyhow::ensure!(
+        !selected.is_empty()
+            && selected.len() <= PAGE_SIZE as usize
+            && selected[0] > 0
+            && selected[selected.len() - 1] as usize <= times.len(),
+        "Use `rbx rf FILE --frames 1,2` with up to {PAGE_SIZE} frames from 1 to {}",
+        times.len()
+    );
+    Ok(selected)
+}
+
+#[test]
+fn samples_follow_variable_frame_times() {
+    assert_eq!(
+        sample_frames(&[0, 25, 90], &[], &[0, 55, 75, 90]).unwrap(),
+        [1, 2, 3]
+    );
+    assert!(sample_frames(&[0], &[0], &[]).is_err());
+}
+
+pub(crate) fn review_selected(
+    file: &Path,
+    page: Option<u32>,
+    frame: Option<u32>,
+    output: Option<&Path>,
+    frames: &[u32],
+    at_ms: &[u64],
+) -> Result<Value> {
     let file =
         canonical_path(file).with_context(|| format!("Recording not found: {}", file.display()))?;
     let mut video = Video::open(&file)?;
-    let selected = selection(&video.times, page, frame)?;
-    let mode = if frame.is_some() {
+    let custom = !frames.is_empty() || !at_ms.is_empty();
+    let selected = if custom {
+        sample_frames(&video.times, frames, at_ms)?
+    } else {
+        selection(&video.times, page, frame)?
+    };
+    let mode = if custom {
+        "selection"
+    } else if frame.is_some() {
         "frame"
     } else if page.is_some() {
         "page"
@@ -419,6 +466,7 @@ pub(crate) fn review(
     let name = match (page, frame) {
         (Some(page), _) => format!("page-{page:04}.png"),
         (_, Some(frame)) => format!("frame-{frame:06}.png"),
+        _ if custom => "selection.png".to_owned(),
         _ => "overview.png".to_owned(),
     };
     let output = std::path::absolute(
@@ -477,7 +525,14 @@ pub(super) fn attach_overview(recording: &mut Value) {
 
 pub(crate) fn command(args: RecordReviewArgs) -> Result<()> {
     print_json_output(
-        &review(&args.file, args.page, args.frame, args.output.as_deref())?,
+        &review_selected(
+            &args.file,
+            args.page,
+            args.frame,
+            args.output.as_deref(),
+            &args.frames,
+            &args.at_ms,
+        )?,
         false,
     )
 }

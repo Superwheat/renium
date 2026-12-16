@@ -127,6 +127,115 @@ fn args(extra: &[&str]) -> ComparePlaceArgs {
 }
 
 #[test]
+fn subtree_bounds_include_unchanged_parts_and_exclude_siblings() {
+    fn place() -> Result<WeakDom> {
+        let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+        let workspace = dom.insert(dom.root_ref(), InstanceBuilder::new("Workspace"));
+        let area = dom.insert(workspace, InstanceBuilder::new("Folder").with_name("Area"));
+        dom.insert(
+            area,
+            InstanceBuilder::new("Part")
+                .with_name("Origin")
+                .with_property("size", Vector3::new(8., 4., 8.))
+                .with_property(
+                    "CFrame",
+                    CFrame::new(Vector3::new(0., 0., 0.), Matrix3::identity()),
+                ),
+        );
+        for (parent, x) in [(area, 10.), (workspace, 100.)] {
+            dom.insert(
+                parent,
+                InstanceBuilder::new("Part")
+                    .with_property("size", Vector3::new(6., 4., 8.))
+                    .with_property(
+                        "CFrame",
+                        CFrame::new(Vector3::new(x, 2., 5.), Matrix3::identity()),
+                    ),
+            );
+        }
+        Ok(dom)
+    }
+    let result = super::compare(
+        &mut place,
+        &mut place,
+        None,
+        &args(&["--path", "Workspace.Area", "--bounds"]),
+    )
+    .unwrap();
+    assert_eq!(result["subtrees"]["after"]["count"], 3, "{result}");
+    assert_eq!(
+        result["subtrees"]["after"]["bounds"]["min"],
+        json!([-4., -2., -4.]),
+        "{result}"
+    );
+    assert_eq!(
+        result["subtrees"]["before"]["bounds"]["max"],
+        json!([13., 4., 9.]),
+        "{result}"
+    );
+}
+
+#[test]
+fn subtree_selectors_cover_moves_literal_names_ordinals_and_descendant_values() -> Result<()> {
+    let door_id = rbx_dom_weak::types::UniqueId::now().unwrap();
+    let place = |moved: bool| {
+        let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+        let workspace = dom.insert(dom.root_ref(), InstanceBuilder::new("Workspace"));
+        let map = dom.insert(
+            workspace,
+            InstanceBuilder::new("Folder").with_name("Map.v1"),
+        );
+        dom.insert(map, InstanceBuilder::new("Folder").with_name("Pad"));
+        let pad = dom.insert(map, InstanceBuilder::new("Folder").with_name("Pad"));
+        dom.insert(
+            if moved { workspace } else { pad },
+            InstanceBuilder::new("Part")
+                .with_name("Door")
+                .with_property("UniqueId", door_id),
+        );
+        if !moved {
+            let removed = dom.insert(pad, InstanceBuilder::new("Folder").with_name("Removed"));
+            dom.insert(
+                removed,
+                InstanceBuilder::new("StringValue").with_property("Value", "kept"),
+            );
+        }
+        dom
+    };
+    let services = BTreeSet::from(["Workspace".to_owned()]);
+    let path = r#"["Workspace","Map.v1","Pad[2]"]"#;
+    let result = compare(
+        place(false),
+        place(true),
+        &services,
+        &args(&["--path", path, "--values"]),
+    )?;
+    assert_eq!(result["subtrees"]["before"]["count"], 4, "{result}");
+    assert_eq!(result["subtrees"]["after"]["count"], 1);
+    assert_eq!(result["matches"], false);
+    let door = &result["differences"][0];
+    assert_eq!(door["kind"], "moved", "{result}");
+    assert_eq!(door["after"]["path"], json!(["Workspace", "Door"]));
+    assert!(
+        result["differences"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["descendantValues"][0]["properties"]["Value"] == "kept"),
+        "{result}"
+    );
+    let missing = compare(
+        place(false),
+        place(true),
+        &services,
+        &args(&["--path", path, "--path", "Workspace.Typo"]),
+    )
+    .unwrap_err();
+    assert!(missing.to_string().contains("Workspace.Typo"));
+    Ok(())
+}
+
+#[test]
 fn failed_place_encoding_preserves_the_existing_file() {
     let root =
         crate::system::files::create_unique_directory(&std::env::temp_dir(), "renium-place-diff-")

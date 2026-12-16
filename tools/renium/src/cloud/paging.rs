@@ -1,5 +1,6 @@
 //! Following page tokens for list operations and merging the pages into one
 //! result.
+use std::collections::HashSet;
 use std::num::NonZeroUsize;
 
 use anyhow::Result;
@@ -48,7 +49,7 @@ pub(super) struct Pages {
 }
 
 impl Pager<'_> {
-    /// Fetches pages until the plan is met, a page comes back empty, the API
+    /// Fetches pages until the plan is met, a cursor repeats, the API
     /// has no next page, or `until` accepts a page.
     pub(super) fn collect(
         &self,
@@ -59,6 +60,13 @@ impl Pager<'_> {
         let mut merged: Option<Value> = None;
         let mut items = 0;
         let mut pages = 0;
+        let mut seen = HashSet::new();
+        if let Some(cursor) = request
+            .pointer(&format!("/query/{}", self.token))
+            .and_then(Value::as_str)
+        {
+            seen.insert(cursor.to_owned());
+        }
         loop {
             if let Some(size) = self.plan.page_size(items) {
                 request["query"][self.size] = json!(size);
@@ -73,8 +81,8 @@ impl Pager<'_> {
                 Some(merged) => append(merged, body),
                 None => merged = Some(body),
             }
+            let token = token.filter(|cursor| seen.insert(cursor.clone()));
             let finished = done
-                || added == 0
                 || pages >= self.plan.pages
                 || self.plan.limit.is_some_and(|limit| items >= limit);
             match token {
@@ -113,7 +121,9 @@ fn append(merged: &mut Value, page: Value) {
         return;
     };
     for (name, value) in page {
-        if let (Some(Value::Array(items)), Value::Array(more)) = (merged.get_mut(&name), value) {
+        if let Value::Array(more) = value
+            && let Value::Array(items) = merged.entry(name).or_insert_with(|| json!([]))
+        {
             items.extend(more);
         }
     }
@@ -178,13 +188,16 @@ mod tests {
     }
 
     #[test]
-    fn an_empty_page_with_a_fresh_token_stops_the_loop() {
+    fn sparse_pages_continue_until_the_cursor_repeats() {
         let source = vec![
-            json!({"items": [], "nextPageToken": "t1"}),
-            json!({"items": [1], "nextPageToken": null}),
+            json!({"nextPageToken": "t1"}),
+            json!({"items":[1], "nextPageToken": "t2"}),
+            json!({"items":[], "nextPageToken": "t3"}),
+            json!({"items":[2], "nextPageToken": "t1"}),
         ];
         let (result, requests) = run(Plan::new(None, None, true), &source);
-        assert_eq!(requests.len(), 1);
-        assert!(result.more);
+        assert_eq!(requests.len(), 4);
+        assert_eq!(result.body["items"], json!([1, 2]));
+        assert!(!result.more);
     }
 }

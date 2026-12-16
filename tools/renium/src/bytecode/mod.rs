@@ -1567,7 +1567,104 @@ fn high_level_response(ctx: HighLevelBytecodeContext, mode: OutputMode) -> Map<S
     response
 }
 
-pub(super) fn find_command(args: FindArgs) -> Result<()> {
+pub(super) fn find_command(mut args: FindArgs) -> Result<()> {
+    let source = |field: &str| field.eq_ignore_ascii_case("Source");
+    if let Some((field, text)) = args.contains.as_deref().and_then(|s| s.split_once('='))
+        && source(field)
+    {
+        bail!("Search script source with `rbx sg -i {text:?}`");
+    }
+    if args.count_by.as_deref().is_some_and(source) {
+        bail!("Count script matches with `rbx sg -c TEXT`");
+    }
+    args.all_services |= args.service.as_deref() == Some("*")
+        || args.query_or_service.as_deref() == Some("*")
+        || (args.service.is_none() && args.query_or_service.is_none());
+    let mut counts = BTreeMap::new();
+    let mut rows = Vec::new();
+    if args.all_services {
+        let (root, src) =
+            configured_project_layout(&args.project.project_root, &args.project.src_root)?;
+        if args.query_or_service.as_deref() == Some("*") {
+            args.query_or_service = args.query.take();
+        }
+        for dir in crate::project::storage::service_directories(&absolutize_under(&root, &src))? {
+            if !service_settings_path(&dir).is_file() {
+                continue;
+            }
+            args.service = Some(
+                dir.file_name()
+                    .and_then(|n| n.to_str())
+                    .context("Invalid service name")?
+                    .into(),
+            );
+            find_service(&args, &mut counts, &mut rows)?;
+            if !args.all && args.limit > 0 && rows.len() >= args.limit {
+                break;
+            }
+        }
+        if args.count_by.is_none() {
+            return print_json_output(&Value::Array(rows), args.pretty);
+        }
+    } else {
+        find_service(&args, &mut counts, &mut rows)?;
+    }
+    if args.count_by.is_some() {
+        print_json_output(&json!(counts), args.pretty)?;
+    }
+    Ok(())
+}
+
+fn find_value(document: &SettingsBytecode, index: usize, field: &str) -> Option<String> {
+    let instance = &document.instances[index];
+    let value = if let Some(name) = field.strip_prefix('@') {
+        instance
+            .attributes
+            .get(name)
+            .or_else(|| {
+                instance
+                    .attributes
+                    .iter()
+                    .find(|(key, _)| key.eq_ignore_ascii_case(name))
+                    .map(|(_, v)| v)
+            })?
+            .clone()
+    } else if let Some(metadata) = ["Name", "ClassName", "Parent"]
+        .into_iter()
+        .find(|key| key.eq_ignore_ascii_case(field))
+    {
+        instance_api::get_instance_property(document, index, metadata, PropertyScope::Metadata)?
+    } else {
+        let canonical =
+            canonical_stored_property_name(document, index, field, PropertyScope::Property).ok()?;
+        instance
+            .properties
+            .get(canonical.as_deref().unwrap_or(field))
+            .cloned()
+            .or_else(|| reflected_property_default(&instance.class_name, field).map(|(_, v)| v))?
+    };
+    Some(match value {
+        Value::String(text) => text,
+        _ => value.to_string(),
+    })
+}
+
+fn find_service(
+    args: &FindArgs,
+    counts: &mut BTreeMap<String, usize>,
+    rows: &mut Vec<Value>,
+) -> Result<()> {
+    let contains = args
+        .contains
+        .as_deref()
+        .map(|s| {
+            s.split_once('=')
+                .context("Use `rbx f --contains Text=Shop`")
+        })
+        .transpose()?
+        .map(|(field, text)| (field, text.to_lowercase()));
+    let value_fields = [contains.as_ref().map(|v| v.0), args.count_by.as_deref()];
+
     let selection = high_level_service_and_value(
         args.service.as_deref(),
         args.query_or_service.as_deref(),
@@ -1591,7 +1688,8 @@ pub(super) fn find_command(args: FindArgs) -> Result<()> {
         .as_deref()
         .filter(|value| !value.trim().is_empty())
         .or(path_from_service.as_deref());
-    let has_structured_filters = args.name.as_deref().is_some_and(|value| !value.is_empty())
+    let has_structured_filters = value_fields.iter().any(Option::is_some)
+        || args.name.as_deref().is_some_and(|value| !value.is_empty())
         || args
             .class_name
             .as_deref()
@@ -1654,18 +1752,22 @@ pub(super) fn find_command(args: FindArgs) -> Result<()> {
     };
 
     let structured = has_structured_filters.then_some(InstanceQuery {
-        name: args.name,
-        class_name: args.class_name,
+        name: args.name.clone(),
+        class_name: args.class_name.clone(),
         parent_settings_id: None,
-        tag: args.tag,
+        tag: args.tag.clone(),
         properties,
         attributes,
     });
     let compared = explorer_search_value_names(&groups);
-    let values =
-        structured.as_ref().is_some_and(InstanceQuery::reads_values) || !compared.is_empty();
+    let values = structured.as_ref().is_some_and(InstanceQuery::reads_values)
+        || !compared.is_empty()
+        || value_fields.iter().any(Option::is_some);
     let reads = |name: &str| {
-        structured.as_ref().is_some_and(|query| query.reads(name))
+        value_fields.iter().flatten().any(|field| {
+            field.trim_start_matches('@').eq_ignore_ascii_case(name)
+                || (field.starts_with('@') && name == "Attributes")
+        }) || structured.as_ref().is_some_and(|query| query.reads(name))
             || !compared.is_empty() && explorer_search_reads(&compared, name)
     };
     let scoped = (0..ctx.document.instances.len())
@@ -1691,30 +1793,48 @@ pub(super) fn find_command(args: FindArgs) -> Result<()> {
             {
                 return true;
             }
+            if let Some((field, text)) = &contains
+                && !find_value(document, index, field)
+                    .is_some_and(|v| v.to_lowercase().contains(text))
+            {
+                return true;
+            }
+            if let Some(field) = &args.count_by {
+                if let Some(value) = find_value(document, index, field) {
+                    *counts.entry(value).or_default() += 1;
+                }
+                return true;
+            }
             match_indices.push(index);
-            limit == 0 || match_indices.len() < limit
+            limit == 0 || rows.len() + match_indices.len() < limit
         },
     )?;
 
+    if args.count_by.is_some() || (args.all_services && match_indices.is_empty()) {
+        return Ok(());
+    }
     // The text lines show a match's path and class alone.
     if args.fields != FIND_DEFAULT_FIELDS {
         ctx.fill(&match_indices)?;
     }
     let projection = ctx.projection(mode, fields.as_ref());
-    if let Some(row_fields) = tree_text::row_fields(
-        &projection,
-        &args.fields,
-        FIND_DEFAULT_FIELDS,
-        TextForm::Paths,
-        &match_indices,
-    ) && let Some(text) = tree_text::match_lines(
-        &ctx.document,
-        &ctx.path_segments_by_index,
-        &ctx.path_ordinals_by_index,
-        &match_indices,
-        limit,
-        &row_fields,
-    ) {
+    if !args.all_services
+        && let Some(row_fields) = tree_text::row_fields(
+            &projection,
+            &args.fields,
+            FIND_DEFAULT_FIELDS,
+            TextForm::Paths,
+            &match_indices,
+        )
+        && let Some(text) = tree_text::match_lines(
+            &ctx.document,
+            &ctx.path_segments_by_index,
+            &ctx.path_ordinals_by_index,
+            &match_indices,
+            limit,
+            &row_fields,
+        )
+    {
         println!("{text}");
         return Ok(());
     }
@@ -1725,6 +1845,10 @@ pub(super) fn find_command(args: FindArgs) -> Result<()> {
         .map(|index| projection.node(index, false))
         .collect::<Vec<_>>();
 
+    if args.all_services {
+        rows.extend(matches);
+        return Ok(());
+    }
     if mode.uses_short_keys() {
         return print_json_output(&Value::Array(matches), args.pretty);
     }
@@ -1963,6 +2087,7 @@ pub(super) fn bytecode_get_property(mut args: BytecodeGetPropertyArgs) -> Result
     fill_rows(&mut document, rows.as_mut(), &[index])?;
     let (path_segments, path_ordinals) = build_editor_instance_path_parts(&document, &service);
     let mut values = Map::new();
+    let mut missing = Vec::new();
     for property in &properties {
         let value = stored_property_value(
             &document,
@@ -1974,8 +2099,19 @@ pub(super) fn bytecode_get_property(mut args: BytecodeGetPropertyArgs) -> Result
             source_paths.as_deref(),
             canonical_settings_ids.as_deref().unwrap_or(&[]),
             (&path_segments, &path_ordinals),
-        )?;
-        values.insert(property.clone(), value);
+        );
+        match value {
+            Ok(value) => {
+                values.insert(property.clone(), value);
+            }
+            Err(error) if args.partial && error.to_string().contains("not found:") => {
+                missing.push(property)
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    if args.partial {
+        return print_json_output(&json!({"values":values,"missing":missing}), args.pretty);
     }
     // One property prints its value alone, as before; several print one object
     // keyed by the names as given, so one call reads a whole set.
@@ -2049,7 +2185,14 @@ fn stored_property_value(
     }
     bail!(
         "{}",
-        property_not_found_message(&document.instances[index], service, property, scope)
+        property_not_found_message(
+            &document.instances[index],
+            service,
+            property,
+            scope,
+            path_segments[index].as_deref().unwrap_or_default(),
+            path_ordinals[index].as_deref()
+        )
     )
 }
 
@@ -2060,6 +2203,8 @@ fn property_not_found_message(
     service: &str,
     property: &str,
     scope: PropertyScope,
+    segments: &[String],
+    ordinals: Option<&[usize]>,
 ) -> String {
     let (label, stored): (&str, Vec<&str>) = match scope {
         PropertyScope::Attribute => (
@@ -2081,7 +2226,7 @@ fn property_not_found_message(
         ),
     };
     let stored = closest_property_names(property, stored);
-    let known = if matches!(scope, PropertyScope::Auto | PropertyScope::Property) {
+    let mut known = if matches!(scope, PropertyScope::Auto | PropertyScope::Property) {
         closest_property_names(property, reflected_property_names(&instance.class_name))
             .into_iter()
             .filter(|name| !stored.iter().any(|seen| seen.eq_ignore_ascii_case(name)))
@@ -2089,7 +2234,22 @@ fn property_not_found_message(
     } else {
         Vec::new()
     };
-    let mut message = format!("Property not found: {property}");
+    let (kind, fields) = if matches!(scope, PropertyScope::Attribute) {
+        ("Attribute", "attrs")
+    } else {
+        ("Property", "props")
+    };
+    let mut message = match known
+        .iter()
+        .position(|name| name.eq_ignore_ascii_case(property))
+    {
+        Some(index) => format!(
+            "{} is a {} property the saved files do not hold by itself (it derives from another one, as Position does from CFrame); read it live with `rbx l --edit`",
+            known.remove(index),
+            instance.class_name
+        ),
+        None => format!("{kind} not found: {property}"),
+    };
     if !stored.is_empty() {
         message.push_str(&format!("; {label} {}", stored.join(", ")));
     }
@@ -2100,10 +2260,16 @@ fn property_not_found_message(
             known.join(", ")
         ));
     }
-    message.push_str(&format!(
-        " (rbx in {service} {} -F props lists all)",
-        instance.name
-    ));
+    let path = match explorer::compact_path_string(segments, ordinals) {
+        Some(path) if segments.first().is_some_and(|s| s == service) => format!("'{path}'"),
+        Some(path) => format!("{service} '{path}'"),
+        None => format!(
+            "{service} --path '{}' --ords '{}'",
+            json!(segments),
+            json!(ordinals.unwrap_or_default())
+        ),
+    };
+    message.push_str(&format!(" (rbx in {path} -F {fields} lists all)"));
     message
 }
 
@@ -2811,11 +2977,12 @@ fn bytecode_set_property_where(mut args: BytecodeSetPropertyArgs, query: &str) -
             result["studioApplied"] = studio.apply_in_studio()?;
         }
         result["push"] = crate::bytecode::edit::push_stored_instances(
-            settings_file.clone(),
-            ids.clone(),
-            crate::bytecode::edit::PushedScope::Instance,
+            crate::bytecode::edit::stored_instances_push(
+                settings_file.clone(),
+                ids.clone(),
+                crate::bytecode::edit::PushedScope::Instance,
+            ),
             args.slow_import,
-            HashMap::new(),
         )?;
         let (properties, attributes) = if args.scope.eq_ignore_ascii_case("attribute") {
             (Vec::new(), set_names)
@@ -2994,11 +3161,12 @@ pub(crate) fn bytecode_rename_where(
             result["studioApplied"] = studio.apply_in_studio()?;
         }
         result["push"] = crate::bytecode::edit::push_stored_instances(
-            settings_file.clone(),
-            ids.clone(),
-            crate::bytecode::edit::PushedScope::Subtree,
+            crate::bytecode::edit::stored_instances_push(
+                settings_file.clone(),
+                ids.clone(),
+                crate::bytecode::edit::PushedScope::Subtree,
+            ),
             false,
-            HashMap::new(),
         )?;
         let (mut after, mut after_rows) = SettingsBytecode::read_by_rows(&settings_file)?;
         let after_paths = build_editor_instance_paths(&after, &service);

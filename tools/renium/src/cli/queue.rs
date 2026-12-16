@@ -48,37 +48,61 @@ fn without_leading_root(mut args: &[String]) -> &[String] {
     }
 }
 
-/// Whether a command only reads files, saved data, a console or the client's
-/// GUI list. Nothing a later command of a queue does can depend on it, so its
-/// failure does not stop the queue. A command that does not parse is not one.
 pub(crate) fn is_lookup(args: &[String]) -> bool {
+    read_only(args, false)
+}
+
+// A failed syntax check must still block a later push.
+pub(crate) fn read_only(args: &[String], include_checks: bool) -> bool {
     let args = without_leading_root(args);
-    let Ok(cli) =
-        Cli::try_parse_from(std::iter::once("rbx").chain(args.iter().map(String::as_str)))
-    else {
-        return false;
-    };
-    matches!(
-        cli.command,
-        Commands::ScriptSearch(_)
-            | Commands::ScriptGrep(_)
-            | Commands::ScriptRead(_)
-            | Commands::Find(_)
-            | Commands::Tree(_)
-            | Commands::Inspect(_)
-            | Commands::BytecodeGetProperty(_)
-            | Commands::QueryPlace(_)
-            | Commands::ComparePlace(_)
-            | Commands::View(_)
-            | Commands::ExplainPath(_)
-            | Commands::ProjectValidate(_)
-            | Commands::Docs(_)
-            | Commands::GetConsoleOutput(_)
-            | Commands::Ui(_)
-            | Commands::ListClients(_)
-            | Commands::RecordReview(_)
-            | Commands::LiveStatus(_)
-            | Commands::StudioStatus(_)
-            | Commands::LinkStatus(_)
-    )
+    let cli =
+        match Cli::try_parse_from(std::iter::once("rbx").chain(args.iter().map(String::as_str))) {
+            Ok(cli) => cli,
+            Err(error) => {
+                return matches!(
+                    error.kind(),
+                    clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::DisplayVersion
+                );
+            }
+        };
+    match cli.command {
+        Commands::CheckLuau(_) => include_checks,
+        Commands::ComparePlace(cmp) => !cmp.copy,
+        Commands::GetConsoleOutput(console) => !console.clear && !console.follow,
+        Commands::ExecuteLuau(luau) => luau.read_output.is_some(),
+        Commands::OpenCloud(cloud) => cloud.reads_only(),
+        Commands::StudioReopen(args) => args.check,
+        Commands::StudioDevice(args) => matches!(args.action.as_str(), "status" | "list"),
+        Commands::StudioAudio(args) => args.action == crate::studio::audio::Action::Status,
+        Commands::StudioFps(args) => args.action == crate::studio::fps::Action::Status,
+        Commands::RenderQuality(args) => args.action == "show",
+        Commands::NetworkSimulation(args) => matches!(args.action.as_str(), "show" | "presets"),
+        Commands::Daemon(args) => {
+            use crate::project::workflows::DaemonCommand;
+            matches!(args.command, DaemonCommand::Status(_) | DaemonCommand::List)
+        }
+        Commands::EditorRevert(args) => args.list || args.preview.is_some() || args.print,
+        Commands::RecordReview(args) => args.output.is_none(),
+        Commands::Help(_)
+        | Commands::ScriptSearch(_)
+        | Commands::ScriptGrep(_)
+        | Commands::ScriptRead(_)
+        | Commands::Find(_)
+        | Commands::Tree(_)
+        | Commands::Inspect(_)
+        | Commands::BytecodeGetProperty(_)
+        | Commands::QueryPlace(_)
+        | Commands::View(_)
+        | Commands::ExplainPath(_)
+        | Commands::ProjectValidate(_)
+        | Commands::Docs(_)
+        | Commands::Ui(_)
+        | Commands::ListClients(_)
+        | Commands::AssetSearch(_)
+        | Commands::JobStatus(_)
+        | Commands::LiveStatus(_)
+        | Commands::StudioStatus(_)
+        | Commands::LinkStatus(_) => true,
+        _ => false,
+    }
 }

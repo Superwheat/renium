@@ -11,11 +11,11 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use clap::Args;
+use clap::{Args, Parser};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::cli::queue::is_lookup;
+use crate::cli::queue::{is_lookup, read_only};
 use crate::system::LockRecover;
 
 pub(crate) mod register;
@@ -91,6 +91,7 @@ fn tool() -> Value {
                     "type": "string",
                     "description": "Text fed to each command's stdin, for --batch -, -j - and se --new",
                 },
+                "timing":{"type":"boolean","description":"Include per-step batch queue, worker acquisition and execution times"},
                 "cwd": {
                     "type": "string",
                     "description": "Only for a project in another folder; leave out for this one",
@@ -111,7 +112,7 @@ struct Server {
     shutting_down: AtomicBool,
     workers: Mutex<Vec<worker::Worker>>,
     calls: Mutex<HashMap<String, Arc<AtomicBool>>>,
-    single_step_streak: Mutex<usize>,
+    single_step_streak: Mutex<(usize, Option<Instant>)>,
     #[cfg(windows)]
     job: CommandJob,
 }
@@ -241,6 +242,8 @@ impl StepInput {
 
 #[derive(Deserialize)]
 struct CallArguments {
+    #[serde(default)]
+    timing: bool,
     args: Option<Vec<String>>,
     steps: Option<Vec<StepInput>>,
     stdin: Option<String>,
@@ -270,7 +273,7 @@ impl Server {
             shutting_down: AtomicBool::new(false),
             workers: Mutex::new(Vec::new()),
             calls: Mutex::new(HashMap::new()),
-            single_step_streak: Mutex::new(0),
+            single_step_streak: Mutex::default(),
             #[cfg(windows)]
             job: CommandJob::new().context("Could not create the job for the commands")?,
         })
@@ -446,6 +449,7 @@ impl Server {
     }
 
     fn call(&self, params: &Value, cancelled: &AtomicBool) -> Result<Value, (i64, String)> {
+        let began = Instant::now();
         let name = params.get("name").and_then(Value::as_str).unwrap_or("");
         if name != "rbx" {
             return Err((INVALID_PARAMS, format!("Unknown tool: {name}")));
@@ -456,6 +460,7 @@ impl Server {
             .unwrap_or_else(|| json!({}));
         let arguments: CallArguments = serde_json::from_value(arguments)
             .map_err(|error| (INVALID_PARAMS, format!("Invalid arguments: {error}")))?;
+        let batch = arguments.steps.is_some();
         let steps: Vec<(Vec<String>, Option<String>)> = match (arguments.args, arguments.steps) {
             (Some(args), None) => vec![(args, None)],
             (None, Some(steps)) if !steps.is_empty() => {
@@ -482,88 +487,135 @@ impl Server {
                 true,
             ));
         }
-        // A step the rest may build on stops the queue when it fails. A
-        // search or a read leaves nothing behind, so the steps after a failed
-        // one still run instead of being sent again.
         let mut content = Vec::new();
         let mut failed = false;
-        let mut started_play = false;
-        let mut started_recording = false;
-        let mut worker: Option<worker::Worker> = None;
+        let mut blocked = None;
+        let mut skipped = Vec::new();
+        let mut owned = OwnedSteps::default();
+        let mut worker = None;
+        let cleanup_token = AtomicBool::new(false);
         for (index, (raw_args, step_stdin)) in steps.iter().enumerate() {
-            let args = with_step_place(raw_args, arguments.place.as_deref());
-            let input = step_stdin.as_deref().or(arguments.stdin.as_deref());
-            let step = self.run_step(&mut worker, &args, input, &cwd, cancelled);
-            if !step.failed {
-                if step_started_new_play(&args, &step.text) {
-                    started_play = true;
-                } else if is_play_stop_step(&args) {
-                    started_play = false;
-                }
-                if is_record_start_step(&args) {
-                    started_recording = true;
-                } else if is_record_end_step(&args) {
-                    started_recording = false;
-                }
-                let images = extract_step_image_blocks(&args, &step.text, &cwd);
-                content.push(text_content(step.text));
-                content.extend(images);
+            let mut args = with_step_place(raw_args, arguments.place.as_deref());
+            let cancelled_now = cancelled.load(Ordering::Relaxed);
+            let owned_cleanup = owned.cleanup(&args);
+            let cleanup = (blocked.is_some() || cancelled_now) && owned_cleanup;
+            if !cleanup && (cancelled_now || (blocked.is_some() && !read_only(&args, true))) {
+                skipped.push((index + 1).to_string());
                 continue;
             }
-            content.push(text_content(step.text));
-            failed = true;
-            if step.cancelled || !is_lookup(&args) {
-                let remaining = &steps[index + 1..];
-                let unrun = remaining.len();
-                if unrun > 0 && !step.cancelled {
-                    content.push(text_content(format!(
-                        "step {} failed; the {unrun} after it did not run",
-                        index + 1
-                    )));
-                    if started_recording
-                        && let Some((end_raw, _)) = remaining.iter().rev().find(|(step, _)| {
-                            is_record_end_step(&with_step_place(step, arguments.place.as_deref()))
-                        })
-                    {
-                        let end_args = with_step_place(end_raw, arguments.place.as_deref());
-                        let cleanup = self.run_step(&mut worker, &end_args, None, &cwd, cancelled);
-                        if !cleanup.text.is_empty() {
-                            content.push(text_content(format!(
-                                "cleanup (`re`) ran because this batch started recording:\n{}",
-                                cleanup.text
-                            )));
-                        }
-                    }
-                    if started_play
-                        && let Some((stop_raw, _)) = remaining.iter().rev().find(|(step, _)| {
-                            is_play_stop_step(&with_step_place(step, arguments.place.as_deref()))
-                        })
-                    {
-                        let stop_args = with_step_place(stop_raw, arguments.place.as_deref());
-                        let cleanup = self.run_step(&mut worker, &stop_args, None, &cwd, cancelled);
-                        if !cleanup.text.is_empty() {
-                            content.push(text_content(format!(
-                                "cleanup (`play -x`) ran because this batch started Play:\n{}",
-                                cleanup.text
-                            )));
-                        }
-                    }
-                }
-                break;
+            if owned_cleanup {
+                owned.pin_cleanup(&mut args, cleanup);
+            }
+            let projection = step_projection(&mut args);
+            let queued = began.elapsed();
+            let acquiring = Instant::now();
+            if arguments.timing
+                && self.use_workers
+                && worker.is_none()
+                && worker::uses_persistent_worker(&args)
+            {
+                worker = self.take_worker().ok();
+            }
+            let startup = acquiring.elapsed();
+            let executing = Instant::now();
+            let input = step_stdin.as_deref().or(arguments.stdin.as_deref());
+            let step = self.run_step(
+                &mut worker,
+                &args,
+                input,
+                &cwd,
+                if owned_cleanup {
+                    &cleanup_token
+                } else {
+                    cancelled
+                },
+            );
+            failed |= step.failed;
+            if owned.blocks_after_step(&args, &step) {
+                blocked.get_or_insert(index + 1);
+            }
+            let images = if !step.failed
+                || args
+                    .iter()
+                    .any(|a| a == "--failure-shot" || a.starts_with("--failure-shot="))
+            {
+                extract_step_image_blocks(&args, &step.text, &cwd)
+            } else {
+                Vec::new()
+            };
+            let text = project_step_output(step.text, projection);
+            content.push(text_content(if cleanup {
+                format!("cleanup step {}: {text}", index + 1)
+            } else {
+                text
+            }));
+            content.extend(images);
+            if arguments.timing {
+                content.push(text_content(json!({"step":index+1,"batchQueueMs":queued.as_millis(),"workerStartupMs":startup.as_millis(),"executionMs":executing.elapsed().as_millis()}).to_string()));
             }
         }
+        if batch && (blocked.is_some() || cancelled.load(Ordering::Relaxed)) {
+            for id in owned.recording.keys() {
+                let step = self.run_step(
+                    &mut worker,
+                    &["re".into(), id.clone(), "--no-review".into()],
+                    None,
+                    &cwd,
+                    &cleanup_token,
+                );
+                content.push(text_content(format!(
+                    "recording cleanup {id}: {}",
+                    step.text
+                )));
+                failed |= step.failed;
+            }
+            for play in owned.play.values() {
+                let step = self.run_step(&mut worker, &play.stop, None, &cwd, &cleanup_token);
+                content.push(text_content(format!("Play cleanup: {}", step.text)));
+                failed |= step.failed;
+            }
+        }
+        if let Some(index) = blocked
+            && !skipped.is_empty()
+        {
+            let message = if skipped.len() == steps.len() - index {
+                format!(
+                    "step {index} failed; the {} after it did not run",
+                    skipped.len()
+                )
+            } else {
+                format!("step {index} failed; skipped steps {}", skipped.join(", "))
+            };
+            content.push(text_content(message));
+        }
+        let worker_version = worker.as_ref().and_then(|w| w.version.clone());
         if let Some(worker) = worker {
             self.return_worker(worker);
         }
-        let arg_lists: Vec<Vec<String>> = steps.into_iter().map(|(args, _)| args).collect();
-        if !failed
-            && let Some(hint) =
-                record_single_step_streak(&mut self.single_step_streak.lock_recover(), &arg_lists)
-        {
+        let overlap = self.calls.lock_recover().len() > 1;
+        if let Some(hint) = record_single_step_streak(
+            &mut self.single_step_streak.lock_recover(),
+            &steps,
+            began,
+            failed || overlap,
+        ) {
             content.push(text_content(hint.to_string()));
         }
         if let Some(notice) = crate::app::update::take_mcp_update_notice() {
-            content.push(text_content(notice));
+            let version = self.run_step_subprocess(&["--version".into()], None, &cwd, cancelled);
+            let installed = version.text.split_whitespace().nth(1).unwrap_or_default();
+            if !version.failed && semver::Version::parse(installed).is_ok() {
+                if let Some(reload) = reload_notice(
+                    crate::app::build::VERSION,
+                    worker_version.as_deref(),
+                    installed,
+                ) {
+                    self.shutdown_workers();
+                    content.push(text_content(reload));
+                } else {
+                    content.push(text_content(notice));
+                }
+            }
         }
         Ok(tool_result(content, failed))
     }
@@ -786,18 +838,68 @@ fn tool_result(content: Vec<Value>, failed: bool) -> Value {
 fn step_captures_screenshot(args: &[String]) -> bool {
     if matches!(
         step_subcommand(args).map(|(_, cmd)| cmd),
-        Some("sc" | "shot" | "screenshot" | "capture")
+        Some(
+            "sc" | "shot"
+                | "screenshot"
+                | "re"
+                | "record-end"
+                | "rf"
+                | "record-frames"
+                | "record-review"
+        )
     ) {
         return true;
     }
-    args.iter()
-        .any(|arg| arg == "--shot" || arg.starts_with("--shot="))
+    args.iter().any(|arg| {
+        matches!(
+            arg.split('=').next(),
+            Some("--shot" | "--frames-ms" | "--failure-shot")
+        )
+    })
+}
+
+// Project only after the host has the capture paths and session ownership.
+fn step_projection(args: &mut Vec<String>) -> Option<Vec<String>> {
+    let index = args
+        .iter()
+        .position(|a| a == "--fields" || a.starts_with("--fields="))?;
+    if !step_captures_screenshot(args)
+        && !is_record_start_step(args)
+        && !matches!(step_subcommand(args), Some((_, "play" | "test" | "gfx")))
+    {
+        return None;
+    }
+    let raw = option_value(args, &["--fields"]);
+    if raw.is_empty() || raw.starts_with('-') {
+        return None;
+    }
+    let count = if args[index] == "--fields" { 2 } else { 1 };
+    args.drain(index..index + count);
+    Some(raw.split(',').map(|s| s.trim().to_owned()).collect())
+}
+
+fn project_step_output(text: String, projection: Option<Vec<String>>) -> String {
+    if let Some(fields) = projection
+        && let Some(value) = step_output(&text)
+    {
+        crate::app::output::project_fields(&value, &fields).to_string()
+    } else {
+        text
+    }
 }
 
 fn collect_image_paths_from_json(value: &Value, out: &mut Vec<String>) {
     match value {
         Value::Object(map) => {
-            for key in ["outputPath", "path", "screenshot", "shot", "file"] {
+            for key in [
+                "outputPath",
+                "path",
+                "screenshot",
+                "shot",
+                "file",
+                "review",
+                "framesReview",
+            ] {
                 if let Some(entry) = map.get(key) {
                     match entry {
                         Value::String(s) if is_image_file_name(s) => out.push(s.clone()),
@@ -847,13 +949,8 @@ fn extract_step_image_blocks(args: &[String], output: &str, cwd: &Path) -> Vec<V
         return Vec::new();
     }
     let mut raw_paths = Vec::new();
-    for line in output.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with('{')
-            && let Ok(value) = serde_json::from_str::<Value>(trimmed)
-        {
-            collect_image_paths_from_json(&value, &mut raw_paths);
-        }
+    if let Some(value) = step_output(output) {
+        collect_image_paths_from_json(&value, &mut raw_paths);
     }
     let mut i = 0;
     while i < args.len() {
@@ -892,6 +989,7 @@ fn extract_step_image_blocks(args: &[String], output: &str, cwd: &Path) -> Vec<V
             continue;
         };
         if bytes.is_empty() || bytes.len() > MAX_INLINE_IMAGE_BYTES {
+            blocks.push(text_content(format!("Image saved to {} ({} bytes, inline limit {MAX_INLINE_IMAGE_BYTES}). Open the saved file.",full.display(),bytes.len())));
             continue;
         }
         let encoded = base64::encode_config(&bytes, base64::STANDARD);
@@ -940,18 +1038,216 @@ fn with_step_place(args: &[String], place: Option<&str>) -> Vec<String> {
     pinned
 }
 
-fn record_single_step_streak(streak: &mut usize, steps: &[Vec<String>]) -> Option<&'static str> {
-    if steps.len() > 1 {
-        *streak = 0;
+#[derive(Default)]
+struct OwnedSteps {
+    play: HashMap<String, PlayCleanup>,
+    recording: HashMap<String, String>,
+    graphics: HashMap<(String, String), Value>,
+}
+
+fn option_value(args: &[String], names: &[&str]) -> String {
+    args.iter()
+        .enumerate()
+        .find_map(|(i, arg)| {
+            if names.contains(&arg.as_str()) {
+                args.get(i + 1).cloned()
+            } else if let Some((key, value)) = arg.split_once('=') {
+                names.contains(&key).then(|| value.to_owned())
+            } else {
+                names
+                    .iter()
+                    .filter(|name| name.len() == 2)
+                    .find_map(|name| arg.strip_prefix(name).map(str::to_owned))
+            }
+        })
+        .unwrap_or_default()
+}
+
+struct PlayCleanup {
+    nonce: String,
+    stop: Vec<String>,
+}
+
+impl PlayCleanup {
+    fn from_start(args: &[String], text: &str, place: &str) -> Option<Self> {
+        let value = step_output(text)?;
+        if value["alreadyRunning"] == true || value["stopped"] == true {
+            return None;
+        }
+        let nonce = value["launchNonce"]
+            .as_str()
+            .filter(|n| !n.is_empty())?
+            .to_owned();
+        let mut stop = with_step_place(&["play".into(), "-x".into()], Some(place));
+        let pending = value["fixture"]["pending"] == true;
+        for flag in [
+            "--daemon",
+            "--project",
+            "--bridge-ports",
+            "--fixture",
+            "--teardown",
+        ] {
+            if !pending && matches!(flag, "--fixture" | "--teardown") {
+                continue;
+            }
+            let arg = option_value(args, &[flag]);
+            if !arg.is_empty() {
+                stop.extend([flag.into(), arg]);
+            }
+        }
+        stop.extend(["--owned-launch".into(), nonce.clone()]);
+        Some(Self { nonce, stop })
+    }
+}
+
+impl OwnedSteps {
+    fn blocks_after_step(&mut self, args: &[String], step: &Step) -> bool {
+        if !step.failed || is_play_start_step(args) {
+            self.observe(args, &step.text);
+        }
+        step.cancelled || (step.failed && !is_lookup(args))
+    }
+
+    fn observe(&mut self, args: &[String], text: &str) {
+        let place = option_value(args, &["--place"]);
+        if is_play_start_step(args) {
+            if let Some(cleanup) = PlayCleanup::from_start(args, text, &place) {
+                self.play.insert(place, cleanup);
+            }
+        } else if is_play_stop_step(args) {
+            self.play.remove(&place);
+        } else if is_record_start_step(args) {
+            if let Some(value) = step_output(text)
+                && let Some(id) = value["recordingId"].as_str()
+            {
+                self.recording.insert(id.to_owned(), place);
+            }
+        } else if is_record_end_step(args) {
+            if let Some(value) = step_output(text)
+                && let Some(id) = value["recordingId"].as_str()
+            {
+                self.recording.remove(id);
+            }
+        } else if matches!(step_subcommand(args), Some((_, "gfx"))) {
+            let key = (place, option_value(args, &["--player", "-p"]));
+            if args.iter().any(|a| a == "restore") {
+                self.graphics.remove(&key);
+            } else if let Some(value) = step_output(text)
+                && value["changed"].as_array().is_some_and(|s| !s.is_empty())
+            {
+                let previous = self.graphics.entry(key).or_insert_with(|| value.clone());
+                if previous["runtimeId"] != value["runtimeId"] {
+                    *previous = value;
+                    return;
+                }
+                previous["settings"] = value["settings"].clone();
+                for name in value["changed"].as_array().unwrap() {
+                    let changed = previous["changed"].as_array_mut().unwrap();
+                    if !changed.contains(name) {
+                        changed.push(name.clone());
+                    }
+                }
+            }
+        }
+    }
+    fn recording_id(&self, args: &[String], place: &str) -> Option<&String> {
+        if self.recording.is_empty() {
+            return None;
+        }
+        let crate::cli::Commands::RecordEnd(end) = crate::cli::Cli::try_parse_from(
+            std::iter::once("rbx").chain(args.iter().map(String::as_str)),
+        )
+        .ok()?
+        .command
+        else {
+            return None;
+        };
+        if let Some(id) = end.recording_id {
+            return self
+                .recording
+                .get_key_value(&id)
+                .filter(|(_, location)| *location == place)
+                .map(|(id, _)| id);
+        }
+        let mut ids = self
+            .recording
+            .iter()
+            .filter(|(_, location)| *location == place);
+        let (id, _) = ids.next()?;
+        ids.next().is_none().then_some(id)
+    }
+
+    fn pin_cleanup(&self, args: &mut Vec<String>, recovering: bool) {
+        let place = option_value(args, &["--place"]);
+        if is_play_stop_step(args) {
+            if let Some(play) = self.play.get(&place) {
+                args.extend(["--owned-launch".into(), play.nonce.clone()]);
+            }
+        } else if is_record_end_step(args) {
+            if let Some(id) = self.recording_id(args, &place)
+                && !args.contains(id)
+            {
+                args.push(id.clone());
+            }
+        } else if recovering
+            && matches!(step_subcommand(args), Some((_, "gfx")))
+            && let Some(guard) = self
+                .graphics
+                .get(&(place, option_value(args, &["--player", "-p"])))
+        {
+            args.extend(["--restore-guard".into(), guard.to_string()]);
+        }
+    }
+
+    fn cleanup(&self, args: &[String]) -> bool {
+        let place = option_value(args, &["--place"]);
+        (is_record_end_step(args) && self.recording_id(args, &place).is_some())
+            || (is_play_stop_step(args) && self.play.contains_key(&place))
+            || (matches!(step_subcommand(args), Some((_, "gfx")))
+                && args.iter().any(|a| a == "restore")
+                && self
+                    .graphics
+                    .contains_key(&(place, option_value(args, &["--player", "-p"]))))
+    }
+}
+
+fn reload_notice(host: &str, worker: Option<&str>, installed: &str) -> Option<String> {
+    if installed == host && worker.is_none_or(|v| v == installed) {
         return None;
     }
-    let first = steps.first()?;
-    let (_, cmd) = step_subcommand(first)?;
-    if matches!(cmd, "help" | "init" | "docs" | "setup" | "update" | "upd") {
+    let worker = worker.unwrap_or("unknown");
+    Some(format!(
+        "[renium] MCP host {host}, worker {worker}, installed CLI {installed}. Reconnect the renium MCP server to load the installed version."
+    ))
+}
+
+fn record_single_step_streak(
+    state: &mut (usize, Option<Instant>),
+    steps: &[(Vec<String>, Option<String>)],
+    began: Instant,
+    skip: bool,
+) -> Option<&'static str> {
+    let overlapped = state
+        .1
+        .replace(Instant::now())
+        .is_some_and(|end| end > began);
+    if skip
+        || overlapped
+        || steps.len() != 1
+        || read_only(&steps[0].0, true)
+        || matches!(
+            step_subcommand(&steps[0].0),
+            None | Some((
+                _,
+                "help" | "init" | "docs" | "setup" | "update" | "upd" | "ck"
+            ))
+        )
+    {
+        state.0 = 0;
         return None;
     }
-    *streak += 1;
-    if (*streak).is_multiple_of(4) {
+    state.0 += 1;
+    if state.0 == 4 {
         Some(
             "hint: 4 consecutive single-step rbx calls; queue multi-step work in one call with `steps` + `place` instead of one command per turn",
         )
@@ -966,7 +1262,16 @@ fn step_subcommand(args: &[String]) -> Option<(usize, &str)> {
         let token = args[index].as_str();
         if matches!(
             token,
-            "--place" | "--project" | "--daemon" | "--fields" | "-r" | "--root" | "--project-root"
+            "--place"
+                | "--project"
+                | "--daemon"
+                | "--fields"
+                | "-r"
+                | "--root"
+                | "--project-root"
+                | "--log-level"
+                | "--color"
+                | "--output-mode"
         ) {
             index += 2;
             continue;
@@ -975,7 +1280,12 @@ fn step_subcommand(args: &[String]) -> Option<(usize, &str)> {
             index += 1;
             continue;
         }
-        return Some((index, token));
+        let command = match token {
+            "quality" => "gfx",
+            "playtest" | "start-stop-play" => "play",
+            _ => token,
+        };
+        return Some((index, command));
     }
     None
 }
@@ -992,23 +1302,15 @@ fn is_play_stop_step(args: &[String]) -> bool {
         .any(|arg| arg == "-x" || arg == "--stop")
 }
 
-fn step_started_new_play(args: &[String], output: &str) -> bool {
-    let Some((index, cmd)) = step_subcommand(args) else {
-        return false;
-    };
-    if cmd != "play" {
-        return false;
-    }
-    let starts = args[index + 1..]
-        .iter()
-        .any(|arg| matches!(arg.as_str(), "-s" | "--start" | "-r" | "--restart"));
-    if !starts {
-        return false;
-    }
-    serde_json::from_str::<Value>(output.trim())
-        .ok()
-        .and_then(|value| value.get("alreadyRunning").and_then(Value::as_bool))
-        != Some(true)
+fn step_output(text: &str) -> Option<Value> {
+    serde_json::from_str(text.trim()).ok().or_else(|| {
+        text.lines()
+            .find_map(|line| serde_json::from_str(line).ok())
+    })
+}
+
+fn is_play_start_step(args: &[String]) -> bool {
+    matches!(step_subcommand(args), Some((_, "play" | "test"))) && !is_play_stop_step(args)
 }
 
 fn is_record_start_step(args: &[String]) -> bool {
@@ -1059,17 +1361,190 @@ mod tests {
     }
 
     #[test]
+    fn an_outdated_host_or_worker_needs_a_reload() {
+        assert!(reload_notice("0.7.1", None, "0.7.1").is_none());
+        for host in ["0.7.0", "0.7.1"] {
+            let note = reload_notice(host, Some("0.6.19"), "0.7.1").unwrap();
+            assert!(note.contains("worker 0.6.19") && note.contains("Reconnect"));
+        }
+    }
+
+    #[test]
+    fn image_paths_survive_compaction_and_projection() {
+        let root = crate::tests::support::temp_dir("step-images");
+        let shot = root.join("shot.png");
+        std::fs::write(&shot, b"image").unwrap();
+        for cmd in [
+            "sc",
+            "shot -p 1 shot.png",
+            "--output-mode pretty screenshot -o shot.png",
+            "re",
+            "rf video.mp4 --frame 1",
+            "inp --frames-ms=0,250 click Panel",
+        ] {
+            let mut args = cmd
+                .split_whitespace()
+                .map(str::to_string)
+                .collect::<Vec<_>>();
+            args.push("--fields=width".into());
+            assert_eq!(step_projection(&mut args).unwrap(), ["width"]);
+            let file = json!({"path":"shot.png","width":5});
+            let value = match args[0].as_str() {
+                "re" => json!({"review":file}),
+                "inp" => json!({"framesReview":file}),
+                _ => file,
+            };
+            let blocks = extract_step_image_blocks(
+                &args,
+                &serde_json::to_string_pretty(&value).unwrap(),
+                &root,
+            );
+            assert_eq!(blocks[0]["type"], "image", "{cmd}");
+        }
+        std::fs::File::create(&shot)
+            .unwrap()
+            .set_len(MAX_INLINE_IMAGE_BYTES as u64 + 1)
+            .unwrap();
+        let notice = extract_step_image_blocks(&["sc".into()], r#"{"path":"shot.png"}"#, &root);
+        assert!(notice[0]["text"].as_str().unwrap().contains("inline limit"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn read_only_and_overlapping_calls_do_not_trigger_advice() {
+        let mut state = (3, None);
+        let step = |cmd: &str| {
+            vec![(
+                cmd.split_whitespace()
+                    .map(str::to_string)
+                    .collect::<Vec<_>>(),
+                None,
+            )]
+        };
+        for cmd in [
+            "sg word",
+            "sr A",
+            "ss foo",
+            "ui",
+            "co",
+            "ps --help",
+            "oc data get Logs abc",
+            "oc server logs 1 abc",
+            "oc analytics metrics",
+            "oc product list",
+            "oc request GET /cloud/v2/universes/1",
+            "dev status",
+            "ro --check",
+            "dm status",
+            "audio status --global",
+            "fps status",
+            "gfx show",
+            "net presets",
+            "rev --list",
+            "rev --preview latest",
+        ] {
+            assert!(is_lookup(&step(cmd)[0].0), "{cmd}");
+            assert!(
+                record_single_step_streak(&mut state, &step(cmd), Instant::now(), false).is_none()
+            );
+        }
+        for cmd in [
+            "oc request POST /cloud/v2/universes/1",
+            "ro",
+            "dm stop",
+            "dev stop",
+            "gfx auto",
+            "net restore",
+            "rev --through latest",
+            "co --clear",
+            "cmp A B --scripts src/F.luau --copy",
+        ] {
+            assert!(!read_only(&step(cmd)[0].0, true), "{cmd}");
+        }
+        let began = Instant::now();
+        state = (3, Some(began + Duration::from_secs(1)));
+        assert!(record_single_step_streak(&mut state, &step("ps"), began, false).is_none());
+        let mut owned = OwnedSteps::default();
+        owned.observe(
+            &step("gfx set --play 1 -p 2")[0].0,
+            r#"{"changed":["play"]}"#,
+        );
+        assert!(owned.cleanup(&step("gfx restore --player 2")[0].0));
+        assert!(owned.cleanup(&step("quality restore -p2")[0].0));
+        assert!(!owned.cleanup(&step("gfx restore --player 1")[0].0));
+        assert!(!owned.cleanup(&step("--place 42 gfx restore --player 2")[0].0));
+        let mut restore = step("gfx restore -p2")[0].0.clone();
+        owned.pin_cleanup(&mut restore, false);
+        assert_eq!(restore, ["gfx", "restore", "-p2"]);
+        owned.pin_cleanup(&mut restore, true);
+        assert_eq!(restore[3], "--restore-guard");
+    }
+
+    #[test]
+    fn failed_launch_checks_still_identify_the_session_before_projection() {
+        for command in [
+            "play --until X",
+            "play -p 2 --mode play",
+            "test --keep-open",
+            "play -s --console 5",
+        ] {
+            let mut args = command
+                .split_whitespace()
+                .map(str::to_string)
+                .collect::<Vec<_>>();
+            args.extend(["--fields".into(), "ok".into()]);
+            let fields = step_projection(&mut args);
+            let mut owned = OwnedSteps::default();
+            owned.observe(&args, r#"{"alreadyRunning":true,"launchNonce":"old"}"#);
+            owned.observe(&args, r#"{"stopped":true,"launchNonce":"done"}"#);
+            assert!(owned.play.is_empty());
+            let text = "{\"ok\":false,\"launchNonce\":\"new\"}\nserver console:\nerror";
+            assert!(owned.blocks_after_step(
+                &args,
+                &Step {
+                    text: text.into(),
+                    failed: true,
+                    cancelled: false
+                }
+            ));
+            assert_eq!(owned.play[""].stop, ["play", "-x", "--owned-launch", "new"]);
+            assert_eq!(project_step_output(text.into(), fields), r#"{"ok":false}"#);
+        }
+    }
+
+    #[test]
     fn play_start_and_stop_detection_respects_already_running() {
         let start = vec!["--place".into(), "12".into(), "play".into(), "-s".into()];
-        assert!(step_started_new_play(
-            &start,
-            r#"{"ok":true,"running":true}"#
-        ));
-        assert!(!step_started_new_play(
-            &start,
-            r#"{"alreadyRunning":true,"ok":true,"running":true}"#
-        ));
         let stop = vec!["--place".into(), "12".into(), "play".into(), "-x".into()];
+        let mut owned = OwnedSteps::default();
+        owned.observe(
+            &start,
+            "{\"ok\":true,\"launchNonce\":\"play-123\"}\nserver console:",
+        );
+        assert!(owned.cleanup(&stop));
+        let mut cleanup = stop.clone();
+        owned.pin_cleanup(&mut cleanup, true);
+        assert_eq!(cleanup.last().unwrap(), "play-123");
+        let fixture = ["play".into(), "--fixture".into(), "shop.json".into()];
+        let pending = PlayCleanup::from_start(
+            &fixture,
+            r#"{"launchNonce":"mine","fixture":{"pending":true}}"#,
+            "12",
+        )
+        .unwrap();
+        assert_eq!(
+            pending.stop,
+            [
+                "--place",
+                "12",
+                "play",
+                "-x",
+                "--fixture",
+                "shop.json",
+                "--owned-launch",
+                "mine"
+            ]
+        );
         assert!(is_play_stop_step(&stop));
         assert!(!is_play_stop_step(&start));
         assert!(is_record_start_step(&[
@@ -1085,6 +1560,32 @@ mod tests {
             "re".into(),
         ]));
         assert!(!is_record_end_step(&start));
+        let record = ["rs".into()];
+        let mut end = vec!["re".into()];
+        owned.observe(&record, r#"{"recordingId":"one"}"#);
+        let missing = Step {
+            text: "Shop.Missing".into(),
+            failed: true,
+            cancelled: false,
+        };
+        assert!(!owned.blocks_after_step(
+            &["ui".into(), "--path".into(), "Shop.Missing".into()],
+            &missing
+        ));
+        assert!(owned.cleanup(&end));
+        assert!(owned.blocks_after_step(
+            &["inp".into(), "click".into(), "Shop.Missing".into()],
+            &missing
+        ));
+        owned.observe(&record, r#"{"recordingId":"two"}"#);
+        assert!(!owned.cleanup(&end));
+        owned.observe(&["re".into(), "one".into()], r#"{"recordingId":"one"}"#);
+        owned.pin_cleanup(&mut end, false);
+        assert_eq!(end, ["re", "two"]);
+        let mut other = vec!["re".into(), "rec-OLD".into()];
+        assert!(!owned.cleanup(&other));
+        owned.pin_cleanup(&mut other, false);
+        assert_eq!(other, ["re", "rec-OLD"]);
     }
 
     #[test]

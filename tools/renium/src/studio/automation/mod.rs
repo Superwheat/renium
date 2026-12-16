@@ -30,6 +30,7 @@ use crate::studio::bridge::{
 use crate::studio::input as input_inject;
 
 mod console;
+mod gui_capture;
 mod heap;
 mod input;
 mod microprofiler;
@@ -43,14 +44,16 @@ mod recording;
 mod recording_audio;
 #[cfg(windows)]
 mod recording_media;
-mod recording_review;
+pub(crate) mod recording_review;
 pub(crate) mod render_quality;
 pub(crate) mod result_text;
 pub(crate) mod studio_login;
 pub(crate) mod test_processes;
 mod wait_parts;
 
-pub(crate) use console::{get_console_output_command, get_console_output_result};
+pub(crate) use console::{
+    attach_step_errors, get_console_output_command, get_console_output_result,
+};
 pub(crate) use input::input_result;
 pub(crate) use recording::{end as record_end_result, start as record_start_result};
 pub(crate) use recording_review::command as record_review_command;
@@ -64,6 +67,41 @@ fn console_entry_level(entry: &Value) -> &str {
 }
 
 pub(crate) fn execute_luau_command(mut args: ExecuteLuauArgs) -> Result<()> {
+    if let Some(path) = args.read_output {
+        let file = fs::canonicalize(&path).with_context(|| {
+            format!(
+                "Cached result {} is unavailable. Rerun `rbx l`",
+                path.display()
+            )
+        })?;
+        let cache = luau_cache().and_then(|path| fs::canonicalize(path).ok());
+        anyhow::ensure!(
+            cache.is_some()
+                && file.parent() == cache.as_deref()
+                && file
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|n| n.starts_with("luau-output-") && n.ends_with(".txt")),
+            "Use `rbx l --read-output FILE` with a cached result from this project"
+        );
+        let text = fs::read_to_string(&file)?;
+        let filtered = args.grep.as_deref().map(|term| {
+            text.lines()
+                .filter(|l| l.contains(term))
+                .collect::<Vec<_>>()
+                .join("\n")
+        });
+        let mut chars = filtered
+            .as_deref()
+            .unwrap_or(&text)
+            .chars()
+            .skip(args.offset);
+        let page = chars.by_ref().take(12000).collect::<String>();
+        return print_json_output(
+            &json!({"text":page,"nextOffset":chars.next().map(|_|args.offset.saturating_add(12000))}),
+            false,
+        );
+    }
     if args.code.is_none() {
         args.code = args.inline_code.take();
     }
@@ -294,7 +332,10 @@ fn shown_luau_text(
         None => vec![body.to_string()],
         Some((shown, total)) => {
             let rest = match saved(body) {
-                Some(file) => format!("all of it is in {file}"),
+                Some(file) => format!(
+                    "all of it is in {file}. Read with `rbx l --read-output \"{file}\" --offset {}`",
+                    shown.chars().count()
+                ),
                 None => "return less, or write all of it with --out FILE".to_string(),
             };
             vec![
@@ -310,6 +351,17 @@ fn shown_luau_text(
     lines.join("\n")
 }
 
+fn luau_cache() -> Option<PathBuf> {
+    std::env::current_dir()
+        .ok()?
+        .ancestors()
+        .find(|p| {
+            p.join(".renium").is_dir()
+                || p.join(crate::project::config::PROJECT_FILE_NAME).is_file()
+        })
+        .map(|p| p.join(".renium/cache"))
+}
+
 /// The files of cut results a project keeps; older ones are removed.
 const LUAU_OVERFLOW_FILES: usize = 8;
 
@@ -319,13 +371,7 @@ const LUAU_OVERFLOW_FILES: usize = 8;
 /// file of its own, so runs side by side do not point at each other's text.
 fn save_luau_overflow(text: &str) -> Option<String> {
     let current = std::env::current_dir().ok()?;
-    let project = current.ancestors().find(|folder| {
-        folder.join(".renium").is_dir()
-            || folder
-                .join(crate::project::config::PROJECT_FILE_NAME)
-                .is_file()
-    })?;
-    let cache = project.join(".renium").join("cache");
+    let cache = luau_cache()?;
     fs::create_dir_all(&cache).ok()?;
     let file = cache.join(format!(
         "luau-output-{}-{}.txt",
@@ -752,6 +798,49 @@ fn is_missing_detached_runner(result: &Value) -> bool {
             .is_some_and(|error| error.contains("No detached runner named "))
 }
 
+fn locate_luau_error(result: &mut Value, file: &Path, written: &str) {
+    let Some(error) = result["error"].as_str() else {
+        return;
+    };
+    let Some(line) = error.lines().find_map(|line| {
+        if !line.contains("Renium") {
+            return None;
+        }
+        line.split(':')
+            .skip(1)
+            .find_map(|n| n.trim().parse::<usize>().ok())
+    }) else {
+        return;
+    };
+    let offset = result["runnerOffset"].as_u64().unwrap_or_default() as usize;
+    if result["runner"] == true && offset == 0 {
+        return;
+    }
+    let Some(number) = line.checked_sub(offset).filter(|n| *n > 0) else {
+        return;
+    };
+    if let Some(source) = written.lines().nth(number - 1) {
+        let excerpt = source.trim().chars().take(200).collect::<String>();
+        result["error"] = json!(format!("{}:{number} | {excerpt}\n{error}", file.display()));
+    }
+}
+
+#[test]
+fn runner_source_lines_account_for_the_wrapper() {
+    let mut result = json!({"runner":true,"runnerOffset":39,"error":"Player.__ReniumClientRunner_7:41: bad value"});
+    locate_luau_error(
+        &mut result,
+        Path::new("probe.luau"),
+        "local a=1\nreturn a.foo",
+    );
+    assert!(
+        result["error"]
+            .as_str()
+            .unwrap()
+            .starts_with("probe.luau:2 | return a.foo")
+    );
+}
+
 pub(crate) fn execute_luau_result(args: ExecuteLuauArgs, bridge: &BridgeServer) -> Result<Value> {
     let client = args.client || args.player.is_some();
     let explicit_context = args.server || args.edit || client;
@@ -793,8 +882,8 @@ pub(crate) fn execute_luau_result(args: ExecuteLuauArgs, bridge: &BridgeServer) 
     }
     let (written, sent_whole) = if let Some(code) = args.code.or(args.inline_code) {
         (code, true)
-    } else if let Some(path) = args.file {
-        (read_luau_file(&path)?, false)
+    } else if let Some(path) = args.file.as_deref() {
+        (read_luau_file(path)?, false)
     } else {
         bail!("Missing Luau code. Use -e <code> or -f <file>.");
     };
@@ -818,6 +907,9 @@ pub(crate) fn execute_luau_result(args: ExecuteLuauArgs, bridge: &BridgeServer) 
         player,
         Some(Duration::from_secs_f64(timeout + 10.0)),
     )?;
+    if let Some(file) = args.file.as_deref() {
+        locate_luau_error(&mut result, file, &written);
+    }
     ensure_luau_ok_in_context(&result, player, Some(&code))?;
     if args.runner.detach.is_some() && result.get("detached").is_none() {
         bail!("The Studio plugin predates detached runners; run rbx setup and restart Studio");
@@ -1286,7 +1378,161 @@ fn wait_for_player_bridge(bridge: &BridgeServer, player: &str, wait_seconds: f64
     )
 }
 
+#[derive(Default, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PlayFixture {
+    ready: Option<String>,
+    setup: Option<String>,
+    teardown: Option<String>,
+    verify: Option<String>,
+}
+
+impl PlayFixture {
+    fn load(args: &StartStopPlayArgs) -> Result<Option<Self>> {
+        let opt = &args.fixture;
+        let fixture = if let Some(file) = &opt.fixture {
+            serde_json::from_slice::<Self>(
+                &fs::read(file).with_context(|| format!("Read fixture {}", file.display()))?,
+            )
+            .context(
+                "Use `rbx test --fixture FILE` with ready, setup, teardown and verify Luau strings",
+            )?
+        } else if opt.setup.is_some() || opt.teardown.is_some() {
+            Self {
+                setup: opt.setup.clone(),
+                teardown: opt.teardown.clone(),
+                ..Self::default()
+            }
+        } else {
+            return Ok(None);
+        };
+        anyhow::ensure!(
+            !args.leave && args.add_players.is_none() && !args.no_ready,
+            "Use `rbx test --fixture FILE` on a fresh Play session"
+        );
+        if let Some(ready) = &fixture.ready {
+            wait_condition_body(ready)?;
+        }
+        for code in [&fixture.setup, &fixture.teardown, &fixture.verify]
+            .into_iter()
+            .flatten()
+        {
+            validate_luau_syntax(code)?;
+        }
+        Ok(Some(fixture))
+    }
+
+    fn run(&self, args: &StartStopPlayArgs, result: &mut Value, after: bool) -> Result<()> {
+        if !args.stop {
+            if result["alreadyRunning"] == true {
+                bail!(
+                    "A fixture requires a fresh Play session. Use `rbx test -r --fixture FILE` only for a session you own"
+                );
+            }
+            anyhow::ensure!(
+                result["editRuntimeId"].is_string(),
+                "Cannot identify this Play session. Check `rbx cs` before using a fixture"
+            );
+            anyhow::ensure!(
+                result["playersReady"] != false,
+                "Players did not join. Inspect `rbx co --server --level error` before starting a fixture"
+            );
+        }
+        if !after && let Some(condition) = &self.ready {
+            let ready = daemon_control_request(
+                op::WAIT,
+                None,
+                json!({"condition":condition,"server":true,"tolerant":true,"timeout":args.until_timeout,"editRuntimeId":result["editRuntimeId"],"bridgePorts":args.bridge.ports}),
+                false,
+            )?;
+            if ready["ok"] != true {
+                bail!(
+                    "Fixture readiness failed: {}. Check `rbx co --server --level error`",
+                    ready["error"]
+                );
+            }
+        }
+        if !after {
+            result["fixtureStarted"] = json!(true);
+        }
+        let phases = if after {
+            [("teardown", &self.teardown), ("verify", &self.verify)]
+        } else {
+            [("setup", &self.setup), ("", &None)]
+        };
+        let mut errors = Vec::new();
+        for (name, code) in phases {
+            let Some(code) = code else { continue };
+            let mut params =
+                result_chunk_parameters(code, "server", args.until_timeout.clamp(1., 120.), args);
+            params["editRuntimeId"] = result["editRuntimeId"].clone();
+            params["ownedLaunch"] = json!(
+                args.owned_launch
+                    .as_deref()
+                    .or_else(|| result["launchNonce"].as_str())
+            );
+            match daemon_control_request(op::LUAU, None, params, false) {
+                Ok(response) => {
+                    let value = &response["results"][0];
+                    result["fixture"][name] = value.clone();
+                    if response["ok"] == false
+                        || value == false
+                        || (name == "verify" && value != true)
+                    {
+                        errors.push(format!(
+                            "Fixture {name} failed: {}",
+                            response.get("error").unwrap_or(value)
+                        ));
+                    }
+                }
+                Err(error) => errors.push(format!("Fixture {name} failed: {error:#}")),
+            }
+        }
+        anyhow::ensure!(
+            errors.is_empty(),
+            "{}. Inspect `rbx co --server --level error` with the session open",
+            errors.join(". ")
+        );
+        Ok(())
+    }
+}
+
+fn finish_fixture(fixture: Option<&PlayFixture>, args: &StartStopPlayArgs, result: &mut Value) {
+    if let Some(fixture) = fixture
+        && let Err(error) = fixture.run(args, result, true)
+    {
+        result["ok"] = json!(false);
+        result["teardownError"] = json!(format!("{error:#}"));
+    }
+}
+
+fn start_fixture_and_device(
+    args: &StartStopPlayArgs,
+    result: &mut Value,
+    fixture: Option<&PlayFixture>,
+) {
+    if uses_play_device(args) {
+        result["inputCapabilities"] = evaluate_after_wait(
+            "local u=game:GetService('UserInputService') local ok,preferred=pcall(function() return u.PreferredInput end) return {touch=u.TouchEnabled,keyboard=u.KeyboardEnabled,mouse=u.MouseEnabled,gamepad=u.GamepadEnabled,last=tostring(u:GetLastInputType()),preferred=if ok then tostring(preferred) else nil}",
+            "client",
+            5.,
+            args,
+        );
+    }
+    if let Some(fixture) = fixture
+        && let Err(error) = fixture.run(args, result, false)
+    {
+        result["ok"] = json!(false);
+        result["setupError"] = json!(format!("{error:#}"));
+    }
+}
+
+fn uses_play_device(args: &StartStopPlayArgs) -> bool {
+    args.device.is_some() && args.mode.as_deref().is_none_or(|m| m == "play")
+}
+
 pub(crate) fn start_stop_play_command(args: StartStopPlayArgs) -> Result<()> {
+    let fixture = PlayFixture::load(&args)?;
     validate_play_args(&args)?;
     if args.kill_orphans {
         return kill_orphans_command(&args);
@@ -1300,6 +1546,7 @@ pub(crate) fn start_stop_play_command(args: StartStopPlayArgs) -> Result<()> {
         "players": args.players,
         "addPlayers": args.add_players,
         "leave": args.leave,
+        "ownedLaunch":args.owned_launch,
         "mode": args.mode,
         "restart": args.restart,
         "bridgeWaitSeconds": args.bridge.wait_seconds,
@@ -1312,11 +1559,13 @@ pub(crate) fn start_stop_play_command(args: StartStopPlayArgs) -> Result<()> {
         "bridgeWaitSeconds": args.bridge.wait_seconds,
         "bridgePorts": args.bridge.ports,
     });
-    let pre_stop_errors = args
-        .stop
-        .then(|| collect_play_errors_for_stop(&args))
-        .flatten();
+    let pre_stop_errors = args.stop.then(|| play_errors_to_report(&args)).flatten();
     let push_summary = push_before_play(&args)?;
+    let mut torn_down = json!({});
+    if args.stop {
+        finish_fixture(fixture.as_ref(), &args, &mut torn_down);
+    }
+    let fixture = fixture.filter(|_| !args.stop);
     let mut device_result = None;
     let mut result = if args.restart {
         // Edits saved during Play wait for Edit mode; stopping first and
@@ -1354,7 +1603,10 @@ pub(crate) fn start_stop_play_command(args: StartStopPlayArgs) -> Result<()> {
     if let Some(errors) = pre_stop_errors {
         result["consoleErrors"] = errors;
     }
-    if args.until.is_none()
+    if let (Some(report), Some(result)) = (torn_down.as_object_mut(), result.as_object_mut()) {
+        result.append(report);
+    }
+    if (args.until.is_none() || fixture.is_some())
         && !args.no_ready
         && !args.stop
         && args.add_players.is_none()
@@ -1368,20 +1620,36 @@ pub(crate) fn start_stop_play_command(args: StartStopPlayArgs) -> Result<()> {
     {
         result["at"] = stand_player_at(target, &result, &args);
     }
+    check_play_start(args, result, fixture, stop_parameters)
+}
+
+fn check_play_start(
+    args: StartStopPlayArgs,
+    mut result: Value,
+    fixture: Option<PlayFixture>,
+    stop_parameters: Value,
+) -> Result<()> {
     let started = result.get("ok").and_then(Value::as_bool) != Some(false);
-    let named_players = args.players.is_some();
     let waits_began = Instant::now();
     if started {
-        let held = await_play_conditions(&mut result, &args);
+        start_fixture_and_device(&args, &mut result, fixture.as_ref());
+        let held = if result.get("setupError").is_some() {
+            Ok(false)
+        } else {
+            await_play_conditions(&mut result, &args)
+        };
         if !matches!(held, Ok(true)) {
-            if args.stop_on_failure {
+            if result["alreadyRunning"] != true && result["fixtureStarted"] == true {
+                finish_fixture(fixture.as_ref(), &args, &mut result);
+            }
+            if args.stop_on_failure && (fixture.is_none() || result["alreadyRunning"] != true) {
                 stop_play_with_errors(&mut result, &args, stop_parameters);
             } else if args.stop_after {
                 // A wait that failed leaves the session up for a look at it, so
                 // a requested stop is reported as not done.
                 result["stopped"] = json!(false);
             }
-            print_play_result(result, named_players)?;
+            print_play_result(result, &args)?;
             return Err(held.err().unwrap_or_else(|| ReportedFailure.into()));
         }
     }
@@ -1427,10 +1695,27 @@ pub(crate) fn start_stop_play_command(args: StartStopPlayArgs) -> Result<()> {
             result["clientConsole"] = play_console_entries("client", limit, &args);
         }
     }
+    if started && args.stop_after {
+        finish_fixture(fixture.as_ref(), &args, &mut result);
+    } else if started
+        && fixture
+            .as_ref()
+            .is_some_and(|fixture| fixture.teardown.is_some() || fixture.verify.is_some())
+    {
+        result["fixture"]["pending"] = json!(true);
+        result["fixture"]["teardown"] = json!(
+            "pending: the setup stays while the session runs; `rbx play -x --fixture FILE` (or `--teardown LUAU`) runs teardown and verify, then stops"
+        );
+    }
+    let teardown_failed = result.get("teardownError").is_some();
     if args.stop_after && started {
         stop_play_with_errors(&mut result, &args, stop_parameters);
     }
-    print_play_result(result, named_players)
+    print_play_result(result, &args)?;
+    if teardown_failed {
+        return Err(ReportedFailure.into());
+    }
+    Ok(())
 }
 
 fn push_before_play(args: &StartStopPlayArgs) -> Result<Option<Value>> {
@@ -1464,13 +1749,18 @@ fn capture_play_shot(path: &Path, has_client: bool, args: &StartStopPlayArgs) ->
     }
 }
 
-fn collect_play_errors_for_stop(args: &StartStopPlayArgs) -> Option<Value> {
+fn play_errors_to_report(args: &StartStopPlayArgs) -> Option<Value> {
     let errors = collect_play_console_errors(args);
     (args.errors || console_errors_has_entries(&errors)).then_some(errors)
 }
 
-fn stop_play_with_errors(result: &mut Value, args: &StartStopPlayArgs, stop_parameters: Value) {
-    if let Some(errors) = collect_play_errors_for_stop(args) {
+fn stop_play_with_errors(result: &mut Value, args: &StartStopPlayArgs, mut stop_parameters: Value) {
+    if result["alreadyRunning"] == true {
+        result["stopped"] = json!(false);
+        return;
+    }
+    stop_parameters["ownedLaunch"] = result["launchNonce"].clone();
+    if let Some(errors) = play_errors_to_report(args) {
         result["consoleErrors"] = errors;
     }
     result["stopped"] = match daemon_control_request(op::PLAY_STOP, None, stop_parameters, false) {
@@ -1536,6 +1826,7 @@ fn collect_play_console_errors(args: &StartStopPlayArgs) -> Value {
             "client": false,
             "server": false,
             "all": true,
+            "markStep": !args.stop,
             "level": "error",
             "bridgeWaitSeconds": args.bridge.wait_seconds,
             "bridgePorts": args.bridge.ports,
@@ -1580,6 +1871,7 @@ fn await_play_conditions(result: &mut Value, args: &StartStopPlayArgs) -> Result
     let edit_runtime_id = result.get("editRuntimeId").cloned().unwrap_or(Value::Null);
     let wait = |mut parameters: Value| {
         parameters["timeout"] = json!(args.until_timeout);
+        parameters["tolerant"] = json!(true);
         parameters["editRuntimeId"] = edit_runtime_id.clone();
         parameters["bridgeWaitSeconds"] = json!(args.bridge.wait_seconds);
         parameters["bridgePorts"] = json!(args.bridge.ports);
@@ -1658,6 +1950,7 @@ fn play_console_entries(side: &str, limit: u64, args: &StartStopPlayArgs) -> Val
         None,
         json!({
             "limit": limit,
+            "markStep": args.console == Some(limit),
             "sinceSeq": 0,
             "fromOldest": false,
             "clear": false,
@@ -1724,11 +2017,19 @@ fn await_console_text(text: &str, has_client: bool, args: &StartStopPlayArgs) ->
 
 /// Prints a Play result. Text mode keeps the decision fields on one JSON line
 /// and prints the consoles the result carries as text after it.
-fn print_play_result(mut result: Value, named_players: bool) -> Result<()> {
+fn print_play_result(mut result: Value, args: &StartStopPlayArgs) -> Result<()> {
+    if !args.stop
+        && result["stopped"] != true
+        && result.get("console").is_none()
+        && (result["launchNonce"].is_string() || result["alreadyRunning"] == true)
+        && let Some(errors) = play_errors_to_report(args)
+    {
+        result["consoleErrors"] = errors;
+    }
     if !crate::app::output::compact_text_output() {
         return print_json_output(&result, false);
     }
-    compact_play_result(&mut result, named_players);
+    compact_play_result(&mut result, args.players.is_some());
     let consoles = take_play_consoles(&mut result);
     print_json_output(&result, false)?;
     if !consoles.is_empty() {
@@ -2008,6 +2309,9 @@ fn compact_play_result(result: &mut Value, named_players: bool) {
         return;
     }
     map.remove("readySeconds");
+    if !crate::is_mcp_child() {
+        map.remove("launchNonce");
+    }
     if let Some(clients) = map.get("clients").and_then(Value::as_array) {
         let value = if named_players {
             json!(
@@ -2048,7 +2352,6 @@ fn compact_play_result(result: &mut Value, named_players: bool) {
         "action",
         "editPid",
         "editRuntimeId",
-        "launchNonce",
         "deviceSimulation",
         "method",
         "attempts",
@@ -2690,7 +2993,7 @@ pub(crate) fn start_stop_play_result(
     validate_play_args(&args)?;
     let mode = args.mode.as_deref().unwrap_or("play");
     if args.stop {
-        return stop_studio_play_with_bridge_result(bridge);
+        return stop_studio_play_with_bridge_result(bridge, args.owned_launch.as_deref());
     }
     if args.restart {
         return restart_play_result(args, bridge, wait);
@@ -3813,7 +4116,7 @@ fn restart_play_result(
     };
     let (plan, note) = restart_plan(&args, previous, running);
     let restarted = running
-        && stop_studio_play_with_bridge_result(bridge)?
+        && stop_studio_play_with_bridge_result(bridge, None)?
             .get("ok")
             .and_then(Value::as_bool)
             == Some(true);
@@ -3957,7 +4260,11 @@ fn send_virtual_input(
         let window = input_inject::window_for_pid(pid, client_viewport_size(bridge, player))?;
         input_inject::input_shield(&window)?
     };
-    let batches = if expect_activated_id.is_some() {
+    let batches = if expect_activated_id.is_some()
+        || actions
+            .first()
+            .is_some_and(|a| a["profileSeconds"].is_number())
+    {
         vec![actions]
     } else {
         split_virtual_input(actions)
@@ -3997,7 +4304,12 @@ fn send_virtual_input(
                 _ => action["holdMs"].as_u64().unwrap_or(0),
             })
             .sum();
-        let timeout = Duration::from_millis(batch_wait_ms.saturating_add(15_000).max(30_000));
+        let profile = batch
+            .first()
+            .and_then(|a| a["profileSeconds"].as_f64())
+            .unwrap_or_default();
+        let timeout = Duration::from_millis(batch_wait_ms.saturating_add(15_000).max(30_000))
+            + Duration::from_secs_f64(profile * 3.);
         let result = loop {
             let result = bridge.call_for_selector_with_timeout(
                 "sendVirtualInput",
@@ -4131,6 +4443,7 @@ fn note_held_input(held: &mut HashSet<String>, action: &Value) {
 const MAX_VIRTUAL_CALL_WAIT_MS: u64 = 25_000;
 
 fn split_virtual_input(actions: Vec<Value>) -> Vec<Vec<Value>> {
+    let timed = actions.first().is_some_and(|a| a["timed"] == true);
     let mut batches: Vec<Vec<Value>> = vec![Vec::new()];
     let mut waited = 0;
     let mut held = HashSet::new();
@@ -4153,6 +4466,11 @@ fn split_virtual_input(actions: Vec<Value>) -> Vec<Vec<Value>> {
             batch.push(action);
         }
     }
+    if timed {
+        for batch in batches.iter_mut().skip(1) {
+            batch[0]["timed"] = json!(true);
+        }
+    }
     batches
 }
 
@@ -4166,6 +4484,20 @@ pub(super) fn merge_virtual_input_results(previous: Value, last: Value) -> Value
     for key in ["verifiedClicks", "unconfirmedClicks"] {
         if let Some(clicks) = count(&previous, key) {
             merged[key] = json!(clicks + count(&merged, key).unwrap_or(0));
+        }
+    }
+    for key in ["actionUnixMs", "profile"] {
+        if let Some(first) = previous.get(key).filter(|v| !v.is_null()) {
+            merged[key] = first.clone();
+        }
+    }
+    for key in ["matches", "skipped", "hits"] {
+        if let Some(earlier) = previous[key].as_array() {
+            merged[key] = earlier
+                .iter()
+                .chain(merged[key].as_array().into_iter().flatten())
+                .cloned()
+                .collect();
         }
     }
     if merged.get("coreGui").is_none_or(Value::is_null)
@@ -4268,7 +4600,10 @@ fn resolve_edit_window(
     probe_target: BridgeTarget,
 ) -> Result<input_inject::StudioWindow> {
     let pid = bridge.studio_pid_for_selector(BridgeTarget::Edit, None)?;
-    input_inject::verified_studio_window_for_pid(pid, |phase, colors| {
+    let runtime = bridge
+        .runtime_pin_for_selector(probe_target, None)?
+        .runtime_id;
+    input_inject::verified_studio_window_for_pid(pid, &runtime, |phase, colors| {
         set_capture_probe_phase(bridge, probe_target, phase, colors)
     })
 }
@@ -4335,7 +4670,7 @@ fn gui_input_bounds(
     let read = || {
         bridge.call_for_selector(
             "getGuiBounds",
-            json!({ "path": path, "id": id, "scroll": true }),
+            json!({ "path": path, "id": id, "scroll": true, "rest": true }),
             BridgeTarget::Client,
             player,
         )
@@ -4555,7 +4890,7 @@ pub(crate) fn ui_result(args: &UiArgs, bridge: &BridgeServer) -> Result<Value> {
     let read = || {
         bridge.call_for_selector(
             "getGuiInventory",
-            json!({ "limit": args.limit, "includeOffscreen": args.include_offscreen }),
+            json!({ "limit": args.limit, "includeOffscreen": args.include_offscreen,"path":args.path,"depth":args.depth.min(1000),"hierarchy":args.hierarchy,"include":args.include }),
             BridgeTarget::Client,
             player,
         )
@@ -4710,7 +5045,18 @@ fn returning_body(source: &str, label: &str) -> Result<String> {
 /// the slice ends. A met condition returns `true, tostring(value)`, and with a
 /// result body also whether that body ran cleanly plus its value or error, so
 /// the observation reaches the daemon through the runner's own serialization.
-fn wait_probe_code(body: &str, result_body: Option<&str>, slice: f64, interval: f64) -> String {
+fn wait_probe_code(
+    body: &str,
+    result_body: Option<&str>,
+    slice: f64,
+    interval: f64,
+    max_errors: u32,
+    previous: &Value,
+) -> String {
+    let prior = previous[0]
+        .as_str()
+        .map_or_else(|| "nil".to_owned(), |message| format!("{message:?}"));
+    let count = previous[1].as_u64().unwrap_or_default();
     let met = match result_body {
         Some(result_body) => format!(
             "\t\t\tlocal resultOk, result = pcall(function()\n\
@@ -4722,16 +5068,21 @@ fn wait_probe_code(body: &str, result_body: Option<&str>, slice: f64, interval: 
     };
     format!(
         "local deadline = os.clock() + {slice}\n\
-         local detail = nil\n\
+         local lastError, errors = {prior}, {count}\n\
          \twhile true do\n\
          \t\tlocal ok, value = pcall(function()\n\
          {body}\n\
          \t\tend)\n\
-         \t\tdetail = value\n\
+         \t\tif not ok then\n\
+         \t\t\tvalue = tostring(value)\n\
+         \t\t\terrors = if lastError == value then errors + 1 else 1\n\
+         \t\t\tlastError = value\n\
+         \t\t\tif errors >= {max_errors} then return false, value, true end\n\
+         \t\telse errors = 0 end\n\
          \t\tif ok and value then\n\
          {met}\n\
          \t\tend\n\
-         \t\tif os.clock() >= deadline then return false, tostring(detail) end\n\
+         \t\tif os.clock() >= deadline then return false, lastError or tostring(value), errors end\n\
          \t\ttask.wait({interval})\n\
          \tend",
     )
@@ -4798,7 +5149,11 @@ fn fixed_wait_result(condition: &str) -> Option<Value> {
     }))
 }
 
-pub(crate) fn wait_until_result(args: &WaitUntilArgs, bridge: &BridgeServer) -> Result<Value> {
+pub(crate) fn wait_until_result(
+    args: &WaitUntilArgs,
+    bridge: &BridgeServer,
+    previous: &Value,
+) -> Result<Value> {
     let client = args.client || args.player.is_some();
     let player = args.player.as_deref();
     let target = if args.server {
@@ -4818,6 +5173,7 @@ pub(crate) fn wait_until_result(args: &WaitUntilArgs, bridge: &BridgeServer) -> 
     let interval = args.interval.clamp(0.05, 10.0);
     let started = Instant::now();
     let mut detail = Value::Null;
+    let mut streak = previous.clone();
     loop {
         let remaining = timeout - started.elapsed().as_secs_f64();
         if remaining <= 0.0 {
@@ -4844,10 +5200,26 @@ pub(crate) fn wait_until_result(args: &WaitUntilArgs, bridge: &BridgeServer) -> 
                 );
                 timed_out["error"] = json!(error);
             }
+            if args.slice {
+                timed_out["errorState"] = streak;
+            }
             return Ok(timed_out);
         }
         let slice = remaining.min(WAIT_PROBE_SLICE_SECONDS);
-        let code = wait_probe_code(&body, result_body.as_deref(), slice, interval);
+        let code = wait_probe_code(
+            &body,
+            result_body.as_deref(),
+            slice,
+            interval,
+            if args.strict {
+                1
+            } else if args.tolerant {
+                u32::MAX
+            } else {
+                6
+            },
+            &streak,
+        );
         let limit = wait_probe_run_limit(slice, remaining, result_body.is_some());
         let outcome = run_luau_task(bridge, target, player, &code, limit)?;
         if outcome.success {
@@ -4857,7 +5229,28 @@ pub(crate) fn wait_until_result(args: &WaitUntilArgs, bridge: &BridgeServer) -> 
                 started.elapsed().as_secs_f64(),
             ));
         }
+        if outcome.results.get(2) == Some(&Value::Bool(true)) {
+            let detail = outcome.detail.as_str().unwrap_or_default();
+            let hint = if detail.contains("] is not a valid member") {
+                "Ordinal paths like Name[2] belong to `rbx ui`. In Luau use GetChildren() or FindFirstChild for an optional member."
+            } else {
+                "Check with `rbx l` or use `rbx wait --tolerant EXPR` for expected startup errors."
+            };
+            return Ok(
+                json!({"ok":false,"expressionError":true,"elapsedSeconds":started.elapsed().as_secs_f64(),"error":format!("Wait expression failed: {detail}. {hint}")}),
+            );
+        }
         detail = outcome.detail;
+        let errors = outcome
+            .results
+            .get(2)
+            .and_then(Value::as_u64)
+            .unwrap_or_default();
+        streak = if errors > 0 {
+            json!([detail, errors])
+        } else {
+            Value::Null
+        };
     }
 }
 
@@ -5151,6 +5544,11 @@ pub(crate) fn shot_result(args: &ShotArgs, bridge: &BridgeServer) -> Result<Valu
     #[cfg(not(any(windows, target_os = "macos")))]
     let selected_client_is_studio = false;
     let use_simulator = simulated && !args.client && selected_client_is_studio;
+    if args.preview.is_some() && play_running {
+        bail!(
+            "Preview requires Edit mode. Stop your own session with `rbx play -x`. If someone else owns Play, wait or inspect with `rbx l --edit`"
+        );
+    }
     if use_simulator {
         let settle_seconds = studio_status
             .as_ref()
@@ -5164,8 +5562,10 @@ pub(crate) fn shot_result(args: &ShotArgs, bridge: &BridgeServer) -> Result<Valu
     }
     let client_ready =
         bridge.channel_count_for_target(BridgeTarget::Client) >= bridge.expected_channel_count();
-    let use_studio =
-        args.studio || use_simulator || (player.is_none() && !args.client && !client_ready);
+    let use_studio = args.studio
+        || args.preview.is_some()
+        || use_simulator
+        || (player.is_none() && !args.client && !client_ready);
     let probe_target = if play_running {
         BridgeTarget::Client
     } else {
@@ -5235,7 +5635,12 @@ pub(crate) fn shot_result(args: &ShotArgs, bridge: &BridgeServer) -> Result<Valu
             ensure_luau_api_ok(&result)?;
             camera_report = Some(camera_readback(&result, position, look_at));
         }
-        input_inject::capture_window_png(&window, &output)
+        let gui_target = if use_studio {
+            probe_target
+        } else {
+            bridge_target
+        };
+        gui_capture::capture(args, bridge, gui_target, &window, &output)
     })();
     let restore = token.map(|token| {
         bridge.call_for_selector(
@@ -5245,7 +5650,7 @@ pub(crate) fn shot_result(args: &ShotArgs, bridge: &BridgeServer) -> Result<Valu
             player,
         )
     });
-    let (width, height) = capture?;
+    let (width, height, info) = capture?;
     if let Some(result) = restore {
         ensure_plugin_api_ok(&result?)?;
     }
@@ -5259,6 +5664,9 @@ pub(crate) fn shot_result(args: &ShotArgs, bridge: &BridgeServer) -> Result<Valu
         "target": target,
         "deviceSimulation": use_simulator,
     });
+    if let Some(info) = info {
+        result["gui"] = info;
+    }
     if let Some(report) = camera_report {
         result["camera"] = report;
     }
@@ -5436,7 +5844,9 @@ pub(crate) fn compact_input_result(
             }
             map.remove("window");
             map.remove("deviceSimulation");
-            if requested_output.is_some_and(|output| map.get("path") == Some(output)) {
+            if std::env::var_os("RENIUM_VIA_MCP").is_none()
+                && requested_output.is_some_and(|output| map.get("path") == Some(output))
+            {
                 map.remove("path");
             }
         }
@@ -5483,6 +5893,7 @@ pub(crate) fn ui_command(args: UiArgs) -> Result<()> {
             "player": args.player,
             "limit": args.limit,
             "includeOffscreen": args.include_offscreen,
+            "path":args.path,"depth":args.depth.min(1000),"hierarchy":args.hierarchy,"include":args.include,
         }),
         &args.bridge,
         false,
@@ -5517,6 +5928,7 @@ pub(crate) fn wait_until_command(args: WaitUntilArgs) -> Result<()> {
         op::WAIT,
         json!({
             "condition": args.condition,
+            "strict":args.strict,"tolerant":args.tolerant,
             "result": args.result,
             "player": args.player,
             "client": args.client,
@@ -5552,6 +5964,7 @@ pub(crate) fn shot_command(args: ShotArgs) -> Result<()> {
             "client": args.client,
             "cameraPosition": args.camera_position,
             "lookAt": args.look_at,
+            "preview":args.preview,"previewSet":args.preview_set,"crop":args.crop,"annotate":args.annotate,"waitAssets":args.wait_assets,
         }),
         &args.bridge,
         true,
@@ -6093,7 +6506,10 @@ fn finish_stop(
     Ok(())
 }
 
-fn stop_studio_play_with_bridge_result(bridge: &BridgeServer) -> Result<Value> {
+fn stop_studio_play_with_bridge_result(
+    bridge: &BridgeServer,
+    owned: Option<&str>,
+) -> Result<Value> {
     let edit_pin = bridge.runtime_pin_for_selector(BridgeTarget::Edit, None)?;
     let edit_runtime_id = edit_pin.runtime_id;
     #[cfg(windows)]
@@ -6131,6 +6547,10 @@ fn stop_studio_play_with_bridge_result(bridge: &BridgeServer) -> Result<Value> {
         .filter(|value| !value.is_empty())
         .map(str::to_string);
     let launch_nonce = launch_nonce.or_else(|| single_play_launch_nonce(&stop_targets));
+    anyhow::ensure!(
+        owned.is_none() || owned == launch_nonce.as_deref(),
+        "A different Play session is active. Check `rbx cs` before stopping it"
+    );
     let mut last_status = Value::Null;
     for attempt in 1..=3 {
         let mut params = Map::new();
@@ -6501,8 +6921,93 @@ mod wait_condition_tests {
     use super::*;
 
     #[test]
+    fn probes_distinguish_exceptions_from_false_conditions() {
+        let attempt = |body: &str, limit| {
+            let lua = mlua::Lua::new();
+            lua.load("calls=0 task={wait=function() calls+=1 end} os={clock=function() return calls end}").exec().unwrap();
+            let code = wait_probe_code(body, None, 10., 1., limit, &Value::Null);
+            let (met, _, failed): (bool, String, mlua::Value) = lua.load(code).eval().unwrap();
+            (
+                met,
+                failed.as_boolean(),
+                lua.globals().get::<u32>("calls").unwrap(),
+            )
+        };
+        assert_eq!(attempt("error('missing')", 1), (false, Some(true), 0));
+        assert_eq!(attempt("error('missing')", 6), (false, Some(true), 5));
+        assert_eq!(attempt("return false", 1), (false, None, 10));
+        assert_eq!(
+            attempt(
+                "if calls < 7 then error('missing') end return true",
+                u32::MAX
+            ),
+            (true, None, 7)
+        );
+    }
+
+    #[test]
+    fn repeating_errors_span_edit_and_play_wait_slices() {
+        for (slice, interval) in [(2., 0.5), (5., 1.5)] {
+            let lua = mlua::Lua::new();
+            lua.load(
+                "now=0 task={wait=function(s) now+=s end} os={clock=function() return now end}",
+            )
+            .exec()
+            .unwrap();
+            let probe = |previous| {
+                wait_probe_code("error('missing', 0)", None, slice, interval, 6, previous)
+            };
+            let (_, error, count): (bool, String, u32) =
+                lua.load(probe(&Value::Null)).eval().unwrap();
+            assert_eq!(count, 5);
+            let (_, _, failed): (bool, String, mlua::Value) =
+                lua.load(probe(&json!([error, count]))).eval().unwrap();
+            assert_eq!(failed.as_boolean(), Some(true));
+            let wait = wait_probe_code(
+                "error('Arena missing', 0)",
+                None,
+                slice,
+                interval,
+                u32::MAX,
+                &Value::Null,
+            );
+            let (_, last, _): (bool, String, u32) = lua.load(wait).eval().unwrap();
+            let timeout = wait_timed_out_result("workspace.Arena", slice, &json!(last), slice);
+            assert!(timeout["error"].as_str().unwrap().contains("Arena missing"));
+        }
+    }
+
+    #[test]
+    fn fixtures_require_valid_chunks_and_a_new_session() {
+        use clap::Parser;
+        let args = crate::cli::TestPlayArgs::try_parse_from([
+            "test",
+            "--setup",
+            "shared.x = 1",
+            "--teardown",
+            "shared.x = nil",
+        ])
+        .unwrap()
+        .into_play_args();
+        let fixture = PlayFixture::load(&args).unwrap().unwrap();
+        assert_eq!(fixture.teardown.as_deref(), Some("shared.x = nil"));
+        let mut running = json!({"alreadyRunning":true});
+        assert!(
+            fixture
+                .run(&args, &mut running, false)
+                .unwrap_err()
+                .to_string()
+                .contains("fresh Play")
+        );
+        let invalid = crate::cli::TestPlayArgs::try_parse_from(["test", "--setup", "local = 1"])
+            .unwrap()
+            .into_play_args();
+        assert!(PlayFixture::load(&invalid).is_err());
+    }
+
+    #[test]
     fn probe_code_returns_the_observation_only_after_the_condition_holds() {
-        let plain = wait_probe_code("return (ready\n)", None, 100.0, 0.25);
+        let plain = wait_probe_code("return (ready\n)", None, 100.0, 0.25, 1, &Value::Null);
         validate_luau_syntax(&plain).unwrap();
         assert!(plain.contains("return true, (type(value) == 'table' and game:GetService('HttpService'):JSONEncode(value) or tostring(value))"));
         assert!(!plain.contains("resultOk"));
@@ -6512,6 +7017,8 @@ mod wait_condition_tests {
             Some("return (shared.RoundHandler:Snapshot()\n)"),
             100.0,
             0.25,
+            6,
+            &Value::Null,
         );
         validate_luau_syntax(&typed).unwrap();
         let condition = typed.find("return (ready").unwrap();
@@ -6521,9 +7028,9 @@ mod wait_condition_tests {
         assert!(condition < observation);
         assert!(typed.contains("local resultOk, result = pcall(function()"));
         assert!(typed.contains("return true, (type(value) == 'table' and game:GetService('HttpService'):JSONEncode(value) or tostring(value)), resultOk, result"));
-        assert!(
-            typed.contains("if os.clock() >= deadline then return false, tostring(detail) end")
-        );
+        assert!(typed.contains(
+            "if os.clock() >= deadline then return false, lastError or tostring(value), errors end"
+        ));
         assert!(typed.contains("task.wait(0.25)"));
     }
 }
@@ -6537,6 +7044,11 @@ mod virtual_input_tests {
         let click = |path: &str, step: u64| json!({ "type": "click", "path": path, "step": step });
         let wait = json!({ "type": "wait", "ms": 300 });
         let text = json!({ "type": "text", "text": "abc" });
+        let timed = split_virtual_input(vec![
+            json!({"type":"wait-for", "ms":3000, "timed":true}),
+            json!({"type":"click","path":"Shop.Buy","step":2}),
+        ]);
+        assert_eq!(timed[1][0]["timed"], true);
         let batches = split_virtual_input(vec![
             wait.clone(),
             click("Open", 2),
@@ -6547,6 +7059,12 @@ mod virtual_input_tests {
         ]);
         let shape = |batches: &[Vec<Value>]| batches.iter().map(Vec::len).collect::<Vec<_>>();
         assert_eq!(shape(&batches), [1, 2, 2, 1]);
+        let result = merge_virtual_input_results(
+            json!({"actionUnixMs":123,"hits":[{"path":"Shop"}]}),
+            json!({"hits":[{"path":"Buy"}]}),
+        );
+        assert_eq!(result["actionUnixMs"], 123);
+        assert_eq!(result["hits"], json!([{"path":"Shop"},{"path":"Buy"}]));
         assert!(batches[1..].iter().all(|batch| batch[0]["type"] == "click"));
 
         let key = |down: bool| json!({ "type": "key", "key": "W", "down": down });

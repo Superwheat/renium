@@ -61,6 +61,11 @@ function runDeviceSimulatorWorkloads(RuntimeApi)
 		assertRequestLeaseActive = function() assert(authorized, "cancelled lease") end,
 		assertSessionOwnership = function() end,
 	})
+	local running = api.isPlayModeRunning
+	api.isPlayModeRunning = function() return true end
+	local blocked = api.deviceSimulator({ action = "set", device = "iphone_16_pro" })
+	assert(not blocked.ok and string.find(blocked.error, "own session", 1, true) and string.find(blocked.error, "rbx l --edit", 1, true))
+	api.isPlayModeRunning = running
 	for _, scenario in {
 		{ "GetDeviceAsync", "status" },
 		{ "GetResolutionAsync", "status" },
@@ -86,7 +91,8 @@ function runDeviceSimulatorWorkloads(RuntimeApi)
 	end
 	assert(api.deviceSimulator({ action = "set", device = "iPhone 16 Pro" }).ok)
 	assert(api.deviceSimulator({ action = "stop" }).ok)
-	assert(not api.deviceSimulator({ action = "status" }).simulating)
+	local status = api.deviceSimulator({ action = "status" })
+	assert(not status.simulating and status.playerEmulator.prerollWritable == false and status.playerEmulator.next)
 	-- Some engine waits cannot be cancelled immediately. A late return must
 	-- not run the next setter or rollback over a newer successful request.
 	local cancel = task.cancel

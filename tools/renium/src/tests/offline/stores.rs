@@ -18,6 +18,42 @@ fn find_filters_by_name_class_tag_property_attribute_and_fields() {
     let run = |args: &[&str]| fx.both(&[&["f", "Workspace"], args, &["-r", &root]].concat());
     assert_eq!(run(&["-n", "Border"]), border_lookups());
     assert_eq!(
+        run(&["-n", "Border", "--count-by", "anchored"]),
+        json!({"false":2})
+    );
+    assert_eq!(
+        run(&["--contains", "transparency=0.5", "--count-by", "className"]),
+        json!({"Part":1})
+    );
+    assert!(
+        fx.text(&["f", "--contains", "Source=buy", "-r", &root])
+            .err()
+            .contains("rbx sg")
+    );
+    assert_eq!(
+        fx.both(&["f", "--contains", "@owner=DA", "-r", &root]),
+        json!([door_lookup()])
+    );
+    assert_eq!(
+        fx.both(&[
+            "f",
+            "*",
+            "--contains",
+            "Name=ord",
+            "--count-by",
+            "Name",
+            "--limit",
+            "1",
+            "-r",
+            &root
+        ]),
+        json!({"Border":2})
+    );
+    assert_eq!(
+        fx.both(&["f", "--contains", "Name=ord", "--limit", "1", "-r", &root]),
+        json!([border_lookups()[0]])
+    );
+    assert_eq!(
         run(&["-c", "Script"]),
         json!([{"c": "Script", "id": "spawner", "n": "Spawner", "path": "Workspace.Spawner"}])
     );

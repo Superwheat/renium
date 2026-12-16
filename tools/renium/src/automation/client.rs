@@ -200,11 +200,13 @@ fn capability_request() -> super::Request {
 }
 
 pub(crate) fn daemon_endpoint_available(address: SocketAddr, timeout: Duration) -> bool {
-    let Ok(stream) = TcpStream::connect_timeout(&address, DAEMON_CONTROL_CONNECT_TIMEOUT) else {
-        return false;
-    };
-    send_on_stream_with_timeout(&stream, &capability_request(), timeout)
-        .is_ok_and(|response| response.ok == 1)
+    daemon_activity(address, timeout).is_some()
+}
+
+pub(crate) fn daemon_activity(address: SocketAddr, timeout: Duration) -> Option<serde_json::Value> {
+    let stream = TcpStream::connect_timeout(&address, DAEMON_CONTROL_CONNECT_TIMEOUT).ok()?;
+    let response = send_on_stream_with_timeout(&stream, &capability_request(), timeout).ok()?;
+    (response.ok == 1).then(|| response.r.unwrap_or_default())
 }
 
 fn daemon_active_operations(timeout: Duration) -> Option<Vec<serde_json::Value>> {

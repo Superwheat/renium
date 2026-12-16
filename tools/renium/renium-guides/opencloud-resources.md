@@ -70,3 +70,9 @@ rbx --place LIVE_PLACE_ID ps src/Path/Changed.luau    # copy only the changed fi
 rbx --place LIVE_PLACE_ID ps --verify
 rbx --place LIVE_PLACE_ID publish              # Studio-side publish inside the session
 ```
+
+## Diagnose or migrate servers
+
+`rbx oc server logs VERSION --active --severity error,warning` reads active jobs. Omit `--active` for the version or give job IDs after VERSION. Multiple jobs return grouped examples with counts and affected jobs. Check coverage, unavailable jobs and truncation (128 jobs per request). Use `--pages N` to limit pages.
+
+Preview first with `rbx oc --key NAME --universe ID universe migrate PLACE_ID... --preview`. With authorization, `rbx oc --key NAME --universe ID universe migrate PLACE_ID... --wait --wait-timeout 120` restarts outdated servers in those places and checks remaining players and versions. Use `rbx oc server forecast` to check later. Publishing never starts this operation. The equivalent direct request for one place is `rbx oc --key NAME --universe ID universe restart -f 'placeIds=[112966546347918]' -f closeAllVersions=false -f bleedOffServers=false`.

@@ -85,6 +85,7 @@ fn capture_rate(requested_fps: f64, frames: usize, duration_ms: u64) -> (f64, bo
 }
 
 struct FinishedRecording {
+    frame_cap_warning: Option<String>,
     capture_fallback: Option<String>,
     width: u32,
     height: u32,
@@ -97,7 +98,20 @@ struct FinishedRecording {
     serial: bool,
     held_back: bool,
     audio: bool,
+    signal: Option<Value>,
     audio_error: Option<String>,
+}
+
+fn recording_with_cap_status(
+    outcome: Result<FinishedRecording>,
+    warning: Option<String>,
+) -> Result<FinishedRecording> {
+    let Some(warning) = warning else {
+        return outcome;
+    };
+    let mut finished = outcome.with_context(|| warning.clone())?;
+    finished.frame_cap_warning = Some(warning);
+    Ok(finished)
 }
 
 /// A picture as a capture hands it over: width, height and four bytes a pixel.
@@ -690,12 +704,19 @@ impl AudioTrack {
         }
     }
 
-    fn finish(mut self, duration_ms: u64, video: &mut dyn Video) -> (bool, Option<String>) {
+    fn finish(
+        mut self,
+        duration_ms: u64,
+        video: &mut dyn Video,
+    ) -> (bool, Option<String>, Option<Value>) {
+        let mut signal = None;
         let mut usable = false;
         if let Some(recorder) = self.recorder.take() {
             match recorder.finish(duration_ms, |chunk| video.add_audio(chunk)) {
-                Ok(report) => {
+                Ok(mut report) => {
                     self.had_tap = report.had_tap;
+                    report.signal["streamPresent"] = json!(report.got_audio);
+                    signal = Some(report.signal);
                     if !report.had_tap {
                         self.error = report.tap_error.or_else(|| {
                             Some(
@@ -746,7 +767,7 @@ impl AudioTrack {
         }
         drop(self.retired);
         let audio = video.has_audio() && self.had_tap && usable && !self.write_failed;
-        (audio, self.error)
+        (audio, self.error, signal)
     }
 }
 
@@ -822,7 +843,7 @@ fn record_file(
     first: Timed,
     options: &RecordingOptions,
     stop: &AtomicBool,
-    ready: mpsc::SyncSender<Result<()>>,
+    ready: mpsc::SyncSender<Result<Instant>>,
     temp_path: &Path,
 ) -> Result<FinishedRecording> {
     let (_, width, height) = even_rgba(&first.0.2, first.0.0, first.0.1)?;
@@ -865,7 +886,7 @@ fn drive_recording(
     mut capture: impl FnMut(Take) -> Result<Option<Timed>>,
     first: Timed,
     options: &RecordingOptions,
-    control: (&AtomicBool, mpsc::SyncSender<Result<()>>, &Path),
+    control: (&AtomicBool, mpsc::SyncSender<Result<Instant>>, &Path),
 ) -> Result<FinishedRecording> {
     let (stop, ready, temp_path) = control;
     let (_, width, height) = even_rgba(&first.0.2, first.0.0, first.0.1)?;
@@ -890,7 +911,7 @@ fn drive_recording(
     let mut encoding = Duration::ZERO;
     drop(first_pixels);
     drop(source_pixels);
-    let _ = ready.send(Ok(()));
+    let _ = ready.send(Ok(started));
     let interval = Duration::from_secs_f64(1.0 / options.fps);
     let limit = Duration::from_secs_f64(options.max_seconds);
     let mut next_frame = started + interval;
@@ -952,9 +973,9 @@ fn drive_recording(
     }
     let duration_ms = millis_u64(ended.unwrap_or_else(|| started.elapsed())).max(pending_at + 1);
     #[cfg(windows)]
-    let (audio, audio_error) = audio_track.finish(duration_ms, video.as_mut());
+    let (audio, audio_error, signal) = audio_track.finish(duration_ms, video.as_mut());
     #[cfg(not(windows))]
-    let audio = video.has_audio();
+    let (audio, signal) = (video.has_audio(), None);
     let encoder = video.name();
     video.end(duration_ms)?;
     fs::OpenOptions::new()
@@ -964,6 +985,7 @@ fn drive_recording(
         .with_context(|| format!("Failed to write {}", temp_path.display()))?;
     replace_file_with_backup(temp_path, &options.output, "recording")?;
     Ok(FinishedRecording {
+        frame_cap_warning: None,
         capture_fallback: None,
         width: width as u32,
         height: height as u32,
@@ -975,6 +997,7 @@ fn drive_recording(
         encoder,
         serial: !options.paced_by_capture.get(),
         held_back: options.cost.held_back(),
+        signal,
         audio,
         audio_error,
     })
@@ -985,7 +1008,7 @@ fn record(
     first: (u32, u32, Vec<u8>),
     options: RecordingOptions,
     stop: Arc<AtomicBool>,
-    ready: mpsc::SyncSender<Result<()>>,
+    ready: mpsc::SyncSender<Result<Instant>>,
 ) -> Result<FinishedRecording> {
     cleanup_stale_sibling_temps(&options.output);
     let temp_path = sibling_temp_path(&options.output);
@@ -1001,7 +1024,7 @@ fn record_window(
     first: Frame,
     options: RecordingOptions,
     stop: &AtomicBool,
-    ready: mpsc::SyncSender<Result<()>>,
+    ready: mpsc::SyncSender<Result<Instant>>,
     temp_path: &Path,
 ) -> Result<FinishedRecording> {
     let shown = || input_inject::capture_window_rgba(window);
@@ -1048,7 +1071,7 @@ fn record_pipelined(
     first: Frame,
     mut options: RecordingOptions,
     stop: &AtomicBool,
-    ready: mpsc::SyncSender<Result<()>>,
+    ready: mpsc::SyncSender<Result<Instant>>,
     temp_path: &Path,
 ) -> Result<FinishedRecording> {
     let done = AtomicBool::new(false);
@@ -1423,6 +1446,24 @@ pub(crate) fn start(
     #[cfg(windows)]
     let audio_pid = window.recording_pid();
     #[cfg(windows)]
+    let fps_guard = audio_pid
+        .filter(|_| request.fps > BACKGROUND_FPS)
+        .map(crate::studio::fps::RecordingRate::acquire)
+        .transpose();
+    #[cfg(windows)]
+    let (fps_guard, warning) = match fps_guard {
+        Ok(guard) => (guard, None),
+        Err(error) => (
+            None,
+            Some(format!(
+                "Recording without lifting the frame cap. Check `rbx fps status`. {error:#}"
+            )),
+        ),
+    };
+    #[cfg(not(windows))]
+    let warning: Option<String> = None;
+    let start_warning = warning.clone();
+    #[cfg(windows)]
     let heard = request
         .audio
         .then(|| input_inject::hear_in_background(&window))
@@ -1456,10 +1497,17 @@ pub(crate) fn start(
     let worker = thread::spawn(move || {
         #[cfg(windows)]
         let _heard = heard;
-        record(window, first, recording_options, thread_stop, ready_tx)
+        let outcome = record(window, first, recording_options, thread_stop, ready_tx);
+        #[cfg(windows)]
+        let warning = if let Some(mut rate) = fps_guard {
+            rate.restore().err().map(|error| format!("{error:#}"))
+        } else {
+            warning
+        };
+        recording_with_cap_status(outcome, warning)
     });
-    match ready_rx.recv() {
-        Ok(Ok(())) => {}
+    let started = match ready_rx.recv() {
+        Ok(Ok(started)) => started,
         Ok(Err(error)) => {
             let _ = worker.join();
             return Err(error);
@@ -1471,7 +1519,12 @@ pub(crate) fn start(
             result?;
             bail!("Recording worker stopped before it was ready");
         }
-    }
+    };
+    let started_unix_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .saturating_sub(started.elapsed())
+        .as_millis();
     active.push(ActiveRecording {
         id: id.clone(),
         output: output.clone(),
@@ -1481,14 +1534,19 @@ pub(crate) fn start(
         stop,
         worker,
     });
-    Ok(json!({
+    let mut result = json!({
         "recordingId": id,
+        "startedUnixMs": started_unix_ms,
         "path": output.display().to_string(),
         "target": target,
         "fps": request.fps,
         "maxSeconds": request.max_seconds,
         "mimeType": "video/mp4",
-    }))
+    });
+    if let Some(warning) = start_warning {
+        result["frameCapWarning"] = json!(warning);
+    }
+    Ok(result)
 }
 
 pub(crate) fn end(parameters: &Value) -> Result<Value> {
@@ -1540,7 +1598,13 @@ pub(crate) fn end(parameters: &Value) -> Result<Value> {
         "mimeType": "video/mp4",
         "audio": finished.audio,
     });
+    if let Some(warning) = finished.frame_cap_warning {
+        result["frameCapWarning"] = json!(warning);
+    }
     result["encoder"] = json!(finished.encoder);
+    if let Some(signal) = finished.signal {
+        result["audioSignal"] = signal;
+    }
     if let Some(reason) = finished.audio_error {
         result["audioError"] = json!(reason);
     }
@@ -1734,7 +1798,7 @@ mod tests {
                 let temp = sibling_temp_path(&options.output);
                 let result = record_file(frame, first, &options, &thread_stop, ready_tx, &temp);
                 let _ = done_tx.send(());
-                result
+                recording_with_cap_status(result, Some("Run `rbx fps default`".into()))
             });
             ready_rx.recv().unwrap().unwrap();
             ACTIVE.lock().unwrap().push(ActiveRecording {
@@ -1755,6 +1819,8 @@ mod tests {
             assert_eq!(result["width"], 64);
             assert_eq!(result["height"], 32);
             assert_eq!(result["resizedFrames"], 1);
+            assert_eq!(result["frameCapWarning"], "Run `rbx fps default`");
+            assert_eq!(result["path"], output.to_string_lossy().as_ref());
             assert!(output.is_file());
             if review && !block_review {
                 assert_eq!(result["review"]["totalFrames"], result["frames"]);

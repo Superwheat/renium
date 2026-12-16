@@ -33,6 +33,7 @@ local SUPERCLASS = {
 	TextLabel = "GuiObject",
 	TextBox = "GuiObject",
 	ImageButton = "GuiButton",
+	ImageLabel = "GuiObject",
 	TextButton = "GuiButton",
 	GuiButton = "GuiObject",
 }
@@ -385,10 +386,11 @@ local guiService = setmetatable({
 		return nil
 	end,
 })
+local consoleMessage
 local services = {
 	HttpService = { GenerateGUID = function() return "test-runtime" end },
 	LogService = {
-		MessageOut = { Connect = function() return { Disconnect = function() end } end },
+		MessageOut = { Connect = function(_, callback) consoleMessage = callback return { Disconnect = function() end } end },
 		GetLogHistory = function() return {} end,
 	},
 	UserInputService = {
@@ -443,6 +445,7 @@ local RuntimeApi = luau.load(fs.readFile("tools/plugin_ws_bridge/BridgeRuntimeAp
 		Vector2 = Vector2,
 		os = virtualOs,
 		task = virtualTask,
+		DateTime = { now = function() return { UnixTimestampMillis = math.round(virtualClock * 1000) } end },
 		script = { Parent = { BridgeValueCodec = codec } },
 		require = function(module)
 			assert(module == codec)
@@ -564,6 +567,159 @@ local function purchasePrompt(disclaimer, itemName)
 	end
 	return purchase
 end
+do
+	reset()
+	local inventory = api.getGuiInventory({ path = "Hud", depth = 1, include = { "visibility", "overlaps" } })
+	assert(inventory.ok and inventory.count == 1 and inventory.items[1].p == "Hud.Backdrop")
+	assert(inventory.items[1].visible and inventory.items[1].displayOrder == 5)
+	local miss = failure({ { type = "wait-for", path = "Hud.Wrong", ms = 15 } })
+	assert(string.find(miss, "15ms", 1, true) and string.find(miss, "Backdrop", 1, true), miss)
+	local result = send({
+		{ type = "wait-for", path = "A|B", alternatives = { "Missing", "Hud.Backdrop" }, ms = 10 },
+		{ type = "click", path = "Hud.Optional", optional = true },
+		{ type = "move", x = 640, y = 310 },
+		{ type = "button", button = "left", down = true, x = 620, y = 320 },
+		{ type = "button", button = "left", down = false, x = 620, y = 320 },
+	})
+	assert(result.ok and result.matches[1].path == "Hud.Backdrop")
+	assert(result.skipped[1] == "Hud.Optional" and result.hits[1].path == "Hud.Backdrop")
+	assert(#result.hits == 2 and result.hits[2].x == 620 and result.hits[2].path == "Hud.Backdrop")
+	consoleMessage("during start", "MessageError")
+	local startup = api.getConsoleOutput({ markStep = true })
+	assert(startup.entries[#startup.entries].message == "during start")
+	consoleMessage("ignored", "MessageWarning")
+	consoleMessage("bad input", "MessageError")
+	local errors = api.getConsoleOutput({ stepErrors = true }).errors
+	assert(#errors == 1 and errors[1].message == "bad input")
+	assert(#api.getConsoleOutput({ stepErrors = true }).errors == 0)
+end
+
+do
+	reset()
+	local hud = playerGui:FindFirstChildOfClass("ScreenGui")
+	local moving
+	for i, text in { "Buy", "Sell" } do
+		local position, size = at(200 * i, 100, 150, 50)
+		local button = new("ImageButton", hud, { Name = "Action", Active = true, AbsolutePosition = position, AbsoluteSize = size })
+		if i == 1 then moving = button end
+		new("TextLabel", button, { Name = "Caption", Text = text, AbsolutePosition = position, AbsoluteSize = size })
+	end
+	local heartbeat = services.RunService.Heartbeat
+	local ticks = 0
+	services.RunService.Heartbeat = { Wait = function()
+		ticks += 1
+		if ticks == 2 then moving.AbsolutePosition = Vector2.new(205, 100) end
+	end }
+	local buy = api.getGuiBounds({ path = "Hud::Buy", rest = true })
+	services.RunService.Heartbeat = heartbeat
+	assert(buy.ok and ticks == 5, buy.error)
+	local sell = api.getGuiBounds({ path = "Hud::Sell" })
+	assert(sell.ok, sell.error)
+	local action = { type = "wait-for", path = "Hud::Sell", actionable = true, ms = 10 }
+	assert(send({ action }).ok)
+	local cover = new("Frame", hud, { Name = "Overlay", Active = true, ZIndex = 99, AbsolutePosition = Vector2.new(400, 100), AbsoluteSize = Vector2.new(150, 50) })
+	assert(string.find(failure({ action }), "Overlay", 1, true))
+	cover:Destroy()
+	local choices = api.getGuiInventory({ path = "Hud", label = "Sell" })
+	assert(choices.count == 1 and choices.items[1].p == "Hud.Action[2]", choices.items[1].p)
+	local other = new("TextButton", hud, { Name = "More", Text = "Sell", AbsolutePosition = CENTER, AbsoluteSize = Vector2.new(120, 40) })
+	local refusal = api.getGuiBounds({ path = "Hud::Sell" })
+	assert(not refusal.ok and string.find(refusal.error, "found 2", 1, true))
+	other.Visible = false
+	assert(api.getGuiBounds({ path = "Hud::Sell" }).ok)
+	for _, child in hud:GetChildren() do child.Visible = false end
+	local skipped = send({
+		{ type = "click", path = "Popup::Close", optional = true },
+		{ type = "click", path = "Hud::Sell", optional = true },
+		{ type = "click", path = "Hud.Action", optional = true },
+	})
+	assert(skipped.ok and table.concat(skipped.skipped, ",") == "Popup::Close,Hud::Sell,Hud.Action", skipped.error)
+end
+
+do
+	reset()
+	local frames, callbacks = newSignal(), {}
+	services.RunService.RenderStepped = frames
+	local wait, delay = virtualTask.wait, virtualTask.delay
+	virtualTask.delay = function(_, callback) table.insert(callbacks, callback) end
+	virtualTask.wait = function(seconds)
+		if seconds and seconds >= 0.25 and seconds < 1 then
+			if #callbacks == 0 then
+				frames:Fire(0.016)
+			else
+				frames:Fire(0.09)
+				frames:Fire(0.02)
+				callbacks[1]()
+				frames:Fire(0.018)
+				callbacks[2]()
+				frames:Fire(1)
+			end
+		end
+		return wait(seconds)
+	end
+	local started = virtualClock
+	local result = send({
+		{ type = "wait", ms = 3000, timed = true, profileSeconds = 0.25 },
+		{ type = "move", x = 640, y = 310 },
+	})
+	assert(result.actionUnixMs == math.round((started + 3.25) * 1000), result.error or "timing began during a wait")
+	callbacks = {}
+	local begin = api.sendVirtualInput({ gamepadProfile = "A", seconds = 0.25 })
+	assert(begin.ok, begin.error)
+	assert(not api.sendVirtualInput({ gamepadProfile = "other" }).ok)
+	local sample = api.sendVirtualInput({ gamepadProfile = "A" })
+	assert(sample.ok and sample.profile.action.samples == 2 and sample.profile.baseline.samples == 1, sample.error)
+	virtualTask.wait, virtualTask.delay = wait, delay
+	local stats = result.profile
+	assert(stats.baseline.p50Ms == 16 and stats.steady.maxMs == 18)
+	assert(stats.action.p95Ms == 90 and stats.action.samples == 2 and stats.action.fps < stats.steady.fps)
+end
+
+do
+	reset()
+	local levels = { { Value = 0 }, { Value = 1 }, { Value = 2 } }
+	local rendering = { EditQualityLevel = levels[1], QualityLevel = levels[2] }
+	local RenderQuality = luau.load(fs.readFile("tools/plugin_ws_bridge/BridgeRenderQuality.module.luau"))()
+	local graphics = RenderQuality.create(function() return rendering end, function() return {} end, levels)
+	local change = graphics.handle({ action = "set", values = { edit = 2, play = 2 } })
+	rendering.QualityLevel = levels[1]
+	local restored = graphics.handle({ action = "restore", guard = change })
+	assert(restored.restored[1] == "edit" and restored.skipped[1] == "play")
+	assert(rendering.EditQualityLevel.Value == 0 and rendering.QualityLevel.Value == 0)
+end
+
+do
+	reset()
+	local original, cloned
+	local oldDelay = virtualTask.delay
+	virtualTask.delay = function() end
+	local starter = new("StarterGui")
+	services.StarterGui = starter
+	local source = new("ScreenGui", starter, { Name = "Menu", Enabled = false })
+	original = new("Frame", source, { Name = "Panel", Visible = false })
+	source.Clone = function()
+		cloned = new("ScreenGui", nil, { Name = "Menu" })
+		local pos, size = at(30, 50, 180, 90)
+		local panel = new("Frame", cloned, { Name = "Panel", Visible = false, AbsolutePosition = pos, AbsoluteSize = size })
+		for _, name in { "Ok", "Waiting", "Broken", "Hidden" } do
+			new("ImageLabel", panel, { Name = name, Image = name, IsLoaded = name == "Ok", Visible = name ~= "Hidden" })
+		end
+		return cloned
+	end
+	services.ContentProvider = { GetAssetFetchStatus = function(_, id) return { Name = if id == "Broken" then "Failure" else "Loading" } end }
+	local running = services.RunService.IsRunning
+	services.RunService.IsRunning = function() return false end
+	local prepared = api.captureGui({ preview = "StarterGui.Menu", overrides = { "Panel.Visible=true" }, crop = "Panel", waitAssets = 0 })
+	assert(prepared.ok, prepared.error)
+	assert(not prepared.persistentTouched and not original.Visible and not source.Enabled)
+	assert(prepared.assets.loaded == 1 and prepared.assets.pending == 1 and prepared.assets.failed == 1 and prepared.assets.warning)
+	assert(prepared.crop.x == 120 and prepared.crop.y == 153)
+	assert(cloned.Parent == coreGui and api.captureGui({ remove = prepared.token }).ok and cloned.Parent == nil)
+	assert(not api.captureGui({ preview = "Menu", overrides = { "Missing.Visible=false" } }).ok and cloned.Destroyed)
+	services.RunService.IsRunning = running
+	virtualTask.delay = oldDelay
+end
+
 local BUY_POINT = { x = 640, y = 367 }
 reset()
 local purchase = purchasePrompt(TEST_PURCHASE)

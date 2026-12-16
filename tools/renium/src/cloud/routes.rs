@@ -14,8 +14,12 @@ use super::transport::{execute_authorized, placeholder_hint};
 use super::{CloudAuth, CloudIdentity};
 use crate::system::files::{absolutize_for_daemon as absolute_path, atomic_write_file};
 
-#[derive(Args)]
+pub(super) mod analysis;
+
+#[derive(Clone, Args)]
 pub(super) struct RouteArgs {
+    #[command(flatten)]
+    pub(super) analysis: analysis::Options,
     #[arg(help = "Operation to run (listed below)")]
     pub(super) action: Option<String>,
     #[arg(value_name = "VALUE", help = "The operation's values, in order")]
@@ -2178,6 +2182,21 @@ static ROUTES: &[Route] = &[
 static COMPOSITES: &[(&str, &str, &str)] = &[
     (
         "server",
+        "logs VERSION [JOB...]",
+        "group duplicate logs across up to 128 jobs, --active for active jobs only",
+    ),
+    (
+        "universe",
+        "migrate PLACE_ID...",
+        "--preview for the forecast, --wait for a bounded watch after restarting outdated servers",
+    ),
+    (
+        "data",
+        "get STORE KEY...",
+        "use key{00..15}, --select FIELD, --sum FIELD and --group-by 1,2",
+    ),
+    (
+        "server",
         "list",
         "active servers and players of the 10 newest versions that have servers, by version; --pages N per version (default 10)",
     ),
@@ -2345,6 +2364,20 @@ fn find_route(category: &str, action: &str) -> Result<&'static Route> {
         .with_context(|| format!("rbx oc {category} {action} is not a single request"))
 }
 
+/// Read-only API calls that leave no file behind.
+pub(super) fn reads_only(category: &str, args: &RouteArgs) -> bool {
+    args.output.is_none()
+        && (category == "universe"
+            && args.action.as_deref() == Some("migrate")
+            && args.analysis.preview
+            || resolve_action(category, args.action.as_deref())
+                .and_then(|action| find_route(category, action))
+                .is_ok_and(|route| {
+                    route.method == "GET" && route.action != "queue-read"
+                        || (category == "analytics" && route.action == "metrics")
+                }))
+}
+
 /// The help text listing a category's actions, one line each, read from the
 /// route table.
 pub(super) fn category_help(category: &str) -> String {
@@ -2446,12 +2479,55 @@ pub(super) fn run(
 ) -> Result<Value> {
     let action = resolve_action(category, args.action.as_deref())?;
     let route = find_route(category, action)?;
+    let options = args.analysis.clone();
+    if category == "data"
+        && action == "get"
+        && (args.values.len() > 2
+            || args
+                .values
+                .last()
+                .is_some_and(|k| k.contains("..") && k.contains('{'))
+            || options.reduce())
+    {
+        return analysis::bulk(access, args);
+    }
+    if options.preview {
+        bail!("For a migration preview run `rbx oc universe migrate PLACE_ID --preview`")
+    }
+    let shapes = options.compact || options.nonzero || options.summary || options.reduce();
+    if shapes && category != "analytics" {
+        bail!(
+            "--select, --sum, --group-by and --raw shape `rbx oc data get`; --compact, --nonzero, --summary and --group-by shape `rbx oc analytics metrics`; rbx oc {category} {action} prints its answer as it is"
+        )
+    }
+    let shape_metrics = category == "analytics" && shapes;
+    if shape_metrics
+        && (!options
+            .group_by
+            .iter()
+            .all(|v| matches!(v.as_str(), "day" | "hour"))
+            || options.group_by.len() > 1)
+    {
+        bail!("Use `rbx oc analytics metrics --group-by day` or --group-by hour")
+    }
+    let metric = args
+        .field
+        .iter()
+        .find_map(|f| f.strip_prefix("metric="))
+        .map(str::to_string);
+    let prefix_hint = if category == "data" && action == "entries" {
+        args.filter.as_deref().and_then(|f| f.trim().strip_prefix("id.startsWith(\"")?.strip_suffix("\")"))
+            .filter(|prefix|!prefix.contains('/'))
+            .map(|prefix|format!("Entry IDs include the scope. Try `rbx oc data entries {} --filter 'id.startsWith(\"{}/{prefix}\")' --all`",args.values.first().map_or("STORE",String::as_str),args.scope.as_deref().unwrap_or("global")))
+    } else {
+        None
+    };
     let values = args.values.clone();
     let plan = Plan::new(args.limit, args.pages, args.all);
     let wait = args.wait;
     let wait_timeout = args.wait_timeout;
     let writes_file = args.output.is_some();
-    let output = if route.paged() {
+    let output = if route.paged() || shape_metrics {
         args.output.take()
     } else {
         None
@@ -2473,6 +2549,14 @@ pub(super) fn run(
     };
     if body.is_null() || body.as_object().is_some_and(Map::is_empty) {
         body = completed(route, access.identity, &values);
+    }
+    if let Some(hint) = prefix_hint
+        && !more
+        && body["dataStoreEntries"]
+            .as_array()
+            .is_none_or(Vec::is_empty)
+    {
+        body["note"] = json!(hint);
     }
     if route.category == "universe"
         && route.action == "get"
@@ -2505,6 +2589,28 @@ pub(super) fn run(
             std::thread::sleep,
         )?;
     }
+    if let Some((path, _)) = async_poll_path(route, &body)
+        && let Some(id) = path.rsplit('/').next()
+    {
+        let poll = match category {
+            "analytics" => Some(format!(
+                "analytics {}-operation {id}",
+                if path.contains("/metrics/") {
+                    "metrics"
+                } else {
+                    "dimension"
+                }
+            )),
+            "asset" => Some(format!("asset operation {id}")),
+            _ => None,
+        };
+        if let Some(poll) = poll {
+            body["next"] = json!(format!("rbx oc {poll} --wait"));
+        }
+    }
+    if shape_metrics {
+        body = analysis::metrics(body, metric, &options);
+    }
     shape(&mut body);
     match output {
         Some(path) => write_output(&path, &body, more),
@@ -2536,6 +2642,11 @@ fn async_poll_path(route: &Route, body: &Value) -> Option<(String, bool)> {
     }
     if body.get("done").and_then(Value::as_bool) == Some(false) {
         let path = raw_path?;
+        if route.category == "analytics" {
+            let path = path.trim_start_matches('/');
+            let path = path.strip_prefix("analytics-query-api/").unwrap_or(path);
+            return Some((format!("/analytics-query-api/{path}"), false));
+        }
         let trimmed = path.trim_start_matches('/');
         let full = if trimmed.starts_with("cloud/v2/") {
             format!("/{trimmed}")
@@ -2578,12 +2689,8 @@ fn wait_for_async_route(
     let mut polls = 0usize;
     while !async_state_complete(&body, is_luau_task) {
         if std::time::Instant::now() >= deadline {
-            bail!(
-                "Timed out after {:.1}s waiting for rbx oc {} {} ({poll_path})",
-                timeout,
-                route.category,
-                route.action
-            );
+            body["waited"] = json!(format!("not finished after {timeout:.0}s"));
+            return Ok(body);
         }
         sleep(std::time::Duration::from_millis(interval_ms));
         interval_ms = (interval_ms * 2).min(2000);
@@ -2666,6 +2773,13 @@ pub(super) fn write_output(path: &str, body: &Value, more: bool) -> Result<Value
 fn build_request(category: &str, identity: CloudIdentity, args: RouteArgs) -> Result<Value> {
     let action = resolve_action(category, args.action.as_deref())?;
     let route = find_route(category, action)?;
+    if let [id] = args.values.as_slice() {
+        match (category, action) {
+            ("universe", "get") => bail!("Use `rbx oc --universe {id} universe get`"),
+            ("place", "get" | "history") => bail!("Use `rbx oc --place-id {id} place {action}`"),
+            _ => {}
+        }
+    }
     if args.values.len() != route.operands.len() {
         let usage = route
             .operands
@@ -3033,6 +3147,7 @@ mod tests {
 
     fn args(action: &str, values: &[&str]) -> RouteArgs {
         RouteArgs {
+            analysis: Default::default(),
             content_type: None,
             action: Some(action.to_string()),
             values: values.iter().map(|value| (*value).to_string()).collect(),
@@ -3136,6 +3251,17 @@ mod tests {
             place_id: Some(456),
         };
 
+        for (category, action, selector) in [
+            ("universe", "get", "--universe"),
+            ("place", "history", "--place-id"),
+        ] {
+            let error = build_request(category, identity, args(action, &["789"])).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains(&format!("{selector} 789 {category} {action}"))
+            );
+        }
         let request = build_request(
             "data",
             identity,

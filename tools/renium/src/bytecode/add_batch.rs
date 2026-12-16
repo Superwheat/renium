@@ -341,11 +341,12 @@ pub(crate) fn bytecode_add_batch(
         let mut summaries = Map::new();
         for store in pushes {
             let summary = crate::bytecode::edit::push_stored_instances(
-                store.settings_file,
-                store.settings_ids,
-                crate::bytecode::edit::PushedScope::Subtree,
+                crate::bytecode::edit::stored_instances_push(
+                    store.settings_file,
+                    store.settings_ids,
+                    crate::bytecode::edit::PushedScope::Subtree,
+                ),
                 false,
-                HashMap::new(),
             )?;
             verified &= ["verified", "unchanged"]
                 .iter()

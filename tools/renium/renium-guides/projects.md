@@ -49,3 +49,7 @@ The project must provide `wally`; Aftman projects must declare it. `--force` rei
 ## Links, version control, and collaboration
 
 See [Links, version control, and collaboration](links.md).
+
+## Compare two projects
+
+`rbx cmp Testing Live --scripts src/ServerScriptService/Round.server.luau src/ReplicatedStorage/Shared.luau` reports matching and differing hashes and missing files. Add `--copy` to copy and verify exactly those relative scripts from Testing to Live. Publication is separate. `rbx cmp A B --full --path Workspace.Map --bounds` accepts project directories or saved places and includes class counts, unmatched descendants, changed fields and available identity data. For snapshots without version metadata, label them with `--source-version PLACE_ID:VERSION --target-version PLACE_ID:VERSION`. A target folder uses the same comparison as the bound project. `--path` includes moves into and out of the selected subtree and fails if a requested path is missing on both sides. Use `Workspace.Map.Pad[2]` for a duplicate or `--path '["Workspace","Map.v1","Pad[2]"]'` for a literal dot. `--all` retains one row per added or removed subtree with a descendant count. `--values` keeps child properties and attributes in `descendantValues`. Add `--rows` for individual descendants.

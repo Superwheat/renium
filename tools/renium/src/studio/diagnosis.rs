@@ -1,4 +1,4 @@
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -720,9 +720,12 @@ fn connection_verdict(observation: &Observation<'_>) -> String {
         return "The Renium plugin file changed after Studio started; restart Studio to load it."
             .to_string();
     }
+    if !clients_connected && let Some(panel) = panel.filter(|p| p.of_a_place) {
+        return panel.text.clone();
+    }
     if let Some((pid, elapsed)) = starting.first() {
         return format!(
-            "Studio (pid {pid}) started {elapsed}s ago and has not connected yet; Studio commands wait for it, and `-w SECONDS` extends the wait."
+            "Studio (pid {pid}) started {elapsed}s ago and has not connected. Check the Renium panel and run `rbx status` to see current progress."
         );
     }
     if !clients_connected {
@@ -752,7 +755,130 @@ fn connection_verdict(observation: &Observation<'_>) -> String {
 }
 
 pub(crate) fn diagnose(clients: &[Value], project_root: Option<&Path>) -> Value {
-    let processes = studio_processes();
+    diagnose_pid(clients, project_root, None)
+}
+
+fn last_progress(log: &str) -> Option<String> {
+    let mut shutdown = None;
+    for line in log.lines().rev() {
+        let Some((at, _)) = line.split_once(',') else {
+            continue;
+        };
+        if !at.ends_with('Z') || !at.contains('T') || at.len() > 36 {
+            continue;
+        }
+        let state = if line.contains("[FLog::TeamCreateManager] Disconnected due to") {
+            if line.contains("(1025)") {
+                "Team Create disconnected (1025)"
+            } else {
+                "Team Create disconnected"
+            }
+        } else if line.contains("Unhandled exception")
+            || line.contains("CrashReporter] Crash")
+            || line.contains("Crash dump")
+        {
+            "Studio crashed"
+        } else if line.contains("[FLog::StudioApplicationState] AboutToQuit")
+            || line.contains("[FLog::StudioApplicationState] LastWindowClosed")
+            || line.contains("Studio completely shut down")
+            || line.contains("Studio shutdown")
+        {
+            shutdown.get_or_insert_with(|| format!("Studio exited at {at}"));
+            continue;
+        } else if line.contains("[FLog::StudioKeyEvents] open place (")
+            || line.contains("[telemetryLog] State: OpenPlace")
+            || line.contains("[FLog::TeamCreateManager] Connected")
+        {
+            return shutdown.or_else(|| Some(format!("Place opened at {at}")));
+        } else if line.contains("[FLog::PlaceManager] Start to open place") {
+            return shutdown.or_else(|| Some(format!("Opening place since {at}")));
+        } else {
+            continue;
+        };
+        return Some(format!("{state} at {at}"));
+    }
+    shutdown
+}
+
+fn studio_progress(pid: Option<u32>, started: Option<u64>) -> Option<String> {
+    let path = if let Some(pid) = pid {
+        studio_log_for_process(pid, started)?
+    } else {
+        fs_recent_log()?
+    };
+    let mut file = std::fs::File::open(path).ok()?;
+    let size = file.metadata().ok()?.len();
+    file.seek(SeekFrom::Start(size.saturating_sub(256 * 1024)))
+        .ok()?;
+    let mut tail = Vec::new();
+    file.take(256 * 1024).read_to_end(&mut tail).ok()?;
+    last_progress(&String::from_utf8_lossy(&tail))
+}
+
+fn fs_recent_log() -> Option<PathBuf> {
+    std::fs::read_dir(studio_log_directory()?)
+        .ok()?
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name();
+            let name = name.to_str()?;
+            if !name.contains("Studio") || !name.ends_with(".log") {
+                return None;
+            }
+            let modified = entry.metadata().ok()?.modified().ok()?;
+            (modified.elapsed().ok()?.as_secs() < 86400).then_some((modified, entry.path()))
+        })
+        .max()
+        .map(|(_, path)| path)
+}
+
+#[test]
+fn team_create_loss_supersedes_startup_and_is_cleared_on_reconnect() {
+    let log = "2026-12-15T01:37:46Z,456,[FLog::TeamCreateManager] Disconnected due to Disconnected from game, please reconnect (1025)";
+    for (event, expected) in [
+        (
+            "[FLog::StudioApplicationState] AboutToQuit",
+            "Studio exited",
+        ),
+        ("Unhandled exception", "Studio crashed"),
+    ] {
+        let line = format!("2026-12-15T01:37:55Z,465,[FLog::Studio] {event}");
+        assert_eq!(
+            last_progress(&line).unwrap(),
+            format!("{expected} at 2026-12-15T01:37:55Z")
+        );
+    }
+    assert_eq!(
+        last_progress(log).unwrap(),
+        "Team Create disconnected (1025) at 2026-12-15T01:37:46Z"
+    );
+    assert!(
+        last_progress(&format!(
+            "{log}\n2026-12-15T01:37:55Z,465,[FLog::TeamCreateManager] Connected"
+        ))
+        .unwrap()
+        .contains("Place opened")
+    );
+}
+
+pub(crate) fn diagnose_pid(
+    clients: &[Value],
+    project_root: Option<&Path>,
+    pid: Option<u32>,
+) -> Value {
+    let filtered;
+    let clients = if let Some(pid) = pid {
+        filtered = clients
+            .iter()
+            .filter(|c| c["pid"] == pid)
+            .cloned()
+            .collect::<Vec<_>>();
+        &filtered[..]
+    } else {
+        clients
+    };
+    let mut processes = studio_processes();
+    processes.retain(|p| pid.is_none_or(|pid| pid == p.pid));
     let plugin = plugin_file();
     let earliest_start = processes
         .iter()
@@ -839,7 +965,7 @@ pub(crate) fn diagnose(clients: &[Value], project_root: Option<&Path>) -> Value 
             let ports = crate::studio::bridge::daemon_bridge_ports();
             panel_finding(&settings, &waiting, ports.as_deref())
         });
-    let verdict = verdict_text(&Observation {
+    let mut verdict = verdict_text(&Observation {
         studio_running: !processes.is_empty(),
         plugin: plugin.as_ref(),
         earliest_start,
@@ -854,7 +980,27 @@ pub(crate) fn diagnose(clients: &[Value], project_root: Option<&Path>) -> Value 
         prompt_held: &prompt_held,
         panel: panel.as_ref(),
     });
+    let progress = if processes.is_empty() {
+        studio_progress(pid, None)
+    } else if let [process] = unconnected.as_slice() {
+        if let Some(title) = process.title.as_deref() {
+            verdict.push_str(&format!(" Window: {title:?}."));
+        }
+        studio_progress(Some(process.pid), process.started_unix)
+    } else {
+        None
+    };
+    if let Some(progress) = &progress {
+        let scope = if processes.is_empty() && pid.is_none() {
+            "Most recent Studio log"
+        } else {
+            "Last Studio log event"
+        };
+        verdict.push_str(&format!(" {scope}: {progress}."));
+    }
     json!({
+        "lastProgress":progress,
+        "panelBlock":panel.filter(|p| p.of_a_place).map(|p| p.text),
         "studioProcesses": processes.iter().map(|process| json!({
             "pid": process.pid,
             "startedUnix": process.started_unix,

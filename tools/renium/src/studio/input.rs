@@ -241,11 +241,15 @@ pub fn window_for_pid(pid: u32, viewport: Option<(i32, i32)>) -> Result<StudioWi
 }
 
 #[cfg(windows)]
-pub fn verified_studio_window_for_pid<F>(pid: u32, mut set_probe_phase: F) -> Result<StudioWindow>
+pub fn verified_studio_window_for_pid<F>(
+    pid: u32,
+    runtime: &str,
+    mut set_probe_phase: F,
+) -> Result<StudioWindow>
 where
     F: FnMut(u8, &[u32]) -> Result<()>,
 {
-    platform::verified_studio_window_for_pid(pid, &mut set_probe_phase)
+    platform::verified_studio_window_for_pid(pid, runtime, &mut set_probe_phase)
 }
 
 #[cfg(windows)]
@@ -670,8 +674,12 @@ fn mac_digit_keycode(ch: u8) -> u16 {
     CODES[(ch - b'0') as usize]
 }
 
-#[cfg(windows)]
-fn write_png(path: &std::path::Path, width: u32, height: u32, rgba: &[u8]) -> Result<()> {
+pub(crate) fn write_png(
+    path: &std::path::Path,
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+) -> Result<()> {
     use anyhow::Context;
     if let Some(parent) = path
         .parent()
@@ -1200,7 +1208,7 @@ mod platform {
         build_viewport_handle(matched, native, (viewport_width, viewport_height))
     }
 
-    #[derive(Clone, Copy)]
+    #[derive(Clone, Copy, PartialEq)]
     pub(super) struct CaptureCandidate {
         pub(super) hwnd: isize,
         pub(super) width: i32,
@@ -1265,7 +1273,22 @@ mod platform {
             return Ok(None);
         };
         let mut matches = Vec::new();
-        for candidate in capture_candidates(top) {
+        let candidates = capture_candidates(top);
+        type Verified = (u32, isize, String, Vec<CaptureCandidate>, CaptureCandidate);
+        static LAST: std::sync::Mutex<Option<Verified>> = std::sync::Mutex::new(None);
+        let identity = crate::app::update::process_start_identity(pid);
+        let known = LAST.lock().ok().and_then(|cached| {
+            cached
+                .as_ref()
+                .filter(|(p, root, start, tree, _)| {
+                    *p == pid
+                        && *root == top
+                        && Some(start) == identity.as_ref()
+                        && tree == &candidates
+                })
+                .map(|v| v.4)
+        });
+        for candidate in known.into_iter().chain(candidates.iter().copied()) {
             if candidate.hwnd == top {
                 continue;
             }
@@ -1300,6 +1323,9 @@ mod platform {
                 && width >= 96
                 && height >= 96
             {
+                if Some(candidate) == known {
+                    return Ok(Some(candidate));
+                }
                 matches.push(CaptureCandidate {
                     hwnd: candidate.hwnd,
                     width,
@@ -1309,7 +1335,14 @@ mod platform {
         }
         match matches.as_slice() {
             [] => Ok(None), // Older providers can omit the widget metadata; use the probe.
-            [candidate] => Ok(Some(*candidate)),
+            [candidate] => {
+                if let Some(start) = identity
+                    && let Ok(mut cache) = LAST.lock()
+                {
+                    *cache = Some((pid, top, start, candidates, *candidate));
+                }
+                Ok(Some(*candidate))
+            }
             _ => bail!(
                 "Studio exposed multiple native engine viewports; refusing to choose a different document"
             ),
@@ -2169,6 +2202,7 @@ mod platform {
 
     pub fn verified_studio_window_for_pid<F>(
         pid: u32,
+        runtime: &str,
         set_probe_phase: &mut F,
     ) -> Result<StudioWindow>
     where
@@ -2180,10 +2214,39 @@ mod platform {
             restore_window_at_bottom(hwnd)?;
             std::thread::sleep(std::time::Duration::from_millis(400));
         }
-        if let Some(candidate) = native_viewport_candidate(hwnd, pid)? {
+        type Probe = (
+            String,
+            String,
+            String,
+            Vec<CaptureCandidate>,
+            CaptureCandidate,
+        );
+        static LAST_PROBE: std::sync::Mutex<Option<Probe>> = std::sync::Mutex::new(None);
+        let identity = crate::app::update::process_start_identity(pid);
+        let layout = capture_candidates(hwnd);
+        let cached = LAST_PROBE.lock().ok().and_then(|entry| {
+            entry
+                .as_ref()
+                .filter(|(start, session, name, tree, candidate)| {
+                    let mut owner = 0;
+                    unsafe { GetWindowThreadProcessId(candidate.hwnd as HWND, &mut owner) };
+                    Some(start) == identity.as_ref()
+                        && session == runtime
+                        && name == &title
+                        && tree == &layout
+                        && owner == pid
+                        && unsafe { IsChild(hwnd as HWND, candidate.hwnd as HWND) } != 0
+                })
+                .map(|proof| proof.4)
+        });
+        let candidate = match cached {
+            Some(candidate) => Some(candidate),
+            None => native_viewport_candidate(hwnd, pid)?,
+        };
+        if let Some(candidate) = candidate {
             return Ok(StudioWindow {
                 label: format!(
-                    "native engine viewport for {}",
+                    "verified engine viewport for {}",
                     window_label(pid, &title, restored)
                 ),
                 handle: WindowHandle {
@@ -2265,6 +2328,12 @@ mod platform {
         }
         let root = leaves[0];
         let candidate = root.candidate;
+        if let Some(start) = identity
+            && layout.contains(&candidate)
+            && let Ok(mut entry) = LAST_PROBE.lock()
+        {
+            *entry = Some((start, runtime.to_owned(), title.clone(), layout, candidate));
+        }
         let handle = WindowHandle {
             viewport: candidate.hwnd,
             capture: candidate.hwnd,

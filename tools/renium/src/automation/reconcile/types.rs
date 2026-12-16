@@ -248,6 +248,80 @@ fn join_pending_targeted_baseline(bridge: &BridgeServer, runtime: &str) {
     }
 }
 
+pub(super) fn pull_state_path(root: &Path, key: &str) -> PathBuf {
+    root.join(".renium")
+        .join(RECORD_DIR)
+        .join(format!("{key}.pull.rmp"))
+}
+
+pub(super) fn saved_pull_guard(
+    root: &Path,
+    key: &str,
+) -> Result<Option<crate::snapshot::export::PullGuard>> {
+    use crate::snapshot::export::{PullGuard, SyncedFiles};
+    let path = pull_state_path(root, key);
+    let bytes = match fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let files = rmp_serde::from_slice::<SyncedFiles>(&bytes).or_else(|_| {
+        rmp_serde::from_slice(&bytes).map(|hashes| SyncedFiles {
+            hashes,
+            scopes: BTreeSet::from([PathBuf::new()]),
+        })
+    })?;
+    Ok(Some(PullGuard {
+        path,
+        files: Arc::new(files),
+        replace: false,
+    }))
+}
+
+pub(crate) fn pull_guard(
+    context: &BoundContext,
+    bridge: &BridgeServer,
+    replace: bool,
+) -> Result<crate::snapshot::export::PullGuard> {
+    use crate::snapshot::export::{PullGuard, SyncedFiles};
+    let key = PairIdentity::from_context(context, bridge)?.pair_key();
+    let root = Path::new(&context.root);
+    if let Some(guard) = saved_pull_guard(root, &key)? {
+        return Ok(PullGuard { replace, ..guard });
+    }
+    let mut files = SyncedFiles::default();
+    if let Some(baseline) = load_record(context, &key)?.and_then(|r| r.baseline) {
+        files.scopes.insert(PathBuf::new());
+        files.hashes.extend(baseline.file_digests(|_| true));
+    }
+    Ok(PullGuard {
+        path: pull_state_path(root, &key),
+        files: Arc::new(files),
+        replace,
+    })
+}
+
+pub(super) fn remember_pushed(
+    context: &BoundContext,
+    bridge: &BridgeServer,
+    paths: &[PathBuf],
+    project: &ProjectSnapshot,
+) -> Result<()> {
+    let guard = pull_guard(context, bridge, false)?;
+    let hashes = project
+        .entries
+        .par_iter()
+        .filter_map(|(path, entry)| match entry {
+            SnapshotEntry::File(bytes) => {
+                Some((path.clone(), crate::system::files::sha256_hex(bytes)))
+            }
+            SnapshotEntry::Symlink { .. } => Some((path.clone(), "link".into())),
+            SnapshotEntry::Directory => None,
+        })
+        .collect::<Vec<_>>();
+    guard.advance(paths, &[], hashes.into_iter())
+}
+
 /// Takes the runtime's baseline when it still applies to a push of `input`.
 #[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn take_baseline(
@@ -2224,6 +2298,8 @@ mod structural_diff_tests {
             export_all_properties: false,
             quiet_timings: true,
             preserve_paths: Vec::new(),
+            replace_local: false,
+            guard: None,
             keep_local_only_scripts: false,
             layout_src_root: None,
         };

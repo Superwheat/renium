@@ -918,7 +918,7 @@ fn finish_same_reconcile(
     record.note_setup(setup);
     record.studio_checkpoint =
         reconciled_studio_checkpoint(context, bridge, studio_state, studio_guard);
-    write_record(context, &setup.key, record)?;
+    write_full_record(context, &setup.key, record)?;
     setup.resolution_required = false;
     Ok(())
 }
@@ -1875,7 +1875,7 @@ impl Coordinator {
         record.studio_checkpoint =
             reconciled_studio_checkpoint(context, bridge, &studio_state, &studio_guard);
         setup.resolution_required = false;
-        write_record(context, &setup.key, &record)?;
+        write_full_record(context, &setup.key, &record)?;
         log_reconcile_timing("final baseline write", phase);
         Ok(())
     }
@@ -2141,7 +2141,7 @@ impl Coordinator {
             record.baseline = Some(StoredSnapshot::write(root, key, &current)?);
         }
         record.studio_checkpoint = current_studio_checkpoint(context, bridge);
-        write_record(context, key, &record)
+        write_full_record(context, key, &record)
     }
 
     pub(crate) fn validate_editor_changes(

@@ -727,6 +727,7 @@ pub(crate) fn script_by_name(
     root: &Path,
     source: &Path,
     name: &str,
+    command: &str,
 ) -> Result<Option<PathBuf>, String> {
     let mut named = scripts_by_name(root, source, name);
     if named.len() < 2 {
@@ -735,7 +736,29 @@ pub(crate) fn script_by_name(
     let mut listed = named
         .iter()
         .take(NAMED_SCRIPTS_LISTED)
-        .map(|path| relative(root, path))
+        .map(|path| {
+            if command != "sr" {
+                let file = path.to_string_lossy().replace('\\', "/");
+                let argument = if file.contains(' ') {
+                    format!("\"{file}\"")
+                } else {
+                    file
+                };
+                return format!("rbx {command} {argument}");
+            }
+            let suffix = path
+                .ancestors()
+                .skip(2)
+                .filter_map(|dir| path.strip_prefix(dir).ok())
+                .find(|suffix| named.iter().filter(|p| p.ends_with(suffix)).count() == 1);
+            let name = relative(root, path);
+            match suffix {
+                Some(s) if s.components().count() < Path::new(&name).components().count() => {
+                    format!("{name} (rbx sr {})", s.to_string_lossy().replace('\\', "/"))
+                }
+                _ => name,
+            }
+        })
         .collect::<Vec<_>>()
         .join(", ");
     if named.len() > NAMED_SCRIPTS_LISTED {
@@ -761,7 +784,7 @@ pub(crate) fn project_script_by_name(
         return Ok(None);
     };
     let source = loaded.root.join(&loaded.project.source_root);
-    script_by_name(&loaded.root, &source, name).map_err(anyhow::Error::msg)
+    script_by_name(&loaded.root, &source, name, "ck").map_err(anyhow::Error::msg)
 }
 
 pub(super) fn read_script(path: &Path, next: &str) -> Result<String, Failure> {
@@ -1097,7 +1120,7 @@ pub(super) fn resolve_read_target(
         return resolve_script(root, requested, "script-read");
     }
     let named = || {
-        script_by_name(root, mapping.source, requested)
+        script_by_name(root, mapping.source, requested, "sr")
             .map_err(|shared| failure(shared, "script-read"))
     };
     let name_only = !requested.contains('.') && !mapping.maps_its_own_tree();
@@ -1136,7 +1159,28 @@ fn script_read_with(
             "script-read",
         )
     })?;
-    let path = resolve_read_target(mapping, &request.path)?;
+    let path = resolve_read_target(mapping, &request.path).or_else(|error| {
+        if request.functions.is_empty() {
+            return Err(error);
+        }
+        let mut paths = scripts_by_name(root, mapping.source, &request.path)
+            .into_iter()
+            .filter(|path| {
+                fs::read_to_string(path)
+                    .ok()
+                    .and_then(|code| luau_functions(&code).ok())
+                    .is_some_and(|functions| {
+                        request
+                            .functions
+                            .iter()
+                            .all(|name| functions.iter().any(|f| f.is_named(name)))
+                    })
+            });
+        match (paths.next(), paths.next()) {
+            (Some(path), None) => Ok(path),
+            _ => Err(error),
+        }
+    })?;
     let source = read_script(&path, "script-read")?;
     let lines = source.lines().collect::<Vec<_>>();
     if request.outline || !request.functions.is_empty() {
@@ -1898,6 +1942,37 @@ mod tests {
     use serde_json::json;
 
     use super::{script_grep_at, script_hits_text};
+
+    #[test]
+    fn only_a_read_can_select_a_duplicate_by_function() {
+        let root = crate::tests::support::temp_dir("duplicate-script");
+        let _cleanup = crate::system::files::OnDrop::new(|| {
+            let _ = std::fs::remove_dir_all(&root);
+        });
+        let source = root.join("src");
+        for (dir, function) in [("A", "buy"), ("B", "sell")] {
+            std::fs::create_dir_all(source.join(dir)).unwrap();
+            std::fs::write(
+                source.join(dir).join("Shop.luau"),
+                format!("local function {function}() end\nlocal function shared() end"),
+            )
+            .unwrap();
+        }
+        let read = |name: &str| {
+            super::script_read_at(&root, &source, &json!({"path":"Shop","fn":[name]}))
+                .map_err(|e| e.0.m)
+        };
+        assert_eq!(read("sell").unwrap()["path"], "src/B/Shop.luau");
+        assert!(read("shared").unwrap_err().contains("rbx sr A/Shop.luau"));
+        for command in ["ck", "ps"] {
+            let error = super::script_by_name(&root, &source, "Shop", command).unwrap_err();
+            assert!(
+                error.contains(&format!("rbx {command} ")) && error.contains("src/A/Shop.luau"),
+                "{error}"
+            );
+            assert!(!error.contains("rbx sr"));
+        }
+    }
 
     #[test]
     fn a_grep_takes_a_regular_expression_and_a_path_scope() {

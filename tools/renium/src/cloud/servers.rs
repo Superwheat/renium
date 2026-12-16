@@ -2,7 +2,7 @@
 //! its ID, and filters for server logs.
 use std::cmp::Reverse;
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, bail};
 use clap::Args;
 use serde_json::{Map, Value, json};
 
@@ -13,7 +13,6 @@ use super::transport::placeholder_hint;
 
 const RECENT_VERSIONS: usize = 10;
 const VERSION_PAGES: usize = 10;
-const SCAN_THREADS: usize = 4;
 const OPTIONS_PATH: &str =
     "/server-management/v1/universes/{universe}/places/{place}/game-servers:filter-options";
 const LIST_PATH: &str =
@@ -25,7 +24,10 @@ const SEVERITIES: &[&str] = &["output", "info", "warning", "error"];
 pub(super) struct ServerArgs {
     #[command(flatten)]
     route: RouteArgs,
-    #[arg(long, help = "Leave out servers that have shut down (list, find)")]
+    #[arg(
+        long,
+        help = "Leave out servers that have shut down (list, find, logs)"
+    )]
     active: bool,
     #[arg(
         long,
@@ -42,6 +44,14 @@ pub(super) struct ServerArgs {
     severity: Option<String>,
 }
 
+impl ServerArgs {
+    pub(super) fn reads_only(&self) -> bool {
+        self.route.output.is_none()
+            && (self.route.action.as_deref() == Some("find")
+                || super::routes::reads_only("server", &self.route))
+    }
+}
+
 pub(super) struct ServerCommand {
     action: &'static str,
     args: ServerArgs,
@@ -52,8 +62,8 @@ pub(super) struct ServerCommand {
 pub(super) fn prepare(mut args: ServerArgs) -> Result<ServerCommand> {
     let action = resolve_action("server", args.route.action.as_deref())?;
     args.route.action = Some(action.to_string());
-    if args.active && !matches!(action, "list" | "find") {
-        bail!("--active works with list and find");
+    if args.active && !matches!(action, "list" | "find" | "logs") {
+        bail!("--active works with list, find and logs");
     }
     if (args.grep.is_some() || args.severity.is_some()) && action != "logs" {
         bail!("--grep and --severity work with logs");
@@ -95,6 +105,14 @@ pub(super) fn run(access: &Access, command: ServerCommand) -> Result<Value> {
     let result = match action {
         "list" if route.values.is_empty() => recent(access, pages)?,
         "find" => find(access, &route.values[0], active, pages)?,
+        "logs" if route.values.len() != 2 || active => server_logs(
+            access,
+            &route,
+            active,
+            pages,
+            grep.as_deref(),
+            severities.as_deref(),
+        )?,
         "logs" => {
             return super::routes::run("server", access, route, |body| {
                 filter_logs(body, grep.as_deref(), severities.as_deref());
@@ -113,6 +131,231 @@ pub(super) fn run(access: &Access, command: ServerCommand) -> Result<Value> {
         Some(path) => write_output(&path, &result, false),
         None => Ok(result),
     }
+}
+
+fn server_logs(
+    access: &Access,
+    route: &RouteArgs,
+    active: bool,
+    pages: usize,
+    grep: Option<&str>,
+    severities: Option<&[u64]>,
+) -> Result<Value> {
+    let version = route
+        .values
+        .first()
+        .context("Use `rbx oc server logs VERSION [JOB...] --active`")?;
+    let mut jobs = route.values[1..].to_vec();
+    let mut more = false;
+    let version_number: u64 = version
+        .parse()
+        .ok()
+        .context("Expected: rbx oc server logs VERSION [JOB...] (VERSION is the place version number; `rbx oc server list` shows it)")?;
+    if jobs.is_empty() || active {
+        let live = scan(access, version_number, pages, |_| false)?;
+        more = live.more;
+        let wanted = jobs;
+        jobs = live
+            .servers
+            .iter()
+            .filter(|s| !active || is_active(s))
+            .filter_map(|s| s["jobId"].as_str())
+            .filter(|id| wanted.is_empty() || wanted.iter().any(|w| w == id))
+            .map(str::to_string)
+            .collect();
+    }
+    jobs.sort();
+    jobs.dedup();
+    let found = jobs.len();
+    jobs.truncate(128);
+    let mut groups = std::collections::BTreeMap::new();
+    let mut unavailable = Map::new();
+    let mut truncated = Vec::new();
+    let fetch = |job: &String| {
+        let mut single = route.clone();
+        single.output = None;
+        single.values = vec![version.clone(), job.clone()];
+        super::routes::run("server", access, single, |body| {
+            filter_logs(body, grep, severities)
+        })
+    };
+    for (job, response) in super::read_many(&jobs, fetch) {
+        match response {
+            Ok(body) => {
+                if body["more"] == true
+                    || body["nextPageToken"]
+                        .as_str()
+                        .is_some_and(|s| !s.is_empty())
+                {
+                    truncated.push(job);
+                }
+                group_logs(&mut groups, job, &body);
+            }
+            Err(e) => {
+                unavailable.insert(job.clone(), json!(format!("{e:#}")));
+            }
+        }
+    }
+    if !jobs.is_empty()
+        && unavailable.len() == jobs.len()
+        && let Some(error) = unavailable.values().next().and_then(Value::as_str)
+    {
+        bail!(
+            "None of the {} servers' logs could be read: {error}",
+            jobs.len()
+        );
+    }
+    Ok(
+        json!({"version":version,"found":found,"read":jobs.len()-unavailable.len(),"jobsTruncated":more||found>jobs.len(),"logsTruncated":truncated,"unavailable":unavailable,"groups":groups.into_values().collect::<Vec<_>>()}),
+    )
+}
+
+fn group_logs(
+    groups: &mut std::collections::BTreeMap<(String, String), Value>,
+    job: &str,
+    body: &Value,
+) {
+    for entry in body["gameServerLogs"].as_array().into_iter().flatten() {
+        let key = (entry["severity"].to_string(), entry["message"].to_string());
+        let group = groups
+            .entry(key)
+            .or_insert_with(|| json!({"example":entry,"count":0,"jobs":[]}));
+        group["count"] = json!(group["count"].as_u64().unwrap_or(0) + 1);
+        let jobs = group["jobs"].as_array_mut().unwrap();
+        if jobs.last().is_none_or(|last| last != job) {
+            jobs.push(json!(job));
+        }
+        group["affectedJobs"] = json!(jobs.len());
+    }
+}
+
+fn migration_progress(places: &[i64], forecast: &Value) -> Value {
+    let mut remaining = Map::new();
+    let mut done = true;
+    for place in places {
+        let item = &forecast["placeForecasts"][place.to_string()];
+        done &= item["instancesImpacted"] == 0 && item["isNotInUniverse"] != true;
+        remaining.insert(place.to_string(),json!({"servers":item["instancesImpacted"],"players":item["playersImpacted"],"versions":item["instancesPerVersion"],"latest":item["latestPlaceVersion"],"unavailable":item.is_null()||item["isNotInUniverse"]==true}));
+    }
+    json!({"complete":done,"remaining":remaining})
+}
+
+fn failed_migrations(places: &[i64], previous: &Value, current: &Value) -> Vec<Value> {
+    let mut failed = Vec::new();
+    for (job, restart) in current["restartStatuses"].as_object().into_iter().flatten() {
+        if previous["restartStatuses"].get(job).is_some() {
+            continue;
+        }
+        for id in places {
+            let report = &restart["placeRestartStatuses"][id.to_string()];
+            let state = report["state"]
+                .as_str()
+                .or_else(|| report["status"].as_str())
+                .unwrap_or_default();
+            if state.to_ascii_lowercase().contains("fail")
+                || state == "CANCELLED"
+                || !report["error"].is_null()
+            {
+                failed.push(json!({"place":id,"versions":report["filter"]["versions"],"time":report["startTime"],"state":state,"error":report["error"]}));
+            }
+        }
+    }
+    failed
+}
+
+pub(super) fn migrate(access: &Access, route: &RouteArgs) -> Result<Value> {
+    let places = route
+        .values
+        .iter()
+        .map(|v| {
+            v.parse::<i64>()
+                .ok()
+                .filter(|v| *v > 0)
+                .context("Run `rbx oc universe migrate PLACE_ID... --preview`")
+        })
+        .collect::<Result<Vec<_>>>()?;
+    anyhow::ensure!(
+        !places.is_empty(),
+        "Select places with `rbx oc universe migrate PLACE_ID... --preview`"
+    );
+    let inspect = || -> Result<Value> {
+        let forecast=access.send(json!({"method":"GET","path":"/server-management/v1/universes/{universe}/restarts:forecast"}))?;
+        Ok(migration_progress(&places, &forecast["body"]))
+    };
+    let mut status = inspect()?;
+    if route.analysis.preview || status["complete"] == true {
+        status["started"] = json!(false);
+        return Ok(status);
+    }
+    anyhow::ensure!(
+        status["remaining"]
+            .as_object()
+            .unwrap()
+            .values()
+            .all(|v| v["unavailable"] == false && v["servers"].is_number()),
+        "Could not forecast every place. Check `rbx oc server forecast`"
+    );
+    anyhow::ensure!(
+        route.wait_timeout.is_finite() && route.wait_timeout > 0.,
+        "Use `--wait-timeout SECONDS`"
+    );
+    let history = || {
+        access.send(
+            json!({"method":"GET","path":"/server-management/v1/universes/{universe}/restarts"}),
+        )
+    };
+    let before = route.wait.then(history).and_then(Result::ok);
+    access.send(json!({"method":"POST","path":"/cloud/v2/universes/{universe}:restartServers","body":{"placeIds":places,"closeAllVersions":false,"bleedOffServers":false}}))?;
+    if route.wait {
+        let deadline = std::time::Instant::now()
+            + std::time::Duration::from_secs_f64(route.wait_timeout.min(600.));
+        while status["complete"] != true && std::time::Instant::now() < deadline {
+            std::thread::sleep(
+                std::time::Duration::from_secs(2)
+                    .min(deadline.saturating_duration_since(std::time::Instant::now())),
+            );
+            status = inspect()
+                .context("Migration requested. Run `rbx oc server forecast` to resume checking")?;
+        }
+        if let (Some(before), Ok(after)) = (before, history()) {
+            status["failedVersions"] =
+                json!(failed_migrations(&places, &before["body"], &after["body"]));
+        } else {
+            status["note"] = json!("Check failures with `rbx oc server restarts`");
+        }
+        if status["complete"] != true {
+            status["next"] = json!("rbx oc server forecast");
+        }
+    }
+    status["started"] = json!(true);
+    Ok(status)
+}
+
+#[test]
+fn log_coverage_and_partial_forecasts() {
+    let mut groups = std::collections::BTreeMap::new();
+    for job in ["a", "a", "b"] {
+        group_logs(
+            &mut groups,
+            job,
+            &json!({"gameServerLogs":[{"message":"oops","severity":3}]}),
+        );
+    }
+    let group = groups.values().next().unwrap();
+    assert_eq!(group["count"], 3);
+    assert_eq!(group["affectedJobs"], 2);
+    let failed =
+        json!({"placeRestartStatuses":{"10":{"state":"FAILED","filter":{"versions":[42]}}}});
+    let past = json!({"restartStatuses":{"old":failed}});
+    let now = json!({"restartStatuses":{"old":failed,"new":failed}});
+    assert_eq!(failed_migrations(&[10], &past, &now).len(), 1);
+    assert_eq!(
+        failed_migrations(&[10], &past, &now)[0]["versions"],
+        json!([42])
+    );
+    let forecast = json!({"placeForecasts":{"10":{"instancesImpacted":0}}});
+    assert_eq!(migration_progress(&[10], &forecast)["complete"], true);
+    assert_eq!(migration_progress(&[10, 11], &forecast)["complete"], false);
 }
 
 /// Versions to look at, newest first, and whether each is known to have
@@ -205,21 +448,9 @@ fn scan(
 fn recent(access: &Access, pages: usize) -> Result<Value> {
     let (versions, listed) = versions(access)?;
     let (scanned, older) = versions.split_at(versions.len().min(RECENT_VERSIONS));
-    let mut scans = Vec::with_capacity(scanned.len());
-    for chunk in scanned.chunks(SCAN_THREADS) {
-        std::thread::scope(|scope| {
-            let handles = chunk
-                .iter()
-                .map(|&version| scope.spawn(move || scan(access, version, pages, |_| false)))
-                .collect::<Vec<_>>();
-            for (handle, &version) in handles.into_iter().zip(chunk) {
-                let scan = handle
-                    .join()
-                    .unwrap_or_else(|_| Err(anyhow!("reading version {version} stopped")));
-                scans.push((version, scan));
-            }
-        });
-    }
+    let mut scans = super::read_many(scanned, |&version| scan(access, version, pages, |_| false))
+        .map(|(&version, result)| (version, result))
+        .collect::<Vec<_>>();
     if scans.iter().all(|(_, scan)| scan.is_err())
         && let Some((_, Err(error))) = scans.pop()
     {
