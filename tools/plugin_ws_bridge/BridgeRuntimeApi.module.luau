@@ -1678,7 +1678,9 @@ end
 			end
 		end
 		local descendants = scope:GetDescendants()
-		if scope ~= playerGui then table.insert(descendants, 1, scope) end
+		if scope ~= playerGui then
+			table.insert(descendants, 1, scope)
+		end
 		for _, descendant in ipairs(descendants) do
 			if descendant:IsA("GuiButton") or descendant:IsA("TextBox") or (hierarchy and descendant:IsA("GuiObject")) then
 				local visible, screenGui = inventoryVisibility(descendant)
@@ -1745,7 +1747,9 @@ end
 				if wants("overlaps") and onScreen then
 					local hits = {}
 					for _, other in playerGui:GetGuiObjectsAtPosition(item.x - offX, item.y - offY) do
-						if other ~= descendant then table.insert(hits, inventoryPath(other)) end
+						if other ~= descendant then
+							table.insert(hits, inventoryPath(other))
+						end
 						if #hits == 5 then break end
 					end
 					item.overlaps = hits
@@ -1790,7 +1794,9 @@ end
 					local ok, status = pcall(provider.GetAssetFetchStatus, provider, image.Image)
 					if ok and (status.Name == "Failure" or status.Name == "TimedOut") then
 						report.failed += 1
-						if #report.failures < 20 then table.insert(report.failures, image:GetFullName()) end
+						if #report.failures < 20 then
+							table.insert(report.failures, image:GetFullName())
+						end
 					else
 						report.pending += 1
 					end
@@ -1799,7 +1805,9 @@ end
 			if report.pending == 0 or os.clock() >= deadline then break end
 			task.wait(0.05)
 		until false
-		if report.pending + report.failed > 0 then report.warning = "Captured before all visible images loaded. Check paths or use rbx sc --wait-assets 10" end
+		if report.pending + report.failed > 0 then
+			report.warning = "Captured before all visible images loaded. Check paths or use rbx sc --wait-assets 10"
+		end
 		return report
 	end
 
@@ -1825,9 +1833,13 @@ end
 				local clone = assert(source:Clone(), "The preview source cannot be cloned. Check rbx tr StarterGui")
 				token = game:GetService("HttpService"):GenerateGUID(false)
 				previews[token] = clone
-				task.delay(75, function() remove(token) end)
+				task.delay(75, function()
+					remove(token)
+				end)
 				for _, child in clone:GetDescendants() do
-					if child:IsA("LuaSourceContainer") then child:Destroy() end
+					if child:IsA("LuaSourceContainer") then
+						child:Destroy()
+					end
 				end
 				clone.Enabled = true
 				clone.DisplayOrder = 1000000
@@ -1858,7 +1870,9 @@ end
 					info[name] = { path = params[name], left = p.X + dx, top = p.Y + dy, width = s.X, height = s.Y, x = p.X + dx + s.X / 2, y = p.Y + dy + s.Y / 2 }
 				end
 			end
-			if params.waitAssets then info.assets = imageReadiness(scope, params.waitAssets) end
+			if params.waitAssets then
+				info.assets = imageReadiness(scope, params.waitAssets)
+			end
 			return info
 		end)
 		if not ok then
@@ -2042,7 +2056,9 @@ updateMouse()
 		local function stats(samples)
 			local count, elapsed = #samples, 0
 			table.sort(samples)
-			for _, ms in samples do elapsed += ms end
+			for _, ms in samples do
+				elapsed += ms
+			end
 			local function tenths(value)
 				return if value then math.round(value * 10) / 10 else nil
 			end
@@ -2052,15 +2068,25 @@ updateMouse()
 			}
 		end
 		local quality = {}
-		pcall(function() quality.studio = tostring(settings().Rendering.QualityLevel) end)
-		pcall(function() quality.game = tostring(UserSettings():GetService("UserGameSettings").SavedQualityLevel) end)
+		pcall(function()
+			quality.studio = tostring(settings().Rendering.QualityLevel)
+		end)
+		pcall(function()
+			quality.game = tostring(UserSettings():GetService("UserGameSettings").SavedQualityLevel)
+		end)
 		task.wait(seconds)
 		phase = action
-		task.delay(seconds, function() phase = steady end)
+		task.delay(seconds, function()
+			phase = steady
+		end)
 		local untilTime = os.clock() + seconds * 2
-		task.delay(seconds * 2, function() connection:Disconnect() end)
+		task.delay(seconds * 2, function()
+			connection:Disconnect()
+		end)
 		return function()
-			if os.clock() < untilTime then task.wait(untilTime - os.clock()) end
+			if os.clock() < untilTime then
+				task.wait(untilTime - os.clock())
+			end
 			connection:Disconnect()
 			return { baseline = stats(baseline), action = stats(action), steady = stats(steady), graphics = quality }
 		end
@@ -2511,7 +2537,7 @@ updateMouse()
 			return bounds, target
 		end
 		-- Why a press that fired no event may have missed, read after it.
-		local function missedPress(action, target, pressedAt)
+		local function missedPress(action, _target, pressedAt)
 			local after = api.getGuiBounds({ path = action.path, id = action.id })
 			if after.ok ~= true or after.notVisible ~= nil then
 				return "the element went away on the press"
@@ -3044,7 +3070,9 @@ updateMouse()
 				if measure and actionType ~= "wait" and actionType ~= "wait-for" then
 					finishProfile = frameProfile(actions[1].profileSeconds)
 					assertOperationOwnership(operationGeneration)
-					if actions[1].timed then actionUnixMs = DateTime.now().UnixTimestampMillis end
+					if actions[1].timed then
+						actionUnixMs = DateTime.now().UnixTimestampMillis
+					end
 					measure = false
 				end
 				if actionType == "wait" then
@@ -3075,7 +3103,9 @@ updateMouse()
 					if not matched then
 						local visible = guiInventory({ limit = 6 })
 						local alternatives = {}
-						for _, item in visible.items or {} do table.insert(alternatives, item.p) end
+						for _, item in visible.items or {} do
+							table.insert(alternatives, item.p)
+						end
 						local duration = if timeoutSeconds < 1 then `{math.round(timeoutSeconds * 1000)}ms` else `{timeoutSeconds}s`
 						return {
 							ok = false,
@@ -3325,7 +3355,9 @@ updateMouse()
 			lastStepSeq = consoleSeq
 			return { ok = true, errors = errors }
 		end
-		if params.markStep then lastStepSeq = consoleSeq end
+		if params.markStep then
+			lastStepSeq = consoleSeq
+		end
 		local limit = if params.clear == true
 			then CONSOLE_BUFFER_LIMIT
 			else math.clamp(tonumber(params.limit) or 200, 1, CONSOLE_BUFFER_LIMIT)
@@ -3565,11 +3597,17 @@ updateMouse()
 				assertDeviceActive()
 				if action == "status" then
 					local fields = {}
-					local available, emulator = pcall(function() return game:FindService("PlayerEmulatorService") end)
+					local available, emulator = pcall(function()
+						return game:FindService("PlayerEmulatorService")
+					end)
 					if available and emulator then
 						for _, name in { "PlayerEmulationEnabled", "EmulatedCountryCode", "EmulatedGameLocale", "PrerollAdEnabled" } do
-							local readable, value = pcall(function() return emulator[name] end)
-							if readable then fields[name] = value end
+							local readable, value = pcall(function()
+								return emulator[name]
+							end)
+							if readable then
+								fields[name] = value
+							end
 						end
 					end
 					result.playerEmulator = {

@@ -5656,7 +5656,6 @@ mod tests {
         }));
     }
 
-    #[cfg(any(windows, target_os = "macos"))]
     fn published(game_id: i64, place_id: i64) -> automation::StudioReopenTarget {
         automation::StudioReopenTarget {
             file: None,
