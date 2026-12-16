@@ -1,5 +1,35 @@
 # Changelog
 
+## 0.7.2 - 2026-12-16
+
+### Improvements
+
+- **A pull keeps local work.** `rbx pl` now takes Studio's changes and leaves files you edited, added or deleted since the last sync as they are. Paths that changed on both sides are reported as conflicts and stay yours; `rbx pl --replace-local` takes Studio's copy for the selected services. A first pull with no sync history takes Studio's copy and says so once. Before, a pull overwrote local edits without a word.
+- `rbx rev --list` shows the project's sync history with times, `--preview ID` checks every undo from the latest entry through ID without applying it, and `--through ID` restores that chain as one change.
+- **Play fixtures.** `rbx play` and `rbx test` take `--setup LUAU`, `--teardown LUAU` and `--fixture FILE` (JSON with `ready`, `setup`, `teardown` and `verify`). Setup runs on the Play server before the checks and teardown runs after them, also on failure. With `play -s --fixture` the setup stays while the session runs and `play -x --fixture` runs teardown and verify before the stop.
+- **Waiting for UI.** Input scripts gain `wait-for PATH [5s|300ms]`, `wait-any 'A|B'`, `wait-clickable PATH` and `click-if-visible PATH`. A bare number up to 60 is seconds. A click on a button that is still sliding in waits until it rests.
+- `rbx inp --profile SECONDS` reports frame times before and after the first input, `--frames-ms 0,100,250` returns a contact sheet of the client at those offsets, and `--failure-shot PATH` captures the client when the input fails. A coordinate click reports the GUI objects under the point as `hits`.
+- `rbx wait` stops early when the expression keeps raising the same error instead of running to the timeout; `--strict` fails on the first error and `--tolerant` keeps retrying. `inp`, `lc` and `l --server` list the console errors raised while they ran as `stepErrors`.
+- **Screenshots.** `rbx sc --preview SCREEN` captures a StarterGui screen in Edit mode without Play, `--preview-set PATH.Visible=true` sets values on that copy, `--crop PATH` cuts the PNG to one GUI object, `--annotate PATH` draws a border around one and `--wait-assets` waits for visible images to load.
+- Over MCP, `sc`, `re` and `rf` return their images inline, and a step that only reads still runs after an earlier step failed. A batch that fails stops the Play it started, ends its recording and restores the graphics level it changed.
+- `rbx ui --path PATH` inspects one PlayerGui subtree, with `--depth`, `--hierarchy` for hidden and non-interactive objects and `--include visibility,layout,canvas,overlaps,label`. A GUI path that does not resolve names the deepest parent that exists and the names near the missing one.
+- A recording runs at full frame rate without `rbx fps unlock` first and reports `audioSignal`, so a silent sound track is visible in the result.
+- `rbx dev` reports the `inputCapabilities` of the device it started and `dev status` the player emulator's state. Device screenshots reuse the viewport and take under a second.
+- **Finding and reading saved data.** `rbx f --contains FIELD=TEXT` matches text inside a property or attribute, `--all-services` searches every service, and `--count-by FIELD` groups the matches. `rbx bg --partial` returns the fields that exist and lists the missing names. `rbx sr NAME --fn FUNCTION` asks which script is meant when several share the name. Asking saved data for a derived property such as `Position` says to read it live.
+- `rbx cmp --scripts FILE... A B` compares chosen scripts between two project folders and `--copy` copies them over. `--full --path` compares one subtree and reports moves, a project folder works as the second argument, and large added or removed subtrees collapse to one row (`--rows` lists every descendant).
+- **Open Cloud data.** `rbx oc data get` reads several keys or a key range in one call, with `--select` for value fields, `--sum` and `--group-by` for counters, `--raw` for whole entries, and a `missing` list for keys that do not exist. `--all` follows page tokens through empty pages.
+- `rbx oc analytics` waits for its query by itself and shapes the answer with `--compact`, `--nonzero`, `--summary` and `--group-by day|hour`. `rbx oc server logs` reads several servers or every active one and groups repeated errors. `rbx oc universe migrate --preview` forecasts a migration without restarting servers.
+- **Batch uploads.** `rbx iu --manifest FILE` uploads a list of assets with a journal that resumes by file hash, `--verify` checks uploaded metadata, `--moderation-wait SECONDS` waits for moderation, `--resubmit` repeats uploads that got no answer, and `--stage`, `--clean`, `--audit` and `--replace` handle temporary `rbxasset://` references. An upload retries after HTTP 429.
+- `rbx dm status` lists the work the daemon is running and the work queued for Studio, and MCP results carry timings with `timing: true`. The MCP update notice names the host, the worker and the installed version.
+- A Luau file that fails reports the file, the line and the source around it. A Luau timeout names `-t`. A mistyped command gets a hint with the nearest valid form. `rbx ro --check` says whether the place is open and connected, and a Studio that exited, crashed or left Team Create is named as the reason a command failed.
+- `rbx gfx N` sets a graphics level directly, `rbx con` is an alias for the console, `rbx sg --max N` caps the matches, and values set on `_G` in Edit mode stay between `rbx l --edit` calls.
+
+### Bug fixes
+
+- `rbx mv --push` whose answer was lost says that the move may have applied and how to check and repair it, instead of reporting a plain failure.
+- An Open Cloud wait that runs out returns what it has with the command to poll again instead of failing, and a request answered with HTTP 429 is retried for every method.
+- `rbx audio status --global` works before a stream exists.
+
 ## 0.7.1 - 2026-12-15
 
 ### Improvements

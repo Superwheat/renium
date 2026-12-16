@@ -2,6 +2,16 @@
   "schemaVersion": 1,
   "releases": [
     {
+      "reniumVersion": "0.7.2",
+      "tag": "v0.7.2",
+      "date": "2026-12-16",
+      "studioVersions": [
+        "0.751.0.7511587"
+      ],
+      "kind": "release",
+      "notes": "A pull keeps local edits, and Play fixtures, UI waits, screenshot options, Open Cloud data shaping and batch uploads are added."
+    },
+    {
       "reniumVersion": "0.7.1",
       "tag": "v0.7.1",
       "date": "2026-12-15",

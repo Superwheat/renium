@@ -1,4 +1,4 @@
-<!-- renium-version: 0.7.1 -->
+<!-- renium-version: 0.7.2 -->
 # Renium for agents
 
 Call `rbx` with `args` or batch related commands in `steps` (lists or `{"args":[...],"stdin":"..."}`). Each step answers separately. After a failed change or syntax check, later lookups still run, including `co`, `ui`, `oc` reads, `net show`, `gfx show`, `fps status` and help. Schedule `gfx restore` for the same player, `re` and `play -x` after their matching starts. A blocking failure closes only the batch's own Play launch and recordings. A failed lookup leaves them running. Use `--fields ok` to select the Play verdict even with `--console`. MCP returns `sc`, `--shot`, `re` and `rf` images inline. Use `timing:true` to diagnose delays. Load deferred tools first. Use the shell only when MCP is unavailable. Skip routine status checks.
