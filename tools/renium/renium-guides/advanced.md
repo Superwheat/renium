@@ -1,15 +1,16 @@
 # Studio lifecycle and place management
 
 ```powershell
-rbx status
 rbx ro
 rbx ro fixtures/Place.rbxl
 rbx sx --save
-rbx sx --terminate
+rbx sx --pid PID --terminate
 rbx pa <PLACE_ID> "Place Name" --game-id <GAME_ID> --alias main
 rbx pn <PLACE_ID> lobby
 rbx po <PLACE_ID> <OTHER_PLACE_ID>
 ```
+
+Use `sx --pid PID --save` for a connected local place. `sx --pid PID --terminate` also works if Studio stopped answering and discards unsaved work. Use it only when that is intended for this Studio.
 
 `status` reads connection/play state. `ro` opens its FILE or `[UNIVERSE_ID:]PLACE_ID`, else the `--place` or remembered place; `--check` says which and starts no daemon. An open or starting matching place is reused. Opening a place that is not the project's, by id or `--place`, records nothing; but in a project without a place of its own a later plain `ro`, `sx` or `lon` adopts the one open Studio and records it. `so` opens an id only when given one. Other open places belong to other work; never read or change them. With several places open, bind a single-place project once: `rbx cfg set place GAME_ID:PLACE_ID`.
 

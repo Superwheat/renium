@@ -910,8 +910,7 @@ pub(crate) fn bind_scope(operation: u16, parameters: &Value) -> Value {
         automation::op::PLACE_ADD | automation::op::PLACE_RENAME | automation::op::PLACE_REORDER
     );
     let opening = operation == automation::op::STUDIO_OPEN;
-    let closing_by_pid = operation == automation::op::STUDIO_CLOSE
-        && parameters.get("pid").and_then(Value::as_u64).is_some();
+    let closing_by_pid = automation::runtime::is_pid_studio_close(operation, parameters);
     let text = |key: &str| {
         parameters
             .get(key)
@@ -1338,12 +1337,10 @@ fn daemon_control_request_inner(
         }
         return Ok(Some(response.r.unwrap_or_else(|| json!({}))));
     }
-    let needs_runtime = opcode.runtime
-        || image_upload_needs_runtime
-        || matches!(
-            operation,
-            automation::op::SET_PROPERTY | automation::op::REMOVE
-        ) && object.get("editor").and_then(Value::as_bool) == Some(true);
+    // A PID close binds only the project. Its context will never acquire a
+    // runtime, even when that Studio is connected and healthy.
+    let needs_runtime = image_upload_needs_runtime
+        || automation::runtime::automation_requires_runtime(operation, &parameters);
     let mut context = try_bind_daemon_context(project_root, &scope)?;
     let ready = |context: &Option<Value>| {
         context.as_ref().is_some_and(|context| {

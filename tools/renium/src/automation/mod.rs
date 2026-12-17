@@ -758,12 +758,7 @@ impl State {
             .get(id)
             .filter(|review| review.created.elapsed() <= REVIEW_TTL)
             .is_some_and(|review| {
-                review.operation == op::STUDIO_CLOSE
-                    && review
-                        .parameters
-                        .get("pid")
-                        .and_then(Value::as_u64)
-                        .is_some()
+                runtime::is_pid_studio_close(review.operation, &review.parameters)
             })
     }
 

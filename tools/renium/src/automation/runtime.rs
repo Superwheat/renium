@@ -543,11 +543,23 @@ fn automation_batch(context: &automation::BoundContext, parameters: &Value) -> R
     })
 }
 
-fn is_pid_studio_close(operation: u16, parameters: &Value) -> bool {
+pub(crate) fn is_pid_studio_close(operation: u16, parameters: &Value) -> bool {
     operation == op::STUDIO_CLOSE && parameters.get("pid").and_then(Value::as_u64).is_some()
 }
 
-fn automation_requires_runtime(operation: u16, parameters: &Value) -> bool {
+fn pid_close_request(request: &automation::Request, state: &automation::State) -> bool {
+    match request.op {
+        op::REVIEW_PREPARE if request.p["op"] == op::STUDIO_CLOSE => {
+            is_pid_studio_close(op::STUDIO_CLOSE, &request.p["p"])
+        }
+        op::REVIEW_APPLY => request.p["reviewId"]
+            .as_str()
+            .is_some_and(|id| state.review_is_pid_close(id)),
+        _ => is_pid_studio_close(request.op, &request.p),
+    }
+}
+
+pub(crate) fn automation_requires_runtime(operation: u16, parameters: &Value) -> bool {
     if is_pid_studio_close(operation, parameters) {
         return false;
     }
@@ -1192,11 +1204,13 @@ fn validate_unconnected_close_pid(
     local_action: Option<&str>,
     running_studio_pids: &[u32],
 ) -> Result<()> {
-    if local_action != Some("terminate") {
-        bail!("Studio (pid {pid}) has no connected bridge; pass --terminate to close it");
-    }
     if !running_studio_pids.contains(&pid) {
         bail!("No running Roblox Studio process with pid {pid}");
+    }
+    if local_action != Some("terminate") {
+        bail!(
+            "Studio (pid {pid}) has no connected bridge to save through. Use --terminate only to discard unsaved changes."
+        );
     }
     Ok(())
 }
@@ -1223,6 +1237,21 @@ fn close_studio_by_pid(
                 "Closing a local Studio place requires --save or --terminate so Renium never guesses whether to keep unsaved work"
             );
         }
+        // A forced close must still work when a request to this window is
+        // stuck. A save, on the other hand, needs exclusive access.
+        let _gate = if local_action == Some("terminate") {
+            None
+        } else {
+            Some(
+                bridge
+                    .try_acquire_runtime_gate(&studio.runtime_id, "studio-close")
+                    .with_context(|| {
+                        format!(
+                            "Studio (pid {pid}) is busy. Retry when its current operation finishes."
+                        )
+                    })?,
+            )
+        };
         let affected = state.contexts_for_runtime(&studio.runtime_id);
         if !affected.is_empty() {
             let stop = crate::app::profile::span("close Studio: stop Live Sync");
@@ -1252,11 +1281,11 @@ fn close_studio_by_pid(
             "reopenTarget": studio.target,
         }));
     }
-    let running_pids: Vec<u32> = crate::studio::diagnosis::studio_processes()
-        .into_iter()
-        .map(|process| process.pid)
-        .collect();
-    validate_unconnected_close_pid(pid, local_action, &running_pids)?;
+    validate_unconnected_close_pid(
+        pid,
+        local_action,
+        &crate::studio::diagnosis::studio_process_ids(),
+    )?;
     let end = crate::app::profile::span("close Studio: end its process");
     input_inject::terminate_studio_process(pid)?;
     drop(end);
@@ -4530,28 +4559,12 @@ fn automation_execute_request_inner(
                 );
             }
             let disconnected_open = operation.id == op::STUDIO_OPEN
-                || is_pid_studio_close(operation.id, &request.p)
-                || operation.id == op::REVIEW_PREPARE
-                    && request.p.get("op").and_then(Value::as_u64)
-                        == Some(u64::from(op::STUDIO_OPEN))
-                || operation.id == op::REVIEW_PREPARE
-                    && request.p.get("op").and_then(Value::as_u64)
-                        == Some(u64::from(op::STUDIO_CLOSE))
-                    && request
-                        .p
-                        .get("p")
-                        .and_then(|inner| inner.get("pid"))
-                        .and_then(Value::as_u64)
-                        .is_some()
+                || pid_close_request(request, state)
+                || operation.id == op::REVIEW_PREPARE && request.p["op"] == op::STUDIO_OPEN
                 || operation.id == op::REVIEW_APPLY
-                    && request
-                        .p
-                        .get("reviewId")
-                        .and_then(Value::as_str)
-                        .is_some_and(|id| {
-                            state.review_operation(id) == Some(op::STUDIO_OPEN)
-                                || state.review_is_pid_close(id)
-                        });
+                    && request.p["reviewId"]
+                        .as_str()
+                        .is_some_and(|id| state.review_operation(id) == Some(op::STUDIO_OPEN));
             let requires_connected_runtime = automation_requires_runtime(operation.id, &request.p)
                 || operation.id == op::REVIEW_APPLY
                     && state
@@ -4833,7 +4846,11 @@ fn automation_response(
         op::PERFORMANCE_MONITOR => crate::studio::automation::monitor::is_edit_request(&request.p),
         _ => false,
     };
-    let queued = operation.is_some_and(|operation| operation.queued) && !unqueued_exception;
+    // A PID is independent of the current selection. Its close takes the
+    // target window's own gate if it needs to save through that window.
+    let queued = operation.is_some_and(|operation| operation.queued)
+        && !unqueued_exception
+        && !pid_close_request(&request, state);
     let result = (|| {
         if automation::authorization::required(request.op) {
             state
@@ -6733,6 +6750,13 @@ mod tests {
     #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn unconnected_close_by_pid_requires_terminate_and_studio_pid() {
+        let pid = json!({"pid": 35716});
+        assert_eq!(
+            crate::daemon::bind_scope(op::STUDIO_CLOSE, &pid)["projectOnly"],
+            true
+        );
+        assert!(!automation_requires_runtime(op::STUDIO_CLOSE, &pid));
+        assert!(automation_requires_runtime(op::STUDIO_CLOSE, &json!({})));
         let no_term = validate_unconnected_close_pid(35716, None, &[35716])
             .unwrap_err()
             .to_string();

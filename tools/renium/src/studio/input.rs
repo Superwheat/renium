@@ -2058,7 +2058,12 @@ mod platform {
     pub fn terminate_studio_process(pid: u32) -> Result<()> {
         let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_TERMINATE, 0, pid) };
         if handle.is_null() {
-            return Ok(());
+            let error = std::io::Error::last_os_error();
+            // The process may already have exited (ERROR_INVALID_PARAMETER).
+            if error.raw_os_error() == Some(87) {
+                return Ok(());
+            }
+            bail!("Could not open Studio process {pid} for termination: {error}");
         }
         if unsafe { TerminateProcess(handle, 0) } == 0 {
             unsafe { CloseHandle(handle) };
