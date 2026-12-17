@@ -5217,6 +5217,17 @@ fn edit_request_guard<'a>(
         automation::reconcile::import_settle::wait_for_request(&context, lease)
             .map_err(automation_failure)?;
     }
+    // creatorJob only reads the plugin's job table. Keep the target pinned
+    // to this thread without holding either gate between polls for up to 120s.
+    if request.op == op::JOB_STATUS
+        && let Some(runtime) = runtime_id.as_deref()
+    {
+        return Ok(RequestGuard::Edit {
+            _request: None,
+            _runtime: None,
+            _bound: Some(bind_request_edit_runtime(runtime)),
+        });
+    }
     let limit = admission_limit(request.op);
     let alone = runtime_id.is_some() && edit_runtime_gate_alone(request.op);
     let (runtime_gate, request_gate) = match runtime_id.as_deref() {
@@ -6637,9 +6648,13 @@ mod tests {
             })
         };
         std::thread::sleep(Duration::from_millis(400));
-        for (id, operation) in [(941, op::STUDIO_STATUS), (942, op::CONSOLE)] {
+        for (id, operation) in [
+            (941, op::STUDIO_STATUS),
+            (942, op::CONSOLE),
+            (943, op::JOB_STATUS),
+        ] {
             let started = Instant::now();
-            let _ = automation_parse_response_with_lease(
+            let reply = automation_parse_response_with_lease(
                 &signed_fixture_request(
                     &state,
                     json!({ "v": 1, "id": id, "op": operation, "cx": b, "p": {} }),
@@ -6649,6 +6664,9 @@ mod tests {
                 0.1,
                 None,
             );
+            if operation == op::JOB_STATUS {
+                assert_eq!(reply.r.unwrap()["window"], "fast-b");
+            }
             assert!(
                 started.elapsed() < Duration::from_millis(1200),
                 "op {operation} on the other Studio waited {:?} behind Studio A's request",
