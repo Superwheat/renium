@@ -21,7 +21,7 @@ use crate::project::sourcemap::{
 };
 use crate::system::files::canonical_path;
 
-use super::commands::run_daemon;
+use super::commands::daemon_result;
 
 const MAX_SCRIPT_BYTES: u64 = 2 * 1024 * 1024;
 
@@ -146,8 +146,32 @@ fn creator_command(
     project: Option<&Path>,
     parameters: Value,
     bridge: Option<&BridgeConnectionArgs>,
+    wait_job: Option<f64>,
 ) -> anyhow::Result<()> {
-    run_daemon(operation, project, parameters, false, bridge)
+    if wait_job.is_some_and(|n| !(0.0..=120.0).contains(&n)) {
+        anyhow::bail!("Job wait must be from 0 through 120 seconds");
+    }
+    let mut result = daemon_result(operation, project, parameters, false, bridge)?;
+    if let Some(wait) = wait_job
+        && operation != op::JOB_STATUS
+        && result["status"] == "running"
+    {
+        result = daemon_result(
+            op::JOB_STATUS,
+            project,
+            json!({
+                "jobId": result["jobId"], "waitSeconds": wait,
+            }),
+            false,
+            bridge,
+        )?;
+    }
+    if matches!(result["status"].as_str(), Some("failed" | "cancelled")) {
+        result["ok"] = json!(false);
+        print_json_output(&result, false)?;
+        return Err(crate::app::output::ReportedFailure.into());
+    }
+    print_json_output(&result, false)
 }
 
 pub(crate) fn asset_insert_command(
@@ -165,6 +189,7 @@ pub(crate) fn asset_insert_command(
             "assetType": args.asset_type,
         }),
         Some(&bridge),
+        args.wait_job,
     )
 }
 
@@ -212,6 +237,7 @@ pub(crate) fn generate_model_command(
             "anchored": args.unanchored.then_some(false),
         }),
         Some(&bridge),
+        args.wait_job,
     )
 }
 
@@ -219,9 +245,6 @@ pub(crate) fn job_status_command(
     args: JobStatusArgs,
     project: Option<&Path>,
 ) -> anyhow::Result<()> {
-    if !args.wait_seconds.is_finite() || !(0.0..=120.0).contains(&args.wait_seconds) {
-        anyhow::bail!("--wait-seconds must be from 0 through 120");
-    }
     creator_command(
         op::JOB_STATUS,
         project,
@@ -230,6 +253,7 @@ pub(crate) fn job_status_command(
             "waitSeconds": args.wait_seconds,
         }),
         None,
+        Some(args.wait_seconds),
     )
 }
 
@@ -517,6 +541,9 @@ fn outline_only_line(value: &Value) -> String {
 /// name each as `FIRST-LAST/TOTAL name` and its source. The outline that
 /// stands in for a long script's source says so in its first line.
 fn script_read_text(value: &Value) -> String {
+    if let Some(error) = value["error"].as_str() {
+        return error.to_owned();
+    }
     let total = &value["totalLines"];
     if let Some(source) = value.get("source").and_then(Value::as_str) {
         return format!(
@@ -642,11 +669,19 @@ pub(crate) fn script_read_command(
     let mapping = ScriptMapping::new(&root, &source);
     let outline_from =
         (crate::app::output::compact_text_output() && !args.all).then_some(OUTLINE_FROM_LINES);
-    let values = read_requests(&args)?
-        .iter()
-        .map(|request| script_read_with(&mapping, request, outline_from))
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|failure| anyhow::anyhow!(failure.0.m))?;
+    let requests = read_requests(&args)?;
+    let mut values = Vec::with_capacity(requests.len());
+    let mut failed = false;
+    for request in &requests {
+        match script_read_with(&mapping, request, outline_from) {
+            Ok(value) => values.push(value),
+            Err(error) if requests.len() == 1 => anyhow::bail!("{}", error.0.m),
+            Err(error) => {
+                failed = true;
+                values.push(json!({"path": request["path"], "error": error.0.m}));
+            }
+        }
+    }
     if let [value] = values.as_slice() {
         return crate::app::output::emit_global_output(value, &script_read_text(value));
     }
@@ -655,7 +690,11 @@ pub(crate) fn script_read_command(
         .map(script_block_text)
         .collect::<Vec<_>>()
         .join("\n");
-    crate::app::output::emit_global_output(&json!({ "scripts": values }), &text)
+    crate::app::output::emit_global_output(&json!({ "scripts": values }), &text)?;
+    if failed {
+        return Err(crate::app::output::ReportedFailure.into());
+    }
+    Ok(())
 }
 
 fn failure(message: impl Into<String>, next: &str) -> Failure {

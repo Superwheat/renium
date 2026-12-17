@@ -1757,6 +1757,8 @@ pub(super) struct AssetInsertArgs {
     pub(super) name: Option<String>,
     #[arg(help = "Asset type (Model, Decal, Audio, ...)", long = "type")]
     pub(super) asset_type: Option<String>,
+    #[arg(help = "Return the job result when ready (up to 120 seconds)", long, num_args=0..=1, default_missing_value="120", value_name="SECONDS")]
+    pub(super) wait_job: Option<f64>,
     #[command(flatten)]
     pub(super) bridge: BridgeConnectionArgs,
 }
@@ -1792,6 +1794,8 @@ pub(super) struct GenerateModelArgs {
     pub(super) segmentation: Option<String>,
     #[arg(help = "Leave parts unanchored", long)]
     pub(super) unanchored: bool,
+    #[arg(help = "Return the job result when ready (up to 120 seconds)", long, num_args=0..=1, default_missing_value="120", value_name="SECONDS")]
+    pub(super) wait_job: Option<f64>,
     #[command(flatten)]
     pub(super) bridge: BridgeConnectionArgs,
 }
