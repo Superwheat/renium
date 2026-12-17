@@ -484,6 +484,19 @@ fn parse_cli_args(
         );
     }
     let matches = if in_worker {
+        if arguments.len() == 2 && matches!(arguments[1].to_str(), Some("--help" | "-h")) {
+            let commands = cli::command();
+            let names = commands
+                .get_subcommands()
+                .filter(|cmd| !cmd.is_hide_set())
+                .map(|cmd| cmd.get_name())
+                .collect::<Vec<_>>()
+                .join(" ");
+            println!(
+                "Usage: rbx COMMAND [ARGS]\n{names}\nUse COMMAND --help for options or help for full descriptions."
+            );
+            return Ok(None);
+        }
         match cli::command().try_get_matches_from(arguments) {
             Ok(matches) => matches,
             Err(error) => return handle_worker_clap_error(error),
@@ -510,10 +523,13 @@ fn parse_cli_args(
 
 fn handle_worker_clap_error(error: clap::Error) -> Result<Option<(Cli, clap::ArgMatches)>> {
     use clap::error::ErrorKind;
-    if matches!(
-        error.kind(),
-        ErrorKind::DisplayHelp | ErrorKind::DisplayVersion
-    ) {
+    if error.kind() == ErrorKind::DisplayHelp {
+        for line in error.to_string().lines().filter(|line| !line.is_empty()) {
+            println!("{}", line.split_whitespace().collect::<Vec<_>>().join(" "));
+        }
+        return Ok(None);
+    }
+    if error.kind() == ErrorKind::DisplayVersion {
         print!("{error}");
         return Ok(None);
     }
@@ -776,6 +792,10 @@ fn refresh_agent_instructions(project: Option<&Path>) {
     }
     let _span = app::profile::span("agent files refresh");
     match project::workflows::refresh_outdated_agent_instructions(project) {
+        Ok(changed) if is_mcp_child() && changed.len() > 2 => eprintln!(
+            "[renium] Updated {} project guides. See RENIUM.md for the current recipes.",
+            changed.len()
+        ),
         Ok(changed) if !changed.is_empty() => eprintln!(
             "[renium] updated {}; reread before the next Renium step",
             changed.join(", ")

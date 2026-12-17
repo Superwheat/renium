@@ -142,6 +142,10 @@ fn a_client_initializes_lists_the_tool_and_runs_rbx() {
     assert_eq!(tools.len(), 1);
     assert_eq!(tools[0]["name"], "rbx");
     assert_eq!(tools[0]["_meta"]["anthropic/alwaysLoad"], true);
+    let steps = &tools[0]["inputSchema"]["properties"]["steps"]["items"]["anyOf"];
+    assert_eq!(steps[0]["type"], "array");
+    assert_eq!(steps[1]["properties"]["stdin"]["type"], "string");
+    assert_eq!(steps[1]["required"], json!(["args"]));
     assert_eq!(
         server.call(json!({"args": ["--version"]})),
         json!({"content": [{"type": "text", "text": format!("renium {VERSION}")}], "isError": false})
@@ -169,17 +173,19 @@ fn persistent_worker_isolates_per_step_stdin_fields_and_cwd() {
 
     let mut server = Server::start(&scratch);
     let batch = server.call(json!({
+        "outputMode": "json",
         "steps": [
             ["--version"],
-            {"args": ["--fields", "ok", "ck", "-"], "stdin": "return 1\n"},
-            {"args": ["ck", "-"], "stdin": "return 2\n"},
+            {"args": ["--output-mode", "text", "--fields", "ok", "ck", "-"], "stdin": "return 1\n"},
+            {"args": ["--output-mode=text", "ck", "-"], "stdin": "return 2\n"},
             {"args": ["ck", "-"], "stdin": "local = broken\n"},
             {"args": ["ck", "-"], "stdin": "return 3\n"}
         ]
     }));
     assert_eq!(batch["isError"], true, "{batch}");
     let content = batch["content"].as_array().unwrap();
-    assert_eq!(content.len(), 5, "{batch}");
+    assert_eq!(content.len(), 6, "{batch}");
+    assert_eq!(content[5]["text"], "step 4 failed");
     let text = |index: usize| content[index]["text"].as_str().unwrap();
     assert!(text(0).contains(VERSION), "{batch}");
 
@@ -204,14 +210,15 @@ fn persistent_worker_isolates_per_step_stdin_fields_and_cwd() {
     );
     let after_error: Value = serde_json::from_str(text(4)).unwrap();
     assert_eq!(after_error["ok"], true, "{batch}");
+    assert!(after_error["files"].is_array(), "uses the call's JSON mode");
 
     let recovered = server.call(json!({"args": ["ck", "-"], "stdin": "return 3\n"}));
     assert_eq!(recovered["isError"], false, "{recovered}");
     let recovered_body: Value =
         serde_json::from_str(recovered["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(
-        recovered_body["ok"], true,
-        "next call must recover on the same worker: {recovered_body}"
+        recovered_body["checked"], 1,
+        "next call must recover in text mode: {recovered_body}"
     );
 
     let check_a = server.call(json!({"cwd": "proj_a", "args": ["ck", "a.luau"]}));

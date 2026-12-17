@@ -97,12 +97,20 @@ runs only after you approve that exact operation, and each approval works once.
 ## Studio and playtests
 
 ```powershell
-rbx test --push --until 'shared.Ready' --server 'return shared.State' --shot check.png
+rbx test --push Main Shop --until 'shared.Ready' --server 'return shared.State' --shot check.png
 rbx play -s --players 2
 rbx lc "return game.Players.LocalPlayer.Name" 1
 ```
 
-`test` runs a one-shot playtest (optional `--push`, waits, `--server`/`--client` checks, `--shot`, automatic console error reporting with local `.luau` source lines, and guaranteed Play stop). `play -s --players 2` starts a local server with two clients, and `play -x` stops
+`test --push Main Shop` checks and pushes just the named scripts, starts Play and
+stops its own session after the check. Bare `--push` pushes all changes.
+`--push` or `-r` restarts an existing test, so use it only on a test you own.
+`play -r --device NAME` switches devices and starts Play in one step.
+`wait -p 1 EXPR --shot ready.png` captures a client when its condition holds.
+`re --at-ms 0,500` stops a recording and returns the selected frames.
+`gm PROMPT --wait-job` and `ai ASSET_ID --wait-job` wait for a creator job.
+
+`play -s --players 2` starts a local server with two clients, and `play -x` stops
 the test (surfacing any console errors automatically). `l` runs Luau in Edit or on the server during Play, and `lc` runs it on
 a client. `co` reads a console, `wait` waits for a Luau condition, `inp` sends keys
 and clicks, and `sc` and `rs` capture screenshots and recordings, all without

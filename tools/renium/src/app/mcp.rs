@@ -19,6 +19,7 @@ use crate::cli::queue::{is_lookup, read_only};
 use crate::system::LockRecover;
 
 pub(crate) mod register;
+mod replies;
 mod worker;
 
 pub(crate) use worker::run_worker;
@@ -66,11 +67,30 @@ pub(crate) fn run(args: McpArgs) -> Result<()> {
     server.serve(io::stdin().lock())
 }
 
-fn tool() -> Value {
+const QUICK_START: &str = concat!(
+    "Renium ",
+    env!("CARGO_PKG_VERSION"),
+    " for Roblox Studio. Start with the work. Target errors name the choices. Skip status/cs/lst and version checks. ",
+    "Use steps, place and outputMode once. sr A B:20-45 or sg TEXT --fn reads local scripts. ",
+    "After edits use test --push FILE... --until EXPR --server LUAU --shot out.png for a verified one-shot Play check. ",
+    "For interactive Play use play -s, lc CODE or l --server CODE, then play -x. Restart your own test with play -r --device NAME (off clears). ",
+    "Use wait -p 1 EXPR --result EXPR --shot out.png or inp -p 1 click PATH wait-for PATH 5s --shot out.png. ",
+    "sc [-p 1|--studio] out.png. gm PROMPT --name NAME --wait-job. oc CATEGORY ACTION, oc routes for discovery. See RENIUM.md."
+);
+
+fn tool(base: &Path) -> Value {
+    let mut place = String::from("Default --place for every step. Omit in a single-place project.");
+    if let Ok(Some(layout)) = crate::project::experience::load_experience(base) {
+        let aliases: Vec<_> = layout.places.iter().take(16).map(|p| &p.alias).collect();
+        place.push_str(&format!(" Local aliases include {}", json!(aliases)));
+        if let Some(here) = layout.place_containing(base) {
+            place.push_str(&format!(". Current folder belongs to {:?}", here.alias));
+        }
+    }
     let arguments = json!({"type": "array", "items": {"type": "string"}});
     json!({
         "name": "rbx",
-        "description": "Renium `rbx` for Roblox Studio. Batch via `steps` (`[...]` or `{args,stdin}`) + `place`; screenshots return inline. Skip `status`/`cs`/`lst`. See RENIUM.md.",
+        "description": QUICK_START,
         // One small tool: clients that defer MCP tools behind a search load
         // it with the session, so the first command needs no lookup turn.
         "_meta": {"anthropic/alwaysLoad": true},
@@ -80,25 +100,33 @@ fn tool() -> Value {
                 "args": {
                     "type": "array",
                     "items": {"type": "string"},
-                    "description": "Single command after rbx, e.g. [\"bs\",\"Workspace\",\"Lobby\",\"-p\",\"Anchored=true\",\"--push\"]",
+                    "description": "One command after rbx, e.g. [\"sr\",\"Main\",\"--fn\",\"start\"]",
                 },
                 "steps": {
                     "type": "array",
-                    "items": arguments,
-                    "description": "Preferred: argument lists run in order as one queue (failed writes stop and clean up Play; failed reads continue)",
+                    "minItems": 1,
+                    "items": {"anyOf": [arguments, {
+                        "type":"object", "required":["args"],
+                        "properties":{"args":arguments, "stdin":{"type":"string"}},
+                        "additionalProperties":false
+                    }]},
+                    "description": "Ordered commands, e.g. [[\"play\",\"-s\"],[\"lc\",\"return game:IsLoaded()\"],[\"play\",\"-x\"]]. Failed writes/checks skip later writes and clean up owned Play. Reads continue.",
                 },
                 "stdin": {
                     "type": "string",
                     "description": "Text fed to each command's stdin, for --batch -, -j - and se --new",
                 },
-                "timing":{"type":"boolean","description":"Include per-step batch queue, worker acquisition and execution times"},
+                "images":{"type":"string","enum":["all","last","none"],"description":"Inline captures that fit, or save only. Default all."},
+                "outputMode":{"type":"string","enum":["text","json","pretty"],"description":"Default --output-mode across steps"},
+                "more":{"type":"string","description":"Read the next page using only the returned token"},
+                "timing":{"type":"boolean","description":"Per-step queue, startup and execution times"},
                 "cwd": {
                     "type": "string",
                     "description": "Only for a project in another folder; leave out for this one",
                 },
                 "place": {
                     "type": "string",
-                    "description": "Pin --place once for every step that does not pass its own --place",
+                    "description": place,
                 },
             },
         },
@@ -112,6 +140,8 @@ struct Server {
     shutting_down: AtomicBool,
     workers: Mutex<Vec<worker::Worker>>,
     calls: Mutex<HashMap<String, Arc<AtomicBool>>>,
+    replies: replies::Replies,
+    suggested_conditions: AtomicBool,
     single_step_streak: Mutex<(usize, Option<Instant>)>,
     #[cfg(windows)]
     job: CommandJob,
@@ -240,8 +270,22 @@ impl StepInput {
     }
 }
 
+#[derive(Default, Deserialize, PartialEq)]
+#[serde(rename_all = "lowercase")]
+enum Images {
+    #[default]
+    All,
+    Last,
+    None,
+}
+
 #[derive(Deserialize)]
 struct CallArguments {
+    #[serde(default)]
+    images: Images,
+    more: Option<String>,
+    #[serde(rename = "outputMode")]
+    output_mode: Option<String>,
     #[serde(default)]
     timing: bool,
     args: Option<Vec<String>>,
@@ -273,6 +317,8 @@ impl Server {
             shutting_down: AtomicBool::new(false),
             workers: Mutex::new(Vec::new()),
             calls: Mutex::new(HashMap::new()),
+            replies: Default::default(),
+            suggested_conditions: AtomicBool::new(false),
             single_step_streak: Mutex::default(),
             #[cfg(windows)]
             job: CommandJob::new().context("Could not create the job for the commands")?,
@@ -413,9 +459,12 @@ impl Server {
             return None;
         };
         let result = match method {
-            "initialize" => Ok(initialize_result(&params)),
+            "initialize" => {
+                self.replies.initialize(&params);
+                Ok(initialize_result(&params))
+            }
             "ping" => Ok(json!({})),
-            "tools/list" => Ok(json!({"tools": [tool()]})),
+            "tools/list" => Ok(json!({"tools": [tool(&self.base)]})),
             "tools/call" => return Some(self.spawn_call(id, params, outlet)),
             _ => Err((-32601, format!("Method not found: {method}"))),
         };
@@ -460,6 +509,15 @@ impl Server {
             .unwrap_or_else(|| json!({}));
         let arguments: CallArguments = serde_json::from_value(arguments)
             .map_err(|error| (INVALID_PARAMS, format!("Invalid arguments: {error}")))?;
+        if let Some(token) = arguments.more {
+            if arguments.steps.is_some() || arguments.args.is_some() {
+                return Err((
+                    INVALID_PARAMS,
+                    "Pass more alone to continue a previous reply".into(),
+                ));
+            }
+            return Ok(self.replies.next(&token));
+        }
         let batch = arguments.steps.is_some();
         let steps: Vec<(Vec<String>, Option<String>)> = match (arguments.args, arguments.steps) {
             (Some(args), None) => vec![(args, None)],
@@ -469,7 +527,7 @@ impl Server {
             _ => {
                 return Err((
                     INVALID_PARAMS,
-                    "Pass exactly one of args (a list of strings) or steps (a list of such lists)"
+                    "Pass args for one command or steps for a queue of lists or {args,stdin} objects"
                         .to_string(),
                 ));
             }
@@ -489,17 +547,33 @@ impl Server {
         }
         let mut content = Vec::new();
         let mut failed = false;
-        let mut blocked = None;
+        let mut blocked = false;
         let mut skipped = Vec::new();
+        let mut failures = Vec::new();
+        let mut images = Vec::new();
+        let last_capture = (arguments.images == Images::Last)
+            .then(|| {
+                steps
+                    .iter()
+                    .rposition(|(args, _)| step_captures_screenshot(args))
+            })
+            .flatten();
         let mut owned = OwnedSteps::default();
         let mut worker = None;
         let cleanup_token = AtomicBool::new(false);
         for (index, (raw_args, step_stdin)) in steps.iter().enumerate() {
             let mut args = with_step_place(raw_args, arguments.place.as_deref());
+            if let Some(mode) = &arguments.output_mode
+                && !args
+                    .iter()
+                    .any(|a| a == "--output-mode" || a.starts_with("--output-mode="))
+            {
+                args.insert(0, format!("--output-mode={mode}"));
+            }
             let cancelled_now = cancelled.load(Ordering::Relaxed);
             let owned_cleanup = owned.cleanup(&args);
-            let cleanup = (blocked.is_some() || cancelled_now) && owned_cleanup;
-            if !cleanup && (cancelled_now || (blocked.is_some() && !read_only(&args, true))) {
+            let cleanup = (blocked || cancelled_now) && owned_cleanup;
+            if !cleanup && (cancelled_now || (blocked && !read_only(&args, true))) {
                 skipped.push((index + 1).to_string());
                 continue;
             }
@@ -531,30 +605,35 @@ impl Server {
                 },
             );
             failed |= step.failed;
-            if owned.blocks_after_step(&args, &step) {
-                blocked.get_or_insert(index + 1);
+            blocked |= owned.blocks_after_step(&args, &step);
+            if step.failed && steps.len() > 1 {
+                failures.push((index + 1).to_string());
             }
-            let images = if !step.failed
-                || args
-                    .iter()
-                    .any(|a| a == "--failure-shot" || a.starts_with("--failure-shot="))
+            if arguments.images != Images::None
+                && last_capture.is_none_or(|last| last == index)
+                && (!step.failed
+                    || args
+                        .iter()
+                        .any(|a| a == "--failure-shot" || a.starts_with("--failure-shot=")))
             {
-                extract_step_image_blocks(&args, &step.text, &cwd)
-            } else {
-                Vec::new()
-            };
+                images.extend(extract_step_images(
+                    &args,
+                    &step.text,
+                    &cwd,
+                    self.replies.image_limit(),
+                ));
+            }
             let text = project_step_output(step.text, projection);
             content.push(text_content(if cleanup {
                 format!("cleanup step {}: {text}", index + 1)
             } else {
                 text
             }));
-            content.extend(images);
             if arguments.timing {
                 content.push(text_content(json!({"step":index+1,"batchQueueMs":queued.as_millis(),"workerStartupMs":startup.as_millis(),"executionMs":executing.elapsed().as_millis()}).to_string()));
             }
         }
-        if batch && (blocked.is_some() || cancelled.load(Ordering::Relaxed)) {
+        if batch && (blocked || cancelled.load(Ordering::Relaxed)) {
             for id in owned.recording.keys() {
                 let step = self.run_step(
                     &mut worker,
@@ -575,17 +654,12 @@ impl Server {
                 failed |= step.failed;
             }
         }
-        if let Some(index) = blocked
-            && !skipped.is_empty()
-        {
-            let message = if skipped.len() == steps.len() - index {
-                format!(
-                    "step {index} failed; the {} after it did not run",
-                    skipped.len()
-                )
-            } else {
-                format!("step {index} failed; skipped steps {}", skipped.join(", "))
-            };
+        if !failures.is_empty() {
+            let label = if failures.len() == 1 { "step" } else { "steps" };
+            let mut message = format!("{label} {} failed", failures.join(", "));
+            if !skipped.is_empty() {
+                message.push_str(&format!("; skipped steps {}", skipped.join(", ")));
+            }
             content.push(text_content(message));
         }
         let worker_version = worker.as_ref().and_then(|w| w.version.clone());
@@ -600,6 +674,13 @@ impl Server {
             failed || overlap,
         ) {
             content.push(text_content(hint.to_string()));
+        }
+        if !self.suggested_conditions.load(Ordering::Relaxed)
+            && steps.iter().any(|(args, _)| matches!(step_subcommand(args),
+                Some((i, "wait")) if args.get(i + 1).is_some_and(|s| crate::studio::automation::fixed_wait_seconds(s).is_some())))
+            && !self.suggested_conditions.swap(true, Ordering::Relaxed)
+        {
+            content.push(text_content("Wait for readiness with wait --server EXPR --result EXPR, wait -p 1 EXPR --shot out.png or inp wait-for PATH 5s --shot out.png.".into()));
         }
         if let Some(notice) = crate::app::update::take_mcp_update_notice() {
             let version = self.run_step_subprocess(&["--version".into()], None, &cwd, cancelled);
@@ -617,7 +698,7 @@ impl Server {
                 }
             }
         }
-        Ok(tool_result(content, failed))
+        Ok(self.replies.finish(content, images, failed))
     }
 
     fn run_step(
@@ -849,6 +930,12 @@ fn tool_result(content: Vec<Value>, failed: bool) -> Value {
 }
 
 fn step_captures_screenshot(args: &[String]) -> bool {
+    if args
+        .iter()
+        .any(|a| matches!(a.as_str(), "--help" | "-h" | "--no-review"))
+    {
+        return false;
+    }
     if matches!(
         step_subcommand(args).map(|(_, cmd)| cmd),
         Some(
@@ -957,30 +1044,23 @@ fn mime_type_for_image(path: &Path) -> Option<&'static str> {
     }
 }
 
-fn extract_step_image_blocks(args: &[String], output: &str, cwd: &Path) -> Vec<Value> {
+fn extract_step_images(
+    args: &[String],
+    output: &str,
+    cwd: &Path,
+    limit: usize,
+) -> Vec<replies::Image> {
     if !step_captures_screenshot(args) {
         return Vec::new();
     }
     let mut raw_paths = Vec::new();
     if let Some(value) = step_output(output) {
         collect_image_paths_from_json(&value, &mut raw_paths);
-    }
-    let mut i = 0;
-    while i < args.len() {
-        let arg = &args[i];
-        if let Some(val) = arg.strip_prefix("--shot=") {
-            if is_image_file_name(val) {
-                raw_paths.push(val.to_string());
-            }
-        } else if arg == "--shot"
-            && let Some(val) = args.get(i + 1)
-        {
-            if is_image_file_name(val) {
-                raw_paths.push(val.clone());
-            }
-            i += 1;
+        // Compact input replies confirm the requested path with shot:true.
+        // Never open a previous run's file after a failed shot or a help call.
+        if value["shot"] == true {
+            raw_paths.push(option_value(args, &["--shot"]));
         }
-        i += 1;
     }
     let mut seen = std::collections::HashSet::new();
     let mut blocks = Vec::new();
@@ -998,19 +1078,7 @@ fn extract_step_image_blocks(args: &[String], output: &str, cwd: &Path) -> Vec<V
         let Some(mime) = mime_type_for_image(&full) else {
             continue;
         };
-        let Ok(bytes) = std::fs::read(&full) else {
-            continue;
-        };
-        if bytes.is_empty() || bytes.len() > MAX_INLINE_IMAGE_BYTES {
-            blocks.push(text_content(format!("Image saved to {} ({} bytes, inline limit {MAX_INLINE_IMAGE_BYTES}). Open the saved file.",full.display(),bytes.len())));
-            continue;
-        }
-        let encoded = base64::encode_config(&bytes, base64::STANDARD);
-        blocks.push(json!({
-            "type": "image",
-            "data": encoded,
-            "mimeType": mime,
-        }));
+        blocks.push(replies::capture(&full, mime, limit));
     }
     blocks
 }
@@ -1316,10 +1384,14 @@ fn is_play_stop_step(args: &[String]) -> bool {
 }
 
 fn step_output(text: &str) -> Option<Value> {
-    serde_json::from_str(text.trim()).ok().or_else(|| {
-        text.lines()
-            .find_map(|line| serde_json::from_str(line).ok())
-    })
+    serde_json::Deserializer::from_str(text.trim())
+        .into_iter::<Value>()
+        .next()
+        .and_then(Result::ok)
+        .or_else(|| {
+            text.lines()
+                .find_map(|line| serde_json::from_str(line).ok())
+        })
 }
 
 fn is_play_start_step(args: &[String]) -> bool {
@@ -1407,19 +1479,37 @@ mod tests {
                 "inp" => json!({"framesReview":file}),
                 _ => file,
             };
-            let blocks = extract_step_image_blocks(
+            let images = extract_step_images(
                 &args,
                 &serde_json::to_string_pretty(&value).unwrap(),
                 &root,
+                MAX_INLINE_IMAGE_BYTES,
             );
-            assert_eq!(blocks[0]["type"], "image", "{cmd}");
+            let result = replies::Replies::default().finish(
+                vec![text_content("after".into())],
+                images,
+                false,
+            );
+            assert_eq!(result["content"][0]["text"], "after");
+            assert_eq!(result["content"][1]["type"], "image", "{cmd}");
         }
         std::fs::File::create(&shot)
             .unwrap()
             .set_len(MAX_INLINE_IMAGE_BYTES as u64 + 1)
             .unwrap();
-        let notice = extract_step_image_blocks(&["sc".into()], r#"{"path":"shot.png"}"#, &root);
-        assert!(notice[0]["text"].as_str().unwrap().contains("inline limit"));
+        let images = extract_step_images(
+            &["sc".into()],
+            r#"{"path":"shot.png"}"#,
+            &root,
+            MAX_INLINE_IMAGE_BYTES,
+        );
+        let result = replies::Replies::default().finish(Vec::new(), images, false);
+        assert!(
+            result["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("inline limit")
+        );
         std::fs::remove_dir_all(root).unwrap();
     }
 
