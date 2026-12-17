@@ -1795,30 +1795,49 @@ static void ReadPropertyCaught(PropertyReadTask* task)
     __except (PropertyExceptionFilter(GetExceptionInformation(), &task->result, task->stage, task->entry)) {}
 }
 
-static bool ValidPropertyRead(const PropertyReadParams* params, bool& flag)
+static bool ValidPropertyRead(PropertyReadParams* params, bool& flag)
 {
+    if (!params) return false;
+    const auto limit = params->operation == 9 ? 30000u : 3000u;
+    if (!params->timeoutMs || params->timeoutMs > limit) {
+        sprintf_s(params->error, "Operation %u timeout %u ms is outside 1..%u ms",
+            params->operation, params->timeoutMs, limit);
+        return false;
+    }
+    const auto reject = [params](const char* reason) {
+        strncpy_s(params->error, reason, _TRUNCATE);
+        return false;
+    };
     renium_functions::Input function{};
-    if (params && params->operation == 9 && params->inputSize >= sizeof(function))
+    if (params->operation == 9 && params->inputSize >= sizeof(function))
         std::memcpy(&function, params->input, sizeof(function));
-    flag = params && (params->operation == 10 || (function.mode == 4
+    flag = params->operation == 10 || (function.mode == 4
         && function.firstSize == sizeof("RemovePackageModificationPopupDialog") - 1
         && params->inputSize >= sizeof(function) + function.firstSize
-        && !std::memcmp(params->input + sizeof(function), "RemovePackageModificationPopupDialog", function.firstSize)));
+        && !std::memcmp(params->input + sizeof(function), "RemovePackageModificationPopupDialog", function.firstSize));
     // A post is a call on the DataModel itself and carries its body beside it.
     const bool posts = function.mode == 5 || function.mode == 10;
-    if (!params || !params->taskContext || !params->submitTask || !params->target ||
-        !params->owner || !params->dataModelOwner || !params->descriptor || !params->getter ||
-        !params->classDescriptor || !params->descriptorVtable || params->classOffset > 0x100 ||
-        !params->identityBinding || !params->identityGetter || (params->operation > 3 && params->operation != 6 && params->operation != 7 && params->operation != 8 && params->operation != 9 && params->operation != 10) ||
-        (params->operation == 2 && !params->setter) || params->inputSize > sizeof(params->input) ||
-        params->extraInputSize > 128 * 1024 * 1024 ||
-        (params->operation == 7 || posts ? (!params->extraInput || !params->extraInputSize) : params->extraInputSize != 0) ||
-        params->parentOffset > 0x200 || params->selfOffset > 0x80 || params->ancestorCount < 1 || params->ancestorCount > 65 ||
+    if (!params->taskContext || !params->submitTask)
+        return reject("Missing Studio task queue binding");
+    if (!params->target || !params->owner || !params->dataModelOwner)
+        return reject("Missing property target or DataModel owner");
+    if (!params->descriptor || !params->getter || !params->classDescriptor || !params->descriptorVtable ||
+        (params->operation == 2 && !params->setter))
+        return reject("Incomplete property descriptor binding");
+    if (!params->identityBinding || !params->identityGetter)
+        return reject("Missing property identity binding");
+    if (params->operation > 3 && (params->operation < 6 || params->operation > 10))
+        return reject("Unknown property operation");
+    if (params->inputSize > sizeof(params->input) || params->extraInputSize > 128 * 1024 * 1024 ||
+        (params->operation == 7 || posts ? (!params->extraInput || !params->extraInputSize) : params->extraInputSize != 0))
+        return reject("Invalid property input size or extra input");
+    if (params->classOffset > 0x100 || params->parentOffset > 0x200 || params->selfOffset > 0x80)
+        return reject("Property target layout offsets are out of range");
+    if (params->ancestorCount < 1 || params->ancestorCount > 65 ||
         (params->ancestorCount == 1 && ((!flag && !posts) || params->owner != params->dataModelOwner))
         || (params->operation == 10 && params->ancestorCount != 1) ||
-        params->ancestors[0] != params->target ||
-        !params->timeoutMs || params->timeoutMs > (params->operation == 9 ? 30000 : 3000))
-        return false;
+        params->ancestors[0] != params->target)
+        return reject("Invalid property target ancestry");
     return true;
 }
 
@@ -1833,7 +1852,7 @@ static DWORD RunPropertyRead(PropertyReadParams* params, std::size_t count = 1)
     if (!count || count > 32 || !ValidPropertyRead(params, flag)) return 0xE401;
     for (std::size_t i = 0; count > 1 && i < count; ++i) {
         bool ignored = false;
-        const auto& p = params[i];
+        auto& p = params[i];
         if (!ValidPropertyRead(&p, ignored) || p.operation != 3 ||
             p.taskContext != params->taskContext || p.submitTask != params->submitTask ||
             p.dataModelOwner != params->dataModelOwner ||

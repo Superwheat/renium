@@ -204,6 +204,10 @@ fn serializer_discovery_accepts_frame_alias_and_twelve_arg_abi_but_rejects_thirt
 fn bound_func_rtti_matcher_accepts_749_and_750_and_rejects_mismatches() {
     let cases = [
         (
+            publish_as::PUBLISH_AS_RTTI,
+            ".?AV?$BoundFuncDesc@VStudioPublishService@RBX@@$$A6AX_J00_NVVariant@Reflection@2@11@Z$0A@V?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@$06@Reflection@RBX@@",
+        ),
+        (
             ".?AV?$BoundFuncDesc@VChangeHistoryService@RBX@@$$A6AXXZ$0A@$0A@@Reflection@RBX@@",
             ".?AV?$BoundFuncDesc@VChangeHistoryService@RBX@@$$A6AXXZ$0A@V?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@$0A@@Reflection@RBX@@",
         ),
@@ -499,6 +503,56 @@ fn service_capture_does_not_select_a_namesake_folder() -> Result<()> {
         assert_eq!(model.roots[0].instance, service.instance);
     }
     assert!(select_service_root(&memory, &mut PathFixture::model(&[shadow]), "Workspace").is_err());
+    let shadow = fixture.instance("StudioPublishService", "Folder", &[]);
+    let service = fixture.instance("Renamed", "StudioPublishService", &[]);
+    let resolve = |roots: &[SharedEntry]| {
+        publish_as::find_studio_publish_service(&memory, &PathFixture::model(roots))
+    };
+    assert_eq!(resolve(&[shadow, service])?.instance, service.instance);
+    assert!(resolve(&[shadow]).is_err());
+    assert!(resolve(&[service, service]).is_err());
+    Ok(())
+}
+
+#[test]
+fn publish_as_discovers_relocated_defaults_and_rejects_ambiguous_or_invalid_tables() -> Result<()> {
+    let memory = ProcessMemory::open_read_only(std::process::id())?;
+    let mut fixture = PathFixture::default();
+    let void_type = fixture.words(&[0]);
+    let empty = fixture.words(&[void_type, 0]);
+    let missing_type = fixture.words(&[0, 0]);
+    let data = fixture.words(&[void_type, 1]);
+    let yes = fixture.words(&[1]);
+    let no = fixture.words(&[0]);
+    let invalid = fixture.words(&[2]);
+    let defaults = [0, 0, 0, 0, empty, yes, no];
+    let fields = |slot: usize| (4..7).map(move |i| ((slot + i) * 8, usize::MAX));
+    for slot in [10, 39] {
+        let mut words = vec![0; slot];
+        words.extend(defaults);
+        words.extend(defaults); // A lookalike outside the referenced fields must be ignored.
+        let mut read = |words: &[usize], fields: &HashSet<_>| {
+            publish_as::publish_as_defaults(&memory, fixture.words(words), fields)
+        };
+        let mut referenced = fields(slot).collect::<HashSet<_>>();
+        assert_eq!(read(&words, &referenced)?, (slot * 8, void_type as u64));
+        for (index, value, reason) in [
+            (3, yes, "required parameter"),
+            (4, 0, "default table not found"),
+            (4, missing_type, "Variant type pointer"),
+            (4, data, "not empty"),
+            (5, invalid, "bool parameter 6"),
+            (6, 0, "bool parameter 7"),
+        ] {
+            let mut changed = words.clone();
+            changed[slot + index] = value;
+            let error = read(&changed, &referenced).unwrap_err().to_string();
+            assert!(error.contains(reason), "{error}");
+        }
+        referenced.extend(fields(slot + 7));
+        let error = read(&words, &referenced).unwrap_err().to_string();
+        assert!(error.contains("multiple matching"), "{error}");
+    }
     Ok(())
 }
 

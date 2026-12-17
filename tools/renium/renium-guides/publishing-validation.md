@@ -1,7 +1,7 @@
 # Place-file validation and Open Cloud limits
 
 Roblox's [place publishing API limitations](https://create.roblox.com/docs/cloud/guides/usage-place-publishing#limitations)
-apply to `publish --open-cloud`, `publish --as`, and `oc place publish FILE`,
+apply to `publish --open-cloud`, `publish --as ID --open-cloud`, and `oc place publish FILE`,
 including uploads with `versionType=Saved`. The API cannot update
 `EditableImage`, `EditableMesh`, `PartOperation` (including `UnionOperation`),
 `SurfaceAppearance`, or `BaseWrap` (including `WrapLayer` and `WrapTarget`).
@@ -17,7 +17,7 @@ A script-only diff is insufficient, and the full comparison's ignored or
 normalized fields do not establish that opaque instance data is unchanged (see
 [file comparisons](data-inspect.md)). If anything changed or cannot be verified,
 do not upload through Open Cloud; use `rbx publish` from the destination's Studio
-session. `--as` still uses Open Cloud and has the same restrictions. This is an
+session or native `rbx publish --as PLACE_ID` on Windows. This is an
 agent verification requirement: Renium does not fetch or compare the destination,
 require a confirmation flag, or reject a file merely for containing these types.
 

@@ -494,11 +494,40 @@ impl std::fmt::Display for NativeError {
     }
 }
 impl std::error::Error for NativeError {}
+
+// ValidPropertyRead allows a longer deadline only for function calls.
+pub(super) const fn task_timeout_limit_ms(operation: u32) -> u32 {
+    if operation == 9 { 30_000 } else { 3_000 }
+}
+
+pub(super) fn set_task(parameters: &mut [u8], operation: u32, timeout_ms: u32) {
+    put_u32(parameters, 80, timeout_ms);
+    put_u32(parameters, STATUS, 0);
+    put_u32(parameters, EXCEPTION_CODE, 0);
+    put_u32(parameters, 65912, operation);
+}
+
 pub(super) fn task_result(exit: u32, parameters: &[u8]) -> Result<()> {
     let status = read_u32(parameters, STATUS)?;
     if exit != 0 || status != 4 {
         let exception = read_u32(parameters, EXCEPTION_CODE)?;
         let mut message = error_text_at(&parameters[..ERROR_END], ERROR_TEXT);
+        if message.trim().is_empty() {
+            let operation = read_u32(parameters, 65912)?;
+            let timeout = read_u32(parameters, 80)?;
+            message = match exit {
+                0xE401 => format!(
+                    "helper rejected operation {operation} before submission (timeout {timeout} ms, limit {} ms)",
+                    task_timeout_limit_ms(operation)
+                ),
+                0xE402 => "Studio DataModel expired before submission".into(),
+                0xE406 => "could not create the property task completion event".into(),
+                0xE407 => "Studio refused the property task".into(),
+                0xE408 | 0xE409 => "property helper threw an exception".into(),
+                0xE40F => format!("property task timed out after {timeout} ms"),
+                _ => format!("helper returned no detail for operation {operation}"),
+            };
+        }
         if (0xE412..=0xE417).contains(&status) && read_u32(parameters, 65912).ok() == Some(9) {
             return Err(super::super::functions::FunctionFailure {
                 code: status,
@@ -817,15 +846,10 @@ impl NativeProperty {
     fn invoke(&mut self, operation: u32) -> Result<()> {
         let started = Instant::now();
         let remaining = self.remaining()?;
-        let timeout = u32::try_from(
-            remaining
-                .as_millis()
-                .clamp(1, if operation == 9 { 30000 } else { 3000 }),
-        )?;
-        put_u32(&mut self.parameters, 80, timeout);
-        put_u32(&mut self.parameters, 84, 0);
-        put_u32(&mut self.parameters, EXCEPTION_CODE, 0);
-        put_u32(&mut self.parameters, 65912, operation);
+        let timeout = remaining
+            .as_millis()
+            .clamp(1, task_timeout_limit_ms(operation).into()) as u32;
+        set_task(&mut self.parameters, operation, timeout);
         let mut remote = self.memory.allocate(self.parameters.len())?;
         if operation == 7 || (operation == 9 && self.parameters.len() > SIZE) {
             put_u64(&mut self.parameters, 132032, remote.address + SIZE);
@@ -2227,7 +2251,7 @@ mod tests {
         let result = crate::system::tools::hidden_command(
             std::path::Path::new(env!("OUT_DIR")).join("renium-property-exception-test.exe"),
         )
-        .arg("--batch")
+        .arg(super::super::publish_as::IDENTITY_TIMEOUT_MS.to_string())
         .output()
         .expect("run isolated property batch regression");
         assert!(
@@ -2274,6 +2298,15 @@ mod tests {
 
     #[test]
     fn property_exception_messages_and_native_result_layout() {
+        // Older helpers return only the exit code on a pre-submission refusal.
+        let mut parameters = vec![0; SIZE];
+        set_task(&mut parameters, 0, 15_000);
+        let error = task_result(0xE401, &parameters).unwrap_err().to_string();
+        assert!(
+            error.contains("15000 ms") && error.contains("3000 ms"),
+            "{error}"
+        );
+
         let result = crate::system::tools::hidden_command(
             std::path::Path::new(env!("OUT_DIR")).join("renium-property-exception-test.exe"),
         )

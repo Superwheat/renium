@@ -71,7 +71,7 @@ fn check_locators(
     )?;
     let task_abi = task_abi::resolve(memory, studio, &layout, context)?;
     let allocator = allocator_probe(memory, studio, loaded)?;
-    let details = engine_probe(memory, studio, &layout, &model, operation)?;
+    let details = engine_probe(memory, studio, &layout, &model, context, operation)?;
     Ok(json!({
         "imageStamp": layout.image_stamp, "imageBase": studio.base,
         "dataModel": model.outer, "owner": model.owner,
@@ -89,6 +89,7 @@ fn engine_probe(
     studio: &ModuleEntry,
     layout: &PackageLayout,
     model: &ActiveDataModel,
+    context: usize,
     operation: NativeOperation,
 ) -> Result<Value> {
     match operation {
@@ -118,6 +119,7 @@ fn engine_probe(
         NativeOperation::DescriptorBinding => {
             properties::probe_binding(memory, studio, layout, model)
         }
+        NativeOperation::PublishAs => publish_as::probe(memory, studio, layout, model, context),
         NativeOperation::History | NativeOperation::VoxelHistory => {
             let binding = properties::probe_history(memory, studio, layout, model)?;
             let voxel = read_u64(&binding, 32)?;

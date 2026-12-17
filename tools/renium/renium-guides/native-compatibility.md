@@ -2,6 +2,8 @@
 
 Studio updates do not disable native features by version. `rbx native-probe --pid PID` performs read-only structural checks and prints one verdict per operation. `--require-native` exits unsuccessfully if any operation is degraded. `rbx status` and `rbx dr` include the selected process's cached verdicts and reasons. A passing probe validates locators; it does not claim a runtime stress test passed.
 
+On Windows, `publishAs` locates StudioPublishService in the active Edit model and discovers the method and its defaults from the running Studio. It checks the signature, ownership and identity request. If discovery fails, the probe and Publish As report the same reason. To run the identity read without uploading, use `rbx publish --as PLACE_ID --universe UNIVERSE_ID --dry-run`.
+
 A failed operation uses its available plugin path. Source verification remains available. Protected values without a lossless bridge path remain pending with a precise error. Optional voxel-history acceleration can be degraded while ordinary history recording and explicit Terrain rollback work.
 
 Maintainers: `powershell -File tools/renium/tests/native-canary.ps1` downloads the current WindowsStudio64 deployment into a unique scratch directory, launches its scratch place without taking focus, probes it and writes a per-operation table. It stops only its own scratch window and leaves evidence. Use `-Studio PATH -Place FILE` to compare an installed build. The scheduled **Studio native canary** workflow runs on `self-hosted, Windows, X64` and fails for any degraded operation except the optional voxel-history acceleration.

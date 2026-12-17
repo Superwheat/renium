@@ -650,11 +650,15 @@ fn studio_publish_as_result(
     let pid = bridge.studio_pid_for_runtime(BridgeTarget::Edit, runtime)?;
     let title = crate::studio::native::serializer::target_name(pid, &info.place_name)?;
     let version_type = if saved { "Saved" } else { "Published" };
+    let prepared = crate::studio::native::serializer::prepare_publish_as(
+        pid,
+        &title,
+        target_universe,
+        target_place,
+        !saved,
+    )
+    .context("Studio's native Publish As API could not be prepared on this Studio process")?;
     if dry_run {
-        let outcome = crate::studio::native::serializer::probe_publish_place_as(pid, &title)
-            .context(
-                "Studio's native Publish As API could not be verified on this Studio process; pass --open-cloud to upload through Open Cloud instead",
-            )?;
         return Ok(json!({
             "ok": true,
             "published": false,
@@ -667,7 +671,7 @@ fn studio_publish_as_result(
             "gameId": target_universe,
             "placeId": target_place,
             "versionType": version_type,
-            "window": outcome.window_title,
+            "window": prepared.window_title,
             "url": format!("https://www.roblox.com/games/{target_place}"),
         }));
     }
@@ -681,16 +685,9 @@ fn studio_publish_as_result(
         )
     })?;
     let started = SystemTime::now();
-    let outcome = crate::studio::native::serializer::publish_place_as(
-        pid,
-        &title,
-        target_universe,
-        target_place,
-        !saved,
-    )
-    .context(
-        "Studio's native Publish As API could not be invoked on this Studio process; pass --open-cloud to upload through Open Cloud instead",
-    )?;
+    let window = prepared
+        .publish()
+        .context("Studio's native Publish As API could not be invoked on this Studio process")?;
     let published = wait_for_studio_publish(&log, started, STUDIO_PUBLISH_WAIT)?;
     Ok(json!({
         "ok": true,
@@ -704,7 +701,7 @@ fn studio_publish_as_result(
         "gameId": target_universe,
         "placeId": target_place,
         "versionType": version_type,
-        "window": outcome.window_title,
+        "window": window,
         "versionNumber": published.version,
         "url": format!("https://www.roblox.com/games/{target_place}"),
     }))

@@ -62,7 +62,7 @@ pub(crate) use gamepad::{
 pub(crate) use import::{CREATED_ROW, read_service_payload};
 pub(crate) use observation::{AttributeGuard, begin_attribute_guard, begin_attribute_relay};
 pub(crate) use package_notice::suppress_package_notices;
-pub(crate) use publish_as::{probe_publish_place_as, publish_place_as};
+pub(crate) use publish_as::prepare_publish_as;
 pub(crate) use undo_selection::keep_selection_across_undo;
 #[cfg(test)]
 #[path = "windows_tests.rs"]

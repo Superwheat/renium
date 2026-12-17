@@ -110,6 +110,9 @@ pub(super) fn probe_operation(
         NativeOperation::StudioActions => {
             properties::studio_action::NativeMacStudioAction::probe(pid)
         }
+        NativeOperation::PublishAs => {
+            bail!("Studio native Publish As is only supported on Windows")
+        }
         NativeOperation::UndoSelection => undo_selection::probe(pid, title),
         NativeOperation::ServiceReader => bail!(
             "Native service deserialization is not implemented on macOS; use plugin binary import"

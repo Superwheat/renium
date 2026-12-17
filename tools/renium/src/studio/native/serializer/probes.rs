@@ -25,6 +25,7 @@ pub(crate) enum NativeOperation {
     PackageNotices,
     PackageActions,
     StudioActions,
+    PublishAs,
     AudioGate,
     FpsUnlock,
     Input,
@@ -33,7 +34,7 @@ pub(crate) enum NativeOperation {
 }
 
 impl NativeOperation {
-    pub(crate) const ALL: [Self; 18] = [
+    pub(crate) const ALL: [Self; 19] = [
         Self::Snapshot,
         Self::Capture,
         Self::ServiceReader,
@@ -47,6 +48,7 @@ impl NativeOperation {
         Self::PackageNotices,
         Self::PackageActions,
         Self::StudioActions,
+        Self::PublishAs,
         Self::AudioGate,
         Self::FpsUnlock,
         Self::Input,
@@ -71,6 +73,7 @@ impl NativeOperation {
             Self::PackageNotices => "targeted dialog watcher",
             Self::PackageActions => "plugin package actions where supported",
             Self::StudioActions => "bridge commands where supported",
+            Self::PublishAs => "use Publish to Roblox As in Studio",
             Self::AudioGate => "audible output",
             Self::FpsUnlock => "Studio default frame rate pacing",
             Self::Input => "bridge input",
@@ -264,9 +267,11 @@ mod tests {
             rows.iter()
                 .any(|row| row["operation"] == "packageNotices" && row["verdict"] == "native")
         );
-        assert!(
-            rows.iter()
-                .any(|row| row["operation"] == "terrain" && row["verdict"] == "unprobed")
-        );
+        for operation in ["terrain", "publishAs"] {
+            assert!(
+                rows.iter()
+                    .any(|row| row["operation"] == operation && row["verdict"] == "unprobed")
+            );
+        }
     }
 }

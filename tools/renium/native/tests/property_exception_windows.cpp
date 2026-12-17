@@ -57,7 +57,7 @@ static void* ReadValue(void*, void* output, void* target)
     if (index == 3) RaiseException(EXCEPTION_ACCESS_VIOLATION, 0, 0, nullptr);
     return new(output) std::string(std::to_string(index));
 }
-static void BatchReads()
+static void BatchReads(unsigned identityMs)
 {
     renium_continuation::taskAbi.store(renium_continuation::Abi::Msvc);
     for (unsigned shift : {0u, 8u}) {
@@ -98,6 +98,16 @@ static void BatchReads()
             assert(!std::memcmp(single->identity, rows[i].identity, sizeof(single->identity)));
         }
         submissions = 0;
+        // Publish As captures identity before the longer function call.
+        auto identity = std::make_unique<PropertyReadParams>(rows[0]);
+        identity->operation = 0;
+        identity->status = 0;
+        identity->timeoutMs = identityMs;
+        assert(ReniumReadProperty(identity.get()) == 0 && identity->status == 4 && submissions == 1);
+        submissions = 0;
+        identity->timeoutMs = 15000;
+        assert(ReniumReadProperty(identity.get()) == 0xE401 && submissions == 0);
+        assert(std::strstr(identity->error, "15000") && std::strstr(identity->error, "3000"));
         rows[25].operation = 2;
         assert(ReniumReadPropertyBatch(wire.data()) == 0xE401 && submissions == 0);
         rows[25].operation = 3; rows[25].taskContext = 2;
@@ -133,12 +143,12 @@ static void BatchReads()
     }
 }
 
-int main(int argc, char**)
+int main(int argc, char** argv)
 {
     SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
     _set_error_mode(_OUT_TO_STDERR);
     _set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
-    if (argc > 1) { BatchReads(); return 0; }
+    if (argc > 1) { BatchReads(std::stoul(argv[1])); return 0; }
     assert(_setmode(_fileno(stdout), _O_BINARY) != -1);
     const std::uint64_t layout[]{sizeof(PropertyReadParams), offsetof(PropertyReadParams, status),
         offsetof(PropertyReadParams, exceptionCode), offsetof(PropertyReadParams, error),

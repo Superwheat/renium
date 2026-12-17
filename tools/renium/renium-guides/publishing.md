@@ -13,7 +13,7 @@ rbx publish --dry-run
 rbx --place lobby publish
 rbx publish --open-cloud
 rbx publish --open-cloud --file build.rbxl --universe 123 --place-id 456
-rbx publish --as 456 --universe 123 --key live
+rbx publish --as 456 --universe 123 --dry-run
 ```
 
 Publishing requires user authorization. Default: publish the selected Studio Edit
@@ -26,12 +26,15 @@ refuses `SavePlaceAsync` (Save Place API off, Team Create), Renium runs Studio's
 Publish command and reads the result from Studio's log (Windows and macOS). Don't
 change place settings or credentials to work around a refusal without authorization.
 
-`--as PLACE_ID` snapshots the open Edit place and uploads it through Open Cloud.
-`--universe` names the destination's experience when it differs from the
-project's; `--saved` stores a version without publishing it. Roblox refuses the
-upload with HTTP 409 while the destination place is open in a Team Create session;
-the error names that session's members and unpublished newer saves when the key
-can read them.
+`--as PLACE_ID` uses Studio's native Publish As on Windows. Add `--dry-run` to
+check the service identity and prepare the call without uploading or checking
+destination permissions. Use `--universe` for a different experience and
+`--saved` to store a version without publishing it.
+
+`--as PLACE_ID --open-cloud` uploads a snapshot of the open Edit place through
+Open Cloud. Roblox refuses the upload with HTTP 409 while the destination place
+is open in a Team Create session. The error lists session members and newer
+unpublished saves when the key can read them.
 `--open-cloud` builds the selected place project, or uploads `--file` unchanged.
 Use `ROBLOX_API_KEY` / `--key-env ENV` with Universe Places Write. IDs come from the
 experience or explicit flags. Verify that instances the API cannot update are
@@ -41,7 +44,7 @@ response is not success: inspect Version History before retrying.
 
 ### Open Cloud limitations and validation
 
-Before any Open Cloud upload (`--as` included), agents must verify the
+Before any Open Cloud upload (including `--as` with `--open-cloud`), agents must verify the
 [API-limited instance types](publishing-validation.md) are unchanged from the
 destination, including additions/removals and serialized data. If changed or
 unverified, use Studio's `rbx publish`. Renium checks size, parsing and binary float
