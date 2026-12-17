@@ -46,6 +46,11 @@ pub(crate) fn download_to_file(url: &str, destination: &Path) -> Result<()> {
 }
 
 pub(crate) fn run_git_checked(git_path: &str, args: &[String], cwd: &Path) -> Result<String> {
+    let stdout = run_git_bytes(git_path, args, cwd)?;
+    Ok(String::from_utf8_lossy(&stdout).trim().to_string())
+}
+
+pub(crate) fn run_git_bytes(git_path: &str, args: &[String], cwd: &Path) -> Result<Vec<u8>> {
     let (_, output) = run_external_tool_output(git_path, args, cwd)
         .with_context(|| format!("Failed to launch git using command {git_path:?}"))?;
     if !output.status.success() {
@@ -59,7 +64,7 @@ pub(crate) fn run_git_checked(git_path: &str, args: &[String], cwd: &Path) -> Re
             tail_text(&String::from_utf8_lossy(&output.stderr), 2000)
         );
     }
-    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+    Ok(output.stdout)
 }
 
 pub(crate) fn run_checked_external_tool(

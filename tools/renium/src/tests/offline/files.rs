@@ -916,6 +916,66 @@ fn merge_combines_disjoint_edits_and_reports_conflicts() {
     );
 }
 
+#[test]
+fn staged_merge_settles_a_git_conflict_from_its_three_versions() {
+    let fx = Fixture::new("merge-staged");
+    let base = workspace_document();
+    let mut theirs = base.clone();
+    theirs.instances[2]
+        .properties
+        .insert("Transparency".into(), json!(0.1));
+    theirs.instances[2]
+        .properties
+        .insert("Anchored".into(), json!(true));
+    let mut ours = base.clone();
+    ours.instances[2]
+        .properties
+        .insert("Transparency".into(), json!(0.3));
+    let repo = fx.root.join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    let git = |args: &[&str]| {
+        std::process::Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+            .args(["-c", "commit.gpgsign=false", "-c", "core.autocrlf=false"])
+            .args(args)
+            .current_dir(&repo)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    };
+    let store = repo.join("Workspace.renium");
+    let store_text = store.to_string_lossy().into_owned();
+    base.write_file(&store).unwrap();
+    assert!(git(&["init", "-q"]) && git(&["add", "-A"]) && git(&["commit", "-q", "-m", "base"]));
+    assert!(
+        fx.text(&["vcm", "--staged", &store_text])
+            .err()
+            .contains("not in a merge conflict")
+    );
+    assert!(git(&["checkout", "-q", "-b", "theirs"]));
+    theirs.write_file(&store).unwrap();
+    assert!(git(&["commit", "-q", "-am", "theirs"]) && git(&["checkout", "-q", "-"]));
+    ours.write_file(&store).unwrap();
+    assert!(git(&["commit", "-q", "-am", "ours"]));
+    assert!(!git(&["merge", "-q", "theirs"]));
+    assert!(
+        fx.text(&["vcm", "--staged", &store_text])
+            .err()
+            .contains("--prefer ours|theirs")
+    );
+    let settled = fx.text(&["vcm", "--staged", &store_text, "--prefer", "theirs"]);
+    assert_eq!(settled.ok()["instances"], json!(base.instances.len()));
+    assert_eq!(
+        fx.both(&["bg", "-f", &store_text, "Door", "Transparency"]),
+        json!(0.1)
+    );
+    assert_eq!(
+        fx.both(&["bg", "-f", &store_text, "Door", "Anchored"]),
+        json!(true)
+    );
+}
+
 /// Studio reads `<url>` under a Content property such as MeshContent as an
 /// empty value and opens the place with every mesh, image and sound missing,
 /// so each asset id sits under the child tag that goes with its property name.

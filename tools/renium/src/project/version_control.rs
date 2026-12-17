@@ -31,7 +31,7 @@ use crate::snapshot::refs::{
 use crate::system::files::{
     fnv1a_hex, resolve_link_project_root, strip_extended_prefix, write_bytes_if_changed,
 };
-use crate::system::tools::run_git_checked;
+use crate::system::tools::{run_git_bytes, run_git_checked};
 
 const VC_GITATTRIBUTES_TEMPLATE: &str = "\
 # Renium project version-control policy (written by `renium vc-init`).
@@ -67,6 +67,7 @@ const VC_GITIGNORE_LINES: &[&str] = &[
     "*.rbxlx.lock",
     "*.renium.lock",
     "/sourcemap.json",
+    "RENIUM/map.md",
     "/snapshots/",
     "/snapshots-profile/",
     "/reports/",
@@ -2605,7 +2606,82 @@ fn read_settings_doc_or_empty(path: &Path, label: &str) -> Result<SettingsByteco
         .with_context(|| format!("Failed to read {label} file {}", path.display()))
 }
 
-pub(crate) fn vc_merge(args: VcMergeArgs) -> Result<()> {
+struct StagedVersions {
+    folder: PathBuf,
+    base: PathBuf,
+    ours: PathBuf,
+    theirs: PathBuf,
+}
+
+impl Drop for StagedVersions {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.folder);
+    }
+}
+
+/// The three versions git keeps of a conflicted file, written beside each
+/// other so the merge can run on them again.
+fn staged_versions(file: &Path) -> Result<StagedVersions> {
+    let name = file
+        .file_name()
+        .with_context(|| format!("{} is not a file", file.display()))?
+        .to_string_lossy();
+    let cwd = match file.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    let folder = std::env::temp_dir().join(format!(
+        "renium-merge-{}-{}",
+        std::process::id(),
+        crate::app::output::automation_token("m")
+    ));
+    fs::create_dir_all(&folder)
+        .with_context(|| format!("Failed to create {}", folder.display()))?;
+    let versions = StagedVersions {
+        base: folder.join("base.renium"),
+        ours: folder.join("ours.renium"),
+        theirs: folder.join("theirs.renium"),
+        folder,
+    };
+    for (stage, side, path) in [
+        (1, "base", &versions.base),
+        (2, "ours", &versions.ours),
+        (3, "theirs", &versions.theirs),
+    ] {
+        let blob = [
+            "cat-file".into(),
+            "blob".into(),
+            format!(":{stage}:./{name}"),
+        ];
+        match run_git_bytes("git", &blob, cwd) {
+            Ok(bytes) => {
+                fs::write(path, bytes)
+                    .with_context(|| format!("Failed to write {}", path.display()))?;
+            }
+            Err(_) if stage == 1 => {}
+            Err(_) => bail!(
+                "git holds no `{side}` version of {}: the file is not in a merge conflict (`git status` marks those UU), or that side deleted it (keep it with `git add`, drop it with `git rm`)",
+                file.display()
+            ),
+        }
+    }
+    Ok(versions)
+}
+
+pub(crate) fn vc_merge(mut args: VcMergeArgs) -> Result<()> {
+    let staged = args.staged.as_deref().map(staged_versions).transpose()?;
+    if let Some(versions) = &staged {
+        args.base = Some(versions.base.clone());
+        args.ours = Some(versions.ours.clone());
+        args.theirs = Some(versions.theirs.clone());
+        args.output = args.staged.clone();
+        args.path
+            .get_or_insert_with(|| args.staged.as_ref().unwrap().display().to_string());
+    }
+    let from_git = args.path.is_some();
+    let base = args.base.clone().unwrap_or_default();
+    let ours = args.ours.clone().unwrap_or_default();
+    let theirs = args.theirs.clone().unwrap_or_default();
     let prefer = match args.prefer.as_deref() {
         None => None,
         Some("ours") => Some(true),
@@ -2615,7 +2691,7 @@ pub(crate) fn vc_merge(args: VcMergeArgs) -> Result<()> {
     let label = args
         .path
         .clone()
-        .unwrap_or_else(|| args.ours.display().to_string());
+        .unwrap_or_else(|| ours.display().to_string());
     // Whatever keeps the stores from being merged by their rows is said by
     // the merge of the whole documents. The merge by rows writes over ours,
     // in its blocks.
@@ -2623,7 +2699,7 @@ pub(crate) fn vc_merge(args: VcMergeArgs) -> Result<()> {
         crate::settings::bytecode::blocks::BlockStore::open(file)
             .is_ok_and(|store| store.cut_whole())
     };
-    let by_rows = match &[&args.base, &args.ours, &args.theirs].map(fs::read) {
+    let by_rows = match &[&base, &ours, &theirs].map(fs::read) {
         [Ok(base), Ok(ours), Ok(theirs)] if cut_whole(ours) => {
             merge_stores_by_rows(base, ours, theirs, prefer)
         }
@@ -2632,9 +2708,9 @@ pub(crate) fn vc_merge(args: VcMergeArgs) -> Result<()> {
     let (merged, conflicts) = match by_rows.ok().flatten() {
         Some((file, instances, conflicts)) => (MergedStore::File(file, instances), conflicts),
         None => {
-            let base = read_settings_doc_or_empty(&args.base, "base")?;
-            let ours = read_settings_doc_or_empty(&args.ours, "ours")?;
-            let theirs = read_settings_doc_or_empty(&args.theirs, "theirs")?;
+            let base = read_settings_doc_or_empty(&base, "base")?;
+            let ours = read_settings_doc_or_empty(&ours, "ours")?;
+            let theirs = read_settings_doc_or_empty(&theirs, "theirs")?;
             let (merged, conflicts) = merge_settings_documents(&base, &ours, &theirs, prefer);
             (MergedStore::Document(merged), conflicts)
         }
@@ -2647,13 +2723,19 @@ pub(crate) fn vc_merge(args: VcMergeArgs) -> Result<()> {
                 conflict.path, conflict.detail
             );
         }
+        if from_git {
+            bail!(
+                "{} merge conflict(s) in {label}. `rbx vcm --staged {label} --prefer ours|theirs` takes that side for them and keeps every other change of both sides; correct single values afterwards, then `git add {label}`",
+                conflicts.len()
+            );
+        }
         bail!(
             "{} merge conflict(s) in {label}. Re-run with --prefer ours|theirs, or resolve the listed fields manually and retry.",
             conflicts.len()
         );
     }
 
-    let out_path = args.output.clone().unwrap_or_else(|| args.ours.clone());
+    let out_path = args.output.clone().unwrap_or_else(|| ours.clone());
     let instances = match merged {
         MergedStore::Document(merged) => {
             merged.write_file(&out_path)?;
@@ -2671,15 +2753,16 @@ pub(crate) fn vc_merge(args: VcMergeArgs) -> Result<()> {
     if args.output.is_none() && !args.pretty {
         return Ok(());
     }
-    print_json_output(
-        &json!({
-            "ok": true,
-            "path": label,
-            "instances": instances,
-            "output": out_path,
-        }),
-        args.pretty,
-    )
+    let mut result = json!({
+        "ok": true,
+        "path": label,
+        "instances": instances,
+        "output": out_path,
+    });
+    if staged.is_some() {
+        result["next"] = json!(format!("git add {label}"));
+    }
+    print_json_output(&result, args.pretty)
 }
 
 /// How many instances the merges by rows of this process left unread.

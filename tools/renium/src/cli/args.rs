@@ -68,12 +68,25 @@ pub(crate) struct ViewArgs {
     about = "Three-way merge of .renium settings stores at the instance/property level, using stable settings ids as identity. Wired up by `vc-init` as the git merge driver for *.renium; also usable standalone with --output"
 )]
 pub(crate) struct VcMergeArgs {
-    #[arg(help = "Common ancestor version (%O in the git merge driver)")]
-    pub(crate) base: PathBuf,
-    #[arg(help = "Our version (%A); receives the merge result in driver mode")]
-    pub(crate) ours: PathBuf,
-    #[arg(help = "Their version (%B)")]
-    pub(crate) theirs: PathBuf,
+    #[arg(
+        help = "Common ancestor version (%O in the git merge driver)",
+        required_unless_present = "staged"
+    )]
+    pub(crate) base: Option<PathBuf>,
+    #[arg(
+        help = "Our version (%A); receives the merge result in driver mode",
+        required_unless_present = "staged"
+    )]
+    pub(crate) ours: Option<PathBuf>,
+    #[arg(help = "Their version (%B)", required_unless_present = "staged")]
+    pub(crate) theirs: Option<PathBuf>,
+    #[arg(
+        help = "Merge again the three versions git holds for this conflicted .renium file and write the result to it",
+        long,
+        value_name = "FILE",
+        conflicts_with_all = ["base", "ours", "theirs", "output"]
+    )]
+    pub(crate) staged: Option<PathBuf>,
     #[arg(
         help = "Repo-relative path of the file being merged (%P), for messages",
         long
