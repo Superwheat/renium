@@ -9,7 +9,7 @@
 
 # Full two-way sync and Studio automation.
 
-_Your AI agent can do everything in Studio, and what Studio can’t: locked properties, offline edits, Git._
+_Your AI agent can do everything in Studio, even what Studio MCP can’t: locked properties, functions, offline edits, Git._
 
 **40% faster** and **2.2× more token efficient** than the default Roblox Studio MCP in [real game tasks](#built-for-ai-agents-and-efficient-playtests).
 
