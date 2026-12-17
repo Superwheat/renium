@@ -450,8 +450,14 @@ fn stop_renium_processes_under(root: &Path) {
     let prefix = format!("{}\\", root.trim_end_matches('\\')).to_ascii_lowercase();
     each_renium_process(
         PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE,
-        |_, image, handle| {
+        |pid, image, handle| {
             if image.to_ascii_lowercase().starts_with(&prefix) {
+                // The client owns this stdio connection. Its next worker
+                // starts from the replacement executable at the same path.
+                let line = crate::studio::performance::process_command_line(pid);
+                if line.as_deref().and_then(auto::subcommand) == Some("mcp") {
+                    return;
+                }
                 // SAFETY: the handle is the one whose image was read, opened with PROCESS_TERMINATE.
                 unsafe { TerminateProcess(handle, 1) };
             }
@@ -2313,6 +2319,37 @@ fn prepare_core_directory(source: &Path, target_root: &Path) -> Result<PathBuf> 
     bail!("Could not allocate a fresh core installation stage")
 }
 
+// Windows permits renaming a running image, but won't delete its last
+// hard link. Retire only that file, outside the rollback tree, and reclaim
+// it on the next update after the host disconnects.
+#[cfg(windows)]
+fn remove_old_image(file: &Path, parent: &Path) -> std::io::Result<()> {
+    match fs::remove_file(file) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+            let name = crate::app::output::automation_token(".renium-mapped");
+            fs::rename(file, parent.join(format!("{name}.exe")))
+        }
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(windows)]
+fn remove_retired_images(parent: &Path) {
+    if let Ok(files) = fs::read_dir(parent) {
+        for entry in files.flatten() {
+            if entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.starts_with(".renium-mapped_") && name.ends_with(".exe"))
+            {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+    }
+}
+
 fn replace_core_directory(target_root: &Path, prepared: &Path) -> Result<()> {
     #[cfg(windows)]
     stop_renium_processes_under(target_root);
@@ -2335,6 +2372,13 @@ fn replace_core_directory(target_root: &Path, prepared: &Path) -> Result<()> {
                 |error| format!("Core rollback failed: {error}"),
             ));
     }
+    #[cfg(windows)]
+    {
+        remove_retired_images(parent);
+        for exe in ["rbx.exe", "renium.exe"] {
+            let _ = remove_old_image(&backup.join(exe), parent);
+        }
+    }
     if let Err(error) = fs::remove_dir_all(&backup) {
         eprintln!(
             "[renium] warning: failed to remove core backup {}: {error}",
@@ -2352,10 +2396,9 @@ fn install_windows_rbx_aliases(target_root: &Path) -> Result<()> {
         .context("USERPROFILE is unavailable")?;
     let stable_root = home.join(".renium").join("bin");
     fs::create_dir_all(&stable_root)?;
+    remove_retired_images(&stable_root);
     for alias in [target_root.join("rbx.exe"), stable_root.join("rbx.exe")] {
-        if alias.is_file() {
-            fs::remove_file(&alias)?;
-        }
+        remove_old_image(&alias, alias.parent().unwrap())?;
         if fs::hard_link(&cli, &alias).is_err() {
             fs::copy(&cli, &alias)?;
         }
@@ -2835,6 +2878,11 @@ fn schedule_windows_update(plan: &DeferredUpdatePlan, core_root: Option<&Path>) 
         let _ = fs::remove_file(&helper);
         return Err(error).context("Failed to publish update helper ownership");
     }
+    // Send the receipt before exiting. The helper can claim and remove
+    // its reservation before the MCP host gets scheduled again.
+    if env::var_os("RENIUM_MCP_UPDATE_RECEIPT").is_some() {
+        println!("{}{}", MCP_RECEIPT, serde_json::to_string(&reservation)?);
+    }
     Ok(())
 }
 
@@ -3248,6 +3296,73 @@ fn write_deferred_update_result(path: &Path, result: &DeferredUpdateResult) -> R
     let mut bytes = serde_json::to_vec_pretty(result)?;
     bytes.push(b'\n');
     install_bytes(path, &bytes)
+}
+
+#[cfg(windows)]
+const MCP_RECEIPT: &str = "\x1eRENIUM_MCP_UPDATE:";
+
+/// The CLI must exit before its helper can swap the installation. Keep
+/// the MCP call open until its own helper has finished, so the next step
+/// starts a fresh worker and can never fall into the middle of the swap.
+#[cfg(windows)]
+pub(super) fn finish_mcp_update(parent_pid: u32, text: &mut String) -> Result<()> {
+    let Some(receipt) = text.lines().find_map(|line| line.strip_prefix(MCP_RECEIPT)) else {
+        return Ok(());
+    };
+    let reservation: UpdateHelperReservation = serde_json::from_str(receipt)?;
+    anyhow::ensure!(
+        reservation.parent_pid == parent_pid,
+        "Unexpected update receipt"
+    );
+    *text = text
+        .lines()
+        .filter(|line| !line.starts_with(MCP_RECEIPT))
+        .collect::<Vec<_>>()
+        .join("\n");
+    if let (Some(pid), Some(identity)) =
+        (reservation.helper_pid, &reservation.helper_start_identity)
+    {
+        let started = Instant::now();
+        while reservation_process_is_alive(pid, identity) {
+            anyhow::ensure!(
+                started.elapsed() < Duration::from_secs(900),
+                "Update helper is still running. Let it finish before using Renium."
+            );
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+    let bytes = fs::read(deferred_update_result_path()?)
+        .or_else(|_| fs::read(reservation.helper.with_extension("result.json")))
+        .context("No update result. Run rbx upd check before retrying")?;
+    let result: DeferredUpdateResult = serde_json::from_slice(&bytes)?;
+    anyhow::ensure!(
+        result.helper == reservation.helper,
+        "Update result belongs to another installation. Run rbx upd check."
+    );
+    anyhow::ensure!(
+        result.ok,
+        "Update failed: {}",
+        result.error.as_deref().unwrap_or("run rbx upd check")
+    );
+    if let Ok(serde_json::Value::Object(mut object)) = serde_json::from_str(text) {
+        if let Some(applied) = object.remove("scheduled") {
+            object.insert("applied".into(), applied);
+        }
+        object.remove("recoveryScheduled");
+        object.insert("restartRequired".into(), json!(false));
+        object.insert("notices".into(), json!(result.notices));
+        *text = serde_json::to_string(&object)?;
+    } else {
+        *text = format!(
+            "Updated to {}. New commands use the installed CLI. Reconnect MCP to refresh the tool schema.",
+            result.version
+        );
+        for notice in result.notices {
+            text.push('\n');
+            text.push_str(&notice);
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn report_pending_update_result() {

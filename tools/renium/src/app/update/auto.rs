@@ -81,6 +81,10 @@ fn due(record: &Record, version: &str, now: u128) -> bool {
 /// Whether a process with this command line is one the daemon itself keeps:
 /// the argument after the program names a worker.
 fn is_worker(command_line: &str) -> bool {
+    subcommand(command_line).is_some_and(|command| WORKERS.contains(&command))
+}
+
+pub(super) fn subcommand(command_line: &str) -> Option<&str> {
     let line = command_line.trim_start();
     let arguments = match line.strip_prefix('"') {
         Some(quoted) => quoted.split_once('"').map(|(_, rest)| rest),
@@ -88,7 +92,7 @@ fn is_worker(command_line: &str) -> bool {
     };
     arguments
         .and_then(|arguments| arguments.split_whitespace().next())
-        .is_some_and(|argument| WORKERS.contains(&argument.trim_matches('"')))
+        .map(|argument| argument.trim_matches('"'))
 }
 
 /// Every other Renium process on the machine, with its command line.
