@@ -29,10 +29,11 @@ fn legacy_camera_doubles_keep_their_values_when_reflection_requires_floats() {
         .deserialize(bytes.as_slice())
         .unwrap_err()
         .to_string();
-    assert!(error.contains("Camera.OrthographicSize"), "{error}");
+    assert!(error.contains("Camera.OrthographicSize"), "{}", error);
     assert!(
         error.contains("should be Float32, but it was Float64"),
-        "{error}"
+        "{}",
+        error
     );
     let flat_error = match strict.deserialize_flat(bytes.as_slice()) {
         Ok(_) => panic!("flat decoder silently normalized legacy float widths"),
@@ -75,7 +76,7 @@ fn strict_width_checks_cover_filtered_and_nonserialized_float_properties() {
             .deserialize(bytes.as_slice())
             .unwrap_err()
             .to_string();
-        assert!(error.contains(&format!("Camera.{property}")), "{error}");
+        assert!(error.contains(&format!("Camera.{property}")), "{}", error);
         if filtered {
             let mut filter = std::collections::HashMap::new();
             filter.insert(
@@ -147,5 +148,39 @@ fn physical_properties_flagged_for_acoustics_alone_keep_the_values_they_carry() 
                 Some(Variant::PhysicalProperties(read)),
             ]
         );
+    }
+}
+
+#[test]
+fn compact_reader_preserves_signed_zero_in_direct_and_migrated_properties() {
+    use rbx_dom_weak::types::UDim;
+
+    let tree = WeakDom::new(
+        InstanceBuilder::new("DataModel")
+            .with_child(InstanceBuilder::new("NumberValue").with_property("Value", 0.0f64))
+            .with_child(InstanceBuilder::new("NumberValue").with_property("Value", -0.0f64))
+            .with_child(
+                InstanceBuilder::new("UICorner").with_property("CornerRadius", UDim::new(-0.0, 8)),
+            ),
+    );
+    let mut bytes = Vec::new();
+    Serializer::new()
+        .reflection_database(&ReflectionDatabase::new())
+        .serialize(&mut bytes, &tree, tree.root().children())
+        .unwrap();
+
+    let flat = Deserializer::new()
+        .elide_defaults(true)
+        .deserialize_flat(bytes.as_slice())
+        .unwrap();
+    assert!(flat.instances[0].properties.is_empty());
+    assert!(matches!(
+        flat.instances[1].properties.as_slice(),
+        [(_, Variant::Float64(value))] if value.to_bits() == (-0.0f64).to_bits()
+    ));
+    let corners = &flat.instances[2].properties;
+    assert_eq!(corners.len(), 4);
+    for (_, value) in corners {
+        assert!(matches!(value, Variant::UDim(v) if v.scale.to_bits() == (-0.0f32).to_bits()));
     }
 }

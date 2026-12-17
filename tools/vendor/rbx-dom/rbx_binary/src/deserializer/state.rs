@@ -387,7 +387,8 @@ fn add_property(instance: &mut Instance, canonical_property: &CanonicalProperty,
                     if !instance.record_elided_defaults
                         && canonical_property.migration_default_values.iter().any(
                             |(name, value)| {
-                                name.as_str() == new_property_name && *value == &new_value
+                                name.as_str() == new_property_name
+                                    && exact_default(&new_value, value)
                             },
                         )
                     {
@@ -416,7 +417,7 @@ fn add_property(instance: &mut Instance, canonical_property: &CanonicalProperty,
                 // Repeated columns still obey the ordinary reader's last-write rule.
                 && !instance.builder.has_property(canonical_property.name)
         } else {
-            default == Some(&value)
+            default.is_some_and(|default| exact_default(&value, default))
         };
         if elide {
             if instance.record_elided_defaults {
