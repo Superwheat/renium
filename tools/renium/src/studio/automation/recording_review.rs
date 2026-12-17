@@ -9,7 +9,7 @@ use openh264::formats::YUVSource;
 use serde_json::{Value, json};
 
 use crate::app::output::print_json_output;
-use crate::cli::RecordReviewArgs;
+use crate::cli::{RecordReviewArgs, ReviewSelection};
 use crate::system::files::{canonical_path, replace_file_with_backup, sibling_temp_path};
 
 const PAGE_SIZE: u32 = 12;
@@ -397,6 +397,7 @@ impl Sheet {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn review(
     file: &Path,
     page: Option<u32>,
@@ -444,7 +445,7 @@ pub(crate) fn review_selected(
     at_ms: &[u64],
 ) -> Result<Value> {
     let file =
-        canonical_path(file).with_context(|| format!("Recording not found: {}", file.display()))?;
+        canonical_path(file).with_context(|| format!("Recording not found: {}. Pass the video path returned by re, or select frames directly with re --at-ms 0,500", file.display()))?;
     let mut video = Video::open(&file)?;
     let custom = !frames.is_empty() || !at_ms.is_empty();
     let selected = if custom {
@@ -510,13 +511,26 @@ pub(crate) fn review_selected(
     }))
 }
 
-pub(super) fn attach_overview(recording: &mut Value) {
+impl ReviewSelection {
+    fn render(&self, file: &Path) -> Result<Value> {
+        review_selected(
+            file,
+            self.page,
+            self.frame,
+            self.output.as_deref(),
+            &self.frames,
+            &self.at_ms,
+        )
+    }
+}
+
+pub(super) fn attach_review(recording: &mut Value, selection: &ReviewSelection) {
     // Finalize first: review failures must leave a successful recording usable.
     let result = recording
         .get("path")
         .and_then(Value::as_str)
         .context("Recording response has no video path")
-        .and_then(|path| review(Path::new(path), None, None, None));
+        .and_then(|path| selection.render(Path::new(path)));
     match result {
         Ok(review) => recording["review"] = review,
         Err(error) => recording["reviewError"] = json!(format!("{error:#}")),
@@ -524,17 +538,7 @@ pub(super) fn attach_overview(recording: &mut Value) {
 }
 
 pub(crate) fn command(args: RecordReviewArgs) -> Result<()> {
-    print_json_output(
-        &review_selected(
-            &args.file,
-            args.page,
-            args.frame,
-            args.output.as_deref(),
-            &args.frames,
-            &args.at_ms,
-        )?,
-        false,
-    )
+    print_json_output(&args.review.render(&args.file)?, false)
 }
 
 #[cfg(test)]

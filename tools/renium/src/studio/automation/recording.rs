@@ -1814,7 +1814,7 @@ mod tests {
             done_rx.recv().unwrap();
             let mut result = end(&json!({"recordingId":name})).unwrap();
             if review {
-                super::super::recording_review::attach_overview(&mut result);
+                super::super::recording_review::attach_review(&mut result, &Default::default());
             }
             assert_eq!(result["width"], 64);
             assert_eq!(result["height"], 32);

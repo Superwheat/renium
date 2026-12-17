@@ -9,8 +9,7 @@ When the user describes something they saw, or you need to judge whether a chang
 ```powershell
 rbx rs -p 1 -o clips/jump.mp4 --max-seconds 6      # record the client the player is in
 rbx inp -p 1 key E                                  # the real input, not a function call
-rbx re                                              # stop; returns the overview image
-rbx rf clips/jump.mp4 --page 1                      # open the frames and look
+rbx re --at-ms 0,250,500,750                        # stop and inspect the jump
 ```
 
 If the user says they cannot see it, record from their viewpoint before touching code again; do not re-measure internals. When a number is still needed, measure on screen (`Camera:WorldToViewportPoint`) or relative to `workspace.CurrentCamera.CFrame`, never world or chassis coordinates alone.
@@ -26,7 +25,7 @@ rbx re
 
 Render quality decides what a capture shows. `rbx gfx` reports Studio's edit and play levels (1-21, `0` = automatic) plus the in-game slider (1-10, read only). Before visual evidence of lighting, materials or effects, raise it: `rbx gfx max` for the Edit window, `rbx gfx max --player 1` for a client, or `rbx gfx set --play 21`. These are Studio-wide settings that persist after Studio closes, so run `rbx gfx restore` (with the same `--player`) once the capture is done; never leave an override behind. Leave quality alone when measuring performance unless the task asks for a specific level.
 
-`sc --camera-position -10,5,0 --look-at -20,0,0` accepts negative coordinates. `moved: false` means the view was not held (`--output-mode json` adds the requested and actual camera). Inspect the image itself — through `rbx mcp`, screenshot steps (`sc`, `inp --shot`, `play --shot`, `test --shot`) return the captured image inline as an MCP image block, so no separate file read is needed. `--studio` captures the Studio window, including its play view during ordinary Play.
+`sc --camera-position -10,5,0 --look-at -20,0,0` accepts negative coordinates. `moved: false` means the view was not held (`--output-mode json` adds the requested and actual camera). Inspect the image itself. MCP returns text first, then captures that fit, including `wait --shot`. Open the saved file if too large. For a sequence, use `images:"last"` to see only the final capture or `images:"none"` to save only. `--studio` captures the Studio window, including its play view during ordinary Play.
 
 Captures target one window, not the desktop.
 A viewport resized mid-recording is fitted into the original canvas; `resizedFrames` reports it.
@@ -65,7 +64,7 @@ Frame/page numbers start at 1. PNG labels show frame number and elapsed time; JS
 Inspect full-size frames for small UI details; use every page when the whole recording matters.
 
 Images go in `VIDEO.mp4.review/`; `-o IMAGE.png` overrides the output.
-`re --no-review` saves only the video. If overview generation fails, `reviewError` explains why and the saved MP4 remains usable with `rf`.
+`re` takes the same `--frame`, `--frames`, `--page`, `--at-ms` and `-o` options as `rf`. Select the moment you need when stopping. For later review pass the returned MP4 path to `rf`. `re --no-review` saves only the video. If overview generation fails, `reviewError` explains why and the saved MP4 remains usable with `rf`.
 
 ## Device simulation
 
@@ -75,8 +74,7 @@ rbx dev set "iPhone 16 Pro" --orientation portrait --scaling fit
 rbx dev stop
 ```
 
-Use this for mobile layout, resolution, or safe areas. Configure it in Edit, not Play.
-`dev set` returns the state; use `dev status` later and `--details` only for native dimensions/density.
+For mobile layout in Edit, `dev set` returns the new state. Use `--details` for native dimensions and density. From Edit or your own running test, `play -r --device "iPhone 16 Pro" --orientation portrait --scaling fit` changes the device and starts Play in one step. Use `play -r --device off` to clear it.
 Resource limits are separate: see the performance guide.
 
 ## Capture a specific GUI

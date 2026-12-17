@@ -2722,6 +2722,12 @@ pub(super) struct WaitUntilArgs {
         allow_hyphen_values = true
     )]
     pub(super) result: Option<String>,
+    #[arg(
+        long,
+        value_name = "PNG",
+        help = "Capture the selected client or Studio as soon as the condition holds"
+    )]
+    pub(super) shot: Option<PathBuf>,
     /// One slice of a longer wait, which answers for the whole wait itself.
     #[arg(skip)]
     pub(super) slice: bool,
@@ -2854,14 +2860,26 @@ pub(super) struct RecordEndArgs {
     #[arg(help = "Recording to stop")]
     pub(super) recording_id: Option<String>,
     /// Finish the video without generating its overview image.
-    #[arg(help = "Skip the review image", long)]
+    #[arg(
+        help = "Skip the review image",
+        long,
+        conflicts_with = "ReviewSelection"
+    )]
     pub(super) no_review: bool,
+    #[command(flatten)]
+    pub(super) review: ReviewSelection,
 }
 
 #[derive(Parser)]
 pub(super) struct RecordReviewArgs {
     #[arg(help = "Recording to review")]
     pub(super) file: PathBuf,
+    #[command(flatten)]
+    pub(super) review: ReviewSelection,
+}
+
+#[derive(clap::Args, Default)]
+pub(super) struct ReviewSelection {
     /// Show 12 consecutive frames (pages start at 1). Default: sampled overview.
     #[arg(help = "Render this page of 12 frames", long, conflicts_with = "frame", value_parser = clap::value_parser!(u32).range(1..))]
     pub(super) page: Option<u32>,

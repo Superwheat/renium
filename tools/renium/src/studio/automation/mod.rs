@@ -5129,7 +5129,7 @@ fn met_condition_result(args: &WaitUntilArgs, outcome: &LuauTaskOutcome, elapsed
 }
 
 /// A duration given in place of a condition: `30`, `30s`, `500ms` or `2m`.
-fn fixed_wait_seconds(condition: &str) -> Option<f64> {
+pub(crate) fn fixed_wait_seconds(condition: &str) -> Option<f64> {
     let text = condition.trim();
     let unit_start = text
         .find(|c: char| !c.is_ascii_digit() && c != '.')
@@ -5778,20 +5778,26 @@ fn compact_json(mut value: Value) -> Value {
 
 fn run_input_command(
     operation: u16,
-    mut parameters: Value,
+    parameters: Value,
     bridge_args: &BridgeConnectionArgs,
     compact: bool,
 ) -> Result<()> {
-    let object = parameters
-        .as_object_mut()
-        .context("Input operation parameters must be an object")?;
-    object.insert(
-        "bridgeWaitSeconds".to_string(),
-        json!(bridge_args.wait_seconds),
-    );
-    object.insert("bridgePorts".to_string(), json!(bridge_args.ports));
+    print_input_result(input_command_result(
+        operation,
+        parameters,
+        bridge_args,
+        compact,
+    )?)
+}
+
+fn input_command_result(
+    operation: u16,
+    parameters: Value,
+    bridge_args: &BridgeConnectionArgs,
+    compact: bool,
+) -> Result<Value> {
     let requested_output = parameters.get("output").cloned();
-    let result = daemon_control_request(operation, None, parameters, false)?;
+    let result = daemon_result(operation, None, parameters, false, Some(bridge_args))?;
     let mut result = if compact {
         compact_json(result)
     } else {
@@ -5800,6 +5806,10 @@ fn run_input_command(
     if crate::app::output::compact_text_output() {
         compact_input_result(operation, &mut result, requested_output.as_ref());
     }
+    Ok(result)
+}
+
+fn print_input_result(result: Value) -> Result<()> {
     print_json_output(&result, false)?;
     if result.get("ok") == Some(&Value::Bool(false)) {
         return Err(ReportedFailure.into());
@@ -5927,27 +5937,55 @@ pub(crate) fn wait_until_command(args: WaitUntilArgs) -> Result<()> {
     // A fixed wait is this process sleeping. Sent to the daemon it would hold
     // its Studio's request gate, and every other command for that Studio
     // would answer "Studio is busy" until the wait ended.
-    if let Some(mut result) = fixed_wait_result(&args.condition) {
+    let fixed = fixed_wait_result(&args.condition);
+    let condition = if fixed.is_some() {
+        "true"
+    } else {
+        &args.condition
+    };
+    let mut result = if let Some(mut fixed) = fixed
+        && args.result.is_none()
+    {
         if crate::app::output::compact_text_output() {
-            compact_input_result(op::WAIT, &mut result, None);
+            compact_input_result(op::WAIT, &mut fixed, None);
         }
-        return print_json_output(&result, false);
+        fixed
+    } else {
+        input_command_result(
+            op::WAIT,
+            json!({
+                "condition": condition,
+                "strict":args.strict,"tolerant":args.tolerant,
+                "result": args.result,
+                "player": args.player,
+                "client": args.client,
+                "server": args.server,
+                "timeout": args.timeout,
+                "interval": args.interval,
+            }),
+            &args.bridge,
+            true,
+        )?
+    };
+    if result["ok"] == true
+        && let Some(path) = args.shot
+    {
+        let shot = input_command_result(
+            op::SHOT,
+            json!({
+                "output": absolute_from_cwd(path), "player": args.player,
+                "client":args.client || args.player.is_some()
+            }),
+            &args.bridge,
+            true,
+        )
+        .unwrap_or_else(|e| json!({"ok":false, "error":format!("{e:#}")}));
+        if shot["ok"] == false {
+            result["ok"] = json!(false);
+        }
+        result["shot"] = shot;
     }
-    run_input_command(
-        op::WAIT,
-        json!({
-            "condition": args.condition,
-            "strict":args.strict,"tolerant":args.tolerant,
-            "result": args.result,
-            "player": args.player,
-            "client": args.client,
-            "server": args.server,
-            "timeout": args.timeout,
-            "interval": args.interval,
-        }),
-        &args.bridge,
-        true,
-    )
+    print_input_result(result)
 }
 
 /// A path argument names a file relative to where the command runs, like
@@ -6010,7 +6048,7 @@ pub(crate) fn record_end_command(args: RecordEndArgs) -> Result<()> {
     )?
     .context("No Renium recording is active")?;
     if !args.no_review {
-        recording_review::attach_overview(&mut result);
+        recording_review::attach_review(&mut result, &args.review);
     }
     print_json_output(&result, false)
 }
@@ -6732,6 +6770,46 @@ pub(crate) struct TestLaunch {
 #[cfg(test)]
 mod play_state_tests {
     use super::*;
+
+    #[test]
+    fn wait_observes_and_captures_the_same_client() {
+        use clap::Parser;
+        let args = WaitUntilArgs::try_parse_from([
+            "wait",
+            "-p",
+            "2",
+            "shared.Ready",
+            "--result",
+            "shared.Score",
+            "--shot",
+            "ready.png",
+        ])
+        .unwrap();
+        crate::daemon::TEST_DAEMON.set(Some(|operation, params| {
+            assert_eq!(params["player"], "2");
+            match operation {
+                op::WAIT => {
+                    assert_eq!(params["result"], "shared.Score");
+                    json!({"ok":true,"result":42})
+                }
+                op::SHOT => {
+                    assert_eq!(params["client"], true);
+                    json!({"ok":true,"path":params["output"]})
+                }
+                _ => panic!("unexpected operation {operation}"),
+            }
+        }));
+        let output = crate::app::output::capture_json_output(|| wait_until_command(args));
+        crate::daemon::TEST_DAEMON.set(None);
+        let value = output.unwrap();
+        assert_eq!(value["result"], 42);
+        assert!(
+            value["shot"]["path"]
+                .as_str()
+                .unwrap()
+                .ends_with("ready.png")
+        );
+    }
 
     #[test]
     fn test_push_keeps_named_scripts_and_restarts() {

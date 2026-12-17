@@ -82,7 +82,7 @@ pub(crate) fn read_only(args: &[String], include_checks: bool) -> bool {
             matches!(args.command, DaemonCommand::Status(_) | DaemonCommand::List)
         }
         Commands::EditorRevert(args) => args.list || args.preview.is_some() || args.print,
-        Commands::RecordReview(args) => args.output.is_none(),
+        Commands::RecordReview(args) => args.review.output.is_none(),
         Commands::Help(_)
         | Commands::ScriptSearch(_)
         | Commands::ScriptGrep(_)

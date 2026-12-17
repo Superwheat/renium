@@ -1235,7 +1235,7 @@ pub(crate) fn input(mut args: InputArgs, project: Option<&Path>) -> Result<()> {
                 }),
                 false,
                 Some(&args.bridge),
-            )?;
+            ).context("Input completed. Retry just the observation with lc on the same player")?;
             result["result"] = observed
                 .get("results")
                 .and_then(Value::as_array)
@@ -1256,7 +1256,8 @@ pub(crate) fn input(mut args: InputArgs, project: Option<&Path>) -> Result<()> {
                 }),
                 false,
                 Some(&args.bridge),
-            )?;
+            )
+            .context("Input completed. Retry just the capture with sc on the same player")?;
             result["shot"] = shot.get("path").cloned().unwrap_or(json!(output));
             requested_shot = Some(json!(output));
         }
@@ -1268,7 +1269,11 @@ pub(crate) fn input(mut args: InputArgs, project: Option<&Path>) -> Result<()> {
             requested_shot.as_ref(),
         );
     }
-    app::output::print_json_output(&result, false)
+    app::output::print_json_output(&result, false)?;
+    if result["ok"] == false {
+        return Err(app::output::ReportedFailure.into());
+    }
+    Ok(())
 }
 
 pub(crate) fn place_add(args: PlaceAddArgs, project: Option<&Path>) -> Result<()> {
