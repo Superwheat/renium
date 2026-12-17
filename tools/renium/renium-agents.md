@@ -44,13 +44,15 @@ With Live Sync on, trust file edits: no push, poll or Play after each save; `lst
 
 ## Guides
 
-When the recipes do not cover the task, read the guide once; reread after a reported update. `RENIUM/data.md` stores and scripts; `RENIUM/data-properties.md` bulk, protected properties; `RENIUM/data-inspect.md` file queries; `RENIUM/configuration.md`; `RENIUM/sync.md` push, pull, Live Sync, conflicts; `RENIUM/playtest.md`; `RENIUM/runtime.md` live Luau, consoles; `RENIUM/network.md`; `RENIUM/input.md` UI, input, movement; `RENIUM/capture-device.md`; `RENIUM/performance.md` frame times, unfocused FPS; `RENIUM/performance-profiler.md`; `RENIUM/projects.md` models, places; `RENIUM/links.md` Git, collaboration; `RENIUM/opencloud.md`; `RENIUM/opencloud-resources.md`; `RENIUM/opencloud-assets.md`; `RENIUM/advanced.md` Studio lifecycle, audio; `RENIUM/publishing.md`; `RENIUM/plugins.md`; `RENIUM/native-compatibility.md`.
+When the recipes do not cover the task, read the guide once; reread after a reported update. `RENIUM/data.md` stores and scripts; `RENIUM/data-properties.md` bulk, protected properties; `RENIUM/data-inspect.md` file queries; `RENIUM/configuration.md`; `RENIUM/sync.md` push, pull, Live Sync, conflicts; `RENIUM/playtest.md`; `RENIUM/runtime.md` live Luau, consoles; `RENIUM/network.md`; `RENIUM/input.md` UI, input, movement; `RENIUM/capture-device.md`; `RENIUM/performance.md` frame times, unfocused FPS; `RENIUM/performance-profiler.md`; `RENIUM/projects.md` models, places; `RENIUM/links.md` Git, merges, several agents on one project, collaboration; `RENIUM/opencloud.md`; `RENIUM/opencloud-resources.md`; `RENIUM/opencloud-assets.md`; `RENIUM/advanced.md` Studio lifecycle, audio; `RENIUM/publishing.md`; `RENIUM/plugins.md`; `RENIUM/native-compatibility.md`.
 
 ## Targeting
 
 Single-place projects use `src`; experiences `places/<alias>/src`, and at the experience root add `--place <alias|placeId>` (MCP: `place` once for the call). Two Studios on one project: `--place <placeId|window name>` first.
 
 A place file to read, search or edit: `rbx pi FILE` imports the whole place into the project files without Studio (scripts under `src`, the map, the stores). Open it in Studio (`rbx so FILE`) only for what needs a running place: Play, live Luau, captures.
+
+Git and other agents: the project is plain files, so commit `src`, `instances` and `renium.project.jsonc`; run `rbx vci` once per clone so `git diff` reads stores and `git merge` merges them per instance and property (a conflict is named; `rbx vcm --staged FILE --prefer ours|theirs`, then `git add`). Git changes files only: Live Sync or `rbx ps` sends them to Studio, and `rbx pl` brings Studio work into the files before a commit. When another agent works on the same project, take your own Git worktree, and before any command that writes to Studio open your own place there (`rbx bep -o place.rbxl`, `rbx so place.rbxl`): a folder without its own Studio uses the one that is connected, which is the other agent's. In a shared Studio window never restart or stop a Play session you did not start. The links guide has the full rules.
 
 Stores are compressed (no grep): `f`/`bg`/`bb` read saved data, `q` a closed place, `l` Studio (`l` tables over 128 keys are cut). After a failure check state first.
 
