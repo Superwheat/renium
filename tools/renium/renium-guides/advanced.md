@@ -1,9 +1,11 @@
 # Studio lifecycle and place management
 
 ```powershell
+rbx status
 rbx ro
 rbx ro fixtures/Place.rbxl
 rbx sx --save
+rbx sx --terminate
 rbx sx --pid PID --terminate
 rbx pa <PLACE_ID> "Place Name" --game-id <GAME_ID> --alias main
 rbx pn <PLACE_ID> lobby

@@ -50,10 +50,11 @@ Creator Store search and Studio insertion/generation:
 ```powershell
 rbx as "wooden crate" --limit 5
 rbx ai ASSET_ID --parent Workspace --wait-job
-rbx gm "small wooden crate" --name GeneratedCrate --wait-job
+rbx gm "small wooden crate" --parent Workspace --name GeneratedCrate --wait-job
+rbx js JOB_ID --wait-seconds 30
 ```
 
-`--wait-job [SECONDS]` returns the result as soon as the job finishes (default and maximum 120 seconds). For parallel work omit the flag, then batch `js JOB_ID --wait-seconds 120` for running jobs. A failed or cancelled job reports a failure. Never submit the same generation again just to check progress.
+`--wait-job [SECONDS]` returns the result as soon as the job finishes (default and maximum 120 seconds). For parallel work omit the flag, then batch `js JOB_ID --wait-seconds 120` for running jobs. A failed or cancelled job reports a failure. If only the status check fails, the result keeps the job ID with `waitError`; continue with `js JOB_ID`. Never submit the same generation again just to check progress.
 
 `as --details` returns the store's full records (asset, creator, voting) including `hasScripts`; check them before inserting. Live Sync writes inserted assets to the project like any Studio edit: take what you need from inspection-only inserts and delete them in the same step.
 

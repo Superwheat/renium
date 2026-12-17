@@ -9,6 +9,7 @@ rbx l "return game.PlaceId"
 rbx l --server "return shared.RoundHandler.GameState"   # play server only; fails if none
 rbx l --edit "return workspace.Name"                     # Edit window even during Play
 rbx lc "return game.Players.LocalPlayer.Name" 1
+rbx wait 'shared.RoundHandler ~= nil' -t 30   # server; -p N for a client
 rbx wait --server 'shared.RoundHandler ~= nil' --result 'shared.RoundHandler.GameState' -t 30
 rbx wait -p 1 'game.Players.LocalPlayer.PlayerGui.Main.Visible' --shot ready.png
 rbx co --server --level error -n 20

@@ -15,6 +15,7 @@ A Play test is yours to set up. Put the game in the state the check needs instea
 One-client checks (UI, HUD, menus, a single car) use ordinary Play: `rbx play -s`. `--players N` launches a separate local server plus N client windows, which costs memory and GPU the owner notices; use it only for a test that needs several players, and `rbx play -x` it as soon as that test ends (`play -r` restarts a session as it was started, clients included). `--players 1` requires explicit `--mode play` when a separate server and one client are needed.
 
 ```powershell
+rbx status
 rbx test --push RoundHandler --at Workspace.Lobby.Pad --until 'shared.RoundHandler ~= nil' --server 'return shared.RoundHandler.GameState' --shot check.png   # push, restart Play, check, screenshot, surface errors, stop the new session
 rbx play -s                         # ordinary Play: one window
 rbx play -s --players 2             # local server and two clients
@@ -26,8 +27,10 @@ rbx play -s --client-until 'game.Players.LocalPlayer.PlayerGui.Main.Shop.Visible
 rbx play -r                         # restart after a code change (stops, then starts the same way)
 rbx play --add-players 2            # join churn: 2 more clients join the running test (8 max); returns their names
 rbx play --leave -p 2               # the server kicks client 2's player (PlayerRemoving fires) and closes its window
-rbx play -r --device "iPhone 16 Pro" --orientation landscape
+rbx play -r --device "iPhone 16 Pro" --orientation landscape   # change the device and restart in one step
+rbx cs --wait 30                    # block until a Studio is connected
 rbx play -x                         # stops Play and surfaces any server/client console errors automatically (silent when clean)
+rbx play --kill-orphans             # close test windows whose Edit window was closed or restarted
 ```
 
 Choose `test --push Main Shop` or `play -r --push Main Shop` after editing those files. Renium stops your previous test first, checks and pushes the selected sources, then launches. A refused push prevents a stale test. Bare `--push` sends all changes. Use `--device NAME` or `--device off` in the same command.

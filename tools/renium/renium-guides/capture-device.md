@@ -25,7 +25,7 @@ rbx re
 
 Render quality decides what a capture shows. `rbx gfx` reports Studio's edit and play levels (1-21, `0` = automatic) plus the in-game slider (1-10, read only). Before visual evidence of lighting, materials or effects, raise it: `rbx gfx max` for the Edit window, `rbx gfx max --player 1` for a client, or `rbx gfx set --play 21`. These are Studio-wide settings that persist after Studio closes, so run `rbx gfx restore` (with the same `--player`) once the capture is done; never leave an override behind. Leave quality alone when measuring performance unless the task asks for a specific level.
 
-`sc --camera-position -10,5,0 --look-at -20,0,0` accepts negative coordinates. `moved: false` means the view was not held (`--output-mode json` adds the requested and actual camera). Inspect the image itself. MCP returns text first, then captures that fit, including `wait --shot`. Open the saved file if too large. For a sequence, use `images:"last"` to see only the final capture or `images:"none"` to save only. `--studio` captures the Studio window, including its play view during ordinary Play.
+`sc --camera-position -10,5,0 --look-at -20,0,0` accepts negative coordinates. `moved: false` means the view was not held (`--output-mode json` adds the requested and actual camera). Inspect the image itself — through `rbx mcp`, screenshot steps (`sc`, `inp --shot`, `play --shot`, `test --shot`, `wait --shot`) return the captured image inline as an MCP image block after the text, so no separate file read is needed; a capture too large to inline is named with its saved path, open that file. For a sequence, use `images:"last"` to see only the final capture or `images:"none"` to save only. `--studio` captures the Studio window, including its play view during ordinary Play.
 
 Captures target one window, not the desktop.
 A viewport resized mid-recording is fitted into the original canvas; `resizedFrames` reports it.
@@ -74,7 +74,8 @@ rbx dev set "iPhone 16 Pro" --orientation portrait --scaling fit
 rbx dev stop
 ```
 
-For mobile layout in Edit, `dev set` returns the new state. Use `--details` for native dimensions and density. From Edit or your own running test, `play -r --device "iPhone 16 Pro" --orientation portrait --scaling fit` changes the device and starts Play in one step. Use `play -r --device off` to clear it.
+Use this for mobile layout, resolution, or safe areas. `dev set` and `dev stop` need Edit, not Play.
+`dev set` returns the state; use `dev status` later and `--details` only for native dimensions/density. From Edit or your own running test, `play -r --device "iPhone 16 Pro" --orientation portrait --scaling fit` changes the device and starts Play in one step. Use `play -r --device off` to clear it.
 Resource limits are separate: see the performance guide.
 
 ## Capture a specific GUI
