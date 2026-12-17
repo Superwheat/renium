@@ -4225,21 +4225,30 @@ fn package_action_result(
     serde_json::to_value(result).context("Could not encode package result")
 }
 
-/// How long a request made to look at Studio waits for the Edit gate before
-/// it answers that Studio is busy; pushes, syncs and waits keep queuing.
+/// Immediate probes never sit behind a capture or upload. Pushes, syncs
+/// and explicit waits still queue.
 fn admission_limit(operation: u16) -> Option<Duration> {
-    matches!(operation, op::LUAU | op::CONSOLE | op::SHOT | op::UI)
-        .then_some(Duration::from_secs(5))
+    matches!(operation, op::LUAU | op::CONSOLE | op::SHOT | op::UI).then_some(Duration::ZERO)
 }
 
-/// The busy answer of a request that waited for a gate: the holder of its
-/// Edit runtime's gate when it waited for that one, else the longest-running
-/// request older than the wait on the process-wide gate.
-fn busy_failure(
+fn request_runtime_gate<'a>(
+    bridge: &'a BridgeServer,
+    runtime_id: &str,
     operation: u16,
-    waited: Duration,
-    holder: Option<(&'static str, Duration)>,
-) -> automation::Failure {
+    lease: Option<&BridgeRequestLease>,
+) -> std::result::Result<RuntimeGateGuard<'a>, automation::Failure> {
+    bridge
+        .acquire_runtime_gate_within(
+            runtime_id,
+            operation_name(operation),
+            lease,
+            admission_limit(operation),
+        )
+        .map_err(|error| automation::Failure::new("cancelled", error.to_string(), false, "retry"))?
+        .ok_or_else(|| busy_failure(operation, bridge.runtime_gate_holder(runtime_id)))
+}
+
+fn busy_failure(operation: u16, holder: Option<(&'static str, Duration)>) -> automation::Failure {
     let name = match operation {
         op::LUAU => "l",
         op::CONSOLE => "co",
@@ -4247,32 +4256,21 @@ fn busy_failure(
         op::UI => "ui",
         _ => automation::opcode_by_id(operation).map_or("request", |opcode| opcode.name),
     };
-    // The blocker started before this request did; the request's own entry is
-    // the one that has run for about the waited time.
-    let active = crate::daemon::memory::active_requests();
-    let serving = holder.or_else(|| {
-        active
-            .iter()
-            .filter(|(_, age)| *age > waited + Duration::from_millis(300))
-            .max_by_key(|(_, age)| *age)
-            .copied()
-    });
-    let state = match serving {
+    let state = match holder {
         Some((running, age)) => format!("`{running}` has run for {}s", age.as_secs()),
-        None => "another request holds the Edit window".to_string(),
+        None => "another request holds this target".to_string(),
     };
     automation::Failure::new(
         "busy",
         format!(
-            "Studio is busy: {state}, and `rbx {name}` waited {}s for it. Studio operations run one at a time: retry when it finishes; `rbx status` shows the state",
-            waited.as_secs()
+            "Studio is busy: {state}. `rbx {name}` did not run. Retry when it finishes or use steps to run in order."
         ),
         true,
         "studios",
     )
     .detail(json!({
-        "operation": serving.map(|(running, _)| running),
-        "elapsedSeconds": serving.map(|(_, age)| age.as_secs()),
+        "operation": holder.map(|(running, _)| running),
+        "elapsedSeconds": holder.map(|(_, age)| age.as_secs()),
         "retryAfterMs": 1000,
     }))
 }
@@ -4994,7 +4992,6 @@ fn execute_gated(
     let cancelled = |error: anyhow::Error| {
         automation::Failure::new("cancelled", error.to_string(), false, "retry")
     };
-    let operation = operation_name(request.op);
     let queued = crate::daemon::memory::queue_request(
         automation::opcode_by_id(request.op).map_or("unknown", |operation| operation.name),
         request
@@ -5014,11 +5011,12 @@ fn execute_gated(
         // beside requests of other Studios: its Edit window is bound to its
         // thread, which keeps its selection and its play targets its own.
         Some(Some(PlayGate::Selector { gate, owner })) => Some(RequestGuard::Runtime {
-            _held: Some(
-                bridge
-                    .acquire_runtime_gate(&gate, operation, request_lease.map(Arc::as_ref))
-                    .map_err(cancelled)?,
-            ),
+            _held: Some(request_runtime_gate(
+                bridge,
+                &gate,
+                request.op,
+                request_lease.map(Arc::as_ref),
+            )?),
             _bound: None,
             _edit: owner.as_deref().map(bind_request_edit_runtime),
         }),
@@ -5031,15 +5029,12 @@ fn execute_gated(
             _held: if console_read {
                 None
             } else {
-                Some(
-                    bridge
-                        .acquire_runtime_gate(
-                            &runtime_id,
-                            operation,
-                            request_lease.map(Arc::as_ref),
-                        )
-                        .map_err(cancelled)?,
-                )
+                Some(request_runtime_gate(
+                    bridge,
+                    &runtime_id,
+                    request.op,
+                    request_lease.map(Arc::as_ref),
+                )?)
             },
             _bound: Some(crate::studio::bridge::bind_request_play_runtime(
                 target,
@@ -5194,8 +5189,7 @@ fn operation_name(operation: u16) -> &'static str {
 /// the process-wide gate holds nothing at all between its tries. A request that
 /// looks at Studio briefly holds the runtime's gate alone, with its Edit
 /// calls bound to that runtime, so it never waits behind another Studio's
-/// work and answers busy only when its own window is held past the admission
-/// limit.
+/// work and answers busy at once when its own window is held.
 fn edit_request_guard<'a>(
     request: &automation::Request,
     state: &automation::State,
@@ -5216,19 +5210,10 @@ fn edit_request_guard<'a>(
     let limit = admission_limit(request.op);
     let alone = runtime_id.is_some() && edit_runtime_gate_alone(request.op);
     let (runtime_gate, request_gate) = match runtime_id.as_deref() {
-        Some(runtime_id) if alone => {
-            let runtime = bridge
-                .acquire_runtime_gate_within(runtime_id, operation_name(request.op), lease, limit)
-                .map_err(cancelled)?
-                .ok_or_else(|| {
-                    busy_failure(
-                        request.op,
-                        limit.unwrap_or_default(),
-                        bridge.runtime_gate_holder(runtime_id),
-                    )
-                })?;
-            (Some(runtime), None)
-        }
+        Some(runtime_id) if alone => (
+            Some(request_runtime_gate(bridge, runtime_id, request.op, lease)?),
+            None,
+        ),
         Some(runtime_id) => {
             let (runtime, request) = bridge
                 .acquire_edit_gates(runtime_id, operation_name(request.op), lease)
@@ -5240,10 +5225,10 @@ fn edit_request_guard<'a>(
                 (Some(lease), limit) => bridge
                     .acquire_request_gate_for_lease_within(lease, limit)
                     .map_err(cancelled)?
-                    .ok_or_else(|| busy_failure(request.op, limit.unwrap_or_default(), None))?,
+                    .ok_or_else(|| busy_failure(request.op, None))?,
                 (None, Some(limit)) => bridge
                     .acquire_request_gate_within(limit)
-                    .ok_or_else(|| busy_failure(request.op, limit, None))?,
+                    .ok_or_else(|| busy_failure(request.op, None))?,
                 (None, None) => bridge.acquire_request_gate(),
             };
             (None, Some(request))
@@ -6586,6 +6571,28 @@ mod tests {
             contexts.push(bound.r.unwrap()["id"].as_u64().unwrap());
         }
         let (a, b) = (contexts[0], contexts[1]);
+        for holder in ["shot", "image-upload"] {
+            let _capture = bridge.try_acquire_runtime_gate("slow-a", holder).unwrap();
+            let started = Instant::now();
+            let response = automation_parse_response_with_lease(
+                &signed_fixture_request(
+                    &state,
+                    json!({"v":1, "id":939, "op":op::SHOT, "cx":a, "p":{"studio":true}}),
+                ),
+                &state,
+                &bridge,
+                0.1,
+                None,
+            );
+            let failure = response.e.unwrap();
+            assert_eq!(failure.c, "busy");
+            assert!(
+                failure.m.contains(holder) && failure.m.contains("Retry"),
+                "{}",
+                failure.m
+            );
+            assert!(started.elapsed() < Duration::from_secs(1));
+        }
         let slow = {
             let (bridge, state) = (Arc::clone(&bridge), Arc::clone(&state));
             std::thread::spawn(move || {

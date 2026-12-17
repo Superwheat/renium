@@ -1445,19 +1445,6 @@ impl BridgeServer {
         None
     }
 
-    // Requests to one runtime run one after another. Different runtimes
-    // proceed concurrently.
-    pub(crate) fn acquire_runtime_gate(
-        &self,
-        runtime_id: &str,
-        operation: &'static str,
-        lease: Option<&BridgeRequestLease>,
-    ) -> Result<RuntimeGateGuard<'_>> {
-        Ok(self
-            .acquire_runtime_gate_within(runtime_id, operation, lease, None)?
-            .expect("an unlimited gate wait yields the gate"))
-    }
-
     /// One runtime's gate, or Ok(None) when another request keeps it past
     /// `limit` (no limit always yields the guard); a cancelled lease is an error.
     pub(crate) fn acquire_runtime_gate_within(
