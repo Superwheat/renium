@@ -9,7 +9,7 @@
 
 # Full two-way sync and Studio automation.
 
-_Put a whole Roblox place in Git, down to the properties Studio locks. Edit it with Studio closed. Let your AI agent open, drive, and close Studio in the background._
+_Your AI agent can do everything in Studio, and what Studio can’t: locked properties, offline edits, Git._
 
 **40% faster** and **2.2× more token efficient** than the default Roblox Studio MCP in [real game tasks](#built-for-ai-agents-and-efficient-playtests).
 
@@ -92,13 +92,14 @@ rbx play -x --errors
 
 </div>
 
-Renium gives agents **one MCP tool** and the whole place as local files. Roblox’s Studio MCP (50 tools in Studio 0.751) edits an open Studio window. Renium also does what it can’t:
+Roblox’s Studio MCP (50 tools in Studio 0.751) works only inside an open Studio window. Renium gives agents **one MCP tool** for the whole job, from place files to playtests to publishing, including everything Studio MCP can’t do:
 
+- **Keeps the whole place in Git**, down to locked data: `MeshId`, `CollisionFidelity`, Terrain voxels, unions, and collision hulls.
 - **Works with Studio closed.** Import, search, edit, and build a saved `.rbxl` with no Studio running.
 - **Starts and closes Studio itself**, in the background, including the startup dialogs.
-- **Reads and writes locked data**: `MeshId`, `CollisionFidelity`, Terrain voxels, unions, and collision hulls.
-- **Keeps the place in Git.** Pull, push, diff, and merge instead of direct edits only.
+- **Runs multiplayer tests in one command**, with Luau and input on each client. Studio MCP has no tool for it.
 - **Sends touch, gamepad, and drag input** without taking focus. Studio MCP sends keyboard and mouse.
+- **Records Edit and Play at 60 FPS** with game audio while your speakers stay muted. Studio MCP records playtests only.
 - **Stops runaway Luau.** Studio MCP’s `execute_luau` freezes Studio until the code yields.
 - **Searches without caps.** Studio MCP stops at 50 grep matches, 10 script results, and 200 tree rows.
 
@@ -133,8 +134,8 @@ Scripts stay in plain `.luau` files. Renium packs the rest of the place into com
 | Whole-place sync (202k instances) | ✅ 2.27 s pull, 7.39 s push | ❌ Out of memory live; offline `.rbxl` only | ❌ Out of memory | ⚠️ ~129 instances/s | ❌ |
 | Project size (202k instances) | ✅ 27.45 MB | ⚠️ 153 MB across 10,463 files | ❌ Export failed | ⚠️ 367 MB packed | ❌ |
 | Offline `.rbxl` import & build | ✅ 1.34 s, 1.30 s | ⚠️ 9.9 s, 4.0 s on a renamed copy | ❌ Build failed | ❌ | ❌ Needs Studio open |
-| Touch, gamepad & drag input in the background | ✅ Keeps focus on your work | ❌ | ❌ | ❌ | ⚠️ Keyboard & mouse only |
-| 60 FPS video with game audio while muted | ✅ Windows, Edit & Play | ❌ | ❌ | ❌ | ⚠️ Playtest video only |
+| Touch, gamepad & drag input in the background | ✅ Keeps focus on your work | ❌ | ❌ | ❌ | ⚠️ Keyboard, mouse & nav only |
+| 60 FPS video with game audio while muted | ✅ Windows, Edit & Play | ❌ | ❌ | ❌ | ⚠️ Playtest video only; no audio control |
 | Multiplayer playtests & per-client Luau | ✅ One command | ❌ | ❌ | ⚠️ Console only | ⚠️ No tool; scripted through Luau |
 
 Studio MCP column: Studio 0.751, December 2026.
