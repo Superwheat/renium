@@ -1253,6 +1253,13 @@ fn close_studio_by_pid(
             )
         };
         let affected = state.contexts_for_runtime(&studio.runtime_id);
+        // The requesting context only names a project. Cancel a discarded
+        // window's pending import by its own runtime, never by that project.
+        if local_action == Some("terminate")
+            && let Some(target) = affected.first()
+        {
+            automation::reconcile::import_settle::yield_to_close(target, true, None)?;
+        }
         if !affected.is_empty() {
             let stop = crate::app::profile::span("close Studio: stop Live Sync");
             for affected_context in &affected {
@@ -2759,9 +2766,11 @@ fn automation_dispatch_managed(
     reviewed: bool,
 ) -> std::result::Result<Value, automation::Failure> {
     #[cfg(any(windows, target_os = "macos"))]
-    if let Some(result) =
-        automation::reconcile::import_settle::before_request(context, bridge, operation, parameters)
-            .map_err(automation_failure)?
+    if !is_pid_studio_close(operation, parameters)
+        && let Some(result) = automation::reconcile::import_settle::before_request(
+            context, bridge, operation, parameters,
+        )
+        .map_err(automation_failure)?
     {
         return Ok(result);
     }
@@ -4576,7 +4585,7 @@ fn automation_execute_request_inner(
                 bound_context::resolve(state, bridge, context_id)?
             };
             #[cfg(any(windows, target_os = "macos"))]
-            if !is_studio_review_decision(request) {
+            if !is_studio_review_decision(request) && !pid_close_request(request, state) {
                 automation::reconcile::import_settle::wait(&context, bridge)
                     .map_err(automation_failure)?;
             }
@@ -4970,6 +4979,7 @@ fn execute_gated(
 ) -> std::result::Result<Value, automation::Failure> {
     #[cfg(any(windows, target_os = "macos"))]
     if !is_studio_review_decision(request)
+        && !pid_close_request(request, state)
         && let Some(context) = request.cx.and_then(|id| state.context(id))
     {
         let _settle = crate::app::profile::span("wait for an import to settle");
@@ -6237,6 +6247,24 @@ mod tests {
         let (done, answer) = std::sync::mpsc::channel();
         let worker = Arc::clone(&studios);
         let task = std::thread::spawn(move || {
+            // The PID is deliberately out of range so no process can be
+            // closed. Its refusal must not wait on this project's import.
+            let review =
+                worker
+                    .state
+                    .prepare_review(&context, op::STUDIO_CLOSE, json!({"pid":u64::MAX}));
+            let close = automation_parse_response_with_lease(
+                &crate::automation::authorization::signed_fixture_request(
+                    &worker.state,
+                    json!({"v":1,"id":899,"op":op::REVIEW_APPLY,"cx":worker.a,
+                        "p":{"reviewId":review}}),
+                ),
+                &worker.state,
+                &worker.bridge,
+                0.1,
+                None,
+            );
+            assert!(close.e.unwrap().m.contains("Studio pid out of range"));
             for decision in ["apply", "skip"] {
                 let response = automation_parse_response_with_lease(
                     &crate::automation::authorization::signed_fixture_request(
