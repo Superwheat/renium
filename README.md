@@ -9,7 +9,7 @@
 
 # Full two-way sync and Studio automation.
 
-_Sync entire Roblox places, run multiplayer tests in the background, and give your AI agent control of Studio._
+_Put a whole Roblox place in Git, down to the properties Studio locks. Edit it with Studio closed. Let your AI agent open, drive, and close Studio in the background._
 
 **40% faster** and **2.2× more token efficient** than the default Roblox Studio MCP in [real game tasks](#built-for-ai-agents-and-efficient-playtests).
 
@@ -74,11 +74,11 @@ Offline times are medians of four imports and twelve builds with Renium 0.6.18. 
 <div align="left">
 
 ```bash
-# Open a published place in the background and pull it into the project
+# Launch Studio in the background and pull a published place into local files
 rbx so 1234567890
 rbx pl
 
-# Push the edited shop script and change a locked mesh property
+# Push an edited script and write a locked mesh property
 rbx ps src/ServerScriptService/ShopHandler.server.luau
 rbx bs Workspace BossMesh -p 'MeshId="rbxassetid://1818"' --push
 
@@ -92,7 +92,15 @@ rbx play -x --errors
 
 </div>
 
-Renium gives agents **one MCP tool** to edit scripts, run playtests, click through menus, capture screenshots, and check errors in a single call.
+Renium gives agents **one MCP tool** and the whole place as local files. Roblox’s Studio MCP (50 tools in Studio 0.751) edits an open Studio window. Renium also does what it can’t:
+
+- **Works with Studio closed.** Import, search, edit, and build a saved `.rbxl` with no Studio running.
+- **Starts and closes Studio itself**, in the background, including the startup dialogs.
+- **Reads and writes locked data**: `MeshId`, `CollisionFidelity`, Terrain voxels, unions, and collision hulls.
+- **Keeps the place in Git.** Pull, push, diff, and merge instead of direct edits only.
+- **Sends touch, gamepad, and drag input** without taking focus. Studio MCP sends keyboard and mouse.
+- **Stops runaway Luau.** Studio MCP’s `execute_luau` freezes Studio until the code yields.
+- **Searches without caps.** Studio MCP stops at 50 grep matches, 10 script results, and 200 tree rows.
 
 In our November 2026 benchmark, agents using Renium completed all 12 tasks. Across the 11 tasks both tools finished, Renium took **26.6 minutes** and used **154k tokens**, compared with **44.4 minutes** and **340k tokens** for Studio MCP.
 
@@ -119,16 +127,17 @@ Scripts stay in plain `.luau` files. Renium packs the rest of the place into com
 
 | Capability | Renium | Rojo | Argon | Azul | Studio MCP |
 |---|---|---|---|---|---|
-| Sync direction | ✅ Two-way + merge | ⚠️ Files → Studio; experimental two-way for edits | ✅ Two-way | ✅ Two-way | ❌ Direct edits only |
+| Sync to local files & Git | ✅ Two-way + merge | ⚠️ Files → Studio; experimental two-way for edits | ✅ Two-way | ✅ Two-way | ❌ Direct edits only |
 | Locked properties (`MeshId`, `CollisionFidelity`) | ✅ Read & write | ❌ | ❌ | ❌ | ❌ |
 | Terrain voxels, collision hulls & unions | ✅ Full two-way | ❌ | ⚠️ Partial | ❌ | ❌ |
 | Whole-place sync (202k instances) | ✅ 2.27 s pull, 7.39 s push | ❌ Out of memory live; offline `.rbxl` only | ❌ Out of memory | ⚠️ ~129 instances/s | ❌ |
 | Project size (202k instances) | ✅ 27.45 MB | ⚠️ 153 MB across 10,463 files | ❌ Export failed | ⚠️ 367 MB packed | ❌ |
-| Multiplayer playtests & per-client Luau | ✅ | ❌ | ❌ | ⚠️ Console only | ⚠️ Single-session |
-| Background input (drags, touch, gamepad) | ✅ Keeps focus on your work | ❌ | ❌ | ❌ | ⚠️ Basic |
-| 60 FPS video with game audio while muted | ✅ Windows | ❌ | ❌ | ❌ | ❌ |
-| Background Studio FPS unlock (up to 240 FPS) | ✅ Windows | ❌ | ❌ | ❌ | ❌ |
-| Signed-in Roblox APIs & native `publish --as` | ✅ No API key | ❌ | ❌ | ❌ | ❌ |
+| Offline `.rbxl` import & build | ✅ 1.34 s, 1.30 s | ⚠️ 9.9 s, 4.0 s on a renamed copy | ❌ Build failed | ❌ | ❌ Needs Studio open |
+| Touch, gamepad & drag input in the background | ✅ Keeps focus on your work | ❌ | ❌ | ❌ | ⚠️ Keyboard & mouse only |
+| 60 FPS video with game audio while muted | ✅ Windows, Edit & Play | ❌ | ❌ | ❌ | ⚠️ Playtest video only |
+| Multiplayer playtests & per-client Luau | ✅ One command | ❌ | ❌ | ⚠️ Console only | ⚠️ No tool; scripted through Luau |
+
+Studio MCP column: Studio 0.751, December 2026.
 
 ---
 
@@ -136,9 +145,10 @@ Scripts stay in plain `.luau` files. Renium packs the rest of the place into com
 
 - **Locked properties and geometry.** Edit `MeshPart.MeshId` and `CollisionFidelity`, and sync Terrain voxels, unions, and collision hulls.
 - **Two-way merging.** Renium merges independent changes automatically. If Studio and your editor change the same value differently, you get a diff to resolve.
-- **Studio windows.** Open, reopen, save, and close places in the background. Renium handles common startup dialogs without taking focus.
-- **Multiplayer tests.** Start a local server and multiple clients. Run Luau on any client, inspect its console, and test mouse, touch, or gamepad input.
-- **Recording on Windows.** Capture 60 FPS H.264 video with game audio while `rbx audio mute` keeps your speakers quiet. Use `rbx fps unlock` to run Studio at up to 240 FPS in the background.
+- **Offline `.rbxl` workflows.** Import, build, search, diff, and edit saved place data with Studio closed.
+- **Studio lifecycle.** Launch, reopen, save, and close Studio windows in the background, with no window open beforehand. Renium handles common startup dialogs without taking focus.
+- **Multiplayer tests and input.** Start a local server and multiple clients, run Luau on any client, inspect its console, and send mouse, drag, touch, or gamepad input without taking focus.
+- **Recording and audio on Windows.** Capture 60 FPS H.264 video in Edit or Play with game audio while `rbx audio mute` keeps your speakers quiet. Use `rbx fps unlock` to keep unfocused Studio windows running up to 240 FPS.
 - **Roblox account access.** Upload images with `rbx iu`, browse creator inventory, and publish with `rbx publish --as <PLACE_ID>` using your Studio session.
 - **Luau watchdog.** Renium gives Studio time to respond during long Edit commands and stops runaway loops, including those in modules loaded with `require()`.
 - **AI agent setup.** The installer detects Claude Code, Codex, Cursor, Windsurf, Gemini CLI, and OpenCode. `rbx init` adds a short `RENIUM.md` and topic guides to your project.
