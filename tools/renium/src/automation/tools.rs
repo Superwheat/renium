@@ -166,6 +166,12 @@ fn creator_command(
             bridge,
         )?;
     }
+    if result["status"] == "running"
+        && wait_job.is_some_and(|wait| wait > 0.0)
+        && let Some(id) = result["jobId"].as_str()
+    {
+        result["next"] = json!(format!("rbx js {id} --wait-seconds 120"));
+    }
     if matches!(result["status"].as_str(), Some("failed" | "cancelled")) {
         result["ok"] = json!(false);
         print_json_output(&result, false)?;
@@ -1981,6 +1987,27 @@ mod tests {
     use serde_json::json;
 
     use super::{script_grep_at, script_hits_text};
+
+    #[test]
+    fn waiting_for_a_creator_job_reports_its_failure_without_resubmitting() {
+        use crate::app::output::{CaptureMode, capture_output};
+        use crate::automation::op;
+        crate::daemon::TEST_DAEMON.set(Some(|operation, params| match operation {
+            op::GENERATE_MODEL => json!({"ok":true,"status":"running","jobId":"one"}),
+            op::JOB_STATUS => {
+                assert_eq!(params["jobId"], "one");
+                assert_eq!(params["waitSeconds"], 12.0);
+                json!({"ok":true,"status":"failed","error":"generation failed"})
+            }
+            _ => panic!("unexpected operation {operation}"),
+        }));
+        let (result, output, _) = capture_output(CaptureMode::Structured, || {
+            super::creator_command(op::GENERATE_MODEL, None, json!({}), None, Some(12.))
+        });
+        crate::daemon::TEST_DAEMON.set(None);
+        assert!(result.is_err());
+        assert_eq!(output.unwrap()["ok"], false);
+    }
 
     #[test]
     fn only_a_read_can_select_a_duplicate_by_function() {

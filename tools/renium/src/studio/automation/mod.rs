@@ -3024,7 +3024,7 @@ pub(crate) fn start_stop_play_result(
         return restart_play_result(args, bridge, wait);
     }
     if let Some(count) = args.add_players {
-        return add_test_players_result(bridge, count, args.bridge.wait_seconds);
+        return add_test_players_result(bridge, count, wait);
     }
     if let Some(index) = args.players.filter(|_| args.leave) {
         return leave_test_result(bridge, index, args.bridge.wait_seconds);
@@ -3088,20 +3088,15 @@ fn runtime_ids(clients: &[Value]) -> HashSet<String> {
         .collect()
 }
 
-fn added_clients_deadline(started: Instant, last_progress: Instant) -> Instant {
-    (last_progress + Duration::from_secs(30)).min(started + Duration::from_secs(120))
-}
-
-fn add_test_players_result(bridge: &BridgeServer, count: u32, wait_seconds: f64) -> Result<Value> {
-    if bridge
-        .wait_for_target(wait_seconds, BridgeTarget::Server)
-        .is_err()
-    {
-        bail!("No play test is running; start one with rbx play -s -p N, then add players");
-    }
+fn add_test_players_result(bridge: &BridgeServer, count: u32, wait: PollWait<'_>) -> Result<Value> {
     let server = bridge
-        .runtime_pin_for_selector(BridgeTarget::Server, None)?
+        .runtime_pin_for_selector(BridgeTarget::Server, None)
+        .context("Adding clients needs a running test. Start it with rbx play -s -p N")?
         .runtime_id;
+    let edit = bridge.runtime_pin_for_selector(BridgeTarget::Edit, None)?;
+    let mut watch = LaunchWatch::new(bridge, &edit.runtime_id);
+    #[cfg(windows)]
+    let _child_guard = watch.protect_children();
     let before = runtime_ids(&session_play_clients(bridge, &server));
     let requested = bridge.call_for_runtime_with_timeout(
         "startStopPlay",
@@ -3140,18 +3135,30 @@ fn add_test_players_result(bridge: &BridgeServer, count: u32, wait_seconds: f64)
                 "clients": server_player_names(bridge, &server).map_or(clients.len(), |names| names.len()),
             }));
         }
-        if added.len() != last_seen {
+        if added.len() > last_seen {
             last_seen = added.len();
             last_progress = Instant::now();
+            watch.begun = true;
         }
-        if Instant::now() >= added_clients_deadline(started, last_progress) {
+        // An added client can be loading before its bridge exists. Check
+        // once at the old deadline and give a real launch the usual time.
+        let check_launch = !watch.begun && started.elapsed() >= MULTI_START_SIGN_TIMEOUT;
+        if check_launch {
+            watch.observe(None, &[]);
+        }
+        if (check_launch && !watch.begun)
+            || Instant::now() >= multiplayer_start_deadline(started, last_progress)
+        {
+            let players = server_player_names(bridge, &server)?;
+            let expected = before.len() + count as usize;
             bail!(
-                "Studio accepted --add-players {count}, but {} new client(s) connected in {} s; the rest may still be joining (rbx cs lists them)",
-                added.len(),
+                "Studio accepted --add-players {count}. {}/{} new clients connected in {}s. Server players: {players:?}. Check joins with rbx wait --server '#game.Players:GetPlayers() >= {expected}' before adding any more.",
+                names.len(),
+                count,
                 started.elapsed().as_secs()
             );
         }
-        thread::sleep(Duration::from_millis(250));
+        wait(Duration::from_millis(250));
     }
 }
 
@@ -3851,15 +3858,27 @@ fn studio_child_pids(edit_pid: u32) -> HashSet<u32> {
 }
 
 impl LaunchWatch {
-    fn new(bridge: &BridgeServer, launch: &TestLaunch) -> Self {
+    fn new(bridge: &BridgeServer, edit_runtime_id: &str) -> Self {
         let edit_pid = bridge
-            .studio_pid_for_runtime(BridgeTarget::Edit, &launch.edit_runtime_id)
+            .studio_pid_for_runtime(BridgeTarget::Edit, edit_runtime_id)
             .ok();
         Self {
             edit_pid,
             baseline: edit_pid.map(studio_child_pids).unwrap_or_default(),
             begun: false,
         }
+    }
+
+    #[cfg(windows)]
+    fn protect_children(
+        &self,
+    ) -> Option<crate::project::workflows::windows_launch::ChildLaunchGuard> {
+        self.edit_pid.map(|pid| {
+            crate::project::workflows::windows_launch::watch_and_protect_children(
+                pid,
+                self.baseline.clone(),
+            )
+        })
     }
 
     fn observe(&mut self, status: Option<&Value>, clients: &[Value]) {
@@ -3958,17 +3977,9 @@ fn launch_play_session(
     plan: PlayLaunchPlan,
     wait: PollWait<'_>,
 ) -> Result<LaunchOutcome> {
-    let mut watch = LaunchWatch::new(bridge, launch);
+    let mut watch = LaunchWatch::new(bridge, &launch.edit_runtime_id);
     #[cfg(windows)]
-    let _child_guard = matches!(plan, PlayLaunchPlan::Multi(_))
-        .then_some(watch.edit_pid)
-        .flatten()
-        .map(|edit_pid| {
-            crate::project::workflows::windows_launch::watch_and_protect_children(
-                edit_pid,
-                watch.baseline.clone(),
-            )
-        });
+    let _child_guard = matches!(plan, PlayLaunchPlan::Multi(_)).then(|| watch.protect_children());
     let start_result = bridge.call_for_runtime_with_timeout(
         "startStopPlay",
         plan.request(&launch.nonce),
