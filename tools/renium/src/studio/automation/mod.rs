@@ -1551,17 +1551,13 @@ pub(crate) fn start_stop_play_command(args: StartStopPlayArgs) -> Result<()> {
     } else {
         op::PLAY_START
     };
-    // A device check needs a client, even if the previous test was Run.
-    let mode = args
-        .mode
-        .as_deref()
-        .or(args.device.is_some().then_some("play"));
     let parameters = json!({
         "players": args.players,
         "addPlayers": args.add_players,
         "leave": args.leave,
         "ownedLaunch":args.owned_launch,
-        "mode": mode,
+        "mode": args.mode,
+        "device": args.device,
         "restart": args.restart,
         "bridgeWaitSeconds": args.bridge.wait_seconds,
         "bridgePorts": args.bridge.ports,
@@ -4100,6 +4096,8 @@ fn restart_plan(
         return (plan, None);
     }
     match previous {
+        // Device checks need a client. Keep an existing multiplayer count.
+        Some(PlayLaunchPlan::Run) if args.device.is_some() => (PlayLaunchPlan::Play, None),
         Some(plan) => (plan, None),
         None if running => (PlayLaunchPlan::Play, Some(RESTART_OUTSIDE_RENIUM)),
         None => (PlayLaunchPlan::Play, Some(RESTART_NOTHING_KNOWN)),
@@ -6824,6 +6822,9 @@ mod play_state_tests {
             [PathBuf::from("A"), PathBuf::from("B")]
         );
         assert!(args.restart && args.stop_after);
+        use PlayLaunchPlan::{Multi, Play, Run};
+        assert_eq!(restart_plan(&args, Some(Run), false).0, Play);
+        assert_eq!(restart_plan(&args, Some(Multi(2)), false).0, Multi(2));
         let all = crate::cli::TestPlayArgs::try_parse_from(["test", "--push"]).unwrap();
         assert_eq!(all.push, Some(Vec::new()));
     }

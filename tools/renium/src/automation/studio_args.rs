@@ -207,7 +207,7 @@ pub(super) fn play(operation: u16, parameters: &Value) -> Result<StartStopPlayAr
         at: None,
         stop_after: false,
         errors: false,
-        device: None,
+        device: string(object, "device"),
         orientation: None,
         scaling_mode: None,
         // The CLI waits for the players; the daemon only starts the session.
