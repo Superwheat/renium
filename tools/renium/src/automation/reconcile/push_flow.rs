@@ -2749,7 +2749,9 @@ pub(crate) fn push_project(
             &studio,
         )?
     } else {
-        apply_snapshot_paths(&stage.project_root, &mutation_paths, &project)?;
+        let mut staged_paths = mutation_paths.clone();
+        staged_paths.extend(supporting_settings_scopes(context, &mutation_paths)?);
+        apply_snapshot_paths(&stage.project_root, &staged_paths, &project)?;
         None
     };
     let (prepared_documents, mut prepared_verification) =

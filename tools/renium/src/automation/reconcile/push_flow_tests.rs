@@ -3152,6 +3152,49 @@ fn imported_large_store_keeps_retained_previous_and_catches_unchanged_missing_fi
 }
 
 #[test]
+fn bare_push_uses_the_unchanged_store_for_script_edits() -> Result<()> {
+    use crate::tests::support::settings_instance;
+
+    let fixture = Fixture::new()?;
+    let root = Path::new(&fixture.context.root);
+    let store = root.join("instances/ReplicatedStorage.renium");
+    let mut document = SettingsBytecode::read_file(&store)?;
+    document.instances.push(settings_instance(
+        "original",
+        "Main",
+        "ModuleScript",
+        Some(0),
+    ));
+    document.write_file(&store)?;
+    let script = root.join("src/ReplicatedStorage/Main.luau");
+    fs::write(&script, "return 1")?;
+    replace_capture(capture_snapshot(root, &["src".into(), "instances".into()])?);
+    fs::write(script, "return 2")?;
+    MUTATION.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(|_, input| {
+            let changes = crate::editor::sync::collect_editor_changes(input.args)?;
+            assert!(changes.settings_writes.is_empty());
+            assert_eq!(changes.source_changes.len(), 1);
+            let source = &changes.source_changes[0];
+            assert_eq!(source.settings_id.as_deref(), Some("original"));
+            assert_eq!(source.source.as_deref(), Some("return 2"));
+            Ok(StagedPushResult {
+                generated: ProjectSnapshot::default(),
+                summary: Map::from_iter([("heldForReview".into(), json!(true))]),
+            })
+        }));
+    });
+    let response = push_project_replacement(
+        &fixture.context,
+        fixture.bridge.as_ref().unwrap(),
+        std::slice::from_ref(&fixture.service),
+        fixture.push_args(),
+    )?;
+    assert_eq!(response["heldForReview"], true);
+    Ok(())
+}
+
+#[test]
 fn staged_push_keeps_undo_only_if_the_mutation_may_have_started() -> Result<()> {
     for result in ["held", "skipped", "preflight", "unknown outcome"] {
         let fixture = Fixture::new()?;
