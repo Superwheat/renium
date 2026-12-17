@@ -15,8 +15,7 @@ A Play test is yours to set up. Put the game in the state the check needs instea
 One-client checks (UI, HUD, menus, a single car) use ordinary Play: `rbx play -s`. `--players N` launches a separate local server plus N client windows, which costs memory and GPU the owner notices; use it only for a test that needs several players, and `rbx play -x` it as soon as that test ends (`play -r` restarts a session as it was started, clients included). `--players 1` requires explicit `--mode play` when a separate server and one client are needed.
 
 ```powershell
-rbx status
-rbx test --push --at Workspace.Lobby.Pad --until 'shared.RoundHandler ~= nil' --server 'return shared.RoundHandler.GameState' --shot check.png   # push, restart Play, check, screenshot, surface errors, stop the new session
+rbx test --push RoundHandler --at Workspace.Lobby.Pad --until 'shared.RoundHandler ~= nil' --server 'return shared.RoundHandler.GameState' --shot check.png   # push, restart Play, check, screenshot, surface errors, stop the new session
 rbx play -s                         # ordinary Play: one window
 rbx play -s --players 2             # local server and two clients
 rbx play -s --players 2 --until 'shared.RoundHandler ~= nil'   # wait for the game to load, then set the state the check needs
@@ -27,12 +26,15 @@ rbx play -s --client-until 'game.Players.LocalPlayer.PlayerGui.Main.Shop.Visible
 rbx play -r                         # restart after a code change (stops, then starts the same way)
 rbx play --add-players 2            # join churn: 2 more clients join the running test (8 max); returns their names
 rbx play --leave -p 2               # the server kicks client 2's player (PlayerRemoving fires) and closes its window
-rbx cs --wait 30                    # block until a Studio is connected
+rbx play -r --device "iPhone 16 Pro" --orientation landscape
 rbx play -x                         # stops Play and surfaces any server/client console errors automatically (silent when clean)
-rbx play --kill-orphans             # close test windows whose Edit window was closed or restarted
 ```
 
-`rbx test` is the one-shot playtest wrapper: it starts Play (restarting when `--push` or `-r` is given), waits on `--until` / `--client-until` / `--until-console`, evaluates `--server` / `--client` chunks, captures `--shot` (returned inline as an image via `rbx mcp`), surfaces server and client console errors with local `.luau` source lines (`-> file:line | code`), and stops a session it started even if a wait fails. Use `--keep-open` to leave that session running. If Play is already running, `rbx test --until EXPR` reuses it and reports `alreadyRunning:true` and `stopped:false`. Use `--push` or `-r` only if the running session is yours. `rbx play -x` and `rbx play --stop-after` also collect console errors automatically before stopping (omitting them when there are none; `--errors` prints empty sections too).
+Choose `test --push Main Shop` or `play -r --push Main Shop` after editing those files. Renium stops your previous test first, checks and pushes the selected sources, then launches. A refused push prevents a stale test. Bare `--push` sends all changes. Use `--device NAME` or `--device off` in the same command.
+
+A start already handles dropped launches and stale test windows for this place. Follow its specific remedy on timeout. Reserve `--kill-orphans` for confirmed orphaned test processes of your own place. A failed game condition includes its last observation. Correct that condition or inspect the running session before starting again.
+
+`rbx test` runs one check. It starts Play (restarting when `--push` or `-r` is given), waits on `--until` / `--client-until` / `--until-console`, evaluates `--server` / `--client` chunks, captures `--shot` (returned inline as an image via `rbx mcp`), surfaces server and client console errors with local `.luau` source lines (`-> file:line | code`), and stops a session it started even if a wait fails. Use `--keep-open` to leave that session running. If Play is already running, `rbx test --until EXPR` reuses it and reports `alreadyRunning:true` and `stopped:false`. Use `--push` or `-r` only if the running session is yours. `rbx play -x` and `rbx play --stop-after` also collect console errors automatically before stopping (omitting them when there are none; `--errors` prints empty sections too).
 
 Across add/leave cycles the play server's `Stats.InstanceCount` grows by about 300 per cycle while `#game:GetDescendants()` and memory stay flat (measured over three cycles): those are engine-side objects outside the DataModel that Studio's test server keeps per client that ever connected, not a game leak. Judge leaks by DataModel counts and `rbx perf heap`, not by InstanceCount.
 

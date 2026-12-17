@@ -140,6 +140,15 @@ pub(crate) fn execute_luau_command(mut args: ExecuteLuauArgs) -> Result<()> {
         }
         result => result?,
     };
+    if compact
+        && args.edit
+        && args.code.as_ref().is_some_and(|code| code.len() >= 8192)
+        && result.get("hint").is_none()
+    {
+        result["hint"] = json!(
+            "Edited scripts? Use `rbx test --push FILE... --until EXPR` or `rbx ps FILE...` to send just those files. For reusable code use `l --edit -f FILE`."
+        );
+    }
     if args.timeout.is_none()
         && timeout > DEFAULT_LUAU_TIMEOUT_SECONDS
         && let Some(map) = result.as_object_mut()
@@ -1542,12 +1551,17 @@ pub(crate) fn start_stop_play_command(args: StartStopPlayArgs) -> Result<()> {
     } else {
         op::PLAY_START
     };
+    // A device check needs a client, even if the previous test was Run.
+    let mode = args
+        .mode
+        .as_deref()
+        .or(args.device.is_some().then_some("play"));
     let parameters = json!({
         "players": args.players,
         "addPlayers": args.add_players,
         "leave": args.leave,
         "ownedLaunch":args.owned_launch,
-        "mode": args.mode,
+        "mode": mode,
         "restart": args.restart,
         "bridgeWaitSeconds": args.bridge.wait_seconds,
         "bridgePorts": args.bridge.ports,
@@ -1560,7 +1574,7 @@ pub(crate) fn start_stop_play_command(args: StartStopPlayArgs) -> Result<()> {
         "bridgePorts": args.bridge.ports,
     });
     let pre_stop_errors = args.stop.then(|| play_errors_to_report(&args)).flatten();
-    let push_summary = push_before_play(&args)?;
+    let push_summary;
     let mut torn_down = json!({});
     if args.stop {
         finish_fixture(fixture.as_ref(), &args, &mut torn_down);
@@ -1572,12 +1586,9 @@ pub(crate) fn start_stop_play_command(args: StartStopPlayArgs) -> Result<()> {
         // letting Live Sync settle makes the restarted session run them.
         // A stop with nothing running answers with the Edit window's status;
         // only a session that was stopped counts as restarted.
-        let stopped = daemon_control_request(op::PLAY_STOP, None, stop_parameters.clone(), false)
-            .map(|stop| {
-                stop.get("ok") == Some(&Value::Bool(true))
-                    && stop.get("action") == Some(&json!("stop"))
-            })
-            .unwrap_or(false);
+        let stopped = daemon_control_request(op::PLAY_STOP, None, stop_parameters.clone(), false)?;
+        let stopped = stopped["ok"] == true && stopped["action"] == "stop";
+        push_summary = push_before_play(&args)?;
         let settled = settle_live_sync_before_restart(&args);
         device_result = apply_play_device(&args)?;
         let mut result = daemon_control_request(operation, None, parameters, false)?;
@@ -1589,6 +1600,7 @@ pub(crate) fn start_stop_play_command(args: StartStopPlayArgs) -> Result<()> {
         }
         result
     } else {
+        push_summary = push_before_play(&args)?;
         if !args.stop && args.add_players.is_none() && !args.leave {
             device_result = apply_play_device(&args)?;
         }
@@ -1719,16 +1731,29 @@ fn check_play_start(
 }
 
 fn push_before_play(args: &StartStopPlayArgs) -> Result<Option<Value>> {
-    if !args.push || args.stop {
+    let Some(paths) = &args.push else {
         return Ok(None);
-    }
+    };
     let mut push_args = crate::cli::PushEditorChangesArgs::new(
         crate::cli::ProjectSourceArgs::current(),
         args.bridge.clone(),
     );
-    push_args.yes = true;
+    push_args.paths.clone_from(paths);
+    push_args.yes = paths.is_empty() || crate::app::output::global_yes();
     push_args.verify_sources = true;
-    crate::editor::sync::push_editor_changes_result(push_args).map(Some)
+    let push = crate::editor::sync::push_editor_changes_result(push_args)?;
+    if push["heldForReview"] == true
+        || push["skippedByReview"] == true
+        || push["verified"] == false
+        || push["ok"] == false
+    {
+        print_json_output(
+            &json!({"ok":false, "error":"Push incomplete. Play did not start.", "push":push}),
+            false,
+        )?;
+        return Err(ReportedFailure.into());
+    }
+    Ok(Some(push))
 }
 
 fn capture_play_shot(path: &Path, has_client: bool, args: &StartStopPlayArgs) -> Value {
@@ -3585,7 +3610,11 @@ impl PlayLaunchPlan {
     fn start_deadline(self, started: Instant, last_progress: Instant) -> Instant {
         match self {
             Self::Multi(_) => multiplayer_start_deadline(started, last_progress),
-            Self::Play | Self::Run => started + SINGLE_START_TIMEOUT,
+            // A late server connection is progress, not a failed launch.
+            // Still bound a bridge that keeps reconnecting.
+            Self::Play | Self::Run => {
+                (last_progress + SINGLE_START_TIMEOUT).min(started + SINGLE_START_TIMEOUT * 2)
+            }
         }
     }
 
@@ -3672,8 +3701,7 @@ fn start_play_with_retries(
             wait(Duration::from_secs(u64::from(attempts - 1)));
         }
         let outcome = new_play_launch(bridge, plan.label(), &edit_runtime_id)
-            .and_then(|launch| start_attempt(bridge, &launch, plan, wait))
-            .map_err(|error| with_orphan_hint(bridge, error))?;
+            .and_then(|launch| start_attempt(bridge, &launch, plan, wait))?;
         let mut result = match outcome {
             AttemptOutcome::AlreadyRunning(existing) => already_running_result(existing),
             AttemptOutcome::Started {
@@ -3707,13 +3735,10 @@ fn start_play_with_retries(
         }
         return Ok(result);
     }
-    Err(with_orphan_hint(
-        bridge,
-        anyhow::anyhow!(
-            "Studio did not start the {} session after {attempts} attempts: {last_reason}. Check the Edit window for a dialog, or run rbx status",
-            plan.session_kind(),
-        ),
-    ))
+    bail!(
+        "Studio did not start the {} session after {attempts} attempts: {last_reason}. Dismiss any open dialog in that Edit window before starting again.",
+        plan.session_kind(),
+    )
 }
 
 const ALREADY_RUNNING_NOTE: &str =
@@ -3726,20 +3751,6 @@ fn already_running_result(mut status: Value) -> Value {
     status["alreadyRunning"] = json!(true);
     status["startNote"] = json!(ALREADY_RUNNING_NOTE);
     status
-}
-
-fn with_orphan_hint(bridge: &BridgeServer, error: anyhow::Error) -> anyhow::Error {
-    let orphans = test_processes::orphan_test_processes(
-        &test_processes::studio_process_table(),
-        &bridge.list_bridge_clients(),
-    );
-    if orphans.is_empty() {
-        return error;
-    }
-    anyhow::anyhow!(
-        "{error:#}. {} orphaned Studio test window(s) whose Edit window has exited are still open; rbx play --kill-orphans closes them",
-        orphans.len()
-    )
 }
 
 /// One start of `launch` in its Edit window, addressed by the launch's
@@ -3923,28 +3934,22 @@ fn multi_client_note(players: u32) -> String {
 }
 
 fn start_timeout_error(
-    bridge: &BridgeServer,
     plan: PlayLaunchPlan,
-    progress: (bool, usize),
-    start_result: &Value,
-    last_status: &Value,
-    clients: &[Value],
+    (server, clients): (bool, usize),
+    status: &Value,
 ) -> anyhow::Error {
-    let (server_ready, client_count) = progress;
-    let text = |value: &Value| serde_json::to_string(value).unwrap_or_default();
-    match plan {
-        PlayLaunchPlan::Multi(players) => anyhow::anyhow!(
-            "Timed out waiting for the multiplayer test instances to connect \
-             (server ready: {server_ready}, clients connected: {client_count}/{players}). \
-             Start request result: {start_result}; connected bridges: {}",
-            text(&json!(clients))
-        ),
-        PlayLaunchPlan::Play | PlayLaunchPlan::Run => anyhow::anyhow!(
-            "Timed out waiting for the play session to start; last status: {}, connected bridges: {}",
-            text(last_status),
-            text(&json!(bridge.list_bridge_clients()))
-        ),
-    }
+    let needed = plan.clients_needed();
+    let reason = if let Some(error) = status["error"].as_str() {
+        format!("Edit controller: {error}")
+    } else if status["engineRunning"] == true || status["engineStarted"] == true {
+        "Studio started the engine but the Play bridge did not finish connecting".into()
+    } else {
+        "Studio did not finish launching Play".into()
+    };
+    anyhow::anyhow!(
+        "Timed out waiting for the {} session (server ready: {server}, clients connected: {clients}/{needed}). {reason}. Save local edits and restart the selected Studio to reload its plugin before starting Play again.",
+        plan.session_kind()
+    )
 }
 
 fn launch_play_session(
@@ -4027,14 +4032,7 @@ fn launch_play_session(
             last_progress = Instant::now();
         }
         if Instant::now() >= plan.start_deadline(started, last_progress) {
-            return Err(start_timeout_error(
-                bridge,
-                plan,
-                last_seen,
-                &start_result,
-                &last_status,
-                &clients,
-            ));
+            return Err(start_timeout_error(plan, last_seen, &last_status));
         }
         wait(Duration::from_millis(250));
     }
@@ -6723,6 +6721,23 @@ pub(crate) struct TestLaunch {
 #[cfg(test)]
 mod play_state_tests {
     use super::*;
+
+    #[test]
+    fn test_push_keeps_named_scripts_and_restarts() {
+        use clap::Parser;
+        let args = crate::cli::TestPlayArgs::try_parse_from([
+            "test", "--push", "A", "B", "--device", "off", "--until", "true",
+        ])
+        .unwrap()
+        .into_play_args();
+        assert_eq!(
+            args.push.as_deref().unwrap(),
+            [PathBuf::from("A"), PathBuf::from("B")]
+        );
+        assert!(args.restart && args.stop_after);
+        let all = crate::cli::TestPlayArgs::try_parse_from(["test", "--push"]).unwrap();
+        assert_eq!(all.push, Some(Vec::new()));
+    }
 
     #[test]
     fn play_stop_completes_only_the_source_executor_and_still_stops_orphaned_servers() {

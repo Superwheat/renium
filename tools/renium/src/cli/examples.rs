@@ -138,7 +138,10 @@ pub(super) const COMMAND_EXAMPLES: &[(&str, &str)] = &[
         "lc",
         "Examples:\n  rbx lc \"return game.PlaceId\" 1\n  rbx lc -f probe.luau 1\n  rbx lc -t 30 --detach probe \"state.n = 0 while true do state.n += 1 task.wait(1) end\" 1\n  rbx lc --collect probe 1 --stop",
     ),
-    ("dev", "Examples:\n  rbx dev set \"iPhone 16 Pro\""),
+    (
+        "dev",
+        "Examples:\n  rbx dev set \"iPhone 16 Pro\"\n  rbx play -r --device \"iPhone 16 Pro\" --orientation landscape\n  rbx play -r --device off",
+    ),
     (
         "pf",
         "Examples:\n  rbx pf ls\n  rbx pf use iphone-11\n  rbx pf show\n  rbx pf off\n  rbx pf adv cpu=25 cores=2 headroom=1g prio=low",
@@ -166,7 +169,7 @@ pub(super) const COMMAND_EXAMPLES: &[(&str, &str)] = &[
     ),
     (
         "test",
-        "Examples:\n  rbx test --push --until \"shared.Ready\" --server \"return shared.State\" --shot check.png",
+        "Examples:\n  rbx test --push Main --until \"shared.Ready\" --server \"return shared.State\" --shot check.png",
     ),
     ("cs", "Examples:\n  rbx cs"),
     ("rv", "Examples:\n  rbx rv apply"),

@@ -2113,11 +2113,11 @@ pub(super) struct StartStopPlayArgs {
     )]
     pub(super) kill_orphans: bool,
     #[arg(
-        help = "Push project changes to Studio before starting Play",
+        num_args = 0.., value_name = "PATH", help = "Push only these scripts or paths before Play (no paths pushes all changes)",
         long,
         conflicts_with_all = ["stop", "add_players", "leave", "kill_orphans"]
     )]
-    pub(super) push: bool,
+    pub(super) push: Option<Vec<PathBuf>>,
     #[arg(
         help = "Capture a screenshot to FILE once waits and result checks finish (before --stop-after)",
         long,
@@ -2159,8 +2159,8 @@ pub(super) struct TestPlayArgs {
     pub(crate) fixture: FixtureArgs,
     #[command(flatten)]
     pub(super) bridge: BridgeConnectionArgs,
-    #[arg(help = "Push project changes to Studio before starting Play", long)]
-    pub(super) push: bool,
+    #[arg(num_args = 0.., value_name = "PATH", help = "Push only these scripts or paths before Play (no paths pushes all changes)", long)]
+    pub(super) push: Option<Vec<PathBuf>>,
     #[arg(
         help = "Restart if a session is already running (automatic with --push)",
         short,
@@ -2259,7 +2259,7 @@ pub(super) struct TestPlayArgs {
 
 impl TestPlayArgs {
     pub(super) fn into_play_args(self) -> StartStopPlayArgs {
-        let restart = self.restart || self.push;
+        let restart = self.restart || self.push.is_some();
         StartStopPlayArgs {
             owned_launch: None,
             fixture: self.fixture,

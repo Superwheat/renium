@@ -213,7 +213,7 @@ pub(super) fn play(operation: u16, parameters: &Value) -> Result<StartStopPlayAr
         // The CLI waits for the players; the daemon only starts the session.
         no_ready: true,
         kill_orphans: false,
-        push: false,
+        push: None,
         shot: None,
         stop_on_failure: false,
     })
