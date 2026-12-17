@@ -1771,13 +1771,17 @@ fn add_editor_commit_status(summary: &mut Map<String, Value>, status: EditorComm
     }
 }
 
-pub(crate) fn push_editor_changes(mut args: PushEditorChangesArgs) -> Result<()> {
+pub(crate) fn push_editor_changes(args: PushEditorChangesArgs) -> Result<()> {
+    let result = push_checked_result(args)?;
+    print_json_output(&result, global_pretty_output(false))
+}
+
+pub(crate) fn push_checked_result(mut args: PushEditorChangesArgs) -> Result<Value> {
     name_script_paths(&mut args, &std::env::current_dir()?)?;
     if !args.verify && !args.no_check {
         crate::cli::syntax::ensure_script_files_parse(&args.paths)?;
     }
-    let result = push_editor_changes_result(args)?;
-    print_json_output(&result, global_pretty_output(false))
+    push_editor_changes_result(args)
 }
 
 /// Script files named on the command line are the whole intent of the push,

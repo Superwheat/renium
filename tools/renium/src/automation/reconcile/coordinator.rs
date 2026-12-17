@@ -2,6 +2,7 @@ use super::*;
 
 /// A failed push can leave the pair record holding its conflicts; the next
 /// write names the ways out instead of stopping at the state.
+const NO_SHARED_STATE: &str = "Live Sync has not finished its first comparison with this place, so a push of named paths has nothing to compare against; `rbx lst --details` lists the differences and `rbx lon --prefer studio|editor` settles them, or stop Live Sync with `rbx lof` and push the paths again";
 const UNRESOLVED_CHANGES: &str = "Reconciliation state has unresolved changes. `rbx lst` lists them; decide each with `rbx lon --resolve ID=studio|editor`, or all with `rbx lon --prefer studio|editor` (either also pushes the other side's one-sided edits); `rbx lof` then a scoped push (`-p`/`-f` with `-u`) leaves the rest of Studio untouched";
 
 #[derive(Default)]
@@ -2162,10 +2163,7 @@ impl Coordinator {
         // A scoped push is the documented way to resolve recorded conflicts
         // toward the files, so they do not block it; the baseline advance
         // drops the ones the push covered.
-        let baseline = record
-            .baseline
-            .as_ref()
-            .context("Reconciliation baseline is missing")?;
+        let baseline = record.baseline.as_ref().context(NO_SHARED_STATE)?;
         let scopes = baseline_scopes(context, paths)?;
         if scopes.is_empty() {
             return Ok(());
@@ -2218,10 +2216,7 @@ impl Coordinator {
         if record.has_open_review() {
             bail!("{UNRESOLVED_CHANGES}");
         }
-        let baseline = record
-            .baseline
-            .as_ref()
-            .context("Reconciliation baseline is missing")?;
+        let baseline = record.baseline.as_ref().context(NO_SHARED_STATE)?;
         let scopes = baseline_scopes(context, paths)?;
         if scopes.is_empty() {
             return Ok(AppliedEditorChanges {

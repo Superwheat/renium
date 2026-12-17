@@ -1237,14 +1237,26 @@ fn close_studio_by_pid(
                 "Closing a local Studio place requires --save or --terminate so Renium never guesses whether to keep unsaved work"
             );
         }
+        let affected = state.contexts_for_runtime(&studio.runtime_id);
+        // The requesting context only names a project. Settle or cancel the
+        // window's pending import by its own runtime, never by that project.
+        let terminate = local_action == Some("terminate");
+        if let Some(target) = affected.first() {
+            automation::reconcile::import_settle::yield_to_close(target, terminate, None)?;
+        }
         // A forced close must still work when a request to this window is
         // stuck. A save, on the other hand, needs exclusive access.
-        let _gate = if local_action == Some("terminate") {
+        let _gate = if terminate {
             None
         } else {
             Some(
                 bridge
-                    .try_acquire_runtime_gate(&studio.runtime_id, "studio-close")
+                    .acquire_runtime_gate_within(
+                        &studio.runtime_id,
+                        "studio-close",
+                        None,
+                        Some(Duration::from_secs(10)),
+                    )?
                     .with_context(|| {
                         format!(
                             "Studio (pid {pid}) is busy. Retry when its current operation finishes."
@@ -1252,14 +1264,6 @@ fn close_studio_by_pid(
                     })?,
             )
         };
-        let affected = state.contexts_for_runtime(&studio.runtime_id);
-        // The requesting context only names a project. Cancel a discarded
-        // window's pending import by its own runtime, never by that project.
-        if local_action == Some("terminate")
-            && let Some(target) = affected.first()
-        {
-            automation::reconcile::import_settle::yield_to_close(target, true, None)?;
-        }
         if !affected.is_empty() {
             let stop = crate::app::profile::span("close Studio: stop Live Sync");
             for affected_context in &affected {
@@ -4234,10 +4238,23 @@ fn package_action_result(
     serde_json::to_value(result).context("Could not encode package result")
 }
 
-/// Immediate probes never sit behind a capture or upload. Pushes, syncs
-/// and explicit waits still queue.
+/// How long a request made to look at Studio waits for a gate before it
+/// answers that Studio is busy; pushes, syncs and waits keep queuing.
 fn admission_limit(operation: u16) -> Option<Duration> {
-    matches!(operation, op::LUAU | op::CONSOLE | op::SHOT | op::UI).then_some(Duration::ZERO)
+    matches!(operation, op::LUAU | op::CONSOLE | op::SHOT | op::UI)
+        .then_some(Duration::from_secs(5))
+}
+
+/// A probe waits behind a holder that just started, such as a Live Sync
+/// pass. A holder that has already run past the limit is answered at once.
+fn runtime_admission_limit(operation: u16, held: Option<Duration>) -> Option<Duration> {
+    admission_limit(operation).map(|limit| {
+        if held.is_some_and(|age| age >= limit) {
+            Duration::ZERO
+        } else {
+            limit
+        }
+    })
 }
 
 fn request_runtime_gate<'a>(
@@ -4251,7 +4268,10 @@ fn request_runtime_gate<'a>(
             runtime_id,
             operation_name(operation),
             lease,
-            admission_limit(operation),
+            runtime_admission_limit(
+                operation,
+                bridge.runtime_gate_holder(runtime_id).map(|(_, age)| age),
+            ),
         )
         .map_err(|error| automation::Failure::new("cancelled", error.to_string(), false, "retry"))?
         .ok_or_else(|| busy_failure(operation, bridge.runtime_gate_holder(runtime_id)))
@@ -5149,7 +5169,7 @@ fn edit_wait_in_slices(
     }
 }
 
-const SYNC_REVIEW_NOTICE: &str = "Live Sync paused for review. Use rbx test --push FILE... for selected scripts. `rbx lst --details` lists the differences and `rbx lon --prefer studio|editor` resolves them";
+const SYNC_REVIEW_NOTICE: &str = "Live Sync is waiting for a decision and is not writing; `rbx lst --details` lists the differences and `rbx lon --prefer studio|editor` resolves them; `rbx test --push FILE...` sends named scripts into a test meanwhile";
 
 /// A Live Sync review used to show only in the Studio widget. Every successful
 /// command on that place reports it until the review is resolved; the Live
@@ -5199,7 +5219,8 @@ fn operation_name(operation: u16) -> &'static str {
 /// the process-wide gate holds nothing at all between its tries. A request that
 /// looks at Studio briefly holds the runtime's gate alone, with its Edit
 /// calls bound to that runtime, so it never waits behind another Studio's
-/// work and answers busy at once when its own window is held.
+/// work and answers busy only when its own window is held past the admission
+/// limit.
 fn edit_request_guard<'a>(
     request: &automation::Request,
     state: &automation::State,
@@ -6610,28 +6631,17 @@ mod tests {
             contexts.push(bound.r.unwrap()["id"].as_u64().unwrap());
         }
         let (a, b) = (contexts[0], contexts[1]);
-        for holder in ["shot", "image-upload"] {
-            let _capture = bridge.try_acquire_runtime_gate("slow-a", holder).unwrap();
-            let started = Instant::now();
-            let response = automation_parse_response_with_lease(
-                &signed_fixture_request(
-                    &state,
-                    json!({"v":1, "id":939, "op":op::SHOT, "cx":a, "p":{"studio":true}}),
-                ),
-                &state,
-                &bridge,
-                0.1,
-                None,
-            );
-            let failure = response.e.unwrap();
-            assert_eq!(failure.c, "busy");
-            assert!(
-                failure.m.contains(holder) && failure.m.contains("Retry"),
-                "{}",
-                failure.m
-            );
-            assert!(started.elapsed() < Duration::from_secs(1));
-        }
+        let limit = admission_limit(op::SHOT).unwrap();
+        assert_eq!(runtime_admission_limit(op::SHOT, None), Some(limit));
+        assert_eq!(
+            runtime_admission_limit(op::LUAU, Some(Duration::from_millis(200))),
+            Some(limit)
+        );
+        assert_eq!(
+            runtime_admission_limit(op::SHOT, Some(limit)),
+            Some(Duration::ZERO)
+        );
+        assert_eq!(runtime_admission_limit(op::MULTI_EDIT, Some(limit)), None);
         let slow = {
             let (bridge, state) = (Arc::clone(&bridge), Arc::clone(&state));
             std::thread::spawn(move || {

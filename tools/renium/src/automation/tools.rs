@@ -156,7 +156,7 @@ fn creator_command(
         && operation != op::JOB_STATUS
         && result["status"] == "running"
     {
-        result = daemon_result(
+        match daemon_result(
             op::JOB_STATUS,
             project,
             json!({
@@ -164,7 +164,10 @@ fn creator_command(
             }),
             false,
             bridge,
-        )?;
+        ) {
+            Ok(status) => result = status,
+            Err(error) => result["waitError"] = json!(format!("{error:#}")),
+        }
     }
     if result["status"] == "running"
         && wait_job.is_some_and(|wait| wait > 0.0)

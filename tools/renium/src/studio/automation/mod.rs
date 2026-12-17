@@ -1520,7 +1520,7 @@ fn start_fixture_and_device(
     result: &mut Value,
     fixture: Option<&PlayFixture>,
 ) {
-    if uses_play_device(args) {
+    if uses_play_device(args) && !matches!(result["mode"].as_str(), Some("run" | "server")) {
         result["inputCapabilities"] = evaluate_after_wait(
             "local u=game:GetService('UserInputService') local ok,preferred=pcall(function() return u.PreferredInput end) return {touch=u.TouchEnabled,keyboard=u.KeyboardEnabled,mouse=u.MouseEnabled,gamepad=u.GamepadEnabled,last=tostring(u:GetLastInputType()),preferred=if ok then tostring(preferred) else nil}",
             "client",
@@ -1737,7 +1737,7 @@ fn push_before_play(args: &StartStopPlayArgs) -> Result<Option<Value>> {
     push_args.paths.clone_from(paths);
     push_args.yes = paths.is_empty() || crate::app::output::global_yes();
     push_args.verify_sources = true;
-    let push = crate::editor::sync::push_editor_changes_result(push_args)?;
+    let push = crate::editor::sync::push_checked_result(push_args)?;
     if push["heldForReview"] == true
         || push["skippedByReview"] == true
         || push["verified"] == false
@@ -2238,7 +2238,13 @@ const PLAYER_READY_SECONDS: f64 = 60.0;
 /// it took) on the start result; a timeout is reported, not failed, so the
 /// start itself still counts.
 fn attach_player_readiness(result: &mut Value, args: &StartStopPlayArgs) {
-    let Some(condition) = player_readiness_condition(args.players, args.mode.as_deref()) else {
+    let players = args.players.or_else(|| {
+        result["players"]
+            .as_u64()
+            .and_then(|count| u32::try_from(count).ok())
+    });
+    let mode = args.mode.as_deref().or(result["mode"].as_str());
+    let Some(condition) = player_readiness_condition(players, mode) else {
         return;
     };
     let wait = daemon_control_request(
@@ -3145,7 +3151,7 @@ fn add_test_players_result(bridge: &BridgeServer, count: u32, wait: PollWait<'_>
         if (check_launch && !watch.begun)
             || Instant::now() >= multiplayer_start_deadline(started, last_progress)
         {
-            let players = server_player_names(bridge, &server)?;
+            let players = server_player_names(bridge, &server).unwrap_or_default();
             let expected = before.len() + count as usize;
             bail!(
                 "Studio accepted --add-players {count}. {}/{} new clients connected in {}s. Server players: {players:?}. Check joins with rbx wait --server '#game.Players:GetPlayers() >= {expected}' before adding any more.",
@@ -3962,7 +3968,7 @@ fn start_timeout_error(
         "Studio did not finish launching Play".into()
     };
     anyhow::anyhow!(
-        "Timed out waiting for the {} session (server ready: {server}, clients connected: {clients}/{needed}). {reason}. Save local edits and restart the selected Studio to reload its plugin before starting Play again.",
+        "Timed out waiting for the {} session (server ready: {server}, clients connected: {clients}/{needed}). {reason}. Stop it with `rbx play -x` and start again; if the same timeout repeats, save and reopen this Studio with `rbx ro`.",
         plan.session_kind()
     )
 }
@@ -4097,7 +4103,11 @@ fn restart_plan(
     }
     match previous {
         // Device checks need a client. Keep an existing multiplayer count.
-        Some(PlayLaunchPlan::Run) if args.device.is_some() => (PlayLaunchPlan::Play, None),
+        Some(PlayLaunchPlan::Run)
+            if play_device_parameters(args).is_some_and(|device| device["action"] == "set") =>
+        {
+            (PlayLaunchPlan::Play, None)
+        }
         Some(plan) => (plan, None),
         None if running => (PlayLaunchPlan::Play, Some(RESTART_OUTSIDE_RENIUM)),
         None => (PlayLaunchPlan::Play, Some(RESTART_NOTHING_KNOWN)),
@@ -6813,7 +6823,14 @@ mod play_state_tests {
     fn test_push_keeps_named_scripts_and_restarts() {
         use clap::Parser;
         let args = crate::cli::TestPlayArgs::try_parse_from([
-            "test", "--push", "A", "B", "--device", "off", "--until", "true",
+            "test",
+            "--push",
+            "A",
+            "B",
+            "--device",
+            "iPhone 16 Pro",
+            "--until",
+            "true",
         ])
         .unwrap()
         .into_play_args();
@@ -6825,6 +6842,10 @@ mod play_state_tests {
         use PlayLaunchPlan::{Multi, Play, Run};
         assert_eq!(restart_plan(&args, Some(Run), false).0, Play);
         assert_eq!(restart_plan(&args, Some(Multi(2)), false).0, Multi(2));
+        let off = crate::cli::TestPlayArgs::try_parse_from(["test", "--device", "off"])
+            .unwrap()
+            .into_play_args();
+        assert_eq!(restart_plan(&off, Some(Run), false).0, Run);
         let all = crate::cli::TestPlayArgs::try_parse_from(["test", "--push"]).unwrap();
         assert_eq!(all.push, Some(Vec::new()));
     }
