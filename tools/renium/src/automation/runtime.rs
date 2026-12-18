@@ -4277,6 +4277,20 @@ fn request_runtime_gate<'a>(
         .ok_or_else(|| busy_failure(operation, bridge.runtime_gate_holder(runtime_id)))
 }
 
+/// A play request queues behind the request that holds its server or client:
+/// a `wait` there is followed by the next request, not answered as busy.
+fn play_runtime_gate<'a>(
+    bridge: &'a BridgeServer,
+    runtime_id: &str,
+    operation: u16,
+    lease: Option<&BridgeRequestLease>,
+) -> std::result::Result<RuntimeGateGuard<'a>, automation::Failure> {
+    bridge
+        .acquire_runtime_gate_within(runtime_id, operation_name(operation), lease, None)
+        .map_err(|error| automation::Failure::new("cancelled", error.to_string(), false, "retry"))?
+        .ok_or_else(|| busy_failure(operation, bridge.runtime_gate_holder(runtime_id)))
+}
+
 fn busy_failure(operation: u16, holder: Option<(&'static str, Duration)>) -> automation::Failure {
     let name = match operation {
         op::LUAU => "l",
@@ -5041,7 +5055,7 @@ fn execute_gated(
         // beside requests of other Studios: its Edit window is bound to its
         // thread, which keeps its selection and its play targets its own.
         Some(Some(PlayGate::Selector { gate, owner })) => Some(RequestGuard::Runtime {
-            _held: Some(request_runtime_gate(
+            _held: Some(play_runtime_gate(
                 bridge,
                 &gate,
                 request.op,
@@ -5059,7 +5073,7 @@ fn execute_gated(
             _held: if console_read {
                 None
             } else {
-                Some(request_runtime_gate(
+                Some(play_runtime_gate(
                     bridge,
                     &runtime_id,
                     request.op,

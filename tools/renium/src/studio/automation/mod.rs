@@ -3093,7 +3093,11 @@ fn runtime_ids(clients: &[Value]) -> HashSet<String> {
 fn add_test_players_result(bridge: &BridgeServer, count: u32, wait: PollWait<'_>) -> Result<Value> {
     let server = bridge
         .runtime_pin_for_selector(BridgeTarget::Server, None)
-        .context("Adding clients needs a running test. Start it with rbx play -s -p N")?
+        .map_err(|_| {
+            anyhow::anyhow!(
+                "No play test is running; start one with rbx play -s -p N, then add players"
+            )
+        })?
         .runtime_id;
     let edit = bridge.runtime_pin_for_selector(BridgeTarget::Edit, None)?;
     let mut watch = LaunchWatch::new(bridge, &edit.runtime_id);
