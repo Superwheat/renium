@@ -60,21 +60,23 @@ jobs:
       matrix:
         os: ${{ github.event_name == 'push' && fromJSON('["ubuntu-latest", "macos-latest"]') || fromJSON('["ubuntu-latest", "ubuntu-24.04-arm", "macos-latest"]') }}
     # Linux x64 and macOS tests for maintainer pushes run on the maintainer's
-    # own machines; pull requests never reach them. Hosted Linux ARM64 runs on
-    # pull requests, manual runs and the nightly schedule.
-    runs-on: ${{ github.event_name == 'push' && matrix.os == 'macos-latest' && fromJSON('["self-hosted", "macOS", "ARM64"]') || github.event_name == 'push' && matrix.os == 'ubuntu-latest' && fromJSON('["self-hosted", "Linux", "X64"]') || matrix.os }}
+    # own machines; pull requests never reach them. The nightly macOS tests run
+    # there too: hosted macOS machines were often not assigned before the job
+    # was cancelled. Hosted Linux ARM64 runs on pull requests, manual runs and
+    # the nightly schedule.
+    runs-on: ${{ (github.event_name == 'push' || github.event_name == 'schedule') && matrix.os == 'macos-latest' && fromJSON('["self-hosted", "macOS", "ARM64"]') || github.event_name == 'push' && matrix.os == 'ubuntu-latest' && fromJSON('["self-hosted", "Linux", "X64"]') || matrix.os }}
     timeout-minutes: 30
     steps:
       # Self-hosted runners keep their target directories between runs; the
       # checkout must not clean them away.
       - uses: actions/checkout@v6
         with:
-          clean: ${{ !(github.event_name == 'push' && (matrix.os == 'ubuntu-latest' || matrix.os == 'macos-latest')) }}
+          clean: ${{ !(github.event_name == 'push' && matrix.os == 'ubuntu-latest' || (github.event_name == 'push' || github.event_name == 'schedule') && matrix.os == 'macos-latest') }}
 
       - uses: dtolnay/rust-toolchain@1.95.0
 
       - uses: Swatinem/rust-cache@v2
-        if: ${{ !(github.event_name == 'push' && (matrix.os == 'ubuntu-latest' || matrix.os == 'macos-latest')) }}
+        if: ${{ !(github.event_name == 'push' && matrix.os == 'ubuntu-latest' || (github.event_name == 'push' || github.event_name == 'schedule') && matrix.os == 'macos-latest') }}
         with:
           workspaces: |
             tools/renium
@@ -88,13 +90,13 @@ jobs:
       # Self-hosted workspaces keep target directories between runs; prune old
       # hashed artifacts past 14 GB and only reset the whole cache past 24 GB.
       - name: Bound the build cache
-        if: ${{ github.event_name == 'push' && (matrix.os == 'ubuntu-latest' || matrix.os == 'macos-latest') }}
+        if: ${{ github.event_name == 'push' && matrix.os == 'ubuntu-latest' || (github.event_name == 'push' || github.event_name == 'schedule') && matrix.os == 'macos-latest' }}
         shell: pwsh
         run: ./tools/prune-rust-cache.ps1
 
       - name: Run CLI tests
         env:
-          CARGO_INCREMENTAL: ${{ github.event_name == 'push' && (matrix.os == 'ubuntu-latest' || matrix.os == 'macos-latest') && '1' || '0' }}
+          CARGO_INCREMENTAL: ${{ (github.event_name == 'push' && matrix.os == 'ubuntu-latest' || (github.event_name == 'push' || github.event_name == 'schedule') && matrix.os == 'macos-latest') && '1' || '0' }}
           RUST_TEST_THREADS: "8"
           RAYON_NUM_THREADS: "2"
         run: cargo test --locked --profile fast --manifest-path tools/renium/Cargo.toml
