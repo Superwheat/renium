@@ -1,5 +1,40 @@
 # Changelog
 
+## 0.7.3 - 2026-12-18
+
+### New
+
+- **Push named scripts into a test.** `rbx test --push Main Shop --until EXPR` and `rbx play -r --push FILE...` send only those scripts to Studio, check that Studio holds them, and then start Play. A script with a syntax error is refused before Play starts.
+- `rbx wait EXPR --result LUAU --shot FILE` returns a value and a screenshot the moment the condition holds, so a wait, a read and a capture are one call.
+- `rbx gm PROMPT --wait-job` and `rbx ai ASSET_ID --wait-job` return the finished job instead of a job ID to poll. If only the status check fails, the result keeps the job ID.
+- `rbx re --frames 3,40,90` and `rbx re --at-ms 200,900` choose the frames of the review image while stopping a recording.
+- `rbx vcm --staged FILE --prefer ours|theirs` settles a Git merge conflict in a `.renium` store in one call: it redoes the merge from the three versions Git holds, takes that side for the conflicts and keeps every other change of both sides.
+
+### Improvements
+
+- **MCP replies are never cut.** A reply longer than 60 KiB comes in pages with a `more` token for the next one, text always comes before images, and a client with a small reply limit gets the saved image path instead of a broken image. Calls take `images: "last"` or `"none"`, and `place`, `cwd` and `outputMode` once for all steps.
+- `rbx upd` through MCP keeps the connection on Windows: the running MCP host finishes the update and stays usable.
+- `rbx sr A B C` prints the scripts it found and names the ones it did not, instead of failing the whole read.
+- `rbx play --add-players N` reports the clients as they join, and a timeout names who joined and who did not.
+- `rbx play -r --device NAME` keeps the client count of a multi-client test, and `--device off` restarts a Run session as Run.
+- A Play start that times out says what Studio reached and how to recover, starting with `rbx play -x`.
+- A request made to look at the Edit window (`l --edit`, `co`, `sc`, `ui`) behind an operation that has already run for 5 seconds is refused at once with that operation's name.
+- `--help` through MCP is shorter, and the tool description lists the batch shortcuts.
+- `rbx publish --as --dry-run` now runs through the identity read, so it fails where a real publish would. `rbx native-probe` has a Publish As row.
+- A push of named paths while Live Sync has not finished its first comparison says how to settle it.
+- **Git and several agents.** The guides now explain what to commit, how a checkout or merge reaches Studio, how stores merge and how to settle a conflict, and how several agents share one Studio window or take one each in their own Git worktree.
+- `rbx vci` ignores `RENIUM/map.md`. The map is rewritten from the stores and conflicted on merges.
+
+### Bug fixes
+
+- A bare `rbx ps` after a script edit rewrote that service's store with only the edited script, and the next push deleted the other scripts of the service from Studio. A push that names its files and Live Sync were not affected.
+- `rbx publish --as` failed before any upload on every current Studio. The identity read asked for more time than a read is allowed.
+- `rbx sx --pid PID` failed when the project had no connected Studio, and could wait on an import in another Studio window.
+- `rbx play -r` of a Run session waited 60 seconds for players that never join.
+- `rbx js JOB_ID` waited behind a busy Studio although it never uses one.
+- Live Sync on Windows could stop a folder watch and then block: the file watcher read from a handle it had closed.
+- A property value of negative zero in a place file was read as positive zero.
+
 ## 0.7.2 - 2026-12-16
 
 ### Improvements
