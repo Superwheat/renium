@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.7.4 - 2026-12-19
+
+### Improvements
+
+- A failed frame review after `rbx inp --frames-ms` no longer fails the input. The result carries `framesReviewError` and the `video` path, as `rbx re` already does.
+- `rbx rf` names the real cause when it refuses a video: an unsupported pixel format, an `avc3` track, or a video that does not start with a keyframe.
+
+### Bug fixes
+
+- **Frames from recordings on AMD graphics.** `rbx rf`, the review image of `rbx re` and `rbx inp --frames-ms` failed with "Could not decode recording frame 7" when Windows encoded the recording with AMD's hardware encoder.
+- `rbx rf` failed on a video whose keyframes are not all points a decoder can start from.
+- `rbx rf` showed frames from before the cut of an MP4 that another tool had trimmed or shifted. Such a file is now refused with a message that says why.
+- Frame times at frame rates such as 29.97 were reported up to 1 ms early, so `--at-ms` could pick a frame that was not on screen yet.
+
 ## 0.7.3 - 2026-12-18
 
 ### New
