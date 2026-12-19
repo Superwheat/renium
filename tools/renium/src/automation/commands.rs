@@ -1123,14 +1123,21 @@ fn record_input(
         })?
         .saturating_sub(start);
     let sample = offsets.iter().map(|delay| at + delay).collect::<Vec<_>>();
-    let mut sheet = crate::studio::automation::recording_review::review_selected(
+    let mut sheet = match crate::studio::automation::recording_review::review_selected(
         Path::new(file),
         None,
         None,
         None,
         &[],
         &sample,
-    )?;
+    ) {
+        Ok(sheet) => sheet,
+        Err(error) => {
+            result["framesReviewError"] = json!(format!("{error:#}"));
+            result["video"] = json!(file);
+            return Ok(result);
+        }
+    };
     for frame in sheet["frames"].as_array_mut().into_iter().flatten() {
         frame["relativeMs"] = json!(frame["timestampMs"].as_i64().unwrap_or_default() - at as i64);
     }

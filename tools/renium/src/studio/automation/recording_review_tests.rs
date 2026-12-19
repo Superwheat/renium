@@ -169,3 +169,30 @@ fn recording_review_covers_every_frame_with_timestamps_and_full_resolution() {
     assert_eq!(second["frames"][0]["timestampMs"], 83);
     assert_eq!(fs::read(video).unwrap(), original);
 }
+
+#[test]
+fn recording_review_reads_a_stream_whose_pictures_arrive_one_sample_late() {
+    let fixture = Fixture::new();
+    let video = fixture.0.join("delayed.mp4");
+    fs::write(&video, include_bytes!("fixtures/delayed-pictures.mp4")).unwrap();
+    let lit = |path: &Value, x: usize| {
+        let (info, pixels) = png_pixels(Path::new(path.as_str().unwrap()));
+        assert_eq!((info.width, info.height), (192, 128));
+        pixels[(64 * 192 + x) * 3 + 1] > 150
+    };
+    for (frame, inside, outside) in [(1, 28, 68), (7, 100, 60), (8, 112, 72), (12, 160, 120)] {
+        let result = review(&video, None, Some(frame), None).unwrap();
+        assert!(lit(&result["path"], inside), "frame {frame}");
+        assert!(!lit(&result["path"], outside), "frame {frame}");
+    }
+    let sheet = review_selected(&video, None, None, None, &[6, 7, 12], &[]).unwrap();
+    let frames = sheet["frames"].as_array().unwrap();
+    assert_eq!(
+        frames
+            .iter()
+            .map(|f| f["frame"].as_u64().unwrap())
+            .collect::<Vec<_>>(),
+        [6, 7, 12]
+    );
+    assert_eq!(review(&video, None, None, None).unwrap()["totalFrames"], 12);
+}

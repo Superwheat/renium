@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use mp4::{MediaType, Mp4Reader, Mp4Track};
-use openh264::decoder::Decoder;
+use openh264::decoder::{DecodeOptions, Decoder, Flush};
 use openh264::formats::YUVSource;
 use serde_json::{Value, json};
 
@@ -147,36 +147,54 @@ impl Video {
     }
 
     fn render(&mut self, selected: &[u32], sheet: &mut Sheet) -> Result<()> {
+        let count = self.times.len() as u32;
         let mut decoder = self.decoder()?;
-        let mut decoded = 0;
+        let (mut fed, mut shown) = (0, 0);
         let mut packet = Vec::new();
         let mut rgb = vec![0; self.width * self.height * 3];
-        for (tile, &frame) in selected.iter().enumerate() {
+        for &frame in selected {
             // Seek to the nearest keyframe instead of decoding the whole clip for each view.
             let key = self.keys[self.keys.partition_point(|key| *key <= frame) - 1];
-            if key > decoded + 1 {
+            if key > fed + 1 {
                 decoder = self.decoder()?;
-                decoded = key - 1;
+                (fed, shown) = (key - 1, key - 1);
             }
-            for index in decoded + 1..=frame {
-                let sample = self
-                    .reader
-                    .read_sample(self.track_id, index)?
-                    .with_context(|| format!("Recording frame {index} is missing"))?;
-                annex_b(&sample.bytes, self.nal_length, &mut packet)?;
-                let picture = decoder
-                    .decode(&packet)
-                    .with_context(|| format!("Could not decode recording frame {index}"))?
-                    .with_context(|| format!("Recording frame {index} produced no image"))?;
-                if picture.dimensions() != (self.width, self.height) {
-                    bail!("Recording dimensions changed at frame {index}");
-                }
-                if index == frame {
-                    picture.write_rgb8(&mut rgb);
-                    sheet.add(tile, &rgb, frame, self.times[(frame - 1) as usize]);
+            while shown < frame {
+                let pictures = if fed < count {
+                    fed += 1;
+                    let sample = self
+                        .reader
+                        .read_sample(self.track_id, fed)?
+                        .with_context(|| format!("Recording frame {fed} is missing"))?;
+                    annex_b(&sample.bytes, self.nal_length, &mut packet)?;
+                    decoder
+                        .decode_with_options(
+                            &packet,
+                            DecodeOptions::new().flush_after_decode(Flush::NoFlush),
+                        )
+                        .with_context(|| format!("Could not decode recording frame {fed}"))?
+                        .into_iter()
+                        .collect()
+                } else {
+                    let left = decoder.flush_remaining().with_context(|| {
+                        format!("Could not decode recording frame {}", shown + 1)
+                    })?;
+                    if left.is_empty() {
+                        bail!("Recording frame {} produced no image", shown + 1);
+                    }
+                    left
+                };
+                for picture in pictures {
+                    shown += 1;
+                    if picture.dimensions() != (self.width, self.height) {
+                        bail!("Recording dimensions changed at frame {shown}");
+                    }
+                    if let Ok(tile) = selected.binary_search(&shown) {
+                        picture.write_rgb8(&mut rgb);
+                        sheet.add(tile, &rgb, shown, self.times[(shown - 1) as usize]);
+                    }
                 }
             }
-            decoded = frame;
         }
         Ok(())
     }
