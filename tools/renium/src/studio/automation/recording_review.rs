@@ -43,6 +43,17 @@ fn timeline(track: &Mp4Track) -> Result<(Vec<u64>, u64)> {
     {
         bail!("Review does not support reordered video frames; use the original Renium recording");
     }
+    if track
+        .trak
+        .edts
+        .as_ref()
+        .and_then(|edts| edts.elst.as_ref())
+        .is_some_and(|elst| elst.entries.iter().any(|entry| entry.media_time != 0))
+    {
+        bail!(
+            "Review does not support a trimmed or shifted video (MP4 edit list); use the original Renium recording"
+        );
+    }
     let mut times = Vec::with_capacity(count);
     let mut ticks = 0u64;
     for entry in &table.stts.entries {
@@ -50,12 +61,7 @@ fn timeline(track: &Mp4Track) -> Result<(Vec<u64>, u64)> {
             bail!("Invalid recording frame timing table");
         }
         for _ in 0..entry.sample_count {
-            times.push(
-                ticks
-                    .checked_mul(1000)
-                    .context("Recording timestamp overflow")?
-                    / scale,
-            );
+            times.push(milliseconds(ticks, scale).context("Recording timestamp overflow")?);
             ticks = ticks
                 .checked_add(u64::from(entry.sample_delta))
                 .context("Recording duration overflow")?;
@@ -66,11 +72,12 @@ fn timeline(track: &Mp4Track) -> Result<(Vec<u64>, u64)> {
     }
     Ok((
         times,
-        ticks
-            .checked_mul(1000)
-            .context("Recording duration overflow")?
-            / scale,
+        milliseconds(ticks, scale).context("Recording duration overflow")?,
     ))
+}
+
+fn milliseconds(ticks: u64, scale: u64) -> Option<u64> {
+    Some(ticks.checked_mul(1000)?.checked_add(scale / 2)? / scale)
 }
 
 impl Video {
@@ -78,15 +85,16 @@ impl Video {
         let file = File::open(path)
             .with_context(|| format!("Could not open recording {}", path.display()))?;
         let length = file.metadata()?.len();
-        let reader = Mp4Reader::read_header(BufReader::new(file), length)
-            .context("Could not read MP4; finish the recording with rbx re first")?;
+        let reader = Mp4Reader::read_header(BufReader::new(file), length).context(
+            "Could not read this MP4; a recording still running is finished with rbx re",
+        )?;
         let tracks = reader
             .tracks()
             .values()
             .filter(|track| track.media_type().ok() == Some(MediaType::H264))
             .collect::<Vec<_>>();
         if tracks.len() != 1 {
-            bail!("Review needs exactly one H.264 video track; use the original Renium MP4");
+            bail!("Review needs exactly one H.264 (avc1) video track; use the original Renium MP4");
         }
         let track = tracks[0];
         let (width, height) = (usize::from(track.width()), usize::from(track.height()));
@@ -117,6 +125,9 @@ impl Video {
             || (1..=track.sample_count()).collect(),
             |stss| stss.entries.clone(),
         );
+        if keys.first().is_some_and(|key| *key > 1) {
+            bail!("Review needs a video that starts with a keyframe; use the original Renium MP4");
+        }
         if keys.first() != Some(&1)
             || keys.windows(2).any(|pair| pair[0] >= pair[1])
             || keys.last().is_some_and(|key| *key > track.sample_count())
@@ -142,8 +153,35 @@ impl Video {
         let mut decoder = Decoder::new().context("Could not initialize recording decoder")?;
         decoder
             .decode(&self.headers)
-            .context("Invalid recording H.264 parameters")?;
+            .context("Could not use the recording's H.264 parameters; review reads 8-bit 4:2:0 progressive video")?;
         Ok(decoder)
+    }
+
+    fn seek_point(&mut self, frame: u32, fed: u32) -> Result<u32> {
+        loop {
+            let at = self.keys.partition_point(|key| *key <= frame) - 1;
+            let key = self.keys[at];
+            if at == 0 || key <= fed + 1 {
+                return Ok(key);
+            }
+            let sample = self
+                .reader
+                .read_sample(self.track_id, key)?
+                .with_context(|| format!("Recording frame {key} is missing"))?;
+            let mut bytes = &sample.bytes[..];
+            let mut restarts = false;
+            while bytes.len() > self.nal_length {
+                let length = bytes[..self.nal_length]
+                    .iter()
+                    .fold(0usize, |length, byte| (length << 8) | usize::from(*byte));
+                restarts |= bytes[self.nal_length] & 0x1f == 5;
+                bytes = bytes.get(self.nal_length + length..).unwrap_or_default();
+            }
+            if restarts {
+                return Ok(key);
+            }
+            self.keys.remove(at);
+        }
     }
 
     fn render(&mut self, selected: &[u32], sheet: &mut Sheet) -> Result<()> {
@@ -154,7 +192,7 @@ impl Video {
         let mut rgb = vec![0; self.width * self.height * 3];
         for &frame in selected {
             // Seek to the nearest keyframe instead of decoding the whole clip for each view.
-            let key = self.keys[self.keys.partition_point(|key| *key <= frame) - 1];
+            let key = self.seek_point(frame, fed)?;
             if key > fed + 1 {
                 decoder = self.decoder()?;
                 (fed, shown) = (key - 1, key - 1);

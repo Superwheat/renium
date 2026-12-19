@@ -196,3 +196,34 @@ fn recording_review_reads_a_stream_whose_pictures_arrive_one_sample_late() {
     );
     assert_eq!(review(&video, None, None, None).unwrap()["totalFrames"], 12);
 }
+
+#[test]
+fn recording_review_seeks_only_to_keyframes_that_restart_the_stream() {
+    let fixture = Fixture::new();
+    let video = fixture.0.join("refresh.mp4");
+    fs::write(
+        &video,
+        include_bytes!("fixtures/keyframes-without-restart.mp4"),
+    )
+    .unwrap();
+    for (frame, inside, outside) in [(14, 38, 70), (30, 70, 40)] {
+        let result = review(&video, None, Some(frame), None).unwrap();
+        let (_, pixels) = png_pixels(Path::new(result["path"].as_str().unwrap()));
+        let lit = |x: usize| pixels[(32 * 96 + x) * 3 + 1] > 150;
+        assert!(lit(inside) && !lit(outside), "frame {frame}");
+    }
+    assert_eq!(review(&video, None, None, None).unwrap()["totalFrames"], 36);
+}
+
+#[test]
+fn recording_review_refuses_a_trimmed_video_and_rounds_frame_times() {
+    let fixture = Fixture::new();
+    let video = fixture.0.join("trimmed.mp4");
+    fs::write(&video, include_bytes!("fixtures/trimmed.mp4")).unwrap();
+    let error = review(&video, None, None, None).unwrap_err();
+    assert!(format!("{error:#}").contains("edit list"), "{error:#}");
+    assert_eq!(milliseconds(1, 3), Some(333));
+    assert_eq!(milliseconds(2, 3), Some(667));
+    assert_eq!(milliseconds(989, 29_970), Some(33));
+    assert_eq!(milliseconds(u64::MAX, 1), None);
+}
