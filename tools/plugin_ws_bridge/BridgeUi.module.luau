@@ -2027,10 +2027,14 @@ function BridgeUi.create(plugin, bridgeInfo)
 	-- The first connection attempt can report a problem before the panel exists.
 	local pending
 	function ui.notify(...)
-		if not bridgeInfo.play then pending = table.pack(...) end
+		if not bridgeInfo.play then
+			pending = table.pack(...)
+		end
 	end
 	function ui.dismissNotification(key)
-		if pending and pending[1] == key then pending = nil end
+		if pending and pending[1] == key then
+			pending = nil
+		end
 	end
 	function ui.mount()
 		BridgeUi.mount(plugin, ui, bridgeInfo)

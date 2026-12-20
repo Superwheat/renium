@@ -177,7 +177,9 @@ function BridgeConnection.create(context)
 		end
 		return false
 	end
-	if context.watchdog then context.watchdog.setIncidentSink(sendWatchdogIncident) end
+	if context.watchdog then
+		context.watchdog.setIncidentSink(sendWatchdogIncident)
+	end
 	local connectChannel
 	local releaseClient
 	local recoverClient
@@ -1311,7 +1313,9 @@ function BridgeConnection.create(context)
 		Config.bridgeConnectSession += 1
 		local session = Config.bridgeConnectSession
 		Config.bridgeConnectionStatus = "Connecting..."
-		if not websocketLimited then recordPanelState(nil) end
+		if not websocketLimited then
+			recordPanelState(nil)
+		end
 		updateStatusText()
 		Config.bridgeConnectDeadline = os.clock() + context.connectSessionTimeoutSeconds
 		for _, channel in ipairs(channels) do
