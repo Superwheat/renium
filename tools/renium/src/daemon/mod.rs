@@ -1042,13 +1042,10 @@ fn spawn_shared_daemon(
         std::ffi::OsStr::new("--control-port"),
         std::ffi::OsStr::new(&control),
     ];
-    // The shared daemon must outlive the job containing a plugin command.
-    let detach_job = std::env::var_os("RENIUM_PLUGIN_CHILD").is_some_and(|value| value == "1");
     crate::project::workflows::windows_launch::spawn_detached_on_visible_desktop(
         executable,
         &args,
         &["RENIUM_RESOURCE_LEASE", "RENIUM_PLACE"],
-        detach_job,
     )
 }
 

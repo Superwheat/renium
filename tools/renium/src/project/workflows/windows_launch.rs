@@ -140,8 +140,29 @@ pub(crate) fn spawn_detached_on_visible_desktop(
     executable: &Path,
     arguments: &[&OsStr],
     removed_env: &[&str],
-    detach_job: bool,
 ) -> std::io::Result<()> {
+    let environment = build_unicode_environment(std::env::vars_os(), removed_env);
+    let process = create_process(
+        executable,
+        arguments,
+        SW_HIDE,
+        CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT,
+        Some(&environment),
+    )?;
+    unsafe {
+        CloseHandle(process.hThread);
+        CloseHandle(process.hProcess);
+    }
+    Ok(())
+}
+
+fn create_process(
+    executable: &Path,
+    arguments: &[&OsStr],
+    show: i32,
+    flags: u32,
+    environment: Option<&[u16]>,
+) -> std::io::Result<PROCESS_INFORMATION> {
     let mut command_line = Vec::new();
     append_argument(&mut command_line, executable.as_os_str())
         .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error))?;
@@ -152,17 +173,16 @@ pub(crate) fn spawn_detached_on_visible_desktop(
     }
     command_line.push(0);
     let executable_wide: Vec<u16> = executable.as_os_str().encode_wide().chain([0]).collect();
-    let mut environment = build_unicode_environment(std::env::vars_os(), removed_env);
     let mut desktop = visible_desktop_wide();
     let mut startup: STARTUPINFOW = unsafe { std::mem::zeroed() };
     startup.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
     startup.dwFlags = STARTF_USESHOWWINDOW;
-    startup.wShowWindow = SW_HIDE as u16;
+    startup.wShowWindow = show as u16;
     if let Some(desktop) = desktop.as_mut() {
         startup.lpDesktop = desktop.as_mut_ptr();
     }
-    let base_flags = CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP | CREATE_UNICODE_ENVIRONMENT;
-    let mut try_spawn = |flags: u32, cmd: &mut Vec<u16>| -> std::io::Result<()> {
+    let base_flags = CREATE_NEW_PROCESS_GROUP | flags;
+    let try_spawn = |flags: u32, cmd: &mut [u16]| {
         let mut process: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
         if unsafe {
             CreateProcessW(
@@ -172,7 +192,7 @@ pub(crate) fn spawn_detached_on_visible_desktop(
                 std::ptr::null(),
                 0,
                 flags,
-                environment.as_mut_ptr().cast(),
+                environment.map_or(std::ptr::null(), |env| env.as_ptr().cast()),
                 std::ptr::null(),
                 &startup,
                 &mut process,
@@ -181,23 +201,17 @@ pub(crate) fn spawn_detached_on_visible_desktop(
         {
             return Err(std::io::Error::last_os_error());
         }
-        unsafe {
-            CloseHandle(process.hThread);
-            CloseHandle(process.hProcess);
-        }
-        Ok(())
+        Ok(process)
     };
-    if detach_job {
-        let mut retry_cmd = command_line.clone();
-        match try_spawn(base_flags | CREATE_BREAKAWAY_FROM_JOB, &mut command_line) {
-            Ok(()) => Ok(()),
-            Err(error) if error.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) => {
-                try_spawn(base_flags, &mut retry_cmd)
-            }
-            Err(error) => Err(error),
+    // Both Studio and the shared daemon outlive the launching MCP session.
+    // CreateProcessW may change its command line, so keep a copy for hosts
+    // that require children to stay in their job.
+    let mut retry_cmd = command_line.clone();
+    match try_spawn(base_flags | CREATE_BREAKAWAY_FROM_JOB, &mut command_line) {
+        Err(error) if error.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) => {
+            try_spawn(base_flags, &mut retry_cmd)
         }
-    } else {
-        try_spawn(base_flags, &mut command_line)
+        result => result,
     }
 }
 
@@ -351,50 +365,12 @@ fn append_argument(output: &mut Vec<u16>, argument: &OsStr) -> Result<()> {
 }
 
 pub(super) fn spawn(executable: &Path, arguments: &[&OsStr]) -> Result<u32> {
-    let mut command_line = Vec::new();
-    append_argument(&mut command_line, executable.as_os_str())?;
-    for argument in arguments {
-        command_line.push(b' ' as u16);
-        append_argument(&mut command_line, argument)?;
-    }
-    command_line.push(0);
-    let executable_wide = executable
-        .as_os_str()
-        .encode_wide()
-        .chain([0])
-        .collect::<Vec<_>>();
-    let mut desktop = visible_desktop_wide();
-    let mut startup: STARTUPINFOW = unsafe { std::mem::zeroed() };
-    startup.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
-    startup.dwFlags = STARTF_USESHOWWINDOW;
-    if let Some(desktop) = desktop.as_mut() {
-        startup.lpDesktop = desktop.as_mut_ptr();
-    }
-    startup.wShowWindow = SW_SHOWNA as u16;
-    let mut process: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
-    if unsafe {
-        CreateProcessW(
-            executable_wide.as_ptr(),
-            command_line.as_mut_ptr(),
-            std::ptr::null(),
-            std::ptr::null(),
-            0,
-            CREATE_NEW_PROCESS_GROUP,
-            std::ptr::null(),
-            std::ptr::null(),
-            &startup,
-            &mut process,
+    let process = create_process(executable, arguments, SW_SHOWNA, 0, None).with_context(|| {
+        format!(
+            "Failed to launch {} in the background",
+            executable.display()
         )
-    } == 0
-    {
-        let error = std::io::Error::last_os_error();
-        return Err(error).with_context(|| {
-            format!(
-                "Failed to launch {} in the background",
-                executable.display()
-            )
-        });
-    }
+    })?;
     let pid = process.dwProcessId;
     let main_thread_id = process.dwThreadId;
     unsafe { CloseHandle(process.hThread) };
