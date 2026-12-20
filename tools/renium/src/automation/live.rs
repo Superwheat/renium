@@ -1971,7 +1971,7 @@ fn scan(project: &WatchProject) -> Result<BTreeMap<PathBuf, FileStamp>> {
     use rayon::prelude::*;
     let mut paths = project.files.iter().cloned().collect::<Vec<_>>();
     for root in &project.roots {
-        if root.is_file() {
+        if !root.is_dir() {
             paths.push(root.clone());
             continue;
         }
@@ -4182,11 +4182,13 @@ mod tests {
         let project = WatchProject {
             watcher: FileWatcher::new(8).unwrap(),
             root: root.clone(),
-            roots: BTreeSet::from([source_root.clone()]),
+            roots: BTreeSet::from([source_root.clone(), root.join("instances")]),
             files: BTreeSet::new(),
             full_push: BTreeSet::new(),
         };
+        // A fresh project has no instances directory until the first pull.
         let baseline = scan(&project).unwrap();
+        assert!(!root.join("instances").exists());
         let renamed = service.join("Shared2");
         let renamed_util = renamed.join("Util.luau");
         fs::rename(&shared, &renamed).unwrap();
