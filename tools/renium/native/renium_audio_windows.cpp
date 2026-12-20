@@ -632,7 +632,7 @@ void CalibrateStreamFormatLayout(IMMDevice* device, Com<IAudioRenderClient>& out
 }
 
 bool OpenRenderProbe(IMMDevice* device, Com<IAudioClient>& client, Com<IAudioRenderClient>& render,
-                     bool skip_invalidated) {
+                     bool skip_unavailable) {
     Check(IMMDevice_Activate(device, IID_IAudioClient, CLSCTX_ALL, nullptr,
         reinterpret_cast<void**>(&client.value)), "Could not inspect audio output");
     WAVEFORMATEX* format = nullptr;
@@ -641,8 +641,8 @@ bool OpenRenderProbe(IMMDevice* device, Com<IAudioClient>& client, Com<IAudioRen
     const auto initialized = IAudioClient_Initialize(client.value, AUDCLNT_SHAREMODE_SHARED,
         AUDCLNT_STREAMFLAGS_NOPERSIST, 1000000, 0, format, &session);
     CoTaskMemFree(format);
-    if (skip_invalidated &&
-        (initialized == AUDCLNT_E_DEVICE_INVALIDATED || initialized == AUDCLNT_E_RESOURCES_INVALIDATED)) return false;
+    if (skip_unavailable && (initialized == AUDCLNT_E_DEVICE_IN_USE ||
+        initialized == AUDCLNT_E_DEVICE_INVALIDATED || initialized == AUDCLNT_E_RESOURCES_INVALIDATED)) return false;
     Check(initialized, "Could not inspect audio rendering");
     Check(IAudioClient_GetService(client.value, IID_IAudioRenderClient,
         reinterpret_cast<void**>(&render.value)), "Could not resolve audio rendering");
