@@ -565,6 +565,25 @@ impl BridgeConnection {
         let _ = self.shutdown.shutdown(Shutdown::Both);
     }
 
+    // Both replies and idle polls can carry a rename. Native lookups use the
+    // registry copy, which must keep its own routing identity and export options.
+    fn sync_metadata(&self, channel: &BridgeChannel, key: &str, info: &BridgeInfoPayload) {
+        if self.bridge_info.place_name == info.place_name
+            && self.bridge_info.player_name == info.player_name
+            && self.bridge_info.player_user_id == info.player_user_id
+        {
+            return;
+        }
+        if let Some(current) = channel.sockets.lock_recover().get_mut(key)
+            && Arc::ptr_eq(&current.io, &self.io)
+        {
+            let cached = &mut current.bridge_info;
+            cached.place_name.clone_from(&info.place_name);
+            cached.player_name.clone_from(&info.player_name);
+            cached.player_user_id = info.player_user_id;
+        }
+    }
+
     fn is_alive(&self) -> bool {
         match self.io.try_lock() {
             Ok(mut socket) => BridgeServer::socket_is_alive(&mut socket),
@@ -3582,6 +3601,7 @@ impl BridgeServer {
             socket.active_request_lease = None;
             socket.cancel_request_id = None;
             self.drain_socket_notifications(&mut socket);
+            connection.sync_metadata(channel, &socket_role, &socket.bridge_info);
             let routable = self.runtime_is_routable(&socket.bridge_info);
             drop(socket);
             if !routable {
@@ -4102,16 +4122,7 @@ impl BridgeServer {
                         continue;
                     }
                     self.request_missing_player_identity(&mut socket);
-                    let player_name = socket.bridge_info.player_name.clone();
-                    let player_user_id = socket.bridge_info.player_user_id;
-                    drop(socket);
-                    let mut sockets = channel.sockets.lock_recover();
-                    if let Some(current) = sockets.get_mut(&key)
-                        && Arc::ptr_eq(&current.io, &connection.io)
-                    {
-                        current.bridge_info.player_name = player_name;
-                        current.bridge_info.player_user_id = player_user_id;
-                    }
+                    connection.sync_metadata(channel, &key, &socket.bridge_info);
                 }
             }
             let snapshots = match channel.sockets.try_lock() {

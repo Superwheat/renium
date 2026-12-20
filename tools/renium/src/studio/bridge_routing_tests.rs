@@ -359,8 +359,13 @@ fn native_export_stays_in_edit_during_rapid_play_server_replacement() {
         fingerprint: String::new(),
     };
     peer.set_nodelay(true).unwrap();
+    let mut edit = WebSocket::from_raw_socket(peer, tungstenite::protocol::Role::Client, None);
+    let rename = json!({"event":"bridgeInfoChanged","result":{
+        "runtimeId":"export-edit","bridgeRole":"edit","gameId":10,"placeId":20,"placeName":"Renamed"
+    }});
+    edit.send(Message::Text(rename.to_string().into())).unwrap();
     let edit_worker = respond(
-        WebSocket::from_raw_socket(peer, tungstenite::protocol::Role::Client, None),
+        edit,
         json!({"runtime":"export-edit","start":1,"nextStart":5,"total":4,"chunk":"edit"}),
     );
     for cycle in 0..32 {
@@ -468,6 +473,11 @@ fn native_export_stays_in_edit_during_rapid_play_server_replacement() {
             "export-edit"
         );
     }
+    let info = bridge
+        .cached_bridge_info_for_target(BridgeTarget::Edit)
+        .unwrap();
+    assert_eq!(info.place_name, "Renamed");
+    assert_eq!(bridge.list_bridge_clients()[0]["placeName"], "Renamed");
     drop(bridge);
     edit_worker.join().unwrap();
 }
