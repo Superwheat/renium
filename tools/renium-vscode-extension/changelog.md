@@ -11,6 +11,7 @@
 ### Bug fixes
 
 - Live Sync can start in a new project before the first pull creates the `instances` folder.
+- A command that waits for a large push to finish can now run as soon as the files are ready, without a false “Studio is busy” error.
 - On Windows, closing an MCP session no longer takes down Studio and the shared Renium daemon with it.
 - Play and Run give a slow-loading place up to 40 seconds to connect once Studio starts the session. A fast launch still returns as soon as it is ready.
 

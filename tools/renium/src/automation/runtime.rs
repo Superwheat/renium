@@ -5112,10 +5112,13 @@ fn execute_gated(
     drop(queued);
     let result = automation_execute_request(request, state, bridge, bridge_wait_seconds);
     #[cfg(any(windows, target_os = "macos"))]
-    automation::reconcile::import_settle::finish_request(
-        result.as_ref().err().map(|failure| failure.0.m.as_str()),
-    )
-    .map_err(automation_failure)?;
+    if automation::reconcile::import_settle::active() {
+        automation::reconcile::import_settle::finish_gated_request(
+            result.as_ref().err().map(|failure| failure.0.m.as_str()),
+            || drop(_request_guard),
+        )
+        .map_err(automation_failure)?;
+    }
     if result.is_ok()
         && let Some(lease) = request_lease
     {

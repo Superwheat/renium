@@ -339,6 +339,10 @@ fn accepted<'a>(entries: impl Iterator<Item = (&'a PathBuf, &'a SnapshotEntry)>)
 /// Called before the gate is released, after Live Sync's acknowledgment too.
 /// A failed continuation never disappears with its already-answered client.
 pub(crate) fn finish_request(error: Option<&str>) -> Result<()> {
+    finish_gated_request(error, || {})
+}
+
+pub(crate) fn finish_gated_request(error: Option<&str>, release_gate: impl FnOnce()) -> Result<()> {
     if let Some(recovery) = RECOVERY_PULL.with(|slot| slot.borrow_mut().take()) {
         if error.is_none() {
             resolve_journal(&recovery.directory)?;
@@ -382,6 +386,8 @@ pub(crate) fn finish_request(error: Option<&str>) -> Result<()> {
         }
         None => resolve_journal(&journal.directory),
     };
+    // A probe woken while the old gate is still held can immediately report Studio busy.
+    release_gate();
     RUNNING
         .0
         .lock_recover()
@@ -2043,10 +2049,18 @@ mod tests {
                 }
             }
             let error = result.err().map(|error| format!("{error:#}"));
-            finish_request(error.as_deref())?;
+            finish_gated_request(error.as_deref(), || assert!(still_running()))?;
             assert_eq!(Journal::load(&context)?.is_some(), failure_at != 0);
         }
         Ok(())
+    }
+
+    fn still_running() -> bool {
+        RUNNING
+            .0
+            .lock_recover()
+            .iter()
+            .any(|entry| entry.owner == thread::current().id())
     }
 
     #[test]
@@ -2071,13 +2085,7 @@ mod tests {
                 .unwrap()
                 .contains("before import settlement completed")
         );
-        assert!(
-            !RUNNING
-                .0
-                .lock_recover()
-                .iter()
-                .any(|entry| entry.owner == thread::current().id())
-        );
+        assert!(!still_running());
         Ok(())
     }
 
