@@ -3623,11 +3623,9 @@ impl PlayLaunchPlan {
     fn start_deadline(self, started: Instant, last_progress: Instant) -> Instant {
         match self {
             Self::Multi(_) => multiplayer_start_deadline(started, last_progress),
-            // A late server connection is progress, not a failed launch.
-            // Still bound a bridge that keeps reconnecting.
-            Self::Play | Self::Run => {
-                (last_progress + SINGLE_START_TIMEOUT).min(started + SINGLE_START_TIMEOUT * 2)
-            }
+            // A large place can spend most of startup loading before either
+            // bridge connects. start_was_ignored handles a missing engine.
+            Self::Play | Self::Run => started + Duration::from_secs(40),
         }
     }
 
@@ -3635,7 +3633,7 @@ impl PlayLaunchPlan {
     fn sign_timeout(self) -> Duration {
         match self {
             Self::Multi(_) => MULTI_START_SIGN_TIMEOUT,
-            Self::Play | Self::Run => SINGLE_START_TIMEOUT,
+            Self::Play | Self::Run => SINGLE_START_SIGN_TIMEOUT,
         }
     }
 
@@ -3654,7 +3652,7 @@ impl PlayLaunchPlan {
 const START_ATTEMPTS: u32 = 3;
 const START_RETRY_WINDOW: Duration = Duration::from_secs(60);
 const START_RETURN_GRACE: Duration = Duration::from_secs(5);
-const SINGLE_START_TIMEOUT: Duration = Duration::from_secs(20);
+const SINGLE_START_SIGN_TIMEOUT: Duration = Duration::from_secs(20);
 const MULTI_START_SIGN_TIMEOUT: Duration = Duration::from_secs(30);
 const LEFTOVER_GRACE: Duration = Duration::from_secs(10);
 
@@ -6782,6 +6780,16 @@ pub(crate) struct TestLaunch {
 #[cfg(test)]
 mod play_state_tests {
     use super::*;
+
+    #[test]
+    fn a_running_place_can_take_thirty_seconds_to_load_its_first_bridge() {
+        let start = Instant::now();
+        let load = Duration::from_secs(30);
+        let plan = PlayLaunchPlan::Play;
+        assert!(plan.start_was_ignored(load, false, Some(true)));
+        assert!(!plan.start_was_ignored(load, true, Some(true)));
+        assert!(plan.start_deadline(start, start) > start + load);
+    }
 
     #[test]
     fn wait_observes_and_captures_the_same_client() {
