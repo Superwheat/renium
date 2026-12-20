@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.7.5 - 2026-12-20
+
+### Improvements
+
+- Renium connects before Studio finishes opening its panels. Play sessions skip the editor panels entirely.
+- If Studio runs out of WebSocket connections, a warning appears in the viewport even when the Renium panel is closed. Dismiss it once or free up connections and it clears automatically.
+- Agents can see a pending push while the panel is still loading. The updated guide asks them to explain what changes in the game, recommend a merge and get your approval.
+
+### Bug fixes
+
+- Live Sync can start in a new project before the first pull creates the `instances` folder.
+- On Windows, closing an MCP session no longer takes down Studio and the shared Renium daemon with it.
+- Play and Run give a slow-loading place up to 40 seconds to connect once Studio starts the session. A fast launch still returns as soon as it is ready.
+
 ## 0.7.4 - 2026-12-19
 
 ### Improvements
