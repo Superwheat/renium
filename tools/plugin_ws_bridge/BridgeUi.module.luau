@@ -2024,6 +2024,55 @@ end
 -- Review reports and shortcuts are available even while Studio is creating its dock widgets.
 function BridgeUi.create(plugin, bridgeInfo)
 	local ui = { actions = createActions(plugin) }
+	-- The dock may be closed or still loading when Studio refuses the socket.
+	local warning
+	function ui.setWebsocketWarning(message)
+		if warning then
+			warning:Destroy()
+			warning = nil
+		end
+		if not message then return end
+
+		local screen = Instance.new("ScreenGui")
+		screen.Name = "ReniumWebSocketWarning"
+		screen.Archivable = false
+		screen.ResetOnSpawn = false
+		screen.DisplayOrder = 2147483647
+		local refs = newRefs()
+		local p = refs.palette
+		local card = makeCard(screen, "Warning", refs)
+		card.AnchorPoint = Vector2.new(0.5, 0)
+		card.Position = UDim2.new(0.5, 0, 0, 16)
+		card.Size = UDim2.new(1, -32, 0, 0)
+		local limit = Instance.new("UISizeConstraint")
+		limit.MaxSize = Vector2.new(400, math.huge)
+		limit.Parent = card
+		addPadding(card, 16, 44, 12, 12)
+
+		local text = Instance.new("Frame")
+		text.Size = UDim2.fromScale(1, 0)
+		text.AutomaticSize = Enum.AutomaticSize.Y
+		text.BackgroundTransparency = 1
+		text.Parent = card
+		addVerticalList(text, 4)
+		local title = makeText(text, "Title", "WebSocket limit reached", { font = FONT_MEDIUM, autoHeight = true, wrap = true })
+		title.TextColor3 = if isDarkTheme(p) then WARN_AMBER else Color3.fromRGB(142, 79, 0)
+		local body = makeText(text, "Message", message, { size = TEXT_XS, autoHeight = true, wrap = true })
+		body.TextColor3 = p.Text
+		local close = makeIconButton(card, "Dismiss")
+		close.Position = UDim2.new(1, 4, 0, -6)
+		close.BackgroundTransparency = 1
+		close.Text = "×"
+		close.TextSize = 24
+		close.TextColor3 = p.Text
+		close.Activated:Connect(function()
+			ui.setWebsocketWarning(nil)
+		end)
+		applyThemeToRefs(refs, p)
+		warning = screen
+		screen.Parent = game:GetService("CoreGui")
+	end
+
 	-- The first connection attempt can report a problem before the panel exists.
 	local pending
 	function ui.notify(...)

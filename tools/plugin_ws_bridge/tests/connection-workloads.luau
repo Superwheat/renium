@@ -277,19 +277,18 @@ context.ui.mount = function()
 	assert(#sockets == previous + 1, "Edit must connect before creating dock widgets")
 end
 Connection.create(context)
-local notices = 0
-context.ui.notify = function(key)
-	assert(key == "websocket-limit")
-	notices += 1
+local notices = {}
+context.ui.setWebsocketWarning = function(message)
+	table.insert(notices, message ~= nil)
 end
 context.httpService.CreateWebStreamClient = function() error("Too many WebStreamClients active") end
 config.connectAll()
 config.connectAll()
-assert(notices == 1 and panelReason() == "websocketLimit")
+assert(#notices == 1 and notices[1] and panelReason() == "websocketLimit")
 context.httpService.CreateWebStreamClient = createClient
 config.connectAll()
 sockets[#sockets].Opened:Fire()
-assert(config.hasOpenChannel() and panelReason() == nil)
+assert(config.hasOpenChannel() and notices[2] == false and panelReason() == nil)
 config.startedInPlayMode = true
 context.ui.mount = function() error("Play created editor widgets") end
 Connection.create(context)

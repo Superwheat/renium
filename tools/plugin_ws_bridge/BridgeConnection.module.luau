@@ -364,12 +364,12 @@ function BridgeConnection.create(context)
 		if websocketLimited == limited then return end
 		websocketLimited = limited
 		if not limited then
-			ui.dismissNotification("websocket-limit")
+			ui.setWebsocketWarning(nil)
 			recordPanelState(nil)
 		elseif runtimeSettings.notifications then
 			local message = "Disconnect other plugins that use WebSockets to free a connection for Renium."
 			bridgeLog("warn", "Studio WebSocket limit reached. " .. message)
-			ui.notify("websocket-limit", "WebSocket limit reached", message)
+			ui.setWebsocketWarning(message)
 		end
 	end
 
