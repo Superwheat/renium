@@ -576,6 +576,9 @@ fn panel_finding(
         let place = &record.place;
         let at = clock_utc(record.at);
         let text = match record.reason.as_str() {
+            "websocketLimit" => format!(
+                "Studio reached its WebSocket limit in \"{place}\". Disconnect other plugins that use WebSockets to free a connection for Renium."
+            ),
             "user" => format!(
                 "The Studio with \"{place}\" open was disconnected in its Renium panel at {at} (Disconnect was pressed there), so it serves no command. Ask the user to press Connect in that Studio's Renium panel, or reopen the place with `rbx ro`."
             ),
@@ -1156,6 +1159,7 @@ mod tests {
         let settings = super::panel_settings_in(
             r#"{"Renium_ports":[8781,8782],"Renium_autoConnect":false,"Renium_panelState":{
                 "1:Old":{"reason":"user","at":100,"place":"Old","placeId":1},
+                "3:Race":{"reason":"websocketLimit","at":90061,"place":"Race","placeId":3},
                 "2:Arena":{"reason":"user","at":90061,"place":"Arena","placeId":2}}}"#,
         )
         .unwrap();
@@ -1184,6 +1188,8 @@ mod tests {
         let later = [(Some(100000), None)];
         let other = [(Some(50), Some("Lobby - Roblox Studio"))];
         let pressed = super::panel_finding(&settings, &arena, Some(&[8781, 8782])).unwrap();
+        let full = super::panel_finding(&settings, &[(Some(90000), Some("Race"))], None);
+        assert!(verdict(full.as_ref(), false).contains("WebSocket limit"));
         let alone = verdict(Some(&pressed), false);
         assert!(
             alone.contains("\"Arena\"") && alone.contains("01:01 UTC") && !alone.contains("Old"),

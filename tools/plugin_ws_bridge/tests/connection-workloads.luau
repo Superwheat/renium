@@ -80,7 +80,7 @@ local context = {
 		actions = { connect = { Triggered = signal() }, disconnect = { Triggered = signal() }, lock = { Triggered = signal() } },
 		settingOptionButtons = {}, settingToggles = {}, settingInputs = {}, conflictOptionButtons = {},
 		setRuntimeSettingActive = noop, setRuntimeSettingText = noop, setConflictResolutionActive = noop,
-		setPlayModeHidden = noop, dismissNotification = noop,
+		mount = noop, dismissNotification = noop,
 	},
 	settingsModule = { loadHost = function() return "127.0.0.1" end, loadPorts = function() return { 8781 } end, loadConflictResolution = noop },
 	runtimeSettings = settings,
@@ -269,6 +269,32 @@ context.ui.panelDisconnectButton.MouseButton1Click:Fire()
 assert(not config.hasOpenChannel() and not config.bridgeConnectRequested)
 assert(#timers == 0, "intentional disconnect must not schedule a reconnect")
 assert(panelReason() == "user", "a pressed Disconnect must be on disk for the daemon")
+
+local previous, createClient = #sockets, context.httpService.CreateWebStreamClient
+settings.autoConnect = true
+settings.notifications = true
+context.ui.mount = function()
+	assert(#sockets == previous + 1, "Edit must connect before creating dock widgets")
+end
+Connection.create(context)
+local notices = 0
+context.ui.notify = function(key)
+	assert(key == "websocket-limit")
+	notices += 1
+end
+context.httpService.CreateWebStreamClient = function() error("Too many WebStreamClients active") end
+config.connectAll()
+config.connectAll()
+assert(notices == 1 and panelReason() == "websocketLimit")
+context.httpService.CreateWebStreamClient = createClient
+config.connectAll()
+sockets[#sockets].Opened:Fire()
+assert(config.hasOpenChannel() and panelReason() == nil)
+config.startedInPlayMode = true
+context.ui.mount = function() error("Play created editor widgets") end
+Connection.create(context)
+assert(#sockets == previous + 3, "Play must connect without widgets")
+
 local Status = luau.load(fs.readFile("tools/plugin_ws_bridge/BridgeStatus.module.luau"), {
 	environment = { DateTime = { fromUnixTimestamp = function()
 		return { FormatLocalTime = function() return "12:00" end }

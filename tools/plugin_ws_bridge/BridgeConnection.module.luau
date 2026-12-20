@@ -168,7 +168,7 @@ function BridgeConnection.create(context)
 			end
 		end
 	end
-	function Config.sendWatchdogIncident(incident)
+	local function sendWatchdogIncident(incident)
 		for _, channel in ipairs(channels) do
 			if channel.open and channel.client then
 				TransportModule.sendEnvelope(channel.client, { event = "watchdogIncident", result = incident })
@@ -177,6 +177,7 @@ function BridgeConnection.create(context)
 		end
 		return false
 	end
+	if context.watchdog then context.watchdog.setIncidentSink(sendWatchdogIncident) end
 	local connectChannel
 	local releaseClient
 	local recoverClient
@@ -219,6 +220,7 @@ function BridgeConnection.create(context)
 	end
 
 	local function applyRuntimeSettingsToUi()
+		if not ui.setRuntimeSettingActive then return end
 		for key, value in pairs(runtimeSettings) do
 			ui.setRuntimeSettingActive(key, value)
 		end
@@ -353,6 +355,20 @@ function BridgeConnection.create(context)
 	local function conciseConnectionError(reason)
 		local text = string.gsub(tostring(reason or "connection failed"), "[%c\r\n]+", " ")
 		return if #text > 140 then string.sub(text, 1, 137) .. "..." else text
+	end
+
+	local websocketLimited = false
+	local function setWebsocketLimit(limited)
+		if websocketLimited == limited then return end
+		websocketLimited = limited
+		if not limited then
+			ui.dismissNotification("websocket-limit")
+			recordPanelState(nil)
+		elseif runtimeSettings.notifications then
+			local message = "Disconnect other plugins that use WebSockets to free a connection for Renium."
+			bridgeLog("warn", "Studio WebSocket limit reached. " .. message)
+			ui.notify("websocket-limit", "WebSocket limit reached", message)
+		end
 	end
 
 	local function markConnectionFailure(channel, reason)
@@ -909,7 +925,7 @@ function BridgeConnection.create(context)
 				Config.bridgeConnectedOnce = false
 				Config.bridgeConnectDeadline = 0
 				Config.bridgeConnectionStatus = "Disconnected (auto reconnect is off)"
-				recordPanelState("autoReconnectOff")
+				recordPanelState(if websocketLimited then "websocketLimit" else "autoReconnectOff")
 				updateStatusText()
 			end
 			return
@@ -1079,6 +1095,7 @@ function BridgeConnection.create(context)
 
 	function Config.disconnectAll(reason, unloading)
 		local isUnloading = unloading == true
+		setWebsocketLimit(false)
 		shutdownRequests(isUnloading)
 		Config.bridgeConnectRequested = false
 		Config.bridgeConnectedOnce = false
@@ -1177,6 +1194,12 @@ function BridgeConnection.create(context)
 		if not ok or not client then
 			channel.connecting = false
 			channel.open = false
+			if string.find(tostring(client), "Too many WebStreamClients active", 1, true) then
+				if not websocketLimited and not Config.hasOpenChannel() then
+					recordPanelState("websocketLimit")
+				end
+				setWebsocketLimit(true)
+			end
 			recordReconnectFailure(channel)
 			markConnectionFailure(channel, client or "could not create WebSocket client")
 			if not pluginUnloading then
@@ -1187,6 +1210,13 @@ function BridgeConnection.create(context)
 		end
 
 		channel.client = client
+		if websocketLimited then
+			if channels[1].client and channels[#channels].client then
+				setWebsocketLimit(false)
+			else
+				recordPanelState(nil)
+			end
+		end
 		local clientConnections = {}
 		channel.clientConnections = clientConnections
 		channel.open = false
@@ -1281,7 +1311,7 @@ function BridgeConnection.create(context)
 		Config.bridgeConnectSession += 1
 		local session = Config.bridgeConnectSession
 		Config.bridgeConnectionStatus = "Connecting..."
-		recordPanelState(nil)
+		if not websocketLimited then recordPanelState(nil) end
 		updateStatusText()
 		Config.bridgeConnectDeadline = os.clock() + context.connectSessionTimeoutSeconds
 		for _, channel in ipairs(channels) do
@@ -1363,6 +1393,43 @@ function BridgeConnection.create(context)
 		syncConfigState()
 	end
 
+	syncConfigState()
+	applyRuntimeSettings()
+	plugin.Unloading:Connect(function()
+		pluginUnloading = true
+		Config.disconnectAll("Plugin unloading", true)
+		table.clear(channels)
+		syncConfigState()
+	end)
+
+	Config.resetChannels()
+	updateStatusText()
+	if runtimeSettings.autoConnect then
+		Config.connectAll()
+	else
+		recordPanelState("autoConnectOff")
+	end
+
+	local function connect()
+		if not pluginUnloading and (not Config.applyWidgetSettings or Config.applyWidgetSettings(false)) then
+			Config.connectAll()
+		end
+	end
+	local function disconnect()
+		if not pluginUnloading then
+			Config.disconnectAll("Disconnected")
+			recordPanelState("user")
+		end
+	end
+	ui.actions.connect.Triggered:Connect(connect)
+	ui.actions.disconnect.Triggered:Connect(disconnect)
+	if Config.startedInPlayMode then return end
+
+	-- CreateDockWidgetPluginGuiAsync yields. The sockets and request handlers
+	-- must already be running, including when a review comes in immediately.
+	ui.mount()
+	if pluginUnloading then return end
+
 	function Config.applyWidgetSettings(reconnectIfRequested)
 		local rawHost = string.gsub(ui.hostBox.Text or "", "^%s*(.-)%s*$", "%1")
 		local typedHost = if rawHost == "" then context.defaultHost else rawHost
@@ -1396,38 +1463,13 @@ function BridgeConnection.create(context)
 		return true
 	end
 
-	syncConfigState()
 	ui.hostBox.Text = host
 	ui.portsBox.Text = table.concat(ports, ",")
-	applyRuntimeSettings()
 	applyRuntimeSettingsToUi()
+	updateStatusText()
 
-	ui.panelConnectButton.MouseButton1Click:Connect(function()
-		if pluginUnloading then
-			return
-		end
-		if Config.applyWidgetSettings(false) then
-			Config.connectAll()
-		end
-	end)
-	ui.panelDisconnectButton.MouseButton1Click:Connect(function()
-		if pluginUnloading then
-			return
-		end
-		Config.disconnectAll("Disconnected")
-		recordPanelState("user")
-	end)
-	ui.actions.connect.Triggered:Connect(function()
-		if not pluginUnloading and Config.applyWidgetSettings(false) then
-			Config.connectAll()
-		end
-	end)
-	ui.actions.disconnect.Triggered:Connect(function()
-		if not pluginUnloading then
-			Config.disconnectAll("Disconnected")
-			recordPanelState("user")
-		end
-	end)
+	ui.panelConnectButton.MouseButton1Click:Connect(connect)
+	ui.panelDisconnectButton.MouseButton1Click:Connect(disconnect)
 	ui.actions.lock.Triggered:Connect(function()
 		if not pluginUnloading then
 			local details = context.inspectSessionLock()
@@ -1517,23 +1559,6 @@ function BridgeConnection.create(context)
 		end)
 	end
 	ui.setConflictResolutionActive(SettingsModule.loadConflictResolution(plugin, context.settingsPrefix, nil))
-
-	ui.setPlayModeHidden(Config.startedInPlayMode)
-
-	plugin.Unloading:Connect(function()
-		pluginUnloading = true
-		Config.disconnectAll("Plugin unloading", true)
-		table.clear(channels)
-		syncConfigState()
-	end)
-
-	Config.resetChannels()
-	updateStatusText()
-	if runtimeSettings.autoConnect then
-		Config.connectAll()
-	else
-		recordPanelState("autoConnectOff")
-	end
 end
 
 return BridgeConnection

@@ -29,7 +29,9 @@ When the user says sync or start sync they mean Live Sync, not a scoped `pl` or 
 - Runtime behavior: Play answers one specific question (input, replication, physics, errors); know the expected result first.
 - Visual behavior: capture the real client with real input (`rs`, `inp`, `re`) and read `rf` frames; scripts cannot see it.
 
-With Live Sync on, trust file edits: no push, poll or Play after each save; `lst --wait` only after a reported problem. A `ps` over 5 changes (default threshold) applies nothing and returns its change list unless its script files are named on the command line; check it, then pass `--yes`. Reuse Play sessions, batch checks, never stop a user's session; wait with `rbx wait EXPR -t N`, or `rbx wait 30s` for a fixed time. `rbx ck FILE` checks syntax without pushing; never `loadstring`.
+With Live Sync on, trust file edits. Skip pushes, polls and Play after each save. Use `lst --wait` only after a reported problem. Reuse Play sessions, batch checks and never stop a user's session. Wait with `rbx wait EXPR -t N` or `rbx wait 30s`. Check syntax with `rbx ck FILE`, never `loadstring`.
+
+On `heldForReview`, `syncReview` or a conflict, read `review` or run `rbx lst --details` right away. Briefly explain what would change in the game in plain language. Recommend the best merge that preserves both sides' intent and ask the user to confirm before applying it. Don't wait for a Studio panel. For a held push, rerun with `--yes` only after approval.
 
 ## Shortcuts
 

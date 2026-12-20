@@ -294,11 +294,11 @@ function BridgePluginRuntime.start(context)
 	Config.hasLiveSyncLockNews = sessionLock.liveSyncNews
 
 	local ui = UiModule.create(plugin, {
+		play = Config.startedInPlayMode,
 		version = BRIDGE_VERSION,
 		buildUnix = BRIDGE_BUILD_UNIX,
 		initiallyConnecting = initialRuntimeSettings.autoConnect,
 	})
-	ui.setPlayModeHidden(Config.isPlayModeActiveForBridge())
 	-- The daemon's waiting status request answers at once with who holds Live
 	-- Sync now; the panel says the same.
 	reportLiveSyncMoved = function(details)
@@ -659,6 +659,7 @@ function BridgePluginRuntime.start(context)
 			end
 		end
 		if selectedScript == nil then
+			if not ui.showWidget then return end
 			ui.notify(
 				"reveal-script",
 				"No script is selected",
@@ -673,6 +674,7 @@ function BridgePluginRuntime.start(context)
 		local pathSegments, pathOrdinals = IdentityModule.getRefPathParts(selectedScript)
 		local serviceName = if pathSegments then tostring(pathSegments[1] or "") else ""
 		if pathSegments == nil or pathOrdinals == nil or not ALLOWED_SERVICES[serviceName] then
+			if not ui.showWidget then return end
 			ui.notify(
 				"reveal-script",
 				"Selected script is outside the synced tree",
@@ -725,7 +727,7 @@ function BridgePluginRuntime.start(context)
 	-- Studio selects every object that undoing or redoing a waypoint restores.
 	-- A Renium sync can restore hundreds, so the selection the user had is put
 	-- back after Studio reacts to one of Renium's own waypoints.
-	do
+	if not Config.startedInPlayMode then
 		local ChangeHistoryService = game:GetService("ChangeHistoryService")
 		local previousSelection: { Instance } = Selection:Get()
 		local currentSelection: { Instance } = previousSelection
@@ -939,6 +941,7 @@ function BridgePluginRuntime.start(context)
 	end, exportPropertyRelevant)
 
 	function Config.updateStatusText()
+		if not ui.updateStatus then return end
 		local statusState = {
 			bridgeVersion = BRIDGE_VERSION,
 			bridgeBuildUnix = BRIDGE_BUILD_UNIX,
@@ -4883,6 +4886,13 @@ function BridgePluginRuntime.start(context)
 		publishPlace = true,
 	}
 
+	for _, property in { "Name", "PlaceId", "GameId" } do
+		lifetimeConnections[#lifetimeConnections + 1] = game:GetPropertyChangedSignal(property):Connect(
+			Config.watchdog.wrapCallback(`DataModel.{property}`, function()
+				Config.notifyBridgeInfoChanged()
+			end, { circuitBreaker = true })
+		)
+	end
 	ConnectionModule.create({
 		plugin = plugin,
 		config = Config,
@@ -4964,14 +4974,7 @@ function BridgePluginRuntime.start(context)
 			end
 		end,
 	})
-	Config.watchdog.setIncidentSink(Config.sendWatchdogIncident)
-	for _, property in { "Name", "PlaceId", "GameId" } do
-		lifetimeConnections[#lifetimeConnections + 1] = game:GetPropertyChangedSignal(property):Connect(
-			Config.watchdog.wrapCallback(`DataModel.{property}`, function()
-				Config.notifyBridgeInfoChanged()
-			end, { circuitBreaker = true })
-		)
-	end
+	if Config.startedInPlayMode then return end
 	local studioChangeStatusUpdatePending = false
 	Config.studioChangeNotificationConnection = Config.studioChanges.onChanged(function()
 		if studioChangeStatusUpdatePending then

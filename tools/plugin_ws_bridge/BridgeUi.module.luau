@@ -1781,13 +1781,8 @@ local function buildReviewWidget(plugin)
 	return reviewUi
 end
 
-function BridgeUi.create(plugin, bridgeInfo)
-	local versionText = "v" .. tostring(bridgeInfo.version)
-	local tooltipVersion = (" %s build %s"):format(versionText, tostring(bridgeInfo.buildUnix))
-
-	local toolbar = plugin:CreateToolbar("Renium")
-	local openButton = toolbar:CreateButton("Renium", "Open or close Renium" .. tooltipVersion, TOOLBAR_ICON)
-	local actions = {
+local function createActions(plugin)
+	return {
 		connect = plugin:CreatePluginAction(
 			"ReniumConnect",
 			"Connect Renium",
@@ -1831,7 +1826,13 @@ function BridgeUi.create(plugin, bridgeInfo)
 			true
 		),
 	}
+end
 
+local function buildPanels(plugin, ui, bridgeInfo)
+	local versionText = "v" .. tostring(bridgeInfo.version)
+	local tooltipVersion = (" %s build %s"):format(versionText, tostring(bridgeInfo.buildUnix))
+	local toolbar = plugin:CreateToolbar("Renium")
+	local openButton = toolbar:CreateButton("Renium", "Open or close Renium" .. tooltipVersion, TOOLBAR_ICON)
 	local settingsUi = buildSettingsWidget(plugin)
 	local statusUi = buildStatusWidget(plugin, versionText)
 	if bridgeInfo.initiallyConnecting == true then
@@ -1846,23 +1847,14 @@ function BridgeUi.create(plugin, bridgeInfo)
 		settingsUi.open()
 	end)
 
-	local ui = {
-		openButton = openButton,
-		settingsWidget = settingsUi.widget,
-		openSettings = settingsUi.open,
-		panelConnectButton = statusUi.connectButton,
-		panelDisconnectButton = statusUi.disconnectButton,
-		hostBox = settingsUi.hostBox,
-		portsBox = settingsUi.portsBox,
-		conflictOptionButtons = settingsUi.conflictOptionButtons,
-		settingOptionButtons = settingsUi.settingOptionButtons,
-		settingInputs = settingsUi.settingInputs,
-		settingToggles = settingsUi.settingToggles,
-		actions = actions,
-		_lastView = nil,
-		_playModeHidden = false,
-		_conflictValue = nil,
-	}
+	ui.panelConnectButton = statusUi.connectButton
+	ui.panelDisconnectButton = statusUi.disconnectButton
+	ui.hostBox = settingsUi.hostBox
+	ui.portsBox = settingsUi.portsBox
+	ui.conflictOptionButtons = settingsUi.conflictOptionButtons
+	ui.settingOptionButtons = settingsUi.settingOptionButtons
+	ui.settingInputs = settingsUi.settingInputs
+	ui.settingToggles = settingsUi.settingToggles
 
 	local notificationKey = nil
 	local notificationAction = nil
@@ -2007,11 +1999,6 @@ function BridgeUi.create(plugin, bridgeInfo)
 	ui.setRuntimeSettingText = settingsUi.setRuntimeSettingText
 
 	function ui.showWidget()
-		if ui._playModeHidden then
-			statusUi.widget.Enabled = false
-			openButton:SetActive(false)
-			return
-		end
 		statusUi.widget.Enabled = true
 		openButton:SetActive(true)
 		pcall(statusUi.widget.RequestRaise, statusUi.widget)
@@ -2024,10 +2011,6 @@ function BridgeUi.create(plugin, bridgeInfo)
 	end
 
 	function ui.toggleWidget()
-		if ui._playModeHidden then
-			ui.hideWidget()
-			return
-		end
 		if statusUi.widget.Enabled then
 			ui.hideWidget()
 		else
@@ -2035,13 +2018,27 @@ function BridgeUi.create(plugin, bridgeInfo)
 		end
 	end
 
-	function ui.setPlayModeHidden(hidden)
-		ui._playModeHidden = hidden
-		if ui._playModeHidden then
-			ui.hideWidget()
+	return settingsUi, statusUi, openButton
+end
+
+-- Review reports and shortcuts are available even while Studio is creating its dock widgets.
+function BridgeUi.create(plugin, bridgeInfo)
+	local ui = { actions = createActions(plugin) }
+	-- The first connection attempt can report a problem before the panel exists.
+	local pending
+	function ui.notify(...)
+		if not bridgeInfo.play then pending = table.pack(...) end
+	end
+	function ui.dismissNotification(key)
+		if pending and pending[1] == key then pending = nil end
+	end
+	function ui.mount()
+		BridgeUi.mount(plugin, ui, bridgeInfo)
+		if pending then
+			ui.notify(table.unpack(pending, 1, pending.n))
+			pending = nil
 		end
 	end
-
 	local reviewUi = nil
 	local reviewState = nil
 	local finishedReviewDecisions = {}
@@ -2164,7 +2161,7 @@ function BridgeUi.create(plugin, bridgeInfo)
 		if
 			tostring(runtimeSettings.displayPrompts or "") == "never"
 			or changeCount <= threshold
-			or ui._playModeHidden
+			or bridgeInfo.play
 		then
 			return { required = false }
 		end
@@ -2352,24 +2349,34 @@ function BridgeUi.create(plugin, bridgeInfo)
 		return if reviewState ~= nil and reviewState.decision == nil then 1 else 0
 	end
 
-	statusUi.widget:GetPropertyChangedSignal("Enabled"):Connect(function()
-		openButton:SetActive(statusUi.widget.Enabled and not ui._playModeHidden)
-	end)
-	openButton:SetActive(statusUi.widget.Enabled and not ui._playModeHidden)
-
-	openButton.Click:Connect(function()
-		ui.toggleWidget()
-	end)
-	actions.status.Triggered:Connect(ui.showWidget)
-	actions.review.Triggered:Connect(function()
+	ui.actions.review.Triggered:Connect(function()
 		if reviewUi and reviewState and not reviewState.decision then
 			reviewUi.widget.Enabled = true
 			reviewUi.widget:RequestRaise()
-		else
+		elseif ui.showWidget then
 			ui.showWidget()
 			ui.notify("no-review", "No review is waiting", "Renium has no pending changes to review.", nil, nil, false)
 		end
 	end)
+
+	function ui.applyReviewTheme(p)
+		if reviewUi then
+			applyThemeToRefs(reviewUi.refs, p)
+			reviewUi.refreshList()
+		end
+	end
+
+	return ui
+end
+
+function BridgeUi.mount(plugin, ui, bridgeInfo)
+	local settingsUi, statusUi, openButton = buildPanels(plugin, ui, bridgeInfo)
+	statusUi.widget:GetPropertyChangedSignal("Enabled"):Connect(function()
+		openButton:SetActive(statusUi.widget.Enabled)
+	end)
+	openButton:SetActive(statusUi.widget.Enabled)
+	openButton.Click:Connect(ui.toggleWidget)
+	ui.actions.status.Triggered:Connect(ui.showWidget)
 
 	function ui.updateStatus(view)
 		ui._lastView = view
@@ -2396,10 +2403,7 @@ function BridgeUi.create(plugin, bridgeInfo)
 		local p = palette(settings().Studio.Theme)
 		applyThemeToRefs(statusUi.refs, p)
 		applyThemeToRefs(settingsUi.refs, p)
-		if reviewUi then
-			applyThemeToRefs(reviewUi.refs, p)
-			reviewUi.refreshList()
-		end
+		ui.applyReviewTheme(p)
 		settingsUi.paintSegments()
 		if ui._lastView then
 			ui.updateStatus(ui._lastView)
@@ -2408,8 +2412,6 @@ function BridgeUi.create(plugin, bridgeInfo)
 
 	ui.applyStudioTheme()
 	settings().Studio.ThemeChanged:Connect(ui.applyStudioTheme)
-
-	return ui
 end
 
 return BridgeUi

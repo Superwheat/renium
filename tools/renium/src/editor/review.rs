@@ -1120,7 +1120,7 @@ fn held_editor_summary(
     summary.insert(
         "next".to_string(),
         Value::String(
-            "nothing was applied; check `review`, then rerun with --yes to apply, or change the files"
+            "Nothing was applied. Explain the changes in `review` and ask the user before rerunning with --yes."
                 .to_string(),
         ),
     );

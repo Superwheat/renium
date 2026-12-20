@@ -5183,7 +5183,7 @@ fn edit_wait_in_slices(
     }
 }
 
-const SYNC_REVIEW_NOTICE: &str = "Live Sync is waiting for a decision and is not writing; `rbx lst --details` lists the differences and `rbx lon --prefer studio|editor` resolves them; `rbx test --push FILE...` sends named scripts into a test meanwhile";
+const SYNC_REVIEW_NOTICE: &str = "Live Sync is paused for review. Run `rbx lst --details` now, briefly explain the differences and ask the user to confirm the best merge.";
 
 /// A Live Sync review used to show only in the Studio widget. Every successful
 /// command on that place reports it until the review is resolved; the Live
