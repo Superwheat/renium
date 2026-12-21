@@ -474,7 +474,10 @@ else {
     if ($IsMacOS) {
         $releaseInstallerLauncher = Join-Path $releaseDirectory "Install Renium.command"
         Copy-Item -LiteralPath (Join-Path $repositoryRoot "tools\renium\package\install-macos.command") -Destination $releaseInstallerLauncher
-        $releaseSupportFiles += $releaseInstallerLauncher
+        Invoke-Checked -File chmod -Arguments @("+x", $releaseInstallerLauncher, $releaseRbx, $releaseInstaller)
+        $macInstaller = Join-Path $releaseDirectory "Install-Renium.pkg"
+        Invoke-Checked -File sh -Arguments @((Join-Path $repositoryRoot "tools/build-macos-launcher.sh"), $cliVersion, $macInstaller)
+        $releaseSupportFiles += @($releaseInstallerLauncher, $macInstaller)
     }
 }
 

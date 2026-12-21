@@ -23,3 +23,6 @@
 *.mp3 binary
 *.ogg binary
 rbx text eol=lf
+tools/build-macos-launcher.sh text eol=lf
+tools/renium/package/install.sh text eol=lf
+tools/renium/package/install-macos.command text eol=lf

@@ -694,6 +694,11 @@ case "$(uname -m)" in
 esac
 studio_arch="$arch"
 if [ "$os" = "macos" ]; then
+  # Terminal can run under Rosetta even on Apple Silicon.
+  if [ "$(sysctl -n hw.optional.arm64 2>/dev/null || true)" = 1 ]; then
+    arch=arm64
+    studio_arch=arm64
+  fi
   case "$arch" in
     x64) studio_host_arch="x86_64" ;;
     arm64) studio_host_arch="arm64" ;;
@@ -709,11 +714,12 @@ if [ "$os" = "macos" ]; then
     fi
   done
   if [ -n "$studio_executable" ]; then
-    studio_archs="$(lipo -archs "$studio_executable")"
-    case " $studio_archs " in
-      *" $studio_host_arch "*) studio_arch="$arch" ;;
-      *" arm64 "*) studio_arch="arm64" ;;
-      *" x86_64 "*) studio_arch="x64" ;;
+    # file is included with macOS, even without the developer tools.
+    studio_archs="$(file -b "$studio_executable")"
+    case "$studio_archs" in
+      *"$studio_host_arch"*) studio_arch="$arch" ;;
+      *arm64*) studio_arch="arm64" ;;
+      *x86_64*) studio_arch="x64" ;;
       *) printf '%s\n' "Roblox Studio uses an unsupported architecture." >&2; exit 1 ;;
     esac
   fi
@@ -1059,6 +1065,21 @@ rm -rf "$previous_install" || printf '%s\n' "Renium was installed, but the previ
 
 printf '%s\n' "Renium $version was installed in $install_root."
 case ":$PATH:" in
-  *":$bin_root:"*) ;;
-  *) printf '%s\n' "Add $bin_root to PATH before using rbx." ;;
+  *":$bin_root:"*|*":$stable_bin_root:"*) exit 0 ;;
 esac
+if [ "$os" = macos ]; then
+  profile=""
+  case "${SHELL:-/bin/zsh}" in
+    */zsh) profile="${ZDOTDIR:-$HOME}/.zprofile" ;;
+    */bash)
+      for profile in "$HOME/.bash_profile" "$HOME/.bash_login" "$HOME/.profile"; do
+        [ ! -f "$profile" ] || break
+      done ;;
+  esac
+  entry='export PATH="$HOME/.renium/bin:$PATH"'
+  if [ -n "$profile" ] && { grep -Fxq "$entry" "$profile" 2>/dev/null || printf '\n%s\n' "$entry" >> "$profile"; }; then
+    printf '%s\n' "Open a new terminal to use rbx."
+    exit 0
+  fi
+fi
+printf '%s\n' "Add $bin_root to PATH before using rbx."
