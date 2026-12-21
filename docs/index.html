@@ -32,7 +32,7 @@
       "description": "Two-way file sync, Git version control and playtest automation for Roblox Studio."
     }
   </script>
-  <script>document.documentElement.classList.add("js")</script>
+  <script>if (!/bot|crawl|spider|slurp|google|bing|yandex|baidu|duckduck|headless|lighthouse|preview|facebookexternalhit|embed/i.test(navigator.userAgent)) document.documentElement.classList.add("js")</script>
   <style>
     :root {
       color-scheme: dark;
@@ -317,7 +317,7 @@
   </footer>
   <script>
     (() => {
-      const still = matchMedia("(prefers-reduced-motion: reduce)").matches || !("IntersectionObserver" in window);
+      const still = !document.documentElement.classList.contains("js") || matchMedia("(prefers-reduced-motion: reduce)").matches || !("IntersectionObserver" in window);
       const count = (el) => {
         const match = el.textContent.match(/^([\d.]+)(.*)$/);
         if (!match) return;
