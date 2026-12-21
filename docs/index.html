@@ -1,0 +1,350 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Renium for Roblox Studio | Two-way sync, Git and playtests</title>
+  <meta name="description" content="Sync Roblox Studio with local files and Git. Renium lets your AI agent edit locked properties, call protected Studio functions and run multiplayer playtests.">
+  <link rel="canonical" href="https://renium.wiki/">
+  <link rel="icon" href="https://raw.githubusercontent.com/Superwheat/renium/main/assets/icon-white.png">
+  <meta property="og:type" content="website">
+  <meta property="og:url" content="https://renium.wiki/">
+  <meta property="og:title" content="Renium for Roblox Studio">
+  <meta property="og:description" content="Two-way sync for your whole place. Give your AI agent access to locked Studio properties, protected functions and multiplayer playtests.">
+  <meta property="og:image" content="https://raw.githubusercontent.com/Superwheat/renium/main/assets/social-preview.png">
+  <meta property="og:image:alt" content="Renium — Two-way sync and automation for Roblox Studio">
+  <meta name="twitter:card" content="summary_large_image">
+  <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "SoftwareApplication",
+      "name": "Renium",
+      "url": "https://renium.wiki/",
+      "sameAs": "https://github.com/Superwheat/renium",
+      "applicationCategory": "DeveloperApplication",
+      "operatingSystem": ["Windows", "macOS", "Linux"],
+      "downloadUrl": "https://github.com/Superwheat/renium/releases/latest",
+      "description": "Two-way file sync, Git version control and playtest automation for Roblox Studio."
+    }
+  </script>
+  <script>document.documentElement.classList.add("js")</script>
+  <style>
+    :root {
+      color-scheme: dark;
+      --ink: #f5f6f7;
+      --text: #c1c4c9;
+      --muted-text: #989ea6;
+      --rule: #292c30;
+      --renium: #79daba;
+      --other: #a4acb5;
+      --mono: ui-monospace, "SFMono-Regular", Consolas, monospace;
+    }
+    * { box-sizing: border-box }
+    body {
+      max-width: 1152px; margin: auto; padding: 0 clamp(20px, 4vw, 52px);
+      background: #101113; color: var(--ink);
+      font: 16px/1.55 system-ui, sans-serif;
+    }
+    h1, h2, p, figure { margin: 0 }
+    h1, h2 { font-weight: 650; letter-spacing: -.045em; line-height: 1.12; text-wrap: balance }
+    h1 { font-size: clamp(42px, 7vw, 78px); letter-spacing: -.055em }
+    h2 { font-size: clamp(25px, 3vw, 34px) }
+    p { color: var(--text); text-wrap: pretty }
+    small, footer { color: var(--muted-text); font-size: 13px }
+    a { color: inherit; text-decoration: none }
+    a:hover, summary:hover { text-decoration: underline; text-underline-offset: .25em }
+    :focus-visible { outline: 2px solid var(--ink); outline-offset: 4px }
+    header, footer, nav, .brand, .heading, .axis { display: flex; align-items: center }
+    header, footer, .heading, .axis { justify-content: space-between }
+    header, footer { padding-block: 26px; flex-wrap: wrap; gap: 14px }
+    nav { gap: clamp(15px, 3vw, 34px); font-size: 14px; font-weight: 500; color: var(--text) }
+    nav a:hover { color: var(--ink) }
+    .brand { gap: 8px; font-size: 21px; font-weight: 650; letter-spacing: -.04em }
+    .hero { text-align: center; padding: clamp(42px, 5.5vw, 78px) 0 clamp(58px, 7vw, 96px) }
+    .hero p {
+      max-width: 33em; margin: 20px auto 28px;
+      font-size: clamp(17px, 1.8vw, 21px); letter-spacing: -.012em;
+    }
+    .hero p span { display: block; text-wrap: balance }
+    .download {
+      display: inline-block; padding: 12px 24px; border-radius: 8px;
+      background: var(--ink); color: #101113; font-size: 15px; font-weight: 600;
+    }
+    .download:hover { text-decoration: none; opacity: .88 }
+    section, footer { border-top: 1px solid var(--rule) }
+    section { padding-block: clamp(38px, 4.5vw, 58px) }
+    .heading { flex-wrap: wrap; gap: 10px; margin-bottom: 30px }
+    .heading a { color: var(--text); font-size: 14px; text-decoration: underline; text-underline-offset: 4px }
+    #benchmarks .heading { margin-bottom: 14px }
+    .capabilities { max-width: 76ch; margin-bottom: 28px }
+    .capabilities code { font: .94em var(--mono); color: var(--ink) }
+    .pair { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: clamp(32px, 6vw, 78px) }
+    .metric { font-size: clamp(18px, 2vw, 23px); font-weight: 550; letter-spacing: -.025em; line-height: 1.25 }
+    .metric strong { display: block; font-size: clamp(52px, 6vw, 72px); letter-spacing: -.06em; line-height: 1.12; font-weight: 650; text-indent: -.032em }
+    #benchmarks .metric strong { text-indent: -.016em }
+    .metric .leading-one { text-indent: -.095em }
+    figure { display: flex; flex-direction: column }
+    figcaption { flex: 1 }
+    figcaption p { font-size: 15px; margin-top: 10px }
+    .plot, .axis { --labels: 94px; padding-right: var(--labels) }
+    .plot { position: relative; margin-top: 40px; height: 148px }
+    .plot svg { width: 100%; height: 100%; display: block; overflow: visible }
+    polyline { fill: none; stroke: var(--other); stroke-width: 2; vector-effect: non-scaling-stroke }
+    polyline:last-child { stroke: var(--renium); stroke-width: 2.5 }
+    .plot span {
+      position: absolute; left: calc(100% - var(--labels) + 13px); top: 0; transform: translateY(-50%);
+      font-size: 13px; white-space: nowrap; color: var(--other);
+    }
+    .plot span:last-child { color: var(--renium) }
+    .plot b { display: block; font: 600 15px var(--mono) }
+    .axis { font-size: 12px; color: var(--muted-text); margin-top: 8px }
+    details { margin-top: 28px; font-size: 14px; color: var(--text) }
+    summary { width: fit-content; cursor: pointer; color: var(--ink); font-weight: 550; padding-block: 6px }
+    details p { margin: 12px 0; max-width: 85ch }
+    .scroll { overflow-x: auto }
+    table { width: 100%; border-collapse: collapse; font-size: 14px; text-align: right }
+    td, th { padding: 10px 0 10px 12px; border-bottom: 1px solid var(--rule) }
+    th { font-weight: 500; color: var(--muted-text) }
+    td { font: 14px var(--mono); white-space: nowrap }
+    tr > :first-child { text-align: left; padding-left: 0; font-family: inherit; white-space: normal }
+    tbody th { color: var(--ink); font-weight: 450 }
+    details table { min-width: 590px }
+    .sync { align-items: start }
+    .sync p { margin-top: 20px; max-width: 38ch }
+    .sync small { display: block; margin-top: 16px }
+    .bar { margin-top: 24px; color: var(--other); font-size: 14px }
+    .bar b { float: right; font: 15px var(--mono); line-height: 1.5 }
+    .bar::after { width: var(--width, 100%); content: ""; display: block; background: currentColor; height: 10px; margin-top: 9px; border-radius: 2px }
+    .bar + .bar { color: var(--renium); margin-top: 16px }
+    footer { padding-bottom: 40px }
+    a, .download { transition: color .2s ease, opacity .2s ease }
+    @media (prefers-reduced-motion: no-preference) {
+      :root { interpolate-size: allow-keywords }
+      html { scroll-behavior: smooth }
+      .js header { animation: fade .7s ease both }
+      .js .hero h1, .js .hero p span, .js .hero .download { animation: rise .9s cubic-bezier(.2, .7, .2, 1) both }
+      .js .hero p span:nth-child(1) { animation-delay: .1s }
+      .js .hero p span:nth-child(2) { animation-delay: .18s }
+      .js .hero p span:nth-child(3) { animation-delay: .26s }
+      .js .hero .download { animation-delay: .36s }
+      .js .reveal { opacity: 0; transform: translateY(18px); transition: opacity .8s ease, transform .8s cubic-bezier(.2, .7, .2, 1) }
+      .js .reveal.shown { opacity: 1; transform: none }
+      .js .plot svg { clip-path: inset(-6px 100% -6px 0); transition: clip-path 1.5s cubic-bezier(.45, 0, .2, 1) .15s }
+      .js .shown .plot svg { clip-path: inset(-6px -6px -6px 0) }
+      .js .plot span { opacity: 0; transition: opacity .6s ease 1.35s }
+      .js .shown .plot span { opacity: 1 }
+      .js .bar::after { transform: scaleX(0); transform-origin: left; transition: transform 1.1s cubic-bezier(.2, .7, .2, 1) .2s }
+      .js .bar + .bar::after { transition-delay: .35s }
+      .js .shown .bar::after { transform: none }
+      details::details-content { block-size: 0; overflow: clip; transition: block-size .45s cubic-bezier(.2, .7, .2, 1), content-visibility .45s allow-discrete }
+      details[open]::details-content { block-size: auto }
+      .download:hover { transform: translateY(-1px) }
+      .download { transition: color .2s ease, opacity .2s ease, transform .2s ease }
+    }
+    @keyframes fade { from { opacity: 0 } }
+    @keyframes rise { from { opacity: 0; transform: translateY(16px) } }
+    @media (max-width: 720px) {
+      header { padding-block: 18px }
+      header nav a:first-child { display: none }
+      h1 { font-size: clamp(41px, 11vw, 58px) }
+      .pair { grid-template-columns: 1fr; gap: 38px }
+      .heading { margin-bottom: 24px; flex-direction: column; align-items: flex-start }
+      h2 { text-wrap: pretty }
+      .sync { gap: 15px }
+      .plot { height: 123px }
+      .metric strong { font-size: 50px }
+      footer nav { font-size: 13px }
+    }
+    @media (max-width: 365px) {
+      header { gap: 8px }
+      header nav { gap: 11px; font-size: 13px }
+      .brand { font-size: 18px; gap: 5px }
+    }
+  </style>
+</head>
+<body>
+  <header id="top">
+    <a class="brand" href="#top"><img src="https://raw.githubusercontent.com/Superwheat/renium/main/assets/icon-white.png" width="30" height="30" alt="">Renium</a>
+    <nav>
+      <a href="#benchmarks">Benchmarks</a>
+      <a href="https://github.com/Superwheat/renium/blob/main/tools/renium/README.md">Docs</a>
+      <a href="https://discord.gg/wwTFHSSNn3">Discord</a>
+      <a href="https://github.com/Superwheat/renium">GitHub</a>
+    </nav>
+  </header>
+  <main>
+    <div class="hero">
+      <h1>Renium for Roblox Studio</h1>
+      <p>
+        <span>Two-way sync between Roblox Studio and local files.</span>
+        <span>Track changes in Git and run playtests with your AI agent.</span>
+        <span>Edit locked properties and call protected Studio functions.</span>
+      </p>
+      <a class="download" href="https://github.com/Superwheat/renium/releases/latest">Download Renium</a>
+    </div>
+
+    <section id="benchmarks">
+      <div class="heading">
+        <h2>Renium vs. Roblox Studio MCP</h2>
+        <a href="https://github.com/Superwheat/renium#built-for-ai-agents-and-efficient-playtests">About the tests</a>
+      </div>
+      <p class="capabilities">Changing a locked property like <code>MeshId</code> is just one example. Your agent can also build a place with Studio closed, run multiplayer tests, and record gameplay in the background.</p>
+      <div class="pair">
+        <figure>
+          <figcaption>
+            <div class="metric"><strong>40%</strong> faster</div>
+            <p>Time for 11 tasks both tools completed.</p>
+          </figcaption>
+          <div class="plot">
+            <svg viewBox="0 0 11 2665" preserveAspectRatio="none" aria-hidden="true">
+              <path d="M0 0H11M0 1332.5H11M0 2665H11" stroke="var(--rule)" vector-effect="non-scaling-stroke"/>
+              <polyline points="0,2665 1,2299 2,2088 3,1916 4,1742 5,1483 6,1168 7,853 8,562 9,414 10,163 11,0"/>
+              <polyline points="0,2665 1,2480.75 2,2347 3,2283.75 4,2229 5,2049 6,1887.5 7,1516 8,1364.25 9,1262.75 10,1131.25 11,1069.5"/>
+            </svg>
+            <span>Studio MCP<b>44.4 min</b></span>
+            <span style="top: 40.13%">Renium<b>26.6 min</b></span>
+          </div>
+          <div class="axis"><span>0</span><span>11 tasks</span></div>
+        </figure>
+        <figure>
+          <figcaption>
+            <div class="metric"><strong>2.2×</strong> more token efficient</div>
+            <p>Tool tokens across all 12 tasks.</p>
+          </figcaption>
+          <div class="plot">
+            <svg viewBox="0 0 12 340350" preserveAspectRatio="none" aria-hidden="true">
+              <path d="M0 0H12M0 170175H12M0 340350H12" stroke="var(--rule)" vector-effect="non-scaling-stroke"/>
+              <polyline points="0,340350 1,283996 2,254450 3,240718 4,222878 5,193545 6,164645 7,124817 8,91218 9,69670 10,55255 11,28314 12,0"/>
+              <polyline points="0,340350 1,322470.75 2,307945.75 3,300320.75 4,290754.5 5,274901.5 6,263635 7,244678.5 8,229179.5 9,212853.5 10,205590 11,197636.75 12,186164.5"/>
+            </svg>
+            <span>Studio MCP<b>340,350</b></span>
+            <span style="top: 54.70%">Renium<b>154,186</b></span>
+          </div>
+          <div class="axis"><span>0</span><span>12 tasks</span></div>
+        </figure>
+      </div>
+      <details>
+        <summary>See all 12 tasks</summary>
+        <p>In November 2026, we gave AI agents the same tasks on a live Roblox game. We ran each task four times with Renium and once with the default Studio MCP, with a 30-minute limit per run. We checked the results in Edit and Play.</p>
+        <p>Renium passed 46 of 48 runs and Studio MCP passed 11 of 12. Times average successful runs. Token counts include tool calls and replies, averaged over all runs and rounded to the nearest token.</p>
+        <div class="scroll" tabindex="0" role="region" aria-label="Task results">
+          <table aria-label="Time and tool tokens by task">
+            <thead>
+              <tr><th>Task</th><th>Studio MCP time</th><th>Renium time</th><th>Studio MCP tokens</th><th>Renium tokens</th></tr>
+            </thead>
+            <tbody>
+              <tr><th>Promo codes</th><td>366 s</td><td>184.25 s</td><td>56,354</td><td>17,879</td></tr>
+              <tr><th>Mute setting</th><td>211 s</td><td>133.75 s</td><td>29,546</td><td>14,525</td></tr>
+              <tr><th>Shop bugs</th><td>172 s</td><td>63.25 s</td><td>13,732</td><td>7,625</td></tr>
+              <tr><th>Daily rewards</th><td>174 s</td><td>54.75 s</td><td>17,840</td><td>9,566</td></tr>
+              <tr><th>Number formatting</th><td>259 s</td><td>180 s</td><td>29,333</td><td>15,853</td></tr>
+              <tr><th>Lobby network traffic</th><td>315 s</td><td>161.5 s</td><td>28,900</td><td>11,267</td></tr>
+              <tr><th>What’s New panel</th><td>315 s</td><td>371.5 s</td><td>39,828</td><td>18,957</td></tr>
+              <tr><th>Quest data migration</th><td>291 s</td><td>151.75 s</td><td>33,599</td><td>15,499</td></tr>
+              <tr><th>Arena map</th><td>Failed</td><td>204.75 s</td><td>21,548</td><td>16,326</td></tr>
+              <tr><th>Win streak playtest</th><td>148 s</td><td>101.5 s</td><td>14,415</td><td>7,264</td></tr>
+              <tr><th>Obby playtest</th><td>251 s</td><td>131.5 s</td><td>26,941</td><td>7,953</td></tr>
+              <tr><th>Ranked shield bugs</th><td>163 s</td><td>61.75 s</td><td>28,314</td><td>11,472</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </details>
+    </section>
+
+    <section>
+      <div class="heading">
+        <h2>Sync speed on 202,552 instances</h2>
+        <a href="https://github.com/Superwheat/renium#native-speed-at-any-scale">Full results</a>
+      </div>
+      <div class="pair sync">
+        <div>
+          <div class="metric"><strong>2.27 s</strong> to pull the entire place from Studio</div>
+          <p>Rojo 7.7.1 wrote no files in our two-way sync test. Studio ran out of memory after 21 seconds, before Rojo connected.</p>
+          <small>Renium 0.6.18 results are medians of three Windows runs. Memory excludes Studio. We tested Rojo on an earlier copy of the game.</small>
+        </div>
+        <table aria-label="Sync times and peak memory">
+          <thead><tr><th>Operation</th><th>Time</th><th>Peak memory</th></tr></thead>
+          <tbody>
+            <tr><th>Check for changes</th><td>0.11 s</td><td>0.31 GiB</td></tr>
+            <tr><th>Push one script</th><td>0.19 s</td><td>0.36 GiB</td></tr>
+            <tr><th>Push 500 parts</th><td>0.27 s</td><td>0.35 GiB</td></tr>
+            <tr><th>Start Live Sync</th><td>0.47 s</td><td>0.36 GiB</td></tr>
+            <tr><th>Push 200 scripts</th><td>0.54 s</td><td>0.34 GiB</td></tr>
+            <tr><th>Pull the whole place</th><td>2.27 s</td><td>0.93 GiB</td></tr>
+            <tr><th>Push the whole place</th><td>7.39 s</td><td>1.21 GiB</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section>
+      <div class="heading">
+        <h2>Project size and builds</h2>
+        <a href="https://github.com/Superwheat/renium#sync-everything-studio-actually-saves">Storage details</a>
+      </div>
+      <div class="pair">
+        <figure>
+          <figcaption>
+            <div class="metric"><strong>26%</strong> smaller on disk</div>
+            <p>All 684 scripts stayed in plain Luau files. Renium compressed the rest of the place.</p>
+          </figcaption>
+          <div class="bar">Original .rbxl<b>37.09 MB</b></div>
+          <div class="bar" style="--width: 74%">Renium project<b>27.45 MB</b></div>
+        </figure>
+        <figure>
+          <figcaption>
+            <div class="metric"><strong class="leading-one">1.30 s</strong> to build a place</div>
+            <p>Renium built the place 12 times with Studio closed. All 12 files were identical.</p>
+          </figcaption>
+          <div class="bar">Import .rbxl<b>1.34 s</b></div>
+          <div class="bar" style="--width: 97%">Build .rbxl<b>1.30 s</b></div>
+        </figure>
+      </div>
+    </section>
+  </main>
+  <footer>
+    <span>Renium by <a href="https://github.com/Superwheat">Superwheat</a></span>
+    <nav>
+      <a href="https://github.com/Superwheat/renium/blob/main/tools/renium-vscode-extension/readme.md">Editor extension</a>
+      <a href="https://github.com/Superwheat/renium/issues">Issues</a>
+      <a href="https://github.com/Superwheat/renium/blob/main/LICENSE">License</a>
+    </nav>
+  </footer>
+  <script>
+    (() => {
+      const still = matchMedia("(prefers-reduced-motion: reduce)").matches || !("IntersectionObserver" in window);
+      const count = (el) => {
+        const match = el.textContent.match(/^([\d.]+)(.*)$/);
+        if (!match) return;
+        const [, number, unit] = match, end = parseFloat(number), places = (number.split(".")[1] || "").length;
+        const start = performance.now(), length = 1300;
+        const step = (now) => {
+          const t = Math.min((now - start) / length, 1), eased = 1 - Math.pow(1 - t, 3);
+          el.textContent = (end * eased).toFixed(places) + unit;
+          if (t < 1) requestAnimationFrame(step);
+        };
+        el.textContent = (0).toFixed(places) + unit;
+        requestAnimationFrame(step);
+      };
+      const items = [];
+      for (const section of document.querySelectorAll("main section")) {
+        section.querySelectorAll(".heading, .capabilities, .pair > *, details").forEach((el, i) => {
+          el.classList.add("reveal");
+          el.style.transitionDelay = Math.min(i, 4) * 80 + "ms";
+          items.push(el);
+        });
+      }
+      if (still) return items.forEach((el) => el.classList.add("shown"));
+      const seen = new IntersectionObserver((entries) => {
+        for (const entry of entries) {
+          if (!entry.isIntersecting) continue;
+          entry.target.classList.add("shown");
+          entry.target.querySelectorAll(".metric strong").forEach(count);
+          seen.unobserve(entry.target);
+        }
+      }, { rootMargin: "0px 0px -10% 0px", threshold: .15 });
+      items.forEach((el) => seen.observe(el));
+    })();
+  </script>
+</body>
+</html>

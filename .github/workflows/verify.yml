@@ -6,10 +6,11 @@ on:
     branches:
       - "**"
       - "!studio-patches"
-    # Nothing is built from the root readme or the images it shows.
+    # Nothing is built from the root readme, the images it shows or the website.
     paths-ignore:
       - README.md
       - assets/**
+      - docs/**
   schedule:
     - cron: "17 3 * * *"
   workflow_dispatch:
