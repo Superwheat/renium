@@ -1927,6 +1927,10 @@ pub(crate) fn spawn_studio(
     place: Option<&str>,
 ) -> Result<u32> {
     refuse_test_launch()?;
+    #[cfg(target_os = "macos")]
+    if let Some(reason) = crate::studio::diagnosis::blocked_launch() {
+        bail!(reason);
+    }
     if let Some(place) = place {
         set_aside_recovery_files(place);
     }

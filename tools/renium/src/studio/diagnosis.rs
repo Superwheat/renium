@@ -311,6 +311,8 @@ fn startup_hang_in_log(text: &str) -> Option<StartupHang> {
 struct PermissionPrompts {
     /// The question of each prompt that names Studio.
     named: Vec<String>,
+    /// An unanswered Documents request can block file reads even in a new process.
+    launch_block: Option<String>,
     /// Prompts whose text could not be read.
     unread: usize,
     /// Whether they stayed unread because Accessibility is off for the app
@@ -346,7 +348,15 @@ fn sort_system_prompts(prompts: Vec<Option<String>>) -> PermissionPrompts {
         if let Some(question) = text.lines().next()
             && asked_by_studio(question)
         {
-            sorted.named.push(question.to_string());
+            // Studio includes its own usage description below the localized question.
+            if text.contains("Documents folder") {
+                sorted.launch_block = Some(format!(
+                    "{PROMPT_LEAD} {question} Answer the prompt before opening another Studio window."
+                ));
+                sorted.named.insert(0, question.to_string());
+            } else {
+                sorted.named.push(question.to_string());
+            }
         }
     }
     sorted
@@ -359,7 +369,18 @@ fn asked_by_studio(question: &str) -> bool {
     let name = question
         .trim_start_matches(|character: char| !character.is_alphanumeric())
         .to_lowercase();
-    name.starts_with("robloxstudio") || name.starts_with("roblox studio")
+    !question.starts_with(char::is_alphanumeric)
+        && ["robloxstudio", "roblox studio"].iter().any(|app| {
+            name.strip_prefix(app)
+                .is_some_and(|rest| rest.starts_with(|c: char| !c.is_alphanumeric()))
+        })
+}
+
+/// A Documents request can outlive the Studio that raised it. Opening another
+/// window while macOS holds its file reads can hang Studio before plugins load.
+#[cfg(target_os = "macos")]
+pub(crate) fn blocked_launch() -> Option<String> {
+    studio_permission_prompts().launch_block
 }
 
 /// How long a Studio's request to open its place must have stayed pending
@@ -367,9 +388,7 @@ fn asked_by_studio(question: &str) -> bool {
 /// that proceeds logs the start of the open within a second of asking.
 const PROMPT_HOLD_SECONDS: u64 = 20;
 
-/// The second of a Studio's life at which it asked to open its place, when
-/// the open never began after that: the state a macOS permission prompt
-/// holds it in, read from its log.
+/// When the place was requested, if it never began loading or stalled mid-open.
 fn studio_place_open_pending(pid: u32, started_unix: Option<u64>) -> Option<u64> {
     place_open_pending_in_log(&studio_log_startup(pid, started_unix)?)
 }
@@ -378,20 +397,28 @@ fn studio_place_open_pending(pid: u32, started_unix: Option<u64>) -> Option<u64>
 /// field.
 fn place_open_pending_in_log(text: &str) -> Option<u64> {
     let mut requested = None;
+    let mut loading = false;
     for line in text.lines() {
         if line.contains("[FLog::PlaceManager] Start to open place") {
+            loading = false;
             requested = line
                 .split(',')
                 .nth(1)
                 .and_then(|seconds| seconds.split('.').next())
                 .and_then(|seconds| seconds.trim().parse::<u64>().ok());
+        } else if line.contains("[telemetryLog] State: OpenPlaceSuccess")
+            || line.contains("[telemetryLog] State: OpenPlaceFailure")
+        {
+            requested = None;
         } else if line.contains("[FLog::StudioKeyEvents] open place (")
             || line.contains("[telemetryLog] State: OpenPlace")
         {
-            requested = None;
+            loading = true;
+        } else if line.contains("[FLog::StudioHangMonitor] Hang In Progress") {
+            loading = false;
         }
     }
-    requested
+    if loading { None } else { requested }
 }
 
 /// Whether a place open requested `requested` seconds into the life of a
@@ -626,7 +653,7 @@ const PROMPT_LEAD: &str = "macOS is asking on this Mac's screen:";
 
 fn held_verdict(pid: u32, question: &str) -> String {
     format!(
-        "Studio (pid {pid}) asked to open its place and has not begun, while {PROMPT_LEAD} {question} Only the user can answer that prompt: ask them to, then run the command again. macOS asks again after each Studio update."
+        "Studio (pid {pid}) is still opening its place. {PROMPT_LEAD} {question} Ask the user to answer the prompt, then check `rbx status`."
     )
 }
 
@@ -650,6 +677,11 @@ fn prompt_note(prompts: &PermissionPrompts) -> String {
 }
 
 fn verdict_text(observation: &Observation<'_>) -> String {
+    if !observation.studio_running
+        && let Some(reason) = &observation.prompts.launch_block
+    {
+        return reason.clone();
+    }
     let note = prompt_note(observation.prompts);
     if let Some(failure) = failure_verdict(observation) {
         return format!("{failure}{note}");
@@ -788,12 +820,16 @@ fn last_progress(log: &str) -> Option<String> {
         {
             shutdown.get_or_insert_with(|| format!("Studio exited at {at}"));
             continue;
-        } else if line.contains("[FLog::StudioKeyEvents] open place (")
-            || line.contains("[telemetryLog] State: OpenPlace")
+        } else if line.contains("[telemetryLog] State: OpenPlaceSuccess")
             || line.contains("[FLog::TeamCreateManager] Connected")
         {
             return shutdown.or_else(|| Some(format!("Place opened at {at}")));
-        } else if line.contains("[FLog::PlaceManager] Start to open place") {
+        } else if line.contains("[telemetryLog] State: OpenPlaceFailure") {
+            return shutdown.or_else(|| Some(format!("Place failed to open at {at}")));
+        } else if line.contains("[FLog::PlaceManager] Start to open place")
+            || line.contains("[FLog::StudioKeyEvents] open place (")
+            || line.contains("[telemetryLog] State: OpenPlace")
+        {
             return shutdown.or_else(|| Some(format!("Opening place since {at}")));
         } else {
             continue;
@@ -905,7 +941,7 @@ pub(crate) fn diagnose_pid(
                 .map(|reason| (process.pid, reason))
         })
         .collect::<Vec<_>>();
-    let startup_hangs = processes
+    let mut startup_hangs = processes
         .iter()
         .filter(|process| !connected_pids.contains(&u64::from(process.pid)))
         .filter_map(|process| {
@@ -918,14 +954,13 @@ pub(crate) fn diagnose_pid(
         .filter(|process| studio_signed_out(process.pid, process.started_unix))
         .map(|process| process.pid)
         .collect::<Vec<_>>();
-    let unconnected = processes
+    let mut unconnected = processes
         .iter()
         .filter(|process| !connected_pids.contains(&u64::from(process.pid)))
         .filter(|process| !open_failures.iter().any(|(pid, _)| *pid == process.pid))
-        .filter(|process| !startup_hangs.iter().any(|(pid, _)| *pid == process.pid))
         .filter(|process| !signed_out.contains(&process.pid))
         .collect::<Vec<_>>();
-    let prompts = if unconnected.is_empty() {
+    let prompts = if unconnected.is_empty() && !processes.is_empty() {
         PermissionPrompts::default()
     } else {
         studio_permission_prompts()
@@ -949,6 +984,10 @@ pub(crate) fn diagnose_pid(
             .map(|process| process.pid)
             .collect::<Vec<_>>()
     };
+    if prompts.launch_block.is_some() {
+        startup_hangs.retain(|(pid, _)| !prompt_held.contains(pid));
+    }
+    unconnected.retain(|process| !startup_hangs.iter().any(|(pid, _)| *pid == process.pid));
     let starting = unconnected
         .iter()
         .filter(|process| !prompt_held.contains(&process.pid))
@@ -1115,6 +1154,7 @@ mod tests {
 
     static NO_PROMPTS: PermissionPrompts = PermissionPrompts {
         named: Vec::new(),
+        launch_block: None,
         unread: 0,
         accessibility_off: false,
     };
@@ -1213,6 +1253,31 @@ mod tests {
         let quiet = super::panel_settings_in(r#"{"Renium_ports":[8781,8782]}"#).unwrap();
         assert!(super::panel_finding(&quiet, &later, Some(&[8781, 8782])).is_none());
         assert!(verdict(None, false).contains("no Renium plugin has connected"));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_crash_notice_does_not_hide_the_documents_prompt() {
+        let question = "“RobloxStudio” would like to access files in your Documents folder.";
+        let prompts = super::sort_system_prompts(vec![
+            Some("RobloxStudio quit unexpectedly.".into()),
+            Some(question.into()),
+        ]);
+        assert!(prompts.launch_block.unwrap().contains(question));
+        assert_eq!(prompts.named, [question]);
+    }
+
+    #[test]
+    fn a_stalled_open_is_not_a_success() {
+        let mut log = "t,2.1 [FLog::PlaceManager] Start to open place\n\
+            2026-12-20T23:33:23Z,2.6 [telemetryLog] State: OpenPlacePostLoadDataModel\n"
+            .to_owned();
+        assert_eq!(super::place_open_pending_in_log(&log), None);
+        log.push_str("t,11.2 [FLog::StudioHangMonitor] Hang In Progress\n");
+        assert_eq!(super::place_open_pending_in_log(&log), Some(2));
+        assert!(super::last_progress(&log).unwrap().starts_with("Opening"));
+        log.push_str("2026-12-20T23:33:48Z,27 [telemetryLog] State: OpenPlaceSuccess\n");
+        assert_eq!(super::place_open_pending_in_log(&log), None);
     }
 
     #[test]

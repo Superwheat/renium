@@ -83,7 +83,7 @@ def status_of(report: list[dict]) -> dict:
     return {row["id"]: row["status"] for row in report}
 
 
-HELD = "Studio (pid 7) asked to open its place and has not begun, while macOS is asking on this Mac's screen: RobloxStudio would like to access files in your Documents folder."
+HELD = "macOS is asking on this Mac's screen: “RobloxStudio” would like to access files in your Documents folder. Answer the prompt before opening another Studio window."
 
 
 def session_rows(reset_errors=(), fail_first=None) -> tuple[list[str], int]:
