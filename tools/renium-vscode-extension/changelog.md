@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.7.6 - 2026-12-21
+
+### New
+
+- **Install-Renium.pkg for Mac.** One installer for Apple Silicon and Intel Macs. Double-click it, and it downloads the right build, sets up `rbx` and the Studio plugin, and connects supported AI tools.
+
+### Improvements
+
+- The agent guide tells agents to test in solo Play by default, start a server with separate clients only for multiplayer checks, and use fixtures to keep test data apart.
+
+### Bug fixes
+
+- Renium keeps the place name it knows for a Studio up to date during a session, so native pushes after Play still find the right Studio.
+- On macOS, Renium no longer opens another Studio while macOS is still asking for Documents access. The prompt can stall the new window before plugins load. `rbx so`, `rbx ro` and `rbx status` now name the prompt instead, including when Studio stalls partway through opening its place.
+
 ## 0.7.5 - 2026-12-20
 
 ### Improvements
