@@ -1,46 +1,43 @@
 # Renium CLI
 
-`rbx` keeps a Roblox Studio place and a project folder in sync, edits the saved
-place while Studio is closed, drives Studio and playtests from a terminal, and
-calls Open Cloud. Installing, the first three commands, the native helper and agent
-setup are in the [main README](../../README.md). This page covers day-to-day use;
-`rbx` lists every command and `rbx COMMAND --help` shows its options.
+`rbx` is the Renium command-line tool: two-way Roblox Studio sync, offline script and saved-data editing, background Studio and playtest automation, captures and profiling, Open Cloud, and a single-tool MCP server (`rbx mcp`) for AI agents.
 
-## Setup
+Installation, benchmarks, and native helper details are in the [main README](../../README.md). The VS Code and Cursor extension is documented in the [extension README](../renium-vscode-extension/readme.md).
 
-The installer runs `rbx setup`, which installs the Studio plugin and adds the
-`rbx` note to agents' global instructions, such as `~/.claude/CLAUDE.md` and
-`~/.codex/AGENTS.md`.
-`rbx setup --status` reports the installation, `--repair` reinstalls the plugin and
-`--uninstall` removes the note and the plugin. The project guides that `rbx init`
-writes refresh themselves when Renium updates, and no other command creates a
-project unasked.
+- `rbx` or `rbx --help` lists every command.
+- `rbx COMMAND --help` (or `rbx help COMMAND`) shows a command's options and examples.
+- `rbx docs [TOPIC]` prints this reference or any topic guide right in your terminal (`--serve` opens it over local HTTP).
 
-## Live Sync
+## Global options
 
-`rbx status` shows the connection to Studio, `rbx lst` shows Live Sync and
-`rbx lof` stops it. A first-connection conflict waits for your choice: the editor
-asks, and the CLI lists each conflict with its id and the values of both sides;
-`rbx lon --resolve ID=studio|editor` decides one, `--prefer` all of them. Unsaved editor buffers do not sync, and file edits made during Play
-wait for Edit mode. While Live Sync reports no problem, there is no need to push,
-poll or playtest after each save. After a failure, read `rbx lst --details`, fix the cause, then run `rbx rp`
-to retry or `rbx dp` to discard.
+Any command accepts these options:
 
-Without Live Sync, push only what you changed:
+| Option | Purpose |
+|---|---|
+| `--place <NAME\|FILE\|ID\|GAME:PLACE>` | Target one Studio place (also via `RENIUM_PLACE`) |
+| `--project <PATH>` | Use a specific `renium.project.jsonc` instead of nearest-project discovery |
+| `-r <DIR>` | Leading root flag to run a command in another project folder |
+| `--output-mode text\|json\|pretty` | Switch between compact text (default) and structured JSON |
+| `--fields KEY,KEY` | Keep only selected keys in the result |
+| `--yes` | Approve push review holds without prompting |
+| `--daemon <NAME>` | Use a named Renium daemon |
+| `--log-level <LEVEL>`, `-v`, `--color`, `--backtrace` | Control diagnostics and formatting |
+
+## Setup, updates, and MCP
 
 ```powershell
-rbx ps src/ServerScriptService/Main.server.luau
-rbx rev --sync latest
+rbx init                       # create a project here (or convert an existing Rojo project)
+rbx pi Place.rbxl              # optional: import a saved .rbxl/.rbxlx offline without Studio
+rbx setup --status             # check plugin, macOS helper, agent notes, and MCP registration
+rbx upd check                  # check for signed updates
 ```
 
-Every script push verifies all pushed script sources automatically.
+- **Project initialization (`init`)**: creates `renium.project.jsonc`, `src/`, `instances/`, and the project agent guides (`RENIUM.md` and `RENIUM/`). Running `rbx init` in a Rojo folder converts `default.project.json` automatically. Pass `--with git,wally,selene,docs,roblox-ts` to scaffold extras, or `--preview` to inspect the plan first. No other command creates a project unasked.
+- **Machine setup (`setup`)**: run by the installer. Installs the Studio plugin (`Renium.rbxm`), installs the macOS Studio launcher patch on macOS, writes the short `rbx` note to installed agents' global instructions (`~/.claude/CLAUDE.md`, `~/.codex/AGENTS.md`, `~/.gemini/GEMINI.md`, `~/.config/opencode/AGENTS.md`, `~/.codeium/windsurf/memories/global_rules.md`), and registers the `renium` MCP server. Use `--status` to inspect, `--repair` to reinstall, `--uninstall` to remove all of the above (restoring the original macOS Studio binary), and `--dry-run` to preview.
+- **MCP server (`mcp`)**: `rbx mcp` exposes `rbx` over stdio as one MCP tool supporting single `args` or batched `steps`, per-step `stdin`, inline capture images (`images: "all"|"last"|"none"`), pagination (`more`), and per-step `timing`. Run `rbx mcp --install` or `rbx mcp --uninstall` to add or remove the server entry across detected agents (Claude Code, Codex, Cursor, Windsurf, Gemini CLI, OpenCode); existing config files are preserved with a `<file>.renium.bak` backup.
+- **Updates (`upd`)**: `rbx upd check`, `rbx upd apply`, and `rbx upd auto [on|off]`. Signed releases can also install automatically while no Studio is connected and nothing else of Renium is running (`rbx upd auto off` disables this). Project guides refresh automatically when Renium updates.
 
-A push with no paths reconciles the whole place and can remove content that exists
-only in Studio.
-`rev` undoes the last sync by restoring the files it changed, and refuses if they
-have changed since; Live Sync carries the result to Studio, or add `--apply-studio`.
-
-## Project layout
+## Project layout and configuration
 
 ```text
 renium.project.jsonc
@@ -50,135 +47,340 @@ src/
 instances/
   ServerScriptService.renium
   ReplicatedStorage.renium
+RENIUM.md
+RENIUM/
 sourcemap.json
+.renium/
 ```
 
-The script suffix sets the type: `.server.luau` is a Script, `.client.luau` a
-LocalScript and `.luau` a ModuleScript. Each `.renium` store holds the rest of its
-service with properties, attributes and references. You never write a store by
-hand; edit in Studio, in the extension, or with the saved-data commands below.
-`rbx vct FILE` prints one store as text. Commit `renium.project.jsonc`, `src/` and
-`instances/`; `sourcemap.json` is generated for luau-lsp, and `.renium/` holds
-local cache and undo data.
+- **Scripts (`src/`)**: the filename suffix sets the Roblox class — `.server.luau` is a `Script`, `.client.luau` a `LocalScript`, and `.luau` a `ModuleScript`.
+- **Instance stores (`instances/*.renium`)**: compressed per-service stores holding non-script instances, properties, attributes, tags, references, Terrain, and geometry. Do not edit stores by hand; edit in Studio, in the editor extension, or with `rbx` commands. Inspect any store with `rbx vct FILE` or `rbx v FILE [--json]`.
+- **What to commit**: commit `renium.project.jsonc`, `src/`, `instances/`, and the guides (`RENIUM.md`, `RENIUM/`). Keep `sourcemap.json`, `RENIUM/map.md`, root `.rbxl`/`.rbxlx` files, and `.renium/` local (sync state, cache, and undo history).
+- **Multi-place experiences**: place `renium.experience.json` at the root with one project per place under `places/<alias>/`. Work inside a place folder or pass `--place <alias|placeId>`. Manage places with `rbx pa` (add), `rbx pn` (alias), and `rbx po` (reorder).
 
-An experience with several places has `renium.experience.json` at its root and one
-project per place under `places/<alias>/`. Work from the place folder or put
-`--place <alias>` before a command. `rbx cfg list --origins` shows every setting
-and where its value comes from.
-
-## Saved data
-
-These commands work on the project files, so Studio can stay closed; Live Sync
-sends the changes to Studio.
+### Configuration and Rojo migration
 
 ```powershell
-rbx f Workspace -n Door
-rbx bs Workspace Lobby.Door -p Transparency --num 0.5
+rbx cfg list --origins
+rbx cfg set liveSync.initialSyncPriority verify
+rbx pv                         # validate project config and mappings offline
+rbx fmt                        # format renium.project.jsonc
+rbx xp src/Workspace/Door      # explain how a path maps to instances
+rbx ir default.project.json --preview
+rbx ad build --check
+rbx sm -o sourcemap.json
 ```
 
-A target is a dotted path such as `Lobby.Door`, or `-i ID`, `-n NAME` or
-`-c CLASS`. Place files need no Studio either: `rbx q Place.rbxl -n Door` searches
-one, `rbx cmp Before.rbxl --full` compares one with the project,
-`rbx bep -o place.rbxl` builds one and `rbx pi Place.rbxl` imports one.
+`renium.project.jsonc` supports custom `tree` mappings (such as `src/server`, `src/client`, `src/shared`), `mounts`, `syncRules`, `globIgnorePaths`, and directional `filters`. `rbx cfg set` defaults to the active place; pass `--scope user`, `workspace`, or `experience` for wider settings. `rbx ir --apply` converts a Rojo project in place, and `rbx sm --cached --stdout --filter GLOB` queries the cached sourcemap.
 
-## Protected properties
+## Live Sync, manual sync, and undo
+
+### Live Sync
+
+```powershell
+rbx lon --wait 120             # start Live Sync and wait for the initial comparison to settle
+rbx lst --details              # inspect Live Sync state, pending edits, or conflicts
+rbx lof                        # stop Live Sync
+rbx rp                         # retry failed/pending edits after fixing the cause
+rbx dp                         # discard pending edits
+```
+
+Live Sync mirrors the whole place both ways. In a new folder it pulls every service; in an existing project it reconciles against the last common sync baseline. Unsaved editor buffers do not sync, and file edits made during Play wait for Edit mode.
+
+- **First-connection conflicts**: independent edits merge automatically. If both sides changed the same value differently, Live Sync pauses without overwriting either side and lists each conflict with its id, `base`, `files`, and `studio` values. Decide individually with `rbx lon --resolve ID=studio|editor` (repeatable) or resolve all at once with `rbx lon --prefer studio|editor`.
+- **Verify before applying**: start with `rbx lon --initial-sync-priority verify --wait 120` (or `rbx cfg set liveSync.initialSyncPriority verify`) to list differences in `rbx lst --details` without writing to either side until you choose.
+- **Team Create**: every collaborator can stay connected and pull, push, run Luau, and playtest, while one Renium at a time runs Live Sync (`liveSyncHolder`). `rbx lon --take-over` moves Live Sync to your session and stops the other holder's.
+
+### Manual pull and push
+
+```powershell
+rbx pl -s StarterGui --wait 30
+rbx ps src/ServerScriptService/Main.server.luau
+rbx ps --verify                # compare script sources against Studio without pushing
+```
+
+- **`pl` (pull)**: brings Studio changes into files while protecting local additions, edits, and deletions since the last sync baseline (`keptFiles`, `conflicts`). Use `rbx pl -s SERVICE --replace-local` to take Studio's copy of an entire service.
+- **`ps` (push)**: pass specific scripts, folders, or stores (`-s SERVICE`, `-i ID` for scoped store edits, `-u` to upsert without deleting). Pushing with no paths reconciles the entire place and can remove Studio-only content. Every script push checks Luau syntax (`--no-check` to skip) and automatically verifies all pushed script sources against Studio.
+- **Push review holds**: pushes above `liveSync.changesThreshold` (default `5`; `0` holds all) return `heldForReview` without applying; rerun with `--yes` or decide with `rbx rv apply|skip`. Script files named explicitly on `rbx ps` bypass the hold once they pass syntax checks.
+
+### File-backed undo
+
+```powershell
+rbx rev --list --limit 50
+rbx rev --sync latest
+rbx rev --preview ID
+rbx rev --through ID
+rbx rev --path src/ServerScriptService/Main.server.luau --print
+```
+
+Syncs save pre-sync files under `.renium/editor-history/sync`. `rbx rev --sync latest` (or a `historyId`) restores those files and refuses if they changed since. `--preview ID` and `--through ID` inspect and apply a multi-entry chain as one guarded local restore. Live Sync carries restored files to Studio automatically; without Live Sync, add `--apply-studio`.
+
+## Scripts and saved data
+
+### Scripts
+
+```powershell
+rbx sg -E 'Fire(Server|AllClients)' --in src/ServerScriptService --fn
+rbx ss DataStoreService UpdateAsync
+rbx sr DataHandler --fn GetProfile --fn Save
+rbx sr ServerScriptService.Main:1-60 src/ReplicatedStorage/Config.luau --all
+rbx se src/ServerScriptService/Main.server.luau 'local speed = 16' 'local speed = 24'
+Get-Content -Raw draft.luau | rbx se src/ServerScriptService/Rounds.server.luau --new
+rbx ck                         # offline Luau syntax check (defaults to Git-changed scripts)
+```
+
+- **`sg` / `ss`**: `sg` greps script source with enclosing function ranges (`-E` regex, `-i` ignore case, `--in PATH|NAME`, `--not TEXT`, `-c` counts, `-o` matches only, `--fn` full matching functions); `ss` lists scripts containing all keywords.
+- **`sr`**: reads one or more scripts by file path, unique script name, or instance path (`ServerScriptService.Main`), with line ranges (`FILE:1-60,200-`), `--outline` (automatic for scripts of 120+ lines), `--fn NAME`, or `--all`.
+- **`se`**: atomic search-and-replace across one or more scripts (`-f OTHER_FILE ...`), with automatic Luau syntax verification and push (`--all`, `--no-push`, `--new` from stdin).
+- **`ck`**: checks Luau syntax offline without executing code (`rbx ck -` reads stdin).
+
+### Saved instances and stores
+
+These commands edit project files directly so Studio can stay closed; Live Sync sends the changes to Studio, or add `--push` to push immediately without review.
+
+```powershell
+rbx f Workspace -n Door --limit 5
+rbx tr Workspace Lobby --depth 2
+rbx in Workspace Lobby.Door -F props,attrs
+rbx bg Workspace Lobby.Door Anchored Transparency
+rbx bs Workspace Lobby.Door -p 'Transparency=0.5' -p 'CanCollide=false' --push
+rbx bs Workspace Lobby --where 'is:Part Transparency>0.5' -p CanCollide=false --push
+rbx ba Workspace -I Lobby -n Pad -c Part -p 'Anchored=true' -p 'Size=[4,1,4]' --push
+rbx cp Workspace -i Lobby.Pad -I Props -n Pad2 --push
+rbx mv Workspace -i Lobby.Pad --to-service ReplicatedStorage -I Props --push
+rbx rn Workspace -i Lobby --where 'Glass' --replace Glass Window_ --push
+rbx br Workspace Lobby.OldPart Lobby.Sign --push
+```
+
+- **Targets**: a dotted path (`Lobby.Door`, or `Workspace.Lobby.Door` on `f`/`tr`/`in`), `-i ID`, `-x INDEX`, `-n NAME`, `-c CLASS`, and inline ordinals (`Border[2]`) for same-named siblings. Omit the target on `bg`/`bs` to address the service itself (`rbx bs Lighting -p 'ClockTime=18.25'`).
+- **Attributes, tags, and batches**: use `-S attribute` for attributes and `-p 'Tags=["Breakable"]'` for tags. Pipe JSON ops (`add`, `upsert`, `set`, `clone`, `rename`, `move`, `remove`) to `rbx ba [SERVICE] --batch - --push` for atomic multi-instance edits, or query stores in bulk with `rbx bb Workspace -j '{"ops":[{"type":"counts"}]}'`.
+
+### Offline place and model files
+
+```powershell
+rbx v Place.rbxl --json
+rbx q Place.rbxl -n Door -c Model --props StreamingEnabled
+rbx cmp Before.rbxl After.rbxlx --full
+rbx cmp Before.rbxl --full --path Workspace.Map --bounds
+rbx bep -o place.rbxl          # build a place file offline from the stores
+rbx build -o place.rbxl        # full project build (also supports --watch, --plugin, --sourcemap, Wally, roblox-ts)
+rbx pi Place.rbxl              # import a place file into the project offline
+rbx bem Workspace -i editor:id -o model.rbxm
+rbx bim Workspace --model model.rbxm -I editor:parent
+```
+
+`q` searches `.rbxl`/`.rbxlx` files without Studio, including `NotScriptable` saved fields. `cmp` compares scripts by default, or all instances, properties, attributes, references, and serialized Terrain with `--full` (and compares selected scripts between two project folders with `--scripts`). `bep` builds directly from stores and preserves unsynced services and engine geometry from `--base ORIGINAL.rbxl` (or automatically from the place imported by `pi`); `build` adds optional Wally, `roblox-ts`, sourcemap, and watch orchestration.
+
+## Protected properties and functions
 
 ```powershell
 rbx access read Workspace StreamingEnabled
+rbx access write Workspace.Mesh CollisionFidelity Hull
+rbx access call HttpRbxApiService GetDocumentationUrl '["studio"]'
 rbx access approve REQUEST_ID
+rbx access mode read-only
+rbx native-probe --pid PID
 ```
 
-`access` reads and writes engine properties that Studio's scripting API blocks, in
-Edit mode, through the native helper. A read or write outside a short allowlist
-runs only after you approve that exact operation, and each approval works once.
-`rbx access mode read-only` refuses writes. The
-[properties guide](renium-guides/data-properties.md) has the details.
+`access` reads and writes engine properties blocked by Studio's scripting API and calls supported `HttpRbxApiService` functions (`GetAsync`, `GetAsyncFullUrl`, `PostAsync`, `PostAsyncFullUrl`, `GetDocumentationUrl`) in Edit mode via the native helper on Windows and macOS.
 
-## Studio and playtests
+- `access read` accepts up to 64 targets for the same property under one approval; `access batch` groups up to 32 ordered function calls under one approval.
+- Default mode (`ask`) returns an `approval-required` request for unlisted operations; approvals expire and are single-use (`access approve ID` / `access reject ID`). `rbx access mode read-only` refuses protected writes and calls; `read-write` requires `--accept-risk`.
+- `rbx native-probe --pid PID [--require-native]` runs read-only structural checks per native operation, and `rbx native-patch status|list|update|clear` manages signed per-Studio-version native hotfix patches.
+
+See [data-properties.md](renium-guides/data-properties.md) and [native-compatibility.md](renium-guides/native-compatibility.md) for details.
+
+## Studio lifecycle, playtests, and live Luau
+
+### Studio lifecycle
 
 ```powershell
-rbx test --push Main Shop --until 'shared.Ready' --server 'return shared.State' --shot check.png
+rbx so Place.rbxl              # open a local file or [UNIVERSE_ID:]PLACE_ID in the background
+rbx ro --check                 # report the remembered place and connection state
+rbx status                     # connection, persistence (teamCreate/unsaved), play state, diagnosis
+rbx cs --wait 30               # list connected Studio windows and orphan test processes
+rbx sx --save                  # save and close a local place (--terminate discards unsaved work)
+```
+
+`so` and `ro` launch Studio behind your windows without taking focus and dismiss common startup dialogs (Auto-Recovery with Ignore, Lighting Technology Migration with Continue, and the macOS plugin HTTP 500 alert).
+
+### One-shot checks, Play sessions, and live Luau
+
+```powershell
+rbx test --push Main Shop --at Workspace.Lobby.Pad --until 'shared.Ready' --server 'return shared.State' --shot check.png
 rbx play -s --players 2
+rbx l --server "return #game.Players:GetPlayers()"
 rbx lc "return game.Players.LocalPlayer.Name" 1
+rbx wait -p 1 "game.Players.LocalPlayer.PlayerGui.Main.Visible" --shot ready.png
+rbx co --server --level error -n 20
+rbx play -x
 ```
 
-`test --push Main Shop` checks and pushes just the named scripts, starts Play and
-stops its own session after the check. Bare `--push` pushes all changes.
-`--push` or `-r` restarts an existing test, so use it only on a test you own.
-`play -r --device NAME` switches devices and starts Play in one step.
-`wait -p 1 EXPR --shot ready.png` captures a client when its condition holds.
-`re --at-ms 0,500` stops a recording and returns the selected frames.
-`gm PROMPT --wait-job` and `ai ASSET_ID --wait-job` wait for a creator job.
+- **`test`**: checks and pushes named scripts (bare `--push` pushes all changes), starts or restarts Play, stands the player at `--at`, waits on `--until` / `--client-until` / `--until-console`, evaluates `--server` / `--client` chunks, captures `--shot`, surfaces server and client console errors with local `.luau` source lines, and stops any session it started unless `--keep-open`. Supports `--setup`, `--teardown`, and reusable `--fixture FILE` JSON files.
+- **`play`**: `-s` starts solo Play; `--players N` starts a local server and `N` clients (`--add-players N` and `--leave -p N` test join/leave churn); `-r` restarts your session with `--push` or `--device NAME` in one step; `-x` stops Play and automatically surfaces any console errors (`--kill-orphans` closes orphaned test windows).
+- **`l` / `lc`**: `l` runs Luau in Edit when stopped or on the server during Play (`--edit` and `--server` pin the target; `-f FILE -a ARG` runs a script file with arguments). `lc CODE PLAYER` targets a play client (`--detach NAME` / `--collect NAME` for long-lived samplers). Edit-mode chunks run in Renium's sandbox with auto-yielding to stop runaway loops.
+- **`co` / `wait`**: `co` reads server or client consoles (`--level`, `--grep`, `-F`, `--since-seq`); `wait` polls a Luau condition (`--result`, `--shot`, `-t SECONDS`) or waits a fixed duration (`rbx wait 30s`).
 
-`play -s --players 2` starts a local server with two clients, and `play -x` stops
-the test (surfacing any console errors automatically). `l` runs Luau in Edit or on the server during Play, and `lc` runs it on
-a client. `co` reads a console, `wait` waits for a Luau condition, `inp` sends keys
-and clicks, and `sc` and `rs` capture screenshots and recordings, all without
-taking focus. `ro` reopens the remembered place and `so` opens a file, also without
-taking focus, and `sx` closes Studio.
+## Input, captures, audio, and performance
 
-## Packages, publishing and Git
+### UI and background input
 
 ```powershell
-rbx pp ReplicatedStorage.SharedPackage
-rbx publish --dry-run
+rbx ui -p 1 --path Shop --depth 3 --include layout,overlaps
+rbx inp -p 1 wait-clickable "Shop.Open" 5s click "Shop.Open" text "code" key Return --result 'return true' --shot shop.png
+rbx inp -p 1 drag "Settings.Volume.Knob" 315,430
+rbx inp -p 1 stick L 0,1 wait 500 stick L 0,0 key ButtonA
+rbx go "Workspace.Shop.Door" -p 1
 ```
 
-`pp` publishes a linked package without dialogs, and an edit inside one marks it
-Changed while keeping its PackageLink. `publish` sends the open Edit session to
-its existing place with your Studio login once Live Sync has settled; it refuses
-during Play or while file changes are still pending. `--open-cloud` builds and
-uploads the project with an API key instead. Read the
-[publishing guide](renium-guides/publishing-validation.md) before an Open Cloud
-upload, because some instance types cannot be updated that way. If a publish is
-not confirmed, check Version History before retrying. Sync never publishes, and
-neither does a Git commit or push.
+All input runs through the game's input pipeline without touching your cursor or window focus. `inp` chains keyboard (`key`, `kd`, `ku`, `hold`, `text`), mouse/UI (`click`, `right`, `move`, `down`, `up`, `drag`, `su`, `sd`), Windows Play gamepad (`ButtonA`..`DPadRight`, `stick L|R X,Y`, `trigger L2|R2 VALUE`), waits (`wait`, `wait-for`, `wait-any`, `wait-clickable`, `click-if-visible`), and Roblox prompt handling (`dismiss`, `press LABEL`), with optional `--result`, `--shot`, `--failure-shot`, `--profile`, and `--frames-ms`. Single-action shortcuts: `pr` (press), `ty` (type), `go` (walk character to a path or `--pos x,y,z`).
 
-`rbx vci` sets up Git to show `.renium` stores as text in `git diff` and to merge
-them through Renium. `rbx collab start` shares the project live with other editors.
-`rbx oc key add studio` stores an Open Cloud key from a hidden prompt (DPAPI on
-Windows, the Keychain on macOS), so keys stay out of arguments and project files.
+### Screenshots, recordings, quality, and devices
+
+```powershell
+rbx sc --studio -o studio.png
+rbx sc --preview StarterGui.Menu --preview-set Panel.Visible=true -o menu.png
+rbx rs -p 1 -o clips/jump.mp4 --max-seconds 10
+rbx re --at-ms 0,250,500,750
+rbx rf clips/jump.mp4 --page 1
+rbx gfx max --player 1         # raise quality for visual checks; run `rbx gfx restore --player 1` after
+rbx dev set "iPhone 16 Pro" --orientation portrait --scaling fit
+```
+
+- `sc` captures Edit (`--studio`) or a play client (`-p 1`), supporting `--camera-position`/`--look-at`, `--crop`, `--annotate`, `--wait-assets`, and Edit-only `--preview` clones.
+- `rs` records up to 60 FPS H.264 MP4 (`--fps 1..60`, `--max-seconds 1..300`). On Windows it also captures synced AAC game audio even while `rbx audio mute` or `rbx audio auto` keeps your speakers silent (`--no-audio` for video only). `re` finalizes the clip and renders a review contact sheet or selected frames (`--at-ms`, `--frames`, `--page`, `--frame`, `--no-review`); `rf` reviews any saved MP4 offline.
+
+### Audio, unfocused FPS, network, and profiling
+
+```powershell
+rbx audio auto --global        # mute unfocused Studio windows automatically (mute|unmute|auto|off|status)
+rbx fps unlock --global        # Windows: keep unfocused Studio at full FPS (unlock|default|status)
+rbx net set --player 1 --preset mid
+rbx perf start --player 1 --seconds 10
+rbx perf heap --server --out reports/server-heap.json
+rbx perf micro-start --player 1 --frames 256
+rbx perf micro-stop --player 1 --out reports/spike.gprx
+rbx perf analyze reports/spike.gprx --frame 84 --scope '*Script*'
+rbx pf use iphone-11           # Windows: constrain Studio CPU/cores/memory (ls|cal|use|show|off|adv)
+```
+
+- `audio` and `fps` accept `--player N`, `--pid PID`, or `--global` (synced with user settings `studioAudioMode` and `studioFpsMode`).
+- `net` applies per-client latency, jitter, and packet loss (`normal`, `mid`, `high`, `poor`, or custom `--in-delay`/`--out-loss`/etc.) without restarting Play (`rbx net restore --player 1` reverts).
+- `perf` records frame/CPU/GPU/memory/network counters (`snapshot`, `start`, `read`, `stop`, `export`), Luau heap snapshots with unparented instance references (`heap`), and `.gprx` MicroProfiler dumps (`micro-start`, `micro-stop`, `micro`, offline `analyze`).
+
+## Packages, publishing, Open Cloud, and Git
+
+### Packages, links, and Wally
+
+```powershell
+rbx pd ReplicatedStorage.SharedPackage   # mark Changed
+rbx pp ReplicatedStorage.SharedPackage   # publish without dialogs (needs authorization)
+rbx pu ReplicatedStorage.SharedPackage   # revert to published version
+rbx upl ReplicatedStorage -i editor:pkg  # unlink PackageLink while keeping contents
+rbx lkp --share --service ReplicatedStorage --path '["ReplicatedStorage","Public"]'
+rbx lk --experience                      # sync local, Git, and cross-place shared links
+rbx wally                                # install Wally packages from wally.toml
+```
+
+Edits inside an owned Roblox package automatically mark it Changed while keeping its `PackageLink`. Local, Git, and cross-place shared links are managed with `lka`, `lk`, `lks`, `lkb`, `lkp`, and `lkd`.
+
+### Publishing places
+
+```powershell
+rbx publish --dry-run
+rbx --place lobby publish
+rbx publish --as 456 --universe 123 --dry-run
+rbx publish --open-cloud --file build.rbxl --universe 123 --place-id 456
+```
+
+- **Default (`rbx publish`)**: publishes the open Edit session to its existing place with your Studio login once Live Sync settles; refuses during Play or while file changes/conflicts are pending (`--allow-pending` overrides).
+- **Publish As (`--as PLACE_ID`)**: uses Studio's native Publish As on Windows (`--universe` for another experience, `--saved` to save without publishing, `--allow-play` during Play). Combine `--as PLACE_ID --open-cloud` to snapshot the open Edit place and upload via Open Cloud.
+- **Open Cloud (`--open-cloud`)**: builds the project (or uploads `--file`) with an API key. Before using Open Cloud, read [publishing-validation.md](renium-guides/publishing-validation.md) — Roblox's Open Cloud place API cannot update `EditableImage`, `EditableMesh`, `PartOperation`/`UnionOperation`, `SurfaceAppearance`, or `BaseWrap`. Sync and Git pushes never publish; if a publish is unconfirmed, check Version History before retrying.
+
+### Open Cloud, image uploads, and Creator Store
+
+```powershell
+rbx oc key add studio          # store an API key from a hidden prompt (DPAPI / Keychain)
+rbx oc games "My Game"
+rbx oc fetch "My Game" -r ./MyGame
+rbx oc place history
+rbx oc data get PlayerData 'user-{00..15}' --sum coins
+rbx oc server logs 2797 --active --severity error
+rbx iu icon.png --group 42     # upload via Open Cloud key, or open Studio login (--login on Windows)
+rbx as "wooden crate" --limit 5
+rbx ai ASSET_ID --parent Workspace --wait-job
+rbx gm "small wooden crate" --parent Workspace --name Crate --wait-job
+```
+
+`rbx oc` runs without Studio using stored keys (`--key NAME`), `ROBLOX_API_KEY`, `--key-env`, or `--oauth-env` (and `--anonymous` for public reads). Run `rbx oc routes` or `rbx oc CATEGORY --help` to inspect actions across `data`, `ordered`, `memory`, `universe`, `place`, `restriction`, `secret`, `notification`, `advertising`, `analytics`, `avatar`, `badge`, `experiment`, `event`, `ai`, `matchmaking`, `thumbnail`, `user`, `group`, `localization`, `interaction`, `team`, `asset`, `creator-store`, `pass`, `config`, `luau`, `server`, `product`, `request`, and `batch`. `rbx iu` also supports batch `--manifest`, `--verify`, and Windows local staging (`--stage`, `--audit`, `--replace`, `--clean`). Creator jobs (`ai`, `gm`) accept `--wait-job` or can be polled with `rbx js JOB_ID`.
+
+### Git and live collaboration
+
+```powershell
+rbx vci                                                  # configure Git diff/merge for .renium stores (once per clone)
+rbx vcm --staged instances/Lighting.renium --prefer theirs
+rbx collab start --relay                                 # share the project live with other editors
+rbx collab join wss://host.trycloudflare.com/?token=abc -r ./proj
+```
+
+`vci` installs `.gitignore`, `.gitattributes`, and repo-local Git textconv (`vct`) and instance/property three-way merge (`vcm`) drivers for `.renium` stores. When a Git merge reports a store conflict, resolve it with `rbx vcm --staged FILE --prefer ours|theirs` and `git add FILE`. For real-time multi-editor file sync, `collab` supports `start`, `join`, `status`, `invite`, `stop`, and `relay deploy|set|clear|show`.
 
 ## Plugins
 
-`rbx plugin new my-plugin` starts a plugin in Rust with the included SDK, and the
-[plugins guide](renium-guides/plugins.md) covers building and installing one.
-Plugins are native code with your account's access, so install only ones you trust.
+```powershell
+rbx plugin new my-plugin
+rbx plugin check ./my-plugin
+rbx plugin install ./my-plugin --dev
+rbx plugin list
+rbx plugin info my-plugin
+rbx my-plugin hello --name World
+```
+
+Plugins extend `rbx` with custom commands without modifying Renium. `plugin new` scaffolds a Rust starter with the local SDK; put global flags (`--project`, `--place`, `--output-mode`) before the plugin name. Plugins run as native executables with your account's filesystem and network access — install only ones you trust. See [plugins.md](renium-guides/plugins.md).
 
 ## Guides
 
-Agents read the same guides, starting from the [agent guide](renium-agents.md).
+Agents and humans share the same topic guides, starting from the [agent guide](renium-agents.md). Print any guide in the terminal with `rbx docs <name>` (for example, `rbx docs sync`).
 
 | Topic | Guide |
 |---|---|
-| Pull, push, Live Sync, conflicts, undo | [Sync](renium-guides/sync.md) |
-| Saved instances, scripts, bulk queries, protected properties | [Data](renium-guides/data.md) |
-| Layout, mappings, mounts, adapters, filters, Rojo import | [Configuration](renium-guides/configuration.md) |
-| Models, place files, packages, links, Wally, Git, collaboration | [Projects](renium-guides/projects.md) |
-| Play, live Luau, consoles, network simulation | [Playtests](renium-guides/playtest.md) |
-| UI, input, movement | [Input](renium-guides/input.md) |
-| Screenshots, recordings, device simulation | [Capture](renium-guides/capture-device.md) |
-| Lag spikes, MicroProfiler, resource limits, frame rate of an unfocused Studio | [Performance](renium-guides/performance.md) |
-| Open Cloud, API keys, creator assets | [Cloud](renium-guides/opencloud.md) |
-| Studio lifecycle, places, audio, publishing | [Advanced](renium-guides/advanced.md) |
-| Using and writing plugins | [Plugins](renium-guides/plugins.md) |
+| Pull, push, Live Sync, Team Create, conflicts, undo | [sync.md](renium-guides/sync.md) |
+| Saved instances, scripts (`sg`, `ss`, `sr`, `se`, `ck`), store edits | [data.md](renium-guides/data.md) |
+| Bulk store queries (`bb`), protected properties and functions (`access`) | [data-properties.md](renium-guides/data-properties.md) |
+| Inspecting, searching, and comparing `.rbxl`/`.rbxm`/`.renium` files | [data-inspect.md](renium-guides/data-inspect.md) |
+| Layout, settings, mappings, mounts, adapters, filters, Rojo import | [configuration.md](renium-guides/configuration.md) |
+| Models, place builds/imports, Roblox packages, Wally, project diffs | [projects.md](renium-guides/projects.md) |
+| Local/Git/shared links, Git merges, multiple agents, live collaboration | [links.md](renium-guides/links.md) |
+| Play sessions, `rbx test`, multiplayer, fixtures | [playtest.md](renium-guides/playtest.md) |
+| Live Luau (`l`, `lc`), detached runners, consoles (`co`), `wait` | [runtime.md](renium-guides/runtime.md) |
+| Per-client network latency, jitter, and packet loss (`net`) | [network.md](renium-guides/network.md) |
+| Visible UI inspection (`ui`), background keyboard/mouse/gamepad input (`inp`) | [input.md](renium-guides/input.md) |
+| Screenshots, 60 FPS video/audio recordings, render quality, device simulator | [capture-device.md](renium-guides/capture-device.md) |
+| Frame counters, Luau heap snapshots, unfocused Studio FPS (`fps`) | [performance.md](renium-guides/performance.md) |
+| MicroProfiler captures and offline analysis, resource limits (`pf`) | [performance-profiler.md](renium-guides/performance-profiler.md) |
+| Open Cloud keys, finding and fetching experiences, bulk DataStore reads | [opencloud.md](renium-guides/opencloud.md) |
+| Open Cloud resources, live server logs, migrations, Team Create publishing | [opencloud-resources.md](renium-guides/opencloud-resources.md) |
+| Open Cloud analytics, products, passes, assets, image uploads (`iu`), Creator Store | [opencloud-assets.md](renium-guides/opencloud-assets.md) |
+| Studio lifecycle (`so`, `ro`, `sx`), place management, Studio audio (`audio`) | [advanced.md](renium-guides/advanced.md) |
+| Save/persistence state and publishing (`publish`, `--as`, `--open-cloud`) | [publishing.md](renium-guides/publishing.md) |
+| Place-file validation, Open Cloud API limits, server-side Luau checks | [publishing-validation.md](renium-guides/publishing-validation.md) |
+| Using and authoring native CLI plugins | [plugins.md](renium-guides/plugins.md) |
+| Native helper probes (`native-probe`), fallbacks, Studio update compatibility | [native-compatibility.md](renium-guides/native-compatibility.md) |
+| Writing, reviewing, and uploading Renium bug reports | [bug-reports.md](renium-guides/bug-reports.md) |
 
 ## Troubleshooting
 
-`rbx status` names the reason Studio is not connected: Studio closed, plugin
-missing, plugin waiting for a Studio restart, plugin not connecting, or another
-place open. With several Studios or places open, `rbx cs` lists the runtimes and
-`--place` picks one. `rbx dr --json` checks the installation and configuration.
+- **`rbx status`**: reports why Studio is not connected (Studio closed, open failure, signed out, startup hang, plugin missing or waiting for a Studio restart, panel disconnected or port mismatch, only Play clients connected, or another place open).
+- **`rbx cs`**: lists all connected Studio runtimes and orphan test windows; pass `--place` to select one.
+- **`rbx dr [--json] [--bundle PATH]`**: checks the installation, Studio plugin, and project configuration.
+- **`rbx dm list|status|stop|clean`**: inspects active/queued daemon work or stops background daemons (`rbx dm stop --all`).
+- **`rbx native-probe --pid PID`**: checks per-operation native helper compatibility after a Studio update.
 
-When something in Renium itself breaks, run `rbx report -m "what went wrong"`. It
-writes a zip with the diagnostics, the daemon log and the recent `rbx` commands
-from your agent's transcript, with keys and home paths masked. Review it, then
-attach it to the [GitHub issue](https://github.com/Superwheat/renium/issues) link it
-prints. Questions go to the [Discord server](https://discord.gg/wwTFHSSNn3).
+When something in Renium itself breaks, run `rbx report -m "what went wrong"`. It writes `.renium/reports/<ID>/` and `<ID>.zip` with diagnostics, the daemon log, crash reports, and recent `rbx` commands from Codex or Claude Code transcripts (pattern-masking secrets and home paths). Review the folder to remove any remaining private data, then upload with `rbx report --upload <ID>` or attach the zip to a [GitHub issue](https://github.com/Superwheat/renium/issues). Questions go to the [Discord server](https://discord.gg/wwTFHSSNn3).
 
 ## Build from source
 
-Run Cargo from `tools/renium` so it uses the pinned Rust toolchain:
+Run Cargo from `tools/renium` so it picks up the pinned Rust toolchain (`1.95.0` in [rust-toolchain.toml](rust-toolchain.toml)):
 
 ```powershell
 cd tools/renium
@@ -188,8 +390,6 @@ cd ../..
 ./tools/build-release.ps1 -LocalBuild
 ```
 
-The last command bundles the CLI, extension and plugin under `dist/`. To replace
-an installed executable that is in use, stop Renium with `rbx dm stop --all` rather
-than closing Studio.
+The release script bundles the CLI, VS Code extension, and Studio plugin under `dist/`. To replace an installed executable that is in use, stop Renium with `rbx dm stop --all` rather than closing Studio.
 
 [License](../../LICENSE)
