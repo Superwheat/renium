@@ -635,7 +635,7 @@ fn a_kept_check_runs_by_name_and_tells_only_what_changed() {
     let said = text(&changed);
     assert_eq!(changed["isError"], true, "{said}");
     assert!(
-        said.contains("1 different") && said.contains(" 40 -> 0\n"),
+        said.contains("1 changed") && said.contains(" 40 -> 0\n"),
         "{said}"
     );
     let shell = scratch.command(&["do", "coins"]).output().unwrap();

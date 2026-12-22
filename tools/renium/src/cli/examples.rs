@@ -184,7 +184,7 @@ pub(super) const COMMAND_EXAMPLES: &[(&str, &str)] = &[
     ),
     (
         "do",
-        "Examples:\n  rbx do shop\n  rbx ps && rbx do shop trade\n  rbx do buy item=Dog price=50\n  rbx do shop --accept\n\n  rbx do --keep 'buy item=Dog: buying takes the price' <<'EOF'\n  play -s --until 'workspace:FindFirstChild(\"Shop\")'\n  inp -p 1 click Shop wait-for Shop.{item} 5s click Shop.{item}\n  l --server 'return game.Players:GetPlayers()[1].leaderstats.Coins.Value'\n  EOF\n\nThe checks are RENIUM/checks/NAME.txt: a line per command and, after |, its answer. A run\nstarts Play when the check needs it, restarts a session that is older than the place and\nleaves a session that was open. Only what differs twice in a row counts as different.",
+        "Examples:\n  rbx do shop\n  rbx ps && rbx do shop trade\n  rbx do buy item=Dog price=50\n  rbx do shop --accept\n\n  rbx do --keep 'buy item=Dog: buying takes the price' <<'EOF'\n  play -s --until 'workspace:FindFirstChild(\"Shop\")'\n  inp -p 1 click Shop wait-for Shop.{item} 5s click Shop.{item}\n  l --server 'return game.Players:GetPlayers()[1].leaderstats.Coins.Value'\n  EOF\n\nThe checks are RENIUM/checks/NAME.txt: a line per command and, after |, its answer. A run\nstarts Play when the check needs it, restarts a session that is older than the place and\nleaves a session that was open. A difference counts once two fresh runs agree on it.",
     ),
     (
         "wait",

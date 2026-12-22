@@ -1,6 +1,6 @@
 //! Runs steps again that ran before: under the name they were kept with, or
 //! under the number they have in this session.
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{LazyLock, Mutex};
@@ -27,6 +27,8 @@ use crate::system::captures::is_image_file_name;
 const MOST_PAST: usize = 100;
 /// Shorter steps cost less to write again than to read an offer about.
 const WORTH_AN_OFFER: usize = 100;
+
+const PLAYERS: [&str; 4] = ["-p", "--players", "-n", "--clients"];
 
 /// The arguments each open Play session started with, by its place.
 pub(super) type Open = HashMap<String, Vec<String>>;
@@ -116,6 +118,28 @@ fn without_push(args: &mut Vec<String>) {
     }
 }
 
+fn without_restart(args: &mut Vec<String>) {
+    let Some((at, command)) = step_subcommand(args) else {
+        return;
+    };
+    let start = (command == "play").then(|| "-s".to_string());
+    for at in (at + 1..args.len()).rev() {
+        if matches!(args[at].as_str(), "-r" | "--restart") {
+            args.splice(at..=at, start.clone());
+        }
+    }
+}
+
+/// The first start of a check has the real saves in its copy, not what an
+/// earlier test left there.
+fn without_earlier_saves(args: &mut [String]) {
+    for at in 1..args.len() {
+        if args[at] == "--saves=copy" || args[at] == "copy" && args[at - 1] == "--saves" {
+            args[at] = args[at].replace("copy", "fresh");
+        }
+    }
+}
+
 /// Captures get a file of their own again, not the one this call named.
 fn without_capture_names(args: &mut Vec<String>) {
     let media = |name: &str| is_image_file_name(name) || name.ends_with(".mp4");
@@ -150,15 +174,6 @@ fn repeatable(line: &Line, cwd: &Path, playing: bool) -> Option<Line> {
     match queue::read(&args).ok()? {
         Commands::StartStopPlay(_) | Commands::Test(_) => {
             without_push(&mut args);
-            let (at, command) = step_subcommand(&args)?;
-            let start = (command == "play").then(|| "-s".to_string());
-            for at in (at + 1..args.len()).rev() {
-                if matches!(args[at].as_str(), "-r" | "--restart") {
-                    args.splice(at..=at, start.clone());
-                } else if args[at] == "copy" && args[at - 1] == "--saves" {
-                    args[at] = "fresh".into();
-                }
-            }
         }
         Commands::ExecuteLuau(luau) => {
             let in_play = luau.server || luau.client || luau.player.is_some();
@@ -239,8 +254,8 @@ impl Memory {
         self.open.lock_recover().clone()
     }
 
-    pub(super) fn note_session(&self, args: &[String], step: &Step) {
-        note_session(&mut self.open.lock_recover(), args, &step.text);
+    pub(super) fn note_session(&self, args: &[String], step: &Step) -> Vec<String> {
+        note_session(&mut self.open.lock_recover(), args, &step.text)
     }
 
     /// Numbers the steps of a call, and offers the number of those that ran
@@ -314,31 +329,53 @@ impl Memory {
     }
 }
 
-fn note_session(open: &mut Open, args: &[String], text: &str) {
+/// Returns what the session of a start has and its line does not say: a
+/// restart goes on with the saves, players and device of the one before it.
+fn note_session(open: &mut Open, args: &[String], text: &str) -> Vec<String> {
+    let mut taken = Vec::new();
     if is_play_stop_step(args) {
         open.remove(&place_of(args));
     } else if is_play_start_step(args) {
         let answer = step_output(text).unwrap_or_default();
+        let mut take = |names: &[&str], value: Option<String>| {
+            if let Some(value) = value.filter(|_| option_value(args, names).is_empty()) {
+                taken.extend([names[0].to_owned(), value]);
+            }
+        };
+        let separate = answer["saves"]["separate"] == true;
+        take(&["--saves"], separate.then(|| "copy".into()));
+        let players = answer["players"].as_u64();
+        take(&PLAYERS, players.map(|players| players.to_string()));
+        let device = answer["device"]["device"]["name"].as_str();
+        take(&["--device"], device.map(str::to_owned));
+        let started = || [args, &taken].concat();
         if answer["stopped"] == true {
             open.remove(&place_of(args));
         } else if answer["alreadyRunning"] == true {
-            open.entry(place_of(args)).or_insert_with(|| args.to_vec());
+            open.entry(place_of(args)).or_insert_with(started);
         } else if answer["launchNonce"].is_string() {
-            open.insert(place_of(args), args.to_vec());
+            open.insert(place_of(args), started());
         }
     }
+    taken
 }
 
 /// The steps a check can run again, and the numbers of the others.
 fn repeatables(ran: &[Ran], mut open: Open, cwd: &Path) -> (Vec<Ran>, Vec<usize>) {
     let (mut kept, mut left) = (Vec::new(), Vec::new());
+    let mut begun = HashSet::new();
     for step in ran {
         let place = place_of(&step.line.args);
         match repeatable(&step.line, cwd, open.contains_key(&place)) {
-            Some(line) => kept.push(Ran {
-                number: step.number,
-                line,
-            }),
+            Some(mut line) => {
+                if begun.insert(place.clone()) && is_play_start_step(&line.args) {
+                    without_restart(&mut line.args);
+                }
+                kept.push(Ran {
+                    number: step.number,
+                    line,
+                });
+            }
             None => left.push(step.number),
         }
         if is_play_stop_step(&step.line.args) {
@@ -389,6 +426,14 @@ fn with_start(mut steps: Vec<Line>, open: &Open, cwd: &Path) -> Vec<Line> {
     steps
 }
 
+/// How a check found its place, and whether it uses the session there as it is.
+struct Found {
+    running: bool,
+    joined: bool,
+    /// Its saves are a copy, and stay one.
+    separate: bool,
+}
+
 /// A start of a session that holds nothing of an earlier one: no state, and
 /// neither the players, the device nor the saves a restart goes on with.
 fn renew(args: &mut Vec<String>, running: bool) {
@@ -397,8 +442,11 @@ fn renew(args: &mut Vec<String>, running: bool) {
     };
     let test = command == "test";
     let given = |names: &[&str]| !option_value(args, names).is_empty();
-    let mut flags = vec!["-r"];
-    if !given(&["-p", "--players", "-n", "--clients", "--mode"]) {
+    let mut flags = Vec::new();
+    if !args.iter().any(|arg| arg == "-r" || arg == "--restart") {
+        flags.push("-r");
+    }
+    if !given(&PLAYERS) && !given(&["--mode"]) {
         flags.extend(["--mode", "play"]);
     }
     if !given(&["--saves"]) {
@@ -463,7 +511,7 @@ fn play_round(
 ) -> Result<Round, String> {
     let mut round = Round::default();
     let mut mine = OwnedSteps::default();
-    let mut found: HashMap<String, bool> = HashMap::new();
+    let mut found: HashMap<String, Found> = HashMap::new();
     for (index, step) in steps.iter().enumerate() {
         let mut args = step.args.clone();
         let place = place_of(&args);
@@ -480,16 +528,33 @@ fn play_round(
                 if running && !session["launchNonce"].is_string() {
                     return Err("A Play session that Renium did not start is running. rbx play -x ends it, if nobody plays in it".into());
                 }
-                round.joined |=
+                let joined =
                     running && !fresh && session["outdated"] != true && joinable(steps, &place);
-                found.insert(place.clone(), running);
+                round.joined |= joined;
+                let session = Found {
+                    running,
+                    joined,
+                    separate: session["saves"]["separate"] == true,
+                };
+                found.insert(place.clone(), session);
             }
+            let found = &found[&place];
             let test = matches!(step_subcommand(&args), Some((_, "test")));
-            if !round.joined && (first || test) {
-                renew(&mut args, found[&place]);
+            if found.joined {
+                without_restart(&mut args);
+            } else {
+                if found.separate && option_value(&args, &["--saves"]).is_empty() {
+                    args.extend(["--saves".into(), "copy".into()]);
+                }
+                if first {
+                    without_earlier_saves(&mut args);
+                }
+                if first || test && found.running {
+                    renew(&mut args, found.running);
+                }
             }
         } else if is_play_stop_step(&args)
-            && found.get(&place) == Some(&true)
+            && found.get(&place).is_some_and(|found| found.running)
             && !steps[index + 1..]
                 .iter()
                 .any(|later| place_of(&later.args) == place && is_play_start_step(&later.args))
@@ -529,8 +594,8 @@ fn play_round(
             break;
         }
     }
-    for (place, running) in found {
-        if running
+    for (place, found) in found {
+        if found.running
             && let Some(play) = mine.play.remove(&place)
             && owned.play.contains_key(&place)
         {
@@ -840,8 +905,8 @@ impl Server {
         };
         let shown = errors.iter().filter_map(Value::as_str).take(3);
         format!(
-            "\nThis ran without {} edited scripts that are not pushed: {}",
-            errors.len(),
+            "\nThis ran without {} that you edited but did not push: {}",
+            counted(errors.len(), "script"),
             shown.collect::<Vec<_>>().join("; ")
         )
     }
@@ -923,21 +988,22 @@ impl Server {
             replayed.text += &unpushed;
             return replayed;
         };
-        let count = check.steps.len();
-        let steps = if count == 1 {
-            "1 step"
-        } else {
-            &format!("{count} steps")
-        };
+        let steps = counted(check.steps.len(), "step");
         let differs = !settled.differences.is_empty() && !accept;
         if differs {
-            let shown = settled.differences.iter().take(8).map(|(index, text)| {
-                format!("\n{} {}: {text}", index + 1, check.steps[*index].shown())
-            });
-            let shown = shown.collect::<String>();
+            let mut shown = String::new();
+            let mut last = None;
+            for (index, text) in settled.differences.iter().take(8) {
+                if last.replace(index) == Some(index) {
+                    shown += &format!("; {text}");
+                } else {
+                    let step = check.steps[*index].shown();
+                    shown += &format!("\n{} {step}: {text}", index + 1);
+                }
+            }
             let more = settled.differences.len().saturating_sub(8);
             replayed.text = format!(
-                "{name}: {} different, twice in a row ({steps}, {took}){shown}{}\nIf that is right now: [\"do\",\"{name}\",\"--accept\"]",
+                "{name}: {} changed, the same in two runs ({steps}, {took}){shown}{}\nIf that is right now: [\"do\",\"{name}\",\"--accept\"]",
                 settled.differences.len(),
                 if more > 0 {
                     format!("\nand {more} more")
@@ -973,7 +1039,7 @@ impl Server {
         if !pictures.is_empty() && !unknown {
             replayed.text += &format!("\npictures: {}", pictures.join(", "));
         }
-        if !unknown && (shows_images || differs) {
+        if shows_images && !unknown {
             replayed.images = self.images(answers, &cwd);
         }
         let answers = if accept { &settled.seen } else { &settled.kept };
@@ -1073,13 +1139,13 @@ impl Server {
             return refused(format!("{name} is not kept: {error:#}"));
         }
         let mut text = format!(
-            "{name}: kept{} ({} steps, {took}). {} runs it again, after [\"ps\"] when you edited",
+            "{name}: kept{} ({}, {took}). {} runs it again, after [\"ps\"] when you edited",
             if known {
                 " in place of the one before"
             } else {
                 ""
             },
-            check.steps.len(),
+            counted(check.steps.len(), "step"),
             check.again(),
         );
         if !left.is_empty() {
@@ -1100,6 +1166,10 @@ impl Server {
             ..Replayed::default()
         }
     }
+}
+
+fn counted(count: usize, what: &str) -> String {
+    format!("{count} {what}{}", if count == 1 { "" } else { "s" })
 }
 
 fn refused(text: String) -> Replayed {
@@ -1191,6 +1261,7 @@ mod tests {
         by_hand: bool,
         outdated: bool,
         broken: bool,
+        separate: bool,
         log: Vec<String>,
     }
 
@@ -1200,10 +1271,11 @@ mod tests {
             self.clock += 1;
             let text = match args[0].as_str() {
                 "play" if command == "play --probe" => format!(
-                    r#"{{"running":{},"launchNonce":{},"outdated":{}}}"#,
+                    r#"{{"running":{},"launchNonce":{},"outdated":{},"saves":{{"separate":{}}}}}"#,
                     self.running,
                     if self.by_hand { "null" } else { r#""n""# },
-                    self.outdated
+                    self.outdated,
+                    self.separate
                 ),
                 "play" if args.contains(&"-x".to_string()) => {
                     self.running = false;
@@ -1320,6 +1392,18 @@ mod tests {
         assert!(differences(&game.settled(&two, false).unwrap()) == ["Coins 40 -> 100"]);
         assert_eq!(game.log.iter().filter(|c| c.contains("iPad")).count(), 2);
 
+        (game.separate, game.outdated) = (true, true);
+        let rejoins = ["play -s", "play -x", "play -r", "play -x"].map(|c| line(c, Some("")));
+        game.settled(&rejoins, false).unwrap();
+        assert_eq!(
+            game.log[1..],
+            [
+                "play -r --mode play --device off -s --saves fresh",
+                "play -x",
+                "play -r --saves copy",
+            ]
+        );
+
         game.by_hand = true;
         let refused = game.settled(&steps, false).err().unwrap();
         assert!(refused.contains("did not start"), "{refused}");
@@ -1379,7 +1463,7 @@ mod tests {
             [
                 "l --edit return(#workspace:GetChildren())",
                 "test --until X -t 5 --shot",
-                "play -s --device iPad --saves fresh",
+                "play -r --device iPad --saves copy",
                 "lc return(1)",
                 "sc -p 1",
                 "inp -p 1 click Shop wait 1 --shot",
@@ -1413,7 +1497,15 @@ mod tests {
             &joined,
             r#"{"alreadyRunning":true,"launchNonce":"a"}"#,
         );
-        assert_eq!(starts(&["l return(1)"], &open), "play -s -p 2");
+        assert_eq!(starts(&["l return(1)"], &open), "play -r -p 2");
+        let again = line("play -r", None).args;
+        let answer = r#"{"launchNonce":"b","players":2,"saves":{"separate":true},"device":{"device":{"name":"iPad"}}}"#;
+        let taken = note_session(&mut open, &again, answer);
+        assert_eq!(taken.join(" "), "--saves copy -p 2 --device iPad");
+        assert_eq!(
+            starts(&["l return(1)"], &open),
+            "play -r --saves copy -p 2 --device iPad"
+        );
         note_session(&mut open, &line("play -x", None).args, "");
         assert_eq!(starts(&["l return(1)"], &open), "l return(1)");
     }

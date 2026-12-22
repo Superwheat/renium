@@ -734,7 +734,7 @@ impl Server {
             keep,
         } = call;
         let opened = self.memory.open();
-        let as_sent = steps;
+        let mut as_sent = steps;
         let values = keep.as_ref().map(|check| check.values.clone());
         let values = values.unwrap_or_default();
         let steps = as_sent
@@ -770,7 +770,7 @@ impl Server {
         let mut rest = Vec::new();
         let mut images = Vec::new();
         let cleanup_token = AtomicBool::new(false);
-        for (step, sent) in steps.iter().zip(&as_sent) {
+        for (step, sent) in steps.iter().zip(&mut as_sent) {
             let mut args = step.args.clone();
             let cancelled_now = cancelled.load(Ordering::Relaxed);
             let owned_cleanup = owned.cleanup(&args);
@@ -823,8 +823,9 @@ impl Server {
                     },
                 ),
             };
-            self.memory.note_session(&args, &answer);
+            let taken = self.memory.note_session(&args, &answer);
             if !answer.failed {
+                sent.args.extend(taken);
                 let lines = match &mut again {
                     Some(again) => std::mem::take(&mut again.lines),
                     None => vec![Line {

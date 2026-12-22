@@ -1412,7 +1412,8 @@ pub(crate) fn start_stop_play_command(args: StartStopPlayArgs) -> Result<()> {
             }),
             false,
         )?;
-        let session = ["running", "launchNonce", "outdated"].map(|key| (key, session[key].clone()));
+        let session =
+            ["running", "launchNonce", "outdated", "saves"].map(|key| (key, session[key].clone()));
         return print_json_output(&session.into_iter().collect::<Value>(), false);
     }
     let operation = if args.stop {
@@ -2945,7 +2946,10 @@ fn play_result(
     let edit_runtime_id = bridge
         .runtime_pin_for_selector(BridgeTarget::Edit, None)?
         .runtime_id;
-    let mut status = PlayState::read(bridge, &edit_runtime_id)?.into_status(bridge);
+    let state = PlayState::read(bridge, &edit_runtime_id)?;
+    let running = state.is_running();
+    let mut status = state.into_status(bridge);
+    status["running"] = json!(running);
     status["outdated"] = json!(launch_is_outdated(&edit_runtime_id));
     Ok(status)
 }
@@ -3649,16 +3653,14 @@ fn remember_launch(edit_runtime_id: &str, plan: PlayLaunchPlan, mut saves: Saves
     if saves.mode == SavesMode::Fresh {
         saves.mode = SavesMode::Copy;
     }
-    LAUNCHED_PLANS
-        .lock_recover()
-        .insert(
-            edit_runtime_id.to_string(),
-            RememberedLaunch {
-                plan,
-                saves,
-                outdated: false,
-            },
-        );
+    LAUNCHED_PLANS.lock_recover().insert(
+        edit_runtime_id.to_string(),
+        RememberedLaunch {
+            plan,
+            saves,
+            outdated: false,
+        },
+    );
 }
 
 /// The place changed, so a session of this window plays what it was before.
