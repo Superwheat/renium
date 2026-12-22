@@ -39,13 +39,21 @@ impl StoppedBatches {
         options: Map<String, Value>,
         steps: Vec<Queued>,
         gaps: Vec<(usize, usize)>,
+        tokens: &mut Vec<String>,
     ) -> String {
         let token = crate::app::output::automation_token("batch");
-        let note = format!(
-            ". Send only the corrected {}: {{\"resume\":\"{token}\",\"steps\":[[...]]}} also runs {} as first written",
-            named(gaps.iter().map(|gap| gap.1)),
-            named(steps.iter().map(|step| step.number)),
-        );
+        let kept_steps = named(steps.iter().map(|step| step.number));
+        let note = if gaps.is_empty() {
+            format!(
+                ". Once that is put right, {{\"resume\":\"{token}\"}} runs {kept_steps} as first written"
+            )
+        } else {
+            format!(
+                ". Send only the corrected {}: {{\"resume\":\"{token}\",\"steps\":[[...]]}} also runs {kept_steps} as first written",
+                named(gaps.iter().map(|gap| gap.1)),
+            )
+        };
+        tokens.push(token.clone());
         let mut kept = self.0.lock_recover();
         if kept.len() == MAX_STOPPED {
             kept.pop_front();
@@ -72,9 +80,9 @@ impl StoppedBatches {
             .position(|batch| batch.token == token)
             .ok_or("This batch can no longer be resumed. Send its remaining steps.")?;
         let gaps = &mut kept[index].gaps;
-        let last = gaps[gaps.len() - 1];
         if !given.is_empty() && given.len() != gaps.len() {
-            if gaps[0].0 != last.0 {
+            let last = gaps.last().copied().unwrap_or_default();
+            if gaps.first().is_some_and(|first| first.0 != last.0) {
                 return Err(format!(
                     "Send one corrected step for each of {}, in that order",
                     named(gaps.iter().map(|gap| gap.1))
@@ -103,7 +111,7 @@ fn corrected_steps_take_the_place_of_the_failed_ones() {
     let resumed = |gaps: &[(usize, usize)], given: &[&str]| {
         let batches = StoppedBatches::default();
         let kept = vec![step(1, "a"), step(3, "b")];
-        let note = batches.keep(Map::new(), kept, gaps.to_vec());
+        let note = batches.keep(Map::new(), kept, gaps.to_vec(), &mut Vec::new());
         let token = note.split('"').nth(3).unwrap();
         let given = given.iter().map(|name| step(1, name)).collect();
         let steps = batches.resume(token, given)?;
@@ -119,6 +127,8 @@ fn corrected_steps_take_the_place_of_the_failed_ones() {
         "a1 x2 b3 y4"
     );
     assert_eq!(resumed(&[(0, 4), (0, 6)], &["x"]).unwrap(), "x6 a1 b3");
+    assert_eq!(resumed(&[], &[]).unwrap(), "a1 b3");
+    assert_eq!(resumed(&[], &["x"]).unwrap(), "x0 a1 b3");
     let error = resumed(&[(1, 2), (2, 4)], &["x"]).unwrap_err();
     assert!(error.contains("steps 2, 4"), "{error}");
 }

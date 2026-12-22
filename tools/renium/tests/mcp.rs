@@ -98,6 +98,16 @@ impl Server {
         response
     }
 
+    fn send_call(&mut self, arguments: Value) {
+        self.id += 1;
+        self.send(json!({
+            "jsonrpc": "2.0",
+            "id": self.id,
+            "method": "tools/call",
+            "params": {"name": "rbx", "arguments": arguments},
+        }));
+    }
+
     fn receive(&self) -> Value {
         let line = self
             .lines
@@ -484,4 +494,87 @@ fn a_batch_with_a_step_that_cannot_run_is_refused_before_it_starts() {
     assert!(shown[1].contains("\"checked\":1"), "{resumed}");
     assert!(shown[2].contains(VERSION), "{resumed}");
     assert!(guide.exists());
+}
+
+#[test]
+fn calls_sent_together_run_in_order_for_one_place_and_beside_another() {
+    let scratch = Scratch::new("together");
+    fs::create_dir_all(scratch.0.join("other")).unwrap();
+    let mut server = Server::start(&scratch);
+    server.send_call(json!({"steps": [["wait", "5s"], ["init"]]}));
+    server.send_call(json!({"args": ["pv"]}));
+    server.send_call(json!({"args": ["--version"], "cwd": "other"}));
+    for id in [3, 1, 2] {
+        let answer = server.receive();
+        assert_eq!(answer["id"], id, "{answer}");
+        assert_eq!(answer["result"]["isError"], false, "{answer}");
+    }
+}
+
+#[test]
+fn a_call_written_before_the_one_ahead_failed_is_kept_until_that_is_put_right() {
+    for together in [true, false] {
+        let scratch = Scratch::new(&format!("held-{together}"));
+        let guide = scratch.0.join("RENIUM.md");
+        let mut server = Server::start(&scratch);
+        let calls = [
+            json!({"steps": [["wait", "1s"], ["rf", "missing.mp4"]]}),
+            json!({"args": ["init"]}),
+            json!({"args": ["--version"]}),
+        ];
+        let answers = if together {
+            for call in calls {
+                server.send_call(call);
+            }
+            [1, 2, 3].map(|id| {
+                let answer = server.receive();
+                assert_eq!(answer["id"], id, "{answer}");
+                answer["result"].clone()
+            })
+        } else {
+            calls.map(|call| server.call(call))
+        };
+        assert_eq!(answers[0]["isError"], true, "{answers:?}");
+        assert_eq!(answers[1]["isError"], true, "{answers:?}");
+        let held = texts(&answers[1]);
+        assert_eq!(held.len(), 1, "{answers:?}");
+        assert!(
+            held[0].starts_with("the call before this one failed; skipped step 1. "),
+            "{answers:?}"
+        );
+        assert!(texts(&answers[2])[0].contains(VERSION), "{answers:?}");
+        assert!(!guide.exists());
+
+        let resumed = server.call(json!({"resume": batch_token(&answers[1])}));
+        assert_eq!(resumed["isError"], false, "{resumed}");
+        assert!(guide.exists());
+
+        fs::remove_file(&guide).unwrap();
+        let failed = server.call(json!({"args": ["rf", "missing.mp4"]}));
+        assert_eq!(failed["isError"], true, "{failed}");
+        std::thread::sleep(Duration::from_secs(1));
+        let answered = server.call(json!({"args": ["init"]}));
+        assert_eq!(answered["isError"], false, "{answered}");
+        assert!(guide.exists());
+    }
+}
+
+#[test]
+fn a_cancelled_call_holds_the_calls_sent_with_it() {
+    let scratch = Scratch::new("cancelled");
+    let mut server = Server::start(&scratch);
+    for args in [&["wait", "60s"][..], &["init"], &["--version"]] {
+        server.send_call(json!({"args": args}));
+    }
+    server.send(json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/cancelled",
+        "params": {"requestId": 1},
+    }));
+    for (id, held) in [(2, true), (3, false)] {
+        let answer = server.receive();
+        assert_eq!(answer["id"], id, "{answer}");
+        assert_eq!(answer["result"]["isError"], held, "{answer}");
+    }
+    assert!(!scratch.0.join("RENIUM.md").exists());
 }
