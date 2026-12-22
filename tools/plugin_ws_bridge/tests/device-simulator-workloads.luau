@@ -106,10 +106,14 @@ local playRunning = false
 local finishPlay = nil
 local startError = nil
 local screenLock = "Sensor"
+local joined = true
 local authorized = true
 
 -- The simulator belongs to the Studio process; every data model in it shows the same device.
-local simulator = { device = "default", orientation = "LandscapeRight", scalingMode = "ScaleToPhysicalSize", density = 1 }
+local function newSimulator()
+	return { device = "default", orientation = "LandscapeRight", scalingMode = "ScaleToPhysicalSize", density = 1 }
+end
+local simulator = newSimulator()
 local models = {}
 local changedAt = 0
 
@@ -222,13 +226,17 @@ local function dataModel(role)
 	local services = {
 		StudioDeviceSimulatorService = deviceService,
 		StarterGui = gui,
-		Players = {
-			LocalPlayer = {
-				FindFirstChildOfClass = function()
-					return gui
-				end,
-			},
-		},
+		Players = setmetatable({}, {
+			__index = function()
+				return if joined
+					then {
+						FindFirstChildOfClass = function()
+							return gui
+						end,
+					}
+					else nil
+			end,
+		}),
 		RunService = {
 			Heartbeat = { Wait = waitFrame },
 			RunState = "Stopped",
@@ -262,6 +270,11 @@ local function dataModel(role)
 				if startError then
 					error(startError, 0)
 				end
+				playRunning = true
+				finishPlay = coroutine.running()
+				coroutine.yield()
+			end,
+			ExecuteMultiplayerTestAsync = function()
 				playRunning = true
 				finishPlay = coroutine.running()
 				coroutine.yield()
@@ -510,6 +523,36 @@ authorized = true
 playRunning = true
 refused(edit, { action = "session" }, "Renium did not start this Play session")
 playRunning = false
+
+do
+	local ownSimulator = simulator
+	local callsBefore = #edit.calls
+	refused(edit, { action = "check", device = "iPhone 99" }, "Unknown device")
+	device(edit, { action = "check", device = "HD 1080", orientation = "portrait" })
+	for index = callsBefore + 1, #edit.calls do
+		assert(string.find(edit.calls[index], "^Get"), `{edit.calls[index]} while only looking a device up`)
+	end
+
+	local started = edit.api.startStopPlay({ start = true, players = 2, launchNonce = "launch" })
+	assert(started.ok, started.error)
+	advance(0.2)
+	same(edit.api.startStopPlay({}).mode, "multi", "a test with its own client processes")
+	simulator, joined = newSimulator(), false
+	local shown = switch("iPhone 16 Pro", "portrait")
+	same(screen(shown), "381x751 Portrait", "a client whose player has not joined yet")
+	joined = true
+	same(edit.api.startStopPlay({}).sessionDevice.device, "iphone_16_pro", "the device a restart keeps")
+	simulator = ownSimulator
+	assert(device(edit, { action = "capture-status" }).simulating, "Edit still shows its own device")
+	device(edit, { action = "session", current = { action = "stop" } })
+	assert(device(edit, { action = "capture-status" }).simulating, "clients without a device leave Edit's alone")
+
+	callsBefore = #edit.calls
+	local ended = stopPlay()
+	assert(not ended.restoringDevice and ended.sessionDevice == nil, "nothing to restore in Edit")
+	advance(3)
+	same(#edit.calls, callsBefore, "device calls in Edit after a test with its own client processes")
+end
 
 device(edit, { action = "set", device = "HD 1080" })
 startPlay()
