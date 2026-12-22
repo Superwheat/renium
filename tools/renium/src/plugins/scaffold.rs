@@ -24,7 +24,7 @@ pub(super) fn create(name: &str, path: Option<&Path>) -> Result<Value> {
         ("AGENTS.md", format!("# {name}\n\nUse `rbx {name} hello --name World` to greet someone. This command is offline and does not need Studio or Play. Read `rbx {name} --help` for commands.\n")),
         ("README.md", format!("# {name}\n\n1. Edit `renium-plugin.json` to define commands, arguments, permissions and per-command `timeoutSeconds`.\n2. Implement the handler in `src/main.rs`; use the included SDK to call Renium.\n3. Run `cargo build --release`.\n4. Run `rbx plugin install . --dev` while developing; omit `--dev` for a pinned install.\n5. Run `rbx {name} hello --name World`.\n\nNo Renium source edits or global SDK installation are needed. Keep stdout for the JSON protocol and diagnostics on stderr. Plugins are trusted native programs, not security sandboxes. The `studio` permission is disclosure, not permission to interrupt a user's session.\n")),
         (".gitignore", "/target/\n/sdk/target/\n".into()),
-        ("sdk/Cargo.toml", include_str!("../../../renium-plugin-sdk/Cargo.toml").replace("../../LICENSE", "LICENSE")),
+        ("sdk/Cargo.toml", include_str!("../../../renium-plugin-sdk/Cargo.toml").into()),
         ("sdk/LICENSE", include_str!("../../../../LICENSE").into()),
         ("sdk/src/lib.rs", include_str!("../../../renium-plugin-sdk/src/lib.rs").into()),
         ("sdk/src/process.rs", include_str!("../../../renium-plugin-sdk/src/process.rs").into()),

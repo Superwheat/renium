@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.89"
 description = "Small, process-based plugin API for Renium"
-license-file = "../../LICENSE"
+license = "AGPL-3.0-only"
 
 [dependencies]
 anyhow = "1.0"

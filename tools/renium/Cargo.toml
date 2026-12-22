@@ -3,7 +3,7 @@ name = "renium"
 version = "0.7.6"
 edition = "2024"
 rust-version = "1.95"
-license-file = "../../LICENSE"
+license = "AGPL-3.0-only"
 repository = "https://github.com/Superwheat/renium"
 build = "build.rs"
 

@@ -177,4 +177,4 @@ Renium uses a native helper for operations outside the Studio plugin API, includ
 
 - [CLI and sync reference](tools/renium/README.md) · [Editor extension](tools/renium-vscode-extension/readme.md) · [Contributing](AGENTS.md)
 - [Discord](https://discord.gg/wwTFHSSNn3) · [GitHub Issues](https://github.com/Superwheat/renium/issues) · Run `rbx report -m "what went wrong"` to create a diagnostic ZIP for your report.
-- [GNU Affero General Public License v3.0 with the Commons Clause condition](LICENSE)
+- [GNU Affero General Public License v3.0](LICENSE) · Copyright © 2026 Superwheat

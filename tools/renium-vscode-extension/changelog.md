@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Improvements
+
+- Renium is now licensed under the plain AGPL-3.0. The Commons Clause, which banned selling it, is gone.
+
 ### Bug fixes
 
 - Stopping Play lets the game finish its `BindToClose` work. `rbx play -x` used to destroy the game's scripts first, so data saved on leave was lost.
