@@ -810,6 +810,32 @@ fn gui_wait_milliseconds(token: &str) -> Option<u64> {
     }
 }
 
+fn unknown_action(command: &str, next: Option<&String>) -> anyhow::Error {
+    if let Some((head, _)) = command.split_once(char::is_whitespace)
+        && !action(head).is_empty()
+    {
+        return anyhow::anyhow!(
+            "Unknown input action '{command}' (pass each verb and argument as separate tokens, e.g. [\"{head}\", \"...\"])"
+        );
+    }
+    let option = match command {
+        "sc" | "screenshot" => "shot",
+        other => other,
+    };
+    if matches!(
+        option,
+        "shot" | "result" | "failure-shot" | "frames-ms" | "profile" | "player"
+    ) {
+        let value = next.map_or("VALUE", String::as_str);
+        return anyhow::anyhow!(
+            "'{command}' is an option of inp, not an action, so nothing was sent. Write `--{option} {value}`; --shot and --result run once, after the last action"
+        );
+    }
+    anyhow::anyhow!(
+        "Unknown input action '{command}'. Valid actions: click, click-if-visible, right-click, move (hover), down, up, right-down, right-up, drag, right-drag, scroll-up, scroll-down, key, key-down (kd), key-up (ku), hold, text, wait, wait-for, wait-any, wait-clickable, press, dismiss, stick, trigger"
+    )
+}
+
 fn input_actions(tokens: &[String]) -> Result<Vec<Value>> {
     let mut actions = Vec::new();
     let mut index = 0;
@@ -817,29 +843,7 @@ fn input_actions(tokens: &[String]) -> Result<Vec<Value>> {
         let command = tokens[index].as_str();
         let kind = action(command);
         if kind.is_empty() {
-            if let Some((head, _)) = command.split_once(char::is_whitespace)
-                && !action(head).is_empty()
-            {
-                bail!(
-                    "Unknown input action '{command}' (pass each verb and argument as separate tokens, e.g. [\"{head}\", \"...\"])"
-                );
-            }
-            let option = match command {
-                "sc" | "screenshot" => "shot",
-                other => other,
-            };
-            if matches!(
-                option,
-                "shot" | "result" | "failure-shot" | "frames-ms" | "profile" | "player"
-            ) {
-                let value = tokens.get(index + 1).map_or("VALUE", String::as_str);
-                bail!(
-                    "'{command}' is an option of inp, not an action, so nothing was sent. Write `--{option} {value}`; --shot and --result run once, after the last action"
-                );
-            }
-            bail!(
-                "Unknown input action '{command}'. Valid actions: click, click-if-visible, right-click, move (hover), down, up, right-down, right-up, drag, right-drag, scroll-up, scroll-down, key, key-down (kd), key-up (ku), hold, text, wait, wait-for, wait-any, wait-clickable, press, dismiss, stick, trigger"
-            );
+            return Err(unknown_action(command, tokens.get(index + 1)));
         }
         if kind == "dismiss" {
             let mut entry = Map::new();

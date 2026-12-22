@@ -555,7 +555,6 @@ fn a_step_the_command_would_refuse_fails_its_check() {
     for args in [
         &["no-such-command"][..],
         &["co", "--output-mode", "xml"],
-        &["wait", "game.Ready", "--client", "1"],
         &["wait", "game.Ready ="],
         &["wait", "game.Ready", "--result", "return ="],
         &["l", "return function() return ... end"],

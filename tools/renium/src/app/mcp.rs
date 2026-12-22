@@ -509,8 +509,11 @@ impl Server {
         })
     }
 
-    fn call(&self, params: &Value, cancelled: &AtomicBool) -> Result<Value, (i64, String)> {
-        let began = Instant::now();
+    /// The arguments of a call, and the options its later steps keep.
+    fn call_arguments(
+        &self,
+        params: &Value,
+    ) -> Result<(CallArguments, Map<String, Value>), (i64, String)> {
         let name = params.get("name").and_then(Value::as_str).unwrap_or("");
         if name != "rbx" {
             return Err((INVALID_PARAMS, format!("Unknown tool: {name}")));
@@ -532,6 +535,12 @@ impl Server {
         let arguments: CallArguments =
             serde_json::from_value(Value::Object(options.clone())).map_err(invalid)?;
         options.retain(|name, _| !matches!(name.as_str(), "args" | "steps" | "resume"));
+        Ok((arguments, options))
+    }
+
+    fn call(&self, params: &Value, cancelled: &AtomicBool) -> Result<Value, (i64, String)> {
+        let began = Instant::now();
+        let (arguments, options) = self.call_arguments(params)?;
         if let Some(token) = arguments.more {
             if arguments.steps.is_some() || arguments.args.is_some() || arguments.resume.is_some() {
                 return Err((

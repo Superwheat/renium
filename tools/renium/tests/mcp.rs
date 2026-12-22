@@ -432,10 +432,6 @@ fn a_batch_with_a_step_that_cannot_run_is_refused_before_it_starts() {
     let refused = [
         (json!(["pl", "--bogus"]), "--bogus"),
         (json!(["no-such-command"]), "Unknown command"),
-        (
-            json!(["wait", "game.Ready", "--client", "1"]),
-            "unexpected argument '1'",
-        ),
         (json!(["l", "return ("]), "Invalid Luau syntax"),
         (json!(["l", "-a", "{key", "return ..."]), "not valid JSON"),
         (

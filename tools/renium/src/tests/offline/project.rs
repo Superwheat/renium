@@ -803,8 +803,8 @@ fn the_project_map_cuts_other_instances_before_scripts_and_counts_the_scripts_it
     let mut workspace = workspace_document();
     workspace.instances.extend((0..600).map(|index| {
         settings_instance(
-            &format!("prop{index}"),
-            &format!("Prop{index}Crate"),
+            format!("prop{index}"),
+            format!("Prop{index}Crate"),
             "Model",
             Some(0),
         )

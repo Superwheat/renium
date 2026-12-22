@@ -7149,7 +7149,7 @@ mod compact_result_tests {
         let started = |extra: Value, named_players: bool| {
             let mut result = json!({
                 "ok": true, "action": "start", "mode": "play", "launchNonce": "play-1",
-                "editRuntimeId": "edit-1", "editPid": 7, "method": "bridge",
+                "editRuntimeId": "edit-1", "editPid": 7,
                 "serverReady": true, "playersReady": true, "readySeconds": 0.4,
                 "waitedForStudioMs": 812, "waitedForTeardownMs": 90, "retriedAfterMs": 1000,
                 "startAttempts": 2, "retryReason": "busy", "restarted": false,
