@@ -7,8 +7,8 @@ use crate::app::update;
 use crate::automation::commands;
 use crate::automation::op;
 use crate::automation::tools::{
-    asset_insert_command, asset_search_command, generate_model_command, job_status_command,
-    script_grep_command, script_read_command, script_search_command,
+    asset_insert_command, asset_search_command, generate_model_command, how_command,
+    job_status_command, script_grep_command, script_read_command, script_search_command,
 };
 use crate::bytecode::edit::{bytecode_add_instance, bytecode_remove_instance};
 use crate::bytecode::explorer::{bytecode_explorer_batch, explorer_daemon};
@@ -127,6 +127,7 @@ pub(crate) fn dispatch(command: Commands, project: Option<&Path>) -> Result<()> 
         Commands::ScriptSearch(args) => script_search_command(args, project),
         Commands::ScriptGrep(args) => script_grep_command(args, project),
         Commands::ScriptRead(args) => script_read_command(args, project),
+        Commands::How(args) => how_command(args, project),
         Commands::ScriptEdit(args) => {
             crate::automation::script_edit::script_edit_command(args, project)
         }

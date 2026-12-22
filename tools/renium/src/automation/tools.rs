@@ -1,5 +1,7 @@
 use std::cell::OnceCell;
+use std::collections::HashMap;
 use std::fs;
+use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
@@ -12,8 +14,8 @@ use crate::app::output::print_json_output;
 use crate::automation::luau_outline::{LuauFunction, luau_functions};
 use crate::automation::{BoundContext, Failure, op};
 use crate::cli::{
-    AssetInsertArgs, AssetSearchArgs, BridgeConnectionArgs, GenerateModelArgs, JobStatusArgs,
-    ScriptGrepArgs, ScriptReadArgs, ScriptSearchArgs,
+    AssetInsertArgs, AssetSearchArgs, BridgeConnectionArgs, GenerateModelArgs, HowArgs,
+    JobStatusArgs, ScriptGrepArgs, ScriptReadArgs, ScriptSearchArgs,
 };
 use crate::project::config;
 use crate::project::sourcemap::{
@@ -22,6 +24,8 @@ use crate::project::sourcemap::{
 use crate::system::files::canonical_path;
 
 use super::commands::daemon_result;
+use super::how::{called_elsewhere, how};
+use super::luau_trail::{Index, Script};
 
 const MAX_SCRIPT_BYTES: u64 = 2 * 1024 * 1024;
 
@@ -441,9 +445,15 @@ fn script_hits_text(value: &Value) -> String {
         push_script_row(&mut text, result);
         lines += push_script_lines(&mut text, result);
     }
-    if let Some(shown) = shown_line(value, results.len(), lines) {
-        text.push_str(&shown);
-    }
+    let shown = shown_line(value, results.len(), lines);
+    let last_lines = [shown, uses_line(value)];
+    text.push_str(
+        &last_lines
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join("\n"),
+    );
     text.truncate(text.trim_end().len());
     match (note, text.is_empty()) {
         (Some(note), true) => note.to_string(),
@@ -504,7 +514,56 @@ pub(crate) fn script_grep_command(
         "onlyMatching": args.only_matching,
     });
     let text = crate::app::output::compact_text_output();
-    print_script_hits(script_grep_printed(&root, &source, request, text))
+    let mut result = script_grep_printed(&root, &source, request, text);
+    if text && let Ok(value) = &mut result {
+        let read = items(value, "results")
+            .iter()
+            .flat_map(read_lines)
+            .collect();
+        name_called(&ScriptMapping::new(&root, &source), value, read);
+    }
+    print_script_hits(result)
+}
+
+type ReadLines = (String, RangeInclusive<usize>);
+
+/// The script and lines of every piece of source a read or a grep returned
+/// for one script.
+fn read_lines(value: &Value) -> Vec<ReadLines> {
+    let path = value["path"].as_str().unwrap_or_default();
+    let pieces = std::iter::once(value).chain(items(value, "functions"));
+    pieces
+        .filter(|piece| piece.get("source").is_some())
+        .filter_map(|piece| {
+            let line = |key: &str| Some(piece[key].as_u64()? as usize);
+            Some((path.to_string(), line("startLine")?..=line("endLine")?))
+        })
+        .collect()
+}
+
+/// Adds the functions of other scripts that the source in a reply calls, as
+/// `uses`.
+fn name_called(mapping: &ScriptMapping, reply: &mut Value, read: Vec<ReadLines>) {
+    if !read.is_empty()
+        && let Ok(index) = mapping.index()
+    {
+        reply["uses"] = json!(called_elsewhere(index, &read));
+    }
+}
+
+/// The last line of a reply with source: the functions of other scripts it
+/// calls, as `sr` and `how` take them.
+fn uses_line(reply: &Value) -> Option<String> {
+    let names = items(reply, "uses").iter().filter_map(Value::as_str);
+    let names = names.collect::<Vec<_>>();
+    (!names.is_empty()).then(|| format!("uses {}", names.join(" ")))
+}
+
+pub(crate) fn how_command(args: HowArgs, project: Option<&Path>) -> anyhow::Result<()> {
+    let (root, source) = script_roots(project)?;
+    let mapping = ScriptMapping::new(&root, &source);
+    let (value, text) = how(&mapping, &args.targets, args.more)?;
+    crate::app::output::emit_global_output(&value, &text)
 }
 
 /// The grep a command line prints. In text mode a literal query that holds
@@ -539,7 +598,7 @@ fn outline_only_line(value: &Value) -> String {
             "{total} lines, does not parse ({error}): FILE:A-B reads a part, --all everything\n"
         ),
         None => format!(
-            "{total} lines, outline only: FILE:A-B or --fn NAME reads a part, --all everything\n"
+            "{total} lines, outline only: sr FILE:A-B or FILE:NAME reads a part, --all everything\n"
         ),
     }
 }
@@ -549,7 +608,7 @@ fn outline_only_line(value: &Value) -> String {
 /// function, indented one space per enclosing function, and functions read by
 /// name each as `FIRST-LAST/TOTAL name` and its source. The outline that
 /// stands in for a long script's source says so in its first line.
-fn script_read_text(value: &Value) -> String {
+pub(super) fn script_read_text(value: &Value) -> String {
     if let Some(error) = value["error"].as_str() {
         return error.to_owned();
     }
@@ -621,32 +680,41 @@ fn line_range(text: &str) -> Option<(usize, Option<usize>)> {
     })
 }
 
-/// A read target split into its path and the line ranges after its last `:`,
-/// separated by commas. A suffix that is not line ranges stays in the path,
-/// so `C:/x/y.luau` is all path.
-fn split_target(target: &str) -> (&str, Vec<(usize, Option<usize>)>) {
-    let ranged = target.rsplit_once(':').and_then(|(path, suffix)| {
-        let ranges = suffix.split(',').map(line_range).collect::<Option<_>>()?;
-        (!path.is_empty()).then_some((path, ranges))
-    });
-    ranged.unwrap_or((target, Vec::new()))
+type LineRanges = Vec<(usize, Option<usize>)>;
+
+/// A read target split into its path and the line ranges or the function
+/// names after its first `:` that is not a drive's, separated by commas.
+pub(super) fn split_target(target: &str) -> (&str, LineRanges, Vec<&str>) {
+    let parts = target
+        .match_indices(':')
+        .map(|(at, _)| (&target[..at], &target[at + 1..]))
+        .find(|(_, suffix)| !suffix.starts_with(['/', '\\']))
+        .filter(|(path, suffix)| !path.is_empty() && !suffix.is_empty());
+    let Some((path, suffix)) = parts else {
+        return (target, Vec::new(), Vec::new());
+    };
+    match suffix.split(',').map(line_range).collect::<Option<_>>() {
+        Some(ranges) => (path, ranges, Vec::new()),
+        None => (path, Vec::new(), suffix.split(',').collect()),
+    }
 }
 
 /// The reads a command line asks for, in order: one per line range of each
 /// target, after the target's outline where `--outline` comes with ranges,
 /// and one for a target without lines, which takes `--start-line` and
-/// `--end-line`.
+/// `--end-line`, and the functions named after it with those of `--fn`.
 fn read_requests(args: &ScriptReadArgs) -> anyhow::Result<Vec<Value>> {
     let mut requests = Vec::new();
     for target in &args.targets {
-        let (path, ranges) = split_target(target);
+        let (path, ranges, named) = split_target(target);
         if ranges.is_empty() {
+            let functions = args.functions.iter().map(String::as_str);
             requests.push(json!({
                 "path": path,
                 "startLine": args.start_line,
                 "endLine": args.end_line,
                 "outline": args.outline,
-                "fn": args.functions,
+                "fn": functions.chain(named).collect::<Vec<_>>(),
             }));
             continue;
         }
@@ -691,15 +759,21 @@ pub(crate) fn script_read_command(
             }
         }
     }
-    if let [value] = values.as_slice() {
-        return crate::app::output::emit_global_output(value, &script_read_text(value));
+    let read = values.iter().flat_map(read_lines).collect();
+    let (mut reply, text) = match values.as_slice() {
+        [value] => (value.clone(), script_read_text(value)),
+        values => {
+            let blocks = values.iter().map(script_block_text).collect::<Vec<_>>();
+            (json!({ "scripts": values }), blocks.join("\n"))
+        }
+    };
+    if crate::app::output::compact_text_output() {
+        name_called(&mapping, &mut reply, read);
     }
-    let text = values
-        .iter()
-        .map(script_block_text)
-        .collect::<Vec<_>>()
-        .join("\n");
-    crate::app::output::emit_global_output(&json!({ "scripts": values }), &text)?;
+    let text = std::iter::once(text)
+        .chain(uses_line(&reply))
+        .collect::<Vec<_>>();
+    crate::app::output::emit_global_output(&reply, &text.join("\n"))?;
     if failed {
         return Err(crate::app::output::ReportedFailure.into());
     }
@@ -1000,6 +1074,22 @@ fn tree_files<'a>(node: &'a SourcemapNode, files: &mut Vec<&'a str>) {
     }
 }
 
+/// Adds the instance path of every file below `node` to `places`.
+fn tree_places(
+    node: &SourcemapNode,
+    path: &mut Vec<String>,
+    places: &mut HashMap<String, Vec<String>>,
+) {
+    for file in &node.file_paths {
+        places.insert(file.clone(), path.clone());
+    }
+    for child in &node.children {
+        path.push(child.name.clone());
+        tree_places(child, path, places);
+        path.pop();
+    }
+}
+
 /// The file the sourcemap maps the script at an instance path to. A path
 /// that names no instance, an instance without a script file, or several
 /// script files is an error.
@@ -1030,10 +1120,11 @@ fn mapped_script<'a>(sourcemap: &'a SourcemapNode, requested: &str) -> Result<&'
 /// the one built from the stores and source files, which answers when the one
 /// on disk is missing or does not lead to a script file.
 pub(super) struct ScriptMapping<'a> {
-    root: &'a Path,
+    pub(super) root: &'a Path,
     source: &'a Path,
     saved: OnceCell<Option<SourcemapNode>>,
     built: OnceCell<SourcemapNode>,
+    index: OnceCell<Index>,
 }
 
 fn loaded_once<T>(
@@ -1059,7 +1150,48 @@ impl<'a> ScriptMapping<'a> {
             source,
             saved: OnceCell::new(),
             built: OnceCell::new(),
+            index: OnceCell::new(),
         }
+    }
+
+    /// The project's scripts by where the place has them, to follow names
+    /// through; each is read when it is needed.
+    pub(super) fn index(&self) -> anyhow::Result<&Index> {
+        if let Some(index) = self.index.get() {
+            return Ok(index);
+        }
+        let mut places = HashMap::new();
+        if self.maps_its_own_tree() {
+            let built = self
+                .built()
+                .map_err(|failure| anyhow::anyhow!(failure.0.m))?;
+            tree_places(built, &mut Vec::new(), &mut places);
+        }
+        let naming = script_naming(self.root);
+        let scripts = script_files(self.source).into_iter().filter_map(|file| {
+            let name = script_name(&file, &naming)?;
+            let path = relative(self.root, &file);
+            let place = places.remove(&path).unwrap_or_else(|| {
+                let folder = file
+                    .parent()
+                    .and_then(|dir| dir.strip_prefix(self.source).ok());
+                let mut place = folder
+                    .into_iter()
+                    .flat_map(Path::iter)
+                    .map(|part| part.to_string_lossy().into_owned())
+                    .collect::<Vec<_>>();
+                let file_name = file.file_name().and_then(|name| name.to_str());
+                let spec = file_name
+                    .and_then(|name| crate::editor::paths::infer_source_script(name, &naming));
+                if !matches!(spec, Some((_, None, _))) {
+                    place.push(name.clone());
+                }
+                place
+            });
+            Some(Script::new(file, path, name, place))
+        });
+        let index = Index::new(scripts.collect());
+        Ok(self.index.get_or_init(|| index))
     }
 
     /// Whether the project places files in the tree itself (tree nodes with
@@ -1262,6 +1394,12 @@ fn script_read_with(
         "totalLines": lines.len(),
         "source": lines[start - 1..end].join("\n"),
     }))
+}
+
+/// A script as `sr` prints it without lines: whole, or its outline where it
+/// is long.
+pub(super) fn script_or_outline(mapping: &ScriptMapping, path: &str) -> Result<Value, Failure> {
+    script_read_with(mapping, &json!({ "path": path }), Some(OUTLINE_FROM_LINES))
 }
 
 /// One function as a result entry: its name and lines, and under `key` its
@@ -1614,7 +1752,10 @@ fn add_enclosing_functions(results: &mut [Value], scripts: &[(String, Vec<usize>
 /// The shortest name `--fn` takes for this function alone: the last segment
 /// of its printed name, or the whole name where another function of the
 /// script answers to that segment too.
-fn function_handle<'a>(function: &'a LuauFunction, functions: &[LuauFunction]) -> &'a str {
+pub(super) fn function_handle<'a>(
+    function: &'a LuauFunction,
+    functions: &[LuauFunction],
+) -> &'a str {
     let last = function.last_segment();
     let answering = functions
         .iter()

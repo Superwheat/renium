@@ -21,6 +21,7 @@ rbx sg RemoteEvent --limit 100
 rbx sg -E 'Fire(Server|AllClients)' --in src/ServerScriptService --not Admin
 rbx sg DataStoreService -c
 rbx sr DataHandler:690-760 src/ReplicatedStorage/Config.luau
+rbx how BuyPet
 ```
 
 `f SERVICE text` searches text; `-n` matches an exact name; `--path` limits the search to one subtree. `tr`, `in` and `f` also take one dotted argument (`rbx tr StarterGui.Main.HUD.Timer`; the first segment is the service).
@@ -40,8 +41,14 @@ A script file goes by its path or, where one script alone has it, by its name wi
 `sr` reads several targets in one call: each a file, a script's instance path (`ServerScriptService.Main`) or its name, with lines as `FILE:A-B`, `FILE:A-` (to the end), `FILE:A` or `FILE:A-B,C-D`; more than one read prints each under a `== path A-B` line.
 Without lines a script under 120 lines prints whole and a longer one as its outline, under a first line that says so; `--all` prints it whole, and each target of a call is decided on its own.
 By function: `sr FILE --outline` prints `TOTAL lines`, then one `FIRST-LAST name(params)` line per function (nested ones indented; anonymous ones only under the name or table field they are assigned to), and for `FILE:A-B` those lines after the outline;
-`sr FILE --fn NAME` (repeatable; the outline name or its last segment) prints those functions under `FIRST-LAST/TOTAL name` lines;
+`sr FILE:NAME,NAME` or `sr FILE --fn NAME` (repeatable; the outline name or its last segment) prints those functions under `FIRST-LAST/TOTAL name` lines;
 `sg TEXT --fn` prints each function that holds a hit once, as a `FIRST-LAST name` line and its source, up to 200 lines unless `--limit` says otherwise (a function longer than what is left prints its `LINE: text` hits instead, and one longer than 60 lines its hits with 3 lines around each, unless its own first line is a hit).
+Functions read with `sr` or `sg --fn` end with `uses Script:Function ...`, the functions of other scripts they call, up to six and only those the reply does not show; `sr` and `how` take these names as they are.
+`how` prints a function, remote, signal, script or word with what is connected to it: its code, the values it `reads`, the lines it is `called by`, the `other end` of its remotes, bindables, signals and networking-module names, and the project functions it `calls`.
+A target is `Buy`, `Shop:Buy`, `Shop:120` (the function around that line), a script (its source or outline, and `used by`), or a word such as a remote, attribute, config field or GUI name (the functions that hold it, those with the most of it first).
+It follows `require` by instance path, string and loader table, `shared.X` and `_G.X`, methods on `self` and on objects made with `Class.new()`, functions stored in tables and fields of config tables. `(not certain)` marks a place only a name leads to: a method of an object whose class the code does not say, or a table entry taken by a variable.
+A reply holds about 1500 tokens: short functions whole, the others as one `Script:Function LINE: text` line, and `N more with --more` for what is left out; `--more` alone gives 5000, `--more 4000` that many. Several targets share one reply.
+Use it for who calls this, what answers this remote or where this value comes from; for the text of known functions `sr A:F B:G` is shorter.
 `--output-mode json` keeps the plain records: a script's whole source, hits without their functions, no line counts.
 
 Several store edits are one `rbx ba [SERVICE] --batch -` run: pipe `{"ops":[{"op":"upsert","parent":"ServerScriptService.Battle","name":"Abilities","class":"Folder","ref":"abilities"},{"op":"upsert","parent":"#abilities","name":"CarMods","class":"ModuleScript","sourceFile":"src/ServerScriptService/Battle/Abilities/CarMods.luau"},{"op":"set","path":"ServerScriptService.Battle","attrs":{"Version":2}}]}`.
