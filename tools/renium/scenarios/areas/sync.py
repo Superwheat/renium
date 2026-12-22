@@ -333,7 +333,7 @@ def push_above_threshold_opens_the_review(ctx: Context):
     with the change list; the same push with --yes applies."""
     ctx.open_studio()
     _edit_six_store_values(ctx)
-    held = ctx.rbx("ps", WORKSPACE, timeout=120)
+    held = ctx.rbx("ps", WORKSPACE, ok=False, timeout=120)
     ctx.expect(held.get("heldForReview") is True and held.get("effectiveChanges") == 6, f"push over the threshold: {held.json}")
     ctx.expect(len(held.get("review") or []) >= 1 and "--yes" in str(held.get("next")), f"held push carries its change list: {held.json}")
     ctx.expect(ctx.luau('return workspace.Props:FindFirstChild("Mark0") == nil') is True, "Studio unchanged while the push is held")

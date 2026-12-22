@@ -639,7 +639,7 @@ def held_del_applied_by_rv(ctx: Context):
     """DATA-040, DATA-048: a del over the threshold applies nothing and answers heldForReview with its change list;
     the same del with --yes removes the instance."""
     with _review_threshold_zero(ctx):
-        held = ctx.rbx("del", *SIGN, timeout=60)
+        held = ctx.rbx("del", *SIGN, ok=False, timeout=60)
         _expect_held(ctx, held, "del")
         ctx.expect(_sign(ctx) is not None, "Sign kept while the del is held")
         applied = ctx.rbx("del", *SIGN, "--yes", timeout=60)
@@ -650,7 +650,7 @@ def held_del_applied_by_rv(ctx: Context):
 def held_del_skipped_by_rv(ctx: Context):
     """DATA-041: a held del names the instance it would remove and leaves no review open in Studio."""
     with _review_threshold_zero(ctx):
-        held = ctx.rbx("del", *SIGN, timeout=60)
+        held = ctx.rbx("del", *SIGN, ok=False, timeout=60)
         _expect_held(ctx, held, "del")
         ctx.expect("Sign" in json.dumps(held.get("review")), f"the change list names Sign: {held.json}")
         ctx.expect(held.get("reviewThreshold") == 0, f"the result carries the threshold: {held.json}")
@@ -663,7 +663,7 @@ def unanswered_review(ctx: Context):
     """DATA-042: a held del returns at once instead of waiting for a decision nobody gives."""
     with _review_threshold_zero(ctx):
         started = time.monotonic()
-        held = ctx.rbx("del", *SIGN, timeout=60)
+        held = ctx.rbx("del", *SIGN, ok=False, timeout=60)
         waited = time.monotonic() - started
         _expect_held(ctx, held, "del")
         ctx.expect(waited < 15, f"del returned after {waited:.0f}s")
@@ -681,7 +681,7 @@ def prop_review_above_threshold(ctx: Context):
         ctx.expect(configured.get("changed") is True and _sign(ctx) == "cfg", f"prop with cfg yes: {configured.json}")
         (ctx.root / ".renium" / "config.json").unlink()
         ctx.rbx("cfg", "set", "liveSync.changesThreshold", "0", timeout=60)
-        held = ctx.rbx("prop", *SIGN, "-n", "Value", "-j", '"held"', timeout=60)
+        held = ctx.rbx("prop", *SIGN, "-n", "Value", "-j", '"held"', ok=False, timeout=60)
         _expect_held(ctx, held, "prop")
         ctx.expect(_sign(ctx) == "cfg", "Value unchanged while the prop is held")
 
@@ -718,7 +718,7 @@ def saved_field_review_at_threshold_zero(ctx: Context):
     heldForReview; with --yes the native writer sets it."""
     with _review_threshold_zero(ctx):
         current, value = _saved_field_value(ctx)
-        held = ctx.rbx("prop", *SAVED_FIELD, "-j", value, timeout=120)
+        held = ctx.rbx("prop", *SAVED_FIELD, "-j", value, ok=False, timeout=120)
         _expect_held(ctx, held, "saved-field prop")
         ctx.expect(_pulled_saved_field(ctx) == current, "StreamingMinRadius unchanged while the prop is held")
         applied = ctx.rbx("prop", *SAVED_FIELD, "-j", value, "--yes", ok=None, timeout=180)
@@ -748,7 +748,7 @@ def saved_field_on_duplicate_sibling(ctx: Context):
 def prop_hold_notice_reaches_the_caller(ctx: Context):
     """DATA-053: a held prop tells its caller in the result itself, and no transport flag reaches a parser."""
     with _review_threshold_zero(ctx):
-        held = ctx.rbx("prop", *SIGN, "-n", "Value", "-j", '"noticed"', timeout=60)
+        held = ctx.rbx("prop", *SIGN, "-n", "Value", "-j", '"noticed"', ok=False, timeout=60)
         _expect_held(ctx, held, "prop")
         ctx.expect(_sign(ctx) != "noticed", "Value unchanged while the prop is held")
         ctx.expect("--notices" not in held.stdout + held.stderr, f"a transport flag reached a parser: {held.stderr[:300]!r}")

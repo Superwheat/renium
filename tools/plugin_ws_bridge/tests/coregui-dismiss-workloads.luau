@@ -870,6 +870,17 @@ do
 	assert(prepared.crop.x == 120 and prepared.crop.y == 153)
 	assert(cloned.Parent == coreGui and api.captureGui({ remove = prepared.token }).ok and cloned.Parent == nil)
 	assert(not api.captureGui({ preview = "Menu", overrides = { "Missing.Visible=false" } }).ok and cloned.Destroyed)
+	local set = { "Enabled=false", "StarterGui.Menu.DisplayOrder=7", "StarterGui.Menu.Panel.Visible=true", "Menu.Name=Shop", "Panel.Ok.Image=a.b=c" }
+	prepared = api.captureGui({ preview = "Menu", overrides = set, waitAssets = 0 })
+	assert(prepared.ok, prepared.error)
+	assert(cloned.Enabled == false and cloned.DisplayOrder == 7 and cloned.Name == "Shop")
+	local panel = cloned:GetChildren()[1]
+	assert(panel.Visible and panel:GetChildren()[1].Image == "a.b=c" and not source.Enabled)
+	assert(api.captureGui({ remove = prepared.token }).ok)
+	for assignment, said in { ["Enabled=yes"] = "Use Enabled=true or Enabled=false", ["DisplayOrder=top"] = "takes a number", ["Enabled"] = "Enabled=true or Frame.Visible=true" } do
+		local refused = api.captureGui({ preview = "Menu", overrides = { assignment } })
+		assert(not refused.ok and string.find(refused.error, said, 1, true) and cloned.Destroyed, refused.error)
+	end
 	services.RunService.IsRunning = running
 	virtualTask.delay = oldDelay
 	local camera, uncut = services.Workspace.CurrentCamera, services.Workspace.CurrentCamera.ViewportSize

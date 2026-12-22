@@ -1896,6 +1896,7 @@ fn pushed_moves_take_the_same_named_sibling_the_store_names() {
         renames: vec![(2, "Last".to_string())],
         moves: vec![(0, 3)],
         destroys: vec![1],
+        ..Default::default()
     };
     let outcome = run_in(&place, &prep.luau());
     assert_eq!(outcome["renamed"].as_f64(), Some(1.0), "{outcome}");
@@ -1918,7 +1919,7 @@ fn pushed_moves_take_the_same_named_sibling_the_store_names() {
         edit(&mut after);
         crate::settings::instance::order_reparented_instances_last(&mut after, &before);
         let mut prep = StudioPrep::default();
-        prep.add_store(&before, &after, "Workspace").unwrap();
+        prep.add_store(&before, &after, "Workspace");
         let place = mock_place();
         (run_in(&place, &prep.luau()), place, after)
     };
@@ -1954,6 +1955,94 @@ fn pushed_moves_take_the_same_named_sibling_the_store_names() {
         children_in(&place, "Workspace.Spare.Borders"),
         "Border:first,Border:second,Border:third"
     );
+
+    let (outcome, place, _) = edited(&|after| {
+        after.instances.extend([
+            settings_instance("list", "Borders", "ScrollingFrame", Some(0)),
+            settings_instance("inner", "Inner", "Model", Some(6)),
+        ]);
+        after.instances[2].parent_index = Some(6);
+        after.instances[3].parent_index = Some(7);
+        after.instances[4].parent_index = Some(6);
+        crate::settings::instance::remove_instances_at_indices(after, &[1], true).unwrap();
+    });
+    for (count, expected) in [("created", 2.0), ("moved", 3.0), ("destroyed", 1.0)] {
+        assert_eq!(outcome[count].as_f64(), Some(expected), "{outcome}");
+    }
+    assert_eq!(children_in(&place, "Workspace"), "Spare:-,Borders:-");
+    assert_eq!(
+        children_in(&place, "Workspace.Borders"),
+        "Border:first,Border:third,Inner:-"
+    );
+    assert_eq!(
+        children_in(&place, "Workspace.Borders.Inner"),
+        "Border:second"
+    );
+    assert_eq!(
+        run_in(
+            &place,
+            "return game:FindFirstChild('Workspace'):FindFirstChild('Borders').ClassName"
+        ),
+        json!("ScrollingFrame")
+    );
+
+    let (outcome, place, _) = edited(&|after| {
+        for id in ["empty row", "full row"] {
+            let row = settings_instance(id, "Row", "Folder", Some(0));
+            after.instances.push(row);
+        }
+        after.instances[2].parent_index = Some(7);
+    });
+    assert_eq!(outcome["created"].as_f64(), Some(2.0), "{outcome}");
+    assert_eq!(
+        run_in(
+            &place,
+            "local held = {} for _, child in game:FindFirstChild('Workspace'):GetChildren() do if child.Name == 'Row' then table.insert(held, #child:GetChildren()) end end return table.concat(held, ',')"
+        ),
+        json!("0,1")
+    );
+
+    let place = mock_place();
+    let nothing_to_move = StudioPrep {
+        paths: vec![
+            store_path(&["Workspace"], &[1]),
+            border(4),
+            store_path(&["Workspace", "List"], &[1, 1]),
+        ],
+        creates: vec![(2, "Folder".to_string())],
+        moves: vec![(2, 0), (1, 2)],
+        ..Default::default()
+    };
+    let outcome = run_in(&place, &nothing_to_move.luau());
+    assert_eq!(outcome["missing"], json!(["Workspace.Borders.Border[4]"]));
+    assert_eq!(children_in(&place, "Workspace"), "Borders:-,Spare:-");
+
+    for (class, refused) in [
+        (
+            "Folder",
+            "Studio does not have Workspace.Absent, so push it first",
+        ),
+        ("Workspace", "Studio cannot create a Workspace"),
+    ] {
+        let place = mock_place();
+        let prep = StudioPrep {
+            paths: vec![
+                border(1),
+                store_path(&["Workspace", "Absent"], &[1, 1]),
+                border(2),
+                store_path(&["Workspace", "Absent", "List"], &[1, 1, 1]),
+            ],
+            creates: vec![(3, class.to_string())],
+            renames: vec![(2, "Edge".to_string())],
+            moves: vec![(3, 1), (0, 3)],
+            ..Default::default()
+        };
+        assert_eq!(run_in(&place, &prep.luau()), json!({ "refused": refused }));
+        assert_eq!(
+            children_in(&place, "Workspace.Borders"),
+            "Border:first,Border:second,Border:third"
+        );
+    }
 }
 
 #[test]
@@ -2118,22 +2207,110 @@ fn pushed_batch_finds_renamed_moved_and_removed_instances_by_their_old_paths() {
         ]),
         json!({"_type": "Ref", "pathOrdinals": [1, 1, 1], "pathSegments": ["Workspace", "Café ☕", "Door"], "settingsId": "door"})
     );
-    let into_new = r##"[{"parent":"Workspace","name":"Props","class":"Folder","ref":"props"},{"op":"move","path":"Workspace.Spawner","parent":"#props"}]"##;
-    let before = fs::read(fx.store("Workspace")).unwrap();
-    let Err(refused) = batch_outcome(&fx, into_new, true) else {
-        panic!("a pushed move into a new folder was accepted");
-    };
+    let outcome = batch_outcome(
+        &fx,
+        r##"[
+            {"parent":"Workspace","name":"Props","class":"Model","ref":"props"},
+            {"parent":"#props","name":"Inner","class":"Folder","ref":"inner"},
+            {"parent":"#props","name":"Empty","class":"Folder"},
+            {"op":"move","path":"Workspace.Spawner","parent":"#inner"}
+        ]"##,
+        true,
+    )
+    .unwrap();
+    let studio = &outcome.studio;
+    let paths = studio
+        .paths
+        .iter()
+        .map(|path| path.path_segments.join("/"))
+        .collect::<Vec<_>>();
     assert_eq!(
-        refused,
-        "Batch op 1 (move): with --push, Workspace.Spawner cannot move into Workspace.Props, which this batch creates (Studio would get a copy); create it in an earlier batch"
+        paths,
+        [
+            "Workspace",
+            "Workspace/Spawner",
+            "Workspace/Props",
+            "Workspace/Props/Inner"
+        ]
     );
-    assert_eq!(fs::read(fx.store("Workspace")).unwrap(), before);
+    assert_eq!(
+        studio.creates,
+        [(2, "Model".to_string()), (3, "Folder".to_string())]
+    );
+    assert_eq!(studio.moves, [(2, 0), (3, 2), (1, 3)]);
+    crate::studio::automation::validate_luau_syntax(&studio.luau()).unwrap();
+    assert_eq!(outcome.pushes.len(), 1);
+    assert_eq!(outcome.pushes[0].settings_ids.len(), 4);
+    let into_new = r##"[{"parent":"Workspace","name":"More","class":"Folder","ref":"more"},{"op":"move","path":"Workspace.Props","parent":"#more"}]"##;
     assert!(
         batch_outcome(&fx, into_new, false)
             .unwrap()
             .studio
             .is_empty()
     );
+}
+
+#[test]
+fn a_move_studio_refuses_leaves_the_files_as_they_were() {
+    use crate::bytecode::add_batch::StudioPrep;
+    use crate::bytecode::set_property_outcome;
+    use crate::cli::BytecodeSetPropertyArgs;
+
+    let fx = Fixture::new("refused-move");
+    let files = || {
+        ["src", "instances"]
+            .iter()
+            .flat_map(|folder| walkdir::WalkDir::new(fx.root.join(folder)))
+            .map(|entry| entry.unwrap().into_path())
+            .map(|path| (path.clone(), fs::read(&path).ok()))
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    let refused = |studio: StudioPrep| {
+        let answer = json!({ "refused": "Studio does not have Workspace.Absent" });
+        studio.accept(answer).unwrap_err().to_string()
+    };
+    let batch = || {
+        batch_outcome(
+            &fx,
+            r##"[
+                {"parent":"Workspace","name":"Props","class":"Folder","ref":"props"},
+                {"parent":"#props","name":"New","class":"Script","source":"return"},
+                {"op":"move","path":"Workspace.Lobby","parent":"#props"}
+            ]"##,
+            true,
+        )
+        .unwrap()
+        .studio
+    };
+    let store = fx.store_arg("Workspace");
+    let reparent = || {
+        let args = [
+            "bs", "-f", &store, "-i", "lobby", "-p", "Parent", "--str", "cafe",
+        ];
+        let args = BytecodeSetPropertyArgs::try_parse_from(args).unwrap();
+        set_property_outcome(args).unwrap().1
+    };
+    let before = files();
+    let edits: [&dyn Fn() -> StudioPrep; 2] = [&batch, &reparent];
+    for edit in edits {
+        let studio = edit();
+        assert_ne!(files(), before);
+        assert_eq!(
+            refused(studio),
+            "Studio does not have Workspace.Absent; nothing changed, in Studio or in the files"
+        );
+        assert_eq!(files(), before);
+    }
+
+    let studio = batch();
+    fs::write(fx.root.join("src/Workspace/Props/New.server.luau"), "later").unwrap();
+    let edited = files();
+    assert_ne!(edited, before);
+    assert_eq!(
+        refused(studio),
+        "Studio does not have Workspace.Absent; the files changed again since, so they keep the edit"
+    );
+    assert_eq!(files(), edited);
 }
 
 #[test]
@@ -2682,6 +2859,14 @@ function new(name, parent, which)
     inst.Parent = parent
     return inst
 end
+Instance = {
+    new = function(class)
+        assert(class ~= 'Workspace')
+        local inst = new(class)
+        inst.ClassName = class
+        return inst
+    end,
+}
 game = new('Place')
 local workspace = new('Workspace', game)
 local borders = new('Borders', workspace)

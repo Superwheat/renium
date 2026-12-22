@@ -2863,7 +2863,7 @@ pub(super) struct ShotArgs {
     #[arg(
         long,
         requires = "preview",
-        help = "Set PATH.Visible=true or PATH.Text=... on the clone"
+        help = "Set PATH.PROPERTY=VALUE on the clone, or PROPERTY=VALUE on the screen itself"
     )]
     pub(super) preview_set: Vec<String>,
     #[arg(long, help = "Crop the PNG to a GUI path")]
@@ -3526,6 +3526,9 @@ pub(super) struct PushEditorChangesArgs {
     pub(crate) saved_fields: Option<std::sync::Arc<crate::editor::types::PushSavedFields>>,
     #[arg(skip)]
     pub(crate) inline_release_tracking: Option<serde_json::Value>,
+    #[arg(skip)]
+    pub(crate) written_stores:
+        Option<std::sync::Arc<std::sync::Mutex<Vec<crate::editor::types::StoreWrite>>>>,
     #[arg(
         help = "Skip the Studio review and protected property writes (prefer --yes)",
         long
@@ -3580,6 +3583,7 @@ impl PushEditorChangesArgs {
             mutation_started: None,
             saved_fields: None,
             inline_release_tracking: None,
+            written_stores: None,
             no_review: false,
             yes: false,
             review_report: false,

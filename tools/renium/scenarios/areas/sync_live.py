@@ -886,7 +886,7 @@ def chunked_review_honors_the_project_threshold(ctx: Context):
         ctx.expect(counted.ok and (counted.get("results") or [None])[0] == count, f"every Part reached Studio: {counted.json or counted.error[:200]}")
         ctx.rbx("l", "workspace.Bulk:Destroy() return true", "-t", "60", timeout=120)
         ctx.rbx("cfg", "set", "liveSync.changesThreshold", "0", timeout=60)
-        held = ctx.rbx("ps", WORKSPACE, "-u", timeout=600)
+        held = ctx.rbx("ps", WORKSPACE, "-u", ok=False, timeout=600)
         ctx.expect(held.get("heldForReview") is True and held.get("reviewInstances", 0) >= count,
                    f"a chunked review with the project threshold at 0 was not held: {held.json}")
         ctx.expect(ctx.luau("return workspace:FindFirstChild('Bulk') == nil") is True, "Studio unchanged by the held review")

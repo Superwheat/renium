@@ -771,6 +771,7 @@ pub(crate) struct BridgeServer {
     /// The version a publish gave the place of an Edit runtime. Studio keeps
     /// reporting the version it opened until the place is opened again.
     published_versions: Mutex<HashMap<String, u64>>,
+    edited_since: Mutex<HashMap<String, Option<std::time::SystemTime>>>,
 }
 
 pub(crate) struct BridgeRequestLease {
@@ -1461,6 +1462,20 @@ impl BridgeServer {
         }
     }
 
+    pub(crate) fn first_edit_since(
+        &self,
+        runtime_id: &str,
+        saved: Option<std::time::SystemTime>,
+    ) -> bool {
+        let mut edited = self.edited_since.lock_recover();
+        let known = edited.get(runtime_id);
+        let first = known.is_none_or(|last| saved.is_some() && *last != saved);
+        if first {
+            edited.insert(runtime_id.to_string(), saved);
+        }
+        first
+    }
+
     pub(crate) fn remember_team_create(&self, runtime_id: &str, team_create: bool) {
         self.team_create
             .lock_recover()
@@ -1944,6 +1959,7 @@ impl BridgeServer {
             performance_manager,
             team_create: Mutex::new(HashMap::new()),
             published_versions: Mutex::new(HashMap::new()),
+            edited_since: Mutex::new(HashMap::new()),
         };
 
         let required_channels = server.channels.len();
@@ -2938,6 +2954,7 @@ impl BridgeServer {
         }
         self.team_create.lock_recover().remove(runtime_id);
         self.published_versions.lock_recover().remove(runtime_id);
+        self.edited_since.lock_recover().remove(runtime_id);
         // Retire before best-effort cleanup: neither a busy channel nor an
         // in-flight handshake may resurrect this runtime.
         self.routing

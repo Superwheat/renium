@@ -156,7 +156,7 @@ fn send_on_stream_with_timeout(
         // A notice tells the caller what the request waits for (a Studio
         // review); the answer follows on its own line.
         if response.is_notice() {
-            if let Some(text) = response.notice_text() {
+            if let Some(text) = response.notice_text().filter(|text| shows_notice(text)) {
                 eprintln!("{text}");
                 let _ = io::stderr().flush();
             }
@@ -164,6 +164,23 @@ fn send_on_stream_with_timeout(
         }
         print_update_notice(&response);
         return Ok(response);
+    }
+}
+
+fn shows_notice(text: &str) -> bool {
+    text != super::PLACE_NOT_SAVED || crate::app::output::compact_text_output()
+}
+
+#[test]
+fn only_text_output_says_that_the_place_is_not_saved() {
+    use crate::app::output::{CaptureMode, capture_output};
+    for (mode, text) in [(CaptureMode::Text, true), (CaptureMode::Json, false)] {
+        let (result, ..) = capture_output(mode, || {
+            assert_eq!(shows_notice(super::PLACE_NOT_SAVED), text);
+            assert!(shows_notice("[renium] held for review"));
+            Ok(())
+        });
+        result.unwrap();
     }
 }
 

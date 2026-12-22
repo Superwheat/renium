@@ -70,10 +70,7 @@ pub(crate) fn respond_to_verified_import(
         .unwrap_or(json!({}));
     let mut result = Value::Object(compact_push_summary(summary, &parameters, false));
     result["filesSettling"] = json!(true);
-    attach_persistence(
-        &mut result,
-        edit_persistence(bridge, context.runtime_id.as_deref()),
-    );
+    report_persistence(&mut result, bridge, context.runtime_id.as_deref(), true);
     crate::daemon::respond_before_settle(result);
 }
 
@@ -2836,7 +2833,9 @@ fn automation_dispatch_managed(
         && parameters.get("deferToLiveSync").and_then(Value::as_bool) == Some(true)
         && state.live_sync().delivers_file_edits(context.id)
     {
-        return Ok(json!({ "ok": true, "pushed": false, "liveSync": true }));
+        let mut result = json!({ "ok": true, "pushed": false, "liveSync": true });
+        report_persistence(&mut result, bridge, context.runtime_id.as_deref(), true);
+        return Ok(result);
     }
     let writes_project = matches!(
         operation,
@@ -3006,9 +3005,13 @@ fn automation_dispatch_managed(
             .resume(context.id, std::iter::empty::<PathBuf>());
     }
     if studio_edit_persists(operation, writes_studio_directly, &result) {
-        attach_persistence(
+        let changes_place = operation != op::LUAU
+            || parameters["changesPlace"] == true && result["results"][0]["refused"].is_null();
+        report_persistence(
             &mut result,
-            edit_persistence(bridge, context.runtime_id.as_deref()),
+            bridge,
+            context.runtime_id.as_deref(),
+            changes_place,
         );
     }
     Ok(result)
@@ -3100,6 +3103,27 @@ fn edit_persistence(bridge: &BridgeServer, runtime_id: Option<&str>) -> Option<b
     let team_create = state.get("teamCreate").and_then(Value::as_bool)?;
     bridge.remember_team_create(&runtime, team_create);
     Some(team_create)
+}
+
+fn report_persistence(
+    result: &mut Value,
+    bridge: &BridgeServer,
+    runtime_id: Option<&str>,
+    changes_place: bool,
+) {
+    let team_create = edit_persistence(bridge, runtime_id);
+    attach_persistence(result, team_create);
+    if !changes_place || team_create != Some(false) || !crate::daemon::request_takes_notices() {
+        return;
+    }
+    let Some(runtime) = bridge.edit_runtime(runtime_id) else {
+        return;
+    };
+    let saved = crate::editor::review::local_place_path_for_runtime(bridge, &runtime)
+        .and_then(|place| place.metadata().ok()?.modified().ok());
+    if bridge.first_edit_since(&runtime, saved) {
+        crate::daemon::emit_request_notice(automation::PLACE_NOT_SAVED);
+    }
 }
 
 fn attach_persistence(result: &mut Value, team_create: Option<bool>) {
@@ -5528,6 +5552,35 @@ pub(crate) fn oversized_automation_request_response() -> automation::Response {
 mod tests {
     use super::*;
     use std::sync::Mutex;
+
+    #[test]
+    fn the_first_edit_of_a_place_that_is_not_saved_says_so() {
+        use crate::studio::bridge::routing_tests::{connect, edit_info, fixture};
+        let bridge = fixture();
+        let _local = connect(&bridge, 0, edit_info("local", 0));
+        let _shared = connect(&bridge, 1, edit_info("shared", 20));
+        bridge.remember_team_create("local", false);
+        bridge.remember_team_create("shared", true);
+        let reported = |runtime: &str, changes_place: bool| {
+            let mut result = json!({ "ok": true });
+            report_persistence(&mut result, &bridge, Some(runtime), changes_place);
+            result["persistence"].clone()
+        };
+        let told = |runtime: &str, changes_place: bool| {
+            let notices = crate::daemon::fixture_request_notices();
+            (reported(runtime, changes_place), notices())
+        };
+        let said = vec!["place not saved".to_string()];
+        let nothing = Vec::<String>::new();
+        assert_eq!(told("local", false), (json!("unsaved"), nothing.clone()));
+        assert_eq!(reported("local", true), json!("unsaved"));
+        assert_eq!(told("local", true), (json!("unsaved"), said));
+        assert_eq!(told("local", true), (json!("unsaved"), nothing.clone()));
+        assert_eq!(told("shared", true), (json!("teamCreate"), nothing));
+        let saved = Some(std::time::UNIX_EPOCH);
+        assert!(bridge.first_edit_since("local", saved));
+        assert!(!bridge.first_edit_since("local", saved));
+    }
 
     #[test]
     fn a_wait_on_a_players_gui_goes_to_that_client() {

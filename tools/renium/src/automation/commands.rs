@@ -1336,11 +1336,7 @@ pub(crate) fn input(mut args: InputArgs, project: Option<&Path>) -> Result<()> {
             requested_shot.as_ref(),
         );
     }
-    app::output::print_json_output(&result, false)?;
-    if result["ok"] == false {
-        return Err(app::output::ReportedFailure.into());
-    }
-    Ok(())
+    app::output::print_json_result(&result, false)
 }
 
 pub(crate) fn place_add(args: PlaceAddArgs, project: Option<&Path>) -> Result<()> {

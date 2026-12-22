@@ -30,6 +30,7 @@ pub mod op {
 }
 
 pub const PROTOCOL_VERSION: u8 = op::PROTOCOL_VERSION;
+pub(crate) const PLACE_NOT_SAVED: &str = "place not saved";
 const REVIEW_TTL: Duration = Duration::from_secs(300);
 const STUDIO_LAUNCH_TTL: Duration = Duration::from_secs(60);
 

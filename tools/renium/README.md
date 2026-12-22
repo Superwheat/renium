@@ -101,7 +101,7 @@ rbx ps --verify                # compare script sources against Studio without p
 
 - **`pl` (pull)**: brings Studio changes into files and keeps every local file, edit, and deletion it has not synced (`keptFiles`, `conflicts`); files it removes because Studio no longer has them are listed in `removedPaths`. Use `rbx pl -s SERVICE --replace-local` to take Studio's copy of an entire service.
 - **`ps` (push)**: pass specific scripts, folders, or stores (`-s SERVICE`, `-i ID` for scoped store edits, `-u` to upsert without deleting). Pushing with no paths sends every file edit and leaves Studio's own changes and content alone; `--replace-studio` makes Studio hold exactly what the files hold. Every script push checks Luau syntax (`--no-check` to skip) and automatically verifies all pushed script sources against Studio.
-- **Push review holds**: pushes above `liveSync.changesThreshold` (default `5`; `0` holds all) return `heldForReview` without applying; rerun with `--yes` or decide with `rbx rv apply|skip`. Script files named explicitly on `rbx ps` bypass the hold once they pass syntax checks.
+- **Push review holds**: pushes above `liveSync.changesThreshold` (default `5`; `0` holds all) fail with `heldForReview` without applying; rerun with `--yes` or decide with `rbx rv apply|skip`. Script files named explicitly on `rbx ps` bypass the hold once they pass syntax checks.
 
 ### File-backed undo
 

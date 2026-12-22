@@ -3756,17 +3756,13 @@ impl StorePropertyEdit<'_> {
         }
         let preparing = crate::app::profile::span("studio prep");
         let mut studio = add_batch::StudioPrep::default();
-        if let Some((before_document, _)) = &self.before
-            && studio
-                .add_store(before_document, &self.document, self.service)
-                .is_err()
-        {
-            bail!("A moved instance's new parent is not in the store");
+        if let Some((before_document, _)) = &self.before {
+            studio.add_store(before_document, &self.document, self.service);
         }
         drop(preparing);
         let folders = FolderSpellings::respell(&writes, &removals, &[]);
         let changed_paths = folders.changed_paths(&writes, &removals);
-        folders.apply(&writes, &removals)?;
+        studio.write_files(&folders, writes, &removals)?;
         let structural = (applied.iter().flatten())
             .filter(|assignment| assignment.structural)
             .map(|assignment| assignment.index)

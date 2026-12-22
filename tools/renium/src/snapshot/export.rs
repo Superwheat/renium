@@ -21,6 +21,7 @@ use crate::app::timing::{
 use crate::automation::op;
 use crate::cli::PullArgs;
 use crate::daemon::daemon_control_request;
+use crate::editor::types::StoreWrite;
 use crate::project::config;
 use crate::project::layout::apply_configured_project_layout;
 use crate::project::package_links::{PullLinkRestore, StudioOverrides};
@@ -1815,6 +1816,23 @@ impl SyncedFiles {
         files.extend(synced);
         crate::system::files::atomic_write_file(&self.path, &rmp_serde::to_vec(&files)?)?;
         keep_synced_stores(&self.path, &stores)
+    }
+
+    #[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
+    pub(crate) fn wrote(self, root: &Path, stores: &[StoreWrite]) -> Result<()> {
+        let hex = |hash: Option<[u8; 32]>| -> Option<String> {
+            Some(hash?.iter().map(|byte| format!("{byte:02x}")).collect())
+        };
+        let stores = stores
+            .iter()
+            .filter_map(|store| {
+                let path = store.path.strip_prefix(root).ok()?.to_path_buf();
+                (self.hashes.get(&path) == hex(store.before).as_ref())
+                    .then_some((path, hex(store.after)?))
+            })
+            .collect::<BTreeMap<_, _>>();
+        let paths = stores.keys().cloned().collect::<Vec<_>>();
+        self.advance(&paths, &[], stores.into_iter())
     }
 
     pub(crate) fn store(&self, path: &Path) -> Option<Vec<u8>> {
@@ -4847,6 +4865,67 @@ mod publication_tests {
             let case = format!("{synced} {local:?} {studio:?}");
             assert_eq!(published.preserved.contains(&store), kept, "{case}");
             assert_eq!(published.conflicts.contains(&store), conflict, "{case}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_pull_replaces_a_store_only_a_push_had_changed() -> Result<()> {
+        use crate::editor::sync::settings_file_hash;
+        use crate::tests::support::{settings_document, settings_instance};
+        let store = PathBuf::from("instances/ReplicatedStorage.renium");
+        let document = |names: &[&str]| {
+            let service = "ReplicatedStorage";
+            let mut instances = vec![settings_instance("root", service, service, None)];
+            instances.extend(
+                names
+                    .iter()
+                    .map(|name| settings_instance(*name, *name, "Folder", Some(0))),
+            );
+            settings_document(instances)
+        };
+        let cases: [(&[&str], &[&str], bool); 2] = [
+            (&["Shared"], &["Shared", "Pushed"], false),
+            (&["Shared", "Mine"], &["Shared", "Mine", "Pushed"], true),
+        ];
+        for (local, pushed, kept) in cases {
+            let mut fixture = Fixture::new();
+            drop(fixture.stage.take());
+            let file = fixture.root.join(&store);
+            fs::create_dir_all(fixture.root.join("instances"))?;
+            document(&["Shared"]).write_file(&file)?;
+            let state = fixture.root.join(".renium/reconcile/pair.pull.rmp");
+            let scopes = [store.clone(), PathBuf::from(SOURCE)];
+            SyncedFiles {
+                path: state.clone(),
+                ..Default::default()
+            }
+            .remember(
+                &scopes,
+                &[],
+                &collect_publish_hashes(&fixture.root, &scopes)?,
+            )?;
+            document(local).write_file(&file)?;
+            let before = settings_file_hash(&file)?;
+            document(pushed).write_file(&file)?;
+            let written = StoreWrite {
+                path: file.clone(),
+                before,
+                after: settings_file_hash(&file)?,
+            };
+            SyncedFiles::read(state.clone())?
+                .unwrap()
+                .wrote(&fixture.root, &[written])?;
+            let mut stage = ExportProjectStage::create(
+                &fixture.root,
+                Path::new("src"),
+                &["ReplicatedStorage".into()],
+            )?;
+            document(&["Shared", "Theirs"]).write_file(&stage.project_root.join(&store))?;
+            stage.pull_guard = Some(SyncedFiles::read(state)?.unwrap().guard());
+            let published = stage.publish(&fixture.root, false)?;
+            assert_eq!(published.preserved.contains(&store), kept, "{local:?}");
+            assert_eq!(published.conflicts.contains(&store), kept, "{local:?}");
         }
         Ok(())
     }
