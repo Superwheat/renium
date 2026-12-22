@@ -254,7 +254,7 @@ pub(crate) fn command(args: StudioDeviceArgs) -> Result<()> {
     }
     if args.devices.len() < 2 {
         let device = args.devices.first().map(String::as_str);
-        return print_input_result(step(&args, device, args.shot.as_deref())?);
+        return print_json_result(&step(&args, device, args.shot.as_deref())?, false);
     }
     let mut ok = true;
     let mut devices = Vec::new();
@@ -280,7 +280,7 @@ pub(crate) fn command(args: StudioDeviceArgs) -> Result<()> {
         }
         devices.push(compact_json(row));
     }
-    print_input_result(json!({ "ok": ok, "devices": devices }))
+    print_json_result(&json!({ "ok": ok, "devices": devices }), false)
 }
 
 fn step(args: &StudioDeviceArgs, device: Option<&str>, shot: Option<&Path>) -> Result<Value> {

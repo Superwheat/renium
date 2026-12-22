@@ -497,6 +497,39 @@ fn pull_protection_tracks_the_latest_sync_of_each_path() -> Result<()> {
 }
 
 #[test]
+fn a_store_only_a_script_push_wrote_stays_synced_and_one_edited_before_does_not() -> Result<()> {
+    use crate::editor::sync::{EditorSettingsTransaction, collect_editor_changes, store_writes};
+    use crate::snapshot::export::file_publish_state;
+    let store = PathBuf::from("instances/ReplicatedStorage.renium");
+    for edited in [false, true] {
+        let fixture = Fixture::new()?;
+        let context = &fixture.context;
+        let bridge = fixture.bridge.as_ref().unwrap();
+        let root = Path::new(&context.root);
+        let all: [PathBuf; 2] = ["src".into(), "instances".into()];
+        remember_pushed(context, bridge, &all, &fixture.desired)?;
+        if edited {
+            let mut document = decode_settings_bytecode(&fs::read(root.join(&store))?)?;
+            document.instances[1].name = "Renamed".into();
+            fs::write(root.join(&store), encode_settings_bytecode(&document)?)?;
+        }
+        let script = root.join("src/ReplicatedStorage/Pets.luau");
+        fs::write(&script, "return {}\n")?;
+        let mut args = fixture.push_args();
+        args.changed_paths = vec![script];
+        let changes = collect_editor_changes(&args)?;
+        EditorSettingsTransaction::apply(&changes)?.commit();
+        let written = store_writes(&changes)?;
+        assert_eq!(written.len(), 1);
+        synced_files(context, bridge)?.wrote(root, &written)?;
+        let now = file_publish_state(&fs::read(root.join(&store))?);
+        let guard = synced_files(context, bridge)?.guard();
+        assert_eq!(guard.synced(&store, Some(&now)), !edited);
+    }
+    Ok(())
+}
+
+#[test]
 fn committed_deferred_failures_survive_full_push_readback_without_masking_other_fields()
 -> Result<()> {
     use crate::editor::types::PendingImportFields;

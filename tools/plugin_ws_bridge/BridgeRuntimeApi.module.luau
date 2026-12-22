@@ -2261,14 +2261,15 @@ end
 				clone.Enabled = true
 				clone.DisplayOrder = 1000000
 				for _, assignment in params.overrides or {} do
-					local path, key, value = string.match(assignment, "^(.+)%.(%w+)=(.*)$")
-					assert(path, "Use rbx sc --preview-set Frame.Visible=true")
-					local item = resolveGui(clone, path)
-					if key == "Text" or key == "Image" then
-						item[key] = value
-					else
-						assert((key == "Visible" or key == "Enabled") and (value == "true" or value == "false"), "Use Visible, Enabled, Image or Text in rbx sc --preview-set")
+					local path, key, value = string.match(string.gsub(assignment, "^StarterGui%.", ""), "^([^=]-)%.?(%w+)=(.*)$")
+					assert(path, "Use rbx sc --preview-set Enabled=true or Frame.Visible=true")
+					local item = if path == "" then clone else resolveGui(clone, path)
+					local kind = type(item[key])
+					if kind == "boolean" then
+						assert(value == "true" or value == "false", `Use {key}=true or {key}=false in rbx sc --preview-set`)
 						item[key] = value == "true"
+					else
+						item[key] = if kind == "number" then assert(tonumber(value), `{key} takes a number`) else value
 					end
 				end
 				clone.Parent = game:GetService("CoreGui")

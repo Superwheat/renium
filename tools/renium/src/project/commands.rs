@@ -743,19 +743,7 @@ fn moved_previous_path(
 
 /// Runs the reparent chunk in the open place and returns what it reports.
 fn reparent_live(instance: &EditorInstancePath, parent: &EditorInstancePath) -> Result<Value> {
-    let code = reparent_luau(instance, parent);
-    let result = crate::daemon::daemon_control_request(
-        crate::automation::op::LUAU,
-        None,
-        json!({ "code": code, "edit": true, "bridgeWaitSeconds": 8.0, "bridgePorts": "8781,8782" }),
-        false,
-    )?;
-    let status = result
-        .get("results")
-        .and_then(Value::as_array)
-        .and_then(|v| v.first())
-        .cloned()
-        .unwrap_or(result);
+    let status = crate::bytecode::edit::change_in_studio(&reparent_luau(instance, parent))?;
     match status.as_str() {
         Some("unchanged" | "moved") => Ok(status),
         _ => bail!("Studio reported {status}"),
@@ -1049,6 +1037,7 @@ fn unlink_package_in_studio(
         json!({
             "code": code,
             "edit": true,
+            "changesPlace": true,
             "timeout": 30.0,
             "bridgeWaitSeconds": bridge.wait_seconds,
             "bridgePorts": bridge.ports,

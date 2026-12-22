@@ -513,7 +513,7 @@ const RUNNER_TIMEOUT_HINT: &str =
 
 const PROFILER_HINT: &str = "profiling inside runners is blocked; use `rbx perf start --player N` or `rbx perf micro-start`";
 
-const LUAU_ERROR_HINTS: [(&str, &str); 7] = [
+const LUAU_ERROR_HINTS: [(&str, &str); 8] = [
     (
         "cannot read 'Source'",
         "a runner cannot read Script.Source; `rbx sr PATH` reads a script and `rbx sg TEXT` searches them",
@@ -532,6 +532,10 @@ const LUAU_ERROR_HINTS: [(&str, &str); 7] = [
     (
         "is not a valid member of",
         "`rbx tr SERVICE.PATH` lists an instance's children and `rbx l \"return X.ClassName\"` its class",
+    ),
+    (
+        "missing argument #",
+        "often a call inside it returned no value, as GetAsync does when nothing is saved; parentheses around that call turn it into nil: `tostring((store:GetAsync(key)))`",
     ),
 ];
 
@@ -555,6 +559,30 @@ fn only_profiler_calls_are_sent_to_perf() {
     assert!(hint("ClientRequestDataAsync").contains("rbx perf"));
     assert!(!hint("GetDebugId").contains("perf"));
     assert!(hint("GetDebugId").contains("rbx l --edit"));
+}
+
+#[test]
+fn a_call_that_returned_no_value_is_named_with_what_to_type() {
+    let lua = mlua::Lua::new();
+    let nothing_saved = lua
+        .load("return tostring((function() end)())")
+        .eval::<String>()
+        .unwrap_err()
+        .to_string();
+    let error = ensure_luau_api_ok(&serde_json::json!({ "ok": false, "error": nothing_saved }))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("returned no value"), "{error}");
+    assert!(
+        error.contains("`tostring((store:GetAsync(key)))`"),
+        "{error}"
+    );
+    assert_eq!(
+        lua.load("return tostring(((function() end)()))")
+            .eval::<String>()
+            .unwrap(),
+        "nil"
+    );
 }
 
 fn luau_error_hint(text: &str) -> Option<&'static str> {
@@ -786,6 +814,14 @@ pub(crate) fn print_json_output(value: &Value, pretty: bool) -> Result<()> {
         println!("{}", serde_json::to_string_pretty(value)?);
     } else {
         println!("{}", serde_json::to_string(value)?);
+    }
+    Ok(())
+}
+
+pub(crate) fn print_json_result(value: &Value, pretty: bool) -> Result<()> {
+    print_json_output(value, pretty)?;
+    if value["ok"] == false {
+        return Err(ReportedFailure.into());
     }
     Ok(())
 }

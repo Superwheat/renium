@@ -12,7 +12,7 @@ use sha2::{Digest, Sha256};
 use walkdir::WalkDir;
 
 use crate::app::output::{
-    global_log_enabled, global_pretty_output, global_yes, log_global, print_json_output,
+    global_log_enabled, global_pretty_output, global_yes, log_global, print_json_result,
 };
 use crate::app::timing::{current_millis, elapsed_ms, log_timing};
 use crate::automation::op;
@@ -49,7 +49,7 @@ use crate::editor::types::{
     EditorBinaryImport, EditorChangeSet, EditorHistoryEntry, EditorInstanceChange,
     EditorInstanceDescriptor, EditorInstancePath, EditorPreserveDescriptor, EditorPropertyChange,
     EditorPropertyFilter, EditorSettingsWrite, EditorSourceChange, EditorSourceTarget,
-    PreparedEditorDocuments, ServiceReaderFallback, take_pre_routed_protected_writes,
+    PreparedEditorDocuments, ServiceReaderFallback, StoreWrite, take_pre_routed_protected_writes,
 };
 use crate::project::config;
 use crate::project::layout::{apply_configured_project_layout, configured_project_layout};
@@ -76,6 +76,7 @@ use crate::studio::native::import::{
     BinaryImportSelection, build_editor_binary_import, build_editor_binary_import_with_documents,
     select_editor_binary_import,
 };
+use crate::system::LockRecover;
 use crate::system::files::{
     absolutize_under, canonical_path, fnv1a_hex, is_service_settings_file_name, path_key,
     service_settings_path, strip_extended_prefix, validate_filesystem_instance_name,
@@ -1713,7 +1714,7 @@ impl Drop for EditorTransaction<'_> {
 
 fn skipped_editor_summary(changes: &EditorChangeSet) -> Map<String, Value> {
     let mut summary = Map::new();
-    summary.insert("ok".to_string(), Value::Bool(true));
+    summary.insert("ok".to_string(), Value::Bool(false));
     summary.insert("skippedByReview".to_string(), Value::Bool(true));
     summary.insert(
         "instanceQueued".to_string(),
@@ -1745,6 +1746,17 @@ pub(crate) fn settings_file_hash(path: &Path) -> Result<Option<[u8; 32]>> {
     }
 }
 
+pub(crate) fn store_writes(changes: &EditorChangeSet) -> Result<Vec<StoreWrite>> {
+    let written = |write: &EditorSettingsWrite| -> Result<StoreWrite> {
+        Ok(StoreWrite {
+            path: write.path.clone(),
+            before: write.expected_hash,
+            after: settings_file_hash(&write.path)?,
+        })
+    };
+    changes.settings_writes.iter().map(written).collect()
+}
+
 fn add_editor_commit_status(summary: &mut Map<String, Value>, status: EditorCommitStatus) {
     if let Some(proof) = status.verified_push_proof {
         summary.insert("verifiedPushProof".into(), proof);
@@ -1772,8 +1784,7 @@ fn add_editor_commit_status(summary: &mut Map<String, Value>, status: EditorComm
 }
 
 pub(crate) fn push_editor_changes(args: PushEditorChangesArgs) -> Result<()> {
-    let result = push_checked_result(args)?;
-    print_json_output(&result, global_pretty_output(false))
+    print_json_result(&push_checked_result(args)?, global_pretty_output(false))
 }
 
 pub(crate) fn push_checked_result(mut args: PushEditorChangesArgs) -> Result<Value> {
@@ -4590,6 +4601,9 @@ fn push_with_reader_platform(
             }
         }
         let mut settings_transaction = Some(EditorSettingsTransaction::apply(&changes)?);
+        if let Some(written) = &args.written_stores {
+            written.lock_recover().extend(store_writes(&changes)?);
+        }
         if let Some(history_transaction) = history_transaction.as_mut() {
             history_transaction.publish()?;
         }
@@ -5256,7 +5270,10 @@ const DIRECT_EDITOR_SUMMARY_FIELDS: &[&str] = &[
 
 pub(crate) fn direct_editor_summary(summary: &Map<String, Value>) -> Map<String, Value> {
     let mut output = Map::from_iter([
-        ("ok".to_string(), Value::Bool(true)),
+        (
+            "ok".to_string(),
+            Value::Bool(summary.get("ok") != Some(&Value::Bool(false))),
+        ),
         (
             "changed".to_string(),
             Value::Bool(direct_editor_summary_changed(summary)),
@@ -5271,7 +5288,7 @@ pub(crate) fn direct_editor_summary(summary: &Map<String, Value>) -> Map<String,
 }
 
 fn print_direct_editor_summary(summary: &serde_json::Map<String, Value>) -> Result<()> {
-    print_json_output(&Value::Object(direct_editor_summary(summary)), false)
+    print_json_result(&Value::Object(direct_editor_summary(summary)), false)
 }
 
 pub(crate) fn apply_editor_property(mut args: ApplyEditorPropertyArgs) -> Result<()> {
@@ -9539,6 +9556,8 @@ mod saved_field_review_tests {
         );
         args.review_report = count > MAX_INDIVIDUAL_IMPORT_WRITES;
         args.mutation_started = Some(Arc::clone(&started));
+        let written = Arc::default();
+        args.written_stores = Some(Arc::clone(&written));
         let mut import = super::sync_tests::replacement_fixture();
         import.fallback_reason = Some(ServiceReaderFallback::DiscoveryFailed(
             "reader unavailable".into(),
@@ -9683,6 +9702,18 @@ mod saved_field_review_tests {
             } else {
                 let summary = result.unwrap();
                 assert_eq!(fs::read(&settings_path).unwrap(), expected_settings);
+                let written = written.lock_recover();
+                assert_eq!(written.len(), 1);
+                assert_eq!(written[0].path, settings_path);
+                assert_eq!(
+                    written[0].before,
+                    Some(Sha256::digest(b"previous settings").into())
+                );
+                assert_eq!(
+                    written[0].after,
+                    settings_file_hash(&settings_path).unwrap()
+                );
+                drop(written);
                 assert_offline_result(&summary, &calls, count, after_commit_fails);
             }
         }

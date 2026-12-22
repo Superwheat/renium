@@ -1104,6 +1104,12 @@ impl EditorBinaryImport {
     }
 }
 
+pub(crate) struct StoreWrite {
+    pub(crate) path: PathBuf,
+    pub(crate) before: Option<[u8; 32]>,
+    pub(crate) after: Option<[u8; 32]>,
+}
+
 pub(crate) struct EditorSettingsWrite {
     pub(crate) path: PathBuf,
     pub(crate) expected_hash: Option<[u8; 32]>,

@@ -1101,7 +1101,7 @@ fn held_editor_summary(
     response: &Value,
 ) -> Map<String, Value> {
     let mut summary = Map::new();
-    summary.insert("ok".to_string(), Value::Bool(true));
+    summary.insert("ok".to_string(), Value::Bool(false));
     summary.insert("heldForReview".to_string(), Value::Bool(true));
     summary.insert("reviewChanges".to_string(), json!(change_count));
     for (key, field) in [
@@ -1120,7 +1120,7 @@ fn held_editor_summary(
     summary.insert(
         "next".to_string(),
         Value::String(
-            "Nothing was applied. Explain the changes in `review` and ask the user before rerunning with --yes."
+            "Not applied: waiting for approval. Explain the changes in `review`, ask the user, then rerun with --yes."
                 .to_string(),
         ),
     );
@@ -2087,6 +2087,23 @@ mod unsupported_property_tests {
 #[cfg(test)]
 mod review_threshold_tests {
     use super::*;
+
+    #[test]
+    fn a_held_change_fails_its_command_and_waits_for_approval() {
+        use crate::app::output::{CaptureMode, ReportedFailure, capture_output};
+
+        let held = held_editor_summary(6, Vec::new(), 0, &json!({ "threshold": 5 }));
+        let direct = crate::editor::sync::direct_editor_summary(&held);
+        for summary in [held, direct] {
+            assert_eq!(summary["ok"], false);
+            let next = summary["next"].as_str().unwrap();
+            assert!(next.starts_with("Not applied: waiting for approval."));
+            let (printed, ..) = capture_output(CaptureMode::Structured, || {
+                crate::app::output::print_json_result(&Value::Object(summary.clone()), false)
+            });
+            assert!(printed.unwrap_err().is::<ReportedFailure>());
+        }
+    }
 
     #[test]
     fn six_thousand_parts_with_studio_sized_names_still_chunk_the_review() -> Result<()> {

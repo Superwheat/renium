@@ -13,7 +13,7 @@ use serde_json::{Map, Value, json};
 
 use crate::app::output::{
     ReportedFailure, automation_token, ensure_luau_api_ok, ensure_plugin_api_ok, log_global,
-    print_json_output,
+    print_json_output, print_json_result,
 };
 use crate::app::timing::current_millis;
 use crate::automation::{commands::daemon_result, op};
@@ -1638,18 +1638,21 @@ fn push_before_play(args: &StartStopPlayArgs) -> Result<Option<Value>> {
     push_args.yes = paths.is_empty() || crate::app::output::global_yes();
     push_args.verify_sources = true;
     let push = crate::editor::sync::push_checked_result(push_args)?;
-    if push["heldForReview"] == true
-        || push["skippedByReview"] == true
-        || push["verified"] == false
-        || push["ok"] == false
-    {
-        print_json_output(
-            &json!({"ok":false, "error":"Push incomplete. Play did not start.", "push":push}),
-            false,
-        )?;
-        return Err(ReportedFailure.into());
+    if let Some(refusal) = play_push_refusal(&push) {
+        print_json_result(&refusal, false)?;
     }
     Ok(Some(push))
+}
+
+fn play_push_refusal(push: &Value) -> Option<Value> {
+    let error = if push["heldForReview"] == true {
+        "The push was not applied and waits for approval. Play did not start."
+    } else if push["ok"] == false || push["verified"] == false {
+        "Push incomplete. Play did not start."
+    } else {
+        return None;
+    };
+    Some(json!({ "ok": false, "error": error, "push": push }))
 }
 
 fn capture_play_shot(path: Option<PathBuf>, has_client: bool, args: &StartStopPlayArgs) -> Value {
@@ -5461,9 +5464,7 @@ fn wait_timed_out_result(
         "elapsedSeconds": elapsed,
         "error": format!(
             "Timed out after {timeout}s waiting for condition (last value: {detail}); \
-             {look} raise -t only when \
-             the event is still on its way; rbx wait 30s waits a fixed time, \
-             rbx l --detach runs a sampler"
+             {look} raise -t only when the event is still on its way"
         ),
     })
 }
@@ -5815,12 +5816,10 @@ fn run_input_command(
     bridge_args: &BridgeConnectionArgs,
     compact: bool,
 ) -> Result<()> {
-    print_input_result(input_command_result(
-        operation,
-        parameters,
-        bridge_args,
-        compact,
-    )?)
+    print_json_result(
+        &input_command_result(operation, parameters, bridge_args, compact)?,
+        false,
+    )
 }
 
 fn input_command_result(
@@ -5840,14 +5839,6 @@ fn input_command_result(
         compact_input_result(operation, &mut result, requested_output.as_ref());
     }
     Ok(result)
-}
-
-fn print_input_result(result: Value) -> Result<()> {
-    print_json_output(&result, false)?;
-    if result.get("ok") == Some(&Value::Bool(false)) {
-        return Err(ReportedFailure.into());
-    }
-    Ok(())
 }
 
 /// A wait's record without the echo of its request, its seconds rounded to
@@ -5970,7 +5961,7 @@ pub(crate) fn ui_command(args: UiArgs) -> Result<()> {
         println!("{}", live_ui_text(&result, &args.include)?);
         return Ok(());
     }
-    print_input_result(result)
+    print_json_result(&result, false)
 }
 
 pub(crate) fn type_command(args: TypeArgs) -> Result<()> {
@@ -6058,7 +6049,7 @@ pub(crate) fn wait_until_command(args: WaitUntilArgs) -> Result<()> {
         }
         result["shot"] = shot;
     }
-    print_input_result(result)
+    print_json_result(&result, false)
 }
 
 /// A path argument names a file relative to where the command runs, like
@@ -7144,6 +7135,32 @@ mod compact_result_tests {
     use super::*;
 
     #[test]
+    fn a_push_that_was_not_applied_keeps_play_from_starting() {
+        let held = json!({ "ok": false, "heldForReview": true, "review": [] });
+        let refusal = play_push_refusal(&held).unwrap();
+        assert_eq!(refusal["push"], held);
+        assert_eq!(
+            refusal["error"],
+            "The push was not applied and waits for approval. Play did not start."
+        );
+        for push in [
+            json!({ "ok": false, "skippedByReview": true }),
+            json!({ "ok": true, "verified": false }),
+        ] {
+            assert_eq!(
+                play_push_refusal(&push).unwrap()["error"],
+                "Push incomplete. Play did not start."
+            );
+        }
+        for push in [
+            json!({ "ok": true, "verified": true }),
+            json!({ "ok": true, "unchanged": true }),
+        ] {
+            assert_eq!(play_push_refusal(&push), None);
+        }
+    }
+
+    #[test]
     fn a_play_start_answers_with_what_the_next_step_needs() {
         let started = |extra: Value, named_players: bool| {
             let mut result = json!({
@@ -7336,6 +7353,25 @@ mod compact_result_tests {
 #[cfg(test)]
 mod wait_condition_tests {
     use super::*;
+
+    #[test]
+    fn a_timed_out_wait_offers_no_other_way_to_wait() {
+        for (why, look) in [
+            (
+                Vec::new(),
+                "read the state it depends on before waiting again, and",
+            ),
+            (vec!["Ready is nil".to_string()], "Ready is nil;"),
+        ] {
+            assert_eq!(
+                wait_timed_out_result("Ready", 5., &Value::Null, 5., &why)["error"],
+                format!(
+                    "Timed out after 5s waiting for condition (last value: null); {look} \
+                     raise -t only when the event is still on its way"
+                )
+            );
+        }
+    }
 
     /// One 10 s slice with a check each second of a fake clock: whether the
     /// condition held, its value, whether one error lasted, and the end time.

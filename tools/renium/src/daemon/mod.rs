@@ -478,6 +478,10 @@ pub(crate) fn emit_request_notice(text: &str) {
     let _ = writeln!(stream, "{line}").and_then(|()| stream.flush());
 }
 
+pub(crate) fn request_takes_notices() -> bool {
+    REQUEST_NOTICE_SINK.with(|sink| sink.borrow().is_some())
+}
+
 #[derive(serde::Deserialize)]
 struct RequestEnvelope {
     #[serde(default)]

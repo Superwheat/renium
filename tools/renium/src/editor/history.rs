@@ -10,7 +10,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use walkdir::WalkDir;
 
-use crate::app::output::{log_global, print_json_output};
+use crate::app::output::{log_global, print_json_output, print_json_result};
 use crate::app::timing::current_millis;
 use crate::automation::reconcile::history as sync_history;
 use crate::bytecode::{
@@ -414,9 +414,9 @@ pub(crate) fn editor_revert(mut args: EditorRevertArgs) -> Result<()> {
             );
         }
         if let Some(studio) = apply_reverted_paths(args, project_root, restored.paths)? {
-            output["studio"] = studio;
+            add_studio_result(&mut output, studio);
         }
-        return print_json_output(&output, false);
+        return print_json_result(&output, false);
     }
     if requested_path.is_none() && args.settings_id.is_none() {
         bail!("Provide --path, --settings-id, or --sync ID|latest");
@@ -454,9 +454,19 @@ pub(crate) fn editor_revert(mut args: EditorRevertArgs) -> Result<()> {
     let (mut output, changed_paths) =
         revert_history_manifest(&project_root, &src_root, &manifest_path)?;
     if let Some(studio) = apply_reverted_paths(args, project_root, changed_paths)? {
-        output["studio"] = studio;
+        add_studio_result(&mut output, studio);
     }
-    print_json_output(&output, false)
+    print_json_result(&output, false)
+}
+
+fn add_studio_result(output: &mut Value, mut studio: Value) {
+    if studio["heldForReview"] == true {
+        studio["next"] = json!(
+            "The files are restored, but Studio waits for approval. Explain the changes in `review`, ask the user, then push the restored files with `rbx ps FILES --yes`."
+        );
+    }
+    output["ok"] = studio["ok"].clone();
+    output["studio"] = studio;
 }
 
 fn project_relative_path(project_root: &Path, path: &Path) -> Result<PathBuf> {
@@ -1149,6 +1159,26 @@ mod tests {
     use super::*;
     use crate::settings::bytecode::SettingsBytecodeInstance;
     use crate::system::files::{create_unique_directory, service_settings_path};
+
+    #[test]
+    fn a_revert_studio_did_not_take_fails_and_keeps_its_own_next_step() {
+        let added = |studio: Value| {
+            let mut output = json!({ "ok": true });
+            add_studio_result(&mut output, studio);
+            output
+        };
+        let held = added(json!({
+            "ok": false, "heldForReview": true, "next": "rerun with --yes", "review": []
+        }));
+        assert_eq!(held["ok"], false);
+        let next = held["studio"]["next"].as_str().unwrap();
+        assert!(next.contains("`rbx ps FILES --yes`"), "{next}");
+        let pushed = json!({ "ok": true, "verified": true });
+        assert_eq!(
+            added(pushed.clone()),
+            json!({ "ok": true, "studio": pushed })
+        );
+    }
 
     fn instance(
         settings_id: &str,

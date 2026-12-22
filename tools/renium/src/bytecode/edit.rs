@@ -2391,20 +2391,18 @@ fn destroy_in_studio(
     paths: &[EditorInstancePath],
     kept: Option<&[(EditorInstancePath, EditorInstancePath)]>,
 ) -> Result<Value> {
-    let code = destroy_luau(paths, kept);
+    change_in_studio(&destroy_luau(paths, kept))
+        .context("The store was updated but Studio could not remove the instances; push the store with `rbx ps`")
+}
+
+pub(crate) fn change_in_studio(code: &str) -> Result<Value> {
     let result = crate::daemon::daemon_control_request(
         crate::automation::op::LUAU,
         None,
-        json!({ "code": code, "edit": true, "bridgeWaitSeconds": 8.0, "bridgePorts": "8781,8782" }),
+        json!({ "code": code, "edit": true, "changesPlace": true, "bridgeWaitSeconds": 8.0, "bridgePorts": "8781,8782" }),
         false,
-    )
-    .context("The store was updated but Studio could not remove the instances; push the store with `rbx ps`")?;
-    Ok(result
-        .get("results")
-        .and_then(Value::as_array)
-        .and_then(|results| results.first())
-        .cloned()
-        .unwrap_or(Value::Null))
+    )?;
+    Ok(result["results"][0].clone())
 }
 
 pub(crate) fn bytecode_desync_package_link(mut args: BytecodeDesyncPackageLinkArgs) -> Result<()> {

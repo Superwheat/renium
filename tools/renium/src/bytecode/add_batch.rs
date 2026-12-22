@@ -9,7 +9,7 @@ use serde_json::{Map, Value, json};
 
 use crate::app::output::print_json_output;
 use crate::bytecode::edit::{
-    LUAU_AT, NewInstanceValues, bytecode_service_name, clone_store_subtree,
+    LUAU_AT, NewInstanceValues, bytecode_service_name, change_in_studio, clone_store_subtree,
     collect_settings_subtree_preorder, luau_target, new_script_source,
     next_editor_settings_id_fast, prepare_new_instance_values, prune_removed_source_dirs,
     reject_package_link_subtree_mutation,
@@ -23,12 +23,12 @@ use crate::bytecode::references::{
 };
 use crate::bytecode::{
     FolderSpellings, SettingsFileLock, SourcePathsBefore, acquire_settings_file_locks,
-    check_new_source_file, collect_source_path_updates, ensure_settable_attribute_name,
-    fold_derived_property, high_level_split_path, locked_store_key, missing_service_store_error,
-    preserve_source_path_extension, read_store_for_structure, reject_owned_instance_edit,
-    reject_read_only_link_edit, reject_read_only_link_subtree_edit, release_settings_file_locks,
-    resolve_bytecode_cli_settings_file, settings_lock_order_key, store_link_enforcement,
-    stored_property_edit,
+    apply_file_mutations, check_new_source_file, collect_source_path_updates,
+    ensure_settable_attribute_name, fold_derived_property, high_level_split_path, locked_store_key,
+    missing_service_store_error, preserve_source_path_extension, read_store_for_structure,
+    reject_owned_instance_edit, reject_read_only_link_edit, reject_read_only_link_subtree_edit,
+    release_settings_file_locks, resolve_bytecode_cli_settings_file, settings_lock_order_key,
+    store_link_enforcement, stored_property_edit,
 };
 use crate::editor::document::is_protected_engine_container;
 use crate::editor::paths::{
@@ -44,8 +44,10 @@ use crate::settings::bytecode::{
 };
 use crate::settings::instance::{self as instance_api, AddInstanceSpec, PropertyScope};
 use crate::settings::tree::{editor_service_root_index, settings_children_by_parent};
+use crate::snapshot::export::is_store_path;
 use crate::system::files::{
-    exact_path_key, path_key, service_settings_path, validate_filesystem_instance_name,
+    exact_path_key, path_key, read_file_if_present, service_settings_path,
+    validate_filesystem_instance_name,
 };
 
 /// The longest first name of a dotted string that is looked up as a service.
@@ -299,14 +301,18 @@ pub(crate) struct StorePush {
 
 /// A scoped push pairs instances with Studio by path, so the instances that
 /// existed before the batch are first found at their old paths and given
-/// their new names and parents, and the removed ones are destroyed. Slots
-/// index `paths`.
+/// their new names and parents, and the removed ones are destroyed. A new
+/// instance that takes one of them in is created here with its class and
+/// name, and the push fills it. Slots index `paths`; `files` holds what puts
+/// the edit's files back and what the edit wrote.
 #[derive(Default)]
 pub(crate) struct StudioPrep {
     pub(crate) paths: Vec<EditorInstancePath>,
+    pub(crate) creates: Vec<(usize, String)>,
     pub(crate) renames: Vec<(usize, String)>,
     pub(crate) moves: Vec<(usize, usize)>,
     pub(crate) destroys: Vec<usize>,
+    pub(crate) files: Option<(FileMutations, BTreeMap<PathBuf, Vec<u8>>)>,
 }
 
 pub(crate) fn bytecode_add_batch(
@@ -335,9 +341,9 @@ pub(crate) fn bytecode_add_batch(
     if push {
         let mut verified = true;
         if !studio.is_empty() {
+            let destroys = studio.destroys.len() as u64;
             let applied = studio.apply_in_studio()?;
-            verified &= applied.get("destroyed").and_then(Value::as_u64)
-                == Some(studio.destroys.len() as u64);
+            verified &= applied.get("destroyed").and_then(Value::as_u64) == Some(destroys);
             result["studio"] = applied;
         }
         let mut summaries = Map::new();
@@ -422,7 +428,6 @@ pub(crate) fn apply_store_batch(
             refs: HashMap::new(),
             receipts: Vec::new(),
             labels: Vec::new(),
-            last_moves: HashMap::new(),
             running: 0,
             pending: Vec::new(),
             missing_parents: BTreeSet::new(),
@@ -627,7 +632,6 @@ struct BatchState<'a> {
     refs: HashMap<String, RefTarget>,
     receipts: Vec<Receipt>,
     labels: Vec<String>,
-    last_moves: HashMap<(usize, String), usize>,
     /// The position of the op that is being applied.
     running: usize,
     pending: Vec<PendingReference>,
@@ -652,7 +656,7 @@ impl BatchState<'_> {
             BatchOp::Set(op) => self.set(op),
             BatchOp::Clone(op) => self.clone_instance(position, op),
             BatchOp::Rename(op) => self.rename(op),
-            BatchOp::Move(op) => self.move_instance(position, op),
+            BatchOp::Move(op) => self.move_instance(op),
             BatchOp::Remove(op) => self.remove(op),
         }
     }
@@ -954,7 +958,7 @@ impl BatchState<'_> {
         Ok(())
     }
 
-    fn move_instance(&mut self, position: usize, op: BatchMoveOp) -> Result<()> {
+    fn move_instance(&mut self, op: BatchMoveOp) -> Result<()> {
         let (store, index) = self.resolve(&op.path, op.service.as_deref(), "path", false)?;
         let (parent_store, parent_index) =
             self.resolve(&op.parent, op.service.as_deref(), "parent", false)?;
@@ -974,7 +978,6 @@ impl BatchState<'_> {
         let index =
             instance_api::order_reparented_instances_last(&mut state.document, &state.before)
                 .map_or(index, |moved| moved[index]);
-        self.last_moves.insert((store, state.id(index)), position);
         let fields = Map::from_iter([("from".to_string(), from)]);
         self.record("move", store, index, None, fields, false);
         Ok(())
@@ -1513,8 +1516,8 @@ impl BatchState<'_> {
         if self.stores.iter().any(|store| store.restructured) {
             self.update_references()?;
         }
-        let studio = if push {
-            self.studio_prep()?
+        let mut studio = if push {
+            self.studio_prep()
         } else {
             StudioPrep::default()
         };
@@ -1545,7 +1548,7 @@ impl BatchState<'_> {
             writes.extend(store_writes);
             removals.extend(store_removals);
         }
-        folders.apply(&writes, &removals)?;
+        studio.write_files(&folders, writes, &removals)?;
         for store in self.stores.iter().filter(|store| store.touched) {
             prune_removed_source_dirs(&store.service_dir, &removals);
         }
@@ -1659,28 +1662,12 @@ impl BatchState<'_> {
         pushes
     }
 
-    fn studio_prep(&self) -> Result<StudioPrep> {
+    fn studio_prep(&self) -> StudioPrep {
         let mut prep = StudioPrep::default();
-        for (position, store) in self.stores.iter().enumerate() {
-            if !store.touched {
-                continue;
-            }
-            let before = &store.before;
-            if let Err((index, new_parent)) =
-                prep.add_store(before, &store.document, &store.service)
-            {
-                let label = self
-                    .last_moves
-                    .get(&(position, before.instances[index].settings_id.clone()))
-                    .map_or_else(|| "Batch".to_string(), |op| format!("Batch op {op} (move)"));
-                bail!(
-                    "{label}: with --push, {} cannot move into {}, which this batch creates (Studio would get a copy); create it in an earlier batch",
-                    path_text(before, &store.service, index),
-                    path_text(&store.document, &store.service, new_parent)
-                );
-            }
+        for store in self.stores.iter().filter(|store| store.touched) {
+            prep.add_store(&store.before, &store.document, &store.service);
         }
-        Ok(prep)
+        prep
     }
 }
 
@@ -1912,15 +1899,16 @@ impl StudioPrep {
     }
 
     /// Adds the renames, moves and removals that turn one store from `before`
-    /// into `after`, as paths of `before` and in the order `before` holds the
-    /// instances. A move under a parent `before` does not hold is refused
-    /// with the moved index of `before` and the parent index of `after`.
+    /// into `after`, as paths of `before`. The moved instances take their
+    /// places in the order `after` holds them, and so do the new parents they
+    /// need and the new siblings that share a name with one of those and stand
+    /// before it.
     pub(crate) fn add_store(
         &mut self,
         before: &SettingsBytecode,
         after: &SettingsBytecode,
         service: &str,
-    ) -> std::result::Result<(), (usize, usize)> {
+    ) {
         fn by_id(document: &SettingsBytecode) -> ahash::AHashMap<&str, usize> {
             document
                 .instances
@@ -1934,7 +1922,7 @@ impl StudioPrep {
             .map(|instance| !now_by_id.contains_key(instance.settings_id.as_str()))
             .collect::<Vec<_>>();
         let mut renames = Vec::new();
-        let mut moves = Vec::new();
+        let mut placed = BTreeSet::new();
         let mut destroys = Vec::new();
         for (index, instance) in before.instances.iter().enumerate() {
             let Some(&now) = now_by_id.get(instance.settings_id.as_str()) else {
@@ -1952,19 +1940,43 @@ impl StudioPrep {
             else {
                 continue;
             };
-            let new_parent_id = &after.instances[new_parent].settings_id;
-            if before.instances[old_parent].settings_id == *new_parent_id {
-                continue;
+            if before.instances[old_parent].settings_id != after.instances[new_parent].settings_id {
+                placed.insert(now);
             }
-            let &parent = before_by_id
-                .get(new_parent_id.as_str())
-                .ok_or((index, new_parent))?;
-            moves.push((index, parent));
         }
+        let stored = |row: usize| {
+            let id = after.instances[row].settings_id.as_str();
+            before_by_id.get(id).copied()
+        };
+        for moved in placed.clone() {
+            let mut above = after.instances[moved].parent_index;
+            while let Some(row) = above.filter(|&row| stored(row).is_none() && placed.insert(row)) {
+                above = after.instances[row].parent_index;
+            }
+        }
+        if !placed.is_empty() {
+            let named = |row: usize| {
+                let instance = &after.instances[row];
+                (instance.parent_index, instance.name.as_str())
+            };
+            let last = placed.iter().map(|&row| (named(row), row));
+            let last = last.collect::<HashMap<_, _>>();
+            placed.extend((0..after.instances.len()).filter(|&row| {
+                last.get(&named(row)).is_some_and(|&last| row < last) && stored(row).is_none()
+            }));
+        }
+        let moves = (placed.iter())
+            .filter_map(|&row| Some((row, after.instances[row].parent_index?)))
+            .collect::<Vec<_>>();
         let indices = renames
             .iter()
             .map(|(index, _)| *index)
-            .chain(moves.iter().flat_map(|&(index, parent)| [index, parent]))
+            .chain(
+                moves
+                    .iter()
+                    .flat_map(|&(row, parent)| [row, parent])
+                    .filter_map(stored),
+            )
             .chain(destroys.iter().copied())
             .collect::<Vec<_>>();
         let paths = build_editor_instance_paths_for_indices(before, service, &indices);
@@ -1977,6 +1989,26 @@ impl StudioPrep {
                 self.paths.push(path.clone());
             }
         }
+        let new_rows = (placed.into_iter())
+            .filter(|&row| stored(row).is_none())
+            .collect::<Vec<_>>();
+        let mut new_slots = HashMap::new();
+        if !new_rows.is_empty() {
+            let mut paths = build_editor_instance_paths_for_indices(after, service, &new_rows);
+            for row in new_rows {
+                if let Some(path) = paths.remove(&row) {
+                    let slot = self.paths.len();
+                    new_slots.insert(row, slot);
+                    self.creates
+                        .push((slot, after.instances[row].class_name.clone()));
+                    self.paths.push(path);
+                }
+            }
+        }
+        let slot = |row: usize| match stored(row) {
+            Some(index) => slots.get(&index).copied(),
+            None => new_slots.get(&row).copied(),
+        };
         self.renames.extend(
             renames
                 .into_iter()
@@ -1985,22 +2017,29 @@ impl StudioPrep {
         self.moves.extend(
             moves
                 .into_iter()
-                .filter_map(|(index, parent)| Some((*slots.get(&index)?, *slots.get(&parent)?))),
+                .filter_map(|(row, parent)| Some((slot(row)?, slot(parent)?))),
         );
         self.destroys.extend(
             destroys
                 .into_iter()
                 .filter_map(|index| slots.get(&index).copied()),
         );
-        Ok(())
     }
 
-    /// One Luau chunk for the Edit window: every instance is found before
-    /// anything changes, and moved instances are detached first so a swap of
-    /// parent and child never forms a cycle.
+    /// One Luau chunk for the Edit window: every instance is found or created
+    /// before anything changes, a new parent Studio lacks or cannot create
+    /// refuses the whole chunk, new parents stay out where Studio has nothing
+    /// to move, and moved instances are detached first so a swap of parent and
+    /// child never forms a cycle.
     pub(crate) fn luau(&self) -> String {
         let join = |items: Vec<String>| items.join(", ");
         let paths = join(self.paths.iter().map(luau_target).collect());
+        let creates = join(
+            self.creates
+                .iter()
+                .map(|(slot, class)| format!("[{}] = {class:?}", slot + 1))
+                .collect(),
+        );
         let renames = join(
             self.renames
                 .iter()
@@ -2020,34 +2059,93 @@ impl StudioPrep {
                 .collect(),
         );
         format!(
-            "{LUAU_AT}local found, missing = {{}}, {{}} \
-             for i, target in {{{paths}}} do found[i] = at(target) if not found[i] then table.insert(missing, label(target)) end end \
-             local renamed, moved, destroyed = 0, 0, 0 \
+            "{LUAU_AT}local found, absent, missing, creates = {{}}, {{}}, {{}}, {{{creates}}} \
+             for i, target in {{{paths}}} do \
+             if creates[i] then local ok, inst = pcall(Instance.new, creates[i]) \
+             if not ok then return {{ refused = 'Studio cannot create a ' .. creates[i] }} end \
+             inst.Name = target[1][#target[1]] found[i] = inst \
+             else found[i] = at(target) if not found[i] then absent[i] = label(target) table.insert(missing, absent[i]) end end end \
+             local moves, moving = {{{moves}}}, false \
+             for _, edit in moves do if found[edit[1]] then \
+             if absent[edit[2]] then return {{ refused = 'Studio does not have ' .. absent[edit[2]] .. ', so push it first' }} end \
+             moving = moving or not creates[edit[1]] end end \
+             if not moving then moves = {{}} end \
+             local created, renamed, moved, destroyed = 0, 0, 0, 0 \
              for _, edit in {{{renames}}} do local inst = found[edit[1]] if inst then inst.Name = edit[2] renamed += 1 end end \
-             local moves = {{{moves}}} \
-             for _, edit in moves do if found[edit[1]] and found[edit[2]] then found[edit[1]].Parent = nil end end \
-             for _, edit in moves do if found[edit[1]] and found[edit[2]] then found[edit[1]].Parent = found[edit[2]] moved += 1 end end \
+             for _, edit in moves do local inst = found[edit[1]] if inst then inst.Parent = nil end end \
+             for _, edit in moves do local inst = found[edit[1]] if inst then inst.Parent = found[edit[2]] \
+             if creates[edit[1]] then created += 1 else moved += 1 end end end \
              for _, slot in {{{destroys}}} do local inst = found[slot] if inst then inst:Destroy() destroyed += 1 end end \
-             return {{ renamed = renamed, moved = moved, destroyed = destroyed, missing = missing }}"
+             return {{ created = if created > 0 then created else nil, renamed = renamed, moved = moved, destroyed = destroyed, missing = missing }}"
         )
+    }
+
+    /// Writes the files of the edit and keeps what they held where Studio may
+    /// refuse one of its moves.
+    pub(super) fn write_files(
+        &mut self,
+        folders: &FolderSpellings,
+        writes: BTreeMap<PathBuf, Vec<u8>>,
+        removals: &[PathBuf],
+    ) -> Result<()> {
+        if self.moves.is_empty() {
+            return folders.apply(&writes, removals);
+        }
+        let mut undo = FileMutations::default();
+        for path in writes.keys().chain(removals) {
+            if let Some(bytes) = read_file_if_present(path)? {
+                undo.0.insert(path.clone(), bytes);
+            } else {
+                undo.1.push(path.clone());
+            }
+        }
+        folders.apply(&writes, removals)?;
+        self.files = Some((undo, writes));
+        Ok(())
     }
 
     /// Runs the chunk in the open place and returns its counts with the
     /// paths it did not find.
-    pub(crate) fn apply_in_studio(&self) -> Result<Value> {
-        let result = crate::daemon::daemon_control_request(
-            crate::automation::op::LUAU,
-            None,
-            json!({ "code": self.luau(), "edit": true, "bridgeWaitSeconds": 8.0, "bridgePorts": "8781,8782" }),
-            false,
-        )
-        .context("The store was written but Studio could not apply its renames, moves and removals; push the stores with `rbx ps`")?;
-        Ok(result
-            .get("results")
-            .and_then(Value::as_array)
-            .and_then(|results| results.first())
-            .cloned()
-            .unwrap_or(Value::Null))
+    pub(crate) fn apply_in_studio(self) -> Result<Value> {
+        let applied = change_in_studio(&self.luau())
+            .context("The store was written but Studio could not apply its renames, moves and removals; push the stores with `rbx ps`")?;
+        self.accept(applied)
+    }
+
+    /// What the chunk returned. A refusal fails once the files are put back.
+    pub(crate) fn accept(self, applied: Value) -> Result<Value> {
+        let Some(refused) = applied["refused"].as_str() else {
+            return Ok(applied);
+        };
+        let restored = self
+            .restore_files()
+            .with_context(|| format!("{refused}; the files could not be put back"))?;
+        if restored {
+            bail!("{refused}; nothing changed, in Studio or in the files");
+        }
+        bail!("{refused}; the files changed again since, so they keep the edit")
+    }
+
+    fn restore_files(self) -> Result<bool> {
+        let Some(((writes, removals), written)) = self.files else {
+            return Ok(false);
+        };
+        let stores = (written.keys())
+            .map(PathBuf::as_path)
+            .filter(|path| is_store_path(path))
+            .collect::<Vec<_>>();
+        let _locks = acquire_settings_file_locks(stores.iter().copied())?;
+        for path in writes.keys().chain(&removals) {
+            if read_file_if_present(path)?.as_ref() != written.get(path) {
+                return Ok(false);
+            }
+        }
+        apply_file_mutations(&writes, &removals)?;
+        for store in stores {
+            let service_dir = crate::project::storage::source_directory(store);
+            prune_removed_source_dirs(&service_dir, &removals);
+        }
+        Ok(true)
     }
 }
 
@@ -2087,15 +2185,6 @@ fn given_source(
 fn compact_path(path: &EditorInstancePath) -> Value {
     compact_path_string(&path.path_segments, Some(&path.path_ordinals))
         .map_or_else(|| json!(path.path_segments), Value::String)
-}
-
-fn path_text(document: &SettingsBytecode, service: &str, index: usize) -> String {
-    build_editor_instance_paths_for_indices(document, service, &[index])
-        .get(&index)
-        .map_or_else(
-            || document.instances[index].name.clone(),
-            |path| path.path_segments.join("."),
-        )
 }
 
 pub(super) fn new_service_document(service: &str) -> SettingsBytecode {

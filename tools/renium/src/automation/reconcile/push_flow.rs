@@ -3495,7 +3495,7 @@ pub(super) fn targeted_push_keeps_baseline_on_structure_change(
 pub(crate) fn push_targeted(
     context: &BoundContext,
     bridge: &BridgeServer,
-    args: PushEditorChangesArgs,
+    mut args: PushEditorChangesArgs,
 ) -> Result<Map<String, Value>> {
     let root = Path::new(&context.root);
     let paths = args
@@ -3514,6 +3514,8 @@ pub(crate) fn push_targeted(
         || !args.target_settings_id_files.is_empty()
         || !args.target_properties.is_empty()
         || args.upsert_instances_only;
+    let written = Arc::default();
+    args.written_stores = Some(Arc::clone(&written));
     let summary = push_targeted_inner(context, bridge, args)?;
     if !push_applied_nothing(&summary) && summary.get("verified") != Some(&Value::Bool(false)) {
         let partly_sent = paths
@@ -3522,6 +3524,7 @@ pub(crate) fn push_targeted(
             .cloned()
             .collect::<Vec<_>>();
         synced_files(context, bridge)?.remember(&paths, &partly_sent, &sent)?;
+        synced_files(context, bridge)?.wrote(root, &written.lock_recover())?;
     }
     Ok(summary)
 }
@@ -3804,7 +3807,11 @@ pub(crate) fn targeted_baseline(
     if before != after {
         return Err("the files changed during the push".into());
     }
-    if summary.get("ok") == Some(&Value::Bool(false))
+    let failed = summary.get("ok") == Some(&Value::Bool(false));
+    if push_applied_nothing(summary) && !(failed && summary.contains_key("verifyOnly")) {
+        return Ok(held.clone());
+    }
+    if failed
         || summary.get("verified") == Some(&Value::Bool(false))
         || [
             "unsupportedProperties",
@@ -3816,9 +3823,6 @@ pub(crate) fn targeted_baseline(
         .any(|key| summary.contains_key(*key))
     {
         return Err("the push left changes unwritten or unverified".into());
-    }
-    if push_applied_nothing(summary) {
-        return Ok(held.clone());
     }
     let verified = services_verified_by(summary).collect::<Vec<_>>();
     let is_store = |path: &Path| {
@@ -5608,10 +5612,10 @@ mod review_hold_tests {
     #[test]
     fn a_held_or_skipped_push_applied_nothing() {
         assert!(push_applied_nothing(&summary(
-            json!({ "ok": true, "heldForReview": true, "effectiveChanges": 8 })
+            json!({ "ok": false, "heldForReview": true, "effectiveChanges": 8 })
         )));
         assert!(push_applied_nothing(&summary(
-            json!({ "ok": true, "skippedByReview": true })
+            json!({ "ok": false, "skippedByReview": true })
         )));
         assert!(push_applied_nothing(&summary(
             json!({ "ok": true, "verifyOnly": true })
@@ -5622,5 +5626,26 @@ mod review_hold_tests {
         assert!(!push_applied_nothing(&summary(
             json!({ "ok": true, "heldForReview": false })
         )));
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn a_held_push_leaves_the_baseline() {
+        use super::{ProjectSnapshot, PushEditorChangesArgs, SnapshotEntry, TargetedPush};
+        let files = ProjectSnapshot {
+            entries: [("a.luau".into(), SnapshotEntry::File(b"a".to_vec()))].into(),
+        };
+        let pushed = TargetedPush::of(&PushEditorChangesArgs::new(
+            crate::cli::ProjectSourceArgs::current(),
+            crate::cli::BridgeConnectionArgs::local(0.1),
+        ));
+        let baseline = |push: Value| {
+            super::targeted_baseline(&files, (&files, &files), &summary(push), &pushed, |_| None)
+        };
+        let held = baseline(json!({ "ok": false, "heldForReview": true }));
+        assert!(held.is_ok_and(|held| held == files));
+        assert!(baseline(json!({ "ok": true, "verifyOnly": true })).is_ok());
+        assert!(baseline(json!({ "ok": false, "verifyOnly": true })).is_err());
+        assert!(baseline(json!({ "ok": false })).is_err());
     }
 }
