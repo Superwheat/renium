@@ -5143,7 +5143,7 @@ fn edit_wait_in_slices(
     request_lease: Option<&Arc<BridgeRequestLease>>,
 ) -> std::result::Result<Value, automation::Failure> {
     let parsed = studio_args::wait(&request.p).map_err(automation_failure)?;
-    let timeout = parsed.timeout.clamp(0.1, 3600.0);
+    let timeout = parsed.timeout.max(0.1);
     let started = Instant::now();
     let mut detail = Value::Null;
     let mut streak = Value::Null;
@@ -5158,8 +5158,8 @@ fn edit_wait_in_slices(
             ));
         }
         let mut parameters = request.p.clone();
-        parameters["timeout"] = json!(remaining.min(EDIT_WAIT_SLICE_SECONDS));
-        parameters["slice"] = json!(true);
+        parameters["timeout"] = json!(remaining);
+        parameters["slice"] = json!(remaining.min(EDIT_WAIT_SLICE_SECONDS));
         parameters["errorState"] = streak;
         let slice = automation::Request {
             v: request.v,
@@ -5923,9 +5923,10 @@ mod tests {
         false
     }
 
-    /// A fixture Studio window: it answers every plugin call, reports a test
-    /// as begun once it was asked to start one, and records each call as
-    /// (window, method, the window the request named).
+    /// A fixture Studio window: it answers every plugin call, a Luau run with
+    /// the limit it was given, reports a test as begun once it was asked to
+    /// start one, and records each call as (window, method, the window the
+    /// request named).
     fn fixture_window(
         peer: std::net::TcpStream,
         window: &'static str,
@@ -5963,6 +5964,7 @@ mod tests {
                     "executing": !nonce.is_null(),
                     "engineStarted": !nonce.is_null(),
                     "launchNonce": nonce,
+                    "results": [true, params["timeoutSeconds"], true, params["timeoutSeconds"]],
                 });
                 let answer = json!({ "id": request["id"], "ok": true, "result": result });
                 if peer.send(Message::Text(answer.to_string().into())).is_err() {
@@ -6197,6 +6199,38 @@ mod tests {
                 .iter()
                 .any(|(_, method, _)| method == "executeLuau")
         );
+        let _ = std::fs::remove_dir_all(&studios.root);
+    }
+
+    #[test]
+    fn studio_gets_the_whole_limit_of_a_run_and_of_an_edit_wait() {
+        use crate::automation::authorization::signed_fixture_request;
+        if !runs_in_its_own_process("studio_gets_the_whole_limit_of_a_run_and_of_an_edit_wait") {
+            return;
+        }
+        let studios = TwoStudios::open();
+        let ask = |id: u64, operation: u16, parameters: Value| {
+            automation_parse_response_with_lease(
+                &signed_fixture_request(
+                    &studios.state,
+                    json!({ "v": 1, "id": id, "op": operation, "cx": studios.a, "p": parameters }),
+                ),
+                &studios.state,
+                &studios.bridge,
+                0.1,
+                None,
+            )
+        };
+        let run = ask(90, op::LUAU, json!({ "code": "return 1", "timeout": 200 }));
+        assert_eq!(run.r.unwrap()["results"][1], 200.0);
+        let wait = ask(
+            91,
+            op::WAIT,
+            json!({ "condition": "true", "result": "return 1", "timeout": 200 }),
+        );
+        assert!(wait.r.unwrap()["result"].as_f64().unwrap() > 190.0);
+        let refused = ask(92, op::LUAU, json!({ "code": "return 1", "timeout": 4000 }));
+        assert!(refused.e.unwrap().m.contains("3600"));
         let _ = std::fs::remove_dir_all(&studios.root);
     }
 

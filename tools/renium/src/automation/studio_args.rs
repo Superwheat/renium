@@ -9,6 +9,7 @@ use crate::cli::{
     PluginConsoleOutputArgs, PressArgs, ShotArgs, StartStopPlayArgs, StudioChangeStateArgs,
     StudioDeviceArgs, TypeArgs, UiArgs, WaitUntilArgs,
 };
+use crate::studio::automation::{DEFAULT_LUAU_TIMEOUT_SECONDS, run_limit};
 
 fn object(parameters: &Value) -> Result<&Map<String, Value>> {
     parameters.as_object().context("p must be an object")
@@ -141,11 +142,11 @@ pub(super) fn luau(root: &Path, parameters: &Value) -> Result<ExecuteLuauArgs> {
         player: string(object, "player"),
         server: boolean(object, "server")?,
         edit: boolean(object, "edit")?,
-        timeout: Some(number(
+        timeout: Some(run_limit(number(
             object,
             "timeout",
-            crate::studio::automation::DEFAULT_LUAU_TIMEOUT_SECONDS,
-        )?),
+            DEFAULT_LUAU_TIMEOUT_SECONDS,
+        )?)?),
         arg: match object.get("args") {
             None | Some(Value::Array(_)) => strings(object, "args")?,
             Some(_) => bail!("p.args must be an array of strings"),
@@ -155,7 +156,7 @@ pub(super) fn luau(root: &Path, parameters: &Value) -> Result<ExecuteLuauArgs> {
             detach: string(object, "detach"),
             collect: string(object, "collect"),
             stop: boolean(object, "stop")?,
-            lifetime: number(object, "lifetime", 600.0)?,
+            lifetime: run_limit(number(object, "lifetime", 600.0)?)?,
             keep_alive: boolean(object, "keepAlive")?,
         },
     })
@@ -347,11 +348,11 @@ pub(super) fn wait(parameters: &Value) -> Result<WaitUntilArgs> {
         player: string(object, "player"),
         client: boolean(object, "client")?,
         server: boolean(object, "server")?,
-        timeout: number(object, "timeout", 60.0)?,
+        timeout: run_limit(number(object, "timeout", 60.0)?)?,
         interval: number(object, "interval", 0.25)?,
         result: string(object, "result"),
         shot: None,
-        slice: boolean(object, "slice")?,
+        slice: optional_number(object, "slice")?,
     })
 }
 
@@ -363,7 +364,7 @@ pub(super) fn goto(parameters: &Value) -> Result<GotoArgs> {
         pos: string(object, "pos"),
         player: string(object, "player"),
         tp: boolean(object, "tp")?,
-        timeout: number(object, "timeout", 30.0)?,
+        timeout: run_limit(number(object, "timeout", 30.0)?)?,
         speed_multiplier: number(object, "speedMultiplier", 1.0)?,
     })
 }

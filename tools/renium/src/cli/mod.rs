@@ -26,6 +26,10 @@ use crate::daemon::transport::DEFAULT_DAEMON_CONTROL_PORT;
 use crate::project::config as project_config;
 use crate::project::workflows;
 
+fn run_limit_argument(value: &str) -> anyhow::Result<f64> {
+    crate::studio::automation::run_limit(value.parse()?)
+}
+
 pub(crate) fn command() -> clap::Command {
     let mut command = Cli::command().mut_subcommands(|cmd| {
         if cmd
@@ -1478,9 +1482,10 @@ pub(super) struct ExecuteLuauArgs {
     )]
     pub(super) edit: bool,
     #[arg(
-        help = "Seconds before the run is cancelled [default: 10, more for code that sleeps or waits in a loop]",
+        help = "Seconds before the run is cancelled, up to 3600; what it printed so far comes back [default: 10, more for code that sleeps or waits in a loop]",
         short,
-        long
+        long,
+        value_parser = run_limit_argument
     )]
     pub(super) timeout: Option<f64>,
     #[arg(
@@ -1534,9 +1539,10 @@ pub(super) struct ExecuteClientLuauArgs {
     )]
     pub(super) file: Option<PathBuf>,
     #[arg(
-        help = "Seconds before the run is cancelled [default: 10, more for code that sleeps or waits in a loop]",
+        help = "Seconds before the run is cancelled, up to 3600; what it printed so far comes back [default: 10, more for code that sleeps or waits in a loop]",
         short,
-        long
+        long,
+        value_parser = run_limit_argument
     )]
     pub(super) timeout: Option<f64>,
     #[arg(
@@ -1685,7 +1691,8 @@ pub(super) struct LuauRunnerArgs {
         requires = "detach",
         value_name = "SECONDS",
         default_value_t = 600.0,
-        help = "Seconds a detached runner stays alive"
+        value_parser = run_limit_argument,
+        help = "Seconds a detached runner stays alive, up to 3600"
     )]
     pub(super) lifetime: f64,
     /// Set for a run the user issued: during Play its connections and
@@ -2031,10 +2038,11 @@ pub(super) struct StartStopPlayArgs {
     )]
     pub(super) until_console: Option<String>,
     #[arg(
-        help = "Seconds to wait for --until, --client-until and --until-console; --result and --client-result may run for what is left of it (10 at least)",
+        help = "Seconds to wait for --until, --client-until and --until-console, up to 3600; --result and --client-result may run for what is left of it (10 at least)",
         short = 't',
         long,
-        default_value_t = 120.0
+        default_value_t = 120.0,
+        value_parser = run_limit_argument
     )]
     pub(super) until_timeout: f64,
     #[arg(
@@ -2208,11 +2216,12 @@ pub(super) struct TestPlayArgs {
     )]
     pub(super) until_console: Option<String>,
     #[arg(
-        help = "Seconds to wait for conditions and results",
+        help = "Seconds to wait for conditions and results, up to 3600",
         short = 't',
         long = "timeout",
         alias = "until-timeout",
-        default_value_t = 120.0
+        default_value_t = 120.0,
+        value_parser = run_limit_argument
     )]
     pub(super) until_timeout: f64,
     #[arg(
@@ -2707,10 +2716,11 @@ pub(super) struct WaitUntilArgs {
     )]
     pub(super) server: bool,
     #[arg(
-        help = "Seconds before giving up (up to 3600)",
+        help = "Seconds before giving up, up to 3600",
         short,
         long,
-        default_value_t = 60.0
+        default_value_t = 60.0,
+        value_parser = run_limit_argument
     )]
     pub(super) timeout: f64,
     #[arg(help = "Seconds between checks", long, default_value_t = 0.25)]
@@ -2728,9 +2738,10 @@ pub(super) struct WaitUntilArgs {
         help = "Capture the selected client or Studio as soon as the condition holds"
     )]
     pub(super) shot: Option<PathBuf>,
-    /// One slice of a longer wait, which answers for the whole wait itself.
+    /// Seconds this slice of a longer wait polls; the wait answers for the
+    /// whole itself.
     #[arg(skip)]
-    pub(super) slice: bool,
+    pub(super) slice: Option<f64>,
 }
 
 #[derive(Parser)]
@@ -2759,7 +2770,13 @@ pub(super) struct GotoArgs {
     pub(super) player: Option<String>,
     #[arg(help = "Teleport instead of walking", long)]
     pub(super) tp: bool,
-    #[arg(help = "Seconds before giving up", short, long, default_value_t = 30.0)]
+    #[arg(
+        help = "Seconds before giving up, up to 3600",
+        short,
+        long,
+        default_value_t = 30.0,
+        value_parser = run_limit_argument
+    )]
     pub(super) timeout: f64,
     #[arg(help = "Walk speed multiplier", long, default_value_t = 1.0)]
     pub(super) speed_multiplier: f64,

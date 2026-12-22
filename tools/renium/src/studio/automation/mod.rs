@@ -678,7 +678,7 @@ fn user_luau_request(
     let mut request = luau_request(code, "Renium", target, timeout)?;
     if let Some(name) = runner.detach.as_deref() {
         request["detach"] = json!(runner_name(name)?);
-        request["lifetimeSeconds"] = json!(runner.lifetime.clamp(1.0, 3600.0));
+        request["lifetimeSeconds"] = json!(runner.lifetime.max(1.0));
     } else if runner.keep_alive && target != BridgeTarget::Edit {
         request["keepAliveSeconds"] = json!(LUAU_KEEP_ALIVE_SECONDS);
     }
@@ -709,21 +709,32 @@ fn strip_kept_runner_fields(result: &mut Value) {
 /// The run limit `rbx l` and `rbx lc` use when `-t` is not given.
 pub(crate) const DEFAULT_LUAU_TIMEOUT_SECONDS: f64 = 10.0;
 
+/// The longest limit a run, a wait, a walk or a detached runner may ask for.
+pub(crate) const MAX_RUN_SECONDS: f64 = 3600.0;
+
+pub(crate) fn run_limit(seconds: f64) -> Result<f64> {
+    anyhow::ensure!(
+        (0.0..=MAX_RUN_SECONDS).contains(&seconds),
+        "the limit must be from 0 to {MAX_RUN_SECONDS} seconds"
+    );
+    Ok(seconds)
+}
+
 /// The run limit when `-t` is not given: it grows to cover the waits written
 /// into the code, so a probe with `task.wait(25)`, `WaitForChild(name, 15)`
 /// or a loop bounded by `os.clock() - started < 40` is not stopped at 10 s.
-/// Studio stops a runner at 120 s regardless.
 fn default_luau_run_timeout(code: &str) -> f64 {
     let code = luau_without_strings_and_comments(code);
     let code = code.as_str();
     let sleeps = literal_sleep_seconds(code);
     if waits_in_a_loop(code) {
-        return (sleeps + DEFAULT_LUAU_TIMEOUT_SECONDS).clamp(LUAU_LOOP_TIMEOUT_SECONDS, 120.0);
+        return (sleeps + DEFAULT_LUAU_TIMEOUT_SECONDS)
+            .clamp(LUAU_LOOP_TIMEOUT_SECONDS, MAX_RUN_SECONDS);
     }
     if sleeps + LUAU_SLEEP_MARGIN_SECONDS <= DEFAULT_LUAU_TIMEOUT_SECONDS {
         return DEFAULT_LUAU_TIMEOUT_SECONDS;
     }
-    (sleeps + DEFAULT_LUAU_TIMEOUT_SECONDS).min(120.0)
+    (sleeps + DEFAULT_LUAU_TIMEOUT_SECONDS).min(MAX_RUN_SECONDS)
 }
 
 /// The code with every string and comment blanked, so a `wait(90)` quoted in
@@ -770,7 +781,8 @@ const LUAU_SLEEP_MARGIN_SECONDS: f64 = 5.0;
 /// Seconds the code may wait by its own number literals: `wait(N)` and
 /// `task.wait(N)`, the timeout of `WaitForChild(name, N)` (the name is a
 /// blanked string here), and a deadline against a clock, `os.clock() - t < N`
-/// or `os.clock() + N`.
+/// or `os.clock() + N`. A literal no run can last, as in
+/// `WaitForChild(name, 9e9)`, means no deadline and adds nothing.
 fn literal_sleep_seconds(code: &str) -> f64 {
     const NUMBER: &str = r"((?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)";
     const CLOCK: &str = r"\b(?:os\.clock|os\.time|tick|time)\s*\(\s*\)";
@@ -787,6 +799,7 @@ fn literal_sleep_seconds(code: &str) -> f64 {
         .iter()
         .flat_map(|pattern| pattern.captures_iter(code))
         .filter_map(|capture| capture[1].parse::<f64>().ok())
+        .filter(|seconds| *seconds <= MAX_RUN_SECONDS)
         .sum()
 }
 
@@ -906,7 +919,7 @@ pub(crate) fn execute_luau_result(args: ExecuteLuauArgs, bridge: &BridgeServer) 
     let timeout = args
         .timeout
         .unwrap_or(DEFAULT_LUAU_TIMEOUT_SECONDS)
-        .clamp(0.1, 120.0);
+        .max(0.1);
     let request = user_luau_request(&code, target, timeout, &args.runner)?;
     let kept = request.get("keepAliveSeconds").is_some();
     let mut result = bridge.call_for_selector_with_timeout(
@@ -916,6 +929,14 @@ pub(crate) fn execute_luau_result(args: ExecuteLuauArgs, bridge: &BridgeServer) 
         player,
         Some(Duration::from_secs_f64(timeout + 10.0)),
     )?;
+    if result["timedOut"] == true
+        && let Some(error) = result["error"].as_str()
+        && !error.contains(&format!("after {timeout:.1}s"))
+    {
+        result["error"] = json!(format!(
+            "{error} before its {timeout} s: this Studio runs an older Renium plugin; restart Studio to load the installed one"
+        ));
+    }
     if let Some(file) = args.file.as_deref() {
         locate_luau_error(&mut result, file, &written);
     }
@@ -1473,7 +1494,7 @@ impl PlayFixture {
         for (name, code) in phases {
             let Some(code) = code else { continue };
             let mut params =
-                result_chunk_parameters(code, "server", args.until_timeout.clamp(1., 120.), args);
+                result_chunk_parameters(code, "server", args.until_timeout.max(1.), args);
             params["editRuntimeId"] = result["editRuntimeId"].clone();
             params["ownedLaunch"] = json!(
                 args.owned_launch
@@ -1957,10 +1978,9 @@ fn result_chunk_timeout(error: anyhow::Error, has_result: bool) -> anyhow::Error
 }
 
 /// Seconds a `--result` or `--client-result` chunk may run: what the waits
-/// left of `-t`, never less than a plain Luau run gets and at most the 120 s
-/// Studio gives a runner.
+/// left of `-t`, never less than a plain Luau run gets.
 fn result_run_seconds(budget: f64, waited: f64) -> f64 {
-    (budget - waited).clamp(DEFAULT_LUAU_TIMEOUT_SECONDS, 120.0)
+    (budget - waited).max(DEFAULT_LUAU_TIMEOUT_SECONDS)
 }
 
 /// The last `limit` entries of the play server's or the first client's
@@ -5193,20 +5213,19 @@ pub(crate) fn fixed_wait_seconds(condition: &str) -> Option<f64> {
         "m" => value * 60.0,
         _ => return None,
     };
-    (seconds.is_finite() && seconds > 0.0).then(|| seconds.min(3600.0))
+    (seconds > 0.0).then_some(seconds)
 }
 
 /// `rbx wait 30s` waits that long and nothing else: a sampler's window, or
 /// time for the game to move on, without a condition that never holds.
-fn fixed_wait_result(condition: &str) -> Option<Value> {
-    let seconds = fixed_wait_seconds(condition)?;
+fn fixed_wait_result(seconds: f64) -> Value {
     let started = Instant::now();
     thread::sleep(Duration::from_secs_f64(seconds));
-    Some(json!({
+    json!({
         "ok": true,
         "action": "wait",
         "waitedSeconds": started.elapsed().as_secs_f64(),
-    }))
+    })
 }
 
 pub(crate) fn wait_until_result(
@@ -5229,23 +5248,21 @@ pub(crate) fn wait_until_result(
     }
     let body = wait_condition_body(&args.condition)?;
     let result_body = args.result.as_deref().map(wait_result_body).transpose()?;
-    let timeout = args.timeout.clamp(0.1, 3600.0);
+    let timeout = args.timeout.max(0.1);
+    let polled = args.slice.unwrap_or(timeout);
     let interval = args.interval.clamp(0.05, 10.0);
     let started = Instant::now();
     let mut detail = Value::Null;
     let mut streak = previous.clone();
     loop {
-        let remaining = timeout - started.elapsed().as_secs_f64();
-        if remaining <= 0.0 {
-            let mut timed_out = wait_timed_out_result(
-                &args.condition,
-                timeout,
-                &detail,
-                started.elapsed().as_secs_f64(),
-            );
+        let elapsed = started.elapsed().as_secs_f64();
+        if elapsed >= polled {
+            let mut timed_out = wait_timed_out_result(&args.condition, timeout, &detail, elapsed);
             // The look that would follow a wait that ran out comes with it:
             // which part of the condition does not hold, and on what value.
-            let stopped = (!args.slice)
+            let stopped = args
+                .slice
+                .is_none()
                 .then(|| wait_parts::ConditionParts::of(&body))
                 .flatten()
                 .and_then(|parts| {
@@ -5260,12 +5277,12 @@ pub(crate) fn wait_until_result(
                 );
                 timed_out["error"] = json!(error);
             }
-            if args.slice {
+            if args.slice.is_some() {
                 timed_out["errorState"] = streak;
             }
             return Ok(timed_out);
         }
-        let slice = remaining.min(WAIT_PROBE_SLICE_SECONDS);
+        let slice = (polled - elapsed).min(WAIT_PROBE_SLICE_SECONDS);
         let code = wait_probe_code(
             &body,
             result_body.as_deref(),
@@ -5280,7 +5297,7 @@ pub(crate) fn wait_until_result(
             },
             &streak,
         );
-        let limit = wait_probe_run_limit(slice, remaining, result_body.is_some());
+        let limit = wait_probe_run_limit(slice, timeout - elapsed, result_body.is_some());
         let outcome = run_luau_task(bridge, target, player, &code, limit)?;
         if outcome.success {
             return Ok(met_condition_result(
@@ -5317,11 +5334,11 @@ pub(crate) fn wait_until_result(
 /// The run limit of one probe slice. The condition is polled for `slice`
 /// seconds and gets a margin on top. A result body runs in the same runner
 /// once the condition holds, so with one the runner may use what is left of
-/// the wait's timeout (`remaining`), up to the 120 s Studio gives a runner.
+/// the wait's timeout (`remaining`).
 fn wait_probe_run_limit(slice: f64, remaining: f64, has_result: bool) -> f64 {
     let polled = slice + 5.0;
     if has_result {
-        remaining.clamp(polled, 120.0)
+        remaining.max(polled)
     } else {
         polled
     }
@@ -5350,9 +5367,9 @@ pub(crate) fn wait_timed_out_result(
     })
 }
 
-// Studio stops a runner after 120 s; each slice stays under that so a long
-// wait keeps checking instead of dying with the runner.
-const WAIT_RUNNER_SLICE_SECONDS: f64 = 100.0;
+/// How long `rbx go` walks in one run. The next run starts from the character
+/// the player has by then, so a walk goes on after a respawn.
+const WALK_SLICE_SECONDS: f64 = 100.0;
 /// How long a world press lets the pointer rest on its part before the button.
 const WORLD_HOVER_SETTLE_MS: u64 = 120;
 /// A wait polls its condition in short runs so a `rbx play -x` issued
@@ -5455,7 +5472,7 @@ pub(crate) fn goto_result(args: &GotoArgs, bridge: &BridgeServer) -> Result<Valu
     {
         bail!("Position coordinates, --timeout, and --speed-multiplier must be finite numbers");
     }
-    let timeout = args.timeout.clamp(1.0, 300.0);
+    let timeout = args.timeout.max(1.0);
     let speed_multiplier = args.speed_multiplier.clamp(0.1, 10.0);
     let movement = |slice: f64| {
         if args.tp {
@@ -5520,12 +5537,10 @@ pub(crate) fn goto_result(args: &GotoArgs, bridge: &BridgeServer) -> Result<Valu
             movement(slice)
         )
     };
-    // Studio stops a runner after 120 s, so a long walk runs as slices that
-    // each resume from where the character stands.
     let started = Instant::now();
     let outcome = loop {
         let remaining = timeout - started.elapsed().as_secs_f64();
-        let slice = remaining.min(WAIT_RUNNER_SLICE_SECONDS);
+        let slice = remaining.min(WALK_SLICE_SECONDS);
         let outcome = run_luau_task(
             bridge,
             BridgeTarget::Client,
@@ -5988,7 +6003,10 @@ pub(crate) fn wait_until_command(args: WaitUntilArgs) -> Result<()> {
     // A fixed wait is this process sleeping. Sent to the daemon it would hold
     // its Studio's request gate, and every other command for that Studio
     // would answer "Studio is busy" until the wait ended.
-    let fixed = fixed_wait_result(&args.condition);
+    let fixed = fixed_wait_seconds(&args.condition)
+        .map(run_limit)
+        .transpose()?
+        .map(fixed_wait_result);
     let condition = if fixed.is_some() {
         "true"
     } else {
@@ -6830,6 +6848,44 @@ mod play_state_tests {
         assert!(plan.start_was_ignored(load, false, Some(true)));
         assert!(!plan.start_was_ignored(load, true, Some(true)));
         assert!(plan.start_deadline(start, start) > start + load);
+    }
+
+    #[test]
+    fn every_limit_takes_an_hour_and_refuses_more_before_anything_runs() {
+        use clap::Parser;
+        for command in [
+            "l true -t",
+            "lc true 1 -t",
+            "l true --detach sampler --lifetime",
+            "wait true -t",
+            "go Part -t",
+            "play -s --until true -t",
+            "test --until true -t",
+        ] {
+            let parse = |limit: &str| {
+                let line = format!("rbx {command} {limit}");
+                crate::cli::Cli::try_parse_from(line.split(' '))
+            };
+            assert!(parse("3600").is_ok(), "{command}");
+            let refused = parse("3601").err().unwrap().to_string();
+            assert!(refused.contains("3600 seconds"), "{command}: {refused}");
+        }
+    }
+
+    #[test]
+    fn limits_past_two_minutes_are_kept_whole() {
+        assert_eq!(default_luau_run_timeout("task.wait(150) return 1"), 160.0);
+        assert_eq!(
+            default_luau_run_timeout("for _ = 1, 3 do task.wait(200) end"),
+            210.0
+        );
+        assert_eq!(
+            default_luau_run_timeout("workspace:WaitForChild('Map', 9e9)"),
+            DEFAULT_LUAU_TIMEOUT_SECONDS
+        );
+        assert_eq!(result_run_seconds(400.0, 50.0), 350.0);
+        assert_eq!(wait_probe_run_limit(5.0, 300.0, true), 300.0);
+        assert_eq!(fixed_wait_seconds("5000s"), Some(5000.0));
     }
 
     #[test]

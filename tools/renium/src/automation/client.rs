@@ -12,6 +12,7 @@ use crate::daemon::transport::{
     BoundedLineRead, DAEMON_CONTROL_CONNECT_TIMEOUT, DAEMON_CONTROL_IDLE_TIMEOUT,
     DAEMON_CONTROL_RESPONSE_TIMEOUT, MAX_DAEMON_LINE_BYTES, read_bounded_line,
 };
+use crate::studio::automation::MAX_RUN_SECONDS;
 
 fn transport_failure(id: u64, error: anyhow::Error) -> super::Response {
     super::Response::failure(
@@ -58,8 +59,7 @@ fn send_on_stream(stream: &TcpStream, request: &super::Request) -> Result<super:
         op::STUDIO_STATUS => {
             status_response_limit(request.p["bridgeWaitSeconds"].as_f64().unwrap_or(8.0))
         }
-        op::LUAU => luau_response_limit(&request.p),
-        op::WAIT => wait_response_limit(&request.p),
+        op::LUAU | op::WAIT | op::GOTO => run_response_limit(&request.p),
         _ => DAEMON_CONTROL_RESPONSE_TIMEOUT,
     };
     send_on_stream_with_timeout(stream, request, timeout)
@@ -69,19 +69,27 @@ fn send_on_stream(stream: &TcpStream, request: &super::Request) -> Result<super:
 /// opened cold takes minutes.
 pub(crate) const MAX_BRIDGE_WAIT_SECONDS: f64 = 600.0;
 
-// A wait runs for up to an hour and answers `timedOut` itself, so the
-// client holds on for that timeout plus the connection wait and a margin
-// instead of the generic half-hour cap.
-fn wait_response_limit(parameters: &serde_json::Value) -> Duration {
+// A run, a wait and a walk each end at their own limit and say so, so the
+// client stops waiting once that limit, the Studio connection wait and a
+// queueing margin have passed instead of at the generic half-hour cap.
+const RUN_QUEUE_MARGIN: Duration = Duration::from_secs(25);
+
+fn run_response_limit(parameters: &serde_json::Value) -> Duration {
     let timeout = parameters["timeout"]
         .as_f64()
         .unwrap_or(60.0)
-        .clamp(0.1, 3600.0);
+        .clamp(0.1, MAX_RUN_SECONDS);
     let bridge_wait = parameters["bridgeWaitSeconds"]
         .as_f64()
         .unwrap_or(8.0)
         .clamp(1.0, MAX_BRIDGE_WAIT_SECONDS);
-    Duration::from_secs_f64(timeout + bridge_wait) + LUAU_QUEUE_MARGIN
+    Duration::from_secs_f64(timeout + bridge_wait) + RUN_QUEUE_MARGIN
+}
+
+#[test]
+fn the_client_outwaits_the_longest_run() {
+    let limit = run_response_limit(&json!({ "timeout": MAX_RUN_SECONDS }));
+    assert!(limit > Duration::from_secs_f64(MAX_RUN_SECONDS));
 }
 
 // Status waits for a Studio that is still launching for up to the Studio
@@ -92,23 +100,6 @@ pub(crate) fn status_response_limit(bridge_wait_seconds: f64) -> Duration {
     Duration::try_from_secs_f64(bridge_wait_seconds.clamp(1.0, MAX_BRIDGE_WAIT_SECONDS))
         .unwrap_or(Duration::from_secs(8))
         + STATUS_RESPONSE_MARGIN
-}
-
-// A Luau run has its own execution limit, so the client stops waiting once
-// that limit, the Studio connection wait and a queueing margin have passed
-// instead of holding on for the generic half-hour cap.
-const LUAU_QUEUE_MARGIN: Duration = Duration::from_secs(25);
-
-fn luau_response_limit(parameters: &serde_json::Value) -> Duration {
-    let timeout = parameters["timeout"]
-        .as_f64()
-        .unwrap_or(10.0)
-        .clamp(0.1, 120.0);
-    let bridge_wait = parameters["bridgeWaitSeconds"]
-        .as_f64()
-        .unwrap_or(8.0)
-        .clamp(1.0, MAX_BRIDGE_WAIT_SECONDS);
-    Duration::from_secs_f64(timeout + bridge_wait) + LUAU_QUEUE_MARGIN
 }
 
 pub(crate) struct DeadlineReader<'a> {

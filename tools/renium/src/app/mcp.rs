@@ -16,6 +16,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::cli::queue::{is_lookup, read_only};
+use crate::studio::automation::MAX_RUN_SECONDS;
 use crate::system::LockRecover;
 
 pub(crate) mod register;
@@ -28,8 +29,9 @@ const MAX_IDLE_WORKERS: usize = 4;
 
 /// The newest first; a client asking for one of these gets it back.
 const PROTOCOL_VERSIONS: [&str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"];
-/// One command may run this long; then it is stopped and the call fails.
-const COMMAND_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+/// One command may run this long; then it is stopped and the call fails. The
+/// longest run fits, with room for a push and a Play start before it.
+const COMMAND_TIMEOUT: Duration = Duration::from_secs(MAX_RUN_SECONDS as u64 + 15 * 60);
 /// A process the command started (the daemon, Studio) can inherit its output
 /// pipes and keep them open; after the command exits its output is read for
 /// this long at most.

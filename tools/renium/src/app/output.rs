@@ -523,7 +523,7 @@ const LUAU_ERROR_HINTS: [(&str, &str); 5] = [
     ("Luau runner timed out after", RUNNER_TIMEOUT_HINT),
     (
         "Luau execution timed out after",
-        "raise the limit with `rbx l -t SECONDS` (up to 120 seconds)",
+        "raise the limit with `rbx l -t SECONDS`",
     ),
     (
         "is not a valid member of",

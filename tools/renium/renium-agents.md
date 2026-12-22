@@ -63,7 +63,7 @@ Fix and verify defects in requested work. Report `autoDesyncedPackages`. Publish
 
 ## Tools and boundaries
 
-- Pass one-off code inline or via stdin. Keep reusable helpers in your project and run `rbx l --server -f tests/round.luau -a lobby`. Read large results with `l --read-output FILE --offset N`. Use `-t SECONDS` for longer runs, `wait --strict` for immediate errors and `--tolerant` for expected startup errors.
+- Pass one-off code inline or via stdin. Keep reusable helpers in your project and run `rbx l --server -f tests/round.luau -a lobby`. Read large results with `l --read-output FILE --offset N`. Use `-t SECONDS` for longer runs (up to 3600), `wait --strict` for immediate errors and `--tolerant` for expected startup errors.
 - Open any place (local `.rbxl` or published/Team Create) ONLY with `rbx so <FILE|PLACE_ID|UNIVERSE_ID:PLACE_ID>` or `rbx --place <ID> ro` — never `Start-Process`, `roblox-studio:` URIs, or `RobloxStudioBeta.exe` directly (those bypass Renium's background launch guard and pop Studio in front of the user). Never take focus or global input.
 - No project backups: `rbx rev` restores files; Renium pushes are not recorded in Studio undo (revert files and push again instead).
 - When Renium reports a newer version is available (or when asked), run `rbx upd apply` at the next point no Play session is running, then reread any updated guides. The same MCP connection runs the next command on the updated CLI. Renium also installs a new release by itself while no Studio is connected and nothing else of it runs (`rbx upd auto off` stops that), so reread the guides when the version at their top has changed.

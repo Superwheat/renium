@@ -306,13 +306,17 @@ do
 	luau.compile(source)
 	local first = assert(source:find("isExclusiveMethod = function(method, params)", 1, true))
 	local last = assert(source:find("isSessionOwnedMethod = function", first, true))
+	local config = {bridgeRole = "edit", bridgeExclusiveMethods = {executeLuau = true, startStopPlay = true}}
 	local dispatch = luau.load("return {" .. source:sub(first, last - 1) .. "}", {
-		environment = {Config = {bridgeExclusiveMethods = {beginEditorTransaction = true}}},
+		environment = {Config = config},
 	})().isExclusiveMethod
 	assert(not dispatch("getEditorTransactionState", {}))
 	for _, parameter in {"nativeRootWrite", "nativeTerrainBaseline", "meshGeometry"} do
 		assert(dispatch("getEditorTransactionState", {[parameter] = true}))
 	end
+	assert(dispatch("startStopPlay", {start = true}) and not dispatch("startStopPlay", {}))
+	config.bridgeRole = "play-server"
+	assert(dispatch("executeLuau", {}) and not dispatch("startStopPlay", {stop = true}), "a Luau run holds up no stop")
 end
 
 -- Undo history suppression pauses around writes, unpauses around yields, and

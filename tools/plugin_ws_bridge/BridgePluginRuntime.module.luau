@@ -4919,7 +4919,7 @@ function BridgePluginRuntime.start(context)
 				return params.nativeRootWrite ~= nil or params.nativeTerrainBaseline ~= nil or params.meshGeometry ~= nil
 			end
 			return not not Config.bridgeExclusiveMethods[method]
-				and not (method == "startStopPlay" and next(params) == nil)
+				and not (method == "startStopPlay" and (next(params) == nil or Config.bridgeRole ~= "edit"))
 		end,
 		isSessionOwnedMethod = function(method)
 			return not not Config.bridgeSessionOwnedMethods[method]

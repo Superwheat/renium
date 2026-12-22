@@ -565,15 +565,16 @@ def wait_past_thirty_minutes(ctx: Context):
 
 
 def stop_during_a_wait(ctx: Context):
-    """PLAY-037: play -x during a server wait stops in normal time and the wait fails soon after instead
-    of running to its timeout."""
-    _play(ctx)
-    waiting = _bg(ctx, "wait", "false", "--server", "-t", "60", ok=None, timeout=120)
-    time.sleep(2)
-    stopped = ctx.rbx("play", "-x", timeout=120)
-    ctx.expect(stopped.get("action") == "stop" and stopped.seconds < 15, f"stop during a wait: {stopped.seconds:.1f}s {stopped.json}")
-    held = waiting.result(timeout=150)
-    ctx.expect(not held.ok and held.seconds < 2 + stopped.seconds + 10, f"wait after the stop: {held.seconds:.1f}s {held.json} {held.error[:200]}")
+    """PLAY-037: play -x during a server wait or a long server run stops in normal time and the wait or
+    run fails soon after instead of going on to its timeout."""
+    for name, code in (("wait", "false"), ("l", "task.wait(55)")):
+        _play(ctx)
+        waiting = _bg(ctx, name, code, "--server", "-t", "60", ok=None, timeout=120)
+        time.sleep(2)
+        stopped = ctx.rbx("play", "-x", timeout=120)
+        ctx.expect(stopped.get("action") == "stop" and stopped.seconds < 15, f"stop during {name}: {stopped.seconds:.1f}s {stopped.json}")
+        held = waiting.result(timeout=150)
+        ctx.expect(not held.ok and held.seconds < 2 + stopped.seconds + 10, f"{name} after the stop: {held.seconds:.1f}s {held.json} {held.error[:200]}")
 
 
 # ---------------------------------------------------------------- l and lc: targets and results
@@ -777,8 +778,9 @@ def luau_errors(ctx: Context):
 def luau_timeouts(ctx: Context):
     """PLAY-052: l times out at 10 s by default; the default limit grows to cover the literal sleeps
     written into the code and the result reports it as timeoutSeconds; -t stays as given, also below a
-    literal sleep; a busy loop is stopped at its timeout and the next run answers at once; a Play run past
-    120 s hits the runner limit."""
+    literal sleep; a busy loop is stopped at its timeout and the next run answers at once; a Play run lasts
+    past 120 s when -t allows it and one that hits its limit returns what it printed; a limit above 3600 s
+    is refused at once."""
     ctx.open_studio()
     default = ctx.rbx("l", "local n = 12 task.wait(n)", ok=False, timeout=60)
     ctx.expect("timed out after 10.0s" in default.error and 9 <= default.seconds <= 14, f"default timeout ({default.seconds:.1f}s): {default.error[:300]}")
@@ -792,8 +794,12 @@ def luau_timeouts(ctx: Context):
     ctx.expect(after.get("results") == [1] and after.get("timeoutSeconds") is None and after.seconds < 3, f"run after the loop ({after.seconds:.1f}s): {after.json}")
     _play(ctx)
     try:
-        long = ctx.rbx("l", "--server", "-t", "300", "task.wait(125)", ok=False, timeout=400)
-        ctx.expect("Luau runner timed out after 120.0s" in long.error and 115 <= long.seconds <= 135, f"Play runner limit ({long.seconds:.1f}s): {long.error[:300]}")
+        long = ctx.rbx("l", "--server", "-t", "300", "task.wait(125) return 1", timeout=400)
+        ctx.expect(long.get("results") == [1] and 120 <= long.seconds <= 135, f"125 s Play run ({long.seconds:.1f}s): {long.json}")
+        cut = ctx.rbx("lc", "-t", "3", "for sample = 1, 9 do print('sample ' .. sample) task.wait(1) end", "1", ok=False, timeout=60)
+        ctx.expect("timed out after 3.0s" in cut.error and "sample 2" in cut.error, f"output of a stopped run ({cut.seconds:.1f}s): {cut.error[:300]}")
+        refused = ctx.rbx("l", "--server", "-t", "4000", "return 1", ok=False, timeout=60)
+        ctx.expect("3600" in refused.error and refused.seconds < 5, f"-t 4000 ({refused.seconds:.1f}s): {refused.error[:300]}")
     finally:
         _stop(ctx)
 
@@ -1212,13 +1218,12 @@ def walk_and_teleport(ctx: Context):
 
 
 def long_walk(ctx: Context):
-    """PLAY-089 (D5): go -t 200 on a 125 s walk arrives (or reports "within 200s"); while D5 stands the
-    plugin's 120 s runner limit ends it first."""
+    """PLAY-089: go -t 200 on a 125 s walk arrives (or reports "within 200s")."""
     _play(ctx)
     try:
         walked = ctx.rbx("go", "--pos", "200,5,0", "--speed-multiplier", "0.1", "-t", "200", "-p", "1", ok=None, timeout=400)
         text = walked.error if not walked.ok else ""
-        ctx.expect(walked.ok or "within 200s" in text, f"go -t 200 ({walked.seconds:.0f}s, D5): {walked.json} {text[:300]}")
+        ctx.expect(walked.ok or "within 200s" in text, f"go -t 200 ({walked.seconds:.0f}s): {walked.json} {text[:300]}")
     finally:
         _stop(ctx)
 
@@ -1943,7 +1948,7 @@ SCENARIOS = [
     Scenario("PLAY-086", "long key holds (D3)", "small", long_key_holds, exclusive=True, long=True),
     Scenario("PLAY-087", "type into a box", "small", type_into_a_box, exclusive=True),
     Scenario("PLAY-088", "walk and teleport", "small", walk_and_teleport),
-    Scenario("PLAY-089", "long walk (D5)", "small", long_walk, long=True),
+    Scenario("PLAY-089", "long walk", "small", long_walk, long=True),
     Scenario("PLAY-090", "inp keys", "small", inp_keys, exclusive=True),
     Scenario("PLAY-091", "inp long hold (D4)", "small", inp_long_hold, exclusive=True),
     Scenario("PLAY-092", "inp world clicks (D8)", "small", inp_world_clicks, exclusive=True),

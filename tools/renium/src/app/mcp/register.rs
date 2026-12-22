@@ -17,9 +17,8 @@ use crate::project::config::parse_jsonc_value;
 use crate::system::files::{canonical_path, home_directory};
 
 const NAME: &str = "renium";
-/// Codex stops waiting for a tool after 60 seconds unless told otherwise;
-/// a Play check can take minutes.
-const CODEX_TOOL_TIMEOUT_SECONDS: i64 = 15 * 60;
+/// Codex stops waiting for a tool after 60 seconds unless told otherwise.
+const CODEX_TOOL_TIMEOUT_SECONDS: i64 = super::COMMAND_TIMEOUT.as_secs() as i64;
 
 #[derive(Clone, Copy)]
 enum Kind {
@@ -157,7 +156,7 @@ pub(crate) fn remove() -> Registration {
 }
 
 /// Adds the entry where an agent has none; an existing `renium` entry is
-/// left alone.
+/// left alone, unless it is Renium's own with a shorter time limit.
 pub(crate) fn install_in(home: &Path, executable: &Path) -> Registration {
     let command = executable.to_string_lossy();
     apply(home, |text, kind| match kind {
@@ -606,12 +605,17 @@ fn value_end(bytes: &[u8], start: usize) -> Result<usize> {
 
 fn toml_add(text: &str, command: &str) -> Result<Option<String>> {
     let before: toml::Table = toml::from_str(text).context("It is not valid TOML")?;
-    if before
+    if let Some(entry) = before
         .get("mcp_servers")
         .and_then(|servers| servers.get(NAME))
-        .is_some()
+        .and_then(toml::Value::as_table)
     {
-        return Ok(None);
+        let shorter = entry.len() == 3
+            && entry.get("tool_timeout_sec") == Some(&toml::Value::Integer(15 * 60));
+        return match shorter.then(|| toml_remove(text)).transpose()? {
+            Some(Some(rest)) => toml_add(&rest, command),
+            _ => Ok(None),
+        };
     }
     let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
     let mut entry = toml::Table::new();
@@ -780,9 +784,11 @@ mod tests {
         );
         assert_eq!(
             table["mcp_servers"][NAME]["tool_timeout_sec"].as_integer(),
-            Some(900)
+            Some(4500)
         );
         assert!(toml_add(&added, COMMAND).unwrap().is_none());
+        let shorter = added.replace("4500", "900");
+        assert_eq!(toml_add(&shorter, COMMAND).unwrap().unwrap(), added);
         assert_eq!(toml_remove(&added).unwrap().unwrap(), original);
         let followed = format!("{added}\n[projects.x]\ntrust_level = \"trusted\"\n");
         assert_eq!(

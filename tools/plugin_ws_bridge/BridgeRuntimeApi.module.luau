@@ -727,12 +727,6 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 		local resultEvent = Instance.new("BindableEvent")
 		resultEvent.Name = "__ReniumResult"
 		resultEvent.Parent = scriptInstance
-		local collectFunction = nil
-		if detach ~= nil then
-			collectFunction = Instance.new("BindableFunction")
-			collectFunction.Name = "__ReniumCollect"
-			collectFunction.Parent = scriptInstance
-		end
 		local status = nil
 		local values = nil
 		local resultConnection = resultEvent.Event:Connect(function(nextStatus, ...)
@@ -759,8 +753,6 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 		local wrapped = ([==[
 local resultEvent = script:FindFirstChild("__ReniumResult")
 if resultEvent == nil then return end
-local collectFunction = script:FindFirstChild("__ReniumCollect")
-local detached = %s
 local state = {}
 local output = {}
 local outputBytes = 0
@@ -793,14 +785,18 @@ local warn = function(...) capture("warn", ...) end
 local finished = false
 local finalStatus = nil
 local finalValues = nil
-local worker
-worker = task.spawn(function()
+local collectFunction = Instance.new("BindableFunction")
+collectFunction.Name = "__ReniumCollect"
+collectFunction.OnInvoke = function()
+	return { done = finished, status = finalStatus, results = finalValues, output = output, state = state }
+end
+collectFunction.Parent = script
+task.spawn(function()
 	local packed = table.pack(xpcall(function()
 %s
 	end, function(message)
 		return debug.traceback(tostring(message), 2)
 	end))
-	if finished then return end
 	finished = true
 	if packed[1] then
 		finalStatus = "ok"
@@ -809,38 +805,23 @@ worker = task.spawn(function()
 	else
 		finalStatus = "error"
 		finalValues = table.pack(tostring(packed[2]))
-		resultEvent:Fire("error", tostring(packed[2]), output)
+		resultEvent:Fire("error", output, tostring(packed[2]))
 	end
 end)
-if detached then
-	if collectFunction ~= nil then
-		collectFunction.OnInvoke = function()
-			return { done = finished, status = finalStatus, results = finalValues, output = output, state = state }
-		end
-	end
-	if not finished then
-		resultEvent:Fire("detached", output)
-	end
-else
-	task.delay(%.6f, function()
-		if finished then return end
-		finished = true
-		pcall(task.cancel, worker)
-		resultEvent:Fire("timeout", output)
-	end)
+if %s and not finished then
+	resultEvent:Fire("detached", output)
 end
 ]==]):format(
-			if detach ~= nil then "true" else "false",
 			COMMAND_OUTPUT_MESSAGE_BYTE_LIMIT,
 			COMMAND_OUTPUT_ENTRY_LIMIT,
 			COMMAND_OUTPUT_BYTE_LIMIT,
 			code,
-			timeoutSeconds
+			if detach ~= nil then "true" else "false"
 		)
 		local codeStart = string.find(wrapped, "\n" .. code .. "\n\tend, function(message)", 1, true)
 		local _, runnerOffset = string.gsub(string.sub(wrapped, 1, codeStart or 0), "\n", "")
 		setRunnerSource(scriptInstance, wrapped)
-		local deadline = os.clock() + timeoutSeconds + 1
+		local deadline = os.clock() + timeoutSeconds
 		while status == nil and logError == nil and scriptInstance.Parent ~= nil and os.clock() < deadline do
 			task.wait()
 			local ownsSession, ownershipError = pcall(assertOperationOwnership, operationGeneration)
@@ -860,6 +841,14 @@ end
 		end
 		resultConnection:Disconnect()
 		logConnection:Disconnect()
+		local collect = scriptInstance:FindFirstChild("__ReniumCollect")
+		local output = {}
+		if status ~= nil then
+			output = values[1]
+		elseif collect ~= nil and scriptInstance.Enabled then
+			local collected, snapshot = pcall(collect.Invoke, collect)
+			output = if collected then snapshot.output else {}
+		end
 		local ownsOperation, ownershipError = pcall(assertOperationOwnership, operationGeneration)
 		if not ownsOperation then
 			logError = tostring(ownershipError)
@@ -869,7 +858,7 @@ end
 		if detach ~= nil and logError == nil and (status == "ok" or status == "detached") then
 			detachedEntry = {
 				instance = scriptInstance,
-				collect = collectFunction,
+				collect = collect,
 				generation = operationGeneration,
 				context = context,
 				path = path,
@@ -907,7 +896,7 @@ end
 			return {
 				ok = false,
 				error = logError,
-				output = {},
+				output = output,
 				consoleErrors = consoleErrors,
 				runnerOffset = runnerOffset,
 				runner = true,
@@ -918,8 +907,8 @@ end
 		if status == "error" then
 			return {
 				ok = false,
-				error = tostring(values and values[1] or "Luau runner failed"),
-				output = if values and type(values[2]) == "table" then values[2] else {},
+				error = values[2],
+				output = output,
 				consoleErrors = consoleErrors,
 				runnerOffset = runnerOffset,
 				runner = true,
@@ -932,7 +921,7 @@ end
 				ok = true,
 				detached = detach.name,
 				running = true,
-				output = if values and type(values[1]) == "table" then values[1] else {},
+				output = output,
 				runner = true,
 				path = path,
 				context = context,
@@ -944,22 +933,20 @@ end
 				error = ("Luau runner timed out after %.1fs and was stopped"):format(timeoutSeconds),
 				timedOut = true,
 				stopped = true,
-				output = if values and type(values[1]) == "table" then values[1] else {},
+				output = output,
 				runner = true,
 				path = path,
 				context = context,
 			}
 		end
 		local results = {}
-		if values ~= nil then
-			for index = 2, values.n do
-				results[#results + 1] = serializeApiValue(values[index])
-			end
+		for index = 2, values.n do
+			results[#results + 1] = serializeApiValue(values[index])
 		end
 		return {
 			ok = true,
 			results = results,
-			output = if values and type(values[1]) == "table" then values[1] else {},
+			output = output,
 			runner = true,
 			background = not not retained,
 			executionId = executionId,
@@ -4061,7 +4048,7 @@ updateMouse()
 		if code == "" then
 			return { ok = false, error = "Missing Luau code" }
 		end
-		local timeoutSeconds = math.clamp(tonumber(params.timeoutSeconds) or 10, 0.1, 120)
+		local timeoutSeconds = tonumber(params.timeoutSeconds) or 10
 		local backgroundLifetimeSeconds = BridgeValueCodec.decodeNumber(params.backgroundLifetimeSeconds)
 		backgroundLifetimeSeconds = if backgroundLifetimeSeconds
 			then math.clamp(backgroundLifetimeSeconds, 0.1, 610)
