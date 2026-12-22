@@ -757,7 +757,7 @@ impl Server {
             }
         }
         if batch && cancelled.load(Ordering::Relaxed) {
-            self.end_owned(&mut owned, &mut worker, &cwd);
+            self.end_owned(owned, &mut worker, &cwd);
         }
         if !failures.is_empty() || !skipped.is_empty() {
             failed = true;

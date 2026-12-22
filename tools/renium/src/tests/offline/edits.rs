@@ -1904,7 +1904,9 @@ fn pushed_moves_take_the_same_named_sibling_the_store_names() {
     assert_eq!(outcome["destroyed"].as_f64(), Some(1.0), "{outcome}");
     assert_eq!(children_in(&place, "Workspace.Borders"), "Last:third");
     assert_eq!(children_in(&place, "Workspace.Spare"), "Border:first");
+}
 
+fn borders_document() -> SettingsBytecode {
     let mut instances = vec![
         settings_instance("ws", "Workspace", "Workspace", None),
         settings_instance("borders", "Borders", "Folder", Some(0)),
@@ -1913,18 +1915,23 @@ fn pushed_moves_take_the_same_named_sibling_the_store_names() {
         instances.push(settings_instance(id, "Border", "Folder", Some(1)));
     }
     instances.push(settings_instance("spare", "Spare", "Folder", Some(0)));
-    let before = settings_document(instances);
-    let edited = |edit: &dyn Fn(&mut SettingsBytecode)| {
-        let mut after = before.clone();
-        edit(&mut after);
-        crate::settings::instance::order_reparented_instances_last(&mut after, &before);
-        let mut prep = StudioPrep::default();
-        prep.add_store(&before, &after, "Workspace");
-        let place = mock_place();
-        (run_in(&place, &prep.luau()), place, after)
-    };
+    settings_document(instances)
+}
 
-    let (outcome, place, after) = edited(&|after| {
+fn pushed_edit(edit: impl Fn(&mut SettingsBytecode)) -> (Value, mlua::Lua, SettingsBytecode) {
+    let before = borders_document();
+    let mut after = before.clone();
+    edit(&mut after);
+    crate::settings::instance::order_reparented_instances_last(&mut after, &before);
+    let mut prep = crate::bytecode::add_batch::StudioPrep::default();
+    prep.add_store(&before, &after, "Workspace");
+    let place = mock_place();
+    (run_in(&place, &prep.luau()), place, after)
+}
+
+#[test]
+fn a_store_edit_moves_and_renames_the_rows_it_changed() {
+    let (outcome, place, after) = pushed_edit(|after| {
         after.instances[4].parent_index = Some(5);
         after.instances[2].parent_index = Some(5);
         after.instances[3].name = "Mid".to_string();
@@ -1948,15 +1955,18 @@ fn pushed_moves_take_the_same_named_sibling_the_store_names() {
         .collect::<Vec<_>>();
     assert_eq!(under_spare, ["first", "third"]);
 
-    let (outcome, place, _) = edited(&|after| after.instances[1].parent_index = Some(5));
+    let (outcome, place, _) = pushed_edit(|after| after.instances[1].parent_index = Some(5));
     assert_eq!(outcome["moved"].as_f64(), Some(1.0), "{outcome}");
     assert_eq!(children_in(&place, "Workspace"), "Spare:-");
     assert_eq!(
         children_in(&place, "Workspace.Spare.Borders"),
         "Border:first,Border:second,Border:third"
     );
+}
 
-    let (outcome, place, _) = edited(&|after| {
+#[test]
+fn a_store_edit_moves_rows_into_parents_it_creates() {
+    let (outcome, place, _) = pushed_edit(|after| {
         after.instances.extend([
             settings_instance("list", "Borders", "ScrollingFrame", Some(0)),
             settings_instance("inner", "Inner", "Model", Some(6)),
@@ -1986,7 +1996,7 @@ fn pushed_moves_take_the_same_named_sibling_the_store_names() {
         json!("ScrollingFrame")
     );
 
-    let (outcome, place, _) = edited(&|after| {
+    let (outcome, place, _) = pushed_edit(|after| {
         for id in ["empty row", "full row"] {
             let row = settings_instance(id, "Row", "Folder", Some(0));
             after.instances.push(row);
@@ -2001,6 +2011,11 @@ fn pushed_moves_take_the_same_named_sibling_the_store_names() {
         ),
         json!("0,1")
     );
+}
+
+#[test]
+fn a_move_studio_cannot_make_changes_nothing() {
+    use crate::bytecode::add_batch::StudioPrep;
 
     let place = mock_place();
     let nothing_to_move = StudioPrep {
@@ -2083,15 +2098,7 @@ fn a_store_edit_prepares_studio_for_its_own_renames_and_moves_only() {
     use crate::cli::BytecodeSetPropertyArgs;
 
     let fx = Fixture::new("edit-studio-prep");
-    let mut instances = vec![
-        settings_instance("ws", "Workspace", "Workspace", None),
-        settings_instance("borders", "Borders", "Folder", Some(0)),
-    ];
-    for id in ["first", "second", "third"] {
-        instances.push(settings_instance(id, "Border", "Folder", Some(1)));
-    }
-    instances.push(settings_instance("spare", "Spare", "Folder", Some(0)));
-    fx.write_store("Workspace", &settings_document(instances));
+    fx.write_store("Workspace", &borders_document());
     let store = fx.store_arg("Workspace");
     let prep = |edit: &[&str]| {
         let args = [&["bs", "-f", &store], edit].concat();
