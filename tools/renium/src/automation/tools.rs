@@ -716,7 +716,7 @@ pub(super) fn has_script_extension(path: &Path) -> bool {
         .is_some_and(|extension| matches!(extension, "lua" | "luau"))
 }
 
-fn script_files(source: &Path) -> Vec<PathBuf> {
+pub(crate) fn script_files(source: &Path) -> Vec<PathBuf> {
     let mut paths = WalkDir::new(source)
         .follow_links(false)
         .into_iter()
@@ -852,7 +852,7 @@ pub(super) fn read_script(path: &Path, next: &str) -> Result<String, Failure> {
         .map_err(|error| failure(format!("Failed to read {}: {error}", path.display()), next))
 }
 
-pub(super) fn relative(root: &Path, path: &Path) -> String {
+pub(crate) fn relative(root: &Path, path: &Path) -> String {
     path.strip_prefix(root)
         .unwrap_or(path)
         .to_string_lossy()

@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::ffi::OsStr;
 use std::fs;
@@ -15,7 +15,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use walkdir::WalkDir;
 
+use crate::automation::tools::{relative, script_files};
 use crate::cli::{ProjectSourceArgs, SyncWallyPackagesArgs};
+use crate::editor::sync::is_lua_source_class;
 use crate::project::config::{self, LoadedProject, PROJECT_FILE_NAME};
 use crate::project::experience::{find_experience_root, load_experience, resolve_experience_place};
 use crate::system::files::{
@@ -2235,19 +2237,21 @@ pub(crate) fn refresh_agent_instructions(root: &Path) -> Result<()> {
 
 const PROJECT_MAP_FILE: &str = "map.md";
 const PROJECT_MAP_CACHE_FILE: &str = "map-cache.json";
-const PROJECT_MAP_MAX_CHARS: usize = 6000;
+const PROJECT_MAP_MAX_CHARS: usize = 16_000;
+const PROJECT_MAP_INSTANCE_CHARS: usize = 4_000;
 
-/// Writes `RENIUM/map.md`, a compact picture of every store: each service's
-/// instances two levels deep with sibling runs folded (Wall1-8 Part), the
-/// deeper counts, and the common services that have no store yet. Agents read
-/// it instead of spending their first call on `rbx tr`. The map of a
-/// multi-place project sits at its root and has a section per place.
+/// Writes `RENIUM/map.md`: every script file by folder, each service's other
+/// instances two levels deep with sibling runs folded (Wall1-8 Part), and the
+/// common services that have no store yet. Agents read it instead of spending
+/// their first call on `rbx tr`. The map of a multi-place project sits at its
+/// root and has a section per place.
 ///
-/// Each store's line is kept in `.renium/map-cache.json` beside the size and
-/// modification time of the store it came from, so only a store that changed
-/// is decoded again. A line read from a store modified in the moments before
-/// the read is not trusted the next time: a coarse file clock can give a
-/// second write of the same size the same stamp.
+/// The script files are listed anew each time, so one that no store has yet
+/// is there too. Each store's line is kept in `.renium/map-cache.json` beside
+/// the size and modification time of the store it came from, so only a store
+/// that changed is decoded again. A line read from a store modified in the
+/// moments before the read is not trusted the next time: a coarse file clock
+/// can give a second write of the same size the same stamp.
 pub(crate) fn refresh_project_map(root: &Path) -> Result<()> {
     const CLOCK_GRAIN_NANOS: u128 = 2_500_000_000;
     let reading = crate::app::profile::span("project map cache read");
@@ -2262,6 +2266,7 @@ pub(crate) fn refresh_project_map(root: &Path) -> Result<()> {
         ),
         None => (root.to_path_buf(), vec![(None, root.to_path_buf())]),
     };
+    let script_chars = PROJECT_MAP_MAX_CHARS / places.len().max(1);
     let cache_path = root.join(".renium").join(PROJECT_MAP_CACHE_FILE);
     let cached = fs::read(&cache_path)
         .ok()
@@ -2275,6 +2280,7 @@ pub(crate) fn refresh_project_map(root: &Path) -> Result<()> {
     let mut sections = Vec::new();
     for (alias, place) in places {
         let mut lines = Vec::new();
+        let scripts = project_map_script_lines(&project_scripts(&place), script_chars);
         let listing = crate::app::profile::span("project map stores listed");
         let files = crate::project::storage::store_files(&place)?;
         drop(listing);
@@ -2306,7 +2312,10 @@ pub(crate) fn refresh_project_map(root: &Path) -> Result<()> {
                 });
             let (line, settled) = match kept {
                 Some(entry) => (
-                    entry.get("line").and_then(Value::as_str).map(str::to_owned),
+                    entry
+                        .get("instances")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
                     true,
                 ),
                 None => {
@@ -2319,14 +2328,15 @@ pub(crate) fn refresh_project_map(root: &Path) -> Result<()> {
             };
             stores.insert(
                 key,
-                json!({ "stamp": stamp, "line": line, "settled": settled }),
+                json!({ "stamp": stamp, "instances": line, "settled": settled }),
             );
             if let Some(line) = line {
                 lines.push((label, line));
             }
         }
         sections.push(MapSection {
-            place: alias,
+            place: alias.map(|alias| format!("{alias} ({})", relative(&root, &place))),
+            scripts,
             lines,
         });
     }
@@ -2362,8 +2372,104 @@ pub(crate) fn refresh_project_maps(project: Option<&Path>) -> Result<()> {
     outcome
 }
 
-/// One store's line of the map, cut to the length the whole map is cut to;
-/// `None` when the store has no service root.
+fn project_scripts(place: &Path) -> BTreeSet<String> {
+    use crate::project::storage::source_folders;
+    let _span = crate::app::profile::span("project map scripts listed");
+    let place = absolute_path(place);
+    let mut folders = source_folders(&place);
+    if folders.is_empty() {
+        let _ = config::try_load_project(Some(&place), None);
+        folders = source_folders(&place);
+    }
+    folders
+        .iter()
+        .flat_map(|folder| script_files(folder))
+        .map(|file| relative(&place, &file))
+        .collect()
+}
+
+fn project_map_script_lines(scripts: &BTreeSet<String>, mut room: usize) -> Vec<String> {
+    let mut folders = BTreeMap::<&str, Vec<&str>>::new();
+    for script in scripts {
+        let (folder, file) = script.rsplit_once('/').unwrap_or((".", script.as_str()));
+        folders.entry(folder).or_default().push(file);
+    }
+    let mut copies = BTreeMap::<String, usize>::new();
+    let mut listed = Vec::new();
+    for (folder, files) in &folders {
+        let first = first_sibling_folder(folder);
+        if first != *folder && folders.get(first.as_str()) == Some(files) {
+            *copies.entry(first).or_insert(1) += 1;
+        } else {
+            listed.push((*folder, files));
+        }
+    }
+    listed.sort_by_key(|(folder, _)| (folder.contains("/_Index/"), folder.matches('/').count()));
+    let mut lines = BTreeMap::<&str, (String, usize)>::new();
+    for (folder, files) in listed {
+        let count = copies.get(folder).copied().unwrap_or(1);
+        let mut line = format!("- {folder}");
+        if count > 1 {
+            line.push_str(&format!(" x{count}"));
+        }
+        let mut named = 0;
+        for file in files {
+            let separator = if named == 0 { ": " } else { ", " };
+            if line.len() + separator.len() + file.len() > room {
+                break;
+            }
+            line.push_str(separator);
+            line.push_str(file);
+            named += 1;
+        }
+        let left_out = files.len() - named;
+        room = if left_out > 0 { 0 } else { room - line.len() };
+        if named > 0 {
+            lines.insert(folder, (line, left_out));
+        } else {
+            let above = folder
+                .rmatch_indices('/')
+                .map(|(end, _)| &folder[..end])
+                .find(|above| lines.contains_key(above))
+                .unwrap_or_else(|| {
+                    let service = folder.match_indices('/').nth(1);
+                    service.map_or(folder, |(end, _)| &folder[..end])
+                });
+            lines
+                .entry(above)
+                .or_insert_with(|| (format!("- {above}"), 0))
+                .1 += left_out * count;
+        }
+    }
+    lines
+        .into_values()
+        .map(|(line, left_out)| match left_out {
+            0 => line,
+            _ if line.contains(": ") => format!("{line}, +{left_out}"),
+            _ => format!("{line}: +{left_out}"),
+        })
+        .collect()
+}
+
+fn first_sibling_folder(folder: &str) -> String {
+    folder
+        .split('/')
+        .map(|part| match part.rsplit_once('_') {
+            Some((name, number))
+                if !name.is_empty()
+                    && !number.is_empty()
+                    && number.bytes().all(|byte| byte.is_ascii_digit()) =>
+            {
+                name
+            }
+            _ => part,
+        })
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+/// One store's line of the map, without its scripts; `None` when the store
+/// has no service root.
 fn project_map_store_line(store: &Path, service: &str) -> Result<Option<String>> {
     use crate::settings::bytecode::SettingsBytecode;
     use crate::settings::tree::{editor_service_root_index, settings_children_by_parent};
@@ -2373,70 +2479,95 @@ fn project_map_store_line(store: &Path, service: &str) -> Result<Option<String>>
         return Ok(None);
     };
     let children = settings_children_by_parent(&document);
-    fn describe_rec(
+    fn below(
         document: &SettingsBytecode,
         children: &[Vec<usize>],
         index: usize,
         depth: usize,
     ) -> String {
-        let instance = &document.instances[index];
-        let kids = children.get(index).map_or(&[][..], Vec::as_slice);
-        let mut text = format!("{} {}", instance.name, instance.class_name);
-        if kids.is_empty() {
-            return text;
+        let is_script = |index: &usize| is_lua_source_class(&document.instances[*index].class_name);
+        let mut named = Vec::new();
+        for kid in children[index].iter().filter(|_| depth < 2) {
+            if is_script(kid) && children[*kid].iter().all(is_script) {
+                continue;
+            }
+            let instance = &document.instances[*kid];
+            let mut text = format!("{} {}", instance.name, instance.class_name);
+            let inside = below(document, children, *kid, depth + 1);
+            if !inside.is_empty() {
+                text.push_str(&format!("{{{inside}}}"));
+            }
+            named.push(text);
         }
-        if depth >= 2 {
-            text.push_str(&format!("{{+{}}}", kids.len()));
-            return text;
+        let left_out = children[index].len() - named.len();
+        let mut entries = fold_sibling_runs(&named);
+        if left_out > 0 {
+            entries.push(format!("+{left_out}"));
         }
-        let folded = fold_sibling_runs(
-            &kids
-                .iter()
-                .map(|&child| describe_rec(document, children, child, depth + 1))
-                .collect::<Vec<_>>(),
-        );
-        text.push_str(&format!("{{{}}}", folded.join(", ")));
-        text
+        entries.join(", ")
     }
-    let top = children
-        .get(root_index)
-        .map_or(&[][..], Vec::as_slice)
-        .iter()
-        .map(|&child| describe_rec(&document, &children, child, 1))
-        .collect::<Vec<_>>();
     let mut line = format!(
         "- **{service}** ({} instances): {}",
         document.instances.len().saturating_sub(1),
-        if top.is_empty() {
-            "empty".to_string()
-        } else {
-            fold_sibling_runs(&top).join(", ")
-        }
+        below(&document, &children, root_index, 0)
     );
-    if let Some((cut, _)) = line.char_indices().nth(PROJECT_MAP_MAX_CHARS) {
+    if children[root_index].is_empty() {
+        line.push_str("empty");
+    }
+    if let Some((cut, _)) = line.char_indices().nth(PROJECT_MAP_INSTANCE_CHARS) {
         line.truncate(cut);
     }
     rayon::spawn(move || drop((document, children)));
     Ok(Some(line))
 }
 
-/// One place's part of the map: its alias in an experience, and each
-/// store's label with its line.
+/// One place's part of the map: its alias and folder in an experience, its
+/// script lines, and each store's label with its line.
 struct MapSection {
     place: Option<String>,
+    scripts: Vec<String>,
     lines: Vec<(String, String)>,
 }
 
 fn project_map_markdown(sections: &[MapSection]) -> String {
     let mut out = String::from(
-        "# Project map\n\nGenerated by rbx from the stores and refreshed after its commands; names with a shared prefix fold into ranges (Wall1-8). `rbx tr SERVICE PATH --depth N` and `rbx in` show more.\n\n",
+        "# Project map\n\nGenerated by rbx and refreshed after its commands: the script files by folder, then each service's other instances two levels deep. `x3` is that many same-named folders, `Wall1-8` a run of names, `+3` what is left out. `rbx tr SERVICE PATH --depth N` and `rbx in` show more.\n\n",
     );
-    for MapSection { place, lines } in sections {
+    let scripts = sections
+        .iter()
+        .flat_map(|section| &section.scripts)
+        .map(String::len)
+        .sum::<usize>();
+    let widest = widest_map_line(
+        sections
+            .iter()
+            .flat_map(|section| &section.lines)
+            .map(|(_, line)| line.chars().count())
+            .collect(),
+        PROJECT_MAP_INSTANCE_CHARS.min(PROJECT_MAP_MAX_CHARS.saturating_sub(scripts)),
+    );
+    for MapSection {
+        place,
+        scripts,
+        lines,
+    } in sections
+    {
         if let Some(place) = place {
             out.push_str(&format!("## {place}\n\n"));
         }
-        for (_, line) in lines {
+        for line in scripts {
             out.push_str(line);
+            out.push('\n');
+        }
+        for (_, line) in lines {
+            match line.char_indices().nth(widest) {
+                Some((cut, _)) => {
+                    let line = &line[..cut];
+                    out.push_str(line.rsplit_once(", ").map_or(line, |(kept, _)| kept));
+                    out.push_str(", ...");
+                }
+                None => out.push_str(line),
+            }
             out.push('\n');
         }
         let missing = [
@@ -2465,11 +2596,20 @@ fn project_map_markdown(sections: &[MapSection]) -> String {
             out.push('\n');
         }
     }
-    if let Some((cut, _)) = out.char_indices().nth(PROJECT_MAP_MAX_CHARS) {
-        out.truncate(cut);
-        out.push_str("\n... (map cut; `rbx tr` shows the rest)\n");
-    }
     out
+}
+
+fn widest_map_line(mut lengths: Vec<usize>, mut room: usize) -> usize {
+    const SHORTEST: usize = 60;
+    lengths.sort_unstable();
+    for (index, length) in lengths.iter().enumerate() {
+        let share = (room / (lengths.len() - index)).max(SHORTEST);
+        if *length > share {
+            return share;
+        }
+        room = room.saturating_sub(*length);
+    }
+    usize::MAX
 }
 
 /// `Wall1 Part, Wall2 Part, Wall3 Part` becomes `Wall1-3 Part` when the
