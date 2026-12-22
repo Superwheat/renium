@@ -1562,7 +1562,7 @@ def device_simulator(ctx: Context):
         ctx.expect(again.get("alreadyStopped") is True, f"second dev stop: {again.json}")
         _play(ctx)
         try:
-            size = "local s = workspace.CurrentCamera.ViewportSize return { math.floor(s.X), math.floor(s.Y) }"
+            size = "local s = workspace.CurrentCamera.ViewportSize return { math.round(s.X), math.round(s.Y) }"
             swept = ctx.rbx("dev", "set", "iPhone 7", "Samsung Galaxy A06", "--result", size, timeout=120)
             for entry in swept.get("devices") or [{}, {}]:
                 viewport = entry.get("viewport") or {}
@@ -1578,7 +1578,7 @@ def device_simulator(ctx: Context):
 def several_client_screens(ctx: Context):
     """PLAY-134: every client of a several-client test opens with a view a desktop UI fits in; --device,
     dev set, dev set -p N, play -r, --add-players and dev off reach the screen of each client."""
-    size = "local s = workspace.CurrentCamera.ViewportSize return { math.floor(s.X), math.floor(s.Y) }"
+    size = "local s = workspace.CurrentCamera.ViewportSize return { math.round(s.X), math.round(s.Y) }"
 
     def shown(rows):
         rows = rows or []
@@ -1596,7 +1596,7 @@ def several_client_screens(ctx: Context):
         started = ctx.rbx("play", "-r", "--device", "iPhone 7", timeout=300)
         ctx.expect(shown(started.pointer("/device/clients")) == ["iPhone 7", "iPhone 7"], f"-r --device: {started.json}")
         added = ctx.rbx("play", "--add-players", "1", timeout=240)
-        ctx.expect(added.pointer("/device/device/name") == "iPhone 7", f"add-players: {added.json}")
+        ctx.expect(shown(added.pointer("/device/clients")) == ["iPhone 7"] * 3, f"add-players: {added.json}")
         ctx.rbx("play", "--leave", "-p", "3", timeout=120)
         one = ctx.rbx("dev", "set", "Samsung Galaxy A06", "-p", "2", timeout=120)
         ctx.expect(one.pointer("/device/name") == "Samsung Galaxy A06", f"dev set -p 2: {one.json}")
