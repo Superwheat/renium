@@ -1122,15 +1122,31 @@ def report_without_project_or_studio(ctx: Context):
 
 
 def docs_topics(ctx: Context):
-    """LIFE-058: docs prints the README, a guide and a README section, and names the guides for an unknown topic."""
+    """LIFE-058: docs prints the README, a guide, a README section and Roblox's documentation, and names the guides for an unknown topic."""
     readme = ctx.rbx("docs", timeout=60)
     ctx.expect(str(readme.get("text", "")).startswith("# Renium CLI") and "topic" in readme.json, f"docs: {str(readme.json)[:100]}")
     guide = ctx.rbx("docs", "sync", timeout=60)
     ctx.expect(str(guide.get("text", "")).startswith("# Sync") and guide.get("topic") == "sync", f"docs sync: {str(guide.json)[:100]}")
     section = ctx.rbx("docs", "Live Sync", timeout=60)
     ctx.expect(str(section.get("text", "")).startswith("## Live Sync"), f"docs 'Live Sync': {str(section.json)[:100]}")
-    unknown = ctx.rbx("docs", "nosuch", ok=False, timeout=60)
-    ctx.expect_in("No documentation topic matches 'nosuch'. Guides:", unknown.error, "unknown topic lists guides")
+    unknown = ctx.rbx("docs", "nosuch", ok=False, timeout=120)
+    ctx.expect_in("No documentation topic matches 'nosuch'", unknown.error, "unknown topic")
+    ctx.expect_in(". Guides: ", unknown.error, "unknown topic lists guides")
+    for topic, texts in {
+        "Humanoid": ["class Humanoid : Instance", "MoveDirection: Vector3 (Read-only)", "Deprecated: "],
+        "Humanoid.MoveTo": ["Humanoid:MoveTo(location: Vector3", "Doesn't yield. Security: None", "```lua"],
+        "Part.Touched": ["BasePart.Touched("],
+        "UpdateAsync": ["GlobalDataStore:UpdateAsync(", "Yields", "Also: ", "MemoryStoreHashMap:UpdateAsync"],
+        "HumanoidStateType": ["enum HumanoidStateType", "Dead: 15"],
+        "BodyVelocity": ["Deprecated: use `LinearVelocity`"],
+        "fromRGB": ["Color3.fromRGB("],
+        "data stores retry": ["retry", "Other sections:"],
+    }.items():
+        text = str(ctx.rbx("docs", *topic.split(), timeout=120).get("text", ""))
+        for expected in texts:
+            ctx.expect_in(expected, text, f"docs {topic}")
+    miss = ctx.rbx("docs", "Humanoid.MoveToo", ok=False, timeout=60)
+    ctx.expect_in("Humanoid has no member 'MoveToo'. Closest: MoveTo", miss.error, "near miss")
 
 
 def docs_serve(ctx: Context):

@@ -1,6 +1,7 @@
 pub(crate) mod assets;
 pub(crate) mod command;
 mod discovery;
+pub(crate) mod docs;
 pub(crate) mod keys;
 mod paging;
 mod parameters;
