@@ -513,7 +513,9 @@ const RUNNER_TIMEOUT_HINT: &str =
 
 const PROFILER_HINT: &str = "profiling inside runners is blocked; use `rbx perf start --player N` or `rbx perf micro-start`";
 
-const LUAU_ERROR_HINTS: [(&str, &str); 9] = [
+const BOUNDS_HINT: &str = "only a Model has bounds (a part has CFrame and Size); for a Folder add up its parts: `local low, high = Vector3.one * math.huge, -Vector3.one * math.huge for _, part in FOLDER:GetDescendants() do if part:IsA('BasePart') then low, high = low:Min(part.Position - part.Size / 2), high:Max(part.Position + part.Size / 2) end end return (low + high) / 2, high - low`";
+
+const LUAU_ERROR_HINTS: [(&str, &str); 12] = [
     (
         "cannot read 'Source'",
         "a runner cannot read Script.Source; `rbx sr PATH` reads a script and `rbx sg TEXT` searches them",
@@ -534,9 +536,12 @@ const LUAU_ERROR_HINTS: [(&str, &str); 9] = [
         "raise the limit with `rbx l -t SECONDS`",
     ),
     (
-        "is not a valid member of",
-        "`rbx tr SERVICE.PATH` lists an instance's children and `rbx l \"return X.ClassName\"` its class",
+        "lacking capability RobloxScript",
+        "only Roblox's own scripts may use this member, in Edit too, so leave it out; `rbx access read PATH PROPERTY` can read a property",
     ),
+    ("GetBoundingBox is not a valid member of", BOUNDS_HINT),
+    ("GetExtentsSize is not a valid member of", BOUNDS_HINT),
+    ("GetPivot is not a valid member of", BOUNDS_HINT),
     (
         "missing argument #",
         "often a call inside it returned no value, as GetAsync does when nothing is saved; parentheses around that call turn it into nil: `tostring((store:GetAsync(key)))`",
@@ -566,6 +571,25 @@ fn only_profiler_calls_are_sent_to_perf() {
 }
 
 #[test]
+fn a_member_that_cannot_be_read_says_what_to_write_instead() {
+    let failure = |error: &str| {
+        ensure_luau_api_ok(&serde_json::json!({ "ok": false, "error": error }))
+            .unwrap_err()
+            .to_string()
+    };
+    let bounds =
+        failure("Runner:3: GetBoundingBox is not a valid member of Folder \"Workspace.Lobby\"");
+    let code = bounds.split('`').nth(1).unwrap();
+    mlua::Compiler::new().compile(code).unwrap();
+    assert!(code.contains("FOLDER:GetDescendants()"), "{bounds}");
+    let reserved = failure("cannot read 'Technology' (lacking capability RobloxScript)");
+    assert!(reserved.contains("rbx access read"), "{reserved}");
+    let unknown = "Runner:3: Dor is not a valid member of Folder \"Workspace.Lobby\"";
+    assert!(failure(unknown).contains("instance:GetChildren()"));
+    assert!(!failure(&format!("{unknown}; nearest: Door")).contains("Hint"));
+}
+
+#[test]
 fn a_call_that_returned_no_value_is_named_with_what_to_type() {
     let lua = mlua::Lua::new();
     let nothing_saved = lua
@@ -589,7 +613,7 @@ fn a_call_that_returned_no_value_is_named_with_what_to_type() {
     );
 }
 
-fn luau_error_hint(text: &str) -> Option<&'static str> {
+pub(crate) fn luau_error_hint(text: &str) -> Option<&'static str> {
     LUAU_ERROR_HINTS
         .iter()
         .find(|(pattern, _)| text.contains(pattern))
@@ -743,8 +767,18 @@ Studio logged during the run:
             );
             text.push_str(&console);
         }
-        if let Some((_, tail)) = message.split_once("is not a valid member of ")
+        if let Some(hint) = luau_error_hint(&text) {
+            text.push_str(
+                "
+Hint: ",
+            );
+            text.push_str(hint);
+        } else if let Some((_, tail)) = message.split_once("is not a valid member of ")
             && let Some(class) = tail.split_whitespace().next()
+            && !tail
+                .lines()
+                .next()
+                .is_some_and(|line| line.contains("\"; "))
         {
             let command = match result["context"].as_str() {
                 Some("client" | "play-client") => "rbx lc",
@@ -752,12 +786,6 @@ Studio logged during the run:
                 _ => "rbx l --edit",
             };
             text.push_str(&format!("\nHint: Inspect the {class} in this runtime with `{command} 'return instance.ClassName, instance:GetChildren()'`. For optional children use FindFirstChild."));
-        } else if let Some(hint) = luau_error_hint(&text) {
-            text.push_str(
-                "
-Hint: ",
-            );
-            text.push_str(hint);
         }
         return Err(LuauRunFailure {
             message: text,

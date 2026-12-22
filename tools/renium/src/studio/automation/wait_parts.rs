@@ -86,7 +86,7 @@ impl Visitor for Reads {
     }
 }
 
-fn unwrapped(mut expression: &Expression) -> &Expression {
+pub(super) fn unwrapped(mut expression: &Expression) -> &Expression {
     while let Expression::Parentheses {
         expression: inner, ..
     } = expression
@@ -332,6 +332,10 @@ pub(crate) fn condition_client(condition: &str) -> Option<String> {
         )
         .expect("valid PlayerGui pattern")
     });
+    static NUMBER: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"(?:^|[^\w.:])p([1-8])\s*[.:]\s*(?:(?:FindFirst|WaitFor)Child(?:OfClass|WhichIsA)?\(\s*["'])?PlayerGui\b"#)
+            .expect("valid player number pattern")
+    });
     static OWNER: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
             r#"\bPlayers(?:\.|\[\s*["']|:(?:FindFirst|WaitFor)Child\(\s*["'])(\w+)["'\])\s]*[.:]\s*(?:(?:FindFirst|WaitFor)Child(?:OfClass|WhichIsA)?\(\s*["'])?PlayerGui\b"#,
@@ -347,23 +351,28 @@ pub(crate) fn condition_client(condition: &str) -> Option<String> {
     Some(
         OWNER
             .captures(condition)
+            .or_else(|| NUMBER.captures(condition))
             .map(|found| found[1].to_string())
             .filter(|name| name != "LocalPlayer")
             .unwrap_or_else(|| "1".to_string()),
     )
 }
 
-/// The parent's full name and the child's name in a Luau error about a
-/// missing member.
-pub(super) fn missing_member(error: &str) -> Option<(String, String)> {
+/// The parent's class and full name and the child's name in a Luau error about
+/// a missing member.
+pub(super) fn missing_member(error: &str) -> Option<(String, String, String)> {
     let (name, owner) = error.split_once(" is not a valid member of ")?;
-    let (_, path) = owner.split_once('"')?;
+    let (class, path) = owner.split_once('"')?;
     let (path, _) = path.rsplit_once('"')?;
-    Some((path.to_string(), name.rsplit(": ").next()?.to_string()))
+    Some((
+        class.trim().to_string(),
+        path.to_string(),
+        name.rsplit(": ").next()?.to_string(),
+    ))
 }
 
 /// The names a body indexes with the key of an "attempt to index nil" error
-/// and never declares or assigns.
+/// and never declares or assigns. `p2` is no such name: he may still join.
 pub(super) fn undeclared_names(body: &str, error: &str) -> Vec<String> {
     let Some((_, key)) = error.split_once("attempt to index nil with '") else {
         return Vec::new();
@@ -379,10 +388,11 @@ pub(super) fn undeclared_names(body: &str, error: &str) -> Vec<String> {
     })
     .unwrap_or_default();
     names.retain(|name| {
-        Regex::new(&format!(
-            r"\b(?:local|for|function)\b[^=]*\b{name}\b|\b{name}\b\s*(?:=[^=]|,)"
-        ))
-        .is_ok_and(|declared| !declared.is_match(body))
+        !matches!(name.as_bytes(), b"me" | [b'p', b'1'..=b'8'])
+            && Regex::new(&format!(
+                r"\b(?:local|for|function)\b[^=]*\b{name}\b|\b{name}\b\s*(?:=[^=]|,)"
+            ))
+            .is_ok_and(|declared| !declared.is_match(body))
     });
     names
 }
@@ -525,6 +535,8 @@ mod tests {
                 "1",
             ),
             ("game.Players.Ann.PlayerGui.Main.Shop.Visible", "Ann"),
+            ("me.PlayerGui.Main.Shop.Visible", "1"),
+            ("p2.PlayerGui.Main.Shop.Visible", "2"),
             (
                 "game.Players['Ann']:WaitForChild('PlayerGui', 5).Main.Shop.Visible",
                 "Ann",
@@ -561,7 +573,11 @@ mod tests {
             missing(
                 "ServerScriptService.Runner_3:45: Buy Button is not a valid member of Folder \"Workspace.Lobby\""
             ),
-            ("Workspace.Lobby".to_string(), "Buy Button".to_string())
+            (
+                "Folder".to_string(),
+                "Workspace.Lobby".to_string(),
+                "Buy Button".to_string()
+            )
         );
         let names = |body: &str| {
             undeclared_names(body, "Runner:3: attempt to index nil with 'LocalPlayer'")
@@ -575,6 +591,7 @@ mod tests {
             "Players = shared.Players return Players.LocalPlayer",
             "return shared.Players.LocalPlayer",
             "return Players.LocalPlayers",
+            "return p2.LocalPlayer",
         ] {
             assert!(names(body).is_empty(), "{body}");
         }

@@ -13,6 +13,7 @@ local COMMAND_OUTPUT_BYTE_LIMIT = 256 * 1024
 local COMMAND_OUTPUT_MESSAGE_BYTE_LIMIT = 64 * 1024
 local CLIENT_RUNNER_NAME = "__ReniumClientRunner"
 local SERVER_RUNNER_NAME = "__ReniumServerRunner"
+local PLAY_NAMES_NAME = "__ReniumNames"
 local MOUSE_PROBE_NAME = "__ReniumMouseProbe"
 local KEY_OBSERVE_SECONDS = 0.5
 local DRAG_MIN_MOVES = 4
@@ -789,12 +790,29 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 		entry.instance:Destroy()
 	end
 
+	local function declareNames(parent, names, stores)
+		if #names == 0 then
+			return ""
+		end
+		local module = parent:FindFirstChild(PLAY_NAMES_NAME)
+		if module == nil then
+			module = script.Parent.BridgePlayNames:Clone()
+			module.Name = PLAY_NAMES_NAME
+			module.Parent = parent
+		end
+		module:SetAttribute("Stores", stores)
+		local declared = table.concat(names, ", ")
+		return `local __reniumUnnamed, {declared} = require(script.Parent.{PLAY_NAMES_NAME})(\{ "{table.concat(names, '", "')}" }, {declared}) script:SetAttribute("Unnamed", __reniumUnnamed)`
+	end
+
 	local function executeWithRunner(
 		parent,
 		className,
 		baseName,
 		runContext,
 		code,
+		names,
+		stores,
 		timeoutSeconds,
 		context,
 		backgroundLifetimeSeconds,
@@ -879,7 +897,7 @@ collectFunction.OnInvoke = function()
 end
 collectFunction.Parent = script
 task.spawn(function()
-	local packed = table.pack(xpcall(function()
+	local packed = table.pack(xpcall(function() %s
 %s
 	end, function(message)
 		return debug.traceback(tostring(message), 2)
@@ -902,6 +920,7 @@ end
 			COMMAND_OUTPUT_MESSAGE_BYTE_LIMIT,
 			COMMAND_OUTPUT_ENTRY_LIMIT,
 			COMMAND_OUTPUT_BYTE_LIMIT,
+			declareNames(parent, names, stores),
 			code,
 			if detach ~= nil then "true" else "false"
 		)
@@ -928,6 +947,13 @@ end
 		end
 		resultConnection:Disconnect()
 		logConnection:Disconnect()
+		local unnamed = nil
+		if #names > 0 then
+			unnamed = scriptInstance:GetAttribute("Unnamed")
+			if status == "error" then
+				values[2] = string.gsub(values[2], `\n[^\n]*{PLAY_NAMES_NAME}[^\n]*`, "")
+			end
+		end
 		local collect = scriptInstance:FindFirstChild("__ReniumCollect")
 		local output = {}
 		if status ~= nil then
@@ -995,6 +1021,7 @@ end
 			return {
 				ok = false,
 				error = values[2],
+				unnamed = unnamed,
 				output = output,
 				consoleErrors = consoleErrors,
 				runnerOffset = runnerOffset,
@@ -1033,6 +1060,7 @@ end
 		return {
 			ok = true,
 			results = results,
+			unnamed = unnamed,
 			output = output,
 			runner = true,
 			background = not not retained,
@@ -5236,6 +5264,7 @@ updateMouse()
 		local keepAliveSeconds = BridgeValueCodec.decodeNumber(params.keepAliveSeconds)
 		local runnerLifetimeSeconds = backgroundLifetimeSeconds
 			or (if keepAliveSeconds then math.clamp(keepAliveSeconds, 0.1, 610) else nil)
+		local names = params.names or {}
 		local detach = nil
 		if params.detach ~= nil then
 			detach = {
@@ -5263,6 +5292,8 @@ updateMouse()
 				CLIENT_RUNNER_NAME,
 				nil,
 				code,
+				names,
+				params.stores,
 				timeoutSeconds,
 				"client",
 				runnerLifetimeSeconds,
@@ -5278,6 +5309,8 @@ updateMouse()
 				SERVER_RUNNER_NAME,
 				Enum.RunContext.Server,
 				code,
+				names,
+				params.stores,
 				timeoutSeconds,
 				"server",
 				runnerLifetimeSeconds,

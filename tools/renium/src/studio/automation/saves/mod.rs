@@ -136,7 +136,7 @@ pub(super) fn ensure_running(
     }
 }
 
-pub(super) fn report(bridge: &BridgeServer) -> Option<Value> {
+fn session_in_use(bridge: &BridgeServer) -> Option<Arc<Session>> {
     let edit = bridge
         .runtime_pin_for_selector(BridgeTarget::Edit, None)
         .ok()?;
@@ -144,18 +144,28 @@ pub(super) fn report(bridge: &BridgeServer) -> Option<Value> {
         .studio_pid_for_runtime(BridgeTarget::Edit, &edit.runtime_id)
         .ok()?;
     let session = SESSIONS.lock_recover().get(&pid).cloned()?;
+    let watched = session.activity.lock_recover().watched;
+    watched.then_some(session)
+}
+
+/// The data store keys the game has read or written in a Play with separate
+/// saves, as a JSON list of `[store, scope, key, is ordered]`.
+pub(super) fn used_keys(bridge: &BridgeServer) -> Option<String> {
+    Some(json!(session_in_use(bridge)?.copy.used()).to_string())
+}
+
+pub(super) fn report(bridge: &BridgeServer) -> Option<Value> {
+    let session = session_in_use(bridge)?;
     let activity = session.activity.lock_recover();
-    activity.watched.then(|| {
-        let mut report = json!({
-            "separate": true,
-            "startedFrom": activity.started_from,
-            "changedKeys": session.copy.changed(),
-        });
-        if !activity.refused.is_empty() {
-            report["refused"] = json!(activity.refused);
-        }
-        report
-    })
+    let mut report = json!({
+        "separate": true,
+        "startedFrom": activity.started_from,
+        "changedKeys": session.copy.changed(),
+    });
+    if !activity.refused.is_empty() {
+        report["refused"] = json!(activity.refused);
+    }
+    Some(report)
 }
 
 pub(super) struct Hold(Option<Arc<Session>>);

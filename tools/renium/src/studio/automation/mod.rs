@@ -40,6 +40,7 @@ mod input;
 mod microprofiler;
 pub(crate) mod monitor;
 pub(crate) mod network;
+mod play_names;
 pub(crate) mod property_access;
 mod recording;
 #[cfg(windows)]
@@ -151,7 +152,7 @@ pub(crate) fn execute_luau_command(mut args: ExecuteLuauArgs) -> Result<()> {
         Err(error) if text => {
             let error = format!("{error:#}");
             crate::app::output::write_stderr(format_args!("error: {error}"));
-            // The read that would follow a missing member comes with it.
+            // A child a script removed, or one not replicated, is still saved.
             if let Some(holds) = crate::bytecode::saved_children_line(&error) {
                 crate::app::output::write_stderr(format_args!("{holds}"));
             }
@@ -624,9 +625,11 @@ fn call_execute_luau(
     timeout: f64,
     response_padding: f64,
 ) -> Result<Value> {
+    let mut request = luau_request(code, chunk_name, target, timeout)?;
+    play_names::add_play_names(&mut request, target, bridge);
     bridge.call_for_selector_with_timeout(
         "executeLuau",
-        luau_request(code, chunk_name, target, timeout)?,
+        request,
         target,
         player,
         Some(Duration::from_secs_f64(timeout + response_padding)),
@@ -742,13 +745,22 @@ pub(crate) fn run_limit(seconds: f64) -> Result<f64> {
     Ok(seconds)
 }
 
+/// How long one `stand`, `change` or `char` of a Play chunk may take when it
+/// waits for a respawn or for a value that does not change.
+const PLAY_STEP_SECONDS: f64 = 7.0;
+
 /// The run limit when `-t` is not given: it grows to cover the waits written
 /// into the code, so a probe with `task.wait(25)`, `WaitForChild(name, 15)`
 /// or a loop bounded by `os.clock() - started < 40` is not stopped at 10 s.
 fn default_luau_run_timeout(code: &str) -> f64 {
+    static STEP: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?:^|[^\w.:])(?:char|root|hum|stand|change|till)\s*\(")
+            .expect("valid step pattern")
+    });
     let code = luau_without_strings_and_comments(code);
     let code = code.as_str();
-    let sleeps = literal_sleep_seconds(code);
+    let sleeps =
+        literal_sleep_seconds(code) + STEP.find_iter(code).count() as f64 * PLAY_STEP_SECONDS;
     if waits_in_a_loop(code) {
         return (sleeps + DEFAULT_LUAU_TIMEOUT_SECONDS)
             .clamp(LUAU_LOOP_TIMEOUT_SECONDS, MAX_RUN_SECONDS);
@@ -802,14 +814,16 @@ const LUAU_SLEEP_MARGIN_SECONDS: f64 = 5.0;
 
 /// Seconds the code may wait by its own number literals: `wait(N)` and
 /// `task.wait(N)`, the timeout of `WaitForChild(name, N)` (the name is a
-/// blanked string here), and a deadline against a clock, `os.clock() - t < N`
-/// or `os.clock() + N`. A literal no run can last, as in
+/// blanked string here), the limit of `till(function() ... end, N)` and
+/// `change`, and a deadline against a clock, `os.clock() - t < N` or
+/// `os.clock() + N`. A literal no run can last, as in
 /// `WaitForChild(name, 9e9)`, means no deadline and adds nothing.
 fn literal_sleep_seconds(code: &str) -> f64 {
     const NUMBER: &str = r"((?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)";
     const CLOCK: &str = r"\b(?:os\.clock|os\.time|tick|time)\s*\(\s*\)";
-    static WAITS: std::sync::LazyLock<[regex::Regex; 4]> = std::sync::LazyLock::new(|| {
+    static WAITS: std::sync::LazyLock<[regex::Regex; 5]> = std::sync::LazyLock::new(|| {
         [
+            format!(r"\bend\s*,\s*{NUMBER}\s*\)"),
             format!(r"\bwait\s*\(\s*{NUMBER}\s*\)"),
             format!(r"\bWaitForChild\s*\([^(),]*,\s*{NUMBER}\s*\)"),
             format!(r"{CLOCK}\s*-\s*[\w.]+\s*<=?\s*{NUMBER}"),
@@ -931,18 +945,18 @@ pub(crate) fn execute_luau_result(args: ExecuteLuauArgs, bridge: &BridgeServer) 
     } else {
         bail!("Missing Luau code. Use -e <code> or -f <file>.");
     };
-    let code = if args.arg.is_empty() {
-        written.clone()
-    } else {
-        // Checked as written, so a syntax error names the caller's own lines.
-        validate_luau_syntax(&written)?;
-        luau_with_arguments(&written, &args.arg)?
-    };
+    // Checked as written, so a syntax error names the caller's own lines.
+    validate_luau_syntax(&written)?;
+    let mut code = play_names::keeps_good_values(written.clone());
+    if !args.arg.is_empty() {
+        code = luau_with_arguments(&code, &args.arg)?;
+    }
     let timeout = args
         .timeout
         .unwrap_or(DEFAULT_LUAU_TIMEOUT_SECONDS)
         .max(0.1);
-    let request = user_luau_request(&code, target, timeout, &args.runner)?;
+    let mut request = user_luau_request(&code, target, timeout, &args.runner)?;
+    play_names::add_play_names(&mut request, target, bridge);
     let kept = request.get("keepAliveSeconds").is_some();
     let mut result = bridge.call_for_selector_with_timeout(
         "executeLuau",
@@ -962,6 +976,7 @@ pub(crate) fn execute_luau_result(args: ExecuteLuauArgs, bridge: &BridgeServer) 
     if let Some(file) = args.file.as_deref() {
         locate_luau_error(&mut result, file, &written);
     }
+    play_names::Explainer::new(bridge, target, player).explain_run(&mut result);
     ensure_luau_ok_in_context(&result, player, Some(&code))?;
     if args.runner.detach.is_some() && result.get("detached").is_none() {
         bail!("The Studio plugin predates detached runners; run rbx setup and restart Studio");
@@ -2004,6 +2019,15 @@ fn take_play_consoles(result: &mut Value) -> Vec<String> {
     lines
 }
 
+/// What a chunk returned, as one value: several of them are a list.
+pub(crate) fn returned_value(run: &Value) -> Value {
+    match run["results"].as_array().map(Vec::as_slice) {
+        Some([value]) => value.clone(),
+        Some(values @ [_, ..]) => json!(values),
+        _ => Value::Null,
+    }
+}
+
 /// Evaluates `--result` or `--client-result` once the waits hold, on the
 /// server or on the first client, for up to `timeout` seconds; the value, or
 /// `{ "error" }` with what to do about the failed chunk.
@@ -2014,12 +2038,7 @@ fn evaluate_after_wait(code: &str, side: &str, timeout: f64, args: &StartStopPla
     };
     let parameters = result_chunk_parameters(&code, side, timeout, args);
     match daemon_control_request(op::LUAU, None, parameters, false) {
-        Ok(run) => run
-            .get("results")
-            .and_then(Value::as_array)
-            .and_then(|results| results.first())
-            .cloned()
-            .unwrap_or(Value::Null),
+        Ok(run) => returned_value(&run),
         Err(error) => json!({
             "error": crate::app::output::failed_play_result_error(
                 &format!("{error:#}"),
@@ -5113,10 +5132,9 @@ fn wait_probe_code(
 ) -> String {
     let met = match result_body {
         Some(result_body) => format!(
-            "\t\t\tlocal resultOk, result = pcall(function()\n\
+            "\t\t\treturn true, (type(value) == 'table' and game:GetService('HttpService'):JSONEncode(value) or tostring(value)), pcall(function()\n\
              {result_body}\n\
-             \t\t\tend)\n\
-             \t\t\treturn true, (type(value) == 'table' and game:GetService('HttpService'):JSONEncode(value) or tostring(value)), resultOk, result"
+             \t\t\tend)"
         ),
         None => "\t\t\treturn true, (type(value) == 'table' and game:GetService('HttpService'):JSONEncode(value) or tostring(value))".to_string(),
     };
@@ -5160,7 +5178,7 @@ fn met_condition_result(args: &WaitUntilArgs, outcome: &LuauTaskOutcome, elapsed
     if args.result.is_none() {
         return record;
     }
-    let observed = outcome.results.get(3).cloned().unwrap_or(Value::Null);
+    let observed = returned_value(&json!({ "results": outcome.results.get(3..) }));
     if outcome.results.get(2).and_then(Value::as_bool) == Some(true) {
         record["result"] = observed;
     } else {
@@ -5229,9 +5247,14 @@ pub(crate) fn wait_until_result(args: &WaitUntilArgs, bridge: &BridgeServer) -> 
     } else {
         wait_condition_body(&args.condition)?
     };
-    let result_body = args.result.as_deref().map(wait_result_body).transpose()?;
+    let result_body = args
+        .result
+        .as_deref()
+        .map(|result| wait_result_body(result).map(play_names::keeps_good_values))
+        .transpose()?;
     let settles = target == BridgeTarget::Client && result_body.is_some() && !args.screen.no_settle;
     let in_probe = result_body.as_deref().filter(|_| !settles && !on_screen);
+    let mut explainer = play_names::Explainer::new(bridge, target, player);
     let timeout = args.timeout.max(0.1);
     let polled = args
         .slice
@@ -5273,10 +5296,13 @@ pub(crate) fn wait_until_result(args: &WaitUntilArgs, bridge: &BridgeServer) -> 
             if in_probe.is_none()
                 && let Some(body) = &result_body
             {
-                let read = read_result(body)?;
-                outcome.results.extend([json!(read.success), read.detail]);
+                outcome.results.truncate(2);
+                outcome.results.extend(read_result(body)?.results);
             }
             let mut record = met_condition_result(args, &outcome, waited);
+            if let Some(result) = record.get_mut("result") {
+                explainer.explain_fields(result);
+            }
             if let Some(screen) = screen {
                 add_screen(&mut record, screen, &args.screen);
             }
@@ -5312,7 +5338,11 @@ pub(crate) fn wait_until_result(args: &WaitUntilArgs, bridge: &BridgeServer) -> 
             }
         }
         let result = result_body.as_deref().map(|body| match read_result(body) {
-            Ok(read) if read.success => read.detail,
+            Ok(read) if read.success => {
+                let mut value = returned_value(&json!({ "results": read.results.get(1..) }));
+                explainer.explain_fields(&mut value);
+                value
+            }
             Ok(read) => json!({ "error": read.detail }),
             Err(error) => json!({ "error": format!("{error:#}") }),
         });
@@ -5503,7 +5533,7 @@ fn explain_error(
         {
             return (
                 Some(format!(
-                    "`{name}` is not defined; read a service with game:GetService"
+                    "`{name}` is not defined, and in Play no ModuleScript has that name; read a service with game:GetService"
                 )),
                 true,
             );
@@ -5515,7 +5545,7 @@ fn explain_error(
             true,
         );
     }
-    let Some((parent, name)) = wait_parts::missing_member(error) else {
+    let Some((_, parent, name)) = wait_parts::missing_member(error) else {
         return (None, false);
     };
     if name.ends_with(']') {
@@ -5596,7 +5626,7 @@ fn explain_missing(
 /// once the condition holds, so with one the runner may use what is left of
 /// the wait's timeout (`remaining`).
 fn wait_probe_run_limit(slice: f64, remaining: f64, has_result: bool) -> f64 {
-    let polled = slice + WAIT_PROBE_OVERRUN_SECONDS + 1.0;
+    let polled = slice + WAIT_PROBE_OVERRUN_SECONDS + FIRST_PLAYER_SECONDS + 1.0;
     if has_result {
         remaining.max(polled)
     } else {
@@ -5637,6 +5667,8 @@ fn wait_timed_out_result(
 const WAIT_PROBE_SLICE_SECONDS: f64 = 5.0;
 /// How long a check that yields may go on past the end of its slice.
 const WAIT_PROBE_OVERRUN_SECONDS: f64 = 4.0;
+/// How long a chunk that names `me` waits for the first player to join.
+const FIRST_PLAYER_SECONDS: f64 = 5.0;
 
 struct LuauTaskOutcome {
     success: bool,
@@ -6912,6 +6944,9 @@ mod play_state_tests {
     #[test]
     fn limits_past_two_minutes_are_kept_whole() {
         assert_eq!(default_luau_run_timeout("task.wait(150) return 1"), 160.0);
+        let won = "return till(function() return Round.over end, 45)";
+        assert!(default_luau_run_timeout(won) > 50.0);
+        assert!(default_luau_run_timeout("stand(me, a) stand(me, b)") >= 24.0);
         assert_eq!(
             default_luau_run_timeout("for _ = 1, 3 do task.wait(200) end"),
             210.0
@@ -7841,6 +7876,75 @@ mod wait_condition_tests {
     }
 
     #[test]
+    fn a_wait_finds_names_and_keeps_every_value_of_its_result() {
+        let bridge = play_session(|_, request| {
+            let code = request["code"].as_str().unwrap();
+            let results = if code.contains("local at = game") {
+                assert!(request["names"].is_null(), "{request}");
+                json!([true, ["Door", "Window"]])
+            } else {
+                assert_eq!(request["names"], json!(["DataService", "me"]));
+                json!([true, "4", true, 4, {
+                    "door": "error: __ReniumClientRunner_3:12: Dor is not a valid member of Folder \"Workspace.Lobby\"",
+                    "fine": "error: kept as the game wrote it",
+                }])
+            };
+            json!({ "ok": true, "results": results })
+        });
+        let met = client_wait(
+            &bridge,
+            "DataService.get(me) > 3",
+            "-t 1 --no-settle --result return\tDataService.get(me),{door=workspace.Lobby.Dor}",
+        );
+        assert_eq!(met["ok"], true, "{met}");
+        assert_eq!(met["result"][0], 4);
+        assert_eq!(
+            met["result"][1]["door"],
+            "error: Dor is not a valid member of Folder \"Workspace.Lobby\"; nearest: Door"
+        );
+        assert_eq!(met["result"][1]["fine"], "error: kept as the game wrote it");
+    }
+
+    #[test]
+    fn a_failed_chunk_says_what_it_could_have_meant() {
+        use crate::studio::bridge::{bind_request_edit_runtime, bind_request_play_runtime};
+        let bridge = play_session(|_, request| {
+            assert!(
+                request["code"]
+                    .as_str()
+                    .unwrap()
+                    .contains("local at = game")
+            );
+            json!({ "ok": true, "results": [true, ["Map", "Spawns"]] })
+        });
+        let _edit = bind_request_edit_runtime("edit");
+        let _play = bind_request_play_runtime(BridgeTarget::Server, None, "server");
+        let explained = |mut run: Value| {
+            play_names::Explainer::new(&bridge, BridgeTarget::Server, None).explain_run(&mut run);
+            assert!(run["unnamed"].is_null());
+            run["error"].as_str().unwrap().to_string()
+        };
+        let member = "Runner:3: Vault is not a valid member of Folder \"Workspace.Lobby\"";
+        assert_eq!(
+            explained(json!({ "ok": false, "error": format!("{member}\nstack") })),
+            format!("{member}; it has Map, Spawns\nstack")
+        );
+        let unnamed = "Coins is nil: no local, global or ModuleScript here has that name";
+        assert_eq!(
+            explained(json!({
+                "ok": false,
+                "error": "Runner:3: attempt to index nil with 'get'",
+                "unnamed": unnamed,
+            })),
+            format!("Runner:3: attempt to index nil with 'get'; {unnamed}")
+        );
+        assert_eq!(
+            explained(json!({ "ok": false, "error": "Runner:3: no coins", "unnamed": unnamed })),
+            "Runner:3: no coins"
+        );
+    }
+
+    #[test]
     fn only_an_error_that_cannot_go_away_ends_a_wait_early() {
         use std::sync::Arc;
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -8045,7 +8149,7 @@ mod wait_condition_tests {
         let plain = wait_probe_code("return (ready\n)", None, 100.0, 0.25, false);
         validate_luau_syntax(&plain).unwrap();
         assert!(plain.contains("return true, (type(value) == 'table' and game:GetService('HttpService'):JSONEncode(value) or tostring(value))"));
-        assert!(!plain.contains("resultOk"));
+        assert_eq!(plain.matches("pcall(function()").count(), 1);
 
         let typed = wait_probe_code(
             "return (ready\n)",
@@ -8060,8 +8164,7 @@ mod wait_condition_tests {
             .find("return (shared.RoundHandler:Snapshot()")
             .unwrap();
         assert!(condition < observation);
-        assert!(typed.contains("local resultOk, result = pcall(function()"));
-        assert!(typed.contains("return true, (type(value) == 'table' and game:GetService('HttpService'):JSONEncode(value) or tostring(value)), resultOk, result"));
+        assert!(typed.contains("return true, (type(value) == 'table' and game:GetService('HttpService'):JSONEncode(value) or tostring(value)), pcall(function()"));
     }
 }
 
