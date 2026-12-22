@@ -570,17 +570,10 @@ impl Server {
             .into_iter()
             .enumerate()
             .map(|(index, (args, stdin))| {
-                let mut args = with_step_place(&args, arguments.place.as_deref());
-                if let Some(mode) = &arguments.output_mode
-                    && !args
-                        .iter()
-                        .any(|a| a == "--output-mode" || a.starts_with("--output-mode="))
-                {
-                    args.insert(0, format!("--output-mode={mode}"));
-                }
+                let args = with_step_place(&args, arguments.place.as_deref());
                 Queued {
                     number: index + 1,
-                    args,
+                    args: with_output_mode(args, arguments.output_mode.as_deref()),
                     stdin: stdin.or_else(|| arguments.stdin.clone()),
                     cwd: cwd.clone(),
                 }
@@ -595,27 +588,15 @@ impl Server {
         if steps.is_empty() {
             return Err((INVALID_PARAMS, usage.into()));
         }
-        let mut content = Vec::new();
         let mut worker = None;
         let refused = self.refused(&mut worker, &steps, cancelled);
         if !refused.is_empty() {
             if let Some(worker) = worker {
                 self.return_worker(worker);
             }
-            let mut gaps = Vec::new();
-            for (index, error) in refused {
-                let at = index - gaps.len();
-                let number = steps.remove(at).number;
-                content.push(text_content(format!("step {number}: {error}")));
-                gaps.push((at, number));
-            }
-            let mut verdict = "Nothing ran".to_string();
-            if !steps.is_empty() {
-                verdict.push_str(&self.stopped.keep(options, steps, gaps));
-            }
-            content.push(text_content(verdict));
-            return Ok(self.replies.finish(content, Vec::new(), true));
+            return Ok(self.refusal(options, steps, refused));
         }
+        let mut content = Vec::new();
         let mut failed = false;
         let mut failures = Vec::new();
         let mut skipped = Vec::new();
@@ -730,23 +711,49 @@ impl Server {
         {
             content.push(text_content("Wait for readiness with wait --server EXPR --result EXPR, wait -p 1 EXPR --shot or inp wait-for PATH 5s --shot.".into()));
         }
-        if let Some(notice) = crate::app::update::take_mcp_update_notice() {
-            let version = self.run_step_subprocess(&["--version".into()], None, &cwd, cancelled);
-            let installed = version.text.split_whitespace().nth(1).unwrap_or_default();
-            if !version.failed && semver::Version::parse(installed).is_ok() {
-                if let Some(reload) = reload_notice(
-                    crate::app::build::VERSION,
-                    worker_version.as_deref(),
-                    installed,
-                ) {
-                    self.shutdown_workers();
-                    content.push(text_content(reload));
-                } else {
-                    content.push(text_content(notice));
-                }
-            }
-        }
+        content.extend(self.update_notice(&cwd, cancelled, worker_version.as_deref()));
         Ok(self.replies.finish(content, images, failed))
+    }
+
+    fn update_notice(
+        &self,
+        cwd: &Path,
+        cancelled: &AtomicBool,
+        worker_version: Option<&str>,
+    ) -> Option<Value> {
+        let notice = crate::app::update::take_mcp_update_notice()?;
+        let version = self.run_step_subprocess(&["--version".into()], None, cwd, cancelled);
+        let installed = version.text.split_whitespace().nth(1).unwrap_or_default();
+        if version.failed || semver::Version::parse(installed).is_err() {
+            return None;
+        }
+        let reload = reload_notice(crate::app::build::VERSION, worker_version, installed);
+        if reload.is_some() {
+            self.shutdown_workers();
+        }
+        Some(text_content(reload.unwrap_or(notice)))
+    }
+
+    fn refusal(
+        &self,
+        options: Map<String, Value>,
+        mut steps: Vec<Queued>,
+        refused: Vec<(usize, String)>,
+    ) -> Value {
+        let mut content = Vec::new();
+        let mut gaps = Vec::new();
+        for (index, error) in refused {
+            let at = index - gaps.len();
+            let number = steps.remove(at).number;
+            content.push(text_content(format!("step {number}: {error}")));
+            gaps.push((at, number));
+        }
+        let mut verdict = "Nothing ran".to_string();
+        if !steps.is_empty() {
+            verdict.push_str(&self.stopped.keep(options, steps, gaps));
+        }
+        content.push(text_content(verdict));
+        self.replies.finish(content, Vec::new(), true)
     }
 
     fn refused(
@@ -1189,6 +1196,17 @@ fn send(message: &Value) {
     let _ = stdout
         .write_all(line.as_bytes())
         .and_then(|()| stdout.flush());
+}
+
+fn with_output_mode(mut args: Vec<String>, mode: Option<&str>) -> Vec<String> {
+    if let Some(mode) = mode
+        && !args
+            .iter()
+            .any(|a| a == "--output-mode" || a.starts_with("--output-mode="))
+    {
+        args.insert(0, format!("--output-mode={mode}"));
+    }
+    args
 }
 
 fn with_step_place(args: &[String], place: Option<&str>) -> Vec<String> {

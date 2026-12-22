@@ -5359,7 +5359,7 @@ pub(crate) fn wait_until_result(args: &WaitUntilArgs, bridge: &BridgeServer) -> 
         let failing = outcome.results.get(2) == Some(&Value::Bool(true));
         let timed_out = waited >= timeout;
         let mut lasting = None;
-        if !timed_out && !(args.strict && failing) {
+        if !(timed_out || args.strict && failing) {
             if failing && !args.tolerant && waited >= next_look {
                 next_look = waited * 2.0;
                 let (reason, lasts) = explain_error(bridge, target, player, &body, detail, waited);
