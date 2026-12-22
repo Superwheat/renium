@@ -164,10 +164,6 @@ pub(super) const COMMAND_EXAMPLES: &[(&str, &str)] = &[
         "Examples:\n  rbx sr src/ServerScriptService/Main.server.luau\n  rbx sr src/ServerScriptService/Main.server.luau --outline\n  rbx sr Main:onPlayerAdded,onPlayerRemoving\n  rbx sr ServerScriptService.Main:1-40 src/ReplicatedStorage/Config.luau:120-\n  rbx sr Main:1-40 Config --all",
     ),
     (
-        "how",
-        "Prints code first, then what it reads (reads), its callers (called by), the other end of its remotes and signals (other end), and the project functions it calls (calls). (not certain) marks a place only a name leads to.\n\nExamples:\n  rbx how buyPet\n  rbx how Shop:buyPet BuyRemote\n  rbx how Shop:120\n  rbx how WalkSpeed --more",
-    ),
-    (
         "play",
         "Examples:\n  rbx play\n  rbx play -x\n  rbx play -s --until \"shared.RoundHandler ~= nil\" --result \"shared.RoundHandler:Snapshot()\"",
     ),

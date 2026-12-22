@@ -22,6 +22,7 @@ local PARENTS = {
 	Part = { "BasePart", "PVInstance" },
 	MeshPart = { "BasePart", "PVInstance" },
 	SpawnLocation = { "BasePart", "PVInstance" },
+	Shirt = { "Clothing" },
 	Model = { "PVInstance" },
 	Frame = { "GuiObject" },
 	TextLabel = { "GuiObject" },
@@ -98,6 +99,13 @@ function Fake:FindFirstAncestorOfClass(class)
 	end
 	return parent
 end
+function Fake:GetExtentsSize()
+	local low, high = Vector3.one * math.huge, Vector3.one * -math.huge
+	for _, part in self:QueryDescendants("BasePart") do
+		low, high = low:Min(part.CFrame.Position - part.Size / 2), high:Max(part.CFrame.Position + part.Size / 2)
+	end
+	return high - low
+end
 function Fake:GetPivot()
 	return self.CFrame or if self.children[1] then self.children[1].CFrame else CFrame.new()
 end
@@ -128,8 +136,9 @@ end
 
 local Workspace = new("Workspace", nil)
 Workspace.DescendantAdded = signal()
-Workspace.Terrain = { ReadVoxels = function()
-	return nil, { { { 0 } } }
+local voxel = { Enum.Material.Air, 0 }
+Workspace.Terrain = { ClassName = "Terrain", Name = "Terrain", Parent = Workspace, ReadVoxels = function()
+	return { { { voxel[1] } } }, { { { voxel[2] } } }
 end }
 
 local function solid(filter)
@@ -188,8 +197,8 @@ function Workspace.GetPartBoundsInBox(_, box, size, params)
 	return found
 end
 
-local Players = new("Players", nil)
-local Run = { running = false, RenderStepped = signal(), Heartbeat = signal() }
+local Players = new("Players", nil, { GetPlayerFromCharacter = function() end })
+local Run = { running = false, RenderStepped = signal(), PreAnimation = signal(), Heartbeat = signal() }
 function Run.IsRunning()
 	return Run.running
 end
@@ -212,6 +221,7 @@ local function frame()
 	end
 	table.clear(deferred)
 	local drawn = Workspace.CurrentCamera and Workspace.CurrentCamera.CFrame
+	Run.PreAnimation.fire()
 	Run.Heartbeat.fire()
 	return drawn
 end
@@ -375,6 +385,15 @@ guard:FindFirstChild("Legs").Name = "Left Leg"
 part(guard, "Sword", Vector3.new(-78.5, 2, 0), Vector3.new(0.2, 5, 0.2))
 expect("a guard whose sword reaches into the ground", guard, "")
 expect("a coin over the ground", part(Workspace, "Coin", Vector3.new(130, 2, 100), Vector3.new(1, 1, 0.2)), "")
+expect("a gem that hovers to be picked up", part(Workspace, "Gem", Vector3.new(135, 2.5, 100), Vector3.new(3, 3, 3)), "")
+local ninja = dummy("Ninja", Vector3.new(-60, 0, 0), 180, Color3.new())
+new("Shirt", ninja)
+expect("a black skin under clothes", ninja, "")
+voxel = { Enum.Material.Water, 1 }
+expect("a fish in the water", part(Workspace, "Fish", Vector3.new(140, 30, 140), Vector3.new(1, 1, 3), { CanCollide = false }), "")
+voxel = { Enum.Material.Grass, 1 }
+expect("a chest in the hill", part(Workspace, "Chest", Vector3.new(140, 30, 150), Vector3.new(3, 2, 2), { CanCollide = false }), "Workspace.Chest: is completely inside Workspace.Terrain, nobody can see it")
+voxel = { Enum.Material.Air, 0 }
 expect("a cloud", part(Workspace, "Cloud", Vector3.new(130, 80, 100), Vector3.new(30, 8, 30)), "")
 local shelf = part(Workspace, "Wall", Vector3.new(150, 10, 100), Vector3.new(20, 20, 2))
 expect("a sign on a wall", part(Workspace, "Sign", Vector3.new(150, 3, 98.5), Vector3.new(4, 3, 1)), "")
@@ -398,6 +417,13 @@ for _, piece in Workspace:FindFirstChild("High").children do
 end
 expect("added and moved models", nil, "Workspace.Fresh: stands 1.0 studs deep in Workspace.Baseplate\nWorkspace.High: floats 1.5 studs above Workspace.Baseplate")
 expect("told once", nil, "")
+local village = new("Model", Workspace, { Name = "Village" })
+part(village, "Floor", Vector3.new(-150, 0.5, -100), Vector3.new(120, 1, 120))
+part(village, "Lantern", Vector3.new(-150, 7, -100), Vector3.new(1, 10, 1))
+for _, piece in { village, unpack(village.children) } do
+	Workspace.DescendantAdded.fire(piece)
+end
+expect("a lantern in a village built in one go", nil, "Workspace.Village.Lantern: floats 1.0 studs above Workspace.Village.Floor")
 for index = 1, 2100 do
 	Workspace.DescendantAdded.fire(new("Part", nil, {}))
 end
@@ -464,6 +490,14 @@ assert(nested.ok and nested.lookAt == "Workspace.Map.Crate" and nested.fov == 30
 assert(view.release() == 1 and eye.FieldOfView == 70)
 
 Run.running = true
+eye.CFrame = CFrame.new(0, 10, -300)
+local beast = dummy("Beast", Vector3.new(0, -1.5, -240), 180)
+expect("a rig of its own kind, whose box may reach lower than what is drawn", nil, "")
+expect("the same one asked about", beast, "Workspace.Beast: stands 1.5 studs deep in Workspace.Baseplate")
+beast:FindFirstChild("Legs").Name = "Left Leg"
+expect("a character whose feet are known", nil, "Workspace.Beast: stands 1.5 studs deep in Workspace.Baseplate")
+table.remove(Workspace.children, table.find(Workspace.children, beast))
+eye.CFrame = CFrame.new(1, 2, 3)
 local gui = new("PlayerGui", new("Player", Players), {})
 Players.LocalPlayer = Players.children[1]
 Players.LocalPlayer.PlayerGui = gui

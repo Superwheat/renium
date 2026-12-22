@@ -100,7 +100,6 @@ pub(crate) fn step_kind(args: &[String]) -> StepKind {
         | Commands::ScriptSearch(_)
         | Commands::ScriptGrep(_)
         | Commands::ScriptRead(_)
-        | Commands::How(_)
         | Commands::Find(_)
         | Commands::Tree(_)
         | Commands::Inspect(_)

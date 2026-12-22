@@ -349,6 +349,21 @@ local good = {
 		{ "Jump", 740, 280, 90, 90, button({ art = 1 }) },
 		{ "Shop", 180, 10, 90, 40, button({ text = "Shop" }) },
 	} },
+	{ "a panel and a button on pictures made to be stretched", PC, {
+		{
+			"Shop", 600, 300, 700, 300, nil,
+			{ "Paper", 0, 0, 700, 300, { art = 1, stretch = true, ratio = 1 } },
+			{ "Title", 150, 20, 400, 40, { text = "SEASON SHOP", tw = 390, size = 36 } },
+			{ "Buy", 250, 220, 200, 60, { art = 1, press = true, stretch = true, ratio = 2 }, { "Text", 0, 0, 200, 60, { text = "BUY NOW", tw = 120 } } },
+		},
+	} },
+	{ "rows scrolled out of a list, over the text below it", PC, {
+		{
+			"Shop", 600, 300, 500, 400, PANEL,
+			{ "List", 0, 0, 500, 300, { clips = true, reach = { x = 600, y = 300, w = 500, h = 600 } }, { "Late", 0, 330, 130, 40, button({ z = 9 }) }, { "Later", 60, 350, 130, 40, button({ z = 9 }) } },
+			{ "Note", 0, 335, 500, 30, { text = "Restocks every hour", tw = 220, ax = 0 } },
+		},
+	} },
 	{ "a button that grows from its middle", PC, {
 		{ "Shop", 32, 497, 176, 66, button({ anchor = { 0.5, 0.5 }, rest = { x = 40, y = 500, w = 160, h = 60 } }) },
 	} },

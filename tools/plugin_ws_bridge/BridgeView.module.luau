@@ -2,6 +2,7 @@ local BridgeView = {}
 
 local MARGIN = 1.15
 local NEAREST = 2
+local LONGEST = 75
 local AROUND = { 25, -25, 60, -60, 0, 120, -120, 155, -155 }
 local STANDING = { 15, 35, 60 }
 local FLAT = { 40, 65, 15 }
@@ -133,8 +134,9 @@ function BridgeView.create(context)
 		end
 	end
 
-	-- In Play the game keeps its camera: ours is there only while a frame is
-	-- drawn, so neither the player's controls nor a camera script notices.
+	-- In Play the game keeps its camera: ours is there only from the end of
+	-- PreRender to PreAnimation, while the frame is drawn, so neither the
+	-- player's controls nor a camera script notices.
 	local function lend(view, camera, goal)
 		local own, mine
 		local function take()
@@ -164,7 +166,7 @@ function BridgeView.create(context)
 		local name = `ReniumView {HttpService:GenerateGUID(false)}`
 		RunService:BindToRenderStep(name, Enum.RenderPriority.Last.Value + 1000, draw)
 		local drawing = RunService.RenderStepped:Connect(draw)
-		local drawn = RunService.Heartbeat:Connect(give)
+		local drawn = RunService.PreAnimation:Connect(give)
 		table.insert(view.undo, function()
 			RunService:UnbindFromRenderStep(name)
 			drawing:Disconnect()
@@ -221,7 +223,7 @@ function BridgeView.create(context)
 			target, problem = context.find(params.path)
 			assert(target, problem)
 			box, size = context.box(target)
-			assert(box, `{context.pathOf(target)} has no visible parts to look at`)
+			assert(box, `{context.pathOf(target)} has no visible parts {if RunService:IsRunning() then "on this client " else ""}to look at`)
 		else
 			box, size = CFrame.new(params.lookAt[1], params.lookAt[2], params.lookAt[3]), Vector3.one * 12
 		end
@@ -294,13 +296,11 @@ function BridgeView.create(context)
 			finish(token)
 			return { ok = false, error = tostring(result) }
 		end
-		if params.seconds then
-			task.delay(params.seconds, function()
-				if views[token] then
-					finish(token)
-				end
-			end)
-		end
+		task.delay(params.seconds or LONGEST, function()
+			if views[token] then
+				finish(token)
+			end
+		end)
 		result.token = token
 		return result
 	end

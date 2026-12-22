@@ -7,6 +7,7 @@ local BridgeUiFaults = {}
 
 local WINDOW_SHARE = 0.12
 local NO_PADDING = { l = 0, t = 0, r = 0, b = 0 }
+local EVERYWHERE = { x = -1e6, y = -1e6, w = 2e6, h = 2e6 }
 
 local ACROSS = { at = "x", len = "w", align = "ax", before = "left", after = "right", less = "left", more = "right", line = "column" }
 local DOWN = { at = "y", len = "h", align = "ay", before = "top", after = "bottom", less = "higher", more = "lower", line = "row" }
@@ -38,6 +39,15 @@ end
 
 local function fills(inner, outer, share)
 	return sharedArea(inner, outer) >= area(outer) * share
+end
+
+local function overlap(a, b)
+	local x, y = math.max(a.x, b.x), math.max(a.y, b.y)
+	return { x = x, y = y, w = math.min(far(a, ACROSS), far(b, ACROSS)) - x, h = math.min(far(a, DOWN), far(b, DOWN)) - y }
+end
+
+local function apart(a, b)
+	return shared(a, b, ACROSS) < 0 or shared(a, b, DOWN) < 0
 end
 
 local function union(boxes)
@@ -91,8 +101,12 @@ local function prepare(elements, screen)
 		element.drawn = element.back > 0.15 or element.art > 0.15 or (element.stroke or 0) > 0
 		element.solid = math.max(element.back, element.art) >= 0.6
 		element.ink = if element.text then letters(element) else nil
-		if element.parent then
-			table.insert(element.parent.kids, element)
+		local parent = element.parent
+		-- What the frames around it let through.
+		element.view = if parent == nil then EVERYWHERE elseif parent.clips then overlap(parent.view, parent) else parent.view
+		element.unseen = apart(element, element.view) or apart(element, screen)
+		if parent then
+			table.insert(parent.kids, element)
 		else
 			if byLayer[element.layer] == nil then
 				byLayer[element.layer] = {}
@@ -142,8 +156,12 @@ local function prepare(elements, screen)
 			end
 		end
 	end
-	local solids = {}
+	local solids, seen = {}, {}
 	for _, element in elements do
+		if element.unseen then
+			continue
+		end
+		table.insert(seen, element)
 		if element.ink and element.parent then
 			for _, other in element.parent.kids do
 				if other.order > element.order and other.text == element.text and math.abs(other.x - element.x) + math.abs(other.y - element.y) <= 12 then
@@ -155,7 +173,7 @@ local function prepare(elements, screen)
 			table.insert(solids, element)
 		end
 	end
-	for _, element in elements do
+	for _, element in seen do
 		local x, y = middle(element, ACROSS), middle(element, DOWN)
 		for _, solid in solids do
 			if
@@ -169,7 +187,7 @@ local function prepare(elements, screen)
 			end
 		end
 	end
-	return solids
+	return seen, solids
 end
 
 -- A menu over the game's own screen hides what it hides on purpose.
@@ -434,10 +452,33 @@ function rules.smallTarget(element, say, screen)
 	end
 end
 
+-- Whether other things lie on it, as on the picture of a panel or a button,
+-- which is drawn to be stretched.
+local function carries(element)
+	local on = {}
+	local function add(other)
+		if (other.drawn or other.ink) and not other.hidden then
+			local box = other.ink or other
+			if fills(element, box, 0.9) then
+				table.insert(on, box)
+			end
+		end
+	end
+	for _, kid in element.kids do
+		add(kid)
+	end
+	for _, other in if element.parent then element.parent.kids else {} do
+		if other.order > element.order then
+			add(other)
+		end
+	end
+	return #on > 0 and union(on).w >= 0.55 * element.w
+end
+
 function rules.picture(element, say, screen)
 	if element.failed then
 		say(element, 65, `picture did not load ({element.failed})`, { group = "load" })
-	elseif element.stretch and element.ratio and element.art >= 0.35 and element.h > 0 and not fills(element, screen, 0.6) then
+	elseif element.stretch and element.ratio and element.art >= 0.35 and element.h > 0 and not fills(element, screen, 0.6) and not carries(element) then
 		local off = element.w / element.h / element.ratio
 		if off > 1.08 and off < 2.5 then
 			say(element, 45, `picture stretched {math.round((off - 1) * 100)}% too wide for its image`, { group = "stretch" })
@@ -709,24 +750,17 @@ local function overlaps(elements, solids, say, screen)
 			table.insert(texts, element)
 		end
 	end
-	local function apart(a, b)
+	local function meant(a, b)
 		return related(a, b) or layered(a, b, screen)
 	end
-	local function shownPart(element, box)
-		local clipper = element.parent
-		while clipper do
-			if clipper.clips and not fills(clipper, box, 0.98) then
-				return false
-			end
-			clipper = clipper.parent
-		end
-		return true
+	local function whole(element, box)
+		return fills(element.view, box, 0.98)
 	end
 	for index, a in buttons do
 		for other = index + 1, #buttons do
 			local b = buttons[other]
 			local across, down = shared(a, b, ACROSS), shared(a, b, DOWN)
-			if across < 6 or down < 6 or apart(a, b) or not (shownPart(a, a) and shownPart(b, b)) then
+			if across < 6 or down < 6 or meant(a, b) or not (whole(a, a) and whole(b, b)) then
 				continue
 			end
 			local small, large = a, b
@@ -754,14 +788,14 @@ local function overlaps(elements, solids, say, screen)
 				and down >= 0.45 * line
 				and a.text ~= b.text
 				and not layered(a, b, screen)
-				and shownPart(a, ink)
-				and shownPart(b, b.ink)
+				and whole(a, ink)
+				and whole(b, b.ink)
 			then
 				say(a, 72, `its text and the text of %s run into each other by {px(across)}`, { other = b })
 			end
 		end
 		for _, solid in solids do
-			if solid.order > a.order and not solid.hidden and #solid.kids <= 3 and solid.h <= 2.5 * ink.h and not apart(solid, a) then
+			if solid.order > a.order and not solid.hidden and #solid.kids <= 3 and solid.h <= 2.5 * ink.h and not meant(solid, a) then
 				local across = shared(ink, solid, ACROSS)
 				if across >= 3 and across < 0.9 * ink.w and shared(ink, solid, DOWN) >= 0.5 * lineHeight(a) then
 					say(a, 74, `%s covers {px(across)} of its text`, { other = solid })
@@ -776,18 +810,20 @@ end
 -- measure.
 function BridgeUiFaults.find(elements, screen)
 	local faults, inks = {}, {}
-	local solids = prepare(elements, screen)
+	local seen, solids = prepare(elements, screen)
 	local function say(element, weight, text, more)
 		local fault = more or {}
 		fault.element, fault.weight, fault.text, fault.rank = element, weight, text, #faults
 		table.insert(faults, fault)
 	end
 	for _, element in elements do
-		if element.hidden then
-			continue
-		end
-		for _, rule in rules do
-			rule(element, say, screen, inks)
+		if element.unseen then
+			rules.offScreen(element, say, screen)
+			rules.clipped(element, say)
+		elseif not element.hidden then
+			for _, rule in rules do
+				rule(element, say, screen, inks)
+			end
 		end
 	end
 	local tops = {}
@@ -800,7 +836,7 @@ function BridgeUiFaults.find(elements, screen)
 	for _, kids in tops do
 		rules.offLine({ x = 0, y = 0, w = screen.w, h = screen.h, whole = true, kids = kids }, say)
 	end
-	overlaps(elements, solids, say, screen)
+	overlaps(seen, solids, say, screen)
 	table.sort(faults, function(a, b)
 		if a.weight ~= b.weight then
 			return a.weight > b.weight

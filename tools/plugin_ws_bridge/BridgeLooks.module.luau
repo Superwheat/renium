@@ -2,7 +2,9 @@ local BridgeLooks = {}
 
 local MOST_LINES = 6
 local MOST_ELEMENTS = 2500
-local MOST_THINGS = 40
+local MOST_THINGS = 200
+-- A model wider than this is a place that holds things, not one of them.
+local ONE_THING = 80
 local MOST_CHANGES = 2000
 local ROBLOX_SCREENS = { TouchGui = true, Freecam = true, BubbleChat = true, Chat = true }
 local DEFAULT_GRAY = Color3.fromRGB(163, 162, 165)
@@ -23,7 +25,7 @@ function BridgeLooks.wrongInWorld(thing, say)
 		say(85, `{if thing.alive then "stands" else "is"} {rounded(thing.depth)} studs deep in %s`, thing.ground)
 	elseif thing.gap and thing.anchored and not thing.touches then
 		local most = if thing.alive then 6 else math.clamp(0.5 * height, 1, 6)
-		if height >= 2 and thing.gap >= (if thing.alive then 0.5 else 0.2) and thing.gap <= most then
+		if height >= (if thing.alive then 2 else 4) and thing.gap >= (if thing.alive then 0.5 else 0.2) and thing.gap <= most then
 			say(80, `floats {rounded(thing.gap)} studs above %s`, thing.ground)
 		end
 	end
@@ -52,17 +54,8 @@ function BridgeLooks.create(context)
 	local ratios = {}
 	local api = {}
 
-	local function own(gui, class)
-		for _, child in gui:GetChildren() do
-			if child:IsA(class) then
-				return child
-			end
-		end
-		return nil
-	end
-
 	local function clearness(gui, transparency: number): number
-		local gradient = own(gui, "UIGradient")
+		local gradient = gui:FindFirstChildWhichIsA("UIGradient")
 		local through = 0
 		if gradient and gradient.Enabled then
 			local points = gradient.Transparency.Keypoints
@@ -113,7 +106,7 @@ function BridgeLooks.create(context)
 		element.ay = if gui.TextYAlignment == Enum.TextYAlignment.Top then 0
 			elseif gui.TextYAlignment == Enum.TextYAlignment.Bottom then 1
 			else 0.5
-		local pad = own(gui, "UIPadding")
+		local pad = gui:FindFirstChildWhichIsA("UIPadding")
 		if pad then
 			element.pad = {
 				l = pad.PaddingLeft.Scale * element.w + pad.PaddingLeft.Offset * scale,
@@ -122,7 +115,7 @@ function BridgeLooks.create(context)
 				b = pad.PaddingBottom.Scale * element.h + pad.PaddingBottom.Offset * scale,
 			}
 		end
-		if own(gui, "UIGradient") == nil and gui.TextTransparency <= 0.2 then
+		if gui:FindFirstChildWhichIsA("UIGradient") == nil and gui.TextTransparency <= 0.2 then
 			local color = gui.TextColor3
 			element.color = { math.round(color.R * 255), math.round(color.G * 255), math.round(color.B * 255) }
 		end
@@ -162,7 +155,7 @@ function BridgeLooks.create(context)
 			press = (gui:IsA("GuiButton") or gui:IsA("TextBox")) and gui.Interactable,
 			anchor = { gui.AnchorPoint.X, gui.AnchorPoint.Y },
 		}
-		local ownScale = own(gui, "UIScale")
+		local ownScale = gui:FindFirstChildWhichIsA("UIScale")
 		element.scaled = ownScale ~= nil and ownScale.Scale == 1
 		if gui:IsA("ImageLabel") or gui:IsA("ImageButton") then
 			element.look = gui.Image
@@ -199,7 +192,7 @@ function BridgeLooks.create(context)
 			element.clips = true
 		end
 		outline(gui, element, scale)
-		local corner = own(gui, "UICorner")
+		local corner = gui:FindFirstChildWhichIsA("UICorner")
 		element.pill = corner ~= nil and corner.CornerRadius.Scale * math.min(size.X, size.Y) + corner.CornerRadius.Offset * scale >= 0.4 * size.Y
 		return element
 	end
@@ -214,23 +207,23 @@ function BridgeLooks.create(context)
 					if not child.Visible then continue end
 					local childFade = if child:IsA("CanvasGroup") then fade * (1 - child.GroupTransparency) else fade
 					if childFade <= 0.05 then continue end
-					local ownScale = own(child, "UIScale")
+					local ownScale = child:FindFirstChildWhichIsA("UIScale")
 					local childScale = scale * (if ownScale then ownScale.Scale else 1)
 					local element = read(child, parent, layer, childScale, childFade, placed, inset, #elements, jobs)
 					table.insert(elements, element)
-					visit(child, element, layer, childScale, childFade, own(child, "UIGridStyleLayout") ~= nil)
+					visit(child, element, layer, childScale, childFade, child:FindFirstChildWhichIsA("UIGridStyleLayout") ~= nil)
 				elseif child:IsA("Folder") then
 					visit(child, parent, layer, scale, fade, placed)
 				end
 			end
 		end
 		for index, screen in layers do
-			local scale = own(screen, "UIScale")
+			local scale = screen:FindFirstChildWhichIsA("UIScale")
 			visit(screen, nil, {
 				order = screen.DisplayOrder,
 				index = index,
 				global = screen.ZIndexBehavior == Enum.ZIndexBehavior.Global,
-			}, if scale then scale.Scale else 1, 1, own(screen, "UIGridStyleLayout") ~= nil)
+			}, if scale then scale.Scale else 1, 1, screen:FindFirstChildWhichIsA("UIGridStyleLayout") ~= nil)
 		end
 		return elements
 	end
@@ -243,7 +236,7 @@ function BridgeLooks.create(context)
 			if element.text and not element.fits and not element.trims and element.wraps and asked < 12 then
 				local size = gui.TextSize
 				if element.shrinks then
-					local limit = own(gui, "UITextSizeConstraint")
+					local limit = gui:FindFirstChildWhichIsA("UITextSizeConstraint")
 					if limit == nil then continue end
 					size = limit.MinTextSize
 				end
@@ -450,7 +443,7 @@ function BridgeLooks.create(context)
 				end
 			end
 		end
-		thing.black = #parts >= 3 and dark == #parts
+		thing.black = #parts >= 3 and dark == #parts and target:FindFirstChildWhichIsA("Clothing", true) == nil
 		local params = OverlapParams.new()
 		params:AddToFilter(target)
 		local rays = RaycastParams.new()
@@ -466,6 +459,8 @@ function BridgeLooks.create(context)
 				bottom = math.min(bottom, foot.Position.Y - foot.Size.Y / 2)
 			end
 		end
+		-- The box of a rig of its own kind can reach lower than what is drawn.
+		local footed = bottom < math.huge or person == nil or named or not RunService:IsRunning()
 		if bottom == math.huge then
 			bottom = box.Position.Y - half.Y
 		end
@@ -484,12 +479,12 @@ function BridgeLooks.create(context)
 		end
 		pcall(function()
 			local cell = Region3.new(box.Position, box.Position):ExpandToGrid(4)
-			local _, filled = workspace.Terrain:ReadVoxels(cell, 4)
-			if half.Y < 8 and filled[1][1][1] >= 0.99 then
+			local material, filled = workspace.Terrain:ReadVoxels(cell, 4)
+			if half.Y < 8 and filled[1][1][1] >= 0.99 and material[1][1][1] ~= Enum.Material.Water then
 				thing.inside = thing.inside or workspace.Terrain
 			end
 		end)
-		if solid or thing.alive then
+		if footed and (solid or thing.alive) then
 			local depth, gap, ground = math.huge, math.huge, nil
 			for _, spot in { { 0, 0 }, { 0.6, 0.6 }, { -0.6, 0.6 }, { 0.6, -0.6 }, { -0.6, -0.6 } } do
 				local top = box * Vector3.new(half.X * spot[1], half.Y, half.Z * spot[2])
@@ -514,7 +509,7 @@ function BridgeLooks.create(context)
 		for _, gui in target:GetDescendants() do
 			if gui:IsA("SurfaceGui") and gui.Enabled then
 				local plate = gui.Adornee or gui.Parent
-				if plate and plate:IsA("BasePart") and own(gui, "GuiObject") then
+				if plate and plate:IsA("BasePart") and gui:FindFirstChildWhichIsA("GuiObject") then
 					local out = Vector3.FromNormalId(gui.Face)
 					local side = plate.CFrame * (out * plate.Size / 2)
 					local way = plate.CFrame:VectorToWorldSpace(out)
@@ -581,7 +576,6 @@ function BridgeLooks.create(context)
 	function api.watch()
 		unwatch()
 		changes = { added = {}, moved = {}, count = 0 }
-		local passed = 0
 		local function note(kind, instance)
 			if changes[kind][instance] == nil then
 				changes[kind][instance] = true
@@ -594,20 +588,12 @@ function BridgeLooks.create(context)
 		end
 		watching = {
 			workspace.DescendantAdded:Connect(function(instance)
-				if instance:IsA("PVInstance") or instance:IsA("Folder") then
+				if instance:IsA("PVInstance") and not instance:IsA("Camera") then
 					note("added", instance)
 				end
 			end),
 			(game :: any).ItemChanged:Connect(function(instance, property)
-				passed += 1
-				if passed > 10 * MOST_CHANGES then
-					changes = nil
-					unwatch()
-				elseif
-					(property == "CFrame" or property == "Size" or property == "Position")
-					and instance:IsA("BasePart")
-					and instance:IsDescendantOf(workspace)
-				then
+				if (property == "CFrame" or property == "Size") and instance:IsA("BasePart") and instance:IsDescendantOf(workspace) then
 					note("moved", instance)
 				end
 			end),
@@ -616,39 +602,33 @@ function BridgeLooks.create(context)
 	api.unwatch = unwatch
 
 	local function changedThings()
-		local seen, things = {}, {}
-		local function add(thing)
-			if not seen[thing] and #things < MOST_THINGS then
-				seen[thing] = true
-				table.insert(things, thing)
-			end
+		local known, seen, things = {}, {}, {}
+		local function changed(part)
+			return changes.added[part] or changes.moved[part]
 		end
-		for part in changes.added do
-			if part:IsDescendantOf(workspace) and not part:IsA("Folder") and not part:IsA("Camera") then
-				local top = part
-				while top.Parent and changes.added[top.Parent] and top.Parent:IsA("Model") do
-					top = top.Parent
-				end
-				add(top)
-			end
-		end
-		for part in changes.moved do
-			if part:IsDescendantOf(workspace) and not changes.added[part] then
-				local top = part
-				while top.Parent and top.Parent:IsA("Model") and top.Parent ~= workspace do
-					local whole = true
-					for _, sibling in top.Parent:QueryDescendants("BasePart") do
-						if not changes.moved[sibling] then
-							whole = false
-							break
-						end
-					end
-					if not whole then
+		-- Whether all of `model` is new or moved, and it is one thing.
+		local function whole(model)
+			if known[model] == nil then
+				known[model] = model:IsA("Model") and model ~= workspace and model:GetExtentsSize().Magnitude <= ONE_THING
+				for _, part in if known[model] and not changes.added[model] then model:QueryDescendants("BasePart") else {} do
+					if not changed(part) then
+						known[model] = false
 						break
 					end
+				end
+			end
+			return known[model]
+		end
+		for _, kind in { changes.added, changes.moved } do
+			for instance in kind do
+				local top = instance
+				while top.Parent and whole(top.Parent) do
 					top = top.Parent
 				end
-				add(top)
+				if not seen[top] and #things < MOST_THINGS and top:IsDescendantOf(workspace) and (whole(top) or not top:IsA("Model")) then
+					seen[top] = true
+					table.insert(things, top)
+				end
 			end
 		end
 		return things
