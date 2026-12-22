@@ -14,9 +14,16 @@ pub(super) enum Place {
     Line,
 }
 
+const CORNER_RADII: [&str; 4] = [
+    "BottomLeftRadius",
+    "BottomRightRadius",
+    "TopLeftRadius",
+    "TopRightRadius",
+];
+
 /// The shown fields of one instance in print order: `Name=value` for each
 /// property, `@Name=value` for each attribute and, in one last entry, its
-/// tags as `#tag` words.
+/// tags as `#tag` words. Four equal corner radii print as one CornerRadius.
 pub(super) fn field_texts(
     properties: Option<&Value>,
     attributes: Option<&Value>,
@@ -24,7 +31,18 @@ pub(super) fn field_texts(
 ) -> Vec<String> {
     let mut texts = Vec::new();
     let mut tags = None;
+    let radius = |name: &str| properties.and_then(|properties| properties.get(name));
+    let one_radius = radius(CORNER_RADII[0]).is_some()
+        && CORNER_RADII
+            .iter()
+            .all(|name| radius(name) == radius(CORNER_RADII[0]));
     for (name, value) in entries(properties) {
+        if one_radius && CORNER_RADII.contains(&name.as_str()) {
+            if name == CORNER_RADII[0] {
+                texts.push(format!("CornerRadius={}", value_text(value, place)));
+            }
+            continue;
+        }
         if name == "Tags"
             && let Some(words) = tag_words(value)
         {
@@ -52,16 +70,18 @@ fn entries(record: Option<&Value>) -> impl Iterator<Item = (&String, &Value)> {
 /// a trimmed number, a string quoted only when it would not read as one,
 /// `x,y,z`, a UDim as `scale,offset` and a UDim2 as `{xs,xo},{ys,yo}`, a
 /// color as `#rrggbb`, a CFrame as `x,y,z;rx,ry,rz` (position, then
-/// Orientation in degrees), an enum by its item name, a reference as the
-/// dotted path of its target or `nil`, a binary payload as its type and
-/// size, and anything else as compact JSON.
+/// Orientation in degrees), an enum by its item name, a font as
+/// `GothamSSm,Bold`, a reference as the dotted path of its target or `nil`, a
+/// binary payload as its type and size, and anything else as compact JSON.
 pub(super) fn value_text(value: &Value, place: Place) -> String {
     match value {
         Value::Null => "nil".to_string(),
         Value::Bool(flag) => flag.to_string(),
         Value::Number(number) => number_text(number),
         Value::String(text) => string_text(text, place),
-        Value::Object(object) => typed_text(object, place).unwrap_or_else(|| json_text(value)),
+        Value::Object(object) => font_text(object, place)
+            .or_else(|| typed_text(object, place))
+            .unwrap_or_else(|| json_text(value)),
         Value::Array(_) => json_text(value),
     }
 }
@@ -146,6 +166,24 @@ fn color_text(object: &Map<String, Value>) -> Option<String> {
         channel("g")?,
         channel("b")?
     ))
+}
+
+fn font_text(object: &Map<String, Value>, place: Place) -> Option<String> {
+    let item = |key: &str| {
+        let text = object.get(key)?.as_str()?;
+        Some(text.rsplit('.').next().unwrap_or(text))
+    };
+    let family = object.get("family")?.as_str()?;
+    let family = family
+        .strip_prefix("rbxasset://fonts/families/")
+        .and_then(|file| file.strip_suffix(".json"))
+        .unwrap_or(family);
+    let mut text = format!("{family},{}", item("weight")?);
+    let style = item("style")?;
+    if style != "Normal" {
+        text.push_str(&format!(",{style}"));
+    }
+    Some(string_text(&text, place))
 }
 
 fn cframe_text(components: &[Value]) -> Option<String> {
@@ -289,4 +327,33 @@ fn json_text(value: &Value) -> String {
     let mut shortened = value.clone();
     crate::app::output::shorten_single_precision_floats(&mut shortened);
     shortened.to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn fonts_and_equal_corner_radii_print_in_their_short_form() {
+        let radius = |offset: i64| json!({"_type": "UDim", "scale": 0, "offset": offset});
+        let texts = |properties: Value| field_texts(Some(&properties), None, Place::Row).join(" ");
+        let mut corners = json!({
+            "BottomLeftRadius": radius(12),
+            "BottomRightRadius": radius(12),
+            "FontFace": {"family": "rbxasset://fonts/families/GothamSSm.json", "weight": "Bold", "style": "Normal"},
+            "TopLeftRadius": radius(12),
+            "TopRightRadius": radius(12),
+        });
+        assert_eq!(
+            texts(corners.clone()),
+            "CornerRadius=0,12 FontFace=GothamSSm,Bold"
+        );
+        corners["TopLeftRadius"] = radius(0);
+        corners["FontFace"] = json!({"_type": "Font", "family": "rbxassetid://12187365364", "weight": "Enum.FontWeight.Medium", "style": "Enum.FontStyle.Italic"});
+        assert_eq!(
+            texts(corners),
+            "BottomLeftRadius=0,12 BottomRightRadius=0,12 FontFace=rbxassetid://12187365364,Medium,Italic TopLeftRadius=0,0 TopRightRadius=0,12"
+        );
+    }
 }

@@ -6,8 +6,8 @@ use serde_json::{Map, Value};
 use super::op;
 use crate::cli::{
     BridgeConnectionArgs, EditorReviewDecisionArgs, ExecuteLuauArgs, GotoArgs,
-    PluginConsoleOutputArgs, PressArgs, ShotArgs, StartStopPlayArgs, StudioChangeStateArgs,
-    StudioDeviceArgs, TypeArgs, UiArgs, WaitUntilArgs,
+    PluginConsoleOutputArgs, PressArgs, ProjectSourceArgs, ShotArgs, StartStopPlayArgs,
+    StudioChangeStateArgs, StudioDeviceArgs, TypeArgs, UiArgs, WaitUntilArgs,
 };
 use crate::studio::automation::{DEFAULT_LUAU_TIMEOUT_SECONDS, run_limit};
 
@@ -291,9 +291,9 @@ pub(super) fn device(parameters: &Value) -> Result<StudioDeviceArgs> {
 pub(super) fn ui(parameters: &Value) -> Result<UiArgs> {
     let object = object(parameters)?;
     Ok(UiArgs {
-        path: string(object, "path"),
+        target: string(object, "path").into_iter().collect(),
+        project: ProjectSourceArgs::current(),
         depth: number(object, "depth", usize::MAX)?,
-        hierarchy: boolean(object, "hierarchy")?,
         include: serde_json::from_value(
             parameters
                 .get("include")

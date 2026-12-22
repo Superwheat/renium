@@ -101,6 +101,23 @@ pub(crate) fn project_roots() -> Vec<PathBuf> {
     })
 }
 
+pub(crate) fn source_folders(project: &Path) -> Vec<PathBuf> {
+    let project = absolutize_for_daemon(project);
+    LAYOUTS.get().map_or_else(Vec::new, |layouts| {
+        layouts
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .filter(|layout| layout.project == project)
+            .flat_map(|layout| {
+                std::iter::once(&layout.source)
+                    .chain(layout.mapped.iter().map(|(source, _)| source))
+                    .cloned()
+            })
+            .collect()
+    })
+}
+
 /// Every store under a project root, service stores and mapped ones, in
 /// path order.
 pub(crate) fn store_files(project: &Path) -> Result<Vec<PathBuf>> {

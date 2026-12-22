@@ -174,7 +174,10 @@ pub(super) const COMMAND_EXAMPLES: &[(&str, &str)] = &[
     ("cs", "Examples:\n  rbx cs"),
     ("rv", "Examples:\n  rbx rv apply"),
     ("pr", "Examples:\n  rbx pr \"Shop.BuyButton\" -p 1"),
-    ("ui", "Examples:\n  rbx ui -p 1"),
+    (
+        "ui",
+        "Examples:\n  rbx ui Shop\n  rbx ui Shop.Window -p 1 --include overlaps\n  rbx ui -p 1",
+    ),
     (
         "ty",
         "Examples:\n  rbx ty \"hello\" --path \"Chat.Box\" --enter -p 1",

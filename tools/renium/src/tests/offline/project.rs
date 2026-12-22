@@ -704,7 +704,7 @@ fn the_project_map_follows_the_stores_and_decodes_only_a_changed_store() {
     };
     let replace_cached_line = || {
         let mut cache: Value = serde_json::from_slice(&fs::read(&cache_path).unwrap()).unwrap();
-        cache["stores"][key]["line"] = json!("- **ReplicatedStorage** kept line");
+        cache["stores"][key]["instances"] = json!("- **ReplicatedStorage** kept line");
         fs::write(&cache_path, serde_json::to_vec(&cache).unwrap()).unwrap();
         cache["stores"][key]["settled"].clone()
     };
@@ -735,6 +735,154 @@ fn the_project_map_follows_the_stores_and_decodes_only_a_changed_store() {
     fs::write(&map_path, "edited by hand").unwrap();
     refresh();
     assert_eq!(map(), changed);
+}
+
+fn project_map(root: &Path) -> String {
+    crate::project::workflows::refresh_project_map(root).unwrap();
+    fs::read_to_string(root.join("RENIUM").join("map.md")).unwrap()
+}
+
+fn write_script(root: &Path, relative: &str) {
+    let path = root.join(relative);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, "return 1\n").unwrap();
+}
+
+#[test]
+fn the_project_map_names_every_script_file_at_any_depth() {
+    let fx = Fixture::new("project-map-scripts");
+    fx.write_store(
+        "StarterPlayer",
+        &settings_document(vec![
+            settings_instance("sp", "StarterPlayer", "StarterPlayer", None),
+            settings_instance("sps", "Scripts", "StarterPlayerScripts", Some(0)),
+            settings_instance("client", "Client", "Folder", Some(1)),
+            settings_instance("menus", "Menus", "Folder", Some(2)),
+            script("shop", "Shop", "LocalScript", 3),
+            script("tabs", "Tabs", "ModuleScript", 4),
+            script("hud", "Hud", "LocalScript", 2),
+            script("boot", "Boot", "LocalScript", 1),
+            settings_instance("click", "Click", "Sound", Some(7)),
+        ]),
+    );
+    for index in 4..8 {
+        fx.write_source("StarterPlayer", index, "return 1\n");
+    }
+    write_script(&fx.root, "src/ServerStorage/Tools/Unpushed.luau");
+    for coin in ["Coin", "Coin_2", "Coin_3"] {
+        write_script(
+            &fx.root,
+            &format!("src/Workspace/Coins/{coin}/Spin.server.luau"),
+        );
+    }
+    write_script(&fx.root, "src/Workspace/Coins/Coin_4/Glow.server.luau");
+
+    let map = project_map(&fx.root);
+    for line in [
+        "- src/ReplicatedStorage/Shared: Config.luau",
+        "- src/ServerStorage/Tools: Unpushed.luau",
+        "- src/StarterPlayer/Scripts/Boot: init.client.luau",
+        "- src/StarterPlayer/Scripts/Client: Hud.client.luau",
+        "- src/StarterPlayer/Scripts/Client/Menus/Shop: Tabs.luau, init.client.luau",
+        "- src/Workspace/Coins/Coin x3: Spin.server.luau",
+        "- src/Workspace/Coins/Coin_4: Glow.server.luau",
+        "- **ReplicatedStorage** (3 instances): Shared Folder{+1}, Link ObjectValue",
+        "- **StarterPlayer** (8 instances): Scripts StarterPlayerScripts{Client Folder{+2}, Boot LocalScript{+1}}",
+    ] {
+        assert!(map.lines().any(|found| found == line), "{line}\n\n{map}");
+    }
+
+    fs::remove_dir_all(fx.root.join("src/ServerStorage")).unwrap();
+    let map = project_map(&fx.root);
+    assert!(!map.contains("Unpushed"), "{map}");
+}
+
+#[test]
+fn the_project_map_cuts_other_instances_before_scripts_and_counts_the_scripts_it_cuts() {
+    let fx = Fixture::new("project-map-limit");
+    let mut workspace = workspace_document();
+    workspace.instances.extend((0..600).map(|index| {
+        settings_instance(
+            &format!("prop{index}"),
+            &format!("Prop{index}Crate"),
+            "Model",
+            Some(0),
+        )
+    }));
+    fx.write_store("Workspace", &workspace);
+    for index in 0..300 {
+        write_script(
+            &fx.root,
+            &format!("src/ServerScriptService/Game/Rounds/Round{index}.luau"),
+        );
+    }
+    let workspace_line = |map: &str| {
+        map.lines()
+            .find(|line| line.starts_with("- **Workspace**"))
+            .unwrap()
+            .to_string()
+    };
+    let map = project_map(&fx.root);
+    let line = workspace_line(&map);
+    assert!((3_000..=4_000).contains(&line.len()), "{}", line.len());
+    assert!(line.ends_with(" Model, ..."), "{line}");
+    assert!(map.contains("Round299.luau"), "{map}");
+
+    for index in 0..400 {
+        write_script(
+            &fx.root,
+            &format!("src/ReplicatedStorage/Packages/_Index/author_package{index}/lib/init.luau"),
+        );
+    }
+    let map = project_map(&fx.root);
+    assert!(map.len() < 18_000, "{}", map.len());
+    for index in 0..300 {
+        assert!(map.contains(&format!("Round{index}.luau")), "{map}");
+    }
+    assert!(workspace_line(&map).len() < 100, "{map}");
+    let scripts = map
+        .lines()
+        .filter_map(|line| line.strip_prefix("- src/")?.split_once(": "))
+        .flat_map(|(_, files)| files.split(", "))
+        .map(|file| {
+            file.strip_prefix('+')
+                .map_or(1, |more| more.parse::<usize>().unwrap())
+        })
+        .sum::<usize>();
+    assert_eq!(scripts, 3 + 300 + 400, "{map}");
+}
+
+#[test]
+fn the_project_map_of_an_experience_lists_the_scripts_of_each_place() {
+    let fx = Fixture {
+        root: temp_dir("offline-project-map-places"),
+    };
+    fs::write(
+        fx.root.join("renium.experience.json"),
+        json!({"gameId": 1, "places": {"arena": {"root": "places/arena"}, "lobby": {"root": "places/lobby"}}})
+            .to_string(),
+    )
+    .unwrap();
+    for place in ["arena", "lobby"] {
+        let root = fx.root.join("places").join(place);
+        write_script(&root, &format!("scripts/ServerScriptService/{place}.luau"));
+        fs::write(
+            root.join("renium.project.jsonc"),
+            "{\"schemaVersion\": 1, \"sourceRoot\": \"scripts\"}",
+        )
+        .unwrap();
+    }
+    let map = project_map(&fx.root);
+    let (arena, lobby) = map.split_once("## lobby (places/lobby)").expect(&map);
+    assert!(arena.contains("## arena (places/arena)"), "{map}");
+    assert!(
+        arena.contains("- scripts/ServerScriptService: arena.luau\n"),
+        "{map}"
+    );
+    assert!(
+        lobby.contains("- scripts/ServerScriptService: lobby.luau\n"),
+        "{map}"
+    );
 }
 
 /// What a stand-in push was asked to send: a new script by its store and

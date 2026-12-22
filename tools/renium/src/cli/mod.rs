@@ -658,7 +658,7 @@ pub(super) enum Commands {
     #[command(
         name = "ui",
         alias = "user-interface",
-        about = "List visible GUI elements in a play client"
+        about = "Print a UI as a tree with its layout, text and colors, or list what a play client shows to press"
     )]
     Ui(UiArgs),
     #[command(name = "ty", alias = "type", about = "Type text into a text box")]
@@ -1271,7 +1271,7 @@ pub(super) struct FindArgs {
     pub(super) pretty: bool,
 }
 
-#[derive(Parser)]
+#[derive(Default, Parser)]
 pub(super) struct HighLevelTargetArgs {
     #[arg(help = "Service name, or the target when the service is given with --service")]
     pub(super) service_or_target: Option<String>,
@@ -1309,6 +1309,8 @@ pub(crate) const FIND_DEFAULT_FIELDS: &str = "lookup,ords";
 
 /// The fields `rbx tr` shows when none are asked for.
 pub(crate) const TREE_DEFAULT_FIELDS: &str = "tree,ords";
+
+pub(crate) const INSPECT_DEFAULT_FIELDS: &str = "brief,ords";
 
 #[derive(Parser)]
 pub(super) struct TreeArgs {
@@ -1363,7 +1365,7 @@ pub(crate) struct InspectArgs {
         short = 'F',
         long,
         value_delimiter = ',',
-        default_value = "brief,ords"
+        default_value = INSPECT_DEFAULT_FIELDS
     )]
     pub(super) fields: Vec<String>,
     #[arg(
@@ -2639,18 +2641,26 @@ pub(super) struct PressArgs {
 #[derive(Parser)]
 pub(super) struct UiArgs {
     #[arg(
-        long,
-        help = "Inspect a PlayerGui subtree, including noninteractive objects"
+        help = "UI to print with everything below it and the values that differ from the defaults: Shop (in StarterGui) or ReplicatedStorage.Card from the project files, and with -p or --include from the running client, where PlayerGui is all of it",
+        value_name = "TARGET",
+        num_args = 0..=2
     )]
-    pub(super) path: Option<String>,
-    #[arg(long,help="Maximum depth below the selected GUI",default_value_t=usize::MAX)]
-    pub(super) depth: usize,
-    #[arg(long, help = "Include noninteractive and hidden elements")]
-    pub(super) hierarchy: bool,
+    pub(super) target: Vec<String>,
+    #[command(flatten)]
+    pub(super) project: ProjectSourceArgs,
     #[arg(
+        help = "Levels below TARGET",
         long,
-        value_delimiter = ',',
-        help = "Extra fields: visibility, layout, canvas, overlaps, label; screen names an open menu, the button that closes it and a hidden HUD"
+        value_name = "N",
+        default_value_t = usize::MAX,
+        hide_default_value = true
+    )]
+    pub(super) depth: usize,
+    #[arg(
+        help = "More of the running client: visibility, layout, canvas, overlaps; screen names an open menu, the button that closes it and a hidden HUD",
+        long,
+        value_name = "FIELDS",
+        value_delimiter = ','
     )]
     pub(super) include: Vec<String>,
     #[command(flatten)]
@@ -2666,6 +2676,22 @@ pub(super) struct UiArgs {
     pub(super) limit: usize,
     #[arg(help = "Include off-screen elements", long, alias = "all")]
     pub(super) include_offscreen: bool,
+}
+
+impl UiArgs {
+    pub(super) fn path(&self) -> Option<String> {
+        match self.target.as_slice() {
+            [] => None,
+            [service, path]
+                if service == "PlayerGui"
+                    || crate::roblox::services::DEFAULT_SYNC_SERVICES
+                        .contains(&service.as_str()) =>
+            {
+                Some(format!("{service}.{path}"))
+            }
+            words => Some(words.join(" ")),
+        }
+    }
 }
 
 #[derive(Parser)]

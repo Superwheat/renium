@@ -17,6 +17,7 @@ use crate::app::output::{
 };
 use crate::app::timing::current_millis;
 use crate::automation::{commands::daemon_result, op};
+use crate::bytecode::{explorer::UI_PROPERTIES, stored_ui_command, tree_text::live_ui_text};
 use crate::cli::{
     BridgeConnectionArgs, EditorReviewDecisionArgs, ExecuteLuauArgs, GotoArgs, ListClientsArgs,
     PackageActionArgs, PressArgs, RecordEndArgs, RecordStartArgs, ShotArgs, StartStopPlayArgs,
@@ -4890,10 +4891,18 @@ pub(crate) fn ui_result(args: &UiArgs, bridge: &BridgeServer) -> Result<Value> {
     if let Some(player) = player {
         wait_for_player_bridge(bridge, player, args.bridge.wait_seconds)?;
     }
+    let path = args.path();
     let read = || {
         bridge.call_for_selector(
             "getGuiInventory",
-            json!({ "limit": args.limit, "includeOffscreen": args.include_offscreen,"path":args.path,"depth":args.depth.min(1000),"hierarchy":args.hierarchy,"include":args.include }),
+            json!({
+                "path": path,
+                "properties": path.as_ref().map(|_| UI_PROPERTIES),
+                "depth": args.depth.min(1000),
+                "limit": args.limit,
+                "include": args.include,
+                "includeOffscreen": args.include_offscreen,
+            }),
             BridgeTarget::Client,
             player,
         )
@@ -6076,17 +6085,31 @@ pub(crate) fn press_command(args: PressArgs) -> Result<()> {
 }
 
 pub(crate) fn ui_command(args: UiArgs) -> Result<()> {
-    run_input_command(
+    let path = args.path();
+    let stored = path
+        .as_ref()
+        .is_some_and(|path| path.split(['.', '/', '\\']).next() != Some("PlayerGui"));
+    if stored && args.player.is_none() && args.include.is_empty() {
+        return stored_ui_command(args);
+    }
+    let result = input_command_result(
         op::UI,
         json!({
             "player": args.player,
             "limit": args.limit,
             "includeOffscreen": args.include_offscreen,
-            "path":args.path,"depth":args.depth.min(1000),"hierarchy":args.hierarchy,"include":args.include,
+            "path": path,
+            "depth": args.depth.min(1000),
+            "include": args.include,
         }),
         &args.bridge,
         false,
-    )
+    )?;
+    if path.is_some() && crate::app::output::prints_text() {
+        println!("{}", live_ui_text(&result, &args.include)?);
+        return Ok(());
+    }
+    print_input_result(result)
 }
 
 pub(crate) fn type_command(args: TypeArgs) -> Result<()> {

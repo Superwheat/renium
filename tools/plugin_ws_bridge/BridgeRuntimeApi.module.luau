@@ -1531,7 +1531,7 @@ end
 				return inventory
 			end
 			if #inventory.items ~= 1 then
-				return { ok = false, absent = #inventory.items == 0, error = `Expected one visible control labeled '{label}' under {scope}, found {if inventory.truncated then "more than 2" else #inventory.items}. Run rbx ui --path "{scope}" --include label` }
+				return { ok = false, absent = #inventory.items == 0, error = `Expected one visible control labeled '{label}' under {scope}, found {if inventory.truncated then "more than 2" else #inventory.items}. Run rbx ui "{if string.find(scope, "^PlayerGui") then scope else `PlayerGui.{scope}`}"` }
 			end
 			return api.getGuiBounds({ id = inventory.items[1].id, scroll = params.scroll, rest = params.rest })
 		end
@@ -1620,7 +1620,7 @@ end
 				return {
 					ok = false,
 					absent = true,
-					error = `Path segment '{segments[index]}' matched nothing under {resolved}. Nearby: {table.concat(nearby, ", ")}. Run rbx ui --path "{resolved}"`,
+					error = `Path segment '{segments[index]}' matched nothing under {resolved}. Nearby: {table.concat(nearby, ", ")}. Run rbx ui "{if parent == root or root == game then resolved else `{root.Name}.{resolved}`}"`,
 				}
 			end
 			if #nextFrontier > 64 then
@@ -1702,9 +1702,12 @@ end
 		return guiBoundsResult(current, root, matchedCount, params.rest)
 	end
 
-	-- The `ui` listing and, as a second result, the instance behind each item.
+	-- The `ui` listing and, as a second result, the instance behind each item:
+	-- the elements a player can press or type into, or for a path without a
+	-- label that instance and everything below it, nearest levels first, each
+	-- with those of `params.properties` it changed from its class's default.
 	function guiInventory(params)
-		local limit = math.clamp(tonumber(params.limit) or 200, 1, 500)
+		local limit = math.max(tonumber(params.limit) or 200, 1)
 		local localPlayer = game:GetService("Players").LocalPlayer
 		if localPlayer == nil then
 			return { ok = false, error = "LocalPlayer is not available" }
@@ -1832,104 +1835,161 @@ end
 		local truncated = false
 		local includeOffscreen = params.includeOffscreen == true or params.includeOffScreen == true
 		local scope = playerGui
-		local hierarchy = params.hierarchy == true or (params.path ~= nil and params.label == nil)
+		local hierarchy = params.path ~= nil and params.label == nil
+		local maxDepth = params.depth or 1000
 		local include = params.include or {}
 		local function wants(field)
 			return table.find(include, field) ~= nil
 		end
 		if params.path and params.path ~= "" then
 			for i, segment in splitAutomationPath(params.path) do
-				if i == 1 and segment == "PlayerGui" then continue end
+				if i == 1 and (segment == "PlayerGui" or segment == "StarterGui") then continue end
 				local name, ordinal = parseGuiSegment(segment)
 				local matches = sameNameChildren(scope, name)
+				local service = if i == 1 and #matches == 0 then game:FindFirstChild(name) else nil
+				if service then
+					scope = service
+					pathByInstance[service] = segment
+					continue
+				end
 				if (#matches > 1 and not ordinal) or not matches[ordinal or 1] then
 					local children = {}
 					for _, child in scope:GetChildren() do
 						if #children >= 8 then break end
 						table.insert(children, inventoryPath(child))
 					end
-					return { ok = false, absent = not matches[ordinal or 1], error = `Cannot resolve '{segment}' under {scope:GetFullName()}. Nearby: {table.concat(children, ", ")}. Run rbx ui --hierarchy` }
+					return { ok = false, absent = not matches[ordinal or 1], error = `Cannot resolve '{segment}' under {scope:GetFullName()}. Nearby: {table.concat(children, ", ")}. Run rbx ui PlayerGui` }
 				end
 				scope = matches[ordinal or 1]
 			end
 		end
-		local descendants = scope:GetDescendants()
-		if scope ~= playerGui then
-			table.insert(descendants, 1, scope)
+		local defaultsByClass = {}
+		local function classDefaults(className)
+			local defaults = defaultsByClass[className]
+			if defaults == nil then
+				defaults = {}
+				defaultsByClass[className] = defaults
+				local created, fresh = pcall(Instance.new, className)
+				for _, name in if created then params.properties or {} else {} do
+					local readable, value = pcall(function()
+						return fresh[name]
+					end)
+					if readable and not (name == "Transparency" and fresh:IsA("GuiObject")) then
+						defaults[name] = value
+					end
+				end
+			end
+			return defaults
 		end
-		for _, descendant in ipairs(descendants) do
-			if descendant:IsA("GuiButton") or descendant:IsA("TextBox") or (hierarchy and descendant:IsA("GuiObject")) then
-				local visible, screenGui = inventoryVisibility(descendant)
-				if not hierarchy and not visible then
-					continue
+
+		local function changedProperties(instance)
+			local changed = {}
+			for name, default in classDefaults(instance.ClassName) do
+				local value = instance[name]
+				if not runtimeContext.valuesEqual(value, default) then
+					local serialized, encoded = pcall(runtimeContext.serializeValue, value)
+					changed[name] = if serialized then encoded else typeof(value)
 				end
-				local absSize = descendant.AbsoluteSize
-				if not hierarchy and (absSize.X <= 0 or absSize.Y <= 0) then
-					continue
+			end
+			return changed
+		end
+
+		local listed = if hierarchy then { scope } else scope:GetDescendants()
+		if not hierarchy and scope ~= playerGui then
+			table.insert(listed, 1, scope)
+		end
+		local indexByInstance = {}
+		for _, descendant in ipairs(listed) do
+			if not hierarchy and not descendant:IsA("GuiButton") and not descendant:IsA("TextBox") then
+				continue
+			end
+			local isGuiObject = descendant:IsA("GuiObject")
+			local visible, screenGui = inventoryVisibility(descendant)
+			if not hierarchy and not visible then
+				continue
+			end
+			local absSize = if isGuiObject then descendant.AbsoluteSize else Vector2.zero
+			if not hierarchy and (absSize.X <= 0 or absSize.Y <= 0) then
+				continue
+			end
+			local depth = 0
+			local ancestor = descendant
+			while ancestor and ancestor ~= scope do
+				depth += 1
+				ancestor = ancestor.Parent
+			end
+			if depth > maxDepth then continue end
+			local offX, offY = insetX, insetY
+			local onScreen = isGuiObject and screenGui ~= nil and inventoryOnScreen(descendant, offX, offY)
+			if not hierarchy and not includeOffscreen and not onScreen then
+				continue
+			end
+			local text = if isGuiObject then guiLabel(descendant) else nil
+			if params.label and params.label ~= text then continue end
+			if #items >= limit then
+				truncated = true
+				break
+			end
+			local item: any = {
+				p = inventoryPath(descendant),
+				c = descendant.ClassName,
+				t = text,
+				id = getInstanceDebugId(descendant),
+			}
+			if hierarchy then
+				indexByInstance[descendant] = #items
+				item.n, item.depth, item.parent = descendant.Name, depth, indexByInstance[descendant.Parent]
+				item.props = changedProperties(descendant)
+				local children = descendant:GetChildren()
+				local opens = depth < maxDepth and (depth == 0 or not descendant:IsA("ViewportFrame"))
+				local opened = if opens then math.min(#children, limit - #listed) else 0
+				table.move(children, 1, opened, #listed + 1, listed)
+				if opened < #children then
+					item.more = #children - opened
+					truncated = truncated or opens
 				end
-				local depth = 0
-				local ancestor = descendant
-				while ancestor and ancestor ~= scope do
-					depth += 1
-					ancestor = ancestor.Parent
-				end
-				if depth > (params.depth or 1000) then continue end
-				local offX, offY = insetX, insetY
-				local onScreen = inventoryOnScreen(descendant, offX, offY)
-				if not hierarchy and not includeOffscreen and not onScreen then
-					continue
-				end
-				local text = guiLabel(descendant)
-				if params.label and params.label ~= text then continue end
-				if #items >= limit then
-					truncated = true
-					break
-				end
+			end
+			items[#items + 1] = item
+			instances[#items] = descendant
+			if not isGuiObject then continue end
+			item.w = math.floor(absSize.X + 0.5)
+			item.h = math.floor(absSize.Y + 0.5)
+			if screenGui then
 				local absPos = descendant.AbsolutePosition
-				instances[#items + 1] = descendant
-				items[#items + 1] = {
-					p = inventoryPath(descendant),
-					c = descendant.ClassName,
-					t = text,
-					id = getInstanceDebugId(descendant),
-					x = math.floor(absPos.X + offX + absSize.X / 2 + 0.5),
-					y = math.floor(absPos.Y + offY + absSize.Y / 2 + 0.5),
-					w = math.floor(absSize.X + 0.5),
-					h = math.floor(absSize.Y + 0.5),
-				}
-				local item = items[#items]
-				if hierarchy or wants("visibility") then
-					item.depth, item.visible, item.onScreen = depth, visible, onScreen
-					item.reason = guiNotVisibleReason(descendant, playerGui, offX, offY, screen)
-					item.clip = inheritedClip(descendant)
-					item.displayOrder = if screenGui then screenGui.DisplayOrder else nil
-					item.zIndex = descendant.ZIndex
-				end
-				if wants("layout") then
-					item.order = descendant.LayoutOrder
-					local grid = descendant:FindFirstChildWhichIsA("UIGridStyleLayout")
-					if grid then
-						item.content = { grid.AbsoluteContentSize.X, grid.AbsoluteContentSize.Y }
-						if grid:IsA("UIGridLayout") then
-							item.cell = { grid.AbsoluteCellSize.X, grid.AbsoluteCellSize.Y }
-							item.grid = { grid.AbsoluteCellCount.X, grid.AbsoluteCellCount.Y }
-						end
+				item.x = math.floor(absPos.X + offX + absSize.X / 2 + 0.5)
+				item.y = math.floor(absPos.Y + offY + absSize.Y / 2 + 0.5)
+			end
+			if screenGui and (hierarchy or wants("visibility")) then
+				item.depth, item.visible, item.onScreen = depth, visible, onScreen
+				item.reason = guiNotVisibleReason(descendant, playerGui, offX, offY, screen)
+				item.clip = inheritedClip(descendant)
+				item.displayOrder = screenGui.DisplayOrder
+				item.zIndex = descendant.ZIndex
+			end
+			if wants("layout") then
+				item.order = descendant.LayoutOrder
+				local grid = descendant:FindFirstChildWhichIsA("UIGridStyleLayout")
+				if grid then
+					item.content = { grid.AbsoluteContentSize.X, grid.AbsoluteContentSize.Y }
+					if grid:IsA("UIGridLayout") then
+						item.cell = { grid.AbsoluteCellSize.X, grid.AbsoluteCellSize.Y }
+						item.grid = { grid.AbsoluteCellCount.X, grid.AbsoluteCellCount.Y }
 					end
 				end
-				if wants("canvas") and descendant:IsA("ScrollingFrame") then
-					item.canvas = { descendant.AbsoluteCanvasSize.X, descendant.AbsoluteCanvasSize.Y }
-					item.window = { descendant.AbsoluteWindowSize.X, descendant.AbsoluteWindowSize.Y }
-				end
-				if wants("overlaps") and onScreen then
-					local hits = {}
-					for _, other in playerGui:GetGuiObjectsAtPosition(item.x - offX, item.y - offY) do
-						if other ~= descendant then
-							table.insert(hits, inventoryPath(other))
-						end
-						if #hits == 5 then break end
+			end
+			if wants("canvas") and descendant:IsA("ScrollingFrame") then
+				item.canvas = { descendant.AbsoluteCanvasSize.X, descendant.AbsoluteCanvasSize.Y }
+				item.window = { descendant.AbsoluteWindowSize.X, descendant.AbsoluteWindowSize.Y }
+			end
+			if wants("overlaps") and onScreen then
+				local hits = {}
+				for _, other in playerGui:GetGuiObjectsAtPosition(item.x - offX, item.y - offY) do
+					if other ~= descendant then
+						table.insert(hits, inventoryPath(other))
 					end
-					item.overlaps = hits
+					if #hits == 5 then break end
 				end
+				item.overlaps = hits
 			end
 		end
 		return {

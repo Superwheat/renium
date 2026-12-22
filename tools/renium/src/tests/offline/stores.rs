@@ -1121,3 +1121,137 @@ fn set_property_edits_the_service_root_and_references() {
         Value::Null
     );
 }
+
+fn shop_document() -> SettingsBytecode {
+    let udim2 = |scale: f64, offset: f64| json!({"_type": "UDim2", "xScale": scale, "xOffset": offset, "yScale": scale, "yOffset": offset});
+    let radius = json!({"_type": "UDim", "scale": 0.0, "offset": 12.0});
+    settings_document(vec![
+        settings_instance("sg", "StarterGui", "StarterGui", None),
+        with_values(
+            settings_instance("shop", "Shop", "ScreenGui", Some(0)),
+            &[("DisplayOrder", json!(0)), ("ResetOnSpawn", json!(false))],
+            &[],
+        ),
+        with_values(
+            settings_instance("window", "Window", "Frame", Some(1)),
+            &[
+                ("Size", udim2(0.0, 480.0)),
+                ("Position", udim2(0.5, 0.0)),
+                ("BackgroundTransparency", json!(0.0)),
+                ("Visible", json!(true)),
+            ],
+            &[],
+        ),
+        with_values(
+            settings_instance("corner", "Corner", "UICorner", Some(2)),
+            &[
+                ("TopLeftRadius", radius.clone()),
+                ("TopRightRadius", radius.clone()),
+                ("BottomLeftRadius", radius.clone()),
+                ("BottomRightRadius", radius),
+            ],
+            &[],
+        ),
+        with_values(
+            settings_instance("title", "Title", "TextLabel", Some(2)),
+            &[
+                ("Text", json!("Buy pets")),
+                ("TextSize", json!(20.0)),
+                (
+                    "TextXAlignment",
+                    json!({"_type": "EnumItem", "enumType": "TextXAlignment", "name": "Left"}),
+                ),
+            ],
+            &[],
+        ),
+        settings_instance("preview", "Preview", "ViewportFrame", Some(2)),
+        settings_instance("pet", "Pet", "Model", Some(5)),
+        script("handler", "Handler", "LocalScript", 1),
+    ])
+}
+
+#[test]
+fn ui_reads_a_saved_ui_with_its_layout_and_text_and_without_defaults() {
+    let fx = Fixture::new("ui-saved");
+    let root = fx.path("");
+    fx.write_store("StarterGui", &shop_document());
+    let listed = |args: &[&str]| {
+        let mut command = vec!["ui"];
+        command.extend(args);
+        command.extend(["-r", root.as_str()]);
+        fx.text(&command)
+            .ok()
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|node| {
+                let values = node["props"]
+                    .as_object()
+                    .map_or_else(String::new, |values| {
+                        values.keys().cloned().collect::<Vec<_>>().join(",")
+                    });
+                format!("{} {values}", node["n"].as_str().unwrap())
+            })
+            .collect::<Vec<_>>()
+    };
+    for target in [
+        &["Shop"][..],
+        &["StarterGui.Shop"][..],
+        &["StarterGui", "Shop"][..],
+    ] {
+        assert_eq!(
+            listed(target),
+            [
+                "Shop ResetOnSpawn",
+                "Window Position,Size",
+                "Corner BottomLeftRadius,BottomRightRadius,TopLeftRadius,TopRightRadius",
+                "Title Text,TextSize,TextXAlignment",
+                "Preview ",
+                "Handler ",
+            ],
+            "{target:?}"
+        );
+    }
+    assert_eq!(listed(&["Shop.Window.Preview"]), ["Preview ", "Pet "]);
+    assert_eq!(
+        listed(&["Workspace.Lobby", "--depth", "1"]).len(),
+        5,
+        "a target in another service"
+    );
+    let nearest = [
+        "StarterGui ",
+        "Shop ResetOnSpawn",
+        "Window Position,Size",
+        "Handler ",
+    ];
+    assert_eq!(listed(&["StarterGui", "-n", "4"]), nearest);
+    assert_eq!(listed(&["StarterGui", "--depth", "2"]), nearest);
+    let missing = fx.text(&["ui", "Nope", "-r", &root]).err();
+    assert!(missing.contains("with -p 1"), "{missing}");
+}
+
+#[test]
+fn inspect_with_a_depth_keeps_the_requested_fields() {
+    let fx = Fixture::new("inspect-depth");
+    let root = fx.path("");
+    let below = fx
+        .text(&[
+            "in",
+            "Workspace",
+            "Lobby",
+            "-F",
+            "props",
+            "--depth",
+            "1",
+            "-r",
+            &root,
+        ])
+        .ok();
+    let door = below
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|node| node["n"] == "Door")
+        .unwrap();
+    assert_eq!(door["props"], door_props(), "{below}");
+}

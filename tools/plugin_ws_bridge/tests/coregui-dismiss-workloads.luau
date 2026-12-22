@@ -48,6 +48,7 @@ local SUPERCLASS = {
 	ImageButton = "GuiButton",
 	ImageLabel = "GuiObject",
 	TextButton = "GuiButton",
+	ViewportFrame = "GuiObject",
 	GuiButton = "GuiObject",
 	Part = "BasePart",
 	Workspace = "Model",
@@ -277,6 +278,7 @@ local function new(className, parent, props)
 		raw.Image = ""
 		raw.ImageTransparency = 0
 		raw.ContentText = ""
+		raw.Transparency = 0
 		raw.Text = ""
 		raw.AbsolutePosition = Vector2.new(0, 0)
 		raw.AbsoluteSize = Vector2.new(0, 0)
@@ -466,6 +468,9 @@ local runtimeGame = {
 	GetService = function(_, name)
 		return assert(services[name], name)
 	end,
+	FindFirstChild = function(_, name)
+		return services[name]
+	end,
 	GetAttribute = function() return nil end,
 	SetAttribute = function() end,
 }
@@ -487,6 +492,10 @@ local RuntimeApi = luau.load(fs.readFile("tools/plugin_ws_bridge/BridgeRuntimeAp
 				}
 			end,
 		},
+		Instance = { new = function(className)
+			assert(className ~= "PlayerGui", "cannot be created")
+			return new(className, nil)
+		end },
 		os = virtualOs,
 		task = virtualTask,
 		DateTime = { now = function() return { UnixTimestampMillis = math.round(virtualClock * 1000) } end },
@@ -502,6 +511,13 @@ local api = RuntimeApi.create({}, {
 	bridgeRole = "play-client",
 	assertRequestLeaseActive = function() end,
 	assertSessionOwnership = function() end,
+	valuesEqual = function(a, b)
+		return a == b
+	end,
+	serializeValue = function(value)
+		assert(value ~= "unreadable")
+		return `<{value}>`
+	end,
 })
 
 local function reset(options)
@@ -621,8 +637,9 @@ end
 do
 	reset()
 	local inventory = api.getGuiInventory({ path = "Hud", depth = 1, include = { "visibility", "overlaps" } })
-	assert(inventory.ok and inventory.count == 1 and inventory.items[1].p == "Hud.Backdrop")
-	assert(inventory.items[1].visible and inventory.items[1].displayOrder == 5)
+	assert(inventory.ok and inventory.count == 2 and inventory.items[1].p == "Hud" and inventory.items[1].x == nil)
+	assert(inventory.items[2].p == "Hud.Backdrop" and inventory.items[2].parent == 0)
+	assert(inventory.items[2].visible and inventory.items[2].displayOrder == 5)
 	local miss = failure({ { type = "wait-for", path = "Hud.Wrong", ms = 15 } })
 	assert(string.find(miss, "15ms", 1, true) and string.find(miss, "Backdrop", 1, true), miss)
 	local result = send({
@@ -643,6 +660,47 @@ do
 	local errors = api.getConsoleOutput({ stepErrors = true }).errors
 	assert(#errors == 1 and errors[1].message == "bad input")
 	assert(#api.getConsoleOutput({ stepErrors = true }).errors == 0)
+end
+
+do
+	reset()
+	local hud = playerGui:FindFirstChildOfClass("ScreenGui")
+	local backdrop = hud:FindFirstChildOfClass("Frame")
+	local titlePosition, titleSize = at(100, 100, 200, 40)
+	local title = new("TextLabel", backdrop, { Name = "Title", Text = "Item Shop", Visible = false, AbsolutePosition = titlePosition, AbsoluteSize = titleSize })
+	new("UIStroke", title, { Name = "Stroke" })
+	local preview = new("ViewportFrame", hud, { Name = "Preview", Text = "unreadable", Transparency = 1, AbsolutePosition = Vector2.new(5000, 0), AbsoluteSize = titleSize })
+	for _ = 1, 3 do new("Part", preview) end
+	local function lines(params)
+		params.properties = { "DisplayOrder", "Text", "Transparency", "Visible", "Missing" }
+		local inventory = api.getGuiInventory(params)
+		assert(inventory.ok and inventory.count == #inventory.items, inventory.error)
+		local out = {}
+		for _, item in inventory.items do
+			local props = {}
+			for name, value in item.props do table.insert(props, `{name}={value}`) end
+			table.sort(props)
+			table.insert(out, `{item.parent or "-"} {item.n} {item.c}{if item.more then ` +{item.more}` else ""} {table.concat(props, ",")}`)
+		end
+		return table.concat(out, "|"), inventory
+	end
+	local whole, inventory = lines({ path = "StarterGui.Hud" })
+	assert(whole == "- Hud ScreenGui DisplayOrder=<5>|0 Backdrop Frame |0 Preview ViewportFrame +3 Text=string|1 Title TextLabel Text=<Item Shop>,Visible=<false>|3 Stroke UIStroke ", whole)
+	assert(not inventory.truncated and inventory.items[2].onScreen and not inventory.items[3].onScreen)
+	assert(inventory.items[4].reason == "it has Visible=false" and inventory.items[4].w == 200 and inventory.items[4].x == 200)
+	assert(lines({ path = "PlayerGui", depth = 1 }) == "- PlayerGui PlayerGui |0 Hud ScreenGui +2 DisplayOrder=<5>")
+	local cut
+	cut, inventory = lines({ path = "Hud", limit = 2 })
+	assert(cut == "- Hud ScreenGui +1 DisplayOrder=<5>|0 Backdrop Frame +1 " and inventory.truncated, cut)
+	services.ReplicatedStorage = new("ReplicatedStorage", nil)
+	local card = new("Frame", new("Folder", services.ReplicatedStorage, { Name = "UI" }), { Name = "Card", AbsoluteSize = titleSize })
+	new("Frame", card)
+	inventory = select(2, lines({ path = "ReplicatedStorage.UI.Card", include = { "overlaps" } }))
+	assert(inventory.items[2].p == "ReplicatedStorage.UI.Card.Frame" and inventory.items[1].w == 200)
+	assert(inventory.items[1].visible == nil and inventory.items[1].x == nil and inventory.items[1].overlaps == nil)
+	inventory = api.getGuiInventory({ path = "Shop" })
+	assert(not inventory.ok and inventory.absent and string.find(inventory.error, "Run rbx ui PlayerGui", 1, true), inventory.error)
+	assert(api.getGuiInventory({}).count == 0)
 end
 
 do

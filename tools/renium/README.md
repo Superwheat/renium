@@ -142,6 +142,7 @@ These commands edit project files directly so Studio can stay closed; Live Sync 
 rbx f Workspace -n Door --limit 5
 rbx tr Workspace Lobby --depth 2
 rbx in Workspace Lobby.Door -F props,attrs
+rbx ui StarterGui.Shop
 rbx bg Workspace Lobby.Door Anchored Transparency
 rbx bs Workspace Lobby.Door -p 'Transparency=0.5' -p 'CanCollide=false' --push
 rbx bs Workspace Lobby --where 'is:Part Transparency>0.5' -p CanCollide=false --push
@@ -153,6 +154,7 @@ rbx br Workspace Lobby.OldPart Lobby.Sign --push
 ```
 
 - **Targets**: a dotted path (`Lobby.Door`, or `Workspace.Lobby.Door` on `f`/`tr`/`in`), `-i ID`, `-x INDEX`, `-n NAME`, `-c CLASS`, and inline ordinals (`Border[2]`) for same-named siblings. Omit the target on `bg`/`bs` to address the service itself (`rbx bs Lighting -p 'ClockTime=18.25'`).
+- **UI**: `rbx ui TARGET` prints a UI and everything below it with its layout, text, and color values that are not the default, from the project files or, with `-p 1`, from a running client.
 - **Attributes, tags, and batches**: use `-S attribute` for attributes and `-p 'Tags=["Breakable"]'` for tags. Pipe JSON ops (`add`, `upsert`, `set`, `clone`, `rename`, `move`, `remove`) to `rbx ba [SERVICE] --batch - --push` for atomic multi-instance edits, or query stores in bulk with `rbx bb Workspace -j '{"ops":[{"type":"counts"}]}'`.
 
 ### Offline place and model files
@@ -226,7 +228,7 @@ rbx play -x
 ### UI and background input
 
 ```powershell
-rbx ui -p 1 --path Shop --depth 3 --include layout,overlaps
+rbx ui Shop -p 1 --depth 3 --include layout,overlaps
 rbx inp -p 1 wait-clickable "Shop.Open" 5s click "Shop.Open" text "code" key Return --result 'return true' --shot
 rbx inp -p 1 drag "Settings.Volume.Knob" 315,430
 rbx inp -p 1 stick L 0,1 wait 500 stick L 0,0 key ButtonA

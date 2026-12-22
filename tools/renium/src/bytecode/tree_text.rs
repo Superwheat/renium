@@ -3,11 +3,17 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 
+use anyhow::{Context, Result};
+use serde_json::Value;
+
 use crate::bytecode::explorer::{
     BytecodeNodeProjection, TextForm, compact_path_string, text_form_prints_fields,
 };
-use crate::bytecode::value_text::{Place, field_texts};
-use crate::settings::bytecode::SettingsBytecode;
+use crate::bytecode::value_text::{Place, field_texts, value_text};
+use crate::rbx::decode::rbx_reflection_class_is_a;
+use crate::settings::bytecode::{
+    SETTINGS_BINARY_VERSION, SettingsBytecode, SettingsBytecodeInstance,
+};
 
 /// What instances print after their class: the properties, attributes and
 /// tags a caller asked for, as one row of fields by instance index. An
@@ -50,10 +56,11 @@ fn projected_row_fields(projection: &BytecodeNodeProjection<'_>, indices: &[usiz
 
 /// Inspected instances as text: `path Class`, then one line per property
 /// (`Name=value`) and attribute (`@Name=value`) and a line of `#tag` words;
-/// an empty line parts two instances. `None` when the JSON records are due:
-/// the run is not an uncaptured text-mode one with compact keys, the request
-/// names no property, attribute or tag or a record field these lines do not
-/// state, or a path does not fit the dotted form.
+/// an empty line parts two instances. Where every property is asked for, a
+/// last line says how to read the instances below. `None` when the JSON
+/// records are due: the run is not an uncaptured text-mode one with compact
+/// keys, the request names no property, attribute or tag or a record field
+/// these lines do not state, or a path does not fit the dotted form.
 pub(super) fn inspect_text(
     projection: &BytecodeNodeProjection<'_>,
     requested: &str,
@@ -79,11 +86,9 @@ fn inspect_blocks(projection: &BytecodeNodeProjection<'_>, indices: &[usize]) ->
             .path_ordinals_by_index
             .get(*index)
             .and_then(|ordinals| ordinals.as_deref());
-        let mut block = format!(
-            "{} {}",
-            compact_path_string(segments, ordinals)?,
-            projection.document.instances.get(*index)?.class_name
-        );
+        let path = compact_path_string(segments, ordinals)?;
+        let class_name = &projection.document.instances.get(*index)?.class_name;
+        let mut block = format!("{path} {class_name}");
         for field in field_texts(
             projection.properties(*index).as_ref(),
             projection.attributes(*index).as_ref(),
@@ -91,6 +96,27 @@ fn inspect_blocks(projection: &BytecodeNodeProjection<'_>, indices: &[usize]) ->
         ) {
             block.push('\n');
             block.push_str(&field);
+        }
+        let below = projection
+            .children_by_parent
+            .get(*index)
+            .map_or(0, Vec::len);
+        if below > 0 && projection.shows_all_properties() {
+            let is_ui = segments[0] == "StarterGui"
+                || rbx_reflection_database::get().is_ok_and(|database| {
+                    rbx_reflection_class_is_a(database, class_name, "GuiBase2d")
+                });
+            let plain = |ch: char| ch.is_alphanumeric() || matches!(ch, '.' | '_' | '-');
+            let path = if path.chars().all(plain) {
+                path
+            } else {
+                format!("\"{path}\"")
+            };
+            block.push_str(&if is_ui {
+                format!("\n+{below} below: rbx ui {path}")
+            } else {
+                format!("\n+{below} below: rbx tr {path} -F tree,props")
+            });
         }
         blocks.push(block);
     }
@@ -227,6 +253,69 @@ pub(super) fn text_tree(
     text
 }
 
+pub(crate) fn live_ui_text(inventory: &Value, include: &[String]) -> Result<String> {
+    let items = inventory["items"]
+        .as_array()
+        .filter(|items| !items.is_empty() && items.iter().all(|item| item["n"].is_string()))
+        .context("The connected Studio runs an older Renium plugin than `rbx ui TARGET` needs; restart Studio to load the installed one")?;
+    let mut document = SettingsBytecode {
+        version: SETTINGS_BINARY_VERSION,
+        instances: Vec::new(),
+    };
+    let mut children_by_parent = vec![Vec::new(); items.len()];
+    let mut fields = RowFields::new();
+    let count = |value: &Value| value.as_f64().map(|count| count as usize);
+    let every_reason = include.iter().any(|group| group == "visibility");
+    for (index, item) in items.iter().enumerate() {
+        let text = |key: &str| item[key].as_str().unwrap_or_default().to_string();
+        let value = |key: &str| Some(value_text(item.get(key)?, Place::Row));
+        let parent = count(&item["parent"]).filter(|parent| *parent < index);
+        if let Some(parent) = parent {
+            children_by_parent[parent].push(index);
+        }
+        document.instances.push(SettingsBytecodeInstance::new(
+            text("id"),
+            text("n"),
+            text("c"),
+            parent,
+        ));
+        let mut row = field_texts(item.get("props"), None, Place::Row);
+        if let (Some(width), Some(height)) = (value("w"), value("h")) {
+            row.push(match (value("x"), value("y")) {
+                (Some(x), Some(y)) => format!("px={width}x{height}@{x},{y}"),
+                _ => format!("px={width}x{height}"),
+            });
+        }
+        if let Some(reason) = item.get("reason").filter(|_| index == 0 || every_reason) {
+            row.push(format!("unseen={}", value_text(reason, Place::Row)));
+        } else if item["visible"] == true && item["onScreen"] == false {
+            row.push("offscreen".to_string());
+        }
+        row.extend(
+            ["content", "cell", "grid", "canvas", "window", "overlaps"]
+                .into_iter()
+                .filter_map(|key| Some(format!("{key}={}", value(key)?))),
+        );
+        if !row.is_empty() {
+            fields.insert(index, row.join(" "));
+        }
+    }
+    for (item, children) in items.iter().zip(&mut children_by_parent) {
+        let unlisted = count(&item["more"]).unwrap_or(0);
+        children.extend(std::iter::repeat_n(usize::MAX, unlisted));
+    }
+    let shown = (0..items.len()).collect();
+    let mut text = text_tree(&document, &children_by_parent, 0, &shown, &fields);
+    if inventory["truncated"] == true {
+        let _ = write!(text, "\n{}", limit_note(items.len()));
+    }
+    Ok(text)
+}
+
+pub(super) fn limit_note(shown: usize) -> String {
+    format!("{shown} shown, the limit; --limit N for more")
+}
+
 impl Tree<'_> {
     fn children_of(&self, index: usize) -> &[usize] {
         self.children_by_parent
@@ -352,4 +441,120 @@ fn plain_name(name: &str, before_fields: bool) -> bool {
         && name.trim() == name
         && !name.contains(['\n', '\r', '"', ':', '[', ']'])
         && !reads_as_a_field
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn shop() -> Value {
+        let card = |x: i64| json!({"n": "Card", "c": "Frame", "parent": 1, "more": 3, "visible": true, "onScreen": true, "w": 200, "h": 80, "x": x, "y": 300, "props": []});
+        json!({"ok": true, "truncated": false, "items": [
+            {"n": "Shop", "c": "ScreenGui", "props": {"DisplayOrder": 2}},
+            {
+                "n": "Window", "c": "ScrollingFrame", "parent": 0, "visible": true, "onScreen": true,
+                "w": 900, "h": 600, "x": 640, "y": 360, "canvas": [900, 1200],
+                "props": {"Size": {"_type": "UDim2", "xScale": 0, "xOffset": 900, "yScale": 0, "yOffset": 600}},
+            },
+            {
+                "n": "Title", "c": "TextLabel", "parent": 1, "visible": true, "onScreen": false,
+                "w": 300, "h": 40, "x": 1400, "y": 60, "reason": "its center 1400,60 is outside the 1280x720 screen",
+                "props": {"Text": "Item Shop"},
+            },
+            card(640),
+            card(640),
+            card(860),
+        ]})
+    }
+
+    #[test]
+    fn an_instance_shown_with_every_property_says_how_to_read_what_is_below_it() {
+        let instance = |name: &str, class_name: &str, parent: Option<usize>| {
+            SettingsBytecodeInstance::new(
+                name.to_string(),
+                name.to_string(),
+                class_name.to_string(),
+                parent,
+            )
+        };
+        let document = SettingsBytecode {
+            version: SETTINGS_BINARY_VERSION,
+            instances: vec![
+                instance("ServerStorage", "ServerStorage", None),
+                instance("Item Card", "Frame", Some(0)),
+                instance("Buy", "TextButton", Some(1)),
+                instance("Pets", "Folder", Some(0)),
+                instance("Cat", "Model", Some(3)),
+            ],
+        };
+        let paths = [
+            vec!["ServerStorage"],
+            vec!["ServerStorage", "Item Card"],
+            vec!["ServerStorage", "Item Card", "Buy"],
+            vec!["ServerStorage", "Pets"],
+        ]
+        .map(|path| Some(path.into_iter().map(str::to_string).collect::<Vec<_>>()));
+        let shown = |field: &str| {
+            let fields = HashSet::from([field.to_string()]);
+            let projection = BytecodeNodeProjection {
+                document: &document,
+                children_by_parent: &[vec![1, 3], vec![2], vec![], vec![4], vec![]],
+                path_segments_by_index: &paths,
+                path_ordinals_by_index: &[],
+                canonical_settings_ids_by_index: &[],
+                source_paths_by_index: &[],
+                mode: crate::app::output::OutputMode::Compact,
+                fields: Some(&fields),
+            };
+            inspect_blocks(&projection, &[1, 2, 3]).unwrap()
+        };
+        assert_eq!(
+            shown("props"),
+            "ServerStorage.Item Card Frame\n+1 below: rbx ui \"ServerStorage.Item Card\"\n\nServerStorage.Item Card.Buy TextButton\n\nServerStorage.Pets Folder\n+1 below: rbx tr ServerStorage.Pets -F tree,props"
+        );
+        assert!(!shown("size").contains("below"));
+    }
+
+    #[test]
+    fn a_running_clients_ui_prints_as_a_tree_with_its_values_and_pixels() {
+        assert_eq!(
+            live_ui_text(&shop(), &[]).unwrap(),
+            "Shop ScreenGui DisplayOrder=2\n Window ScrollingFrame Size={0,900},{0,600} px=900x600@640,360 canvas=[900,1200]\n  Title TextLabel Text=\"Item Shop\" px=300x40@1400,60 offscreen\n  Card[1-2] Frame +3 px=200x80@640,300\n  Card[3] Frame +3 px=200x80@860,300"
+        );
+        let mut cut = shop();
+        cut["truncated"] = json!(true);
+        let text = live_ui_text(&cut, &["visibility".to_string()]).unwrap();
+        assert!(
+            text.contains("@1400,60 unseen=\"its center 1400,60 is outside the 1280x720 screen\""),
+            "{text}"
+        );
+        assert!(
+            text.ends_with("\n6 shown, the limit; --limit N for more"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_target_outside_the_screen_guis_prints_its_size_alone_and_a_hidden_one_says_why() {
+        let one = |item: Value| live_ui_text(&json!({"items": [item]}), &[]).unwrap();
+        assert_eq!(
+            one(json!({"n": "Card", "c": "Frame", "w": 90, "h": 40, "props": []})),
+            "Card Frame px=90x40"
+        );
+        assert_eq!(
+            one(
+                json!({"n": "Buy", "c": "TextButton", "visible": false, "onScreen": true, "reason": "Shop has Enabled=false", "w": 9, "h": 9, "x": 5, "y": 5})
+            ),
+            "Buy TextButton px=9x9@5,5 unseen=\"Shop has Enabled=false\""
+        );
+    }
+
+    #[test]
+    fn a_listing_from_an_older_plugin_says_to_restart_studio() {
+        for items in [json!([]), json!([{"p": "Shop.Buy", "c": "TextButton"}])] {
+            let error = live_ui_text(&json!({"items": items}), &[]).unwrap_err();
+            assert!(error.to_string().contains("restart Studio"), "{error}");
+        }
+    }
 }
