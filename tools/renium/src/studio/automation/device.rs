@@ -85,97 +85,303 @@ fn close_toolbar(bridge: &BridgeServer, target: BridgeTarget, runtime: &str) -> 
     Ok(())
 }
 
-fn play_client(bridge: &BridgeServer, edit: &str, player: Option<&str>) -> Result<Option<String>> {
-    if PlayState::read(bridge, edit)?.running.is_empty() {
-        return Ok(None);
+fn stopped_viewport(bridge: &BridgeServer, target: BridgeTarget, runtime: &str) -> Result<Value> {
+    close_toolbar(bridge, target, runtime)?;
+    let mut status = call(bridge, target, runtime, json!({ "action": "status" }))?;
+    Ok(status["viewport"].take())
+}
+
+fn play_clients(bridge: &BridgeServer, edit: &str, player: Option<&str>) -> Result<Vec<Value>> {
+    let mut clients = PlayState::read(bridge, edit)?.running;
+    if clients.is_empty() {
+        return Ok(clients);
     }
-    bridge
-        .play_runtime_for_request(BridgeTarget::Client, player, edit)
-        .map(Some)
-        .with_context(|| match player {
-            Some(player) => {
+    clients.retain(|client| client["role"] == BRIDGE_ROLE_PLAY_CLIENT);
+    if let Some(player) = player {
+        let named = bridge
+            .play_runtime_for_request(BridgeTarget::Client, Some(player), edit)
+            .with_context(|| {
                 format!("No Play client matches player '{player}'; `rbx cs` lists them")
-            }
-            None => "This Play session has no client to simulate a device on. Retry once `rbx cs` lists one; a Run session never has one, `rbx play -r --mode play --device NAME` starts one that does".to_string(),
+            })?;
+        clients.retain(|client| client["runtimeId"] == named);
+    }
+    anyhow::ensure!(
+        !clients.is_empty(),
+        "This Play session has no client to simulate a device on. Retry once `rbx cs` lists one; a Run session never has one, `rbx play -r --mode play --device NAME` starts one that does"
+    );
+    Ok(clients)
+}
+
+fn each_client(
+    bridge: &BridgeServer,
+    clients: &[Value],
+    ask: impl Fn(&str) -> Result<Value> + Sync,
+) -> Vec<Result<Value>> {
+    let ask = &ask;
+    let lease = &bridge.active_request_lease();
+    thread::scope(|scope| {
+        let workers = clients
+            .iter()
+            .map(|client| {
+                scope.spawn(move || {
+                    let _lease = lease
+                        .clone()
+                        .map(|lease| bridge.inherit_request_lease(lease))
+                        .transpose()?;
+                    ask(client["runtimeId"].as_str().unwrap_or_default())
+                })
+            })
+            .collect::<Vec<_>>();
+        workers
+            .into_iter()
+            .map(|worker| worker.join().expect("a client request panicked"))
+            .collect()
+    })
+}
+
+fn row(mut answer: Value, device: &str) -> Value {
+    let mut row = json!({
+        "device": answer["device"]["name"].as_str().unwrap_or(device),
+        "touch": answer["inputCapabilities"]["touch"],
+    });
+    for key in [
+        "viewport",
+        "orientation",
+        "orientationNote",
+        "deviceNote",
+        "clients",
+        "result",
+        "shot",
+        "error",
+    ] {
+        row[key] = answer[key].take();
+    }
+    compact_json(row)
+}
+
+fn run_on_clients(
+    bridge: &BridgeServer,
+    edit: &str,
+    clients: &[Value],
+    request: &Value,
+) -> Result<Value> {
+    let stops = request["action"] == "stop";
+    let switches = stops || request["action"] == "set";
+    let session = |current: Value| {
+        let request = compact_json(json!({ "action": "session", "current": current }));
+        call(bridge, BridgeTarget::Edit, edit, request)
+    };
+    if switches {
+        session(Value::Null)?;
+    }
+    let mut answers = each_client(bridge, clients, |runtime| {
+        let mut answer = call(bridge, BridgeTarget::Client, runtime, request.clone())?;
+        if stops {
+            answer["viewport"] = stopped_viewport(bridge, BridgeTarget::Client, runtime)?;
+        }
+        Ok(answer)
+    });
+    let ok = answers.iter().all(Result::is_ok);
+    if switches
+        && ok
+        && clients.len() == bridge.play_runtime_count(BridgeTarget::Client, edit)
+        && let Some(Ok(answer)) = answers.first()
+    {
+        session(answer["configuration"].clone())?;
+    }
+    if answers.len() == 1 || answers.iter().all(Result::is_err) {
+        let mut answer = answers.swap_remove(0)?;
+        answer["configuration"].take();
+        return Ok(compact_json(answer));
+    }
+    let mut note = Value::Null;
+    for answer in answers.iter_mut().flatten() {
+        if answer["deviceNote"].is_string() {
+            note = answer["deviceNote"].take();
+        }
+    }
+    let rows = clients
+        .iter()
+        .zip(answers)
+        .enumerate()
+        .map(|(index, (client, answer))| {
+            let mut row = match answer {
+                Ok(mut answer) if request["details"] == true => {
+                    for key in ["ok", "action", "playRunning", "configuration"] {
+                        answer[key].take();
+                    }
+                    compact_json(answer)
+                }
+                Ok(answer) => row(answer, "off"),
+                Err(error) => json!({ "error": format!("{error:#}") }),
+            };
+            row["player"] = match client["playerName"].as_str() {
+                Some(name) => json!(name),
+                None => json!((index + 1).to_string()),
+            };
+            row
         })
+        .collect::<Vec<_>>();
+    Ok(compact_json(json!({
+        "ok": ok,
+        "action": request["action"],
+        "playRunning": true,
+        "deviceNote": note,
+        "clients": rows,
+    })))
 }
 
 pub(super) fn run(
     bridge: &BridgeServer,
     edit: &str,
     player: Option<&str>,
-    mut request: Value,
-    launch: bool,
+    request: Value,
 ) -> Result<Value> {
-    let stops = request["action"] == "stop";
-    let client = if request["action"] == "list" {
-        None
-    } else {
-        play_client(bridge, edit, player)?
-    };
-    let (target, runtime) = match client.as_deref() {
-        Some(client) => (BridgeTarget::Client, client),
-        None => (BridgeTarget::Edit, edit),
-    };
-    if !stops && request["action"] != "set" {
-        return call(bridge, target, runtime, request);
-    }
-    let session = |current: Value| {
-        let request = compact_json(json!({ "action": "session", "current": current }));
-        call(bridge, BridgeTarget::Edit, edit, request)
-    };
-    if client.is_some() {
-        session(Value::Null)?;
-    }
-    let launch = launch && client.is_none();
-    request["session"] = json!(launch);
-    let applied = call(bridge, target, runtime, request);
-    if launch && applied.is_err() {
-        let _ = restore(bridge, edit);
-    }
-    let mut result = applied?;
-    let configuration = result["configuration"].take();
-    if client.is_some() {
-        if bridge.studio_pid_for_runtime(target, runtime).ok()
-            == bridge.studio_pid_for_runtime(BridgeTarget::Edit, edit).ok()
-        {
-            session(configuration)?;
+    if request["action"] != "list" {
+        let clients = play_clients(bridge, edit, player)?;
+        if !clients.is_empty() {
+            return run_on_clients(bridge, edit, &clients, &request);
         }
-    } else if !launch && configuration.is_object() {
+    }
+    let stops = request["action"] == "stop";
+    let mut result = call(bridge, BridgeTarget::Edit, edit, request)?;
+    let configuration = result["configuration"].take();
+    if configuration.is_object() {
         bridge.set_desired_device_request(configuration);
     }
     if stops {
-        close_toolbar(bridge, target, runtime)?;
-    }
-    if launch {
-        for key in ["ok", "action", "playRunning", "viewport", "orientation"] {
-            result[key].take();
-        }
-    } else if stops {
-        let status = call(bridge, target, runtime, json!({ "action": "status" }))?;
-        result["viewport"] = status["viewport"].clone();
+        result["viewport"] = stopped_viewport(bridge, BridgeTarget::Edit, edit)?;
     }
     Ok(compact_json(result))
 }
 
-/// Applies the device a test starts with. Without one, the plugin reads
-/// Studio's own device while it still can, for a switch during the test.
+pub(super) fn on_every_client(result: Value) -> Result<Value> {
+    for row in result["clients"].as_array().into_iter().flatten() {
+        if let Some(error) = row["error"].as_str() {
+            bail!("{}: {error}", row["player"].as_str().unwrap_or_default());
+        }
+    }
+    Ok(result)
+}
+
+/// Applies the device a test starts with, or only looks it up for clients that
+/// have a Studio process of their own. Without one, the plugin reads Studio's
+/// own device while it still can, for a switch during the test.
 pub(super) fn prepare(
     bridge: &BridgeServer,
     edit: &str,
     device: Option<&Value>,
+    own_processes: bool,
 ) -> Result<Option<Value>> {
-    if let Some(device) = device {
-        return run(bridge, edit, None, device.clone(), true).map(Some);
+    let Some(mut request) = device.cloned() else {
+        let read = json!({ "action": "capture-status" });
+        if let Err(error) = call(bridge, BridgeTarget::Edit, edit, read) {
+            log_global(
+                5,
+                format_args!("[renium] Studio's own device is unknown: {error:#}"),
+            );
+        }
+        return Ok(None);
+    };
+    let stops = request["action"] == "stop";
+    if own_processes {
+        if !stops {
+            request["action"] = json!("check");
+            call(bridge, BridgeTarget::Edit, edit, request)?;
+        }
+        return Ok(None);
     }
-    let read = json!({ "action": "capture-status" });
-    if let Err(error) = call(bridge, BridgeTarget::Edit, edit, read) {
-        log_global(
-            5,
-            format_args!("[renium] Studio's own device is unknown: {error:#}"),
-        );
+    request["session"] = json!(true);
+    let applied = call(bridge, BridgeTarget::Edit, edit, request);
+    if applied.is_err() {
+        let _ = restore(bridge, edit);
     }
-    Ok(None)
+    let mut result = applied?;
+    if stops {
+        close_toolbar(bridge, BridgeTarget::Edit, edit)?;
+    }
+    for key in [
+        "ok",
+        "action",
+        "playRunning",
+        "viewport",
+        "orientation",
+        "configuration",
+    ] {
+        result[key].take();
+    }
+    Ok(Some(compact_json(result)))
+}
+
+fn enlarge_small_view(bridge: &BridgeServer, client: &Value, screen: &Value) -> Result<()> {
+    let view = ["width", "height"].map(|side| screen[side].as_f64().unwrap_or_default());
+    anyhow::ensure!(view[1] > 1.0, "its game view is not drawn yet");
+    #[cfg(any(windows, target_os = "macos"))]
+    {
+        let runtime = client["runtimeId"].as_str().unwrap_or_default();
+        let pid = bridge.studio_pid_for_runtime(BridgeTarget::Client, runtime)?;
+        input_inject::enlarge_small_view(pid, view)?;
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let _ = (bridge, client);
+    Ok(())
+}
+
+pub(super) fn open_clients(
+    bridge: &BridgeServer,
+    edit: &str,
+    clients: &[Value],
+    device: Option<&Value>,
+    wait: PollWait<'_>,
+) -> Result<Option<Value>> {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let read = json!({ "action": "status", "includeSettle": true });
+    let screens = loop {
+        let screens = each_client(bridge, clients, |runtime| {
+            call(bridge, BridgeTarget::Client, runtime, read.clone())
+        });
+        let drawn = screens.iter().all(|screen| {
+            screen
+                .as_ref()
+                .is_ok_and(|screen| screen["viewport"]["height"].as_f64() > Some(1.0))
+        });
+        let caller_left = bridge
+            .active_request_lease()
+            .is_some_and(|lease| lease.is_cancelled());
+        if drawn || caller_left || Instant::now() >= deadline {
+            break screens;
+        }
+        wait(PLAY_POLL);
+    };
+    let mut settle = 0.0_f64;
+    for (client, screen) in clients.iter().zip(screens) {
+        let enlarged = screen.and_then(|screen| {
+            settle = settle.max(screen["settleSeconds"].as_f64().unwrap_or_default());
+            enlarge_small_view(bridge, client, &screen["viewport"])
+        });
+        if let Err(error) = enlarged {
+            log_global(
+                5,
+                format_args!(
+                    "[renium] the window of {} keeps its size: {error:#}",
+                    client["playerName"]
+                ),
+            );
+        }
+    }
+    let Some(device) = device else {
+        return Ok(None);
+    };
+    let mut result = if device["action"] == "set" {
+        wait(Duration::from_secs_f64(settle.clamp(0.0, 5.0)));
+        on_every_client(run_on_clients(bridge, edit, clients, device)?)?
+    } else {
+        run_on_clients(bridge, edit, clients, &json!({ "action": "status" }))?
+    };
+    for key in ["ok", "action", "playRunning"] {
+        result[key].take();
+    }
+    Ok(Some(compact_json(result)))
 }
 
 pub(super) fn restore(bridge: &BridgeServer, edit: &str) -> Result<()> {
@@ -217,7 +423,7 @@ pub(crate) fn result(args: &StudioDeviceArgs, bridge: &BridgeServer) -> Result<V
     let edit = bridge
         .runtime_pin_for_selector(BridgeTarget::Edit, None)?
         .runtime_id;
-    run(bridge, &edit, player, request, false)
+    run(bridge, &edit, player, request)
 }
 
 pub(super) fn running(args: &StartStopPlayArgs, launched: &Value) -> Value {
@@ -226,7 +432,6 @@ pub(super) fn running(args: &StartStopPlayArgs, launched: &Value) -> Value {
         None,
         json!({
             "action": "status",
-            "player": "1",
             "bridgeWaitSeconds": args.bridge.wait_seconds,
             "bridgePorts": args.bridge.ports,
         }),
@@ -260,25 +465,10 @@ pub(crate) fn command(args: StudioDeviceArgs) -> Result<()> {
     let mut devices = Vec::new();
     for device in &args.devices {
         let shot = args.shot.as_deref().map(|path| named_shot(path, device));
-        let mut entry = step(&args, Some(device.as_str()), shot.as_deref())
+        let entry = step(&args, Some(device.as_str()), shot.as_deref())
             .unwrap_or_else(|error| json!({ "ok": false, "error": format!("{error:#}") }));
         ok &= entry["ok"] == true;
-        let mut row = json!({
-            "device": entry["device"]["name"].as_str().unwrap_or(device),
-            "touch": entry["inputCapabilities"]["touch"],
-        });
-        for key in [
-            "viewport",
-            "orientation",
-            "orientationNote",
-            "deviceNote",
-            "result",
-            "shot",
-            "error",
-        ] {
-            row[key] = entry[key].take();
-        }
-        devices.push(compact_json(row));
+        devices.push(row(entry, device));
     }
     print_input_result(json!({ "ok": ok, "devices": devices }))
 }
@@ -301,39 +491,60 @@ fn step(args: &StudioDeviceArgs, device: Option<&str>, shot: Option<&Path>) -> R
         Some(&args.bridge),
     )?;
     let client = entry["playRunning"] == true;
-    let failed = |entry: &mut Value, error: anyhow::Error| {
-        entry["ok"] = json!(false);
+    let mut ok = entry["ok"] == true;
+    if let Some(rows) = entry.get_mut("clients").and_then(Value::as_array_mut) {
+        for row in rows.iter_mut().filter(|row| row["error"].is_null()) {
+            let player = row["player"].as_str().unwrap_or_default().to_string();
+            let shot = shot.map(|path| named_shot(path, &player));
+            ok &= look(args, row, client, Some(&player), shot.as_deref());
+        }
+    } else {
+        ok &= look(args, &mut entry, client, args.player.as_deref(), shot);
+    }
+    entry["ok"] = json!(ok);
+    Ok(entry)
+}
+
+fn look(
+    args: &StudioDeviceArgs,
+    entry: &mut Value,
+    client: bool,
+    player: Option<&str>,
+    shot: Option<&Path>,
+) -> bool {
+    let mut ok = true;
+    let mut failed = |error: anyhow::Error| {
+        ok = false;
         json!({ "error": format!("{error:#}") })
     };
     if let Some(code) = &args.result {
-        let measured =
-            measure(args, code, client).unwrap_or_else(|error| failed(&mut entry, error));
-        entry["result"] = measured;
+        entry["result"] = measure(args, code, client, player).unwrap_or_else(&mut failed);
     }
     if let Some(path) = shot {
         let output = absolute_from_cwd(path.to_path_buf());
-        let captured = daemon_result(
+        entry["shot"] = daemon_result(
             op::SHOT,
             None,
             json!({
                 "output": output,
                 "client": client,
                 "studio": !client,
-                "player": args.player,
+                "player": player,
             }),
             false,
             Some(&args.bridge),
-        );
-        let captured = match captured {
-            Ok(_) => json!(output),
-            Err(error) => failed(&mut entry, error),
-        };
-        entry["shot"] = captured;
+        )
+        .map_or_else(&mut failed, |_| json!(output));
     }
-    Ok(entry)
+    ok
 }
 
-fn measure(args: &StudioDeviceArgs, code: &str, client: bool) -> Result<Value> {
+fn measure(
+    args: &StudioDeviceArgs,
+    code: &str,
+    client: bool,
+    player: Option<&str>,
+) -> Result<Value> {
     let run = daemon_result(
         op::LUAU,
         None,
@@ -342,7 +553,7 @@ fn measure(args: &StudioDeviceArgs, code: &str, client: bool) -> Result<Value> {
             "timeout": default_luau_run_timeout(code),
             "client": client,
             "edit": !client,
-            "player": args.player,
+            "player": player,
         }),
         false,
         Some(&args.bridge),
@@ -385,16 +596,18 @@ mod tests {
 
     type Calls = Arc<Mutex<Vec<(String, Value)>>>;
 
-    fn studio(answer: fn(&str, &Value) -> Value, playing: bool) -> (BridgeServer, Calls) {
+    fn studio(answer: fn(&str, &Value) -> Value, players: &[&str]) -> (BridgeServer, Calls) {
         let bridge = fixture();
         let calls = Calls::default();
+        let playing = !players.is_empty();
         let mut runtimes = vec![edit_info("edit", 20)];
-        if playing {
+        for player in players {
+            let runtime = player.to_ascii_lowercase();
             runtimes.push(play_info(
-                "client",
+                &runtime,
                 "edit",
                 BRIDGE_ROLE_PLAY_CLIENT,
-                "Ann",
+                player,
                 20,
             ));
         }
@@ -431,16 +644,25 @@ mod tests {
         json!({
             "ok": true,
             "simulating": true,
+            "device": { "name": "iPhone 16 Pro" },
             "viewport": { "width": 749, "height": 381 },
             "configuration": { "action": "set", "device": "iphone_16_pro" },
         })
     }
 
+    fn row_of(player: &str) -> Value {
+        json!({
+            "player": player,
+            "device": "iPhone 16 Pro",
+            "viewport": { "width": 749, "height": 381 },
+        })
+    }
+
     #[test]
     fn a_running_client_switches_once_edit_knows_what_to_restore() {
-        let (bridge, calls) = studio(switched, true);
+        let (bridge, calls) = studio(switched, &["Ann"]);
         let request = device_request("set", Some("iPhone 16 Pro"), None, None);
-        let switched = run(&bridge, "edit", None, request, false).unwrap();
+        let switched = run(&bridge, "edit", None, request).unwrap();
         assert_eq!(switched["viewport"]["width"], 749);
         assert!(switched.get("configuration").is_none());
         let calls = calls.lock().unwrap();
@@ -449,10 +671,137 @@ mod tests {
             calls[0],
             ("edit".to_string(), json!({ "action": "session" }))
         );
-        assert_eq!(calls[1].0, "client");
+        assert_eq!(calls[1].0, "ann");
         assert_eq!(calls[1].1["device"], "iPhone 16 Pro");
         assert_eq!(calls[2].0, "edit");
         assert_eq!(calls[2].1["current"]["device"], "iphone_16_pro");
+    }
+
+    #[test]
+    fn every_client_switches_and_answers_with_its_own_screen() {
+        let (bridge, calls) = studio(
+            |runtime, params| {
+                if runtime == "bob" && params["device"] == "Fridge" {
+                    json!({ "ok": false, "error": "Unknown device 'Fridge'" })
+                } else {
+                    switched(runtime, params)
+                }
+            },
+            &["Bob", "Ann"],
+        );
+        let taken = || std::mem::take(&mut *calls.lock().unwrap());
+        let set = |name, player| {
+            let request = device_request("set", Some(name), None, None);
+            run(&bridge, "edit", player, request).unwrap()
+        };
+
+        assert_eq!(
+            set("iPhone 16 Pro", None),
+            json!({
+                "ok": true,
+                "action": "set",
+                "playRunning": true,
+                "clients": [row_of("Ann"), row_of("Bob")],
+            })
+        );
+        let mut asked = taken();
+        assert_eq!(
+            asked.pop().unwrap().1["current"]["device"],
+            "iphone_16_pro",
+            "a restart keeps the device all clients show"
+        );
+        asked.sort_by(|left, right| left.0.cmp(&right.0));
+        let runtimes = asked.iter().map(|(runtime, _)| runtime.as_str());
+        assert_eq!(runtimes.collect::<Vec<_>>(), ["ann", "bob", "edit"]);
+
+        let one = set("iPhone 16 Pro", Some("2"));
+        assert_eq!(one["device"]["name"], "iPhone 16 Pro");
+        let asked = taken();
+        assert_eq!(asked.len(), 2);
+        assert_eq!(asked[1].0, "bob");
+
+        let partly = set("Fridge", None);
+        assert_eq!(partly["ok"], false);
+        assert_eq!(partly["clients"][0], row_of("Ann"));
+        assert_eq!(partly["clients"][1]["player"], "Bob");
+        assert!(
+            partly["clients"][1]["error"]
+                .as_str()
+                .unwrap()
+                .contains("Fridge")
+        );
+        assert!(
+            taken()
+                .iter()
+                .all(|(_, params)| params["current"].is_null())
+        );
+
+        let status = device_request("status", None, None, None);
+        let status = run(&bridge, "edit", None, status).unwrap();
+        assert_eq!(status["clients"], json!([row_of("Ann"), row_of("Bob")]));
+    }
+
+    #[test]
+    fn clients_with_their_own_windows_start_on_the_device() {
+        let (bridge, calls) = studio(
+            |runtime, params| {
+                if runtime == "bob" && params["device"] == "Fridge" {
+                    return json!({ "ok": false, "error": "SetDeviceAsync failed" });
+                }
+                let mut answer = switched(runtime, params);
+                answer["deviceNote"] = json!("iPhone 16 Pro has the closest screen");
+                answer["settleSeconds"] = json!(2.5);
+                answer
+            },
+            &["Ann", "Bob"],
+        );
+        let taken = || std::mem::take(&mut *calls.lock().unwrap());
+        let request = device_request("set", Some("iPhone 17 Pro"), None, None);
+        assert_eq!(
+            prepare(&bridge, "edit", Some(&request), true).unwrap(),
+            None
+        );
+        let looked_up = json!({ "action": "check", "device": "iPhone 17 Pro" });
+        assert_eq!(taken(), [("edit".to_string(), looked_up)]);
+
+        let clients = play_clients(&bridge, "edit", None).unwrap();
+        let waited = Mutex::new(Vec::new());
+        let open = |device: Option<&Value>| {
+            open_clients(&bridge, "edit", &clients, device, &|time| {
+                waited.lock().unwrap().push(time);
+            })
+        };
+        assert_eq!(
+            open(Some(&request)).unwrap(),
+            Some(json!({
+                "deviceNote": "iPhone 16 Pro has the closest screen",
+                "clients": [row_of("Ann"), row_of("Bob")],
+            }))
+        );
+        assert_eq!(*waited.lock().unwrap(), [Duration::from_millis(2500)]);
+        let mut asked = taken();
+        assert_eq!(asked.pop().unwrap().1["current"]["device"], "iphone_16_pro");
+        asked.retain(|(_, params)| params["action"] == "set");
+        asked.sort_by(|left, right| left.0.cmp(&right.0));
+        assert_eq!(
+            asked,
+            [
+                ("ann".to_string(), request.clone()),
+                ("bob".to_string(), request)
+            ]
+        );
+
+        let refused = device_request("set", Some("Fridge"), None, None);
+        let error = format!("{:#}", open(Some(&refused)).unwrap_err());
+        assert!(error.contains("Bob: SetDeviceAsync failed"), "{error}");
+        taken();
+        assert!(open(Some(&json!({ "action": "stop" }))).unwrap().unwrap()["clients"].is_array());
+        assert_eq!(open(None).unwrap(), None);
+        assert!(
+            taken()
+                .iter()
+                .all(|(_, params)| params["action"] == "status")
+        );
     }
 
     #[test]
@@ -465,15 +814,15 @@ mod tests {
                     json!({ "ok": true, "viewport": { "width": 749, "height": 381 } })
                 }
             },
-            true,
+            &["Ann"],
         );
         let status = device_request("status", None, None, None);
         assert_eq!(
-            run(&bridge, "edit", None, status, false).unwrap()["viewport"]["width"],
+            run(&bridge, "edit", None, status).unwrap()["viewport"]["width"],
             749
         );
         let request = device_request("set", Some("iPhone 16 Pro"), None, None);
-        let error = run(&bridge, "edit", None, request, false).unwrap_err();
+        let error = run(&bridge, "edit", None, request).unwrap_err();
         assert!(format!("{error:#}").contains("did not start"), "{error:#}");
         let calls = calls.lock().unwrap();
         assert_eq!(calls.len(), 2);
@@ -490,10 +839,10 @@ mod tests {
                     json!({ "ok": true, "simulating": true })
                 }
             },
-            false,
+            &[],
         );
         let request = device_request("set", Some("iPhone 16 Pro"), None, None);
-        run(&bridge, "edit", None, request, true).unwrap_err();
+        prepare(&bridge, "edit", Some(&request), false).unwrap_err();
         let calls = calls.lock().unwrap();
         assert_eq!(calls.len(), 2);
         assert_eq!(calls[0].1["session"], true);
@@ -584,6 +933,33 @@ mod tests {
     }
 
     #[test]
+    fn a_device_is_measured_and_captured_on_every_client() {
+        crate::daemon::TEST_DAEMON.set(Some(|operation, params| match operation {
+            op::DEVICE => json!({
+                "ok": true,
+                "action": "set",
+                "playRunning": true,
+                "clients": [{ "player": "Ann" }, { "player": "Bob" }],
+            }),
+            op::LUAU => json!({ "ok": true, "results": [params["player"]] }),
+            op::SHOT if params["player"] == "Bob" => Value::Null,
+            op::SHOT => json!({ "ok": true, "path": params["output"] }),
+            _ => panic!("unexpected operation {operation}"),
+        }));
+        let line = ["dev", "set", "iPhone 7", "--result", "1", "--shot", "a.png"];
+        let args = StudioDeviceArgs::try_parse_from(line).unwrap();
+        let (done, output, _) = capture_output(CaptureMode::Structured, || command(args));
+        crate::daemon::TEST_DAEMON.set(None);
+        assert!(done.is_err());
+        let output = output.unwrap();
+        assert_eq!(output["ok"], false);
+        let [ann, bob] = [&output["clients"][0], &output["clients"][1]];
+        assert_eq!([&ann["result"], &bob["result"]], ["Ann", "Bob"]);
+        assert!(ann["shot"].as_str().unwrap().ends_with("a-ann.png"));
+        assert!(bob["shot"]["error"].is_string());
+    }
+
+    #[test]
     fn a_restart_keeps_the_device_and_reports_the_running_client() {
         let mut args = TestPlayArgs::try_parse_from(["test", "--restart", "--keep-open"])
             .unwrap()
@@ -609,6 +985,7 @@ mod tests {
             }
             op::DEVICE => {
                 assert_eq!(params["action"], "status");
+                assert!(params["player"].is_null(), "every client is asked");
                 json!({
                     "ok": true,
                     "action": "status",

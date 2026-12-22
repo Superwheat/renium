@@ -4405,13 +4405,15 @@ updateMouse()
 				"Renium did not start this Play session, so its device stays as it is. When it ends, start your own with `rbx play -s --device NAME`"
 			)
 			deviceSession = deviceSession
-				or { restore = assert(editDevice, "Studio's own device is unknown. Retry after `rbx play -r --device NAME`") }
+				or if playSession.mode == "multi"
+					then {}
+					else { restore = assert(editDevice, "Studio's own device is unknown. Retry after `rbx play -r --device NAME`") }
 			deviceSession.current = params.current or deviceSession.current
 			return { ok = true, action = action }
 		end
 		if playRunning and not isClient and action ~= "list" then
 			assert(action == "capture-status", "Play is running without a connected client. Retry when `rbx cs` lists one")
-			local shown = deviceSession and deviceSession.current or editDevice
+			local shown = deviceSession and deviceSession.restore and deviceSession.current or editDevice
 			return {
 				ok = true,
 				action = "status",
@@ -4626,7 +4628,8 @@ updateMouse()
 
 		local function screenLock()
 			local starter = game:GetService("StarterGui")
-			local gui = isClient and game:GetService("Players").LocalPlayer:FindFirstChildOfClass("PlayerGui") or starter
+			local player = isClient and game:GetService("Players").LocalPlayer
+			local gui = player and player:FindFirstChildOfClass("PlayerGui") or starter
 			return gui.ScreenOrientation, if gui.ScreenOrientation == starter.ScreenOrientation then "StarterGui" else "PlayerGui"
 		end
 
@@ -4754,12 +4757,12 @@ updateMouse()
 				end
 			end
 			return { ok = true, action = action, simulating = configuration().action == "set" }
-		elseif action ~= "set" and action ~= "stop" then
+		elseif action ~= "set" and action ~= "stop" and action ~= "check" then
 			error(`Unknown device action '{action}'`, 0)
 		end
 
 		local target, deviceNote = { action = action }, nil
-		if action == "set" then
+		if action ~= "stop" then
 			if params.device ~= nil then
 				local device, note = resolveDevice(params.device)
 				target.device, deviceNote = device.id, note
@@ -4772,6 +4775,9 @@ updateMouse()
 				target.device or orientation or scalingMode or target.width or target.pixelDensity,
 				"Set requires a device or configuration option"
 			)
+		end
+		if action == "check" then
+			return { ok = true, action = action }
 		end
 		local before = configuration()
 		local size = viewportSize()
@@ -5274,6 +5280,10 @@ updateMouse()
 	local function endDeviceSession()
 		local session = deviceSession
 		if session == nil or session.ended then
+			return
+		end
+		if session.restore == nil then
+			deviceSession = nil
 			return
 		end
 		session.ended = true

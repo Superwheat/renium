@@ -2965,18 +2965,30 @@ fn add_test_players_result(bridge: &BridgeServer, count: u32, wait: PollWait<'_>
                     .and_then(Value::as_str)
                     .is_some_and(|id| !before.contains(id))
             })
+            .cloned()
             .collect::<Vec<_>>();
         let names = added
             .iter()
             .filter_map(|entry| entry.get("playerName").and_then(Value::as_str))
             .collect::<Vec<_>>();
         if added.len() >= count as usize && names.len() == added.len() {
-            return Ok(json!({
+            let mut result = json!({
                 "ok": true,
                 "action": "addPlayers",
                 "added": names,
                 "clients": server_player_names(bridge, &server).map_or(clients.len(), |names| names.len()),
-            }));
+            });
+            let opened =
+                studio_play_status_for_runtime(bridge, &edit.runtime_id).and_then(|status| {
+                    let device = Some(&status["sessionDevice"]).filter(|device| device.is_object());
+                    device::open_clients(bridge, &edit.runtime_id, &added, device, wait)
+                });
+            match opened {
+                Ok(Some(device)) => result["device"] = device,
+                Ok(None) => {}
+                Err(error) => result["deviceError"] = json!(format!("{error:#}")),
+            }
+            return Ok(result);
         }
         if added.len() > last_seen {
             last_seen = added.len();
@@ -3672,8 +3684,12 @@ fn start_attempt(
             bail!("A Studio play session is already active in the selected window");
         }
         if let Some(device) = device {
-            running["device"] =
-                device::run(bridge, &launch.edit_runtime_id, None, device.clone(), true)?;
+            running["device"] = device::on_every_client(device::run(
+                bridge,
+                &launch.edit_runtime_id,
+                None,
+                device.clone(),
+            )?)?;
         }
         return Ok(AttemptOutcome::AlreadyRunning(running));
     }
@@ -3685,9 +3701,25 @@ fn start_attempt(
         wait,
     );
     let waited_ms = waited.elapsed().as_millis();
-    let applied_device = device::prepare(bridge, &launch.edit_runtime_id, device)?;
+    let own_processes = plan.players().is_some();
+    let mut applied_device =
+        device::prepare(bridge, &launch.edit_runtime_id, device, own_processes)?;
     let requested = Instant::now();
-    match launch_play_session(bridge, launch, plan, wait) {
+    let launched = launch_play_session(bridge, launch, plan, wait).and_then(|outcome| {
+        if own_processes && let LaunchOutcome::Started(result) = &outcome {
+            let clients = result["clients"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|client| client["role"] == BRIDGE_ROLE_PLAY_CLIENT)
+                .cloned()
+                .collect::<Vec<_>>();
+            applied_device =
+                device::open_clients(bridge, &launch.edit_runtime_id, &clients, device, wait)?;
+        }
+        Ok(outcome)
+    });
+    match launched {
         Ok(LaunchOutcome::Started(mut result)) => {
             remember_launch(&launch.edit_runtime_id, plan);
             if let Some(device) = applied_device {
@@ -5572,7 +5604,7 @@ pub(crate) fn shot_result(args: &ShotArgs, bridge: &BridgeServer) -> Result<Valu
         .and_then(Value::as_bool)
         .unwrap_or(false);
     #[cfg(any(windows, target_os = "macos"))]
-    let selected_client_is_studio = player.is_none()
+    let selected_client_is_studio = !play_running
         || bridge
             .studio_pid_for_selector(BridgeTarget::Client, player)
             .ok()
@@ -6547,6 +6579,7 @@ pub(crate) fn stop_play_session(
     let deadline = Instant::now() + STOP_TIMEOUT;
     let mut state = PlayState::read(bridge, edit_runtime_id)?;
     let session_device = state.status["sessionDevice"].clone();
+    let own_processes = state.status["mode"] == "multi";
     let mut ask_runtimes = state.is_running();
     let mut ask_edit = ask_runtimes
         || state.closing.is_empty() && status_reports_previous_test_in_progress(&state.status);
@@ -6624,12 +6657,14 @@ pub(crate) fn stop_play_session(
         wait,
     );
     if session_device.is_object() {
-        match device::restore(bridge, edit_runtime_id) {
-            Ok(()) => result["device"] = json!("restored"),
-            Err(error) => {
-                result["deviceError"] = json!(format!(
-                    "Studio's own device is not back: {error:#}. `rbx dev off` ends the simulation"
-                ));
+        if !own_processes {
+            match device::restore(bridge, edit_runtime_id) {
+                Ok(()) => result["device"] = json!("restored"),
+                Err(error) => {
+                    result["deviceError"] = json!(format!(
+                        "Studio's own device is not back: {error:#}. `rbx dev off` ends the simulation"
+                    ));
+                }
             }
         }
         result["sessionDevice"] = session_device;
@@ -7021,6 +7056,35 @@ mod play_state_tests {
         assert_eq!(result["action"], "stop");
         assert!(studio_play_clients(&bridge, "edit").is_empty());
         assert_eq!(*asked.lock().unwrap(), ["server", "edit"]);
+    }
+
+    #[test]
+    fn a_stop_restores_only_a_device_the_edit_window_itself_showed() {
+        let stopped = |mode: &'static str| {
+            let bridge = fixture();
+            let restores = Arc::new(AtomicUsize::new(0));
+            let (counted, running) = (Arc::clone(&restores), AtomicUsize::new(1));
+            data_model(&bridge, edit_info("edit", 20), move |params| {
+                if params["action"] == "restore" {
+                    counted.fetch_add(1, Ordering::Relaxed);
+                }
+                if params["stop"] == true {
+                    running.store(0, Ordering::Relaxed);
+                }
+                json!({
+                    "ok": true,
+                    "running": running.load(Ordering::Relaxed) == 1,
+                    "starting": false,
+                    "mode": mode,
+                    "sessionDevice": { "action": "set", "device": "iphone_7" },
+                })
+            });
+            let result = stop_play_session(&bridge, "edit", None, &thread::sleep).unwrap();
+            assert_eq!(result["sessionDevice"]["device"], "iphone_7");
+            (result["device"].clone(), restores.load(Ordering::Relaxed))
+        };
+        assert_eq!(stopped("play"), (json!("restored"), 1));
+        assert_eq!(stopped("multi"), (Value::Null, 0));
     }
 
     #[test]

@@ -83,6 +83,8 @@ Add `--orientation portrait` only when `StarterGui.ScreenOrientation` allows por
 
 The reply has the client's real `viewport` and `orientation`, and `inputCapabilities` (`touch` with several devices). `orientationNote` says that the game locks the orientation, `deviceNote` which device stands in for a known one this Studio lacks. `--details` on one device adds native dimensions and density.
 
+With several clients `dev set`, `dev off` and `dev status` cover all of them, one entry each in `clients` (`shop-iphone-7-player2.png`); `-p N` picks one. `--device` reaches them a few seconds after they join, so a game that reads the input type at startup needs ordinary Play for it.
+
 `play -s --device NAME` and `test --device NAME` start on a device. Restart with `play -r --device NAME` only when the game reads the input type at startup; a plain `play -r` keeps the session's device. Studio's own device setting returns when Play ends.
 
 Resource limits are separate: see the performance guide.

@@ -1136,6 +1136,7 @@ fn collect_image_paths_from_json(value: &Value, out: &mut Vec<String>) {
                 "review",
                 "framesReview",
                 "devices",
+                "clients",
             ] {
                 if let Some(entry) = map.get(key) {
                     match entry {
@@ -1681,7 +1682,7 @@ mod tests {
             let value = match args[0].as_str() {
                 "re" => json!({"review":file}),
                 "inp" => json!({"framesReview":file}),
-                "dev" => json!({"devices":[{"shot":file["path"]}]}),
+                "dev" => json!({"devices":[{"clients":[{"shot":file["path"]}]}]}),
                 _ => file,
             };
             let images = extract_step_images(

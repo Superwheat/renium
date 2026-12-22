@@ -269,6 +269,70 @@ pub fn recover_stalled_window_for_pid(pid: u32) -> Result<()> {
 }
 
 #[cfg(any(windows, target_os = "macos"))]
+pub fn enlarge_small_view(pid: u32, view: [f64; 2]) -> Result<()> {
+    platform::enlarge_small_view(pid, view)
+}
+
+#[cfg(any(windows, target_os = "macos", test))]
+const USABLE_VIEW: [f64; 2] = [960.0, 540.0];
+#[cfg(any(windows, target_os = "macos", test))]
+const DESKTOP_VIEW: [f64; 2] = [1280.0, 720.0];
+
+#[cfg(any(windows, target_os = "macos", test))]
+fn roomy_frame(
+    window: [f64; 4],
+    monitor: [f64; 4],
+    view: [f64; 2],
+    scale: f64,
+) -> Option<[f64; 4]> {
+    let mut roomy = window;
+    for (axis, shown) in view.into_iter().enumerate() {
+        let side = axis + 2;
+        let length = (window[side] + (DESKTOP_VIEW[axis] - shown) * scale).min(monitor[side]);
+        if shown < USABLE_VIEW[axis] && length > window[side] {
+            let last = monitor[axis] + monitor[side] - length;
+            roomy[axis] = window[axis].min(last).max(monitor[axis]);
+            roomy[side] = length;
+        }
+    }
+    (roomy != window).then_some(roomy)
+}
+
+#[cfg(test)]
+#[test]
+fn a_small_test_window_grows_to_a_desktop_view_on_its_monitor() {
+    let monitor = [0.0, 0.0, 2560.0, 1380.0];
+    assert_eq!(
+        roomy_frame([100.0, 40.0, 1300.0, 712.5], monitor, [751.0, 191.0], 1.25),
+        Some([100.0, 6.25, 1961.25, 1373.75])
+    );
+    assert_eq!(
+        roomy_frame(
+            [1500.0, 300.0, 1425.0, 1025.0],
+            monitor,
+            [851.0, 700.0],
+            1.25
+        ),
+        Some([598.75, 300.0, 1961.25, 1025.0])
+    );
+    assert_eq!(
+        roomy_frame(
+            [2660.0, 40.0, 1300.0, 700.0],
+            [2560.0, 0.0, 1280.0, 680.0],
+            [751.0, 191.0],
+            1.0
+        ),
+        None
+    );
+    for chosen in [[1071.0, 541.0], [1111.0, 671.0]] {
+        assert_eq!(
+            roomy_frame([100.0, 40.0, 1700.0, 1150.0], monitor, chosen, 1.25),
+            None
+        );
+    }
+}
+
+#[cfg(any(windows, target_os = "macos"))]
 pub fn close_device_emulator_toolbar(pid: u32) -> Result<bool> {
     platform::close_device_emulator_toolbar(pid)
 }
@@ -721,7 +785,7 @@ mod platform {
     use super::background_dialog::BackgroundDialogGuard;
     use super::{
         PACKAGE_CHANGES_MESSAGE, StartupNoticeInvoke, StudioWindow, ThreadDpiAwareness,
-        drive_startup_notice_dismissal, startup_dialog_button, windows_shield,
+        drive_startup_notice_dismissal, roomy_frame, startup_dialog_button, windows_shield,
     };
     use crate::system::LockRecover;
     use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -737,7 +801,9 @@ mod platform {
         TreeScope_Descendants, UIA_AutomationIdPropertyId, UIA_InvokePatternId, UIA_NamePropertyId,
     };
     use windows_sys::Win32::Foundation::{CloseHandle, HWND, LPARAM, POINT, RECT, WPARAM};
-    use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
+    use windows_sys::Win32::Graphics::Gdi::{
+        ClientToScreen, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+    };
     use windows_sys::Win32::Storage::FileSystem::{GetLogicalDrives, QueryDosDeviceW};
     use windows_sys::Win32::System::Threading::{
         OpenProcess, PROCESS_NAME_NATIVE, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
@@ -748,16 +814,18 @@ mod platform {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CHILDID_SELF, EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_SHOW, EnumChildWindows, EnumWindows,
         GA_ROOT, GW_OWNER, GetAncestor, GetClassNameW, GetClientRect, GetForegroundWindow,
-        GetMessageW, GetWindow, GetWindowTextW, GetWindowThreadProcessId, IsChild, IsIconic,
-        IsWindowVisible, MSG, OBJID_WINDOW, SMTO_ABORTIFHUNG, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
-        SWP_NOMOVE, SWP_NOSIZE, SendMessageTimeoutW, SetWindowPos, ShowWindow,
-        WINEVENT_OUTOFCONTEXT, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP,
-        WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETFOCUS,
+        GetMessageW, GetWindow, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsChild,
+        IsIconic, IsWindowVisible, IsZoomed, MSG, OBJID_WINDOW, SMTO_ABORTIFHUNG,
+        SW_SHOWNOACTIVATE, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+        SWP_NOZORDER, SendMessageTimeoutW, SetWindowPos, ShowWindow, WINEVENT_OUTOFCONTEXT,
+        WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+        WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETFOCUS,
     };
 
     #[link(name = "user32")]
     unsafe extern "system" {
         fn IsWindowEnabled(hwnd: HWND) -> i32;
+        fn GetDpiForWindow(hwnd: HWND) -> u32;
     }
 
     const MK_LBUTTON: WPARAM = 0x0001;
@@ -2022,6 +2090,52 @@ mod platform {
         }
     }
 
+    pub fn enlarge_small_view(pid: u32, view: [f64; 2]) -> Result<()> {
+        let _dpi = ThreadDpiAwareness::per_monitor_v2();
+        let hwnd = main_studio_window(pid)?.0 as HWND;
+        if unsafe { IsZoomed(hwnd) != 0 || IsIconic(hwnd) != 0 } {
+            return Ok(());
+        }
+        let mut window = unsafe { std::mem::zeroed::<RECT>() };
+        let mut monitor = unsafe { std::mem::zeroed::<MONITORINFO>() };
+        monitor.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+        let read = unsafe {
+            GetWindowRect(hwnd, &raw mut window) != 0
+                && GetMonitorInfoW(
+                    MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST),
+                    &raw mut monitor,
+                ) != 0
+        };
+        ensure!(read, "Could not read the size of the Studio window");
+        let frame = |rect: RECT| {
+            [
+                rect.left,
+                rect.top,
+                rect.right - rect.left,
+                rect.bottom - rect.top,
+            ]
+            .map(f64::from)
+        };
+        let scale = f64::from(unsafe { GetDpiForWindow(hwnd) }) / 96.0;
+        let Some(roomy) = roomy_frame(frame(window), frame(monitor.rcWork), view, scale) else {
+            return Ok(());
+        };
+        let [x, y, width, height] = roomy.map(|length| length as i32);
+        let moved = unsafe {
+            SetWindowPos(
+                hwnd,
+                std::ptr::null_mut(),
+                x,
+                y,
+                width,
+                height,
+                SWP_NOACTIVATE | SWP_NOZORDER | SWP_ASYNCWINDOWPOS,
+            )
+        };
+        ensure!(moved != 0, "Could not enlarge the Studio window");
+        Ok(())
+    }
+
     fn send_window_to_bottom(hwnd: isize) -> Result<()> {
         let bottom = 1usize as HWND;
         if unsafe {
@@ -2505,9 +2619,9 @@ mod platform {
 
 #[cfg(target_os = "macos")]
 mod platform {
-    use super::{PACKAGE_CHANGES_MESSAGE, StudioWindow};
+    use super::{PACKAGE_CHANGES_MESSAGE, StudioWindow, roomy_frame};
     use crate::system::LockRecover;
-    use anyhow::{Context, Result, bail};
+    use anyhow::{Context, Result, bail, ensure};
     use std::ffi::{OsString, c_void};
     use std::fs;
     use std::os::unix::ffi::OsStringExt;
@@ -2545,9 +2659,19 @@ mod platform {
     const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
     const K_CG_IMAGE_ALPHA_PREMULTIPLIED_LAST: u32 = 1;
     const K_CG_BITMAP_BYTE_ORDER_32_BIG: u32 = 4 << 12;
+    const K_AX_VALUE_CG_POINT_TYPE: u32 = 1;
+    const K_AX_VALUE_CG_SIZE_TYPE: u32 = 2;
+    const MENU_BAR_HEIGHT: f64 = 40.0;
     #[link(name = "CoreGraphics", kind = "framework")]
     unsafe extern "C" {
         fn CGPreflightScreenCaptureAccess() -> bool;
+        fn CGGetDisplaysWithPoint(
+            point: CGPoint,
+            max_displays: u32,
+            displays: *mut u32,
+            count: *mut u32,
+        ) -> i32;
+        fn CGDisplayBounds(display: u32) -> CGRect;
         fn CGWindowListCopyWindowInfo(option: u32, relative_to: u32) -> CFArrayRef;
         fn CGRectMakeWithDictionaryRepresentation(dict: CFDictionaryRef, rect: *mut CGRect)
         -> bool;
@@ -2633,7 +2757,14 @@ mod platform {
             attribute: CFStringRef,
             value: *mut CFTypeRef,
         ) -> i32;
+        fn AXUIElementSetAttributeValue(
+            element: AXUIElementRef,
+            attribute: CFStringRef,
+            value: CFTypeRef,
+        ) -> i32;
         fn AXUIElementPerformAction(element: AXUIElementRef, action: CFStringRef) -> i32;
+        fn AXValueCreate(value_type: u32, value: *const c_void) -> CFTypeRef;
+        fn AXValueGetValue(value: CFTypeRef, value_type: u32, result: *mut c_void) -> bool;
     }
 
     pub struct WindowHandle {
@@ -2730,6 +2861,85 @@ mod platform {
         // SAFETY: AXUIElementCopyAttributeValue returned an owned Core Foundation object.
         unsafe { CFRelease(value) };
         string
+    }
+
+    fn ax_pair(element: AXUIElementRef, name: &str, value_type: u32) -> Result<[f64; 2]> {
+        let value = ax_attribute(element, name)
+            .with_context(|| format!("The Studio window does not report its {name}"))?;
+        let mut pair = [0.0; 2];
+        // SAFETY: value is owned here, and a CGPoint or CGSize holds two f64.
+        let read = unsafe {
+            let read = AXValueGetValue(value, value_type, (&raw mut pair).cast::<c_void>());
+            CFRelease(value);
+            read
+        };
+        ensure!(read, "The Studio window reports an unknown {name}");
+        Ok(pair)
+    }
+
+    fn set_ax_pair(
+        element: AXUIElementRef,
+        name: &str,
+        value_type: u32,
+        pair: [f64; 2],
+    ) -> Result<()> {
+        let attribute = cf_string(name);
+        // SAFETY: a CGPoint or CGSize holds two f64; both created objects are released here.
+        let result = unsafe {
+            let value = AXValueCreate(value_type, (&raw const pair).cast::<c_void>());
+            let result = AXUIElementSetAttributeValue(element, attribute, value);
+            CFRelease(value);
+            CFRelease(attribute);
+            result
+        };
+        ensure!(
+            result == 0,
+            "Could not change {name} of the Studio window (AXError {result})"
+        );
+        Ok(())
+    }
+
+    fn enlarge_window(window: AXUIElementRef, view: [f64; 2]) -> Result<()> {
+        let [x, y] = ax_pair(window, "AXPosition", K_AX_VALUE_CG_POINT_TYPE)?;
+        let [width, height] = ax_pair(window, "AXSize", K_AX_VALUE_CG_SIZE_TYPE)?;
+        let center = CGPoint {
+            x: x + width / 2.0,
+            y: y + height / 2.0,
+        };
+        let (mut display, mut count) = (0, 0);
+        // SAFETY: both outputs are valid for one display.
+        let bounds = unsafe {
+            CGGetDisplaysWithPoint(center, 1, &raw mut display, &raw mut count);
+            CGDisplayBounds(display)
+        };
+        ensure!(count > 0, "The Studio window is on no display");
+        let monitor = [
+            bounds.origin.x,
+            bounds.origin.y + MENU_BAR_HEIGHT,
+            bounds.size.width,
+            bounds.size.height - MENU_BAR_HEIGHT,
+        ];
+        let Some([x, y, width, height]) = roomy_frame([x, y, width, height], monitor, view, 1.0)
+        else {
+            return Ok(());
+        };
+        set_ax_pair(window, "AXPosition", K_AX_VALUE_CG_POINT_TYPE, [x, y])?;
+        set_ax_pair(window, "AXSize", K_AX_VALUE_CG_SIZE_TYPE, [width, height])
+    }
+
+    pub fn enlarge_small_view(pid: u32, view: [f64; 2]) -> Result<()> {
+        let pid = i32::try_from(pid).map_err(|_| anyhow::anyhow!("Studio PID is out of range"))?;
+        let application = ax_application(pid)?;
+        let window = find_ax_element(application, 1, &|element| {
+            ax_string_attribute(element, "AXSubrole").as_deref() == Some("AXStandardWindow")
+        });
+        // SAFETY: AXUIElementCreateApplication returned an owned accessibility element.
+        unsafe { CFRelease(application) };
+        let window = window.context("Studio shows no window")?;
+        let enlarged = enlarge_window(window, view);
+        // SAFETY: find_ax_element returned a retained accessibility element.
+        unsafe { CFRelease(window) };
+        enlarged
     }
 
     fn find_ax_element(

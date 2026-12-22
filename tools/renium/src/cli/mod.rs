@@ -1725,7 +1725,11 @@ pub(super) struct StudioDeviceArgs {
         value_name = "DEVICE"
     )]
     pub(super) devices: Vec<String>,
-    #[arg(short, long, help = "Play client name or index")]
+    #[arg(
+        short,
+        long,
+        help = "Play client name or index; every client without it"
+    )]
     pub(super) player: Option<String>,
     #[arg(
         help = "Evaluate this Luau expression/chunk on the client (in Edit without Play) once each device's screen settled",
@@ -1735,7 +1739,7 @@ pub(super) struct StudioDeviceArgs {
     )]
     pub(super) result: Option<String>,
     #[arg(
-        help = "Capture each device to FILE; with several devices FILE gets the device name appended",
+        help = "Capture each device to FILE; with several devices or clients FILE gets their names appended",
         long,
         value_name = "FILE"
     )]
@@ -2128,7 +2132,7 @@ pub(super) struct StartStopPlayArgs {
     )]
     pub(super) errors: bool,
     #[arg(
-        help = "Simulate this device for the session (off for none); a running test of yours switches live. Studio's own setting returns when Play ends",
+        help = "Simulate this device on every client of the session (off for none); a running test of yours switches live. Studio's own setting returns when Play ends",
         long,
         value_name = "DEVICE",
         conflicts_with_all = ["stop", "add_players", "leave", "kill_orphans"]

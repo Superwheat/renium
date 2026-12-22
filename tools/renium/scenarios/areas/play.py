@@ -1575,6 +1575,48 @@ def device_simulator(ctx: Context):
         ctx.rbx("dev", "stop", ok=None, timeout=120)
 
 
+def several_client_screens(ctx: Context):
+    """PLAY-134: every client of a several-client test opens with a view a desktop UI fits in; --device,
+    dev set, dev set -p N, play -r, --add-players and dev off reach the screen of each client."""
+    size = "local s = workspace.CurrentCamera.ViewportSize return { s.X, s.Y }"
+
+    def shown(rows):
+        rows = rows or []
+        for index, row in enumerate(rows, 1):
+            view = ctx.rbx("lc", size, str(index), timeout=60).get("results")[0]
+            viewport = row.get("viewport") or {}
+            ctx.expect(view == [viewport.get("width"), viewport.get("height")], f"client {index} has {view}: {row}")
+        return [row.get("device") for row in rows]
+
+    _play(ctx, "-p", "2")
+    try:
+        off = ctx.rbx("dev", "status", timeout=60).get("clients")
+        ctx.expect(shown(off) == ["off", "off"], f"dev status: {off}")
+        ctx.expect(all(row["viewport"]["width"] >= 960 and row["viewport"]["height"] >= 540 for row in off), f"client views: {off}")
+        started = ctx.rbx("play", "-r", "--device", "iPhone 7", timeout=300)
+        ctx.expect(shown(started.pointer("/device/clients")) == ["iPhone 7", "iPhone 7"], f"-r --device: {started.json}")
+        added = ctx.rbx("play", "--add-players", "1", timeout=240)
+        ctx.expect(added.pointer("/device/device/name") == "iPhone 7", f"add-players: {added.json}")
+        ctx.rbx("play", "--leave", "-p", "3", timeout=120)
+        one = ctx.rbx("dev", "set", "Samsung Galaxy A06", "-p", "2", timeout=120)
+        ctx.expect(one.pointer("/device/name") == "Samsung Galaxy A06", f"dev set -p 2: {one.json}")
+        mixed = ctx.rbx("dev", "status", timeout=60).get("clients")
+        ctx.expect(shown(mixed) == ["iPhone 7", "Samsung Galaxy A06"], f"dev status of two devices: {mixed}")
+        swept = ctx.rbx("dev", "set", "iPhone 16 Pro", "HD 1080", "--result", size, timeout=120).get("devices") or []
+        ctx.expect([len(entry.get("clients") or []) for entry in swept] == [2, 2], f"dev set of two devices: {swept}")
+        for row in [row for entry in swept for row in entry["clients"]]:
+            ctx.expect(row.get("result") == [row["viewport"]["width"], row["viewport"]["height"]], f"a measured client: {row}")
+        again = ctx.rbx("play", "-r", timeout=300)
+        ctx.expect(shown(again.pointer("/device/clients")) == ["HD 1080", "HD 1080"], f"play -r: {again.json}")
+        ended = ctx.rbx("dev", "off", timeout=120).get("clients")
+        ctx.expect(shown(ended) == ["off", "off"], f"dev off: {ended}")
+        unknown = ctx.rbx("play", "-r", "--device", "NoSuchPhone", ok=False, timeout=300)
+        ctx.expect_in("Unknown device", unknown.error, "-r --device NoSuchPhone")
+    finally:
+        _stop(ctx)
+    ctx.expect(ctx.rbx("dev", "status", timeout=60).get("simulating") is False, "Edit's own screen after the test")
+
+
 def device_errors(ctx: Context):
     """PLAY-111: unknown and ambiguous devices, bad resolutions and densities are refused; dev list
     answers during Play."""
@@ -2063,6 +2105,7 @@ SCENARIOS = [
     Scenario("PLAY-106", "stop a recording behind an Edit holder (D11)", "small", stop_recording_behind_an_edit_holder, platforms=("nt",)),
     Scenario("PLAY-107", "unfocused recording keeps its frame rate", "small", recording_keeps_its_rate_unfocused, platforms=("nt",), long=True),
     Scenario("PLAY-110", "device simulator", "small", device_simulator, exclusive=True),
+    Scenario("PLAY-134", "screens of several clients", "small", several_client_screens, exclusive=True),
     Scenario("PLAY-111", "device errors", "small", device_errors, exclusive=True),
     Scenario("PLAY-112", "network simulation settings", "small", network_simulation_settings, exclusive=True),
     Scenario("PLAY-113", "network validation", "small", network_validation, exclusive=True),
