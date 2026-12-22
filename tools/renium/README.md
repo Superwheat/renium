@@ -122,7 +122,8 @@ Syncs save pre-sync files under `.renium/editor-history/sync`. `rbx rev --sync l
 ```powershell
 rbx sg -E 'Fire(Server|AllClients)' --in src/ServerScriptService --fn
 rbx ss DataStoreService UpdateAsync
-rbx sr DataHandler --fn GetProfile --fn Save
+rbx sr DataHandler:GetProfile,Save
+rbx how BuyPet                 # its code, callers, the other end of its remotes, what it reads and calls
 rbx sr ServerScriptService.Main:1-60 src/ReplicatedStorage/Config.luau --all
 rbx se src/ServerScriptService/Main.server.luau 'local speed = 16' 'local speed = 24'
 Get-Content -Raw draft.luau | rbx se src/ServerScriptService/Rounds.server.luau --new
@@ -130,7 +131,8 @@ rbx ck                         # offline Luau syntax check (defaults to Git-chan
 ```
 
 - **`sg` / `ss`**: `sg` greps script source with enclosing function ranges (`-E` regex, `-i` ignore case, `--in PATH|NAME`, `--not TEXT`, `-c` counts, `-o` matches only, `--fn` full matching functions); `ss` lists scripts containing all keywords.
-- **`sr`**: reads one or more scripts by file path, unique script name, or instance path (`ServerScriptService.Main`), with line ranges (`FILE:1-60,200-`), `--outline` (automatic for scripts of 120+ lines), `--fn NAME`, or `--all`.
+- **`sr`**: reads one or more scripts by file path, unique script name, or instance path (`ServerScriptService.Main`), with line ranges (`FILE:1-60,200-`), functions (`FILE:NAME,NAME`), `--outline` (automatic for scripts of 120+ lines), or `--all`.
+- **`how`**: follows a function, remote, script or word through the project: its code, who calls it, what it calls and reads, and the other end of remotes and signals, within a token budget (`--more [TOKENS]`).
 - **`se`**: atomic search-and-replace across one or more scripts (`-f OTHER_FILE ...`), with automatic Luau syntax verification and push (`--all`, `--no-push`, `--new` from stdin).
 - **`ck`**: checks Luau syntax offline without executing code (`rbx ck -` reads stdin).
 

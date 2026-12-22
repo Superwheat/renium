@@ -575,6 +575,7 @@ fn a_step_the_command_would_refuse_fails_its_check() {
         &["-r", "not-there-yet", "co"],
         &["wait", "5s"],
         &["wait", "--shot", "game.Ready"],
+        &["how", "--more", "Shop:buyPet"],
         &["l", "--arg", "word", "return ..."],
         &["play", "-x"],
         &["test", "--push", "src/A.luau", "--until", "game.Ready"],
@@ -650,6 +651,7 @@ fn optional_value_in_the_way(arguments: &[std::ffi::OsString]) -> Option<usize> 
         let image = system::captures::is_image_file_name(&next);
         match arguments[i].to_str() {
             Some("--wait-assets") => image && named(i, &["sc", "shot", "screenshot"]),
+            Some("--more") => next.parse::<usize>().is_err() && named(i, &["how", "trace", "refs"]),
             Some("--shot" | "--failure-shot") => {
                 !image
                     && !next.starts_with('-')

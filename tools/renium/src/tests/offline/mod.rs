@@ -17,6 +17,7 @@ use crate::tests::support::{settings_document, settings_instance, temp_dir};
 
 mod edits;
 mod files;
+mod how;
 mod project;
 mod references;
 mod row_edits_sim;

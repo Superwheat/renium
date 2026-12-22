@@ -617,6 +617,12 @@ pub(super) enum Commands {
     #[command(name = "sr", alias = "script-read", about = "Read a script")]
     ScriptRead(ScriptReadArgs),
     #[command(
+        name = "how",
+        aliases = ["trace", "refs"],
+        about = "Show how a function, remote, script or name works: its code, who calls it, what it calls and reads, and the other end of its remotes"
+    )]
+    How(HowArgs),
+    #[command(
         name = "se",
         alias = "script-edit",
         about = "Replace text in script files, check their syntax and push them, in one call"
@@ -1975,9 +1981,27 @@ pub(super) struct ScriptGrepArgs {
 }
 
 #[derive(Parser)]
+pub(super) struct HowArgs {
+    #[arg(
+        help = "Function (Buy, Shop.Buy or SCRIPT:Buy), SCRIPT:LINE, script, or any word the code holds, such as a remote, an attribute or a GUI name; several share one reply",
+        value_name = "TARGET",
+        required = true
+    )]
+    pub(super) targets: Vec<String>,
+    #[arg(
+        help = "Print about this many tokens instead of 1500; alone, 5000",
+        long,
+        value_name = "TOKENS",
+        num_args = 0..=1,
+        default_missing_value = "5000"
+    )]
+    pub(super) more: Option<usize>,
+}
+
+#[derive(Parser)]
 pub(super) struct ScriptReadArgs {
     #[arg(
-        help = "Script file, instance path (ServerScriptService.Main) or a script's unique name (Main), with lines as FILE:A-B, FILE:A- or FILE:A; several are read in one call. Without lines a script of 120 lines or more prints as its outline",
+        help = "Script file, instance path (ServerScriptService.Main) or a script's unique name (Main), with lines as FILE:A-B, FILE:A- or FILE:A, or functions as FILE:NAME,NAME; several are read in one call. Without either a script of 120 lines or more prints as its outline",
         value_name = "TARGET",
         required = true
     )]
