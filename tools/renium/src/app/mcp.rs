@@ -553,15 +553,8 @@ impl Server {
         let usage =
             "Pass args for one command or steps for a queue of lists or {args,stdin} objects";
         let batch = arguments.steps.is_some() || arguments.resume.is_some();
-        let given: Vec<(Vec<String>, Option<String>)> = match (arguments.args, arguments.steps) {
-            (Some(args), None) => vec![(args, None)],
-            (None, steps) => steps
-                .into_iter()
-                .flatten()
-                .map(StepInput::into_parts)
-                .collect(),
-            (Some(_), Some(_)) => return Err((INVALID_PARAMS, usage.into())),
-        };
+        let given = given_steps(arguments.args, arguments.steps)
+            .ok_or_else(|| (INVALID_PARAMS, usage.to_string()))?;
         let cwd = match arguments.cwd {
             Some(folder) => self.base.join(folder),
             None => self.base.clone(),
@@ -1098,6 +1091,23 @@ fn project_step_output(text: String, projection: Option<Vec<String>>) -> String 
         crate::app::output::project_fields(&value, &fields).to_string()
     } else {
         text
+    }
+}
+
+fn given_steps(
+    args: Option<Vec<String>>,
+    steps: Option<Vec<StepInput>>,
+) -> Option<Vec<(Vec<String>, Option<String>)>> {
+    match (args, steps) {
+        (Some(args), None) => Some(vec![(args, None)]),
+        (None, steps) => Some(
+            steps
+                .into_iter()
+                .flatten()
+                .map(StepInput::into_parts)
+                .collect(),
+        ),
+        (Some(_), Some(_)) => None,
     }
 }
 

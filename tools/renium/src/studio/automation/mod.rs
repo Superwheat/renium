@@ -2216,7 +2216,6 @@ fn compact_play_result(result: &mut Value, named_players: bool) {
     for key in [
         "readySeconds",
         "waitedForStudioMs",
-        "waitedForTeardownMs",
         "retriedAfterMs",
         "retryReason",
         "startAttempts",
@@ -7151,7 +7150,7 @@ mod compact_result_tests {
                 "ok": true, "action": "start", "mode": "play", "launchNonce": "play-1",
                 "editRuntimeId": "edit-1", "editPid": 7,
                 "serverReady": true, "playersReady": true, "readySeconds": 0.4,
-                "waitedForStudioMs": 812, "waitedForTeardownMs": 90, "retriedAfterMs": 1000,
+                "waitedForStudioMs": 812, "retriedAfterMs": 1000,
                 "startAttempts": 2, "retryReason": "busy", "restarted": false,
                 "appliedPending": {"pendingChanges": 0, "settled": true},
                 "clients": [{"role": "server"}, {"role": "client", "playerName": "Player1"}],
