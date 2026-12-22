@@ -8,7 +8,7 @@
 
 <div align="center">
 
-# Full two-way sync and Studio automation.
+# Full two-way sync and Roblox Studio MCP automation.
 
 _Your AI agent can do everything in Studio, even what Studio MCP can’t: locked properties/functions, offline edits, Git._
 
