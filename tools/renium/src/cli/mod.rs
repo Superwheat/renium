@@ -672,7 +672,7 @@ pub(super) enum Commands {
     #[command(
         name = "go",
         alias = "goto",
-        about = "Walk the character to a part or position"
+        about = "Walk and jump the character to parts or positions in order"
     )]
     Goto(GotoArgs),
     #[command(
@@ -2812,18 +2812,25 @@ pub(super) struct GotoArgs {
     #[command(flatten)]
     pub(super) bridge: BridgeConnectionArgs,
     #[arg(
-        help = "Part path to walk to",
+        help = "Parts or models to reach in this order",
         value_name = "PART_PATH",
         required_unless_present = "pos"
     )]
-    pub(super) target: Option<String>,
+    pub(super) targets: Vec<String>,
     #[arg(
-        help = "World position to walk to",
+        help = "World position to walk to after the paths (repeatable)",
         long,
         value_name = "X,Y,Z",
         allow_hyphen_values = true
     )]
-    pub(super) pos: Option<String>,
+    pub(super) pos: Vec<String>,
+    #[arg(
+        help = "Count a target as reached this many studs away instead of on touch",
+        long,
+        value_name = "STUDS",
+        default_value_t = 0.0
+    )]
+    pub(super) near: f64,
     #[arg(
         help = "Play client by name, index or runtimeId",
         short,
@@ -2837,7 +2844,7 @@ pub(super) struct GotoArgs {
         help = "Seconds before giving up, up to 3600",
         short,
         long,
-        default_value_t = 30.0,
+        default_value_t = 300.0,
         value_parser = run_limit_argument
     )]
     pub(super) timeout: f64,

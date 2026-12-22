@@ -2299,7 +2299,14 @@ end
 		return result
 	end
 
-	local function findWorldTarget(pathText)
+	function api.operationGuard()
+		local operationGeneration = cancellationGeneration
+		return function()
+			assertOperationOwnership(operationGeneration)
+		end
+	end
+
+	function api.resolveWorldInstance(pathText)
 		if pathText == "" then
 			return nil, "Missing world instance path"
 		end
@@ -2333,10 +2340,15 @@ end
 			current = nextInstance
 			index += 1
 		end
-		if not (current:IsA("BasePart") or current:IsA("Model")) then
+		return current
+	end
+
+	local function findWorldTarget(pathText)
+		local current, problem = api.resolveWorldInstance(pathText)
+		if current ~= nil and not (current:IsA("BasePart") or current:IsA("Model")) then
 			return nil, current:GetFullName() .. " is not a BasePart or Model"
 		end
-		return current, nil
+		return current, problem
 	end
 
 	local function worldBox(target)
@@ -2363,20 +2375,6 @@ end
 			return { ok = false, error = problem }
 		end
 		local position = if current:IsA("Model") then current:GetPivot().Position else current.Position
-		if params.approach == true then
-			local localPlayer = game:GetService("Players").LocalPlayer
-			local character = if localPlayer ~= nil then localPlayer.Character else nil
-			if character ~= nil then
-				local boxCFrame, boxSize = worldBox(current)
-				local from = boxCFrame:PointToObjectSpace(character:GetPivot().Position)
-				local half = boxSize / 2
-				position = boxCFrame:PointToWorldSpace(Vector3.new(
-					math.clamp(from.X, -half.X, half.X),
-					math.clamp(from.Y, -half.Y, half.Y),
-					math.clamp(from.Z, -half.Z, half.Z)
-				))
-			end
-		end
 		local camera = game:GetService("Workspace").CurrentCamera
 		if camera == nil then
 			return { ok = false, error = "No CurrentCamera" }

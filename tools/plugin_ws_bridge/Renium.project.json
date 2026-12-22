@@ -82,6 +82,9 @@
       "BridgeMicroProfiler": {
         "$path": "BridgeMicroProfiler.module.luau"
       },
+      "BridgeWalk": {
+        "$path": "BridgeWalk.module.luau"
+      },
       "BridgeNetworkSimulation": {
         "$path": "BridgeNetworkSimulation.module.luau"
       },
