@@ -1,6 +1,6 @@
 # Sync
 
-`rbx pl` brings Studio changes into the files and protects local work once a sync baseline exists. `rbx ps` sends files to Studio. Live Sync handles both directions, and it is what a user who says sync or start sync asks for. First connection: `rbx lon` in a new project pulls every service; in a partly pulled one it pulls the services the folder lacks once the files it holds match Studio (a difference there waits as a conflict and nothing is written); a `pi`-imported project pulls once after Studio opens the place; an existing project runs only `rbx lon`.
+`rbx pl` brings Studio changes into the files and never overwrites or removes local work it has not synced. `rbx ps` sends file edits to Studio and leaves Studio's own changes alone. Live Sync handles both directions, and it is what a user who says sync or start sync asks for. First connection: `rbx lon` in a new project pulls every service; in a partly pulled one it pulls the services the folder lacks once the files it holds match Studio (a difference there waits as a conflict and nothing is written); a `pi`-imported project pulls once after Studio opens the place; an existing project runs only `rbx lon`.
 
 ```powershell
 rbx pl
@@ -43,7 +43,7 @@ A place closed without saving can reopen older than the files: set `rbx cfg set 
 
 Without Live Sync, pass files or directories to `ps`; Renium batches them by service.
 For store edits, use returned changed paths and settings IDs (`Service/ID`, since IDs repeat per store) to keep the push scoped.
-An unfiltered push reconciles the entire place and can remove Studio-only content.
+`rbx ps` without paths sends every file edit since the last sync; with a store file or `-s SERVICE`, every edit in that service. Studio's own changes and content the files never had stay in Studio, and `note` names their services: `rbx pl -s SERVICE` brings them into the files. A file that could not be matched with Studio's version is not sent; `note` names it with the command for each side. Only `--replace-studio` makes Studio hold exactly what the files hold; it undoes Studio's changes and deletes content the files lack.
 
 Pulls restore read-only `.renium` link mirrors from their saved packages (`readOnlyLinksRestored` lists them; a difference does not tell which copy is newer). Push the link path to apply the package in Studio, or edit the source and run `lk`. Restores are not user edits in Live Sync. `ps --override-packages` bypasses push protection; a later pull restores the package again. See [links](links.md) for stray files.
 
@@ -63,7 +63,7 @@ Pushes into Roblox packages this account does not own are refused. Revert to the
 
 ## Protect local work
 
-`rbx pl -s StarterGui --wait 30` checks each script, store and adapter source against its latest pull, push or Live Sync. Local additions, edits, deletions and restored files stay in `keptFiles`. When Studio also changed a file, `conflicts` lists it and its service stays dirty. The result shows the first 20 paths in each list and totals in `changedPathCount`, `keptFileCount` and `conflictCount`. Without a sync baseline, the first pull takes Studio's copy and reports that it could not check for local edits. It saves the baseline for later pulls.
+`rbx pl -s StarterGui --wait 30` checks each script, store and adapter source against its latest pull, push or Live Sync; a place file that `pi` read or `bep -o` wrote counts as a sync once Studio opens it. Local additions, edits, deletions, restored files and files that were never synced stay, listed in `keptFiles`, and `next` gives the `rbx ps` that sends them. When Studio's copy differs too, `conflicts` lists the file and its service stays dirty. `removedPaths` lists synced files that went away because Studio no longer has them. The result shows the first 20 paths in each list and totals in `changedPathCount`, `removedPathCount`, `keptFileCount` and `conflictCount`.
 
 Inspect the differences before choosing a side. Use `rbx ps PATH` to send local edits. To take Studio's copy of the entire selected service, use `rbx pl -s StarterGui --replace-local`. A deleted store file is written again by a plain `rbx pl`. `--wait 30` means `--wait-seconds 30` wherever the command has no other `--wait` option.
 

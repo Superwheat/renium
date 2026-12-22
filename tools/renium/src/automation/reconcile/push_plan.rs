@@ -92,6 +92,7 @@ pub(crate) struct StagedPushRequest<'a> {
     /// Live Sync keeps later edits pending and pushes them next, so a file
     /// edited during this push is not a reason to refuse it.
     pub(crate) later_edits_follow: bool,
+    pub(crate) kept_stores: HashSet<PathBuf>,
 }
 
 pub(crate) fn push_staged_project(
@@ -108,6 +109,7 @@ pub(crate) fn push_staged_project(
         args: mut push_args,
         expected_project,
         later_edits_follow,
+        kept_stores,
     } = request;
     if plan.is_empty() {
         return Ok(StagedPushResult {
@@ -224,6 +226,7 @@ pub(crate) fn push_staged_project(
                 &stage.project_root,
                 Path::new(&context.root),
                 expected_project,
+                &kept_stores,
             )?;
             Ok(())
         },
@@ -277,9 +280,10 @@ pub(crate) fn redirect_staged_settings_writes(
     staged_root: &Path,
     project_root: &Path,
     expected_project: Option<&ProjectSnapshot>,
+    kept_stores: &HashSet<PathBuf>,
 ) -> Result<ProjectSnapshot> {
     let mut generated = ProjectSnapshot::default();
-    for write in &mut changes.settings_writes {
+    for mut write in std::mem::take(&mut changes.settings_writes) {
         let relative = write
             .path
             .strip_prefix(staged_root)
@@ -310,10 +314,11 @@ pub(crate) fn redirect_staged_settings_writes(
         }
         write.path = destination;
         write.expected_hash = expected_hash;
-        generated.entries.insert(
-            relative,
-            SnapshotEntry::File(write.store_bytes()?.into_owned()),
-        );
+        let store = SnapshotEntry::File(write.store_bytes()?.into_owned());
+        if !kept_stores.contains(&relative) {
+            changes.settings_writes.push(write);
+        }
+        generated.entries.insert(relative, store);
     }
     Ok(generated)
 }
@@ -1915,6 +1920,7 @@ mod review_threshold_tests {
                 args,
                 expected_project: None,
                 later_edits_follow: true,
+                kept_stores: HashSet::new(),
             },
         );
         let Err(skipped) = skipped else {

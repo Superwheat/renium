@@ -929,6 +929,7 @@ class Session:
         ctx.studio_open = True
         self.studio_open = True
         ctx.guard_binding()
+        ctx.rbx("ps", "--yes", "--replace-studio", timeout=300)
         self.counts = ctx.luau(SERVICE_COUNTS)
 
     def restore_place(self):
@@ -970,7 +971,7 @@ class Session:
         if not self.studio_open:
             self.open_studio(ctx)
             return "open"
-        pushed = ctx.rbx("ps", "--yes", ok=None, timeout=300)
+        pushed = ctx.rbx("ps", "--yes", "--replace-studio", ok=None, timeout=300)
         counts = None
         if pushed.ok:
             try:

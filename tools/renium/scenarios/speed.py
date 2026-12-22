@@ -361,7 +361,7 @@ def push(run: Run, source: Path, root: Path) -> None:
         place = folder / "place.rbxl"
         shutil.copy2(empty, place)
         open_studio(run, folder, place, "open an empty place in Studio")
-        data, _ = run.timed("push, whole project into an empty place", ["ps", "--yes"], folder, place=place, timeout=3600, ok=False)
+        data, _ = run.timed("push, whole project into an empty place", ["ps", "--yes", "--replace-studio"], folder, place=place, timeout=3600, ok=False)
         expect((data or {}).get("ok") is True and data.get("verified") is True, "the whole import was not verified")
         writes = data.get("supplementalImportWrites")
         expect(type(writes) is int and writes >= 0, "the push did not report its supplemental write count")

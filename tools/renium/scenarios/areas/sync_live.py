@@ -830,10 +830,10 @@ def large_batch_under_live_sync(ctx: Context):
 
 
 def full_push_rewrites_script_and_recreates_instance(ctx: Context):
-    """SYNC-139 (D12): one full push both recreates a destroyed instance and rewrites a script edited in Studio."""
+    """SYNC-139 (D12): one --replace-studio push both recreates a destroyed instance and rewrites a script edited in Studio."""
     ctx.open_studio()
     _studio_edit(ctx, 'workspace.Props.Sign:Destroy() game.ServerScriptService.Main.Source = "print(2)"')
-    pushed = ctx.rbx("ps", "--yes", timeout=120)
+    pushed = ctx.rbx("ps", "--yes", "--replace-studio", timeout=120)
     ctx.expect(pushed.pointer("/scripts/updated") == 1 and pushed.pointer("/instances/created") == 1, f"full push: {pushed.json}")
     ctx.expect_in('print("main")', _source(ctx, "game.ServerScriptService.Main"), "script rewritten")
     ctx.expect(ctx.luau("return workspace.Props:FindFirstChild('Sign') ~= nil") is True, "Sign recreated")

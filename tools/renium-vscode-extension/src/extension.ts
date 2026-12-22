@@ -4128,6 +4128,9 @@ class RobloxSyncController {
       this.output.appendLine("[renium] editor push was skipped in Studio and remains pending");
       return "skipped";
     }
+    if (typeof summary.note === "string") {
+      this.output.appendLine(`[renium] ${summary.note}`);
+    }
     const sourceVerified = summaryNumber(summary, "sourceVerified");
     const sourceVerifyFailed = summaryNumber(summary, "sourceVerifyFailed");
     const errors = summaryNumber(summary, "errors");
@@ -4446,8 +4449,12 @@ class RobloxSyncController {
       await executeCommandBestEffort("renium.fileExplorer.refreshServices", selectedServices);
     }
 
+    const next = recordValue(result.result)?.next;
+    if (typeof next === "string") {
+      this.output.appendLine(`[renium] ${next}`);
+    }
     if (options.notifyOnSuccess && options.reason) {
-      vscode.window.showInformationMessage(`${options.reason}.`);
+      vscode.window.showInformationMessage(`${options.reason}.${typeof next === "string" ? ` ${next}` : ""}`);
     }
     return result;
   }

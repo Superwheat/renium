@@ -53,9 +53,9 @@ use crate::settings::bytecode::{
 };
 use crate::settings::tree::{editor_service_root_index, settings_children_by_parent};
 use crate::system::files::{
-    absolutize_under, create_output_writer, exact_path_key, is_service_settings_file_name,
-    resolve_existing_project_root, service_settings_path, validate_filesystem_instance_name,
-    write_bytes_if_changed,
+    absolutize_under, canonical_path, create_output_writer, exact_path_key,
+    is_service_settings_file_name, resolve_existing_project_root, service_settings_path,
+    validate_filesystem_instance_name, write_bytes_if_changed,
 };
 
 enum RbxModelFormat {
@@ -2927,6 +2927,21 @@ pub(crate) fn bytecode_export_place(mut args: BytecodeExportPlaceArgs) -> Result
     } else {
         crate::snapshot::import::parse_services(&args.services)?
     };
+    let scopes = services
+        .iter()
+        .map(|service| src_root.join(service))
+        .flat_map(|source| [service_settings_path(&source), source])
+        .filter_map(|path| Some(path.strip_prefix(&project_root).ok()?.to_path_buf()))
+        .collect::<Vec<_>>();
+    let output = std::path::absolute(&args.output)?;
+    let kept_in_project = output
+        .parent()
+        .and_then(|folder| canonical_path(folder).ok())
+        .is_some_and(|folder| folder.starts_with(&project_root));
+    let replaced = output.exists();
+    let built_from = kept_in_project
+        .then(|| crate::snapshot::export::collect_publish_hashes(&project_root, &scopes))
+        .transpose()?;
     let recorded = match args.base {
         Some(_) => Ok(None),
         None => recorded_import_base(&project_root),
@@ -2965,6 +2980,15 @@ pub(crate) fn bytecode_export_place(mut args: BytecodeExportPlaceArgs) -> Result
         crate::rbx::encode::finish_place_dom(&mut dom);
     }
     format.write(&args.output, &dom, &top_level_refs)?;
+    if let Some(files) = built_from {
+        crate::automation::reconcile::remember_place(
+            &project_root,
+            &output,
+            replaced,
+            &scopes,
+            &files,
+        )?;
+    }
     let exported_services = build
         .service_roots
         .iter()

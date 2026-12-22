@@ -256,8 +256,8 @@ impl StoredSnapshot {
             &pack_directory(root, key),
             current.entries.iter(),
         )?);
-        if let Some(guard) = super::saved_pull_guard(root, key)? {
-            guard.advance(scopes, &[], self.file_digests(|p| scope_set.contains(p)))?;
+        if let Some(synced) = super::saved_synced_files(root, key)? {
+            synced.advance(scopes, &[], self.file_digests(|p| scope_set.contains(p)))?;
         }
         Ok(())
     }

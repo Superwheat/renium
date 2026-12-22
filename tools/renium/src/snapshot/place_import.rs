@@ -103,6 +103,13 @@ pub(crate) fn import_place_file(mut args: ImportPlaceArgs) -> Result<()> {
         || Ok(()),
     )?;
     crate::rbx::model::record_import_base(&project_root, &args.input)?;
+    crate::automation::reconcile::remember_place(
+        &project_root,
+        &args.input,
+        false,
+        &published.publish_paths,
+        &published.settled,
+    )?;
     print_json_output(
         &json!({
             "ok": true,
@@ -1048,6 +1055,69 @@ mod tests {
         let second = run(&root);
         assert_eq!(second["changedPaths"].as_array().map(Vec::len), Some(0));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_place_file_vouches_only_for_files_every_studio_that_opened_it_holds() {
+        use crate::automation::reconcile::place_state_path;
+        use crate::snapshot::export::SyncedFiles;
+        let root = crate::tests::support::temp_dir("place-file-sync");
+        let _cleanup = crate::system::files::OnDrop::new(|| {
+            let _ = std::fs::remove_dir_all(&root);
+        });
+        let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+        let storage = dom.insert(dom.root_ref(), InstanceBuilder::new("ReplicatedStorage"));
+        for name in ["Config", "Edited"] {
+            dom.insert(
+                storage,
+                InstanceBuilder::new("ModuleScript")
+                    .with_name(name)
+                    .with_property("Source", "return 1"),
+            );
+        }
+        let mut bytes = Vec::new();
+        rbx_binary::to_writer(&mut bytes, &dom, dom.root().children()).unwrap();
+        std::fs::write(root.join("place.rbxl"), bytes).unwrap();
+        std::fs::write(root.join("renium.project.jsonc"), r#"{"schemaVersion":1}"#).unwrap();
+        run(&root);
+        let files = [
+            "src/ReplicatedStorage/Config.luau",
+            "src/ReplicatedStorage/Edited.luau",
+            "instances/ReplicatedStorage.renium",
+        ];
+        let synced = |place: &str| {
+            let state = place_state_path(&root, &root.join(place)).unwrap();
+            SyncedFiles::read(state)
+                .unwrap()
+                .map(|synced| files.map(|file| synced.hashes[Path::new(file)].clone()))
+        };
+        let digests = || {
+            files.map(|file| {
+                crate::system::files::sha256_hex(&std::fs::read(root.join(file)).unwrap())
+            })
+        };
+        let imported = digests();
+        assert_eq!(synced("place.rbxl"), Some(imported.clone()));
+
+        std::fs::write(root.join(files[1]), "return 2").unwrap();
+        std::fs::write(root.join("opened.rbxl"), "").unwrap();
+        for output in ["built.rbxl", "opened.rbxl", "place.rbxl"] {
+            crate::rbx::model::bytecode_export_place(crate::cli::BytecodeExportPlaceArgs {
+                project: crate::cli::ProjectSourceArgs {
+                    project_root: root.clone(),
+                    src_root: "src".into(),
+                },
+                services: String::new(),
+                output: root.join(output),
+                format: None,
+                base: None,
+                pretty: false,
+            })
+            .unwrap();
+        }
+        assert_eq!(synced("built.rbxl"), Some(digests()));
+        assert_eq!(synced("place.rbxl"), Some(imported));
+        assert_eq!(synced("opened.rbxl"), None);
     }
 
     /// A second import of a place that changed in two separate spots keeps

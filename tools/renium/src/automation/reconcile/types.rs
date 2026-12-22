@@ -254,51 +254,84 @@ pub(super) fn pull_state_path(root: &Path, key: &str) -> PathBuf {
         .join(format!("{key}.pull.rmp"))
 }
 
-pub(super) fn saved_pull_guard(
-    root: &Path,
-    key: &str,
-) -> Result<Option<crate::snapshot::export::PullGuard>> {
-    use crate::snapshot::export::{PullGuard, SyncedFiles};
-    let path = pull_state_path(root, key);
-    let bytes = match fs::read(&path) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error.into()),
-    };
-    let files = rmp_serde::from_slice::<SyncedFiles>(&bytes).or_else(|_| {
-        rmp_serde::from_slice(&bytes).map(|hashes| SyncedFiles {
-            hashes,
-            scopes: BTreeSet::from([PathBuf::new()]),
-        })
-    })?;
-    Ok(Some(PullGuard {
-        path,
-        files: Arc::new(files),
-        replace: false,
-    }))
+pub(super) fn saved_synced_files(root: &Path, key: &str) -> Result<Option<SyncedFiles>> {
+    SyncedFiles::read(pull_state_path(root, key))
 }
 
-pub(crate) fn pull_guard(
-    context: &BoundContext,
-    bridge: &BridgeServer,
-    replace: bool,
-) -> Result<crate::snapshot::export::PullGuard> {
-    use crate::snapshot::export::{PullGuard, SyncedFiles};
+pub(crate) fn place_state_path(root: &Path, place: &Path) -> Result<PathBuf> {
+    let place = canonical_string(place)?;
+    Ok(pull_state_path(
+        root,
+        &crate::system::files::sha256_hex(place.as_bytes()),
+    ))
+}
+
+pub(crate) fn remember_place(
+    root: &Path,
+    place: &Path,
+    replaced: bool,
+    scopes: &[PathBuf],
+    files: &BTreeMap<PathBuf, PublishEntryState>,
+) -> Result<()> {
+    let path = place_state_path(root, place)?;
+    let Some(first) = SyncedFiles::read(path.clone())? else {
+        if replaced {
+            return Ok(());
+        }
+        return SyncedFiles {
+            path,
+            ..Default::default()
+        }
+        .remember(scopes, &[], files);
+    };
+    let guard = first.guard();
+    let changed = files
+        .iter()
+        .filter(|(path, state)| !guard.synced(path, Some(state)))
+        .map(|(path, _)| path.clone())
+        .collect::<Vec<_>>();
+    first.remember(scopes, &changed, files)
+}
+
+pub(crate) fn synced_files(context: &BoundContext, bridge: &BridgeServer) -> Result<SyncedFiles> {
     let key = PairIdentity::from_context(context, bridge)?.pair_key();
     let root = Path::new(&context.root);
-    if let Some(guard) = saved_pull_guard(root, &key)? {
-        return Ok(PullGuard { replace, ..guard });
+    if let Some(files) = saved_synced_files(root, &key)? {
+        return Ok(files);
     }
-    let mut files = SyncedFiles::default();
-    if let Some(baseline) = load_record(context, &key)?.and_then(|r| r.baseline) {
-        files.scopes.insert(PathBuf::new());
-        files.hashes.extend(baseline.file_digests(|_| true));
-    }
-    Ok(PullGuard {
+    let hashes =
+        if let Some(baseline) = load_record(context, &key)?.and_then(|record| record.baseline) {
+            Arc::new(baseline.file_digests(|_| true).collect())
+        } else {
+            context
+                .runtime_id
+                .as_deref()
+                .and_then(|runtime| local_place_path_for_runtime(bridge, runtime))
+                .and_then(|place| place_state_path(root, &place).ok())
+                .map(SyncedFiles::read)
+                .transpose()?
+                .flatten()
+                .map(|place| place.hashes)
+                .unwrap_or_default()
+        };
+    Ok(SyncedFiles {
         path: pull_state_path(root, &key),
-        files: Arc::new(files),
-        replace,
+        hashes,
     })
+}
+
+pub(crate) fn recorded_store(state: &Path, store: &Path) -> Option<Vec<u8>> {
+    let key = state.file_name()?.to_str()?.strip_suffix(".pull.rmp")?;
+    let record = fs::read(state.with_file_name(format!("{key}.rmp"))).ok()?;
+    let mut held = rmp_serde::from_slice::<PairRecord>(&record)
+        .ok()?
+        .baseline?
+        .load_scopes(state.ancestors().nth(3)?, key, &[store.to_path_buf()])
+        .ok()?;
+    match held.entries.remove(store)? {
+        SnapshotEntry::File(bytes) => Some(bytes),
+        _ => None,
+    }
 }
 
 pub(super) fn remember_pushed(
@@ -307,7 +340,17 @@ pub(super) fn remember_pushed(
     paths: &[PathBuf],
     project: &ProjectSnapshot,
 ) -> Result<()> {
-    let guard = pull_guard(context, bridge, false)?;
+    remember_sent(context, bridge, paths, &[], project)
+}
+
+pub(super) fn remember_sent(
+    context: &BoundContext,
+    bridge: &BridgeServer,
+    paths: &[PathBuf],
+    unsent: &[PathBuf],
+    project: &ProjectSnapshot,
+) -> Result<()> {
+    let synced = synced_files(context, bridge)?;
     let hashes = project
         .entries
         .par_iter()
@@ -319,7 +362,7 @@ pub(super) fn remember_pushed(
             SnapshotEntry::Directory => None,
         })
         .collect::<Vec<_>>();
-    guard.advance(paths, &[], hashes.into_iter())
+    synced.advance(paths, unsent, hashes.into_iter())
 }
 
 /// Takes the runtime's baseline when it still applies to a push of `input`.
@@ -739,12 +782,7 @@ pub(crate) fn pull_is_whole(args: &crate::cli::PullArgs) -> Result<bool> {
     services.sort();
     let mut synced = sync_services();
     synced.sort();
-    if services != synced
-        || !args.preserve_paths.is_empty()
-        || args.export_all_properties
-        || args.keep_local_only_scripts
-        || args.layout_src_root.is_some()
-    {
+    if services != synced || args.export_all_properties || args.layout_src_root.is_some() {
         return Ok(false);
     }
     Ok(
@@ -2297,10 +2335,8 @@ mod structural_diff_tests {
             bridge: crate::cli::BridgeConnectionArgs::default_connection(),
             export_all_properties: false,
             quiet_timings: true,
-            preserve_paths: Vec::new(),
             replace_local: false,
             guard: None,
-            keep_local_only_scripts: false,
             layout_src_root: None,
         };
         let scoped = plan_scoped_pull_after_push(&args, &mut held)

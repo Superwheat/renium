@@ -286,10 +286,8 @@ pub(super) fn automation_pull_args(
         bridge: automation_bridge(object, 2.0)?,
         export_all_properties: automation_bool(object, "exportAllProperties", false)?,
         quiet_timings: std::env::var_os("RENIUM_PROFILE_PULL").is_none(),
-        preserve_paths: Vec::new(),
         replace_local: automation_bool(object, "replaceLocal", false)?,
         guard: None,
-        keep_local_only_scripts: automation_bool(object, "keepLocalOnlyScripts", false)?,
         layout_src_root: None,
     })
 }
@@ -337,6 +335,7 @@ pub(super) fn automation_push_args(
     args.verify_sources = automation_bool(object, "verifySources", false)?;
     args.verify = automation_bool(object, "verify", false)?;
     args.slow_import = automation_bool(object, "slowImport", false)?;
+    args.replace_studio = automation_bool(object, "replaceStudio", false)?;
     args.disable_service_reader = automation_bool(object, "disableServiceReader", false)?;
     args.upsert_instances_only = automation_bool(object, "upsertInstancesOnly", false)?;
     args.override_packages = automation_bool(object, "overridePackages", false)?;
@@ -692,6 +691,7 @@ fn compact_push_summary(
         "review",
         "moreReviewRows",
         "next",
+        "note",
         "sourceVerified",
         "sourceVerifyFailed",
         "sourceVerifyErrors",
@@ -878,38 +878,23 @@ fn automation_pull_operation(
     parameters: &Value,
     bridge: &BridgeServer,
     bridge_wait_seconds: f64,
-    preserve_paths: Vec<PathBuf>,
 ) -> Result<(Value, PublishedProjectChanges)> {
     let target = BridgeTarget::Main;
     bridge.wait_for_all_target(bridge_wait_seconds, target)?;
     let mut args = automation_pull_args(context, parameters)?;
-    args.preserve_paths = preserve_paths;
-    #[cfg(any(windows, target_os = "macos"))]
-    if parameters.get("protectLocal") == Some(&Value::Bool(true)) {
-        args.guard = Some(crate::automation::reconcile::pull_guard(
-            context,
-            bridge,
-            args.replace_local,
-        )?);
-    }
+    let synced = crate::automation::reconcile::synced_files(context, bridge)?;
+    args.guard = (!args.replace_local).then(|| synced.guard());
     let services = args.services.clone();
     let parsed_services = parse_services(&services)?;
     let info = bridge.cached_bridge_info_for_target(target)?;
     let pending_ack = pending_change_ack(bridge, &parsed_services)?;
-    let guard = args.guard.clone();
-    let no_baseline = guard
-        .as_ref()
-        .is_some_and(|g| g.files.scopes.is_empty() && !g.replace);
     let published = pull_publication(context, bridge, &info, args)?;
-    #[cfg(any(windows, target_os = "macos"))]
-    if let Some(guard) = guard {
-        guard.remember(
-            &published.publish_paths,
-            &published.preserved,
-            &published.settled,
-        )?;
-    }
-    let mut result = pull_summary(&parsed_services, &published, no_baseline);
+    synced.remember(
+        &published.publish_paths,
+        &published.preserved,
+        &published.settled,
+    )?;
+    let mut result = pull_summary(&parsed_services, &published);
     if let Some((seq, runtime_id)) = pending_ack {
         let confirmed = pulled_services(context, parsed_services, &published.conflicts);
         if !confirmed.is_empty() {
@@ -935,14 +920,50 @@ fn pulled_services(
     services
 }
 
-fn pull_summary(
-    services: &[String],
-    published: &PublishedProjectChanges,
-    no_baseline: bool,
-) -> Value {
+fn kept_files_next(services: &[String], published: &PublishedProjectChanges) -> String {
+    let scope = if services.len() == sync_services().len() {
+        String::new()
+    } else {
+        format!(" -s {}", services.join(","))
+    };
+    let unsent = published
+        .preserved
+        .iter()
+        .filter(|path| !published.conflicts.contains(path))
+        .map(|path| match path.to_string_lossy().replace('\\', "/") {
+            path if path.contains(' ') => format!("\"{path}\""),
+            path => path,
+        })
+        .collect::<Vec<_>>();
+    let mut next = Vec::new();
+    if !unsent.is_empty() {
+        let more = if unsent.len() > 5 { " ..." } else { "" };
+        next.push(format!(
+            "`keptFiles` hold local work Studio does not have; `rbx ps {}{more}` sends it.",
+            unsent[..unsent.len().min(5)].join(" ")
+        ));
+    }
+    if !published.conflicts.is_empty() {
+        next.push(
+            "`conflicts` changed in Studio too; `rbx ps FILE` sends the project's version.".into(),
+        );
+    }
+    next.push(format!(
+        "`rbx pl{scope} --replace-local` takes Studio's copy and drops all local work there."
+    ));
+    next.join(" ")
+}
+
+fn pull_summary(services: &[String], published: &PublishedProjectChanges) -> Value {
     let mut result = json!({"ok":true,"services":services.len()});
+    let (removed, changed) = published
+        .changed_roots
+        .iter()
+        .cloned()
+        .partition::<Vec<_>, _>(|path| published.expected.get(path) == Some(&None));
     for (key, count, paths) in [
-        ("changedPaths", "changedPathCount", &published.changed_roots),
+        ("changedPaths", "changedPathCount", &changed),
+        ("removedPaths", "removedPathCount", &removed),
         ("keptFiles", "keptFileCount", &published.preserved),
         ("conflicts", "conflictCount", &published.conflicts),
     ] {
@@ -956,27 +977,13 @@ fn pull_summary(
         result["recovery"] = json!(format!("rbx rev --preview {id}"));
     }
     if !published.preserved.is_empty() {
-        let scope = if services.len() == sync_services().len() {
-            String::new()
-        } else {
-            format!(" -s {}", services.join(","))
-        };
-        result["next"] = json!(format!(
-            "Inspect kept files. Send local edits with `rbx ps PATH` or take Studio's copy of the selected services with `rbx pl{scope} --replace-local`."
-        ));
+        result["next"] = json!(kept_files_next(services, published));
     }
     if !published.read_only_links_restored.is_empty() {
         result["readOnlyLinksRestored"] = json!(published.read_only_links_restored);
         result["note"] = json!(
             "These read-only mirrors differ from their saved packages; the files keep the package. This does not establish which copy is newer. Push the link path to apply it in Studio, or edit the source and run lk to update the package and its copies"
         );
-    }
-    if no_baseline {
-        let note = "Local edits could not be checked because this project had no sync baseline yet. This pull recorded one.";
-        result["note"] = json!(match result["note"].as_str() {
-            Some(other) => format!("{note} {other}"),
-            None => note.into(),
-        });
     }
     result
 }
@@ -2434,10 +2441,8 @@ fn automation_dispatch_operation(
             )?;
             crate::studio::fps::command(pid, action)
         }
-        op::PULL => {
-            automation_pull_operation(context, parameters, bridge, bridge_wait_seconds, Vec::new())
-        }
-        .map(|(result, _)| result),
+        op::PULL => automation_pull_operation(context, parameters, bridge, bridge_wait_seconds)
+            .map(|(result, _)| result),
         op::PUSH => {
             IMPORT_REPLY_PARAMETERS.with(|slot| *slot.borrow_mut() = Some(parameters.clone()));
             let _reply = crate::system::files::OnDrop::new(|| {
@@ -2907,9 +2912,8 @@ fn automation_dispatch_managed(
     let mut published = None;
     let _pull_selection = (operation == op::PULL).then(|| select_bridge_context(context, bridge));
     let result = if operation == op::PULL {
-        let first =
-            automation_pull_operation(context, parameters, bridge, bridge_wait_seconds, Vec::new())
-                .map_err(automation_failure);
+        let first = automation_pull_operation(context, parameters, bridge, bridge_wait_seconds)
+            .map_err(automation_failure);
         let pulled = match first {
             Err(failure) if failure.0.rt == 1 => {
                 log_global(
@@ -2919,14 +2923,8 @@ fn automation_dispatch_managed(
                         failure.0.c, failure.0.m
                     ),
                 );
-                automation_pull_operation(
-                    context,
-                    parameters,
-                    bridge,
-                    bridge_wait_seconds,
-                    Vec::new(),
-                )
-                .map_err(automation_failure)
+                automation_pull_operation(context, parameters, bridge, bridge_wait_seconds)
+                    .map_err(automation_failure)
             }
             result => result,
         };
@@ -2986,6 +2984,7 @@ fn automation_dispatch_managed(
             }
         } else if operation == op::PUSH {
             if let Some(captured) = push_capture
+                && result.get("note").is_none()
                 && !result
                     .as_object()
                     .is_some_and(crate::automation::reconcile::push_applied_nothing)
@@ -3053,26 +3052,20 @@ fn pull_direct_edit_into_files(
     };
     let mut pull_parameters = parameters.clone();
     pull_parameters["services"] = json!([service]);
-    let preserved = state.live_sync().pending_relative_paths(context.id);
-    let pulled = match automation_pull_operation(
-        context,
-        &pull_parameters,
-        bridge,
-        bridge_wait_seconds,
-        preserved,
-    ) {
-        Ok((_, published)) => {
-            state.live_sync().note_pull(context.id);
-            state
-                .live_sync()
-                .reconcile_then_resume(context, published)
-                .map(|_| ())
-        }
-        Err(error) => {
-            state.live_sync().resume(context.id, std::iter::empty());
-            Err(error)
-        }
-    };
+    let pulled =
+        match automation_pull_operation(context, &pull_parameters, bridge, bridge_wait_seconds) {
+            Ok((_, published)) => {
+                state.live_sync().note_pull(context.id);
+                state
+                    .live_sync()
+                    .reconcile_then_resume(context, published)
+                    .map(|_| ())
+            }
+            Err(error) => {
+                state.live_sync().resume(context.id, std::iter::empty());
+                Err(error)
+            }
+        };
     let Some(object) = result.as_object_mut() else {
         return;
     };
@@ -5577,36 +5570,36 @@ mod tests {
     }
 
     #[test]
-    fn pull_summary_counts_long_lists_and_explains_kept_deletions() {
-        let paths = (0..35)
-            .map(|i| PathBuf::from(format!("src/Workspace/{i}.luau")))
-            .collect::<Vec<_>>();
+    fn pull_summary_tells_removed_kept_and_changed_files_apart() {
+        let path = |name: &str| PathBuf::from(format!("src/Workspace/{name}.luau"));
+        let paths = (0..35).map(|i| path(&i.to_string())).collect::<Vec<_>>();
         let mut published = PublishedProjectChanges {
-            changed_roots: paths.clone(),
+            changed_roots: paths.iter().cloned().chain([path("gone")]).collect(),
+            expected: [(path("gone"), None)].into(),
             preserved: paths.clone(),
             conflicts: paths,
             ..Default::default()
         };
         let services = ["Workspace".into()];
-        let result = pull_summary(&services, &published, true);
-        for key in ["changedPaths", "keptFiles", "conflicts"] {
+        let result = pull_summary(&services, &published);
+        for (key, count) in [
+            ("changedPaths", "changedPathCount"),
+            ("keptFiles", "keptFileCount"),
+            ("conflicts", "conflictCount"),
+        ] {
             assert_eq!(result[key].as_array().unwrap().len(), 20);
+            assert_eq!(result[count], 35);
         }
-        assert_eq!(result["conflictCount"], 35);
-        assert!(
-            result["note"]
-                .as_str()
-                .unwrap()
-                .contains("no sync baseline")
+        assert_eq!(result["removedPaths"], json!([path("gone")]));
+        assert_eq!(
+            result["next"],
+            "`conflicts` changed in Studio too; `rbx ps FILE` sends the project's version. `rbx pl -s Workspace --replace-local` takes Studio's copy and drops all local work there."
         );
+        published.preserved = vec![path("0"), path("My Shop")];
         published.conflicts.clear();
-        let kept = pull_summary(&services, &published, false);
-        assert!(kept["note"].is_null());
-        assert!(
-            kept["next"]
-                .as_str()
-                .unwrap()
-                .contains("rbx pl -s Workspace --replace-local")
+        assert_eq!(
+            pull_summary(&services, &published)["next"],
+            "`keptFiles` hold local work Studio does not have; `rbx ps src/Workspace/0.luau \"src/Workspace/My Shop.luau\"` sends it. `rbx pl -s Workspace --replace-local` takes Studio's copy and drops all local work there."
         );
     }
 

@@ -1312,6 +1312,7 @@ pub(super) fn try_zero_capture_bulk_restore(
             args,
             expected_project: Some(held_project),
             later_edits_follow: false,
+            kept_stores: HashSet::new(),
         },
     )?;
     if pushed.summary.get("fallbackFullCapture") == Some(&Value::Bool(true)) {
@@ -1815,7 +1816,7 @@ fn stage_replace_push_paths(
     Ok(None)
 }
 
-fn collect_saved_field_differences(
+pub(super) fn collect_saved_field_differences(
     context: &BoundContext,
     guard: &StudioChangeGuard,
     prepared_settings: &HashMap<PathBuf, PreparedEditorSettingsChange>,
@@ -2257,6 +2258,7 @@ fn retry_full_push_without_bulk(
             args: retry_args,
             expected_project: Some(input.project),
             later_edits_follow: false,
+            kept_stores: HashSet::new(),
         },
     )?;
     if let Some(release_result) = pushed.summary.remove("_inlineReleaseResult") {
@@ -2311,6 +2313,7 @@ pub(crate) fn push_project(
     guard: Option<&StudioChangeGuard>,
     replace: bool,
 ) -> Result<Map<String, Value>> {
+    let keeps_studio_changes = guard.is_none() && !push_args.replace_studio;
     #[cfg(any(windows, target_os = "macos"))]
     let whole_project_push = is_whole_project_push(services, &push_args, guard, replace)?;
     #[cfg(any(windows, target_os = "macos"))]
@@ -2481,7 +2484,7 @@ pub(crate) fn push_project(
         };
         if let Some(summary) = try_zero_capture_if_eligible(
             [
-                replace,
+                replace && !keeps_studio_changes,
                 bulk_eligible,
                 verified_baseline.is_none(),
                 candidate_files_unchanged,
@@ -2637,6 +2640,25 @@ pub(crate) fn push_project(
         phase,
     );
     log_full_push_differences(&differences);
+    if keeps_studio_changes
+        && !differences.is_empty()
+        && let Some(edits) = super::file_edits::edits_over_studio(
+            context,
+            bridge,
+            (&project, &studio),
+            &differences,
+        )?
+    {
+        let push = super::file_edits::EditsPush {
+            stage: &stage,
+            project: &project,
+            studio: &studio,
+            guard: &guard,
+            link_enforcement: link_enforcement.as_ref(),
+            args: push_args,
+        };
+        return edits.push(context, bridge, push, &mut tracking_release);
+    }
     push_args.saved_fields = collect_saved_field_differences(context, &guard, &prepared_settings);
     if differences.is_empty() {
         tracking_release.proof = capture_push_proof(bridge, &guard)?;
@@ -2793,6 +2815,7 @@ pub(crate) fn push_project(
             args: push_args,
             expected_project: Some(&project),
             later_edits_follow: false,
+            kept_stores: HashSet::new(),
         },
     )?;
     if let Some(release_result) = pushed.summary.remove("_inlineReleaseResult") {
@@ -3487,9 +3510,18 @@ pub(crate) fn push_targeted(
         })
         .collect::<Vec<_>>();
     let sent = crate::snapshot::export::collect_publish_hashes(root, &paths)?;
+    let sends_part_of_a_store = !args.target_settings_ids.is_empty()
+        || !args.target_settings_id_files.is_empty()
+        || !args.target_properties.is_empty()
+        || args.upsert_instances_only;
     let summary = push_targeted_inner(context, bridge, args)?;
     if !push_applied_nothing(&summary) && summary.get("verified") != Some(&Value::Bool(false)) {
-        pull_guard(context, bridge, false)?.remember(&paths, &[], &sent)?;
+        let partly_sent = paths
+            .iter()
+            .filter(|path| sends_part_of_a_store && crate::snapshot::export::is_store_path(path))
+            .cloned()
+            .collect::<Vec<_>>();
+        synced_files(context, bridge)?.remember(&paths, &partly_sent, &sent)?;
     }
     Ok(summary)
 }
