@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Bug fixes
+
+- Stopping Play lets the game finish its `BindToClose` work. `rbx play -x` used to destroy the game's scripts first, so data saved on leave was lost.
+- Screenshots and recordings of the game no longer pick up Studio's panels while they open, close or resize. If a script tab covers the game, the capture says so right away.
+
 ## 0.7.6 - 2026-12-21
 
 ### New

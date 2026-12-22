@@ -4786,9 +4786,12 @@ updateMouse()
 					end
 				end
 				local runService = RunService :: any
-				attempt("EndTest", function()
+				-- A second stop call destroys the game's scripts before BindToClose can save.
+				if attempt("EndTest", function()
 					studioTestService:EndTest(true)
-				end)
+				end) then
+					return
+				end
 				attempt("EditModeActive", function()
 					studioTestService.EditModeActive = true
 				end)
