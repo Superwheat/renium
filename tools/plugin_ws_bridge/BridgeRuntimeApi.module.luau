@@ -3878,6 +3878,23 @@ updateMouse()
 			end
 			finishCoreGui(report)
 		end
+		-- Escape closes the Roblox menu, and only the daemon can send it there:
+		-- returns the press or release still to play, or nil once it is closed.
+		local function closeRobloxMenu(sent)
+			if sent then
+				sendKey(sent.down, Enum.KeyCode.Escape, sent)
+			end
+			if not sent or sent.down then
+				return { code = Enum.KeyCode.Escape.Value, down = not sent }
+			end
+			if not observed(KEY_OBSERVE_SECONDS, function()
+				return not GuiService.MenuIsOpen
+			end) then
+				error("The Roblox menu stays open after Escape", 0)
+			end
+			coreGuiResult().menuClosed = true
+			return nil
+		end
 		local function pressCoreGui(label: string?, position: Vector2)
 			restoreSystemUi()
 			local button = nil
@@ -4079,6 +4096,8 @@ updateMouse()
 					end
 				elseif actionType == "release" then
 					releaseHeldInput()
+				elseif actionType == "dismiss" and (action.sent or GuiService.MenuIsOpen) then
+					native = closeRobloxMenu(action.sent)
 				elseif actionType == "dismiss" or actionType == "press" then
 					local position = if action.x ~= nil and action.y ~= nil
 						then Vector2.new(tonumber(action.x) or 0, tonumber(action.y) or 0)
@@ -4190,7 +4209,7 @@ updateMouse()
 				end
 				if native then
 					native.index = index - 1
-					native.down = action.down == true
+					native.down = if native.down == nil then action.down == true else native.down
 					pausedProfile, finishProfile = finishProfile, nil
 					break
 				end
