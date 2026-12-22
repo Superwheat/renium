@@ -15,6 +15,7 @@ use crate::bytecode::edit::{
     reject_package_link_subtree_mutation,
 };
 use crate::bytecode::explorer::compact_path_string;
+use crate::bytecode::missing::add_missing_parents;
 use crate::bytecode::query::resolve_document_id_or_target;
 use crate::bytecode::references::{
     MissingTarget, WrittenReferences, follow_edited_references_with_short_lived,
@@ -51,7 +52,7 @@ use crate::system::files::{
 const MAX_SERVICE_NAME_LEN: usize = 100;
 
 /// An add op of a `ba --batch` request; an op without `op` adds.
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct BatchAddItem {
     parent: String,
@@ -76,7 +77,7 @@ pub(crate) struct BatchAddItem {
     upsert: bool,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct BatchSetOp {
     path: String,
@@ -94,7 +95,7 @@ pub(crate) struct BatchSetOp {
     source_file: Option<PathBuf>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct BatchCloneOp {
     path: String,
@@ -111,7 +112,7 @@ pub(crate) struct BatchCloneOp {
     attrs: Map<String, Value>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct BatchRenameOp {
     path: String,
@@ -120,7 +121,7 @@ pub(crate) struct BatchRenameOp {
     name: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct BatchMoveOp {
     path: String,
@@ -129,7 +130,7 @@ pub(crate) struct BatchMoveOp {
     parent: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct BatchRemoveOp {
     path: String,
@@ -138,6 +139,7 @@ pub(crate) struct BatchRemoveOp {
 }
 
 /// One op of a `ba --batch` request, chosen by its `op` field.
+#[derive(Clone)]
 pub(crate) enum BatchOp {
     Add(BatchAddItem),
     Set(BatchSetOp),
@@ -398,36 +400,47 @@ pub(crate) fn parse_batch_ops(raw: &str) -> Result<Vec<BatchOp>> {
 /// Applies every op in memory first, in order, then writes each touched
 /// store and its script files in one step. A failing op leaves every store
 /// untouched; `push` also refuses what a push could not take in one pass,
-/// and `override_packages` allows edits inside read-only links.
+/// and `override_packages` allows edits inside read-only links. For a parent
+/// the ops do not find, the store first gains what Studio has on the way to
+/// it, with no store locked, and the ops run again.
 pub(crate) fn apply_store_batch(
     ops: Vec<BatchOp>,
     resolve_store: &StoreResolver<'_>,
     push: bool,
     override_packages: bool,
 ) -> Result<BatchOutcome> {
-    let mut batch = BatchState {
-        resolve_store,
-        override_packages,
-        by_instances: !ops.iter().any(BatchOp::restructures),
-        locks: BatchLocks::acquire(&ops, resolve_store)?,
-        stores: Vec::new(),
-        positions: HashMap::new(),
-        refs: HashMap::new(),
-        receipts: Vec::new(),
-        labels: Vec::new(),
-        last_moves: HashMap::new(),
-        running: 0,
-        pending: Vec::new(),
-    };
-    for (position, op) in ops.into_iter().enumerate() {
-        let label = op.label();
-        batch.running = position;
-        batch
-            .apply(position, op)
-            .with_context(|| format!("Batch op {position} ({label})"))?;
-        batch.labels.push(label);
+    let by_instances = !ops.iter().any(BatchOp::restructures);
+    let mut asked = BTreeSet::new();
+    loop {
+        let mut batch = BatchState {
+            resolve_store,
+            override_packages,
+            by_instances,
+            locks: BatchLocks::acquire(&ops, resolve_store)?,
+            stores: Vec::new(),
+            positions: HashMap::new(),
+            refs: HashMap::new(),
+            receipts: Vec::new(),
+            labels: Vec::new(),
+            last_moves: HashMap::new(),
+            running: 0,
+            pending: Vec::new(),
+            missing_parents: BTreeSet::new(),
+        };
+        let applied = batch.apply_all(ops.clone());
+        let missing = batch.missing_parents.difference(&asked).cloned();
+        let missing = missing.collect::<Vec<_>>();
+        if missing.is_empty() {
+            applied?;
+            return batch.finish(push);
+        }
+        drop(batch);
+        for store in missing.chunk_by(|left, right| left.0 == right.0) {
+            let parents = store.iter().map(|(_, parent)| parent.as_str());
+            add_missing_parents(&store[0].0, &parents.collect::<Vec<_>>(), push)?;
+        }
+        asked.extend(missing);
     }
-    batch.finish(push)
 }
 
 /// The service whose store an op's path or parent is in: the op's
@@ -618,9 +631,21 @@ struct BatchState<'a> {
     /// The position of the op that is being applied.
     running: usize,
     pending: Vec<PendingReference>,
+    missing_parents: BTreeSet<(PathBuf, String)>,
 }
 
 impl BatchState<'_> {
+    fn apply_all(&mut self, ops: Vec<BatchOp>) -> Result<()> {
+        for (position, op) in ops.into_iter().enumerate() {
+            let label = op.label();
+            self.running = position;
+            self.apply(position, op)
+                .with_context(|| format!("Batch op {position} ({label})"))?;
+            self.labels.push(label);
+        }
+        Ok(())
+    }
+
     fn apply(&mut self, position: usize, op: BatchOp) -> Result<()> {
         match op {
             BatchOp::Add(item) => self.add(position, item),
@@ -1118,7 +1143,13 @@ impl BatchState<'_> {
             editor_service_root_index(document, &service)
                 .with_context(|| format!("The {service} store has no root"))?
         } else {
-            resolve_document_id_or_target(document, raw)?
+            resolve_document_id_or_target(document, raw).inspect_err(|_| {
+                if role == "parent" {
+                    let settings_file = self.stores[store].settings_file.clone();
+                    self.missing_parents
+                        .insert((settings_file, raw.to_string()));
+                }
+            })?
         };
         Ok((store, index))
     }
@@ -1369,9 +1400,9 @@ impl BatchState<'_> {
                 bail!("ClassName is read-only");
             }
             let document = &mut self.stores[store].document;
-            fold_derived_property(document, index, &mut name, &mut value)?;
-            let (property, _) =
-                stored_property_edit(document, index, &name, &mut value, PropertyScope::Auto)?;
+            let scope = PropertyScope::Auto;
+            fold_derived_property(document, index, &mut name, &mut value, scope)?;
+            let (property, _) = stored_property_edit(document, index, &name, &mut value, scope)?;
             let deferred = self.qualify(store, &mut value, MissingTarget::Defer)?;
             instance_api::set_instance_property(
                 &mut self.stores[store].document,
@@ -2067,7 +2098,7 @@ fn path_text(document: &SettingsBytecode, service: &str, index: usize) -> String
         )
 }
 
-fn new_service_document(service: &str) -> SettingsBytecode {
+pub(super) fn new_service_document(service: &str) -> SettingsBytecode {
     let mut document = SettingsBytecode {
         version: SETTINGS_BINARY_VERSION,
         instances: Vec::new(),

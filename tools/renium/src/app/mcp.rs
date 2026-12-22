@@ -963,22 +963,28 @@ fn step_captures_screenshot(args: &[String]) -> bool {
 
 // Project only after the host has the capture paths and session ownership.
 fn step_projection(args: &mut Vec<String>) -> Option<Vec<String>> {
-    let index = args
-        .iter()
-        .position(|a| a == "--fields" || a.starts_with("--fields="))?;
+    let given = |args: &[String]| {
+        args.iter()
+            .position(|a| a == "--fields" || a.starts_with("--fields="))
+    };
+    given(args)?;
     if !step_captures_screenshot(args)
         && !is_record_start_step(args)
         && !matches!(step_subcommand(args), Some((_, "play" | "test" | "gfx")))
     {
         return None;
     }
-    let raw = option_value(args, &["--fields"]);
-    if raw.is_empty() || raw.starts_with('-') {
-        return None;
+    let mut fields = Vec::new();
+    while let Some(index) = given(args) {
+        let raw = option_value(args, &["--fields"]);
+        if raw.is_empty() || raw.starts_with('-') {
+            break;
+        }
+        let count = if args[index] == "--fields" { 2 } else { 1 };
+        args.drain(index..index + count);
+        fields.extend(raw.split(',').map(|s| s.trim().to_owned()));
     }
-    let count = if args[index] == "--fields" { 2 } else { 1 };
-    args.drain(index..index + count);
-    Some(raw.split(',').map(|s| s.trim().to_owned()).collect())
+    (!fields.is_empty()).then_some(fields)
 }
 
 fn project_step_output(text: String, projection: Option<Vec<String>>) -> String {
@@ -1469,8 +1475,12 @@ mod tests {
                 .split_whitespace()
                 .map(str::to_string)
                 .collect::<Vec<_>>();
-            args.push("--fields=width".into());
-            assert_eq!(step_projection(&mut args).unwrap(), ["width"]);
+            args.extend(["--fields=width", "--fields", "size,path"].map(str::to_string));
+            assert_eq!(
+                step_projection(&mut args).unwrap(),
+                ["width", "size", "path"]
+            );
+            assert_eq!(args.join(" "), cmd);
             let file = json!({"path":"shot.png","width":5});
             let value = match args[0].as_str() {
                 "re" => json!({"review":file}),

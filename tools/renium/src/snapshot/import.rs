@@ -694,17 +694,10 @@ pub(crate) fn import_service_state_with_sourcemap_virtual(
     Ok(node)
 }
 
-pub(crate) fn parse_services(raw: &str) -> Result<Vec<String>> {
-    if raw.trim().is_empty() {
-        return Ok(DEFAULT_SYNC_SERVICES
-            .iter()
-            .map(|s| (*s).to_string())
-            .collect());
-    }
-
+pub(crate) fn parse_services(names: &[String]) -> Result<Vec<String>> {
     let mut out = Vec::new();
-    for token in raw.split(',') {
-        let service = token.trim();
+    for name in names {
+        let service = name.trim();
         if service.is_empty() {
             continue;
         }
@@ -716,7 +709,7 @@ pub(crate) fn parse_services(raw: &str) -> Result<Vec<String>> {
         }
     }
     if out.is_empty() {
-        bail!("No valid services provided");
+        out.extend(DEFAULT_SYNC_SERVICES.iter().map(|name| (*name).to_string()));
     }
     Ok(out)
 }

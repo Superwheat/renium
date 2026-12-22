@@ -984,7 +984,6 @@ pub(crate) fn imported_instance_index(
 }
 
 pub(crate) struct BytecodeModelImportOutcome {
-    format: RbxModelFormat,
     pub(crate) root_settings_ids: Vec<String>,
     pub(crate) settings_ids: Vec<String>,
     pub(crate) source_writes: Vec<Value>,
@@ -2922,8 +2921,8 @@ pub(crate) fn bytecode_export_place(mut args: BytecodeExportPlaceArgs) -> Result
         Some(raw) => RbxPlaceFormat::parse(raw)?,
         None => RbxPlaceFormat::from_path(&args.output)?,
     };
-    let services = if args.services.trim().is_empty() {
-        explorer_daemon_services(active_root, "")?
+    let services = if args.services.concat().trim().is_empty() {
+        explorer_daemon_services(active_root, &[])?
     } else {
         crate::snapshot::import::parse_services(&args.services)?
     };
@@ -3059,6 +3058,9 @@ pub(crate) fn bytecode_import_model(args: BytecodeImportModelArgs) -> Result<()>
         Some(args.service.as_str()),
     )?;
     ensure_service_store_exists(&settings_file, &service_hint)?;
+    if let Some(parent) = args.parent.parent_settings_id.as_deref() {
+        crate::bytecode::missing::add_missing_parents(&settings_file, &[parent], false)?;
+    }
     let _lock = acquire_settings_file_lock(&settings_file)?;
     let (mut document, mut stored) = crate::bytecode::read_store_for_structure(&settings_file)?;
     let instances_before = document.instances.len();
@@ -3125,7 +3127,7 @@ pub(crate) fn bytecode_import_model(args: BytecodeImportModelArgs) -> Result<()>
             "settingsFile": settings_file,
             "service": service,
             "model": args.model,
-            "format": outcome.format.label(),
+            "format": RbxModelFormat::from_path(&args.model)?.label(),
             "rootSettingsIds": outcome.root_settings_ids,
             "settingsIds": outcome.settings_ids,
             "sourceWrites": outcome.source_writes,
@@ -3151,7 +3153,17 @@ pub(crate) fn import_rbx_model_into_document(
         RbxModelFormat::Xml => rbx_xml::from_reader_default(reader)
             .with_context(|| format!("Failed to read {}", model.display()))?,
     };
-    let root_refs = rbx_model_top_level_refs(&dom);
+    import_rbx_dom_into_document(document, settings_file, service, &dom, target_parent_index)
+}
+
+pub(crate) fn import_rbx_dom_into_document(
+    document: &mut SettingsBytecode,
+    settings_file: &Path,
+    service: &str,
+    dom: &RbxWeakDom,
+    target_parent_index: Option<usize>,
+) -> Result<BytecodeModelImportOutcome> {
+    let root_refs = rbx_model_top_level_refs(dom);
     if root_refs.is_empty() {
         bail!("Model file contains no importable root instances");
     }
@@ -3159,7 +3171,7 @@ pub(crate) fn import_rbx_model_into_document(
 
     let mut refs_preorder = Vec::new();
     for root_ref in &root_refs {
-        collect_rbx_subtree_preorder(&dom, *root_ref, &mut refs_preorder);
+        collect_rbx_subtree_preorder(dom, *root_ref, &mut refs_preorder);
     }
 
     let children_before = settings_children_by_parent(document);
@@ -3312,7 +3324,6 @@ pub(crate) fn import_rbx_model_into_document(
     }
 
     Ok(BytecodeModelImportOutcome {
-        format,
         root_settings_ids,
         settings_ids: imported_settings_ids,
         source_writes,

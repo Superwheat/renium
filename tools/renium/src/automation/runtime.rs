@@ -256,19 +256,6 @@ fn classify_failure(error: &anyhow::Error) -> automation::Failure {
     automation::Failure::new("internal", message, false, "context")
 }
 
-fn automation_string_list(value: &Value) -> Option<String> {
-    value
-        .as_array()
-        .map(|values| {
-            values
-                .iter()
-                .filter_map(Value::as_str)
-                .collect::<Vec<_>>()
-                .join(",")
-        })
-        .or_else(|| value.as_str().map(str::to_string))
-}
-
 pub(super) fn automation_pull_args(
     context: &automation::BoundContext,
     parameters: &Value,
@@ -279,10 +266,7 @@ pub(super) fn automation_pull_args(
         src_dir: automation_string(object, "srcDir")
             .map(PathBuf::from)
             .map_or_else(|| bound_context::source_dir(context), Ok)?,
-        services: object
-            .get("services")
-            .and_then(automation_string_list)
-            .unwrap_or_default(),
+        services: automation_strings(object, "services"),
         bridge: automation_bridge(object, 2.0)?,
         export_all_properties: automation_bool(object, "exportAllProperties", false)?,
         quiet_timings: std::env::var_os("RENIUM_PROFILE_PULL").is_none(),
@@ -538,7 +522,7 @@ fn automation_batch(context: &automation::BoundContext, parameters: &Value) -> R
         ops_json: Some(serde_json::to_string(&ops)?),
         ops_file: None,
         output: automation_string(object, "output"),
-        fields: automation_string(object, "fields"),
+        fields: automation_strings(object, "fields"),
         pretty: false,
     })
 }
@@ -892,8 +876,7 @@ fn automation_pull_operation(
             args.replace_local,
         )?);
     }
-    let services = args.services.clone();
-    let parsed_services = parse_services(&services)?;
+    let parsed_services = parse_services(&args.services)?;
     let info = bridge.cached_bridge_info_for_target(target)?;
     let pending_ack = pending_change_ack(bridge, &parsed_services)?;
     let guard = args.guard.clone();

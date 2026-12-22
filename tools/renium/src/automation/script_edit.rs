@@ -58,7 +58,7 @@ pub(crate) struct ScriptEditArgs {
     #[arg(help = "Write the files and push nothing", long)]
     no_push: bool,
     #[arg(
-        help = "Create FILE as a new script from the source on stdin, with its store entry (the class comes from the file name: .server.luau Script, .client.luau LocalScript, .luau ModuleScript)",
+        help = "Create FILE as a new script from the source on stdin, with its store entry and folders for parents that neither the project nor Studio has (the class comes from the file name: .server.luau Script, .client.luau LocalScript, .luau ModuleScript)",
         long,
         conflicts_with = "all"
     )]
@@ -977,12 +977,12 @@ fn write_changes(changes: &[Change]) -> Result<Vec<PathBuf>> {
 }
 
 /// What a push carries: script files by path, or a new script by its store
-/// instance.
+/// instance, with the new folders that hold it.
 pub(crate) enum PushTarget<'a> {
     Files(&'a [PathBuf]),
     Stored {
         settings_file: &'a Path,
-        settings_id: &'a str,
+        settings_ids: &'a [String],
     },
 }
 
@@ -1005,10 +1005,10 @@ fn push_to_studio(root: &Path, target: &PushTarget) -> Result<Value> {
         }
         PushTarget::Stored {
             settings_file,
-            settings_id,
+            settings_ids,
         } => crate::bytecode::edit::stored_instances_push(
             settings_file.to_path_buf(),
-            vec![settings_id.to_string()],
+            settings_ids.to_vec(),
             PushedScope::Subtree,
         ),
     };
@@ -1038,7 +1038,7 @@ fn live_sync_watches(root: &Path, target: &PushTarget) -> bool {
     })
 }
 
-fn no_studio(error: &anyhow::Error) -> bool {
+pub(crate) fn no_studio(error: &anyhow::Error) -> bool {
     let text = format!("{error:#}").to_lowercase();
     ["no studio runtime", "no connected", "no plugin bridge"]
         .iter()
@@ -1135,15 +1135,17 @@ fn new_script_path(root: &Path, requested: &str) -> Result<PathBuf> {
 struct Created {
     path: PathBuf,
     class: &'static str,
-    /// The store file and id of the new instance; None for a script that a
-    /// tree mapping or mount of the project reads from its file alone.
-    stored: Option<(PathBuf, String)>,
+    /// The store file and the ids of the new folders and script; None for a
+    /// script that a tree mapping or mount of the project reads from its file
+    /// alone.
+    stored: Option<(PathBuf, Vec<String>)>,
+    new_folder: Option<String>,
 }
 
 /// Writes a new script: under the plain source folder with its store
 /// instance, both written together by the code `rbx ba` adds a script with,
 /// elsewhere as the file the project's mapping reads.
-fn add_script(loaded: &LoadedProject, path: &Path, source: &str) -> Result<Created> {
+fn add_script(loaded: &LoadedProject, path: &Path, source: &str, pushes: bool) -> Result<Created> {
     let file = relative(&loaded.root, path);
     let file_name = path
         .file_name()
@@ -1167,6 +1169,7 @@ fn add_script(loaded: &LoadedProject, path: &Path, source: &str) -> Result<Creat
             path: path.to_path_buf(),
             class,
             stored: None,
+            new_folder: None,
         });
     }
     if stem.is_none() {
@@ -1187,23 +1190,27 @@ fn add_script(loaded: &LoadedProject, path: &Path, source: &str) -> Result<Creat
             segments: &spec.path_segments,
             file_name,
             source: Some(source),
+            pushes,
         },
     )?
     .with_context(|| format!("{file} names no instance below a service"))?;
     let text = |key: &str| added.get(key).and_then(Value::as_str);
-    let written = added["sourceWrites"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
+    let texts = |key: &str| {
+        let items = added[key].as_array().into_iter().flatten();
+        items.filter_map(Value::as_str).map(str::to_string)
+    };
+    let written = texts("sourceWrites")
         .map(PathBuf::from)
         .find(|written| has_script_extension(written));
+    let mut ids = texts("createdFolders").collect::<Vec<_>>();
+    let outermost = spec.path_segments.len() - ids.len();
+    let new_folder = (!ids.is_empty()).then(|| spec.path_segments[..outermost].join("."));
+    ids.extend(text("settingsId").map(str::to_string));
     Ok(Created {
         path: written.unwrap_or_else(|| path.to_path_buf()),
         class,
-        stored: text("settingsFile")
-            .zip(text("settingsId"))
-            .map(|(file, id)| (PathBuf::from(file), id.to_string())),
+        stored: text("settingsFile").map(|file| (PathBuf::from(file), ids)),
+        new_folder,
     })
 }
 
@@ -1228,15 +1235,15 @@ fn create(
     if let Some(refusal) = syntax_refusal(&relative(&loaded.root, &path), source, None) {
         return refuse(&[refusal]);
     }
-    let created = add_script(loaded, &path, source)?;
+    let created = add_script(loaded, &path, source, !args.no_push)?;
     let outcome = if args.no_push {
         json!({ "pushed": false, "reason": "noPush" })
     } else {
         let files = [created.path.clone()];
         let target = match &created.stored {
-            Some((settings_file, settings_id)) => PushTarget::Stored {
+            Some((settings_file, settings_ids)) => PushTarget::Stored {
                 settings_file,
-                settings_id,
+                settings_ids,
             },
             None => PushTarget::Files(&files),
         };
@@ -1245,13 +1252,17 @@ fn create(
     let file = relative(&loaded.root, &created.path);
     let lines = source.lines().count();
     let unit = if lines == 1 { "line" } else { "lines" };
-    let text = format!("{file}: new {}, {lines} {unit}", created.class);
-    let record = json!({
+    let mut text = format!("{file}: new {}, {lines} {unit}", created.class);
+    let mut record = json!({
         "file": file,
         "created": true,
         "class": created.class,
         "lineCount": lines,
     });
+    if let Some(folder) = created.new_folder {
+        text.push_str(&format!(", in the new folder {folder}"));
+        record["newFolder"] = json!(folder);
+    }
     finish(vec![(text, record)], outcome)
 }
 

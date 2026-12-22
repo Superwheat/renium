@@ -3032,7 +3032,7 @@ fn run_optional_toolchains(loaded: &LoadedProject, args: &BuildArgs) -> Result<(
             packages_dir: PathBuf::from("Packages"),
             target_service: "ReplicatedStorage".to_string(),
             target_name: "Packages".to_string(),
-            realms: "shared,server,dev".to_string(),
+            realms: ["shared", "server", "dev"].map(str::to_string).to_vec(),
             server_packages_dir: PathBuf::from("ServerPackages"),
             server_target_service: "ServerStorage".to_string(),
             server_target_name: "ServerPackages".to_string(),

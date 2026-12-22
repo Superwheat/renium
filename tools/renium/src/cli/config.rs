@@ -139,17 +139,14 @@ fn command_value_uses_default(matches: &clap::ArgMatches, id: &str) -> bool {
     }
 }
 
-fn configured_services(object: &Map<String, Value>) -> Option<String> {
-    object
-        .get("services")
-        .and_then(Value::as_array)
-        .map(|values| {
-            values
-                .iter()
-                .filter_map(Value::as_str)
-                .collect::<Vec<_>>()
-                .join(",")
-        })
+fn configured_services(object: &Map<String, Value>) -> Option<Vec<String>> {
+    let services = object.get("services")?.as_array()?.iter();
+    Some(
+        services
+            .filter_map(Value::as_str)
+            .map(str::to_string)
+            .collect(),
+    )
 }
 
 fn apply_default<T>(matches: &clap::ArgMatches, id: &str, target: &mut T, value: Option<T>) {
@@ -173,7 +170,7 @@ fn apply_default_path(
 
 fn apply_default_services(
     matches: &clap::ArgMatches,
-    target: &mut String,
+    target: &mut Vec<String>,
     object: &Map<String, Value>,
 ) {
     apply_default(matches, "services", target, configured_services(object));

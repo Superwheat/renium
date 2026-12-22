@@ -17,7 +17,7 @@ fn temporary_import_roots_never_become_explorer_services() {
     ] {
         fs::create_dir(root.join(name)).unwrap();
     }
-    let services = explorer_daemon_services(&root, "").unwrap();
+    let services = explorer_daemon_services(&root, &[]).unwrap();
     assert!(!services.iter().any(|name| is_import_stage_name(name)));
     assert!(services.iter().any(|name| name == ".custom"));
     assert!(services.iter().any(|name| name == "user.renium-import"));

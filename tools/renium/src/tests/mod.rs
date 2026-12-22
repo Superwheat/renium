@@ -2074,7 +2074,7 @@ fn assert_mesh_exports(project_root: &Path, settings_path: &Path, expected: (f32
                 project_root: project_root.to_path_buf(),
                 src_root: PathBuf::from("src"),
             },
-            services: "Workspace".to_string(),
+            services: vec!["Workspace".to_string()],
             output: output_path.clone(),
             format: Some(format.to_string()),
             base: None,

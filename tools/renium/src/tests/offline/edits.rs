@@ -428,6 +428,321 @@ fn batch_sets_clones_renames_moves_and_removes_in_order() {
     assert!(!fx.exists("src/Workspace/Lobby"));
 }
 
+#[test]
+fn an_older_property_name_sets_the_property_studio_saves() {
+    let fx = Fixture::new("older-names");
+    let stored = |name: &str| {
+        let instances = fx.read_store("Workspace").instances;
+        let found = instances.into_iter().find(|item| item.name == name);
+        found.unwrap()
+    };
+    let properties = |name: &str| stored(name).properties;
+    for (class, older, saved) in [
+        (
+            "TextLabel",
+            json!({"Font": "GothamBold", "FontSize": "Size24", "TextWrap": true, "TextColor": "Bright red", "BorderColor": [0, 0, 255]}),
+            json!({"FontFace": {"family": "rbxasset://fonts/families/GothamSSm.json", "weight": "Bold"}, "TextSize": 24, "TextWrapped": true, "TextColor3": [196, 40, 28], "BorderColor3": [0, 0, 255]}),
+        ),
+        (
+            "TextButton",
+            json!({"FontFace": "Enum.Font.BuilderSansMedium", "FontSize": 18}),
+            json!({"FontFace": {"family": "rbxasset://fonts/families/BuilderSans.json", "weight": "Medium"}, "TextSize": 18}),
+        ),
+        (
+            "TextBox",
+            json!({"FontFace": {"_type": "EnumItem", "enumType": "Font", "name": "Arcade"}}),
+            json!({"FontFace": {"family": "rbxasset://fonts/families/PressStart2P.json"}}),
+        ),
+        (
+            "Frame",
+            json!({"Transparency": 0.5, "BackgroundColor": "Bright red"}),
+            json!({"BackgroundTransparency": 0.5, "BackgroundColor3": [196, 40, 28]}),
+        ),
+        (
+            "Sound",
+            json!({"Pitch": 2, "MaxDistance": 80, "MinDistance": 5}),
+            json!({"PlaybackSpeed": 2, "RollOffMaxDistance": 80, "RollOffMinDistance": 5}),
+        ),
+        (
+            "SelectionBox",
+            json!({"Color": "Bright red", "SurfaceColor": "Bright red"}),
+            json!({"Color3": [196, 40, 28], "SurfaceColor3": [196, 40, 28]}),
+        ),
+        (
+            "Sparkles",
+            json!({"Color": [255, 0, 0]}),
+            json!({"SparkleColor": [255, 0, 0]}),
+        ),
+        (
+            "Tool",
+            json!({"GripPos": [0, -1, 2]}),
+            json!({"Grip": {"position": [0, -1, 2]}}),
+        ),
+        (
+            "Accessory",
+            json!({"AttachmentPos": [0, 1, 0]}),
+            json!({"AttachmentPoint": {"position": [0, 1, 0]}}),
+        ),
+        (
+            "Part",
+            json!({"Position": [1, 2, 3], "Rotation": [90, 90, 0]}),
+            json!({"CFrame": {"components": [1, 2, 3, 0, 0, 1, 1, 0, 0, 0, 1, 0]}}),
+        ),
+        (
+            "WedgePart",
+            json!({"Position": [1, 2, 3], "Orientation": [90, 90, 0]}),
+            json!({"CFrame": {"components": [1, 2, 3, 0, 1, 0, 0, 0, -1, -1, 0, 0]}}),
+        ),
+    ] {
+        let named = |kind: &str| format!("{class}{kind}");
+        let set = format!("Workspace.{}", named("Set"));
+        let ops = json!([
+            {"parent": "Workspace", "name": named("Added"), "class": class, "props": older},
+            {"parent": "Workspace", "name": named("Saved"), "class": class, "props": saved},
+            {"parent": "Workspace", "name": named("Set"), "class": class},
+            {"op": "set", "path": set, "props": older},
+        ]);
+        run_batch(&fx, &ops.to_string()).unwrap();
+        let expected = properties(&named("Saved"));
+        assert_eq!(expected.len(), saved.as_object().unwrap().len(), "{class}");
+        assert_eq!(properties(&named("Added")), expected, "{class}");
+        assert_eq!(properties(&named("Set")), expected, "{class}");
+    }
+
+    let label = json!([{"op": "set", "path": "Workspace.TextLabelSet", "props": {"Font": null}}]);
+    run_batch(&fx, &label.to_string()).unwrap();
+    assert!(!properties("TextLabelSet").contains_key("FontFace"));
+    for (props, refusal) in [
+        (
+            json!({"Font": "Nope"}),
+            "Font needs an Enum.Font item such as GothamBold or a font with its family, got \"Nope\"",
+        ),
+        (
+            json!({"Transparency": 1}),
+            "set BackgroundTransparency, TextTransparency or ImageTransparency",
+        ),
+    ] {
+        let unknown = json!([{"op": "set", "path": "Workspace.TextLabelSet", "props": props}]);
+        let refused = run_batch(&fx, &unknown.to_string()).unwrap_err();
+        assert!(refused.ends_with(refusal), "{refused}");
+    }
+    let store = fx.store_arg("Workspace");
+    let edit = ["bs", "-f", &store, "TextLabelSet", "-p", "Font", "--str"];
+    let set = fx.text(&[&edit[..], &["Arial"]].concat()).ok();
+    assert_eq!(set["property"], "FontFace");
+    assert_eq!(set["requestedProperty"], "Font");
+    let edit = ["bs", "-f", &store, "PartSet", "-S", "attribute", "-p"];
+    fx.text(&[&edit[..], &["Position", "--str", "left"]].concat())
+        .ok();
+    assert_eq!(stored("PartSet").attributes["Position"], "left");
+}
+
+#[test]
+fn an_older_property_name_replaces_the_values_studio_saved_for_it() {
+    let fx = Fixture::new("older-names-saved");
+    for (class, older, value, saved) in [
+        (
+            "UICorner",
+            "CornerRadius",
+            json!([0, 8]),
+            json!({"TopLeftRadius": [0, 4], "BottomRightRadius": [0, 4]}),
+        ),
+        (
+            "Part",
+            "BrickColor",
+            json!("Bright red"),
+            json!({"Color": [0, 0, 0]}),
+        ),
+        (
+            "ScreenGui",
+            "IgnoreGuiInset",
+            json!(true),
+            json!({"ScreenInsets": "CoreUISafeInsets"}),
+        ),
+    ] {
+        let ops = json!([
+            {"parent": "Workspace", "name": class, "class": class, "props": saved},
+            {"op": "set", "path": format!("Workspace.{class}"), "props": {older: value}},
+        ]);
+        run_batch(&fx, &ops.to_string()).unwrap();
+        let store = fx.read_store("Workspace");
+        let edited = store.instances.iter().find(|item| item.name == class);
+        let names = edited.unwrap().properties.keys().collect::<Vec<_>>();
+        assert_eq!(names, [older]);
+    }
+}
+
+#[test]
+fn every_font_item_names_a_font() {
+    let database = rbx_reflection_database::get().unwrap();
+    for name in database.enums["Font"].items.keys() {
+        let saved = crate::rbx::encode::saved_property("TextLabel", "Font", json!(name));
+        assert_eq!(saved.is_ok(), *name != "Unknown", "{name}");
+    }
+}
+
+#[test]
+fn batches_and_single_adds_reach_the_parents_a_store_lacks() {
+    use super::project::{classes, studio_with_systems};
+    let fx = Fixture::new("add-missing-parents");
+    let player = settings_instance("sp", "StarterPlayer", "StarterPlayer", None);
+    let player = settings_document(vec![player]);
+    let hud = ["StarterPlayer", "StarterPlayerScripts", "LocalScript"];
+    for op in ["add", "upsert"] {
+        fx.write_store("StarterPlayer", &player);
+        let batch = json!([{"op": op, "parent": "StarterPlayer.StarterPlayerScripts", "name": op, "class": "LocalScript"}]);
+        run_batch(&fx, &batch.to_string()).unwrap();
+        assert_eq!(classes(&fx, "StarterPlayer"), hud, "{op}");
+    }
+    let add = |service: &str, parent: &str| {
+        let store = fx.store_arg(service);
+        let new = ["-n", "Hud", "-c", "LocalScript", "-I", parent];
+        fx.text(&[&["ba", "-f", &store][..], &new].concat())
+    };
+    fx.write_store("StarterPlayer", &player);
+    add("StarterPlayer", "StarterPlayer.StarterPlayerScripts").ok();
+    assert_eq!(classes(&fx, "StarterPlayer"), hud);
+
+    let server = fs::read(fx.store("ServerScriptService")).unwrap();
+    let in_systems =
+        r#"[{"parent":"ServerScriptService.Systems","name":"Rounds","class":"Folder"}]"#;
+    run_batch(&fx, in_systems).unwrap_err();
+    add("ServerScriptService", "ServerScriptService.Systems").err();
+    crate::daemon::TEST_DAEMON.set(Some(studio_with_systems));
+    let nowhere = run_batch(&fx, &in_systems.replace("Systems", "Nowhere"));
+    crate::daemon::TEST_DAEMON.set(Some(|_, _| Value::Null));
+    let unread = run_batch(&fx, &in_systems.replace("[{", r#"[{"op":"upsert","#));
+    crate::daemon::TEST_DAEMON.set(None);
+    nowhere.unwrap_err();
+    let unread = unread.unwrap_err();
+    assert!(
+        unread.contains("`rbx pl -s ServerScriptService` pulls the service"),
+        "{unread}"
+    );
+    assert_eq!(fs::read(fx.store("ServerScriptService")).unwrap(), server);
+
+    run_batch(&fx, &in_systems.replace(".Systems", "")).unwrap();
+    crate::daemon::TEST_DAEMON.set(Some(studio_with_systems));
+    let outcome = batch_outcome(
+        &fx,
+        r#"[
+            {"op":"remove","path":"Workspace.Target"},
+            {"op":"move","path":"ServerScriptService.Rounds","parent":"ServerScriptService.Systems"},
+            {"op":"set","path":"ServerScriptService.Systems.Queue","attrs":{"Size":4}},
+            {"op":"upsert","parent":"ServerScriptService.Systems.Data","name":"Limit","class":"IntValue"}
+        ]"#,
+        true,
+    );
+    crate::daemon::TEST_DAEMON.set(None);
+    let outcome = outcome.unwrap();
+    let mut held = classes(&fx, "ServerScriptService");
+    held.sort();
+    assert_eq!(
+        held,
+        [
+            "Folder",
+            "Folder",
+            "IntValue",
+            "Model",
+            "ModuleScript",
+            "ServerScriptService"
+        ]
+    );
+    let queue = fx.path("src/ServerScriptService/Systems/Queue.luau");
+    assert_eq!(fs::read_to_string(queue).unwrap(), "return 'studio'\n");
+    assert!(!fx.names("Workspace").contains(&"Target".to_string()));
+    let store = fx.read_store("ServerScriptService");
+    let id = |name: &str| {
+        let found = store.instances.iter().find(|item| item.name == name);
+        found.unwrap().settings_id.clone()
+    };
+    let mut pushes = outcome.pushes.iter();
+    let pushed = pushes.find(|push| push.service == "ServerScriptService");
+    let pushed = &pushed.unwrap().settings_ids;
+    assert!(pushed.contains(&id("Queue")) && pushed.contains(&id("Limit")));
+    assert!(!pushed.contains(&id("Systems")), "{pushed:?}");
+}
+
+#[test]
+fn studio_gives_an_instance_whole_or_says_why_not() {
+    use crate::bytecode::missing::serialize_luau;
+    let place = mock_place();
+    let run = |code: &str| place.load(code).exec().unwrap();
+    run(r"
+        game.GetService = function(_, name)
+            return if name == 'EncodingService'
+                then { Base64Encode = function(_, model) return buffer.fromstring(model) end }
+                else { SerializeInstancesAsync = function(_, roots)
+                    local names = {}
+                    for _, root in roots do table.insert(names, root:GetFullName()) end
+                    return table.concat(names, ' ')
+                end }
+        end
+        vault = game:FindService('ServerStorage')
+        item = vault:FindFirstChild('Item')
+        part = new('Part', item)
+        attributes = {}
+        for _, inst in { vault, item, part } do
+            inst.Archivable = true
+            inst.IsA = function(self, class) return self.ClassName == class end
+            inst.GetDescendants = function(self) return self:GetChildren() end
+            inst.GetAttributes = function() return attributes end
+            inst.GetTags = function() return {} end
+        end");
+    let ask = |paths: &[&[&str]], container: bool| {
+        let paths = paths
+            .iter()
+            .map(|names| names.iter().map(|name| name.to_string()).collect())
+            .collect::<Vec<Vec<String>>>();
+        let code = serialize_luau(&paths, &vec![container; paths.len()]).unwrap();
+        let answer = place.load(code).eval::<mlua::Value>();
+        answer
+            .map(|value| {
+                use mlua::LuaSerdeExt;
+                place.from_value::<Value>(value).unwrap()
+            })
+            .map_err(|error| error.to_string())
+    };
+    let item: &[&str] = &["ServerStorage", "Item"];
+    let several = [item, &["ServerStorage", "Nope"], &["Nowhere", "Item"]];
+    assert_eq!(
+        ask(&several, false).unwrap(),
+        json!(["Vault.Item", false, false])
+    );
+    assert_eq!(ask(&[item], true).unwrap(), json!(["Vault.Item.Part"]));
+    run("part.ClassName = 'ObjectValue' part.Value = item");
+    assert_eq!(ask(&[item], false).unwrap(), json!(["Vault.Item"]));
+    let whole = "Vault.Item.Part.Value leads outside it";
+    assert!(ask(&[item], true).unwrap_err().contains(whole));
+    for (change, container, reason) in [
+        ("part.Value = vault", false, whole),
+        (
+            "part.Value = nil attributes.Size = 4",
+            true,
+            "Vault.Item has attributes or tags",
+        ),
+        (
+            "part.Archivable = false",
+            false,
+            "Vault.Item.Part is not Archivable",
+        ),
+        (
+            "part.Archivable = true part.ClassName = 'PackageLink'",
+            false,
+            "Vault.Item is a package",
+        ),
+        (
+            "new('Item', vault)",
+            false,
+            "Vault has several children named Item",
+        ),
+    ] {
+        run(change);
+        let refused = ask(&[item], container).unwrap_err();
+        assert!(refused.contains(reason), "{refused}");
+    }
+}
+
 /// Names with their parent's name, for the instances a merge test cares about.
 fn merged_placements(path: &str, names: &[&str]) -> Vec<(String, String)> {
     let document = SettingsBytecode::read_file(Path::new(path)).unwrap();

@@ -718,7 +718,7 @@ mod tests {
                 input: root.join("place.rbxl"),
                 project_root: root.to_path_buf(),
                 src_dir: PathBuf::from("src"),
-                services: String::new(),
+                services: Vec::new(),
             })
         })
         .expect("place import")
@@ -802,7 +802,7 @@ mod tests {
                     project_root: root.clone(),
                     src_root: "src".into(),
                 },
-                services: String::new(),
+                services: Vec::new(),
                 output: output.clone(),
                 format: None,
                 base: None,
@@ -971,7 +971,7 @@ mod tests {
                 project_root: root.clone(),
                 src_root: PathBuf::from("src"),
             },
-            services: String::new(),
+            services: Vec::new(),
             output: exported.clone(),
             format: None,
             base: None,
@@ -1165,7 +1165,7 @@ mod tests {
                     project_root: root.clone(),
                     src_root: "src".into(),
                 },
-                services: "Workspace,ServerStorage".into(),
+                services: vec!["Workspace".into(), "ServerStorage".into()],
                 output: output.clone(),
                 format: None,
                 base: None,

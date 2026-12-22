@@ -79,7 +79,7 @@ fn build_wally_realms(
 ) -> Result<Vec<WallyRealm>> {
     let wanted: HashSet<String> = args
         .realms
-        .split(',')
+        .iter()
         .map(|value| value.trim().to_ascii_lowercase())
         .filter(|value| !value.is_empty())
         .collect();

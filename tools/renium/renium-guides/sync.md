@@ -63,7 +63,7 @@ Pushes into Roblox packages this account does not own are refused. Revert to the
 
 ## Protect local work
 
-`rbx pl -s StarterGui --wait 30` checks each script, store and adapter source against its latest pull, push or Live Sync. Local additions, edits, deletions and restored files stay in `keptFiles`. When Studio also changed a file, `conflicts` lists it and its service stays dirty. The result shows the first 20 paths in each list and totals in `changedPathCount`, `keptFileCount` and `conflictCount`. Without a sync baseline, the first pull takes Studio's copy and reports that it could not check for local edits. It saves the baseline for later pulls.
+`rbx pl -s StarterGui --wait 30` (several services: `-s StarterGui,Workspace` or `-s StarterGui -s Workspace`) checks each script, store and adapter source against its latest pull, push or Live Sync. Local additions, edits, deletions and restored files stay in `keptFiles`. When Studio also changed a file, `conflicts` lists it and its service stays dirty. The result shows the first 20 paths in each list and totals in `changedPathCount`, `keptFileCount` and `conflictCount`. Without a sync baseline, the first pull takes Studio's copy and reports that it could not check for local edits. It saves the baseline for later pulls.
 
 Inspect the differences before choosing a side. Use `rbx ps PATH` to send local edits. To take Studio's copy of the entire selected service, use `rbx pl -s StarterGui --replace-local`. A deleted store file is written again by a plain `rbx pl`. `--wait 30` means `--wait-seconds 30` wherever the command has no other `--wait` option.
 

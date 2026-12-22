@@ -10,6 +10,7 @@ use globset::escape as escape_glob;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
+use crate::bytecode::edit::{cframe_of_part, cframe_with_part};
 use crate::editor::paths::infer_source_script;
 use crate::settings::bytecode::{
     SettingsBytecode, SettingsBytecodeInstance, encode_settings_bytecode, is_reference_object,
@@ -1225,18 +1226,15 @@ fn update_stage_instance(
     instance.properties.extend(properties.clone());
     // A place file saves neither Position nor Orientation: both are read
     // from the CFrame, so a node that gives them sets the CFrame.
-    if (properties.contains_key("Position") || properties.contains_key("Orientation"))
-        && crate::bytecode::edit::has_cframe(&instance.class_name)
-    {
-        let position = instance.properties.remove("Position");
-        let orientation = instance.properties.remove("Orientation");
-        let cframe = crate::bytecode::edit::cframe_from_parts(
-            instance.properties.get("CFrame"),
-            position.as_ref(),
-            orientation.as_ref(),
-        )
-        .with_context(|| format!("Invalid placement of '{}'", target.join(".")))?;
-        instance.properties.insert("CFrame".to_string(), cframe);
+    for part in ["Position", "Orientation"] {
+        if properties.contains_key(part)
+            && let Some(cframe) = cframe_of_part(&instance.class_name, part)
+            && let Some(value) = instance.properties.remove(part)
+        {
+            let value = cframe_with_part(instance.properties.get(cframe), part, &value)
+                .with_context(|| format!("Invalid placement of '{}'", target.join(".")))?;
+            instance.properties.insert(cframe.to_string(), value);
+        }
     }
     instance.attributes.extend(attributes.clone());
     if let Some(tags) = tags {

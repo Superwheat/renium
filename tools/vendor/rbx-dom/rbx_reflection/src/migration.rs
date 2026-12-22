@@ -184,10 +184,32 @@ impl PropertyMigration<'_> {
                         43 => Font::regular("rbxasset://fonts/families/SpecialElite.json"),
                         44 => Font::regular("rbxasset://fonts/families/TitilliumWeb.json"),
                         45 => Font::regular("rbxasset://fonts/families/Ubuntu.json"),
+                        46 => Font::regular("rbxasset://fonts/families/BuilderSans.json"),
+                        47 => Font::new(
+                            "rbxasset://fonts/families/BuilderSans.json",
+                            FontWeight::Medium,
+                            FontStyle::Normal,
+                        ),
+                        48 => Font::new(
+                            "rbxasset://fonts/families/BuilderSans.json",
+                            FontWeight::Bold,
+                            FontStyle::Normal,
+                        ),
+                        49 => Font::new(
+                            "rbxasset://fonts/families/BuilderSans.json",
+                            FontWeight::ExtraBold,
+                            FontStyle::Normal,
+                        ),
+                        50 => Font::regular("rbxasset://fonts/families/Arimo.json"),
+                        51 => Font::new(
+                            "rbxasset://fonts/families/Arimo.json",
+                            FontWeight::Bold,
+                            FontStyle::Normal,
+                        ),
                         _ => {
                             return Err(MigrationError::InvalidValueForMigration {
                                 migration: MigrationOperation::FontToFontFace,
-                                expected: "a Font enum value between 0 and 45",
+                                expected: "a Font enum value between 0 and 51",
                                 actual: input.clone(),
                             })
                         }

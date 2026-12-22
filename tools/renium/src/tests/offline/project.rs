@@ -738,10 +738,10 @@ fn the_project_map_follows_the_stores_and_decodes_only_a_changed_store() {
 }
 
 /// What a stand-in push was asked to send: a new script by its store and
-/// instance, or script files by name.
+/// instances, or script files by name.
 #[derive(Debug, PartialEq)]
 enum Pushed {
-    Stored(String, String),
+    Stored(String, Vec<String>),
     Files(Vec<String>),
 }
 
@@ -754,8 +754,8 @@ fn script_edit(fx: &Fixture, args: &[&str], stdin: &str) -> (Outcome, Vec<Pushed
         pushed.borrow_mut().push(match target {
             PushTarget::Stored {
                 settings_file,
-                settings_id,
-            } => Pushed::Stored(name(settings_file), settings_id.to_string()),
+                settings_ids,
+            } => Pushed::Stored(name(settings_file), settings_ids.to_vec()),
             PushTarget::Files(paths) => {
                 Pushed::Files(paths.iter().map(|path| name(path)).collect())
             }
@@ -799,11 +799,23 @@ fn a_new_script_that_is_refused_leaves_no_file_and_no_store_entry() {
     assert!(!fx.exists(bad));
 
     let deep = "src/ServerScriptService/Systems/Queue.luau";
+    crate::daemon::TEST_DAEMON.set(Some(|_, _| Value::Null));
+    let unread = refused(deep, "return {}\n");
+    crate::daemon::TEST_DAEMON.set(None);
     assert_eq!(
-        refused(deep, "return {}\n").err(),
-        "Systems is not in the ServerScriptService store"
+        unread.err(),
+        "ServerScriptService.Systems is not in the project files and could not be read from Studio alone; `rbx pl -s ServerScriptService` pulls the service: Renium daemon did not accept the command"
     );
     assert!(!fx.exists(deep) && !fx.exists("src/ServerScriptService/Systems"));
+    assert_eq!(
+        refused("src/Workspace/Terrain/Tint.luau", "return {}\n").err(),
+        "Workspace.Terrain is not in the project files; `rbx pl -s Workspace` pulls it"
+    );
+    assert_eq!(
+        refused("src/Workspace/Lobby/Border/Edge.luau", "return {}\n").err(),
+        "Border names 2 instances in the store; register with `rbx ba -x INDEX`"
+    );
+    assert!(!fx.exists("src/Workspace/Terrain") && !fx.exists("src/Workspace/Lobby/Border"));
 
     assert_eq!(
         refused("src/Workspace/Lobby.luau", "return {}\n").err(),
@@ -847,4 +859,112 @@ fn a_new_script_that_is_refused_leaves_no_file_and_no_store_entry() {
 
     assert_eq!(fx.names("Workspace"), workspace);
     assert_eq!(fx.names("ServerScriptService"), server);
+}
+
+pub(super) fn studio_with_systems(operation: u16, parameters: &Value) -> Value {
+    use rbx_dom_weak::{InstanceBuilder, WeakDom, types::Enum};
+    assert_eq!(operation, crate::automation::op::LUAU);
+    let code = parameters["code"].as_str().unwrap();
+    crate::studio::automation::validate_luau_syntax(code).unwrap();
+    let queue = InstanceBuilder::new("ModuleScript")
+        .with_name("Queue")
+        .with_property("Source", "return 'studio'\n");
+    let systems = InstanceBuilder::new("Model")
+        .with_name("Systems")
+        .with_property("ModelStreamingMode", Enum::from_u32(2))
+        .with_child(queue);
+    let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+    let systems = dom.insert(dom.root_ref(), systems);
+    let mut model = Vec::new();
+    rbx_binary::to_writer(&mut model, &dom, &[systems]).unwrap();
+    let (_, paths) = code.split_once("references = {{").unwrap();
+    let (paths, _) = paths.split_once("}}, {").unwrap();
+    let models = paths.split("}, {").map(|path| {
+        if path == r#""ServerScriptService", "Systems""# {
+            json!(base64::encode(&model))
+        } else {
+            json!(false)
+        }
+    });
+    json!({"results": [models.collect::<Vec<_>>()]})
+}
+
+pub(super) fn classes(fx: &Fixture, service: &str) -> Vec<String> {
+    let instances = fx.read_store(service).instances.into_iter();
+    instances.map(|instance| instance.class_name).collect()
+}
+
+#[test]
+fn a_new_script_gets_the_parents_that_no_store_holds() {
+    let fx = Fixture::new("script-new-parents");
+    let project = fx.path("renium.project.jsonc");
+    for (service, file, ids, folder, held) in [
+        (
+            "StarterPlayer",
+            "StarterPlayerScripts/Hud.client.luau",
+            &["editor:2"][..],
+            "",
+            &["StarterPlayer", "StarterPlayerScripts", "LocalScript"][..],
+        ),
+        (
+            "ServerScriptService",
+            "Systems/Match/Queue.client.luau",
+            &["editor:1", "editor:2", "editor:3"][..],
+            ", in the new folder ServerScriptService.Systems",
+            &["ServerScriptService", "Folder", "Folder", "LocalScript"][..],
+        ),
+    ] {
+        let file = format!("src/{service}/{file}");
+        let args = [file.as_str(), "--new", "--project", &project];
+        let (created, pushed) = script_edit(&fx, &args, "return 1\n");
+        assert_eq!(created.error, None, "{file}");
+        assert_eq!(
+            created.stdout,
+            format!("{file}: new LocalScript, 1 line{folder}\npushed, verified\n")
+        );
+        let ids = ids.iter().map(|id| id.to_string()).collect();
+        assert_eq!(pushed, [Pushed::Stored(format!("{service}.renium"), ids)]);
+        assert_eq!(classes(&fx, service), held);
+        assert_eq!(fs::read_to_string(fx.path(&file)).unwrap(), "return 1\n");
+    }
+}
+
+#[test]
+fn a_new_script_goes_under_the_parent_that_only_studio_has() {
+    let fx = Fixture::new("script-new-studio-parent");
+    let project = fx.path("renium.project.jsonc");
+    let kept = fx.path("src/ServerScriptService/Systems/Queue.luau");
+    fs::create_dir_all(fx.path("src/ServerScriptService/Systems")).unwrap();
+    fs::write(&kept, "return 'local'\n").unwrap();
+    let create = |file: &str| {
+        let file = format!("src/ServerScriptService/Systems/{file}");
+        let args = [file.as_str(), "--new", "--project", &project];
+        script_edit(&fx, &args, "print(1)\n")
+    };
+
+    crate::daemon::TEST_DAEMON.set(Some(studio_with_systems));
+    let (created, pushed) = create("Match.server.luau");
+    let (taken, unpushed) = create("Queue.server.luau");
+    crate::daemon::TEST_DAEMON.set(None);
+
+    assert_eq!(created.error, None);
+    let ids = vec!["editor:3".to_string()];
+    let store = "ServerScriptService.renium".to_string();
+    assert_eq!(pushed, [Pushed::Stored(store, ids)]);
+    assert_eq!(
+        fx.names("ServerScriptService"),
+        ["ServerScriptService", "Systems", "Queue", "Match"]
+    );
+    assert_eq!(
+        classes(&fx, "ServerScriptService"),
+        ["ServerScriptService", "Model", "ModuleScript", "Script"]
+    );
+    let systems = &fx.read_store("ServerScriptService").instances[1];
+    assert!(systems.properties.contains_key("ModelStreamingMode"));
+    assert_eq!(fs::read_to_string(&kept).unwrap(), "return 'local'\n");
+    assert_eq!(
+        taken.err(),
+        "ServerScriptService.Systems.Queue already exists in the store as a ModuleScript; remove it with `rbx br` or choose another name"
+    );
+    assert_eq!(unpushed, []);
 }

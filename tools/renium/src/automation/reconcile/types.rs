@@ -1901,10 +1901,8 @@ impl ScopedPull {
                 Ok(crate::snapshot::export::PublishedProjectChanges::default())
             })
         } else {
-            let whole = std::mem::replace(
-                &mut args.services,
-                self.services.iter().cloned().collect::<Vec<_>>().join(","),
-            );
+            let whole =
+                std::mem::replace(&mut args.services, self.services.iter().cloned().collect());
             let result = export_scoped(args, bridge, info, &mut check);
             args.services = whole;
             result
@@ -2293,7 +2291,7 @@ mod structural_diff_tests {
         let args = crate::cli::PullArgs {
             project_root: root.clone(),
             src_dir: PathBuf::from("src"),
-            services: String::new(),
+            services: Vec::new(),
             bridge: crate::cli::BridgeConnectionArgs::default_connection(),
             export_all_properties: false,
             quiet_timings: true,
