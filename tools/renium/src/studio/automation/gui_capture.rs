@@ -1,22 +1,46 @@
 use super::*;
 
+pub(super) struct Picture {
+    pub(super) width: u32,
+    pub(super) height: u32,
+    pub(super) gui: Option<Value>,
+    pub(super) click_size: Option<Value>,
+    pub(super) wrong: Vec<(f64, String)>,
+}
+
+/// `look` is what to ask the captured runtime about its picture.
 pub(super) fn capture(
     args: &ShotArgs,
     bridge: &BridgeServer,
     target: BridgeTarget,
     window: &input_inject::StudioWindow,
     output: &Path,
-) -> Result<(u32, u32, Option<Value>)> {
-    let drawn_size = || drawn_viewport_size(bridge, target, args.player.as_deref());
+    mut look: Value,
+) -> Result<Picture> {
+    let player = args.player.as_deref();
+    let drawn_size = || drawn_viewport_size(bridge, target, player);
+    let mut see = |token: Option<&Value>| {
+        if let Some(token) = token {
+            look["token"] = token.clone();
+        }
+        looks::ask(bridge, target, player, look.take())
+    };
     if args.preview.is_none()
         && args.crop.is_none()
         && args.annotate.is_none()
         && args.wait_assets.is_none()
     {
-        let (w, h) = input_inject::capture_window_png(window, output, &drawn_size)?;
-        return Ok((w, h, None));
+        let (width, height, pixels) =
+            input_inject::capture_window_png(window, output, &drawn_size)?;
+        let seen = see(None);
+        return Ok(Picture {
+            width,
+            height,
+            gui: None,
+            click_size: scaled_click_size(&seen, width, height),
+            wrong: looks::lines(&seen, pixels.as_deref().map(|rgba| (width, height, rgba))),
+        });
     }
-    let player = args.player.as_deref();
     let wait = args.wait_assets.unwrap_or_default();
     anyhow::ensure!(
         (0.0..=60.).contains(&wait),
@@ -41,38 +65,29 @@ pub(super) fn capture(
     let prepared = Instant::now();
     let pixels = input_inject::capture_window_rgba(window, &drawn_size);
     let captured = Instant::now();
-    if let Some(token) = info.as_object_mut().and_then(|o| o.remove("token")) {
+    let token = info.as_object_mut().and_then(|o| o.remove("token"));
+    let seen = see(token.as_ref());
+    if let Some(token) = token {
         let restored=call(json!({"remove":token})).context("Preview cleanup could not be confirmed. The clone expires automatically. Check `rbx ro --check`")?;
         ensure_plugin_api_ok(&restored)?;
         info["removed"] = json!(true);
     }
     let (width, height, mut pixels) = pixels?;
+    let wrong = looks::lines(&seen, cfg!(windows).then_some((width, height, &pixels[..])));
     let (w, h) = crop(&mut info, width, height, &mut pixels)?;
     input_inject::write_png(output, w, h, &pixels)?;
     info["phasesMs"] = json!({"prepare":prepared.duration_since(started).as_millis(),"capture":captured.duration_since(prepared).as_millis(),"finish":captured.elapsed().as_millis()});
-    Ok((w, h, Some(info)))
-}
-
-pub(super) fn click_size(
-    bridge: &BridgeServer,
-    player: Option<&str>,
-    info: Option<&Value>,
-    width: u32,
-    height: u32,
-) -> Option<Value> {
-    if let Some(info) = info {
-        return scaled_click_size(info, width, height);
-    }
-    let info = bridge
-        .call_for_selector_with_timeout(
-            "captureGui",
-            json!({}),
-            BridgeTarget::Client,
-            player,
-            Some(Duration::from_secs(1)),
-        )
-        .ok()?;
-    scaled_click_size(&info, width, height)
+    Ok(Picture {
+        width: w,
+        height: h,
+        click_size: args
+            .crop
+            .is_none()
+            .then(|| scaled_click_size(&info, width, height))
+            .flatten(),
+        gui: Some(info),
+        wrong,
+    })
 }
 
 fn scaled_click_size(info: &Value, width: u32, height: u32) -> Option<Value> {

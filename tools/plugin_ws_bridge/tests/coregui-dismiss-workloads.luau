@@ -568,6 +568,9 @@ local api = RuntimeApi.create({}, {
 	bridgeRole = "play-client",
 	assertRequestLeaseActive = function() end,
 	assertSessionOwnership = function() end,
+	lookAt = function(scope)
+		return { lines = { { t = `{scope.Name}: 9 px off`, w = 40 } } }
+	end,
 	valuesEqual = function(a, b)
 		return a == b
 	end,
@@ -756,6 +759,9 @@ do
 	inventory = select(2, lines({ path = "ReplicatedStorage.UI.Card", include = { "overlaps" } }))
 	assert(inventory.items[2].p == "ReplicatedStorage.UI.Card.Frame" and inventory.items[1].w == 200)
 	assert(inventory.items[1].visible == nil and inventory.items[1].x == nil and inventory.items[1].overlaps == nil)
+	inventory = api.getGuiInventory({ path = "Hud", look = true })
+	assert(inventory.looksWrong[1].t == "Hud: 9 px off", "The tree says what looks wrong in it")
+	assert(api.getGuiInventory({ path = "Hud" }).looksWrong == nil)
 	inventory = api.getGuiInventory({ path = "Shop" })
 	assert(not inventory.ok and inventory.absent and string.find(inventory.error, "Run rbx ui PlayerGui", 1, true), inventory.error)
 	assert(api.getGuiInventory({}).count == 0)

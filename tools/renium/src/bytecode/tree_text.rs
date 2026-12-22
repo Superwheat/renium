@@ -309,6 +309,12 @@ pub(crate) fn live_ui_text(inventory: &Value, include: &[String]) -> Result<Stri
     if inventory["truncated"] == true {
         let _ = write!(text, "\n{}", limit_note(items.len()));
     }
+    if let Some(wrong) = inventory["looksWrong"].as_array() {
+        text.push_str("\nlooks wrong:");
+        for line in wrong.iter().filter_map(Value::as_str) {
+            let _ = write!(text, "\n  {line}");
+        }
+    }
     Ok(text)
 }
 
@@ -531,6 +537,13 @@ mod tests {
         );
         assert!(
             text.ends_with("\n6 shown, the limit; --limit N for more"),
+            "{text}"
+        );
+        let mut bent = shop();
+        bent["looksWrong"] = json!(["Shop.Window.Title: text is 9 px wider than its box"]);
+        let text = live_ui_text(&bent, &[]).unwrap();
+        assert!(
+            text.ends_with("\nlooks wrong:\n  Shop.Window.Title: text is 9 px wider than its box"),
             "{text}"
         );
     }

@@ -126,16 +126,9 @@ function BridgeCreatorApi.create(runtimeContext)
 	local HttpService = game:GetService("HttpService")
 	local jobs = {}
 	local jobOrder = {}
-	local cameraStates = {}
 
 	local function assertRequestLeaseActive()
 		runtimeContext.assertRequestLeaseActive()
-	end
-
-	local function restoreCameraState(state)
-		state.camera.CameraType = state.cameraType
-		state.camera.CFrame = state.cframe
-		state.camera.Focus = state.focus
 	end
 
 	local function startJob(callback, leaseId): string?
@@ -193,62 +186,6 @@ function BridgeCreatorApi.create(runtimeContext)
 			gameId = game.GameId,
 			placeId = game.PlaceId,
 		}
-	end
-
-	function api.cameraCapture(params, _sessionGeneration, leaseId)
-		local action = tostring(params.action or "")
-		if action == "restore" then
-			local token = tostring(params.token or "")
-			local state = cameraStates[token]
-			if state == nil then
-				return { ok = false, error = "Camera capture token is stale" }
-			end
-			if state.leaseId ~= nil and state.leaseId ~= leaseId then
-				return { ok = false, error = "Camera capture token belongs to another request" }
-			end
-			restoreCameraState(state)
-			cameraStates[token] = nil
-			return { ok = true }
-		end
-		if action ~= "prepare" then
-			return { ok = false, error = "cameraCapture action must be prepare or restore" }
-		end
-		local position = params.position
-		local lookAt = params.lookAt
-		if type(position) ~= "table" or #position ~= 3 or type(lookAt) ~= "table" or #lookAt ~= 3 then
-			return { ok = false, error = "Camera position and lookAt must have three numbers" }
-		end
-		for _, value in ipairs({ position[1], position[2], position[3], lookAt[1], lookAt[2], lookAt[3] }) do
-			if type(value) ~= "number" or value ~= value or math.abs(value) == math.huge then
-				return { ok = false, error = "Camera position and lookAt must contain finite numbers" }
-			end
-		end
-		local camera = game:GetService("Workspace").CurrentCamera
-		if camera == nil then
-			return { ok = false, error = "No CurrentCamera is available" }
-		end
-		local activeCaptures = 0
-		for _ in pairs(cameraStates) do
-			activeCaptures += 1
-		end
-		if activeCaptures >= 8 then
-			return { ok = false, error = "Too many camera captures are active" }
-		end
-		local cameraPosition = Vector3.new(position[1], position[2], position[3])
-		local target = Vector3.new(lookAt[1], lookAt[2], lookAt[3])
-		local targetCFrame = CFrame.lookAt(cameraPosition, target)
-		local token = HttpService:GenerateGUID(false)
-		cameraStates[token] = {
-			camera = camera,
-			cameraType = camera.CameraType,
-			cframe = camera.CFrame,
-			focus = camera.Focus,
-			leaseId = leaseId,
-		}
-		camera.CameraType = Enum.CameraType.Scriptable
-		camera.CFrame = targetCFrame
-		camera.Focus = CFrame.new(target)
-		return { ok = true, token = token }
 	end
 
 	function api.insertAsset(params)
@@ -590,17 +527,7 @@ function BridgeCreatorApi.create(runtimeContext)
 				cancelledJobs += 1
 			end
 		end
-		local restoredCameras = 0
-		for token, state in pairs(cameraStates) do
-			if state.leaseId == leaseId then
-				local okRestore = pcall(restoreCameraState, state)
-				if okRestore then
-					cameraStates[token] = nil
-					restoredCameras += 1
-				end
-			end
-		end
-		return { jobs = cancelledJobs, cameras = restoredCameras }
+		return cancelledJobs
 	end
 
 	function api.cleanup()
@@ -611,12 +538,6 @@ function BridgeCreatorApi.create(runtimeContext)
 		end
 		table.clear(jobs)
 		table.clear(jobOrder)
-		for token, state in pairs(cameraStates) do
-			local okRestore = pcall(restoreCameraState, state)
-			if okRestore then
-				cameraStates[token] = nil
-			end
-		end
 	end
 
 	return api

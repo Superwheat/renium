@@ -470,6 +470,35 @@ function BridgePluginRuntime.start(context)
 		assertRequestLeaseActive = function(requestThread)
 			editorSync.assertCurrentRequestLeaseActive(requestThread)
 		end,
+		lookAt = function(scope)
+			return Config.looks.ui(scope)
+		end,
+	})
+	Config.looks = requireChildModule("BridgeLooks").create({
+		rules = requireChildModule("BridgeUiFaults"),
+		screenArea = RuntimeApi.guiScreenArea,
+		pathOf = RuntimeApi.pathOf,
+		resolve = RuntimeApi.resolveWorldInstance,
+		element = RuntimeApi.resolveGui,
+		preview = RuntimeApi.previewOf,
+	})
+	if RunService:IsEdit() then
+		task.delay(5, Config.looks.watch)
+	end
+	Config.view = requireChildModule("BridgeView").create({
+		find = Config.looks.find,
+		box = Config.looks.box,
+		pathOf = RuntimeApi.pathOf,
+		set = function(instance, property, value)
+			if not RunService:IsEdit() then
+				instance[property] = value
+				return
+			end
+			BridgePluginRuntime.withSuppression(Config.studioChanges, function()
+				Config.studioChanges.expectPropertyEvent(instance, property, value)
+				instance[property] = value
+			end)
+		end,
 	})
 	Config.creatorApi = requireChildModule("BridgeCreatorApi").create({
 		assertRequestLeaseActive = function()
@@ -4219,14 +4248,15 @@ function BridgePluginRuntime.start(context)
 		Config.studioChanges.cancelWait(leaseId)
 		local editorResult = editorSync.cancelRequestLease(leaseId)
 		local cancelledUploads = Config.editorTransactionUploads.cancelLease(leaseId)
-		local creatorResult = Config.creatorApi.cancelRequestLease(leaseId)
+		local cancelledJobs = Config.creatorApi.cancelRequestLease(leaseId)
+		local cameras = Config.view.release(leaseId)
 		Config.afterBridgeExclusiveIdle(function()
 			local result = editorSync.finishRequestLeaseCancellation(leaseId)
 			for _, transactionId in ipairs(result.transactionIds) do
 				transactionExpectations[transactionId] = nil
 			end
 		end)
-		return editorResult, cancelledUploads, creatorResult
+		return editorResult, cancelledUploads, cancelledJobs, cameras
 	end
 	Config.bridgeMethodHandlers.cancelRequestLease = function(p)
 		local leaseId = p.leaseId
@@ -4234,14 +4264,14 @@ function BridgePluginRuntime.start(context)
 			error("Invalid request lease id")
 		end
 		local bridgeResult = Config.cancelBridgeRequestLease(leaseId)
-		local editorResult, cancelledUploads, creatorResult = cancelRequestLeaseResources(leaseId)
+		local editorResult, cancelledUploads, cancelledJobs, cameras = cancelRequestLeaseResources(leaseId)
 		return {
 			ok = true,
 			active = bridgeResult.active or editorResult.active,
 			queued = bridgeResult.queued,
 			uploads = cancelledUploads,
-			creatorJobs = creatorResult.jobs,
-			cameras = creatorResult.cameras,
+			creatorJobs = cancelledJobs,
+			cameras = cameras,
 		}
 	end
 	Config.bridgeMethodHandlers.setUpdateStatus = function(p)
@@ -4700,7 +4730,8 @@ function BridgePluginRuntime.start(context)
 		return { ok = true, report = Config.watchdog.getReport() }
 	end
 	Config.bridgeMethodHandlers.getCreatorContext = Config.creatorApi.creatorContext
-	Config.bridgeMethodHandlers.cameraCapture = Config.creatorApi.cameraCapture
+	Config.bridgeMethodHandlers.cameraCapture = Config.view.cameraCapture
+	Config.bridgeMethodHandlers.looks = Config.looks.looks
 	Config.bridgeMethodHandlers.insertAsset = Config.creatorApi.insertAsset
 	Config.bridgeMethodHandlers.generateModel = Config.creatorApi.generateModel
 	Config.bridgeMethodHandlers.creatorJob = Config.creatorApi.creatorJob
@@ -4975,6 +5006,8 @@ function BridgePluginRuntime.start(context)
 				table.clear(transactionExpectations)
 				RuntimeApi.cleanup(runtimeCleanupGeneration)
 				Config.creatorApi.cleanup()
+				Config.view.release()
+				Config.looks.unwatch()
 				performance.cleanup()
 				if unloading then
 					networkSimulation.restore()

@@ -1319,6 +1319,9 @@ pub(crate) fn input(mut args: InputArgs, project: Option<&Path>) -> Result<()> {
             let shot = capture(path)
                 .context("Input completed. Retry just the capture with sc on the same player")?;
             result["shot"] = shot["path"].clone();
+            if !shot["looksWrong"].is_null() {
+                result["looksWrong"] = shot["looksWrong"].clone();
+            }
             if !shot["clickSize"].is_null() {
                 for key in ["width", "height", "clickSize"] {
                     result[key] = shot[key].clone();
@@ -1450,7 +1453,7 @@ mod open_check_tests {
             json!({
                 "ok": true, "action": "shot", "path": "a.png", "width": 2199, "height": 886,
                 "window": "Client", "target": "play-client", "deviceSimulation": false,
-                "clickSize": [1759, 709],
+                "clickSize": [1759, 709], "looksWrong": ["Hud.Play: 20x20 px, too small to tap"],
             })
         }));
         let after = answer("inp key E --shot a.png");
@@ -1460,7 +1463,7 @@ mod open_check_tests {
             after,
             json!({
                 "actions": 1, "shot": "a.png", "width": 2199, "height": 886,
-                "clickSize": [1759, 709],
+                "clickSize": [1759, 709], "looksWrong": ["Hud.Play: 20x20 px, too small to tap"],
             })
         );
         assert_eq!(
@@ -1470,6 +1473,7 @@ mod open_check_tests {
                 "shot": {
                     "ok": true, "path": "a.png", "width": 2199, "height": 886,
                     "target": "play-client", "clickSize": [1759, 709],
+                    "looksWrong": ["Hud.Play: 20x20 px, too small to tap"],
                 },
             })
         );
