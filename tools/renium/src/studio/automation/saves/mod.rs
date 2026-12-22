@@ -57,9 +57,7 @@ return if value == nil then "" else string.format("%d", value)
 "#;
 
 const READ_ADDRESS: &str = r#"
-local options = Instance.new("DataStoreGetOptions")
-options.UseCache = false
-local value = game:GetService("DataStoreService"):GetDataStore(NAME):GetAsync(NAME, options)
+local value = game:GetService("DataStoreService"):GetOrderedDataStore(NAME):GetAsync(NAME)
 return if value == nil then "" else game:GetService("HttpService"):JSONEncode(value)
 "#;
 
@@ -588,7 +586,10 @@ impl Real for StudioReal<'_> {
             .insert(name.clone(), url.to_string());
         let answer = self.read(READ_ADDRESS, &[("NAME", &name)]);
         activity.lock_recover().reads.remove(&name);
-        answer.context("the real list cannot be read")
+        match answer {
+            Err(error) if format!("{error:#}").contains("does not exist") => Ok(Value::Null),
+            answer => answer.context("the real list cannot be read"),
+        }
     }
 }
 

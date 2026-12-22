@@ -7777,7 +7777,8 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 				error(`Editor mutation package target {index} must be an object`)
 			end
 			local serviceName = tostring(descriptor.service or "")
-			if not ctx.allowedServices[serviceName] then
+			local isService, service = pcall(game.FindService, game, serviceName)
+			if not isService or service == nil then
 				error(`Editor mutation package target {index} has an invalid service`)
 			end
 			validateMutationPath(descriptor, serviceName, `Editor mutation package target {index}`, ctx)
@@ -7797,7 +7798,6 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 			if exact and descriptor.includeSelf ~= true and instance ~= nil then
 				instance = instance.Parent
 			end
-			local service = game:GetService(serviceName)
 			while instance ~= nil and instance ~= service do
 				if hasDirectPackageLink(instance) then
 					local packageSegments, packageOrdinals = BridgeIdentity.getRefPathParts(instance)
