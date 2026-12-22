@@ -1128,7 +1128,7 @@ def press_a_world_part(ctx: Context):
         ctx.expect(clicked, "the ClickDetector did not count one click")
         ctx.rbx("lc", "local c = workspace.CurrentCamera local crate = workspace.Props:FindFirstChild('Target') c.CameraType = Enum.CameraType.Scriptable local eye = crate.Position + Vector3.new(0, 5, 15) c.CFrame = CFrame.lookAt(eye, eye + Vector3.new(0, 0, 20)) return true", "1", timeout=60)
         behind = ctx.rbx("pr", "Props.Target", "--world", "-p", "1", ok=False, timeout=60)
-        ctx.expect_in("is not on screen (behind the camera", behind.error, "part behind the camera")
+        ctx.expect_in("is not on screen", behind.error, "part behind the camera")
     finally:
         _stop(ctx)
         _clean(ctx)
@@ -1280,8 +1280,7 @@ def inp_long_hold(ctx: Context):
 
 def inp_world_clicks(ctx: Context):
     """PLAY-092 (D8): inp move over a part sets Mouse.Target; inp click with a world part path clicks its
-    ClickDetector whether or not another action precedes it; while D8 stands the lone click takes the
-    GUI path and fails."""
+    ClickDetector whether or not another action precedes it, and names a part that covers it."""
     ctx.open_studio()
     _gui(ctx)
     _play(ctx)
@@ -1296,6 +1295,11 @@ def inp_world_clicks(ctx: Context):
         ctx.expect(sequenced.ok and _poll(ctx, lambda: clicks() == 1, 5), f"inp move then click a world part: {sequenced.json} {sequenced.error[:200]}")
         alone = ctx.rbx("inp", "-p", "1", "click", "Workspace.Props.Target", ok=None, timeout=60)
         ctx.expect(alone.ok and _poll(ctx, lambda: clicks() == 2, 5), f"inp click a world part alone (D8): {alone.json} {alone.error[:300]}")
+        ctx.expect(alone.get("verifiedClicks") == 1 and alone.pointer("/hits/0/path") == "Workspace.Props.Target", f"the click is confirmed: {alone.json}")
+        ctx.rbx("lc", "local target, eye = workspace.Props.Target, workspace.CurrentCamera.CFrame.Position local cover = Instance.new('Part') cover.Name = 'Cover' cover.Anchored = true cover.Size = Vector3.new(6, 6, 1) cover.CFrame = CFrame.lookAt(eye:Lerp(target.Position, 0.2), eye) cover.Parent = workspace return true", "1", timeout=60)
+        covered = ctx.rbx("inp", "-p", "1", "click", "Workspace.Props.Target", ok=False, timeout=60)
+        ctx.expect_in("Workspace.Props.Target is covered by Workspace.Cover", covered.error, "a part before the target")
+        ctx.expect(clicks() == 2, "a covered target was pressed")
     finally:
         _stop(ctx)
         _clean(ctx)

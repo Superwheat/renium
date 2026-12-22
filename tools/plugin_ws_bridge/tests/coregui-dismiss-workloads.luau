@@ -20,7 +20,7 @@ local virtualTask = {
 	cancel = scheduler.cancel,
 }
 
-local Vector2 = roblox.Vector2
+local Vector2, Vector3, CFrame = roblox.Vector2, roblox.Vector3, roblox.CFrame
 -- Roblox hands out one object per enum item, Lune a new one each time.
 local Enum = setmetatable({}, {
 	__index = function(enums, name)
@@ -49,6 +49,9 @@ local SUPERCLASS = {
 	ImageLabel = "GuiObject",
 	TextButton = "GuiButton",
 	GuiButton = "GuiObject",
+	Part = "BasePart",
+	Workspace = "Model",
+	DragDetector = "ClickDetector",
 }
 
 -- What the engine does, as read from Studio's VirtualInput: pointer events
@@ -424,6 +427,7 @@ local services = {
 		GetLogHistory = function() return {} end,
 	},
 	UserInputService = {
+		MouseBehavior = Enum.MouseBehavior.Default,
 		CreateVirtualInput = function()
 			return virtualInput
 		end,
@@ -452,7 +456,7 @@ local services = {
 	StudioTestService = { EditModeActive = false, CanLeaveTest = function() return false end },
 	Players = players,
 	GuiService = guiService,
-	Workspace = { CurrentCamera = { ViewportSize = Vector2.new(1280, 720) } },
+	Workspace = new("Workspace", nil, { CurrentCamera = { ViewportSize = Vector2.new(1280, 720) } }),
 }
 players.LocalPlayer = localPlayer
 local runtimeGame = {
@@ -469,6 +473,17 @@ local RuntimeApi = luau.load(fs.readFile("tools/plugin_ws_bridge/BridgeRuntimeAp
 		workspace = services.Workspace,
 		Enum = Enum,
 		Vector2 = Vector2,
+		Vector3 = Vector3,
+		RaycastParams = {
+			new = function()
+				return {
+					ignored = {},
+					AddToFilter = function(self, instance)
+						table.insert(self.ignored, instance)
+					end,
+				}
+			end,
+		},
 		os = virtualOs,
 		task = virtualTask,
 		DateTime = { now = function() return { UnixTimestampMillis = math.round(virtualClock * 1000) } end },
@@ -1147,4 +1162,367 @@ hotbar()
 result = daemon(clickPoint(530, 660), true)
 assert(not result.ok and #chosen == 0 and delivered() == "" and send({ { type = "wait", ms = 0 } }).heldButtons == nil, "a slot that cannot be clicked is no click on the game")
 
-print("Renium CoreGui purchase-prompt guard, Roblox key and hotbar tests passed")
+local workspace = services.Workspace
+local camera, userInput = workspace.CurrentCamera, services.UserInputService
+local scene
+camera.CFrame = CFrame.new(0, 0, 0)
+function camera:WorldToViewportPoint(point)
+	return point, point.Z > 0
+end
+function camera:ViewportPointToRay(x, y)
+	return { Origin = Vector3.new(x, y, 0), Direction = Vector3.new(0, 0, 1) }
+end
+local function frontPart(position, passes)
+	local front = nil
+	for _, part in workspace:GetDescendants() do
+		if part:IsA("BasePart") and part.CanQuery and part.Position.Z > 0 and not passes(part) then
+			local offset, half = part.Position - Vector3.new(position.X, position.Y, 0), part.Size / 2
+			if math.abs(offset.X) <= half.X and math.abs(offset.Y) <= half.Y then
+				front = if front == nil or part.Position.Z < front.Position.Z then part else front
+			end
+		end
+	end
+	return front
+end
+rawget(workspace, "props").Raycast = function(_, origin, _, params)
+	local part = frontPart(origin, function(part)
+		for _, ignored in params.ignored do
+			if part == ignored or part:IsDescendantOf(ignored) then
+				return true
+			end
+		end
+		return false
+	end)
+	return if part then { Instance = part, Position = Vector3.new(origin.X, origin.Y, part.Position.Z) } else nil
+end
+Fake.GetBoundingBox = function(model)
+	local low, high = Vector3.new(1, 1, 1) * math.huge, -Vector3.new(1, 1, 1) * math.huge
+	for _, part in model:GetDescendants() do
+		if part:IsA("BasePart") then
+			low, high = low:Min(part.Position - part.Size / 2), high:Max(part.Position + part.Size / 2)
+		end
+	end
+	return CFrame.new((low + high) / 2), high - low
+end
+local function ownPart(part)
+	return localPlayer.Character ~= nil and part:IsDescendantOf(localPlayer.Character)
+end
+rawget(localPlayer, "props").GetMouse = function()
+	return { X = scene.mouse.X, Y = scene.mouse.Y - INSET.Y, Target = frontPart(scene.mouse, ownPart) }
+end
+rawget(localPlayer, "props").DistanceFromCharacter = function(_, point)
+	return (point - Vector3.new(640, 360, 0)).Magnitude
+end
+local function detectorAt(position)
+	for _, object in playerGui:GetGuiObjectsAtPosition(position.X, position.Y - INSET.Y) do
+		if object:IsA("GuiButton") or object.Active then
+			return nil
+		end
+	end
+	local node = frontPart(position, function(part)
+		local unseen = part.Transparency > 0.95 and not part.CanCollide
+		return ownPart(part) or (unseen and part:FindFirstChildWhichIsA("ClickDetector") == nil)
+	end)
+	local away = if node then localPlayer:DistanceFromCharacter(node.Position) else 0
+	while node ~= nil and node ~= workspace do
+		local found = node:FindFirstChildWhichIsA("ClickDetector")
+		if found then
+			return if away <= found.MaxActivationDistance then found else nil
+		end
+		node = node.Parent
+	end
+	return nil
+end
+local function hover()
+	local at = detectorAt(scene.mouse)
+	if at ~= scene.hovered then
+		if scene.hovered then
+			scene.hovered.MouseHoverLeave:Fire(localPlayer)
+		end
+		scene.hovered = at
+		if at then
+			at.MouseHoverEnter:Fire(localPlayer)
+		end
+	end
+end
+local function step()
+	scene.frame += 1
+	if scene.move then
+		scene.move()
+	end
+	if scene.frame % scene.inputEvery ~= 0 then
+		return
+	end
+	scene.settled = scene.mouse
+	for _, event in scene.queue do
+		scene.mouse = event.position
+		if event.button then
+			scene.pressed[event.button] = event.down
+			if event.down then
+				scene.armed = scene.hovered
+				if scene.armed and scene.armed.ClassName == "DragDetector" then
+					scene.armed.DragStart:Fire(localPlayer)
+				end
+			else
+				scene.releasedAfter = scene.settled
+				if scene.armed and scene.armed == scene.hovered and detectorAt(event.position) == scene.armed then
+					scene.armed[if event.button == "MouseButton2" then "RightMouseClick" else "MouseClick"]:Fire(localPlayer)
+				end
+			end
+		end
+	end
+	table.clear(scene.queue)
+	hover()
+end
+local sendMousePosition, sendMouseButton = virtualInput.SendMousePosition, virtualInput.SendMouseButton
+function virtualInput:SendMousePosition(position)
+	sendMousePosition(self, position)
+	table.insert(scene.queue, { position = position })
+end
+function virtualInput:SendMouseButton(position, button, down)
+	sendMouseButton(self, position, button, down)
+	table.insert(scene.queue, { position = position, button = button.Name, down = down })
+end
+userInput.IsMouseButtonPressed = function(_, button)
+	return scene.pressed[button.Name] == true
+end
+local heartbeat, waitTask = services.RunService.Heartbeat, virtualTask.wait
+services.RunService.Heartbeat = {
+	Wait = function()
+		heartbeat:Wait()
+		step()
+	end,
+}
+virtualTask.wait = function(seconds)
+	for _ = 1, math.max(1, math.ceil((seconds or 0) * 60)) do
+		step()
+	end
+	return waitTask(seconds)
+end
+
+local function part(name, parent, x, y, z, width, props)
+	local made = new("Part", parent, {
+		Name = name,
+		Transparency = 0,
+		CanCollide = true,
+		CanQuery = true,
+		Size = Vector3.new(width, width, 4),
+	})
+	for key, value in props or {} do
+		made[key] = value
+	end
+	made.Position, made.CFrame = Vector3.new(x, y, z), CFrame.new(x, y, z)
+	return made
+end
+local function detector(parent, className, reach)
+	local made = new(className or "ClickDetector", parent, { MaxActivationDistance = reach or 900 })
+	for _, event in { "MouseHoverEnter", "MouseHoverLeave", "MouseClick", "RightMouseClick", "DragStart" } do
+		made[event] = newSignal()
+	end
+	for _, event in { "MouseClick", "RightMouseClick", "DragStart" } do
+		made[event]:Connect(function()
+			table.insert(scene.took, `{made.Parent.Name} {event}`)
+		end)
+	end
+	return made
+end
+local function character(name, x, z)
+	local model = new("Model", workspace, { Name = name })
+	new("Humanoid", model)
+	part("HumanoidRootPart", model, x, 300, z, 60, { Transparency = 1, CanCollide = false })
+	part("Torso", model, x, 300, z - 1, 60)
+	part("Head", model, x, 250, z, 40)
+	return model
+end
+local function stage(inputEvery)
+	reset()
+	playerGui:FindFirstChildOfClass("ScreenGui"):Destroy()
+	for _, child in workspace:GetChildren() do
+		child:Destroy()
+	end
+	localPlayer.Character = nil
+	scene = { inputEvery = inputEvery or 1, frame = 0, queue = {}, took = {}, pressed = {}, mouse = Vector2.new(5, 300) }
+	part("Baseplate", workspace, 640, 500, 900, 4000)
+end
+local function onPath(kind, path, props)
+	local action = { type = kind, path = path, world = true, holdMs = 30, step = 3 }
+	for key, value in props or {} do
+		action[key] = value
+	end
+	return action
+end
+local function clickPath(path, props)
+	return onPath("click", path, props)
+end
+local function took()
+	return table.concat(scene.took, ",")
+end
+local function seconds(actions)
+	local started = virtualClock
+	local answer = send(actions)
+	return virtualClock - started, answer
+end
+local elapsed
+
+for _, inputEvery in { 1, 2, 9 } do
+	stage(inputEvery)
+	detector(part("Crate", workspace, 300, 300, 100, 60))
+	result = send({ clickPath("Workspace.Crate") })
+	assert(took() == "Crate MouseClick" and result.verifiedClicks == 1, `input every {inputEvery} frames: {took()}`)
+	assert(#result.hits == 1 and result.hits[1].path == "Workspace.Crate" and result.hits[1].note == nil)
+	elapsed, result = seconds({ clickPath("Workspace.Crate"), clickPath("Workspace.Crate", { button = "right" }) })
+	assert(took() == "Crate MouseClick,Crate MouseClick,Crate RightMouseClick" and result.verifiedClicks == 2, took())
+	assert(elapsed < 1, `a pointer already on the part waits for no second hover: {elapsed} s`)
+
+	stage(inputEvery)
+	detector(part("Crate", workspace, 300, 300, 100, 60))
+	result = send(clickPoint(310, 290, true))
+	assert(took() == "Crate MouseClick" and result.verifiedClicks == 1, `a point, input every {inputEvery} frames: {took()}`)
+	assert(delivered() == GAME_CLICK and #result.hits == 1 and result.hits[1].path == "Workspace.Crate")
+	detector(part("Ball", workspace, 500, 300, 100, 60))
+	send({ { type = "move", x = 510, y = 290 }, { type = "wait", ms = 200 } })
+	elapsed = seconds({ clickPath("Workspace.Ball") })
+	assert(elapsed < 1, `nor does one an earlier request left there: {elapsed} s`)
+
+	stage(inputEvery)
+	detector(part("Crate", workspace, 300, 300, 100, 60))
+	assert(send({ onPath("button", "Workspace.Crate", { down = true }) }).heldButtons[1] == "left")
+	result = send({ onPath("move", "Workspace.Crate"), onPath("button", "Workspace.Crate", { down = false }) })
+	assert(took() == "Crate MouseClick" and result.verifiedClicks == 1, "down and up in two requests: " .. took())
+
+	stage(inputEvery)
+	local shared = detector(part("Crate", workspace, 300, 300, 100, 60))
+	scene.move = function()
+		shared.MouseHoverEnter:Fire(players)
+	end
+	send({ clickPath("Workspace.Crate") })
+	assert(took() == "Crate MouseClick", "another player's pointer over the part is not this one's")
+
+	stage(inputEvery)
+	detector(part("Knob", workspace, 300, 300, 100, 60), "DragDetector")
+	part("Slot", workspace, 600, 300, 100, 60)
+	result = send({ onPath("drag", "Workspace.Knob", { toPath = "Workspace.Slot", toWorld = true, ms = 200 }), { type = "wait", ms = 200 } })
+	assert(took() == "Knob DragStart" and result.hits[1].note == nil and result.verifiedClicks == 1, "a drag grabs the part: " .. took())
+	assert(scene.releasedAfter == Vector2.new(600, 300), "and is let go of once the game has it at the end")
+
+	stage(inputEvery)
+	local mover = part("Mover", workspace, 300, 300, 100, 80)
+	detector(mover)
+	local held = false
+	scene.move = function()
+		if scene.frame == 1 or (scene.pressed.MouseButton1 and not held) then
+			held = scene.frame > 1
+			mover.Position += Vector3.new(150, 0, 0)
+			mover.CFrame = CFrame.new(mover.Position)
+		end
+	end
+	result = send({ clickPath("Workspace.Mover", { holdMs = 250 }) })
+	assert(mover.Position.X == 600 and took() == "Mover MouseClick" and result.verifiedClicks == 1, `a part that moves, input every {inputEvery} frames`)
+end
+
+stage(4)
+local me = character("Player1", 400, 100)
+detector(character("Player2", 400, 200))
+localPlayer.Character = me
+result = send({ clickPath("Workspace.Player2.HumanoidRootPart") })
+assert(took() == "Player2 MouseClick" and result.hits[1].path == "Workspace.Player2.Torso", "the mouse passes through the player's own character")
+message = failure({ clickPath("Workspace.Player1") })
+assert(string.find(message, "The mouse passes through Workspace.Player1: it is the player's own character", 1, true), message)
+localPlayer.Character = nil
+engine.delivered = {}
+send({ { type = "move", x = 5, y = 5 } })
+message = failure({ clickPath("Workspace.Player2.Torso") })
+assert(message == "Workspace.Player2.Torso is covered by Workspace.Player1.Torso", message)
+for _, action in {
+	onPath("button", "Workspace.Player2", { down = true }),
+	onPath("drag", "Workspace.Player2", { toX = 5, toY = 5 }),
+} do
+	result = send({ action })
+	assert(not result.ok and result.failedStep == 3 and string.find(result.error, "is covered by Workspace.Player1", 1, true))
+end
+assert(delivered() == "move" and #scene.took == 1, "what stands in front gets no press: " .. delivered())
+result = send({ onPath("move", "Workspace.Player2.Torso") })
+assert(result.hits[1].path == "Workspace.Player1.Torso", "a move names what is in front")
+me:Destroy()
+part("Fence", workspace, 360, 290, 50, 90)
+send({ clickPath("Workspace.Player2") })
+assert(#scene.took == 2 and engine.lastButton.X > 415, `a target is clicked where it shows: {engine.lastButton}`)
+
+stage()
+detector(part("Crate", workspace, 300, 300, 100, 60))
+local zone = part("Zone", workspace, 300, 300, 50, 200, { Transparency = 1, CanCollide = false })
+for _ = 1, 2 do
+	elapsed, result = seconds({ clickPath("Workspace.Crate") })
+	assert(result.ok and result.verifiedClicks == 1 and elapsed < 0.5, result.error or `an unseen zone lets a click through: {elapsed} s`)
+end
+part("Statue", workspace, 330, 300, 80, 10)
+result = send({ clickPath("Workspace.Statue") })
+assert(result.hits[1].note == "no ClickDetector; Mouse.Target was Workspace.Zone", result.hits[1].note)
+zone.CanCollide = true
+message = failure({ clickPath("Workspace.Crate") })
+assert(message == "Workspace.Crate is covered by Workspace.Zone", message)
+
+stage()
+detector(part("Crate", workspace, 640, 360, 45, 60), nil, 32)
+result = send({ clickPath("Workspace.Crate") })
+assert(result.ok and result.verifiedClicks == 0 and result.unconfirmedClicks == 1 and took() == "")
+assert(result.hits[1].note == "its ClickDetector reaches 32 studs; the player is 45 away", result.hits[1].note)
+
+stage()
+detector(part("Crate", workspace, 300, 300, 100, 60))
+elapsed, result = seconds({ { type = "drag", x = 300, y = 300, toX = 700, toY = 300, button = "right", ms = 100 } })
+assert(elapsed < 0.5 and result.hits[1].note == nil and result.unconfirmedClicks == nil, "a drag off a part is no click that failed")
+
+stage()
+local pickup = detector(part("Coin", workspace, 300, 300, 100, 60))
+pickup.MouseClick = {
+	Connect = pickup.MouseHoverEnter.Connect,
+	Fire = function()
+		pickup:Destroy()
+	end,
+}
+elapsed, result = seconds({ clickPath("Workspace.Coin") })
+assert(elapsed < 0.5 and result.verifiedClicks == 1 and result.hits[1].note == nil, "a detector its click destroys took it")
+
+stage()
+character("Npc", 700, 100)
+result = send({ clickPath("Workspace.Npc.HumanoidRootPart") })
+assert(result.ok and result.hits[1].path == "Workspace.Npc.Torso", result.error or "a character is clicked as a whole")
+part("Wall", workspace, 300, 300, 100, 60)
+result = send({ clickPath("Workspace.Wall") })
+assert(result.verifiedClicks == 0 and result.unconfirmedClicks == nil and result.hits[1].note == "no ClickDetector")
+engine.pointerFrames = {}
+result = send(clickPoint(320, 300, true))
+assert(result.hits[1].path == "Workspace.Wall" and result.hits[1].note == nil, "a point names the part it hits")
+assert(engine.pointerFrames[2] - engine.pointerFrames[1] == 1, "and is pressed in the frame after the game took the move")
+userInput.MouseBehavior = Enum.MouseBehavior.LockCenter
+scene.mouse = Vector2.new(640, 360)
+virtualInput.SendMousePosition = sendMousePosition
+elapsed = seconds(clickPoint(300, 300, true))
+assert(elapsed < 0.3, `a locked mouse goes nowhere, so nothing waits for it: {elapsed} s`)
+userInput.MouseBehavior = Enum.MouseBehavior.Default
+part("Behind", workspace, 300, 300, -50, 60)
+part("Aside", workspace, -200, 300, 50, 60)
+part("Glow", workspace, 300, 300, 50, 60, { CanQuery = false })
+for _, name in { "Behind", "Aside" } do
+	message = failure({ clickPath("Workspace." .. name) })
+	assert(message == `Workspace.{name} is not on screen; turn the camera or go there first (rbx go)`, message)
+end
+message = failure({ clickPath("Workspace.Glow") })
+assert(string.find(message, "The mouse passes through Workspace.Glow: ", 1, true), message)
+result = send({ clickPath("Workspace.Behind", { optional = true }), clickPath("Workspace.Gone", { optional = true }) })
+assert(table.concat(result.skipped, ",") == "Workspace.Behind,Workspace.Gone", "click-if-visible skips what is not in view")
+
+local buttonPosition, buttonSize = at(200, 142, 200, 200)
+new("TextButton", new("ScreenGui", playerGui, { Name = "Shop" }), { Name = "Buy", AbsolutePosition = buttonPosition, AbsoluteSize = buttonSize })
+message = failure({ clickPath("Workspace.Wall") })
+assert(message == "Workspace.Wall is covered by Shop.Buy", message)
+engine.pointerFrames, engine.delivered = {}, {}
+scene.inputEvery = 2
+local move, down, _, up = table.unpack(clickPoint(300, 300, true))
+result = send({ move, down, up, down, up })
+assert(result.hits[1].path == "Shop.Buy" and engine.pointerFrames[2] - engine.pointerFrames[1] == 1, "a GUI click waits for nothing")
+assert(delivered() == GAME_CLICK .. ",MouseButton1 down,MouseButton1 up", "nor moves the pointer first: " .. delivered())
+assert(engine.pointerFrames[5] > engine.pointerFrames[4], "a press that waited keeps its release a frame away")
+
+print("Renium CoreGui purchase-prompt guard, Roblox key, hotbar and world click tests passed")

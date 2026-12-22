@@ -4336,8 +4336,11 @@ fn play_virtual_input(
         let batch_wait_ms: u64 = batch
             .iter()
             .map(|action| match action["type"].as_str() {
-                Some("wait" | "wait-for" | "drag") => action["ms"].as_u64().unwrap_or(0),
-                _ => action["holdMs"].as_u64().unwrap_or(0),
+                Some("wait" | "wait-for") => action["ms"].as_u64().unwrap_or(0),
+                Some("drag") => action["ms"].as_u64().unwrap_or(0) + 2 * PRESS_ANSWER_MS,
+                Some("click") => action["holdMs"].as_u64().unwrap_or(0) + 2 * PRESS_ANSWER_MS,
+                Some("button") => PRESS_ANSWER_MS,
+                _ => 0,
             })
             .sum();
         let profile = batch
@@ -4354,7 +4357,7 @@ fn play_virtual_input(
                 player,
                 Some(timeout),
             )?;
-            let Some(failure) = virtual_input_failure(&result) else {
+            let Some(failure) = virtual_input_failure(&batch, &result) else {
                 break result;
             };
             let waits = awaited.is_some_and(|(step, deadline)| {
@@ -4435,7 +4438,7 @@ impl std::fmt::Display for VirtualInputFailure {
 
 impl std::error::Error for VirtualInputFailure {}
 
-fn virtual_input_failure(result: &Value) -> Option<VirtualInputFailure> {
+fn virtual_input_failure(batch: &[Value], result: &Value) -> Option<VirtualInputFailure> {
     if result.get("ok").and_then(Value::as_bool) != Some(false) {
         return None;
     }
@@ -4443,12 +4446,32 @@ fn virtual_input_failure(result: &Value) -> Option<VirtualInputFailure> {
         .get("error")
         .and_then(Value::as_str)
         .unwrap_or("Plugin API returned ok=false");
+    let message = if took_world_for_gui(batch, message) {
+        WORLD_INPUT_NEEDS_RESTART
+    } else {
+        message
+    };
     Some(VirtualInputFailure {
         message: with_clickable_now(message, result),
         step: result
             .get("failedStep")
             .and_then(Value::as_u64)
             .map(|step| step as usize),
+    })
+}
+
+const WORLD_INPUT_NEEDS_RESTART: &str = "This Studio runs an older Renium plugin than input on world parts needs; restart Studio to load the installed one";
+
+fn took_world_for_gui(batch: &[Value], message: &str) -> bool {
+    batch.iter().any(|action| {
+        [("path", "world"), ("toPath", "toWorld")]
+            .iter()
+            .any(|(path, world)| {
+                action[world] == true
+                    && action[path].as_str().is_some_and(|path| {
+                        message == format!("Path '{path}' matched no GuiObject")
+                    })
+            })
     })
 }
 
@@ -4482,15 +4505,18 @@ fn with_clickable_now(message: &str, source: &Value) -> String {
     format!("{message}. Clickable now: {listed}")
 }
 
-/// How long a click waits for its GUI target to exist, show and be reachable.
+/// How long a click waits for its target to exist, show and be reachable.
 const CLICK_TARGET_WAIT: Duration = Duration::from_secs(2);
 const CLICK_TARGET_POLL: Duration = Duration::from_millis(150);
 
+const PRESS_ANSWER_MS: u64 = 1_500;
+
 /// Whether a click was refused before it was sent for a reason that time can
-/// mend: the element is not there yet, not shown yet or still covered.
+/// mend: the target is not there yet, not shown yet or still covered.
 fn click_target_may_appear(message: &str) -> bool {
     [
         " is not visible: ",
+        " is not on screen; ",
         " is covered by ",
         " not found under ",
         "PlayerGui is not available",
@@ -4824,58 +4850,40 @@ pub(crate) fn press_result(args: &PressArgs, bridge: &BridgeServer) -> Result<Va
         .as_deref()
         .or(args.id.as_deref())
         .context("Provide a GUI path or --id")?;
-    let (bounds, x, y) = if args.world {
+    if args.world {
         let path = args.path.as_deref().context("--world requires a path")?;
-        let read = || {
-            bridge.call_for_selector(
-                "getWorldPoint",
-                json!({ "path": path }),
-                BridgeTarget::Client,
-                player,
-            )
-        };
-        let bounds = read()?;
-        ensure_plugin_api_ok(&bounds)?;
         #[cfg(any(windows, target_os = "macos"))]
-        let bounds = if result_viewport_size(&bounds)
-            .is_some_and(|(width, height)| width <= 1 || height <= 1)
         {
-            let pid = bridge.studio_pid_for_selector(BridgeTarget::Client, player)?;
-            recover_client_viewport(bridge, player, pid, result_viewport_size(&bounds))?;
-            let bounds = read()?;
-            ensure_plugin_api_ok(&bounds)?;
-            bounds
-        } else {
-            bounds
-        };
-        if bounds.get("onScreen").and_then(Value::as_bool) == Some(false) {
-            let subject = bounds
-                .get("fullName")
-                .and_then(Value::as_str)
-                .unwrap_or(requested);
-            bail!(
-                "{subject} is not on screen (behind the camera or outside the viewport); move \
-                 the character or camera first (rbx goto)"
-            );
+            let viewport = client_viewport_size(bridge, player);
+            if viewport.is_some_and(|(width, height)| width <= 1 || height <= 1) {
+                let pid = bridge.studio_pid_for_selector(BridgeTarget::Client, player)?;
+                recover_client_viewport(bridge, player, pid, viewport)?;
+            }
         }
-        let x = bounds
-            .get("x")
-            .and_then(Value::as_f64)
-            .context("getWorldPoint returned no x")?;
-        let y = bounds
-            .get("y")
-            .and_then(Value::as_f64)
-            .context("getWorldPoint returned no y")?;
-        (bounds, x, y)
-    } else {
-        gui_input_bounds_settled(
-            bridge,
-            player,
-            args.path.as_deref(),
-            args.id.as_deref(),
-            requested,
-        )?
-    };
+        let click = input::click_command(path, true, args.right, args.hold, 1);
+        let response = send_virtual_input(bridge, player, vec![click], None)?;
+        let hit = &response["hits"][0];
+        let mut result = json!({
+            "ok": true,
+            "action": "press",
+            "target": hit["path"],
+            "viewportX": hit["x"],
+            "viewportY": hit["y"],
+            "inputMethod": "virtual",
+        });
+        if let Some(note) = hit.get("note") {
+            result["note"] = note.clone();
+        }
+        note_system_ui(&mut result, &response);
+        return Ok(result);
+    }
+    let (bounds, x, y) = gui_input_bounds_settled(
+        bridge,
+        player,
+        args.path.as_deref(),
+        args.id.as_deref(),
+        requested,
+    )?;
     let mut result = json!({
         "ok": true,
         "action": "press",
@@ -4889,7 +4897,7 @@ pub(crate) fn press_result(args: &PressArgs, bridge: &BridgeServer) -> Result<Va
         "viewportX": x,
         "viewportY": y,
     });
-    if !args.world && !args.right {
+    if !args.right {
         let id = bounds
             .get("id")
             .and_then(Value::as_str)
@@ -4930,20 +4938,8 @@ pub(crate) fn press_result(args: &PressArgs, bridge: &BridgeServer) -> Result<Va
         result["window"] = json!(window.label);
         return Ok(result);
     }
-    // A world part answers a click only once the pointer has hovered it for a
-    // frame or two; a GUI click lands on its element without that hover.
-    let mut actions = vec![
-        json!({ "type": "move", "x": x.round() as i32, "y": y.round() as i32 }),
-        json!({ "type": "wait", "ms": WORLD_HOVER_SETTLE_MS }),
-    ];
-    actions.extend(virtual_click_actions(
-        x.round() as i32,
-        y.round() as i32,
-        args.right,
-        args.hold,
-        false,
-    ));
-    let response = send_virtual_input(bridge, player, actions, None)?;
+    let click = virtual_click_actions(x.round() as i32, y.round() as i32, true, args.hold, true);
+    let response = send_virtual_input(bridge, player, click, None)?;
     result["inputMethod"] = json!("virtual");
     note_system_ui(&mut result, &response);
     Ok(result)
@@ -5375,8 +5371,6 @@ pub(crate) fn wait_timed_out_result(
 /// How long `rbx go` walks in one run. The next run starts from the character
 /// the player has by then, so a walk goes on after a respawn.
 const WALK_SLICE_SECONDS: f64 = 100.0;
-/// How long a world press lets the pointer rest on its part before the button.
-const WORLD_HOVER_SETTLE_MS: u64 = 120;
 /// A wait polls its condition in short runs so a `rbx play -x` issued
 /// meanwhile reaches the runtime between them instead of after the timeout.
 const WAIT_PROBE_SLICE_SECONDS: f64 = 5.0;
@@ -7323,8 +7317,16 @@ mod virtual_input_tests {
         assert!(click_target_may_appear(
             "Path segment 'Shop' not found under Players.A.PlayerGui.Main"
         ));
+        assert!(click_target_may_appear(
+            "Workspace.Door is not on screen; turn the camera or go there first (rbx go)"
+        ));
         assert!(!click_target_may_appear(
             "Expected one Activated and MouseButton1Click event, got 0 and 0"
         ));
+
+        let refused = "Path 'Workspace.Crate' matched no GuiObject";
+        let click = |world| [input::click_command("Workspace.Crate", world, false, 30, 1)];
+        assert!(took_world_for_gui(&click(true), refused));
+        assert!(!took_world_for_gui(&click(false), refused));
     }
 }
