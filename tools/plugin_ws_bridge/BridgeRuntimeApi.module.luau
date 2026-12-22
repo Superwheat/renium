@@ -69,6 +69,53 @@ local PLAYER_MOVES = {
 }
 local OUTSIDE_NAMES_SECONDS = 20
 local PREVIOUS_TEST_END_SECONDS = 5
+local DEVICE_RESTORE_DELAY_SECONDS = 2
+local KNOWN_SCREENS = {
+	{ form = "Phone", width = 480, height = 320, models = "iphone4" },
+	{ form = "Phone", width = 568, height = 320, models = "iphone5 iphonese1st" },
+	{ form = "Phone", width = 667, height = 375, models = "iphone6 iphone7 iphone8 iphonese" },
+	{ form = "Phone", width = 736, height = 414, models = "iphone6plus iphone6splus iphone7plus iphone8plus" },
+	{ form = "Phone", width = 812, height = 375, models = "iphonex iphone11pro iphone12mini iphone13mini" },
+	{ form = "Phone", width = 896, height = 414, models = "iphonexr iphonexsmax iphone11 iphone11promax" },
+	{ form = "Phone", width = 844, height = 390, models = "iphone12 iphone13 iphone14 iphone16e iphone17e" },
+	{ form = "Phone", width = 926, height = 428, models = "iphone12promax iphone13promax iphone14plus" },
+	{ form = "Phone", width = 852, height = 393, models = "iphone14pro iphone15 iphone16" },
+	{ form = "Phone", width = 932, height = 430, models = "iphone14promax iphone15plus iphone15promax iphone16plus" },
+	{ form = "Phone", width = 874, height = 402, models = "iphone16pro iphone17" },
+	{ form = "Phone", width = 912, height = 420, models = "iphoneair iphone17air" },
+	{ form = "Phone", width = 956, height = 440, models = "iphone16promax iphone17promax" },
+	{ form = "Phone", width = 740, height = 360, models = "galaxys8 galaxys9" },
+	{ form = "Phone", width = 846, height = 412, models = "galaxys8plus galaxys9plus" },
+	{ form = "Phone", width = 760, height = 360, models = "galaxys10" },
+	{ form = "Phone", width = 869, height = 412, models = "galaxys10plus" },
+	{ form = "Phone", width = 800, height = 360, models = "galaxys20 galaxys21 galaxya0 galaxya1 galaxya2 galaxya3" },
+	{ form = "Phone", width = 854, height = 384, models = "galaxys20plus galaxys21plus galaxys21ultra" },
+	{ form = "Phone", width = 780, height = 360, models = "galaxys22 galaxys23 galaxys24 galaxys25" },
+	{ form = "Phone", width = 772, height = 360, models = "galaxys22ultra galaxys23ultra" },
+	{ form = "Phone", width = 832, height = 384, models = "galaxys22plus galaxys23plus galaxys24plus galaxys25plus" },
+	{ form = "Phone", width = 915, height = 412, models = "galaxya5 galaxynote galaxys20ultra motog oneplus pixel6 pixel7 pixel8 pixel9 pixel10" },
+	{ form = "Phone", width = 892, height = 412, models = "pixel6pro pixel7pro" },
+	{ form = "Phone", width = 851, height = 393, models = "pixel5" },
+	{ form = "Phone", width = 952, height = 427, models = "pixel9pro pixel10pro" },
+	{ form = "Phone", width = 998, height = 448, models = "pixel8pro pixel9proxl pixel10proxl" },
+	{ form = "Phone", width = 873, height = 393, models = "redminote" },
+	{ form = "Tablet", width = 1024, height = 768, models = "ipad5 ipad6 ipadair2 ipadmini4 ipadmini5 ipadpro97" },
+	{ form = "Tablet", width = 1080, height = 810, models = "ipad7 ipad8 ipad9" },
+	{ form = "Tablet", width = 1112, height = 834, models = "ipadair3 ipadpro105" },
+	{ form = "Tablet", width = 1133, height = 744, models = "ipadmini" },
+	{ form = "Tablet", width = 1180, height = 820, models = "ipad10 ipad11 ipada16 ipadair" },
+	{ form = "Tablet", width = 1194, height = 834, models = "ipadpro" },
+	{ form = "Tablet", width = 1210, height = 834, models = "ipadpro11inchm4 ipadpro11inchm5" },
+	{ form = "Tablet", width = 1366, height = 1024, models = "ipadair13 ipadpro12" },
+	{ form = "Tablet", width = 1376, height = 1032, models = "ipadpro13" },
+	{ form = "Tablet", width = 1280, height = 800, models = "galaxytabs7 galaxytabs8 galaxytabs9 galaxytabs10 galaxytabs11 pixeltablet" },
+	{ form = "Tablet", width = 1400, height = 876, models = "galaxytabs7plus galaxytabs8plus galaxytabs9plus galaxytabs10plus" },
+	{ form = "Tablet", width = 1480, height = 924, models = "galaxytabs8ultra galaxytabs9ultra galaxytabs10ultra galaxytabs11ultra" },
+	{ form = "Tablet", width = 960, height = 600, models = "amazonfire firehd" },
+	{ form = "Console", width = 1280, height = 800, models = "steamdeck" },
+	{ form = "Console", width = 1920, height = 1080, models = "rogally xboxseries" },
+	{ form = "VR", width = 640, height = 611, models = "quest3s" },
+}
 local runnerSequence = 0
 
 local function truncateText(text, maxBytes)
@@ -601,7 +648,8 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 		testEnded = false,
 	}
 	local deviceSimulatorReadyAt = os.clock() + 4
-	local deviceSimulatorStatusCache = nil
+	local editDevice = nil
+	local deviceSession = nil
 	local captureProbeGui = nil
 	local captureProbeFrame = nil
 	local activeEditWork = {}
@@ -4284,14 +4332,35 @@ updateMouse()
 		return { ok = true, action = action }
 	end
 
-	local function runDeviceSimulator(params, requestThread, operation)
-		local operationGeneration = cancellationGeneration
+	local function runDeviceSimulator(params, operation, assertOwned)
 		local function assertDeviceActive()
 			assert(not operation.cancelled, "Device simulation request expired")
-			assertOperationOwnership(operationGeneration, nil, requestThread)
+			assertOwned()
 		end
 		assertDeviceActive()
 		local action = string.lower(tostring(params.action or "status"))
+		local isClient = runtimeContext.bridgeRole == "play-client"
+		local playRunning = api.isPlayModeRunning()
+		if action == "session" then
+			assert(
+				playSession.owned,
+				"Renium did not start this Play session, so its device stays as it is. When it ends, start your own with `rbx play -s --device NAME`"
+			)
+			deviceSession = deviceSession
+				or { restore = assert(editDevice, "Studio's own device is unknown. Retry after `rbx play -r --device NAME`") }
+			deviceSession.current = params.current or deviceSession.current
+			return { ok = true, action = action }
+		end
+		if playRunning and not isClient and action ~= "list" then
+			assert(action == "capture-status", "Play is running without a connected client. Retry when `rbx cs` lists one")
+			local shown = deviceSession and deviceSession.current or editDevice
+			return {
+				ok = true,
+				action = "status",
+				playRunning = true,
+				simulating = shown ~= nil and shown.action == "set",
+			}
+		end
 		local engineService = game:GetService("StudioDeviceSimulatorService")
 		-- Even if Studio refuses coroutine cancellation while an Async call is
 		-- suspended, its eventual return cannot start another setter or rollback.
@@ -4303,23 +4372,34 @@ updateMouse()
 				return table.unpack(values, 1, values.n)
 			end
 		end })
-		if action ~= "list" and action ~= "capture-status" and api.isPlayModeRunning() then
-			return {
-				ok = false,
-				error = "Device simulation requires Edit mode. Restart your own session with `rbx play -r --device NAME`. If someone else owns Play, wait or inspect with `rbx l --edit`",
-			}
-		end
-		if params.waitForStartup == true then
-			while os.clock() < deviceSimulatorReadyAt do
-				RunService.Heartbeat:Wait()
-				assertDeviceActive()
-			end
-		end
 
 		local function enumName(value)
 			local text = tostring(value)
 			return string.match(text, "[^%.]+$") or text
 		end
+
+		local function normalized(value)
+			return (string.gsub(string.gsub(string.lower(tostring(value or "")), "%+", "plus"), "[^%w]", ""))
+		end
+
+		local function enumItem(enum, label, value, aliases)
+			if value == nil then
+				return nil
+			end
+			local key = normalized(value)
+			for _, item in enum:GetEnumItems() do
+				if normalized(item.Name) == (aliases[key] or key) then
+					return item
+				end
+			end
+			error(`Unknown {label} '{value}'`, 0)
+		end
+		local orientation = enumItem(Enum.ScreenOrientation, "orientation", params.orientation, { landscape = "landscaperight" })
+		local scalingMode = enumItem(Enum.DeviceSimulatorScalingMode, "scaling mode", params.scalingMode, {
+			physical = "scaletophysicalsize",
+			actual = "actualresolution",
+			fit = "fittowindow",
+		})
 
 		local function deviceInfo(deviceId)
 			local info = service:GetDeviceInfoAsync(deviceId)
@@ -4338,451 +4418,356 @@ updateMouse()
 			}
 		end
 
-		local function selectionInfo(info)
-			return {
-				id = info.id,
-				name = info.name,
-				form = info.form,
-				custom = info.custom,
-			}
-		end
-
-		local function vectorSize(value)
-			return { width = math.round(value.X), height = math.round(value.Y) }
-		end
-
-		local function status()
-			local function remember(result)
-				assertDeviceActive()
-				if action == "status" then
-					local fields = {}
-					local available, emulator = pcall(function()
-						return game:FindService("PlayerEmulatorService")
-					end)
-					if available and emulator then
-						for _, name in { "PlayerEmulationEnabled", "EmulatedCountryCode", "EmulatedGameLocale", "PrerollAdEnabled" } do
-							local readable, value = pcall(function()
-								return emulator[name]
-							end)
-							if readable then
-								fields[name] = value
-							end
-						end
-					end
-					result.playerEmulator = {
-						settings = fields,
-						prerollReadable = fields.PrerollAdEnabled ~= nil,
-						prerollWritable = false,
-						next = "In Studio's Player Emulator, enable Show Preroll Ad. Run rbx test --client-until 'game:IsLoaded()' to repeat the join check.",
-					}
-				end
-				deviceSimulatorStatusCache = table.clone(result)
-				return result
-			end
-			local camera = workspace.CurrentCamera
-			local viewport = if camera ~= nil then camera.ViewportSize else Vector2.new(0, 0)
-			local inactive = {
-				ok = true,
-				action = "status",
-				playRunning = false,
-				simulating = false,
-				viewport = vectorSize(viewport),
-			}
-			if params.includeSettle == true then
-				inactive.settleSeconds = math.max(0, deviceSimulatorReadyAt - os.clock())
-			end
-			local okDevice, deviceId = pcall(service.GetDeviceAsync, service)
-			if not okDevice then
-				return { ok = false, error = tostring(deviceId) }
-			end
-			if type(deviceId) ~= "string" or deviceId == "" or deviceId == "default" then
-				return remember(inactive)
-			end
-			local result = {
-				ok = true,
-				action = "status",
-				playRunning = false,
-				simulating = true,
-				viewport = vectorSize(viewport),
-			}
-			local okConfig, resolution, orientation, scalingMode, pixelDensity = pcall(function()
-				return service:GetResolutionAsync(),
-					service:GetOrientationAsync(),
-					service:GetScalingModeAsync(),
-					service:GetPixelDensityAsync()
-			end)
-			if okConfig then
-				local orientationName = enumName(orientation)
-				local portrait = orientationName == "Portrait"
-				result.orientation = orientationName
-				result.scalingMode = enumName(scalingMode)
-				result.resolution = {
-					width = if portrait then resolution.Y else resolution.X,
-					height = if portrait then resolution.X else resolution.Y,
-				}
-				result.effectivePixelDensity = pixelDensity
-			end
-			if params.includeSettle == true then
-				result.settleSeconds = math.max(0, deviceSimulatorReadyAt - os.clock())
-			end
-			local okInfo, info = pcall(deviceInfo, deviceId)
-			if okInfo then
-				result.device = if params.details == true then info else selectionInfo(info)
-			else
-				result.device = { id = deviceId, name = deviceId }
-			end
-			return remember(result)
-		end
-
-		if action == "capture-status" then
-			if not api.isPlayModeRunning() then
-				return status()
-			end
-			local result = if deviceSimulatorStatusCache then table.clone(deviceSimulatorStatusCache) else {
-				ok = true,
-				action = "status",
-				simulating = false,
-			}
-			if params.includeSettle == true and result.simulating then
-				result.settleSeconds = math.max(0, deviceSimulatorReadyAt - os.clock())
-			end
-			result.playRunning = true
-			return result
-		end
-
 		local function listDevices()
 			local devices = {}
-			for _, deviceId in ipairs(service:GetDeviceListAsync()) do
-				local okInfo, info = pcall(deviceInfo, deviceId)
-				if okInfo then
+			for _, deviceId in service:GetDeviceListAsync() do
+				local readable, info = pcall(deviceInfo, deviceId)
+				if readable then
 					devices[#devices + 1] = info
-				else
-					devices[#devices + 1] = { id = tostring(deviceId), name = tostring(deviceId) }
 				end
 			end
 			return devices
 		end
 
-		local function normalized(value)
-			return string.gsub(string.lower(tostring(value or "")), "[^%w]", "")
+		local function sides(width, height)
+			return math.max(width, height), math.min(width, height)
 		end
 
-		local function resolveDevice(requested, devices)
+		local function resolveDevice(requested)
+			local devices = listDevices()
 			local key = normalized(requested)
-			if key == "" then
-				return nil, "Missing device name or id"
-			end
-			for _, device in ipairs(devices) do
-				if normalized(device.id) == key or normalized(device.name) == key then
+			assert(key ~= "", "Missing device name or id")
+			local matches, endings = {}, {}
+			for _, device in devices do
+				local id, name = normalized(device.id), normalized(device.name)
+				if id == key or name == key then
 					return device
+				elseif string.find(id, key, 1, true) or string.find(name, key, 1, true) then
+					matches[#matches + 1] = device
+					if string.sub(id, -#key) == key or string.sub(name, -#key) == key then
+						endings[#endings + 1] = device
+					end
 				end
 			end
-			local matches = {}
-			for _, device in ipairs(devices) do
-				if
-					string.find(normalized(device.id), key, 1, true)
-					or string.find(normalized(device.name), key, 1, true)
-				then
-					matches[#matches + 1] = device
+			if #endings == 1 then
+				return endings[1]
+			end
+			local known, model = nil, ""
+			for _, screen in KNOWN_SCREENS do
+				for name in string.gmatch(screen.models, "%w+") do
+					if #name > #model and string.find(key, name, 1, true) then
+						known, model = screen, name
+					end
+				end
+			end
+			if known and (#matches == 0 or string.sub(key, -#model) == model) then
+				local closest, distance = nil, math.huge
+				for _, device in devices do
+					if device.form == known.form and not device.custom then
+						local long, short = sides(device.nativeWidth, device.nativeHeight)
+						local difference = math.abs(long - known.width) + math.abs(short - known.height)
+							- (if table.find(matches, device) then 0.5 else 0)
+						if difference < distance then
+							closest, distance = device, difference
+						end
+					end
+				end
+				if closest then
+					return closest,
+						if distance < 0
+							then nil
+							else `This Studio has no {requested} ({known.width}x{known.height}); {closest.name} ({closest.nativeWidth}x{closest.nativeHeight}) has the closest screen`
 				end
 			end
 			if #matches == 1 then
 				return matches[1]
-			end
-			if #matches == 0 then
-				-- The devices of the same family, by the name's first word.
-				local family = normalized(string.match(tostring(requested), "^%s*(%S+)"))
-				local near = {}
-				for _, device in ipairs(devices) do
-					if family ~= "" and string.find(normalized(device.name), family, 1, true) == 1 then
-						near[#near + 1] = device.name
-					end
+			elseif #matches > 1 then
+				local names = {}
+				for _, device in matches do
+					names[#names + 1] = `{device.name} ({device.id})`
 				end
-				local hint = if #near > 0
-					then `; this Studio has {table.concat(near, ", ", 1, math.min(#near, 12))}`
-					else ""
-				return nil, `Unknown device '{requested}'{hint}; \`rbx dev list\` lists every device`
+				error(`Device '{requested}' is ambiguous: {table.concat(names, ", ")}`, 0)
 			end
-			local names = {}
-			for _, device in ipairs(matches) do
-				names[#names + 1] = `{device.name} ({device.id})`
+			local family = normalized(string.match(requested, "^%s*(%S+)"))
+			local near = {}
+			for _, device in devices do
+				if #near < 12 and string.find(normalized(device.name), family, 1, true) == 1 then
+					near[#near + 1] = device.name
+				end
 			end
-			return nil, `Device '{requested}' is ambiguous: {table.concat(names, ", ")}`
+			local hint = if #near > 0 then `; this Studio has {table.concat(near, ", ")}` else ""
+			error(`Unknown device '{requested}'{hint}; \`rbx dev list\` lists every device`, 0)
 		end
 
-		if action == "list" then
-			local devices = listDevices()
-			if params.details ~= true then
-				for index, device in ipairs(devices) do
-					devices[index] = selectionInfo(device)
-				end
-			end
-			return { ok = true, action = "list", count = #devices, devices = devices }
-		elseif action == "status" or action == "get" then
-			return status()
-		elseif action == "stop" or action == "reset" then
-			local before = status()
-			if not before.ok then
-				return before
-			end
-			local readyAtBefore = deviceSimulatorReadyAt
-			local configurationBefore = nil
-			if before.simulating then
-				local okConfig, deviceId, resolution, previousOrientation, previousScalingMode, previousDensity =
-					pcall(function()
-						return service:GetDeviceAsync(),
-							service:GetResolutionAsync(),
-							service:GetOrientationAsync(),
-							service:GetScalingModeAsync(),
-							service:GetPixelDensityAsync()
-					end)
-				if not okConfig then
-					return { ok = false, error = tostring(deviceId) }
-				end
-				configurationBefore = {
-					deviceId = deviceId,
-					resolution = resolution,
-					orientation = previousOrientation,
-					scalingMode = previousScalingMode,
-					pixelDensity = previousDensity,
+		local function configuration()
+			local deviceId = service:GetDeviceAsync()
+			local configured, info = { action = "stop" }, nil
+			if type(deviceId) == "string" and deviceId ~= "" and deviceId ~= "default" then
+				local resolution = service:GetResolutionAsync()
+				info = deviceInfo(deviceId)
+				configured = {
+					action = "set",
+					device = deviceId,
+					orientation = if info.form == "Phone" or info.form == "Tablet"
+						then enumName(service:GetOrientationAsync())
+						else nil,
+					scalingMode = enumName(service:GetScalingModeAsync()),
+					width = resolution.X,
+					height = resolution.Y,
+					pixelDensity = service:GetPixelDensityAsync(),
 				}
 			end
-			local okStop, resultOrError = xpcall(function()
-				assertDeviceActive()
+			if not isClient then
+				editDevice = configured
+			end
+			return configured, info
+		end
+
+		local function apply(target)
+			if target.action == "stop" then
 				service:StopSimulationAsync()
-				assertDeviceActive()
-				local after = status()
 				local deadline = os.clock() + 1
-				while after.ok and after.simulating and os.clock() < deadline do
+				while configuration().action ~= "stop" do
+					assert(os.clock() < deadline, "Studio did not stop device simulation")
 					RunService.Heartbeat:Wait()
-					assertDeviceActive()
-					after = status()
 				end
-				if not after.ok then
-					error(after.error)
-				end
-				if after.simulating then
-					error("Studio did not stop device simulation")
-				end
-				deviceSimulatorReadyAt = 0
-				return { ok = true, action = "stop", stopped = true, alreadyStopped = not before.simulating }
-			end, debug.traceback)
-			if okStop then
-				return resultOrError
+				return
 			end
-			assertDeviceActive()
-			local okRestore, restoreError = pcall(function()
-				if configurationBefore ~= nil then
-					service:SetDeviceAsync(configurationBefore.deviceId)
-					service:SetOrientationAsync(configurationBefore.orientation)
-					service:SetScalingModeAsync(configurationBefore.scalingMode)
-					service:SetResolutionAsync(configurationBefore.resolution.X, configurationBefore.resolution.Y)
-					service:SetPixelDensityAsync(configurationBefore.pixelDensity)
-				end
-			end)
-			assertDeviceActive()
-			deviceSimulatorReadyAt = readyAtBefore
-			status()
-			if not okRestore then
-				error(tostring(resultOrError) .. "; device simulator rollback failed: " .. tostring(restoreError), 0)
+			if target.device then
+				service:SetDeviceAsync(target.device)
 			end
-			error(resultOrError, 0)
-		elseif action ~= "set" and action ~= "select" and action ~= "apply" then
-			return { ok = false, error = `Unknown device action '{action}'` }
+			local current = configuration()
+			assert(current.action == "set", "No device is simulated. Name one with `rbx dev set NAME`")
+			if target.orientation and current.orientation and target.orientation ~= current.orientation then
+				service:SetOrientationAsync(Enum.ScreenOrientation[target.orientation])
+			end
+			if target.scalingMode and target.scalingMode ~= current.scalingMode then
+				service:SetScalingModeAsync(Enum.DeviceSimulatorScalingMode[target.scalingMode])
+			end
+			if target.width and (target.width ~= current.width or target.height ~= current.height) then
+				service:SetResolutionAsync(target.width, target.height)
+			end
+			if target.pixelDensity and target.pixelDensity ~= current.pixelDensity then
+				service:SetPixelDensityAsync(target.pixelDensity)
+			end
 		end
 
-		local selectedDevice = nil
-		if params.device ~= nil and tostring(params.device) ~= "" then
-			local device, resolveError = resolveDevice(params.device, listDevices())
-			if device == nil then
-				return { ok = false, error = resolveError }
-			end
-			selectedDevice = device
+		local function viewportSize()
+			local camera = workspace.CurrentCamera
+			return if camera then camera.ViewportSize else Vector2.zero
 		end
 
-		local orientation = nil
-		if params.orientation ~= nil and tostring(params.orientation) ~= "" then
-			local key = normalized(params.orientation)
-			local orientations = {
-				portrait = Enum.ScreenOrientation.Portrait,
-				landscape = Enum.ScreenOrientation.LandscapeRight,
-				landscaperight = Enum.ScreenOrientation.LandscapeRight,
-				landscapeleft = Enum.ScreenOrientation.LandscapeLeft,
-				landscapesensor = Enum.ScreenOrientation.LandscapeSensor,
-				sensor = Enum.ScreenOrientation.Sensor,
+		local function axis(value)
+			local name = enumName(value)
+			return string.match(name, "^Portrait") or string.match(name, "^Landscape")
+		end
+
+		local function shownAxis(size)
+			return if size.Y > size.X then "Portrait" else "Landscape"
+		end
+
+		local function screenLock()
+			local starter = game:GetService("StarterGui")
+			local gui = isClient and game:GetService("Players").LocalPlayer:FindFirstChildOfClass("PlayerGui") or starter
+			return gui.ScreenOrientation, if gui.ScreenOrientation == starter.ScreenOrientation then "StarterGui" else "PlayerGui"
+		end
+
+		local function settleViewport(before, after, size, limit)
+			local lock = isClient and axis(screenLock())
+			local function layout(configured)
+				return configured.width, configured.height, configured.orientation and (lock or axis(configured.orientation))
+			end
+			local width, height, wanted = layout(after)
+			local widthBefore, heightBefore, wantedBefore = layout(before)
+			local moved = width == widthBefore and height == heightBefore and wanted == wantedBefore
+			local started = os.clock()
+			local changed = started
+			local fits
+			repeat
+				RunService.Heartbeat:Wait()
+				assertDeviceActive()
+				local now, previous = os.clock(), size
+				size = viewportSize()
+				if size ~= previous then
+					changed, moved = now, true
+				end
+				fits = true
+				if width then
+					local long, short = sides(width, height)
+					local shownLong, shownShort = sides(size.X, size.Y)
+					fits = shownLong <= long + 2 and shownLong >= long * 0.7
+						and shownShort <= short + 2 and shownShort >= short * 0.7
+						and (wanted == nil or wanted == shownAxis(size))
+				end
+			until now - changed >= 0.3 and moved and fits or now - started >= limit
+		end
+
+		local function report(configured, info)
+			local viewport = viewportSize()
+			local result = {
+				ok = true,
+				action = if action == "capture-status" then "status" else action,
+				playRunning = playRunning,
+				simulating = configured.action == "set",
+				viewport = { width = math.round(viewport.X), height = math.round(viewport.Y) },
 			}
-			orientation = orientations[key]
-			if orientation == nil then
-				return { ok = false, error = `Unknown orientation '{params.orientation}'` }
+			if params.includeSettle == true then
+				result.settleSeconds = math.max(0, deviceSimulatorReadyAt - os.clock())
 			end
-		end
-
-		local scalingMode = nil
-		if params.scalingMode ~= nil and tostring(params.scalingMode) ~= "" then
-			local key = normalized(params.scalingMode)
-			local scalingModes = {
-				physical = Enum.DeviceSimulatorScalingMode.ScaleToPhysicalSize,
-				scaletophysicalsize = Enum.DeviceSimulatorScalingMode.ScaleToPhysicalSize,
-				actual = Enum.DeviceSimulatorScalingMode.ActualResolution,
-				actualresolution = Enum.DeviceSimulatorScalingMode.ActualResolution,
-				fit = Enum.DeviceSimulatorScalingMode.FitToWindow,
-				fittowindow = Enum.DeviceSimulatorScalingMode.FitToWindow,
-			}
-			scalingMode = scalingModes[key]
-			if scalingMode == nil then
-				return { ok = false, error = `Unknown scaling mode '{params.scalingMode}'` }
+			if isClient then
+				result.inputCapabilities = {
+					touch = UserInputService.TouchEnabled,
+					keyboard = UserInputService.KeyboardEnabled,
+					mouse = UserInputService.MouseEnabled,
+					gamepad = UserInputService.GamepadEnabled,
+					preferred = enumName(UserInputService.PreferredInput),
+				}
 			end
-		end
-
-		local width = tonumber(params.width)
-		local height = tonumber(params.height)
-		if width or height then
-			if not width or not height or width < 1 or height < 1 then
-				return { ok = false, error = "Resolution requires positive width and height" }
+			if info == nil then
+				return result
 			end
-		end
-
-		local density = nil
-		if params.pixelDensity ~= nil then
-			density = tonumber(params.pixelDensity)
-			if not density or density <= 0 then
-				return { ok = false, error = "Pixel density must be greater than zero" }
+			local shown = shownAxis(viewport)
+			result.orientation = if axis(configured.orientation) == shown then configured.orientation else shown
+			result.scalingMode = configured.scalingMode
+			result.device = { id = info.id, name = info.name, form = info.form }
+			if params.details == true then
+				result.device = info
+				result.resolution = {
+					width = if shown == "Portrait" then configured.height else configured.width,
+					height = if shown == "Portrait" then configured.width else configured.height,
+				}
+				result.effectivePixelDensity = configured.pixelDensity
 			end
-		end
-
-		if not selectedDevice and not orientation and not scalingMode and not width and not density then
-			return { ok = false, error = "Set requires a device or configuration option" }
-		end
-
-		local simulationBefore = status()
-		local readyAtBefore = deviceSimulatorReadyAt
-		local configurationBefore = nil
-		if simulationBefore.simulating then
-			local okConfig, deviceId, resolution, previousOrientation, previousScalingMode, previousDensity = pcall(
-				function()
-					return service:GetDeviceAsync(),
-						service:GetResolutionAsync(),
-						service:GetOrientationAsync(),
-						service:GetScalingModeAsync(),
-						service:GetPixelDensityAsync()
-				end
-			)
-			if not okConfig then
-				return { ok = false, error = tostring(deviceId) }
+			local lock, owner = screenLock()
+			local locked, wanted = axis(lock), axis(configured.orientation)
+			if locked and wanted and locked ~= wanted and not (isClient and shown == wanted) then
+				result.orientationNote =
+					`The game locks the screen to {string.lower(locked)} ({owner}.ScreenOrientation is {enumName(lock)}), so {string.lower(wanted)} has no effect in Play`
 			end
-			configurationBefore = {
-				deviceId = deviceId,
-				resolution = resolution,
-				orientation = previousOrientation,
-				scalingMode = previousScalingMode,
-				pixelDensity = previousDensity,
-			}
-		end
-		local changed = {}
-		local okApply, resultOrError = xpcall(function()
-			if selectedDevice ~= nil then
-				assertDeviceActive()
-				service:SetDeviceAsync(selectedDevice.id)
-				assertDeviceActive()
-				changed[#changed + 1] = "device"
-			end
-			if orientation ~= nil then
-				assertDeviceActive()
-				service:SetOrientationAsync(orientation)
-				assertDeviceActive()
-				changed[#changed + 1] = "orientation"
-			end
-			if scalingMode ~= nil then
-				assertDeviceActive()
-				service:SetScalingModeAsync(scalingMode)
-				assertDeviceActive()
-				changed[#changed + 1] = "scalingMode"
-			end
-			if width then
-				assertDeviceActive()
-				service:SetResolutionAsync(math.floor(width), math.floor(height))
-				assertDeviceActive()
-				changed[#changed + 1] = "resolution"
-			end
-			if density then
-				assertDeviceActive()
-				service:SetPixelDensityAsync(density)
-				assertDeviceActive()
-				changed[#changed + 1] = "pixelDensity"
-			end
-
-			local wantsPortrait = orientation == Enum.ScreenOrientation.Portrait
-			local wantsLandscape = orientation == Enum.ScreenOrientation.LandscapeLeft
-				or orientation == Enum.ScreenOrientation.LandscapeRight
-				or orientation == Enum.ScreenOrientation.LandscapeSensor
-			if wantsPortrait or wantsLandscape then
-				local deadline = os.clock() + 1
-				while os.clock() < deadline do
-					local camera = workspace.CurrentCamera
-					local viewport = if camera ~= nil then camera.ViewportSize else Vector2.new(0, 0)
-					if
-						(wantsPortrait and viewport.Y >= viewport.X) or (wantsLandscape and viewport.X >= viewport.Y)
-					then
-						break
-					end
-					RunService.Heartbeat:Wait()
-					assertDeviceActive()
-				end
-			end
-			deviceSimulatorReadyAt = os.clock() + 4
-
-			local result = status()
-			assertDeviceActive()
-			result.action = "set"
-			result.changed = changed
 			return result
-		end, debug.traceback)
-		if okApply then
-			return resultOrError
 		end
 
-		assertDeviceActive()
-		local okRestore, restoreError = pcall(function()
-			if configurationBefore == nil then
-				if selectedDevice ~= nil then
-					service:StopSimulationAsync()
-				end
-			else
-				service:SetDeviceAsync(configurationBefore.deviceId)
-				service:SetOrientationAsync(configurationBefore.orientation)
-				service:SetScalingModeAsync(configurationBefore.scalingMode)
-				service:SetResolutionAsync(configurationBefore.resolution.X, configurationBefore.resolution.Y)
-				service:SetPixelDensityAsync(configurationBefore.pixelDensity)
+		if action == "status" or action == "capture-status" then
+			local configured, info = configuration()
+			if action == "status" then
+				settleViewport(configured, configured, viewportSize(), 1)
 			end
-		end)
-		assertDeviceActive()
-		deviceSimulatorReadyAt = readyAtBefore
-		status()
-		if not okRestore then
-			error(tostring(resultOrError) .. "; device simulator rollback failed: " .. tostring(restoreError), 0)
+			local result = report(configured, info)
+			if action == "status" and not playRunning then
+				local fields = {}
+				local available, emulator = pcall(function()
+					return game:FindService("PlayerEmulatorService")
+				end)
+				if available and emulator then
+					for _, name in { "PlayerEmulationEnabled", "EmulatedCountryCode", "EmulatedGameLocale", "PrerollAdEnabled" } do
+						local readable, value = pcall(function()
+							return emulator[name]
+						end)
+						if readable then
+							fields[name] = value
+						end
+					end
+				end
+				result.playerEmulator = {
+					settings = fields,
+					prerollReadable = fields.PrerollAdEnabled ~= nil,
+					prerollWritable = false,
+					next = "In Studio's Player Emulator, enable Show Preroll Ad. Run rbx test --client-until 'game:IsLoaded()' to repeat the join check.",
+				}
+			end
+			return result
+		elseif action == "list" then
+			local devices = listDevices()
+			if params.details == true then
+				return { ok = true, action = action, count = #devices, devices = devices }
+			end
+			local names = {}
+			for _, device in devices do
+				names[device.form] = names[device.form] or {}
+				table.insert(names[device.form], device.name)
+			end
+			return { ok = true, action = action, count = #devices, devices = names }
+		elseif action == "restore" then
+			local session = deviceSession
+			if session then
+				apply(session.restore)
+				if deviceSession == session then
+					deviceSession = nil
+				end
+			end
+			return { ok = true, action = action, simulating = configuration().action == "set" }
+		elseif action ~= "set" and action ~= "stop" then
+			error(`Unknown device action '{action}'`, 0)
 		end
-		error(resultOrError, 0)
+
+		local target, deviceNote = { action = action }, nil
+		if action == "set" then
+			if params.device ~= nil then
+				local device, note = resolveDevice(params.device)
+				target.device, deviceNote = device.id, note
+			end
+			target.orientation = orientation and orientation.Name
+			target.scalingMode = scalingMode and scalingMode.Name
+			target.width, target.height = params.width, params.height
+			target.pixelDensity = params.pixelDensity
+			assert(
+				target.device or orientation or scalingMode or target.width or target.pixelDensity,
+				"Set requires a device or configuration option"
+			)
+		end
+		local before = configuration()
+		local size = viewportSize()
+		local pendingSession = deviceSession
+		if not isClient then
+			deviceSession = if params.session == true then pendingSession or { restore = before } else nil
+		end
+		local applied, problem = pcall(apply, target)
+		if not applied then
+			assertDeviceActive()
+			local restored, restoreProblem = pcall(apply, before)
+			if not restored then
+				error(`{problem}; device simulator rollback failed: {restoreProblem}`, 0)
+			end
+			deviceSession = pendingSession
+			error(problem, 0)
+		end
+		local after, info = configuration()
+		if deviceSession then
+			deviceSession.current = after
+		else
+			settleViewport(before, after, size, 2)
+		end
+		local result = report(after, info)
+		if orientation and not after.orientation then
+			local fixed = `{info.name} does not rotate`
+			deviceNote = if deviceNote then `{deviceNote}. {fixed}` else fixed
+		end
+		result.deviceNote = deviceNote
+		if action == "stop" then
+			result.alreadyStopped = before.action == "stop"
+		end
+		result.configuration = after
+		return result
 	end
 
-	function api.deviceSimulator(params)
+	local function simulateDevice(params, assertOwned)
 		-- Studio's device service can leave an Async call suspended indefinitely.
-		-- Reply before the bridge's two-second timeout and retire the worker so
-		-- it cannot resume the remaining setters or rollback after a later call.
-		local deadline = os.clock() + 1.5
-		local operationGeneration = cancellationGeneration
-		assertOperationOwnership(operationGeneration)
+		-- Reply before the bridge gives up and retire the worker so it cannot
+		-- resume the remaining setters or rollback after a later call.
+		local limit = if params.action == "set" or params.action == "stop" or params.action == "restore" then 5 else 1.5
+		local deadline = os.clock() + limit
+		assertOwned()
 		local result = nil
 		local finishedAt = nil
-		local requestThread = coroutine.running()
 		local operation = { cancelled = false }
 		task.spawn(function()
-			result = table.pack(pcall(runDeviceSimulator, params, requestThread, operation))
+			result = table.pack(pcall(runDeviceSimulator, params, operation, assertOwned))
 			finishedAt = os.clock()
 		end)
 		local cancellationError = nil
 		while result == nil and os.clock() < deadline do
 			RunService.Heartbeat:Wait()
-			local owned, message = pcall(assertOperationOwnership, operationGeneration)
+			local owned, message = pcall(assertOwned)
 			if not owned then
 				cancellationError = tostring(message)
 				break
@@ -4794,10 +4779,9 @@ updateMouse()
 			-- cancelled flag already turns its late return into a no-op.
 			operation.cancelled = true
 			deviceSimulatorReadyAt = 0
-			deviceSimulatorStatusCache = nil
 			return {
 				ok = false,
-				error = cancellationError or "Studio device simulation timed out after 1.5s; its state may have changed",
+				error = cancellationError or `Studio device simulation timed out after {limit}s; its state may have changed`,
 				timedOut = cancellationError == nil,
 			}
 		end
@@ -4806,6 +4790,14 @@ updateMouse()
 			return { ok = false, error = tostring(result[2]) }
 		end
 		return result[2]
+	end
+
+	function api.deviceSimulator(params)
+		local operationGeneration = cancellationGeneration
+		local requestThread = coroutine.running()
+		return simulateDevice(params, function()
+			assertOperationOwnership(operationGeneration, nil, requestThread)
+		end)
 	end
 
 	function api.executeLuau(params)
@@ -5218,6 +5210,25 @@ updateMouse()
 		playSession.ownerRuntimeId = nil
 	end
 
+	local function endDeviceSession()
+		local session = deviceSession
+		if session == nil or session.ended then
+			return
+		end
+		session.ended = true
+		task.spawn(function()
+			repeat
+				task.wait(DEVICE_RESTORE_DELAY_SECONDS)
+			until not api.isPlayModeRunning()
+			if deviceSession == session then
+				simulateDevice({ action = "restore" }, function() end)
+			end
+			if deviceSession == session then
+				deviceSession = nil
+			end
+		end)
+	end
+
 	local function markPlayStopped()
 		playSession.active = false
 		playSession.starting = false
@@ -5225,6 +5236,7 @@ updateMouse()
 		playSession.lastStoppedAt = os.clock()
 		playSession.endedLaunchNonce = playSession.launchNonce or playSession.endedLaunchNonce
 		releasePlayOwnership()
+		endDeviceSession()
 	end
 
 	local function matchingOwnedPlayLaunch(ownerGeneration): boolean
@@ -5244,11 +5256,13 @@ updateMouse()
 			action = action,
 			running = running,
 			starting = playSession.starting,
+			restoringDevice = deviceSession and deviceSession.ended,
 			-- The daemon tells a start Studio ignored (the call returned or never
 			-- showed the test) from one that is still coming up.
 			engineRunning = engineRunning,
 			engineStarted = playSession.engineStarted,
 			executing = playSession.executionPending,
+			sessionDevice = deviceSession and deviceSession.current,
 			mode = playSession.mode,
 			players = playSession.players,
 			launchNonce = playSession.launchNonce,
@@ -5586,6 +5600,7 @@ updateMouse()
 			playSession.starting = false
 			releasePlayOwnership()
 		end
+		endDeviceSession()
 	end
 
 	return api

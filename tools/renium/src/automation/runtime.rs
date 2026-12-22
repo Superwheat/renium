@@ -42,7 +42,7 @@ use crate::studio::automation::{
     compact_live_status, condition_client, editor_review_decision_result, execute_luau_result,
     get_console_output_result, goto_result, input_result, kill_orphans_result, orphan_summaries,
     press_result, record_end_result, record_start_result, shot_result, start_stop_play_result,
-    studio_change_state_result, studio_device_result, type_result, ui_result, wait_until_result,
+    studio_change_state_result, type_result, ui_result, wait_until_result,
 };
 use crate::studio::bridge::{
     BridgeRequestLease, BridgeServer, BridgeTarget, RequestEditRuntime, RequestGateGuard,
@@ -2544,7 +2544,7 @@ fn automation_dispatch_operation(
         }
         op::DEVICE => {
             wait_for_play_target(bridge, bridge_wait_seconds, BridgeTarget::Edit)?;
-            studio_device_result(&studio_args::device(parameters)?, bridge)
+            crate::studio::automation::device::result(&studio_args::device(parameters)?, bridge)
         }
         op::NETWORK_SIMULATION => {
             crate::studio::automation::network::result(parameters, bridge, bridge_wait_seconds)

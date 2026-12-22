@@ -2362,19 +2362,6 @@ impl BridgeServer {
         *self.desired_device_request.lock_recover() = request;
     }
 
-    pub(crate) fn merge_desired_device_request(&self, request: Value) {
-        let mut desired = self.desired_device_request.lock_recover();
-        let (Some(current), Some(update)) = (desired.as_object_mut(), request.as_object()) else {
-            *desired = request;
-            return;
-        };
-        if current.get("action").and_then(Value::as_str) != Some("set") {
-            *desired = request;
-            return;
-        }
-        current.extend(update.clone());
-    }
-
     pub(crate) fn performance_profile_command(&self, parameters: &Value) -> Result<Value> {
         let manager = self
             .performance_manager

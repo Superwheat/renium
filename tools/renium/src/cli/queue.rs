@@ -61,9 +61,12 @@ pub(crate) fn step_kind(args: &[String]) -> StepKind {
         | Commands::WaitUntil(_)
         | Commands::Shot(_)
         | Commands::PerformanceMonitor(_) => (false, Look),
-        Commands::StudioDevice(args) => {
-            (matches!(args.action.as_str(), "status" | "list"), Session)
-        }
+        Commands::StudioDevice(args) => (
+            args.result.is_none()
+                && args.shot.is_none()
+                && matches!(args.action.as_str(), "status" | "list"),
+            Session,
+        ),
         Commands::StudioAudio(args) => {
             (args.action == crate::studio::audio::Action::Status, Session)
         }

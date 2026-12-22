@@ -1484,16 +1484,16 @@ def stop_recording_behind_an_edit_holder(ctx: Context):
 # ---------------------------------------------------------------- device, network, render quality
 
 
-def device_simulator_edit_only(ctx: Context):
+def device_simulator(ctx: Context):
     """PLAY-110: dev list, set with orientation and scaling, status; the simulation is reapplied after a
-    save and reopen; dev stop twice reports alreadyStopped the second time; dev is refused during Play."""
+    save and reopen; dev stop twice reports alreadyStopped the second time; dev set switches the running
+    client, measures several devices in one call, and Studio's own device is back after Play."""
     ctx.open_studio()
     try:
         listing = ctx.rbx("dev", "list", timeout=120)
         ctx.expect((listing.get("count") or 0) > 0 and listing.get("devices"), f"dev list: {str(listing.json)[:300]}")
         chosen = ctx.rbx("dev", "set", "iPhone 16 Pro", "--orientation", "portrait", "--scaling", "fit", timeout=120)
-        ctx.expect(chosen.pointer("/device/name") == "iPhone 16 Pro" and "device" in (chosen.get("changed") or []), f"dev set: {chosen.json}")
-        ctx.expect(chosen.get("orientation") is not None or chosen.pointer("/device/orientation") is not None, f"orientation in dev set: {chosen.json}")
+        ctx.expect(chosen.pointer("/device/name") == "iPhone 16 Pro" and chosen.get("orientation") == "Portrait", f"dev set: {chosen.json}")
         status = ctx.rbx("dev", "status", timeout=60)
         ctx.expect(status.get("simulating") is True and status.pointer("/device/id") == "iphone_16_pro", f"dev status: {status.json}")
         ctx.close_studio()
@@ -1501,21 +1501,27 @@ def device_simulator_edit_only(ctx: Context):
         reopened = _poll(ctx, lambda: (lambda r: r if r.pointer("/device/id") == "iphone_16_pro" else None)(ctx.rbx("dev", "status", ok=None, timeout=60)), 20, 1)
         ctx.expect(reopened and reopened.get("simulating") is True, f"dev status after reopen: {reopened and reopened.json}")
         stopped = ctx.rbx("dev", "stop", timeout=120)
-        ctx.expect(stopped.get("stopped") is True and stopped.get("alreadyStopped") is False, f"dev stop: {stopped.json}")
+        ctx.expect(stopped.get("simulating") is False and stopped.get("alreadyStopped") is False, f"dev stop: {stopped.json}")
         again = ctx.rbx("dev", "stop", timeout=120)
         ctx.expect(again.get("alreadyStopped") is True, f"second dev stop: {again.json}")
         _play(ctx)
         try:
-            ctx.expect_in("Device simulation requires Edit mode", ctx.rbx("dev", "status", ok=False, timeout=60).error, "dev during Play")
+            size = "local s = workspace.CurrentCamera.ViewportSize return { s.X, s.Y }"
+            swept = ctx.rbx("dev", "set", "iPhone 7", "Samsung Galaxy A06", "--result", size, timeout=120)
+            for entry in swept.get("devices") or [{}, {}]:
+                viewport = entry.get("viewport") or {}
+                ctx.expect(entry.get("result") == [viewport.get("width"), viewport.get("height")] and "touch" in entry, f"dev set of two devices in Play: {entry}")
+            ctx.expect(ctx.rbx("dev", "status", timeout=60).pointer("/device/name") == "Samsung Galaxy A06", "dev status in Play")
         finally:
             _stop(ctx)
+        ctx.expect(ctx.rbx("dev", "status", timeout=60).get("simulating") is False, "Studio's own device after Play")
     finally:
         ctx.rbx("dev", "stop", ok=None, timeout=120)
 
 
 def device_errors(ctx: Context):
-    """PLAY-111: unknown and ambiguous devices, bad resolutions and densities are refused; during Play
-    dev status is refused while dev list still answers."""
+    """PLAY-111: unknown and ambiguous devices, bad resolutions and densities are refused; dev list
+    answers during Play."""
     ctx.open_studio()
     try:
         cases = [
@@ -1529,7 +1535,6 @@ def device_errors(ctx: Context):
             ctx.expect_in(needle, ctx.rbx("dev", *args, ok=False, timeout=60).error, f"dev {' '.join(args)}")
         _play(ctx)
         try:
-            ctx.expect_in("Device simulation requires Edit mode", ctx.rbx("dev", "status", ok=False, timeout=60).error, "dev status during Play")
             ctx.expect(ctx.rbx("dev", "list", timeout=60).ok, "dev list during Play")
         finally:
             _stop(ctx)
@@ -2001,7 +2006,7 @@ SCENARIOS = [
     Scenario("PLAY-105", "recording conflicts and validation", "small", recording_conflicts_and_validation, platforms=("nt",)),
     Scenario("PLAY-106", "stop a recording behind an Edit holder (D11)", "small", stop_recording_behind_an_edit_holder, platforms=("nt",)),
     Scenario("PLAY-107", "unfocused recording keeps its frame rate", "small", recording_keeps_its_rate_unfocused, platforms=("nt",), long=True),
-    Scenario("PLAY-110", "device simulator", "small", device_simulator_edit_only, exclusive=True),
+    Scenario("PLAY-110", "device simulator", "small", device_simulator, exclusive=True),
     Scenario("PLAY-111", "device errors", "small", device_errors, exclusive=True),
     Scenario("PLAY-112", "network simulation settings", "small", network_simulation_settings, exclusive=True),
     Scenario("PLAY-113", "network validation", "small", network_validation, exclusive=True),

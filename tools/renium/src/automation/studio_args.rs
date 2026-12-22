@@ -209,8 +209,12 @@ pub(super) fn play(operation: u16, parameters: &Value) -> Result<StartStopPlayAr
         stop_after: false,
         errors: false,
         device: string(object, "device"),
-        orientation: None,
-        scaling_mode: None,
+        orientation: string(object, "orientation"),
+        scaling_mode: string(object, "scalingMode"),
+        session_device: object
+            .get("sessionDevice")
+            .filter(|device| device.is_object())
+            .cloned(),
         no_ready: boolean(object, "noReady")?,
         kill_orphans: false,
         push: None,
@@ -271,7 +275,10 @@ pub(super) fn device(parameters: &Value) -> Result<StudioDeviceArgs> {
     let object = object(parameters)?;
     Ok(StudioDeviceArgs {
         action: string(object, "action").unwrap_or_else(|| "status".to_string()),
-        device: string(object, "device"),
+        devices: string(object, "device").into_iter().collect(),
+        player: string(object, "player"),
+        result: None,
+        shot: None,
         orientation: string(object, "orientation"),
         scaling_mode: string(object, "scalingMode"),
         resolution: string(object, "resolution"),

@@ -534,7 +534,7 @@ pub(super) enum Commands {
         name = "dev",
         alias = "device",
         alias = "studio-device",
-        about = "Control Studio's built-in device simulator"
+        about = "Simulate phones, tablets and other screens in Edit or your running Play test, one or several in turn"
     )]
     StudioDevice(StudioDeviceArgs),
     #[command(
@@ -1712,12 +1712,32 @@ pub(super) struct LuauRunnerArgs {
 
 #[derive(Parser)]
 pub(super) struct StudioDeviceArgs {
-    #[arg(help = "list, set, status or stop", default_value = "status",
-        value_parser = ["list", "status", "set", "stop"]
+    #[arg(
+        help = "list, status, set, or off to end the simulation (stop, none, clear and reset do too)",
+        default_value = "status",
+        value_parser = crate::studio::automation::device::parse_action
     )]
     pub(super) action: String,
-    #[arg(help = "Catalog name or stable device id")]
-    pub(super) device: Option<String>,
+    #[arg(
+        help = "With set: device names or ids. Several run in turn, the last one stays; off is Studio without a device",
+        value_name = "DEVICE"
+    )]
+    pub(super) devices: Vec<String>,
+    #[arg(short, long, help = "Play client name or index")]
+    pub(super) player: Option<String>,
+    #[arg(
+        help = "Evaluate this Luau expression/chunk on the client (in Edit without Play) once each device's screen settled",
+        long,
+        value_name = "LUAU",
+        allow_hyphen_values = true
+    )]
+    pub(super) result: Option<String>,
+    #[arg(
+        help = "Capture each device to FILE; with several devices FILE gets the device name appended",
+        long,
+        value_name = "FILE"
+    )]
+    pub(super) shot: Option<PathBuf>,
     #[arg(
         long,
         help = "portrait, landscape, landscape-left, landscape-right, landscape-sensor, or sensor"
@@ -2103,7 +2123,7 @@ pub(super) struct StartStopPlayArgs {
     )]
     pub(super) errors: bool,
     #[arg(
-        help = "Set Studio device simulation before starting Play (use 'off' or 'stop' to clear)",
+        help = "Simulate this device for the session (off for none); a running test of yours switches live. Studio's own setting returns when Play ends",
         long,
         value_name = "DEVICE",
         conflicts_with_all = ["stop", "add_players", "leave", "kill_orphans"]
@@ -2144,6 +2164,8 @@ pub(super) struct StartStopPlayArgs {
     pub(super) shot: Option<Option<PathBuf>>,
     #[arg(skip)]
     pub(super) stop_on_failure: bool,
+    #[arg(skip)]
+    pub(super) session_device: Option<serde_json::Value>,
 }
 
 #[derive(Default, clap::Args)]
@@ -2258,7 +2280,7 @@ pub(super) struct TestPlayArgs {
     #[arg(help = "Return the last N console entries", long, value_name = "N")]
     pub(super) console: Option<u64>,
     #[arg(
-        help = "Set Studio device simulation before starting Play",
+        help = "Simulate this device for the test (off for none); Studio's own setting returns afterwards",
         long,
         value_name = "DEVICE"
     )]
@@ -2307,6 +2329,7 @@ impl TestPlayArgs {
             push: self.push,
             shot: self.shot,
             stop_on_failure: !self.keep_open,
+            session_device: None,
         }
     }
 }

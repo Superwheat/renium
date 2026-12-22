@@ -140,7 +140,7 @@ pub(super) const COMMAND_EXAMPLES: &[(&str, &str)] = &[
     ),
     (
         "dev",
-        "Examples:\n  rbx dev set \"iPhone 16 Pro\"\n  rbx play -r --device \"iPhone 16 Pro\" --orientation landscape\n  rbx play -r --device off",
+        "Examples:\n  rbx dev set \"iPhone 16 Pro\"\n  rbx dev set \"iPhone 7\" \"Samsung Galaxy A06\" off --shot shop.png --result \"game.Players.LocalPlayer.PlayerGui.Shop.Panel.AbsoluteSize\"\n  rbx dev off\n  rbx play -s --device \"iPhone 16 Pro\" --orientation landscape",
     ),
     (
         "pf",

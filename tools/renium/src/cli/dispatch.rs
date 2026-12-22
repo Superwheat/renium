@@ -41,8 +41,7 @@ use crate::studio::automation::{
     editor_review_decision_command, execute_luau_command, get_console_output_command, goto_command,
     list_clients_command, package_action_command, press_command, record_end_command,
     record_start_command, shot_command, start_stop_play_command, studio_change_state_command,
-    studio_change_state_operation_command, studio_device_command, type_command, ui_command,
-    wait_until_command,
+    studio_change_state_operation_command, type_command, ui_command, wait_until_command,
 };
 
 pub(crate) fn dispatch(command: Commands, project: Option<&Path>) -> Result<()> {
@@ -104,7 +103,7 @@ pub(crate) fn dispatch(command: Commands, project: Option<&Path>) -> Result<()> 
         Commands::GetConsoleOutput(args) => get_console_output_command(args),
         Commands::ExecuteLuau(args) => execute_luau_command(args),
         Commands::ExecuteClientLuau(args) => execute_luau_command(args.into_luau_args()?),
-        Commands::StudioDevice(args) => studio_device_command(args),
+        Commands::StudioDevice(args) => crate::studio::automation::device::command(args),
         Commands::NetworkSimulation(args) => crate::studio::automation::network::command(args),
         Commands::RenderQuality(args) => crate::studio::automation::render_quality::command(args),
         Commands::PropertyAccess(args) => crate::studio::automation::property_access::command(args),

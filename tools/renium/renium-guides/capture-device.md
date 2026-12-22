@@ -72,20 +72,27 @@ Review images stay out of the project too, also for a video you named; `-o IMAGE
 
 ```powershell
 rbx dev list
-rbx dev set "iPhone 16 Pro" --orientation portrait --scaling fit
-rbx dev stop
+rbx dev set "iPhone 16 Pro" --orientation portrait
+rbx dev set "iPhone 7" "Samsung Galaxy A06" "iPad 10th Generation" --shot shop.png --result 'game.Players.LocalPlayer.PlayerGui.Shop.Panel.AbsoluteSize'
+rbx dev off
 ```
 
-Use this for mobile layout, resolution, or safe areas. `dev set` and `dev stop` need Edit, not Play.
-`dev set` returns the state; use `dev status` later and `--details` only for native dimensions/density. From Edit or your own running test, `play -r --device "iPhone 16 Pro" --orientation portrait --scaling fit` changes the device and starts Play in one step. Use `play -r --device off` to clear it.
+Use this for mobile layout, resolution, or safe areas. In your own running test `dev set` switches the client in place: the open screen and the game state stay. Without Play it changes the Edit view until `dev off`. A session someone started in Studio keeps its device.
+
+Several names run in turn. `--result` and `--shot` read and capture each one (`shop-iphone-7.png`), `off` in the list is Studio without a device, and the last one stays. One entry per device comes back in `devices`.
+
+The reply has the client's real `viewport` and `orientation`, and `inputCapabilities` (`touch` with several devices). `orientationNote` says that the game locks the orientation, `deviceNote` which device stands in for a known one this Studio lacks. `--details` on one device adds native dimensions and density.
+
+`play -s --device NAME` and `test --device NAME` start on a device. Restart with `play -r --device NAME` only when the game reads the input type at startup; a plain `play -r` keeps the session's device. Studio's own device setting returns when Play ends.
+
 Resource limits are separate: see the performance guide.
 
 ## Capture a specific GUI
 
-`rbx sc --preview StarterGui.Menu --preview-set Panel.Visible=true --preview-set Panel.Title.Text=Demo` makes an Edit-only clone, disables executable content, captures and removes it. Overrides apply to the clone. The answer reports whether persistent instances were touched. `rbx sc -p 1 --crop Menu.Panel --annotate Menu.Panel.Play --wait-assets 5` reports viewport, inset, capture dimensions, scale, GUI bounds, click points and visible image readiness. `--wait-assets` without a number waits up to five seconds. A bounded wait still captures if images fail or remain pending. Only stop or restart your own session for previews or device changes. Otherwise wait or use `rbx l --edit` for inspection. A verified viewport can be reused while its owner and layout match.
+`rbx sc --preview StarterGui.Menu --preview-set Panel.Visible=true --preview-set Panel.Title.Text=Demo` makes an Edit-only clone, disables executable content, captures and removes it. Overrides apply to the clone. The answer reports whether persistent instances were touched. `rbx sc -p 1 --crop Menu.Panel --annotate Menu.Panel.Play --wait-assets 5` reports viewport, inset, capture dimensions, scale, GUI bounds, click points and visible image readiness. `--wait-assets` without a number waits up to five seconds. A bounded wait still captures if images fail or remain pending. Only stop or restart your own session for previews. Otherwise wait or use `rbx l --edit` for inspection. A verified viewport can be reused while its owner and layout match.
 
 MCP includes the `re` overview and `rf FILE --frames 1,4,8` or `rf FILE --at-ms 0,100,250` image. Up to 12 frames fit a sheet. A large image returns a size notice and its file path. `audio status --global` before playback is a successful empty status. `re` reports audio signal, peak, RMS and audible duration alongside track status.
 
-After `play -s --device NAME` inspect `inputCapabilities`. Touch and keyboard may both be enabled. Label any test override as a fixture. For preroll support check `rbx dev status`, use Show Preroll Ad in Studio's Player Emulator when needed, then run `rbx test --client-until 'game:IsLoaded()'` to repeat the join. A loaded game alone does not establish that an ad played.
+After `play -s --device NAME` inspect `device.inputCapabilities`. Touch and keyboard may both be enabled. Label any test override as a fixture. For preroll support check `rbx dev status`, use Show Preroll Ad in Studio's Player Emulator when needed, then run `rbx test --client-until 'game:IsLoaded()'` to repeat the join. A loaded game alone does not establish that an ad played.
 
 In MCP batches schedule `gfx restore` with the same place and player after the capture. An ordinary `gfx restore` restores the original settings across calls. `gfx restore` and `re` still run after a failed step, and the restore then checks the runtime and setting ownership. A recording without its `re` stays active; cancelling the call ends it. `re ID` always targets the ID you specify.
