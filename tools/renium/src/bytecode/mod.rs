@@ -16,7 +16,7 @@ pub(crate) mod edit;
 pub(crate) mod explorer;
 pub(crate) mod query;
 pub(crate) mod references;
-mod tree_text;
+pub(crate) mod tree_text;
 mod value_text;
 
 use crate::app::output::{OutputMode, ReportedFailure, print_json_output};
@@ -35,8 +35,8 @@ use crate::bytecode::query::{
 use crate::cli::{
     BytecodeApplyPropertyBatchArgs, BytecodeFileArgs, BytecodeGetPropertyArgs,
     BytecodeInstanceSelectorArgs, BytecodeSetPropertyArgs, BytecodeSetSourceArgs,
-    FIND_DEFAULT_FIELDS, FindArgs, HighLevelTargetArgs, InspectArgs, ProjectSourceArgs,
-    TREE_DEFAULT_FIELDS, TreeArgs,
+    FIND_DEFAULT_FIELDS, FindArgs, HighLevelTargetArgs, INSPECT_DEFAULT_FIELDS, InspectArgs,
+    ProjectSourceArgs, TREE_DEFAULT_FIELDS, TreeArgs, UiArgs,
 };
 use crate::daemon::is_process_alive;
 use crate::editor::document::is_protected_engine_container;
@@ -1539,11 +1539,16 @@ fn high_level_visible_tree(
     children_by_parent: &[Vec<usize>],
     root_index: usize,
     depth: usize,
+    limit: usize,
+    opens: impl Fn(usize) -> bool,
 ) -> HashSet<usize> {
     let mut visible = HashSet::new();
     let mut queue = VecDeque::from([(root_index, 0usize)]);
-    while let Some((index, current_depth)) = queue.pop_front() {
-        if !visible.insert(index) || current_depth >= depth {
+    while visible.len() < limit
+        && let Some((index, current_depth)) = queue.pop_front()
+    {
+        if !visible.insert(index) || current_depth >= depth || (current_depth > 0 && !opens(index))
+        {
             continue;
         }
         if let Some(children) = children_by_parent.get(index) {
@@ -1736,6 +1741,8 @@ fn find_service(
                     &ctx.children_by_parent,
                     root_index,
                     usize::MAX,
+                    usize::MAX,
+                    |_| true,
                 )),
                 HighLevelTargetResolution::Ambiguous(indices) => {
                     return high_level_print_ambiguity(&mut ctx, mode, &indices, args.pretty);
@@ -1745,7 +1752,13 @@ fn find_service(
         None => scope_parent
             .map(|raw| {
                 query::resolve_document_id_or_target(&ctx.document, raw).map(|root_index| {
-                    high_level_visible_tree(&ctx.children_by_parent, root_index, usize::MAX)
+                    high_level_visible_tree(
+                        &ctx.children_by_parent,
+                        root_index,
+                        usize::MAX,
+                        usize::MAX,
+                        |_| true,
+                    )
                 })
             })
             .transpose()?,
@@ -1882,12 +1895,17 @@ pub(super) fn tree_command(args: TreeArgs) -> Result<()> {
             return high_level_print_ambiguity(&mut ctx, mode, &indices, args.pretty);
         }
     };
-    let visible_indices = high_level_visible_tree(&ctx.children_by_parent, root_index, args.depth);
+    let of_ui = fields.as_ref().is_some_and(|fields| fields.contains("ui"));
+    let visible_indices = high_level_visible_tree(
+        &ctx.children_by_parent,
+        root_index,
+        args.depth,
+        args.limit.unwrap_or(usize::MAX),
+        |index| !of_ui || ctx.document.instances[index].class_name != "ViewportFrame",
+    );
     let node_indices = (0..ctx.document.instances.len())
         .filter(|index| visible_indices.contains(index))
-        .take(args.limit.unwrap_or(usize::MAX))
         .collect::<Vec<_>>();
-    let visible_indices = node_indices.iter().copied().collect::<HashSet<_>>();
     // The text tree shows names, classes and children alone.
     if args.fields != TREE_DEFAULT_FIELDS {
         ctx.fill(&node_indices)?;
@@ -1910,6 +1928,9 @@ pub(super) fn tree_command(args: TreeArgs) -> Result<()> {
                 &row_fields,
             )
         );
+        if args.limit == Some(node_indices.len()) {
+            println!("{}", tree_text::limit_note(node_indices.len()));
+        }
         return Ok(());
     }
     ctx.fill(&node_indices)?;
@@ -1935,6 +1956,34 @@ pub(super) fn tree_command(args: TreeArgs) -> Result<()> {
     print_json_output(&Value::Object(response), args.pretty)
 }
 
+pub(crate) fn stored_ui_command(args: UiArgs) -> Result<()> {
+    let in_starter_gui = args.target.first().is_some_and(|target| {
+        let service = target.split(['.', '/', '\\']).next().unwrap_or_default();
+        !project_knows_service(&args.project.project_root, &args.project.src_root, service)
+    });
+    let mut words = args.target.into_iter();
+    tree_command(TreeArgs {
+        target: HighLevelTargetArgs {
+            service: in_starter_gui.then(|| "StarterGui".to_string()),
+            service_or_target: words.next(),
+            target: words.next(),
+            ..HighLevelTargetArgs::default()
+        },
+        project: args.project,
+        depth: args.depth,
+        limit: Some(args.limit),
+        output: "compact".to_string(),
+        fields: "tree,ui".to_string(),
+        pretty: false,
+    })
+    .map_err(|error| {
+        if error.is::<ReportedFailure>() {
+            return error;
+        }
+        anyhow::anyhow!("{error:#}; with -p 1 it is read from the running client")
+    })
+}
+
 pub(crate) fn inspect_command(args: InspectArgs) -> Result<()> {
     if let Some(depth) = args.depth {
         if !args.more_targets.is_empty() {
@@ -1950,7 +1999,11 @@ pub(crate) fn inspect_command(args: InspectArgs) -> Result<()> {
             depth,
             limit: None,
             output: args.output,
-            fields: crate::cli::TREE_DEFAULT_FIELDS.to_string(),
+            fields: if args.fields == INSPECT_DEFAULT_FIELDS {
+                TREE_DEFAULT_FIELDS.to_string()
+            } else {
+                format!("tree,{}", args.fields)
+            },
             pretty: args.pretty,
         });
     }

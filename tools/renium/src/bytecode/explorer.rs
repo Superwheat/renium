@@ -37,6 +37,7 @@ use crate::settings::bytecode::blocks::RowReader;
 use crate::settings::bytecode::{
     SETTINGS_BINARY_VERSION, SettingsBytecode, SettingsBytecodeInstance,
 };
+use crate::settings::equivalence::reconciliation_property_value_is_default;
 use crate::settings::instance::{self as instance_api, InstanceQuery};
 use crate::settings::tree::{editor_service_root_index, settings_children_by_parent};
 use crate::snapshot::import::{is_import_stage_name, parse_services};
@@ -81,6 +82,90 @@ pub(crate) fn parse_requested_fields(raw: Option<&str>) -> Option<HashSet<String
     }
     (!fields.is_empty()).then_some(fields)
 }
+
+pub(crate) const UI_PROPERTIES: &[&str] = &[
+    "AlwaysOnTop",
+    "AnchorPoint",
+    "AspectRatio",
+    "AspectType",
+    "AutomaticCanvasSize",
+    "AutomaticSize",
+    "BackgroundColor3",
+    "BackgroundTransparency",
+    "BottomLeftRadius",
+    "BottomRightRadius",
+    "CanvasSize",
+    "CellPadding",
+    "CellSize",
+    "ClipsDescendants",
+    "Color",
+    "DisplayOrder",
+    "DominantAxis",
+    "Enabled",
+    "Face",
+    "FillDirection",
+    "FillDirectionMaxCells",
+    "FlexMode",
+    "FontFace",
+    "GroupTransparency",
+    "GrowRatio",
+    "HorizontalAlignment",
+    "HorizontalFlex",
+    "ImageColor3",
+    "ImageContent",
+    "ImageTransparency",
+    "ItemLineAlignment",
+    "LayoutOrder",
+    "LineHeight",
+    "MaxDistance",
+    "MaxSize",
+    "MaxTextSize",
+    "MinSize",
+    "MinTextSize",
+    "Padding",
+    "PaddingBottom",
+    "PaddingLeft",
+    "PaddingRight",
+    "PaddingTop",
+    "PixelsPerStud",
+    "PlaceholderText",
+    "Position",
+    "ResetOnSpawn",
+    "RichText",
+    "Rotation",
+    "Scale",
+    "ScaleType",
+    "ScreenInsets",
+    "ScrollBarThickness",
+    "ScrollingDirection",
+    "ShrinkRatio",
+    "Size",
+    "SizeConstraint",
+    "SizingMode",
+    "SliceCenter",
+    "SortOrder",
+    "StartCorner",
+    "StudsOffset",
+    "Text",
+    "TextColor3",
+    "TextScaled",
+    "TextSize",
+    "TextTransparency",
+    "TextTruncate",
+    "TextWrapped",
+    "TextXAlignment",
+    "TextYAlignment",
+    "Thickness",
+    "TileSize",
+    "TopLeftRadius",
+    "TopRightRadius",
+    "Transparency",
+    "VerticalAlignment",
+    "VerticalFlex",
+    "Visible",
+    "Wraps",
+    "ZIndex",
+];
 
 /// A text form of instance records and what its lines state by themselves.
 #[derive(Clone, Copy, PartialEq)]
@@ -622,7 +707,7 @@ fn filtered_record(
     };
     let mut filtered = record
         .iter()
-        .filter(|(name, _)| {
+        .filter(|(name, value)| {
             if include_all || include_all_key {
                 true
             } else if attribute_record {
@@ -630,6 +715,9 @@ fn filtered_record(
             } else {
                 class_name.is_some_and(|class_name| {
                     requested_property_field_for_class(Some(fields), class_name, name)
+                        || fields.contains("ui")
+                            && UI_PROPERTIES.contains(&name.as_str())
+                            && !reconciliation_property_value_is_default(class_name, name, value)
                 })
             }
         })
@@ -1420,6 +1508,10 @@ impl BytecodeNodeProjection<'_> {
 
     /// The properties of one instance that the mode and the requested fields
     /// show, with references resolved to paths; `None` when none are shown.
+    pub fn shows_all_properties(&self) -> bool {
+        requested_field(self.fields, "properties", node_field_aliases("properties"))
+    }
+
     pub fn properties(&self, index: usize) -> Option<Value> {
         let instance = &self.document.instances[index];
         let mut properties = filtered_record(

@@ -1671,10 +1671,7 @@ mod tests {
             failed: true,
             cancelled: false,
         };
-        assert!(!owned.blocks_after_step(
-            &["ui".into(), "--path".into(), "Shop.Missing".into()],
-            &missing
-        ));
+        assert!(!owned.blocks_after_step(&["ui".into(), "Shop.Missing".into()], &missing));
         assert!(owned.cleanup(&end));
         assert!(owned.blocks_after_step(
             &["inp".into(), "click".into(), "Shop.Missing".into()],

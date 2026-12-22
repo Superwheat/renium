@@ -1,6 +1,6 @@
 # UI and input
 
-Use runtime input only when the requested check needs interaction. For a saved UI property, query the project instead.
+Use runtime input only when the requested check needs interaction. For how a saved UI is laid out, `rbx ui StarterGui.Shop` reads the project files.
 
 ```powershell
 rbx ui -p 1
@@ -35,7 +35,7 @@ rbx inp -p 1 stick L 0,1 wait 500 stick L 0,0
 
 ## Choose a visible target
 
-`rbx ui --path Shop --depth 3 --include visibility,layout,canvas,overlaps,label` includes hidden and noninteractive objects, clipping, display order, grid dimensions, canvas and window sizes, and center overlaps. `--hierarchy` includes the full PlayerGui. Use `Shop.Row[2].Buy` for duplicate names or `Shop::Buy` for one visible control with that label. A failed path lists the resolved parent and nearby ordinal names.
+`rbx ui Shop -p 1` prints that UI of the running client as a tree, hidden and noninteractive instances included: each line has the layout, text and color values that are not the default, then `px=WxH@X,Y` (size and center on the screen) and `offscreen` where the center is off the screen or clipped. The first line ends with `unseen=REASON` where a player cannot see the target. `--depth 3` stops three levels down, `rbx ui PlayerGui` is all of it, and `--include visibility,layout,canvas,overlaps` adds the reason on every line, grid dimensions, canvas and window sizes, and center overlaps. `--output-mode json` returns records with ids, clipping and display order. Use `Shop.Row[2].Buy` for duplicate names or `Shop::Buy` for one visible control with that label. A failed path lists the resolved parent and nearby ordinal names.
 
 `wait-for PATH [5s|300ms]` accepts explicit units. A bare number up to 60 is seconds (`5` and `5.0` both mean five seconds), a larger one is milliseconds, and the maximum is 60 seconds. `wait-any 'Menu.Play|Menu.Resume' 5s` returns the matched path. `wait-clickable Menu.Play 5s` also checks the hit test. `click-if-visible Popup::Close` reports absent and hidden targets in `skipped`, including duplicate matches that are all hidden. Multiple visible matches still need disambiguation. Label clicks wait for motion to settle. `rbx inp move Menu.Play click Menu.Play --failure-shot miss.png` captures failures. Coordinate clicks and moves include `hits` with the top GUI path or false.
 

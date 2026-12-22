@@ -463,6 +463,10 @@ function BridgePluginRuntime.start(context)
 		cancelExpectedEvent = Config.studioChanges.cancelExpectedEvent,
 		studioChangeGeneration = Config.studioChanges.serviceGeneration,
 		describeJournalChange = Config.studioChanges.describeJournalChange,
+		valuesEqual = EditorSyncModule.valuesEqual,
+		serializeValue = function(value)
+			return Config.serializeEditorValue(value)
+		end,
 		assertRequestLeaseActive = function(requestThread)
 			editorSync.assertCurrentRequestLeaseActive(requestThread)
 		end,
