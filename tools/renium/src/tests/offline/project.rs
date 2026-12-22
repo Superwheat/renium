@@ -885,6 +885,75 @@ fn the_project_map_of_an_experience_lists_the_scripts_of_each_place() {
     );
 }
 
+#[test]
+fn the_project_map_says_what_place_it_is_and_where_its_ground_and_spawns_are() {
+    let fx = Fixture::new("project-map-place");
+    let part = |id: &str, name: &str, class: &str, parent, size: [i32; 3], at: [f64; 3]| {
+        let mut part = settings_instance(id, name, class, Some(parent));
+        part.properties.insert(
+            "Size".into(),
+            json!({ "_type": "Vector3", "x": size[0], "y": size[1], "z": size[2] }),
+        );
+        part.properties.insert(
+            "CFrame".into(),
+            json!({ "_type": "CFrame", "components": [at[0], at[1], at[2], 1, 0, 0, 0, 1, 0, 0, 0, 1] }),
+        );
+        part
+    };
+    let workspace = |ground: i32| {
+        settings_document(vec![
+            settings_instance("ws", "Workspace", "Workspace", None),
+            settings_instance("lobby", "Lobby", "Folder", Some(0)),
+            part(
+                "spawn",
+                "Pad",
+                "SpawnLocation",
+                1,
+                [12, 1, 12],
+                [0.0, 0.5, 30.0],
+            ),
+            part(
+                "base",
+                "Baseplate",
+                "Part",
+                0,
+                [ground, 20, ground],
+                [0.0, -10.0, 0.0],
+            ),
+        ])
+    };
+    fx.write_store("Workspace", &workspace(512));
+    let ground = "baseplate 512,20,512 at 0,-10,0; spawn Lobby.Pad 12,1,12 at 0,.5,30\n";
+    assert!(project_map(&fx.root).contains(&format!("- **Place**: {ground}")));
+
+    let mut client = json!({
+        "placeName": "Start.rbxl", "placeId": 20, "gameId": 10,
+        "placeFacts": "streaming on; max players 8",
+    });
+    crate::project::workflows::keep_place_facts(&fx.root, &client).unwrap();
+    let map = project_map(&fx.root);
+    assert!(
+        map.contains(&format!(
+            "- **Place**: Start.rbxl, a local file with place 20 of universe 10; streaming on; max players 8; {ground}"
+        )),
+        "{map}"
+    );
+    client["placeName"] = json!("Obby");
+    crate::project::workflows::keep_place_facts(&fx.root, &client).unwrap();
+    fx.write_store("Workspace", &workspace(64));
+    fs::write(fx.root.join("RENIUM/start.luau"), "workspace.Ready\n").unwrap();
+    let map = project_map(&fx.root);
+    assert!(
+        map.contains("Obby, published, place 20 of universe 10;"),
+        "{map}"
+    );
+    assert!(map.contains("baseplate 64,20,64"), "{map}");
+    assert!(
+        map.contains("- **Start condition** (RENIUM/start.luau): every start and test waits for `workspace.Ready`\n"),
+        "{map}"
+    );
+}
+
 /// What a stand-in push was asked to send: a new script by its store and
 /// instances, or script files by name.
 #[derive(Debug, PartialEq)]

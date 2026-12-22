@@ -454,7 +454,8 @@ def status_all_sees_other_projects(ctx: Context):
 
 
 def no_matching_studio(ctx: Context):
-    """LIFE-018: with only another project's Studio open, status lists no client and names it; l fails with the verdict."""
+    """LIFE-018: with only another project's Studio open, status lists no client and names it; co fails with the verdict
+    and l opens the project's own place beside it."""
     ctx.close_studio()
     other, file, env = _open_sibling(ctx, "b", "B.rbxl")
     try:
@@ -469,19 +470,23 @@ def no_matching_studio(ctx: Context):
         verdict = str(status.pointer("/diagnosis/verdict") or "")
         ctx.expect(status.get("clients") in (None, []), f"no clients: {status.json}")
         ctx.expect("B.rbxl" in verdict and "no connected Studio matches this project" in verdict, f"verdict: {verdict}")
-        while True:
-            luau = ctx.rbx("l", "return 1", "-w", "3", ok=False, timeout=60)
-            if "has not connected yet" not in luau.error or time.monotonic() > deadline:
-                break
-            time.sleep(3)
-        ctx.expect_in("No Studio runtime connected to this project within", luau.error, "l without a match")
-        ctx.expect_in("no connected Studio matches this project", luau.error, "l carries the verdict")
+        console = ctx.rbx("co", "-w", "3", ok=False, timeout=150)
+        ctx.expect_in("No Studio runtime connected to this project within", console.error, "co without a match")
+        ctx.expect_in("no connected Studio matches this project", console.error, "co carries the verdict")
+        _luau_opens_the_place(ctx)
     finally:
         _close_sibling(ctx, other, env)
 
 
+def _luau_opens_the_place(ctx: Context):
+    luau = ctx.rbx("l", "return game.Name", timeout=200)
+    ctx.studio_open = True
+    ctx.guard_binding()
+    ctx.expect(luau.get("results") and "opened it in the background" in luau.stderr, f"l opens the place: {luau.json} {luau.stderr}")
+
+
 def no_studio_answers(ctx: Context):
-    """LIFE-019: with no Studio, so on a missing file, status and l each say what to do. The "Studio is not running"
+    """LIFE-019: with no Studio, so on a missing file, status and co each say what to do, and l opens the place. The "Studio is not running"
     verdict needs H8 (no Studio on the host); while other Studios run, the row checks the verdict for that state."""
     ctx.close_studio()
     missing = ctx.rbx("so", "Missing.rbxl", ok=False, timeout=60)
@@ -490,8 +495,9 @@ def no_studio_answers(ctx: Context):
     others = status.pointer("/diagnosis/studioProcesses") or []
     expected = "rbx so FILE" if not others else "no connected Studio matches this project"
     ctx.expect_in(expected, str(status.pointer("/diagnosis/verdict")), f"status verdict ({len(others)} other Studio processes)")
-    luau = ctx.rbx("l", "return 1", "-w", "2", ok=False, timeout=60)
-    ctx.expect_in(expected, luau.error, "l without Studio")
+    console = ctx.rbx("co", "-w", "2", ok=False, timeout=60)
+    ctx.expect_in(expected, console.error, "co without Studio")
+    _luau_opens_the_place(ctx)
 
 
 # ---------------------------------------------------------------- C. place pinning

@@ -9,7 +9,7 @@ use crate::bytecode::explorer::compact_path_string;
 /// Where a value prints: in a row of fields, where a space ends it, or alone
 /// up to the end of its line.
 #[derive(Clone, Copy, PartialEq)]
-pub(super) enum Place {
+pub(crate) enum Place {
     Row,
     Line,
 }
@@ -73,7 +73,7 @@ fn entries(record: Option<&Value>) -> impl Iterator<Item = (&String, &Value)> {
 /// Orientation in degrees), an enum by its item name, a font as
 /// `GothamSSm,Bold`, a reference as the dotted path of its target or `nil`, a
 /// binary payload as its type and size, and anything else as compact JSON.
-pub(super) fn value_text(value: &Value, place: Place) -> String {
+pub(crate) fn value_text(value: &Value, place: Place) -> String {
     match value {
         Value::Null => "nil".to_string(),
         Value::Bool(flag) => flag.to_string(),

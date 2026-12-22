@@ -6,6 +6,7 @@ use anyhow::{Context, Result, bail};
 use serde_json::json;
 
 use super::op;
+use super::presence::DEFAULT_WAIT_SECONDS;
 use crate::app::timing::current_millis;
 use crate::daemon::daemon_control_endpoints;
 use crate::daemon::transport::{
@@ -56,9 +57,11 @@ fn send_on_stream(stream: &TcpStream, request: &super::Request) -> Result<super:
         op::CAP | op::BIND | op::STUDIOS | op::PROPERTY_ACCESS | op::PERFORMANCE_MONITOR => {
             Duration::from_secs(5)
         }
-        op::STUDIO_STATUS => {
-            status_response_limit(request.p["bridgeWaitSeconds"].as_f64().unwrap_or(8.0))
-        }
+        op::STUDIO_STATUS => status_response_limit(
+            request.p["bridgeWaitSeconds"]
+                .as_f64()
+                .unwrap_or(DEFAULT_WAIT_SECONDS),
+        ),
         op::LUAU | op::WAIT | op::GOTO => run_response_limit(&request.p),
         _ => DAEMON_CONTROL_RESPONSE_TIMEOUT,
     };
@@ -81,7 +84,7 @@ fn run_response_limit(parameters: &serde_json::Value) -> Duration {
         .clamp(0.1, MAX_RUN_SECONDS);
     let bridge_wait = parameters["bridgeWaitSeconds"]
         .as_f64()
-        .unwrap_or(8.0)
+        .unwrap_or(DEFAULT_WAIT_SECONDS)
         .clamp(1.0, MAX_BRIDGE_WAIT_SECONDS);
     Duration::from_secs_f64(timeout + bridge_wait) + RUN_QUEUE_MARGIN
 }

@@ -91,6 +91,9 @@
       "BridgeScreen": {
         "$path": "BridgeScreen.module.luau"
       },
+      "BridgePlayer": {
+        "$path": "BridgePlayer.module.luau"
+      },
       "BridgeNetworkSimulation": {
         "$path": "BridgeNetworkSimulation.module.luau"
       },
