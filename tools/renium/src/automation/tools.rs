@@ -488,7 +488,7 @@ pub(crate) fn script_grep_command(
     let (root, source) = script_roots(project)?;
     let scope = args.scope.iter().chain(&args.paths).collect::<Vec<_>>();
     let request = json!({
-        "query": args.query,
+        "query": args.query.unwrap_or_default(),
         "caseInsensitive": args.case_insensitive,
         "regex": args.regex,
         "count": args.count,
@@ -497,8 +497,8 @@ pub(crate) fn script_grep_command(
         "afterContext": args.after_context,
         "scope": scope,
         "limit": args.limit,
-        "fn": args.functions,
-        "body": args.body,
+        "fn": args.functions && !args.count,
+        "body": args.body && !args.count,
         "offset": args.offset,
         "not": args.not,
         "onlyMatching": args.only_matching,
@@ -507,9 +507,9 @@ pub(crate) fn script_grep_command(
     print_script_hits(script_grep_printed(&root, &source, request, text))
 }
 
-/// The grep a command line prints. In text mode a literal query that holds
-/// `|` and matches nothing runs again as a regular expression, and the result
-/// says so in its `note`.
+/// The grep a command line prints. In text mode a query that holds `|` and
+/// matches nothing runs again with it as the regular expression's "or", as
+/// `grep` spells it (`a\|b`) too, and the result says so in its `note`.
 fn script_grep_printed(
     root: &Path,
     source: &Path,
@@ -517,13 +517,14 @@ fn script_grep_printed(
     text: bool,
 ) -> Result<Value, Failure> {
     let literal = script_grep_shaped(root, source, &request, text)?;
-    let alternatives = request["query"]
-        .as_str()
-        .is_some_and(|query| query.contains('|'));
+    let query = request["query"].as_str().unwrap_or_default();
+    let pattern = query.replace("\\|", "|");
+    let read_so = request["regex"] == json!(true) && pattern == query;
     let unmatched = literal["totalMatches"] == json!(0);
-    if !text || !alternatives || !unmatched || request["regex"] == json!(true) {
+    if !text || !pattern.contains('|') || !unmatched || read_so {
         return Ok(literal);
     }
+    request["query"] = json!(pattern);
     request["regex"] = json!(true);
     let pattern = script_grep_shaped(root, source, &request, text);
     Ok(retried_as_pattern(literal, pattern))
@@ -1242,19 +1243,7 @@ fn script_read_with(
             lines.len(),
         ));
     }
-    let start = request.start_line.unwrap_or(1);
-    let requested_end = request.end_line.unwrap_or(lines.len());
-    if start == 0 || requested_end < start || start > lines.len() {
-        return Err(failure(
-            format!(
-                "Requested lines {start} through {requested_end}, but {} has {} lines",
-                relative(root, &path),
-                lines.len()
-            ),
-            "script-read",
-        ));
-    }
-    let end = requested_end.min(lines.len());
+    let (start, end) = lines_asked(request.start_line, request.end_line, lines.len());
     Ok(json!({
         "path": relative(root, &path),
         "startLine": start,
@@ -1262,6 +1251,19 @@ fn script_read_with(
         "totalLines": lines.len(),
         "source": lines[start - 1..end].join("\n"),
     }))
+}
+
+/// The lines a range means in a script of `total`: turned around where the
+/// last comes first, and as many from the end where it starts past the end.
+fn lines_asked(first: Option<usize>, last: Option<usize>, total: usize) -> (usize, usize) {
+    let first = first.unwrap_or(1).max(1);
+    let last = last.unwrap_or(total.max(first)).max(1);
+    let (first, last) = (first.min(last), first.max(last));
+    let end = last.min(total);
+    if first <= total {
+        return (first, end);
+    }
+    (end.saturating_sub(last - first).max(1), end)
 }
 
 /// One function as a result entry: its name and lines, and under `key` its
@@ -1424,9 +1426,10 @@ fn script_grep_shaped(
             "script-grep",
         )
     })?;
-    if request.query.is_empty() {
+    let lists_all = request.query.is_empty();
+    if lists_all && !request.count {
         return Err(failure(
-            "script-grep requires a non-empty query",
+            "Give the text to find: rbx sg TEXT; rbx sg -c lists every script with its length",
             "script-grep",
         ));
     }
@@ -1468,7 +1471,15 @@ fn script_grep_shaped(
                 "script-grep",
             ));
         }
-        return script_grep_counts(root, files, &matches, limit, text);
+        let limit = if lists_all { 1000 } else { limit };
+        let mut counted = script_grep_counts(root, files, &matches, limit, text)?;
+        for script in counted["results"].as_array_mut().into_iter().flatten() {
+            if lists_all && let Some(script) = script.as_object_mut() {
+                let lines = script.remove("count");
+                script.insert("lines".into(), lines.into());
+            }
+        }
+        return Ok(counted);
     }
     let base = request.context.unwrap_or(0);
     let window = HitWindow {
@@ -1859,9 +1870,26 @@ enum Query {
 impl Query {
     fn new(request: &ScriptGrep) -> Result<Self, Failure> {
         if request.regex {
-            return regex::RegexBuilder::new(&request.query)
-                .case_insensitive(request.case_insensitive)
-                .build()
+            let build = |pattern: &str| {
+                regex::RegexBuilder::new(pattern)
+                    .case_insensitive(request.case_insensitive)
+                    .build()
+            };
+            // Code such as `Pop(main` is no pattern: an alternative that does
+            // not parse is taken as its text.
+            let parts = |query: &str| {
+                let part = |part: &str| match build(part) {
+                    Ok(_) => part.to_owned(),
+                    Err(_) => regex::escape(part),
+                };
+                query
+                    .replace("\\|", "|")
+                    .split('|')
+                    .map(part)
+                    .collect::<Vec<_>>()
+            };
+            return build(&request.query)
+                .or_else(|_| build(&parts(&request.query).join("|")))
                 .map(Self::Pattern)
                 .map_err(|error| {
                     failure(
@@ -1989,7 +2017,7 @@ mod tests {
 
     use serde_json::json;
 
-    use super::{script_grep_at, script_hits_text};
+    use super::{lines_asked, script_grep_at, script_hits_text};
 
     #[test]
     fn waiting_for_a_creator_job_reports_its_failure_without_resubmitting() {
@@ -2152,8 +2180,8 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(hits(&both).len(), 2);
-        let broken = grep(json!({ "query": "(", "regex": true })).err().unwrap();
-        assert!(broken.contains("Invalid regular expression"));
+        let code = grep(json!({ "query": "grantSpins(|Revive(", "regex": true })).unwrap();
+        assert_eq!(hits(&code).len(), 2, "{code}");
         let counted =
             grep(json!({ "query": "grant", "caseInsensitive": true, "count": true })).unwrap();
         assert_eq!(
@@ -2166,6 +2194,21 @@ mod tests {
         assert_eq!(
             script_hits_text(&first),
             "src/Server/Shop.server.luau 2\n1 of 2 scripts shown; -l N shows more"
+        );
+        let all = grep(json!({ "query": "", "count": true })).unwrap();
+        assert_eq!(
+            script_hits_text(&all),
+            "src/Server/Shop.server.luau 3 lines\nsrc/ServerOther/Wheel.luau 1 lines"
+        );
+        let asked = [
+            (Some(2), None),
+            (Some(9), Some(5)),
+            (Some(40), Some(60)),
+            (None, None),
+        ];
+        assert_eq!(
+            asked.map(|(first, last)| lines_asked(first, last, 30)),
+            [(2, 30), (5, 9), (10, 30), (1, 30)]
         );
     }
 }

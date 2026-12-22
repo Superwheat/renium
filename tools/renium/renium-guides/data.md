@@ -15,7 +15,7 @@ rbx in Workspace -i editor:id
 rbx in ReplicatedStorage Cars.Deltor.Engine Cars.Deltor.Wheels
 rbx bg Workspace Lobby.Door Anchored Transparency CanCollide
 rbx bg Workspace -i editor:id Name
-rbx bg Workspace -p Gravity
+rbx bg Workspace Gravity
 rbx ss DataStoreService UpdateAsync --limit 20
 rbx sg RemoteEvent --limit 100
 rbx sg -E 'Fire(Server|AllClients)' --in src/ServerScriptService --not Admin
@@ -23,8 +23,8 @@ rbx sg DataStoreService -c
 rbx sr DataHandler:690-760 src/ReplicatedStorage/Config.luau
 ```
 
-`f SERVICE text` searches text; `-n` matches an exact name; `--path` limits the search to one subtree. `tr`, `in` and `f` also take one dotted argument (`rbx tr StarterGui.Main.HUD.Timer`; the first segment is the service).
-A `Property not found` error lists the nearest stored and class property names; `rbx in SERVICE TARGET -F props` lists the stored ones, as does `rbx bg SERVICE TARGET` without a property; what the engine computes (cached mesh and physics data, file-local ids) and binary payloads are left out unless named (`-F MeshSize`) or asked for whole (`-o full -F props`).
+`f SERVICE text` searches text and `f text` does it in every saved service; `-n` matches an exact name; `--path` limits the search to one subtree, and `f SERVICE TARGET --where QUERY` takes the query of `bs --where`. `tr`, `in` and `f` also take one dotted argument (`rbx tr StarterGui.Main.HUD.Timer`; the first segment is the service).
+A `Property not found` error lists the nearest stored and class property names; `rbx in SERVICE TARGET -F props` lists the stored ones, as does `rbx bg SERVICE [TARGET]` without a property; what the engine computes (cached mesh and physics data, file-local ids) and binary payloads are left out unless named (`-F MeshSize`) or asked for whole (`-o full -F props`).
 `tr` prints an indented tree of `Name Class` lines (` +N`: children not shown, `Crate[1-4]`: four alike siblings) and `f` prints `path Class` lines, a shared parent once as `path:`.
 Properties, attributes and tags asked for with `-F` follow on each line: `rbx tr StarterGui Main.Shop -F tree,Size,Visible` prints `Shop Frame Size={1,0},{1,0} Visible=false` (`f`: `-F lookup,Size`), and `in ... -F props` prints `path Class`, then a line per value and, where the instance has children, the command that shows them too.
 `rbx ui StarterGui.Shop` prints a UI and everything below it in the form of `tr`, each line with the values for position, size, layout, text, font and color that are not the default (`Title TextLabel FontFace=GothamSSm,Bold Text="Buy pets" TextSize=20`); `Shop` alone is looked up in StarterGui, and `ReplicatedStorage.Card` or `Workspace.Board` work too.
@@ -34,7 +34,7 @@ It stops at 200 instances, the nearest levels first (`--limit N`, `--depth N`), 
 `sg` finds lines by literal text, case-sensitive by default: `-E` reads a regular expression, `-i` ignores case, `--in src/Folder` searches one folder or file and repeats for several (a path after the text is the same; a script's name or an instance path such as `ReplicatedStorage.Shared` names its scripts too),
 `--not TEXT` leaves out matching lines that hold TEXT and scripts whose path holds it (repeatable), `-C N` adds N lines around each hit as `LINE- text`, `-o` prints only the matched parts, one `LINE: match` row each (`rbx sg -oE 'Remotes\.\w+'` lists the names used), `--offset N` skips the first N hits.
 A literal query that holds `|` and matches nothing runs again as a regular expression, and the first line says so. `sg` prints each script's path and then its `LINE: text` hits, 50 lines unless `--limit` says otherwise.
-The hits inside a function follow a `FIRST-LAST name` line, the function's lines and the name `--fn` takes (a hit on the function's own first line prints as `FIRST-LAST: text` instead), so the next read is `sr FILE --fn NAME` or `sr FILE:FIRST-LAST`; hits outside every function print as they are. `sg -c` prints `path COUNT/N lines` per script.
+The hits inside a function follow a `FIRST-LAST name` line, the function's lines and the name `--fn` takes (a hit on the function's own first line prints as `FIRST-LAST: text` instead), so the next read is `sr FILE --fn NAME` or `sr FILE:FIRST-LAST`; hits outside every function print as they are. `sg TEXT -c` prints `path COUNT/N lines` per script, `sg -c` alone every script with its length.
 Limits cap returned results, not totals.
 A script file goes by its path or, where one script alone has it, by its name without folder, role suffix and extension (`DataHandler` for `src/ServerScriptService/DataHandler.server.luau`, an `init` file by its folder's name) in `sr`, `sg --in`, `ck` and `ps`; a name several scripts share is refused with their paths.
 `sr` reads several targets in one call: each a file, a script's instance path (`ServerScriptService.Main`) or its name, with lines as `FILE:A-B`, `FILE:A-` (to the end), `FILE:A` or `FILE:A-B,C-D`; more than one read prints each under a `== path A-B` line.

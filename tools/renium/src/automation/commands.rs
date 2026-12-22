@@ -730,12 +730,12 @@ fn action(name: &str) -> &'static str {
         "up" | "mouse-up" => "mouse-up",
         "right-down" => "mouse-down",
         "right-up" => "mouse-up",
-        "click" | "click-if-visible" => "click",
+        "click" | "tap" | "click-if-visible" => "click",
         "right" | "right-click" => "click",
         "drag" | "right-drag" => "drag",
         "scroll-up" | "su" => "scroll-up",
         "scroll-down" | "sd" => "scroll-down",
-        "wait" => "wait",
+        "wait" | "sleep" | "pause" => "wait",
         "wait-for" | "wf" | "wait-clickable" | "wait-any" => "wait-for",
         "hold" => "hold",
         "stick" => "stick",
@@ -810,6 +810,13 @@ fn gui_wait_milliseconds(token: &str) -> Option<u64> {
     }
 }
 
+/// The time a key is held in `key W 2s`: a number needs its unit or three
+/// digits, for a small one may be a count.
+fn held_for(token: &str) -> Option<u64> {
+    let plain = token.parse::<f64>().is_ok_and(|number| number < 100.);
+    wait_milliseconds(token).ok().filter(|_| !plain)
+}
+
 fn unknown_action(command: &str, next: Option<&String>) -> anyhow::Error {
     if let Some((head, _)) = command.split_once(char::is_whitespace)
         && !action(head).is_empty()
@@ -859,11 +866,17 @@ fn input_actions(tokens: &[String]) -> Result<Vec<Value>> {
         let value = tokens
             .get(index + 1)
             .with_context(|| format!("Input action '{command}' needs a value"))?;
-        if kind == "hold" {
-            let duration = tokens
-                .get(index + 2)
-                .with_context(|| "hold needs a key and a duration, e.g. hold W 3000")?;
-            let ms = wait_milliseconds(duration)?;
+        let held = match kind {
+            "hold" => {
+                let duration = tokens
+                    .get(index + 2)
+                    .with_context(|| "hold needs a key and a duration, e.g. hold W 3000")?;
+                Some(wait_milliseconds(duration)?)
+            }
+            "key-press" => tokens.get(index + 2).and_then(|token| held_for(token)),
+            _ => None,
+        };
+        if let Some(ms) = held {
             actions.push(json!({ "action": "key-down", "key": value }));
             actions.push(json!({ "action": "wait", "ms": ms }));
             actions.push(json!({ "action": "key-up", "key": value }));
@@ -1198,6 +1211,20 @@ pub(crate) fn input_only_waits(args: &InputArgs) -> bool {
         .is_ok_and(|actions| !acts(&actions))
 }
 
+/// `click Shop shot after.png`: the picture of a call written as its last
+/// action.
+fn lift_closing_shot(actions: &mut Vec<String>) -> Option<Option<PathBuf>> {
+    let file = actions.last().filter(|last| is_image_file_name(last));
+    let file = file.cloned().map(PathBuf::from);
+    let at = actions.len().checked_sub(1 + usize::from(file.is_some()))?;
+    let is_shot = matches!(actions[at].as_str(), "shot" | "screenshot" | "sc");
+    if !is_shot || input_actions(&actions[..at]).is_err() {
+        return None;
+    }
+    actions.truncate(at);
+    Some(file)
+}
+
 fn read_input(args: &mut InputArgs) -> Result<(TrailingInputOptions, Vec<Value>)> {
     let mut lifted = lift_trailing_input_options(&args.actions)?;
     args.profile = lifted.profile.or(args.profile);
@@ -1205,7 +1232,8 @@ fn read_input(args: &mut InputArgs) -> Result<(TrailingInputOptions, Vec<Value>)
     args.frames_ms = lifted.frames_ms.take().or(args.frames_ms.take());
     args.player = lifted.player.take().or(args.player.take());
     args.result = lifted.result.take().or(args.result.take());
-    args.shot = lifted.shot.take().or(args.shot.take());
+    let closing = lift_closing_shot(&mut lifted.actions);
+    args.shot = lifted.shot.take().or(args.shot.take()).or(closing);
     // Without actions the call only looks: `inp -p 1 --shot`.
     let actions = input_actions(&lifted.actions)?;
     anyhow::ensure!(
