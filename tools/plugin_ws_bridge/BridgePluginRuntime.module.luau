@@ -4638,6 +4638,10 @@ function BridgePluginRuntime.start(context)
 	Config.bridgeMethodHandlers.captureGui = RuntimeApi.captureGui
 	Config.bridgeMethodHandlers.getGuiInventory = RuntimeApi.getGuiInventory
 	Config.bridgeMethodHandlers.getWorldPoint = RuntimeApi.getWorldPoint
+	Config.bridgeMethodHandlers.walkCharacter = requireChildModule("BridgeWalk").create({
+		guard = RuntimeApi.operationGuard,
+		resolve = RuntimeApi.resolveWorldInstance,
+	}).walkCharacter
 	Config.bridgeMethodHandlers.getMouseLocation = RuntimeApi.getMouseLocation
 	Config.bridgeMethodHandlers.sendVirtualInput = RuntimeApi.sendVirtualInput
 	Config.bridgeMethodHandlers.deviceSimulator = RuntimeApi.deviceSimulator
@@ -4811,6 +4815,7 @@ function BridgePluginRuntime.start(context)
 		renderQuality = true,
 		captureViewportProbe = true,
 		sendVirtualInput = true,
+		walkCharacter = true,
 		executeLuau = true,
 		startStopPlay = true,
 		cameraCapture = true,
@@ -4866,6 +4871,7 @@ function BridgePluginRuntime.start(context)
 		getGuiBounds = true,
 		getMouseLocation = true,
 		sendVirtualInput = true,
+		walkCharacter = true,
 		deviceSimulator = true,
 		networkSimulation = true,
 		renderQuality = true,

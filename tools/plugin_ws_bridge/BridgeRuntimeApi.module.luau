@@ -1882,10 +1882,16 @@ end
 		return result
 	end
 
-	function api.getWorldPoint(params)
-		local pathText = tostring(params.path or "")
+	function api.operationGuard()
+		local operationGeneration = cancellationGeneration
+		return function()
+			assertOperationOwnership(operationGeneration)
+		end
+	end
+
+	function api.resolveWorldInstance(pathText)
 		if pathText == "" then
-			return { ok = false, error = "Missing world instance path" }
+			return nil, "Missing world instance path"
 		end
 		local segments = splitAutomationPath(pathText)
 		local current = game
@@ -1904,46 +1910,33 @@ end
 			local matches = sameNameChildren(current, name)
 			local nextInstance = if ordinal ~= nil then matches[ordinal] else matches[1]
 			if nextInstance == nil then
-				return {
-					ok = false,
-					error = ("Path segment '%s' not found under %s"):format(segments[index], current:GetFullName()),
-				}
+				return nil, ("Path segment '%s' not found under %s"):format(segments[index], current:GetFullName())
 			end
 			if ordinal == nil and #matches > 1 then
-				return {
-					ok = false,
-					error = ("Segment '%s' matched %d instances under %s; add [n] ordinals"):format(
-						name,
-						#matches,
-						current:GetFullName()
-					),
-				}
+				return nil, ("Segment '%s' matched %d instances under %s; add [n] ordinals"):format(
+					name,
+					#matches,
+					current:GetFullName()
+				)
 			end
 			current = nextInstance
 			index += 1
 		end
-		local position, boxCFrame, boxSize
+		return current
+	end
+
+	function api.getWorldPoint(params)
+		local current, problem = api.resolveWorldInstance(tostring(params.path or ""))
+		if current == nil then
+			return { ok = false, error = problem }
+		end
+		local position
 		if current:IsA("BasePart") then
 			position = current.Position
-			boxCFrame, boxSize = current.CFrame, current.Size
 		elseif current:IsA("Model") then
 			position = current:GetPivot().Position
-			boxCFrame, boxSize = current:GetBoundingBox()
 		else
 			return { ok = false, error = current:GetFullName() .. " is not a BasePart or Model" }
-		end
-		if params.approach == true then
-			local localPlayer = game:GetService("Players").LocalPlayer
-			local character = if localPlayer ~= nil then localPlayer.Character else nil
-			if character ~= nil then
-				local from = boxCFrame:PointToObjectSpace(character:GetPivot().Position)
-				local half = boxSize / 2
-				position = boxCFrame:PointToWorldSpace(Vector3.new(
-					math.clamp(from.X, -half.X, half.X),
-					math.clamp(from.Y, -half.Y, half.Y),
-					math.clamp(from.Z, -half.Z, half.Z)
-				))
-			end
 		end
 		local camera = game:GetService("Workspace").CurrentCamera
 		if camera == nil then

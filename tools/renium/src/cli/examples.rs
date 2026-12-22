@@ -183,7 +183,10 @@ pub(super) const COMMAND_EXAMPLES: &[(&str, &str)] = &[
         "wait",
         "Examples:\n  rbx wait \"workspace:GetAttribute('Ready') ~= nil\" -c -t 20\n  rbx wait \"shared.RoundHandler ~= nil\" --result \"shared.RoundHandler:Snapshot()\"",
     ),
-    ("go", "Examples:\n  rbx go \"Workspace.Shop.Door\" -p 1"),
+    (
+        "go",
+        "Examples:\n  rbx go \"Workspace.Shop.Door\" -p 1\n  rbx go Obby.Stage1 Obby.Stage2 Obby.Finish -p 1",
+    ),
     ("sc", "Examples:\n  rbx sc --studio -o studio.png"),
     (
         "inp",

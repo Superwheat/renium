@@ -359,11 +359,12 @@ pub(super) fn goto(parameters: &Value) -> Result<GotoArgs> {
     let object = object(parameters)?;
     Ok(GotoArgs {
         bridge: bridge(object)?,
-        target: string(object, "target"),
-        pos: string(object, "pos"),
+        targets: strings(object, "targets")?,
+        pos: strings(object, "pos")?,
+        near: number(object, "near", 0.0)?,
         player: string(object, "player"),
         tp: boolean(object, "tp")?,
-        timeout: number(object, "timeout", 30.0)?,
+        timeout: number(object, "timeout", 300.0)?,
         speed_multiplier: number(object, "speedMultiplier", 1.0)?,
     })
 }

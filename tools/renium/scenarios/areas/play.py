@@ -41,6 +41,42 @@ CLEAN = (
     "local mesh = workspace:FindFirstChild('Mesh') while mesh do mesh:Destroy() mesh = workspace:FindFirstChild('Mesh') end "
     "for _, a in {'Go', 'Late', 'Clicked'} do workspace:SetAttribute(a, nil) end return true"
 )
+COURSE = """
+local old = workspace:FindFirstChild("Course")
+if old then old:Destroy() end
+local course = Instance.new("Folder")
+course.Name = "Course"
+local pads = Instance.new("Folder", course)
+pads.Name = "Pads"
+local function part(parent, name, x, y, z, sx, sz, kills)
+	local p = Instance.new("Part")
+	p.Name = name
+	p.Anchored = true
+	p.Size = Vector3.new(sx, 1, sz)
+	p.Position = Vector3.new(300 + x, 100 + y, z)
+	p.Parent = parent
+	if kills then
+		local s = Instance.new("Script")
+		s.Source = 'script.Parent.Touched:Connect(function(hit) local h = hit.Parent:FindFirstChildOfClass("Humanoid") if h then h.Health = 0 end end)'
+		s.Parent = p
+	end
+end
+part(pads, "Pad1", 0, 0, 0, 10, 10)
+part(pads, "Pad2", 0, 0, -15, 8, 8)
+part(pads, "Pad3", 3, 0, -27, 3, 3)
+part(pads, "Pad4", 0, 3, -35, 5, 5)
+part(pads, "Pad5", 0, 8, -44, 5, 5)
+part(pads, "Pad6", 0, 8, -60, 2, 16)
+part(pads, "Pad7", 0, 8, -80, 8, 16)
+part(course, "Bar", 0, 9, -80, 8, 1, true)
+part(pads, "Pad8", 0, 8, -98, 5, 5)
+part(course, "Finish", 0, 4, -110, 10, 10)
+part(course, "TooFar", 0, 4, -136, 10, 10)
+part(course, "Kill", 20, 3.5, -110, 30, 10, true)
+part(course, "Guarded", 40, 4.5, -110, 6, 6)
+course.Parent = workspace
+return true
+"""
 GUI = """
 local StarterGui = game:GetService("StarterGui")
 local old = StarterGui:FindFirstChild("Shop")
@@ -1116,7 +1152,7 @@ def press_a_world_part(ctx: Context):
     _gui(ctx)
     _play(ctx)
     try:
-        ctx.rbx("go", "Props.Target", "-p", "1", timeout=120)
+        ctx.rbx("go", "Props.Target", "--near", "8", "-p", "1", timeout=120)
         pressed = ctx.rbx("pr", "Props.Target", "--world", "-p", "1", timeout=60)
         ctx.expect(pressed.ok, f"pr --world: {pressed.json}")
         clicked = _poll(ctx, lambda: ctx.rbx("l", "--server", "return workspace:GetAttribute('Clicked')", timeout=60).get("results") == [1], 5)
@@ -1194,33 +1230,52 @@ def type_into_a_box(ctx: Context):
 
 def walk_and_teleport(ctx: Context):
     """PLAY-088: go walks to a part and teleports to a position; ambiguous, non-part, missing and badly
-    formed targets are refused; an unreachable point times out."""
+    formed targets are refused; a point too far for the time limit says how far the walk got."""
     _play(ctx)
     try:
         walked = ctx.rbx("go", "Props.Crate[1]", "-p", "1", timeout=120)
-        ctx.expect(walked.get("action") == "goto" and (walked.get("finalDistance") or 99) < 8, f"go Crate[1]: {walked.json}")
+        ctx.expect(str((walked.get("reached") or [""])[0]).endswith("Workspace.Props.Crate"), f"go Crate[1]: {walked.json}")
         teleported = ctx.rbx("go", "--pos", "0,5,0", "--tp", "-p", "1", timeout=60)
-        ctx.expect(teleported.get("action") == "teleport", f"go --tp: {teleported.json}")
+        ctx.expect(teleported.get("reached") == ["teleported to 0.0,5.0,0.0"], f"go --tp: {teleported.json}")
         ctx.expect_in("add [n] ordinals", ctx.rbx("go", "Props.Crate", "-p", "1", ok=False, timeout=60).error, "ambiguous go")
         ctx.expect_in("is not a BasePart or Model", ctx.rbx("go", "Props.Sign", "-p", "1", ok=False, timeout=60).error, "go to a StringValue")
         ctx.expect_in("not found", ctx.rbx("go", "Props.Nope", "-p", "1", ok=False, timeout=60).error, "go to a missing part")
-        ctx.expect_in("--pos must be X,Y,Z", ctx.rbx("go", "--pos", "1,2", "-p", "1", ok=False, timeout=60).error, "go --pos 1,2")
+        ctx.expect_in("--pos X,Y,Z must contain exactly three numbers", ctx.rbx("go", "--pos", "1,2", "-p", "1", ok=False, timeout=60).error, "go --pos 1,2")
         far = ctx.rbx("go", "--pos", "900,5,900", "-t", "3", "-p", "1", ok=False, timeout=60)
-        ctx.expect_in("Character did not reach", far.error, "unreachable in 3 s")
+        ctx.expect_in("the character was still walking at", far.error, "too far for 3 s")
     finally:
         _stop(ctx)
 
 
 def long_walk(ctx: Context):
-    """PLAY-089 (D5): go -t 200 on a 125 s walk arrives (or reports "within 200s"); while D5 stands the
-    plugin's 120 s runner limit ends it first."""
+    """PLAY-089 (D5): go -t 200 on a 125 s walk arrives, past the plugin's 120 s runner limit."""
     _play(ctx)
     try:
         walked = ctx.rbx("go", "--pos", "200,5,0", "--speed-multiplier", "0.1", "-t", "200", "-p", "1", ok=None, timeout=400)
-        text = walked.error if not walked.ok else ""
-        ctx.expect(walked.ok or "within 200s" in text, f"go -t 200 ({walked.seconds:.0f}s, D5): {walked.json} {text[:300]}")
+        ctx.expect(walked.ok and walked.seconds > 120, f"go -t 200 ({walked.seconds:.0f}s, D5): {walked.json} {(walked.error or '')[:300]}")
     finally:
         _stop(ctx)
+
+
+def walk_a_course(ctx: Context):
+    """PLAY-133: go crosses an obstacle course by walking and jumping (gaps, steps, a beam, a kill brick to
+    jump over), names the gap it cannot cross, and names the part that killed the character."""
+    ctx.open_studio()
+    ctx.rbx("l", "--edit", COURSE, timeout=60)
+    _play(ctx)
+    try:
+        ctx.rbx("lc", "local c = game.Players.LocalPlayer.Character c:PivotTo(CFrame.new(300, 104, 0)) task.wait(0.5) return true", "1", timeout=60)
+        walked = ctx.rbx("go", *[f"Course.Pads.Pad{i}" for i in range(1, 9)], "Course.Finish", "-p", "1", timeout=300)
+        ctx.expect(walked.get("reached") == [f"on Workspace.Course.Pads.Pad{i}" for i in range(1, 9)] + ["on Workspace.Course.Finish"], f"go Pad1..Pad8 Finish: {walked.json}")
+        far = ctx.rbx("go", "Course.TooFar", "-p", "1", ok=False, timeout=120)
+        ctx.expect_in("no way on by walking or by a jump (8.7 studs across on the level, 7.2 up)", far.error, "gap of 16 studs")
+        ctx.expect_in("on Workspace.Course.Finish", far.error, "where it stands")
+        died = ctx.rbx("go", "Course.Guarded", "-p", "1", ok=False, timeout=120)
+        ctx.expect_in("the character died at", died.error, "a floor that kills")
+        ctx.expect_in("touching Workspace.Course.Kill", died.error, "the part that killed it")
+    finally:
+        _stop(ctx)
+        ctx.rbx("l", "--edit", "local c = workspace:FindFirstChild('Course') if c then c:Destroy() end return true", ok=None, timeout=60)
 
 
 def inp_keys(ctx: Context):
@@ -1259,7 +1314,7 @@ def inp_world_clicks(ctx: Context):
     _gui(ctx)
     _play(ctx)
     try:
-        ctx.rbx("go", "Props.Target", "-p", "1", timeout=120)
+        ctx.rbx("go", "Props.Target", "--near", "8", "-p", "1", timeout=120)
         point = ctx.rbx("lc", "local crate = workspace.Props:FindFirstChild('Target') local p = workspace.CurrentCamera:WorldToViewportPoint(crate.Position) return {math.floor(p.X), math.floor(p.Y)}", "1", timeout=60).get("results")[0]
         ctx.rbx("inp", "-p", "1", "move", f"{point[0]},{point[1]}", timeout=60)
         target = ctx.rbx("lc", "local t = game.Players.LocalPlayer:GetMouse().Target return t and t.Name", "1", timeout=60)
@@ -1976,4 +2031,5 @@ SCENARIOS = [
     Scenario("PLAY-130", "CollisionFidelity allowlist", "small", collision_fidelity_allowlist),
     Scenario("PLAY-131", "approval expiry and revocation", "small", approval_expiry_and_revocation, long=True),
     Scenario("PLAY-132", "play gates follow the request's client", "small", play_gates_follow_the_requests_client),
+    Scenario("PLAY-133", "walk and jump a course", "small", walk_a_course),
 ]

@@ -4830,7 +4830,7 @@ pub(crate) fn press_result(args: &PressArgs, bridge: &BridgeServer) -> Result<Va
                 .unwrap_or(requested);
             bail!(
                 "{subject} is not on screen (behind the camera or outside the viewport); move \
-                 the character or camera first (rbx goto)"
+                 the character or camera first (rbx go)"
             );
         }
         let x = bounds
@@ -5350,9 +5350,6 @@ pub(crate) fn wait_timed_out_result(
     })
 }
 
-// Studio stops a runner after 120 s; each slice stays under that so a long
-// wait keeps checking instead of dying with the runner.
-const WAIT_RUNNER_SLICE_SECONDS: f64 = 100.0;
 /// How long a world press lets the pointer rest on its part before the button.
 const WORLD_HOVER_SETTLE_MS: u64 = 120;
 /// A wait polls its condition in short runs so a `rbx play -x` issued
@@ -5363,7 +5360,6 @@ struct LuauTaskOutcome {
     success: bool,
     detail: Value,
     results: Vec<Value>,
-    elapsed: f64,
 }
 
 fn run_luau_task(
@@ -5373,7 +5369,6 @@ fn run_luau_task(
     code: &str,
     timeout: f64,
 ) -> Result<LuauTaskOutcome> {
-    let started = Instant::now();
     let result = call_execute_luau(bridge, target, player, code, "ReniumTask", timeout, 2.0)?;
     ensure_luau_api_ok(&result)?;
     let results = result
@@ -5388,185 +5383,52 @@ fn run_luau_task(
         success,
         detail: results.get(1).cloned().unwrap_or(Value::Null),
         results: results.clone(),
-        elapsed: started.elapsed().as_secs_f64(),
     })
 }
 
-pub(crate) fn goto_result(args: &GotoArgs, bridge: &BridgeServer) -> Result<Value> {
-    const ARRIVAL_RADIUS: f64 = 8.0;
+const MAX_WALK_SECONDS: f64 = 1200.0;
 
+pub(crate) fn goto_result(args: &GotoArgs, bridge: &BridgeServer) -> Result<Value> {
     let player = args.player.as_deref();
     if let Some(player) = player {
         wait_for_player_bridge(bridge, player, args.bridge.wait_seconds)?;
     }
-    let (x, y, z, label) = if let Some(pos) = args.pos.as_ref() {
-        let mut parts = pos.split(',');
-        let parse = |part: Option<&str>| {
-            part.and_then(|value| value.trim().parse::<f64>().ok())
-                .with_context(|| format!("--pos must be X,Y,Z numbers, got '{pos}'"))
-        };
-        let x = parse(parts.next())?;
-        let y = parse(parts.next())?;
-        let z = parse(parts.next())?;
-        if parts.next().is_some() {
-            bail!("--pos must have exactly three components, got '{pos}'");
-        }
-        (x, y, z, pos.clone())
-    } else {
-        let path = args
-            .target
-            .as_deref()
-            .context("Provide a part path or --pos")?;
-        let point = bridge.call_for_selector(
-            "getWorldPoint",
-            json!({ "path": path, "approach": true }),
-            BridgeTarget::Client,
-            player,
-        )?;
-        ensure_plugin_api_ok(&point)?;
-        let position = point
-            .get("worldPosition")
-            .and_then(Value::as_array)
-            .context("getWorldPoint returned no worldPosition")?;
-        let [x, y, z] = position.as_slice() else {
-            bail!("getWorldPoint returned malformed worldPosition");
-        };
-        let x = x
-            .as_f64()
-            .context("getWorldPoint returned malformed worldPosition")?;
-        let y = y
-            .as_f64()
-            .context("getWorldPoint returned malformed worldPosition")?;
-        let z = z
-            .as_f64()
-            .context("getWorldPoint returned malformed worldPosition")?;
-        let label = point
-            .get("fullName")
-            .and_then(Value::as_str)
-            .unwrap_or(path)
-            .to_string();
-        (x, y, z, label)
-    };
-    if !x.is_finite()
-        || !y.is_finite()
-        || !z.is_finite()
-        || !args.timeout.is_finite()
-        || !args.speed_multiplier.is_finite()
-    {
-        bail!("Position coordinates, --timeout, and --speed-multiplier must be finite numbers");
+    if !args.timeout.is_finite() || !args.near.is_finite() || !args.speed_multiplier.is_finite() {
+        bail!("--timeout, --near and --speed-multiplier must be finite numbers");
     }
-    let timeout = args.timeout.clamp(1.0, 300.0);
-    let speed_multiplier = args.speed_multiplier.clamp(0.1, 10.0);
-    let movement = |slice: f64| {
-        if args.tp {
-            format!(
-                "\tch:PivotTo(CFrame.new(targetPos + Vector3.new(0, 4, 0)))\n\
-             \tlocal dist = (ch:GetPivot().Position - targetPos).Magnitude\n\
-             \treturn dist < {ARRIVAL_RADIUS}, dist"
-            )
-        } else {
-            format!(
-                "\tlocal deadline = os.clock() + {slice}\n\
-             \tlocal function distance()\n\
-             \t\treturn (ch:GetPivot().Position - targetPos).Magnitude\n\
-             \tend\n\
-             \tlocal PathfindingService = game:GetService('PathfindingService')\n\
-             \twhile os.clock() < deadline do\n\
-             \t\tlocal dist = distance()\n\
-             \t\tif dist < {ARRIVAL_RADIUS} then return true, dist end\n\
-             \t\tlocal path = PathfindingService:CreatePath()\n\
-             \t\tlocal okCompute = pcall(function()\n\
-             \t\t\tpath:ComputeAsync(ch:GetPivot().Position, targetPos)\n\
-             \t\tend)\n\
-             \t\tif okCompute and path.Status == Enum.PathStatus.Success then\n\
-             \t\t\tfor _, waypoint in ipairs(path:GetWaypoints()) do\n\
-             \t\t\t\tif os.clock() >= deadline or distance() < {ARRIVAL_RADIUS} then break end\n\
-             \t\t\t\tif waypoint.Action == Enum.PathWaypointAction.Jump then hum.Jump = true end\n\
-             \t\t\t\thum:MoveTo(waypoint.Position)\n\
-             \t\t\t\tlocal reached = false\n\
-             \t\t\t\tlocal conn = hum.MoveToFinished:Connect(function() reached = true end)\n\
-             \t\t\t\tlocal waitDeadline = os.clock() + 4\n\
-             \t\t\t\twhile not reached and os.clock() < waitDeadline do task.wait(0.1) end\n\
-             \t\t\t\tconn:Disconnect()\n\
-             \t\t\tend\n\
-             \t\telse\n\
-             \t\t\thum:MoveTo(targetPos)\n\
-             \t\t\ttask.wait(1)\n\
-             \t\tend\n\
-             \t\ttask.wait(0.2)\n\
-             \tend\n\
-             \tlocal dist = distance()\n\
-             \treturn dist < {ARRIVAL_RADIUS}, dist"
-            )
-        }
-    };
-    let code = |slice: f64| {
-        format!(
-            "local targetPos = Vector3.new({x}, {y}, {z})\n\
-             \tlocal lp = game:GetService('Players').LocalPlayer\n\
-             \tlocal ch = lp.Character or lp.CharacterAdded:Wait()\n\
-             \tlocal hum = ch:FindFirstChildOfClass('Humanoid')\n\
-             \tlocal humanoidDeadline = os.clock() + 10\n\
-             \twhile hum == nil and os.clock() < humanoidDeadline do task.wait(0.1) hum = ch:FindFirstChildOfClass('Humanoid') end\n\
-             \tif hum == nil then return false, 'no humanoid' end\n\
-             \tlocal originalSpeed = hum.WalkSpeed\n\
-             \thum.WalkSpeed = originalSpeed * {speed_multiplier}\n\
-             \tlocal ok, reached, detail = pcall(function()\n\
-             {}\n\
-             \tend)\n\
-             \thum.WalkSpeed = originalSpeed\n\
-             \tif not ok then error(reached) end\n\
-             \treturn reached, detail",
-            movement(slice)
-        )
-    };
-    // Studio stops a runner after 120 s, so a long walk runs as slices that
-    // each resume from where the character stands.
-    let started = Instant::now();
-    let outcome = loop {
-        let remaining = timeout - started.elapsed().as_secs_f64();
-        let slice = remaining.min(WAIT_RUNNER_SLICE_SECONDS);
-        let outcome = run_luau_task(
-            bridge,
-            BridgeTarget::Client,
-            player,
-            &code(slice),
-            slice + 5.0,
-        )?;
-        let gave_up_early = outcome.elapsed + 1.0 < slice;
-        if outcome.success || args.tp || gave_up_early || remaining <= slice {
-            break outcome;
-        }
-    };
-    if outcome.success {
-        let final_distance = outcome
-            .detail
-            .as_f64()
-            .context("Goto returned a malformed final distance")?;
-        Ok(json!({
-            "ok": true,
-            "action": if args.tp { "teleport" } else { "goto" },
-            "target": label,
-            "position": [x, y, z],
-            "arrivalRadius": ARRIVAL_RADIUS,
-            "finalDistance": final_distance,
-            "speedMultiplier": speed_multiplier,
-            "elapsedSeconds": started.elapsed().as_secs_f64(),
-        }))
-    } else {
-        bail!(
-            "Character did not reach {label} within {timeout}s ({})",
-            outcome.detail
-        )
+    let mut targets = args
+        .targets
+        .iter()
+        .map(|path| json!(path))
+        .collect::<Vec<_>>();
+    for position in &args.pos {
+        targets.push(json!(parse_vector3(position, "--pos X,Y,Z")?));
     }
+    let timeout = args.timeout.clamp(1.0, MAX_WALK_SECONDS);
+    let result = bridge.call_for_selector_with_timeout(
+        "walkCharacter",
+        json!({
+            "targets": targets,
+            "near": args.near.max(0.0),
+            "tp": args.tp,
+            "timeout": timeout,
+            "speedMultiplier": args.speed_multiplier.clamp(0.1, 10.0),
+        }),
+        BridgeTarget::Client,
+        player,
+        Some(Duration::from_secs_f64(timeout + 30.0)),
+    )?;
+    ensure_plugin_api_ok(&result)?;
+    Ok(result)
 }
 
 pub(crate) fn goto_command(args: GotoArgs) -> Result<()> {
     run_input_command(
         op::GOTO,
         json!({
-            "target": args.target,
+            "targets": args.targets,
             "pos": args.pos,
+            "near": args.near,
             "player": args.player,
             "tp": args.tp,
             "timeout": args.timeout,
@@ -6870,6 +6732,36 @@ mod play_state_tests {
                 .unwrap()
                 .ends_with("ready.png")
         );
+    }
+
+    #[test]
+    fn go_sends_every_target_in_order() {
+        use clap::Parser;
+        let args = GotoArgs::try_parse_from([
+            "go",
+            "Obby.Stage1",
+            "Obby.Finish",
+            "--pos",
+            "-3,4,5",
+            "--pos",
+            "6,7,8",
+            "--near",
+            "2",
+            "-p",
+            "1",
+        ])
+        .unwrap();
+        crate::daemon::TEST_DAEMON.set(Some(|operation, params| {
+            assert_eq!(operation, op::GOTO);
+            assert_eq!(params["targets"], json!(["Obby.Stage1", "Obby.Finish"]));
+            assert_eq!(params["pos"], json!(["-3,4,5", "6,7,8"]));
+            assert_eq!(params["near"], 2.0);
+            assert_eq!(params["player"], "1");
+            json!({"ok":true,"reached":["on Workspace.Obby.Finish"]})
+        }));
+        let output = crate::app::output::capture_json_output(|| goto_command(args));
+        crate::daemon::TEST_DAEMON.set(None);
+        assert_eq!(output.unwrap()["reached"][0], "on Workspace.Obby.Finish");
     }
 
     #[test]
