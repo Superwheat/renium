@@ -459,13 +459,13 @@ pub(crate) fn command(args: StudioDeviceArgs) -> Result<()> {
     }
     if args.devices.len() < 2 {
         let device = args.devices.first().map(String::as_str);
-        return print_json_result(&step(&args, device, args.shot.as_deref())?, false);
+        return print_json_result(&step(&args, device, args.shot.clone())?, false);
     }
     let mut ok = true;
     let mut devices = Vec::new();
     for device in &args.devices {
-        let shot = args.shot.as_deref().map(|path| named_shot(path, device));
-        let entry = step(&args, Some(device.as_str()), shot.as_deref())
+        let shot = args.shot.as_ref().map(|path| named_shot(path, device));
+        let entry = step(&args, Some(device.as_str()), shot)
             .unwrap_or_else(|error| json!({ "ok": false, "error": format!("{error:#}") }));
         ok &= entry["ok"] == true;
         devices.push(row(entry, device));
@@ -473,7 +473,10 @@ pub(crate) fn command(args: StudioDeviceArgs) -> Result<()> {
     print_json_result(&json!({ "ok": ok, "devices": devices }), false)
 }
 
-fn step(args: &StudioDeviceArgs, device: Option<&str>, shot: Option<&Path>) -> Result<Value> {
+/// The file to keep a picture in, or `None` for one of Renium's own.
+type Shot = Option<PathBuf>;
+
+fn step(args: &StudioDeviceArgs, device: Option<&str>, shot: Option<Shot>) -> Result<Value> {
     let mut entry = daemon_result(
         op::DEVICE,
         None,
@@ -495,8 +498,8 @@ fn step(args: &StudioDeviceArgs, device: Option<&str>, shot: Option<&Path>) -> R
     if let Some(rows) = entry.get_mut("clients").and_then(Value::as_array_mut) {
         for row in rows.iter_mut().filter(|row| row["error"].is_null()) {
             let player = row["player"].as_str().unwrap_or_default().to_string();
-            let shot = shot.map(|path| named_shot(path, &player));
-            ok &= look(args, row, client, Some(&player), shot.as_deref());
+            let shot = shot.as_ref().map(|path| named_shot(path, &player));
+            ok &= look(args, row, client, Some(&player), shot);
         }
     } else {
         ok &= look(args, &mut entry, client, args.player.as_deref(), shot);
@@ -510,7 +513,7 @@ fn look(
     entry: &mut Value,
     client: bool,
     player: Option<&str>,
-    shot: Option<&Path>,
+    shot: Option<Shot>,
 ) -> bool {
     let mut ok = true;
     let mut failed = |error: anyhow::Error| {
@@ -521,12 +524,11 @@ fn look(
         entry["result"] = measure(args, code, client, player).unwrap_or_else(&mut failed);
     }
     if let Some(path) = shot {
-        let output = absolute_from_cwd(path.to_path_buf());
         entry["shot"] = daemon_result(
             op::SHOT,
             None,
             json!({
-                "output": output,
+                "output": path.map(absolute_from_cwd),
                 "client": client,
                 "studio": !client,
                 "player": player,
@@ -534,7 +536,7 @@ fn look(
             false,
             Some(&args.bridge),
         )
-        .map_or_else(&mut failed, |_| json!(output));
+        .map_or_else(&mut failed, |mut taken| taken["path"].take());
     }
     ok
 }
@@ -566,7 +568,8 @@ fn measure(
     })
 }
 
-fn named_shot(path: &Path, device: &str) -> PathBuf {
+fn named_shot(path: &Shot, device: &str) -> Shot {
+    let path = path.as_ref()?;
     let name = device
         .to_ascii_lowercase()
         .replace('+', " plus")
@@ -579,7 +582,7 @@ fn named_shot(path: &Path, device: &str) -> PathBuf {
         .extension()
         .unwrap_or(std::ffi::OsStr::new("png"))
         .to_string_lossy();
-    path.with_file_name(format!("{stem}-{name}.{extension}"))
+    Some(path.with_file_name(format!("{stem}-{name}.{extension}")))
 }
 
 #[cfg(test)]
@@ -949,7 +952,17 @@ mod tests {
         let line = ["dev", "set", "iPhone 7", "--result", "1", "--shot", "a.png"];
         let args = StudioDeviceArgs::try_parse_from(line).unwrap();
         let (done, output, _) = capture_output(CaptureMode::Structured, || command(args));
+        crate::daemon::TEST_DAEMON.set(Some(|operation, params| match operation {
+            op::DEVICE => json!({ "ok": true, "action": "set", "playRunning": true }),
+            _ => {
+                assert!(params["output"].is_null());
+                json!({ "ok": true, "path": "renium/shot.png" })
+            }
+        }));
+        let args = StudioDeviceArgs::try_parse_from(["dev", "set", "A06", "--shot"]).unwrap();
+        let (_, unnamed, _) = capture_output(CaptureMode::Structured, || command(args));
         crate::daemon::TEST_DAEMON.set(None);
+        assert_eq!(unnamed.unwrap()["shot"], "renium/shot.png");
         assert!(done.is_err());
         let output = output.unwrap();
         assert_eq!(output["ok"], false);

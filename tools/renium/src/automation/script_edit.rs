@@ -96,8 +96,12 @@ fn option_hint(value: &str) -> &'static str {
 /// reaches this as plain values, so `-f FILE`, `--all`, `--no-push` and
 /// `--place` are read here, and only where an OLD would start: a NEW may be
 /// any text.
-fn edit_request(args: ScriptEditArgs) -> Result<Request> {
-    if !args.more_files.is_empty() {
+fn edit_request(mut args: ScriptEditArgs) -> Result<Request> {
+    if args.more_files.len() == 1 {
+        // `se -f FILE OLD NEW`: the first OLD was read as FILE.
+        let first_old = std::mem::replace(&mut args.file, args.more_files.remove(0));
+        args.edits.insert(0, first_old);
+    } else if !args.more_files.is_empty() {
         bail!(
             "-f FILE comes after the pairs of the file before it (rbx se FILE OLD NEW -f FILE OLD NEW); put -- before an OLD that starts with -f"
         );
@@ -1606,6 +1610,17 @@ mod tests {
             missing.error
         );
         assert_eq!(project.read("A.luau"), A);
+    }
+
+    #[test]
+    fn the_first_file_may_follow_the_file_option_too() {
+        let project = Project::new("se-file-first", &[("A.luau", A), ("B.luau", B)]);
+        let files = ["-f", "src/A.luau", "local a = 1", "local a = 2"];
+        let more = ["-f", "src/B.luau", "local b = 1", "local b = 2"];
+        let ran = project.text(&[files, more].concat());
+        assert_eq!(ran.error, None);
+        assert_eq!(project.read("A.luau"), A.replace("= 1", "= 2"));
+        assert_eq!(project.read("B.luau"), B.replace("b = 1", "b = 2"));
     }
 
     #[test]

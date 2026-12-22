@@ -1739,11 +1739,11 @@ pub(super) struct StudioDeviceArgs {
     )]
     pub(super) result: Option<String>,
     #[arg(
-        help = "Capture each device to FILE; with several devices or clients FILE gets their names appended",
+        help = "Capture each device; pass FILE.png only to keep the pictures (with several devices or clients FILE gets their names appended)",
         long,
-        value_name = "FILE"
+        value_name = "FILE.png"
     )]
-    pub(super) shot: Option<PathBuf>,
+    pub(super) shot: Option<Option<PathBuf>>,
     #[arg(
         long,
         help = "portrait, landscape, landscape-left, landscape-right, landscape-sensor, or sensor"

@@ -633,6 +633,12 @@ fn a_shot_needs_no_path_and_leaves_the_next_argument_alone() {
         panic!("expected test")
     };
     assert_eq!(test.shot, Some(Some("shots/final".into())));
+    let Commands::StudioDevice(device) = parse(&["dev", "set", "A06", "--shot", "off"]).0.command
+    else {
+        panic!("expected dev")
+    };
+    assert_eq!(device.devices, ["A06", "off"]);
+    assert_eq!(device.shot, Some(None));
     let (_, matches) = parse(&["inp", "-p", "1", "--shot", "click", "Shop.Open"]);
     let (_, input) = matches.subcommand().unwrap();
     let actions = input.get_many::<String>("actions").unwrap();
@@ -653,7 +659,7 @@ fn optional_value_in_the_way(arguments: &[std::ffi::OsString]) -> Option<usize> 
             Some("--shot" | "--failure-shot") => {
                 !image
                     && !next.starts_with('-')
-                    && named(i, &["wait", "wait-until", "inp", "input"])
+                    && named(i, &["wait", "wait-until", "inp", "input", "dev", "device"])
             }
             _ => false,
         }
