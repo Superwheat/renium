@@ -511,14 +511,18 @@ pub(crate) fn ensure_plugin_api_ok(result: &Value) -> Result<()> {
 const RUNNER_TIMEOUT_HINT: &str =
     "pass -t SECONDS, or use --detach NAME for samplers and read them with --collect NAME";
 
-const LUAU_ERROR_HINTS: [(&str, &str); 5] = [
+const PROFILER_HINT: &str = "profiling inside runners is blocked; use `rbx perf start --player N` or `rbx perf micro-start`";
+
+const LUAU_ERROR_HINTS: [(&str, &str); 7] = [
     (
         "cannot read 'Source'",
         "a runner cannot read Script.Source; `rbx sr PATH` reads a script and `rbx sg TEXT` searches them",
     ),
+    ("cannot call 'Server", PROFILER_HINT),
+    ("cannot call 'Client", PROFILER_HINT),
     (
         "lacking capability Plugin",
-        "profiling inside runners is blocked; use `rbx perf start --player N` or `rbx perf micro-start`",
+        "Play code cannot use members reserved for plugins; `rbx l --edit 'LUAU'` can, on the Edit window's instances",
     ),
     ("Luau runner timed out after", RUNNER_TIMEOUT_HINT),
     (
@@ -537,6 +541,20 @@ fn runner_and_edit_timeouts_name_the_limit_flag() {
         let message = format!("Luau {kind} timed out after 2.0s and was stopped");
         assert!(luau_error_hint(&message).unwrap().contains("-t SECONDS"));
     }
+}
+
+#[test]
+fn only_profiler_calls_are_sent_to_perf() {
+    let hint = |member: &str| {
+        luau_error_hint(&format!(
+            "The current thread cannot call '{member}' (lacking capability Plugin)"
+        ))
+        .unwrap()
+    };
+    assert!(hint("ServerStart").contains("rbx perf"));
+    assert!(hint("ClientRequestDataAsync").contains("rbx perf"));
+    assert!(!hint("GetDebugId").contains("perf"));
+    assert!(hint("GetDebugId").contains("rbx l --edit"));
 }
 
 fn luau_error_hint(text: &str) -> Option<&'static str> {

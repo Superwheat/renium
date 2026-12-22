@@ -1763,7 +1763,10 @@ pub(super) struct StudioDeviceArgs {
         help = "Override pixels per inch"
     )]
     pub(super) pixel_density: Option<f64>,
-    #[arg(long, help = "Include dimensions and density in device listings")]
+    #[arg(
+        long,
+        help = "Return the full record: native size, density, scaling and Player Emulator state"
+    )]
     pub(super) details: bool,
     #[command(flatten)]
     pub(super) bridge: BridgeConnectionArgs,
@@ -2091,7 +2094,7 @@ pub(super) struct StartStopPlayArgs {
     )]
     pub(super) client_result: Option<String>,
     #[arg(
-        help = "Return as soon as the session runs, without waiting for its players to join (a start waits up to 60 s for them and reports playersReady)",
+        help = "Return as soon as the session runs, without waiting for its players to join (a start waits up to 60 s for them and reports `playersReady: false` when they do not)",
         long,
         conflicts_with_all = ["until", "stop", "kill_orphans"]
     )]

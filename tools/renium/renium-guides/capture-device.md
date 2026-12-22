@@ -27,7 +27,7 @@ rbx re
 
 Render quality decides what a capture shows. `rbx gfx` reports Studio's edit and play levels (1-21, `0` = automatic) plus the in-game slider (1-10, read only). Before visual evidence of lighting, materials or effects, raise it: `rbx gfx max` for the Edit window, `rbx gfx max --player 1` for a client, or `rbx gfx set --play 21`. These are Studio-wide settings that persist after Studio closes, so run `rbx gfx restore` (with the same `--player`) once the capture is done; never leave an override behind. Leave quality alone when measuring performance unless the task asks for a specific level.
 
-`sc --camera-position -10,5,0 --look-at -20,0,0` accepts negative coordinates. `moved: false` means the view was not held (`--output-mode json` adds the requested and actual camera). Inspect the image itself — through `rbx mcp`, screenshot steps (`sc`, `inp --shot`, `play --shot`, `test --shot`, `wait --shot`) return the captured image inline as an MCP image block after the text, so no separate file read is needed; a capture too large to inline is named with its path, open that file. For a sequence, use `images:"last"` to see only the final capture or `images:"none"` to get only the paths. `--studio` captures the Studio window, including its play view during ordinary Play.
+`sc --camera-position -10,5,0 --look-at -20,0,0` accepts negative coordinates. `moved: false` means the view was not held (`--output-mode json` adds the requested and actual camera). Inspect the image itself — through `rbx mcp`, screenshot steps (`sc`, `inp --shot`, `play --shot`, `test --shot`, `wait --shot`) return the captured image inline as an MCP image block after the text, so no separate file read is needed; a capture too large to inline is named with its path, open that file. For a sequence, use `images:"last"` to see only the final capture or `images:"none"` to get only the paths. `--studio` captures the Studio window, including its play view during ordinary Play. `clickSize` appears when picture pixels are not click units, as on a scaled display (see the input guide).
 
 Captures target one window, not the desktop.
 A viewport resized mid-recording is fitted into the original canvas; `resizedFrames` reports it.
@@ -77,7 +77,7 @@ rbx dev set "iPhone 7" "Samsung Galaxy A06" "iPad 10th Generation" --shot shop.p
 rbx dev off
 ```
 
-Use this for mobile layout, resolution, or safe areas. In your own running test `dev set` switches the client in place: the open screen and the game state stay. Without Play it changes the Edit view until `dev off`. A session someone started in Studio keeps its device.
+Use this for mobile layout, resolution, or safe areas. In your own running test `dev set` switches the client in place: the open screen and the game state stay. `dev list` groups the names it takes by form; `dev status --details` adds scaling, density and the Player Emulator state. Without Play it changes the Edit view until `dev off`. A session someone started in Studio keeps its device.
 
 Several names run in turn. `--result` and `--shot` read and capture each one (`shop-iphone-7.png`), `off` in the list is Studio without a device, and the last one stays. One entry per device comes back in `devices`.
 
@@ -93,6 +93,6 @@ Resource limits are separate: see the performance guide.
 
 MCP includes the `re` overview and `rf FILE --frames 1,4,8` or `rf FILE --at-ms 0,100,250` image. Up to 12 frames fit a sheet. A large image returns a size notice and its file path. `audio status --global` before playback is a successful empty status. `re` reports audio signal, peak, RMS and audible duration alongside track status.
 
-After `play -s --device NAME` inspect `device.inputCapabilities`. Touch and keyboard may both be enabled. Label any test override as a fixture. For preroll support check `rbx dev status`, use Show Preroll Ad in Studio's Player Emulator when needed, then run `rbx test --client-until 'game:IsLoaded()'` to repeat the join. A loaded game alone does not establish that an ad played.
+`play -s --device NAME` answers with the `device`, the client's `viewport` and its `device.inputCapabilities`. Touch and keyboard may both be enabled. Label any test override as a fixture. For preroll support check `rbx dev status --details`, use Show Preroll Ad in Studio's Player Emulator when needed, then run `rbx test --client-until 'game:IsLoaded()'` to repeat the join. A loaded game alone does not establish that an ad played.
 
 In MCP batches schedule `gfx restore` with the same place and player after the capture. An ordinary `gfx restore` restores the original settings across calls. `gfx restore` and `re` still run after a failed step, and the restore then checks the runtime and setting ownership. A recording without its `re` stays active; cancelling the call ends it. `re ID` always targets the ID you specify.

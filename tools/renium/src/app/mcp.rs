@@ -664,7 +664,10 @@ impl Server {
                 }
                 images.extend(captures);
             }
-            content.push(text_content(project_step_output(answer.text, projection)));
+            content.push(text_content(match projection {
+                None => without_launch_nonce(&args, answer.text),
+                fields => project_step_output(answer.text, fields),
+            }));
             if arguments.timing {
                 content.push(text_content(json!({"step":step.number,"batchQueueMs":queued.as_millis(),"workerStartupMs":startup.as_millis(),"executionMs":executing.elapsed().as_millis()}).to_string()));
             }
@@ -1086,6 +1089,19 @@ fn project_step_output(text: String, projection: Option<Vec<String>>) -> String 
         crate::app::output::project_fields(&value, &fields).to_string()
     } else {
         text
+    }
+}
+
+fn without_launch_nonce(args: &[String], text: String) -> String {
+    if !is_play_start_step(args) || option_value(args, &["--output-mode"]) == "json" {
+        return text;
+    }
+    match step_output(&text)
+        .as_ref()
+        .and_then(|value| value["launchNonce"].as_str())
+    {
+        Some(nonce) => text.replacen(&format!("\"launchNonce\":\"{nonce}\","), "", 1),
+        None => text,
     }
 }
 
@@ -1906,6 +1922,24 @@ mod tests {
         ] {
             assert_eq!(ran(steps), (expected.to_string(), open), "{steps:?}");
         }
+    }
+
+    #[test]
+    fn a_play_reply_in_text_leaves_out_the_launch_nonce() {
+        let text = "{\"clients\":1,\"launchNonce\":\"play-1\",\"ok\":true}\nserver console: empty";
+        let reply = |command: &str| {
+            let args = command
+                .split_whitespace()
+                .map(str::to_string)
+                .collect::<Vec<_>>();
+            without_launch_nonce(&args, text.into())
+        };
+        assert_eq!(
+            reply("--output-mode=text play -s"),
+            "{\"clients\":1,\"ok\":true}\nserver console: empty"
+        );
+        assert_eq!(reply("--output-mode=json play -s"), text);
+        assert_eq!(reply("lc print(1)"), text);
     }
 
     #[test]

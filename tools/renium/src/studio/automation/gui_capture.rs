@@ -53,6 +53,37 @@ pub(super) fn capture(
     Ok((w, h, Some(info)))
 }
 
+pub(super) fn click_size(
+    bridge: &BridgeServer,
+    player: Option<&str>,
+    info: Option<&Value>,
+    width: u32,
+    height: u32,
+) -> Option<Value> {
+    if let Some(info) = info {
+        return scaled_click_size(info, width, height);
+    }
+    let info = bridge
+        .call_for_selector_with_timeout(
+            "captureGui",
+            json!({}),
+            BridgeTarget::Client,
+            player,
+            Some(Duration::from_secs(1)),
+        )
+        .ok()?;
+    scaled_click_size(&info, width, height)
+}
+
+fn scaled_click_size(info: &Value, width: u32, height: u32) -> Option<Value> {
+    let screen_width = info["viewportWidth"].as_f64()?;
+    let screen_height = info["viewportHeight"].as_f64()?;
+    let across = f64::from(width) / screen_width;
+    let down = f64::from(height) / screen_height;
+    ((across / down - 1.).abs() < 0.02 && (across - 1.).abs() > 0.01)
+        .then(|| json!([screen_width.round() as u32, screen_height.round() as u32]))
+}
+
 fn crop(info: &mut Value, width: u32, height: u32, rgba: &mut Vec<u8>) -> Result<(u32, u32)> {
     let sx = f64::from(width) / info["viewportWidth"].as_f64().unwrap_or_default();
     let sy = f64::from(height) / info["viewportHeight"].as_f64().unwrap_or_default();
@@ -96,6 +127,21 @@ fn crop(info: &mut Value, width: u32, height: u32, rgba: &mut Vec<u8>) -> Result
         }
     }
     Ok((width, height))
+}
+
+#[test]
+fn a_scaled_capture_gives_its_size_in_click_units() {
+    for (screen, captured, clicks) in [
+        ([1759.2, 708.8], (2199, 886), Some(json!([1759, 709]))),
+        ([874., 402.], (1654, 760), Some(json!([874, 402]))),
+        ([800., 600.], (800, 600), None),
+        ([800., 600.], (1200, 1000), None),
+        ([0., 0.], (800, 600), None),
+    ] {
+        let info = json!({"viewportWidth":screen[0],"viewportHeight":screen[1]});
+        assert_eq!(scaled_click_size(&info, captured.0, captured.1), clicks);
+    }
+    assert_eq!(scaled_click_size(&json!({"ok":false}), 800, 600), None);
 }
 
 #[test]

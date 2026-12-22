@@ -2216,8 +2216,8 @@ end
 				RunService.Heartbeat:Wait()
 				RunService.Heartbeat:Wait()
 			end
-			local dx, dy = guiScreenArea()
-			local size = workspace.CurrentCamera.ViewportSize
+			local dx, dy, screen = guiScreenArea()
+			local size = screen:Max(workspace.CurrentCamera.ViewportSize)
 			local info = { ok = true, token = token, persistentTouched = false, inset = { dx, dy }, viewportWidth = size.X, viewportHeight = size.Y }
 			local scope = root
 			for _, name in { "annotate", "crop" } do
@@ -5011,6 +5011,9 @@ updateMouse()
 		local cancellationError = nil
 		while packed == nil and os.clock() < cancelDeadline do
 			task.wait()
+			if packed == nil and executionGuard ~= nil then
+				executionGuard.noteSuspended()
+			end
 			local ownsOperation, ownershipError = pcall(assertOperationOwnership, operationGeneration)
 			if not ownsOperation then
 				cancellationError = tostring(ownershipError)

@@ -281,6 +281,7 @@ fn luau_trailer(result: &Value) -> Vec<String> {
                     | "timeoutSeconds"
                     | "hint"
                     | "nativeProfile"
+                    | "watchdog"
             )
         })
         .map(|(key, value)| (key.clone(), value.clone()))
@@ -2145,9 +2146,10 @@ fn attach_play_wait(result: &mut Value, key: &str, mut wait: Value) -> bool {
     succeeded
 }
 
-/// Text mode answers a Play start with the decision fields: whether the
-/// server is ready, how many clients joined and what `--until` returned. The
-/// launch identifiers and per-client bridge records stay in json mode.
+/// Text mode answers a Play start with the decision fields: how many clients
+/// joined, the device and its screen, what `--until` returned, and a server or
+/// players that are not ready. The launch identifiers, timings, start attempts
+/// and per-client bridge records stay in json mode.
 fn compact_play_result(result: &mut Value, named_players: bool) {
     let Some(map) = result.as_object_mut() else {
         return;
@@ -2155,7 +2157,6 @@ fn compact_play_result(result: &mut Value, named_players: bool) {
     if map.get("ok") != Some(&Value::Bool(true)) {
         return;
     }
-    map.remove("readySeconds");
     if !crate::is_mcp_child() {
         map.remove("launchNonce");
     }
@@ -2181,19 +2182,43 @@ fn compact_play_result(result: &mut Value, named_players: bool) {
         };
         map.insert("clients".to_string(), value);
     }
-    // A stop answers with the fact; the engine flags stay in json mode.
+    // Named clients are the count and the kind of a local server session.
+    if named_players && map.get("mode") == Some(&json!("multi")) {
+        map.remove("mode");
+        if map.remove("players") != Some(json!(1)) {
+            map.remove("note");
+        }
+    }
+    // A stop answers with the fact; the engine flags stay in
+    // json mode.
     if map.get("action") == Some(&json!("stop")) {
         map.remove("status");
         map.insert("stopped".to_string(), Value::Bool(true));
     }
-    // Ready players imply a ready server, and Play is the mode unless asked.
-    if map.get("playersReady") == Some(&Value::Bool(true)) {
-        map.remove("serverReady");
+    for (key, usual) in [
+        ("playersReady", json!(true)),
+        ("serverReady", json!(true)),
+        ("restarted", json!(false)),
+        ("mode", json!("play")),
+        (
+            "appliedPending",
+            json!({ "pendingChanges": 0, "settled": true }),
+        ),
+    ] {
+        if map.get(key) == Some(&usual) {
+            map.remove(key);
+        }
     }
-    if map.get("mode") == Some(&json!("play")) {
-        map.remove("mode");
+    if let Some(shot) = map.get_mut("shot") {
+        compact_input_result(op::SHOT, shot, None);
     }
     for key in [
+        "readySeconds",
+        "waitedForStudioMs",
+        "waitedForTeardownMs",
+        "retriedAfterMs",
+        "retryReason",
+        "startAttempts",
         "action",
         "editPid",
         "editRuntimeId",
@@ -5757,6 +5782,11 @@ pub(crate) fn shot_result(args: &ShotArgs, bridge: &BridgeServer) -> Result<Valu
     } else {
         None
     };
+    let gui_target = if use_studio {
+        probe_target
+    } else {
+        bridge_target
+    };
     let mut camera_report = None;
     let capture = (|| {
         if let Some((position, look_at)) = camera {
@@ -5775,11 +5805,6 @@ pub(crate) fn shot_result(args: &ShotArgs, bridge: &BridgeServer) -> Result<Valu
             ensure_luau_api_ok(&result)?;
             camera_report = Some(camera_readback(&result, position, look_at));
         }
-        let gui_target = if use_studio {
-            probe_target
-        } else {
-            bridge_target
-        };
         gui_capture::capture(args, bridge, gui_target, &window, &output)
     })();
     let restore = token.map(|token| {
@@ -5804,6 +5829,13 @@ pub(crate) fn shot_result(args: &ShotArgs, bridge: &BridgeServer) -> Result<Valu
         "target": target,
         "deviceSimulation": use_simulator,
     });
+    if cfg!(windows)
+        && gui_target == BridgeTarget::Client
+        && args.crop.is_none()
+        && let Some(size) = gui_capture::click_size(bridge, player, info.as_ref(), width, height)
+    {
+        result["clickSize"] = size;
+    }
     if let Some(info) = info {
         result["gui"] = info;
     }
@@ -5979,6 +6011,12 @@ pub(crate) fn compact_input_result(
         compact_wait_record(map);
         return;
     }
+    if let Some(mut review) = map.remove("framesReview") {
+        map.insert("framesReview".to_string(), review["path"].take());
+        for key in ["video", "actionMs"] {
+            map.insert(key.to_string(), review[key].take());
+        }
+    }
     if map.get("ok") == Some(&Value::Bool(false)) {
         return;
     }
@@ -5992,8 +6030,9 @@ pub(crate) fn compact_input_result(
                     map.insert("note".to_string(), note);
                 }
             }
-            map.remove("window");
-            map.remove("deviceSimulation");
+            for key in ["action", "window", "deviceSimulation"] {
+                map.remove(key);
+            }
             if std::env::var_os("RENIUM_VIA_MCP").is_none()
                 && requested_output.is_some_and(|output| map.get("path") == Some(output))
             {
@@ -7189,6 +7228,128 @@ mod play_state_tests {
 #[cfg(test)]
 mod compact_result_tests {
     use super::*;
+    use crate::app::output::{CaptureMode, capture_output};
+
+    #[test]
+    fn a_play_start_answers_with_what_the_next_step_needs() {
+        let started = |extra: Value, named_players: bool| {
+            let mut result = json!({
+                "ok": true, "action": "start", "mode": "play", "launchNonce": "play-1",
+                "editRuntimeId": "edit-1", "editPid": 7, "method": "bridge",
+                "serverReady": true, "playersReady": true, "readySeconds": 0.4,
+                "waitedForStudioMs": 812, "waitedForTeardownMs": 90, "retriedAfterMs": 1000,
+                "startAttempts": 2, "retryReason": "busy", "restarted": false,
+                "appliedPending": {"pendingChanges": 0, "settled": true},
+                "clients": [{"role": "server"}, {"role": "client", "playerName": "Player1"}],
+            });
+            for (key, value) in extra.as_object().unwrap() {
+                result[key] = value.clone();
+            }
+            compact_play_result(&mut result, named_players);
+            result
+        };
+        assert_eq!(started(json!({}), false), json!({"clients": 1, "ok": true}));
+        assert_eq!(
+            started(
+                json!({
+                    "shot": {
+                        "ok": true, "action": "shot", "path": "a.png", "width": 1654, "height": 760,
+                        "window": "Studio", "target": "studio", "deviceSimulation": true,
+                        "clickSize": [874, 402],
+                    },
+                }),
+                false
+            ),
+            json!({
+                "clients": 1, "ok": true,
+                "shot": {
+                    "ok": true, "path": "a.png", "width": 1654, "height": 760, "target": "studio",
+                    "clickSize": [874, 402],
+                },
+            })
+        );
+        let multi = |players: u32| {
+            let clients = (1..=players)
+                .map(|n| json!({"role": "client", "playerName": format!("Player{n}")}))
+                .collect::<Vec<_>>();
+            started(
+                json!({
+                    "mode": "multi", "players": players, "note": multi_client_note(players),
+                    "clients": clients,
+                }),
+                true,
+            )
+        };
+        assert_eq!(
+            multi(2),
+            json!({"clients": ["Player1", "Player2"], "ok": true})
+        );
+        assert_eq!(
+            multi(1),
+            json!({"clients": ["Player1"], "note": multi_client_note(1), "ok": true})
+        );
+        assert_eq!(
+            started(
+                json!({
+                    "playersReady": false, "readyError": "no player", "restarted": true,
+                    "appliedPending": {"pendingChanges": 3, "settled": false},
+                }),
+                false
+            ),
+            json!({
+                "clients": 1, "ok": true, "playersReady": false, "readyError": "no player",
+                "restarted": true, "appliedPending": {"pendingChanges": 3, "settled": false},
+            })
+        );
+    }
+
+    #[test]
+    fn captures_and_recorded_inputs_keep_what_the_next_click_needs() {
+        let mut shot = json!({
+            "ok": true, "action": "shot", "path": "a.png", "width": 2199, "height": 886,
+            "window": "Studio", "target": "play-client", "deviceSimulation": false,
+            "clickSize": [1759, 709],
+        });
+        compact_input_result(op::SHOT, &mut shot, None);
+        assert_eq!(
+            shot,
+            json!({
+                "ok": true, "path": "a.png", "width": 2199, "height": 886,
+                "target": "play-client", "clickSize": [1759, 709],
+            })
+        );
+
+        for ok in [true, false] {
+            let mut input = json!({
+                "ok": ok, "actions": 1,
+                "framesReview": {
+                    "path": "a.mp4.review/selection.png", "video": "a.mp4", "actionMs": 210,
+                    "frames": [{"frame": 12, "timestampMs": 210, "relativeMs": 0}],
+                    "phasesMs": {"start": 4}, "inspect": {"pageArgs": ["rf"]},
+                },
+            });
+            compact_input_result(op::INPUT, &mut input, None);
+            input.as_object_mut().unwrap().remove("ok");
+            assert_eq!(
+                input,
+                json!({
+                    "actions": 1, "framesReview": "a.mp4.review/selection.png",
+                    "video": "a.mp4", "actionMs": 210,
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn a_held_studio_warning_comes_without_its_measurements() {
+        assert_eq!(
+            luau_trailer(&json!({
+                "ok": true, "context": "server", "warning": "Chunk held Studio for 2.10s",
+                "watchdog": {"longestSliceSeconds": 2.1, "autoYields": 0},
+            })),
+            [r#"note: {"warning":"Chunk held Studio for 2.10s"}"#]
+        );
+    }
 
     /// What the chunk returns when it runs with these `-a` values.
     fn run_with_arguments(code: &str, values: &[&str]) -> Value {

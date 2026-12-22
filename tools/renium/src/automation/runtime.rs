@@ -941,6 +941,7 @@ fn pull_summary(services: &[String], published: &PublishedProjectChanges) -> Val
     let (removed, changed) = published
         .changed_roots
         .iter()
+        .filter(|path| !automation::reconcile::derived_project_path(path))
         .cloned()
         .partition::<Vec<_>, _>(|path| published.expected.get(path) == Some(&None));
     for (key, count, paths) in [
@@ -5581,11 +5582,13 @@ mod tests {
     fn pull_summary_tells_removed_kept_and_changed_files_apart() {
         let path = |name: &str| PathBuf::from(format!("src/Workspace/{name}.luau"));
         let paths = (0..35).map(|i| path(&i.to_string())).collect::<Vec<_>>();
+        let generated = ["sourcemap.json", ".renium/sync/files.json"].map(PathBuf::from);
         let mut published = PublishedProjectChanges {
-            changed_roots: paths.iter().cloned().chain([path("gone")]).collect(),
+            changed_roots: [&generated[..], &paths[..], &[path("gone")]].concat(),
             expected: [(path("gone"), None)].into(),
             preserved: paths.clone(),
             conflicts: paths,
+            history_id: Some("20".into()),
             ..Default::default()
         };
         let services = ["Workspace".into()];

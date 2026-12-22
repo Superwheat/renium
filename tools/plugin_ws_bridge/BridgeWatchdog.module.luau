@@ -310,6 +310,8 @@ function BridgeWatchdog.createExecutionGuard(options: {
 	local abortedLocation: string? = nil
 	local abortedTraceback: string? = nil
 	local reportedAutoYield = false
+	local suspended = false
+	local frameSeconds = 0
 
 	local function recordLocation(loc: string)
 		if loc ~= "" and not locationSeen[loc] and #locations < MAX_AUTO_YIELD_LOCATIONS then
@@ -325,15 +327,32 @@ function BridgeWatchdog.createExecutionGuard(options: {
 		if elapsed > maxNoYieldSeconds then
 			maxNoYieldSeconds = elapsed
 		end
+		suspended = false
 	end
 
 	function guard.noteYieldEnd()
 		explicitYieldCount += 1
 		lastYieldAt = clock()
+		suspended = false
+	end
+
+	function guard.noteSuspended()
+		local now = clock()
+		if suspended then
+			frameSeconds = now - lastYieldAt
+		else
+			guard.noteYieldStart()
+		end
+		lastYieldAt = now
+		suspended = true
 	end
 
 	function guard.check()
 		local now = clock()
+		if suspended then
+			lastYieldAt = math.min(now, lastYieldAt + frameSeconds)
+			suspended = false
+		end
 		local sliceElapsed = now - lastYieldAt
 		if sliceElapsed > maxNoYieldSeconds then
 			maxNoYieldSeconds = sliceElapsed
@@ -376,6 +395,7 @@ function BridgeWatchdog.createExecutionGuard(options: {
 			end
 			waitFn()
 			lastYieldAt = clock()
+			suspended = false
 			if checkOwnership then
 				local owned, ownershipErr = checkOwnership()
 				if not owned then
