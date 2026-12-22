@@ -58,10 +58,22 @@
     small, footer { color: var(--muted-text); font-size: 13px }
     a { color: inherit; text-decoration: none }
     a:hover, summary:hover { text-decoration: underline; text-underline-offset: .25em }
+    nav a { padding-block: 3px; margin-block: -3px; background: linear-gradient(currentColor 0 0) 0 100% / 0 1px no-repeat }
+    nav a:hover { text-decoration: none; background-size: 100% 1px }
     :focus-visible { outline: 2px solid var(--ink); outline-offset: 4px }
     header, footer, nav, .brand, .heading, .axis { display: flex; align-items: center }
     header, footer, .heading, .axis { justify-content: space-between }
     header, footer { padding-block: 26px; flex-wrap: wrap; gap: 14px }
+    header {
+      position: sticky; top: -12px; z-index: 1; padding-block: 26px 14px; margin-bottom: 12px;
+      border-image: linear-gradient(#101113 0 0) fill 0 // 0 100vmax;
+    }
+    header::after {
+      content: ""; position: absolute; inset: auto 0 0; height: 1px; opacity: 0; transition: opacity .3s ease;
+      border-image: linear-gradient(var(--rule) 0 0) fill 0 // 0 100vmax;
+    }
+    .stuck::after { opacity: 1 }
+    .progress { position: fixed; inset: 0 0 auto; z-index: 2; height: 2px; background: var(--renium); transform: scaleX(0); transform-origin: left }
     nav { gap: clamp(15px, 3vw, 34px); font-size: 14px; font-weight: 500; color: var(--text) }
     nav a:hover { color: var(--ink) }
     nav .discord, nav .discord:hover { color: #9fabff }
@@ -78,7 +90,7 @@
     }
     .download:hover { text-decoration: none; opacity: .88 }
     section, footer { border-top: 1px solid var(--rule) }
-    section { padding-block: clamp(38px, 4.5vw, 58px) }
+    section { padding-block: clamp(38px, 4.5vw, 58px); scroll-margin-top: 26px }
     .heading { flex-wrap: wrap; gap: 10px; margin-bottom: 30px }
     .heading a { color: var(--text); font-size: 14px; text-decoration: underline; text-underline-offset: 4px }
     #benchmarks .heading { margin-bottom: 14px }
@@ -103,9 +115,19 @@
     }
     .plot span:last-child { color: var(--renium) }
     .plot b { display: block; font: 600 15px var(--mono) }
+    .plot i {
+      position: absolute; width: 7px; height: 7px; margin: -3.5px; border-radius: 50%; background: var(--other);
+    }
+    .plot i + i { background: var(--renium) }
     .axis { font-size: 12px; color: var(--muted-text); margin-top: 8px }
     details { margin-top: 28px; font-size: 14px; color: var(--text) }
-    summary { width: fit-content; cursor: pointer; color: var(--ink); font-weight: 550; padding-block: 6px }
+    summary { width: fit-content; cursor: pointer; color: var(--ink); font-weight: 550; padding-block: 6px; list-style: none }
+    summary::-webkit-details-marker { display: none }
+    summary::before {
+      content: ""; display: inline-block; width: 6px; height: 6px; margin: 0 10px 2px 1px;
+      border: solid; border-width: 0 1.75px 1.75px 0; transform: rotate(-45deg);
+    }
+    [open] > summary::before { transform: rotate(45deg) }
     details p { margin: 12px 0; max-width: 85ch }
     .scroll { overflow-x: auto }
     table { width: 100%; border-collapse: collapse; font-size: 14px; text-align: right }
@@ -120,37 +142,65 @@
     .sync small { display: block; margin-top: 16px }
     .bar { margin-top: 24px; color: var(--other); font-size: 14px }
     .bar b { float: right; font: 15px var(--mono); line-height: 1.5 }
-    .bar::after { width: var(--width, 100%); content: ""; display: block; background: currentColor; height: 10px; margin-top: 9px; border-radius: 2px }
+    .bar::after { width: var(--width, 100%); content: ""; display: block; background: currentColor; height: 10px; margin-top: 9px; border-radius: 2px; transform: scaleX(var(--grow, 1)); transform-origin: left }
     .bar + .bar { color: var(--renium); margin-top: 16px }
     footer { padding-bottom: 40px }
-    a, .download { transition: color .2s ease, opacity .2s ease }
+    a { transition: color .2s ease, opacity .2s ease, background-size .3s cubic-bezier(.2, .7, .2, 1), text-underline-offset .2s ease }
+    .heading a:hover { color: var(--ink); text-underline-offset: 6px }
     @media (prefers-reduced-motion: no-preference) {
-      :root { interpolate-size: allow-keywords }
+      :root { interpolate-size: allow-keywords; --out: cubic-bezier(.2, .7, .2, 1) }
       html { scroll-behavior: smooth }
-      .js header { animation: fade .7s ease both }
-      .js .hero h1, .js .hero p span, .js .hero .download { animation: rise .9s cubic-bezier(.2, .7, .2, 1) both }
-      .js .hero p span:nth-child(1) { animation-delay: .1s }
-      .js .hero p span:nth-child(2) { animation-delay: .18s }
-      .js .hero p span:nth-child(3) { animation-delay: .26s }
-      .js .hero .download { animation-delay: .36s }
-      .js .reveal { opacity: 0; transform: translateY(18px); transition: opacity .8s ease, transform .8s cubic-bezier(.2, .7, .2, 1) }
-      .js .reveal.shown { opacity: 1; transform: none }
-      .js .plot svg { clip-path: inset(-6px 100% -6px 0); transition: clip-path 1.5s cubic-bezier(.45, 0, .2, 1) .15s }
-      .js .shown .plot svg { clip-path: inset(-6px -6px -6px 0) }
-      .js .plot span { opacity: 0; transition: opacity .6s ease 1.35s }
-      .js .shown .plot span { opacity: 1 }
-      .js .bar::after { transform: scaleX(0); transform-origin: left; transition: transform 1.1s cubic-bezier(.2, .7, .2, 1) .2s }
-      .js .bar + .bar::after { transition-delay: .35s }
-      .js .shown .bar::after { transform: none }
-      details::details-content { block-size: 0; overflow: clip; transition: block-size .45s cubic-bezier(.2, .7, .2, 1), content-visibility .45s allow-discrete }
-      details[open]::details-content { block-size: auto }
+      .download { transition: opacity .2s ease, transform .2s ease }
       .download:hover { transform: translateY(-1px) }
-      .download { transition: color .2s ease, opacity .2s ease, transform .2s ease }
+      .download:active { transform: scale(.98) }
+      summary::before { transition: transform .35s var(--out) }
+      details::details-content { block-size: 0; overflow: clip; transition: block-size .45s var(--out), content-visibility .45s allow-discrete }
+      details[open]::details-content { block-size: auto }
+
+      .js header { animation: fade .7s ease backwards }
+      .js .hero h1 span { display: inline-block; animation: word .9s var(--out) backwards }
+      .js .hero h1 span:nth-child(2) { animation-delay: .07s }
+      .js .hero h1 span:nth-child(3) { animation-delay: .14s }
+      .js .hero h1 span:nth-child(4) { animation-delay: .21s }
+      .js .hero p span, .js .hero .download { animation: rise .9s var(--out) backwards }
+      .js .hero p span:nth-child(1) { animation-delay: .25s }
+      .js .hero p span:nth-child(2) { animation-delay: .33s }
+      .js .hero p span:nth-child(3) { animation-delay: .41s }
+      .js .hero .download { animation-delay: .52s }
+
+      .js section, .js footer { position: relative; border-color: transparent }
+      .js section::before, .js footer::before {
+        content: ""; position: absolute; inset: -1px 0 auto; height: 1px; background: var(--rule);
+        transform: scaleX(0); transform-origin: left; transition: transform 1.2s cubic-bezier(.45, 0, .2, 1) var(--wait, 0s);
+      }
+      .js .ruled::before { transform: none }
+
+      .js .reveal { opacity: 0; transform: translateY(26px); transition: opacity .8s ease var(--wait), transform .9s var(--out) var(--wait) }
+      .js .reveal.shown, .js .heading.reveal { opacity: 1; transform: none }
+      .js .heading h2 { transform: translateY(100%); clip-path: inset(-10% -2% 100%); transition: transform .9s var(--out) var(--wait), clip-path .9s var(--out) var(--wait) }
+      .js .heading.shown h2 { transform: none; clip-path: inset(-10% -2% -20%) }
+      .js .heading:not(.shown) a { opacity: 0 }
+      .js .heading a { transition: opacity .7s ease calc(var(--wait) + .3s), color .2s ease, text-underline-offset .2s ease }
+
+      .js .plot svg, .js .axis { transition: opacity .6s ease }
+      .js .plot:not(.run) svg, .js .plot:not(.run) + .axis, .js .plot span { opacity: 0 }
+      .js .plot span { transition: opacity .35s ease }
+      .js .plot .on { opacity: 1 }
+      .js .bar { transition: opacity .4s ease }
+      .js .bar:not(.run) { opacity: 0 }
+
+      .js .sync tbody tr { transition: opacity .5s ease, transform .6s var(--out); transition-delay: calc(var(--row) * 40ms) }
+      .js .sync table:not(.run) tbody tr { opacity: 0; transform: translateY(10px) }
+      .js .run td:nth-child(2) { color: var(--muted-text) }
+      .js .run .done td:nth-child(2) { color: var(--ink); animation: finish 1.4s ease }
+      .js details[open] :is(p, thead, tbody tr) { animation: rise .6s var(--out) backwards; animation-delay: calc(var(--row, 0) * 30ms + 60ms) }
     }
+    @keyframes finish { from, 25% { color: var(--renium) } }
+    @keyframes word { from { transform: translateY(100%); clip-path: inset(-10% -5% 100%) } to { clip-path: inset(-10% -5% -20%) } }
     @keyframes fade { from { opacity: 0 } }
     @keyframes rise { from { opacity: 0; transform: translateY(16px) } }
     @media (max-width: 720px) {
-      header { padding-block: 18px }
+      header { padding-block: 18px 12px; top: -6px; margin-bottom: 6px }
       header nav a:first-child { display: none }
       h1 { font-size: clamp(41px, 11vw, 58px) }
       .pair { grid-template-columns: 1fr; gap: 38px }
@@ -168,8 +218,8 @@
     }
   </style>
 </head>
-<body>
-  <header id="top">
+<body id="top">
+  <header>
     <a class="brand" href="#top"><img src="https://raw.githubusercontent.com/Superwheat/renium/main/assets/icon-white.png" width="30" height="30" alt="">Renium</a>
     <nav>
       <a href="#benchmarks">Benchmarks</a>
@@ -180,7 +230,7 @@
   </header>
   <main>
     <div class="hero">
-      <h1>Renium for Roblox Studio</h1>
+      <h1><span>Renium</span> <span>for</span> <span>Roblox</span> <span>Studio</span></h1>
       <p>
         <span>Two-way sync between Roblox Studio and local files.</span>
         <span>Track changes in Git and run playtests with your AI agent.</span>
@@ -318,38 +368,133 @@
   </footer>
   <script>
     (() => {
-      const still = !document.documentElement.classList.contains("js") || matchMedia("(prefers-reduced-motion: reduce)").matches || !("IntersectionObserver" in window);
-      const count = (el) => {
-        const match = el.textContent.match(/^([\d.]+)(.*)$/);
-        if (!match) return;
-        const [, number, unit] = match, end = parseFloat(number), places = (number.split(".")[1] || "").length;
-        const start = performance.now(), length = 1300;
+      const header = document.querySelector("header");
+      const stick = () => header.classList.toggle("stuck", scrollY > 12);
+      addEventListener("scroll", stick, { passive: true });
+      stick();
+      if (!document.documentElement.classList.contains("js") || matchMedia("(prefers-reduced-motion: reduce)").matches || !("IntersectionObserver" in window)) {
+        return document.documentElement.classList.remove("js");
+      }
+      const all = (selector, root = document) => [...root.querySelectorAll(selector)];
+      const read = (label) => {
+        const text = label.textContent, [, digits, unit] = text.match(/^([\d.,]+)(.*)$/);
+        return { text, unit, end: parseFloat(digits.replaceAll(",", "")), places: (digits.split(".")[1] || "").length, grouped: digits.includes(",") };
+      };
+      const write = ({ text, unit, end, places, grouped }, value) =>
+        value >= end ? text : (grouped ? Math.round(value).toLocaleString("en-US") : value.toFixed(places)) + unit;
+      const soft = (t) => t < .5 ? 2 * t * t : 1 - 2 * (1 - t) * (1 - t);
+      const out = (t) => 1 - Math.pow(1 - t, 3);
+
+      const race = (runners, length, ease, delay = 0) => {
+        for (const runner of runners) runner.number = read(runner.label);
+        const furthest = Math.max(...runners.map((runner) => runner.number.end));
+        if (runners[0].number.unit === " s") [length, ease] = [furthest * 1000, (t) => t];
+        const start = performance.now() + delay;
+        const draw = (t) => {
+          for (const { label, number, el, move } of runners) {
+            const value = Math.min(furthest * ease(t), number.end);
+            label.textContent = write(number, value);
+            move?.(value / number.end);
+            if (value >= number.end) el.classList.add("done");
+          }
+        };
         const step = (now) => {
-          const t = Math.min((now - start) / length, 1), eased = 1 - Math.pow(1 - t, 3);
-          el.textContent = (end * eased).toFixed(places) + unit;
+          const t = Math.min(Math.max((now - start) / length, 0), 1);
+          draw(t);
           if (t < 1) requestAnimationFrame(step);
         };
-        el.textContent = (0).toFixed(places) + unit;
+        draw(0);
         requestAnimationFrame(step);
       };
-      const items = [];
-      for (const section of document.querySelectorAll("main section")) {
-        section.querySelectorAll(".heading, .capabilities, .pair > *, details").forEach((el, i) => {
+
+      const line = (plot, polyline, label, limit) => {
+        const drawn = polyline.getAttribute("points"), points = drawn.split(" ").map((point) => point.split(",").map(Number));
+        const [width] = points.at(-1), [, height] = points[0], climb = height - points.at(-1)[1];
+        const head = document.createElement("i");
+        return { head, label: label.querySelector("b"), el: label, move: (part) => {
+          const top = height - climb * part, next = points.findIndex(([, y]) => y < top);
+          let tip = points.at(-1);
+          if (part < 1) {
+            const [x0, y0] = points[next - 1], [x1, y1] = points[next];
+            tip = [x0 + (x1 - x0) * (y0 - top) / (y0 - y1), top];
+          }
+          polyline.setAttribute("points", part < 1 ? [...points.slice(0, next), tip].join(" ") : drawn);
+          head.style.left = `calc((100% - var(--labels)) * ${tip[0] / width})`;
+          head.style.top = label.style.top = tip[1] / height * 100 + "%";
+          if (part === 1 || (limit - tip[1] / height) * plot.clientHeight > 42) label.classList.add("on");
+        } };
+      };
+
+      const start = (el) => {
+        el.classList.add("run");
+        if (el.matches(".plot")) {
+          const lines = all("polyline", el), labels = all("span", el), limit = parseFloat(labels[1].style.top) / 100;
+          const runners = lines.map((polyline, i) => line(el, polyline, labels[i], i ? 0 : limit));
+          el.firstElementChild.after(...runners.map((runner) => runner.head));
+          race(runners, 2600, soft, 150);
+        } else if (el.matches("table")) {
+          race(all("tbody tr", el).map((row) => ({ el: row, label: row.cells[1] })), 0, null, 450);
+        } else {
+          const bars = all(".bar", el.parentElement);
+          race(bars.map((bar) => ({ el: bar, label: bar.querySelector("b"), move: (part) => bar.style.setProperty("--grow", part) })), 1500, soft, 150);
+          bars.forEach((bar) => bar.classList.add("run"));
+        }
+      };
+
+      const watch = (elements, options, enter) => {
+        let first = true;
+        const observer = new IntersectionObserver((entries) => {
+          for (const entry of entries) {
+            if (!entry.isIntersecting) continue;
+            observer.unobserve(entry.target);
+            enter(entry.target, first);
+          }
+          first = false;
+        }, options);
+        elements.forEach((el) => observer.observe(el));
+      };
+
+      const reveals = [];
+      for (const section of all("main section")) {
+        all(".heading, .capabilities, .pair > *, details", section).forEach((el, i) => {
           el.classList.add("reveal");
-          el.style.transitionDelay = Math.min(i, 4) * 80 + "ms";
-          items.push(el);
+          el.style.setProperty("--wait", i * 90 + "ms");
+          reveals.push(el);
         });
       }
-      if (still) return items.forEach((el) => el.classList.add("shown"));
-      const seen = new IntersectionObserver((entries) => {
-        for (const entry of entries) {
-          if (!entry.isIntersecting) continue;
-          entry.target.classList.add("shown");
-          entry.target.querySelectorAll(".metric strong").forEach(count);
-          seen.unobserve(entry.target);
-        }
-      }, { rootMargin: "0px 0px -10% 0px", threshold: .15 });
-      items.forEach((el) => seen.observe(el));
+      all("tbody").forEach((body) => [...body.rows].forEach((row, i) => row.style.setProperty("--row", i)));
+      watch(all("main section, footer"), {}, (el, first) => {
+        if (first) el.style.setProperty("--wait", ".5s");
+        el.classList.add("ruled");
+      });
+      watch(reveals, { rootMargin: "0px 0px -8% 0px", threshold: .12 }, (el, first) => {
+        const wait = parseFloat(el.style.getPropertyValue("--wait")) + (first ? 500 : 0);
+        el.style.setProperty("--wait", wait + "ms");
+        el.classList.add("shown");
+        all(".metric strong", el).forEach((label) => race([{ el: label, label }], 1500, out, wait));
+      });
+      watch(all(".plot, .sync table, .bar:last-child"), { threshold: .6 }, start);
+
+      const hero = document.querySelector(".hero"), mark = header.querySelector("img");
+      const progress = document.createElement("div");
+      progress.className = "progress";
+      document.body.append(progress);
+      let queued = false;
+      const follow = () => {
+        queued = false;
+        const y = Math.max(scrollY, 0), left = Math.min(y / hero.offsetHeight, 1);
+        progress.style.transform = `scaleX(${y / Math.max(document.documentElement.scrollHeight - innerHeight, 1)})`;
+        mark.style.transform = `rotate(${y * .1}deg)`;
+        hero.style.opacity = 1 - left;
+        hero.style.transform = left ? `translateY(${y * .16}px) scale(${1 - left * .05})` : "";
+      };
+      const queue = () => {
+        if (!queued) queued = !!requestAnimationFrame(follow);
+      };
+      addEventListener("scroll", queue, { passive: true });
+      addEventListener("resize", queue);
+      all("details").forEach((el) => el.addEventListener("toggle", queue));
+      follow();
     })();
   </script>
 </body>
