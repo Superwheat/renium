@@ -20,8 +20,8 @@ use crate::automation::{commands::daemon_result, op};
 use crate::bytecode::{explorer::UI_PROPERTIES, stored_ui_command, tree_text::live_ui_text};
 use crate::cli::{
     BridgeConnectionArgs, EditorReviewDecisionArgs, ExecuteLuauArgs, GotoArgs, ListClientsArgs,
-    PackageActionArgs, PressArgs, RecordEndArgs, RecordStartArgs, SavesMode, ShotArgs,
-    StartStopPlayArgs, StudioChangeStateArgs, TypeArgs, UiArgs, WaitUntilArgs,
+    PackageActionArgs, PressArgs, RecordEndArgs, RecordStartArgs, SavesMode, ScreenReadArgs,
+    ShotArgs, StartStopPlayArgs, StudioChangeStateArgs, TypeArgs, UiArgs, WaitUntilArgs,
 };
 use crate::daemon::{daemon_control_request, try_daemon_control_request};
 use crate::snapshot::import::parse_services;
@@ -61,7 +61,7 @@ pub(crate) use console::{
 pub(crate) use input::input_result;
 pub(crate) use recording::{end as record_end_result, start as record_start_result};
 pub(crate) use recording_review::command as record_review_command;
-pub(crate) use wait_parts::condition_client;
+pub(crate) use wait_parts::{condition_client, screen_condition};
 
 fn console_entry_level(entry: &Value) -> &str {
     entry
@@ -1534,6 +1534,13 @@ fn check_play_start(
         {
             result["result"] = evaluate_after_wait(code, "server", limit(), &args);
         }
+        if has_client && args.screen.asks(args.client_result.is_some()) {
+            let mut request = args.screen.request(json!(1));
+            request["bridgeWaitSeconds"] = json!(args.bridge.wait_seconds);
+            request["bridgePorts"] = json!(args.bridge.ports);
+            let screen = daemon_control_request(op::UI, None, request, false);
+            add_screen(&mut result, screen, &args.screen);
+        }
         if let Some(code) = args.client_result.as_deref() {
             result["clientResult"] = evaluate_after_wait(code, "client", limit(), &args);
         }
@@ -1552,6 +1559,7 @@ fn check_play_start(
     if let Some(wait) = unmet
         && (args.result.is_some()
             || args.client_result.is_some()
+            || !args.screen.read.is_empty()
             || args.shot.is_some()
             || args.console.is_some())
     {
@@ -1673,6 +1681,7 @@ fn capture_play_shot(path: Option<PathBuf>, has_client: bool, args: &StartStopPl
         json!({
             "output": path.map(absolute_from_cwd),
             "client": has_client,
+            "noSettle": args.screen.no_settle,
             "bridgeWaitSeconds": args.bridge.wait_seconds,
             "bridgePorts": args.bridge.ports,
         }),
@@ -1757,7 +1766,7 @@ fn validate_play_waits(args: &StartStopPlayArgs) -> Result<()> {
         .into_iter()
         .flatten()
     {
-        wait_condition_body(condition)?;
+        check_condition(condition)?;
     }
     for result in [args.result.as_deref(), args.client_result.as_deref()]
         .into_iter()
@@ -1769,12 +1778,12 @@ fn validate_play_waits(args: &StartStopPlayArgs) -> Result<()> {
         bail!("--client-until waits on a client, and --mode run and server have none");
     }
     if until_runs_on_client(args) && matches!(args.mode.as_deref(), Some("run" | "server")) {
-        bail!(
-            "--until reads PlayerGui or LocalPlayer on a client, and --mode run and server have none"
-        );
+        bail!("--until reads what a client shows, and --mode run and server have none");
     }
-    if args.client_result.is_some() && matches!(args.mode.as_deref(), Some("run" | "server")) {
-        bail!("--client-result runs on a client, and --mode run and server have none");
+    if (args.client_result.is_some() || !args.screen.read.is_empty())
+        && matches!(args.mode.as_deref(), Some("run" | "server"))
+    {
+        bail!("--client-result and --read run on a client, and --mode run and server have none");
     }
     Ok(())
 }
@@ -4349,11 +4358,10 @@ fn play_virtual_input(
     let mut held = HashSet::new();
     let mut opened = false;
     while let Some(batch) = batches.pop_front() {
-        // A click that follows another action is asked again until its
-        // target is up: a panel the earlier action opened needs no wait
-        // written before it. The first action has nothing to wait for, and
-        // a refusal lets go of every held key, so nothing may be held: not by
-        // this request, nor by an earlier one, which the answers so far name.
+        // A click is asked again until its target is up: a panel the action
+        // before it opened needs no wait written before it. A refusal lets go
+        // of every held key, so nothing may be held: not by this request, nor
+        // by an earlier one, which the answers so far name.
         let keys_held = ["heldKeys", "heldButtons"].iter().any(|key| {
             merged
                 .as_ref()
@@ -4364,9 +4372,7 @@ fn play_virtual_input(
         let awaited = (held.is_empty() && !keys_held)
             .then(|| batch.first().filter(|action| is_click(action)))
             .flatten()
-            .map(|click| click["step"].as_u64())
-            .filter(|step| step.is_some_and(|step| step > 1))
-            .map(|step| (step, Instant::now() + CLICK_TARGET_WAIT));
+            .map(|click| (click["step"].as_u64(), Instant::now() + CLICK_TARGET_WAIT));
         batch
             .iter()
             .for_each(|action| note_held_input(&mut held, action));
@@ -4410,7 +4416,7 @@ fn play_virtual_input(
             };
             let waits = awaited.is_some_and(|(step, deadline)| {
                 result.get("failedStep").and_then(Value::as_u64) == step
-                    && click_target_may_appear(&failure.message)
+                    && click_target_may_appear(&failure.message, step, &result)
                     && Instant::now() < deadline
             });
             if !waits {
@@ -4506,7 +4512,10 @@ fn virtual_input_failure(batch: &[Value], result: &Value) -> Option<VirtualInput
         message
     };
     Some(VirtualInputFailure {
-        message: with_clickable_now(message, result),
+        message: match result["open"].as_str() {
+            Some(open) => format!("{message}. {open}"),
+            None => with_clickable_now(message, result),
+        },
         step: result
             .get("failedStep")
             .and_then(Value::as_u64)
@@ -4565,8 +4574,15 @@ const CLICK_TARGET_POLL: Duration = Duration::from_millis(150);
 const PRESS_ANSWER_MS: u64 = 1_500;
 
 /// Whether a click was refused before it was sent for a reason that time can
-/// mend: the target is not there yet, not shown yet or still covered.
-fn click_target_may_appear(message: &str) -> bool {
+/// mend: the target is not there yet, not shown yet or still covered. Before
+/// the first click nothing was sent that could put its target there or close
+/// the menu over it.
+fn click_target_may_appear(message: &str, step: Option<u64>, answer: &Value) -> bool {
+    if step <= Some(1) {
+        return answer["open"].is_null()
+            && message.starts_with("GUI element ")
+            && (message.contains(" is not visible: ") || message.contains(" is covered by "));
+    }
     [
         " is not visible: ",
         " is not on screen; ",
@@ -5039,6 +5055,14 @@ pub(crate) fn type_result(args: &TypeArgs, bridge: &BridgeServer) -> Result<Valu
     Ok(result)
 }
 
+/// A condition in paths is checked by the client that reads it.
+fn check_condition(condition: &str) -> Result<()> {
+    if screen_condition(condition) {
+        return Ok(());
+    }
+    wait_condition_body(condition).map(drop)
+}
+
 /// The body of the probe function a wait runs each check: a single expression
 /// is returned from it, and a chunk (statements with their own `return`) runs
 /// as is.
@@ -5199,8 +5223,15 @@ pub(crate) fn wait_until_result(args: &WaitUntilArgs, bridge: &BridgeServer) -> 
     if !args.timeout.is_finite() || !args.interval.is_finite() {
         bail!("--timeout and --interval must be finite numbers");
     }
-    let body = wait_condition_body(&args.condition)?;
+    let on_screen = target == BridgeTarget::Client && screen_condition(&args.condition);
+    let body = if on_screen {
+        String::new()
+    } else {
+        wait_condition_body(&args.condition)?
+    };
     let result_body = args.result.as_deref().map(wait_result_body).transpose()?;
+    let settles = target == BridgeTarget::Client && result_body.is_some() && !args.screen.no_settle;
+    let in_probe = result_body.as_deref().filter(|_| !settles && !on_screen);
     let timeout = args.timeout.max(0.1);
     let polled = args
         .slice
@@ -5213,23 +5244,64 @@ pub(crate) fn wait_until_result(args: &WaitUntilArgs, bridge: &BridgeServer) -> 
     } else {
         f64::INFINITY
     };
+    let mut first = true;
+    let read_result = |body: &str| {
+        let code = format!("return pcall(function()\n{body}\nend)");
+        run_luau_task(bridge, target, player, &code, DEFAULT_LUAU_TIMEOUT_SECONDS)
+    };
     loop {
         let slice = (polled - elapsed()).clamp(0.0, WAIT_PROBE_SLICE_SECONDS);
-        let code = wait_probe_code(&body, result_body.as_deref(), slice, interval, args.strict);
-        let limit = wait_probe_run_limit(slice, timeout - elapsed(), result_body.is_some());
-        let outcome = run_luau_task(bridge, target, player, &code, limit)?;
+        let mut seen = Value::Null;
+        let mut outcome = if on_screen {
+            let slice = if first { slice.min(1.0) } else { slice };
+            let request = json!({ "wait": args.condition, "seconds": slice, "first": first });
+            seen = read_screen(bridge, player, request)?;
+            first = false;
+            LuauTaskOutcome {
+                success: seen["met"] == true,
+                detail: seen["state"].clone(),
+                results: vec![seen["met"].clone(), seen["state"].clone()],
+            }
+        } else {
+            let code = wait_probe_code(&body, in_probe, slice, interval, args.strict);
+            let limit = wait_probe_run_limit(slice, timeout - elapsed(), in_probe.is_some());
+            run_luau_task(bridge, target, player, &code, limit)?
+        };
         let waited = elapsed();
         if outcome.success {
-            return Ok(met_condition_result(args, &outcome, waited));
+            let screen = settles.then(|| read_screen(bridge, player, json!({ "settle": true })));
+            if in_probe.is_none()
+                && let Some(body) = &result_body
+            {
+                let read = read_result(body)?;
+                outcome.results.extend([json!(read.success), read.detail]);
+            }
+            let mut record = met_condition_result(args, &outcome, waited);
+            if let Some(screen) = screen {
+                add_screen(&mut record, screen, &args.screen);
+            }
+            if seen["note"].is_string() {
+                record["note"] = seen["note"].take();
+            }
+            return Ok(record);
         }
         let detail = outcome.detail.as_str().unwrap_or_default();
         let failing = outcome.results.get(2) == Some(&Value::Bool(true));
         let timed_out = waited >= timeout;
         let mut lasting = None;
+        let missing = seen["missing"]["parent"]
+            .as_str()
+            .zip(seen["missing"]["name"].as_str());
+        let explain = || match missing {
+            Some((parent, name)) => explain_missing(bridge, target, player, parent, name, waited)
+                .map_or((None, false), |(reason, lasting)| (Some(reason), lasting)),
+            None if on_screen => (None, false),
+            None => explain_error(bridge, target, player, &body, detail, waited),
+        };
         if !(timed_out || args.strict && failing) {
-            if failing && !args.tolerant && waited >= next_look {
+            if (failing || missing.is_some()) && !args.tolerant && waited >= next_look {
                 next_look = waited * 2.0;
-                let (reason, lasts) = explain_error(bridge, target, player, &body, detail, waited);
+                let (reason, lasts) = explain();
                 lasting = lasts.then_some(reason);
             }
             if lasting.is_none() {
@@ -5239,21 +5311,20 @@ pub(crate) fn wait_until_result(args: &WaitUntilArgs, bridge: &BridgeServer) -> 
                 return Ok(json!({ "polling": true }));
             }
         }
-        let result = result_body.as_deref().map(|body| {
-            let code = format!("return pcall(function()\n{body}\nend)");
-            match run_luau_task(bridge, target, player, &code, DEFAULT_LUAU_TIMEOUT_SECONDS) {
-                Ok(read) if read.success => read.detail,
-                Ok(read) => json!({ "error": read.detail }),
-                Err(error) => json!({ "error": format!("{error:#}") }),
-            }
+        let result = result_body.as_deref().map(|body| match read_result(body) {
+            Ok(read) if read.success => read.detail,
+            Ok(read) => json!({ "error": read.detail }),
+            Err(error) => json!({ "error": format!("{error:#}") }),
         });
-        let look = look_at_condition(bridge, target, player, &body);
-        let reason = lasting
-            .unwrap_or_else(|| explain_error(bridge, target, player, &body, detail, waited).0)
-            .or_else(|| {
-                let (parent, name) = look.missing.as_ref()?;
-                Some(explain_missing(bridge, target, player, parent, name, waited)?.0)
-            });
+        let look = if on_screen {
+            wait_parts::Stopped::default()
+        } else {
+            look_at_condition(bridge, target, player, &body)
+        };
+        let reason = lasting.unwrap_or_else(|| explain().0).or_else(|| {
+            let (parent, name) = look.missing.as_ref()?;
+            Some(explain_missing(bridge, target, player, parent, name, waited)?.0)
+        });
         let mut why = look
             .said
             .filter(|_| !failing)
@@ -5263,7 +5334,17 @@ pub(crate) fn wait_until_result(args: &WaitUntilArgs, bridge: &BridgeServer) -> 
         let screen = (target == BridgeTarget::Client)
             .then(|| look_at_screen(bridge, player, look.element.as_deref(), &mut why))
             .flatten();
-        let mut record = if timed_out {
+        let mut record = if timed_out && on_screen {
+            why.insert(0, format!("Timed out after {timeout}s: {detail}"));
+            json!({
+                "ok": false,
+                "action": "wait",
+                "condition": args.condition,
+                "timedOut": true,
+                "elapsedSeconds": waited,
+                "error": why.join("; "),
+            })
+        } else if timed_out {
             wait_timed_out_result(&args.condition, timeout, &outcome.detail, waited, &why)
         } else {
             why.insert(0, format!("Wait expression failed: {detail}"));
@@ -5286,6 +5367,70 @@ pub(crate) fn wait_until_result(args: &WaitUntilArgs, bridge: &BridgeServer) -> 
             record["screen"] = json!(screen);
         }
         return Ok(record);
+    }
+}
+
+/// Asks a client's plugin to read its screen: to keep it for a comparison
+/// (`watch`), wait for a condition (`wait`), come to rest (`settle`), say what
+/// an input did (`changed`) and read paths (`read`).
+fn read_screen(bridge: &BridgeServer, player: Option<&str>, request: Value) -> Result<Value> {
+    let limit = Duration::from_secs_f64(request["seconds"].as_f64().unwrap_or_default() + 15.0);
+    let answer = bridge.call_for_selector_with_timeout(
+        "readScreen",
+        request,
+        BridgeTarget::Client,
+        player,
+        Some(limit),
+    )?;
+    ensure_plugin_api_ok(&answer)?;
+    Ok(answer)
+}
+
+/// What `--read` names on a client, once its screen is still.
+pub(crate) fn screen_result(
+    parameters: &Value,
+    args: &UiArgs,
+    bridge: &BridgeServer,
+) -> Result<Value> {
+    let player = args.player.as_deref();
+    if let Some(player) = player {
+        wait_for_player_bridge(bridge, player, args.bridge.wait_seconds)?;
+    }
+    let settle = parameters["noSettle"] != true;
+    read_screen(
+        bridge,
+        player,
+        json!({ "settle": settle, "read": parameters["read"] }),
+    )
+}
+
+/// Adds to `result` what a client said of its screen: the readings under
+/// `read` and what never stopped moving under `stillMoving`.
+pub(crate) fn add_screen(result: &mut Value, answer: Result<Value>, asked: &ScreenReadArgs) {
+    match answer {
+        Ok(mut answer) => {
+            if answer["stillMoving"].is_array() {
+                result["stillMoving"] = answer["stillMoving"].take();
+            }
+            if !asked.read.is_empty() {
+                result["read"] = answer["values"].take();
+            }
+        }
+        Err(error) if !asked.read.is_empty() => {
+            result["read"] = json!({ "error": format!("{error:#}") });
+        }
+        Err(_) => {}
+    }
+}
+
+impl ScreenReadArgs {
+    /// Whether a client is to be asked for its screen before `follows` reads it.
+    pub(crate) fn asks(&self, follows: bool) -> bool {
+        !self.read.is_empty() || follows && !self.no_settle
+    }
+
+    pub(crate) fn request(&self, player: Value) -> Value {
+        json!({ "player": player, "read": self.read, "noSettle": self.no_settle })
     }
 }
 
@@ -5641,6 +5786,10 @@ pub(crate) fn shot_result(args: &ShotArgs, bridge: &BridgeServer) -> Result<Valu
             BridgeTarget::Client,
         )
     };
+    let shows_client = play_running || args.client || player.is_some();
+    let screen = (shows_client && !args.no_settle && args.preview.is_none())
+        .then(|| read_screen(bridge, player, json!({ "settle": true })).ok())
+        .flatten();
     let output = match &args.output {
         Some(output) => output.clone(),
         None => captures::new_file(&format!("{}.png", automation_token("shot")))?,
@@ -5718,6 +5867,11 @@ pub(crate) fn shot_result(args: &ShotArgs, bridge: &BridgeServer) -> Result<Valu
         "target": target,
         "deviceSimulation": use_simulator,
     });
+    if let Some(moving) =
+        screen.and_then(|mut screen| screen.get_mut("stillMoving").map(Value::take))
+    {
+        result["stillMoving"] = moving;
+    }
     if cfg!(windows)
         && gui_target == BridgeTarget::Client
         && args.crop.is_none()
@@ -6000,7 +6154,7 @@ pub(crate) fn check_wait(args: &WaitUntilArgs) -> Result<()> {
     if let Some(seconds) = fixed_wait_seconds(&args.condition) {
         run_limit(seconds)?;
     } else {
-        wait_condition_body(&args.condition)?;
+        check_condition(&args.condition)?;
     }
     if let Some(result) = &args.result {
         wait_result_body(result)?;
@@ -6040,23 +6194,31 @@ pub(crate) fn wait_until_command(args: WaitUntilArgs) -> Result<()> {
                 "server": args.server,
                 "timeout": args.timeout,
                 "interval": args.interval,
+                "noSettle": args.screen.no_settle,
             }),
             &args.bridge,
             true,
         )?
     };
-    if wait_is_unmet(&result) && (args.result.is_some() || args.shot.is_some()) {
+    let reads = !args.screen.read.is_empty();
+    if wait_is_unmet(&result) && (args.result.is_some() || args.shot.is_some() || reads) {
         result["readAt"] = json!(unmet_read_at(&result));
     }
+    let player = args
+        .player
+        .or_else(|| condition_client(&args.condition).filter(|_| !args.client));
+    if reads {
+        let request = args.screen.request(json!(player));
+        let screen = daemon_result(op::UI, None, request, false, Some(&args.bridge));
+        add_screen(&mut result, screen, &args.screen);
+    }
     if let Some(path) = args.shot {
-        let player = args
-            .player
-            .or_else(|| condition_client(&args.condition).filter(|_| !args.client));
         let shot = input_command_result(
             op::SHOT,
             json!({
                 "output": path.map(absolute_from_cwd), "player": player,
-                "client":args.client || player.is_some()
+                "client":args.client || player.is_some(),
+                "noSettle": args.screen.no_settle,
             }),
             &args.bridge,
             true,
@@ -6094,6 +6256,7 @@ pub(crate) fn shot_command(args: ShotArgs) -> Result<()> {
             "cameraPosition": args.camera_position,
             "lookAt": args.look_at,
             "preview":args.preview,"previewSet":args.preview_set,"crop":args.crop,"annotate":args.annotate,"waitAssets":args.wait_assets,
+            "noSettle": args.no_settle,
         }),
         &args.bridge,
         true,
@@ -7607,7 +7770,11 @@ mod wait_condition_tests {
             };
             json!({ "ok": true, "results": results })
         });
-        let hidden = client_wait(&bridge, "gui.Main.News.Visible", "-t 0.1 --result state");
+        let hidden = client_wait(
+            &bridge,
+            "game.Players.Ann.PlayerGui.Main.News.Visible",
+            "-t 0.1 --result state",
+        );
         assert_eq!(hidden["timedOut"], true);
         assert_eq!(hidden["result"]["daily"], true);
         assert_eq!(hidden["screen"], "Main.Daily is open");
@@ -7623,6 +7790,54 @@ mod wait_condition_tests {
             error.contains("; Workspace.Lobby has Spawn, no Ads; the server has one at ServerStorage.Ads; raise -t"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn a_wait_in_paths_is_read_from_the_screen_and_its_result_once_that_is_still() {
+        let bridge = play_session(|client, request| {
+            if let Some(condition) = request["wait"].as_str() {
+                assert!(client);
+                let (met, state) = match condition {
+                    "Main.Shop" => (true, "Main.Shop is there"),
+                    "Main.News" => (false, "Main.News is not visible: it has Visible=false"),
+                    _ => (false, "Path segment 'Typo' matched nothing under Main"),
+                };
+                let missing = (condition == "Main.Typo")
+                    .then(|| json!({ "parent": "Players.Ann.PlayerGui.Main", "name": "Typo" }));
+                return json!({ "ok": true, "met": met, "state": state, "missing": missing });
+            }
+            if request["settle"] == true {
+                return json!({ "ok": true, "stillMoving": ["Main.Timer"] });
+            }
+            if request["code"].is_string() {
+                return json!({ "ok": true, "results": [true, 5] });
+            }
+            json!({ "ok": true, "items": [], "lasting": true })
+        });
+        let met = client_wait(&bridge, "Main.Shop", "-t 5 --result coins()");
+        assert_eq!((&met["ok"], &met["result"]), (&json!(true), &json!(5)));
+        assert_eq!(met["value"], "Main.Shop is there");
+        assert_eq!(met["stillMoving"], json!(["Main.Timer"]));
+        let at_once = client_wait(&bridge, "Main.Shop", "-t 5 --result coins() --no-settle");
+        assert_eq!(at_once["result"], 5);
+        assert!(at_once["stillMoving"].is_null());
+        let unmet = client_wait(&bridge, "Main.News", "-t 0.1");
+        assert_eq!(unmet["timedOut"], true);
+        assert_eq!(
+            unmet["error"],
+            "Timed out after 0.1s: Main.News is not visible: it has Visible=false"
+        );
+        let lost = client_wait(&bridge, "Main.Typo", "-t 60");
+        assert_eq!(lost["expressionError"], true, "{lost}");
+        let error = lost["error"].as_str().unwrap();
+        assert!(
+            error.contains("nothing in this place is called Typo"),
+            "{error}"
+        );
+        let luau = "game.Players.LocalPlayer:GetAttribute('Ready')";
+        let settled = client_wait(&bridge, luau, "-t 5 --result coins()");
+        assert_eq!(settled["stillMoving"], json!(["Main.Timer"]));
+        assert_eq!(settled["result"], 5);
     }
 
     #[test]
@@ -7667,7 +7882,10 @@ mod wait_condition_tests {
             json!({ "ok": true, "results": results })
         });
         for (condition, reason) in [
-            ("Players.LocalPlayer.Name", "`Players` is not defined"),
+            (
+                "Players.LocalPlayer:GetAttribute('Ready')",
+                "`Players` is not defined",
+            ),
             (
                 "game.ServerStorage.Vault.Open",
                 "only the server has ServerStorage.Vault",
@@ -7737,6 +7955,9 @@ mod wait_condition_tests {
                     json!({ "ok": !condition.starts_with("unmet"), "timedOut": true })
                 }
                 op::LUAU => json!({ "ok": true, "results": [1] }),
+                op::UI if params["read"].is_array() => {
+                    json!({ "ok": true, "values": { "Coins": 5 }, "stillMoving": ["Main.Timer"] })
+                }
                 op::UI => {
                     assert_eq!(params["include"], json!(["screen"]));
                     json!({ "ok": true, "screen": "Main.Daily is open" })
@@ -7762,7 +7983,7 @@ mod wait_condition_tests {
             "--until unmet.LocalPlayer",
         ] {
             let (held, output, asked) = check(&format!(
-                "play -s {waits} --result 1 --client-result 1 --shot --console 5"
+                "play -s {waits} --result 1 --client-result 1 --read Coins --shot --console 5"
             ));
             assert!(!held, "{waits}");
             assert_eq!(output["readAt"], "timeout", "{output}");
@@ -7771,11 +7992,13 @@ mod wait_condition_tests {
                 (&output["result"], &output["clientResult"]),
                 (&json!(1), &json!(1))
             );
+            assert_eq!(output["read"], json!({ "Coins": 5 }));
+            assert_eq!(output["stillMoving"], json!(["Main.Timer"]));
             assert!(output["console"].is_array() && output["shot"]["ok"] == true);
             use op::{CONSOLE, LUAU, SHOT, UI, WAIT};
             assert_eq!(
                 asked,
-                [WAIT, LUAU, LUAU, SHOT, CONSOLE, CONSOLE, UI],
+                [WAIT, LUAU, UI, LUAU, SHOT, CONSOLE, CONSOLE, UI],
                 "{waits}"
             );
         }
@@ -7906,24 +8129,32 @@ mod virtual_input_tests {
             "a click under a held key stays in its call"
         );
 
-        assert!(click_target_may_appear(
-            "GUI element Main.Shop.Redeem is not visible: Main.Shop has Visible=false"
-        ));
-        assert!(click_target_may_appear(
-            "GUI element A.B is covered by A.Popup"
-        ));
-        assert!(click_target_may_appear(
-            "Path segment 'Shop' not found under Players.A.PlayerGui.Main"
-        ));
-        assert!(click_target_may_appear(
-            "Path segment 'Redeem' matched nothing under Main.Shop. Nearby: Main.Shop.Close"
-        ));
-        assert!(click_target_may_appear(
-            "Workspace.Door is not on screen; turn the camera or go there first (rbx go)"
-        ));
-        assert!(!click_target_may_appear(
-            "Expected one Activated and MouseButton1Click event, got 0 and 0"
-        ));
+        let hidden = "GUI element Main.Shop.Redeem is not visible: Main.Shop has Visible=false";
+        let covered = "GUI element A.B is covered by A.Popup";
+        let later = |message: &str| click_target_may_appear(message, Some(2), &json!({}));
+        let first = |message: &str| click_target_may_appear(message, Some(1), &json!({}));
+        for message in [hidden, covered] {
+            assert!(later(message) && first(message));
+            let open = json!({ "open": "A is open; inp click A.Close closes it" });
+            assert!(click_target_may_appear(message, Some(2), &open));
+            assert!(
+                !click_target_may_appear(message, Some(1), &open),
+                "nothing was sent that closes the menu"
+            );
+        }
+        for message in [
+            "Path segment 'Shop' not found under Players.A.PlayerGui.Main",
+            "Path segment 'Redeem' matched nothing under Main.Shop. Nearby: Main.Shop.Close",
+            "Workspace.Door is not on screen; turn the camera or go there first (rbx go)",
+        ] {
+            assert!(later(message) && !first(message));
+        }
+        for message in [
+            "Expected one Activated and MouseButton1Click event, got 0 and 0",
+            "GUI element Main.Buy is disabled (Interactable is false); nothing was pressed",
+        ] {
+            assert!(!later(message) && !first(message));
+        }
 
         let refused = "Path 'Workspace.Crate' matched no GuiObject";
         let click = |path| [input::click_command(path, false, 30, 1)];

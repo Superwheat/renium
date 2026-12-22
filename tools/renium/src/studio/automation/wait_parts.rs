@@ -233,9 +233,99 @@ impl ConditionParts {
     }
 }
 
+/// The words a condition in Luau starts with.
+const LUAU_STARTS: &[&str] = &[
+    "Enum",
+    "Workspace",
+    "_G",
+    "bit32",
+    "buffer",
+    "coroutine",
+    "debug",
+    "do",
+    "false",
+    "for",
+    "function",
+    "game",
+    "if",
+    "local",
+    "math",
+    "nil",
+    "os",
+    "plugin",
+    "repeat",
+    "return",
+    "script",
+    "shared",
+    "string",
+    "table",
+    "task",
+    "true",
+    "utf8",
+    "vector",
+    "while",
+    "workspace",
+];
+
+const COMPARISONS: [char; 5] = ['=', '~', '<', '>', '!'];
+
+/// Whether a condition is written in paths, which a client reads from its
+/// screen, and not in Luau: `Trade.Window`, `not Trade.Window`,
+/// `Trade.Ask.Text~="" and LocalPlayer@Coins>=50`, `Menu.Play|Menu.Resume`.
+pub(crate) fn screen_condition(condition: &str) -> bool {
+    let mut parts: Vec<String> = Vec::new();
+    for alternative in condition.split('|') {
+        for (index, piece) in alternative.split(" and ").enumerate() {
+            let starts_part = index == 0
+                || piece.trim_start().starts_with("not ")
+                || piece
+                    .split_whitespace()
+                    .take(2)
+                    .any(|word| word.contains(['.', '@', '=', '<', '>', '~']));
+            match parts.last_mut() {
+                Some(part) if !starts_part => {
+                    part.push_str(" and ");
+                    part.push_str(piece);
+                }
+                _ => parts.push(piece.to_string()),
+            }
+        }
+    }
+    parts.iter().all(|part| {
+        let part = part.trim();
+        let part = part.strip_prefix("not ").unwrap_or(part).trim_start();
+        let (path, value) = part
+            .find(COMPARISONS)
+            .map_or((part, ""), |at| part.split_at(at));
+        let value = value.trim_start_matches(COMPARISONS).trim();
+        let root = path
+            .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+            .next()
+            .unwrap_or_default();
+        let named = root.starts_with(|c: char| c.is_alphabetic() || c == '_')
+            || path
+                .strip_prefix('#')
+                .is_some_and(|id| id.starts_with(|c: char| c.is_ascii_digit()));
+        named
+            && (!LUAU_STARTS.contains(&root) || path.contains('@') || path.contains("::"))
+            && !path.contains(" or ")
+            && !path
+                .replace("::", "")
+                .contains(['(', ')', '{', '}', '"', '\'', ':', '+', '*', '/', '\n'])
+            && (value.starts_with(['"', '\''])
+                || value.starts_with("Enum.")
+                || value.parse::<f64>().is_ok()
+                || !value.contains(['(', ')', '.', '\n']))
+    })
+}
+
 /// The client a condition has to run on, by name or number: the one whose
-/// PlayerGui it looks into, or the first when it reads LocalPlayer.
+/// PlayerGui it looks into, or the first when it is written in paths or reads
+/// LocalPlayer.
 pub(crate) fn condition_client(condition: &str) -> Option<String> {
+    if screen_condition(condition) {
+        return Some("1".to_string());
+    }
     static NEXT: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
             r#"\bPlayerGui\b(?:["']\s*(?:,\s*[\w.]+\s*)?)?[)\]\s]*([A-Za-z]+|[~=]=|[^\s\w]?)"#,
@@ -385,6 +475,44 @@ mod tests {
             assert_eq!(lookup.element, None);
         }
         assert!(look("return workspace.Lobby ~= nil").is_none());
+    }
+
+    #[test]
+    fn a_condition_in_paths_is_read_from_a_client() {
+        for condition in [
+            "Trade.Window",
+            "MainMenu",
+            "not Trade.Window",
+            "Trade.Window.Countdown.Text~=\"\"",
+            "Trade.Ask.Text ~= 'a (b)' and LocalPlayer@Coins >= 50",
+            "Trade.Ask.Text~\"won and lost\"",
+            "Menu.Play|Menu.Resume",
+            "Menu::Terms and Conditions",
+            "Shop.List.Row[2].Price.Text=1.5",
+            "Shop.List.Visible == true",
+            "Workspace.Door@Open",
+            "Players.LocalPlayer.leaderstats.Coins > 10",
+            "Shop.Buy.AutomaticSize=Enum.AutomaticSize.XY",
+        ] {
+            assert!(screen_condition(condition), "{condition}");
+            assert_eq!(condition_client(condition).as_deref(), Some("1"));
+        }
+        for condition in [
+            "workspace.Door.Open.Value",
+            "workspace:GetAttribute('Ready') ~= nil",
+            "game.Players.LocalPlayer.PlayerGui.Main.Shop.Visible",
+            "local gui = Main return gui.Shop.Visible",
+            "return Main.Shop",
+            "Players:GetPlayers()[1] ~= nil",
+            "Trade.Window and workspace.Door.Open.Value",
+            "Trade.Window or Trade.Ask",
+            "#game.Players:GetPlayers() > 1",
+            "ready()",
+            "true",
+            "30s",
+        ] {
+            assert!(!screen_condition(condition), "{condition}");
+        }
     }
 
     #[test]

@@ -41,8 +41,9 @@ use crate::snapshot::import::parse_services;
 use crate::studio::automation::{
     compact_live_status, condition_client, editor_review_decision_result, execute_luau_result,
     get_console_output_result, goto_result, input_result, kill_orphans_result, orphan_summaries,
-    press_result, record_end_result, record_start_result, shot_result, start_stop_play_result,
-    studio_change_state_result, type_result, ui_result, wait_until_result,
+    press_result, record_end_result, record_start_result, screen_condition, screen_result,
+    shot_result, start_stop_play_result, studio_change_state_result, type_result, ui_result,
+    wait_until_result,
 };
 use crate::studio::bridge::{
     BridgeRequestLease, BridgeServer, BridgeTarget, RequestEditRuntime, RequestGateGuard,
@@ -2570,7 +2571,11 @@ fn automation_dispatch_operation(
             if parameters.get("player").is_none() {
                 wait_for_play_target(bridge, bridge_wait_seconds, BridgeTarget::Client)?;
             }
-            ui_result(&studio_args::ui(parameters)?, bridge)
+            let parsed = studio_args::ui(parameters)?;
+            if parameters["read"].is_array() {
+                return screen_result(parameters, &parsed, bridge);
+            }
+            ui_result(&parsed, bridge)
         }
         op::PRESS => {
             if parameters.get("player").is_none() {
@@ -5143,9 +5148,11 @@ fn send_wait_to_its_client(parameters: &mut Value) {
     let Some(client) = parameters["condition"].as_str().and_then(condition_client) else {
         return;
     };
-    parameters["ranOn"] = json!(format!(
-        "client {client}: only a client has LocalPlayer and what its scripts change in PlayerGui"
-    ));
+    if !screen_condition(parameters["condition"].as_str().unwrap_or_default()) {
+        parameters["ranOn"] = json!(format!(
+            "client {client}: only a client has LocalPlayer and what its scripts change in PlayerGui"
+        ));
+    }
     parameters["player"] = json!(client);
     parameters["server"] = json!(false);
 }

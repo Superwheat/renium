@@ -81,7 +81,8 @@ const QUICK_START: &str = concat!(
     "To check behavior in Play use test --push FILE... --until EXPR --server LUAU --shot: one call, one session. ",
     "For interactive Play use play -s, lc CODE or l --server CODE, then play -x. ",
     "Send play -s, play -r or test --push (--keep-open if checks follow) as its own call and the checks as the next call in the same message: calls for one place run in order. ",
-    "Use wait -p 1 EXPR --result EXPR --shot or inp -p 1 click PATH wait-for PATH 5s --shot. ",
+    "inp -p 1 click Shop.Buy says what changed; it, --read Shop.Title.Text LocalPlayer@Coins, --result and --shot wait for a still screen, so write no wait before them. ",
+    "wait -p 1 'Shop.Window and LocalPlayer@Coins>0' --shot. ",
     "sc [-p 1|--studio], or from any point with --camera-position X,Y,Z --look-at X,Y,Z. Captures need no path or cleanup; name a file only when the user wants it. gm PROMPT --name NAME --wait-job. oc CATEGORY ACTION, oc routes for discovery. See RENIUM.md."
 );
 
@@ -785,7 +786,7 @@ impl Server {
                 Some((i, "wait")) if args.get(i + 1).is_some_and(|s| crate::studio::automation::fixed_wait_seconds(s).is_some())))
             && !self.suggested_conditions.swap(true, Ordering::Relaxed)
         {
-            content.push(text_content("Wait for readiness with wait --server EXPR --result EXPR, wait -p 1 EXPR --shot or inp wait-for PATH 5s --shot.".into()));
+            content.push(text_content("Wait for readiness with wait --server EXPR --result EXPR, wait -p 1 Shop.Window --shot or inp wait-for PATH 5s. Clicks, --read, --result and --shot on a client need no wait before them: they wait for a still screen.".into()));
         }
         content.extend(self.update_notice(&cwd, cancelled, worker_version.as_deref()));
         self.replies.finish(content, images, failed)

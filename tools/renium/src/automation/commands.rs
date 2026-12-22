@@ -9,7 +9,7 @@ use serde_json::{Map, Value, json};
 
 use super::{client, op};
 use crate::app;
-use crate::cli::BridgeConnectionArgs;
+use crate::cli::{BridgeConnectionArgs, ScreenReadArgs};
 use crate::cloud;
 use crate::daemon::{daemon_control_request, daemon_project_root};
 use crate::project::config;
@@ -208,8 +208,10 @@ pub(crate) struct InputArgs {
         value_name = "FILE.png"
     )]
     shot: Option<Option<PathBuf>>,
+    #[command(flatten)]
+    screen: ScreenReadArgs,
     #[arg(
-        required_unless_present_any = ["result", "shot"],
+        required_unless_present_any = ["result", "shot", "read"],
         trailing_var_arg = true,
         allow_hyphen_values = true
     )]
@@ -736,7 +738,7 @@ fn action(name: &str) -> &'static str {
         "scroll-up" | "su" => "scroll-up",
         "scroll-down" | "sd" => "scroll-down",
         "wait" => "wait",
-        "wait-for" | "wf" | "wait-clickable" | "wait-any" => "wait-for",
+        "wait-for" | "wf" | "wait-gone" | "wait-clickable" | "wait-any" => "wait-for",
         "hold" => "hold",
         "stick" => "stick",
         "trigger" => "trigger",
@@ -824,15 +826,22 @@ fn unknown_action(command: &str, next: Option<&String>) -> anyhow::Error {
     };
     if matches!(
         option,
-        "shot" | "result" | "failure-shot" | "frames-ms" | "profile" | "player"
+        "shot"
+            | "result"
+            | "read"
+            | "no-settle"
+            | "failure-shot"
+            | "frames-ms"
+            | "profile"
+            | "player"
     ) {
         let value = next.map_or("VALUE", String::as_str);
         return anyhow::anyhow!(
-            "'{command}' is an option of inp, not an action, so nothing was sent. Write `--{option} {value}`; --shot and --result run once, after the last action"
+            "'{command}' is an option of inp, not an action, so nothing was sent. Write `--{option} {value}`; --shot, --result and --read run once, after the last action"
         );
     }
     anyhow::anyhow!(
-        "Unknown input action '{command}'. Valid actions: click, click-if-visible, right-click, move (hover), down, up, right-down, right-up, drag, right-drag, scroll-up, scroll-down, key, key-down (kd), key-up (ku), hold, text, wait, wait-for, wait-any, wait-clickable, press, dismiss, stick, trigger"
+        "Unknown input action '{command}'. Valid actions: click, click-if-visible, right-click, move (hover), down, up, right-down, right-up, drag, right-drag, scroll-up, scroll-down, key, key-down (kd), key-up (ku), hold, text, wait, wait-for, wait-gone, wait-clickable, press, dismiss, stick, trigger"
     )
 }
 
@@ -931,21 +940,21 @@ fn input_actions(tokens: &[String]) -> Result<Vec<Value>> {
                     "wait-for takes a GUI path such as MainMenu.PlayBtn, not coordinates '{value}'"
                 );
             }
+            let condition = if command == "wait-gone" {
+                value
+                    .split('|')
+                    .map(|path| format!("not {}", path.trim()))
+                    .collect::<Vec<_>>()
+                    .join(" and ")
+            } else {
+                value.clone()
+            };
             let mut entry = Map::new();
             entry.insert("action".to_string(), json!(kind));
-            entry.insert("path".to_string(), json!(value));
+            entry.insert("path".to_string(), json!(condition));
             index += 2;
             if command == "wait-clickable" {
                 entry.insert("actionable".into(), json!(true));
-            }
-            if command == "wait-any" {
-                let alternatives = value.split('|').map(str::trim).collect::<Vec<_>>();
-                anyhow::ensure!(
-                    (2..=12).contains(&alternatives.len())
-                        && alternatives.iter().all(|s| !s.is_empty()),
-                    "Use `rbx inp wait-any 'A|B' 5s` (2 to 12 paths)"
-                );
-                entry.insert("alternatives".into(), json!(alternatives));
             }
             let ms = if let Some(parsed) = tokens
                 .get(index)
@@ -1030,6 +1039,8 @@ struct TrailingInputOptions {
     actions: Vec<String>,
     player: Option<String>,
     result: Option<String>,
+    read: Vec<String>,
+    no_settle: bool,
     shot: Option<Option<PathBuf>>,
     place: Option<String>,
     wait_seconds: Option<f64>,
@@ -1058,6 +1069,15 @@ fn lift_trailing_input_options(tokens: &[String]) -> Result<TrailingInputOptions
             }
             continue;
         }
+        if flag == "--read" {
+            lifted.read.extend(inline.map(str::to_owned));
+            while let Some(path) =
+                iter.next_if(|next| !next.starts_with('-') && action(next).is_empty())
+            {
+                lifted.read.push(path.clone());
+            }
+            continue;
+        }
         let mut value = || {
             inline
                 .map(str::to_owned)
@@ -1074,6 +1094,7 @@ fn lift_trailing_input_options(tokens: &[String]) -> Result<TrailingInputOptions
                 )
             }
             "--result" => lifted.result = Some(value()?),
+            "--no-settle" => lifted.no_settle = true,
             "--player" | "-p" => lifted.player = Some(value()?),
             "--place" => lifted.place = Some(value()?),
             "--wait-seconds" | "-w" => {
@@ -1199,7 +1220,16 @@ pub(crate) fn input_only_waits(args: &InputArgs) -> bool {
 }
 
 fn read_input(args: &mut InputArgs) -> Result<(TrailingInputOptions, Vec<Value>)> {
+    // `--read` before the actions ends at the first of them.
+    let paths = &mut args.screen.read;
+    if let Some(at) = paths.iter().position(|token| !action(token).is_empty()) {
+        let mut tokens = paths.split_off(at);
+        tokens.append(&mut args.actions);
+        args.actions = tokens;
+    }
     let mut lifted = lift_trailing_input_options(&args.actions)?;
+    paths.append(&mut lifted.read);
+    args.screen.no_settle |= lifted.no_settle;
     args.profile = lifted.profile.or(args.profile);
     args.failure_shot = lifted.failure_shot.take().or(args.failure_shot.take());
     args.frames_ms = lifted.frames_ms.take().or(args.frames_ms.take());
@@ -1243,12 +1273,25 @@ pub(crate) fn input(mut args: InputArgs, project: Option<&Path>) -> Result<()> {
         .collect::<Vec<_>>();
     let dispatch = || -> Result<Value> {
         if actions.is_empty() {
-            return Ok(json!({"ok":true,"actions":0}));
+            let mut result = json!({"ok":true,"actions":0});
+            if args.screen.asks(args.result.is_some()) {
+                let request = args.screen.request(json!(args.player));
+                let screen = daemon_result(op::UI, project, request, false, Some(&args.bridge));
+                crate::studio::automation::add_screen(&mut result, screen, &args.screen);
+            }
+            return Ok(result);
         }
         daemon_result(
             op::INPUT,
             project,
-            json!({"player":args.player,"actions":actions,"profileSeconds":args.profile,"timeAction":args.frames_ms.is_some()}),
+            json!({
+                "player": args.player,
+                "actions": actions,
+                "profileSeconds": args.profile,
+                "timeAction": args.frames_ms.is_some(),
+                "noSettle": args.screen.no_settle,
+                "read": args.screen.read,
+            }),
             false,
             Some(&args.bridge),
         )
@@ -1274,7 +1317,7 @@ pub(crate) fn input(mut args: InputArgs, project: Option<&Path>) -> Result<()> {
         daemon_result(
             op::SHOT,
             project,
-            json!({"output":output,"player":args.player,"client":true}),
+            json!({"output":output,"player":args.player,"client":true,"noSettle":args.screen.no_settle || args.frames_ms.is_some()}),
             false,
             Some(&args.bridge),
         )
@@ -1319,6 +1362,9 @@ pub(crate) fn input(mut args: InputArgs, project: Option<&Path>) -> Result<()> {
             let shot = capture(path)
                 .context("Input completed. Retry just the capture with sc on the same player")?;
             result["shot"] = shot["path"].clone();
+            if !shot["stillMoving"].is_null() {
+                result["stillMoving"] = shot["stillMoving"].clone();
+            }
             if !shot["clickSize"].is_null() {
                 for key in ["width", "height", "clickSize"] {
                     result[key] = shot[key].clone();
@@ -1476,6 +1522,106 @@ mod open_check_tests {
     }
 
     #[test]
+    fn what_a_call_reads_ends_where_an_action_or_option_starts() {
+        use clap::FromArgMatches;
+        let read = |line: &[&str]| {
+            let matches = InputArgs::augment_args(clap::Command::new("inp"))
+                .get_matches_from([&["inp"][..], line].concat());
+            let mut args = InputArgs::from_arg_matches(&matches).unwrap();
+            let (_, actions) = read_input(&mut args).unwrap();
+            (
+                args.screen.read,
+                args.screen.no_settle,
+                args.player,
+                actions,
+            )
+        };
+        let click = json!({ "action": "click", "path": "Shop.Buy" });
+        let paths = vec![
+            "Trade.Ask.Text".to_string(),
+            "LocalPlayer@Coins".to_string(),
+        ];
+        for line in [
+            &[
+                "-p",
+                "1",
+                "click",
+                "Shop.Buy",
+                "--read",
+                "Trade.Ask.Text",
+                "LocalPlayer@Coins",
+            ][..],
+            &[
+                "--read",
+                "Trade.Ask.Text",
+                "LocalPlayer@Coins",
+                "click",
+                "Shop.Buy",
+                "-p",
+                "1",
+            ],
+            &[
+                "click",
+                "Shop.Buy",
+                "--read",
+                "Trade.Ask.Text",
+                "LocalPlayer@Coins",
+                "-p",
+                "1",
+            ],
+        ] {
+            assert_eq!(
+                read(line),
+                (
+                    paths.clone(),
+                    false,
+                    Some("1".to_string()),
+                    vec![click.clone()]
+                ),
+                "{line:?}"
+            );
+        }
+        let (paths, no_settle, _, actions) =
+            read(&["click", "Shop.Buy", "--no-settle", "--read=Trade.Ask"]);
+        assert_eq!((paths, no_settle), (vec!["Trade.Ask".to_string()], true));
+        assert_eq!(actions, [click]);
+        assert!(read(&["--read", "Trade.Ask"]).3.is_empty());
+    }
+
+    #[test]
+    fn a_call_without_actions_reads_the_screen_before_its_result() {
+        use clap::FromArgMatches;
+        let answer = |line: &[&str]| {
+            let matches = InputArgs::augment_args(clap::Command::new("inp"))
+                .get_matches_from([&["inp"][..], line].concat());
+            let args = InputArgs::from_arg_matches(&matches).unwrap();
+            app::output::capture_output(app::output::CaptureMode::Text, || input(args, None))
+                .1
+                .unwrap()
+        };
+        crate::daemon::TEST_DAEMON.set(Some(|operation, params| match operation {
+            op::UI => {
+                assert_eq!(params["noSettle"], false);
+                json!({ "ok": true, "values": { "Trade.Ask.Text": "Accept?" } })
+            }
+            op::LUAU => json!({ "results": [7] }),
+            _ => {
+                assert_eq!(params["read"], json!(["Trade.Ask.Text"]));
+                assert_eq!(params["noSettle"], true);
+                json!({ "ok": true, "actions": 1, "changed": "nothing" })
+            }
+        }));
+        let looked = answer(&["--read", "Trade.Ask.Text", "--result", "f()"]);
+        let clicked = answer(&["click", "A", "--read", "Trade.Ask.Text", "--no-settle"]);
+        crate::daemon::TEST_DAEMON.set(None);
+        assert_eq!(
+            looked,
+            json!({ "actions": 0, "read": { "Trade.Ask.Text": "Accept?" }, "result": 7 })
+        );
+        assert_eq!(clicked, json!({ "actions": 1, "changed": "nothing" }));
+    }
+
+    #[test]
     fn input_waits_keep_units_and_alternatives() {
         let words = |s: &str| {
             s.split_ascii_whitespace()
@@ -1486,7 +1632,7 @@ mod open_check_tests {
         let actions = input_actions(&lifted.actions).unwrap();
         assert_eq!(actions[0]["ms"], 15_000);
         assert!(actions[0].get("warning").is_none());
-        assert_eq!(actions[1]["alternatives"], json!(["A", "B"]));
+        assert_eq!(actions[1]["path"], "A|B");
         assert_eq!(actions[1]["ms"], 300);
         assert_eq!(actions[2]["actionable"], true);
         assert_eq!(actions[2]["ms"], 60000);
@@ -1528,13 +1674,19 @@ mod open_check_tests {
         let usage = input_actions(&words("no-such-action"))
             .unwrap_err()
             .to_string();
-        for action in ["wait-any", "wait-clickable", "click-if-visible"] {
+        let gone = input_actions(&words("wait-gone A|B 2s click C")).unwrap();
+        assert_eq!(
+            gone[0],
+            json!({ "action": "wait-for", "path": "not A and not B", "ms": 2000 })
+        );
+        for action in ["wait-gone", "wait-clickable", "click-if-visible"] {
             assert!(usage.contains(action));
         }
         for (typed, option) in [
             ("shot out.png", "`--shot out.png`"),
             ("screenshot out.png", "`--shot out.png`"),
             ("result ready", "`--result ready`"),
+            ("read Shop.Title", "`--read Shop.Title`"),
         ] {
             let refusal = input_actions(&words(&format!("click X {typed}")))
                 .unwrap_err()

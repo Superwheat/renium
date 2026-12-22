@@ -1744,6 +1744,8 @@ pub(super) struct StudioDeviceArgs {
         value_name = "FILE"
     )]
     pub(super) shot: Option<PathBuf>,
+    #[command(flatten)]
+    pub(super) screen: ScreenReadArgs,
     #[arg(
         long,
         help = "portrait, landscape, landscape-left, landscape-right, landscape-sensor, or sensor"
@@ -2073,7 +2075,7 @@ pub(super) struct StartStopPlayArgs {
     #[arg(help = BLOCK_HTTP_HELP, long)]
     pub(super) block_http: bool,
     #[arg(
-        help = "After starting, wait until this Luau expression is true on the server, or on the client when it reads PlayerGui or LocalPlayer",
+        help = "After starting, wait until this Luau expression is true on the server, or on the client when it reads PlayerGui or LocalPlayer or is written in paths (Shop.Window, 'Shop.Title.Text~=\"\"')",
         long,
         value_name = "LUAU",
         allow_hyphen_values = true,
@@ -2192,6 +2194,8 @@ pub(super) struct StartStopPlayArgs {
         conflicts_with_all = ["stop", "add_players", "leave", "kill_orphans"]
     )]
     pub(super) shot: Option<Option<PathBuf>>,
+    #[command(flatten)]
+    pub(super) screen: ScreenReadArgs,
     #[arg(skip)]
     pub(super) stop_on_failure: bool,
     #[arg(skip)]
@@ -2265,7 +2269,7 @@ pub(super) struct TestPlayArgs {
     )]
     pub(super) at: Option<String>,
     #[arg(
-        help = "Wait until this Luau expression is true on the server, or on the client when it reads PlayerGui or LocalPlayer",
+        help = "Wait until this Luau expression is true on the server, or on the client when it reads PlayerGui or LocalPlayer or is written in paths (Shop.Window, 'Shop.Title.Text~=\"\"')",
         long,
         value_name = "LUAU",
         allow_hyphen_values = true
@@ -2316,6 +2320,8 @@ pub(super) struct TestPlayArgs {
         value_name = "FILE.png"
     )]
     pub(super) shot: Option<Option<PathBuf>>,
+    #[command(flatten)]
+    pub(super) screen: ScreenReadArgs,
     #[arg(help = "Return the last N console entries", long, value_name = "N")]
     pub(super) console: Option<u64>,
     #[arg(
@@ -2369,6 +2375,7 @@ impl TestPlayArgs {
             kill_orphans: false,
             push: self.push,
             shot: self.shot,
+            screen: self.screen,
             stop_on_failure: !self.keep_open,
             session_device: None,
         }
@@ -2779,6 +2786,22 @@ pub(super) struct TypeArgs {
     pub(super) enter: bool,
 }
 
+#[derive(Default, clap::Args)]
+pub(crate) struct ScreenReadArgs {
+    #[arg(
+        help = "Read these on the client once its screen is still and return them as read: Shop.Window (shown or why not, text, size, center), Shop.Title.Text, LocalPlayer@Coins",
+        long,
+        value_name = "PATH",
+        num_args = 1..
+    )]
+    pub(crate) read: Vec<String>,
+    #[arg(
+        help = "Read and capture at once instead of first waiting, up to 1.5 s, for the screen to come to rest",
+        long
+    )]
+    pub(crate) no_settle: bool,
+}
+
 #[derive(Parser)]
 pub(super) struct WaitUntilArgs {
     #[arg(long, help = "End at the first expression error")]
@@ -2792,7 +2815,7 @@ pub(super) struct WaitUntilArgs {
     #[command(flatten)]
     pub(super) bridge: BridgeConnectionArgs,
     #[arg(
-        help = "Luau expression, or a chunk that returns one, that must become true; or a duration such as 30s, 500ms or 2m to wait that long",
+        help = "What must become true: paths on a client's screen (Trade.Window, 'not Trade.Window', 'Trade.Ask.Text~=\"\" and LocalPlayer@Coins>=50', 'A|B'), a Luau expression, or a chunk that returns one; or a duration such as 30s, 500ms or 2m to wait that long",
         value_name = "LUAU_CONDITION",
         allow_hyphen_values = true
     )]
@@ -2835,6 +2858,8 @@ pub(super) struct WaitUntilArgs {
         help = "Capture the selected client or Studio as soon as the condition holds or the wait ends unmet; pass FILE.png only to keep it"
     )]
     pub(super) shot: Option<Option<PathBuf>>,
+    #[command(flatten)]
+    pub(super) screen: ScreenReadArgs,
     /// Seconds a longer wait has run before this slice of it.
     #[arg(skip)]
     pub(super) waited: f64,
@@ -2904,6 +2929,11 @@ pub(super) struct ShotArgs {
     pub(super) annotate: Option<String>,
     #[arg(long,value_name="SECONDS",num_args=0..=1,default_missing_value="5",help="Wait up to this long for visible images (default 5 seconds)")]
     pub(super) wait_assets: Option<f64>,
+    #[arg(
+        long,
+        help = "Capture a running client at once instead of first waiting, up to 1.5 s, for its screen to come to rest"
+    )]
+    pub(super) no_settle: bool,
     #[command(flatten)]
     pub(super) bridge: BridgeConnectionArgs,
     #[arg(

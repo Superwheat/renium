@@ -7,8 +7,8 @@ use serde_json::{Map, Value};
 use super::op;
 use crate::cli::{
     BridgeConnectionArgs, EditorReviewDecisionArgs, ExecuteLuauArgs, GotoArgs,
-    PluginConsoleOutputArgs, PressArgs, ProjectSourceArgs, SavesMode, ShotArgs, StartStopPlayArgs,
-    StudioChangeStateArgs, StudioDeviceArgs, TypeArgs, UiArgs, WaitUntilArgs,
+    PluginConsoleOutputArgs, PressArgs, ProjectSourceArgs, SavesMode, ScreenReadArgs, ShotArgs,
+    StartStopPlayArgs, StudioChangeStateArgs, StudioDeviceArgs, TypeArgs, UiArgs, WaitUntilArgs,
 };
 use crate::studio::automation::{DEFAULT_LUAU_TIMEOUT_SECONDS, run_limit};
 
@@ -225,6 +225,7 @@ pub(super) fn play(operation: u16, parameters: &Value) -> Result<StartStopPlayAr
         no_ready: boolean(object, "noReady")?,
         kill_orphans: false,
         push: None,
+        screen: Default::default(),
         shot: None,
         stop_on_failure: false,
     })
@@ -267,6 +268,7 @@ pub(super) fn shot(root: &Path, parameters: &Value) -> Result<ShotArgs> {
         crop: string(object, "crop"),
         annotate: string(object, "annotate"),
         wait_assets: optional_number(object, "waitAssets")?,
+        no_settle: boolean(object, "noSettle")?,
         bridge: bridge(object)?,
         output: string(object, "output").map(|output| root.join(output)),
         path: None,
@@ -285,6 +287,7 @@ pub(super) fn device(parameters: &Value) -> Result<StudioDeviceArgs> {
         devices: string(object, "device").into_iter().collect(),
         player: string(object, "player"),
         result: None,
+        screen: Default::default(),
         shot: None,
         orientation: string(object, "orientation"),
         scaling_mode: string(object, "scalingMode"),
@@ -351,6 +354,10 @@ pub(super) fn wait(parameters: &Value) -> Result<WaitUntilArgs> {
         timeout: run_limit(number(object, "timeout", 60.0)?)?,
         interval: number(object, "interval", 0.25)?,
         result: string(object, "result"),
+        screen: ScreenReadArgs {
+            read: Vec::new(),
+            no_settle: boolean(object, "noSettle")?,
+        },
         shot: None,
         waited: number(object, "waited", 0.0)?,
         slice: optional_number(object, "slice")?,
