@@ -177,7 +177,7 @@ Renium uses a native helper for operations outside the Studio plugin API, includ
 
 We’re confident nobody gets banned for using Renium. [Roblox itself says](https://devforum.roblox.com/t/an-update-on-automated-action-against-modified-clients/3640609/460) you can use a modified Roblox player in places you can edit, and Renium only modifies Roblox Studio, which can’t even join public servers. The developer has used it on their own account for months without a ban.
 
-Roblox doesn’t make or approve Renium.
+Renium isn’t affiliated with or endorsed by Roblox.
 
 ## Links & License
 
