@@ -7143,7 +7143,6 @@ mod play_state_tests {
 #[cfg(test)]
 mod compact_result_tests {
     use super::*;
-    use crate::app::output::{CaptureMode, capture_output};
 
     #[test]
     fn a_play_start_answers_with_what_the_next_step_needs() {

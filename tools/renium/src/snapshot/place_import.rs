@@ -1107,7 +1107,7 @@ mod tests {
                     project_root: root.clone(),
                     src_root: "src".into(),
                 },
-                services: String::new(),
+                services: Vec::new(),
                 output: root.join(output),
                 format: None,
                 base: None,

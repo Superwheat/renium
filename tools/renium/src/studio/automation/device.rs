@@ -86,7 +86,7 @@ fn close_toolbar(bridge: &BridgeServer, target: BridgeTarget, runtime: &str) -> 
 }
 
 fn play_client(bridge: &BridgeServer, edit: &str, player: Option<&str>) -> Result<Option<String>> {
-    if play_clients_by_state(bridge, edit).0.is_empty() {
+    if PlayState::read(bridge, edit)?.running.is_empty() {
         return Ok(None);
     }
     bridge
