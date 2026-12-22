@@ -308,14 +308,13 @@ def restart_without_a_known_launch(ctx: Context):
 
 
 def start_right_after_a_stop(ctx: Context):
-    """PLAY-007: play -s at once after play -x starts; a retried start names its attempts and reason."""
+    """PLAY-007: play -s at once after play -x starts on the first request."""
     _play(ctx)
     ctx.rbx("play", "-x", timeout=120)
     try:
         again = ctx.rbx("play", "-s", timeout=240)
-        ctx.expect(again.get("action") == "start", f"start after stop: {again.json}")
-        if "retriedAfterMs" in (again.json or {}):
-            ctx.expect((again.get("startAttempts") or 0) >= 2 and again.get("retryReason"), f"retried start: {again.json}")
+        ctx.expect(again.get("action") == "start" and again.get("playersReady") is True, f"start after stop: {again.json}")
+        ctx.expect("retriedAfterMs" not in (again.json or {}), f"start after stop was retried: {again.json}")
     finally:
         _stop(ctx)
 
