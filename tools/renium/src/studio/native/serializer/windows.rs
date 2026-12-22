@@ -54,10 +54,11 @@ mod undo_selection;
 pub(crate) use audio::{AudioOutputGate, AudioPacket, AudioSampleFormat, AudioTap};
 pub(crate) use fps::{FpsController, helper_loaded as fps_helper_loaded};
 pub(crate) use gamepad::{
-    GamepadAction, GamepadInitialState, GamepadSessionReady, GamepadStateReport, VIRTUAL_DEVICE_ID,
-    connect_gamepad_session, disconnect_gamepad_runtimes, execute_gamepad_actions,
-    has_live_gamepad_session, prune_gamepad_sessions, release_gamepad_inputs,
-    set_gamepad_connected, set_gamepad_slot,
+    GamepadAction, GamepadInitialState, GamepadSessionReady, GamepadStateReport, NativeInput,
+    VIRTUAL_DEVICE_ID, connect_gamepad_session, disconnect_gamepad_runtimes,
+    execute_gamepad_actions, has_live_gamepad_session, open_native_input, prune_gamepad_sessions,
+    release_gamepad_inputs, release_native_inputs, send_native_input, set_gamepad_connected,
+    set_gamepad_slot,
 };
 pub(crate) use import::{CREATED_ROW, read_service_payload};
 pub(crate) use observation::{AttributeGuard, begin_attribute_guard, begin_attribute_relay};

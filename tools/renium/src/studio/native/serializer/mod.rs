@@ -23,11 +23,11 @@ mod windows;
 #[cfg(windows)]
 pub(crate) use windows::{
     AudioOutputGate, AudioPacket, AudioSampleFormat, AudioTap, FpsController, GamepadAction,
-    GamepadInitialState, GamepadSessionReady, GamepadStateReport, VIRTUAL_DEVICE_ID,
+    GamepadInitialState, GamepadSessionReady, GamepadStateReport, NativeInput, VIRTUAL_DEVICE_ID,
     connect_gamepad_session, disconnect_gamepad_runtimes, execute_gamepad_actions,
-    fps_helper_loaded, has_live_gamepad_session, keep_selection_across_undo,
-    prune_gamepad_sessions, release_gamepad_inputs, set_gamepad_connected, set_gamepad_slot,
-    suppress_package_notices,
+    fps_helper_loaded, has_live_gamepad_session, keep_selection_across_undo, open_native_input,
+    prune_gamepad_sessions, release_gamepad_inputs, release_native_inputs, send_native_input,
+    set_gamepad_connected, set_gamepad_slot, suppress_package_notices,
 };
 
 use std::time::Duration;

@@ -31,6 +31,10 @@ inline std::string TooLargeText(std::size_t size) {
 // direct uncompressed Http::post, and 11 StudioPublishService::PublishAs(int64,
 // int64, int64, bool, Variant, bool, bool) with [universeId, placeId, groupId,
 // voidVariantType] in the trailing 32-byte payload and booleans in enums[0..3].
+// 12 is SendKeyEvent(bool down, KeyCode, bool repeated, shared_ptr<Instance>)
+// with [down, KeyCode] in enums and 13 SendMouseButtonEvent(int x, int y, int
+// button, bool down, shared_ptr<Instance>, int repeatCount) with [x, y,
+// button * 2 + down]; both name no window.
 // Mode 5 names the address and the content type as its two strings and takes
 // the body beside the request; `enums` then holds the live DataModel reference
 // (8 bytes) and the receiver offset, and the request type is the engine's
@@ -624,6 +628,18 @@ __declspec(noinline) inline DWORD GuardPublishAs(PublishAsInvocation* call) {
 }
 #endif
 
+#ifdef _WIN32
+template<class... Arguments>
+void CallMember(void* target, std::uint64_t function, Arguments... arguments) {
+    struct Receiver {};
+    using Function = void(Receiver::*)(Arguments...);
+    Function member;
+    static_assert(sizeof(member) == sizeof(function));
+    std::memcpy(&member, &function, sizeof(member));
+    (reinterpret_cast<Receiver*>(target)->*member)(std::move(arguments)...);
+}
+#endif
+
 template<class Read>
 std::shared_ptr<Completion> Begin(void* target, std::shared_ptr<void> hold,
     const char* bytes, std::size_t size, Read read, std::string third = {}) {
@@ -638,7 +654,8 @@ std::shared_ptr<Completion> Begin(void* target, std::shared_ptr<void> hold,
     PostPlan postPlan{};
     const bool yields = Yields(input.mode);
     const bool uncompressedPost = input.mode == 10;
-    if (input.mode < 1 || input.mode > 11 || (input.reserved && (input.mode == 3 || (input.mode >= 6 && input.mode <= 9) || input.mode == 11)) || input.field < 8 || input.field > 65520
+    const bool plays = (input.mode >= 6 && input.mode <= 9) || input.mode == 12 || input.mode == 13;
+    if (input.mode < 1 || input.mode > 13 || (input.reserved && (input.mode == 3 || plays || input.mode == 11)) || input.field < 8 || input.field > 65520
         || input.field % 8
         || (uncompressedPost ? !ReadPostPlan(input, bytes, size, postPlan)
             : yields ? !ReadYieldSites(input, bytes, size, sites)
@@ -741,49 +758,30 @@ std::shared_ptr<Completion> Begin(void* target, std::shared_ptr<void> hold,
         }
     }
 #endif
-    else if (input.mode >= 6 && input.mode <= 9) {
+    else if (plays) {
 #ifdef _WIN32
-        struct Receiver {};
+        int values[3];
+        std::memcpy(values, input.enums, sizeof(values));
+        if (input.firstSize != (input.mode == 9 ? 12u : 0u) || input.secondSize != 0)
+            throw std::runtime_error("Invalid virtual input request");
         if (input.mode == 6 || input.mode == 7) {
-            if (input.firstSize != 0 || input.secondSize != 0)
-                throw std::runtime_error("Invalid gamepad connection request");
-            using Function = void(Receiver::*)(int);
-            Function member;
-            static_assert(sizeof(member) == sizeof(input.function));
-            std::memcpy(&member, &input.function, sizeof(member));
-            (reinterpret_cast<Receiver*>(target)->*member)(static_cast<int>(input.enums[0]));
+            CallMember(target, input.function, values[0]);
         } else if (input.mode == 8) {
-            if (input.firstSize != 0 || input.secondSize != 0)
-                throw std::runtime_error("Invalid gamepad button request");
-            using Function = void(Receiver::*)(int, int, int);
-            Function member;
-            static_assert(sizeof(member) == sizeof(input.function));
-            std::memcpy(&member, &input.function, sizeof(member));
-            (reinterpret_cast<Receiver*>(target)->*member)(
-                static_cast<int>(input.enums[0]),
-                static_cast<int>(input.enums[1]),
-                static_cast<int>(input.enums[2]));
+            CallMember(target, input.function, values[0], values[1], values[2]);
+        } else if (input.mode == 12) {
+            CallMember(target, input.function, values[0] != 0, values[1], false, std::shared_ptr<void>());
+        } else if (input.mode == 13) {
+            CallMember(target, input.function, values[0], values[1], values[2] >> 1, (values[2] & 1) != 0, std::shared_ptr<void>(), 0);
         } else {
-            if (input.firstSize != 12 || input.secondSize != 0)
-                throw std::runtime_error("Invalid gamepad axis request");
             float axes[3]{};
             std::memcpy(axes, bytes + sizeof(input), sizeof(axes));
             if (!std::isfinite(axes[0]) || !std::isfinite(axes[1]) || !std::isfinite(axes[2]))
                 throw std::runtime_error("Gamepad axis values must be finite");
-            using Function = void(Receiver::*)(int, int, float, float, float);
-            Function member;
-            static_assert(sizeof(member) == sizeof(input.function));
-            std::memcpy(&member, &input.function, sizeof(member));
-            (reinterpret_cast<Receiver*>(target)->*member)(
-                static_cast<int>(input.enums[0]),
-                static_cast<int>(input.enums[1]),
-                axes[0],
-                axes[1],
-                axes[2]);
+            CallMember(target, input.function, values[0], values[1], axes[0], axes[1], axes[2]);
         }
         result->Finish("ok", true);
 #else
-        throw std::runtime_error("Native gamepad functions are unavailable on this platform");
+        throw std::runtime_error("Native virtual input is unavailable on this platform");
 #endif
     }
     else if (input.mode == 11) {

@@ -216,6 +216,14 @@ fn bound_func_rtti_matcher_accepts_749_and_750_and_rejects_mismatches() {
             ".?AV?$BoundFuncDesc@VVirtualInputManager@RBX@@$$A6AXH@Z$0A@V?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@$00@Reflection@RBX@@",
         ),
         (
+            gamepad::KEY.signature,
+            ".?AV?$BoundFuncDesc@VVirtualInputManager@RBX@@$$A6AX_NW4KeyCode@2@0V?$shared_ptr@VInstance@RBX@@@std@@@Z$0A@V?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@5@$03@Reflection@RBX@@",
+        ),
+        (
+            gamepad::MOUSE_BUTTON.signature,
+            ".?AV?$BoundFuncDesc@VVirtualInputManager@RBX@@$$A6AXHHH_NV?$shared_ptr@VInstance@RBX@@@std@@H@Z$0A@V?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@4@$05@Reflection@RBX@@",
+        ),
+        (
             ".?AV?$BoundFuncDesc@VInstance@RBX@@$$A6A?AV?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@H@Z$0A@$00@Reflection@RBX@@",
             ".?AV?$BoundFuncDesc@VInstance@RBX@@$$A6A?AV?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@H@Z$0A@V34@$00@Reflection@RBX@@",
         ),

@@ -21,7 +21,20 @@ local virtualTask = {
 }
 
 local Vector2 = roblox.Vector2
-local Enum = roblox.Enum
+-- Roblox hands out one object per enum item, Lune a new one each time.
+local Enum = setmetatable({}, {
+	__index = function(enums, name)
+		local items, byName = roblox.Enum[name]:GetEnumItems(), {}
+		for _, item in items do
+			byName[item.Name] = item
+		end
+		byName.GetEnumItems = function()
+			return items
+		end
+		enums[name] = byName
+		return byName
+	end,
+})
 local INSET = Vector2.new(0, 58)
 local CENTER = Vector2.new(640, 360)
 
@@ -45,6 +58,7 @@ local SUPERCLASS = {
 -- game TextBox focuses it and that a press elsewhere releases that focus are
 -- assumptions the maintainer verifies live.
 local engine = { frame = 0 }
+local BOUND = "VirtualInput::SendKey: key is permanently bound to a CoreGUI core action. VirtualInput cannot process this key."
 local coreGui
 local playerGui
 
@@ -344,15 +358,17 @@ function virtualInput:SendMousePosition(position)
 end
 function virtualInput:SendKey(down, keyCode, repeated)
 	if coreKeyboardFocus() then
-		error("VirtualInput::SendKey: CoreGUI has keyboard focus. VirtualInput cannot process this key.")
+		error(engine.focusRefusal)
 	end
-	if keyCode == Enum.KeyCode.Escape then
-		error("VirtualInput::SendKey: key is permanently bound to a CoreGUI core action. VirtualInput cannot process this key.")
+	local bound = engine.boundKeys[keyCode.Name]
+	if bound and not (keyCode.Name == "One" and engine.hiddenCore.Backpack) then
+		error(bound)
 	end
 	if repeated and keyCode ~= Enum.KeyCode.Backspace then
 		error("VirtualInput::SendKey: isRepeatedKey is only valid for text manipulation keys.")
 	end
 	table.insert(engine.delivered, `{keyCode.Name} {if down then "down" else "up"}`)
+	engine.keysDown[keyCode.Name] = if down then true else nil
 end
 -- Text reaches a game TextBox only from the frame after its focus landed,
 -- and `dropTextSends` emulates the engine dropping that many sends outright.
@@ -386,6 +402,20 @@ local guiService = setmetatable({
 		return nil
 	end,
 })
+local starterGui = {
+	GetCoreGuiEnabled = function(_, kind)
+		return not engine.hiddenCore[kind.Name]
+	end,
+	SetCoreGuiEnabled = function(_, kind, enabled)
+		engine.toggles += 1
+		for name, overlay in engine.overlays do
+			if kind == Enum.CoreGuiType.All or kind.Name == name then
+				engine.hiddenCore[name] = not enabled
+				overlay.Visible = enabled
+			end
+		end
+	end,
+}
 local consoleMessage
 local services = {
 	HttpService = { GenerateGUID = function() return "test-runtime" end },
@@ -420,10 +450,6 @@ local services = {
 		end },
 	},
 	StudioTestService = { EditModeActive = false, CanLeaveTest = function() return false end },
-	StarterGui = {
-		GetCoreGuiEnabled = function() return true end,
-		SetCoreGuiEnabled = function() end,
-	},
 	Players = players,
 	GuiService = guiService,
 	Workspace = { CurrentCamera = { ViewportSize = Vector2.new(1280, 720) } },
@@ -463,6 +489,7 @@ local api = RuntimeApi.create({}, {
 local function reset(options)
 	coreGui = new("CoreGui", nil, { Name = "CoreGui" })
 	services.CoreGui = coreGui
+	services.StarterGui = starterGui
 	if playerGui ~= nil then
 		playerGui:Destroy()
 	end
@@ -484,6 +511,12 @@ local function reset(options)
 	engine.buttonChanges = {}
 	engine.pressTarget = nil
 	engine.published = false
+	engine.boundKeys = { Escape = BOUND }
+	engine.focusRefusal = "VirtualInput::SendKey: CoreGUI has keyboard focus. VirtualInput cannot process this key."
+	engine.keysDown = {}
+	engine.overlays = {}
+	engine.hiddenCore = {}
+	engine.toggles = 0
 end
 
 local function favoritePrompt(name)
@@ -859,4 +892,259 @@ favoritePrompt()
 message = failure({ { type = "press", label = "Buy" } })
 assert(string.find(message, "No visible Roblox button is labelled or named 'Buy'; the open Roblox prompts have 'No', 'Yes'", 1, true), message)
 
-print("Renium CoreGui purchase-prompt guard tests passed")
+api.getMouseLocation = function()
+	local held = {}
+	for name in engine.keysDown do
+		held[#held + 1] = name
+	end
+	return { ok = true, answered = true, heldKeys = table.concat(held, ",") }
+end
+local KEY_NAMES = {}
+for _, keyCode in Enum.KeyCode:GetEnumItems() do
+	KEY_NAMES[keyCode.Value] = keyCode.Name
+end
+local MOUSE_BUTTONS = { [0] = "MouseButton1", [1] = "MouseButton2", [2] = "MouseButton3" }
+local native, nativeHeld = {}, {}
+local function playNatively(event, down)
+	local name = if event.x then MOUSE_BUTTONS[event.code] else KEY_NAMES[event.code]
+	nativeHeld[name] = if down then event else nil
+	native[#native + 1] = `{name} {if down then "down" else "up"}`
+	assert(not engine.hiddenCore.Backpack and not engine.hiddenCore.Chat, "Roblox UI stands while it takes an input")
+	if event.x == nil then
+		engine.keysDown[name] = if down then true else nil
+		if name == "Escape" and down then
+			engine.menuOpen = not engine.menuOpen
+		end
+		return
+	end
+	native[#native] ..= ` {event.x},{event.y}`
+	engine.buttons[name] = down
+	local top = coreGui:GetGuiObjectsAtPosition(event.x - INSET.X, event.y - INSET.Y)[1]
+	if down then
+		engine.pressTarget = top
+	elseif top ~= nil and top == engine.pressTarget and event.code == 0 then
+		top.MouseButton1Click:Fire()
+	end
+end
+local function releaseNatively()
+	for _, event in table.clone(nativeHeld) do
+		playNatively(event, false)
+	end
+end
+-- Sends a request the way the daemon does, and lets go of what it holds
+-- itself when the request fails.
+local function daemon(actions, unavailable)
+	native = {}
+	local rest, answers = actions, {}
+	while true do
+		local ok, answer = pcall(send, rest)
+		if not ok then
+			answer = { ok = false, error = tostring(answer) }
+		end
+		answers[#answers + 1] = answer
+		local event = answer.native
+		if event ~= nil and unavailable then
+			assert(send({ { type = "release" } }).ok)
+			answer, event = { ok = false }, nil
+		end
+		if event == nil then
+			if not answer.ok then
+				releaseNatively()
+			end
+			return answer, answers
+		end
+		playNatively(event, event.down)
+		rest = table.move(rest, event.index + 1, #rest, 1, {})
+		rest[1] = table.clone(rest[1])
+		rest[1].sent = event
+	end
+end
+local function played()
+	return table.concat(native, ",")
+end
+local function press(key)
+	return { type = "key", key = key, down = true }, { type = "key", key = key, down = false }
+end
+local function chain(...)
+	local all = {}
+	for _, list in { ... } do
+		table.move(list, 1, #list, #all + 1, all)
+	end
+	return all
+end
+
+for name, refusal in { One = BOUND, Tab = BOUND, Escape = BOUND, F7 = BOUND, F9 = "Roblox took this key." } do
+	reset()
+	engine.boundKeys[name] = refusal
+	local down, up = press(name)
+	result = daemon({ down, { type = "wait", ms = 60 }, up })
+	assert(result.ok, result.error)
+	assert(played() == `{name} down,{name} up` and delivered() == "", played() .. "; " .. delivered())
+	assert(result.keysObserved[name] == true and result.heldKeys == nil, "the key is seen pressed and let go of")
+end
+do
+	reset()
+	engine.boundKeys.Tab = BOUND
+	local tab, tabUp = press("Tab")
+	result = daemon({ press("W"), tab })
+	assert(result.ok and table.concat(result.heldKeys, ",") == "Tab,W" and result.keysObserved.Tab, result.error)
+	assert(played() == "Tab down" and delivered() == "W down", "a key Roblox leaves alone stays with VirtualInput")
+	result = daemon({ tabUp })
+	assert(result.ok and played() == "Tab up" and table.concat(result.heldKeys, ",") == "W", played())
+	engine.boundKeys.Tab = nil
+	result = daemon({ tab, tabUp, { type = "key", key = "W", down = false } })
+	assert(result.ok and played() == "" and delivered() == "W down,Tab down,Tab up,W up", delivered())
+end
+do
+	reset()
+	local down, up = press("Escape")
+	result = daemon({ down, up })
+	assert(result.ok and engine.menuOpen, "Escape opens the menu")
+	engine.boundKeys.Tab = BOUND
+	for _, name in { "Return", "Tab" } do
+		result = daemon({ (press(name)) })
+		assert(not result.ok and string.find(result.error, "`inp dismiss`", 1, true) and played() == "", "no other key reaches the menu")
+	end
+	engine.focusRefusal = "Roblox takes the keys now."
+	result = daemon({ (press("Return")) })
+	assert(not result.ok and played() == "", "whatever words the engine refuses every key with")
+	result = daemon({ down, up })
+	assert(result.ok and not engine.menuOpen and played() == "Escape down,Escape up", "Escape closes the menu")
+	local e, eUp = press("E")
+	send({ e })
+	engine.menuOpen = true
+	result = daemon({ eUp })
+	assert(result.ok and result.heldKeys == nil and played() == "E up", "a key held since before the menu is let go of under it")
+end
+for _, unavailable in { false, true } do
+	reset()
+	engine.boundKeys.Tab = BOUND
+	if unavailable then
+		result = daemon({ press("W"), (press("Tab")) }, true)
+	else
+		daemon({ (press("Tab")) })
+		result = daemon({ press("Q"), { type = "click", path = "Hud.Missing", step = 2 } })
+	end
+	assert(not result.ok and next(engine.keysDown) == nil, "a request that fails holds nothing")
+	assert(send({ { type = "wait", ms = 0 } }).heldKeys == nil, "and reports nothing held")
+end
+do
+	reset()
+	engine.boundKeys.One = BOUND
+	daemon({ (press("One")) })
+	api.requestCancellation()
+	result = send({ { type = "wait", ms = 0 } })
+	assert(result.heldKeys[1] == "One", "a key only the daemon can let go of stays listed")
+	releaseNatively()
+	assert(send({ { type = "wait", ms = 0 } }).heldKeys == nil, "until the game no longer holds it")
+end
+for _, waited in { {}, { { type = "wait", ms = 1000 } } } do
+	reset()
+	engine.boundKeys.One = BOUND
+	services.RunService.RenderStepped = newSignal()
+	local delay = virtualTask.delay
+	virtualTask.delay = function() end
+	local started = virtualClock + 0.25 + #waited
+	local actions = chain(waited, { press("One") })
+	actions[1].timed, actions[1].profileSeconds = true, 0.25
+	local _, answers = daemon(actions)
+	virtualTask.delay = delay
+	assert(#answers == 3 and answers[1].actionUnixMs == math.round(started * 1000), "the first key times the request")
+	assert(answers[2].actionUnixMs == nil and answers[3].actionUnixMs == nil)
+	assert(answers[1].profile == nil and answers[2].profile == nil and answers[3].profile ~= nil, "one profile spans the request")
+end
+
+local function overlay(kind, x, y, width, height)
+	local layer = coreGui:FindFirstChildOfClass("ScreenGui") or new("ScreenGui", coreGui, { Name = "RobloxGui" })
+	local position, size = at(x, y, width, height)
+	engine.overlays[kind] = new("Frame", layer, { Name = kind, AbsolutePosition = position, AbsoluteSize = size })
+	return engine.overlays[kind]
+end
+local chosen
+local function hotbar()
+	reset()
+	engine.boundKeys.One = BOUND
+	chosen = {}
+	local bar = overlay("Backpack", 500, 580, 280, 60)
+	for index = 1, 3 do
+		local position, size = at(500 + (index - 1) * 70, 580, 60, 60)
+		local slot = new("TextButton", bar, { Name = tostring(index), Active = true, AbsolutePosition = position, AbsoluteSize = size })
+		slot.MouseButton1Click:Connect(function()
+			chosen[#chosen + 1] = index
+		end)
+	end
+	local position, size = at(10, -48, 300, 200)
+	new("Frame", overlay("Chat", 0, -58, 320, 220), { Name = "Log", Active = true, AbsolutePosition = position, AbsoluteSize = size })
+end
+local function clickPoint(x, y, unmarked)
+	local function pressed(isDown)
+		return { type = "button", button = "left", x = x, y = y, down = isDown }
+	end
+	return { { type = "move", x = x, y = y, hotbar = not unmarked }, pressed(true), { type = "wait", ms = 30 }, pressed(false) }
+end
+local GAME_CLICK = "move,MouseButton1 down,MouseButton1 up"
+
+hotbar()
+for _, toggles in { 2, 0 } do
+	engine.toggles = 0
+	chosen = {}
+	result = daemon(clickPoint(600, 660))
+	assert(result.ok and #chosen == 1 and chosen[1] == 2, result.error or "a click on a slot selects it once")
+	assert(engine.toggles == toggles, "the backpack is hidden once to know the slot")
+	assert(played() == "MouseButton1 down 600,660,MouseButton1 up 600,660" and delivered() == "", played() .. "; " .. delivered())
+	assert(result.heldButtons == nil and result.throughSystemUi == nil and engine.overlays.Backpack.Visible)
+end
+
+hotbar()
+result = daemon(clickPoint(100, 100))
+assert(result.ok and played() == "" and delivered() == GAME_CLICK, "a click under the chat reaches the game: " .. delivered())
+assert(engine.overlays.Backpack.Visible and engine.overlays.Chat.Visible, "and Roblox UI is back")
+
+hotbar()
+daemon(chain(clickPoint(100, 100), { press("One") }))
+assert(played() == "One down,One up" and delivered() == GAME_CLICK, "a hotbar key works after a click under the chat: " .. played())
+hotbar()
+local _, answers = daemon(chain(clickPoint(100, 100), clickPoint(670, 660)))
+assert(chosen[1] == 3 and delivered() == GAME_CLICK, "and so does a slot: " .. delivered())
+assert(#answers[1].hits == 2 and answers[1].hits[2].path == "CoreGui.RobloxGui.Backpack.3", "the slot is named")
+for index = 2, #answers do
+	assert(answers[index].hits == nil, "once")
+end
+
+hotbar()
+local click = clickPoint(530, 660)
+result = daemon({ click[1], click[2] })
+assert(result.ok and result.heldButtons[1] == "left" and #chosen == 0, result.error)
+result = daemon({ { type = "move", x = 530, y = 660 }, click[4] })
+assert(result.ok and result.heldButtons == nil and chosen[1] == 1 and delivered() == "", "down and up in two requests select the slot")
+daemon({ click[1], click[2] })
+result = daemon({ { type = "move", x = 900, y = 300 }, { type = "button", button = "left", x = 900, y = 300, down = false } })
+assert(result.ok and #chosen == 1 and played() == "MouseButton1 up 900,300" and delivered() == "move", "a press can be let go of elsewhere")
+daemon({ click[1], click[2] })
+result = daemon(clickPoint(900, 300))
+assert(result.ok and #chosen == 1 and result.heldButtons == nil and played() == "", "and a click elsewhere lets go of it first")
+
+hotbar()
+result = daemon(clickPoint(530, 660, true))
+assert(result.ok and #chosen == 0 and played() == "" and delivered() == GAME_CLICK, "a click aimed at the game goes through the hotbar")
+
+hotbar()
+services.StarterGui:SetCoreGuiEnabled(Enum.CoreGuiType.Backpack, false)
+result = daemon(clickPoint(530, 660))
+assert(result.ok and #chosen == 0 and played() == "" and delivered() == GAME_CLICK, "a hotbar the game switched off takes no click")
+daemon(clickPoint(100, 100))
+assert(not engine.overlays.Backpack.Visible, "and stays off")
+
+hotbar()
+purchase = purchasePrompt(TEST_PURCHASE)
+local cover = new("ImageButton", purchase.layer, { Name = "Cover", Active = true })
+cover.AbsolutePosition, cover.AbsoluteSize = at(400, 560, 480, 120)
+purchase.layer.DisplayOrder = 10
+daemon(clickPoint(530, 660))
+assert(#chosen == 0 and played() == "" and #purchase.answers == 0, "a prompt over the hotbar gets no click")
+
+hotbar()
+result = daemon(clickPoint(530, 660), true)
+assert(not result.ok and #chosen == 0 and delivered() == "" and send({ { type = "wait", ms = 0 } }).heldButtons == nil, "a slot that cannot be clicked is no click on the game")
+
+print("Renium CoreGui purchase-prompt guard, Roblox key and hotbar tests passed")

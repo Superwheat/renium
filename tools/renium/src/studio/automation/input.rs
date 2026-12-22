@@ -26,9 +26,10 @@ use crate::studio::bridge::{BridgeServer, BridgeTarget};
 use crate::studio::input as input_inject;
 #[cfg(windows)]
 use crate::studio::native::serializer::{
-    GamepadAction, GamepadInitialState, GamepadSessionReady, GamepadStateReport, VIRTUAL_DEVICE_ID,
-    connect_gamepad_session, execute_gamepad_actions, has_live_gamepad_session,
-    prune_gamepad_sessions, release_gamepad_inputs, set_gamepad_connected, set_gamepad_slot,
+    GamepadAction, GamepadInitialState, GamepadSessionReady, GamepadStateReport, NativeInput,
+    VIRTUAL_DEVICE_ID, connect_gamepad_session, execute_gamepad_actions, has_live_gamepad_session,
+    open_native_input, prune_gamepad_sessions, release_gamepad_inputs, release_native_inputs,
+    send_native_input, set_gamepad_connected, set_gamepad_slot,
 };
 
 #[derive(Deserialize)]
@@ -396,7 +397,16 @@ fn virtual_input_commands(
                     pointer = Pointer::Element(action);
                 } else {
                     let (x, y) = pointer_target(action, &pointer, locate)?;
-                    commands.extend(pointer_commands(action, x, y));
+                    let mut pointed = pointer_commands(action, x, y);
+                    if matches!(
+                        action.action,
+                        InputActionKind::MouseDown | InputActionKind::Click
+                    ) && !matches!(action.button, Some(MouseButton::Right))
+                        && action.path.is_none()
+                    {
+                        pointed[0]["hotbar"] = json!(true);
+                    }
+                    commands.extend(pointed);
                     pointer = Pointer::At(x, y);
                 }
             }
@@ -1059,6 +1069,87 @@ fn ensure_gamepad_ready(
 }
 
 #[cfg(windows)]
+fn play_client(bridge: &BridgeServer, player: Option<&str>) -> Result<(u32, String)> {
+    let active_runtimes: Vec<String> = bridge
+        .list_bridge_clients()
+        .into_iter()
+        .filter(|client| client.get("role").and_then(Value::as_str) == Some("play-client"))
+        .filter_map(|client| {
+            client
+                .get("runtimeId")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        })
+        .collect();
+    prune_gamepad_sessions(&active_runtimes);
+    let pin = bridge.runtime_pin_for_selector(BridgeTarget::Client, player)?;
+    let pid = bridge.studio_pid_for_selector(BridgeTarget::Client, player)?;
+    Ok((pid, pin.runtime_id))
+}
+
+/// Plays the key or mouse button that the client's plugin cannot send. The
+/// first one of a client opens its session, which takes a while: `only_open`
+/// stops there and returns false.
+#[cfg(windows)]
+pub(super) fn play_natively(
+    bridge: &BridgeServer,
+    player: Option<&str>,
+    native: &Value,
+    only_open: bool,
+) -> Result<bool> {
+    let number = |key: &str| native[key].as_f64().map(|value| value as i32);
+    let input = NativeInput {
+        code: number("code").context("the Play client named no key or button")?,
+        at: number("x").zip(number("y")),
+    };
+    let down = native["down"] == true;
+    let (pid, runtime_id) = play_client(bridge, player)?;
+    if send_native_input(pid, &runtime_id, input, down)? {
+        return Ok(true);
+    }
+    let _connecting = GAMEPAD_CONNECT
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let nonce = next_gamepad_nonce();
+    let opened = fetch_gamepad_init(bridge, player, &nonce, &gamepad_slot_attribute())
+        .and_then(|snapshot| open_native_input(pid, &runtime_id, &snapshot.initial));
+    remove_gamepad_nonce(bridge, player, &nonce);
+    opened?;
+    if only_open {
+        return Ok(false);
+    }
+    anyhow::ensure!(
+        send_native_input(pid, &runtime_id, input, down)?,
+        "the Play client closed"
+    );
+    Ok(true)
+}
+
+/// Lets go of what `play_natively` holds in the client. It makes no bridge
+/// call, so it works for a request that was cancelled too.
+#[cfg(windows)]
+pub(super) fn release_natively(bridge: &BridgeServer, player: Option<&str>) {
+    if let Ok(pin) = bridge.runtime_pin_for_selector(BridgeTarget::Client, player) {
+        release_native_inputs(&pin.runtime_id);
+    }
+}
+
+#[cfg(not(windows))]
+pub(super) fn play_natively(
+    _bridge: &BridgeServer,
+    _player: Option<&str>,
+    _native: &Value,
+    _only_open: bool,
+) -> Result<bool> {
+    bail!(
+        "Roblox refuses it from a plugin, and only on Windows does Renium have another way; `inp dismiss` hides a Roblox prompt or menu"
+    )
+}
+
+#[cfg(not(windows))]
+pub(super) fn release_natively(_bridge: &BridgeServer, _player: Option<&str>) {}
+
+#[cfg(windows)]
 #[derive(Clone, Copy)]
 enum ExpectedGamepadInput {
     Button(bool),
@@ -1472,27 +1563,13 @@ fn gamepad_input_result(request: &InputRequest, bridge: &BridgeServer) -> Result
             parsed.push(None);
         }
     }
-    let active_runtimes: Vec<String> = bridge
-        .list_bridge_clients()
-        .into_iter()
-        .filter(|client| client.get("role").and_then(Value::as_str) == Some("play-client"))
-        .filter_map(|client| {
-            client
-                .get("runtimeId")
-                .and_then(Value::as_str)
-                .map(str::to_string)
-        })
-        .collect();
-    prune_gamepad_sessions(&active_runtimes);
-
     let player = request.player.as_deref();
-    let pin = bridge.runtime_pin_for_selector(BridgeTarget::Client, player)?;
-    let pid = bridge.studio_pid_for_selector(BridgeTarget::Client, player)?;
+    let (pid, runtime_id) = play_client(bridge, player)?;
 
     let ctx = GamepadRunContext {
         request,
         pid,
-        runtime_id: &pin.runtime_id,
+        runtime_id: &runtime_id,
         player,
         bridge,
     };
@@ -2156,6 +2233,28 @@ mod tests {
         assert_eq!(combined_input_method(true, false), "gamepad+virtual");
         assert_eq!(combined_input_method(false, true), "gamepad+os");
         assert_eq!(combined_input_method(true, true), "gamepad+mixed");
+    }
+
+    #[test]
+    fn only_a_left_press_at_a_point_takes_a_hotbar_slot() {
+        let actions: Vec<InputAction> = serde_json::from_value(json!([
+            { "action": "click", "x": 640, "y": 668 },
+            { "action": "mouse-down", "x": 640, "y": 668 },
+            { "action": "click", "x": 640, "y": 668, "button": "right" },
+            { "action": "click", "path": "Workspace.Crate" },
+            { "action": "move", "x": 640, "y": 668 },
+            { "action": "mouse-up", "x": 640, "y": 668 },
+        ]))
+        .unwrap();
+        let marked: Vec<bool> = virtual_input_commands(&actions, 0, true, &mut |action, _| {
+            Ok((action.x.unwrap_or(640), action.y.unwrap_or(668)))
+        })
+        .unwrap()
+        .iter()
+        .filter(|command| command["type"] == "move")
+        .map(|command| command["hotbar"] == true)
+        .collect();
+        assert_eq!(marked, [true, true, false, false, false, false]);
     }
 
     #[test]
