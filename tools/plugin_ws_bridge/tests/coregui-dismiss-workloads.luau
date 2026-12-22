@@ -69,6 +69,7 @@ local SUPERCLASS = {
 	Part = "BasePart",
 	Workspace = "Model",
 	DragDetector = "ClickDetector",
+	IntValue = "ValueBase",
 }
 
 -- What the engine does, as read from Studio's VirtualInput: pointer events
@@ -84,10 +85,14 @@ local playerGui
 local services
 
 local Fake = {}
+local OPTIONAL = { Attributes = true, Active = true, ZIndex = true, Parent = true, Adornee = true, Destroyed = true, Character = true, PlayerToHideFrom = true, CurrentCamera = true }
 Fake.__index = function(instance, key)
 	local value = rawget(instance, "props")[key]
 	if value ~= nil then
 		return value
+	end
+	if Fake[key] == nil and string.find(key, "^%u") and not OPTIONAL[key] then
+		error(`{key} is not a valid member of {rawget(instance, "props").ClassName}`)
 	end
 	return Fake[key]
 end
@@ -116,6 +121,9 @@ Fake.__newindex = function(instance, key, value)
 		end
 	end
 	props[key] = value
+	if key == "Text" then
+		props.ContentText = value
+	end
 end
 function Fake:IsA(className)
 	local current = self.ClassName
@@ -144,6 +152,14 @@ end
 function Fake:FindFirstChildOfClass(className)
 	for _, child in rawget(self, "children") do
 		if child.ClassName == className then
+			return child
+		end
+	end
+	return nil
+end
+function Fake:FindFirstChild(name, recursive)
+	for _, child in if recursive then self:GetDescendants() else self:GetChildren() do
+		if child.Name == name then
 			return child
 		end
 	end
@@ -189,6 +205,12 @@ function Fake:GetFullName()
 		current = current.Parent
 	end
 	return table.concat(parts, ".")
+end
+function Fake:GetAttributes()
+	return self.Attributes or {}
+end
+function Fake:GetAttribute(name)
+	return self:GetAttributes()[name]
 end
 function Fake:GetDebugId()
 	return rawget(self, "debugId")
@@ -290,6 +312,7 @@ local function newSignal()
 	}
 end
 
+local WHITE = roblox.Color3.new(1, 1, 1)
 local nextDebugId = 0
 local function new(className, parent, props)
 	nextDebugId += 1
@@ -305,8 +328,9 @@ local function new(className, parent, props)
 		raw.ClipsDescendants = false
 		raw.BackgroundTransparency = 1
 		raw.Image = ""
-		raw.ImageTransparency = 0
-		raw.ContentText = ""
+		raw.ImageTransparency, raw.ImageColor3, raw.IsLoaded = 0, WHITE, true
+		raw.TextTransparency, raw.TextColor3, raw.MaxVisibleGraphemes = 0, WHITE, -1
+		raw.BackgroundColor3 = WHITE
 		raw.Transparency = 0
 		raw.Text = ""
 		raw.AbsolutePosition = Vector2.new(0, 0)
@@ -336,6 +360,7 @@ local function new(className, parent, props)
 			raw[offset] = Vector3.new(0, 0, 0)
 		end
 	end
+	raw.ContentText = props and props.Text or ""
 	for key, value in props or {} do
 		raw[key] = value
 	end
@@ -528,6 +553,7 @@ local runtimeGame = {
 	FindFirstChild = function(_, name)
 		return services[name]
 	end,
+	GetChildren = function() return { players, services.Workspace } end,
 	GetAttribute = function() return nil end,
 	SetAttribute = function() end,
 }
@@ -701,7 +727,7 @@ do
 	local miss = failure({ { type = "wait-for", path = "Hud.Wrong", ms = 15 } })
 	assert(string.find(miss, "15ms", 1, true) and string.find(miss, "Backdrop", 1, true), miss)
 	local result = send({
-		{ type = "wait-for", path = "A|B", alternatives = { "Missing", "Hud.Backdrop" }, ms = 10 },
+		{ type = "wait-for", path = "Missing|Hud.Backdrop", ms = 10 },
 		{ type = "click", path = "Hud.Optional", optional = true },
 		{ type = "move", x = 640, y = 310 },
 		{ type = "button", button = "left", down = true, x = 620, y = 320 },
@@ -846,6 +872,269 @@ do
 	assert(screen() == "Loading.Cover covers the screen", screen())
 	gui("TextButton", cover, "Play", 600, 500, 80, 40, { Text = "Play" })
 	assert(screen() == "Loading.Cover is open; its buttons: Loading.Cover.Play", screen())
+end
+
+do
+	local sampler
+	local readScreen = luau.load(fs.readFile("tools/plugin_ws_bridge/BridgeScreen.module.luau"), {
+		environment = {
+			game = runtimeGame,
+			workspace = services.Workspace,
+			Vector2 = Vector2,
+			os = virtualOs,
+			task = {
+				spawn = function(run)
+					sampler = coroutine.create(run)
+					assert(coroutine.resume(sampler))
+				end,
+				wait = coroutine.yield,
+			},
+		},
+	})().create(api.gui)
+	local heartbeat = services.RunService.Heartbeat
+	local onFrame, sampledAt
+	services.RunService.Heartbeat = { Wait = function()
+		heartbeat.Wait()
+		if onFrame then
+			onFrame(virtualClock)
+		end
+		if sampler and coroutine.status(sampler) == "suspended" and virtualClock - (sampledAt or 0) >= 0.5 then
+			sampledAt = virtualClock
+			assert(coroutine.resume(sampler))
+		end
+	end }
+	local function idle(seconds)
+		local untilTime = virtualClock + seconds
+		repeat services.RunService.Heartbeat:Wait() until virtualClock >= untilTime
+	end
+	local GREEN = roblox.Color3.new(0, 1, 0)
+	local function gui(className, parent, name, x, y, width, height, props)
+		local instance = new(className, parent, props)
+		instance.Name = name
+		instance.AbsolutePosition, instance.AbsoluteSize = at(x, y, width, height)
+		return instance
+	end
+	local hud, main, buy, coins, timer, shop
+	local function stage()
+		reset()
+		playerGui:FindFirstChildOfClass("ScreenGui"):Destroy()
+		for _, child in localPlayer:GetChildren() do
+			if child ~= playerGui then child:Destroy() end
+		end
+		rawget(localPlayer, "props").Attributes = { Gems = 5 }
+		coins = new("IntValue", new("Folder", localPlayer, { Name = "leaderstats" }), { Name = "Coins", Value = 100 })
+		main = new("ScreenGui", playerGui, { Name = "Main" })
+		hud = gui("Frame", main, "HUD", 0, -58, 1280, 720)
+		buy = gui("TextButton", hud, "Shop", 10, 300, 80, 40, { Text = "Shop", BackgroundTransparency = 0 })
+		timer = gui("TextLabel", hud, "Timer", 600, 0, 80, 30, { Text = "0:59" })
+		gui("TextLabel", hud, "Coins", 1100, 0, 80, 30, { Text = "100" })
+		shop = gui("Frame", main, "Window", 340, 100, 600, 400, { BackgroundTransparency = 0, Visible = false })
+		gui("TextLabel", shop, "Title", 340, 100, 600, 40, { Text = "Item Shop" })
+		gui("TextButton", shop, "Close", 900, 105, 30, 30, { Text = "X" })
+		gui("TextButton", shop, "Buy", 400, 300, 100, 40, { Text = "Buy" })
+		onFrame = nil
+	end
+	local function input(...)
+		assert(readScreen({ watch = {} }).ok)
+		local sent = send({ ... })
+		assert(sent.ok, sent.error)
+		local started = virtualClock
+		local result = readScreen({ settle = true, changed = true })
+		return result, virtualClock - started
+	end
+	local function lines(result)
+		return if type(result.changed) == "table" then table.concat(result.changed, "|") else result.changed
+	end
+	local click = { type = "click", path = "Main.HUD.Shop", step = 1 }
+
+	stage()
+	local result, waited = input(click)
+	assert(result.changed == "nothing" and result.stillMoving == nil, lines(result))
+	assert(waited > 0.6 and waited < 0.8, "a dead button is given time for the server's answer")
+
+	stage()
+	local pressed = buy.MouseButton1Click:Connect(function()
+		local opened = virtualClock
+		shop.Visible = true
+		onFrame = function(now)
+			local slid = math.min((now - opened) / 0.6, 1)
+			shop.AbsolutePosition = Vector2.new(340, 900 - 800 * slid)
+			if slid == 1 then
+				hud:FindFirstChild("Coins").Text = "50"
+				coins.Value = 50
+				rawget(localPlayer, "props").Attributes = { Gems = 4 }
+			end
+		end
+	end)
+	result, waited = input(click)
+	assert(shop.AbsolutePosition.Y == 100 and result.stillMoving == nil, "a window is read once it stopped sliding")
+	assert(waited < 0.9, tostring(waited))
+	assert(
+		lines(result)
+			== "Main.HUD.Coins.Text: '100' -> '50'|opened Main.Window 'Item Shop'; buttons: Close, Buy|LocalPlayer.leaderstats.Coins 100 -> 50|LocalPlayer@Gems 5 -> 4",
+		lines(result)
+	)
+	pressed:Disconnect()
+	onFrame = nil
+	local close = shop:FindFirstChild("Close")
+	close.MouseButton1Click:Connect(function()
+		shop:Destroy()
+	end)
+	result = input({ type = "click", path = "Main.Window.Close" })
+	assert(lines(result) == "closed Main.Window", lines(result))
+
+	stage()
+	buy.MouseButton1Click:Connect(function()
+		buy.BackgroundColor3 = GREEN
+		buy.AbsoluteSize = Vector2.new(88, 44)
+	end)
+	result = input(click)
+	assert(result.changed == "nothing but the look of Main.HUD.Shop", lines(result))
+	assert(lines(input({ type = "move", path = "Main.HUD.Timer" })) == "nothing")
+
+	idle(70)
+	assert(coroutine.status(sampler) == "dead", "nothing follows the screen once no request does")
+	stage()
+	local shine = gui("ImageLabel", hud, "Shine", 0, 0, 40, 40, { Image = "shine" })
+	local list = gui("Frame", hud, "List", 100, 100, 300, 300)
+	local started = virtualClock
+	onFrame = function(now)
+		shine.AbsolutePosition = Vector2.new(now * 50 % 80, 0)
+		timer.Text = `0:{59 - (now - started) // 2}`
+		for _, row in list:GetChildren() do row:Destroy() end
+		for index = 1, 3 do
+			gui("TextLabel", list, "Row", 100, 100 * index, 300, 40, { Text = `Row {index}` })
+		end
+	end
+	idle(0.1)
+	result, waited = input(click)
+	assert(result.changed == "nothing", lines(result))
+	assert(result.stillMoving == nil and waited < 0.8, "what moved before the click does not hold it up")
+	idle(8)
+	result = input(click, { type = "wait", ms = 2500 })
+	assert(result.changed == "nothing" and result.stillMoving == nil, "a timer is left out: " .. lines(result))
+	onFrame = nil
+	idle(25)
+
+	stage()
+	local spinner = gui("ImageLabel", hud, "Spinner", 0, 0, 40, 40, { Image = "spin", Visible = false })
+	buy.MouseButton1Click:Connect(function()
+		spinner.Visible = true
+		onFrame = function(now)
+			spinner.AbsolutePosition = Vector2.new(now * 50 % 80, 0)
+		end
+	end)
+	result, waited = input(click)
+	assert(result.stillMoving[1] == "Main.HUD.Spinner" and waited > 1.4 and waited < 1.6, "the wait ends and names what moves")
+	started = virtualClock
+	assert(readScreen({ settle = true }).stillMoving == nil and virtualClock - started < 0.2, "and waits for it once")
+
+	stage()
+	services.ContentProvider = { GetAssetFetchStatus = function(_, id) return { Name = if id == "Broken" then "Failure" else "Loading" } end }
+	local icon = gui("ImageLabel", hud, "Icon", 0, 0, 40, 40, { Image = "slow", IsLoaded = false })
+	gui("ImageLabel", hud, "Bad", 0, 0, 40, 40, { Image = "Broken", IsLoaded = false })
+	gui("ImageLabel", shop, "Unseen", 0, 0, 40, 40, { Image = "slow", IsLoaded = false })
+	started = virtualClock
+	onFrame = function(now)
+		icon.IsLoaded = now - started > 0.5
+	end
+	assert(readScreen({ settle = true }).stillMoving == nil and icon.IsLoaded, "images on the screen are loaded first")
+	onFrame = nil
+	icon.IsLoaded = false
+	assert(readScreen({ settle = true }).stillMoving[1] == "Main.HUD.Icon (image loading)")
+	started = virtualClock
+	assert(readScreen({ settle = true }).stillMoving == nil and virtualClock - started < 0.2)
+	services.ContentProvider = nil
+
+	stage()
+	buy.MouseButton1Click:Connect(function()
+		for index = 1, 20 do
+			gui("TextButton", hud, `Item{index}`, 100, 100, 40, 40, { Text = `Item{index}` })
+			gui("TextLabel", hud:FindFirstChild("Item1"), `Part{index}`, 100, 100, 40, 40, { Text = "x" })
+		end
+		buy.Text = "Close"
+		timer.AbsolutePosition += Vector2.new(0, 50)
+		timer.TextTransparency = 0.5
+	end)
+	result = input(click)
+	assert(
+		lines(result)
+			== "Main.HUD.Shop.Text: 'Shop' -> 'Close'|opened 20 in Main.HUD: Item1, Item2, Item3, Item4, +16 more|Main.HUD.Timer 80x30@640,73 -> 80x30@640,123|Main.HUD.Timer.TextTransparency 0 -> 0.5",
+		lines(result)
+	)
+
+	stage()
+	hud.Visible = false
+	shop.Visible = true
+	local refusal = send({ click })
+	assert(refusal.open == "Main.Window is open; inp click Main.Window.Close closes it; Main.HUD is hidden", tostring(refusal.open))
+	assert(refusal.clickable == nil)
+	shop.Visible = false
+	refusal = send({ click })
+	assert(refusal.ok == false and refusal.open == nil)
+
+	stage()
+	local function read(path)
+		return readScreen({ read = { path } }).values[path]
+	end
+	assert(read("Main.HUD.Shop") == "shown 'Shop' 80x40@50,378", read("Main.HUD.Shop"))
+	assert(read("Main.Window") == "hidden: it has Visible=false; 600x400@640,358", read("Main.Window"))
+	assert(read("Main.Window.Buy") == "hidden: Main.Window has Visible=false; 'Buy' 100x40@450,378", read("Main.Window.Buy"))
+	assert(read("PlayerGui.Main.HUD.Shop.Text") == "Shop" and read("game.Players.LocalPlayer.PlayerGui.Main.HUD.Visible") == true)
+	assert(read("LocalPlayer@Gems") == 5 and read("LocalPlayer.leaderstats.Coins") == 100 and read("Main") == "shown")
+	assert(read("Main.HUD.Shop.Wrong") == "missing: Path segment 'Wrong' matched nothing under Main.HUD.Shop. Nearby: ", read("Main.HUD.Shop.Wrong"))
+	assert(
+		read("Main.HUD.Close.Text")
+			== "missing: Path segment 'Close' matched nothing under Main.HUD. Nearby: Main.HUD.Shop, Main.HUD.Timer, Main.HUD.Coins. Elsewhere: Main.Window.Close",
+		read("Main.HUD.Close.Text")
+	)
+	gui("TextLabel", hud, "Row", 0, 0, 10, 10, { Text = "a" })
+	gui("TextLabel", hud, "Row", 0, 0, 10, 10, { Text = "b" })
+	local rows = read("Main.HUD.Row.Text")
+	assert(rows["Main.HUD.Row[1].Text"] == "a" and rows["Main.HUD.Row[2].Text"] == "b")
+	assert(read("LocalPlayer@None") == "nil")
+
+	for condition, met in {
+		["Main.HUD.Shop"] = true,
+		["Main.Window"] = false,
+		["not Main.Window"] = true,
+		["not Main.Nothing"] = true,
+		["Main.Nothing.Text~=\"\""] = false,
+		["Main.HUD.Shop.Text=Shop"] = true,
+		["Main.HUD.Shop.Text ~= 'Shop'"] = false,
+		["Main.HUD.Shop.Text~Sho"] = true,
+		["LocalPlayer@Gems >= 5"] = true,
+		["LocalPlayer@Gems<5"] = false,
+		["LocalPlayer.leaderstats.Coins==100 and Main.HUD.Shop"] = true,
+		["Main.HUD.Shop and Main.Window"] = false,
+		["Main.Window|Main.HUD.Shop"] = true,
+		["Main.HUD.Visible=true and not Main.Window.Visible"] = true,
+		["Main::Shop"] = true,
+		["Main.HUD.Shop and not Main"] = false,
+		["LocalPlayer@None==nil"] = true,
+	} do
+		local answer = readScreen({ wait = condition, seconds = 0.05 })
+		assert(answer.met == met, `{condition}: {answer.state}`)
+	end
+	assert(readScreen({ wait = "LocalPlayer@Gems>9", seconds = 0 }).state == "LocalPlayer@Gems is 5")
+	assert(readScreen({ wait = "LocalPlayer.leaderstats.Coins>100", seconds = 0 }).state == "LocalPlayer.leaderstats.Coins is 100")
+	local lost = readScreen({ wait = "Main.HUD.Gone.Text=1", seconds = 0 }).missing
+	assert(lost.parent == "Players.Player1.PlayerGui.Main.HUD" and lost.name == "Gone")
+	assert(readScreen({ wait = "Main.HUD.Gone|Main.Window", seconds = 0 }).missing == nil, "another one may still come")
+	assert(string.find(readScreen({ wait = "not Main.Gone", seconds = 1, first = true }).note, "'Gone' matched nothing", 1, true))
+	gui("TextButton", hud, "Terms", 0, 0, 10, 10, { Text = "Terms and Conditions" })
+	assert(readScreen({ wait = "Main::Terms and Conditions", seconds = 0 }).met, "a label may hold the word and")
+	local gone = virtualClock + 0.2
+	shop.Visible = true
+	onFrame = function(now)
+		shop.Visible = now < gone
+	end
+	local sent = send({ { type = "wait-for", path = "not Main.Window", ms = 1000, step = 1 } })
+	assert(sent.ok and sent.matches == nil and not shop.Visible)
+	assert(string.find(send({ { type = "wait-for", path = "not Main.Gone", ms = 1000, step = 1 } }).matches[1].note, "was not there before", 1, true))
+	local late = failure({ { type = "wait-for", path = "Main.HUD.Shop.Text=Sold", ms = 50 } })
+	assert(string.find(late, "waiting for Main.HUD.Shop.Text=Sold: Main.HUD.Shop.Text is 'Shop'", 1, true), late)
+	services.RunService.Heartbeat = heartbeat
 end
 
 do
@@ -1885,10 +2174,10 @@ for name, place in {
 		local clicks = #events
 		pointed({
 			{ type = "wait-for", path = path, ms = 10 },
-			{ type = "wait-for", path = `Missing|{path}`, alternatives = { "Missing", path }, actionable = true, ms = 10 },
+			{ type = "wait-for", path = `Missing|{path}`, actionable = true, ms = 10 },
 			clickPath(path),
 		})
-		assert(result.verifiedClicks == 1 and #events > clicks and result.matches[2].path == ask, `{name}: click {path}`)
+		assert(result.verifiedClicks == 1 and #events > clicks and result.matches[1].path == ask, `{name}: click {path}`)
 		assert(pointed({ clickPath(path, { optional = true }) }).skipped == nil and result.verifiedClicks == 1, name)
 		pointed({ rightPath(path) })
 		assert(delivered() == "move,MouseButton2 down,MouseButton2 up", delivered())
