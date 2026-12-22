@@ -1,6 +1,6 @@
 use std::fs::{self, File};
 use std::io::BufReader;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 use mp4::{MediaType, Mp4Reader, Mp4Track};
@@ -8,8 +8,9 @@ use openh264::decoder::{DecodeOptions, Decoder, Flush};
 use openh264::formats::YUVSource;
 use serde_json::{Value, json};
 
-use crate::app::output::print_json_output;
+use crate::app::output::{automation_token, print_json_output};
 use crate::cli::{RecordReviewArgs, ReviewSelection};
+use crate::system::captures;
 use crate::system::files::{canonical_path, replace_file_with_backup, sibling_temp_path};
 
 const PAGE_SIZE: u32 = 12;
@@ -518,19 +519,10 @@ pub(crate) fn review_selected(
     } else {
         "overview"
     };
-    let mut folder = file.as_os_str().to_os_string();
-    folder.push(".review");
-    let name = match (page, frame) {
-        (Some(page), _) => format!("page-{page:04}.png"),
-        (_, Some(frame)) => format!("frame-{frame:06}.png"),
-        _ if custom => "selection.png".to_owned(),
-        _ => "overview.png".to_owned(),
+    let output = match output {
+        Some(output) => std::path::absolute(output)?,
+        None => captures::new_file(&format!("{}.png", automation_token(mode)))?,
     };
-    let output = std::path::absolute(
-        output
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(folder).join(name)),
-    )?;
     if !output
         .extension()
         .is_some_and(|ext| ext.eq_ignore_ascii_case("png"))

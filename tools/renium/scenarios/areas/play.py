@@ -1386,7 +1386,8 @@ def review_pages_and_frames(ctx: Context):
     last = ctx.rbx("rf", str(video), "--page", str(pages), timeout=120)
     ctx.expect(last.get("nextPage") is None, f"last page nextPage: {last.get('nextPage')}")
     one = ctx.rbx("rf", str(video), "--frame", "5", timeout=120)
-    ctx.expect(one.get("mode") == "frame" and str(one.get("path")).replace("\\", "/").endswith("r.mp4.review/frame-000005.png") and Path(str(one.get("path"))).is_file(), f"--frame 5: {one.json}")
+    ctx.expect(one.get("mode") == "frame" and Path(str(one.get("path"))).is_file(), f"--frame 5: {one.json}")
+    ctx.expect([p.name for p in ctx.root.glob("r.mp4*")] == ["r.mp4"], "review images stay out of the project")
     ctx.expect_in("out of range", ctx.rbx("rf", str(video), "--frame", "9999", ok=False, timeout=60).error, "--frame 9999")
     both = ctx.rbx("rf", str(video), "--page", "1", "--frame", "2", ok=False, timeout=60)
     ctx.expect(both.code == 2 and "cannot be used with" in both.error, f"--page with --frame: {both.code} {both.error[:300]}")
@@ -1395,20 +1396,32 @@ def review_pages_and_frames(ctx: Context):
 
 
 def capture_paths_relative_to_the_cwd(ctx: Context):
-    """PLAY-104 (D7): sc -o and rs -o with relative paths run from a subfolder land in that folder; while
-    D7 stands rs -o lands in the project root. rs without -o names a recording_*.mp4 path."""
+    """PLAY-104 (D7): sc -o and rs -o with relative paths run from a subfolder land in that folder. sc, rs
+    and inp --frames-ms --shot without a path write files outside the project, which rf can read."""
     ctx.open_studio()
     src = ctx.root / "src"
+    media = lambda: {p for p in ctx.root.rglob("*") if p.suffix in (".png", ".mp4")}
+    before = media()
+    looked = ctx.rbx("sc", "--studio", cwd=src, timeout=120)
+    ctx.expect(Path(str(looked.get("path"))).is_file(), f"sc without a path: {looked.json}")
     shot = ctx.rbx("sc", "--studio", "-o", "rel.png", cwd=src, timeout=120)
     ctx.expect((src / "rel.png").is_file(), f"sc -o rel.png from src: {shot.get('path')}")
     started = ctx.rbx("rs", "--studio", "-o", "rel.mp4", "--max-seconds", "2", cwd=src, timeout=120)
     time.sleep(3)
     ended = ctx.rbx("re", str(started.get("recordingId")), cwd=src, timeout=120)
+    ctx.expect((src / "rel.mp4").is_file(), f"rs -o rel.mp4 from src (D7) wrote {ended.get('path')}")
     default = ctx.rbx("rs", "--studio", "--max-seconds", "2", cwd=src, timeout=120)
     time.sleep(3)
     ctx.rbx("re", str(default.get("recordingId")), cwd=src, timeout=120)
-    ctx.expect(Path(str(default.get("path"))).name.startswith("recording_"), f"rs without -o: {default.json}")
-    ctx.expect((src / "rel.mp4").is_file(), f"rs -o rel.mp4 from src (D7) wrote {ended.get('path')}")
+    again = ctx.rbx("rf", str(default.get("path")), "--frame", "1", cwd=src, timeout=120)
+    ctx.expect(Path(str(again.get("path"))).is_file(), f"rf of a recording without -o: {again.json}")
+    _play(ctx)
+    try:
+        walked = ctx.rbx("inp", "-p", "1", "--frames-ms", "0,200", "key", "W", "--shot", cwd=src, timeout=120)
+        ctx.expect(Path(str(walked.pointer("/framesReview/video"))).is_file() and Path(str(walked.get("shot"))).is_file(), f"inp --frames-ms --shot: {walked.json}")
+    finally:
+        _stop(ctx)
+    ctx.expect(media() - before == {src / "rel.png", src / "rel.mp4"}, f"captures in the project: {sorted(map(str, media() - before))}")
 
 
 def recording_conflicts_and_validation(ctx: Context):
@@ -1648,13 +1661,13 @@ def perf_counters_and_capture(ctx: Context):
 
 
 def perf_refusals(ctx: Context):
-    """PLAY-121: a running capture cannot be exported; read and export need a capture id and --out;
-    --frames belongs to micro-start; heap needs Play."""
+    """PLAY-121: a running capture cannot be exported; read and export need a capture id; --out belongs
+    to the actions that write a file and --frames to micro-start; heap needs Play."""
     ctx.open_studio()
     ctx.expect_in("running Play session", ctx.rbx("perf", "heap", "--out", str(ctx.root / "h.json"), ok=False, timeout=60).error, "perf heap in Edit")
     ctx.expect_in("require a capture ID", ctx.rbx("perf", "read", ok=False, timeout=60).error, "perf read without --capture")
     ctx.expect_in("Only micro-start accepts --frames", ctx.rbx("perf", "start", "--frames", "300", ok=False, timeout=60).error, "perf start --frames")
-    ctx.expect_in("require --out", ctx.rbx("perf", "export", "--capture", "x", ok=False, timeout=60).error, "perf export without --out")
+    ctx.expect_in("--out applies to", ctx.rbx("perf", "snapshot", "--out", str(ctx.root / "s.json"), ok=False, timeout=60).error, "perf snapshot --out")
     _play(ctx)
     try:
         started = ctx.rbx("perf", "start", "--server", "--seconds", "60", timeout=60)

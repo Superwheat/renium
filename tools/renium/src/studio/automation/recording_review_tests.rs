@@ -1,4 +1,6 @@
 use super::*;
+use std::path::PathBuf;
+
 use mp4::{AvcConfig, Mp4Config, Mp4Sample, Mp4Writer, TrackConfig};
 use openh264::encoder::{Encoder, EncoderConfig, IntraFramePeriod, Profile};
 use openh264::formats::{RgbSliceU8, YUVBuffer};
@@ -168,6 +170,7 @@ fn recording_review_covers_every_frame_with_timestamps_and_full_resolution() {
     let second = review(&video, None, Some(2), None).unwrap();
     assert_eq!(second["frames"][0]["timestampMs"], 83);
     assert_eq!(fs::read(video).unwrap(), original);
+    assert_eq!(fs::read_dir(&fixture.0).unwrap().count(), 1);
 }
 
 #[test]

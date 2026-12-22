@@ -13,6 +13,7 @@ use crate::cli::BridgeConnectionArgs;
 use crate::cloud;
 use crate::daemon::{daemon_control_request, daemon_project_root};
 use crate::project::config;
+use crate::system::captures::is_image_file_name;
 use crate::system::files::place_file_path;
 
 const STATUS_DEADLINE: Duration = Duration::from_secs(10);
@@ -186,8 +187,12 @@ pub(crate) struct InputArgs {
         help = "Record input and return a contact sheet at the requested offsets"
     )]
     frames_ms: Option<String>,
-    #[arg(long, value_name = "PATH", help = "Capture the client if input fails")]
-    failure_shot: Option<PathBuf>,
+    #[arg(
+        long,
+        value_name = "FILE.png",
+        help = "Capture the client if input fails; pass FILE.png only to keep it"
+    )]
+    failure_shot: Option<Option<PathBuf>>,
     #[arg(short = 'p', long)]
     player: Option<String>,
     #[arg(
@@ -198,11 +203,11 @@ pub(crate) struct InputArgs {
     )]
     result: Option<String>,
     #[arg(
-        help = "After the actions, screenshot the same client to this PNG path and return it as shot",
+        help = "After the actions, screenshot the same client and return it as shot; pass FILE.png only to keep it",
         long,
-        value_name = "PATH"
+        value_name = "FILE.png"
     )]
-    shot: Option<PathBuf>,
+    shot: Option<Option<PathBuf>>,
     #[arg(
         required_unless_present_any = ["result", "shot"],
         trailing_var_arg = true,
@@ -998,17 +1003,17 @@ fn input_actions(tokens: &[String]) -> Result<Vec<Value>> {
 }
 
 /// The `inp` options written after the actions, where clap keeps them as
-/// action tokens: `inp -p 1 click Close wait 600 --shot out.png --result 'return 1'`
+/// action tokens: `inp -p 1 click Close wait 600 --shot --result 'return 1'`
 /// reads the same as the option-first order.
 #[derive(Default, PartialEq, Debug)]
 struct TrailingInputOptions {
     profile: Option<f64>,
     frames_ms: Option<String>,
-    failure_shot: Option<PathBuf>,
+    failure_shot: Option<Option<PathBuf>>,
     actions: Vec<String>,
     player: Option<String>,
     result: Option<String>,
-    shot: Option<PathBuf>,
+    shot: Option<Option<PathBuf>>,
     place: Option<String>,
     wait_seconds: Option<f64>,
     ports: Option<String>,
@@ -1017,11 +1022,25 @@ struct TrailingInputOptions {
 
 fn lift_trailing_input_options(tokens: &[String]) -> Result<TrailingInputOptions> {
     let mut lifted = TrailingInputOptions::default();
-    let mut iter = tokens.iter();
+    let mut iter = tokens.iter().peekable();
     while let Some(token) = iter.next() {
         let (flag, inline) = token
             .split_once('=')
             .map_or((token.as_str(), None), |(key, value)| (key, Some(value)));
+        if matches!(flag, "--shot" | "--failure-shot") {
+            let file = inline
+                .or_else(|| {
+                    iter.next_if(|next| is_image_file_name(next))
+                        .map(String::as_str)
+                })
+                .map(PathBuf::from);
+            if flag == "--shot" {
+                lifted.shot = Some(file);
+            } else {
+                lifted.failure_shot = Some(file);
+            }
+            continue;
+        }
         let mut value = || {
             inline
                 .map(str::to_owned)
@@ -1029,7 +1048,6 @@ fn lift_trailing_input_options(tokens: &[String]) -> Result<TrailingInputOptions
                 .with_context(|| format!("{flag} needs a value"))
         };
         match flag {
-            "--failure-shot" => lifted.failure_shot = Some(value()?.into()),
             "--frames-ms" => lifted.frames_ms = Some(value()?),
             "--profile" => {
                 lifted.profile = Some(
@@ -1040,7 +1058,6 @@ fn lift_trailing_input_options(tokens: &[String]) -> Result<TrailingInputOptions
             }
             "--result" => lifted.result = Some(value()?),
             "--player" | "-p" => lifted.player = Some(value()?),
-            "--shot" => lifted.shot = Some(PathBuf::from(value()?)),
             "--place" => lifted.place = Some(value()?),
             "--wait-seconds" | "-w" => {
                 let raw = value()?;
@@ -1084,7 +1101,7 @@ fn record_input(
     let recording = daemon_result(
         op::RECORD_START,
         project,
-        json!({"player":player,"client":true,"fps":60,"audio":false,"maxSeconds":120,"directory":std::env::current_dir()?}),
+        json!({"player":player,"client":true,"fps":60,"audio":false,"maxSeconds":120}),
         false,
         None,
     )?;
@@ -1170,7 +1187,7 @@ pub(crate) fn input(mut args: InputArgs, project: Option<&Path>) -> Result<()> {
         args.bridge.ports = ports;
     }
     let project = lifted.project.as_deref().or(project);
-    // Without actions the call only looks: `inp -p 1 --shot out.png`.
+    // Without actions the call only looks: `inp -p 1 --shot`.
     let mut actions = input_actions(&lifted.actions)?;
     anyhow::ensure!(
         (args.profile.is_none() && args.frames_ms.is_none())
@@ -1212,7 +1229,9 @@ pub(crate) fn input(mut args: InputArgs, project: Option<&Path>) -> Result<()> {
     if result["ok"] == false
         && let Some(path) = &args.failure_shot
     {
-        let output = crate::studio::automation::absolute_from_cwd(path.clone());
+        let output = path
+            .clone()
+            .map(crate::studio::automation::absolute_from_cwd);
         result["shot"] = daemon_result(
             op::SHOT,
             project,
@@ -1249,8 +1268,10 @@ pub(crate) fn input(mut args: InputArgs, project: Option<&Path>) -> Result<()> {
                 .and_then(|values| values.first().cloned())
                 .unwrap_or(Value::Null);
         }
-        if let Some(path) = args.shot.as_ref() {
-            let output = crate::studio::automation::absolute_from_cwd(path.clone());
+        if let Some(path) = &args.shot {
+            let output = path
+                .clone()
+                .map(crate::studio::automation::absolute_from_cwd);
             let shot = daemon_result(
                 op::SHOT,
                 project,
@@ -1400,7 +1421,14 @@ mod open_check_tests {
         assert_eq!(options.actions, ["click", "X"]);
         assert_eq!(options.frames_ms, lifted.frames_ms);
         assert_eq!(options.profile, lifted.profile);
-        assert_eq!(options.failure_shot, Some("F".into()));
+        assert_eq!(options.failure_shot, Some(Some("F".into())));
+        let options =
+            lift_trailing_input_options(&words("click X --failure-shot --shot out.PNG --result r"))
+                .unwrap();
+        assert_eq!(options.actions, ["click", "X"]);
+        assert_eq!(options.failure_shot, Some(None));
+        assert_eq!(options.shot, Some(Some("out.PNG".into())));
+        assert_eq!(options.result.as_deref(), Some("r"));
         assert!(
             frame_offsets("0,100ms")
                 .unwrap_err()
@@ -1424,6 +1452,19 @@ mod open_check_tests {
         for action in ["wait-any", "wait-clickable", "click-if-visible"] {
             assert!(usage.contains(action));
         }
+    }
+
+    #[test]
+    fn sampled_input_names_no_place_for_its_recording() {
+        crate::daemon::TEST_DAEMON.set(Some(|operation, params| {
+            if operation == op::RECORD_START {
+                assert!(params.get("output").is_none() && params.get("directory").is_none());
+            }
+            json!({"recordingId":"r"})
+        }));
+        let outcome = record_input("0", None, None, || bail!("no input"));
+        crate::daemon::TEST_DAEMON.set(None);
+        assert_eq!(outcome.unwrap_err().to_string(), "no input");
     }
 
     #[test]

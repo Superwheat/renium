@@ -26,10 +26,10 @@ use super::{
 use super::{client_viewport_size, recover_client_viewport};
 use crate::app::output::automation_token;
 use crate::studio::input as input_inject;
-use crate::system::LockRecover;
 use crate::system::files::{
     cleanup_stale_sibling_temps, replace_file_with_backup, sibling_temp_path,
 };
+use crate::system::{LockRecover, captures};
 
 static ACTIVE: Mutex<Vec<ActiveRecording>> = Mutex::new(Vec::new());
 
@@ -42,9 +42,6 @@ struct StartRequest {
     #[serde(default)]
     client: bool,
     output: Option<PathBuf>,
-    /// Where a default-named recording goes: the directory the command ran
-    /// in, with the project root for callers that send none.
-    directory: Option<PathBuf>,
     #[serde(default = "default_fps")]
     fps: f64,
     #[serde(default = "default_max_seconds")]
@@ -1431,14 +1428,9 @@ pub(crate) fn start(
         bail!("Recording conflict: {} is still active", current.id);
     }
     let id = automation_token("recording");
-    let base = request.directory.as_deref().unwrap_or(root);
-    let output = request
-        .output
-        .unwrap_or_else(|| PathBuf::from(format!("{id}.mp4")));
-    let output = if output.is_absolute() {
-        output
-    } else {
-        base.join(output)
+    let output = match request.output {
+        Some(output) => root.join(output),
+        None => captures::new_file(&format!("{id}.mp4"))?,
     };
     validate_recording_output_path(&output)?;
     if let Some(parent) = output.parent() {
@@ -1750,16 +1742,13 @@ mod tests {
     fn recording_end_saves_video_reviews_and_preserves_it_when_review_fails() {
         let root = std::env::temp_dir().join(automation_token("recording-end"));
         fs::create_dir_all(&root).unwrap();
-        for (name, review, block_review) in [
+        for (name, review, bad_review) in [
             ("normal", true, false),
             ("system", true, false),
             ("video-only", false, false),
             ("blocked", true, true),
         ] {
             let output = root.join(format!("{name}.mp4"));
-            if block_review {
-                fs::write(root.join(format!("{name}.mp4.review")), b"not a directory").unwrap();
-            }
             let stop = Arc::new(AtomicBool::new(false));
             let thread_stop = Arc::clone(&stop);
             let options = RecordingOptions {
@@ -1818,7 +1807,11 @@ mod tests {
             done_rx.recv().unwrap();
             let mut result = end(&json!({"recordingId":name})).unwrap();
             if review {
-                super::super::recording_review::attach_review(&mut result, &Default::default());
+                let selection = crate::cli::ReviewSelection {
+                    output: bad_review.then(|| root.join("sheet.txt")),
+                    ..Default::default()
+                };
+                super::super::recording_review::attach_review(&mut result, &selection);
             }
             assert_eq!(result["width"], 64);
             assert_eq!(result["height"], 32);
@@ -1826,16 +1819,21 @@ mod tests {
             assert_eq!(result["frameCapWarning"], "Run `rbx fps default`");
             assert_eq!(result["path"], output.to_string_lossy().as_ref());
             assert!(output.is_file());
-            if review && !block_review {
+            if review && !bad_review {
                 assert_eq!(result["review"]["totalFrames"], result["frames"]);
                 assert!(Path::new(result["review"]["path"].as_str().unwrap()).is_file());
-            } else if block_review {
+            } else if bad_review {
                 assert!(result["reviewError"].is_string());
             } else {
                 assert!(result.get("review").is_none());
             }
             assert!(end(&json!({})).is_err());
         }
+        assert!(
+            fs::read_dir(&root)
+                .unwrap()
+                .all(|entry| entry.unwrap().path().extension() == Some("mp4".as_ref()))
+        );
         fs::remove_dir_all(root).unwrap();
     }
 

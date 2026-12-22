@@ -25,7 +25,7 @@ pub(super) const COMMAND_EXAMPLES: &[(&str, &str)] = &[
     ),
     (
         "perf",
-        "Examples:\n  rbx perf snapshot --player 1\n  rbx perf start --player 1 --seconds 10\n  rbx perf stop --player 1 --capture ID\n  rbx perf export --player 1 --capture ID --out trace.json",
+        "Examples:\n  rbx perf snapshot --player 1\n  rbx perf start --player 1 --seconds 10\n  rbx perf stop --player 1 --capture ID\n  rbx perf export --player 1 --capture ID",
     ),
     (
         "gfx",
@@ -169,7 +169,7 @@ pub(super) const COMMAND_EXAMPLES: &[(&str, &str)] = &[
     ),
     (
         "test",
-        "Examples:\n  rbx test --push Main --until \"shared.Ready\" --server \"return shared.State\" --shot check.png",
+        "Examples:\n  rbx test --push Main --until \"shared.Ready\" --server \"return shared.State\" --shot",
     ),
     ("cs", "Examples:\n  rbx cs"),
     ("rv", "Examples:\n  rbx rv apply"),
@@ -184,12 +184,15 @@ pub(super) const COMMAND_EXAMPLES: &[(&str, &str)] = &[
         "Examples:\n  rbx wait \"workspace:GetAttribute('Ready') ~= nil\" -c -t 20\n  rbx wait \"shared.RoundHandler ~= nil\" --result \"shared.RoundHandler:Snapshot()\"",
     ),
     ("go", "Examples:\n  rbx go \"Workspace.Shop.Door\" -p 1"),
-    ("sc", "Examples:\n  rbx sc --studio -o studio.png"),
+    (
+        "sc",
+        "Examples:\n  rbx sc --studio\n  rbx sc -p 1 docs/menu.png",
+    ),
     (
         "inp",
         "Actions (name value): kd KEY, ku KEY, key KEY, hold KEY MS, stick L|R X,Y, trigger L2|R2 VALUE, text STRING, click PATH|X,Y, right PATH|X,Y, down/up PATH|X,Y, move PATH|X,Y, drag FROM TO [MS], su/sd PATH|X,Y, wait MS (also 300ms or 0.3s; up to 60s), wait-for PATH [5s|300ms], wait-any A|B [5s], wait-clickable PATH [5s], click-if-visible PATH, dismiss [X,Y], press LABEL|X,Y. Gamepad actions are Windows Play clients only: buttons (ButtonA/B/X/Y, ButtonL1/R1/L2/R2/L3/R3, ButtonStart, ButtonSelect, DPadUp/Down/Left/Right) use kd/ku/key/hold; stick L|R takes X,Y in -1..1 (+Y up); trigger L2|R2 takes VALUE in 0..1. The virtual controller appears on the first gamepad action in the first free gamepad slot (Gamepad1 unless a real controller holds it) and disconnects when Play ends. Keys, mouse buttons, gamepad buttons, sticks and triggers stay as set across calls until changed or Play ends; a failed action releases held inputs. drag presses at FROM, moves every frame for MS (default 300) and releases at TO. dismiss closes the Roblox prompt at the screen center (or X,Y) with its own Cancel/No/Close/OK button, hides it when that fails, and releases Roblox keyboard focus; press presses one named Roblox prompt button, and press Buy confirms a Studio test purchase.\n\nExamples:\n  rbx inp -p 1 click \"Shop.BuyButton\" wait 100 key E\n  rbx inp -p 2 hold W 3000\n  rbx inp -p 2 kd W wait 1.5s kd D wait 800 ku D ku W\n  rbx inp -p 1 key DPadDown wait 200 key ButtonA\n  rbx inp -p 1 stick L 0,1 wait 500 stick L 0,0 trigger R2 0.7\n  rbx inp -p 1 dismiss key E\n  rbx inp -p 1 drag Settings.Volume.Knob 315,430",
     ),
-    ("rs", "Examples:\n  rbx rs -o playtest.mp4"),
+    ("rs", "Examples:\n  rbx rs -p 1\n  rbx rs -o playtest.mp4"),
     ("re", "Examples:\n  rbx re"),
     (
         "rf",

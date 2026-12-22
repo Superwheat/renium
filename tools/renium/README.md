@@ -207,11 +207,11 @@ rbx sx --save                  # save and close a local place (--terminate disca
 ### One-shot checks, Play sessions, and live Luau
 
 ```powershell
-rbx test --push Main Shop --at Workspace.Lobby.Pad --until 'shared.Ready' --server 'return shared.State' --shot check.png
+rbx test --push Main Shop --at Workspace.Lobby.Pad --until 'shared.Ready' --server 'return shared.State' --shot
 rbx play -s --players 2
 rbx l --server "return #game.Players:GetPlayers()"
 rbx lc "return game.Players.LocalPlayer.Name" 1
-rbx wait -p 1 "game.Players.LocalPlayer.PlayerGui.Main.Visible" --shot ready.png
+rbx wait -p 1 "game.Players.LocalPlayer.PlayerGui.Main.Visible" --shot
 rbx co --server --level error -n 20
 rbx play -x
 ```
@@ -227,7 +227,7 @@ rbx play -x
 
 ```powershell
 rbx ui -p 1 --path Shop --depth 3 --include layout,overlaps
-rbx inp -p 1 wait-clickable "Shop.Open" 5s click "Shop.Open" text "code" key Return --result 'return true' --shot shop.png
+rbx inp -p 1 wait-clickable "Shop.Open" 5s click "Shop.Open" text "code" key Return --result 'return true' --shot
 rbx inp -p 1 drag "Settings.Volume.Knob" 315,430
 rbx inp -p 1 stick L 0,1 wait 500 stick L 0,0 key ButtonA
 rbx go "Workspace.Shop.Door" -p 1
@@ -238,7 +238,7 @@ All input runs through the game's input pipeline without touching your cursor or
 ### Screenshots, recordings, quality, and devices
 
 ```powershell
-rbx sc --studio -o studio.png
+rbx sc --studio
 rbx sc --preview StarterGui.Menu --preview-set Panel.Visible=true -o menu.png
 rbx rs -p 1 -o clips/jump.mp4 --max-seconds 10
 rbx re --at-ms 0,250,500,750
@@ -247,6 +247,7 @@ rbx gfx max --player 1         # raise quality for visual checks; run `rbx gfx r
 rbx dev set "iPhone 16 Pro" --orientation portrait --scaling fit
 ```
 
+- A capture gets a file in your project only when you name one (`sc menu.png`, `--shot menu.png`, `rs -o jump.mp4`). Without a name it goes to Renium's own data folder, the answer says where, and Renium removes it after a week or once newer captures pass 1 GB. Review images follow the same rule.
 - `sc` captures Edit (`--studio`) or a play client (`-p 1`), supporting `--camera-position`/`--look-at`, `--crop`, `--annotate`, `--wait-assets`, and Edit-only `--preview` clones.
 - `rs` records up to 60 FPS H.264 MP4 (`--fps 1..60`, `--max-seconds 1..300`). On Windows it also captures synced AAC game audio even while `rbx audio mute` or `rbx audio auto` keeps your speakers silent (`--no-audio` for video only). `re` finalizes the clip and renders a review contact sheet or selected frames (`--at-ms`, `--frames`, `--page`, `--frame`, `--no-review`); `rf` reviews any saved MP4 offline.
 
@@ -257,7 +258,7 @@ rbx audio auto --global        # mute unfocused Studio windows automatically (mu
 rbx fps unlock --global        # Windows: keep unfocused Studio at full FPS (unlock|default|status)
 rbx net set --player 1 --preset mid
 rbx perf start --player 1 --seconds 10
-rbx perf heap --server --out reports/server-heap.json
+rbx perf heap --server
 rbx perf micro-start --player 1 --frames 256
 rbx perf micro-stop --player 1 --out reports/spike.gprx
 rbx perf analyze reports/spike.gprx --frame 84 --scope '*Script*'
