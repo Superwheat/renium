@@ -5,7 +5,7 @@ use std::path::Path;
 use anyhow::{Context, Result, bail};
 use rbx_dom_weak::types::VariantType;
 use rbx_reflection::{DataType, PropertyKind, PropertySerialization};
-use serde_json::{Value, json};
+use serde_json::json;
 
 use super::edit::{luau_string_list, store_index_at_segments};
 use super::query::{document_root_service_name, resolve_document_id_or_target};
