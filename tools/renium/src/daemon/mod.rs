@@ -1249,6 +1249,16 @@ thread_local! {
         const { std::cell::Cell::new(None) };
 }
 
+#[cfg(not(test))]
+pub(crate) fn can_ask_daemon(start: bool) -> bool {
+    start || shared_daemon_available()
+}
+
+#[cfg(test)]
+pub(crate) fn can_ask_daemon(_: bool) -> bool {
+    TEST_DAEMON.get().is_some()
+}
+
 pub(crate) fn daemon_control_request(
     operation: u16,
     project_root: Option<&Path>,

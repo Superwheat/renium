@@ -1378,9 +1378,10 @@ fn instance_key(folder: &Path, name: &str) -> (String, String) {
     (folder.to_string_lossy().to_lowercase(), name.to_lowercase())
 }
 
-/// Script files the publish would delete although Studio holds no instance for
-/// them: nothing staged in the script's folder, script or directory, goes by
-/// its name, and the same holds for every folder above it that Studio lacks.
+/// Script files whose text Studio holds otherwise, and the ones the publish
+/// would delete although Studio holds no instance for them: nothing staged in
+/// the script's folder, script or directory, goes by its name, and the same
+/// holds for every folder above it that Studio lacks.
 /// A script Studio has in another form (as a folder with an `init` file, under
 /// another class, in another letter case) stays the publish's to replace.
 fn local_only_scripts(
@@ -1421,8 +1422,10 @@ fn local_only_scripts(
         .iter()
         .filter(|(path, state)| {
             !matches!(state, PublishEntryState::Directory)
-                && !staged.contains_key(*path)
-                && studio_lacks(path)
+                && match staged.get(*path) {
+                    Some(other) => *state != other && script_instance(path, naming).is_some(),
+                    None => studio_lacks(path),
+                }
         })
         .map(|(path, _)| path.clone())
         .collect()
@@ -4504,7 +4507,7 @@ mod publication_tests {
     }
 
     #[test]
-    fn export_publication_keeps_the_scripts_studio_has_no_instance_for() {
+    fn export_publication_keeps_scripts_studio_lacks_or_has_with_other_text() {
         let mut fixture = Fixture::new();
         drop(fixture.stage.take());
         let service = PathBuf::from("src/ReplicatedStorage");
@@ -4541,7 +4544,15 @@ mod publication_tests {
         }
         stage.keep_local_only_scripts(true);
         let published = stage.publish(&fixture.root, false).unwrap();
-        assert_eq!(published.preserved, [nested.clone(), unpushed.clone()]);
+        let edited = PathBuf::from(SOURCE);
+        assert_eq!(
+            published.preserved,
+            [edited.clone(), nested.clone(), unpushed.clone()]
+        );
+        assert_eq!(
+            fs::read_to_string(fixture.root.join(&edited)).unwrap(),
+            "return 'original'\n"
+        );
         for path in [&nested, &unpushed] {
             assert_eq!(
                 fs::read_to_string(fixture.root.join(path)).unwrap(),
@@ -4551,7 +4562,7 @@ mod publication_tests {
         for path in [&reshaped, &under_script, &notes] {
             assert!(!fixture.root.join(path).exists(), "{}", path.display());
         }
-        for path in &studio {
+        for path in &studio[1..] {
             assert_eq!(
                 fs::read_to_string(fixture.root.join(path)).unwrap(),
                 "return 'studio'\n"

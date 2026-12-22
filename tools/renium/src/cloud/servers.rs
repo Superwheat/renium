@@ -39,9 +39,10 @@ pub(super) struct ServerArgs {
     #[arg(
         long,
         value_name = "LEVEL",
-        help = "Keep log lines of these comma-separated severities: error, warning, info, output (logs)"
+        value_delimiter = ',',
+        help = "Keep log lines of these severities (comma-separated or repeated): error, warning, info, output (logs)"
     )]
-    severity: Option<String>,
+    severity: Vec<String>,
 }
 
 impl ServerArgs {
@@ -65,7 +66,7 @@ pub(super) fn prepare(mut args: ServerArgs) -> Result<ServerCommand> {
     if args.active && !matches!(action, "list" | "find" | "logs") {
         bail!("--active works with list, find and logs");
     }
-    if (args.grep.is_some() || args.severity.is_some()) && action != "logs" {
+    if (args.grep.is_some() || !args.severity.is_empty()) && action != "logs" {
         bail!("--grep and --severity work with logs");
     }
     let scans = action == "find" || (action == "list" && args.route.values.is_empty());
@@ -77,7 +78,9 @@ pub(super) fn prepare(mut args: ServerArgs) -> Result<ServerCommand> {
     if action == "find" && args.route.values.len() != 1 {
         bail!("Expected: rbx oc server find JOB");
     }
-    let severities = args.severity.as_deref().map(parse_severities).transpose()?;
+    let severities = (!args.severity.is_empty())
+        .then(|| parse_severities(&args.severity))
+        .transpose()?;
     Ok(ServerCommand {
         action,
         args,
@@ -575,10 +578,10 @@ fn keep_active(body: &mut Value) {
     }
 }
 
-fn parse_severities(text: &str) -> Result<Vec<u64>> {
-    let levels = text
-        .split(',')
-        .map(str::trim)
+fn parse_severities(names: &[String]) -> Result<Vec<u64>> {
+    let levels = names
+        .iter()
+        .map(|name| name.trim())
         .filter(|level| !level.is_empty())
         .map(|level| {
             let name = level.to_ascii_lowercase();

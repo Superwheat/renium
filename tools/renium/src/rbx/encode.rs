@@ -51,6 +51,7 @@ use crate::settings::bytecode::{
     RawBlockValue, SettingsBytecode, SettingsBytecodeInstance, settings_reference_index,
     strict_reference_path,
 };
+use crate::settings::equivalence::migrate_legacy_property;
 
 #[cfg(test)]
 #[path = "geometry_tests.rs"]
@@ -2423,6 +2424,69 @@ pub(crate) fn typed_store_property_edit(
     typed_store_property_value(class_name, property_name, value)
 }
 
+/// The property Studio saves an edit of `name` under, and the value for it.
+/// An older property that Studio still takes and never saves gives its value
+/// to the one that replaced it (a TextLabel's Font to FontFace), and an
+/// Enum.Font item stands for its font.
+pub(crate) fn saved_property(
+    class_name: &str,
+    name: &str,
+    value: Value,
+) -> Result<(String, Value)> {
+    let database =
+        rbx_reflection_database::get().context("Roblox reflection database is unavailable")?;
+    let has = |name: &str| rbx_property_descriptor(database, class_name, name).is_some();
+    let replacement = match name {
+        "Font" => "FontFace",
+        "FontSize" => "TextSize",
+        "TextWrap" => "TextWrapped",
+        "BackgroundColor" => "BackgroundColor3",
+        "BorderColor" => "BorderColor3",
+        "TextColor" => "TextColor3",
+        "SurfaceColor" => "SurfaceColor3",
+        "Color" if class_name == "Sparkles" => "SparkleColor",
+        "Color" => "Color3",
+        "Pitch" => "PlaybackSpeed",
+        "MaxDistance" => "RollOffMaxDistance",
+        "MinDistance" => "RollOffMinDistance",
+        "Transparency" if !has("TextTransparency") && !has("ImageTransparency") => {
+            "BackgroundTransparency"
+        }
+        _ => name,
+    };
+    let replaced = has(replacement)
+        && crate::editor::review::is_engine_managed_editor_property(class_name, name, database);
+    let saved = if replaced { replacement } else { name }.to_string();
+    if value.is_null() {
+        return Ok((saved, value));
+    }
+    let names_font = saved == "FontFace"
+        && value.get("family").is_none()
+        && (replaced || !value.is_object() || value.get("enumType").is_some());
+    let value = if names_font {
+        let mut font = Map::from_iter([("Font".to_string(), value.clone())]);
+        migrate_legacy_property(database, "TextLabel", "Font", &mut font);
+        font.remove("FontFace").with_context(|| {
+            format!(
+                "{name} needs an Enum.Font item such as GothamBold or a font with its family, got {value}"
+            )
+        })?
+    } else if name == "FontSize" {
+        let size = value.as_str().or_else(|| value["name"].as_str());
+        let pixels = size.and_then(|size| size.rsplit("Size").next()?.parse::<u32>().ok());
+        pixels.map_or(value, |pixels| json!(pixels))
+    } else if replaced
+        && saved.ends_with("Color3")
+        && let Some(color) = json_to_rbx_brick_color(&value)
+    {
+        let color = color.to_color3uint8();
+        json!({ "_type": "Color3uint8", "r": color.r, "g": color.g, "b": color.b })
+    } else {
+        value
+    };
+    Ok((saved, value))
+}
+
 /// Store writes keep property values in the form of the property's type. A
 /// bare `{x,y,z}` for a Vector3 would reach Studio as a table and fail every
 /// push, and a string in a number property would fail the place build.
@@ -2441,17 +2505,8 @@ pub(crate) fn typed_store_property_value(
     if crate::editor::review::is_engine_managed_editor_property(class_name, property_name, database)
     {
         let hint = match property_name {
-            "Font" => {
-                "; set FontFace (`rbx l 'return Font.fromEnum(Enum.Font.GothamBold)'` returns the value to store)"
-            }
-            "FontSize" => "; set TextSize",
             "Transparency" => "; set BackgroundTransparency, TextTransparency or ImageTransparency",
-            "BackgroundColor" | "BorderColor" | "TextColor" => {
-                "; set the Color3 property of that name"
-            }
             "Position" | "Orientation" | "Rotation" => "; set CFrame",
-            "Pitch" => "; set PlaybackSpeed",
-            "MaxDistance" | "MinDistance" => "; set RollOffMaxDistance or RollOffMinDistance",
             _ => "",
         };
         bail!(
@@ -2967,11 +3022,10 @@ fn json_to_rbx_cframe(value: &Value) -> Option<RbxCFrame> {
                         json_f32(&rows[1])?,
                         json_f32(&rows[2])?,
                     ];
-                    let rotation = crate::bytecode::edit::rotation_rows_from_orientation([
-                        f64::from(degrees[0]),
-                        f64::from(degrees[1]),
-                        f64::from(degrees[2]),
-                    ]);
+                    let rotation = crate::bytecode::edit::rotation_rows(
+                        degrees.map(f64::from),
+                        crate::bytecode::edit::ORIENTATION_ORDER,
+                    );
                     let mut out = [[0.0f32; 3]; 3];
                     for (row_out, row) in out.iter_mut().zip(rotation) {
                         for (slot, item) in row_out.iter_mut().zip(row) {

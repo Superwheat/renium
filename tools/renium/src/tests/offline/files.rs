@@ -427,6 +427,30 @@ fn assert_place_query_filters(fx: &Fixture, file: &str) {
 }
 
 #[test]
+fn every_comma_separated_option_can_be_repeated() {
+    fn check(command: &clap::Command, path: &str) -> usize {
+        let mut lists = 0;
+        for argument in command.get_arguments() {
+            let help = argument.get_help().map(ToString::to_string);
+            if help.is_some_and(|help| help.contains("comma-separated")) {
+                assert!(
+                    matches!(argument.get_action(), clap::ArgAction::Append)
+                        && argument.get_value_delimiter() == Some(','),
+                    "{path} {}",
+                    argument.get_id()
+                );
+                lists += 1;
+            }
+        }
+        let below = command
+            .get_subcommands()
+            .map(|command| check(command, &format!("{path} {}", command.get_name())));
+        lists + below.sum::<usize>()
+    }
+    assert!(check(&crate::cli::command(), "rbx") >= 12);
+}
+
+#[test]
 fn export_place_builds_the_project_and_queries_read_the_saved_values() {
     let fx = Fixture::new("export-place");
     let root = fx.path("");
@@ -461,20 +485,18 @@ fn export_place_builds_the_project_and_queries_read_the_saved_values() {
         .ok()["format"],
         json!("rbxlx")
     );
+    let build = ["bep", "-r", &root, "-o", &place_text];
     let partial = fx
-        .text(&[
-            "bep",
-            "-r",
-            &root,
-            "-o",
-            &place_text,
-            "-s",
-            "Workspace,ReplicatedStorage",
-        ])
+        .text(&[&build[..], &["-s", "Workspace,ReplicatedStorage"]].concat())
         .ok();
     assert_eq!(
         partial["services"],
         json!(["Workspace", "ReplicatedStorage"])
+    );
+    let repeated = ["-s", "Workspace", "-s", "ReplicatedStorage"];
+    assert_eq!(
+        fx.text(&[&build[..], &repeated].concat()).ok()["services"],
+        partial["services"]
     );
     assert_eq!(partial["serviceCount"], json!(2));
     assert_eq!(partial["instances"], json!(13));

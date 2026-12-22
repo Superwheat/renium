@@ -1123,12 +1123,12 @@ pub(super) struct ExplorerDaemonArgs {
     #[command(flatten)]
     pub(super) project: ProjectSourceArgs,
     #[arg(
-        help = "Services to watch (comma-separated)",
+        help = "Services to watch (comma-separated or repeated)",
         short,
         long,
-        default_value = ""
+        value_delimiter = ','
     )]
-    pub(super) services: String,
+    pub(super) services: Vec<String>,
     #[arg(
         help = "Exit automatically when this process dies, even if stdin stays open (prevents orphaned explorer daemons when the editor crashes)",
         long,
@@ -1201,8 +1201,13 @@ pub(super) struct FindArgs {
     pub(super) query: Option<String>,
     #[command(flatten)]
     pub(super) project: ProjectSourceArgs,
-    #[arg(help = "Service to search", short, long)]
-    pub(super) service: Option<String>,
+    #[arg(
+        help = "Services to search (comma-separated or repeated)",
+        short,
+        long,
+        value_delimiter = ','
+    )]
+    pub(super) service: Vec<String>,
     #[arg(help = "Match exact name", short, long)]
     pub(super) name: Option<String>,
     #[arg(help = "Match class name", short, long, alias = "class")]
@@ -1251,12 +1256,13 @@ pub(super) struct FindArgs {
     )]
     pub(super) output: String,
     #[arg(
-        help = "Fields or preset to return",
+        help = "Fields or preset to return (comma-separated or repeated)",
         short = 'F',
         long,
+        value_delimiter = ',',
         default_value = FIND_DEFAULT_FIELDS
     )]
-    pub(super) fields: String,
+    pub(super) fields: Vec<String>,
     #[arg(help = "Pretty-print the JSON result", long)]
     pub(super) pretty: bool,
 }
@@ -1318,12 +1324,13 @@ pub(super) struct TreeArgs {
     )]
     pub(super) output: String,
     #[arg(
-        help = "Fields or preset to return",
+        help = "Fields or preset to return (comma-separated or repeated)",
         short = 'F',
         long,
+        value_delimiter = ',',
         default_value = TREE_DEFAULT_FIELDS
     )]
-    pub(super) fields: String,
+    pub(super) fields: Vec<String>,
     #[arg(help = "Pretty-print the JSON result", long)]
     pub(super) pretty: bool,
 }
@@ -1348,12 +1355,13 @@ pub(crate) struct InspectArgs {
     )]
     pub(super) output: String,
     #[arg(
-        help = "Fields or preset to return",
+        help = "Fields or preset to return (comma-separated or repeated)",
         short = 'F',
         long,
+        value_delimiter = ',',
         default_value = "brief,ords"
     )]
-    pub(super) fields: String,
+    pub(super) fields: Vec<String>,
     #[arg(
         help = "Not taken here: `rbx tr SERVICE TARGET --depth N` shows the levels below an instance",
         long,
@@ -1414,14 +1422,15 @@ pub(super) struct PluginConsoleOutputArgs {
     #[arg(help = "Treat --grep as plain text", short = 'F', long)]
     pub(super) fixed: bool,
     #[arg(
-        help = "Only entries of this level: error, warn, info, output",
+        help = "Only entries of these levels (comma-separated or repeated): error, warn, info, output",
         long,
         value_name = "LEVEL",
+        value_delimiter = ',',
         value_parser = ["error", "warn", "warning", "info", "output", "print"],
         hide_possible_values = true,
         ignore_case = true
     )]
-    pub(super) level: Option<String>,
+    pub(super) level: Vec<String>,
     #[arg(help = "Poll interval while following", long, default_value_t = 200)]
     pub(super) interval_ms: u64,
 }
@@ -2969,12 +2978,12 @@ pub(super) struct StudioChangeStateArgs {
     #[command(flatten)]
     pub(super) bridge: BridgeConnectionArgs,
     #[arg(
-        help = "Services to track (comma-separated)",
+        help = "Services to track (comma-separated or repeated)",
         short,
         long,
-        default_value = ""
+        value_delimiter = ','
     )]
-    pub(super) services: String,
+    pub(super) services: Vec<String>,
     #[arg(help = "Reset tracking state", long)]
     pub(super) reset: bool,
     #[arg(help = "Replace the tracked service set", long)]
@@ -3074,7 +3083,7 @@ impl StudioChangeStateArgs {
     pub(crate) fn plain(bridge: BridgeConnectionArgs, details: bool) -> Self {
         Self {
             bridge,
-            services: String::new(),
+            services: Vec::new(),
             reset: false,
             replace_services: false,
             clear_pending: false,
@@ -3252,12 +3261,12 @@ pub(crate) struct ImportPlaceArgs {
     )]
     pub(crate) src_dir: PathBuf,
     #[arg(
-        help = "Services to import (comma-separated)",
+        help = "Services to import (comma-separated or repeated)",
         short,
         long,
-        default_value = ""
+        value_delimiter = ','
     )]
-    pub(crate) services: String,
+    pub(crate) services: Vec<String>,
 }
 
 #[derive(Parser)]
@@ -3287,12 +3296,12 @@ pub(super) struct PullArgs {
     )]
     pub(super) src_dir: PathBuf,
     #[arg(
-        help = "Services to pull (comma-separated)",
+        help = "Services to pull (comma-separated or repeated)",
         short,
         long,
-        default_value = ""
+        value_delimiter = ','
     )]
-    pub(super) services: String,
+    pub(super) services: Vec<String>,
     #[command(flatten)]
     pub(super) bridge: BridgeConnectionArgs,
     #[arg(
@@ -3306,8 +3315,8 @@ pub(super) struct PullArgs {
     /// Project paths whose unsynced edits the publish leaves in place.
     #[arg(skip)]
     pub(crate) preserve_paths: Vec<PathBuf>,
-    /// Leaves in place the script files the publish would delete that Studio
-    /// holds no instance for: the pull that fetches a missing store.
+    /// Leaves in place the script files that Studio lacks or holds with other
+    /// text: the pull that fetches a missing store.
     #[arg(skip)]
     pub(crate) keep_local_only_scripts: bool,
     /// The source root whose existing script files decide the names and forms
@@ -3328,10 +3337,11 @@ pub(super) struct PushEditorChangesArgs {
     )]
     pub(super) paths: Vec<PathBuf>,
     #[arg(
-        help = "Push a service's store file (instances/NAME.renium), repeatable",
+        help = "Push a service's store file (instances/NAME.renium), comma-separated or repeated",
         short = 's',
         long = "service",
-        value_name = "SERVICE"
+        value_name = "SERVICE",
+        value_delimiter = ','
     )]
     pub(crate) services: Vec<String>,
     #[arg(
@@ -3920,12 +3930,13 @@ pub(super) struct BytecodeExplorerBatchArgs {
     )]
     pub(super) output: Option<String>,
     #[arg(
-        help = "Fields or preset for search results",
+        help = "Fields or preset for search results (comma-separated or repeated)",
         short = 'F',
         long,
-        alias = "fs"
+        alias = "fs",
+        value_delimiter = ','
     )]
-    pub(super) fields: Option<String>,
+    pub(super) fields: Vec<String>,
     #[arg(help = "Pretty-print the JSON result", long)]
     pub(super) pretty: bool,
 }
@@ -4156,12 +4167,12 @@ pub(super) struct BytecodeExportPlaceArgs {
     #[command(flatten)]
     pub(super) project: ProjectSourceArgs,
     #[arg(
-        help = "Services to include (comma-separated)",
+        help = "Services to include (comma-separated or repeated)",
         short,
         long,
-        default_value = ""
+        value_delimiter = ','
     )]
-    pub(super) services: String,
+    pub(super) services: Vec<String>,
     #[arg(help = "Place file to write", short, long, value_name = "PATH")]
     pub(super) output: PathBuf,
     #[arg(help = "Output format", long, value_name = "rbxl|rbxlx")]
@@ -4228,12 +4239,13 @@ pub(super) struct SyncWallyPackagesArgs {
     )]
     pub(super) target_name: String,
     #[arg(
-        help = "Comma list of realms to import: shared, server, dev. Server/dev are imported only when their package directory exists",
+        help = "Realms to import (comma-separated or repeated): shared, server, dev. Server/dev are imported only when their package directory exists",
         long,
         value_name = "LIST",
+        value_delimiter = ',',
         default_value = "shared,server,dev"
     )]
-    pub(super) realms: String,
+    pub(super) realms: Vec<String>,
     #[arg(
         help = "ServerPackages directory",
         long,

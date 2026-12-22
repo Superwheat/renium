@@ -8162,7 +8162,7 @@ pub(crate) fn canonicalize_instances(instances: &mut [SettingsBytecodeInstance])
     }
 }
 
-fn legacy_property_migration<'db>(
+pub(crate) fn legacy_property_migration<'db>(
     database: &'db rbx_reflection::ReflectionDatabase<'db>,
     class_name: &str,
     name: &str,
@@ -8182,7 +8182,7 @@ fn legacy_property_migration<'db>(
 // Studio serializes a migrated property under its replacement names only, so
 // a document keeps the replacements it has and derives the missing ones from
 // the legacy value; the legacy field itself never survives a round trip.
-fn migrate_legacy_property(
+pub(crate) fn migrate_legacy_property(
     database: &rbx_reflection::ReflectionDatabase<'_>,
     class_name: &str,
     name: &str,

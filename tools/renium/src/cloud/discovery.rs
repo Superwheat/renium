@@ -939,7 +939,7 @@ fn import_into(root: &Path, place: &Path) -> Result<()> {
         input: place.to_path_buf(),
         project_root: root.to_path_buf(),
         src_dir: PathBuf::from("src"),
-        services: String::new(),
+        services: Vec::new(),
     })?;
     crate::project::workflows::refresh_agent_instructions(root)
 }

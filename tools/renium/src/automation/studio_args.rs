@@ -96,7 +96,7 @@ pub(super) fn live(operation: u16, parameters: &Value) -> Result<StudioChangeSta
     };
     Ok(StudioChangeStateArgs {
         bridge: bridge(object)?,
-        services: string(object, "services").unwrap_or_default(),
+        services: strings(object, "services")?,
         reset: boolean(object, "reset")?,
         replace_services: boolean(object, "replaceServices")?,
         clear_pending: operation == op::DISCARD_PENDING,
@@ -177,7 +177,7 @@ pub(super) fn console(parameters: &Value) -> Result<PluginConsoleOutputArgs> {
         follow: boolean(object, "follow")?,
         grep: string(object, "grep"),
         fixed: boolean(object, "fixed")?,
-        level: string(object, "level"),
+        level: strings(object, "level")?,
         interval_ms: number(object, "intervalMs", 200)?,
     })
 }

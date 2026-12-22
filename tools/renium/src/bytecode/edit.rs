@@ -7,6 +7,7 @@ use rbx_dom_weak::types::Ref as RbxRef;
 use serde_json::{Map, Value, json};
 
 use crate::app::output::print_json_output;
+use crate::bytecode::missing::add_missing_parents;
 use crate::bytecode::query::{bytecode_parent_index, parse_property_assignments};
 use crate::bytecode::references::{MissingTarget, ReferencedStores};
 use crate::bytecode::{
@@ -24,6 +25,7 @@ use crate::editor::paths::{
 };
 use crate::editor::sync::is_lua_source_class;
 use crate::editor::types::EditorInstancePath;
+use crate::rbx::decode::rbx_reflection_class_is_a;
 use crate::rbx::model::canonicalize_settings_references_for_move;
 use crate::settings::EXTERNAL_SOURCE_MARKER;
 use crate::settings::bytecode::{
@@ -67,19 +69,14 @@ fn canonical_new_instance_properties(
         return Ok(properties);
     }
     let mut out = Map::new();
-    let mut position = None;
-    let mut orientation = None;
+    let mut cframe_parts = Vec::new();
     for (name, value) in properties {
         if name.eq_ignore_ascii_case("Source") {
             out.insert("Source".to_string(), value);
             continue;
         }
-        if name.eq_ignore_ascii_case("Position") && has_cframe(class_name) {
-            position = Some(value);
-            continue;
-        }
-        if name.eq_ignore_ascii_case("Orientation") && has_cframe(class_name) {
-            orientation = Some(value);
+        if let Some(cframe) = cframe_of_part(class_name, &name) {
+            cframe_parts.push((cframe, name, value));
             continue;
         }
         let Some(logical) =
@@ -87,22 +84,30 @@ fn canonical_new_instance_properties(
         else {
             bail!("Property {name} does not exist on {class_name}; use -a for an attribute");
         };
-        let value = crate::rbx::encode::typed_store_property_value(class_name, logical, value)?;
-        out.insert(logical.to_string(), value);
+        let (saved, value) = crate::rbx::encode::saved_property(class_name, logical, value)?;
+        let value = crate::rbx::encode::typed_store_property_value(class_name, &saved, value)?;
+        out.insert(saved, value);
     }
-    if position.is_some() || orientation.is_some() {
-        let cframe = cframe_from_parts(out.get("CFrame"), position.as_ref(), orientation.as_ref())?;
-        out.insert("CFrame".to_string(), cframe);
+    for (cframe, name, value) in cframe_parts {
+        let value = cframe_with_part(out.get(cframe), &name, &value)?;
+        out.insert(cframe.to_string(), value);
     }
     Ok(out)
 }
 
-/// Whether instances of the class carry a CFrame, so Position and
-/// Orientation (which Studio never saves) fold into it.
-pub(crate) fn has_cframe(class_name: &str) -> bool {
-    rbx_reflection_database::get().is_ok_and(|database| {
-        crate::rbx::encode::rbx_property_descriptor(database, class_name, "CFrame").is_some()
-    })
+/// The CFrame property that saves the part of it `name` names, which Studio
+/// never saves by itself: Position and Orientation of anything with a CFrame,
+/// Rotation of a part, GripPos of a Tool and AttachmentPos of an accessory.
+pub(crate) fn cframe_of_part(class_name: &str, name: &str) -> Option<&'static str> {
+    let database = rbx_reflection_database::get().ok()?;
+    let cframe = match name.to_ascii_lowercase().as_str() {
+        "position" | "orientation" => "CFrame",
+        "rotation" if rbx_reflection_class_is_a(database, class_name, "BasePart") => "CFrame",
+        "grippos" => "Grip",
+        "attachmentpos" => "AttachmentPoint",
+        _ => return None,
+    };
+    crate::rbx::encode::rbx_property_descriptor(database, class_name, cframe).map(|_| cframe)
 }
 
 fn vector3_components(value: &Value) -> Option<[f64; 3]> {
@@ -121,9 +126,6 @@ fn vector3_components(value: &Value) -> Option<[f64; 3]> {
     ])
 }
 
-/// A part's Position is not stored: it is the translation of its CFrame. The
-/// CFrame with that translation keeps the rotation the part already has, or
-/// none for a new part.
 /// Lighting keeps the time of day as the string `TimeOfDay`; `ClockTime` is
 /// the same value in hours and is never saved, so a stored ClockTime would
 /// fail every push. This turns hours (18.25) into the saved form (18:15:00).
@@ -143,13 +145,14 @@ pub(crate) fn time_of_day_from_hours(value: &Value) -> Result<Value> {
     )))
 }
 
-/// The stored CFrame with its position and/or rotation replaced: `position`
-/// is a Vector3, `orientation` the Roblox Orientation (degrees about X, Y
-/// and Z, applied as Studio does, Y then X then Z).
-pub(crate) fn cframe_from_parts(
+pub(crate) const ORIENTATION_ORDER: [usize; 3] = [1, 0, 2];
+
+/// The stored CFrame `current` with the part of it `name` names replaced: a
+/// place as a Vector3, or a turn as degrees about X, Y and Z.
+pub(crate) fn cframe_with_part(
     current: Option<&Value>,
-    position: Option<&Value>,
-    orientation: Option<&Value>,
+    name: &str,
+    value: &Value,
 ) -> Result<Value> {
     let mut components = current
         .and_then(|value| value.get("components"))
@@ -163,28 +166,30 @@ pub(crate) fn cframe_from_parts(
             out
         })
         .unwrap_or([0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]);
-    if let Some(position) = position {
-        let [x, y, z] = vector3_components(position).context(
-            "Position needs x, y and z numbers, as {\"x\":..,\"y\":..,\"z\":..} or [x,y,z]",
-        )?;
-        components[0] = x;
-        components[1] = y;
-        components[2] = z;
-    }
-    if let Some(orientation) = orientation {
-        let degrees = vector3_components(orientation)
-            .context("Orientation needs x, y and z degrees, as [rx,ry,rz]")?;
-        let rows = rotation_rows_from_orientation(degrees);
+    let order = match name.to_ascii_lowercase().as_str() {
+        "orientation" => Some(ORIENTATION_ORDER),
+        "rotation" => Some([0, 1, 2]),
+        _ => None,
+    };
+    if let Some(order) = order {
+        let degrees = vector3_components(value)
+            .with_context(|| format!("{name} needs x, y and z degrees, as [rx,ry,rz]"))?;
+        let rows = rotation_rows(degrees, order);
         for (slot, value) in components[3..].iter_mut().zip(rows.iter().flatten()) {
             *slot = *value;
         }
+    } else {
+        let place = vector3_components(value).with_context(|| {
+            format!("{name} needs x, y and z numbers, as {{\"x\":..,\"y\":..,\"z\":..}} or [x,y,z]")
+        })?;
+        components[..3].copy_from_slice(&place);
     }
     Ok(json!({ "_type": "CFrame", "components": components }))
 }
 
-/// Studio's Orientation is Euler angles in degrees applied Y, then X, then
-/// Z (`CFrame.fromOrientation`); the rows of the resulting rotation matrix.
-pub(crate) fn rotation_rows_from_orientation([rx, ry, rz]: [f64; 3]) -> [[f64; 3]; 3] {
+/// The rows of the rotation matrix of Euler angles in degrees about X, Y and
+/// Z, applied in `order`.
+pub(crate) fn rotation_rows([rx, ry, rz]: [f64; 3], order: [usize; 3]) -> [[f64; 3]; 3] {
     let (sx, cx) = rx.to_radians().sin_cos();
     let (sy, cy) = ry.to_radians().sin_cos();
     let (sz, cz) = rz.to_radians().sin_cos();
@@ -200,7 +205,8 @@ pub(crate) fn rotation_rows_from_orientation([rx, ry, rz]: [f64; 3]) -> [[f64; 3
         }
         out
     };
-    let mut rows = multiply(multiply(y, x), z);
+    let [first, second, third] = order.map(|axis| [x, y, z][axis]);
+    let mut rows = multiply(multiply(first, second), third);
     for cell in rows.iter_mut().flatten() {
         if cell.abs() < 1e-9 {
             *cell = 0.0;
@@ -210,7 +216,7 @@ pub(crate) fn rotation_rows_from_orientation([rx, ry, rz]: [f64; 3]) -> [[f64; 3
 }
 
 /// Studio's Orientation of a rotation matrix given by its rows, in degrees
-/// (`CFrame:ToOrientation`): the inverse of `rotation_rows_from_orientation`.
+/// (`CFrame:ToOrientation`): the inverse of `rotation_rows` for one.
 /// Looking straight up or down leaves Y and Z one shared turn, reported as Y.
 pub(crate) fn orientation_from_rotation_rows(rows: [[f64; 3]; 3]) -> [f64; 3] {
     let rx = (-rows[1][2]).clamp(-1.0, 1.0).asin();
@@ -230,6 +236,9 @@ pub(crate) struct StoreInstanceRequest {
     pub(crate) class_name: String,
     pub(crate) settings_id: Option<String>,
     pub(crate) parent: StoreParentSelector,
+    /// The names of new folders below `parent`, each inside the one before,
+    /// that hold the instance.
+    pub(crate) folders: Vec<String>,
     pub(crate) properties: Vec<String>,
     pub(crate) attributes: Vec<String>,
     pub(crate) override_packages: bool,
@@ -274,6 +283,9 @@ pub(crate) fn bytecode_add_instance(args: BytecodeAddInstanceArgs) -> Result<()>
             .collect::<Vec<_>>()
     };
     let (property_names, attribute_names) = (names(&args.properties), names(&args.attributes));
+    if let Some(parent) = args.parent.parent_settings_id.as_deref() {
+        add_missing_parents(&settings_file, &[parent], args.push)?;
+    }
     let mut result = add_store_instance(StoreInstanceRequest {
         settings_file,
         service_hint,
@@ -287,6 +299,7 @@ pub(crate) fn bytecode_add_instance(args: BytecodeAddInstanceArgs) -> Result<()>
             parent_name: args.parent.parent_name,
             parent_class_name: args.parent.parent_class_name,
         },
+        folders: Vec::new(),
         properties: args.properties,
         attributes: args.attributes,
         override_packages: args.override_packages,
@@ -696,6 +709,7 @@ pub(crate) fn register_imported_script(
             segments: &segments,
             file_name,
             source: None,
+            pushes: false,
         },
     )
 }
@@ -710,6 +724,7 @@ pub(crate) struct ScriptFileEntry<'a> {
     /// into a store that is created when the service has none; without it
     /// the file is there already and a service without a store is left alone.
     pub(crate) source: Option<&'a str>,
+    pub(crate) pushes: bool,
 }
 
 /// Adds the store instance of a script file through `add_store_instance`, as
@@ -723,6 +738,7 @@ pub(crate) fn register_script_file(
         segments,
         file_name,
         source,
+        pushes,
     } = entry;
     if segments.len() < 2 {
         return Ok(None);
@@ -752,20 +768,29 @@ pub(crate) fn register_script_file(
             "{file_name} names its parent instance; register that instance with `rbx ba` and its class, then import the file"
         );
     }
-    let document = SettingsBytecode::read_file(&settings_file)?;
-    let parent_segments = &segments[1..segments.len() - 1];
-    let parent_index = store_index_at_segments(&document, parent_segments)?.with_context(|| {
-        format!(
+    let parents = &segments[..segments.len() - 1];
+    if source.is_some() {
+        let path = json!(parents).to_string();
+        add_missing_parents(&settings_file, &[path.as_str()], pushes)?;
+    }
+    let document = SettingsBytecode::read_structure_file(&settings_file)?;
+    let (parent_index, folders) = store_index_at_segments(&document, &parents[1..])?;
+    if source.is_none() && !folders.is_empty() {
+        bail!(
             "{} is not in the {} store",
-            parent_segments.join("."),
-            segments[0]
-        )
-    })?;
+            parents[1..].join("."),
+            parents[0]
+        );
+    }
     let name = &segments[segments.len() - 1];
     let existing = document
         .instances
         .iter()
-        .filter(|instance| instance.parent_index == Some(parent_index) && instance.name == *name)
+        .filter(|instance| {
+            folders.is_empty()
+                && instance.parent_index == Some(parent_index)
+                && instance.name == *name
+        })
         .collect::<Vec<_>>();
     match existing.as_slice() {
         [] => {}
@@ -799,6 +824,7 @@ pub(crate) fn register_script_file(
             parent_index: Some(parent_index),
             ..StoreParentSelector::default()
         },
+        folders: folders.to_vec(),
         properties,
         attributes: Vec::new(),
         // An import has written the script file by now, so read-only links
@@ -810,17 +836,18 @@ pub(crate) fn register_script_file(
 }
 
 /// The store instance a path below the service root names, by exact name at
-/// each level; a level with several such instances is refused.
-fn store_index_at_segments(
+/// each level, or the last one the store holds on the way there with the
+/// names it lacks; a level with several such instances is refused.
+pub(super) fn store_index_at_segments<'a>(
     document: &SettingsBytecode,
-    segments: &[String],
-) -> Result<Option<usize>> {
+    segments: &'a [String],
+) -> Result<(usize, &'a [String])> {
     let mut current = document
         .instances
         .iter()
         .position(|instance| instance.parent_index.is_none())
         .context("Store has no root")?;
-    for segment in segments {
+    for (depth, segment) in segments.iter().enumerate() {
         let matches = document
             .instances
             .iter()
@@ -831,7 +858,7 @@ fn store_index_at_segments(
             .map(|(index, _)| index)
             .collect::<Vec<_>>();
         current = match matches.as_slice() {
-            [] => return Ok(None),
+            [] => return Ok((current, &segments[depth..])),
             [one] => *one,
             _ => bail!(
                 "{segment} names {} instances in the store; register with `rbx ba -x INDEX`",
@@ -839,7 +866,7 @@ fn store_index_at_segments(
             ),
         };
     }
-    Ok(Some(current))
+    Ok((current, &segments[segments.len()..]))
 }
 
 /// The property and attribute maps a new instance is stored with, and the
@@ -897,6 +924,7 @@ pub(crate) fn add_store_instance(request: StoreInstanceRequest) -> Result<Value>
         class_name,
         settings_id,
         parent,
+        folders,
         properties: raw_properties,
         attributes: raw_attributes,
         override_packages,
@@ -911,7 +939,7 @@ pub(crate) fn add_store_instance(request: StoreInstanceRequest) -> Result<Value>
         &document,
         &build_editor_source_paths_by_index(&document, &service, service_dir),
     );
-    let parent_index = bytecode_parent_index(
+    let mut parent_index = bytecode_parent_index(
         &document,
         parent.no_parent,
         parent.parent_index,
@@ -922,6 +950,13 @@ pub(crate) fn add_store_instance(request: StoreInstanceRequest) -> Result<Value>
     if let Some(parent_index) = parent_index {
         let links = super::store_link_enforcement(&settings_file, override_packages)?;
         super::reject_read_only_link_edit(&links, &document, &service, parent_index)?;
+    }
+    let mut created_folders = Vec::with_capacity(folders.len());
+    for name in folders {
+        let spec = AddInstanceSpec::new(None, name, "Folder".to_string(), parent_index);
+        let added = instance_api::add_instance(&mut document, spec)?;
+        parent_index = Some(added.index);
+        created_folders.push(added.settings_id);
     }
     let NewInstanceValues {
         mut properties,
@@ -1009,13 +1044,17 @@ pub(crate) fn add_store_instance(request: StoreInstanceRequest) -> Result<Value>
         "settingsFile": settings_file,
         "index": added.index,
         "settingsId": added.settings_id,
+        "createdFolders": created_folders,
         "pathSegments": path.as_ref().map(|path| &path.path_segments),
         "pathOrdinals": path.as_ref().map(|path| &path.path_ordinals),
         "changedPaths": changed_paths,
         "sourceWrites": source_writes,
         "adoptedSource": adopted_source,
     });
-    crate::app::output::drop_empty(&mut result, &["sourceWrites", "adoptedSource"]);
+    crate::app::output::drop_empty(
+        &mut result,
+        &["createdFolders", "sourceWrites", "adoptedSource"],
+    );
     rayon::spawn(move || drop((document, stored, sources_before)));
     Ok(result)
 }
@@ -1244,11 +1283,9 @@ fn renamed_copy(
     (name, writes, removals): (&str, &mut BTreeMap<PathBuf, Vec<u8>>, &mut Vec<PathBuf>),
 ) -> Result<(usize, Vec<(PathBuf, PathBuf)>)> {
     let _span = crate::app::profile::span("copy renamed");
-    let mut property = "Name".to_string();
     let mut value = Value::String(name.to_string());
-    super::fold_derived_property(document, root, &mut property, &mut value)?;
     let scope = instance_api::PropertyScope::Metadata;
-    let (stored, _) = super::stored_property_edit(document, root, &property, &mut value, scope)?;
+    let (stored, _) = super::stored_property_edit(document, root, "Name", &mut value, scope)?;
     if is_protected_engine_container(document, root) {
         bail!("{} metadata is read-only", document.instances[root].name);
     }

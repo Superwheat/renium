@@ -506,7 +506,7 @@ fn fetch_single_console(
     }
     // A filter reads the whole retained buffer and applies the limit to the
     // matches; otherwise the limit would be spent on lines the filter drops.
-    let filtering = args.grep.is_some() || args.level.is_some();
+    let filtering = args.grep.is_some() || !args.level.is_empty();
     let result = bridge.call_for_selector(
         "getConsoleOutput",
         json!({
@@ -756,7 +756,7 @@ fn fold_repeated_entries(entries: &mut Vec<Value>) -> usize {
 }
 
 struct ConsoleMatcher {
-    level: Option<String>,
+    levels: Vec<String>,
     pattern: Option<regex::Regex>,
 }
 
@@ -779,35 +779,35 @@ impl ConsoleMatcher {
             ),
         };
         Ok(Self {
-            level: args.level.clone(),
+            levels: args.level.clone(),
             pattern,
         })
     }
 
     fn active(&self) -> bool {
-        self.level.is_some() || self.pattern.is_some()
+        !self.levels.is_empty() || self.pattern.is_some()
     }
 
     fn matches(&self, entry: &Value) -> bool {
-        if let Some(level) = self.level.as_deref() {
-            let entry_level = entry
-                .get("type")
-                .or_else(|| entry.get("level"))
-                .and_then(Value::as_str)
-                .unwrap_or("output");
+        let entry_level = entry
+            .get("type")
+            .or_else(|| entry.get("level"))
+            .and_then(Value::as_str)
+            .unwrap_or("output");
+        let shows = |level: &String| {
             // `output` is the level word the help lists for ordinary prints.
             let wanted = if level.eq_ignore_ascii_case("output") {
                 "print"
             } else if level.eq_ignore_ascii_case("warning") {
                 "warn"
             } else {
-                level
+                level.as_str()
             };
-            if !entry_level.eq_ignore_ascii_case(wanted)
-                && !short_console_level(entry_level).eq_ignore_ascii_case(wanted)
-            {
-                return false;
-            }
+            entry_level.eq_ignore_ascii_case(wanted)
+                || short_console_level(entry_level).eq_ignore_ascii_case(wanted)
+        };
+        if !self.levels.is_empty() && !self.levels.iter().any(shows) {
+            return false;
         }
         if let Some(pattern) = &self.pattern {
             let message = entry

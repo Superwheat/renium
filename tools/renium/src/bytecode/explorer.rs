@@ -729,6 +729,7 @@ pub(crate) fn bytecode_explorer_batch_result(mut args: BytecodeExplorerBatchArgs
         )?
     };
     let children_by_parent = settings_children_by_parent(&document);
+    let default_fields = args.fields.join(",");
     let needs_field = |field: &str| -> Result<bool> {
         for op in &ops {
             let kind = normalize_bytecode_batch_op(&op.op)?;
@@ -747,7 +748,7 @@ pub(crate) fn bytecode_explorer_batch_result(mut args: BytecodeExplorerBatchArgs
                     .or(args.output.as_deref())
                     .unwrap_or("compact"),
             )?;
-            let fields = parse_batch_requested_fields(op.fields.as_ref(), args.fields.as_deref());
+            let fields = parse_batch_requested_fields(op.fields.as_ref(), Some(&default_fields));
             // Property/attribute reference output also needs canonical paths even
             // when callers do not request the node's path fields explicitly.
             let records = matches!(mode, OutputMode::Full)
@@ -896,7 +897,7 @@ pub(crate) fn bytecode_explorer_batch_result(mut args: BytecodeExplorerBatchArgs
         global_path_ordinals_by_index: &service_path_ordinals_by_index,
         global_source_paths_by_index: &global_source_paths_by_index,
         default_output: args.output.as_deref(),
-        default_fields: args.fields.as_deref(),
+        default_fields: Some(&default_fields),
     };
 
     let top_mode = OutputMode::parse(args.output.as_deref().unwrap_or("compact"))?;
@@ -1933,7 +1934,7 @@ impl ExplorerDaemonState {
             .as_ref()
             .map_or(self.src_root.as_path(), config::ProjectionStage::root);
         let requested = if services.is_empty() {
-            explorer_daemon_services(active_root, "")?
+            explorer_daemon_services(active_root, &[])?
         } else {
             services.to_vec()
         };
@@ -2788,17 +2789,12 @@ impl ExplorerServiceState {
     }
 }
 
-pub(crate) fn explorer_daemon_services(src_root: &Path, raw: &str) -> Result<Vec<String>> {
-    let requested = if raw.trim().is_empty() {
-        DEFAULT_SYNC_SERVICES
-            .iter()
-            .map(|&service| service.to_owned())
-            .collect::<Vec<_>>()
-    } else {
-        parse_services(raw)?
-    };
-    let mut services = Vec::with_capacity(requested.len());
-    for service in requested {
+pub(crate) fn explorer_daemon_services(
+    src_root: &Path,
+    requested: &[String],
+) -> Result<Vec<String>> {
+    let mut services = Vec::new();
+    for service in parse_services(requested)? {
         push_explorer_service(&mut services, &service);
     }
     for entry in crate::project::storage::service_directories(src_root)? {

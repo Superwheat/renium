@@ -14,6 +14,7 @@ use serde_json::{Map, Value, json};
 pub(crate) mod add_batch;
 pub(crate) mod edit;
 pub(crate) mod explorer;
+pub(crate) mod missing;
 pub(crate) mod query;
 pub(crate) mod references;
 mod tree_text;
@@ -66,6 +67,7 @@ use crate::settings::bytecode::{
     SETTINGS_BINARY_VERSION, SettingsBytecode, SettingsBytecodeInstance, encode_settings_bytecode,
     stabilize_reference_objects,
 };
+use crate::settings::equivalence::legacy_property_migration;
 use crate::settings::instance::{self as instance_api, InstanceQuery, PropertyScope};
 use crate::settings::tree::{editor_service_root_index, settings_children_by_parent};
 use crate::snapshot::export::ExportProjectStage;
@@ -301,11 +303,8 @@ fn canonical_stored_property_name(
     let logical = rbx_logical_property_name(database, &instance.class_name, property);
     // Studio stores a migrated property under its successor's name (an
     // ImageButton's Image as ImageContent); a request by the old name reads it.
-    if let Some(descriptor) =
-        rbx_property_descriptor(database, &instance.class_name, logical.unwrap_or(property))
-        && let rbx_reflection::PropertyKind::Canonical {
-            serialization: rbx_reflection::PropertySerialization::Migrate(migration),
-        } = &descriptor.kind
+    if let Some((_, migration)) =
+        legacy_property_migration(database, &instance.class_name, logical.unwrap_or(property))
         && let Some(saved) = migration
             .new_property_names()
             .iter()
@@ -1577,40 +1576,42 @@ pub(super) fn find_command(mut args: FindArgs) -> Result<()> {
     if args.count_by.as_deref().is_some_and(source) {
         bail!("Count script matches with `rbx sg -c TEXT`");
     }
-    args.all_services |= args.service.as_deref() == Some("*")
+    let mut services = std::mem::take(&mut args.service);
+    args.all_services |= services == ["*"]
         || args.query_or_service.as_deref() == Some("*")
-        || (args.service.is_none() && args.query_or_service.is_none());
-    let mut counts = BTreeMap::new();
-    let mut rows = Vec::new();
+        || (services.is_empty() && args.query_or_service.is_none());
     if args.all_services {
         let (root, src) =
             configured_project_layout(&args.project.project_root, &args.project.src_root)?;
         if args.query_or_service.as_deref() == Some("*") {
             args.query_or_service = args.query.take();
         }
-        for dir in crate::project::storage::service_directories(&absolutize_under(&root, &src))? {
-            if !service_settings_path(&dir).is_file() {
-                continue;
-            }
-            args.service = Some(
-                dir.file_name()
-                    .and_then(|n| n.to_str())
-                    .context("Invalid service name")?
-                    .into(),
-            );
-            find_service(&args, &mut counts, &mut rows)?;
-            if !args.all && args.limit > 0 && rows.len() >= args.limit {
-                break;
-            }
+        services = crate::project::storage::service_directories(&absolutize_under(&root, &src))?
+            .iter()
+            .filter(|dir| service_settings_path(dir).is_file())
+            .map(|dir| {
+                let name = dir.file_name().and_then(|name| name.to_str());
+                name.map(str::to_owned).context("Invalid service name")
+            })
+            .collect::<Result<_>>()?;
+    }
+    args.all_services |= services.len() > 1;
+    let mut counts = BTreeMap::new();
+    let mut rows = Vec::new();
+    if !args.all_services {
+        let service = services.first().map(|name| name.trim());
+        find_service(&args, service, &mut counts, &mut rows)?;
+    }
+    for service in services.iter().filter(|_| args.all_services) {
+        if !args.all && args.limit > 0 && rows.len() >= args.limit {
+            break;
         }
-        if args.count_by.is_none() {
-            return print_json_output(&Value::Array(rows), args.pretty);
-        }
-    } else {
-        find_service(&args, &mut counts, &mut rows)?;
+        find_service(&args, Some(service.trim()), &mut counts, &mut rows)?;
     }
     if args.count_by.is_some() {
         print_json_output(&json!(counts), args.pretty)?;
+    } else if args.all_services {
+        print_json_output(&Value::Array(rows), args.pretty)?;
     }
     Ok(())
 }
@@ -1651,6 +1652,7 @@ fn find_value(document: &SettingsBytecode, index: usize, field: &str) -> Option<
 
 fn find_service(
     args: &FindArgs,
+    service: Option<&str>,
     counts: &mut BTreeMap<String, usize>,
     rows: &mut Vec<Value>,
 ) -> Result<()> {
@@ -1666,7 +1668,7 @@ fn find_service(
     let value_fields = [contains.as_ref().map(|v| v.0), args.count_by.as_deref()];
 
     let selection = high_level_service_and_value(
-        args.service.as_deref(),
+        service,
         args.query_or_service.as_deref(),
         args.query.as_deref(),
         "find",
@@ -1680,7 +1682,8 @@ fn find_service(
     };
     let mut ctx = high_level_context(&args.project.project_root, &args.project.src_root, &service)?;
     let mode = OutputMode::parse(&args.output)?;
-    let fields = parse_requested_fields(Some(args.fields.as_str()));
+    let requested = args.fields.join(",");
+    let fields = parse_requested_fields(Some(&requested));
     let properties = parse_property_predicates(&args.properties)?;
     let attributes = parse_property_predicates(&args.attributes)?;
     let scope_path = args
@@ -1814,14 +1817,14 @@ fn find_service(
         return Ok(());
     }
     // The text lines show a match's path and class alone.
-    if args.fields != FIND_DEFAULT_FIELDS {
+    if requested != FIND_DEFAULT_FIELDS {
         ctx.fill(&match_indices)?;
     }
     let projection = ctx.projection(mode, fields.as_ref());
     if !args.all_services
         && let Some(row_fields) = tree_text::row_fields(
             &projection,
-            &args.fields,
+            &requested,
             FIND_DEFAULT_FIELDS,
             TextForm::Paths,
             &match_indices,
@@ -1872,7 +1875,8 @@ pub(super) fn tree_command(args: TreeArgs) -> Result<()> {
     )?;
     let mut ctx = high_level_context(&args.project.project_root, &args.project.src_root, &service)?;
     let mode = OutputMode::parse(&args.output)?;
-    let fields = parse_requested_fields(Some(args.fields.as_str()));
+    let requested = args.fields.join(",");
+    let fields = parse_requested_fields(Some(&requested));
     let root_index = match high_level_target_resolution(
         &ctx,
         high_level_target(&args.target, positional.as_deref()),
@@ -1889,13 +1893,13 @@ pub(super) fn tree_command(args: TreeArgs) -> Result<()> {
         .collect::<Vec<_>>();
     let visible_indices = node_indices.iter().copied().collect::<HashSet<_>>();
     // The text tree shows names, classes and children alone.
-    if args.fields != TREE_DEFAULT_FIELDS {
+    if requested != TREE_DEFAULT_FIELDS {
         ctx.fill(&node_indices)?;
     }
     let projection = ctx.projection(mode, fields.as_ref());
     if let Some(row_fields) = tree_text::row_fields(
         &projection,
-        &args.fields,
+        &requested,
         TREE_DEFAULT_FIELDS,
         TextForm::Tree,
         &node_indices,
@@ -1950,7 +1954,7 @@ pub(crate) fn inspect_command(args: InspectArgs) -> Result<()> {
             depth,
             limit: None,
             output: args.output,
-            fields: crate::cli::TREE_DEFAULT_FIELDS.to_string(),
+            fields: vec![crate::cli::TREE_DEFAULT_FIELDS.to_string()],
             pretty: args.pretty,
         });
     }
@@ -1967,7 +1971,8 @@ pub(crate) fn inspect_command(args: InspectArgs) -> Result<()> {
     )?;
     let mut ctx = high_level_context(&args.project.project_root, &args.project.src_root, &service)?;
     let mode = OutputMode::parse(&args.output)?;
-    let fields = parse_requested_fields(Some(args.fields.as_str()));
+    let requested = args.fields.join(",");
+    let fields = parse_requested_fields(Some(&requested));
     // The first target may carry flag selectors; the extra positionals are
     // names or dotted paths in the same store, resolved on the same decode.
     let mut inspected = Vec::new();
@@ -2001,7 +2006,7 @@ pub(crate) fn inspect_command(args: InspectArgs) -> Result<()> {
     }
     ctx.fill(&inspected)?;
     let projection = ctx.projection(mode, fields.as_ref());
-    if let Some(text) = tree_text::inspect_text(&projection, &args.fields, &inspected) {
+    if let Some(text) = tree_text::inspect_text(&projection, &requested, &inspected) {
         println!("{text}");
         for indices in &same_named {
             let name = &ctx.document.instances[indices[0]].name;
@@ -2385,7 +2390,7 @@ pub(crate) fn stored_properties_request(args: &BytecodeGetPropertyArgs) -> Optio
         more_targets: Vec::new(),
         project: ProjectSourceArgs::current(),
         output: "compact".to_string(),
-        fields: "props".to_string(),
+        fields: vec!["props".to_string()],
         depth: None,
         pretty: args.pretty,
     })
@@ -2588,13 +2593,7 @@ struct StoredPropertyForm {
 /// text as its value.
 pub(crate) fn content_successor(class_name: &str, logical: &str) -> Option<String> {
     let database = rbx_reflection_database::get().ok()?;
-    let descriptor = rbx_property_descriptor(database, class_name, logical)?;
-    let rbx_reflection::PropertyKind::Canonical {
-        serialization: rbx_reflection::PropertySerialization::Migrate(migration),
-    } = &descriptor.kind
-    else {
-        return None;
-    };
+    let (_, migration) = legacy_property_migration(database, class_name, logical)?;
     let [successor] = migration.new_property_names() else {
         return None;
     };
@@ -2618,10 +2617,21 @@ pub(crate) fn decal_texture_mirror(class_name: &str, stored: &str) -> Option<&'s
     crate::rbx::decode::rbx_reflection_class_is_a(database, class_name, "Decal").then_some(mirror)
 }
 
+/// Drops what the store holds of the property `logical_name` under other
+/// names: other spellings, and the names Studio saves an older property under
+/// (a UICorner's CornerRadius as its four radii), which would outlive the edit.
 fn drop_other_property_spellings(instance: &mut SettingsBytecodeInstance, logical_name: &str) {
-    instance
-        .properties
-        .retain(|name, _| name == logical_name || !name.eq_ignore_ascii_case(logical_name));
+    let replacements = rbx_reflection_database::get()
+        .ok()
+        .and_then(|database| {
+            legacy_property_migration(database, &instance.class_name, logical_name)
+        })
+        .map(|(_, migration)| migration.new_property_names())
+        .unwrap_or_default();
+    instance.properties.retain(|name, _| {
+        name == logical_name
+            || !name.eq_ignore_ascii_case(logical_name) && !replacements.contains(&name.as_str())
+    });
 }
 
 /// The name one property of the instance at `index` is stored under, with
@@ -2679,31 +2689,27 @@ fn stored_property_form(
     }
     validate_auto_property_name(document, index, property, scope)?;
     let canonical_property = canonical_stored_property_name(document, index, property, scope)?;
-    let logical_property = if matches!(scope, PropertyScope::Auto | PropertyScope::Property)
-        && !property.eq_ignore_ascii_case("source")
-        && !(scope == PropertyScope::Auto
-            && document.instances[index]
-                .attributes
-                .keys()
-                .any(|name| name.eq_ignore_ascii_case(property)))
-    {
-        let database =
-            rbx_reflection_database::get().context("Failed to load Roblox reflection DB")?;
-        rbx_logical_property_name(database, &document.instances[index].class_name, property)
-            .map(str::to_string)
-    } else {
-        None
-    };
-    if let Some(logical_property) = logical_property.as_deref() {
-        *value = crate::rbx::encode::typed_store_property_edit(
-            &document.instances[index].class_name,
-            logical_property,
+    let logical_property =
+        if names_property(instance, property, scope) && !property.eq_ignore_ascii_case("source") {
+            let database =
+                rbx_reflection_database::get().context("Failed to load Roblox reflection DB")?;
+            rbx_logical_property_name(database, &instance.class_name, property).map(str::to_string)
+        } else {
+            None
+        };
+    let mut successor = None;
+    if let Some(logical) = logical_property.as_deref() {
+        let (saved, given) = crate::rbx::encode::saved_property(
+            &instance.class_name,
+            logical,
             std::mem::take(value),
         )?;
+        *value =
+            crate::rbx::encode::typed_store_property_edit(&instance.class_name, &saved, given)?;
+        successor = (saved != logical)
+            .then_some(saved)
+            .or_else(|| content_successor(&instance.class_name, logical));
     }
-    let successor = logical_property
-        .as_deref()
-        .and_then(|logical| content_successor(&document.instances[index].class_name, logical));
     let requested_differs = canonical_property.is_some() || successor.is_some();
     let logical = logical_property.is_some();
     let replaces = successor.as_ref().and(logical_property.clone());
@@ -3223,36 +3229,43 @@ pub(crate) fn bytecode_rename_where(
 }
 
 /// Properties Studio derives rather than saves become the saved property:
-/// Position and Orientation fold into the CFrame of anything that has one,
-/// and Lighting's ClockTime becomes TimeOfDay.
+/// a part of a CFrame (`cframe_of_part`) folds into it, and Lighting's
+/// ClockTime becomes TimeOfDay.
 fn fold_derived_property(
     document: &mut SettingsBytecode,
     index: usize,
     property: &mut String,
     value: &mut Value,
+    scope: PropertyScope,
 ) -> Result<()> {
     let instance = &mut document.instances[index];
-    let has_cframe = crate::bytecode::edit::has_cframe(&instance.class_name);
-    if has_cframe && property.eq_ignore_ascii_case("position") {
-        *value = crate::bytecode::edit::cframe_from_parts(
-            instance.properties.get("CFrame"),
-            Some(value),
-            None,
-        )?;
-        *property = "CFrame".to_string();
-    } else if has_cframe && property.eq_ignore_ascii_case("orientation") {
-        *value = crate::bytecode::edit::cframe_from_parts(
-            instance.properties.get("CFrame"),
-            None,
-            Some(value),
-        )?;
-        *property = "CFrame".to_string();
-    } else if instance.class_name == "Lighting" && property.eq_ignore_ascii_case("clocktime") {
-        *value = crate::bytecode::edit::time_of_day_from_hours(value)?;
-        *property = "TimeOfDay".to_string();
-        instance.properties.remove("ClockTime");
+    if !names_property(instance, property, scope) {
+        return Ok(());
     }
+    let saved = if let Some(cframe) = edit::cframe_of_part(&instance.class_name, property) {
+        *value = edit::cframe_with_part(instance.properties.get(cframe), property, value)?;
+        cframe
+    } else if instance.class_name == "Lighting" && property.eq_ignore_ascii_case("clocktime") {
+        *value = edit::time_of_day_from_hours(value)?;
+        "TimeOfDay"
+    } else {
+        return Ok(());
+    };
+    instance
+        .properties
+        .retain(|name, _| !name.eq_ignore_ascii_case(property));
+    *property = saved.to_string();
     Ok(())
+}
+
+fn names_property(instance: &SettingsBytecodeInstance, name: &str, scope: PropertyScope) -> bool {
+    match scope {
+        PropertyScope::Property => true,
+        PropertyScope::Auto => {
+            (instance.attributes.keys()).all(|held| !held.eq_ignore_ascii_case(name))
+        }
+        PropertyScope::Metadata | PropertyScope::Attribute => false,
+    }
 }
 
 /// The store indices under `scope_index` (every instance when the scope is
@@ -3514,9 +3527,10 @@ impl StorePropertyEdit<'_> {
         mut value: Value,
     ) -> Result<AppliedAssignment> {
         let structural = is_structural_property(&property, self.scope);
-        fold_derived_property(&mut self.document, index, &mut property, &mut value)?;
+        let (document, scope) = (&mut self.document, self.scope);
+        fold_derived_property(document, index, &mut property, &mut value, scope)?;
         let (stored, requested_differs) =
-            stored_property_edit(&mut self.document, index, &property, &mut value, self.scope)?;
+            stored_property_edit(document, index, &property, &mut value, scope)?;
         self.references.qualify(
             &mut value,
             self.settings_file,
@@ -5293,10 +5307,10 @@ pub(super) fn release_settings_file_locks(locks: Vec<SettingsFileLock>) {
 /// it, so the first `bs`, `tr`, `in` or batch op on a service goes on instead
 /// of stopping at "pull from Studio". Only a daemon that is already running is
 /// asked; any failure leaves the usual missing-store error to the caller.
-/// A script file under the service that Studio holds no instance for stays, so
-/// a script written before its `ba` keeps its text.
+/// A script file under the service that Studio lacks or has with other text
+/// stays.
 pub(crate) fn pull_missing_service_store(settings_file: &Path) {
-    if settings_file.exists() || !crate::automation::client::shared_daemon_available() {
+    if settings_file.exists() || !crate::daemon::can_ask_daemon(false) {
         return;
     }
     let Some(service) =
@@ -5331,7 +5345,7 @@ pub(crate) fn pull_missing_service_store(settings_file: &Path) {
                 eprintln!("[renium] {service} had no store; pulled it from Studio first");
             } else {
                 eprintln!(
-                    "[renium] {service} had no store; pulled it from Studio first and kept {kept} script file(s) Studio has no script for"
+                    "[renium] {service} had no store; pulled it from Studio first and kept {kept} script file(s) that Studio lacks or has with other text"
                 );
             }
         }

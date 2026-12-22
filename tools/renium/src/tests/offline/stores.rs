@@ -53,6 +53,21 @@ fn find_filters_by_name_class_tag_property_attribute_and_fields() {
         fx.both(&["f", "--contains", "Name=ord", "--limit", "1", "-r", &root]),
         json!([border_lookups()[0]])
     );
+    let named = |rest: &[&str]| {
+        let args = [&["f", "-n", "Config", "-r", &root][..], rest].concat();
+        assert_eq!(fx.both(&args), json!([{"id": "config", "n": "Config"}]));
+    };
+    named(&["-s", "Workspace,ReplicatedStorage", "-F", "id,n"]);
+    named(&[
+        "-s",
+        "Workspace",
+        "-s",
+        "ReplicatedStorage",
+        "-F",
+        "id",
+        "-F",
+        "n",
+    ]);
     assert_eq!(
         run(&["-c", "Script"]),
         json!([{"c": "Script", "id": "spawner", "n": "Spawner", "path": "Workspace.Spawner"}])
