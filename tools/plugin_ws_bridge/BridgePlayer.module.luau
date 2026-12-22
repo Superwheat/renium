@@ -1,0 +1,212 @@
+local BridgePlayer = {}
+
+local QUIET_SECONDS = 0.3
+local SPAWN_SECONDS = 5
+local FLOOR_REACH = Vector3.new(0, -20, 0)
+local MAX_ENTRIES = 6
+local MAX_TEXT = 24
+
+local OFF_THE_FLOOR_ON_PURPOSE = {
+	Swimming = true,
+	Climbing = true,
+	Seated = true,
+	PlatformStanding = true,
+	StrafingNoPhysics = true,
+	Physics = true,
+	Flying = true,
+}
+
+local function short(value): string
+	if type(value) == "number" then
+		return tostring(math.round(value * 100) / 100 + 0)
+	end
+	local text = tostring(value)
+	return if #text > MAX_TEXT then string.sub(text, 1, MAX_TEXT) .. "..." else text
+end
+
+local function listed(label, entries): string?
+	if #entries == 0 then
+		return nil
+	end
+	local shown = table.concat(entries, ", ", 1, math.min(#entries, MAX_ENTRIES))
+	return `{label} {shown}{if #entries > MAX_ENTRIES then ` +{#entries - MAX_ENTRIES}` else ""}`
+end
+
+local function unready(character): string?
+	local humanoid = character:FindFirstChildOfClass("Humanoid")
+	if humanoid == nil then
+		return nil
+	end
+	local root = humanoid.RootPart
+	if humanoid.Health <= 0 then
+		return "is dead"
+	elseif root == nil then
+		return "has no HumanoidRootPart"
+	elseif
+		humanoid.FloorMaterial == Enum.Material.Air
+		and not root.Anchored
+		and not OFF_THE_FLOOR_ON_PURPOSE[humanoid:GetState().Name]
+	then
+		return "is in the air"
+	end
+	return nil
+end
+
+-- What a play client's player has got so far, watched from the client's first
+-- frame: by the time a start asks, the quiet moment that says he is complete
+-- has usually passed. A name counts once, so a respawn or a notice that comes
+-- and goes does not keep a start waiting.
+function BridgePlayer.create()
+	local Players = game:GetService("Players")
+	local player
+	local seen = {}
+	local latest, latestAt = "", os.clock()
+	local shieldedAt = 0
+	local spawns = true
+
+	local function arrived(name)
+		if not seen[name] then
+			seen[name] = true
+			latest, latestAt = name, os.clock()
+		end
+	end
+
+	local function watch(container, label, onChild)
+		local function added(child)
+			onChild(child, `{label}{child.Name}`)
+		end
+		container.ChildAdded:Connect(added)
+		for _, child in container:GetChildren() do
+			added(child)
+		end
+		container.AttributeChanged:Connect(function(name)
+			arrived(`{label}attribute {name}`)
+		end)
+	end
+
+	local function characterAdded(character)
+		arrived("the character")
+		watch(character, "the character's ", function(child, name)
+			if child:IsA("Tool") then
+				arrived(name)
+			elseif child:IsA("ForceField") then
+				shieldedAt = os.clock()
+			end
+		end)
+	end
+
+	local function follow()
+		player = Players.LocalPlayer
+		watch(player, "", function(child, name)
+			arrived(name)
+			if not child:IsA("PlayerScripts") then
+				watch(child, `{name}.`, function(_, inner)
+					arrived(inner)
+				end)
+			end
+		end)
+		player.CharacterAdded:Connect(characterAdded)
+		if player.Character then
+			characterAdded(player.Character)
+		end
+	end
+	if Players.LocalPlayer then
+		follow()
+	else
+		Players:GetPropertyChangedSignal("LocalPlayer"):Once(follow)
+	end
+
+	local function present()
+		local character = player and player.Character
+		return if character and character:IsDescendantOf(workspace) then character else nil
+	end
+
+	local api = {}
+
+	function api.playerState(params)
+		spawns = params.spawns ~= false
+		local quiet = os.clock() - latestAt
+		local character = present()
+		local waiting
+		if character then
+			waiting = unready(character)
+		elseif quiet < (if spawns then SPAWN_SECONDS else QUIET_SECONDS) then
+			waiting = "has no character"
+		end
+		if waiting == nil and quiet < QUIET_SECONDS then
+			waiting = `is still being set up ({latest} just appeared)`
+		end
+		return { ok = true, waiting = waiting }
+	end
+
+	function api.line(): string?
+		if player == nil then
+			return nil
+		end
+		local character = present()
+		local parts = {}
+		local tools = {}
+		local attributes = player:GetAttributes()
+		if character then
+			local humanoid = character:FindFirstChildOfClass("Humanoid")
+			local root = (humanoid and humanoid.RootPart) or character.PrimaryPart
+			local position = character:GetPivot().Position
+			local cast = RaycastParams.new()
+			cast.FilterDescendantsInstances = { character }
+			cast.RespectCanCollide = true
+			local hit = workspace:Raycast(if root then root.Position else position, FLOOR_REACH, cast)
+			local floor = if hit then hit.Instance else nil
+			local state = unready(character)
+				or (if floor then `stands on {floor:GetFullName()}` else "is")
+			parts[1] = `{state} at {short(position.X)},{short(position.Y)},{short(position.Z)}`
+			if humanoid and humanoid.Health < humanoid.MaxHealth then
+				table.insert(parts, `health {short(humanoid.Health)}/{short(humanoid.MaxHealth)}`)
+			end
+			if character:FindFirstChildOfClass("ForceField") then
+				local left = if floor and floor:IsA("SpawnLocation")
+					then floor.Duration - (os.clock() - shieldedAt)
+					else 0
+				table.insert(parts, if left > 0 then `spawn shield for {math.ceil(left)} s` else "spawn shield")
+			end
+			for _, child in character:GetChildren() do
+				if child:IsA("Tool") then
+					table.insert(tools, `{child.Name} (held)`)
+				end
+			end
+			for name, value in character:GetAttributes() do
+				attributes[name] = value
+			end
+		else
+			parts[1] = if spawns then "has no character" else "has no character (CharacterAutoLoads is off)"
+		end
+
+		local stats = {}
+		local leaderstats = player:FindFirstChild("leaderstats")
+		for _, stat in if leaderstats then leaderstats:GetChildren() else {} do
+			if stat:IsA("ValueBase") then
+				table.insert(stats, `{stat.Name} {short(stat.Value)}`)
+			end
+		end
+		local backpack = player:FindFirstChildOfClass("Backpack")
+		for _, tool in if backpack then backpack:GetChildren() else {} do
+			table.insert(tools, tool.Name)
+		end
+		local named = {}
+		for name, value in attributes do
+			if not string.match(name, "^_") and not string.match(name, "^RBX") then
+				table.insert(named, `{name} {short(value)}`)
+			end
+		end
+		table.sort(named)
+		for _, part in { listed("leaderstats", stats) or "", listed("tools", tools) or "", listed("attributes", named) or "" } do
+			if part ~= "" then
+				table.insert(parts, part)
+			end
+		end
+		return `{player.Name} {table.concat(parts, "; ")}`
+	end
+
+	return api
+end
+
+return BridgePlayer

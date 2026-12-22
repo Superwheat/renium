@@ -1073,10 +1073,10 @@ pub(crate) fn unknown_command_error(path: &[String]) -> anyhow::Error {
 #[derive(Clone, clap::Args)]
 pub(super) struct BridgeConnectionArgs {
     #[arg(
-        help = "Seconds to wait for a Studio connection",
+        help = "Seconds to wait for a Studio connection (one that is starting gets 120 anyway). More than 8 also waits for a turn: while Studio is busy with another request, and before `play -s`, `test` and Edit changes until the Play running there has ended",
         short,
         long,
-        default_value_t = 8.0
+        default_value_t = crate::automation::presence::DEFAULT_WAIT_SECONDS
     )]
     pub(super) wait_seconds: f64,
     #[arg(
@@ -1177,9 +1177,13 @@ impl ProjectSourceArgs {
 impl BridgeConnectionArgs {
     pub(crate) fn default_connection() -> Self {
         Self {
-            wait_seconds: 8.0,
+            wait_seconds: crate::automation::presence::DEFAULT_WAIT_SECONDS,
             ports: "8781,8782".to_string(),
         }
+    }
+
+    pub(crate) fn waits_for_turn(&self) -> bool {
+        crate::automation::presence::waits_for_turn(self.wait_seconds)
     }
 }
 
@@ -2031,7 +2035,7 @@ pub(super) struct StartStopPlayArgs {
     #[arg(help = "Stop the session", short = 'x', long)]
     pub(super) stop: bool,
     #[arg(
-        help = "Stop the running session, then start it again with the players and mode it was started with (-p/--mode override)",
+        help = "Stop the running session, then start it again as the last start was: its players and mode, --until and the other waits, --setup, --at, --device and --saves. A part given anew replaces that part; --plain drops them all but players and mode",
         short,
         long,
         conflicts_with = "stop"
@@ -2100,7 +2104,7 @@ pub(super) struct StartStopPlayArgs {
         help = "Seconds to wait for --until, --client-until and --until-console, up to 3600; --result and --client-result may run for what is left of it (10 at least)",
         short = 't',
         long,
-        default_value_t = 120.0,
+        default_value_t = crate::studio::automation::DEFAULT_UNTIL_SECONDS,
         value_parser = run_limit_argument
     )]
     pub(super) until_timeout: f64,
@@ -2121,11 +2125,24 @@ pub(super) struct StartStopPlayArgs {
     )]
     pub(super) client_result: Option<String>,
     #[arg(
-        help = "Return as soon as the session runs, without waiting for its players to join (a start waits up to 60 s for them and reports `playersReady: false` when they do not)",
+        help = "Return as soon as the session runs. Without this a start waits until every player has joined, stands in the game and has his leaderstats, tools, attributes and UI; one whose game spawns nobody by itself is not waited for",
         long,
         conflicts_with_all = ["until", "stop", "kill_orphans"]
     )]
     pub(super) no_ready: bool,
+    #[arg(
+        help = "Start without the project's start condition and without what a restart repeats",
+        long,
+        conflicts_with_all = ["stop", "kill_orphans", "add_players", "leave"]
+    )]
+    pub(super) plain: bool,
+    #[arg(
+        help = "Once --until holds, keep it as the project's start condition (RENIUM/start.luau, committed, never synced): every later start and test waits for it first. Delete the file to drop it",
+        long,
+        requires = "until",
+        conflicts_with = "plain"
+    )]
+    pub(super) remember: bool,
     #[arg(
         help = "Once the first player's character exists, stand it on this instance (a path such as Workspace.Lobby.SpawnPad) or at a position x,y,z, before --until; the result carries `at`",
         long,
@@ -2231,13 +2248,18 @@ pub(super) struct TestPlayArgs {
     #[arg(num_args = 0.., value_name = "PATH", help = "Push only these scripts or paths before Play (no paths pushes all changes)", long)]
     pub(super) push: Option<Vec<PathBuf>>,
     #[arg(
-        help = "Restart if a session is already running (automatic with --push)",
+        help = "Restart if a session is already running (automatic with --push, unless -w waits for a turn)",
         short,
         long
     )]
     pub(super) restart: bool,
     #[arg(help = "Leave the Play session running after checks finish", long)]
     pub(super) keep_open: bool,
+    #[arg(
+        help = "Start without the project's start condition (RENIUM/start.luau)",
+        long
+    )]
+    pub(super) plain: bool,
     #[arg(
         help = "Launch a server and N clients (N=1 requires --mode play)",
         short,
@@ -2338,7 +2360,7 @@ pub(super) struct TestPlayArgs {
 
 impl TestPlayArgs {
     pub(super) fn into_play_args(self) -> StartStopPlayArgs {
-        let restart = self.restart || self.push.is_some();
+        let restart = self.restart || self.push.is_some() && !self.bridge.waits_for_turn();
         StartStopPlayArgs {
             owned_launch: None,
             fixture: self.fixture,
@@ -2359,6 +2381,8 @@ impl TestPlayArgs {
             result: self.result,
             client_result: self.client_result,
             no_ready: false,
+            plain: self.plain,
+            remember: false,
             at: self.at,
             console: self.console,
             stop_after: !self.keep_open,

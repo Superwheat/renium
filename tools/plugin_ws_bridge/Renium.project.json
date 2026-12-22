@@ -85,6 +85,9 @@
       "BridgeWalk": {
         "$path": "BridgeWalk.module.luau"
       },
+      "BridgePlayer": {
+        "$path": "BridgePlayer.module.luau"
+      },
       "BridgeNetworkSimulation": {
         "$path": "BridgeNetworkSimulation.module.luau"
       },

@@ -12,6 +12,7 @@ use crate::app::output::{ensure_plugin_api_ok, log_global};
 use crate::automation::context as bound_context;
 use crate::automation::local;
 use crate::automation::places;
+use crate::automation::presence::{DEFAULT_WAIT_SECONDS, waits_for_turn};
 use crate::automation::reconcile::{
     BaselineSide, push_project_delta, push_project_replacement, selected_push_delta_services,
     sync_services,
@@ -4243,17 +4244,28 @@ fn package_action_result(
 }
 
 /// How long a request made to look at Studio waits for a gate before it
-/// answers that Studio is busy; pushes, syncs and waits keep queuing.
-fn admission_limit(operation: u16) -> Option<Duration> {
-    matches!(operation, op::LUAU | op::CONSOLE | op::SHOT | op::UI)
-        .then_some(Duration::from_secs(5))
+/// answers that Studio is busy: 5 s, or the `-w` that asks for its turn;
+/// pushes, syncs and waits keep queuing.
+fn admission_limit(operation: u16, wait_seconds: f64) -> Option<Duration> {
+    matches!(operation, op::LUAU | op::CONSOLE | op::SHOT | op::UI).then(|| {
+        if waits_for_turn(wait_seconds) {
+            Duration::from_secs_f64(wait_seconds)
+        } else {
+            Duration::from_secs(5)
+        }
+    })
 }
 
 /// A probe waits behind a holder that just started, such as a Live Sync
-/// pass. A holder that has already run past the limit is answered at once.
-fn runtime_admission_limit(operation: u16, held: Option<Duration>) -> Option<Duration> {
-    admission_limit(operation).map(|limit| {
-        if held.is_some_and(|age| age >= limit) {
+/// pass. A holder that has already run past the limit is answered at once,
+/// unless the request asked for its turn.
+fn runtime_admission_limit(
+    operation: u16,
+    wait_seconds: f64,
+    held: Option<Duration>,
+) -> Option<Duration> {
+    admission_limit(operation, wait_seconds).map(|limit| {
+        if !waits_for_turn(wait_seconds) && held.is_some_and(|age| age >= limit) {
             Duration::ZERO
         } else {
             limit
@@ -4265,6 +4277,7 @@ fn request_runtime_gate<'a>(
     bridge: &'a BridgeServer,
     runtime_id: &str,
     operation: u16,
+    wait_seconds: f64,
     lease: Option<&BridgeRequestLease>,
 ) -> std::result::Result<RuntimeGateGuard<'a>, automation::Failure> {
     bridge
@@ -4274,6 +4287,7 @@ fn request_runtime_gate<'a>(
             lease,
             runtime_admission_limit(
                 operation,
+                wait_seconds,
                 bridge.runtime_gate_holder(runtime_id).map(|(_, age)| age),
             ),
         )
@@ -4310,7 +4324,7 @@ fn busy_failure(operation: u16, holder: Option<(&'static str, Duration)>) -> aut
     automation::Failure::new(
         "busy",
         format!(
-            "Studio is busy: {state}. `rbx {name}` did not run. Retry when it finishes or use steps to run in order."
+            "Studio is busy: {state}. `rbx {name}` did not run. `-w 60` waits up to 60 s for its turn; steps run in order."
         ),
         true,
         "studios",
@@ -4328,7 +4342,10 @@ fn busy_failure(operation: u16, holder: Option<(&'static str, Duration)>) -> aut
 /// holds the process-wide request gate: it selects its context and pins its
 /// runtime for the whole process, and its worker threads read that selection.
 fn edit_runtime_gate_alone(operation: u16) -> bool {
-    admission_limit(operation).is_some() || operation == op::WAIT
+    matches!(
+        operation,
+        op::LUAU | op::CONSOLE | op::SHOT | op::UI | op::WAIT
+    )
 }
 
 /// The Edit runtime whose gate a request queues on, resolved before any gate
@@ -5272,11 +5289,21 @@ fn edit_request_guard<'a>(
             _bound: Some(bind_request_edit_runtime(runtime)),
         });
     }
-    let limit = admission_limit(request.op);
+    let wait_seconds = request.p["bridgeWaitSeconds"]
+        .as_f64()
+        .unwrap_or(DEFAULT_WAIT_SECONDS)
+        .min(automation::client::MAX_BRIDGE_WAIT_SECONDS);
+    let limit = admission_limit(request.op, wait_seconds);
     let alone = runtime_id.is_some() && edit_runtime_gate_alone(request.op);
     let (runtime_gate, request_gate) = match runtime_id.as_deref() {
         Some(runtime_id) if alone => (
-            Some(request_runtime_gate(bridge, runtime_id, request.op, lease)?),
+            Some(request_runtime_gate(
+                bridge,
+                runtime_id,
+                request.op,
+                wait_seconds,
+                lease,
+            )?),
             None,
         ),
         Some(runtime_id) => {
@@ -6794,7 +6821,9 @@ mod tests {
             contexts.push(bound.r.unwrap()["id"].as_u64().unwrap());
         }
         let (a, b) = (contexts[0], contexts[1]);
-        let limit = admission_limit(op::SHOT).unwrap();
+        let limit = admission_limit(op::SHOT, DEFAULT_WAIT_SECONDS).unwrap();
+        let runtime_admission_limit =
+            |operation, held| runtime_admission_limit(operation, DEFAULT_WAIT_SECONDS, held);
         assert_eq!(runtime_admission_limit(op::SHOT, None), Some(limit));
         assert_eq!(
             runtime_admission_limit(op::LUAU, Some(Duration::from_millis(200))),
@@ -6805,6 +6834,11 @@ mod tests {
             Some(Duration::ZERO)
         );
         assert_eq!(runtime_admission_limit(op::MULTI_EDIT, Some(limit)), None);
+        assert_eq!(
+            super::runtime_admission_limit(op::SHOT, 60.0, Some(limit)),
+            Some(Duration::from_secs(60)),
+            "-w 60 waits for its turn"
+        );
         let slow = {
             let (bridge, state) = (Arc::clone(&bridge), Arc::clone(&state));
             std::thread::spawn(move || {

@@ -26,7 +26,9 @@ use crate::system::files::{
 };
 
 mod build_watch;
+mod place_facts;
 mod recovery;
+pub(crate) use place_facts::keep_place_facts;
 pub(crate) use recovery::set_aside_recovery_files;
 #[cfg(windows)]
 pub(crate) mod windows_launch;
@@ -2283,6 +2285,7 @@ pub(crate) fn refresh_project_map(root: &Path) -> Result<()> {
     let mut sections = Vec::new();
     for (alias, place) in places {
         let mut lines = Vec::new();
+        let mut ground = None;
         let scripts = project_map_script_lines(&project_scripts(&place), script_chars);
         let listing = crate::app::profile::span("project map stores listed");
         let files = crate::project::storage::store_files(&place)?;
@@ -2311,16 +2314,14 @@ pub(crate) fn refresh_project_map(root: &Path) -> Result<()> {
                 .and_then(|cache| cache.get("stores")?.get(&key))
                 .filter(|entry| {
                     entry.get("stamp").and_then(Value::as_str) == Some(&stamp)
+                        && entry.get("ground").is_some()
                         && entry.get("settled").and_then(Value::as_bool) == Some(true)
                 });
-            let (line, settled) = match kept {
-                Some(entry) => (
-                    entry
-                        .get("instances")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned),
-                    true,
-                ),
+            let ((line, store_ground), settled) = match kept {
+                Some(entry) => {
+                    let text = |key: &str| entry[key].as_str().map(str::to_owned);
+                    ((text("instances"), text("ground")), true)
+                }
                 None => {
                     let read = nanos(std::time::SystemTime::now());
                     (
@@ -2331,14 +2332,21 @@ pub(crate) fn refresh_project_map(root: &Path) -> Result<()> {
             };
             stores.insert(
                 key,
-                json!({ "stamp": stamp, "instances": line, "settled": settled }),
+                json!({ "stamp": stamp, "instances": line, "ground": store_ground, "settled": settled }),
             );
+            ground = ground.or(store_ground);
             if let Some(line) = line {
                 lines.push((label, line));
             }
         }
         sections.push(MapSection {
             place: alias.map(|alias| format!("{alias} ({})", relative(&root, &place))),
+            facts: place_facts::known_place(&place)
+                .into_iter()
+                .chain(ground)
+                .collect::<Vec<_>>()
+                .join("; "),
+            start_condition: crate::studio::automation::start_condition(&place),
             scripts,
             lines,
         });
@@ -2471,15 +2479,24 @@ fn first_sibling_folder(folder: &str) -> String {
         .join("/")
 }
 
-/// One store's line of the map, without its scripts; `None` when the store
-/// has no service root.
-fn project_map_store_line(store: &Path, service: &str) -> Result<Option<String>> {
+/// One store's line of the map, without its scripts, and for Workspace where
+/// the ground is; neither when the store has no service root.
+fn project_map_store_line(store: &Path, service: &str) -> Result<(Option<String>, Option<String>)> {
     use crate::settings::bytecode::SettingsBytecode;
     use crate::settings::tree::{editor_service_root_index, settings_children_by_parent};
     let _span = crate::app::profile::span("project map store line");
-    let document = SettingsBytecode::read_structure_file(store)?;
+    let (mut document, mut rows) = if service == "Workspace" {
+        SettingsBytecode::read_by_rows(store)?
+    } else {
+        (SettingsBytecode::read_structure_file(store)?, None)
+    };
     let Some(root_index) = editor_service_root_index(&document, service) else {
-        return Ok(None);
+        return Ok((None, None));
+    };
+    let ground = if service == "Workspace" {
+        place_facts::ground(&mut document, rows.as_mut(), root_index)?
+    } else {
+        None
     };
     let children = settings_children_by_parent(&document);
     fn below(
@@ -2521,13 +2538,16 @@ fn project_map_store_line(store: &Path, service: &str) -> Result<Option<String>>
         line.truncate(cut);
     }
     rayon::spawn(move || drop((document, children)));
-    Ok(Some(line))
+    Ok((Some(line), ground))
 }
 
-/// One place's part of the map: its alias and folder in an experience, its
-/// script lines, and each store's label with its line.
+/// One place's part of the map: its alias and folder in an experience, what
+/// place it is, the condition its starts wait for, its script lines, and each
+/// store's label with its line.
 struct MapSection {
     place: Option<String>,
+    facts: String,
+    start_condition: Option<String>,
     scripts: Vec<String>,
     lines: Vec<(String, String)>,
 }
@@ -2551,12 +2571,24 @@ fn project_map_markdown(sections: &[MapSection]) -> String {
     );
     for MapSection {
         place,
+        facts,
+        start_condition,
         scripts,
         lines,
     } in sections
     {
         if let Some(place) = place {
             out.push_str(&format!("## {place}\n\n"));
+        }
+        if !facts.is_empty() {
+            out.push_str(&format!("- **Place**: {facts}\n"));
+        }
+        if let Some(condition) = start_condition {
+            out.push_str(&format!(
+                "- **Start condition** ({}): every start and test waits for `{}`\n",
+                crate::studio::automation::START_CONDITION_FILE,
+                crate::studio::automation::one_line(condition)
+            ));
         }
         for line in scripts {
             out.push_str(line);

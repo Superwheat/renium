@@ -16,7 +16,7 @@ use crate::app::output::{
     print_json_output, print_json_result,
 };
 use crate::app::timing::current_millis;
-use crate::automation::{commands::daemon_result, op};
+use crate::automation::{commands::daemon_result, op, presence};
 use crate::bytecode::{explorer::UI_PROPERTIES, stored_ui_command, tree_text::live_ui_text};
 use crate::cli::{
     BridgeConnectionArgs, EditorReviewDecisionArgs, ExecuteLuauArgs, GotoArgs, ListClientsArgs,
@@ -51,6 +51,7 @@ pub(crate) mod render_quality;
 pub(crate) mod result_text;
 #[cfg(windows)]
 pub(crate) mod saves;
+mod start_memory;
 pub(crate) mod studio_login;
 pub(crate) mod test_processes;
 mod wait_parts;
@@ -61,6 +62,10 @@ pub(crate) use console::{
 pub(crate) use input::input_result;
 pub(crate) use recording::{end as record_end_result, start as record_start_result};
 pub(crate) use recording_review::command as record_review_command;
+use start_memory::LastStart;
+pub(crate) use start_memory::{
+    DEFAULT_UNTIL_SECONDS, START_CONDITION_FILE, one_line, start_condition,
+};
 pub(crate) use wait_parts::condition_client;
 
 fn console_entry_level(entry: &Value) -> &str {
@@ -1396,7 +1401,16 @@ pub(crate) fn check_play(args: &StartStopPlayArgs) -> Result<Option<PlayFixture>
     Ok(fixture)
 }
 
-pub(crate) fn start_stop_play_command(args: StartStopPlayArgs) -> Result<()> {
+pub(crate) fn start_stop_play_command(mut args: StartStopPlayArgs) -> Result<()> {
+    let starts = !args.stop && !args.leave && args.add_players.is_none() && !args.kill_orphans;
+    let place = start_memory::place_root().filter(|_| starts);
+    let last = place
+        .as_deref()
+        .filter(|_| {
+            args.restart && !args.stop_after && !args.plain && !args.no_ready && args.mode.is_none()
+        })
+        .map(LastStart::read);
+    let repeated = last.as_ref().and_then(|last| last.repeat_in(&mut args));
     let fixture = check_play(&args)?;
     if args.kill_orphans {
         return kill_orphans_command(&args);
@@ -1418,14 +1432,14 @@ pub(crate) fn start_stop_play_command(args: StartStopPlayArgs) -> Result<()> {
         "orientation": args.orientation,
         "scalingMode": args.scaling_mode,
         "restart": args.restart,
-        "noReady": args.no_ready
-            || (args.until.is_some() && !until_runs_on_client(&args) && fixture.is_none()),
+        "noReady": args.no_ready,
         "bridgeWaitSeconds": args.bridge.wait_seconds,
         "bridgePorts": args.bridge.ports,
     });
     // A stop names no players, so a session started with -p N stops too.
     let stop_parameters = json!({
         "mode": args.mode,
+        "restart": args.restart,
         "bridgeWaitSeconds": args.bridge.wait_seconds,
         "bridgePorts": args.bridge.ports,
     });
@@ -1448,9 +1462,17 @@ pub(crate) fn start_stop_play_command(args: StartStopPlayArgs) -> Result<()> {
         // letting Live Sync settle makes the restarted session run them.
         // A stop with nothing running answers with the Edit window's status;
         // only a session that was stopped counts as restarted.
-        let stopped = daemon_control_request(op::PLAY_STOP, None, stop_parameters.clone(), false)?;
-        parameters["sessionDevice"] = stopped["sessionDevice"].clone();
-        let stopped = stopped["ok"] == true && stopped["action"] == "stop";
+        let answer = daemon_control_request(op::PLAY_STOP, None, stop_parameters.clone(), false)?;
+        let stopped = answer["ok"] == true && answer["action"] == "stop";
+        if args.plain {
+            parameters["saves"] = json!(args.saves.unwrap_or(SavesMode::Real));
+        } else if stopped {
+            parameters["sessionDevice"] = answer["sessionDevice"].clone();
+        } else if args.device.is_none()
+            && let Some(last) = &last
+        {
+            last.give_device(&mut parameters);
+        }
         push_summary = push_before_play(&args)?;
         let settled = settle_live_sync_before_restart(&args);
         let mut result = daemon_control_request(operation, None, parameters, false)?;
@@ -1461,6 +1483,22 @@ pub(crate) fn start_stop_play_command(args: StartStopPlayArgs) -> Result<()> {
             }
         }
         result
+    } else if starts && args.bridge.waits_for_turn() {
+        let seconds = args.bridge.wait_seconds;
+        let asked = Instant::now();
+        presence::wait_for_play_to_end(None, seconds)?;
+        push_summary = push_before_play(&args)?;
+        loop {
+            let result = daemon_control_request(operation, None, parameters.clone(), false)?;
+            if result["alreadyRunning"] != true {
+                break result;
+            }
+            anyhow::ensure!(
+                asked.elapsed().as_secs_f64() < seconds,
+                "Another Play took every turn in the {seconds:.0} s wait, so this did not start"
+            );
+            presence::wait_for_play_to_end(None, seconds)?;
+        }
     } else {
         push_summary = push_before_play(&args)?;
         daemon_control_request(operation, None, parameters, false)?
@@ -1474,12 +1512,65 @@ pub(crate) fn start_stop_play_command(args: StartStopPlayArgs) -> Result<()> {
     if let (Some(report), Some(result)) = (torn_down.as_object_mut(), result.as_object_mut()) {
         result.append(report);
     }
+    if let Some(repeated) = repeated {
+        result["repeated"] = json!(repeated);
+    }
+    let started = result["ok"] != false;
+    if let Some(place) = place.as_deref()
+        && started
+    {
+        if !args.stop_after && result["alreadyRunning"] != true {
+            let _ = LastStart::of(&args).save(place);
+        }
+        if !args.plain
+            && !args.no_ready
+            && !args.remember
+            && let Some(condition) = start_condition(place)
+        {
+            await_start_condition(&condition, &mut result, &args);
+        }
+    }
     if let Some(target) = args.at.as_deref()
-        && result.get("ok").and_then(Value::as_bool) != Some(false)
+        && started
+        && !wait_is_unmet(&result["startCondition"])
     {
         result["at"] = stand_player_at(target, &result, &args);
     }
-    check_play_start(args, result, fixture, stop_parameters)
+    check_play_start(args, result, fixture, stop_parameters, place.as_deref())
+}
+
+/// Waits for the project's start condition before anything of the start
+/// itself. One that held leaves nothing behind; one that did not is the
+/// start's failure and says where the condition comes from.
+fn await_start_condition(condition: &str, result: &mut Value, args: &StartStopPlayArgs) {
+    if matches!(result["mode"].as_str(), Some("run" | "server"))
+        && condition_client(condition).is_some()
+    {
+        return;
+    }
+    let mut wait = play_wait(
+        json!({ "condition": condition, "server": true }),
+        result,
+        args,
+    )
+    .unwrap_or_else(|error| json!({ "ok": false, "error": format!("{error:#}") }));
+    if wait["ok"] != true {
+        wait["note"] = json!(format!(
+            "this is the project's start condition, `{}`; --plain starts without it, and deleting {START_CONDITION_FILE} drops it",
+            one_line(condition)
+        ));
+        attach_play_wait(result, "startCondition", wait);
+    }
+}
+
+/// One wait of a play start, in the session it started.
+fn play_wait(mut parameters: Value, result: &Value, args: &StartStopPlayArgs) -> Result<Value> {
+    parameters["timeout"] = json!(args.until_timeout);
+    parameters["interval"] = json!(0.1);
+    parameters["editRuntimeId"] = result["editRuntimeId"].clone();
+    parameters["bridgeWaitSeconds"] = json!(args.bridge.wait_seconds);
+    parameters["bridgePorts"] = json!(args.bridge.ports);
+    daemon_control_request(op::WAIT, None, parameters, false)
 }
 
 fn check_play_start(
@@ -1487,11 +1578,14 @@ fn check_play_start(
     mut result: Value,
     fixture: Option<PlayFixture>,
     stop_parameters: Value,
+    place: Option<&Path>,
 ) -> Result<()> {
     let started = result.get("ok").and_then(Value::as_bool) != Some(false);
     let waits_began = Instant::now();
     let mut held = Ok(true);
-    if started {
+    if started && wait_is_unmet(&result["startCondition"]) {
+        held = Ok(false);
+    } else if started {
         start_fixture(&args, &mut result, fixture.as_ref());
         held = if result.get("setupError").is_some() {
             Ok(false)
@@ -1520,7 +1614,7 @@ fn check_play_start(
     {
         result["untilConsole"] = await_console_text(text, has_client, &args);
     }
-    let unmet = ["until", "clientUntil", "untilConsole"]
+    let unmet = ["startCondition", "until", "clientUntil", "untilConsole"]
         .into_iter()
         .find(|wait| wait_is_unmet(&result[*wait]));
     let readable = started && held.is_ok();
@@ -1562,10 +1656,25 @@ fn check_play_start(
         && !args.stop
         && !args.no_ready
         && (unmet.is_some() || !args.stop_after)
-        && result["screen"].is_null()
-        && let Some(screen) = play_screen_note(&args)
     {
-        result["screen"] = screen;
+        describe_players(&mut result, &args);
+    }
+    if args.remember
+        && let Some(place) = place
+    {
+        let condition = args
+            .until
+            .as_deref()
+            .filter(|_| matches!(held, Ok(true)))
+            .context("--until did not hold");
+        result["remembered"] = json!(match condition
+            .and_then(|condition| start_memory::keep_start_condition(place, condition))
+        {
+            Ok(()) => format!(
+                "{START_CONDITION_FILE}: every start and test waits for it first; --plain starts without"
+            ),
+            Err(error) => format!("nothing: {error:#}"),
+        });
     }
     if !matches!(held, Ok(true)) {
         if result["alreadyRunning"] != true && result["fixtureStarted"] == true {
@@ -1617,24 +1726,44 @@ fn unmet_read_at(wait: &Value) -> &'static str {
     }
 }
 
-/// The menu or cover between the first client's player and the game, or a
-/// hidden HUD.
-fn play_screen_note(args: &StartStopPlayArgs) -> Option<Value> {
-    let mut listing = daemon_control_request(
-        op::UI,
-        None,
-        json!({
-            "player": 1,
-            "limit": 1,
-            "includeOffscreen": true,
-            "include": ["screen"],
-            "bridgeWaitSeconds": 1.0,
-            "bridgePorts": args.bridge.ports,
-        }),
-        false,
-    )
-    .ok()?;
-    Some(listing["screen"].take()).filter(Value::is_string)
+/// Adds a line per player of where he stands and what he has (`ready`), and
+/// for the first one `screen`: the menu or cover between him and the game, or
+/// a hidden HUD.
+fn describe_players(result: &mut Value, args: &StartStopPlayArgs) {
+    let players = result["clients"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|client| client["role"] == BRIDGE_ROLE_PLAY_CLIENT)
+        .count();
+    let mut lines = Vec::new();
+    for player in 1..=players.max(1) {
+        let listing = daemon_control_request(
+            op::UI,
+            None,
+            json!({
+                "player": player,
+                "limit": 1,
+                "includeOffscreen": true,
+                "include": ["screen", "player"],
+                "bridgeWaitSeconds": 1.0,
+                "bridgePorts": args.bridge.ports,
+            }),
+            false,
+        );
+        let mut listing = listing.unwrap_or_else(
+            |error| json!({ "player": format!("client {player} does not answer: {error:#}") }),
+        );
+        if player == 1 && result["screen"].is_null() && listing["screen"].is_string() {
+            result["screen"] = listing["screen"].take();
+        }
+        if listing["player"].is_string() {
+            lines.push(listing["player"].take());
+        }
+    }
+    if !lines.is_empty() {
+        result["ready"] = json!(lines);
+    }
 }
 
 fn push_before_play(args: &StartStopPlayArgs) -> Result<Option<Value>> {
@@ -1788,25 +1917,20 @@ fn until_runs_on_client(args: &StartStopPlayArgs) -> bool {
 /// up to `-t` seconds, and records them on the start result as `until` and
 /// `clientUntil`. `Ok(false)` means a wait did not hold; its record says why.
 fn await_play_conditions(result: &mut Value, args: &StartStopPlayArgs) -> Result<bool> {
-    let edit_runtime_id = result.get("editRuntimeId").cloned().unwrap_or(Value::Null);
-    let wait = |mut parameters: Value| {
-        parameters["timeout"] = json!(args.until_timeout);
-        parameters["interval"] = json!(0.1);
-        parameters["editRuntimeId"] = edit_runtime_id.clone();
-        parameters["bridgeWaitSeconds"] = json!(args.bridge.wait_seconds);
-        parameters["bridgePorts"] = json!(args.bridge.ports);
-        daemon_control_request(op::WAIT, None, parameters, false)
-    };
     if let Some(condition) = args.until.as_deref() {
         let result_in_wait = args
             .result
             .as_deref()
             .filter(|_| args.client_until.is_none() && !until_runs_on_client(args));
-        let mut wait = wait(json!({
-            "condition": condition,
-            "result": result_in_wait,
-            "server": true,
-        }))
+        let mut wait = play_wait(
+            json!({
+                "condition": condition,
+                "result": result_in_wait,
+                "server": true,
+            }),
+            result,
+            args,
+        )
         .map_err(|error| result_chunk_timeout(error, result_in_wait.is_some()))?;
         name_failed_result_chunk(&mut wait);
         if !attach_play_wait(result, "until", wait) {
@@ -1814,11 +1938,15 @@ fn await_play_conditions(result: &mut Value, args: &StartStopPlayArgs) -> Result
         }
     }
     if let Some(condition) = args.client_until.as_deref() {
-        let wait = wait(json!({
-            "condition": condition,
-            "client": true,
-            "player": 1,
-        }))?;
+        let wait = play_wait(
+            json!({
+                "condition": condition,
+                "client": true,
+                "player": 1,
+            }),
+            result,
+            args,
+        )?;
         return Ok(attach_play_wait(result, "clientUntil", wait));
     }
     Ok(true)
@@ -2177,6 +2305,10 @@ fn compact_play_result(result: &mut Value, named_players: bool) {
     if !crate::is_mcp_child() {
         map.remove("launchNonce");
     }
+    // The `ready` lines name the players.
+    if map.contains_key("ready") {
+        map.remove("clients");
+    }
     if let Some(clients) = map.get("clients").and_then(Value::as_array) {
         let value = if named_players {
             json!(
@@ -2260,6 +2392,7 @@ fn compact_play_result(result: &mut Value, named_players: bool) {
         }
     }
     for (key, seconds_key) in [
+        ("startCondition", "startConditionSeconds"),
         ("until", "untilSeconds"),
         ("clientUntil", "clientUntilSeconds"),
     ] {
@@ -3140,11 +3273,19 @@ fn client_player_name(bridge: &BridgeServer, runtime_id: &str) -> Option<String>
 }
 
 fn server_player_names(bridge: &BridgeServer, server: &str) -> Result<Vec<String>> {
-    Ok(server_players(bridge, server)?.1)
+    Ok(server_players(bridge, server)?.names)
 }
 
-/// Whether the play server runs its scripts, and the players it lists.
-fn server_players(bridge: &BridgeServer, server: &str) -> Result<(bool, Vec<String>)> {
+/// Whether the play server runs its scripts, whether it spawns a character
+/// for each player by itself, and the players it lists.
+#[derive(Default)]
+struct ServerPlayers {
+    running: bool,
+    spawns: bool,
+    names: Vec<String>,
+}
+
+fn server_players(bridge: &BridgeServer, server: &str) -> Result<ServerPlayers> {
     let listed = bridge.call_for_runtime_with_timeout(
         "startStopPlay",
         json!({ "listPlayers": true }),
@@ -3156,14 +3297,17 @@ fn server_players(bridge: &BridgeServer, server: &str) -> Result<(bool, Vec<Stri
     if listed["action"] != "players" {
         bail!(OLDER_PLUGIN);
     }
-    let names = listed["players"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-        .map(str::to_string)
-        .collect();
-    Ok((listed["running"] != false, names))
+    Ok(ServerPlayers {
+        running: listed["running"] != false,
+        spawns: listed["spawns"] != false,
+        names: listed["players"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::to_string)
+            .collect(),
+    })
 }
 
 fn wait_for_server_to_drop(
@@ -3200,10 +3344,35 @@ fn wait_for_channel_to_close(bridge: &BridgeServer, runtime_id: &str) -> bool {
 
 const SERVER_READY_TIMEOUT: Duration = Duration::from_secs(20);
 const PLAYERS_READY_TIMEOUT: Duration = Duration::from_secs(60);
+const PLAYERS_USABLE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The first player a check cannot use yet, and why: he has no character,
+/// does not stand, or still gets stats, tools, attributes or UI.
+fn unusable_player(bridge: &BridgeServer, edit_runtime_id: &str, spawns: bool) -> Option<String> {
+    studio_play_clients(bridge, edit_runtime_id)
+        .iter()
+        .filter(|client| client["role"] == BRIDGE_ROLE_PLAY_CLIENT)
+        .find_map(|client| {
+            let answer = bridge.call_for_runtime_with_timeout(
+                "playerState",
+                json!({ "spawns": spawns }),
+                BridgeTarget::Client,
+                client["runtimeId"].as_str()?,
+                Some(Duration::from_secs(2)),
+            );
+            let waiting = match &answer {
+                Ok(state) => state["waiting"].as_str()?.to_string(),
+                Err(error) => format!("does not answer: {error:#}"),
+            };
+            let name = client["playerName"].as_str().unwrap_or("The player");
+            Some(format!("{name} {waiting}"))
+        })
+}
 
 /// Waits until the play server runs its scripts and, unless `no_ready` skips
-/// it, lists a player for every connected client. Its bridge connects before
-/// either. A timeout is reported, not failed, so the start itself still counts.
+/// it, lists a player for every connected client and each of them can be used.
+/// Its bridge connects before either. A timeout is reported, not failed, so
+/// the start itself still counts.
 fn attach_play_readiness(
     bridge: &BridgeServer,
     edit_runtime_id: &str,
@@ -3235,18 +3404,22 @@ fn attach_play_readiness(
             .active_request_lease()
             .is_some_and(|lease| lease.is_cancelled())
     };
-    let (running, joined) = loop {
-        let (running, players) = studio_play_clients(bridge, edit_runtime_id)
+    let server = loop {
+        let server = studio_play_clients(bridge, edit_runtime_id)
             .iter()
             .find(|client| client["role"] == BRIDGE_ROLE_PLAY_SERVER)
             .and_then(|server| server["runtimeId"].as_str())
             .and_then(|server| server_players(bridge, server).ok())
             .unwrap_or_default();
-        if (running && players.len() >= needed) || started.elapsed() >= limit || caller_left() {
-            break (running, players.len());
+        if (server.running && server.names.len() >= needed)
+            || started.elapsed() >= limit
+            || caller_left()
+        {
+            break server;
         }
         wait(PLAY_POLL);
     };
+    let (running, joined) = (server.running, server.names.len());
     result["serverReady"] = json!(running);
     if needed == 0 {
         return;
@@ -3254,6 +3427,17 @@ fn attach_play_readiness(
     let ready = running && joined >= needed;
     result["playersReady"] = json!(ready);
     if ready {
+        let joined_at = Instant::now();
+        while let Some(reason) = unusable_player(bridge, edit_runtime_id, server.spawns) {
+            if joined_at.elapsed() >= PLAYERS_USABLE_TIMEOUT || caller_left() {
+                result["notReady"] = json!(format!(
+                    "after {} s {reason}",
+                    joined_at.elapsed().as_secs()
+                ));
+                break;
+            }
+            wait(PLAY_POLL);
+        }
         result["readySeconds"] = json!(started.elapsed().as_millis() as f64 / 1000.0);
     } else if running {
         result["readyError"] = json!(format!(
@@ -7149,7 +7333,22 @@ mod play_state_tests {
                 } else {
                     Vec::new()
                 };
-                json!({ "ok": true, "action": "players", "running": look > 0, "players": players })
+                json!({
+                    "ok": true, "action": "players", "running": look > 0, "players": players,
+                    "spawns": false,
+                })
+            },
+        );
+        let falling = Arc::new(AtomicUsize::new(3));
+        let polls = Arc::clone(&falling);
+        data_model(
+            &bridge,
+            play_info("client", "edit", BRIDGE_ROLE_PLAY_CLIENT, "Player1", 20),
+            move |params| {
+                assert_eq!(params["spawns"], false);
+                let left = polls.load(Ordering::Relaxed);
+                polls.store(left.saturating_sub(1), Ordering::Relaxed);
+                json!({ "ok": true, "waiting": (left > 0).then_some("is in the air") })
             },
         );
         let ready = |mode: &str, no_ready| {
@@ -7168,7 +7367,17 @@ mod play_state_tests {
             )
         };
         assert_eq!(ready("play", true), (json!(true), Value::Null));
+        assert_eq!(
+            falling.load(Ordering::Relaxed),
+            3,
+            "--no-ready asks no player"
+        );
         assert_eq!(ready("play", false), (json!(true), json!(true)));
+        assert_eq!(
+            falling.load(Ordering::Relaxed),
+            0,
+            "a start waits for the landing"
+        );
         assert_eq!(ready("run", false), (json!(true), Value::Null));
     }
 
@@ -7738,8 +7947,8 @@ mod wait_condition_tests {
                 }
                 op::LUAU => json!({ "ok": true, "results": [1] }),
                 op::UI => {
-                    assert_eq!(params["include"], json!(["screen"]));
-                    json!({ "ok": true, "screen": "Main.Daily is open" })
+                    assert_eq!(params["include"], json!(["screen", "player"]));
+                    json!({ "ok": true, "screen": "Main.Daily is open", "player": "Ann is at 0,3,0" })
                 }
                 _ => json!({ "ok": true, "entries": [] }),
             }
@@ -7752,7 +7961,7 @@ mod wait_condition_tests {
                 "clients": [{ "role": BRIDGE_ROLE_PLAY_CLIENT, "playerName": "Ann" }],
             });
             let (held, output, _) = capture_output(CaptureMode::Structured, || {
-                check_play_start(args, started, None, json!({}))
+                check_play_start(args, started, None, json!({}), None)
             });
             (held.is_ok(), output.unwrap(), ASKED.take())
         };
@@ -7782,11 +7991,147 @@ mod wait_condition_tests {
         let (held, output, _) = check("play -s --client-until met");
         assert!(held && output["readAt"].is_null());
         assert_eq!(output["screen"], "Main.Daily is open");
+        assert_eq!(output["ready"], json!(["Ann is at 0,3,0"]));
         for quiet in ["--no-ready", "--client-until met --stop-after"] {
             let (held, _, asked) = check(&format!("play -s {quiet}"));
             assert!(held && !asked.contains(&op::UI), "{quiet}: {asked:?}");
         }
         crate::daemon::TEST_DAEMON.set(None);
+    }
+
+    #[test]
+    fn a_start_that_asks_for_its_turn_begins_after_every_other_play() {
+        use crate::app::output::{CaptureMode, capture_output};
+        use clap::Parser;
+        thread_local! {
+            static ASKED: std::cell::RefCell<Vec<&'static str>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        crate::daemon::TEST_DAEMON.set(Some(|operation, _| {
+            let name = match operation {
+                op::STUDIO_STATUS => "status",
+                op::PLAY_START => "start",
+                _ => return json!({ "ok": true, "entries": [] }),
+            };
+            let first = ASKED.with_borrow_mut(|asked| {
+                asked.push(name);
+                asked.iter().filter(|other| **other == name).count() == 1
+            });
+            json!({
+                "ok": true, "action": "start", "alreadyRunning": first,
+                "playState": if first { "running" } else { "stopped" },
+            })
+        }));
+        let start = |line: &str| {
+            ASKED.take();
+            let args = StartStopPlayArgs::try_parse_from(line.split(' ')).unwrap();
+            let (outcome, ..) =
+                capture_output(CaptureMode::Structured, || start_stop_play_command(args));
+            outcome.unwrap();
+            ASKED.take().join(" ")
+        };
+        assert_eq!(start("play -s -w 60"), "status status start status start");
+        assert_eq!(start("play -s"), "start", "it joins the running one");
+        crate::daemon::TEST_DAEMON.set(None);
+    }
+
+    #[test]
+    fn a_project_start_condition_comes_first_and_a_restart_repeats_the_last_start() {
+        use crate::app::output::{CaptureMode, capture_output};
+        use clap::Parser;
+        thread_local! {
+            static ASKED: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        crate::daemon::TEST_DAEMON.set(Some(|operation, params| {
+            let asked = match operation {
+                op::WAIT => format!("wait {}", params["condition"].as_str().unwrap()),
+                op::LUAU if params["code"].as_str().unwrap().contains("PivotTo") => "at".into(),
+                op::LUAU => params["code"].as_str().unwrap().to_string(),
+                op::PLAY_START => format!("start {}{}", params["device"], params["saves"]),
+                op::PLAY_STOP => "stop".into(),
+                _ => return json!({ "ok": true, "entries": [] }),
+            };
+            ASKED.with_borrow_mut(|list| list.push(asked.clone()));
+            json!({
+                "ok": asked != "wait workspace.Broken", "action": "start", "launchNonce": "play-1",
+                "editRuntimeId": "edit", "results": [true], "clients": [],
+            })
+        }));
+        let root = crate::tests::support::temp_dir("start-condition-run");
+        fs::write(root.join("renium.project.jsonc"), "{}").unwrap();
+        let _project = crate::app::context::select_automation_for_thread(None, root.clone(), None);
+        let run = |line: &[&str]| {
+            ASKED.take();
+            let args = StartStopPlayArgs::try_parse_from(line).unwrap();
+            let (outcome, output, _) =
+                capture_output(CaptureMode::Structured, || start_stop_play_command(args));
+            (outcome.is_ok(), output.unwrap_or_default(), ASKED.take())
+        };
+
+        let (ok, output, _) = run(&["play", "-s", "--until", "workspace.Broken", "--remember"]);
+        assert!(
+            !ok && output["remembered"]
+                .as_str()
+                .unwrap()
+                .starts_with("nothing")
+        );
+        let (_, output, _) = run(&["play", "-s", "--until", "workspace.Loaded", "--remember"]);
+        assert!(
+            output["remembered"]
+                .as_str()
+                .unwrap()
+                .starts_with(START_CONDITION_FILE)
+        );
+
+        let (_, output, asked) = run(&[
+            "play",
+            "-s",
+            "--until",
+            "workspace.Go",
+            "--setup",
+            "shared.x = 1",
+            "--at",
+            "0,5,0",
+            "--device",
+            "iphone_7",
+        ]);
+        let start = r#"start "iphone_7"null"#;
+        let rest = [
+            "wait workspace.Loaded",
+            "at",
+            "shared.x = 1",
+            "wait workspace.Go",
+        ];
+        assert_eq!(asked[0], start);
+        assert_eq!(asked[1..], rest, "{output}");
+        let (_, output, asked) = run(&["play", "-r"]);
+        assert_eq!(asked[..2], ["stop", start]);
+        assert_eq!(asked[2..], rest);
+        assert!(
+            output["repeated"]
+                .as_str()
+                .unwrap()
+                .contains("--until workspace.Go")
+        );
+        let (_, output, asked) = run(&["play", "-r", "--plain"]);
+        assert_eq!(asked, ["stop", r#"start null"real""#]);
+        assert!(output["repeated"].is_null());
+
+        fs::write(root.join(START_CONDITION_FILE), "workspace.Broken").unwrap();
+        let (ok, output, asked) = run(&["play", "-s", "--setup", "shared.x = 1", "--at", "0,5,0"]);
+        assert!(!ok);
+        assert_eq!(
+            asked[1..],
+            ["wait workspace.Broken"],
+            "nothing runs in a game that is not ready"
+        );
+        assert!(
+            output["startCondition"]["note"]
+                .as_str()
+                .unwrap()
+                .contains("--plain")
+        );
+        crate::daemon::TEST_DAEMON.set(None);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

@@ -165,7 +165,7 @@ pub(super) const COMMAND_EXAMPLES: &[(&str, &str)] = &[
     ),
     (
         "play",
-        "Examples:\n  rbx play\n  rbx play -x\n  rbx play -s --until \"shared.RoundHandler ~= nil\" --result \"shared.RoundHandler:Snapshot()\"",
+        "Examples:\n  rbx play\n  rbx play -x\n  rbx play -r\n  rbx play -s -w 300\n  rbx play -s --until \"shared.Ready\" --remember\n  rbx play -s --until \"shared.RoundHandler ~= nil\" --result \"shared.RoundHandler:Snapshot()\"",
     ),
     (
         "test",

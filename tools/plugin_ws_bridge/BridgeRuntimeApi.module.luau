@@ -5545,7 +5545,13 @@ updateMouse()
 			return playStatus("status")
 		end
 		if params.listPlayers == true then
-			return { ok = true, action = "players", running = RunService:IsRunning(), players = testPlayerNames() }
+			return {
+				ok = true,
+				action = "players",
+				running = RunService:IsRunning(),
+				players = testPlayerNames(),
+				spawns = game:GetService("Players").CharacterAutoLoads,
+			}
 		end
 		local operationGeneration = cancellationGeneration
 		assertOperationOwnership(operationGeneration)

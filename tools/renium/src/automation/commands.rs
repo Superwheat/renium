@@ -7,6 +7,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use clap::Args;
 use serde_json::{Map, Value, json};
 
+use super::presence::STUDIO_CONNECT_WAIT;
 use super::{client, op};
 use crate::app;
 use crate::cli::BridgeConnectionArgs;
@@ -17,7 +18,6 @@ use crate::system::captures::is_image_file_name;
 use crate::system::files::place_file_path;
 
 const STATUS_DEADLINE: Duration = Duration::from_secs(10);
-const STUDIO_CONNECT_WAIT_SECONDS: f64 = 120.0;
 
 /// After a launch (or the reuse of an open Studio), waits until that process
 /// is connected as an Edit client or gives up, so the next command finds a
@@ -37,9 +37,9 @@ pub(crate) fn wait_for_launched_studio(
     let root = daemon_project_root(project);
     let started = Instant::now();
     let wait = if wait_seconds.is_finite() {
-        wait_seconds.clamp(STUDIO_CONNECT_WAIT_SECONDS, 3600.0)
+        wait_seconds.clamp(STUDIO_CONNECT_WAIT.as_secs_f64(), 3600.0)
     } else {
-        STUDIO_CONNECT_WAIT_SECONDS
+        STUDIO_CONNECT_WAIT.as_secs_f64()
     };
     let deadline = started + Duration::from_secs_f64(wait);
     let mut delay = Duration::from_millis(250);

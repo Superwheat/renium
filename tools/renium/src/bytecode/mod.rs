@@ -18,7 +18,7 @@ pub(crate) mod missing;
 pub(crate) mod query;
 pub(crate) mod references;
 pub(crate) mod tree_text;
-mod value_text;
+pub(crate) mod value_text;
 
 use crate::app::output::{OutputMode, ReportedFailure, print_json_output};
 use crate::app::timing::current_millis;

@@ -508,6 +508,8 @@ pub(crate) struct BridgeInfoPayload {
     /// Whether the Edit place is in a Team Create session, where Studio saves
     /// every edit to Roblox itself. Play runtimes and old plugins send nothing.
     pub(crate) team_create: Option<bool>,
+    /// Settings of the Edit place in words, for the project map.
+    pub(crate) place_facts: String,
     pub(crate) protocol_version: String,
     pub(crate) codec_version: String,
     pub(crate) export_all_properties: bool,
@@ -4117,6 +4119,7 @@ impl BridgeServer {
             place_name: String,
             launch_place_name: String,
             team_create: Option<bool>,
+            place_facts: String,
             build_unix: i64,
             ports: Vec<u16>,
             pid: Option<u32>,
@@ -4217,6 +4220,7 @@ impl BridgeServer {
                         place_name: info.place_name.clone(),
                         launch_place_name: info.launch_place_name.clone(),
                         team_create: info.team_create,
+                        place_facts: info.place_facts.clone(),
                         build_unix: info.bridge_build_unix,
                         ports: vec![snapshot.port],
                         pid: snapshot.studio_pid,
@@ -4274,6 +4278,9 @@ impl BridgeServer {
                 }
                 if !entry.place_name.is_empty() {
                     object.insert("placeName".to_string(), json!(entry.place_name));
+                }
+                if !entry.place_facts.is_empty() {
+                    object.insert("placeFacts".to_string(), json!(entry.place_facts));
                 }
                 if let Some(place_id) = entry.place_id {
                     object.insert("placeId".to_string(), json!(place_id));

@@ -3384,6 +3384,13 @@ function BridgePluginRuntime.start(context)
 			state
 	end
 
+	function Config.placeFacts(): string
+		local Players = game:GetService("Players")
+		local streaming = if workspace.StreamingEnabled then "on" else "off"
+		local spawns = if Players.CharacterAutoLoads then "" else "; CharacterAutoLoads off"
+		return `streaming {streaming}; max players {Players.MaxPlayers}{spawns}`
+	end
+
 	function Config.getBridgeInfo(): { [string]: any }
 		local playerName, playerUserId = Config.getPlayerIdentity()
 		local testArgs = if Config.startedInPlayMode
@@ -3403,6 +3410,7 @@ function BridgePluginRuntime.start(context)
 			gameId = game.GameId,
 			placeName = game.Name,
 			teamCreate = if RunService:IsEdit() then #game:GetService("Players"):GetPlayers() > 0 else nil,
+			placeFacts = if Config.bridgeRole == "edit" then Config.placeFacts() else nil,
 			bridgeVersion = BRIDGE_VERSION,
 			bridgeBuildUnix = BRIDGE_BUILD_UNIX,
 			protocolVersion = BRIDGE_PROTOCOL_VERSION,
@@ -4642,6 +4650,17 @@ function BridgePluginRuntime.start(context)
 	Config.bridgeMethodHandlers.captureGui = RuntimeApi.captureGui
 	Config.bridgeMethodHandlers.getGuiInventory = RuntimeApi.getGuiInventory
 	Config.bridgeMethodHandlers.explainMissing = RuntimeApi.explainMissing
+	if Config.bridgeRole == "play-client" then
+		local ownPlayer = requireChildModule("BridgePlayer").create()
+		Config.bridgeMethodHandlers.playerState = ownPlayer.playerState
+		Config.bridgeMethodHandlers.getGuiInventory = function(p)
+			local listing = RuntimeApi.getGuiInventory(p)
+			if table.find(p.include or {}, "player") then
+				listing.player = ownPlayer.line()
+			end
+			return listing
+		end
+	end
 	Config.bridgeMethodHandlers.walkCharacter = requireChildModule("BridgeWalk").create({
 		guard = RuntimeApi.operationGuard,
 		resolve = RuntimeApi.resolveWorldInstance,
@@ -4896,9 +4915,16 @@ function BridgePluginRuntime.start(context)
 		publishPlace = true,
 	}
 
-	for _, property in { "Name", "PlaceId", "GameId" } do
-		lifetimeConnections[#lifetimeConnections + 1] = game:GetPropertyChangedSignal(property):Connect(
-			Config.watchdog.wrapCallback(`DataModel.{property}`, function()
+	for property, holder in {
+		Name = game,
+		PlaceId = game,
+		GameId = game,
+		StreamingEnabled = workspace,
+		MaxPlayers = game:GetService("Players"),
+		CharacterAutoLoads = game:GetService("Players"),
+	} do
+		lifetimeConnections[#lifetimeConnections + 1] = holder:GetPropertyChangedSignal(property):Connect(
+			Config.watchdog.wrapCallback(`{holder.ClassName}.{property}`, function()
 				Config.notifyBridgeInfoChanged()
 			end, { circuitBreaker = true })
 		)

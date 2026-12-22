@@ -747,6 +747,9 @@ fn bind_with(
         return Err(ambiguous_studios(&candidates));
     }
     let candidate = candidates.first();
+    if let Some(client) = candidate {
+        let _ = workflows::keep_place_facts(&project_root, client);
+    }
     // Pin reconnects to the published identity or absolute local document.
     let selector = candidate
         .and_then(client_selector)
