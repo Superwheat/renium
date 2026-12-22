@@ -63,6 +63,25 @@ A standalone `play -s` leaves the session running on a failed wait, even with `-
 
 `mode: "play"` means ordinary Play; player names in `clients` mean a server plus client windows are running. Stop only a session you started or were asked to stop. `play -s`, `status` and `cs` give each runtime's Studio `pid`. File edits during Play can wait for Edit mode; that alone is not a sync failure.
 
+## Kept checks
+
+Keep a batch that proves something and run it by name after every later change, instead of writing its steps again. Next to `steps`, `"keep":"shop: buying takes the price"` runs the batch, then runs its steps once more in a session of their own and keeps them in `RENIUM/checks/shop.txt`. A shell gives the commands on stdin:
+
+```powershell
+rbx do --keep 'buy item=Dog price=50: buying takes the price'   # stdin: one command per line, with {item} and {price} in it
+rbx do                                       # lists the kept checks, as RENIUM/map.md does
+rbx do shop                                  # shop: same as before (6 steps, 9 s)
+rbx do shop trade                            # one after the other, each in its own session
+rbx do buy item=Cat price=80                 # with other values: the answers in full
+rbx do shop --accept                         # what it answers now is right
+```
+
+After an edit send `{"steps":[["ps"],["do","shop"]]}`. `do` pushes nothing itself, and names edited scripts that Studio holds otherwise.
+The reply says `same as before`, or only what differs with its step (`4 l --server ...: Coins 40 -> 0`), or the step that failed with its whole answer and a picture of the client. A difference counts once two fresh sessions agree on it, so times, ids and positions need no care: what varied is left open as `<varies>` in the file and named in the reply. When the value you wanted to test is among those, make it settle first (`--until`), or start with `play -s --saves fresh` when the check changes saved data.
+A check starts Play when it needs it, uses a session that is already open and leaves that open, and restarts it when the place changed since it started or when its answers differ from the kept ones. It never touches a session someone started in Studio.
+Edits, pushes, source reads, image names and Luau in Edit that builds something are left out of a check, and the reply names the steps. Luau files from outside the project are copied into it. The file is the check: commit it, and correct a step in it by hand when the UI changes, then run `rbx do NAME --accept`.
+A batch that repeats steps of an earlier one gets their number: `["do","3"]` runs them again in this MCP session without keeping them, and `{"steps":[["do","3"]],"keep":"shop"}` keeps them.
+
 ## Tests that save
 
 Play runs the game's real server code. With Studio API access enabled, its DataStore writes (currency, inventories, progress) change the live game's data. Start every test that earns, spends, buys or saves with `--saves copy`:

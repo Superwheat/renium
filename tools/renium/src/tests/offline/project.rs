@@ -735,6 +735,24 @@ fn the_project_map_follows_the_stores_and_decodes_only_a_changed_store() {
     fs::write(&map_path, "edited by hand").unwrap();
     refresh();
     assert_eq!(map(), changed);
+
+    let checks = fx.root.join("RENIUM").join("checks");
+    fs::create_dir_all(&checks).unwrap();
+    fs::write(
+        checks.join("buy.txt"),
+        "# proves: the price is taken\n# values: item=Dog\n\n> play -s\n",
+    )
+    .unwrap();
+    fs::write(checks.join("shop.txt"), "play -s\ninp click Shop\n").unwrap();
+    fs::write(checks.join("notes.md"), "no check").unwrap();
+    refresh();
+    let kept = map();
+    assert!(
+        kept.contains(
+            "- `rbx do buy item=Dog`: the price is taken\n- `rbx do shop`: inp click Shop\n"
+        ),
+        "{kept}"
+    );
 }
 
 fn project_map(root: &Path) -> String {

@@ -3014,6 +3014,10 @@ fn automation_dispatch_managed(
             changes_place,
         );
     }
+    if operation == op::PLAY_START && result["outdated"] == false {
+        let sync = live_sync_summary(&state.live_sync().status(context.id));
+        result["outdated"] = json!(sync.is_some_and(|sync| sync["pending"] != 0));
+    }
     Ok(result)
 }
 
@@ -3113,12 +3117,13 @@ fn report_persistence(
 ) {
     let team_create = edit_persistence(bridge, runtime_id);
     attach_persistence(result, team_create);
-    if !changes_place || team_create != Some(false) || !crate::daemon::request_takes_notices() {
-        return;
-    }
     let Some(runtime) = bridge.edit_runtime(runtime_id) else {
         return;
     };
+    crate::studio::automation::outdate_launch(&runtime);
+    if !changes_place || team_create != Some(false) || !crate::daemon::request_takes_notices() {
+        return;
+    }
     let saved = crate::editor::review::local_place_path_for_runtime(bridge, &runtime)
         .and_then(|place| place.metadata().ok()?.modified().ok());
     if bridge.first_edit_since(&runtime, saved) {
@@ -6277,6 +6282,42 @@ mod tests {
                 .iter()
                 .any(|(_, method, _)| method == "executeLuau")
         );
+        let _ = std::fs::remove_dir_all(&studios.root);
+    }
+
+    #[test]
+    fn a_play_session_is_outdated_once_its_place_was_edited() {
+        use crate::automation::authorization::signed_fixture_request;
+        if !runs_in_its_own_process("a_play_session_is_outdated_once_its_place_was_edited") {
+            return;
+        }
+        let studios = TwoStudios::open();
+        let session = |id: u64| {
+            let response = automation_parse_response_with_lease(
+                &signed_fixture_request(
+                    &studios.state,
+                    json!({
+                        "v": 1, "id": id, "op": op::PLAY_START, "cx": studios.a,
+                        "p": { "probe": true }
+                    }),
+                ),
+                &studios.state,
+                &studios.bridge,
+                0.1,
+                None,
+            );
+            let session = response.r.unwrap_or_default();
+            (session["running"].clone(), session["outdated"].clone())
+        };
+        assert_eq!(session(90).0, false);
+        let play = studios.begin(TwoStudios::play_start);
+        studios.connect_test_server();
+        play.recv_timeout(GATE_TEST_WAIT)
+            .expect("the play start did not end")
+            .unwrap();
+        assert_eq!(session(91), (json!(true), json!(false)));
+        studios.edit_request(studios.a, "gate-a").unwrap();
+        assert_eq!(session(92), (json!(true), json!(true)));
         let _ = std::fs::remove_dir_all(&studios.root);
     }
 

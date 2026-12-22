@@ -578,3 +578,170 @@ fn a_cancelled_call_holds_the_calls_sent_with_it() {
     }
     assert!(!scratch.0.join("RENIUM.md").exists());
 }
+
+#[test]
+fn a_kept_check_runs_by_name_and_tells_only_what_changed() {
+    let scratch = Scratch::new("checks");
+    let coins = |value: u32| {
+        let place = format!(
+            r#"<roblox version="4"><Item class="ReplicatedStorage" referent="A"><Properties><string name="Name">ReplicatedStorage</string></Properties><Item class="IntValue" referent="B"><Properties><string name="Name">Coins</string><int64 name="Value">{value}</int64></Properties></Item></Item></roblox>"#
+        );
+        fs::write(scratch.0.join("Shop.rbxlx"), place).unwrap();
+    };
+    let kept = |name: &str| {
+        let path = scratch.0.join(format!("RENIUM/checks/{name}.txt"));
+        fs::read_to_string(path).unwrap_or_default()
+    };
+    let text = |result: &Value| texts(result).join("\n");
+    coins(40);
+    let mut server = Server::start(&scratch);
+
+    let result = server.call(json!({
+        "keep": "Coins item=Coins: the shop starts with 40",
+        "steps": [
+            ["init"],
+            ["--version"],
+            ["q", "Shop.rbxlx", "-n", "{item}", "--props", "Value"],
+            ["wait", "1ms"],
+        ],
+    }));
+    let said = text(&result);
+    assert_eq!(result["isError"], false, "{said}");
+    assert!(said.contains("coins: kept (2 steps, "), "{said}");
+    assert!(said.contains(r#"["do","coins","item=Coins"]"#), "{said}");
+    assert!(said.ends_with("Left out: steps 1, 2"), "{said}");
+    let file = kept("coins");
+    assert!(
+        file.contains("\n> q Shop.rbxlx -n {item} --props Value\n| {"),
+        "{file}"
+    );
+    let map = fs::read_to_string(scratch.0.join("RENIUM/map.md")).unwrap();
+    assert!(
+        map.contains("- `rbx do coins item=Coins`: the shop starts with 40\n"),
+        "{map}"
+    );
+
+    let same = server.call(json!({"steps": [["do", "coins"]]}));
+    let said = text(&same);
+    assert_eq!(same["isError"], false, "{said}");
+    assert!(
+        said.starts_with("coins: same as before (2 steps, ") && said.len() < 50,
+        "{said}"
+    );
+    assert_eq!(kept("coins"), file);
+
+    coins(0);
+    let changed = server.call(json!({"steps": [["do", "coins"]]}));
+    let said = text(&changed);
+    assert_eq!(changed["isError"], true, "{said}");
+    assert!(
+        said.contains("1 different") && said.contains(" 40 -> 0\n"),
+        "{said}"
+    );
+    let shell = scratch.command(&["do", "coins"]).output().unwrap();
+    let said = String::from_utf8_lossy(&shell.stdout).into_owned();
+    assert!(
+        !shell.status.success() && said.contains(" 40 -> 0\n"),
+        "{said}"
+    );
+    assert_eq!(kept("coins"), file);
+    let accepted = server.call(json!({"args": ["do", "coins", "--accept"]}));
+    assert_eq!(accepted["isError"], false, "{}", text(&accepted));
+    let shell = scratch.command(&["do", "coins"]).output().unwrap();
+    let said = String::from_utf8_lossy(&shell.stdout).into_owned();
+    assert!(
+        shell.status.success() && said.contains("same as before"),
+        "{said}"
+    );
+
+    let other = server.call(json!({"args": ["do", "coins", "item=Nobody"]}));
+    let said = text(&other);
+    assert_eq!(other["isError"], false, "{said}");
+    assert!(
+        !said.contains("as before") && !said.contains("Coins"),
+        "{said}"
+    );
+    for (step, reason) in [
+        (json!(["do", "coin"]), "`rbx do coins item=Coins`: the shop"),
+        (
+            json!(["do", "coins", "price=1"]),
+            "coins takes item, not price",
+        ),
+        (json!(["do", "7"]), "number 7"),
+    ] {
+        let wrong = server.call(json!({"steps": [["--version"], step]}));
+        let said = text(&wrong);
+        assert_eq!(wrong["isError"], true, "{said}");
+        assert!(
+            said.contains(reason) && said.contains("Nothing ran"),
+            "{said}"
+        );
+    }
+    let unused = server.request(
+        "tools/call",
+        json!({"name": "rbx", "arguments": {"keep": "a x=1", "args": ["wait", "1ms"]}}),
+    );
+    assert_eq!(unused["error"]["code"], -32602, "{unused}");
+
+    let mut keeping = scratch.command(&["do", "--keep", "typed: from a shell"]);
+    let mut keeping = keeping
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut input = keeping.stdin.take().unwrap();
+    input
+        .write_all(b"rbx q Shop.rbxlx -n 'Coins'\nwait 1ms\n")
+        .unwrap();
+    drop(input);
+    assert!(keeping.wait().unwrap().success());
+    assert!(
+        kept("typed").contains("> q Shop.rbxlx -n Coins\n"),
+        "{}",
+        kept("typed")
+    );
+}
+
+#[test]
+fn a_batch_is_kept_whole_after_one_step_was_corrected() {
+    let scratch = Scratch::new("kept-whole");
+    let mut server = Server::start(&scratch);
+    server.call(json!({"args": ["init"]}));
+    let stopped = server.call(json!({
+        "keep": "waits",
+        "steps": [["wait", "1ms"], ["rf", "missing.mp4"], ["wait", "3ms"]],
+    }));
+    assert_eq!(stopped["isError"], true, "{stopped}");
+    let resume = json!({"resume": batch_token(&stopped), "steps": [["wait", "2ms"]]});
+    let resumed = server.call(resume);
+    assert_eq!(resumed["isError"], false, "{resumed}");
+    let file = fs::read_to_string(scratch.0.join("RENIUM/checks/waits.txt")).unwrap();
+    let steps = file.lines().filter(|line| line.starts_with('>'));
+    assert_eq!(
+        steps.collect::<Vec<_>>(),
+        ["> wait 1ms", "> wait 2ms", "> wait 3ms"]
+    );
+}
+
+#[test]
+fn steps_sent_again_are_offered_under_a_number_that_works_at_once() {
+    let scratch = Scratch::new("offered");
+    let mut server = Server::start(&scratch);
+    let place = r#"<roblox version="4"><Item class="Folder" referent="A"><Properties><string name="Name">Coins</string></Properties></Item></roblox>"#;
+    fs::write(scratch.0.join("Shop.rbxlx"), place).unwrap();
+    let steps = json!([
+        ["--version"],
+        ["q", "Shop.rbxlx", "-n", "Coins", "-n", "a".repeat(100)],
+        ["wait", "1ms"],
+    ]);
+    let first = server.call(json!({"steps": steps}));
+    assert!(!first.to_string().contains("Next time"), "{first}");
+    let again = server.call(json!({"steps": steps}));
+    let shown = texts(&again);
+    let offer = r#"Steps 2-3 ran before. Next time: ["do","1"]"#;
+    assert!(shown.contains(&offer), "{again}");
+    let repeated = server.call(json!({"args": ["do", "1"]}));
+    assert_eq!(repeated["isError"], false, "{repeated}");
+    let said = texts(&repeated);
+    assert_eq!(said, [format!("{}\n{}", shown[1], shown[2])]);
+}

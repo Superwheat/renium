@@ -60,6 +60,7 @@ pub(crate) fn step_kind(args: &[String]) -> StepKind {
         Commands::ExecuteClientLuau(_)
         | Commands::WaitUntil(_)
         | Commands::Shot(_)
+        | Commands::Do(_)
         | Commands::PerformanceMonitor(_) => (false, Look),
         Commands::StudioDevice(args) => (
             args.result.is_none()

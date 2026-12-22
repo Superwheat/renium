@@ -15,18 +15,23 @@ use clap::Args;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
+use crate::cli::DoArgs;
 use crate::cli::queue::{StepKind, step_kind};
 use crate::studio::automation::{EDIT_WINDOW, MAX_RUN_SECONDS};
 use crate::system::LockRecover;
 use crate::system::captures::is_image_file_name;
 
 mod batch;
+pub(crate) mod checks;
 pub(crate) mod register;
+mod replay;
 mod replies;
 mod turns;
 mod worker;
 
 use batch::{Queued, named};
+use checks::{Check, Line};
+use replay::Ran;
 pub(crate) use worker::run_worker;
 
 const MAX_IDLE_WORKERS: usize = 4;
@@ -73,12 +78,50 @@ pub(crate) fn run(args: McpArgs) -> Result<()> {
     server.serve(io::stdin().lock())
 }
 
+/// `rbx do` from a shell: the same steps an MCP call runs.
+pub(crate) fn run_checks(args: DoArgs) -> Result<()> {
+    let server = Server::with_workers(
+        std::env::current_exe().context("Cannot locate the Renium executable")?,
+        std::env::current_dir().context("Cannot read the working directory")?,
+        true,
+    )?;
+    let stdin = match args.keep {
+        Some(_) => Some(crate::app::context::read_stdin_to_string()?),
+        None => None,
+    };
+    let step = Queued {
+        number: 1,
+        args: std::env::args().skip(1).collect(),
+        stdin,
+        cwd: server.base.clone(),
+    };
+    let mut worker = None;
+    let replayed = server.replay(
+        &mut worker,
+        &step,
+        false,
+        &AtomicBool::new(false),
+        &mut OwnedSteps::default(),
+    );
+    if let Some(worker) = worker {
+        server.return_worker(worker);
+    }
+    server.shutdown_workers();
+    let replayed = replayed.context("Name a kept check: rbx do NAME")?;
+    crate::app::output::write_stdout(format_args!("{}", replayed.text));
+    if replayed.failed {
+        return Err(crate::app::output::ReportedFailure.into());
+    }
+    Ok(())
+}
+
 const QUICK_START: &str = concat!(
     "Renium ",
     env!("CARGO_PKG_VERSION"),
     " for Roblox Studio. Start with the work. Target errors name the choices. Skip status/cs/lst and version checks. ",
     "Use steps, place and outputMode once. sr A B:20-45 or sg TEXT --fn reads local scripts. ",
     "To check behavior in Play use test --push FILE... --until EXPR --server LUAU --shot: one call, one session. ",
+    "RENIUM/map.md lists the checks kept so far: [\"do\",\"NAME\"] runs one again. ",
     "For interactive Play use play -s, lc CODE or l --server CODE, then play -x. ",
     "Send play -s, play -r or test --push (--keep-open if checks follow) as its own call and the checks as the next call in the same message: calls for one place run in order. ",
     "Use wait -p 1 EXPR --result EXPR --shot or inp -p 1 click PATH wait-for PATH 5s --shot. ",
@@ -123,6 +166,10 @@ fn tool(base: &Path) -> Value {
                     "type": "string",
                     "description": "Go on with a stopped batch: its token, with steps holding only the corrected step. The skipped steps follow as first written",
                 },
+                "keep": {
+                    "type": "string",
+                    "description": "Keep these steps as a check of the project once they pass: a name and what it proves, e.g. \"shop: buying takes the price\". [\"do\",\"shop\"] runs them again and tells only what changed. \"buy item=Dog: ...\" fills {item} in the steps, and [\"do\",\"buy\",\"item=Cat\"] runs them with another",
+                },
                 "stdin": {
                     "type": "string",
                     "description": "Text fed to each command's stdin, for l -, lc -, se --new and --batch -",
@@ -153,6 +200,7 @@ struct Server {
     calls: Mutex<HashMap<String, Arc<turns::Turn>>>,
     replies: replies::Replies,
     stopped: batch::StoppedBatches,
+    memory: replay::Memory,
     suggested_conditions: AtomicBool,
     single_step_streak: Mutex<(usize, Option<Instant>)>,
     turns: turns::Turns,
@@ -283,10 +331,9 @@ impl StepInput {
     }
 }
 
-#[derive(Default, Deserialize, PartialEq)]
+#[derive(Deserialize, PartialEq)]
 #[serde(rename_all = "lowercase")]
 enum Images {
-    #[default]
     All,
     Last,
     None,
@@ -294,10 +341,10 @@ enum Images {
 
 #[derive(Deserialize)]
 struct CallArguments {
-    #[serde(default)]
-    images: Images,
+    images: Option<Images>,
     more: Option<String>,
     resume: Option<String>,
+    keep: Option<String>,
     #[serde(rename = "outputMode")]
     output_mode: Option<String>,
     #[serde(default)]
@@ -317,6 +364,8 @@ struct Call {
     arguments: CallArguments,
     cwd: PathBuf,
     steps: Vec<Queued>,
+    ran: Vec<Ran>,
+    keep: Option<Check>,
 }
 
 struct Step {
@@ -343,6 +392,7 @@ impl Server {
             calls: Mutex::new(HashMap::new()),
             replies: Default::default(),
             stopped: Default::default(),
+            memory: Default::default(),
             suggested_conditions: AtomicBool::new(false),
             single_step_streak: Mutex::default(),
             turns: Default::default(),
@@ -562,12 +612,8 @@ impl Server {
     /// Ends the recordings and Play sessions a cancelled batch started.
     fn end_owned(&self, owned: &mut OwnedSteps, worker: &mut Option<worker::Worker>, cwd: &Path) {
         let keep_going = AtomicBool::new(false);
-        for (id, _) in owned.recording.drain() {
-            let end = ["re".into(), id, "--no-review".into()];
+        for end in owned.endings() {
             self.run_step(worker, &end, None, cwd, &keep_going);
-        }
-        for (_, play) in owned.play.drain() {
-            self.run_step(worker, &play.stop, None, cwd, &keep_going);
         }
     }
 
@@ -642,11 +688,23 @@ impl Server {
                 }
             })
             .collect::<Vec<_>>();
+        let mut ran = Vec::new();
         if let Some(token) = &arguments.resume {
-            steps = self.stopped.resume(token, steps).map_err(refuse)?;
+            (steps, ran) = self.stopped.resume(token, steps).map_err(refuse)?;
         }
         if steps.is_empty() {
             return Err(refuse(usage.into()));
+        }
+        let keep = arguments.keep.as_deref().map(checks::read_keep);
+        let keep = keep.transpose().map_err(refuse)?;
+        for (name, _) in keep.iter().flat_map(|check| &check.values) {
+            let slot = format!("{{{name}}}");
+            let texts = |step: &Queued| step.args.iter().chain(&step.stdin).cloned().collect();
+            let given = steps.iter().flat_map(|step| -> Vec<String> { texts(step) });
+            let earlier = ran.iter().flat_map(|ran| &ran.line.args).cloned();
+            if !given.chain(earlier).any(|text| text.contains(&slot)) {
+                return Err(refuse(format!("No step has {slot} for the value {name}")));
+            }
         }
         Ok(Call {
             batch,
@@ -654,6 +712,8 @@ impl Server {
             arguments,
             cwd,
             steps,
+            ran,
+            keep,
         })
     }
 
@@ -670,7 +730,28 @@ impl Server {
             arguments,
             cwd,
             steps,
+            mut ran,
+            keep,
         } = call;
+        let opened = self.memory.open();
+        let as_sent = steps;
+        let values = keep.as_ref().map(|check| check.values.clone());
+        let values = values.unwrap_or_default();
+        let steps = as_sent
+            .iter()
+            .map(|step| Queued {
+                args: step
+                    .args
+                    .iter()
+                    .map(|arg| checks::filled(arg, &values))
+                    .collect(),
+                stdin: step
+                    .stdin
+                    .as_deref()
+                    .map(|text| checks::filled(text, &values)),
+                ..step.clone()
+            })
+            .collect::<Vec<_>>();
         let held = owned.hold != Hold::Nothing;
         let mut worker = None;
         let refused = self.refused(&mut worker, &steps, cancelled);
@@ -679,7 +760,7 @@ impl Server {
                 self.return_worker(worker);
             }
             owned.hold = Hold::AllButReads;
-            return self.refusal(options, steps, refused, &mut owned.tokens);
+            return self.refusal(options, as_sent, ran, refused, &mut owned.tokens);
         }
         let mut content = Vec::new();
         let mut failed = false;
@@ -689,7 +770,7 @@ impl Server {
         let mut rest = Vec::new();
         let mut images = Vec::new();
         let cleanup_token = AtomicBool::new(false);
-        for step in &steps {
+        for (step, sent) in steps.iter().zip(&as_sent) {
             let mut args = step.args.clone();
             let cancelled_now = cancelled.load(Ordering::Relaxed);
             let owned_cleanup = owned.cleanup(&args);
@@ -700,7 +781,7 @@ impl Server {
             };
             if !runs {
                 skipped.push(step.number);
-                rest.push(step.clone());
+                rest.push(sent.clone());
                 continue;
             }
             if owned_cleanup {
@@ -719,17 +800,44 @@ impl Server {
             }
             let startup = acquiring.elapsed();
             let executing = Instant::now();
-            let answer = self.run_step(
-                &mut worker,
-                &args,
-                step.stdin.as_deref(),
-                &step.cwd,
-                if owned_cleanup {
-                    &cleanup_token
-                } else {
-                    cancelled
+            let shows = arguments
+                .images
+                .as_ref()
+                .is_some_and(|i| *i != Images::None);
+            let mut again = self.replay(&mut worker, step, shows, cancelled, owned);
+            let answer = match &mut again {
+                Some(again) => Step {
+                    text: std::mem::take(&mut again.text),
+                    failed: again.failed,
+                    cancelled: cancelled.load(Ordering::Relaxed),
                 },
-            );
+                None => self.run_step(
+                    &mut worker,
+                    &args,
+                    step.stdin.as_deref(),
+                    &step.cwd,
+                    if owned_cleanup {
+                        &cleanup_token
+                    } else {
+                        cancelled
+                    },
+                ),
+            };
+            self.memory.note_session(&args, &answer);
+            if !answer.failed {
+                let lines = match &mut again {
+                    Some(again) => std::mem::take(&mut again.lines),
+                    None => vec![Line {
+                        args: sent.args.clone(),
+                        stdin: sent.stdin.clone(),
+                        answer: Some(checks::facts(&args, &answer.text)),
+                    }],
+                };
+                ran.extend(lines.into_iter().map(|line| Ran {
+                    number: step.number,
+                    line,
+                }));
+            }
             failed |= answer.failed;
             owned.after(&args, &answer);
             if answer.failed && steps.len() > 1 {
@@ -737,13 +845,20 @@ impl Server {
                 if rest.is_empty() {
                     gaps.push((0, step.number));
                 } else {
-                    rest.push(step.clone());
+                    rest.push(sent.clone());
                 }
             }
-            if arguments.images != Images::None {
-                let captures =
-                    extract_step_images(&args, &answer.text, &step.cwd, self.replies.image_limit());
-                if arguments.images == Images::Last && !captures.is_empty() {
+            if arguments.images != Some(Images::None) {
+                let captures = match again {
+                    Some(again) => again.images,
+                    None => extract_step_images(
+                        &args,
+                        &answer.text,
+                        &step.cwd,
+                        self.replies.image_limit(),
+                    ),
+                };
+                if arguments.images == Some(Images::Last) && !captures.is_empty() {
                     images.clear();
                 }
                 images.extend(captures);
@@ -762,10 +877,26 @@ impl Server {
         if !failures.is_empty() || !skipped.is_empty() {
             failed = true;
             let mut message = failure_note(failures, skipped, held, !owned.play.is_empty());
-            if !rest.is_empty() {
-                message.push_str(&self.stopped.keep(options, rest, gaps, &mut owned.tokens));
+            if !rest.is_empty() || keep.is_some() && !gaps.is_empty() {
+                message.push_str(&self.stopped.keep(
+                    options,
+                    rest,
+                    gaps,
+                    ran.clone(),
+                    &mut owned.tokens,
+                ));
             }
             content.push(text_content(message));
+        }
+        let offered = self.memory.offer(&as_sent, &opened, &cwd);
+        if let Some(check) = keep.filter(|_| !failed) {
+            ran.sort_by_key(|ran| ran.number);
+            let kept = self.keep(&mut worker, check, ran, &opened, &cwd, cancelled, owned);
+            failed = kept.failed;
+            content.push(text_content(kept.text));
+            images.extend(kept.images);
+        } else {
+            content.extend(offered.map(text_content));
         }
         let worker_version = worker.as_ref().and_then(|w| w.version.clone());
         if let Some(worker) = worker {
@@ -814,6 +945,7 @@ impl Server {
         &self,
         options: Map<String, Value>,
         mut steps: Vec<Queued>,
+        ran: Vec<Ran>,
         refused: Vec<(usize, String)>,
         tokens: &mut Vec<String>,
     ) -> Value {
@@ -827,7 +959,7 @@ impl Server {
         }
         let mut verdict = "Nothing ran".to_string();
         if !steps.is_empty() {
-            verdict.push_str(&self.stopped.keep(options, steps, gaps, tokens));
+            verdict.push_str(&self.stopped.keep(options, steps, gaps, ran, tokens));
         }
         content.push(text_content(verdict));
         self.replies.finish(content, Vec::new(), true)
@@ -856,6 +988,8 @@ impl Server {
             };
             if answer.failed {
                 refused.push((index, answer.text));
+            } else if let Some(error) = self.asks_wrongly(step) {
+                refused.push((index, error));
             }
         }
         refused
@@ -1436,6 +1570,16 @@ impl OwnedSteps {
         self.graphics.extend(earlier.graphics);
     }
 
+    /// The commands that end the recordings and Play sessions left open.
+    fn endings(&mut self) -> Vec<Vec<String>> {
+        let recordings = self.recording.drain();
+        let mut ends = recordings
+            .map(|(id, _)| vec!["re".into(), id, "--no-review".into()])
+            .collect::<Vec<_>>();
+        ends.extend(self.play.drain().map(|(_, play)| play.stop));
+        ends
+    }
+
     fn runs(&mut self, args: &[String]) -> bool {
         if self.hold == Hold::Nothing {
             return true;
@@ -1621,7 +1765,7 @@ fn record_single_step_streak(
             step_subcommand(args),
             None | Some((
                 _,
-                "help" | "init" | "docs" | "setup" | "update" | "upd" | "ck"
+                "help" | "init" | "docs" | "setup" | "update" | "upd" | "ck" | "do"
             ))
         )
     {

@@ -188,11 +188,12 @@ pub(super) fn play(operation: u16, parameters: &Value) -> Result<StartStopPlayAr
     let object = object(parameters)?;
     let add_players = optional_number(object, "addPlayers")?;
     let leave = boolean(object, "leave")?;
+    let probe = boolean(object, "probe")?;
     Ok(StartStopPlayArgs {
         owned_launch: string(object, "ownedLaunch"),
         fixture: Default::default(),
         bridge: bridge(object)?,
-        start: operation == op::PLAY_START && add_players.is_none() && !leave,
+        start: operation == op::PLAY_START && add_players.is_none() && !leave && !probe,
         stop: operation == op::PLAY_STOP,
         restart: operation == op::PLAY_START && boolean(object, "restart")?,
         players: optional_number(object, "players")?,
@@ -226,6 +227,7 @@ pub(super) fn play(operation: u16, parameters: &Value) -> Result<StartStopPlayAr
         kill_orphans: false,
         push: None,
         shot: None,
+        probe,
         stop_on_failure: false,
     })
 }

@@ -1401,6 +1401,20 @@ pub(crate) fn start_stop_play_command(args: StartStopPlayArgs) -> Result<()> {
     if args.kill_orphans {
         return kill_orphans_command(&args);
     }
+    if args.probe {
+        let session = daemon_control_request(
+            op::PLAY_START,
+            None,
+            json!({
+                "probe": true,
+                "bridgeWaitSeconds": args.bridge.wait_seconds,
+                "bridgePorts": args.bridge.ports,
+            }),
+            false,
+        )?;
+        let session = ["running", "launchNonce", "outdated"].map(|key| (key, session[key].clone()));
+        return print_json_output(&session.into_iter().collect::<Value>(), false);
+    }
     let operation = if args.stop {
         op::PLAY_STOP
     } else {
@@ -2931,7 +2945,9 @@ fn play_result(
     let edit_runtime_id = bridge
         .runtime_pin_for_selector(BridgeTarget::Edit, None)?
         .runtime_id;
-    Ok(PlayState::read(bridge, &edit_runtime_id)?.into_status(bridge))
+    let mut status = PlayState::read(bridge, &edit_runtime_id)?.into_status(bridge);
+    status["outdated"] = json!(launch_is_outdated(&edit_runtime_id));
+    Ok(status)
 }
 
 const LEAVE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -3618,8 +3634,14 @@ struct Saves {
     block_http: bool,
 }
 
+struct RememberedLaunch {
+    plan: PlayLaunchPlan,
+    saves: Saves,
+    outdated: bool,
+}
+
 static LAUNCHED_PLANS: std::sync::LazyLock<
-    std::sync::Mutex<std::collections::HashMap<String, (PlayLaunchPlan, Saves)>>,
+    std::sync::Mutex<std::collections::HashMap<String, RememberedLaunch>>,
 > = std::sync::LazyLock::new(Default::default);
 
 fn remember_launch(edit_runtime_id: &str, plan: PlayLaunchPlan, mut saves: Saves) {
@@ -3629,12 +3651,37 @@ fn remember_launch(edit_runtime_id: &str, plan: PlayLaunchPlan, mut saves: Saves
     }
     LAUNCHED_PLANS
         .lock_recover()
-        .insert(edit_runtime_id.to_string(), (plan, saves));
+        .insert(
+            edit_runtime_id.to_string(),
+            RememberedLaunch {
+                plan,
+                saves,
+                outdated: false,
+            },
+        );
+}
+
+/// The place changed, so a session of this window plays what it was before.
+pub(crate) fn outdate_launch(edit_runtime_id: &str) {
+    use crate::system::LockRecover;
+    if let Some(launch) = LAUNCHED_PLANS.lock_recover().get_mut(edit_runtime_id) {
+        launch.outdated = true;
+    }
+}
+
+fn launch_is_outdated(edit_runtime_id: &str) -> bool {
+    use crate::system::LockRecover;
+    let launches = LAUNCHED_PLANS.lock_recover();
+    launches
+        .get(edit_runtime_id)
+        .is_none_or(|launch| launch.outdated)
 }
 
 fn remembered_launch(edit_runtime_id: &str) -> Option<(PlayLaunchPlan, Saves)> {
     use crate::system::LockRecover;
-    LAUNCHED_PLANS.lock_recover().get(edit_runtime_id).copied()
+    let launches = LAUNCHED_PLANS.lock_recover();
+    let launch = launches.get(edit_runtime_id)?;
+    Some((launch.plan, launch.saves))
 }
 
 /// Starts a test in the Edit window the request selected. That window is
