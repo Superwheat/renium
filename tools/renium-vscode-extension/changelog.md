@@ -2,13 +2,39 @@
 
 ## Unreleased
 
+### New
+
+- **Test saving without touching real saves.** `rbx play --saves copy` and `rbx test --saves copy` start the unchanged game from its real saves and send every DataStore and MemoryStore write to a throwaway copy. The next test goes on with that copy, `--saves fresh` starts over. Windows only.
+- **Studio remembers your layout and settings right away.** Moving or resizing a window, panel or toolbar is saved within a second, also in the server and player windows of a test. Closing, crashing or updating Studio no longer loses it, and another open Studio no longer puts old values back. Windows only for now.
+- `rbx docs Humanoid.MoveTo` prints Roblox's current documentation for a class, member, enum or datatype, and `rbx docs data stores retry` the matching part of a creator guide.
+- `rbx ui StarterGui.Shop` prints a whole UI with its layout, text and colors. Add `-p 1` for the running client, with sizes in pixels.
+- `rbx go A B C` walks and jumps through several targets in order and says where the character fell, died or got stuck.
+- `rbx dev set NAME... --shot` switches the device of a running Play session, with the open screen kept, and captures each one.
+
 ### Improvements
 
+- Starting, stopping and restarting Play no longer adds waits of its own. In an empty place Play starts in about 2 seconds and stops in half a second.
+- Luau runs, waits and walks last as long as their `-t`, up to an hour. A run that times out still prints what it had logged.
+- Buttons on billboards and signs can be clicked by path. Every click moves the pointer there first, so hover effects play as for a player, and a refused click names what covers or disables the button.
+- `rbx inp` can press the keys Roblox uses itself (`1` to `0`, `Tab`, `Escape`, `F9`) and click hotbar slots.
+- Clicking a part, or a player with a ClickDetector, waits until the game sees the pointer there and reports whether the click arrived.
+- In a test with several clients, `--device` and `dev set` reach every client, and a client window that opens too small is enlarged once.
+- A failed look no longer ends an MCP batch. Later steps still run, and an agent can send just the corrected step.
+- MCP calls sent together run in the order they were sent, so an agent can start Play and write its checks at the same time.
+- Captures without a name stay out of the project folder and are removed later.
+- New scripts can go into folders that don't exist yet or that only Studio has, and older property names such as `Font` and `TextColor` work.
+- Several existing instances can move into a new parent in the same batch.
+- Replies are shorter and name the next step. The agent guide now says what to check, when to stop and how short to answer.
 - Renium is now licensed under the plain AGPL-3.0. The Commons Clause, which banned selling it, is gone.
 
 ### Bug fixes
 
 - Stopping Play lets the game finish its `BindToClose` work. `rbx play -x` used to destroy the game's scripts first, so data saved on leave was lost.
+- `rbx pl` keeps every local file you haven't pushed yet, also on the first pull. `rbx ps` leaves changes made in Studio alone.
+- A push that waits for approval no longer reports success.
+- `rbx inp dismiss` closes the Roblox menu. It used to hide it only, so the menu kept the keyboard.
+- Devices set for a test no longer stay on in the Edit window afterwards.
+- `rbx sc --preview-set Enabled=true` works on the screen itself.
 - Screenshots and recordings of the game no longer pick up Studio's panels while they open, close or resize. If a script tab covers the game, the capture says so right away.
 
 ## 0.7.6 - 2026-12-21
