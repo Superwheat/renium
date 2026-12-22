@@ -6,7 +6,6 @@ use std::collections::{BTreeSet, HashMap};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock, Weak};
 
-use super::studio_login::StudioLogin;
 use super::*;
 use crate::app::update::process_start_identity;
 use crate::automation::authorization::random_id;
@@ -57,6 +56,13 @@ local value = game:GetService("DataStoreService"):GetOrderedDataStore(NAME, SCOP
 return if value == nil then "" else string.format("%d", value)
 "#;
 
+const READ_ADDRESS: &str = r#"
+local options = Instance.new("DataStoreGetOptions")
+options.UseCache = false
+local value = game:GetService("DataStoreService"):GetDataStore(NAME):GetAsync(NAME, options)
+return if value == nil then "" else game:GetService("HttpService"):JSONEncode(value)
+"#;
+
 static BRIDGE: OnceLock<Weak<BridgeServer>> = OnceLock::new();
 static SESSIONS: LazyLock<Mutex<HashMap<u32, Arc<Session>>>> = LazyLock::new(Default::default);
 static SWITCH: Mutex<()> = Mutex::new(());
@@ -78,6 +84,7 @@ struct Activity {
     uncovered: Option<String>,
     refused: BTreeSet<String>,
     probe: Option<(String, Vec<String>)>,
+    reads: HashMap<String, String>,
     holds: usize,
     starts: usize,
     open_requests: usize,
@@ -442,6 +449,16 @@ impl Session {
     }
 
     fn answer(&self, request: &Request) -> Answer {
+        let read = {
+            let activity = self.activity.lock_recover();
+            let mut reads = activity.reads.iter();
+            reads
+                .find(|(name, _)| request.target.contains(name.as_str()))
+                .map(|(_, url)| self.real_address(url))
+        };
+        if let Some(address) = read {
+            return Answer::redirect(address);
+        }
         let readable = {
             let mut activity = self.activity.lock_recover();
             activity.open_requests += 1;
@@ -521,22 +538,25 @@ struct StudioReal<'a> {
 }
 
 impl StudioReal<'_> {
-    fn read(&self, code: &str, name: &str, scope: &str, key: &str) -> Result<Value> {
-        let code = with_names(code, &[("NAME", name), ("SCOPE", scope), ("KEY", key)]);
-        let text = run_in_edit(self.bridge, self.session.pid, &code)
-            .with_context(|| format!("the real value of {name}/{scope}/{key} cannot be read"))?;
+    fn read(&self, code: &str, names: &[(&str, &str)]) -> Result<Value> {
+        let text = run_in_edit(self.bridge, self.session.pid, &with_names(code, names))?;
         match text.as_str() {
             Some("") => Ok(Value::Null),
             Some(text) => Ok(serde_json::from_str(text)?),
             None => bail!("Studio answered {text}"),
         }
     }
+
+    fn value(&self, code: &str, store: &str, scope: &str, key: &str) -> Result<Value> {
+        self.read(code, &[("NAME", store), ("SCOPE", scope), ("KEY", key)])
+            .with_context(|| format!("the real value of {store}/{scope}/{key} cannot be read"))
+    }
 }
 
 impl Real for StudioReal<'_> {
     fn object(&self, key: &ObjectKey) -> Result<Object> {
         let (scope, name) = key.key.split_once('/').context("the key names no scope")?;
-        let row = self.read(READ_OBJECT, &key.store, scope, name)?;
+        let row = self.value(READ_OBJECT, &key.store, scope, name)?;
         if row.is_null() {
             return Ok(Object::default());
         }
@@ -556,23 +576,19 @@ impl Real for StudioReal<'_> {
     }
 
     fn number(&self, key: &NumberKey) -> Result<Value> {
-        self.read(READ_NUMBER, &key.store, &key.scope, &key.key)
+        self.value(READ_NUMBER, &key.store, &key.scope, &key.key)
     }
 
     fn get(&self, url: &str) -> Result<Value> {
-        let edit = self
-            .bridge
-            .runtime_id_for_studio_pid(BridgeTarget::Edit, self.session.pid)?;
-        let answer =
-            StudioLogin::for_runtime(self.bridge, edit)?.get(&self.session.real_address(url));
-        let text = match answer {
-            Err(error) if format!("{error:#}").contains("HTTP 404") => String::new(),
-            answer => answer.context("the real list cannot be read")?,
-        };
-        if text.trim().is_empty() {
-            return Ok(Value::Null);
-        }
-        Ok(serde_json::from_str(&text)?)
+        let activity = &self.session.activity;
+        let name = format!("renium{}", plain_id()?);
+        activity
+            .lock_recover()
+            .reads
+            .insert(name.clone(), url.to_string());
+        let answer = self.read(READ_ADDRESS, &[("NAME", &name)]);
+        activity.lock_recover().reads.remove(&name);
+        answer.context("the real list cannot be read")
     }
 }
 
@@ -658,7 +674,7 @@ mod tests {
     #[test]
     fn code_for_studio_is_valid_with_any_name() {
         let names = [("NAME", "a\"\\\n"), ("SCOPE", ""), ("KEY", "]]1")];
-        for code in [FIND_USES, PROBE, READ_OBJECT, READ_NUMBER] {
+        for code in [FIND_USES, PROBE, READ_OBJECT, READ_NUMBER, READ_ADDRESS] {
             cooperative_luau(&with_names(code, &names)).unwrap();
         }
     }

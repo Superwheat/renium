@@ -7846,7 +7846,9 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 		local includedServices = {}
 		for index, rawServiceName in ipairs(params.services) do
 			local serviceName = tostring(rawServiceName)
-			if not ctx.allowedServices[serviceName] or includedServices[serviceName] then
+			if not ctx.allowedServices[serviceName] then
+				error(`Renium does not sync {serviceName}; \`rbx access write {serviceName} PROPERTY VALUE\` changes a property of it`)
+			elseif includedServices[serviceName] then
 				error("Invalid editor transaction service")
 			end
 			includedServices[serviceName] = true

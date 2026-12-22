@@ -180,7 +180,7 @@ local function step()
 		character.walk += if change.Magnitude > grip then change.Unit * grip else change
 		for _, axis in { Vector3.new(1, 0, 0), Vector3.new(0, 0, 1) } do
 			if not character.moveBody(character.walk * axis * FRAME) then
-				character.walk -= character.walk * axis
+				character.walk -= character.walk * axis * (if character.fall > 0 then 2.5 else 1)
 			end
 		end
 		if character.fall > 0 then
@@ -499,6 +499,19 @@ end
 part(Workspace, "Upper", Vector3.new(0, 9.5, 3), Vector3.new(30, 1, 28))
 part(Workspace, "Landing", Vector3.new(0, 9.5, -28), Vector3.new(6, 1, 6))
 arrives(go({ "Landing", "Upper" }), 2, "stairs that start under the floor they lead to")
+
+for _, from in { { 54, 0 }, { 34, 20 }, { 7, -12 }, { 7, 12 }, { 8, 0 }, { -16, 20 }, { -36, 0 }, { 10, -7 }, { 5, -6 }, { 2, 7 } } do
+	scene()
+	part(Workspace, "Ground", Vector3.new(0, -0.5, 0), Vector3.new(160, 1, 160))
+	for index = 1, 3 do
+		part(Workspace, `Step{index}`, Vector3.new(14 - 14 * index, 1 + 3 * index, 0), Vector3.new(8, 1, 8))
+	end
+	character.feet = Vector3.new(from[1], 0, from[2])
+	character.pose()
+	local up = go({ "Step1", "Step2", "Step3" })
+	arrives(up, 3, `floating steps from {from[1]}, {from[2]}`)
+	assert(up.falls == nil and character.jumps == 3, `{character.jumps} jumps from {from[1]}, {from[2]}`)
+end
 
 scene()
 part(Workspace, "Start", Vector3.new(0, -0.5, 0), Vector3.new(12, 1, 12))

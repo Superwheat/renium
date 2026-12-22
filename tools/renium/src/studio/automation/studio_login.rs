@@ -17,15 +17,10 @@ impl<'a> StudioLogin<'a> {
     #[cfg(windows)]
     pub(crate) fn connect(bridge: &'a BridgeServer) -> Result<Self> {
         let pin = bridge.runtime_pin_for_selector(BridgeTarget::Edit, None)?;
-        Self::for_runtime(bridge, pin.runtime_id)
-    }
-
-    #[cfg(windows)]
-    pub(crate) fn for_runtime(bridge: &'a BridgeServer, runtime: String) -> Result<Self> {
         let scope = Scope {
             project: String::new(),
-            pid: bridge.studio_pid_for_runtime(BridgeTarget::Edit, &runtime)?,
-            runtime,
+            pid: bridge.studio_pid_for_runtime(BridgeTarget::Edit, &pin.runtime_id)?,
+            runtime: pin.runtime_id,
         };
         let declared = property_access::http_enum_items(bridge, &scope)?;
         Ok(Self {
@@ -89,12 +84,14 @@ impl<'a> StudioLogin<'a> {
     fn window_title(&self) -> Result<String> {
         let info = self
             .bridge
-            .cached_bridge_info_for_runtime(BridgeTarget::Edit, &self.scope.runtime)?;
+            .cached_bridge_info_for_target(BridgeTarget::Edit)?;
         let pid = self
             .bridge
             .studio_pid_for_runtime(BridgeTarget::Edit, &self.scope.runtime)?;
         anyhow::ensure!(
-            pid == self.scope.pid && self.declared.is_object(),
+            info.runtime_id == self.scope.runtime
+                && pid == self.scope.pid
+                && self.declared.is_object(),
             "The Studio the request was prepared for is no longer connected"
         );
         crate::studio::native::serializer::target_name(self.scope.pid, &info.place_name)

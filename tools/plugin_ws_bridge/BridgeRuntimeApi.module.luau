@@ -3275,10 +3275,13 @@ updateMouse()
 			local detector = press.detector
 			local note = "no ClickDetector"
 			if detector ~= nil then
-				local studs = game:GetService("Players").LocalPlayer:DistanceFromCharacter(press.under.point)
+				local player = game:GetService("Players").LocalPlayer
+				local studs = player:DistanceFromCharacter(press.under.point)
 				local reach = detector.MaxActivationDistance
+				local held = player.Character and player.Character:FindFirstChildOfClass("Tool")
 				note = if studs > reach
 					then `its ClickDetector reaches {reach} studs; the player is {math.round(studs)} away`
+					elseif held then `its ClickDetector takes no clicks while the player holds {held.Name}; the tool's hotbar key puts it away`
 					else "its ClickDetector did not take the click"
 			end
 			local seen = press.mouseTarget

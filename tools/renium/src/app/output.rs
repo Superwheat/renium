@@ -513,7 +513,7 @@ const RUNNER_TIMEOUT_HINT: &str =
 
 const PROFILER_HINT: &str = "profiling inside runners is blocked; use `rbx perf start --player N` or `rbx perf micro-start`";
 
-const LUAU_ERROR_HINTS: [(&str, &str); 8] = [
+const LUAU_ERROR_HINTS: [(&str, &str); 9] = [
     (
         "cannot read 'Source'",
         "a runner cannot read Script.Source; `rbx sr PATH` reads a script and `rbx sg TEXT` searches them",
@@ -523,6 +523,10 @@ const LUAU_ERROR_HINTS: [(&str, &str); 8] = [
     (
         "lacking capability Plugin",
         "Play code cannot use members reserved for plugins; `rbx l --edit 'LUAU'` can, on the Edit window's instances",
+    ),
+    (
+        "lacking capability LocalUser",
+        "`rbx access write HttpService HttpEnabled true` sets a property that Studio protects from scripts, and `rbx access read` reads one",
     ),
     ("Luau runner timed out after", RUNNER_TIMEOUT_HINT),
     (

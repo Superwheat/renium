@@ -1415,7 +1415,8 @@ local function detectorAt(position)
 	while node ~= nil and node ~= workspace do
 		local found = node:FindFirstChildWhichIsA("ClickDetector")
 		if found then
-			return if away <= found.MaxActivationDistance then found else nil
+			local tool = localPlayer.Character and localPlayer.Character:FindFirstChildOfClass("Tool")
+			return if away <= found.MaxActivationDistance and tool == nil then found else nil
 		end
 		node = node.Parent
 	end
@@ -1672,6 +1673,13 @@ detector(part("Crate", workspace, 640, 360, 45, 60), nil, 32)
 result = send({ clickPath("Workspace.Crate") })
 assert(result.ok and result.verifiedClicks == 0 and result.unconfirmedClicks == 1 and took() == "")
 assert(result.hits[1].note == "its ClickDetector reaches 32 studs; the player is 45 away", result.hits[1].note)
+
+stage()
+detector(part("Crate", workspace, 640, 360, 45, 60))
+localPlayer.Character = character("Me", 640, 90)
+new("Tool", localPlayer.Character, { Name = "Sword" })
+result = send({ clickPath("Workspace.Crate") })
+assert(result.verifiedClicks == 0 and took() == "" and string.find(result.hits[1].note, "while the player holds Sword", 1, true), result.hits[1].note)
 
 stage()
 detector(part("Crate", workspace, 300, 300, 100, 60))

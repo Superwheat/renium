@@ -10,6 +10,8 @@ local NEAR_TRAP_COST = 30
 local TRAP_COST = 180
 local JUMP_COST = 4
 local RISKY_JUMP_COST = 150
+local SCRAPING_JUMP_COST = 40
+local CHEST_DEPTH = 1.25
 local BESIDE_COST = 20
 local LANDING_WEIGHT = 4
 local MAX_JUMP_RANGE = 24
@@ -214,11 +216,12 @@ local function goalOf(target, body, near)
 end
 
 local function fly(world, body, takeoff, landing, jump)
-	local feet, velocity, traps = takeoff, jump, {}
+	local feet, velocity, traps, scrapes = takeoff, jump, {}, false
 	while velocity > 0 or feet.Y > landing.Y - 4 do
 		local ahead = flat(landing - feet)
 		if ahead.Magnitude > 0.01 then
 			local move = ahead.Unit * math.min(body.speed * STEP_SECONDS, ahead.Magnitude)
+			scrapes = scrapes or velocity > 0 and world.blocked(feet, move + ahead.Unit * CHEST_DEPTH) ~= nil
 			if not world.blocked(feet, move) then
 				feet += move
 			elseif velocity <= 0 then
@@ -238,7 +241,7 @@ local function fly(world, body, takeoff, landing, jump)
 			if height == nil then
 				feet += up(climb)
 			elseif math.abs(height - landing.Y) < 1 and flat(landing - feet).Magnitude < 1 then
-				return traps
+				return traps, scrapes
 			elseif jump > 0 or height < takeoff.Y - body.step or ahead.Magnitude <= 0.01 then
 				return nil
 			else
@@ -370,9 +373,13 @@ local function planRoute(world, body, start, goal, penalties, pause)
 		for _, jump in if climb < -body.step then { 0, body.jump } else { body.jump } do
 			local safe = 0.95 * body.speed * (body.airtime(climb, jump) or 0)
 			for _, takeoff in { edge, parent.feet } do
-				local traps = if cheapest > 0 then fly(world, body, takeoff, node.feet, jump) else nil
+				local traps, scrapes
+				if cheapest > 0 then
+					traps, scrapes = fly(world, body, takeoff, node.feet, jump)
+				end
 				if traps then
-					local risk = if flat(node.feet - takeoff).Magnitude > safe then RISKY_JUMP_COST else 0
+					local risk = (if flat(node.feet - takeoff).Magnitude > safe then RISKY_JUMP_COST else 0)
+						+ (if scrapes then SCRAPING_JUMP_COST else 0)
 					local cost = risk + trapCost(traps, parent.traps, node.traps)
 					if cost < cheapest then
 						cheapest = cost
@@ -676,6 +683,7 @@ function BridgeWalk.create(context)
 					walkOver(aim)
 					done = advance()
 					local landed = not airborne() and (node.jump > 0 or feetNow().Y < spotOf(parent).Y - 1)
+					landed = landed and humanoid:GetState() ~= Enum.HumanoidStateType.Climbing
 				until done or os.clock() - since > 0.15 and landed or os.clock() - since > 3 and not airborne()
 				local miss = spotOf(node) - feetNow()
 				local problem = if done or flat(miss).Magnitude < 3 and math.abs(miss.Y) < 1.5
