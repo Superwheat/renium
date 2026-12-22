@@ -117,7 +117,7 @@ fn tool(base: &Path) -> Value {
                         "properties":{"args":arguments, "stdin":{"type":"string"}},
                         "additionalProperties":false
                     }]},
-                    "description": "Ordered commands, e.g. [[\"lc\",\"return game:IsLoaded()\"],[\"sc\",\"-p\",\"1\"],[\"play\",\"-x\"]]. Arguments and inline Luau are checked before step 1 runs. After a failed read, l, lc or wait the later steps run, except push, save, publish and play -x; after a failed change or input only reads run. Play stays open.",
+                    "description": "Ordered commands, e.g. [[\"lc\",\"return game:IsLoaded()\"],[\"sc\",\"-p\",\"1\"],[\"play\",\"-x\"]]. After a failed read, l, lc or wait the later steps run, except push, save, publish and play -x; after a failed change or input only reads run. Play stays open.",
                 },
                 "resume": {
                     "type": "string",
@@ -673,14 +673,7 @@ impl Server {
         } = call;
         let held = owned.hold != Hold::Nothing;
         let mut worker = None;
-        let refused = self.refused(&mut worker, &steps, cancelled);
-        if !refused.is_empty() {
-            if let Some(worker) = worker {
-                self.return_worker(worker);
-            }
-            owned.hold = Hold::AllButReads;
-            return self.refusal(options, steps, refused, &mut owned.tokens);
-        }
+        let mut refused = self.refused(&mut worker, &steps, cancelled);
         let mut content = Vec::new();
         let mut failed = false;
         let mut failures = Vec::new();
@@ -689,7 +682,14 @@ impl Server {
         let mut rest = Vec::new();
         let mut images = Vec::new();
         let cleanup_token = AtomicBool::new(false);
-        for step in &steps {
+        for (index, step) in steps.iter().enumerate() {
+            if let Some(reason) = refused.remove(&index) {
+                owned.refuse(&step.args);
+                failures.push(step.number);
+                gaps.push((rest.len(), step.number));
+                content.push(text_content(format!("step {}: {reason}", step.number)));
+                continue;
+            }
             let mut args = step.args.clone();
             let cancelled_now = cancelled.load(Ordering::Relaxed);
             let owned_cleanup = owned.cleanup(&args);
@@ -810,36 +810,13 @@ impl Server {
         Some(text_content(reload.unwrap_or(notice)))
     }
 
-    fn refusal(
-        &self,
-        options: Map<String, Value>,
-        mut steps: Vec<Queued>,
-        refused: Vec<(usize, String)>,
-        tokens: &mut Vec<String>,
-    ) -> Value {
-        let mut content = Vec::new();
-        let mut gaps = Vec::new();
-        for (index, error) in refused {
-            let at = index - gaps.len();
-            let number = steps.remove(at).number;
-            content.push(text_content(format!("step {number}: {error}")));
-            gaps.push((at, number));
-        }
-        let mut verdict = "Nothing ran".to_string();
-        if !steps.is_empty() {
-            verdict.push_str(&self.stopped.keep(options, steps, gaps, tokens));
-        }
-        content.push(text_content(verdict));
-        self.replies.finish(content, Vec::new(), true)
-    }
-
     fn refused(
         &self,
         worker: &mut Option<worker::Worker>,
         steps: &[Queued],
         cancelled: &AtomicBool,
-    ) -> Vec<(usize, String)> {
-        let mut refused = Vec::new();
+    ) -> HashMap<usize, String> {
+        let mut refused = HashMap::new();
         if !self.use_workers || steps.len() < 2 || cancelled.load(Ordering::Relaxed) {
             return refused;
         }
@@ -855,7 +832,7 @@ impl Server {
                 break;
             };
             if answer.failed {
-                refused.push((index, answer.text));
+                refused.insert(index, answer.text);
             }
         }
         refused
@@ -1453,6 +1430,20 @@ impl OwnedSteps {
         runs
     }
 
+    /// A step whose command line cannot run left nothing behind: what waits
+    /// for it is what builds on its change, and the Play session it was to read.
+    fn refuse(&mut self, args: &[String]) {
+        let hold = match step_kind(args) {
+            StepKind::Read => return,
+            StepKind::Look => {
+                self.failed_in.insert(option_value(args, &["--place"]));
+                Hold::Lasting
+            }
+            _ => Hold::AllButReads,
+        };
+        self.hold = self.hold.max(hold);
+    }
+
     fn after(&mut self, args: &[String], step: &Step) {
         if step.cancelled {
             return;
@@ -1638,7 +1629,7 @@ fn record_single_step_streak(
     }
 }
 
-fn step_subcommand(args: &[String]) -> Option<(usize, &str)> {
+pub(crate) fn step_subcommand(args: &[String]) -> Option<(usize, &str)> {
     let mut index = 0;
     while index < args.len() {
         let token = args[index].as_str();
