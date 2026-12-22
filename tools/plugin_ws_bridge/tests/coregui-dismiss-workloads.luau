@@ -1206,6 +1206,11 @@ do
 	assert(not result.ok and played() == "", "whatever words the engine refuses every key with")
 	result = daemon({ down, up })
 	assert(result.ok and not engine.menuOpen and played() == "Escape down,Escape up", "Escape closes the menu")
+	engine.menuOpen = true
+	result = daemon({ { type = "dismiss" }, (press("E")) })
+	assert(result.ok and not engine.menuOpen and played() == "Escape down,Escape up", result.error or played())
+	assert(result.keysObserved.E and table.concat(result.heldKeys, ",") == "E", "a key after the dismissed menu reaches the game")
+	daemon({ { type = "release" } })
 	local e, eUp = press("E")
 	send({ e })
 	engine.menuOpen = true

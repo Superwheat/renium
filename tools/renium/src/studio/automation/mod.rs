@@ -4434,9 +4434,11 @@ fn play_virtual_input(
                 Err(error) => {
                     let release = vec![json!({ "type": "release" })];
                     let _ = send_virtual_input(bridge, player, release);
-                    let what = batch[index]["key"]
-                        .as_str()
-                        .unwrap_or("a click on Roblox's hotbar");
+                    let what = match batch[index]["key"].as_str() {
+                        Some(key) => key,
+                        None if batch[index]["type"] == "dismiss" => "Escape",
+                        None => "a click on Roblox's hotbar",
+                    };
                     return Err(
                         error.context(format!("Renium could not send {what} to the Play client"))
                     );
