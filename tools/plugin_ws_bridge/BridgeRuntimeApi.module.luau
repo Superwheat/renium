@@ -2640,7 +2640,11 @@ end
 	end
 
 	local function aimAt(target, at: Vector2?): any
-		return if target:IsA("GuiObject") then aimAtGui(target, at) else aimAtWorld(target, at)
+		local aim = if target:IsA("GuiObject") then aimAtGui(target, at) else aimAtWorld(target, at)
+		if aim.position and game:GetService("GuiService").MenuIsOpen then
+			return { center = aim.position, problem = `{pathOf(target)} is covered by the Roblox menu; \`inp dismiss\` closes it` }
+		end
+		return aim
 	end
 
 	local function findTarget(params): (any, any)

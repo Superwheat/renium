@@ -1207,6 +1207,8 @@ do
 	result = daemon({ down, up })
 	assert(result.ok and not engine.menuOpen and played() == "Escape down,Escape up", "Escape closes the menu")
 	engine.menuOpen = true
+	result = daemon({ { type = "click", path = "Hud.Backdrop" } })
+	assert(not result.ok and string.find(result.error, "Hud.Backdrop is covered by the Roblox menu; `inp dismiss` closes it", 1, true), result.error)
 	result = daemon({ { type = "dismiss" }, (press("E")) })
 	assert(result.ok and not engine.menuOpen and played() == "Escape down,Escape up", result.error or played())
 	assert(result.keysObserved.E and table.concat(result.heldKeys, ",") == "E", "a key after the dismissed menu reaches the game")
