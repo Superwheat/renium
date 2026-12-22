@@ -960,23 +960,20 @@ fn log_reconcile_merge_paths(conflict_count: usize, changes: &MergeChanges) {
     }
 }
 
-type BuiltReconcilePushPlan = (
-    ReconcilePushPlan,
-    HashMap<String, Arc<SettingsBytecode>>,
-    Option<PushEditorChangesArgs>,
-);
+type BuiltReconcilePushPlan = (ReconcilePushPlan, HashMap<String, Arc<SettingsBytecode>>);
 
-fn build_reconcile_push_plan(
+pub(super) fn build_reconcile_push_plan(
     context: &BoundContext,
     (editor, studio, merged): (&ProjectSnapshot, &ProjectSnapshot, &ProjectSnapshot),
     changes: &mut MergeChanges,
     link_enforcement: Option<&crate::project::package_links::LinkEnforcement>,
     side_prepared: &mut HashMap<PathBuf, PreparedEditorSettingsChange>,
+    args: &mut PushEditorChangesArgs,
+    writes_saved_fields: Option<&StudioChangeGuard>,
 ) -> Result<BuiltReconcilePushPlan> {
     if changes.studio.is_empty() {
-        return Ok((ReconcilePushPlan::default(), HashMap::new(), None));
+        return Ok((ReconcilePushPlan::default(), HashMap::new()));
     }
-    let args = automation_push_args(context, &json!({ "yes": true }), false)?;
     let mut prepared = prepared_studio_settings_changes(merged, changes)?;
     let mut unprepared = changes
         .studio
@@ -998,7 +995,7 @@ fn build_reconcile_push_plan(
         stores_read =
             match super::push_flow::stores_read_of(ro_untouched, &changes.studio, merged, studio) {
                 StoresRead::ChangedOfBoth
-                    if crate::editor::sync::project_pushes_stores_as_held(&args)? =>
+                    if crate::editor::sync::project_pushes_stores_as_held(args)? =>
                 {
                     StoresRead::ChangedOfBoth
                 }
@@ -1041,13 +1038,17 @@ fn build_reconcile_push_plan(
         &mut prepared,
     )?;
     attach_capture_identities(&mut plan, studio, &prepared)?;
+    if let Some(guard) = writes_saved_fields {
+        args.saved_fields =
+            super::push_flow::collect_saved_field_differences(context, guard, &prepared);
+    }
     let mut prepared_documents = HashMap::with_capacity(prepared.len());
     for (path, change) in prepared {
         let service = settings_service_name(&path, &change.current, &change.previous)?;
         drop_settings_document(change.previous);
         prepared_documents.insert(service, Arc::new(change.current));
     }
-    Ok((plan, prepared_documents, Some(args)))
+    Ok((plan, prepared_documents))
 }
 
 impl Coordinator {
@@ -1581,12 +1582,15 @@ impl Coordinator {
 
         let mut sync_history = None;
         let phase = Instant::now();
-        let (push_plan, prepared_documents, push_args) = build_reconcile_push_plan(
+        let mut args = automation_push_args(context, &json!({ "yes": true }), false)?;
+        let (push_plan, prepared_documents) = build_reconcile_push_plan(
             context,
             (&editor, &studio, &merged),
             &mut changes,
             link_enforcement.as_ref(),
             &mut side_prepared,
+            &mut args,
+            None,
         )?;
         drop(side_prepared);
         log_reconcile_timing("push plan", phase);
@@ -1607,7 +1611,6 @@ impl Coordinator {
             }
         } else {
             let phase = Instant::now();
-            let mut args = push_args.expect("push args");
             sync_history = Some(history::SyncHistory::begin_push(
                 Path::new(&context.root),
                 &bound_context::source_dir(context)?,
@@ -1630,6 +1633,7 @@ impl Coordinator {
                     args,
                     expected_project: Some(&editor),
                     later_edits_follow: true,
+                    kept_stores: HashSet::new(),
                 },
             )?;
             let pending = deferred_fields(&pushed.summary)?;
@@ -2372,6 +2376,7 @@ impl Coordinator {
                 args,
                 expected_project: None,
                 later_edits_follow: false,
+                kept_stores: HashSet::new(),
             },
         )?;
         summary.insert(

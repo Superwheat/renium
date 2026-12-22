@@ -819,7 +819,7 @@ pub(crate) fn align_first_pairing(
                     ConflictKind::Pairing,
                     path,
                     format!(
-                        "{shown} has the same instance identity at different paths: {at}; one side's whole service settles it: `rbx lof`, then `rbx pl -s {service} --replace-local` (Studio's) or `rbx ps -s {service}` (the files'), then `rbx lon`"
+                        "{shown} has the same instance identity at different paths: {at}; one side's whole service settles it: `rbx lof`, then `rbx pl -s {service} --replace-local` (Studio's) or `rbx ps -s {service} --replace-studio` (the files'), then `rbx lon`"
                     ),
                 )
                 .instance(&instance.settings_id, at.clone())

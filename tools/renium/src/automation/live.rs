@@ -27,7 +27,8 @@ use crate::editor::sync::{StudioChangeGuard, StudioChangedBeforePush};
 use crate::project::config;
 use crate::project::package_links::{propagate_shared_links_from, shared_link_sources_touched};
 use crate::snapshot::export::{
-    ExportPurpose, PublishEntryState, PublishedProjectChanges, export_snapshots_with_warm_bridge,
+    ExportPurpose, PublishEntryState, PublishedProjectChanges, PullGuard,
+    export_snapshots_with_warm_bridge,
 };
 use crate::studio::bridge::{BridgeRequestLease, BridgeServer, BridgeTarget};
 use crate::system::LockRecover;
@@ -1680,20 +1681,6 @@ impl Manager {
             .is_some_and(|control| control.delivers_file_edits())
     }
 
-    /// Project-relative files with edits Live Sync has not pushed yet; a pull
-    /// leaves them in place.
-    pub(crate) fn pending_relative_paths(&self, context_id: u64) -> Vec<PathBuf> {
-        self.control(context_id).map_or_else(Vec::new, |control| {
-            control
-                .status
-                .lock_recover()
-                .pending_paths
-                .iter()
-                .map(PathBuf::from)
-                .collect()
-        })
-    }
-
     pub(crate) fn note_pull(&self, context_id: u64) {
         if let Some(control) = self.control(context_id) {
             control.status.lock_recover().pulls += 1;
@@ -1906,11 +1893,30 @@ fn ignored_under(path: &Path, root: &Path) -> bool {
 }
 
 fn relevant(project: &WatchProject, path: &Path) -> bool {
-    project.files.contains(path)
-        || project
-            .roots
+    watched((&project.files, &project.roots), path)
+}
+
+fn watched((files, roots): (&BTreeSet<PathBuf>, &BTreeSet<PathBuf>), path: &Path) -> bool {
+    files.contains(path)
+        || roots
             .iter()
             .any(|root| path == root || path.starts_with(root) && !ignored_under(path, root))
+}
+
+fn unpushed_edits_guard(
+    project: &WatchProject,
+    baseline: &BTreeMap<PathBuf, FileStamp>,
+    unpushed: BTreeSet<PathBuf>,
+) -> PullGuard {
+    let root = project.root.clone();
+    let (files, roots) = (project.files.clone(), project.roots.clone());
+    let baseline = baseline.clone();
+    PullGuard::new(move |relative, state| {
+        let path = root.join(relative);
+        !unpushed.contains(&path)
+            && (!watched((&files, &roots), &path)
+                || published_state_matches(&root, relative, state, baseline.get(&path)))
+    })
 }
 
 #[cfg(windows)]
@@ -2182,7 +2188,7 @@ fn pull_studio_changes(
     bridge: &BridgeServer,
     control: &Control,
     pending_state: Option<Value>,
-    unsynced: &BTreeSet<PathBuf>,
+    guard: &PullGuard,
 ) -> Result<Option<PulledStudioChanges>> {
     let runtime_id = context
         .runtime_id
@@ -2224,13 +2230,7 @@ fn pull_studio_changes(
     bridge.pin_runtime(BridgeTarget::Edit, runtime_id);
     let info = bridge.cached_bridge_info_for_target(BridgeTarget::Edit)?;
     let mut args = automation_pull_args(context, &parameters)?;
-    // File edits Studio has not received yet (pending, or blocked by a failed
-    // push) are not Studio's to overwrite; they stay pending.
-    let root = Path::new(&context.root);
-    args.preserve_paths = unsynced
-        .iter()
-        .filter_map(|path| path.strip_prefix(root).ok().map(Path::to_path_buf))
-        .collect();
+    args.guard = Some(guard.clone());
     let published = export_snapshots_with_warm_bridge(
         args,
         bridge,
@@ -3643,22 +3643,17 @@ impl LiveLoop {
 
     fn pull_studio(&mut self) -> Result<Option<PulledStudioChanges>> {
         let payload = self.studio.pending_payload.take();
-        let unsynced = self
+        let unpushed = self
             .pending
             .iter()
             .chain(self.blocked.keys())
             .cloned()
-            .collect::<BTreeSet<_>>();
-        match pull_studio_changes(
-            &self.context,
-            &self.bridge,
-            &self.control,
-            payload,
-            &unsynced,
-        ) {
+            .collect();
+        let guard = unpushed_edits_guard(&self.project, &self.baseline, unpushed);
+        match pull_studio_changes(&self.context, &self.bridge, &self.control, payload, &guard) {
             Err(error) if automation_failure_ref(&error).0.rt == 1 => {
                 thread::sleep(Duration::from_millis(100));
-                pull_studio_changes(&self.context, &self.bridge, &self.control, None, &unsynced)
+                pull_studio_changes(&self.context, &self.bridge, &self.control, None, &guard)
             }
             result => result,
         }
@@ -4228,6 +4223,41 @@ mod tests {
                 ])
             );
         }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_live_pull_keeps_every_edit_the_worker_has_not_pushed() {
+        let root = crate::tests::support::temp_dir("live-pull-guard");
+        let service = root.join("src/ReplicatedStorage");
+        fs::create_dir_all(&service).unwrap();
+        for name in ["Synced.luau", "Queued.luau"] {
+            fs::write(service.join(name), "1").unwrap();
+        }
+        let project = WatchProject {
+            watcher: FileWatcher::new(8).unwrap(),
+            root: root.clone(),
+            roots: BTreeSet::from([root.join("src")]),
+            files: BTreeSet::new(),
+            full_push: BTreeSet::new(),
+        };
+        let queued = BTreeSet::from([service.join("Queued.luau")]);
+        let guard = unpushed_edits_guard(&project, &scan(&project).unwrap(), queued);
+        let synced = |name: &str, text: Option<&str>| {
+            let state =
+                text.map(|text| crate::snapshot::export::file_publish_state(text.as_bytes()));
+            guard.synced(
+                &Path::new("src/ReplicatedStorage").join(name),
+                state.as_ref(),
+            )
+        };
+        assert!(synced("Synced.luau", Some("1")));
+        assert!(!synced("Synced.luau", Some("2")));
+        assert!(!synced("Synced.luau", None));
+        assert!(!synced("New.luau", Some("1")));
+        assert!(synced("New.luau", None));
+        assert!(!synced("Queued.luau", Some("1")));
+        assert!(guard.synced(Path::new("sourcemap.json"), None));
         fs::remove_dir_all(root).unwrap();
     }
 

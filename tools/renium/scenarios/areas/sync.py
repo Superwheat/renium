@@ -143,23 +143,35 @@ def ps_upsert_keeps_studio_only_instances(ctx: Context):
     ctx.expect(ctx.luau('return workspace:FindFirstChild("Only") ~= nil') is True, "Studio-only Part kept by -u")
 
 
-def ps_service_store_removes_studio_only_instances(ctx: Context):
-    """SYNC-008: a service store push without -u reconciles the service, removing Studio-only content."""
+def ps_service_store_sends_edits_or_replaces_the_service(ctx: Context):
+    """SYNC-008: a service store push sends the store's edits and removals and leaves Studio-only content alone;
+    with --replace-studio it removes that too."""
     ctx.open_studio()
     _studio_edit(ctx, 'Instance.new("Part", workspace).Name = "Only"')
     ctx.rbx("bs", "Workspace", "-i", "editor:2", "-p", "Anchored", "--bool", "true")
-    ctx.rbx("ps", WORKSPACE, "--yes", timeout=120)
+    ctx.rbx("rm", "Workspace", "-i", "Props.Sign", timeout=60)
+    sent = ctx.rbx("ps", WORKSPACE, "--yes", timeout=120)
+    ctx.expect_in("Studio has changes of its own in Workspace", str(sent.get("note")), "the push names what it left alone")
     ctx.expect(ctx.luau("return workspace.Props.Crate.Anchored") is True, "Crate anchored")
-    ctx.expect(ctx.luau('return workspace:FindFirstChild("Only") == nil') is True, "Studio-only Part removed by the store push")
+    ctx.expect(ctx.luau('return workspace.Props:FindFirstChild("Sign") == nil') is True, "Sign removed as in the files")
+    ctx.expect(ctx.luau('return workspace:FindFirstChild("Only") ~= nil') is True, "Studio-only Part kept by the store push")
+    ctx.rbx("ps", WORKSPACE, "--yes", "--replace-studio", timeout=120)
+    ctx.expect(ctx.luau('return workspace:FindFirstChild("Only") == nil') is True, "Studio-only Part removed by --replace-studio")
 
 
-def ps_unfiltered_is_whole_place_and_cached(ctx: Context):
-    """SYNC-009: an unfiltered ps replaces the whole place; a repeat reports unchanged."""
+def ps_unfiltered_sends_edits_or_replaces_studio(ctx: Context):
+    """SYNC-009: an unfiltered ps sends the file edits and leaves Studio's own content alone; --replace-studio
+    makes Studio hold exactly the files, and a repeat reports unchanged."""
     ctx.open_studio()
     _studio_edit(ctx, 'Instance.new("Part", workspace).Name = "Only"')
-    first = ctx.rbx("ps", "--yes", timeout=180)
+    ctx.write(MAIN, 'print("main")\nreturn 9\n')
+    sent = ctx.rbx("ps", "--yes", timeout=180)
+    ctx.expect_in("Studio has changes of its own in Workspace", str(sent.get("note")), "the push names what it left alone")
+    ctx.expect_in("return 9", _source(ctx, "game.ServerScriptService.Main"), "Main in Studio")
+    ctx.expect(ctx.luau('return workspace:FindFirstChild("Only") ~= nil') is True, "Studio-only Part kept by a plain push")
+    first = ctx.rbx("ps", "--yes", "--replace-studio", timeout=180)
     ctx.expect(first.get("historyId") or first.get("unchanged") is not True, f"first full push: {first.json}")
-    ctx.expect(ctx.luau('return workspace:FindFirstChild("Only") == nil') is True, "Studio-only Part removed by the full push")
+    ctx.expect(ctx.luau('return workspace:FindFirstChild("Only") == nil') is True, "Studio-only Part removed by --replace-studio")
     second = ctx.rbx("ps", "--yes", timeout=180)
     ctx.expect(second.get("unchanged") is True, f"second full push must be unchanged: {second.json}")
 
@@ -171,7 +183,7 @@ def ps_unfiltered_cache_invalidated_by_studio_edit(ctx: Context):
     second = ctx.rbx("ps", "--yes", timeout=180)
     ctx.expect(second.get("unchanged") is True, f"second full push must be unchanged: {second.json}")
     _studio_edit(ctx, "workspace.Props.Crate.Anchored = not workspace.Props.Crate.Anchored")
-    third = ctx.rbx("ps", "--yes", timeout=180)
+    third = ctx.rbx("ps", "--yes", "--replace-studio", timeout=180)
     ctx.expect(third.get("unchanged") is not True, f"push after a Studio edit must not be cached: {third.json}")
     stored = ctx.rbx("bg", "Workspace", "-i", "editor:2", "Anchored")
     ctx.expect(ctx.luau("return workspace.Props.Crate.Anchored") == bool(stored.json), f"Crate back to the stored value {stored.json}")
@@ -473,8 +485,8 @@ SCENARIOS = [
     Scenario("SYNC-005", "ps -i on a Model widens to its subtree", "small", ps_target_id_widens_model_subtree),
     Scenario("SYNC-006", "ps -i on a new script carries its stored children", "small", ps_target_id_on_script_does_not_widen),
     Scenario("SYNC-007", "ps -u keeps Studio-only instances", "small", ps_upsert_keeps_studio_only_instances),
-    Scenario("SYNC-008", "ps service store removes Studio-only instances", "small", ps_service_store_removes_studio_only_instances),
-    Scenario("SYNC-009", "ps unfiltered replaces the place and caches", "small", ps_unfiltered_is_whole_place_and_cached),
+    Scenario("SYNC-008", "ps service store sends edits, --replace-studio replaces the service", "small", ps_service_store_sends_edits_or_replaces_the_service),
+    Scenario("SYNC-009", "ps unfiltered sends edits, --replace-studio replaces the place", "small", ps_unfiltered_sends_edits_or_replaces_studio),
     Scenario("SYNC-010", "ps unfiltered cache invalidated by a Studio edit", "small", ps_unfiltered_cache_invalidated_by_studio_edit),
     Scenario("SYNC-011", "ps store path touches only its service", "small", ps_store_path_touches_only_its_service),
     Scenario("SYNC-013", "ps with Live Sync running advances the baseline", "small", ps_with_live_sync_advances_the_baseline),

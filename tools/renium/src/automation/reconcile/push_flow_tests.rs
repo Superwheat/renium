@@ -353,13 +353,15 @@ impl Fixture {
     }
 
     fn push_args(&self) -> PushEditorChangesArgs {
-        PushEditorChangesArgs::new(
+        let mut args = PushEditorChangesArgs::new(
             crate::cli::ProjectSourceArgs {
                 project_root: self.context.root.clone().into(),
                 src_root: "src".into(),
             },
             crate::cli::BridgeConnectionArgs::local(0.1),
-        )
+        );
+        args.replace_studio = true;
+        args
     }
 
     /// A push whose caller takes an early reply where `answers_early`.
@@ -437,8 +439,8 @@ fn pull_protection_tracks_the_latest_sync_of_each_path() -> Result<()> {
     let service = PathBuf::from("src/ReplicatedStorage");
     let file = service.join("New.luau");
     let store = PathBuf::from("instances/ReplicatedStorage.renium");
-    let guard = || pull_guard(context, bridge, false);
-    assert!(guard()?.files.scopes.is_empty());
+    let synced = || synced_files(context, bridge);
+    assert!(synced()?.hashes.is_empty());
     let paths = vec![service.clone(), store.clone()];
     remember_pushed(context, bridge, &paths, &fixture.desired)?;
     bridge.verified_full_pushes.lock_recover().insert(
@@ -456,7 +458,7 @@ fn pull_protection_tracks_the_latest_sync_of_each_path() -> Result<()> {
             relay: None,
         },
     );
-    guard()?.remember(
+    synced()?.remember(
         &[service],
         &[],
         &BTreeMap::from([(file.clone(), file_publish_state(b"new"))]),
@@ -471,17 +473,24 @@ fn pull_protection_tracks_the_latest_sync_of_each_path() -> Result<()> {
         &snapshot(b"manual"),
     )?;
     assert_eq!(
-        guard()?.files.hashes[&store],
+        synced()?.hashes[&store],
         crate::system::files::sha256_hex(b"manual")
     );
     let mut live = StoredSnapshot::write(root, &key, &fixture.desired)?;
     live.replace_scopes(root, &key, std::slice::from_ref(&store), &snapshot(b"live"))?;
+    remember_sent(
+        context,
+        bridge,
+        std::slice::from_ref(&store),
+        std::slice::from_ref(&store),
+        &snapshot(b"unsent"),
+    )?;
     assert_eq!(
-        guard()?.files.hashes[&store],
+        synced()?.hashes[&store],
         crate::system::files::sha256_hex(b"live")
     );
     assert_eq!(
-        guard()?.files.hashes[&file],
+        synced()?.hashes[&file],
         crate::system::files::sha256_hex(b"new")
     );
     Ok(())
@@ -3191,6 +3200,156 @@ fn bare_push_uses_the_unchanged_store_for_script_edits() -> Result<()> {
         fixture.push_args(),
     )?;
     assert_eq!(response["heldForReview"], true);
+    Ok(())
+}
+
+#[test]
+fn a_plain_push_sends_the_file_edits_and_leaves_studios_own_changes_alone() -> Result<()> {
+    use crate::tests::support::settings_instance;
+
+    type Rows<'a> = &'a [(&'a str, &'a str)];
+    #[derive(Clone, Copy)]
+    struct Case<'a> {
+        synced: Option<Rows<'a>>,
+        files: Option<Rows<'a>>,
+        studio: Rows<'a>,
+        edits_a_script: bool,
+        deletes: &'a [&'a str],
+        unsettled: bool,
+    }
+    let store = PathBuf::from("instances/ReplicatedStorage.renium");
+    let mine = PathBuf::from("src/ReplicatedStorage/Mine.luau");
+    let theirs = PathBuf::from("src/ReplicatedStorage/Theirs.luau");
+    let document = |instances: &[(&str, &str)]| {
+        let root = settings_instance("root", "ReplicatedStorage", "ReplicatedStorage", None);
+        encode_settings_bytecode(&SettingsBytecode {
+            version: SETTINGS_BINARY_VERSION,
+            instances: std::iter::once(root)
+                .chain(
+                    instances
+                        .iter()
+                        .map(|(name, class)| settings_instance(*name, *name, *class, Some(0))),
+                )
+                .collect(),
+        })
+    };
+    let (kept, removed) = (("Kept", "Folder"), ("Removed", "Folder"));
+    let module = ("Theirs", "ModuleScript");
+    let both: Rows = &[kept, removed];
+    let studio: Rows = &[kept, removed, module];
+    let another_class: Rows = &[("Kept", "Model"), removed, module];
+    let first = Case {
+        synced: Some(both),
+        files: Some(&both[..1]),
+        studio,
+        edits_a_script: true,
+        deletes: &["Removed"],
+        unsettled: false,
+    };
+    let cases = [
+        first,
+        Case {
+            synced: None,
+            deletes: &[],
+            ..first
+        },
+        Case {
+            synced: None,
+            files: None,
+            deletes: &[],
+            ..first
+        },
+        Case {
+            synced: None,
+            studio: another_class,
+            deletes: &[],
+            unsettled: true,
+            ..first
+        },
+        Case {
+            files: Some(both),
+            edits_a_script: false,
+            deletes: &[],
+            ..first
+        },
+    ];
+    for (index, case) in cases.into_iter().enumerate() {
+        let fixture = Fixture::new()?;
+        let context = &fixture.context;
+        let bridge = fixture.bridge.as_ref().unwrap();
+        let root = Path::new(&context.root);
+        let scopes = [PathBuf::from("src"), PathBuf::from("instances")];
+        let write = |path: &Path, content: &[u8]| {
+            crate::system::files::atomic_write_file(&root.join(path), content)
+        };
+        if let Some(rows) = case.synced {
+            write(&store, &document(rows)?)?;
+            remember_pushed(context, bridge, &scopes, &capture_snapshot(root, &scopes)?)?;
+        }
+        match case.files {
+            Some(rows) => write(&store, &document(rows)?)?,
+            None => remove_path(&root.join(&store))?,
+        }
+        let mut held = capture_snapshot(root, &scopes)?;
+        held.entries
+            .insert(store.clone(), SnapshotEntry::File(document(case.studio)?));
+        held.entries
+            .insert(theirs.clone(), SnapshotEntry::File(b"return 1".to_vec()));
+        replace_capture(held);
+        if case.edits_a_script {
+            write(&mine, b"return 'mine'")?;
+        }
+        let sent = Arc::new(Mutex::new(None));
+        let seen = Arc::clone(&sent);
+        MUTATION.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move |_, input| {
+                let deleted = input
+                    .plan
+                    .instance_deletes
+                    .iter()
+                    .flat_map(|change| &change.instances)
+                    .filter_map(|instance| instance.path_segments.last().cloned())
+                    .collect::<Vec<_>>();
+                *seen.lock().unwrap() = Some((input.plan.changed_paths.clone(), deleted));
+                Ok(StagedPushResult {
+                    generated: ProjectSnapshot::default(),
+                    summary: Map::from_iter([("heldForReview".into(), json!(true))]),
+                })
+            }));
+        });
+        let mut args = fixture.push_args();
+        args.replace_studio = false;
+        let answer = push_project_replacement(
+            context,
+            bridge,
+            std::slice::from_ref(&fixture.service),
+            args,
+        )?;
+        let note = answer["note"].as_str().unwrap();
+        assert!(
+            note.starts_with(
+                "Studio has changes of its own in ReplicatedStorage, which this push left alone. `rbx pl -s ReplicatedStorage`"
+            ),
+            "{index}: {note}"
+        );
+        assert_eq!(
+            note.contains("matched with Studio's version: instances/ReplicatedStorage.renium."),
+            case.unsettled,
+            "{index}: {note}"
+        );
+        let sent = sent.lock().unwrap().take();
+        assert_eq!(sent.is_some(), case.edits_a_script, "{index}");
+        assert_eq!(
+            answer.contains_key("unchanged"),
+            !case.edits_a_script,
+            "{index}"
+        );
+        if let Some((paths, deleted)) = sent {
+            assert!(paths.contains(&mine), "{index}: {paths:?}");
+            assert!(!paths.contains(&theirs), "{index}: {paths:?}");
+            assert_eq!(deleted, case.deletes, "{index}");
+        }
+    }
     Ok(())
 }
 

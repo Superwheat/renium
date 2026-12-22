@@ -781,8 +781,8 @@ def no_review_during_play(ctx: Context):
 
 def first_store_keeps_a_new_script(ctx: Context):
     """DATA-054: a service without a store is pulled by the first command that needs it, and that pull keeps a
-    script file Studio has no script for: `ba --push` adopts it and Studio gets its text. A file Studio does
-    have a script for takes Studio's copy. `rbx ck` without git checks the whole project."""
+    script file that was never synced: `ba --push` adopts it and Studio gets its text. A never synced file Studio
+    does have a script for stays too. `rbx ck` without git checks the whole project."""
     ctx.open_studio()
     ctx.luau("local s = Instance.new('LocalScript') s.Name = 'Known' s.Source = '-- studio' s.Parent = game.StarterGui return true")
     (ctx.root / "instances" / "StarterGui.renium").unlink()
@@ -791,10 +791,10 @@ def first_store_keeps_a_new_script(ctx: Context):
     added = ctx.rbx("ba", "StarterGui", "-n", "Fresh", "-c", "LocalScript", "--push", timeout=120)
     adopted = str(added.get("adoptedSource")).replace("\\", "/")
     ctx.expect(adopted.endswith("src/StarterGui/Fresh.client.luau"), f"ba adopts the kept file: {added.json}")
-    ctx.expect_in("kept 1 script file", added.stderr, "the pull says what it kept")
+    ctx.expect_in("kept 2 local file(s)", added.stderr, "the pull says what it kept")
     ctx.expect(ctx.read("src/StarterGui/Fresh.client.luau") == "print('fresh')\n", "the new script file keeps its text")
     ctx.expect(ctx.luau("return game.StarterGui.Fresh.Source") == "print('fresh')\n", "Studio has the new script's text")
-    ctx.expect(ctx.read("src/StarterGui/Known.client.luau").strip() == "-- studio", "a script Studio has takes Studio's copy")
+    ctx.expect(ctx.read("src/StarterGui/Known.client.luau") == "print('local')\n", "a script Studio also has keeps its local text")
     checked = ctx.rbx("ck", timeout=60)
     ctx.expect(checked.ok and "checked every script" in str(checked.get("note")), f"ck without git: {checked.json}")
 

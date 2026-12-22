@@ -5307,8 +5307,6 @@ pub(super) fn release_settings_file_locks(locks: Vec<SettingsFileLock>) {
 /// it, so the first `bs`, `tr`, `in` or batch op on a service goes on instead
 /// of stopping at "pull from Studio". Only a daemon that is already running is
 /// asked; any failure leaves the usual missing-store error to the caller.
-/// A script file under the service that Studio lacks or has with other text
-/// stays.
 pub(crate) fn pull_missing_service_store(settings_file: &Path) {
     if settings_file.exists() || !crate::daemon::can_ask_daemon(false) {
         return;
@@ -5331,7 +5329,6 @@ pub(crate) fn pull_missing_service_store(settings_file: &Path) {
         "services": service,
         "bridgeWaitSeconds": 1.0,
         "exportAllProperties": false,
-        "keepLocalOnlyScripts": true,
     });
     match crate::daemon::daemon_control_request(
         crate::automation::op::PULL,
@@ -5340,14 +5337,12 @@ pub(crate) fn pull_missing_service_store(settings_file: &Path) {
         false,
     ) {
         Ok(result) if settings_file.exists() => {
-            let kept = result["keptFiles"].as_array().map_or(0, Vec::len);
-            if kept == 0 {
-                eprintln!("[renium] {service} had no store; pulled it from Studio first");
-            } else {
-                eprintln!(
-                    "[renium] {service} had no store; pulled it from Studio first and kept {kept} script file(s) that Studio lacks or has with other text"
-                );
-            }
+            let kept = result["keptFileCount"]
+                .as_u64()
+                .map_or_else(String::new, |kept| {
+                    format!(" and kept {kept} local file(s) it has not synced")
+                });
+            eprintln!("[renium] {service} had no store; pulled it from Studio first{kept}");
         }
         Ok(_) => {}
         Err(error) => {

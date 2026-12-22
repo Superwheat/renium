@@ -3295,7 +3295,7 @@ pub(crate) struct ImportPlaceArgs {
 pub(super) struct PullArgs {
     #[arg(
         long,
-        help = "Replace even local edits and deletions in the selected services with Studio's copy"
+        help = "Replace even local edits, new files and deletions in the selected services with Studio's copy"
     )]
     pub(crate) replace_local: bool,
     #[arg(skip)]
@@ -3334,13 +3334,6 @@ pub(super) struct PullArgs {
     pub(super) export_all_properties: bool,
     #[arg(help = "Hide timing output", short, long)]
     pub(super) quiet_timings: bool,
-    /// Project paths whose unsynced edits the publish leaves in place.
-    #[arg(skip)]
-    pub(crate) preserve_paths: Vec<PathBuf>,
-    /// Leaves in place the script files that Studio lacks or holds with other
-    /// text: the pull that fetches a missing store.
-    #[arg(skip)]
-    pub(crate) keep_local_only_scripts: bool,
     /// The source root whose existing script files decide the names and forms
     /// of the imported scripts, when the import writes somewhere else.
     #[arg(skip)]
@@ -3456,6 +3449,12 @@ pub(super) struct PushEditorChangesArgs {
         long
     )]
     pub(super) slow_import: bool,
+    #[arg(
+        help = "Make Studio hold exactly what the files hold: also undo Studio's own changes and delete content the files never had",
+        long,
+        conflicts_with = "upsert_instances_only"
+    )]
+    pub(crate) replace_studio: bool,
     #[arg(skip)]
     pub(crate) disable_service_reader: bool,
     #[arg(skip)]
@@ -3513,6 +3512,7 @@ impl PushEditorChangesArgs {
             verify: false,
             no_check: false,
             slow_import: false,
+            replace_studio: false,
             disable_service_reader: false,
             mutation_started: None,
             saved_fields: None,

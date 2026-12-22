@@ -202,10 +202,13 @@ fn load_record_drops_a_baseline_whose_packs_are_missing() -> Result<()> {
     let intact = load_record(&context, "pair")?.unwrap();
     assert!(intact.baseline.is_some());
     assert!(intact.studio_checkpoint.is_some());
+    let recorded = || recorded_store(&pull_state_path(&root, "pair"), Path::new("src/A.luau"));
+    assert_eq!(recorded(), Some(b"return 1".to_vec()));
     let packs = root.join(".renium/reconcile/pair/packs");
     for entry in fs::read_dir(&packs)? {
         fs::remove_file(entry?.path())?;
     }
+    assert!(recorded().is_none());
     let healed = load_record(&context, "pair")?.unwrap();
     assert!(healed.baseline.is_none());
     assert!(healed.studio_checkpoint.is_none());
@@ -660,7 +663,11 @@ fn staged_settings_redirect_keeps_concurrent_write_protection() {
                     }],
                     ..Default::default()
                 };
-                let result = redirect_staged_settings_writes(&mut changes, &stage, &root, expected);
+                let redirect = |changes: &mut EditorChangeSet, kept: &[PathBuf]| {
+                    let kept = kept.iter().cloned().collect();
+                    redirect_staged_settings_writes(changes, &stage, &root, expected, &kept)
+                };
+                let result = redirect(&mut changes, &[]);
                 if concurrent_edit {
                     let message = result.err().unwrap().to_string();
                     assert!(message.contains("changed while its Studio update was being prepared"));
@@ -669,6 +676,10 @@ fn staged_settings_redirect_keeps_concurrent_write_protection() {
                     assert!(result.is_ok());
                     assert_eq!(changes.settings_writes[0].expected_hash, hash);
                     assert_eq!(changes.settings_writes[0].path, destination);
+                    changes.settings_writes[0].path = stage.join(relative);
+                    let kept = redirect(&mut changes, &[relative.to_path_buf()]).unwrap();
+                    assert!(changes.settings_writes.is_empty());
+                    assert!(kept.entries.contains_key(relative));
                 }
             }
         }

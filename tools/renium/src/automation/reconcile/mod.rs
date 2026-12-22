@@ -54,7 +54,7 @@ use crate::settings::equivalence::{
     settings_documents_positionally_equivalent, stabilize_settings_reference_ids,
 };
 use crate::snapshot::export::{
-    ExportProjectStage, PublishEntryState, capture_exported_services,
+    ExportProjectStage, PublishEntryState, SyncedFiles, capture_exported_services,
     export_snapshots_with_warm_bridge,
 };
 use crate::snapshot::refs::{remap_record_reference_ids, settings_instance_path, store_service};
@@ -71,6 +71,7 @@ mod conflict;
 mod coordinator;
 #[cfg(test)]
 mod escape_tests;
+mod file_edits;
 mod guards;
 mod identity;
 #[cfg(any(windows, target_os = "macos"))]

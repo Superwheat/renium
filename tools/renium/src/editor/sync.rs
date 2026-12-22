@@ -1841,7 +1841,7 @@ fn name_script_paths(args: &mut PushEditorChangesArgs, invocation_root: &Path) -
             })
         {
             bail!(
-                "`{}` is not a file or a folder, and no script goes by that name; nothing was pushed. A deleted script is pushed by its file name (`rbx ps src/Folder/Old.luau`); `rbx ps` without paths pushes every difference",
+                "`{}` is not a file or a folder, and no script goes by that name; nothing was pushed. A deleted script is pushed by its file name (`rbx ps src/Folder/Old.luau`); `rbx ps` without paths pushes every edit",
                 path.display()
             );
         }
@@ -1955,6 +1955,7 @@ pub(crate) fn push_request_with_reader_setting(
         "verifySources": args.verify_sources,
         "verify": args.verify,
         "slowImport": args.slow_import,
+        "replaceStudio": args.replace_studio,
         "disableServiceReader": args.disable_service_reader || reader_setting.is_some_and(|value| value == "0"),
         "overridePackages": args.override_packages,
         "allowProtectedWrites": !args.no_review,
@@ -2066,8 +2067,8 @@ pub(crate) fn push_editor_changes_with_warm_bridge_guarded(
     )
 }
 
-/// An unreviewed full push removes whatever Studio holds and the files do not,
-/// including newer Team Create work; say so before it happens.
+/// An unreviewed push deletes instances, with `--replace-studio` also newer
+/// Team Create work; say so before it happens.
 fn announce_unreviewed_deletions(args: &PushEditorChangesArgs, changes: &EditorChangeSet) {
     if !args.no_review || args.upsert_instances_only {
         return;
@@ -2084,11 +2085,19 @@ fn announce_unreviewed_deletions(args: &PushEditorChangesArgs, changes: &EditorC
         .filter(|change| change.allow_deletes && change.mode != "deleteInstances")
         .map(|change| change.service.as_str())
         .collect::<BTreeSet<_>>();
+    let (gone, keep) = if args.replace_studio {
+        (
+            "Studio has and the files do not",
+            "leave out --replace-studio",
+        )
+    } else {
+        ("removed from the files", "pass -u")
+    };
     if deletions > 0 {
         log_global(
             3,
             format_args!(
-                "[renium] push deletes {deletions} instance(s) Studio has and the files do not, without review; pass -u to keep them, or pull first"
+                "[renium] push deletes {deletions} instance(s) {gone}, without review; {keep} to keep them"
             ),
         );
     }
@@ -2096,7 +2105,7 @@ fn announce_unreviewed_deletions(args: &PushEditorChangesArgs, changes: &EditorC
         log_global(
             3,
             format_args!(
-                "[renium] push reconciles {} without review and removes whatever Studio holds there that the files do not; pass -u to keep Studio-only instances, or pull first",
+                "[renium] push reconciles {} without review and deletes every instance {gone}; {keep} to keep them",
                 reconciled.into_iter().collect::<Vec<_>>().join(", ")
             ),
         );
