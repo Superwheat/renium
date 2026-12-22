@@ -8,7 +8,9 @@ Report a Renium failure (an internal error, a crash, a sync that lost or mangled
 rbx report -m "what went wrong"
 ```
 
-This writes `.renium/reports/<ID>/` and `<ID>.zip` beside it; the ID looks like `RNM-20261021-AB12CD`. The folder holds `report.md` (your message, environment and sections), `report.json`, `doctor.json`, `studio.json`, the project file, `daemon.log` (last 400 lines), `crashes/*.json` and `transcript.md`: the last `rbx` commands with their output from this project's Codex or Claude Code transcripts (`--since MINUTES`, default 120; `--no-transcript` leaves them out). Values after key, token, password, secret, bearer or authorization words and home paths are masked. The masking is pattern-based and misses anything it does not recognize.
+This writes `.renium/reports/<ID>/` and `<ID>.zip` beside it; the ID looks like `RNM-20261021-AB12CD`.
+The folder holds `report.md` (your message, environment and sections), `report.json`, `doctor.json`, `studio.json`, the project file, `daemon.log` (last 400 lines), `crashes/*.json` and `transcript.md`: the last `rbx` commands with their output from this project's Codex or Claude Code transcripts (`--since MINUTES`, default 120; `--no-transcript` leaves them out).
+Values after key, token, password, secret, bearer or authorization words and home paths are masked. The masking is pattern-based and misses anything it does not recognize.
 
 ## 2. Review
 

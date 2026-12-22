@@ -1,6 +1,7 @@
 # Sync
 
-`rbx pl` brings Studio changes into the files and never overwrites or removes local work it has not synced. `rbx ps` sends file edits to Studio and leaves Studio's own changes alone. Live Sync handles both directions, and it is what a user who says sync or start sync asks for. First connection: `rbx lon` in a new project pulls every service; in a partly pulled one it pulls the services the folder lacks once the files it holds match Studio (a difference there waits as a conflict and nothing is written); a `pi`-imported project pulls once after Studio opens the place; an existing project runs only `rbx lon`.
+`rbx pl` brings Studio changes into the files and never overwrites or removes local work it has not synced. `rbx ps` sends file edits to Studio and leaves Studio's own changes alone. Live Sync handles both directions, and it is what a user who says sync or start sync asks for.
+First connection: `rbx lon` in a new project pulls every service; in a partly pulled one it pulls the services the folder lacks once the files it holds match Studio (a difference there waits as a conflict and nothing is written); a `pi`-imported project pulls once after Studio opens the place; an existing project runs only `rbx lon`.
 
 ```powershell
 rbx pl
@@ -11,7 +12,8 @@ rbx lof
 ```
 
 `ps` pushes files or directories; for store edits pass the store file with `-i ID` per instance (with its subtree), or `-u` to upsert without deleting; deletions need the store file without `-i`.
-A push, `prop` or `del` above `liveSync.changesThreshold` (default 5, 0 = all) applies nothing and fails with `heldForReview` and the change list in `review`; in a batch only reads run after it. Explain the effect in plain language, ask the user and rerun with `--yes` only after approval. Script files named on the `ps` command line apply without the hold if they pass syntax checks. Use `ps -s SERVICE` for a service's store file. Editor and Live Sync reviews also accept `rbx rv apply|skip`. `--no-review` also disables protected writes.
+A push, `prop` or `del` above `liveSync.changesThreshold` (default 5, 0 = all) applies nothing and fails with `heldForReview` and the change list in `review`; in a batch only reads run after it. Explain the effect in plain language, ask the user and rerun with `--yes` only after approval.
+Script files named on the `ps` command line apply without the hold if they pass syntax checks. Use `ps -s SERVICE` for a service's store file. Editor and Live Sync reviews also accept `rbx rv apply|skip`. `--no-review` also disables protected writes.
 Work in the place folder or add `--place <alias|placeId>`.
 If bulk reader discovery fails, keep the same `ps` arguments and add `--slow-import` to allow individual field writes.
 
@@ -19,7 +21,8 @@ If bulk reader discovery fails, keep the same `ps` arguments and add `--slow-imp
 
 Start once for sustained editing. Saved files and Studio edits sync both ways. Unsaved buffers do not sync; file edits during Play wait for Edit mode.
 `lon` returns while the first comparison still runs (`daemon.settled: false`); `rbx lon --wait 120` returns once it has settled, or `rbx lst --wait 120` later.
-In a Team Create place every collaborator's Renium stays connected and pulls, pushes, runs code and plays; one Renium at a time runs Live Sync there, and the others see its edits through Team Create. Where a collaborator's runs, `rbx lon` is refused with their name, user id, how long it has run and their Renium version, and `lst` shows them as `liveSyncHolder`. Tell the user; `rbx lon --take-over` moves Live Sync here and ends the collaborator's, so run it only on the user's word. A Live Sync that was taken over stops with the collaborator named in its error. `olderReniums` names collaborators on a Renium older than 0.7.1, which cannot say whether its Live Sync runs.
+In a Team Create place every collaborator's Renium stays connected and pulls, pushes, runs code and plays; one Renium at a time runs Live Sync there, and the others see its edits through Team Create. Where a collaborator's runs, `rbx lon` is refused with their name, user id, how long it has run and their Renium version, and `lst` shows them as `liveSyncHolder`.
+Tell the user; `rbx lon --take-over` moves Live Sync here and ends the collaborator's, so run it only on the user's word. A Live Sync that was taken over stops with the collaborator named in its error. `olderReniums` names collaborators on a Renium older than 0.7.1, which cannot say whether its Live Sync runs.
 
 Trust successful edits while Live Sync reports no problem. Don't poll, push, reread Studio, or launch Play after every save.
 Use `rbx lst --wait` (10 s, or a number up to 120) only when the next step needs completed sync, after a reported problem, or when asked.
@@ -35,7 +38,10 @@ Live Sync compares each side with their last common Renium state: one-sided chan
 
 A place closed without saving can reopen older than the files: set `rbx cfg set liveSync.initialSyncPriority verify` before `rbx ro`, then read `rbx lst --details`.
 
-`rbx lon`/`rbx lst` list open conflicts as records: `id`, `kind`, `path`, `instance`, `field`, values `base` (last sync), `files`, `studio` (scripts: `filesDiff`/`studioDiff`), `absent`, evidence `filesChangedAt`/`studioChanged`. Decide each from its values: `rbx lon --resolve ID=studio|editor`, repeated, all in one run (any conflict left open: nothing applies); `--prefer studio|editor` decides all. Compare both edits to the base and propose a merge for the user to confirm. For example, “In the shop script, Studio added a purchase limit and the file fixes a price. I’d keep both. Apply that?” If both changed the same script, combine the compatible edits in the file before choosing `editor`. `decidable: false` (PackageLink edits, ambiguous pairings): fix by hand. Decisions settle only what both sides changed; one-sided changes go over. Files you cannot account for (older copies, foreign folders): ask, or take Studio's service with `rbx lof`, `rbx pl -s SERVICE --replace-local`, `rbx lon`. That pull removes scripts Studio lacks, and `rbx rev --sync ID` (IDs from `rbx rev --list`) restores them.
+`rbx lon`/`rbx lst` list open conflicts as records: `id`, `kind`, `path`, `instance`, `field`, values `base` (last sync), `files`, `studio` (scripts: `filesDiff`/`studioDiff`), `absent`, evidence `filesChangedAt`/`studioChanged`.
+Decide each from its values: `rbx lon --resolve ID=studio|editor`, repeated, all in one run (any conflict left open: nothing applies); `--prefer studio|editor` decides all. Compare both edits to the base and propose a merge for the user to confirm. For example, “In the shop script, Studio added a purchase limit and the file fixes a price. I’d keep both.
+Apply that?” If both changed the same script, combine the compatible edits in the file before choosing `editor`. `decidable: false` (PackageLink edits, ambiguous pairings): fix by hand. Decisions settle only what both sides changed; one-sided changes go over.
+Files you cannot account for (older copies, foreign folders): ask, or take Studio's service with `rbx lof`, `rbx pl -s SERVICE --replace-local`, `rbx lon`. That pull removes scripts Studio lacks, and `rbx rev --sync ID` (IDs from `rbx rev --list`) restores them.
 
 `rbx cfg set liveSync.initialSyncPriority reconcile|verify`: `reconcile` applies the comparison; `verify` lists paths in `rbx lst --details` as `push:` (files differ) or `pull:` (Studio differs) and holds pushes and pulls (`pushesPaused`) until `rbx lon --prefer studio|editor`; without differences it continues in reconcile. `liveSync.initialConflictPreference`: `none`, `studio`, `editor`.
 
@@ -43,7 +49,8 @@ A place closed without saving can reopen older than the files: set `rbx cfg set 
 
 Without Live Sync, pass files or directories to `ps`; Renium batches them by service.
 For store edits, use returned changed paths and settings IDs (`Service/ID`, since IDs repeat per store) to keep the push scoped.
-`rbx ps` without paths sends every file edit since the last sync; with a store file or `-s SERVICE`, every edit in that service. Studio's own changes and content the files never had stay in Studio, and `note` names their services: `rbx pl -s SERVICE` brings them into the files. A file that could not be matched with Studio's version is not sent; `note` names it with the command for each side. Only `--replace-studio` makes Studio hold exactly what the files hold; it undoes Studio's changes and deletes content the files lack.
+`rbx ps` without paths sends every file edit since the last sync; with a store file or `-s SERVICE`, every edit in that service. Studio's own changes and content the files never had stay in Studio, and `note` names their services: `rbx pl -s SERVICE` brings them into the files.
+A file that could not be matched with Studio's version is not sent; `note` names it with the command for each side. Only `--replace-studio` makes Studio hold exactly what the files hold; it undoes Studio's changes and deletes content the files lack.
 
 Pulls restore read-only `.renium` link mirrors from their saved packages (`readOnlyLinksRestored` lists them; a difference does not tell which copy is newer). Push the link path to apply the package in Studio, or edit the source and run `lk`. Restores are not user edits in Live Sync. `ps --override-packages` bypasses push protection; a later pull restores the package again. See [links](links.md) for stray files.
 
@@ -63,7 +70,9 @@ Pushes into Roblox packages this account does not own are refused. Revert to the
 
 ## Protect local work
 
-`rbx pl -s StarterGui --wait 30` (several services: `-s StarterGui,Workspace` or `-s StarterGui -s Workspace`) checks each script, store and adapter source against its latest pull, push or Live Sync; a place file that `pi` read or `bep -o` wrote counts as a sync once Studio opens it. Local additions, edits, deletions, restored files and files that were never synced stay, listed in `keptFiles`, and `next` gives the `rbx ps` that sends them. When Studio's copy differs too, `conflicts` lists the file and its service stays dirty. `removedPaths` lists synced files that went away because Studio no longer has them. The result shows the first 20 paths in each list and totals in `changedPathCount`, `removedPathCount`, `keptFileCount` and `conflictCount`.
+`rbx pl -s StarterGui --wait 30` (several services: `-s StarterGui,Workspace` or `-s StarterGui -s Workspace`) checks each script, store and adapter source against its latest pull, push or Live Sync; a place file that `pi` read or `bep -o` wrote counts as a sync once Studio opens it.
+Local additions, edits, deletions, restored files and files that were never synced stay, listed in `keptFiles`, and `next` gives the `rbx ps` that sends them. When Studio's copy differs too, `conflicts` lists the file and its service stays dirty. `removedPaths` lists synced files that went away because Studio no longer has them.
+The result shows the first 20 paths in each list and totals in `changedPathCount`, `removedPathCount`, `keptFileCount` and `conflictCount`.
 
 Inspect the differences before choosing a side. Use `rbx ps PATH` to send local edits. To take Studio's copy of the entire selected service, use `rbx pl -s StarterGui --replace-local`. A deleted store file is written again by a plain `rbx pl`. `--wait 30` means `--wait-seconds 30` wherever the command has no other `--wait` option.
 

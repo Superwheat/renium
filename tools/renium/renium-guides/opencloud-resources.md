@@ -55,7 +55,8 @@ Use `oc request` for unlisted endpoints; pipe complex bodies through stdin.
 
 `team members` lists who is in a place's Team Create session now; version-history saves only show who was there then, and neither blocks `rbx publish` from Studio. `team remove-members` does not end a session: it revokes their collaborator access for the whole universe; only run it when the user asks for exactly that.
 
-After an upload, `publish` and `oc place publish` report `live: true` once the version history lists the version as the current published one, which is normally the first check (`--wait-live SECONDS` bounds it on `publish`); a restart right after that result lands on the new version. In `oc place history`, `publishStatus` 1 marks the version players currently get, 2 a published version a later publish replaced, 0 a save; Studio publishes show 0 like saves and only `isPublished` is true for Open Cloud uploads. The `updated` stamp from `oc universe` moves on saves as well as publishes, so it does not mean a publish went live.
+After an upload, `publish` and `oc place publish` report `live: true` once the version history lists the version as the current published one, which is normally the first check (`--wait-live SECONDS` bounds it on `publish`); a restart right after that result lands on the new version.
+In `oc place history`, `publishStatus` 1 marks the version players currently get, 2 a published version a later publish replaced, 0 a save; Studio publishes show 0 like saves and only `isPublished` is true for Open Cloud uploads. The `updated` stamp from `oc universe` moves on saves as well as publishes, so it does not mean a publish went live.
 
 ## Publish while someone else is in the live place
 
@@ -75,4 +76,5 @@ rbx --place LIVE_PLACE_ID publish              # Studio-side publish inside the 
 
 `rbx oc server logs VERSION --active --severity error,warning` reads active jobs. Omit `--active` for the version or give job IDs after VERSION. Multiple jobs return grouped examples with counts and affected jobs. Check coverage, unavailable jobs and truncation (128 jobs per request). Use `--pages N` to limit pages.
 
-Preview first with `rbx oc --key NAME --universe ID universe migrate PLACE_ID... --preview`. With authorization, `rbx oc --key NAME --universe ID universe migrate PLACE_ID... --wait --wait-timeout 120` restarts outdated servers in those places and checks remaining players and versions. Use `rbx oc server forecast` to check later. Publishing never starts this operation. The equivalent direct request for one place is `rbx oc --key NAME --universe ID universe restart -f 'placeIds=[112966546347918]' -f closeAllVersions=false -f bleedOffServers=false`.
+Preview first with `rbx oc --key NAME --universe ID universe migrate PLACE_ID... --preview`. With authorization, `rbx oc --key NAME --universe ID universe migrate PLACE_ID... --wait --wait-timeout 120` restarts outdated servers in those places and checks remaining players and versions. Use `rbx oc server forecast` to check later. Publishing never starts this operation.
+The equivalent direct request for one place is `rbx oc --key NAME --universe ID universe restart -f 'placeIds=[112966546347918]' -f closeAllVersions=false -f bleedOffServers=false`.
