@@ -132,11 +132,11 @@ pub(super) const COMMAND_EXAMPLES: &[(&str, &str)] = &[
     ("co", "Examples:\n  rbx co --player 1 --limit 20"),
     (
         "l",
-        "Examples:\n  rbx l \"return game.PlaceId\"\n\nNote: Edit-mode chunks run in the plugin thread (auto-yielded by Renium's sandbox); yield with task.wait() in long loops.",
+        "Examples:\n  rbx l \"return game.PlaceId\"\n  rbx l --server \"return DataService.get(me).Coins, stand(me, workspace.Lobby.Pad)\"\n\nNames in every Play chunk (also lc, wait and the chunks of play and test); your own locals win:\n  me, p1 to p8                      players, numbered like the clients\n  char(p) root(p) hum(p)            of the living character, after a respawn if need be\n  Name                              the ModuleScript of that name, required\n  stand(who, where)                 put a character on a part, position or player; what happened next\n  change(what, act, seconds)        before, after and the seconds an act took to show\n  till(condition, seconds)          its value once it holds, or false and why not\n  rec(thing, ...) then rec()        record health, values, children, remotes, rec(Module, \"Fn\"); the lines\n  saved(who)                        what the stores hold for a player (with --saves copy)\n\nNote: Edit-mode chunks run in the plugin thread (auto-yielded by Renium's sandbox); yield with task.wait() in long loops.",
     ),
     (
         "lc",
-        "Examples:\n  rbx lc \"return game.PlaceId\" 1\n  rbx lc -f probe.luau 1\n  rbx lc -t 30 --detach probe \"state.n = 0 while true do state.n += 1 task.wait(1) end\" 1\n  rbx lc --collect probe 1 --stop",
+        "Examples:\n  rbx lc \"return hum(me).Health\" 1\n  rbx lc -f probe.luau 1\n  rbx lc -t 30 --detach probe \"state.n = 0 while true do state.n += 1 task.wait(1) end\" 1\n  rbx lc --collect probe 1 --stop",
     ),
     (
         "dev",
@@ -184,7 +184,7 @@ pub(super) const COMMAND_EXAMPLES: &[(&str, &str)] = &[
     ),
     (
         "wait",
-        "Examples:\n  rbx wait \"workspace:GetAttribute('Ready') ~= nil\" -c -t 20\n  rbx wait \"shared.RoundHandler ~= nil\" --result \"shared.RoundHandler:Snapshot()\"",
+        "Examples:\n  rbx wait \"workspace:GetAttribute('Ready') ~= nil\" -c -t 20\n  rbx wait \"DataService.get(me)\" --result \"DataService.get(me).Coins\"",
     ),
     (
         "go",

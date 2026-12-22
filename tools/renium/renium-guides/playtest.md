@@ -24,8 +24,8 @@ rbx play -s --players 2             # local server and two clients
 rbx play -s --players 2 --until 'shared.RoundHandler ~= nil'   # wait for the game to load, then set the state the check needs
 rbx play -s --no-ready                 # return before the players have joined
 rbx play -s --until 'shared.RoundHandler ~= nil' --console 40 --shot --stop-after   # return the console + screenshot, then stop
-rbx play -s --at Workspace.Lobby.Pad --until 'game.Players:GetPlayers()[1]:GetAttribute("Checkpoint") == 1' --console 20 --stop-after   # stand the player on a part first
-rbx play -s --client-until 'game.Players.LocalPlayer.PlayerGui.Main.Shop.Visible' --client-result 'LUAU'   # wait on client 1, then read it
+rbx play -s --at Workspace.Lobby.Pad --until 'me:GetAttribute("Checkpoint") == 1' --console 20 --stop-after   # stand the player on a part first
+rbx play -s --client-until 'me.PlayerGui.Main.Shop.Visible' --client-result 'LUAU'   # wait on client 1, then read it
 rbx play -r                         # restart after a code change (stops, then starts the same way)
 rbx play -s --device "iPhone 16 Pro" --orientation landscape   # start on a device; dev set NAME... switches the running client
 rbx cs --wait 30                    # block until a Studio is connected
@@ -77,6 +77,8 @@ The unchanged game loads its real data, then saves, loads and rejoins as usual, 
 It covers solo and multi-client tests and saves made while Play closes (`BindToClose`). The copy lasts across Play sessions while the same place stays open in that Studio and Renium runs. `play -r` and `test --push` keep the choice of the last start; `--saves real` goes back to the live data.
 A place that is not published or has no API access works the same way with stores that start empty.
 
+`return saved(me)` on the server returns what the stores hold for that player, without naming a store or key.
+
 The result carries `saves`: `separate: true`, `startedFrom` (the real data, an earlier test's copy, or empty stores and why), `changedKeys`, and `refused` when a request was not sent. Do not count a result that needed a refused request as proof.
 
 Play does not start, and names the script and line, when the game uses something without a copy: `MemoryStoreService:GetDistributedCounter`, `QueueService`, `PlayerDataService`, `AssetService:SavePlaceAsync` or `CreatePlaceAsync`, or, with HTTP requests enabled, `PostAsync`, `RequestAsync` or `CreateWebStreamClient`, which can change data on another site. `--block-http` starts a game with such web requests anyway: requests that only read (GET) still work and all others fail.
@@ -94,6 +96,7 @@ See [Network simulation](network.md).
 ## Start from a known state
 
 The default readiness check waits for players. Check profile loading with `--until 'shared.ProfileLoaded == true'`, replicated state with `--client-until 'workspace:GetAttribute("Ready") == true'` or a menu with `rbx inp wait-for Main.Menu 5s`. A server setup chunk can put a test player straight into the scenario. `rbx test --setup 'shared.TestRound = true' --teardown 'shared.TestRound = nil' --server 'return shared.TestRound'` runs setup before assertions.
+Setup and checks use the names of [live Luau](runtime.md): `--setup 'stand(me, workspace.Arena) hum(me).Health = 50'` waits for the character by itself, and `--server 'return DataService.get(me)'` needs no `require`.
 
 Reuse `rbx test --fixture tests/shop.json` for a project-owned fixture like
 

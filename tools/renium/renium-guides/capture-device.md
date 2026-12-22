@@ -81,7 +81,7 @@ Review images stay out of the project too, also for a video you named; `-o IMAGE
 ```powershell
 rbx dev list
 rbx dev set "iPhone 16 Pro"
-rbx dev set "iPhone 7" "Samsung Galaxy A06" "iPad 10th Generation" --shot shop.png --result 'game.Players.LocalPlayer.PlayerGui.Shop.Panel.AbsoluteSize'
+rbx dev set "iPhone 7" "Samsung Galaxy A06" "iPad 10th Generation" --shot shop.png --result 'me.PlayerGui.Shop.Panel.AbsoluteSize'
 rbx dev off
 ```
 
