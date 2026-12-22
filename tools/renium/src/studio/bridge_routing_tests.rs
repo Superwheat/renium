@@ -32,6 +32,25 @@ pub(crate) fn fixture() -> BridgeServer {
     }
 }
 
+#[cfg(windows)]
+#[test]
+fn renium_changes_are_marked_except_overrides_that_new_test_windows_read() {
+    let marked = |role: &str, method: &str, action: &str| {
+        changes_unsaved_setting(role, method, &json!({ "action": action }))
+    };
+    assert!(marked(BRIDGE_ROLE_EDIT, "deviceSimulator", "set"));
+    assert!(!marked(
+        BRIDGE_ROLE_EDIT,
+        "deviceSimulator",
+        "capture-status"
+    ));
+    for method in ["renderQuality", "networkSimulation"] {
+        assert!(marked(BRIDGE_ROLE_PLAY_CLIENT, method, "set"));
+        assert!(!marked(BRIDGE_ROLE_PLAY_CLIENT, method, "show"));
+        assert!(!marked(BRIDGE_ROLE_EDIT, method, "set"));
+    }
+}
+
 #[test]
 fn committed_continuation_survives_client_disconnect_and_keeps_its_gate() {
     let bridge = fixture();

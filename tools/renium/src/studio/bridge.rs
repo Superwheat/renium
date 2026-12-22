@@ -238,6 +238,20 @@ fn bridge_response_timeout(method: &str) -> Duration {
     }
 }
 
+#[cfg(windows)]
+fn changes_unsaved_setting(role: &str, method: &str, params: &Value) -> bool {
+    let unsaved = match method {
+        "deviceSimulator" => true,
+        "networkSimulation" | "renderQuality" => role != BRIDGE_ROLE_EDIT,
+        _ => false,
+    };
+    unsaved
+        && !matches!(
+            params["action"].as_str(),
+            None | Some("show" | "status" | "get" | "list" | "capture-status")
+        )
+}
+
 fn bridge_socket_attempt_timeout(method: &str, params: &Value, remaining: Duration) -> Duration {
     let retry_quickly = matches!(method, "getStudioState" | "startStopPlay")
         || (method == "deviceSimulator"
@@ -669,6 +683,8 @@ impl NativeConnectionPreparation {
         let Some(pid) = connection.studio_pid else {
             return;
         };
+        #[cfg(windows)]
+        thread::spawn(move || crate::studio::native::serializer::keep_layout(pid));
         let runtime = &connection.bridge_info.runtime_id;
         if connection.role != BRIDGE_ROLE_EDIT
             || runtime.is_empty()
@@ -4498,6 +4514,17 @@ impl BridgeServer {
         lease_id: Option<&str>,
     ) -> Result<BridgeResponse> {
         let _profile = crate::app::profile::span(&format!("bridge request {method}"));
+        #[cfg(windows)]
+        let _settings_change = socket
+            .studio_pid
+            .filter(|_| changes_unsaved_setting(&socket.role, method, params))
+            .map(|pid| {
+                let note = move || {
+                    crate::project::workflows::windows_launch::note_settings_change(pid);
+                };
+                note();
+                crate::system::files::OnDrop::new(note)
+            });
         let started = Instant::now();
         let timeout = timeout.unwrap_or_else(|| bridge_response_timeout(method));
         if timeout.is_zero() {

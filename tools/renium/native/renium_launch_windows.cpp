@@ -4,7 +4,7 @@
 #include <cstdio>
 #include <cwchar>
 
-#pragma comment(lib, "advapi32.lib")
+#include "renium_layout_windows.h"
 
 static DWORD rootPid = 0;
 static wchar_t tracePath[32768] = {};
@@ -530,6 +530,15 @@ static LRESULT CALLBACK launchWindowProc(
     return DefSubclassProc(window, message, wparam, lparam);
 }
 
+static bool pinModule()
+{
+    HMODULE module = nullptr;
+    return GetModuleHandleExW(
+        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+        reinterpret_cast<LPCWSTR>(&launchWindowProc),
+        &module);
+}
+
 static LRESULT handleCbtEvent(int code, WPARAM wparam, LPARAM lparam)
 {
     if (!belongsToLaunch())
@@ -572,11 +581,7 @@ static LRESULT handleCbtEvent(int code, WPARAM wparam, LPARAM lparam)
         if (creation && creation->lpcs && !(creation->lpcs->style & WS_CHILD))
         {
             HWND window = reinterpret_cast<HWND>(wparam);
-            HMODULE module = nullptr;
-            if (GetModuleHandleExW(
-                    GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
-                    reinterpret_cast<LPCWSTR>(&launchWindowProc),
-                    &module))
+            if (pinModule())
             {
                 SetWindowSubclass(window, launchWindowProc, 1, 0);
             }
@@ -655,11 +660,7 @@ static void armCurrentThread()
     localHookInstalled = true;
     const DWORD pid = GetCurrentProcessId();
     ReniumConfigureLaunch(pid);
-    HMODULE self = nullptr;
-    if (GetModuleHandleExW(
-            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
-            reinterpret_cast<LPCWSTR>(&ReniumLaunchHook),
-            &self))
+    if (pinModule())
     {
         SetWindowsHookExW(WH_CBT, ReniumLaunchHook, nullptr, GetCurrentThreadId());
         SetWinEventHook(
@@ -703,6 +704,7 @@ extern "C" __declspec(dllexport) LRESULT CALLBACK ReniumBootstrapCbtHook(
         GetStartupInfoW(&startup);
         restoreEditLayout = (startup.dwFlags & STARTF_USESHOWWINDOW) && startup.wShowWindow == SW_SHOWNA;
         armCurrentThread();
+        renium_layout::install();
         return handleCbtEvent(code, wparam, lparam);
     }
     return CallNextHookEx(nullptr, code, wparam, lparam);
@@ -716,4 +718,24 @@ extern "C" __declspec(dllexport) LRESULT CALLBACK ReniumBootstrapCallWndProc(
     if (code >= 0 && !localHookInstalled)
         armCurrentThread();
     return CallNextHookEx(nullptr, code, wparam, lparam);
+}
+
+extern "C" __declspec(dllexport) LRESULT CALLBACK ReniumKeepLayout(
+    int code,
+    WPARAM wparam,
+    LPARAM lparam)
+{
+    const auto* message = reinterpret_cast<const CWPSTRUCT*>(lparam);
+    if (code >= 0 && message->message == WM_NULL && pinModule())
+        renium_layout::attach(message->hwnd);
+    return CallNextHookEx(nullptr, code, wparam, lparam);
+}
+
+extern "C" __declspec(dllexport) const char* ReniumLayoutNeed(int status)
+{
+    using namespace renium_layout;
+    if (status == kDocksNeed)
+        return "Qtitan::DockPanelManager";
+    const int need = status - kFirstNeed;
+    return need >= 0 && need < ARRAYSIZE(needs) ? needs[need].name : nullptr;
 }

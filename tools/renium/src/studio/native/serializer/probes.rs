@@ -31,10 +31,11 @@ pub(crate) enum NativeOperation {
     Input,
     Gamepad,
     ViewportCapture,
+    LayoutSaving,
 }
 
 impl NativeOperation {
-    pub(crate) const ALL: [Self; 19] = [
+    pub(crate) const ALL: [Self; 20] = [
         Self::Snapshot,
         Self::Capture,
         Self::ServiceReader,
@@ -54,6 +55,7 @@ impl NativeOperation {
         Self::Input,
         Self::Gamepad,
         Self::ViewportCapture,
+        Self::LayoutSaving,
     ];
 
     fn fallback(self) -> &'static str {
@@ -81,6 +83,7 @@ impl NativeOperation {
                 "no virtual gamepad, keys Roblox binds itself or hotbar clicks; other keys and clicks work"
             }
             Self::ViewportCapture => "bridge capture",
+            Self::LayoutSaving => "Studio saves its layout when a window closes normally",
         }
     }
 }

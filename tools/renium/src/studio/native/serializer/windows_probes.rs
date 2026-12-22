@@ -44,6 +44,7 @@ fn check_locators(
         NativeOperation::FpsUnlock => return fps::probe(memory, studio),
         NativeOperation::StudioActions => return action_probe(memory, pid, title, loaded),
         NativeOperation::Gamepad => return gamepad::probe(memory, pid, title, loaded),
+        NativeOperation::LayoutSaving => return layout::probe(pid, studio),
         NativeOperation::Input | NativeOperation::ViewportCapture => {
             let (window, _) = capture_window(pid, title)?;
             return Ok(

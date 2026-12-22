@@ -41,6 +41,8 @@ mod import;
 #[path = "windows_loader.rs"]
 mod loader;
 use image::ImageView;
+#[path = "windows_layout.rs"]
+mod layout;
 #[path = "windows_observation.rs"]
 mod observation;
 #[path = "windows_package_notice.rs"]
@@ -61,6 +63,7 @@ pub(crate) use gamepad::{
     set_gamepad_slot,
 };
 pub(crate) use import::{CREATED_ROW, read_service_payload};
+pub(crate) use layout::keep_layout;
 pub(crate) use observation::{AttributeGuard, begin_attribute_guard, begin_attribute_relay};
 pub(crate) use package_notice::suppress_package_notices;
 pub(crate) use publish_as::prepare_publish_as;
