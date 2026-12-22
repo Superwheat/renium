@@ -774,6 +774,7 @@ pub fn capabilities() -> Result<Value> {
         "protectedPropertyDefaultMode": "ask",
         "pluginResourceLeases": 1,
         "slowImport": true,
+        "separateSaves": true,
         "ops": registry().iter().map(|operation| json!({
             "id": operation.id,
             "name": operation.name,

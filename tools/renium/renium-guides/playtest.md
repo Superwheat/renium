@@ -47,7 +47,23 @@ A start waits up to 60 s until its players exist (`playersReady`, `readySeconds`
 
 `mode: "play"` means ordinary Play; a `note` in the result means a server plus client windows are running. Stop only a session you started or were asked to stop. `play -s`, `status` and `cs` give each runtime's Studio `pid`. File edits during Play can wait for Edit mode; that alone is not a sync failure.
 
-Play runs the game's real server code. With Studio API access enabled, its DataStore writes (currency, inventories, progress) change the signed-in account's live data, so don't spend or alter saved data without asking.
+## Tests that save
+
+Play runs the game's real server code. With Studio API access enabled, its DataStore writes (currency, inventories, progress) change the live game's data. Start every test that earns, spends, buys or saves with `--saves copy`:
+
+```powershell
+rbx test --saves copy --push Shop --until 'shared.ProfileLoaded' --server 'return shared.Buy("Sword")'
+rbx test --saves copy --until 'shared.ProfileLoaded' --server 'return shared.Profile.Items'   # rejoin: the sword is there
+rbx play -s --saves fresh           # start over from the real data
+```
+
+The unchanged game loads its real data, then saves, loads and rejoins as usual, but every write goes to a throwaway copy: data stores with their versions and metadata, ordered data stores and memory stores (which start empty). Don't replace the game's save code with a fake store and don't clean up by hand. It covers solo and multi-client tests and saves made while Play closes (`BindToClose`). The copy lasts across Play sessions while the same place stays open in that Studio and Renium runs. `play -r` and `test --push` keep the choice of the last start; `--saves real` goes back to the live data. A place that is not published or has no API access works the same way with stores that start empty.
+
+The result carries `saves`: `separate: true`, `startedFrom` (the real data, an earlier test's copy, or empty stores and why), `changedKeys`, and `refused` when a request was not sent. Do not count a result that needed a refused request as proof.
+
+Play does not start, and names the script and line, when the game uses something without a copy: `MemoryStoreService:GetDistributedCounter`, `QueueService`, `PlayerDataService`, `AssetService:SavePlaceAsync` or `CreatePlaceAsync`, or, with HTTP requests enabled, `PostAsync`, `RequestAsync` or `CreateWebStreamClient`, which can change data on another site. `--block-http` starts a game with such web requests anyway: requests that only read (GET) still work and all others fail.
+
+Without the Renium daemon the test's saves fail; they never reach the live stores. Studio returns to the real stores 40 seconds after the last such Play closed, so a Play you start by hand before that still uses the copy, and `rbx play -s` with real saves waits for it (`waitedForSavesMs`). Purchases, badges and `MessagingService` messages are not saves and go out as usual. The option needs Studio on Windows; without it, don't spend or alter saved data without asking.
 
 ## Live Luau and consoles
 
@@ -67,6 +83,6 @@ Reuse `rbx test --fixture tests/shop.json` for a project-owned fixture like
 {"ready":"shared.ProfileLoaded == true","setup":"shared.TestMenu = true","teardown":"shared.TestMenu = nil","verify":"return shared.TestMenu == nil"}
 ```
 
-Readiness runs on the Play server. A fixture's `ready`, `--until` and `--client-until` retry expression errors until their deadlines. The timeout includes the last error. `rbx test` runs teardown and verify before it stops the session, including after a failed check. `rbx play -s --fixture FILE` leaves the setup in place for the steps that follow; `rbx play -x --fixture FILE` runs teardown and verify, then stops. Batch cleanup checks the launch ID before running teardown or verify. Verify must return true. Inspect `teardownError` and verify persistent data separately. A fixture cannot roll back DataStore writes automatically. A fixture requires a fresh session.
+Readiness runs on the Play server. A fixture's `ready`, `--until` and `--client-until` retry expression errors until their deadlines. The timeout includes the last error. `rbx test` runs teardown and verify before it stops the session, including after a failed check. `rbx play -s --fixture FILE` leaves the setup in place for the steps that follow; `rbx play -x --fixture FILE` runs teardown and verify, then stops. Batch cleanup checks the launch ID before running teardown or verify. Verify must return true. Inspect `teardownError` and verify persistent data separately. A fixture cannot roll back DataStore writes; `--saves copy` keeps them out of the live game. A fixture requires a fresh session.
 
 `rbx wait --strict EXPR` returns the first exception. A standalone `rbx wait` reports six identical consecutive exceptions early, including with a long polling interval. `--tolerant` allows expected startup errors until the deadline. A false result continues waiting. `inp`, `lc` and `l --server` include new error lines under `stepErrors` when present, starting after the Play report. Use `play -s --console 5 --fields ok` in MCP to select only the verdict. For explicit history run `rbx co --client -p 1 -n 30` or `rbx co --server --level error`.

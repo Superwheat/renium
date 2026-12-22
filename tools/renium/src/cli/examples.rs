@@ -169,7 +169,7 @@ pub(super) const COMMAND_EXAMPLES: &[(&str, &str)] = &[
     ),
     (
         "test",
-        "Examples:\n  rbx test --push Main --until \"shared.Ready\" --server \"return shared.State\" --shot check.png",
+        "Examples:\n  rbx test --push Main --until \"shared.Ready\" --server \"return shared.State\" --shot check.png\n  rbx test --saves copy --server \"return shared.Buy('Sword')\"",
     ),
     ("cs", "Examples:\n  rbx cs"),
     ("rv", "Examples:\n  rbx rv apply"),

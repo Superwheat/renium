@@ -49,6 +49,8 @@ mod package_notice;
 mod properties;
 #[path = "windows_publish_as.rs"]
 mod publish_as;
+#[path = "windows_saves.rs"]
+mod saves;
 #[path = "windows_undo_selection.rs"]
 mod undo_selection;
 pub(crate) use audio::{AudioOutputGate, AudioPacket, AudioSampleFormat, AudioTap};
@@ -63,6 +65,7 @@ pub(crate) use import::{CREATED_ROW, read_service_payload};
 pub(crate) use observation::{AttributeGuard, begin_attribute_guard, begin_attribute_relay};
 pub(crate) use package_notice::suppress_package_notices;
 pub(crate) use publish_as::prepare_publish_as;
+pub(crate) use saves::{restore_saves, separate_saves, separate_saves_port};
 pub(crate) use undo_selection::keep_selection_across_undo;
 #[cfg(test)]
 #[path = "windows_tests.rs"]
@@ -2076,7 +2079,7 @@ pub(crate) fn prepare_context(pid: u32, title: &str) -> Result<()> {
     for operation in NativeOperation::ALL {
         if matches!(
             operation,
-            NativeOperation::FpsUnlock | NativeOperation::Gamepad
+            NativeOperation::FpsUnlock | NativeOperation::Gamepad | NativeOperation::SeparateSaves
         ) {
             continue;
         }

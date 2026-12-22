@@ -28,13 +28,14 @@ pub(crate) enum NativeOperation {
     PublishAs,
     AudioGate,
     FpsUnlock,
+    SeparateSaves,
     Input,
     Gamepad,
     ViewportCapture,
 }
 
 impl NativeOperation {
-    pub(crate) const ALL: [Self; 19] = [
+    pub(crate) const ALL: [Self; 20] = [
         Self::Snapshot,
         Self::Capture,
         Self::ServiceReader,
@@ -51,6 +52,7 @@ impl NativeOperation {
         Self::PublishAs,
         Self::AudioGate,
         Self::FpsUnlock,
+        Self::SeparateSaves,
         Self::Input,
         Self::Gamepad,
         Self::ViewportCapture,
@@ -76,6 +78,7 @@ impl NativeOperation {
             Self::PublishAs => "use Publish to Roblox As in Studio",
             Self::AudioGate => "audible output",
             Self::FpsUnlock => "Studio default frame rate pacing",
+            Self::SeparateSaves => "Play refuses to start with separate saves",
             Self::Input => "bridge input",
             Self::Gamepad => "virtual gamepad unavailable; use keyboard and mouse input",
             Self::ViewportCapture => "bridge capture",

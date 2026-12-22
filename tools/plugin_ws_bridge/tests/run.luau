@@ -58,6 +58,7 @@ require("./path-snapshot-workloads")
 require("./reference-resolution-workloads")
 require("./pushed-identity-workloads")
 require("./imported-subtree-identity-workloads")
+require("./separate-saves-workloads")
 
 local function equal(actual, expected, label)
 	if actual ~= expected then

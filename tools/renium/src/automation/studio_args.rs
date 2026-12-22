@@ -1,13 +1,14 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
+use serde::Deserialize;
 use serde_json::{Map, Value};
 
 use super::op;
 use crate::cli::{
     BridgeConnectionArgs, EditorReviewDecisionArgs, ExecuteLuauArgs, GotoArgs,
-    PluginConsoleOutputArgs, PressArgs, ShotArgs, StartStopPlayArgs, StudioChangeStateArgs,
-    StudioDeviceArgs, TypeArgs, UiArgs, WaitUntilArgs,
+    PluginConsoleOutputArgs, PressArgs, SavesMode, ShotArgs, StartStopPlayArgs,
+    StudioChangeStateArgs, StudioDeviceArgs, TypeArgs, UiArgs, WaitUntilArgs,
 };
 
 fn object(parameters: &Value) -> Result<&Map<String, Value>> {
@@ -197,6 +198,12 @@ pub(super) fn play(operation: u16, parameters: &Value) -> Result<StartStopPlayAr
         add_players,
         leave,
         mode: string(object, "mode"),
+        saves: object
+            .get("saves")
+            .map(Option::<SavesMode>::deserialize)
+            .transpose()?
+            .flatten(),
+        block_http: boolean(object, "blockHttp")?,
         until: None,
         client_until: None,
         until_console: None,
@@ -375,4 +382,24 @@ pub(super) fn review(parameters: &Value) -> Result<EditorReviewDecisionArgs> {
         review_id: string(object, "reviewId"),
         bridge: bridge(object)?,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn play_receives_the_saves_it_was_started_with() {
+        for (sent, received) in [
+            (json!({"saves": SavesMode::Fresh}), Some(SavesMode::Fresh)),
+            (json!({"saves": null}), None),
+            (json!({}), None),
+        ] {
+            assert_eq!(play(op::PLAY_START, &sent).unwrap().saves, received);
+        }
+        assert!(play(op::PLAY_START, &json!({"saves": "cpoy"})).is_err());
+        let blocked = json!({"saves": "copy", "blockHttp": true});
+        assert!(play(op::PLAY_START, &blocked).unwrap().block_http);
+    }
 }

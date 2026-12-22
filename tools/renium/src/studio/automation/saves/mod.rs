@@ -1,0 +1,738 @@
+mod copy;
+mod http;
+mod memory;
+
+use std::collections::{BTreeSet, HashMap};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock, Weak};
+
+use super::studio_login::StudioLogin;
+use super::*;
+use crate::app::update::process_start_identity;
+use crate::automation::authorization::random_id;
+use crate::studio::native::serializer::{restore_saves, separate_saves, separate_saves_port};
+use crate::system::LockRecover;
+use copy::{NumberKey, Object, ObjectKey, Real, Reply, Stores, Version};
+use http::{Answer, Request};
+
+const CLOSING_TIME: Duration = process_exit::STOP_TIMEOUT;
+const REQUEST_REST: Duration = Duration::from_secs(5);
+const WATCH_INTERVAL: Duration = Duration::from_secs(2);
+const SHOWN_REFUSALS: usize = 20;
+const LOST_COPY: &str = "nothing: the copy ended with an earlier Renium daemon";
+const NOT_SEPARATE: &str = "Play did not start, because its saves cannot be kept separate";
+const FIND_USES: &str = include_str!("uses.luau");
+const PROBE: &str = r#"
+local DataStoreService = game:GetService("DataStoreService")
+local function try(read)
+    local ok, message = pcall(read)
+    return if ok then "" else tostring(message)
+end
+return {
+    try(function() DataStoreService:GetDataStore(NAME):GetAsync(NAME) end),
+    try(function() DataStoreService:GetOrderedDataStore(NAME):GetAsync(NAME) end),
+    try(function() game:GetService("MemoryStoreService"):GetHashMap(NAME):GetAsync(NAME) end),
+}
+"#;
+const READ_OBJECT: &str = r#"
+local http = game:GetService("HttpService")
+local stores = game:GetService("DataStoreService")
+local store = if NAME == "" then stores:GetGlobalDataStore() else stores:GetDataStore(NAME, SCOPE)
+local options = Instance.new("DataStoreGetOptions")
+options.UseCache = false
+local value, info = store:GetAsync(KEY, options)
+if value == nil or info == nil then return "" end
+local users, attributes = info:GetUserIds(), info:GetMetadata()
+return http:JSONEncode({
+    body = http:JSONEncode(value),
+    version = info.Version,
+    created = info.CreatedTime,
+    updated = info.UpdatedTime,
+    users = if next(users) == nil then "" else http:JSONEncode(users),
+    attributes = if next(attributes) == nil then "" else http:JSONEncode(attributes),
+})
+"#;
+const READ_NUMBER: &str = r#"
+local value = game:GetService("DataStoreService"):GetOrderedDataStore(NAME, SCOPE):GetAsync(KEY)
+return if value == nil then "" else string.format("%d", value)
+"#;
+
+static BRIDGE: OnceLock<Weak<BridgeServer>> = OnceLock::new();
+static SESSIONS: LazyLock<Mutex<HashMap<u32, Arc<Session>>>> = LazyLock::new(Default::default);
+static SWITCH: Mutex<()> = Mutex::new(());
+
+struct Session {
+    pid: u32,
+    process: Option<String>,
+    place: (String, Option<i64>),
+    port: u16,
+    token: String,
+    copy: Stores,
+    activity: Mutex<Activity>,
+}
+
+#[derive(Default)]
+struct Activity {
+    started_from: String,
+    unreadable: Option<String>,
+    uncovered: Option<String>,
+    refused: BTreeSet<String>,
+    probe: Option<(String, Vec<String>)>,
+    holds: usize,
+    starts: usize,
+    open_requests: usize,
+    last_request: Option<Instant>,
+    last_play: Option<Instant>,
+    watched: bool,
+}
+
+impl Activity {
+    fn refuse(&mut self, what: String) {
+        if self.refused.len() < SHOWN_REFUSALS {
+            self.refused.insert(what);
+        }
+    }
+}
+
+pub(crate) fn connect(bridge: &Arc<BridgeServer>) {
+    let _ = BRIDGE.set(Arc::downgrade(bridge));
+}
+
+fn connected_bridge() -> Result<Arc<BridgeServer>> {
+    BRIDGE
+        .get()
+        .and_then(Weak::upgrade)
+        .context("The Renium daemon is not running")
+}
+
+fn is_redirected(pid: u32) -> bool {
+    separate_saves_port(pid).is_ok_and(|port| port.is_some())
+}
+
+pub(super) fn is_separate(bridge: &BridgeServer, edit_runtime: &str) -> bool {
+    bridge
+        .studio_pid_for_runtime(BridgeTarget::Edit, edit_runtime)
+        .is_ok_and(is_redirected)
+}
+
+pub(super) fn ensure_running(
+    bridge: &BridgeServer,
+    edit_runtime: &str,
+    mode: SavesMode,
+) -> Result<()> {
+    match mode {
+        SavesMode::Copy if !is_separate(bridge, edit_runtime) => bail!(
+            "Play is already running with the real saves; rbx play -r --saves copy starts it again with separate ones"
+        ),
+        SavesMode::Fresh => bail!(
+            "Play is already running; rbx play -r --saves fresh starts it again from the real saves"
+        ),
+        SavesMode::Copy | SavesMode::Real => Ok(()),
+    }
+}
+
+pub(super) fn report(bridge: &BridgeServer) -> Option<Value> {
+    let edit = bridge
+        .runtime_pin_for_selector(BridgeTarget::Edit, None)
+        .ok()?;
+    let pid = bridge
+        .studio_pid_for_runtime(BridgeTarget::Edit, &edit.runtime_id)
+        .ok()?;
+    let session = SESSIONS.lock_recover().get(&pid).cloned()?;
+    let activity = session.activity.lock_recover();
+    activity.watched.then(|| {
+        let mut report = json!({
+            "separate": true,
+            "startedFrom": activity.started_from,
+            "changedKeys": session.copy.changed(),
+        });
+        if !activity.refused.is_empty() {
+            report["refused"] = json!(activity.refused);
+        }
+        report
+    })
+}
+
+pub(super) struct Hold(Option<Arc<Session>>);
+
+impl Drop for Hold {
+    fn drop(&mut self) {
+        if let Some(session) = &self.0 {
+            session.activity.lock_recover().holds -= 1;
+        }
+    }
+}
+
+impl Hold {
+    pub(super) fn confirm(&self, bridge: &BridgeServer, edit_runtime: &str) -> Result<()> {
+        let Some(session) = &self.0 else {
+            return Ok(());
+        };
+        let uncovered = {
+            let mut activity = session.activity.lock_recover();
+            activity.last_play = Some(Instant::now());
+            activity.uncovered.take()
+        };
+        if let Some(reason) = uncovered {
+            bail!(
+                "A test process was not started, because its saves could not be kept separate: {reason}"
+            );
+        }
+        let mut processes = separate_play_processes(bridge, edit_runtime);
+        processes.push(session.pid);
+        for pid in processes {
+            anyhow::ensure!(
+                separate_saves_port(pid)? == Some(session.port),
+                "Test process {pid} did not keep its saves separate"
+            );
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn prepare(
+    bridge: &BridgeServer,
+    edit_runtime: &str,
+    saves: Saves,
+    wait: PollWait<'_>,
+) -> Result<Hold> {
+    let pid = bridge.studio_pid_for_runtime(BridgeTarget::Edit, edit_runtime);
+    if saves.mode == SavesMode::Real {
+        if let Ok(pid) = pid {
+            wait_for_real_saves(pid, wait)?;
+        }
+        return Ok(Hold(None));
+    }
+    let pid = pid?;
+    let info = bridge.cached_bridge_info_for_runtime(BridgeTarget::Edit, edit_runtime)?;
+    let published = [info.place_id, info.game_id]
+        .iter()
+        .all(|id| id.is_some_and(|id| id != 0));
+    refuse_uses(&run_in_edit(bridge, pid, FIND_USES)?, saves.block_http).context(NOT_SEPARATE)?;
+    let hold = {
+        let _switch = SWITCH.lock_recover();
+        let session = session(
+            pid,
+            (info.place_name, info.game_id),
+            server_port()?,
+            saves.mode == SavesMode::Fresh,
+        )?;
+        {
+            let mut activity = session.activity.lock_recover();
+            activity.holds += 1;
+            activity.starts += 1;
+        }
+        let hold = Hold(Some(Arc::clone(&session)));
+        session.watch();
+        separate_saves(pid, session.port, &session.token).context(NOT_SEPARATE)?;
+        hold
+    };
+    if let Some(session) = &hold.0 {
+        session.prove(bridge, published).context(NOT_SEPARATE)?;
+    }
+    Ok(hold)
+}
+
+fn refuse_uses(found: &Value, block_http: bool) -> Result<()> {
+    let [stores, web] = [0_usize, 1].map(|index| {
+        found[index]
+            .as_str()
+            .unwrap_or("the scripts are not readable")
+    });
+    anyhow::ensure!(stores.is_empty(), "{stores}");
+    anyhow::ensure!(
+        web.is_empty() || block_http,
+        "{web}. These can change data on other sites; add --block-http to start with such requests failing"
+    );
+    Ok(())
+}
+
+fn run_in_edit(bridge: &BridgeServer, pid: u32, code: &str) -> Result<Value> {
+    let edit = bridge.runtime_id_for_studio_pid(BridgeTarget::Edit, pid)?;
+    let result = bridge.call_for_runtime_with_timeout(
+        "executeLuau",
+        luau_request(code, "ReniumSaves", BridgeTarget::Edit, 25.0)?,
+        BridgeTarget::Edit,
+        &edit,
+        Some(Duration::from_secs(27)),
+    )?;
+    ensure_luau_api_ok(&result)?;
+    result["results"]
+        .get(0)
+        .cloned()
+        .context("Studio gave no result")
+}
+
+fn wait_for_real_saves(pid: u32, wait: PollWait<'_>) -> Result<()> {
+    let deadline = Instant::now() + CLOSING_TIME + Duration::from_secs(20);
+    while is_redirected(pid) {
+        adopt(pid)?;
+        anyhow::ensure!(
+            Instant::now() < deadline,
+            "Studio still keeps its saves separate; reopen it to play with real saves"
+        );
+        wait(Duration::from_millis(250));
+    }
+    Ok(())
+}
+
+pub(crate) fn adopt(pid: u32) -> Result<()> {
+    let _switch = SWITCH.lock_recover();
+    if SESSIONS.lock_recover().contains_key(&pid) {
+        return Ok(());
+    }
+    let Ok(Some(port)) = separate_saves_port(pid) else {
+        return Ok(());
+    };
+    let daemon = SocketAddr::from(([127, 0, 0, 1], port));
+    if TcpStream::connect_timeout(&daemon, Duration::from_millis(250)).is_ok() {
+        return Ok(());
+    }
+    let session = session(pid, Default::default(), port, true)?;
+    {
+        let mut activity = session.activity.lock_recover();
+        activity.last_play = Some(Instant::now());
+        activity.started_from = LOST_COPY.to_string();
+    }
+    session.watch();
+    Ok(())
+}
+
+fn session(pid: u32, place: (String, Option<i64>), port: u16, fresh: bool) -> Result<Arc<Session>> {
+    let mut sessions = SESSIONS.lock_recover();
+    sessions.retain(|_, session| session.is_alive());
+    let earlier = sessions.get(&pid).cloned();
+    if let Some(session) = &earlier
+        && !fresh
+        && session.place == place
+    {
+        return Ok(Arc::clone(session));
+    }
+    let session = Arc::new(Session {
+        pid,
+        process: process_start_identity(pid),
+        place,
+        port,
+        token: plain_id()?,
+        copy: Stores::default(),
+        activity: Mutex::new(Activity {
+            last_play: earlier.and_then(|earlier| earlier.activity.lock_recover().last_play),
+            ..Activity::default()
+        }),
+    });
+    sessions.insert(pid, Arc::clone(&session));
+    Ok(session)
+}
+
+impl Session {
+    fn is_alive(&self) -> bool {
+        self.process.is_some() && process_start_identity(self.pid) == self.process
+    }
+
+    fn watch(self: &Arc<Self>) {
+        if std::mem::replace(&mut self.activity.lock_recover().watched, true) {
+            return;
+        }
+        let session = Arc::clone(self);
+        thread::spawn(move || {
+            while session.is_needed() {
+                thread::sleep(WATCH_INTERVAL);
+            }
+        });
+    }
+
+    fn is_needed(&self) -> bool {
+        let starts = self.activity.lock_recover().starts;
+        let runs = self.is_alive() && self.play_runs();
+        let _switch = SWITCH.lock_recover();
+        let is_current = SESSIONS
+            .lock_recover()
+            .get(&self.pid)
+            .is_some_and(|current| current.token == self.token);
+        if !is_current || !self.is_alive() {
+            return false;
+        }
+        let mut activity = self.activity.lock_recover();
+        if runs {
+            activity.last_play = Some(Instant::now());
+        }
+        let rests = |last: Option<Instant>, time| last.is_none_or(|last| last.elapsed() >= time);
+        if activity.holds > 0
+            || activity.starts != starts
+            || activity.open_requests > 0
+            || !rests(activity.last_play, CLOSING_TIME)
+            || !rests(activity.last_request, REQUEST_REST)
+        {
+            return true;
+        }
+        let ended = separate_saves_port(self.pid).and_then(|port| {
+            if port != Some(self.port) {
+                return Ok(());
+            }
+            restore_saves(self.pid)
+        });
+        if let Err(error) = ended {
+            log_global(
+                2,
+                format_args!("[renium] Studio's saves stay separate for now: {error:#}"),
+            );
+            return true;
+        }
+        activity.watched = false;
+        false
+    }
+
+    fn play_runs(&self) -> bool {
+        let Ok(bridge) = connected_bridge() else {
+            return true;
+        };
+        let Ok(edit) = bridge.runtime_id_for_studio_pid(BridgeTarget::Edit, self.pid) else {
+            return true;
+        };
+        !studio_play_clients(&bridge, &edit).is_empty()
+            || !studio_play_status_for_runtime(&bridge, &edit)
+                .is_ok_and(|status| play_status_is_stopped(&status))
+    }
+
+    fn prove(&self, bridge: &BridgeServer, published: bool) -> Result<()> {
+        let name = format!("renium{}", plain_id()?);
+        {
+            let mut activity = self.activity.lock_recover();
+            activity.unreadable = (!published).then(|| "the place is not published".to_string());
+            activity.uncovered = None;
+            activity.probe = Some((name.clone(), Vec::new()));
+        }
+        let answers = run_in_edit(bridge, self.pid, &with_names(PROBE, &[("NAME", &name)]));
+        let mut activity = self.activity.lock_recover();
+        let arrived = activity
+            .probe
+            .take()
+            .map_or_else(Vec::new, |(_, arrived)| arrived);
+        let answers = answers?;
+        for (index, (kind, path)) in [
+            ("Data store", "/v2/persistence/"),
+            ("Ordered data store", "/v1/persistence/"),
+            ("Memory store", "/ums-service/"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let error = answers[index].as_str().unwrap_or("no answer");
+            anyhow::ensure!(
+                arrived.iter().any(|target| target.contains(path)),
+                "{kind} requests do not go to the separate copy. {error}"
+            );
+            if index < 2 && published && error.contains("403") {
+                activity.unreadable = Some("Studio may not read the real data stores".to_string());
+            } else if !error.is_empty() {
+                bail!("{kind} requests fail: {error}");
+            }
+        }
+        activity.refused.clear();
+        let changed = self.copy.changed();
+        activity.started_from = if changed > 0 {
+            format!("the copy of the earlier test, with {changed} changed keys")
+        } else if let Some(reason) = &activity.unreadable {
+            format!("empty stores: {reason}")
+        } else {
+            "the real data".to_string()
+        };
+        Ok(())
+    }
+
+    fn answer(&self, request: &Request) -> Answer {
+        let readable = {
+            let mut activity = self.activity.lock_recover();
+            activity.open_requests += 1;
+            if let Some((name, arrived)) = &mut activity.probe
+                && request.target.contains(name.as_str())
+            {
+                arrived.push(request.target.clone());
+            }
+            activity.unreadable.is_none()
+        };
+        let _open = crate::system::files::OnDrop::new(|| {
+            let mut activity = self.activity.lock_recover();
+            activity.open_requests -= 1;
+            activity.last_request = Some(Instant::now());
+        });
+        let web = request.target.strip_prefix("web/");
+        let reply = match web {
+            Some(_) if request.method == "GET" && request.header("upgrade").is_none() => {
+                Ok(Reply::Real)
+            }
+            Some(_) => Ok(Reply::Refused),
+            None => connected_bridge().and_then(|bridge| {
+                let real = StudioReal {
+                    bridge: &bridge,
+                    session: self,
+                };
+                self.copy
+                    .answer(request, readable.then_some(&real as &dyn Real))
+            }),
+        };
+        let address = web.map_or_else(|| format!("https://{}", request.target), str::to_string);
+        let (status, reason) = match reply {
+            Ok(Reply::Answer(answer)) => return answer,
+            Ok(Reply::Real) => return Answer::redirect(self.real_address(&address)),
+            Ok(Reply::Refused) => (
+                400,
+                "it cannot be kept separate, so it was not sent".to_string(),
+            ),
+            Err(error) => (500, format!("{error:#}")),
+        };
+        let called = address.split('?').next().unwrap_or_default();
+        let refused = format!("{} {called}: {reason}", request.method);
+        let answer = Answer::error(status, &refused);
+        if web.is_none() || request.header("roblox-id").is_some() {
+            self.activity.lock_recover().refuse(refused);
+        }
+        answer
+    }
+
+    fn real_address(&self, url: &str) -> String {
+        let joint = if url.contains('?') { '&' } else { '?' };
+        format!("{url}{joint}reniumreal={}", self.token)
+    }
+
+    fn cover(&self, child: &str) -> Answer {
+        let covered = child
+            .parse::<u32>()
+            .map_err(anyhow::Error::from)
+            .and_then(|pid| separate_saves(pid, self.port, &self.token));
+        match covered {
+            Ok(()) => Answer::json(200, &json!({})),
+            Err(error) => {
+                let error = format!("{error:#}");
+                let answer = Answer::error(500, &error);
+                let mut activity = self.activity.lock_recover();
+                activity.refuse(format!("a test process was not started: {error}"));
+                activity.uncovered = Some(error);
+                answer
+            }
+        }
+    }
+}
+
+struct StudioReal<'a> {
+    bridge: &'a BridgeServer,
+    session: &'a Session,
+}
+
+impl StudioReal<'_> {
+    fn read(&self, code: &str, name: &str, scope: &str, key: &str) -> Result<Value> {
+        let code = with_names(code, &[("NAME", name), ("SCOPE", scope), ("KEY", key)]);
+        let text = run_in_edit(self.bridge, self.session.pid, &code)
+            .with_context(|| format!("the real value of {name}/{scope}/{key} cannot be read"))?;
+        match text.as_str() {
+            Some("") => Ok(Value::Null),
+            Some(text) => Ok(serde_json::from_str(text)?),
+            None => bail!("Studio answered {text}"),
+        }
+    }
+}
+
+impl Real for StudioReal<'_> {
+    fn object(&self, key: &ObjectKey) -> Result<Object> {
+        let (scope, name) = key.key.split_once('/').context("the key names no scope")?;
+        let row = self.read(READ_OBJECT, &key.store, scope, name)?;
+        if row.is_null() {
+            return Ok(Object::default());
+        }
+        let text = |field: &str| row[field].as_str().unwrap_or_default().to_string();
+        let time = |field: &str| row[field].as_f64().unwrap_or_default() as u64;
+        Ok(Object {
+            created: time("created"),
+            versions: vec![Version {
+                id: text("version"),
+                time: time("updated"),
+                body: Some(text("body").into_bytes()),
+                users: text("users"),
+                attributes: text("attributes"),
+            }],
+            ..Object::default()
+        })
+    }
+
+    fn number(&self, key: &NumberKey) -> Result<Value> {
+        self.read(READ_NUMBER, &key.store, &key.scope, &key.key)
+    }
+
+    fn get(&self, url: &str) -> Result<Value> {
+        let edit = self
+            .bridge
+            .runtime_id_for_studio_pid(BridgeTarget::Edit, self.session.pid)?;
+        let answer =
+            StudioLogin::for_runtime(self.bridge, edit)?.get(&self.session.real_address(url));
+        let text = match answer {
+            Err(error) if format!("{error:#}").contains("HTTP 404") => String::new(),
+            answer => answer.context("the real list cannot be read")?,
+        };
+        if text.trim().is_empty() {
+            return Ok(Value::Null);
+        }
+        Ok(serde_json::from_str(&text)?)
+    }
+}
+
+fn plain_id() -> Result<String> {
+    Ok(random_id()?.replace(['-', '_'], "0"))
+}
+
+fn with_names(code: &str, names: &[(&str, &str)]) -> String {
+    let (names, values): (Vec<_>, Vec<_>) = names
+        .iter()
+        .map(|(name, value)| (*name, luau_literal(&json!(value))))
+        .unzip();
+    format!("local {} = {}\n{code}", names.join(", "), values.join(", "))
+}
+
+fn server_port() -> Result<u16> {
+    static PORT: Mutex<Option<u16>> = Mutex::new(None);
+    let mut port = PORT.lock_recover();
+    if let Some(port) = *port {
+        return Ok(port);
+    }
+    let listener = TcpListener::bind(("127.0.0.1", 0))
+        .context("Failed to open a local port for separate saves")?;
+    let bound = listener.local_addr()?.port();
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(stream) = stream else {
+                thread::sleep(Duration::from_millis(50));
+                continue;
+            };
+            thread::spawn(move || {
+                if let Err(error) = serve(&stream) {
+                    log_global(4, format_args!("[renium] saves request failed: {error:#}"));
+                }
+            });
+        }
+    });
+    *port = Some(bound);
+    Ok(bound)
+}
+
+fn serve(stream: &TcpStream) -> Result<()> {
+    stream.set_read_timeout(Some(Duration::from_secs(30)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(30)))?;
+    let mut request = Request::read(stream)?;
+    let (token, target) = request
+        .target
+        .split_once('/')
+        .map(|(token, target)| (token.to_string(), target.to_string()))
+        .unwrap_or_default();
+    let session = SESSIONS
+        .lock_recover()
+        .values()
+        .find(|session| session.token == token)
+        .cloned();
+    let Some(session) = session else {
+        return Answer::error(403, "this copy has ended").write(stream);
+    };
+    request.target = target;
+    match request.target.strip_prefix("child/") {
+        Some(child) => session.cover(child),
+        None => session.answer(&request),
+    }
+    .write(stream)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read as _, Write as _};
+
+    fn sent(method: &str, path: &str, header: &str) -> Result<String> {
+        let mut stream = TcpStream::connect(("127.0.0.1", server_port()?))?;
+        write!(
+            stream,
+            "{method} /{path} HTTP/1.1\r\nRoblox-Id: 5\r\n{header}\r\n"
+        )?;
+        let mut answer = String::new();
+        stream.read_to_string(&mut answer)?;
+        Ok(answer)
+    }
+
+    #[test]
+    fn code_for_studio_is_valid_with_any_name() {
+        let names = [("NAME", "a\"\\\n"), ("SCOPE", ""), ("KEY", "]]1")];
+        for code in [FIND_USES, PROBE, READ_OBJECT, READ_NUMBER] {
+            cooperative_luau(&with_names(code, &names)).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_window_keeps_its_copy_until_a_fresh_start_or_another_place() -> Result<()> {
+        let pid = std::process::id();
+        let open = |place: &str, fresh| session(pid, (place.into(), Some(5)), 1, fresh);
+        let first = open("Shop", false)?;
+        assert!(Arc::ptr_eq(&first, &open("Shop", false)?));
+        let fresh = open("Shop", true)?;
+        assert_ne!(first.token, fresh.token);
+        let other = open("Lobby", false)?;
+        assert_ne!(fresh.token, other.token);
+
+        let marker = format!("reniumreal={}", other.token);
+        assert!(
+            marker
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '=')
+        );
+        assert_eq!(
+            other.real_address("https://a/b"),
+            format!("https://a/b?{marker}")
+        );
+        assert_eq!(
+            other.real_address("https://a/b?c=d"),
+            format!("https://a/b?c=d&{marker}")
+        );
+
+        let write = "gamepersistence.roblox.com/v2/persistence/5/datastores/objects/object?datastore=A&objectKey=global/1";
+        let ended = sent("POST", &format!("{}/{write}", first.token), "")?;
+        assert!(ended.starts_with("HTTP/1.1 403 "));
+        let broken = sent("POST", &format!("{}/{write}", other.token), "")?;
+        assert!(broken.starts_with("HTTP/1.1 500 "));
+
+        let web = format!("{}/web/https://example.com/list?a=b", other.token);
+        let read = sent("GET", &web, "")?;
+        assert!(read.starts_with("HTTP/1.1 307 "));
+        assert!(read.contains(&format!(
+            "Location: https://example.com/list?a=b&{marker}\r\n"
+        )));
+        for (method, header) in [
+            ("POST", ""),
+            ("DELETE", ""),
+            ("GET", "Upgrade: websocket\r\n"),
+        ] {
+            let answer = sent(method, &web, header)?;
+            assert!(answer.starts_with("HTTP/1.1 400 "), "{method} {answer}");
+        }
+        let refused = other.activity.lock_recover().refused.clone();
+        assert_eq!(refused.len(), 4);
+        assert!(refused.iter().any(|request| {
+            request.starts_with("POST https://example.com/list: it cannot be kept separate")
+        }));
+        Ok(())
+    }
+
+    #[test]
+    fn a_game_that_uses_what_has_no_copy_is_refused() {
+        let uses = |found: Value, block_http| {
+            refuse_uses(&found, block_http).map_err(|error| format!("{error:#}"))
+        };
+        assert_eq!(uses(json!(["", ""]), false), Ok(()));
+        for block_http in [false, true] {
+            let counter = json!(["A:2 uses a distributed counter", ""]);
+            assert!(uses(counter, block_http).unwrap_err().contains("A:2"));
+            assert!(uses(Value::Null, block_http).is_err());
+        }
+        let web = json!(["", "A:3 uses PostAsync"]);
+        assert!(
+            uses(web.clone(), false)
+                .unwrap_err()
+                .contains("--block-http")
+        );
+        assert_eq!(uses(web, true), Ok(()));
+    }
+}

@@ -26,8 +26,8 @@ pub(crate) use windows::{
     GamepadInitialState, GamepadSessionReady, GamepadStateReport, VIRTUAL_DEVICE_ID,
     connect_gamepad_session, disconnect_gamepad_runtimes, execute_gamepad_actions,
     fps_helper_loaded, has_live_gamepad_session, keep_selection_across_undo,
-    prune_gamepad_sessions, release_gamepad_inputs, set_gamepad_connected, set_gamepad_slot,
-    suppress_package_notices,
+    prune_gamepad_sessions, release_gamepad_inputs, restore_saves, separate_saves,
+    separate_saves_port, set_gamepad_connected, set_gamepad_slot, suppress_package_notices,
 };
 
 use std::time::Duration;

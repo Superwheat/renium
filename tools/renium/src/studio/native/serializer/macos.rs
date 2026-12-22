@@ -89,6 +89,9 @@ pub(super) fn probe_operation(
         NativeOperation::FpsUnlock => {
             bail!("Studio FPS unlock is supported on Windows")
         }
+        NativeOperation::SeparateSaves => {
+            bail!("Play with separate saves is supported on Windows")
+        }
         NativeOperation::Input => {
             bail!("Native PID-scoped input is not implemented on macOS; use Studio bridge input")
         }

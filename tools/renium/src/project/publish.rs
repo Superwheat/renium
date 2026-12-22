@@ -762,7 +762,7 @@ fn studio_publish_event(line: &str, since: SystemTime) -> Option<StudioPublishEv
 }
 
 #[cfg(any(windows, target_os = "macos", test))]
-fn humantime_parse(stamp: &str) -> Option<SystemTime> {
+pub(crate) fn humantime_parse(stamp: &str) -> Option<SystemTime> {
     let stamp = stamp.strip_suffix('Z')?;
     let (date, time) = stamp.split_once('T')?;
     let mut date_parts = date.split('-').map(|part| part.parse::<i64>().ok());
