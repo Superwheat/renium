@@ -609,7 +609,7 @@ fn a_kept_check_runs_by_name_and_tells_only_what_changed() {
     assert_eq!(result["isError"], false, "{said}");
     assert!(said.contains("coins: kept (2 steps, "), "{said}");
     assert!(said.contains(r#"["do","coins","item=Coins"]"#), "{said}");
-    assert!(said.ends_with("Left out: steps 1, 2"), "{said}");
+    assert!(said.contains("\nLeft out: steps 1, 2\n"), "{said}");
     let file = kept("coins");
     assert!(
         file.contains("\n> q Shop.rbxlx -n {item} --props Value\n| {"),
@@ -706,7 +706,7 @@ fn a_kept_check_runs_by_name_and_tells_only_what_changed() {
 fn a_batch_is_kept_whole_after_one_step_was_corrected() {
     let scratch = Scratch::new("kept-whole");
     let mut server = Server::start(&scratch);
-    server.call(json!({"args": ["init"]}));
+    server.call(json!({"steps": [["init"], ["wait", "1ms"]]}));
     let stopped = server.call(json!({
         "keep": "waits",
         "steps": [["wait", "1ms"], ["rf", "missing.mp4"], ["wait", "3ms"]],
