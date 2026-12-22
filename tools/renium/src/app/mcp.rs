@@ -509,6 +509,18 @@ impl Server {
         })
     }
 
+    /// Ends the recordings and Play sessions a cancelled batch started.
+    fn end_owned(&self, owned: &OwnedSteps, worker: &mut Option<worker::Worker>, cwd: &Path) {
+        let keep_going = AtomicBool::new(false);
+        for id in owned.recording.keys() {
+            let end = ["re".into(), id.clone(), "--no-review".into()];
+            self.run_step(worker, &end, None, cwd, &keep_going);
+        }
+        for play in owned.play.values() {
+            self.run_step(worker, &play.stop, None, cwd, &keep_going);
+        }
+    }
+
     /// The arguments of a call, and the options its later steps keep.
     fn call_arguments(
         &self,
@@ -675,22 +687,10 @@ impl Server {
             }
         }
         if batch && cancelled.load(Ordering::Relaxed) {
-            for id in owned.recording.keys() {
-                let end = ["re".into(), id.clone(), "--no-review".into()];
-                self.run_step(&mut worker, &end, None, &cwd, &cleanup_token);
-            }
-            for play in owned.play.values() {
-                self.run_step(&mut worker, &play.stop, None, &cwd, &cleanup_token);
-            }
+            self.end_owned(&owned, &mut worker, &cwd);
         }
         if !failures.is_empty() {
-            let mut message = format!("{} failed", named(failures.into_iter()));
-            if !skipped.is_empty() {
-                message.push_str(&format!("; skipped {}", named(skipped.into_iter())));
-            }
-            if !owned.play.is_empty() {
-                message.push_str("; Play stays open");
-            }
+            let mut message = failure_note(failures, skipped, !owned.play.is_empty());
             if !rest.is_empty() {
                 message.push_str(&self.stopped.keep(options, rest, gaps));
             }
@@ -1092,6 +1092,17 @@ fn project_step_output(text: String, projection: Option<Vec<String>>) -> String 
     } else {
         text
     }
+}
+
+fn failure_note(failures: Vec<usize>, skipped: Vec<usize>, play_open: bool) -> String {
+    let mut note = format!("{} failed", named(failures.into_iter()));
+    if !skipped.is_empty() {
+        note.push_str(&format!("; skipped {}", named(skipped.into_iter())));
+    }
+    if play_open {
+        note.push_str("; Play stays open");
+    }
+    note
 }
 
 fn given_steps(
