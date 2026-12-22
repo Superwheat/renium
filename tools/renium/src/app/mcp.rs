@@ -23,6 +23,7 @@ use crate::system::captures::is_image_file_name;
 mod batch;
 pub(crate) mod register;
 mod replies;
+mod turns;
 mod worker;
 
 use batch::{Queued, named};
@@ -79,6 +80,7 @@ const QUICK_START: &str = concat!(
     "Use steps, place and outputMode once. sr A B:20-45 or sg TEXT --fn reads local scripts. ",
     "To check behavior in Play use test --push FILE... --until EXPR --server LUAU --shot: one call, one session. ",
     "For interactive Play use play -s, lc CODE or l --server CODE, then play -x. ",
+    "Send play -s, play -r or test --push (--keep-open if checks follow) as its own call and the checks as the next call in the same message: calls for one place run in order. ",
     "Use wait -p 1 EXPR --result EXPR --shot or inp -p 1 click PATH wait-for PATH 5s --shot. ",
     "sc [-p 1|--studio], or from any point with --camera-position X,Y,Z --look-at X,Y,Z. Captures need no path or cleanup; name a file only when the user wants it. gm PROMPT --name NAME --wait-job. oc CATEGORY ACTION, oc routes for discovery. See RENIUM.md."
 );
@@ -115,7 +117,7 @@ fn tool(base: &Path) -> Value {
                         "properties":{"args":arguments, "stdin":{"type":"string"}},
                         "additionalProperties":false
                     }]},
-                    "description": "Ordered commands, e.g. [[\"play\",\"-s\"],[\"lc\",\"return game:IsLoaded()\"],[\"play\",\"-x\"]]. Arguments and inline Luau are checked before step 1 runs. After a failed read, l, lc or wait the later steps run, except push, save, publish and play -x; after a failed change or input only reads run. Play stays open.",
+                    "description": "Ordered commands, e.g. [[\"lc\",\"return game:IsLoaded()\"],[\"sc\",\"-p\",\"1\"],[\"play\",\"-x\"]]. Arguments and inline Luau are checked before step 1 runs. After a failed read, l, lc or wait the later steps run, except push, save, publish and play -x; after a failed change or input only reads run. Play stays open.",
                 },
                 "resume": {
                     "type": "string",
@@ -148,11 +150,12 @@ struct Server {
     use_workers: bool,
     shutting_down: AtomicBool,
     workers: Mutex<Vec<worker::Worker>>,
-    calls: Mutex<HashMap<String, Arc<AtomicBool>>>,
+    calls: Mutex<HashMap<String, Arc<turns::Turn>>>,
     replies: replies::Replies,
     stopped: batch::StoppedBatches,
     suggested_conditions: AtomicBool,
     single_step_streak: Mutex<(usize, Option<Instant>)>,
+    turns: turns::Turns,
     #[cfg(windows)]
     job: CommandJob,
 }
@@ -306,6 +309,16 @@ struct CallArguments {
     place: Option<String>,
 }
 
+type Reply = Result<Value, (i64, String)>;
+
+struct Call {
+    batch: bool,
+    options: Map<String, Value>,
+    arguments: CallArguments,
+    cwd: PathBuf,
+    steps: Vec<Queued>,
+}
+
 struct Step {
     text: String,
     failed: bool,
@@ -332,6 +345,7 @@ impl Server {
             stopped: Default::default(),
             suggested_conditions: AtomicBool::new(false),
             single_step_streak: Mutex::default(),
+            turns: Default::default(),
             #[cfg(windows)]
             job: CommandJob::new().context("Could not create the job for the commands")?,
         })
@@ -421,8 +435,8 @@ impl Server {
         // The end of stdin is the client leaving: nobody reads an answer any
         // more, so the running commands are stopped instead of waited for.
         server.shutting_down.store(true, Ordering::Relaxed);
-        for cancelled in server.calls.lock_recover().values() {
-            cancelled.store(true, Ordering::Relaxed);
+        for turn in server.calls.lock_recover().values() {
+            turn.cancel();
         }
         for call in calls {
             let _ = call.join();
@@ -477,7 +491,7 @@ impl Server {
             }
             "ping" => Ok(json!({})),
             "tools/list" => Ok(json!({"tools": [tool(&self.base)]})),
-            "tools/call" => return Some(self.spawn_call(id, params, outlet)),
+            "tools/call" => return self.spawn_call(id, &params, outlet),
             _ => Err((-32601, format!("Method not found: {method}"))),
         };
         outlet.send(reply(&id, result));
@@ -487,26 +501,62 @@ impl Server {
     fn notification(&self, method: &str, params: &Value) {
         if method == "notifications/cancelled"
             && let Some(id) = params.get("requestId")
-            && let Some(cancelled) = self.calls.lock_recover().get(&id.to_string())
+            && let Some(turn) = self.calls.lock_recover().get(&id.to_string())
         {
-            cancelled.store(true, Ordering::Relaxed);
+            turn.cancel();
         }
     }
 
-    fn spawn_call(self: &Arc<Self>, id: Value, params: Value, outlet: Outlet) -> JoinHandle<()> {
+    fn spawn_call(
+        self: &Arc<Self>,
+        id: Value,
+        params: &Value,
+        outlet: Outlet,
+    ) -> Option<JoinHandle<()>> {
+        let began = Instant::now();
+        let call = match self.read_call(params) {
+            Err(page) if params["arguments"]["more"].is_string() => {
+                outlet.send(reply(&id, page));
+                return None;
+            }
+            call => call,
+        };
+        let steps = call.as_ref().map(|call| call.steps.as_slice());
+        let (turn, earlier) = self.turns.arrive(steps.unwrap_or_default(), began);
         let key = id.to_string();
-        let cancelled = Arc::new(AtomicBool::new(false));
         self.calls
             .lock_recover()
-            .insert(key.clone(), Arc::clone(&cancelled));
+            .insert(key.clone(), Arc::clone(&turn));
         let server = Arc::clone(self);
-        thread::spawn(move || {
-            let result = server.call(&params, &cancelled);
+        let (begun, begins) = mpsc::channel();
+        let running = thread::spawn(move || {
+            let mut owned = turn.owned.lock_recover();
+            let _ = begun.send(());
+            let resumed = call.as_ref().ok().and_then(|c| c.arguments.resume.clone());
+            for earlier in earlier {
+                let left = earlier.owned.lock_recover().clone();
+                let answered = resumed.as_ref().is_some_and(|t| left.tokens.contains(t));
+                if !answered && earlier.unread_at(began) {
+                    owned.follow(left);
+                }
+            }
+            let result = match call {
+                Ok(call) => Ok(server.run_call(call, began, &mut owned, &turn.cancelled)),
+                Err(refusal) => {
+                    owned.hold = Hold::AllButReads;
+                    refusal
+                }
+            };
             server.calls.lock_recover().remove(&key);
-            if !cancelled.load(Ordering::Relaxed) {
+            if turn.cancelled.load(Ordering::Relaxed) {
+                owned.hold = Hold::AllButReads;
+            } else {
                 outlet.send(reply(&id, result));
             }
-        })
+            turn.settle();
+        });
+        let _ = begins.recv();
+        Some(running)
     }
 
     /// The arguments of a call, and the options its later steps keep.
@@ -538,35 +588,34 @@ impl Server {
         Ok((arguments, options))
     }
 
-    fn call(&self, params: &Value, cancelled: &AtomicBool) -> Result<Value, (i64, String)> {
-        let began = Instant::now();
-        let (arguments, options) = self.call_arguments(params)?;
-        if let Some(token) = arguments.more {
+    fn read_call(&self, params: &Value) -> Result<Call, Reply> {
+        let refuse = |message: String| -> Reply { Err((INVALID_PARAMS, message)) };
+        let (mut arguments, options) = self.call_arguments(params).map_err(Err)?;
+        if let Some(token) = &arguments.more {
             if arguments.steps.is_some() || arguments.args.is_some() || arguments.resume.is_some() {
-                return Err((
-                    INVALID_PARAMS,
+                return Err(refuse(
                     "Pass more alone to continue a previous reply".into(),
                 ));
             }
-            return Ok(self.replies.next(&token));
+            return Err(Ok(self.replies.next(token)));
         }
         let usage =
             "Pass args for one command or steps for a queue of lists or {args,stdin} objects";
         let batch = arguments.steps.is_some() || arguments.resume.is_some();
-        let given = given_steps(arguments.args, arguments.steps)
-            .ok_or_else(|| (INVALID_PARAMS, usage.to_string()))?;
-        let cwd = match arguments.cwd {
+        let given = given_steps(arguments.args.take(), arguments.steps.take())
+            .ok_or_else(|| refuse(usage.into()))?;
+        let cwd = match arguments.cwd.take() {
             Some(folder) => self.base.join(folder),
             None => self.base.clone(),
         };
         if !cwd.is_dir() {
-            return Ok(tool_result(
+            return Err(Ok(tool_result(
                 vec![text_content(format!(
                     "cwd {} is not a folder",
                     cwd.display()
                 ))],
                 true,
-            ));
+            )));
         }
         let mut steps = given
             .into_iter()
@@ -582,21 +631,43 @@ impl Server {
             })
             .collect::<Vec<_>>();
         if let Some(token) = &arguments.resume {
-            steps = self
-                .stopped
-                .resume(token, steps)
-                .map_err(|error| (INVALID_PARAMS, error))?;
+            steps = self.stopped.resume(token, steps).map_err(refuse)?;
         }
         if steps.is_empty() {
-            return Err((INVALID_PARAMS, usage.into()));
+            return Err(refuse(usage.into()));
         }
+        Ok(Call {
+            batch,
+            options,
+            arguments,
+            cwd,
+            steps,
+        })
+    }
+
+    fn run_call(
+        &self,
+        call: Call,
+        began: Instant,
+        owned: &mut OwnedSteps,
+        cancelled: &AtomicBool,
+    ) -> Value {
+        let Call {
+            batch,
+            options,
+            arguments,
+            cwd,
+            steps,
+        } = call;
+        let held = owned.hold != Hold::Nothing;
         let mut worker = None;
         let refused = self.refused(&mut worker, &steps, cancelled);
         if !refused.is_empty() {
             if let Some(worker) = worker {
                 self.return_worker(worker);
             }
-            return Ok(self.refusal(options, steps, refused));
+            owned.hold = Hold::AllButReads;
+            return self.refusal(options, steps, refused, &mut owned.tokens);
         }
         let mut content = Vec::new();
         let mut failed = false;
@@ -605,7 +676,6 @@ impl Server {
         let mut gaps = Vec::new();
         let mut rest = Vec::new();
         let mut images = Vec::new();
-        let mut owned = OwnedSteps::default();
         let cleanup_token = AtomicBool::new(false);
         for step in &steps {
             let mut args = step.args.clone();
@@ -675,24 +745,32 @@ impl Server {
             }
         }
         if batch && cancelled.load(Ordering::Relaxed) {
-            for id in owned.recording.keys() {
-                let end = ["re".into(), id.clone(), "--no-review".into()];
+            for (id, _) in owned.recording.drain() {
+                let end = ["re".into(), id, "--no-review".into()];
                 self.run_step(&mut worker, &end, None, &cwd, &cleanup_token);
             }
-            for play in owned.play.values() {
+            for (_, play) in owned.play.drain() {
                 self.run_step(&mut worker, &play.stop, None, &cwd, &cleanup_token);
             }
         }
-        if !failures.is_empty() {
-            let mut message = format!("{} failed", named(failures.into_iter()));
+        if !failures.is_empty() || !skipped.is_empty() {
+            failed = true;
+            let mut parts = Vec::new();
+            if held && !skipped.is_empty() {
+                parts.push("the call before this one failed".to_string());
+            }
+            if !failures.is_empty() {
+                parts.push(format!("{} failed", named(failures.into_iter())));
+            }
             if !skipped.is_empty() {
-                message.push_str(&format!("; skipped {}", named(skipped.into_iter())));
+                parts.push(format!("skipped {}", named(skipped.into_iter())));
             }
             if !owned.play.is_empty() {
-                message.push_str("; Play stays open");
+                parts.push("Play stays open".to_string());
             }
+            let mut message = parts.join("; ");
             if !rest.is_empty() {
-                message.push_str(&self.stopped.keep(options, rest, gaps));
+                message.push_str(&self.stopped.keep(options, rest, gaps, &mut owned.tokens));
             }
             content.push(text_content(message));
         }
@@ -717,7 +795,7 @@ impl Server {
             content.push(text_content("Wait for readiness with wait --server EXPR --result EXPR, wait -p 1 EXPR --shot or inp wait-for PATH 5s --shot.".into()));
         }
         content.extend(self.update_notice(&cwd, cancelled, worker_version.as_deref()));
-        Ok(self.replies.finish(content, images, failed))
+        self.replies.finish(content, images, failed)
     }
 
     fn update_notice(
@@ -744,6 +822,7 @@ impl Server {
         options: Map<String, Value>,
         mut steps: Vec<Queued>,
         refused: Vec<(usize, String)>,
+        tokens: &mut Vec<String>,
     ) -> Value {
         let mut content = Vec::new();
         let mut gaps = Vec::new();
@@ -755,7 +834,7 @@ impl Server {
         }
         let mut verdict = "Nothing ran".to_string();
         if !steps.is_empty() {
-            verdict.push_str(&self.stopped.keep(options, steps, gaps));
+            verdict.push_str(&self.stopped.keep(options, steps, gaps, tokens));
         }
         content.push(text_content(verdict));
         self.replies.finish(content, Vec::new(), true)
@@ -768,7 +847,7 @@ impl Server {
         cancelled: &AtomicBool,
     ) -> Vec<(usize, String)> {
         let mut refused = Vec::new();
-        if !self.use_workers || steps.len() < 2 {
+        if !self.use_workers || steps.len() < 2 || cancelled.load(Ordering::Relaxed) {
             return refused;
         }
         for (index, step) in steps.iter().enumerate() {
@@ -1215,7 +1294,7 @@ fn extract_step_images(
     blocks
 }
 
-fn reply(id: &Value, result: Result<Value, (i64, String)>) -> Value {
+fn reply(id: &Value, result: Reply) -> Value {
     match result {
         Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}),
         Err((code, message)) => {
@@ -1270,9 +1349,10 @@ enum Hold {
     AllButReads,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct OwnedSteps {
     hold: Hold,
+    tokens: Vec<String>,
     failed_in: HashSet<String>,
     play: HashMap<String, PlayCleanup>,
     recording: HashMap<String, String>,
@@ -1297,6 +1377,7 @@ fn option_value(args: &[String], names: &[&str]) -> String {
         .unwrap_or_default()
 }
 
+#[derive(Clone)]
 struct PlayCleanup {
     nonce: String,
     stop: Vec<String>,
@@ -1335,6 +1416,15 @@ impl PlayCleanup {
 }
 
 impl OwnedSteps {
+    fn follow(&mut self, earlier: Self) {
+        self.hold = self.hold.max(earlier.hold);
+        self.tokens.extend(earlier.tokens);
+        self.failed_in.extend(earlier.failed_in);
+        self.play.extend(earlier.play);
+        self.recording.extend(earlier.recording);
+        self.graphics.extend(earlier.graphics);
+    }
+
     fn runs(&mut self, args: &[String]) -> bool {
         if self.hold == Hold::Nothing {
             return true;
@@ -1511,9 +1601,10 @@ fn record_single_step_streak(
     let overlapped = state
         .1
         .replace(Instant::now())
-        .is_some_and(|end| end > began);
+        .is_some_and(|end| end + turns::FASTEST_AGENT_TURN > began);
     if skip
         || overlapped
+        || is_play_start_step(args)
         || step_kind(args) == StepKind::Read
         || matches!(
             step_subcommand(args),
@@ -1628,15 +1719,18 @@ mod tests {
             false,
         )
         .unwrap();
-        let call = json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "tools/call",
-            "params": {"name": "rbx", "arguments": {"args": args}},
-        });
+        let call = |id: u64| {
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "tools/call",
+                "params": {"name": "rbx", "arguments": {"args": args}},
+            })
+        };
+        let calls = format!("{}\n{}\n", call(1), call(2));
         let (done, served) = mpsc::channel();
         thread::spawn(move || {
-            let _ = done.send(server.serve(io::Cursor::new(format!("{call}\n"))));
+            let _ = done.send(server.serve(io::Cursor::new(calls)));
         });
         served
             .recv_timeout(Duration::from_secs(20))
@@ -1755,6 +1849,13 @@ mod tests {
                 record_single_step_streak(&mut state, &step(cmd), Instant::now(), false).is_none()
             );
         }
+        for cmd in ["play -s", "play -r", "test --push Main"] {
+            state = (3, None);
+            assert!(
+                record_single_step_streak(&mut state, &step(cmd), Instant::now(), false).is_none(),
+                "{cmd}"
+            );
+        }
         for cmd in [
             "oc request POST /cloud/v2/universes/1",
             "ro",
@@ -1771,6 +1872,12 @@ mod tests {
         let began = Instant::now();
         state = (3, Some(began + Duration::from_secs(1)));
         assert!(record_single_step_streak(&mut state, &step("ps"), began, false).is_none());
+        for (wait, hinted) in [(10, false), (1000, true)] {
+            state = (3, Some(began));
+            let next = began + Duration::from_millis(wait);
+            let hint = record_single_step_streak(&mut state, &step("ps"), next, false);
+            assert_eq!(hint.is_some(), hinted, "{wait} ms after the reply");
+        }
         let mut owned = OwnedSteps::default();
         owned.observe(&step("gfx set --play 1 -p 2"), r#"{"changed":["play"]}"#);
         assert!(owned.cleanup(&step("gfx restore --player 2")));
@@ -1822,10 +1929,14 @@ mod tests {
         const EDIT: &str = "error: [Edit window] Missing is not a valid member";
         const LATE: &str = r#"{"ok":false,"launchNonce":"play-1","until":{"timedOut":true}}"#;
         const TESTED: &str = r#"{"ok":false,"launchNonce":"play-1","stopped":true}"#;
-        let ran = |steps: &[(&str, &str)]| {
+        let ran = |steps: &[(&str, &str)], one_call: bool| {
             let mut owned = OwnedSteps::default();
             let mut ran = String::new();
             for (command, text) in steps {
+                if !one_call {
+                    let earlier = std::mem::take(&mut owned);
+                    owned.follow(earlier);
+                }
                 let args = command
                     .trim_start_matches('!')
                     .split_whitespace()
@@ -1939,7 +2050,13 @@ mod tests {
             ),
             (&[("!ps Main.luau", "conflict"), ("play -s", "")], "x-", 0),
         ] {
-            assert_eq!(ran(steps), (expected.to_string(), open), "{steps:?}");
+            for one_call in [true, false] {
+                assert_eq!(
+                    ran(steps, one_call),
+                    (expected.to_string(), open),
+                    "{steps:?}"
+                );
+            }
         }
     }
 
