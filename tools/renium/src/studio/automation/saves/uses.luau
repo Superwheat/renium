@@ -35,4 +35,5 @@ for _, service in game:GetChildren() do
 		end
 	end
 end
-return { table.concat(found[1], "; "), table.concat(found[2], "; ") }
+local published = game.PlaceId > 0 and game.GameId > 0
+return { table.concat(found[1], "; "), table.concat(found[2], "; "), if published then string.format("%d", game.GameId) else "" }

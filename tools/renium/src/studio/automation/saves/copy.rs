@@ -189,7 +189,8 @@ impl Stores {
                     _ => Ok(Reply::Refused),
                 }
             }
-            (_, ["v1", "persistence", universe, "sorted", action @ ..]) => {
+            (_, ["v1", "persistence", "sorted", action @ ..]) => {
+                let universe = request.header("roblox-universe-id").unwrap_or_default();
                 self.sorted(request, universe, action, &query, real)
             }
             (_, ["ums-service", "studio", kind, "v1", action @ ..]) => {
@@ -677,7 +678,7 @@ const REAL_USN: &str = "renium-real";
 impl NumberKey {
     fn address(&self, host: &str) -> Result<String> {
         Ok(url::Url::parse_with_params(
-            &format!("https://{host}/v1/persistence/{}/sorted", self.universe),
+            &format!("https://{host}/v1/persistence/sorted"),
             [
                 ("scope", &self.scope),
                 ("key", &self.store),
@@ -889,7 +890,7 @@ mod tests {
 
     const OBJECT: &str = "gamepersistence.roblox.com/v2/persistence/5/datastores/objects/object";
     const COINS: &str = "?datastore=Coins&objectKey=global/7";
-    const SORTED: &str = "gamepersistence.roblox.com/v1/persistence/5/sorted";
+    const SORTED: &str = "gamepersistence.roblox.com/v1/persistence/sorted";
     const TOP: &str = "?scope=global&key=Top&target=";
 
     #[derive(Default)]

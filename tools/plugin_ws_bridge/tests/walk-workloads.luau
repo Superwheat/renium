@@ -174,7 +174,7 @@ local function step()
 	if character.root.Parent and humanoid.Health > 0 and not character.root.Anchored then
 		local toward = if character.goal then character.goal - character.feet else Vector3.zero
 		toward = Vector3.new(toward.X, 0, toward.Z)
-		local wanted = if toward.Magnitude > 0.3 then toward.Unit * humanoid.WalkSpeed else Vector3.zero
+		local wanted = if toward.Magnitude > 1 then toward.Unit * humanoid.WalkSpeed else Vector3.zero
 		local change = wanted - character.walk
 		local grip = if character.floor then 7.5 else 2.4
 		character.walk += if change.Magnitude > grip then change.Unit * grip else change

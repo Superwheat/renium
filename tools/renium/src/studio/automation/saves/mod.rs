@@ -205,15 +205,14 @@ pub(super) fn prepare(
     }
     let pid = pid?;
     let info = bridge.cached_bridge_info_for_runtime(BridgeTarget::Edit, edit_runtime)?;
-    let published = [info.place_id, info.game_id]
-        .iter()
-        .all(|id| id.is_some_and(|id| id != 0));
-    refuse_uses(&run_in_edit(bridge, pid, FIND_USES)?, saves.block_http).context(NOT_SEPARATE)?;
+    let found = run_in_edit(bridge, pid, FIND_USES)?;
+    refuse_uses(&found, saves.block_http).context(NOT_SEPARATE)?;
+    let experience = found[2].as_str().and_then(|id| id.parse::<i64>().ok());
     let hold = {
         let _switch = SWITCH.lock_recover();
         let session = session(
             pid,
-            (info.place_name, info.game_id),
+            (info.place_name, experience),
             server_port()?,
             saves.mode == SavesMode::Fresh,
         )?;
@@ -228,7 +227,9 @@ pub(super) fn prepare(
         hold
     };
     if let Some(session) = &hold.0 {
-        session.prove(bridge, published).context(NOT_SEPARATE)?;
+        session
+            .prove(bridge, experience.is_some())
+            .context(NOT_SEPARATE)?;
     }
     Ok(hold)
 }

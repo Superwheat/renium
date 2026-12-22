@@ -16,6 +16,7 @@ local MAX_JUMP_RANGE = 24
 local DEEPEST_DROP = 60
 local AIR_BRAKING = 144
 local TOUCH_REACH = 1.6
+local MOVE_TO_STOP = 1
 local JUMP_POWER_SPEED = math.sqrt(2 * 196.2 * 7.2) / 50
 local FOOTPRINT = Vector3.new(1, 0.2, 1)
 local SHOULDERS = Vector3.new(1.6, 0.2, 1.6)
@@ -527,6 +528,10 @@ function BridgeWalk.create(context)
 		local function feetNow()
 			return root.Position - up(body.stand)
 		end
+		local function walkOver(point)
+			local ahead = flat(point - root.Position)
+			humanoid:MoveTo(if ahead.Magnitude > 0.01 then point + ahead.Unit * 2 * MOVE_TO_STOP else point)
+		end
 		local function airborne()
 			local state = humanoid:GetState()
 			return state == Enum.HumanoidStateType.Freefall or state == Enum.HumanoidStateType.Jumping
@@ -668,7 +673,7 @@ function BridgeWalk.create(context)
 					elseif flat(aim - root.Position).Magnitude < pace * math.min(left, seconds + pace / (2 * AIR_BRAKING)) then
 						aim = root.Position
 					end
-					humanoid:MoveTo(aim)
+					walkOver(aim)
 					done = advance()
 					local landed = not airborne() and (node.jump > 0 or feetNow().Y < spotOf(parent).Y - 1)
 				until done or os.clock() - since > 0.15 and landed or os.clock() - since > 3 and not airborne()
@@ -704,7 +709,7 @@ function BridgeWalk.create(context)
 						while route[turn + 1] and not route[turn + 1].leap and route[turn + 1].heading:Dot(node.heading) > 0.99 do
 							turn += 1
 						end
-						humanoid:MoveTo(spotOf(route[turn]))
+						walkOver(spotOf(route[turn]))
 					else
 						local toward = flat(goal.offset(feet))
 						if toward.Magnitude < 0.01 and goal.onto then

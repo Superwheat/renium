@@ -28,6 +28,8 @@ local function scanned(scripts, http)
 		}
 	end
 	local game = {
+		PlaceId = 7,
+		GameId = if http then 90071992547409 else 0,
 		GetChildren = function()
 			return {
 				service("ServerScriptService", scripts),
@@ -43,6 +45,7 @@ local function scanned(scripts, http)
 		end,
 	}
 	local found = luau.load(scan, { environment = { game = game }, injectGlobals = true })()
+	assert(found[3] == (if http then "90071992547409" else ""), found[3])
 	return found[1], found[2]
 end
 
