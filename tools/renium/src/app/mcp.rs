@@ -100,7 +100,9 @@ fn tool(base: &Path) -> Value {
         "description": QUICK_START,
         // One small tool: clients that defer MCP tools behind a search load
         // it with the session, so the first command needs no lookup turn.
-        "_meta": {"anthropic/alwaysLoad": true},
+        // Without the size, Claude Code saves a full page of text to a file
+        // and shows the agent only its first lines.
+        "_meta": {"anthropic/alwaysLoad": true, "anthropic/maxResultSizeChars": replies::PAGE},
         "inputSchema": {
             "type": "object",
             "properties": {

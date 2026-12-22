@@ -10,7 +10,9 @@ use serde_json::{Value, json};
 use super::{MAX_INLINE_IMAGE_BYTES, text_content, tool_result};
 use crate::system::LockRecover;
 
-const PAGE: usize = 60 * 1024;
+pub(super) const PAGE: usize = 60 * 1024;
+// Claude Code drops the middle of an error reply longer than this.
+const ERROR_TEXT: usize = 10_000;
 const CACHE_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Default)]
@@ -133,7 +135,7 @@ impl Replies {
             );
         }
         content.extend(inline);
-        tool_result(content, failed)
+        tool_result(content, failed && raw_len <= ERROR_TEXT)
     }
 }
 
@@ -160,6 +162,16 @@ pub(super) fn capture(file: &Path, mime: &'static str, limit: usize) -> Image {
         )),
         data,
     }
+}
+
+#[test]
+fn a_long_reply_with_a_failed_step_is_not_marked_as_an_error() {
+    let finish = |len: usize| {
+        let text = vec![text_content("x".repeat(len))];
+        Replies::default().finish(text, Vec::new(), true)["isError"].clone()
+    };
+    assert_eq!(finish(5000), true);
+    assert_eq!(finish(20_000), false);
 }
 
 #[test]
