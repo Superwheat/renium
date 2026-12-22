@@ -2930,22 +2930,39 @@ pub(super) struct ShotArgs {
     pub(super) studio: bool,
     #[arg(help = "Capture a play client", long, conflicts_with = "studio")]
     pub(super) client: bool,
+    #[command(flatten)]
+    pub(super) view: CameraArgs,
+}
+
+// Not a doc comment: clap would take it for the help of each command that
+// flattens this.
+#[derive(Args, Default, Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase", default, deny_unknown_fields)]
+pub(super) struct CameraArgs {
     #[arg(
-        help = "Move the camera here before capturing",
+        help = "Fill the picture with this Workspace path or point, from a side where nothing is in front of it",
+        long,
+        value_name = "PATH|X,Y,Z",
+        allow_hyphen_values = true
+    )]
+    pub(super) look_at: Option<String>,
+    #[arg(
+        help = "Look from here instead of the chosen side",
         long,
         value_name = "X,Y,Z",
         allow_hyphen_values = true,
         requires = "look_at"
     )]
-    pub(super) camera_position: Option<String>,
+    pub(super) from: Option<String>,
     #[arg(
-        help = "Point the camera at this position",
+        help = "Field of view for --look-at, 1 to 120 degrees",
         long,
-        value_name = "X,Y,Z",
-        allow_hyphen_values = true,
-        requires = "camera_position"
+        value_name = "DEGREES",
+        requires = "look_at"
     )]
-    pub(super) look_at: Option<String>,
+    pub(super) fov: Option<f64>,
+    #[arg(help = "Hide the interface for the picture and put it back", long)]
+    pub(super) no_ui: bool,
 }
 
 #[derive(Parser)]
@@ -2980,6 +2997,8 @@ pub(super) struct RecordStartArgs {
     pub(super) quality: f32,
     #[arg(help = "Record video without audio", long)]
     pub(super) no_audio: bool,
+    #[command(flatten)]
+    pub(super) view: CameraArgs,
 }
 
 #[derive(Parser)]

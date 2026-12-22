@@ -29,9 +29,16 @@ rbx re
 Render quality decides what a capture shows. `rbx gfx` reports Studio's edit and play levels (1-21, `0` = automatic) plus the in-game slider (1-10, read only). Before visual evidence of lighting, materials or effects, raise it: `rbx gfx max` for the Edit window, `rbx gfx max --player 1` for a client, or `rbx gfx set --play 21`.
 These are Studio-wide settings that persist after Studio closes (on Windows, not when set for one `--player`), so run `rbx gfx restore` (with the same `--player`) once the capture is done; never leave an override behind. Leave quality alone when measuring performance unless the task asks for a specific level.
 
-`sc --camera-position -10,5,0 --look-at -20,0,0` accepts negative coordinates. `moved: false` means the view was not held (`--output-mode json` adds the requested and actual camera).
+`rbx sc --look-at Workspace.Dummy` (in Edit, with `-p 1` in Play, and on `rs`) fills the picture with that part, model or folder, from the first side around its front where nothing stands in front of it; in a tight room it goes nearer with a wider lens. The player's camera and controls stay as they are, so never move the camera yourself. A name that exists once needs no path. `view` in the reply says where it looked from and, in a `note`, what hides a thing from every side.
+`--from X,Y,Z` and `--fov N` choose the place and the lens instead, `--look-at X,Y,Z` takes a point, and `--no-ui` hides the interface for the picture. A recording follows a thing that moves until `re`.
 Inspect the image itself — through `rbx mcp`, screenshot steps (`sc`, `inp --shot`, `play --shot`, `test --shot`, `wait --shot`) return the captured image inline as an MCP image block after the text, so no separate file read is needed; a capture too large to inline is named with its path, open that file.
 For a sequence, use `images:"last"` to see only the final capture or `images:"none"` to get only the paths. `--studio` captures the Studio window, including its play view during ordinary Play. `clickSize` appears when picture pixels are not click units, as on a scaled display (see the input guide).
+
+### What looks wrong
+
+A picture of a running client, `sc --preview`, `dev set` during Play and `rbx ui PATH -p 1` check what is on the screen, and `looksWrong` in the reply names each fault with its path and number, worst first, six lines at most: text cut off, wider than its box or broken inside a word; something off the screen, cut by its parent or under Roblox's own buttons; controls or texts on top of each other; a button too small to tap on a touch device; a picture stretched or not loaded; something a few pixels beside its middle, row or column; an uneven gap; letters or an icon drawn beside the middle of their button.
+`--look-at PATH`, and any picture after parts or models were added or moved in Edit, say what floats above the ground, is sunk into it, is inside another part, is all black, has no texture or shows its back to the spawn.
+Fix each line or, when it is meant that way, leave it. For ten minutes a line that was told is only named under `as told before`; `rbx ui PATH -p 1` tells it again. A reply without `looksWrong` found none of these; whether it looks good is still for you to see in the picture.
 
 Captures target one window, not the desktop.
 A viewport resized mid-recording is fitted into the original canvas; `resizedFrames` reports it.
@@ -87,7 +94,7 @@ rbx dev off
 
 Use this for mobile layout, resolution, or safe areas. In your own running test `dev set` switches the client in place: the open screen and the game state stay. `dev list` groups the names it takes by form; `dev status --details` adds scaling, density and the Player Emulator state. Without Play it changes the Edit view until `dev off`. A session someone started in Studio keeps its device.
 
-Add `--orientation portrait` only when `StarterGui.ScreenOrientation` allows portrait. Several names run in turn. `--result` and `--shot` read and capture each one (`shop-iphone-7.png`), `off` in the list is Studio without a device, and the last one stays. One entry per device comes back in `devices`.
+Add `--orientation portrait` only when `StarterGui.ScreenOrientation` allows portrait. Several names run in turn. `--result` and `--shot` read and capture each one (`shop-iphone-7.png`), `off` in the list is Studio without a device, and the last one stays. One entry per device comes back in `devices`, during Play with `looksWrong` for what is wrong on that one.
 
 The reply has the client's real `viewport` and `orientation`, and `inputCapabilities` (`touch` with several devices). `orientationNote` says that the game locks the orientation, `deviceNote` which device stands in for a known one this Studio lacks. `--details` on one device adds native dimensions and density.
 

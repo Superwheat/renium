@@ -20,11 +20,13 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::{
-    BridgeServer, BridgeTarget, drawn_viewport_size, studio_capture_status, wait_for_player_bridge,
+    BridgeServer, BridgeTarget, View, drawn_viewport_size, studio_capture_status,
+    wait_for_player_bridge,
 };
 #[cfg(any(windows, target_os = "macos"))]
 use super::{client_viewport_size, recover_client_viewport};
 use crate::app::output::automation_token;
+use crate::cli::CameraArgs;
 use crate::studio::input as input_inject;
 use crate::system::files::{
     cleanup_stale_sibling_temps, replace_file_with_backup, sibling_temp_path,
@@ -50,6 +52,8 @@ struct StartRequest {
     quality: f32,
     #[serde(default = "default_audio")]
     audio: bool,
+    #[serde(default)]
+    view: CameraArgs,
 }
 
 #[derive(Deserialize)]
@@ -66,6 +70,7 @@ struct ActiveRecording {
     fps: f64,
     stop: Arc<AtomicBool>,
     worker: JoinHandle<Result<FinishedRecording>>,
+    view: Option<View>,
 }
 
 /// Frames per second the file actually holds, and whether the recording fell
@@ -1468,9 +1473,23 @@ pub(crate) fn start(
     } else {
         None
     };
+    let view_target = if use_studio {
+        probe_target
+    } else {
+        BridgeTarget::Client
+    };
+    // Longer than the recording, which ends by itself without a word.
+    let held = Some(request.max_seconds + 5.);
+    let mut view = View::take(bridge, view_target, player, &request.view, held)?;
+    let give_back = |view: &mut Option<View>| {
+        if let Some(view) = view.take() {
+            let _ = view.give_back(bridge);
+        }
+    };
     let first = input_inject::capture_window_rgba(&window, &|| {
         drawn_viewport_size(bridge, BridgeTarget::Client, player)
-    })?;
+    })
+    .inspect_err(|_| give_back(&mut view))?;
     let window_label = window.label.clone();
     let stop = Arc::new(AtomicBool::new(false));
     let thread_stop = Arc::clone(&stop);
@@ -1505,10 +1524,12 @@ pub(crate) fn start(
     let started = match ready_rx.recv() {
         Ok(Ok(started)) => started,
         Ok(Err(error)) => {
+            give_back(&mut view);
             let _ = worker.join();
             return Err(error);
         }
         Err(_) => {
+            give_back(&mut view);
             let result = worker
                 .join()
                 .map_err(|_| anyhow!("Recording worker panicked"))?;
@@ -1521,6 +1542,7 @@ pub(crate) fn start(
         .unwrap_or_default()
         .saturating_sub(started.elapsed())
         .as_millis();
+    let said = view.as_ref().map(|view| view.said.clone());
     active.push(ActiveRecording {
         id: id.clone(),
         output: output.clone(),
@@ -1529,6 +1551,7 @@ pub(crate) fn start(
         fps: request.fps,
         stop,
         worker,
+        view,
     });
     let mut result = json!({
         "recordingId": id,
@@ -1539,13 +1562,16 @@ pub(crate) fn start(
         "maxSeconds": request.max_seconds,
         "mimeType": "video/mp4",
     });
+    if let Some(said) = said {
+        result["view"] = said;
+    }
     if let Some(warning) = start_warning {
         result["frameCapWarning"] = json!(warning);
     }
     Ok(result)
 }
 
-pub(crate) fn end(parameters: &Value) -> Result<Value> {
+pub(crate) fn end(parameters: &Value, bridge: &BridgeServer) -> Result<Value> {
     let request: EndRequest =
         serde_json::from_value(parameters.clone()).context("Invalid record-end payload")?;
     let active = {
@@ -1574,6 +1600,10 @@ pub(crate) fn end(parameters: &Value) -> Result<Value> {
         slot.remove(index)
     };
     active.stop.store(true, Ordering::Relaxed);
+    if let Some(view) = active.view {
+        // Gone with its Play when that has stopped.
+        let _ = view.give_back(bridge);
+    }
     let finished = active
         .worker
         .join()
@@ -1740,6 +1770,7 @@ mod tests {
 
     #[test]
     fn recording_end_saves_video_reviews_and_preserves_it_when_review_fails() {
+        let bridge = crate::studio::bridge::routing_tests::fixture();
         let root = std::env::temp_dir().join(automation_token("recording-end"));
         fs::create_dir_all(&root).unwrap();
         for (name, review, bad_review) in [
@@ -1802,10 +1833,11 @@ mod tests {
                 fps: 30.0,
                 stop,
                 worker,
+                view: None,
             });
-            assert!(end(&json!({"recordingId":"wrong"})).is_err());
+            assert!(end(&json!({"recordingId":"wrong"}), &bridge).is_err());
             done_rx.recv().unwrap();
-            let mut result = end(&json!({"recordingId":name})).unwrap();
+            let mut result = end(&json!({"recordingId":name}), &bridge).unwrap();
             if review {
                 let selection = crate::cli::ReviewSelection {
                     output: bad_review.then(|| root.join("sheet.txt")),
@@ -1827,7 +1859,7 @@ mod tests {
             } else {
                 assert!(result.get("review").is_none());
             }
-            assert!(end(&json!({})).is_err());
+            assert!(end(&json!({}), &bridge).is_err());
         }
         assert!(
             fs::read_dir(&root)

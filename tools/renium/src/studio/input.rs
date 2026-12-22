@@ -493,21 +493,23 @@ pub fn post_text(window: &StudioWindow, text: &str) -> Result<()> {
 /// all had, or None while the size changes.
 pub type DrawnSize<'a> = &'a dyn Fn() -> Option<(i32, i32)>;
 
+/// Writes the picture and, where it is the viewport alone, gives its pixels.
 pub fn capture_window_png(
     window: &StudioWindow,
     path: &std::path::Path,
     drawn_size: DrawnSize<'_>,
-) -> Result<(u32, u32)> {
+) -> Result<(u32, u32, Option<Vec<u8>>)> {
     #[cfg(windows)]
     {
         let (width, height, pixels) = capture_window_rgba(window, drawn_size)?;
         write_png(path, width, height, &pixels)?;
-        Ok((width, height))
+        Ok((width, height, Some(pixels)))
     }
     #[cfg(not(windows))]
     {
         let _ = drawn_size;
-        platform::capture_window_png(&window.handle, path)
+        let (width, height) = platform::capture_window_png(&window.handle, path)?;
+        Ok((width, height, None))
     }
 }
 
