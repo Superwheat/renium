@@ -2242,16 +2242,16 @@ pub(crate) fn select_bridge_context_for_request(
     selection
 }
 
-/// The selection of a play start request, given up with the process-wide
-/// request gate while the start waits for Studio.
-struct PlayStartWait<'a> {
+/// The selection of a play start or stop request, given up with the
+/// process-wide request gate while it waits for Studio.
+struct PlayWait<'a> {
     context: &'a automation::BoundContext,
     bridge: &'a BridgeServer,
     keep_pins: bool,
     selection: std::cell::RefCell<Option<bound_context::Selection>>,
 }
 
-impl<'a> PlayStartWait<'a> {
+impl<'a> PlayWait<'a> {
     fn new(
         context: &'a automation::BoundContext,
         bridge: &'a BridgeServer,
@@ -2266,12 +2266,12 @@ impl<'a> PlayStartWait<'a> {
         }
     }
 
-    /// Sleeps between two polls of a play start. A request that holds the
+    /// Sleeps between two polls of a play request. One that holds the
     /// process-wide request gate restores the selection it replaced, hands
     /// the gate back for the sleep, takes it again and selects its context
     /// again: requests of other Studios run meanwhile, and none of them sees
     /// this request's selection. The gate of the request's own Edit runtime
-    /// stays held, so nothing else reaches that Edit window during the start.
+    /// stays held, so nothing else reaches that Edit window meanwhile.
     fn sleep(&self, duration: Duration) {
         if !self.bridge.holds_request_gate() {
             std::thread::sleep(duration);
@@ -2540,7 +2540,7 @@ fn automation_dispatch_operation(
         }
         op::PLAY_START | op::PLAY_STOP => {
             let parsed = studio_args::play(operation, parameters)?;
-            let wait = PlayStartWait::new(context, bridge, keep_pins, selection);
+            let wait = PlayWait::new(context, bridge, keep_pins, selection);
             start_stop_play_result(parsed, bridge, &|duration| wait.sleep(duration))
         }
         op::SHOT => {
@@ -5924,13 +5924,14 @@ mod tests {
     }
 
     /// A fixture Studio window: it answers every plugin call, reports a test
-    /// as begun once it was asked to start one, and records each call as
-    /// (window, method, the window the request named).
+    /// as begun once it was asked to start one, tells when it was asked to
+    /// start or stop one, and records each call as (window, method, the window
+    /// the request named).
     fn fixture_window(
         peer: std::net::TcpStream,
         window: &'static str,
         calls: Arc<Mutex<Vec<(String, String, String)>>>,
-        start_requested: std::sync::mpsc::Sender<()>,
+        play_requested: std::sync::mpsc::Sender<()>,
     ) {
         use tungstenite::{Message, WebSocket};
         std::thread::spawn(move || {
@@ -5950,16 +5951,19 @@ mod tests {
                 ));
                 if params["start"] == true {
                     nonce = params["launchNonce"].clone();
-                    let _ = start_requested.send(());
+                } else if params["stop"] == true {
+                    nonce = Value::Null;
+                }
+                if params["start"] == true || params["stop"] == true {
+                    let _ = play_requested.send(());
                 }
                 let result = json!({
                     "ok": true,
                     "accepted": true,
                     "decision": params["decision"],
                     "window": window,
-                    "running": false,
+                    "running": !nonce.is_null(),
                     "starting": false,
-                    "readyForStart": true,
                     "executing": !nonce.is_null(),
                     "engineStarted": !nonce.is_null(),
                     "launchNonce": nonce,
@@ -5981,7 +5985,7 @@ mod tests {
         a: u64,
         b: u64,
         calls: Arc<Mutex<Vec<(String, String, String)>>>,
-        start_requested: Mutex<std::sync::mpsc::Receiver<()>>,
+        play_requested: Mutex<std::sync::mpsc::Receiver<()>>,
         next_request: std::sync::atomic::AtomicU64,
     }
 
@@ -5999,14 +6003,14 @@ mod tests {
             let bridge = Arc::new(fixture());
             let state = automation::State::default();
             let calls = Arc::new(Mutex::new(Vec::new()));
-            let (start_request, start_requested) = std::sync::mpsc::channel();
+            let (play_request, play_requested) = std::sync::mpsc::channel();
             let mut contexts = Vec::new();
             for (window, place) in [("gate-a", 21), ("gate-b", 22)] {
                 fixture_window(
                     connect(&bridge, 0, edit_info(window, place)),
                     window,
                     Arc::clone(&calls),
-                    start_request.clone(),
+                    play_request.clone(),
                 );
                 let bound = automation_parse_response_with_lease(
                     &signed_fixture_request(
@@ -6031,32 +6035,39 @@ mod tests {
                 a: contexts[0],
                 b: contexts[1],
                 calls,
-                start_requested: Mutex::new(start_requested),
+                play_requested: Mutex::new(play_requested),
                 next_request: std::sync::atomic::AtomicU64::new(100),
             })
         }
 
-        /// Begins a play start of `gate-a` and returns once the window was
-        /// asked to start the test: the start then waits, poll after poll,
-        /// for the test server to connect.
-        fn begin_play_start(self: &Arc<Self>) -> Answer {
+        /// Begins `play` and returns once the window of `gate-a` was asked to
+        /// start or stop a test: the request then waits, poll after poll, for
+        /// the test server to connect or to close.
+        fn begin(
+            self: &Arc<Self>,
+            play: fn(&Self) -> std::result::Result<Value, String>,
+        ) -> Answer {
             let (done, ended) = std::sync::mpsc::channel();
             let studios = Arc::clone(self);
             std::thread::spawn(move || {
-                let _ = done.send(studios.play_start());
+                let _ = done.send(play(&studios));
             });
-            self.start_requested
+            self.play_requested
                 .lock_recover()
                 .recv_timeout(GATE_TEST_WAIT)
-                .expect("gate-a was not asked to start a test");
+                .expect("gate-a was not asked to start or stop a test");
             ended
         }
 
-        /// One start attempt of `gate-a` behind the gates, the selection and
-        /// the wait of a play-start request.
-        fn play_start(&self) -> std::result::Result<Value, String> {
+        /// Runs `play` behind the gates, the selection and the wait of a play
+        /// request of `gate-a`.
+        fn behind_play_gates(
+            &self,
+            operation: u16,
+            play: impl FnOnce(crate::studio::automation::PollWait<'_>) -> Result<Value>,
+        ) -> std::result::Result<Value, String> {
             let request: automation::Request = serde_json::from_value(json!({
-                "v": 1, "id": 90, "op": op::PLAY_START, "cx": self.a, "p": {}
+                "v": 1, "id": 90, "op": operation, "cx": self.a, "p": {}
             }))
             .unwrap();
             let _gates = edit_request_guard(&request, &self.state, &self.bridge, 0.1, None)
@@ -6064,16 +6075,8 @@ mod tests {
             let context = resolve_connected_context(&self.state, &self.bridge, self.a, 0.1)
                 .map_err(|failure| failure.0.m)?;
             let selection = select_bridge_context_for_request(&context, &self.bridge, false);
-            let wait = PlayStartWait::new(&context, &self.bridge, false, selection);
-            let launch = crate::studio::automation::TestLaunch {
-                nonce: "gate-launch".into(),
-                edit_runtime_id: "gate-a".into(),
-            };
-            let result = crate::studio::automation::start_fixture_launch(
-                &self.bridge,
-                &launch,
-                &|duration| wait.sleep(duration),
-            );
+            let wait = PlayWait::new(&context, &self.bridge, false, selection);
+            let result = play(&|duration| wait.sleep(duration));
             let selected = crate::app::context::automation_runtime();
             let pinned = self
                 .bridge
@@ -6086,25 +6089,44 @@ mod tests {
             ));
             if selected.as_deref() != Some("gate-a") || pinned.as_deref().ok() != Some("gate-a") {
                 return Err(format!(
-                    "after its waits the play start had selected {selected:?} and pinned {pinned:?}"
+                    "after its waits the play request had selected {selected:?} and pinned {pinned:?}"
                 ));
             }
             result.map_err(|error| format!("{error:#}"))
         }
 
+        fn play_start(&self) -> std::result::Result<Value, String> {
+            self.behind_play_gates(op::PLAY_START, |wait| {
+                let launch = crate::studio::automation::TestLaunch {
+                    nonce: "gate-launch".into(),
+                    edit_runtime_id: "gate-a".into(),
+                };
+                crate::studio::automation::start_fixture_launch(&self.bridge, &launch, wait)
+            })
+        }
+
+        fn play_stop(&self) -> std::result::Result<Value, String> {
+            self.behind_play_gates(op::PLAY_STOP, |wait| {
+                crate::studio::automation::stop_play_session(&self.bridge, "gate-a", None, wait)
+            })
+        }
+
         /// Connects the test server of `gate-a`'s launch, which is what the
-        /// play start waits for.
-        fn connect_test_server(&self) {
+        /// play start waits for, and returns its connection.
+        fn connect_test_server(&self) -> std::net::TcpStream {
             use crate::studio::bridge::BRIDGE_ROLE_PLAY_SERVER;
             use crate::studio::bridge::routing_tests::{connect, play_info};
             let mut info = play_info("gate-a-server", "gate-a", BRIDGE_ROLE_PLAY_SERVER, "", 21);
             info.launch_nonce = "gate-launch".into();
+            let server = connect(&self.bridge, 0, info);
+            let connection = server.try_clone().unwrap();
             fixture_window(
-                connect(&self.bridge, 0, info),
+                server,
                 "gate-a-server",
                 Arc::clone(&self.calls),
                 std::sync::mpsc::channel().0,
             );
+            connection
         }
 
         /// A gated Edit request of `context` that names the window it is for.
@@ -6208,7 +6230,7 @@ mod tests {
             return;
         }
         let studios = TwoStudios::open();
-        let play = studios.begin_play_start();
+        let play = studios.begin(TwoStudios::play_start);
         let queued = [
             studios.send_edit_request(studios.a, "gate-a"),
             studios.send_edit_request(studios.a, "gate-a"),
@@ -6278,6 +6300,40 @@ mod tests {
             None,
             "a request left its selection behind"
         );
+        let _ = std::fs::remove_dir_all(&studios.root);
+    }
+
+    #[test]
+    fn a_play_stop_waits_for_the_test_to_close_and_leaves_other_studios_free() {
+        if !runs_in_its_own_process(
+            "a_play_stop_waits_for_the_test_to_close_and_leaves_other_studios_free",
+        ) {
+            return;
+        }
+        let studios = TwoStudios::open();
+        let play = studios.begin(TwoStudios::play_start);
+        let server = studios.connect_test_server();
+        play.recv_timeout(GATE_TEST_WAIT)
+            .expect("the play start did not end")
+            .unwrap();
+        let stop = studios.begin(TwoStudios::play_stop);
+        let answer = studios
+            .send_edit_request(studios.b, "gate-b")
+            .recv_timeout(GATE_TEST_WAIT)
+            .expect("gate-b waited for gate-a's play stop")
+            .unwrap();
+        assert_eq!(answer["window"], "gate-b");
+        assert!(
+            stop.try_recv().is_err(),
+            "the stop ended while the test server was still open"
+        );
+        server.shutdown(std::net::Shutdown::Both).unwrap();
+        let stopped = stop
+            .recv_timeout(GATE_TEST_WAIT)
+            .expect("the play stop did not end")
+            .unwrap();
+        assert_eq!(stopped["action"], "stop");
+        studios.assert_calls_stayed_in_their_studios();
         let _ = std::fs::remove_dir_all(&studios.root);
     }
 

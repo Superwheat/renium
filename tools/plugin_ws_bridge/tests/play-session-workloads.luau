@@ -1,0 +1,191 @@
+local fs = require("@lune/fs")
+local luau = require("@lune/luau")
+local roblox = require("@lune/roblox")
+
+local PREVIOUS = "Failed to start the test because a previous one is still in progress"
+local moduleSource = fs.readFile("tools/plugin_ws_bridge/BridgeRuntimeApi.module.luau")
+
+local function studio(role)
+	local self = { calls = {}, executions = 0, running = role ~= "edit", endTestWorks = true, refusals = 0 }
+	local now, waiting = 0, {}
+	local executor
+	local function resume(thread, ...)
+		local ok, problem = coroutine.resume(thread, ...)
+		assert(ok, problem)
+		return thread
+	end
+	function self.frame(seconds)
+		now += seconds or 1 / 60
+		local due = waiting
+		waiting = {}
+		for _, thread in due do
+			resume(thread)
+		end
+	end
+	function self.finishTest(value)
+		assert(executor ~= nil, "the call that runs the test was cancelled")
+		resume(executor, value)
+	end
+	local function execute()
+		self.executions += 1
+		if self.refusals > 0 then
+			self.refusals -= 1
+			error(PREVIOUS)
+		end
+		executor = coroutine.running()
+		return coroutine.yield()
+	end
+	local testService = {
+		ExecutePlayModeAsync = execute,
+		ExecuteMultiplayerTestAsync = execute,
+		EndTest = function()
+			table.insert(self.calls, "EndTest")
+			assert(self.endTestWorks, "EndTest: can only be called from the server DataModel")
+		end,
+	}
+	local services = {
+		StudioTestService = setmetatable({}, {
+			__index = function(_, key)
+				return if key == "EditModeActive" then not self.running else testService[key]
+			end,
+			__newindex = function()
+				table.insert(self.calls, "EditModeActive")
+			end,
+		}),
+		RunService = {
+			RunState = roblox.Enum.RunState.Stopped,
+			IsEdit = function() return role == "edit" end,
+			IsRunning = function() return role ~= "edit" and self.running end,
+			IsClient = function() return false end,
+			IsServer = function() return true end,
+			IsStudio = function() return true end,
+			Stop = function() table.insert(self.calls, "RunService.Stop") end,
+		},
+		HttpService = { GenerateGUID = function() return "guid" end },
+		Players = {
+			GetPlayers = function() return { { Name = "Player1" } } end,
+			GetChildren = function() return {} end,
+		},
+	}
+	local anyMember = setmetatable({ Connect = function() return { Disconnect = function() end } end }, {
+		__call = function() return {} end,
+	})
+	local anyService = setmetatable({}, { __index = function() return anyMember end })
+	local codec = {}
+	local RuntimeApi = luau.load(moduleSource, {
+		environment = {
+			game = {
+				Name = "Place",
+				GetService = function(_, name) return services[name] or anyService end,
+				GetAttribute = function() return nil end,
+				SetAttribute = function() end,
+			},
+			workspace = {},
+			Enum = roblox.Enum,
+			os = setmetatable({ clock = function() return now end }, { __index = os }),
+			script = { Parent = { BridgeValueCodec = codec } },
+			task = {
+				spawn = function(callback, ...) return resume(coroutine.create(callback), ...) end,
+				defer = function(callback, ...) return resume(coroutine.create(callback), ...) end,
+				wait = function()
+					table.insert(waiting, coroutine.running())
+					coroutine.yield()
+					return 1 / 60
+				end,
+				delay = function() end,
+				cancel = function(thread)
+					coroutine.close(thread)
+					executor = if executor == thread then nil else executor
+				end,
+			},
+			require = function(module)
+				assert(module == codec)
+				return module
+			end,
+		},
+	})()
+	self.api = RuntimeApi.create({}, {
+		runtimeId = `test-{role}`,
+		bridgeRole = role,
+		assertRequestLeaseActive = function() end,
+		assertSessionOwnership = function() end,
+	})
+	function self.play(params)
+		local answer
+		local thread = resume(coroutine.create(function()
+			answer = self.api.startStopPlay(params)
+		end))
+		assert(coroutine.status(thread) == "dead", "a play request must not wait for Studio")
+		return answer
+	end
+	return self
+end
+
+do
+	local server = studio("play-server")
+	server.play({ stop = true })
+	server.play({ stop = true })
+	assert(table.concat(server.calls, ",") == "EndTest", `a test is ended once, got {table.concat(server.calls, ",")}`)
+	local listed = server.play({ listPlayers = true })
+	assert(listed.running and listed.players[1] == "Player1")
+	server.running = false
+	assert(not server.play({ listPlayers = true }).running, "players of a server that does not run yet are not ready")
+
+	server = studio("play-server")
+	server.endTestWorks = false
+	server.play({ stop = true })
+	assert(table.concat(server.calls, ",") == "EndTest,EditModeActive,RunService.Stop",
+		`a refused EndTest falls back, got {table.concat(server.calls, ",")}`)
+end
+
+do
+	local edit = studio("edit")
+	edit.endTestWorks = false
+	assert(edit.play({ start = true, launchNonce = "first" }).executing)
+	edit.running = true
+	edit.frame()
+	edit.play({ stop = true, launchNonce = "first" })
+	edit.running = false
+	edit.frame()
+	edit.frame(5)
+	local closing = edit.play({})
+	assert(not closing.running and closing.executing, "a test whose close callbacks still run has not ended")
+	assert(closing.launchNonce == nil and closing.endedLaunchNonce == "first")
+	edit.finishTest(true)
+	local ended = edit.play({})
+	assert(not ended.running and not ended.executing and ended.lastResult == true)
+	local second = edit.play({ start = true, launchNonce = "second" })
+	assert(second.launchNonce == "second" and edit.executions == 2, "the next test starts the moment the last one ended")
+
+	edit = studio("edit")
+	edit.play({ start = true, players = 2, launchNonce = "windows" })
+	edit.frame()
+	edit.finishTest()
+	local over = edit.play({})
+	assert(not over.running and not over.starting, "a multiplayer test that ends by itself leaves nothing running")
+	assert(over.endedLaunchNonce == "windows", "its closing windows are told apart from a running test")
+end
+
+do
+	local edit = studio("edit")
+	edit.refusals = 3
+	edit.play({ start = true, launchNonce = "after-studio-button" })
+	for _ = 1, 3 do
+		assert(edit.play({}).lastError == nil, "Studio still ending its own test is not a failed start")
+		edit.frame()
+	end
+	assert(edit.executions == 4 and edit.play({}).executing)
+
+	edit = studio("edit")
+	edit.refusals = math.huge
+	edit.play({ start = true, launchNonce = "stopped" })
+	edit.play({ stop = true, launchNonce = "stopped" })
+	edit.frame()
+	assert(edit.executions == 1 and not edit.play({}).running, "a stopped start is not tried again")
+
+	edit.play({ start = true, launchNonce = "stuck" })
+	edit.frame(6)
+	local stuck = edit.play({})
+	assert(not stuck.running and not stuck.executing and string.find(stuck.lastError, PREVIOUS, 1, true))
+end
+print("Play starts when Studio has ended the last test and leaves close callbacks alone")

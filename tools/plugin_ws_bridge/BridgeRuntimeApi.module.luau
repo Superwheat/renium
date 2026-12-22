@@ -40,7 +40,7 @@ local CORE_GUI_DISMISS_LABELS = {
 }
 -- How many clickable paths a refused click names.
 local CLICKABLE_PATH_LIMIT = 12
-local PLAY_RESTART_SETTLE_SECONDS = 2
+local PREVIOUS_TEST_END_SECONDS = 5
 local runnerSequence = 0
 
 local function truncateText(text, maxBytes)
@@ -567,11 +567,10 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 		lastStartedAt = 0,
 		lastStoppedAt = 0,
 		launchNonce = nil,
+		endedLaunchNonce = nil,
 		executionPending = false,
-		executionToken = nil,
-		executionThread = nil,
 		stopRequested = false,
-		readyAt = 0,
+		testEnded = false,
 	}
 	local deviceSimulatorReadyAt = os.clock() + 4
 	local deviceSimulatorStatusCache = nil
@@ -4440,18 +4439,6 @@ updateMouse()
 			or (editModeOk and editModeActive == false)
 	end
 
-	local function waitForStopped(timeoutSeconds, operationGeneration)
-		local deadline = os.clock() + timeoutSeconds
-		while os.clock() < deadline do
-			assertOperationOwnership(operationGeneration)
-			if not api.isPlayModeRunning() then
-				return true
-			end
-			task.wait(0.05)
-		end
-		return not api.isPlayModeRunning()
-	end
-
 	local function releasePlayOwnership()
 		if playSession.launchNonce ~= nil and game:GetAttribute("__ReniumLaunchNonce") == playSession.launchNonce then
 			game:SetAttribute("__ReniumLaunchNonce", nil)
@@ -4476,22 +4463,8 @@ updateMouse()
 		playSession.starting = false
 		playSession.stopRequested = false
 		playSession.lastStoppedAt = os.clock()
+		playSession.endedLaunchNonce = playSession.launchNonce or playSession.endedLaunchNonce
 		releasePlayOwnership()
-	end
-
-	local function cancelPendingPlayExecution()
-		local thread = playSession.executionThread
-		if thread ~= nil and coroutine.status(thread) ~= "dead" then
-			local cancelled = pcall(task.cancel, thread)
-			if not cancelled then
-				return false
-			end
-		end
-		playSession.executionPending = false
-		playSession.executionToken = nil
-		playSession.executionThread = nil
-		playSession.readyAt = os.clock() + PLAY_RESTART_SETTLE_SECONDS
-		return true
 	end
 
 	local function matchingOwnedPlayLaunch(ownerGeneration): boolean
@@ -4511,10 +4484,6 @@ updateMouse()
 			action = action,
 			running = running,
 			starting = playSession.starting,
-			readyForStart = not running
-				and not playSession.starting
-				and not playSession.executionPending
-				and os.clock() >= playSession.readyAt,
 			-- The daemon tells a start Studio ignored (the call returned or never
 			-- showed the test) from one that is still coming up.
 			engineRunning = engineRunning,
@@ -4523,6 +4492,7 @@ updateMouse()
 			mode = playSession.mode,
 			players = playSession.players,
 			launchNonce = playSession.launchNonce,
+			endedLaunchNonce = playSession.endedLaunchNonce,
 			lastError = playSession.lastError,
 			lastResult = playSession.lastResult,
 			runState = currentRunStateText(),
@@ -4531,39 +4501,42 @@ updateMouse()
 	end
 
 	local function executeStudioTest(token, mode, testArgs, numPlayers)
-		local ok, result = pcall(function()
+		local function execute()
 			if mode == "run" then
 				return StudioTestService:ExecuteRunModeAsync(testArgs)
 			elseif mode == "multi" then
 				return (StudioTestService :: any):ExecuteMultiplayerTestAsync(numPlayers, testArgs)
 			end
 			return StudioTestService:ExecutePlayModeAsync(testArgs)
-		end)
-		if playSession.executionToken == token then
-			playSession.executionPending = false
-			playSession.executionToken = nil
-			playSession.executionThread = nil
-			playSession.readyAt = os.clock() + PLAY_RESTART_SETTLE_SECONDS
 		end
+		local ok, result = pcall(execute)
+		local giveUpAt = os.clock() + PREVIOUS_TEST_END_SECONDS
+		while
+			not ok
+			and string.find(tostring(result), "previous one is still in progress", 1, true)
+			and os.clock() < giveUpAt
+		do
+			task.wait()
+			if playSession.token ~= token or playSession.stopRequested or api.isPlayModeRunning() then
+				break
+			end
+			ok, result = pcall(execute)
+		end
+		playSession.executionPending = false
 		if playSession.token ~= token then
 			return
 		end
 		if ok then
 			playSession.lastResult = serializeApiValue(result)
-			playSession.lastError = nil
-			if playSession.stopRequested and not api.isPlayModeRunning() then
-				markPlayStopped()
-			end
-			return
+		else
+			playSession.lastError = tostring(result)
 		end
-		playSession.lastResult = nil
-		playSession.lastError = tostring(result)
 		markPlayStopped()
 	end
 
 	local function monitorStudioTest(token)
 		while playSession.token == token and playSession.active and not api.isPlayModeRunning() do
-			task.wait(0.05)
+			task.wait()
 		end
 		if playSession.token ~= token or not playSession.active then
 			return
@@ -4571,12 +4544,9 @@ updateMouse()
 		playSession.engineStarted = true
 		playSession.starting = false
 		while playSession.token == token and api.isPlayModeRunning() do
-			task.wait(0.05)
+			task.wait()
 		end
 		if playSession.token == token and playSession.active then
-			if playSession.stopRequested then
-				cancelPendingPlayExecution()
-			end
 			markPlayStopped()
 		end
 	end
@@ -4663,7 +4633,7 @@ updateMouse()
 			return playStatus("status")
 		end
 		if params.listPlayers == true then
-			return { ok = true, action = "players", players = testPlayerNames() }
+			return { ok = true, action = "players", running = RunService:IsRunning(), players = testPlayerNames() }
 		end
 		local operationGeneration = cancellationGeneration
 		assertOperationOwnership(operationGeneration)
@@ -4704,7 +4674,6 @@ updateMouse()
 				end
 				playSession.token += 1
 				playSession.executionPending = true
-				playSession.executionToken = playSession.token
 				playSession.stopRequested = false
 				playSession.active = true
 				playSession.starting = true
@@ -4744,9 +4713,7 @@ updateMouse()
 					},
 					value = params.args,
 				}
-				playSession.executionThread = task.spawn(function()
-					executeStudioTest(token, mode, testArgs, numPlayers)
-				end)
+				task.spawn(executeStudioTest, token, mode, testArgs, numPlayers)
 				task.spawn(monitorStudioTest, token)
 			end
 		elseif shouldStop then
@@ -4760,74 +4727,31 @@ updateMouse()
 				return { ok = false, error = "The active Studio test does not match this Renium launch" }
 			end
 			playSession.stopRequested = true
-			local attempts = {}
-			local function attempt(label, callback)
-				local attemptOk, attemptErr = pcall(callback)
-				local errorMessage = if attemptOk then nil else tostring(attemptErr)
-				attempts[#attempts + 1] = {
-					method = label,
-					ok = attemptOk,
-					error = errorMessage,
-				}
-				return attemptOk
+			if not api.isPlayModeRunning() and not playSession.executionPending then
+				markPlayStopped()
 			end
-			local function requestStop()
-				if operationGeneration ~= cancellationGeneration then
+			task.defer(function()
+				if operationGeneration ~= cancellationGeneration or playSession.testEnded then
 					return
 				end
 				local studioTestService = StudioTestService :: any
 				if runtimeContext.bridgeRole == "play-client" then
 					local canLeaveOk, canLeave = pcall(studioTestService.CanLeaveTest, studioTestService)
 					if canLeaveOk and canLeave then
-						attempt("LeaveTest", function()
-							studioTestService:LeaveTest()
-						end)
+						pcall(studioTestService.LeaveTest, studioTestService)
 						return
 					end
 				end
-				local runService = RunService :: any
 				-- A second stop call destroys the game's scripts before BindToClose can save.
-				if attempt("EndTest", function()
-					studioTestService:EndTest(true)
-				end) then
+				if pcall(studioTestService.EndTest, studioTestService, true) then
+					playSession.testEnded = runtimeContext.bridgeRole == "play-server"
 					return
 				end
-				attempt("EditModeActive", function()
+				pcall(function()
 					studioTestService.EditModeActive = true
 				end)
-				attempt("RunService.Stop", function()
-					runService:Stop()
-				end)
-			end
-			if not api.isPlayModeRunning() and not playSession.executionPending then
-				cancelPendingPlayExecution()
-				markPlayStopped()
-			end
-			if params.waitForStopped == false then
-				task.defer(requestStop)
-				local result = playStatus(action)
-				result.stopRequested = true
-				result.attempts = attempts
-				return result
-			end
-			requestStop()
-			local stopped =
-				waitForStopped(math.clamp(tonumber(params.timeoutSeconds) or 2, 0.1, 10), operationGeneration)
-			if stopped then
-				cancelPendingPlayExecution()
-				markPlayStopped()
-			else
-				return {
-					ok = false,
-					action = action,
-					error = "Timed out waiting for Studio test session to stop",
-					attempts = attempts,
-					running = api.isPlayModeRunning(),
-					starting = playSession.starting,
-					mode = playSession.mode,
-					runState = currentRunStateText(),
-				}
-			end
+				pcall(RunService.Stop, RunService)
+			end)
 		end
 
 		assertOperationOwnership(operationGeneration)
@@ -4849,7 +4773,6 @@ updateMouse()
 			runState = currentRunStateText(),
 			playRunning = status.running,
 			playStarting = status.starting,
-			readyForStart = status.readyForStart,
 			launchNonce = status.launchNonce or game:GetAttribute("__ReniumLaunchNonce"),
 			teamCreate = RunService:IsEdit() and #game:GetService("Players"):GetChildren() > 0,
 			placeVersion = game.PlaceVersion,

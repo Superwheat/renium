@@ -210,8 +210,7 @@ pub(super) fn play(operation: u16, parameters: &Value) -> Result<StartStopPlayAr
         device: string(object, "device"),
         orientation: None,
         scaling_mode: None,
-        // The CLI waits for the players; the daemon only starts the session.
-        no_ready: true,
+        no_ready: boolean(object, "noReady")?,
         kill_orphans: false,
         push: None,
         shot: None,
