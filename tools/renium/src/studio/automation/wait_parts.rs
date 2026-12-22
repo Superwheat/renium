@@ -1,14 +1,89 @@
-//! Which part of a wait's condition kept it from holding.
-use full_moon::ast::{BinOp, Expression, LastStmt};
+//! Which part of a wait's condition kept it from holding, and where the
+//! condition has to run.
+use std::sync::LazyLock;
+
+use full_moon::ast::{
+    BinOp, Call, Expression, FunctionCall, LastStmt, Prefix, Suffix, VarExpression,
+};
+use full_moon::visitors::{Visit, Visitor};
+use regex::Regex;
 use serde_json::Value;
 
-/// A condition taken apart for one look after its wait ran out: the
-/// statements ahead of the returned expression, and that expression's `and`
-/// operands in order, each with the left side of its comparison when it is
-/// one.
+/// A condition taken apart for one look after its wait ended: the statements
+/// ahead of the returned expression, and that expression's `and` operands in
+/// order.
 pub(super) struct ConditionParts {
     prefix: String,
-    parts: Vec<(String, Option<String>)>,
+    lookups: String,
+    parts: Vec<Part>,
+}
+
+/// An operand, the left side of its comparison when it is one, and Luau that
+/// finds the GUI element it reads and the child it looks up and does not find.
+struct Part {
+    text: String,
+    side: Option<String>,
+    element: String,
+    lookups: String,
+}
+
+/// What a look found: the operand that does not hold with its value, the GUI
+/// element it reads and the parent and name of the child that is missing.
+#[derive(Default)]
+pub(super) struct Stopped {
+    pub(super) said: Option<String>,
+    pub(super) element: Option<String>,
+    pub(super) missing: Option<(String, String)>,
+}
+
+#[derive(Default)]
+struct Reads {
+    objects: Vec<String>,
+    lookups: Vec<(String, String)>,
+}
+
+impl Reads {
+    fn chain<'a>(&mut self, prefix: &Prefix, suffixes: impl Iterator<Item = &'a Suffix>) {
+        let mut read = prefix.to_string();
+        let mut objects = vec![read.clone()];
+        for suffix in suffixes {
+            if let Suffix::Call(Call::MethodCall(call)) = suffix
+                && matches!(
+                    call.name().token().to_string().as_str(),
+                    "FindFirstChild" | "WaitForChild"
+                )
+            {
+                self.lookups.push((read.clone(), call.args().to_string()));
+            }
+            read.push_str(&suffix.to_string());
+            objects.push(read.clone());
+        }
+        self.objects.extend(objects.into_iter().rev());
+    }
+
+    fn element(&self) -> String {
+        self.objects
+            .iter()
+            .map(|object| format!("__try(function() local object = ({object}\n) return object:IsA('GuiObject') and object:FindFirstAncestorOfClass('PlayerGui') and object end) or "))
+            .collect()
+    }
+
+    fn missing(&self) -> String {
+        self.lookups
+            .iter()
+            .map(|(owner, arguments)| format!("__try(function() local __owner = ({owner}\n) return (function(name, deep) return __owner:FindFirstChild(name, deep == true) == nil and {{ __owner:GetFullName(), name }} end){arguments} end) or "))
+            .collect()
+    }
+}
+
+impl Visitor for Reads {
+    fn visit_var_expression(&mut self, node: &VarExpression) {
+        self.chain(node.prefix(), node.suffixes());
+    }
+
+    fn visit_function_call(&mut self, node: &FunctionCall) {
+        self.chain(node.prefix(), node.suffixes());
+    }
 }
 
 fn unwrapped(mut expression: &Expression) -> &Expression {
@@ -53,8 +128,7 @@ fn compared_side(operand: &Expression) -> Option<String> {
 
 impl ConditionParts {
     /// The parts of a wait's probe body, `return (EXPRESSION)` or a chunk that
-    /// returns one. A condition that is one plain value has nothing to take
-    /// apart.
+    /// returns one.
     pub(super) fn of(body: &str) -> Option<Self> {
         let parsed = full_moon::parse_fallible(body, full_moon::LuaVersion::luau());
         if !parsed.errors().is_empty() {
@@ -70,48 +144,62 @@ impl ConditionParts {
         let parts = found
             .into_iter()
             .map(|operand| {
-                (
-                    operand.to_string().trim().to_string(),
-                    compared_side(operand),
-                )
+                let mut reads = Reads::default();
+                operand.visit(&mut reads);
+                Part {
+                    text: operand.to_string().trim().to_string(),
+                    side: compared_side(operand),
+                    element: reads.element(),
+                    lookups: reads.missing(),
+                }
             })
-            .collect::<Vec<_>>();
-        if parts.len() < 2 && parts.iter().all(|(_, side)| side.is_none()) {
-            return None;
-        }
+            .collect();
+        let mut ahead = Reads::default();
         let prefix = block
             .stmts()
-            .map(|statement| statement.to_string().trim().to_string())
+            .map(|statement| {
+                statement.visit(&mut ahead);
+                statement.to_string().trim().to_string()
+            })
             .collect::<Vec<_>>()
             .join("\n");
-        Some(Self { prefix, parts })
+        Some(Self {
+            prefix,
+            lookups: ahead.missing(),
+            parts,
+        })
     }
 
     /// Luau that evaluates the operands in order and returns `true`, the
-    /// number of the first that does not hold (0 when all do), its value and
-    /// the value of its compared side.
+    /// number of the first that does not hold (0 when all do), its value, the
+    /// value of its compared side, the element it reads and the parent and
+    /// name of the child it did not find.
     pub(super) fn probe(&self) -> String {
         let mut code = format!(
-            "{}\nlocal function __read(read)\n\tlocal ok, value = pcall(read)\n\tif not ok then return false, 'error: ' .. tostring(value) end\n\treturn value, tostring(value)\nend\n",
+            "{}\nlocal function __read(read)\n\tlocal ok, value = pcall(read)\n\tif not ok then return false, 'error: ' .. tostring(value) end\n\treturn value, tostring(value)\nend\nlocal function __try(read)\n\tlocal ok, value = pcall(read)\n\treturn ok and value\nend\n",
             self.prefix
         );
-        for (index, (part, side)) in self.parts.iter().enumerate() {
-            let side = match side {
-                Some(side) => format!("select(2, __read(function() return ({side}\n) end))"),
+        for (index, part) in self.parts.iter().enumerate() {
+            let side = match &part.side {
+                Some(side) => format!("(select(2, __read(function() return ({side}\n) end)))"),
                 None => "nil".to_string(),
             };
             code.push_str(&format!(
-                "do\n\tlocal holds, text = __read(function() return ({part}\n) end)\n\tif not holds then return true, {}, text, {side} end\nend\n",
-                index + 1
+                "do\n\tlocal __holds, __text = __read(function() return ({}\n) end)\n\tif not __holds then return true, {}, __text, {side}, {}false, {}__text == 'nil' and ({}false) end\nend\n",
+                part.text,
+                index + 1,
+                part.element,
+                part.lookups,
+                self.lookups,
             ));
         }
         code.push_str("return true, 0");
         code
     }
 
-    /// What the probe's results say in words: the operand that does not hold
-    /// and the value that makes it so.
-    pub(super) fn stopped_at(&self, results: &[Value]) -> Option<String> {
+    /// What the probe's results say. A condition that is one plain value has
+    /// no operand to name.
+    pub(super) fn stopped_at(&self, results: &[Value]) -> Option<Stopped> {
         const SHOWN: usize = 120;
         let shown = |value: Option<&Value>| {
             let text = value.and_then(Value::as_str)?;
@@ -121,13 +209,262 @@ impl ConditionParts {
             })
         };
         let number = results.get(1).and_then(Value::as_u64)? as usize;
-        let (part, side) = self.parts.get(number.checked_sub(1)?)?;
+        let Part { text, side, .. } = self.parts.get(number.checked_sub(1)?)?;
         let value = shown(results.get(2))?;
-        Some(match (side, shown(results.get(3))) {
+        let said = match (side, shown(results.get(3))) {
             (Some(side), Some(side_value)) if !value.starts_with("error: ") => {
-                format!("`{part}` does not hold: `{side}` is {side_value}")
+                Some(format!("`{text}` does not hold: `{side}` is {side_value}"))
             }
-            _ => format!("`{part}` is {value}"),
+            (None, _) if self.parts.len() == 1 => None,
+            _ => Some(format!("`{text}` is {value}")),
+        };
+        let found = |index: usize| results.get(index).unwrap_or(&Value::Null);
+        Some(Stopped {
+            said,
+            element: found(4)["path"]
+                .as_str()
+                .and_then(|path| path.split_once(".PlayerGui."))
+                .map(|(_, path)| path.to_string()),
+            missing: found(5)[0]
+                .as_str()
+                .zip(found(5)[1].as_str())
+                .map(|(parent, name)| (parent.to_string(), name.to_string())),
         })
+    }
+}
+
+/// The client a condition has to run on, by name or number: the one whose
+/// PlayerGui it looks into, or the first when it reads LocalPlayer.
+pub(crate) fn condition_client(condition: &str) -> Option<String> {
+    static NEXT: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r#"\bPlayerGui\b(?:["']\s*(?:,\s*[\w.]+\s*)?)?[)\]\s]*([A-Za-z]+|[~=]=|[^\s\w]?)"#,
+        )
+        .expect("valid PlayerGui pattern")
+    });
+    static OWNER: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r#"\bPlayers(?:\.|\[\s*["']|:(?:FindFirst|WaitFor)Child\(\s*["'])(\w+)["'\])\s]*[.:]\s*(?:(?:FindFirst|WaitFor)Child(?:OfClass|WhichIsA)?\(\s*["'])?PlayerGui\b"#,
+        )
+        .expect("valid player pattern")
+    });
+    let looks_in = NEXT
+        .captures_iter(condition)
+        .any(|found| !matches!(&found[1], "" | "~=" | "==" | "and" | "or" | "then" | ","));
+    if !looks_in && !condition.contains("LocalPlayer") {
+        return None;
+    }
+    Some(
+        OWNER
+            .captures(condition)
+            .map(|found| found[1].to_string())
+            .filter(|name| name != "LocalPlayer")
+            .unwrap_or_else(|| "1".to_string()),
+    )
+}
+
+/// The parent's full name and the child's name in a Luau error about a
+/// missing member.
+pub(super) fn missing_member(error: &str) -> Option<(String, String)> {
+    let (name, owner) = error.split_once(" is not a valid member of ")?;
+    let (_, path) = owner.split_once('"')?;
+    let (path, _) = path.rsplit_once('"')?;
+    Some((path.to_string(), name.rsplit(": ").next()?.to_string()))
+}
+
+/// The names a body indexes with the key of an "attempt to index nil" error
+/// and never declares or assigns.
+pub(super) fn undeclared_names(body: &str, error: &str) -> Vec<String> {
+    let Some((_, key)) = error.split_once("attempt to index nil with '") else {
+        return Vec::new();
+    };
+    let key = regex::escape(key.split('\'').next().unwrap_or_default());
+    let mut names = Regex::new(&format!(
+        r"(?:^|[^\w.:])([A-Za-z_]\w*)\s*[.:]\s*{key}(?:\W|$)"
+    ))
+    .map(|read| {
+        read.captures_iter(body)
+            .map(|found| found[1].to_string())
+            .collect::<Vec<_>>()
+    })
+    .unwrap_or_default();
+    names.retain(|name| {
+        Regex::new(&format!(
+            r"\b(?:local|for|function)\b[^=]*\b{name}\b|\b{name}\b\s*(?:=[^=]|,)"
+        ))
+        .is_ok_and(|declared| !declared.is_match(body))
+    });
+    names
+}
+
+/// Whether an error comes from the expression itself, whatever the game does.
+pub(super) fn always_fails(error: &str) -> bool {
+    static FIXED: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r#"is not a valid member of "Enum|is not a valid Service name|lacking capability|attempt to (?:compare|perform arithmetic|concatenate|call) .*\b(?:Instance|Vector[23]|CFrame|EnumItem|Color3|UDim2?)\b"#,
+        )
+        .expect("valid error pattern")
+    });
+    FIXED.is_match(error) && !error.contains("nil")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_look_names_the_operand_the_element_and_the_child_that_stop_a_wait() {
+        let lua = mlua::Lua::new();
+        lua.load(
+            r#"
+            local function object(class, name, parent, props)
+                local made = props or {}
+                made.path = if parent then parent.path .. '.' .. name else name
+                made.GetFullName = function() return made.path end
+                made.IsA = function(_, asked) return asked == class end
+                made.FindFirstAncestorOfClass = function(_, asked) return string.find(made.path, asked, 1, true) ~= nil end
+                made.FindFirstChild = function(self, child) return rawget(self, child) end
+                if parent then parent[name] = made end
+                return made
+            end
+            workspace = object('Workspace', 'Workspace')
+            object('Folder', 'Lobby', workspace)
+            gui = object('PlayerGui', 'PlayerGui', object('Player', 'Ann', object('Players', 'Players')))
+            local news = object('GuiObject', 'News', object('LayerCollector', 'Main', gui), { Visible = false })
+            object('TextLabel', 'Title', news, { Text = { Size = 4 } })
+            "#,
+        )
+        .exec()
+        .unwrap();
+        let look = |condition: &str| {
+            let parts = ConditionParts::of(condition).unwrap();
+            let results: mlua::Table = lua
+                .load(format!(
+                    "return table.pack((function()\n{}\nend)())",
+                    parts.probe()
+                ))
+                .eval()
+                .unwrap();
+            let results = (1..=6)
+                .map(|index| match results.get::<mlua::Value>(index).unwrap() {
+                    mlua::Value::Table(table) => table.get::<String>("path").map_or_else(
+                        |_| {
+                            serde_json::json!([
+                                table.get::<String>(1).unwrap(),
+                                table.get::<String>(2).unwrap()
+                            ])
+                        },
+                        |path| serde_json::json!({ "path": path }),
+                    ),
+                    value => serde_json::to_value(value).unwrap(),
+                })
+                .collect::<Vec<_>>();
+            parts.stopped_at(&results)
+        };
+        let plain = look("return (gui.Main.News.Visible\n)").unwrap();
+        assert_eq!(plain.said, None);
+        assert_eq!(plain.element.as_deref(), Some("Main.News"));
+        assert_eq!(plain.missing, None);
+        let deep =
+            look("local main = gui.Main return workspace.Lobby and main.News.Title.Text.Size == 5")
+                .unwrap();
+        assert_eq!(
+            deep.said.as_deref(),
+            Some(
+                "`main.News.Title.Text.Size == 5` does not hold: `main.News.Title.Text.Size` is 4"
+            )
+        );
+        assert_eq!(deep.element.as_deref(), Some("Main.News"));
+        let ads = Some(("Workspace.Lobby".to_string(), "Rewarded Ads".to_string()));
+        for condition in [
+            "return workspace.Lobby:FindFirstChild(\"Rewarded Ads\") ~= nil",
+            "local ads = workspace.Lobby:FindFirstChild('Rewarded Ads', true) return ads and ads.Open",
+        ] {
+            let lookup = look(condition).unwrap();
+            assert_eq!(lookup.missing, ads, "{condition}");
+            assert_eq!(lookup.element, None);
+        }
+        assert!(look("return workspace.Lobby ~= nil").is_none());
+    }
+
+    #[test]
+    fn a_condition_that_looks_into_a_player_gui_belongs_to_that_client() {
+        for (condition, client) in [
+            ("game.Players.LocalPlayer.PlayerGui.Main.Shop.Visible", "1"),
+            ("game.Players.LocalPlayer:GetAttribute('Ready')", "1"),
+            (
+                "game.Players:GetPlayers()[1].PlayerGui.Main.Shop.Visible",
+                "1",
+            ),
+            ("game.Players.Ann.PlayerGui.Main.Shop.Visible", "Ann"),
+            (
+                "game.Players['Ann']:WaitForChild('PlayerGui', 5).Main.Shop.Visible",
+                "Ann",
+            ),
+            (
+                "game.Players:FindFirstChild(\"Ann\").PlayerGui:FindFirstChild('Main')",
+                "Ann",
+            ),
+            (
+                "local gui = game.Players.Ann.PlayerGui return gui.Main.Enabled",
+                "Ann",
+            ),
+        ] {
+            assert_eq!(
+                condition_client(condition).as_deref(),
+                Some(client),
+                "{condition}"
+            );
+        }
+        for condition in [
+            "workspace.Door.Open.Value",
+            "game.Players.Ann:FindFirstChild('PlayerGui')",
+            "game.Players.Ann:FindFirstChild('PlayerGui') ~= nil and shared.Ready",
+            "game.Players.Ann:FindFirstChildOfClass(\"PlayerGui\") and workspace.Door",
+        ] {
+            assert_eq!(condition_client(condition), None, "{condition}");
+        }
+    }
+
+    #[test]
+    fn only_what_no_game_changes_makes_an_error_last() {
+        let missing = |error| missing_member(error).unwrap();
+        assert_eq!(
+            missing(
+                "ServerScriptService.Runner_3:45: Buy Button is not a valid member of Folder \"Workspace.Lobby\""
+            ),
+            ("Workspace.Lobby".to_string(), "Buy Button".to_string())
+        );
+        let names = |body: &str| {
+            undeclared_names(body, "Runner:3: attempt to index nil with 'LocalPlayer'")
+        };
+        assert_eq!(names("return (Players.LocalPlayer.Name\n)"), ["Players"]);
+        assert_eq!(names("return (not Players:LocalPlayer())"), ["Players"]);
+        for body in [
+            "local Players = shared.Players return Players.LocalPlayer",
+            "local Players: any = shared.Players return Players.LocalPlayer",
+            "local function first(Players) return Players.LocalPlayer end return first(nil)",
+            "Players = shared.Players return Players.LocalPlayer",
+            "return shared.Players.LocalPlayer",
+            "return Players.LocalPlayers",
+        ] {
+            assert!(names(body).is_empty(), "{body}");
+        }
+        for error in [
+            "Leg is not a valid member of \"Enum.Material\"",
+            "'Player' is not a valid Service name",
+            "The current thread cannot access 'Source' (lacking capability Plugin)",
+            "attempt to compare number < Vector3",
+        ] {
+            assert!(always_fails(error), "{error}");
+        }
+        for error in [
+            "attempt to compare nil < number",
+            "attempt to perform arithmetic (add) on nil and Vector3",
+            "attempt to compare string < number",
+            "Lobby is not a valid member of Workspace \"Workspace\"",
+        ] {
+            assert!(!always_fails(error), "{error}");
+        }
     }
 }

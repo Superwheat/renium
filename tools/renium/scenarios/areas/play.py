@@ -453,7 +453,7 @@ def orphans_of_a_closed_edit_window(ctx: Context):
 
 def until_result_and_timeout(ctx: Context):
     """PLAY-030: --until waits on the server and --result evaluates once there; an --until condition that
-    never holds times out and says so while the session stays up."""
+    never holds times out and says so while the session stays up, with the readings it was given."""
     ctx.open_studio()
     started = ctx.rbx("play", "-s", "--until", "workspace:FindFirstChild('Props') ~= nil", "--result", "return #workspace.Props:GetChildren()", timeout=240)
     try:
@@ -461,9 +461,10 @@ def until_result_and_timeout(ctx: Context):
         ctx.expect(started.pointer("/until/ok") is True and started.pointer("/until/value") == "true" and started.get("result") == 3, f"until and result: {started.json}")
     finally:
         _stop(ctx)
-    timed = ctx.rbx("play", "-s", "--until", "false", "--until-timeout", "3", ok=None, timeout=240)
+    timed = ctx.rbx("play", "-s", "--until", "false", "--until-timeout", "3", "--result", "7", "--client-result", "8", ok=None, timeout=240)
     try:
         ctx.expect(timed.code == 1 and timed.get("action") == "start" and timed.pointer("/until/timedOut") is True, f"until timeout: {timed.code} {timed.json}")
+        ctx.expect((timed.get("result"), timed.get("clientResult"), timed.get("readAt")) == (7, 8, "timeout"), f"readings at the timeout: {timed.json}")
         status = ctx.rbx("status", timeout=60)
         ctx.expect("Server" in (status.get("availableDataModels") or []), f"session should still run: {status.json}")
     finally:

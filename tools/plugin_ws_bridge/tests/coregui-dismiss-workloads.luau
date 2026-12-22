@@ -270,6 +270,9 @@ local function new(className, parent, props)
 		raw.Visible = true
 		raw.Active = false
 		raw.ClipsDescendants = false
+		raw.BackgroundTransparency = 1
+		raw.Image = ""
+		raw.ImageTransparency = 0
 		raw.ContentText = ""
 		raw.Text = ""
 		raw.AbsolutePosition = Vector2.new(0, 0)
@@ -667,6 +670,51 @@ do
 		{ type = "click", path = "Hud.Action", optional = true },
 	})
 	assert(skipped.ok and table.concat(skipped.skipped, ",") == "Popup::Close,Hud::Sell,Hud.Action", skipped.error)
+end
+
+do
+	reset()
+	playerGui:FindFirstChildOfClass("ScreenGui"):Destroy()
+	local function gui(className, parent, name, x, y, width, height, props)
+		local instance = new(className, parent, props)
+		instance.Name = name
+		instance.AbsolutePosition, instance.AbsoluteSize = at(x, y, width, height)
+		return instance
+	end
+	local function screen()
+		return api.getGuiInventory({ limit = 1, include = { "screen" } }).screen
+	end
+	local main = new("ScreenGui", playerGui, { Name = "Main" })
+	local hud = gui("Frame", main, "HUD", 0, -58, 1280, 720)
+	gui("TextButton", hud, "Shop", 10, 300, 80, 40, { Text = "Shop" })
+	gui("TextButton", hud, "CloseChat", 20, 500, 40, 40, { Text = "X" })
+	gui("Frame", hud, "Notice", 440, 200, 400, 200, { BackgroundTransparency = 0.4 })
+	gui("ImageLabel", hud, "Vignette", 0, -58, 1280, 720, { Image = "vignette" })
+	gui("Frame", main, "VehicleHUD", 0, -58, 1280, 720, { Visible = false })
+	assert(screen() == nil, screen())
+
+	local daily = gui("Frame", main, "DailyRewards", 0, -58, 1280, 720)
+	local body = gui("Frame", daily, "Body", 340, 100, 600, 400, { BackgroundTransparency = 0 })
+	gui("ImageButton", body, "Day4", 600, 250, 80, 80)
+	local header = gui("Frame", daily, "Header", 340, 40, 600, 60)
+	local exit = gui("ImageButton", header, "Exit", 900, 45, 40, 40)
+	assert(api.getGuiInventory({ limit = 1 }).screen == nil, "a listing says it only when asked")
+	hud.Visible = false
+	local open = "Main.DailyRewards is open; inp click Main.DailyRewards.Header.Exit closes it"
+	assert(screen() == `{open}; Main.HUD is hidden`, screen())
+	local unmet = failure({ { type = "wait-for", path = "Main.HUD.Shop", ms = 15 } })
+	assert(string.find(unmet, `Main.HUD has Visible=false. {open}; Main.HUD is hidden. Visible: `, 1, true), unmet)
+	hud.Visible = true
+	assert(screen() == open, screen())
+	exit.Visible = false
+	assert(screen() == "Main.DailyRewards.Body is open; its buttons: Main.DailyRewards.Body.Day4", screen())
+	daily.Visible = false
+
+	local loading = new("ScreenGui", playerGui, { Name = "Loading", DisplayOrder = 9 })
+	local cover = gui("Frame", loading, "Cover", 0, -58, 1280, 720, { BackgroundTransparency = 0, Active = true })
+	assert(screen() == "Loading.Cover covers the screen", screen())
+	gui("TextButton", cover, "Play", 600, 500, 80, 40, { Text = "Play" })
+	assert(screen() == "Loading.Cover is open; its buttons: Loading.Cover.Play", screen())
 end
 
 do

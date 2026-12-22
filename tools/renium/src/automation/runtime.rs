@@ -39,11 +39,10 @@ use crate::snapshot::export::{
 };
 use crate::snapshot::import::parse_services;
 use crate::studio::automation::{
-    compact_live_status, editor_review_decision_result, execute_luau_result,
+    compact_live_status, condition_client, editor_review_decision_result, execute_luau_result,
     get_console_output_result, goto_result, input_result, kill_orphans_result, orphan_summaries,
     press_result, record_end_result, record_start_result, shot_result, start_stop_play_result,
-    studio_change_state_result, studio_device_result, type_result, ui_result,
-    wait_timed_out_result, wait_until_result,
+    studio_change_state_result, studio_device_result, type_result, ui_result, wait_until_result,
 };
 use crate::studio::bridge::{
     BridgeRequestLease, BridgeServer, BridgeTarget, RequestEditRuntime, RequestGateGuard,
@@ -2599,7 +2598,11 @@ fn automation_dispatch_operation(
                 };
                 wait_for_play_target(bridge, bridge_wait_seconds, target)?;
             }
-            wait_until_result(&parsed, bridge, &parameters["errorState"])
+            let mut answer = wait_until_result(&parsed, bridge)?;
+            if let Some(ran_on) = parameters.get("ranOn") {
+                answer["ranOn"] = ran_on.clone();
+            }
+            Ok(answer)
         }
         op::GOTO => {
             if parameters.get("player").is_none() {
@@ -4912,6 +4915,9 @@ fn automation_response(
         {
             restore_persisted_live_sync_for_request(&request, state, bridge, bridge_wait_seconds)?;
         }
+        if request.op == op::WAIT {
+            send_wait_to_its_client(&mut request.p);
+        }
         let play_gate = if queued {
             play_request_gate(
                 state,
@@ -5110,6 +5116,22 @@ fn execute_gated(
     result
 }
 
+/// A wait that no selector sends to a client runs on the client that sees what
+/// its condition reads, and its answer says so.
+fn send_wait_to_its_client(parameters: &mut Value) {
+    if parameters["client"] == true || !parameters["player"].is_null() {
+        return;
+    }
+    let Some(client) = parameters["condition"].as_str().and_then(condition_client) else {
+        return;
+    };
+    parameters["ranOn"] = json!(format!(
+        "client {client}: only a client has LocalPlayer and what its scripts change in PlayerGui"
+    ));
+    parameters["player"] = json!(client);
+    parameters["server"] = json!(false);
+}
+
 /// How long one Edit-window wait holds the Edit gate before letting queued
 /// requests through; the pause after a slice is what lets them in.
 const EDIT_WAIT_SLICE_SECONDS: f64 = 2.0;
@@ -5125,25 +5147,11 @@ fn edit_wait_in_slices(
     bridge_wait_seconds: f64,
     request_lease: Option<&Arc<BridgeRequestLease>>,
 ) -> std::result::Result<Value, automation::Failure> {
-    let parsed = studio_args::wait(&request.p).map_err(automation_failure)?;
-    let timeout = parsed.timeout.max(0.1);
     let started = Instant::now();
-    let mut detail = Value::Null;
-    let mut streak = Value::Null;
     loop {
-        let remaining = timeout - started.elapsed().as_secs_f64();
-        if remaining <= 0.0 {
-            return Ok(wait_timed_out_result(
-                &parsed.condition,
-                timeout,
-                &detail,
-                started.elapsed().as_secs_f64(),
-            ));
-        }
         let mut parameters = request.p.clone();
-        parameters["timeout"] = json!(remaining);
-        parameters["slice"] = json!(remaining.min(EDIT_WAIT_SLICE_SECONDS));
-        parameters["errorState"] = streak;
+        parameters["waited"] = json!(started.elapsed().as_secs_f64());
+        parameters["slice"] = json!(EDIT_WAIT_SLICE_SECONDS);
         let slice = automation::Request {
             v: request.v,
             id: request.id,
@@ -5151,7 +5159,7 @@ fn edit_wait_in_slices(
             cx: request.cx,
             p: parameters,
         };
-        let mut result = execute_gated(
+        let result = execute_gated(
             &slice,
             Some(None),
             state,
@@ -5159,12 +5167,9 @@ fn edit_wait_in_slices(
             bridge_wait_seconds,
             request_lease,
         )?;
-        if result.get("timedOut").and_then(Value::as_bool) != Some(true) {
-            result["elapsedSeconds"] = json!(started.elapsed().as_secs_f64());
+        if result["polling"] != true {
             return Ok(result);
         }
-        detail = result["value"].take();
-        streak = result["errorState"].take();
         std::thread::sleep(EDIT_WAIT_SLICE_PAUSE);
     }
 }
@@ -5529,6 +5534,26 @@ pub(crate) fn oversized_automation_request_response() -> automation::Response {
 mod tests {
     use super::*;
     use std::sync::Mutex;
+
+    #[test]
+    fn a_wait_on_a_players_gui_goes_to_that_client() {
+        let sent = |mut parameters: Value| {
+            send_wait_to_its_client(&mut parameters);
+            parameters
+        };
+        let gui = "game.Players.Ann.PlayerGui.Main.Visible";
+        let moved = sent(json!({ "condition": gui, "server": true }));
+        assert_eq!(moved["player"], "Ann");
+        assert_eq!(moved["server"], false);
+        assert!(moved["ranOn"].as_str().unwrap().starts_with("client Ann"));
+        for kept in [
+            json!({ "condition": gui, "player": 2 }),
+            json!({ "condition": gui, "client": true }),
+            json!({ "condition": "workspace.Door.Open", "server": true }),
+        ] {
+            assert_eq!(sent(kept.clone()), kept);
+        }
+    }
 
     #[cfg(any(windows, target_os = "macos"))]
     #[test]

@@ -4637,6 +4637,7 @@ function BridgePluginRuntime.start(context)
 	Config.bridgeMethodHandlers.getGuiBounds = RuntimeApi.getGuiBounds
 	Config.bridgeMethodHandlers.captureGui = RuntimeApi.captureGui
 	Config.bridgeMethodHandlers.getGuiInventory = RuntimeApi.getGuiInventory
+	Config.bridgeMethodHandlers.explainMissing = RuntimeApi.explainMissing
 	Config.bridgeMethodHandlers.getWorldPoint = RuntimeApi.getWorldPoint
 	Config.bridgeMethodHandlers.getMouseLocation = RuntimeApi.getMouseLocation
 	Config.bridgeMethodHandlers.sendVirtualInput = RuntimeApi.sendVirtualInput

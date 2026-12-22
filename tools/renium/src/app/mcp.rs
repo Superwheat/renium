@@ -675,12 +675,7 @@ impl Server {
                     rest.push(step.clone());
                 }
             }
-            if arguments.images != Images::None
-                && (!answer.failed
-                    || args
-                        .iter()
-                        .any(|a| a == "--failure-shot" || a.starts_with("--failure-shot=")))
-            {
+            if arguments.images != Images::None {
                 let captures =
                     extract_step_images(&args, &answer.text, &step.cwd, self.replies.image_limit());
                 if arguments.images == Images::Last && !captures.is_empty() {
