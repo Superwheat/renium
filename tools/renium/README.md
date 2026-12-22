@@ -244,7 +244,7 @@ rbx rs -p 1 -o clips/jump.mp4 --max-seconds 10
 rbx re --at-ms 0,250,500,750
 rbx rf clips/jump.mp4 --page 1
 rbx gfx max --player 1         # raise quality for visual checks; run `rbx gfx restore --player 1` after
-rbx dev set "iPhone 16 Pro" --orientation portrait --scaling fit
+rbx dev set "iPhone 16 Pro" "iPad 10th Generation" --shot ui.png   # in Edit or your running test
 ```
 
 - `sc` captures Edit (`--studio`) or a play client (`-p 1`), supporting `--camera-position`/`--look-at`, `--crop`, `--annotate`, `--wait-assets`, and Edit-only `--preview` clones.

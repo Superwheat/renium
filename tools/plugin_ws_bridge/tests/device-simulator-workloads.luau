@@ -1,123 +1,563 @@
--- Deterministic scheduler: a stalled engine Async call never resumes itself.
+local fs = require("@lune/fs")
+local luau = require("@lune/luau")
+local roblox = require("@lune/roblox")
+
+local Vector2 = roblox.Vector2
 local now = 0
-local threads = {}
+local waiting = {}
 local mainThread = coroutine.running()
-local originalClock = os.clock
-os.clock = function() return now end
-local stalledMethod = nil
-local calls = {}
-local device = "iphone_16_pro"
-local authorized = true
-task = {
-	spawn = function(callback)
+
+local function resume(thread, ...)
+	local ok, message = coroutine.resume(thread, ...)
+	assert(ok, message)
+end
+
+local function advance(seconds)
+	local finish = now + seconds
+	while now < finish do
+		now += 0.05
+		local threads = waiting
+		waiting = {}
+		for _, thread in threads do
+			resume(thread)
+		end
+	end
+end
+
+local function waitFrame()
+	if coroutine.running() == mainThread then
+		advance(0.05)
+	else
+		table.insert(waiting, coroutine.running())
+		coroutine.yield()
+	end
+end
+
+local spawned = {}
+local taskLibrary = {
+	spawn = function(callback, ...)
 		local thread = coroutine.create(callback)
-		threads[#threads + 1] = thread
-		assert(coroutine.resume(thread))
+		table.insert(spawned, thread)
+		resume(thread, ...)
 		return thread
 	end,
-	cancel = function(thread) assert(coroutine.close(thread)) end,
+	defer = function(callback, ...)
+		return resume(coroutine.create(callback), ...)
+	end,
+	wait = function(seconds)
+		local finish = now + (seconds or 0)
+		repeat
+			waitFrame()
+		until now >= finish
+		return seconds
+	end,
+	delay = function() end,
+	cancel = function() end,
 }
-local heartbeat = {
-	Wait = function()
-		if coroutine.running() ~= mainThread then
-			coroutine.yield()
-		else
-			now += 0.1
-		end
+
+local function enumItems(name, items)
+	local enum = {}
+	local list = {}
+	for _, item in items do
+		list[#list + 1] = setmetatable({ Name = item }, {
+			__tostring = function()
+				return `Enum.{name}.{item}`
+			end,
+		})
+		enum[item] = list[#list]
+	end
+	enum.GetEnumItems = function()
+		return list
+	end
+	return enum
+end
+local ScreenOrientation =
+	enumItems("ScreenOrientation", { "LandscapeLeft", "LandscapeRight", "LandscapeSensor", "Portrait", "Sensor" })
+local ScalingMode =
+	enumItems("DeviceSimulatorScalingMode", { "ScaleToPhysicalSize", "ActualResolution", "FitToWindow" })
+
+local deviceIds = {}
+local catalog = {}
+for _, entry in
+	{
+		{ "custom_1", "My Phone", 667, 375, "Phone", true },
+		{ "iphone_6_Plus", "iPhone 6 Plus", 736, 414, "Phone" },
+		{ "iphone_7", "iPhone 7", 667, 375, "Phone" },
+		{ "iphone_11", "iPhone 11", 896, 414, "Phone" },
+		{ "iphone_16", "iPhone 16", 852, 393, "Phone" },
+		{ "iphone_16_pro", "iPhone 16 Pro", 874, 402, "Phone" },
+		{ "samsung_galaxy_a06", "Samsung Galaxy A06", 800, 360, "Phone" },
+		{ "samsung_galaxy_a16", "Samsung Galaxy A16", 780, 360, "Phone" },
+		{ "samsung_galaxy_s22_ultra", "Samsung Galaxy S22 Ultra", 772, 360, "Phone" },
+		{ "ipad_10th", "iPad 10th Generation", 1180, 820, "Tablet" },
+		{ "ipad_air_5th", "iPad Air 5th Generation", 1180, 820, "Tablet" },
+		{ "samsung_galaxy_tab_a9", "Samsung Galaxy Tab A9", 1340, 800, "Tablet" },
+		{ "samsung_galaxy_tab_a9+", "Samsung Galaxy Tab A9+", 960, 600, "Tablet" },
+		{ "xbox", "Xbox One", 1920, 1080, "Console" },
+		{ "generic_handheld_720", "Generic Handheld 720", 1280, 720, "Console" },
+		{ "hd_1080", "HD 1080", 1920, 1080, "Desktop" },
+	}
+do
+	deviceIds[#deviceIds + 1] = entry[1]
+	catalog[entry[1]] = { name = entry[2], width = entry[3], height = entry[4], form = entry[5], custom = entry[6] }
+end
+
+local playRunning = false
+local finishPlay = nil
+local startError = nil
+local screenLock = "Sensor"
+local authorized = true
+
+-- The simulator belongs to the Studio process; every data model in it shows the same device.
+local simulator = { device = "default", orientation = "LandscapeRight", scalingMode = "ScaleToPhysicalSize", density = 1 }
+local models = {}
+local changedAt = 0
+
+local function layout(role)
+	if simulator.device == "default" then
+		return Vector2.new(1759, 709)
+	end
+	local size = Vector2.new(math.floor(simulator.width * 0.86), math.floor(simulator.height * 0.95))
+	local portrait = simulator.orientation == "Portrait"
+	if role == "play-client" and screenLock ~= "Sensor" then
+		portrait = screenLock == "Portrait"
+	end
+	local form = catalog[simulator.device].form
+	return if portrait and (form == "Phone" or form == "Tablet") then Vector2.new(size.Y, size.X) else size
+end
+
+local function viewport(model)
+	return if now >= changedAt + 0.5 then layout(model.role) else model.shown
+end
+
+local function change(values)
+	for _, model in models do
+		model.shown = viewport(model)
+	end
+	changedAt = now
+	for key, value in values do
+		simulator[key] = value
+	end
+end
+
+local simulatorService = {
+	GetDeviceAsync = function()
+		return simulator.device
+	end,
+	GetDeviceListAsync = function()
+		return deviceIds
+	end,
+	GetDeviceInfoAsync = function(_, id)
+		local device = catalog[id]
+		return {
+			DeviceId = id,
+			Name = device.name,
+			Width = device.width,
+			Height = device.height,
+			DeviceForm = `Enum.DeviceForm.{device.form}`,
+			IsCustom = device.custom,
+			PixelDensity = 400,
+		}
+	end,
+	GetResolutionAsync = function()
+		return Vector2.new(simulator.width, simulator.height)
+	end,
+	GetOrientationAsync = function()
+		return ScreenOrientation[simulator.orientation]
+	end,
+	GetScalingModeAsync = function()
+		return ScalingMode[simulator.scalingMode]
+	end,
+	GetPixelDensityAsync = function()
+		return simulator.density
+	end,
+	SetDeviceAsync = function(_, id)
+		change({ device = id, width = catalog[id].width, height = catalog[id].height, density = 400 })
+	end,
+	SetOrientationAsync = function(_, value)
+		local form = simulator.device ~= "default" and catalog[simulator.device].form
+		assert(form == "Phone" or form == "Tablet", "Orientation can only be set on phones and tablets")
+		change({ orientation = value.Name })
+	end,
+	SetScalingModeAsync = function(_, value)
+		change({ scalingMode = value.Name })
+	end,
+	SetResolutionAsync = function(_, width, height)
+		change({ width = width, height = height })
+	end,
+	SetPixelDensityAsync = function(_, value)
+		change({ density = value })
+	end,
+	StopSimulationAsync = function()
+		change({ device = "default" })
 	end,
 }
-local service = setmetatable({}, { __index = function(_, name)
-	return function(_, value)
-		calls[#calls + 1] = name
-		if name == stalledMethod then coroutine.yield() end
-		if name == "GetDeviceAsync" then return device end
-		if name == "GetDeviceListAsync" then return { "iphone_16_pro" } end
-		if name == "GetDeviceInfoAsync" then
-			return { DeviceId = value, Name = "iPhone 16 Pro", Width = 1206, Height = 2622 }
-		end
-		if name == "GetResolutionAsync" then return { X = 2622, Y = 1206 } end
-		if name == "SetDeviceAsync" then device = value end
-		if name == "StopSimulationAsync" then device = "default" end
-		return 1
-	end
-end })
-local services = {
-	HttpService = { GenerateGUID = function() return "device-test" end },
-	LogService = { MessageOut = { Connect = function() end }, GetLogHistory = function() return {} end },
-	RunService = { RunState = "stopped", Heartbeat = heartbeat, IsRunning = function() return false end, IsEdit = function() return true end },
-	StudioTestService = { EditModeActive = true },
-	UserInputService = {},
-	StudioDeviceSimulatorService = service,
-}
-game = { GetService = function(_, name) return assert(services[name], name) end }
-workspace = { CurrentCamera = { ViewportSize = { X = 1206, Y = 2622 } } }
-Enum = { RunState = { Stopped = "stopped" }, ScreenOrientation = {}, DeviceSimulatorScalingMode = {} }
-script = { Parent = { BridgeValueCodec = {} } }
-require = function(module) return module end
 
-function runDeviceSimulatorWorkloads(RuntimeApi)
-	local api = RuntimeApi.create({}, {
-		runtimeId = "device-test", bridgeRole = "edit",
-		assertRequestLeaseActive = function() assert(authorized, "cancelled lease") end,
+local function dataModel(role)
+	local isEdit = role == "edit"
+	local model = { role = role, calls = {}, fault = {}, shown = Vector2.new(1759, 709) }
+	table.insert(models, model)
+	local deviceService = setmetatable({}, {
+		__index = function(_, name)
+			return function(...)
+				model.calls[#model.calls + 1] = name
+				if model.fault.stall == name then
+					coroutine.yield()
+				elseif model.fault.fail == name then
+					model.fault.fail = nil
+					error(`{name} failed`, 0)
+				end
+				if string.find(name, "^S") then
+					assert(not (isEdit and playRunning), "Edit cannot change the device while a test runs")
+				end
+				return simulatorService[name](...)
+			end
+		end,
+	})
+	local gui = setmetatable({}, {
+		__index = function()
+			return ScreenOrientation[screenLock]
+		end,
+	})
+	local services = {
+		StudioDeviceSimulatorService = deviceService,
+		StarterGui = gui,
+		Players = {
+			LocalPlayer = {
+				FindFirstChildOfClass = function()
+					return gui
+				end,
+			},
+		},
+		RunService = {
+			Heartbeat = { Wait = waitFrame },
+			RunState = "Stopped",
+			IsEdit = function()
+				return isEdit
+			end,
+			IsRunning = function()
+				return not isEdit
+			end,
+		},
+		UserInputService = {
+			TouchEnabled = true,
+			KeyboardEnabled = false,
+			MouseEnabled = false,
+			GamepadEnabled = false,
+			PreferredInput = "Enum.PreferredInput.Touch",
+		},
+		HttpService = {
+			GenerateGUID = function()
+				return "guid"
+			end,
+		},
+		LogService = {
+			MessageOut = { Connect = function() end },
+			GetLogHistory = function()
+				return {}
+			end,
+		},
+		StudioTestService = setmetatable({
+			ExecutePlayModeAsync = function()
+				if startError then
+					error(startError, 0)
+				end
+				playRunning = true
+				finishPlay = coroutine.running()
+				coroutine.yield()
+			end,
+			EndTest = function()
+				playRunning = false
+				resume(finishPlay)
+			end,
+		}, {
+			__index = function()
+				return not playRunning
+			end,
+		}),
+	}
+	local attributes = {}
+	local codec = {}
+	local RuntimeApi = luau.load(fs.readFile("tools/plugin_ws_bridge/BridgeRuntimeApi.module.luau"), {
+		environment = {
+			game = {
+				Name = "Test",
+				GetService = function(_, name)
+					return assert(services[name], name)
+				end,
+				FindService = function() end,
+				GetAttribute = function(_, name)
+					return attributes[name]
+				end,
+				SetAttribute = function(_, name, value)
+					attributes[name] = value
+				end,
+			},
+			workspace = {
+				CurrentCamera = setmetatable({}, {
+					__index = function()
+						return viewport(model)
+					end,
+				}),
+			},
+			Enum = {
+				RunState = { Stopped = "Stopped" },
+				ScreenOrientation = ScreenOrientation,
+				DeviceSimulatorScalingMode = ScalingMode,
+			},
+			Vector2 = Vector2,
+			os = {
+				clock = function()
+					return now
+				end,
+				time = os.time,
+			},
+			script = { Parent = { BridgeValueCodec = codec } },
+			task = taskLibrary,
+			require = function(module)
+				assert(module == codec)
+				return module
+			end,
+		},
+	})()
+	model.api = RuntimeApi.create({}, {
+		runtimeId = role,
+		bridgeRole = role,
+		assertRequestLeaseActive = function()
+			assert(authorized, "cancelled lease")
+		end,
 		assertSessionOwnership = function() end,
 	})
-	local running = api.isPlayModeRunning
-	api.isPlayModeRunning = function() return true end
-	local blocked = api.deviceSimulator({ action = "set", device = "iphone_16_pro" })
-	assert(not blocked.ok and string.find(blocked.error, "own session", 1, true) and string.find(blocked.error, "rbx l --edit", 1, true))
-	api.isPlayModeRunning = running
-	for _, scenario in {
-		{ "GetDeviceAsync", "status" },
-		{ "GetResolutionAsync", "status" },
-		{ "SetDeviceAsync", "set" },
-		{ "StopSimulationAsync", "stop" },
-	} do
-		stalledMethod = scenario[1]
-		device = "iphone_16_pro"
-		local started = now
-		local result = api.deviceSimulator({ action = scenario[2], device = "iPhone 16 Pro" })
-		assert(not result.ok and result.timedOut and now - started < 1.7, `{scenario[1]}: {result.error}`)
-		-- The worker stays suspended inside the engine call (cancelling that
-		-- suspension can close Studio); its late return must stay inert.
-		local expiredWorker = threads[#threads]
-		stalledMethod = nil
-		local recovered = api.deviceSimulator({ action = "status", waitForStartup = true, includeSettle = true })
-		assert(recovered.ok and recovered.simulating and recovered.settleSeconds == 0,
-			"a timeout must release startup settling and allow the next request")
-		local callsBeforeResume = #calls
-		assert(coroutine.resume(expiredWorker))
-		assert(#calls == callsBeforeResume, "timed-out workers must not run later setters or rollback")
-		assert(coroutine.status(expiredWorker) == "dead", "a resumed expired worker finishes without further engine calls")
-	end
-	assert(api.deviceSimulator({ action = "set", device = "iPhone 16 Pro" }).ok)
-	assert(api.deviceSimulator({ action = "stop" }).ok)
-	local status = api.deviceSimulator({ action = "status" })
-	assert(not status.simulating and status.playerEmulator.prerollWritable == false and status.playerEmulator.next)
-	-- Some engine waits cannot be cancelled immediately. A late return must
-	-- not run the next setter or rollback over a newer successful request.
-	local cancel = task.cancel
-	task.cancel = function() error("engine wait cannot be cancelled yet") end
-	stalledMethod = "SetDeviceAsync"
-	local expired = api.deviceSimulator({ action = "set", device = "iPhone 16 Pro", pixelDensity = 2 })
-	assert(expired.timedOut)
-	local late = threads[#threads]
-	stalledMethod = nil
-	assert(api.deviceSimulator({ action = "status", waitForStartup = true }).ok)
-	local callsBefore = #calls
-	assert(coroutine.resume(late))
-	assert(#calls == callsBefore, "an expired worker must not call later setters or rollback")
-	assert(api.deviceSimulator({ action = "status", includeSettle = true }).settleSeconds == 0)
-	task.cancel = cancel
-	stalledMethod = "GetDeviceAsync"
-	local wait = heartbeat.Wait
-	heartbeat.Wait = function() wait(); authorized = false end
-	local result = api.deviceSimulator({ action = "status" })
-	assert(not result.ok and not result.timedOut and string.find(result.error, "cancelled lease", 1, true))
-	local cancelledWorker = threads[#threads]
-	stalledMethod = nil
-	local callsAfterCancel = #calls
-	assert(coroutine.resume(cancelledWorker))
-	assert(#calls == callsAfterCancel, "a cancelled worker must not call the engine after its lease ended")
-	assert(coroutine.status(cancelledWorker) == "dead", "a resumed cancelled worker finishes")
-	os.clock = originalClock
+	return model
 end
+
+local edit = dataModel("edit")
+local client = dataModel("play-client")
+
+local function device(model, params)
+	local result = model.api.deviceSimulator(params)
+	assert(result.ok, result.error)
+	return result
+end
+
+local function refused(model, params, expected)
+	local result = model.api.deviceSimulator(params)
+	assert(not result.ok and string.find(result.error, expected, 1, true), `expected '{expected}', got {result.error}`)
+end
+
+local function same(actual, expected, label)
+	assert(actual == expected, `{label}: expected {expected}, got {actual}`)
+end
+
+local function screen(result)
+	return `{result.viewport.width}x{result.viewport.height} {result.orientation}`
+end
+
+local function own(params)
+	params.action, params.orientation = "set", "portrait"
+	device(edit, params)
+end
+
+local function startPlay()
+	advance(3)
+	device(edit, { action = "capture-status" })
+	local started = edit.api.startStopPlay({ start = true, launchNonce = "launch" })
+	assert(started.ok, started.error)
+	advance(0.2)
+	return edit.api.startStopPlay({})
+end
+
+local function switch(name, orientation)
+	device(edit, { action = "session" })
+	local result = device(client, { action = "set", device = name, orientation = orientation })
+	device(edit, { action = "session", current = result.configuration })
+	return result
+end
+
+local function stopPlay()
+	local stopping = edit.api.startStopPlay({ stop = true, waitForStopped = false, launchNonce = "launch" })
+	assert(stopping.ok, stopping.error)
+	advance(0.2)
+	return edit.api.startStopPlay({})
+end
+
+own({ device = "iPhone 7", pixelDensity = 326 })
+same(startPlay().sessionDevice, nil, "a session that changed no device")
+refused(edit, { action = "set", device = "iPhone 16 Pro" }, "rbx cs")
+local captured = device(edit, { action = "capture-status" })
+assert(captured.simulating and captured.playRunning, "a capture during Play knows Studio's own device")
+
+local switched = switch("iPhone 16 Pro", "landscape")
+assert(switched.playRunning and switched.device.name == "iPhone 16 Pro" and switched.device.form == "Phone")
+same(screen(switched), "751x381 LandscapeRight", "the screen the running client ended up with")
+assert(switched.inputCapabilities.touch and switched.inputCapabilities.preferred == "Touch")
+same(screen(switch("iPhone 16")), "732x373 LandscapeRight", "a device whose screen nearly fits the previous one")
+same(screen(switch("iPhone 16", "portrait")), "373x732 Portrait", "a turn")
+same(screen(device(client, { action = "status" })), "373x732 Portrait", "status")
+
+local desktop = switch("HD 1080", "portrait")
+same(screen(desktop), "1651x1026 Landscape", "a desktop")
+same(desktop.deviceNote, "HD 1080 does not rotate", "an orientation for a desktop")
+same(simulator.orientation, "Portrait", "the orientation phones keep")
+
+screenLock = "LandscapeSensor"
+local locked = switch("Samsung Galaxy A06", "portrait")
+same(screen(locked), "688x342 Landscape", "a game that locks the screen")
+assert(
+	string.find(locked.orientationNote, "locks the screen to landscape (StarterGui.ScreenOrientation is LandscapeSensor)", 1, true),
+	locked.orientationNote
+)
+local started = now
+same(screen(switch("Samsung Galaxy A06", "landscape")), "688x342 LandscapeRight", "a turn the lock already shows")
+assert(now - started < 0.5, "a turn that changes nothing does not wait for a change")
+screenLock = "Sensor"
+same(switch("iPhone 7", "portrait").orientationNote, nil, "an orientation the game shows")
+
+for _, case in
+	{
+		{ "iPhone SE", "iPhone 7", "This Studio has no iPhone SE (667x375); iPhone 7 (667x375) has the closest screen" },
+		{ "iPhone 6", "iPhone 7", "This Studio has no iPhone 6 (667x375); iPhone 7 (667x375) has the closest screen" },
+		{ "Galaxy S24", "Samsung Galaxy A16", "This Studio has no Galaxy S24 (780x360); Samsung Galaxy A16 (780x360) has the closest screen" },
+		{ "Samsung Galaxy S22", "Samsung Galaxy A16", "This Studio has no Samsung Galaxy S22 (780x360); Samsung Galaxy A16 (780x360) has the closest screen" },
+		{ "Steam Deck", "Generic Handheld 720", "This Studio has no Steam Deck (1280x800); Generic Handheld 720 (1280x720) has the closest screen" },
+		{ "Galaxy Tab A9", "Samsung Galaxy Tab A9" },
+		{ "Galaxy Tab A9+", "Samsung Galaxy Tab A9+" },
+		{ "S22 Ultra", "Samsung Galaxy S22 Ultra" },
+		{ "iPad Air", "iPad Air 5th Generation" },
+		{ "iphone_6_Plus", "iPhone 6 Plus" },
+	}
+do
+	local found = device(client, { action = "set", device = case[1] })
+	same(found.device.name, case[2], case[1])
+	same(found.deviceNote, case[3], case[1])
+end
+refused(client, { action = "set", device = "iPhone 99" }, "this Studio has iPhone 6 Plus, iPhone 7, iPhone 11, iPhone 16, iPhone 16 Pro; `rbx dev list`")
+refused(client, { action = "set", device = "iPhone 1" }, "ambiguous")
+refused(client, { action = "set", device = "iPhone 7", orientation = "sideways" }, "Unknown orientation 'sideways'")
+
+switch("Samsung Galaxy A06", "portrait")
+client.fault.fail = "SetPixelDensityAsync"
+refused(client, { action = "set", device = "iPhone 7", pixelDensity = 2 }, "SetPixelDensityAsync failed")
+assert(simulator.device == "samsung_galaxy_a06" and simulator.orientation == "Portrait")
+same(edit.api.startStopPlay({}).sessionDevice.device, "samsung_galaxy_a06", "the device a restart keeps")
+
+local off = device(client, { action = "stop" })
+device(edit, { action = "session", current = off.configuration })
+assert(not off.simulating and not off.alreadyStopped)
+same(off.viewport.width, 1759, "the screen without a device")
+assert(not device(edit, { action = "capture-status" }).simulating)
+assert(device(client, { action = "stop" }).alreadyStopped)
+
+local function ownDeviceIsBack(label)
+	assert(simulator.device == "iphone_7" and simulator.orientation == "Portrait" and simulator.density == 326, label)
+end
+
+local stopped = stopPlay()
+assert(not stopped.running and not stopped.executing, "a stop does not wait for the device")
+device(edit, { action = "restore" })
+ownDeviceIsBack("the daemon puts Studio's own device back after the stop")
+same(edit.api.startStopPlay({}).sessionDevice, nil, "nothing left to restore")
+
+device(edit, { action = "set", device = "iPad 10th Generation", orientation = "landscape", session = true })
+same(startPlay().sessionDevice.device, "ipad_10th", "the device a session started with")
+switch("iPhone 16 Pro")
+client.fault.stall = "SetScalingModeAsync"
+device(edit, { action = "session" })
+assert(client.api.deviceSimulator({ action = "set", device = "iPhone 11", scalingMode = "fit" }).timedOut)
+client.fault.stall = nil
+playRunning = false
+resume(finishPlay)
+advance(1)
+same(simulator.device, "iphone_11", "the closing test keeps its device")
+advance(1.5)
+ownDeviceIsBack("a test ended in Studio gets Studio's own device back, also after a change that timed out")
+
+startError = "Studio refused the test"
+device(edit, { action = "set", device = "iPhone 16 Pro", session = true })
+assert(not startPlay().readyForStart, "the next start waits for the device")
+advance(3)
+ownDeviceIsBack("a start that failed")
+assert(edit.api.startStopPlay({}).readyForStart)
+
+device(edit, { action = "set", device = "iPhone 16 Pro", session = true })
+startPlay()
+edit.fault.stall = "SetDeviceAsync"
+advance(3)
+assert(not edit.api.startStopPlay({}).readyForStart, "a start during the restore would lose the device")
+advance(5)
+assert(edit.api.startStopPlay({}).readyForStart, "a restore Studio never answers does not block the next start")
+edit.fault.stall = nil
+startError = nil
+own({ device = "iPhone 7", pixelDensity = 326 })
+
+edit.fault.fail = "SetDeviceAsync"
+refused(edit, { action = "set", device = "iPhone 16 Pro", session = true }, "SetDeviceAsync failed")
+same(edit.api.startStopPlay({}).sessionDevice, nil, "a launch device that was refused")
+edit.fault.stall = "SetScalingModeAsync"
+assert(edit.api.deviceSimulator({ action = "set", device = "iPhone 11", scalingMode = "fit", session = true }).timedOut)
+edit.fault.stall = nil
+device(edit, { action = "restore" })
+ownDeviceIsBack("a launch device that timed out")
+
+startPlay()
+switch("iPhone 16 Pro")
+authorized = false
+edit.api.cleanup()
+advance(3)
+ownDeviceIsBack("a test that ended with the connection")
+authorized = true
+
+playRunning = true
+refused(edit, { action = "session" }, "Renium did not start this Play session")
+playRunning = false
+
+device(edit, { action = "set", device = "HD 1080" })
+startPlay()
+stopPlay()
+advance(3)
+same(simulator.device, "hd_1080", "a device set outside Play")
+
+local grouped = device(edit, { action = "list" })
+assert(grouped.count == #deviceIds and table.concat(grouped.devices.Desktop, ",") == "HD 1080")
+same(table.concat(grouped.devices.Console, ","), "Xbox One,Generic Handheld 720", "names grouped by form")
+same(device(edit, { action = "list", details = true }).devices[3].nativeWidth, 667, "details")
+
+local emulator = device(edit, { action = "status" }).playerEmulator
+assert(emulator.prerollWritable == false and emulator.next)
+
+for _, scenario in
+	{
+		{ "GetDeviceAsync", "status", 1.7 },
+		{ "GetResolutionAsync", "status", 1.7 },
+		{ "SetDeviceAsync", "set", 5.2 },
+		{ "StopSimulationAsync", "stop", 5.2 },
+	}
+do
+	edit.fault.stall = scenario[1]
+	local began = now
+	local result = edit.api.deviceSimulator({ action = scenario[2], device = "iPhone 16 Pro", pixelDensity = 2 })
+	assert(not result.ok and result.timedOut and now - began < scenario[3], `{scenario[1]}: {result.error}`)
+	local expiredWorker = spawned[#spawned]
+	edit.fault.stall = nil
+	local recovered = device(edit, { action = "status", includeSettle = true })
+	assert(recovered.simulating and recovered.settleSeconds == 0, "a timeout must allow the next request")
+	local callsBefore = #edit.calls
+	resume(expiredWorker)
+	same(#edit.calls, callsBefore, "engine calls by a worker that timed out")
+	same(coroutine.status(expiredWorker), "dead", "a worker that timed out")
+end
+
+edit.fault.stall = "GetDeviceAsync"
+taskLibrary.spawn(function()
+	waitFrame()
+	authorized = false
+end)
+local cancelled = edit.api.deviceSimulator({ action = "status" })
+assert(not cancelled.ok and not cancelled.timedOut and string.find(cancelled.error, "cancelled lease", 1, true))
+local cancelledWorker = spawned[#spawned]
+edit.fault.stall = nil
+local callsAfterCancel = #edit.calls
+resume(cancelledWorker)
+same(#edit.calls, callsAfterCancel, "engine calls after the lease ended")
+same(coroutine.status(cancelledWorker), "dead", "a cancelled worker")
+print("Devices switch inside a running test and Studio gets its own device back")

@@ -19,7 +19,7 @@ use crate::automation::{commands::daemon_result, op};
 use crate::cli::{
     BridgeConnectionArgs, EditorReviewDecisionArgs, ExecuteLuauArgs, GotoArgs, ListClientsArgs,
     PackageActionArgs, PressArgs, RecordEndArgs, RecordStartArgs, ShotArgs, StartStopPlayArgs,
-    StudioChangeStateArgs, StudioDeviceArgs, TypeArgs, UiArgs, WaitUntilArgs,
+    StudioChangeStateArgs, TypeArgs, UiArgs, WaitUntilArgs,
 };
 use crate::daemon::{daemon_control_request, try_daemon_control_request};
 use crate::snapshot::import::parse_services;
@@ -30,6 +30,7 @@ use crate::studio::bridge::{
 use crate::studio::input as input_inject;
 
 mod console;
+pub(crate) mod device;
 mod gui_capture;
 mod heap;
 mod input;
@@ -1135,22 +1136,6 @@ fn resent_chunk_hint(runs: u32, client: bool) -> String {
     )
 }
 
-pub(crate) fn studio_device_command(args: StudioDeviceArgs) -> Result<()> {
-    let parameters = json!({
-        "action": args.action,
-        "device": args.device,
-        "orientation": args.orientation,
-        "scalingMode": args.scaling_mode,
-        "resolution": args.resolution,
-        "pixelDensity": args.pixel_density,
-        "details": args.details,
-        "bridgeWaitSeconds": args.bridge.wait_seconds,
-        "bridgePorts": args.bridge.ports,
-    });
-    let result = daemon_result(op::DEVICE, None, parameters, false, Some(&args.bridge))?;
-    print_json_output(&result, false)
-}
-
 pub(crate) fn package_action_command(
     args: PackageActionArgs,
     project: Option<&Path>,
@@ -1172,168 +1157,6 @@ pub(crate) fn package_action_command(
         Some(&args.bridge),
     )?;
     print_json_output(&result, false)
-}
-
-pub(crate) fn studio_device_resolution(raw: &str) -> Result<(u32, u32)> {
-    let normalized = raw.trim().to_ascii_lowercase().replace('×', "x");
-    let (width, height) = normalized
-        .split_once('x')
-        .with_context(|| format!("Invalid resolution '{raw}'. Use WIDTHxHEIGHT."))?;
-    let width = width
-        .trim()
-        .parse::<u32>()
-        .with_context(|| format!("Invalid resolution width in '{raw}'"))?;
-    let height = height
-        .trim()
-        .parse::<u32>()
-        .with_context(|| format!("Invalid resolution height in '{raw}'"))?;
-    if width == 0 || height == 0 || width > i32::MAX as u32 || height > i32::MAX as u32 {
-        bail!("Resolution must use positive 32-bit dimensions");
-    }
-    Ok((width, height))
-}
-
-pub(crate) fn studio_device_result(
-    args: &StudioDeviceArgs,
-    bridge: &BridgeServer,
-) -> Result<Value> {
-    let mut params = Map::new();
-    params.insert("action".to_string(), Value::String(args.action.clone()));
-    if let Some(device) = args.device.as_ref() {
-        params.insert("device".to_string(), Value::String(device.clone()));
-    }
-    if let Some(orientation) = args.orientation.as_ref() {
-        params.insert(
-            "orientation".to_string(),
-            Value::String(orientation.clone()),
-        );
-    }
-    if let Some(scaling_mode) = args.scaling_mode.as_ref() {
-        params.insert(
-            "scalingMode".to_string(),
-            Value::String(scaling_mode.clone()),
-        );
-    }
-    if let Some(resolution) = args.resolution.as_deref() {
-        let (width, height) = studio_device_resolution(resolution)?;
-        params.insert("width".to_string(), json!(width));
-        params.insert("height".to_string(), json!(height));
-    }
-    if let Some(pixel_density) = args.pixel_density {
-        if !pixel_density.is_finite() || pixel_density <= 0.0 {
-            bail!("Pixel density must be a finite number greater than zero");
-        }
-        params.insert("pixelDensity".to_string(), json!(pixel_density));
-    }
-    if args.details {
-        params.insert("details".to_string(), Value::Bool(true));
-    }
-    let requested_params = params.clone();
-    let action = args.action.to_ascii_lowercase();
-    let mut result =
-        bridge.call_for_target("deviceSimulator", Value::Object(params), BridgeTarget::Edit)?;
-    if result.get("timedOut") == Some(&Value::Bool(true))
-        && matches!(action.as_str(), "set" | "select" | "apply")
-        && let Some(settled) = settled_device_status(bridge, &requested_params)
-    {
-        result = settled;
-    }
-    ensure_plugin_api_ok(&result)?;
-    match action.as_str() {
-        "stop" | "reset" => {
-            #[cfg(any(windows, target_os = "macos"))]
-            {
-                let pid = bridge.studio_pid_for_selector(BridgeTarget::Edit, None)?;
-                input_inject::close_device_emulator_toolbar(pid)?;
-            }
-            bridge.set_desired_device_request(json!({ "action": "stop" }));
-        }
-        "set" | "select" | "apply" => {
-            let mut request = Map::new();
-            request.insert("action".to_string(), Value::String("set".to_string()));
-            if let Some(device) = result["device"]["id"].as_str() {
-                request.insert("device".to_string(), Value::String(device.to_string()));
-            }
-            if let Some(orientation) = result["orientation"].as_str() {
-                request.insert(
-                    "orientation".to_string(),
-                    Value::String(orientation.to_string()),
-                );
-            }
-            if let Some(scaling_mode) = result["scalingMode"].as_str() {
-                request.insert(
-                    "scalingMode".to_string(),
-                    Value::String(scaling_mode.to_string()),
-                );
-            }
-            for key in [
-                "device",
-                "orientation",
-                "scalingMode",
-                "width",
-                "height",
-                "pixelDensity",
-            ] {
-                if let Some(value) = requested_params.get(key) {
-                    request.insert(key.to_string(), value.clone());
-                }
-            }
-            if args.device.is_some() {
-                bridge.set_desired_device_request(Value::Object(request));
-            } else {
-                bridge.merge_desired_device_request(Value::Object(request));
-            }
-        }
-        _ => {}
-    }
-    Ok(result)
-}
-
-/// Studio's device setters can outlive the plugin's reply window and still
-/// finish; the status read afterwards says whether the requested device is
-/// now simulated, in which case that status stands in for the set's result.
-fn settled_device_status(bridge: &BridgeServer, requested: &Map<String, Value>) -> Option<Value> {
-    let wanted = requested
-        .get("device")
-        .and_then(Value::as_str)
-        .map(device_name_key);
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        let status = bridge
-            .call_for_target(
-                "deviceSimulator",
-                json!({ "action": "status" }),
-                BridgeTarget::Edit,
-            )
-            .ok()?;
-        let simulating = status.get("simulating") == Some(&Value::Bool(true));
-        let device_matches = wanted.as_deref().is_none_or(|wanted| {
-            ["name", "id"].iter().any(|key| {
-                status["device"][key]
-                    .as_str()
-                    .is_some_and(|value| device_name_key(value) == wanted)
-            })
-        });
-        if simulating && device_matches {
-            let mut settled = status;
-            settled["action"] = json!("set");
-            settled["settledAfterTimeout"] = json!(true);
-            return Some(settled);
-        }
-        if Instant::now() >= deadline {
-            return None;
-        }
-        thread::sleep(Duration::from_millis(250));
-    }
-}
-
-/// `iPhone 16 Pro` and `iphone_16_pro` name the same device.
-fn device_name_key(value: &str) -> String {
-    value
-        .chars()
-        .filter(char::is_ascii_alphanumeric)
-        .collect::<String>()
-        .to_ascii_lowercase()
 }
 
 fn wait_for_player_bridge(bridge: &BridgeServer, player: &str, wait_seconds: f64) -> Result<()> {
@@ -1515,29 +1338,13 @@ fn finish_fixture(fixture: Option<&PlayFixture>, args: &StartStopPlayArgs, resul
     }
 }
 
-fn start_fixture_and_device(
-    args: &StartStopPlayArgs,
-    result: &mut Value,
-    fixture: Option<&PlayFixture>,
-) {
-    if uses_play_device(args) && !matches!(result["mode"].as_str(), Some("run" | "server")) {
-        result["inputCapabilities"] = evaluate_after_wait(
-            "local u=game:GetService('UserInputService') local ok,preferred=pcall(function() return u.PreferredInput end) return {touch=u.TouchEnabled,keyboard=u.KeyboardEnabled,mouse=u.MouseEnabled,gamepad=u.GamepadEnabled,last=tostring(u:GetLastInputType()),preferred=if ok then tostring(preferred) else nil}",
-            "client",
-            5.,
-            args,
-        );
-    }
+fn start_fixture(args: &StartStopPlayArgs, result: &mut Value, fixture: Option<&PlayFixture>) {
     if let Some(fixture) = fixture
         && let Err(error) = fixture.run(args, result, false)
     {
         result["ok"] = json!(false);
         result["setupError"] = json!(format!("{error:#}"));
     }
-}
-
-fn uses_play_device(args: &StartStopPlayArgs) -> bool {
-    args.device.is_some() && args.mode.as_deref().is_none_or(|m| m == "play")
 }
 
 pub(crate) fn start_stop_play_command(args: StartStopPlayArgs) -> Result<()> {
@@ -1551,13 +1358,15 @@ pub(crate) fn start_stop_play_command(args: StartStopPlayArgs) -> Result<()> {
     } else {
         op::PLAY_START
     };
-    let parameters = json!({
+    let mut parameters = json!({
         "players": args.players,
         "addPlayers": args.add_players,
         "leave": args.leave,
         "ownedLaunch":args.owned_launch,
         "mode": args.mode,
         "device": args.device,
+        "orientation": args.orientation,
+        "scalingMode": args.scaling_mode,
         "restart": args.restart,
         "bridgeWaitSeconds": args.bridge.wait_seconds,
         "bridgePorts": args.bridge.ports,
@@ -1576,17 +1385,16 @@ pub(crate) fn start_stop_play_command(args: StartStopPlayArgs) -> Result<()> {
         finish_fixture(fixture.as_ref(), &args, &mut torn_down);
     }
     let fixture = fixture.filter(|_| !args.stop);
-    let mut device_result = None;
     let mut result = if args.restart {
         // Edits saved during Play wait for Edit mode; stopping first and
         // letting Live Sync settle makes the restarted session run them.
         // A stop with nothing running answers with the Edit window's status;
         // only a session that was stopped counts as restarted.
         let stopped = daemon_control_request(op::PLAY_STOP, None, stop_parameters.clone(), false)?;
+        parameters["sessionDevice"] = stopped["sessionDevice"].clone();
         let stopped = stopped["ok"] == true && stopped["action"] == "stop";
         push_summary = push_before_play(&args)?;
         let settled = settle_live_sync_before_restart(&args);
-        device_result = apply_play_device(&args)?;
         let mut result = daemon_control_request(operation, None, parameters, false)?;
         if result.get("ok") != Some(&Value::Bool(false)) {
             result["restarted"] = json!(stopped);
@@ -1597,16 +1405,10 @@ pub(crate) fn start_stop_play_command(args: StartStopPlayArgs) -> Result<()> {
         result
     } else {
         push_summary = push_before_play(&args)?;
-        if !args.stop && args.add_players.is_none() && !args.leave {
-            device_result = apply_play_device(&args)?;
-        }
         daemon_control_request(operation, None, parameters, false)?
     };
     if let Some(push) = push_summary {
         result["push"] = push;
-    }
-    if let Some(device) = device_result {
-        result["device"] = device;
     }
     if let Some(errors) = pre_stop_errors {
         result["consoleErrors"] = errors;
@@ -1640,7 +1442,7 @@ fn check_play_start(
     let started = result.get("ok").and_then(Value::as_bool) != Some(false);
     let waits_began = Instant::now();
     if started {
-        start_fixture_and_device(&args, &mut result, fixture.as_ref());
+        start_fixture(&args, &mut result, fixture.as_ref());
         let held = if result.get("setupError").is_some() {
             Ok(false)
         } else {
@@ -1660,6 +1462,14 @@ fn check_play_start(
             print_play_result(result, &args)?;
             return Err(held.err().unwrap_or_else(|| ReportedFailure.into()));
         }
+    }
+    if started
+        && !args.no_ready
+        && result["device"].is_object()
+        && !matches!(result["mode"].as_str(), Some("run" | "server"))
+    {
+        let device = device::running(&args, &result["device"]);
+        result["device"] = device;
     }
     // Ordinary Play has one client; its console answers the client-side
     // half of the same check without a second session.
@@ -1785,39 +1595,14 @@ fn stop_play_with_errors(result: &mut Value, args: &StartStopPlayArgs, mut stop_
         result["consoleErrors"] = errors;
     }
     result["stopped"] = match daemon_control_request(op::PLAY_STOP, None, stop_parameters, false) {
-        Ok(stop) => json!(stop.get("ok") == Some(&Value::Bool(true))),
+        Ok(stop) => {
+            if stop["deviceError"].is_string() {
+                result["deviceError"] = stop["deviceError"].clone();
+            }
+            json!(stop.get("ok") == Some(&Value::Bool(true)))
+        }
         Err(error) => json!({ "error": format!("{error:#}") }),
     };
-}
-
-fn play_device_parameters(args: &StartStopPlayArgs) -> Option<Value> {
-    let device = args.device.as_deref()?;
-    let cleared = device.eq_ignore_ascii_case("off")
-        || device.eq_ignore_ascii_case("stop")
-        || device.eq_ignore_ascii_case("none");
-    if cleared {
-        Some(json!({
-            "action": "stop",
-            "bridgeWaitSeconds": args.bridge.wait_seconds,
-            "bridgePorts": args.bridge.ports,
-        }))
-    } else {
-        Some(json!({
-            "action": "set",
-            "device": device,
-            "orientation": args.orientation,
-            "scalingMode": args.scaling_mode,
-            "bridgeWaitSeconds": args.bridge.wait_seconds,
-            "bridgePorts": args.bridge.ports,
-        }))
-    }
-}
-
-fn apply_play_device(args: &StartStopPlayArgs) -> Result<Option<Value>> {
-    let Some(parameters) = play_device_parameters(args) else {
-        return Ok(None);
-    };
-    daemon_result(op::DEVICE, None, parameters, false, Some(&args.bridge)).map(Some)
 }
 
 fn console_errors_has_entries(errors: &Value) -> bool {
@@ -2380,6 +2165,7 @@ fn compact_play_result(result: &mut Value, named_players: bool) {
         "editPid",
         "editRuntimeId",
         "deviceSimulation",
+        "sessionDevice",
         "method",
         "attempts",
     ] {
@@ -3037,7 +2823,8 @@ pub(crate) fn start_stop_play_result(
             None if matches!(mode, "run" | "server") => PlayLaunchPlan::Run,
             None => PlayLaunchPlan::Play,
         };
-        let mut result = start_play_with_retries(bridge, plan, wait)?;
+        let device = device::launch_request(&args);
+        let mut result = start_play_with_retries(bridge, plan, device.as_ref(), wait)?;
         result["serverReady"] = json!(server_answers_luau(bridge, wait));
         return Ok(result);
     }
@@ -3689,6 +3476,7 @@ fn remembered_launch(edit_runtime_id: &str) -> Option<PlayLaunchPlan> {
 fn start_play_with_retries(
     bridge: &BridgeServer,
     plan: PlayLaunchPlan,
+    device: Option<&Value>,
     wait: PollWait<'_>,
 ) -> Result<Value> {
     if plan
@@ -3712,7 +3500,7 @@ fn start_play_with_retries(
             wait(Duration::from_secs(u64::from(attempts - 1)));
         }
         let outcome = new_play_launch(bridge, plan.label(), &edit_runtime_id)
-            .and_then(|launch| start_attempt(bridge, &launch, plan, wait))?;
+            .and_then(|launch| start_attempt(bridge, &launch, plan, device, wait))?;
         let mut result = match outcome {
             AttemptOutcome::AlreadyRunning(existing) => already_running_result(existing),
             AttemptOutcome::Started {
@@ -3770,28 +3558,44 @@ fn start_attempt(
     bridge: &BridgeServer,
     launch: &TestLaunch,
     plan: PlayLaunchPlan,
+    device: Option<&Value>,
     wait: PollWait<'_>,
 ) -> Result<AttemptOutcome> {
     // Device status decorates the result; a stalled device service must not
     // stop Play from starting.
-    let mut device_simulation = studio_device_status(bridge, Some(&launch.edit_runtime_id))
-        .unwrap_or_else(|error| json!({ "error": format!("{error:#}") }));
+    let device_status = || {
+        studio_device_status(bridge, Some(&launch.edit_runtime_id))
+            .unwrap_or_else(|error| json!({ "error": format!("{error:#}") }))
+    };
+    let apply_device = || {
+        device
+            .map(|device| device::run(bridge, &launch.edit_runtime_id, None, device.clone(), true))
+            .transpose()
+    };
     let waited = Instant::now();
     let mut existing = wait_for_studio_play_ready(bridge, &launch.edit_runtime_id, wait)?;
     if play_status_is_running(&existing) {
         if plan.players().is_some() {
             bail!("A Studio play session is already active in the selected window");
         }
-        existing["deviceSimulation"] = device_simulation;
+        if let Some(device) = apply_device()? {
+            existing["device"] = device;
+        }
+        existing["deviceSimulation"] = device_status();
         return Ok(AttemptOutcome::AlreadyRunning(existing));
     }
     let closed =
         close_leftover_test_processes(bridge, &launch.edit_runtime_id, LEFTOVER_GRACE, wait);
     let waited_ms = waited.elapsed().as_millis();
+    let applied_device = apply_device()?;
+    let mut device_simulation = device_status();
     let requested = Instant::now();
     match launch_play_session(bridge, launch, plan, wait) {
         Ok(LaunchOutcome::Started(mut result)) => {
             remember_launch(&launch.edit_runtime_id, plan);
+            if let Some(device) = applied_device {
+                result["device"] = device;
+            }
             device_simulation["playRunning"] = Value::Bool(true);
             result["deviceSimulation"] = device_simulation;
             if waited_ms >= 500 {
@@ -3839,7 +3643,7 @@ pub(crate) fn start_fixture_launch(
     launch: &TestLaunch,
     wait: PollWait<'_>,
 ) -> Result<Value> {
-    match start_attempt(bridge, launch, PlayLaunchPlan::Run, wait)? {
+    match start_attempt(bridge, launch, PlayLaunchPlan::Run, None, wait)? {
         AttemptOutcome::Started { result, .. } => Ok(result),
         AttemptOutcome::AlreadyRunning(status) => bail!("a session already runs: {status}"),
         AttemptOutcome::Ignored { reason, .. } => bail!("{reason}"),
@@ -4106,7 +3910,10 @@ fn restart_plan(
     match previous {
         // Device checks need a client. Keep an existing multiplayer count.
         Some(PlayLaunchPlan::Run)
-            if play_device_parameters(args).is_some_and(|device| device["action"] == "set") =>
+            if args
+                .device
+                .as_deref()
+                .is_some_and(|device| !device::ends_simulation(device)) =>
         {
             (PlayLaunchPlan::Play, None)
         }
@@ -4134,12 +3941,19 @@ fn restart_play_result(
         remembered
     };
     let (plan, note) = restart_plan(&args, previous, running);
-    let restarted = running
-        && stop_studio_play_with_bridge_result(bridge, None)?
-            .get("ok")
-            .and_then(Value::as_bool)
-            == Some(true);
-    let mut result = start_play_with_retries(bridge, plan, wait)?;
+    let stopped = if running {
+        stop_studio_play_with_bridge_result(bridge, None)?
+    } else {
+        Value::Null
+    };
+    let restarted = stopped["ok"] == true;
+    let device = device::launch_request(&args).or_else(|| {
+        stopped
+            .get("sessionDevice")
+            .filter(|device| device.is_object())
+            .cloned()
+    });
+    let mut result = start_play_with_retries(bridge, plan, device.as_ref(), wait)?;
     result["serverReady"] = json!(server_answers_luau(bridge, wait));
     result["restarted"] = json!(restarted);
     if let Some(note) = note {
@@ -6580,6 +6394,7 @@ fn finish_stop(
     edit_runtime_id: &str,
     processes: &PlayProcessExits,
     shutdown_deadline: Instant,
+    session_device: Value,
     result: &mut Value,
 ) -> Result<()> {
     let teardown = wait_for_test_datamodels_to_close(bridge, edit_runtime_id, shutdown_deadline);
@@ -6600,6 +6415,17 @@ fn finish_stop(
     }
     if !closed.is_empty() {
         result["closedProcesses"] = json!(closed);
+    }
+    if session_device.is_object() {
+        match device::restore(bridge, edit_runtime_id) {
+            Ok(()) => result["device"] = json!("restored"),
+            Err(error) => {
+                result["deviceError"] = json!(format!(
+                    "Studio's own device is not back: {error:#}. `rbx dev off` ends the simulation"
+                ));
+            }
+        }
+        result["sessionDevice"] = session_device;
     }
     Ok(())
 }
@@ -6626,6 +6452,7 @@ fn stop_studio_play_with_bridge_result(
     #[cfg(not(any(windows, target_os = "macos")))]
     let shutdown_deadline = Instant::now() + Duration::from_secs(40);
     let mut initial = studio_play_status_for_runtime(bridge, &edit_runtime_id)?;
+    let session_device = initial["sessionDevice"].clone();
     let (mut active_clients, closing_clients) = play_clients_by_state(bridge, &edit_runtime_id);
     if stop_should_short_circuit(&initial, &active_clients, &closing_clients) {
         finish_stop(
@@ -6633,6 +6460,7 @@ fn stop_studio_play_with_bridge_result(
             &edit_runtime_id,
             &processes,
             shutdown_deadline,
+            session_device,
             &mut initial,
         )?;
         return Ok(initial);
@@ -6750,6 +6578,7 @@ fn stop_studio_play_with_bridge_result(
                 &edit_runtime_id,
                 &processes,
                 shutdown_deadline,
+                session_device,
                 &mut result,
             )?;
             return Ok(result);

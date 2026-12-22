@@ -27,7 +27,7 @@ rbx play -s --client-until 'game.Players.LocalPlayer.PlayerGui.Main.Shop.Visible
 rbx play -r                         # restart after a code change (stops, then starts the same way)
 rbx play --add-players 2            # join churn: 2 more clients join the running test (8 max); returns their names
 rbx play --leave -p 2               # the server kicks client 2's player (PlayerRemoving fires) and closes its window
-rbx play -r --device "iPhone 16 Pro" --orientation landscape   # change the device and restart in one step
+rbx play -s --device "iPhone 16 Pro" --orientation landscape   # start on a device; dev set NAME... switches the running client
 rbx cs --wait 30                    # block until a Studio is connected
 rbx play -x                         # stops Play and surfaces any server/client console errors automatically (silent when clean)
 rbx play --kill-orphans             # close test windows whose Edit window was closed or restarted

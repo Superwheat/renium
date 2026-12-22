@@ -72,7 +72,11 @@ pub(crate) fn read_only(args: &[String], include_checks: bool) -> bool {
         Commands::ExecuteLuau(luau) => luau.read_output.is_some(),
         Commands::OpenCloud(cloud) => cloud.reads_only(),
         Commands::StudioReopen(args) => args.check,
-        Commands::StudioDevice(args) => matches!(args.action.as_str(), "status" | "list"),
+        Commands::StudioDevice(args) => {
+            args.result.is_none()
+                && args.shot.is_none()
+                && matches!(args.action.as_str(), "status" | "list")
+        }
         Commands::StudioAudio(args) => args.action == crate::studio::audio::Action::Status,
         Commands::StudioFps(args) => args.action == crate::studio::fps::Action::Status,
         Commands::RenderQuality(args) => args.action == "show",

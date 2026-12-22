@@ -73,7 +73,7 @@ const QUICK_START: &str = concat!(
     " for Roblox Studio. Start with the work. Target errors name the choices. Skip status/cs/lst and version checks. ",
     "Use steps, place and outputMode once. sr A B:20-45 or sg TEXT --fn reads local scripts. ",
     "After edits use test --push FILE... --until EXPR --server LUAU --shot out.png for a verified one-shot Play check. ",
-    "For interactive Play use play -s, lc CODE or l --server CODE, then play -x. Restart your own test with play -r --device NAME (off clears). ",
+    "For interactive Play use play -s, lc CODE or l --server CODE, then play -x. Switch your running test's screen with dev set NAME... --shot out.png --result EXPR (off clears). ",
     "Use wait -p 1 EXPR --result EXPR --shot out.png or inp -p 1 click PATH wait-for PATH 5s --shot out.png. ",
     "sc [-p 1|--studio] out.png. gm PROMPT --name NAME --wait-job. oc CATEGORY ACTION, oc routes for discovery. See RENIUM.md."
 );
@@ -999,6 +999,7 @@ fn collect_image_paths_from_json(value: &Value, out: &mut Vec<String>) {
                 "file",
                 "review",
                 "framesReview",
+                "devices",
             ] {
                 if let Some(entry) = map.get(key) {
                     match entry {
@@ -1466,6 +1467,7 @@ mod tests {
             "re",
             "rf video.mp4 --frame 1",
             "inp --frames-ms=0,250 click Panel",
+            "dev set A B --shot shop.png",
         ] {
             let mut args = cmd
                 .split_whitespace()
@@ -1477,6 +1479,7 @@ mod tests {
             let value = match args[0].as_str() {
                 "re" => json!({"review":file}),
                 "inp" => json!({"framesReview":file}),
+                "dev" => json!({"devices":[{"shot":file["path"]}]}),
                 _ => file,
             };
             let images = extract_step_images(
