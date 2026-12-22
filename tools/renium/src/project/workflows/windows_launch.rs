@@ -20,8 +20,8 @@ use windows_sys::Win32::System::Diagnostics::ToolHelp::{
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows_sys::Win32::System::Threading::{
     CREATE_BREAKAWAY_FROM_JOB, CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW,
-    CREATE_UNICODE_ENVIRONMENT, CreateEventW, CreateProcessW, OpenEventW, OpenProcess,
-    PROCESS_INFORMATION, STARTF_USESHOWWINDOW, STARTUPINFOW, WaitForMultipleObjects,
+    CREATE_UNICODE_ENVIRONMENT, CreateEventW, CreateProcessW, GetCurrentThreadId, OpenEventW,
+    OpenProcess, PROCESS_INFORMATION, STARTF_USESHOWWINDOW, STARTUPINFOW, WaitForMultipleObjects,
     WaitForSingleObject,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -37,6 +37,7 @@ const DESKTOP_ENUMERATE: u32 = 0x0040;
 #[link(name = "user32")]
 unsafe extern "system" {
     fn GetProcessWindowStation() -> *mut core::ffi::c_void;
+    fn GetThreadDesktop(thread: u32) -> *mut core::ffi::c_void;
     fn GetUserObjectInformationW(
         object: *mut core::ffi::c_void,
         index: u32,
@@ -58,31 +59,29 @@ unsafe extern "system" {
     fn CloseDesktop(desktop: *mut core::ffi::c_void) -> i32;
 }
 
-pub(crate) fn visible_desktop_wide() -> Option<Vec<u16>> {
-    let station = unsafe { GetProcessWindowStation() };
-    if station.is_null() {
-        return None;
-    }
+fn object_name(object: *mut core::ffi::c_void) -> Option<String> {
     let mut name = [0u16; 256];
     let mut needed = 0u32;
-    let ok = unsafe {
-        GetUserObjectInformationW(
-            station,
-            UOI_NAME,
-            name.as_mut_ptr().cast(),
-            (name.len() * std::mem::size_of::<u16>()) as u32,
-            &mut needed,
-        )
-    };
-    if ok == 0 {
-        return None;
-    }
-    let len = name
-        .iter()
-        .position(|unit| *unit == 0)
-        .unwrap_or(name.len());
-    let station_name = String::from_utf16_lossy(&name[..len]);
-    station_name
+    let read = !object.is_null()
+        && unsafe {
+            GetUserObjectInformationW(
+                object,
+                UOI_NAME,
+                name.as_mut_ptr().cast(),
+                std::mem::size_of_val(&name) as u32,
+                &mut needed,
+            )
+        } != 0;
+    let length = name.iter().position(|unit| *unit == 0)?;
+    read.then(|| String::from_utf16_lossy(&name[..length]))
+}
+
+pub(crate) fn thread_desktop_name() -> Option<String> {
+    object_name(unsafe { GetThreadDesktop(GetCurrentThreadId()) })
+}
+
+pub(crate) fn visible_desktop_wide() -> Option<Vec<u16>> {
+    object_name(unsafe { GetProcessWindowStation() })?
         .eq_ignore_ascii_case("WinSta0")
         .then(|| "WinSta0\\Default\0".encode_utf16().collect())
 }

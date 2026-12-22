@@ -127,38 +127,18 @@ fn startup_notice_dismissal_retries_after_busy_wait_and_caps_attempts() {
 #[cfg(test)]
 #[cfg(windows)]
 #[test]
-fn emulated_viewport_falls_back_to_native_engine_widget_with_scaled_coordinates() {
-    let emulated = platform::build_viewport_handle(
-        None,
-        Some(platform::CaptureCandidate {
-            hwnd: 42,
-            width: 1621,
-            height: 913,
-        }),
-        (1918, 1080),
-    )
-    .expect("emulated fit-to-window viewport should use native QEngineWidget");
-    assert_eq!(emulated.viewport, 42);
-    assert_eq!(emulated.capture, 42);
+fn a_viewport_is_scaled_from_its_engine_widget() {
+    let candidate = |hwnd, width, height| platform::CaptureCandidate {
+        hwnd,
+        width,
+        height,
+    };
+    let emulated = platform::build_viewport_handle(candidate(42, 1621, 913), (1918, 1080))
+        .expect("an emulated device fits its viewport into the engine widget");
+    assert_eq!((emulated.viewport, emulated.capture), (42, 42));
     assert!((emulated.scale_x - (1621.0 / 1918.0)).abs() < 1e-6);
     assert!((emulated.scale_y - (913.0 / 1080.0)).abs() < 1e-6);
-
-    let exact = platform::build_viewport_handle(
-        Some((10, 2400, 1350)),
-        Some(platform::CaptureCandidate {
-            hwnd: 42,
-            width: 1621,
-            height: 913,
-        }),
-        (1920, 1080),
-    )
-    .expect("exact scaled child match takes precedence");
-    assert_eq!(exact.viewport, 10);
-
-    let missing = platform::build_viewport_handle(None, None, (1918, 1080))
-        .err()
-        .expect("missing both must still fail");
-    assert!(missing.to_string().contains("1918x1080"));
+    assert!(platform::build_viewport_handle(candidate(42, 0, 913), (1918, 1080)).is_err());
 }
 
 #[cfg(windows)]
@@ -445,12 +425,41 @@ pub fn post_text(window: &StudioWindow, text: &str) -> Result<()> {
     platform::post_text(&window.handle, text)
 }
 
-pub fn capture_window_png(window: &StudioWindow, path: &std::path::Path) -> Result<(u32, u32)> {
-    platform::capture_window_png(&window.handle, path)
+/// Waits for the engine to draw some frames and tells the viewport size they
+/// all had, or None while the size changes.
+pub type DrawnSize<'a> = &'a dyn Fn() -> Option<(i32, i32)>;
+
+pub fn capture_window_png(
+    window: &StudioWindow,
+    path: &std::path::Path,
+    drawn_size: DrawnSize<'_>,
+) -> Result<(u32, u32)> {
+    #[cfg(windows)]
+    {
+        let (width, height, pixels) = capture_window_rgba(window, drawn_size)?;
+        write_png(path, width, height, &pixels)?;
+        Ok((width, height))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = drawn_size;
+        platform::capture_window_png(&window.handle, path)
+    }
 }
 
-pub fn capture_window_rgba(window: &StudioWindow) -> Result<(u32, u32, Vec<u8>)> {
-    platform::capture_window_rgba(&window.handle)
+pub fn capture_window_rgba(
+    window: &StudioWindow,
+    drawn_size: DrawnSize<'_>,
+) -> Result<(u32, u32, Vec<u8>)> {
+    #[cfg(windows)]
+    {
+        platform::capture_window_rgba(&window.handle, drawn_size)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = drawn_size;
+        platform::capture_window_rgba(&window.handle)
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -715,7 +724,7 @@ mod platform {
         drive_startup_notice_dismissal, startup_dialog_button, windows_shield,
     };
     use crate::system::LockRecover;
-    use anyhow::{Context, Result, bail};
+    use anyhow::{Context, Result, anyhow, bail, ensure};
 
     use windows::Win32::Foundation::{HWND as AutomationHwnd, RPC_E_CHANGED_MODE};
     use windows::Win32::System::Com::{
@@ -758,6 +767,7 @@ mod platform {
         pub(super) capture: isize,
         capture_verified: bool,
         pub(super) recording_owner: Option<(u32, String)>,
+        pub(super) settled: std::sync::Mutex<super::recording_capture::Settled>,
         offset_x: i32,
         offset_y: i32,
         pub(super) scale_x: f64,
@@ -1097,16 +1107,27 @@ mod platform {
         )
     }
 
-    struct EnumChildState {
-        render: isize,
-        render_area: i64,
-        viewport_width: i32,
-        viewport_height: i32,
+    fn unsettled() -> std::sync::Mutex<super::recording_capture::Settled> {
+        std::sync::Mutex::new(super::recording_capture::Settled::new())
+    }
+
+    fn ensure_drawn_desktop() -> Result<()> {
+        match crate::project::workflows::windows_launch::thread_desktop_name() {
+            Some(name) if name != "Default" => bail!(
+                "Windows draws no game view on the hidden desktop {name}, so there is nothing to capture. Run Studio and Renium on the normal desktop"
+            ),
+            _ => Ok(()),
+        }
     }
 
     const DISPLAY_SCALES: [f64; 9] = [1.0, 1.25, 1.5, 1.75, 2.0, 2.25, 2.5, 2.75, 3.0];
 
-    fn matches_scaled_viewport(width: i32, height: i32, viewport_w: i32, viewport_h: i32) -> bool {
+    pub(super) fn matches_scaled_viewport(
+        width: i32,
+        height: i32,
+        viewport_w: i32,
+        viewport_h: i32,
+    ) -> bool {
         if viewport_w <= 0 || viewport_h <= 0 {
             return false;
         }
@@ -1130,82 +1151,69 @@ mod platform {
         }
     }
 
-    unsafe extern "system" fn enum_child_proc(hwnd: HWND, lparam: LPARAM) -> i32 {
-        let state = unsafe { &mut *(lparam as *mut EnumChildState) };
-        let Some((width, height)) = visible_client_size(hwnd) else {
-            return 1;
-        };
-        if matches_scaled_viewport(width, height, state.viewport_width, state.viewport_height) {
-            let area = width as i64 * height as i64;
-            if state.render == 0 || area <= state.render_area {
-                state.render = hwnd as isize;
-                state.render_area = area;
-            }
-        }
-        1
-    }
-
     pub(super) fn build_viewport_handle(
-        matched: Option<(isize, i32, i32)>,
-        native: Option<CaptureCandidate>,
+        candidate: CaptureCandidate,
         viewport: (i32, i32),
     ) -> Result<WindowHandle> {
         let (viewport_width, viewport_height) = viewport;
-        let (hwnd, render_width, render_height) = matched
-            .or_else(|| native.map(|c| (c.hwnd, c.width, c.height)))
-            .with_context(|| {
-                format!(
-                    "No Studio child window matches the client viewport {viewport_width}x{viewport_height}"
-                )
-            })?;
-        if render_width <= 0 || render_height <= 0 || viewport_width <= 0 || viewport_height <= 0 {
+        if candidate.width <= 0
+            || candidate.height <= 0
+            || viewport_width <= 0
+            || viewport_height <= 0
+        {
             bail!("Studio viewport size is unavailable");
         }
         Ok(WindowHandle {
-            viewport: hwnd,
-            capture: hwnd,
+            viewport: candidate.hwnd,
+            capture: candidate.hwnd,
             capture_verified: false,
             recording_owner: None,
+            settled: unsettled(),
             offset_x: 0,
             offset_y: 0,
-            scale_x: render_width as f64 / viewport_width as f64,
-            scale_y: render_height as f64 / viewport_height as f64,
+            scale_x: candidate.width as f64 / viewport_width as f64,
+            scale_y: candidate.height as f64 / viewport_height as f64,
         })
     }
 
-    fn viewport_child(top: isize, pid: u32, viewport: Option<(i32, i32)>) -> Result<WindowHandle> {
-        ensure_input_unblocked(top)?;
-        let (viewport_width, viewport_height) =
-            viewport.context("Client viewport size is unavailable")?;
-        let mut state = EnumChildState {
-            render: 0,
-            render_area: 0,
-            viewport_width,
-            viewport_height,
-        };
-        {
-            let _dpi = ThreadDpiAwareness::per_monitor_v2();
-            unsafe {
-                EnumChildWindows(
-                    top as HWND,
-                    Some(enum_child_proc),
-                    &mut state as *mut EnumChildState as LPARAM,
-                );
+    const VIEW_COVERED: &str =
+        "Studio shows no game view: another tab covers it. Select the viewport tab in Studio";
+
+    /// The game view of a Studio process and a name for the window that shows
+    /// it, or None while another tab covers it. Studio replaces the view while
+    /// Play starts or stops, and answers late then, so a miss is asked again.
+    fn game_view(pid: u32) -> Result<Option<(String, CaptureCandidate)>> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        let mut restored = false;
+        loop {
+            let mut windows = windows_for_pid(pid);
+            windows.sort_by_key(|(hwnd, _, title)| {
+                (
+                    unsafe { IsIconic(*hwnd as HWND) } != 0,
+                    !title.ends_with(" - Roblox Studio"),
+                )
+            });
+            let mut missed = Err(anyhow!("No Studio window found for process {pid}"));
+            for (hwnd, _, title) in windows {
+                if unsafe { IsIconic(hwnd as HWND) } != 0 {
+                    restore_window_at_bottom(hwnd)?;
+                    std::thread::sleep(std::time::Duration::from_millis(400));
+                    restored = true;
+                }
+                match native_viewport_candidate(hwnd, pid) {
+                    Ok(Some(view)) => {
+                        return Ok(Some((window_label(pid, &title, restored), view)));
+                    }
+                    Ok(None) => missed = Ok(None),
+                    Err(error) if missed.is_err() => missed = Err(error),
+                    Err(_) => {}
+                }
             }
+            if std::time::Instant::now() >= deadline {
+                return missed;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
         }
-        let matched = if state.render != 0 {
-            let (render_width, render_height) =
-                client_size(state.render as HWND).context("Studio viewport size is unavailable")?;
-            Some((state.render, render_width, render_height))
-        } else {
-            None
-        };
-        let native = if matched.is_none() {
-            native_viewport_candidate(top, pid)?
-        } else {
-            None
-        };
-        build_viewport_handle(matched, native, (viewport_width, viewport_height))
     }
 
     #[derive(Clone, Copy, PartialEq)]
@@ -1224,7 +1232,7 @@ mod platform {
         let Some((width, height)) = visible_client_size(hwnd) else {
             return 1;
         };
-        if width >= 96 && height >= 96 {
+        if width > 1 && height > 1 {
             state.candidates.push(CaptureCandidate {
                 hwnd: hwnd as isize,
                 width,
@@ -1239,10 +1247,7 @@ mod platform {
             candidates: Vec::new(),
         };
         let _dpi = ThreadDpiAwareness::per_monitor_v2();
-        if let Some((width, height)) = client_size(top as HWND)
-            && width >= 96
-            && height >= 96
-        {
+        if let Some((width, height)) = client_size(top as HWND) {
             state.candidates.push(CaptureCandidate {
                 hwnd: top,
                 width,
@@ -1259,20 +1264,19 @@ mod platform {
         state.candidates
     }
 
+    const ENGINE_WIDGET: &str = "RBX::Studio::QEngineWidget";
+
     // Qt gives every native child the same Win32 class. Its accessibility provider
     // exposes the actual C++ widget class, including the engine's rendering widget.
     // Resolve that identity on each capture: HWNDs and layouts can change after Play.
     fn native_viewport_candidate(top: isize, pid: u32) -> Result<Option<CaptureCandidate>> {
         let _dpi = ThreadDpiAwareness::per_monitor_v2();
-        let Ok(_com) = ComGuard::initialize() else {
-            return Ok(None);
-        };
-        let Ok(automation): windows::core::Result<IUIAutomation> =
-            (unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) })
-        else {
-            return Ok(None);
-        };
+        let _com = ComGuard::initialize()?;
+        let automation: IUIAutomation =
+            unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) }
+                .context("Could not start Windows UI Automation")?;
         let mut matches = Vec::new();
+        let mut named = false;
         let candidates = capture_candidates(top);
         type Verified = (u32, isize, String, Vec<CaptureCandidate>, CaptureCandidate);
         static LAST: std::sync::Mutex<Option<Verified>> = std::sync::Mutex::new(None);
@@ -1312,6 +1316,7 @@ mod platform {
             let Ok((class, automation_id, native_hwnd, native_pid)) = metadata else {
                 continue;
             };
+            named |= class == ENGINE_WIDGET;
             if is_engine_viewport(
                 &class,
                 &automation_id,
@@ -1320,8 +1325,6 @@ mod platform {
                 candidate.hwnd,
                 pid,
             ) && let Some((width, height)) = visible_client_size(hwnd)
-                && width >= 96
-                && height >= 96
             {
                 if Some(candidate) == known {
                     return Ok(Some(candidate));
@@ -1334,7 +1337,15 @@ mod platform {
             }
         }
         match matches.as_slice() {
-            [] => Ok(None), // Older providers can omit the widget metadata; use the probe.
+            [] => {
+                // Studio's ribbon and docks are engine widgets too: where none
+                // has a name, the tree tells nothing about the view.
+                ensure!(
+                    named,
+                    "Studio does not name its windows to Windows UI Automation"
+                );
+                Ok(None)
+            }
             [candidate] => {
                 if let Some(start) = identity
                     && let Ok(mut cache) = LAST.lock()
@@ -1387,13 +1398,13 @@ mod platform {
     ) -> bool {
         // The ribbon, Explorer and plugin docks also use QEngineWidget. Only the
         // document renderer has this object identity; dock IDs include their plugin path.
-        class == "RBX::Studio::QEngineWidget"
+        class == ENGINE_WIDGET
             && automation_id == "QEngineWidget"
             && native_hwnd == hwnd
             && native_pid == pid
     }
 
-    fn capture_hwnd_pixels(hwnd: isize, allow_fallback: bool) -> Result<(u32, u32, Vec<u8>)> {
+    fn print_hwnd_pixels(hwnd: isize, allow_fallback: bool) -> Result<(u32, u32, Vec<u8>)> {
         use windows_sys::Win32::Graphics::Gdi::{
             BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleBitmap,
             CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, GetDIBits,
@@ -1429,7 +1440,7 @@ mod platform {
                 super::recording_capture::visible_region_in_root(hwnd, root, root_w, root_h)
             && (vis_w < width || vis_h < height)
         {
-            let (full_w, _, full_pixels) = capture_hwnd_pixels(root as isize, allow_fallback)?;
+            let (full_w, _, full_pixels) = print_hwnd_pixels(root as isize, allow_fallback)?;
             let mut cropped = vec![0u8; (vis_w as usize) * (vis_h as usize) * 4];
             for (src, dst) in full_pixels
                 .chunks_exact(full_w as usize * 4)
@@ -1567,8 +1578,9 @@ mod platform {
     fn capture_probe_frames(candidates: &[CaptureCandidate]) -> Vec<ProbeFrame> {
         candidates
             .iter()
+            .filter(|candidate| candidate.width >= 96 && candidate.height >= 96)
             .filter_map(|candidate| {
-                let (width, height, pixels) = capture_hwnd_pixels(candidate.hwnd, false).ok()?;
+                let (width, height, pixels) = print_hwnd_pixels(candidate.hwnd, false).ok()?;
                 if width as i32 != candidate.width || height as i32 != candidate.height {
                     return None;
                 }
@@ -2091,32 +2103,12 @@ mod platform {
     }
 
     pub fn window_for_pid(pid: u32, viewport: Option<(i32, i32)>) -> Result<StudioWindow> {
-        let (hwnd, pid, title) = windows_for_pid(pid)
-            .into_iter()
-            .max_by_key(|(hwnd, _, _)| {
-                client_size(*hwnd as HWND)
-                    .map(|(width, height)| width as i64 * height as i64)
-                    .unwrap_or_default()
-            })
-            .with_context(|| format!("No visible window found for Studio process {pid}"))?;
-        let restored = unsafe { IsIconic(hwnd as HWND) } != 0;
-        if restored {
-            restore_window_at_bottom(hwnd)?;
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-            loop {
-                std::thread::sleep(std::time::Duration::from_millis(150));
-                if viewport_child(hwnd, pid, viewport).is_ok()
-                    || std::time::Instant::now() >= deadline
-                {
-                    break;
-                }
-            }
-            std::thread::sleep(std::time::Duration::from_millis(250));
-        }
-        let handle = viewport_child(hwnd, pid, viewport)?;
+        let viewport = viewport.context("Client viewport size is unavailable")?;
+        let (label, view) = game_view(pid)?.context(VIEW_COVERED)?;
+        ensure_input_unblocked(view.hwnd)?;
         Ok(StudioWindow {
-            label: window_label(pid, &title, restored),
-            handle,
+            label,
+            handle: build_viewport_handle(view, viewport)?,
         })
     }
 
@@ -2197,6 +2189,7 @@ mod platform {
                     crate::app::update::process_start_identity(pid)
                         .context("Studio recording owner ended")?,
                 )),
+                settled: unsettled(),
                 offset_x: 0,
                 offset_y: 0,
                 scale_x: 1.0,
@@ -2244,28 +2237,30 @@ mod platform {
                 })
                 .map(|proof| proof.4)
         });
-        let candidate = match cached {
-            Some(candidate) => Some(candidate),
-            None => native_viewport_candidate(hwnd, pid)?,
+        let seen = match cached {
+            Some(candidate) => Ok(Some((window_label(pid, &title, restored), candidate))),
+            None => game_view(pid),
         };
-        if let Some(candidate) = candidate {
-            return Ok(StudioWindow {
-                label: format!(
-                    "verified engine viewport for {}",
-                    window_label(pid, &title, restored)
-                ),
-                handle: WindowHandle {
-                    viewport: candidate.hwnd,
-                    capture: candidate.hwnd,
-                    capture_verified: true,
-                    recording_owner: None,
-                    offset_x: 0,
-                    offset_y: 0,
-                    scale_x: 1.0,
-                    scale_y: 1.0,
-                },
-            });
-        }
+        let missed = match seen {
+            Ok(seen) => {
+                let (label, candidate) = seen.context(VIEW_COVERED)?;
+                return Ok(StudioWindow {
+                    label: format!("verified engine viewport for {label}"),
+                    handle: WindowHandle {
+                        viewport: candidate.hwnd,
+                        capture: candidate.hwnd,
+                        capture_verified: true,
+                        recording_owner: None,
+                        settled: unsettled(),
+                        offset_x: 0,
+                        offset_y: 0,
+                        scale_x: 1.0,
+                        scale_y: 1.0,
+                    },
+                });
+            }
+            Err(missed) => missed,
+        };
         let seed = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
@@ -2306,9 +2301,7 @@ mod platform {
                 first = capture_probe_frames(&candidates);
                 std::mem::swap(&mut first_colors, &mut second_colors);
             }
-            bail!(
-                "Could not identify Studio's document viewport from native metadata or rendered probe frames"
-            )
+            Err(missed)
         })?;
         std::thread::sleep(std::time::Duration::from_millis(80));
         let baseline = capture_probe_frames(
@@ -2344,6 +2337,7 @@ mod platform {
             capture: candidate.hwnd,
             capture_verified: true,
             recording_owner: None,
+            settled: unsettled(),
             offset_x: 0,
             offset_y: 0,
             scale_x: 1.0,
@@ -2486,14 +2480,11 @@ mod platform {
         Ok(())
     }
 
-    pub fn capture_window_png(handle: &WindowHandle, path: &std::path::Path) -> Result<(u32, u32)> {
-        let (width, height, pixels) =
-            capture_hwnd_pixels(handle.capture, !handle.capture_verified)?;
-        super::write_png(path, width, height, &pixels)?;
-        Ok((width, height))
-    }
-
-    pub fn capture_window_rgba(handle: &WindowHandle) -> Result<(u32, u32, Vec<u8>)> {
+    pub fn capture_window_rgba(
+        handle: &WindowHandle,
+        drawn_size: super::DrawnSize<'_>,
+    ) -> Result<(u32, u32, Vec<u8>)> {
+        ensure_drawn_desktop()?;
         if let Some((pid, identity)) = &handle.recording_owner {
             let mut current = 0;
             unsafe { GetWindowThreadProcessId(handle.capture as HWND, &mut current) };
@@ -2503,7 +2494,12 @@ mod platform {
                 bail!("Studio recording owner ended");
             }
         }
-        capture_hwnd_pixels(handle.capture, !handle.capture_verified)
+        handle
+            .settled
+            .lock_recover()
+            .picture(handle.capture as HWND, drawn_size, || {
+                print_hwnd_pixels(handle.capture, !handle.capture_verified)
+            })
     }
 }
 

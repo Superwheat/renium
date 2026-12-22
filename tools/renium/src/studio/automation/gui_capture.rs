@@ -7,12 +7,13 @@ pub(super) fn capture(
     window: &input_inject::StudioWindow,
     output: &Path,
 ) -> Result<(u32, u32, Option<Value>)> {
+    let drawn_size = || drawn_viewport_size(bridge, target, args.player.as_deref());
     if args.preview.is_none()
         && args.crop.is_none()
         && args.annotate.is_none()
         && args.wait_assets.is_none()
     {
-        let (w, h) = input_inject::capture_window_png(window, output)?;
+        let (w, h) = input_inject::capture_window_png(window, output, &drawn_size)?;
         return Ok((w, h, None));
     }
     let player = args.player.as_deref();
@@ -38,7 +39,7 @@ pub(super) fn capture(
     )?;
     ensure_plugin_api_ok(&info)?;
     let prepared = Instant::now();
-    let pixels = input_inject::capture_window_rgba(window);
+    let pixels = input_inject::capture_window_rgba(window, &drawn_size);
     let captured = Instant::now();
     if let Some(token) = info.as_object_mut().and_then(|o| o.remove("token")) {
         let restored=call(json!({"remove":token})).context("Preview cleanup could not be confirmed. The clone expires automatically. Check `rbx ro --check`")?;

@@ -2,6 +2,7 @@
 //! no desktop fallback, activation, window manipulation or Studio memory writes.
 use std::ptr::null_mut;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
 use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
@@ -11,10 +12,12 @@ use windows_sys::Win32::Graphics::Gdi::{
     RestoreDC, SaveDC, SelectObject,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GA_ROOT, GetAncestor, GetClientRect, GetParent, GetWindowThreadProcessId, IsIconic,
+    GA_ROOT, GW_HWNDPREV, GetAncestor, GetClientRect, GetParent, GetWindow,
+    GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible,
 };
 
 use super::{StudioWindow, ThreadDpiAwareness};
+use crate::system::LockRecover;
 
 #[link(name = "user32")]
 unsafe extern "system" {
@@ -35,6 +38,7 @@ pub(crate) struct Capture {
     width: i32,
     height: i32,
     length: usize,
+    settled: Settled,
 }
 
 impl Capture {
@@ -87,6 +91,7 @@ impl Capture {
             width: 0,
             height: 0,
             length: 0,
+            settled: window.handle.settled.lock_recover().clone(),
         })
     }
 
@@ -152,7 +157,13 @@ impl Capture {
                 && unsafe { IsIconic(self.root as HWND) } == 0,
             "Recording window changed or minimized"
         );
-        let _dpi = ThreadDpiAwareness::per_monitor_v2();
+        let mut settled = self.settled.clone();
+        let picture = settled.picture(self.target as HWND, &|| None, || self.print());
+        self.settled = settled;
+        picture
+    }
+
+    fn print(&mut self) -> Result<(u32, u32, Vec<u8>)> {
         let mut rect: RECT = unsafe { std::mem::zeroed() };
         ensure!(
             unsafe { GetClientRect(self.root as HWND, &mut rect) } != 0,
@@ -291,6 +302,144 @@ pub(super) fn visible_region_in_root(
     )
 }
 
+#[derive(Clone, Copy, PartialEq)]
+struct Layout {
+    root: (i32, i32),
+    view: (i32, i32),
+    shown: (usize, usize, i32, i32),
+}
+
+/// Where `target` stands in its window, or None while a panel lies over it.
+fn layout(target: HWND) -> Option<Layout> {
+    let root = unsafe { GetAncestor(target, GA_ROOT) };
+    let (left, top, right, bottom) = screen_client_rect(target)?;
+    let frame = screen_client_rect(root)?;
+    let size = (frame.2 - frame.0, frame.3 - frame.1);
+    let shown = visible_region_in_root(target, root, size.0, size.1).ok()?;
+    let (x, y) = (frame.0 + shown.0 as i32, frame.1 + shown.1 as i32);
+    let mut branch = target;
+    while !branch.is_null() && branch != root {
+        let mut above = unsafe { GetWindow(branch, GW_HWNDPREV) };
+        while !above.is_null() {
+            if unsafe { IsWindowVisible(above) } != 0
+                && let Some((l, t, r, b)) = screen_client_rect(above)
+                && l < x + shown.2
+                && r > x
+                && t < y + shown.3
+                && b > y
+            {
+                return None;
+            }
+            above = unsafe { GetWindow(above, GW_HWNDPREV) };
+        }
+        branch = unsafe { GetParent(branch) };
+    }
+    Some(Layout {
+        root: size,
+        view: (right - left, bottom - top),
+        shown,
+    })
+}
+
+/// Runs `work` and says whether `target` stood in `expected` all the while: a
+/// panel that opens and closes again leaves its picture in the view.
+fn while_standing<T>(target: HWND, expected: Layout, work: impl FnOnce() -> T) -> (T, bool) {
+    let window = target as isize;
+    let done = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let watch = scope.spawn(|| {
+            let _dpi = ThreadDpiAwareness::per_monitor_v2();
+            loop {
+                let last = done.load(Ordering::Acquire);
+                if layout(window as HWND) != Some(expected) {
+                    return false;
+                }
+                if last {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        });
+        let result = work();
+        done.store(true, Ordering::Release);
+        (result, watch.join().unwrap_or(false))
+    })
+}
+
+/// How long a layout has to stand before its picture is trusted: where the
+/// engine draws at another size than its window has, as for an emulated
+/// device, and where the engine was not asked.
+const STANDS_DRAWN: Duration = Duration::from_millis(150);
+const STANDS_UNASKED: Duration = Duration::from_millis(500);
+
+/// The layout the last picture of a window was taken in. Windows keeps a
+/// moved panel's old picture inside the view until the engine draws over it,
+/// and lets no panel paint there once the view has its place. So a layout is
+/// photographed after the engine drew whole frames in it, while it stands.
+#[derive(Clone)]
+pub(super) struct Settled {
+    layout: Option<Layout>,
+    since: Instant,
+    drawn: bool,
+}
+
+impl Settled {
+    pub(super) fn new() -> Self {
+        Self {
+            layout: None,
+            since: Instant::now(),
+            drawn: false,
+        }
+    }
+
+    pub(super) fn picture<T>(
+        &mut self,
+        target: HWND,
+        drawn_size: super::DrawnSize<'_>,
+        mut take: impl FnMut() -> Result<T>,
+    ) -> Result<T> {
+        let _dpi = ThreadDpiAwareness::per_monitor_v2();
+        let started = Instant::now();
+        while unsafe { IsWindow(target) } != 0 {
+            let now = layout(target);
+            if now != self.layout {
+                *self = Self {
+                    layout: now,
+                    ..Self::new()
+                };
+            }
+            if let Some(now) = now {
+                let (taken, stood) = while_standing(target, now, || {
+                    self.drawn = self.drawn || self.is_drawn(now, drawn_size);
+                    self.drawn.then(&mut take)
+                });
+                match taken {
+                    Some(taken) if stood => return taken,
+                    _ if !stood => *self = Self::new(),
+                    _ => {}
+                }
+            }
+            ensure!(
+                started.elapsed() < Duration::from_secs(3),
+                "Studio's panels kept moving or lay over the viewport while it was captured"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        take()
+    }
+
+    fn is_drawn(&self, now: Layout, drawn_size: super::DrawnSize<'_>) -> bool {
+        now.view == now.root
+            || match drawn_size() {
+                Some((width, height)) => {
+                    super::platform::matches_scaled_viewport(now.view.0, now.view.1, width, height)
+                        || self.since.elapsed() >= STANDS_DRAWN
+                }
+                None => self.since.elapsed() >= STANDS_UNASKED,
+            }
+    }
+}
+
 fn frame_length(width: i32, height: i32) -> Result<usize> {
     ensure!(width > 0 && height > 0, "Capture target has no client area");
     (width as usize)
@@ -339,6 +488,7 @@ mod tests {
             width: 0,
             height: 0,
             length: 0,
+            settled: Settled::new(),
         };
         for (width, height) in [(64, 32), (97, 65), (128, 128), (64, 32)] {
             let replaced = capture.bitmap;
@@ -357,6 +507,94 @@ mod tests {
         drop(capture);
         assert!(!live(bitmap));
         assert_eq!(unsafe { SaveDC(dc) }, 0, "the capture's DC is deleted");
+    }
+
+    #[test]
+    fn a_panel_that_opens_during_a_capture_is_never_in_the_picture() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, MoveWindow, SW_HIDE, SW_SHOWNA, ShowWindow, WS_CHILD,
+            WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP, WS_VISIBLE,
+        };
+        let class = "STATIC\0".encode_utf16().collect::<Vec<_>>();
+        let window = |parent: HWND, style: u32, x: i32, y: i32, height: i32| {
+            let handle = unsafe {
+                CreateWindowExW(
+                    WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                    class.as_ptr(),
+                    std::ptr::null(),
+                    style,
+                    x,
+                    y,
+                    400,
+                    height,
+                    parent,
+                    null_mut(),
+                    null_mut(),
+                    std::ptr::null(),
+                )
+            };
+            assert!(!handle.is_null());
+            handle
+        };
+        let _dpi = ThreadDpiAwareness::per_monitor_v2();
+        let root = window(null_mut(), WS_POPUP | WS_VISIBLE, -30000, -30000, 300);
+        let panel = window(root, WS_CHILD, 0, 150, 150);
+        let view = window(root, WS_CHILD | WS_VISIBLE, 0, 0, 300);
+        let height = || layout(view).map(|now| now.view.1);
+        assert_eq!(height(), Some(300));
+
+        let engine = std::cell::Cell::new(300);
+        let mut settled = Settled::new();
+        let mut pictures = Vec::new();
+        let taken = settled
+            .picture(
+                view,
+                &|| {
+                    let drawn = engine.get();
+                    engine.set(height().unwrap());
+                    Some((400, drawn))
+                },
+                || {
+                    if pictures.is_empty() {
+                        unsafe { ShowWindow(panel, SW_SHOWNA) };
+                        unsafe { MoveWindow(view, 0, 0, 400, 150, 0) };
+                    }
+                    pictures.push((engine.get(), height()));
+                    Ok(pictures.len())
+                },
+            )
+            .unwrap();
+        assert_eq!(pictures, [(300, Some(150)), (150, Some(150))]);
+        assert_eq!(taken, 2);
+
+        unsafe { MoveWindow(view, 0, 0, 400, 200, 0) };
+        assert_eq!(height(), None);
+        assert!(
+            settled
+                .picture(view, &|| Some((400, 200)), || Ok(()))
+                .is_err()
+        );
+        unsafe { ShowWindow(panel, SW_HIDE) };
+        let started = Instant::now();
+        assert!(settled.picture(view, &|| None, || Ok(())).is_ok());
+        assert!(started.elapsed() >= STANDS_UNASKED);
+
+        let flips = std::cell::Cell::new(0);
+        let flipped = Settled::new().picture(
+            view,
+            &|| {
+                if flips.get() < 2 {
+                    unsafe { MoveWindow(view, 0, 0, 400, 100, 0) };
+                    std::thread::sleep(Duration::from_millis(30));
+                    unsafe { MoveWindow(view, 0, 0, 400, 200, 0) };
+                    flips.set(flips.get() + 1);
+                }
+                Some((400, 200))
+            },
+            || Ok(flips.get()),
+        );
+        assert_eq!(flipped.unwrap(), 2);
+        unsafe { DestroyWindow(root) };
     }
 
     #[test]

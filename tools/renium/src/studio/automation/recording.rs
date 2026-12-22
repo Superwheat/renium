@@ -19,7 +19,9 @@ use openh264::formats::{BgraSliceU8, RgbaSliceU8, YUVBuffer, YUVSource};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::{BridgeServer, BridgeTarget, studio_capture_status, wait_for_player_bridge};
+use super::{
+    BridgeServer, BridgeTarget, drawn_viewport_size, studio_capture_status, wait_for_player_bridge,
+};
 #[cfg(any(windows, target_os = "macos"))]
 use super::{client_viewport_size, recover_client_viewport};
 use crate::app::output::automation_token;
@@ -1027,7 +1029,7 @@ fn record_window(
     ready: mpsc::SyncSender<Result<Instant>>,
     temp_path: &Path,
 ) -> Result<FinishedRecording> {
-    let shown = || input_inject::capture_window_rgba(window);
+    let shown = || input_inject::capture_window_rgba(window, &|| None);
     #[cfg(windows)]
     if options.bgra {
         let interval = Duration::from_secs_f64(1.0 / options.fps);
@@ -1345,7 +1347,7 @@ fn shown_by_window(
         return Ok(frame);
     }
     for _ in 0..2 {
-        let shown = input_inject::capture_window_rgba(window)?;
+        let shown = input_inject::capture_window_rgba(window, &|| None)?;
         let again = capture.next(stop)?;
         if freshness.agrees(&frame, &shown, &again, Instant::now()) {
             return Ok(again);
@@ -1474,7 +1476,9 @@ pub(crate) fn start(
     } else {
         None
     };
-    let first = input_inject::capture_window_rgba(&window)?;
+    let first = input_inject::capture_window_rgba(&window, &|| {
+        drawn_viewport_size(bridge, BridgeTarget::Client, player)
+    })?;
     let window_label = window.label.clone();
     let stop = Arc::new(AtomicBool::new(false));
     let thread_stop = Arc::clone(&stop);

@@ -4174,6 +4174,28 @@ fn client_viewport_size(bridge: &BridgeServer, player: Option<&str>) -> Option<(
     Some((width.round() as i32, height.round() as i32))
 }
 
+fn drawn_viewport_size(
+    bridge: &BridgeServer,
+    target: BridgeTarget,
+    player: Option<&str>,
+) -> Option<(i32, i32)> {
+    let result = call_execute_luau(
+        bridge,
+        target,
+        player,
+        "local camera = workspace.CurrentCamera\nlocal size = camera.ViewportSize\nfor _ = 1, 3 do\n\tgame:GetService(\"RunService\").Heartbeat:Wait()\n\tif camera.ViewportSize ~= size then return nil end\nend\nreturn { size.X, size.Y }",
+        "ReniumCaptureSize",
+        1.0,
+        0.5,
+    )
+    .ok()?;
+    let size = result["results"][0].as_array()?;
+    Some((
+        size.first()?.as_f64()?.round() as i32,
+        size.get(1)?.as_f64()?.round() as i32,
+    ))
+}
+
 #[cfg(any(windows, target_os = "macos"))]
 fn result_viewport_size(result: &Value) -> Option<(i32, i32)> {
     let width = result.get("viewportWidth").and_then(Value::as_f64)?;
@@ -4230,13 +4252,20 @@ fn resolve_client_capture_window(
     player: Option<&str>,
 ) -> Result<input_inject::StudioWindow> {
     let pid = bridge.studio_pid_for_selector(BridgeTarget::Client, player)?;
-    let edit_pid = bridge.studio_pid_for_selector(BridgeTarget::Edit, None)?;
-    if pid == edit_pid {
-        return resolve_edit_window(bridge, BridgeTarget::Client);
+    #[cfg(windows)]
+    {
+        verified_window(bridge, pid, BridgeTarget::Client, player)
     }
-    let viewport = client_viewport_size(bridge, player);
-    let viewport = recover_client_viewport(bridge, player, pid, viewport)?;
-    input_inject::window_for_pid(pid, viewport)
+    #[cfg(target_os = "macos")]
+    {
+        let edit_pid = bridge.studio_pid_for_selector(BridgeTarget::Edit, None)?;
+        if pid == edit_pid {
+            return resolve_edit_window(bridge, BridgeTarget::Client);
+        }
+        let viewport = client_viewport_size(bridge, player);
+        let viewport = recover_client_viewport(bridge, player, pid, viewport)?;
+        input_inject::window_for_pid(pid, viewport)
+    }
 }
 
 #[cfg(not(any(windows, target_os = "macos")))]
@@ -4596,6 +4625,7 @@ fn studio_capture_status(bridge: &BridgeServer) -> Option<Value> {
 fn set_capture_probe_phase(
     bridge: &BridgeServer,
     target: BridgeTarget,
+    player: Option<&str>,
     phase: u8,
     colors: &[u32],
 ) -> Result<()> {
@@ -4605,10 +4635,11 @@ fn set_capture_probe_phase(
         2 => "stop",
         _ => bail!("Invalid capture probe phase {phase}"),
     };
-    let result = bridge.call_for_target(
+    let result = bridge.call_for_selector(
         "captureViewportProbe",
         json!({ "action": action, "colors": colors }),
         target,
+        player,
     )?;
     ensure_plugin_api_ok(&result)
 }
@@ -4619,11 +4650,21 @@ fn resolve_edit_window(
     probe_target: BridgeTarget,
 ) -> Result<input_inject::StudioWindow> {
     let pid = bridge.studio_pid_for_selector(BridgeTarget::Edit, None)?;
+    verified_window(bridge, pid, probe_target, None)
+}
+
+#[cfg(windows)]
+fn verified_window(
+    bridge: &BridgeServer,
+    pid: u32,
+    probe_target: BridgeTarget,
+    player: Option<&str>,
+) -> Result<input_inject::StudioWindow> {
     let runtime = bridge
-        .runtime_pin_for_selector(probe_target, None)?
+        .runtime_pin_for_selector(probe_target, player)?
         .runtime_id;
     input_inject::verified_studio_window_for_pid(pid, &runtime, |phase, colors| {
-        set_capture_probe_phase(bridge, probe_target, phase, colors)
+        set_capture_probe_phase(bridge, probe_target, player, phase, colors)
     })
 }
 
