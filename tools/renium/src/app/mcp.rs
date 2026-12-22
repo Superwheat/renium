@@ -623,7 +623,10 @@ impl Server {
                     self.replies.image_limit(),
                 ));
             }
-            let text = project_step_output(step.text, projection);
+            let text = match projection {
+                None => without_launch_nonce(&args, step.text),
+                fields => project_step_output(step.text, fields),
+            };
             content.push(text_content(if cleanup {
                 format!("cleanup step {}: {text}", index + 1)
             } else {
@@ -985,6 +988,19 @@ fn project_step_output(text: String, projection: Option<Vec<String>>) -> String 
         crate::app::output::project_fields(&value, &fields).to_string()
     } else {
         text
+    }
+}
+
+fn without_launch_nonce(args: &[String], text: String) -> String {
+    if !is_play_start_step(args) || option_value(args, &["--output-mode"]) == "json" {
+        return text;
+    }
+    match step_output(&text)
+        .as_ref()
+        .and_then(|value| value["launchNonce"].as_str())
+    {
+        Some(nonce) => text.replacen(&format!("\"launchNonce\":\"{nonce}\","), "", 1),
+        None => text,
     }
 }
 
@@ -1613,6 +1629,24 @@ mod tests {
             assert_eq!(owned.play[""].stop, ["play", "-x", "--owned-launch", "new"]);
             assert_eq!(project_step_output(text.into(), fields), r#"{"ok":false}"#);
         }
+    }
+
+    #[test]
+    fn a_play_reply_in_text_leaves_out_the_launch_nonce() {
+        let text = "{\"clients\":1,\"launchNonce\":\"play-1\",\"ok\":true}\nserver console: empty";
+        let reply = |command: &str| {
+            let args = command
+                .split_whitespace()
+                .map(str::to_string)
+                .collect::<Vec<_>>();
+            without_launch_nonce(&args, text.into())
+        };
+        assert_eq!(
+            reply("--output-mode=text play -s"),
+            "{\"clients\":1,\"ok\":true}\nserver console: empty"
+        );
+        assert_eq!(reply("--output-mode=json play -s"), text);
+        assert_eq!(reply("lc print(1)"), text);
     }
 
     #[test]

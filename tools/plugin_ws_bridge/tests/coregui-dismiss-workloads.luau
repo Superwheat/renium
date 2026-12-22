@@ -718,6 +718,12 @@ do
 	assert(not api.captureGui({ preview = "Menu", overrides = { "Missing.Visible=false" } }).ok and cloned.Destroyed)
 	services.RunService.IsRunning = running
 	virtualTask.delay = oldDelay
+	local camera, uncut = services.Workspace.CurrentCamera, services.Workspace.CurrentCamera.ViewportSize
+	camera.ViewportSize = Vector2.new(749, 389)
+	guiService.GetInsetArea = function() return roblox.Rect.new(-47, -58, 796, 331) end
+	local phone = api.captureGui({})
+	assert(phone.viewportWidth == 843 and phone.viewportHeight == 389, "a picture of a phone shows its cutouts too")
+	camera.ViewportSize, guiService.GetInsetArea = uncut, nil
 end
 
 local BUY_POINT = { x = 640, y = 367 }

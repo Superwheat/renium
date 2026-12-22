@@ -1859,8 +1859,8 @@ end
 				RunService.Heartbeat:Wait()
 				RunService.Heartbeat:Wait()
 			end
-			local dx, dy = guiScreenArea()
-			local size = workspace.CurrentCamera.ViewportSize
+			local dx, dy, screen = guiScreenArea()
+			local size = screen:Max(workspace.CurrentCamera.ViewportSize)
 			local info = { ok = true, token = token, persistentTouched = false, inset = { dx, dy }, viewportWidth = size.X, viewportHeight = size.Y }
 			local scope = root
 			for _, name in { "annotate", "crop" } do
@@ -3952,27 +3952,20 @@ updateMouse()
 				changed[#changed + 1] = "pixelDensity"
 			end
 
-			local wantsPortrait = orientation == Enum.ScreenOrientation.Portrait
-			local wantsLandscape = orientation == Enum.ScreenOrientation.LandscapeLeft
-				or orientation == Enum.ScreenOrientation.LandscapeRight
-				or orientation == Enum.ScreenOrientation.LandscapeSensor
-			if wantsPortrait or wantsLandscape then
-				local deadline = os.clock() + 1
-				while os.clock() < deadline do
-					local camera = workspace.CurrentCamera
-					local viewport = if camera ~= nil then camera.ViewportSize else Vector2.new(0, 0)
-					if
-						(wantsPortrait and viewport.Y >= viewport.X) or (wantsLandscape and viewport.X >= viewport.Y)
-					then
-						break
-					end
-					RunService.Heartbeat:Wait()
-					assertDeviceActive()
-				end
-			end
 			deviceSimulatorReadyAt = os.clock() + 4
 
 			local result = status()
+			local settleBy = os.clock() + 0.5
+			while result.resolution ~= nil and workspace.CurrentCamera ~= nil and os.clock() < settleBy do
+				result.viewport = vectorSize(workspace.CurrentCamera.ViewportSize)
+				local across = result.viewport.width / result.resolution.width
+				local down = result.viewport.height / result.resolution.height
+				if math.min(across, down) > 0.7 and math.abs(math.max(across, down) - 1) < 0.01 then
+					break
+				end
+				RunService.Heartbeat:Wait()
+				assertDeviceActive()
+			end
 			assertDeviceActive()
 			result.action = "set"
 			result.changed = changed
@@ -4260,6 +4253,9 @@ updateMouse()
 		local cancellationError = nil
 		while packed == nil and os.clock() < cancelDeadline do
 			task.wait()
+			if packed == nil and executionGuard ~= nil then
+				executionGuard.noteSuspended()
+			end
 			local ownsOperation, ownershipError = pcall(assertOperationOwnership, operationGeneration)
 			if not ownsOperation then
 				cancellationError = tostring(ownershipError)

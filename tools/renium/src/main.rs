@@ -382,7 +382,74 @@ pub(crate) fn run_worker_step(
 
 fn run_cli() -> Result<()> {
     app::crash::install_hook();
+    #[cfg(windows)]
+    if lost_quotes(&raw_command_line()) {
+        anyhow::bail!(
+            "The shell removed the double quotes inside an argument, so nothing was run. Put a backslash before each of them, write Luau strings as [[text]], or pipe the code to `rbx l -`"
+        );
+    }
     run_cli_from_args(std::env::args_os().collect(), None)
+}
+
+#[cfg(windows)]
+fn raw_command_line() -> String {
+    unsafe {
+        let line = windows_sys::Win32::System::Environment::GetCommandLineW();
+        let length = (0..).take_while(|at| *line.add(*at) != 0).count();
+        String::from_utf16_lossy(std::slice::from_raw_parts(line, length))
+    }
+}
+
+#[cfg(any(windows, test))]
+fn lost_quotes(command_line: &str) -> bool {
+    let doubled = r#"""(?:[^ ",;.:=~)\]}](?:\\"|[^"])*)?"""#;
+    let quoted = format!(r#"(?:[^ \t"(=]+=)?"(?:\\"|[^"]|{doubled})*"(?:\\[^ \t"]*)?"#);
+    let bare = r#"(?:\\"|[^ \t"])+"#;
+    !regex::Regex::new(&format!(r"\A[ \t]*(?:(?:{quoted}|{bare})(?:[ \t]+|\z))*\z"))
+        .expect("valid argument pattern")
+        .is_match(command_line)
+}
+
+#[test]
+fn quotes_a_shell_removed_are_noticed_before_anything_runs() {
+    let programs = ["rbx", r#""C:\Program Files\rbx.exe""#];
+    for arguments in [
+        r#"l "return workspace:FindFirstChild("Door")""#,
+        r#"l "return "a b" .. x""#,
+        r#"l print("hi")"#,
+        r#"l "return "|"""#,
+        r#"l "return x=="a"""#,
+        r#"l "if a == "" then return 1 end""#,
+        r#"l "return a == "" or b == "" or 1""#,
+        r#"l "return f("", "") + 1""#,
+        r#"set Door --value-json {"_type":"Ref"}"#,
+        r#"set Door --value-json "{"Text":"two words"}""#,
+    ] {
+        for program in programs {
+            let line = format!("{program} {arguments}");
+            assert!(lost_quotes(&line), "{line}");
+        }
+    }
+    for arguments in [
+        "",
+        r#"l "return 1""#,
+        r#"l "return workspace:FindFirstChild(\"Door\")""#,
+        r#"l "return \"a\\\\b\"" -p 1"#,
+        r#"l "return ""a b"" .. x""#,
+        r#"l "return x == """"""#,
+        r#"set Door --value-json {\"_type\":\"Ref\"}"#,
+        r#"wait --result="return 1" "game:IsLoaded()""#,
+        r#"set Door Text="two words" "Name=VIP Man""#,
+        r#"f "C:\My Place"\src "D:\Other Place\""#,
+        r#"l "" x "#,
+        "l \"local a = 1\nreturn a\"",
+        "l 'it''s'",
+    ] {
+        for program in programs {
+            let line = format!("{program} {arguments}");
+            assert!(!lost_quotes(&line), "{line}");
+        }
+    }
 }
 
 #[test]
@@ -424,16 +491,41 @@ fn command_repairs_point_to_the_right_selector() {
             .to_string()
             .contains("rbx co --client -p 1 -n 30")
     );
-    let args = ["rbx", "l", "--client", "1", "return 2"]
-        .map(Into::into)
-        .to_vec();
-    assert!(
-        parse_cli_args(args, true)
-            .err()
-            .unwrap()
-            .to_string()
-            .contains("rbx l --client -p 1")
-    );
+}
+
+#[test]
+fn a_number_after_the_client_flag_picks_the_player() {
+    let parse = |line: &[&str]| {
+        let arguments = line.iter().map(Into::into).collect();
+        parse_cli_args(arguments, true).unwrap().unwrap().1
+    };
+    for (line, positional, value) in [
+        (
+            ["rbx", "l", "--client", "2", "return 2"],
+            "inline_code",
+            "return 2",
+        ),
+        (
+            ["rbx", "wait", "--client", "2", "ready"],
+            "condition",
+            "ready",
+        ),
+        (
+            ["rbx", "wait", "ready", "--client", "2"],
+            "condition",
+            "ready",
+        ),
+        (["rbx", "wait", "-c", "2", "ready"], "condition", "ready"),
+    ] {
+        let matches = parse(&line);
+        let (_, command) = matches.subcommand().unwrap();
+        assert!(command.get_flag("client"), "{line:?}");
+        assert_eq!(command.get_one::<String>("player").unwrap(), "2");
+        assert_eq!(command.get_one::<String>(positional).unwrap(), value);
+    }
+    let matches = parse(&["rbx", "test", "--client", "2"]);
+    let (_, command) = matches.subcommand().unwrap();
+    assert_eq!(command.get_one::<String>("client_result").unwrap(), "2");
 }
 
 #[test]
@@ -471,18 +563,7 @@ fn parse_cli_args(
     {
         arguments.swap(i, i + 1);
     }
-    if let Some(window) = arguments.windows(4).find(|a| {
-        matches!(a[0].to_str(), Some("l" | "luau"))
-            && a[1] == "--client"
-            && a[2].to_str().is_some_and(|s| s.parse::<u32>().is_ok())
-            && !a[3].to_string_lossy().starts_with('-')
-    }) {
-        anyhow::bail!(
-            "Choose the player with `rbx l --client -p {} CODE` or `rbx lc {} CODE`",
-            window[2].to_string_lossy(),
-            window[2].to_string_lossy()
-        );
-    }
+    name_the_numbered_client(&mut arguments);
     let matches = if in_worker {
         if arguments.len() == 2 && matches!(arguments[1].to_str(), Some("--help" | "-h")) {
             let commands = cli::command();
@@ -519,6 +600,27 @@ fn parse_cli_args(
         Cli::from_arg_matches(&matches).unwrap_or_else(|error| error.exit())
     };
     Ok(Some((cli, matches)))
+}
+
+fn name_the_numbered_client(arguments: &mut Vec<std::ffi::OsString>) {
+    let Some(at) = arguments.windows(2).position(|pair| {
+        matches!(pair[0].to_str(), Some("--client" | "-c"))
+            && pair[1]
+                .to_str()
+                .is_some_and(|value| value.parse::<u32>().is_ok())
+    }) else {
+        return;
+    };
+    let root = cli::command();
+    let command = arguments[1..at].iter().fold(&root, |command, name| {
+        command.find_subcommand(name).unwrap_or(command)
+    });
+    let is_flag = command.get_arguments().any(|arg| {
+        arg.get_id() == "client" && (arguments[at] == "--client" || arg.get_short() == Some('c'))
+    });
+    if is_flag && command.get_arguments().any(|arg| arg.get_id() == "player") {
+        arguments.insert(at + 1, "--player".into());
+    }
 }
 
 fn handle_worker_clap_error(error: clap::Error) -> Result<Option<(Cli, clap::ArgMatches)>> {

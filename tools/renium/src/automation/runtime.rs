@@ -941,8 +941,14 @@ fn pull_summary(
     no_baseline: bool,
 ) -> Value {
     let mut result = json!({"ok":true,"services":services.len()});
+    let changed = published
+        .changed_roots
+        .iter()
+        .filter(|path| !automation::reconcile::derived_project_path(path))
+        .cloned()
+        .collect::<Vec<_>>();
     for (key, count, paths) in [
-        ("changedPaths", "changedPathCount", &published.changed_roots),
+        ("changedPaths", "changedPathCount", &changed),
         ("keptFiles", "keptFileCount", &published.preserved),
         ("conflicts", "conflictCount", &published.conflicts),
     ] {
@@ -971,12 +977,15 @@ fn pull_summary(
             "These read-only mirrors differ from their saved packages; the files keep the package. This does not establish which copy is newer. Push the link path to apply it in Studio, or edit the source and run lk to update the package and its copies"
         );
     }
-    if no_baseline {
-        let note = "Local edits could not be checked because this project had no sync baseline yet. This pull recorded one.";
-        result["note"] = json!(match result["note"].as_str() {
-            Some(other) => format!("{note} {other}"),
-            None => note.into(),
-        });
+    if no_baseline && !changed.is_empty() {
+        let mut note = "There was no earlier sync to compare with, so Studio's copy replaced any local edits in these files.".to_string();
+        if published.history_id.is_some() {
+            note.push_str(" `rbx rev --sync latest` puts the previous files back.");
+        }
+        if let Some(other) = result["note"].as_str() {
+            note = format!("{note} {other}");
+        }
+        result["note"] = json!(note);
     }
     result
 }
@@ -5581,10 +5590,12 @@ mod tests {
         let paths = (0..35)
             .map(|i| PathBuf::from(format!("src/Workspace/{i}.luau")))
             .collect::<Vec<_>>();
+        let generated = ["sourcemap.json", ".renium/sync/files.json"].map(PathBuf::from);
         let mut published = PublishedProjectChanges {
-            changed_roots: paths.clone(),
+            changed_roots: [&generated[..], &paths[..]].concat(),
             preserved: paths.clone(),
             conflicts: paths,
+            history_id: Some("20".into()),
             ..Default::default()
         };
         let services = ["Workspace".into()];
@@ -5593,12 +5604,13 @@ mod tests {
             assert_eq!(result[key].as_array().unwrap().len(), 20);
         }
         assert_eq!(result["conflictCount"], 35);
-        assert!(
-            result["note"]
-                .as_str()
-                .unwrap()
-                .contains("no sync baseline")
-        );
+        assert_eq!(result["changedPathCount"], 35);
+        assert_eq!(result["changedPaths"][0], result["conflicts"][0]);
+        let note = result["note"].as_str().unwrap();
+        assert!(note.contains("no earlier sync") && note.contains("rbx rev --sync latest"));
+        published.changed_roots = generated.to_vec();
+        let unchanged = pull_summary(&services, &published, true);
+        assert!(unchanged["note"].is_null() && unchanged["changedPaths"].is_null());
         published.conflicts.clear();
         let kept = pull_summary(&services, &published, false);
         assert!(kept["note"].is_null());

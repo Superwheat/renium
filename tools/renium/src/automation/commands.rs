@@ -819,6 +819,19 @@ fn input_actions(tokens: &[String]) -> Result<Vec<Value>> {
                     "Unknown input action '{command}' (pass each verb and argument as separate tokens, e.g. [\"{head}\", \"...\"])"
                 );
             }
+            let option = match command {
+                "sc" | "screenshot" => "shot",
+                other => other,
+            };
+            if matches!(
+                option,
+                "shot" | "result" | "failure-shot" | "frames-ms" | "profile" | "player"
+            ) {
+                let value = tokens.get(index + 1).map_or("VALUE", String::as_str);
+                bail!(
+                    "'{command}' is an option of inp, not an action, so nothing was sent. Write `--{option} {value}`; --shot and --result run once, after the last action"
+                );
+            }
             bail!(
                 "Unknown input action '{command}'. Valid actions: click, click-if-visible, right-click, move (hover), down, up, right-down, right-up, drag, right-drag, scroll-up, scroll-down, key, key-down (kd), key-up (ku), hold, text, wait, wait-for, wait-any, wait-clickable, press, dismiss, stick, trigger"
             );
@@ -1209,18 +1222,24 @@ pub(crate) fn input(mut args: InputArgs, project: Option<&Path>) -> Result<()> {
     if !warnings.is_empty() {
         result["warnings"] = json!(warnings);
     }
-    if result["ok"] == false
-        && let Some(path) = &args.failure_shot
-    {
-        let output = crate::studio::automation::absolute_from_cwd(path.clone());
-        result["shot"] = daemon_result(
+    let capture = |output: &Value| {
+        daemon_result(
             op::SHOT,
             project,
             json!({"output":output,"player":args.player,"client":true}),
             false,
             Some(&args.bridge),
         )
-        .unwrap_or_else(|e| json!({"error":format!("{e:#}")}));
+    };
+    if result["ok"] == false
+        && let Some(path) = &args.failure_shot
+    {
+        let output = json!(crate::studio::automation::absolute_from_cwd(path.clone()));
+        result["shot"] = capture(&output).unwrap_or_else(|e| json!({"error":format!("{e:#}")}));
+        if app::output::compact_text_output() {
+            crate::studio::automation::compact_input_result(op::SHOT, &mut result["shot"], None);
+            crate::studio::automation::compact_input_result(op::INPUT, &mut result, None);
+        }
         app::output::print_json_output(&result, false)?;
         return Err(crate::app::output::ReportedFailure.into());
     }
@@ -1250,23 +1269,16 @@ pub(crate) fn input(mut args: InputArgs, project: Option<&Path>) -> Result<()> {
                 .unwrap_or(Value::Null);
         }
         if let Some(path) = args.shot.as_ref() {
-            let output = crate::studio::automation::absolute_from_cwd(path.clone());
-            let shot = daemon_result(
-                op::SHOT,
-                project,
-                json!({
-                    "output": output,
-                    "player": args.player,
-                    "client": true,
-                    "bridgeWaitSeconds": args.bridge.wait_seconds,
-                    "bridgePorts": args.bridge.ports,
-                }),
-                false,
-                Some(&args.bridge),
-            )
-            .context("Input completed. Retry just the capture with sc on the same player")?;
-            result["shot"] = shot.get("path").cloned().unwrap_or(json!(output));
-            requested_shot = Some(json!(output));
+            let output = json!(crate::studio::automation::absolute_from_cwd(path.clone()));
+            let shot = capture(&output)
+                .context("Input completed. Retry just the capture with sc on the same player")?;
+            result["shot"] = shot["path"].clone();
+            if !shot["clickSize"].is_null() {
+                for key in ["width", "height", "clickSize"] {
+                    result[key] = shot[key].clone();
+                }
+            }
+            requested_shot = Some(output);
         }
     }
     if app::output::compact_text_output() {
@@ -1376,6 +1388,50 @@ mod open_check_tests {
     use super::*;
 
     #[test]
+    fn a_shot_after_the_input_gives_the_size_a_click_takes() {
+        use clap::FromArgMatches;
+        let answer = |line: &str| {
+            let matches = InputArgs::augment_args(clap::Command::new("inp"))
+                .get_matches_from(line.split_whitespace());
+            let args = InputArgs::from_arg_matches(&matches).unwrap();
+            app::output::capture_output(app::output::CaptureMode::Text, || input(args, None))
+                .1
+                .unwrap()
+        };
+        crate::daemon::TEST_DAEMON.set(Some(|operation, params| {
+            if operation == op::INPUT {
+                return json!({"ok": params["actions"][0]["action"] == "key-press", "actions": 1});
+            }
+            assert_eq!(operation, op::SHOT);
+            json!({
+                "ok": true, "action": "shot", "path": "a.png", "width": 2199, "height": 886,
+                "window": "Client", "target": "play-client", "deviceSimulation": false,
+                "clickSize": [1759, 709],
+            })
+        }));
+        let after = answer("inp key E --shot a.png");
+        let failed = answer("inp click X --failure-shot a.png");
+        crate::daemon::TEST_DAEMON.set(None);
+        assert_eq!(
+            after,
+            json!({
+                "actions": 1, "shot": "a.png", "width": 2199, "height": 886,
+                "clickSize": [1759, 709],
+            })
+        );
+        assert_eq!(
+            failed,
+            json!({
+                "ok": false, "actions": 1,
+                "shot": {
+                    "ok": true, "path": "a.png", "width": 2199, "height": 886,
+                    "target": "play-client", "clickSize": [1759, 709],
+                },
+            })
+        );
+    }
+
+    #[test]
     fn input_waits_keep_units_and_alternatives() {
         let words = |s: &str| {
             s.split_ascii_whitespace()
@@ -1423,6 +1479,16 @@ mod open_check_tests {
             .to_string();
         for action in ["wait-any", "wait-clickable", "click-if-visible"] {
             assert!(usage.contains(action));
+        }
+        for (typed, option) in [
+            ("shot out.png", "`--shot out.png`"),
+            ("screenshot out.png", "`--shot out.png`"),
+            ("result ready", "`--result ready`"),
+        ] {
+            let refusal = input_actions(&words(&format!("click X {typed}")))
+                .unwrap_err()
+                .to_string();
+            assert!(refusal.contains(option) && refusal.contains("nothing was sent"));
         }
     }
 

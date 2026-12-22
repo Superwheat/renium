@@ -14,7 +14,7 @@ use walkdir::WalkDir;
 use crate::app::build::{
     GIT_HASH as BUILD_GIT_HASH, TIMESTAMP_UNIX as BUILD_TIMESTAMP_UNIX, VERSION as BUILD_VERSION,
 };
-use crate::app::output::{log_global, print_json_output};
+use crate::app::output::{compact_text_output, log_global, print_json_output};
 use crate::app::timing::{
     elapsed_ms, log_timing_ms, quiet_timings, set_quiet_timings, verbose_timing_logs,
 };
@@ -2519,8 +2519,64 @@ pub(crate) fn pull_from_studio(mut args: PullArgs) -> Result<()> {
         "exportAllProperties": args.export_all_properties,
         "protectLocal":true,"replaceLocal":args.replace_local,
     });
-    let result = daemon_control_request(op::PULL, Some(&args.project_root), parameters, false)?;
+    let mut result = daemon_control_request(op::PULL, Some(&args.project_root), parameters, false)?;
+    if compact_text_output() {
+        compact_pull_result(&mut result);
+    }
     print_json_output(&result, false)
+}
+
+fn compact_pull_result(result: &mut Value) {
+    let Some(map) = result.as_object_mut() else {
+        return;
+    };
+    for key in ["historyId", "recovery", "pendingChangesAcknowledged"] {
+        map.remove(key);
+    }
+    map.entry("changedPaths").or_insert(json!([]));
+    for (list, count) in [
+        ("changedPaths", "changedPathCount"),
+        ("keptFiles", "keptFileCount"),
+        ("conflicts", "conflictCount"),
+    ] {
+        let Some(paths) = map.get_mut(list).and_then(Value::as_array_mut) else {
+            continue;
+        };
+        for path in paths.iter_mut() {
+            let name = path.as_str().unwrap_or_default();
+            *path = json!(name.replace(std::path::MAIN_SEPARATOR, "/"));
+        }
+        let listed = json!(paths.len());
+        if map.get(count) == Some(&listed) {
+            map.remove(count);
+        }
+    }
+}
+
+#[test]
+fn a_pull_answers_with_its_files_and_the_totals_of_cut_lists() {
+    let store = Path::new("instances").join("StarterGui.renium");
+    let mut pulled = json!({
+        "ok": true, "services": 1, "changedPaths": [store],
+        "changedPathCount": 1, "historyId": "20", "recovery": "rbx rev --preview 20",
+        "pendingChangesAcknowledged": true,
+    });
+    compact_pull_result(&mut pulled);
+    assert_eq!(
+        pulled,
+        json!({"ok": true, "services": 1, "changedPaths": ["instances/StarterGui.renium"]})
+    );
+    let mut kept = json!({
+        "ok": true, "services": 1, "keptFiles": ["src/A.luau"], "keptFileCount": 35, "next": "x",
+    });
+    compact_pull_result(&mut kept);
+    assert_eq!(
+        kept,
+        json!({
+            "ok": true, "services": 1, "changedPaths": [], "keptFiles": ["src/A.luau"],
+            "keptFileCount": 35, "next": "x",
+        })
+    );
 }
 
 pub(crate) fn export_snapshots_with_warm_bridge(

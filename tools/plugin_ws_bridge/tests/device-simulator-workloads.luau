@@ -50,7 +50,7 @@ local services = {
 	StudioDeviceSimulatorService = service,
 }
 game = { GetService = function(_, name) return assert(services[name], name) end }
-workspace = { CurrentCamera = { ViewportSize = { X = 1206, Y = 2622 } } }
+workspace = { CurrentCamera = { ViewportSize = { X = 2622, Y = 1206 } } }
 Enum = { RunState = { Stopped = "stopped" }, ScreenOrientation = {}, DeviceSimulatorScalingMode = {} }
 script = { Parent = { BridgeValueCodec = {} } }
 require = function(module) return module end
@@ -90,6 +90,18 @@ function runDeviceSimulatorWorkloads(RuntimeApi)
 		assert(coroutine.status(expiredWorker) == "dead", "a resumed expired worker finishes without further engine calls")
 	end
 	assert(api.deviceSimulator({ action = "set", device = "iPhone 16 Pro" }).ok)
+	assert(api.deviceSimulator({ action = "stop" }).ok)
+	local engineWait, frames = heartbeat.Wait, 0
+	workspace.CurrentCamera.ViewportSize = { X = 1759, Y = 709 }
+	heartbeat.Wait = function()
+		frames += 1
+		if frames == 3 then
+			workspace.CurrentCamera.ViewportSize = { X = 2247, Y = 1205 }
+		end
+	end
+	local resized = api.deviceSimulator({ action = "set", device = "iPhone 16 Pro" })
+	assert(resized.ok and resized.viewport.width == 2247 and resized.viewport.height == 1205, "a set answers with the new device's screen")
+	heartbeat.Wait = engineWait
 	assert(api.deviceSimulator({ action = "stop" }).ok)
 	local status = api.deviceSimulator({ action = "status" })
 	assert(not status.simulating and status.playerEmulator.prerollWritable == false and status.playerEmulator.next)

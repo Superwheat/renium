@@ -334,4 +334,89 @@ do
 	assert(disconnected)
 end
 
+-- 9. An Edit run is warned about time its own code held, not about calls it waited for.
+do
+	local now, frame = 0, 1 / 60
+	local main = coroutine.running()
+	local sleeping: { [thread]: number } = {}
+	local function sleep(seconds: number?)
+		sleeping[coroutine.running()] = now + (seconds or 0)
+		coroutine.yield()
+	end
+	local virtualOs = setmetatable({ clock = function() return now end }, { __index = os })
+	local virtualTask = {
+		defer = function(callback)
+			local worker = coroutine.create(callback)
+			sleeping[worker] = now
+			return worker
+		end,
+		wait = function(seconds)
+			if coroutine.running() ~= main then
+				return sleep(seconds)
+			end
+			for worker, wakeAt in table.clone(sleeping) do
+				if wakeAt <= now then
+					sleeping[worker] = nil
+					assert(coroutine.resume(worker))
+				end
+			end
+			now += frame
+		end,
+		cancel = coroutine.close,
+	}
+	local function load(file: string, extra: { [string]: any }?): any
+		local environment: { [string]: any } = { os = virtualOs, task = virtualTask }
+		for key, value in extra or {} do
+			environment[key] = value
+		end
+		return luau.load(fs.readFile(`tools/plugin_ws_bridge/{file}.module.luau`), { environment = environment })()
+	end
+	local services = {
+		HttpService = { GenerateGUID = function() return "watchdog-test" end },
+		LogService = { MessageOut = { Connect = function() end }, GetLogHistory = function() return {} end },
+		RunService = { IsRunning = function() return false end },
+		StudioTestService = {},
+		UserInputService = {},
+	}
+	local api = load("BridgeRuntimeApi", {
+		game = { GetService = function(_, name) return assert(services[name], name) end },
+		loadstring = function(source, name) return luau.load(source, { debugName = name }) end,
+		script = { Parent = { BridgeValueCodec = { decodeNumber = tonumber }, BridgeWatchdog = load("BridgeWatchdog") } },
+		require = function(module) return module end,
+	}).create({ fetch = sleep, hold = function(seconds) now += seconds end }, {
+		runtimeId = "watchdog-test",
+		bridgeRole = "edit",
+		assertRequestLeaseActive = function() end,
+		assertSessionOwnership = function() end,
+	})
+	local function warningOf(code: string): string?
+		local run = api.executeLuau({ code = `local fetch, hold = plugin.fetch, plugin.hold {code}`, timeoutSeconds = 30 })
+		assert(run.ok, run.error)
+		return run.warning
+	end
+	for _, seconds in { 1 / 60, 0.3 } do
+		frame = seconds
+		for _, code in {
+			"for i = 1, 5 do fetch(0.9) end",
+			"for i = 1, 3 do task.wait() fetch(0.9) end",
+			"fetch(4)",
+			"fetch(2) for i = 1, 3 do hold(0.05) end",
+		} do
+			local warning = warningOf(code)
+			assert(warning == nil, `{code} held nothing at {seconds} s a frame: {warning}`)
+		end
+	end
+	frame = 1 / 60
+	for code, expected in {
+		["fetch(1) for i = 1, 6 do hold(0.25) end"] = "auto-yielded 5 time",
+		["for i = 1, 3 do fetch(0.9) hold(0.3) end"] = "auto-yielded 2 time",
+		["hold(2) fetch(1)"] = "held Studio for 2",
+		["fetch(1) hold(2)"] = "held Studio for 2",
+		["fetch(1) hold(2) task.wait()"] = "held Studio for 2",
+	} do
+		local warning = warningOf(code)
+		assert(warning and string.find(warning, expected, 1, true), `{code}: {warning}`)
+	end
+end
+
 print("watchdog sandboxing, auto-yielding, circuit breaking and stall attribution work")
