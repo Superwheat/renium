@@ -139,8 +139,7 @@ fn core_gui_command(action: &InputAction) -> Result<Value> {
     Ok(command)
 }
 
-/// A path under Workspace names a part, which the plugin resolves to a
-/// viewport point; only GUI paths take the plugin's verified click.
+/// A path under Workspace names a part or model; any other is a GUI path.
 fn is_world_path(path: &str) -> bool {
     path == "Workspace"
         || path == "game.Workspace"
@@ -148,26 +147,39 @@ fn is_world_path(path: &str) -> bool {
         || path.starts_with("game.Workspace.")
 }
 
-/// The plugin's verified click on a GUI path: when its turn in the batch
-/// comes, the client resolves the path, scrolls the element into view, refuses
-/// it when a player could not see or reach it, clicks it and checks that the
-/// click arrived. `step` is the action's place in the request, counted from
-/// one, which a refusal names.
-fn gui_click_command(path: &str, hold_ms: u64, step: usize) -> Value {
-    json!({ "type": "click", "path": path, "holdMs": hold_ms.min(10_000), "step": step })
+/// The plugin's verified click on a path: when its turn in the batch comes,
+/// the client resolves the path, refuses a target a player could not see or
+/// reach, clicks it and checks that the click arrived. `step` is the action's
+/// place in the request, counted from one, which a refusal names.
+pub(super) fn click_command(
+    path: &str,
+    world: bool,
+    right: bool,
+    hold_ms: u64,
+    step: usize,
+) -> Value {
+    json!({
+        "type": "click",
+        "path": path,
+        "world": world,
+        "button": if right { "right" } else { "left" },
+        "holdMs": hold_ms.min(10_000),
+        "step": step,
+    })
 }
 
-/// The verified click for a left `click` on a GUI path; coordinates, world
-/// parts and right clicks stay pointer input at a point.
+/// The verified click for a `click` on a world path or a left one on a GUI
+/// path; coordinates and right clicks on the GUI stay pointer input at a point.
 fn verified_click_command(action: &InputAction, step: usize) -> Option<Value> {
     let path = action.path.as_deref()?;
+    let world = is_world_path(path);
+    let right = matches!(action.button, Some(MouseButton::Right));
     let verified = matches!(action.action, InputActionKind::Click)
-        && !is_world_path(path)
-        && !matches!(action.button, Some(MouseButton::Right))
+        && (world || !right)
         && action.x.is_none()
         && action.y.is_none();
     verified.then(|| {
-        let mut command = gui_click_command(path, action.ms.unwrap_or(30), step);
+        let mut command = click_command(path, world, right, action.ms.unwrap_or(30), step);
         if action.optional {
             command["optional"] = json!(true);
         }
@@ -223,13 +235,12 @@ fn pointer_commands(action: &InputAction, x: i32, y: i32) -> Vec<Value> {
     }
 }
 
-/// The GUI path of a move, press, release or scroll that names one. The
+/// The path of a move, press, release or scroll that names one. The
 /// client reads its point when the action's turn comes, so a target that an
 /// earlier action of the list opens is found.
 fn deferred_pointer_path(action: &InputAction) -> Option<&str> {
     let path = action.path.as_deref()?;
     let deferred = !matches!(action.action, InputActionKind::Click)
-        && !is_world_path(path)
         && action.x.is_none()
         && action.y.is_none();
     deferred.then_some(path)
@@ -238,11 +249,12 @@ fn deferred_pointer_path(action: &InputAction) -> Option<&str> {
 fn path_pointer_commands(action: &InputAction, path: &str, step: usize) -> Vec<Value> {
     let right = matches!(action.button, Some(MouseButton::Right));
     let button = if right { "right" } else { "left" };
-    let moved = json!({ "type": "move", "path": path, "step": step });
-    let pressed = |down: bool| json!({ "type": "button", "path": path, "step": step, "button": button, "down": down });
-    let scrolled =
-        |delta: i32| json!({ "type": "scroll", "path": path, "step": step, "delta": delta });
+    let world = is_world_path(path);
+    let moved = json!({ "type": "move", "path": path, "world": world, "step": step });
+    let pressed = |down: bool| json!({ "type": "button", "path": path, "world": world, "step": step, "button": button, "down": down });
+    let scrolled = |delta: i32| json!({ "type": "scroll", "path": path, "world": world, "step": step, "delta": delta });
     match action.action {
+        InputActionKind::MouseDown if world => vec![pressed(true)],
         InputActionKind::MouseDown => vec![moved, pressed(true)],
         InputActionKind::MouseUp => vec![moved, pressed(false)],
         InputActionKind::ScrollUp => vec![moved, scrolled(1)],
@@ -281,8 +293,7 @@ const DEFAULT_DRAG_MS: u64 = 300;
 const MAX_DRAG_MS: u64 = 10_000;
 
 /// The plugin's drag: press at the start, a move every frame for `ms`, and
-/// the release at the end. The client reads a GUI path when the drag's turn
-/// comes; `locate` reads a world part or a point now.
+/// the release at the end. The client reads a path when the drag's turn comes.
 fn drag_command(action: &InputAction, step: usize, locate: &mut Locate) -> Result<Value> {
     let right = matches!(action.button, Some(MouseButton::Right));
     let ms = action.ms.unwrap_or(DEFAULT_DRAG_MS);
@@ -296,12 +307,14 @@ fn drag_command(action: &InputAction, step: usize, locate: &mut Locate) -> Resul
         "button": if right { "right" } else { "left" },
     });
     let end = drag_end(action);
-    for (target, path_key, x_key, y_key) in
-        [(action, "path", "x", "y"), (&end, "toPath", "toX", "toY")]
-    {
+    for (target, path_key, world_key, x_key, y_key) in [
+        (action, "path", "world", "x", "y"),
+        (&end, "toPath", "toWorld", "toX", "toY"),
+    ] {
         match target.path.as_deref() {
-            Some(path) if !is_world_path(path) && target.x.is_none() && target.y.is_none() => {
+            Some(path) if target.x.is_none() && target.y.is_none() => {
                 command[path_key] = json!(path);
+                command[world_key] = json!(is_world_path(path));
             }
             _ => {
                 let (x, y) = locate(target, None)?;
@@ -311,25 +324,6 @@ fn drag_command(action: &InputAction, step: usize, locate: &mut Locate) -> Resul
         }
     }
     Ok(command)
-}
-
-/// The click that focuses a key or text action's own path before it: the
-/// verified click for a GUI path, a click at its point for a world part.
-fn focus_commands<'a>(
-    action: &'a InputAction,
-    step: usize,
-    locate: &mut Locate,
-) -> Result<Option<(Vec<Value>, Pointer<'a>)>> {
-    let Some(path) = action.path.as_deref() else {
-        return Ok(None);
-    };
-    if is_world_path(path) {
-        let (x, y) = locate(action, None)?;
-        let click = virtual_click_actions(x, y, false, 30, false);
-        return Ok(Some((click, Pointer::At(x, y))));
-    }
-    let click = vec![gui_click_command(path, 30, step)];
-    Ok(Some((click, Pointer::Element(action))))
 }
 
 /// The point of a pointer action: its own target, else where the pointer
@@ -349,9 +343,9 @@ fn pointer_target(
 }
 
 /// The plugin commands for a request, in the order of its actions. A click on
-/// a GUI path, and the click that focuses a key or text action's GUI path, is
-/// the plugin's verified click wherever it stands in the list; `locate` reads
-/// the viewport point of every other target.
+/// a path, and the click that focuses a key or text action's path, is the
+/// plugin's verified click wherever it stands in the list; `locate` reads the
+/// viewport point of a target the client is not given by path.
 fn virtual_input_commands(
     actions: &[InputAction],
     step_offset: usize,
@@ -372,9 +366,9 @@ fn virtual_input_commands(
             | InputActionKind::KeyUp
             | InputActionKind::KeyPress
             | InputActionKind::Text => {
-                if let Some((click, left_at)) = focus_commands(action, step, locate)? {
-                    commands.extend(click);
-                    pointer = left_at;
+                if let Some(path) = action.path.as_deref() {
+                    commands.push(click_command(path, is_world_path(path), false, 30, step));
+                    pointer = Pointer::Element(action);
                 }
                 if matches!(action.action, InputActionKind::Text) {
                     commands.push(json!({
@@ -1783,7 +1777,7 @@ pub(crate) fn input_result(parameters: &Value, bridge: &BridgeServer) -> Result<
         .map_err(|error| stopped_chain_error(error, &request.actions))
 }
 
-/// Verified GUI clicks and waits run in the client and need no Studio window.
+/// Verified clicks and waits run in the client and need no Studio window.
 #[cfg(windows)]
 fn needs_window(action: &InputAction) -> bool {
     !matches!(
@@ -2241,7 +2235,6 @@ mod tests {
             { "action": "click", "x": 640, "y": 668 },
             { "action": "mouse-down", "x": 640, "y": 668 },
             { "action": "click", "x": 640, "y": 668, "button": "right" },
-            { "action": "click", "path": "Workspace.Crate" },
             { "action": "move", "x": 640, "y": 668 },
             { "action": "mouse-up", "x": 640, "y": 668 },
         ]))
@@ -2254,7 +2247,51 @@ mod tests {
         .filter(|command| command["type"] == "move")
         .map(|command| command["hotbar"] == true)
         .collect();
-        assert_eq!(marked, [true, true, false, false, false, false]);
+        assert_eq!(marked, [true, true, false, false, false]);
+    }
+
+    #[test]
+    fn the_client_aims_at_a_world_path_when_its_turn_comes() {
+        let actions: Vec<InputAction> = serde_json::from_value(json!([
+            { "action": "click", "path": "Workspace.Crate", "ms": 80 },
+            { "action": "click", "path": "Workspace.Crate", "button": "right" },
+            { "action": "mouse-down", "path": "Workspace.Crate" },
+            { "action": "mouse-up", "path": "Workspace.Crate" },
+            { "action": "drag", "path": "Shop.Item", "toPath": "Workspace.Crate" },
+            { "action": "key-down", "key": "E", "path": "Workspace.Crate" },
+            { "action": "click", "path": "Shop.Buy" },
+        ]))
+        .unwrap();
+        let commands = virtual_input_commands(&actions, 0, true, &mut |_, _| {
+            bail!("a path was read before its turn")
+        })
+        .unwrap();
+        let shape: Vec<_> = commands
+            .iter()
+            .map(|command| {
+                (
+                    command["type"].as_str().unwrap(),
+                    command["world"] == true,
+                    command["button"].as_str().unwrap_or_default(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            shape,
+            [
+                ("click", true, "left"),
+                ("click", true, "right"),
+                ("button", true, "left"),
+                ("move", true, ""),
+                ("button", true, "left"),
+                ("drag", false, "left"),
+                ("click", true, "left"),
+                ("key", false, ""),
+                ("click", false, "left"),
+            ]
+        );
+        assert_eq!(commands[0]["holdMs"], 80);
+        assert_eq!(commands[5]["toWorld"], true);
     }
 
     #[test]

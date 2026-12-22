@@ -17,6 +17,8 @@ local MOUSE_PROBE_NAME = "__ReniumMouseProbe"
 local KEY_OBSERVE_SECONDS = 0.5
 local DRAG_MIN_MOVES = 4
 local RELEASE_OBSERVE_FRAMES = 6
+local MOUSE_RAY_STUDS = 10000
+local AIM_GRID = 8
 local MOUSE_BUTTON_NAMES = { MouseButton1 = "left", MouseButton2 = "right", MouseButton3 = "middle" }
 -- The dismissing labels that acknowledge instead of declining.
 local CORE_GUI_ACKNOWLEDGE_LABELS = { "ok", "okay", "got it", "done" }
@@ -614,6 +616,7 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 	local sharedHeldKeys = {}
 	local sharedHeldButtons = {}
 	local sharedPointerPosition = nil
+	local watchedDetector = { over = false, taken = 0, connections = {} }
 	local hotbarPaths = {}
 
 	-- What the daemon pressed itself stays listed while the engine refuses its
@@ -1247,6 +1250,10 @@ end
 		)
 	end
 
+	local function takesPress(object): boolean
+		return object:IsA("GuiButton") or object:IsA("TextBox") or (object:IsA("GuiObject") and object.Active)
+	end
+
 	-- Whether a click at the center of `current` reaches it, and otherwise the
 	-- full name of the button, text box or Active element that takes it.
 	local function guiHitTest(current)
@@ -1258,10 +1265,7 @@ end
 			for _, hit in ipairs(hits) do
 				if hit == current or hit:IsDescendantOf(current) then
 					return true, nil
-				elseif
-					not current:IsDescendantOf(hit)
-					and (hit:IsA("GuiButton") or hit:IsA("TextBox") or hit.Active)
-				then
+				elseif not current:IsDescendantOf(hit) and takesPress(hit) then
 					return false, hit:GetFullName()
 				end
 			end
@@ -2187,10 +2191,9 @@ end
 		return result
 	end
 
-	function api.getWorldPoint(params)
-		local pathText = tostring(params.path or "")
+	local function findWorldTarget(pathText)
 		if pathText == "" then
-			return { ok = false, error = "Missing world instance path" }
+			return nil, "Missing world instance path"
 		end
 		local segments = splitAutomationPath(pathText)
 		local current = game
@@ -2209,38 +2212,54 @@ end
 			local matches = sameNameChildren(current, name)
 			local nextInstance = if ordinal ~= nil then matches[ordinal] else matches[1]
 			if nextInstance == nil then
-				return {
-					ok = false,
-					error = ("Path segment '%s' not found under %s"):format(segments[index], current:GetFullName()),
-				}
+				return nil, ("Path segment '%s' not found under %s"):format(segments[index], current:GetFullName())
 			end
 			if ordinal == nil and #matches > 1 then
-				return {
-					ok = false,
-					error = ("Segment '%s' matched %d instances under %s; add [n] ordinals"):format(
+				return nil,
+					("Segment '%s' matched %d instances under %s; add [n] ordinals"):format(
 						name,
 						#matches,
 						current:GetFullName()
-					),
-				}
+					)
 			end
 			current = nextInstance
 			index += 1
 		end
-		local position, boxCFrame, boxSize
-		if current:IsA("BasePart") then
-			position = current.Position
-			boxCFrame, boxSize = current.CFrame, current.Size
-		elseif current:IsA("Model") then
-			position = current:GetPivot().Position
-			boxCFrame, boxSize = current:GetBoundingBox()
-		else
-			return { ok = false, error = current:GetFullName() .. " is not a BasePart or Model" }
+		if not (current:IsA("BasePart") or current:IsA("Model")) then
+			return nil, current:GetFullName() .. " is not a BasePart or Model"
 		end
+		return current, nil
+	end
+
+	local function worldBox(target)
+		if target:IsA("Model") then
+			return target:GetBoundingBox()
+		end
+		return target.CFrame, target.Size
+	end
+
+	-- The camera's viewport starts behind the device's cutouts as well.
+	local function viewportCutout(): Vector2
+		local cutout = Vector2.new(0, 0)
+		pcall(function()
+			local guiService = game:GetService("GuiService") :: any
+			cutout = guiService:GetInsetArea(Enum.ScreenInsets.DeviceSafeInsets).Min
+				- guiService:GetInsetArea(Enum.ScreenInsets.None).Min
+		end)
+		return cutout
+	end
+
+	function api.getWorldPoint(params)
+		local current, problem = findWorldTarget(tostring(params.path or ""))
+		if current == nil then
+			return { ok = false, error = problem }
+		end
+		local position = if current:IsA("Model") then current:GetPivot().Position else current.Position
 		if params.approach == true then
 			local localPlayer = game:GetService("Players").LocalPlayer
 			local character = if localPlayer ~= nil then localPlayer.Character else nil
 			if character ~= nil then
+				local boxCFrame, boxSize = worldBox(current)
 				local from = boxCFrame:PointToObjectSpace(character:GetPivot().Position)
 				local half = boxSize / 2
 				position = boxCFrame:PointToWorldSpace(Vector3.new(
@@ -2257,18 +2276,11 @@ end
 		local point, inFront = camera:WorldToViewportPoint(position)
 		local viewport = camera.ViewportSize
 		local onScreen = inFront and point.X >= 0 and point.Y >= 0 and point.X <= viewport.X and point.Y <= viewport.Y
-		-- The camera's viewport starts behind the device's cutouts as well.
-		local cutoutX, cutoutY = 0, 0
-		pcall(function()
-			local guiService = game:GetService("GuiService") :: any
-			local whole = guiService:GetInsetArea(Enum.ScreenInsets.None)
-			local safe = guiService:GetInsetArea(Enum.ScreenInsets.DeviceSafeInsets)
-			cutoutX, cutoutY = safe.Min.X - whole.Min.X, safe.Min.Y - whole.Min.Y
-		end)
+		local cutout = viewportCutout()
 		return {
 			ok = true,
-			x = point.X + cutoutX,
-			y = point.Y + cutoutY,
+			x = point.X + cutout.X,
+			y = point.Y + cutout.Y,
 			depth = point.Z,
 			inFront = inFront,
 			onScreen = onScreen,
@@ -2277,6 +2289,187 @@ end
 			fullName = current:GetFullName(),
 			worldPosition = { position.X, position.Y, position.Z },
 		}
+	end
+
+	local function clickDetectorOf(part)
+		while part ~= nil and part ~= workspace do
+			local detector = part:FindFirstChildWhichIsA("ClickDetector")
+			if detector ~= nil then
+				return detector
+			end
+			part = part.Parent
+		end
+		return nil
+	end
+
+	local function clickScope(target)
+		local detector = clickDetectorOf(target)
+		if detector ~= nil then
+			return detector.Parent
+		end
+		local character = target
+		while character ~= nil and character:FindFirstChildOfClass("Humanoid") == nil do
+			character = character.Parent
+		end
+		return character or target
+	end
+
+	local function within(part, scope): boolean
+		return part ~= nil and scope ~= nil and (part == scope or part:IsDescendantOf(scope))
+	end
+
+	local function pathOf(object): string
+		local playerGui = object:FindFirstAncestorOfClass("PlayerGui")
+		if playerGui then
+			return guiOrdinalPath(playerGui, object)
+		end
+		return "Workspace." .. guiOrdinalPath(workspace, object)
+	end
+
+	local function underPointer(position: Vector2, scope)
+		local localPlayer = game:GetService("Players").LocalPlayer
+		local playerGui = localPlayer:FindFirstChildOfClass("PlayerGui")
+		local under = {}
+		if playerGui then
+			local insetX, insetY = guiScreenArea()
+			for _, object in playerGui:GetGuiObjectsAtPosition(position.X - insetX, position.Y - insetY) do
+				under.top = under.top or object
+				if takesPress(object) then
+					under.gui = object
+					return under
+				end
+			end
+		end
+		local cutout = viewportCutout()
+		local ray = workspace.CurrentCamera:ViewportPointToRay(position.X - cutout.X, position.Y - cutout.Y)
+		local params = RaycastParams.new()
+		params.IgnoreWater = true
+		if localPlayer.Character then
+			params:AddToFilter(localPlayer.Character)
+		end
+		while true do
+			local hit = workspace:Raycast(ray.Origin, ray.Direction * MOUSE_RAY_STUDS, params)
+			if hit == nil then
+				return under
+			end
+			local part = hit.Instance
+			local unseen = part.Transparency > 0.95 and not part.CanCollide
+			if part == scope or not unseen or part:FindFirstChildWhichIsA("ClickDetector") then
+				under.part, under.point = part, hit.Position
+				return under
+			end
+			params:AddToFilter(part)
+		end
+	end
+
+	local function aimAtWorld(target)
+		local camera = workspace.CurrentCamera
+		local viewport, cutout = camera.ViewportSize, viewportCutout()
+		local scope = clickScope(target)
+		local cframe, size = worldBox(target)
+		local function project(x: number, y: number, z: number): (Vector2, boolean)
+			local point = camera:WorldToViewportPoint(cframe * (size * Vector3.new(x, y, z)))
+			return Vector2.new(point.X, point.Y), point.Z > 0
+		end
+		local function look(point: Vector2)
+			if point.X < 0 or point.Y < 0 or point.X > viewport.X or point.Y > viewport.Y then
+				return nil
+			end
+			local position = Vector2.new(math.round(point.X + cutout.X), math.round(point.Y + cutout.Y))
+			local under = underPointer(position, scope)
+			return { position = position, under = under, shown = within(under.part, scope) }
+		end
+		local middle, inFront = project(0, 0, 0)
+		local center = if inFront then look(middle) else nil
+		if center and center.shown then
+			return center
+		end
+		local low, high = viewport, Vector2.new(0, 0)
+		for corner = 0, 7 do
+			local point, ahead = project(
+				bit32.extract(corner, 0) - 0.5,
+				bit32.extract(corner, 1) - 0.5,
+				bit32.extract(corner, 2) - 0.5
+			)
+			if not ahead then
+				low, high = Vector2.new(0, 0), viewport
+				break
+			end
+			low, high = low:Min(point), high:Max(point)
+		end
+		low, high = low:Max(Vector2.new(0, 0)), high:Min(viewport)
+		local shown, hidden = {}, {}
+		for column = 1, AIM_GRID - 1 do
+			for row = 1, AIM_GRID - 1 do
+				local aim = look(low + (high - low) * Vector2.new(column / AIM_GRID, row / AIM_GRID))
+				if aim then
+					table.insert(if aim.shown then shown else hidden, aim)
+				end
+			end
+		end
+		local best, clearance = nil, -1
+		for _, aim in shown do
+			local nearest = math.huge
+			for _, other in hidden do
+				nearest = math.min(nearest, (aim.position - other.position).Magnitude)
+			end
+			if nearest > clearance then
+				best, clearance = aim, nearest
+			end
+		end
+		if best ~= nil then
+			return best
+		end
+		local name = pathOf(target)
+		if center == nil then
+			return { problem = `{name} is not on screen; turn the camera or go there first (rbx go)` }
+		end
+		local under, eye = center.under, camera.CFrame.Position
+		local inTheWay = under.gui or under.part
+		if
+			inTheWay == nil
+			or (under.point and (under.point - eye).Magnitude > (cframe.Position - eye).Magnitude)
+		then
+			return {
+				problem = `The mouse passes through {name}: it is the player's own character, has CanQuery off or is invisible`,
+				center = center.position,
+			}
+		end
+		return { problem = `{name} is covered by {pathOf(inTheWay)}`, center = center.position }
+	end
+
+	local function watchDetector(detector)
+		if detector == nil or detector == watchedDetector.detector then
+			return
+		end
+		for _, connection in watchedDetector.connections do
+			connection:Disconnect()
+		end
+		local watch = { detector = detector, over = false, taken = 0, connections = {} }
+		watchedDetector = watch
+		local localPlayer = game:GetService("Players").LocalPlayer
+		local function listen(event, heard)
+			local connection = event:Connect(function(player)
+				if player == localPlayer then
+					heard()
+				end
+			end)
+			table.insert(watch.connections, connection)
+		end
+		local function take()
+			watch.taken += 1
+		end
+		listen(detector.MouseHoverEnter, function()
+			watch.over = true
+		end)
+		listen(detector.MouseHoverLeave, function()
+			watch.over = false
+		end)
+		listen(detector.MouseClick, take)
+		listen(detector.RightMouseClick, take)
+		if detector:IsA("DragDetector") then
+			listen(detector.DragStart, take)
+		end
 	end
 
 	function api.getMouseLocation(_params)
@@ -2470,6 +2663,20 @@ updateMouse()
 				assertOperationOwnership(operationGeneration)
 			end
 			pointerSentThisFrame = true
+		end
+		local function observed(seconds: number, ready: () -> boolean): boolean
+			local deadline = os.clock() + seconds
+			local frames = 0
+			while not ready() do
+				if os.clock() >= deadline and frames >= RELEASE_OBSERVE_FRAMES then
+					return false
+				end
+				RunService.Heartbeat:Wait()
+				assertOperationOwnership(operationGeneration)
+				pointerSentThisFrame = false
+				frames += 1
+			end
+			return true
 		end
 		local focusedTextBox = nil
 		local focusedTextBefore = nil
@@ -2707,19 +2914,12 @@ updateMouse()
 			end
 			local name = MOUSE_BUTTON_NAMES[button.Name] or button.Name
 			local heldOutside = `The {name} mouse button is already down in this window and Renium does not hold it (a person's mouse?); release it and send the action again.`
-			awaitPointerFrame()
-			if down then
-				local deadline = os.clock() + KEY_OBSERVE_SECONDS
-				local frames = 0
-				while isPressed(button) and (os.clock() < deadline or frames < RELEASE_OBSERVE_FRAMES) do
-					RunService.Heartbeat:Wait()
-					assertOperationOwnership(operationGeneration)
-					frames += 1
-				end
-				if isPressed(button) then
-					error(heldOutside, 0)
-				end
+			if down and not observed(KEY_OBSERVE_SECONDS, function()
+				return not isPressed(button)
+			end) then
+				error(heldOutside, 0)
 			end
+			awaitPointerFrame()
 			if slot then
 				return false
 			end
@@ -2750,9 +2950,21 @@ updateMouse()
 			end
 			return Enum.UserInputType.MouseButton1
 		end
-		local function pointerTarget(path, x, y, step)
+		local function pointerTarget(path, x, y, step, world, press)
 			if path == nil then
 				return Vector2.new(tonumber(x) or 0, tonumber(y) or 0), nil
+			end
+			if world then
+				local target, problem = findWorldTarget(tostring(path))
+				if target ~= nil then
+					local aim = aimAtWorld(target)
+					local position = aim.position or (if press then nil else aim.center)
+					if position ~= nil then
+						return position, nil, target
+					end
+					problem = aim.problem
+				end
+				return nil, { ok = false, error = problem, failedStep = tonumber(step) }
 			end
 			local bounds = api.getGuiBounds({ path = path })
 			local refusal = nil
@@ -2781,6 +2993,145 @@ updateMouse()
 			if not okHold then
 				error(holdError, 0)
 			end
+		end
+		local hits = {}
+		local function recordHit(position, under, target, slot)
+			local last = hits[#hits]
+			if last ~= nil and last.x == position.X and last.y == position.Y then
+				return last
+			end
+			local gui = if target or clickDetectorOf(under.part) then under.gui else under.top
+			local object = gui or under.part
+			local hit = {
+				x = position.X,
+				y = position.Y,
+				path = slot or (if object then pathOf(object) else false),
+			}
+			table.insert(hits, hit)
+			return hit
+		end
+		local function localPlayerMouse()
+			return game:GetService("Players").LocalPlayer:GetMouse()
+		end
+		local function pointerAt(position): boolean
+			local mouse = localPlayerMouse()
+			local insetX, insetY = guiScreenArea()
+			return UserInputService.MouseBehavior ~= Enum.MouseBehavior.Default
+				or (Vector2.new(mouse.X + insetX, mouse.Y + insetY) - position).Magnitude < 2
+		end
+		local function pressAt(action, position, target)
+			local button = mouseButtonOf(action.button)
+			if action.path ~= nil and target == nil then
+				sendMouseButton(position, button, true, 0)
+				return position, nil
+			end
+			local scope = if target then clickScope(target) else nil
+			local placed = target == nil and position == sharedPointerPosition
+			local under, detector, problem
+			observed(1, function()
+				under = underPointer(position, scope)
+				if target and not within(under.part, scope) then
+					local aim = aimAtWorld(target)
+					if aim.position == nil then
+						problem = aim.problem
+						return true
+					end
+					position, under, placed = aim.position, aim.under, false
+				end
+				if under.gui then
+					return true
+				end
+				detector = clickDetectorOf(under.part)
+				watchDetector(detector)
+				if not placed then
+					placed = true
+					sendMousePosition(position)
+				end
+				return if detector then watchedDetector.over else pointerAt(position)
+			end)
+			if problem ~= nil then
+				return nil, { ok = false, error = problem, failedStep = tonumber(action.step) }
+			end
+			local press = {
+				hit = recordHit(position, under, target),
+				target = target,
+				under = under,
+				mouseTarget = if under.part then localPlayerMouse().Target else nil,
+				detector = detector,
+				watch = watchedDetector,
+				over = watchedDetector.over,
+				taken = watchedDetector.taken,
+			}
+			sendMouseButton(position, button, true, 0)
+			heldButtons[button.Name].press = if under.part then press else nil
+			return position, nil
+		end
+		local function missNote(press): string
+			local detector = press.detector
+			local note = "no ClickDetector"
+			if detector ~= nil then
+				local studs = game:GetService("Players").LocalPlayer:DistanceFromCharacter(press.under.point)
+				local reach = detector.MaxActivationDistance
+				note = if studs > reach
+					then `its ClickDetector reaches {reach} studs; the player is {math.round(studs)} away`
+					else "its ClickDetector did not take the click"
+			end
+			local seen = press.mouseTarget
+			if seen ~= press.under.part and not (press.target and within(seen, clickScope(press.target))) then
+				note ..= `; Mouse.Target was {if seen then pathOf(seen) else "nil"}`
+			end
+			return note
+		end
+		local function releaseAt(position, button, click: boolean?)
+			local held = heldButtons[button.Name]
+			local press = if held then held.press else nil
+			if press ~= nil and position ~= held.position then
+				if position ~= sharedPointerPosition then
+					sendMousePosition(position)
+				end
+				observed(KEY_OBSERVE_SECONDS, function()
+					return pointerAt(position)
+				end)
+			end
+			sendMouseButton(position, button, false, 0)
+			if press == nil then
+				return
+			end
+			if press.detector ~= nil then
+				local function taken(): boolean
+					return press.watch.taken > press.taken or press.detector.Parent == nil
+				end
+				local draggedOff = not click and press.over and not press.watch.over
+				if taken() or (not draggedOff and observed(1, taken)) then
+					verifiedClicks += 1
+					return
+				elseif draggedOff then
+					return
+				end
+				unconfirmedClicks += 1
+			elseif press.target == nil then
+				return
+			end
+			press.hit.note = missNote(press)
+			if table.find(hits, press.hit) == nil then
+				table.insert(hits, press.hit)
+			end
+		end
+		local function sendWorldClick(action)
+			local position, refused, target = pointerTarget(action.path, nil, nil, action.step, true, true)
+			if refused == nil then
+				position, refused = pressAt(action, position, target)
+			end
+			if refused ~= nil then
+				error(refused.error, 0)
+			end
+			task.wait(math.clamp((tonumber(action.holdMs) or 30) / 1000, 0, 10))
+			assertOperationOwnership(operationGeneration)
+			local scope = clickScope(target)
+			if not within(underPointer(position, scope).part, scope) then
+				position = aimAtWorld(target).position or position
+			end
+			releaseAt(position, mouseButtonOf(action.button), true)
 		end
 		-- Returns whether the press reached the button: Activated or
 		-- MouseButton1Click fired, and neither more than once (a button the
@@ -2880,6 +3231,10 @@ updateMouse()
 		local function sendVerifiedClick(action)
 			assertOperationOwnership(operationGeneration)
 			refusedClickable = nil
+			if action.world then
+				sendWorldClick(action)
+				return
+			end
 			local bounds, target = clickableBounds(action)
 			local position = Vector2.new(tonumber(bounds.x) or 0, tonumber(bounds.y) or 0)
 			if target:IsA("GuiButton") then
@@ -2935,7 +3290,7 @@ updateMouse()
 			restoreCoreGui()
 			local function topmost(): string?
 				for _, object in coreGuiObjectsAt(position) do
-					if object:IsA("GuiButton") or (object:IsA("GuiObject") and object.Active) then
+					if takesPress(object) then
 						return object:GetFullName()
 					end
 				end
@@ -3409,7 +3764,7 @@ updateMouse()
 			end
 			finishCoreGui(report)
 		end
-		local hits, matches, skipped = {}, {}, {}
+		local matches, skipped = {}, {}
 		local ok, result = xpcall(function()
 			local actionUnixMs, hotbarSlot, native
 			local resumed = actions[1].sent ~= nil
@@ -3432,8 +3787,14 @@ updateMouse()
 				assertOperationOwnership(operationGeneration)
 				local actionType = tostring(action.type or "")
 				if actionType == "click" and action.optional then
-					local bounds = api.getGuiBounds({ path = action.path })
-					if bounds.notVisible or bounds.absent then
+					local hidden
+					if action.world then
+						hidden = select(2, pointerTarget(action.path, nil, nil, nil, true, true))
+					else
+						local bounds = api.getGuiBounds({ path = action.path })
+						hidden = bounds.notVisible or bounds.absent
+					end
+					if hidden then
 						table.insert(skipped, action.path)
 						continue
 					end
@@ -3582,10 +3943,17 @@ updateMouse()
 						}
 					end
 				elseif actionType == "drag" then
-					local from, refused = pointerTarget(action.path, action.x, action.y, action.step)
+					local from, refused, target =
+						pointerTarget(action.path, action.x, action.y, action.step, action.world, true)
 					local to = nil
 					if refused == nil then
-						to, refused = pointerTarget(action.toPath, action.toX, action.toY, action.step)
+						to, refused = pointerTarget(action.toPath, action.toX, action.toY, action.step, action.toWorld)
+					end
+					if refused == nil then
+						if target == nil then
+							sendMousePosition(from)
+						end
+						from, refused = pressAt(action, from, target)
 					end
 					if refused ~= nil then
 						assertOperationOwnership(operationGeneration)
@@ -3593,68 +3961,61 @@ updateMouse()
 					end
 					local button = mouseButtonOf(action.button)
 					local seconds = math.clamp((tonumber(action.ms) or 300) / 1000, 0, 10)
-					sendMousePosition(from)
-					sendMouseButton(from, button, true, 0)
-					local okDrag, dragError = pcall(function()
-						local started = os.clock()
-						local moves = 0
-						local alpha
-						repeat
-							moves += 1
-							alpha = if seconds > 0 then math.min((os.clock() - started) / seconds, 1) else 1
-							alpha = math.min(alpha, moves / DRAG_MIN_MOVES)
-							sendMousePosition(from + (to - from) * alpha)
-						until alpha >= 1
-					end)
-					sendMouseButton(to, button, false, 0)
-					if not okDrag then
-						error(dragError, 0)
-					end
+					local started = os.clock()
+					local moves = 0
+					local alpha
+					repeat
+						moves += 1
+						alpha = if seconds > 0 then math.min((os.clock() - started) / seconds, 1) else 1
+						alpha = math.min(alpha, moves / DRAG_MIN_MOVES)
+						sendMousePosition(from + (to - from) * alpha)
+					until alpha >= 1
+					releaseAt(to, button)
 				else
-					local position, refused = pointerTarget(action.path, action.x, action.y, action.step)
+					local down = actionType == "button" and action.down == true
+					local position, refused, target =
+						pointerTarget(action.path, action.x, action.y, action.step, action.world, down)
 					if refused ~= nil then
 						assertOperationOwnership(operationGeneration)
 						return refused
 					end
-					local held = heldButtons[mouseButtonOf(action.button).Name]
+					local button = mouseButtonOf(action.button)
+					local held = heldButtons[button.Name]
 					if actionType == "move" then
 						if held and held.slot and held.position == position then
 							hotbarSlot = held.slot
 						else
 							hotbarSlot = if action.hotbar then hotbarSlotAt(position) else nil
 						end
-					end
-					local lastHit = hits[#hits]
-					if
-						not action.sent
-						and action.x
-						and action.y
-						and (actionType == "move" or (actionType == "button" and action.down))
-						and not (lastHit and lastHit.x == position.X and lastHit.y == position.Y)
-					then
-						local player = game:GetService("Players").LocalPlayer
-						local playerGui = if player then player:FindFirstChildOfClass("PlayerGui") else nil
-						local dx, dy = guiScreenArea()
-						local target = if playerGui then playerGui:GetGuiObjectsAtPosition(position.X - dx, position.Y - dy)[1] else nil
-						local path = hotbarSlot or (if target then guiOrdinalPath(playerGui, target) else false)
-						table.insert(hits, { x = position.X, y = position.Y, path = path })
-					end
-					if actionType == "move" then
+						if action.path == nil or target ~= nil then
+							local under = underPointer(position, if target then clickScope(target) else nil)
+							recordHit(position, under, target, hotbarSlot)
+							if next(heldButtons) == nil then
+								watchDetector(clickDetectorOf(under.part))
+							end
+						end
 						if hotbarSlot then
 							sharedPointerPosition = position
 						else
 							sendMousePosition(position)
 						end
 					elseif actionType == "button" then
-						local button = mouseButtonOf(action.button)
-						local down = action.down == true
 						local slot = if down then hotbarSlot else held and held.slot
 						if action.sent then
 							heldButtons[button.Name] =
 								if down then { button = button, position = position, slot = action.sent.slot } else nil
 							sharedPointerPosition = position
-						elseif not sendMouseButton(position, button, down, tonumber(action.repeatCount) or 0, slot) then
-							native = { code = button.Value, x = position.X, y = position.Y, slot = slot }
+						elseif slot then
+							if not sendMouseButton(position, button, down, 0, slot) then
+								native = { code = button.Value, x = position.X, y = position.Y, slot = slot }
+							end
+						elseif down then
+							position, refused = pressAt(action, position, target)
+							if refused ~= nil then
+								return refused
+							end
+						else
+							releaseAt(position, button)
 						end
 					elseif actionType == "scroll" then
 						virtualInput:SendPointerAction(position, { Wheel = tonumber(action.delta) or 0 })
