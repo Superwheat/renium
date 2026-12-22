@@ -84,7 +84,7 @@ fn helper_owning_slot(loaded: &[ModuleEntry], slot_value: usize) -> Option<&Modu
     })
 }
 
-fn remote_export_address(
+pub(super) fn remote_export_address(
     process: &ProcessMemory,
     module: &ModuleEntry,
     export_name: &str,
@@ -427,7 +427,7 @@ fn cached_layout(path: &Path) -> Result<RenderThrottleLayout> {
     Ok(layout)
 }
 
-fn find_unique_rdata_exact(image: &PeImage<'_>, needle: &[u8]) -> Result<usize> {
+pub(super) fn find_unique_rdata_exact(image: &PeImage<'_>, needle: &[u8]) -> Result<usize> {
     let rdata = image.section(b".rdata")?;
     let bytes = slice(image.bytes, rdata.raw_offset, rdata.raw_size)?;
     let hits = memmem::find_iter(bytes, needle)
@@ -491,7 +491,11 @@ fn find_unique_function_referencing_string(
     Ok(functions.remove(0))
 }
 
-fn decode_range(image: &PeImage<'_>, start_off: usize, end_off: usize) -> Result<Vec<Instruction>> {
+pub(super) fn decode_range(
+    image: &PeImage<'_>,
+    start_off: usize,
+    end_off: usize,
+) -> Result<Vec<Instruction>> {
     let begin_rva = image.offset_to_rva(start_off)?;
     let bytes = slice(image.bytes, start_off, end_off.saturating_sub(start_off))?;
     let decoder = Decoder::with_ip(64, bytes, begin_rva as u64, DecoderOptions::NONE);
@@ -508,7 +512,7 @@ fn decode_range(image: &PeImage<'_>, start_off: usize, end_off: usize) -> Result
     Ok(insns)
 }
 
-fn decode_function(image: &PeImage<'_>, fn_rva: usize) -> Result<Vec<Instruction>> {
+pub(super) fn decode_function(image: &PeImage<'_>, fn_rva: usize) -> Result<Vec<Instruction>> {
     let offset = image.rva_to_offset(fn_rva)?;
     let (start_off, end_off) = image.function_bounds(offset)?;
     anyhow::ensure!(

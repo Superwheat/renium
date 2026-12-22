@@ -20,8 +20,8 @@ use crate::automation::{commands::daemon_result, op};
 use crate::bytecode::{explorer::UI_PROPERTIES, stored_ui_command, tree_text::live_ui_text};
 use crate::cli::{
     BridgeConnectionArgs, EditorReviewDecisionArgs, ExecuteLuauArgs, GotoArgs, ListClientsArgs,
-    PackageActionArgs, PressArgs, RecordEndArgs, RecordStartArgs, ShotArgs, StartStopPlayArgs,
-    StudioChangeStateArgs, TypeArgs, UiArgs, WaitUntilArgs,
+    PackageActionArgs, PressArgs, RecordEndArgs, RecordStartArgs, SavesMode, ShotArgs,
+    StartStopPlayArgs, StudioChangeStateArgs, TypeArgs, UiArgs, WaitUntilArgs,
 };
 use crate::daemon::{daemon_control_request, try_daemon_control_request};
 use crate::snapshot::import::parse_services;
@@ -49,6 +49,8 @@ mod recording_media;
 pub(crate) mod recording_review;
 pub(crate) mod render_quality;
 pub(crate) mod result_text;
+#[cfg(windows)]
+pub(crate) mod saves;
 pub(crate) mod studio_login;
 pub(crate) mod test_processes;
 mod wait_parts;
@@ -1410,6 +1412,8 @@ pub(crate) fn start_stop_play_command(args: StartStopPlayArgs) -> Result<()> {
         "leave": args.leave,
         "ownedLaunch":args.owned_launch,
         "mode": args.mode,
+        "saves": args.saves,
+        "blockHttp": args.block_http,
         "device": args.device,
         "orientation": args.orientation,
         "scalingMode": args.scaling_mode,
@@ -1425,6 +1429,13 @@ pub(crate) fn start_stop_play_command(args: StartStopPlayArgs) -> Result<()> {
         "bridgeWaitSeconds": args.bridge.wait_seconds,
         "bridgePorts": args.bridge.ports,
     });
+    if args.saves.is_some_and(|saves| saves != SavesMode::Real) {
+        let daemon = daemon_control_request(op::CAP, None, stop_parameters.clone(), false)?;
+        anyhow::ensure!(
+            daemon["separateSaves"] == true,
+            "Play did not start: the running Renium daemon is older than this rbx and would use the real saves. Run rbx dm stop, then repeat this"
+        );
+    }
     let pre_stop_errors = args.stop.then(|| play_errors_to_report(&args)).flatten();
     let push_summary;
     let mut torn_down = json!({});
@@ -1688,8 +1699,10 @@ fn stop_play_with_errors(result: &mut Value, args: &StartStopPlayArgs, mut stop_
     }
     result["stopped"] = match daemon_control_request(op::PLAY_STOP, None, stop_parameters, false) {
         Ok(stop) => {
-            if stop["deviceError"].is_string() {
-                result["deviceError"] = stop["deviceError"].clone();
+            for field in ["deviceError", "saves"] {
+                if let Some(value) = stop.get(field).filter(|value| !value.is_null()) {
+                    result[field] = value.clone();
+                }
             }
             json!(stop.get("ok") == Some(&Value::Bool(true)))
         }
@@ -2847,6 +2860,17 @@ fn validate_play_args(args: &StartStopPlayArgs) -> Result<()> {
     if args.errors && !args.stop && !args.stop_after {
         bail!("--errors reads console errors before stopping Play; pass -x/--stop or --stop-after");
     }
+    if let Some(saves) = args.saves {
+        if !args.start && !args.restart && args.players.is_none() {
+            bail!("--saves goes with a start: rbx play -s --saves copy");
+        }
+        if cfg!(not(windows)) && saves != SavesMode::Real {
+            bail!("Separate saves work in Studio on Windows only; nothing was started");
+        }
+    }
+    if args.block_http && args.saves.is_none_or(|saves| saves == SavesMode::Real) {
+        bail!("--block-http goes with --saves copy or --saves fresh");
+    }
     Ok(())
 }
 
@@ -2860,6 +2884,19 @@ pub(crate) type PollWait<'a> = &'a dyn Fn(Duration);
 const PLAY_POLL: Duration = Duration::from_millis(50);
 
 pub(crate) fn start_stop_play_result(
+    args: StartStopPlayArgs,
+    bridge: &BridgeServer,
+    wait: PollWait<'_>,
+) -> Result<Value> {
+    let mut result = play_result(args, bridge, wait)?;
+    #[cfg(windows)]
+    if let Some(saves) = saves::report(bridge) {
+        result["saves"] = saves;
+    }
+    Ok(result)
+}
+
+fn play_result(
     args: StartStopPlayArgs,
     bridge: &BridgeServer,
     wait: PollWait<'_>,
@@ -2884,8 +2921,12 @@ pub(crate) fn start_stop_play_result(
             None if matches!(mode, "run" | "server") => PlayLaunchPlan::Run,
             None => PlayLaunchPlan::Play,
         };
+        let saves = Saves {
+            mode: args.saves.unwrap_or(SavesMode::Real),
+            block_http: args.block_http,
+        };
         let device = device::launch_request(&args);
-        return start_play_with_retries(bridge, plan, args.no_ready, device.as_ref(), wait);
+        return start_play_with_retries(bridge, plan, saves, args.no_ready, device.as_ref(), wait);
     }
     let edit_runtime_id = bridge
         .runtime_pin_for_selector(BridgeTarget::Edit, None)?
@@ -3570,18 +3611,28 @@ enum AttemptOutcome {
     Ignored { reason: String, requested: Instant },
 }
 
-static LAUNCHED_PLANS: std::sync::LazyLock<
-    std::sync::Mutex<std::collections::HashMap<String, PlayLaunchPlan>>,
-> = std::sync::LazyLock::new(Default::default);
-
-fn remember_launch(edit_runtime_id: &str, plan: PlayLaunchPlan) {
-    use crate::system::LockRecover;
-    LAUNCHED_PLANS
-        .lock_recover()
-        .insert(edit_runtime_id.to_string(), plan);
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Saves {
+    mode: SavesMode,
+    #[cfg_attr(not(windows), allow(dead_code))]
+    block_http: bool,
 }
 
-fn remembered_launch(edit_runtime_id: &str) -> Option<PlayLaunchPlan> {
+static LAUNCHED_PLANS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<String, (PlayLaunchPlan, Saves)>>,
+> = std::sync::LazyLock::new(Default::default);
+
+fn remember_launch(edit_runtime_id: &str, plan: PlayLaunchPlan, mut saves: Saves) {
+    use crate::system::LockRecover;
+    if saves.mode == SavesMode::Fresh {
+        saves.mode = SavesMode::Copy;
+    }
+    LAUNCHED_PLANS
+        .lock_recover()
+        .insert(edit_runtime_id.to_string(), (plan, saves));
+}
+
+fn remembered_launch(edit_runtime_id: &str) -> Option<(PlayLaunchPlan, Saves)> {
     use crate::system::LockRecover;
     LAUNCHED_PLANS.lock_recover().get(edit_runtime_id).copied()
 }
@@ -3592,6 +3643,7 @@ fn remembered_launch(edit_runtime_id: &str) -> Option<PlayLaunchPlan> {
 fn start_play_with_retries(
     bridge: &BridgeServer,
     plan: PlayLaunchPlan,
+    saves: Saves,
     no_ready: bool,
     device: Option<&Value>,
     wait: PollWait<'_>,
@@ -3612,7 +3664,7 @@ fn start_play_with_retries(
     loop {
         attempts += 1;
         let outcome = new_play_launch(bridge, plan.label(), &edit_runtime_id)
-            .and_then(|launch| start_attempt(bridge, &launch, plan, device, wait))?;
+            .and_then(|launch| start_attempt(bridge, &launch, plan, saves, device, wait))?;
         let mut result = match outcome {
             AttemptOutcome::AlreadyRunning(existing) => already_running_result(existing),
             AttemptOutcome::Started {
@@ -3678,6 +3730,7 @@ fn start_attempt(
     bridge: &BridgeServer,
     launch: &TestLaunch,
     plan: PlayLaunchPlan,
+    saves: Saves,
     device: Option<&Value>,
     wait: PollWait<'_>,
 ) -> Result<AttemptOutcome> {
@@ -3686,6 +3739,8 @@ fn start_attempt(
         if plan.players().is_some() {
             bail!("A Studio play session is already active in the selected window");
         }
+        #[cfg(windows)]
+        saves::ensure_running(bridge, &launch.edit_runtime_id, saves.mode)?;
         if let Some(device) = device {
             running["device"] = device::on_every_client(device::run(
                 bridge,
@@ -3704,6 +3759,11 @@ fn start_attempt(
         wait,
     );
     let waited_ms = waited.elapsed().as_millis();
+    #[cfg(windows)]
+    let (hold, preparing) = (
+        saves::prepare(bridge, &launch.edit_runtime_id, saves, wait)?,
+        waited.elapsed().as_millis() - waited_ms,
+    );
     let own_processes = plan.players().is_some();
     let mut applied_device =
         device::prepare(bridge, &launch.edit_runtime_id, device, own_processes)?;
@@ -3722,9 +3782,15 @@ fn start_attempt(
         }
         Ok(outcome)
     });
+    #[cfg(windows)]
+    let launched = hold.confirm(bridge, &launch.edit_runtime_id).and(launched);
     match launched {
         Ok(LaunchOutcome::Started(mut result)) => {
-            remember_launch(&launch.edit_runtime_id, plan);
+            remember_launch(&launch.edit_runtime_id, plan, saves);
+            #[cfg(windows)]
+            if preparing >= 500 {
+                result["waitedForSavesMs"] = json!(preparing);
+            }
             if let Some(device) = applied_device {
                 result["device"] = device;
             }
@@ -3740,7 +3806,7 @@ fn start_attempt(
             if error_reports_previous_test_in_progress(&reason) {
                 let state = PlayState::read(bridge, &launch.edit_runtime_id)?;
                 if state.is_running() {
-                    if plan.players().is_some() {
+                    if plan.players().is_some() || saves.mode != SavesMode::Real {
                         bail!("A Studio play session is already active in the selected window");
                     }
                     return Ok(AttemptOutcome::AlreadyRunning(state.into_status(bridge)));
@@ -3766,7 +3832,11 @@ pub(crate) fn start_fixture_launch(
     launch: &TestLaunch,
     wait: PollWait<'_>,
 ) -> Result<Value> {
-    match start_attempt(bridge, launch, PlayLaunchPlan::Run, None, wait)? {
+    let saves = Saves {
+        mode: SavesMode::Real,
+        block_http: false,
+    };
+    match start_attempt(bridge, launch, PlayLaunchPlan::Run, saves, None, wait)? {
         AttemptOutcome::Started { result, .. } => Ok(result),
         AttemptOutcome::AlreadyRunning(status) => bail!("a session already runs: {status}"),
         AttemptOutcome::Ignored { reason, .. } => bail!("{reason}"),
@@ -4005,7 +4075,7 @@ fn running_session_plan(
 }
 
 const RESTART_OUTSIDE_RENIUM: &str = "The running session was not started by Renium, so its mode and player count are unknown; it restarted as ordinary Play (add -p N or --mode to choose)";
-const RESTART_NOTHING_KNOWN: &str = "No session was running and none started by this Renium daemon is known for this Edit window; it started ordinary Play (add -p N or --mode to choose)";
+const RESTART_NOTHING_KNOWN: &str = "No session was running and none started by this Renium daemon is known for this Edit window; it started ordinary Play (add -p N, --mode or --saves to choose)";
 
 fn restart_plan(
     args: &StartStopPlayArgs,
@@ -4050,10 +4120,26 @@ fn restart_play_result(
     let state = PlayState::read(bridge, &edit_runtime_id)?;
     let running = state.is_running();
     let remembered = remembered_launch(&edit_runtime_id);
+    let remembered_plan = remembered.map(|(plan, _)| plan);
     let previous = if running {
-        running_session_plan(&state.status, &state.running, remembered)
+        running_session_plan(&state.status, &state.running, remembered_plan)
     } else {
-        remembered
+        remembered_plan
+    };
+    let kept = remembered.map(|(_, saves)| saves);
+    #[cfg(windows)]
+    let kept = kept.or_else(|| {
+        saves::is_separate(bridge, &edit_runtime_id).then_some(Saves {
+            mode: SavesMode::Copy,
+            block_http: false,
+        })
+    });
+    let saves = Saves {
+        mode: args
+            .saves
+            .or(kept.map(|saves| saves.mode))
+            .unwrap_or(SavesMode::Real),
+        block_http: args.block_http || kept.is_some_and(|saves| saves.block_http),
     };
     let (plan, note) = restart_plan(&args, previous, running);
     let stopped = if running {
@@ -4068,7 +4154,8 @@ fn restart_play_result(
             .filter(|device| device.is_object())
             .cloned()
     });
-    let mut result = start_play_with_retries(bridge, plan, args.no_ready, device.as_ref(), wait)?;
+    let mut result =
+        start_play_with_retries(bridge, plan, saves, args.no_ready, device.as_ref(), wait)?;
     result["restarted"] = json!(restarted);
     if let Some(note) = note {
         result["restartNote"] = json!(note);
@@ -6798,6 +6885,61 @@ mod play_state_tests {
         assert_eq!(restart_plan(&off, Some(Run), false).0, Run);
         let all = crate::cli::TestPlayArgs::try_parse_from(["test", "--push"]).unwrap();
         assert_eq!(all.push, Some(Vec::new()));
+    }
+
+    #[test]
+    fn a_start_names_its_saves_and_a_restart_keeps_them() {
+        use clap::Parser;
+        let play = |args: &[&str]| StartStopPlayArgs::try_parse_from(args);
+        let test = crate::cli::TestPlayArgs::try_parse_from(["test", "--saves", "fresh"])
+            .unwrap()
+            .into_play_args();
+        assert_eq!(test.saves, Some(SavesMode::Fresh));
+        assert!(play(&["play", "-x", "--saves", "copy"]).is_err());
+        let status = play(&["play", "--saves", "copy"]).unwrap();
+        assert!(validate_play_args(&status).is_err());
+        let separate = play(&["play", "-s", "--saves", "copy"]).unwrap();
+        assert_eq!(validate_play_args(&separate).is_ok(), cfg!(windows));
+        let real = play(&["play", "-p", "2", "--saves", "real"]).unwrap();
+        assert!(validate_play_args(&real).is_ok());
+        assert_eq!(play(&["play", "-s"]).unwrap().saves, None);
+        for saves in [&["--saves", "real"][..], &[]] {
+            let blocked = play(&[&["play", "-s", "--block-http"][..], saves].concat()).unwrap();
+            assert!(validate_play_args(&blocked).is_err());
+        }
+
+        let saves = |mode| Saves {
+            mode,
+            block_http: true,
+        };
+        remember_launch("saves-window", PlayLaunchPlan::Run, saves(SavesMode::Fresh));
+        assert_eq!(
+            remembered_launch("saves-window"),
+            Some((PlayLaunchPlan::Run, saves(SavesMode::Copy)))
+        );
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn an_older_daemon_is_never_asked_for_separate_saves() {
+        use clap::Parser;
+        crate::daemon::TEST_DAEMON.set(Some(|operation, _| {
+            assert_eq!(operation, op::CAP);
+            json!({})
+        }));
+        let answers = [
+            &["play", "-s", "--saves", "copy"][..],
+            &["play", "-r", "--saves", "fresh"],
+        ]
+        .map(|args| {
+            start_stop_play_command(StartStopPlayArgs::try_parse_from(args).unwrap())
+                .unwrap_err()
+                .to_string()
+        });
+        crate::daemon::TEST_DAEMON.set(None);
+        for answer in answers {
+            assert!(answer.contains("older than this rbx"), "{answer}");
+        }
     }
 
     #[test]

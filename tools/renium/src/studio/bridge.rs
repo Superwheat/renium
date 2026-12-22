@@ -1887,6 +1887,8 @@ impl BridgeServer {
                 ),
                 pending: Default::default(),
                 prepare: Box::new(|pid, place_name| {
+                    #[cfg(windows)]
+                    crate::studio::automation::saves::adopt(pid)?;
                     let title = crate::studio::native::serializer::target_name(pid, place_name)?;
                     crate::studio::native::serializer::prepare_context(pid, &title)
                 }),

@@ -13,6 +13,7 @@ pub(super) fn from_report(
             | NativeOperation::PackageNotices
             | NativeOperation::AudioGate
             | NativeOperation::FpsUnlock
+            | NativeOperation::SeparateSaves
             | NativeOperation::StudioActions
             | NativeOperation::Input
             | NativeOperation::ViewportCapture

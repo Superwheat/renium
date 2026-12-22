@@ -2007,6 +2007,17 @@ pub(super) struct ScriptReadArgs {
     pub(super) functions: Vec<String>,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, serde::Serialize, clap::ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum SavesMode {
+    Copy,
+    Fresh,
+    Real,
+}
+
+const SAVES_HELP: &str = "Data stores and memory stores the test changes: `copy` reads the real saves and keeps every change in a throwaway copy, which later starts go on with; `fresh` starts that copy over from the real saves; `real` changes the real saves, the default. A restart keeps the choice (Windows)";
+const BLOCK_HTTP_HELP: &str = "With --saves copy or fresh: start a game that can send data to other sites, and let those requests fail";
+
 #[derive(Parser)]
 pub(super) struct StartStopPlayArgs {
     #[arg(long, hide = true, requires = "stop")]
@@ -2051,6 +2062,16 @@ pub(super) struct StartStopPlayArgs {
     pub(super) leave: bool,
     #[arg(help = "Session kind", long, value_name = "play|run|server")]
     pub(super) mode: Option<String>,
+    #[arg(
+        help = SAVES_HELP,
+        long,
+        value_name = "copy|fresh|real",
+        hide_possible_values = true,
+        conflicts_with_all = ["stop", "add_players", "leave", "kill_orphans"]
+    )]
+    pub(super) saves: Option<SavesMode>,
+    #[arg(help = BLOCK_HTTP_HELP, long)]
+    pub(super) block_http: bool,
     #[arg(
         help = "After starting, wait until this Luau expression is true on the server, or on the client when it reads PlayerGui or LocalPlayer",
         long,
@@ -2229,6 +2250,15 @@ pub(super) struct TestPlayArgs {
     #[arg(help = "Session kind", long, value_name = "play|run|server")]
     pub(super) mode: Option<String>,
     #[arg(
+        help = SAVES_HELP,
+        long,
+        value_name = "copy|fresh|real",
+        hide_possible_values = true
+    )]
+    pub(super) saves: Option<SavesMode>,
+    #[arg(help = BLOCK_HTTP_HELP, long)]
+    pub(super) block_http: bool,
+    #[arg(
         help = "Stand the first player at this instance path or x,y,z before --until",
         long,
         value_name = "PATH|X,Y,Z"
@@ -2320,6 +2350,8 @@ impl TestPlayArgs {
             add_players: None,
             leave: false,
             mode: self.mode,
+            saves: self.saves,
+            block_http: self.block_http,
             until: self.until,
             client_until: self.client_until,
             until_console: self.until_console,

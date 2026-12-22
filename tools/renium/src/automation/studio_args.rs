@@ -1,12 +1,13 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
+use serde::Deserialize;
 use serde_json::{Map, Value};
 
 use super::op;
 use crate::cli::{
     BridgeConnectionArgs, EditorReviewDecisionArgs, ExecuteLuauArgs, GotoArgs,
-    PluginConsoleOutputArgs, PressArgs, ProjectSourceArgs, ShotArgs, StartStopPlayArgs,
+    PluginConsoleOutputArgs, PressArgs, ProjectSourceArgs, SavesMode, ShotArgs, StartStopPlayArgs,
     StudioChangeStateArgs, StudioDeviceArgs, TypeArgs, UiArgs, WaitUntilArgs,
 };
 use crate::studio::automation::{DEFAULT_LUAU_TIMEOUT_SECONDS, run_limit};
@@ -198,6 +199,12 @@ pub(super) fn play(operation: u16, parameters: &Value) -> Result<StartStopPlayAr
         add_players,
         leave,
         mode: string(object, "mode"),
+        saves: object
+            .get("saves")
+            .map(Option::<SavesMode>::deserialize)
+            .transpose()?
+            .flatten(),
+        block_http: boolean(object, "blockHttp")?,
         until: None,
         client_until: None,
         until_console: None,
@@ -373,16 +380,36 @@ pub(super) fn review(parameters: &Value) -> Result<EditorReviewDecisionArgs> {
     })
 }
 
-#[test]
-fn an_unnamed_shot_is_not_given_a_file_in_the_project() {
-    let output = |output: Value| {
-        shot(Path::new("project"), &serde_json::json!({"output":output}))
-            .unwrap()
-            .output
-    };
-    assert_eq!(output(Value::Null), None);
-    assert_eq!(
-        output("docs/a.png".into()),
-        Some(Path::new("project").join("docs/a.png"))
-    );
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn an_unnamed_shot_is_not_given_a_file_in_the_project() {
+        let output = |output: Value| {
+            shot(Path::new("project"), &json!({"output":output}))
+                .unwrap()
+                .output
+        };
+        assert_eq!(output(Value::Null), None);
+        assert_eq!(
+            output("docs/a.png".into()),
+            Some(Path::new("project").join("docs/a.png"))
+        );
+    }
+
+    #[test]
+    fn play_receives_the_saves_it_was_started_with() {
+        for (sent, received) in [
+            (json!({"saves": SavesMode::Fresh}), Some(SavesMode::Fresh)),
+            (json!({"saves": null}), None),
+            (json!({}), None),
+        ] {
+            assert_eq!(play(op::PLAY_START, &sent).unwrap().saves, received);
+        }
+        assert!(play(op::PLAY_START, &json!({"saves": "cpoy"})).is_err());
+        let blocked = json!({"saves": "copy", "blockHttp": true});
+        assert!(play(op::PLAY_START, &blocked).unwrap().block_http);
+    }
 }

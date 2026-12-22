@@ -210,6 +210,7 @@ rbx sx --save                  # save and close a local place (--terminate disca
 
 ```powershell
 rbx test --push Main Shop --at Workspace.Lobby.Pad --until 'shared.Ready' --server 'return shared.State' --shot
+rbx test --saves copy --server 'return shared.Buy("Sword")'   # real saves are read, never written
 rbx play -s --players 2
 rbx l --server "return #game.Players:GetPlayers()"
 rbx lc "return game.Players.LocalPlayer.Name" 1

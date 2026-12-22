@@ -42,6 +42,7 @@ fn check_locators(
         NativeOperation::PackageNotices => return package_notice::probe(memory, studio),
         NativeOperation::AudioGate => return audio_probe(memory, loaded),
         NativeOperation::FpsUnlock => return fps::probe(memory, studio),
+        NativeOperation::SeparateSaves => return saves::probe(memory, loaded, studio),
         NativeOperation::StudioActions => return action_probe(memory, pid, title, loaded),
         NativeOperation::Gamepad => return gamepad::probe(memory, pid, title, loaded),
         NativeOperation::LayoutSaving => return layout::probe(pid, studio),

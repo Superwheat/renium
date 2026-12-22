@@ -28,6 +28,7 @@ pub(crate) enum NativeOperation {
     PublishAs,
     AudioGate,
     FpsUnlock,
+    SeparateSaves,
     Input,
     Gamepad,
     ViewportCapture,
@@ -52,6 +53,7 @@ impl NativeOperation {
         Self::PublishAs,
         Self::AudioGate,
         Self::FpsUnlock,
+        Self::SeparateSaves,
         Self::Input,
         Self::Gamepad,
         Self::ViewportCapture,
@@ -78,6 +80,7 @@ impl NativeOperation {
             Self::PublishAs => "use Publish to Roblox As in Studio",
             Self::AudioGate => "audible output",
             Self::FpsUnlock => "Studio default frame rate pacing",
+            Self::SeparateSaves => "Play refuses to start with separate saves",
             Self::Input => "bridge input",
             Self::Gamepad => {
                 "no virtual gamepad, keys Roblox binds itself or hotbar clicks; other keys and clicks work"
