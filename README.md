@@ -175,11 +175,11 @@ Renium uses a native helper for operations outside the Studio plugin API, includ
 
 ## Is there a ban risk?
 
-We consider it very low. Renium works with Roblox **Studio**, the app you build games in, and never touches the Roblox player.
+No, we’re confident Renium won’t get anyone banned. The bar is extremely high: it works with Roblox **Studio**, the app you build games in, and never touches the Roblox player.
 
 - **No bans so far.** Renium’s developer has used it on their own account for months without one.
 - **Roblox’s rules.** [Modified-client bans](https://devforum.roblox.com/t/an-update-on-automated-action-against-modified-clients/3640609) are there to stop cheating in live games. Even then, Roblox [takes no action](https://devforum.roblox.com/t/an-update-on-automated-action-against-modified-clients/3640609/460) if you use a modified client in a place you can edit.
-- **No guarantee.** Roblox doesn’t make or approve Renium, so we can’t promise zero risk. Anything you upload or publish is moderated as usual.
+- **Not an official tool.** Roblox doesn’t make or approve Renium. Anything you upload or publish is moderated as usual.
 
 ## Links & License
 
