@@ -338,6 +338,7 @@ pub(super) fn wait(parameters: &Value) -> Result<WaitUntilArgs> {
         interval: number(object, "interval", 0.25)?,
         result: string(object, "result"),
         shot: None,
+        waited: number(object, "waited", 0.0)?,
         slice: optional_number(object, "slice")?,
     })
 }

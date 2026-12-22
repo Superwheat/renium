@@ -2023,7 +2023,7 @@ pub(super) struct StartStopPlayArgs {
     #[arg(help = "Session kind", long, value_name = "play|run|server")]
     pub(super) mode: Option<String>,
     #[arg(
-        help = "After starting, wait until this Luau expression is true on the server",
+        help = "After starting, wait until this Luau expression is true on the server, or on the client when it reads PlayerGui or LocalPlayer",
         long,
         value_name = "LUAU",
         allow_hyphen_values = true,
@@ -2055,7 +2055,7 @@ pub(super) struct StartStopPlayArgs {
     )]
     pub(super) until_timeout: f64,
     #[arg(
-        help = "Once the waits hold, evaluate this Luau expression (or chunk) once on the server and return it as `result`, tables included",
+        help = "Once the waits hold or one ends unmet, evaluate this Luau expression (or chunk) once on the server and return it as `result`, tables included",
         long,
         value_name = "LUAU",
         allow_hyphen_values = true,
@@ -2063,7 +2063,7 @@ pub(super) struct StartStopPlayArgs {
     )]
     pub(super) result: Option<String>,
     #[arg(
-        help = "Once the waits hold, evaluate this Luau expression (or chunk) once on the first client and return it as `clientResult`",
+        help = "Once the waits hold or one ends unmet, evaluate this Luau expression (or chunk) once on the first client and return it as `clientResult`",
         long,
         value_name = "LUAU",
         allow_hyphen_values = true,
@@ -2204,7 +2204,7 @@ pub(super) struct TestPlayArgs {
     )]
     pub(super) at: Option<String>,
     #[arg(
-        help = "Wait until this Luau expression is true on the server",
+        help = "Wait until this Luau expression is true on the server, or on the client when it reads PlayerGui or LocalPlayer",
         long,
         value_name = "LUAU",
         allow_hyphen_values = true
@@ -2234,7 +2234,7 @@ pub(super) struct TestPlayArgs {
     )]
     pub(super) until_timeout: f64,
     #[arg(
-        help = "Evaluate this Luau expression/chunk on the server once waits hold",
+        help = "Evaluate this Luau expression/chunk on the server once waits hold or one ends unmet",
         long,
         alias = "server",
         value_name = "LUAU",
@@ -2242,7 +2242,7 @@ pub(super) struct TestPlayArgs {
     )]
     pub(super) result: Option<String>,
     #[arg(
-        help = "Evaluate this Luau expression/chunk on the first client once waits hold",
+        help = "Evaluate this Luau expression/chunk on the first client once waits hold or one ends unmet",
         long,
         alias = "client",
         value_name = "LUAU",
@@ -2624,7 +2624,7 @@ pub(super) struct UiArgs {
     #[arg(
         long,
         value_delimiter = ',',
-        help = "Extra fields: visibility, layout, canvas, overlaps, label"
+        help = "Extra fields: visibility, layout, canvas, overlaps, label; screen names an open menu, the button that closes it and a hidden HUD"
     )]
     pub(super) include: Vec<String>,
     #[command(flatten)]
@@ -2693,11 +2693,11 @@ pub(super) struct TypeArgs {
 
 #[derive(Parser)]
 pub(super) struct WaitUntilArgs {
-    #[arg(long, help = "Fail on the first expression error")]
+    #[arg(long, help = "End at the first expression error")]
     pub(super) strict: bool,
     #[arg(
         long,
-        help = "Retry even repeated expression errors during startup",
+        help = "Go on to the end even when an expression error cannot go away",
         conflicts_with = "strict"
     )]
     pub(super) tolerant: bool,
@@ -2719,7 +2719,7 @@ pub(super) struct WaitUntilArgs {
     #[arg(help = "Evaluate on a play client", short, long)]
     pub(super) client: bool,
     #[arg(
-        help = "Evaluate on the play server only (fails when no server runs)",
+        help = "Evaluate on the play server only (fails when no server runs); a condition on PlayerGui or LocalPlayer still runs on its client",
         long,
         conflicts_with_all = ["client", "player"]
     )]
@@ -2735,7 +2735,7 @@ pub(super) struct WaitUntilArgs {
     #[arg(help = "Seconds between checks", long, default_value_t = 0.25)]
     pub(super) interval: f64,
     #[arg(
-        help = "Once the condition holds, evaluate this Luau expression (or chunk) once in the same runner and return it as result, tables included",
+        help = "Once the condition holds or the wait ends unmet (readAt says so), evaluate this Luau expression (or chunk) once and return it as result, tables included",
         long,
         value_name = "LUAU",
         allow_hyphen_values = true
@@ -2744,11 +2744,13 @@ pub(super) struct WaitUntilArgs {
     #[arg(
         long,
         value_name = "FILE.png",
-        help = "Capture the selected client or Studio as soon as the condition holds; pass FILE.png only to keep it"
+        help = "Capture the selected client or Studio as soon as the condition holds or the wait ends unmet; pass FILE.png only to keep it"
     )]
     pub(super) shot: Option<Option<PathBuf>>,
-    /// Seconds this slice of a longer wait polls; the wait answers for the
-    /// whole itself.
+    /// Seconds a longer wait has run before this slice of it.
+    #[arg(skip)]
+    pub(super) waited: f64,
+    /// Seconds this slice of a longer wait polls.
     #[arg(skip)]
     pub(super) slice: Option<f64>,
 }

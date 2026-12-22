@@ -35,7 +35,7 @@ rbx inp -p 1 stick L 0,1 wait 500 stick L 0,0
 
 ## Choose a visible target
 
-`rbx ui --path Shop --depth 3 --include visibility,layout,canvas,overlaps,label` includes hidden and noninteractive objects, clipping, display order, grid dimensions, canvas and window sizes, and center overlaps. `--hierarchy` includes the full PlayerGui. Use `Shop.Row[2].Buy` for duplicate names or `Shop::Buy` for one visible control with that label. A failed path lists the resolved parent and nearby ordinal names.
+`rbx ui --path Shop --depth 3 --include visibility,layout,canvas,overlaps,label` includes hidden and noninteractive objects, clipping, display order, grid dimensions, canvas and window sizes, and center overlaps. `rbx ui --include screen` names the menu that is open, the button that closes it and a hidden HUD. `--hierarchy` includes the full PlayerGui. Use `Shop.Row[2].Buy` for duplicate names or `Shop::Buy` for one visible control with that label. A failed path lists the resolved parent and nearby ordinal names.
 
 `wait-for PATH [5s|300ms]` accepts explicit units. A bare number up to 60 is seconds (`5` and `5.0` both mean five seconds), a larger one is milliseconds, and the maximum is 60 seconds. `wait-any 'Menu.Play|Menu.Resume' 5s` returns the matched path. `wait-clickable Menu.Play 5s` also checks the hit test. `click-if-visible Popup::Close` reports absent and hidden targets in `skipped`, including duplicate matches that are all hidden. Multiple visible matches still need disambiguation. Label clicks wait for motion to settle. `rbx inp move Menu.Play click Menu.Play --failure-shot` captures failures. Coordinate clicks and moves include `hits` with the top GUI path, the hotbar slot a click selects, or false.
 

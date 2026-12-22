@@ -612,13 +612,7 @@ impl Server {
             if step.failed && steps.len() > 1 {
                 failures.push((index + 1).to_string());
             }
-            if arguments.images != Images::None
-                && last_capture.is_none_or(|last| last == index)
-                && (!step.failed
-                    || args
-                        .iter()
-                        .any(|a| a == "--failure-shot" || a.starts_with("--failure-shot=")))
-            {
+            if arguments.images != Images::None && last_capture.is_none_or(|last| last == index) {
                 images.extend(extract_step_images(
                     &args,
                     &step.text,

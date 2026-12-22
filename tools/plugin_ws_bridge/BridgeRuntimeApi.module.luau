@@ -40,6 +40,32 @@ local CORE_GUI_DISMISS_LABELS = {
 }
 -- How many clickable paths a refused click names.
 local CLICKABLE_PATH_LIMIT = 12
+local MENU_CLOSE_LABELS = { "x", "\u{D7}", "\u{2715}", "\u{2716}", "\u{274C}", "exit" }
+local BUTTON_WORDS = { "button", "btn", "image", "text", "icon" }
+local HUD_WORDS = { "gui", "frame", "screen", "main", "game", "player" }
+local ENGINE_NAMES = {
+	"SeatWeld",
+	"RightGrip",
+	"TouchInterest",
+	"ForceField",
+	"TouchGui",
+	"ProximityPrompts",
+	"HumanoidDescription",
+}
+local PLAYER_MOVES = {
+	"pivotto",
+	"moveto",
+	":move%(",
+	"cframe%s*=[^=]",
+	"%.position%s*=[^=]",
+	"primarypartcframe",
+	"loadcharacter",
+	"respawnlocation",
+	"requeststreamaround",
+	"replicationfocus",
+	"velocity",
+}
+local OUTSIDE_NAMES_SECONDS = 20
 local PREVIOUS_TEST_END_SECONDS = 5
 local runnerSequence = 0
 
@@ -1342,6 +1368,109 @@ end
 		return if text ~= "" then string.sub(text, 1, 80) else nil
 	end
 
+	local function bareName(instance, words): string
+		local name = string.gsub(string.lower(instance.Name), "%A", "")
+		for _, word in words do
+			name = string.gsub(name, word, "")
+		end
+		return name
+	end
+
+	local function closesMenu(button): boolean
+		local name = bareName(button, BUTTON_WORDS)
+		local label = string.match(string.lower(guiLabel(button) or ""), "^%s*(.-)%s*$")
+		if string.find(name, "close", 1, true) then
+			return true
+		end
+		for _, labels in { CORE_GUI_DISMISS_LABELS, MENU_CLOSE_LABELS } do
+			if table.find(labels, name) or table.find(labels, label) then
+				return true
+			end
+		end
+		return false
+	end
+
+	local function standsBeside(button, panel): boolean
+		local center = button.AbsolutePosition + button.AbsoluteSize / 2
+		local low = panel.AbsolutePosition - button.AbsoluteSize * 2
+		local high = panel.AbsolutePosition + panel.AbsoluteSize + button.AbsoluteSize * 2
+		return center.X >= low.X and center.Y >= low.Y and center.X <= high.X and center.Y <= high.Y
+	end
+
+	local function guiScreenNote(playerGui): string?
+		local insetX, insetY, screen = guiScreenArea()
+		local buttons, closers, hud, hudShown = {}, {}, nil, false
+		for _, object in playerGui:GetDescendants() do
+			if not object:IsA("GuiObject") and not object:IsA("ScreenGui") then
+				continue
+			end
+			if bareName(object, HUD_WORDS) == "hud" then
+				hud = hud or object
+				hudShown = hudShown or isEffectivelyVisible(object)
+			end
+			if
+				object:IsA("GuiButton")
+				and isEffectivelyVisible(object)
+				and guiCenterOnScreen(object, insetX, insetY, screen)
+			then
+				table.insert(if closesMenu(object) then closers else buttons, object)
+			end
+		end
+		local function reachable(candidates, scope, limit, panel): { string }
+			local paths = {}
+			for _, button in candidates do
+				if #paths == limit then
+					break
+				end
+				if
+					(button == scope or button:IsDescendantOf(scope))
+					and (panel == nil or standsBeside(button, panel))
+					and guiHitTest(button)
+				then
+					paths[#paths + 1] = guiOrdinalPath(playerGui, button)
+				end
+			end
+			return paths
+		end
+		local function openMenu(): string?
+			local covered
+			for _, hit in playerGui:GetGuiObjectsAtPosition(screen.X / 2 - insetX, screen.Y / 2 - insetY) do
+				local size = hit.AbsoluteSize
+				local share = math.min(size.X, screen.X) * math.min(size.Y, screen.Y) / (screen.X * screen.Y)
+				local pictured = (hit:IsA("ImageLabel") or hit:IsA("ImageButton"))
+					and hit.Image ~= ""
+					and hit.ImageTransparency < 1
+				if share < 0.05 or not isEffectivelyVisible(hit) then
+					continue
+				end
+				local inside = reachable(buttons, hit, 4)
+				local drawn = hit.BackgroundTransparency < 1 or pictured and (share < 0.9 or #inside > 0)
+				if not drawn then
+					continue
+				end
+				local scope = hit
+				while scope ~= playerGui do
+					local close = reachable(closers, scope, 1, hit)[1]
+					if close ~= nil then
+						return `{guiOrdinalPath(playerGui, scope)} is open; inp click {close} closes it`
+					end
+					scope = scope.Parent
+				end
+				if covered == nil and #inside > 0 then
+					covered = `{guiOrdinalPath(playerGui, hit)} is open; its buttons: {table.concat(inside, ", ")}`
+				elseif covered == nil and share > 0.9 and hit.BackgroundTransparency < 0.5 then
+					covered = `{guiOrdinalPath(playerGui, hit)} covers the screen`
+				end
+			end
+			return covered
+		end
+		local notes = { openMenu() }
+		if hud ~= nil and not hudShown then
+			notes[#notes + 1] = `{guiOrdinalPath(playerGui, hud)} is hidden`
+		end
+		return if #notes > 0 then table.concat(notes, "; ") else nil
+	end
+
 	function api.getGuiBounds(params)
 		local scope, label = string.match(tostring(params.path or ""), "^(.-)::(.+)$")
 		if label then
@@ -1751,7 +1880,14 @@ end
 				end
 			end
 		end
-		return { ok = true, items = items, count = #items, truncated = truncated }, instances
+		return {
+			ok = true,
+			items = items,
+			count = #items,
+			truncated = truncated,
+			screen = if wants("screen") then guiScreenNote(playerGui) else nil,
+		},
+			instances
 	end
 
 	function api.getGuiInventory(params)
@@ -1771,6 +1907,180 @@ end
 			node = matches[ordinal or 1]
 		end
 		return node
+	end
+
+	local function placeText()
+		local names, classes, spelled, moves, unread = {}, {}, {}, false, false
+		for _, service in game:GetChildren() do
+			local readable, class = pcall(function()
+				return service.ClassName
+			end)
+			if
+				not readable
+				or string.find(class, "Core") ~= nil
+				or string.find(class, "Roblox") ~= nil
+				or string.find(class, "Plugin") ~= nil
+			then
+				continue
+			end
+			for _, instance in service:GetDescendants() do
+				names[instance.Name] = instance
+				classes[instance.ClassName] = instance
+				for _, value in instance:GetAttributes() do
+					if type(value) == "string" then
+						spelled[value] = true
+					end
+				end
+				if instance:IsA("StringValue") then
+					spelled[instance.Value] = true
+				elseif instance:IsA("LuaSourceContainer") then
+					local source = string.lower(instance.Source)
+					spelled[source] = true
+					unread = unread or source == ""
+					if instance:FindFirstAncestor("PlayerModule") == nil then
+						for _, pattern in PLAYER_MOVES do
+							moves = moves or string.find(source, pattern) ~= nil
+						end
+					end
+				end
+			end
+		end
+		local lines = {}
+		for _, set in { names, spelled } do
+			for text in set do
+				lines[#lines + 1] = text
+			end
+		end
+		return {
+			names = names,
+			classes = classes,
+			moves = moves,
+			unread = unread and RunService:IsServer(),
+			text = string.lower(table.concat(lines, "\n")),
+		}
+	end
+
+	local function nameMayAppear(place, name, parent, seconds): boolean
+		local players = game:GetService("Players")
+		local function spells(text): boolean
+			return string.find(place.text, text, 1, true) ~= nil
+		end
+		if
+			place.unread
+			or place.names[name] ~= nil
+			or table.find(ENGINE_NAMES, name) ~= nil
+			or parent == players
+			or spells("loadasset")
+			or string.find(place.text, "require%s*%(%s*%d") ~= nil
+			or (seconds < OUTSIDE_NAMES_SECONDS and (spells("getasync") or spells("jsondecode")))
+		then
+			return true
+		end
+		local joined = players:GetPlayers()
+		for _, player in joined do
+			if player.Character == nil or player.Character == parent then
+				return true
+			end
+		end
+		if #joined == 0 then
+			return true
+		end
+		for _, instance in place.classes do
+			if pcall(function()
+				return instance[name]
+			end) then
+				local quoted = string.gsub(place.text, "getpropertychangedsignal%s*%b()", "")
+				return string.find(quoted, `["'\`]{string.lower(name)}["'\`]`) ~= nil
+			end
+		end
+		local words = string.gsub(string.gsub(name, "(%l)(%u)", "%1 %2"), "(%u)(%u%l)", "%1 %2")
+		for word in string.gmatch(words, "%a+") do
+			if not spells((string.gsub(string.lower(word), "(.)s$", "%1"))) then
+				return false
+			end
+		end
+		return true
+	end
+
+	local function missingOnClient(found)
+		local workspaceService = game:GetService("Workspace")
+		local path = found:GetFullName()
+		if found:IsA("PlayerGui") then
+			return `a client has only its own PlayerGui; wait with -p {found.Parent.Name}`, true
+		elseif
+			found:IsDescendantOf(game:GetService("ServerStorage"))
+			or found:IsDescendantOf(game:GetService("ServerScriptService"))
+		then
+			return `only the server has {path}`, true
+		end
+		local body = if found:IsA("PVInstance") then found else found:FindFirstAncestorWhichIsA("PVInstance")
+		local group, ancestor = body, body
+		while ancestor ~= nil and ancestor ~= workspaceService do
+			local mode = if ancestor:IsA("Model") then ancestor.ModelStreamingMode.Name else ""
+			if string.find(mode, "Persistent", 1, true) then
+				ancestor = nil
+				break
+			elseif mode == "Atomic" then
+				group = ancestor
+			end
+			ancestor = ancestor.Parent
+		end
+		if not workspaceService.StreamingEnabled or ancestor == nil or group == workspaceService then
+			return `{path} exists on the server but not on this client`, false
+		end
+		local center, size
+		if group:IsA("Model") then
+			center, size = group:GetBoundingBox()
+		else
+			center, size = group.CFrame, group.Size
+		end
+		local distance, standing = math.huge, true
+		for _, player in game:GetService("Players"):GetPlayers() do
+			local focus = player.ReplicationFocus or (player.Character and player.Character.PrimaryPart)
+			if focus == nil then
+				standing = false
+				continue
+			end
+			distance = math.min(distance, (focus.Position - center.Position).Magnitude - size.Magnitude / 2)
+			standing = standing and focus.AssemblyLinearVelocity.Magnitude < 1
+		end
+		local at = center.Position
+		return `{path} exists on the server but is not streamed in on this client; bring the player near it with rbx go --pos {math.round(at.X)},{math.round(at.Y)},{math.round(at.Z)} --tp, or read it on the server`,
+			standing and distance > workspaceService.StreamingTargetRadius and not placeText().moves
+	end
+
+	function api.explainMissing(params)
+		local name = params.name
+		local parent = game
+		for _, segment in string.split(params.parent, ".") do
+			local matches = if parent then sameNameChildren(parent, segment) else {}
+			parent = if #matches == 1 then matches[1] else nil
+		end
+		local found = if parent then parent:FindFirstChild(name) else nil
+		if found ~= nil then
+			if not params.client then
+				return { ok = true }
+			end
+			local reason, lasting = missingOnClient(found)
+			return { ok = true, found = true, reason = reason, lasting = lasting }
+		end
+		local place = placeText()
+		local children = {}
+		for _, child in if parent then parent:GetChildren() else {} do
+			if #children == 8 then
+				children[9] = "..."
+				break
+			end
+			children[#children + 1] = child.Name
+		end
+		return {
+			ok = true,
+			reason = if parent
+				then `{parent:GetFullName()} has {if #children > 0 then table.concat(children, ", ") else "nothing"}, no {name}`
+				else nil,
+			elsewhere = if place.names[name] then place.names[name]:GetFullName() else nil,
+			lasting = not nameMayAppear(place, name, parent, params.seconds),
+		}
 	end
 
 	local function imageReadiness(scope, seconds)
@@ -3162,7 +3472,7 @@ updateMouse()
 						assertOperationOwnership(operationGeneration)
 					until false
 					if not matched then
-						local visible = guiInventory({ limit = 6 })
+						local visible = guiInventory({ limit = 6, include = { "screen" } })
 						local alternatives = {}
 						for _, item in visible.items or {} do
 							table.insert(alternatives, item.p)
@@ -3170,7 +3480,7 @@ updateMouse()
 						local duration = if timeoutSeconds < 1 then `{math.round(timeoutSeconds * 1000)}ms` else `{timeoutSeconds}s`
 						return {
 							ok = false,
-							error = `Timed out after {duration} waiting for {path}: {lastRefusal}. Visible: {table.concat(alternatives, ", ")}. Run rbx ui`,
+							error = `Timed out after {duration} waiting for {path}: {lastRefusal}. {if visible.screen then `{visible.screen}. ` else ""}Visible: {table.concat(alternatives, ", ")}. Run rbx ui`,
 							failedStep = tonumber(action.step),
 						}
 					end
