@@ -371,7 +371,7 @@ pub(super) enum Commands {
     #[command(
         name = "docs",
         alias = "open-docs",
-        about = "Print a documentation topic"
+        about = "Print a Renium guide or Roblox's current documentation of an API or topic"
     )]
     Docs(workflows::DocsArgs),
     #[command(name = "dm", alias = "daemon", about = "Manage Renium daemons")]

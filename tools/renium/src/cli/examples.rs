@@ -72,7 +72,7 @@ pub(super) const COMMAND_EXAMPLES: &[(&str, &str)] = &[
     ),
     (
         "docs",
-        "Examples:\n  rbx docs sync\n  rbx docs playtest\n  rbx docs",
+        "Examples:\n  rbx docs sync\n  rbx docs Humanoid\n  rbx docs Humanoid.MoveTo\n  rbx docs UpdateAsync\n  rbx docs data stores retry\n  rbx docs",
     ),
     ("dm", "Examples:\n  rbx dm list"),
     ("so", "Examples:\n  rbx so Place.rbxl\n  rbx so 123:456"),

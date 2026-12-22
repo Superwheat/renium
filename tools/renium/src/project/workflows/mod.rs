@@ -115,9 +115,9 @@ pub struct DoctorArgs {
 #[derive(Args)]
 pub struct DocsArgs {
     #[arg(
-        help = "Guide name (sync, playtest, runtime, data, projects, ...) or a README heading; none prints the README"
+        help = "Renium guide (sync, playtest, runtime, data, ...) or README heading; a Roblox class, member, enum or datatype (Humanoid.MoveTo); or words to find in Roblox's creator guides (data stores retry); none prints the README"
     )]
-    pub topic: Option<String>,
+    pub topic: Vec<String>,
     #[arg(
         help = "Serve the text on a local HTTP port instead of printing it",
         long
@@ -839,12 +839,15 @@ fn project_marker_exists_from(start: &Path) -> bool {
 }
 
 pub fn run_docs(args: DocsArgs) -> Result<()> {
-    let text = docs_topic(args.topic.as_deref())?;
+    let topic = args.topic.join(" ");
+    let text = docs_topic(&topic, |topic| {
+        crate::cloud::docs::lookup(topic, &crate::cloud::docs::library()?)
+    })?;
     if !args.serve {
         return crate::emit_global_output(
             &json!({
                 "ok": true,
-                "topic": args.topic,
+                "topic": (!topic.is_empty()).then_some(&topic),
                 "text": text,
             }),
             &text,
@@ -2842,7 +2845,7 @@ fn agent_instruction_version(contents: &str) -> Option<&str> {
         .strip_suffix(AGENT_VERSION_SUFFIX)
 }
 
-fn embedded_guide_names() -> Vec<&'static str> {
+pub(crate) fn embedded_guide_names() -> Vec<&'static str> {
     EMBEDDED_AGENT_GUIDES
         .iter()
         .map(|(name, _)| name.trim_end_matches(".md"))
@@ -3257,10 +3260,11 @@ fn write_doctor_bundle(path: &Path, result: &Value, project_path: Option<&Path>)
     Ok(())
 }
 
-fn docs_topic(topic: Option<&str>) -> Result<String> {
-    let Some(topic) = topic.map(str::trim).filter(|topic| !topic.is_empty()) else {
+fn docs_topic(topic: &str, roblox: impl FnOnce(&str) -> Result<String>) -> Result<String> {
+    let topic = topic.trim();
+    if topic.is_empty() {
         return Ok(CLI_DOCS.to_string());
-    };
+    }
     let needle = topic.to_ascii_lowercase();
     let guide = format!("{}.md", needle.trim_end_matches(".md"));
     if let Some((_, contents)) = EMBEDDED_AGENT_GUIDES
@@ -3270,22 +3274,17 @@ fn docs_topic(topic: Option<&str>) -> Result<String> {
         return Ok((*contents).to_string());
     }
     let lines = CLI_DOCS.lines().collect::<Vec<_>>();
-    let start = lines
+    let roblox_class =
+        rbx_reflection_database::get().is_ok_and(|database| database.classes.contains_key(topic));
+    let Some(start) = lines
         .iter()
         .position(|line| {
-            line.starts_with('#')
-                && line
-                    .trim_start_matches('#')
-                    .trim()
-                    .to_ascii_lowercase()
-                    .contains(&needle)
+            line.starts_with('#') && line.to_ascii_lowercase().contains(&format!(" {needle}"))
         })
-        .with_context(|| {
-            format!(
-                "No documentation topic matches '{topic}'. Guides: {}; README sections match by heading",
-                embedded_guide_names().join(", ")
-            )
-        })?;
+        .filter(|_| !roblox_class)
+    else {
+        return roblox(topic);
+    };
     let level = lines[start].chars().take_while(|ch| *ch == '#').count();
     let end = lines
         .iter()
@@ -3883,6 +3882,18 @@ fn replace_file(source: &Path, target: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn docs_keep_the_renium_topics_and_ask_roblox_for_the_rest() {
+        let docs = |topic| docs_topic(topic, |topic| Ok(format!("Roblox: {topic}"))).unwrap();
+        assert!(docs("").starts_with("# Renium CLI"));
+        assert!(docs("sync").starts_with("# Sync"));
+        assert!(docs("live sync").starts_with("## Live Sync"));
+        assert!(docs("undo").starts_with("## Live Sync, manual sync, and undo"));
+        for topic in ["Model", "Focus", "Humanoid.MoveTo", "data stores retry"] {
+            assert_eq!(docs(topic), format!("Roblox: {topic}"));
+        }
+    }
 
     #[test]
     fn init_converts_a_rojo_project_in_place() -> Result<()> {

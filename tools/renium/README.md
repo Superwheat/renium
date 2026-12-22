@@ -6,7 +6,7 @@ Installation, benchmarks, and native helper details are in the [main README](../
 
 - `rbx` or `rbx --help` lists every command.
 - `rbx COMMAND --help` (or `rbx help COMMAND`) shows a command's options and examples.
-- `rbx docs [TOPIC]` prints this reference or any topic guide right in your terminal (`--serve` opens it over local HTTP).
+- `rbx docs [TOPIC]` prints this reference, any topic guide, or Roblox's current documentation of a class, member, enum or datatype (`rbx docs Humanoid.MoveTo`) or of a subject (`rbx docs data stores retry`) right in your terminal (`--serve` opens it over local HTTP). The first Roblox lookup of a day downloads that documentation (26 MB).
 
 ## Global options
 
