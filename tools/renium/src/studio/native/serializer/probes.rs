@@ -36,7 +36,7 @@ pub(crate) enum NativeOperation {
 }
 
 impl NativeOperation {
-    pub(crate) const ALL: [Self; 20] = [
+    pub(crate) const ALL: [Self; 21] = [
         Self::Snapshot,
         Self::Capture,
         Self::ServiceReader,

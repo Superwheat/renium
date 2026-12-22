@@ -15,7 +15,7 @@ use crate::system::LockRecover;
 use copy::{NumberKey, Object, ObjectKey, Real, Reply, Stores, Version};
 use http::{Answer, Request};
 
-const CLOSING_TIME: Duration = process_exit::STOP_TIMEOUT;
+const CLOSING_TIME: Duration = STOP_TIMEOUT;
 const REQUEST_REST: Duration = Duration::from_secs(5);
 const WATCH_INTERVAL: Duration = Duration::from_secs(2);
 const SHOWN_REFUSALS: usize = 20;
@@ -164,7 +164,7 @@ impl Drop for Hold {
 }
 
 impl Hold {
-    pub(super) fn confirm(&self, bridge: &BridgeServer, edit_runtime: &str) -> Result<()> {
+    pub(super) fn confirm(&self) -> Result<()> {
         let Some(session) = &self.0 else {
             return Ok(());
         };
@@ -178,7 +178,7 @@ impl Hold {
                 "A test process was not started, because its saves could not be kept separate: {reason}"
             );
         }
-        let mut processes = separate_play_processes(bridge, edit_runtime);
+        let mut processes = leftover_test_processes(session.pid);
         processes.push(session.pid);
         for pid in processes {
             anyhow::ensure!(
@@ -641,7 +641,7 @@ fn serve(stream: &TcpStream) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::{Read as _, Write as _};
+    use std::io::Write as _;
 
     fn sent(method: &str, path: &str, header: &str) -> Result<String> {
         let mut stream = TcpStream::connect(("127.0.0.1", server_port()?))?;

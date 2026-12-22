@@ -3783,7 +3783,7 @@ fn start_attempt(
         Ok(outcome)
     });
     #[cfg(windows)]
-    let launched = hold.confirm(bridge, &launch.edit_runtime_id).and(launched);
+    let launched = hold.confirm().and(launched);
     match launched {
         Ok(LaunchOutcome::Started(mut result)) => {
             remember_launch(&launch.edit_runtime_id, plan, saves);
