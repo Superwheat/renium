@@ -77,7 +77,9 @@ impl NativeOperation {
             Self::AudioGate => "audible output",
             Self::FpsUnlock => "Studio default frame rate pacing",
             Self::Input => "bridge input",
-            Self::Gamepad => "virtual gamepad unavailable; use keyboard and mouse input",
+            Self::Gamepad => {
+                "no virtual gamepad, keys Roblox binds itself or hotbar clicks; other keys and clicks work"
+            }
             Self::ViewportCapture => "bridge capture",
         }
     }

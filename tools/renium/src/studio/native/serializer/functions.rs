@@ -262,23 +262,23 @@ pub(super) fn post_input(url: &str, content_type: &str) -> Result<FunctionInput>
 }
 
 #[cfg(windows)]
-pub(super) fn gamepad_connection_input(connect: bool, device_id: i32) -> FunctionInput {
-    let mode = if connect { 6u32 } else { 7u32 };
+fn played_input(mode: u32, values: [i32; 3]) -> FunctionInput {
     let mut bytes = vec![0; 56];
     bytes[20..24].copy_from_slice(&mode.to_le_bytes());
-    bytes[32..36].copy_from_slice(&(device_id as u32).to_le_bytes());
+    for (index, value) in values.into_iter().enumerate() {
+        bytes[32 + index * 4..36 + index * 4].copy_from_slice(&value.to_le_bytes());
+    }
     FunctionInput { mode, bytes }
 }
 
 #[cfg(windows)]
+pub(super) fn gamepad_connection_input(connect: bool, device_id: i32) -> FunctionInput {
+    played_input(if connect { 6 } else { 7 }, [device_id, 0, 0])
+}
+
+#[cfg(windows)]
 pub(super) fn gamepad_button_input(device_id: i32, key_code: i32, pressed: bool) -> FunctionInput {
-    let mode = 8u32;
-    let mut bytes = vec![0; 56];
-    bytes[20..24].copy_from_slice(&mode.to_le_bytes());
-    bytes[32..36].copy_from_slice(&(device_id as u32).to_le_bytes());
-    bytes[36..40].copy_from_slice(&(key_code as u32).to_le_bytes());
-    bytes[40..44].copy_from_slice(&u32::from(pressed).to_le_bytes());
-    FunctionInput { mode, bytes }
+    played_input(8, [device_id, key_code, i32::from(pressed)])
 }
 
 #[cfg(windows)]
@@ -289,16 +289,22 @@ pub(super) fn gamepad_axis_input(
     y: f32,
     z: f32,
 ) -> FunctionInput {
-    let mode = 9u32;
-    let mut bytes = vec![0; 56];
-    bytes[20..24].copy_from_slice(&mode.to_le_bytes());
-    bytes[32..36].copy_from_slice(&(device_id as u32).to_le_bytes());
-    bytes[36..40].copy_from_slice(&(key_code as u32).to_le_bytes());
-    bytes[44..48].copy_from_slice(&12u32.to_le_bytes());
-    bytes.extend_from_slice(&x.to_le_bytes());
-    bytes.extend_from_slice(&y.to_le_bytes());
-    bytes.extend_from_slice(&z.to_le_bytes());
-    FunctionInput { mode, bytes }
+    let mut input = played_input(9, [device_id, key_code, 0]);
+    input.bytes[44..48].copy_from_slice(&12u32.to_le_bytes());
+    for axis in [x, y, z] {
+        input.bytes.extend_from_slice(&axis.to_le_bytes());
+    }
+    input
+}
+
+#[cfg(windows)]
+pub(super) fn key_input(key_code: i32, down: bool) -> FunctionInput {
+    played_input(12, [i32::from(down), key_code, 0])
+}
+
+#[cfg(windows)]
+pub(super) fn mouse_button_input(button: i32, x: i32, y: i32, down: bool) -> FunctionInput {
+    played_input(13, [x, y, button * 2 + i32::from(down)])
 }
 
 #[cfg(windows)]

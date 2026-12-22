@@ -1152,13 +1152,36 @@ def viewport_clicks(ctx: Context):
 
 
 def key_presses(ctx: Context):
-    """PLAY-085: inp key presses a key; Roblox refuses Escape and the CLI refuses non-keyboard key
-    codes."""
+    """PLAY-085: inp key presses a key, on Windows also those Roblox binds itself: 1 equips and unequips
+    the first tool and Escape opens and closes the Roblox menu; a click on the hotbar slot does as 1; the
+    CLI refuses non-keyboard key codes."""
     _play(ctx)
     try:
         key = ctx.rbx("inp", "-p", "1", "key", "Space", timeout=60)
         ctx.expect(key.get("actions") == 1 and key.get("inputMethod") == "virtual", f"inp key Space: {key.json}")
-        ctx.expect_in("Roblox keeps this key", ctx.rbx("inp", "-p", "1", "key", "Escape", ok=False, timeout=60).error, "inp key Escape")
+        if os.name == "nt":
+            ctx.rbx("l", "--server", "local tool = Instance.new('Tool') tool.Name = 'Probe' tool.RequiresHandle = false tool.Parent = game.Players:GetPlayers()[1].Backpack", timeout=60)
+
+            def becomes(expression, expected):
+                return _poll(ctx, lambda: ctx.rbx("lc", f"return {expression}", "1", timeout=60).get("results") == [expected], 5)
+
+            ctx.expect(becomes("game.Players.LocalPlayer.Backpack:FindFirstChild('Probe') ~= nil", True), "the tool did not reach the client")
+            size = ctx.rbx("lc", "local size = workspace.CurrentCamera.ViewportSize return {size.X, size.Y}", "1", timeout=60).get("results")[0]
+            slot = f"{int(size[0] / 2)},{int(size[1]) - 35}"
+            equipped = "game.Players.LocalPlayer.Character:FindFirstChild('Probe') ~= nil"
+            menu = "game:GetService('GuiService').MenuIsOpen"
+            for action, value, state in (("key", "1", equipped), ("click", slot, equipped), ("key", "Escape", menu)):
+                for expected in (True, False):
+                    sent = ctx.rbx("inp", "-p", "1", action, value, timeout=60)
+                    ctx.expect(becomes(state, expected), f"inp {action} {value}: {state} is not {expected}: {sent.json}")
+                    if action == "click":
+                        ctx.expect("CoreGui" in str(sent.pointer("/hits/0/path")) and not sent.get("throughSystemUi"), f"inp click {slot}: {sent.json}")
+            for name in ("Tab", "F7", "F9"):
+                held = ctx.rbx("inp", "-p", "1", "kd", name, timeout=60)
+                ctx.expect(held.get("heldKeys") == [name] and held.pointer(f"/keysObserved/{name}") is True, f"inp kd {name}: {held.json}")
+                ctx.expect(not ctx.rbx("inp", "-p", "1", "ku", name, timeout=60).get("heldKeys"), f"inp ku {name}")
+        else:
+            ctx.expect_in("Renium could not send Escape", ctx.rbx("inp", "-p", "1", "key", "Escape", ok=False, timeout=60).error, "inp key Escape")
         ctx.expect_in("Unsupported keyboard key", ctx.rbx("inp", "-p", "1", "key", "Gamepad1", ok=False, timeout=60).error, "inp key Gamepad1")
     finally:
         _stop(ctx)

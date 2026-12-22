@@ -1,4 +1,5 @@
-//! Virtual gamepad control through a Play client's reflected VirtualInputManager.
+//! Virtual gamepad, key and mouse button input through a Play client's
+//! reflected VirtualInputManager.
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -7,11 +8,36 @@ use serde_json::{Value, json};
 use super::*;
 use crate::studio::native::serializer::functions as native_functions;
 
-const CONNECT_RTTI: &str =
-    ".?AV?$BoundFuncDesc@VVirtualInputManager@RBX@@$$A6AXH@Z$0A@$00@Reflection@RBX@@";
-const BUTTON_RTTI: &str =
-    ".?AV?$BoundFuncDesc@VVirtualInputManager@RBX@@$$A6AXHW4KeyCode@2@H@Z$0A@$02@Reflection@RBX@@";
-const AXIS_RTTI: &str = ".?AV?$BoundFuncDesc@VVirtualInputManager@RBX@@$$A6AXHW4KeyCode@2@MMM@Z$0A@$04@Reflection@RBX@@";
+pub(super) struct Member {
+    name: &'static str,
+    pub(super) signature: &'static str,
+}
+
+const CONNECT: Member = Member {
+    name: "HandleGamepadConnect",
+    signature: ".?AV?$BoundFuncDesc@VVirtualInputManager@RBX@@$$A6AXH@Z$0A@$00@Reflection@RBX@@",
+};
+const DISCONNECT: Member = Member {
+    name: "HandleGamepadDisconnect",
+    signature: CONNECT.signature,
+};
+const BUTTON: Member = Member {
+    name: "HandleGamepadButtonInput",
+    signature: ".?AV?$BoundFuncDesc@VVirtualInputManager@RBX@@$$A6AXHW4KeyCode@2@H@Z$0A@$02@Reflection@RBX@@",
+};
+const AXIS: Member = Member {
+    name: "HandleGamepadAxisInput",
+    signature: ".?AV?$BoundFuncDesc@VVirtualInputManager@RBX@@$$A6AXHW4KeyCode@2@MMM@Z$0A@$04@Reflection@RBX@@",
+};
+pub(super) const KEY: Member = Member {
+    name: "SendKeyEvent",
+    signature: ".?AV?$BoundFuncDesc@VVirtualInputManager@RBX@@$$A6AX_NW4KeyCode@2@0V?$shared_ptr@VInstance@RBX@@@std@@@Z$0A@$03@Reflection@RBX@@",
+};
+pub(super) const MOUSE_BUTTON: Member = Member {
+    name: "SendMouseButtonEvent",
+    signature: ".?AV?$BoundFuncDesc@VVirtualInputManager@RBX@@$$A6AXHHH_NV?$shared_ptr@VInstance@RBX@@@std@@H@Z$0A@$05@Reflection@RBX@@",
+};
+const MEMBERS: [Member; 6] = [CONNECT, DISCONNECT, BUTTON, AXIS, KEY, MOUSE_BUTTON];
 
 // UserInputService maps deviceId -> UserInputType and assigns the first free
 // Gamepad1..Gamepad8 slot; 12345 sits outside Windows XInput's 0..3 ids.
@@ -56,6 +82,13 @@ pub(crate) enum GamepadAction {
     },
 }
 
+/// A key code, or a mouse button at a point of the client's window.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct NativeInput {
+    pub(crate) code: i32,
+    pub(crate) at: Option<(i32, i32)>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct GamepadStateReport {
     pub(crate) slot: String,
@@ -72,13 +105,7 @@ struct ReflectedBinding {
     function: usize,
 }
 
-#[derive(Clone, Copy)]
-struct GamepadBindings {
-    connect: ReflectedBinding,
-    disconnect: ReflectedBinding,
-    button: ReflectedBinding,
-    axis: ReflectedBinding,
-}
+type Bindings = HashMap<&'static str, Result<ReflectedBinding>>;
 
 struct PlayClientLookup<'a> {
     player_name: &'a str,
@@ -95,12 +122,13 @@ struct GamepadSession {
     parameters: Vec<u8>,
     entrypoint: usize,
     task_abi: u32,
-    bindings: GamepadBindings,
+    bindings: Bindings,
     connected: bool,
     slot: Option<String>,
     held_buttons: BTreeMap<&'static str, i32>,
     sticks: BTreeMap<&'static str, (i32, f32, f32)>,
     triggers: BTreeMap<&'static str, (i32, f32)>,
+    native_held: Vec<NativeInput>,
 }
 
 impl GamepadSession {
@@ -185,6 +213,118 @@ pub(crate) fn has_live_gamepad_session(pid: u32, runtime_id: &str) -> Option<Str
     session_is_live(&memory, session).then(|| slot_name.clone())
 }
 
+fn open_session<'a>(
+    slot: &'a mut SessionSlot,
+    memory: &ProcessMemory,
+    pid: u32,
+    init: &GamepadInitialState,
+) -> Result<&'a mut GamepadSession> {
+    if matches!(slot, SessionSlot::Closed) {
+        bail!("Play client session is closing");
+    }
+    let live = matches!(&*slot, SessionSlot::Active(session)
+        if session.pid == pid && session_is_live(memory, session));
+    if !live {
+        *slot = SessionSlot::Active(Box::new(discover_session(memory, pid, init)?));
+    }
+    let SessionSlot::Active(session) = slot else {
+        bail!("Play client session is closing");
+    };
+    memory.authorize(NativeOperation::Gamepad, &session.auth_key())?;
+    Ok(session)
+}
+
+pub(crate) fn open_native_input(
+    pid: u32,
+    runtime_id: &str,
+    init: &GamepadInitialState,
+) -> Result<()> {
+    let slot = slot_for_runtime(runtime_id);
+    let mut guard = slot.lock_recover();
+    let memory = ProcessMemory::open(pid)?;
+    open_session(&mut guard, &memory, pid, init)?;
+    Ok(())
+}
+
+/// Presses or releases a key or mouse button without the checks of
+/// VirtualInput. Returns false while the client has no open session.
+pub(crate) fn send_native_input(
+    pid: u32,
+    runtime_id: &str,
+    input: NativeInput,
+    down: bool,
+) -> Result<bool> {
+    let slot = slot_for_runtime(runtime_id);
+    let mut guard = slot.lock_recover();
+    let SessionSlot::Active(session) = &mut *guard else {
+        return Ok(false);
+    };
+    let memory = ProcessMemory::open(pid)?;
+    if session.pid != pid || !session_is_live(&memory, session) {
+        return Ok(false);
+    }
+    memory.authorize(NativeOperation::Gamepad, &session.auth_key())?;
+    play_native(&memory, session, input, down, HELPER_TIMEOUT_MS)?;
+    Ok(true)
+}
+
+fn play_native(
+    memory: &ProcessMemory,
+    session: &mut GamepadSession,
+    input: NativeInput,
+    down: bool,
+    timeout_ms: u32,
+) -> Result<()> {
+    if down {
+        session.native_held.push(input);
+    }
+    let (member, request) = match input.at {
+        None => (KEY, native_functions::key_input(input.code, down)),
+        Some((x, y)) => (
+            MOUSE_BUTTON,
+            native_functions::mouse_button_input(input.code, x, y, down),
+        ),
+    };
+    invoke_reflected(memory, session, member, request, timeout_ms)?;
+    if !down {
+        session
+            .native_held
+            .retain(|held| held.code != input.code || held.at.is_some() != input.at.is_some());
+    }
+    Ok(())
+}
+
+/// Lets go of every key and mouse button `send_native_input` still holds.
+pub(crate) fn release_native_inputs(runtime_id: &str) {
+    let slot = {
+        let map = sessions().lock_recover();
+        map.get(runtime_id).cloned()
+    };
+    let Some(slot) = slot else {
+        return;
+    };
+    let mut guard = slot.lock_recover();
+    let SessionSlot::Active(session) = &mut *guard else {
+        return;
+    };
+    if session.native_held.is_empty() {
+        return;
+    }
+    let Ok(memory) = ProcessMemory::open(session.pid) else {
+        return;
+    };
+    if !session_is_live(&memory, session)
+        || memory
+            .authorize(NativeOperation::Gamepad, &session.auth_key())
+            .is_err()
+    {
+        return;
+    }
+    for input in session.native_held.clone() {
+        let _ = play_native(&memory, session, input, false, RELEASE_TIMEOUT_MS);
+    }
+}
+
 pub(crate) fn connect_gamepad_session(
     pid: u32,
     runtime_id: &str,
@@ -192,41 +332,33 @@ pub(crate) fn connect_gamepad_session(
 ) -> Result<GamepadSessionReady> {
     let slot = slot_for_runtime(runtime_id);
     let mut guard = slot.lock_recover();
-    if matches!(*guard, SessionSlot::Closed) {
-        bail!("Play client session is closing");
-    }
-
     let memory = ProcessMemory::open(pid)?;
-    if let SessionSlot::Active(session) = &*guard
-        && session.pid == pid
-        && session.connected
-        && session_is_live(&memory, session)
+    let session = open_session(&mut guard, &memory, pid, init)?;
+    if session.connected
         && let Some(slot_name) = session.slot.clone()
     {
-        memory.authorize(NativeOperation::Gamepad, &session.auth_key())?;
         return Ok(GamepadSessionReady::Connected(slot_name));
     }
-
-    let auth_key = format!("player:{}:{}", init.player_name, init.nonce);
-    memory.authorize(NativeOperation::Gamepad, &auth_key)?;
-    let mut session = discover_session(&memory, pid, init)?;
-    let connect_binding = session.bindings.connect;
     let input = native_functions::gamepad_connection_input(true, VIRTUAL_DEVICE_ID);
-    invoke_reflected(
-        &memory,
-        &mut session,
-        connect_binding,
-        input,
-        HELPER_TIMEOUT_MS,
-    )
-    .context("Failed to connect virtual gamepad")?;
+    invoke_reflected(&memory, session, CONNECT, input, HELPER_TIMEOUT_MS)
+        .context("Failed to connect virtual gamepad")?;
     session.connected = true;
-    let ready = match session.slot.clone() {
+    session.slot = init.existing_slot.clone();
+    session.held_buttons = init.held_buttons.iter().copied().collect();
+    session.sticks = init
+        .sticks
+        .iter()
+        .map(|&(name, code, x, y)| (name, (code, x, y)))
+        .collect();
+    session.triggers = init
+        .triggers
+        .iter()
+        .map(|&(name, code, value)| (name, (code, value)))
+        .collect();
+    Ok(match session.slot.clone() {
         Some(slot_name) => GamepadSessionReady::Connected(slot_name),
         None => GamepadSessionReady::NeedsSlotDetection,
-    };
-    *guard = SessionSlot::Active(Box::new(session));
-    Ok(ready)
+    })
 }
 
 pub(crate) fn set_gamepad_slot(pid: u32, runtime_id: &str, slot_name: String) {
@@ -262,13 +394,9 @@ pub(crate) fn set_gamepad_connected(pid: u32, runtime_id: &str, connected: bool)
         "Virtual gamepad session expired before reconnecting"
     );
     memory.authorize(NativeOperation::Gamepad, &session.auth_key())?;
-    let binding = if connected {
-        session.bindings.connect
-    } else {
-        session.bindings.disconnect
-    };
+    let member = if connected { CONNECT } else { DISCONNECT };
     let input = native_functions::gamepad_connection_input(connected, VIRTUAL_DEVICE_ID);
-    invoke_reflected(&memory, session, binding, input, HELPER_TIMEOUT_MS)?;
+    invoke_reflected(&memory, session, member, input, HELPER_TIMEOUT_MS)?;
     session.connected = connected;
     if !connected {
         session.slot = None;
@@ -323,7 +451,6 @@ fn apply_gamepad_action(
     session: &mut GamepadSession,
     action: GamepadAction,
 ) -> Result<()> {
-    let bindings = session.bindings;
     match action {
         GamepadAction::Button {
             name,
@@ -332,7 +459,7 @@ fn apply_gamepad_action(
         } => {
             let input =
                 native_functions::gamepad_button_input(VIRTUAL_DEVICE_ID, key_code, pressed);
-            invoke_reflected(memory, session, bindings.button, input, HELPER_TIMEOUT_MS)?;
+            invoke_reflected(memory, session, BUTTON, input, HELPER_TIMEOUT_MS)?;
             if pressed {
                 session.held_buttons.insert(name, key_code);
             } else {
@@ -347,7 +474,7 @@ fn apply_gamepad_action(
         } => {
             let input =
                 native_functions::gamepad_axis_input(VIRTUAL_DEVICE_ID, key_code, x, y, 0.0);
-            invoke_reflected(memory, session, bindings.axis, input, HELPER_TIMEOUT_MS)?;
+            invoke_reflected(memory, session, AXIS, input, HELPER_TIMEOUT_MS)?;
             if x == 0.0 && y == 0.0 {
                 session.sticks.remove(name);
             } else {
@@ -361,7 +488,7 @@ fn apply_gamepad_action(
         } => {
             let input =
                 native_functions::gamepad_axis_input(VIRTUAL_DEVICE_ID, key_code, 0.0, 0.0, value);
-            invoke_reflected(memory, session, bindings.axis, input, HELPER_TIMEOUT_MS)?;
+            invoke_reflected(memory, session, AXIS, input, HELPER_TIMEOUT_MS)?;
             if value == 0.0 {
                 session.triggers.remove(name);
             } else {
@@ -407,7 +534,6 @@ pub(crate) fn release_gamepad_inputs(pid: u32, runtime_id: &str) -> bool {
 }
 
 fn release_tracked_inputs(memory: &ProcessMemory, session: &mut GamepadSession) {
-    let bindings = session.bindings;
     let buttons: Vec<(&'static str, i32)> = session
         .held_buttons
         .iter()
@@ -415,7 +541,7 @@ fn release_tracked_inputs(memory: &ProcessMemory, session: &mut GamepadSession) 
         .collect();
     for (name, key_code) in buttons {
         let input = native_functions::gamepad_button_input(VIRTUAL_DEVICE_ID, key_code, false);
-        if invoke_reflected(memory, session, bindings.button, input, RELEASE_TIMEOUT_MS).is_err() {
+        if invoke_reflected(memory, session, BUTTON, input, RELEASE_TIMEOUT_MS).is_err() {
             return;
         }
         session.held_buttons.remove(name);
@@ -428,7 +554,7 @@ fn release_tracked_inputs(memory: &ProcessMemory, session: &mut GamepadSession) 
     for (name, key_code) in sticks {
         let input =
             native_functions::gamepad_axis_input(VIRTUAL_DEVICE_ID, key_code, 0.0, 0.0, 0.0);
-        if invoke_reflected(memory, session, bindings.axis, input, RELEASE_TIMEOUT_MS).is_err() {
+        if invoke_reflected(memory, session, AXIS, input, RELEASE_TIMEOUT_MS).is_err() {
             return;
         }
         session.sticks.remove(name);
@@ -441,7 +567,7 @@ fn release_tracked_inputs(memory: &ProcessMemory, session: &mut GamepadSession) 
     for (name, key_code) in triggers {
         let input =
             native_functions::gamepad_axis_input(VIRTUAL_DEVICE_ID, key_code, 0.0, 0.0, 0.0);
-        if invoke_reflected(memory, session, bindings.axis, input, RELEASE_TIMEOUT_MS).is_err() {
+        if invoke_reflected(memory, session, AXIS, input, RELEASE_TIMEOUT_MS).is_err() {
             return;
         }
         session.triggers.remove(name);
@@ -479,15 +605,8 @@ fn cleanup_session(session: &mut GamepadSession) {
     {
         return;
     }
-    let disconnect_binding = session.bindings.disconnect;
     let input = native_functions::gamepad_connection_input(false, VIRTUAL_DEVICE_ID);
-    let _ = invoke_reflected(
-        &memory,
-        session,
-        disconnect_binding,
-        input,
-        CLEANUP_TIMEOUT_MS,
-    );
+    let _ = invoke_reflected(&memory, session, DISCONNECT, input, CLEANUP_TIMEOUT_MS);
     session.connected = false;
     session.held_buttons.clear();
     session.sticks.clear();
@@ -527,7 +646,15 @@ pub(super) fn probe(
     };
     let vim = find_virtual_input_manager(memory, &model)
         .context("VirtualInputManager is not initialized in this DataModel")?;
-    let bindings = resolve_gamepad_bindings(memory, studio, &layout, &model, vim.instance)?;
+    let mut functions = serde_json::Map::new();
+    if !title.starts_with("player:") {
+        for (name, binding) in resolve_bindings(memory, studio, &layout, &model, vim.instance) {
+            functions.insert(
+                name.to_owned(),
+                json!(binding?.function.wrapping_sub(studio.base)),
+            );
+        }
+    }
     let task_context = data_model_task_context(memory, studio, &layout, &model)?;
     properties::verified_code(
         memory,
@@ -544,12 +671,7 @@ pub(super) fn probe(
         "taskContext": task_context,
         "submitTaskRva": layout.submit_task,
         "taskContinuationAbi": task_abi,
-        "bindings": {
-            "connect": bindings.connect.function.wrapping_sub(studio.base),
-            "disconnect": bindings.disconnect.function.wrapping_sub(studio.base),
-            "button": bindings.button.function.wrapping_sub(studio.base),
-            "axis": bindings.axis.function.wrapping_sub(studio.base),
-        },
+        "bindings": functions,
     }))
 }
 
@@ -654,6 +776,10 @@ fn discover_session(
     pid: u32,
     init: &GamepadInitialState,
 ) -> Result<GamepadSession> {
+    memory.authorize(
+        NativeOperation::Gamepad,
+        &format!("player:{}:{}", init.player_name, init.nonce),
+    )?;
     let loaded = modules(pid)?;
     let studio = loaded
         .iter()
@@ -669,12 +795,12 @@ fn discover_session(
     };
     let model = find_play_client_data_model(memory, studio, &layout, &lookup)?;
     let vim = find_virtual_input_manager(memory, &model)?;
-    let bindings = resolve_gamepad_bindings(memory, studio, &layout, &model, vim.instance)?;
+    let bindings = resolve_bindings(memory, studio, &layout, &model, vim.instance);
     let task_context = data_model_task_context(memory, studio, &layout, &model)?;
     let task_abi = memory
         .task_abi
         .get()
-        .context("Native gamepad task continuation ABI was not authorized")?;
+        .context("Native input task continuation ABI was not authorized")?;
 
     let helper = ensure_helper_loaded_with_timeout(pid, memory, &loaded, HELPER_TIMEOUT_MS)?;
     let entrypoint = helper.export("ReniumReadProperty")?;
@@ -688,18 +814,6 @@ fn discover_session(
         entrypoint,
     )?;
 
-    let held_buttons = init.held_buttons.iter().copied().collect();
-    let sticks = init
-        .sticks
-        .iter()
-        .map(|&(name, code, x, y)| (name, (code, x, y)))
-        .collect();
-    let triggers = init
-        .triggers
-        .iter()
-        .map(|&(name, code, value)| (name, (code, value)))
-        .collect();
-
     Ok(GamepadSession {
         pid,
         outer: model.outer,
@@ -711,10 +825,11 @@ fn discover_session(
         task_abi,
         bindings,
         connected: false,
-        slot: init.existing_slot.clone(),
-        held_buttons,
-        sticks,
-        triggers,
+        slot: None,
+        held_buttons: BTreeMap::new(),
+        sticks: BTreeMap::new(),
+        triggers: BTreeMap::new(),
+        native_held: Vec::new(),
     })
 }
 
@@ -794,133 +909,42 @@ fn find_virtual_input_manager(
     Ok(matches[0])
 }
 
-fn find_class_member_descriptors(
-    memory: &ProcessMemory,
-    instance: usize,
-    layout: InstanceLayout,
-    wanted: &[&'static str],
-) -> Result<HashMap<&'static str, usize>> {
-    let class_descriptor = memory.read_u64(instance + layout.class_descriptor)? as usize;
-    let class_bytes = memory.read_vec(class_descriptor, 0x218)?;
-    let mut matches: HashMap<&'static str, HashSet<usize>> = HashMap::new();
-    for offset in (0..=0x200usize).step_by(8) {
-        let entries = read_u64(&class_bytes, offset)? as usize;
-        let count = read_u64(&class_bytes, offset + 8)? as usize;
-        let capacity = read_u64(&class_bytes, offset + 16)? as usize;
-        if count == 0
-            || count > 512
-            || capacity < count
-            || capacity > 1024
-            || !likely_pointer(entries)
-        {
-            continue;
-        }
-        let Ok(members) = memory.read_vec(entries, count * 16) else {
-            continue;
-        };
-        for index in 0..count {
-            let member = read_u64(&members, index * 16)? as usize;
-            if !likely_pointer(member) {
-                continue;
-            }
-            let Ok(name_object) = memory.read_u64(member + 8).map(|value| value as usize) else {
-                continue;
-            };
-            let Some(name) = read_msvc_string(memory, name_object) else {
-                continue;
-            };
-            for &target in wanted {
-                if name == target {
-                    matches.entry(target).or_default().insert(member);
-                }
-            }
-        }
-    }
-    let mut resolved = HashMap::with_capacity(wanted.len());
-    for &target in wanted {
-        let set = matches.remove(target).unwrap_or_default();
-        anyhow::ensure!(
-            set.len() == 1,
-            "Virtual gamepad is not supported on this Studio version: VirtualInputManager.{target} resolved to {} descriptors",
-            set.len()
-        );
-        resolved.insert(target, set.into_iter().next().unwrap());
-    }
-    Ok(resolved)
-}
-
-fn resolve_gamepad_bindings(
+fn resolve_bindings(
     memory: &ProcessMemory,
     studio: &ModuleEntry,
     layout: &PackageLayout,
     model: &ActiveDataModel,
     vim_instance: usize,
-) -> Result<GamepadBindings> {
-    let descriptors = find_class_member_descriptors(
-        memory,
-        vim_instance,
-        model.layout,
-        &[
-            "HandleGamepadConnect",
-            "HandleGamepadDisconnect",
-            "HandleGamepadButtonInput",
-            "HandleGamepadAxisInput",
-        ],
-    )?;
-    Ok(GamepadBindings {
-        connect: verify_member_binding(
-            memory,
-            studio,
-            layout,
-            descriptors["HandleGamepadConnect"],
-            "HandleGamepadConnect",
-            CONNECT_RTTI,
-        )?,
-        disconnect: verify_member_binding(
-            memory,
-            studio,
-            layout,
-            descriptors["HandleGamepadDisconnect"],
-            "HandleGamepadDisconnect",
-            CONNECT_RTTI,
-        )?,
-        button: verify_member_binding(
-            memory,
-            studio,
-            layout,
-            descriptors["HandleGamepadButtonInput"],
-            "HandleGamepadButtonInput",
-            BUTTON_RTTI,
-        )?,
-        axis: verify_member_binding(
-            memory,
-            studio,
-            layout,
-            descriptors["HandleGamepadAxisInput"],
-            "HandleGamepadAxisInput",
-            AXIS_RTTI,
-        )?,
-    })
+) -> Bindings {
+    MEMBERS
+        .iter()
+        .map(|member| {
+            let binding = resolve_binding(memory, studio, layout, model, vim_instance, member)
+                .with_context(|| {
+                    format!(
+                        "VirtualInputManager.{} cannot be called on this Studio version",
+                        member.name
+                    )
+                });
+            (member.name, binding)
+        })
+        .collect()
 }
 
-fn verify_member_binding(
+fn resolve_binding(
     memory: &ProcessMemory,
     studio: &ModuleEntry,
     layout: &PackageLayout,
-    descriptor: usize,
-    member_name: &str,
-    expected_rtti: &str,
+    model: &ActiveDataModel,
+    vim_instance: usize,
+    member: &Member,
 ) -> Result<ReflectedBinding> {
-    let signature = read_rtti_type(memory, descriptor, studio.base, studio.size).with_context(
-        || {
-            format!(
-                "Virtual gamepad is not supported on this Studio version: VirtualInputManager.{member_name} has no RTTI"
-            )
-        },
-    )?;
+    let descriptor = find_class_member_descriptor(memory, vim_instance, model.layout, member.name)?;
+    let signature =
+        read_rtti_type(memory, descriptor, studio.base, studio.size).context("it has no RTTI")?;
     anyhow::ensure!(
-        matches_bound_func_rtti(&signature, expected_rtti),
-        "Virtual gamepad is not supported on this Studio version: VirtualInputManager.{member_name} signature mismatch ({signature})"
+        matches_bound_func_rtti(&signature, member.signature),
+        "its signature changed to {signature}"
     );
     let table = memory.read_u64(descriptor)? as usize;
     let locator = memory.read_u64(table - 8)? as usize;
@@ -930,16 +954,10 @@ fn verify_member_binding(
                 .base
                 .checked_add(memory.read_u32(locator + 20)? as usize)
                 == Some(locator),
-        "Virtual gamepad is not supported on this Studio version: VirtualInputManager.{member_name} is not a complete reflection descriptor"
+        "it is not a complete reflection descriptor"
     );
-    let (field, function) =
-        properties::function_binding(memory, studio, layout, descriptor, table).with_context(
-            || {
-                format!(
-                    "Virtual gamepad is not supported on this Studio version: VirtualInputManager.{member_name} dispatch binding could not be verified"
-                )
-            },
-        )?;
+    let (field, function) = properties::function_binding(memory, studio, layout, descriptor, table)
+        .context("its dispatch binding could not be verified")?;
     Ok(ReflectedBinding {
         descriptor,
         table,
@@ -951,10 +969,14 @@ fn verify_member_binding(
 fn invoke_reflected(
     memory: &ProcessMemory,
     session: &mut GamepadSession,
-    binding: ReflectedBinding,
+    member: Member,
     mut input: native_functions::FunctionInput,
     timeout_ms: u32,
 ) -> Result<()> {
+    let binding = match &session.bindings[member.name] {
+        Ok(binding) => *binding,
+        Err(error) => bail!("{error:#}"),
+    };
     input.bytes[..8].copy_from_slice(&(binding.descriptor as u64).to_le_bytes());
     input.bytes[8..16].copy_from_slice(&(binding.table as u64).to_le_bytes());
     input.bytes[16..20].copy_from_slice(&(binding.field as u32).to_le_bytes());
@@ -1227,5 +1249,57 @@ mod tests {
         disconnect_gamepad_runtimes(std::slice::from_ref(&active_id));
         assert!(matches!(*slot_active.lock_recover(), SessionSlot::Closed));
         assert!(!sessions().lock_recover().contains_key(&active_id));
+    }
+
+    #[test]
+    #[ignore = "set RENIUM_STUDIO_EXES to inspect installed Studio executables"]
+    fn installed_studio_has_every_input_function_and_refusal() -> Result<()> {
+        for path in std::env::var("RENIUM_STUDIO_EXES")?.split(';') {
+            let mapped = ImageView::open(Path::new(path))?;
+            let bytes = mapped.bytes();
+            for member in MEMBERS {
+                let prefix = &member.signature[..member.signature.rfind("$0").context("arity")?];
+                assert!(
+                    memmem::find_iter(bytes, prefix.as_bytes()).any(|start| {
+                        let end = start + memmem::find(&bytes[start..], b"\0").unwrap_or(0);
+                        std::str::from_utf8(&bytes[start..end])
+                            .is_ok_and(|actual| matches_bound_func_rtti(actual, member.signature))
+                    }),
+                    "{path}: VirtualInputManager.{}",
+                    member.name
+                );
+            }
+            assert!(
+                memmem::find(bytes, b"VirtualInput::SendKey: CoreGUI has keyboard focus.")
+                    .is_some(),
+                "{path}: the refusal of keys while CoreGui has keyboard focus"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn played_inputs_carry_the_helper_s_arguments() {
+        let words = |input: native_functions::FunctionInput| {
+            assert_eq!(input.bytes.len(), 56);
+            [20, 32, 36, 40, 44, 48, 52]
+                .map(|at| i32::from_le_bytes(input.bytes[at..at + 4].try_into().unwrap()))
+        };
+        assert_eq!(
+            words(native_functions::key_input(49, true)),
+            [12, 1, 49, 0, 0, 0, 0]
+        );
+        assert_eq!(
+            words(native_functions::key_input(27, false)),
+            [12, 0, 27, 0, 0, 0, 0]
+        );
+        assert_eq!(
+            words(native_functions::mouse_button_input(1, 600, -4, true)),
+            [13, 600, -4, 3, 0, 0, 0]
+        );
+        assert_eq!(
+            words(native_functions::gamepad_button_input(12345, 1002, true)),
+            [8, 12345, 1002, 1, 0, 0, 0]
+        );
     }
 }

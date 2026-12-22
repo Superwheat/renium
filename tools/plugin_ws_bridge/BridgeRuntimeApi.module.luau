@@ -589,19 +589,28 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 	local sharedHeldKeys = {}
 	local sharedHeldButtons = {}
 	local sharedPointerPosition = nil
+	local hotbarPaths = {}
 
+	-- What the daemon pressed itself stays listed while the engine refuses its
+	-- release here.
 	local function releaseSharedInput()
-		if sharedVirtualInput ~= nil then
-			for keyCode in pairs(sharedHeldKeys) do
-				pcall(sharedVirtualInput.SendKey, sharedVirtualInput, false, keyCode, false)
-			end
-			for _, held in pairs(sharedHeldButtons) do
-				local position = sharedPointerPosition or held.position
-				pcall(sharedVirtualInput.SendMouseButton, sharedVirtualInput, position, held.button, false, 0)
+		if sharedVirtualInput == nil then
+			return
+		end
+		for keyCode, held in pairs(sharedHeldKeys) do
+			local released = pcall(sharedVirtualInput.SendKey, sharedVirtualInput, false, keyCode, false)
+			if released or held ~= "native" then
+				sharedHeldKeys[keyCode] = nil
 			end
 		end
-		table.clear(sharedHeldKeys)
-		table.clear(sharedHeldButtons)
+		for name, held in pairs(sharedHeldButtons) do
+			local position = sharedPointerPosition or held.position
+			local released =
+				pcall(sharedVirtualInput.SendMouseButton, sharedVirtualInput, position, held.button, false, 0)
+			if released or not held.slot then
+				sharedHeldButtons[name] = nil
+			end
+		end
 	end
 
 	local function assertOperationOwnership(operationGeneration, sessionGeneration, requestThread)
@@ -2079,7 +2088,7 @@ updateMouse()
 		end
 	end
 
-	local gamepadProfile
+	local gamepadProfile, pausedProfile
 	function api.sendVirtualInput(params)
 		local operationGeneration = cancellationGeneration
 		assertOperationOwnership(operationGeneration)
@@ -2186,6 +2195,7 @@ updateMouse()
 				pcall(StarterGui.SetCoreGuiEnabled, StarterGui, coreGuiType, enabled)
 			end
 			coreGuiStates = nil
+			task.wait()
 		end
 		local CoreGui = game:GetService("CoreGui")
 		local hiddenSystemUi = {}
@@ -2335,17 +2345,30 @@ updateMouse()
 			local text = tostring(message)
 			if string.find(text, "CoreGUI has keyboard focus", 1, true) then
 				return text .. " A Roblox prompt or menu holds the keyboard; `inp dismiss` answers or hides it."
-			elseif string.find(text, "permanently bound to a CoreGUI core action", 1, true) then
-				return text .. " Roblox keeps this key for its own menu; `inp dismiss` closes Roblox prompts."
 			end
 			return text
 		end
-		local function sendKey(down, keyCode, repeated)
-			local okSend, sendError = pcall(virtualInput.SendKey, virtualInput, down, keyCode, repeated)
-			if not okSend then
-				error(keyboardRefusal(sendError), 0)
+		-- A repeated key that is not a text-editing key fails after the
+		-- engine's CoreGui keyboard-focus check, so the probe never reaches the game.
+		local function keyboardProbe(): string
+			local _, probeError = pcall(virtualInput.SendKey, virtualInput, false, Enum.KeyCode.F15, true)
+			return tostring(probeError)
+		end
+		-- Returns false, with nothing sent, for a key the daemon has to send:
+		-- the engine refuses it here while it takes other keys, or it opens and
+		-- closes the Roblox menu, or it lets go of a key under that menu.
+		local function sendKey(down, keyCode, sent): boolean
+			if not sent then
+				restoreCoreGui()
+				local okSend, sendError = pcall(virtualInput.SendKey, virtualInput, down, keyCode, false)
+				if not okSend then
+					if down and keyCode ~= Enum.KeyCode.Escape and tostring(sendError) == keyboardProbe() then
+						error(keyboardRefusal(sendError), 0)
+					end
+					return false
+				end
 			end
-			heldKeys[keyCode] = if down then true else nil
+			heldKeys[keyCode] = if not down then nil elseif sent then "native" else true
 			-- The game takes a key on its next input step, which a busy client
 			-- reaches some frames later.
 			local deadline = os.clock() + KEY_OBSERVE_SECONDS
@@ -2357,11 +2380,18 @@ updateMouse()
 			if pressed ~= nil then
 				keysObserved[keyCode.Name] = pressed == down
 			end
+			return true
 		end
-		local function sendMouseButton(position, button, down, repeatCount)
+		local function isPressed(button): boolean
+			local okRead, state = pcall(UserInputService.IsMouseButtonPressed, UserInputService, button)
+			return okRead and state == true
+		end
+		-- Returns false, with nothing sent, for a click on the hotbar's `slot`,
+		-- which the daemon has to send.
+		local function sendMouseButton(position, button, down, repeatCount, slot): boolean
 			local held = heldButtons[button.Name] ~= nil
 			if not down and not held then
-				return
+				return true
 			end
 			if down and held then
 				sendMouseButton(position, button, false, 0)
@@ -2370,20 +2400,19 @@ updateMouse()
 			local heldOutside = `The {name} mouse button is already down in this window and Renium does not hold it (a person's mouse?); release it and send the action again.`
 			awaitPointerFrame()
 			if down then
-				local function pressed()
-					local okRead, state = pcall(UserInputService.IsMouseButtonPressed, UserInputService, button)
-					return okRead and state == true
-				end
 				local deadline = os.clock() + KEY_OBSERVE_SECONDS
 				local frames = 0
-				while pressed() and (os.clock() < deadline or frames < RELEASE_OBSERVE_FRAMES) do
+				while isPressed(button) and (os.clock() < deadline or frames < RELEASE_OBSERVE_FRAMES) do
 					RunService.Heartbeat:Wait()
 					assertOperationOwnership(operationGeneration)
 					frames += 1
 				end
-				if pressed() then
+				if isPressed(button) then
 					error(heldOutside, 0)
 				end
+			end
+			if slot then
+				return false
 			end
 			local okSend, sendError = pcall(sendPointer, position, function()
 				virtualInput:SendMouseButton(position, button, down, repeatCount)
@@ -2396,6 +2425,7 @@ updateMouse()
 			end
 			heldButtons[button.Name] = if down then { button = button, position = position } else nil
 			sharedPointerPosition = position
+			return true
 		end
 		local function releaseHeldInput()
 			for _, held in table.clone(heldButtons) do
@@ -2584,17 +2614,47 @@ updateMouse()
 			)
 			return not okProbe and string.find(tostring(probeError), "hits CoreGUI", 1, true) ~= nil
 		end
-		-- A repeated key that is not a text-editing key fails after the
-		-- engine's CoreGui keyboard-focus check, so the probe never reaches the game.
-		local function coreGuiHoldsKeyboard(): boolean
-			local okProbe, probeError = pcall(virtualInput.SendKey, virtualInput, false, Enum.KeyCode.F15, true)
-			return not okProbe and string.find(tostring(probeError), "keyboard focus", 1, true) ~= nil
-		end
 		local function coreGuiObjectsAt(position: Vector2)
 			local insetX, insetY = guiScreenArea()
 			local okList, objects =
 				pcall(CoreGui.GetGuiObjectsAtPosition, CoreGui, position.X - insetX, position.Y - insetY)
 			return if okList and type(objects) == "table" then objects else {}
+		end
+		-- The path of the hotbar element a click at `position` lands on: what
+		-- Roblox shows topmost there and hides with the backpack.
+		local function hotbarSlotAt(position: Vector2): string?
+			restoreCoreGui()
+			local function topmost(): string?
+				for _, object in coreGuiObjectsAt(position) do
+					if object:IsA("GuiButton") or (object:IsA("GuiObject") and object.Active) then
+						return object:GetFullName()
+					end
+				end
+				return nil
+			end
+			local path = topmost()
+			if path == nil or hotbarPaths[path] then
+				return path
+			end
+			if not StarterGui:GetCoreGuiEnabled(Enum.CoreGuiType.Backpack) then
+				return nil
+			end
+			local function follows(shown: boolean): boolean
+				StarterGui:SetCoreGuiEnabled(Enum.CoreGuiType.Backpack, shown)
+				for _ = 1, RELEASE_OBSERVE_FRAMES do
+					RunService.Heartbeat:Wait()
+					if (topmost() == path) == shown then
+						return true
+					end
+				end
+				return false
+			end
+			local hides = follows(false)
+			if not follows(true) or not hides then
+				return nil
+			end
+			hotbarPaths[path] = true
+			return path
 		end
 		local function buttonLabel(button): string
 			if button:IsA("TextButton") and button.ContentText ~= "" then
@@ -2924,7 +2984,7 @@ updateMouse()
 				report.focusReleased = path
 				RunService.Heartbeat:Wait()
 			end
-			report.holdsKeyboard = coreGuiHoldsKeyboard()
+			report.holdsKeyboard = string.find(keyboardProbe(), "keyboard focus", 1, true) ~= nil
 			report.menuOpen = if report.holdsKeyboard and GuiService.MenuIsOpen then true else nil
 		end
 		local function dismissCoreGui(position: Vector2)
@@ -3042,9 +3102,24 @@ updateMouse()
 		end
 		local hits, matches, skipped = {}, {}, {}
 		local ok, result = xpcall(function()
-			local finishProfile, actionUnixMs
-			local measure = actions[1].timed or actions[1].profileSeconds
-			for _, action in actions do
+			local actionUnixMs, hotbarSlot, native
+			local resumed = actions[1].sent ~= nil
+			local finishProfile = if resumed then pausedProfile else nil
+			pausedProfile = nil
+			local measure = not resumed and (actions[1].timed or actions[1].profileSeconds)
+			if not resumed then
+				for keyCode, held in table.clone(heldKeys) do
+					if held == "native" and gameHoldsKey(keyCode) == false then
+						heldKeys[keyCode] = nil
+					end
+				end
+				for name, held in table.clone(heldButtons) do
+					if held.slot and not isPressed(held.button) then
+						heldButtons[name] = nil
+					end
+				end
+			end
+			for index, action in actions do
 				assertOperationOwnership(operationGeneration)
 				local actionType = tostring(action.type or "")
 				if actionType == "click" and action.optional then
@@ -3107,7 +3182,9 @@ updateMouse()
 					if keyCode == nil then
 						error("Unknown key " .. tostring(action.key), 0)
 					end
-					sendKey(action.down == true, keyCode, action.repeated == true)
+					if not sendKey(action.down == true, keyCode, action.sent) then
+						native = { code = keyCode.Value }
+					end
 				elseif actionType == "text" then
 					local text = tostring(action.text or "")
 					-- A box that lost focus since (a click elsewhere, Return)
@@ -3230,9 +3307,18 @@ updateMouse()
 						assertOperationOwnership(operationGeneration)
 						return refused
 					end
+					local held = heldButtons[mouseButtonOf(action.button).Name]
+					if actionType == "move" then
+						if held and held.slot and held.position == position then
+							hotbarSlot = held.slot
+						else
+							hotbarSlot = if action.hotbar then hotbarSlotAt(position) else nil
+						end
+					end
 					local lastHit = hits[#hits]
 					if
-						action.x
+						not action.sent
+						and action.x
 						and action.y
 						and (actionType == "move" or (actionType == "button" and action.down))
 						and not (lastHit and lastHit.x == position.X and lastHit.y == position.Y)
@@ -3241,22 +3327,37 @@ updateMouse()
 						local playerGui = if player then player:FindFirstChildOfClass("PlayerGui") else nil
 						local dx, dy = guiScreenArea()
 						local target = if playerGui then playerGui:GetGuiObjectsAtPosition(position.X - dx, position.Y - dy)[1] else nil
-						table.insert(hits, { x = position.X, y = position.Y, path = if target then guiOrdinalPath(playerGui, target) else false })
+						local path = hotbarSlot or (if target then guiOrdinalPath(playerGui, target) else false)
+						table.insert(hits, { x = position.X, y = position.Y, path = path })
 					end
 					if actionType == "move" then
-						sendMousePosition(position)
+						if hotbarSlot then
+							sharedPointerPosition = position
+						else
+							sendMousePosition(position)
+						end
 					elseif actionType == "button" then
-						sendMouseButton(
-							position,
-							mouseButtonOf(action.button),
-							action.down == true,
-							tonumber(action.repeatCount) or 0
-						)
+						local button = mouseButtonOf(action.button)
+						local down = action.down == true
+						local slot = if down then hotbarSlot else held and held.slot
+						if action.sent then
+							heldButtons[button.Name] =
+								if down then { button = button, position = position, slot = action.sent.slot } else nil
+							sharedPointerPosition = position
+						elseif not sendMouseButton(position, button, down, tonumber(action.repeatCount) or 0, slot) then
+							native = { code = button.Value, x = position.X, y = position.Y, slot = slot }
+						end
 					elseif actionType == "scroll" then
 						virtualInput:SendPointerAction(position, { Wheel = tonumber(action.delta) or 0 })
 					else
 						error("Unknown virtual input action " .. actionType, 0)
 					end
+				end
+				if native then
+					native.index = index - 1
+					native.down = action.down == true
+					pausedProfile, finishProfile = finishProfile, nil
+					break
 				end
 			end
 			if activationConnection then
@@ -3279,7 +3380,8 @@ updateMouse()
 			end
 			return {
 				ok = true,
-				actions = #actions,
+				actions = if native then native.index else #actions,
+				native = native,
 				hits = if #hits > 0 then hits else nil,
 				matches = if #matches > 0 then matches else nil,
 				skipped = if #skipped > 0 then skipped else nil,

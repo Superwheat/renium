@@ -423,6 +423,21 @@ struct Receiver {
         lastAxes[1] = y;
         lastAxes[2] = z;
     }
+    int events = 0;
+    __declspec(noinline) void Key(bool down, int keyCode, bool repeated, std::shared_ptr<void> window) {
+        Check(!repeated && !window);
+        lastState = down;
+        lastKey = keyCode;
+        ++events;
+    }
+    __declspec(noinline) void MouseButton(int x, int y, int button, bool down, std::shared_ptr<void> window, int repeatCount) {
+        Check(!window && repeatCount == 0);
+        lastAxes[0] = static_cast<float>(x);
+        lastAxes[1] = static_cast<float>(y);
+        lastKey = button;
+        lastState = down;
+        ++events;
+    }
 };
 
 static bool catches_package_getter_fault(unsigned char* cell, unsigned* reads, unsigned at) {
@@ -610,6 +625,23 @@ int main(int argc, char** argv) {
     try { gamepadCall(9, axisAddr, 12345, 1016, 0, nanAxes, sizeof(nanAxes)); }
     catch (const std::runtime_error&) { nanRefused = true; }
     Check(nanRefused);
+    auto keyFn = &Receiver::Key;
+    auto mouseFn = &Receiver::MouseButton;
+    std::uint64_t keyAddr = 0, mouseAddr = 0;
+    std::memcpy(&keyAddr, &keyFn, sizeof(keyAddr));
+    std::memcpy(&mouseAddr, &mouseFn, sizeof(mouseAddr));
+    for (unsigned down : {1u, 0u}) {
+        Check(gamepadCall(12, keyAddr, down, 49, 0, nullptr, 0)->Wait(std::chrono::milliseconds(1)) == "ok");
+        Check(receiver.lastKey == 49 && receiver.lastState == static_cast<int>(down) && receiver.identity == identity);
+        Check(gamepadCall(13, mouseAddr, 600, static_cast<unsigned>(-4), 2 << 1 | down, nullptr, 0)->Wait(std::chrono::milliseconds(1)) == "ok");
+        Check(receiver.lastAxes[0] == 600.0f && receiver.lastAxes[1] == -4.0f && receiver.lastKey == 2
+            && receiver.lastState == static_cast<int>(down) && receiver.identity == identity);
+    }
+    Check(receiver.events == 4);
+    bool sizedRefused = false;
+    try { gamepadCall(12, keyAddr, 1, 49, 0, axes, sizeof(axes)); }
+    catch (const std::runtime_error&) { sizedRefused = true; }
+    Check(sizedRefused && receiver.events == 4);
     {
         struct FakeBuffer {
             std::string content;

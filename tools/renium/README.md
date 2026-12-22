@@ -233,7 +233,7 @@ rbx inp -p 1 stick L 0,1 wait 500 stick L 0,0 key ButtonA
 rbx go "Workspace.Shop.Door" -p 1
 ```
 
-All input runs through the game's input pipeline without touching your cursor or window focus. `inp` chains keyboard (`key`, `kd`, `ku`, `hold`, `text`), mouse/UI (`click`, `right`, `move`, `down`, `up`, `drag`, `su`, `sd`), Windows Play gamepad (`ButtonA`..`DPadRight`, `stick L|R X,Y`, `trigger L2|R2 VALUE`), waits (`wait`, `wait-for`, `wait-any`, `wait-clickable`, `click-if-visible`), and Roblox prompt handling (`dismiss`, `press LABEL`), with optional `--result`, `--shot`, `--failure-shot`, `--profile`, and `--frames-ms`. Single-action shortcuts: `pr` (press), `ty` (type), `go` (walk character to a path or `--pos x,y,z`).
+All input runs through the game's input pipeline without touching your cursor or window focus. `inp` chains keyboard (`key`, `kd`, `ku`, `hold`, `text`; on Windows also the keys Roblox binds itself, such as `1`, `Tab` and `Escape`), mouse/UI (`click`, `right`, `move`, `down`, `up`, `drag`, `su`, `sd`), Windows Play gamepad (`ButtonA`..`DPadRight`, `stick L|R X,Y`, `trigger L2|R2 VALUE`), waits (`wait`, `wait-for`, `wait-any`, `wait-clickable`, `click-if-visible`), and Roblox prompt handling (`dismiss`, `press LABEL`), with optional `--result`, `--shot`, `--failure-shot`, `--profile`, and `--frames-ms`. Single-action shortcuts: `pr` (press), `ty` (type), `go` (walk character to a path or `--pos x,y,z`).
 
 ### Screenshots, recordings, quality, and devices
 

@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -4323,24 +4323,41 @@ fn send_virtual_input(
     actions: Vec<Value>,
     expect_activated_id: Option<&str>,
 ) -> Result<Value> {
+    let releases = actions.iter().any(|action| action["type"] == "release");
+    let result = play_virtual_input(bridge, player, actions, expect_activated_id);
+    if releases || result.is_err() {
+        input::release_natively(bridge, player);
+    }
+    result
+}
+
+fn play_virtual_input(
+    bridge: &BridgeServer,
+    player: Option<&str>,
+    actions: Vec<Value>,
+    expect_activated_id: Option<&str>,
+) -> Result<Value> {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     let _shield = {
         let pid = bridge.studio_pid_for_selector(BridgeTarget::Client, player)?;
         let window = input_inject::window_for_pid(pid, client_viewport_size(bridge, player))?;
         input_inject::input_shield(&window)?
     };
-    let batches = if expect_activated_id.is_some()
-        || actions
-            .first()
-            .is_some_and(|a| a["profileSeconds"].is_number())
-    {
-        vec![actions]
-    } else {
-        split_virtual_input(actions)
-    };
+    let mut batches = VecDeque::from(
+        if expect_activated_id.is_some()
+            || actions
+                .first()
+                .is_some_and(|a| a["profileSeconds"].is_number())
+        {
+            vec![actions]
+        } else {
+            split_virtual_input(actions)
+        },
+    );
     let mut merged = None;
     let mut held = HashSet::new();
-    for batch in batches {
+    let mut opened = false;
+    while let Some(batch) = batches.pop_front() {
         // A click that follows another action is asked again until its
         // target is up: a panel the earlier action opened needs no wait
         // written before it. The first action has nothing to wait for, and
@@ -4379,7 +4396,7 @@ fn send_virtual_input(
             .unwrap_or_default();
         let timeout = Duration::from_millis(batch_wait_ms.saturating_add(15_000).max(30_000))
             + Duration::from_secs_f64(profile * 3.);
-        let result = loop {
+        let mut result = loop {
             let result = bridge.call_for_selector_with_timeout(
                 "sendVirtualInput",
                 params.clone(),
@@ -4400,12 +4417,55 @@ fn send_virtual_input(
             }
             thread::sleep(CLICK_TARGET_POLL);
         };
+        if let Some(native) = result
+            .as_object_mut()
+            .and_then(|answer| answer.remove("native"))
+        {
+            let index = native["index"].as_u64().unwrap_or_default() as usize;
+            let only_open = !opened && starts_measuring_at(&batch, index);
+            match input::play_natively(bridge, player, &native, only_open) {
+                Ok(true) => batches.push_front(after_native_input(batch, index, native)),
+                Ok(false) => {
+                    opened = true;
+                    batches.push_front(batch);
+                    continue;
+                }
+                Err(error) => {
+                    let release = vec![json!({ "type": "release" })];
+                    let _ = send_virtual_input(bridge, player, release, None);
+                    let what = batch[index]["key"]
+                        .as_str()
+                        .unwrap_or("a click on Roblox's hotbar");
+                    return Err(
+                        error.context(format!("Renium could not send {what} to the Play client"))
+                    );
+                }
+            }
+        }
         merged = Some(match merged {
             None => result,
             Some(previous) => merge_virtual_input_results(previous, result),
         });
     }
     merged.context("Virtual input needs at least one action")
+}
+
+/// Whether the time or frames of a measured batch start with the action at
+/// `index`: asked again from its start, the batch then measures no wait for
+/// what that action needed.
+fn starts_measuring_at(batch: &[Value], index: usize) -> bool {
+    (batch[0]["timed"] == true || batch[0]["profileSeconds"].is_number())
+        && batch[..index]
+            .iter()
+            .all(|action| matches!(action["type"].as_str(), Some("wait" | "wait-for" | "move")))
+}
+
+/// What is left of a batch whose action at `index` the client handed back,
+/// once `native` is played: that action, noted as sent, and all after it.
+fn after_native_input(mut batch: Vec<Value>, index: usize, native: Value) -> Vec<Value> {
+    let mut rest = batch.split_off(index);
+    rest[0]["sent"] = native;
+    rest
 }
 
 /// Virtual input the client refused: why, with what can be clicked instead
@@ -7269,6 +7329,30 @@ mod wait_condition_tests {
 #[cfg(test)]
 mod virtual_input_tests {
     use super::*;
+
+    #[test]
+    fn a_batch_goes_on_from_the_input_the_client_hands_back() {
+        let key = |down: bool| json!({ "type": "key", "key": "One", "down": down });
+        let wait = |ms: u64| json!({ "type": "wait", "ms": ms });
+        let native = json!({ "index": 1, "code": 49, "down": true });
+        let rest = after_native_input(
+            vec![wait(5), key(true), wait(60), key(false)],
+            1,
+            native.clone(),
+        );
+        assert_eq!(rest.len(), 3);
+        assert_eq!(
+            (&rest[0]["key"], &rest[0]["sent"]),
+            (&json!("One"), &native)
+        );
+        assert!(rest[1..].iter().all(|action| action["sent"].is_null()));
+
+        let mut measured = vec![wait(5), key(true), wait(60), key(true)];
+        assert!(!starts_measuring_at(&measured, 1));
+        measured[0]["timed"] = json!(true);
+        assert!(starts_measuring_at(&measured, 1));
+        assert!(!starts_measuring_at(&measured, 3));
+    }
 
     #[test]
     fn a_click_starts_its_own_call_unless_something_is_held() {
