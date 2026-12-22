@@ -4642,7 +4642,6 @@ function BridgePluginRuntime.start(context)
 	Config.bridgeMethodHandlers.captureGui = RuntimeApi.captureGui
 	Config.bridgeMethodHandlers.getGuiInventory = RuntimeApi.getGuiInventory
 	Config.bridgeMethodHandlers.explainMissing = RuntimeApi.explainMissing
-	Config.bridgeMethodHandlers.getWorldPoint = RuntimeApi.getWorldPoint
 	Config.bridgeMethodHandlers.walkCharacter = requireChildModule("BridgeWalk").create({
 		guard = RuntimeApi.operationGuard,
 		resolve = RuntimeApi.resolveWorldInstance,

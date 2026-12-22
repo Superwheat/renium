@@ -16,13 +16,16 @@ use serde_json::{Value, json};
 #[cfg(windows)]
 use super::{
     MAX_KEY_HOLD_MS, call_execute_luau, client_viewport_size, ensure_luau_ok_in_context,
-    input_delta, merge_virtual_input_results, os_input_preferred, resolve_player_window,
+    ensure_plugin_api_ok, input_delta, merge_virtual_input_results, os_input_preferred,
+    resolve_player_window,
 };
 use super::{
-    VirtualInputFailure, ensure_plugin_api_ok, note_system_ui, send_virtual_input,
-    virtual_click_actions, virtual_wait_actions, wait_for_player_bridge,
+    VirtualInputFailure, input_target, note_system_ui, send_virtual_input, virtual_click_actions,
+    virtual_wait_actions, wait_for_player_bridge,
 };
-use crate::studio::bridge::{BridgeServer, BridgeTarget};
+use crate::studio::bridge::BridgeServer;
+#[cfg(windows)]
+use crate::studio::bridge::BridgeTarget;
 use crate::studio::input as input_inject;
 #[cfg(windows)]
 use crate::studio::native::serializer::{
@@ -139,8 +142,7 @@ fn core_gui_command(action: &InputAction) -> Result<Value> {
     Ok(command)
 }
 
-/// A path under Workspace names a part or model; any other is a GUI path.
-fn is_world_path(path: &str) -> bool {
+pub(super) fn is_world_path(path: &str) -> bool {
     path == "Workspace"
         || path == "game.Workspace"
         || path.starts_with("Workspace.")
@@ -151,35 +153,25 @@ fn is_world_path(path: &str) -> bool {
 /// the client resolves the path, refuses a target a player could not see or
 /// reach, clicks it and checks that the click arrived. `step` is the action's
 /// place in the request, counted from one, which a refusal names.
-pub(super) fn click_command(
-    path: &str,
-    world: bool,
-    right: bool,
-    hold_ms: u64,
-    step: usize,
-) -> Value {
+pub(super) fn click_command(path: &str, right: bool, hold_ms: u64, step: usize) -> Value {
     json!({
-        "type": "click",
+        "type": if right { "right-click" } else { "click" },
         "path": path,
-        "world": world,
         "button": if right { "right" } else { "left" },
         "holdMs": hold_ms.min(10_000),
         "step": step,
     })
 }
 
-/// The verified click for a `click` on a world path or a left one on a GUI
-/// path; coordinates and right clicks on the GUI stay pointer input at a point.
+/// The verified click for a `click` on a path; one at coordinates stays pointer
+/// input at a point.
 fn verified_click_command(action: &InputAction, step: usize) -> Option<Value> {
     let path = action.path.as_deref()?;
-    let world = is_world_path(path);
     let right = matches!(action.button, Some(MouseButton::Right));
-    let verified = matches!(action.action, InputActionKind::Click)
-        && (world || !right)
-        && action.x.is_none()
-        && action.y.is_none();
+    let verified =
+        matches!(action.action, InputActionKind::Click) && action.x.is_none() && action.y.is_none();
     verified.then(|| {
-        let mut command = click_command(path, world, right, action.ms.unwrap_or(30), step);
+        let mut command = click_command(path, right, action.ms.unwrap_or(30), step);
         if action.optional {
             command["optional"] = json!(true);
         }
@@ -228,7 +220,7 @@ fn pointer_commands(action: &InputAction, x: i32, y: i32) -> Vec<Value> {
     match action.action {
         InputActionKind::MouseDown => vec![moved, pressed(true)],
         InputActionKind::MouseUp => vec![moved, pressed(false)],
-        InputActionKind::Click => virtual_click_actions(x, y, right, action.ms.unwrap_or(30), true),
+        InputActionKind::Click => virtual_click_actions(x, y, right, action.ms.unwrap_or(30)),
         InputActionKind::ScrollUp => vec![moved, scrolled(1)],
         InputActionKind::ScrollDown => vec![moved, scrolled(-1)],
         _ => vec![moved],
@@ -249,13 +241,12 @@ fn deferred_pointer_path(action: &InputAction) -> Option<&str> {
 fn path_pointer_commands(action: &InputAction, path: &str, step: usize) -> Vec<Value> {
     let right = matches!(action.button, Some(MouseButton::Right));
     let button = if right { "right" } else { "left" };
-    let world = is_world_path(path);
-    let moved = json!({ "type": "move", "path": path, "world": world, "step": step });
-    let pressed = |down: bool| json!({ "type": "button", "path": path, "world": world, "step": step, "button": button, "down": down });
-    let scrolled = |delta: i32| json!({ "type": "scroll", "path": path, "world": world, "step": step, "delta": delta });
+    let moved = json!({ "type": "move", "path": path, "step": step });
+    let pressed = |down: bool| json!({ "type": "button", "path": path, "step": step, "button": button, "down": down });
+    let scrolled =
+        |delta: i32| json!({ "type": "scroll", "path": path, "step": step, "delta": delta });
     match action.action {
-        InputActionKind::MouseDown if world => vec![pressed(true)],
-        InputActionKind::MouseDown => vec![moved, pressed(true)],
+        InputActionKind::MouseDown => vec![pressed(true)],
         InputActionKind::MouseUp => vec![moved, pressed(false)],
         InputActionKind::ScrollUp => vec![moved, scrolled(1)],
         InputActionKind::ScrollDown => vec![moved, scrolled(-1)],
@@ -307,14 +298,12 @@ fn drag_command(action: &InputAction, step: usize, locate: &mut Locate) -> Resul
         "button": if right { "right" } else { "left" },
     });
     let end = drag_end(action);
-    for (target, path_key, world_key, x_key, y_key) in [
-        (action, "path", "world", "x", "y"),
-        (&end, "toPath", "toWorld", "toX", "toY"),
-    ] {
+    for (target, path_key, x_key, y_key) in
+        [(action, "path", "x", "y"), (&end, "toPath", "toX", "toY")]
+    {
         match target.path.as_deref() {
             Some(path) if target.x.is_none() && target.y.is_none() => {
                 command[path_key] = json!(path);
-                command[world_key] = json!(is_world_path(path));
             }
             _ => {
                 let (x, y) = locate(target, None)?;
@@ -367,7 +356,7 @@ fn virtual_input_commands(
             | InputActionKind::KeyPress
             | InputActionKind::Text => {
                 if let Some(path) = action.path.as_deref() {
-                    commands.push(click_command(path, is_world_path(path), false, 30, step));
+                    commands.push(click_command(path, false, 30, step));
                     pointer = Pointer::Element(action);
                 }
                 if matches!(action.action, InputActionKind::Text) {
@@ -591,21 +580,13 @@ fn action_position(
     previous: Option<(i32, i32)>,
 ) -> Result<(i32, i32)> {
     if let Some(path) = action.path.as_deref() {
-        let world = is_world_path(path);
-        let method = if world {
-            "getWorldPoint"
-        } else {
-            "getGuiBounds"
-        };
-        let params = if world {
-            json!({ "path": path })
-        } else {
-            json!({ "path": path, "scroll": true })
-        };
-        let result = bridge.call_for_selector(method, params, BridgeTarget::Client, player)?;
-        ensure_plugin_api_ok(&result)?;
-        if result.get("onScreen").and_then(Value::as_bool) == Some(false) {
-            bail!("{path} is outside the target client viewport");
+        let result = input_target(bridge, player, json!({ "path": path, "scroll": true }))?;
+        if result["onScreen"] == false {
+            let refusal = result["refusal"].as_str();
+            bail!(
+                "{}",
+                refusal.unwrap_or("The input target is outside the client's viewport")
+            );
         }
         let x = result
             .get("x")
@@ -1368,7 +1349,7 @@ fn client_has_held_virtual_gamepad(bridge: &BridgeServer, player: Option<&str>) 
 #[cfg(windows)]
 fn release_all_held_on_failure(bridge: &BridgeServer, player: Option<&str>, release_virtual: bool) {
     if release_virtual {
-        let _ = send_virtual_input(bridge, player, vec![json!({ "type": "release" })], None);
+        let _ = send_virtual_input(bridge, player, vec![json!({ "type": "release" })]);
     }
     let Ok(pin) = bridge.runtime_pin_for_selector(BridgeTarget::Client, player) else {
         return;
@@ -1869,7 +1850,7 @@ fn os_input_result_at(
                 if let Some(click) = verified_click_command(action, step_offset + index + 1) {
                     let (x, y) = action_position(action, bridge, player, position)?;
                     *sent = true;
-                    send_virtual_input(bridge, player, vec![click], None)?;
+                    send_virtual_input(bridge, player, vec![click])?;
                     used_virtual = true;
                     position = Some((x, y));
                     continue;
@@ -1953,13 +1934,13 @@ fn os_input_result_at(
                     "step": step_offset + index + 1,
                 });
                 *sent = true;
-                send_virtual_input(bridge, player, vec![command], None)?;
+                send_virtual_input(bridge, player, vec![command])?;
                 used_virtual = true;
             }
             InputActionKind::Dismiss | InputActionKind::Press => {
                 let command = core_gui_command(action)?;
                 *sent = true;
-                let response = send_virtual_input(bridge, player, vec![command], None)?;
+                let response = send_virtual_input(bridge, player, vec![command])?;
                 core_gui = response.get("coreGui").cloned();
                 used_virtual = true;
             }
@@ -2067,7 +2048,7 @@ fn virtual_input_result_at(
         first["profileSeconds"] = json!(seconds);
     }
     *sent = true;
-    let response = send_virtual_input(bridge, player, commands, None)?;
+    let response = send_virtual_input(bridge, player, commands)?;
     let mut result = json!({
         "ok": true,
         "action": "input",
@@ -2251,7 +2232,7 @@ mod tests {
     }
 
     #[test]
-    fn the_client_aims_at_a_world_path_when_its_turn_comes() {
+    fn the_client_aims_at_a_path_when_its_turn_comes() {
         let actions: Vec<InputAction> = serde_json::from_value(json!([
             { "action": "click", "path": "Workspace.Crate", "ms": 80 },
             { "action": "click", "path": "Workspace.Crate", "button": "right" },
@@ -2260,6 +2241,8 @@ mod tests {
             { "action": "drag", "path": "Shop.Item", "toPath": "Workspace.Crate" },
             { "action": "key-down", "key": "E", "path": "Workspace.Crate" },
             { "action": "click", "path": "Shop.Buy" },
+            { "action": "click", "path": "Shop.Buy", "button": "right" },
+            { "action": "mouse-down", "path": "#0_42" },
         ]))
         .unwrap();
         let commands = virtual_input_commands(&actions, 0, true, &mut |_, _| {
@@ -2271,7 +2254,7 @@ mod tests {
             .map(|command| {
                 (
                     command["type"].as_str().unwrap(),
-                    command["world"] == true,
+                    command["path"].as_str().unwrap_or_default(),
                     command["button"].as_str().unwrap_or_default(),
                 )
             })
@@ -2279,19 +2262,21 @@ mod tests {
         assert_eq!(
             shape,
             [
-                ("click", true, "left"),
-                ("click", true, "right"),
-                ("button", true, "left"),
-                ("move", true, ""),
-                ("button", true, "left"),
-                ("drag", false, "left"),
-                ("click", true, "left"),
-                ("key", false, ""),
-                ("click", false, "left"),
+                ("click", "Workspace.Crate", "left"),
+                ("right-click", "Workspace.Crate", "right"),
+                ("button", "Workspace.Crate", "left"),
+                ("move", "Workspace.Crate", ""),
+                ("button", "Workspace.Crate", "left"),
+                ("drag", "Shop.Item", "left"),
+                ("click", "Workspace.Crate", "left"),
+                ("key", "", ""),
+                ("click", "Shop.Buy", "left"),
+                ("right-click", "Shop.Buy", "right"),
+                ("button", "#0_42", "left"),
             ]
         );
         assert_eq!(commands[0]["holdMs"], 80);
-        assert_eq!(commands[5]["toWorld"], true);
+        assert_eq!(commands[5]["toPath"], "Workspace.Crate");
     }
 
     #[test]
