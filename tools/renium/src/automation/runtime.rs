@@ -4242,11 +4242,12 @@ fn package_action_result(
     serde_json::to_value(result).context("Could not encode package result")
 }
 
-/// How long a request made to look at Studio waits for a gate before it
-/// answers that Studio is busy; pushes, syncs and waits keep queuing.
+/// How long a request made to look at Studio waits for its turn before it
+/// answers that Studio is busy; pushes, syncs and waits keep queuing. The
+/// client waits `RUN_QUEUE_MARGIN` longer than the run itself takes.
 fn admission_limit(operation: u16) -> Option<Duration> {
     matches!(operation, op::LUAU | op::CONSOLE | op::SHOT | op::UI)
-        .then_some(Duration::from_secs(5))
+        .then_some(Duration::from_secs(20))
 }
 
 /// A probe waits behind a holder that just started, such as a Live Sync

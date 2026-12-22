@@ -57,7 +57,7 @@ It writes `.gitattributes` and the ignore rules, and it sets the diff and merge 
 
 ## Several agents on one project
 
-Every session on a machine goes through one Renium daemon, and each Studio window takes one request at a time. Writes to a window (pushes, pulls, Live Sync, Play start and stop) run one after another. A request made to look at the Edit window (`l --edit`, `co`, `sc`, `ui`) that would wait more than 5 seconds is refused with the name of the operation that holds the window. Requests to a Play server or client queue behind the one running there and are not refused.
+Every session on a machine goes through one Renium daemon, and each Studio window takes one request at a time. Writes to a window (pushes, pulls, Live Sync, Play start and stop) run one after another. A request made to look at the Edit window (`l --edit`, `co`, `sc`, `ui`) waits up to 20 seconds for its turn, then is refused with the name of the operation that holds the window. Requests to a Play server or client queue behind the one running there and are not refused.
 
 Nothing reserves a script, an instance or a Play session for one agent. Choose the setup from what the agents do:
 
