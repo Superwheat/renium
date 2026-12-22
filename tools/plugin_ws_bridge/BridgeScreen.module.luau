@@ -9,7 +9,7 @@ local LIMIT_SECONDS = 1.5
 local SILENT_SECONDS = 0.7
 local ANSWER_SECONDS = 0.3
 local SAMPLE_SECONDS = 0.5
-local SAMPLING_SECONDS = 60
+local SAMPLING_SECONDS = 30
 local RESTLESS_SECONDS = 20
 local MOVER_SECONDS = 5
 local BASELINE_FRAMES = 6
@@ -42,8 +42,17 @@ local function brief(value): string
 		return tostring(math.round(value * 1000) / 1000)
 	elseif typeof(value) == "Color3" then
 		return "#" .. value:ToHex()
+	elseif typeof(value) == "Vector3" then
+		return `{math.round(value.X)},{math.round(value.Y)},{math.round(value.Z)}`
 	end
 	return tostring(value)
+end
+
+local function differs(before, after): boolean
+	if typeof(before) == "Vector3" and typeof(after) == "Vector3" then
+		return (after - before).Magnitude >= 1
+	end
+	return before ~= after
 end
 
 local function keyOf(entry, kind: string): string
@@ -169,7 +178,7 @@ function BridgeScreen.create(gui)
 			end
 		end
 		for name, value in player:GetAttributes() do
-			add(`LocalPlayer@{name}`, value)
+			add(`me@{name}`, value)
 		end
 		local function addValues(object, path)
 			if object:IsA("ValueBase") then
@@ -181,8 +190,16 @@ function BridgeScreen.create(gui)
 		end
 		for _, child in player:GetChildren() do
 			if child.Name == "leaderstats" or child:IsA("Folder") or child:IsA("ValueBase") then
-				addValues(child, `LocalPlayer.{child.Name}`)
+				addValues(child, `me.{child.Name}`)
 			end
+		end
+		local character = player.Character
+		if character then
+			local humanoid = character:FindFirstChildOfClass("Humanoid")
+			local tool = character:FindFirstChildOfClass("Tool")
+			values.Character = character:GetPivot().Position
+			values["Character.Humanoid.Health"] = humanoid and humanoid.Health
+			values["Character tool"] = tool and tool.Name
 		end
 		return values
 	end
@@ -273,7 +290,7 @@ function BridgeScreen.create(gui)
 						end
 					end
 					for name, value in holds do
-						if value ~= held[name] then
+						if differs(held[name], value) then
 							note(name)
 						end
 					end
@@ -324,11 +341,13 @@ function BridgeScreen.create(gui)
 	-- What an input did since `watch`: the lines that say it, and the element
 	-- that was pressed when only its look changed.
 	local function effects(after, held)
-		local shown, texts, weak, ownLook = {}, {}, {}, nil
+		local shown, texts, weak, restless, ownLook = {}, {}, {}, {}, nil
 		for _, change in changesBetween(watched.state, after) do
 			local entry = change.entry or change.old
 			if isRestless(change.key) or change.kind == "typed" then
-				continue
+				if change.kind == "text" then
+					table.insert(restless, `{pathOfEntry(entry)}.Text {brief(change.old.text)} -> {brief(entry.text)}`)
+				end
 			elseif change.kind == "shown" then
 				table.insert(shown, change)
 			elseif change.kind == "text" then
@@ -340,18 +359,29 @@ function BridgeScreen.create(gui)
 			end
 		end
 		local values = {}
-		for name, value in held do
-			if value ~= watched.stats[name] and not isRestless(name) then
-				table.insert(values, `{name} {brief(watched.stats[name])} -> {brief(value)}`)
+		local function compare(name, before, now)
+			if differs(before, now) then
+				table.insert(if isRestless(name) then restless else values, `{name} {brief(before)} -> {brief(now)}`)
 			end
 		end
+		for name, value in held do
+			compare(name, watched.stats[name], value)
+		end
 		for name, value in watched.stats do
-			if held[name] == nil and not isRestless(name) then
-				table.insert(values, `{name} {brief(value)} -> nil`)
+			if held[name] == nil then
+				compare(name, value, nil)
 			end
 		end
 		table.sort(values)
-		return { shown = shown, texts = texts, weak = weak, values = values, ownLook = ownLook, any = #shown + #texts + #weak + #values > 0 }
+		return {
+			shown = shown,
+			texts = texts,
+			weak = weak,
+			values = values,
+			restless = restless,
+			ownLook = ownLook,
+			any = #shown + #texts + #weak + #values > 0,
+		}
 	end
 
 	local givenUp = {}
@@ -538,8 +568,12 @@ function BridgeScreen.create(gui)
 		table.move(values, 1, #values, #texts + 1, texts)
 		if #texts > 0 then
 			return texts
+		elseif found.ownLook then
+			return `nothing but the look of {gui.pathOf(found.ownLook)}`
+		elseif #found.restless > 0 then
+			return `nothing but what changes by itself: {table.concat(listed(found.restless, 4), "; ")}`
 		end
-		return if found.ownLook then `nothing but the look of {gui.pathOf(found.ownLook)}` else "nothing"
+		return "nothing on screen or on the player"
 	end
 
 	local function watch(paths)
@@ -581,7 +615,7 @@ function BridgeScreen.create(gui)
 	-- One request reads the screen in this order: `watch` keeps it for the next
 	-- request to compare with, `wait` waits for a condition, `settle` until it is
 	-- still, `changed` says what an input did since `watch`, `read` reads paths.
-	return function(params)
+	local function respond(params)
 		if gui.root() == nil then
 			return { ok = false, error = "PlayerGui is not available" }
 		end
@@ -602,9 +636,14 @@ function BridgeScreen.create(gui)
 				local met, state, missing = gui.meets(params.wait)
 				result.met, result.state = met ~= nil, state
 				result.missing = if met or string.find(params.wait, "|", 1, true) then nil else missing
-				result.note = if met and missing and params.first and polls == 1
-					then `it was not there before either: {state}`
-					else nil
+				if polls == 1 and params.first and missing then
+					if met then
+						result.note = `it was not there before either: {state}`
+					elseif result.missing and missing.unrooted then
+						result.unrooted, result.module = missing.name, gui.namesModule(missing.name)
+						return result
+					end
+				end
 			until result.met or os.clock() >= deadline
 			if not result.met then
 				return result
@@ -629,6 +668,7 @@ function BridgeScreen.create(gui)
 		end
 		return result
 	end
+	return respond, keepSampling
 end
 
 return BridgeScreen

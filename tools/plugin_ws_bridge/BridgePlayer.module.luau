@@ -5,6 +5,7 @@ local SPAWN_SECONDS = 5
 local FLOOR_REACH = Vector3.new(0, -20, 0)
 local MAX_ENTRIES = 6
 local MAX_TEXT = 24
+local IN_THE_AIR = "is in the air"
 
 local OFF_THE_FLOOR_ON_PURPOSE = {
 	Swimming = true,
@@ -47,7 +48,7 @@ local function unready(character): string?
 		and not root.Anchored
 		and not OFF_THE_FLOOR_ON_PURPOSE[humanoid:GetState().Name]
 	then
-		return "is in the air"
+		return IN_THE_AIR
 	end
 	return nil
 end
@@ -62,6 +63,7 @@ function BridgePlayer.create()
 	local seen = {}
 	local latest, latestAt = "", os.clock()
 	local shieldedAt = 0
+	local restsAt, restsSince = Vector3.zero, 0
 	local spawns = true
 
 	local function arrived(name)
@@ -130,6 +132,13 @@ function BridgePlayer.create()
 		local waiting
 		if character then
 			waiting = unready(character)
+			local position = character:GetPivot().Position
+			if (position - restsAt).Magnitude > 0.05 then
+				restsAt, restsSince = position, os.clock()
+			elseif os.clock() - restsSince >= QUIET_SECONDS and waiting == IN_THE_AIR then
+				-- A game with its own movement, or one that holds him up there.
+				waiting = nil
+			end
 		elseif quiet < (if spawns then SPAWN_SECONDS else QUIET_SECONDS) then
 			waiting = "has no character"
 		end

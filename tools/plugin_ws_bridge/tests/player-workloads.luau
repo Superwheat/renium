@@ -228,6 +228,20 @@ end
 
 do
 	local game = client()
+	local character = game.spawn(5)
+	character.position = Vector3.new(0, 50, 0)
+	local falling = {}
+	for step = 1, 60 do
+		falling[step / 60] = function()
+			character.position -= Vector3.new(0, 0.5, 0)
+		end
+	end
+	local after = game.ready(10, falling)
+	assert(after > 1.29 and after < 1.34, `a game that moves its characters itself is ready once he hangs still, took {after}`)
+end
+
+do
+	local game = client()
 	local character, humanoid = game.spawn(0)
 	new("ForceField", character)
 	local stats = new("Folder", game.player, "leaderstats")

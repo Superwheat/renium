@@ -876,7 +876,7 @@ end
 
 do
 	local sampler
-	local readScreen = luau.load(fs.readFile("tools/plugin_ws_bridge/BridgeScreen.module.luau"), {
+	local readScreen, follow = luau.load(fs.readFile("tools/plugin_ws_bridge/BridgeScreen.module.luau"), {
 		environment = {
 			game = runtimeGame,
 			workspace = services.Workspace,
@@ -946,10 +946,11 @@ do
 		return if type(result.changed) == "table" then table.concat(result.changed, "|") else result.changed
 	end
 	local click = { type = "click", path = "Main.HUD.Shop", step = 1 }
+	local NOTHING = "nothing on screen or on the player"
 
 	stage()
 	local result, waited = input(click)
-	assert(result.changed == "nothing" and result.stillMoving == nil, lines(result))
+	assert(result.changed == NOTHING and result.stillMoving == nil, lines(result))
 	assert(waited > 0.6 and waited < 0.8, "a dead button is given time for the server's answer")
 
 	stage()
@@ -971,7 +972,7 @@ do
 	assert(waited < 0.9, tostring(waited))
 	assert(
 		lines(result)
-			== "Main.HUD.Coins.Text: '100' -> '50'|opened Main.Window 'Item Shop'; buttons: Close, Buy|LocalPlayer.leaderstats.Coins 100 -> 50|LocalPlayer@Gems 5 -> 4",
+			== "Main.HUD.Coins.Text: '100' -> '50'|opened Main.Window 'Item Shop'; buttons: Close, Buy|me.leaderstats.Coins 100 -> 50|me@Gems 5 -> 4",
 		lines(result)
 	)
 	pressed:Disconnect()
@@ -990,7 +991,7 @@ do
 	end)
 	result = input(click)
 	assert(result.changed == "nothing but the look of Main.HUD.Shop", lines(result))
-	assert(lines(input({ type = "move", path = "Main.HUD.Timer" })) == "nothing")
+	assert(lines(input({ type = "move", path = "Main.HUD.Timer" })) == NOTHING)
 
 	idle(70)
 	assert(coroutine.status(sampler) == "dead", "nothing follows the screen once no request does")
@@ -1008,11 +1009,15 @@ do
 	end
 	idle(0.1)
 	result, waited = input(click)
-	assert(result.changed == "nothing", lines(result))
+	assert(result.changed == NOTHING, lines(result))
 	assert(result.stillMoving == nil and waited < 0.8, "what moved before the click does not hold it up")
 	idle(8)
 	result = input(click, { type = "wait", ms = 2500 })
-	assert(result.changed == "nothing" and result.stillMoving == nil, "a timer is left out: " .. lines(result))
+	assert(
+		result.changed == "nothing but what changes by itself: Main.HUD.Timer.Text '0:55' -> '0:54'",
+		lines(result)
+	)
+	assert(result.stillMoving == nil)
 	onFrame = nil
 	idle(25)
 
@@ -1064,6 +1069,41 @@ do
 	)
 
 	stage()
+	local body = new("Model", services.Workspace, { Name = "Player1" })
+	local humanoid = new("Humanoid", body, { Health = 100 })
+	local x = 0
+	function body:GetPivot()
+		return roblox.CFrame.new(x, 3, 0)
+	end
+	rawget(localPlayer, "props").Character = body
+	buy.MouseButton1Click:Connect(function()
+		x += 0.5
+	end)
+	assert(input(click).changed == NOTHING, "standing still is not walking")
+	buy.MouseButton1Click:Connect(function()
+		x += 20
+		humanoid.Health = 60
+		new("Tool", body, { Name = "Sword" })
+	end)
+	result, waited = input(click)
+	assert(lines(result) == "Character 1,3,0 -> 21,3,0|Character tool nil -> 'Sword'|Character.Humanoid.Health 100 -> 60", lines(result))
+	assert(waited < 0.4)
+	rawget(localPlayer, "props").Character = nil
+	body:Destroy()
+
+	idle(40)
+	stage()
+	assert(coroutine.status(sampler) == "dead")
+	started = virtualClock
+	onFrame = function(now)
+		timer.Text = `0:{59 - (now - started) // 1}`
+	end
+	follow()
+	idle(6)
+	assert(string.find(input(click, { type = "wait", ms = 1000 }).changed, "by itself: Main.HUD.Timer.Text", 1, true), "a timer is known from the start of Play")
+	onFrame = nil
+
+	stage()
 	hud.Visible = false
 	shop.Visible = true
 	local refusal = send({ click })
@@ -1112,6 +1152,14 @@ do
 		["Main::Shop"] = true,
 		["Main.HUD.Shop and not Main"] = false,
 		["LocalPlayer@None==nil"] = true,
+		["LocalPlayer@None ~= nil"] = false,
+		["me@Gems ~= nil and me.leaderstats.Coins == 100"] = true,
+		["Main.Nothing == nil"] = true,
+		["not Main.Nothing == nil"] = false,
+		["Main.Nothing ~= nil"] = false,
+		["Main.HUD.Shop ~= nil"] = true,
+		["Main.Window.Buy.Visible"] = false,
+		["Main.HUD.Shop.Visible"] = true,
 	} do
 		local answer = readScreen({ wait = condition, seconds = 0.05 })
 		assert(answer.met == met, `{condition}: {answer.state}`)
@@ -1122,6 +1170,18 @@ do
 	assert(lost.parent == "Players.Player1.PlayerGui.Main.HUD" and lost.name == "Gone")
 	assert(readScreen({ wait = "Main.HUD.Gone|Main.Window", seconds = 0 }).missing == nil, "another one may still come")
 	assert(string.find(readScreen({ wait = "not Main.Gone", seconds = 1, first = true }).note, "'Gone' matched nothing", 1, true))
+	for _, home in { "StarterGui", "ReplicatedStorage", "ReplicatedFirst", "ServerScriptService", "ServerStorage" } do
+		services[home] = new(home, nil)
+	end
+	new("ModuleScript", new("Folder", services.ReplicatedStorage), { Name = "Round" })
+	new("ModuleScript", services.ReplicatedStorage, { Name = "Trade" })
+	new("ScreenGui", services.StarterGui, { Name = "Trade" })
+	for path, module in { Round = true, Trade = false, Arena = false } do
+		started = virtualClock
+		local answer = readScreen({ wait = `{path}.over`, seconds = 5, first = true })
+		assert(answer.unrooted == path and answer.module == module and virtualClock == started, "a name that is no GUI is told at once")
+		assert(readScreen({ wait = `{path}.over`, seconds = 0.1 }).unrooted == nil, "and waited for when asked again")
+	end
 	gui("TextButton", hud, "Terms", 0, 0, 10, 10, { Text = "Terms and Conditions" })
 	assert(readScreen({ wait = "Main::Terms and Conditions", seconds = 0 }).met, "a label may hold the word and")
 	local gone = virtualClock + 0.2

@@ -1786,7 +1786,14 @@ end
 		local playerGui = localPlayer:FindFirstChildOfClass("PlayerGui")
 		local segments = splitAutomationPath(pathText)
 		local first = parseGuiSegment(segments[1])
-		local roots = { game = game, Workspace = workspace, workspace = workspace, LocalPlayer = localPlayer, PlayerGui = playerGui }
+		local roots = {
+			game = game,
+			Workspace = workspace,
+			workspace = workspace,
+			LocalPlayer = localPlayer,
+			me = localPlayer,
+			PlayerGui = playerGui,
+		}
 		local root = roots[first]
 		if root == nil and #sameNameChildren(playerGui, first) == 0 then
 			root = if first == "Character" then localPlayer.Character
@@ -1985,7 +1992,7 @@ end
 				return (nodes[1] :: any)[unescapePathSegment(names[1])]
 			end)) then
 				local name = parseGuiSegment(found.segments[found.index])
-				return nil, absence(found), { parent = found.nodes[1]:GetFullName(), name = name }
+				return nil, absence(found), { parent = found.nodes[1]:GetFullName(), name = name, unrooted = found.index == 1 }
 			end
 		end
 		local results = {}
@@ -2099,16 +2106,22 @@ end
 		local path, operator, literal = string.match(negated or part, "^(.-[^\\%s])%s*([=~<>!]=?)%s*(.+)$")
 		if operator == nil or operator == "!" then
 			path, operator = negated or part, nil
+			-- What is visible in a hidden menu is not on the screen.
+			path = string.match(path, "^(.+)%.Visible$") or path
 		end
+		local isNil = if literal == "nil" and operator then operator == "=" or operator == "==" else nil
 		local found, problem, missing = readings(path)
 		if found == nil then
-			return negated ~= nil, problem :: string, missing
+			return (isNil == true) == (negated == nil), problem :: string, missing
 		end
 		local met, state = false, ""
 		for _, reading in found do
 			local object = reading.object
 			local value = reading.value
-			if operator then
+			if isNil ~= nil then
+				met = ((object or value) == nil) == isNil
+				state = `{reading.path} is {if object then "there" else shownAs(value)}`
+			elseif operator then
 				if object then
 					local readable, held = pcall(function()
 						return if object:IsA("ValueBase") then object.Value else object.Text
@@ -2635,6 +2648,25 @@ end
 			standing and distance > workspaceService.StreamingTargetRadius and not placeText().moves
 	end
 
+	-- Whether a ModuleScript has this name here and no GUI of the game does.
+	local function namesModule(name: string): boolean
+		if game:GetService("StarterGui"):FindFirstChild(name) then
+			return false
+		end
+		for _, home in { "ReplicatedStorage", "ReplicatedFirst", "ServerScriptService", "ServerStorage", "Players" } do
+			for _, item in game:GetService(home):GetDescendants() do
+				if item.Name == name and item:IsA("ModuleScript") then
+					return true
+				end
+			end
+		end
+		return false
+	end
+
+	function api.namesModule(params)
+		return { ok = true, found = namesModule(params.name) }
+	end
+
 	function api.explainMissing(params)
 		local name = params.name
 		local parent = game
@@ -2983,6 +3015,7 @@ end
 		find = findTarget,
 		read = read,
 		meets = meets,
+		namesModule = namesModule,
 		lastPress = lastPress,
 	}
 
