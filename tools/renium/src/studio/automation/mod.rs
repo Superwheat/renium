@@ -65,6 +65,31 @@ fn console_entry_level(entry: &Value) -> &str {
         .unwrap_or("output")
 }
 
+fn take_inline_luau(args: &mut ExecuteLuauArgs) -> Result<()> {
+    if args.code.is_none() {
+        args.code = args.inline_code.take();
+    }
+    if args.runner.collect.is_some() && (args.code.is_some() || args.file.is_some()) {
+        bail!("--collect reads a detached runner and takes no code");
+    }
+    if args.code.as_deref() == Some("-") || args.file.as_deref() == Some(Path::new("-")) {
+        let code = crate::app::context::read_stdin_to_string()?;
+        args.code = Some(code.trim_start_matches('\u{feff}').to_string());
+        args.file = None;
+    }
+    Ok(())
+}
+
+pub(crate) fn check_luau(mut args: ExecuteLuauArgs) -> Result<()> {
+    take_inline_luau(&mut args)?;
+    if let Some(code) = &args.code {
+        validate_luau_syntax(code)?;
+    }
+    args.arg
+        .iter()
+        .try_for_each(|value| luau_argument(value).map(drop))
+}
+
 pub(crate) fn execute_luau_command(mut args: ExecuteLuauArgs) -> Result<()> {
     if let Some(path) = args.read_output {
         let file = fs::canonicalize(&path).with_context(|| {
@@ -101,18 +126,7 @@ pub(crate) fn execute_luau_command(mut args: ExecuteLuauArgs) -> Result<()> {
             false,
         );
     }
-    if args.code.is_none() {
-        args.code = args.inline_code.take();
-    }
-    if args.runner.collect.is_some() && (args.code.is_some() || args.file.is_some()) {
-        bail!("--collect reads a detached runner and takes no code");
-    }
-    if args.code.as_deref() == Some("-") || args.file.as_deref() == Some(std::path::Path::new("-"))
-    {
-        let code = crate::app::context::read_stdin_to_string()?;
-        args.code = Some(code.trim_start_matches('\u{feff}').to_string());
-        args.file = None;
-    }
+    take_inline_luau(&mut args)?;
     let timeout = args.timeout.unwrap_or_else(|| {
         let code = args.code.clone().or_else(|| {
             args.file
@@ -624,6 +638,8 @@ fn runner_name(name: &str) -> Result<&str> {
     Ok(name)
 }
 
+pub(crate) const EDIT_WINDOW: &str = "Edit window";
+
 /// Where a Luau run landed, for error messages: an error from the Edit window
 /// reads differently from one on the play server or a client.
 fn luau_context_label(result: &Value, player: Option<&str>) -> String {
@@ -633,7 +649,7 @@ fn luau_context_label(result: &Value, player: Option<&str>) -> String {
             None => "play client".to_string(),
         },
         Some("server") => "play server".to_string(),
-        Some("edit") | Some("plugin") => "Edit window".to_string(),
+        Some("edit") | Some("plugin") => EDIT_WINDOW.to_string(),
         _ => "Studio".to_string(),
     }
 }
@@ -1409,7 +1425,7 @@ fn wait_for_player_bridge(bridge: &BridgeServer, player: &str, wait_seconds: f64
 
 #[derive(Default, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-struct PlayFixture {
+pub(crate) struct PlayFixture {
     ready: Option<String>,
     setup: Option<String>,
     teardown: Option<String>,
@@ -1560,9 +1576,15 @@ fn uses_play_device(args: &StartStopPlayArgs) -> bool {
     args.device.is_some() && args.mode.as_deref().is_none_or(|m| m == "play")
 }
 
+pub(crate) fn check_play(args: &StartStopPlayArgs) -> Result<Option<PlayFixture>> {
+    let fixture = PlayFixture::load(args)?;
+    validate_play_args(args)?;
+    validate_play_waits(args)?;
+    Ok(fixture)
+}
+
 pub(crate) fn start_stop_play_command(args: StartStopPlayArgs) -> Result<()> {
-    let fixture = PlayFixture::load(&args)?;
-    validate_play_args(&args)?;
+    let fixture = check_play(&args)?;
     if args.kill_orphans {
         return kill_orphans_command(&args);
     }
@@ -1583,7 +1605,6 @@ pub(crate) fn start_stop_play_command(args: StartStopPlayArgs) -> Result<()> {
         "bridgeWaitSeconds": args.bridge.wait_seconds,
         "bridgePorts": args.bridge.ports,
     });
-    validate_play_waits(&args)?;
     // A stop names no players, so a session started with -p N stops too.
     let stop_parameters = json!({
         "mode": args.mode,
@@ -5999,6 +6020,18 @@ pub(crate) fn type_command(args: TypeArgs) -> Result<()> {
         &args.bridge,
         true,
     )
+}
+
+pub(crate) fn check_wait(args: &WaitUntilArgs) -> Result<()> {
+    if let Some(seconds) = fixed_wait_seconds(&args.condition) {
+        run_limit(seconds)?;
+    } else {
+        wait_condition_body(&args.condition)?;
+    }
+    if let Some(result) = &args.result {
+        wait_result_body(result)?;
+    }
+    Ok(())
 }
 
 pub(crate) fn wait_until_command(args: WaitUntilArgs) -> Result<()> {

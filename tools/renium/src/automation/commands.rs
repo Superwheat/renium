@@ -1169,14 +1169,47 @@ fn record_input(
     Ok(result)
 }
 
-pub(crate) fn input(mut args: InputArgs, project: Option<&Path>) -> Result<()> {
-    let lifted = lift_trailing_input_options(&args.actions)?;
+fn acts(actions: &[Value]) -> bool {
+    actions
+        .iter()
+        .any(|a| !matches!(a["action"].as_str(), Some("wait" | "wait-for")))
+}
+
+pub(crate) fn input_only_waits(args: &InputArgs) -> bool {
+    lift_trailing_input_options(&args.actions)
+        .and_then(|lifted| input_actions(&lifted.actions))
+        .is_ok_and(|actions| !acts(&actions))
+}
+
+fn read_input(args: &mut InputArgs) -> Result<(TrailingInputOptions, Vec<Value>)> {
+    let mut lifted = lift_trailing_input_options(&args.actions)?;
     args.profile = lifted.profile.or(args.profile);
-    args.failure_shot = lifted.failure_shot.or(args.failure_shot);
-    args.frames_ms = lifted.frames_ms.or(args.frames_ms);
-    args.player = lifted.player.or(args.player);
-    args.result = lifted.result.or(args.result);
-    args.shot = lifted.shot.or(args.shot);
+    args.failure_shot = lifted.failure_shot.take().or(args.failure_shot.take());
+    args.frames_ms = lifted.frames_ms.take().or(args.frames_ms.take());
+    args.player = lifted.player.take().or(args.player.take());
+    args.result = lifted.result.take().or(args.result.take());
+    args.shot = lifted.shot.take().or(args.shot.take());
+    // Without actions the call only looks: `inp -p 1 --shot`.
+    let actions = input_actions(&lifted.actions)?;
+    anyhow::ensure!(
+        (args.profile.is_none() && args.frames_ms.is_none()) || acts(&actions),
+        "Add an action, such as `rbx inp click PATH --frames-ms 0,250`"
+    );
+    if let Some(times) = &args.frames_ms {
+        frame_offsets(times)?;
+    }
+    if let Some(code) = &args.result {
+        crate::studio::automation::returning_luau_body(code, "result expression")?;
+    }
+    Ok((lifted, actions))
+}
+
+pub(crate) fn check_input(mut args: InputArgs) -> Result<()> {
+    read_input(&mut args).map(drop)
+}
+
+pub(crate) fn input(mut args: InputArgs, project: Option<&Path>) -> Result<()> {
+    let (lifted, mut actions) = read_input(&mut args)?;
     if let Some(place) = lifted.place {
         crate::app::context::set_place_selector(Some(place));
     }
@@ -1187,15 +1220,6 @@ pub(crate) fn input(mut args: InputArgs, project: Option<&Path>) -> Result<()> {
         args.bridge.ports = ports;
     }
     let project = lifted.project.as_deref().or(project);
-    // Without actions the call only looks: `inp -p 1 --shot`.
-    let mut actions = input_actions(&lifted.actions)?;
-    anyhow::ensure!(
-        (args.profile.is_none() && args.frames_ms.is_none())
-            || actions
-                .iter()
-                .any(|a| !matches!(a["action"].as_str(), Some("wait" | "wait-for"))),
-        "Add an action, such as `rbx inp click PATH --frames-ms 0,250`"
-    );
     let warnings = actions
         .iter_mut()
         .filter_map(|a| a.as_object_mut()?.remove("warning"))

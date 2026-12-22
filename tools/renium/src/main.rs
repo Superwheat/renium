@@ -339,6 +339,7 @@ pub(crate) fn run_worker_step(
     args: &[String],
     cwd: &Path,
     input: Option<&str>,
+    check: bool,
     session: &mut WorkerSession,
 ) -> (bool, bool) {
     session.restore_env();
@@ -358,7 +359,11 @@ pub(crate) fn run_worker_step(
     raw_args.push(session.program_name.clone());
     raw_args.extend(args.iter().map(std::ffi::OsString::from));
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        run_cli_from_args(raw_args, Some(session))
+        if check {
+            check_step(raw_args)
+        } else {
+            run_cli_from_args(raw_args, Some(session))
+        }
     }));
     system::files::wait_for_discards();
     session.restore_env();
@@ -378,6 +383,19 @@ pub(crate) fn run_worker_step(
             (false, true)
         }
     }
+}
+
+fn check_step(raw_arguments: Vec<std::ffi::OsString>) -> Result<()> {
+    let (arguments, root) = rewrite_leading_root_args(raw_arguments)?;
+    if let Some(root) = root {
+        let _ = std::env::set_current_dir(root);
+    }
+    let Some((cli, _)) = parse_cli_args(arguments, true)? else {
+        return Ok(());
+    };
+    app::output::prime_mode(&cli.output_mode);
+    app::output::validate_options(&cli)?;
+    cli::queue::check(cli.command)
 }
 
 fn run_cli() -> Result<()> {
@@ -434,6 +452,46 @@ fn command_repairs_point_to_the_right_selector() {
             .to_string()
             .contains("rbx l --client -p 1")
     );
+}
+
+#[test]
+fn a_step_the_command_would_refuse_fails_its_check() {
+    let check = |args: &[&str]| {
+        let arguments = std::iter::once(&"rbx").chain(args).map(Into::into);
+        check_step(arguments.collect())
+    };
+    for args in [
+        &["no-such-command"][..],
+        &["co", "--output-mode", "xml"],
+        &["wait", "game.Ready", "--client", "1"],
+        &["wait", "game.Ready ="],
+        &["wait", "game.Ready", "--result", "return ="],
+        &["l", "return function() return ... end"],
+        &["l", "-a", "{key", "return ..."],
+        &["lc", "local = 1"],
+        &["lc", "1", "return 2"],
+        &["play", "-s", "-x"],
+        &["play", "-s", "--until", "game.Ready ="],
+        &["test", "--setup", "local = 1"],
+        &["inp", "-p", "1", "clik", "Shop"],
+        &["inp", "-p", "1", "click", "Shop", "--result", "return ="],
+        &["se", "src/A.luau", "old"],
+    ] {
+        assert!(check(args).is_err(), "{args:?}");
+    }
+    for args in [
+        &["ps", "--help"][..],
+        &["-r", "not-there-yet", "co"],
+        &["wait", "5s"],
+        &["wait", "--shot", "game.Ready"],
+        &["l", "--arg", "word", "return ..."],
+        &["play", "-x"],
+        &["test", "--push", "src/A.luau", "--until", "game.Ready"],
+        &["inp", "-p", "1", "click", "Shop", "--shot"],
+        &["se", "src/A.luau", "old", "new"],
+    ] {
+        check(args).unwrap();
+    }
 }
 
 #[test]
@@ -511,10 +569,7 @@ fn optional_value_in_the_way(arguments: &[std::ffi::OsString]) -> Option<usize> 
     })
 }
 
-fn parse_cli_args(
-    mut arguments: Vec<std::ffi::OsString>,
-    in_worker: bool,
-) -> Result<Option<(Cli, clap::ArgMatches)>> {
+fn read_arguments(mut arguments: Vec<std::ffi::OsString>) -> Result<(Cli, clap::ArgMatches)> {
     while let Some(i) = optional_value_in_the_way(&arguments) {
         let flag = arguments.remove(i);
         arguments.push(flag);
@@ -531,26 +586,36 @@ fn parse_cli_args(
             window[2].to_string_lossy()
         );
     }
-    let matches = if in_worker {
-        if arguments.len() == 2 && matches!(arguments[1].to_str(), Some("--help" | "-h")) {
-            let commands = cli::command();
-            let names = commands
-                .get_subcommands()
-                .filter(|cmd| !cmd.is_hide_set())
-                .map(|cmd| cmd.get_name())
-                .collect::<Vec<_>>()
-                .join(" ");
-            println!(
-                "Usage: rbx COMMAND [ARGS]\n{names}\nUse COMMAND --help for options or help for full descriptions."
-            );
-            return Ok(None);
+    let matches = cli::command().try_get_matches_from(arguments)?;
+    Ok((Cli::from_arg_matches(&matches)?, matches))
+}
+
+fn parse_cli_args(
+    arguments: Vec<std::ffi::OsString>,
+    in_worker: bool,
+) -> Result<Option<(Cli, clap::ArgMatches)>> {
+    if in_worker && arguments.len() == 2 && matches!(arguments[1].to_str(), Some("--help" | "-h")) {
+        let commands = cli::command();
+        let names = commands
+            .get_subcommands()
+            .filter(|cmd| !cmd.is_hide_set())
+            .map(|cmd| cmd.get_name())
+            .collect::<Vec<_>>()
+            .join(" ");
+        println!(
+            "Usage: rbx COMMAND [ARGS]\n{names}\nUse COMMAND --help for options or help for full descriptions."
+        );
+        return Ok(None);
+    }
+    let parsed = match read_arguments(arguments) {
+        Ok(parsed) => parsed,
+        Err(error) => {
+            let error = error.downcast::<clap::Error>()?;
+            if in_worker {
+                return handle_worker_clap_error(error);
+            }
+            error.exit()
         }
-        match cli::command().try_get_matches_from(arguments) {
-            Ok(matches) => matches,
-            Err(error) => return handle_worker_clap_error(error),
-        }
-    } else {
-        cli::command().get_matches_from(arguments)
     };
     if let Ok(cwd) = std::env::current_dir() {
         let long = system::files::expand_short_names(cwd.clone());
@@ -558,15 +623,7 @@ fn parse_cli_args(
             let _ = std::env::set_current_dir(long);
         }
     }
-    let cli = if in_worker {
-        match Cli::from_arg_matches(&matches) {
-            Ok(cli) => cli,
-            Err(error) => return handle_worker_clap_error(error),
-        }
-    } else {
-        Cli::from_arg_matches(&matches).unwrap_or_else(|error| error.exit())
-    };
-    Ok(Some((cli, matches)))
+    Ok(Some(parsed))
 }
 
 fn handle_worker_clap_error(error: clap::Error) -> Result<Option<(Cli, clap::ArgMatches)>> {

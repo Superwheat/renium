@@ -1214,12 +1214,7 @@ fn add_script(loaded: &LoadedProject, path: &Path, source: &str, pushes: bool) -
     })
 }
 
-fn create(
-    loaded: &LoadedProject,
-    args: ScriptEditArgs,
-    stdin: &mut dyn Read,
-    push: Push,
-) -> Result<()> {
+fn new_source(args: &ScriptEditArgs, stdin: &mut dyn Read) -> Result<String> {
     if !args.edits.is_empty() || !args.more_files.is_empty() {
         bail!("--new takes one FILE and its source on stdin, no OLD NEW pairs");
     }
@@ -1227,15 +1222,38 @@ fn create(
     stdin
         .read_to_string(&mut source)
         .context("Could not read the new script's source from stdin as UTF-8 text")?;
-    let source = source.strip_prefix('\u{feff}').unwrap_or(&source);
+    if source.starts_with('\u{feff}') {
+        source.remove(0);
+    }
     if source.trim().is_empty() {
         bail!("--new reads the new script's source from stdin, and stdin was empty");
     }
+    Ok(source)
+}
+
+pub(crate) fn check(args: ScriptEditArgs) -> Result<()> {
+    if !args.new {
+        return edit_request(args).map(drop);
+    }
+    let source = crate::app::context::with_stdin_reader(|stdin| new_source(&args, stdin))?;
+    match syntax_refusal(&args.file, &source, None) {
+        Some(refusal) => refuse(&[refusal]),
+        None => Ok(()),
+    }
+}
+
+fn create(
+    loaded: &LoadedProject,
+    args: ScriptEditArgs,
+    stdin: &mut dyn Read,
+    push: Push,
+) -> Result<()> {
+    let source = new_source(&args, stdin)?;
     let path = new_script_path(&loaded.root, &args.file)?;
-    if let Some(refusal) = syntax_refusal(&relative(&loaded.root, &path), source, None) {
+    if let Some(refusal) = syntax_refusal(&relative(&loaded.root, &path), &source, None) {
         return refuse(&[refusal]);
     }
-    let created = add_script(loaded, &path, source, !args.no_push)?;
+    let created = add_script(loaded, &path, &source, !args.no_push)?;
     let outcome = if args.no_push {
         json!({ "pushed": false, "reason": "noPush" })
     } else {

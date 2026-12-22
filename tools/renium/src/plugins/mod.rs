@@ -15,6 +15,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+use crate::cli::queue::asks_for_help;
+
 mod manifest;
 mod scaffold;
 mod snapshot;
@@ -307,7 +309,7 @@ pub(crate) fn manage(args: PluginArgs) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn run(args: Vec<OsString>, project: Option<&Path>) -> Result<()> {
+fn read(args: Vec<OsString>) -> Result<(PathBuf, Registration, Manifest, clap::ArgMatches)> {
     let name = args
         .first()
         .and_then(|s| s.to_str())
@@ -317,18 +319,25 @@ pub(crate) fn run(args: Vec<OsString>, project: Option<&Path>) -> Result<()> {
         return Err(crate::cli::unknown_command_error(&[name.to_string()]));
     }
     let (registration, manifest) = installed(&home, name)?;
-    let matches = match manifest::command(&manifest).try_get_matches_from(args) {
-        Ok(matches) => matches,
-        Err(error)
-            if matches!(
-                error.kind(),
-                clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::DisplayVersion
-            ) =>
-        {
+    let matches = manifest::command(&manifest).try_get_matches_from(args)?;
+    Ok((home, registration, manifest, matches))
+}
+
+pub(crate) fn check(args: Vec<OsString>) -> Result<()> {
+    match read(args) {
+        Err(error) if !asks_for_help(&error) => Err(error),
+        _ => Ok(()),
+    }
+}
+
+pub(crate) fn run(args: Vec<OsString>, project: Option<&Path>) -> Result<()> {
+    let (home, registration, manifest, matches) = match read(args) {
+        Ok(read) => read,
+        Err(error) if asks_for_help(&error) => {
             print!("{error}");
             return Ok(());
         }
-        Err(error) => return Err(error.into()),
+        Err(error) => return Err(error),
     };
     let (name, options) = matches
         .subcommand()

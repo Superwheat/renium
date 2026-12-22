@@ -32,8 +32,16 @@ static TOKEN_COUNTER: AtomicU64 = AtomicU64::new(1);
 struct WorkerRequest {
     seq: u64,
     cwd: PathBuf,
-    args: Vec<String>,
+    #[serde(flatten)]
+    work: Work,
     stdin: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Work {
+    Args(Vec<String>),
+    Check(Vec<String>),
 }
 
 enum PipeMessage {
@@ -120,6 +128,7 @@ impl Worker {
         input: Option<&str>,
         cwd: &Path,
         cancelled: &AtomicBool,
+        check: bool,
     ) -> WorkerRun {
         if !self.alive {
             return WorkerRun::BrokenBeforeStart;
@@ -128,7 +137,11 @@ impl Worker {
         let request = WorkerRequest {
             seq,
             cwd: cwd.to_path_buf(),
-            args: args.to_vec(),
+            work: if check {
+                Work::Check(args.to_vec())
+            } else {
+                Work::Args(args.to_vec())
+            },
             stdin: input.map(str::to_owned),
         };
         if !self.write_request(&request) {
@@ -485,10 +498,15 @@ pub(crate) fn run_worker() -> Result<()> {
         }
         let request: WorkerRequest =
             serde_json::from_str(trimmed).context("Invalid mcp-worker request")?;
+        let (args, check) = match &request.work {
+            Work::Args(args) => (args, false),
+            Work::Check(args) => (args, true),
+        };
         let (ok, poisoned) = crate::run_worker_step(
-            &request.args,
+            args,
             &request.cwd,
             request.stdin.as_deref(),
+            check,
             &mut session,
         );
         let code = if ok { 0 } else { 1 };
