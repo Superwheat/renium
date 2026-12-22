@@ -92,11 +92,25 @@ local methods = {
 		while self.OnInvoke == nil do coroutine.yield(math.huge) end
 		return self.OnInvoke()
 	end,
+	SetAttribute = function(self, name, value) self[`@{name}`] = value end,
+	GetAttribute = function(self, name) return self[`@{name}`] end,
 }
+-- Stands for the module that finds the names a chunk does not declare.
+local function findNames(wanted, ...)
+	local values = table.pack(...)
+	for index, name in wanted do
+		if values[index] == nil and name ~= "missing" then values[index] = `found {name}` end
+	end
+	return "missing is nil", table.unpack(values, 1, #wanted)
+end
+local lastSource = nil
 function newInstance(className)
 	local fields = { ClassName = className, Name = className, children = {} }
 	local instance = setmetatable({}, {
-		__index = function(_, key) return if fields[key] ~= nil then fields[key] else methods[key] end,
+		__index = function(self, key)
+			if fields[key] ~= nil then return fields[key] end
+			return methods[key] or (key ~= "Parent" and methods.FindFirstChild(self, key)) or nil
+		end,
 		__newindex = function(self, key, value)
 			if key == "Parent" then
 				if fields.Parent then
@@ -107,8 +121,10 @@ function newInstance(className)
 			fields[key] = value
 			if key == "Enabled" and value == false then stopThreads(self) end
 			if key == "Enabled" and value and fields.Source then
+				lastSource = fields.Source
 				local environment = {
 					script = self,
+					require = function() return findNames end,
 					task = taskFor(self),
 					os = { clock = function() return now end },
 					Instance = { new = newInstance },
@@ -164,7 +180,7 @@ local function loadModule(name, environment)
 end
 local watchdog = loadModule("BridgeWatchdog", { os = { clock = function() return now end }, task = taskFor(nil) })
 
-local function run(role, code, timeoutSeconds)
+local function run(role, code, timeoutSeconds, names)
 	services.RunService = {
 		IsRunning = function() return role ~= "edit" end,
 		IsServer = function() return role == "play-server" end,
@@ -176,7 +192,13 @@ local function run(role, code, timeoutSeconds)
 		Instance = { new = newInstance },
 		os = { clock = function() return now end, time = function() return 0 end },
 		task = taskFor(nil),
-		script = { Parent = { BridgeValueCodec = codec, BridgeWatchdog = watchdog } },
+		script = {
+			Parent = {
+				BridgeValueCodec = codec,
+				BridgeWatchdog = watchdog,
+				BridgePlayNames = { Clone = function() return newInstance("ModuleScript") end },
+			},
+		},
 		require = function(module) return module end,
 		getfenv = function() return { busy = busy } end,
 		setfenv = function(chunk, chunkEnvironment) environments[chunk] = chunkEnvironment end,
@@ -199,6 +221,7 @@ local function run(role, code, timeoutSeconds)
 			code = code,
 			context = if role == "play-client" then "client" else "plugin",
 			timeoutSeconds = timeoutSeconds,
+			names = names,
 		})
 	end)
 	return result, now - started
@@ -222,4 +245,20 @@ local failed = run("play-server", "print('before') _G.logError('broke') task.wai
 assert(string.find(failed.error, "broke", 1, true) and #failed.output == 1, "a run ended by a logged error keeps its output")
 assert(run("play-server", "syntax error", 1).timedOut, "a chunk that never starts still ends at its limit")
 assert(#services.ServerScriptService.children == 0 and #playerScripts.children == 0, "a finished run removes its runner")
+
+local NAMED = "local before = me\nlocal me = 'own'\nreturn before, me, missing, state ~= nil"
+for role, parent in { ["play-server"] = services.ServerScriptService, ["play-client"] = playerScripts } do
+	for _ = 1, 2 do
+		local named = run(role, NAMED, 10, { "me", "missing", "state" })
+		assert(named.ok and named.unnamed == "missing is nil", named.error)
+		assert(named.results[1] == "found me" and named.results[2] == "own", `{role}: the chunk's own local wins`)
+		assert(named.results[3]._type == "Nil" and named.results[4] == true, `{role}: a name that exists stays`)
+	end
+	assert(#parent.children == 1, `{role}: one module serves every chunk`)
+	local broken = run(role, "\nlocal who = me\nerror('broke at ' .. who)", 10, { "me" })
+	local line = tonumber(string.match(broken.error, ":(%d+): broke at found me"))
+	assert(line and line - broken.runnerOffset == 3, `{role}: {broken.error}`)
+	run(role, "return 1", 10)
+	assert(string.find(lastSource, "require", 1, true) == nil, `{role}: a chunk without such names is sent as it is`)
+end
 print("Luau runs last as long as their limit and keep their output")

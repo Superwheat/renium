@@ -558,11 +558,11 @@ fn measure(
         false,
         Some(&args.bridge),
     )?;
-    let value = &run["results"][0];
+    let value = returned_value(&run);
     Ok(if crate::app::output::compact_text_output() {
-        result_text::compact_value(value)
+        result_text::compact_value(&value)
     } else {
-        value.clone()
+        value
     })
 }
 

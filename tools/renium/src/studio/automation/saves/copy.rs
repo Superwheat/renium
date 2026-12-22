@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -66,8 +66,13 @@ struct State {
     numbers: HashMap<NumberKey, Number>,
     memory: MemoryStores,
     listings: HashMap<String, Listing>,
+    used: BTreeSet<UsedKey>,
     last_id: u64,
 }
+
+/// Store, scope and key, and whether the store is an ordered one.
+type UsedKey = (String, String, String, bool);
+const USED_KEYS: usize = 1000;
 
 #[derive(Default)]
 pub(super) struct Stores {
@@ -76,6 +81,13 @@ pub(super) struct Stores {
 }
 
 impl State {
+    fn use_key(&mut self, store: &str, scope: &str, key: &str, ordered: bool) {
+        if self.used.len() < USED_KEYS && !store.starts_with("renium") {
+            self.used
+                .insert((store.into(), scope.into(), key.into(), ordered));
+        }
+    }
+
     fn next_id(&mut self) -> u64 {
         self.last_id += 1;
         self.last_id
@@ -144,6 +156,10 @@ impl Object {
 }
 
 impl Stores {
+    pub(super) fn used(&self) -> Vec<UsedKey> {
+        self.state.lock_recover().used.iter().cloned().collect()
+    }
+
     pub(super) fn changed(&self) -> usize {
         let state = self.state.lock_recover();
         state.objects.len() + state.numbers.len() + state.memory.len()
@@ -180,6 +196,11 @@ impl Stores {
                     store: given(&query, "datastore")?.to_string(),
                     key: given(&query, "objectKey")?.to_string(),
                 };
+                if let Some((scope, name)) = key.key.split_once('/') {
+                    self.state
+                        .lock_recover()
+                        .use_key(&key.store, scope, name, false);
+                }
                 match (method, action) {
                     ("GET", []) => Ok(self.object(&key, &query, real)),
                     ("GET", ["versions"]) => self.versions(request, &key, &query, real),
@@ -472,6 +493,9 @@ impl Stores {
             return self.numbers(request, &store("")?, query, real);
         }
         let key = store(given(query, "target")?)?;
+        self.state
+            .lock_recover()
+            .use_key(&key.store, &key.scope, &key.key, true);
         if let ("GET", []) = (method, action) {
             let state = self.state.lock_recover();
             return Ok(state.numbers.get(&key).map_or_else(
@@ -1064,6 +1088,28 @@ mod tests {
                 .0,
             204
         );
+    }
+
+    #[test]
+    fn every_key_the_game_touches_is_known() {
+        let (stores, live) = (Stores::default(), live());
+        let real: Option<&dyn Real> = Some(&live);
+        for (method, target) in [
+            ("GET", format!("{OBJECT}{COINS}")),
+            ("POST", format!("{OBJECT}{COINS}")),
+            (
+                "GET",
+                format!("{OBJECT}?datastore=renium-probe&objectKey=global/7"),
+            ),
+            ("GET", format!("{SORTED}{TOP}7")),
+        ] {
+            send(&stores, real, (method, &target), &[], "1").unwrap();
+        }
+        let key = |store: &str, ordered| {
+            let global = "global".to_string();
+            (store.to_string(), global, "7".to_string(), ordered)
+        };
+        assert_eq!(stores.used(), [key("Coins", false), key("Top", true)]);
     }
 
     #[test]
