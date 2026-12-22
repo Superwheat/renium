@@ -12,7 +12,8 @@ use full_moon::visitors::Visitor;
 use serde_json::{Map, Value, json};
 
 use crate::app::output::{
-    ReportedFailure, ensure_luau_api_ok, ensure_plugin_api_ok, log_global, print_json_output,
+    ReportedFailure, automation_token, ensure_luau_api_ok, ensure_plugin_api_ok, log_global,
+    print_json_output,
 };
 use crate::app::timing::current_millis;
 use crate::automation::{commands::daemon_result, op};
@@ -28,6 +29,7 @@ use crate::studio::bridge::{
     BRIDGE_ROLE_PLAY_SERVER, BridgeServer, BridgeTarget,
 };
 use crate::studio::input as input_inject;
+use crate::system::captures;
 
 mod console;
 mod gui_capture;
@@ -1690,10 +1692,10 @@ fn check_play_start(
             result["clientResult"] = evaluate_after_wait(code, "client", limit(), &args);
         }
     }
-    if let Some(shot_path) = args.shot.as_ref()
+    if let Some(shot_path) = &args.shot
         && waits_hold
     {
-        result["shot"] = capture_play_shot(shot_path, has_client, &args);
+        result["shot"] = capture_play_shot(shot_path.clone(), has_client, &args);
     }
     if let Some(limit) = args.console
         && started
@@ -1752,13 +1754,12 @@ fn push_before_play(args: &StartStopPlayArgs) -> Result<Option<Value>> {
     Ok(Some(push))
 }
 
-fn capture_play_shot(path: &Path, has_client: bool, args: &StartStopPlayArgs) -> Value {
-    let output = absolute_from_cwd(path.to_path_buf());
+fn capture_play_shot(path: Option<PathBuf>, has_client: bool, args: &StartStopPlayArgs) -> Value {
     match daemon_control_request(
         op::SHOT,
         None,
         json!({
-            "output": output,
+            "output": path.map(absolute_from_cwd),
             "client": has_client,
             "bridgeWaitSeconds": args.bridge.wait_seconds,
             "bridgePorts": args.bridge.ports,
@@ -5644,12 +5645,9 @@ pub(crate) fn shot_result(args: &ShotArgs, bridge: &BridgeServer) -> Result<Valu
             BridgeTarget::Client,
         )
     };
-    let output = if args.output.is_absolute() {
-        args.output.clone()
-    } else {
-        std::env::current_dir()
-            .unwrap_or_else(|_| PathBuf::from("."))
-            .join(&args.output)
+    let output = match &args.output {
+        Some(output) => output.clone(),
+        None => captures::new_file(&format!("{}.png", automation_token("shot")))?,
     };
     let camera = match (&args.camera_position, &args.look_at) {
         (Some(position), Some(look_at)) => Some((
@@ -6024,7 +6022,7 @@ pub(crate) fn wait_until_command(args: WaitUntilArgs) -> Result<()> {
         let shot = input_command_result(
             op::SHOT,
             json!({
-                "output": absolute_from_cwd(path), "player": args.player,
+                "output": path.map(absolute_from_cwd), "player": args.player,
                 "client":args.client || args.player.is_some()
             }),
             &args.bridge,
@@ -6052,7 +6050,7 @@ pub(crate) fn absolute_from_cwd(path: PathBuf) -> PathBuf {
 }
 
 pub(crate) fn shot_command(args: ShotArgs) -> Result<()> {
-    let output = absolute_from_cwd(args.path.unwrap_or(args.output));
+    let output = args.path.or(args.output).map(absolute_from_cwd);
     run_input_command(
         op::SHOT,
         json!({
@@ -6075,7 +6073,6 @@ pub(crate) fn record_start_command(args: RecordStartArgs) -> Result<()> {
         None,
         json!({
             "output": args.output.map(absolute_from_cwd),
-            "directory": std::env::current_dir().ok(),
             "player": args.player,
             "studio": args.studio,
             "client": args.client,
@@ -6835,7 +6832,7 @@ mod play_state_tests {
     #[test]
     fn wait_observes_and_captures_the_same_client() {
         use clap::Parser;
-        let args = WaitUntilArgs::try_parse_from([
+        let args = [
             "wait",
             "-p",
             "2",
@@ -6843,9 +6840,9 @@ mod play_state_tests {
             "--result",
             "shared.Score",
             "--shot",
-            "ready.png",
-        ])
-        .unwrap();
+        ];
+        let unnamed = WaitUntilArgs::try_parse_from(args).unwrap();
+        let named = WaitUntilArgs::try_parse_from(args.into_iter().chain(["ready.png"])).unwrap();
         crate::daemon::TEST_DAEMON.set(Some(|operation, params| {
             assert_eq!(params["player"], "2");
             match operation {
@@ -6855,21 +6852,20 @@ mod play_state_tests {
                 }
                 op::SHOT => {
                     assert_eq!(params["client"], true);
-                    json!({"ok":true,"path":params["output"]})
+                    let path = params["output"].as_str().unwrap_or("kept.png");
+                    json!({"ok":true,"path":path})
                 }
                 _ => panic!("unexpected operation {operation}"),
             }
         }));
-        let output = crate::app::output::capture_json_output(|| wait_until_command(args));
+        let output = [unnamed, named]
+            .map(|args| crate::app::output::capture_json_output(|| wait_until_command(args)));
         crate::daemon::TEST_DAEMON.set(None);
-        let value = output.unwrap();
-        assert_eq!(value["result"], 42);
-        assert!(
-            value["shot"]["path"]
-                .as_str()
-                .unwrap()
-                .ends_with("ready.png")
-        );
+        let [unnamed, named] = output.map(Result::unwrap);
+        assert_eq!(unnamed["result"], 42);
+        assert_eq!(unnamed["shot"]["path"], "kept.png");
+        let here = std::env::current_dir().unwrap().join("ready.png");
+        assert_eq!(named["shot"]["path"], json!(here));
     }
 
     #[test]

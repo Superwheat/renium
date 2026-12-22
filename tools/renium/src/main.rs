@@ -456,20 +456,68 @@ fn asset_wait_leaves_a_png_for_the_positional_output() {
     }
 }
 
+#[test]
+fn a_shot_needs_no_path_and_leaves_the_next_argument_alone() {
+    let parse = |args: &[&str]| {
+        let arguments = std::iter::once(&"rbx").chain(args).map(Into::into);
+        parse_cli_args(arguments.collect(), true).unwrap().unwrap()
+    };
+    for (args, file) in [
+        (vec!["wait", "-p", "1", "game.Ready", "--shot"], None),
+        (vec!["wait", "--shot", "game.Ready"], None),
+        (
+            vec!["wait", "--shot", "a/ready.png", "game.Ready"],
+            Some(std::path::PathBuf::from("a/ready.png")),
+        ),
+    ] {
+        let Commands::WaitUntil(wait) = parse(&args).0.command else {
+            panic!("expected wait")
+        };
+        assert_eq!(wait.condition, "game.Ready");
+        assert_eq!(wait.shot, Some(file));
+    }
+    let Commands::Test(test) = parse(&["test", "--shot", "--push", "Main"]).0.command else {
+        panic!("expected test")
+    };
+    assert_eq!(test.shot, Some(None));
+    let Commands::Test(test) = parse(&["test", "--shot", "shots/final"]).0.command else {
+        panic!("expected test")
+    };
+    assert_eq!(test.shot, Some(Some("shots/final".into())));
+    let (_, matches) = parse(&["inp", "-p", "1", "--shot", "click", "Shop.Open"]);
+    let (_, input) = matches.subcommand().unwrap();
+    let actions = input.get_many::<String>("actions").unwrap();
+    assert!(actions.eq(["click", "Shop.Open", "--shot"]));
+}
+
+fn optional_value_in_the_way(arguments: &[std::ffi::OsString]) -> Option<usize> {
+    let named = |i: usize, names: &[&str]| {
+        arguments[..i]
+            .iter()
+            .any(|arg| arg.to_str().is_some_and(|arg| names.contains(&arg)))
+    };
+    (0..arguments.len().saturating_sub(1)).find(|&i| {
+        let next = arguments[i + 1].to_string_lossy();
+        let image = system::captures::is_image_file_name(&next);
+        match arguments[i].to_str() {
+            Some("--wait-assets") => image && named(i, &["sc", "shot", "screenshot"]),
+            Some("--shot" | "--failure-shot") => {
+                !image
+                    && !next.starts_with('-')
+                    && named(i, &["wait", "wait-until", "inp", "input"])
+            }
+            _ => false,
+        }
+    })
+}
+
 fn parse_cli_args(
     mut arguments: Vec<std::ffi::OsString>,
     in_worker: bool,
 ) -> Result<Option<(Cli, clap::ArgMatches)>> {
-    if let Some(i) = arguments.windows(2).position(|pair| {
-        pair[0] == "--wait-assets"
-            && std::path::Path::new(&pair[1])
-                .extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("png"))
-    }) && arguments[..i]
-        .iter()
-        .any(|arg| matches!(arg.to_str(), Some("sc" | "shot" | "screenshot")))
-    {
-        arguments.swap(i, i + 1);
+    while let Some(i) = optional_value_in_the_way(&arguments) {
+        let flag = arguments.remove(i);
+        arguments.push(flag);
     }
     if let Some(window) = arguments.windows(4).find(|a| {
         matches!(a[0].to_str(), Some("l" | "luau"))

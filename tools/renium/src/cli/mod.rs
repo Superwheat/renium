@@ -52,7 +52,7 @@ pub(crate) fn command() -> clap::Command {
     command.term_width(0).before_help(
         "New here? In a Roblox project folder run `rbx init` once, then read the RENIUM.md it creates.",
     ).after_help(
-        "Global options (any command):\n  --place <NAME|FILE|ID|GAME:PLACE>  Pin to one Studio place (env: RENIUM_PLACE)\n  --project <PATH>              Use this renium.project.jsonc\n  --output-mode text|json|pretty  --fields KEY,KEY  --log-level off|error|warn|info|debug|trace  -v\n  --color auto|always|never  --yes  --backtrace  --daemon <NAME>\n\nExamples:\n  rbx f Workspace -n Door\n  rbx pl\n  rbx ps src/StarterGui/Menu.client.luau\n  rbx l \"return game.PlaceId\"\n  rbx sc --studio -o studio.png",
+        "Global options (any command):\n  --place <NAME|FILE|ID|GAME:PLACE>  Pin to one Studio place (env: RENIUM_PLACE)\n  --project <PATH>              Use this renium.project.jsonc\n  --output-mode text|json|pretty  --fields KEY,KEY  --log-level off|error|warn|info|debug|trace  -v\n  --color auto|always|never  --yes  --backtrace  --daemon <NAME>\n\nExamples:\n  rbx f Workspace -n Door\n  rbx pl\n  rbx ps src/StarterGui/Menu.client.luau\n  rbx l \"return game.PlaceId\"\n  rbx sc --studio",
     )
 }
 
@@ -675,7 +675,7 @@ pub(super) enum Commands {
         name = "sc",
         alias = "shot",
         alias = "screenshot",
-        about = "Screenshot Studio or a play client"
+        about = "Screenshot Studio or a play client; without a path the image stays out of the project"
     )]
     Shot(ShotArgs),
     #[command(
@@ -687,7 +687,7 @@ pub(super) enum Commands {
     #[command(
         name = "rs",
         alias = "record-start",
-        about = "Start recording a window"
+        about = "Start recording a window; without a path the video stays out of the project"
     )]
     RecordStart(RecordStartArgs),
     #[command(
@@ -2119,12 +2119,12 @@ pub(super) struct StartStopPlayArgs {
     )]
     pub(super) push: Option<Vec<PathBuf>>,
     #[arg(
-        help = "Capture a screenshot to FILE once waits and result checks finish (before --stop-after)",
+        help = "Capture a screenshot once waits and result checks finish (before --stop-after); pass FILE.png only to keep it",
         long,
-        value_name = "FILE",
+        value_name = "FILE.png",
         conflicts_with_all = ["stop", "add_players", "leave", "kill_orphans"]
     )]
-    pub(super) shot: Option<PathBuf>,
+    pub(super) shot: Option<Option<PathBuf>>,
     #[arg(skip)]
     pub(super) stop_on_failure: bool,
 }
@@ -2232,11 +2232,11 @@ pub(super) struct TestPlayArgs {
     )]
     pub(super) client_result: Option<String>,
     #[arg(
-        help = "Capture a screenshot to FILE before stopping Play",
+        help = "Capture a screenshot before stopping Play; pass FILE.png only to keep it",
         long,
-        value_name = "FILE"
+        value_name = "FILE.png"
     )]
-    pub(super) shot: Option<PathBuf>,
+    pub(super) shot: Option<Option<PathBuf>>,
     #[arg(help = "Return the last N console entries", long, value_name = "N")]
     pub(super) console: Option<u64>,
     #[arg(
@@ -2724,10 +2724,10 @@ pub(super) struct WaitUntilArgs {
     pub(super) result: Option<String>,
     #[arg(
         long,
-        value_name = "PNG",
-        help = "Capture the selected client or Studio as soon as the condition holds"
+        value_name = "FILE.png",
+        help = "Capture the selected client or Studio as soon as the condition holds; pass FILE.png only to keep it"
     )]
-    pub(super) shot: Option<PathBuf>,
+    pub(super) shot: Option<Option<PathBuf>>,
     /// One slice of a longer wait, which answers for the whole wait itself.
     #[arg(skip)]
     pub(super) slice: bool,
@@ -2784,13 +2784,12 @@ pub(super) struct ShotArgs {
     #[command(flatten)]
     pub(super) bridge: BridgeConnectionArgs,
     #[arg(
-        help = "PNG path to write",
+        help = "PNG path to write; only to keep the image",
         short,
         long,
-        value_name = "PATH",
-        default_value = "shot.png"
+        value_name = "PATH"
     )]
-    pub(super) output: PathBuf,
+    pub(super) output: Option<PathBuf>,
     #[arg(
         help = "PNG path to write (positional alternative to -o)",
         value_name = "PATH",
@@ -2828,7 +2827,12 @@ pub(super) struct ShotArgs {
 
 #[derive(Parser)]
 pub(super) struct RecordStartArgs {
-    #[arg(help = "MP4 path to write", short, long, value_name = "PATH")]
+    #[arg(
+        help = "MP4 path to write; only to keep the video",
+        short,
+        long,
+        value_name = "PATH"
+    )]
     pub(super) output: Option<PathBuf>,
     #[arg(
         help = "Play client by name, index or runtimeId",
@@ -2890,8 +2894,7 @@ pub(super) struct ReviewSelection {
     pub(super) frames: Vec<u32>,
     #[arg(long,value_delimiter=',',conflicts_with_all=["page","frame"],help="Contact sheet at these elapsed milliseconds")]
     pub(super) at_ms: Vec<u64>,
-    /// Write the PNG here instead of beside the recording in its .review folder.
-    #[arg(help = "Image path to write", short, long)]
+    #[arg(help = "PNG path to write; only to keep the image", short, long)]
     pub(super) output: Option<PathBuf>,
 }
 

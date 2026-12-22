@@ -85,7 +85,7 @@ rbx bs Workspace BossMesh -p 'MeshId="rbxassetid://1818"' --push
 
 # Start two clients, buy an item as player one, then check for errors
 rbx play -s --players 2
-rbx inp -p 1 wait-for "Main.Shop.Open" click "Main.Shop.Open" click "Main.Shop.Buy" --shot shop.png
+rbx inp -p 1 wait-for "Main.Shop.Open" click "Main.Shop.Open" click "Main.Shop.Buy" --shot
 rbx play -x --errors
 ```
 

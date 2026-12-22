@@ -7,17 +7,17 @@ See [performance](performance.md) for the main workflow.
 ```powershell
 rbx perf micro-start --player 1 --frames 256
 # Reproduce the issue in that existing session.
-rbx perf micro-stop --player 1 --out reports/spike.gprx
-rbx perf analyze reports/spike.gprx
-rbx perf analyze reports/spike.gprx --frame 84 --scope '*Script*|*Physics*'
-rbx perf analyze reports/spike.gprx --thread '*Main*' --counter '**/Luau/**'
+rbx perf micro-stop --player 1     # returns the capture's path; --out FILE keeps it there instead
+rbx perf analyze PATH.gprx
+rbx perf analyze PATH.gprx --frame 84 --scope '*Script*|*Physics*'
+rbx perf analyze PATH.gprx --thread '*Main*' --counter '**/Luau/**'
 ```
 
-`micro-start` enables collection without opening the profiler UI. `micro-stop` freezes and saves the current rolling capture, then disables instrumentation. `micro --out FILE` snapshots without ending collection: Renium briefly pauses its own capture while copying, then resumes it, including if copying fails. It does not control a capture this runtime did not start. Controls affect the selected **Studio process**, not just one DataModel within it; don't overlap another profiling task. The frame limit is an upper bound. `micro-stop` and `micro` report the size of LibMP's usable frame range. A zero count can occur even when the file contains frame timings or counters. It does not establish that one frame overflowed a thread log. Retry under lighter load or use `perf start` for frame timings. Start just before the event and stop within a second after it.
+`micro-start` enables collection without opening the profiler UI. `micro-stop` freezes and saves the current rolling capture, then disables instrumentation. `micro` snapshots without ending collection: Renium briefly pauses its own capture while copying, then resumes it, including if copying fails. It does not control a capture this runtime did not start. Controls affect the selected **Studio process**, not just one DataModel within it; don't overlap another profiling task. The frame limit is an upper bound. `micro-stop` and `micro` report the size of LibMP's usable frame range. A zero count can occur even when the file contains frame timings or counters. It does not establish that one frame overflowed a thread log. Retry under lighter load or use `perf start` for frame timings. Start just before the event and stop within a second after it.
 
 Edit-mode diagnostics can run during a sync, without changing its target or acquiring its mutation lock. Studio must still yield to handle the capture; a busy engine can delay it. Capture the relevant interval, not just the idle frames after the operation.
 
-Keep the generated `.gprx.json` sidecar with its dump. It records the runtime, PID, Studio/Renium versions, capture time and file hash; analysis checks that it matches. Raw dumps without a sidecar are also supported.
+When you move a dump, move its `.gprx.json` sidecar with it. It records the runtime, PID, Studio/Renium versions, capture time and file hash; analysis checks that it matches. Raw dumps without a sidecar are also supported.
 
 Analysis runs offline, outside Studio. It returns the five slowest frames in the newest continuous segment, with bounded per-thread scope and counter summaries. `--frame` selects one capture frame; results also give its absolute frame ID. Filters narrow the data; `--top 1–50` bounds output, and `--out FILE.json` saves the result. The original `.gprx` retains all captured data.
 

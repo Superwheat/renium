@@ -17,6 +17,7 @@ use serde_json::{Value, json};
 
 use crate::cli::queue::{is_lookup, read_only};
 use crate::system::LockRecover;
+use crate::system::captures::is_image_file_name;
 
 pub(crate) mod register;
 mod replies;
@@ -72,10 +73,10 @@ const QUICK_START: &str = concat!(
     env!("CARGO_PKG_VERSION"),
     " for Roblox Studio. Start with the work. Target errors name the choices. Skip status/cs/lst and version checks. ",
     "Use steps, place and outputMode once. sr A B:20-45 or sg TEXT --fn reads local scripts. ",
-    "After edits use test --push FILE... --until EXPR --server LUAU --shot out.png for a verified one-shot Play check. ",
+    "After edits use test --push FILE... --until EXPR --server LUAU --shot for a verified one-shot Play check. ",
     "For interactive Play use play -s, lc CODE or l --server CODE, then play -x. Restart your own test with play -r --device NAME (off clears). ",
-    "Use wait -p 1 EXPR --result EXPR --shot out.png or inp -p 1 click PATH wait-for PATH 5s --shot out.png. ",
-    "sc [-p 1|--studio] out.png. gm PROMPT --name NAME --wait-job. oc CATEGORY ACTION, oc routes for discovery. See RENIUM.md."
+    "Use wait -p 1 EXPR --result EXPR --shot or inp -p 1 click PATH wait-for PATH 5s --shot. ",
+    "sc [-p 1|--studio]. Captures need no path or cleanup; name a file only when the user wants it. gm PROMPT --name NAME --wait-job. oc CATEGORY ACTION, oc routes for discovery. See RENIUM.md."
 );
 
 fn tool(base: &Path) -> Value {
@@ -116,7 +117,7 @@ fn tool(base: &Path) -> Value {
                     "type": "string",
                     "description": "Text fed to each command's stdin, for --batch -, -j - and se --new",
                 },
-                "images":{"type":"string","enum":["all","last","none"],"description":"Inline captures that fit, or save only. Default all."},
+                "images":{"type":"string","enum":["all","last","none"],"description":"Inline captures that fit, or only their paths. Default all."},
                 "outputMode":{"type":"string","enum":["text","json","pretty"],"description":"Default --output-mode across steps"},
                 "more":{"type":"string","description":"Read the next page using only the returned token"},
                 "timing":{"type":"boolean","description":"Per-step queue, startup and execution times"},
@@ -680,7 +681,7 @@ impl Server {
                 Some((i, "wait")) if args.get(i + 1).is_some_and(|s| crate::studio::automation::fixed_wait_seconds(s).is_some())))
             && !self.suggested_conditions.swap(true, Ordering::Relaxed)
         {
-            content.push(text_content("Wait for readiness with wait --server EXPR --result EXPR, wait -p 1 EXPR --shot out.png or inp wait-for PATH 5s --shot out.png.".into()));
+            content.push(text_content("Wait for readiness with wait --server EXPR --result EXPR, wait -p 1 EXPR --shot or inp wait-for PATH 5s --shot.".into()));
         }
         if let Some(notice) = crate::app::update::take_mcp_update_notice() {
             let version = self.run_step_subprocess(&["--version".into()], None, &cwd, cancelled);
@@ -1024,11 +1025,6 @@ fn collect_image_paths_from_json(value: &Value, out: &mut Vec<String>) {
         }
         _ => {}
     }
-}
-
-fn is_image_file_name(path: &str) -> bool {
-    let lower = path.to_ascii_lowercase();
-    lower.ends_with(".png") || lower.ends_with(".jpg") || lower.ends_with(".jpeg")
 }
 
 fn mime_type_for_image(path: &Path) -> Option<&'static str> {

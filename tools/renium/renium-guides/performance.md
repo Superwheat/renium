@@ -19,10 +19,10 @@ rbx perf snapshot --player 1
 rbx perf start --player 1 --seconds 10
 rbx perf read --player 1 --capture ID
 rbx perf stop --player 1 --capture ID
-rbx perf export --player 1 --capture ID --out reports/performance.json
+rbx perf export --player 1 --capture ID
 ```
 
-Keep the `captureId` from `start`; `read`, `stop` and `export` require it. Capture stops at its duration limit; `stop` ends it earlier. `read` returns percentiles and the five slowest frames. Request `--page N` only for raw samples. `export` saves every frame and refuses an unfinished or changed capture.
+Keep the `captureId` from `start`; `read`, `stop` and `export` require it. Capture stops at its duration limit; `stop` ends it earlier. `read` returns percentiles and the five slowest frames. Request `--page N` only for raw samples. `export` saves every frame as JSON, returns its path and refuses an unfinished or changed capture. Without `--out FILE` the files of `export`, `heap`, `micro` and `micro-stop` stay out of the project and Renium removes them later; name a file only when the user should have it.
 
 Target a play client with `--player`, the play server with `--server`, or Edit mode by omitting both. These commands never start Play. Reuse an existing runtime when the question requires runtime measurements.
 
@@ -33,11 +33,11 @@ Engine timings overlap and may retain their last reported value during a stall. 
 ## Luau heap snapshots
 
 ```powershell
-rbx perf heap --server --out reports/server-heap.json
-rbx perf heap --player 1 --out reports/client-heap.json
+rbx perf heap --server
+rbx perf heap --player 1
 ```
 
-`heap` asks the play server or a play client for the report behind Studio's Luau Heap tool and saves it as JSON. The result summarises memory categories, object tags, the scripts holding the most, and `unparentedInstanceReferences`: Instances no longer in the DataModel that Luau still references, each with the paths (script, table, key) keeping it alive. That is how a departed Player, a destroyed car or a finished round stays in memory. Snapshot, drive the suspected leak (kick players, run rounds), snapshot again and compare the counts; the file holds the full per-script graph (`Report.Graph`) and every root (`Refs.Roots`). Edit mode has no heap report; the snapshot needs a running Play session.
+`heap` asks the play server or a play client for the report behind Studio's Luau Heap tool and saves it as JSON at the returned `path`. The result summarises memory categories, object tags, the scripts holding the most, and `unparentedInstanceReferences`: Instances no longer in the DataModel that Luau still references, each with the paths (script, table, key) keeping it alive. That is how a departed Player, a destroyed car or a finished round stays in memory. Snapshot, drive the suspected leak (kick players, run rounds), snapshot again and compare the counts; the file holds the full per-script graph (`Report.Graph`) and every root (`Refs.Roots`). Edit mode has no heap report; the snapshot needs a running Play session.
 
 ## MicroProfiler and resource limits
 

@@ -239,19 +239,6 @@ fn vector(object: &Map<String, Value>, names: &[&str]) -> Result<Option<String>>
 
 pub(super) fn shot(root: &Path, parameters: &Value) -> Result<ShotArgs> {
     let object = object(parameters)?;
-    let output = string(object, "output")
-        .or_else(|| {
-            string(object, "captureId")
-                .or_else(|| string(object, "capture_id"))
-                .map(|id| format!("{id}.png"))
-        })
-        .unwrap_or_else(|| "shot.png".to_string());
-    let output = PathBuf::from(output);
-    let output = if output.is_absolute() {
-        output
-    } else {
-        root.join(output)
-    };
     let camera_position = vector(object, &["cameraPosition", "camera_position"])?;
     let look_at = vector(object, &["lookAt", "lookAtPosition", "look_at_position"])?;
     if camera_position.is_some() != look_at.is_some() {
@@ -270,7 +257,7 @@ pub(super) fn shot(root: &Path, parameters: &Value) -> Result<ShotArgs> {
         annotate: string(object, "annotate"),
         wait_assets: optional_number(object, "waitAssets")?,
         bridge: bridge(object)?,
-        output,
+        output: string(object, "output").map(|output| root.join(output)),
         path: None,
         player,
         studio,
@@ -375,4 +362,18 @@ pub(super) fn review(parameters: &Value) -> Result<EditorReviewDecisionArgs> {
         review_id: string(object, "reviewId"),
         bridge: bridge(object)?,
     })
+}
+
+#[test]
+fn an_unnamed_shot_is_not_given_a_file_in_the_project() {
+    let output = |output: Value| {
+        shot(Path::new("project"), &serde_json::json!({"output":output}))
+            .unwrap()
+            .output
+    };
+    assert_eq!(output(Value::Null), None);
+    assert_eq!(
+        output("docs/a.png".into()),
+        Some(Path::new("project").join("docs/a.png"))
+    );
 }

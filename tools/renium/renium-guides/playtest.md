@@ -16,12 +16,12 @@ One-client checks (UI, HUD, menus, a single car) use ordinary Play: `rbx play -s
 
 ```powershell
 rbx status
-rbx test --push RoundHandler --at Workspace.Lobby.Pad --until 'shared.RoundHandler ~= nil' --server 'return shared.RoundHandler.GameState' --shot check.png   # push, restart Play, check, screenshot, surface errors, stop the new session
+rbx test --push RoundHandler --at Workspace.Lobby.Pad --until 'shared.RoundHandler ~= nil' --server 'return shared.RoundHandler.GameState' --shot   # push, restart Play, check, screenshot, surface errors, stop the new session
 rbx play -s                         # ordinary Play: one window
 rbx play -s --players 2             # local server and two clients
 rbx play -s --players 2 --until 'shared.RoundHandler ~= nil'   # wait for the game to load, then set the state the check needs
 rbx play -s --no-ready                 # return before the players have joined
-rbx play -s --until 'shared.RoundHandler ~= nil' --console 40 --shot check.png --stop-after   # return the console + screenshot, then stop
+rbx play -s --until 'shared.RoundHandler ~= nil' --console 40 --shot --stop-after   # return the console + screenshot, then stop
 rbx play -s --at Workspace.Lobby.Pad --until 'game.Players:GetPlayers()[1]:GetAttribute("Checkpoint") == 1' --console 20 --stop-after   # stand the player on a part first
 rbx play -s --client-until 'game.Players.LocalPlayer.PlayerGui.Main.Shop.Visible' --client-result 'LUAU'   # wait on client 1, then read it
 rbx play -r                         # restart after a code change (stops, then starts the same way)

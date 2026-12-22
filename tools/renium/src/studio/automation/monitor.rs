@@ -43,7 +43,7 @@ pub(crate) struct MonitorArgs {
     server: bool,
     #[arg(
         long,
-        help = "Destination: JSON for export/analyze/heap, .gprx for micro"
+        help = "File to keep: JSON for export/analyze/heap, .gprx for micro"
     )]
     out: Option<PathBuf>,
     #[command(flatten)]
@@ -181,9 +181,20 @@ pub(crate) fn command(args: MonitorArgs) -> Result<()> {
     let export = args.action == "export";
     let heap = args.action == "heap";
     let saved = heap || matches!(args.action.as_str(), "micro" | "micro-stop");
-    if (export || saved) != args.out.is_some() || export && args.page.is_some() {
-        bail!("export/micro/heap require --out; export reads every frame");
+    if args.out.is_some() && !(export || saved) || export && args.page.is_some() {
+        bail!("--out applies to export/micro/heap; export reads every frame");
     }
+    let out = match args.out {
+        Some(path) => Some(std::path::absolute(path)?),
+        None if export || saved => {
+            let kind = if export || heap { "json" } else { "gprx" };
+            Some(captures::new_file(&format!(
+                "{}.{kind}",
+                automation_token(&args.action)
+            ))?)
+        }
+        None => None,
+    };
     let mut parameters = Parameters {
         frames: args.frames,
         action: if export { "read".into() } else { args.action },
@@ -193,11 +204,7 @@ pub(crate) fn command(args: MonitorArgs) -> Result<()> {
         player: args.player,
         server: args.server,
         target: heap.then(|| if args.server { "server" } else { "client" }.to_string()),
-        output_path: if saved {
-            Some(std::path::absolute(args.out.as_ref().unwrap())?)
-        } else {
-            None
-        },
+        output_path: out.clone().filter(|_| saved),
     };
     parameters.validate()?;
     let call = |parameters: &Parameters| {
@@ -213,7 +220,7 @@ pub(crate) fn command(args: MonitorArgs) -> Result<()> {
     if saved {
         return print_json_output(&result, false);
     }
-    if let Some(path) = args.out {
+    if let Some(path) = out {
         if result["state"] != "complete" {
             bail!("Stop the capture before exporting a stable, complete recording");
         }
@@ -258,7 +265,6 @@ pub(crate) fn command(args: MonitorArgs) -> Result<()> {
         let object = result.as_object_mut().context("Invalid capture response")?;
         object.remove("nextPage");
         object.remove("page");
-        let path = std::path::absolute(path)?;
         crate::system::files::atomic_write_file(&path, &serde_json::to_vec(&result)?)?;
         return print_json_output(
             &json!({"path":path,"runtimeId":runtime,"captureId":capture,"frameCount":expected_count}),
@@ -444,6 +450,28 @@ mod tests {
             let decoded = serde_json::from_value::<Parameters>(parameters);
             assert!(decoded.is_err() || decoded.unwrap().validate().is_err());
         }
+    }
+
+    #[test]
+    fn a_heap_snapshot_needs_no_file_name() {
+        use clap::Parser;
+        crate::daemon::TEST_DAEMON.set(Some(|_, params| json!({"path":params["outputPath"]})));
+        let saved = |out: &[&str]| {
+            let args = ["rbx", "perf", "heap", "--server"].iter().chain(out);
+            let crate::cli::Commands::PerformanceMonitor(args) =
+                crate::cli::Cli::try_parse_from(args).unwrap().command
+            else {
+                panic!("expected perf")
+            };
+            let result = crate::app::output::capture_json_output(|| command(args));
+            result.unwrap()["path"].as_str().map(PathBuf::from).unwrap()
+        };
+        let here = std::env::current_dir().unwrap();
+        let [unnamed, named] = [saved(&[]), saved(&["--out", "heap.json"])];
+        crate::daemon::TEST_DAEMON.set(None);
+        assert_eq!(unnamed.extension(), Some("json".as_ref()));
+        assert!(unnamed.is_absolute() && !unnamed.starts_with(&here));
+        assert_eq!(named, here.join("heap.json"));
     }
 
     #[test]
