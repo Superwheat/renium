@@ -1,89 +1,99 @@
-//! Which commands of a queue leave nothing behind for the next one.
-use clap::Parser;
+//! What a queue asks about a step's command line: whether it can run at all,
+//! and what it leaves behind for the steps after it.
+use std::ffi::OsString;
 
-use super::{Cli, Commands};
+use anyhow::Result;
 
-/// The arguments without leading global flags and a leading project root, which
-/// the entry point takes off before the command line is parsed.
-fn without_leading_root(mut args: &[String]) -> &[String] {
-    loop {
-        args = match args {
-            [flag, _, rest @ ..]
-                if matches!(
-                    flag.as_str(),
-                    "--daemon"
-                        | "--place"
-                        | "--project"
-                        | "--log-level"
-                        | "--color"
-                        | "--output-mode"
-                        | "--fields"
-                ) =>
-            {
-                rest
-            }
-            [flag, rest @ ..]
-                if flag.starts_with("--daemon=")
-                    || flag.starts_with("--place=")
-                    || flag.starts_with("--project=")
-                    || flag.starts_with("--log-level=")
-                    || flag.starts_with("--color=")
-                    || flag.starts_with("--output-mode=")
-                    || flag.starts_with("--fields=")
-                    || matches!(flag.as_str(), "--yes" | "--backtrace" | "--verbose")
-                    || (flag.starts_with("-v") && flag[1..].bytes().all(|b| b == b'v')) =>
-            {
-                rest
-            }
-            [flag, _, rest @ ..] if matches!(flag.as_str(), "-r" | "--root" | "--project-root") => {
-                return rest;
-            }
-            [flag, rest @ ..]
-                if flag.starts_with("--root=") || flag.starts_with("--project-root=") =>
-            {
-                return rest;
-            }
-            _ => return args,
-        };
+use super::{Commands, StartStopPlayArgs};
+use crate::automation::{commands, script_edit};
+use crate::studio::automation::{check_luau, check_play, check_wait};
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum StepKind {
+    Read,
+    Look,
+    Session,
+    PlayEnd,
+    Change,
+}
+
+pub(crate) fn read(args: &[String]) -> Result<Commands> {
+    let raw = std::iter::once("rbx")
+        .chain(args.iter().map(String::as_str))
+        .map(OsString::from)
+        .collect();
+    let (arguments, _) = crate::rewrite_leading_root_args(raw)?;
+    Ok(crate::read_arguments(arguments)?.0.command)
+}
+
+pub(crate) fn asks_for_help(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<clap::Error>()
+        .is_some_and(|error| !error.use_stderr())
+}
+
+fn play_kind(play: &StartStopPlayArgs) -> StepKind {
+    if play.push.is_some() {
+        StepKind::Change
+    } else if play.stop || play.restart {
+        StepKind::PlayEnd
+    } else {
+        StepKind::Session
     }
 }
 
-pub(crate) fn is_lookup(args: &[String]) -> bool {
-    read_only(args, false)
-}
+pub(crate) fn step_kind(args: &[String]) -> StepKind {
+    use StepKind::{Change, Look, Read, Session};
 
-// A failed syntax check must still block a later push.
-pub(crate) fn read_only(args: &[String], include_checks: bool) -> bool {
-    let args = without_leading_root(args);
-    let cli =
-        match Cli::try_parse_from(std::iter::once("rbx").chain(args.iter().map(String::as_str))) {
-            Ok(cli) => cli,
-            Err(error) => {
-                return matches!(
-                    error.kind(),
-                    clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::DisplayVersion
-                );
-            }
-        };
-    match cli.command {
-        Commands::CheckLuau(_) => include_checks,
-        Commands::ComparePlace(cmp) => !cmp.copy,
-        Commands::GetConsoleOutput(console) => !console.clear && !console.follow,
-        Commands::ExecuteLuau(luau) => luau.read_output.is_some(),
-        Commands::OpenCloud(cloud) => cloud.reads_only(),
-        Commands::StudioReopen(args) => args.check,
-        Commands::StudioDevice(args) => matches!(args.action.as_str(), "status" | "list"),
-        Commands::StudioAudio(args) => args.action == crate::studio::audio::Action::Status,
-        Commands::StudioFps(args) => args.action == crate::studio::fps::Action::Status,
-        Commands::RenderQuality(args) => args.action == "show",
-        Commands::NetworkSimulation(args) => matches!(args.action.as_str(), "show" | "presets"),
+    let command = match read(args) {
+        Ok(command) => command,
+        Err(error) if asks_for_help(&error) => return Read,
+        Err(_) => return Change,
+    };
+    let (reads, otherwise) = match command {
+        Commands::StartStopPlay(play) => (false, play_kind(&play)),
+        Commands::Test(test) => (false, play_kind(&test.into_play_args())),
+        Commands::Input(input) if commands::input_only_waits(&input) => (false, Look),
+        Commands::ExecuteLuau(luau) => (luau.read_output.is_some(), Look),
+        Commands::GetConsoleOutput(console) => (!console.clear && !console.follow, Look),
+        Commands::RecordReview(args) => (args.review.output.is_none(), Look),
+        Commands::ExecuteClientLuau(_)
+        | Commands::WaitUntil(_)
+        | Commands::Shot(_)
+        | Commands::PerformanceMonitor(_) => (false, Look),
+        Commands::StudioDevice(args) => {
+            (matches!(args.action.as_str(), "status" | "list"), Session)
+        }
+        Commands::StudioAudio(args) => {
+            (args.action == crate::studio::audio::Action::Status, Session)
+        }
+        Commands::StudioFps(args) => (args.action == crate::studio::fps::Action::Status, Session),
+        Commands::RenderQuality(args) => (args.action == "show", Session),
+        Commands::NetworkSimulation(args) => {
+            (matches!(args.action.as_str(), "show" | "presets"), Session)
+        }
+        Commands::Input(_)
+        | Commands::Press(_)
+        | Commands::Type(_)
+        | Commands::Goto(_)
+        | Commands::RecordStart(_)
+        | Commands::RecordEnd(_)
+        | Commands::PerformanceProfile(_)
+        | Commands::Studio(_) => (false, Session),
+        Commands::PushEditorChanges(push) => (push.verify, Change),
+        Commands::ComparePlace(cmp) => (!cmp.copy, Change),
+        Commands::OpenCloud(cloud) => (cloud.reads_only(), Change),
+        Commands::StudioReopen(args) => (args.check, Change),
         Commands::Daemon(args) => {
             use crate::project::workflows::DaemonCommand;
-            matches!(args.command, DaemonCommand::Status(_) | DaemonCommand::List)
+            (
+                matches!(args.command, DaemonCommand::Status(_) | DaemonCommand::List),
+                Change,
+            )
         }
-        Commands::EditorRevert(args) => args.list || args.preview.is_some() || args.print,
-        Commands::RecordReview(args) => args.review.output.is_none(),
+        Commands::EditorRevert(args) => (args.list || args.preview.is_some() || args.print, Change),
         Commands::Help(_)
+        | Commands::CheckLuau(_)
         | Commands::ScriptSearch(_)
         | Commands::ScriptGrep(_)
         | Commands::ScriptRead(_)
@@ -102,7 +112,22 @@ pub(crate) fn read_only(args: &[String], include_checks: bool) -> bool {
         | Commands::JobStatus(_)
         | Commands::LiveStatus(_)
         | Commands::StudioStatus(_)
-        | Commands::LinkStatus(_) => true,
-        _ => false,
+        | Commands::LinkStatus(_) => return Read,
+        _ => return Change,
+    };
+    if reads { Read } else { otherwise }
+}
+
+pub(crate) fn check(command: Commands) -> Result<()> {
+    match command {
+        Commands::ExecuteLuau(luau) => check_luau(luau),
+        Commands::ExecuteClientLuau(luau) => check_luau(luau.into_luau_args()?),
+        Commands::WaitUntil(wait) => check_wait(&wait),
+        Commands::StartStopPlay(play) => check_play(&play).map(drop),
+        Commands::Test(test) => check_play(&test.into_play_args()).map(drop),
+        Commands::Input(input) => commands::check_input(input),
+        Commands::ScriptEdit(edit) => script_edit::check(edit),
+        Commands::External(args) => crate::plugins::check(args),
+        _ => Ok(()),
     }
 }

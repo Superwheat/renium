@@ -374,29 +374,118 @@ fn install_registers_claude_code_and_codex_once_and_uninstall_restores_them() {
     assert_eq!(fs::read_to_string(&codex_path).unwrap(), codex);
 }
 
+fn texts(result: &Value) -> Vec<&str> {
+    let content = result["content"].as_array().unwrap().iter();
+    content.map(|item| item["text"].as_str().unwrap()).collect()
+}
+
+fn batch_token(result: &Value) -> String {
+    let last = *texts(result).last().unwrap();
+    let (_, token) = last.split_once("{\"resume\":\"").expect(last);
+    token.split('"').next().unwrap().to_string()
+}
+
 #[test]
-fn a_failed_step_skips_writes_and_runs_later_reads() {
-    let scratch = Scratch::new("steps");
+fn a_stopped_batch_goes_on_with_only_the_corrected_step() {
+    for (index, failing) in [
+        json!({"args": ["ck", "-"], "stdin": "local = 1\n"}),
+        json!(["rf", "missing.mp4"]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let scratch = Scratch::new(&format!("stopped-{index}"));
+        let guide = scratch.0.join("RENIUM.md");
+        let mut server = Server::start(&scratch);
+        let result = server.call(json!({
+            "steps": [["ck", "-"], failing, ["init"], ["ps", "--help"], ["ck", "-"]],
+            "stdin": "return 1\n",
+        }));
+        assert_eq!(result["isError"], true, "{result}");
+        let shown = texts(&result);
+        assert_eq!(shown.len(), 5, "{result}");
+        assert!(shown[2].contains("Usage:"), "{result}");
+        assert!(shown[3].contains("\"checked\":1"), "{result}");
+        assert!(
+            shown[4].starts_with("step 2 failed; skipped step 3. "),
+            "{result}"
+        );
+        assert!(!guide.exists());
+
+        let resume = json!({"resume": batch_token(&result), "steps": [["ck", "-"]]});
+        let resumed = server.call(resume.clone());
+        assert_eq!(resumed["isError"], false, "{resumed}");
+        let shown = texts(&resumed);
+        assert_eq!(shown.len(), 2, "{resumed}");
+        assert!(shown[0].contains("\"checked\":1"), "{resumed}");
+        assert!(guide.exists());
+        let again = server.request("tools/call", json!({"name": "rbx", "arguments": resume}));
+        assert_eq!(again["error"]["code"], -32602, "{again}");
+    }
+}
+
+#[test]
+fn a_batch_with_a_step_that_cannot_run_is_refused_before_it_starts() {
+    let scratch = Scratch::new("refused");
+    let guide = scratch.0.join("RENIUM.md");
     let mut server = Server::start(&scratch);
-    let result = server.call(json!({
-        "steps": [["ck", "-"], ["no-such-command"], ["init"], ["ps", "--help"], ["ck", "-"]],
-        "stdin": "return 1\n",
-    }));
+    let refused = [
+        (json!(["pl", "--bogus"]), "--bogus"),
+        (json!(["no-such-command"]), "Unknown command"),
+        (
+            json!(["wait", "game.Ready", "--client", "1"]),
+            "unexpected argument '1'",
+        ),
+        (json!(["l", "return ("]), "Invalid Luau syntax"),
+        (json!(["l", "-a", "{key", "return ..."]), "not valid JSON"),
+        (
+            json!({"args": ["lc", "-"], "stdin": "return function() return ... end"}),
+            "Invalid Luau syntax",
+        ),
+        (json!(["wait", "--server", "game.Ready and"]), "condition"),
+        (json!(["play", "-s", "--until", "=="]), "condition"),
+        (json!(["test", "--setup", "local = 1"]), "syntax"),
+        (json!(["play", "-s", "-x"]), "--start or --stop"),
+        (json!(["inp", "click"]), "needs a value"),
+        (
+            json!(["inp", "click", "Hud.Shop", "--result", "return ("]),
+            "result expression",
+        ),
+        (
+            json!({"args": ["se", "src/A.luau", "--new"], "stdin": "local = 1"}),
+            "src/A.luau",
+        ),
+    ];
+    let mut steps = vec![json!(["init"])];
+    steps.extend(refused.iter().map(|(step, _)| step.clone()));
+    steps.push(json!(["wait", "1ms"]));
+    let result = server.call(json!({"steps": steps}));
     assert_eq!(result["isError"], true, "{result}");
-    let content = result["content"].as_array().unwrap();
-    let text = |index: usize| content[index]["text"].as_str().unwrap();
-    assert_eq!(content.len(), 5, "{result}");
-    assert!(text(2).contains("Usage:"), "{result}");
+    let shown = texts(&result);
+    assert_eq!(shown.len(), refused.len() + 1, "{result}");
+    for (index, (_, reason)) in refused.iter().enumerate() {
+        let number = format!("step {}: ", index + 2);
+        assert!(
+            shown[index].starts_with(&number) && shown[index].contains(reason),
+            "{reason}: {result}"
+        );
+    }
     assert!(
-        text(1).contains("Unknown command 'no-such-command'"),
+        shown.last().unwrap().starts_with("Nothing ran. "),
         "{result}"
     );
-    assert_eq!(
-        serde_json::from_str::<Value>(text(3)).unwrap()["checked"],
-        1
-    );
-    assert_eq!(text(4), "step 2 failed; skipped steps 3", "{result}");
-    assert!(!scratch.0.join("RENIUM.md").exists());
-    let broken = server.call(json!({"args": ["ck", "-"], "stdin": "local = 1\n"}));
-    assert_eq!(broken["isError"], true, "{broken}");
+    assert!(!guide.exists());
+
+    let result = server.call(json!({
+        "steps": [["init"], ["ck", "--bogus"], ["--version"]],
+        "stdin": "return 1\n",
+    }));
+    assert!(!guide.exists(), "{result}");
+    let resumed = server.call(json!({"resume": batch_token(&result), "args": ["ck", "-"]}));
+    assert_eq!(resumed["isError"], false, "{resumed}");
+    let shown = texts(&resumed);
+    assert_eq!(shown.len(), 3, "{resumed}");
+    assert!(shown[1].contains("\"checked\":1"), "{resumed}");
+    assert!(shown[2].contains(VERSION), "{resumed}");
+    assert!(guide.exists());
 }
