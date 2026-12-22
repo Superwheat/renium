@@ -1,6 +1,7 @@
 pub(crate) mod captures;
 pub(crate) mod files;
 pub(crate) mod net;
+pub(crate) mod picture;
 pub(crate) mod project_access;
 pub(crate) mod text;
 pub(crate) mod tools;

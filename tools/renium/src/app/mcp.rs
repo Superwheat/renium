@@ -127,7 +127,7 @@ fn tool(base: &Path) -> Value {
                     "type": "string",
                     "description": "Text fed to each command's stdin, for l -, lc -, se --new and --batch -",
                 },
-                "images":{"type":"string","enum":["all","last","none"],"description":"Inline captures that fit, or only their paths. Default all."},
+                "images":{"type":"string","enum":["all","full","last","none"],"description":"Inline captures at a size that keeps small text readable (all, the default), at every pixel (full), only the last, or only their paths"},
                 "outputMode":{"type":"string","enum":["text","json","pretty"],"description":"Default --output-mode across steps"},
                 "more":{"type":"string","description":"Read the next page using only the returned token"},
                 "timing":{"type":"boolean","description":"Per-step queue, startup and execution times"},
@@ -288,6 +288,7 @@ impl StepInput {
 enum Images {
     #[default]
     All,
+    Full,
     Last,
     None,
 }
@@ -741,8 +742,16 @@ impl Server {
                 }
             }
             if arguments.images != Images::None {
-                let captures =
-                    extract_step_images(&args, &answer.text, &step.cwd, self.replies.image_limit());
+                let mut captures = extract_step_images(
+                    &args,
+                    &answer.text,
+                    &step.cwd,
+                    self.replies.image_limit(),
+                    arguments.images == Images::Full,
+                );
+                for image in &mut captures {
+                    image.beside = content.len();
+                }
                 if arguments.images == Images::Last && !captures.is_empty() {
                     images.clear();
                 }
@@ -1248,10 +1257,24 @@ fn extract_step_images(
     output: &str,
     cwd: &Path,
     limit: usize,
+    full: bool,
 ) -> Vec<replies::Image> {
     if !step_captures_screenshot(args) {
         return Vec::new();
     }
+    // A crop and a frame of a video were asked for to see detail, and a sheet
+    // of frames is shrunk as it is made.
+    let detail = full
+        || args
+            .iter()
+            .any(|arg| arg.split('=').next() == Some("--crop"))
+        || matches!(
+            step_subcommand(args),
+            Some((
+                _,
+                "re" | "rf" | "record-end" | "record-frames" | "record-review"
+            ))
+        );
     let mut raw_paths = Vec::new();
     if let Some(value) = step_output(output) {
         collect_image_paths_from_json(&value, &mut raw_paths);
@@ -1277,7 +1300,10 @@ fn extract_step_images(
         let Some(mime) = mime_type_for_image(&full) else {
             continue;
         };
-        blocks.push(replies::capture(&full, mime, limit));
+        let sheet = full
+            .parent()
+            .is_some_and(|folder| folder.extension().is_some_and(|name| name == "review"));
+        blocks.push(replies::capture(&full, mime, limit, detail || sheet));
     }
     blocks
 }
@@ -1785,6 +1811,7 @@ mod tests {
                 &serde_json::to_string_pretty(&value).unwrap(),
                 &root,
                 MAX_INLINE_IMAGE_BYTES,
+                false,
             );
             let result = replies::Replies::default().finish(
                 vec![text_content("after".into())],
@@ -1803,6 +1830,7 @@ mod tests {
             r#"{"path":"shot.png"}"#,
             &root,
             MAX_INLINE_IMAGE_BYTES,
+            false,
         );
         let result = replies::Replies::default().finish(Vec::new(), images, false);
         assert!(
@@ -1811,6 +1839,41 @@ mod tests {
                 .unwrap()
                 .contains("inline limit")
         );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_large_capture_goes_inline_smaller_with_its_width_in_click_points() {
+        let root = crate::tests::support::temp_dir("step-image-size");
+        let write = |name: &str| {
+            let file = std::fs::File::create(root.join(name)).unwrap();
+            let encoder = png::Encoder::new(file, 2199, 886);
+            let mut writer = encoder.write_header().unwrap();
+            writer.write_image_data(&vec![0; 2199 * 886]).unwrap();
+        };
+        write("shot.png");
+        std::fs::create_dir(root.join("a.mp4.review")).unwrap();
+        write("a.mp4.review/selection.png");
+        let text = r#"{"path":"shot.png","clickAs":"X,Y@2199"}"#;
+        let sheet = r#"{"framesReview":"a.mp4.review/selection.png"}"#;
+        for (cmd, text, full, width) in [
+            ("sc", text, false, 1391),
+            ("sc", text, true, 2199),
+            ("sc --crop Hud", text, false, 2199),
+            ("inp click A --frames-ms 0,90", sheet, false, 2199),
+        ] {
+            let args = cmd.split(' ').map(str::to_string).collect::<Vec<_>>();
+            let mut images = extract_step_images(&args, text, &root, MAX_INLINE_IMAGE_BYTES, full);
+            assert_eq!(images.len(), 1, "{cmd}");
+            images[0].beside = 1;
+            let content = vec![text_content("before".into()), text_content(text.into())];
+            let result = replies::Replies::default().finish(content, images, false);
+            let shown = base64::decode(result["content"][2]["data"].as_str().unwrap()).unwrap();
+            let shown = png::Decoder::new(&shown[..]).read_info().unwrap();
+            assert_eq!(shown.info().width, width, "{cmd}");
+            let expected = text.replace("2199", &width.to_string());
+            assert_eq!(result["content"][1]["text"], expected);
+        }
         std::fs::remove_dir_all(root).unwrap();
     }
 

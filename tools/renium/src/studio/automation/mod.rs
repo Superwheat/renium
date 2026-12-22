@@ -5726,9 +5726,9 @@ pub(crate) fn shot_result(args: &ShotArgs, bridge: &BridgeServer) -> Result<Valu
     if cfg!(windows)
         && gui_target == BridgeTarget::Client
         && args.crop.is_none()
-        && let Some(size) = gui_capture::click_size(bridge, player, info.as_ref(), width, height)
+        && gui_capture::shows_the_screen(bridge, player, info.as_ref(), (width, height))
     {
-        result["clickSize"] = size;
+        result["clickAs"] = json!(format!("X,Y@{width}"));
     }
     if let Some(info) = info {
         result["gui"] = info;
@@ -7295,7 +7295,7 @@ mod compact_result_tests {
                     "shot": {
                         "ok": true, "action": "shot", "path": "a.png", "width": 1654, "height": 760,
                         "window": "Studio", "target": "studio", "deviceSimulation": true,
-                        "clickSize": [874, 402],
+                        "clickAs": "X,Y@1654",
                     },
                 }),
                 false
@@ -7304,7 +7304,7 @@ mod compact_result_tests {
                 "clients": 1, "ok": true,
                 "shot": {
                     "ok": true, "path": "a.png", "width": 1654, "height": 760, "target": "studio",
-                    "clickSize": [874, 402],
+                    "clickAs": "X,Y@1654",
                 },
             })
         );
@@ -7348,14 +7348,14 @@ mod compact_result_tests {
         let mut shot = json!({
             "ok": true, "action": "shot", "path": "a.png", "width": 2199, "height": 886,
             "window": "Studio", "target": "play-client", "deviceSimulation": false,
-            "clickSize": [1759, 709],
+            "clickAs": "X,Y@2199",
         });
         compact_input_result(op::SHOT, &mut shot, None);
         assert_eq!(
             shot,
             json!({
                 "ok": true, "path": "a.png", "width": 2199, "height": 886,
-                "target": "play-client", "clickSize": [1759, 709],
+                "target": "play-client", "clickAs": "X,Y@2199",
             })
         );
 

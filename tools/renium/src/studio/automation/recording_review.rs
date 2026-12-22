@@ -340,35 +340,14 @@ impl Sheet {
         let left = (index % self.columns) * cell_width;
         let top =
             (index / self.columns) * (self.tile.1 + if self.labels { LABEL_HEIGHT } else { 0 });
-        if self.tile == self.source {
-            for (row, pixels) in source.chunks_exact(self.source.0 * 3).enumerate() {
-                let offset = ((top + row) * self.width + left) * 3;
-                self.pixels[offset..offset + pixels.len()].copy_from_slice(pixels);
-            }
+        let tile = if self.tile == self.source {
+            std::borrow::Cow::Borrowed(source)
         } else {
-            // Area averaging preserves thin UI strokes when shrinking; no extra image library.
-            for y in 0..self.tile.1 {
-                for x in 0..self.tile.0 {
-                    let mut sum = [0u64; 3];
-                    let x0 = x * self.source.0 / self.tile.0;
-                    let x1 = (x + 1) * self.source.0 / self.tile.0;
-                    let y0 = y * self.source.1 / self.tile.1;
-                    let y1 = (y + 1) * self.source.1 / self.tile.1;
-                    for row in y0..y1 {
-                        for column in x0..x1 {
-                            let offset = (row * self.source.0 + column) * 3;
-                            for channel in 0..3 {
-                                sum[channel] += u64::from(source[offset + channel]);
-                            }
-                        }
-                    }
-                    let count = ((x1 - x0) * (y1 - y0)) as u64;
-                    let offset = ((top + y) * self.width + left + x) * 3;
-                    for (channel, value) in sum.iter().enumerate() {
-                        self.pixels[offset + channel] = (value / count) as u8;
-                    }
-                }
-            }
+            crate::system::picture::area_average(source, self.source, self.tile, 3).into()
+        };
+        for (row, pixels) in tile.chunks_exact(self.tile.0 * 3).enumerate() {
+            let offset = ((top + row) * self.width + left) * 3;
+            self.pixels[offset..offset + pixels.len()].copy_from_slice(pixels);
         }
         if self.labels {
             self.label(

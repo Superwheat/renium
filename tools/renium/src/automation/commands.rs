@@ -709,14 +709,15 @@ fn script_file_for_multi_edit(
 }
 
 fn target(value: &str) -> Result<Map<String, Value>> {
-    let mut result = Map::new();
-    if let Some((x, y)) = value.split_once(',') {
-        result.insert("x".to_string(), json!(x.trim().parse::<i32>()?));
-        result.insert("y".to_string(), json!(y.trim().parse::<i32>()?));
-    } else {
-        result.insert("path".to_string(), json!(value));
+    if let Some(point) = point(value) {
+        return Ok(point);
     }
-    Ok(result)
+    if value.contains(',') && value.starts_with(|c: char| c.is_ascii_digit() || c == '-') {
+        bail!(
+            "'{value}' is no point; write X,Y in whole pixels, with @WIDTH for one read off a picture that wide (640,300@1391)"
+        );
+    }
+    Ok(Map::from_iter([("path".to_string(), json!(value))]))
 }
 
 fn action(name: &str) -> &'static str {
@@ -768,11 +769,19 @@ fn trigger_value(value: &str) -> Result<f32> {
         .with_context(|| format!("trigger takes a value between 0 and 1, not '{value}'"))
 }
 
+/// `X,Y` on the client's screen, or `X,Y@WIDTH` on a picture of it that wide.
 fn point(value: &str) -> Option<Map<String, Value>> {
-    let (x, y) = value.split_once(',')?;
+    let (at, width) = match value.split_once('@') {
+        Some((at, width)) => (at, Some(width.trim().parse::<u32>().ok()?)),
+        None => (value, None),
+    };
+    let (x, y) = at.split_once(',')?;
     let mut result = Map::new();
     result.insert("x".to_string(), json!(x.trim().parse::<i32>().ok()?));
     result.insert("y".to_string(), json!(y.trim().parse::<i32>().ok()?));
+    if let Some(width) = width.filter(|width| *width > 0) {
+        result.insert("ofWidth".to_string(), json!(width));
+    }
     Some(result)
 }
 
@@ -919,6 +928,7 @@ fn input_actions(tokens: &[String]) -> Result<Vec<Value>> {
                 let name = match key.as_str() {
                     "path" => "toPath",
                     "x" => "toX",
+                    "ofWidth" => "toOfWidth",
                     _ => "toY",
                 };
                 entry.insert(name.to_string(), end_value);
@@ -1347,10 +1357,8 @@ pub(crate) fn input(mut args: InputArgs, project: Option<&Path>) -> Result<()> {
             let shot = capture(path)
                 .context("Input completed. Retry just the capture with sc on the same player")?;
             result["shot"] = shot["path"].clone();
-            if !shot["clickSize"].is_null() {
-                for key in ["width", "height", "clickSize"] {
-                    result[key] = shot[key].clone();
-                }
+            if let Some(point) = shot.get("clickAs") {
+                result["clickAs"] = point.clone();
             }
             requested_shot = path
                 .clone()
@@ -1478,7 +1486,7 @@ mod open_check_tests {
             json!({
                 "ok": true, "action": "shot", "path": "a.png", "width": 2199, "height": 886,
                 "window": "Client", "target": "play-client", "deviceSimulation": false,
-                "clickSize": [1759, 709],
+                "clickAs": "X,Y@2199",
             })
         }));
         let after = answer("inp key E --shot a.png");
@@ -1487,8 +1495,7 @@ mod open_check_tests {
         assert_eq!(
             after,
             json!({
-                "actions": 1, "shot": "a.png", "width": 2199, "height": 886,
-                "clickSize": [1759, 709],
+                "actions": 1, "shot": "a.png", "clickAs": "X,Y@2199",
             })
         );
         assert_eq!(
@@ -1497,7 +1504,7 @@ mod open_check_tests {
                 "ok": false, "actions": 1,
                 "shot": {
                     "ok": true, "path": "a.png", "width": 2199, "height": 886,
-                    "target": "play-client", "clickSize": [1759, 709],
+                    "target": "play-client", "clickAs": "X,Y@2199",
                 },
             })
         );
@@ -1552,6 +1559,42 @@ mod open_check_tests {
         ] {
             let actions = input_actions(&words(&format!("wait-for X {duration}"))).unwrap();
             assert_eq!(actions[0]["ms"], ms);
+        }
+        for (typed, meant) in [
+            ("sleep 500 pause 2s", "wait 500 wait 2s"),
+            ("tap Shop.Buy tap 640,300", "click Shop.Buy click 640,300"),
+            (
+                "key W 2s key E 1500 key One",
+                "hold W 2s hold E 1500 key One",
+            ),
+        ] {
+            let read = |line| input_actions(&words(line)).unwrap();
+            assert_eq!(read(typed), read(meant), "{typed}");
+        }
+        assert_eq!(
+            input_actions(&words("click 640,300@1391 drag 1,2@1391 30,40@1391")).unwrap(),
+            [
+                json!({"action": "click", "x": 640, "y": 300, "ofWidth": 1391}),
+                json!({"action": "drag", "x": 1, "y": 2, "ofWidth": 1391, "toX": 30, "toY": 40, "toOfWidth": 1391}),
+            ]
+        );
+        let refusal = input_actions(&words("click 640.5,300"))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            refusal.contains("'640.5,300' is no point; write X,Y"),
+            "{refusal}"
+        );
+        let mut actions = words("click Shop.Open screenshot after.png");
+        let shot = lift_closing_shot(&mut actions);
+        assert_eq!(shot, Some(Some("after.png".into())));
+        assert_eq!(actions, ["click", "Shop.Open"]);
+        for whole in [
+            "click Shop.Open",
+            "click Shop shot out.png click B",
+            "shot Shop a.png",
+        ] {
+            assert_eq!(lift_closing_shot(&mut words(whole)), None, "{whole}");
         }
         let usage = input_actions(&words("no-such-action"))
             .unwrap_err()

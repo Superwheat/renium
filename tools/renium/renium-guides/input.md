@@ -34,8 +34,8 @@ When none did, a `note` on the hit says so: `no ClickDetector` (a tool or a scri
 Input goes through the game's own input pipeline: the cursor, window focus and physical input stay untouched. Keys that Roblox binds itself act as they do for a player: `key 1` equips the first hotbar tool and unequips it again, `key Tab` toggles the player list, `key Escape` opens and closes the Roblox menu, `key F9` opens the console.
 A left `click X,Y` on a hotbar slot selects it, and `hits` names the slot. Both need a Windows Play client; where Renium cannot send one, the action fails and says why.
 
-`X,Y` counts Roblox UI units from the top-left corner of the client's screen. A point read off a capture of that client is a click point as it stands, unless the reply has `clickSize`: the picture then has another size than the screen (display scaling, a simulated device), and `clickSize` is the whole picture's size in click units.
-With `"width":2199,"height":886,"clickSize":[1759,709]` click `x*1759/2199,y*709/886`. A `--crop` reply gives the element's click point as `gui.crop.x` and `gui.crop.y`. On macOS a capture shows the whole Studio window; click GUI paths there.
+`X,Y` counts Roblox UI units from the top-left corner of the client's screen. A point read off a capture is written with the picture's width behind it, as `clickAs` in the reply shows: with `"clickAs":"X,Y@1391"` a button seen at 640,300 is `click 640,300@1391`. Every action that takes `X,Y` takes it.
+A `--crop` reply gives the element's click point as `gui.crop.x` and `gui.crop.y`. On macOS a capture shows the whole Studio window; click GUI paths there.
 
 A Roblox prompt (favorite, purchase, permission) or the open Roblox menu blocks virtual input: clicks land on the game under it and keys other than Escape fail with "CoreGUI has keyboard focus".
 `rbx inp -p 1 dismiss` answers the prompt at the screen center (`dismiss X,Y` for another point) with its own Cancel/No/Close/OK button (never one that may buy), hides it when that press fails, releases a focused Roblox text box, and closes the Roblox menu when that is open.
