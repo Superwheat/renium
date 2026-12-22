@@ -17,6 +17,8 @@ local MOUSE_PROBE_NAME = "__ReniumMouseProbe"
 local KEY_OBSERVE_SECONDS = 0.5
 local DRAG_MIN_MOVES = 4
 local RELEASE_OBSERVE_FRAMES = 6
+local POINTER_OBSERVE_SECONDS = 0.25
+local COVER_DEPTH_STUDS = 0.05
 local MOUSE_RAY_STUDS = 10000
 local AIM_GRID = 8
 local MOUSE_BUTTON_NAMES = { MouseButton1 = "left", MouseButton2 = "right", MouseButton3 = "middle" }
@@ -1133,8 +1135,9 @@ end
 	end
 
 	-- Whether a player sees `instance`, and what decides it: the nearest of it
-	-- and its ancestors with Visible=false, else its ScreenGui. An instance
-	-- outside every ScreenGui is not seen and has no second result.
+	-- and its ancestors with Visible=false, else its ScreenGui, BillboardGui or
+	-- SurfaceGui. An instance outside all of them is not seen and has no second
+	-- result.
 	local function isEffectivelyVisible(instance)
 		local current = instance
 		while current ~= nil do
@@ -1142,12 +1145,20 @@ end
 				if not current.Visible then
 					return false, current
 				end
-			elseif current:IsA("ScreenGui") then
+			elseif current:IsA("LayerCollector") then
 				return current.Enabled, current
 			end
 			current = current.Parent
 		end
 		return false, nil
+	end
+
+	local function layerOf(instance)
+		return if instance:IsA("LayerCollector") then instance else instance:FindFirstAncestorWhichIsA("LayerCollector")
+	end
+
+	local function standsInWorld(layer): boolean
+		return layer ~= nil and (layer:IsA("BillboardGui") or layer:IsA("SurfaceGui"))
 	end
 
 	-- Where GUI space starts on the screen, and the screen's size.
@@ -1174,32 +1185,37 @@ end
 
 	-- Whether the center of `instance` is inside the screen and every ancestor
 	-- that clips it; the second result is the ancestor that clips it away.
-	local function guiCenterOnScreen(instance, insetX, insetY, screen)
-		local absPos = instance.AbsolutePosition
-		local absSize = instance.AbsoluteSize
-		local centerX = absPos.X + absSize.X / 2
-		local centerY = absPos.Y + absSize.Y / 2
-		local screenX = centerX + insetX
-		local screenY = centerY + insetY
-		if screenX < 0 or screenY < 0 or screenX > screen.X or screenY > screen.Y then
+	local function guiCenterOnScreen(instance, canvas)
+		if canvas.hidden then
 			return false, nil
 		end
-		local current = instance.Parent
-		while current ~= nil and not current:IsA("ScreenGui") do
-			if current:IsA("GuiObject") and (current.ClipsDescendants or current:IsA("ScrollingFrame")) then
-				local clipPos = current.AbsolutePosition
-				local clipSize = current.AbsoluteSize
-				if
-					centerX < clipPos.X
-					or centerX > clipPos.X + clipSize.X
-					or centerY < clipPos.Y
-					or centerY > clipPos.Y + clipSize.Y
-				then
+		local center = instance.AbsolutePosition + instance.AbsoluteSize / 2
+		local point, depth = canvas.show(center)
+		if
+			not (
+				depth > 0
+				and point.X >= 0
+				and point.Y >= 0
+				and point.X <= canvas.screen.X
+				and point.Y <= canvas.screen.Y
+			)
+		then
+			return false, nil
+		end
+		local current = instance
+		repeat
+			current = current.Parent
+			if
+				current:IsA("ScrollingFrame")
+				or ((current:IsA("GuiObject") or standsInWorld(current)) and current.ClipsDescendants)
+			then
+				local low = if current:IsA("GuiObject") then current.AbsolutePosition else Vector2.zero
+				local high = low + current.AbsoluteSize
+				if center.X < low.X or center.X > high.X or center.Y < low.Y or center.Y > high.Y then
 					return false, current
 				end
 			end
-			current = current.Parent
-		end
+		until current:IsA("LayerCollector")
 		return true, nil
 	end
 
@@ -1263,62 +1279,285 @@ end
 		return table.concat(parts, ".")
 	end
 
+	local function pathOf(object): string
+		local playerGui = object:FindFirstAncestorOfClass("PlayerGui")
+		if playerGui then
+			return guiOrdinalPath(playerGui, object)
+		elseif object:IsDescendantOf(workspace) then
+			return "Workspace." .. guiOrdinalPath(workspace, object)
+		end
+		return guiOrdinalPath(game, object)
+	end
+
+	local function worldBox(target)
+		if target:IsA("Model") then
+			return target:GetBoundingBox()
+		elseif target:IsA("Attachment") then
+			return target.WorldCFrame, Vector3.zero
+		end
+		return target.CFrame, target.Size
+	end
+
+	-- The camera's viewport starts behind the device's cutouts as well.
+	local function viewportCutout(): Vector2
+		local cutout = Vector2.new(0, 0)
+		pcall(function()
+			local guiService = game:GetService("GuiService") :: any
+			cutout = guiService:GetInsetArea(Enum.ScreenInsets.DeviceSafeInsets).Min
+				- guiService:GetInsetArea(Enum.ScreenInsets.None).Min
+		end)
+		return cutout
+	end
+
+	local function clickDetectorOf(part)
+		while part ~= nil and part ~= workspace do
+			local detector = part:FindFirstChildWhichIsA("ClickDetector")
+			if detector ~= nil then
+				return detector
+			end
+			part = part.Parent
+		end
+		return nil
+	end
+
+	local function clickScope(target)
+		local detector = clickDetectorOf(target)
+		if detector ~= nil then
+			return detector.Parent
+		end
+		local character = target
+		while character ~= nil and character:FindFirstChildOfClass("Humanoid") == nil do
+			character = character.Parent
+		end
+		return character or target
+	end
+
+	local function within(part, scope): boolean
+		return part ~= nil and scope ~= nil and (part == scope or part:IsDescendantOf(scope))
+	end
+
+	local function partUnder(position: Vector2, scope): (any, Vector3?)
+		local localPlayer = game:GetService("Players").LocalPlayer
+		local cutout = viewportCutout()
+		local ray = workspace.CurrentCamera:ViewportPointToRay(position.X - cutout.X, position.Y - cutout.Y)
+		local params = RaycastParams.new()
+		params.IgnoreWater = true
+		if localPlayer.Character then
+			params:AddToFilter(localPlayer.Character)
+		end
+		while true do
+			local hit = workspace:Raycast(ray.Origin, ray.Direction * MOUSE_RAY_STUDS, params)
+			if hit == nil then
+				return nil, nil
+			end
+			local part = hit.Instance
+			local unseen = part.Transparency > 0.95 and not part.CanCollide
+			if part == scope or not unseen or part:FindFirstChildWhichIsA("ClickDetector") then
+				return part, hit.Position
+			end
+			params:AddToFilter(part)
+		end
+	end
+
+	local function canvasOf(layer)
+		local insetX, insetY, screen = guiScreenArea()
+		local canvas: any = { inset = Vector2.new(insetX, insetY), screen = screen, inWorld = standsInWorld(layer) }
+		if not canvas.inWorld then
+			function canvas.show(point: Vector2): (Vector2, number)
+				return point + canvas.inset, 1
+			end
+			return canvas
+		end
+		local name = pathOf(layer)
+		local onFace = layer:IsA("SurfaceGui")
+		local stand = layer.Adornee or layer.Parent
+		if
+			stand == nil
+			or not stand:IsDescendantOf(workspace)
+			or not (stand:IsA("BasePart") or not onFace and (stand:IsA("Model") or stand:IsA("Attachment")))
+		then
+			canvas.hidden = `{name} has no Adornee in Workspace`
+			return canvas
+		end
+		local camera = workspace.CurrentCamera
+		local eye, cutout = camera.CFrame, viewportCutout()
+		local box, size = worldBox(stand)
+		local function project(place: Vector3): (Vector2, number)
+			local point = camera:WorldToViewportPoint(place)
+			return Vector2.new(point.X, point.Y) + cutout, point.Z
+		end
+		local middle
+		local facing = true
+		if onFace then
+			local out = Vector3.FromNormalId(layer.Face)
+			local up = if out.Y == 0 then Vector3.yAxis else Vector3.new(-out.Y, 0, 0)
+			local right = up:Cross(out)
+			middle = box * (out * size / 2)
+			facing = box:VectorToWorldSpace(out):Dot(eye.Position - middle) > 0
+			function canvas.show(point: Vector2): (Vector2, number)
+				local from = point / layer.AbsoluteSize * 2 - Vector2.one
+				return project(box * ((out + right * from.X - up * from.Y) * size / 2))
+			end
+		else
+			local turned = eye:ToObjectSpace(box)
+			local extents = (turned.XVector * size.X):Abs()
+				+ (turned.YVector * size.Y):Abs()
+				+ (turned.ZVector * size.Z):Abs()
+			middle = box * (layer.StudsOffsetWorldSpace + layer.ExtentsOffsetWorldSpace * size / 2)
+				+ eye:VectorToWorldSpace(layer.StudsOffset + layer.ExtentsOffset * extents / 2)
+			function canvas.show(point: Vector2): (Vector2, number)
+				local center, depth = project(middle)
+				local corner = layer.AbsoluteSize * (layer.SizeOffset * Vector2.new(1, -1) - Vector2.new(0.5, 0.5))
+				return center + corner + point, depth
+			end
+		end
+		local localPlayer = game:GetService("Players").LocalPlayer
+		local distance = (eye.Position - middle).Magnitude
+		if layer.MaxDistance > 0 and distance > layer.MaxDistance then
+			canvas.hidden = `{name} is {math.ceil(distance)} studs from the camera and has MaxDistance={layer.MaxDistance}`
+		elseif not facing then
+			canvas.hidden = `{name} faces away from the camera`
+		elseif not onFace and layer.PlayerToHideFrom == localPlayer then
+			canvas.hidden = `{name} has PlayerToHideFrom={localPlayer.Name}`
+		end
+		if onFace and not stand.CanQuery then
+			canvas.deaf = `{pathOf(stand)} has CanQuery=false`
+		elseif not onFace and not layer.Active then
+			canvas.deaf = `{name} has Active=false`
+		end
+		canvas.onFace = onFace
+		canvas.stand = if layer.AlwaysOnTop then nil else stand
+		return canvas
+	end
+
+	local function guiPlace(instance, canvas): (Vector2, Vector2, number)
+		local corner, size = instance.AbsolutePosition, instance.AbsoluteSize
+		local center, depth = canvas.show(corner + size / 2)
+		if canvas.onFace then
+			local low, high = center, center
+			for _, share in { Vector2.zero, Vector2.xAxis, Vector2.yAxis, Vector2.one } do
+				local point = canvas.show(corner + size * share)
+				low, high = low:Min(point), high:Max(point)
+			end
+			size = high - low
+		end
+		return center, size, depth
+	end
+
 	-- Why a player cannot see `instance`, as the end of a "is not visible: "
-	-- message with paths under `root`, or nil when it is shown: the nearest of
-	-- it and its ancestors with Visible=false, its ScreenGui with
-	-- Enabled=false, no ScreenGui around it, an AbsoluteSize without area, or
-	-- a center outside the screen or outside an ancestor that clips it.
-	local function guiNotVisibleReason(instance, root, insetX, insetY, screen): string?
+	-- message, or nil when it is shown: the nearest of it and its ancestors
+	-- with Visible=false, its gui with Enabled=false, no gui around it, what
+	-- keeps a gui in the world from being drawn, an AbsoluteSize without area,
+	-- or a center outside the screen or outside an ancestor that clips it.
+	local function guiNotVisibleReason(instance, canvas): string?
 		local visible, decider = isEffectivelyVisible(instance)
 		if not visible then
 			if decider == nil then
-				return "it is not inside a ScreenGui"
+				return "it is not inside a ScreenGui, BillboardGui or SurfaceGui"
 			elseif decider == instance then
 				return "it has Visible=false"
 			end
-			local property = if decider:IsA("ScreenGui") then "Enabled" else "Visible"
-			return `{guiOrdinalPath(root, decider)} has {property}=false`
+			local property = if decider:IsA("LayerCollector") then "Enabled" else "Visible"
+			return `{pathOf(decider)} has {property}=false`
+		elseif canvas.hidden then
+			return canvas.hidden
 		end
 		local size = instance.AbsoluteSize
-		if size.X <= 0 or size.Y <= 0 then
+		local center, depth = canvas.show(instance.AbsolutePosition + size / 2)
+		if depth <= 0 then
+			return "it is behind the camera; turn the camera or go there first (rbx go)"
+		elseif size.X <= 0 or size.Y <= 0 then
 			return ("it has AbsoluteSize %gx%g"):format(size.X, size.Y)
 		end
-		local onScreen, clippedBy = guiCenterOnScreen(instance, insetX, insetY, screen)
+		local onScreen, clippedBy = guiCenterOnScreen(instance, canvas)
 		if onScreen then
 			return nil
 		elseif clippedBy ~= nil then
-			return `its center is outside {guiOrdinalPath(root, clippedBy)}, which clips its descendants`
+			return `its center is outside {pathOf(clippedBy)}, which clips its descendants`
 		end
-		local position = instance.AbsolutePosition
 		return ("its center %d,%d is outside the %dx%d screen"):format(
-			math.round(position.X + size.X / 2 + insetX),
-			math.round(position.Y + size.Y / 2 + insetY),
-			screen.X,
-			screen.Y
+			math.round(center.X),
+			math.round(center.Y),
+			canvas.screen.X,
+			canvas.screen.Y
 		)
 	end
 
 	local function takesPress(object): boolean
+		local layer = layerOf(object)
+		if layer and layer:IsA("BillboardGui") then
+			return object:IsA("GuiObject") and object.Active and layer.Active
+		end
 		return object:IsA("GuiButton") or object:IsA("TextBox") or (object:IsA("GuiObject") and object.Active)
 	end
 
-	-- Whether a click at the center of `current` reaches it, and otherwise the
-	-- full name of the button, text box or Active element that takes it.
-	local function guiHitTest(current)
-		local absPos = current.AbsolutePosition
-		local absSize = current.AbsoluteSize
-		local playerGui = current:FindFirstAncestorOfClass("PlayerGui")
-		if playerGui then
-			local hits = playerGui:GetGuiObjectsAtPosition(absPos.X + absSize.X / 2, absPos.Y + absSize.Y / 2)
-			for _, hit in ipairs(hits) do
-				if hit == current or hit:IsDescendantOf(current) then
-					return true, nil
-				elseif not current:IsDescendantOf(hit) and takesPress(hit) then
-					return false, hit:GetFullName()
+	local function coverOf(target, canvas, position: Vector2, depth: number): string?
+		local playerGui = game:GetService("Players").LocalPlayer:FindFirstChildOfClass("PlayerGui")
+		local listed, over = false, nil
+		for _, hit in
+			playerGui:GetGuiObjectsAtPosition(position.X - canvas.inset.X, position.Y - canvas.inset.Y)
+		do
+			if within(hit, target) then
+				if not canvas.inWorld then
+					return nil
+				end
+				listed = true
+			elseif takesPress(hit) and not target:IsDescendantOf(hit) then
+				if not standsInWorld(layerOf(hit)) then
+					return pathOf(hit)
+				elseif not listed then
+					over = over or hit
 				end
 			end
 		end
-		return false, nil
+		if not canvas.inWorld then
+			return "another GUI element"
+		elseif listed and over then
+			return pathOf(over)
+		elseif canvas.stand then
+			local part, point = partUnder(position)
+			if
+				part
+				and not within(part, clickScope(canvas.stand))
+				and workspace.CurrentCamera:WorldToViewportPoint(point).Z < depth - COVER_DEPTH_STUDS
+			then
+				return pathOf(part)
+			end
+		end
+		return nil
+	end
+
+	local function aimAtGui(target, at: Vector2?)
+		local layer = layerOf(target)
+		local canvas = canvasOf(layer)
+		local hidden = guiNotVisibleReason(target, canvas)
+		if hidden then
+			return { hidden = hidden, problem = `GUI element {pathOf(target)} is not visible: {hidden}` }
+		end
+		local center, size, depth = guiPlace(target, canvas)
+		local aim: any = { center = Vector2.new(math.round(center.X), math.round(center.Y)), under = {} }
+		local deaf = canvas.deaf
+		if deaf == nil and layer:IsA("BillboardGui") and target:IsA("GuiButton") and not target.Active then
+			deaf = "it has Active=false"
+		end
+		if deaf then
+			aim.problem = `GUI element {pathOf(target)} takes no input: {deaf}`
+			return aim
+		end
+		if at then
+			local off = (at - center):Abs() * 2
+			if off.X <= size.X and off.Y <= size.Y and coverOf(target, canvas, at, depth) == nil then
+				aim.position = at
+				return aim
+			end
+		end
+		local cover = coverOf(target, canvas, aim.center, depth)
+		if cover then
+			aim.problem = `GUI element {pathOf(target)} is covered by {cover}`
+		else
+			aim.position = aim.center
+		end
+		return aim
 	end
 
 	local guiInventory
@@ -1354,7 +1593,7 @@ end
 		end)
 		local paths = {}
 		for _, candidate in ipairs(candidates) do
-			if guiHitTest(instances[candidate.index]) then
+			if aimAtGui(instances[candidate.index]).position then
 				paths[#paths + 1] = inventory.items[candidate.index].p
 				if #paths >= CLICKABLE_PATH_LIMIT then
 					break
@@ -1364,50 +1603,21 @@ end
 		return if #paths > 0 then paths else nil
 	end
 
-	-- With `rest`, an element that is sliding or scaling in is read once it
-	-- has kept its place and size for three frames, within two seconds: a
-	-- window that skips a render leaves one frame's bounds unchanged mid-move.
-	local function guiBoundsResult(current, root, matchedCount, rest)
-		if rest then
-			local deadline = os.clock() + 2
-			local still = 0
-			repeat
-				local position, size = current.AbsolutePosition, current.AbsoluteSize
-				RunService.Heartbeat:Wait()
-				still = if current.AbsolutePosition == position and current.AbsoluteSize == size then still + 1 else 0
-			until still == 3 or os.clock() >= deadline
+	-- An element that is sliding or scaling in is read once it has kept its
+	-- place and size for three frames, within two seconds: a window that skips
+	-- a render leaves one frame's bounds unchanged mid-move. A gui in the world
+	-- follows the camera and may never rest.
+	local function awaitGuiRest(instance)
+		if standsInWorld(layerOf(instance)) then
+			return
 		end
-		local absPos = current.AbsolutePosition
-		local absSize = current.AbsoluteSize
-		local centerX = absPos.X + absSize.X / 2
-		local centerY = absPos.Y + absSize.Y / 2
-		local hitTest, blockedBy = guiHitTest(current)
-		local insetX, insetY, screen = guiScreenArea()
-		local camera = game:GetService("Workspace").CurrentCamera
-		local viewport = if camera ~= nil then camera.ViewportSize else Vector2.new(0, 0)
-		local notVisible = guiNotVisibleReason(current, root, insetX, insetY, screen)
-		return {
-			ok = true,
-			x = centerX + insetX,
-			y = centerY + insetY,
-			left = absPos.X + insetX,
-			top = absPos.Y + insetY,
-			width = absSize.X,
-			height = absSize.Y,
-			visible = isEffectivelyVisible(current),
-			onScreen = guiCenterOnScreen(current, insetX, insetY, screen),
-			notVisible = notVisible,
-			clickable = if notVisible ~= nil or not hitTest then clickableGuiPaths(current) else nil,
-			viewportWidth = viewport.X,
-			viewportHeight = viewport.Y,
-			className = current.ClassName,
-			fullName = current:GetFullName(),
-			ordinalPath = guiOrdinalPath(root, current),
-			id = getInstanceDebugId(current),
-			matchedCount = matchedCount,
-			hitTest = hitTest,
-			blockedBy = blockedBy,
-		}
+		local deadline = os.clock() + 2
+		local still = 0
+		repeat
+			local position, size = instance.AbsolutePosition, instance.AbsoluteSize
+			RunService.Heartbeat:Wait()
+			still = if instance.AbsolutePosition == position and instance.AbsoluteSize == size then still + 1 else 0
+		until still == 3 or os.clock() >= deadline
 	end
 
 	local function guiLabel(instance)
@@ -1450,7 +1660,8 @@ end
 	end
 
 	local function guiScreenNote(playerGui): string?
-		local insetX, insetY, screen = guiScreenArea()
+		local canvas = canvasOf(nil)
+		local inset, screen = canvas.inset, canvas.screen
 		local buttons, closers, hud, hudShown = {}, {}, nil, false
 		for _, object in playerGui:GetDescendants() do
 			if not object:IsA("GuiObject") and not object:IsA("ScreenGui") then
@@ -1463,7 +1674,8 @@ end
 			if
 				object:IsA("GuiButton")
 				and isEffectivelyVisible(object)
-				and guiCenterOnScreen(object, insetX, insetY, screen)
+				and not standsInWorld(layerOf(object))
+				and guiCenterOnScreen(object, canvas)
 			then
 				table.insert(if closesMenu(object) then closers else buttons, object)
 			end
@@ -1477,7 +1689,7 @@ end
 				if
 					(button == scope or button:IsDescendantOf(scope))
 					and (panel == nil or standsBeside(button, panel))
-					and guiHitTest(button)
+					and aimAtGui(button).position
 				then
 					paths[#paths + 1] = guiOrdinalPath(playerGui, button)
 				end
@@ -1486,13 +1698,13 @@ end
 		end
 		local function openMenu(): string?
 			local covered
-			for _, hit in playerGui:GetGuiObjectsAtPosition(screen.X / 2 - insetX, screen.Y / 2 - insetY) do
+			for _, hit in playerGui:GetGuiObjectsAtPosition(screen.X / 2 - inset.X, screen.Y / 2 - inset.Y) do
 				local size = hit.AbsoluteSize
 				local share = math.min(size.X, screen.X) * math.min(size.Y, screen.Y) / (screen.X * screen.Y)
 				local pictured = (hit:IsA("ImageLabel") or hit:IsA("ImageButton"))
 					and hit.Image ~= ""
 					and hit.ImageTransparency < 1
-				if share < 0.05 or not isEffectivelyVisible(hit) then
+				if share < 0.05 or not isEffectivelyVisible(hit) or standsInWorld(layerOf(hit)) then
 					continue
 				end
 				local inside = reachable(buttons, hit, 4)
@@ -1523,74 +1735,60 @@ end
 		return if #notes > 0 then table.concat(notes, "; ") else nil
 	end
 
-	function api.getGuiBounds(params)
-		local scope, label = string.match(tostring(params.path or ""), "^(.-)::(.+)$")
+	local function guiElements(playerGui)
+		local elements = playerGui:GetDescendants()
+		local standing = workspace:QueryDescendants("BillboardGui >> GuiObject, SurfaceGui >> GuiObject")
+		return table.move(standing, 1, #standing, #elements + 1, elements)
+	end
+
+	local function findGui(params): (any, any)
+		local pathText = tostring(params.path or "")
+		local scope, label = string.match(pathText, "^(.-)::(.+)$")
 		if label then
-			local inventory = guiInventory({ path = scope, label = label, limit = 2 })
+			local inventory, instances = guiInventory({ path = scope, label = label, limit = 2 })
 			if not inventory.ok then
-				return inventory
+				return nil, inventory
 			end
-			if #inventory.items ~= 1 then
-				return { ok = false, absent = #inventory.items == 0, error = `Expected one visible control labeled '{label}' under {scope}, found {if inventory.truncated then "more than 2" else #inventory.items}. Run rbx ui "{if string.find(scope, "^PlayerGui") then scope else `PlayerGui.{scope}`}"` }
+			if #instances == 0 then
+				local _, unseen = guiInventory({ path = scope, label = label, limit = 2, includeOffscreen = true })
+				instances = if #unseen == 1 then unseen else instances
 			end
-			return api.getGuiBounds({ id = inventory.items[1].id, scroll = params.scroll, rest = params.rest })
+			if #instances ~= 1 then
+				return nil, { ok = false, absent = #instances == 0, error = `Expected one visible control labeled '{label}' under {scope}, found {if inventory.truncated then "more than 2" else #instances}. Run rbx ui "{if string.find(scope, "^PlayerGui") or string.find(scope, "^[Ww]orkspace") then scope else `PlayerGui.{scope}`}"` }
+			end
+			return instances[1], 1
 		end
-		local idText = tostring(params.id or "")
+		local localPlayer = game:GetService("Players").LocalPlayer
+		if localPlayer == nil then
+			return nil, { ok = false, error = "LocalPlayer is not available" }
+		end
+		local playerGui = localPlayer:FindFirstChildOfClass("PlayerGui")
+		if playerGui == nil then
+			return nil, { ok = false, error = "PlayerGui is not available" }
+		end
+		local idText = tostring(params.id or string.match(pathText, "^#(.+)$") or "")
 		if idText ~= "" then
-			local localPlayerForId = game:GetService("Players").LocalPlayer
-			if localPlayerForId == nil then
-				return { ok = false, error = "LocalPlayer is not available" }
-			end
-			local playerGui = localPlayerForId:FindFirstChildOfClass("PlayerGui")
-			if playerGui == nil then
-				return { ok = false, error = "PlayerGui is not available" }
-			end
-			for _, descendant in ipairs(playerGui:GetDescendants()) do
-				if descendant:IsA("GuiObject") and getInstanceDebugId(descendant) == idText then
-					if params.scroll == true then
-						scrollGuiIntoView(descendant)
-					end
-					return guiBoundsResult(descendant, playerGui, 1, params.rest)
+			for _, element in guiElements(playerGui) do
+				if element:IsA("GuiObject") and getInstanceDebugId(element) == idText then
+					return element, 1
 				end
 			end
-			return { ok = false, error = ("No PlayerGui descendant has id %s"):format(idText) }
+			return nil, { ok = false, absent = true, error = `No GUI element has id {idText}` }
 		end
-		local pathText = tostring(params.path or "")
 		if pathText == "" then
-			return { ok = false, error = "Missing gui path or id" }
+			return nil, { ok = false, error = "Missing gui path or id" }
 		end
 		local segments = splitAutomationPath(pathText)
-		local localPlayer = game:GetService("Players").LocalPlayer
-		local root
-		local index = 1
+		local root, index = playerGui, 2
 		local firstName = parseGuiSegment(segments[1] or "")
 		if firstName == "game" then
 			root = game
-			index = 2
-		elseif firstName == "Workspace" then
-			root = game:GetService("Workspace")
-			index = 2
-		elseif firstName == "LocalPlayer" or firstName == "PlayerGui" then
-			if localPlayer == nil then
-				return { ok = false, error = "LocalPlayer is not available" }
-			end
-			if firstName == "LocalPlayer" then
-				root = localPlayer
-			else
-				root = localPlayer:FindFirstChildOfClass("PlayerGui")
-				if root == nil then
-					return { ok = false, error = "PlayerGui is not available" }
-				end
-			end
-			index = 2
-		else
-			if localPlayer == nil then
-				return { ok = false, error = "LocalPlayer is not available" }
-			end
-			root = localPlayer:FindFirstChildOfClass("PlayerGui")
-			if root == nil then
-				return { ok = false, error = "PlayerGui is not available" }
-			end
+		elseif firstName == "Workspace" or firstName == "workspace" then
+			root = workspace
+		elseif firstName == "LocalPlayer" then
+			root = localPlayer
+		elseif firstName ~= "PlayerGui" then
+			index = 1
 		end
 
 		local frontier = { root }
@@ -1617,14 +1815,14 @@ end
 					table.insert(nearby, guiOrdinalPath(root, child))
 				end
 				local resolved = if parent == root then root.Name else guiOrdinalPath(root, parent)
-				return {
+				return nil, {
 					ok = false,
 					absent = true,
 					error = `Path segment '{segments[index]}' matched nothing under {resolved}. Nearby: {table.concat(nearby, ", ")}. Run rbx ui "{if parent == root or root == game then resolved else `{root.Name}.{resolved}`}"`,
 				}
 			end
 			if #nextFrontier > 64 then
-				return {
+				return nil, {
 					ok = false,
 					error = ("Path '%s' is too ambiguous (over 64 matches at segment '%s'); add [n] ordinals"):format(
 						pathText,
@@ -1643,7 +1841,7 @@ end
 			end
 		end
 		if #candidates == 0 then
-			return { ok = false, error = ("Path '%s' matched no GuiObject"):format(pathText) }
+			return nil, { ok = false, error = ("Path '%s' matched no GuiObject"):format(pathText) }
 		end
 
 		local matchedCount = #candidates
@@ -1666,7 +1864,7 @@ end
 				for _, candidate in ipairs(pool) do
 					local candidateId = getInstanceDebugId(candidate)
 					local candidateVisible = isEffectivelyVisible(candidate)
-					local candidatePath = guiOrdinalPath(root, candidate)
+					local candidatePath = pathOf(candidate)
 					local labelText = guiLabel(candidate)
 					listing[#listing + 1] = ("%s (visible=%s, id=%s)"):format(
 						if labelText then candidatePath .. " " .. labelText else candidatePath,
@@ -1683,7 +1881,7 @@ end
 				local reason = if #visibleCandidates == 0
 					then "none of them is visible"
 					else ("%d of them are visible"):format(#visibleCandidates)
-				return {
+				return nil, {
 					ok = false,
 					error = ("Path '%s' matched %d elements and %s. Disambiguate with [n] ordinals or press by id: %s"):format(
 						pathText,
@@ -1696,10 +1894,7 @@ end
 				}
 			end
 		end
-		if params.scroll == true then
-			scrollGuiIntoView(current)
-		end
-		return guiBoundsResult(current, root, matchedCount, params.rest)
+		return current, matchedCount
 	end
 
 	-- The `ui` listing and, as a second result, the instance behind each item:
@@ -1716,10 +1911,10 @@ end
 		if playerGui == nil then
 			return { ok = false, error = "PlayerGui is not available" }
 		end
-		local insetX, insetY, screen = guiScreenArea()
+		local canvasByLayer = {}
 		local visibilityByInstance = { [playerGui] = true }
-		local screenGuiByInstance = { [playerGui] = false }
-		local pathByInstance = { [playerGui] = "" }
+		local layerByInstance = { [playerGui] = false }
+		local pathByInstance = { [playerGui] = "", [workspace] = "Workspace" }
 		local ordinalSegmentByInstance = {}
 		local ordinalReadyByParent = {}
 		local clipByInstance = {}
@@ -1728,24 +1923,23 @@ end
 		local function inventoryVisibility(instance)
 			local cached = visibilityByInstance[instance]
 			if cached ~= nil then
-				local screenGui = screenGuiByInstance[instance]
-				return cached, if screenGui then screenGui else nil
+				return cached, layerByInstance[instance] or nil
 			end
 			local parent = instance.Parent
 			if not parent then
 				return false, nil
 			end
-			local parentVisible, screenGui = inventoryVisibility(parent)
+			local parentVisible, layer = inventoryVisibility(parent)
 			local visible = parentVisible
-			if instance:IsA("ScreenGui") then
-				screenGui = instance
+			if instance:IsA("LayerCollector") then
+				layer = instance
 				visible = instance.Enabled
 			elseif instance:IsA("GuiObject") then
-				visible = parentVisible and screenGui ~= nil and instance.Visible
+				visible = parentVisible and layer ~= nil and instance.Visible
 			end
 			visibilityByInstance[instance] = visible
-			screenGuiByInstance[instance] = screenGui or false
-			return visible, screenGui
+			layerByInstance[instance] = layer or false
+			return visible, layer
 		end
 
 		local function ensureOrdinalSegments(parent)
@@ -1815,21 +2009,6 @@ end
 			return clip
 		end
 
-		local function inventoryOnScreen(instance, offX, offY)
-			local position = instance.AbsolutePosition
-			local size = instance.AbsoluteSize
-			local centerX = position.X + size.X / 2
-			local centerY = position.Y + size.Y / 2
-			local screenX = centerX + offX
-			local screenY = centerY + offY
-			if screenX < 0 or screenY < 0 or screenX > screen.X or screenY > screen.Y then
-				return false
-			end
-			local clip = inheritedClip(instance)
-			return not clip
-				or (centerX >= clip.left and centerX <= clip.right and centerY >= clip.top and centerY <= clip.bottom)
-		end
-
 		local items = {}
 		local instances = {}
 		local truncated = false
@@ -1841,12 +2020,19 @@ end
 		local function wants(field)
 			return table.find(include, field) ~= nil
 		end
-		if params.path and params.path ~= "" then
+		if params.path and string.find(params.path, "^#") or hierarchy and string.find(params.path, "::", 1, true) then
+			local target, missing = findGui(params)
+			if target == nil then
+				return missing
+			end
+			scope = target
+		elseif params.path and params.path ~= "" then
 			for i, segment in splitAutomationPath(params.path) do
 				if i == 1 and (segment == "PlayerGui" or segment == "StarterGui") then continue end
 				local name, ordinal = parseGuiSegment(segment)
 				local matches = sameNameChildren(scope, name)
-				local service = if i == 1 and #matches == 0 then game:FindFirstChild(name) else nil
+				local serviceName = if name == "workspace" then "Workspace" else name
+				local service = if i == 1 and #matches == 0 then game:FindFirstChild(serviceName) else nil
 				if service then
 					scope = service
 					pathByInstance[service] = segment
@@ -1894,9 +2080,14 @@ end
 			return changed
 		end
 
-		local listed = if hierarchy then { scope } else scope:GetDescendants()
-		if not hierarchy and scope ~= playerGui then
+		local listed
+		if hierarchy then
+			listed = { scope }
+		elseif params.path then
+			listed = scope:GetDescendants()
 			table.insert(listed, 1, scope)
+		else
+			listed = guiElements(playerGui)
 		end
 		local indexByInstance = {}
 		for _, descendant in ipairs(listed) do
@@ -1904,7 +2095,7 @@ end
 				continue
 			end
 			local isGuiObject = descendant:IsA("GuiObject")
-			local visible, screenGui = inventoryVisibility(descendant)
+			local visible, layer = inventoryVisibility(descendant)
 			if not hierarchy and not visible then
 				continue
 			end
@@ -1919,8 +2110,11 @@ end
 				ancestor = ancestor.Parent
 			end
 			if depth > maxDepth then continue end
-			local offX, offY = insetX, insetY
-			local onScreen = isGuiObject and screenGui ~= nil and inventoryOnScreen(descendant, offX, offY)
+			local canvas = if layer then canvasByLayer[layer] or canvasOf(layer) else nil
+			if layer then
+				canvasByLayer[layer] = canvas
+			end
+			local onScreen = isGuiObject and canvas ~= nil and guiCenterOnScreen(descendant, canvas)
 			if not hierarchy and not includeOffscreen and not onScreen then
 				continue
 			end
@@ -1951,19 +2145,25 @@ end
 			end
 			items[#items + 1] = item
 			instances[#items] = descendant
-			if not isGuiObject then continue end
+			if not isGuiObject then
+				item.reason = if descendant == layer then canvas.hidden else nil
+				continue
+			end
+			if canvas and not canvas.hidden then
+				local center, size, away = guiPlace(descendant, canvas)
+				if away > 0 then
+					absSize = size
+					item.x = math.floor(center.X + 0.5)
+					item.y = math.floor(center.Y + 0.5)
+				end
+			end
 			item.w = math.floor(absSize.X + 0.5)
 			item.h = math.floor(absSize.Y + 0.5)
-			if screenGui then
-				local absPos = descendant.AbsolutePosition
-				item.x = math.floor(absPos.X + offX + absSize.X / 2 + 0.5)
-				item.y = math.floor(absPos.Y + offY + absSize.Y / 2 + 0.5)
-			end
-			if screenGui and (hierarchy or wants("visibility")) then
+			if canvas and (hierarchy or wants("visibility")) then
 				item.depth, item.visible, item.onScreen = depth, visible, onScreen
-				item.reason = guiNotVisibleReason(descendant, playerGui, offX, offY, screen)
-				item.clip = inheritedClip(descendant)
-				item.displayOrder = screenGui.DisplayOrder
+				item.reason = guiNotVisibleReason(descendant, canvas)
+				item.clip = if canvas.inWorld then nil else inheritedClip(descendant)
+				item.displayOrder = if layer:IsA("ScreenGui") then layer.DisplayOrder else nil
 				item.zIndex = descendant.ZIndex
 			end
 			if wants("layout") then
@@ -1983,7 +2183,7 @@ end
 			end
 			if wants("overlaps") and onScreen then
 				local hits = {}
-				for _, other in playerGui:GetGuiObjectsAtPosition(item.x - offX, item.y - offY) do
+				for _, other in playerGui:GetGuiObjectsAtPosition(item.x - canvas.inset.X, item.y - canvas.inset.Y) do
 					if other ~= descendant then
 						table.insert(hits, inventoryPath(other))
 					end
@@ -2343,95 +2543,6 @@ end
 		return current
 	end
 
-	local function findWorldTarget(pathText)
-		local current, problem = api.resolveWorldInstance(pathText)
-		if current ~= nil and not (current:IsA("BasePart") or current:IsA("Model")) then
-			return nil, current:GetFullName() .. " is not a BasePart or Model"
-		end
-		return current, problem
-	end
-
-	local function worldBox(target)
-		if target:IsA("Model") then
-			return target:GetBoundingBox()
-		end
-		return target.CFrame, target.Size
-	end
-
-	-- The camera's viewport starts behind the device's cutouts as well.
-	local function viewportCutout(): Vector2
-		local cutout = Vector2.new(0, 0)
-		pcall(function()
-			local guiService = game:GetService("GuiService") :: any
-			cutout = guiService:GetInsetArea(Enum.ScreenInsets.DeviceSafeInsets).Min
-				- guiService:GetInsetArea(Enum.ScreenInsets.None).Min
-		end)
-		return cutout
-	end
-
-	function api.getWorldPoint(params)
-		local current, problem = findWorldTarget(tostring(params.path or ""))
-		if current == nil then
-			return { ok = false, error = problem }
-		end
-		local position = if current:IsA("Model") then current:GetPivot().Position else current.Position
-		local camera = game:GetService("Workspace").CurrentCamera
-		if camera == nil then
-			return { ok = false, error = "No CurrentCamera" }
-		end
-		local point, inFront = camera:WorldToViewportPoint(position)
-		local viewport = camera.ViewportSize
-		local onScreen = inFront and point.X >= 0 and point.Y >= 0 and point.X <= viewport.X and point.Y <= viewport.Y
-		local cutout = viewportCutout()
-		return {
-			ok = true,
-			x = point.X + cutout.X,
-			y = point.Y + cutout.Y,
-			depth = point.Z,
-			inFront = inFront,
-			onScreen = onScreen,
-			viewportWidth = viewport.X,
-			viewportHeight = viewport.Y,
-			fullName = current:GetFullName(),
-			worldPosition = { position.X, position.Y, position.Z },
-		}
-	end
-
-	local function clickDetectorOf(part)
-		while part ~= nil and part ~= workspace do
-			local detector = part:FindFirstChildWhichIsA("ClickDetector")
-			if detector ~= nil then
-				return detector
-			end
-			part = part.Parent
-		end
-		return nil
-	end
-
-	local function clickScope(target)
-		local detector = clickDetectorOf(target)
-		if detector ~= nil then
-			return detector.Parent
-		end
-		local character = target
-		while character ~= nil and character:FindFirstChildOfClass("Humanoid") == nil do
-			character = character.Parent
-		end
-		return character or target
-	end
-
-	local function within(part, scope): boolean
-		return part ~= nil and scope ~= nil and (part == scope or part:IsDescendantOf(scope))
-	end
-
-	local function pathOf(object): string
-		local playerGui = object:FindFirstAncestorOfClass("PlayerGui")
-		if playerGui then
-			return guiOrdinalPath(playerGui, object)
-		end
-		return "Workspace." .. guiOrdinalPath(workspace, object)
-	end
-
 	local function underPointer(position: Vector2, scope)
 		local localPlayer = game:GetService("Players").LocalPlayer
 		local playerGui = localPlayer:FindFirstChildOfClass("PlayerGui")
@@ -2446,29 +2557,11 @@ end
 				end
 			end
 		end
-		local cutout = viewportCutout()
-		local ray = workspace.CurrentCamera:ViewportPointToRay(position.X - cutout.X, position.Y - cutout.Y)
-		local params = RaycastParams.new()
-		params.IgnoreWater = true
-		if localPlayer.Character then
-			params:AddToFilter(localPlayer.Character)
-		end
-		while true do
-			local hit = workspace:Raycast(ray.Origin, ray.Direction * MOUSE_RAY_STUDS, params)
-			if hit == nil then
-				return under
-			end
-			local part = hit.Instance
-			local unseen = part.Transparency > 0.95 and not part.CanCollide
-			if part == scope or not unseen or part:FindFirstChildWhichIsA("ClickDetector") then
-				under.part, under.point = part, hit.Position
-				return under
-			end
-			params:AddToFilter(part)
-		end
+		under.part, under.point = partUnder(position, scope)
+		return under
 	end
 
-	local function aimAtWorld(target)
+	local function aimAtWorld(target, at: Vector2?)
 		local camera = workspace.CurrentCamera
 		local viewport, cutout = camera.ViewportSize, viewportCutout()
 		local scope = clickScope(target)
@@ -2484,6 +2577,12 @@ end
 			local position = Vector2.new(math.round(point.X + cutout.X), math.round(point.Y + cutout.Y))
 			local under = underPointer(position, scope)
 			return { position = position, under = under, shown = within(under.part, scope) }
+		end
+		if at then
+			local under = underPointer(at, scope)
+			if within(under.part, scope) then
+				return { position = at, under = under }
+			end
 		end
 		local middle, inFront = project(0, 0, 0)
 		local center = if inFront then look(middle) else nil
@@ -2527,21 +2626,68 @@ end
 			return best
 		end
 		local name = pathOf(target)
-		if center == nil then
-			return { problem = `{name} is not on screen; turn the camera or go there first (rbx go)` }
+		local problem = `{name} is not on screen; turn the camera or go there first (rbx go)`
+		if center then
+			local under, eye = center.under, camera.CFrame.Position
+			local inTheWay = under.gui or under.part
+			local behind = under.point and (under.point - eye).Magnitude > (cframe.Position - eye).Magnitude
+			problem = if inTheWay == nil or behind
+				then `The mouse passes through {name}: it is the player's own character, has CanQuery off or is invisible`
+				else `{name} is covered by {pathOf(inTheWay)}`
 		end
-		local under, eye = center.under, camera.CFrame.Position
-		local inTheWay = under.gui or under.part
-		if
-			inTheWay == nil
-			or (under.point and (under.point - eye).Magnitude > (cframe.Position - eye).Magnitude)
-		then
-			return {
-				problem = `The mouse passes through {name}: it is the player's own character, has CanQuery off or is invisible`,
-				center = center.position,
-			}
+		return { hidden = problem, problem = problem, center = if center then center.position else nil }
+	end
+
+	local function aimAt(target, at: Vector2?): any
+		return if target:IsA("GuiObject") then aimAtGui(target, at) else aimAtWorld(target, at)
+	end
+
+	local function findTarget(params): (any, any)
+		local target, found = findGui(params)
+		local path = tostring(params.path or "")
+		local inWorld = string.find(path, "^[Ww]orkspace%f[^%w_]") or string.find(path, "^game%.[Ww]orkspace%f[^%w_]")
+		if target or found.candidates or not inWorld or string.find(path, "::", 1, true) then
+			return target, found
 		end
-		return { problem = `{name} is covered by {pathOf(inTheWay)}`, center = center.position }
+		local object, problem = api.resolveWorldInstance(path)
+		if object == nil then
+			return nil, { ok = false, absent = true, error = problem }
+		elseif not (object:IsA("BasePart") or object:IsA("Model")) then
+			return nil, { ok = false, error = `{object:GetFullName()} is not a BasePart, Model or GUI element` }
+		end
+		return object, 1
+	end
+
+	function api.getGuiBounds(params)
+		local target, found = findTarget(params)
+		if target == nil then
+			return found
+		end
+		local gui = target:IsA("GuiObject")
+		if gui and params.scroll == true then
+			scrollGuiIntoView(target)
+		end
+		if gui and params.rest then
+			awaitGuiRest(target)
+		end
+		local aim = aimAt(target)
+		local position = aim.position or aim.center
+		local viewport = workspace.CurrentCamera.ViewportSize
+		return {
+			ok = true,
+			x = if position then position.X else nil,
+			y = if position then position.Y else nil,
+			onScreen = position ~= nil,
+			refusal = aim.problem,
+			clickable = if gui and aim.problem then clickableGuiPaths(target) else nil,
+			viewportWidth = viewport.X,
+			viewportHeight = viewport.Y,
+			className = target.ClassName,
+			fullName = target:GetFullName(),
+			ordinalPath = pathOf(target),
+			id = getInstanceDebugId(target),
+			matchedCount = found,
+		}
 	end
 
 	local function watchDetector(detector)
@@ -2719,40 +2865,6 @@ updateMouse()
 		if type(actions) ~= "table" or #actions < 1 or #actions > 1024 then
 			return { ok = false, error = "Virtual input requires 1 through 1024 actions" }
 		end
-		local function findGuiObjectById(id, className)
-			local localPlayer = game:GetService("Players").LocalPlayer
-			local playerGui = if localPlayer then localPlayer:FindFirstChildOfClass("PlayerGui") else nil
-			if playerGui then
-				for _, descendant in ipairs(playerGui:GetDescendants()) do
-					if descendant:IsA(className) and getInstanceDebugId(descendant) == id then
-						return descendant
-					end
-				end
-			end
-			return nil
-		end
-		local function findGuiButtonById(id)
-			return findGuiObjectById(id, "GuiButton")
-		end
-
-		local activationId = tostring(params.expectActivatedId or "")
-		local activationCount = 0
-		local clickCount = 0
-		local activationConnection
-		local clickConnection
-		if activationId ~= "" then
-			local target = findGuiButtonById(activationId)
-			if target == nil then
-				return { ok = false, error = "The expected GuiButton is no longer available" }
-			end
-			activationConnection = target.Activated:Connect(function()
-				activationCount += 1
-			end)
-			clickConnection = target.MouseButton1Click:Connect(function()
-				clickCount += 1
-			end)
-		end
-
 		if sharedVirtualInput == nil then
 			sharedVirtualInput = UserInputService:CreateVirtualInput()
 		end
@@ -3056,49 +3168,25 @@ updateMouse()
 			end
 			return Enum.UserInputType.MouseButton1
 		end
-		local function pointerTarget(path, x, y, step, world, press)
-			if path == nil then
-				return Vector2.new(tonumber(x) or 0, tonumber(y) or 0), nil
-			end
-			if world then
-				local target, problem = findWorldTarget(tostring(path))
-				if target ~= nil then
-					local aim = aimAtWorld(target)
-					local position = aim.position or (if press then nil else aim.center)
-					if position ~= nil then
-						return position, nil, target
-					end
-					problem = aim.problem
-				end
-				return nil, { ok = false, error = problem, failedStep = tonumber(step) }
-			end
-			local bounds = api.getGuiBounds({ path = path })
-			local refusal = nil
-			if bounds.ok ~= true then
-				refusal = tostring(bounds.error or "GUI target could not be resolved")
-			elseif bounds.notVisible ~= nil then
-				refusal = `GUI element {bounds.ordinalPath} is not visible: {bounds.notVisible}`
-			end
-			if refusal ~= nil then
-				return nil, {
-					ok = false,
-					error = refusal,
-					failedStep = tonumber(step),
-					clickable = bounds.clickable,
-				}
-			end
-			return Vector2.new(tonumber(bounds.x) or 0, tonumber(bounds.y) or 0), nil
+		local function refuse(action, problem: string, target)
+			return {
+				ok = false,
+				error = problem,
+				failedStep = tonumber(action.step),
+				clickable = if target and target:IsA("GuiObject") then clickableGuiPaths(target) else nil,
+			}
 		end
-		local function clickAt(position, holdMs)
-			sendMouseButton(position, Enum.UserInputType.MouseButton1, true, 0)
-			local okHold, holdError = pcall(function()
-				task.wait(math.clamp((tonumber(holdMs) or 30) / 1000, 0, 10))
-				assertOperationOwnership(operationGeneration)
-			end)
-			sendMouseButton(position, Enum.UserInputType.MouseButton1, false, 0)
-			if not okHold then
-				error(holdError, 0)
+		local function pointerTarget(action, press: boolean?): (Vector2?, any, any, string?)
+			if action.path == nil then
+				return Vector2.new(tonumber(action.x) or 0, tonumber(action.y) or 0)
 			end
+			local target, found = findTarget(action)
+			if target == nil then
+				return nil, refuse(action, found.error)
+			end
+			local aim = aimAt(target)
+			local position = aim.position or (if press then nil else aim.center)
+			return position, if position then nil else refuse(action, aim.problem, target), target, aim.problem
 		end
 		local hits = {}
 		local function recordHit(position, under, target, slot)
@@ -3125,28 +3213,28 @@ updateMouse()
 			return UserInputService.MouseBehavior ~= Enum.MouseBehavior.Default
 				or (Vector2.new(mouse.X + insetX, mouse.Y + insetY) - position).Magnitude < 2
 		end
-		local function pressAt(action, position, target)
-			local button = mouseButtonOf(action.button)
-			if action.path ~= nil and target == nil then
-				sendMouseButton(position, button, true, 0)
-				return position, nil
+		local function movePointer(position)
+			if position ~= sharedPointerPosition then
+				sendMousePosition(position)
 			end
-			local scope = if target then clickScope(target) else nil
+			observed(POINTER_OBSERVE_SECONDS, function()
+				return pointerAt(position)
+			end)
+		end
+		local function pressAt(action, position, target): (Vector2?, any)
+			local button = mouseButtonOf(action.button)
 			local placed = target == nil and position == sharedPointerPosition
 			local under, detector, problem
-			observed(1, function()
-				under = underPointer(position, scope)
-				if target and not within(under.part, scope) then
-					local aim = aimAtWorld(target)
-					if aim.position == nil then
-						problem = aim.problem
-						return true
-					end
-					position, under, placed = aim.position, aim.under, false
-				end
-				if under.gui then
+			local function ready(): boolean
+				local aim = if target
+					then aimAt(target, position)
+					else { position = position, under = underPointer(position) }
+				if aim.position == nil then
+					problem = aim.problem
 					return true
 				end
+				placed = placed and aim.position == position
+				position, under = aim.position, aim.under
 				detector = clickDetectorOf(under.part)
 				watchDetector(detector)
 				if not placed then
@@ -3154,20 +3242,26 @@ updateMouse()
 					sendMousePosition(position)
 				end
 				return if detector then watchedDetector.over else pointerAt(position)
-			end)
-			if problem ~= nil then
-				return nil, { ok = false, error = problem, failedStep = tonumber(action.step) }
 			end
-			local press = {
-				hit = recordHit(position, under, target),
-				target = target,
-				under = under,
-				mouseTarget = if under.part then localPlayerMouse().Target else nil,
-				detector = detector,
-				watch = watchedDetector,
-				over = watchedDetector.over,
-				taken = watchedDetector.taken,
-			}
+			if not observed(POINTER_OBSERVE_SECONDS, ready) and detector then
+				observed(1, ready)
+			end
+			if problem ~= nil then
+				return nil, refuse(action, problem, target)
+			end
+			local press = nil
+			if target == nil or not target:IsA("GuiObject") then
+				press = {
+					hit = recordHit(position, under, target),
+					target = target,
+					under = under,
+					mouseTarget = if under.part then localPlayerMouse().Target else nil,
+					detector = detector,
+					watch = watchedDetector,
+					over = watchedDetector.over,
+					taken = watchedDetector.taken,
+				}
+			end
 			sendMouseButton(position, button, true, 0)
 			heldButtons[button.Name].press = if under.part then press else nil
 			return position, nil
@@ -3191,13 +3285,8 @@ updateMouse()
 		local function releaseAt(position, button, click: boolean?)
 			local held = heldButtons[button.Name]
 			local press = if held then held.press else nil
-			if press ~= nil and position ~= held.position then
-				if position ~= sharedPointerPosition then
-					sendMousePosition(position)
-				end
-				observed(KEY_OBSERVE_SECONDS, function()
-					return pointerAt(position)
-				end)
+			if held and (position ~= held.position or position ~= sharedPointerPosition) then
+				movePointer(position)
 			end
 			sendMouseButton(position, button, false, 0)
 			if press == nil then
@@ -3223,60 +3312,6 @@ updateMouse()
 				table.insert(hits, press.hit)
 			end
 		end
-		local function sendWorldClick(action)
-			local position, refused, target = pointerTarget(action.path, nil, nil, action.step, true, true)
-			if refused == nil then
-				position, refused = pressAt(action, position, target)
-			end
-			if refused ~= nil then
-				error(refused.error, 0)
-			end
-			task.wait(math.clamp((tonumber(action.holdMs) or 30) / 1000, 0, 10))
-			assertOperationOwnership(operationGeneration)
-			local scope = clickScope(target)
-			if not within(underPointer(position, scope).part, scope) then
-				position = aimAtWorld(target).position or position
-			end
-			releaseAt(position, mouseButtonOf(action.button), true)
-		end
-		-- Returns whether the press reached the button: Activated or
-		-- MouseButton1Click fired, and neither more than once (a button the
-		-- game turns inactive on the press fires only the second). `lenient`
-		-- leaves a button that fired neither (one that opens a prompt or
-		-- replaces itself on the press) unconfirmed, not failed.
-		local function clickButton(target, position, holdMs, lenient, describe)
-			local activated = 0
-			local clicked = 0
-			local activatedConnection = target.Activated:Connect(function()
-				activated += 1
-			end)
-			local clickedConnection = target.MouseButton1Click:Connect(function()
-				clicked += 1
-			end)
-			local okClick, clickError = pcall(function()
-				clickAt(position, holdMs)
-				local deadline = os.clock() + 1
-				while (activated == 0 or clicked == 0) and os.clock() < deadline do
-					RunService.Heartbeat:Wait()
-					assertOperationOwnership(operationGeneration)
-				end
-			end)
-			activatedConnection:Disconnect()
-			clickedConnection:Disconnect()
-			if not okClick then
-				error(clickError, 0)
-			end
-			if activated > 1 or clicked > 1 then
-				error(`Expected one Activated and MouseButton1Click event, got {activated} and {clicked}`, 0)
-			end
-			if activated == 0 and clicked == 0 then
-				if lenient then
-					return false
-				end
-				error(`Expected one Activated and MouseButton1Click event, got 0 and 0: {describe()}`, 0)
-			end
-			return true
-		end
 		-- Text reaches a box from the frame after its focus landed; the text
 		-- action then checks that it arrived in this box.
 		local function awaitTextBoxFocus(target, refusal)
@@ -3293,75 +3328,100 @@ updateMouse()
 			focusedTextBox = target
 			focusedTextBefore = target.Text
 		end
-		local refusedClickable = nil
-		-- Clicks a GUI element a player can see and reach, after scrolling it
-		-- into view. A button counts as verified once it fired Activated and
-		-- MouseButton1Click exactly once, a text box once it took focus; any
-		-- other element is clicked after the same visibility and cover checks
-		-- and not counted.
-		local function clickableBounds(action)
-			local bounds = api.getGuiBounds({ path = action.path, id = action.id, scroll = true, rest = true })
-			if bounds.ok ~= true then
-				error(tostring(bounds.error or "GUI target could not be resolved"), 0)
-			end
-			if bounds.notVisible ~= nil then
-				refusedClickable = bounds.clickable
-				error(`GUI element {bounds.ordinalPath} is not visible: {bounds.notVisible}`, 0)
-			end
-			if bounds.hitTest ~= true then
-				refusedClickable = bounds.clickable
-				local blocker = tostring(bounds.blockedBy or "another GUI element")
-				error(`GUI element {tostring(bounds.fullName)} is covered by {blocker}`, 0)
-			end
-			local target = findGuiObjectById(tostring(bounds.id or ""), "GuiObject")
-			if target == nil then
-				error("The GUI element is no longer available", 0)
-			end
-			return bounds, target
-		end
-		-- Why a press that fired no event may have missed, read after it.
-		local function missedPress(action, _target, pressedAt)
-			local after = api.getGuiBounds({ path = action.path, id = action.id })
-			if after.ok ~= true or after.notVisible ~= nil then
+		-- Why a press that fired no event may have missed, read after it, and
+		-- whether no such press can arrive.
+		local function missedPress(target): (string, boolean?)
+			local aim = aimAtGui(target)
+			if aim.hidden then
 				return "the element went away on the press"
+			elseif aim.problem then
+				return aim.problem
 			end
-			if after.hitTest ~= true then
-				return `{tostring(after.blockedBy or "another GUI element")} is over it now`
-			end
-			local now = Vector2.new(tonumber(after.x) or 0, tonumber(after.y) or 0)
-			if (now - pressedAt).Magnitude > 1 then
-				return `it moved during the press, from {math.round(pressedAt.X)},{math.round(pressedAt.Y)} to {math.round(now.X)},{math.round(now.Y)}`
+			local layer = layerOf(target)
+			if standsInWorld(layer) and layer:FindFirstAncestorOfClass("PlayerGui") == nil then
+				return `{pathOf(layer)} is in Workspace, and a {layer.ClassName} takes input only under PlayerGui: put it in StarterGui with its Adornee set`,
+					true
+			elseif layer:IsA("SurfaceGui") and not layer.Active then
+				return `{pathOf(layer)} has Active=false`
 			end
 			return "it is in place and uncovered, so the game reads the press another way (MouseButton1Down, InputBegan) or the element sits under a GUI that takes input"
 		end
-		local function sendVerifiedClick(action)
+		-- Clicks what a path or id names where a player can see and reach it, a
+		-- GUI element after scrolling it into view, and returns the refusal
+		-- otherwise. A left click on a button counts as verified once it fired
+		-- Activated or MouseButton1Click, neither more than once (a button the
+		-- game turns inactive on the press fires only the second), on a text box
+		-- once it took focus. `lenient` leaves a button that fired neither (one
+		-- that opens a prompt or replaces itself on the press) unconfirmed, not
+		-- failed.
+		local function sendVerifiedClick(action): any
 			assertOperationOwnership(operationGeneration)
-			refusedClickable = nil
-			if action.world then
-				sendWorldClick(action)
-				return
+			local target, found = findTarget(action)
+			if target == nil then
+				return refuse(action, found.error)
 			end
-			local bounds, target = clickableBounds(action)
-			local position = Vector2.new(tonumber(bounds.x) or 0, tonumber(bounds.y) or 0)
-			if target:IsA("GuiButton") then
-				if target.Interactable == false then
-					error(`GUI element {bounds.ordinalPath} is disabled (Interactable is false); nothing was pressed`, 0)
+			if target:IsA("GuiObject") and not action.rested then
+				scrollGuiIntoView(target)
+				awaitGuiRest(target)
+			end
+			local aim = aimAt(target)
+			if aim.position == nil then
+				return refuse(action, aim.problem, target)
+			end
+			local pressed = target:IsA("GuiButton")
+			if pressed and target.Interactable == false then
+				return refuse(action, `GUI element {pathOf(target)} is disabled (Interactable is false); nothing was pressed`)
+			end
+			local button = mouseButtonOf(action.button)
+			local left = button == Enum.UserInputType.MouseButton1
+			local activated, clicked = 0, 0
+			local connections = {}
+			if left and pressed then
+				connections[1] = target.Activated:Connect(function()
+					activated += 1
+				end)
+				connections[2] = target.MouseButton1Click:Connect(function()
+					clicked += 1
+				end)
+			end
+			local okClick, refused = pcall(function()
+				local position, refusal = pressAt(action, aim.position, target)
+				if refusal then
+					return refusal
 				end
-				local describe = function()
-					return missedPress(action, target, position)
+				task.wait(math.clamp((tonumber(action.holdMs) or 30) / 1000, 0, 10))
+				assertOperationOwnership(operationGeneration)
+				releaseAt(aimAt(target, position).position or position, button, true)
+				if left and pressed then
+					observed(1, function()
+						return activated > 0 and clicked > 0
+					end)
 				end
-				if not clickButton(target, position, action.holdMs, action.lenient == true, describe) then
-					unconfirmedClicks += 1
-					return
-				end
+				return nil
+			end)
+			for _, connection in connections do
+				connection:Disconnect()
+			end
+			if not okClick then
+				error(refused, 0)
+			elseif refused or not left then
+				return refused
 			elseif target:IsA("TextBox") then
-				clickAt(position, action.holdMs)
-				awaitTextBoxFocus(target, `TextBox {bounds.ordinalPath} did not take focus after the click`)
-			else
-				clickAt(position, action.holdMs)
-				return
+				awaitTextBoxFocus(target, `TextBox {pathOf(target)} did not take focus after the click`)
+			elseif not pressed then
+				return nil
+			elseif activated > 1 or clicked > 1 then
+				error(`Expected one Activated and MouseButton1Click event, got {activated} and {clicked}`, 0)
+			elseif activated == 0 and clicked == 0 then
+				local reason, certain = missedPress(target)
+				if action.lenient and not certain then
+					unconfirmedClicks += 1
+					return nil
+				end
+				error(`Expected one Activated and MouseButton1Click event, got 0 and 0: {reason}`, 0)
 			end
 			verifiedClicks += 1
+			return nil
 		end
 		local GuiService = game:GetService("GuiService")
 		local coreGuiReport = nil
@@ -3702,7 +3762,10 @@ updateMouse()
 				moved = true
 				layer.DisplayOrder = topOrder
 				pressingPrompt = true
-				sendVerifiedClick({ id = getInstanceDebugId(button), holdMs = 30 })
+				local refused = sendVerifiedClick({ id = getInstanceDebugId(button), holdMs = 30 })
+				if refused then
+					error(refused.error, 0)
+				end
 			end)
 			pressingPrompt = false
 			if okClick then
@@ -3892,14 +3955,9 @@ updateMouse()
 			for index, action in actions do
 				assertOperationOwnership(operationGeneration)
 				local actionType = tostring(action.type or "")
-				if actionType == "click" and action.optional then
-					local hidden
-					if action.world then
-						hidden = select(2, pointerTarget(action.path, nil, nil, nil, true, true))
-					else
-						local bounds = api.getGuiBounds({ path = action.path })
-						hidden = bounds.notVisible or bounds.absent
-					end
+				if action.optional then
+					local target, found = findTarget(action)
+					local hidden = if target then aimAt(target).hidden else found.absent
 					if hidden then
 						table.insert(skipped, action.path)
 						continue
@@ -3927,12 +3985,13 @@ updateMouse()
 					local lastRefusal, matched = nil, nil
 					repeat
 						for _, candidate in action.alternatives or { path } do
-							local bounds = api.getGuiBounds({ path = candidate })
-							if bounds.ok == true and not bounds.notVisible and (not action.actionable or bounds.hitTest == true) then
-								matched = bounds.ordinalPath or candidate
+							local target, found = findTarget({ path = candidate })
+							local aim = if target then aimAt(target) else { hidden = found.error }
+							if aim.position or not (action.actionable or aim.hidden) then
+								matched = pathOf(target)
 								break
 							end
-							lastRefusal = bounds.error or bounds.notVisible or bounds.blockedBy or "not actionable"
+							lastRefusal = aim.hidden or aim.problem
 						end
 						if matched or os.clock() >= deadline then break end
 						RunService.Heartbeat:Wait()
@@ -4029,36 +4088,31 @@ updateMouse()
 						pressCoreGui(if action.label ~= nil then tostring(action.label) else nil, position)
 					end
 				elseif actionType == "focus" then
-					local target = findGuiObjectById(tostring(action.id or ""), "TextBox")
-					if target == nil then
+					local target = findGui(action)
+					if target == nil or not target:IsA("TextBox") then
 						error("The requested TextBox is no longer available", 0)
 					end
 					target:CaptureFocus()
 					awaitTextBoxFocus(target, "The requested TextBox did not receive focus")
-				elseif actionType == "click" then
+				elseif actionType == "click" or actionType == "right-click" then
 					-- A click that cannot be verified ends the batch with the
 					-- sender's `step` for it and what can be clicked instead.
-					local okClick, clickError = pcall(sendVerifiedClick, action)
+					local okClick, refused = pcall(sendVerifiedClick, action)
 					if not okClick then
 						assertOperationOwnership(operationGeneration)
-						return {
-							ok = false,
-							error = tostring(clickError),
-							failedStep = tonumber(action.step),
-							clickable = refusedClickable,
-						}
+						refused = refuse(action, tostring(refused))
+					end
+					if refused then
+						return refused
 					end
 				elseif actionType == "drag" then
-					local from, refused, target =
-						pointerTarget(action.path, action.x, action.y, action.step, action.world, true)
+					local from, refused, target = pointerTarget(action, true)
 					local to = nil
 					if refused == nil then
-						to, refused = pointerTarget(action.toPath, action.toX, action.toY, action.step, action.toWorld)
+						to, refused =
+							pointerTarget({ path = action.toPath, x = action.toX, y = action.toY, step = action.step })
 					end
 					if refused == nil then
-						if target == nil then
-							sendMousePosition(from)
-						end
 						from, refused = pressAt(action, from, target)
 					end
 					if refused ~= nil then
@@ -4079,8 +4133,7 @@ updateMouse()
 					releaseAt(to, button)
 				else
 					local down = actionType == "button" and action.down == true
-					local position, refused, target =
-						pointerTarget(action.path, action.x, action.y, action.step, action.world, down)
+					local position, refused, target, problem = pointerTarget(action, down)
 					if refused ~= nil then
 						assertOperationOwnership(operationGeneration)
 						return refused
@@ -4093,7 +4146,11 @@ updateMouse()
 						else
 							hotbarSlot = if action.hotbar then hotbarSlotAt(position) else nil
 						end
-						if action.path == nil or target ~= nil then
+						if target and target:IsA("GuiObject") then
+							if problem then
+								table.insert(hits, { x = position.X, y = position.Y, path = pathOf(target), note = problem })
+							end
+						else
 							local under = underPointer(position, if target then clickScope(target) else nil)
 							recordHit(position, under, target, hotbarSlot)
 							if next(heldButtons) == nil then
@@ -4124,6 +4181,7 @@ updateMouse()
 							releaseAt(position, button)
 						end
 					elseif actionType == "scroll" then
+						movePointer(position)
 						virtualInput:SendPointerAction(position, { Wheel = tonumber(action.delta) or 0 })
 					else
 						error("Unknown virtual input action " .. actionType, 0)
@@ -4136,24 +4194,8 @@ updateMouse()
 					break
 				end
 			end
-			if activationConnection then
-				local deadline = os.clock() + 1
-				while (activationCount == 0 or clickCount == 0) and os.clock() < deadline do
-					RunService.Heartbeat:Wait()
-					assertOperationOwnership(operationGeneration)
-				end
-				activationConnection:Disconnect()
-				clickConnection:Disconnect()
-				if activationCount > 1 or clickCount > 1 or (activationCount == 0 and clickCount == 0) then
-					return {
-						ok = false,
-						error = `Expected one Activated and MouseButton1Click event, got {activationCount} and {clickCount}`,
-					}
-				end
-			else
-				task.wait()
-				assertOperationOwnership(operationGeneration)
-			end
+			task.wait()
+			assertOperationOwnership(operationGeneration)
 			return {
 				ok = true,
 				actions = if native then native.index else #actions,
@@ -4166,8 +4208,6 @@ updateMouse()
 				verifiedClicks = verifiedClicks,
 				unconfirmedClicks = if unconfirmedClicks > 0 then unconfirmedClicks else nil,
 				textObserved = textObserved,
-				activated = if activationId ~= "" then activationCount == 1 else nil,
-				clicked = if activationId ~= "" then clickCount == 1 else nil,
 				throughSystemUi = if #throughSystemUi > 0 then throughSystemUi else nil,
 				coreGui = coreGuiReport,
 			}

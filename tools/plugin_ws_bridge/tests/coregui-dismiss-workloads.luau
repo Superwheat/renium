@@ -20,7 +20,21 @@ local virtualTask = {
 	cancel = scheduler.cancel,
 }
 
-local Vector2, Vector3, CFrame = roblox.Vector2, roblox.Vector3, roblox.CFrame
+local Vector2, CFrame = roblox.Vector2, roblox.CFrame
+-- Lune's own fromNormalId swaps Left and Right.
+local NORMALS = {
+	Right = roblox.Vector3.new(1, 0, 0),
+	Left = roblox.Vector3.new(-1, 0, 0),
+	Top = roblox.Vector3.new(0, 1, 0),
+	Bottom = roblox.Vector3.new(0, -1, 0),
+	Back = roblox.Vector3.new(0, 0, 1),
+	Front = roblox.Vector3.new(0, 0, -1),
+}
+local Vector3 = setmetatable({
+	FromNormalId = function(face)
+		return NORMALS[face.Name]
+	end,
+}, { __index = roblox.Vector3 })
 -- Roblox hands out one object per enum item, Lune a new one each time.
 local Enum = setmetatable({}, {
 	__index = function(enums, name)
@@ -42,6 +56,8 @@ local SUPERCLASS = {
 	CoreGui = "BasePlayerGui",
 	PlayerGui = "BasePlayerGui",
 	ScreenGui = "LayerCollector",
+	BillboardGui = "LayerCollector",
+	SurfaceGui = "LayerCollector",
 	Frame = "GuiObject",
 	TextLabel = "GuiObject",
 	TextBox = "GuiObject",
@@ -65,6 +81,7 @@ local engine = { frame = 0 }
 local BOUND = "VirtualInput::SendKey: key is permanently bound to a CoreGUI core action. VirtualInput cannot process this key."
 local coreGui
 local playerGui
+local services
 
 local Fake = {}
 Fake.__index = function(instance, key)
@@ -192,6 +209,18 @@ function Fake:CaptureFocus()
 	engine.focusedTextBox = self
 	engine.focusFrame = engine.frame
 end
+function Fake:QueryDescendants(selector)
+	local found = {}
+	for _, object in self:GetDescendants() do
+		for outer, inner in string.gmatch(selector, "(%w+) >> (%w+)") do
+			if object:IsA(inner) and object:FindFirstAncestorWhichIsA(outer) then
+				table.insert(found, object)
+				break
+			end
+		end
+	end
+	return found
+end
 local function rendered(object)
 	local current = object
 	while current ~= nil do
@@ -199,7 +228,7 @@ local function rendered(object)
 			if not current.Visible then
 				return false
 			end
-		elseif current:IsA("ScreenGui") then
+		elseif current:IsA("LayerCollector") then
 			return current.Enabled
 		end
 		current = current.Parent
@@ -210,7 +239,7 @@ function Fake:GetGuiObjectsAtPosition(x, y)
 	local layers = {}
 	local function collect(node)
 		for _, child in rawget(node, "children") do
-			if child:IsA("ScreenGui") then
+			if child:IsA("LayerCollector") then
 				if child.Enabled then
 					layers[#layers + 1] = child
 				end
@@ -228,7 +257,7 @@ function Fake:GetGuiObjectsAtPosition(x, y)
 		local layerHits = {}
 		for _, object in layer:GetDescendants() do
 			if object:IsA("GuiObject") and rendered(object) then
-				local position, size = object.AbsolutePosition, object.AbsoluteSize
+				local position, size = layer.Shown + object.AbsolutePosition, object.AbsoluteSize
 				if x >= position.X and y >= position.Y and x <= position.X + size.X and y <= position.Y + size.Y then
 					table.insert(layerHits, 1, object)
 				end
@@ -284,12 +313,28 @@ local function new(className, parent, props)
 		raw.AbsoluteSize = Vector2.new(0, 0)
 	end
 	if instance:IsA("GuiButton") then
-		raw.Activated = newSignal()
-		raw.MouseButton1Click = newSignal()
+		raw.Active, raw.Interactable = true, true
+		for _, event in { "Activated", "MouseButton1Click", "MouseEnter", "MouseLeave" } do
+			raw[event] = newSignal()
+		end
 	end
-	if instance:IsA("ScreenGui") then
+	-- `Shown` is where the engine draws the corner of a gui's canvas.
+	if instance:IsA("LayerCollector") then
 		raw.Enabled = true
 		raw.DisplayOrder = 0
+		raw.Shown = Vector2.new(0, 0)
+	end
+	if className == "BillboardGui" or className == "SurfaceGui" then
+		raw.DisplayOrder = -1000
+		raw.Active = true
+		raw.AlwaysOnTop = false
+		raw.ClipsDescendants = false
+		raw.MaxDistance = 1000
+		raw.Face = Enum.NormalId.Front
+		raw.AbsolutePosition, raw.SizeOffset = Vector2.new(0, 0), Vector2.new(0, 0)
+		for _, offset in { "StudsOffset", "StudsOffsetWorldSpace", "ExtentsOffset", "ExtentsOffsetWorldSpace" } do
+			raw[offset] = Vector3.new(0, 0, 0)
+		end
 	end
 	for key, value in props or {} do
 		raw[key] = value
@@ -317,6 +362,18 @@ local function coreKeyboardFocus()
 		or (selected ~= nil and selected:IsDescendantOf(coreGui) and rendered(selected))
 		or (engine.focusedTextBox ~= nil and engine.focusedTextBox:IsDescendantOf(coreGui))
 end
+local function guiUnder(position)
+	for _, root in { playerGui, services.Workspace } do
+		for _, object in root:GetGuiObjectsAtPosition(position.X - INSET.X, position.Y - INSET.Y) do
+			local layer = object:FindFirstAncestorWhichIsA("LayerCollector")
+			local deaf = layer.Active == false or (root ~= playerGui and not engine.workspaceGuis)
+			if (object:IsA("GuiButton") or object:IsA("TextBox")) and not deaf then
+				return object
+			end
+		end
+	end
+	return nil
+end
 local virtualInput = {}
 function virtualInput:SendMouseButton(position, button, down)
 	if coreGuiHit(position) then
@@ -331,13 +388,7 @@ function virtualInput:SendMouseButton(position, button, down)
 	table.insert(engine.pointerFrames, engine.frame)
 	engine.lastButton = position
 	if button == Enum.UserInputType.MouseButton1 then
-		local target = nil
-		for _, object in playerGui:GetGuiObjectsAtPosition(position.X - INSET.X, position.Y - INSET.Y) do
-			if object:IsA("GuiButton") or object:IsA("TextBox") then
-				target = object
-				break
-			end
-		end
+		local target = guiUnder(position)
 		if down then
 			engine.pressTarget = target
 			local focused = engine.focusedTextBox
@@ -363,6 +414,9 @@ function virtualInput:SendMousePosition(position)
 	table.insert(engine.delivered, "move")
 	table.insert(engine.pointerFrames, engine.frame)
 	engine.lastMove = position
+end
+function virtualInput:SendPointerAction(_, _)
+	table.insert(engine.delivered, "wheel")
 end
 function virtualInput:SendKey(down, keyCode, repeated)
 	if coreKeyboardFocus() then
@@ -425,7 +479,7 @@ local starterGui = {
 	end,
 }
 local consoleMessage
-local services = {
+services = {
 	HttpService = { GenerateGUID = function() return "test-runtime" end },
 	LogService = {
 		MessageOut = { Connect = function(_, callback) consoleMessage = callback return { Disconnect = function() end } end },
@@ -464,6 +518,9 @@ local services = {
 	Workspace = new("Workspace", nil, { CurrentCamera = { ViewportSize = Vector2.new(1280, 720) } }),
 }
 players.LocalPlayer = localPlayer
+rawget(localPlayer, "props").GetMouse = function()
+	return { X = engine.lastMove.X - INSET.X, Y = engine.lastMove.Y - INSET.Y }
+end
 local runtimeGame = {
 	GetService = function(_, name)
 		return assert(services[name], name)
@@ -538,6 +595,7 @@ local function reset(options)
 	engine.dropTextSends = 0
 	engine.refuseFocus = false
 	engine.swallowClicks = false
+	engine.workspaceGuis = false
 	engine.refuseCoreMoves = options and options.refuseCoreMoves or false
 	engine.delivered = {}
 	engine.pointerFrames = {}
@@ -1277,7 +1335,7 @@ assert(not result.ok and #chosen == 0 and delivered() == "" and send({ { type = 
 local workspace = services.Workspace
 local camera, userInput = workspace.CurrentCamera, services.UserInputService
 local scene
-camera.CFrame = CFrame.new(0, 0, 0)
+camera.CFrame = CFrame.fromMatrix(Vector3.new(0, 0, 0), Vector3.new(1, 0, 0), Vector3.new(0, -1, 0), Vector3.new(0, 0, -1))
 function camera:WorldToViewportPoint(point)
 	return point, point.Z > 0
 end
@@ -1368,7 +1426,9 @@ local function step()
 	scene.settled = scene.mouse
 	for _, event in scene.queue do
 		scene.mouse = event.position
-		if event.button then
+		if not event.button then
+			scene.moved = event.position
+		else
 			scene.pressed[event.button] = event.down
 			if event.down then
 				scene.armed = scene.hovered
@@ -1385,6 +1445,17 @@ local function step()
 	end
 	table.clear(scene.queue)
 	hover()
+	-- A press alone gives no gui its enter or leave event.
+	local over = if scene.moved then guiUnder(scene.moved) else nil
+	if over ~= scene.entered then
+		if scene.entered then
+			scene.entered.MouseLeave:Fire()
+		end
+		scene.entered = over
+		if over then
+			over.MouseEnter:Fire()
+		end
+	end
 end
 local sendMousePosition, sendMouseButton = virtualInput.SendMousePosition, virtualInput.SendMouseButton
 function virtualInput:SendMousePosition(position)
@@ -1392,6 +1463,7 @@ function virtualInput:SendMousePosition(position)
 	table.insert(scene.queue, { position = position })
 end
 function virtualInput:SendMouseButton(position, button, down)
+	scene.blind = scene.blind or (scene.mouse - position).Magnitude >= 2
 	sendMouseButton(self, position, button, down)
 	table.insert(scene.queue, { position = position, button = button.Name, down = down })
 end
@@ -1457,7 +1529,7 @@ local function stage(inputEvery)
 	part("Baseplate", workspace, 640, 500, 900, 4000)
 end
 local function onPath(kind, path, props)
-	local action = { type = kind, path = path, world = true, holdMs = 30, step = 3 }
+	local action = { type = kind, path = path, holdMs = 30, step = 3 }
 	for key, value in props or {} do
 		action[key] = value
 	end
@@ -1465,6 +1537,9 @@ local function onPath(kind, path, props)
 end
 local function clickPath(path, props)
 	return onPath("click", path, props)
+end
+local function rightPath(path)
+	return onPath("right-click", path, { button = "right" })
 end
 local function took()
 	return table.concat(scene.took, ",")
@@ -1482,7 +1557,7 @@ for _, inputEvery in { 1, 2, 9 } do
 	result = send({ clickPath("Workspace.Crate") })
 	assert(took() == "Crate MouseClick" and result.verifiedClicks == 1, `input every {inputEvery} frames: {took()}`)
 	assert(#result.hits == 1 and result.hits[1].path == "Workspace.Crate" and result.hits[1].note == nil)
-	elapsed, result = seconds({ clickPath("Workspace.Crate"), clickPath("Workspace.Crate", { button = "right" }) })
+	elapsed, result = seconds({ clickPath("Workspace.Crate"), rightPath("Workspace.Crate") })
 	assert(took() == "Crate MouseClick,Crate MouseClick,Crate RightMouseClick" and result.verifiedClicks == 2, took())
 	assert(elapsed < 1, `a pointer already on the part waits for no second hover: {elapsed} s`)
 
@@ -1513,7 +1588,7 @@ for _, inputEvery in { 1, 2, 9 } do
 	stage(inputEvery)
 	detector(part("Knob", workspace, 300, 300, 100, 60), "DragDetector")
 	part("Slot", workspace, 600, 300, 100, 60)
-	result = send({ onPath("drag", "Workspace.Knob", { toPath = "Workspace.Slot", toWorld = true, ms = 200 }), { type = "wait", ms = 200 } })
+	result = send({ onPath("drag", "Workspace.Knob", { toPath = "Workspace.Slot", ms = 200 }), { type = "wait", ms = 200 } })
 	assert(took() == "Knob DragStart" and result.hits[1].note == nil and result.verifiedClicks == 1, "a drag grabs the part: " .. took())
 	assert(scene.releasedAfter == Vector2.new(600, 300), "and is let go of once the game has it at the end")
 
@@ -1609,10 +1684,11 @@ assert(result.hits[1].path == "Workspace.Wall" and result.hits[1].note == nil, "
 assert(engine.pointerFrames[2] - engine.pointerFrames[1] == 1, "and is pressed in the frame after the game took the move")
 userInput.MouseBehavior = Enum.MouseBehavior.LockCenter
 scene.mouse = Vector2.new(640, 360)
+local moveMouse = virtualInput.SendMousePosition
 virtualInput.SendMousePosition = sendMousePosition
 elapsed = seconds(clickPoint(300, 300, true))
 assert(elapsed < 0.3, `a locked mouse goes nowhere, so nothing waits for it: {elapsed} s`)
-userInput.MouseBehavior = Enum.MouseBehavior.Default
+userInput.MouseBehavior, virtualInput.SendMousePosition = Enum.MouseBehavior.Default, moveMouse
 part("Behind", workspace, 300, 300, -50, 60)
 part("Aside", workspace, -200, 300, 50, 60)
 part("Glow", workspace, 300, 300, 50, 60, { CanQuery = false })
@@ -1629,12 +1705,332 @@ local buttonPosition, buttonSize = at(200, 142, 200, 200)
 new("TextButton", new("ScreenGui", playerGui, { Name = "Shop" }), { Name = "Buy", AbsolutePosition = buttonPosition, AbsoluteSize = buttonSize })
 message = failure({ clickPath("Workspace.Wall") })
 assert(message == "Workspace.Wall is covered by Shop.Buy", message)
+send({ { type = "move", x = 5, y = 5 }, { type = "wait", ms = 100 } })
 engine.pointerFrames, engine.delivered = {}, {}
-scene.inputEvery = 2
+scene.inputEvery, scene.blind = 9, false
 local move, down, _, up = table.unpack(clickPoint(300, 300, true))
 result = send({ move, down, up, down, up })
-assert(result.hits[1].path == "Shop.Buy" and engine.pointerFrames[2] - engine.pointerFrames[1] == 1, "a GUI click waits for nothing")
-assert(delivered() == GAME_CLICK .. ",MouseButton1 down,MouseButton1 up", "nor moves the pointer first: " .. delivered())
+assert(result.hits[1].path == "Shop.Buy" and not scene.blind, "a click on a GUI by point waits until the game has the pointer there")
+assert(delivered() == GAME_CLICK .. ",MouseButton1 down,MouseButton1 up", "and moves it once: " .. delivered())
 assert(engine.pointerFrames[5] > engine.pointerFrames[4], "a press that waited keeps its release a frame away")
 
-print("Renium CoreGui purchase-prompt guard, Roblox key, hotbar and world click tests passed")
+local events
+local function element(className, parent, name, x, y, width, height, props)
+	local made = new(className, parent, props)
+	made.Name = name
+	made.AbsolutePosition, made.AbsoluteSize = at(x, y, width, height)
+	for _, event in if made:IsA("GuiButton") then { "MouseEnter", "MouseLeave", "Activated" } else {} do
+		made[event]:Connect(function()
+			table.insert(events, `{name} {event}`)
+		end)
+	end
+	return made
+end
+local function guiStage(inputEvery)
+	stage(inputEvery)
+	events = {}
+end
+
+for _, inputEvery in { 1, 2, 9 } do
+	guiStage(inputEvery)
+	local shop = new("ScreenGui", playerGui, { Name = "Shop" })
+	local buy = element("TextButton", shop, "Buy", 200, 142, 100, 40, { Text = "Buy it" })
+	element("TextButton", shop, "Sell", 500, 142, 100, 40)
+	element("Frame", shop, "List", 200, 300, 100, 40)
+	elapsed, result = seconds({ clickPath("Shop.Buy"), clickPath("Shop.Sell") })
+	local seen = table.concat(events, ",")
+	assert(seen == "Buy MouseEnter,Buy Activated,Buy MouseLeave,Sell MouseEnter,Sell Activated", `input every {inputEvery} frames: {seen}`)
+	assert(result.verifiedClicks == 2 and result.hits == nil and elapsed < 0.3 + inputEvery / 20, `{elapsed} s`)
+	for _, actions in {
+		{ rightPath("Shop.Buy") },
+		{ clickPath("Shop::Buy it") },
+		{ clickPath(`#{buy:GetDebugId()}`) },
+		{ onPath("button", "Shop.Sell", { down = true }), onPath("button", "Shop.Buy", { down = false }) },
+		{ onPath("button", "Shop.Buy", { down = true }), onPath("move", "Shop.List"), onPath("button", "Shop.Buy", { down = false }) },
+		{ onPath("drag", "Shop.Sell", { toPath = "Shop.List", ms = 100 }) },
+	} do
+		send({ { type = "move", x = 5, y = 5 }, { type = "wait", ms = 200 } })
+		scene.blind = false
+		result = send(actions)
+		assert(result.ok and not scene.blind, result.error or "the game has the pointer before each press and release")
+	end
+	assert(send({ { type = "move", x = 5, y = 5 }, onPath("scroll", "Shop.List", { delta = 1 }) }).ok)
+	assert(delivered():match("move,wheel$") and scene.mouse == Vector2.new(250, 378), "and before the wheel turns")
+end
+
+guiStage()
+do
+	local shop = new("ScreenGui", playerGui, { Name = "Shop" })
+	element("TextButton", shop, "Buy", 200, 142, 100, 40)
+	local follow = localPlayer.GetMouse
+	rawget(localPlayer, "props").GetMouse = function()
+		return { X = -1, Y = -1 }
+	end
+	elapsed, result = seconds({ clickPath("Shop.Buy") })
+	rawget(localPlayer, "props").GetMouse = follow
+	assert(result.verifiedClicks == 1 and elapsed < 0.5, `a device whose mouse does not follow delays a click only briefly: {elapsed} s`)
+
+	element("Frame", shop, "Popup", 180, 120, 200, 90, { Active = true })
+	element("TextButton", shop, "Close", 500, 142, 100, 40)
+	engine.delivered = {}
+	for _, action in {
+		clickPath("Shop.Buy"),
+		rightPath("Shop.Buy"),
+		onPath("button", "Shop.Buy", { down = true }),
+		onPath("drag", "Shop.Buy", { toX = 5, toY = 5 }),
+	} do
+		result = send({ action })
+		assert(result.error == "GUI element Shop.Buy is covered by Shop.Popup" and result.failedStep == 3, result.error)
+		assert(table.concat(result.clickable, ",") == "Shop.Close" and delivered() == "", "a covered element is not pressed")
+	end
+	local hit = send({ onPath("move", "Shop.Buy") }).hits[1]
+	assert(hit.path == "Shop.Buy" and hit.note == "GUI element Shop.Buy is covered by Shop.Popup", "a move says what covers its target")
+end
+
+local TRADE = Vector2.new(550, 275)
+local function trade(className, parent, props)
+	local layer = new(className, parent, { Name = "Trade", AbsoluteSize = Vector2.new(200, 100), Shown = Vector2.new(500, 250 - INSET.Y) })
+	for key, value in props or {} do
+		layer[key] = value
+	end
+	element("TextButton", layer, "Ask", 0, 0, 100, 50, { Text = "Trade" })
+	return layer
+end
+local function stand(props)
+	return part("Stand", workspace, 600, 300, 100, 60, props)
+end
+local FRONT = CFrame.fromMatrix(Vector3.new(600, 300, 100), Vector3.new(-1, 0, 0), Vector3.new(0, -1, 0), Vector3.new(0, 0, 1))
+local function board(props)
+	local made = stand(props)
+	made.Size, made.CFrame = Vector3.new(200, 100, 4), FRONT
+	return made
+end
+local function pointed(actions)
+	engine.delivered, scene.blind = {}, false
+	result = send(actions)
+	assert(result.ok, result.error)
+	assert(engine.lastMove == TRADE and not scene.blind, `{engine.lastMove}: {delivered()}`)
+	return result
+end
+
+for name, place in {
+	["a billboard in PlayerGui"] = function()
+		return trade("BillboardGui", playerGui, { Adornee = stand() })
+	end,
+	["a billboard in a part"] = function()
+		return trade("BillboardGui", stand())
+	end,
+	["a billboard on an attachment"] = function()
+		return trade("BillboardGui", new("Attachment", stand(), { WorldCFrame = CFrame.new(600, 300, 100) }))
+	end,
+	["a billboard in a character"] = function()
+		local model = new("Model", workspace, { Name = "Player2" })
+		new("Humanoid", model)
+		part("Torso", model, 600, 300, 100, 60)
+		return trade("BillboardGui", model)
+	end,
+	["a billboard partly behind its own character"] = function()
+		local model = new("Model", workspace, { Name = "Player2" })
+		new("Humanoid", model)
+		part("Hat", model, 600, 300, 90, 200)
+		return trade("BillboardGui", part("Head", model, 600, 300, 100, 60))
+	end,
+	["a surface in PlayerGui"] = function()
+		return trade("SurfaceGui", playerGui, { Adornee = board() })
+	end,
+	["a surface in a part"] = function()
+		return trade("SurfaceGui", board())
+	end,
+} do
+	guiStage()
+	engine.workspaceGuis = true
+	local layer = place()
+	local gui = if layer.Parent == playerGui then "Trade" else layer:GetFullName()
+	local ask = `{gui}.Ask`
+	local bounds = api.getGuiBounds({ path = ask, scroll = true, rest = true })
+	assert(bounds.ok and bounds.refusal == nil and bounds.onScreen, `{name}: {bounds.error or bounds.refusal}`)
+	assert(bounds.x == TRADE.X and bounds.y == TRADE.Y and bounds.ordinalPath == ask, `{name}: {bounds.ordinalPath} {bounds.x},{bounds.y}`)
+	local listed = api.getGuiInventory({}).items
+	assert(#listed == 1 and listed[1].p == ask and `{listed[1].w}x{listed[1].h}@{listed[1].x},{listed[1].y}` == "100x50@550,275", name)
+	assert(api.getGuiInventory({ path = gui }).items[2].onScreen, name)
+	for _, path in { ask, `{gui}::Trade`, `#{bounds.id}` } do
+		local item = api.getGuiInventory({ path = path, include = { "overlaps" } }).items[1]
+		assert(item.p == ask and item.x == TRADE.X and item.reason == nil, `{name}: ui {path}`)
+		local clicks = #events
+		pointed({
+			{ type = "wait-for", path = path, ms = 10 },
+			{ type = "wait-for", path = `Missing|{path}`, alternatives = { "Missing", path }, actionable = true, ms = 10 },
+			clickPath(path),
+		})
+		assert(result.verifiedClicks == 1 and #events > clicks and result.matches[2].path == ask, `{name}: click {path}`)
+		assert(pointed({ clickPath(path, { optional = true }) }).skipped == nil and result.verifiedClicks == 1, name)
+		pointed({ rightPath(path) })
+		assert(delivered() == "move,MouseButton2 down,MouseButton2 up", delivered())
+		scene.mouse, engine.lastMove = Vector2.new(5, 5), nil
+		pointed({ onPath("move", path) })
+		assert(result.hits == nil and delivered() == "move")
+		pointed({ onPath("scroll", path, { delta = 1 }) })
+		pointed({ onPath("button", path, { down = true }) })
+		pointed({ onPath("move", path), onPath("button", path, { down = false }) })
+		pointed({ onPath("drag", path, { toPath = path, ms = 50 }) })
+	end
+end
+
+guiStage()
+do
+	local follower = trade("BillboardGui", playerGui, { Adornee = stand() })
+	scene.move = function()
+		if follower.Shown.X < 700 then
+			follower.Shown += Vector2.new(20, 0)
+			follower.Adornee.CFrame += Vector3.new(20, 0, 0)
+		end
+	end
+	result = send({ clickPath("Trade.Ask", { holdMs = 150 }) })
+	assert(result.ok and result.verifiedClicks == 1 and follower.Shown.X == 700, result.error or "a button over a walking player is followed")
+end
+
+for _, case in {
+	{ { StudsOffset = Vector3.new(30, 40, 0) }, 30, -40 },
+	{ { StudsOffsetWorldSpace = Vector3.new(30, 40, 0) }, 30, 40 },
+	{ { ExtentsOffset = Vector3.new(1, 1, 0) }, 30, -30 },
+	{ { ExtentsOffsetWorldSpace = Vector3.new(0, 1, 0) }, 0, 30 },
+	{ { SizeOffset = Vector2.new(0.5, 0.5) }, 100, -50 },
+} do
+	guiStage()
+	local offset, x, y = table.unpack(case)
+	offset.Adornee = stand()
+	trade("BillboardGui", playerGui, offset)
+	local bounds = api.getGuiBounds({ path = "Trade.Ask" })
+	assert(bounds.x == TRADE.X + x and bounds.y == TRADE.Y + y, `{next(offset)}: {bounds.x},{bounds.y}`)
+end
+
+local X, Y, Z = Vector3.new(1, 0, 0), Vector3.new(0, 1, 0), Vector3.new(0, 0, 1)
+for face, turned in {
+	Front = { -X, -Y, Z, Vector3.new(200, 100, 4) },
+	Back = { X, -Y, -Z, Vector3.new(200, 100, 4) },
+	Right = { -Z, -Y, -X, Vector3.new(4, 100, 200) },
+	Left = { Z, -Y, X, Vector3.new(4, 100, 200) },
+	Top = { Y, -Z, -X, Vector3.new(100, 4, 200) },
+	Bottom = { -Y, Z, -X, Vector3.new(100, 4, 200) },
+} do
+	guiStage()
+	local shown = stand({ Size = turned[4] })
+	shown.CFrame = CFrame.fromMatrix(Vector3.new(600, 300, 100), turned[1], turned[2], turned[3])
+	trade("SurfaceGui", shown, { Face = Enum.NormalId[face] })
+	local bounds = api.getGuiBounds({ path = "Workspace.Stand.Trade.Ask" })
+	assert(bounds.ok and bounds.refusal == nil, `{face}: {bounds.error or bounds.refusal}`)
+	assert(bounds.x == TRADE.X and bounds.y == TRADE.Y, `{face}: {bounds.x},{bounds.y}`)
+end
+
+for _, case in {
+	{ "is covered by Workspace.Wall", function()
+		part("Wall", workspace, 600, 300, 50, 200)
+	end },
+	{ "is covered by Menu.Cover", function()
+		element("Frame", new("ScreenGui", playerGui, { Name = "Menu" }), "Cover", 400, 100, 400, 400, { Active = true })
+	end },
+	{ "is covered by Near.Card", function()
+		local near = trade("BillboardGui", playerGui, { Name = "Near", Adornee = stand(), DisplayOrder = -999 })
+		near:FindFirstChildOfClass("TextButton").Name = "Card"
+	end },
+	{ "takes no input: Trade has Active=false", function(layer)
+		layer.Active = false
+	end, "BillboardGui" },
+	{ "takes no input: it has Active=false", function(layer)
+		layer:FindFirstChildOfClass("TextButton").Active = false
+	end, "BillboardGui" },
+	{ "takes no input: Workspace.Stand has CanQuery=false", function(layer)
+		layer.Adornee.CanQuery = false
+	end, "SurfaceGui" },
+	{ "is not visible: it is behind the camera; turn the camera or go there first (rbx go)", function(layer)
+		layer.Adornee.CFrame -= Vector3.new(0, 0, 200)
+	end, "BillboardGui" },
+	{ "is not visible: its center -150,275 is outside the 1280x720 screen", function(layer)
+		layer.Adornee.CFrame -= Vector3.new(700, 0, 0)
+	end },
+	{ "is not visible: its center is outside Trade, which clips its descendants", function(layer)
+		layer.ClipsDescendants = true
+		layer:FindFirstChildOfClass("TextButton").AbsolutePosition = Vector2.new(220, 0)
+	end },
+	{ "is not visible: Trade is 679 studs from the camera and has MaxDistance=100", function(layer)
+		layer.MaxDistance = 100
+	end, "BillboardGui" },
+	{ "is not visible: Trade has no Adornee in Workspace", function(layer)
+		layer.Adornee = nil
+	end },
+	{ "is not visible: Trade has Enabled=false", function(layer)
+		layer.Enabled = false
+	end },
+	{ "is not visible: Trade has PlayerToHideFrom=Player1", function(layer)
+		layer.PlayerToHideFrom = localPlayer
+	end, "BillboardGui" },
+	{ "is not visible: Trade faces away from the camera", function(layer)
+		layer.Face = Enum.NormalId.Back
+	end, "SurfaceGui" },
+} do
+	local problem, change, only = table.unpack(case)
+	local unseen = string.match(problem, "^is not visible: (.+)$")
+	for _, className in { "BillboardGui", "SurfaceGui" } do
+		if only and only ~= className then
+			continue
+		end
+		guiStage()
+		change(trade(className, playerGui, { Adornee = if className == "SurfaceGui" then board() else stand() }))
+		for _, action in {
+			clickPath("Trade.Ask"),
+			clickPath("Trade::Trade"),
+			rightPath("Trade.Ask"),
+			onPath("button", "Trade.Ask", { down = true }),
+			onPath("drag", "Trade.Ask", { toX = 5, toY = 5 }),
+		} do
+			if action.path == "Trade::Trade" and problem == "is not visible: Trade has Enabled=false" then
+				continue
+			end
+			message = failure({ action })
+			assert(message == `GUI element Trade.Ask {problem}`, `{className} {action.type} {action.path}: {message}`)
+		end
+		assert(delivered() == "", delivered())
+		message = failure({ { type = "wait-for", path = "Trade.Ask", actionable = true, ms = 10 } })
+		assert(string.find(message, `waiting for Trade.Ask: {unseen or `GUI element Trade.Ask {problem}`}. `, 1, true), message)
+		assert(send({ { type = "wait-for", path = "Trade.Ask", ms = 10 } }).ok == (unseen == nil), problem)
+		assert((send({ clickPath("Trade.Ask", { optional = unseen ~= nil }) }).skipped ~= nil) == (unseen ~= nil), problem)
+		if unseen then
+			local item = api.getGuiInventory({ path = "Trade.Ask" }).items[1]
+			assert(item.reason == unseen, item.reason)
+		end
+	end
+end
+
+guiStage()
+trade("BillboardGui", playerGui, { Adornee = stand(), AlwaysOnTop = true })
+part("Wall", workspace, 600, 300, 50, 200)
+assert(pointed({ clickPath("Trade.Ask") }).verifiedClicks == 1, "a gui drawn on top is reached through a wall")
+
+guiStage()
+trade("BillboardGui", playerGui, { Adornee = stand(), DisplayOrder = 9 })
+element("TextButton", new("ScreenGui", playerGui, { Name = "Shop" }), "Buy", 500, 192, 100, 50)
+assert(api.getGuiBounds({ path = "Shop.Buy" }).refusal == nil, "no gui in the world covers one on the screen")
+new("Frame", new("AdGui", playerGui, { Name = "Ad" }), { Name = "Banner" })
+assert(api.getGuiInventory({ path = "PlayerGui" }).ok and api.getGuiInventory({}).ok, "any other layer is listed")
+
+for _, className in { "BillboardGui", "SurfaceGui" } do
+	guiStage()
+	trade(className, if className == "SurfaceGui" then board() else stand())
+	for _, lenient in { false, true } do
+		message = failure({ clickPath("Workspace.Stand.Trade.Ask", { lenient = lenient }) })
+		assert(string.find(message, `: Workspace.Stand.Trade is in Workspace, and a {className} takes input only under PlayerGui: put it in StarterGui with its Adornee set`, 1, true), message)
+	end
+end
+guiStage()
+trade("SurfaceGui", playerGui, { Adornee = board(), Active = false })
+message = failure({ clickPath("Trade.Ask") })
+assert(string.find(message, "got 0 and 0: Trade has Active=false", 1, true), message)
+
+guiStage()
+new("Folder", workspace, { Name = "Props" })
+message = failure({ clickPath("Workspace.Props") })
+assert(message == "Workspace.Props is not a BasePart, Model or GUI element", message)
+message = failure({ clickPath("workspace.Gone") })
+assert(message == "Path segment 'Gone' not found under Workspace", message)
+
+print("Renium CoreGui purchase-prompt guard, Roblox key, hotbar, world and GUI click tests passed")
