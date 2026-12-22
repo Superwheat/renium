@@ -80,7 +80,7 @@ const QUICK_START: &str = concat!(
     "To check behavior in Play use test --push FILE... --until EXPR --server LUAU --shot: one call, one session. ",
     "For interactive Play use play -s, lc CODE or l --server CODE, then play -x. ",
     "Use wait -p 1 EXPR --result EXPR --shot or inp -p 1 click PATH wait-for PATH 5s --shot. ",
-    "sc [-p 1|--studio]. Captures need no path or cleanup; name a file only when the user wants it. gm PROMPT --name NAME --wait-job. oc CATEGORY ACTION, oc routes for discovery. See RENIUM.md."
+    "sc [-p 1|--studio], or from any point with --camera-position X,Y,Z --look-at X,Y,Z. Captures need no path or cleanup; name a file only when the user wants it. gm PROMPT --name NAME --wait-job. oc CATEGORY ACTION, oc routes for discovery. See RENIUM.md."
 );
 
 fn tool(base: &Path) -> Value {

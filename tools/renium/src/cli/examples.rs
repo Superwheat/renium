@@ -189,7 +189,7 @@ pub(super) const COMMAND_EXAMPLES: &[(&str, &str)] = &[
     ("go", "Examples:\n  rbx go \"Workspace.Shop.Door\" -p 1"),
     (
         "sc",
-        "Examples:\n  rbx sc --studio\n  rbx sc -p 1 docs/menu.png",
+        "Examples:\n  rbx sc --studio\n  rbx sc -p 1 docs/menu.png\n  rbx sc --camera-position 20,12,20 --look-at 0,5,0",
     ),
     (
         "inp",

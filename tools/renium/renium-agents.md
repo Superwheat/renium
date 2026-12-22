@@ -10,7 +10,7 @@
 - A script that moves a character stops at its first failure and returns where and why. The same try gives the same answer, so find the cause before another run.
 - After a fix repeat only the check that failed. What passed and was not touched stays proven.
 - One player is enough for damage, touch and respawn: a clone of the character (`c.Archivable = true`, `c:Clone()`) can be the one who gets hit. Start two clients (`rbx play -s -p 2`) only when the second player must act or see something, as in a trade.
-- Looks: capture the real client with real input (`rs`, `inp`, `re`) and read `rf` frames; scripts cannot see it. For a phone layout or a new window look once on one small phone (`rbx dev set "Samsung Galaxy A06" --shot`), then `rbx dev off`.
+- Looks: `rbx sc --camera-position X,Y,Z --look-at X,Y,Z` shows what you built from any point, before Play or in it (`-p 1`); never move the player's camera for that. Motion and UI: capture the real client with real input (`rs`, `inp`, `re`) and read `rf` frames; scripts cannot see it. For a phone layout or a new window look once on one small phone (`rbx dev set "Samsung Galaxy A06" --shot`), then `rbx dev off`.
 - When each thing asked for has been seen to work, stop Play and answer: no extra round for other screens, respawns or old bugs.
 - The answer is a few plain sentences, under about 100 words: what works now, what the user still has to do (press Ctrl+S when a reply says the place is not saved) and what you could not check. No list of tests, no repeat of the request, no Renium fields or sync details.
 
