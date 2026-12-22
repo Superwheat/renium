@@ -32,7 +32,7 @@ On failure, inspect `rbx lst --details`, fix the cause, then retry with `rbx rp`
 
 ## First connection and conflicts
 
-`no_studio` and `rbx status` carry `diagnosis.verdict`: Studio closed or another place open means `rbx ro`; relay other verdicts unchanged. The verdict also names a Studio that its own Renium panel keeps off: Disconnect was pressed there (with the place and the time), Auto connect or Auto reconnect is off, or the panel's ports differ from the daemon's. Those are the user's settings: say what the verdict says, or reopen the place with `rbx ro`.
+`no_studio` and `rbx status` carry `diagnosis.verdict`: Studio closed or another place open means `rbx ro`, which commands that work from Edit already do by themselves; relay other verdicts unchanged. The verdict also names a Studio that its own Renium panel keeps off: Disconnect was pressed there (with the place and the time), Auto connect or Auto reconnect is off, or the panel's ports differ from the daemon's. Those are the user's settings: say what the verdict says, or reopen the place with `rbx ro`.
 
 Live Sync compares each side with their last common Renium state: one-sided changes transfer, independent edits merge, conflicts wait without overwriting either side. Something you added that both sides now lack was deleted in Studio and synced; ask before restoring it.
 

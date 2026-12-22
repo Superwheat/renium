@@ -23,7 +23,8 @@ A Studio started any other way (`Start-Process`, `roblox-studio:` URIs, `Popen`,
 
 `so` and `ro` return once the place is connected (120 s, or `-w` when larger; `--no-wait` returns after the launch), and a repeated `so FILE` reuses the Studio that has the place file open. On macOS a system prompt can hold the launch ("RobloxStudio would like to access files in your Documents folder", asked again after each Studio update).
 Renium quotes the prompt, and `so` fails about 20 s after Studio asked for its place instead of waiting; a prompt it cannot read is only reported as being on screen. Only the user may answer it: tell them, never click it yourself.
-With no Studio process, `status` and every Studio command answer at once; while one is starting, commands wait `-w` seconds (default 8, 30 after a launch).
+Commands find their Studio by themselves: while one is starting they wait for it as long as `ro` does, and when none has the project's one known place open, a command that works from Edit (`l`, `wait`, `play -s`, `test`, `ps`, `lon`, `shot`, direct edits) opens it in the background first and says so. `status`, `co`, `cs`, `play -x`, and commands for a Play client or server only report what is there. With no known place, or several, they answer at once with the choices.
+A command that meets a busy Studio is refused after 5 s with the name of what holds it. `-w SECONDS` above 8 waits for its turn instead; for `play -s`, `test` and direct edits that includes the end of a Play another session is running.
 
 `--place DTE` matches the Studio window name, not `game.Name` (often `Place1`). `--place ..\Place.rbxl` names a place file, read from the current folder. Use a place ID or configured alias if the window title is unavailable. Duplicate window names require an unambiguous target. A project opened with `rbx so FILE` keeps selecting that Studio while others are open.
 
