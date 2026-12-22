@@ -37,7 +37,7 @@ rbx perf heap --server
 rbx perf heap --player 1
 ```
 
-`heap` asks the play server or a play client for the report behind Studio's Luau Heap tool and saves it as JSON at the returned `path`. The result summarises memory categories, object tags, the scripts holding the most, and `unparentedInstanceReferences`: Instances no longer in the DataModel that Luau still references, each with the paths (script, table, key) keeping it alive. That is how a departed Player, a destroyed car or a finished round stays in memory. Snapshot, drive the suspected leak (kick players, run rounds), snapshot again and compare the counts; the file holds the full per-script graph (`Report.Graph`) and every root (`Refs.Roots`). Edit mode has no heap report; the snapshot needs a running Play session.
+`heap` asks the play server or a play client for the report behind Studio's Luau Heap tool and saves it as JSON at the returned `path`. The result summarises memory categories, object tags, the scripts holding the most, and `unparentedInstanceReferences`: Instances no longer in the DataModel that Luau still references, each with the paths (script, table, key) keeping it alive. That is how a departed Player, a destroyed car or a finished round stays in memory. Snapshot, drive the suspected leak (kick players, run rounds), snapshot again and compare the counts; about 15 s before and after the fix is enough. The file holds the full per-script graph (`Report.Graph`) and every root (`Refs.Roots`). Edit mode has no heap report; the snapshot needs a running Play session.
 
 ## MicroProfiler and resource limits
 

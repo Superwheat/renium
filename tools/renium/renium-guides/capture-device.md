@@ -72,14 +72,14 @@ Review images stay out of the project too, also for a video you named; `-o IMAGE
 
 ```powershell
 rbx dev list
-rbx dev set "iPhone 16 Pro" --orientation portrait
+rbx dev set "iPhone 16 Pro"
 rbx dev set "iPhone 7" "Samsung Galaxy A06" "iPad 10th Generation" --shot shop.png --result 'game.Players.LocalPlayer.PlayerGui.Shop.Panel.AbsoluteSize'
 rbx dev off
 ```
 
 Use this for mobile layout, resolution, or safe areas. In your own running test `dev set` switches the client in place: the open screen and the game state stay. `dev list` groups the names it takes by form; `dev status --details` adds scaling, density and the Player Emulator state. Without Play it changes the Edit view until `dev off`. A session someone started in Studio keeps its device.
 
-Several names run in turn. `--result` and `--shot` read and capture each one (`shop-iphone-7.png`), `off` in the list is Studio without a device, and the last one stays. One entry per device comes back in `devices`.
+Add `--orientation portrait` only when `StarterGui.ScreenOrientation` allows portrait. Several names run in turn. `--result` and `--shot` read and capture each one (`shop-iphone-7.png`), `off` in the list is Studio without a device, and the last one stays. One entry per device comes back in `devices`.
 
 The reply has the client's real `viewport` and `orientation`, and `inputCapabilities` (`touch` with several devices). `orientationNote` says that the game locks the orientation, `deviceNote` which device stands in for a known one this Studio lacks. `--details` on one device adds native dimensions and density.
 
