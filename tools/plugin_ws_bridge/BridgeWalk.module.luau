@@ -863,6 +863,10 @@ function BridgeWalk.create(context)
 			if not ok then
 				humanoid:MoveTo(root.Position)
 			end
+			local restBy = os.clock() + 0.5
+			while flat(root.AssemblyLinearVelocity).Magnitude > 0.1 and os.clock() < restBy do
+				RunService.Heartbeat:Wait()
+			end
 		end
 		if not ok then
 			if type(problem) ~= "table" then

@@ -1353,7 +1353,7 @@ def inp_world_clicks(ctx: Context):
         alone = ctx.rbx("inp", "-p", "1", "click", "Workspace.Props.Target", ok=None, timeout=60)
         ctx.expect(alone.ok and _poll(ctx, lambda: clicks() == 2, 5), f"inp click a world part alone (D8): {alone.json} {alone.error[:300]}")
         ctx.expect(alone.get("verifiedClicks") == 1 and alone.pointer("/hits/0/path") == "Workspace.Props.Target", f"the click is confirmed: {alone.json}")
-        ctx.rbx("lc", "local target, eye = workspace.Props.Target, workspace.CurrentCamera.CFrame.Position local cover = Instance.new('Part') cover.Name = 'Cover' cover.Anchored = true cover.Size = Vector3.new(6, 6, 1) cover.CFrame = CFrame.lookAt(eye:Lerp(target.Position, 0.2), eye) cover.Parent = workspace return true", "1", timeout=60)
+        ctx.rbx("lc", "local target, eye = workspace.Props.Target, workspace.CurrentCamera.CFrame.Position local cover = Instance.new('Part') cover.Name = 'Cover' cover.Anchored = true cover.CanCollide = false cover.Size = Vector3.new(6, 6, 1) cover.CFrame = CFrame.lookAt(eye:Lerp(target.Position, 0.2), eye) cover.Parent = workspace return true", "1", timeout=60)
         covered = ctx.rbx("inp", "-p", "1", "click", "Workspace.Props.Target", ok=False, timeout=60)
         ctx.expect_in("Workspace.Props.Target is covered by Workspace.Cover", covered.error, "a part before the target")
         ctx.expect(clicks() == 2, "a covered target was pressed")
@@ -1562,7 +1562,7 @@ def device_simulator(ctx: Context):
         ctx.expect(again.get("alreadyStopped") is True, f"second dev stop: {again.json}")
         _play(ctx)
         try:
-            size = "local s = workspace.CurrentCamera.ViewportSize return { s.X, s.Y }"
+            size = "local s = workspace.CurrentCamera.ViewportSize return { math.floor(s.X), math.floor(s.Y) }"
             swept = ctx.rbx("dev", "set", "iPhone 7", "Samsung Galaxy A06", "--result", size, timeout=120)
             for entry in swept.get("devices") or [{}, {}]:
                 viewport = entry.get("viewport") or {}
@@ -1578,7 +1578,7 @@ def device_simulator(ctx: Context):
 def several_client_screens(ctx: Context):
     """PLAY-134: every client of a several-client test opens with a view a desktop UI fits in; --device,
     dev set, dev set -p N, play -r, --add-players and dev off reach the screen of each client."""
-    size = "local s = workspace.CurrentCamera.ViewportSize return { s.X, s.Y }"
+    size = "local s = workspace.CurrentCamera.ViewportSize return { math.floor(s.X), math.floor(s.Y) }"
 
     def shown(rows):
         rows = rows or []
