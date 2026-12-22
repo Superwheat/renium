@@ -123,6 +123,9 @@ pub(super) fn probe_operation(
         NativeOperation::PackageActions => bail!(
             "Native macOS package actions have no verified structural bindings; use the plugin package path"
         ),
+        NativeOperation::LayoutSaving => {
+            bail!("Saving the window layout as it changes is only supported on Windows")
+        }
     }
 }
 

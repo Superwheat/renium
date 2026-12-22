@@ -18,6 +18,7 @@ use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
 };
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use windows_sys::Win32::System::SystemInformation::GetTickCount;
 use windows_sys::Win32::System::Threading::{
     CREATE_BREAKAWAY_FROM_JOB, CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW,
     CREATE_UNICODE_ENVIRONMENT, CreateEventW, CreateProcessW, GetCurrentThreadId, OpenEventW,
@@ -25,9 +26,9 @@ use windows_sys::Win32::System::Threading::{
     WaitForSingleObject,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetWindowThreadProcessId, HHOOK, HOOKPROC, IsWindowVisible, SMTO_ABORTIFHUNG,
-    SMTO_BLOCK, SW_HIDE, SW_SHOWNA, SendMessageTimeoutW, SetWindowsHookExW, UnhookWindowsHookEx,
-    WH_CALLWNDPROC, WH_CBT, WM_NULL,
+    EnumWindows, GetPropW, GetWindowThreadProcessId, HHOOK, HOOKPROC, IsWindowVisible,
+    SMTO_ABORTIFHUNG, SMTO_BLOCK, SW_HIDE, SW_SHOWNA, SendMessageTimeoutW, SetPropW,
+    SetWindowsHookExW, UnhookWindowsHookEx, WH_CALLWNDPROC, WH_CBT, WM_NULL,
 };
 
 const UOI_NAME: u32 = 2;
@@ -291,36 +292,21 @@ fn is_process_armed(pid: u32) -> bool {
     ready
 }
 
-fn find_process_window(pid: u32) -> Option<(HWND, u32)> {
-    struct Search {
+fn visit_process_windows(pid: u32, visit: &mut dyn FnMut(HWND, u32) -> bool) {
+    struct Search<'a> {
         pid: u32,
-        visible: Option<(HWND, u32)>,
-        fallback: Option<(HWND, u32)>,
+        visit: &'a mut dyn FnMut(HWND, u32) -> bool,
     }
-    unsafe extern "system" fn visit(
+    unsafe extern "system" fn each(
         window: HWND,
         parameter: windows_sys::Win32::Foundation::LPARAM,
     ) -> windows_sys::Win32::Foundation::BOOL {
         let search = unsafe { &mut *(parameter as *mut Search) };
         let mut owner = 0u32;
         let thread_id = unsafe { GetWindowThreadProcessId(window, &mut owner) };
-        if owner != search.pid || thread_id == 0 {
-            return 1;
-        }
-        if unsafe { IsWindowVisible(window) } != 0 {
-            search.visible = Some((window, thread_id));
-            return 0;
-        }
-        if search.fallback.is_none() {
-            search.fallback = Some((window, thread_id));
-        }
-        1
+        (owner != search.pid || thread_id == 0 || (search.visit)(window, thread_id)) as i32
     }
-    let mut search = Search {
-        pid,
-        visible: None,
-        fallback: None,
-    };
+    let mut search = Search { pid, visit };
     let default_desktop_name: Vec<u16> = "Default\0".encode_utf16().collect();
     let desktop = unsafe {
         OpenDesktopW(
@@ -332,13 +318,24 @@ fn find_process_window(pid: u32) -> Option<(HWND, u32)> {
     };
     if !desktop.is_null() {
         unsafe {
-            EnumDesktopWindows(desktop, Some(visit), &mut search as *mut Search as isize);
+            EnumDesktopWindows(desktop, Some(each), &mut search as *mut Search as isize);
             CloseDesktop(desktop);
         }
     } else {
-        unsafe { EnumWindows(Some(visit), &mut search as *mut Search as isize) };
+        unsafe { EnumWindows(Some(each), &mut search as *mut Search as isize) };
     }
-    search.visible.or(search.fallback)
+}
+
+fn find_process_window(pid: u32) -> Option<(HWND, u32)> {
+    let mut found = None;
+    visit_process_windows(pid, &mut |window, thread_id| {
+        let visible = unsafe { IsWindowVisible(window) } != 0;
+        if visible || found.is_none() {
+            found = Some((window, thread_id));
+        }
+        !visible
+    });
+    found
 }
 
 // Quote each argument using Windows CRT rules. Keeping UTF-16 preserves paths
@@ -465,12 +462,67 @@ fn wait_and_arm_thread(
     result
 }
 
-// Attach a thread-scoped window guard to an existing Studio UI thread using
-// standard Win32 message hooks (no remote memory allocation or remote threads).
 pub(crate) fn protect_process(pid: u32) -> Result<()> {
     if is_process_armed(pid) {
         return Ok(());
     }
+    call_on_ui_thread(pid, c"ReniumBootstrapCallWndProc")
+}
+
+pub(crate) fn keep_layout(pid: u32) -> Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while layout_window(pid).is_none() && Instant::now() < deadline {
+        call_on_ui_thread(pid, c"ReniumKeepLayout")?;
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    Ok(())
+}
+
+fn layout_window(pid: u32) -> Option<(HWND, i32)> {
+    let name: Vec<u16> = "ReniumLayout\0".encode_utf16().collect();
+    let mut found = None;
+    visit_process_windows(pid, &mut |window, _| {
+        let state = unsafe { GetPropW(window, name.as_ptr()) } as usize as i32;
+        if state != 0 {
+            found = Some((window, state));
+        }
+        state == 0
+    });
+    found
+}
+
+pub(crate) fn note_settings_change(pid: u32) {
+    if let Some((window, _)) = layout_window(pid) {
+        let name: Vec<u16> = "ReniumSettingsChange\0".encode_utf16().collect();
+        unsafe { SetPropW(window, name.as_ptr(), GetTickCount() as usize as HANDLE) };
+    }
+}
+
+pub(crate) fn layout_status(pid: u32) -> Result<()> {
+    let (_, state) =
+        layout_window(pid).context("Renium has not reached this Studio's main window")?;
+    let module = launch_module()?;
+    let _free_module = crate::system::files::OnDrop::new(|| unsafe {
+        FreeLibrary(module);
+    });
+    let missing = unsafe { GetProcAddress(module, c"ReniumLayoutNeed".as_ptr().cast()) }
+        .context("Studio launch guard omitted the layout check")?;
+    let missing = unsafe {
+        let missing = std::mem::transmute::<
+            unsafe extern "system" fn() -> isize,
+            unsafe extern "C" fn(i32) -> *const std::ffi::c_char,
+        >(missing)(state);
+        (!missing.is_null()).then(|| std::ffi::CStr::from_ptr(missing).to_string_lossy())
+    };
+    match missing {
+        Some(name) => bail!("This Studio build lacks {name}"),
+        None => Ok(()),
+    }
+}
+
+// Attach a thread-scoped window guard to an existing Studio UI thread using
+// standard Win32 message hooks (no remote memory allocation or remote threads).
+fn call_on_ui_thread(pid: u32, hook: &std::ffi::CStr) -> Result<()> {
     let Some((window, thread_id)) = find_process_window(pid) else {
         return Ok(());
     };
@@ -478,9 +530,8 @@ pub(crate) fn protect_process(pid: u32) -> Result<()> {
     let _free_module = crate::system::files::OnDrop::new(|| unsafe {
         FreeLibrary(module);
     });
-    let proc_address =
-        unsafe { GetProcAddress(module, c"ReniumBootstrapCallWndProc".as_ptr().cast()) }
-            .context("Studio launch guard omitted CallWndProc hook entry")?;
+    let proc_address = unsafe { GetProcAddress(module, hook.as_ptr().cast()) }
+        .context("Studio launch guard omitted CallWndProc hook entry")?;
     let hook_proc: HOOKPROC = Some(unsafe {
         std::mem::transmute::<
             unsafe extern "system" fn() -> isize,
@@ -654,21 +705,29 @@ fn first_thread_of(pid: u32) -> Option<u32> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn launch_guard_policy_binary_passes() {
+    fn native_test_passes(name: &str) {
         use std::os::windows::process::CommandExt;
-        let test_exe = Path::new(env!("OUT_DIR")).join("renium-launch-policy-test.exe");
-        let output = std::process::Command::new(&test_exe)
+        let output = std::process::Command::new(Path::new(env!("OUT_DIR")).join(name))
             .creation_flags(CREATE_NO_WINDOW)
             .output()
-            .expect("run renium-launch-policy-test.exe");
+            .unwrap_or_else(|error| panic!("run {name}: {error}"));
         assert!(
             output.status.success(),
-            "renium-launch-policy-test.exe failed with {:?}\nstdout: {}\nstderr: {}",
+            "{name} failed with {:?}\nstdout: {}\nstderr: {}",
             output.status,
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
+    }
+
+    #[test]
+    fn launch_guard_policy_binary_passes() {
+        native_test_passes("renium-launch-policy-test.exe");
+    }
+
+    #[test]
+    fn layout_is_saved_when_the_user_changes_it_and_only_then() {
+        native_test_passes("renium-layout-test.exe");
     }
 
     #[test]
@@ -716,6 +775,8 @@ mod tests {
             c"ReniumBootstrapCallWndProc",
             c"ReniumLaunchHook",
             c"ReniumConfigureLaunch",
+            c"ReniumKeepLayout",
+            c"ReniumLayoutNeed",
         ] {
             let address = unsafe { GetProcAddress(module, symbol.as_ptr().cast()) };
             assert!(
