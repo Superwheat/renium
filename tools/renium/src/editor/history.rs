@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -8,14 +8,13 @@ use anyhow::{Context, Result, bail};
 use rayon::prelude::*;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
-use walkdir::WalkDir;
 
 use crate::app::output::{log_global, print_json_output, print_json_result};
 use crate::app::timing::current_millis;
 use crate::automation::reconcile::history as sync_history;
 use crate::bytecode::{
-    FolderSpellings, SourcePathsBefore, acquire_settings_file_lock, collect_source_path_updates,
-    same_file,
+    FolderSpellings, SourcePathsBefore, acquire_settings_file_lock, apply_file_mutations,
+    collect_source_path_updates, same_file,
 };
 use crate::cli::{EditorRevertArgs, ProjectSourceArgs, PushEditorChangesArgs};
 use crate::editor::document::document_instance_index_by_settings_id;
@@ -250,27 +249,9 @@ pub(crate) fn write_editor_history_entries(
     source_before_by_index: &HashMap<usize, String>,
     source_errors_by_index: &HashMap<usize, String>,
 ) -> Result<Option<EditorHistoryTransaction>> {
-    write_editor_history_entries_stamped(
-        project_root,
-        entries,
-        source_before_by_index,
-        source_errors_by_index,
-        current_millis,
-    )
-}
-
-/// `write_editor_history_entries` with the clock that stamps its entries. No
-/// stamp is below the one before it, so where the clock steps back the
-/// entries of the push still order by stamp and then by their sequence.
-fn write_editor_history_entries_stamped(
-    project_root: &Path,
-    entries: &[EditorHistoryEntry],
-    source_before_by_index: &HashMap<usize, String>,
-    source_errors_by_index: &HashMap<usize, String>,
-    mut clock: impl FnMut() -> u128,
-) -> Result<Option<EditorHistoryTransaction>> {
     let _span = crate::app::profile::span("editor history entries written");
-    let mut last_stamp = 0;
+    // The entries of a push share its stamp and order by their sequence.
+    let created_unix_ms = current_millis();
     let mut transaction = None;
     let mut seen = HashSet::new();
     let mut staged = Vec::new();
@@ -318,8 +299,6 @@ fn write_editor_history_entries_stamped(
             continue;
         }
 
-        let created_unix_ms = clock().max(last_stamp);
-        last_stamp = created_unix_ms;
         let safe_name = sanitize_history_component(
             entry
                 .settings_id
@@ -382,14 +361,16 @@ pub(crate) fn editor_revert(mut args: EditorRevertArgs) -> Result<()> {
         .path
         .as_ref()
         .map(|path| absolutize_under(&project_root, path));
-    if args.list || args.preview.is_some() || args.through.is_some() {
-        let result = sync_history::history_command(
-            &project_root,
-            &src_root,
-            args.preview.or(args.through.clone()).as_deref(),
-            args.through.is_some(),
-            args.limit.map_or(20, |n| n.get()),
-        )?;
+    let history_root = project_root.join(".renium").join("editor-history");
+    if args.list {
+        let pushes = pushed_rows(&history_root)?;
+        let limit = args.limit.map_or(20, |n| n.get());
+        let result = sync_history::history_list(&project_root, &src_root, pushes, limit)?;
+        return print_json_output(&result, false);
+    }
+    if let Some(id) = args.preview.as_ref().or(args.through.as_ref()) {
+        let apply = args.through.is_some();
+        let result = sync_history::undo_through(&project_root, &src_root, id, apply)?;
         return print_json_output(&result, false);
     }
     if let Some(id) = &args.sync {
@@ -402,8 +383,12 @@ pub(crate) fn editor_revert(mut args: EditorRevertArgs) -> Result<()> {
         let mut output = json!({
             "ok": true,
             "historyId": restored.id,
+            "undone": restored.command,
             "changedPathCount": restored.paths.len(),
         });
+        if let Some(replaced) = &restored.replaced {
+            output["undo"] = json!(format!("rbx rev --sync {replaced}"));
+        }
         if args.details {
             output["changedPaths"] = json!(
                 restored
@@ -422,28 +407,33 @@ pub(crate) fn editor_revert(mut args: EditorRevertArgs) -> Result<()> {
         bail!("Provide --path, --settings-id, or --sync ID|latest");
     }
 
-    let history_root = project_root.join(".renium").join("editor-history");
     let newest_manifest = match requested_path
         .as_ref()
         .and_then(|path| history_manifest_from_request(&history_root, path))
     {
         Some(path) => Some(path),
-        None => find_newest_history_manifest(
-            &project_root,
-            &history_root,
-            args.service.as_deref(),
-            args.settings_id.as_deref(),
-            requested_path.as_deref().map(path_key).as_deref(),
-        )?,
-    };
-    let manifest_path = match (newest_manifest, requested_path.as_deref()) {
-        (Some(path), _) => path,
-        (None, Some(path)) => {
-            let file = newest_history_file(&project_root, path)?;
-            return revert_sync_entry_file(args, project_root, file);
+        None => {
+            let newest = find_newest_history_manifest(
+                &project_root,
+                &history_root,
+                args.service.as_deref(),
+                args.settings_id.as_deref(),
+                requested_path.as_deref().map(path_key).as_deref(),
+            )?;
+            if let Some(path) = &requested_path {
+                let path = project_relative_path(&project_root, path)?;
+                let pushed = newest.as_ref().map(|(time, _)| *time);
+                let saved = sync_history::text_before_last_change(&project_root, &path, pushed)?;
+                if let Some(file) = saved {
+                    return revert_sync_entry_file(args, project_root, file);
+                }
+            }
+            newest.map(|(_, path)| path)
         }
-        (None, None) => bail!("No editor revert history found for the requested item"),
     };
+    let manifest_path = newest_manifest.context(
+        "The history holds nothing for this item; `rbx rev --list` names the files it holds",
+    )?;
     if args.print {
         let source = history_source_backup(&manifest_path)?;
         std::io::stdout()
@@ -483,18 +473,6 @@ fn project_relative_path(project_root: &Path, path: &Path) -> Result<PathBuf> {
         .collect())
 }
 
-/// The newest sync history entry that saved `path`, for a file the editor
-/// history never recorded.
-fn newest_history_file(project_root: &Path, path: &Path) -> Result<sync_history::SyncEntryFile> {
-    let relative = project_relative_path(project_root, path)?;
-    sync_history::newest_sync_entry_holding(project_root, &relative)?.with_context(|| {
-        format!(
-            "No editor revert history (.renium/editor-history) or sync history (.renium/editor-history/sync) holds {}; rbx rev --sync latest restores the newest sync",
-            relative.display()
-        )
-    })
-}
-
 fn revert_sync_entry_file(
     args: EditorRevertArgs,
     project_root: PathBuf,
@@ -527,14 +505,23 @@ fn revert_sync_entry_file(
             file.id
         );
     }
-    let undo = sync_history::restore_file(&project_root, &args.src_dir, &file)?;
+    let target = project_root.join(&file.path);
     let mut output = json!({
         "ok": true,
-        "restored": path_to_sourcemap_relative(&project_root, &project_root.join(&file.path)),
+        "restored": path_to_sourcemap_relative(&project_root, &target),
         "from": file.id,
-        "historyId": undo,
+        "command": file.command,
+        "time": file.time,
     });
-    let restored = vec![project_root.join(&file.path)];
+    let requested = args
+        .path
+        .as_ref()
+        .map(|path| absolutize_under(&project_root, path));
+    if let Some(requested) = requested.filter(|path| path_key(path) != path_key(&target)) {
+        output["movedFrom"] = json!(path_to_sourcemap_relative(&project_root, &requested));
+    }
+    apply_file_mutations(&BTreeMap::from([(target.clone(), file.bytes)]), &[])?;
+    let restored = vec![target];
     if let Some(studio) = apply_reverted_paths(args, project_root, restored)? {
         add_studio_result(&mut output, studio);
     }
@@ -569,41 +556,61 @@ fn history_manifest_from_request(history_root: &Path, requested: &Path) -> Optio
     (inside_history && candidate.is_file()).then_some(candidate)
 }
 
+/// The entries of small pushes and of the editor extension.
+fn history_manifests(history_root: &Path) -> Result<Vec<(EditorRevertManifest, PathBuf)>> {
+    if !history_root.exists() {
+        return Ok(Vec::new());
+    }
+    fs::read_dir(history_root)?
+        .map(|entry| Ok(entry?.path().join("manifest.json")))
+        .filter(|path| path.as_ref().map_or(true, |path| path.is_file()))
+        .map(|path| path.and_then(|path| Ok((read_json_file(&path)?, path))))
+        .collect()
+}
+
+/// A row of `rbx rev --list` for the scripts of each push, with its time.
+fn pushed_rows(history_root: &Path) -> Result<Vec<(u128, Value)>> {
+    let mut pushes = BTreeMap::<u128, BTreeSet<String>>::new();
+    for (manifest, _) in history_manifests(history_root)? {
+        if let Some(path) = manifest.source_path {
+            let files = pushes.entry(manifest.created_unix_ms).or_default();
+            files.insert(path);
+        }
+    }
+    let row = |(created, files): (u128, _)| {
+        let since = std::time::Duration::from_millis(u64::try_from(created)?);
+        let time = crate::app::report::utc_stamp(std::time::UNIX_EPOCH + since);
+        Ok((created, sync_history::history_row(&time, "ps", files)))
+    };
+    pushes.into_iter().map(row).collect()
+}
+
 fn find_newest_history_manifest(
     project_root: &Path,
     history_root: &Path,
     service: Option<&str>,
     settings_id: Option<&str>,
     requested_path_key: Option<&str>,
-) -> Result<Option<PathBuf>> {
+) -> Result<Option<(u128, PathBuf)>> {
     let mut candidates = Vec::new();
-    if history_root.exists() {
-        for entry in WalkDir::new(history_root) {
-            let entry = entry?;
-            if !entry.file_type().is_file() || entry.file_name() != "manifest.json" {
-                continue;
-            }
-            let manifest: EditorRevertManifest = read_json_file(entry.path())?;
-            if let Some(service) = service
-                && manifest.service != service
-            {
-                continue;
-            }
-            let settings_matches = settings_id
-                .is_some_and(|settings_id| manifest.settings_id.as_deref() == Some(settings_id));
-            let path_matches = requested_path_key.is_some_and(|requested| {
-                manifest
-                    .source_path
-                    .as_ref()
-                    .map(|source_path| {
-                        path_key(&absolutize_under(project_root, Path::new(source_path)))
-                    })
-                    .as_deref()
-                    == Some(requested)
-            });
-            if settings_matches || path_matches {
-                candidates.push((manifest.created_unix_ms, entry.path().to_path_buf()));
-            }
+    for (manifest, path) in history_manifests(history_root)? {
+        if service.is_some_and(|service| manifest.service != service) {
+            continue;
+        }
+        let settings_matches = settings_id
+            .is_some_and(|settings_id| manifest.settings_id.as_deref() == Some(settings_id));
+        let path_matches = requested_path_key.is_some_and(|requested| {
+            manifest
+                .source_path
+                .as_ref()
+                .map(|source_path| {
+                    path_key(&absolutize_under(project_root, Path::new(source_path)))
+                })
+                .as_deref()
+                == Some(requested)
+        });
+        if settings_matches || path_matches {
+            candidates.push((manifest.created_unix_ms, path));
         }
     }
     Ok(newest_history_manifest(candidates))
@@ -612,10 +619,8 @@ fn find_newest_history_manifest(
 /// The newest of the manifests a lookup found, each with its stamp: the one
 /// with the latest stamp and, of the entries of one push that share it, the
 /// one the push wrote last.
-fn newest_history_manifest(candidates: Vec<(u128, PathBuf)>) -> Option<PathBuf> {
-    (candidates.into_iter())
-        .min_by_key(|(created, path)| std::cmp::Reverse((*created, history_entry_sequence(path))))
-        .map(|(_, path)| path)
+fn newest_history_manifest(candidates: Vec<(u128, PathBuf)>) -> Option<(u128, PathBuf)> {
+    (candidates.into_iter()).max_by_key(|(created, path)| (*created, history_entry_sequence(path)))
 }
 
 /// Where a push put the entry of `manifest_path` among its entries: the
@@ -791,6 +796,17 @@ pub(crate) fn revert_history_manifest(
         output["store"] = json!(restored.label());
         if restored != HistoryStoreRestore::Unchanged {
             writes.insert(store_path.clone(), encode_settings_bytecode(&next)?);
+        }
+    } else if source_target.as_ref().is_some_and(|path| !path.exists())
+        && let Some(settings_id) = manifest.settings_id.as_deref()
+        && store_path.is_file()
+    {
+        // The script moved since: it comes back where it is now.
+        let store = SettingsBytecode::read_file(&store_path)?;
+        let service_dir = crate::project::storage::source_directory(&store_path);
+        let mut paths = build_editor_source_paths_by_index(&store, &manifest.service, &service_dir);
+        if let Some(index) = document_instance_index_by_settings_id(&store, settings_id) {
+            resolved_source = paths[index].take().or(resolved_source);
         }
     }
     if let (Some(source), Some(to)) = (source, resolved_source) {
@@ -1672,7 +1688,7 @@ mod tests {
                 Some(settings_id),
                 None,
             );
-            path.unwrap().unwrap()
+            path.unwrap().unwrap().1
         };
         for at in 37..40 {
             assert_eq!(history_entry_sequence(&newest(id(at).as_str())), at);
@@ -1693,7 +1709,7 @@ mod tests {
         };
         for sequences in [[9, 10], [10, 9]] {
             let newest = newest_history_manifest(sequences.map(entry).to_vec()).unwrap();
-            assert_eq!(history_entry_sequence(&newest), 10);
+            assert_eq!(history_entry_sequence(&newest.1), 10);
         }
     }
 

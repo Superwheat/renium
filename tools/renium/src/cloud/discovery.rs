@@ -937,6 +937,7 @@ fn asset_delivery_is_unauthorized(status: u64, body: Option<&Value>) -> bool {
 fn import_into(root: &Path, place: &Path) -> Result<()> {
     crate::snapshot::place_import::import_place_file(crate::cli::ImportPlaceArgs {
         input: place.to_path_buf(),
+        replace_local: false,
         project_root: root.to_path_buf(),
         src_dir: PathBuf::from("src"),
         services: Vec::new(),

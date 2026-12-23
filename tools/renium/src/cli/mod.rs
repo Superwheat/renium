@@ -205,11 +205,7 @@ pub(super) struct ComparePlaceArgs {
         help = "Label the target snapshot with its published identity"
     )]
     pub(super) target_version: Option<String>,
-    #[arg(
-        long,
-        requires = "full",
-        help = "List every added and removed descendant separately"
-    )]
+    #[arg(long, help = "List every added and removed descendant separately")]
     pub(super) rows: bool,
     #[arg(
         long,
@@ -219,7 +215,6 @@ pub(super) struct ComparePlaceArgs {
     pub(super) bounds: bool,
     #[arg(
         long,
-        requires = "full",
         value_name = "PATH",
         help = "Compare this instance subtree (repeatable)"
     )]
@@ -233,43 +228,40 @@ pub(super) struct ComparePlaceArgs {
     )]
     pub(super) copy: bool,
     #[arg(
-        help = "Place file holding the before state, or `studio` for the open place as it is now",
-        value_name = "PLACE.rbxl|PLACE.rbxlx|studio"
+        help = "The before state: a place file, a project folder, a Git revision of this project such as HEAD, or `studio` for the open place as it is now",
+        value_name = "PLACE.rbxl|FOLDER|REVISION|studio"
     )]
     pub(super) input: PathBuf,
     #[arg(
         value_name = "AGAINST",
         conflicts_with = "against",
-        help = "Place file or `studio` holding the after state; same as --against"
+        help = "The after state, in the same forms (default: this project's files); same as --against"
     )]
     pub(super) other: Option<PathBuf>,
     #[arg(
         long,
-        value_name = "PLACE.rbxl|PLACE.rbxlx",
-        help = "Compare against another place file instead of the project"
+        value_name = "PLACE.rbxl|FOLDER|REVISION|studio",
+        help = "Compare against another place, folder or revision instead of the project files"
     )]
     pub(super) against: Option<PathBuf>,
     #[arg(
         long,
-        help = "Compare all saved instances and values, not only scripts"
+        help = "Compare all saved instances and values, not only scripts; text output and the options below always do"
     )]
     pub(super) full: bool,
     #[arg(
         long,
-        requires = "full",
         help = "Include before/after values and source (may contain secrets)"
     )]
     pub(super) values: bool,
     #[arg(
         long,
-        requires = "full",
         value_name = "CLASS",
         help = "Compare only instances of this class"
     )]
     pub(super) class: Option<String>,
     #[arg(
         long,
-        requires = "full",
         value_name = "NAME,NAME",
         value_delimiter = ',',
         help = "Compare only these properties, engine-managed ones such as PhysicalConfigData included"
@@ -284,9 +276,6 @@ pub(super) struct ComparePlaceArgs {
     /// The answer is printed as words, the changed lines of scripts included.
     #[arg(skip)]
     pub(super) words: bool,
-    /// The copy of the open place that stands where `studio` was given.
-    #[arg(skip)]
-    pub(super) open_place: Option<PathBuf>,
 }
 
 #[derive(Subcommand)]
@@ -798,7 +787,7 @@ pub(super) enum Commands {
     #[command(
         name = "rev",
         alias = "editor-revert",
-        about = "Restore files from sync history"
+        about = "List and restore files that commands overwrote or deleted"
     )]
     EditorRevert(EditorRevertArgs),
     #[command(
@@ -3518,6 +3507,11 @@ pub(crate) struct ImportPlaceArgs {
     #[arg(help = "Place file to import (.rbxl or .rbxlx)", value_name = "PLACE")]
     pub(crate) input: PathBuf,
     #[arg(
+        long,
+        help = "Overwrite and delete even files that changed since the last import or sync (`rbx rev` brings them back)"
+    )]
+    pub(crate) replace_local: bool,
+    #[arg(
         help = "Project root directory",
         short = 'r',
         long,
@@ -3877,7 +3871,7 @@ pub(super) struct ApplyEditorDeleteArgs {
 
 #[derive(Parser)]
 pub(super) struct EditorRevertArgs {
-    #[arg(long,conflicts_with_all=["sync","preview","through","path","settings_id","service","apply_studio"],help="List this project's sync history, newest first")]
+    #[arg(long,conflicts_with_all=["sync","preview","through","path","settings_id","service","apply_studio"],help="List what the history holds, newest first: the time, command and files of each entry")]
     pub(super) list: bool,
     #[arg(
         long,
@@ -3903,15 +3897,16 @@ pub(super) struct EditorRevertArgs {
         default_value = "src"
     )]
     pub(super) src_dir: PathBuf,
-    #[arg(help = "Restore this file", long)]
+    #[arg(
+        help = "Restore this file as it was before the last command that changed it",
+        long
+    )]
     pub(super) path: Option<PathBuf>,
     #[arg(help = "Restore this instance", long)]
     pub(super) settings_id: Option<String>,
     #[arg(help = "Restore this service's store", long)]
     pub(super) service: Option<String>,
-    /// Restore file-backed sync history (an ID returned by push, or latest);
-    /// with --path, only that file from the entry.
-    #[arg(help = "Restore a sync history entry (with --path, one file of it): latest or a historyId", long, value_name = "ID|latest", conflicts_with_all = ["settings_id", "service"])]
+    #[arg(help = "Undo a history entry (with --path, one file of it): latest or an ID from --list", long, value_name = "ID|latest", conflicts_with_all = ["settings_id", "service"])]
     pub(super) sync: Option<String>,
     /// Include every restored path in sync undo output.
     #[arg(

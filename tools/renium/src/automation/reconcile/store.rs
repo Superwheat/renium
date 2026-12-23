@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -9,7 +9,7 @@ use sha2::{Digest, Sha256};
 use super::{ProjectSnapshot, ScopeSet, SnapshotEntry};
 use crate::system::files::{atomic_write_parts, sha256_hex};
 
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct StoredSnapshot {
     entries: BTreeMap<PathBuf, StoredEntry>,
 }
@@ -47,10 +47,19 @@ impl StoredSnapshot {
             })
     }
 
-    pub(super) fn script_paths(&self) -> Vec<&PathBuf> {
+    pub(super) fn digest(&self, path: &Path) -> Option<[u8; 32]> {
+        match self.entries.get(path)? {
+            StoredEntry::File(file) => Some(file.digest),
+            _ => None,
+        }
+    }
+
+    /// The files `after` holds otherwise, or that only one of the two holds.
+    pub(super) fn changed_files<'a>(&'a self, after: &'a Self) -> BTreeSet<&'a PathBuf> {
         self.entries
             .keys()
-            .filter(|path| super::is_source_path(path))
+            .chain(after.entries.keys())
+            .filter(|path| self.digest(path) != after.digest(path))
             .collect()
     }
 
@@ -132,10 +141,6 @@ impl StoredSnapshot {
                 })
                 .collect(),
         }
-    }
-
-    pub(super) fn contains(&self, path: &Path) -> bool {
-        self.entries.contains_key(path)
     }
 
     pub(super) fn matches(&self, snapshot: &ProjectSnapshot) -> bool {
@@ -808,8 +813,8 @@ mod tests {
         ];
         let stored = StoredSnapshot::write(&root, "pair", &snapshot(&held)).unwrap();
         assert!(stored.matches(&snapshot(&held)));
-        assert!(stored.contains(Path::new("src/A.luau")));
-        assert!(!stored.contains(Path::new("src/B.luau")));
+        assert!(stored.digest(Path::new("src/A.luau")).is_some());
+        assert!(stored.digest(Path::new("src/B.luau")).is_none());
         let with = |index: usize, path: &'static str, entry: SnapshotEntry| {
             let mut other = held.clone();
             other[index] = (path, entry);

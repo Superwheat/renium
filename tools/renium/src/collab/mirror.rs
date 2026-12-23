@@ -12,6 +12,7 @@ use yrs::{ClientID, MapRef, Subscription, Transact};
 
 use super::document::{self, Content};
 use crate::app::output::log_global;
+use crate::automation::reconcile::history::keep_scripts;
 use crate::project::config;
 use crate::system::LockRecover;
 use crate::system::files::{atomic_write_file, fnv1a};
@@ -328,6 +329,16 @@ impl Mirror {
             document::snapshot(&txn, &self.files)
         };
         let disk = self.disk_snapshot()?;
+        let shared = (entries.iter())
+            .map(|(key, content)| (key, content.bytes()))
+            .collect::<HashMap<_, _>>();
+        let replaced = (disk.iter())
+            .filter_map(|(key, bytes)| Some((path_for(&self.root, key)?, key, bytes)))
+            .collect::<Vec<_>>();
+        keep_scripts(replaced.iter().map(|(path, key, bytes)| {
+            let after = shared.get(key).map(|after| &**after);
+            (path.as_path(), bytes.as_slice(), after)
+        }))?;
         let mut written = 0;
         for (key, content) in &entries {
             let hash = fnv1a(&content.bytes());

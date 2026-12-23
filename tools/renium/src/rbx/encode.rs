@@ -1998,20 +1998,16 @@ pub(crate) fn fill_engine_geometry_from_cache(dom: &mut RbxWeakDom, geometry: &E
     }
 }
 
-/// The last step before a place or model is written. A part whose
-/// CollisionFidelity is Box takes the hull Studio stores for one. Every other
-/// part keeps the hull it has; one without a hull loads in Studio as a Box
-/// part whatever the file says of it, since Studio reads the fidelity from
-/// the hull alone and cooks none on load, so the parts left that way are
-/// counted in the log.
-pub(crate) fn finish_place_dom(dom: &mut RbxWeakDom) {
+/// Gives the parts without a collision hull that `takes` picks the one Studio
+/// stores for a Box part.
+pub(crate) fn fill_box_hulls(dom: &mut RbxWeakDom, takes: fn(&rbx_dom_weak::Instance) -> bool) {
     let key = rbx_dom_weak::Ustr::from(COLLISION_HULL_PROPERTY);
     let boxed = dom
         .descendants()
         .filter(|instance| {
             carries_collision_hull(instance.class.as_str())
                 && !has_collision_hull(instance)
-                && collides_as_box(instance)
+                && takes(instance)
         })
         .map(|instance| instance.referent())
         .collect::<Vec<_>>();
@@ -2023,6 +2019,15 @@ pub(crate) fn finish_place_dom(dom: &mut RbxWeakDom) {
             );
         }
     }
+}
+
+/// The last step before a place or model is written: Box parts take their
+/// hull. Every other part keeps the hull it has; one without a hull loads in
+/// Studio as a Box part whatever the file says of it, since Studio reads the
+/// fidelity from the hull alone and cooks none on load, so the parts left
+/// that way are counted in the log.
+pub(crate) fn finish_place_dom(dom: &mut RbxWeakDom) {
+    fill_box_hulls(dom, collides_as_box);
     let mut by_class = std::collections::BTreeMap::<&str, (usize, usize)>::new();
     for instance in dom.descendants() {
         if !carries_collision_hull(instance.class.as_str()) {

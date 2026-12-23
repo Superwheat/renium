@@ -12,6 +12,8 @@ use serde_json::{Value, json};
 
 use crate::app::output::print_json_output;
 use crate::app::timing::set_quiet_timings;
+use crate::automation::reconcile::{import_guard, remember_import};
+use crate::automation::runtime::pull_summary;
 use crate::cli::ImportPlaceArgs;
 use crate::project::config;
 use crate::project::layout::apply_configured_project_layout;
@@ -48,11 +50,14 @@ pub(crate) fn import_place_file(mut args: ImportPlaceArgs) -> Result<()> {
     let paths = PlacePaths::referenced(&flat);
     let mut subtrees = service_subtrees(&flat);
     let ExportExecutionSetup {
-        project_stage,
+        mut project_stage,
         sourcemap_writer,
         direct_import_dispatcher,
         mut export_services,
     } = prepare_export_execution(&args.src_dir, &project_root, None, &services, total_started)?;
+    if !args.replace_local {
+        project_stage.stop_at_local_work(import_guard(&project_root)?);
+    }
     export_services.sort_by_key(|service| subtrees.get(service).map_or(0, Vec::len));
     // The stores the import is aligned with: the stage's copy of the project's.
     let stored_root = project_stage
@@ -98,32 +103,21 @@ pub(crate) fn import_place_file(mut args: ImportPlaceArgs) -> Result<()> {
         Some(project_stage),
         &project_root,
         false,
-        None,
+        Some(&args.src_dir),
         || Ok(()),
         || Ok(()),
     )?;
     crate::rbx::model::record_import_base(&project_root, &args.input)?;
-    crate::automation::reconcile::remember_place(
+    remember_import(
         &project_root,
         &args.input,
-        false,
         &published.publish_paths,
         &published.settled,
     )?;
-    print_json_output(
-        &json!({
-            "ok": true,
-            "services": export_services.len(),
-            "instances": imported,
-            "importBase": true,
-            "changedPaths": published
-                .changed_roots
-                .iter()
-                .map(|path| path.to_string_lossy().replace('\\', "/"))
-                .collect::<Vec<_>>(),
-        }),
-        false,
-    )
+    let mut result = pull_summary(&export_services, &published);
+    result["instances"] = json!(imported);
+    result["importBase"] = json!(true);
+    print_json_output(&result, false)
 }
 
 fn read_place(path: &Path, services: &[String]) -> Result<FlatDom> {
@@ -720,15 +714,19 @@ mod tests {
     }
 
     fn run(root: &Path) -> Value {
+        import(root, false).expect("place import")
+    }
+
+    fn import(root: &Path, replace_local: bool) -> Result<Value> {
         capture_json_output(|| {
             import_place_file(ImportPlaceArgs {
                 input: root.join("place.rbxl"),
+                replace_local,
                 project_root: root.to_path_buf(),
                 src_dir: PathBuf::from("src"),
                 services: Vec::new(),
             })
         })
-        .expect("place import")
     }
 
     #[test]
@@ -1053,7 +1051,7 @@ mod tests {
         );
 
         let second = run(&root);
-        assert_eq!(second["changedPaths"].as_array().map(Vec::len), Some(0));
+        assert!(second.get("changedPaths").is_none(), "{second}");
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -1118,6 +1116,27 @@ mod tests {
         assert_eq!(synced("built.rbxl"), Some(digests()));
         assert_eq!(synced("place.rbxl"), Some(imported));
         assert_eq!(synced("opened.rbxl"), None);
+
+        // An import stops at files that are not what one or a sync left.
+        std::fs::write(root.join(files[0]), "return 'mine'").unwrap();
+        let notes = root.join("src/ReplicatedStorage/notes.txt");
+        std::fs::write(&notes, "notes").unwrap();
+        let refused = format!("{:#}", import(&root, false).unwrap_err());
+        assert!(
+            refused.contains(files[0]) && refused.contains("notes.txt"),
+            "{refused}"
+        );
+        assert!(!refused.contains(files[1]), "{refused}");
+        assert!(notes.is_file());
+        let replaced = import(&root, true).unwrap();
+        assert_eq!(replaced["removedPathCount"], 1, "{replaced}");
+        assert!(!notes.exists());
+        let id = replaced["historyId"].as_str().unwrap();
+        let undone = crate::automation::reconcile::history::revert_sync(&root, "src".as_ref(), id);
+        undone.unwrap();
+        assert!(notes.is_file());
+        let config = std::fs::read_to_string(root.join(files[0])).unwrap();
+        assert_eq!(config, "return 'mine'");
     }
 
     /// A second import of a place that changed in two separate spots keeps

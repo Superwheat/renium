@@ -53,7 +53,7 @@ It writes `.gitattributes` and the ignore rules, and it sets the diff and merge 
 - `git merge` and `git rebase` merge stores per instance and per property, by the identity of each instance. Two branches that add different instances, or change different properties of the same instance, merge with no conflict. Scripts merge as text.
 - A store conflict stops the merge and names each one, for example `Lighting -- property Brightness: ours=7 theirs=5 (base=3)` or `Workspace/Pad -- deleted here but modified on the other side`.
   Decide from those values: `rbx vcm --staged FILE --prefer ours|theirs` takes that side for the conflicts and keeps every other change of both sides, then correct a single value with `rbx bs` where the other side was right, and `git add FILE`. `git checkout --ours FILE` or `--theirs FILE` takes one side's whole store and loses the other side's changes in it.
-- `rbx rev` is Renium's own record of pulls and pushes in this folder. It is not Git history and is not committed.
+- `rbx rev` is Renium's own record of what its commands changed in this folder. It is not Git history and is not committed.
 
 ## Several agents on one project
 
@@ -90,4 +90,4 @@ Without `--relay` the room runs on the host through a Cloudflare quick tunnel an
 
 ## Short forms
 
-- `cmp A B --scripts FILE...` compares projects. `--copy` transfers those scripts only. `cmp A B --path Workspace.Map --bounds` includes moves and checks each path. Use `Pad[2]` for duplicates or a JSON segment array for literal dots. A target folder uses project rules. `--values` keeps collapsed descendant values. Use `--source-version PLACE_ID:VERSION --target-version PLACE_ID:VERSION` to label snapshots. `--rows` expands every change.
+- `cmp A B --scripts FILE...` compares projects. `--copy` transfers those scripts only. `cmp A B --path Workspace.Map --bounds` includes moves and checks each path. Use `Pad[2]` for duplicates or a JSON segment array for literal dots. `--values` keeps collapsed descendant values. Use `--source-version PLACE_ID:VERSION --target-version PLACE_ID:VERSION` to label snapshots. `--rows` expands every change.

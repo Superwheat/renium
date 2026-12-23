@@ -3,6 +3,7 @@
 //! every replacement of every file applies and every changed file parses.
 
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::io::Read;
 use std::ops::Range;
 use std::path::{Component, Path, PathBuf};
@@ -15,6 +16,7 @@ use super::tools::{
     ScriptMapping, has_script_extension, read_script, relative, resolve_read_target,
 };
 use crate::app::output::{ReportedFailure, emit_global_output};
+use crate::bytecode::apply_file_mutations;
 use crate::bytecode::edit::{PushedScope, ScriptFileEntry, register_script_file};
 use crate::cli::syntax::syntax_failure;
 use crate::cli::{BridgeConnectionArgs, ProjectSourceArgs, PushEditorChangesArgs};
@@ -954,30 +956,15 @@ fn plan(
     })
 }
 
-/// Writes every changed file or none: when a write fails, the files written
-/// before it get their text back, and the error says so.
+/// Writes every changed file or none.
 fn write_changes(changes: &[Change]) -> Result<Vec<PathBuf>> {
-    let mut written: Vec<&Change> = Vec::new();
-    for change in changes.iter().filter(|change| change.changed()) {
-        if let Err(error) = write_utf8_file(&change.path, &change.edited.text) {
-            let kept = written
-                .iter()
-                .filter(|done| write_utf8_file(&done.path, &done.original).is_err())
-                .map(|done| done.file.as_str())
-                .collect::<Vec<_>>();
-            let restored = if kept.is_empty() {
-                "nothing stays changed".to_string()
-            } else {
-                format!("these keep their edits: {}", kept.join(", "))
-            };
-            return Err(error.context(format!("{} could not be written; {restored}", change.file)));
-        }
-        written.push(change);
-    }
-    Ok(written
-        .into_iter()
-        .map(|change| change.path.clone())
-        .collect())
+    let writes = changes
+        .iter()
+        .filter(|change| change.changed())
+        .map(|change| (change.path.clone(), change.edited.text.clone().into_bytes()))
+        .collect::<BTreeMap<_, _>>();
+    apply_file_mutations(&writes, &[]).context("No script was changed")?;
+    Ok(writes.into_keys().collect())
 }
 
 /// What a push carries: script files by path, or a new script by its store
@@ -1649,10 +1636,10 @@ mod tests {
                 lines: vec![(1, 1)],
             },
         };
-        let error = write_changes(&[change(&first, "A.luau"), change(&blocked, "B.luau")])
-            .unwrap_err()
-            .to_string();
-        assert_eq!(error, "B.luau could not be written; nothing stays changed");
+        let error =
+            write_changes(&[change(&first, "A.luau"), change(&blocked, "B.luau")]).unwrap_err();
+        let error = format!("{error:#}");
+        assert!(error.starts_with("No script was changed: ") && error.contains("B.luau"));
         assert_eq!(
             fs::read_to_string(&first).unwrap(),
             "return 1

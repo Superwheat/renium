@@ -14,6 +14,18 @@ fn exported(format: &str, output: &str, root_id: &str, instances: usize) -> Valu
     })
 }
 
+fn git(folder: &Path, args: &[&str]) -> bool {
+    std::process::Command::new("git")
+        .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+        .args(["-c", "commit.gpgsign=false", "-c", "core.autocrlf=false"])
+        .args(args)
+        .current_dir(folder)
+        .output()
+        .unwrap()
+        .status
+        .success()
+}
+
 fn assert_lobby_model_view(fx: &Fixture, file: &Path) {
     let view = run_at(
         &fx.root,
@@ -663,23 +675,17 @@ fn import_place_creates_a_project_and_records_the_build_base() {
     write_place_file(&saved, &sample_place_dom());
     let saved_text = saved.to_string_lossy().into_owned();
     let fresh = fx.path("fresh");
-    let mut changed = vec![
-        "sourcemap.json".to_string(),
-        ".renium/adapter-baseline.json".to_string(),
-    ];
-    changed.extend(
-        sorted_services()
-            .iter()
-            .map(|service| format!("instances/{service}.renium")),
-    );
-    changed.extend(
-        sorted_services()
-            .iter()
-            .map(|service| format!("src/{service}")),
-    );
+    let services = sorted_services();
+    let stores = (services.iter()).map(|service| format!("instances/{service}.renium"));
+    let folders = services.iter().map(|service| format!("src/{service}"));
+    let changed = stores.chain(folders).take(20).collect::<Vec<_>>();
+    let mut imported = fx.text(&["pi", &saved_text, "-r", &fresh]).ok();
+    for undo in ["historyId", "recovery"] {
+        assert!(imported.as_object_mut().unwrap().remove(undo).is_some());
+    }
     assert_eq!(
-        fx.text(&["pi", &saved_text, "-r", &fresh]).ok(),
-        json!({"changedPaths": changed, "importBase": true, "instances": 8, "ok": true, "services": 18})
+        imported,
+        json!({"changedPathCount": 36, "changedPaths": changed, "importBase": true, "instances": 8, "ok": true, "services": 18})
     );
     assert!(fx.exists("fresh/renium.project.jsonc"));
     assert!(fx.exists("fresh/.renium/import-base.json"));
@@ -955,17 +961,7 @@ fn staged_merge_settles_a_git_conflict_from_its_three_versions() {
         .insert("Transparency".into(), json!(0.3));
     let repo = fx.root.join("repo");
     fs::create_dir_all(&repo).unwrap();
-    let git = |args: &[&str]| {
-        std::process::Command::new("git")
-            .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
-            .args(["-c", "commit.gpgsign=false", "-c", "core.autocrlf=false"])
-            .args(args)
-            .current_dir(&repo)
-            .output()
-            .unwrap()
-            .status
-            .success()
-    };
+    let git = |args: &[&str]| git(&repo, args);
     let store = repo.join("Workspace.renium");
     let store_text = store.to_string_lossy().into_owned();
     base.write_file(&store).unwrap();
@@ -1011,6 +1007,8 @@ fn export_place_writes_asset_ids_in_the_form_studio_reads() {
         ("Snd", "Sound", r#"SoundId="rbxassetid://11""#),
         ("Label", "ImageLabel", r#"Image="rbxassetid://12""#),
         ("Sticker", "Decal", r#"Texture="rbxassetid://13""#),
+        ("Boxed", "MeshPart", r#"CollisionFidelity="Box""#),
+        ("Uncooked", "MeshPart", r#"CollisionFidelity="Hull""#),
     ] {
         fx.text(&["ba", "-f", &store, "-n", name, "-c", class, "-p", property])
             .ok();
@@ -1043,4 +1041,26 @@ fn export_place_writes_asset_ids_in_the_form_studio_reads() {
     assert_eq!(compared["differences"], json!([]));
     let folder = fx.text(&["cmp", &place, &root, "--full", "--all"]).ok();
     assert_eq!(folder, compared);
+    let unowned = fx.text(&["cmp", &fx.path("src")]).err();
+    assert!(unowned.contains("No Renium or Rojo project exists in"));
+
+    for args in [
+        &["init", "-q"][..],
+        &["add", "-A"],
+        &["commit", "-qm", "all"],
+    ] {
+        assert!(git(&fx.root, args));
+    }
+    let revision = |name| fx.text(&["cmp", name, "--path", "Workspace", "--project", &project]);
+    let same = revision("HEAD").ok();
+    assert_eq!(same["differences"], json!([]));
+    assert_eq!([&same["input"], &same["sides"][0]["path"]], ["HEAD"; 2]);
+    let hidden = r#"Archivable=false"#;
+    fx.text(&[
+        "ba", "-f", &store, "-n", "New", "-c", "Folder", "-p", hidden,
+    ])
+    .ok();
+    assert_eq!(revision("HEAD").ok()["added"], 1);
+    assert_eq!(revision(&place).ok()["added"], 0);
+    assert!(revision("HEAD~7").err().contains("Git revision"));
 }
