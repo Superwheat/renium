@@ -560,13 +560,17 @@ pub(super) type BulkPatches = HashMap<PathBuf, crate::editor::types::EditorBulkP
 pub(super) fn bulk_differences(
     paths: &[&PathBuf],
     snapshots: (&ProjectSnapshot, &ProjectSnapshot),
+    aligned_studio: &HashMap<PathBuf, SettingsBytecode>,
     has_changed_sources: bool,
     prepared_settings: &mut HashMap<PathBuf, PreparedEditorSettingsChange>,
     bulk_patches: &mut BulkPatches,
 ) -> Result<HashSet<PathBuf>> {
     let found = paths
         .par_iter()
-        .map(|path| bulk_difference(path, snapshots, has_changed_sources))
+        .map(|path| {
+            let paired = aligned_studio.get(*path);
+            bulk_difference(path, snapshots, paired, has_changed_sources)
+        })
         .collect::<Result<Vec<_>>>()?;
     let mut told = HashSet::new();
     for (path, found) in paths.iter().zip(found) {
@@ -592,11 +596,10 @@ type BulkDifference = (
 fn bulk_difference(
     path: &Path,
     (project, studio): (&ProjectSnapshot, &ProjectSnapshot),
+    paired: Option<&SettingsBytecode>,
     has_changed_sources: bool,
 ) -> Result<Option<BulkDifference>> {
-    use crate::settings::bytecode::blocks::bulk_diff::{
-        BulkDiffOutcome, diff_v12_bulk_plain_properties,
-    };
+    use crate::settings::bytecode::blocks::bulk_diff::{BulkDiffOutcome, diff_v12_bulk_paired};
     let (
         Some(service_name),
         Some(SnapshotEntry::File(desired_bytes)),
@@ -616,7 +619,7 @@ fn bulk_difference(
         );
     };
     let started = Instant::now();
-    let outcome = diff_v12_bulk_plain_properties(desired_bytes, observed_bytes, service_name)?;
+    let outcome = diff_v12_bulk_paired(desired_bytes, observed_bytes, service_name, paired)?;
     log_reconcile_timing("bulk property diff", started);
     Ok(match outcome {
         BulkDiffOutcome::Unchanged => {
@@ -692,6 +695,7 @@ fn collect_delta_bulk_differences(
     let told = bulk_differences(
         &differing_stores(&paths, (project, studio)),
         (project, studio),
+        &HashMap::new(),
         changes_sources(&paths, (project, studio)),
         prepared_settings,
         bulk_patches,
@@ -1703,6 +1707,7 @@ fn prepare_replace_push_differences(
         bulk_differences(
             &differing_stores(&paths, (project, studio)),
             (project, studio),
+            &HashMap::new(),
             changes_sources(&paths, (project, studio)),
             prepared_settings,
             bulk_patches,
@@ -5489,37 +5494,54 @@ mod stores_read_tests {
             fingerprint: String::new(),
         };
 
-        let (merged, conflicts, mut changes) = merge_snapshots_with_changes(
-            Some(&snapshot(&last_sync)),
-            &project,
-            &studio,
-            ConflictPreference::None,
-            None,
-        )
-        .unwrap();
-        assert!(conflicts.is_empty(), "{conflicts:?}");
-        let (beside_studio, documents) =
-            crate::automation::reconcile::coordinator::build_reconcile_push_plan(
-                &context,
-                (&project, &studio, &merged),
-                &mut changes,
-                (None, true),
-                &mut HashMap::new(),
-                &mut PushEditorChangesArgs::new(
-                    crate::cli::ProjectSourceArgs {
-                        project_root: root.clone(),
-                        src_root: PathBuf::from("src"),
-                    },
-                    crate::cli::BridgeConnectionArgs::default_connection(),
-                ),
+        let with_twins = |document: &SettingsBytecode, ids: u32| {
+            let mut document = document.clone();
+            document.instances[1].name = "Part0".into();
+            for (place, twin) in [30, 31].into_iter().zip(ids..) {
+                let twin = json!({"_type": "UniqueId", "value": format!("{twin:032x}")});
+                document.instances[place].name = "Twin".into();
+                document.instances[place]
+                    .properties
+                    .insert("UniqueId".into(), twin);
+            }
+            snapshot(&document)
+        };
+        for (last_sync, project, studio) in [
+            (Some(snapshot(&last_sync)), project.clone(), studio.clone()),
+            (None, with_twins(&desired, 800), with_twins(&observed, 900)),
+        ] {
+            let (merged, conflicts, mut changes) = merge_snapshots_with_changes(
+                last_sync.as_ref(),
+                &project,
+                &studio,
+                ConflictPreference::Editor,
                 None,
             )
             .unwrap();
-        assert_eq!(
-            beside_studio.bulk_property_patches[0].instance_count,
-            part_count
-        );
-        assert!(beside_studio.target_settings_ids.is_empty() && documents.is_empty());
+            assert!(conflicts.is_empty(), "{conflicts:?}");
+            let (beside_studio, documents) =
+                crate::automation::reconcile::coordinator::build_reconcile_push_plan(
+                    &context,
+                    (&project, &studio, &merged),
+                    &mut changes,
+                    (None, true),
+                    &mut HashMap::new(),
+                    &mut PushEditorChangesArgs::new(
+                        crate::cli::ProjectSourceArgs {
+                            project_root: root.clone(),
+                            src_root: PathBuf::from("src"),
+                        },
+                        crate::cli::BridgeConnectionArgs::default_connection(),
+                    ),
+                    None,
+                )
+                .unwrap();
+            assert_eq!(
+                beside_studio.bulk_property_patches[0].instance_count,
+                part_count
+            );
+            assert!(beside_studio.target_settings_ids.is_empty() && documents.is_empty());
+        }
 
         let (mut replaced, mut replaced_in_bulk) = (HashMap::new(), HashMap::new());
         let (differences, imported, _) = prepare_replace_push_differences(

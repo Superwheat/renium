@@ -1012,6 +1012,7 @@ pub(super) fn build_reconcile_push_plan(
         let told = super::push_flow::bulk_differences(
             &heavy,
             (merged, studio),
+            &changes.aligned_studio,
             super::push_flow::changes_sources(&changes.studio, (merged, studio)),
             &mut prepared,
             &mut bulk_patches,
