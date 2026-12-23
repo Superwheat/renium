@@ -3,6 +3,8 @@ local BridgeLooks = {}
 local MOST_LINES = 6
 local MOST_ELEMENTS = 2500
 local MOST_THINGS = 200
+local MOST_INSIDE = 3000
+local MOST_NAMED = 12
 -- A model wider than this is a place that holds things, not one of them.
 local ONE_THING = 80
 local MOST_CHANGES = 2000
@@ -22,11 +24,12 @@ function BridgeLooks.wrongInWorld(thing, say)
 	if thing.inside then
 		say(90, "is completely inside %s, nobody can see it", thing.inside)
 	elseif thing.depth and thing.depth < height and thing.depth >= deep then
-		say(85, `{if thing.alive then "stands" else "is"} {rounded(thing.depth)} studs deep in %s`, thing.ground)
+		say(85, `{if thing.alive then "stands" else "is"} {rounded(thing.depth)} studs deep in %s`, thing.ground, thing.depth)
 	elseif thing.gap and thing.anchored and not thing.touches then
-		local most = if thing.alive then 6 else math.clamp(0.5 * height, 1, 6)
-		if height >= (if thing.alive then 2 else 4) and thing.gap >= (if thing.alive then 0.5 else 0.2) and thing.gap <= most then
-			say(80, `floats {rounded(thing.gap)} studs above %s`, thing.ground)
+		local most = if thing.listed then math.huge elseif thing.alive then 6 else math.clamp(0.5 * height, 1, 6)
+		local tall = if thing.listed then 0 elseif thing.alive then 2 else 4
+		if height >= tall and thing.gap >= (if thing.alive then 0.5 else 0.2) and thing.gap <= most then
+			say(80, `floats {rounded(thing.gap)} studs above %s`, thing.ground, thing.gap)
 		end
 	end
 	if thing.black then
@@ -564,6 +567,81 @@ function BridgeLooks.create(context)
 		return context.rules.lines(faults, context.pathOf, MOST_LINES)
 	end
 
+	-- A folder, a map or a village holds things: the models and parts in it.
+	local function thingsIn(holder)
+		local things = {}
+		local function walk(parent)
+			for _, child in parent:GetChildren() do
+				local model = child:IsA("Model")
+				if #things >= MOST_INSIDE then
+					return
+				elseif child:IsA("BasePart") and not child:IsA("Terrain") or model and child:GetExtentsSize().Magnitude <= ONE_THING then
+					table.insert(things, child)
+				elseif model or child:IsA("Folder") then
+					walk(child)
+				end
+			end
+		end
+		walk(holder)
+		return things
+	end
+
+	-- A line for each kind of fault: the thing it is worst for, how many more
+	-- have it, and the next ones with their numbers.
+	local function linesInside(holder)
+		local kinds, order = {}, {}
+		local things, deadline = thingsIn(holder), os.clock() + 2
+		local looked = 0
+		for _, target in things do
+			if os.clock() > deadline then
+				break
+			end
+			looked += 1
+			local thing = measure(target, nil, false)
+			if thing == nil then
+				continue
+			end
+			thing.listed = true
+			BridgeLooks.wrongInWorld(thing, function(weight, text, other, amount)
+				if kinds[weight] == nil then
+					kinds[weight] = {}
+					table.insert(order, weight)
+				end
+				table.insert(kinds[weight], { element = target, weight = weight, text = text, other = other, amount = amount or 0 })
+			end)
+		end
+		table.sort(order, function(a, b)
+			return a > b
+		end)
+		local lines = {}
+		for _, weight in order do
+			local faults = kinds[weight]
+			table.sort(faults, function(a, b)
+				return a.amount > b.amount
+			end)
+			local line = context.rules.lines({ faults[1] }, context.pathOf, 1)[1]
+			local names = {}
+			for index = 2, math.min(#faults, MOST_NAMED) do
+				local fault = faults[index]
+				local name = string.gsub(context.pathOf(fault.element), "^.*%.", "")
+				table.insert(names, if fault.amount > 0 then `{name} {rounded(fault.amount)}` else name)
+			end
+			if #names > 0 then
+				local left = #faults - #names - 1
+				line.t ..= `; {#faults - 1} more do: {table.concat(names, ", ")}`
+				if left > 0 then
+					local next = faults[MOST_NAMED + 1].amount
+					line.t ..= `, {left} others{if next > 0 then ` by {rounded(next)} or less` else ""}`
+				end
+			end
+			table.insert(lines, line)
+		end
+		if looked < #things then
+			table.insert(lines, { t = `{context.pathOf(holder)}: only the first {looked} of {#things} things were looked at`, w = 1 })
+		end
+		return lines
+	end
+
 	-- Parts and models added or moved in Edit since the last picture. After
 	-- too many at once (a pull, a loaded map) they are not a person's edits.
 	local changes, watching = nil, {}
@@ -634,11 +712,13 @@ function BridgeLooks.create(context)
 		return things
 	end
 
-	-- What looks wrong in the world: for `target`, for what changed in Edit,
-	-- or for the characters near the camera of a running game.
+	-- What looks wrong in the world: for `target` or the things it holds, for
+	-- what changed in Edit, or for the characters near the camera of a running
+	-- game.
 	function api.world(target)
 		if target then
-			return linesFor({ target }, onlySpawn(), true)
+			local holds = target:IsA("Folder") or target == workspace or target:IsA("Model") and target:GetExtentsSize().Magnitude > ONE_THING
+			return if holds then linesInside(target) else linesFor({ target }, onlySpawn(), true)
 		elseif RunService:IsRunning() then
 			local near = {}
 			local eye = workspace.CurrentCamera.CFrame.Position

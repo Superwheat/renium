@@ -411,6 +411,21 @@ local board = part(Workspace, "Board", Vector3.new(150, 5, 101.6), Vector3.new(6
 new("Frame", new("SurfaceGui", board, { Enabled = true, Face = Enum.NormalId.Front }))
 expect("a board with its text against the wall", board, "Workspace.Board: the Front side with its SurfaceGui is against Workspace.Wall")
 
+-- A folder is asked about for the things in it.
+local props = new("Folder", Workspace, { Name = "Props" })
+for index = 1, 15 do
+	part(props, `Cone{index}`, Vector3.new(-200 + index * 6, 1.3 + index / 10, 200), Vector3.new(2, 2, 2))
+end
+part(props, "Barrier", Vector3.new(-200, 10, 180), Vector3.new(8, 3, 1))
+part(props, "Keg", Vector3.new(-180, 1, 180), Vector3.new(2, 2, 2))
+part(props, "Pole", Vector3.new(-160, -1, 180), Vector3.new(1, 5, 1))
+expect(
+	"the props of a map",
+	props,
+	"Workspace.Props.Pole: is 3.5 studs deep in Workspace.Baseplate\n"
+		.. "Workspace.Props.Barrier: floats 8.5 studs above Workspace.Baseplate; 15 more do: Cone15 1.8, Cone14 1.7, Cone13 1.6, Cone12 1.5, Cone11 1.4, Cone10 1.3, Cone9 1.2, Cone8 1.1, Cone7 1.0, Cone6 0.9, Cone5 0.8, 4 others by 0.7 or less"
+)
+
 -- Edit tells what changed since the last picture, once, a whole model as one.
 looks.watch()
 assert(told(nil) == "", "Nothing changed yet")

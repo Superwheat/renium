@@ -7,7 +7,7 @@
 - **Test saving without touching real saves.** `rbx play --saves copy` and `rbx test --saves copy` start the unchanged game from its real saves and send every DataStore and MemoryStore write to a throwaway copy. The next test goes on with that copy, `--saves fresh` starts over. In a test with several players the first one plays with your saves. Windows only.
 - **Studio remembers your layout and settings right away.** Moving or resizing a window, panel or toolbar is saved within a second, also in the server and player windows of a test. Closing, crashing or updating Studio no longer loses it, and another open Studio no longer puts old values back. Windows only for now.
 - **Tests you can run again by name.** An agent adds `"keep":"shop: buying takes the price"` to steps that worked. `rbx do shop` runs them again after a later change and answers `same as before` or only what changed.
-- **Pictures say what looks wrong.** Captures of a running game, `dev set` and `ui PATH -p 1` name cut-off or overlapping text, controls that are off the screen or too small to tap, stretched images, and parts that float or are sunk into the ground.
+- **Pictures say what looks wrong.** Captures of a running game, `dev set` and `ui PATH -p 1` name cut-off or overlapping text, controls that are off the screen or too small to tap, stretched images, and parts that float or are sunk into the ground. `rbx sc --look-at Workspace.Map` checks every model in a folder or a whole map.
 - **See what changed.** `rbx cmp studio` says what differs between the open place and your files, `rbx cmp Old.rbxl` what differs from an older version: the changed lines of each script, changed values, and what was moved, added or removed.
 - `rbx sc --look-at Workspace.Dummy` fills the picture with one thing from a free side, without moving the player's camera. `--from`, `--fov` and `--no-ui` adjust it, and it works for recordings too.
 - `rbx inp` waits for a still screen and answers with what the input changed: opened and closed windows, texts, stats, attributes, health and position. `--read PATH` reads values without Luau.
@@ -15,6 +15,7 @@
 - `rbx docs Humanoid.MoveTo` prints Roblox's current documentation for a class, member, enum or datatype, and `rbx docs data stores retry` the matching part of a creator guide.
 - `rbx ui StarterGui.Shop` prints a whole UI with its layout, text and colors. Add `-p 1` for the running client, with sizes in pixels.
 - `rbx go A B C` walks and jumps through several targets in order and says where the character fell, died or got stuck.
+- `rbx oc place list`, `rbx oc badge list` and `rbx oc badge get` need no API key. Users can be named by username or ID, and `rbx oc restriction logs USER` shows one user's bans.
 - `rbx dev set NAME... --shot` switches the device of a running Play session, with the open screen kept, and captures each one.
 
 ### Improvements
@@ -31,7 +32,11 @@
 - `rbx inp` can press the keys Roblox uses itself (`1` to `0`, `Tab`, `Escape`, `F9`) and click hotbar slots.
 - Clicking a part, or a player with a ClickDetector, waits until the game sees the pointer there and reports whether the click arrived.
 - In a test with several clients, `--device` and `dev set` reach every client, and a client window that opens too small is enlarged once.
-- A failed look or a step that cannot run no longer ends an MCP batch. Later steps still run, and an agent can send just the corrected step.
+- A failed step no longer ends an MCP batch. Only what would push, save or publish a broken state waits, and an agent can send just the corrected step. A long reply starts with what failed.
+- The MCP tool takes numbers, a whole command line as one string and objects as `stdin`, and answers unclear input with the step and the form that works.
+- `rbx oc` lists all take `-l`, `--all`, `--pages` and `--cursor` and say when they are cut. Options an operation has no use for are refused, words such as `ban`, `bans`, `datastore`, `gamepass` and `players` lead to the right command, and no read opens Studio.
+- `rbx oc server list` covers the servers of every version in one request, and `rbx oc server find` finds servers that have ended.
+- Script edits no longer count toward the change limit that holds a push for approval.
 - MCP calls sent together run in the order they were sent, so an agent can start Play and write its checks at the same time.
 - Captures without a name stay out of the project folder and are removed later.
 - New scripts can go into folders that don't exist yet or that only Studio has, and older property names such as `Font` and `TextColor` work.
@@ -45,6 +50,10 @@
 - `rbx pl` keeps every local file you haven't pushed yet, also on the first pull. `rbx ps` leaves changes made in Studio alone.
 - `rbx build`, `bep` and publishing from files include scripts you just added and leave out scripts you deleted. New files used to be missing without a word until a sync had seen them.
 - `rbx rev --path FILE` puts a single script back as it was before a sync. It used to print it only.
+- Pushing a big place no longer takes gigabytes of memory. A place of 200,000 instances with changes on both sides needed 9 GB and a minute.
+- Studio never takes the focus while it opens in the background, and neither do the windows of players added to a running test.
+- Script edits from several sessions at the same time are all kept.
+- A `place` or `--place` that doesn't exist is refused instead of falling back to the project's own place.
 - A push that waits for approval no longer reports success.
 - A push no longer fails when the files hold no StarterCharacterScripts, Terrain or chat configuration.
 - `rbx inp dismiss` closes the Roblox menu. It used to hide it only, so the menu kept the keyboard.
