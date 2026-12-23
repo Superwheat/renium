@@ -9796,18 +9796,14 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 			end
 			targets.containers[#targets.containers + 1] = describe(group.target)
 		end
-		-- A store may omit the containers the engine makes. Studio keeps each
-		-- one, and what stood in it is replaced as the store says: by nothing.
-		for _, group in ipairs(table.clone(groups)) do
+		-- A store may omit the containers the engine makes. Those stay in Studio
+		-- with what they hold, as in every other push.
+		for _, group in ipairs(groups) do
 			if group.additive or #group.targetPath ~= 1 then continue end
 			for _, instance in ipairs(group.target:GetChildren()) do
 				if isEngineManagedContainerInstance(group.serviceName, instance) and not containers[instance] then
 					containers[instance] = group.serviceName
-					groups[#groups + 1] = {
-						serviceName = group.serviceName, service = group.service, target = instance,
-						targetPath = { group.serviceName, instance.Name }, count = 0, payloadRootName = "",
-						rootPaths = {}, retainedRoots = {}, packageRoots = {}, changeGeneration = group.changeGeneration,
-					}
+					additiveTargets[instance] = true
 				end
 			end
 		end

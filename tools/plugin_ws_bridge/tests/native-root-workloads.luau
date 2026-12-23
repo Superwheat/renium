@@ -52,8 +52,8 @@ do
 		assert(not pcall(generations, { services = { "TestService" }, rootNames = roots }))
 	end
 end
--- A store that says nothing of an engine container leaves it in Studio and
--- replaces what stood in it.
+-- A store that says nothing of an engine container leaves it in Studio with
+-- what it holds.
 do
 	local function node(name, className, parent)
 		local item = { Name = name, ClassName = className, Parent = parent, children = {} }
@@ -100,9 +100,8 @@ do
 		bindings = { binding(starterPlayer, 0), binding(playerScripts, 1) } }, groups,
 		{ serviceNames = { "StarterPlayer" }, nativeImportServices = { StarterPlayer = true } }, 2)
 	assert(#targets.containers == 2 and #targets.bindings == 2, "The payload binds only what the store holds")
-	assert(held.outgoing[old] == playerScripts and held.outgoing[health] == characterScripts)
+	assert(held.outgoing[old] == playerScripts and held.outgoing[health] == nil)
 	assert(held.outgoing[characterScripts] == nil and held.containers[characterScripts] == "StarterPlayer")
-	assert(#groups == 3 and groups[3].target == characterScripts and key(groups[3].targetPath) == "StarterPlayer/StarterCharacterScripts")
 end
 -- A renamed root is present under its old name when an id it held finds a live
 -- instance. The answer for the asked ids alone must equal the whole lookup's.
