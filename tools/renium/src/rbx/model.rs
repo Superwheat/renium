@@ -1021,6 +1021,11 @@ pub(crate) fn source_only_settings_document(
     source_settings_document(service_dir, service, None, &[], true)
 }
 
+/// `source_only_settings_document` without the texts of the scripts.
+pub(crate) fn source_rows_document(service_dir: &Path, service: &str) -> Result<SettingsBytecode> {
+    source_settings_document(service_dir, service, None, &[], false)
+}
+
 pub(crate) fn source_structure_settings_document(
     service_dir: &Path,
     service: &str,
@@ -2914,9 +2919,8 @@ pub(crate) fn bytecode_export_place(mut args: BytecodeExportPlaceArgs) -> Result
         Some(raw) => RbxPlaceFormat::parse(raw)?,
         None => RbxPlaceFormat::from_path(&args.output)?,
     };
-    let unbuilt = loaded
-        .as_ref()
-        .map(config::unbuilt_sources_note)
+    let unbuilt = (loaded.as_ref().zip(projection.as_ref()))
+        .map(|(loaded, stage)| config::unbuilt_sources_note(loaded, stage))
         .transpose()?
         .flatten();
     let services = if args.services.concat().trim().is_empty() {

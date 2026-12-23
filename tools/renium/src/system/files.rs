@@ -47,6 +47,14 @@ impl<F: FnOnce()> Drop for OnDrop<F> {
     }
 }
 
+/// What was read of a listed entry; None where it is gone since.
+pub(crate) fn unless_gone<T>(read: io::Result<T>) -> io::Result<Option<T>> {
+    match read {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        read => read.map(Some),
+    }
+}
+
 pub(crate) fn home_directory() -> Option<PathBuf> {
     std::env::var_os("USERPROFILE")
         .or_else(|| std::env::var_os("HOME"))

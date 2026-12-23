@@ -19,6 +19,7 @@ use crate::editor::paths::infer_source_script;
 use crate::project::experience::{
     AmbiguousExperiencePlace, EXPERIENCE_FILE, no_place_chosen, resolve_experience_place,
 };
+use crate::settings::bytecode::SettingsBytecode;
 use crate::system::files::{
     absolutize_for_daemon as absolute_path, atomic_write_file, canonical_path,
     ends_with_ignore_ascii_case, exact_path_key as path_slash, is_windows_reserved_name,
@@ -38,7 +39,8 @@ use adapter_format::{AdapterFormat, adapter_format, adapter_output_path, format_
 pub(crate) use jsonc::parse_jsonc_value;
 use jsonc::{format_jsonc, has_jsonc_comments};
 
-pub(crate) use projection::projection_source_owner_paths;
+#[cfg(any(windows, target_os = "macos"))]
+pub(crate) use projection::maps_into_service;
 use projection::{
     adapter_target_script_path, compile_projection, file_target_destination, is_metadata_sidecar,
     metadata_sidecar_target, nested_project_targets, path_is_ignored, sync_rule_instance_name,
@@ -47,17 +49,16 @@ use projection::{
 pub use projection::{
     compiled_files_to_studio_filters, compiled_files_to_studio_ignore_unknown_targets,
     nothing_to_build, project_requires_temporary_stage, project_structural_store,
-    project_structural_store_path, project_target_is_declarative, stage_project,
-    stage_project_cached, staged_target_is_declarative, unbuilt_sources_note,
+    project_structural_store_path, stage_project, stage_project_cached,
+    staged_target_is_declarative, unbuilt_sources_note,
 };
-pub(crate) use syncback::projected_settings_writes;
+pub(crate) use projection::{projection_source_owner_paths, rewrite_staged_stores};
 use syncback::{
     build_adapters, is_nested_project_path, plan_adapter_syncback, projection_instance_paths,
     stage_adapter_syncback_projection, watch_adapters,
 };
-pub use syncback::{
-    syncback_project_adapters, syncback_project_adapters_from_root, syncback_project_projection,
-};
+pub(crate) use syncback::{mirrored_store, projected_settings_writes, syncback_project_projection};
+pub use syncback::{syncback_project_adapters, syncback_project_adapters_from_root};
 pub(crate) use validation::validate_project;
 
 pub const PROJECT_FILE_NAME: &str = "renium.project.jsonc";
@@ -66,7 +67,7 @@ pub const PROJECT_SCHEMA_VERSION: u32 = 1;
 pub const PROJECT_SCHEMA_URL: &str = "https://raw.githubusercontent.com/Superwheat/renium/main/tools/renium/schemas/renium.project.schema.json";
 static SCRIPT_NAMING_CACHE: OnceLock<Mutex<HashMap<PathBuf, ProjectScriptNaming>>> =
     OnceLock::new();
-static GLOB_MATCHER_CACHE: OnceLock<Mutex<HashMap<String, GlobMatcher>>> = OnceLock::new();
+static GLOB_MATCHER_CACHE: OnceLock<Mutex<HashMap<String, Arc<GlobMatcher>>>> = OnceLock::new();
 type ProjectionCacheEntry = Arc<Mutex<Option<CachedProjection>>>;
 /// Every file and folder a staged copy was built from, as it was on disk
 /// then. An entry is named by its source root and its path below that root,
@@ -102,15 +103,12 @@ pub(crate) fn forget_projection(project: &Path) {
     let entry = PROJECTION_CACHE
         .get()
         .and_then(|cache| cache.lock_recover().remove(&key));
-    if let Some(kept) = entry.and_then(|entry| entry.lock_recover().take()) {
-        let _ = fs::remove_dir_all(kept.root);
-    }
+    drop(entry.and_then(|entry| entry.lock_recover().take()));
 }
 
 thread_local! {
     static NESTED_STAGE_STACK: RefCell<HashSet<PathBuf>> = RefCell::new(HashSet::new());
-    static PROJECTION_TRANSFORM_STACK: RefCell<Vec<Vec<ProjectionTransform>>> = const { RefCell::new(Vec::new()) };
-    static PROJECTION_IDENTITY_STACK: RefCell<Vec<HashMap<String, ProjectionIdentity>>> = const { RefCell::new(Vec::new()) };
+    static STAGE_RECORDS: RefCell<Vec<StageRecord>> = const { RefCell::new(Vec::new()) };
     static PROJECT_TARGET_STACK: RefCell<Vec<(Vec<String>, Vec<usize>)>> = const { RefCell::new(Vec::new()) };
 }
 
@@ -737,44 +735,98 @@ pub struct LoadedProject {
 
 pub struct ProjectionStage {
     root: PathBuf,
-    temporary: bool,
-    cleanup: bool,
-    transforms: Arc<Vec<ProjectionTransform>>,
-    identities: Arc<HashMap<String, ProjectionIdentity>>,
+    /// The copy the project is staged in; none where its source root serves.
+    copy: Option<Arc<StageRoot>>,
+    services: BTreeMap<String, Arc<StageRecord>>,
 }
-#[derive(Clone)]
+
+/// What staging a service found, beside what it wrote into the copy.
+#[derive(Default)]
+struct StageRecord {
+    transforms: Vec<ProjectionTransform>,
+    /// What the metadata sidecars give of the instances they describe.
+    sidecars: Vec<ProjectionFieldOwner>,
+    /// Metadata sidecars whose instance the project does not have.
+    orphans: Vec<PathBuf>,
+    identities: HashMap<String, ProjectionIdentity>,
+    /// The hash of the bytes each store of the project was read from.
+    stores: BTreeMap<PathBuf, [u8; 32]>,
+    /// Instances no store of the project holds yet, such as those of new
+    /// script files.
+    adopted: HashSet<String>,
+    /// Whether the staged store is more than the bytes of one store.
+    composed: bool,
+    /// The staged stores, changed here until the service is complete.
+    documents: BTreeMap<PathBuf, SettingsBytecode>,
+}
+
+/// The folder of a staged copy, there until the last stage in it ends.
+struct StageRoot(PathBuf);
+
+impl Drop for StageRoot {
+    fn drop(&mut self) {
+        remove_cached_script_naming(&self.0);
+        let _ = fs::remove_dir_all(&self.0);
+        remove_empty_stage_parents(&self.0);
+    }
+}
+
 struct ProjectionTransform {
     target: Vec<String>,
     source: PathBuf,
     script_class_name: Option<&'static str>,
 }
-#[derive(Clone)]
+
 struct ProjectionIdentity {
     source: PathBuf,
     settings_id: String,
 }
 
 struct CachedProjection {
-    root: PathBuf,
+    copy: Arc<StageRoot>,
     project_hash: String,
-    source_shape: HashMap<String, u8>,
     inputs: ProjectionInputs,
-    transforms: Arc<Vec<ProjectionTransform>>,
-    identities: Arc<HashMap<String, ProjectionIdentity>>,
+    services: BTreeMap<String, Arc<StageRecord>>,
 }
 
 impl ProjectionStage {
+    fn of_copy(copy: StageRoot, services: BTreeMap<String, Arc<StageRecord>>) -> Self {
+        Self {
+            root: copy.0.clone(),
+            copy: Some(Arc::new(copy)),
+            services,
+        }
+    }
+
     pub fn root(&self) -> &Path {
         &self.root
     }
 
     pub fn is_temporary(&self) -> bool {
-        self.temporary
+        self.copy.is_some()
+    }
+
+    fn transforms(&self) -> impl Iterator<Item = &ProjectionTransform> {
+        self.services.values().flat_map(|record| &record.transforms)
+    }
+
+    fn sidecars(&self) -> impl Iterator<Item = &ProjectionFieldOwner> {
+        self.services.values().flat_map(|record| &record.sidecars)
+    }
+
+    fn orphans(&self) -> impl Iterator<Item = &PathBuf> {
+        self.services.values().flat_map(|record| &record.orphans)
+    }
+
+    /// The instances of the staged copy that no store of the project holds.
+    pub(crate) fn adopted(&self) -> HashSet<String> {
+        (self.services.values())
+            .flat_map(|record| record.adopted.iter().cloned())
+            .collect()
     }
 
     pub fn transformed_source_for_target(&self, target: &[String]) -> Option<&Path> {
-        self.transforms
-            .iter()
+        self.transforms()
             .find(|transform| transform.target == target)
             .map(|transform| transform.source.as_path())
     }
@@ -782,15 +834,14 @@ impl ProjectionStage {
     /// The instances a source file becomes through the project's sync rules.
     pub fn transformed_targets_for_source(&self, source: &Path) -> Vec<Vec<String>> {
         let source = absolute_path(source);
-        self.transforms
-            .iter()
+        self.transforms()
             .filter(|transform| absolute_path(&transform.source) == source)
             .map(|transform| transform.target.clone())
             .collect()
     }
 
     pub fn transformed_scripts(&self) -> impl Iterator<Item = (&[String], &Path, &'static str)> {
-        self.transforms.iter().filter_map(|transform| {
+        self.transforms().filter_map(|transform| {
             transform.script_class_name.map(|class_name| {
                 (
                     transform.target.as_slice(),
@@ -802,39 +853,68 @@ impl ProjectionStage {
     }
 
     pub fn target_is_transformed(&self, target: &[String]) -> bool {
-        self.transforms
-            .iter()
+        self.transforms()
             .any(|transform| target.starts_with(&transform.target))
     }
 
     pub fn canonical_identity(&self, staged_id: &str) -> Option<(&Path, &str)> {
-        self.identities
-            .get(staged_id)
+        self.services
+            .values()
+            .find_map(|record| record.identities.get(staged_id))
             .map(|identity| (identity.source.as_path(), identity.settings_id.as_str()))
     }
 }
 
-impl Drop for ProjectionStage {
-    fn drop(&mut self) {
-        if self.cleanup {
-            remove_cached_script_naming(&self.root);
-            let _ = fs::remove_dir_all(&self.root);
-            remove_empty_stage_parents(&self.root);
-        }
+/// Runs a part of the staging and returns what it noted.
+fn recording_stage<T>(work: impl FnOnce() -> Result<T>) -> Result<(T, StageRecord)> {
+    STAGE_RECORDS.with(|records| records.borrow_mut().push(StageRecord::default()));
+    let result = work();
+    let record = STAGE_RECORDS.with(|records| {
+        records
+            .borrow_mut()
+            .pop()
+            .expect("stage records are balanced")
+    });
+    Ok((result?, record))
+}
+
+/// Notes something of the service being staged; adapters staged by
+/// themselves are not recorded.
+fn note_stage<T>(note: impl FnOnce(&mut StageRecord) -> T) -> Option<T> {
+    STAGE_RECORDS.with(|records| records.borrow_mut().last_mut().map(note))
+}
+
+/// The staged store at `settings`, taken for a change; `keep_stage_document`
+/// puts it back.
+fn take_stage_document(settings: &Path) -> Result<Option<SettingsBytecode>> {
+    if let Some(document) = note_stage(|record| record.documents.remove(settings)).flatten() {
+        return Ok(Some(document));
     }
+    settings
+        .is_file()
+        .then(|| SettingsBytecode::read_file(settings))
+        .transpose()
+}
+
+fn keep_stage_document(settings: PathBuf, document: SettingsBytecode) -> Result<()> {
+    let mut document = Some(document);
+    note_stage(|record| {
+        record
+            .documents
+            .insert(settings.clone(), document.take().expect("kept once"))
+    });
+    document.map_or(Ok(()), |document| document.write_file(&settings))
 }
 
 fn record_projection_identity(staged_id: &str, source: &Path, settings_id: &str) {
-    PROJECTION_IDENTITY_STACK.with(|stack| {
-        if let Some(identities) = stack.borrow_mut().last_mut() {
-            identities.insert(
-                staged_id.to_string(),
-                ProjectionIdentity {
-                    source: absolute_path(source),
-                    settings_id: settings_id.to_string(),
-                },
-            );
-        }
+    note_stage(|record| {
+        record.identities.insert(
+            staged_id.to_string(),
+            ProjectionIdentity {
+                source: absolute_path(source),
+                settings_id: settings_id.to_string(),
+            },
+        )
     });
 }
 
@@ -956,9 +1036,19 @@ struct ReverseOwner {
     optional: bool,
 }
 
+/// A file of the project whose instances Studio holds otherwise than the file
+/// says, with what a pull that cannot write them back answers.
+pub(crate) struct DriftedSource {
+    pub(crate) path: PathBuf,
+    pub(crate) error: anyhow::Error,
+}
+
+#[derive(Clone)]
 struct ProjectionFieldOwner {
     target: Vec<String>,
     source: String,
+    /// The metadata sidecar that gives the fields, unless the project file does.
+    sidecar: Option<PathBuf>,
     class_name: bool,
     settings_id: bool,
     properties: BTreeSet<String>,
@@ -969,6 +1059,8 @@ struct ProjectionFieldOwner {
 struct ReverseSource {
     text: String,
     extension: String,
+    /// Whether the file is the `init` of a folder.
+    in_folder: bool,
 }
 
 #[derive(Serialize, Deserialize, Default)]
@@ -2308,7 +2400,7 @@ pub fn run_config(args: ConfigArgs) -> Result<()> {
 
 pub fn run_validate_project(args: AdapterProjectArgs, global_project: Option<&Path>) -> Result<()> {
     let loaded = load_project(args.project.as_deref().or(global_project), None)?;
-    stage_project(&loaded)?;
+    let stage = stage_project(&loaded)?;
     let projection = compile_projection(&loaded);
     crate::app::output::emit_with_warning(
         json!({
@@ -2319,7 +2411,7 @@ pub fn run_validate_project(args: AdapterProjectArgs, global_project: Option<&Pa
             "project": loaded.path,
         }),
         format!("Validated {}", loaded.path.display()),
-        unbuilt_sources_note(&loaded)?,
+        unbuilt_sources_note(&loaded, &stage)?,
     )
 }
 
@@ -2541,12 +2633,13 @@ pub(crate) fn remove_cached_script_naming(root: &Path) {
     }
 }
 
-fn relocate_cached_script_naming(source: &Path, destination: &Path) {
+/// Gives a copy of a staged folder the script names of the original.
+fn share_cached_script_naming(source: &Path, destination: &Path) {
     let source = absolute_path(source);
     let destination = absolute_path(destination);
     let cache = SCRIPT_NAMING_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     let mut cache = cache.lock_recover();
-    let moved = cache
+    let shared = cache
         .iter()
         .filter_map(|(path, naming)| {
             path.strip_prefix(&source)
@@ -2554,8 +2647,7 @@ fn relocate_cached_script_naming(source: &Path, destination: &Path) {
                 .map(|relative| (destination.join(relative), naming.clone()))
         })
         .collect::<Vec<_>>();
-    cache.retain(|path, _| !path.starts_with(&source));
-    cache.extend(moved);
+    cache.extend(shared);
 }
 
 pub fn project_script_naming(project: &ReniumProject) -> ProjectScriptNaming {
@@ -4043,18 +4135,21 @@ fn instance_target_overlaps(left: &ProjectTarget, right: &ProjectTarget) -> bool
     true
 }
 
-fn compile_glob(pattern: &str) -> Result<GlobMatcher> {
+/// The matcher is shared: a copy of one starts without what matching keeps.
+fn compile_glob(pattern: &str) -> Result<Arc<GlobMatcher>> {
     let cache = GLOB_MATCHER_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     let existing = cache.lock_recover().get(pattern).cloned();
     if let Some(matcher) = existing {
         return Ok(matcher);
     }
-    let matcher = Glob::new(pattern)
-        .with_context(|| format!("Invalid glob '{pattern}'"))?
-        .compile_matcher();
+    let matcher = Arc::new(
+        Glob::new(pattern)
+            .with_context(|| format!("Invalid glob '{pattern}'"))?
+            .compile_matcher(),
+    );
     cache
         .lock_recover()
-        .insert(pattern.to_string(), matcher.clone());
+        .insert(pattern.to_string(), Arc::clone(&matcher));
     Ok(matcher)
 }
 

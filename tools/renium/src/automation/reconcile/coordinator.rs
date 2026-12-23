@@ -564,7 +564,6 @@ fn compared_capture(
 pub(super) fn moved_services(
     scope: &ProofScope,
     held: &ProjectSnapshot,
-    stores: &BTreeMap<String, PathBuf>,
 ) -> Result<std::result::Result<BTreeSet<String>, String>> {
     let (moved, touched, values_only) = match scope {
         ProofScope::Unknown(reason) => return Ok(Err(reason.clone())),
@@ -576,7 +575,6 @@ pub(super) fn moved_services(
     };
     let referring = referring_services_for_changes(
         held,
-        stores,
         &structural_changes_from_touched(
             &paths_moved_in_with(moved, touched, values_only),
             touched,
@@ -674,7 +672,7 @@ pub(super) fn pull_what_studio_moved(
         if !pull_is_whole(&args)? {
             return Ok(None);
         }
-        let Some(scoped) = plan_scoped_pull(context, bridge, &args, &mut held)? else {
+        let Some(scoped) = plan_scoped_pull(context, bridge, &mut held)? else {
             return Ok(None);
         };
         if scoped.holds_package_link()? {
@@ -821,23 +819,7 @@ fn capture_moved_services_of(
         )
         .and_then(|state| {
             ensure_plugin_api_ok(&state)?;
-            let source = Path::new(&context.source);
-            let mut stores = crate::project::structural::service_store_paths(source)?
-                .into_iter()
-                .map(|(service, path)| {
-                    Ok((service, path.strip_prefix(&context.root)?.to_path_buf()))
-                })
-                .collect::<Result<BTreeMap<_, _>>>()?;
-            for path in held.project.entries.keys() {
-                if let Some(service) = crate::project::storage::store_service_name(path) {
-                    stores.entry(service).or_insert_with(|| path.clone());
-                }
-            }
-            moved_services(
-                &ProofScope::parse(&state["pushProofScope"]),
-                &held.project,
-                &stores,
-            )
+            moved_services(&ProofScope::parse(&state["pushProofScope"]), &held.project)
         });
     let services = match scoped {
         Ok(Ok(services)) => services.into_iter().collect::<Vec<_>>(),
@@ -1630,7 +1612,6 @@ impl Coordinator {
                     guard: Some(&studio_guard),
                     args,
                     expected_project: Some(&editor),
-                    later_edits_follow: true,
                     kept_stores: HashSet::new(),
                 },
             )?;
@@ -2373,7 +2354,6 @@ impl Coordinator {
                 guard,
                 args,
                 expected_project: None,
-                later_edits_follow: false,
                 kept_stores: HashSet::new(),
             },
         )?;

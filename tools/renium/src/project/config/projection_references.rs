@@ -1,145 +1,66 @@
 use std::collections::{HashMap, HashSet};
-use std::fs;
-use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 use serde_json::{Map, Value, json};
 
 use crate::settings::bytecode::SettingsBytecode;
-use crate::system::files::service_settings_path;
 
 use super::syncback::projection_instance_path_parts;
 
-pub(super) fn normalize_stage_references(stage: &Path) -> Result<()> {
-    let mut paths = Vec::new();
-    let mut documents = Vec::new();
-    for entry in fs::read_dir(stage)? {
-        let entry = entry?;
-        if !entry.file_type()?.is_dir() {
-            continue;
-        }
-        let settings_path = service_settings_path(&entry.path());
-        if settings_path.is_file() {
-            documents.push(SettingsBytecode::read_file(&settings_path)?);
-            paths.push(settings_path);
-        }
-    }
-    canonicalize_projection_references(&mut documents)?;
-    for (settings_path, document) in paths.iter().zip(&documents) {
-        document.write_file(settings_path)?;
-    }
-    Ok(())
+/// The instances of a staged service, by all that a reference can name them.
+struct ReferenceIndex {
+    settings_ids: Vec<String>,
+    paths: Vec<(Vec<String>, Vec<usize>)>,
+    by_settings_id: HashMap<String, Vec<usize>>,
+    by_path_segments: HashMap<Vec<String>, Vec<usize>>,
+    by_path_parts: HashMap<(Vec<String>, Vec<usize>), usize>,
 }
 
-struct ProjectionReferenceTarget {
-    settings_id: String,
-    path_segments: Vec<String>,
-    path_ordinals: Vec<usize>,
-}
-
-fn canonicalize_projection_references(documents: &mut [SettingsBytecode]) -> Result<()> {
-    let mut targets = Vec::<ProjectionReferenceTarget>::new();
-    let mut target_by_document_instance = Vec::with_capacity(documents.len());
-    let mut by_settings_id = HashMap::<String, Vec<usize>>::new();
-    let mut by_path_segments = HashMap::<Vec<String>, Vec<usize>>::new();
-    let mut by_path_parts = HashMap::<(Vec<String>, Vec<usize>), usize>::new();
-    for document in documents.iter() {
-        let parts = projection_instance_path_parts(document);
-        let mut target_indices = Vec::with_capacity(document.instances.len());
-        for (instance_index, instance) in document.instances.iter().enumerate() {
-            let (path_segments, path_ordinals) = parts[instance_index].clone();
-            let target_index = targets.len();
-            targets.push(ProjectionReferenceTarget {
-                settings_id: instance.settings_id.clone(),
-                path_segments: path_segments.clone(),
-                path_ordinals: path_ordinals.clone(),
-            });
-            target_indices.push(target_index);
-            by_settings_id
-                .entry(instance.settings_id.clone())
-                .or_default()
-                .push(target_index);
-            by_path_segments
-                .entry(path_segments.clone())
-                .or_default()
-                .push(target_index);
-            if by_path_parts
-                .insert((path_segments, path_ordinals), target_index)
-                .is_some()
-            {
-                bail!("Projected DataModel contains duplicate structured instance paths");
-            }
+/// Gives every reference within a staged service the id and the path of its
+/// target. One into another service stays as it is: its target is not staged
+/// here.
+pub(super) fn canonicalize_projection_references(document: &mut SettingsBytecode) -> Result<()> {
+    let mut index = ReferenceIndex {
+        settings_ids: Vec::with_capacity(document.instances.len()),
+        paths: projection_instance_path_parts(document),
+        by_settings_id: HashMap::new(),
+        by_path_segments: HashMap::new(),
+        by_path_parts: HashMap::new(),
+    };
+    for (target, instance) in document.instances.iter().enumerate() {
+        let path = &index.paths[target];
+        index.settings_ids.push(instance.settings_id.clone());
+        (index.by_settings_id.entry(instance.settings_id.clone()))
+            .or_default()
+            .push(target);
+        (index.by_path_segments.entry(path.0.clone()))
+            .or_default()
+            .push(target);
+        if index.by_path_parts.insert(path.clone(), target).is_some() {
+            bail!("Projected DataModel contains duplicate structured instance paths");
         }
-        target_by_document_instance.push(target_indices);
     }
-
-    for (document_index, document) in documents.iter_mut().enumerate() {
-        for instance in &mut document.instances {
-            canonicalize_record_references(
-                &mut instance.properties,
-                document_index,
-                &targets,
-                &target_by_document_instance,
-                &by_settings_id,
-                &by_path_segments,
-                &by_path_parts,
-            )
-            .with_context(|| {
+    for instance in &mut document.instances {
+        for (record, kind) in [
+            (&mut instance.properties, "reference"),
+            (&mut instance.attributes, "attribute reference"),
+        ] {
+            canonicalize_record_references(record, &index).with_context(|| {
                 format!(
-                    "Invalid reference on {} ({})",
-                    instance.name, instance.settings_id
-                )
-            })?;
-            canonicalize_record_references(
-                &mut instance.attributes,
-                document_index,
-                &targets,
-                &target_by_document_instance,
-                &by_settings_id,
-                &by_path_segments,
-                &by_path_parts,
-            )
-            .with_context(|| {
-                format!(
-                    "Invalid attribute reference on {} ({})",
+                    "Invalid {kind} on {} ({})",
                     instance.name, instance.settings_id
                 )
             })?;
         }
     }
-    Ok(())
-}
-
-pub(super) fn canonicalize_projection_document_map(
-    documents: &mut HashMap<String, SettingsBytecode>,
-) -> Result<()> {
-    let mut entries = documents.drain().collect::<Vec<_>>();
-    entries.sort_by(|left, right| left.0.cmp(&right.0));
-    let (keys, mut values): (Vec<_>, Vec<_>) = entries.into_iter().unzip();
-    canonicalize_projection_references(&mut values)?;
-    documents.extend(keys.into_iter().zip(values));
     Ok(())
 }
 
 fn canonicalize_record_references(
     record: &mut Map<String, Value>,
-    document_index: usize,
-    targets: &[ProjectionReferenceTarget],
-    target_by_document_instance: &[Vec<usize>],
-    by_settings_id: &HashMap<String, Vec<usize>>,
-    by_path_segments: &HashMap<Vec<String>, Vec<usize>>,
-    by_path_parts: &HashMap<(Vec<String>, Vec<usize>), usize>,
+    index: &ReferenceIndex,
 ) -> Result<()> {
-    struct ReferenceIndex<'a> {
-        document_index: usize,
-        targets: &'a [ProjectionReferenceTarget],
-        target_by_document_instance: &'a [Vec<usize>],
-        by_settings_id: &'a HashMap<String, Vec<usize>>,
-        by_path_segments: &'a HashMap<Vec<String>, Vec<usize>>,
-        by_path_parts: &'a HashMap<(Vec<String>, Vec<usize>), usize>,
-    }
-
-    fn visit(value: &mut Value, force_reference: bool, index: &ReferenceIndex<'_>) -> Result<()> {
+    fn visit(value: &mut Value, force_reference: bool, index: &ReferenceIndex) -> Result<()> {
         match value {
             Value::Array(values) => {
                 for value in values {
@@ -158,7 +79,7 @@ fn canonicalize_record_references(
                     || object.contains_key("pathSegments")
                     || object.contains_key("pathOrdinals")
                     || object.contains_key("path");
-                if is_reference {
+                if is_reference && !names_another_service(object, index) {
                     let mut constraints = Vec::<HashSet<usize>>::new();
                     let mut selector_present = false;
                     if let Some(raw_index) = object.get("instanceIndex") {
@@ -168,13 +89,10 @@ fn canonicalize_record_references(
                             .and_then(|index| usize::try_from(index).ok())
                             .and_then(|index| index.checked_sub(1))
                             .context("Reference instanceIndex must be a positive integer")?;
-                        let target = index
-                            .target_by_document_instance
-                            .get(index.document_index)
-                            .and_then(|indices| indices.get(instance_index))
-                            .copied()
-                            .context("Reference instanceIndex does not exist")?;
-                        constraints.push(HashSet::from([target]));
+                        if instance_index >= index.paths.len() {
+                            bail!("Reference instanceIndex does not exist");
+                        }
+                        constraints.push(HashSet::from([instance_index]));
                     }
                     if let Some(raw_settings_id) = object.get("settingsId") {
                         selector_present = true;
@@ -297,10 +215,11 @@ fn canonicalize_record_references(
                         if candidates.len() != 1 {
                             bail!("Reference target is ambiguous; include pathOrdinals");
                         }
-                        let target = &index.targets[*candidates
+                        let target = *candidates
                             .iter()
                             .next()
-                            .expect("reference candidate count was validated")];
+                            .expect("reference candidate count was validated");
+                        let (path_segments, path_ordinals) = &index.paths[target];
                         object.remove("instanceIndex");
                         object.remove("instanceId");
                         object.remove("debugId");
@@ -309,28 +228,17 @@ fn canonicalize_record_references(
                         object.remove("ref");
                         object.insert(
                             "settingsId".to_string(),
-                            Value::String(target.settings_id.clone()),
+                            Value::String(index.settings_ids[target].clone()),
                         );
                         object.insert(
                             "pathSegments".to_string(),
                             Value::Array(
-                                target
-                                    .path_segments
-                                    .iter()
-                                    .cloned()
-                                    .map(Value::String)
-                                    .collect(),
+                                path_segments.iter().cloned().map(Value::String).collect(),
                             ),
                         );
                         object.insert(
                             "pathOrdinals".to_string(),
-                            Value::Array(
-                                target
-                                    .path_ordinals
-                                    .iter()
-                                    .map(|value| json!(value))
-                                    .collect(),
-                            ),
+                            Value::Array(path_ordinals.iter().map(|value| json!(value)).collect()),
                         );
                     }
                 }
@@ -342,16 +250,25 @@ fn canonicalize_record_references(
         }
         Ok(())
     }
-    let index = ReferenceIndex {
-        document_index,
-        targets,
-        target_by_document_instance,
-        by_settings_id,
-        by_path_segments,
-        by_path_parts,
-    };
     for value in record.values_mut() {
-        visit(value, false, &index)?;
+        visit(value, false, index)?;
     }
     Ok(())
+}
+
+/// Whether the target of a reference is in another service: its path starts
+/// there, or it has no path and an id this service does not hold.
+fn names_another_service(reference: &Map<String, Value>, index: &ReferenceIndex) -> bool {
+    if reference.contains_key("instanceIndex") {
+        return false;
+    }
+    if let Some(path) = reference.get("pathSegments").and_then(Value::as_array) {
+        return path.first().is_some_and(|service| {
+            (index.paths.iter()).all(|(own, _)| own.first().map(String::as_str) != service.as_str())
+        });
+    }
+    ["settingsId", "instanceId"].iter().any(|key| {
+        (reference.get(*key).and_then(Value::as_str))
+            .is_some_and(|id| !index.by_settings_id.contains_key(id))
+    })
 }

@@ -201,10 +201,11 @@ fn validate_project_prints_a_line_in_text_mode_and_counts_in_json_mode() {
     let service = fx.path("broken/src/ServerScriptService");
     fs::create_dir_all(&service).unwrap();
     fs::write(format!("{service}/Lost.meta.json"), "{}").unwrap();
-    assert!(
-        fx.text(&["pv", "--project", &fx.path("broken")])
-            .err()
-            .ends_with("Lost.meta.json has no matching instance; set $className to create one")
+    assert_eq!(
+        fx.json(&["pv", "--project", &fx.path("broken")]).ok()["warning"],
+        json!(
+            "No instance has the name of src/ServerScriptService/Lost.meta.json; add it beside the file, or set $className in the file to create one."
+        )
     );
     assert_eq!(
         fx.text(&["pv", "--project", &fx.path("nope.jsonc")]).err(),
@@ -335,6 +336,69 @@ fn import_rojo_and_init_convert_the_stock_rojo_place_project() {
     let server = built_instance(&fx, "Server", "Source");
     assert_eq!(server["className"], json!("Script"));
     assert_eq!(server["props"], json!({"Source": "print('server')\n"}));
+
+    let _here = crate::app::context::select_automation_for_thread(None, fx.root.clone(), None);
+    // What lies in a mapped folder is edited in that folder's store by its
+    // path in the place, which the answers give too.
+    let kit = "ServerScriptService.Server.Kit";
+    let ops = r#"[
+        {"op": "add", "parent": "ServerScriptService.Server.Kit", "name": "Lamp", "class": "Part"},
+        {"op": "set", "service": "ServerScriptService", "path": "Server.Kit", "props": {"Archivable": false}},
+        {"op": "clone", "path": "ServerScriptService.Server.Kit.Bulb", "name": "Spare", "parent": "ServerScriptService.Server.Kit.Lamp"}
+    ]"#;
+    let (bulb, torch) = (format!("{kit}.Bulb"), format!("{kit}.Torch"));
+    let root = fx.path("");
+    let server_folder = "ServerScriptService.Server";
+    for command in [
+        &["ba", server_folder, "-n", "Kit", "-c", "Folder"][..],
+        &[
+            "ba",
+            "ServerScriptService",
+            "Server.Kit",
+            "-n",
+            "Bulb",
+            "-c",
+            "Part",
+        ],
+        &["ba", "--batch", ops],
+        &["bs", &bulb, "-p", "Anchored=true"],
+        &["rn", &bulb, "Torch", "-r", &root],
+        &["br", &torch],
+    ] {
+        let answer = fx.text(command).ok();
+        let store = "<root>/instances/ServerScriptService/Server.renium";
+        assert_eq!(answer["changedPaths"], json!([store]), "{command:?}");
+        if command[0] == "rn" {
+            assert_eq!(
+                answer["pathSegments"],
+                json!(["ServerScriptService", "Server", "Kit", "Torch"])
+            );
+        }
+    }
+    assert!(!fx.exists("instances/ServerScriptService.renium"));
+    assert_eq!(
+        built_instance(&fx, "Spare", "Anchored")["path"],
+        json!(["ServerScriptService", "Server", "Kit", "Lamp", "Spare"])
+    );
+    assert_eq!(built_instance(&fx, "Server", "Source"), server);
+    // The folder's own script comes and goes without its store.
+    fx.text(&[
+        "ba",
+        "ReplicatedStorage.Shared",
+        "-n",
+        "Kit",
+        "-c",
+        "Folder",
+    ])
+    .ok();
+    fs::rename(
+        fx.root.join("src/server/init.server.luau"),
+        fx.root.join("src/shared/init.luau"),
+    )
+    .unwrap();
+    for (name, class) in [("Server", "Folder"), ("Shared", "ModuleScript")] {
+        assert_eq!(built_instance(&fx, name, "Source")["className"], class);
+    }
 }
 
 #[test]
@@ -728,20 +792,21 @@ fn import_path_copies_scripts_and_folders_and_registers_store_instances() {
         "pathOrdinals": [1, 1],
         "pathSegments": ["ServerScriptService", "Shared"],
         "settingsFile": "<root>/instances/ServerScriptService.renium",
-        "settingsId": "editor:1",
     });
-    assert_eq!(
-        fx.text(&[
+    let mut answer = fx
+        .text(&[
             "ip",
             &shared,
             "--path-json",
             "[\"ServerScriptService\",\"Shared\"]",
             "-r",
-            &root
+            &root,
         ])
-        .ok(),
-        created
-    );
+        .ok();
+    let id = answer["storeInstance"]["settingsId"].take();
+    assert!(id.as_str().unwrap().starts_with("editor:"), "{id}");
+    created["storeInstance"]["settingsId"] = Value::Null;
+    assert_eq!(answer, created);
     assert_eq!(
         fs::read_to_string(fx.root.join("src/ServerScriptService/Shared.luau")).unwrap(),
         "return 'shared'\n"
@@ -795,7 +860,7 @@ fn import_path_copies_scripts_and_folders_and_registers_store_instances() {
         script["destination"],
         json!("<root>/src/ServerScriptService/Boot.server.luau")
     );
-    assert_eq!(script["storeInstance"]["settingsId"], json!("editor:2"));
+    assert_ne!(script["storeInstance"]["settingsId"], id);
     let pack = fx
         .text(&[
             "ip",

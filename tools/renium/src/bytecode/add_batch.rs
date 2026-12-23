@@ -12,7 +12,7 @@ use crate::bytecode::answer::{LISTED, Refusals, listed, listed_paths};
 use crate::bytecode::edit::{
     LUAU_AT, NewInstanceValues, bytecode_service_name, change_in_studio, clone_store_subtree,
     luau_target, move_container, new_script_source, places_container, prepare_new_instance_values,
-    reject_package_link_subtree_mutation, taken_in_script,
+    reject_package_link_subtree_mutation, studio_paths, taken_in_script,
 };
 use crate::bytecode::missing::add_missing_parents;
 use crate::bytecode::references::{
@@ -22,7 +22,7 @@ use crate::bytecode::references::{
 };
 use crate::bytecode::store_index::{Located, StoreIndex};
 use crate::bytecode::target::{
-    Route, SEPARATORS, Target, check_service, leading_service, split_number,
+    MappedStores, Route, SEPARATORS, Target, check_service, leading_service, split_number,
 };
 use crate::bytecode::{
     FolderSpellings, SettingsFileLock, SourcePathsBefore, acquire_settings_file_locks,
@@ -198,23 +198,36 @@ impl BatchOp {
         })
     }
 
-    fn apply_default_service(&mut self, default_service: &str) {
-        let should_fill = |raw: &str, service: &Option<String>| {
-            let raw = raw.trim();
-            service.is_none() && !raw.starts_with('#') && leading_service(raw, is_service).is_none()
-        };
-        let (raw, service) = match self {
-            Self::Add(item) => (&item.parent, &mut item.service),
-            Self::Set(op) => (&op.path, &mut op.service),
-            Self::Clone(op) => (&op.path, &mut op.service),
-            Self::Rename(op) => (&op.path, &mut op.service),
-            Self::Move(op) => (&op.path, &mut op.service),
-            Self::Remove(op) => (&op.path, &mut op.service),
+    /// Gives an op that names no service the default one, and one that names a
+    /// path in a folder the project maps the store of that folder.
+    fn place(&mut self, default_service: Option<&str>, mapped: &MappedStores) {
+        let (raw, parent, service) = match self {
+            Self::Add(item) => (&mut item.parent, None, &mut item.service),
+            Self::Set(op) => (&mut op.path, None, &mut op.service),
+            Self::Clone(op) => (&mut op.path, op.parent.as_mut(), &mut op.service),
+            Self::Rename(op) => (&mut op.path, None, &mut op.service),
+            Self::Move(op) => (&mut op.path, Some(&mut op.parent), &mut op.service),
+            Self::Remove(op) => (&mut op.path, None, &mut op.service),
             Self::Refused(..) => return,
         };
-        if should_fill(raw, service) {
-            *service = Some(default_service.to_string());
+        let path = raw.trim();
+        if path.starts_with('#') {
+            return;
         }
+        if service.is_none() && leading_service(path, is_service).is_none() {
+            *service = default_service.map(str::to_string);
+        }
+        let Some((store, path)) = mapped.place(service.as_deref(), path) else {
+            return;
+        };
+        if let Some(parent) = parent
+            && let Some((other, below)) = mapped.place(service.as_deref(), parent.trim())
+            && other == store
+        {
+            *parent = below;
+        }
+        *raw = path;
+        *service = Some(store.to_string_lossy().into_owned());
     }
 
     /// The paths and parents the op names, each with the op's `service`.
@@ -331,10 +344,10 @@ pub(crate) fn bytecode_add_batch(
     override_packages: bool,
 ) -> Result<()> {
     let mut ops = parse_batch_ops(&read_batch_input(input)?)?;
-    if let Some(service) = default_service.map(str::trim).filter(|s| !s.is_empty()) {
-        for op in &mut ops {
-            op.apply_default_service(service);
-        }
+    let service = default_service.map(str::trim).filter(|s| !s.is_empty());
+    let mapped = MappedStores::of(Path::new("."));
+    for op in &mut ops {
+        op.place(service, &mapped);
     }
     let BatchOutcome {
         mut result,
@@ -1277,8 +1290,7 @@ impl BatchState<'_> {
         let (document, stored) = match read {
             Some(read) => read,
             None if !settings_file.exists() => {
-                check_service(service_hint)?;
-                whole(new_service_document(service_hint))
+                whole(new_store_document(&settings_file, service_hint)?)
             }
             None if crate::settings::bytecode::blocks::damaged(&settings_file) => {
                 whole(read_decoded_store(&settings_file)?)
@@ -1532,7 +1544,11 @@ impl BatchState<'_> {
             if !store.moved.is_empty() {
                 moved.insert(store.service.clone(), std::mem::take(&mut store.moved));
             }
-            let document = std::mem::replace(&mut store.document, new_service_document(""));
+            let empty = SettingsBytecode {
+                version: SETTINGS_BINARY_VERSION,
+                instances: Vec::new(),
+            };
+            let document = std::mem::replace(&mut store.document, empty);
             documents.insert(store.service.clone(), document);
         }
         let edited = self
@@ -1567,6 +1583,10 @@ impl BatchState<'_> {
             let state = &mut self.stores[receipt.at.0];
             if receipt.path.is_none() && state.index.is_removed(receipt.at.1) {
                 receipt.path = Some(state.index.path(&state.document, receipt.at.1));
+            }
+            let above = crate::project::storage::names_above(&state.settings_file);
+            for path in [&mut receipt.path, &mut receipt.from].into_iter().flatten() {
+                path.put_below(&above);
             }
         }
         let restructured = self.stores.iter().any(|store| store.restructured);
@@ -1673,9 +1693,7 @@ impl BatchState<'_> {
             standing[receipt.at.0].push(receipt.at.1);
         }
         let standing = (self.stores.iter().zip(&standing))
-            .map(|(store, rows)| {
-                build_editor_instance_paths_for_indices(&store.document, &store.service, rows)
-            })
+            .map(|(store, rows)| studio_paths(&store.document, &store.settings_file, rows))
             .collect::<Vec<_>>();
         let mut fields = Vec::with_capacity(self.receipts.len());
         let mut items = Vec::with_capacity(self.receipts.len());
@@ -1754,7 +1772,7 @@ impl BatchState<'_> {
     fn studio_prep(&self) -> StudioPrep {
         let mut prep = StudioPrep::default();
         for store in self.stores.iter().filter(|store| store.touched) {
-            prep.add_store(&store.before, &store.document, &store.service);
+            prep.add_store(&store.before, &store.document, &store.settings_file);
         }
         prep
     }
@@ -2105,7 +2123,7 @@ impl StudioPrep {
         &mut self,
         before: &SettingsBytecode,
         after: &SettingsBytecode,
-        service: &str,
+        settings_file: &Path,
     ) {
         fn by_id(document: &SettingsBytecode) -> ahash::AHashMap<&str, usize> {
             document
@@ -2177,7 +2195,7 @@ impl StudioPrep {
             )
             .chain(destroys.iter().copied())
             .collect::<Vec<_>>();
-        let paths = build_editor_instance_paths_for_indices(before, service, &indices);
+        let paths = studio_paths(before, settings_file, &indices);
         let mut slots = HashMap::new();
         for index in indices {
             if let Some(path) = paths.get(&index)
@@ -2192,7 +2210,7 @@ impl StudioPrep {
             .collect::<Vec<_>>();
         let mut new_slots = HashMap::new();
         if !new_rows.is_empty() {
-            let mut paths = build_editor_instance_paths_for_indices(after, service, &new_rows);
+            let mut paths = studio_paths(after, settings_file, &new_rows);
             for row in new_rows {
                 if let Some(path) = paths.remove(&row) {
                     let slot = self.paths.len();
@@ -2387,21 +2405,38 @@ fn with_tags(props: &mut Map<String, Value>, tags: Option<Vec<String>>) -> Resul
     Ok(())
 }
 
-pub(super) fn new_service_document(service: &str) -> SettingsBytecode {
+/// The store at `settings_file` before it holds anything but its root: the
+/// service, or the folder the project maps there, which an init script in it
+/// makes a script.
+pub(super) fn new_store_document(settings_file: &Path, service: &str) -> Result<SettingsBytecode> {
     let mut document = SettingsBytecode {
         version: SETTINGS_BINARY_VERSION,
         instances: Vec::new(),
     };
+    let mapped = !crate::project::storage::names_above(settings_file).is_empty();
     let service = service.trim();
-    if !service.is_empty() {
-        document.instances.push(SettingsBytecodeInstance::new(
-            "editor:0".to_string(),
-            service.to_string(),
-            service.to_string(),
-            None,
-        ));
+    if !service.is_empty() && !mapped {
+        check_service(service)?;
     }
-    document
+    let name = match service {
+        "" => crate::project::storage::store_service_name(settings_file).unwrap_or_default(),
+        name => name.to_string(),
+    };
+    if !name.is_empty() {
+        let folder = crate::project::storage::source_directory(settings_file);
+        let (class, properties) = match (mapped, folder.is_dir()) {
+            (false, _) => (name.clone(), Map::new()),
+            (true, false) => ("Folder".to_string(), Map::new()),
+            (true, true) => {
+                let naming = crate::project::config::cached_script_naming(&folder);
+                crate::rbx::model::source_directory_instance(&folder, &naming, false)?
+            }
+        };
+        let mut root = SettingsBytecodeInstance::new("editor:0".to_string(), name, class, None);
+        root.properties = properties;
+        document.instances.push(root);
+    }
+    Ok(document)
 }
 
 #[cfg(test)]

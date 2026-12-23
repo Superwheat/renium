@@ -12,14 +12,15 @@ use sha2::{Digest, Sha256};
 
 use crate::bytecode::edit::{cframe_of_part, cframe_with_part};
 use crate::editor::paths::infer_source_script;
+use crate::editor::sync::is_lua_source_class;
 use crate::settings::bytecode::{
-    SettingsBytecode, SettingsBytecodeInstance, encode_settings_bytecode, is_reference_object,
-    reindex_reference_indices,
+    SettingsBytecode, SettingsBytecodeInstance, is_reference_object, reindex_reference_indices,
 };
+use crate::settings::equivalence::{reconciliation_maps_equal, reconciliation_values_map_equal};
 use crate::settings::tree::{editor_child_stems, settings_children_by_parent};
 use crate::system::files::{
-    atomic_write_file, create_unique_directory, normalized_child_stem_key, path_extension_is,
-    sanitize_name, service_settings_path, sha256_hex,
+    atomic_write_file, canonical_path, create_unique_directory, normalized_child_stem_key,
+    path_extension_is, sanitize_name, service_settings_path, sha256_hex, unless_gone,
 };
 
 use super::adapter_format::{
@@ -27,26 +28,26 @@ use super::adapter_format::{
     validate_adapter_source,
 };
 use super::model_json::{contains_reference_value, stage_model_json};
-use super::projection_references::normalize_stage_references;
+use super::projection_references::canonicalize_projection_references;
 use super::syncback::{
     is_nested_project_path, projection_instance_path_parts, stabilize_reference_indices,
     stabilize_reference_indices_with_paths, write_file_transaction,
 };
 use super::validation::{validate_nested_project, validate_project};
 use super::{
-    AdapterDirection, AdapterSpec, CachedProjection, CompiledProjection, FilterDirection,
-    FilterRule, FilterScope, LoadedProject, MetadataSidecar, MountOwnership, NESTED_STAGE_STACK,
-    OwnedFilterCandidate, PROJECT_SCHEMA_VERSION, PROJECTION_CACHE, PROJECTION_IDENTITY_STACK,
-    PROJECTION_TRANSFORM_STACK, ProjectMount, ProjectNode, ProjectTarget, ProjectionEntry,
-    ProjectionFieldOwner, ProjectionIdentity, ProjectionInputStamp, ProjectionInputs,
-    ProjectionStage, ProjectionTransform, ScriptExtensionPolicy, SyncRule, absolute_path,
-    active_target_ordinals, cache_script_naming, compile_glob, filter_allows_scope,
-    filter_path_segments, folder_project, load_nested_project, maps_folder_projects,
-    nested_project_name, parse_jsonc_value, path_segments, path_slash, project_script_naming,
-    project_source_roots, project_source_to_staged_relative, project_source_to_staged_relatives,
-    project_tree_nodes, projection_path_key, record_projection_identity,
-    relocate_cached_script_naming, remove_cached_script_naming, remove_empty_stage_parents,
-    resolve_project_write_path, validate_instance_target, with_project_target,
+    AdapterDirection, AdapterSpec, CachedProjection, CompiledProjection, DriftedSource,
+    FilterDirection, FilterRule, FilterScope, LoadedProject, MetadataSidecar, MountOwnership,
+    NESTED_STAGE_STACK, OwnedFilterCandidate, PROJECT_SCHEMA_VERSION, PROJECTION_CACHE,
+    ProjectMount, ProjectNode, ProjectTarget, ProjectionEntry, ProjectionFieldOwner,
+    ProjectionInputStamp, ProjectionInputs, ProjectionStage, ProjectionTransform,
+    ScriptExtensionPolicy, StageRecord, StageRoot, SyncRule, absolute_path, active_target_ordinals,
+    cache_script_naming, compile_glob, filter_allows_scope, filter_path_segments, folder_project,
+    keep_stage_document, load_nested_project, maps_folder_projects, nested_project_name,
+    note_stage, parse_jsonc_value, path_segments, path_slash, project_script_naming,
+    project_source_to_staged_relative, project_source_to_staged_relatives, project_tree_nodes,
+    projection_path_key, record_projection_identity, recording_stage, remove_cached_script_naming,
+    resolve_project_write_path, share_cached_script_naming, take_stage_document,
+    validate_instance_target, with_project_target,
 };
 use crate::system::LockRecover;
 
@@ -144,13 +145,7 @@ fn project_tree_requires_stage(loaded: &LoadedProject) -> bool {
         let direct_source = loaded.root.join(&loaded.project.source_root).join(service);
         node.path.as_deref().is_some_and(|path| {
             absolute_path(&loaded.root.join(path)) != absolute_path(&direct_source)
-        }) || node.id.is_some()
-            || node.class_name.is_some()
-            || !node.properties.is_empty()
-            || !node.attributes.is_empty()
-            || node.tags.is_some()
-            || node.ignore_unknown_instances.is_some()
-            || !node.children.is_empty()
+        }) || node_declares_more_than_a_path(node)
     })
 }
 
@@ -166,14 +161,7 @@ fn source_files_require_stage(loaded: &LoadedProject, source_root: &Path) -> Res
             continue;
         }
         let relative = entry.path().strip_prefix(source_root)?;
-        let mut matched_rule = false;
-        for rule in &loaded.project.sync_rules {
-            if sync_rule_matches(rule, relative)? {
-                matched_rule = true;
-                break;
-            }
-        }
-        if matched_rule
+        if matching_sync_rule(loaded, relative)?.is_some()
             || (!loaded.project.glob_ignore_paths.is_empty()
                 && path_is_ignored(loaded, entry.path())?)
         {
@@ -187,6 +175,17 @@ pub(super) fn fresh_projection_stage(parent: &Path, prefix: &str) -> Result<Path
     create_unique_directory(parent, prefix)
 }
 
+/// A project whose source root is read as it stands.
+fn unstaged_project(loaded: &LoadedProject) -> ProjectionStage {
+    let root = loaded.root.join(&loaded.project.source_root);
+    cache_script_naming(&root, &loaded.project);
+    ProjectionStage {
+        root,
+        copy: None,
+        services: BTreeMap::new(),
+    }
+}
+
 pub fn stage_project(loaded: &LoadedProject) -> Result<ProjectionStage> {
     let _span = crate::app::profile::span("project stage");
     let validating = crate::app::profile::span("project validate");
@@ -196,67 +195,124 @@ pub fn stage_project(loaded: &LoadedProject) -> Result<ProjectionStage> {
     let temporary = project_requires_temporary_stage(loaded)?;
     drop(needed);
     if !temporary {
-        cache_script_naming(
-            &loaded.root.join(&loaded.project.source_root),
-            &loaded.project,
-        );
-        return Ok(ProjectionStage {
-            root: loaded.root.join(&loaded.project.source_root),
-            temporary: false,
-            cleanup: false,
-            transforms: Arc::default(),
-            identities: Arc::default(),
-        });
+        return Ok(unstaged_project(loaded));
     }
+    let copy = StageRoot(fresh_projection_stage(
+        &loaded.root.join(".renium").join("build-staging"),
+        "",
+    )?);
+    let services = stage_services(loaded, &copy.0, staged_services(loaded)?)?;
+    Ok(ProjectionStage::of_copy(copy, services))
+}
 
-    let root = fresh_projection_stage(&loaded.root.join(".renium").join("build-staging"), "")?;
-    PROJECTION_TRANSFORM_STACK.with(|stack| stack.borrow_mut().push(Vec::new()));
-    PROJECTION_IDENTITY_STACK.with(|stack| stack.borrow_mut().push(HashMap::new()));
-    let result = (|| {
-        cache_script_naming(&root, &loaded.project);
-        let source_root = loaded.root.join(&loaded.project.source_root);
-        if source_root.is_dir() || loaded.root.join("instances").is_dir() {
-            stage_source_directory(loaded, &root, &source_root, &root, false, None)?;
+/// The services the project fills, by a folder or a store of their own or by
+/// what it maps into them.
+fn staged_services(loaded: &LoadedProject) -> Result<BTreeSet<String>> {
+    let source_root = absolute_path(&loaded.root.join(&loaded.project.source_root));
+    let mut services = crate::project::storage::service_directories(&source_root)?
+        .iter()
+        .filter_map(|folder| folder.file_name()?.to_str().map(str::to_string))
+        .collect::<BTreeSet<_>>();
+    if source_root.is_dir() {
+        for entry in fs::read_dir(&source_root)? {
+            services.extend(service_of_root_file(loaded, &entry?.path())?);
+        }
+    }
+    services.extend(loaded.project.tree.keys().cloned());
+    for mount in &loaded.project.mounts {
+        services.extend(target_segments(&mount.target)?.into_iter().next());
+    }
+    for adapter in &loaded.project.adapters {
+        if adapter.direction != AdapterDirection::FromProject {
+            services.extend(target_segments(&adapter.target)?.into_iter().next());
+        }
+    }
+    Ok(services)
+}
+
+/// The service a file beside the service folders describes or makes.
+fn service_of_root_file(loaded: &LoadedProject, path: &Path) -> Result<Option<String>> {
+    let Some(name) = path.file_name().filter(|_| path.is_file()).map(Path::new) else {
+        return Ok(None);
+    };
+    if path_is_ignored(loaded, path)? {
+        return Ok(None);
+    }
+    if is_metadata_sidecar(path) {
+        return Ok(metadata_sidecar_target(loaded, name)?.into_iter().next());
+    }
+    match matching_sync_rule(loaded, name)? {
+        Some(rule) if normalize_sync_middleware(&rule.middleware) != "ignore" => {
+            sync_rule_instance_name(rule, name, path).map(Some)
+        }
+        _ => Ok(None),
+    }
+}
+
+pub(super) fn stage_services(
+    loaded: &LoadedProject,
+    stage: &Path,
+    services: BTreeSet<String>,
+) -> Result<BTreeMap<String, Arc<StageRecord>>> {
+    cache_script_naming(stage, &loaded.project);
+    services
+        .into_iter()
+        .map(|service| {
+            let record = stage_service(loaded, stage, &service)
+                .with_context(|| format!("Failed to stage {service}"))?;
+            Ok((service, Arc::new(record)))
+        })
+        .collect()
+}
+
+/// Stages one service. Each store of the project is read once, and the staged
+/// store is changed in memory; a service the project maps nothing into keeps
+/// the bytes of its store.
+fn stage_service(loaded: &LoadedProject, stage: &Path, service: &str) -> Result<StageRecord> {
+    let ((), mut record) = recording_stage(|| {
+        let target = std::slice::from_ref(&service.to_string()).to_vec();
+        let of_service = |target: &ProjectTarget| -> Result<bool> {
+            Ok(target_segments(target)?.first().map(String::as_str) == Some(service))
+        };
+        let source_root = absolute_path(&loaded.root.join(&loaded.project.source_root));
+        let folder = source_root.join(service);
+        let store = crate::project::storage::service_store(&folder);
+        if store.is_file() && crate::project::storage::source_directory(&store) == folder {
+            merge_settings_document_at_target(stage, &target, &store)?;
+        }
+        if source_root.is_dir() {
+            stage_source_directory(loaded, stage, &source_root, &[], false, Some(service))?;
         }
         for mount in &loaded.project.mounts {
-            stage_mount(loaded, &root, mount)?;
-        }
-        for (service, node) in &loaded.project.tree {
-            stage_tree_node(loaded, &root, std::slice::from_ref(service), node)?;
-        }
-        for adapter in &loaded.project.adapters {
-            if adapter.direction != AdapterDirection::FromProject {
-                stage_adapter(loaded, &root, adapter)?;
+            if of_service(&mount.target)? {
+                note_stage(|record| record.composed = true);
+                stage_mount(loaded, stage, mount)?;
             }
         }
-        refresh_stage_settings(&root)?;
-        normalize_stage_references(&root)?;
+        if let Some(node) = loaded.project.tree.get(service) {
+            if node_declares_more_than_a_path(node) {
+                note_stage(|record| record.composed = true);
+            }
+            stage_tree_node(loaded, stage, &target, node)?;
+        }
+        for adapter in &loaded.project.adapters {
+            if adapter.direction != AdapterDirection::FromProject && of_service(&adapter.target)? {
+                note_stage(|record| record.composed = true);
+                stage_adapter(loaded, stage, adapter)?;
+            }
+        }
+        let composed = note_stage(|record| record.composed || !record.documents.is_empty());
+        if composed == Some(true) && stage.join(service).is_dir() {
+            refresh_stage_service_settings(&stage.join(service))?;
+        }
         Ok(())
-    })();
-    let transforms = PROJECTION_TRANSFORM_STACK.with(|stack| {
-        stack
-            .borrow_mut()
-            .pop()
-            .expect("projection transform stack is balanced")
-    });
-    let identities = PROJECTION_IDENTITY_STACK.with(|stack| {
-        stack
-            .borrow_mut()
-            .pop()
-            .expect("projection identity stack is balanced")
-    });
-    if let Err(error) = result {
-        let _ = fs::remove_dir_all(&root);
-        remove_empty_stage_parents(&root);
-        return Err(error);
+    })?;
+    for (settings, mut document) in std::mem::take(&mut record.documents) {
+        record.composed = true;
+        canonicalize_projection_references(&mut document)?;
+        document.write_file(&settings)?;
     }
-    Ok(ProjectionStage {
-        root,
-        temporary: true,
-        cleanup: true,
-        transforms: Arc::new(transforms),
-        identities: Arc::new(identities),
-    })
+    Ok(record)
 }
 
 fn projection_cache_entry(key: &Path) -> super::ProjectionCacheEntry {
@@ -268,6 +324,9 @@ fn projection_cache_entry(key: &Path) -> super::ProjectionCacheEntry {
         .clone()
 }
 
+/// `stage_project` in a copy that is kept for the next call. It follows the
+/// files on disk: the caller names what it is about to use, and what a pull
+/// or an editor rewrote since is refreshed with that.
 pub fn stage_project_cached(
     loaded: &LoadedProject,
     changed_sources: &[PathBuf],
@@ -276,233 +335,157 @@ pub fn stage_project_cached(
     let key = fs::canonicalize(&loaded.path).unwrap_or_else(|_| absolute_path(&loaded.path));
     let entry_lock = projection_cache_entry(&key);
     let mut cache = entry_lock.lock_recover();
-    let reusable = cache
-        .as_ref()
-        .is_some_and(|entry| entry.project_hash == project_hash && entry.root.is_dir());
-    // The caller names what it is about to use, not everything that changed:
-    // a pull or an editor may have rewritten other files since the copy was
-    // staged. Those are refreshed with the named ones.
-    let mut inputs = None;
-    let mut changed = changed_sources.to_vec();
-    if let Some(entry) = cache.as_ref().filter(|_| reusable) {
-        let current = projection_inputs(loaded)?;
-        changed.extend(stale_projection_inputs(loaded, &entry.inputs, &current));
+    let mut kept = cache
+        .take()
+        .filter(|kept| kept.project_hash == project_hash && kept.copy.0.is_dir());
+    if kept.is_none() && !project_requires_temporary_stage(loaded)? {
+        drop(cache);
+        validate_project(loaded)?;
+        return Ok(unstaged_project(loaded));
+    }
+    // Read before the files, so one that changes meanwhile is read again by
+    // the next call.
+    let inputs = projection_inputs(loaded)?;
+    let mut stale = BTreeSet::new();
+    let mut texts = Vec::new();
+    let mut all = kept.is_none();
+    if let Some(kept) = &kept {
+        let (changed, shape_changed) = stale_projection_inputs(loaded, &kept.inputs, &inputs);
+        if shape_changed {
+            validate_project(loaded)?;
+        }
+        let project_file = projection_path_key(&loaded.path);
+        let mut changed = changed
+            .into_iter()
+            .chain(changed_sources.iter().cloned())
+            .filter(|source| projection_path_key(source) != project_file)
+            .collect::<Vec<_>>();
         changed.sort();
         changed.dedup();
-        inputs = Some(current);
-    }
-    let changed_sources = changed.as_slice();
-    let source_shape_changed = reusable
-        && cache.as_ref().is_some_and(|entry| {
-            changed_sources.iter().any(|source| {
-                entry
-                    .source_shape
-                    .get(&projection_path_key(source))
-                    .copied()
-                    != projection_source_kind(source)
-            })
-        });
-    if source_shape_changed {
-        validate_project(loaded)?;
-    }
-    let created = if reusable {
-        false
-    } else {
-        if let Some(previous) = cache.take() {
-            remove_cached_script_naming(&previous.root);
-            let _ = fs::remove_dir_all(previous.root);
-        }
-        let Some(entry) = create_cached_projection(loaded, &key, project_hash.clone())? else {
-            drop(cache);
-            return stage_project(loaded);
-        };
-        *cache = Some(entry);
-        true
-    };
-    let entry = cache
-        .as_mut()
-        .context("Projection cache entry disappeared")?;
-    if created {
-        return Ok(ProjectionStage {
-            root: entry.root.clone(),
-            temporary: true,
-            cleanup: false,
-            transforms: entry.transforms.clone(),
-            identities: entry.identities.clone(),
-        });
-    }
-    let mut services = BTreeSet::new();
-    let mut rebuild_all = false;
-    let staged_root = entry.root.clone();
-    for source in changed_sources {
-        if absolute_path(source) == absolute_path(&loaded.path) {
-            rebuild_all = true;
-            break;
-        }
-        let relatives = project_source_to_staged_relatives(loaded, source)?;
-        if relatives.is_empty() {
-            rebuild_all = true;
-            break;
-        }
-        for relative in relatives {
-            let mut components = relative.components();
-            let Some(Component::Normal(service)) = components.next() else {
-                rebuild_all = true;
-                break;
-            };
-            // A file beside the service folders belongs to no service.
-            if components.next().is_none()
-                && (source.is_file() || staged_root.join(&relative).is_file())
-            {
-                rebuild_all = true;
-                break;
-            }
-            let Some(service) = service.to_str() else {
-                rebuild_all = true;
-                break;
-            };
-            services.insert(service.to_string());
-        }
-        if rebuild_all {
-            break;
-        }
-    }
-    if rebuild_all {
-        let previous = cache.take().context("Projection cache entry disappeared")?;
-        remove_cached_script_naming(&previous.root);
-        let _ = fs::remove_dir_all(previous.root);
-        let Some(entry) = create_cached_projection(loaded, &key, project_hash)? else {
-            drop(cache);
-            return stage_project(loaded);
-        };
-        *cache = Some(entry);
-    }
-    let entry = cache
-        .as_mut()
-        .context("Projection cache entry disappeared")?;
-    if rebuild_all {
-        inputs = None;
-    }
-    if !changed_sources.is_empty()
-        && patch_cached_projection_scripts(loaded, &entry.root, changed_sources)?
-    {
-        if let Some(inputs) = inputs {
-            entry.inputs = inputs;
-        }
-        if source_shape_changed {
-            entry.source_shape = projection_source_shape(loaded)?;
-        }
-        return Ok(ProjectionStage {
-            root: entry.root.clone(),
-            temporary: true,
-            cleanup: false,
-            transforms: entry.transforms.clone(),
-            identities: entry.identities.clone(),
-        });
-    }
-    if !rebuild_all && !services.is_empty() {
-        match rebuild_cached_projection_services(
-            loaded,
-            &entry.root,
-            &services,
-            &entry.transforms,
-            &entry.identities,
-        ) {
-            Ok((transforms, identities)) => {
-                entry.transforms = Arc::new(transforms);
-                entry.identities = Arc::new(identities);
-                if source_shape_changed {
-                    entry.source_shape = projection_source_shape(loaded)?;
+        for source in changed {
+            let relatives = project_source_to_staged_relatives(loaded, &source)?;
+            let text = source.is_file() && path_extension_is(&source, &["lua", "luau"]);
+            for relative in &relatives {
+                let staged = kept.copy.0.join(relative);
+                if text && path_extension_is(relative, &["lua", "luau"]) && staged.is_file() {
+                    texts.push((source.clone(), relative.clone()));
+                    continue;
+                }
+                match (relative.components().next(), relative.components().count()) {
+                    (Some(Component::Normal(service)), 2..) => {
+                        stale.extend(service.to_str().map(str::to_string));
+                    }
+                    (Some(Component::Normal(service)), _)
+                        if !source.is_file() && !staged.is_file() =>
+                    {
+                        stale.extend(service.to_str().map(str::to_string));
+                    }
+                    _ => all = true,
                 }
             }
-            Err(error) => {
-                let root = entry.root.clone();
-                cache.take();
-                remove_cached_script_naming(&root);
-                let _ = fs::remove_dir_all(root);
-                return Err(error);
+            all |= relatives.is_empty();
+        }
+    } else {
+        validate_project(loaded)?;
+    }
+    let present = staged_services(loaded)?;
+    if all {
+        kept = None;
+        stale.clear();
+        texts.clear();
+    }
+    let mut kept = match kept {
+        Some(kept) => kept,
+        None => CachedProjection {
+            copy: Arc::new(StageRoot(fresh_kept_stage()?)),
+            project_hash,
+            inputs: ProjectionInputs::default(),
+            services: BTreeMap::new(),
+        },
+    };
+    stale.extend(
+        (kept.services.keys().filter(|name| !present.contains(*name)))
+            .chain((present.iter()).filter(|name| !kept.services.contains_key(*name)))
+            .cloned(),
+    );
+    if !texts.is_empty() || !stale.is_empty() {
+        kept.leave_to_readers(&stale)?;
+        let mut writes = Vec::with_capacity(texts.len());
+        for (source, relative) in texts {
+            match fs::read(&source) {
+                Ok(bytes) => writes.push((kept.copy.0.join(relative), bytes)),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(error)
+                        .with_context(|| format!("Failed to read {}", source.display()));
+                }
             }
         }
+        write_file_transaction(&writes)?;
+        for service in &stale {
+            kept.services.remove(service);
+            let staged = kept.copy.0.join(service);
+            if staged.exists() {
+                remove_cached_script_naming(&staged);
+                fs::remove_dir_all(&staged)?;
+            }
+        }
+        stale.retain(|service| present.contains(service));
+        kept.services
+            .extend(stage_services(loaded, &kept.copy.0, stale)?);
     }
-    if let Some(inputs) = inputs {
-        entry.inputs = inputs;
-    }
-    Ok(ProjectionStage {
-        root: entry.root.clone(),
-        temporary: true,
-        cleanup: false,
-        transforms: entry.transforms.clone(),
-        identities: entry.identities.clone(),
-    })
+    kept.inputs = inputs;
+    let stage = ProjectionStage {
+        root: kept.copy.0.clone(),
+        copy: Some(kept.copy.clone()),
+        services: kept.services.clone(),
+    };
+    *cache = Some(kept);
+    Ok(stage)
 }
 
-fn patch_cached_projection_scripts(
+/// Writes staged stores as a command changed them, and has the next staging
+/// make their services again from the project's files.
+pub(crate) fn rewrite_staged_stores(
     loaded: &LoadedProject,
-    cache_root: &Path,
-    changed_sources: &[PathBuf],
-) -> Result<bool> {
-    let mut writes = Vec::new();
-    for source in changed_sources {
-        if !source.is_file() || !path_extension_is(source, &["lua", "luau"]) {
-            return Ok(false);
+    stage: &ProjectionStage,
+    stores: BTreeMap<String, Vec<u8>>,
+) -> Result<()> {
+    let key = fs::canonicalize(&loaded.path).unwrap_or_else(|_| absolute_path(&loaded.path));
+    let entry = projection_cache_entry(&key);
+    let mut kept = entry.lock_recover();
+    for (service, bytes) in stores {
+        if let Some(kept) = (kept.as_mut()).filter(|kept| kept.copy.0 == stage.root) {
+            kept.services.remove(&service);
         }
-        let relatives = project_source_to_staged_relatives(loaded, source)?;
-        if relatives.is_empty() {
-            return Ok(false);
-        }
-        let bytes = fs::read(source)?;
-        for relative in relatives {
-            if !path_extension_is(&relative, &["lua", "luau"]) {
-                return Ok(false);
-            }
-            let destination = cache_root.join(relative);
-            if !destination.is_file() {
-                return Ok(false);
-            }
-            writes.push((destination, bytes.clone()));
-        }
+        atomic_write_file(&service_settings_path(&stage.root.join(&service)), &bytes)?;
     }
-    write_file_transaction(&writes)?;
-    Ok(true)
+    Ok(())
 }
 
-fn create_cached_projection(
-    loaded: &LoadedProject,
-    key: &Path,
-    project_hash: String,
-) -> Result<Option<CachedProjection>> {
-    if !project_requires_temporary_stage(loaded)? {
-        return Ok(None);
+fn fresh_kept_stage() -> Result<PathBuf> {
+    let stage = fresh_projection_stage(&env::temp_dir().join("renium-projection-cache"), "")?;
+    Ok(canonical_path(&stage)?)
+}
+
+impl CachedProjection {
+    /// Goes on in a folder of its own where a command still reads this one,
+    /// with all services but those that are staged again anyway.
+    fn leave_to_readers(&mut self, stale: &BTreeSet<String>) -> Result<()> {
+        if Arc::strong_count(&self.copy) == 1 {
+            return Ok(());
+        }
+        let copy = StageRoot(fresh_kept_stage()?);
+        for service in self.services.keys().filter(|name| !stale.contains(*name)) {
+            let staged = self.copy.0.join(service);
+            if staged.is_dir() {
+                copy_directory_tree(&staged, &copy.0.join(service))?;
+            }
+        }
+        share_cached_script_naming(&self.copy.0, &copy.0);
+        self.copy = Arc::new(copy);
+        Ok(())
     }
-    let inputs = projection_inputs(loaded)?;
-    let staged = stage_project(loaded)?;
-    if !staged.is_temporary() {
-        return Ok(None);
-    }
-    let mut digest = Sha256::new();
-    digest.update(key.to_string_lossy().as_bytes());
-    let cache_root = env::temp_dir()
-        .join("renium-projection-cache")
-        .join(format!("{}-{:x}", std::process::id(), digest.finalize()));
-    if cache_root.exists() {
-        fs::remove_dir_all(&cache_root)?;
-    }
-    if let Some(parent) = cache_root.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let staged_root = staged.root().to_path_buf();
-    if fs::rename(&staged_root, &cache_root).is_err() {
-        copy_directory_tree(&staged_root, &cache_root)?;
-    }
-    relocate_cached_script_naming(&staged_root, &cache_root);
-    Ok(Some(CachedProjection {
-        root: cache_root,
-        project_hash,
-        source_shape: projection_source_shape(loaded)?,
-        inputs,
-        transforms: staged.transforms.clone(),
-        identities: staged.identities.clone(),
-    }))
 }
 
 /// The files and folders a staged copy reads. A source that is one file
@@ -595,75 +578,39 @@ fn projection_inputs(loaded: &LoadedProject) -> Result<ProjectionInputs> {
 }
 
 /// Inputs that are not on disk as the staged copy read them: rewritten,
-/// added or removed since.
+/// added or removed since; and whether any was added, removed or replaced by
+/// another kind.
 fn stale_projection_inputs(
     loaded: &LoadedProject,
     staged: &ProjectionInputs,
     current: &ProjectionInputs,
-) -> Vec<PathBuf> {
-    current
-        .stamps
-        .iter()
-        .filter(|(entry, stamp)| staged.stamps.get(*entry) != Some(stamp))
-        .map(|(entry, _)| entry)
-        .chain(
-            staged
-                .stamps
-                .keys()
-                .filter(|entry| !current.stamps.contains_key(*entry)),
-        )
-        .filter_map(|(root, relative)| {
-            let root = current.roots.get(root)?;
-            Some(if relative.as_os_str().is_empty() {
-                root.clone()
-            } else {
-                root.join(relative)
-            })
-        })
-        .filter(|path| !path_is_ignored(loaded, path).unwrap_or(false))
-        .collect()
-}
-
-fn projection_source_kind(path: &Path) -> Option<u8> {
-    let metadata = fs::symlink_metadata(path).ok()?;
-    Some(if metadata.file_type().is_symlink() {
-        3
-    } else if metadata.is_dir() {
-        2
-    } else if metadata.is_file() {
-        1
-    } else {
-        4
-    })
-}
-
-fn projection_source_shape(loaded: &LoadedProject) -> Result<HashMap<String, u8>> {
-    let mut shape = HashMap::new();
-    for root in project_source_roots(loaded)? {
-        if let Some(kind) = projection_source_kind(&root) {
-            shape.insert(projection_path_key(&root), kind);
-        }
-        if !root.is_dir() {
+) -> (Vec<PathBuf>, bool) {
+    use ProjectionInputStamp::File;
+    let mut shape_changed = false;
+    let mut stale = Vec::new();
+    let removed = (staged.stamps.keys()).filter(|entry| !current.stamps.contains_key(*entry));
+    let written = current.stamps.iter().filter_map(|(entry, stamp)| {
+        let previous = staged.stamps.get(entry);
+        (previous != Some(stamp)).then_some((
+            entry,
+            matches!((previous, stamp), (Some(File(..)), File(..))),
+        ))
+    });
+    for ((root, relative), rewritten) in written.chain(removed.map(|entry| (entry, false))) {
+        let Some(root) = current.roots.get(root) else {
             continue;
-        }
-        for entry in walkdir::WalkDir::new(&root)
-            .min_depth(1)
-            .follow_links(false)
-        {
-            let entry = entry?;
-            let kind = if entry.file_type().is_symlink() {
-                3
-            } else if entry.file_type().is_dir() {
-                2
-            } else if entry.file_type().is_file() {
-                1
-            } else {
-                4
-            };
-            shape.insert(projection_path_key(entry.path()), kind);
+        };
+        let path = if relative.as_os_str().is_empty() {
+            root.clone()
+        } else {
+            root.join(relative)
+        };
+        if !path_is_ignored(loaded, &path).unwrap_or(false) {
+            shape_changed |= !rewritten;
+            stale.push(path);
         }
     }
-    Ok(shape)
+    (stale, shape_changed)
 }
 
 pub(super) fn copy_directory_tree(source: &Path, destination: &Path) -> Result<()> {
@@ -684,115 +631,15 @@ pub(super) fn copy_directory_tree(source: &Path, destination: &Path) -> Result<(
     Ok(())
 }
 
-fn rebuild_cached_projection_services(
-    loaded: &LoadedProject,
-    root: &Path,
-    services: &BTreeSet<String>,
-    previous_transforms: &[ProjectionTransform],
-    previous_identities: &HashMap<String, ProjectionIdentity>,
-) -> Result<(
-    Vec<ProjectionTransform>,
-    HashMap<String, ProjectionIdentity>,
-)> {
-    let mut replaced_staged_ids = HashSet::new();
-    for service in services {
-        let destination = root.join(service);
-        let settings = service_settings_path(&destination);
-        if settings.is_file() {
-            replaced_staged_ids.extend(
-                SettingsBytecode::read_file(&settings)?
-                    .instances
-                    .into_iter()
-                    .map(|instance| instance.settings_id),
-            );
-        }
-        if destination.exists() {
-            remove_cached_script_naming(&destination);
-            fs::remove_dir_all(&destination)?;
-        }
-    }
-    PROJECTION_TRANSFORM_STACK.with(|stack| stack.borrow_mut().push(Vec::new()));
-    PROJECTION_IDENTITY_STACK.with(|stack| stack.borrow_mut().push(HashMap::new()));
-    let result = (|| {
-        for service in services {
-            let source = loaded.root.join(&loaded.project.source_root).join(service);
-            if source.is_dir() || service_settings_path(&source).is_file() {
-                stage_source_directory(
-                    loaded,
-                    root,
-                    &source,
-                    &root.join(service),
-                    false,
-                    Some(Path::new(service)),
-                )?;
-            }
-        }
-        for mount in &loaded.project.mounts {
-            let target = target_segments(&mount.target)?;
-            if target
-                .first()
-                .is_some_and(|service| services.contains(service))
-            {
-                stage_mount(loaded, root, mount)?;
-            }
-        }
-        for (service, node) in &loaded.project.tree {
-            if services.contains(service) {
-                stage_tree_node(loaded, root, std::slice::from_ref(service), node)?;
-            }
-        }
-        for adapter in &loaded.project.adapters {
-            if adapter.direction == AdapterDirection::FromProject {
-                continue;
-            }
-            let target = target_segments(&adapter.target)?;
-            if target
-                .first()
-                .is_some_and(|service| services.contains(service))
-            {
-                stage_adapter(loaded, root, adapter)?;
-            }
-        }
-        for service in services {
-            let service_dir = root.join(service);
-            if service_dir.is_dir() {
-                refresh_stage_service_settings(&service_dir)?;
-            }
-        }
-        normalize_stage_references(root)
-    })();
-    let refreshed = PROJECTION_TRANSFORM_STACK.with(|stack| {
-        stack
-            .borrow_mut()
-            .pop()
-            .expect("projection transform stack is balanced")
-    });
-    let refreshed_identities = PROJECTION_IDENTITY_STACK.with(|stack| {
-        stack
-            .borrow_mut()
-            .pop()
-            .expect("projection identity stack is balanced")
-    });
-    result?;
-    let mut transforms = previous_transforms
-        .iter()
-        .filter(|transform| {
-            transform
-                .target
-                .first()
-                .is_none_or(|service| !services.contains(service))
-        })
-        .cloned()
-        .collect::<Vec<_>>();
-    transforms.extend(refreshed);
-    transforms.sort_by(|left, right| left.target.cmp(&right.target));
-    let mut identities = previous_identities
-        .iter()
-        .filter(|(staged_id, _)| !replaced_staged_ids.contains(*staged_id))
-        .map(|(staged_id, identity)| (staged_id.clone(), identity.clone()))
-        .collect::<HashMap<_, _>>();
-    identities.extend(refreshed_identities);
-    Ok((transforms, identities))
+/// Whether a node of the tree says more than which folder fills it.
+fn node_declares_more_than_a_path(node: &ProjectNode) -> bool {
+    node.id.is_some()
+        || node.class_name.is_some()
+        || !node.properties.is_empty()
+        || !node.attributes.is_empty()
+        || node.tags.is_some()
+        || node.ignore_unknown_instances.is_some()
+        || !node.children.is_empty()
 }
 
 fn stage_tree_node(
@@ -805,11 +652,7 @@ fn stage_tree_node(
     if let Some(source) = node.path.as_deref() {
         let source = loaded.root.join(source);
         if crate::project::storage::source_directory_exists(&source) {
-            stage_source_directory(loaded, stage, &source, &target_path, true, None)?;
-            let settings = service_settings_path(&source);
-            if settings.is_file() {
-                merge_settings_document_at_target(stage, target, &settings)?;
-            }
+            stage_source_directory(loaded, stage, &source, target, true, None)?;
         } else if source.is_file() {
             if is_nested_project_path(&source) {
                 let nested = load_nested_project(&source)?;
@@ -902,13 +745,8 @@ fn stage_mount_target(
         return Ok(());
     }
     if directory {
-        let destination = target_fs_path(stage, target);
-        fs::create_dir_all(&destination)?;
-        stage_source_directory(loaded, stage, &source, &destination, true, None)?;
-        let settings = service_settings_path(&source);
-        if settings.is_file() {
-            merge_settings_document_at_target(stage, target, &settings)?;
-        } else {
+        stage_source_directory(loaded, stage, &source, target, true, None)?;
+        if !service_settings_path(&source).is_file() {
             update_stage_instance(
                 stage,
                 target,
@@ -1029,7 +867,7 @@ fn stage_module_data(
     if let Some(parent) = output.parent() {
         fs::create_dir_all(parent)?;
     }
-    atomic_write_file(&output, &bytes)?;
+    fs::write(&output, &bytes)?;
     let source = String::from_utf8(bytes).context("Generated adapter source is not UTF-8")?;
     let properties = Map::from_iter([("Source".to_string(), Value::String(source))]);
     update_stage_instance(
@@ -1044,7 +882,7 @@ fn stage_module_data(
 }
 
 /// What the staged directory of the node at `target` makes it: the script of
-/// an init file, with its text, or a Folder. The service's document can
+/// an init file or a Folder. The service's document can
 /// predate the files staged since it was written, so the directory is asked,
 /// and the node is what a document read from the staged files would hold.
 /// A directory holds only the first sibling of its name.
@@ -1065,12 +903,12 @@ fn staged_directory_instance(
     crate::rbx::model::source_directory_instance(
         &directory,
         &super::cached_script_naming(&directory),
-        true,
+        false,
     )
 }
 
 /// Gives a node of the class its staged directory makes it the directory's
-/// properties (the init script's text) where the node has none of that name.
+/// properties where the node has none of that name.
 fn adopt_directory_properties(
     instance: &mut SettingsBytecodeInstance,
     (class_name, properties): (String, Map<String, Value>),
@@ -1113,14 +951,8 @@ fn update_stage_instance(
     if ordinals.first().copied().unwrap_or(1) != 1 {
         bail!("Projection service roots always have ordinal 1");
     }
-    let service_dir = stage.join(service);
-    fs::create_dir_all(&service_dir)?;
-    let settings_path = service_settings_path(&service_dir);
-    let mut document = if settings_path.is_file() {
-        SettingsBytecode::read_file(&settings_path)?
-    } else {
-        crate::rbx::model::source_only_settings_document(&service_dir, service)?
-    };
+    fs::create_dir_all(stage.join(service))?;
+    let mut document = take_service_document(stage, service)?;
     let mut children_by_parent = settings_children_by_parent(&document);
     let mut parent_index = 0usize;
     for (position, name) in target.iter().enumerate().skip(1) {
@@ -1206,6 +1038,7 @@ fn update_stage_instance(
                 created.class_name.clone_from(&directory.0);
             }
             adopt_directory_properties(&mut created, directory);
+            note_adopted(std::slice::from_ref(&created));
             document.instances.push(created);
             children_by_parent.push(Vec::new());
             children_by_parent[parent_index].push(index);
@@ -1247,7 +1080,30 @@ fn update_stage_instance(
             );
         }
     }
-    document.write_file(&settings_path)
+    keep_stage_document(service_settings_path(&stage.join(service)), document)
+}
+
+/// The document of a staged service, taken for a change; one that no store
+/// gives starts from the service's script files.
+pub(super) fn take_service_document(stage: &Path, service: &str) -> Result<SettingsBytecode> {
+    let service_dir = stage.join(service);
+    if let Some(document) = take_stage_document(&service_settings_path(&service_dir))? {
+        return Ok(document);
+    }
+    let document = crate::rbx::model::source_rows_document(&service_dir, service)?;
+    note_adopted(&document.instances);
+    Ok(document)
+}
+
+/// Notes instances of the staged service that no store of the project holds.
+fn note_adopted(instances: &[SettingsBytecodeInstance]) {
+    note_stage(|record| {
+        (record.adopted).extend(
+            instances
+                .iter()
+                .map(|instance| instance.settings_id.clone()),
+        );
+    });
 }
 
 fn ensure_stage_parent<'a>(stage: &Path, target: &'a [String]) -> Result<&'a [String]> {
@@ -1277,7 +1133,7 @@ fn import_model_at_target(stage: &Path, target: &[String], model: &Path) -> Resu
     let service = &target[0];
     let service_dir = stage.join(service);
     let settings_path = service_settings_path(&service_dir);
-    let mut document = SettingsBytecode::read_file(&settings_path)?;
+    let mut document = take_service_document(stage, service)?;
     let parent_index = find_document_target(&document, parent)?;
     let outcome = crate::rbx::model::import_rbx_model_into_document(
         &mut document,
@@ -1340,8 +1196,8 @@ fn import_model_at_target(stage: &Path, target: &[String], model: &Path) -> Resu
             .with_context(|| format!("Imported script {settings_id} has no source path"))?;
         writes.push((source_path.clone(), bytes));
     }
-    writes.push((settings_path.clone(), encode_settings_bytecode(&document)?));
-    write_file_transaction(&writes)
+    write_file_transaction(&writes)?;
+    keep_stage_document(settings_path, document)
 }
 
 fn merge_settings_mount(stage: &Path, target: &[String], source: &Path) -> Result<()> {
@@ -1349,7 +1205,7 @@ fn merge_settings_mount(stage: &Path, target: &[String], source: &Path) -> Resul
         bail!("Settings mount target must include a service and parent path");
     }
     let parent = ensure_stage_parent(stage, target)?;
-    let mounted = SettingsBytecode::read_file(source)?;
+    let mounted = read_project_store(source)?;
     let roots = mounted
         .instances
         .iter()
@@ -1369,7 +1225,7 @@ fn merge_settings_mount(stage: &Path, target: &[String], source: &Path) -> Resul
     }
     let service = &target[0];
     let settings_path = service_settings_path(&stage.join(service));
-    let mut destination = SettingsBytecode::read_file(&settings_path)?;
+    let mut destination = take_service_document(stage, service)?;
     let parent_index = if roots.len() > 1 {
         find_document_target(&destination, target)?
     } else {
@@ -1413,21 +1269,43 @@ fn merge_settings_mount(stage: &Path, target: &[String], source: &Path) -> Resul
         roots.len() == 1,
         source,
     )?;
-    destination.write_file(&settings_path)
+    keep_stage_document(settings_path, destination)
+}
+
+/// A store of the project, noted with the hash of the bytes it is read from.
+fn read_project_store(source: &Path) -> Result<SettingsBytecode> {
+    let (document, hash) = SettingsBytecode::read_file_hashed(source)?;
+    note_stage(|record| record.stores.insert(source.to_path_buf(), hash));
+    Ok(document)
 }
 
 fn merge_settings_document_at_target(stage: &Path, target: &[String], source: &Path) -> Result<()> {
-    let mounted = SettingsBytecode::read_file(source)?;
+    let staged = service_settings_path(&stage.join(&target[0]));
+    if target.len() == 1
+        && !staged.is_file()
+        && note_stage(|record| record.documents.contains_key(&staged)) == Some(false)
+    {
+        let (bytes, hash) = SettingsBytecode::read_file_bytes(source)?;
+        note_stage(|record| record.stores.insert(source.to_path_buf(), hash));
+        fs::create_dir_all(stage.join(&target[0]))?;
+        return Ok(fs::write(staged, bytes)?);
+    }
+    let mounted = read_project_store(source)?;
     let roots = mounted
         .instances
         .iter()
         .enumerate()
         .filter_map(|(index, instance)| instance.parent_index.is_none().then_some(index))
         .collect::<Vec<_>>();
-    let root_class = roots
+    let mut root_class = roots
         .first()
         .and_then(|index| mounted.instances.get(*index))
         .map_or("Folder", |instance| instance.class_name.as_str());
+    // An init script can have come after the store was written.
+    let folder_class = staged_directory_class(stage, target)?;
+    if folder_class != "Folder" && (root_class == "Folder" || is_lua_source_class(root_class)) {
+        root_class = &folder_class;
+    }
     update_stage_instance(
         stage,
         target,
@@ -1441,7 +1319,7 @@ fn merge_settings_document_at_target(stage: &Path, target: &[String], source: &P
         .first()
         .context("Settings source target must include a service")?;
     let settings_path = service_settings_path(&stage.join(service));
-    let mut destination = SettingsBytecode::read_file(&settings_path)?;
+    let mut destination = take_service_document(stage, service)?;
     let target_index = find_document_target(&destination, target)?;
     let single_root = roots.len() == 1;
     let mut index_map = HashMap::new();
@@ -1451,6 +1329,8 @@ fn merge_settings_document_at_target(stage: &Path, target: &[String], source: &P
         .iter()
         .map(|instance| instance.settings_id.clone())
         .collect::<BTreeSet<_>>();
+    // The children the stage has already, each taken by one instance.
+    let mut held = settings_children_by_parent(&destination);
     for (source_index, source_instance) in mounted.instances.iter().enumerate() {
         let destination_index = if roots.contains(&source_index) && single_root {
             target_index
@@ -1459,33 +1339,21 @@ fn merge_settings_document_at_target(stage: &Path, target: &[String], source: &P
                 .parent_index
                 .and_then(|parent| index_map.get(&parent).copied())
                 .unwrap_or(target_index);
-            let matches = destination
-                .instances
-                .iter()
-                .enumerate()
-                .filter(|(_, instance)| {
-                    instance.parent_index == Some(parent) && instance.name == source_instance.name
-                })
-                .map(|(index, _)| index)
-                .collect::<Vec<_>>();
-            match matches.as_slice() {
-                [index] => *index,
-                [] => {
-                    let index = destination.instances.len();
-                    destination.instances.push(SettingsBytecodeInstance::new(
-                        String::new(),
-                        source_instance.name.clone(),
-                        source_instance.class_name.clone(),
-                        Some(parent),
-                    ));
-                    index
-                }
-                _ => bail!(
-                    "Settings source {} maps to duplicate target '{}'",
-                    source.display(),
-                    source_instance.name
-                ),
-            }
+            let child = held.get_mut(parent).and_then(|children| {
+                let at = children
+                    .iter()
+                    .position(|child| destination.instances[*child].name == source_instance.name)?;
+                Some(children.remove(at))
+            });
+            child.unwrap_or_else(|| {
+                destination.instances.push(SettingsBytecodeInstance::new(
+                    String::new(),
+                    source_instance.name.clone(),
+                    source_instance.class_name.clone(),
+                    Some(parent),
+                ));
+                destination.instances.len() - 1
+            })
         };
         let mut output_id = source_instance.settings_id.clone();
         let current_id = destination.instances[destination_index].settings_id.clone();
@@ -1499,8 +1367,13 @@ fn merge_settings_document_at_target(stage: &Path, target: &[String], source: &P
         used_ids.insert(output_id.clone());
         let output = &mut destination.instances[destination_index];
         output.settings_id.clone_from(&output_id);
-        output.class_name.clone_from(&source_instance.class_name);
-        output.properties.extend(source_instance.properties.clone());
+        let mut properties = source_instance.properties.clone();
+        if destination_index != target_index {
+            output.class_name.clone_from(&source_instance.class_name);
+        } else if source_instance.class_name != root_class {
+            properties.remove("RunContext");
+        }
+        output.properties.extend(properties);
         output.attributes.extend(source_instance.attributes.clone());
         index_map.insert(source_index, destination_index);
         id_map.insert(source_instance.settings_id.clone(), output_id);
@@ -1514,7 +1387,7 @@ fn merge_settings_document_at_target(stage: &Path, target: &[String], source: &P
         single_root,
         source,
     )?;
-    destination.write_file(&settings_path)
+    keep_stage_document(settings_path, destination)
 }
 
 fn remap_mounted_document_references(
@@ -1769,18 +1642,9 @@ fn stage_nested_project_at_target(
             )?;
         }
         if source.is_dir() {
-            stage_source_directory(
-                nested,
-                stage,
-                &source,
-                &target_fs_path(stage, target),
-                false,
-                None,
-            )?;
-            let settings = service_settings_path(&source);
-            if settings.is_file() {
-                merge_settings_document_at_target(stage, target, &settings)?;
-            } else if nested.project.root.class_name.is_none() {
+            stage_source_directory(nested, stage, &source, target, false, None)?;
+            if !service_settings_path(&source).is_file() && nested.project.root.class_name.is_none()
+            {
                 // The root was made a Folder before its files were staged.
                 let directory_class = staged_directory_class(stage, target)?;
                 if directory_class != "Folder" {
@@ -1946,12 +1810,7 @@ pub(super) fn clear_stage_target_children(stage: &Path, target: &[String]) -> Re
     let service = target
         .first()
         .context("Projection target must include a service")?;
-    let service_dir = stage.join(service);
-    let mut settings_path = service_settings_path(&service_dir);
-    if !settings_path.is_file()
-        || find_document_target_optional(&SettingsBytecode::read_file(&settings_path)?, target)?
-            .is_none()
-    {
+    if stage_target_class(stage, target)?.is_none() {
         update_stage_instance(
             stage,
             target,
@@ -1961,9 +1820,9 @@ pub(super) fn clear_stage_target_children(stage: &Path, target: &[String]) -> Re
             &Map::new(),
             None,
         )?;
-        settings_path = service_settings_path(&service_dir);
     }
-    let mut document = SettingsBytecode::read_file(&settings_path)?;
+    let settings_path = service_settings_path(&stage.join(service));
+    let mut document = take_service_document(stage, service)?;
     let target_index = find_document_target(&document, target)?;
     let children = settings_children_by_parent(&document);
     let mut removed = BTreeSet::new();
@@ -1974,7 +1833,7 @@ pub(super) fn clear_stage_target_children(stage: &Path, target: &[String]) -> Re
         }
     }
     if removed.is_empty() {
-        return Ok(());
+        return keep_stage_document(settings_path, document);
     }
     let paths = projection_instance_path_parts(&document);
     let settings_ids = document
@@ -2024,7 +1883,7 @@ pub(super) fn clear_stage_target_children(stage: &Path, target: &[String]) -> Re
         reindex_reference_indices(&mut instance.attributes, &indices_by_id);
     }
     document.instances = instances;
-    document.write_file(&settings_path)
+    keep_stage_document(settings_path, document)
 }
 
 pub(super) fn adapter_target_script_path(
@@ -2125,6 +1984,16 @@ pub(super) fn filter_allows_candidate_pair(
         .map(|baseline| filter_allows_scope(rules, direction, &baseline.borrowed(), scope))
         .transpose()
         .map(|allowed| allowed.unwrap_or(true))
+}
+
+/// The rule for a file of the source tree: of several that match, the last.
+fn matching_sync_rule<'a>(loaded: &'a LoadedProject, path: &Path) -> Result<Option<&'a SyncRule>> {
+    for rule in loaded.project.sync_rules.iter().rev() {
+        if sync_rule_matches(rule, path)? {
+            return Ok(Some(rule));
+        }
+    }
+    Ok(None)
 }
 
 /// The name of the instance a rule makes of the file `source`, whose path
@@ -2257,7 +2126,9 @@ fn contains_metadata_sidecars(root: &Path) -> Result<bool> {
 
 fn walked_for_metadata_sidecars(root: &Path) -> Result<bool> {
     for entry in walkdir::WalkDir::new(root) {
-        let entry = entry?;
+        let Some(entry) = unless_gone(entry.map_err(Into::into))? else {
+            continue;
+        };
         if entry.file_type().is_file() && is_metadata_sidecar(entry.path()) {
             return Ok(true);
         }
@@ -2265,30 +2136,56 @@ fn walked_for_metadata_sidecars(root: &Path) -> Result<bool> {
     Ok(false)
 }
 
+/// Copies one file into the stage; one deleted since its folder was listed is
+/// left out.
+fn copy_source_file(source: &Path, target: &Path) -> Result<()> {
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    unless_gone(fs::copy(source, target))
+        .map(drop)
+        .with_context(|| format!("Failed to read {}", source.display()))
+}
+
+/// The outcome of staging a file that makes or describes an instance; one
+/// deleted since its folder was listed is left out.
+fn staged_unless_gone(source: &Path, staged: Result<()>) -> Result<()> {
+    staged.or_else(|error| if source.exists() { Err(error) } else { Ok(()) })
+}
+
+/// Copies the files of a source folder into the stage as `target`, merges its
+/// store and applies the files that describe instances, whose values count
+/// over those of the store. Of the source root, staged as the stage itself,
+/// only what belongs to `service` is taken.
 fn stage_source_directory(
     loaded: &LoadedProject,
     stage: &Path,
     source: &Path,
-    destination: &Path,
+    target: &[String],
     owns_source: bool,
-    rule_prefix: Option<&Path>,
+    service: Option<&str>,
 ) -> Result<()> {
-    if destination != stage
+    let destination = &target_fs_path(stage, target);
+    let merge_store = || {
+        let store = service_settings_path(source);
+        if target.is_empty() || !store.is_file() {
+            return Ok(());
+        }
+        merge_settings_document_at_target(stage, target, &store)
+    };
+    if !target.is_empty()
         && let Some(nested) = folder_project(loaded, source)?
     {
-        return stage_nested_project_at_target(&nested, stage, &stage_target(stage, destination)?);
+        stage_nested_project_at_target(&nested, stage, target)?;
+        return merge_store();
     }
-    crate::project::storage::copy_stores_to_stage(source, destination, owns_source)?;
-    if !source.is_dir() && destination.is_dir() {
-        return Ok(());
-    }
-    if !source.is_dir() {
-        bail!(
-            "Projection source directory does not exist: {}",
-            source.display()
-        );
+    if !target.is_empty() && !owns_source {
+        crate::project::storage::copy_stores_to_stage(source, destination)?;
     }
     fs::create_dir_all(destination)?;
+    if !source.is_dir() {
+        return merge_store();
+    }
     let source = absolute_path(source);
     let mut transformed = Vec::new();
     let mut sidecars = Vec::new();
@@ -2297,7 +2194,9 @@ fn stage_source_directory(
         .into_iter()
         .filter_entry(unclaimed_entries(loaded, &source, owns_source));
     while let Some(entry) = entries.next() {
-        let entry = entry?;
+        let Some(entry) = unless_gone(entry.map_err(Into::into))? else {
+            continue;
+        };
         let relative = entry.path().strip_prefix(&source)?;
         if relative.as_os_str().is_empty() {
             continue;
@@ -2311,15 +2210,23 @@ fn stage_source_directory(
         if path_is_ignored(loaded, entry.path())? {
             continue;
         }
-        let target = destination.join(relative);
-        if entry.file_type().is_dir() {
-            if destination == stage
-                && entry.depth() == 1
-                && !crate::project::storage::holds_service(entry.path())
-            {
-                entries.skip_current_dir();
+        if target.is_empty() && entry.depth() == 1 {
+            let folder = entry.file_type().is_dir();
+            let taken = if folder {
+                entry.file_name().to_str() == service
+                    && crate::project::storage::holds_service(entry.path())
+            } else {
+                service_of_root_file(loaded, entry.path())?.as_deref() == service
+            };
+            if !taken {
+                if folder {
+                    entries.skip_current_dir();
+                }
                 continue;
             }
+        }
+        let target = destination.join(relative);
+        if entry.file_type().is_dir() {
             let folder = entry
                 .path()
                 .strip_prefix(&loaded.root)
@@ -2349,25 +2256,20 @@ fn stage_source_directory(
             sidecars.push((entry.path().to_path_buf(), target));
             continue;
         }
-        let rule_relative =
-            rule_prefix.map_or_else(|| relative.to_path_buf(), |prefix| prefix.join(relative));
-        let mut rule = None;
-        for candidate in &loaded.project.sync_rules {
-            if sync_rule_matches(candidate, &rule_relative)? {
-                rule = Some(candidate);
-            }
-        }
-        if let Some(rule) = rule {
-            transformed.push((entry.path().to_path_buf(), rule_relative, target, rule));
+        if let Some(rule) = matching_sync_rule(loaded, relative)? {
+            transformed.push((
+                entry.path().to_path_buf(),
+                relative.to_path_buf(),
+                target,
+                rule,
+            ));
             continue;
         }
-        if let Some(parent) = target.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        fs::copy(entry.path(), target)?;
+        copy_source_file(entry.path(), &target)?;
     }
     for (source_file, relative, target, rule) in transformed {
-        stage_sync_rule(loaded, stage, &source_file, &relative, &target, rule)?;
+        let staged = stage_sync_rule(loaded, stage, &source_file, &relative, &target, rule);
+        staged_unless_gone(&source_file, staged)?;
     }
     for (target, nested) in folder_projects {
         stage_nested_project_at_target(&nested, stage, &stage_target(stage, &target)?)?;
@@ -2381,8 +2283,10 @@ fn stage_source_directory(
             refresh_stage_service_settings(&service)?;
         }
     }
+    merge_store()?;
     for (source_file, target) in sidecars {
-        apply_metadata_sidecar(loaded, stage, &source_file, &target)?;
+        let applied = apply_metadata_sidecar(loaded, stage, &source_file, &target);
+        staged_unless_gone(&source_file, applied)?;
     }
     Ok(())
 }
@@ -2423,21 +2327,34 @@ pub fn sources_without_a_service(loaded: &LoadedProject) -> Result<Vec<String>> 
 }
 
 /// Says which sources are not built and how to place them.
-pub fn unbuilt_sources_note(loaded: &LoadedProject) -> Result<Option<String>> {
+pub fn unbuilt_sources_note(
+    loaded: &LoadedProject,
+    stage: &ProjectionStage,
+) -> Result<Option<String>> {
+    let orphans = stage
+        .orphans()
+        .map(|path| path_slash(path.strip_prefix(&loaded.root).unwrap_or(path)))
+        .collect::<Vec<_>>();
+    let orphans = (!orphans.is_empty()).then(|| {
+        format!(
+            "No instance has the name of {}; add it beside the file, or set $className in the file to create one.",
+            orphans.join(", ")
+        )
+    });
     let left = sources_without_a_service(loaded)?;
     let Some(first) = left
         .iter()
         .find(|path| loaded.root.join(path).is_dir())
         .or(left.first())
     else {
-        return Ok(None);
+        return Ok(orphans);
     };
     let name = Path::new(first)
         .file_name()
         .map(|name| name.to_string_lossy())
         .unwrap_or_default();
     let name = name.split('.').next().unwrap_or_default();
-    Ok(Some(format!(
+    let unplaced = format!(
         "Not built, as no service holds them: {}. Move them into a service folder such as {}/ServerScriptService, or map each in the tree of {}: \"tree\": {{ \"ServerScriptService\": {{ \"{name}\": {{ \"$path\": \"{first}\" }} }} }}",
         left.join(", "),
         path_slash(&loaded.project.source_root),
@@ -2446,7 +2363,14 @@ pub fn unbuilt_sources_note(loaded: &LoadedProject) -> Result<Option<String>> {
             .file_name()
             .unwrap_or_default()
             .to_string_lossy(),
-    )))
+    );
+    Ok(Some(
+        orphans
+            .into_iter()
+            .chain([unplaced])
+            .collect::<Vec<_>>()
+            .join(" "),
+    ))
 }
 
 /// The error of a build that finds no service.
@@ -2517,6 +2441,16 @@ fn stage_target(stage: &Path, path: &Path) -> Result<Vec<String>> {
     Ok(path_segments(relative))
 }
 
+/// Whether the project fills `service` from more than its own folder.
+#[cfg(any(windows, target_os = "macos"))]
+pub(crate) fn maps_into_service(loaded: &LoadedProject, service: &str) -> bool {
+    let project = &loaded.project;
+    project.tree.contains_key(service)
+        || (project.mounts.iter().map(|mount| &mount.target))
+            .chain(project.adapters.iter().map(|adapter| &adapter.target))
+            .any(|target| (target.segments().first()).is_some_and(|name| name == service))
+}
+
 pub(crate) fn projection_source_owner_paths(loaded: &LoadedProject) -> Vec<PathBuf> {
     let mut paths = project_tree_nodes(&loaded.project.tree)
         .into_iter()
@@ -2572,27 +2506,23 @@ fn stage_sync_rule(
         "clientscript" => Some("LocalScript"),
         _ => None,
     };
-    PROJECTION_TRANSFORM_STACK.with(|stack| -> Result<()> {
-        if let Some(transforms) = stack.borrow_mut().last_mut() {
-            if let Some(existing) = transforms
-                .iter()
-                .find(|transform| transform.target == target)
-            {
-                bail!(
-                    "Sync-rule sources '{}' and '{}' both map to '{}'",
-                    existing.source.display(),
-                    source.display(),
-                    target.join(".")
-                );
-            }
-            transforms.push(ProjectionTransform {
-                target: target.clone(),
-                source: source.to_path_buf(),
-                script_class_name,
-            });
+    note_stage(|record| {
+        if let Some(existing) = (record.transforms.iter()).find(|made| made.target == target) {
+            bail!(
+                "Sync-rule sources '{}' and '{}' both map to '{}'",
+                existing.source.display(),
+                source.display(),
+                target.join(".")
+            );
         }
+        record.transforms.push(ProjectionTransform {
+            target: target.clone(),
+            source: source.to_path_buf(),
+            script_class_name,
+        });
         Ok(())
-    })?;
+    })
+    .transpose()?;
     match middleware.as_str() {
         "modulescript" | "serverscript" | "clientscript" | "pluginscript" => {
             let source_text = fs::read_to_string(source)
@@ -2631,6 +2561,12 @@ fn stage_sync_rule(
     }
 }
 
+/// A file of the project, or of the copy a push or pull made of it, as the
+/// project names it.
+fn named_in_project(loaded: &LoadedProject, file: &Path) -> String {
+    path_slash(file.strip_prefix(&loaded.root).unwrap_or(file))
+}
+
 fn apply_metadata_sidecar(
     loaded: &LoadedProject,
     stage: &Path,
@@ -2654,16 +2590,23 @@ fn apply_metadata_sidecar(
         bail!("{} doesn't identify a Studio instance", source.display());
     }
     let existing_class = stage_target_class(stage, &target)?;
-    let class_name = metadata
-        .class_name
-        .as_deref()
-        .or(existing_class.as_deref())
-        .with_context(|| {
-            format!(
-                "{} has no matching instance; set $className to create one",
-                source.display()
-            )
-        })?;
+    let class_name = metadata.class_name.as_deref();
+    let Some(class_name) = class_name.or(existing_class.as_deref()) else {
+        note_stage(|record| record.orphans.push(source.to_path_buf()));
+        return Ok(());
+    };
+    note_stage(|record| {
+        record.sidecars.push(ProjectionFieldOwner {
+            target: target.clone(),
+            source: named_in_project(loaded, source),
+            sidecar: Some(source.to_path_buf()),
+            class_name: metadata.class_name.is_some(),
+            settings_id: metadata.id.is_some(),
+            properties: stored_property_names(&metadata.properties),
+            attributes: metadata.attributes.keys().cloned().collect(),
+            tags: metadata.tags.is_some(),
+        });
+    });
     let properties = normalize_property_map(Some(class_name), &metadata.properties)
         .with_context(|| format!("Invalid properties in {}", source.display()))?;
     let attributes = normalize_property_map(None, &metadata.attributes)
@@ -2722,8 +2665,11 @@ pub(super) fn metadata_sidecar_target(
 fn metadata_sidecar_ignore_unknown_targets(loaded: &LoadedProject) -> Result<Vec<Vec<String>>> {
     let mut targets = BTreeSet::new();
     for source in metadata_sidecar_files(loaded)? {
-        let text = fs::read_to_string(&source)
-            .with_context(|| format!("{} is not UTF-8", source.display()))?;
+        let Some(text) = unless_gone(fs::read_to_string(&source))
+            .with_context(|| format!("{} is not UTF-8", source.display()))?
+        else {
+            continue;
+        };
         let metadata: MetadataSidecar = serde_json::from_value(parse_jsonc_value(&text)?)
             .with_context(|| format!("Invalid metadata sidecar {}", source.display()))?;
         if metadata.ignore_unknown_instances != Some(true) {
@@ -2903,7 +2849,9 @@ fn metadata_sidecar_files(loaded: &LoadedProject) -> Result<Vec<PathBuf>> {
             continue;
         }
         for entry in walkdir::WalkDir::new(root) {
-            let entry = entry?;
+            let Some(entry) = unless_gone(entry.map_err(Into::into))? else {
+                continue;
+            };
             if entry.file_type().is_file() && is_metadata_sidecar(entry.path()) {
                 files.insert(absolute_path(entry.path()));
             }
@@ -2912,9 +2860,11 @@ fn metadata_sidecar_files(loaded: &LoadedProject) -> Result<Vec<PathBuf>> {
     Ok(files.into_iter().collect())
 }
 
-pub(super) fn projection_field_owners_with_root(
+/// What the project file and those nested in it give of the instances they
+/// name, and what the sidecars staged with `stage` do.
+pub(super) fn projection_field_owners(
     loaded: &LoadedProject,
-    include_root: bool,
+    stage: &ProjectionStage,
 ) -> Result<Vec<ProjectionFieldOwner>> {
     fn collect(
         loaded: &LoadedProject,
@@ -2939,7 +2889,8 @@ pub(super) fn projection_field_owners_with_root(
         {
             owners.push(ProjectionFieldOwner {
                 target: prefix.to_vec(),
-                source: format!("{} root", loaded.path.display()),
+                source: format!("{} root", named_in_project(loaded, &loaded.path)),
+                sidecar: None,
                 class_name: root.class_name.is_some(),
                 settings_id: root.id.is_some(),
                 properties: stored_property_names(&root.properties),
@@ -2953,19 +2904,18 @@ pub(super) fn projection_field_owners_with_root(
             prefixed.extend(target.iter().cloned());
             owners.push(ProjectionFieldOwner {
                 target: prefixed,
-                source: format!("{} tree '{}'", loaded.path.display(), target.join(".")),
+                source: format!(
+                    "{} tree '{}'",
+                    named_in_project(loaded, &loaded.path),
+                    target.join(".")
+                ),
+                sidecar: None,
                 class_name: node.class_name.is_some(),
                 settings_id: node.id.is_some(),
                 properties: stored_property_names(&node.properties),
                 attributes: node.attributes.keys().cloned().collect(),
                 tags: node.tags.is_some(),
             });
-        }
-        for mut owner in metadata_sidecar_field_owners(loaded)? {
-            let mut prefixed = prefix.to_vec();
-            prefixed.append(&mut owner.target);
-            owner.target = prefixed;
-            owners.push(owner);
         }
         let mut nested = Vec::new();
         for (target, node) in tree_nodes {
@@ -3001,8 +2951,8 @@ pub(super) fn projection_field_owners_with_root(
         Ok(())
     }
 
-    let mut owners = Vec::new();
-    collect(loaded, &[], include_root, &mut BTreeSet::new(), &mut owners)?;
+    let mut owners = stage.sidecars().cloned().collect();
+    collect(loaded, &[], false, &mut BTreeSet::new(), &mut owners)?;
     owners.sort_by(|left, right| {
         left.target
             .cmp(&right.target)
@@ -3011,49 +2961,17 @@ pub(super) fn projection_field_owners_with_root(
     Ok(owners)
 }
 
-fn projection_field_owners(loaded: &LoadedProject) -> Result<Vec<ProjectionFieldOwner>> {
-    projection_field_owners_with_root(loaded, false)
-}
-
-fn metadata_sidecar_field_owners(loaded: &LoadedProject) -> Result<Vec<ProjectionFieldOwner>> {
-    let mut owners = Vec::new();
-    for source in metadata_sidecar_files(loaded)? {
-        let text = fs::read_to_string(&source)
-            .with_context(|| format!("{} is not UTF-8", source.display()))?;
-        let metadata: MetadataSidecar = serde_json::from_value(parse_jsonc_value(&text)?)
-            .with_context(|| format!("Invalid metadata sidecar {}", source.display()))?;
-        let Some(staged_relative) = project_source_to_staged_relative(loaded, &source)? else {
-            continue;
-        };
-        owners.push(ProjectionFieldOwner {
-            target: metadata_sidecar_target(loaded, &staged_relative)?,
-            source: source.display().to_string(),
-            class_name: metadata.class_name.is_some(),
-            settings_id: metadata.id.is_some(),
-            properties: stored_property_names(&metadata.properties),
-            attributes: metadata.attributes.keys().cloned().collect(),
-            tags: metadata.tags.is_some(),
-        });
-    }
-    Ok(owners)
-}
-
-pub fn project_target_is_declarative(loaded: &LoadedProject, target: &[String]) -> Result<bool> {
-    Ok(projection_field_owners(loaded)?
-        .iter()
-        .any(|owner| owner.target == target))
-}
-
-/// `project_target_is_declarative` of a project staged as `stage`. A project
-/// that needed no temporary stage has no metadata sidecar, mount, adapter or
-/// nested project, so only a node of its tree names a target.
+/// Whether the files of a project staged as `stage` describe the instance at
+/// `target`. A project that needed no temporary stage has no metadata sidecar,
+/// mount, adapter or nested project, so only a node of its tree names one.
 pub fn staged_target_is_declarative(
     loaded: &LoadedProject,
     stage: &ProjectionStage,
     target: &[String],
 ) -> Result<bool> {
     if stage.is_temporary() {
-        return project_target_is_declarative(loaded, target);
+        let mut owners = projection_field_owners(loaded, stage)?.into_iter();
+        return Ok(owners.any(|owner| owner.target == target));
     }
     Ok(project_tree_nodes(&loaded.project.tree)
         .iter()
@@ -3094,109 +3012,136 @@ pub fn project_structural_store(loaded: &LoadedProject, target: &[String]) -> Re
     Ok(settings)
 }
 
-fn canonical_owned_value(value: Option<&Value>, document: &SettingsBytecode) -> Option<Value> {
-    let mut record = Map::new();
-    if let Some(value) = value {
-        record.insert("value".to_string(), value.clone());
+/// The one value of `values` a file owns, alone in a record.
+fn canonical_owned_value(
+    name: &str,
+    values: &Map<String, Value>,
+    document: &SettingsBytecode,
+) -> Map<String, Value> {
+    let value = values.get(name).cloned();
+    let mut record = Map::from_iter(value.map(|value| (name.to_string(), value)));
+    if record.values().any(contains_reference_value) {
+        stabilize_reference_indices(&mut record, &document.instances);
     }
-    stabilize_reference_indices(&mut record, &document.instances);
-    record.remove("value")
+    record
 }
 
-pub(super) fn validate_projection_field_ownership(
+/// The metadata sidecars that describe instances otherwise than `documents`
+/// hold them. Such a difference in the project file is an error.
+pub(super) fn drifted_sidecars(
     loaded: &LoadedProject,
+    baseline: &ProjectionStage,
+    documents: &HashMap<String, SettingsBytecode>,
+    baseline_documents: &HashMap<String, SettingsBytecode>,
+) -> Result<Vec<DriftedSource>> {
+    let mut drifted = Vec::new();
+    for owner in projection_field_owners(loaded, baseline)? {
+        let Err(error) = owned_fields_hold(&owner, documents, baseline_documents) else {
+            continue;
+        };
+        let Some(path) = owner.sidecar else {
+            return Err(error);
+        };
+        drifted.push(DriftedSource { path, error });
+    }
+    Ok(drifted)
+}
+
+fn owned_fields_hold(
+    owner: &ProjectionFieldOwner,
     documents: &HashMap<String, SettingsBytecode>,
     baseline_documents: &HashMap<String, SettingsBytecode>,
 ) -> Result<()> {
-    for owner in projection_field_owners(loaded)? {
-        let service = owner
-            .target
-            .first()
-            .with_context(|| format!("{} has an empty projected target", owner.source))?;
-        let imported = documents
-            .get(service)
-            .with_context(|| format!("Studio removed declared service '{service}'"))?;
-        let baseline = baseline_documents
-            .get(service)
-            .with_context(|| format!("Baseline is missing declared service '{service}'"))?;
-        let baseline_index = find_document_target(baseline, &owner.target).with_context(|| {
-            format!(
-                "{} does not resolve to '{}'",
-                owner.source,
-                owner.target.join(".")
-            )
-        })?;
-        let imported_index = find_document_target(imported, &owner.target).map_err(|_| {
-            let baseline_id = &baseline.instances[baseline_index].settings_id;
-            if let Some(instance) = imported
-                .instances
-                .iter()
-                .find(|instance| &instance.settings_id == baseline_id)
-            {
-                anyhow::anyhow!(
-                    "Studio renamed config-owned instance '{}' to '{}'; rename it in {} instead",
-                    owner.target.join("."),
-                    instance.name,
-                    owner.source
-                )
-            } else {
-                anyhow::anyhow!(
-                    "Studio removed config-owned instance '{}'; edit {} instead",
-                    owner.target.join("."),
-                    owner.source
-                )
-            }
-        })?;
-        let original = &baseline.instances[baseline_index];
-        let changed = &imported.instances[imported_index];
-        if owner.class_name && changed.class_name != original.class_name {
-            bail!(
-                "Studio changed config-owned ClassName on '{}'; edit {} instead",
-                owner.target.join("."),
-                owner.source
-            );
-        }
-        if owner.settings_id && changed.settings_id != original.settings_id {
-            bail!(
-                "Studio changed config-owned id on '{}'; edit {} instead",
-                owner.target.join("."),
-                owner.source
-            );
-        }
-        for property in &owner.properties {
-            if canonical_owned_value(changed.properties.get(property), imported)
-                != canonical_owned_value(original.properties.get(property), baseline)
-            {
-                bail!(
-                    "Studio changed config-owned property '{}.{}'; edit {} instead",
-                    owner.target.join("."),
-                    property,
-                    owner.source
-                );
-            }
-        }
-        for attribute in &owner.attributes {
-            if canonical_owned_value(changed.attributes.get(attribute), imported)
-                != canonical_owned_value(original.attributes.get(attribute), baseline)
-            {
-                bail!(
-                    "Studio changed config-owned attribute '{}.{}'; edit {} instead",
-                    owner.target.join("."),
-                    attribute,
-                    owner.source
-                );
-            }
-        }
-        if owner.tags
-            && canonical_owned_value(changed.properties.get("Tags"), imported)
-                != canonical_owned_value(original.properties.get("Tags"), baseline)
+    let service = owner
+        .target
+        .first()
+        .with_context(|| format!("{} has an empty projected target", owner.source))?;
+    let imported = documents
+        .get(service)
+        .with_context(|| format!("Studio removed declared service '{service}'"))?;
+    let baseline = baseline_documents
+        .get(service)
+        .with_context(|| format!("Baseline is missing declared service '{service}'"))?;
+    let baseline_index = find_document_target(baseline, &owner.target).with_context(|| {
+        format!(
+            "{} does not resolve to '{}'",
+            owner.source,
+            owner.target.join(".")
+        )
+    })?;
+    let imported_index = find_document_target(imported, &owner.target).map_err(|_| {
+        let baseline_id = &baseline.instances[baseline_index].settings_id;
+        if let Some(instance) = imported
+            .instances
+            .iter()
+            .find(|instance| &instance.settings_id == baseline_id)
         {
-            bail!(
-                "Studio changed config-owned tags on '{}'; edit {} instead",
+            anyhow::anyhow!(
+                "Studio renamed config-owned instance '{}' to '{}'; rename it in {} instead",
                 owner.target.join("."),
+                instance.name,
+                owner.source
+            )
+        } else {
+            anyhow::anyhow!(
+                "Studio removed config-owned instance '{}'; edit {} instead",
+                owner.target.join("."),
+                owner.source
+            )
+        }
+    })?;
+    let original = &baseline.instances[baseline_index];
+    let changed = &imported.instances[imported_index];
+    if owner.class_name && changed.class_name != original.class_name {
+        bail!(
+            "Studio changed config-owned ClassName on '{}'; edit {} instead",
+            owner.target.join("."),
+            owner.source
+        );
+    }
+    if owner.settings_id && changed.settings_id != original.settings_id {
+        bail!(
+            "Studio changed config-owned id on '{}'; edit {} instead",
+            owner.target.join("."),
+            owner.source
+        );
+    }
+    let property_holds = |name: &str| {
+        reconciliation_maps_equal(
+            &original.class_name,
+            &canonical_owned_value(name, &changed.properties, imported),
+            &canonical_owned_value(name, &original.properties, baseline),
+        )
+    };
+    for property in &owner.properties {
+        if !property_holds(property) {
+            bail!(
+                "Studio changed config-owned property '{}.{}'; edit {} instead",
+                owner.target.join("."),
+                property,
                 owner.source
             );
         }
+    }
+    for attribute in &owner.attributes {
+        if !reconciliation_values_map_equal(
+            &canonical_owned_value(attribute, &changed.attributes, imported),
+            &canonical_owned_value(attribute, &original.attributes, baseline),
+        ) {
+            bail!(
+                "Studio changed config-owned attribute '{}.{}'; edit {} instead",
+                owner.target.join("."),
+                attribute,
+                owner.source
+            );
+        }
+    }
+    if owner.tags && !property_holds("Tags") {
+        bail!(
+            "Studio changed config-owned tags on '{}'; edit {} instead",
+            owner.target.join("."),
+            owner.source
+        );
     }
     Ok(())
 }
@@ -3223,9 +3168,7 @@ pub(super) fn normalize_property_map(
             && name == "Disabled"
             && let Some(disabled) = value.as_bool()
         {
-            if disabled {
-                normalized.insert("Enabled".to_string(), Value::Bool(false));
-            }
+            normalized.insert("Enabled".to_string(), Value::Bool(!disabled));
             continue;
         }
         let value = if contains_reference_value(value) {
@@ -3246,18 +3189,14 @@ fn stage_target_class(stage: &Path, target: &[String]) -> Result<Option<String>>
     let Some(service) = target.first() else {
         return Ok(None);
     };
-    let service_dir = stage.join(service);
-    if !service_dir.is_dir() {
+    if !stage.join(service).is_dir() {
         return Ok(None);
     }
-    let settings_path = service_settings_path(&service_dir);
-    let document = if settings_path.is_file() {
-        SettingsBytecode::read_file(&settings_path)?
-    } else {
-        crate::rbx::model::source_only_settings_document(&service_dir, service)?
-    };
-    Ok(find_document_target_optional(&document, target)?
-        .map(|index| document.instances[index].class_name.clone()))
+    let document = take_service_document(stage, service)?;
+    let class_name = find_document_target_optional(&document, target)?
+        .map(|index| document.instances[index].class_name.clone());
+    keep_stage_document(service_settings_path(&stage.join(service)), document)?;
+    Ok(class_name)
 }
 
 fn override_stage_identity(
@@ -3272,18 +3211,13 @@ fn override_stage_identity(
     let service = target
         .first()
         .context("Projection target must include a service")?;
-    let service_dir = stage.join(service);
-    if !service_dir.is_dir() {
+    if !stage.join(service).is_dir() {
         return Ok(());
     }
-    let settings_path = service_settings_path(&service_dir);
-    let mut document = if settings_path.is_file() {
-        SettingsBytecode::read_file(&settings_path)?
-    } else {
-        crate::rbx::model::source_only_settings_document(&service_dir, service)?
-    };
+    let settings_path = service_settings_path(&stage.join(service));
+    let mut document = take_service_document(stage, service)?;
     let Some(index) = find_document_target_optional(&document, target)? else {
-        return Ok(());
+        return keep_stage_document(settings_path, document);
     };
     if let Some(settings_id) = settings_id {
         if document
@@ -3299,37 +3233,25 @@ fn override_stage_identity(
     if let Some(class_name) = class_name {
         document.instances[index].class_name = class_name.to_string();
     }
-    document.write_file(&settings_path)
+    keep_stage_document(settings_path, document)
 }
 
-pub(super) fn refresh_stage_settings(stage: &Path) -> Result<()> {
-    let mut service_dirs = Vec::new();
-    for entry in fs::read_dir(stage)? {
-        let entry = entry?;
-        if entry.file_type()?.is_dir() {
-            service_dirs.push(entry.path());
-        }
-    }
-    service_dirs.sort();
-    for service_dir in service_dirs {
-        refresh_stage_service_settings(&service_dir)?;
-    }
-    Ok(())
-}
-
-fn refresh_stage_service_settings(service_dir: &Path) -> Result<()> {
+/// Gives a staged service rows for the script files no store holds.
+pub(super) fn refresh_stage_service_settings(service_dir: &Path) -> Result<()> {
     let service = service_dir
         .file_name()
         .and_then(OsStr::to_str)
         .context("Projection service name is not UTF-8")?;
-    let generated = crate::rbx::model::source_only_settings_document(service_dir, service)?;
+    let generated = crate::rbx::model::source_rows_document(service_dir, service)?;
     let settings_path = service_settings_path(service_dir);
-    if !settings_path.is_file() {
-        return generated.write_file(&settings_path);
-    }
-    let mut document = SettingsBytecode::read_file(&settings_path)?;
+    let mut document = take_stage_document(&settings_path)?.unwrap_or(SettingsBytecode {
+        version: generated.version,
+        instances: Vec::new(),
+    });
+    let held = document.instances.len();
     merge_source_only_document(&mut document, &generated)?;
-    document.write_file(&settings_path)
+    note_adopted(&document.instances[held..]);
+    keep_stage_document(settings_path, document)
 }
 
 fn merge_source_only_document(

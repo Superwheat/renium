@@ -2092,7 +2092,7 @@ fn pushed_edit(edit: impl Fn(&mut SettingsBytecode)) -> (Value, mlua::Lua, Setti
     edit(&mut after);
     crate::settings::instance::order_reparented_instances_last(&mut after, &before);
     let mut prep = crate::bytecode::add_batch::StudioPrep::default();
-    prep.add_store(&before, &after, "Workspace");
+    prep.add_store(&before, &after, Path::new("Workspace.renium"));
     let place = mock_place();
     (run_in(&place, &prep.luau()), place, after)
 }
@@ -2955,7 +2955,7 @@ fn removal_keeps(
         .iter()
         .map(|&index| paths[index].clone().unwrap())
         .collect::<Vec<_>>();
-    let kept = kept_instance_moves(&before, &after, "Workspace");
+    let kept = kept_instance_moves(&before, &after, Path::new("Workspace.renium"));
     let place = mock_place();
     place.load(setup).exec().unwrap();
     let outcome = run_in(&place, &destroy_luau(&removed, Some(&kept)));

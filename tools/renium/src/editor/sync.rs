@@ -2077,7 +2077,6 @@ pub(crate) fn push_editor_changes_with_warm_bridge_guarded(
             projection: projection.as_ref(),
             prepared_binary_import: None,
             guard,
-            validate_project: None,
             finalize_settings: None,
         },
     )
@@ -2194,18 +2193,16 @@ fn validate_source_verification_selection(
     Ok(())
 }
 
-pub(crate) fn push_reconciled_editor_changes_with_warm_bridge<F, G, H>(
+pub(crate) fn push_reconciled_editor_changes_with_warm_bridge<F, H>(
     args: PushEditorChangesArgs,
     bridge: &BridgeServer,
     guard: Option<&StudioChangeGuard>,
     mut prepared_documents: PreparedEditorDocuments,
     amend: F,
     mut finalize_settings: H,
-    validate_project: G,
 ) -> Result<serde_json::Map<String, Value>>
 where
     F: FnOnce(&mut EditorChangeSet) -> Result<()>,
-    G: Fn() -> Result<()> + Sync,
     H: FnMut(&mut EditorChangeSet) -> Result<()>,
 {
     let started = Instant::now();
@@ -2238,7 +2235,6 @@ where
             projection: projection.as_ref(),
             prepared_binary_import: None,
             guard,
-            validate_project: Some(&validate_project),
             finalize_settings: Some(&mut finalize_settings),
         },
     )
@@ -2288,24 +2284,28 @@ pub(crate) fn native_editor_full_push_eligible(args: &PushEditorChangesArgs) -> 
     project_pushes_stores_as_held(args)
 }
 
-/// Whether a push takes every instance of a store as the files hold it: the
-/// project keeps no instances Studio alone knows, needs no temporary stage,
-/// enforces no linked package and filters nothing on the way to Studio.
-pub(crate) fn project_pushes_stores_as_held(args: &PushEditorChangesArgs) -> Result<bool> {
-    if let Some(project) = config::try_load_project(None, Some(&args.project.project_root))?
-        && (project
-            .project
-            .root
-            .ignore_unknown_instances
-            .unwrap_or(false)
-            || config::project_requires_temporary_stage(&project)?)
+/// Whether the files of a push Studio took say what Studio holds: the project
+/// keeps no instances Studio alone knows, has no adapter and filters nothing
+/// on the way to Studio.
+pub(crate) fn project_files_say_all(args: &PushEditorChangesArgs) -> Result<bool> {
+    if let Some(loaded) = config::try_load_project(None, Some(&args.project.project_root))?
+        && (loaded.project.root.ignore_unknown_instances == Some(true)
+            || !loaded.project.adapters.is_empty())
     {
         return Ok(false);
     }
-    if files_to_studio_filter_rules(&args.project.project_root)?.is_some() {
+    Ok(files_to_studio_filter_rules(&args.project.project_root)?.is_none())
+}
+
+/// Whether a push takes every instance of a store as the files hold it: the
+/// files say all (`project_files_say_all`) and need no temporary stage.
+pub(crate) fn project_pushes_stores_as_held(args: &PushEditorChangesArgs) -> Result<bool> {
+    if let Some(loaded) = config::try_load_project(None, Some(&args.project.project_root))?
+        && config::project_requires_temporary_stage(&loaded)?
+    {
         return Ok(false);
     }
-    Ok(true)
+    project_files_say_all(args)
 }
 
 pub(super) fn collect_project_editor_changes(
@@ -2581,7 +2581,12 @@ fn collect_project_editor_changes_with_documents(
     changed_sources.sort();
     changed_sources.dedup();
     let phase_started = Instant::now();
-    let projection = config::stage_project_cached(&loaded, &changed_sources)?;
+    // A planned push reads a copy of the project that no other push sees.
+    let projection = if args.link_project_root.is_some() {
+        config::stage_project(&loaded)?
+    } else {
+        config::stage_project_cached(&loaded, &changed_sources)?
+    };
     log_editor_collection_timing("projection", phase_started);
     if !projection.is_temporary() {
         let (project_root, src_root) = editor_project_roots(args)?;
@@ -2606,7 +2611,10 @@ fn collect_project_editor_changes_with_documents(
         // A store named in the push carries its whole service, and with it
         // every folder and file of that service named beside it.
         let mut whole_services = HashSet::new();
-        for changed_path in &changed_paths {
+        // A planned push names what differs, and a store with the instances
+        // it sends of it.
+        let planned = args.link_project_root.is_some();
+        for changed_path in changed_paths.iter().filter(|_| !planned) {
             if changed_path.extension().is_some_and(|ext| ext == "renium") {
                 let absolute = absolutize_under(&loaded.root, changed_path);
                 whole_services.extend(
@@ -2633,11 +2641,10 @@ fn collect_project_editor_changes_with_documents(
                 config::project_source_to_staged_paths(&loaded, &absolute, projection.root())?;
             let produced = if source_file || folders.cover(&absolute) {
                 Some(NamedFileInstances::default())
-            } else if args.link_project_root.is_some() {
-                // A planned push names exactly what it compared.
-                None
             } else {
+                let store = absolute.extension().is_some_and(|ext| ext == "renium");
                 named_file_instances(&loaded, &projection, &absolute, &whole_services)?
+                    .or_else(|| (planned && !store).then(NamedFileInstances::default))
             };
             if let Some(produced) = produced {
                 mapped.retain(|path| {
@@ -2684,24 +2691,43 @@ fn collect_project_editor_changes_with_documents(
                 .iter()
                 .map(|path| path_key(&canonical_editor_changed_path(&project_root, path)))
                 .collect(),
+            adopted: projection.adopted(),
             ..PreparedEditorDocuments::default()
         },
     )?;
-    // Projection also creates identities for new source files. Publish their
-    // metadata through the ordinary guarded settings transaction, so later
-    // edits/deletions resolve the same instances without requiring a pull.
-    // Keep writes to the temporary projection out of the authored project.
-    for write in changes.settings_writes.drain(..) {
-        write.document.write_file(&write.path)?;
+    // The staged stores are written as the push leaves them, for the import
+    // that reads them; the project gets what each of its stores holds of that.
+    let mut rewritten = BTreeMap::new();
+    let mut composed = HashMap::new();
+    for write in std::mem::take(&mut changes.settings_writes) {
+        let service = write
+            .path
+            .strip_prefix(projection.root())
+            .ok()
+            .and_then(staged_service)
+            .with_context(|| format!("{} is outside the staged copy", write.path.display()))?;
+        rewritten.insert(service.clone(), write.store_bytes()?.into_owned());
+        match config::mirrored_store(&loaded, &projection, &service) {
+            Some(path) => changes
+                .settings_writes
+                .push(EditorSettingsWrite { path, ..write }),
+            None => {
+                composed.insert(service, write.document);
+            }
+        }
     }
-    for (path, bytes) in config::projected_settings_writes(&loaded, projection.root())? {
+    let pushed = (projected_args.changed_paths.iter())
+        .filter_map(|path| staged_service(path.strip_prefix(projection.root()).unwrap_or(path)))
+        .collect();
+    for store in config::projected_settings_writes(&loaded, &projection, composed, &pushed)? {
         changes.settings_writes.push(EditorSettingsWrite {
-            expected_hash: settings_file_hash(&path)?,
-            path,
-            document: Arc::new(crate::settings::bytecode::decode_settings_bytecode(&bytes)?),
+            expected_hash: store.staged_hash,
+            path: store.path,
+            document: Arc::new(store.document),
             encoded: None,
         });
     }
+    config::rewrite_staged_stores(&loaded, &projection, rewritten)?;
     Ok((changes, Some(projection)))
 }
 
@@ -4204,7 +4230,6 @@ struct CollectedPushOptions<'a> {
     projection: Option<&'a config::ProjectionStage>,
     prepared_binary_import: Option<EditorBinaryImport>,
     guard: Option<&'a StudioChangeGuard>,
-    validate_project: Option<&'a (dyn Fn() -> Result<()> + Sync)>,
     finalize_settings: Option<&'a mut SettingsFinalizer<'a>>,
 }
 
@@ -4303,7 +4328,6 @@ fn push_with_reader_platform(
         projection,
         prepared_binary_import,
         guard,
-        validate_project,
         finalize_settings,
     } = options;
     super::native_roots::normalize_resets(&mut changes)?;
@@ -4508,13 +4532,12 @@ fn push_with_reader_platform(
         let current = bridge.cached_bridge_info_for_target(BridgeTarget::Edit)?;
         saved.validate(review_project_root(&args), &current.runtime_id)?;
     }
-    let mut transaction = validate_and_begin_editor_transaction(
+    let mut transaction = EditorTransaction::begin(
         bridge,
         &changes,
         binary_import.as_ref(),
         guard,
         args.mutation_started.as_deref(),
-        validate_project,
     )?;
     let result = (|| {
         log_timing("native editor transaction begin", phase_started);
@@ -4587,11 +4610,6 @@ fn push_with_reader_platform(
         }
         log_timing("native editor protected write preparation", phase_started);
         let phase_started = Instant::now();
-        if inline_commit_result.is_none()
-            && let Some(validate_project) = validate_project
-        {
-            validate_project()?;
-        }
         {
             super::native_geometry::capture_generated(
                 bridge,
@@ -4605,7 +4623,7 @@ fn push_with_reader_platform(
                 finalize_settings(&mut changes)?;
             }
         }
-        let mut settings_transaction = Some(EditorSettingsTransaction::apply(&changes)?);
+        let mut settings_transaction = Some(EditorSettingsTransaction::apply(&mut changes)?);
         if let Some(written) = &args.written_stores {
             written.lock_recover().extend(store_writes(&changes)?);
         }
@@ -4771,20 +4789,6 @@ fn record_unchanged_source_summary(
             json!(verified + unchanged_sources as u64),
         );
     }
-}
-
-fn validate_and_begin_editor_transaction<'a>(
-    bridge: &'a BridgeServer,
-    changes: &EditorChangeSet,
-    binary_import: Option<&EditorBinaryImport>,
-    guard: Option<&StudioChangeGuard>,
-    mutation_started: Option<&'a std::sync::atomic::AtomicBool>,
-    validate_project: Option<&(dyn Fn() -> Result<()> + Sync)>,
-) -> Result<Option<EditorTransaction<'a>>> {
-    if let Some(validate_project) = validate_project {
-        validate_project()?;
-    }
-    EditorTransaction::begin(bridge, changes, binary_import, guard, mutation_started)
 }
 
 fn handle_bulk_fallback_capture(
@@ -5362,7 +5366,6 @@ pub(crate) fn apply_editor_property_with_warm_bridge(
             projection: None,
             prepared_binary_import: None,
             guard: None,
-            validate_project: None,
             finalize_settings: None,
         },
     )
@@ -6144,7 +6147,10 @@ pub(crate) struct EditorSettingsTransaction {
 }
 
 impl EditorSettingsTransaction {
-    pub(crate) fn apply(changes: &EditorChangeSet) -> Result<Self> {
+    /// Writes the stores of a push. One that somebody else wrote since it was
+    /// read stays as it is and is taken out of `changes`: the instances it
+    /// lacks are made again, with the same ids, by the next push.
+    pub(crate) fn apply(changes: &mut EditorChangeSet) -> Result<Self> {
         let mut transaction = Self {
             _locks: Vec::with_capacity(changes.settings_writes.len()),
             published: Vec::new(),
@@ -6158,11 +6164,16 @@ impl EditorSettingsTransaction {
                     .iter()
                     .map(|write| write.path.as_path()),
             )?;
-            for write in &changes.settings_writes {
-                if settings_file_hash(&write.path)? != write.expected_hash {
-                    bail!(
-                        "{} changed while the Studio update was being prepared; retry the sync",
-                        write.path.display()
+            for write in std::mem::take(&mut changes.settings_writes) {
+                if settings_file_hash(&write.path)? == write.expected_hash {
+                    changes.settings_writes.push(write);
+                } else {
+                    log_global(
+                        5,
+                        format_args!(
+                            "[renium] {} was written during the push and stays as it is",
+                            write.path.display()
+                        ),
                     );
                 }
             }
@@ -6196,8 +6207,7 @@ impl EditorSettingsTransaction {
                         ".{file_name}.renium-previous-{}-{index}",
                         std::process::id()
                     ));
-                    let _ = fs::remove_file(&backup);
-                    fs::rename(&write.path, &backup)
+                    fs::copy(&write.path, &backup)
                         .with_context(|| format!("Failed to preserve {}", write.path.display()))?;
                     Some(backup)
                 } else {
@@ -6205,7 +6215,7 @@ impl EditorSettingsTransaction {
                 };
                 if let Err(error) = fs::rename(&temporary, &write.path) {
                     if let Some(backup) = backup.as_ref() {
-                        let _ = fs::rename(backup, &write.path);
+                        let _ = fs::remove_file(backup);
                     }
                     return Err(error)
                         .with_context(|| format!("Failed to publish {}", write.path.display()));
@@ -6240,10 +6250,10 @@ impl Drop for EditorSettingsTransaction {
             return;
         }
         for (destination, backup) in self.published.iter().rev() {
-            let _ = fs::remove_file(destination);
-            if let Some(backup) = backup {
-                let _ = fs::rename(backup, destination);
-            }
+            let _ = match backup {
+                Some(backup) => fs::rename(backup, destination),
+                None => fs::remove_file(destination),
+            };
         }
         for temporary in &self.temporary {
             let _ = fs::remove_file(temporary);
@@ -6317,6 +6327,9 @@ struct EditorChangedServices {
     target_upsert: HashSet<String>,
     dirty: HashSet<String>,
     read_only: HashSet<String>,
+    /// The instances above what is pushed that the push makes where Studio
+    /// lacks them, with their services.
+    made: Vec<(String, String)>,
     /// The subtrees a targeted push touches, per service; a full push
     /// records none and every read-only package of its services is checked.
     scopes: PushScopes,
@@ -7587,6 +7600,12 @@ fn collect_directory_target_change(
             },
         ));
     }
+    let above = (target.above.iter())
+        .map(|index| &document.instances[*index])
+        .filter(|instance| !is_lua_source_class(&instance.class_name))
+        .map(|instance| &instance.settings_id)
+        .filter(|id| prepared_documents.adopted.contains(*id));
+    (changed_services.made).extend(above.map(|id| (service.to_string(), id.clone())));
     property_filter.add_service_ids(service, target.settings_ids);
     changed_services.settings.insert(service.to_string());
     changed_services.target_upsert.insert(service.to_string());
@@ -7969,6 +7988,31 @@ fn collect_editor_changes_with_link_enforcement_and_documents(
     log_editor_collection_timing("path pass", phase_started);
     let phase_started = Instant::now();
     widen_target_ids_to_subtrees(&mut property_filter, &documents, args.exact_target_ids);
+    // The stores a planned push writes get the project's new folders, so
+    // Studio gets them as well.
+    let planned = args.link_project_root.is_some() && !prepared_documents.adopted.is_empty();
+    for (service, document) in documents.iter().filter(|_| planned) {
+        let (Some(document), Some(index)) = (document, source_children.get(service)) else {
+            continue;
+        };
+        let folders = (document.instances.iter().enumerate())
+            .filter(|(at, instance)| {
+                instance.class_name == "Folder"
+                    || is_lua_source_class(&instance.class_name) && !index.children[*at].is_empty()
+            })
+            .map(|(_, instance)| &instance.settings_id)
+            .filter(|id| prepared_documents.adopted.contains(*id))
+            .map(|id| (service.clone(), id.clone()))
+            .collect::<Vec<_>>();
+        if !folders.is_empty() {
+            changed_services.settings.insert(service.clone());
+            changed_services.target_upsert.insert(service.clone());
+            changed_services.made.extend(folders);
+        }
+    }
+    for (service, id) in changed_services.made.drain(..) {
+        property_filter.add_service_ids(&service, [id]);
+    }
     log_editor_collection_timing("target subtrees", phase_started);
     let mut changes = finish_editor_change_collection(
         changes,
@@ -8851,7 +8895,7 @@ mod sync_tests {
         let sidecar = root.join("src/shared/Pad.meta.json");
         fs::write(
             &sidecar,
-            r#"{"className": "Part", "properties": {"Anchored": true}}"#,
+            r#"{"className": "Script", "properties": {"Disabled": false}}"#,
         )
         .unwrap();
         fs::write(
@@ -8874,6 +8918,25 @@ mod sync_tests {
             ));
         store
             .write_file(&root.join("instances/ReplicatedStorage.renium"))
+            .unwrap();
+        let mut pad = crate::settings::bytecode::SettingsBytecodeInstance::new(
+            "pad".to_string(),
+            "Pad".to_string(),
+            "Script".to_string(),
+            Some(0),
+        );
+        pad.properties.insert("Enabled".to_string(), json!(false));
+        store.instances = vec![
+            crate::settings::bytecode::SettingsBytecodeInstance::new(
+                "shared".to_string(),
+                "Shared".to_string(),
+                "Folder".to_string(),
+                None,
+            ),
+            pad,
+        ];
+        store
+            .write_file(&root.join("instances/ReplicatedStorage/Shared.renium"))
             .unwrap();
         let pushed = |path: PathBuf| {
             let mut args = PushEditorChangesArgs::new(
@@ -8906,6 +8969,11 @@ mod sync_tests {
             ["ReplicatedStorage.Shared", "ReplicatedStorage.Shared.Pad"],
             "the instance the file describes, below its parent"
         );
+        assert!(
+            (described.property_changes.iter())
+                .any(|change| change.properties.get("Enabled") == Some(&json!(true))),
+            "what the file gives counts over the store"
+        );
 
         let carried = pushed(root.join("src/shared/notes.txt"));
         assert!(
@@ -8920,10 +8988,10 @@ mod sync_tests {
         use crate::cli::ProjectSourceArgs;
 
         let root = crate::tests::support::temp_dir("named-model-file");
-        fs::create_dir_all(root.join("src/shared")).unwrap();
+        fs::create_dir_all(root.join("src/shared/New")).unwrap();
         fs::create_dir_all(root.join("empty")).unwrap();
         fs::write(root.join("src/shared/Balance.luau"), "return 1\n").unwrap();
-        let model = root.join("src/shared/Map.model.json");
+        let model = root.join("src/shared/New/Map.model.json");
         fs::write(
             &model,
             r#"{"className": "Folder", "children": [{"name": "Pad", "className": "Part"}]}"#,
@@ -8952,6 +9020,15 @@ mod sync_tests {
         store
             .write_file(&root.join("instances/ReplicatedStorage.renium"))
             .unwrap();
+        store.instances = vec![crate::settings::bytecode::SettingsBytecodeInstance::new(
+            "shared".to_string(),
+            "Shared".to_string(),
+            "Folder".to_string(),
+            None,
+        )];
+        store
+            .write_file(&root.join("instances/ReplicatedStorage/Shared.renium"))
+            .unwrap();
         let mut args = PushEditorChangesArgs::new(
             ProjectSourceArgs {
                 project_root: root.clone(),
@@ -8960,38 +9037,54 @@ mod sync_tests {
             BridgeConnectionArgs::local(0.1),
         );
         args.changed_paths.push(model);
-        let (changes, _) = collect_project_editor_changes(&args).unwrap();
-        assert!(
-            changes
+        // Studio may lack a folder no store holds; a script on the way is made
+        // by a push that sends its file as well.
+        for (script, planned, makes_new) in [
+            (false, false, true),
+            (false, true, true),
+            (true, false, false),
+            (true, true, true),
+        ] {
+            if script {
+                fs::write(root.join("src/shared/New/init.luau"), "return 1\n").unwrap();
+            }
+            args.link_project_root = planned.then(|| root.clone());
+            let (changes, _) = collect_project_editor_changes(&args).unwrap();
+            assert!(
+                changes
+                    .instance_changes
+                    .iter()
+                    .all(|change| change.mode == "upsertInstances" && !change.allow_deletes),
+                "the file does not reconcile its service"
+            );
+            let paths = changes
                 .instance_changes
                 .iter()
-                .all(|change| change.mode == "upsertInstances" && !change.allow_deletes),
-            "the file does not reconcile its service"
-        );
-        let paths = changes
-            .instance_changes
-            .iter()
-            .flat_map(|change| &change.instances)
-            .map(|instance| instance.path_segments.join("."))
-            .collect::<Vec<_>>();
-        assert_eq!(
-            paths,
-            [
-                "ReplicatedStorage.Shared",
-                "ReplicatedStorage.Shared.Map",
-                "ReplicatedStorage.Shared.Map.Pad"
-            ]
-        );
-        let whole = changes
-            .whole_instances
-            .iter()
-            .map(|(service, path)| format!("{service}: {}", path.path_segments.join(".")))
-            .collect::<Vec<_>>();
-        assert_eq!(
-            whole,
-            ["ReplicatedStorage: ReplicatedStorage.Shared.Map"],
-            "what Studio holds below Map beyond the file is looked up and removed"
-        );
+                .flat_map(|change| &change.instances)
+                .map(|instance| (instance.path_segments.join("."), !instance.anchor_only))
+                .collect::<Vec<_>>();
+            assert_eq!(
+                paths,
+                [
+                    ("ReplicatedStorage.Shared", false),
+                    ("ReplicatedStorage.Shared.New", makes_new),
+                    ("ReplicatedStorage.Shared.New.Map", true),
+                    ("ReplicatedStorage.Shared.New.Map.Pad", true)
+                ]
+                .map(|(path, made)| (path.to_string(), made)),
+                "script {script}, planned {planned}"
+            );
+            let whole = changes
+                .whole_instances
+                .iter()
+                .map(|(service, path)| format!("{service}: {}", path.path_segments.join(".")))
+                .collect::<Vec<_>>();
+            assert_eq!(
+                whole,
+                ["ReplicatedStorage: ReplicatedStorage.Shared.New.Map"],
+                "what Studio holds below Map beyond the file is looked up and removed"
+            );
+        }
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -9017,7 +9110,7 @@ mod sync_tests {
         );
         args.changed_paths.push(source.clone());
         let store = root.join("instances/ReplicatedStorage.renium");
-        let (created, _stage) = collect_project_editor_changes(&args).unwrap();
+        let (mut created, _stage) = collect_project_editor_changes(&args).unwrap();
         assert!(
             !store.exists(),
             "collection must not publish before Studio succeeds"
@@ -9035,7 +9128,7 @@ mod sync_tests {
             .unwrap()
             .settings_id
             .clone();
-        let transaction = EditorSettingsTransaction::apply(&created).unwrap();
+        let transaction = EditorSettingsTransaction::apply(&mut created).unwrap();
         transaction.commit();
         fs::remove_file(&source).unwrap();
         let (deleted, _) = collect_project_editor_changes(&args).unwrap();
@@ -9513,7 +9606,6 @@ mod saved_field_review_tests {
                 projection: None,
                 prepared_binary_import: Some(import),
                 guard: None,
-                validate_project: None,
                 finalize_settings: None,
             },
             |_| Ok(true),
@@ -9621,7 +9713,6 @@ mod saved_field_review_tests {
                 projection: None,
                 prepared_binary_import: Some(import),
                 guard: None,
-                validate_project: None,
                 finalize_settings: None,
             },
             |_| Ok(true),
@@ -9805,7 +9896,6 @@ mod saved_field_review_tests {
                 projection: None,
                 prepared_binary_import: None,
                 guard: None,
-                validate_project: None,
                 finalize_settings: None,
             },
             |_| Ok(true),
@@ -9898,7 +9988,6 @@ mod saved_field_review_tests {
                 projection: None,
                 prepared_binary_import: Some(super::sync_tests::replacement_fixture()),
                 guard: None,
-                validate_project: None,
                 finalize_settings: None,
             },
         )
@@ -9960,7 +10049,6 @@ mod saved_field_review_tests {
                 projection: None,
                 prepared_binary_import: None,
                 guard: None,
-                validate_project: None,
                 finalize_settings: None,
             },
         )
@@ -10198,7 +10286,6 @@ mod saved_field_review_tests {
                 projection: None,
                 prepared_binary_import: Some(import),
                 guard: None,
-                validate_project: None,
                 finalize_settings: None,
             },
             |_| Ok(true),
@@ -10360,43 +10447,6 @@ mod named_script_tests {
         let err = handle_bulk_fallback_capture(&summary, Some(&mut tx))
             .expect_err("rollback failure must propagate instead of being discarded");
         assert!(!err.to_string().is_empty());
-    }
-
-    #[test]
-    fn failing_validate_project_does_not_open_studio_transaction() {
-        let root = crate::tests::support::temp_dir("r6-validate-before-begin");
-        let script_dir = root.join("src").join("ReplicatedStorage");
-        fs::create_dir_all(&script_dir).unwrap();
-        let script = script_dir.join("Mod.luau");
-        fs::write(&script, "return 1\n").unwrap();
-        let bridge = crate::studio::bridge::routing_tests::fixture();
-        let mut args = PushEditorChangesArgs::new(
-            ProjectSourceArgs {
-                project_root: root.clone(),
-                src_root: PathBuf::from("src"),
-            },
-            BridgeConnectionArgs::default_connection(),
-        );
-        args.no_review = true;
-        args.changed_paths = vec![script];
-        let (changes, _) = collect_pushed_editor_changes(&args).unwrap();
-        let fail_validate = || anyhow::bail!("Project file changed before beginEditorTransaction");
-        let err = validate_and_begin_editor_transaction(
-            &bridge,
-            &changes,
-            None,
-            None,
-            None,
-            Some(&fail_validate),
-        )
-        .err()
-        .expect("failing validate_project must abort push before beginEditorTransaction");
-        assert!(
-            err.to_string()
-                .contains("Project file changed before beginEditorTransaction"),
-            "R6: validate_project error must win before EditorTransaction::begin talks to Studio; got: {err:#}"
-        );
-        let _ = fs::remove_dir_all(&root);
     }
 }
 

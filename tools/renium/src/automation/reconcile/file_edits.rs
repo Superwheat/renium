@@ -266,7 +266,6 @@ impl FileEdits {
                 guard: Some(guard),
                 args,
                 expected_project: Some(project),
-                later_edits_follow: false,
                 kept_stores: changes.editor.clone(),
             },
         )?;
@@ -274,6 +273,8 @@ impl FileEdits {
             return Ok(summary);
         }
         merged.entries.extend(generated.entries.clone());
+        let written = generated.entries.keys().cloned().collect();
+        apply_snapshot_paths(&stage.project_root, &written, &merged)?;
         generated
             .entries
             .retain(|path, _| !changes.editor.contains(path));
@@ -310,7 +311,13 @@ impl FileEdits {
             .collect::<HashSet<_>>();
         if !exact_source_push_verified(&summary, &sent) {
             let services = services_for_snapshot_paths(context, &sent);
-            let (_, mut captured) = capture_studio_services(context, bridge, &services, false)?;
+            let staged = (stage.loaded.as_ref())
+                .map(config::project_requires_temporary_stage)
+                .transpose()?
+                == Some(true);
+            let pushed = staged.then_some(stage);
+            let (_, mut captured, _) =
+                capture_push_readback(context, bridge, &services, &source, pushed, None, false)?;
             if let Some(enforcement) = link_enforcement {
                 pack_read_only_link_scripts_with(enforcement, root, &merged, &mut captured)?;
             }

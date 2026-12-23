@@ -412,9 +412,9 @@ pub fn run_init(args: InitArgs) -> Result<()> {
     }
     if !holds_places {
         plan.warning = match config::load_project(Some(&root), None)
-            .and_then(|loaded| config::stage_project(&loaded).map(|_| loaded))
+            .and_then(|loaded| config::stage_project(&loaded).map(|stage| (loaded, stage)))
         {
-            Ok(loaded) => config::unbuilt_sources_note(&loaded)?,
+            Ok((loaded, stage)) => config::unbuilt_sources_note(&loaded, &stage)?,
             Err(error) => Some(format!("The project does not build yet: {error:#}")),
         };
     }
@@ -3076,7 +3076,7 @@ pub(super) fn build_once(
             "Model and plugin builds require --target or project buildTarget so one subtree is exported"
         );
     }
-    let unbuilt = config::unbuilt_sources_note(loaded)?.filter(|_| !model_output);
+    let unbuilt = config::unbuilt_sources_note(loaded, &projection)?.filter(|_| !model_output);
     if crate::project::storage::service_directories(&source_root)?.is_empty() {
         bail!(config::nothing_to_build(
             &loaded.root.join(&loaded.project.source_root),

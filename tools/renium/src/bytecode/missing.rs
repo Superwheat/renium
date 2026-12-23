@@ -77,8 +77,7 @@ pub(crate) fn add_missing_parents(
     let document = if settings_file.exists() {
         SettingsBytecode::read_structure_file(settings_file)?
     } else {
-        let service = crate::project::storage::store_service_name(settings_file);
-        super::add_batch::new_service_document(&service.unwrap_or_default())
+        super::add_batch::new_store_document(settings_file, "")?
     };
     let missing = parents
         .iter()
@@ -89,6 +88,26 @@ pub(crate) fn add_missing_parents(
     let Some(service) = missing.first().map(|path| path[0].as_str()) else {
         return Ok(());
     };
+    let mapped = (crate::project::storage::project_of(settings_file))
+        .map_or_else(Vec::new, |(root, ..)| {
+            crate::project::storage::mapped_stores(&root)
+        });
+    let above = crate::project::storage::names_above(settings_file);
+    let in_studio = (missing.iter())
+        .map(|path| above.iter().chain(path).cloned().collect::<Vec<_>>())
+        .collect::<Vec<_>>();
+    for path in &in_studio {
+        let folder = (mapped.iter())
+            .find(|(target, _)| target.starts_with(path) || path.starts_with(target));
+        if let Some((target, _)) = folder {
+            bail!(
+                "{} is not in this store; the project file maps {} to a folder with a store of its own. `rbx cp` and `rbx mv` put an instance there, `rbx pl -s {}` pulls what only Studio has",
+                path.join("."),
+                target.join("."),
+                path[0]
+            );
+        }
+    }
     let mut containers = Vec::with_capacity(missing.len());
     for path in &missing {
         let label = path.join(".");
@@ -109,7 +128,7 @@ pub(crate) fn add_missing_parents(
         )
     };
     let models =
-        models_in_studio(settings_file, &missing, &containers, pushes).with_context(unread)?;
+        models_in_studio(settings_file, &in_studio, &containers, pushes).with_context(unread)?;
     if containers.iter().all(Option::is_none) && models.iter().all(Option::is_none) {
         return Ok(());
     }

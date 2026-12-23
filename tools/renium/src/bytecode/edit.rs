@@ -487,8 +487,7 @@ pub(crate) fn push_stored_instance_reading(
     let Some((document, index)) = read_store_for_instance(&settings_file, &settings_id)? else {
         return Ok(());
     };
-    let service = bytecode_service_name(&document, &settings_file, "");
-    if let Some(path) = stored_instance_path(&document, &service, &settings_id)
+    if let Some(path) = stored_instance_path(&document, &settings_file, &settings_id)
         && let Ok(studio) = read_back_from_studio(&path, properties, attributes)
     {
         if let Some(verified) = read_back_verifies(
@@ -628,17 +627,30 @@ fn live_value_agrees(expected: &Value, live: &Value) -> Option<bool> {
     }
 }
 
-/// The full path (service first) of a stored instance, by settings id.
+/// The paths of stored instances in the place, from the service down.
+pub(crate) fn studio_paths(
+    document: &SettingsBytecode,
+    settings_file: &Path,
+    indices: &[usize],
+) -> HashMap<usize, EditorInstancePath> {
+    let service = bytecode_service_name(document, settings_file, "");
+    let above = crate::project::storage::names_above(settings_file);
+    let mut paths = build_editor_instance_paths_for_indices(document, &service, indices);
+    paths.values_mut().for_each(|path| path.put_below(&above));
+    paths
+}
+
+/// `studio_paths` of the instance with a settings id.
 pub(crate) fn stored_instance_path(
     document: &SettingsBytecode,
-    service: &str,
+    settings_file: &Path,
     settings_id: &str,
 ) -> Option<EditorInstancePath> {
     let index = document
         .instances
         .iter()
         .position(|instance| instance.settings_id == settings_id)?;
-    build_editor_instance_paths_for_indices(document, service, &[index]).remove(&index)
+    studio_paths(document, settings_file, &[index]).remove(&index)
 }
 
 /// Luau that defines `at(target)`, the live instance a store path names, and
@@ -872,13 +884,19 @@ pub(crate) fn register_script_file(
     if segments.len() < 2 {
         return Ok(None);
     }
-    let src_root = loaded.root.join(&loaded.project.source_root);
+    let mut mapped = crate::project::storage::mapped_stores(&loaded.root);
+    mapped.retain(|(target, _)| segments.len() > target.len() && segments.starts_with(target));
+    let mapped = mapped.into_iter().max_by_key(|(target, _)| target.len());
+    let segments = match &mapped {
+        Some((target, _)) => &segments[target.len() - 1..],
+        None => segments,
+    };
     let (settings_file, service_hint) = crate::bytecode::resolve_bytecode_settings_file(
-        None,
-        Some(&segments[0]),
+        mapped.as_ref().map(|(_, store)| store.as_path()),
+        mapped.is_none().then_some(segments[0].as_str()),
         None,
         &loaded.root,
-        &src_root,
+        &loaded.root.join(&loaded.project.source_root),
     )?;
     if source.is_some() {
         ensure_service_store_exists(&settings_file, &service_hint)?;
@@ -1196,8 +1214,7 @@ pub(crate) fn add_store_instance(request: StoreInstanceRequest) -> Result<Value>
         .collect::<Vec<_>>();
     let adopted_source = adopted_source.map(|path| folders.spelled(&path, true));
     folders.apply(&writes, &removals)?;
-    let path = build_editor_instance_paths_for_indices(&document, &service, &[added.index])
-        .remove(&added.index);
+    let path = studio_paths(&document, &settings_file, &[added.index]).remove(&added.index);
     let mut result = json!({
         "ok": true,
         "settingsFile": settings_file,
@@ -2333,6 +2350,9 @@ pub(crate) fn bytecode_remove_instance(mut args: BytecodeRemoveInstanceArgs) -> 
         }
     }
     refusals.check()?;
+    let mut in_studio = studio_paths(&before_document, &settings_file, &indices);
+    let in_studio =
+        (indices.iter().filter_map(|index| in_studio.remove(index))).collect::<Vec<_>>();
     let removed_instance_paths = (removed_targets.iter())
         .map(|path| path.path_segments.clone())
         .collect::<Vec<_>>();
@@ -2350,7 +2370,7 @@ pub(crate) fn bytecode_remove_instance(mut args: BytecodeRemoveInstanceArgs) -> 
         instance_api::order_reparented_instances_last(&mut document, &before_document);
     }
     let kept_moves = (args.no_recursive && args.push)
-        .then(|| kept_instance_moves(&before_document, &document, &service));
+        .then(|| kept_instance_moves(&before_document, &document, &settings_file));
     let removed_paths = removed
         .iter()
         .filter_map(|index| source_paths_by_index.get(*index).and_then(Option::as_ref))
@@ -2404,7 +2424,7 @@ pub(crate) fn bytecode_remove_instance(mut args: BytecodeRemoveInstanceArgs) -> 
     if removed_settings_file && let Some(source_root) = service_dir.parent() {
         prune_empty_source_dirs(source_root, service_dir)?;
     }
-    let (listed, truncated) = listed_paths(&removed_targets);
+    let (listed, truncated) = listed_paths(&in_studio);
     let mut result = json!({
         "ok": true,
         "settingsFile": settings_file,
@@ -2422,7 +2442,7 @@ pub(crate) fn bytecode_remove_instance(mut args: BytecodeRemoveInstanceArgs) -> 
         result["truncated"] = json!(true);
     }
     if args.push {
-        let studio = destroy_in_studio(&removed_targets, kept_moves.as_deref())?;
+        let studio = destroy_in_studio(&in_studio, kept_moves.as_deref())?;
         let destroyed = studio.get("destroyed").and_then(Value::as_u64).unwrap_or(0);
         let missing = studio
             .get("missing")
@@ -2510,7 +2530,7 @@ pub(crate) fn destroy_luau(
 pub(crate) fn kept_instance_moves(
     before: &SettingsBytecode,
     after: &SettingsBytecode,
-    service: &str,
+    settings_file: &Path,
 ) -> Vec<(EditorInstancePath, EditorInstancePath)> {
     let parent_id = |document: &SettingsBytecode, index: usize| {
         let parent = document.instances[index].parent_index?;
@@ -2539,7 +2559,7 @@ pub(crate) fn kept_instance_moves(
         .iter()
         .flat_map(|&(index, parent)| [index, parent])
         .collect::<Vec<_>>();
-    let paths = build_editor_instance_paths_for_indices(before, service, &indices);
+    let paths = studio_paths(before, settings_file, &indices);
     moves
         .into_iter()
         .filter_map(|(index, parent)| {

@@ -26,7 +26,9 @@ Optional client/server mappings in `renium.project.jsonc`:
 ```
 
 Mappings choose parents; `.server.luau`, `.client.luau` and `.luau` choose script
-types. Mapped stores remain under `instances/` at their Roblox target path.
+types. Mapped stores remain under `instances/` at their Roblox target path, and
+commands name what they hold by its path in the place
+(`rbx ba ServerScriptService.Server -n Kit -c Folder`).
 These folders are opt-in; the default service-based script layout still works.
 A folder directly in `src/` must be named as a service or be mapped; builds, `init` and `pv` name the scripts they leave out for that.
 

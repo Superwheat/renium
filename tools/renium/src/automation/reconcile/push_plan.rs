@@ -89,9 +89,6 @@ pub(crate) struct StagedPushRequest<'a> {
     pub(crate) guard: Option<&'a StudioChangeGuard>,
     pub(crate) args: PushEditorChangesArgs,
     pub(crate) expected_project: Option<&'a ProjectSnapshot>,
-    /// Live Sync keeps later edits pending and pushes them next, so a file
-    /// edited during this push is not a reason to refuse it.
-    pub(crate) later_edits_follow: bool,
     pub(crate) kept_stores: HashSet<PathBuf>,
 }
 
@@ -108,7 +105,6 @@ pub(crate) fn push_staged_project(
         guard,
         args: mut push_args,
         expected_project,
-        later_edits_follow,
         kept_stores,
     } = request;
     if plan.is_empty() {
@@ -120,56 +116,6 @@ pub(crate) fn push_staged_project(
             ]),
         });
     }
-    let supporting = crate::app::profile::span("staged push supporting data");
-    let changed_paths = plan.changed_paths.iter().cloned().collect::<HashSet<_>>();
-    let supporting_paths = supporting_settings_scopes(context, &changed_paths)?
-        .into_iter()
-        .filter(|path| !changed_paths.contains(path))
-        .collect::<Vec<_>>();
-    // A reconcile pushes the project as it captured it; the stage already
-    // holds that supporting data, and later edits stay pending in Live Sync.
-    if !supporting_paths.is_empty() && !later_edits_follow {
-        let root = Path::new(&context.root);
-        let staged = expected_project
-            .is_none()
-            .then(|| capture_snapshot(&stage.project_root, &supporting_paths))
-            .transpose()?;
-        let current = capture_snapshot(root, &supporting_paths)?;
-        let supporting_paths = supporting_paths.into_iter().collect::<HashSet<_>>();
-        let reference = expected_project
-            .or(staged.as_ref())
-            .expect("reference snapshot");
-        let differences = snapshot_path_differences(reference, &current, &supporting_paths)?;
-        if !differences.is_empty() {
-            bail!(
-                "Supporting project data {} changed while its Studio update was being prepared; retry the sync",
-                root.join(&differences[0]).display()
-            );
-        }
-        if expected_project.is_none() {
-            apply_snapshot_paths(&stage.project_root, &supporting_paths, &current)?;
-        }
-    }
-    drop(supporting);
-    let project_root = push_args.project.project_root.clone();
-    let mut planned_paths = plan.changed_paths.clone();
-    planned_paths.extend(plan.bulk_property_paths.iter().cloned());
-    // Only the files this push sends matter here. Edits elsewhere in the
-    // project stay pending in Live Sync and follow once this push lands.
-    let validate_project = || -> Result<()> {
-        let Some(expected_project) = expected_project.filter(|_| !later_edits_follow) else {
-            return Ok(());
-        };
-        if let Some(changed) =
-            snapshot_paths_match_disk(&project_root, &planned_paths, expected_project)?
-        {
-            bail!(
-                "Project file {} changed while its Studio update was being prepared; retry the sync",
-                project_root.join(changed).display()
-            );
-        }
-        Ok(())
-    };
     let staged = staged_context(context, stage, &push_args.project.src_root)?;
     let _selection = bound_context::select(&staged);
     pin_edit_runtime(&staged, bridge)?;
@@ -204,6 +150,9 @@ pub(crate) fn push_staged_project(
     {
         return result;
     }
+    // The push sends the project as it was captured. Files edited since stay
+    // as they are and go out with the next one.
+    let written = Arc::clone(push_args.written_stores.get_or_insert_default());
     let mut generated = ProjectSnapshot::default();
     let summary = push_reconciled_editor_changes_with_warm_bridge(
         push_args,
@@ -230,11 +179,16 @@ pub(crate) fn push_staged_project(
             )?;
             Ok(())
         },
-        validate_project,
     )?;
     if summary.get("skippedByReview").and_then(Value::as_bool) == Some(true) {
         return Err(SkippedPushReview.into());
     }
+    let written = (written.lock_recover().iter())
+        .map(|write| write.path.clone())
+        .collect::<HashSet<_>>();
+    generated.entries.retain(|path, _| {
+        kept_stores.contains(path) || written.contains(&Path::new(&context.root).join(path))
+    });
     let _span = crate::app::profile::span("imported documents released");
     rayon::spawn(move || {
         for document in initial_documents.into_values() {
@@ -306,12 +260,6 @@ pub(crate) fn redirect_staged_settings_writes(
         } else {
             write.expected_hash
         };
-        if settings_file_hash(&destination)? != expected_hash {
-            bail!(
-                "Settings file {} changed while its Studio update was being prepared; retry the sync",
-                destination.display()
-            );
-        }
         write.path = destination;
         write.expected_hash = expected_hash;
         let store = SnapshotEntry::File(write.store_bytes()?.into_owned());
@@ -715,11 +663,50 @@ fn solid_geometry_replaced(
         .any(|name| instance.properties.get(name) != existing.properties.get(name))
 }
 
+/// `store_target` of a store that holds one folder of a service.
+fn mapped_store_target(path: &Path) -> Option<Vec<String>> {
+    crate::project::storage::store_target(path).filter(|target| target.len() > 1)
+}
+
+/// How the ids of the instances a mapped folder stands in begin.
+const ABOVE_MAPPED: &str = "above:";
+
+/// A store's document as its service holds it: the one of a mapped folder
+/// under the instances its folder stands in.
+fn in_its_service<'a>(
+    path: &Path,
+    document: &'a SettingsBytecode,
+) -> std::borrow::Cow<'a, SettingsBytecode> {
+    let Some(target) = mapped_store_target(path) else {
+        return std::borrow::Cow::Borrowed(document);
+    };
+    let mut document = document.clone();
+    let mapped = document.instances.len();
+    let mut parent = None;
+    for (depth, name) in target[..target.len() - 1].iter().enumerate() {
+        let class_name = if depth == 0 { name.as_str() } else { "Folder" };
+        document.instances.push(SettingsBytecodeInstance::new(
+            format!("{ABOVE_MAPPED}{depth}"),
+            name.clone(),
+            class_name.to_string(),
+            parent,
+        ));
+        parent = Some(document.instances.len() - 1);
+    }
+    for instance in &mut document.instances[..mapped] {
+        instance.parent_index = instance.parent_index.or(parent);
+    }
+    std::borrow::Cow::Owned(document)
+}
+
 pub(crate) fn settings_service_name(
     path: &Path,
     desired: &SettingsBytecode,
     observed: &SettingsBytecode,
 ) -> Result<String> {
+    if let Some(target) = mapped_store_target(path) {
+        return Ok(target[0].clone());
+    }
     desired
         .instances
         .iter()
@@ -776,6 +763,11 @@ pub(crate) fn append_aligned_settings_push_plan(
     plan: &mut ReconcilePushPlan,
 ) -> Result<()> {
     let service = settings_service_name(path, desired, observed)?;
+    let (desired, observed) = (
+        in_its_service(path, desired),
+        in_its_service(path, observed),
+    );
+    let (desired, observed) = (desired.as_ref(), observed.as_ref());
     let bootstrap = plan.initial_native_services.contains(&service);
     if bootstrap
         && let Some(root) = desired
@@ -1095,9 +1087,11 @@ pub(crate) fn append_aligned_settings_push_plan(
         .iter()
         .enumerate()
         .filter(|(index, instance)| {
-            instance.parent_index.is_some()
-                && (!desired_by_id.contains_key(instance.settings_id.as_str())
-                    || replaced_observed.contains(index))
+            // A service stays, and so does the folder the project maps.
+            (instance.parent_index).is_some_and(|parent| {
+                !(observed.instances[parent].settings_id).starts_with(ABOVE_MAPPED)
+            }) && (!desired_by_id.contains_key(instance.settings_id.as_str())
+                || replaced_observed.contains(index))
                 && !is_reconciliation_protected_workspace_camera(observed, *index)
                 && !is_protected_engine_container(observed, *index)
         })
@@ -1341,10 +1335,13 @@ pub(crate) fn move_escaping_instances_before_deletes(
     *instance_changes = escapes;
 }
 
+#[cfg(any(windows, target_os = "macos"))]
 fn file_bytes_equal(path: &Path, expected: &[u8]) -> Result<bool> {
     use std::io::Read;
-    let mut file =
-        fs::File::open(path).with_context(|| format!("Failed to read {}", path.display()))?;
+    let file = unless_gone(fs::File::open(path));
+    let Some(mut file) = file.with_context(|| format!("Failed to read {}", path.display()))? else {
+        return Ok(false);
+    };
     let mut buf = [0_u8; 64 * 1024];
     let mut offset = 0_usize;
     loop {
@@ -1360,160 +1357,6 @@ fn file_bytes_equal(path: &Path, expected: &[u8]) -> Result<bool> {
         }
         offset = end;
     }
-}
-
-/// Checks whether the disk entries under `roots` still equal the corresponding
-/// entries in `expected`, without allocating full file copies into RAM.
-/// Returns `Ok(Some(first_diff_path))` on mismatch, `Ok(None)` when identical.
-pub(crate) fn snapshot_paths_match_disk<'a>(
-    root: &Path,
-    roots: &[PathBuf],
-    expected: &'a ProjectSnapshot,
-) -> Result<Option<PathBuf>> {
-    let planned = ScopeSet::new(roots);
-    let mut expected_count = 0_usize;
-    for path in expected.entries.keys() {
-        if planned.contains(path) {
-            expected_count += 1;
-        }
-    }
-    let mut seen: BTreeSet<PathBuf> = BTreeSet::new();
-    let mut to_verify: Vec<(PathBuf, PathBuf, &[u8])> = Vec::new();
-    let check_file = |seen: &mut BTreeSet<PathBuf>,
-                      to_verify: &mut Vec<(PathBuf, PathBuf, &'a [u8])>,
-                      relative: PathBuf,
-                      path: PathBuf,
-                      metadata: &fs::Metadata|
-     -> Result<Option<PathBuf>> {
-        if !seen.insert(relative.clone()) {
-            return Ok(None);
-        }
-        let Some(SnapshotEntry::File(expected_bytes)) = expected.entries.get(&relative) else {
-            return Ok(Some(relative));
-        };
-        let len = metadata.len();
-        if len != expected_bytes.len() as u64 {
-            return Ok(Some(relative));
-        }
-        to_verify.push((relative, path, expected_bytes.as_slice()));
-        Ok(None)
-    };
-    let root_entries: Vec<(PathBuf, Option<fs::Metadata>)> = if roots.len() >= 64 {
-        crate::snapshot::import::script_io_pool().install(|| {
-            roots
-                .par_iter()
-                .filter(|relative_root| !derived_project_path(relative_root))
-                .map(|relative_root| {
-                    let path = root.join(relative_root);
-                    match fs::symlink_metadata(&path) {
-                        Ok(metadata) => Ok((relative_root.clone(), Some(metadata))),
-                        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                            Ok((relative_root.clone(), None))
-                        }
-                        Err(error) => Err(error)
-                            .with_context(|| format!("Failed to inspect {}", path.display())),
-                    }
-                })
-                .collect::<Result<Vec<_>>>()
-        })?
-    } else {
-        roots
-            .iter()
-            .filter(|relative_root| !derived_project_path(relative_root))
-            .map(|relative_root| {
-                let path = root.join(relative_root);
-                match fs::symlink_metadata(&path) {
-                    Ok(metadata) => Ok((relative_root.clone(), Some(metadata))),
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                        Ok((relative_root.clone(), None))
-                    }
-                    Err(error) => {
-                        Err(error).with_context(|| format!("Failed to inspect {}", path.display()))
-                    }
-                }
-            })
-            .collect::<Result<Vec<_>>>()?
-    };
-    for (relative_root, metadata) in root_entries {
-        let Some(metadata) = metadata else {
-            continue;
-        };
-        let path = root.join(&relative_root);
-        if metadata.file_type().is_symlink() {
-            if seen.insert(relative_root.clone()) {
-                let entry = SnapshotEntry::Symlink {
-                    target: fs::read_link(&path)?,
-                    directory: fs::metadata(&path).is_ok_and(|target| target.is_dir()),
-                };
-                if expected.entries.get(&relative_root) != Some(&entry) {
-                    return Ok(Some(relative_root));
-                }
-            }
-            continue;
-        }
-        if metadata.is_file() {
-            if let Some(diff) =
-                check_file(&mut seen, &mut to_verify, relative_root, path, &metadata)?
-            {
-                return Ok(Some(diff));
-            }
-            continue;
-        }
-        if !metadata.is_dir() {
-            bail!("Unsupported project entry {}", path.display());
-        }
-        for entry in WalkDir::new(&path).follow_links(false) {
-            let entry = entry?;
-            let relative = entry.path().strip_prefix(root)?.to_path_buf();
-            if derived_project_path(&relative) {
-                continue;
-            }
-            if entry.file_type().is_dir() {
-                if seen.insert(relative.clone())
-                    && expected.entries.get(&relative) != Some(&SnapshotEntry::Directory)
-                {
-                    return Ok(Some(relative));
-                }
-            } else if entry.file_type().is_file() {
-                let meta = fs::symlink_metadata(entry.path())?;
-                if let Some(diff) = check_file(
-                    &mut seen,
-                    &mut to_verify,
-                    relative,
-                    entry.into_path(),
-                    &meta,
-                )? {
-                    return Ok(Some(diff));
-                }
-            } else if entry.file_type().is_symlink() && seen.insert(relative.clone()) {
-                let sym = SnapshotEntry::Symlink {
-                    target: fs::read_link(entry.path())?,
-                    directory: fs::metadata(entry.path()).is_ok_and(|target| target.is_dir()),
-                };
-                if expected.entries.get(&relative) != Some(&sym) {
-                    return Ok(Some(relative));
-                }
-            }
-        }
-    }
-    if seen.len() != expected_count {
-        for path in expected.entries.keys() {
-            if planned.contains(path) && !seen.contains(path) {
-                return Ok(Some(path.clone()));
-            }
-        }
-    }
-    let mismatch = crate::snapshot::import::script_io_pool().install(|| {
-        to_verify
-            .into_par_iter()
-            .map(
-                |(relative, path, expected_bytes)| -> Result<Option<PathBuf>> {
-                    Ok((!file_bytes_equal(&path, expected_bytes)?).then_some(relative))
-                },
-            )
-            .try_reduce(|| None, |a, b| Ok(a.or(b)))
-    })?;
-    Ok(mismatch)
 }
 
 #[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
@@ -1547,16 +1390,19 @@ fn walk_dir_entries_parallel(root: &Path, dir: &Path) -> Result<Vec<WalkedEntry>
                 .map(|folder| -> Result<(Vec<WalkedEntry>, Vec<PathBuf>)> {
                     let mut entries = Vec::new();
                     let mut subdirs = Vec::new();
-                    for entry in fs::read_dir(folder)
-                        .with_context(|| format!("Failed to read directory {}", folder.display()))?
-                    {
+                    let listed = unless_gone(fs::read_dir(folder)).with_context(|| {
+                        format!("Failed to read directory {}", folder.display())
+                    })?;
+                    for entry in listed.into_iter().flatten() {
                         let entry = entry?;
                         let path = entry.path();
                         let relative = path.strip_prefix(root)?.to_path_buf();
                         if derived_project_path(&relative) {
                             continue;
                         }
-                        let file_type = entry.file_type()?;
+                        let Some(file_type) = unless_gone(entry.file_type())? else {
+                            continue;
+                        };
                         if file_type.is_symlink() {
                             entries.push(WalkedEntry {
                                 relative,
@@ -1571,7 +1417,9 @@ fn walk_dir_entries_parallel(root: &Path, dir: &Path) -> Result<Vec<WalkedEntry>
                                 kind: WalkedEntryKind::Directory,
                             });
                         } else if file_type.is_file() {
-                            let meta = fs::symlink_metadata(&path)?;
+                            let Some(meta) = unless_gone(fs::symlink_metadata(&path))? else {
+                                continue;
+                            };
                             entries.push(WalkedEntry {
                                 relative,
                                 path,
@@ -1782,10 +1630,14 @@ pub(crate) fn capture_snapshot(root: &Path, roots: &[PathBuf]) -> Result<Project
     let contents = crate::snapshot::import::script_io_pool().install(|| {
         files
             .into_par_iter()
-            .map(|(relative, path)| Ok((relative, SnapshotEntry::File(fs::read(path)?))))
+            .map(|(relative, path)| {
+                let read = unless_gone(fs::read(&path))
+                    .with_context(|| format!("Failed to read {}", path.display()))?;
+                Ok(read.map(|bytes| (relative, SnapshotEntry::File(bytes))))
+            })
             .collect::<Result<Vec<_>>>()
     })?;
-    entries.extend(contents);
+    entries.extend(contents.into_iter().flatten());
     Ok(ProjectSnapshot { entries })
 }
 
@@ -1919,7 +1771,6 @@ mod review_threshold_tests {
                 guard: None,
                 args,
                 expected_project: None,
-                later_edits_follow: true,
                 kept_stores: HashSet::new(),
             },
         );

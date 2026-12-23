@@ -14,6 +14,7 @@ use memchr::memmem;
 use rayon::prelude::*;
 use serde::Serialize;
 use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
 
 use crate::rbx::decode::{json_number_f64, nonfinite_float_from_json, nonfinite_float_json};
 use crate::roblox::schema::MESH_SIZE_TRANSPORT_PROPERTY;
@@ -387,6 +388,26 @@ impl SettingsBytecodeInstance {
 impl SettingsBytecode {
     pub(crate) fn read_file(path: &Path) -> Result<Self> {
         read_settings_file(path, decode_settings_bytecode)
+    }
+
+    /// The bytes of a complete store file, with their hash.
+    pub(crate) fn read_file_bytes(path: &Path) -> Result<(Vec<u8>, [u8; 32])> {
+        read_settings_file(path, |bytes| {
+            if blocks::is_block_store(bytes) {
+                blocks::BlockStore::open(bytes)?;
+            }
+            Ok((bytes.to_vec(), Sha256::digest(bytes).into()))
+        })
+    }
+
+    /// A store file with the hash of the bytes it was read from.
+    pub(crate) fn read_file_hashed(path: &Path) -> Result<(Self, [u8; 32])> {
+        read_settings_file(path, |bytes| {
+            Ok((
+                decode_settings_bytecode(bytes)?,
+                Sha256::digest(bytes).into(),
+            ))
+        })
     }
 
     pub(crate) fn read_file_cached(path: &Path) -> Result<Arc<Self>> {
@@ -3983,7 +4004,6 @@ pub(crate) fn write_fresh_service_settings_binary_file(
     path: &Path,
     state: &ServiceState,
 ) -> Result<([u8; 32], Option<PulledDigest>)> {
-    use sha2::{Digest, Sha256};
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
             .with_context(|| format!("Failed to create {}", parent.display()))?;

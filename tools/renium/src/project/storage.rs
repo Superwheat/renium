@@ -14,7 +14,6 @@ use anyhow::{Context, Result, bail};
 use crate::bytecode::acquire_settings_file_locks;
 use crate::system::files::{
     SERVICE_SETTINGS_FILE_NAME, absolutize_for_daemon, create_unique_directory, path_key,
-    service_settings_path,
 };
 
 use super::config::LoadedProject;
@@ -61,8 +60,8 @@ pub(crate) fn prepare(loaded: &LoadedProject) -> Result<()> {
             bail!("Mapped script sources must be separate from the project's instances directory");
         }
         let mut store = instances.clone();
-        for segment in target {
-            store.push(crate::system::files::sanitize_name(&segment));
+        for segment in &target {
+            store.push(crate::system::files::sanitize_name(segment));
         }
         let mut name = store
             .file_name()
@@ -70,7 +69,7 @@ pub(crate) fn prepare(loaded: &LoadedProject) -> Result<()> {
             .to_os_string();
         name.push(".renium");
         store.set_file_name(name);
-        if source != layout.source.join(store.file_stem().unwrap_or_default()) {
+        if target.len() > 1 || source != layout.source.join(store.file_stem().unwrap_or_default()) {
             layout.mapped.push((source, store));
         }
     }
@@ -230,6 +229,48 @@ pub(crate) fn store_service_name(path: &Path) -> Option<String> {
     }
 }
 
+/// The instance whose tree the store at `path`, from the project's root,
+/// holds, by the names from its service down.
+pub(crate) fn store_target(path: &Path) -> Option<Vec<String>> {
+    let above = path.strip_prefix("instances").ok().and_then(Path::parent);
+    let mut target = (above.into_iter().flat_map(Path::components))
+        .map(|name| name.as_os_str().to_str().map(str::to_owned))
+        .collect::<Option<Vec<_>>>()?;
+    target.push(store_service_name(path)?);
+    Some(target)
+}
+
+/// The stores of the folders below a service that a loaded project maps, each
+/// with the names of the instance it holds from the service down.
+pub(crate) fn mapped_stores(project: &Path) -> Vec<(Vec<String>, PathBuf)> {
+    let project = absolutize_for_daemon(project);
+    let layouts = LAYOUTS.get_or_init(Default::default);
+    let layouts = layouts.read().unwrap_or_else(|e| e.into_inner());
+    (layouts.values().filter(|layout| layout.project == project))
+        .flat_map(|layout| &layout.mapped)
+        .filter_map(|(_, store)| {
+            let target = store_target(store.strip_prefix(&project).ok()?)?;
+            (target.len() > 1).then(|| (target, store.clone()))
+        })
+        .collect()
+}
+
+/// The names from the service down to the instance the store at `path` holds,
+/// without its own.
+pub(crate) fn names_above(path: &Path) -> Vec<String> {
+    let target = project_of(path).and_then(|(.., inside)| store_target(&inside));
+    let mut names = target.unwrap_or_default();
+    names.pop();
+    names
+}
+
+/// The service the store at `path` lies in, its own or that of the mapped
+/// folder it holds.
+pub(crate) fn service_of_store(path: &Path) -> Option<String> {
+    let above = names_above(path).into_iter().next();
+    above.or_else(|| store_service_name(path))
+}
+
 pub(crate) fn resolve_explicit_file(path: &Path) -> Result<PathBuf> {
     super::config::try_load_project(None, path.parent())?;
     Ok(
@@ -359,30 +400,27 @@ pub(crate) fn forget(root: &Path) {
     }
 }
 
-/// Copies the stores of a source root, or the one of a folder that is mapped
-/// to an instance, even where that folder is the source root.
-pub(crate) fn copy_stores_to_stage(source: &Path, destination: &Path, mapped: bool) -> Result<()> {
-    if let Some(instances) = instances_root(source).filter(|_| !mapped) {
-        for service in service_directories(source)? {
-            let Some(settings) = settings_path(&service).filter(|path| path.is_file()) else {
-                continue;
-            };
-            let expected = store_file(&instances, service.file_name().unwrap_or_default());
-            if settings != expected {
-                continue;
-            }
-            if source_directory(&settings) != absolutize_for_daemon(&service) {
-                continue;
-            }
-            let target = destination.join(service.file_name().unwrap_or_default());
-            fs::create_dir_all(&target)?;
-            fs::copy(settings, target.join(SERVICE_SETTINGS_FILE_NAME))?;
+/// Copies the stores of a source root.
+pub(crate) fn copy_stores_to_stage(source: &Path, destination: &Path) -> Result<()> {
+    for service in service_directories(source)? {
+        let settings = service_store(&service);
+        if !settings.is_file() || source_directory(&settings) != absolutize_for_daemon(&service) {
+            continue;
         }
-    } else if let Some(settings) = settings_path(source).filter(|path| path.is_file()) {
-        fs::create_dir_all(destination)?;
-        fs::copy(settings, destination.join(SERVICE_SETTINGS_FILE_NAME))?;
+        let target = destination.join(service.file_name().unwrap_or_default());
+        fs::create_dir_all(&target)?;
+        fs::copy(settings, target.join(SERVICE_SETTINGS_FILE_NAME))?;
     }
     Ok(())
+}
+
+/// The store of the service a folder of the source root is named after, also
+/// where the project maps the folder itself to another instance.
+pub(crate) fn service_store(folder: &Path) -> PathBuf {
+    match (folder.parent().and_then(instances_root), folder.file_name()) {
+        (Some(instances), Some(service)) => store_file(&instances, service),
+        _ => folder.join(SERVICE_SETTINGS_FILE_NAME),
+    }
 }
 
 /// Whether a folder of the source root stands for a service.
@@ -391,7 +429,7 @@ pub(crate) fn holds_service(folder: &Path) -> bool {
         .file_name()
         .and_then(|name| name.to_str())
         .is_some_and(crate::rbx::model::is_service_class)
-        || service_settings_path(folder).is_file()
+        || service_store(folder).is_file()
 }
 
 /// Include services with instance data but no script directory (also after clone).
@@ -451,9 +489,19 @@ fn migrate_legacy_stores(layout: &StoreLayout) -> Result<()> {
         moves.push((old, new));
     }
     for (source, store) in &layout.mapped {
-        let old = source.join(SERVICE_SETTINGS_FILE_NAME);
-        if old.is_file() && !moves.iter().any(|(path, _)| path == &old) {
-            moves.push((old, store.clone()));
+        let mut olds = vec![source.join(SERVICE_SETTINGS_FILE_NAME)];
+        // A folder of the source root named like its target once had its store
+        // at the place of a service of that name.
+        if source.parent() == Some(layout.source.as_path())
+            && let Some(name) = source.file_name()
+            && !(name.to_str()).is_some_and(crate::rbx::model::is_service_class)
+        {
+            olds.push(store_file(&layout.project.join("instances"), name));
+        }
+        for old in olds {
+            if old.is_file() && old != *store && !moves.iter().any(|(path, _)| path == &old) {
+                moves.push((old, store.clone()));
+            }
         }
     }
     if moves.is_empty() {
@@ -700,7 +748,6 @@ mod tests {
                 "mounts":[{"source":"src/shared", "target":"ReplicatedStorage.Shared"}]
             }))?,
         )?;
-        let old = root.join("src/shared").join(SERVICE_SETTINGS_FILE_NAME);
         let document = SettingsBytecode {
             version: SETTINGS_BINARY_VERSION,
             instances: vec![
@@ -718,15 +765,22 @@ mod tests {
                 ),
             ],
         };
-        document.write_file(&old)?;
-        let bytes = fs::read(&old)?;
-        let loaded = config::load_project(Some(&root.join("renium.project.jsonc")), None)?;
+        let project = root.join("renium.project.jsonc");
         let new = root.join("instances/ReplicatedStorage/Shared.renium");
-        assert_eq!(fs::read(&new)?, bytes);
-        assert!(!old.exists());
+        let in_folder = root.join("src/shared").join(SERVICE_SETTINGS_FILE_NAME);
+        for old in [root.join("instances/shared.renium"), in_folder.clone()] {
+            let _ = fs::remove_file(&new);
+            fs::create_dir_all(root.join("instances"))?;
+            document.write_file(&old)?;
+            let bytes = fs::read(&old)?;
+            config::load_project(Some(&project), None)?;
+            assert_eq!(fs::read(&new)?, bytes);
+            assert!(!old.exists());
+        }
+        let loaded = config::load_project(Some(&project), None)?;
         fs::remove_dir(root.join("src/shared"))?;
         let stage = config::stage_project(&loaded)?;
-        config::syncback_project_projection(&loaded, stage.root())?;
+        config::syncback_project_projection(&loaded, &stage)?;
         let next = config::stage_project(&loaded)?;
         let projected = SettingsBytecode::read_file(&crate::system::files::service_settings_path(
             &next.root().join("ReplicatedStorage"),
@@ -739,7 +793,7 @@ mod tests {
                 .count(),
             1
         );
-        assert!(!old.exists());
+        assert!(!in_folder.exists());
         Ok(())
     }
 }

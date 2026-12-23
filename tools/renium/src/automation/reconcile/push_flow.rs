@@ -102,7 +102,7 @@ pub(super) fn is_whole_project_push(
     {
         return Ok(false);
     }
-    crate::editor::sync::project_pushes_stores_as_held(push_args)
+    crate::editor::sync::project_files_say_all(push_args)
 }
 
 #[cfg(any(windows, target_os = "macos"))]
@@ -127,7 +127,7 @@ pub(super) fn reuse_verified_subset_push(
     {
         return Ok(None);
     }
-    if !crate::editor::sync::project_pushes_stores_as_held(push_args).unwrap_or(false) {
+    if !crate::editor::sync::project_files_say_all(push_args).unwrap_or(false) {
         return Ok(None);
     }
     let Ok(plain_input) = plain_push_input(push_args) else {
@@ -137,16 +137,13 @@ pub(super) fn reuse_verified_subset_push(
         return Ok(None);
     };
     let check = (|| -> Result<bool> {
-        let stage = ExportProjectStage::create_for_comparison(
-            &push_args.project.project_root,
+        let root = &push_args.project.project_root;
+        let paths = crate::snapshot::export::service_publish_paths(
+            root,
             &push_args.project.src_root,
             services,
         )?;
-        let files_unchanged = snapshot_matches_disk_subset(
-            &push_args.project.project_root,
-            stage.publish_paths(),
-            &cached.project,
-        )?;
+        let files_unchanged = snapshot_matches_disk_subset(root, &paths, &cached.project)?;
         Ok(files_unchanged && verified_full_push_proof_matches(context, bridge, &cached.proof)?)
     })();
     let reinsert_baseline = |cached: VerifiedFullPush| {
@@ -225,6 +222,48 @@ fn reuse_verified_full_push(
         ])));
     }
     Ok(VerifiedFullPushReuse::Continue(candidate.map(Box::new)))
+}
+
+/// The copy of the project a push goes by. Where the project needs a staged
+/// one, what it holds is the push's one read of the project: what others
+/// write in the meantime goes out with the next push.
+fn stage_for_push(
+    root: &Path,
+    src_dir: &Path,
+    services: &[String],
+) -> Result<(ExportProjectStage, Option<ProjectSnapshot>)> {
+    let loaded = config::try_load_project(None, Some(root))?;
+    let requires_stage = (loaded.as_ref())
+        .map(config::project_requires_temporary_stage)
+        .transpose()?;
+    if requires_stage != Some(true) {
+        let stage = ExportProjectStage::create_for_comparison(root, src_dir, services)?;
+        return Ok((stage, None));
+    }
+    let stage = ExportProjectStage::create(root, src_dir, services)?;
+    let project = capture_snapshot(&stage.project_root, stage.publish_paths())?;
+    Ok((stage, Some(project)))
+}
+
+/// The services in which only a capture says what Studio has, where `held`
+/// holds the rest: a file that moved since and is neither a script nor a
+/// store describes instances no store holds.
+fn described_services(
+    context: &BoundContext,
+    held: &ProjectSnapshot,
+    files: &ProjectSnapshot,
+) -> Vec<String> {
+    let described = (held.entries.iter().chain(&files.entries))
+        .filter(|(path, entry)| {
+            **entry != SnapshotEntry::Directory
+                && !super::merge::is_source_path(path)
+                && !(path.file_name().and_then(|name| name.to_str()))
+                    .is_some_and(is_service_settings_file_name)
+                && held.entries.get(*path) != files.entries.get(*path)
+        })
+        .map(|(path, _)| path.clone())
+        .collect();
+    services_for_snapshot_paths(context, &described)
 }
 
 /// How a push reads its stores. Where no package is enforced and nothing
@@ -453,58 +492,46 @@ pub(super) fn plan_from_whole_stores_with(
 
 #[cfg(any(windows, target_os = "macos"))]
 fn scoped_push_capture_services(
-    context: &BoundContext,
     services: &[String],
+    described: Vec<String>,
     eligible: bool,
     scoped_baseline: Option<&ProjectSnapshot>,
     initial_state: &Value,
 ) -> Option<Vec<String>> {
     let held_project = scoped_baseline.filter(|_| eligible)?;
-    let source = Path::new(&context.source);
-    let stores = crate::project::structural::service_store_paths(source)
-        .ok()?
-        .into_iter()
-        .map(|(service, path)| {
-            Some((
-                service,
-                path.strip_prefix(&context.root).ok()?.to_path_buf(),
-            ))
-        })
-        .collect::<Option<BTreeMap<_, _>>>()?;
     let service_set: HashSet<&str> = services.iter().map(String::as_str).collect();
-    match super::coordinator::moved_services(
-        &ProofScope::parse(&initial_state["pushProofScope"]),
-        held_project,
-        &stores,
-    ) {
-        Ok(Ok(moved)) => {
-            let moved: Vec<String> = moved
-                .into_iter()
-                .filter(|service| service_set.contains(service.as_str()))
-                .collect();
-            (!moved.is_empty() && moved.len() < services.len()).then_some(moved)
-        }
-        Ok(Err(reason)) => {
-            log_global(
-                5,
-                format_args!("[renium] scoped push capture unavailable: {reason}"),
-            );
-            None
-        }
-        Err(error) => {
-            log_global(
-                5,
-                format_args!("[renium] scoped push capture error: {error:#}"),
-            );
-            None
+    let mut moved = BTreeSet::from_iter(described);
+    // A proof that matches says Studio moved nowhere.
+    if initial_state["pushProofMatches"] != true {
+        match super::coordinator::moved_services(
+            &ProofScope::parse(&initial_state["pushProofScope"]),
+            held_project,
+        ) {
+            Ok(Ok(in_studio)) => moved.extend(in_studio),
+            Ok(Err(reason)) => {
+                log_global(
+                    5,
+                    format_args!("[renium] scoped push capture unavailable: {reason}"),
+                );
+                return None;
+            }
+            Err(error) => {
+                log_global(
+                    5,
+                    format_args!("[renium] scoped push capture error: {error:#}"),
+                );
+                return None;
+            }
         }
     }
+    moved.retain(|service| service_set.contains(service.as_str()));
+    (!moved.is_empty() && moved.len() < services.len()).then(|| moved.into_iter().collect())
 }
 
 #[cfg(not(any(windows, target_os = "macos")))]
 fn scoped_push_capture_services(
-    _context: &BoundContext,
     _services: &[String],
+    _described: Vec<String>,
     _eligible: bool,
     _scoped_baseline: Option<&ProjectSnapshot>,
     _initial_state: &Value,
@@ -512,28 +539,12 @@ fn scoped_push_capture_services(
     None
 }
 
-/// The folder and the store of each of `services`, as paths under `root`.
-fn service_scopes(context: &BoundContext, root: &Path, services: &[String]) -> Result<ScopeSet> {
-    let mut scopes = Vec::with_capacity(services.len() * 2);
-    for service in services {
-        let folder = Path::new(&context.source).join(service);
-        for path in [service_settings_path(&folder), folder] {
-            let path = path.strip_prefix(root);
-            scopes.push(
-                path.context("A pushed service is outside its project root")?
-                    .to_path_buf(),
-            );
-        }
-    }
-    Ok(ScopeSet::new(&scopes))
-}
-
 fn capture_scoped_push_baseline(
     context: &BoundContext,
     bridge: &BridgeServer,
     root: &Path,
     moved: &[String],
-    stage: &ExportProjectStage,
+    (stage, requires_stage): (&ExportProjectStage, bool),
     mut baseline: ProjectSnapshot,
 ) -> Result<ProjectSnapshot> {
     log_global(
@@ -543,10 +554,17 @@ fn capture_scoped_push_baseline(
             moved.join(", ")
         ),
     );
-    let (captured_moved, _, _) = capture_studio_services_in_memory_options(
-        context, bridge, moved, stage, false, true, None,
-    )?;
-    let scope_set = service_scopes(context, root, moved)?;
+    let captured_moved = if requires_stage {
+        capture_studio_services(context, bridge, moved, false)?.1
+    } else {
+        capture_studio_services_in_memory_options(context, bridge, moved, stage, false, true, None)?
+            .0
+    };
+    let scope_set = ScopeSet::new(&crate::snapshot::export::service_publish_paths(
+        root,
+        &bound_context::source_dir(context)?,
+        moved,
+    )?);
     baseline.entries.retain(|path, _| !scope_set.contains(path));
     baseline.entries.extend(captured_moved.entries);
     Ok(baseline)
@@ -764,7 +782,11 @@ fn merge_zero_capture_scoped_services(
     extra_before: &mut BTreeMap<PathBuf, SnapshotEntry>,
     extra_mutation_paths: &mut HashSet<PathBuf>,
 ) -> Result<bool> {
-    let scope_set = service_scopes(zctx.context, zctx.root, capture_services)?;
+    let scope_set = ScopeSet::new(&crate::snapshot::export::service_publish_paths(
+        zctx.root,
+        zctx.src_dir,
+        capture_services,
+    )?);
     let scoped_desired = ProjectSnapshot {
         entries: held_project
             .entries
@@ -1304,7 +1326,6 @@ pub(super) fn try_zero_capture_bulk_restore(
             guard: Some(zctx.guard),
             args,
             expected_project: Some(held_project),
-            later_edits_follow: false,
             kept_stores: HashSet::new(),
         },
     )?;
@@ -1424,6 +1445,10 @@ pub(super) fn try_zero_capture_bulk_restore(
         || (!disk_matches && (has_extra_mutations || has_pending_or_unsupported))
     {
         let current = capture_snapshot(zctx.root, zctx.stage.publish_paths())?;
+        let mut expected_after_push = held_project.clone();
+        expected_after_push
+            .entries
+            .extend(pushed.generated.entries.clone());
         let verification_paths = zero_capture_verification_paths(
             active_context,
             &pushed.summary,
@@ -1442,14 +1467,14 @@ pub(super) fn try_zero_capture_bulk_restore(
                 zctx.bridge,
                 &verification_services,
                 zctx.src_dir,
-                false,
+                None,
                 None,
                 true,
             )?;
             let mut prepared_verification = HashMap::new();
             let (mismatches, details) = verify::verify_committed_push_readback(
                 &before_snapshot,
-                &current,
+                &expected_after_push,
                 &mut readback,
                 &verification_paths,
                 &mut prepared_verification,
@@ -1484,10 +1509,6 @@ pub(super) fn try_zero_capture_bulk_restore(
             }
             return Ok(Some(pushed.summary));
         }
-        let mut expected_after_push = held_project.clone();
-        expected_after_push
-            .entries
-            .extend(pushed.generated.entries.clone());
         let files_held = expected_after_push == current;
         if files_held && replacement.is_none() {
             tracking_release.proof = pushed.summary.remove("verifiedPushProof");
@@ -1639,6 +1660,43 @@ fn prepare_replace_push_differences(
     prepared_settings.retain(|path, _| diff_paths.contains(path));
     let promoted_services = imported_services(imported, prepared_settings)?;
     Ok((diff_paths, promoted_services, stores_read))
+}
+
+/// What differs between the project and Studio for a push that sends only
+/// that, the services it replaces nevertheless and how the stores were read.
+fn prepare_push_differences(
+    context: &BoundContext,
+    (project, studio): (&ProjectSnapshot, &ProjectSnapshot),
+    (bulk_eligible, unenforced): (bool, bool),
+    push_args: &PushEditorChangesArgs,
+    prepared_settings: &mut HashMap<PathBuf, PreparedEditorSettingsChange>,
+    bulk_patches: &mut HashMap<PathBuf, crate::editor::types::EditorBulkPropertyPatch>,
+) -> Result<(HashSet<PathBuf>, HashSet<String>, StoresRead)> {
+    let stores_read = stores_compared_of(unenforced, (project, studio), push_args)?;
+    let mut differences = if bulk_eligible && stores_read != StoresRead::Whole {
+        collect_delta_bulk_differences(
+            project,
+            studio,
+            stores_read,
+            prepared_settings,
+            bulk_patches,
+        )?
+    } else {
+        snapshot_differences_prepared(
+            project,
+            studio,
+            Some(prepared_settings),
+            stores_read == StoresRead::ChangedOfBoth,
+        )?
+    };
+    let promoted = promote_heavy_deltas_to_replacement(
+        context,
+        project,
+        studio,
+        &mut differences,
+        prepared_settings,
+    )?;
+    Ok((differences, promoted, stores_read))
 }
 
 fn target_subtrees_contain_scripts(
@@ -1952,17 +2010,13 @@ fn all_paths_in_verified_services(
     verified_services: &HashSet<&str>,
 ) -> bool {
     !verified_services.is_empty()
-        && differences.iter().chain(mutation_paths.iter()).all(|path| {
-            crate::editor::paths::service_from_changed_path(
-                Path::new(&context.source),
-                &Path::new(&context.root).join(path),
-            )
-            .is_some_and(|service| {
+        && (services_for_snapshot_paths(context, &(differences | mutation_paths)).iter()).all(
+            |service| {
                 verified_services
                     .iter()
-                    .any(|name| name.eq_ignore_ascii_case(&service))
-            })
-        })
+                    .any(|name| name.eq_ignore_ascii_case(service))
+            },
+        )
 }
 
 fn finish_fast_verified_push(
@@ -2250,7 +2304,6 @@ fn retry_full_push_without_bulk(
             guard: Some(input.guard),
             args: retry_args,
             expected_project: Some(input.project),
-            later_edits_follow: false,
             kept_stores: HashSet::new(),
         },
     )?;
@@ -2296,6 +2349,32 @@ fn unpack_verified_full_push_candidate(
             (None, false, previous)
         }
     }
+}
+
+/// The project as a push leaves it, also in the staged copy it went by: what
+/// it sent, with the values it wrote to a store itself.
+fn expect_generated(
+    mut project: ProjectSnapshot,
+    generated: ProjectSnapshot,
+    stage: Option<&ExportProjectStage>,
+    prepared: &mut HashMap<PathBuf, PreparedPushVerification>,
+) -> Result<ProjectSnapshot> {
+    // These documents were already aligned to the exact requested file bytes.
+    // The values this push wrote to a store itself, from what Studio generated,
+    // left every instance at its place: Studio's copy from before still says
+    // what changed, and the files' is read as this push left it.
+    for (path, verified) in prepared {
+        let written = generated.entries.get(path);
+        if written.is_some() && !entries_equivalent(path, project.entries.get(path), written) {
+            verified.desired = None;
+        }
+    }
+    let paths = generated.entries.keys().cloned().collect();
+    project.entries.extend(generated.entries);
+    if let Some(stage) = stage {
+        apply_snapshot_paths(&stage.project_root, &paths, &project)?;
+    }
+    Ok(project)
 }
 
 pub(crate) fn push_project(
@@ -2400,7 +2479,7 @@ pub(crate) fn push_project(
     // The proof was checked inside the request that armed tracking, so a match
     // means every later Studio edit is caught by the transaction's generation
     // checks and the last verified files are a complete baseline.
-    let (verified_baseline, mut scoped_baseline) = match candidate_parts {
+    let (mut verified_baseline, mut scoped_baseline) = match candidate_parts {
         Some((_, project)) if initial_state["pushProofMatches"] == true => {
             log_global(
                 5,
@@ -2434,22 +2513,20 @@ pub(crate) fn push_project(
     }
     let src_dir = push_args.project.src_root.clone();
     let root = push_args.project.project_root.clone();
-    let requires_stage = config::try_load_project(None, Some(&root))?
-        .as_ref()
-        .map(config::project_requires_temporary_stage)
-        .transpose()?
-        .unwrap_or(false);
-    let stage = if requires_stage {
-        ExportProjectStage::create(&root, &src_dir, services)?
-    } else {
-        ExportProjectStage::create_for_comparison(&root, &src_dir, services)?
-    };
+    let (stage, project) = stage_for_push(&root, &src_dir, services)?;
+    let requires_stage = project.is_some();
     let source_paths = stage.publish_paths().to_vec();
-    let can_capture_in_memory = !requires_stage
-        && stage
-            .loaded
-            .as_ref()
-            .is_none_or(|loaded| loaded.project.adapters.is_empty());
+    let has_adapters =
+        (stage.loaded.as_ref()).is_some_and(|loaded| !loaded.project.adapters.is_empty());
+    let can_capture_in_memory = !requires_stage && !has_adapters;
+    let described = (verified_baseline.as_ref().or(scoped_baseline.as_ref()))
+        .zip(project.as_ref())
+        .map(|(held, files)| described_services(context, held, files))
+        .unwrap_or_default();
+    if !described.is_empty() && verified_baseline.is_some() {
+        scoped_baseline = verified_baseline.take();
+    }
+    let capture_project = || project.map_or_else(|| capture_snapshot(&root, &source_paths), Ok);
     let link_enforcement = super::staging::packing_link_enforcement(
         Path::new(&context.root),
         Path::new(&context.source),
@@ -2494,9 +2571,9 @@ pub(crate) fn push_project(
         }
     }
     let scoped_capture_services = scoped_push_capture_services(
-        context,
         services,
-        verified_baseline.is_none() && can_capture_in_memory,
+        described,
+        verified_baseline.is_none() && !has_adapters,
         scoped_baseline.as_ref(),
         &initial_state,
     );
@@ -2515,18 +2592,22 @@ pub(crate) fn push_project(
     // Source capture is read-only and independent of the private Studio stage.
     // Keep Studio calls on this thread, with its selected runtime and lease.
     let (captured, project) = if let Some(baseline) = verified_baseline {
-        (
-            Ok((stage, baseline)),
-            capture_snapshot(&root, &source_paths),
-        )
+        (Ok((stage, baseline)), capture_project())
     } else {
         std::thread::scope(|scope| {
-            let project = scope.spawn(|| capture_snapshot(&root, &source_paths));
+            let project = scope.spawn(capture_project);
             let captured = if let (Some(moved), Some(baseline)) =
                 (scoped_capture_services, scoped_baseline.take())
             {
-                capture_scoped_push_baseline(context, bridge, &root, &moved, &stage, baseline)
-                    .map(|studio| (stage, studio))
+                capture_scoped_push_baseline(
+                    context,
+                    bridge,
+                    &root,
+                    &moved,
+                    (&stage, requires_stage),
+                    baseline,
+                )
+                .map(|studio| (stage, studio))
             } else if can_capture_in_memory {
                 capture_studio_services_in_memory(context, bridge, services, &stage, false)
                     .map(|studio| (stage, studio))
@@ -2566,47 +2647,24 @@ pub(crate) fn push_project(
     let phase = Instant::now();
     let mut prepared_settings = HashMap::new();
     let mut bulk_patches = HashMap::new();
-    let promoted_services;
-    let stores_read;
-    let differences = if replace {
-        let (diff_paths, promoted, read_mode) = prepare_replace_push_differences(
+    let (differences, promoted_services, stores_read) = if replace {
+        prepare_replace_push_differences(
             context,
             &root,
             (&project, &studio),
             (bulk_eligible, link_enforcement.is_none()),
             &mut prepared_settings,
             &mut bulk_patches,
-        )?;
-        stores_read = read_mode;
-        promoted_services = promoted;
-        diff_paths
+        )?
     } else {
-        stores_read =
-            stores_compared_of(link_enforcement.is_none(), (&project, &studio), &push_args)?;
-        let mut differences = if bulk_eligible && stores_read != StoresRead::Whole {
-            collect_delta_bulk_differences(
-                &project,
-                &studio,
-                stores_read,
-                &mut prepared_settings,
-                &mut bulk_patches,
-            )?
-        } else {
-            snapshot_differences_prepared(
-                &project,
-                &studio,
-                Some(&mut prepared_settings),
-                stores_read == StoresRead::ChangedOfBoth,
-            )?
-        };
-        promoted_services = promote_heavy_deltas_to_replacement(
+        prepare_push_differences(
             context,
-            &project,
-            &studio,
-            &mut differences,
+            (&project, &studio),
+            (bulk_eligible, link_enforcement.is_none()),
+            &push_args,
             &mut prepared_settings,
-        )?;
-        differences
+            &mut bulk_patches,
+        )?
     };
     let externally_managed_only = prepared_settings
         .iter()
@@ -2622,6 +2680,11 @@ pub(crate) fn push_project(
     let differences = differences
         .into_iter()
         .filter(|path| bulk_patches.contains_key(path) || !externally_managed_only.contains(path))
+        // A folder is no more to Studio than what is in it.
+        .filter(|path| {
+            studio.entries.contains_key(path)
+                || project.entries.get(path) != Some(&SnapshotEntry::Directory)
+        })
         .collect::<HashSet<_>>();
     prepared_settings.retain(|path, _| differences.contains(path));
     log_reconcile_timing(
@@ -2654,22 +2717,6 @@ pub(crate) fn push_project(
         return edits.push(context, bridge, push, &mut tracking_release);
     }
     push_args.saved_fields = collect_saved_field_differences(context, &guard, &prepared_settings);
-    if differences.is_empty() {
-        tracking_release.proof = capture_push_proof(bridge, &guard)?;
-        acknowledge_verified_push(bridge, services, &guard, &mut tracking_release)?;
-        remember_pushed(context, bridge, &source_paths, &project)?;
-        #[cfg(any(windows, target_os = "macos"))]
-        retain_verified_full_push(
-            bridge,
-            cache_input.as_ref(),
-            &source_paths,
-            project,
-            &tracking_release,
-            #[cfg(windows)]
-            &mut native_relay,
-        );
-        return Ok(Map::from_iter([("ok".to_string(), Value::Bool(true))]));
-    }
     let phase = Instant::now();
     let non_bulk_differences = differences
         .iter()
@@ -2681,7 +2728,7 @@ pub(crate) fn push_project(
         &project,
         &non_bulk_differences,
         &prepared_settings,
-        true,
+        !requires_stage,
         false,
     )?;
     let hybrid_sparse_paths = bulk_patches
@@ -2693,8 +2740,8 @@ pub(crate) fn push_project(
         })
         .cloned()
         .collect::<HashSet<_>>();
-    let mut plan = plan_from_whole_stores(
-        (stores_read, replace, plan),
+    let mut plan = plan_from_whole_stores_with(
+        (stores_read, replace, !requires_stage, plan),
         (&project, &studio),
         &non_bulk_differences,
         &mut prepared_settings,
@@ -2808,7 +2855,6 @@ pub(crate) fn push_project(
             guard: Some(&guard),
             args: push_args,
             expected_project: Some(&project),
-            later_edits_follow: false,
             kept_stores: HashSet::new(),
         },
     )?;
@@ -3093,15 +3139,11 @@ pub(crate) fn push_project(
             == Some(0);
     #[cfg(any(windows, target_os = "macos"))]
     let fast_verified_paths = allow_fast_verify_skip
-        && !requires_stage
         && replacement.is_none()
         && pushed.generated.entries.is_empty()
         && pending_fields.is_empty()
         && !summary_has_pending_or_unsupported(&pushed.summary)
-        && stage
-            .loaded
-            .as_ref()
-            .is_none_or(|loaded| loaded.project.adapters.is_empty())
+        && !has_adapters
         && all_paths_in_verified_services(
             context,
             &differences,
@@ -3160,14 +3202,10 @@ pub(crate) fn push_project(
     verification_paths.extend(pushed.generated.entries.keys().cloned());
     // Native replacement validates the loader receipt, retained settings,
     // supplemental writes and script buffers before committing. Re-export only
-    // services outside that contract, transformed outputs or newer file edits.
+    // services outside that contract or transformed outputs.
     if allow_fast_verify_skip
-        && !requires_stage
+        && can_capture_in_memory
         && replacement.is_none()
-        && stage
-            .loaded
-            .as_ref()
-            .is_none_or(|loaded| loaded.project.adapters.is_empty())
         && !verified_services.is_empty()
     {
         verification_paths.retain(|path| {
@@ -3180,14 +3218,13 @@ pub(crate) fn push_project(
                     .iter()
                     .any(|name| name.eq_ignore_ascii_case(&service))
             }) || pushed.generated.entries.contains_key(path)
-                || !entries_equivalent(path, project.entries.get(path), current.entries.get(path))
         });
     }
     if verification_paths.is_empty()
         || (pushed.generated.entries.is_empty()
             && exact_source_push_verified(&pushed.summary, &verification_paths))
     {
-        if project == current && !requires_stage && replacement.is_none() {
+        if project == current && !has_adapters && replacement.is_none() {
             tracking_release.proof = pushed.summary.remove("verifiedPushProof");
         } else {
             tracking_release.retained_proof = None;
@@ -3232,6 +3269,14 @@ pub(crate) fn push_project(
         }
         return Ok(pushed.summary);
     }
+    #[cfg(any(windows, target_os = "macos"))]
+    let no_generated = pushed.generated.entries.is_empty();
+    let expected_after_push = expect_generated(
+        project,
+        pushed.generated,
+        requires_stage.then_some(&stage),
+        &mut prepared_verification,
+    )?;
     let verification_services = if settle_native_import {
         log_native_settlement_fallbacks(services, &verified_services);
         services.to_vec()
@@ -3260,7 +3305,7 @@ pub(crate) fn push_project(
         bridge,
         &verification_services,
         &src_dir,
-        requires_stage,
+        requires_stage.then_some(&stage),
         import_readback,
         link_enforcement.is_none(),
     )?;
@@ -3268,30 +3313,15 @@ pub(crate) fn push_project(
         super::staging::pack_read_only_link_scripts_with(
             enforcement,
             Path::new(&context.root),
-            &current,
+            &expected_after_push,
             &mut readback,
         )?;
     }
     log_reconcile_timing("full push readback", phase);
     let phase = Instant::now();
-    // These documents were already aligned to the exact requested file bytes.
-    // Generated values or a later file edit invalidate that proof, not merely
-    // the observed Studio snapshot (which is always read and aligned anew).
-    // The values this push wrote to a store itself, from what Studio generated,
-    // left every instance at its place: Studio's copy from before still says
-    // what changed, and the files' is read as it stands now.
-    prepared_verification.retain(|path, verified| {
-        let now = current.entries.get(path);
-        if entries_equivalent(path, project.entries.get(path), now) {
-            return true;
-        }
-        let generated = pushed.generated.entries.get(path);
-        verified.desired = None;
-        generated.is_some() && generated == now
-    });
     let (mismatches, details) = verify::verify_committed_push_readback(
         &studio,
-        &current,
+        &expected_after_push,
         &mut readback,
         &verification_paths,
         &mut prepared_verification,
@@ -3323,10 +3353,6 @@ pub(crate) fn push_project(
         stage_verified_import_readback(&mut readback_stage, &readback, current.entries.keys())?;
         log_reconcile_timing("full push stage verified readback", phase);
     }
-    #[cfg(any(windows, target_os = "macos"))]
-    let no_generated = pushed.generated.entries.is_empty();
-    let mut expected_after_push = project;
-    expected_after_push.entries.extend(pushed.generated.entries);
     let files_held = expected_after_push == current;
     let published = (files_held && settle_native_import)
         .then(|| {
@@ -3341,7 +3367,7 @@ pub(crate) fn push_project(
         .transpose()?
         .flatten();
     let files_unchanged = files_held && (!settle_native_import || published.is_some());
-    if files_unchanged && !requires_stage && replacement.is_none() {
+    if files_unchanged && !has_adapters && replacement.is_none() {
         // Readback verified the remaining fields. The commit proof predates
         // that readback, so retaining it still requires Studio to have remained
         // unchanged throughout verification (including its asynchronous reads).
@@ -4179,12 +4205,14 @@ fn log_native_settlement_fallbacks(services: &[String], verified: &HashSet<&str>
     }
 }
 
-fn capture_push_readback(
+/// What Studio has after a push. `staged` is the stage of a push that needs
+/// one: the copy of the project it sent, which the files may have left since.
+pub(super) fn capture_push_readback(
     context: &BoundContext,
     bridge: &BridgeServer,
     services: &[String],
     src_dir: &Path,
-    requires_stage: bool,
+    staged: Option<&ExportProjectStage>,
     import_readback: Option<ExportProjectStage>,
     allow_memory_settle: bool,
 ) -> Result<(ExportProjectStage, ProjectSnapshot, bool)> {
@@ -4192,13 +4220,14 @@ fn capture_push_readback(
     let root = Path::new(&context.root);
     let stage = if let Some(stage) = import_readback {
         stage
-    } else if requires_stage {
-        ExportProjectStage::create(root, src_dir, services)?
+    } else if let Some(staged) = staged {
+        let src_dir = project_relative_source_root(root, src_dir)?;
+        ExportProjectStage::create(&staged.project_root, &src_dir, services)?
     } else {
         ExportProjectStage::create_for_comparison(root, src_dir, services)?
     };
     if (!settle_import || allow_memory_settle)
-        && !requires_stage
+        && staged.is_none()
         && stage
             .loaded
             .as_ref()
@@ -4313,7 +4342,7 @@ pub(super) fn stage_verified_import_readback<'a>(
     }
     // Capture already built the map from its hierarchy. Rebuilding it from
     // stores here would decode the whole place again.
-    stage.finish_projection(false)?;
+    stage.finish_projection(false, true)?;
     stage.mark_settings_aligned();
     Ok(())
 }
@@ -4668,7 +4697,7 @@ pub(crate) fn import_studio_services_into_stage(
         crate::snapshot::export::ExportPurpose::Readback,
     )?;
     let regenerate_sourcemap = generate_sourcemap && stage.capture_sourcemap_needs_regeneration();
-    stage.finish_projection(regenerate_sourcemap)?;
+    stage.finish_projection(regenerate_sourcemap, true)?;
     Ok(stage)
 }
 
@@ -4956,11 +4985,6 @@ mod stores_read_tests {
         assert!(
             snapshot_matches_disk_subset(&root, std::slice::from_ref(&script_rel), &held).unwrap()
         );
-        assert!(
-            snapshot_paths_match_disk(&root, std::slice::from_ref(&script_rel), &held)
-                .unwrap()
-                .is_none()
-        );
 
         fs::write(&script_abs, "return 2\n").unwrap();
         let f = fs::OpenOptions::new()
@@ -4977,11 +5001,6 @@ mod stores_read_tests {
         assert!(
             !snapshot_matches_disk_subset(&root, std::slice::from_ref(&script_rel), &held).unwrap(),
             "subset check must detect same-size same-mtime replacement"
-        );
-        assert_eq!(
-            snapshot_paths_match_disk(&root, std::slice::from_ref(&script_rel), &held).unwrap(),
-            Some(script_rel.clone()),
-            "path check must report same-size same-mtime replacement"
         );
         let recaptured = capture_snapshot(&root, &publish_paths).unwrap();
         assert!(

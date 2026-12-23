@@ -673,8 +673,7 @@ fn move_between_stores(
     let live = if push {
         let stored_path = |(file, _): (&Path, &str), id: &str| -> Result<_> {
             let (document, _) = read_store(file)?;
-            let service = crate::bytecode::edit::bytecode_service_name(&document, file, "");
-            Ok(stored_instance_path(&document, &service, id))
+            Ok(stored_instance_path(&document, file, id))
         };
         stored_path(source, settings_id)?.zip(stored_path(target, parent_settings_id)?)
     } else {
@@ -764,8 +763,7 @@ fn push_move(
     let id = result["settingsId"].as_str().unwrap_or_default();
     let file = Path::new(result["settingsFile"].as_str().unwrap_or_default());
     let document = SettingsBytecode::read_structure_file(file)?;
-    let service = crate::bytecode::edit::bytecode_service_name(&document, file, "");
-    let Some(destination) = stored_instance_path(&document, &service, id) else {
+    let Some(destination) = stored_instance_path(&document, file, id) else {
         return push;
     };
     let reason = if result["reparented"].is_string() {
@@ -815,8 +813,7 @@ fn moved_previous_path(
     if old_parent == new_parent {
         return Some(None);
     }
-    let service = crate::bytecode::edit::bytecode_service_name(before, settings_file, "");
-    stored_instance_path(before, &service, settings_id).map(Some)
+    stored_instance_path(before, settings_file, settings_id).map(Some)
 }
 
 /// Runs the reparent chunk in the open place and returns what it reports.
@@ -1101,9 +1098,7 @@ fn stored_service_path(
     {
         bail!("{settings_id} is not in the {service} store");
     }
-    let mut path = stored_instance_path(&document, service, settings_id).unwrap_or(service_root);
-    path.path_segments[0] = service.to_string();
-    Ok(path)
+    Ok(stored_instance_path(&document, settings_file, settings_id).unwrap_or(service_root))
 }
 
 /// Destroys the PackageLink under the target in the connected edit Studio;
@@ -1377,7 +1372,7 @@ fn validate_import_destination_ownership(
                 target.join(".")
             );
         }
-        if config::project_target_is_declarative(loaded, &target)? {
+        if config::staged_target_is_declarative(loaded, projection, &target)? {
             bail!(
                 "{} is shadowed by project configuration at {}; use --path-json or edit the project",
                 destination.display(),

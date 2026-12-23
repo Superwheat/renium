@@ -4,7 +4,7 @@
 //! and `Name[2]` is the second of the siblings with that name.
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail};
 
@@ -17,6 +17,7 @@ use crate::cli::{
 use crate::editor::paths::{build_editor_instance_paths_for_indices, path_ordinals_match};
 use crate::editor::types::EditorInstancePath;
 use crate::project::config;
+use crate::project::storage::mapped_stores;
 use crate::roblox::services::DEFAULT_SYNC_SERVICES;
 use crate::settings::bytecode::SettingsBytecode;
 
@@ -67,6 +68,45 @@ fn known_here(name: &str) -> bool {
     project_knows_service(Path::new("."), Path::new("src"), name)
 }
 
+/// The folders below a service that the project maps to a source of their own,
+/// by the names from the service down, each with its store.
+pub(crate) struct MappedStores(Vec<(Vec<String>, PathBuf)>);
+
+impl MappedStores {
+    pub(crate) fn of(project_root: &Path) -> Self {
+        let explicit = crate::app::context::project_override();
+        let loaded = config::try_load_project(explicit.as_deref(), Some(project_root));
+        let loaded = loaded.ok().flatten();
+        Self(loaded.map_or_else(Vec::new, |loaded| mapped_stores(&loaded.root)))
+    }
+
+    /// The store that holds what lies at `path` in `service`, and the path
+    /// there. None where the store of the service holds it.
+    pub(crate) fn place(&self, service: Option<&str>, path: &str) -> Option<(PathBuf, String)> {
+        let holds = |(target, store): &(Vec<String>, PathBuf)| {
+            let (folder, above) = target.split_last()?;
+            let mut route = Route::of(path);
+            for (depth, name) in above.iter().enumerate() {
+                route = match route.below(name) {
+                    Some(below) => below?,
+                    None if depth == 0 && service == Some(name) => route,
+                    None => return None,
+                };
+            }
+            route.below(folder)?;
+            let path = match route {
+                Route::Text(text) => text.to_string(),
+                Route::Names(names) => serde_json::json!(names).to_string(),
+            };
+            Some((target.len(), (store.clone(), path)))
+        };
+        let found = self.0.iter().filter_map(holds);
+        found
+            .max_by_key(|(depth, _)| *depth)
+            .map(|(_, found)| found)
+    }
+}
+
 /// The targets the words of a command on one store name. The store stays in
 /// `input`; with `-f` or `-s` the first word is a target too.
 pub(crate) fn place_store_words(
@@ -83,7 +123,19 @@ pub(crate) fn place_store_words(
         return all.collect();
     }
     let (service, targets) = place_words(all.collect(), known_here);
-    input.service_or_file = service;
+    let mapped = MappedStores::of(Path::new("."));
+    let placed = (targets.iter())
+        .map(|target| mapped.place(service.as_deref(), target))
+        .collect::<Option<Vec<_>>>()
+        .filter(|placed| {
+            !placed.is_empty() && placed.windows(2).all(|pair| pair[0].0 == pair[1].0)
+        });
+    let Some(placed) = placed else {
+        input.service_or_file = service;
+        return targets;
+    };
+    let (mut stores, targets) = placed.into_iter().unzip::<_, _, Vec<_>, Vec<_>>();
+    input.settings_file = stores.pop();
     targets
 }
 

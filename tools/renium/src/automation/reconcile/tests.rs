@@ -617,6 +617,7 @@ fn full_push_reuses_populated_instances_and_plans_only_the_delta() {
     assert_eq!(changes.property_changes[0].deleted_attributes, ["Removed"]);
 }
 
+use crate::editor::sync::EditorSettingsTransaction;
 use crate::editor::types::EditorSettingsWrite;
 use crate::settings::bytecode::SettingsBytecodeInstance;
 
@@ -667,13 +668,12 @@ fn staged_settings_redirect_keeps_concurrent_write_protection() {
                     let kept = kept.iter().cloned().collect();
                     redirect_staged_settings_writes(changes, &stage, &root, expected, &kept)
                 };
-                let result = redirect(&mut changes, &[]);
+                redirect(&mut changes, &[]).unwrap();
+                EditorSettingsTransaction::apply(&mut changes).unwrap();
                 if concurrent_edit {
-                    let message = result.err().unwrap().to_string();
-                    assert!(message.contains("changed while its Studio update was being prepared"));
+                    assert!(changes.settings_writes.is_empty());
                     assert_eq!(fs::read(&destination).unwrap(), b"newer editor data");
                 } else {
-                    assert!(result.is_ok());
                     assert_eq!(changes.settings_writes[0].expected_hash, hash);
                     assert_eq!(changes.settings_writes[0].path, destination);
                     changes.settings_writes[0].path = stage.join(relative);
@@ -2988,10 +2988,22 @@ fn incremental_cross_service_recreation_reapplies_target_service_referrers() {
 
 #[test]
 fn reconciliation_uses_targeted_deletes_and_blocks_direct_package_link_deletes() {
+    targeted_deletes(
+        "src/ServerStorage/__roblox_sync_settings.renium",
+        &["ServerStorage"],
+    );
+    targeted_deletes(
+        "instances/StarterPlayer/StarterPlayerScripts/Client.renium",
+        &["StarterPlayer", "StarterPlayerScripts", "Client"],
+    );
+}
+
+/// The deletes of a store whose tree stands at `place` in the game.
+fn targeted_deletes(store: &str, place: &[&str]) {
     let root = SettingsBytecodeInstance {
         settings_id: "root".to_string(),
-        name: "ServerStorage".to_string(),
-        class_name: "ServerStorage".to_string(),
+        name: place[place.len() - 1].to_string(),
+        class_name: place[place.len() - 1].to_string(),
         parent_index: None,
         properties: Map::new(),
         attributes: Map::new(),
@@ -3006,7 +3018,7 @@ fn reconciliation_uses_targeted_deletes_and_blocks_direct_package_link_deletes()
     };
     let snapshot = |instances| ProjectSnapshot {
         entries: [(
-            PathBuf::from("src/ServerStorage/__roblox_sync_settings.renium"),
+            PathBuf::from(store),
             SnapshotEntry::File(
                 encode_settings_bytecode(&SettingsBytecode {
                     version: SETTINGS_BINARY_VERSION,
@@ -3025,6 +3037,11 @@ fn reconciliation_uses_targeted_deletes_and_blocks_direct_package_link_deletes()
     assert!(plan.target_settings_ids.is_empty());
     assert_eq!(plan.instance_deletes.len(), 1);
     assert_eq!(plan.instance_deletes[0].instances.len(), 1);
+    assert_eq!(plan.instance_deletes[0].service, place[0]);
+    assert_eq!(
+        plan.instance_deletes[0].instances[0].path_segments,
+        [place, &["Removed"]].concat()
+    );
 
     let plan = reconciliation_push_plan(&studio, &ProjectSnapshot::default()).unwrap();
     assert!(plan.changed_paths.is_empty());

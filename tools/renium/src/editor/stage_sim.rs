@@ -4,21 +4,25 @@
 //! The copy is kept between commands and refreshed from the files a command
 //! names. Each seed edits a project the way an editor, a pull and a version
 //! control checkout do, then pushes some of what changed, a mapped folder,
-//! or everything. Two things must hold. The kept copy holds the same files
-//! as one staged from nothing, and a push collected from the kept copy sends
-//! what a push collected from a fresh copy sends: a kept copy that misses an
-//! edit pushes the state before it.
+//! or everything, while others go on editing until the push writes its
+//! stores. The kept copy holds the same files as one staged from nothing, and
+//! a push collected from the kept copy sends what a push collected from a
+//! fresh copy sends: a kept copy that misses an edit pushes the state before
+//! it. No push fails or takes away what others wrote, and in the end every
+//! script stands once in its folder's store, with the id it was first sent
+//! with.
 //!
 //! `crate::tests::support::run_seeds` names the variables that run more
 //! seeds or replay one.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 
-use super::sync::{collect_project_editor_changes, is_lua_source_class};
+use super::sync::{EditorSettingsTransaction, collect_project_editor_changes};
+use super::types::EditorChangeSet;
 use crate::cli::{BridgeConnectionArgs, ProjectSourceArgs, PushEditorChangesArgs};
 use crate::project::config::{
     forget_projection, load_project, stage_project, stage_project_cached,
@@ -30,20 +34,32 @@ use crate::tests::support::{SimRng, run_seeds};
 
 const DEFAULT_SEEDS: u64 = 8;
 const STEPS: usize = 10;
-const PROJECT: &str = r#"{"schemaVersion":1,"tree":{"ReplicatedStorage":{"Shared":{"$path":"src/shared"}},"ServerScriptService":{"Server":{"$path":"src/server"}}}}"#;
-const SERVICES: [&str; 2] = ["ReplicatedStorage", "ServerScriptService"];
-const FOLDERS: [&str; 6] = [
-    "src/shared",
-    "src/shared/Sub",
-    "src/shared/Sub/Deep",
-    "src/server",
-    "src/server/Jobs",
-    "src/server/Jobs/Night",
+const PROJECT: &str = r#"{"schemaVersion":1,"tree":{"ReplicatedStorage":{"Shared":{"$path":"src/Shared"}},"ServerScriptService":{"Server":{"$path":"src/Server"}}}}"#;
+const SERVICES: [&str; 3] = ["ReplicatedStorage", "ServerScriptService", "ServerStorage"];
+/// Each folder of scripts with the store that holds their instances.
+const STORES: [(&str, &str); 3] = [
+    ("src/Shared", "instances/ReplicatedStorage/Shared.renium"),
+    ("src/Server", "instances/ServerScriptService/Server.renium"),
+    ("src/ServerStorage", "instances/ServerStorage.renium"),
+];
+const FOLDERS: [&str; 8] = [
+    "src/Shared",
+    "src/Shared/Sub",
+    "src/Shared/Sub/Deep",
+    "src/Server",
+    "src/Server/Jobs",
+    "src/Server/Jobs/Night",
+    "src/ServerStorage",
+    "src/ServerStorage/Kits",
 ];
 
 struct Project {
     root: PathBuf,
     scripts: Vec<PathBuf>,
+    /// The instances pulls wrote, by store and id.
+    pulled: Vec<(PathBuf, String)>,
+    /// The id each script was first sent with, by its name.
+    sent: HashMap<String, String>,
     counter: u64,
 }
 
@@ -51,8 +67,9 @@ impl Project {
     fn new(seed: u64) -> Result<Self, String> {
         let root = crate::tests::support::temp_dir(&format!("stage-sim-{seed}"));
         fs::create_dir_all(root.join("empty")).map_err(text_of)?;
-        fs::create_dir_all(root.join("src/shared")).map_err(text_of)?;
-        fs::create_dir_all(root.join("src/server")).map_err(text_of)?;
+        for (folder, _) in STORES {
+            fs::create_dir_all(root.join(folder)).map_err(text_of)?;
+        }
         fs::write(root.join("renium.project.jsonc"), PROJECT).map_err(text_of)?;
         for service in SERVICES {
             crate::rbx::model::source_only_settings_document(&root.join("empty"), service)
@@ -64,6 +81,8 @@ impl Project {
         Ok(Self {
             root,
             scripts: Vec::new(),
+            pulled: Vec::new(),
+            sent: HashMap::new(),
             counter: 0,
         })
     }
@@ -122,17 +141,23 @@ impl Project {
             }
             (80..=91, Some(_)) => {
                 self.counter += 1;
-                let store = self
-                    .root
-                    .join(format!("instances/{}.renium", SERVICES[rng.below(2)]));
+                let stores = (SERVICES.map(|service| format!("instances/{service}.renium")))
+                    .into_iter()
+                    .chain(STORES.map(|(_, store)| store.to_string()))
+                    .map(|store| self.root.join(store))
+                    .filter(|store| store.is_file())
+                    .collect::<Vec<_>>();
+                let store = rng.pick(&stores).unwrap();
                 let mut document = SettingsBytecode::read_file(&store).map_err(text)?;
+                let id = format!("pulled-{}", self.counter);
                 document.instances.push(SettingsBytecodeInstance::new(
-                    format!("pulled-{}", self.counter),
-                    format!("Pulled{}", self.counter),
+                    id.clone(),
+                    format!("Pulled{}", self.counter % 2),
                     "Folder".to_string(),
                     Some(0),
                 ));
                 document.write_file(&store).map_err(text)?;
+                self.pulled.push((store.clone(), id));
                 Ok((format!("pull into {}", self.shown(&store)), Vec::new()))
             }
             (_, Some(_)) => {
@@ -150,9 +175,9 @@ impl Project {
             .replace('\\', "/")
     }
 
-    /// What a push of these paths would send to Studio, without the places
-    /// on disk it was read from.
-    fn push(&self, named: &[PathBuf]) -> Result<Value, String> {
+    /// The changes a push of these paths collects, and what it would send to
+    /// Studio of them, without the places on disk it was read from.
+    fn push(&self, named: &[PathBuf]) -> Result<(EditorChangeSet, Value), String> {
         let mut args = PushEditorChangesArgs::new(
             ProjectSourceArgs {
                 project_root: self.root.clone(),
@@ -169,7 +194,63 @@ impl Project {
             let items = list.as_array_mut().unwrap();
             items.sort_by_key(Value::to_string);
         }
-        Ok(json!({ "sources": sources, "instances": instances, "properties": properties }))
+        let sent = json!({ "sources": sources, "instances": instances, "properties": properties });
+        Ok((changes, sent))
+    }
+
+    /// Writes the stores of a push as it ends.
+    fn finish(&mut self, mut changes: EditorChangeSet) -> Result<(), String> {
+        EditorSettingsTransaction::apply(&mut changes)
+            .map_err(text)?
+            .commit();
+        for script in (changes.source_changes.iter()).filter(|change| !change.deleted) {
+            let name = script.path_segments.last().unwrap();
+            let id = script.settings_id.clone().unwrap_or_default();
+            let first = (self.sent.entry(name.clone())).or_insert_with(|| id.clone());
+            if *first != id {
+                return Err(format!("{name} was sent as {first} and as {id}"));
+            }
+        }
+        Ok(())
+    }
+
+    /// What the stores hold otherwise than the edits left it.
+    fn wrong_store(&self) -> Result<Option<String>, String> {
+        let mut stores = HashMap::new();
+        for (folder, store) in STORES {
+            let store = self.root.join(store);
+            let document = SettingsBytecode::read_file(&store).map_err(text)?;
+            stores.insert(store.clone(), document);
+            for script in &self.scripts {
+                if !script.starts_with(self.root.join(folder)) {
+                    continue;
+                }
+                let name = script.file_name().unwrap().to_str().unwrap();
+                let name = name.split('.').next().unwrap();
+                let ids = (stores[&store].instances.iter())
+                    .filter(|instance| instance.name == name)
+                    .map(|instance| &instance.settings_id)
+                    .collect::<Vec<_>>();
+                let sent = self.sent.get(name);
+                if ids.as_slice() != sent.as_slice() {
+                    return Ok(Some(format!(
+                        "{} holds {} as {ids:?}, sent as {sent:?}",
+                        self.shown(&store),
+                        self.shown(script),
+                    )));
+                }
+            }
+        }
+        for (store, id) in &self.pulled {
+            let held = match stores.get(store) {
+                Some(document) => document,
+                None => &SettingsBytecode::read_file(store).map_err(text)?,
+            };
+            if !(held.instances.iter()).any(|instance| instance.settings_id == *id) {
+                return Ok(Some(format!("{} lost {id}", self.shown(store))));
+            }
+        }
+        Ok(None)
     }
 }
 
@@ -198,19 +279,10 @@ fn staged_files(root: &Path) -> Result<BTreeMap<String, Vec<u8>>, String> {
     Ok(files)
 }
 
-/// A staged store without the text of its scripts: a push reads a script's
-/// text from its staged file, and the copy inside the store is refreshed only
-/// when its service is staged again.
 fn staged_store(bytes: &[u8]) -> Vec<SettingsBytecodeInstance> {
-    let mut instances = decode_settings_bytecode(bytes)
+    decode_settings_bytecode(bytes)
         .map(|document| document.instances)
-        .unwrap_or_default();
-    for instance in &mut instances {
-        if is_lua_source_class(&instance.class_name) {
-            instance.properties.remove("Source");
-        }
-    }
-    instances
+        .unwrap_or_default()
 }
 
 fn first_difference(
@@ -273,7 +345,7 @@ fn run_seed(seed: u64, log: &mut Vec<String>) -> Result<(), String> {
                     .map(|path| project.shown(path))
                     .collect::<Vec<_>>()
             ));
-            let from_kept = project.push(&named);
+            let (changes, from_kept) = project.push(&named)?;
             let loaded = load_project(Some(&project_file), None).map_err(text)?;
             let kept = stage_project_cached(&loaded, &named).map_err(text)?;
             let fresh = stage_project(&loaded).map_err(text)?;
@@ -284,17 +356,22 @@ fn run_seed(seed: u64, log: &mut Vec<String>) -> Result<(), String> {
             }
             if rng.below(2) == 0 {
                 forget_projection(&project_file);
-                let from_fresh = project.push(&named);
+                let (_, from_fresh) = project.push(&named)?;
                 if from_kept != from_fresh {
                     return Err(format!(
-                        "step {step}: a push from the kept copy sends {} and one from a fresh copy sends {}",
-                        from_kept.map_or_else(|error| error, |sent| sent.to_string()),
-                        from_fresh.map_or_else(|error| error, |sent| sent.to_string()),
+                        "step {step}: a push from the kept copy sends {from_kept} and one from a fresh copy sends {from_fresh}"
                     ));
                 }
             }
+            for _ in 0..rng.below(3) {
+                let (what, _) = project.edit(&mut rng)?;
+                log.push(format!("step {step}: during the push {what}"));
+            }
+            project.finish(changes)?;
         }
-        Ok(())
+        let (changes, _) = project.push(&[])?;
+        project.finish(changes)?;
+        project.wrong_store()?.map_or(Ok(()), Err)
     })();
     forget_projection(&project_file);
     let _ = fs::remove_dir_all(&project.root);

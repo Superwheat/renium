@@ -6,15 +6,16 @@ use anyhow::{Context, Result, bail};
 use serde_json::{Map, Value, json};
 
 use crate::settings::bytecode::{
-    SettingsBytecode, SettingsBytecodeInstance, is_reference_object, reindex_reference_indices,
+    SettingsBytecodeInstance, is_reference_object, reindex_reference_indices,
 };
 use crate::snapshot::refs::remap_store_reference_ids;
 use crate::system::files::service_settings_path;
 
-use super::parse_jsonc_value;
 use super::projection::{
     clear_stage_target_children, find_document_target, projection_settings_id,
+    take_service_document,
 };
+use super::{keep_stage_document, parse_jsonc_value};
 
 fn validate_model_json_hierarchy(instances: &[Value]) -> Result<Vec<String>> {
     let mut ids = Vec::with_capacity(instances.len());
@@ -115,7 +116,7 @@ pub(super) fn stage_model_json(stage: &Path, target: &[String], source: &Path) -
         .first()
         .context("Model JSON target must include a service")?;
     let settings_path = service_settings_path(&stage.join(service));
-    let mut document = SettingsBytecode::read_file(&settings_path)?;
+    let mut document = take_service_document(stage, service)?;
     let target_index = find_document_target(&document, target)?;
     let mut used_ids = document
         .instances
@@ -260,7 +261,7 @@ pub(super) fn stage_model_json(stage: &Path, target: &[String], source: &Path) -
         reindex_reference_indices(&mut instance.properties, &indices_by_id);
         reindex_reference_indices(&mut instance.attributes, &indices_by_id);
     }
-    document.write_file(&settings_path)
+    keep_stage_document(settings_path, document)
 }
 
 fn flatten_rojo_model_json(root: &Map<String, Value>, target: &[String]) -> Result<Vec<Value>> {
@@ -476,6 +477,8 @@ pub(super) fn contains_reference_value(value: &Value) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use crate::settings::bytecode::SettingsBytecode;
+
     use super::*;
     use crate::settings::bytecode::SETTINGS_BINARY_VERSION;
 

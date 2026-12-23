@@ -75,7 +75,7 @@ use crate::settings::bytecode::property_edit::{
     read_for_structural_edit,
 };
 use crate::settings::bytecode::{
-    SETTINGS_BINARY_VERSION, SettingsBytecode, SettingsBytecodeInstance, encode_settings_bytecode,
+    SettingsBytecode, SettingsBytecodeInstance, encode_settings_bytecode,
     stabilize_reference_objects,
 };
 use crate::settings::equivalence::legacy_property_migration;
@@ -2160,6 +2160,7 @@ impl StoredPropertyForm {
 /// The successor Studio saves a content id under (an Animation's AnimationId
 /// as AnimationContent): the name a capture gives the store, with the same
 /// text as its value.
+#[cfg(any(windows, target_os = "macos", test))]
 pub(crate) fn content_successor(class_name: &str, logical: &str) -> Option<String> {
     let database = rbx_reflection_database::get().ok()?;
     let (_, migration) = legacy_property_migration(database, class_name, logical)?;
@@ -3289,7 +3290,7 @@ impl StorePropertyEdit<'_> {
         let preparing = crate::app::profile::span("studio prep");
         let mut studio = add_batch::StudioPrep::default();
         if let Some((before_document, _)) = &self.before {
-            studio.add_store(before_document, &self.document, self.service);
+            studio.add_store(before_document, &self.document, self.settings_file);
         }
         drop(preparing);
         let folders = FolderSpellings::respell(&writes, &removals, &[]);
@@ -3299,8 +3300,7 @@ impl StorePropertyEdit<'_> {
             .filter(|assignment| assignment.structural)
             .map(|assignment| assignment.index)
             .collect::<Vec<_>>();
-        let paths =
-            build_editor_instance_paths_for_indices(&self.document, self.service, &structural);
+        let paths = edit::studio_paths(&self.document, self.settings_file, &structural);
         let results = applied
             .iter()
             .map(|outcomes| {
@@ -3411,7 +3411,7 @@ pub(super) fn bytecode_apply_property_batch(args: BytecodeApplyPropertyBatchArgs
                 *source_path = loaded.root.join(canonical_relative);
             }
         }
-        stage.finish_projection(true)?;
+        stage.finish_projection(true, false)?;
         let operations = stage.preview_operations(&loaded.root)?;
         result.changed_paths = operations
             .iter()
@@ -5004,7 +5004,7 @@ pub(crate) fn pull_missing_service_store(settings_file: &Path) {
     if settings_file.exists() || !crate::daemon::can_ask_daemon(false) {
         return;
     }
-    let Some(service) = crate::project::storage::store_service_name(settings_file)
+    let Some(service) = crate::project::storage::service_of_store(settings_file)
         .filter(|name| check_service(name).is_ok())
     else {
         return;
@@ -5041,7 +5041,7 @@ pub(crate) fn pull_missing_service_store(settings_file: &Path) {
 
 pub(super) fn missing_service_store_error(settings_file: &Path) -> anyhow::Error {
     let service =
-        crate::project::storage::store_service_name(settings_file).filter(|name| !name.is_empty());
+        crate::project::storage::service_of_store(settings_file).filter(|name| !name.is_empty());
     match service {
         Some(service) => match check_service(&service) {
             Err(unknown) => unknown,
@@ -5061,26 +5061,7 @@ pub(super) fn ensure_service_store_exists(settings_file: &Path, service_hint: &s
     if settings_file.exists() {
         return Ok(());
     }
-    if !service_hint.trim().is_empty() {
-        check_service(service_hint.trim())?;
-    }
-    let mut document = SettingsBytecode {
-        version: SETTINGS_BINARY_VERSION,
-        instances: Vec::new(),
-    };
-    let service = Some(service_hint.trim().to_string())
-        .filter(|service| !service.is_empty())
-        .or_else(|| crate::project::storage::store_service_name(settings_file))
-        .unwrap_or_default();
-    if !service.is_empty() {
-        document.instances.push(SettingsBytecodeInstance::new(
-            "editor:0".to_string(),
-            service.clone(),
-            service,
-            None,
-        ));
-    }
-    document
+    add_batch::new_store_document(settings_file, service_hint)?
         .write_file(settings_file)
         .with_context(|| format!("Failed to create {}", settings_file.display()))
 }
@@ -5273,6 +5254,7 @@ mod case_move_tests {
 #[cfg(test)]
 mod content_successor_tests {
     use super::*;
+    use crate::settings::bytecode::SETTINGS_BINARY_VERSION;
 
     #[test]
     fn a_content_id_is_stored_under_the_name_studio_saves_it() {

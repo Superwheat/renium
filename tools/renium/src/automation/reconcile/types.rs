@@ -814,9 +814,8 @@ pub(crate) struct PullLease<'a> {
 }
 
 /// Whether a pull writes Studio's whole export as it stands, which only then
-/// is a baseline of `rbx ps`: every synced service, no file kept back, no
-/// layout that transforms the export (adapters, a temporary stage, linked
-/// packages).
+/// is a baseline of `rbx ps`: every synced service, no file kept back,
+/// nothing made from the export beside it (adapters, linked packages).
 #[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn pull_is_whole(args: &crate::cli::PullArgs) -> Result<bool> {
     let mut services = crate::snapshot::import::parse_services(&args.services)?;
@@ -826,15 +825,8 @@ pub(crate) fn pull_is_whole(args: &crate::cli::PullArgs) -> Result<bool> {
     if services != synced || args.export_all_properties || args.layout_src_root.is_some() {
         return Ok(false);
     }
-    Ok(
-        match config::try_load_project(None, Some(&args.project_root))? {
-            Some(loaded) => {
-                loaded.project.adapters.is_empty()
-                    && !config::project_requires_temporary_stage(&loaded)?
-            }
-            None => true,
-        },
-    )
+    Ok(config::try_load_project(None, Some(&args.project_root))?
+        .is_none_or(|loaded| loaded.project.adapters.is_empty()))
 }
 
 /// How a pull uses the held baseline: it answers from one Studio and the
@@ -918,7 +910,7 @@ pub(crate) fn pull_baseline<'a>(
             return Ok(Some(PullBaseline::Unchanged));
         }
         if unchanged && has_unsettled_push {
-            match plan_scoped_pull_after_push(args, &mut held) {
+            match plan_scoped_pull_after_push(&mut held) {
                 Ok(Some(scoped)) => return Ok(Some(PullBaseline::Scoped(Box::new(scoped)))),
                 Ok(None) => {}
                 Err(error) => log_global(
@@ -927,7 +919,7 @@ pub(crate) fn pull_baseline<'a>(
                 ),
             }
         } else {
-            match plan_scoped_pull(context, bridge, args, &mut held) {
+            match plan_scoped_pull(context, bridge, &mut held) {
                 Ok(Some(scoped)) => return Ok(Some(PullBaseline::Scoped(Box::new(scoped)))),
                 Ok(None) => {}
                 Err(error) => log_global(
@@ -1283,12 +1275,15 @@ fn log_touched(touched: &BTreeMap<String, Option<Vec<TouchedInstance>>>) {
     }
 }
 
-/// The store of each service the project holds, by path from its root.
+/// The stores a project holds, each with its service.
 #[cfg(any(windows, target_os = "macos"))]
-fn project_store_paths(root: &Path, src_dir: &Path) -> Result<BTreeMap<String, PathBuf>> {
-    crate::project::structural::service_store_paths(&root.join(src_dir))?
-        .into_iter()
-        .map(|(service, path)| Ok((service, path.strip_prefix(root)?.to_path_buf())))
+fn held_stores(project: &ProjectSnapshot) -> Vec<(String, &PathBuf, &SnapshotEntry)> {
+    (project.entries.iter())
+        .filter(|(path, _)| crate::snapshot::export::is_store_path(path))
+        .filter_map(|(path, entry)| {
+            let service = crate::project::storage::store_target(path)?.swap_remove(0);
+            Some((service, path, entry))
+        })
         .collect()
 }
 
@@ -1351,7 +1346,6 @@ pub(crate) fn merge_structural_changes(dst: &mut StructuralChanges, src: Structu
 #[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn referring_services_for_changes(
     project: &ProjectSnapshot,
-    stores: &BTreeMap<String, PathBuf>,
     changes: &StructuralChanges,
 ) -> Result<BTreeSet<String>> {
     let mut needles = Vec::new();
@@ -1363,12 +1357,12 @@ pub(crate) fn referring_services_for_changes(
     if needles.is_empty() {
         return Ok(BTreeSet::new());
     }
-    let referring = stores
-        .par_iter()
-        .filter(|(service, _)| !changes.contains_key(*service))
-        .map(|(service, path)| {
-            let Some(SnapshotEntry::File(bytes)) = project.entries.get(path) else {
-                return Ok(Some(service.clone()));
+    let referring = held_stores(project)
+        .into_par_iter()
+        .filter(|(service, ..)| !changes.contains_key(service))
+        .map(|(service, _, entry)| {
+            let SnapshotEntry::File(bytes) = entry else {
+                return Ok(Some(service));
             };
             let refers =
                 SettingsBytecode::has_reference_path_matching(bytes, &needles, |segments| {
@@ -1380,7 +1374,7 @@ pub(crate) fn referring_services_for_changes(
                         },
                     )
                 })?;
-            Ok(refers.then(|| service.clone()))
+            Ok(refers.then_some(service))
         })
         .collect::<Result<Vec<_>>>()?;
     Ok(referring.into_iter().flatten().collect())
@@ -1537,12 +1531,17 @@ pub(crate) fn structural_changes_between_snapshots(
     generated: Option<&ProjectSnapshot>,
 ) -> StructuralChanges {
     let root = Path::new(&context.root);
+    let loaded = config::try_load_project(None, Some(root)).ok().flatten();
     let latest = |path: &PathBuf| {
         generated
             .and_then(|generated| generated.entries.get(path))
             .or_else(|| after.entries.get(path))
     };
     let of_service = |service: &String| -> Option<Vec<StructuralPathChange>> {
+        // What the project maps into a service lies outside its folder.
+        if (loaded.as_ref()).is_some_and(|loaded| config::maps_into_service(loaded, service)) {
+            return None;
+        }
         let folder = Path::new(&context.source).join(service);
         let store = service_settings_path(&folder)
             .strip_prefix(root)
@@ -1675,7 +1674,6 @@ pub(crate) fn scoped_premise(
     now: &ProofScope,
     scope: &BTreeSet<String>,
     project: &ProjectSnapshot,
-    stores: &BTreeMap<String, PathBuf>,
 ) -> Result<ScopedPremise> {
     let ProofScope::Services {
         services,
@@ -1689,7 +1687,6 @@ pub(crate) fn scoped_premise(
         if services.is_subset(scope)
             && referring_services_for_changes(
                 project,
-                stores,
                 &structural_changes_from_touched(
                     &paths_moved_in_with(services, touched, values_only),
                     touched,
@@ -1752,25 +1749,20 @@ pub(crate) struct ScopedPull {
     /// capture, which the new baseline stands on.
     proof: Value,
     services: BTreeSet<String>,
-    stores: BTreeMap<String, PathBuf>,
     /// What Studio touched in each service between the two proofs.
     #[cfg_attr(not(windows), allow(dead_code))]
     touched: BTreeMap<String, Option<Vec<TouchedInstance>>>,
 }
 
 #[cfg(any(windows, target_os = "macos"))]
-fn plan_scoped_pull_after_push(
-    args: &crate::cli::PullArgs,
-    held: &mut Option<VerifiedFullPush>,
-) -> Result<Option<ScopedPull>> {
+fn plan_scoped_pull_after_push(held: &mut Option<VerifiedFullPush>) -> Result<Option<ScopedPull>> {
     let Some(entry) = held.as_ref() else {
         return Ok(None);
     };
     let Some(pushed) = entry.pushed_from_pull.as_ref() else {
         return Ok(None);
     };
-    let stores = project_store_paths(&args.project_root, &args.src_dir)?;
-    let referring = referring_services_for_changes(&entry.project, &stores, &pushed.structural)?;
+    let referring = referring_services_for_changes(&entry.project, &pushed.structural)?;
     let services = pushed
         .services
         .union(&referring)
@@ -1800,7 +1792,6 @@ fn plan_scoped_pull_after_push(
             held,
             proof,
             services,
-            stores,
             touched: BTreeMap::new(),
         }
     }))
@@ -1812,7 +1803,6 @@ fn plan_scoped_pull_after_push(
 pub(crate) fn plan_scoped_pull(
     context: &BoundContext,
     bridge: &BridgeServer,
-    args: &crate::cli::PullArgs,
     held: &mut Option<VerifiedFullPush>,
 ) -> Result<Option<ScopedPull>> {
     let (Some(entry), Some(runtime)) = (held.as_ref(), context.runtime_id.as_deref()) else {
@@ -1865,8 +1855,7 @@ pub(crate) fn plan_scoped_pull(
         not_scoped("Studio gave no new proof");
         return Ok(None);
     };
-    let stores = project_store_paths(&args.project_root, &args.src_dir)?;
-    let referring = referring_services_for_changes(&entry.project, &stores, &structural_changes)?;
+    let referring = referring_services_for_changes(&entry.project, &structural_changes)?;
     let services = moved.union(&referring).cloned().collect::<BTreeSet<_>>();
     if services.len() >= sync_services().len() {
         not_scoped("it covers every service");
@@ -1888,7 +1877,6 @@ pub(crate) fn plan_scoped_pull(
         held,
         proof,
         services,
-        stores,
         touched,
     }))
 }
@@ -1898,10 +1886,8 @@ impl ScopedPull {
     /// Whether the held files hold a PackageLink in the store of a service
     /// the pull writes.
     pub(crate) fn holds_package_link(&self) -> Result<bool> {
-        for service in &self.services {
-            let store =
-                (self.stores.get(service)).and_then(|store| self.held.project.entries.get(store));
-            if super::merge::holds_package_link(store)? {
+        for (service, _, store) in held_stores(&self.held.project) {
+            if self.services.contains(&service) && super::merge::holds_package_link(Some(store))? {
                 return Ok(true);
             }
         }
@@ -1930,14 +1916,11 @@ impl ScopedPull {
             .runtime_id
             .as_deref()
             .context("Studio context has no edit-mode runtime")?;
-        let root = Path::new(&context.root);
-        let pulled = (self.services.iter())
-            .flat_map(|service| {
-                let folder = Path::new(&context.source).join(service);
-                [service_settings_path(&folder), folder]
-            })
-            .map(|path| Ok(path.strip_prefix(root)?.to_path_buf()))
-            .collect::<Result<Vec<_>>>()?;
+        let pulled = crate::snapshot::export::service_publish_paths(
+            Path::new(&context.root),
+            &bound_context::source_dir(context)?,
+            &self.services.iter().cloned().collect::<Vec<_>>(),
+        )?;
         #[cfg(windows)]
         if let Some((published, premise)) = self.pull_instances(bridge, runtime, args)? {
             if let Err(error) = self.keep(bridge, runtime, &args.project_root, &published, premise)
@@ -1966,7 +1949,6 @@ impl ScopedPull {
                     &ProofScope::parse(&state["pushProofScope"]),
                     &self.services,
                     &self.held.project,
-                    &self.stores,
                 )?
             };
             if premise == ScopedPremise::False {
@@ -2281,12 +2263,6 @@ mod structural_diff_tests {
     #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn plan_scoped_pull_after_push_scopes_to_pushed_and_referring_services() {
-        let root = crate::tests::support::temp_dir("r10-scoped-pull-after-push");
-        let src = root.join("src");
-        fs::create_dir_all(src.join("Workspace")).unwrap();
-        fs::create_dir_all(src.join("ReplicatedStorage")).unwrap();
-        fs::create_dir_all(src.join("ServerStorage")).unwrap();
-
         let ws_doc = SettingsBytecode {
             version: 12,
             instances: vec![
@@ -2334,11 +2310,8 @@ mod structural_diff_tests {
         let rep_bytes = encode_settings_bytecode(&rep_doc).unwrap();
         let ss_bytes = encode_settings_bytecode(&ss_doc).unwrap();
         let ws_rel = PathBuf::from("src/Workspace/__roblox_sync_settings.renium");
-        let rep_rel = PathBuf::from("src/ReplicatedStorage/__roblox_sync_settings.renium");
-        let ss_rel = PathBuf::from("src/ServerStorage/__roblox_sync_settings.renium");
-        fs::write(root.join(&ws_rel), &ws_bytes).unwrap();
-        fs::write(root.join(&rep_rel), &rep_bytes).unwrap();
-        fs::write(root.join(&ss_rel), &ss_bytes).unwrap();
+        let rep_rel = PathBuf::from("instances/ReplicatedStorage/Core/Links.renium");
+        let ss_rel = PathBuf::from("instances/ServerStorage.renium");
         let entries = BTreeMap::from([
             (ws_rel, SnapshotEntry::File(ws_bytes)),
             (rep_rel, SnapshotEntry::File(rep_bytes)),
@@ -2370,18 +2343,7 @@ mod structural_diff_tests {
             relay: None,
         };
         let mut held = Some(entry);
-        let args = crate::cli::PullArgs {
-            project_root: root.clone(),
-            src_dir: PathBuf::from("src"),
-            services: Vec::new(),
-            bridge: crate::cli::BridgeConnectionArgs::default_connection(),
-            export_all_properties: false,
-            quiet_timings: true,
-            replace_local: false,
-            guard: None,
-            layout_src_root: None,
-        };
-        let scoped = plan_scoped_pull_after_push(&args, &mut held)
+        let scoped = plan_scoped_pull_after_push(&mut held)
             .unwrap()
             .expect("must return scoped pull plan");
         assert!(
@@ -2396,6 +2358,5 @@ mod structural_diff_tests {
             !scoped.services.contains("ServerStorage"),
             "unrelated ServerStorage must NOT be captured"
         );
-        let _ = fs::remove_dir_all(&root);
     }
 }
