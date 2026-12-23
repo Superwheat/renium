@@ -691,7 +691,8 @@ function BridgeLooks.create(context)
 		return result
 	end
 
-	-- A path in Workspace, or the only instance of that name anywhere in it.
+	-- A path in Workspace, or the only instance of that name anywhere in it. A
+	-- part named like the model it is in is not another one.
 	function api.find(path: string)
 		local target, problem = context.resolve(path)
 		if target then
@@ -700,7 +701,7 @@ function BridgeLooks.create(context)
 		local name = string.gsub(string.match(path, "([^%.]+)$") or path, "%[%d+%]$", "")
 		local places = {}
 		for _, instance in workspace:GetDescendants() do
-			if instance.Name == name and (instance:IsA("PVInstance") or instance:IsA("Folder")) then
+			if instance.Name == name and (instance:IsA("PVInstance") or instance:IsA("Folder")) and instance:FindFirstAncestor(name) == nil then
 				table.insert(places, instance)
 			end
 		end
@@ -711,7 +712,7 @@ function BridgeLooks.create(context)
 		for index = 1, math.min(#places, 5) do
 			table.insert(names, context.pathOf(places[index]))
 		end
-		return nil, if #names > 0 then `{problem}. There are {#places} named {name}: {table.concat(names, ", ")}` else problem
+		return nil, if #names > 0 then `Name one of the {#places} {name}: {table.concat(names, ", ")}` else problem
 	end
 
 	return api

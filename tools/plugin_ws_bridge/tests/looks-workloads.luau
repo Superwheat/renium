@@ -92,6 +92,13 @@ function Fake:IsDescendantOf(ancestor)
 	end
 	return parent ~= nil
 end
+function Fake:FindFirstAncestor(name)
+	local parent = self.Parent
+	while parent and parent.Name ~= name do
+		parent = parent.Parent
+	end
+	return parent
+end
 function Fake:FindFirstAncestorOfClass(class)
 	local parent = self.Parent
 	while parent and parent.ClassName ~= class do
@@ -484,7 +491,8 @@ assert(eye.CFrame == CFrame.new(1, 2, 3) and eye.CameraType == Enum.CameraType.C
 local wrong = view.cameraCapture({ action = "prepare", path = "Nobody", hideUi = true }, nil, "lease")
 assert(not wrong.ok and string.find(wrong.error, "Nobody") and StarterGui.ShowDevelopmentGui, "A wrong path leaves nothing hidden")
 local map = new("Folder", Workspace, { Name = "Map" })
-part(map, "Crate", Vector3.new(0, 2, -40), Vector3.new(4, 4, 4))
+local crate = part(map, "Crate", Vector3.new(0, 2, -40), Vector3.new(4, 4, 4))
+part(crate, "Crate", Vector3.new(0, 2, -40), Vector3.new(4, 4, 4))
 local nested = view.cameraCapture({ action = "prepare", path = "Workspace.Crate", position = { 0, 10, -60 }, fov = 30 }, nil, nil)
 assert(nested.ok and nested.lookAt == "Workspace.Map.Crate" and nested.fov == 30 and math.abs(nested.from[3] + 60) < 1e-3, "The only Crate in the place, from the given point")
 assert(view.release() == 1 and eye.FieldOfView == 70)

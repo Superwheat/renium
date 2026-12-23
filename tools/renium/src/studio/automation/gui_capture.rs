@@ -8,31 +8,24 @@ pub(super) struct Picture {
     pub(super) wrong: Vec<(f64, String)>,
 }
 
-/// `look` is what to ask the captured runtime about its picture.
+/// `see` tells what the captured runtime sees, in the preview a token names.
 pub(super) fn capture(
     args: &ShotArgs,
     bridge: &BridgeServer,
     target: BridgeTarget,
     window: &input_inject::StudioWindow,
     output: &Path,
-    mut look: Value,
+    see: impl Fn(Option<&Value>) -> Value,
 ) -> Result<Picture> {
     let player = args.player.as_deref();
     let drawn_size = || drawn_viewport_size(bridge, target, player);
-    let mut see = |token: Option<&Value>| {
-        if let Some(token) = token {
-            look["token"] = token.clone();
-        }
-        looks::ask(bridge, target, player, look.take())
-    };
     if args.preview.is_none()
         && args.crop.is_none()
         && args.annotate.is_none()
         && args.wait_assets.is_none()
     {
-        let (width, height, pixels) =
-            input_inject::capture_window_png(window, output, &drawn_size)?;
-        let seen = see(None);
+        let (width, height, pixels, seen) =
+            input_inject::capture_window_png(window, output, &drawn_size, || see(None))?;
         return Ok(Picture {
             width,
             height,

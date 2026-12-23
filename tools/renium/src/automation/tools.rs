@@ -2053,6 +2053,24 @@ mod tests {
     }
 
     #[test]
+    fn a_read_target_names_lines_or_functions_after_its_path() {
+        let named = |target| {
+            let (path, lines, functions) = super::split_target(target);
+            (path, lines.len(), functions)
+        };
+        assert_eq!(named("Main"), ("Main", 0, vec![]));
+        assert_eq!(
+            named("Main:Buy,Shop.Sell"),
+            ("Main", 0, vec!["Buy", "Shop.Sell"])
+        );
+        assert_eq!(named("Main:Shop:Buy"), ("Main", 0, vec!["Shop:Buy"]));
+        assert_eq!(named("src/A.luau:1-60,200-"), ("src/A.luau", 2, vec![]));
+        assert_eq!(named("C:/x/A.luau"), ("C:/x/A.luau", 0, vec![]));
+        assert_eq!(named("C:\\x\\A.luau:16-19"), ("C:\\x\\A.luau", 1, vec![]));
+        assert_eq!(named("C:/x/A.luau:Buy"), ("C:/x/A.luau", 0, vec!["Buy"]));
+    }
+
+    #[test]
     fn a_grep_takes_a_regular_expression_and_a_path_scope() {
         let root = crate::system::files::create_unique_directory(
             &std::env::temp_dir(),

@@ -4949,11 +4949,12 @@ pub(crate) fn ui_result(args: &UiArgs, bridge: &BridgeServer) -> Result<Value> {
         };
     let mut result = result;
     let wrong = looks::lines(&json!({ "lines": result["looksWrong"].take() }), None);
-    match looks::told(bridge, wrong, path.as_deref() != Some("PlayerGui")) {
-        Some(wrong) => result["looksWrong"] = json!(wrong),
-        None => result = compact_json(result),
-    }
-    Ok(result)
+    result["looksWrong"] = json!(looks::told(
+        bridge,
+        wrong,
+        path.as_deref() != Some("PlayerGui")
+    ));
+    Ok(compact_json(result))
 }
 
 pub(crate) fn type_result(args: &TypeArgs, bridge: &BridgeServer) -> Result<Value> {
@@ -5665,20 +5666,23 @@ pub(crate) fn shot_result(args: &ShotArgs, bridge: &BridgeServer) -> Result<Valu
         && !args.view.no_ui
         && (gui_target == BridgeTarget::Client || args.preview.is_some());
     let thing = view.as_ref().and_then(|view| view.said["lookAt"].as_str());
-    let look = json!({
-        "ui": sees_ui,
-        "path": args.crop.as_ref().or(args.annotate.as_ref()),
-        "world": args.view.look_at.is_none() || thing.is_some(),
-        "target": thing,
-    });
-    let picture = gui_capture::capture(args, bridge, gui_target, &window, &output, look);
+    let see = |token: Option<&Value>| {
+        let look = json!({
+            "ui": sees_ui,
+            "path": args.crop.as_ref().or(args.annotate.as_ref()),
+            "token": token,
+            "world": args.view.look_at.is_none() || thing.is_some(),
+            "target": thing,
+        });
+        let mut seen = looks::ask(bridge, gui_target, player, look);
+        if play_running && args.view.look_at.is_none() {
+            seen["edit"] = looks::ask(bridge, BridgeTarget::Edit, None, json!({ "world": true }));
+        }
+        seen
+    };
+    let picture = gui_capture::capture(args, bridge, gui_target, &window, &output, see);
     let said = view.map(|view| view.give_back(bridge)).transpose();
     let picture = picture?;
-    let mut wrong = picture.wrong;
-    if play_running && args.view.look_at.is_none() {
-        let edit = looks::ask(bridge, BridgeTarget::Edit, None, json!({ "world": true }));
-        wrong.extend(looks::lines(&edit, None));
-    }
     let named = args.view.look_at.is_some() || args.crop.is_some() || args.preview.is_some();
     let mut result = json!({
         "ok": true,
@@ -5709,7 +5713,7 @@ pub(crate) fn shot_result(args: &ShotArgs, bridge: &BridgeServer) -> Result<Valu
             result["view"] = said;
         }
     }
-    if let Some(wrong) = looks::told(bridge, wrong, named) {
+    if let Some(wrong) = looks::told(bridge, picture.wrong, named) {
         result["looksWrong"] = json!(wrong);
     }
     Ok(result)
@@ -5770,7 +5774,17 @@ impl View {
             Some(&runtime),
             None,
         )?;
-        ensure_plugin_api_ok(&said)?;
+        if let Err(error) = ensure_plugin_api_ok(&said) {
+            let reason = missing_step(&error.to_string())
+                .and_then(|(parent, name)| {
+                    explain_missing(bridge, target, player, parent, name, 0.)
+                })
+                .map(|(reason, _)| reason);
+            return Err(match reason {
+                Some(reason) => anyhow!("{error:#}: {reason}"),
+                None => error,
+            });
+        }
         let token = said["token"].take();
         if said["held"] == false {
             said["note"] = json!(
@@ -5820,6 +5834,13 @@ fn test_launch_clients(bridge: &BridgeServer, launch: &TestLaunch) -> Vec<Value>
                     || entry["role"] == BRIDGE_ROLE_PLAY_CLIENT)
         })
         .collect()
+}
+
+/// The parent and the name in the plugin's word that a path leads nowhere.
+fn missing_step(error: &str) -> Option<(&str, &str)> {
+    let (_, step) = error.split_once("Path segment '")?;
+    let (name, parent) = step.split_once("' not found under ")?;
+    Some((parent, name))
 }
 
 fn parse_vector3(text: &str, label: &str) -> Result<[f64; 3]> {

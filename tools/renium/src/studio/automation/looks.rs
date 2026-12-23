@@ -14,7 +14,7 @@ pub(super) type Pixels<'a> = (u32, u32, &'a [u8]);
 type Line = (f64, String);
 
 /// Asks one runtime what it sees. A picture is worth having without this, so
-/// a runtime that does not answer is no fault.
+/// a runtime that does not answer only makes a line.
 pub(super) fn ask(
     bridge: &BridgeServer,
     target: BridgeTarget,
@@ -29,16 +29,24 @@ pub(super) fn ask(
             player,
             Some(Duration::from_secs(3)),
         )
-        .unwrap_or_default()
+        .unwrap_or_else(|error| json!({ "problem": error.to_string() }))
 }
 
+/// The faults in what a runtime saw, and Edit under `edit` with it.
 pub(super) fn lines(seen: &Value, picture: Option<Pixels<'_>>) -> Vec<Line> {
-    let mut lines = ["world", "lines"]
-        .iter()
-        .filter_map(|key| seen[*key].as_array())
-        .flatten()
-        .filter_map(|line| Some((line["w"].as_f64()?, line["t"].as_str()?.to_string())))
-        .collect::<Vec<_>>();
+    let mut lines = Vec::new();
+    for part in [seen, &seen["edit"]] {
+        let told = ["world", "lines"]
+            .iter()
+            .filter_map(|key| part[*key].as_array())
+            .flatten();
+        lines.extend(
+            told.filter_map(|line| Some((line["w"].as_f64()?, line["t"].as_str()?.to_string()))),
+        );
+        if let Some(problem) = part["problem"].as_str() {
+            lines.push((0., format!("could not look at everything: {problem}")));
+        }
+    }
     if let Some(picture) = picture {
         off_center(seen, picture, &mut lines);
     }
@@ -240,6 +248,24 @@ fn drawn_offset(
     if plain * 10 < edge.len() * 9 || color.is_some_and(|color| apart(color, ground) < 90) {
         return None;
     }
+    // The frame must end in the picture where its box does: a window that was
+    // still sliding when the picture was taken is beside it.
+    let (middle_x, middle_y) = (frame.left + frame.width / 2., frame.top + frame.height / 2.);
+    let beside = [
+        (frame.left - 2., middle_y),
+        (frame.left + frame.width + 1., middle_y),
+        (middle_x, frame.top - 2.),
+        (middle_x, frame.top + frame.height + 1.),
+    ];
+    if beside.iter().any(|(x, y)| {
+        *x >= 0.
+            && *y >= 0.
+            && *x < f64::from(width)
+            && *y < f64::from(height)
+            && apart(at(*x as i64, *y as i64), ground) <= 12
+    }) {
+        return None;
+    }
     let drawn = |p: [u8; 3]| match color {
         Some(color) => apart(p, color) <= 60,
         None => apart(p, ground) > 60,
@@ -267,8 +293,8 @@ fn drawn_offset(
     };
     (count >= 8 && whole && meant).then(|| {
         (
-            (low_x + high_x) as f64 / 2. - (frame.left + frame.width / 2.),
-            (low_y + high_y) as f64 / 2. - (frame.top + frame.height / 2.),
+            (low_x + high_x) as f64 / 2. - middle_x,
+            (low_y + high_y) as f64 / 2. - middle_y,
         )
     })
 }
@@ -339,6 +365,8 @@ mod tests {
             told_of(&[button, shine, letters(262, 232)], label("PLAY")),
             none
         );
+        let sliding = ([200, 208, 200, 80], BLUE);
+        assert_eq!(told_of(&[sliding, letters(262, 232)], label("PLAY")), none);
         let halves = ([200, 200, 200, 40], [220, 60, 60]);
         assert_eq!(
             told_of(&[button, halves, letters(262, 232)], label("PLAY")),
@@ -390,6 +418,10 @@ mod tests {
             from: Some(from.into()),
             ..Default::default()
         };
+        assert_eq!(
+            missing_step("Path segment 'Old Shop' not found under Workspace.Map"),
+            Some(("Workspace.Map", "Old Shop"))
+        );
         let lost = look(point("-4,5,6")).unwrap().unwrap();
         assert!(lost.said["note"].as_str().unwrap().contains("did not hold"));
         assert!(look(point("1,2,3")).is_err());
@@ -427,5 +459,16 @@ mod tests {
         );
         assert_eq!(told(&bridge, lines(&changed, None), true).unwrap().len(), 2);
         assert_eq!(told(&bridge, lines(&json!({}), None), false), None);
+        let built = json!({ "edit": {
+            "world": [{ "t": "Workspace.Tree: floats 1.0 studs above Workspace.Baseplate", "w": 80 }],
+            "problem": "no camera",
+        } });
+        assert_eq!(
+            told(&bridge, lines(&built, None), false).unwrap(),
+            [
+                "Workspace.Tree: floats 1.0 studs above Workspace.Baseplate",
+                "could not look at everything: no camera"
+            ]
+        );
     }
 }

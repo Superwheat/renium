@@ -547,7 +547,10 @@ fn look(
             false,
             Some(&args.bridge),
         );
-        entry["looksWrong"] = screen.map_or(Value::Null, |mut screen| screen["looksWrong"].take());
+        entry["looksWrong"] = match screen {
+            Ok(mut screen) => screen["looksWrong"].take(),
+            Err(error) => json!([format!("could not look at the screen: {error:#}")]),
+        };
     }
     if entry["looksWrong"].is_null()
         && let Some(entry) = entry.as_object_mut()
@@ -962,19 +965,26 @@ pub(super) mod tests {
     fn a_device_without_a_picture_still_tells_what_looks_wrong_there() {
         crate::daemon::TEST_DAEMON.set(Some(|operation, params| match operation {
             op::DEVICE => json!({ "ok": true, "action": "set", "playRunning": true }),
+            op::UI if params["player"] == "2" => Value::Null,
             op::UI => {
                 assert_eq!(params["path"], "PlayerGui");
                 json!({ "ok": true, "looksWrong": ["Shop.Close: 20x20 px, too small to tap"] })
             }
             _ => panic!("unexpected operation {operation}"),
         }));
-        let args = StudioDeviceArgs::try_parse_from(["dev", "set", "iPhone 7"]).unwrap();
-        let (_, output, _) = capture_output(CaptureMode::Structured, || command(args));
-        crate::daemon::TEST_DAEMON.set(None);
+        let wrong = |player| {
+            let line = ["dev", "set", "iPhone 7", "-p", player];
+            let args = StudioDeviceArgs::try_parse_from(line).unwrap();
+            let (_, output, _) = capture_output(CaptureMode::Structured, || command(args));
+            output.unwrap()["looksWrong"].take()
+        };
         assert_eq!(
-            output.unwrap()["looksWrong"],
+            wrong("1"),
             json!(["Shop.Close: 20x20 px, too small to tap"])
         );
+        let unseen = wrong("2")[0].as_str().unwrap().to_string();
+        assert!(unseen.starts_with("could not look at the screen: "));
+        crate::daemon::TEST_DAEMON.set(None);
     }
 
     #[test]

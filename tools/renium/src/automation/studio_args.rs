@@ -400,6 +400,9 @@ mod tests {
             ),
             json!(received)
         );
+        let old = "sc --camera-position -4,5,6 --look-at 0,5,0";
+        let old = ShotArgs::try_parse_from(old.split(' ')).unwrap().view;
+        assert_eq!(old.from.as_deref(), Some("-4,5,6"));
         assert!(ShotArgs::try_parse_from(["sc", "--from", "1,2,3"]).is_err());
         assert!(shot(Path::new("."), &json!({ "view": { "look": 1 } })).is_err());
     }

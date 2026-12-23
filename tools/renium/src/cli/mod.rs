@@ -2949,6 +2949,7 @@ pub(super) struct CameraArgs {
     #[arg(
         help = "Look from here instead of the chosen side",
         long,
+        alias = "camera-position",
         value_name = "X,Y,Z",
         allow_hyphen_values = true,
         requires = "look_at"
