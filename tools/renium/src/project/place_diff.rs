@@ -1012,6 +1012,12 @@ impl<'a> Named<'a> {
 
     /// Puts the path of the instance a value refers to in its place.
     fn name_reference(&self, value: &mut Value) {
+        if value["_type"] == "ExternalRef" {
+            let names = value["path"].as_array().into_iter().flatten();
+            let path = names.filter_map(Value::as_str).collect::<Vec<_>>();
+            *value = json!(path.join("."));
+            return;
+        }
         if value["_type"] != "Ref" {
             return;
         }

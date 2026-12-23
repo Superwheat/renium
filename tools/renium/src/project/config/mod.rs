@@ -1642,25 +1642,32 @@ pub(crate) fn scripts_of_folder<T>(
     Ok(kept)
 }
 
-fn source_owner_relative_path(loaded: &LoadedProject, source: &Path) -> Option<PathBuf> {
-    let source = absolute_path(source);
-    let mut roots = vec![absolute_path(
-        &loaded.root.join(&loaded.project.source_root),
-    )];
-    roots.extend(
+/// The source root and what the tree and the mounts map, the deepest first.
+fn mapped_sources(loaded: &LoadedProject) -> Vec<PathBuf> {
+    let mut sources = vec![loaded.project.source_root.clone()];
+    sources.extend(
         project_tree_nodes(&loaded.project.tree)
             .into_iter()
-            .filter_map(|(_, node)| node.path.map(|path| absolute_path(&loaded.root.join(path)))),
+            .filter_map(|(_, node)| node.path),
     );
-    roots.extend(
-        loaded
-            .project
-            .mounts
-            .iter()
-            .map(|mount| absolute_path(&loaded.root.join(&mount.source))),
-    );
-    roots.sort_by_key(|root| std::cmp::Reverse(root.components().count()));
-    roots.into_iter().find_map(|root| {
+    sources.extend((loaded.project.mounts.iter()).map(|mount| mount.source.clone()));
+    let mut sources = sources
+        .iter()
+        .map(|source| absolute_path(&loaded.root.join(source)))
+        .collect::<Vec<_>>();
+    sources.sort_by_key(|source| {
+        (
+            std::cmp::Reverse(source.components().count()),
+            source.clone(),
+        )
+    });
+    sources.dedup();
+    sources
+}
+
+fn source_owner_relative_path(loaded: &LoadedProject, source: &Path) -> Option<PathBuf> {
+    let source = absolute_path(source);
+    mapped_sources(loaded).into_iter().find_map(|root| {
         if root.is_file() {
             (source == root).then(|| root.file_name().map(PathBuf::from).unwrap_or_default())
         } else {

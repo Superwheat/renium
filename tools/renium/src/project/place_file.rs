@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use rbx_dom_weak::types::{Ref as RbxRef, Variant as RbxVariant};
-use rbx_dom_weak::{Instance as RbxInstance, Ustr, WeakDom as RbxWeakDom};
+use rbx_dom_weak::{Instance as RbxInstance, InstanceBuilder, Ustr, WeakDom as RbxWeakDom};
 use rbx_reflection::{DataType, PropertyKind, PropertySerialization, ReflectionDatabase};
 use serde_json::{Map, Value, json};
 
@@ -95,6 +95,101 @@ fn file_format(path: &Path) -> Result<RbxPlaceFormat> {
 /// `place_dom` as `RbxPlaceFormat::read_sparse` reads it.
 pub(super) fn sparse_place_dom(path: &Path) -> Result<rbx_binary::SparseDom> {
     file_format(path)?.read_sparse(path)
+}
+
+fn is_model(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|kind| kind.eq_ignore_ascii_case("rbxm") || kind.eq_ignore_ascii_case("rbxmx"))
+}
+
+/// The names of a path from its service down, each with its number among its
+/// namesakes.
+fn one_path(path: &str) -> Result<Vec<(String, usize)>> {
+    let (names, ordinals) = crate::bytecode::parse_path_segments(path)
+        .map(crate::bytecode::split_inline_ordinals)
+        .with_context(|| format!("Invalid path {path:?}. Run `rbx cmp --help`"))?;
+    Ok(numbered(names, ordinals))
+}
+
+fn numbered(names: Vec<String>, ordinals: Vec<usize>) -> Vec<(String, usize)> {
+    let ordinals = ordinals.into_iter().chain(std::iter::repeat(1));
+    names.into_iter().zip(ordinals).collect()
+}
+
+/// The classes of what stands around the one instance a model is compared
+/// with, in both places: the comparison pairs instances of one class.
+const AROUND: &str = "Folder";
+const NAMESAKE: &str = "Configuration";
+
+/// Makes a model the place that holds its instance at `path`, and there alone.
+fn stand_model_at(dom: &mut RbxWeakDom, path: &[(String, usize)]) -> Result<()> {
+    let [root] = *dom.root().children() else {
+        bail!(
+            "The model holds {} instances at its top, and `rbx cmp` compares a model of one",
+            dom.root().children().len()
+        );
+    };
+    dom.transfer_within(root, RbxRef::none());
+    let stand_in = stand_in_at(dom, path);
+    let parent = dom.get_by_ref(stand_in).map(RbxInstance::parent);
+    dom.destroy(stand_in);
+    dom.transfer_within(root, parent.context("--path names no instance")?);
+    let root = dom.get_by_ref_mut(root).context("The model is empty")?;
+    root.name.clone_from(&path[path.len() - 1].0);
+    Ok(())
+}
+
+/// The instance at `path`, which stands there from now on if none did.
+fn stand_in_at(dom: &mut RbxWeakDom, path: &[(String, usize)]) -> RbxRef {
+    let mut at = dom.root_ref();
+    for (depth, (name, ordinal)) in path.iter().enumerate() {
+        let mut namesakes = namesakes(dom, at, name);
+        while namesakes.len() < *ordinal {
+            let class = match namesakes.len() + 1 == *ordinal {
+                false => NAMESAKE,
+                true if depth == 0 => name,
+                true => AROUND,
+            };
+            namesakes.push(dom.insert(at, InstanceBuilder::new(class).with_name(name)));
+        }
+        at = namesakes[ordinal - 1];
+    }
+    at
+}
+
+/// Gives what stands around the instance at `path` the classes
+/// `stand_in_at` gives it.
+fn set_apart(dom: &mut RbxWeakDom, path: &[(String, usize)]) {
+    let mut parent = dom.root_ref();
+    for (depth, (name, ordinal)) in path.iter().enumerate() {
+        let namesakes = namesakes(dom, parent, name);
+        let Some(&chosen) = namesakes.get(ordinal - 1) else {
+            return;
+        };
+        for namesake in namesakes {
+            let class = match namesake == chosen {
+                false => NAMESAKE,
+                true if depth == 0 || depth + 1 == path.len() => continue,
+                true => AROUND,
+            };
+            if let Some(instance) = dom.get_by_ref_mut(namesake) {
+                instance.class = class.into();
+                instance.properties.clear();
+            }
+        }
+        parent = chosen;
+    }
+}
+
+fn namesakes(dom: &RbxWeakDom, parent: RbxRef, name: &str) -> Vec<RbxRef> {
+    let named = |child: &RbxRef| {
+        dom.get_by_ref(*child)
+            .is_some_and(|child| child.name == name)
+    };
+    (dom.get_by_ref(parent).into_iter())
+        .flat_map(|parent| parent.children().iter().copied())
+        .filter(named)
+        .collect()
 }
 
 fn descendants(dom: &RbxWeakDom) -> Descendants<'_> {
@@ -628,7 +723,7 @@ impl PlaceScripts {
     /// script with its Source.
     pub(super) fn of_file(path: &Path) -> Result<Self> {
         if path.is_dir() {
-            return Ok(Self::of_dom(&project_dom(path)?));
+            return Ok(Self::of_dom(&project_dom(path, None)?));
         }
         let format = file_format(path)?;
         let database =
@@ -743,18 +838,40 @@ fn difference_value(
     Value::Object(value)
 }
 
-fn project_dom(root: &Path) -> Result<RbxWeakDom> {
+fn project_dom(root: &Path, instead: Option<String>) -> Result<RbxWeakDom> {
     let loaded = config::load_project(Some(root), None)?;
     let projection = config::stage_project(&loaded)?;
-    Ok(build_rbx_place(
+    stores_dom(
         projection.root(),
         projected_services(projection.root())?,
-        None,
-        false,
-        false,
-        true,
-    )?
-    .dom)
+        instead,
+    )
+}
+
+/// The stores of a project as a place. Those of some services still refer to
+/// what the others hold: something stands there for it, which a comparison of
+/// the services of the project alone does not see. For another one, `instead`
+/// is the command that compares these alone.
+fn stores_dom(root: &Path, services: Vec<String>, instead: Option<String>) -> Result<RbxWeakDom> {
+    let mut build = build_rbx_place(root, services.clone(), None, false, false, true)?;
+    for mut reference in std::mem::take(&mut build.outside_references) {
+        let Some((names, ordinals)) = reference.path.take() else {
+            continue;
+        };
+        if names.first().is_none_or(|name| services.contains(name)) {
+            continue;
+        }
+        if let Some(instead) = &instead {
+            bail!(
+                "{} refers to {}, which the project does not hold. Compare the services it holds with `{instead}`",
+                reference.from,
+                reference.to
+            );
+        }
+        let target = stand_in_at(&mut build.dom, &numbered(names, ordinals));
+        reference.point_at(target, &mut build.dom);
+    }
+    Ok(build.dom)
 }
 
 fn side(path: &Path) -> Value {
@@ -892,6 +1009,7 @@ fn copy_sides(
 ) -> Result<()> {
     for side in std::iter::once(&mut args.input).chain(&mut args.against) {
         if side.exists()
+            || is_model(side)
             || side
                 .extension()
                 .is_some_and(|kind| kind == "rbxl" || kind == "rbxlx")
@@ -954,6 +1072,23 @@ fn compare_places(
             *name = known;
         }
     }
+    let models = [
+        is_model(&args.input),
+        args.against.as_deref().is_some_and(is_model),
+    ];
+    let one_model = models[0] != models[1];
+    if one_model && args.path.len() != 1 {
+        bail!(
+            "A model says nothing of where its instance stands. Name the one instance to compare it with: `rbx cmp {}{} --path SERVICE.PATH`",
+            args.input.display(),
+            (args.against.as_ref()).map_or_else(String::new, |path| format!(" {}", path.display()))
+        );
+    }
+    let model_path = match one_model {
+        true => one_path(&args.path[0])?,
+        false => Vec::new(),
+    };
+    let model_service = (model_path.first()).map(|(name, _)| BTreeSet::from([name.clone()]));
     let folder = args.against.take_if(|path| path.is_dir());
     let project = folder.as_deref().or(project);
     if !args.full {
@@ -964,7 +1099,9 @@ fn compare_places(
     let read = |path: &Path| -> Result<RbxWeakDom> {
         let read = std::time::Instant::now();
         let dom = if path.is_dir() {
-            project_dom(path)?
+            let instead = (args.against.as_ref())
+                .map(|place| format!("rbx cmp {} {}", place.display(), path.display()));
+            project_dom(path, instead)?
         } else {
             file_format(path)?.read_for_comparison(path)?
         };
@@ -997,6 +1134,11 @@ fn compare_places(
             unsaved_service.borrow_mut()[side] =
                 super::place_diff::omit_unsaved_service_properties(dom)?;
         }
+        if one_model && models[side] {
+            stand_model_at(dom, &model_path)?;
+        } else if one_model {
+            set_apart(dom, &model_path);
+        }
         Ok(())
     };
     let (mut result, project_path) = if let Some(against) = &args.against {
@@ -1013,7 +1155,7 @@ fn compare_places(
         let result = super::place_diff::compare(
             &mut || place(&args.input, 0),
             &mut || place(against, 1),
-            None,
+            model_service.as_ref(),
             &args,
         )?;
         (result, against.clone())
@@ -1035,8 +1177,7 @@ fn compare_places(
             &mut || -> Result<RbxWeakDom> {
                 let services = services.clone();
                 let built = std::time::Instant::now();
-                let mut dom =
-                    build_rbx_place(projection.root(), services, None, false, false, true)?.dom;
+                let mut dom = stores_dom(projection.root(), services, None)?;
                 let saved = std::time::Instant::now();
                 alike(&mut dom, 1)?;
                 crate::app::output::log_global(
@@ -1050,7 +1191,7 @@ fn compare_places(
                 crate::daemon::memory::release_between_phases();
                 Ok(dom)
             },
-            Some(&service_set),
+            Some(model_service.as_ref().unwrap_or(&service_set)),
             &args,
         )?;
         (result, loaded.path)

@@ -63,7 +63,7 @@ pub(super) const COMMAND_EXAMPLES: &[(&str, &str)] = &[
     ),
     (
         "cmp",
-        "Examples:\n  rbx cmp Place.rbxl\n  rbx cmp Before.rbxl After.rbxlx --all\n  rbx cmp HEAD\n  rbx cmp studio --path Workspace.Map",
+        "Examples:\n  rbx cmp Place.rbxl\n  rbx cmp Before.rbxl After.rbxlx --all\n  rbx cmp HEAD\n  rbx cmp studio --path Workspace.Map\n  rbx cmp Car.rbxm --path Workspace.Cars.Car",
     ),
     ("dr", "Examples:\n  rbx dr"),
     (

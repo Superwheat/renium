@@ -174,6 +174,14 @@ fn validate_project_prints_a_line_in_text_mode_and_counts_in_json_mode() {
         fx.json(&["pv", "--project", &fx.path("mapped")]).ok()["project"],
         json!("<root>/mapped/renium.project.jsonc")
     );
+    fs::write(fx.path("mapped/shared/items.csv"), "a,b\n").unwrap();
+    fs::write(fx.path("mapped/src/generated/skip.json"), "{}").unwrap();
+    assert_eq!(
+        fx.json(&["pv", "--project", &mapped]).ok()["warning"],
+        json!(
+            r#"Not built, as no sync rule says what they become: shared/items.csv. Add a rule for each kind to renium.project.jsonc, such as "syncRules": [{ "pattern": "**/*.csv", "use": "csv", "suffix": ".csv" }], or one with "use": "ignore" for files that belong in no place"#
+        )
+    );
     fs::create_dir_all(fx.path("broken")).unwrap();
     fs::write(fx.path("broken/renium.project.jsonc"), "{ not json").unwrap();
     assert!(

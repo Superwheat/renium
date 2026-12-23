@@ -1055,15 +1055,8 @@ fn refresh_agent_instructions(project: Option<&Path>) {
     }
     let _span = app::profile::span("agent files refresh");
     match project::workflows::refresh_outdated_agent_instructions(project) {
-        Ok(changed) if is_mcp_child() && changed.len() > 2 => eprintln!(
-            "[renium] Updated {} project guides. See RENIUM.md for the current recipes.",
-            changed.len()
-        ),
-        Ok(changed) if !changed.is_empty() => eprintln!(
-            "[renium] updated {}; reread before the next Renium step",
-            changed.join(", ")
-        ),
-        Ok(_) => {}
+        Ok(Some(note)) => eprintln!("[renium] {note}"),
+        Ok(None) => {}
         Err(error) => log_global(
             4,
             format_args!("[renium] agent instructions were not refreshed: {error:#}"),

@@ -21,6 +21,7 @@ use crate::system::files::{
     atomic_write_file, create_unique_directory, normalized_child_stem_key, path_extension_is,
     sanitize_name, service_settings_path, sha256_hex,
 };
+use crate::system::text::few;
 
 use super::adapter_format::{
     AdapterFormat, adapter_format, localization_csv_to_json, render_adapter,
@@ -41,12 +42,13 @@ use super::{
     ProjectionFieldOwner, ProjectionIdentity, ProjectionInputStamp, ProjectionInputs,
     ProjectionStage, ProjectionTransform, ScriptExtensionPolicy, SyncRule, absolute_path,
     active_target_ordinals, cache_script_naming, compile_glob, filter_allows_scope,
-    filter_path_segments, folder_project, load_nested_project, maps_folder_projects,
-    nested_project_name, parse_jsonc_value, path_segments, path_slash, project_script_naming,
-    project_source_roots, project_source_to_staged_relative, project_source_to_staged_relatives,
-    project_tree_nodes, projection_path_key, record_projection_identity,
-    relocate_cached_script_naming, remove_cached_script_naming, remove_empty_stage_parents,
-    resolve_project_write_path, validate_instance_target, with_project_target,
+    filter_path_segments, folder_project, load_nested_project, mapped_sources,
+    maps_folder_projects, nested_project_name, parse_jsonc_value, path_segments, path_slash,
+    project_script_naming, project_source_roots, project_source_to_staged_relative,
+    project_source_to_staged_relatives, project_tree_nodes, projection_path_key,
+    record_projection_identity, relocate_cached_script_naming, remove_cached_script_naming,
+    remove_empty_stage_parents, resolve_project_write_path, rojo_default_sync_rules,
+    source_owner_relative_path, validate_instance_target, with_project_target,
 };
 use crate::system::LockRecover;
 
@@ -2392,6 +2394,7 @@ fn stage_source_directory(
 pub fn sources_without_a_service(loaded: &LoadedProject) -> Result<Vec<String>> {
     let source_root = absolute_path(&loaded.root.join(&loaded.project.source_root));
     let claims = projection_source_owner_paths(loaded);
+    let usual = rojo_default_sync_rules();
     let mut left = Vec::new();
     if !source_root.is_dir() || claims.iter().any(|claim| source_root.starts_with(claim)) {
         return Ok(left);
@@ -2401,29 +2404,113 @@ pub fn sources_without_a_service(loaded: &LoadedProject) -> Result<Vec<String>> 
         let hidden = path
             .file_name()
             .is_some_and(|name| name.to_string_lossy().starts_with('.'));
-        let has_scripts = walkdir::WalkDir::new(&path)
-            .into_iter()
-            .flatten()
-            .any(|entry| {
-                crate::cli::syntax::is_luau_source(entry.path())
-                    && !path_is_ignored(loaded, entry.path()).unwrap_or(false)
-            });
         if hidden
-            || !has_scripts
             || path_is_ignored(loaded, &path)?
             || (path.is_dir() && crate::project::storage::holds_service(&path))
             || claims.iter().any(|claim| claim.starts_with(&path))
         {
             continue;
         }
-        left.push(path_slash(path.strip_prefix(&loaded.root).unwrap_or(&path)));
+        let has_sources = walkdir::WalkDir::new(&path)
+            .into_iter()
+            .flatten()
+            .any(|entry| {
+                (crate::cli::syntax::is_luau_source(entry.path())
+                    || usual_rule(&usual, entry.path()).is_some())
+                    && !path_is_ignored(loaded, entry.path()).unwrap_or(false)
+            });
+        if has_sources {
+            left.push(path_slash(path.strip_prefix(&loaded.root).unwrap_or(&path)));
+        }
     }
     left.sort();
     Ok(left)
 }
 
+/// The rule among `usual` that would make an instance of the file `path`.
+fn usual_rule<'a>(usual: &'a [SyncRule], path: &Path) -> Option<&'a SyncRule> {
+    let name = path.file_name()?.to_str()?.to_ascii_lowercase();
+    usual
+        .iter()
+        .rfind(|rule| (rule.suffix.as_deref()).is_some_and(|suffix| name.ends_with(suffix)))
+        .filter(|rule| rule.middleware != "nested-project" && !is_metadata_sidecar(path))
+}
+
+/// The data and model files that stand among the project's scripts and match
+/// none of its sync rules, each with the rule it lacks.
+fn files_without_a_rule(loaded: &LoadedProject) -> Result<Vec<(String, SyncRule)>> {
+    let usual = rojo_default_sync_rules();
+    let source_root = absolute_path(&loaded.root.join(&loaded.project.source_root));
+    let source_root_mapped = projection_source_owner_paths(loaded).contains(&source_root);
+    let nested = maps_folder_projects(loaded)?;
+    let mut left = Vec::new();
+    for source in mapped_sources(loaded) {
+        let holds_services = source == source_root && !source_root_mapped;
+        let mut unclaimed = unclaimed_entries(loaded, &source, true);
+        let entries = walkdir::WalkDir::new(&source)
+            .into_iter()
+            .filter_entry(|entry| {
+                let path = entry.path();
+                let wanted = match entry.file_type().is_dir() {
+                    true => {
+                        !(entry.file_name().to_string_lossy().starts_with('.')
+                            || nested && path.join("default.project.json").is_file())
+                    }
+                    false => usual_rule(&usual, path).is_some(),
+                };
+                let in_no_service = holds_services
+                    && entry.depth() == 1
+                    && !crate::project::storage::holds_service(path);
+                entry.depth() == 0 || wanted && !in_no_service && unclaimed(entry)
+            });
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !entry.file_type().is_file() || path_is_ignored(loaded, path)? {
+                continue;
+            }
+            let relative = source_owner_relative_path(loaded, path).unwrap_or_default();
+            let mut ruled = false;
+            for rule in &loaded.project.sync_rules {
+                ruled |= sync_rule_matches(rule, &relative)?;
+            }
+            if let Some(rule) = usual_rule(&usual, path).filter(|_| !ruled) {
+                let path = path_slash(path.strip_prefix(&loaded.root).unwrap_or(path));
+                left.push((path, rule.clone()));
+            }
+        }
+    }
+    left.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(left)
+}
+
 /// Says which sources are not built and how to place them.
 pub fn unbuilt_sources_note(loaded: &LoadedProject) -> Result<Option<String>> {
+    let notes = [folders_note(loaded)?, files_note(loaded)?];
+    let notes = notes.into_iter().flatten().collect::<Vec<_>>();
+    Ok((!notes.is_empty()).then(|| notes.join("\n")))
+}
+
+fn files_note(loaded: &LoadedProject) -> Result<Option<String>> {
+    let (files, rules): (Vec<_>, Vec<_>) = files_without_a_rule(loaded)?.into_iter().unzip();
+    let Some(rule) = rules.first() else {
+        return Ok(None);
+    };
+    Ok(Some(format!(
+        "Not built, as no sync rule says what they become: {}. Add a rule for each kind to {}, such as \"syncRules\": [{{ \"pattern\": \"{}\", \"use\": \"{}\", \"suffix\": \"{}\" }}], or one with \"use\": \"ignore\" for files that belong in no place",
+        few(&files),
+        path_slash(
+            loaded
+                .path
+                .strip_prefix(&loaded.root)
+                .unwrap_or(&loaded.path)
+        ),
+        rule.pattern,
+        rule.middleware,
+        rule.suffix.as_deref().unwrap_or_default(),
+    )))
+}
+
+fn folders_note(loaded: &LoadedProject) -> Result<Option<String>> {
     let left = sources_without_a_service(loaded)?;
     let Some(first) = left
         .iter()
@@ -2471,6 +2558,9 @@ fn unclaimed_entries(
         .map(|path| projection_path_key(&path))
         .collect::<Vec<_>>();
     move |entry| {
+        if claimed_sources.is_empty() {
+            return true;
+        }
         let entry_key = projection_path_key(entry.path());
         !claimed_sources
             .iter()

@@ -1770,7 +1770,6 @@ fn model_import_and_export_commands_use_project_targets() {
         imported,
         json!({
             "changedPaths": [STORE, "<root>/src/Workspace/Café ☕/Kit/Setup.luau"],
-            "format": "rbxm",
             "imported": ["Workspace.Café ☕.Kit"],
             "instances": 4,
             "model": "<root>/kit.rbxm",
@@ -1810,7 +1809,6 @@ fn model_import_and_export_commands_use_project_targets() {
             &root,
         ])
         .ok();
-    assert_eq!(xml["format"], json!("rbxmx"));
     assert_eq!(
         xml["sourceWrites"][0]["path"],
         json!("<root>/src/Workspace/Café ☕/Kit Copy/Setup.luau")
