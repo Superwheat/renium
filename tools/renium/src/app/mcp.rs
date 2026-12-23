@@ -848,7 +848,7 @@ impl Server {
                 }
             }
             if arguments.images != Some(Images::None) {
-                let mut captures = match again {
+                let captures = match again {
                     Some(again) => again.images,
                     None => extract_step_images(
                         &args,
@@ -858,13 +858,12 @@ impl Server {
                         arguments.images == Some(Images::Full),
                     ),
                 };
-                for image in &mut captures {
-                    image.beside = content.len();
-                }
-                if arguments.images == Some(Images::Last) && !captures.is_empty() {
-                    images.clear();
-                }
-                images.extend(captures);
+                add_images(
+                    &mut images,
+                    captures,
+                    content.len(),
+                    arguments.images == Some(Images::Last),
+                );
             }
             content.push(text_content(match projection {
                 None => without_launch_nonce(&args, answer.text),
@@ -1300,6 +1299,23 @@ fn failure_note(failures: Vec<usize>, skipped: Vec<usize>, held: bool, play_open
         parts.push("Play stays open".to_string());
     }
     parts.join("; ")
+}
+
+/// Puts the pictures of a step beside its text; `only_last` drops the ones
+/// before it.
+fn add_images(
+    images: &mut Vec<replies::Image>,
+    mut captures: Vec<replies::Image>,
+    beside: usize,
+    only_last: bool,
+) {
+    for image in &mut captures {
+        image.beside = beside;
+    }
+    if only_last && !captures.is_empty() {
+        images.clear();
+    }
+    images.extend(captures);
 }
 
 /// The steps with a kept check's values in their slots.

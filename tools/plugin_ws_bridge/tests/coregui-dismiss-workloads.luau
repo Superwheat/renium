@@ -1025,6 +1025,42 @@ do
 	)
 	assert(result.stillMoving == nil)
 	onFrame = nil
+	idle(70)
+
+	stage()
+	started = virtualClock
+	onFrame = function(now)
+		timer.Text = `Ends in {59 - (now - started + 0.8) // 1} s`
+	end
+	result, waited = input(click)
+	assert(
+		result.changed == "nothing but what changes by itself: Main.HUD.Timer.Text 'Ends in 59 s' -> 'Ends in 58 s'",
+		lines(result)
+	)
+	assert(waited < 1.4, "a timer is told from an answer by its next tick")
+	idle(70)
+	stage()
+	buy.MouseButton1Click:Connect(function() hud:FindFirstChild("Coins").Text = "101" end)
+	result, waited = input(click)
+	assert(lines(result) == "Main.HUD.Coins.Text: '100' -> '101'", lines(result))
+	assert(waited > 1.15 and waited < 1.6, tostring(waited))
+	idle(4)
+	result, waited = input(click)
+	hud:FindFirstChild("Coins").Text = "100"
+	result, waited = input(click)
+	assert(lines(result) == "Main.HUD.Coins.Text: '100' -> '101'" and waited < 0.5, lines(result))
+
+	stage()
+	started = virtualClock
+	shop:FindFirstChild("Close").MouseButton1Click:Connect(function() shop.Visible = false end)
+	onFrame = function(now)
+		if now - started > 1 then
+			onFrame = nil
+			shop.Visible = true
+		end
+	end
+	result = input({ type = "wait-for", path = "Main.Window", ms = 3000 }, { type = "click", path = "Main.Window.Close" })
+	assert(lines(result) == "closed Main.Window", lines(result))
 	idle(25)
 
 	stage()

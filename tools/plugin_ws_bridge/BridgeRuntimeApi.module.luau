@@ -3632,6 +3632,9 @@ updateMouse()
 					taken = watchedDetector.taken,
 				}
 			end
+			if lastPress.begins then
+				lastPress.begins()
+			end
 			lastPress.object = target or under.gui or under.top
 			sendMouseButton(position, button, true, 0)
 			heldButtons[button.Name].press = if under.part then press else nil

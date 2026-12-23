@@ -890,6 +890,77 @@ fn locate_luau_error(result: &mut Value, file: &Path, written: &str) {
     }
 }
 
+/// Names the lines of the caller's chunk in the errors of its run as `line N`,
+/// each once, in place of those of the script Renium wrapped it in.
+fn name_own_lines(result: &mut Value) {
+    let Some(offset) = result["runnerOffset"].as_u64() else {
+        return;
+    };
+    if let Some(error) = result["error"].as_str() {
+        result["error"] = json!(own_lines(error, offset));
+    }
+    for entry in result["consoleErrors"].as_array_mut().into_iter().flatten() {
+        let text = match entry {
+            Value::Object(fields) => fields.get_mut("message"),
+            text => Some(text),
+        };
+        if let Some(text) = text
+            && let Some(message) = text.as_str()
+        {
+            *text = json!(own_lines(message, offset));
+        }
+    }
+}
+
+fn own_lines(text: &str, offset: u64) -> String {
+    static PLACE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+            r"(?:[\w.]+\.)?__Renium(?:Client|Server)Runner_\d+:(\d+)(:)?( function \S+)?",
+        )
+        .expect("valid runner place pattern")
+    });
+    let mut lines = Vec::<String>::new();
+    for line in text.lines() {
+        let mut wrapper = false;
+        let named = PLACE.replace_all(line, |place: &regex::Captures| {
+            let number = place[1].parse::<u64>().unwrap_or_default();
+            wrapper |= number <= offset;
+            let colon = place.get(2).map_or("", |colon| colon.as_str());
+            let function = place.get(3).map_or("", |function| function.as_str());
+            format!("line {}{colon}{function}", number.saturating_sub(offset))
+        });
+        let told = lines
+            .last()
+            .is_some_and(|last| last.starts_with(&format!("{named}:")));
+        if !(wrapper && !lines.is_empty() || told) {
+            lines.push(named.into_owned());
+        }
+    }
+    lines.join("\n")
+}
+
+#[test]
+fn an_error_names_the_lines_the_caller_wrote() {
+    for (raw, told) in [
+        (
+            "ServerScriptService.__ReniumServerRunner_12:45: here\nServerScriptService.__ReniumServerRunner_12:45\nServerScriptService.__ReniumServerRunner_12:42",
+            "line 3: here",
+        ),
+        (
+            "Players.Ann.PlayerScripts.__ReniumClientRunner_3:44: bad\nPlayers.Ann.PlayerScripts.__ReniumClientRunner_3:44 function buy\nPlayers.Ann.PlayerScripts.__ReniumClientRunner_3:47\nPlayers.Ann.PlayerScripts.__ReniumClientRunner_3:42",
+            "line 2: bad\nline 2 function buy\nline 5",
+        ),
+        (
+            "ServerScriptService.Shop:9: no pet\nServerScriptService.Shop:9 function buy\nServerScriptService.__ReniumServerRunner_1:43\nServerScriptService.__ReniumServerRunner_1:42",
+            "ServerScriptService.Shop:9: no pet\nServerScriptService.Shop:9 function buy\nline 1",
+        ),
+    ] {
+        let mut result = json!({ "runner": true, "runnerOffset": 42, "error": raw });
+        name_own_lines(&mut result);
+        assert_eq!(result["error"], told);
+    }
+}
+
 #[test]
 fn runner_source_lines_account_for_the_wrapper() {
     let mut result = json!({"runner":true,"runnerOffset":39,"error":"Player.__ReniumClientRunner_7:41: bad value"});
@@ -983,6 +1054,7 @@ pub(crate) fn execute_luau_result(args: ExecuteLuauArgs, bridge: &BridgeServer) 
     if let Some(file) = args.file.as_deref() {
         locate_luau_error(&mut result, file, &written);
     }
+    name_own_lines(&mut result);
     play_names::Explainer::new(bridge, target, player).explain_run(&mut result);
     ensure_luau_ok_in_context(&result, player, Some(&code))?;
     if args.runner.detach.is_some() && result.get("detached").is_none() {
@@ -1608,6 +1680,14 @@ fn play_wait(mut parameters: Value, result: &Value, args: &StartStopPlayArgs) ->
     daemon_control_request(op::WAIT, None, parameters, false)
 }
 
+fn reads_after_waits(args: &StartStopPlayArgs) -> bool {
+    args.result.is_some()
+        || args.client_result.is_some()
+        || !args.screen.read.is_empty()
+        || args.shot.is_some()
+        || args.console.is_some()
+}
+
 fn remember_condition(place: &Path, args: &StartStopPlayArgs, held: bool) -> Value {
     let condition = args.until.as_deref().filter(|_| held);
     let kept = condition
@@ -1699,11 +1779,7 @@ fn check_play_start(
         }
     }
     if let Some(wait) = unmet
-        && (args.result.is_some()
-            || args.client_result.is_some()
-            || !args.screen.read.is_empty()
-            || args.shot.is_some()
-            || args.console.is_some())
+        && reads_after_waits(&args)
     {
         result["readAt"] = json!(unmet_read_at(&result[wait]));
     }
@@ -5989,9 +6065,17 @@ fn run_luau_task(
         .first()
         .and_then(Value::as_bool)
         .context("Luau task returned an invalid status")?;
+    let mut detail = results.get(1).cloned().unwrap_or(Value::Null);
+    if !success && let Some(error) = detail.as_str() {
+        // The place in Renium's own script around the condition says nothing.
+        let place = r"(?:[\w.]+\.)?__Renium(?:Client|Server)Runner_\d+:\d+: ";
+        static PLACE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+        let place = PLACE.get_or_init(|| regex::Regex::new(place).expect("valid runner place"));
+        detail = json!(place.replace_all(error, ""));
+    }
     Ok(LuauTaskOutcome {
         success,
-        detail: results.get(1).cloned().unwrap_or(Value::Null),
+        detail,
         results: results.clone(),
     })
 }

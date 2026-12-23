@@ -13,6 +13,12 @@ local SAMPLING_SECONDS = 30
 local RESTLESS_SECONDS = 20
 local MOVER_SECONDS = 5
 local BASELINE_FRAMES = 6
+-- A timer is known after a few ticks; until the screen was followed this
+-- long, a number that went one up or down is given time to do so again.
+local KNOWN_SECONDS = 3
+local TICK_SECONDS = 1.15
+-- An input that was sent this long after `watch` waited for its target.
+local LATE_SECONDS = 0.25
 local MAX_STATS = 300
 local MAX_LINES = 12
 local MAX_WEAK_LINES = 4
@@ -53,6 +59,15 @@ local function differs(before, after): boolean
 		return (after - before).Magnitude >= 1
 	end
 	return before ~= after
+end
+
+-- `0:59` and `Ends in 59 s` as one number.
+local function counted(text: string): number
+	local total = 0
+	for digits in string.gmatch(text, "%d+") do
+		total = total * 60 + tonumber(digits)
+	end
+	return total
 end
 
 local function keyOf(entry, kind: string): string
@@ -384,6 +399,34 @@ function BridgeScreen.create(gui)
 		}
 	end
 
+	-- Finds out whether the numbers that went one up or down since `watch` do
+	-- so by themselves, while the screen was not followed long enough to know.
+	local function awaitTicks(state)
+		if sampling and os.clock() - samplingSince >= KNOWN_SECONDS then
+			return
+		end
+		local ticking = {}
+		for _, change in changesBetween(watched.state, state) do
+			if
+				change.kind == "text"
+				and not isRestless(change.key)
+				and math.abs(counted(change.entry.text) - counted(change.old.text)) == 1
+			then
+				ticking[change.entry] = change.key
+			end
+		end
+		local deadline = os.clock() + TICK_SECONDS
+		while next(ticking) and os.clock() < deadline do
+			RunService.Heartbeat:Wait()
+			for entry, key in ticking do
+				if entry.object.ContentText ~= entry.text then
+					restlessUntil[key] = os.clock() + RESTLESS_SECONDS
+					ticking[entry] = nil
+				end
+			end
+		end
+	end
+
 	local givenUp = {}
 	local function loadingImages(state)
 		local loading = {}
@@ -610,6 +653,13 @@ function BridgeScreen.create(gui)
 		end
 		watched = { state = state, stats = stats(), pressed = gui.lastPress.object }
 		gui.lastPress.object = nil
+		-- What came while the first press waited for its target is no effect of it.
+		gui.lastPress.begins = function()
+			gui.lastPress.begins = nil
+			if watched and os.clock() - watched.state.at > LATE_SECONDS and (gui.lastPress.at or 0) < watched.state.at then
+				watched.state, watched.stats = look(), stats()
+			end
+		end
 	end
 
 	-- One request reads the screen in this order: `watch` keeps it for the next
@@ -654,6 +704,7 @@ function BridgeScreen.create(gui)
 			local state, held
 			state, held, result.stillMoving = settle(answers)
 			if answers then
+				awaitTicks(state)
 				result.changed = describe(effects(state, held), state)
 				watched = nil
 			end
