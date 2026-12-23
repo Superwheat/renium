@@ -545,6 +545,7 @@ pub(super) enum Commands {
     #[command(
         name = "upl",
         visible_alias = "unlink-package-link",
+        about = "Unlink a Roblox package and keep its contents",
         aliases = ["dpl", "desync-package-link"]
     )]
     DesyncPackageLink(DesyncPackageLinkCommandArgs),
@@ -2457,7 +2458,7 @@ pub(super) struct TestPlayArgs {
     #[arg(
         help = "Evaluate this Luau expression/chunk on the server once waits hold or one ends unmet",
         long,
-        alias = "server",
+        visible_alias = "server",
         value_name = "LUAU",
         allow_hyphen_values = true
     )]
@@ -2465,7 +2466,7 @@ pub(super) struct TestPlayArgs {
     #[arg(
         help = "Evaluate this Luau expression/chunk on the first client once waits hold or one ends unmet",
         long,
-        alias = "client",
+        visible_alias = "client",
         value_name = "LUAU",
         allow_hyphen_values = true
     )]

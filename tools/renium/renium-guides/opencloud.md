@@ -30,21 +30,9 @@ Place files found elsewhere on the machine are not versions of the project unles
 Explicit fetch names, `--universe`, and `--place-id` override the bound project. Numeric names try a universe first, then a place only when no universe exists; lookup errors are reported. Other commands use the project's universe/place IDs by default. Otherwise put `--universe ID` and `--place-id ID` before the resource.
 Public reads can explicitly use `--anonymous`; authenticated requests never fall back to anonymous access. `badge list`, `badge get` and `place list` need no key, and `rbx oc request get https://games.roblox.com/v1/...` reads any public Roblox address without sending it.
 
-## Open Cloud resource operations
-
-See [Open Cloud resource operations](opencloud-resources.md).
-
-## Open Cloud assets and analytics
-
-See [Open Cloud assets and analytics](opencloud-assets.md).
-
 ## Read data in bulk
 
 `rbx oc --key NAME --universe ID data get STORE 'key{00..15}' anotherKey --select profile.score --sum e,l --group-by 1,2` expands ascending inclusive ranges and reads up to 4096 distinct keys, four at a time. `--select` returns dotted fields per key, as they stand under `value`; `notInAnyEntry` names a path that no entry has and the fields that are there. `--sum` adds numeric counters below each named field. `--group-by` selects one-based components of pipe-delimited counter names.
 Use `--sum '*'` for the entire value or `--raw` to keep full entries alongside totals. Check `missing` and `errors`. Entry IDs in prefix filters include the scope. Use `rbx oc data entries STORE --filter 'id.startsWith("global/20261213")' --all`.
 
 For `oc fetch` or `oc place history` check the reported identity and credential source when delivery fails. Override defaults explicitly with `rbx oc --key NAME --universe ID --place-id ID fetch`.
-
-## Short forms
-
-- `oc data get STORE 'k{0..15}' --sum counts`, `oc analytics metrics --wait --compact`, `oc server logs VERSION --active` and `oc universe migrate PLACE_ID --preview` reduce repeated calls. Check `--key NAME --universe ID --place-id ID` for `oc fetch` and history.

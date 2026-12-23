@@ -92,6 +92,13 @@ fn take_inline_luau(args: &mut ExecuteLuauArgs) -> Result<()> {
         args.code = Some(code.trim_start_matches('\u{feff}').to_string());
         args.file = None;
     }
+    anyhow::ensure!(
+        args.code.is_some()
+            || args.file.is_some()
+            || args.runner.collect.is_some()
+            || args.read_output.is_some(),
+        "Add the code, as in `rbx l 'return 1'`; -f FILE reads it from a file and - from stdin"
+    );
     Ok(())
 }
 

@@ -9,13 +9,10 @@ It and `rbx oc place publish FILE` validate size, parsing and binary float width
 before upload, including `versionType=Saved`. Check locally:
 `rbx publish --open-cloud --file FILE --universe ID --place-id ID --dry-run`.
 
-Before any Open Cloud upload (including `--as` with `--open-cloud`), agents must verify `EditableImage`,
-`EditableMesh`, `PartOperation`/`UnionOperation`, `SurfaceAppearance` and `BaseWrap`
-subclasses are unchanged from the destination, including additions/removals and
-serialized data. If changed or unverified, use Studio's `rbx publish`. Renium does
-not compare destinations or reject these types for being present. Local checks
-do not satisfy this verification; see
-[validation and API limits](publishing-validation.md).
+Before any Open Cloud upload verify that the [instances the API cannot
+update](publishing-validation.md) (unions, `SurfaceAppearance`, wraps, editable
+images and meshes) are unchanged from the destination; if they are not, or you
+cannot tell, use `rbx publish`.
 
 Prefer a resource command over raw HTTP. Run writes only when requested.
 
