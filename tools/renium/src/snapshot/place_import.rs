@@ -10,6 +10,7 @@ use rbx_dom_weak::types::{Ref as RbxRef, VariantType as RbxVariantType};
 use rbx_reflection::{DataType as RbxDataType, ReflectionDatabase};
 use serde_json::{Value, json};
 
+use crate::app::context;
 use crate::app::output::print_json_output;
 use crate::app::timing::set_quiet_timings;
 use crate::automation::reconcile::{import_guard, remember_import};
@@ -33,13 +34,17 @@ use crate::snapshot::types::{
     ExportedSnapshotParts, NativeSettingsProperty, NativeSettingsValue, SnapshotInstance,
 };
 use crate::studio::native::editor::rbx_variant_referent;
-use crate::system::files::{resolve_existing_project_root, service_settings_path};
+use crate::system::files::{canonical_path, resolve_existing_project_root, service_settings_path};
 
 /// Imports a saved place file into the project the same way a pull imports
 /// Studio's binary export, without a Studio session.
 pub(crate) fn import_place_file(mut args: ImportPlaceArgs) -> Result<()> {
     crate::project::layout::ensure_named_project_root()?;
+    let unnamed = args.project_root == Path::new(".") && context::named_root().is_none();
     apply_configured_project_layout(&mut args.project_root, &mut args.src_dir)?;
+    if unnamed && context::project_override().is_none() {
+        ensure_in_project_folder(&args.project_root, &args.input)?;
+    }
     set_quiet_timings(true);
     let total_started = Instant::now();
     let project_root = resolve_existing_project_root(&args.project_root)?;
@@ -107,7 +112,8 @@ pub(crate) fn import_place_file(mut args: ImportPlaceArgs) -> Result<()> {
         || Ok(()),
         || Ok(()),
     )?;
-    crate::rbx::model::record_import_base(&project_root, &args.input)?;
+    let whole = args.services.concat().trim().is_empty();
+    let base = crate::rbx::model::record_import(&project_root, &args.input, whole)?;
     remember_import(
         &project_root,
         &args.input,
@@ -116,8 +122,22 @@ pub(crate) fn import_place_file(mut args: ImportPlaceArgs) -> Result<()> {
     )?;
     let mut result = pull_summary(&export_services, &published);
     result["instances"] = json!(imported);
-    result["importBase"] = json!(true);
+    result["importBase"] = json!(base);
     print_json_output(&result, false)
+}
+
+/// An import replaces a project's files, so one from a folder below a project
+/// names the project it is for.
+fn ensure_in_project_folder(project: &Path, place: &Path) -> Result<()> {
+    let here = canonical_path(&std::env::current_dir()?)?;
+    if here != project && here.starts_with(project) {
+        let place = place.display();
+        bail!(
+            "This folder is part of the project {0}, whose files the import would replace. Import into that project with `rbx -r \"{0}\" pi \"{place}\"`, or make this folder a project of its own with `rbx -r . pi \"{place}\"`",
+            project.display()
+        );
+    }
+    Ok(())
 }
 
 fn read_place(path: &Path, services: &[String]) -> Result<FlatDom> {
@@ -1198,6 +1218,10 @@ mod tests {
         };
         write_place(6, 4, "Cases", "Shelf");
         assert_eq!(run(&root)["ok"], true);
+        let here = canonical_path(&std::env::current_dir().unwrap()).unwrap();
+        let place = Path::new("place.rbxl");
+        assert!(ensure_in_project_folder(&here, place).is_ok());
+        assert!(ensure_in_project_folder(here.parent().unwrap(), place).is_err());
         let (before, _) = ids();
         for (pads, pallets, cases) in [(3, 9, "Cases"), (3, 9, "Crates"), (5, 2, "Cases")] {
             write_place(pads, pallets, cases, "Shelf");

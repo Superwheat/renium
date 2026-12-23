@@ -470,13 +470,16 @@ pub(crate) fn merge_editor_source_files_into_document(
         .transpose()?
         .flatten();
     let files = service_source_files(service, service_dir)?;
-    merge_source_files(
-        document,
-        service,
-        service_dir,
-        link_enforcement.as_ref(),
-        &files,
-    )
+    let links = link_enforcement.as_ref();
+    Ok(merge_source_files(document, service, service_dir, links, &files)?.files)
+}
+
+/// What merging script files into a document did.
+pub(crate) struct MergedScripts {
+    /// The file of each script by its settings id.
+    pub(crate) files: HashMap<String, PathBuf>,
+    /// The Folders that stand for a folder of script files that is gone.
+    pub(crate) left_folders: Vec<String>,
 }
 
 /// The script files of a service whose store does not hold just the scripts
@@ -520,10 +523,7 @@ impl ServiceScripts {
     }
 
     /// `merge_source_files` of these files.
-    pub(crate) fn merge_into(
-        &self,
-        document: &mut SettingsBytecode,
-    ) -> Result<HashMap<String, PathBuf>> {
+    pub(crate) fn merge_into(&self, document: &mut SettingsBytecode) -> Result<MergedScripts> {
         merge_source_files(
             document,
             &self.service,
@@ -544,7 +544,7 @@ impl ServiceScripts {
             return Ok(None);
         };
         let mut whole = SettingsBytecode::read_file(settings)?;
-        let mut files = scripts.merge_into(&mut whole)?;
+        let mut files = scripts.merge_into(&mut whole)?.files;
         let places =
             build_editor_source_paths_by_index(&whole, &scripts.service, &scripts.service_dir);
         let moves = (whole.instances.iter().zip(places))
@@ -586,7 +586,7 @@ fn packed_link_enforcement(src_root: &Path) -> Result<Option<LinkEnforcement>> {
 type SourceFile = (PathBuf, EditorSourcePathSpec);
 
 /// A script file and the place its store gives it.
-type FileMove = (PathBuf, PathBuf);
+pub(crate) type FileMove = (PathBuf, PathBuf);
 
 /// The script files of a service with the instance each one's path names.
 fn service_source_files(service: &str, service_dir: &Path) -> Result<Vec<SourceFile>> {
@@ -645,14 +645,14 @@ fn scripts_match_source_files(
 
 /// Gives `document` the scripts that `files` hold, as a push does: a file it
 /// has no script for adds one, and a script whose file is gone goes with it,
-/// or stays as a Folder where the file was the `init` of a folder.
+/// or stays as a Folder where it holds something else.
 fn merge_source_files(
     document: &mut SettingsBytecode,
     service: &str,
     service_dir: &Path,
     link_enforcement: Option<&LinkEnforcement>,
     files: &[SourceFile],
-) -> Result<HashMap<String, PathBuf>> {
+) -> Result<MergedScripts> {
     let source_paths = build_editor_source_path_map(document, service, service_dir);
     let mut actual_source_paths = HashMap::new();
     let mut index = None;
@@ -677,39 +677,83 @@ fn merge_source_files(
         }
     }
 
-    let fileless = document
-        .instances
-        .iter()
-        .enumerate()
+    let mut gone = (document.instances.iter().enumerate())
         .filter(|(_, instance)| {
             is_lua_source_class(&instance.class_name)
                 && !actual_source_paths.contains_key(&instance.settings_id)
         })
         .map(|(index, _)| index)
         .collect::<Vec<_>>();
-    let packed = packed_link_scripts(document, service, link_enforcement, &fileless);
-    let missing = selected_editor_source_paths(document, service, service_dir, &fileless);
-    let mut gone = Vec::new();
-    for (index, path) in fileless.into_iter().zip(missing) {
-        if packed.contains(&index) {
-            continue;
-        }
-        let leaf = path
-            .and_then(|path| infer_editor_source_path_spec_in_service(service_dir, service, &path))
-            .is_some_and(|spec| !spec.is_init);
-        if leaf {
-            gone.push(index);
-            continue;
-        }
-        let instance = &mut document.instances[index];
-        instance.class_name = "Folder".to_string();
-        instance.properties.remove("Source");
-        instance.properties.remove("RunContext");
+    let packed = packed_link_scripts(document, service, link_enforcement, &gone);
+    gone.retain(|index| !packed.contains(index));
+    let left_folders = remove_scripts_without_files(document, service, service_dir, gone)?;
+    Ok(MergedScripts {
+        files: actual_source_paths,
+        left_folders,
+    })
+}
+
+/// Removes the scripts `gone`, but for those that hold an instance that
+/// stays, which become Folders. Gives the paths of the Folders whose folder
+/// in the source tree went with their scripts.
+fn remove_scripts_without_files(
+    document: &mut SettingsBytecode,
+    service: &str,
+    service_dir: &Path,
+    mut gone: Vec<usize>,
+) -> Result<Vec<String>> {
+    if gone.is_empty() {
+        return Ok(Vec::new());
     }
+    let files = selected_editor_source_paths(document, service, service_dir, &gone);
+    let instances = &document.instances;
+    let removed = gone.iter().copied().collect::<HashSet<_>>();
+    let parents = (instances.iter().filter_map(|row| row.parent_index)).collect::<HashSet<_>>();
+    let mut stays = vec![false; instances.len()];
+    for index in (0..instances.len()).filter(|index| !removed.contains(index)) {
+        let mut above = Some(index);
+        while let Some(index) = above.filter(|index| !std::mem::replace(&mut stays[*index], true)) {
+            above = instances[index].parent_index;
+        }
+    }
+    let mut left = std::collections::BTreeSet::new();
+    for (&script, file) in gone.iter().zip(&files) {
+        let mut at = match parents.contains(&script) {
+            true => Some(script),
+            false => instances[script].parent_index,
+        };
+        let mut folder = file.as_deref().and_then(Path::parent);
+        let mut topmost = None;
+        while let (Some(index), Some(path)) = (at, folder)
+            && path != service_dir
+            && !path.exists()
+        {
+            if stays[index] && (removed.contains(&index) || instances[index].class_name == "Folder")
+            {
+                topmost = Some(index);
+            }
+            at = instances[index].parent_index;
+            folder = path.parent();
+        }
+        left.extend(topmost);
+    }
+    let left = left.into_iter().collect::<Vec<_>>();
+    let left = crate::bytecode::target::path_texts(document, &left);
+    let database = rbx_reflection_database::get().context("Failed to load Roblox reflection DB")?;
+    gone.retain(|index| {
+        let instance = &mut document.instances[*index];
+        if stays[*index] {
+            instance.class_name = "Folder".to_string();
+            (instance.properties).retain(|name, _| {
+                crate::rbx::encode::rbx_property_descriptor(database, "Folder", name).is_some()
+            });
+        }
+        !stays[*index]
+    });
     if !gone.is_empty() {
         crate::settings::instance::remove_instances_at_indices(document, &gone, true)?;
     }
-    Ok(actual_source_paths)
+    Ok(left)
 }
 
 /// Scripts inside a read-only link package keep their text in the store

@@ -967,17 +967,17 @@ fn open_cloud(args: &PublishArgs, project: Option<&Path>) -> Result<Value> {
     super::version_control::ensure_renium_local_state_ignored(&root)?;
     let directory = create_unique_directory(&root.join(".renium"), "publish-")?;
     let result = (|| {
-        let (file, source) = if let Some(file) = &args.file {
+        let (file, source, warning) = if let Some(file) = &args.file {
             let format = RbxPlaceFormat::from_path(file)?;
             validate_size(fs::metadata(file)?.len())?;
             let snapshot = directory.join(format!("place.{}", format.label()));
             fs::copy(file, &snapshot)
                 .with_context(|| format!("Could not snapshot {}", file.display()))?;
-            (snapshot, absolutize_for_daemon(file))
+            (snapshot, absolutize_for_daemon(file), None)
         } else {
             let loaded = loaded.as_ref().expect("project checked above");
             let output = directory.join("place.rbxl");
-            workflows::build_once(
+            let warning = workflows::build_once(
                 loaded,
                 &workflows::BuildArgs {
                     output: Some(output.clone()),
@@ -993,7 +993,7 @@ fn open_cloud(args: &PublishArgs, project: Option<&Path>) -> Result<Value> {
                 false,
                 None,
             )?;
-            (output, loaded.path.clone())
+            (output, loaded.path.clone(), warning)
         };
         let bytes = if args.dry_run {
             validate_file(&file)?
@@ -1007,6 +1007,9 @@ fn open_cloud(args: &PublishArgs, project: Option<&Path>) -> Result<Value> {
             "placeId": place_id, "bytes": bytes,
             "url": format!("https://www.roblox.com/games/{place_id}"),
         });
+        if let Some(warning) = warning {
+            result["warning"] = json!(warning);
+        }
         result["versionType"] = json!(if args.saved { "Saved" } else { "Published" });
         if !args.dry_run {
             let key_env = args.key_env.as_deref().unwrap_or(cloud::DEFAULT_KEY_ENV);

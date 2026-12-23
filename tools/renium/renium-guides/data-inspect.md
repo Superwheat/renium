@@ -17,6 +17,7 @@ rbx cmp Live.rbxl
 rbx cmp studio
 rbx cmp Before.rbxl After.rbxlx
 rbx cmp HEAD
+rbx cmp Car.rbxm --path Workspace.Cars.Car
 rbx cmp live.rbxl build.rbxl --class MeshPart --props PhysicalConfigData,CollisionFidelity
 ```
 
@@ -25,7 +26,7 @@ Repeated `-n`, `-c` or `-s` match any of their values in one decode of the file 
 Use `v STORE.renium --json` to distinguish stored overrides from materialized defaults.
 `cmp A` compares A with the project files, `cmp A B` two sides. A side is a place or model file (`rbxl`, `rbxlx`, `rbxm`, `rbxmx`), a project folder, a Git revision of this project (`HEAD`, `main~2`) or `studio`, the open place as it is now; nothing changes on either side. One call says everything that differs: the changed lines of each script (`-` is A, `+` is B or the project), the whole text of a script only one side has, `Lighting: TimeOfDay 03:00:00 -> 14:00:00`, what moved together and by how much, a renamed or moved instance as `was OLD.PATH`, and a model only one side has with what is inside. Three or more instances with the same change share a line, and same-named siblings carry the number `--path` takes: `Part[3]`. Nothing has to be read again to answer "what changed".
 
-`--path Workspace.Map` looks at one subtree, `--class C` at one class and `--props A,B` at those properties, engine-managed ones included. Long scripts share 500 lines and instances 50 lines, what is gone or renamed first; the last line counts what is left out and `--all` prints it. `--output-mode json` keeps the records: scripts only unless `--full` or one of these options is given, with values under `--values`. Values and source may hold credentials.
+A model says nothing of where its instance stands: against a project or place, `--path` names the instance it is compared with. `--path Workspace.Map` looks at one subtree, `--class C` at one class and `--props A,B` at those properties, engine-managed ones included. Long scripts share 500 lines and instances 50 lines, what is gone or renamed first; the last line counts what is left out and `--all` prints it. `--output-mode json` keeps the records: scripts only unless `--full` or one of these options is given, with values under `--values`. Values and source may hold credentials.
 Float noise in CFrames, empty values against none and same-named siblings that swapped places are not differences; a member without a known default that every instance of a class carries on one side and none on the other is only named at the end.
 
 Comparison ignores file-local IDs/history, sibling and tag order, line endings, explicitly stored class defaults, engine-managed values (cached physics and mesh data, weld state, `RBX_` migration markers, and `Lighting.Technology` once a place is on Unified lighting) and, against a project, saved fields the project never captures and instances with `Archivable` off; `engineManagedProperties`, `notCapturedProjectProperties` and `unsavedProjectInstances` count what was skipped.

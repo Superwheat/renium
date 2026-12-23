@@ -23,6 +23,8 @@ use crate::project::config::{self, LoadedProject, PROJECT_FILE_NAME};
 use crate::project::experience::{
     EXPERIENCE_FILE, find_experience_root, load_experience, no_place_chosen,
 };
+use crate::project::storage::service_directories;
+use crate::rbx::model::{ProjectPlace, RbxPlaceFormat};
 use crate::system::files::{
     absolutize_for_daemon as absolute_path, atomic_write_file, exact_path_key as path_text,
     place_file_path, write_bytes_if_changed,
@@ -2728,12 +2730,15 @@ pub(crate) fn ensure_agent_instructions(root: &Path) -> Result<()> {
 }
 
 /// Rewrites the project's guide copies when their text differs from this
-/// build's and returns the names of the files whose text changed; a copy
-/// that differs only in line endings (a CRLF checkout) counts as current.
-pub(crate) fn refresh_outdated_agent_instructions(project: Option<&Path>) -> Result<Vec<String>> {
+/// build's and says what it wrote; a copy that differs only in line endings
+/// (a CRLF checkout) counts as current.
+pub(crate) fn refresh_outdated_agent_instructions(
+    project: Option<&Path>,
+) -> Result<Option<String>> {
     let Some(root) = agent_files_root(project)? else {
-        return Ok(Vec::new());
+        return Ok(None);
     };
+    let had_guides = root.join(PROJECT_INSTRUCTIONS_FILE).exists();
     let same_text = |path: &Path, expected: &[u8]| {
         fs::read(path).is_ok_and(|contents| without_carriage_returns(&contents) == expected)
     };
@@ -2761,10 +2766,23 @@ pub(crate) fn refresh_outdated_agent_instructions(project: Option<&Path>) -> Res
     }
     drop(comparing);
     if changed.is_empty() {
-        return Ok(changed);
+        return Ok(None);
     }
     refresh_agent_instructions(&root)?;
-    Ok(changed)
+    Ok(Some(match changed.len() {
+        _ if !had_guides => {
+            format!(
+                "added the agent guides {PROJECT_INSTRUCTIONS_FILE} and {PROJECT_GUIDES_DIRECTORY}/"
+            )
+        }
+        1 | 2 => format!(
+            "updated {}; reread before the next Renium step",
+            changed.join(", ")
+        ),
+        count => format!(
+            "updated {count} agent guides; reread {PROJECT_INSTRUCTIONS_FILE} before the next Renium step"
+        ),
+    }))
 }
 
 /// The folder that holds the guide copies and the map of the project
@@ -3024,13 +3042,15 @@ fn should_update_instruction_file(path: &Path, replacement: &[u8]) -> Result<boo
     Ok(current != replacement)
 }
 
+/// Builds the project once, and gives what the file lacks or holds beside the
+/// project's files.
 pub(super) fn build_once(
     loaded: &LoadedProject,
     args: &BuildArgs,
     output: &Path,
     emit: bool,
     changed_sources: Option<&[PathBuf]>,
-) -> Result<()> {
+) -> Result<Option<String>> {
     run_optional_toolchains(loaded, args)?;
     let projection = if args.wally == ToolPolicy::Never {
         if let Some(changed_sources) = changed_sources {
@@ -3050,15 +3070,6 @@ pub(super) fn build_once(
         .and_then(OsStr::to_str)
         .unwrap_or(if args.plugin { "rbxm" } else { "rbxl" })
         .to_ascii_lowercase();
-    let temporary = output.with_file_name(format!(
-        ".{}.{}.tmp.{}",
-        output
-            .file_stem()
-            .and_then(OsStr::to_str)
-            .unwrap_or("renium-build"),
-        std::process::id(),
-        extension
-    ));
     let model_output = matches!(extension.as_str(), "rbxm" | "rbxmx");
     let command_target = args
         .target
@@ -3076,141 +3087,51 @@ pub(super) fn build_once(
             "Model and plugin builds require --target or project buildTarget so one subtree is exported"
         );
     }
-    let unbuilt = config::unbuilt_sources_note(loaded)?.filter(|_| !model_output);
-    if crate::project::storage::service_directories(&source_root)?.is_empty() {
+    let unbuilt = match model_output {
+        true => None,
+        false => config::unbuilt_sources_note(loaded)?,
+    };
+    if service_directories(&source_root)?.is_empty() {
         bail!(config::nothing_to_build(
             &loaded.root.join(&loaded.project.source_root),
             unbuilt
         ));
     }
-    let instances = match extension.as_str() {
-        "rbxl" | "rbxlx" | "rbxm" | "rbxmx" => build_project_file(
-            &loaded.root,
-            &source_root,
-            &temporary,
-            &extension,
-            build_target,
-        )?,
+    let (instances, warning) = match extension.as_str() {
+        "rbxm" | "rbxmx" => {
+            let target = build_target.context("The build target is missing")?;
+            crate::rbx::model::build_project_model(&source_root, target, output)?
+        }
+        "rbxl" | "rbxlx" => {
+            let format = RbxPlaceFormat::from_path(output)?;
+            let services = service_directories(&source_root)?
+                .iter()
+                .filter_map(|folder| folder.file_name()?.to_str().map(str::to_string))
+                .filter(|name| !name.starts_with('.'))
+                .collect();
+            let mut place = ProjectPlace::build(&loaded.root, &source_root, services, None)?;
+            place.notes.extend(unbuilt);
+            let instances = place.write(&loaded.root, output, format)?;
+            (
+                instances,
+                (!place.notes.is_empty()).then(|| place.notes.join("\n")),
+            )
+        }
         _ => bail!("Build output must end in .rbxl, .rbxlx, .rbxm, or .rbxmx"),
     };
-    replace_file(&temporary, output)?;
-    if !emit {
-        return Ok(());
+    if emit {
+        crate::app::output::emit_with_warning(
+            json!({
+                "ok": true,
+                "output": output,
+                "format": extension,
+                "instances": instances,
+            }),
+            format!("Built {}", output.display()),
+            warning.clone(),
+        )?;
     }
-    crate::app::output::emit_with_warning(
-        json!({
-            "ok": true,
-            "output": output,
-            "format": extension,
-            "instances": instances,
-        }),
-        format!("Built {}", output.display()),
-        unbuilt,
-    )
-}
-
-fn build_project_file(
-    project_root: &Path,
-    src_root: &Path,
-    output: &Path,
-    format: &str,
-    target: Option<&config::ProjectTarget>,
-) -> Result<usize> {
-    let target_segments = target.map(config::ProjectTarget::segments);
-    let target_ordinals = target.map(config::ProjectTarget::ordinals);
-    let mut services = if let Some(segments) = target_segments.as_ref() {
-        vec![segments[0].clone()]
-    } else {
-        let mut services = Vec::new();
-        for entry in crate::project::storage::service_directories(src_root)? {
-            if let Some(name) = entry.file_name().and_then(|name| name.to_str())
-                && !name.starts_with('.')
-            {
-                services.push(name.to_string());
-            }
-        }
-        services
-    };
-    services.sort();
-    let recorded = match target_segments {
-        Some(_) => Ok(None),
-        None => crate::rbx::model::recorded_import_base(project_root),
-    };
-    let (ahead, build) = rayon::join(
-        || crate::rbx::model::read_base_ahead(None, &recorded, src_root, &services),
-        || crate::rbx::model::build_rbx_place(src_root, services.clone(), None, false, false, true),
-    );
-    let mut build = build?;
-    let mut dom = std::mem::replace(
-        &mut build.dom,
-        rbx_dom_weak::WeakDom::new(rbx_dom_weak::InstanceBuilder::new("DataModel")),
-    );
-    let mut base_roots = None;
-    if let Some(reason) = recorded?.and_then(|recorded| recorded.warning) {
-        crate::log_global(2, format_args!("[renium] {reason}"));
-    }
-    if let Some(ahead) = ahead {
-        let (merged, refs) = crate::rbx::model::merge_build_into_read_base(&build, dom, ahead?)?;
-        dom = merged;
-        base_roots = Some(refs);
-    } else {
-        crate::rbx::encode::finish_place_dom(&mut dom);
-    }
-    if let Some(parent) = output
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-    {
-        fs::create_dir_all(parent)?;
-    }
-    let file = fs::File::create(output)?;
-    let mut writer = std::io::BufWriter::new(file);
-    let roots = if let Some(segments) = target_segments.as_ref() {
-        vec![
-            crate::rbx::model::rbx_dom_instance_by_path_unique(
-                &dom,
-                segments,
-                target_ordinals.as_deref().unwrap_or_default(),
-            )
-            .with_context(|| {
-                format!(
-                    "Build target '{}' does not resolve uniquely",
-                    segments.join(".")
-                )
-            })?,
-        ]
-    } else if let Some(roots) = base_roots {
-        roots
-    } else {
-        build
-            .service_roots
-            .iter()
-            .map(|(_, referent)| *referent)
-            .collect::<Vec<_>>()
-    };
-    drop(build);
-    crate::daemon::memory::release_between_phases();
-    let instances = roots.iter().map(|root| rbx_subtree_size(&dom, *root)).sum();
-    match format {
-        "rbxl" | "rbxm" => rbx_binary::to_writer(&mut writer, &dom, &roots)?,
-        "rbxlx" | "rbxmx" => rbx_xml::to_writer_default(&mut writer, &dom, &roots)?,
-        _ => unreachable!(),
-    }
-    writer.flush()?;
-    writer.get_ref().sync_all()?;
-    Ok(instances)
-}
-
-fn rbx_subtree_size(dom: &rbx_dom_weak::WeakDom, root: rbx_dom_weak::types::Ref) -> usize {
-    let mut count = 0;
-    let mut pending = vec![root];
-    while let Some(referent) = pending.pop() {
-        let Some(instance) = dom.get_by_ref(referent) else {
-            continue;
-        };
-        count += 1;
-        pending.extend(instance.children().iter().copied());
-    }
-    count
+    Ok(warning)
 }
 
 fn run_optional_toolchains(loaded: &LoadedProject, args: &BuildArgs) -> Result<()> {
@@ -3912,70 +3833,6 @@ fn safe_file_stem(value: &str) -> String {
     output
 }
 
-fn replace_file(source: &Path, target: &Path) -> Result<()> {
-    if let Some(parent) = target.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    #[cfg(not(windows))]
-    {
-        fs::rename(source, target)
-            .with_context(|| format!("Failed to replace {}", target.display()))
-    }
-    #[cfg(windows)]
-    {
-        let backup = target.with_file_name(format!(
-            ".{}.previous",
-            target
-                .file_name()
-                .and_then(OsStr::to_str)
-                .unwrap_or("renium")
-        ));
-        if !target.exists() && backup.is_file() {
-            fs::rename(&backup, target).with_context(|| {
-                format!(
-                    "Failed to recover {} from {}",
-                    target.display(),
-                    backup.display()
-                )
-            })?;
-        }
-        if !target.exists() {
-            return fs::rename(source, target)
-                .with_context(|| format!("Failed to replace {}", target.display()));
-        }
-        if backup.is_file() {
-            fs::remove_file(&backup)?;
-        }
-        fs::rename(target, &backup)
-            .with_context(|| format!("Failed to preserve {}", target.display()))?;
-        if let Err(error) = fs::rename(source, target) {
-            if let Err(restore_error) = fs::rename(&backup, target) {
-                return Err(error)
-                    .with_context(|| format!("Failed to replace {}", target.display()))
-                    .context(format!(
-                        "Failed to restore {} from {}: {restore_error}",
-                        target.display(),
-                        backup.display()
-                    ));
-            }
-            return Err(error).with_context(|| format!("Failed to replace {}", target.display()));
-        }
-        if !target.is_file() {
-            bail!("Replacement target was not committed: {}", target.display());
-        }
-        if let Err(error) = fs::remove_file(&backup) {
-            crate::log_global(
-                2,
-                format_args!(
-                    "Build succeeded, but backup cleanup failed for {}: {error}",
-                    backup.display()
-                ),
-            );
-        }
-        Ok(())
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4071,9 +3928,17 @@ mod tests {
         );
         assert_eq!(value["tree"]["ReplicatedStorage"]["$path"], "src/shared");
         assert!(root.join(PROJECT_INSTRUCTIONS_FILE).is_file());
-        assert!(
-            refresh_outdated_agent_instructions(Some(&root.join(PROJECT_FILE_NAME)))?.is_empty()
+        let refreshed = || refresh_outdated_agent_instructions(Some(&root.join(PROJECT_FILE_NAME)));
+        assert_eq!(refreshed()?, None);
+        fs::remove_dir_all(root.join(PROJECT_GUIDES_DIRECTORY))?;
+        let every = format!(
+            "updated {} agent guides; reread RENIUM.md before the next Renium step",
+            agent_guides()?.len()
         );
+        assert_eq!(refreshed()?, Some(every));
+        fs::remove_file(root.join(PROJECT_INSTRUCTIONS_FILE))?;
+        let added = "added the agent guides RENIUM.md and RENIUM/".to_string();
+        assert_eq!(refreshed()?, Some(added));
         fs::remove_file(root.join(PROJECT_FILE_NAME))?;
         fs::remove_file(root.join("default.project.json"))?;
         fs::write(root.join(EXPERIENCE_FILE), r#"{"gameId":1,"places":{}}"#)?;
@@ -4153,9 +4018,15 @@ mod tests {
         .unwrap();
         let removed = root.join(PROJECT_GUIDES_DIRECTORY).join("removed.md");
         fs::write(&removed, "old guide").unwrap();
-        let changed =
-            refresh_outdated_agent_instructions(Some(&root.join(PROJECT_FILE_NAME))).unwrap();
-        assert!(changed.contains(&PROJECT_INSTRUCTIONS_FILE.to_string()));
+        let refreshed =
+            || refresh_outdated_agent_instructions(Some(&root.join(PROJECT_FILE_NAME))).unwrap();
+        assert_eq!(
+            refreshed().unwrap(),
+            format!(
+                "updated RENIUM.md, RENIUM/{}; reread before the next Renium step",
+                guides[0].0.display()
+            )
+        );
         assert_eq!(
             fs::read(root.join(PROJECT_INSTRUCTIONS_FILE)).unwrap(),
             agent_instructions().unwrap()
@@ -4167,20 +4038,12 @@ mod tests {
             );
         }
         assert!(!removed.exists());
-        assert!(
-            refresh_outdated_agent_instructions(Some(&root.join(PROJECT_FILE_NAME)))
-                .unwrap()
-                .is_empty()
-        );
+        assert_eq!(refreshed(), None);
         let crlf = String::from_utf8(agent_instructions().unwrap())
             .unwrap()
             .replace('\n', "\r\n");
         fs::write(root.join(PROJECT_INSTRUCTIONS_FILE), &crlf).unwrap();
-        assert!(
-            refresh_outdated_agent_instructions(Some(&root.join(PROJECT_FILE_NAME)))
-                .unwrap()
-                .is_empty()
-        );
+        assert_eq!(refreshed(), None);
         assert_eq!(
             fs::read_to_string(root.join(PROJECT_INSTRUCTIONS_FILE)).unwrap(),
             crlf

@@ -66,6 +66,30 @@ pub(crate) struct BytecodeRbxBuildOptions<'a> {
     pub omitted_properties_by_class: Option<&'a mut HashMap<String, HashSet<String>>>,
     pub logical_omitted_properties: Option<&'a mut HashMap<rbx_dom_weak::Ustr, RbxVariant>>,
     pub unresolved_reference_properties: Option<&'a mut HashSet<rbx_dom_weak::Ustr>>,
+    pub outside_references: Option<&'a mut Vec<OutsideReference>>,
+}
+
+/// A reference that names no exported instance, left out of what was built.
+pub(crate) struct OutsideReference {
+    pub(crate) owner: RbxRef,
+    pub(crate) property: rbx_dom_weak::Ustr,
+    pub(crate) content: bool,
+    pub(crate) path: Option<(Vec<String>, Vec<usize>)>,
+    /// The owner's path with the property, and what the reference names.
+    pub(crate) from: String,
+    pub(crate) to: String,
+}
+
+impl OutsideReference {
+    pub(crate) fn point_at(&self, target: RbxRef, dom: &mut RbxWeakDom) {
+        let value = match self.content {
+            true => RbxVariant::Content(RbxContent::from_referent(target)),
+            false => RbxVariant::Ref(target),
+        };
+        if let Some(owner) = dom.get_by_ref_mut(self.owner) {
+            owner.properties.insert(self.property, value);
+        }
+    }
 }
 
 /// Values detached from a prepared row. Structural metadata and reference
@@ -235,20 +259,12 @@ impl<'a, 'db> BytecodeRbxEncoder<'a, 'db> {
                     )
                 })?;
             if let Some(reference) = unresolved_reference {
-                if let Some(properties) = options.unresolved_reference_properties.as_deref_mut() {
-                    content_alias.note_present(
-                        content_alias_pair,
-                        property_metadata.serialized_name.as_str(),
-                    );
-                    properties.insert(rbx_dom_weak::Ustr::from(name.as_str()));
-                    continue;
-                }
-                bail!(
-                    "{} ({}) property {name} refers to {}, which is not among the exported instances",
-                    document_instance_path(self.document, index),
-                    instance.class_name,
-                    reference_target_label(self.document, reference)
-                );
+                let names = (name.as_str(), property_metadata.serialized_name);
+                let content = holds_content(&property_metadata);
+                let held = (referent, content);
+                leave_reference_out(self.document, index, names, reference, held, &mut options)?;
+                content_alias.note_present(content_alias_pair, names.1.as_str());
+                continue;
             }
             let property = property_metadata.property;
             let serialized_name = property_metadata.serialized_name;
@@ -519,20 +535,12 @@ impl<'a, 'db> BytecodeRbxEncoder<'a, 'db> {
                 _ => None,
             };
             if let Some(reference) = unresolved_reference {
-                if let Some(properties) = options.unresolved_reference_properties.as_deref_mut() {
-                    content_alias.note_present(
-                        content_alias_pair,
-                        property_metadata.serialized_name.as_str(),
-                    );
-                    properties.insert(rbx_dom_weak::Ustr::from(name));
-                    continue;
-                }
-                bail!(
-                    "{} ({}) property {name} refers to {}, which is not among the exported instances",
-                    document_instance_path(self.document, index),
-                    instance.class_name,
-                    reference_target_label(self.document, &reference)
-                );
+                let names = (name, property_metadata.serialized_name);
+                let content = holds_content(&property_metadata);
+                let held = (referent, content);
+                leave_reference_out(self.document, index, names, &reference, held, &mut options)?;
+                content_alias.note_present(content_alias_pair, names.1.as_str());
+                continue;
             }
             let property = property_metadata.property;
             let serialized_name = property_metadata.serialized_name;
@@ -666,6 +674,49 @@ impl<'a, 'db> BytecodeRbxEncoder<'a, 'db> {
 
         Ok(builder)
     }
+}
+
+fn holds_content(metadata: &BytecodeExportPropertyMetadata<'_>) -> bool {
+    (metadata.descriptor.or(metadata.property)).is_some_and(|descriptor| {
+        matches!(
+            descriptor.data_type,
+            RbxDataType::Value(RbxVariantType::Content)
+        )
+    })
+}
+
+/// Notes a reference that names no exported instance for the caller that
+/// takes such ones; for any other it is an error.
+fn leave_reference_out(
+    document: &SettingsBytecode,
+    index: usize,
+    (name, serialized_name): (&str, rbx_dom_weak::Ustr),
+    reference: &Map<String, Value>,
+    (owner, content): (RbxRef, bool),
+    options: &mut BytecodeRbxBuildOptions<'_>,
+) -> Result<()> {
+    if let Some(properties) = options.unresolved_reference_properties.as_deref_mut() {
+        properties.insert(rbx_dom_weak::Ustr::from(name));
+        return Ok(());
+    }
+    let holder = document_instance_path(document, index);
+    let to = reference_target_label(document, reference);
+    let Some(outside) = options.outside_references.as_deref_mut() else {
+        bail!(
+            "{holder} ({}) property {name} refers to {to}, which is not among the exported instances",
+            document.instances[index].class_name,
+        );
+    };
+    outside.push(OutsideReference {
+        owner,
+        property: serialized_name,
+        content,
+        path: strict_reference_path(reference)?
+            .map(|(segments, ordinals)| (segments, ordinals.unwrap_or_default())),
+        from: format!("{holder}.{name}"),
+        to,
+    });
+    Ok(())
 }
 
 fn raw_value_is_json_number(raw: &RawBlockValue<'_>) -> bool {

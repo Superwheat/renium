@@ -47,7 +47,7 @@ use crate::cli::{
 };
 use crate::editor::document::is_protected_engine_container;
 use crate::editor::paths::{
-    ServiceScripts, build_editor_instance_path_parts, build_editor_instance_paths,
+    FileMove, ServiceScripts, build_editor_instance_path_parts, build_editor_instance_paths,
     build_editor_instance_paths_for_indices, build_editor_source_paths_by_index, script_file_names,
 };
 use crate::editor::sync::is_lua_source_class;
@@ -321,23 +321,30 @@ fn canonical_stored_property_name(
 /// Script its RunContext, which names its source file. It holds the scripts
 /// that have files now, whatever tool made, renamed or removed those.
 pub(crate) fn read_store(path: &Path) -> Result<(SettingsBytecode, Option<RowReader>)> {
-    with_scripts_of_files(path, SettingsBytecode::read_by_rows(path)?)
+    let (document, rows, _) = with_scripts_of_files(path, SettingsBytecode::read_by_rows(path)?)?;
+    Ok((document, rows))
 }
+
+/// A store as it was read, with each script file that does not stand where
+/// the store places it, and that place.
+pub(crate) type StoreWithFiles = (SettingsBytecode, Option<RowReader>, Vec<FileMove>);
 
 /// `read_store` for a command that answers for the whole store
 /// (`SettingsBytecode::read_whole_by_rows`).
 pub(crate) fn read_whole_store(path: &Path) -> Result<(SettingsBytecode, Option<RowReader>)> {
-    with_scripts_of_files(path, SettingsBytecode::read_whole_by_rows(path)?)
+    let read = SettingsBytecode::read_whole_by_rows(path)?;
+    let (document, rows, _) = with_scripts_of_files(path, read)?;
+    Ok((document, rows))
 }
 
 fn with_scripts_of_files(
     path: &Path,
     read: (SettingsBytecode, Option<RowReader>),
-) -> Result<(SettingsBytecode, Option<RowReader>)> {
-    let read = with_run_contexts(read)?;
-    Ok(match ServiceScripts::merged(path, &read.0)? {
-        Some((document, _)) => (document, None),
-        None => read,
+) -> Result<StoreWithFiles> {
+    let (document, rows) = with_run_contexts(read)?;
+    Ok(match ServiceScripts::merged(path, &document)? {
+        Some((document, moves)) => (document, None, moves),
+        None => (document, rows, Vec::new()),
     })
 }
 
@@ -358,16 +365,17 @@ pub(crate) fn with_run_contexts(
 }
 
 /// `read_store`, or the whole decode of a store that decode refuses
-/// (`blocks::damaged`), for a command that read its store whole.
-pub(crate) fn read_store_checked(path: &Path) -> Result<(SettingsBytecode, Option<RowReader>)> {
+/// (`blocks::damaged`), with the script files that stand elsewhere.
+pub(crate) fn read_store_with_files(path: &Path) -> Result<StoreWithFiles> {
     pull_missing_service_store(path);
     if !path.exists() {
         return Err(missing_service_store_error(path));
     }
-    if crate::settings::bytecode::blocks::damaged(path) {
-        return Ok((read_decoded_store(path)?, None));
-    }
-    read_store(path)
+    let read = match crate::settings::bytecode::blocks::damaged(path) {
+        true => (SettingsBytecode::read_file(path)?, None),
+        false => SettingsBytecode::read_by_rows(path)?,
+    };
+    with_scripts_of_files(path, read)
 }
 
 /// The scripts and values of a store, decoded whole, as `read_store` gives
@@ -5063,7 +5071,7 @@ pub(crate) fn pull_missing_service_store(settings_file: &Path) {
     }
 }
 
-pub(super) fn missing_service_store_error(settings_file: &Path) -> anyhow::Error {
+pub(crate) fn missing_service_store_error(settings_file: &Path) -> anyhow::Error {
     let service =
         crate::project::storage::store_service_name(settings_file).filter(|name| !name.is_empty());
     match service {

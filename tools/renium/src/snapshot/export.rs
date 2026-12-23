@@ -3066,7 +3066,10 @@ pub(crate) fn prepare_export_execution(
         project_stage.copy_gate(),
     );
     let workers = resolve_direct_import_workers();
-    println!("[renium] direct import workers during export: {workers}");
+    log_global(
+        4,
+        format_args!("[renium] direct import workers during export: {workers}"),
+    );
     let virtual_scripts = project_stage.virtual_scripts.clone();
     let direct_import_dispatcher = DirectImportDispatcher::start(
         DirectImportRoots {
@@ -3083,9 +3086,12 @@ pub(crate) fn prepare_export_execution(
     )?;
     let export_services = direct_import_export_order(services);
     if export_services != services {
-        println!(
-            "[renium] direct import export order: {}",
-            export_services.join(",")
+        log_global(
+            4,
+            format_args!(
+                "[renium] direct import export order: {}",
+                export_services.join(",")
+            ),
         );
     }
     Ok(ExportExecutionSetup {

@@ -4511,7 +4511,7 @@ pub(super) struct BytecodeExportPlaceArgs {
     #[command(flatten)]
     pub(super) project: ProjectSourceArgs,
     #[arg(
-        help = "Services to include (comma-separated or repeated)",
+        help = "Services to build from the project (comma-separated or repeated); the base keeps its others",
         short,
         long,
         value_delimiter = ','
@@ -4522,7 +4522,7 @@ pub(super) struct BytecodeExportPlaceArgs {
     #[arg(help = "Output format", long, value_name = "rbxl|rbxlx")]
     pub(super) format: Option<String>,
     #[arg(
-        help = "Place file whose unsynced services and root fields are kept",
+        help = "Place file whose unsynced services and root fields are kept (default: the one `rbx pi` imported)",
         long,
         value_name = "PATH"
     )]

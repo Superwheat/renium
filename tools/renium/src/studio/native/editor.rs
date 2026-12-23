@@ -4618,6 +4618,8 @@ fn write_editor_export_snapshot(
         omitted_properties_by_class: HashMap::new(),
         logical_properties_by_ref: HashMap::new(),
         unresolved_reference_properties_by_ref: HashMap::new(),
+        outside_references: Vec::new(),
+        left_folders: Vec::new(),
     };
     // Without Studio's own serializer the export carries only the tracked
     // services; the base place supplies the rest and the root fields the
