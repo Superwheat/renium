@@ -149,14 +149,15 @@ rbx bs Workspace Lobby.Door -p 'Transparency=0.5' -p 'CanCollide=false' --push
 rbx bs Workspace Lobby --where 'is:Part Transparency>0.5' -p CanCollide=false --push
 rbx ba Workspace Lobby -n Pad -c Part -p 'Anchored=true' -p 'Size=[4,1,4]' --push
 rbx cp Workspace Lobby.Pad -I Props -n Pad2 --push
-rbx mv Workspace Lobby.Pad -I ReplicatedStorage.Props --push
+rbx mv Workspace Lobby.Pad Lobby.Sign -I ReplicatedStorage.Props --push
 rbx rn Workspace Lobby --where 'Glass' --replace Glass Window_ --push
 rbx br Workspace Lobby.OldPart Lobby.Sign --push
 ```
 
 - **Targets**: `Workspace Lobby.Door` or `Workspace.Lobby.Door` on every command, `-i ID|PATH`, `-x INDEX`, `-n NAME`, `-c CLASS`, and inline ordinals (`Border[2]`) for same-named siblings. Omit the target on `bg`/`bs` to address the service itself (`rbx bs Lighting -p 'ClockTime=18.25'`).
 - **UI**: `rbx ui TARGET` prints a UI and everything below it with its layout, text, and color values that are not the default, from the project files or, with `-p 1`, from a running client.
-- **Attributes, tags, and batches**: use `-S attribute` for attributes and `-p 'Tags=["Breakable"]'` for tags. Pipe JSON ops (`add`, `upsert`, `set`, `clone`, `rename`, `move`, `remove`) to `rbx ba [SERVICE] --batch - --push` for atomic multi-instance edits, or query stores in bulk with `rbx bb Workspace -j '{"ops":[{"type":"counts"}]}'`.
+- **Values**: JSON, plain text (`Material=Neon`), or a Luau constructor (`Size=UDim2.fromScale(.5,.1)`). `-p @Price=250` sets an attribute, `-p Position.Y=9` one part of a value, and `-p Tags=Breakable,Safe` the tags.
+- **Batches**: pipe JSON ops (`add`, `upsert`, `set`, `clone`, `rename`, `move`, `remove`) to `rbx ba [SERVICE] --batch - --push` for atomic multi-instance edits, or query stores in bulk with `rbx bb Workspace -j '{"ops":[{"type":"counts"}]}'`.
 
 ### Offline place and model files
 

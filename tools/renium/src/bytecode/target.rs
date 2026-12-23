@@ -105,22 +105,46 @@ fn only(mut targets: Vec<String>) -> Result<Option<String>> {
     Ok(target)
 }
 
-/// Places the words of a command on the project's instances. `last` is the
-/// word that `rn` (the name) and `mv` (the parent) take after the target.
+/// The targets that the words of a command name in the project, `more` after
+/// the first two, and with `takes_last` the word that `rn` (the name) and `mv`
+/// (the parent) take after them.
 pub(crate) fn place_project_words(
     args: &mut ProjectInstanceArgs,
-    last: Option<&mut Option<String>>,
-) -> Result<()> {
+    more: Vec<String>,
+    takes_last: bool,
+) -> (Vec<String>, Option<String>) {
     let known = |name: &str| project_knows_service(&args.project_root, Path::new("src"), name);
     let whole = args.settings_id.is_some()
         || leading_service(&args.service, known).is_some_and(|service| service != args.service);
-    if let Some(last) = last
-        && whole
-        && last.is_none()
-    {
-        *last = args.target.take();
-    }
-    place_parent_words(&mut args.service, &mut args.target, &args.project_root)
+    let mut words = args
+        .target
+        .take()
+        .into_iter()
+        .chain(more)
+        .collect::<Vec<_>>();
+    let last = match takes_last && words.len() > usize::from(!whole) {
+        true => words.pop(),
+        false => None,
+    };
+    words.insert(0, std::mem::take(&mut args.service));
+    let (service, targets) = place_words(words, known);
+    args.service = service.unwrap_or_default();
+    (targets, last)
+}
+
+/// `place_project_words` for a command that takes one target. `last` is the
+/// word after it.
+pub(crate) fn place_project_target(
+    args: &mut ProjectInstanceArgs,
+    last: Option<&mut Option<String>>,
+) -> Result<()> {
+    let takes_last = last.is_some();
+    let mut none = None;
+    let last = last.unwrap_or(&mut none);
+    let (targets, word) = place_project_words(args, last.take().into_iter().collect(), takes_last);
+    *last = word;
+    args.target = only(targets)?;
+    Ok(())
 }
 
 /// Places the words of a project command that takes a parent.
@@ -395,6 +419,29 @@ fn root(document: &SettingsBytecode) -> Option<usize> {
 pub(crate) enum Route<'a> {
     Text(&'a str),
     Names(Vec<String>),
+}
+
+fn unnumbered(name: &str) -> &str {
+    name.trim_end_matches(|character: char| character.is_ascii_digit())
+}
+
+/// Whether `name` comes after `previous` in a run of numbered names, as
+/// `Wall10` after `Wall9` and `Wall02` after `Wall01`.
+pub(crate) fn follows_in_run(name: &str, previous: &str) -> bool {
+    let stem = unnumbered(name);
+    if stem != unnumbered(previous) {
+        return false;
+    }
+    let digits = [previous, name].map(|name| &name[stem.len()..]);
+    let numbers = digits.map(|digits| digits.parse::<u64>().ok());
+    let padded = digits.iter().any(|digits| digits.starts_with('0'));
+    matches!(numbers, [Some(before), Some(number)] if before.checked_add(1) == Some(number))
+        && (!padded || digits[0].len() == digits[1].len())
+}
+
+/// A run of numbered names as one: `Wall1-8`.
+pub(crate) fn run_name(first: &str, last: &str) -> String {
+    format!("{first}-{}", &last[unnumbered(last).len()..])
 }
 
 /// `Name[2]` as the name and the number.
@@ -733,7 +780,7 @@ fn closest(document: &SettingsBytecode, parent: usize, path: &str, rest: &str) -
 /// but several siblings are named `Spawn`: the third of them, which the tree
 /// prints inside `Spawn[1-10]`.
 pub(crate) fn numbered_sibling(document: &SettingsBytecode, path: &str) -> Option<usize> {
-    let name = path.trim_end_matches(|character: char| character.is_ascii_digit());
+    let name = unnumbered(path);
     let number = path[name.len()..].parse::<usize>().ok()?;
     if name.is_empty() || name.ends_with(SEPARATORS) {
         return None;

@@ -417,8 +417,16 @@ fn add_batch_rejects_bad_items_without_writing_any_store() {
             .contains("unknown field `bogus`")
     );
     assert!(
-        err(r#"[{"parent":"Workspace","name":"A","class":"Part","props":{"Nope":1}}]"#)
-            .ends_with("Property Nope does not exist on Part; use -a for an attribute")
+        err(r#"[{"parent":"Workspace","name":"A","class":"Part","props":{"Nope":1}}]"#).ends_with(
+            "Property \"Nope\" does not exist on Part, nearest: Name; an attribute is written @Nope"
+        )
+    );
+    assert!(
+        err(r#"[{"parent":"Workspace","name":"A","class":"textlabel"}]"#).contains("TextLabel")
+    );
+    assert!(
+        err(r#"[{"parent":"Workspace","name":"A","class":"Model","props":{"Scale":2}}]"#)
+            .contains(":ScaleTo(2)")
     );
     assert!(
         err(r#"[{"parent":"Workspace","name":"A","class":"PackageLink"}]"#)
@@ -458,7 +466,7 @@ fn add_batch_rejects_bad_items_without_writing_any_store() {
             {"op":"set","path":"Workspace.Lobby.Door","props":{"Transparency":1}}
         ]"##),
         "Batch op 0 (add #a): Workspace.Nope is not in Workspace. `rbx pl -s Workspace` pulls what only Studio has\n\
-         Batch op 3 (set) and 1 more: Property \"Nope\" does not exist on Part; use --scope property only for an unlisted Roblox property\n\
+         Batch op 3 (set) and 1 more: Property \"Nope\" does not exist on Part, nearest: Name; an attribute is written @Nope\n\
          Batch op 3 (set): Position needs a Vector3, got \"up\"; for example `-p 'Position=[1,2,3]'`\n\
          Batch op 4: unknown op \"paint\"; use add, upsert, set, clone, rename, move or remove\n\
          Batch op 6 (set): Workspace.Lobby.Border[3]: only 2 are named Border, Workspace.Lobby.Border[1], Workspace.Lobby.Border[2]\n\
@@ -480,7 +488,7 @@ fn batch_sets_clones_renames_moves_and_removes_in_order() {
             {"op":"rename","path":"Workspace.Lobby.Door","name":"FrontDoor"},
             {"op":"move","path":"Workspace.Lobby.Border[2]","parent":"#props"},
             {"op":"remove","path":"Workspace.Lobby.Border[1]"},
-            {"op":"set","path":"#props.Gate","attrs":{"Kind":"gate"}},
+            {"op":"set","path":"#props.Gate","attrs":{"Kind":"7"}},
             {"op":"move","path":"Workspace.Lobby.Helper","parent":"#props"},
             {"op":"clone","path":"ReplicatedStorage.Shared","name":"Config/v1.2","parent":"ServerScriptService"},
             {"op":"set","path":"ServerScriptService.Config/v1.2","attrs":{"Kind":"copy"}}
@@ -549,8 +557,8 @@ fn batch_sets_clones_renames_moves_and_removes_in_order() {
     );
     assert_eq!(gate.properties["Anchored"], json!(false));
     assert_eq!(gate.properties["Tags"], json!(["Door"]));
-    assert_eq!(gate.attributes["Kind"], json!("gate"));
-    assert_eq!(gate.attributes["Owner"], json!("Grace"));
+    let attributes = ["Kind", "Owner"].map(|name| &gate.attributes[name]);
+    assert_eq!(attributes, ["7", "Grace"]);
     assert_eq!(workspace.instances[7].parent_index, Some(6));
     assert_eq!(
         workspace.instances[7].properties["Transparency"],
@@ -618,6 +626,14 @@ fn batch_sets_clones_renames_moves_and_removes_in_order() {
             {"op": "set", "path": "Workspace.Border", "props": ["Transparency"]},
             {"op": "set", "path": "Workspace.Lobby.Border", "props": ["Transparency"]},
         ])
+    );
+    let walls = (8..=10).map(|number| {
+        json!({"parent": "Workspace", "name": format!("Wall{number}"), "class": "Part", "ref": format!("w{number}")})
+    });
+    let walls = run_batch(&fx, &Value::from_iter(walls).to_string()).unwrap();
+    assert_eq!(
+        walls["ops"],
+        json!([{"op": "add", "path": "Workspace.Wall8-10", "count": 3}])
     );
     let store = fx.store_arg("Workspace");
     let read = ["Lobby.Rail", "Border", "Lobby.Border"]
@@ -712,7 +728,7 @@ fn an_older_property_name_sets_the_property_studio_saves() {
     for (props, refusal) in [
         (
             json!({"Font": "Nope"}),
-            "Font needs an Enum.Font item or a family with its weight, got \"Nope\"; for example `-p Font=GothamBold`",
+            "Font: Roblox has no font family Nope; for example `-p Font=Montserrat,Bold`",
         ),
         (
             json!({"Transparency": 1}),
@@ -1534,6 +1550,40 @@ fn move_command_reparents_within_and_across_services() {
     );
     assert!(!fx.exists("src/Workspace/Spawner.server.luau"));
     assert_eq!(fx.names("StarterGui"), ["StarterGui", "Menu", "Spawner"]);
+    let shared = "ReplicatedStorage.Shared";
+    for (words, now) in [
+        (
+            &["Workspace", "Lobby.Door", "Lobby.Border[2]", "Café ☕"][..],
+            ["Workspace.Café ☕.Door", "Workspace.Café ☕.Border"],
+        ),
+        (
+            &[
+                "Workspace.Café ☕.Door",
+                "Workspace.Café ☕.Border",
+                "-I",
+                shared,
+            ],
+            [
+                "ReplicatedStorage.Shared.Door",
+                "ReplicatedStorage.Shared.Border",
+            ],
+        ),
+        (
+            &[
+                "ReplicatedStorage",
+                "Shared.Door",
+                "Shared.Border",
+                "Workspace.Lobby",
+            ],
+            ["Workspace.Lobby.Door", "Workspace.Lobby.Border[2]"],
+        ),
+    ] {
+        let line = [&["mv"], words, &["-r", &root]].concat();
+        assert_eq!(fx.text(&line).ok()["instances"], json!(now));
+        let before = fs::read(fx.store("Workspace")).unwrap();
+        fx.text(&line).err();
+        assert_eq!(fs::read(fx.store("Workspace")).unwrap(), before);
+    }
     let itself = "Cannot set Parent to the instance itself or one of its descendants";
     let to_service = "--to-service";
     for (args, told) in [
@@ -1997,79 +2047,29 @@ fn pushed_edits_reach_the_same_named_sibling_the_store_names() {
 }
 
 #[test]
-fn interrupted_move_recovery_reparents_before_pushing_the_destination() {
-    let source = store_path(&["ServerStorage", "Item"], &[1, 1]);
-    let target = store_path(&["Workspace", "Spare", "Item"], &[1, 1, 1]);
-    let message = crate::project::commands::move_verification(&source, &target, "editor:1");
-    let requests = message
-        .split("{\"args\":")
-        .skip(1)
-        .map(|s| {
-            serde_json::Deserializer::from_str(s)
-                .into_iter::<Value>()
-                .next()
-                .unwrap()
-                .unwrap()
-        })
-        .collect::<Vec<_>>();
-    let place = mock_place();
-    let check = requests[0][2].as_str().unwrap();
-    assert_eq!(
-        run_in(&place, check),
-        json!({"source":true,"destination":false})
-    );
-    assert_eq!(run_in(&place, requests[1][2].as_str().unwrap()), "moved");
-    assert_eq!(
-        run_in(&place, check),
-        json!({"source":false,"destination":true})
-    );
-    assert_eq!(
-        requests[2],
-        json!(["ps", "-s", "Workspace", "-i", "editor:1"])
-    );
-    assert_eq!(children_in(&place, "Vault"), "");
-}
-
-#[test]
 fn pushed_moves_take_the_same_named_sibling_the_store_names() {
     use crate::bytecode::add_batch::StudioPrep;
-    use crate::project::commands::reparent_luau;
 
     let spare = store_path(&["Workspace", "Spare"], &[1, 1]);
-    let place = mock_place();
-    assert_eq!(
-        run_in(&place, &reparent_luau(&border(2), &spare)),
-        json!("moved")
-    );
-    assert_eq!(
-        children_in(&place, "Workspace.Borders"),
-        "Border:first,Border:third"
-    );
-    assert_eq!(children_in(&place, "Workspace.Spare"), "Border:second");
-    let borders = store_path(&["Workspace", "Borders"], &[1, 1]);
-    assert_eq!(
-        run_in(&place, &reparent_luau(&border(1), &borders)),
-        json!("unchanged")
-    );
-    assert_eq!(
-        run_in(&place, &reparent_luau(&border(3), &spare)),
-        json!("missing")
-    );
-
+    let item = store_path(&["ServerStorage", "Item"], &[1, 1]);
     let place = mock_place();
     let prep = StudioPrep {
-        paths: vec![border(1), border(2), border(3), spare],
+        paths: vec![border(1), border(2), border(3), spare, item],
         renames: vec![(2, "Last".to_string())],
-        moves: vec![(0, 3)],
+        moves: vec![(0, 3), (4, 3)],
         destroys: vec![1],
         ..Default::default()
     };
     let outcome = run_in(&place, &prep.luau());
     assert_eq!(outcome["renamed"].as_f64(), Some(1.0), "{outcome}");
-    assert_eq!(outcome["moved"].as_f64(), Some(1.0), "{outcome}");
+    assert_eq!(outcome["moved"].as_f64(), Some(2.0), "{outcome}");
     assert_eq!(outcome["destroyed"].as_f64(), Some(1.0), "{outcome}");
     assert_eq!(children_in(&place, "Workspace.Borders"), "Last:third");
-    assert_eq!(children_in(&place, "Workspace.Spare"), "Border:first");
+    assert_eq!(
+        children_in(&place, "Workspace.Spare"),
+        "Border:first,Item:stored"
+    );
+    assert_eq!(children_in(&place, "Vault"), "");
 }
 
 fn borders_document() -> SettingsBytecode {

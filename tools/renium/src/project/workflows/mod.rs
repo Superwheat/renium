@@ -17,6 +17,7 @@ use walkdir::WalkDir;
 
 use crate::automation::StudioReopenTarget;
 use crate::automation::tools::{relative, script_files};
+use crate::bytecode::target::{follows_in_run, run_name};
 use crate::cli::{ProjectSourceArgs, SyncWallyPackagesArgs};
 use crate::editor::sync::is_lua_source_class;
 use crate::project::config::{self, LoadedProject, PROJECT_FILE_NAME};
@@ -2687,48 +2688,23 @@ fn widest_map_line(mut lengths: Vec<usize>, mut room: usize) -> usize {
 /// `Wall1 Part, Wall2 Part, Wall3 Part` becomes `Wall1-3 Part` when the
 /// entries share a prefix, a class and have no children of their own.
 fn fold_sibling_runs(entries: &[String]) -> Vec<String> {
-    fn split(entry: &str) -> Option<(&str, u64, &str)> {
-        let (name, class) = entry.split_once(' ')?;
-        if class.contains('{') {
-            return None;
-        }
-        let number_start = name
-            .char_indices()
-            .rev()
-            .take_while(|(_, c)| c.is_ascii_digit())
-            .last()?
-            .0;
-        let stem = &name[..number_start];
-        let number = name[number_start..].parse::<u64>().ok()?;
-        Some((stem, number, class))
+    fn split(entry: &str) -> Option<(&str, &str)> {
+        entry.rsplit_once(' ').filter(|_| !entry.contains('{'))
     }
-    let mut out = Vec::new();
-    let mut index = 0;
-    while index < entries.len() {
-        let Some((stem, first, class)) = split(&entries[index]) else {
-            out.push(entries[index].clone());
-            index += 1;
-            continue;
-        };
-        let mut last = first;
-        let mut end = index + 1;
-        while end < entries.len() {
-            match split(&entries[end]) {
-                Some((s, n, c)) if s == stem && c == class && n == last + 1 => {
-                    last = n;
-                    end += 1;
-                }
-                _ => break,
+    let run = |entry: &String, next: &String| match (split(entry), split(next)) {
+        (Some((name, class)), Some((next, other))) => class == other && follows_in_run(next, name),
+        _ => false,
+    };
+    (entries.chunk_by(run))
+        .flat_map(|run| match run {
+            [first, _, .., last] => {
+                let (last, class) = split(last).unwrap_or_default();
+                let first = split(first).unwrap_or_default().0;
+                vec![format!("{} {class}", run_name(first, last))]
             }
-        }
-        if end - index >= 3 {
-            out.push(format!("{stem}{first}-{last} {class}"));
-        } else {
-            out.extend(entries[index..end].iter().cloned());
-        }
-        index = end;
-    }
-    out
+            _ => run.to_vec(),
+        })
+        .collect()
 }
 
 pub(crate) fn ensure_agent_instructions(root: &Path) -> Result<()> {

@@ -9,6 +9,8 @@ use rayon::prelude::*;
 use serde_json::{Map, Value, json};
 
 use crate::app::timing::log_timing;
+use crate::bytecode::add_batch::StudioPrep;
+use crate::bytecode::answer::listed_paths;
 use crate::bytecode::edit::{
     collect_settings_subtree_preorder, instance_path_parts_key, next_editor_settings_id_fast,
     path_ordinals_from_value, path_segments_from_value, reject_package_link_subtree_mutation,
@@ -472,14 +474,15 @@ fn load_move_reference_documents(
     Ok((documents, stores))
 }
 
-pub(crate) fn move_instance_between_service_stores(
-    source_file: &Path,
-    source_service: &str,
-    source_settings_id: &str,
-    target_file: &Path,
-    target_service: &str,
+/// Moves instances of the store `(file, service)` with all they hold under a
+/// parent in another store, in one write. Beside the answer are the ids they
+/// have there and what a push moves in the open place first.
+pub(crate) fn move_instances_between_service_stores(
+    (source_file, source_service): (&Path, &str),
+    settings_ids: &[String],
+    (target_file, target_service): (&Path, &str),
     target_parent_settings_id: &str,
-) -> Result<Value> {
+) -> Result<(Value, Vec<String>, StudioPrep)> {
     let move_started = Instant::now();
     let src_root = source_root_for_stores(source_file, target_file)?;
     let mut files = service_store_paths(&src_root)?;
@@ -505,21 +508,21 @@ pub(crate) fn move_instance_between_service_stores(
     );
     let (mut source_before, mut source_stored) = source_before?;
     let (mut target_before, mut target_stored) = target_before?;
-    let source_index = source_before
-        .instances
-        .iter()
-        .position(|instance| instance.settings_id == source_settings_id)
-        .with_context(|| {
-            format!("Source service '{source_service}' has no instance id '{source_settings_id}'")
-        })?;
-    if source_before.instances[source_index].parent_index.is_none() {
-        bail!("Service roots cannot be moved");
-    }
-    if is_protected_engine_container(&source_before, source_index) {
-        bail!(
-            "{} cannot be moved",
-            source_before.instances[source_index].name
-        );
+    let mut source_indices = Vec::with_capacity(settings_ids.len());
+    for id in settings_ids {
+        let mut instances = source_before.instances.iter();
+        let index = instances
+            .position(|instance| instance.settings_id == *id)
+            .with_context(|| {
+                format!("Source service '{source_service}' has no instance id '{id}'")
+            })?;
+        if source_before.instances[index].parent_index.is_none() {
+            bail!("Service roots cannot be moved");
+        }
+        if is_protected_engine_container(&source_before, index) {
+            bail!("{} cannot be moved", source_before.instances[index].name);
+        }
+        source_indices.push(index);
     }
     let target_parent_index = target_before
         .instances
@@ -533,11 +536,24 @@ pub(crate) fn move_instance_between_service_stores(
 
     let children = settings_children_by_parent(&source_before);
     let mut subtree = Vec::new();
-    collect_settings_subtree_preorder(&children, source_index, &mut subtree);
+    for index in &source_indices {
+        collect_settings_subtree_preorder(&children, *index, &mut subtree);
+    }
+    let mut moved_indices = HashSet::new();
+    subtree.retain(|index| moved_indices.insert(*index));
     reject_package_link_subtree_mutation(&source_before, &subtree, "moved between services")?;
-    let moved_indices = subtree.iter().copied().collect::<HashSet<_>>();
     let old_paths =
         build_editor_instance_paths_for_indices(&source_before, source_service, &subtree);
+    let mut studio = StudioPrep::default();
+    let from = source_indices
+        .iter()
+        .filter_map(|index| old_paths.get(index));
+    studio.paths.extend(from.cloned());
+    let to = [target_parent_index];
+    let to = build_editor_instance_paths_for_indices(&target_before, target_service, &to);
+    let slot = studio.paths.len();
+    studio.moves.extend((0..slot).map(|moved| (moved, slot)));
+    studio.paths.extend(to.into_values());
     let names = names_of_moved((source_file, source_service), &source_before, &subtree);
     let source_read = (&mut source_before, &mut source_stored);
     materialize_for_moves(source_read, &subtree, &names)?;
@@ -589,7 +605,7 @@ pub(crate) fn move_instance_between_service_stores(
 
     for old_index in subtree.iter().copied() {
         let mut moved = source.instances[old_index].clone();
-        moved.parent_index = if old_index == source_index {
+        moved.parent_index = if source_indices.contains(&old_index) {
             Some(target_parent_index)
         } else {
             Some(
@@ -607,7 +623,7 @@ pub(crate) fn move_instance_between_service_stores(
         new_index_by_old.insert(old_index, new_index);
     }
 
-    instance::remove_instances_at_indices(&mut source, &[source_index], true)?;
+    instance::remove_instances_at_indices(&mut source, &source_indices, true)?;
     documents.insert(source_service.to_string(), source);
     documents.insert(target_service.to_string(), target);
 
@@ -726,31 +742,44 @@ pub(crate) fn move_instance_between_service_stores(
     removals.dedup_by(|left, right| exact_path_key(left) == exact_path_key(right));
     let folders = FolderSpellings::respell(&writes, &removals, &[]);
     let changed_paths = folders.changed_paths(&writes, &removals);
-    folders.apply(&writes, &removals)?;
+    studio.write_files(&folders, writes, &removals)?;
     release_settings_file_locks(locks);
 
-    let root_new_index = new_index_by_old[&source_index];
-    let root = &target_after.instances[root_new_index];
-    let root_path = target_paths.get(&root_new_index);
-    let result = json!({
+    let roots = (source_indices.iter())
+        .map(|index| new_index_by_old[index])
+        .collect::<Vec<_>>();
+    let ids = (roots.iter())
+        .map(|&root| target_after.instances[root].settings_id.clone())
+        .collect::<Vec<_>>();
+    let mut result = json!({
         "ok": true,
         "sourceService": source_service,
         "targetService": target_service,
         "sourceSettingsFile": source_file,
         "targetSettingsFile": target_file,
-        "settingsId": root.settings_id,
-        "name": root.name,
-        "className": root.class_name,
-        "pathSegments": root_path.map(|path| &path.path_segments),
-        "pathOrdinals": root_path.map(|path| &path.path_ordinals),
         "movedInstances": subtree.len(),
         "sourceStoreRemoved": source_store_removed,
         "changedPaths": changed_paths,
     });
+    if let [root] = roots[..] {
+        let moved = &target_after.instances[root];
+        let path = &target_paths[&root];
+        result["settingsId"] = json!(moved.settings_id);
+        result["name"] = json!(moved.name);
+        result["className"] = json!(moved.class_name);
+        result["pathSegments"] = json!(path.path_segments);
+        result["pathOrdinals"] = json!(path.path_ordinals);
+    } else {
+        let (instances, truncated) = listed_paths(roots.iter().map(|root| &target_paths[root]));
+        result["instances"] = json!(instances);
+        if truncated {
+            result["truncated"] = json!(true);
+        }
+    }
     let read = (source_before, source_stored, target_stored, other_stores);
     rayon::spawn(move || drop((read, documents, source_paths_before)));
     log_timing("cross-service move total", move_started);
-    Ok(result)
+    Ok((result, ids, studio))
 }
 
 #[cfg(test)]

@@ -12,6 +12,7 @@ use serde_json::{Map, Value, json};
 
 pub(crate) mod add_batch;
 pub(crate) mod answer;
+pub(crate) mod assign;
 pub(crate) mod edit;
 pub(crate) mod explorer;
 pub(crate) mod missing;
@@ -26,6 +27,7 @@ pub(crate) mod value_text;
 use crate::app::output::{OutputMode, ReportedFailure, print_json_output};
 use crate::automation::reconcile::history::{SyncHistory, keep_scripts, record_published_files};
 use crate::bytecode::answer::{LISTED, Refusals, listed, listed_paths};
+use crate::bytecode::assign::Assigned;
 use crate::bytecode::edit::{
     bytecode_service_name, collect_settings_subtree_preorder, reject_package_link_instance_mutation,
 };
@@ -37,7 +39,7 @@ use crate::bytecode::query::parse_property_scope;
 use crate::bytecode::search::{Field, FieldScope, Search, StoreInstance, Test};
 use crate::bytecode::target::{
     Target, check_service, leading_service, numbered_sibling, path_text, place_store_target,
-    place_words, split_number,
+    place_store_words, place_words, split_number,
 };
 use crate::cli::{
     BytecodeApplyPropertyBatchArgs, BytecodeFileArgs, BytecodeGetPropertyArgs,
@@ -60,6 +62,7 @@ use crate::rbx::decode::rbx_variant_to_settings_json;
 use crate::rbx::encode::{
     rbx_logical_property_name, rbx_model_property_descriptor, rbx_property_descriptor,
 };
+use crate::rbx::given::{given, with_line_breaks};
 use crate::rbx::model::{
     BytecodeModelImportRefs, canonicalize_settings_references_for_move,
     canonicalize_settings_references_for_moves, source_structure_settings_document,
@@ -159,7 +162,7 @@ fn property_affects_source_path(scope: PropertyScope, property: &str) -> bool {
 }
 
 fn parse_cli_value(
-    attribute: bool,
+    name: &str,
     value_json: Option<&str>,
     value_str: Option<&str>,
     value_num: Option<f64>,
@@ -177,12 +180,16 @@ fn parse_cli_value(
     if let Some(value_json) = value_json {
         if value_json == "-" {
             let piped = crate::app::context::read_stdin_to_string()?;
-            return crate::rbx::encode::given_value(piped.trim(), attribute);
+            return Ok(given(piped.trim()));
         }
-        return crate::rbx::encode::given_value(value_json, attribute);
+        return Ok(given(value_json));
     }
     if let Some(value_str) = value_str {
-        return Ok(Value::String(value_str.to_string()));
+        let text = match name.eq_ignore_ascii_case("Source") {
+            true => value_str.to_string(),
+            false => with_line_breaks(value_str),
+        };
+        return Ok(given(&json!(text).to_string()));
     }
     if let Some(value_num) = value_num {
         if !value_num.is_finite() {
@@ -261,9 +268,7 @@ fn validate_auto_property_name(
     {
         return Ok(());
     }
-    bail!(
-        "Property {property:?} does not exist on {class_name}; use --scope property only for an unlisted Roblox property"
-    )
+    Err(assign::unknown_property(class_name, property))
 }
 
 fn canonical_stored_property_name(
@@ -509,6 +514,22 @@ impl HighLevelBytecodeContext {
 
     fn fill(&mut self, indices: &[usize]) -> Result<()> {
         fill_rows(&mut self.document, self.rows.as_mut(), indices)
+    }
+
+    /// Gives the instances at `indices` the values that `fields` show, and
+    /// notes in each field whether one of them has it.
+    fn fill_shown(&mut self, indices: &[usize], fields: &[Field]) -> Result<()> {
+        self.fill(indices)?;
+        let shows_place = |field: &Field| edit::names_place(field.base());
+        if fields.iter().any(shows_place) {
+            let (document, rows) = (&mut self.document, self.rows.as_mut());
+            edit::show_container_places(document, rows, &self.children_by_parent, indices)?;
+        }
+        for field in fields {
+            let mut shown = indices.iter();
+            shown.any(|index| field.value(&self.instance(*index)).is_some());
+        }
+        Ok(())
     }
 
     fn projection<'a>(
@@ -1178,14 +1199,6 @@ fn shown_fields(fields: &[String]) -> Result<Vec<Field>> {
         .collect()
 }
 
-/// Reads of the shown instances at `indices` which of `fields` they have.
-fn read_shown_fields(ctx: &HighLevelBytecodeContext, fields: &[Field], indices: &[usize]) {
-    for field in fields {
-        let mut shown = indices.iter();
-        shown.any(|index| field.value(&ctx.instance(*index)).is_some());
-    }
-}
-
 fn note_missing_fields(fields: &[Field]) {
     for missing in fields.iter().filter_map(Field::missing) {
         eprintln!("{missing}");
@@ -1297,8 +1310,7 @@ fn find_service(
     }
     // The text lines show a match's path and class alone.
     if requested != FIND_DEFAULT_FIELDS {
-        ctx.fill(&match_indices)?;
-        read_shown_fields(&ctx, &find.shown, &match_indices);
+        ctx.fill_shown(&match_indices, &find.shown)?;
     }
     let projection = ctx.projection(mode, fields.as_ref());
     if !find.all_services
@@ -1362,9 +1374,8 @@ pub(super) fn tree_command(mut args: TreeArgs) -> Result<()> {
         .collect::<Vec<_>>();
     // The text tree shows names, classes and children alone.
     if requested != TREE_DEFAULT_FIELDS {
-        ctx.fill(&node_indices)?;
         let shown = shown_fields(&args.fields)?;
-        read_shown_fields(&ctx, &shown, &node_indices);
+        ctx.fill_shown(&node_indices, &shown)?;
         note_missing_fields(&shown);
     }
     let projection = ctx.projection(mode, fields.as_ref());
@@ -1500,9 +1511,8 @@ pub(crate) fn inspect_command(mut args: InspectArgs) -> Result<()> {
         }
         inspected.push(found[0]);
     }
-    ctx.fill(&inspected)?;
     let shown = shown_fields(&args.fields)?;
-    read_shown_fields(&ctx, &shown, &inspected);
+    ctx.fill_shown(&inspected, &shown)?;
     note_missing_fields(&shown);
     let projection = ctx.projection(mode, fields.as_ref());
     if let Some(text) = tree_text::inspect_text(&projection, &requested, &inspected) {
@@ -1683,6 +1693,10 @@ fn read_properties(mut args: BytecodeGetPropertyArgs) -> Result<()> {
     let scope = parse_property_scope(&args.scope)?;
     let index = target.find_or_service(&document, &settings_file)?;
     fill_rows(&mut document, rows.as_mut(), &[index])?;
+    if (properties.iter()).any(|name| assign::places(&document.instances[index], name, scope)) {
+        let children = settings_children_by_parent(&document);
+        edit::show_container_places(&mut document, rows.as_mut(), &children, &[index])?;
+    }
     let (path_segments, path_ordinals) = build_editor_instance_path_parts(&document, &service);
     let mut values = Map::new();
     let mut missing = Vec::new();
@@ -1736,6 +1750,10 @@ fn stored_property_value(
     canonical_settings_ids: &[Option<String>],
     (path_segments, path_ordinals): EditorPathParts<'_>,
 ) -> Result<Value> {
+    let (property, scope) = match property.strip_prefix('@') {
+        Some(attribute) => (attribute, PropertyScope::Attribute),
+        None => (property, scope),
+    };
     if property.eq_ignore_ascii_case("source")
         && is_lua_source_class(&document.instances[index].class_name)
     {
@@ -1781,6 +1799,21 @@ fn stored_property_value(
             &mut record,
         );
         return record.remove("value").context("Property output is missing");
+    }
+    if let Some((base, part)) = property.rsplit_once('.') {
+        let whole = stored_property_value(
+            document,
+            service,
+            settings_file,
+            index,
+            base,
+            scope,
+            source_paths,
+            canonical_settings_ids,
+            (path_segments, path_ordinals),
+        )?;
+        return search::part_of(&whole, part)
+            .with_context(|| search::without_part(base, &whole, part));
     }
     bail!(
         "{}",
@@ -2282,14 +2315,16 @@ fn stored_property_form(
     // A null removes the attribute, which no name rules out.
     let sets_attribute = match scope {
         PropertyScope::Attribute => true,
-        PropertyScope::Auto => document.instances[index].attributes.contains_key(&name),
+        PropertyScope::Auto => !names_property(instance, property, scope),
         PropertyScope::Metadata | PropertyScope::Property => false,
     };
-    if sets_attribute && !value.is_null() {
-        ensure_settable_attribute_name(&name)?;
-        let current = document.instances[index].attributes.get(&name);
+    if sets_attribute {
+        let current = instance.attributes.get(&name);
         let given = std::mem::take(value);
         *value = crate::rbx::encode::typed_store_attribute_value(&name, current, given)?;
+        if !value.is_null() {
+            ensure_settable_attribute_name(&name)?;
+        }
     }
     Ok(StoredPropertyForm {
         name,
@@ -2301,10 +2336,17 @@ fn stored_property_form(
 }
 
 pub(super) fn bytecode_set_property(mut args: BytecodeSetPropertyArgs) -> Result<()> {
-    if let Some(query) = args.where_query.take() {
-        return bytecode_set_property_where(args, &query);
+    let words = args.selector.target.take().into_iter();
+    let words = words.chain(std::mem::take(&mut args.more_targets));
+    let (assigned, words): (Vec<_>, Vec<_>) = words.partition(|word| assign::is_assignment(word));
+    args.property.extend(assigned);
+    let mut targets = place_store_words(&mut args.input, None, words);
+    let query = args.where_query.take();
+    if targets.len() > 1 || query.is_some() {
+        return set_property_of_several(args, &targets, query.as_deref());
     }
-    let (mut result, studio) = set_property_outcome(args.clone())?;
+    args.selector.target = targets.pop();
+    let (mut result, studio, read_back) = set_property_outcome(args.clone())?;
     let single_store_only = result
         .get("changedPaths")
         .and_then(Value::as_array)
@@ -2317,20 +2359,19 @@ pub(super) fn bytecode_set_property(mut args: BytecodeSetPropertyArgs) -> Result
     if args.push && previous_path.is_none() && !studio.is_empty() {
         result["studioApplied"] = studio.apply_in_studio()?;
     }
-    finish_set_property(args, result, previous_path)
+    finish_set_property(args, result, &read_back, previous_path)
 }
 
 /// The assignments of a `bs` call, each a property name and its value: one
 /// `-p NAME` with a value flag, or `-p NAME=VALUE` for each property. The flag
 /// says the values came inline.
 fn parse_set_assignments(args: &BytecodeSetPropertyArgs) -> Result<(Vec<(String, Value)>, bool)> {
-    let attribute = parse_property_scope(&args.scope)? == PropertyScope::Attribute;
     if !args.property.iter().any(|name| name.contains('=')) {
         let [name] = args.property.as_slice() else {
             bail!("Give one -p NAME with a value flag, or -p NAME=VALUE for each property");
         };
         let value = parse_cli_value(
-            attribute,
+            name,
             args.value_json.as_deref(),
             args.value_str.as_deref(),
             args.value_num,
@@ -2354,8 +2395,7 @@ fn parse_set_assignments(args: &BytecodeSetPropertyArgs) -> Result<(Vec<(String,
             let (name, value) = assignment
                 .split_once('=')
                 .with_context(|| format!("-p {assignment} needs NAME=VALUE"))?;
-            let value = crate::rbx::encode::given_value(value, attribute)?;
-            Ok((name.to_string(), value))
+            Ok((name.to_string(), given(value)))
         })
         .collect::<Result<Vec<_>>>()?;
     Ok((assignments, true))
@@ -2402,6 +2442,7 @@ fn assignments_result(
 fn finish_set_property(
     args: BytecodeSetPropertyArgs,
     mut result: Value,
+    read_back: &ReadBack,
     previous_path: Option<EditorInstancePath>,
 ) -> Result<()> {
     if args.push {
@@ -2416,38 +2457,11 @@ fn finish_set_property(
             let index = Target::of(&args.selector)?.find_or_service(&document, &settings_file)?;
             result["settingsId"] = json!(document.instances[index].settings_id);
         }
-        let names = result
-            .get("set")
-            .and_then(Value::as_array)
-            .map(|items| {
-                items
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .map(str::to_string)
-                    .collect::<Vec<_>>()
-            })
-            .or_else(|| {
-                result
-                    .get("property")
-                    .and_then(Value::as_str)
-                    .map(|name| vec![name.to_string()])
-            })
-            .unwrap_or_default();
-        let attribute_scope = args.scope.eq_ignore_ascii_case("attribute");
-        let moved = result.get("moved").is_some();
-        let (properties, attributes) = if attribute_scope {
-            (Vec::new(), names)
-        } else {
-            (read_back_names(names, moved), Vec::new())
-        };
         crate::bytecode::edit::push_stored_instance_reading(
             &mut result,
-            &properties,
-            &attributes,
-            match moved {
-                true => crate::bytecode::edit::PushedScope::Subtree,
-                false => crate::bytecode::edit::PushedScope::Instance,
-            },
+            &read_back.properties,
+            &read_back.attributes,
+            read_back.scope,
             args.slow_import,
             previous_path,
         )?;
@@ -2456,50 +2470,71 @@ fn finish_set_property(
     print_json_output(&result, args.pretty)
 }
 
-/// The properties a read-back compares after an edit of `names`: the place
-/// a Model got (`moved`) is its WorldPivot.
-fn read_back_names(mut names: Vec<String>, moved: bool) -> Vec<String> {
-    for name in names.iter_mut().filter(|_| moved) {
-        if edit::names_place(name) {
-            *name = "WorldPivot".to_string();
+/// What a push of an edit carries and reads back, by the names the store has
+/// it under.
+#[derive(Default)]
+pub(crate) struct ReadBack {
+    properties: Vec<String>,
+    attributes: Vec<String>,
+    scope: edit::PushedScope,
+}
+
+impl ReadBack {
+    fn of(applied: &[Vec<AppliedAssignment>]) -> Self {
+        let mut read = Self::default();
+        for assignment in applied.iter().flatten() {
+            let reparented =
+                assignment.structural && assignment.requested.eq_ignore_ascii_case("parent");
+            if reparented || assignment.moved.is_some() {
+                read.scope = edit::PushedScope::Subtree;
+            }
+            let name = match assignment.moved {
+                Some(_) => "WorldPivot",
+                None => (assignment.stored.as_ref()).unwrap_or(&assignment.requested),
+            };
+            let names = match assignment.attribute {
+                true => &mut read.attributes,
+                false => &mut read.properties,
+            };
+            if !names.iter().any(|held| held == name) {
+                names.push(name.to_string());
+            }
         }
+        read
     }
-    names
 }
 
 const WHERE_READ_BACK_LIMIT: usize = 64;
 
-/// The instances of one store a `--where` edit changed, as its push sends
-/// them.
-struct PushedMatches<'a> {
-    settings_file: &'a Path,
-    service: &'a str,
-    ids: &'a [String],
-    scope: crate::bytecode::edit::PushedScope,
-    slow_import: bool,
+/// The instances of one store an edit changed, as its push sends them.
+pub(crate) struct PushedMatches<'a> {
+    pub(crate) settings_file: &'a Path,
+    pub(crate) service: &'a str,
+    pub(crate) ids: &'a [String],
+    pub(crate) scope: edit::PushedScope,
+    pub(crate) slow_import: bool,
 }
 
 impl PushedMatches<'_> {
     /// Pushes them together, after what `studio` renames and moves first, and
     /// reads their named values back.
-    fn push(
+    pub(crate) fn push(
         &self,
         result: &mut Value,
         studio: add_batch::StudioPrep,
         properties: &[String],
         attributes: &[String],
     ) -> Result<()> {
+        let mut args = edit::stored_instances_push(
+            self.settings_file.to_path_buf(),
+            self.ids.to_vec(),
+            self.scope,
+        );
         if !studio.is_empty() {
             result["studioApplied"] = studio.apply_in_studio()?;
+            edit::settles_changed_paths(&mut args, result);
         }
-        result["push"] = crate::bytecode::edit::push_stored_instances(
-            crate::bytecode::edit::stored_instances_push(
-                self.settings_file.to_path_buf(),
-                self.ids.to_vec(),
-                self.scope,
-            ),
-            self.slow_import,
-        )?;
+        result["push"] = edit::push_stored_instances(args, self.slow_import)?;
         if result["push"]["pushed"] == false {
             return Ok(());
         }
@@ -2549,59 +2584,76 @@ impl PushedMatches<'_> {
     }
 }
 
-/// `bs --where`: the assignments apply to every instance under the selected
+/// `bs` with several targets, or with `--where` for every instance under the
 /// target (the whole service without one) that matches the query; `--push`
-/// sends the matches together and `studio` reads them back.
-fn bytecode_set_property_where(mut args: BytecodeSetPropertyArgs, query: &str) -> Result<()> {
-    place_store_target(&mut args.input, None, &mut args.selector.target)?;
+/// sends them together and `studio` reads them back.
+fn set_property_of_several(
+    mut args: BytecodeSetPropertyArgs,
+    targets: &[String],
+    query: Option<&str>,
+) -> Result<()> {
     let (assignments, inline_values) = parse_set_assignments(&args)?;
     let stores = EditedStores::lock(&args, &assignments)?;
     let settings_file = stores.edited.clone();
     let (mut document, rows) = read_whole_store(&settings_file)?;
     let service = bytecode_service_name(&document, &settings_file, &stores.service_hint);
-    let scope = Target::of(&args.selector)?.find_or_service(&document, &settings_file)?;
-    let matched = where_matches(&mut document, rows, &service, scope, query)?;
-    let (instances, truncated) = listed_paths(&instance_paths(&document, &service, &matched));
-    let ids = matched
+    let mut result = json!({ "ok": true });
+    let edited = if let Some(query) = query {
+        let ([_] | []) = targets else {
+            bail!("--where edits what matches under one target; give one");
+        };
+        args.selector.target = targets.first().cloned();
+        let scope = Target::of(&args.selector)?.find_or_service(&document, &settings_file)?;
+        let matched = where_matches(&mut document, rows, &service, scope, query)?;
+        result["where"] = json!(query);
+        result["scope"] = json!(path_text(&document, scope));
+        result["matched"] = json!(matched.len());
+        matched
+    } else {
+        if Target::of(&args.selector)?.is_given() {
+            bail!("Give the targets after the service or one with an option, not both");
+        }
+        let mut found = Vec::new();
+        let mut refusals = Refusals::default();
+        for (position, target) in targets.iter().enumerate() {
+            match Target::id(target).find(&document, &settings_file) {
+                Ok(index) if found.contains(&index) => {}
+                Ok(index) => found.push(index),
+                Err(error) => refusals.add(position, "", &error),
+            }
+        }
+        refusals.check()?;
+        found
+    };
+    let mut paths = instance_paths(&document, &service, &edited);
+    let ids = edited
         .iter()
         .map(|&index| document.instances[index].settings_id.clone())
         .collect::<Vec<_>>();
-    let push = args.push;
     let edits = (ids.iter())
         .map(|id| (Edited::Id(id), assignments.as_slice()))
         .collect::<Vec<_>>();
-    let (outcomes, studio) = set_store_properties(&args, stores, &edits)?;
-    // One write covers every match, so the first match's outcome names the
+    let (outcomes, studio, read_back) = set_store_properties(&args, stores, &edits)?;
+    for (path, set) in paths.iter_mut().zip(&outcomes) {
+        let now = set.iter().find_map(|outcome| {
+            Some(EditorInstancePath {
+                path_segments: edit::path_segments_from_value(outcome.get("pathSegments")?)?,
+                path_ordinals: edit::path_ordinals_from_value(outcome.get("pathOrdinals")?)?,
+            })
+        });
+        *path = now.unwrap_or_else(|| path.clone());
+    }
+    let (instances, truncated) = listed_paths(&paths);
+    // One write covers them all, so the outcome of the first names the
     // properties set and every changed path.
     let outcome = assignments_result(outcomes[0].clone(), &args.property, inline_values);
-    let set_names = outcome
-        .get("set")
-        .and_then(Value::as_array)
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(Value::as_str)
-                .map(str::to_string)
-                .collect()
-        })
-        .or_else(|| {
-            outcome
-                .get("property")
-                .and_then(Value::as_str)
-                .map(|name| vec![name.to_string()])
-        })
-        .unwrap_or_default();
-    let changed_paths = outcome.get("changedPaths").cloned().unwrap_or_default();
-    let mut result = json!({
-        "ok": true,
-        "where": query,
-        "scope": path_text(&document, scope),
-        "matched": ids.len(),
-        "instances": instances,
-        "set": set_names,
-        "changedPaths": changed_paths,
-        "settingsFile": settings_file,
-    });
+    result["instances"] = json!(instances);
+    result["set"] = match outcome.get("set") {
+        Some(names) => names.clone(),
+        None => json!([outcome["property"]]),
+    };
+    result["changedPaths"] = outcome["changedPaths"].clone();
+    result["settingsFile"] = json!(settings_file);
     if truncated {
         result["truncated"] = json!(true);
     }
@@ -2614,24 +2666,22 @@ fn bytecode_set_property_where(mut args: BytecodeSetPropertyArgs, query: &str) -
     if let Some(moved) = moved {
         result["moved"] = json!(moved);
     }
-    if push {
-        let (properties, attributes) = if args.scope.eq_ignore_ascii_case("attribute") {
-            (Vec::new(), set_names)
-        } else {
-            (read_back_names(set_names, moved.is_some()), Vec::new())
-        };
-        let matches = PushedMatches {
+    if args.push {
+        let edited = PushedMatches {
             settings_file: &settings_file,
             service: &service,
             ids: &ids,
-            scope: match moved {
-                Some(_) => crate::bytecode::edit::PushedScope::Subtree,
-                None => crate::bytecode::edit::PushedScope::Instance,
-            },
+            scope: read_back.scope,
             slow_import: args.slow_import,
         };
-        matches.push(&mut result, studio, &properties, &attributes)?;
+        edited.push(
+            &mut result,
+            studio,
+            &read_back.properties,
+            &read_back.attributes,
+        )?;
     }
+    crate::automation::requires::note_broken(&mut result);
     print_json_output(&result, args.pretty)
 }
 
@@ -2653,6 +2703,7 @@ pub(crate) fn bytecode_rename_where(
         bail!("--replace FROM must not be empty");
     }
     let args = BytecodeSetPropertyArgs {
+        more_targets: Vec::new(),
         slow_import: false,
         where_query: None,
         input: BytecodeFileArgs::settings_file(settings_file.clone()),
@@ -2708,7 +2759,7 @@ pub(crate) fn bytecode_rename_where(
     let edits = (ids.iter().zip(&named))
         .map(|(id, name)| (Edited::Id(id), name.as_slice()))
         .collect::<Vec<_>>();
-    let (outcomes, studio) = set_store_properties(&args, stores, &edits)?;
+    let (outcomes, studio, _) = set_store_properties(&args, stores, &edits)?;
     // One write covers every rename, so each outcome lists every changed path.
     let changed_paths = outcomes
         .first()
@@ -2778,11 +2829,17 @@ fn fold_derived_property(
     Ok(())
 }
 
+/// Whether `name` is a property of the instance: with the scope `auto` it is an
+/// attribute where the class has no such property and the instance has the
+/// attribute.
 fn names_property(instance: &SettingsBytecodeInstance, name: &str, scope: PropertyScope) -> bool {
     match scope {
         PropertyScope::Property => true,
         PropertyScope::Auto => {
             (instance.attributes.keys()).all(|held| !held.eq_ignore_ascii_case(name))
+                || rbx_reflection_database::get().is_ok_and(|database| {
+                    rbx_logical_property_name(database, &instance.class_name, name).is_some()
+                })
         }
         PropertyScope::Metadata | PropertyScope::Attribute => false,
     }
@@ -2844,23 +2901,18 @@ pub(crate) fn where_matches(
 }
 
 /// A `bs` edit as its result: one `-p NAME` with a value flag, or several
-/// `-p NAME=VALUE`, applied to the selected instance.
-pub(crate) fn bytecode_set_property_result(args: BytecodeSetPropertyArgs) -> Result<Value> {
-    set_property_outcome(args).map(|(result, _)| result)
-}
-
-/// `bytecode_set_property_result` with what a push has to rename and move
-/// in the open place first.
+/// `-p NAME=VALUE`, applied to the selected instance. Beside it are what a push
+/// renames and moves in the open place first and what it reads back.
 pub(crate) fn set_property_outcome(
     mut args: BytecodeSetPropertyArgs,
-) -> Result<(Value, add_batch::StudioPrep)> {
+) -> Result<(Value, add_batch::StudioPrep, ReadBack)> {
     place_store_target(&mut args.input, None, &mut args.selector.target)?;
     let (assignments, inline_values) = parse_set_assignments(&args)?;
     let stores = EditedStores::lock(&args, &assignments)?;
     let edits = [(Edited::Selected(&args.selector), assignments.as_slice())];
-    let (mut outcomes, studio) = set_store_properties(&args, stores, &edits)?;
+    let (mut outcomes, studio, read_back) = set_store_properties(&args, stores, &edits)?;
     let result = assignments_result(outcomes.swap_remove(0), &args.property, inline_values);
-    Ok((result, studio))
+    Ok((result, studio, read_back))
 }
 
 /// A rename or a move: references to the instance and its descendants carry
@@ -2959,7 +3011,7 @@ fn set_store_properties(
     args: &BytecodeSetPropertyArgs,
     stores: EditedStores,
     edits: &[(Edited<'_>, &[(String, Value)])],
-) -> Result<(Vec<Vec<Value>>, add_batch::StudioPrep)> {
+) -> Result<(Vec<Vec<Value>>, add_batch::StudioPrep, ReadBack)> {
     let EditedStores {
         edited: settings_file,
         service_hint,
@@ -3004,7 +3056,7 @@ fn set_store_properties(
     let placed = (indices.iter().zip(edits))
         .filter(|(index, (_, assignments))| {
             let instance = &document.instances[**index];
-            (assignments.iter()).any(|(name, _)| edit::places_container(instance, name))
+            (assignments.iter()).any(|(name, _)| assign::places(instance, name, scope))
         })
         .map(|(index, _)| *index)
         .collect::<Vec<_>>();
@@ -3066,7 +3118,7 @@ fn set_store_properties(
         }
         let mut outcomes = Vec::with_capacity(assignments.len());
         for (property, value) in *assignments {
-            match edit.apply(index, property.clone(), value.clone()) {
+            match edit.apply(index, property, value.clone()) {
                 Ok(outcome) => outcomes.push(outcome),
                 Err(error) => refusals.add(position, "", &error),
             }
@@ -3119,6 +3171,7 @@ struct AppliedAssignment {
     /// The name the value is stored under; a script source goes to its file
     /// and has none.
     stored: Option<String>,
+    attribute: bool,
     requested_differs: bool,
     structural: bool,
     /// How many parts the place given to a Model or a Folder moved.
@@ -3143,34 +3196,38 @@ impl StorePropertyEdit<'_> {
         check_link_path(self.links, self.service, path, subtree)
     }
 
-    fn apply(
-        &mut self,
-        index: usize,
-        mut property: String,
-        mut value: Value,
-    ) -> Result<AppliedAssignment> {
-        let structural = is_structural_property(&property, self.scope);
-        let instance = &self.document.instances[index];
-        if edit::places_container(instance, &property)
-            && names_property(instance, &property, self.scope)
-        {
-            self.check_links(index, true)?;
-            let rows = self.subtree(index);
-            let moved = edit::move_container(&mut self.document, &rows, &property, value)?;
-            self.store_edited = true;
-            return Ok(AppliedAssignment {
-                index,
-                stored: Some(property.clone()),
-                requested: property,
-                requested_differs: false,
-                structural: false,
-                moved: Some(moved),
-            });
-        }
-        let (document, scope) = (&mut self.document, self.scope);
-        fold_derived_property(document, index, &mut property, &mut value, scope)?;
-        let (stored, requested_differs) =
-            stored_property_edit(document, index, &property, &mut value, scope)?;
+    fn apply(&mut self, index: usize, property: &str, value: Value) -> Result<AppliedAssignment> {
+        let structural = is_structural_property(property, self.scope);
+        let placed = assign::places(&self.document.instances[index], property, self.scope);
+        let rows = match placed {
+            true => {
+                self.check_links(index, true)?;
+                self.subtree(index)
+            }
+            false => vec![index],
+        };
+        let assigned = assign::assign(&mut self.document, &rows, property, value, self.scope)?;
+        let (property, stored, mut value, scope, requested_differs) = match assigned {
+            Assigned::Moved { place, parts } => {
+                self.store_edited = true;
+                return Ok(AppliedAssignment {
+                    index,
+                    stored: Some(place.clone()),
+                    requested: place,
+                    attribute: false,
+                    requested_differs: false,
+                    structural: false,
+                    moved: Some(parts),
+                });
+            }
+            Assigned::Value {
+                named,
+                stored,
+                value,
+                scope,
+                renamed,
+            } => (named, stored, value, scope, renamed),
+        };
         let own = (self.settings_file, &self.document);
         let unresolved = self.references.qualify(&mut value, own.0, own.1)?;
         references::Unresolved::check(unresolved)?;
@@ -3183,9 +3240,7 @@ impl StorePropertyEdit<'_> {
                 self.document.instances[index].name
             );
         }
-        if property.eq_ignore_ascii_case("source")
-            && matches!(self.scope, PropertyScope::Auto | PropertyScope::Property)
-        {
+        if property == "Source" && scope == PropertyScope::Property {
             let source = value.as_str().context("Source must be a string")?;
             let class_name = &self.document.instances[index].class_name;
             if script_file_names(class_name).is_none() {
@@ -3196,6 +3251,7 @@ impl StorePropertyEdit<'_> {
                 index,
                 requested: property,
                 stored: None,
+                attribute: false,
                 requested_differs: false,
                 structural: false,
                 moved: None,
@@ -3206,13 +3262,13 @@ impl StorePropertyEdit<'_> {
             let subtree = self.subtree(index);
             self.moved.extend(subtree);
         }
-        if self.before.is_none() && property_affects_source_path(self.scope, &stored) {
+        if self.before.is_none() && property_affects_source_path(scope, &stored) {
             let _span = crate::app::profile::span("edit before kept");
             let source_paths =
                 build_editor_source_paths_by_index(&self.document, self.service, &self.service_dir);
             self.before = Some((self.document.clone(), source_paths));
         }
-        instance_api::set_instance_property(&mut self.document, index, &stored, value, self.scope)?;
+        instance_api::set_instance_property(&mut self.document, index, &stored, value, scope)?;
         if structural && stored != "Name" {
             self.children = None;
         }
@@ -3227,6 +3283,7 @@ impl StorePropertyEdit<'_> {
             index,
             requested: property,
             stored: Some(stored),
+            attribute: scope == PropertyScope::Attribute,
             requested_differs,
             structural,
             moved: None,
@@ -3238,7 +3295,7 @@ impl StorePropertyEdit<'_> {
     fn finish(
         mut self,
         mut applied: Vec<Vec<AppliedAssignment>>,
-    ) -> Result<(Vec<Vec<Value>>, add_batch::StudioPrep)> {
+    ) -> Result<(Vec<Vec<Value>>, add_batch::StudioPrep, ReadBack)> {
         let ordering = crate::app::profile::span("edit order");
         if let Some((before_document, _)) = &self.before
             && let Some(moved_to) =
@@ -3398,7 +3455,7 @@ impl StorePropertyEdit<'_> {
             ..
         } = self;
         rayon::spawn(move || drop((document, stored, before)));
-        Ok((results, studio))
+        Ok((results, studio, ReadBack::of(&applied)))
     }
 }
 

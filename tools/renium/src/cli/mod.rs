@@ -2549,7 +2549,11 @@ pub(super) struct CreateInstanceArgs {
     pub(super) project_root: PathBuf,
     #[arg(help = "Script source directory", short = 'd', long)]
     pub(super) src_root: Option<PathBuf>,
-    #[arg(help = "Property as NAME=VALUE (repeatable)", short, long = "property")]
+    #[arg(
+        help = "Property as NAME=VALUE, or attribute as @NAME=VALUE (repeatable)",
+        short,
+        long = "property"
+    )]
     pub(super) properties: Vec<String>,
     #[arg(
         help = "Attribute as NAME=VALUE (repeatable)",
@@ -2634,8 +2638,11 @@ pub(super) struct CloneInstanceCommandArgs {
 pub(super) struct MoveInstanceArgs {
     #[command(flatten)]
     pub(super) target: ProjectInstanceArgs,
-    #[arg(help = "New parent path, as with -I")]
-    pub(super) parent: Option<String>,
+    #[arg(
+        help = "More targets, then the new parent, which -I can name instead",
+        value_name = "TARGET"
+    )]
+    pub(super) more: Vec<String>,
     #[command(flatten)]
     pub(super) destination: DestinationArgs,
     #[arg(help = "Script source directory", short = 'd', long)]
@@ -4114,13 +4121,18 @@ pub(super) struct BytecodeSetPropertyArgs {
     #[command(flatten)]
     pub(super) selector: BytecodeInstanceSelectorArgs,
     #[arg(
-        help = "Set the properties on every instance that matches this query under the target (the whole service without one), written as for `rbx f --where` (Text=Buy is the whole text, Text=*Buy* a part of it)",
+        help = "More targets to set the same values on in this call",
+        value_name = "TARGET"
+    )]
+    pub(super) more_targets: Vec<String>,
+    #[arg(
+        help = "Set the properties on every instance under the target (the whole service without one) that matches this query, written as for `rbx f --where` (Text=Buy is the whole text, Text=*Buy* a part of it)",
         long = "where",
         value_name = "QUERY"
     )]
     pub(super) where_query: Option<String>,
     #[arg(
-        help = "Property or attribute name, or NAME=VALUE to set several in one call (repeatable)",
+        help = "NAME=VALUE (repeatable), or one NAME with a value flag; @NAME is an attribute, NAME.PART one part of a value (Position.Y=9)",
         short,
         long,
         alias = "prop",
@@ -4402,7 +4414,11 @@ pub(super) struct BytecodeAddInstanceArgs {
     pub(super) batch: Option<PathBuf>,
     #[command(flatten)]
     pub(super) parent: BytecodeParentArgs,
-    #[arg(help = "Property as NAME=VALUE (repeatable)", short, long = "property")]
+    #[arg(
+        help = "Property as NAME=VALUE, or attribute as @NAME=VALUE (repeatable)",
+        short,
+        long = "property"
+    )]
     pub(super) properties: Vec<String>,
     #[arg(
         help = "Push the new instance (with --batch, every touched instance, one push per store) to the open Studio place right away, no review",
