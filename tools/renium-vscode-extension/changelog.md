@@ -39,6 +39,9 @@
 - Values also take Luau constructors, such as `Size=UDim2.fromScale(.5,.1)`. `-p @Price=250` sets an attribute beside properties, `-p Position.Y=9` one part of a value, and `Tags=A,B` two tags.
 - `rbx bs` and `rbx mv` take several targets in one call.
 - Unknown classes, fonts, properties and settings are refused with the nearest names.
+- Setting a picture, sound, mesh or animation ID checks it with Roblox first. The ID of a decal becomes that of its image, and one that doesn't exist or is of the wrong type is refused with what it really is.
+- `rbx ai` takes store links, finds the type itself and names the price of an asset you haven't bought. What `rbx ai` and `rbx gm` insert is in the project files at once.
+- `rbx as --type` takes everyday words such as `sound`, `image` and `mesh`, and `rbx as --details` shows prices.
 - Every command that edits instances takes `SERVICE PATH` or `SERVICE.PATH`, also with dots or slashes in names. `rbx mv` and `rbx cp` reach other services, and `rbx tr NAME` and `rbx in NAME` need no service at all.
 - Commands that edit take a script by its file, with or without `src/`, or by a name only one instance has. A script named after its file, such as `Shop.server.luau`, becomes `Shop`.
 - Moving, renaming, copying or deleting a module lists the `require` lines it breaks, `pcall(require, PATH)` included, and says when a name now exists twice.

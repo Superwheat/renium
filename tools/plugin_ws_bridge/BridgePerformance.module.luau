@@ -60,7 +60,9 @@ local function slowestScripts(report, frames)
 	local function msPerFrame(microseconds)
 		return math.round(microseconds / frames) / 1000
 	end
-	table.sort(scripts, function(a, b) return a.total > b.total end)
+	table.sort(scripts, function(a, b)
+		return a.total > b.total
+	end)
 	local result = {}
 	for index = 1, math.min(#scripts, TOP_SCRIPTS) do
 		local entry = scripts[index]
@@ -68,7 +70,9 @@ local function slowestScripts(report, frames)
 		for label in entry.functions do
 			labels[#labels + 1] = label
 		end
-		table.sort(labels, function(a, b) return entry.functions[a] > entry.functions[b] end)
+		table.sort(labels, function(a, b)
+			return entry.functions[a] > entry.functions[b]
+		end)
 		local slowest = {}
 		for position = 1, math.min(#labels, TOP_FUNCTIONS) do
 			local label = labels[position]
@@ -133,7 +137,9 @@ function BridgePerformance.create(context)
 			for index, tag in context.memoryTags do
 				categories[index] = { name = tag.Name, mb = stats:GetMemoryUsageMbForTag(tag) }
 			end
-			table.sort(categories, function(a, b) return a.mb > b.mb end)
+			table.sort(categories, function(a, b)
+				return a.mb > b.mb
+			end)
 			result.largestMb = {}
 			for index = 1, math.min(#categories, TOP_CATEGORIES) do
 				result.largestMb[categories[index].name] = rounded(categories[index].mb)

@@ -468,14 +468,16 @@ fn add_batch_rejects_bad_items_without_writing_any_store() {
             {"op":"set","path":"Workspace.Lobby.Border[1]","props":{"Nope":1}},
             {"op":"set","path":"Workspace.Lobby.Border[3]","props":{"Transparency":1}},
             {"op":"remove","path":"Workspace.Lobby"},
-            {"op":"set","path":"Workspace.Lobby.Door","props":{"Transparency":1}}
+            {"op":"set","path":"Workspace.Lobby.Door","props":{"Transparency":1}},
+            {"parent":"Workspace","name":"Hit","class":"Sound","props":{"SoundId":903}}
         ]"##),
         "Batch op 0 (add #a): Workspace.Nope is not in Workspace. `rbx pl -s Workspace` pulls what only Studio has, and `rbx ba Workspace -n Nope -c Folder` makes a folder of that name\n\
          Batch op 3 (set) and 1 more: Property \"Nope\" does not exist on Part, nearest: Name; an attribute is written @Nope\n\
          Batch op 3 (set): Position needs a Vector3, got \"up\"; for example `-p 'Position=[1,2,3]'`\n\
          Batch op 4: unknown op \"paint\"; use add, upsert, set, clone, rename, move or remove\n\
          Batch op 6 (set): Workspace.Lobby.Border[3]: only 2 are named Border, Workspace.Lobby.Border[1], Workspace.Lobby.Border[2]\n\
-         Batch op 8 (set): path Workspace.Lobby.Door was removed by an earlier op; the paths of a batch mean the place before it"
+         Batch op 8 (set): path Workspace.Lobby.Door was removed by an earlier op; the paths of a batch mean the place before it\n\
+         Batch op 9: SoundId takes an asset of type Audio, and 903 is of type Model (\"Trees\"); `rbx as \"TEXT\" --type Audio` finds sounds"
     );
     assert_eq!(fs::read(fx.store("Workspace")).unwrap(), before);
 }
@@ -1072,6 +1074,27 @@ fn batches_and_single_adds_reach_the_parents_a_store_lacks() {
         "{unread}"
     );
     assert_eq!(fs::read(fx.store("ServerScriptService")).unwrap(), server);
+
+    let project = fx.path("renium.project.jsonc");
+    let insert = |answer: fn(u16, &Value) -> Value| {
+        crate::daemon::TEST_DAEMON.set(Some(answer));
+        let inserted = fx.text(&["ai", "903", "--project", &project]);
+        crate::daemon::TEST_DAEMON.set(None);
+        inserted.ok()
+    };
+    let twin = insert(|_, _| json!({"ok": true, "path": "ServerScriptService.Systems[2]"}));
+    assert_eq!(twin["filesPulled"], false);
+    let inserted = insert(|operation, parameters| match operation {
+        crate::automation::op::ASSET_INSERT => {
+            assert_eq!(parameters["assetType"], "Model");
+            json!({"ok": true, "path": "ServerScriptService.Systems"})
+        }
+        _ => studio_with_systems(operation, parameters),
+    });
+    assert_eq!(inserted["filesPulled"], true, "{inserted}");
+    assert!(classes(&fx, "ServerScriptService").contains(&"ModuleScript".to_string()));
+    fs::remove_dir_all(fx.service_dir("ServerScriptService").join("Systems")).unwrap();
+    fs::write(fx.store("ServerScriptService"), &server).unwrap();
 
     run_batch(&fx, &in_systems.replace(".Systems", "")).unwrap();
     crate::daemon::TEST_DAEMON.set(Some(studio_with_systems));
@@ -3172,6 +3195,18 @@ fn an_edit_takes_a_script_by_its_file_or_name_and_tells_what_it_does_to_requires
             left,
             0,
         ),
+        (
+            "mv shared.config serverscriptservice",
+            "ServerScriptService.Config",
+            left,
+            0,
+        ),
+        (
+            "mv replicatedstorage Shared/config -I main",
+            "ServerScriptService.Main.Config",
+            left,
+            0,
+        ),
         ("br Config", "ReplicatedStorage.Shared.Config", left, 0),
         (
             "rm src/ReplicatedStorage/Shared",
@@ -3203,15 +3238,15 @@ fn an_edit_takes_a_script_by_its_file_or_name_and_tells_what_it_does_to_requires
     for (line, told) in [
         (
             "mv Border -I Cafe",
-            "2 instances are named Border, give one by its path: ",
+            "Border names 2 instances: Workspace.Lobby.Border[1], Workspace.Lobby.Border[2]. Give one",
         ),
         (
             "br Confg",
-            "No service or instance is named Confg; `rbx f Confg` finds",
+            "No service or instance is named Confg; nearest: ReplicatedStorage.Shared.Config",
         ),
         (
             "rn Workspce.Lobby Hall",
-            "There is no service Workspce.Lobby; the closest is Workspace",
+            "No service or instance is named Workspce.Lobby; nearest: Workspace.Lobby, Workspace",
         ),
         (
             "rm Shared/Confg.luau",

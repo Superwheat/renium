@@ -18,11 +18,11 @@ use crate::bytecode::edit::{
     bytecode_remove_instance, luau_target, stored_instance_path,
 };
 use crate::bytecode::target::{
-    Target, leading_service, place_parent_words, place_project_target, place_project_words,
+    Shared, Target, leading_service, place_parent_words, place_project_target, place_project_words,
 };
 use crate::bytecode::{
-    PushedMatches, apply_file_mutations, bytecode_set_property, find_service_store,
-    missing_service_store_error, parse_path_segments, placed_by_name, read_store,
+    PushedMatches, UnknownName, apply_file_mutations, bytecode_set_property, find_service_store,
+    missing_service_store_error, parse_path_segments, place_names, read_store,
     take_in_script_files,
 };
 use crate::cli::syntax::is_luau_source;
@@ -329,19 +329,30 @@ fn placed_with_name(
 }
 
 /// Puts the path for a parent given to `cp` or `mv` by its file, or by a name
-/// that nothing in `own`, the store of the instance, has.
+/// that nothing in `own`, the store of the instance, has. One that nothing at
+/// all has stays, for the store to say what it lacks.
 fn place_parent(
     to: &mut DestinationArgs,
     parent: Option<&mut String>,
     project_root: &Path,
     own: &SettingsBytecode,
 ) -> Result<()> {
+    let Some(parent) = parent.or(to.parent_settings_id.as_mut()) else {
+        return Ok(());
+    };
+    let target = Target::id(parent);
+    let found = target.matches(own, Shared::Refused)?;
+    let in_own = found.iter().any(|found| target.is_as_typed(own, *found));
     if to.to_service.is_none()
-        && let Some(parent) = parent.or(to.parent_settings_id.as_mut())
-        && Target::id(parent).matches(own)?.is_empty()
-        && let Some(path) = placed_by_name(&ProjectSourceArgs::at(project_root), parent)?
+        && !in_own
+        && let Err(error) = place_names(
+            &ProjectSourceArgs::at(project_root),
+            std::slice::from_mut(parent),
+            false,
+        )
+        && !error.is::<UnknownName>()
     {
-        *parent = path;
+        return Err(error);
     }
     Ok(())
 }
@@ -750,7 +761,7 @@ fn destination<'a>(
     let Some(other) = leading_service(typed, known).filter(|other| *other != service) else {
         return Ok((service, target));
     };
-    if typed.starts_with("game.") || target.matches(own)?.is_empty() {
+    if typed.starts_with("game.") || target.matches(own, Shared::Refused)?.is_empty() {
         return Ok((other, target));
     }
     bail!(

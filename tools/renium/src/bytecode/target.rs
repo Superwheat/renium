@@ -8,19 +8,23 @@ use std::path::Path;
 
 use anyhow::{Context, Result, anyhow, bail};
 
-use super::explorer::compact_path_string;
+use super::explorer::{display_path, path_of_names};
 use super::query::prefer_shallowest;
 use super::{
     high_level_path_ordinals, parse_bracket_path_segments, place_names, project_knows_service,
 };
 use crate::app::mcp::checks::quoted;
+use crate::automation::tools::has_script_extension;
 use crate::cli::{
     BytecodeFileArgs, BytecodeInstanceSelectorArgs, BytecodeParentArgs, ProjectInstanceArgs,
     ProjectSourceArgs,
 };
-use crate::editor::paths::{build_editor_instance_paths_for_indices, path_ordinals_match};
-use crate::editor::types::EditorInstancePath;
+use crate::editor::paths::{
+    StorePaths, build_editor_instance_paths_for_indices, infer_source_script, path_ordinals_match,
+};
+use crate::project::commands::load_structural_project;
 use crate::project::config;
+use crate::project::experience::project_path;
 use crate::roblox::services::DEFAULT_SYNC_SERVICES;
 use crate::settings::bytecode::SettingsBytecode;
 
@@ -36,11 +40,54 @@ pub(crate) fn leading_service(path: &str, known: impl Fn(&str) -> bool) -> Optio
     known(head).then_some(head)
 }
 
+/// The path that a file or folder of the project has as an instance, by where
+/// it lies and its name alone (`src/Workspace/Shop.server.luau`, `Shop.luau`);
+/// none for any other text, such as a query.
+pub(crate) fn path_of_file(project_root: &Path, typed: &str) -> Option<String> {
+    let is_script = has_script_extension(Path::new(typed));
+    let is_query = typed.contains(['=', '<', '>', '*']);
+    if is_query || !is_script && !typed.contains(['/', '\\']) {
+        return None;
+    }
+    let loaded = load_structural_project(None, project_root).ok()?;
+    let file = loaded.root.join(project_path(&loaded.root, typed));
+    let staged = config::project_source_to_staged_relatives(&loaded, &file).ok()?;
+    let mut names = match staged.as_slice() {
+        [staged] => (staged.iter())
+            .map(|name| name.to_string_lossy().into_owned())
+            .collect::<Vec<_>>(),
+        _ if is_script => typed.split(['/', '\\']).map(str::to_string).collect(),
+        _ => return None,
+    };
+    let naming = config::project_script_naming(&loaded.project);
+    if let Some((_, name, _)) = infer_source_script(names.last()?, &naming) {
+        names.pop();
+        names.extend(name);
+    }
+    (!names.is_empty()).then(|| display_path(&names, None))
+}
+
+/// The service that a path starts with in any letter case.
+pub(crate) fn service_in_any_case(path: &str) -> Option<&'static str> {
+    let path = path.strip_prefix("game.").unwrap_or(path);
+    let head = path.split(SEPARATORS).next().unwrap_or_default();
+    let mut services = DEFAULT_SYNC_SERVICES.iter().copied();
+    services.find(|name| name.eq_ignore_ascii_case(head))
+}
+
+/// Gives the service a path starts with the letter case Roblox has for it.
+pub(crate) fn spell_service(path: &mut String) {
+    if let Some(service) = service_in_any_case(path) {
+        let start = path.strip_prefix("game.").map_or(0, |_| "game.".len());
+        path.replace_range(start..start + service.len(), service);
+    }
+}
+
 /// The service and the targets in it that the words of a command name.
 /// Further words after `SERVICE.PATH` lie below it, unless one of them names
 /// its service too.
 pub(crate) fn place_words(
-    words: Vec<String>,
+    words: impl IntoIterator<Item = String>,
     known: impl Fn(&str) -> bool,
 ) -> (Option<String>, Vec<String>) {
     let mut words = words.into_iter();
@@ -175,6 +222,15 @@ pub(crate) fn place_parent_words(
     Ok(())
 }
 
+/// Which instance a name means that several have.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Shared {
+    /// For a read the one nearest its service, when no other is as near.
+    Nearest,
+    /// None for an edit, which changes only what it was told.
+    Refused,
+}
+
 /// What a command says about one instance of a store.
 #[derive(Clone, Default)]
 pub(crate) struct Target<'a> {
@@ -243,8 +299,13 @@ impl<'a> Target<'a> {
     }
 
     /// Every instance it names, several where siblings or instances in
-    /// different places share the name.
-    pub(crate) fn matches(&self, document: &SettingsBytecode) -> Result<Vec<usize>> {
+    /// different places share the name. A path that leads nowhere as it is
+    /// typed may start anywhere and be in any letter case.
+    pub(crate) fn matches(
+        &self,
+        document: &SettingsBytecode,
+        shared: Shared,
+    ) -> Result<Vec<usize>> {
         if self.ways() > 1 {
             bail!(ONE_TARGET);
         }
@@ -260,11 +321,22 @@ impl<'a> Target<'a> {
             return Ok(vec![index]);
         }
         if let Some(path) = self.path.or(self.id) {
-            return Ok(numbered_as_said(
-                document,
-                named_by(document, path),
-                &self.ordinals,
-            ));
+            let route = Route::of(path);
+            let last = match shared {
+                Shared::Nearest => Start::Name,
+                Shared::Refused => Start::BelowService,
+            };
+            let found = at_path(document, &route, &self.ordinals, (last, false));
+            if !found.is_empty() {
+                return Ok(found);
+            }
+            let numbered = (shared == Shared::Nearest)
+                .then(|| numbered_sibling(document, path))
+                .flatten();
+            return Ok(match numbered {
+                Some(index) => vec![index],
+                None => anywhere(document, &route, &self.ordinals, shared).1,
+            });
         }
         let found = all()
             .filter(|(_, instance)| {
@@ -276,18 +348,35 @@ impl<'a> Target<'a> {
             .map(|(index, _)| index)
             .collect::<Vec<_>>();
         Ok(match self.class_name {
-            Some(_) => found,
-            None => prefer_shallowest(document, &found),
+            None if shared == Shared::Nearest => prefer_shallowest(document, &found),
+            _ => found,
         })
+    }
+
+    /// Whether the instance found has the name or the path below the service
+    /// that was typed, or another way to name it was used.
+    pub(crate) fn is_as_typed(&self, document: &SettingsBytecode, found: usize) -> bool {
+        let Some(path) = self.path.or(self.id) else {
+            return true;
+        };
+        let route = Route::of(path);
+        self.id == Some(document.instances[found].settings_id.as_str())
+            || root(document)
+                .and_then(|root| route.leads_to(document, root, found, false))
+                .is_some_and(|(start, _)| start <= Start::Name)
     }
 
     /// The one instance it names in the store at `store`.
     pub(crate) fn find(&self, document: &SettingsBytecode, store: &Path) -> Result<usize> {
+        self.find_one(document, store, Shared::Refused)
+    }
+
+    fn find_one(&self, document: &SettingsBytecode, store: &Path, shared: Shared) -> Result<usize> {
         if !self.is_given() {
             let service = super::query::document_root_service_name(document);
             bail!("Say which instance: its path after the service, as in {service}.Folder.Name");
         }
-        let found = self.matches(document)?;
+        let found = self.matches(document, shared)?;
         match found[..] {
             [index] if !self.stands_for_declared(document, store, index) => Ok(index),
             [] | [_] => Err(self.missing(document, store)),
@@ -297,7 +386,12 @@ impl<'a> Target<'a> {
 
     /// Whether the instance found for a bare name lies deeper in the store
     /// than the one of that name that the project file defines.
-    fn stands_for_declared(&self, document: &SettingsBytecode, store: &Path, found: usize) -> bool {
+    pub(crate) fn stands_for_declared(
+        &self,
+        document: &SettingsBytecode,
+        store: &Path,
+        found: usize,
+    ) -> bool {
         let name = self.path.or(self.id);
         name.is_some_and(|name| {
             document.instances[found].name == name
@@ -317,8 +411,17 @@ impl<'a> Target<'a> {
         document: &SettingsBytecode,
         store: &Path,
     ) -> Result<usize> {
+        self.find_one_or_service(document, store, Shared::Refused)
+    }
+
+    pub(crate) fn find_one_or_service(
+        &self,
+        document: &SettingsBytecode,
+        store: &Path,
+        shared: Shared,
+    ) -> Result<usize> {
         match self.is_given() {
-            true => self.find(document, store),
+            true => self.find_one(document, store, shared),
             false => root(document).context("The store has no service"),
         }
     }
@@ -354,10 +457,15 @@ impl<'a> Target<'a> {
             .filter(|path| !path.contains([':', '[']))?;
         let service = super::query::document_root_service_name(document);
         let other = leading_service(path, |name| DEFAULT_SYNC_SERVICES.contains(&name));
-        if other.is_some_and(|other| other != service) || !named_by(document, path).is_empty() {
+        let named = || {
+            !anywhere(document, &Route::of(path), &[], Shared::Refused)
+                .1
+                .is_empty()
+        };
+        if other.is_some_and(|other| other != service) || named() {
             return None;
         }
-        let (parent, rest) = last_on_the_way(document, path).ok()?;
+        let (parent, rest) = last_on_the_way(document, path, false).ok()?;
         let name = rest.names().into_iter().next()?;
         let parent = quoted(&path_text(document, parent));
         Some(format!(
@@ -375,12 +483,7 @@ impl<'a> Target<'a> {
     }
 
     pub(crate) fn ambiguous(&self, document: &SettingsBytecode, found: &[usize]) -> anyhow::Error {
-        anyhow!(
-            "{} names {} instances: {}. Give one of these paths",
-            self.typed(),
-            found.len(),
-            listed(document, found)
-        )
+        shared_name(&self.typed(), found.len(), &listed(document, found))
     }
 
     pub(crate) fn missing(&self, document: &SettingsBytecode, store: &Path) -> anyhow::Error {
@@ -400,20 +503,15 @@ impl<'a> Target<'a> {
         let other = leading_service(path, |name| DEFAULT_SYNC_SERVICES.contains(&name));
         if let Some(other) = other
             && other != service
-            && named_by(document, other).is_empty()
+            && at_path(document, &Route::of(other), &[], (Start::Name, false)).is_empty()
         {
             return anyhow!(
                 "{typed} is in {other}, and this command was given {service}; start with {other}"
             );
         }
-        let mut found = named_by(document, path);
-        if found.is_empty()
-            && let Some((name, _)) = split_number(path)
-        {
-            found = named_by(document, name);
-        }
-        let found = found.iter().map(|(index, _)| *index).collect::<Vec<_>>();
-        if let Some(first) = found.first() {
+        let unnumbered = split_number(path).map_or(path, |(name, _)| name);
+        let found = at_path(document, &Route::of(unnumbered), &[], (Start::Name, false));
+        if let Some(first) = found.first().filter(|_| unnumbered != path) {
             let name = &document.instances[*first].name;
             let count = match found.len() {
                 1 => "one is".to_string(),
@@ -424,7 +522,7 @@ impl<'a> Target<'a> {
                 listed(document, &found)
             );
         }
-        let (parent, rest) = last_on_the_way(document, path)
+        let (parent, rest) = last_on_the_way(document, path, false)
             .map_or((root, path.to_string()), |(index, rest)| {
                 (index, rest.text())
             });
@@ -435,7 +533,7 @@ impl<'a> Target<'a> {
                 path_text(document, parent)
             ),
         };
-        if let Some(closest) = closest(document, parent, path, &rest) {
+        if let Some((_, closest)) = closest(document, parent, path, &rest) {
             answer += &format!("; the closest is {}", path_text(document, closest));
         }
         anyhow!("{answer}. `rbx pl -s {service}` pulls what only Studio has")
@@ -464,6 +562,11 @@ pub(crate) fn find_parent(
         return Ok(root(document));
     }
     target.find_as_parent(document, store).map(Some)
+}
+
+/// The refusal of a name that `count` instances have.
+pub(crate) fn shared_name(typed: &str, count: usize, listed: &str) -> anyhow::Error {
+    anyhow!("{typed} names {count} instances: {listed}. Give one of these paths")
 }
 
 fn root(document: &SettingsBytecode) -> Option<usize> {
@@ -580,101 +683,151 @@ impl<'a> Route<'a> {
 
     /// Where the path above `name` ends, and the number written behind the
     /// name, when the path up to `end` ends with it.
-    fn above(&self, end: usize, name: &str) -> Option<(usize, Option<usize>)> {
+    fn above(&self, end: usize, name: &str, any_case: bool) -> Option<(usize, Option<usize>)> {
         let text = match self {
-            Self::Names(names) => {
-                return (names[..end].last()? == name).then_some((end - 1, None));
-            }
+            Self::Names(names) => names[..end].last()?,
             Self::Text(text) => &text[..end],
         };
-        let (before, number) = match text.strip_suffix(name) {
-            Some(before) => (before, None),
+        let before = |text: &str| {
+            let at = text.len().checked_sub(name.len())?;
+            let same = match any_case {
+                true => text.get(at..)?.eq_ignore_ascii_case(name),
+                false => text.ends_with(name),
+            };
+            same.then_some(at)
+        };
+        let (at, number) = match before(text) {
+            Some(at) => (at, None),
             None => {
                 let (named, number) = split_number(text)?;
-                (named.strip_suffix(name)?, Some(number))
+                (before(named)?, Some(number))
             }
         };
-        let above = before.strip_suffix(SEPARATORS);
-        (before.is_empty() || above.is_some()).then(|| (above.unwrap_or(before).len(), number))
+        if let Self::Names(_) = self {
+            return (at == 0).then_some((end - 1, number));
+        }
+        let above = text[..at].strip_suffix(SEPARATORS);
+        (at == 0 || above.is_some()).then(|| (above.map_or(at, str::len), number))
     }
 
-    /// The number written behind each name from the service down to `index`,
-    /// when the path leads there, and whether it starts with the service.
+    /// Where the path starts when it leads to `index`, and the number written
+    /// behind each of its names.
     fn leads_to(
         &self,
         document: &SettingsBytecode,
         root: usize,
         index: usize,
-    ) -> Option<(bool, Vec<Option<usize>>)> {
+        any_case: bool,
+    ) -> Option<(Start, Vec<Option<usize>>)> {
         let mut end = self.end();
         let mut at = index;
         let mut numbers = Vec::new();
         while at != root {
             let instance = &document.instances[at];
-            let (above, number) = self.above(end, &instance.name)?;
+            let (above, number) = self.above(end, &instance.name, any_case)?;
             numbers.push(number);
             end = above;
             at = instance.parent_index?;
+            if end == 0 {
+                numbers.reverse();
+                let start = match numbers.len() {
+                    _ if at == root => Start::BelowService,
+                    1 => Start::Name,
+                    _ => Start::Anywhere,
+                };
+                return Some((start, numbers));
+            }
         }
         numbers.reverse();
-        if end == 0 && index != root {
-            return Some((false, numbers));
-        }
-        let (above, _) = self.above(end, &document.instances[root].name)?;
-        let whole = above == 0 || self.above(above, "game").is_some_and(|(end, _)| end == 0);
-        whole.then_some((true, numbers))
+        let (above, _) = self.above(end, &document.instances[root].name, any_case)?;
+        let game = || self.above(above, "game", any_case);
+        let whole = above == 0 || game().is_some_and(|(end, _)| end == 0);
+        whole.then_some((Start::Service, numbers))
     }
+}
+
+/// Where a path that leads somewhere starts, the likeliest first.
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+pub(crate) enum Start {
+    Service,
+    BelowService,
+    /// It is the name of one instance, wherever that is.
+    Name,
+    Anywhere,
 }
 
 type Numbered = (usize, Vec<Option<usize>>);
 
-/// The instances a path leads to from the service down, each with the
-/// numbers written behind its names.
-fn led_to(document: &SettingsBytecode, route: &Route<'_>) -> Vec<Numbered> {
+/// The instances a path leads to from its likeliest start, each with the
+/// numbers written behind its names. Where a shared name is refused, every
+/// start below the service is as good as another.
+fn led_to(
+    document: &SettingsBytecode,
+    route: &Route<'_>,
+    any_case: bool,
+    shared: Shared,
+) -> (Start, Vec<Numbered>) {
+    let mut start = Start::Anywhere;
+    let mut found = Vec::new();
     let Some(root) = root(document) else {
+        return (start, found);
+    };
+    for index in 0..document.instances.len() {
+        let Some((from, numbers)) = route.leads_to(document, root, index, any_case) else {
+            continue;
+        };
+        let from = match shared {
+            Shared::Refused if from != Start::Service => Start::Anywhere,
+            _ => from,
+        };
+        if from < start {
+            found.clear();
+            start = from;
+        }
+        if from == start {
+            found.push((index, numbers));
+        }
+    }
+    (start, found)
+}
+
+/// The instances a path leads to where it starts no later than `last`.
+pub(crate) fn at_path(
+    document: &SettingsBytecode,
+    route: &Route<'_>,
+    ordinals: &[usize],
+    (last, any_case): (Start, bool),
+) -> Vec<usize> {
+    let (start, found) = led_to(document, route, any_case, Shared::Nearest);
+    if start > last {
         return Vec::new();
-    };
-    let mut found = (0..document.instances.len())
-        .filter_map(|index| Some((index, route.leads_to(document, root, index)?)))
-        .collect::<Vec<_>>();
-    if found.iter().any(|(_, (from_service, _))| *from_service) {
-        found.retain(|(_, (from_service, _))| *from_service);
     }
-    let found = found.into_iter();
-    found
-        .map(|(index, (_, numbers))| (index, numbers))
-        .collect()
+    let found = numbered_as_said(document, found, ordinals);
+    match start {
+        Start::Service | Start::BelowService => found,
+        Start::Name | Start::Anywhere => prefer_shallowest(document, &found),
+    }
 }
 
-/// The instances a path leads to, or else those that have the text as their
-/// own name, wherever they are.
-fn named_by(document: &SettingsBytecode, path: &str) -> Vec<Numbered> {
-    let found = led_to(document, &Route::of(path));
-    if !found.is_empty() {
-        return found;
-    }
-    let named = |name: &str| {
-        let all = document.instances.iter().enumerate();
-        all.filter(|(_, instance)| instance.name == name)
-            .map(|(index, _)| index)
-            .collect::<Vec<_>>()
+/// The instances a path leads to wherever it starts, and whether it does so
+/// in another letter case alone.
+pub(crate) fn anywhere(
+    document: &SettingsBytecode,
+    route: &Route<'_>,
+    ordinals: &[usize],
+    shared: Shared,
+) -> (bool, Vec<usize>) {
+    let found = |any_case| match shared {
+        Shared::Nearest => at_path(document, route, ordinals, (Start::Anywhere, any_case)),
+        Shared::Refused => {
+            let (_, found) = led_to(document, route, any_case, shared);
+            numbered_as_said(document, found, ordinals)
+        }
     };
-    let mut found = named(path);
-    if let Some((name, number)) = split_number(path).filter(|_| found.is_empty()) {
-        let mut before = HashMap::new();
-        found = named(name);
-        found.retain(|index| {
-            let count = before.entry(document.instances[*index].parent_index);
-            *count.and_modify(|count| *count += 1).or_insert(1) == number
-        });
+    match found(false) {
+        exact if !exact.is_empty() => (false, exact),
+        _ => (true, found(true)),
     }
-    let found = prefer_shallowest(document, &found).into_iter();
-    found.map(|index| (index, vec![None])).collect()
-}
-
-/// The instances a path leads to from the service down.
-pub(crate) fn at_path(document: &SettingsBytecode, path: &str) -> Vec<usize> {
-    numbered_as_said(document, led_to(document, &Route::of(path)), &[])
 }
 
 /// The last instance the store has on the way down a path that leads
@@ -682,9 +835,13 @@ pub(crate) fn at_path(document: &SettingsBytecode, path: &str) -> Vec<usize> {
 pub(crate) fn last_on_the_way<'a>(
     document: &SettingsBytecode,
     path: &'a str,
+    from_service: bool,
 ) -> Result<(usize, Route<'a>)> {
     for (kept, rest) in Route::of(path).shortened() {
-        let found = numbered_as_said(document, led_to(document, &kept), &[]);
+        let found = match from_service {
+            true => at_path(document, &kept, &[], (Start::BelowService, false)),
+            false => anywhere(document, &kept, &[], Shared::Nearest).1,
+        };
         match found[..] {
             [] => {}
             [index] => return Ok((index, rest)),
@@ -730,25 +887,9 @@ pub(crate) fn path_text(document: &SettingsBytecode, index: usize) -> String {
 }
 
 pub(crate) fn path_texts(document: &SettingsBytecode, indices: &[usize]) -> Vec<String> {
-    let texts = paths_of(document, indices).into_iter();
-    texts.map(|path| text_of(&path, false)).collect()
-}
-
-fn paths_of(document: &SettingsBytecode, indices: &[usize]) -> Vec<EditorInstancePath> {
-    let service = super::query::document_root_service_name(document);
-    let mut paths = build_editor_instance_paths_for_indices(document, service, indices);
-    let paths = indices.iter().filter_map(|index| paths.remove(index));
-    paths.collect()
-}
-
-/// `numbered` where a sibling with the same name is told beside it.
-pub(crate) fn text_of(path: &EditorInstancePath, numbered: bool) -> String {
-    let first = path.path_ordinals.iter().all(|ordinal| *ordinal == 1);
-    match compact_path_string(&path.path_segments, Some(&path.path_ordinals)) {
-        Some(text) if first && numbered => format!("{text}[1]"),
-        Some(text) => text,
-        None => serde_json::json!(path.path_segments).to_string(),
-    }
+    let paths = StorePaths::default();
+    let names = indices.iter().map(|index| paths.names(document, *index));
+    names.map(|names| path_of_names(&names)).collect()
 }
 
 /// The paths of `found`, each one naming its instance alone; many siblings
@@ -763,12 +904,7 @@ fn listed(document: &SettingsBytecode, found: &[usize]) -> String {
         [first, .., last] if siblings && found.len() > 2 => vec![*first, *last],
         _ => found[..found.len().min(LISTED)].to_vec(),
     };
-    let paths = paths_of(document, &shown);
-    let texts = paths.iter().map(|path| {
-        let same = |other: &&EditorInstancePath| other.path_segments == path.path_segments;
-        text_of(path, paths.iter().filter(same).count() > 1)
-    });
-    let texts = texts.collect::<Vec<_>>();
+    let texts = path_texts(document, &shown);
     match found.len() - shown.len() {
         0 => texts.join(", "),
         _ if siblings => texts.join(" to "),
@@ -789,13 +925,30 @@ fn declared_in(store: &Path, service: &str, path: &str) -> Option<String> {
     Some(format!("{file} under tree.{}", names.join(".")))
 }
 
-/// The instance that a path naming none most likely means: one with the last
-/// name of it, `Spawn[3]` for `Spawn3`, or the closest name, first among the
-/// children of `parent`, the last instance on the way. Elsewhere in the store
-/// a name is only close when no place was given for it.
-fn closest(document: &SettingsBytecode, parent: usize, path: &str, rest: &str) -> Option<usize> {
-    if let Some(index) = numbered_sibling(document, path) {
-        return Some(index);
+/// How far off a name is, whether it lies elsewhere than the path says and how
+/// deep it lies, for something near to what was typed.
+pub(crate) type Nearness = (usize, bool, usize);
+
+pub(crate) fn depth(document: &SettingsBytecode, index: usize) -> usize {
+    let above = |index: &usize| document.instances[*index].parent_index;
+    std::iter::successors(Some(index), above).count()
+}
+
+/// The instance that a path naming none most likely means: the one it leads
+/// to when it may start anywhere, one with the last name of it, `Spawn[3]` for
+/// `Spawn3`, or the closest name, first among the children of `parent`, the
+/// last instance on the way. Elsewhere in the store a name is only close when
+/// no place was given for it.
+fn closest(
+    document: &SettingsBytecode,
+    parent: usize,
+    path: &str,
+    rest: &str,
+) -> Option<(Nearness, usize)> {
+    let anywhere = || anywhere(document, &Route::of(path), &[], Shared::Nearest).1;
+    let meant = numbered_sibling(document, path).or_else(|| anywhere().first().copied());
+    if let Some(index) = meant {
+        return Some(((0, false, depth(document, index)), index));
     }
     let last = path.rsplit(SEPARATORS).next().unwrap_or(path);
     let wanted = [rest, last].map(|name| split_number(name).map_or(name, |(name, _)| name));
@@ -809,7 +962,7 @@ fn closest(document: &SettingsBytecode, parent: usize, path: &str, rest: &str) -
                 return Some(1);
             }
             let within = |long: &str, short: &str| short.len() > 2 && long.contains(short);
-            match super::small_edit_distance(&wanted, &name) {
+            match super::edit_distance(&wanted, &name) {
                 distance @ 0..=2 if wanted.chars().count() > 2 * distance => Some(1 + distance),
                 _ if within(&name, &wanted) || within(&wanted, &name) => Some(4),
                 _ => None,
@@ -817,20 +970,34 @@ fn closest(document: &SettingsBytecode, parent: usize, path: &str, rest: &str) -
         };
         wanted.iter().filter_map(|wanted| near(wanted)).min()
     };
-    let depth = |index: usize| {
-        let above = |index: &usize| document.instances[*index].parent_index;
-        std::iter::successors(Some(index), above).count()
-    };
+    let mut distances = HashMap::new();
     let all = document.instances.iter().enumerate();
     all.filter(|(_, instance)| instance.parent_index.is_some())
         .filter_map(|(index, instance)| {
             let elsewhere = instance.parent_index != Some(parent);
-            let distance = distance(&instance.name)?;
+            let name = instance.name.as_str();
+            let distance = (*distances.entry(name).or_insert_with(|| distance(name)))?;
             (distance < 2 || !elsewhere || !path.contains(SEPARATORS))
-                .then(|| (distance, elsewhere, depth(index), index))
+                .then(|| ((distance, elsewhere, depth(document, index)), index))
         })
         .min()
-        .map(|(.., index)| index)
+}
+
+/// The path of the instance nearest to `path` in a store that has nothing at
+/// it.
+pub(crate) fn nearest(document: &SettingsBytecode, path: &str) -> Option<(Nearness, String)> {
+    let (parent, rest) = last_on_the_way(document, path, false).ok()?;
+    let (nearness, index) = closest(document, parent, path, &rest.text())?;
+    Some((nearness, path_text(document, index)))
+}
+
+/// The service a path nearly starts with.
+pub(crate) fn nearest_service(path: &str) -> Option<(Nearness, &'static str)> {
+    let head = path.split(SEPARATORS).next()?.to_lowercase();
+    let services = DEFAULT_SYNC_SERVICES.iter();
+    let distance = |service: &str| super::edit_distance(&head, &service.to_lowercase());
+    let (distance, service) = services.map(|name| (distance(name), *name)).min()?;
+    (distance <= 2).then_some(((1 + distance, false, 0), service))
 }
 
 /// The instance a path ending in `Spawn3` means when nothing has that name
@@ -842,10 +1009,9 @@ pub(crate) fn numbered_sibling(document: &SettingsBytecode, path: &str) -> Optio
     if name.is_empty() || name.ends_with(SEPARATORS) {
         return None;
     }
-    let siblings = Target::path(name).matches(document).ok()?;
-    let found = Target::path(&format!("{name}[{number}]"))
-        .matches(document)
-        .ok()?;
+    let named = |path: &str| at_path(document, &Route::of(path), &[], (Start::Name, false));
+    let siblings = named(name);
+    let found = named(&format!("{name}[{number}]"));
     match found[..] {
         [index] if siblings.len() > 1 => Some(index),
         _ => None,
@@ -864,31 +1030,11 @@ pub(crate) fn check_service(name: &str) -> Result<()> {
     if real {
         return Ok(());
     }
-    if let Some(service) = closest_service(name) {
-        bail!("There is no service {name}; the closest is {service}");
-    }
-    bail!(
-        "There is no service {}; start the path with one. `rbx f {}` finds the instance",
-        name.split(SEPARATORS).next().unwrap_or(name),
-        name.rsplit(SEPARATORS).next().unwrap_or(name)
-    )
-}
-
-/// The service that a word which starts with none most likely means.
-fn closest_service(name: &str) -> Option<&'static str> {
-    let head = name.split(SEPARATORS).next().unwrap_or(name).to_lowercase();
-    let distance = |service: &str| super::small_edit_distance(&head, &service.to_lowercase());
-    let closest = (DEFAULT_SYNC_SERVICES.iter()).min_by_key(|service| distance(service))?;
-    (distance(closest) <= 2).then_some(closest)
-}
-
-/// The refusal of a word that starts with no service and that no instance
-/// goes by.
-pub(crate) fn unknown_name(name: &str) -> anyhow::Error {
-    match closest_service(name) {
-        Some(service) => anyhow!("There is no service {name}; the closest is {service}"),
-        None => anyhow!(
-            "No service or instance is named {name}; `rbx f {}` finds names that hold it",
+    match nearest_service(name) {
+        Some((_, service)) => bail!("There is no service {name}; the closest is {service}"),
+        None => bail!(
+            "There is no service {}; start the path with one. `rbx f {}` finds the instance",
+            name.split(SEPARATORS).next().unwrap_or(name),
             name.rsplit(SEPARATORS).next().unwrap_or(name)
         ),
     }
@@ -924,6 +1070,8 @@ mod tests {
             ("8", "Rim", Some(6)),
             ("9", "Part[2]", Some(4)),
             ("10", "Rim", Some(7)),
+            ("11", "Depot", Some(0)),
+            ("12", "Rim", Some(11)),
         ]);
         let store = Path::new("ServerStorage.renium");
         let find = |target: Target<'_>| target.find(&document, store);
@@ -949,6 +1097,9 @@ mod tests {
             ("Cars.Tyres.Meshes/Tyre.001.Rim", 10),
             ("Meshes/Tyre.001", 7),
             ("Cars.Tyres.Part[2]", 9),
+            ("Tyres.Meshes/Tyre.001", 7),
+            ("serverstorage.cars.TYRES", 4),
+            ("tyres", 4),
             (r#"["Cars","Tyres","Meshes/Tyre.001"]"#, 7),
             (r#"["ServerStorage","Cars","Tyres"]"#, 4),
         ] {
@@ -969,6 +1120,10 @@ mod tests {
                 "ServerStorage.Cars has no Tyers.Rim; the closest is ServerStorage.Cars.Tyres",
             ),
             (
+                "Rim",
+                "Rim names 3 instances: ServerStorage.Cars.Tyres.Meshes/Tyre[2].Rim, ",
+            ),
+            (
                 "Workspace.Cars",
                 "is in Workspace, and this command was given ServerStorage",
             ),
@@ -976,7 +1131,9 @@ mod tests {
             let error = find(Target::path(path)).unwrap_err().to_string();
             assert!(error.contains(told), "{path}: {error}");
         }
-        for index in (1..document.instances.len()).filter(|index| *index != 5) {
+        let read = Target::path("Rim").matches(&document, Shared::Nearest);
+        assert_eq!(read.unwrap(), [12]);
+        for index in 1..document.instances.len() {
             let path = path_text(&document, index);
             assert_eq!(find(Target::path(&path)).unwrap(), index, "{path}");
         }
@@ -1003,7 +1160,7 @@ mod tests {
                 &["Workspace.Map", "Workspace.Door"],
             ),
         ] {
-            let typed = words.iter().map(|word| word.to_string()).collect();
+            let typed = words.iter().map(|word| word.to_string());
             let placed = place_words(typed, |name| name == "Workspace");
             let targets = targets.iter().map(|target| target.to_string()).collect();
             assert_eq!(placed, (Some(service.to_string()), targets), "{words:?}");

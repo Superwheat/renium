@@ -9,7 +9,8 @@ use serde_json::{Value, json};
 
 use super::Failure;
 use super::tools::{
-    ScriptMapping, failure, has_script_extension, in_scope, read_script, relative, scope_prefixes,
+    Scopes, ScriptMapping, failure, first_reading, has_script_extension, in_scope, named_places,
+    path_names, read_script, relative,
 };
 use crate::cli::ScriptGrepArgs;
 use crate::project::config;
@@ -435,7 +436,8 @@ impl Requires {
             .par_iter()
             .enumerate()
             .filter_map(|(at, script)| {
-                let source = read_script(&root.join(script.file.as_ref()?), "script-grep").ok()?;
+                let file = root.join(script.file.as_ref()?);
+                let source = read_script(&file, "script-grep").ok()?;
                 let found = match source.contains("require") {
                     true => requires(&source, &script.path),
                     false => Vec::new(),
@@ -446,11 +448,11 @@ impl Requires {
         Self { scripts, by_script }
     }
 
-    /// The `require` lines `wanted` accepts in the scripts `searched` accepts,
-    /// as a search result.
+    /// The `require` lines `wanted` accepts among those `searched` accepts, as a
+    /// search result.
     fn lines(
         &self,
-        searched: impl Fn(&Script) -> bool,
+        searched: impl Fn(&Script, usize) -> bool,
         wanted: impl Fn(&Target) -> bool,
     ) -> Vec<Value> {
         let mut results = Vec::new();
@@ -459,45 +461,68 @@ impl Requires {
             let lines = source.lines().collect::<Vec<_>>();
             let hits = requires
                 .iter()
-                .filter(|require| wanted(&require.target))
+                .filter(|require| wanted(&require.target) && searched(script, require.line))
                 .map(|require| json!({ "line": require.line, "text": lines[require.line - 1] }))
                 .collect::<Vec<_>>();
-            if !hits.is_empty() && searched(script) {
+            if !hits.is_empty() {
                 results.push(json!({ "path": script.file, "hits": hits }));
             }
         }
         results
     }
-}
 
-/// Whether a module goes by `name`: its file or the end of it, its name, or
-/// its instance path or the end of it.
-fn goes_by(script: &Script, name: &str) -> bool {
-    let ends = |whole: &str, name: &str, between: char| {
-        whole
-            .strip_suffix(name)
-            .is_some_and(|rest| rest.is_empty() || rest.ends_with(between))
-    };
-    let file = script.file.as_deref().unwrap_or_default();
-    let instance = name.strip_prefix("game.").unwrap_or(name);
-    ends(file, &name.replace('\\', "/"), '/') || ends(&script.path.join("."), instance, '.')
+    /// The modules that go by `name`: those whose file goes by it or lies in the
+    /// folder it names, else those whose instance path ends with it.
+    fn named(&self, mapping: &ScriptMapping, name: &str) -> Result<Vec<&Script>, Failure> {
+        let scripts = mapping.scripts_named(name);
+        let places = match scripts.is_empty() {
+            true => named_places(mapping, name)?,
+            false => (scripts.iter())
+                .map(|script| relative(mapping.root, script))
+                .collect(),
+        };
+        let modules = || self.scripts.iter().filter(|script| script.module);
+        let in_files = modules().filter(|script| {
+            let file = script.file.as_deref().unwrap_or_default();
+            places.iter().any(|place| in_scope(file, place))
+        });
+        let in_files = in_files.collect::<Vec<_>>();
+        if !in_files.is_empty() {
+            return Ok(in_files);
+        }
+        let name = name.strip_prefix("game.").unwrap_or(name);
+        Ok(first_reading(name, |wanted, any_case| {
+            let ends = |script: &&Script| {
+                path_names(&script.path.join("/"), false, any_case).ends_with(wanted)
+            };
+            modules().filter(ends).collect()
+        }))
+    }
 }
 
 /// `rbx sg --requires MODULE` and `rbx sg --unrequired`.
 pub(super) fn search(root: &Path, source: &Path, args: &ScriptGrepArgs) -> Result<Value, Failure> {
-    let read = Requires::read(root, ScriptMapping::new(root, source).built()?);
+    let mapping = ScriptMapping::new(root, source);
+    let read = Requires::read(root, mapping.built()?);
     let scope = args.scope.iter().chain(&args.paths).cloned();
-    let scope = scope_prefixes(root, source, &scope.collect::<Vec<_>>())?;
-    let searched = |script: &Script| {
-        let file = script.file.as_deref().unwrap_or_default();
-        (scope.is_empty() || scope.iter().any(|scope| in_scope(file, scope)))
-            && !args.not.iter().any(|text| file.contains(text.as_str()))
-    };
+    let scope = Scopes::named(&mapping, &scope.collect::<Vec<_>>())?;
+    let left_out = |file: &str| args.not.iter().any(|text| file.contains(text.as_str()));
     let limit = args.limit.unwrap_or(LISTED);
     let mut result = match &args.requires {
-        Some(name) => read.of(name, searched)?,
-        None => read.of_none(searched),
+        Some(name) => read.of(&mapping, name, |script, line| {
+            let file = script.file.as_deref().unwrap_or_default();
+            scope.holds_line(file, line) && !left_out(file)
+        })?,
+        None => read.of_none(|script| {
+            let file = script.file.as_deref().unwrap_or_default();
+            scope.holds(file) && !left_out(file)
+        }),
     };
+    if !scope.unknown.is_empty() {
+        let note = result["note"].as_str().map(str::to_string);
+        let notes = scope.unknown.into_iter().chain(note);
+        result["note"] = json!(notes.collect::<Vec<_>>().join("\n"));
+    }
     let rows = result["results"].as_array().map_or(0, Vec::len);
     if rows > limit
         && let Some(results) = result["results"].as_array_mut()
@@ -510,13 +535,15 @@ pub(super) fn search(root: &Path, source: &Path, args: &ScriptGrepArgs) -> Resul
 }
 
 impl Requires {
-    fn of(&self, name: &str, searched: impl Fn(&Script) -> bool) -> Result<Value, Failure> {
-        let modules = self
-            .scripts
-            .iter()
-            .filter(|script| script.module && goes_by(script, name))
-            .collect::<Vec<_>>();
+    fn of(
+        &self,
+        mapping: &ScriptMapping,
+        name: &str,
+        searched: impl Fn(&Script, usize) -> bool,
+    ) -> Result<Value, Failure> {
+        let modules = self.named(mapping, name)?;
         let instance = name.strip_prefix("game.").unwrap_or(name);
+        let instance = instance.replace(['/', '\\'], ".");
         let results = self.lines(&searched, |target| match modules.is_empty() {
             true => {
                 let named = target.names().join(".");
@@ -531,7 +558,10 @@ impl Requires {
         });
         if modules.is_empty() && results.is_empty() {
             return Err(failure(
-                format!("No module goes by {name}, and no script requires one of that name"),
+                format!(
+                    "No module goes by {name}, and no script requires one of that name{}",
+                    mapping.nearest(name)
+                ),
                 "script-grep",
             ));
         }
@@ -540,7 +570,7 @@ impl Requires {
                 "no module goes by {name} now, these scripts still require it:"
             ))
         } else if results.is_empty() {
-            let by_variable = self.lines(|_| true, Target::is_unknown).len();
+            let by_variable = self.lines(|_, _| true, Target::is_unknown).len();
             Some(format!(
                 "no script requires it by its path; {by_variable} scripts require what a variable holds (`rbx sg --unrequired` lists them)"
             ))
@@ -577,7 +607,7 @@ impl Requires {
                 None => json!({ "path": script.path.join(".") }),
             })
             .collect::<Vec<_>>();
-        let by_variable = self.lines(|_| true, Target::is_unknown);
+        let by_variable = self.lines(|_, _| true, Target::is_unknown);
         let mut result = json!({ "results": results, "totalMatches": results.len() });
         if !by_variable.is_empty() {
             result["byVariable"] = json!(by_variable);
@@ -880,6 +910,9 @@ CASE
             "Shop",
             "game.ReplicatedStorage.Shop",
             "src/ReplicatedStorage/Shop.luau",
+            "ReplicatedStorage/Shop",
+            "replicatedstorage.shop",
+            "shop.luau",
         ] {
             assert_eq!(search(&["--requires", name]).unwrap(), main);
         }
@@ -887,10 +920,9 @@ CASE
             search(&["--unrequired"]).unwrap(),
             "src/ReplicatedStorage/Unused.luau\nthese scripts require what a variable holds, which may be one of them:\nsrc/ServerScriptService/Loader.server.luau\n1: for _, module in list do require(module) end"
         );
-        assert!(
-            search(&["--requires", "Nope"])
-                .unwrap_err()
-                .contains("Nope")
+        assert_eq!(
+            search(&["--requires", "Shpo"]).unwrap_err(),
+            "No module goes by Shpo, and no script requires one of that name; nearest: src/ReplicatedStorage/Shop.luau"
         );
 
         std::fs::rename(shared.join("Shop.luau"), shared.join("Store.luau")).unwrap();

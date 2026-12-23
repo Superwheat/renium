@@ -483,6 +483,12 @@ pub(crate) fn installed_patch_for_executable(path: &Path) -> Option<StudioPatchE
     read_installed_patch_in(&root, &version)
 }
 
+#[cfg(windows)]
+pub(crate) const INSTANCE_LIMIT_FLAGS: [(&str, &str); 2] = [
+    ("FIntStudioMaxInstanceCount", "100000"),
+    ("FIntStudioPerInstanceMemoryMB", "1"),
+];
+
 /// Studio 0.750 refuses a new window once the open ones pass a count it
 /// derives from the machine's memory, which a test with several clients
 /// beside other open places reaches. Studio reads local flag values from
