@@ -230,7 +230,14 @@ fn cloning_a_script_keeps_a_file_of_the_copys_name() {
     fs::write(dir.join("Script.luau"), "return 1").unwrap();
     let destination = dir.join("Script Copy.luau");
     fs::write(&destination, "return 2").unwrap();
-    let copy = clone_stored_instance(&store, "Workspace", "script", "root", None).unwrap();
+    let copy = clone_stored_instance(
+        (&store, "Workspace"),
+        "script",
+        (&store, "Workspace"),
+        "root",
+        None,
+    )
+    .unwrap();
     assert_eq!(copy["name"], "Script Copy 2");
     assert_eq!(fs::read_to_string(destination).unwrap(), "return 2");
     fs::remove_dir_all(root).unwrap();
@@ -912,7 +919,14 @@ fn clone_instance_rebinds_internal_ref_properties() {
     ]);
     document.write_file(&settings_path).unwrap();
 
-    clone_stored_instance(&settings_path, "Workspace", "model", "root", None).unwrap();
+    clone_stored_instance(
+        (&settings_path, "Workspace"),
+        "model",
+        (&settings_path, "Workspace"),
+        "root",
+        None,
+    )
+    .unwrap();
 
     let cloned = SettingsBytecode::read_file(&settings_path).unwrap();
     let cloned_model_index = cloned

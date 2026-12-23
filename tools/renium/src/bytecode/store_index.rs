@@ -6,8 +6,8 @@ use std::collections::{HashMap, HashSet};
 use anyhow::{Result, bail};
 
 use crate::bytecode::edit::collect_settings_subtree_preorder;
-use crate::bytecode::explorer::display_path;
-use crate::bytecode::query::{document_root_service_name, prefer_shallowest, target_path};
+use crate::bytecode::query::{document_root_service_name, prefer_shallowest};
+use crate::bytecode::target::{Route, SEPARATORS, split_number};
 use crate::editor::types::EditorInstancePath;
 use crate::settings::bytecode::SettingsBytecode;
 use crate::settings::tree::settings_children_by_parent;
@@ -168,26 +168,110 @@ impl StoreIndex {
         })
     }
 
-    /// What `raw` names as every store command takes a target: a settings
-    /// id, a name, or a path with or without the service.
+    /// What a path as it was typed names from the instance at `from` down.
+    pub(crate) fn below(
+        &mut self,
+        document: &SettingsBytecode,
+        from: usize,
+        path: &Route<'_>,
+        label: &str,
+    ) -> Result<Located> {
+        self.settle(label, |index, as_read| {
+            index.led_to(document, from, path, as_read)
+        })
+    }
+
+    fn led_to(
+        &mut self,
+        document: &SettingsBytecode,
+        from: usize,
+        path: &Route<'_>,
+        as_read: bool,
+    ) -> Vec<usize> {
+        let text = match path {
+            Route::Text(text) => *text,
+            Route::Names(names) => {
+                return names.iter().fold(vec![from], |level, name| {
+                    let level = level.into_iter();
+                    let below = |row| self.named(document, (Some(row), name), None, as_read);
+                    level.flat_map(below).collect()
+                });
+            }
+        };
+        let mut found = self.along(document, (from, text), None, as_read);
+        if found.iter().any(|(_, numbered)| *numbered) {
+            // Beside a number, a name without one is the first of its siblings.
+            found = self.along(document, (from, text), Some(1), as_read);
+        }
+        found.into_iter().map(|(row, _)| row).collect()
+    }
+
+    /// The instances `text` leads to below the one at `from`, each with
+    /// whether a number led there. A name of the store ends at any separator
+    /// of the text, as it may hold some itself; one without a number is the
+    /// sibling `plain`, or each of them.
+    fn along(
+        &mut self,
+        document: &SettingsBytecode,
+        (from, text): (usize, &str),
+        plain: Option<usize>,
+        as_read: bool,
+    ) -> Vec<(usize, bool)> {
+        let mut found = Vec::new();
+        let ends = text.match_indices(SEPARATORS).map(|(at, _)| at);
+        for end in ends.chain([text.len()]) {
+            let name = &text[..end];
+            let below = |index: &mut Self, name: &str, ordinal| {
+                index.named(document, (Some(from), name), ordinal, as_read)
+            };
+            let mut rows = below(self, name, plain);
+            let mut numbered = false;
+            if rows.is_empty()
+                && let Some((name, number)) = split_number(name)
+            {
+                rows = below(self, name, Some(number));
+                numbered = true;
+            }
+            for row in rows {
+                match text.get(end + 1..) {
+                    None => found.push((row, numbered)),
+                    Some(rest) => {
+                        let rest = self.along(document, (row, rest), plain, as_read);
+                        found.extend(rest.into_iter().map(|(row, below)| (row, numbered || below)));
+                    }
+                }
+            }
+        }
+        found
+    }
+
+    /// What `raw` names as every store command takes a target: a path with
+    /// or without the service, a settings id, or a name.
     pub(crate) fn target(&mut self, document: &SettingsBytecode, raw: &str) -> Result<Located> {
+        let Some(root) = document.instances.iter().position(is_root) else {
+            return Ok(Located::Missing);
+        };
+        let path = Route::of(raw);
+        let from_service = path.below(document_root_service_name(document));
+        let found = self.settle(raw, |index, as_read| {
+            let found = match &from_service {
+                None => Vec::new(),
+                Some(None) => vec![root],
+                Some(Some(path)) => index.led_to(document, root, path, as_read),
+            };
+            match found.is_empty() {
+                true => index.led_to(document, root, &path, as_read),
+                false => found,
+            }
+        })?;
+        if !matches!(found, Located::Missing) {
+            return Ok(found);
+        }
         if let Some(row) = self.id(document, raw) {
             return Ok(match self.is_removed(row) {
                 true => Located::Removed,
                 false => Located::At(row),
             });
-        }
-        if raw.contains(':') {
-            bail!("No instance with id {raw}");
-        }
-        if let Some((segments, ordinals)) = target_path(raw, document_root_service_name(document))?
-        {
-            let Some(root) = document.instances.iter().position(is_root) else {
-                return Ok(Located::Missing);
-            };
-            let below = (&segments[1..], ordinals.get(1..).unwrap_or_default());
-            let label = display_path(&segments, Some(&ordinals));
-            return self.locate(document, root, below, &label);
         }
         self.settle(raw, |index, as_read| {
             let rows = index.named(document, (None, raw), None, as_read);

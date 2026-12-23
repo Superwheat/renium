@@ -136,22 +136,21 @@ fn export_model_writes_both_formats_and_views_read_them_back() {
         fx.text(&[&["bem", "-f", &store], args, &["-o", &out_text]].concat())
             .err()
     };
-    assert!(err(&["Nope"]).contains("No matching instance path: Workspace.Nope"));
-    assert!(err(&["Border"]).contains("2 instances are named \"Border\""));
+    assert!(err(&["Nope"]).starts_with("Nope is not in Workspace"));
+    assert!(err(&["Border"]).starts_with("Border names 2 instances: "));
+    fx.text(&["bem", "-f", &store, "Lobby.Border[2]", "-o", &out_text])
+        .ok();
     assert_eq!(
         err(&["Target"]),
         "Workspace.Target (ObjectValue) property Value refers to Workspace.Lobby.Door, which is not among the exported instances"
     );
-    assert!(err(&["-i", "nope"]).contains("No instance matches the export selector in this store"));
-    assert_eq!(
-        err(&["Lobby", "-i", "lobby"]),
-        "Give the target once: as the positional argument, --path or one selector option"
-    );
+    assert!(err(&["-i", "nope"]).starts_with("nope is not in Workspace"));
+    assert!(err(&["Lobby", "-i", "lobby"]).starts_with("Give the target once"));
     let missing = fx.store_arg("StarterGui");
     assert!(
         fx.text(&["bem", "-f", &missing, "-n", "X", "-o", &out_text])
             .err()
-            .contains("StarterGui.renium")
+            .contains("StarterGui has no instances in the project files")
     );
 }
 
@@ -165,17 +164,11 @@ fn import_model_adds_the_tree_with_unique_names_sources_and_references() {
     fx.text(&["bem", "-f", &store, "Lobby", "-o", &lobby_text])
         .ok();
     assert_eq!(
-        fx.text(&[
-            "bim",
-            "-f",
-            &replicated,
-            "--model",
-            &lobby_text,
-            "-I",
-            "shared"
-        ])
-        .ok(),
+        fx.text(&["bim", "-f", &replicated, "Shared", "--model", &lobby_text])
+            .ok(),
         json!({
+            "imported": ["ReplicatedStorage.Shared.Lobby"],
+            "instances": 5,
             "changedPaths": ["<root>/instances/ReplicatedStorage.renium", "<root>/src/ReplicatedStorage/Shared/Lobby/Helper.client.luau"],
             "format": "rbxm",
             "model": "<root>/lobby.rbxm",
@@ -272,8 +265,8 @@ fn import_model_adds_the_tree_with_unique_names_sources_and_references() {
         fx.text(&[&["bim", "-f", &store, "--model"], args].concat())
             .err()
     };
-    assert!(err(&[&kit_text, "-I", "nope"]).contains("No matching instance path: Workspace.nope"));
-    assert!(err(&[&kit_text, "-I", "Lobby.Border"]).contains("Ambiguous instance path"));
+    assert!(err(&[&kit_text, "-I", "nope"]).starts_with("nope is not in Workspace"));
+    assert!(err(&[&kit_text, "Lobby.Border"]).starts_with("Lobby.Border names 2 instances: "));
     assert!(err(&[&fx.path("nope.rbxm")]).starts_with("Failed to read"));
     let txt = fx.root.join("kit.txt");
     fs::copy(&kit, &txt).unwrap();

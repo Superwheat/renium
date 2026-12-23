@@ -201,6 +201,14 @@ fn a_find_goes_on_with_what_is_left_out() {
     };
     assert!(lists_all(&["rbx", "bg", "Workspace"]));
     assert!(lists_all(&["rbx", "bg", "Workspace", "Lobby.Door"]));
+    assert!(lists_all(&[
+        "rbx",
+        "bg",
+        "Workspace",
+        "Lobby.Door",
+        "-S",
+        "attribute"
+    ]));
     assert!(!lists_all(&["rbx", "bg", "Workspace", "-p", "Gravity"]));
 }
 
@@ -608,7 +616,7 @@ fn set_property_reparents_and_rewrites_cross_service_references() {
     );
     assert_eq!(
         err(&["Lobby", "-p", "Parent", "--str", "nope"]),
-        "Parent settings id was not found"
+        "Parent takes a settings ID; `rbx mv SERVICE PATH -I PARENT` moves an instance by path"
     );
     assert_eq!(
         err(&["-p", "Parent", "--str", "lobby"]),
@@ -804,9 +812,18 @@ fn batch_runs_every_op_type_with_every_scope_selector() {
             {"d": 4, "n": 9, "r": "lobby", "rc": 4, "t": "counts"},
         ])
     );
+    let below = r#"[{"type":"counts"},{"type":"counts","path":"Lobby.Door"}]"#;
+    assert_eq!(
+        fx.both(&["bb", "-f", &store, "Lobby", "-j", below])["rs"],
+        json!([
+            {"d": 4, "n": 9, "r": "lobby", "rc": 4, "t": "counts"},
+            {"d": 0, "n": 9, "r": "door", "rc": 0, "t": "counts"},
+        ])
+    );
+    let missing = "nope is not in Workspace. `rbx pl -s Workspace` pulls what only Studio has";
     assert_eq!(
         run(r#"[{"type":"counts","id":"nope"}]"#),
-        json!([{"found": false, "t": "counts"}])
+        json!([{"e": missing, "found": false, "t": "counts"}])
     );
     let children = run(r#"[{"type":"children","id":"lobby"}]"#);
     assert_eq!(
@@ -828,7 +845,7 @@ fn batch_runs_every_op_type_with_every_scope_selector() {
     );
     assert_eq!(
         run(r#"[{"type":"children","id":"nope"}]"#),
-        json!([{"found": false, "t": "children"}])
+        json!([{"e": missing, "found": false, "t": "children"}])
     );
     assert_eq!(
         run(r#"[{"type":"search","id":"lobby","limit":2}]"#),
@@ -850,7 +867,7 @@ fn batch_runs_every_op_type_with_every_scope_selector() {
     );
     assert_eq!(
         run(r#"[{"type":"search","id":"nope","q":"Door"}]"#),
-        json!([{"found": false, "t": "search"}])
+        json!([{"e": missing, "found": false, "t": "search"}])
     );
     let instance_ops = r#"[{"type":"instance","id":"door","fields":"props,attrs"}]"#;
     assert_eq!(
@@ -867,7 +884,7 @@ fn batch_runs_every_op_type_with_every_scope_selector() {
     );
     assert_eq!(
         run(r#"[{"type":"instance","id":"nope"}]"#),
-        json!([{"found": false, "t": "instance"}])
+        json!([{"e": missing, "found": false, "t": "instance"}])
     );
     assert_eq!(
         run(
@@ -893,7 +910,7 @@ fn batch_runs_every_op_type_with_every_scope_selector() {
         json!([
             {"found": true, "sourcePaths": ["<root>/src/Workspace/Lobby/Helper.client.luau", "<root>/src/Workspace/Spawner.server.luau"], "t": "sources"},
             {"found": true, "sourcePaths": ["<root>/src/Workspace/Lobby/Helper.client.luau"], "t": "sources"},
-            {"found": false, "sourcePaths": [], "t": "sources"},
+            {"e": missing, "found": false, "sourcePaths": [], "t": "sources"},
         ])
     );
     assert_eq!(

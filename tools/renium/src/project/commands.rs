@@ -15,15 +15,16 @@ use crate::bytecode::edit::{
     LUAU_AT, bytecode_add_instance, bytecode_desync_package_link, bytecode_remove_instance,
     luau_target, stored_instance_path,
 };
-use crate::bytecode::parse_bracket_path_segments;
+use crate::bytecode::target::{Target, leading_service, place_parent_words, place_project_words};
 use crate::bytecode::{
-    apply_file_mutations, bytecode_set_property, read_store, take_in_script_files,
+    apply_file_mutations, bytecode_set_property, missing_service_store_error,
+    parse_bracket_path_segments, read_store, take_in_script_files,
 };
 use crate::cli::{
     BridgeConnectionArgs, BytecodeAddInstanceArgs, BytecodeDesyncPackageLinkArgs,
     BytecodeExportModelArgs, BytecodeFileArgs, BytecodeImportModelArgs,
     BytecodeInstanceSelectorArgs, BytecodeParentArgs, BytecodeRemoveInstanceArgs,
-    BytecodeSetPropertyArgs, CloneInstanceCommandArgs, CreateInstanceArgs,
+    BytecodeSetPropertyArgs, CloneInstanceCommandArgs, CreateInstanceArgs, DestinationArgs,
     DesyncPackageLinkCommandArgs, ExportModelCommandArgs, ImportModelCommandArgs, ImportPathArgs,
     MoveInstanceArgs, ProjectInstanceArgs, ProjectSourceArgs, PushEditorChangesArgs,
     RemoveInstanceCommandArgs, RenameInstanceArgs,
@@ -37,6 +38,7 @@ use crate::project::package_links::build_loaded_project_link_enforcement;
 use crate::project::sourcemap::path_to_sourcemap_relative;
 use crate::project::structural::move_instance_between_service_stores;
 use crate::rbx::model::{bytecode_export_model, bytecode_import_model};
+use crate::roblox::services::DEFAULT_SYNC_SERVICES;
 use crate::settings::bytecode::SettingsBytecode;
 use crate::settings::tree::editor_service_root_index;
 use crate::system::files::{
@@ -102,6 +104,9 @@ impl Structures {
     fn read(&mut self, settings_file: &Path) -> Result<&SettingsBytecode> {
         Ok(match self.0.entry(path_key(settings_file)) {
             Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(_) if !settings_file.is_file() => {
+                return Err(missing_service_store_error(settings_file));
+            }
             Entry::Vacant(entry) => entry.insert(read_store(settings_file)?.0),
         })
     }
@@ -162,20 +167,16 @@ fn stage_reading(
 fn projected_structural_target(
     stage: &config::ProjectionStage,
     service: &str,
-    target: Option<&str>,
+    target: &Target<'_>,
     structures: &mut Structures,
 ) -> Result<(Vec<String>, Vec<usize>, Option<String>)> {
     let settings = service_settings_path(&stage.root().join(service));
-    let Some(target) = target else {
+    if !target.is_given() {
         return Ok((vec![service.to_string()], vec![1], None));
-    };
-    let _span = crate::app::profile::span("projected target resolve");
-    if !settings.is_file() {
-        bail!("Projected service '{service}' has no Renium store");
     }
+    let _span = crate::app::profile::span("projected target resolve");
     let document = structures.read(&settings)?;
-    let index = crate::bytecode::query::resolve_document_id_or_target(document, target)
-        .with_context(|| format!("Projected service '{service}' has no instance '{target}'"))?;
+    let index = target.find(document, &settings)?;
     let settings_id = document.instances[index].settings_id.clone();
     let path = build_editor_instance_paths_for_indices(document, service, &[index])
         .remove(&index)
@@ -199,14 +200,14 @@ fn projected_structural_store(
     loaded: &config::LoadedProject,
     stage: &config::ProjectionStage,
     service: &str,
-    settings_id: Option<&str>,
+    target: &Target<'_>,
     target_use: TargetUse,
     override_packages: bool,
     structures: &mut Structures,
 ) -> Result<(PathBuf, Vec<String>, Option<String>)> {
     let _span = crate::app::profile::span("projected store resolve");
     let (target, target_ordinals, resolved_id) =
-        projected_structural_target(stage, service, settings_id, structures)?;
+        projected_structural_target(stage, service, target, structures)?;
     let settings_id = resolved_id.as_deref();
     let links = build_loaded_project_link_enforcement(loaded, override_packages)?;
     if target_use == TargetUse::Changed {
@@ -230,8 +231,9 @@ fn projected_structural_store(
         && config::staged_target_is_declarative(loaded, stage, &target)?
     {
         bail!(
-            "Projected path '{}' is named by project configuration; edit the project or metadata sidecar instead",
-            target.join(".")
+            "{} is defined in {}, not in a store; change it there or in its metadata file",
+            target.join("."),
+            loaded.path.file_name().unwrap_or_default().display()
         );
     }
     let store = if settings_id.is_none() {
@@ -285,12 +287,24 @@ fn projected_instance_store(
         &loaded,
         &stage,
         &target.service,
-        Some(&target.settings_id),
+        &required(target)?,
         TargetUse::Changed,
         override_packages,
         &mut structures,
     )?;
     Ok((settings_file, settings_id))
+}
+
+/// The instance a command's words name, which the command cannot do without.
+fn required(args: &ProjectInstanceArgs) -> Result<Target<'_>> {
+    let target = Target::of_project(args);
+    if !target.is_given() {
+        bail!(
+            "Say which instance: its path after the service, as in {}.Folder.Name",
+            args.service
+        );
+    }
+    Ok(target)
 }
 
 /// `upl` is refused inside a read-only link like any edit, except at the
@@ -311,7 +325,7 @@ fn projected_unlink_store(
         let (path, ordinals, _) = projected_structural_target(
             &stage,
             &target.service,
-            Some(&target.settings_id),
+            &required(target)?,
             &mut structures,
         )?;
         let enforcement = build_loaded_project_link_enforcement(&loaded, false)?;
@@ -326,7 +340,7 @@ fn projected_unlink_store(
         &loaded,
         &stage,
         &target.service,
-        Some(&target.settings_id),
+        &required(target)?,
         TargetUse::Source,
         true,
         &mut structures,
@@ -369,21 +383,27 @@ fn service_root_settings_id(document: &SettingsBytecode, service: &str) -> Resul
 }
 
 pub(crate) fn create_instance_command(
-    args: CreateInstanceArgs,
+    mut args: CreateInstanceArgs,
     project: Option<&Path>,
 ) -> Result<()> {
+    place_parent_words(&mut args.service, &mut args.parent, &args.project_root)?;
+    let parent = Target {
+        path: args.parent.as_deref(),
+        id: args.parent_settings_id.as_deref(),
+        ..Target::default()
+    };
     let loaded_project = structural_project(project, &args.project_root, args.src_root.as_deref())?;
     let settings_file = if let Some(loaded) = loaded_project.as_ref() {
-        let services = match args.parent_settings_id {
-            Some(_) => vec![args.service.as_str()],
-            None => Vec::new(),
+        let services = match parent.is_given() {
+            true => vec![args.service.as_str()],
+            false => Vec::new(),
         };
         let (stage, mut structures) = stage_reading(loaded, &services)?;
         let (settings_file, _, parent_settings_id) = projected_structural_store(
             loaded,
             &stage,
             &args.service,
-            args.parent_settings_id.as_deref(),
+            &parent,
             TargetUse::Parent,
             args.override_packages,
             &mut structures,
@@ -412,11 +432,7 @@ pub(crate) fn create_instance_command(
         service_settings_path(&src_root.join(&args.service))
     };
     if !settings_file.is_file() {
-        bail!(
-            "Service '{}' has no Renium store at {}",
-            args.service,
-            settings_file.display()
-        );
+        return Err(missing_service_store_error(&settings_file));
     }
     bytecode_add_instance(BytecodeAddInstanceArgs {
         input: BytecodeFileArgs::settings_file(settings_file),
@@ -427,6 +443,7 @@ pub(crate) fn create_instance_command(
         batch: None,
         push: false,
         parent: BytecodeParentArgs {
+            parent: args.parent,
             parent_settings_id: args.parent_settings_id,
             ..Default::default()
         },
@@ -441,44 +458,48 @@ pub(crate) fn clone_instance_command(
     args: CloneInstanceCommandArgs,
     project: Option<&Path>,
 ) -> Result<()> {
-    let target = args.target;
+    let mut target = args.target;
+    place_project_words(&mut target, None)?;
     let loaded = load_structural_project(project, &target.project_root)?;
     let (stage, mut structures) = stage_reading(&loaded, &[&target.service])?;
-    let (source_file, source_target, source_id) = projected_structural_store(
+    let (source_file, _, source_id) = projected_structural_store(
         &loaded,
         &stage,
         &target.service,
-        Some(&target.settings_id),
+        &required(&target)?,
         TargetUse::Source,
         args.override_packages,
         &mut structures,
     )?;
-    let (parent_file, parent_target, parent_id) = projected_structural_store(
+    let source_id = source_id.context("Source instance has no canonical id")?;
+    let source_store = service_settings_path(&stage.root().join(&target.service));
+    let own = structures.read(&source_store)?;
+    let beside;
+    let (parent_service, parent) = if args.destination.is_given() {
+        destination(&args.destination, None, &target.service, own)?
+    } else {
+        beside = parent_id(own, required(&target)?.find(own, &source_store)?)?;
+        (target.service.as_str(), Target::id(&beside))
+    };
+    let (parent_file, _, parent_id) = projected_structural_store(
         &loaded,
         &stage,
-        &target.service,
-        Some(&args.parent_settings_id),
+        parent_service,
+        &parent,
         TargetUse::Parent,
         args.override_packages,
         &mut structures,
     )?;
+    let parent_id = match parent_id {
+        Some(id) => id,
+        None => service_root_settings_id(structures.read(&parent_file)?, parent_service)?,
+    };
     drop(structures);
-    if source_file != parent_file {
-        bail!(
-            "Copying '{}' to '{}' crosses projected owners",
-            source_target.join("."),
-            parent_target.join(".")
-        );
-    }
     let mut result = crate::bytecode::edit::clone_stored_instance(
-        &source_file,
-        &target.service,
-        source_id
-            .as_deref()
-            .context("Source instance has no canonical id")?,
-        parent_id
-            .as_deref()
-            .context("Parent instance has no canonical id")?,
+        (&source_file, &target.service),
+        &source_id,
+        (&parent_file, parent_service),
+        &parent_id,
         args.name.as_deref(),
     )?;
     let root_id = result
@@ -487,7 +508,7 @@ pub(crate) fn clone_instance_command(
         .map(str::to_string);
     if args.push {
         result["settingsId"] = json!(root_id);
-        result["settingsFile"] = json!(source_file);
+        result["settingsFile"] = json!(parent_file);
         crate::bytecode::edit::push_stored_instance_reading(
             &mut result,
             &[],
@@ -501,97 +522,141 @@ pub(crate) fn clone_instance_command(
 }
 
 pub(crate) fn move_instance_command(args: MoveInstanceArgs, project: Option<&Path>) -> Result<()> {
-    let target = args.target;
-    let target_service = args
-        .target_service
-        .clone()
-        .unwrap_or_else(|| target.service.clone());
+    let mut target = args.target;
+    let mut parent = args.parent;
+    let to = &args.destination;
+    let last = to.parent_settings_id.is_none().then_some(&mut parent);
+    place_project_words(&mut target, last)?;
+    let source = required(&target)?;
+    if parent.is_none() && !to.is_given() {
+        bail!(
+            "Say where it goes: rbx mv {} PATH -I PARENT, where PARENT may start with another service",
+            target.service
+        );
+    }
     let loaded_project =
         structural_project(project, &target.project_root, args.src_root.as_deref())?;
-    let (source_file, target_file) = if let Some(loaded) = loaded_project.as_ref() {
-        let services = [target.service.as_str(), target_service.as_str()];
-        let read = if services[0] == services[1] {
-            &services[..1]
-        } else {
-            &services[..]
-        };
-        let (stage, mut structures) = stage_reading(loaded, read)?;
+    if let Some(loaded) = loaded_project.as_ref() {
+        let (stage, mut structures) = stage_reading(loaded, &[&target.service])?;
         let (source_file, _, source_id) = projected_structural_store(
             loaded,
             &stage,
             &target.service,
-            Some(&target.settings_id),
+            &source,
             TargetUse::Changed,
             args.override_packages,
             &mut structures,
         )?;
+        let source_id = source_id.context("Source instance has no canonical id")?;
+        let own = structures.read(&service_settings_path(&stage.root().join(&target.service)))?;
+        let (target_service, parent) = destination(to, parent.as_deref(), &target.service, own)?;
         let (target_file, _, parent_id) = projected_structural_store(
             loaded,
             &stage,
-            &target_service,
-            args.parent_settings_id.as_deref(),
+            target_service,
+            &parent,
             TargetUse::Parent,
             args.override_packages,
             &mut structures,
         )?;
-        if !target_file.is_file() {
-            bail!("Target service '{target_service}' has no Renium store");
-        }
-        let parent_id = parent_id.map(Ok).unwrap_or_else(|| {
-            service_root_settings_id(structures.read(&target_file)?, &target_service)
-        })?;
+        let parent_id = match parent_id {
+            Some(id) => id,
+            None => service_root_settings_id(structures.read(&target_file)?, target_service)?,
+        };
         drop(structures);
-        if source_file != target_file {
-            return move_between_stores(
-                (&source_file, &target.service),
-                source_id
-                    .as_deref()
-                    .context("Source instance has no canonical id")?,
-                (&target_file, &target_service),
-                &parent_id,
-                args.push,
-            );
-        }
-        return move_within_store(
-            metadata_property_change(source_file, source_id, "Parent", Some(parent_id), false),
-            args.push,
-        );
-    } else {
-        let src_root =
-            structural_source_root(project, &target.project_root, args.src_root.as_deref())?;
-        (
-            service_settings_path(&src_root.join(&target.service)),
-            service_settings_path(&src_root.join(&target_service)),
-        )
-    };
-    if !source_file.is_file() {
-        bail!("Source service '{}' has no Renium store", target.service);
-    }
-    if !target_file.is_file() {
-        bail!("Target service '{target_service}' has no Renium store");
-    }
-    let parent_settings_id = args.parent_settings_id.map(Ok).unwrap_or_else(|| {
-        let (document, _) = read_store(&target_file)?;
-        service_root_settings_id(&document, &target_service)
-    })?;
-    if target_service == target.service {
-        return move_within_store(
-            metadata_property_change(
-                source_file,
-                Some(target.settings_id),
-                "Parent",
-                Some(parent_settings_id),
-                false,
-            ),
+        return move_stored_instance(
+            (&source_file, &target.service),
+            source_id,
+            (&target_file, target_service),
+            parent_id,
             args.push,
         );
     }
-    move_between_stores(
+    let src_root = structural_source_root(project, &target.project_root, args.src_root.as_deref())?;
+    let mut structures = Structures::default();
+    let source_file = service_settings_path(&src_root.join(&target.service));
+    let source_id = unprojected_id(&source_file, &source, &mut structures)?;
+    let own = structures.read(&source_file)?;
+    let (target_service, parent) = destination(to, parent.as_deref(), &target.service, own)?;
+    let target_file = service_settings_path(&src_root.join(target_service));
+    let parent_id = unprojected_id(&target_file, &parent, &mut structures)?;
+    drop(structures);
+    move_stored_instance(
         (&source_file, &target.service),
-        &target.settings_id,
-        (&target_file, &target_service),
-        &parent_settings_id,
+        source_id,
+        (&target_file, target_service),
+        parent_id,
         args.push,
+    )
+}
+
+/// The id of the instance that `target` names in a store, or of its service.
+fn unprojected_id(
+    store: &Path,
+    target: &Target<'_>,
+    structures: &mut Structures,
+) -> Result<String> {
+    let document = structures.read(store)?;
+    let index = target.find_or_service(document, store)?;
+    Ok(document.instances[index].settings_id.clone())
+}
+
+fn parent_id(document: &SettingsBytecode, index: usize) -> Result<String> {
+    let parent = document.instances[index]
+        .parent_index
+        .context("A service cannot be copied")?;
+    Ok(document.instances[parent].settings_id.clone())
+}
+
+fn move_stored_instance(
+    source: (&Path, &str),
+    source_id: String,
+    target: (&Path, &str),
+    parent_id: String,
+    push: bool,
+) -> Result<()> {
+    if source.0 != target.0 {
+        return move_between_stores(source, &source_id, target, &parent_id, push);
+    }
+    move_within_store(
+        metadata_property_change(
+            source.0.to_path_buf(),
+            Some(source_id),
+            "Parent",
+            Some(parent_id),
+            false,
+        ),
+        push,
+    )
+}
+
+/// The service and the parent in it that `cp` and `mv` were given for an
+/// instance of `service`, which holds the parent unless it is named or
+/// starts with another service.
+fn destination<'a>(
+    destination: &'a DestinationArgs,
+    parent: Option<&'a str>,
+    service: &'a str,
+    own: &SettingsBytecode,
+) -> Result<(&'a str, Target<'a>)> {
+    let target = Target {
+        path: parent,
+        id: destination.parent_settings_id.as_deref(),
+        ..Target::default()
+    };
+    if let Some(service) = destination.to_service.as_deref() {
+        return Ok((service, target));
+    }
+    let typed = target.path.or(target.id).unwrap_or_default();
+    let known = |name: &str| DEFAULT_SYNC_SERVICES.contains(&name);
+    let Some(other) = leading_service(typed, known).filter(|other| *other != service) else {
+        return Ok((service, target));
+    };
+    if typed.starts_with("game.") || target.matches(own)?.is_empty() {
+        return Ok((other, target));
+    }
+    bail!(
+        "{typed} is in {service} and {other} is a service too; give {service}.{typed} or game.{typed}"
     )
 }
 
@@ -790,7 +855,10 @@ pub(crate) fn rename_instance_command(
     args: RenameInstanceArgs,
     project: Option<&Path>,
 ) -> Result<()> {
-    let target = args.target;
+    let mut target = args.target;
+    let mut name = args.name;
+    let renames_one = args.where_query.is_none();
+    place_project_words(&mut target, renames_one.then_some(&mut name))?;
     let loaded_project =
         structural_project(project, &target.project_root, args.src_root.as_deref())?;
     let (settings_file, settings_id) = if let Some(loaded) = loaded_project.as_ref() {
@@ -802,11 +870,15 @@ pub(crate) fn rename_instance_command(
         } else {
             TargetUse::Changed
         };
+        let scope = match args.where_query {
+            Some(_) => Target::of_project(&target),
+            None => required(&target)?,
+        };
         let (settings_file, _, settings_id) = projected_structural_store(
             loaded,
             &stage,
             &target.service,
-            Some(&target.settings_id),
+            &scope,
             target_use,
             args.override_packages,
             &mut structures,
@@ -816,10 +888,9 @@ pub(crate) fn rename_instance_command(
         let src_root =
             structural_source_root(project, &target.project_root, args.src_root.as_deref())?;
         let settings_file = service_settings_path(&src_root.join(&target.service));
-        if !settings_file.is_file() {
-            bail!("Service '{}' has no Renium store", target.service);
-        }
-        (settings_file, Some(target.settings_id))
+        let target = Target::of_project(&target);
+        let settings_id = unprojected_id(&settings_file, &target, &mut Structures::default())?;
+        (settings_file, Some(settings_id))
     };
     if let Some(query) = args.where_query.as_deref() {
         let replace = args.replace.as_deref().unwrap_or_default();
@@ -836,8 +907,8 @@ pub(crate) fn rename_instance_command(
             args.override_packages,
         );
     }
-    let Some(name) = args.name else {
-        bail!("Give the new name, or --where QUERY --replace FROM TO");
+    let Some(name) = name else {
+        bail!("Give the new name last: rbx rn {} PATH NEW", target.service);
     };
     bytecode_set_property(metadata_property_change(
         settings_file,
@@ -852,7 +923,8 @@ pub(crate) fn remove_instance_command(
     args: RemoveInstanceCommandArgs,
     project: Option<&Path>,
 ) -> Result<()> {
-    let target = args.target;
+    let mut target = args.target;
+    place_project_words(&mut target, None)?;
     let (settings_file, settings_id) =
         projected_instance_store(project, &target, args.override_packages)?;
     bytecode_remove_instance(BytecodeRemoveInstanceArgs {
@@ -871,7 +943,8 @@ pub(crate) fn desync_package_link_command(
     args: DesyncPackageLinkCommandArgs,
     project: Option<&Path>,
 ) -> Result<()> {
-    let target = args.target;
+    let mut target = args.target;
+    place_project_words(&mut target, None)?;
     let (settings_file, settings_id, read_only_refusal) =
         projected_unlink_store(project, &target, args.override_packages)?;
     let store_path = stored_service_path(&settings_file, &target.service, settings_id.as_deref())?;
@@ -1098,9 +1171,10 @@ fn unlink_package_in_studio(
 }
 
 pub(crate) fn import_model_command(
-    args: ImportModelCommandArgs,
+    mut args: ImportModelCommandArgs,
     project: Option<&Path>,
 ) -> Result<()> {
+    place_parent_words(&mut args.service, &mut args.parent, &args.project_root)?;
     let loaded = load_structural_project(project, &args.project_root)?;
     let stage = config::stage_project(&loaded)?;
     let mut structures = Structures::default();
@@ -1108,7 +1182,11 @@ pub(crate) fn import_model_command(
         &loaded,
         &stage,
         &args.service,
-        Some(&args.parent_settings_id),
+        &Target {
+            path: args.parent.as_deref(),
+            id: args.parent_settings_id.as_deref(),
+            ..Target::default()
+        },
         TargetUse::Parent,
         args.override_packages,
         &mut structures,
@@ -1130,18 +1208,16 @@ pub(crate) fn export_model_command(
     args: ExportModelCommandArgs,
     project: Option<&Path>,
 ) -> Result<()> {
-    let target = args.target;
+    let mut target = args.target;
+    place_project_words(&mut target, None)?;
     let loaded = load_structural_project(project, &target.project_root)?;
     let stage = config::stage_project(&loaded)?;
     let mut structures = Structures::default();
     let settings_file = service_settings_path(&stage.root().join(&target.service));
-    if !settings_file.is_file() {
-        bail!("Projected service '{}' has no Renium store", target.service);
-    }
     let (_, _, settings_id) = projected_structural_target(
         &stage,
         &target.service,
-        Some(&target.settings_id),
+        &required(&target)?,
         &mut structures,
     )?;
     drop(structures);

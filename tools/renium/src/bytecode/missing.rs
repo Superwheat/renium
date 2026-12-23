@@ -8,9 +8,12 @@ use rbx_reflection::{DataType, PropertyKind, PropertySerialization};
 use serde_json::json;
 
 use super::edit::{luau_string_list, store_index_at_segments};
-use super::query::{document_root_service_name, resolve_document_id_or_target};
+use super::query::document_root_service_name;
+use super::target::{Target, last_on_the_way};
 use super::{FolderSpellings, SourcePathsBefore};
-use crate::editor::paths::build_editor_source_paths_by_index;
+use crate::editor::paths::{
+    build_editor_instance_paths_for_indices, build_editor_source_paths_by_index,
+};
 use crate::project::config;
 use crate::settings::bytecode::SettingsBytecode;
 use crate::settings::instance::{self as instance_api, AddInstanceSpec};
@@ -197,23 +200,15 @@ pub(crate) fn add_missing_parents(
 /// is no plain path.
 fn first_missing(document: &SettingsBytecode, raw: &str) -> Option<Vec<String>> {
     let raw = raw.trim();
-    if resolve_document_id_or_target(document, raw).is_ok() {
+    let named = Target::id(raw).matches(document).ok()?;
+    if !named.is_empty() || !raw.starts_with('[') && raw.contains([':', '[']) {
         return None;
     }
-    let names = if raw.starts_with('[') {
-        super::parse_bracket_path_segments(raw).ok()?
-    } else if raw.contains([':', '[']) {
-        return None;
-    } else {
-        super::high_level_split_path(raw)
-    };
+    let (last, rest) = last_on_the_way(document, raw).ok()?;
     let service = document_root_service_name(document);
-    let mut names = super::ensure_bytecode_service_path_segments(&names, service);
-    let lacking = store_index_at_segments(document, &names[1..]).ok()?.1.len();
-    if lacking == 0 {
-        return None;
-    }
-    names.truncate(names.len() - lacking + 1);
+    let mut path = build_editor_instance_paths_for_indices(document, service, &[last]);
+    let mut names = path.remove(&last)?.path_segments;
+    names.push(rest.names().into_iter().next()?);
     Some(names)
 }
 

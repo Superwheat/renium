@@ -828,11 +828,12 @@ pub(crate) fn print_json_output(value: &Value, pretty: bool) -> Result<()> {
     if captured {
         return Ok(());
     }
+    let fields = FIELDS.lock_recover().clone();
     let relative;
     let value = if MODE.load(Ordering::Relaxed) == 0 {
         let mut text = relativize_project_paths(value.clone());
         shorten_single_precision_floats(&mut text);
-        trim_store_edit_result(&mut text);
+        trim_store_edit_result(&mut text, fields.is_some());
         crate::editor::review::compact_held_review(&mut text);
         relative = text;
         &relative
@@ -840,7 +841,6 @@ pub(crate) fn print_json_output(value: &Value, pretty: bool) -> Result<()> {
         value
     };
     let projected;
-    let fields = FIELDS.lock_recover().clone();
     let value = if let Some(fields) = fields.as_deref() {
         projected = project_fields(value, fields);
         &projected
@@ -902,13 +902,18 @@ impl JsonParts {
 /// the store file that `changedPaths` already names, the store index and the
 /// split path (printed as one dotted `path`), the files of a folder that
 /// changed whole, what a copy holds below its root, the push summary's own
-/// `ok` and its `persistence`, and the read-back's path and class once
-/// `verified` is true. A result without `changedPaths` is not a store edit and stays,
-/// and so does a captured result, which keeps every field for its reader.
-fn trim_store_edit_result(value: &mut Value) {
+/// `ok` and its `persistence`, the read-back's path and class once `verified`
+/// is true, and, unless `--fields` may name them, settings ids and the script
+/// files that `changedPaths` names. A result without `changedPaths` is not a
+/// store edit and stays, and so does a captured result, which keeps every
+/// field for its reader.
+fn trim_store_edit_result(value: &mut Value, keep_ids: bool) {
     let Some(result) = value.as_object_mut() else {
         return;
     };
+    if !keep_ids {
+        result.remove("rootSettingsIds");
+    }
     let Some(changed) = result.get("changedPaths").and_then(Value::as_array) else {
         return;
     };
@@ -954,6 +959,22 @@ fn trim_store_edit_result(value: &mut Value) {
             result.remove(key);
         }
         result.insert("path".to_string(), Value::String(path));
+    }
+    if !keep_ids {
+        for key in [
+            "settingsId",
+            "settingsIds",
+            "rootSettingsId",
+            "removedSettingsIds",
+            "sourceWrites",
+            "sourceCopies",
+        ] {
+            result.remove(key);
+        }
+        let ops = result.get_mut("ops").and_then(Value::as_array_mut);
+        for op in ops.into_iter().flatten() {
+            op.as_object_mut().and_then(|op| op.remove("id"));
+        }
     }
     if let Some(push) = result.get_mut("push").and_then(Value::as_object_mut) {
         if push.get("ok") == Some(&Value::Bool(true)) {
@@ -1226,7 +1247,7 @@ mod tests {
                 "settingsIds": ["a", "b"],
                 "sourceCopies": [{}],
             });
-            super::trim_store_edit_result(&mut result);
+            super::trim_store_edit_result(&mut result, true);
             assert_eq!(
                 result,
                 serde_json::json!({

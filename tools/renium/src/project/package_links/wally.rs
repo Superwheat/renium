@@ -18,7 +18,7 @@ use crate::project::layout::apply_configured_project_layout;
 use crate::settings::bytecode::{
     SettingsBytecode, decode_settings_bytecode, encode_settings_bytecode,
 };
-use crate::settings::instance::{self as instance_api, InstanceSelector};
+use crate::settings::instance as instance_api;
 use crate::settings::tree::{editor_service_root_index, settings_children_by_parent};
 use crate::system::files::{
     absolutize_under, ensure_existing_ancestor_inside, fnv1a_hex, path_key, read_file_if_present,
@@ -357,10 +357,10 @@ fn import_wally_realm(
         if target_segments.is_empty() {
             let direct_children = children_by_parent[existing_index].clone();
             for child in direct_children.into_iter().rev() {
-                instance_api::remove_instance(document, InstanceSelector::Index(child), true)?;
+                instance_api::remove_instances_at_indices(document, &[child], true)?;
             }
         } else {
-            instance_api::remove_instance(document, InstanceSelector::Index(existing_index), true)?;
+            instance_api::remove_instances_at_indices(document, &[existing_index], true)?;
         }
     }
 

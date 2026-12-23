@@ -22,13 +22,14 @@ use crate::automation::commands::{
     StudioCloseArgs, StudioReopenArgs, StudioStatusArgs,
 };
 use crate::automation::script_edit::ScriptEditArgs;
+use crate::bytecode::target::leading_service;
 use crate::cli::args::{
     CursorPollArgs, GenerateSourcemapArgs, VcInitArgs, VcMergeArgs, VcTextconvArgs, ViewArgs,
 };
 use crate::daemon::transport::DEFAULT_DAEMON_CONTROL_PORT;
 use crate::project::config as project_config;
 use crate::project::workflows;
-use crate::roblox::services::without_game;
+use crate::roblox::services::{DEFAULT_SYNC_SERVICES, without_game};
 use crate::system::LockRecover;
 
 fn run_limit_argument(value: &str) -> anyhow::Result<f64> {
@@ -1154,10 +1155,11 @@ pub(super) struct FindArgs {
     )]
     pub(super) class_name: Option<String>,
     #[arg(
-        help = "Search only this subtree (settings ID or dotted path)",
+        help = "Search only this subtree (settings ID or path)",
         short = 'I',
-        long,
-        alias = "parent-id"
+        long = "parent",
+        aliases = ["parent-settings-id", "parent-id"],
+        value_name = "ID|PATH"
     )]
     pub(super) parent_settings_id: Option<String>,
     #[arg(
@@ -1217,35 +1219,12 @@ pub(super) struct FindArgs {
 
 #[derive(Default, Parser)]
 pub(super) struct HighLevelTargetArgs {
-    #[arg(help = "Service name, or the target when the service is given with --service")]
+    #[arg(help = "Service, or SERVICE.PATH; the target when the service is given with --service")]
     pub(super) service_or_target: Option<String>,
-    #[arg(help = "Target name or dotted path")]
-    pub(super) target: Option<String>,
     #[arg(help = "Service that owns the target", short, long)]
     pub(super) service: Option<String>,
-    #[arg(help = "Select by settings ID", short = 'i', long, alias = "id")]
-    pub(super) settings_id: Option<String>,
-    #[arg(help = "Select by store index", short = 'x', long)]
-    pub(super) index: Option<usize>,
-    #[arg(help = "Select by exact name", short, long)]
-    pub(super) name: Option<String>,
-    #[arg(help = "Select by class name", short, long, alias = "class")]
-    pub(super) class_name: Option<String>,
-    #[arg(
-        help = "Target path, dotted or as a JSON string array",
-        long,
-        alias = "path-json",
-        alias = "path-segments",
-        alias = "path-segments-json"
-    )]
-    pub(super) path: Option<String>,
-    #[arg(
-        help = "Sibling ordinals (JSON array) for duplicate names",
-        long,
-        alias = "path-ordinals",
-        alias = "path-ordinals-json"
-    )]
-    pub(super) ords: Option<String>,
+    #[command(flatten)]
+    pub(super) selector: BytecodeInstanceSelectorArgs,
 }
 
 /// The fields `rbx f` shows when none are asked for.
@@ -2439,17 +2418,20 @@ pub(super) struct ImportPathArgs {
 
 #[derive(Parser)]
 pub(super) struct CreateInstanceArgs {
-    #[arg(help = "Service that receives the instance")]
+    #[arg(help = "Service that receives the instance, or SERVICE.PATH of its parent")]
     pub(super) service: String,
+    #[arg(help = "Parent path in the service (default: the service)")]
+    pub(super) parent: Option<String>,
     #[arg(help = "Class name of the new instance", short, long, alias = "class")]
     pub(super) class_name: String,
     #[arg(help = "Name of the new instance", short, long)]
     pub(super) name: String,
     #[arg(
-        help = "Parent settings ID (default: service root)",
+        help = "Parent settings ID or path",
         short = 'I',
-        long,
-        alias = "parent-id"
+        long = "parent",
+        aliases = ["parent-settings-id", "parent-id"],
+        value_name = "ID|PATH"
     )]
     pub(super) parent_settings_id: Option<String>,
     #[arg(
@@ -2475,15 +2457,18 @@ pub(super) struct CreateInstanceArgs {
 
 #[derive(Args)]
 pub(super) struct ProjectInstanceArgs {
-    #[arg(help = "Service that owns the target")]
+    #[arg(help = "Service that owns the target, or SERVICE.PATH")]
     pub(super) service: String,
+    #[arg(help = "Target path in the service (Lobby.Door, Borders.Border[4])")]
+    pub(super) target: Option<String>,
     #[arg(
-        help = "Target settings ID or dotted path",
+        help = "Target settings ID or path",
         short = 'i',
         long,
-        alias = "id"
+        alias = "id",
+        value_name = "ID|PATH"
     )]
-    pub(super) settings_id: String,
+    pub(super) settings_id: Option<String>,
     #[arg(
         help = "Project root directory",
         short = 'r',
@@ -2493,19 +2478,39 @@ pub(super) struct ProjectInstanceArgs {
     pub(super) project_root: PathBuf,
 }
 
+/// Where `cp` and `mv` put an instance.
+#[derive(Args, Default)]
+pub(super) struct DestinationArgs {
+    #[arg(
+        help = "Parent settings ID or path, also in another service (ReplicatedStorage.Models); a copy goes beside the original without it",
+        short = 'I',
+        long = "parent",
+        aliases = ["parent-settings-id", "parent-id"],
+        value_name = "ID|PATH"
+    )]
+    pub(super) parent_settings_id: Option<String>,
+    #[arg(
+        help = "Service the parent is in",
+        long = "to-service",
+        value_name = "SERVICE"
+    )]
+    pub(super) to_service: Option<String>,
+}
+
+impl DestinationArgs {
+    pub(super) fn is_given(&self) -> bool {
+        self.parent_settings_id.is_some() || self.to_service.is_some()
+    }
+}
+
 #[derive(Parser)]
 pub(super) struct CloneInstanceCommandArgs {
     #[command(flatten)]
     pub(super) target: ProjectInstanceArgs,
+    #[command(flatten)]
+    pub(super) destination: DestinationArgs,
     #[arg(
-        help = "Destination parent settings ID or dotted path",
-        short = 'I',
-        long,
-        alias = "parent-id"
-    )]
-    pub(super) parent_settings_id: String,
-    #[arg(
-        help = "Name for the copy (the source name with a numeric suffix otherwise)",
+        help = "Name for the copy (default: the name it has, or NAME Copy beside one of that name)",
         short = 'n',
         long
     )]
@@ -2523,15 +2528,10 @@ pub(super) struct CloneInstanceCommandArgs {
 pub(super) struct MoveInstanceArgs {
     #[command(flatten)]
     pub(super) target: ProjectInstanceArgs,
-    #[arg(help = "Move into this service", long = "to-service")]
-    pub(super) target_service: Option<String>,
-    #[arg(
-        help = "New parent settings ID or dotted path",
-        short = 'I',
-        long,
-        alias = "parent-id"
-    )]
-    pub(super) parent_settings_id: Option<String>,
+    #[arg(help = "New parent path, as with -I")]
+    pub(super) parent: Option<String>,
+    #[command(flatten)]
+    pub(super) destination: DestinationArgs,
     #[arg(help = "Script source directory", short = 'd', long)]
     pub(super) src_root: Option<PathBuf>,
     #[arg(help = "Allow edits inside linked packages", long)]
@@ -2547,10 +2547,10 @@ pub(super) struct MoveInstanceArgs {
 pub(super) struct RenameInstanceArgs {
     #[command(flatten)]
     pub(super) target: ProjectInstanceArgs,
-    #[arg(help = "New name", required_unless_present = "where_query")]
+    #[arg(help = "New name, the last word")]
     pub(super) name: Option<String>,
     #[arg(
-        help = "Rename every instance under the -i target that matches this query (written as for `rbx f --where`); needs --replace",
+        help = "Rename every instance under the target that matches this query (written as for `rbx f --where`); needs --replace",
         long = "where",
         value_name = "QUERY",
         requires = "replace"
@@ -2616,10 +2616,18 @@ pub(super) struct PackageActionArgs {
 
 #[derive(Parser)]
 pub(super) struct ImportModelCommandArgs {
-    #[arg(help = "Service that owns the parent")]
+    #[arg(help = "Service that receives the model, or SERVICE.PATH of its parent")]
     pub(super) service: String,
-    #[arg(help = "Parent settings ID", short = 'I', long, alias = "parent-id")]
-    pub(super) parent_settings_id: String,
+    #[arg(help = "Parent path in the service (default: the service)")]
+    pub(super) parent: Option<String>,
+    #[arg(
+        help = "Parent settings ID or path",
+        short = 'I',
+        long = "parent",
+        aliases = ["parent-settings-id", "parent-id"],
+        value_name = "ID|PATH"
+    )]
+    pub(super) parent_settings_id: Option<String>,
     #[arg(help = "Model file to import", short, long, value_name = "PATH")]
     pub(super) model: PathBuf,
     #[arg(
@@ -2740,17 +2748,9 @@ pub(super) struct UiArgs {
 
 impl UiArgs {
     pub(super) fn path(&self) -> Option<String> {
-        match self.target.as_slice() {
-            [] => None,
-            [service, path]
-                if service == "PlayerGui"
-                    || crate::roblox::services::DEFAULT_SYNC_SERVICES
-                        .contains(&service.as_str()) =>
-            {
-                Some(format!("{service}.{path}"))
-            }
-            words => Some(words.join(" ")),
-        }
+        let known = |name: &str| name == "PlayerGui" || DEFAULT_SYNC_SERVICES.contains(&name);
+        let below = leading_service(self.target.first()?, known).is_some();
+        Some(self.target.join(if below { "." } else { " " }))
     }
 }
 
@@ -3714,23 +3714,43 @@ pub(super) struct EditorMutationArgs {
     pub(super) project: ProjectSourceArgs,
     #[command(flatten)]
     pub(super) bridge: BridgeConnectionArgs,
-    #[arg(help = "Service that owns the target", short, long)]
+    #[arg(
+        help = "Target as SERVICE PATH or SERVICE.PATH, found in the project files",
+        value_name = "TARGET",
+        num_args = 0..=2
+    )]
+    pub(super) words: Vec<String>,
+    #[arg(
+        help = "Service that owns the target",
+        short,
+        long,
+        default_value = "",
+        hide_default_value = true
+    )]
     pub(super) service: String,
-    #[arg(help = "Target settings ID", short = 'i', long, alias = "id")]
+    #[arg(
+        help = "Target settings ID or path",
+        short = 'i',
+        long,
+        alias = "id",
+        value_name = "ID|PATH"
+    )]
     pub(super) settings_id: Option<String>,
     #[arg(
-        help = "Class name of the new instance",
+        help = "Class name of the target",
         short,
         long,
         alias = "class",
-        default_value = ""
+        default_value = "",
+        hide_default_value = true
     )]
     pub(super) class_name: String,
     #[arg(
-        help = "Target path as a JSON string array",
+        help = "Path as a JSON string array, for a target that only Studio has",
         short,
         long,
-        alias = "path"
+        alias = "path",
+        default_value = "[]"
     )]
     pub(super) path_segments_json: String,
     #[arg(
@@ -3869,7 +3889,7 @@ pub(super) struct EditorRevertArgs {
 
 #[derive(Args, Default, Clone)]
 pub(super) struct BytecodeFileArgs {
-    #[arg(help = "Service name or store file")]
+    #[arg(help = "Service, SERVICE.PATH or store file")]
     pub(super) service_or_file: Option<String>,
     #[arg(
         help = "Store file instead of a service name",
@@ -3892,9 +3912,17 @@ impl BytecodeFileArgs {
 
 #[derive(Args, Clone)]
 pub(super) struct BytecodeInstanceSelectorArgs {
-    #[arg(help = "Target name or dotted path (Lobby.Door, Borders.Border[4])")]
+    #[arg(
+        help = "Target name or path (Lobby.Door, Borders.Border[4]); a name may hold dots and slashes"
+    )]
     pub(super) target: Option<String>,
-    #[arg(help = "Select by settings ID", short = 'i', long, alias = "id")]
+    #[arg(
+        help = "Select by settings ID or path",
+        short = 'i',
+        long,
+        alias = "id",
+        value_name = "ID|PATH"
+    )]
     pub(super) settings_id: Option<String>,
     #[arg(help = "Select by store index", short = 'x', long)]
     pub(super) index: Option<usize>,
@@ -3905,8 +3933,7 @@ pub(super) struct BytecodeInstanceSelectorArgs {
     #[arg(
         help = "Select by path, dotted or as a JSON string array; add --ords for duplicates",
         long = "path",
-        alias = "path-segments",
-        alias = "path-segments-json"
+        aliases = ["path-json", "path-segments", "path-segments-json"]
     )]
     pub(super) path_segments_json: Option<String>,
     #[arg(
@@ -4107,6 +4134,8 @@ pub(super) struct BytecodeSetSourceArgs {
 pub(super) struct BytecodeExplorerBatchArgs {
     #[command(flatten)]
     pub(super) input: BytecodeFileArgs,
+    #[arg(help = "Path that operations without a target of their own read (default: the service)")]
+    pub(super) target: Option<String>,
     #[arg(help = "Service that owns the store", short, long, default_value = "")]
     pub(super) service: String,
     #[arg(help = "Project root directory", long)]
@@ -4190,11 +4219,11 @@ pub(super) struct BytecodeExplorerBatchOp {
     pub(super) parent_settings_id: Option<String>,
     #[serde(
         default,
-        alias = "path",
+        alias = "pathSegments",
         alias = "path_segments",
         deserialize_with = "deserialize_batch_path"
     )]
-    pub(super) path_segments: Option<Vec<String>>,
+    pub(super) path: Option<String>,
     #[serde(default, alias = "ords", alias = "path_ordinals")]
     pub(super) path_ordinals: Vec<usize>,
     #[serde(default, alias = "props")]
@@ -4204,19 +4233,15 @@ pub(super) struct BytecodeExplorerBatchOp {
     pub(super) tag: Option<String>,
 }
 
-fn deserialize_batch_path<'de, D>(deserializer: D) -> Result<Option<Vec<String>>, D::Error>
+fn deserialize_batch_path<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
     match Option::<serde_json::Value>::deserialize(deserializer)? {
         None => Ok(None),
-        Some(serde_json::Value::String(path)) => crate::bytecode::parse_path_segments(&path)
-            .map(Some)
-            .map_err(serde::de::Error::custom),
-        Some(value @ serde_json::Value::Array(_)) => {
-            serde_json::from_value(value).map(Some).map_err(|error| {
-                serde::de::Error::custom(format!("path must contain only string segments: {error}"))
-            })
+        Some(serde_json::Value::String(path)) => Ok(Some(path)),
+        Some(serde_json::Value::Array(names)) if names.iter().all(serde_json::Value::is_string) => {
+            Ok(Some(serde_json::Value::Array(names).to_string()))
         }
         Some(_) => Err(serde::de::Error::custom(
             "path must be a string or an array of string segments",
@@ -4292,13 +4317,16 @@ pub(super) struct BytecodeAddInstanceArgs {
 
 #[derive(Args, Default)]
 pub(super) struct BytecodeParentArgs {
+    #[arg(help = "Parent path in the service (default: the service)")]
+    pub(super) parent: Option<String>,
     #[arg(help = "Parent store index", short = 'x', long)]
     pub(super) parent_index: Option<usize>,
     #[arg(
-        help = "Parent settings ID or dotted path",
+        help = "Parent settings ID or path",
         short = 'I',
-        long,
-        alias = "parent-id"
+        long = "parent",
+        aliases = ["parent-settings-id", "parent-id"],
+        value_name = "ID|PATH"
     )]
     pub(super) parent_settings_id: Option<String>,
     #[arg(help = "Parent exact name", short = 'N', long)]
@@ -4307,6 +4335,15 @@ pub(super) struct BytecodeParentArgs {
     pub(super) parent_class_name: Option<String>,
     #[arg(help = "Place at the service root", long, alias = "root")]
     pub(super) no_parent: bool,
+}
+
+impl BytecodeParentArgs {
+    /// The parent as an ID or a path, where it was given as one.
+    pub(crate) fn typed(&self) -> Option<&str> {
+        self.parent
+            .as_deref()
+            .or(self.parent_settings_id.as_deref())
+    }
 }
 
 #[derive(Parser)]

@@ -16,7 +16,7 @@ use crate::app::output::{
 };
 use crate::app::timing::{current_millis, elapsed_ms, log_timing};
 use crate::automation::{op, presence::OPENS_STUDIO};
-use crate::bytecode::{SettingsFileLock, acquire_settings_file_locks};
+use crate::bytecode::{SettingsFileLock, acquire_settings_file_locks, place_editor_target};
 use crate::cli::{
     ApplyEditorDeleteArgs, ApplyEditorPropertyArgs, EditorMutationArgs, PushEditorChangesArgs,
 };
@@ -5302,6 +5302,7 @@ pub(crate) fn apply_editor_property(mut args: ApplyEditorPropertyArgs) -> Result
         &mut args.target.project.project_root,
         &mut args.target.project.src_root,
     )?;
+    place_editor_target(&mut args.target)?;
     let mut parameters = editor_mutation_parameters(&args.target)?;
     parameters.insert("editor".to_string(), Value::Bool(true));
     parameters.insert("scope".to_string(), Value::String(args.scope.clone()));
@@ -5521,7 +5522,8 @@ fn collect_direct_editor_property_change(
     Ok(changes)
 }
 
-pub(crate) fn apply_editor_delete(args: ApplyEditorDeleteArgs) -> Result<()> {
+pub(crate) fn apply_editor_delete(mut args: ApplyEditorDeleteArgs) -> Result<()> {
+    place_editor_target(&mut args.target)?;
     let mut parameters = editor_mutation_parameters(&args.target)?;
     parameters.insert("editor".to_string(), Value::Bool(true));
     parameters.insert("yes".to_string(), Value::Bool(args.yes || global_yes()));

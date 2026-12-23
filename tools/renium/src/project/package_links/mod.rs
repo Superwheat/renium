@@ -29,7 +29,7 @@ use crate::settings::bytecode::{
     SETTINGS_BINARY_VERSION, SETTINGS_REFERENCE_SELECTOR_KEYS, SettingsBytecode,
     SettingsBytecodeInstance, encode_settings_bytecode, reindex_store_reference_indices,
 };
-use crate::settings::instance::{self as instance_api, AddInstanceSpec, InstanceSelector};
+use crate::settings::instance::{self as instance_api, AddInstanceSpec};
 use crate::settings::tree::{editor_service_root_index, settings_children_by_parent};
 use crate::snapshot::refs::remap_store_reference_ids;
 use crate::system::files::{
@@ -2617,8 +2617,7 @@ fn materialize_package_target(
             external_references,
             "Package",
         )?;
-        let removed =
-            instance_api::remove_instance(document, InstanceSelector::Index(existing), true)?;
+        let removed = instance_api::remove_instances_at_indices(document, &[existing], true)?;
         planned_removals.extend(plan_editor_source_file_removals(
             service_dir,
             &source_paths_before,

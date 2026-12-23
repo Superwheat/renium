@@ -277,7 +277,13 @@ impl<'a> Line<'a> {
             let mut arguments = self.command.get_arguments();
             arguments.any(|arg| arg.get_long() == Some(name))
         };
-        if !(long("name") && long("class-name") && long("no-parent")) {
+        let named = |argument: &OsString| {
+            let option = argument.to_string_lossy();
+            option.starts_with("-n") || option.starts_with("--name")
+        };
+        if !(long("name") && long("class-name") && long("no-parent"))
+            || self.arguments.iter().any(named)
+        {
             return None;
         }
         let bare = self.bare_words();
@@ -295,16 +301,8 @@ impl<'a> Line<'a> {
         };
         let path = without_game(&path);
         let (parent, name) = path.rsplit_once('.')?;
-        let (service, parent) = match parent.split_once('.') {
-            Some((service, parent)) => (service, Some(parent)),
-            None => (parent, None),
-        };
         let mut again = self.arguments[..=self.command_at].to_vec();
-        again.extend([service, "--name", name, "--class-name", class].map(OsString::from));
-        match parent {
-            Some(parent) => again.extend(["--parent-settings-id", parent].map(OsString::from)),
-            None => again.push("--no-parent".into()),
-        }
+        again.extend([parent, "--name", name, "--class-name", class].map(OsString::from));
         let rest = self.arguments.iter().enumerate().skip(self.command_at + 1);
         again.extend(
             rest.filter(|(at, _)| !bare.contains(at))
@@ -533,13 +531,11 @@ mod tests {
                 ],
                 &[
                     "ba",
-                    "ReplicatedStorage",
+                    "ReplicatedStorage.Remotes",
                     "--name",
                     "Buy",
                     "--class-name",
                     "RemoteEvent",
-                    "--parent-settings-id",
-                    "Remotes",
                     "--push",
                 ],
             ),
@@ -552,7 +548,6 @@ mod tests {
                     "Door",
                     "--class-name",
                     "Part",
-                    "--no-parent",
                     "-p",
                     "Anchored=true",
                 ],

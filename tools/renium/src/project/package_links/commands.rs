@@ -33,7 +33,7 @@ use crate::settings::bytecode::{
     SETTINGS_BINARY_VERSION, SETTINGS_REFERENCE_SELECTOR_KEYS, SettingsBytecode,
     SettingsBytecodeInstance, encode_settings_bytecode,
 };
-use crate::settings::instance::{self as instance_api, InstanceSelector};
+use crate::settings::instance as instance_api;
 use crate::settings::tree::{editor_service_root_index, settings_children_by_parent};
 use crate::system::files::{
     absolutize_under, ensure_existing_ancestor_inside, exact_path_key, fnv1a_hex, path_key,
@@ -3189,8 +3189,7 @@ fn plan_delete_link_target_instance(
         &prepared.document_service,
         &prepared.storage.source_root,
     );
-    let removed =
-        instance_api::remove_instance(document, InstanceSelector::Index(prepared.index), true)?;
+    let removed = instance_api::remove_instances_at_indices(document, &[prepared.index], true)?;
     let source_removals = plan_editor_source_file_removals(
         &prepared.storage.source_root,
         &source_paths_before,

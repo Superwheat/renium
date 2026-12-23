@@ -40,6 +40,11 @@ impl Refusals {
         }
     }
 
+    /// Whether `check` names no more reasons than are held.
+    pub(crate) fn is_full(&self) -> bool {
+        self.0.len() >= LISTED
+    }
+
     pub(crate) fn check(mut self) -> Result<()> {
         if self.0.is_empty() {
             return Ok(());

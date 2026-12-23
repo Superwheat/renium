@@ -328,6 +328,8 @@ export class PackageSyncController<TConfig extends PackageSyncControllerConfig> 
           const command = runCfg.cliPath;
           ensureFileExists(command);
           const args = [
+            "--output-mode",
+            "json",
             "sync-wally-packages",
             "-r",
             runCfg.projectRoot,
