@@ -18,6 +18,14 @@ Do what was asked and nothing more. See each asked thing work once, then stop: o
 
 "No errors" proves nothing else, and errors come with every reply. After a fix repeat only what failed. When the check itself breaks, change the method. Then read the request again line by line and answer in under 100 words: what works, what the user must do (Ctrl+S if a reply says unsaved), what you could not check. No test list, no closing question.
 
+## Measured numbers
+
+Use these instead of working them out or testing them; change them only where the game does.
+
+- Default character: 5.4 studs tall, 16 studs a second, jumps 7 up. Jumping from the very edge it clears 13 studs of gap to a platform 10 lower, 11 at the same height, 10 at 3 higher, 9 at 6 higher. Normal play leaves 2 studs of that unused.
+- Held Tool, default `Grip`: the Handle is 1.5 right, 0.7 up and 1.9 in front of HumanoidRootPart, its -Z points forward and its +Y up.
+- Screens in landscape: small phones 705x338 and 666x374, tablet 1179x818. The top 58 px are Roblox's bar; a ScreenGui starts below it unless `IgnoreGuiInset` is on. With touch the jump button takes 70x70 px, 25 from the right and 20 from the bottom (tablet 120x120, 50 and 90), and the thumbstick the lower left 40%.
+
 ## Calling rbx
 
 - `args` for one command, `steps` for several; `place`, `cwd` and `outputMode` once per call. A step that cannot run or a failed read stops only what builds on it; after a failed change only reads run.
