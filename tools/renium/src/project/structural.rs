@@ -5,7 +5,6 @@ use std::time::Instant;
 
 use ahash::AHashMap;
 use anyhow::{Context, Result, bail};
-use rayon::prelude::*;
 use serde_json::{Map, Value, json};
 
 use crate::app::timing::log_timing;
@@ -396,80 +395,29 @@ fn source_root_for_stores(source_file: &Path, target_file: &Path) -> Result<Path
 }
 
 /// The documents of a move between services by service: `source` and
-/// `target` as given, each other store that may refer to a moved instance
-/// read by its instances, with what writes it, and any other by its
-/// instances alone. `names` are the strings a reference to a moved instance
-/// holds.
+/// `target` as given, and each other store read by its instances, with what
+/// writes it. `names` are the strings a reference to a moved instance holds.
 fn load_move_reference_documents(
     files: &BTreeMap<String, PathBuf>,
     (source_service, source): (&str, SettingsBytecode),
     (target_service, target): (&str, SettingsBytecode),
-    moved_indices: &HashSet<usize>,
-    old_paths: &HashMap<usize, crate::editor::types::EditorInstancePath>,
     names: &HashSet<String>,
 ) -> Result<(
     BTreeMap<String, SettingsBytecode>,
     BTreeMap<String, RetainedPropertyColumns>,
 )> {
-    let structures = files
-        .par_iter()
-        .filter(|(service, _)| {
-            service.as_str() != source_service && service.as_str() != target_service
-        })
-        .map(|(service, path)| {
-            SettingsBytecode::read_structure_file(path).map(|document| (service.clone(), document))
-        })
-        .collect::<Result<Vec<_>>>()?;
-    let mut documents = structures.into_iter().collect::<BTreeMap<_, _>>();
-    documents.insert(source_service.to_string(), source);
-    documents.insert(target_service.to_string(), target);
-
-    let moved_ids = moved_indices
-        .iter()
-        .map(|index| {
-            documents[source_service].instances[*index]
-                .settings_id
-                .clone()
-        })
-        .collect::<HashSet<_>>();
-    let mut moved_id_counts = moved_ids
-        .iter()
-        .map(|id| (id.clone(), 0usize))
-        .collect::<HashMap<_, _>>();
-    for document in documents.values() {
-        for instance in &document.instances {
-            if let Some(count) = moved_id_counts.get_mut(&instance.settings_id) {
-                *count += 1;
-            }
-        }
-    }
-    let mut needles = moved_indices
-        .iter()
-        .filter_map(|index| old_paths.get(index))
-        .map(|path| path.path_segments.clone())
-        .collect::<Vec<_>>();
-    for (settings_id, count) in moved_id_counts {
-        if count != 1 {
-            continue;
-        }
-        needles.push(vec![settings_id.clone()]);
-        if let Some(debug_id) = settings_id.strip_prefix("debug:") {
-            needles.push(vec![debug_id.to_string()]);
-        }
-    }
-    needles.sort();
-    needles.dedup();
-
+    let others = files.iter().filter(|(service, _)| {
+        service.as_str() != source_service && service.as_str() != target_service
+    });
+    let read = read_referring_stores(others.map(|(_, path)| path), names, &[])?;
+    let mut documents = BTreeMap::from([
+        (source_service.to_string(), source),
+        (target_service.to_string(), target),
+    ]);
     let mut stores = BTreeMap::new();
-    for (service, path) in files {
-        if service.as_str() == source_service || service.as_str() == target_service {
-            continue;
-        }
-        let read = read_referring_stores(std::iter::once(path), names, &needles)?;
-        if let Some(store) = read.into_values().next() {
-            documents.insert(service.clone(), store.document);
-            stores.insert(service.clone(), store.stored);
-        }
+    for (service, store) in read {
+        documents.insert(service.clone(), store.document);
+        stores.insert(service, store.stored);
     }
     Ok((documents, stores))
 }
@@ -509,13 +457,14 @@ pub(crate) fn move_instances_between_service_stores(
     let (mut source_before, mut source_stored) = source_before?;
     let (mut target_before, mut target_stored) = target_before?;
     let mut source_indices = Vec::with_capacity(settings_ids.len());
+    let mut rows = HashMap::with_capacity(source_before.instances.len());
+    for (row, instance) in source_before.instances.iter().enumerate() {
+        rows.entry(instance.settings_id.as_str()).or_insert(row);
+    }
     for id in settings_ids {
-        let mut instances = source_before.instances.iter();
-        let index = instances
-            .position(|instance| instance.settings_id == *id)
-            .with_context(|| {
-                format!("Source service '{source_service}' has no instance id '{id}'")
-            })?;
+        let index = *rows.get(id.as_str()).with_context(|| {
+            format!("Source service '{source_service}' has no instance id '{id}'")
+        })?;
         if source_before.instances[index].parent_index.is_none() {
             bail!("Service roots cannot be moved");
         }
@@ -571,8 +520,6 @@ pub(crate) fn move_instances_between_service_stores(
         &files,
         (source_service, source_before.clone()),
         (target_service, target_before),
-        &moved_indices,
-        &old_paths,
         &names,
     )?;
     log_timing("cross-service move load", load_started);

@@ -344,6 +344,18 @@ fn inspect_reads_properties_attributes_sources_and_references() {
         fx.both(&["in", "Workspace", "-x", "0", "-F", "brief,hpl", "-r", &root]),
         json!({"c": "Workspace", "cc": 4, "hpl": false, "id": "ws", "n": "Workspace", "path": "Workspace"})
     );
+    let store = fx.store_arg("Workspace");
+    for (path, value) in [
+        ("Lobby.Door.Anchored", json!(true)),
+        ("Lobby.Door.Size.Y", json!(8.0)),
+        ("Lobby.Door.Owner", json!("Ada")),
+    ] {
+        assert_eq!(fx.both(&["bg", &store, path]), value, "{path}");
+    }
+    assert_eq!(
+        fx.text(&["br", "-f", &store, "Lobby.Door.Anchored"]).err(),
+        "Lobby.Door.Anchored is no instance but a property of the Part: `rbx bg Workspace.Lobby.Door Anchored` reads it, `rbx bs Workspace.Lobby.Door Anchored=VALUE` sets it"
+    );
 }
 
 fn set_result(property: &str) -> Value {
@@ -825,6 +837,17 @@ fn set_property_where_writes_every_match_or_none() {
         fx.read_store("Workspace").instances[4].properties["Transparency"],
         json!(0.2)
     );
+    let read_as = |given: &[&str]| {
+        let line = [&["bs", "-f", &store, "Door", "-p"], given].concat();
+        fx.text(&line).ok()["attributeTypes"].clone()
+    };
+    assert_eq!(
+        read_as(&[
+            "@Id=007", "-p", "@Level=3", "-p", "@On=true", "-p", "@By=Ada"
+        ]),
+        json!({"Id": "string", "Level": "number", "On": "boolean"})
+    );
+    assert_eq!(read_as(&["@Level=4"]), Value::Null);
 }
 
 fn project_node(id: &str, name: &str, class: &str, child_count: usize) -> Value {
@@ -1278,6 +1301,8 @@ fn set_property_stores_a_value_in_the_property_type_or_refuses_it() {
         ("Door", r#"@Count={"String":"six"}"#, "@Count=six"),
         ("Door", "@Count=7", r#"@Count="7""#),
         ("Door", r#"@Zip="5""#, "@Zip=\"5\""),
+        ("Door", "@Code=007", r#"@Code="007""#),
+        ("Door", "@Phone=+49123", r#"@Phone="+49123""#),
         ("Door", "@Tint=#ff8800", "@Tint=#ff8800"),
         ("Door", "@Area={.5,0},{1,-8}", "@Area={.5,0},{1,-8}"),
         (
@@ -1515,6 +1540,17 @@ fn set_property_edits_the_service_root_and_references() {
     assert_eq!(
         fx.both(&["bg", "-f", &store, "-p", "Gravity"]),
         json!(100.0)
+    );
+    let mut lighting = settings_instance("lt", "Lighting", "Lighting", None);
+    let style = json!({"_type": "EnumItem", "name": "Soft"});
+    lighting.properties.insert("LightingStyle".into(), style);
+    fx.write_store("Lighting", &settings_document(vec![lighting]));
+    let lighting = fx.store_arg("Lighting");
+    let refused = fx.text(&["bs", "-f", &lighting, "-p", "Technology=Voxel"]);
+    let refused = refused.err();
+    assert!(
+        refused.contains("`rbx bs Lighting LightingStyle=Realistic`"),
+        "{refused}"
     );
     let set_value =
         |value: &str| fx.text(&["bs", "-f", &store, "Target", "-p", "Value", "-j", value]);

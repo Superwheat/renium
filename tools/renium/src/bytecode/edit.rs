@@ -35,6 +35,7 @@ use crate::editor::paths::{
     build_editor_instance_paths_for_indices, build_editor_source_paths_by_index,
     name_without_file_ending, script_file_names,
 };
+use crate::editor::review::plugin_cannot_write_property;
 use crate::editor::sync::is_lua_source_class;
 use crate::editor::types::EditorInstancePath;
 use crate::project::package_links::{
@@ -79,14 +80,14 @@ fn ensure_creatable_class(class_name: &str) -> Result<()> {
 }
 
 /// The values `rbx bs` would leave on a new instance of the class that is
-/// given these. A value or a name the class does not take is left out and told
-/// in `refused`.
+/// given these, without a script's source. A value or a name the class does
+/// not take is left out and told in `refused`.
 fn assign_to_new_instance(
     class_name: &str,
     properties: Map<String, Value>,
     attributes: Map<String, Value>,
     refused: &mut Vec<anyhow::Error>,
-) -> Result<(Map<String, Value>, Map<String, Value>)> {
+) -> Result<NewInstanceValues> {
     let class = class_name.to_string();
     let parent = SettingsBytecodeInstance::new(String::new(), String::new(), String::new(), None);
     let instance = SettingsBytecodeInstance::new(String::new(), class.clone(), class, Some(0));
@@ -106,6 +107,7 @@ fn assign_to_new_instance(
     let given = (properties.into_iter())
         .map(|given| (given, PropertyScope::Auto))
         .chain((attributes.into_iter()).map(|given| (given, PropertyScope::Attribute)));
+    let mut attribute_types = Map::new();
     for ((name, value), scope) in given {
         match assign(&mut document, &[1], &name, value, scope) {
             Ok(Assigned::Moved { .. }) => {}
@@ -113,13 +115,22 @@ fn assign_to_new_instance(
                 stored,
                 value,
                 scope,
+                guessed,
                 ..
-            }) => instance_api::set_instance_property(&mut document, 1, &stored, value, scope)?,
+            }) => {
+                attribute_types.extend(guessed.map(|kind| (stored.clone(), json!(kind))));
+                instance_api::set_instance_property(&mut document, 1, &stored, value, scope)?;
+            }
             Err(error) => refused.push(error),
         }
     }
     let instance = document.instances.remove(1);
-    Ok((instance.properties, instance.attributes))
+    Ok(NewInstanceValues {
+        properties: instance.properties,
+        attributes: instance.attributes,
+        attribute_types,
+        given_source: None,
+    })
 }
 
 /// The CFrame property that saves the part of it `name` names, which Studio
@@ -583,7 +594,25 @@ pub(crate) fn push_stored_instance_reading(
         }
         result["studio"] = studio;
     }
+    note_unread(result, &document.instances[index].class_name, properties);
     Ok(())
+}
+
+/// Names under `unverified` the pushed properties that no plugin can read,
+/// where the push wrote none: nothing says that Studio has their values.
+pub(crate) fn note_unread(result: &mut Value, class_name: &str, properties: &[String]) {
+    if result["push"].get("savedFieldsApplied").is_some() {
+        return;
+    }
+    let Ok(database) = rbx_reflection_database::get() else {
+        return;
+    };
+    let unread = (properties.iter())
+        .filter(|name| plugin_cannot_write_property(database, class_name, name))
+        .collect::<Vec<_>>();
+    if !unread.is_empty() {
+        result["unverified"] = json!(unread);
+    }
 }
 
 /// Studio has the other files an edit changed once its renames and moves are
@@ -1115,6 +1144,8 @@ pub(super) fn store_index_at_segments<'a>(
 pub(crate) struct NewInstanceValues {
     pub(crate) properties: Map<String, Value>,
     pub(crate) attributes: Map<String, Value>,
+    /// The types of the attributes whose text could mean another.
+    pub(crate) attribute_types: Map<String, Value>,
     pub(crate) given_source: Option<String>,
 }
 
@@ -1133,28 +1164,16 @@ pub(crate) fn prepare_new_instance_values(
         bail!("PackageLink instances can only be created by Roblox package workflows");
     }
     ensure_creatable_class(class_name)?;
-    let (mut properties, attributes) =
-        assign_to_new_instance(class_name, properties, attributes, refused)?;
-    let given_source = if is_lua_source_class(class_name) {
-        match properties.get("Source") {
-            Some(Value::String(source)) => Some(source.clone()),
+    let mut values = assign_to_new_instance(class_name, properties, attributes, refused)?;
+    if is_lua_source_class(class_name) {
+        let marker = Value::String(EXTERNAL_SOURCE_MARKER.to_string());
+        values.given_source = match values.properties.insert("Source".to_string(), marker) {
+            Some(Value::String(source)) => Some(source),
             Some(_) => bail!("Source must be a string"),
             None => None,
-        }
-    } else {
-        None
-    };
-    if is_lua_source_class(class_name) {
-        properties.insert(
-            "Source".to_string(),
-            Value::String(EXTERNAL_SOURCE_MARKER.to_string()),
-        );
+        };
     }
-    Ok(NewInstanceValues {
-        properties,
-        attributes,
-        given_source,
-    })
+    Ok(values)
 }
 
 fn add_store_instance(_lock: SettingsFileLock, request: StoreInstanceRequest) -> Result<Value> {
@@ -1207,6 +1226,7 @@ fn add_store_instance(_lock: SettingsFileLock, request: StoreInstanceRequest) ->
     let NewInstanceValues {
         mut properties,
         attributes,
+        attribute_types,
         given_source,
     } = prepare_new_instance_values(&class_name, properties, attributes, &mut refused)?;
     let mut referenced = ReferencedStores::default();
@@ -1317,6 +1337,9 @@ fn add_store_instance(_lock: SettingsFileLock, request: StoreInstanceRequest) ->
         result["adoptedSource"] = json!(adopted);
     }
     crate::app::output::drop_empty(&mut result, &["createdFolders", "sourceWrites"]);
+    if !attribute_types.is_empty() {
+        result["attributeTypes"] = Value::Object(attribute_types);
+    }
     note_settled(&mut result, told);
     rayon::spawn(move || drop((document, stored, sources_before)));
     Ok(result)
@@ -2391,7 +2414,7 @@ pub(crate) fn bytecode_remove_instance(mut args: BytecodeRemoveInstanceArgs) -> 
     );
     let mut targets = more_targets
         .iter()
-        .map(|path| Target::path(path))
+        .map(|target| Target::id(target))
         .collect::<Vec<_>>();
     let selected = Target::of(&args.selector)?;
     if selected.is_given() && !targets.is_empty() {
