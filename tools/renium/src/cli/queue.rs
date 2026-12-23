@@ -10,7 +10,10 @@ use crate::studio::automation::{check_luau, check_play, check_wait};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum StepKind {
+    /// Looks something up. Nothing builds on it.
     Read,
+    /// Judges files, which later pushes build on.
+    Check,
     Look,
     /// Acts in Studio or in a running Play.
     Session,
@@ -23,6 +26,11 @@ pub(crate) enum StepKind {
 }
 
 impl StepKind {
+    /// Whether it leaves a running Play alone and changes nothing.
+    pub(crate) fn reads(self) -> bool {
+        matches!(self, Self::Read | Self::Check)
+    }
+
     /// Whether later pushes and Play starts build on it.
     pub(crate) fn writes(self) -> bool {
         matches!(self, Self::Edit | Self::Push)
@@ -87,12 +95,13 @@ fn play_kind(play: &StartStopPlayArgs) -> StepKind {
 }
 
 /// What a command leaves behind when nothing on its line says otherwise.
-pub(super) fn usual_kind(command: &str) -> StepKind {
-    use StepKind::{Edit, Look, Push, Read, Session, Start};
+pub(crate) fn usual_kind(command: &str) -> StepKind {
+    use StepKind::{Check, Edit, Look, Push, Read, Session, Start};
 
     match command {
-        "help" | "ck" | "ss" | "sg" | "sr" | "f" | "tr" | "in" | "bg" | "bb" | "q" | "v" | "xp"
-        | "pv" | "docs" | "ui" | "cs" | "as" | "js" | "lst" | "status" | "lks" | "dr" => Read,
+        "help" | "ss" | "sg" | "sr" | "f" | "tr" | "in" | "bg" | "bb" | "q" | "v" | "xp"
+        | "docs" | "ui" | "cs" | "as" | "js" | "lst" | "status" | "lks" | "dr" => Read,
+        "ck" | "pv" => Check,
         "l" | "lc" | "wait" | "sc" | "co" | "rf" | "perf" => Look,
         "inp" | "pr" | "ty" | "go" | "rs" | "re" | "pf" | "dev" | "audio" | "fps" | "gfx"
         | "net" | "so" => Session,
@@ -126,6 +135,8 @@ pub(crate) fn step_kind(args: &[String]) -> StepKind {
         Commands::Test(test) => return play_kind(&test.into_play_args()),
         Commands::Input(input) if commands::input_only_waits(&input) => return StepKind::Look,
         Commands::ScriptEdit(edit) => return if edit.stays_local() { Edit } else { Push },
+        Commands::PushEditorChanges(push) if push.verify => return StepKind::Check,
+        Commands::ComparePlace(cmp) if !cmp.copy => return StepKind::Check,
         Commands::External(plugin) => {
             let name = plugin.first().and_then(|name| name.to_str());
             return if name.is_some_and(crate::plugins::is_installed) {
@@ -146,8 +157,6 @@ pub(crate) fn step_kind(args: &[String]) -> StepKind {
         Commands::StudioFps(args) => args.action == crate::studio::fps::Action::Status,
         Commands::RenderQuality(args) => args.action == "show",
         Commands::NetworkSimulation(args) => matches!(args.action.as_str(), "show" | "presets"),
-        Commands::PushEditorChanges(push) => push.verify,
-        Commands::ComparePlace(cmp) => !cmp.copy,
         Commands::OpenCloud(cloud) => cloud.reads_only(),
         Commands::StudioReopen(args) => args.check,
         Commands::Daemon(args) => {

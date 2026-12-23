@@ -104,6 +104,15 @@ pub(crate) fn commands_entering_a_project() -> clap::Command {
     entering(command())
 }
 
+/// The command a daemon operation serves, as it is typed.
+pub(crate) fn command_of(operation: &str) -> String {
+    let command = commands();
+    let served = command.find_subcommand(operation);
+    served
+        .map_or(operation, |command| command.get_name())
+        .to_owned()
+}
+
 pub(crate) fn command() -> clap::Command {
     let mut command = Cli::command().mut_subcommands(|cmd| {
         if cmd
@@ -1052,7 +1061,7 @@ pub(crate) fn run_help(args: HelpArgs) -> anyhow::Result<()> {
 #[derive(Clone, clap::Args)]
 pub(super) struct BridgeConnectionArgs {
     #[arg(
-        help = "Seconds to wait for the open place to connect (a Studio that is starting gets 120 anyway, a place that is not open is an error at once). More than 8 also waits for a turn: while Studio is busy with another request, and before `play -s`, `test` and Edit changes until the Play running there has ended",
+        help = "Seconds to wait for the open place to connect (a Studio that is starting gets 120 anyway, a place that is not open is an error at once). More than 8 also waits for a turn: while Studio is busy with another request, for `status` until a Studio that hangs answers, and before `play -s`, `test` and Edit changes until the Play running there has ended",
         short,
         long,
         default_value_t = crate::automation::presence::DEFAULT_WAIT_SECONDS

@@ -3400,7 +3400,8 @@ fn daemon_status_values(name: Option<&str>) -> Result<Vec<Value>> {
             continue;
         }
         let alive = daemon.is_running();
-        let endpoint = daemon_endpoint(&daemon).ok();
+        // Another daemon may have taken the port of one that ended.
+        let endpoint = daemon_endpoint(&daemon).ok().filter(|_| alive);
         let activity = endpoint.and_then(|address| {
             crate::automation::client::daemon_activity(address, Duration::from_millis(250))
         });
@@ -3442,15 +3443,17 @@ fn stop_recorded_daemon(
         fs::remove_file(path)?;
         return Ok(format!("Removed stale daemon discovery {}", path.display()));
     }
+    let mut cut_off = String::new();
     if !force {
-        let endpoint = daemon_endpoint(daemon).with_context(|| {
-            format!("Daemon '{name}' has no valid control endpoint; use --force to stop it")
+        let activity = daemon_endpoint(daemon).ok().and_then(|endpoint| {
+            crate::automation::client::daemon_activity(endpoint, Duration::from_millis(250))
+        });
+        let activity = activity.with_context(|| {
+            format!("Daemon '{name}' does not answer; `rbx dm stop {name} --force` ends it")
         })?;
-        if !crate::automation::client::daemon_endpoint_available(
-            endpoint,
-            Duration::from_millis(250),
-        ) {
-            bail!("Daemon '{name}' is not responding; use --force to stop it");
+        if let Some(active) = activity["active"].as_array().filter(|a| !a.is_empty()) {
+            let serving = crate::automation::client::serving(active);
+            cut_off = format!(" and cut off {serving}, which may be half done");
         }
     }
     terminate_recorded_daemon(daemon.pid)?;
@@ -3466,7 +3469,7 @@ fn stop_recorded_daemon(
     if path.exists() {
         fs::remove_file(path)?;
     }
-    Ok(format!("Stopped daemon '{name}'"))
+    Ok(format!("Stopped daemon '{name}'{cut_off}"))
 }
 
 #[cfg(test)]

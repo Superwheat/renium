@@ -1287,6 +1287,18 @@ pub(crate) fn daemon_control_request(
 fn daemon_control_request_inner(
     operation: u16,
     project_root: Option<&Path>,
+    parameters: Value,
+    approved: bool,
+    required: bool,
+) -> Result<Option<Value>> {
+    let started = Instant::now();
+    ask_daemon(operation, project_root, parameters, approved, required)
+        .map_err(|error| crate::automation::client::unanswered(operation, started.elapsed(), error))
+}
+
+fn ask_daemon(
+    operation: u16,
+    project_root: Option<&Path>,
     mut parameters: Value,
     approved: bool,
     required: bool,
@@ -1459,37 +1471,12 @@ fn daemon_control_request_inner(
         presence::wait_for_play_to_end(project_root, bridge_wait_seconds)?;
     }
     let requires_review = opcode.requires_review(&parameters, approved);
-    // A response deadline that passes is reported as the daemon being busy
-    // with the operation it is serving, not as a socket error.
-    let started = Instant::now();
-    let busy = |error: anyhow::Error| {
-        if crate::automation::client::is_response_timeout(&error) {
-            crate::automation::client::daemon_busy_error(
-                &format!("rbx {}", opcode.name),
-                started.elapsed(),
-            )
-        } else if error.chain().any(|cause| {
-            cause.downcast_ref::<std::io::Error>().is_some_and(|error| {
-                matches!(
-                    error.kind(),
-                    std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted
-                )
-            })
-        }) {
-            anyhow::anyhow!(
-                "The Renium daemon closed the connection before answering `rbx {}` (it restarted or crashed mid-request); run the command again, and `rbx report` collects the crash log",
-                opcode.name
-            )
-        } else {
-            error
-        }
-    };
     let response = send_operation_requests(
         operation,
         context_id,
         parameters,
         requires_review,
-        |request| send_request(&request).map_err(busy),
+        |request| send_request(&request),
     )?;
     if response.ok == 0 {
         let error = response

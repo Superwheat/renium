@@ -189,9 +189,13 @@ impl Line {
     }
 
     pub(super) fn shown(&self) -> String {
-        let words = self.args.iter().map(|word| quoted(word));
-        cut(&words.collect::<Vec<_>>().join(" "), 90)
+        shown(&self.args)
     }
+}
+
+pub(super) fn shown(args: &[String]) -> String {
+    let words = args.iter().map(|word| quoted(word));
+    cut(&words.collect::<Vec<_>>().join(" "), 90)
 }
 
 pub(super) fn cut(text: &str, longest: usize) -> String {
