@@ -1,3 +1,4 @@
+use std::cell::{OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -950,6 +951,80 @@ impl EditorSourceMapWalk<'_> {
 pub(crate) type EditorPathSegments = Vec<Option<Vec<String>>>;
 pub(crate) type EditorPathOrdinals = Vec<Option<Vec<usize>>>;
 
+/// The paths of a store's instances, each worked out when it is asked for.
+#[derive(Default)]
+pub(crate) struct StorePaths {
+    children: OnceCell<Vec<Vec<usize>>>,
+    /// Which of its siblings with one name an instance is, and whether it has
+    /// any, for all children of a parent once one of them was asked for.
+    numbers: RefCell<HashMap<usize, (usize, bool)>>,
+}
+
+impl StorePaths {
+    pub(crate) fn children(&self, document: &SettingsBytecode) -> &[Vec<usize>] {
+        self.children
+            .get_or_init(|| settings_children_by_parent(document))
+    }
+
+    fn number(&self, document: &SettingsBytecode, index: usize) -> (usize, bool) {
+        let Some(parent) = document.instances[index].parent_index else {
+            return (1, false);
+        };
+        let mut numbers = self.numbers.borrow_mut();
+        if let Some(number) = numbers.get(&index) {
+            return *number;
+        }
+        let siblings = &self.children(document)[parent];
+        let mut counts = AHashMap::<&str, usize>::new();
+        let ordinals = siblings.iter().map(|sibling| {
+            let count = counts.entry(&document.instances[*sibling].name);
+            *count.and_modify(|count| *count += 1).or_insert(1)
+        });
+        let ordinals = ordinals.collect::<Vec<_>>();
+        numbers.extend(siblings.iter().zip(ordinals).map(|(sibling, ordinal)| {
+            let shared = counts[document.instances[*sibling].name.as_str()] > 1;
+            (*sibling, (ordinal, shared))
+        }));
+        numbers[&index]
+    }
+
+    /// The instances from the service down to the one at `index`.
+    fn line(document: &SettingsBytecode, index: usize) -> Vec<usize> {
+        let above = |index: &usize| document.instances[*index].parent_index;
+        let mut line = std::iter::successors(Some(index), above).collect::<Vec<_>>();
+        line.reverse();
+        line
+    }
+
+    pub(crate) fn of(&self, document: &SettingsBytecode, index: usize) -> EditorInstancePath {
+        let line = Self::line(document, index);
+        EditorInstancePath {
+            path_segments: (line.iter())
+                .map(|index| document.instances[*index].name.clone())
+                .collect(),
+            path_ordinals: (line.iter())
+                .map(|index| self.number(document, *index).0)
+                .collect(),
+        }
+    }
+
+    /// The names of a path, each with its number where siblings share it, so
+    /// that the path leads to this instance alone.
+    pub(crate) fn names<'a>(
+        &self,
+        document: &'a SettingsBytecode,
+        index: usize,
+    ) -> Vec<(&'a str, Option<usize>)> {
+        let line = Self::line(document, index).into_iter();
+        line.map(|index| {
+            let (ordinal, shared) = self.number(document, index);
+            let name = document.instances[index].name.as_str();
+            (name, shared.then_some(ordinal))
+        })
+        .collect()
+    }
+}
+
 pub(crate) fn build_editor_instance_path_parts(
     document: &SettingsBytecode,
     service: &str,
@@ -967,6 +1042,19 @@ pub(crate) fn build_editor_instance_path_parts(
         }
     }
     (segments, ordinals)
+}
+
+/// The path at an index of what `build_editor_instance_path_parts` gives.
+pub(crate) fn path_of_parts(
+    segments: &[Option<Vec<String>>],
+    ordinals: &[Option<Vec<usize>>],
+) -> impl Fn(usize) -> Option<EditorInstancePath> {
+    |index| {
+        Some(EditorInstancePath {
+            path_segments: segments.get(index)?.clone()?,
+            path_ordinals: ordinals.get(index)?.clone()?,
+        })
+    }
 }
 
 pub(crate) fn build_editor_instance_paths(

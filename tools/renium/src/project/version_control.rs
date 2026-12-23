@@ -13,7 +13,9 @@ use crate::app::output::{JsonParts, print_json_output, visible};
 use crate::bytecode::edit::next_editor_settings_id_fast;
 use crate::bytecode::stabilize_reference_output;
 use crate::cli::args::{VcInitArgs, VcMergeArgs, VcTextconvArgs, ViewArgs};
-use crate::editor::paths::{build_editor_instance_path_parts, build_editor_source_paths_by_index};
+use crate::editor::paths::{
+    build_editor_instance_path_parts, build_editor_source_paths_by_index, path_of_parts,
+};
 use crate::editor::sync::is_lua_source_class;
 use crate::project::package_links::RENIUM_DIR_GITIGNORE;
 use crate::rbx::model::read_settings_model_document;
@@ -451,8 +453,7 @@ impl TextLayout {
         let stabilize = |record: &mut Map<String, Value>| {
             stabilize_reference_output(
                 document,
-                &self.path_segments_by_index,
-                &self.path_ordinals_by_index,
+                path_of_parts(&self.path_segments_by_index, &self.path_ordinals_by_index),
                 &self.canonical_settings_ids_by_index,
                 record,
             )
@@ -746,8 +747,7 @@ impl ViewTree {
         let stabilized = |mut record: Map<String, Value>| {
             stabilize_reference_output(
                 document,
-                &self.path_segments_by_index,
-                &self.path_ordinals_by_index,
+                path_of_parts(&self.path_segments_by_index, &self.path_ordinals_by_index),
                 &self.canonical_settings_ids_by_index,
                 &mut record,
             );

@@ -1655,7 +1655,7 @@ mod tests {
             missing
                 .error
                 .as_deref()
-                .is_some_and(|error| error.starts_with("Failed to resolve")),
+                .is_some_and(|error| error.starts_with("No script at src/C.luau: ")),
             "{:?}",
             missing.error
         );

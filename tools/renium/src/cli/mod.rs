@@ -1182,7 +1182,9 @@ pub(super) struct FindArgs {
         help = "Group matches by property or @attribute and count each value"
     )]
     pub(super) count_by: Option<String>,
-    #[arg(help = "Service to search (several as A,B), or what to find in every saved service")]
+    #[arg(
+        help = "Service or path to search below (several services as A,B), or what to find in every saved service"
+    )]
     pub(super) query_or_service: Option<String>,
     #[arg(
         help = "What to find, written as for --where; beside --where, or a path beside another filter, the subtree to search"
@@ -1271,7 +1273,9 @@ pub(super) struct FindArgs {
 
 #[derive(Default, Parser)]
 pub(super) struct HighLevelTargetArgs {
-    #[arg(help = "Service, or SERVICE.PATH; the target when the service is given with --service")]
+    #[arg(
+        help = "Service, SERVICE.PATH, the end of a path or a name; the target when the service is given with --service"
+    )]
     pub(super) service_or_target: Option<String>,
     #[arg(help = "Service that owns the target", short, long)]
     pub(super) service: Option<String>,
@@ -1291,6 +1295,12 @@ pub(crate) const INSPECT_DEFAULT_FIELDS: &str = "brief,ords";
 pub(super) struct TreeArgs {
     #[command(flatten)]
     pub(super) target: HighLevelTargetArgs,
+    #[arg(
+        help = "More targets, each printed after the other",
+        value_name = "TARGET",
+        num_args = 0..
+    )]
+    pub(super) more_targets: Vec<String>,
     #[command(flatten)]
     pub(super) project: ProjectSourceArgs,
     #[arg(help = "Levels of children to include", long, default_value_t = 1)]
@@ -1321,7 +1331,7 @@ pub(crate) struct InspectArgs {
     #[command(flatten)]
     pub(super) target: HighLevelTargetArgs,
     #[arg(
-        help = "More targets in the same service (names or dotted paths); several print one array",
+        help = "More targets, each printed after the other",
         value_name = "TARGET",
         num_args = 0..
     )]
@@ -1878,7 +1888,10 @@ pub(super) struct ScriptSearchArgs {
         value_parser = SearchText
     )]
     pub(super) keyword: String,
-    #[arg(help = "More keywords", value_name = "KEYWORD")]
+    #[arg(
+        help = "More keywords; words in one argument are keywords each",
+        value_name = "KEYWORD"
+    )]
     pub(super) more_keywords: Vec<String>,
     #[arg(help = "Maximum scripts", short, long, default_value_t = 25)]
     pub(super) limit: usize,
@@ -1914,13 +1927,13 @@ pub(super) struct ScriptGrepArgs {
         help = "Print the lines that require this module, given by its name, file or instance path, however the script writes the path",
         long,
         value_name = "MODULE",
-        conflicts_with_all = ["query", "texts", "count", "functions", "body", "only_matching", "regex", "offset", "context", "before_context", "after_context"]
+        conflicts_with_all = ["query", "texts", "count", "functions", "body", "only_matching", "regex", "word", "offset", "context", "before_context", "after_context"]
     )]
     pub(super) requires: Option<String>,
     #[arg(
         help = "List the modules no script requires, and the scripts that require what a variable holds",
         long,
-        conflicts_with_all = ["query", "texts", "requires", "count", "functions", "body", "only_matching", "regex", "offset", "context", "before_context", "after_context"]
+        conflicts_with_all = ["query", "texts", "requires", "count", "functions", "body", "only_matching", "regex", "word", "offset", "context", "before_context", "after_context"]
     )]
     pub(super) unrequired: bool,
     #[arg(
@@ -1948,7 +1961,14 @@ pub(super) struct ScriptGrepArgs {
     )]
     pub(super) regex: bool,
     #[arg(
-        help = "Search only this script file or folder: a path under the project, the name of a script or folder (DataHandler, Ui), an instance path (ReplicatedStorage.Shared) or a file pattern ('*.server.luau'); repeat for several",
+        help = "Match whole words only: `-w spend` finds spend and not suspend",
+        short = 'w',
+        long = "word-regexp",
+        alias = "word"
+    )]
+    pub(super) word: bool,
+    #[arg(
+        help = "Search only this script file or folder: a path under the project, the name of a script or folder (DataHandler, Ui), an instance path (ReplicatedStorage.Shared), a part of a script (DataHandler:Save, DataHandler:20-90) or a file pattern ('*.server.luau'); several as A,B or repeated",
         long = "in",
         aliases = ["include", "path"],
         value_name = "PATH"
@@ -2028,7 +2048,7 @@ pub(super) struct ScriptGrepArgs {
 #[derive(Parser)]
 pub(super) struct ScriptReadArgs {
     #[arg(
-        help = "Script file, instance path (ServerScriptService.Main) or a script's unique name (Main), with lines as FILE:A-B, FILE:A- or FILE:A, or functions and table keys as FILE:NAME,NAME; several are read in one call. Without either a script of 120 lines or more prints as its outline",
+        help = "Script file, instance path (ServerScriptService.Main) or a script's name, alone or with its last folders (Main, Ui/Shop), with lines as FILE:A-B, FILE:A- or FILE:A, or functions, constants and table keys as FILE:NAME,NAME; several are read in one call. Without either a script of 120 lines or more prints as its outline, and a folder as the names of its scripts",
         value_name = "TARGET",
         required = true
     )]

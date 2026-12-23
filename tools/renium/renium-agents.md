@@ -37,7 +37,7 @@ Use these instead of working them out or testing them; change them only where th
 
 ## Scripts
 
-- Names are in the prompt and in `RENIUM/map.md` (in context), with every script's path. `rbx sg TEXT` (`-E` regex, `-i`, `--in NAME` or `'*.server.luau'`, `--not TEXT`, `-c` counts) prints matching lines under the function or remote handler they are in; `--fn` prints those whole. `rbx sg --requires MODULE` prints who requires a module, `rbx sg --unrequired` the modules nobody requires.
+- Names are in the prompt and in `RENIUM/map.md` (in context), with every script's path. `rbx sg TEXT` (`-E` regex, `-i`, `-w` whole words, `--in NAME` or `'*.server.luau'`, `--not TEXT`, `-c` counts) prints matching lines under the function or remote handler they are in; `--fn` prints those whole. `rbx sg --requires MODULE` prints who requires a module, `rbx sg --unrequired` the modules nobody requires.
 - `rbx sr A B:20-90 DataHandler:GetProfile,Save` reads several scripts, ranges and functions in one call; a script of 120 lines or more alone prints its outline (`--all`: whole), and every name in it works after `FILE:`. Not `cat`, `grep` or a file read: these print less.
 - `rbx se FILE OLD NEW [OLD NEW ...] [-f FILE OLD NEW ...]` replaces exact text, checks syntax and pushes, all or nothing. New script: its source as `stdin` to `rbx se src/ServerScriptService/Name.server.luau --new`. A file edited another way: `rbx ps FILE`. A clean push means Studio has it: do not read it back.
 - `rbx docs Humanoid.MoveTo` prints Roblox's current documentation; look a name up instead of guessing it. `rbx docs undo a change` names the command for a job.

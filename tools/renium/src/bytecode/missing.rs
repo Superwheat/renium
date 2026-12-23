@@ -204,7 +204,7 @@ fn first_missing(document: &SettingsBytecode, raw: &str) -> Option<Vec<String>> 
     if !named.is_empty() || !raw.starts_with('[') && raw.contains([':', '[']) {
         return None;
     }
-    let (last, rest) = last_on_the_way(document, raw).ok()?;
+    let (last, rest) = last_on_the_way(document, raw, true).ok()?;
     let service = document_root_service_name(document);
     let mut path = build_editor_instance_paths_for_indices(document, service, &[last]);
     let mut names = path.remove(&last)?.path_segments;

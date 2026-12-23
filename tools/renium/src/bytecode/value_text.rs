@@ -26,7 +26,7 @@ const CORNER_RADII: [&str; 4] = [
 /// The shown fields of one instance in print order: `Name=value` for each
 /// property, `@Name=value` for each attribute and, in one last entry, its
 /// tags as `#tag` words. Four equal corner radii print as one CornerRadius.
-pub(super) fn field_texts(
+pub(crate) fn field_texts(
     properties: Option<&Value>,
     attributes: Option<&Value>,
     place: Place,

@@ -176,8 +176,17 @@ fn a_find_goes_on_with_what_is_left_out() {
             "Anchored=true",
         ],
         &["f", "ReplicatedStorage,Workspace", "-p", "Material=Wood"],
+        &["f", "Lobby", "-n", "Door"],
+        &["f", "lobby/door"],
+        &["f", "workspace", "-n", "Door"],
+        &["f", "workspace/lobby", "-c", "Part", "-a", "Owner"],
+        &["f", "src/Workspace/Lobby/Door"],
+        &["f", "src/Workspace/Lobby", "Anchored=true"],
+        &["f", "--parent", "src/Workspace/Lobby", "-n", "Door"],
         &["in", "Door", "-F", "lookup"],
         &["in", "Workspace.Lobby", "Door", "-F", "lookup"],
+        &["in", "workspace", "lobby/door", "-F", "lookup"],
+        &["in", "src/Workspace/Lobby/Door", "-F", "lookup"],
     ] {
         let run = [found, &["-r", &root]].concat();
         let door = match found[0] {
@@ -186,8 +195,34 @@ fn a_find_goes_on_with_what_is_left_out() {
         };
         assert_eq!(fx.both(&run), door, "{found:?}");
     }
-    let nowhere = fx.text(&["tr", "Doorway", "-r", &root]).err();
-    assert!(nowhere.starts_with("No service or instance is named Doorway"));
+    let tree = |targets: &[&str]| fx.text(&[&["tr"], targets, &["-r", &root]].concat());
+    let lobby = tree(&["Workspace.Lobby"]).ok();
+    for target in ["Lobby", "workspace/lobby", "src/Workspace/Lobby"] {
+        assert_eq!(tree(&[target]).ok(), lobby, "{target}");
+    }
+    let nowhere = json!({"path": "Loby", "error": "No service or instance is named Loby; nearest: Workspace.Lobby"});
+    let several = tree(&["Lobby", "Loby"]);
+    assert!(several.error.is_some());
+    let lobby = json!({"path": "Workspace.Lobby", "nodes": lobby});
+    assert_eq!(several.value, json!([lobby, nowhere]));
+    for (lost, error) in [
+        (
+            &["tr", "Worksapce"][..],
+            "No service or instance is named Worksapce; nearest: Workspace",
+        ),
+        (
+            &["f", "Workspace.Loby", "-n", "Door"],
+            "Workspace.Loby is not in Workspace; the closest is Workspace.Lobby.",
+        ),
+        (
+            &["f", "--parent", "Loby", "-n", "Door"],
+            "Nothing is at Loby; nearest: Workspace.Lobby",
+        ),
+        (&["f", "Workspace", "Color=Bogus"], "Color cannot be Bogus"),
+    ] {
+        let found = fx.text(&[lost, &["-r", &root]].concat()).err();
+        assert!(found.starts_with(error), "{lost:?}: {found}");
+    }
     let empty = fx.text(&["f", "Workspace", "-r", &root]).err();
     assert!(
         empty.starts_with("Say what to find: rbx f Workspace NAME"),
