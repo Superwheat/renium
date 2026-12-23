@@ -974,7 +974,18 @@ pub(super) fn build_reconcile_push_plan(
     if changes.studio.is_empty() {
         return Ok((ReconcilePushPlan::default(), HashMap::new()));
     }
-    let mut prepared = prepared_studio_settings_changes(merged, changes)?;
+    let services = services_for_snapshot_paths(context, &changes.studio);
+    let ro_untouched = !link_enforcement.is_some_and(|e| e.touches_services(&services));
+    let stores_read =
+        match super::push_flow::stores_read_of(ro_untouched, &changes.studio, merged, studio) {
+            StoresRead::ChangedOfBoth
+                if crate::editor::sync::project_pushes_stores_as_held(args)? =>
+            {
+                StoresRead::ChangedOfBoth
+            }
+            _ => StoresRead::Changed,
+        };
+    let mut prepared = prepared_studio_settings_changes(merged, changes, stores_read)?;
     let mut unprepared = changes
         .studio
         .iter()
@@ -987,20 +998,7 @@ pub(super) fn build_reconcile_push_plan(
         })
         .cloned()
         .collect::<HashSet<_>>();
-    let mut stores_read = StoresRead::Changed;
     if !unprepared.is_empty() {
-        let unprepared_services = services_for_snapshot_paths(context, &unprepared);
-        let ro_untouched =
-            !link_enforcement.is_some_and(|e| e.touches_services(&unprepared_services));
-        stores_read =
-            match super::push_flow::stores_read_of(ro_untouched, &changes.studio, merged, studio) {
-                StoresRead::ChangedOfBoth
-                    if crate::editor::sync::project_pushes_stores_as_held(args)? =>
-                {
-                    StoresRead::ChangedOfBoth
-                }
-                _ => StoresRead::Changed,
-            };
         if stores_read == StoresRead::ChangedOfBoth && !side_prepared.is_empty() {
             unprepared.retain(|path| {
                 if merged.entries.get(path) == editor.entries.get(path)
@@ -2984,12 +2982,17 @@ fn attach_conflict_evidence(
 fn prepared_studio_settings_changes(
     merged: &ProjectSnapshot,
     changes: &mut MergeChanges,
+    read: StoresRead,
 ) -> Result<HashMap<PathBuf, PreparedEditorSettingsChange>> {
     std::mem::take(&mut changes.aligned_studio)
         .into_iter()
         .filter(|(path, _)| changes.studio.contains(path))
         .map(|(path, mut previous)| {
-            let current = settings_document(merged.entries.get(&path))?;
+            let merged = merged.entries.get(&path);
+            let current = match read {
+                StoresRead::ChangedOfBoth => super::unlike_rows::merged_beside(&previous, merged)?,
+                _ => settings_document(merged)?,
+            };
             align_equivalent_values(&current, &mut previous);
             Ok((path, PreparedEditorSettingsChange { previous, current }))
         })
@@ -3652,7 +3655,7 @@ mod pushed_alone_tests {
     }
 
     #[test]
-    fn one_sided_v12_store_merge_skips_aligned_studio_and_protects_package_links() -> Result<()> {
+    fn one_sided_v12_store_merge_leaves_the_rest_unread_and_protects_package_links() -> Result<()> {
         let store_path = PathBuf::from("src/Workspace/__roblox_sync_settings.renium");
         let make_store = |transparency: f64, with_package_link: bool| -> Result<Vec<u8>> {
             let mut instances = vec![
@@ -3719,7 +3722,9 @@ mod pushed_alone_tests {
         assert!(changes.editor.is_empty());
         assert!(changes.studio.contains(&store_path));
         assert!(
-            changes.aligned_studio.is_empty(),
+            crate::settings::held::stands_unchanged(
+                &changes.aligned_studio[&store_path].instances[2].properties
+            ),
             "one-sided v12 store merge must not hold a full aligned_studio document"
         );
         assert!(

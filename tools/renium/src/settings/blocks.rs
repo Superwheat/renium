@@ -4244,7 +4244,6 @@ pub(crate) fn encode_again_cut(bytes: &[u8], block_rows: usize) -> Result<Option
 }
 
 /// Whether two v12 files hold the same tree: the same structure frame.
-#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn same_structure_frame(left: &[u8], right: &[u8]) -> bool {
     let (Ok(left), Ok(right)) = (BlockStore::open(left), BlockStore::open(right)) else {
         return false;
@@ -4762,6 +4761,24 @@ impl EditedStore {
         };
         edited.give(&mut document, root.as_slice(), "CurrentCamera")?;
         Ok((document, edited))
+    }
+
+    /// The store of a v12 file for a document that holds the rows at `rows`
+    /// whole and no value of another.
+    pub(crate) fn with_rows(bytes: &[u8], rows: &[usize]) -> Result<Self> {
+        let store = BlockStore::open(bytes.to_vec())?;
+        let records = store.structure()?.instances;
+        let mut complete = vec![false; records.len()];
+        for row in rows {
+            complete[*row] = true;
+        }
+        Ok(Self {
+            store,
+            records,
+            given: AHashMap::new(),
+            complete,
+            standing: true,
+        })
     }
 
     /// Gives the rows at `rows` their stored value of the property `name`

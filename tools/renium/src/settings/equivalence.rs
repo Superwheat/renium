@@ -10102,19 +10102,27 @@ pub(crate) fn align_equivalent_values(
         else {
             continue;
         };
-        let observed_instance = &mut observed.instances[observed_index];
-        align_equivalent_property_map_values(
+        align_instance_values(
             service,
-            &reference_instance.class_name,
-            &reference_instance.properties,
-            &mut observed_instance.properties,
-        );
-        align_equivalent_map_values(
-            service,
-            &reference_instance.attributes,
-            &mut observed_instance.attributes,
+            reference_instance,
+            &mut observed.instances[observed_index],
         );
     }
+}
+
+/// `align_equivalent_values` of one instance of a store of `service`.
+pub(crate) fn align_instance_values(
+    service: Option<&str>,
+    reference: &SettingsBytecodeInstance,
+    observed: &mut SettingsBytecodeInstance,
+) {
+    align_equivalent_property_map_values(
+        service,
+        &reference.class_name,
+        &reference.properties,
+        &mut observed.properties,
+    );
+    align_equivalent_map_values(service, &reference.attributes, &mut observed.attributes);
 }
 
 fn align_equivalent_property_map_values(

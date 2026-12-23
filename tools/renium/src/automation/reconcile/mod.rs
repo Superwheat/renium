@@ -91,6 +91,7 @@ mod staging;
 mod tests;
 mod text_merge;
 mod types;
+mod unlike_rows;
 #[cfg(windows)]
 pub(crate) use types::NativeRelay;
 pub(crate) mod verify;
