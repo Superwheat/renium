@@ -2649,7 +2649,7 @@ fn automation_dispatch_operation(
             type_result(&studio_args::type_text(parameters)?, bridge)
         }
         op::WAIT => {
-            let parsed = studio_args::wait(parameters)?;
+            let parsed = studio_args::wait(Path::new(&context.root), parameters)?;
             if let Some(expected) = parameters.get("editRuntimeId").and_then(Value::as_str)
                 && context.runtime_id.as_deref() != Some(expected)
             {
@@ -5550,9 +5550,10 @@ fn play_gate_for_owner(
     }
 }
 
-/// A Play selector that no wait can satisfy: the owner has no Play runtime at
-/// all (no session), or a client index above the clients the session has
-/// (a session whose clients are still joining has a server and none yet).
+/// Whether no wait can satisfy a Play selector that matched nothing: the owner
+/// has no Play runtime at all (no session), or it has clients and the selector
+/// is a number above theirs or a name while the names of all are known (a
+/// session whose clients are still joining has a server and none yet).
 /// The request then fails at once with the operation's own message instead
 /// of after the bridge wait.
 fn play_selector_cannot_match(
@@ -5561,15 +5562,11 @@ fn play_selector_cannot_match(
     player: Option<&str>,
     owner: &str,
 ) -> bool {
-    let clients = bridge.play_runtime_count(BridgeTarget::Client, owner);
-    if clients == 0 && bridge.play_runtime_count(BridgeTarget::Server, owner) == 0 {
-        return true;
+    if bridge.play_runtime_count(BridgeTarget::Client, owner) == 0 {
+        return bridge.play_runtime_count(BridgeTarget::Server, owner) == 0;
     }
-    clients > 0
-        && matches!(target, BridgeTarget::Client)
-        && player
-            .and_then(|selector| selector.parse::<usize>().ok())
-            .is_some_and(|index| index > clients)
+    target == BridgeTarget::Client
+        && (BridgeServer::client_number(player).is_some() || bridge.play_clients_are_named(owner))
 }
 
 fn play_selector_gate(target: BridgeTarget, player: Option<&str>, owner: &str) -> Option<String> {

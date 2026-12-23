@@ -513,7 +513,7 @@ pub(super) enum Commands {
     NativePackage(NativePackageArgs),
     #[command(
         name = "native-probe",
-        about = "Read-only compatibility probes for a selected Studio process"
+        about = "Read-only compatibility probes for a Studio process or executable"
     )]
     NativeProbe(NativeProbeArgs),
     #[command(
@@ -1536,7 +1536,7 @@ pub(super) struct ExecuteClientLuauArgs {
         allow_hyphen_values = true
     )]
     pub(super) code: Option<String>,
-    #[arg(help = "Play client by name, index or runtimeId")]
+    #[arg(help = "Play client by name, index or runtimeId [default: 1]")]
     pub(super) player: Option<String>,
     #[arg(hide = true)]
     pub(super) unexpected: Vec<String>,
@@ -2217,6 +2217,7 @@ pub(super) struct StartStopPlayArgs {
     #[arg(
         help = "Once the waits hold or one ends unmet, evaluate this Luau expression (or chunk) once on the server and return it as `result`, tables included",
         long,
+        alias = "server",
         value_name = "LUAU",
         allow_hyphen_values = true,
         conflicts_with = "stop"
@@ -2225,6 +2226,7 @@ pub(super) struct StartStopPlayArgs {
     #[arg(
         help = "Once the waits hold or one ends unmet, evaluate this Luau expression (or chunk) once on the first client and return it as `clientResult`",
         long,
+        alias = "client",
         value_name = "LUAU",
         allow_hyphen_values = true,
         conflicts_with = "stop"
@@ -2250,7 +2252,7 @@ pub(super) struct StartStopPlayArgs {
     )]
     pub(super) remember: bool,
     #[arg(
-        help = "Once the first player's character exists, stand it on this instance (a path such as Workspace.Lobby.SpawnPad) or at a position x,y,z, before --until; the result carries `at`",
+        help = "Once the first player's character exists, stand it on this instance (a path such as Workspace.Lobby.SpawnPad) or at a position x,y,z, before --until; the result carries `at`, and a place he cannot get to fails the start",
         long,
         value_name = "PATH|X,Y,Z",
         conflicts_with_all = ["stop", "kill_orphans", "add_players", "leave"]
@@ -2303,7 +2305,7 @@ pub(super) struct StartStopPlayArgs {
     )]
     pub(super) kill_orphans: bool,
     #[arg(
-        num_args = 0.., value_name = "PATH", help = "Push only these scripts or paths before Play (no paths pushes all changes)",
+        num_args = 0.., value_name = "PATH", help = "Push only these scripts or paths before Play (no paths pushes all changes); a wait ends as soon as one of these scripts dies",
         long,
         conflicts_with_all = ["stop", "add_players", "leave", "kill_orphans"]
     )]
@@ -2381,7 +2383,7 @@ pub(super) struct TestPlayArgs {
     pub(crate) fixture: FixtureArgs,
     #[command(flatten)]
     pub(super) bridge: BridgeConnectionArgs,
-    #[arg(num_args = 0.., value_name = "PATH", help = "Push only these scripts or paths before Play (no paths pushes all changes)", long)]
+    #[arg(num_args = 0.., value_name = "PATH", help = "Push only these scripts or paths before Play (no paths pushes all changes); a wait ends as soon as one of these scripts dies", long)]
     pub(super) push: Option<Vec<PathBuf>>,
     #[arg(
         help = "Restart if a session is already running (automatic with --push, unless -w waits for a turn)",
@@ -2503,7 +2505,7 @@ impl TestPlayArgs {
             owned_launch: None,
             fixture: self.fixture,
             bridge: self.bridge,
-            start: !restart,
+            start: true,
             stop: false,
             restart,
             players: self.players,
@@ -3031,7 +3033,7 @@ pub(super) struct WaitUntilArgs {
     #[arg(help = "Evaluate on a play client", short, long)]
     pub(super) client: bool,
     #[arg(
-        help = "Evaluate on the play server only (fails when no server runs); a condition on PlayerGui or LocalPlayer still runs on its client",
+        help = "Evaluate on the play server only (fails when no server runs), as Luau and never as a path on a screen; a condition on PlayerGui or LocalPlayer still runs on its client",
         long,
         conflicts_with_all = ["client", "player"]
     )]
@@ -3070,6 +3072,9 @@ pub(super) struct WaitUntilArgs {
     /// Seconds this slice of a longer wait polls.
     #[arg(skip)]
     pub(super) slice: Option<f64>,
+    /// Scripts whose end ends the wait.
+    #[arg(skip)]
+    pub(super) pushed: crate::studio::automation::PushedScripts,
 }
 
 #[derive(Parser)]
@@ -3534,8 +3539,19 @@ impl From<LiveControlArgs> for StudioChangeStateArgs {
 
 #[derive(Parser)]
 pub(crate) struct NativeProbeArgs {
-    #[arg(long, required_unless_present = "launch", conflicts_with = "launch")]
+    #[arg(
+        long,
+        required_unless_present_any = ["launch", "studio"],
+        conflicts_with = "launch"
+    )]
     pub(crate) pid: Option<u32>,
+    #[arg(
+        long,
+        value_name = "PATH",
+        conflicts_with_all = ["pid", "launch", "title"],
+        help = "Probe this Studio executable as a file, without starting it"
+    )]
+    pub(crate) studio: Option<PathBuf>,
     #[arg(
         long,
         requires = "file",

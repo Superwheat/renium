@@ -44,6 +44,7 @@ const SAME: &[(&[&str], &[&str])] = &[
     (&["attribute"], &["attr", "attrs", "attributes"]),
     (&["target"], &["path"]),
     (&["list"], &["ls"]),
+    (&["condition"], &["until"]),
 ];
 
 /// A word that makes one command's line another command's.
@@ -267,6 +268,10 @@ impl<'a> Line<'a> {
             return self.behind_its_command(again, at);
         }
         let Some(word) = unknown.strip_prefix("--") else {
+            if let Some(option) = self.taken_for_a_value(at) {
+                again.remove(option);
+                return Some(again);
+            }
             return self.placed(again, at);
         };
         if word == "json" {
@@ -302,6 +307,18 @@ impl<'a> Line<'a> {
         let command = again.remove(command_at);
         again.insert(at, command);
         Some(again)
+    }
+
+    /// The option right before the refused word `at` that a place in the line
+    /// took for its value: it stands for that place (`wait --until EXPR`).
+    fn taken_for_a_value(&self, at: usize) -> Option<usize> {
+        let option = at.checked_sub(1).filter(|at| *at > self.command_at)?;
+        let word = self.arguments[option].to_str()?.strip_prefix("--")?;
+        let is_place = |name| {
+            let mut arguments = self.command.get_arguments();
+            arguments.any(|arg| arg.is_positional() && is_called(arg, name))
+        };
+        words_for(word).any(is_place).then_some(option)
     }
 
     /// Where a `NAME=VALUE` stands without its option in the line of a
@@ -576,6 +593,10 @@ mod tests {
             ),
             (&["f", "--query=Door"], &["f", "Door"]),
             (&["sr", "--target", "Shop"], &["sr", "Shop"]),
+            (
+                &["wait", "-t", "3", "--until", "Data.Get(me)"],
+                &["wait", "-t", "3", "Data.Get(me)"],
+            ),
             (
                 &["rf", "--file", "a.mp4", "--frames", "1"],
                 &["rf", "a.mp4", "--frames", "1"],

@@ -76,6 +76,9 @@
       "BridgeRuntimeApi": {
         "$path": "BridgeRuntimeApi.module.luau"
       },
+      "BridgeRun": {
+        "$path": "BridgeRun.module.luau"
+      },
       "BridgePlayNames": {
         "$path": "BridgePlayNames.module.luau"
       },

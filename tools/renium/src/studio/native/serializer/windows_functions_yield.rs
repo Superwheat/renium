@@ -14,13 +14,6 @@ pub(super) mod captures;
 #[path = "windows_functions_strings.rs"]
 mod strings;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
-#[repr(u32)]
-pub(in super::super::super) enum ContinuationAbi {
-    Msvc = 1,
-    Tagged = 2,
-}
-
 // Execute only the inline/nontrivial path of the helper's callable contract in
 // a tiny symbolic address space. These are helper ABI offsets, not engine types.
 // Unknown branches/instructions/calls refuse; no machine code is executed.

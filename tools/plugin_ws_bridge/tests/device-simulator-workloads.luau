@@ -326,12 +326,9 @@ local function dataModel(role)
 				end,
 				time = os.time,
 			},
-			script = { Parent = { BridgeValueCodec = codec } },
+			script = { Parent = { BridgeValueCodec = codec, BridgeRun = { encode = function(value) return value end } } },
 			task = taskLibrary,
-			require = function(module)
-				assert(module == codec)
-				return module
-			end,
+			require = function(module) return module end,
 		},
 	})()
 	model.api = RuntimeApi.create({}, {

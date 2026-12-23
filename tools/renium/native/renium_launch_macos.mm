@@ -230,6 +230,11 @@ extern "C" bool ReniumArmLaunchGuard()
     return true;
 }
 
+extern "C" bool ReniumLaunchGuardInstalled()
+{
+    return originalActivate && originalRunningActivate && originalOrder && originalKeyFront && originalFrontRegardless;
+}
+
 extern "C" void ReniumInitializeLaunchGuard()
 {
     configurePlayArguments();
