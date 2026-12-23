@@ -610,23 +610,15 @@ pub(crate) fn compact_path_string(
     {
         return None;
     }
-    let mut path = String::new();
-    for (index, segment) in segments.iter().enumerate() {
-        if index > 0 {
-            path.push('.');
-        }
-        path.push_str(segment);
-        let ordinal = ordinals
-            .and_then(|ordinals| ordinals.get(index))
-            .copied()
-            .unwrap_or(1);
-        if ordinal > 1 {
-            path.push('[');
-            path.push_str(&ordinal.to_string());
-            path.push(']');
-        }
-    }
-    Some(path)
+    let numbered = segments.iter().enumerate().map(|(level, segment)| {
+        let ordinal = ordinals.and_then(|ordinals| ordinals.get(level));
+        numbered_name(segment, ordinal.copied().filter(|ordinal| *ordinal > 1))
+    });
+    Some(numbered.collect::<Vec<_>>().join("."))
+}
+
+fn numbered_name(name: &str, number: Option<usize>) -> String {
+    number.map_or_else(|| name.to_string(), |number| format!("{name}[{number}]"))
 }
 
 /// `compact_path_string`, or the names as a JSON array where it has no form.
@@ -1472,17 +1464,11 @@ impl BytecodeNodeProjection<'_> {
         if should_include_node_field(self.mode, self.fields, "pathSegments")
             && let Some(Some(path_segments)) = self.path_segments_by_index.get(index)
         {
-            let ordinals = self
-                .path_ordinals_by_index
-                .get(index)
-                .and_then(|ordinals| ordinals.as_deref());
             // Machine consumers (--output-mode json) keep the two arrays.
-            let inline = if self.mode.uses_short_keys() || !crate::app::output::global_json_output()
-            {
-                compact_path_string(path_segments, ordinals)
-            } else {
-                None
-            };
+            let inline = (self.mode.uses_short_keys() || !crate::app::output::global_json_output())
+                .then(|| self.path_names(index))
+                .flatten()
+                .map(|names| names.join("."));
             match inline {
                 Some(path) => {
                     path_rendered_inline = true;
@@ -1610,6 +1596,41 @@ impl BytecodeNodeProjection<'_> {
 }
 
 impl BytecodeNodeProjection<'_> {
+    /// The names of an instance's path, each with its number where siblings
+    /// share it, so that the path leads to this instance alone. `None` where a
+    /// name itself ends in `[n]`.
+    pub(super) fn path_names(&self, index: usize) -> Option<Vec<String>> {
+        let segments = self.path_segments_by_index.get(index)?.as_deref()?;
+        if segments.iter().any(|name| split_number(name).is_some()) {
+            return None;
+        }
+        let ordinals = self.path_ordinals_by_index.get(index);
+        let ordinals = ordinals.and_then(|ordinals| ordinals.as_deref());
+        let instances = &self.document.instances;
+        let shared = |child: usize, parent: usize| {
+            let siblings = self.children_by_parent.get(parent).into_iter().flatten();
+            let name = &instances[child].name;
+            siblings
+                .into_iter()
+                .any(|other| *other != child && instances[*other].name == *name)
+        };
+        let mut child = Some(index);
+        let mut names = Vec::with_capacity(segments.len());
+        for (level, name) in segments.iter().enumerate().rev() {
+            let ordinal = ordinals.and_then(|ordinals| ordinals.get(level));
+            let ordinal = ordinal.copied().unwrap_or(1);
+            let parent = child.and_then(|child| instances.get(child)?.parent_index);
+            let several = ordinal > 1
+                || child
+                    .zip(parent)
+                    .is_some_and(|(child, parent)| shared(child, parent));
+            names.push(numbered_name(name, several.then_some(ordinal)));
+            child = parent;
+        }
+        names.reverse();
+        Some(names)
+    }
+
     pub fn search_node(&self, index: usize, visible_indices: &HashSet<usize>) -> Value {
         let mut node = self.node(index, false);
         let Some(map) = node.as_object_mut() else {

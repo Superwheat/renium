@@ -43,7 +43,7 @@ const OUTLINE_OPENED_SHARE: usize = 8;
 const OUTLINE_ALIKE_ROWS: usize = 30;
 
 /// A grep over its limit names this many of the scripts it shows no line of.
-const UNSHOWN_SCRIPTS_LISTED: usize = 30;
+const UNSHOWN_SCRIPTS_LISTED: usize = 100;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -430,6 +430,26 @@ fn push_script_row(text: &mut String, result: &Value) {
     text.push('\n');
 }
 
+/// The scripts of which no line is shown, each folder with its scripts and
+/// their number of matching lines: `src/Server: Shop 12, Pets 3`.
+fn push_counted_scripts(text: &mut String, results: &[&Value]) {
+    let place = |result: &Value| {
+        let path = result["path"].as_str().unwrap_or_default();
+        let (folder, file) = path.rsplit_once('/').unwrap_or_default();
+        let name = [".luau", ".lua", ".server", ".client"]
+            .iter()
+            .fold(file, |name, end| name.strip_suffix(end).unwrap_or(name));
+        (folder.to_string(), name.to_string())
+    };
+    for scripts in results.chunk_by(|left, right| place(left).0 == place(right).0) {
+        let names = scripts
+            .iter()
+            .map(|result| format!("{} {}", place(result).1, result["count"]));
+        let names = names.collect::<Vec<_>>().join(", ");
+        text.push_str(&format!("{}: {names}\n", place(scripts[0]).0));
+    }
+}
+
 /// The last line of a search whose rows are not all of its matches: how many
 /// of them are shown, as a range of the matching lines after `--offset`.
 fn shown_line(value: &Value, scripts: usize, lines: u64) -> Option<String> {
@@ -438,7 +458,13 @@ fn shown_line(value: &Value, scripts: usize, lines: u64) -> Option<String> {
         Some(scripts) => format!(", {scripts} more scripts have some"),
         None => String::new(),
     };
-    let more = if truncated { "; -l N shows more" } else { "" };
+    let more = match truncated {
+        true if scripts > 0 && lines == 0 && value.get("totalFiles").is_none() => {
+            "; --in FOLDER, a longer text or -l N shows them"
+        }
+        true => "; -l N shows more",
+        false => "",
+    };
     let more = format!("{unlisted}{more}");
     let total_lines = value.get("totalLines").unwrap_or(&value["totalMatches"]);
     let total_lines = total_lines.as_u64().unwrap_or(0);
@@ -476,10 +502,14 @@ pub(super) fn script_hits_text(value: &Value) -> String {
     let note = value.get("note").and_then(Value::as_str);
     let mut text = String::new();
     let mut lines = 0u64;
-    for result in results {
+    let (counted, shown) = results
+        .iter()
+        .partition::<Vec<_>, _>(|result| result["shown"] == json!(0));
+    for result in &shown {
         push_script_row(&mut text, result);
         lines += push_script_lines(&mut text, result);
     }
+    push_counted_scripts(&mut text, &counted);
     if let Some(shown) = shown_line(value, results.len(), lines) {
         text.push_str(&shown);
         text.push('\n');
@@ -1865,7 +1895,7 @@ fn script_grep_matching(
             text && !request.body,
         ));
     }
-    let limit = request.limit.unwrap_or(50).clamp(1, 1000);
+    let mut limit = request.limit.unwrap_or(50).clamp(1, 1000);
     if request.count {
         if request.offset.is_some() {
             return Err(failure(
@@ -1882,6 +1912,10 @@ fn script_grep_matching(
             }
         }
         return Ok(counted);
+    }
+    // One line of each of so many scripts would tell less than their numbers.
+    if text && request.limit.is_none() && request.offset.is_none() && scripts.len() > limit {
+        limit = 0;
     }
     let base = request.context.unwrap_or(0);
     let window = HitWindow {
@@ -2884,7 +2918,7 @@ Grant(4)
                 format!(
                     "src/Server/Shop.server.luau\n3: GrantSpins = grantSpins\n\
                      {client} 1 of 5\n1-3 buy\n2: Grant(1)\n\
-                     src/ServerOther/Wheel.luau 0 of 1\n2 of 7 lines shown; -l N shows more"
+                     src/ServerOther: Wheel 1\n2 of 7 lines shown; -l N shows more"
                 ),
             ),
             (
@@ -2918,6 +2952,18 @@ Grant(4)
         ] {
             assert_eq!(texts(query, more.clone()), told, "{query} {more}");
         }
+        std::fs::create_dir_all(source.join("Many")).unwrap();
+        for number in 10..61 {
+            std::fs::write(source.join(format!("Many/Grab{number}.luau")), "Grab()\n").unwrap();
+        }
+        let told = texts("Grab", json!({}));
+        assert!(told.starts_with("src/Many: Grab10 1, Grab11 1, "), "{told}");
+        assert!(
+            told.ends_with(
+                "Grab60 1\n0 of 51 lines shown; --in FOLDER, a longer text or -l N shows them"
+            ),
+            "{told}"
+        );
         assert!(grep(json!({ "query": "Grant", "scope": "*.server.lua" })).is_err());
         let asked = [
             (Some(2), None),

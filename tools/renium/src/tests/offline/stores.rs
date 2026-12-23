@@ -8,7 +8,7 @@ fn door_lookup() -> Value {
 
 fn border_lookups() -> Value {
     json!([
-        {"c": "Part", "id": "border1", "n": "Border", "path": "Workspace.Lobby.Border"},
+        {"c": "Part", "id": "border1", "n": "Border", "path": "Workspace.Lobby.Border[1]"},
         {"c": "Part", "id": "border2", "n": "Border", "path": "Workspace.Lobby.Border[2]"},
     ])
 }

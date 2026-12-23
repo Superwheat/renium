@@ -6,9 +6,7 @@ use std::fmt::Write;
 use anyhow::{Context, Result};
 use serde_json::Value;
 
-use crate::bytecode::explorer::{
-    BytecodeNodeProjection, TextForm, compact_path_string, text_form_prints_fields,
-};
+use crate::bytecode::explorer::{BytecodeNodeProjection, TextForm, text_form_prints_fields};
 use crate::bytecode::value_text::{Place, field_texts, value_text};
 use crate::rbx::decode::rbx_reflection_class_is_a;
 use crate::settings::bytecode::{
@@ -82,11 +80,7 @@ fn inspect_blocks(projection: &BytecodeNodeProjection<'_>, indices: &[usize]) ->
         if segments.iter().any(|segment| !plain_name(segment, true)) {
             return None;
         }
-        let ordinals = projection
-            .path_ordinals_by_index
-            .get(*index)
-            .and_then(|ordinals| ordinals.as_deref());
-        let path = compact_path_string(segments, ordinals)?;
+        let path = projection.path_names(*index)?.join(".");
         let class_name = &projection.document.instances.get(*index)?.class_name;
         let mut block = format!("{path} {class_name}");
         for field in field_texts(
@@ -136,9 +130,7 @@ struct MatchLine<'a> {
 /// `path:`, and then one indented `Name Class` line each. `None` when a
 /// match has a path the dotted form cannot hold.
 pub(super) fn match_lines(
-    document: &SettingsBytecode,
-    path_segments_by_index: &[Option<Vec<String>>],
-    path_ordinals_by_index: &[Option<Vec<usize>>],
+    projection: &BytecodeNodeProjection<'_>,
     matches: &[usize],
     limit: usize,
     fields: &RowFields,
@@ -149,29 +141,18 @@ pub(super) fn match_lines(
     let before_fields = !fields.is_empty();
     let mut lines = Vec::new();
     for index in matches {
-        let segments = path_segments_by_index.get(*index)?.as_deref()?;
-        let ordinals = path_ordinals_by_index
-            .get(*index)
-            .and_then(|ordinals| ordinals.as_deref());
-        let (name, parents) = segments.split_last()?;
-        let ordinal = ordinals
-            .and_then(|ordinals| ordinals.get(parents.len()))
-            .copied()
-            .unwrap_or(1);
-        let parent = match parents {
-            [] => String::new(),
-            parents => compact_path_string(parents, ordinals)?,
-        };
+        let segments = projection.path_segments_by_index.get(*index)?.as_deref()?;
         if segments
             .iter()
             .any(|segment| !plain_name(segment, before_fields))
         {
             return None;
         }
+        let mut names = projection.path_names(*index)?;
         lines.push(MatchLine {
-            parent,
-            own: compact_path_string(std::slice::from_ref(name), Some(&[ordinal]))?,
-            class_name: &document.instances.get(*index)?.class_name,
+            own: names.pop()?,
+            parent: names.join("."),
+            class_name: &projection.document.instances.get(*index)?.class_name,
             fields: fields.get(index),
         });
     }
@@ -211,6 +192,8 @@ struct Row {
     index: usize,
     first_ordinal: usize,
     last_ordinal: usize,
+    /// No sibling has its name.
+    alone: bool,
     hidden_children: usize,
     subtree: String,
 }
@@ -226,8 +209,8 @@ struct Tree<'a> {
 
 /// The shown part of the subtree under `root`, one instance per line as
 /// `Name Class` and then its row fields, with one space of indent per level.
-/// A later sibling of the same name carries its ordinal as `Name[2]`, the
-/// form path arguments take; a run of siblings alike in name, class, hidden
+/// Siblings that share a name carry their ordinal as `Name[2]`, the form path
+/// arguments take; a run of siblings alike in name, class, hidden
 /// child count, row fields and shown subtree folds into `Name[1-4]`, and
 /// ` +N` counts the children the depth or the node limit left out.
 pub(super) fn text_tree(
@@ -342,7 +325,7 @@ impl Tree<'_> {
                 text,
                 depth,
                 row.index,
-                Some((row.first_ordinal, row.last_ordinal)),
+                (!row.alone).then_some((row.first_ordinal, row.last_ordinal)),
                 row.hidden_children,
             );
             text.push_str(&row.subtree);
@@ -359,16 +342,12 @@ impl Tree<'_> {
             if !self.shown.contains(&child) {
                 continue;
             }
-            let ordinal = children[..position]
-                .iter()
-                .filter(|other| {
-                    self.document
-                        .instances
-                        .get(**other)
-                        .is_some_and(|sibling| sibling.name == instance.name)
-                })
-                .count()
-                + 1;
+            let named = |other: &&usize| {
+                let sibling = self.document.instances.get(**other);
+                sibling.is_some_and(|sibling| sibling.name == instance.name)
+            };
+            let ordinal = children[..position].iter().filter(named).count() + 1;
+            let alone = ordinal == 1 && !children[position + 1..].iter().any(|other| named(&other));
             let hidden_children = self.hidden_children(child);
             let mut subtree = String::new();
             self.write_children(&mut subtree, child, depth + 1);
@@ -389,6 +368,7 @@ impl Tree<'_> {
                 index: child,
                 first_ordinal: ordinal,
                 last_ordinal: ordinal,
+                alone,
                 hidden_children,
                 subtree,
             });
@@ -416,10 +396,10 @@ impl Tree<'_> {
             Some((first, last)) if first != last => {
                 let _ = write!(text, "[{first}-{last}]");
             }
-            Some((first, _)) if first > 1 => {
+            Some((first, _)) => {
                 let _ = write!(text, "[{first}]");
             }
-            _ => {}
+            None => {}
         }
         text.push(' ');
         text.push_str(&instance.class_name);

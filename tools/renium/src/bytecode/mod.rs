@@ -1287,14 +1287,7 @@ fn find_service(
             TextForm::Paths,
             &match_indices,
         )
-        && let Some(text) = tree_text::match_lines(
-            &ctx.document,
-            &ctx.path_segments_by_index,
-            &ctx.path_ordinals_by_index,
-            &match_indices,
-            limit,
-            &row_fields,
-        )
+        && let Some(text) = tree_text::match_lines(&projection, &match_indices, limit, &row_fields)
     {
         println!("{text}");
         return Ok(());
