@@ -48,7 +48,7 @@ use crate::rbx::encode::{
     name_outside_references, rbx_model_top_level_refs, rbx_property_descriptor,
     settings_root_indices,
 };
-use crate::roblox::services::DEFAULT_SYNC_SERVICES;
+use crate::roblox::services::{DEFAULT_SYNC_SERVICES, container_class};
 use crate::settings::bytecode::{
     SETTINGS_BINARY_VERSION, SettingsBytecode, SettingsBytecodeInstance, encode_settings_bytecode,
     settings_reference_index,
@@ -1097,9 +1097,10 @@ struct SourceSettingsOptions<'a> {
 
 /// The class and properties a source directory has as an instance: those of
 /// the script in its init file (with the file's text when `include_source`),
-/// or a Folder's.
+/// or a container's below a `parent_class`.
 pub(crate) fn source_directory_instance(
     directory: &Path,
+    parent_class: &str,
     naming: &config::ProjectScriptNaming,
     include_source: bool,
 ) -> Result<(String, Map<String, Value>)> {
@@ -1123,7 +1124,8 @@ pub(crate) fn source_directory_instance(
     }
     let [(source_path, class_name, run_context)] = init_sources.as_slice() else {
         if init_sources.is_empty() {
-            return Ok(("Folder".to_string(), Map::new()));
+            let name = directory.file_name().unwrap_or_default().to_string_lossy();
+            return Ok((container_class(parent_class, &name).to_string(), Map::new()));
         }
         bail!(
             "{} contains more than one init source file",
@@ -1195,8 +1197,12 @@ fn append_source_only_children(
         }
         if file_type.is_dir() {
             let child_path_key = format!("{path_key}/{file_name}");
-            let (class_name, properties) =
-                source_directory_instance(&path, &resolved_naming, options.include_source)?;
+            let (class_name, properties) = source_directory_instance(
+                &path,
+                &document.instances[parent_index].class_name,
+                &resolved_naming,
+                options.include_source,
+            )?;
             let index = document.instances.len();
             document.instances.push(SettingsBytecodeInstance {
                 settings_id: source_projection_settings_id(service, &child_path_key, &class_name),

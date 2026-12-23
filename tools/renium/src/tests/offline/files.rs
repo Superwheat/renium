@@ -789,13 +789,32 @@ fn a_store_from_elsewhere_cannot_write_to_the_terminal_or_name_a_folder_outside_
         fx.store("Workspace").with_file_name("...renium"),
     )
     .unwrap();
+    // Roblox runs a player's scripts only from the two containers it has for them.
+    let containers = ["StarterCharacterScripts", "StarterPlayerScripts"];
+    for container in containers {
+        let folder = fx.root.join("src/StarterPlayer").join(container).join("UI");
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("Menu.client.luau"), "return 1\n").unwrap();
+    }
     let built = fx
         .json(&["bep", "-r", &fx.path(""), "-o", &fx.path("built.rbxl")])
         .ok();
     assert_eq!(
         built["services"],
-        json!(["Workspace", "ReplicatedStorage", "ServerScriptService"])
+        json!([
+            "Workspace",
+            "ReplicatedStorage",
+            "ServerScriptService",
+            "StarterPlayer"
+        ])
     );
+    let shown = fx.text(&["q", &fx.path("built.rbxl"), "Scripts"]).stdout;
+    for container in containers {
+        assert!(
+            shown.contains(&format!(" {container} {container}")),
+            "{shown}"
+        );
+    }
     let explained = fx.json(&[
         "xp",
         "src/Workspace",

@@ -756,6 +756,8 @@ do
 	assert(startup.entries[#startup.entries].message == "during start")
 	consoleMessage("ignored", "MessageWarning")
 	consoleMessage("bad input", "MessageError")
+	local sinceStart = api.getConsoleOutput({ sinceStep = true })
+	assert(#sinceStart.entries == 2 and sinceStart.entries[1].message == "ignored" and sinceStart.earlierErrors >= 1)
 	local errors = api.getConsoleOutput({ stepErrors = true }).errors
 	assert(#errors == 1 and errors[1].message == "bad input")
 	for _, line in {
@@ -912,6 +914,13 @@ do
 	assert(screen() == open, screen())
 	exit.Visible = false
 	assert(screen() == "Main.DailyRewards.Body is open; its buttons: Main.DailyRewards.Body.Day4", screen())
+	local back = gui("TextButton", gui("Frame", body, "Leave", 350, 440, 80, 40), "Btn", 350, 440, 80, 40, { Text = "Back" })
+	assert(screen() == "Main.DailyRewards.Body is open; inp click Main.DailyRewards.Body.Leave.Btn closes it", screen())
+	exit.Visible = true
+	exit.Parent = body
+	assert(screen() == "Main.DailyRewards.Body is open; inp click Main.DailyRewards.Body.Exit closes it", screen())
+	back.Parent:Destroy()
+	exit:Destroy()
 	daily.Visible = false
 
 	local loading = new("ScreenGui", playerGui, { Name = "Loading", DisplayOrder = 9 })
@@ -1246,7 +1255,10 @@ do
 	assert(read("Main.Window.Buy") == "hidden: Main.Window has Visible=false; 'Buy' 100x40@450,378", read("Main.Window.Buy"))
 	assert(read("PlayerGui.Main.HUD.Shop.Text") == "Shop" and read("game.Players.LocalPlayer.PlayerGui.Main.HUD.Visible") == true)
 	assert(read("LocalPlayer@Gems") == 5 and read("LocalPlayer.leaderstats.Coins") == 100 and read("Main") == "shown")
-	assert(read("Main.HUD.Shop.Wrong") == "missing: Path segment 'Wrong' matched nothing under Main.HUD.Shop. Nearby: ", read("Main.HUD.Shop.Wrong"))
+	rawget(localPlayer, "props").Character = hud
+	assert(read("me.Character.Shop.Text") == "Shop" and read("Players.Player1.Character@Gems") ~= nil)
+	rawget(localPlayer, "props").Character = nil
+	assert(read("Main.HUD.Shop.Wrong") == "missing: Path segment 'Wrong' matched nothing under Main.HUD.Shop", read("Main.HUD.Shop.Wrong"))
 	assert(
 		read("Main.HUD.Close.Text")
 			== "missing: Path segment 'Close' matched nothing under Main.HUD. Nearby: Main.HUD.Shop, Main.HUD.Timer, Main.HUD.Coins. Elsewhere: Main.Window.Close",
@@ -1256,7 +1268,18 @@ do
 	gui("TextLabel", hud, "Row", 0, 0, 10, 10, { Text = "b" })
 	local rows = read("Main.HUD.Row.Text")
 	assert(rows["Main.HUD.Row[1].Text"] == "a" and rows["Main.HUD.Row[2].Text"] == "b")
-	assert(read("LocalPlayer@None") == "nil")
+	assert(read("Main.HUD.Shop@Text") == "missing: Main.HUD.Shop has no attribute Text; read Main.HUD.Shop.Text", read("Main.HUD.Shop@Text"))
+	coins.Name = "💰 Coins"
+	assert(
+		read("me@Coins") == "missing: LocalPlayer has no attribute Coins. Nearby: LocalPlayer.leaderstats.💰 Coins, LocalPlayer@Gems",
+		read("me@Coins")
+	)
+	local lacking = readScreen({ wait = "me@Coins>=1", seconds = 0 })
+	assert(string.find(lacking.state, "has no attribute Coins. Nearby: LocalPlayer.leaderstats.💰 Coins", 1, true), lacking.state)
+	assert(string.find(read("me.Coins"), "Nearby: LocalPlayer.leaderstats.💰 Coins, LocalPlayer@Gems", 1, true), read("me.Coins"))
+	local asked = api.explainMissing({ parent = "Players.Player1", name = "@gem", seconds = 5 })
+	assert(string.find(asked.reason, "LocalPlayer has no attribute gem. Nearby: LocalPlayer@Gems", 1, true) and not asked.lasting)
+	coins.Name = "Coins"
 
 	for condition, met in {
 		["Main.HUD.Shop"] = true,
@@ -1718,6 +1741,13 @@ do
 	result = daemon({ { type = "text", text = " team" }, press("Return") })
 	assert(result.ok and chat.Text == "hello team" and chat.Submitted and engine.focusedTextBox == nil, result.error)
 	assert(result.coreGui.submitted == "CoreGui.ExperienceChat.Box" and result.heldKeys == nil and delivered() == "" and played() == "")
+	local slash, slashUp = press("Slash")
+	send({ slash })
+	chat:CaptureFocus()
+	result = daemon({ slashUp, { type = "text", text = "!" } })
+	assert(result.ok and result.heldKeys == nil and engine.focusedTextBox == chat and chat.Text == "hello team!", result.error)
+	assert(delivered() == "Slash down,Slash up" and played() == "", "the key that opened the chat goes up")
+	chat:ReleaseFocus()
 end
 for _, unavailable in { false, true } do
 	reset()

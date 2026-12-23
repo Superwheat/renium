@@ -26,7 +26,7 @@ use crate::daemon::{daemon_control_request, try_daemon_control_request};
 use crate::snapshot::import::parse_services;
 use crate::studio::bridge::{
     BRIDGE_ROLE_EDIT, BRIDGE_ROLE_PLAY_CLIENT, BRIDGE_ROLE_PLAY_SERVER, BridgeServer, BridgeTarget,
-    request_edit_runtime,
+    OLDER_PLUGIN, request_edit_runtime,
 };
 use crate::studio::input as input_inject;
 use crate::system::captures;
@@ -1327,17 +1327,16 @@ pub(crate) fn start_stop_play_command(mut args: StartStopPlayArgs) -> Result<()>
     if args.kill_orphans {
         return kill_orphans_command(&args);
     }
+    let probe = || {
+        let parameters = json!({
+            "probe": true,
+            "bridgeWaitSeconds": args.bridge.wait_seconds,
+            "bridgePorts": args.bridge.ports,
+        });
+        daemon_control_request(op::PLAY_START, None, parameters, false)
+    };
     if args.probe {
-        let session = daemon_control_request(
-            op::PLAY_START,
-            None,
-            json!({
-                "probe": true,
-                "bridgeWaitSeconds": args.bridge.wait_seconds,
-                "bridgePorts": args.bridge.ports,
-            }),
-            false,
-        )?;
+        let session = probe()?;
         let session =
             ["running", "launchNonce", "outdated", "saves"].map(|key| (key, session[key].clone()));
         return print_json_output(&session.into_iter().collect::<Value>(), false);
@@ -1371,20 +1370,31 @@ pub(crate) fn start_stop_play_command(mut args: StartStopPlayArgs) -> Result<()>
         "bridgePorts": args.bridge.ports,
     });
     if args.saves.is_some_and(|saves| saves != SavesMode::Real) {
+        if cfg!(not(windows)) {
+            let way = match probe()?["placeId"].as_i64() {
+                Some(1..) => {
+                    "This place is published, so a test can change its real saves. A file of it has none: `rbx bep -o test.rbxl`, `rbx so test.rbxl`, then the same command with --place test.rbxl and without --saves"
+                }
+                _ => {
+                    "This place is not published and has no real saves to protect: repeat the command without --saves"
+                }
+            };
+            bail!("Separate saves need Studio on Windows; nothing was started. {way}");
+        }
         let daemon = daemon_control_request(op::CAP, None, stop_parameters.clone(), false)?;
         anyhow::ensure!(
             daemon["separateSaves"] == true,
             "Play did not start: the running Renium daemon is older than this rbx and would use the real saves. Run rbx dm stop, then repeat this"
         );
     }
+    let mut before_stop = json!({});
     let pre_stop_errors = args
         .stop
-        .then(|| play_errors_to_report(&args, false))
+        .then(|| play_errors_to_report(&args, &mut before_stop))
         .flatten();
     let push_summary;
-    let mut torn_down = json!({});
     if args.stop {
-        finish_fixture(fixture.as_ref(), &args, &mut torn_down);
+        finish_fixture(fixture.as_ref(), &args, &mut before_stop);
     }
     let fixture = fixture.filter(|_| !args.stop);
     let mut result = if args.restart {
@@ -1442,7 +1452,7 @@ pub(crate) fn start_stop_play_command(mut args: StartStopPlayArgs) -> Result<()>
     if let Some(errors) = pre_stop_errors {
         result["consoleErrors"] = errors;
     }
-    if let (Some(report), Some(result)) = (torn_down.as_object_mut(), result.as_object_mut()) {
+    if let (Some(report), Some(result)) = (before_stop.as_object_mut(), result.as_object_mut()) {
         result.append(report);
     }
     if let Some(repeated) = repeated {
@@ -1777,10 +1787,27 @@ fn capture_play_shot(
     )
 }
 
-/// The console errors of a session; a start that `failed` also tells which
-/// scripts wait for a child that may never come.
-fn play_errors_to_report(args: &StartStopPlayArgs, failed: bool) -> Option<Value> {
-    let errors = collect_play_console_errors(args, failed);
+/// The console errors of a session, or of one that ran before the call only
+/// those no reply has had yet, with how many came earlier under `earlierErrors`.
+/// A start that failed also tells which scripts wait for a child that may never
+/// come.
+fn play_errors_to_report(args: &StartStopPlayArgs, result: &mut Value) -> Option<Value> {
+    let mut errors = collect_play_console_errors(args, result);
+    let take = |side: &mut Value| {
+        let earlier = side.as_object_mut()?.remove("earlierErrors")?;
+        earlier.as_u64()
+    };
+    let sides = errors.as_object_mut().into_iter();
+    let earlier = sides
+        .flat_map(|sides| sides.values_mut())
+        .map(|side| match side {
+            Value::Array(clients) => clients.iter_mut().filter_map(take).sum(),
+            side => take(side).unwrap_or_default(),
+        })
+        .sum::<u64>();
+    if earlier > 0 {
+        result["earlierErrors"] = json!(earlier);
+    }
     (args.errors || console_errors_has_entries(&errors)).then_some(errors)
 }
 
@@ -1790,7 +1817,7 @@ fn stop_play_with_errors(result: &mut Value, args: &StartStopPlayArgs, mut stop_
         return;
     }
     stop_parameters["ownedLaunch"] = result["launchNonce"].clone();
-    if let Some(errors) = play_errors_to_report(args, result["ok"] == false) {
+    if let Some(errors) = play_errors_to_report(args, result) {
         result["consoleErrors"] = errors;
     }
     result["stopped"] = match daemon_control_request(op::PLAY_STOP, None, stop_parameters, false) {
@@ -1821,8 +1848,8 @@ fn console_errors_has_entries(errors: &Value) -> bool {
         .is_some_and(|clients| clients.iter().any(side_has))
 }
 
-fn collect_play_console_errors(args: &StartStopPlayArgs, stalls: bool) -> Value {
-    let levels = if stalls {
+fn collect_play_console_errors(args: &StartStopPlayArgs, result: &Value) -> Value {
+    let levels = if result["ok"] == false {
         json!(["error", console::STALLS])
     } else {
         json!("error")
@@ -1838,7 +1865,8 @@ fn collect_play_console_errors(args: &StartStopPlayArgs, stalls: bool) -> Value 
             "client": false,
             "server": false,
             "all": true,
-            "markStep": !args.stop,
+            "markStep": true,
+            "sinceStep": args.stop || result["alreadyRunning"] == true,
             "level": levels,
             "bridgeWaitSeconds": args.bridge.wait_seconds,
             "bridgePorts": args.bridge.ports,
@@ -2059,7 +2087,7 @@ fn print_play_result(mut result: Value, args: &StartStopPlayArgs) -> Result<()> 
         && result["stopped"] != true
         && result.get("console").is_none()
         && (result["launchNonce"].is_string() || result["alreadyRunning"] == true)
-        && let Some(errors) = play_errors_to_report(args, result["ok"] == false)
+        && let Some(errors) = play_errors_to_report(args, &mut result)
     {
         result["consoleErrors"] = errors;
     }
@@ -2081,6 +2109,7 @@ fn print_play_result(mut result: Value, args: &StartStopPlayArgs) -> Result<()> 
 /// the result with its error.
 fn take_play_consoles(result: &mut Value) -> Vec<String> {
     let mut lines = Vec::new();
+    let ended = result["stopped"] == true;
     let Some(map) = result.as_object_mut() else {
         return lines;
     };
@@ -2098,7 +2127,7 @@ fn take_play_consoles(result: &mut Value) -> Vec<String> {
             lines.push(format!("{label} empty"));
         } else {
             lines.push(label.to_string());
-            lines.extend(console::play_console_lines(&entries));
+            lines.extend(console::play_console_lines(&entries, usize::MAX).text);
         }
     }
     if map
@@ -2107,7 +2136,13 @@ fn take_play_consoles(result: &mut Value) -> Vec<String> {
         .is_some_and(|obj| obj.contains_key("server"))
         && let Some(errors) = map.remove("consoleErrors")
     {
-        let text = console::format_all_console_text(&errors);
+        let text = console::format_all_console_text(
+            &errors,
+            match ended {
+                true => console::Rest::Gone,
+                false => console::Rest::Listed,
+            },
+        );
         if !text.is_empty() {
             lines.push(text);
         }
@@ -3004,13 +3039,8 @@ fn validate_play_args(args: &StartStopPlayArgs) -> Result<()> {
     if args.errors && !args.stop && !args.stop_after {
         bail!("--errors reads console errors before stopping Play; pass -x/--stop or --stop-after");
     }
-    if let Some(saves) = args.saves {
-        if !args.start && !args.restart && args.players.is_none() {
-            bail!("--saves goes with a start: rbx play -s --saves copy");
-        }
-        if cfg!(not(windows)) && saves != SavesMode::Real {
-            bail!("Separate saves work in Studio on Windows only; nothing was started");
-        }
+    if args.saves.is_some() && !args.start && !args.restart && args.players.is_none() {
+        bail!("--saves goes with a start: rbx play -s --saves copy");
     }
     if args.block_http && args.saves.is_none_or(|saves| saves == SavesMode::Real) {
         bail!("--block-http goes with --saves copy or --saves fresh");
@@ -3078,11 +3108,14 @@ fn play_result(
     let mut status = state.into_status(bridge);
     status["running"] = json!(running);
     status["outdated"] = json!(launch_is_outdated(&edit_runtime_id));
+    if args.probe {
+        let edit = bridge.cached_bridge_info_for_target(BridgeTarget::Edit)?;
+        status["placeId"] = json!(edit.place_id);
+    }
     Ok(status)
 }
 
 const LEAVE_TIMEOUT: Duration = Duration::from_secs(10);
-const OLDER_PLUGIN: &str = "The Renium plugin in this test is older than rbx and cannot add or remove clients; update the plugin and restart Studio";
 
 fn session_play_clients(bridge: &BridgeServer, server_runtime_id: &str) -> Vec<Value> {
     let owner = bridge
@@ -4765,6 +4798,9 @@ fn virtual_input_failure(batch: &[Value], result: &Value) -> Option<VirtualInput
     } else {
         message
     };
+    let said =
+        named_key(batch, message).map(|key| format!("{message}. `inp key {key}` presses the key"));
+    let message = said.as_deref().unwrap_or(message);
     Some(VirtualInputFailure {
         message: match result["open"].as_str() {
             Some(open) => format!("{message}. {open}"),
@@ -4774,6 +4810,20 @@ fn virtual_input_failure(batch: &[Value], result: &Value) -> Option<VirtualInput
             .get("failedStep")
             .and_then(Value::as_u64)
             .map(|step| step as usize),
+    })
+}
+
+/// The key a refused action names where nothing else is called that.
+fn named_key<'a>(batch: &'a [Value], message: &str) -> Option<&'a str> {
+    let names = batch.iter().filter_map(|action| {
+        let name = action["path"].as_str().or(action["label"].as_str())?;
+        input::names_key(name).then_some(name)
+    });
+    names.into_iter().find(|name| {
+        message.starts_with(&format!("Path segment '{name}' matched nothing under "))
+            || message.starts_with(&format!(
+                "No visible Roblox button is labelled or named '{name}'"
+            ))
     })
 }
 
@@ -5635,8 +5685,8 @@ pub(crate) fn wait_until_result(args: &WaitUntilArgs, bridge: &BridgeServer) -> 
             look_at_condition(bridge, target, player, &body)
         };
         let mut reasons = lasting.unwrap_or_else(|| explain().0);
-        if reasons.is_empty()
-            && let Some((parent, name)) = &look.missing
+        if let Some((parent, name)) = &look.missing
+            && (reasons.is_empty() || name.starts_with('@'))
         {
             let missing = explain_missing(bridge, target, player, parent, name, waited, false);
             reasons.extend(missing.map(|(reason, _)| reason));
@@ -7469,8 +7519,6 @@ mod play_state_tests {
         assert!(play(&["play", "-x", "--saves", "copy"]).is_err());
         let status = play(&["play", "--saves", "copy"]).unwrap();
         assert!(validate_play_args(&status).is_err());
-        let separate = play(&["play", "-s", "--saves", "copy"]).unwrap();
-        assert_eq!(validate_play_args(&separate).is_ok(), cfg!(windows));
         let real = play(&["play", "-p", "2", "--saves", "real"]).unwrap();
         assert!(validate_play_args(&real).is_ok());
         assert_eq!(play(&["play", "-s"]).unwrap().saves, None);
@@ -9051,6 +9099,16 @@ mod virtual_input_tests {
             "GUI element Main.Buy is disabled (Interactable is false); nothing was pressed",
         ] {
             assert!(!later(message) && !first(message));
+        }
+
+        let press = [json!({ "type": "press", "label": "E" })];
+        let nothing =
+            "No visible Roblox button is labelled or named 'E'; the open Roblox prompts have 'OK'";
+        assert_eq!(named_key(&press, nothing), Some("E"));
+        let lost = |name: &str| format!("Path segment '{name}' matched nothing under PlayerGui.");
+        for (name, key) in [("Tab", Some("Tab")), ("Shop", None)] {
+            let click = [input::click_command(name, false, 30)];
+            assert_eq!(named_key(&click, &lost(name)), key);
         }
 
         let refused = "Path 'Workspace.Crate' matched no GuiObject";
