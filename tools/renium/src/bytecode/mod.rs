@@ -25,7 +25,7 @@ pub(crate) mod tree_text;
 pub(crate) mod value_text;
 
 use crate::app::output::{OutputMode, ReportedFailure, print_json_output};
-use crate::automation::reconcile::history::{SyncHistory, keep_scripts, record_published_files};
+use crate::automation::reconcile::history::{KeptFiles, keep_files, record_published_files};
 use crate::bytecode::answer::{LISTED, Refusals, listed, listed_paths};
 use crate::bytecode::assign::Assigned;
 use crate::bytecode::edit::{
@@ -437,9 +437,16 @@ fn placed_scripts(path: &Path, document: &SettingsBytecode) -> Result<Option<Set
     let Some((merged, moves)) = ServiceScripts::merged(path, document)? else {
         return Ok(None);
     };
-    for (from, to) in &moves {
-        fs::create_dir_all(to.parent().context("A script file has no folder")?)?;
-        fs::rename(from, to).with_context(|| format!("Failed to move {}", from.display()))?;
+    if !moves.is_empty() {
+        let mut writes = BTreeMap::new();
+        for (from, to) in &moves {
+            let text =
+                fs::read(from).with_context(|| format!("Failed to read {}", from.display()))?;
+            writes.insert(to.clone(), text);
+        }
+        let from = moves.into_iter().map(|(from, _)| from);
+        let removals = from.filter(|from| !writes.contains_key(from));
+        apply_file_mutations(&writes, &removals.collect::<Vec<_>>())?;
     }
     Ok(Some(merged))
 }
@@ -451,7 +458,7 @@ pub(crate) fn take_in_script_files(path: &Path) -> Result<bool> {
     let (document, _) = with_run_contexts(SettingsBytecode::read_by_rows(path)?)?;
     let merged = placed_scripts(path, &document)?;
     if let Some(merged) = &merged {
-        merged.write_file(path)?;
+        write_store(path, merged)?;
     }
     Ok(merged.is_some())
 }
@@ -5065,21 +5072,18 @@ fn write_file_mutations(
         .map(|path| exact_path_key(path))
         .filter(|key| !kept.contains(key))
         .collect::<HashSet<_>>();
-    // A script another path receives as it is only moves.
-    let received = (paths.iter().zip(&originals))
-        .filter(|(_, original)| original.is_none())
-        .filter_map(|(path, _)| writes.get(path).map(Vec::as_slice))
-        .collect::<HashSet<_>>();
     let replaced = paths.iter().zip(&originals).filter_map(|(path, original)| {
-        let (before, after) = (original.as_deref()?, writes.get(path).map(Vec::as_slice));
-        let changes = after.is_some()
-            || removed.contains(&exact_path_key(path)) && !received.contains(before);
-        changes.then_some((path.as_path(), before, after))
+        let after = writes.get(path).map(Vec::as_slice);
+        let changes = after.is_some() || removed.contains(&exact_path_key(path));
+        changes.then_some((path.as_path(), [original.as_deref(), after]))
     });
-    let recased = case_moves
-        .iter()
-        .map(|(_, to, original)| (to.as_path(), original.as_slice(), Some(&*writes[*to])));
-    let history = keep_scripts(replaced.chain(recased))?;
+    let recased = case_moves.iter().flat_map(|(from, to, original)| {
+        [
+            (from.as_path(), [Some(original.as_slice()), None]),
+            (to.as_path(), [None, Some(writes[*to].as_slice())]),
+        ]
+    });
+    let history = keep_files(replaced.chain(recased))?;
     let mut permission_paths = paths.clone();
     for (from, to, _) in &case_moves {
         permission_paths.push((*from).clone());
@@ -5152,7 +5156,7 @@ fn write_file_mutations(
     let Err(error) = apply else {
         return Ok(());
     };
-    history.into_iter().for_each(SyncHistory::withdraw);
+    history.into_iter().for_each(KeptFiles::withdraw);
     let mut rollback_errors = Vec::new();
     for (path, original) in paths.iter().zip(originals).rev() {
         let restore = if let Some(original) = original {
@@ -5295,6 +5299,11 @@ pub(crate) fn missing_service_store_error(settings_file: &Path) -> anyhow::Error
     }
 }
 
+fn write_store(path: &Path, document: &SettingsBytecode) -> Result<()> {
+    let bytes = encode_settings_bytecode(document)?;
+    apply_file_mutations(&BTreeMap::from([(path.to_path_buf(), bytes)]), &[])
+}
+
 /// Locks the store of a service, with an empty one made where the project has
 /// none.
 pub(super) fn lock_or_create_service_store(
@@ -5312,8 +5321,8 @@ pub(super) fn lock_or_create_service_store(
             "" => crate::project::storage::store_service_name(settings_file),
             hinted => Some(hinted.to_string()),
         };
-        add_batch::new_service_document(&service.unwrap_or_default())
-            .write_file(settings_file)
+        let document = add_batch::new_service_document(&service.unwrap_or_default());
+        write_store(settings_file, &document)
             .with_context(|| format!("Failed to create {}", settings_file.display()))?;
     }
     Ok(lock)

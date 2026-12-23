@@ -11,8 +11,9 @@ use yrs::types::{Event, PathSegment};
 use yrs::{ClientID, MapRef, Subscription, Transact};
 
 use super::document::{self, Content};
+use crate::app::context;
 use crate::app::output::log_global;
-use crate::automation::reconcile::history::keep_scripts;
+use crate::automation::reconcile::history::keep_files;
 use crate::bytecode::acquire_settings_file_lock;
 use crate::project::config;
 use crate::snapshot::export::is_store_path;
@@ -334,12 +335,15 @@ impl Mirror {
         let shared = (entries.iter())
             .map(|(key, content)| (key, content.bytes()))
             .collect::<HashMap<_, _>>();
-        let replaced = (disk.iter())
-            .filter_map(|(key, bytes)| Some((path_for(&self.root, key)?, key, bytes)))
+        let keys = disk.keys().chain(entries.keys()).collect::<BTreeSet<_>>();
+        let paths = (keys.into_iter())
+            .filter_map(|key| Some((path_for(&self.root, key)?, key)))
             .collect::<Vec<_>>();
-        keep_scripts(replaced.iter().map(|(path, key, bytes)| {
-            let after = shared.get(key).map(|after| &**after);
-            (path.as_path(), bytes.as_slice(), after)
+        let _running = context::run_as(&context::running_command());
+        keep_files(paths.iter().map(|(path, key)| {
+            let (before, after) = (disk.get(*key), shared.get(*key));
+            let sides = [before.map(Vec::as_slice), after.map(|after| &**after)];
+            (path.as_path(), sides)
         }))?;
         let mut written = 0;
         for (key, content) in &entries {

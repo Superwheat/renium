@@ -1019,6 +1019,31 @@ fn transfer_only_accepts_project_relative_scripts() {
     }
 }
 
+/// Takes a range of Git revisions apart: `A..B` is from A to B, `A...B` from
+/// where the two parted to B, and a side left out is HEAD.
+fn split_range(args: &mut ComparePlaceArgs, project: Option<&Path>) -> Result<()> {
+    let range = args.input.to_string_lossy().into_owned();
+    let Some((from, to)) = range.split_once("..") else {
+        return Ok(());
+    };
+    let parted = to.strip_prefix('.');
+    let to = parted.unwrap_or(to);
+    if args.input.exists() || to.starts_with(['/', '\\', '.']) {
+        return Ok(());
+    }
+    anyhow::ensure!(
+        args.against.is_none(),
+        "{range} names both sides; run `rbx cmp {range}` alone"
+    );
+    let [from, to] = [from, to].map(|side| if side.is_empty() { "HEAD" } else { side });
+    args.against = Some(to.into());
+    args.input = match parted {
+        Some(_) => super::version_control::merge_base(project, from, to)?.into(),
+        None => from.into(),
+    };
+    Ok(())
+}
+
 /// The alias of a place where a place is expected stands for its folder,
 /// `studio` for the open place, and a Git revision for the project as it was
 /// then, the one in the folder beside it if there is one: `copies` gets a copy
@@ -1078,6 +1103,7 @@ pub(crate) fn compare_place(mut args: ComparePlaceArgs, project: Option<&Path>) 
     if args.against.is_none() {
         args.against = args.other.take();
     }
+    split_range(&mut args, project)?;
     if args.scripts.is_empty() {
         args.words = !args.values && !args.pretty && crate::app::output::prints_words();
         args.full |= args.words || args.values || args.rows || args.class.is_some();

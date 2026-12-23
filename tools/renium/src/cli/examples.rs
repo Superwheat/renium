@@ -243,7 +243,7 @@ pub(super) const COMMAND_EXAMPLES: &[(&str, &str)] = &[
     ),
     (
         "rev",
-        "Examples:\n  rbx rev --list\n  rbx rev --path src/ServerScriptService/Main.server.luau\n  rbx rev --sync latest\n  rbx rev --service Workspace --settings-id editor:item",
+        "Examples:\n  rbx rev --list\n  rbx rev --path src/ServerScriptService/Main.server.luau\n  rbx rev --sync latest\n  rbx rev --service Workspace",
     ),
     (
         "me",

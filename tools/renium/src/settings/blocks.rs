@@ -1320,8 +1320,32 @@ fn read_digest(reader: &mut BytecodeReader<'_>) -> Result<[u8; 16]> {
 
 type BlockUniqueIds = (Vec<Option<Box<str>>>, Vec<(usize, Value)>);
 
+/// The digest of each frame a store lists in `head`, `BlockStore::head`, in
+/// their order.
+pub(crate) fn listed_frames(head: &[u8]) -> Result<Vec<[u8; 16]>> {
+    let (store, _) = BlockStore::open_head(head)?;
+    Ok(store.frames().map(|frame| frame.digest).collect())
+}
+
 impl<'a> BlockStore<'a> {
     pub(crate) fn open(bytes: impl Into<Cow<'a, [u8]>>) -> Result<Self> {
+        let (store, end) = Self::open_head(bytes)?;
+        let held = store.bytes.len();
+        anyhow::ensure!(
+            end <= held,
+            "The frames of the block store run past its end"
+        );
+        anyhow::ensure!(
+            end == held,
+            "The block store has {} bytes after its last frame",
+            held - end
+        );
+        Ok(store)
+    }
+
+    /// The store of the head `bytes` start with, whatever follows it, and
+    /// where its last frame ends.
+    fn open_head(bytes: impl Into<Cow<'a, [u8]>>) -> Result<(Self, usize)> {
         let bytes = bytes.into();
         check_settings_file_len(bytes.len())?;
         let mut reader = BytecodeReader::new(&bytes);
@@ -1402,20 +1426,14 @@ impl<'a> BlockStore<'a> {
             frame.at = at;
             at = at
                 .checked_add(frame.len)
-                .filter(|end| *end <= bytes.len())
                 .context("The frames of the block store run past its end")?;
             decoded = decoded.saturating_add(frame.decoded);
         }
-        anyhow::ensure!(
-            at == bytes.len(),
-            "The block store has {} bytes after its last frame",
-            bytes.len() - at
-        );
         // A store holds as much as a v11 store's one frame might.
         check_settings_payload_len(decoded, "Decoded")?;
         let read_pool = pool.iter().map(|_| Mutex::new(None)).collect();
         let budget = DecodeBudget::for_file(bytes.len());
-        Ok(Self {
+        let store = Self {
             bytes,
             writer,
             structure,
@@ -1430,7 +1448,22 @@ impl<'a> BlockStore<'a> {
             read_pool,
             #[cfg(test)]
             reserved: AtomicUsize::new(0),
-        })
+        };
+        Ok((store, at))
+    }
+
+    fn frames(&self) -> impl Iterator<Item = Frame> + '_ {
+        std::iter::once(self.structure)
+            .chain(self.pool.iter().map(|pool| pool.frame))
+            .chain(self.blocks.iter().map(|block| block.frame))
+    }
+
+    /// Where the head ends, which lists the frames by their digests, and each
+    /// frame with its digest: an edit leaves most of them as they are.
+    pub(crate) fn pieces(&self) -> (usize, impl Iterator<Item = ([u8; 16], Range<usize>)> + '_) {
+        let frames = self.frames();
+        let frames = frames.map(|frame| (frame.digest, frame.at..frame.at + frame.len));
+        (self.structure.at, frames)
     }
 
     /// The store whose whole reads hold each payload of some size once, by
@@ -1460,10 +1493,7 @@ impl<'a> BlockStore<'a> {
 
     /// Whether every frame of the file is as its head says.
     pub(crate) fn intact(&self) -> bool {
-        let frames = std::iter::once(self.structure)
-            .chain(self.pool.iter().map(|pool| pool.frame))
-            .chain(self.blocks.iter().map(|block| block.frame))
-            .collect::<Vec<_>>();
+        let frames = self.frames().collect::<Vec<_>>();
         (frames.par_iter()).all(|frame| self.frame_bytes(*frame).is_ok())
     }
 

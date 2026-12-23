@@ -1,8 +1,9 @@
 use crate::system::LockRecover;
 use crate::system::files::OnDrop;
 use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::io::{self, BufRead, Cursor, IsTerminal, Read};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -27,14 +28,23 @@ static AUTOMATION_STDIO: AtomicBool = AtomicBool::new(false);
 
 thread_local! {
     static THREAD_SELECTED: RefCell<Option<SelectedContext>> = const { RefCell::new(None) };
-    static RUNNING_COMMAND: RefCell<Option<String>> = const { RefCell::new(None) };
+    static RUNNING_COMMAND: RefCell<Option<RunningCommand>> = const { RefCell::new(None) };
 }
 
-/// Until the guard drops, the history names the command `name` for the files
-/// this thread changes.
+struct RunningCommand {
+    name: String,
+    /// The history entry of the files it changed, by project.
+    entries: BTreeMap<PathBuf, PathBuf>,
+}
+
+/// Until the guard drops, the history keeps the files this thread changes as
+/// one entry of the command `name`.
 #[must_use]
-pub(crate) fn run_as(name: &str) -> OnDrop<impl FnOnce()> {
-    let previous = RUNNING_COMMAND.replace(Some(name.to_string()));
+pub(crate) fn run_as(name: &str) -> OnDrop<impl FnOnce() + use<>> {
+    let previous = RUNNING_COMMAND.replace(Some(RunningCommand {
+        name: name.to_string(),
+        entries: BTreeMap::new(),
+    }));
     OnDrop::new(|| {
         RUNNING_COMMAND.replace(previous);
     })
@@ -42,7 +52,28 @@ pub(crate) fn run_as(name: &str) -> OnDrop<impl FnOnce()> {
 
 /// The command this thread runs; Live Sync works on threads that run none.
 pub(crate) fn running_command() -> String {
-    RUNNING_COMMAND.with_borrow(|name| name.clone().unwrap_or_else(|| "lon".into()))
+    RUNNING_COMMAND.with_borrow(|running| {
+        running
+            .as_ref()
+            .map_or_else(|| "lon".into(), |running| running.name.clone())
+    })
+}
+
+/// The history entry this thread's command has in the project at `root`.
+pub(crate) fn running_entry(root: &Path) -> Option<PathBuf> {
+    RUNNING_COMMAND.with_borrow(|running| running.as_ref()?.entries.get(root).cloned())
+}
+
+pub(crate) fn set_running_entry(root: &Path, entry: Option<PathBuf>) {
+    RUNNING_COMMAND.with_borrow_mut(|running| {
+        let Some(running) = running else {
+            return;
+        };
+        match entry {
+            Some(entry) => running.entries.insert(root.to_path_buf(), entry),
+            None => running.entries.remove(root),
+        };
+    });
 }
 
 /// The selection the calling thread works under: the one a request bound to

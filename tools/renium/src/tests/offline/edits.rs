@@ -475,6 +475,220 @@ fn add_batch_rejects_bad_items_without_writing_any_store() {
     assert_eq!(fs::read(fx.store("Workspace")).unwrap(), before);
 }
 
+/// The bytes of every file a command may change.
+fn project_files(fx: &Fixture) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+    ["src", "instances"]
+        .iter()
+        .flat_map(|folder| walkdir::WalkDir::new(fx.root.join(folder)))
+        .map(|entry| entry.unwrap().into_path())
+        .filter(|path| path.is_file())
+        .map(|path| (path.clone(), fs::read(path).unwrap()))
+        .collect()
+}
+
+fn undo(fx: &Fixture, args: &[&str]) -> Outcome {
+    fx.json(&[&["rev", "--project-root", &fx.path("")], args].concat())
+}
+
+fn newest_entry(fx: &Fixture) -> String {
+    let listed = undo(fx, &["--list", "--limit", "1"]).ok();
+    listed["entries"][0]["id"].as_str().unwrap().to_string()
+}
+
+fn edit_script(fx: &Fixture, script: &str, from: &str, to: &str) {
+    let _running = crate::app::context::run_as("se");
+    let project = fx.path("renium.project.jsonc");
+    let args = [script, "--project", &project, from, to];
+    let pushed = |_: &Path, _: &crate::automation::script_edit::PushTarget| Ok(json!({"ok": true}));
+    let edited = run_script_edit(&fx.root, CaptureMode::Text, &args, "", &pushed);
+    assert_eq!(edited.error, None);
+}
+
+fn set_property(fx: &Fixture, service: &str, instance: &str, value: &str) {
+    let store = fx.store_arg(service);
+    fx.text(&["bs", "-f", &store, instance, "-p", value]).ok();
+}
+
+#[test]
+fn every_command_goes_back_whole_and_alone() {
+    let fx = Fixture::new("undo");
+    let root = fx.path("");
+    let batch = |fx: &Fixture, ops: &str| {
+        let _running = crate::app::context::run_as("ba");
+        run_batch(fx, ops).unwrap();
+    };
+    let commands: [&dyn Fn(); 8] = [
+        &|| set_property(&fx, "Workspace", "Lobby.Door", "Transparency=0.9"),
+        &|| edit_script(&fx, "Helper", "local a = 1", "local a = 2"),
+        &|| {
+            batch(
+                &fx,
+                r#"[
+                    {"op":"set","path":"Workspace.Lobby.Door","props":{"Anchored":false}},
+                    {"parent":"ReplicatedStorage.Shared","name":"Added","class":"ModuleScript","source":"return 1"},
+                    {"op":"remove","path":"Workspace.Spawner"}
+                ]"#,
+            );
+        },
+        &|| {
+            drop(
+                fx.text(&["rn", "Workspace.Lobby", "lobby", "-r", &root])
+                    .ok(),
+            )
+        },
+        &|| {
+            drop(
+                fx.text(&["rn", "Workspace.lobby", "Hall", "-r", &root])
+                    .ok(),
+            )
+        },
+        &|| {
+            let shared = "ReplicatedStorage.Shared";
+            fx.text(&["mv", "Workspace.Hall.Helper", shared, "-r", &root])
+                .ok();
+        },
+        &|| {
+            let args = ["cp", "ReplicatedStorage.Shared", "-n", "Copy", "-r", &root];
+            fx.text(&args).ok();
+        },
+        &|| {
+            drop(
+                fx.text(&["br", "-f", &fx.store_arg("ReplicatedStorage"), "Shared"])
+                    .ok(),
+            )
+        },
+    ];
+    let mut states = Vec::new();
+    let mut first = String::new();
+    for command in commands {
+        states.push(project_files(&fx));
+        command();
+        assert_ne!(states.last(), Some(&project_files(&fx)));
+        if first.is_empty() {
+            first = newest_entry(&fx);
+        }
+    }
+    let (start, end) = (states[0].clone(), project_files(&fx));
+    for state in states.iter().rev() {
+        undo(&fx, &["--sync", "latest"]).ok();
+        assert!(*state == project_files(&fx));
+    }
+    assert!(undo(&fx, &["--sync", "latest"]).err().contains("nothing"));
+    // What an undo took back it gives again, and the commands then count again.
+    for _ in &states {
+        let listed = undo(&fx, &["--list", "--limit", "100"]).ok();
+        let undos = listed["entries"].as_array().unwrap().iter();
+        let undone = undos.filter(|row| row["undid"].is_array() && row["undone"].is_null());
+        let undone = undone.filter(|row| {
+            let id = &row["undid"][0];
+            (listed["entries"].as_array().unwrap().iter())
+                .any(|command| command["id"] == *id && command["command"] != "rev")
+        });
+        let id = undone
+            .map(|row| row["id"].as_str().unwrap())
+            .next()
+            .unwrap();
+        undo(&fx, &["--sync", id]).ok();
+    }
+    assert!(end == project_files(&fx));
+    assert_eq!(undo(&fx, &["--preview", &first]).ok()["ok"], true);
+    assert_eq!(undo(&fx, &["--through", &first]).ok()["applied"], true);
+    assert!(start == project_files(&fx));
+}
+
+#[test]
+fn an_older_command_goes_back_from_under_later_edits_or_not_at_all() {
+    let fx = Fixture::new("undo-older");
+    let root = fx.path("");
+    let set = |instance: &str, value: &str| set_property(&fx, "Workspace", instance, value);
+    let helper = |fx: &Fixture, folder: &str| {
+        let path = format!("src/Workspace/{folder}/Helper.client.luau");
+        (fx.path(&path), fs::read_to_string(fx.path(&path)).unwrap())
+    };
+    set("Lobby.Door", "Transparency=0.9");
+    let older = newest_entry(&fx);
+    set("Lobby.Door", "Anchored=false");
+    let taken = undo(&fx, &["--sync", &older]).ok();
+    assert_eq!(
+        taken["laterEditsKept"],
+        json!(["instances/Workspace.renium"])
+    );
+    let door = fx.read_store("Workspace").instances[2].properties.clone();
+    assert_eq!(
+        (&door["Transparency"], &door["Anchored"]),
+        (&json!(0.5), &json!(false))
+    );
+    set("Lobby.Door", "Transparency=0.7");
+    let older = newest_entry(&fx);
+    set("Lobby.Door", "Transparency=0.8");
+    let before = project_files(&fx);
+    let refused = undo(&fx, &["--sync", &older]).err();
+    assert!(
+        refused.contains("Workspace/Lobby/Door Transparency"),
+        "{refused}"
+    );
+    assert!(before == project_files(&fx));
+
+    edit_script(&fx, "Helper", "local a = 1", "local a = 2");
+    let older = newest_entry(&fx);
+    fx.text(&["rn", "Workspace.Lobby", "Hall", "-r", &root])
+        .ok();
+    let (path, text) = helper(&fx, "Hall");
+    fs::write(&path, format!("{text}-- mine\r\n")).unwrap();
+    let taken = undo(&fx, &["--sync", &older]).ok();
+    let renamed = json!(["src/Workspace/Hall/Helper.client.luau"]);
+    assert_eq!(taken["laterEditsKept"], renamed);
+    assert_eq!(taken["changedPathCount"], 1);
+    assert_eq!(helper(&fx, "Hall").1, format!("{HELPER_SOURCE}-- mine\r\n"));
+    fx.text(&["rn", "Workspace.Hall.Helper", "Aide", "-r", &root])
+        .ok();
+    let aide = path.replace("Helper", "Aide");
+    let text = fs::read_to_string(&aide).unwrap();
+    fs::write(&aide, format!("{text}-- too\r\n")).unwrap();
+    undo(&fx, &["--sync", "latest"]).ok();
+    assert!(!Path::new(&aide).exists());
+    assert_eq!(helper(&fx, "Hall").1, format!("{text}-- too\r\n"));
+    fs::write(&path, text).unwrap();
+    edit_script(&fx, "Helper", "local a = 1", "local a = 2");
+    fs::write(&path, "local a = 3\r\n").unwrap();
+    let refused = undo(&fx, &["--sync", "latest"]).err();
+    assert!(
+        refused.contains("--path src/Workspace/Hall/Helper.client.luau"),
+        "{refused}"
+    );
+    let back = undo(&fx, &["--path", "Workspace.Hall.Helper"]).ok();
+    assert!(
+        back["note"].as_str().unwrap().contains("later edits"),
+        "{back}"
+    );
+    assert_eq!(helper(&fx, "Hall").1, format!("{HELPER_SOURCE}-- mine\r\n"));
+}
+
+#[test]
+fn a_store_its_service_and_a_removed_script_name_the_command_to_undo() {
+    let fx = Fixture::new("undo-named");
+    let store = fx.store_arg("Workspace");
+    for named in [
+        ["--service", "Workspace"],
+        ["--path", "instances/Workspace.renium"],
+    ] {
+        let before = project_files(&fx);
+        set_property(&fx, "Workspace", "Target", "Name=Aim");
+        set_property(&fx, "ReplicatedStorage", "Link", "Name=Chain");
+        undo(&fx, &named).ok();
+        undo(&fx, &["--sync", "latest"]).ok();
+        assert!(before == project_files(&fx));
+    }
+    let before = project_files(&fx);
+    fx.text(&["br", "-f", &store, "Spawner"]).ok();
+    let removal = newest_entry(&fx);
+    let back = undo(&fx, &["--path", "Spawner"]).ok();
+    assert!(back["note"].as_str().unwrap().contains(&removal), "{back}");
+    assert!(fx.exists("src/Workspace/Spawner.server.luau"));
+    undo(&fx, &["--sync", &removal]).ok();
+    assert!(before == project_files(&fx));
+}
+
 #[test]
 fn batch_sets_clones_renames_moves_and_removes_in_order() {
     let fx = Fixture::new("batch-ops-edit");

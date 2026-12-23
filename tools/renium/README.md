@@ -113,7 +113,7 @@ rbx rev --through ID
 rbx rev --path src/ServerScriptService/Main.server.luau --print
 ```
 
-Commands keep the files they overwrite or delete under `.renium/editor-history`; `rbx rev --list` names them. `rbx rev --path FILE` brings one script back, and `rbx rev --sync latest` (or an ID) undoes a whole entry unless its files changed since. `--preview ID` and `--through ID` inspect and apply a multi-entry chain as one guarded local restore. Live Sync carries restored files to Studio automatically; without Live Sync, add `--apply-studio`.
+Commands keep what they change in scripts and instances under `.renium/editor-history`; `rbx rev --list` names it. `rbx rev --path FILE` brings one script back, and `rbx rev --sync latest` (or an ID) undoes a whole command and leaves later edits alone, or says which of them stand in its way. `--preview ID` and `--through ID` inspect and apply a multi-entry chain as one guarded local restore. Live Sync carries restored files to Studio automatically; without Live Sync, add `--apply-studio`.
 
 ## Scripts and saved data
 

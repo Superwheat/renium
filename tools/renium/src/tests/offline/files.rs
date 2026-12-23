@@ -1263,4 +1263,22 @@ fn export_place_writes_asset_ids_in_the_form_studio_reads() {
     assert_eq!(revision("HEAD").ok()["added"], 1);
     assert_eq!(revision(&place).ok()["added"], 0);
     assert!(revision("HEAD~7").err().contains("Git revision"));
+    for args in [
+        &["checkout", "-q", "-b", "feature"][..],
+        &["commit", "-qam", "new"],
+        &["checkout", "-q", "HEAD~1"],
+        &["commit", "-q", "--allow-empty", "-m", "beside"],
+    ] {
+        assert!(git(&fx.root, args));
+    }
+    for (range, added, removed) in [
+        ("feature~1..feature", 1, 0),
+        ("feature..", 0, 1),
+        ("feature...", 0, 0),
+        ("HEAD...feature", 1, 0),
+    ] {
+        let ranged = revision(range).ok();
+        assert_eq!(ranged["added"], added, "{range}");
+        assert_eq!(ranged["removed"], removed, "{range}");
+    }
 }
