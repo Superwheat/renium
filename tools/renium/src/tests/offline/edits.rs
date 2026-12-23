@@ -3184,6 +3184,18 @@ fn an_edit_takes_a_script_by_its_file_or_name_and_tells_what_it_does_to_requires
             left,
             0,
         ),
+        (
+            "mv shared.config serverscriptservice",
+            "ServerScriptService.Config",
+            left,
+            0,
+        ),
+        (
+            "mv replicatedstorage Shared/config -I main",
+            "ServerScriptService.Main.Config",
+            left,
+            0,
+        ),
         ("br Config", "ReplicatedStorage.Shared.Config", left, 0),
         (
             "rm src/ReplicatedStorage/Shared",
@@ -3215,15 +3227,15 @@ fn an_edit_takes_a_script_by_its_file_or_name_and_tells_what_it_does_to_requires
     for (line, told) in [
         (
             "mv Border -I Cafe",
-            "2 instances are named Border, give one by its path: ",
+            "Border names 2 instances: Workspace.Lobby.Border[1], Workspace.Lobby.Border[2]. Give one",
         ),
         (
             "br Confg",
-            "No service or instance is named Confg; `rbx f Confg` finds",
+            "No service or instance is named Confg; nearest: ReplicatedStorage.Shared.Config",
         ),
         (
             "rn Workspce.Lobby Hall",
-            "There is no service Workspce.Lobby; the closest is Workspace",
+            "No service or instance is named Workspce.Lobby; nearest: Workspace.Lobby, Workspace",
         ),
         (
             "rm Shared/Confg.luau",
