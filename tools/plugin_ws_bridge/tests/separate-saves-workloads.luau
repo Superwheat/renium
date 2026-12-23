@@ -36,7 +36,14 @@ local function scanned(scripts, http)
 				service("PluginDebugService", { Plugin = "HttpService:PostAsync(url)" }),
 			}
 		end,
-		GetService = function()
+		GetService = function(_, name)
+			if name == "StudioService" then
+				return {
+					GetUserId = function()
+						return 71234567890
+					end,
+				}
+			end
 			return setmetatable({}, {
 				__index = function()
 					return assert(http, "HttpEnabled cannot be read").enabled
@@ -46,6 +53,7 @@ local function scanned(scripts, http)
 	}
 	local found = luau.load(scan, { environment = { game = game }, injectGlobals = true })()
 	assert(found[3] == (if http then "90071992547409" else ""), found[3])
+	assert(found[4] == "71234567890", found[4])
 	return found[1], found[2]
 end
 
