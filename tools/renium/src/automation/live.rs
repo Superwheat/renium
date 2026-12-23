@@ -2174,18 +2174,22 @@ fn missing_stores(
 }
 
 /// The pending files that nothing holds back. A script of a service whose
-/// store is missing waits for it: its push would write the store anew.
+/// store is missing waits for it: its push would write the store anew. So
+/// does a file of no service, which is pushed with the whole project.
 fn paths_to_push(
     source: &Path,
     pending: &BTreeSet<PathBuf>,
     blocked: &BTreeMap<PathBuf, Option<FileStamp>>,
 ) -> Vec<PathBuf> {
     let held = missing_stores(blocked)
-        .map(|store| crate::project::storage::store_service_name(store))
+        .map(|store| crate::project::storage::service_of_store(store))
         .collect::<BTreeSet<_>>();
+    let waits = |path: &PathBuf| {
+        service_from_changed_path(source, path).is_none_or(|service| held.contains(&Some(service)))
+    };
     (pending.iter())
         .filter(|path| !blocked.contains_key(*path))
-        .filter(|path| held.is_empty() || !held.contains(&service_from_changed_path(source, path)))
+        .filter(|path| held.is_empty() || !waits(path))
         .cloned()
         .collect()
 }
@@ -3279,22 +3283,30 @@ impl LiveLoop {
     /// news of a removed one can come after that of a script beside it.
     fn hold_missing_stores(&mut self) {
         let missing = (self.baseline.keys())
-            .filter(|path| is_store_path(path) && !self.blocked.contains_key(*path))
-            .filter(|path| !path.exists())
+            .filter(|path| is_store_path(path) && !path.exists())
             .cloned()
             .collect::<Vec<_>>();
+        if missing.is_empty() {
+            return;
+        }
+        let shown = (missing.iter())
+            .map(|path| path.strip_prefix(&self.project.root).unwrap_or(path))
+            .collect::<Vec<_>>();
+        let message = super::reconcile::missing_store_message(&shown);
+        if self.control.status.lock_recover().error.as_ref() != Some(&message) {
+            self.control.fail(message);
+        }
         for path in missing {
-            let shown = path.strip_prefix(&self.project.root).unwrap_or(&path);
-            self.control
-                .fail(super::reconcile::missing_store_message(shown));
             self.pending.insert(path.clone());
             self.blocked.insert(path, None);
         }
     }
 
     fn reconcile_concurrent_changes(&mut self) -> Result<Option<StudioChangeGuard>> {
-        if missing_stores(&self.blocked).next().is_some() {
+        self.hold_missing_stores();
+        if self.git_works() || missing_stores(&self.blocked).next().is_some() {
             self.push_ready = false;
+            self.reconcile_retry = Some(Instant::now() + RESCAN_RETRY);
             return Ok(None);
         }
         log_global(
@@ -4522,6 +4534,7 @@ mod tests {
         let lost = PathBuf::from("game/instances/Lighting.renium");
         let script = |service: &str| PathBuf::from(format!("game/src/{service}/A.luau"));
         pending.extend([lost.clone(), script("Lighting"), script("Teams")]);
+        pending.insert("game/src".into());
         blocked.insert(lost, None);
         assert_eq!(
             paths_to_push(Path::new("game/src"), &pending, &blocked),

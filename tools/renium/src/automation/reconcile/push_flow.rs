@@ -2759,6 +2759,11 @@ pub(crate) fn push_project(
     };
     let (stage, mut studio) = captured?;
     let project = project?;
+    // Studio's side has a folder for every service, and Git keeps none that
+    // is empty. What a folder holds is told by its files.
+    studio.entries.retain(|path, entry| {
+        *entry != SnapshotEntry::Directory || project.entries.contains_key(path)
+    });
     #[cfg(any(windows, target_os = "macos"))]
     let prior_differing_services = collect_prior_differing_services(
         context,

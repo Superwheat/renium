@@ -49,7 +49,7 @@ Files you cannot account for (older copies, foreign folders): ask, or take Studi
 
 Without Live Sync, pass files or directories to `ps`; Renium batches them by service.
 A store edit pushes what it changed with `--push`. Later, pass its changed paths and settings IDs (`-i Service/ID`, since IDs repeat per store; `--output-mode json` shows them) to keep the push scoped.
-`rbx ps` without paths sends every file edit since the last sync; with a store file or `-s SERVICE`, every edit in that service. Studio's own changes and content the files never had stay in Studio, and `note` names their services: `rbx pl -s SERVICE` brings them into the files.
+`rbx ps` without paths sends every file edit since the last sync; with a store file or `-s SERVICE`, every edit in that service. Studio's own changes and content the files never had stay in Studio, and `note` names their services: `rbx pl -s SERVICE` brings them into the files. A deleted store file never empties its service: the push leaves that service out and names it.
 `unsupportedProperties` names, once, each value that Studio does not keep as sent or that nothing can set there; the files keep it and everything else is synced.
 A file that could not be matched with Studio's version is not sent; `note` names it with the command for each side. Only `--replace-studio` makes Studio hold exactly what the files hold; it undoes Studio's changes and deletes content the files lack.
 

@@ -719,7 +719,7 @@ pub(crate) fn push_project_delta(
     push_args: PushEditorChangesArgs,
     guard: Option<&StudioChangeGuard>,
 ) -> Result<Map<String, Value>> {
-    push_project(context, bridge, services, push_args, guard, false)
+    push_services(context, bridge, services, push_args, guard, false)
 }
 
 pub(crate) fn push_project_replacement(
@@ -729,5 +729,39 @@ pub(crate) fn push_project_replacement(
     push_args: PushEditorChangesArgs,
 ) -> Result<Map<String, Value>> {
     let replace = crate::editor::sync::native_editor_full_push_eligible(&push_args)?;
-    push_project(context, bridge, services, push_args, None, replace)
+    push_services(context, bridge, services, push_args, None, replace)
+}
+
+/// Pushes `services` without those whose store the files lost since the last
+/// sync, and names these.
+fn push_services(
+    context: &BoundContext,
+    bridge: &BridgeServer,
+    services: &[String],
+    push_args: PushEditorChangesArgs,
+    guard: Option<&StudioChangeGuard>,
+    replace: bool,
+) -> Result<Map<String, Value>> {
+    let synced = synced_files(context, bridge)?;
+    let lost = (synced.hashes.keys())
+        .filter(|path| crate::snapshot::export::is_store_path(path))
+        .filter_map(|path| Some((path, super::merge::service_of(path)?)))
+        .filter(|(path, service)| {
+            services.contains(service) && !Path::new(&context.root).join(path).exists()
+        })
+        .collect::<BTreeMap<_, _>>();
+    if lost.is_empty() {
+        return push_project(context, bridge, services, push_args, guard, replace);
+    }
+    let there = (services.iter())
+        .filter(|service| !lost.values().any(|gone| gone == *service))
+        .cloned()
+        .collect::<Vec<_>>();
+    let message = missing_store_message(&lost.into_keys().collect::<Vec<_>>());
+    if there.is_empty() {
+        bail!(message);
+    }
+    let mut summary = push_project(context, bridge, &there, push_args, guard, false)?;
+    super::open_place::add_note(&mut summary, format!("{message}."));
+    Ok(summary)
 }

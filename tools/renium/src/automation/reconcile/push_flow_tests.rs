@@ -3244,10 +3244,19 @@ fn bare_push_uses_the_unchanged_store_for_script_edits() -> Result<()> {
     document.write_file(&store)?;
     let script = root.join("src/ReplicatedStorage/Main.luau");
     fs::write(&script, "return 1")?;
-    replace_capture(capture_snapshot(root, &["src".into(), "instances".into()])?);
+    let scopes = ["src".into(), "instances".into()];
+    let synced = capture_snapshot(root, &scopes)?;
+    let bridge = fixture.bridge.as_ref().unwrap();
+    remember_pushed(&fixture.context, bridge, &scopes, &synced)?;
+    let mut held = synced;
+    let without_scripts = "src/ReplicatedStorage/Emptied".into();
+    (held.entries).insert(without_scripts, SnapshotEntry::Directory);
+    replace_capture(held);
     fs::write(script, "return 2")?;
     MUTATION.with(|slot| {
         *slot.borrow_mut() = Some(Box::new(|_, input| {
+            let sent = [PathBuf::from("src/ReplicatedStorage/Main.luau")];
+            assert_eq!(input.plan.changed_paths, sent);
             let changes = crate::editor::sync::collect_editor_changes(input.args)?;
             assert!(changes.settings_writes.is_empty());
             assert_eq!(changes.source_changes.len(), 1);
@@ -3260,13 +3269,21 @@ fn bare_push_uses_the_unchanged_store_for_script_edits() -> Result<()> {
             })
         }));
     });
-    let response = push_project_replacement(
-        &fixture.context,
-        fixture.bridge.as_ref().unwrap(),
-        std::slice::from_ref(&fixture.service),
-        fixture.push_args(),
-    )?;
-    assert_eq!(response["heldForReview"], true);
+    let push = || {
+        push_project_replacement(
+            &fixture.context,
+            bridge,
+            std::slice::from_ref(&fixture.service),
+            fixture.push_args(),
+        )
+    };
+    assert_eq!(push()?["heldForReview"], true);
+    fs::remove_file(store)?;
+    let refused = push().unwrap_err().to_string();
+    assert!(
+        refused.starts_with("instances/ReplicatedStorage.renium is missing."),
+        "{refused}"
+    );
     Ok(())
 }
 

@@ -979,16 +979,26 @@ pub(crate) fn settings_document(entry: Option<&SnapshotEntry>) -> Result<Setting
     Ok(document)
 }
 
-/// A store that the baseline knew and the files no longer hold says nothing
-/// about the service: Live Sync never reads it as "every instance deleted".
-pub(crate) fn missing_store_message(path: &Path) -> String {
-    let service =
-        crate::project::storage::store_service_name(path).unwrap_or_else(|| "SERVICE".into());
+/// Stores that the last sync knew and the files no longer hold say nothing
+/// about their services: they are never read as "every instance deleted".
+pub(crate) fn missing_store_message<P: AsRef<Path>>(paths: &[P]) -> String {
+    let named = super::conflict::named_paths(paths);
+    if let [path] = paths {
+        let service = service_of(path.as_ref()).unwrap_or_else(|| "SERVICE".into());
+        return format!(
+            "{named} is missing. A deleted store never empties its service in Studio. Restore the file and push it with `rbx ps {named} -u`, or write it from Studio again with `rbx pl -s {service}`"
+        );
+    }
     format!(
-        "{} is missing. A deleted store never empties its service in Studio. Restore the file and push it with `rbx ps {} -u`, or write it from Studio again with `rbx pl -s {service}`",
-        path.display(),
-        path.display()
+        "{named} are missing. A deleted store never empties its service in Studio. Restore the files and push them with `rbx ps`, or write them from Studio again with `rbx pl`"
     )
+}
+
+/// The service of the store at `path`, from the project's root.
+pub(super) fn service_of(path: &Path) -> Option<String> {
+    crate::project::storage::store_target(path)?
+        .into_iter()
+        .next()
 }
 
 pub(crate) fn short_reconciliation_value(value: Option<&Value>) -> String {
@@ -1155,7 +1165,7 @@ pub(crate) fn merge_settings_entry(
     if !first_pairing && editor.is_none() && studio.is_some() {
         // Studio's store may stand; the files' deletion may not empty the
         // service, so only Studio can be chosen.
-        let mut conflict = Conflict::new(ConflictKind::Store, path, missing_store_message(path))
+        let mut conflict = Conflict::new(ConflictKind::Store, path, missing_store_message(&[path]))
             .only(ConflictSide::Studio);
         conflict.absent = vec!["files".to_string()];
         conflicts.settle(conflict);

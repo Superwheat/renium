@@ -92,9 +92,11 @@ impl Unkept {
         }
     }
 
-    fn row_in(&self, document: &SettingsBytecode) -> Option<usize> {
+    /// Its row in `document`, whose root is the instance at `target`.
+    fn row_in(&self, document: &SettingsBytecode, target: &[String]) -> Option<usize> {
         let mut parent = None;
-        for (depth, name) in self.path_segments.iter().enumerate() {
+        let names = self.path_segments.iter().enumerate();
+        for (depth, name) in names.skip(target.len() - 1) {
             let ordinal = self.path_ordinals.get(depth).copied().unwrap_or(1);
             parent = (document.instances.iter().enumerate())
                 .filter(|(_, instance)| instance.parent_index == parent && instance.name == *name)
@@ -149,9 +151,9 @@ impl Known {
         files: impl FnOnce() -> Result<Vec<u8>>,
         studio: impl FnOnce() -> Result<Vec<u8>>,
     ) -> Result<Option<Vec<u8>>> {
-        let service = crate::project::storage::store_service_name(path);
+        let target = crate::project::storage::store_target(path).unwrap_or_default();
         let mut rows = (self.rows.iter_mut())
-            .filter(|row| row.path_segments.first() == service.as_ref())
+            .filter(|row| !target.is_empty() && row.path_segments.starts_with(&target))
             .peekable();
         if rows.peek().is_none() {
             return Ok(None);
@@ -160,7 +162,9 @@ impl Known {
         let mut studio = decoded_settings_document(Some(&SnapshotEntry::File(studio()?)))?;
         let mut given = false;
         for row in rows {
-            let (Some(wanted), Some(place)) = (row.row_in(&files), row.row_in(&studio)) else {
+            let (Some(wanted), Some(place)) =
+                (row.row_in(&files, &target), row.row_in(&studio, &target))
+            else {
                 continue;
             };
             let (wanted, held) = (row.held(&mut files, wanted), row.held(&mut studio, place));
@@ -287,8 +291,9 @@ fn take(
     }
     let mut read = held.clone();
     verify::mask_reported_pending_fields(path, &desired, &mut read, pending)?;
-    let service = settings_service_name(path, &desired, &held)?;
-    let paths = crate::editor::paths::build_editor_instance_paths(&desired, &service);
+    let mut above = crate::project::storage::store_target(path).unwrap_or_default();
+    let root = above.pop().unwrap_or_default();
+    let paths = crate::editor::paths::build_editor_instance_paths(&desired, &root);
     let places = |document: &SettingsBytecode| {
         (document.instances.iter().enumerate())
             .map(|(row, instance)| (instance.settings_id.clone(), row))
@@ -314,8 +319,8 @@ fn take(
         }
         for (attribute, name) in values.with_left_out((&desired, row), (&mut read, place), unlike) {
             let mut field = Unkept {
-                path_segments: at.path_segments.clone(),
-                path_ordinals: at.path_ordinals.clone(),
+                path_segments: [above.as_slice(), &at.path_segments].concat(),
+                path_ordinals: [&vec![1; above.len()][..], &at.path_ordinals].concat(),
                 class_name: instance.class_name.clone(),
                 name,
                 attribute,

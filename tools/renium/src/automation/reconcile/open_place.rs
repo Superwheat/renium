@@ -127,7 +127,7 @@ impl PlaceState {
             )
         };
         let services = (unknown.iter())
-            .filter_map(|store| crate::project::storage::store_service_name(store))
+            .filter_map(|store| super::merge::service_of(store))
             .collect::<HashSet<_>>();
         let built = ScopeSet::new(&open.scopes);
         let mut hashes = Arc::unwrap_or_clone(self.held()?.hashes);
@@ -385,12 +385,16 @@ pub(crate) fn note_sent_again(
     let Some(sent) = sent_again(context, &identity)? else {
         return Ok(());
     };
+    add_note(summary, sent);
+    Ok(())
+}
+
+pub(super) fn add_note(summary: &mut Map<String, Value>, note: String) {
     let note = match summary.get("note").and_then(Value::as_str) {
-        Some(note) => format!("{sent} {note}"),
-        None => sent,
+        Some(said) => format!("{note} {said}"),
+        None => note,
     };
     summary.insert("note".into(), json!(note));
-    Ok(())
 }
 
 /// Names what was sent again since a Studio opened without it, once.
@@ -398,7 +402,6 @@ pub(crate) fn sent_again(
     context: &BoundContext,
     identity: &PairIdentity,
 ) -> Result<Option<String>> {
-    const NAMED: usize = 5;
     let Some(state) = state_of(context, identity.local_file.as_deref())? else {
         return Ok(None);
     };
@@ -409,24 +412,19 @@ pub(crate) fn sent_again(
         state.held()?,
         last_synced(context, &identity.pair_key())?.unwrap_or_default(),
     );
-    let sent = (open.lost.iter())
+    let mut sent = (open.lost.iter())
         .filter(|path| last.hashes.get(*path) != held.hashes.get(*path))
         .cloned()
         .collect::<Vec<_>>();
+    sent.sort_by_key(|path| is_store_path(path));
     if sent.is_empty() {
         return Ok(None);
     }
     open.lost.retain(|path| !sent.contains(path));
     state.write(&open)?;
-    let mut named = (sent.iter().take(NAMED))
-        .map(|path| conflict_path(path))
-        .collect::<Vec<_>>()
-        .join(", ");
-    if sent.len() > NAMED {
-        named += &format!(" and {} more", sent.len() - NAMED);
-    }
     Ok(Some(format!(
-        "Studio opened this place without work it had taken before, because the place was not saved after it. Sent again: {named}."
+        "Studio opened this place without work it had taken before, because the place was not saved after it. Sent again: {}.",
+        super::conflict::named_paths(&sent)
     )))
 }
 
