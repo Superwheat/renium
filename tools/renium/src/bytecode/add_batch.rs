@@ -9,7 +9,7 @@ use serde_json::{Map, Value, json};
 
 use crate::app::output::print_json_output;
 use crate::bytecode::answer::{LISTED, Refusals, listed, listed_paths};
-use crate::bytecode::assign::{Assigned, assign, places};
+use crate::bytecode::assign::{Assigned, assign, places, split_sign};
 use crate::bytecode::edit::{
     LUAU_AT, NewInstanceValues, bytecode_service_name, change_in_studio, clone_store_subtree,
     luau_target, new_script_source, prepare_new_instance_values,
@@ -18,7 +18,7 @@ use crate::bytecode::edit::{
 use crate::bytecode::explorer::compact_path_string;
 use crate::bytecode::missing::add_missing_parents;
 use crate::bytecode::references::{
-    ReferenceStores, Start, StoreView, Unresolved, WrittenReferences,
+    Holder, ReferenceStores, Start, StoreView, Unresolved, WrittenReferences,
     follow_edited_references_with_short_lived, materialize_referrers, names_of_moved, qualify,
     read_referring_stores,
 };
@@ -870,20 +870,16 @@ impl BatchState<'_> {
         self.stores[store].check_links(parent, false)?;
         let mut refused = Vec::new();
         let NewInstanceValues {
-            mut properties,
+            properties,
             attributes,
             attribute_types,
             given_source,
         } = prepare_new_instance_values(&item.class, props, item.attrs, &mut refused)?;
         refused.iter().for_each(|error| self.refuse(error));
-        let mut unresolved = Vec::new();
-        for (name, value) in &mut properties {
-            match self.qualify(store, value) {
-                Ok(None) => {}
-                Ok(Some(_)) => unresolved.push(name.clone()),
-                Err(error) => self.refuse(&error),
-            }
-        }
+        let references = (properties.iter())
+            .filter(|(_, value)| !WrittenReferences::of(value).is_empty())
+            .map(|(name, _)| name.clone())
+            .collect::<Vec<_>>();
         let state = &mut self.stores[store];
         let row = state.add(AddInstanceSpec {
             settings_id: item.id,
@@ -902,11 +898,9 @@ impl BatchState<'_> {
             self.stores[store].created_by.insert(id.clone(), op);
         }
         let at = (store, row);
-        (self.pending).extend(unresolved.into_iter().map(|property| PendingReference {
-            at,
-            property,
-            op,
-        }));
+        for property in references {
+            self.complete_reference(PendingReference { at, property, op }, false);
+        }
         let mut receipt = Receipt::new(if item.upsert { "upsert" } else { "add" }, at);
         receipt.fields.insert("id".to_string(), json!(id));
         if item.upsert {
@@ -1461,16 +1455,46 @@ impl BatchState<'_> {
         paths
     }
 
-    /// Completes the references in a value an op writes to `store`, against
-    /// the stores as the ops so far leave them.
-    fn qualify(&mut self, store: usize, value: &mut Value) -> Result<Option<Unresolved>> {
-        qualify(value, &mut BatchReferences { batch: self, store })
+    /// Completes a reference an op wrote, against the stores as the ops so far
+    /// leave them. One that names nothing yet waits for the `last` op, and is
+    /// then refused under the op that wrote it.
+    fn complete_reference(&mut self, pending: PendingReference, last: bool) {
+        let (store, row) = pending.at;
+        let state = &self.stores[store];
+        let properties = &state.document.instances[row].properties;
+        let Some(mut value) = properties.get(&pending.property).cloned() else {
+            return;
+        };
+        if state.index.is_removed(row) {
+            return;
+        }
+        let holder = Holder {
+            row,
+            property: &pending.property,
+            early: !last,
+        };
+        let refused = match qualify(
+            &mut value,
+            &mut BatchReferences { batch: self, store },
+            holder,
+        ) {
+            Ok(Some(_)) if !last => {
+                self.pending.push(pending);
+                return;
+            }
+            qualified => qualified.and_then(Unresolved::check),
+        };
+        if let Err(error) = refused {
+            (self.refusals).add(pending.op, &self.labels[pending.op], &error);
+        }
+        self.stores[store].document.instances[row]
+            .properties
+            .insert(pending.property, value);
     }
 
     /// Completes the references that named nothing when their op ran: those
     /// of the instances `copied` of a store as far as they name something by
-    /// now, or without it all of them. One that names nothing when the last op
-    /// has run is refused under the op that wrote it.
+    /// now, or without it all of them.
     fn complete_references(&mut self, copied: Option<(usize, &HashSet<usize>)>) {
         for pending in std::mem::take(&mut self.pending) {
             let (store, row) = pending.at;
@@ -1478,27 +1502,7 @@ impl BatchState<'_> {
                 self.pending.push(pending);
                 continue;
             }
-            let state = &self.stores[store];
-            let properties = &state.document.instances[row].properties;
-            let Some(mut value) = properties.get(&pending.property).cloned() else {
-                continue;
-            };
-            if state.index.is_removed(row) {
-                continue;
-            }
-            let refused = match self.qualify(store, &mut value) {
-                Ok(Some(_)) if copied.is_some() => {
-                    self.pending.push(pending);
-                    continue;
-                }
-                qualified => qualified.and_then(Unresolved::check),
-            };
-            if let Err(error) = refused {
-                (self.refusals).add(pending.op, &self.labels[pending.op], &error);
-            }
-            self.stores[store].document.instances[row]
-                .properties
-                .insert(pending.property, value);
+            self.complete_reference(pending, copied.is_none());
         }
     }
 
@@ -1541,8 +1545,8 @@ impl BatchState<'_> {
                     continue;
                 }
             };
-            let name = name.strip_prefix('@').unwrap_or(&name).to_string();
-            names[usize::from(scope == PropertyScope::Attribute)].push(name);
+            let (name, _) = split_sign(name.strip_prefix('@').unwrap_or(&name));
+            names[usize::from(scope == PropertyScope::Attribute)].push(name.to_string());
         }
         for (key, names) in ["props", "attrs"].into_iter().zip(names) {
             if !names.is_empty() {
@@ -1590,16 +1594,13 @@ impl BatchState<'_> {
             ..
         } = &mut assigned
         {
-            let mut value = value.take();
-            let unresolved = self.qualify(at.0, &mut value)?;
-            let document = &mut self.stores[at.0].document;
-            instance_api::set_instance_property(document, at.1, stored, value, *scope)?;
-            if unresolved.is_some() {
-                self.pending.push(PendingReference {
-                    at,
-                    property: stored.clone(),
-                    op: self.running(),
-                });
+            let value = value.take();
+            let is_reference = !WrittenReferences::of(&value).is_empty();
+            instance_api::set_instance_property(&mut state.document, at.1, stored, value, *scope)?;
+            if is_reference {
+                let property = stored.clone();
+                let op = self.running();
+                self.complete_reference(PendingReference { at, property, op }, false);
             }
         }
         Ok(assigned)

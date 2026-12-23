@@ -10,7 +10,7 @@ const DIFF_VALUE_MAX_STRING_BYTES: usize = 2000;
 const DIFF_VALUE_STRING_PREVIEW_BYTES: usize = 400;
 const SMOOTH_GRID_CHUNK_STUDS: i64 = 128;
 
-const ALL_TERRAIN_MATERIALS: [TerrainMaterials; 21] = [
+pub(crate) const ALL_TERRAIN_MATERIALS: [TerrainMaterials; 21] = [
     TerrainMaterials::Grass,
     TerrainMaterials::Slate,
     TerrainMaterials::Concrete,
@@ -255,7 +255,7 @@ fn format_material_colors_pair(
     Some((before_json, after_json, diff))
 }
 
-fn decode_material_colors(value: &Value) -> Option<MaterialColors> {
+pub(crate) fn decode_material_colors(value: &Value) -> Option<MaterialColors> {
     if let Some((_, bytes)) = decode_base64_value(Some(value)) {
         return MaterialColors::decode(&bytes).ok();
     }

@@ -12,7 +12,7 @@ use crate::bytecode::answer::{Refusals, listed_paths};
 use crate::bytecode::assign::{Assigned, assign, is_assignment};
 use crate::bytecode::missing::add_missing_parents;
 use crate::bytecode::query::parse_property_assignments;
-use crate::bytecode::references::{ReferencedStores, Unresolved};
+use crate::bytecode::references::{Holder, ReferencedStores, Unresolved, WrittenReferences};
 use crate::bytecode::search::unknown_class;
 use crate::bytecode::store_index::StoreIndex;
 use crate::bytecode::target::{
@@ -207,9 +207,18 @@ pub(crate) fn cframe_with_part(
     Ok(json!({ "_type": "CFrame", "components": components }))
 }
 
-/// Whether `name` is a place, as a BasePart has it.
+/// Whether `name` is a place, as a BasePart or a Model has it.
 pub(crate) fn names_place(name: &str) -> bool {
-    ["CFrame", "Position", "Orientation", "Rotation"]
+    is_whole_place(name)
+        || ["Position", "Orientation", "Rotation"]
+            .iter()
+            .any(|place| place.eq_ignore_ascii_case(name))
+}
+
+/// Whether `name` is the position and the orientation of a place in one:
+/// Studio shows the pivot of a Model as its Origin.
+pub(crate) fn is_whole_place(name: &str) -> bool {
+    ["CFrame", "Origin"]
         .iter()
         .any(|place| place.eq_ignore_ascii_case(name))
 }
@@ -328,6 +337,7 @@ pub(crate) fn show_container_places(
             let value = part_of_value(&place.pivot, name);
             properties.extend(value.map(|value| (name.to_string(), value)));
         }
+        properties.insert("Origin".to_string(), place.pivot.clone());
         properties.insert("CFrame".to_string(), place.pivot);
     }
     Ok(())
@@ -1229,15 +1239,10 @@ fn add_store_instance(_lock: SettingsFileLock, request: StoreInstanceRequest) ->
         attribute_types,
         given_source,
     } = prepare_new_instance_values(&class_name, properties, attributes, &mut refused)?;
-    let mut referenced = ReferencedStores::default();
-    let mut to_itself = Vec::new();
-    for (name, value) in properties.iter_mut() {
-        match referenced.qualify(value, &settings_file, &document) {
-            Ok(None) => {}
-            Ok(Some(_)) => to_itself.push(name.clone()),
-            Err(error) => refused.push(error),
-        }
-    }
+    let references = (properties.iter())
+        .filter(|(_, value)| !WrittenReferences::of(value).is_empty())
+        .map(|(name, _)| name.clone())
+        .collect::<Vec<_>>();
     let standing = match (&settings_id, parent_index) {
         (None, Some(parent)) => {
             taken_in_script(&settings_file, &document, parent, &name, &class_name)?
@@ -1267,16 +1272,16 @@ fn add_store_instance(_lock: SettingsFileLock, request: StoreInstanceRequest) ->
             },
         )?
     };
-    // A path that named nothing may name the new instance itself.
-    for name in to_itself {
-        let Some(mut value) = document.instances[added.index]
-            .properties
-            .get(&name)
-            .cloned()
-        else {
-            continue;
+    // With the instance in place, a path may also start at it or lead to it.
+    let mut referenced = ReferencedStores::default();
+    for name in references {
+        let holder = Holder {
+            row: added.index,
+            property: &name,
+            early: false,
         };
-        let qualified = referenced.qualify(&mut value, &settings_file, &document);
+        let mut value = document.instances[added.index].properties[&name].clone();
+        let qualified = referenced.qualify(&mut value, (&settings_file, &document), holder);
         refused.extend(qualified.and_then(Unresolved::check).err());
         document.instances[added.index]
             .properties
