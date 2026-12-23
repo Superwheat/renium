@@ -2996,25 +2996,37 @@ fn attach_conflict_evidence(
         .studio_checkpoint
         .as_ref()
         .and_then(|checkpoint| checkpoint.changed_services(context, studio_state));
-    for conflict in conflicts {
-        if conflict.path.is_empty() {
-            continue;
-        }
-        let relative = PathBuf::from(&conflict.path);
-        if let Ok(modified) = fs::metadata(root.join(&relative)).and_then(|meta| meta.modified()) {
-            conflict.files_changed_at = Some(crate::app::report::utc_stamp(modified));
-        }
+    let evidence_of = |path: &str| {
+        let relative = PathBuf::from(path);
+        let modified = fs::metadata(root.join(&relative)).and_then(|meta| meta.modified());
         let is_store = relative
             .file_name()
             .and_then(|name| name.to_str())
             .is_some_and(is_service_settings_file_name);
-        if let Some(changed) = &changed_services
-            && is_store
-            && let [service] =
-                services_for_snapshot_paths(context, &HashSet::from([relative])).as_slice()
-        {
-            conflict.studio_changed = Some(changed.contains(service));
+        let studio_changed = changed_services
+            .as_ref()
+            .filter(|_| is_store)
+            .and_then(|changed| {
+                match services_for_snapshot_paths(context, &HashSet::from([relative])).as_slice() {
+                    [service] => Some(changed.contains(service)),
+                    _ => None,
+                }
+            });
+        (
+            modified.ok().map(crate::app::report::utc_stamp),
+            studio_changed,
+        )
+    };
+    let mut evidence = HashMap::new();
+    for conflict in conflicts {
+        if conflict.path.is_empty() {
+            continue;
         }
+        let (files_changed_at, studio_changed) = evidence
+            .entry(conflict.path.clone())
+            .or_insert_with_key(|path| evidence_of(path));
+        conflict.files_changed_at.clone_from(files_changed_at);
+        conflict.studio_changed = *studio_changed;
     }
 }
 
