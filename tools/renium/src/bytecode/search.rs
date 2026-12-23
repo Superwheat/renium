@@ -16,7 +16,7 @@ use regex::{Regex, RegexBuilder};
 use serde_json::{Map, Value, json};
 
 use crate::bytecode::edit::{
-    cframe_with_part, is_whole_place, names_place, part_of_property, part_of_value,
+    cframe_with_part, is_whole_place, part_of_property, part_of_value, place_name,
 };
 use crate::bytecode::explorer::compact_path_string;
 use crate::bytecode::target::SEPARATORS;
@@ -181,7 +181,7 @@ impl Searched for StoreInstance<'_> {
     fn property(&self, name: &str) -> Option<Cow<'_, Value>> {
         let instance = &self.document.instances[self.index];
         let Some(value) = entry(&instance.properties, name) else {
-            let placed = names_place(name) && is_model(&instance.class_name);
+            let placed = place_name(name).is_some() && is_model(&instance.class_name);
             let lacks = placed && self.pivot.is_none();
             self.lacks_pivot.set(lacks || self.lacks_pivot.get());
             return place_of(self.pivot.filter(|_| placed)?, name);

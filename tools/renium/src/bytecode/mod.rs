@@ -1052,42 +1052,41 @@ impl<'a> Stores<'a> {
                 self.opened.insert(service, ctx);
             }
         }
-        let places = sought
-            .into_iter()
-            .map(|(word, mut found, mut nearest, value)| {
-                found.sort_unstable();
-                let Some((other_case, least, service, row)) = found.first().cloned() else {
-                    nearest.sort_unstable();
-                    bail!(UnknownName {
-                        typed: word.clone(),
-                        nearest: nearest.into_iter().map(|(_, path)| path).take(5).collect(),
-                        value: value.map(|(_, path)| path),
-                    });
+        let sought = sought.into_iter();
+        let places = sought.map(|(word, mut found, mut nearest, value)| {
+            found.sort_unstable();
+            let Some((other_case, least, service, row)) = found.first().cloned() else {
+                nearest.sort_unstable();
+                bail!(UnknownName {
+                    typed: word.clone(),
+                    nearest: nearest.into_iter().map(|(_, path)| path).take(5).collect(),
+                    value: value.map(|(_, path)| path),
+                });
+            };
+            found.retain(|(case, ..)| *case == other_case);
+            let is_alone =
+                |(_, depth, ..): &(_, usize, _, _)| shared == Shared::Nearest && *depth > least;
+            if found.get(1).is_none_or(is_alone) {
+                return Ok(((service, vec![row]), found.len() - 1));
+            }
+            if found.iter().all(|(_, _, other, _)| *other == service) {
+                let rows = found.into_iter().map(|(.., row)| row).collect::<Vec<_>>();
+                return match shared {
+                    Shared::Nearest => Ok(((service, rows), 0)),
+                    Shared::Refused => {
+                        let document = &self.opened[&service].document;
+                        Err(Target::path(word).ambiguous(document, &rows))
+                    }
                 };
-                found.retain(|(case, ..)| *case == other_case);
-                let is_alone =
-                    |(_, depth, ..): &(_, usize, _, _)| shared == Shared::Nearest && *depth > least;
-                if found.get(1).is_none_or(is_alone) {
-                    return Ok(((service, vec![row]), found.len() - 1));
-                }
-                if found.iter().all(|(_, _, other, _)| *other == service) {
-                    let rows = found.into_iter().map(|(.., row)| row).collect::<Vec<_>>();
-                    return match shared {
-                        Shared::Nearest => Ok(((service, rows), 0)),
-                        Shared::Refused => {
-                            let document = &self.opened[&service].document;
-                            Err(Target::path(word).ambiguous(document, &rows))
-                        }
-                    };
-                }
-                let shown = found.iter().take(target::LISTED);
-                let shown = shown.map(|(_, _, service, row)| self.opened[service].path(*row));
-                let mut listed = shown.collect::<Vec<_>>().join(", ");
-                if found.len() > target::LISTED {
-                    listed += &format!(" and {} more", found.len() - target::LISTED);
-                }
-                Err(target::shared_name(word, found.len(), &listed))
-            });
+            }
+            let shown = found.iter().take(target::LISTED);
+            let shown = shown.map(|(_, _, service, row)| self.opened[service].path(*row));
+            let mut listed = shown.collect::<Vec<_>>().join(", ");
+            if found.len() > target::LISTED {
+                listed += &format!(" and {} more", found.len() - target::LISTED);
+            }
+            Err(target::shared_name(word, found.len(), &listed))
+        });
         Ok(places.collect())
     }
 
@@ -1795,8 +1794,9 @@ fn note_missing_fields(fields: &[Field]) {
 }
 
 /// The instances at `indices` that `search` matches, in rising order but for
-/// the Models whose place it reads, which come last, each given to `found` while it holds the values the search and `counted` read;
-/// `found` ends the search with false.
+/// the Models whose place it reads, which come last, each given to `found`
+/// while it holds the values the search and `counted` read; `found` ends the
+/// search with false.
 fn search_rows(
     document: &mut SettingsBytecode,
     rows: Option<&RowReader>,
@@ -1810,7 +1810,7 @@ fn search_rows(
         let names = names.as_ref()?;
         Some(|name: &str| names.contains(&name.to_ascii_lowercase()))
     };
-    let counts_place = counted.is_some_and(|field| edit::names_place(field.base()));
+    let counts_place = counted.is_some_and(|field| edit::place_name(field.base()).is_some());
     // A Model is matched once the rows below it said where it is.
     let mut unplaced = Vec::new();
     let mut goes_on = true;
@@ -2206,6 +2206,7 @@ fn inspect_in(stores: &mut Stores<'_>, mut args: InspectArgs) -> Result<()> {
         let of_service = found.clone().filter(|(of, _)| of == service);
         ctx.fill(&of_service.map(|(_, found)| found[0]).collect::<Vec<_>>())?;
     }
+    let shown = shown_fields(&args.fields)?;
     let mut noted = Vec::new();
     let (places, names): (Vec<_>, Vec<_>) = places.into_iter().unzip();
     let asked = (places.iter().zip(names)).filter(|((_, place), _)| place.is_ok());
@@ -2220,9 +2221,13 @@ fn inspect_in(stores: &mut Stores<'_>, mut args: InspectArgs) -> Result<()> {
             names if names.is_empty() => args.fields.clone(),
             names => std::iter::once("path".to_string()).chain(names).collect(),
         };
-        let shown = shown_fields(&requested)?;
-        ctx.fill_shown(&[first], &shown)?;
-        noted.extend(shown);
+        if requested == args.fields {
+            ctx.fill_shown(&[first], &shown)?;
+        } else {
+            let named = shown_fields(&requested)?;
+            ctx.fill_shown(&[first], &named)?;
+            noted.extend(named);
+        }
         let requested = requested.join(",");
         let fields = parse_requested_fields(Some(&requested));
         let lines = tree_text::prints_inspected(mode, &requested);
@@ -2262,6 +2267,7 @@ fn inspect_in(stores: &mut Stores<'_>, mut args: InspectArgs) -> Result<()> {
         }
         Ok(Printed::Text(text))
     });
+    noted.extend(shown);
     note_missing_fields(&noted);
     printed
 }

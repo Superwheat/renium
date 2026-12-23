@@ -10,7 +10,7 @@ use rbx_reflection::ReflectionDatabase;
 use serde_json::{Map, Value, json};
 
 use crate::app::output::print_json_output;
-use crate::bytecode::edit::{PLACED_BY, container_place, names_place};
+use crate::bytecode::edit::{PLACED_BY, container_place, place_name};
 use crate::bytecode::search::{
     self, ClassProperty, Field, FieldScope, Search, Searched, Test, names_asset, part_at,
 };
@@ -382,7 +382,7 @@ impl Searched for PlaceInstance<'_> {
 
     fn property(&self, name: &str) -> Option<Cow<'_, Value>> {
         let Some((name, value)) = saved_property(self.instance, name) else {
-            let placed = names_place(name) && search::is_model(self.class_name());
+            let placed = place_name(name).is_some() && search::is_model(self.class_name());
             let pivot = placed.then(|| self.pivot()).flatten()?;
             return Some(Cow::Owned(search::place_of(&pivot, name)?.into_owned()));
         };
