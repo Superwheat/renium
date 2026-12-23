@@ -7,7 +7,7 @@ use crate::bytecode::edit_distance;
 
 /// A command line and the words that ask for it, beside its names.
 const JOBS: &[(&str, &str)] = &[
-    ("rev", "undo rollback revert restore history"),
+    ("rev", "undo redo rollback revert restore history"),
     ("sx", "close quit exit x"),
     ("sx --save", "save"),
     ("play -x", "stop end x game"),
@@ -29,7 +29,7 @@ const JOBS: &[(&str, &str)] = &[
         "unused unreferenced unrequired dead orphans",
     ),
     ("se", "replace substitute edit patch text e"),
-    ("se --new", "write new create"),
+    ("se --new", "write new create touch"),
     ("iu", "upload"),
     ("co", "logs log console output errors warnings"),
     ("tr", "ls list hierarchy"),
@@ -55,7 +55,7 @@ const JOBS: &[(&str, &str)] = &[
         "shift offset raise lower nudge height",
     ),
     ("bg", "property attribute"),
-    ("ba", "new insert add"),
+    ("ba", "new insert add mkdir"),
     ("ba --batch", "html css figma convert import ui"),
     ("cp", "duplicate copy"),
     ("mv", "reparent"),

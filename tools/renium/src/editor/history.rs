@@ -14,6 +14,7 @@ use crate::app::output::{log_global, print_json_output, print_json_result};
 use crate::app::timing::current_millis;
 use crate::automation::reconcile::{history as sync_history, is_source_path};
 use crate::automation::tools::script_there_or_removed;
+use crate::bytecode::target::leading_service;
 use crate::bytecode::{
     FolderSpellings, SourcePathsBefore, acquire_settings_file_lock, apply_file_mutations,
     collect_source_path_updates, same_file,
@@ -28,6 +29,7 @@ use crate::project::experience::project_path;
 use crate::project::layout::apply_configured_project_layout;
 use crate::project::sourcemap::path_to_sourcemap_relative;
 use crate::rbx::encode::rbx_serialized_property_name_for_logical;
+use crate::roblox::services::DEFAULT_SYNC_SERVICES;
 use crate::settings::bytecode::{
     SettingsBytecode, encode_settings_bytecode, reindex_reference_indices,
 };
@@ -492,8 +494,15 @@ fn requested_file(project_root: &Path, src_root: &Path, path: &Path) -> Result<P
     if removed.iter().any(|path| path_key(path) == path_key(&file)) {
         return Ok(file);
     }
-    match script_there_or_removed(project_root, src_root, &path.to_string_lossy(), &removed) {
+    let typed = path.to_string_lossy();
+    match script_there_or_removed(project_root, src_root, &typed, &removed) {
         Err(_) if is_source_path(path) => Ok(file),
+        Err(error) => match leading_service(&typed, |name| DEFAULT_SYNC_SERVICES.contains(&name)) {
+            Some(service) => bail!(
+                "{error}. `rbx rev --service {service}` takes back the newest command that changed {service}, instances and scripts"
+            ),
+            None => Err(error),
+        },
         script => script,
     }
 }

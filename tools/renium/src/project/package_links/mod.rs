@@ -3073,6 +3073,11 @@ pub(crate) struct LinkCFrame {
 }
 
 impl LinkCFrame {
+    pub(crate) const IDENTITY: Self = Self {
+        position: [0.0; 3],
+        rotation: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+    };
+
     pub(crate) fn from_json(value: &Value) -> Option<Self> {
         let components = value
             .as_array()
@@ -3133,7 +3138,10 @@ impl LinkCFrame {
 
     pub(crate) fn to_json(self, quantize: bool) -> Value {
         let normalize = |value: f64| {
-            let value = value as f32 as f64;
+            let value = match value.abs() < 1e-9 {
+                true => 0.0,
+                false => f64::from(value as f32),
+            };
             if quantize {
                 (value * 10_000.0).round() / 10_000.0
             } else {
@@ -3316,11 +3324,12 @@ pub(crate) fn transform_linked_model(
         let Some(property) = linked_model_property(&instance.class_name)? else {
             continue;
         };
-        let Some(current) = instance
-            .properties
-            .get(property)
-            .and_then(LinkCFrame::from_json)
-        else {
+        // A part without a stored CFrame stands at the origin.
+        let current = match instance.properties.get(property) {
+            Some(stored) => LinkCFrame::from_json(stored),
+            None => (property == "CFrame").then_some(LinkCFrame::IDENTITY),
+        };
+        let Some(current) = current else {
             continue;
         };
         instance.properties.insert(

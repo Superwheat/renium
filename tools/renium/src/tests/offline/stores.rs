@@ -96,6 +96,7 @@ fn find_filters_by_name_class_tag_property_attribute_and_fields() {
         "is:Part Position.Y=4",
         "Color=#ff8000",
         "Color=255,128,0",
+        "Color=Color3.fromRGB(255, 128, 0)",
         "Material=wood",
         "Material=Enum.Material.Wood",
         "Transparency=0.50 CanCollide=true",
@@ -176,7 +177,7 @@ fn a_find_goes_on_with_what_is_left_out() {
             "-p",
             "Anchored=true",
         ],
-        &["f", "ReplicatedStorage,Workspace", "-p", "Material=Wood"],
+        &["f", "replicatedstorage,Workspace", "-p", "Material=Wood"],
         &["f", "Lobby", "-n", "Door"],
         &["f", "lobby/door"],
         &["f", "workspace", "-n", "Door"],
@@ -1005,6 +1006,45 @@ fn batch_runs_every_op_type_with_every_scope_selector() {
 }
 
 #[test]
+fn a_read_batch_names_every_op_it_refuses() {
+    let fx = Fixture::new("batch-refusals");
+    let ops = r#"[{"type":"search","q":"is:Prat"},{"type":"counts"},{"type":"search","q":"Anchored=maybe"}]"#;
+    let store = fx.store_arg("Workspace");
+    let refused = fx.text(&["bb", "-f", &store, "-j", ops]).err();
+    let starts = (refused.lines())
+        .map(|line| line.split(':').next().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(starts, ["Batch op 0", "Batch op 2"], "{refused}");
+}
+
+#[test]
+fn a_model_moves_every_part_it_holds() {
+    let fx = Fixture::new("model-move");
+    let mut document = workspace_document();
+    let cart = document.instances.len();
+    document.instances.extend([
+        settings_instance("cart", "Cart", "Model", Some(0)),
+        settings_instance("body", "Body", "Part", Some(cart)),
+        settings_instance("wheel", "Wheel", "Part", Some(cart)),
+    ]);
+    fx.write_store("Workspace", &document);
+    let store = fx.store_arg("Workspace");
+    let place = |part: &str| {
+        let place = fx.both(&["bg", "-f", &store, part, "Position"]);
+        ["x", "y", "z"].map(|axis| place[axis].as_f64().unwrap())
+    };
+    // A part that saves no place stands at the origin.
+    for (moved, body, wheel) in [
+        ("Cart.Wheel", [0.0, 0.0, 0.0], [4.0, 0.0, 0.0]),
+        ("Cart", [2.0, 0.0, 0.0], [6.0, 0.0, 0.0]),
+    ] {
+        fx.text(&["bs", "-f", &store, moved, "-p", "Position=4,0,0"])
+            .ok();
+        assert_eq!([place("Cart.Body"), place("Cart.Wheel")], [body, wheel]);
+    }
+}
+
+#[test]
 fn set_property_refuses_the_workspace_viewport_camera() {
     let fx = Fixture::new("viewport-camera");
     let mut document = workspace_document();
@@ -1355,6 +1395,7 @@ fn set_property_stores_a_value_in_the_property_type_or_refuses_it() {
     );
     for (flag, query, name) in [
         ("--where", "Color=[255,136,255]", "Door"),
+        ("--where", "Color=#f8f", "Door"),
         ("--where", "Size=1,4,6", "Door"),
         ("--where", "Image=rbxassetid*", "Icon"),
         ("-p", "Image=rbxassetid://1818", "Icon"),
@@ -1436,6 +1477,11 @@ fn set_property_stores_a_value_in_the_property_type_or_refuses_it() {
             "Door",
             &["Color=Color3.new(255, 0, 0)"],
             "from 0 to 1, got 255; write Color3.fromRGB(255, 0, 0)",
+        ),
+        (
+            "Door",
+            &["Size=Vector3.new(width, 2, 3)"],
+            "width has no value here",
         ),
         ("Door", &["Material=Enum.Axis.X"], "an Enum.Material item"),
         (

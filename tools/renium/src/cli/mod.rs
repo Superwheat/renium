@@ -68,7 +68,7 @@ pub(crate) fn commands_entering_a_project() -> clap::Command {
         "image",
         "input",
         "model",
-        "ops_file",
+        "ops",
         "other",
         "ours",
         "out",
@@ -306,7 +306,7 @@ pub(super) struct ComparePlaceArgs {
         help = "Compare this instance subtree: its path, a script's file, or a name only one instance has (repeatable)"
     )]
     pub(super) path: Vec<String>,
-    #[arg(long,value_name="FILE",num_args=1..,conflicts_with="full",help="Compare selected relative script paths between two project folders")]
+    #[arg(long,value_name="FILE",num_args=1..,conflicts_with="full",help="Compare only these script files of two project folders or revisions, by their paths in the project")]
     pub(super) scripts: Vec<PathBuf>,
     #[arg(
         long,
@@ -322,7 +322,7 @@ pub(super) struct ComparePlaceArgs {
     #[arg(
         value_name = "AGAINST",
         conflicts_with = "against",
-        help = "The after state, in the same forms (default: this project's files); same as --against"
+        help = "The after state, in the same forms (default: this project's files), same as --against; or what to compare, same as --path: a script file, or a path that starts with a service"
     )]
     pub(super) other: Option<PathBuf>,
     #[arg(
@@ -4355,21 +4355,14 @@ pub(super) struct BytecodeExplorerBatchArgs {
     #[arg(help = "Project root directory", long)]
     pub(super) project_root: Option<PathBuf>,
     #[arg(
-        help = "Operations JSON",
+        help = "The operations: JSON, a file of it, or - for stdin",
         short = 'j',
-        long = "ops",
-        alias = "ops-json",
-        value_name = "JSON",
-        conflicts_with = "ops_file"
-    )]
-    pub(super) ops_json: Option<String>,
-    #[arg(
-        help = "Operations JSON file (- for stdin)",
-        short = 'J',
+        short_alias = 'J',
         long,
-        value_name = "PATH"
+        aliases = ["ops-json", "ops-file", "batch"],
+        value_name = "JSON|PATH"
     )]
-    pub(super) ops_file: Option<PathBuf>,
+    pub(super) ops: PathBuf,
     #[arg(
         help = "Detail level: compact, summary, detail or full",
         short,
@@ -4842,7 +4835,10 @@ pub(super) struct LinkBreakArgs {
     pub(super) manifest: PathBuf,
     #[arg(help = "Break every target of this link id", long, value_name = "ID")]
     pub(super) link: Option<String>,
-    #[arg(help = "Break a single target: the owning service", long)]
+    #[arg(
+        help = "Break a single target: its service, for a --path that does not start with it",
+        long
+    )]
     pub(super) service: Option<String>,
     #[arg(
         help = "Break a single target: its path, Service.Folder.Name or a JSON array",
@@ -4948,8 +4944,11 @@ pub(super) struct LinkAddArgs {
 
 #[derive(Args)]
 pub(super) struct LinkTargetArgs {
-    #[arg(help = "Target service", long)]
-    pub(super) service: String,
+    #[arg(
+        help = "Target service, for a --path that does not start with it",
+        long
+    )]
+    pub(super) service: Option<String>,
     #[arg(
         help = "Target path: Service.Folder.Name (Name[2] for the second of that name), or a JSON array where a name holds a dot",
         long = "path",
@@ -4982,8 +4981,12 @@ pub(super) struct LinkMoveTargetArgs {
         default_value = "renium-link.json"
     )]
     pub(super) manifest: PathBuf,
-    #[arg(help = "Current service", long, value_name = "SERVICE")]
-    pub(super) old_service: String,
+    #[arg(
+        help = "Current service, for an --old-path that does not start with it",
+        long,
+        value_name = "SERVICE"
+    )]
+    pub(super) old_service: Option<String>,
     #[arg(
         help = "Current target path: Service.Folder.Name or a JSON array",
         long = "old-path",
@@ -4997,8 +5000,12 @@ pub(super) struct LinkMoveTargetArgs {
         default_value = "[]"
     )]
     pub(super) old_path_ordinals_json: String,
-    #[arg(help = "New service", long, value_name = "SERVICE")]
-    pub(super) new_service: String,
+    #[arg(
+        help = "New service, for a --new-path that does not start with it",
+        long,
+        value_name = "SERVICE"
+    )]
+    pub(super) new_service: Option<String>,
     #[arg(
         help = "New target path: Service.Folder.Name or a JSON array",
         long = "new-path",

@@ -21,7 +21,7 @@ use crate::bytecode::target::{
     Shared, Target, leading_service, place_parent_words, place_project_target, place_project_words,
 };
 use crate::bytecode::{
-    PushedMatches, UnknownName, apply_file_mutations, bytecode_set_property,
+    PushedMatches, UnknownName, apply_file_mutations, bytecode_set_property, find_service_store,
     missing_service_store_error, parse_path_segments, place_names, read_store,
     take_in_script_files,
 };
@@ -112,10 +112,10 @@ impl Structures {
     fn read(&mut self, settings_file: &Path) -> Result<&SettingsBytecode> {
         Ok(match self.0.entry(path_key(settings_file)) {
             Entry::Occupied(entry) => entry.into_mut(),
-            Entry::Vacant(_) if !settings_file.is_file() => {
-                return Err(missing_service_store_error(settings_file));
+            Entry::Vacant(entry) => {
+                find_service_store(settings_file)?;
+                entry.insert(read_store(settings_file)?.0)
             }
-            Entry::Vacant(entry) => entry.insert(read_store(settings_file)?.0),
         })
     }
 }
@@ -136,9 +136,10 @@ fn stage_reading(
     services: &[&str],
 ) -> Result<(config::ProjectionStage, Structures)> {
     let source_root = loaded.root.join(&loaded.project.source_root);
+    // A service that stays without a store is told where a target is not found.
     let stores = (services.iter())
         .map(|service| service_settings_path(&source_root.join(service)))
-        .filter(|store| store.is_file())
+        .filter(|store| find_service_store(store).is_ok())
         .collect::<Vec<_>>();
     let (stage, read) = std::thread::scope(|scope| {
         let reading = scope.spawn(|| {

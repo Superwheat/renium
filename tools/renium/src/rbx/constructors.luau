@@ -381,6 +381,11 @@ for name, constructors in library do
 	end
 end
 library.math = math
+setmetatable(library, {
+	__index = function(_, missing)
+		error(`{missing} has no value here; write constants`, 0)
+	end,
+})
 
 -- JSON has no word for a number without end.
 local function plain(given)

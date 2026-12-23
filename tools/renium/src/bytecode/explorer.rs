@@ -13,6 +13,7 @@ use serde_json::{Map, Value, json};
 
 use crate::app::output::{OutputMode, print_json_output};
 use crate::app::timing::elapsed_ms;
+use crate::bytecode::add_batch::read_batch_input;
 use crate::bytecode::answer::Refusals;
 use crate::bytecode::edit::has_direct_package_link_child;
 use crate::bytecode::search::{
@@ -35,6 +36,7 @@ use crate::project::commands::load_structural_project;
 use crate::project::config;
 use crate::project::layout::apply_configured_project_layout;
 use crate::roblox::services::{DEFAULT_SYNC_SERVICES, explorer_service_order};
+use crate::settings::EXTERNAL_SOURCE_MARKER;
 use crate::settings::bytecode::blocks::RowReader;
 use crate::settings::bytecode::{
     SETTINGS_BINARY_VERSION, SettingsBytecode, SettingsBytecodeInstance,
@@ -466,27 +468,6 @@ fn insert_project_node_metadata(
     }
 }
 
-fn read_bytecode_explorer_batch_ops(
-    args: &BytecodeExplorerBatchArgs,
-) -> Result<Vec<BytecodeExplorerBatchOp>> {
-    let raw = if let Some(raw) = args.ops_json.as_deref() {
-        raw.to_string()
-    } else if let Some(path) = args.ops_file.as_deref() {
-        let inline = path.to_str().map(str::trim_start);
-        if path == Path::new("-") {
-            crate::app::context::read_stdin_to_string()?
-        } else if let Some(inline) = inline.filter(|text| text.starts_with(['{', '['])) {
-            inline.to_string()
-        } else {
-            fs::read_to_string(path)
-                .with_context(|| format!("Failed to read {}", path.display()))?
-        }
-    } else {
-        bail!("Provide -j/--ops, --ops-json, or -J/--ops-file")
-    };
-    parse_bytecode_explorer_batch_ops(&raw)
-}
-
 fn parse_bytecode_explorer_batch_ops(raw: &str) -> Result<Vec<BytecodeExplorerBatchOp>> {
     let raw = raw.trim_start_matches('\u{feff}');
     // Select the envelope before decoding. Retrying a malformed object as an
@@ -577,12 +558,13 @@ fn bytecode_batch_instance_index(
 }
 
 /// Saved fields a reader does not ask for: what the engine recomputes on
-/// load or owns (cached mesh and physics numbers, file-local ids) and values
-/// that are only a binary payload. A read leaves them out unless they are
-/// named or everything is asked for.
+/// load or owns (cached mesh and physics numbers, file-local ids), values that
+/// are only a binary payload and the mark of a script whose text is a file. A
+/// read leaves them out unless they are named or everything is asked for.
 fn hidden_by_default(name: &str, value: &Value) -> bool {
     crate::settings::equivalence::reconciliation_property_is_derived(name)
         || matches!(name, "UniqueId" | "HistoryId" | "MeshSize")
+        || name == "Source" && value == EXTERNAL_SOURCE_MARKER
         || name != "MaterialColors"
             && crate::settings::held::resolve(value)
                 .get("base64")
@@ -842,7 +824,7 @@ pub(crate) fn bytecode_explorer_batch(args: BytecodeExplorerBatchArgs) -> Result
 }
 
 pub(crate) fn bytecode_explorer_batch_result(mut args: BytecodeExplorerBatchArgs) -> Result<Value> {
-    let mut ops = read_bytecode_explorer_batch_ops(&args)?;
+    let mut ops = parse_bytecode_explorer_batch_ops(&read_batch_input(&args.ops)?)?;
     if ops.is_empty() {
         bail!("Batch request is empty")
     }
@@ -1077,9 +1059,14 @@ pub(crate) fn bytecode_explorer_batch_result(mut args: BytecodeExplorerBatchArgs
 
     let top_mode = OutputMode::parse(args.output.as_deref().unwrap_or("compact"))?;
     let mut results = Vec::with_capacity(ops.len());
-    for op in &ops {
-        results.push(bytecode_explorer_batch_op_json(&mut ctx, op)?);
+    let mut refusals = Refusals::default();
+    for (position, op) in ops.iter().enumerate() {
+        match bytecode_explorer_batch_op_json(&mut ctx, op) {
+            Ok(result) => results.push(result),
+            Err(error) => refusals.add(position, &format!("Batch op {position}"), &error),
+        }
     }
+    refusals.check()?;
     let mut response = Map::new();
     insert_top_field(
         &mut response,

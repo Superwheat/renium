@@ -29,7 +29,7 @@ use crate::project::storage::service_directories;
 use crate::rbx::model::{ProjectPlace, RbxPlaceFormat};
 use crate::system::files::{
     absolutize_for_daemon as absolute_path, atomic_write_file, exact_path_key as path_text,
-    place_file_path, write_bytes_if_changed,
+    path_word, place_file_path, write_bytes_if_changed,
 };
 
 mod build_watch;
@@ -80,21 +80,30 @@ pub enum InitFeature {
 
 #[derive(Clone, Args)]
 pub struct BuildArgs {
-    #[arg(short, long, value_name = "PATH")]
+    #[arg(
+        help = "File to write: .rbxl or .rbxlx for the place, .rbxm or .rbxmx for one instance (default: build/NAME)",
+        short,
+        long,
+        value_name = "PATH"
+    )]
     pub output: Option<PathBuf>,
-    #[arg(long)]
+    #[arg(help = "Project file to build instead of the nearest one", long)]
     pub project: Option<PathBuf>,
-    #[arg(long)]
+    #[arg(help = "Build again after every change of the files", long)]
     pub watch: bool,
-    #[arg(long)]
+    #[arg(help = "Also write sourcemap.json", long)]
     pub sourcemap: bool,
-    #[arg(long)]
+    #[arg(help = "Build a Studio plugin, a model file", long)]
     pub plugin: bool,
-    #[arg(long, value_name = "SERVICE.INSTANCE")]
+    #[arg(
+        help = "The instance a model file is built of (default: buildTarget of the project)",
+        long,
+        value_name = "SERVICE.INSTANCE"
+    )]
     pub target: Option<String>,
-    #[arg(long, value_enum, default_value_t = ToolPolicy::Auto)]
+    #[arg(help = "Install the packages of wally.toml first", long, value_enum, default_value_t = ToolPolicy::Auto)]
     pub wally: ToolPolicy,
-    #[arg(long = "ts", value_enum, default_value_t = ToolPolicy::Auto)]
+    #[arg(help = "Run the roblox-ts compiler first", long = "ts", value_enum, default_value_t = ToolPolicy::Auto)]
     pub typescript: ToolPolicy,
 }
 
@@ -450,11 +459,25 @@ fn validate_init_output_types(files: &[(PathBuf, Vec<u8>)], source_directory: &P
 }
 
 fn format_init_plan(action: &str, plan: &InitPlan, completed: bool) -> String {
-    let (create, update, keep, directories) = if completed {
-        ("created", "updated", "kept", "created directories")
+    let (create, update) = if completed {
+        ("created", "updated")
     } else {
-        ("create", "update", "keep", "create directories")
+        ("create", "update")
     };
+    let directories = plan.directories.iter().map(|path| format!("{path}/"));
+    let created = plan.create.iter().cloned().chain(directories);
+    let mut parts = vec![
+        (create, created.collect::<Vec<_>>()),
+        (update, plan.update.clone()),
+    ];
+    parts.retain(|(_, paths)| !paths.is_empty());
+    if parts.is_empty() {
+        parts.push(("kept", plan.keep.clone()));
+    }
+    let parts = parts
+        .iter()
+        .map(|(verb, paths)| format!("{verb} {}", format_init_paths(paths)));
+    let parts = parts.collect::<Vec<_>>().join("; ");
     let converted = plan.converted.as_deref().map_or(String::new(), |name| {
         format!(
             ", converted {name}{}",
@@ -466,17 +489,22 @@ fn format_init_plan(action: &str, plan: &InitPlan, completed: bool) -> String {
         .as_deref()
         .map_or(String::new(), |warning| format!("\n{warning}"));
     format!(
-        "{action} {}: {create} {}, {update} {}, {keep} {}, {directories} {}{converted}{warning}",
+        "{action} {}: {parts}{converted}{warning}",
         plan.root.display(),
-        format_init_paths(&plan.create),
-        format_init_paths(&plan.update),
-        format_init_paths(&plan.keep),
-        format_init_paths(&plan.directories),
     )
 }
 
+/// The paths of a plan, with the agent guides as their folder.
 fn format_init_paths(paths: &[String]) -> String {
-    format!("{} [{}]", paths.len(), paths.join(", "))
+    let guides = |path: &&String| path.starts_with("RENIUM/");
+    let mut shown = (paths.iter())
+        .filter(|path| !guides(path))
+        .cloned()
+        .collect::<Vec<_>>();
+    if paths.iter().any(|path| guides(&path)) {
+        shown.push("RENIUM/".to_string());
+    }
+    shown.join(", ")
 }
 
 fn project_package_manager(root: &Path) -> Result<PathBuf> {
@@ -539,10 +567,14 @@ fn create_directories_tracked(path: &Path, created: &mut Vec<PathBuf>) -> Result
     Ok(())
 }
 
-pub fn run_build(args: BuildArgs, global_project: Option<&Path>) -> Result<()> {
+pub fn run_build(mut args: BuildArgs, global_project: Option<&Path>) -> Result<()> {
     crate::app::timing::set_quiet_timings(true);
     crate::set_global_stream_output(args.watch);
     let mut loaded = config::load_project(args.project.as_deref().or(global_project), None)?;
+    if let Some(target) = &mut args.target {
+        let project = ProjectSourceArgs::at(&loaded.root);
+        crate::bytecode::place_names(&project, std::slice::from_mut(target), false)?;
+    }
     let output = args.output.clone().unwrap_or_else(|| {
         let name = loaded
             .project
@@ -661,7 +693,7 @@ pub(crate) fn doctor_result(
             } else if project_marker_exists {
                 "Fix the existing project file, then run `rbx doctor` again".to_string()
             } else {
-                format!("Run `rbx init {}` or pass --project", root.display())
+                format!("Run `rbx init {}` or pass --project", path_word(root))
             }),
         }),
     }

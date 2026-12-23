@@ -26,9 +26,11 @@ use crate::editor::paths::StorePaths;
 use crate::project::place_diff_values::{ALL_TERRAIN_MATERIALS, decode_material_colors};
 use crate::rbx::decode::rbx_reflection_class_is_a;
 use crate::rbx::encode::{
-    json_to_rbx_color3, other_content_uri_name, rbx_logical_property_name, rbx_property_descriptor,
-    rbx_serialized_property_name_for_logical, saved_property, strip_enum_prefix,
+    json_to_rbx_brick_color, json_to_rbx_color3, other_content_uri_name, rbx_logical_property_name,
+    rbx_property_descriptor, rbx_serialized_property_name_for_logical, saved_property,
+    strip_enum_prefix,
 };
+use crate::rbx::given::{Reads, given};
 use crate::settings::bytecode::{SettingsBytecode, settings_reference_index};
 use crate::settings::equivalence::legacy_property_migration;
 
@@ -621,14 +623,20 @@ impl From<bool> for Fit {
 pub(crate) struct Wanted {
     text: String,
     quoted: bool,
+    color: OnceCell<Option<String>>,
 }
 
 impl Wanted {
-    fn exact(text: &str) -> Self {
+    fn new(text: String, quoted: bool) -> Self {
         Self {
-            text: text.to_string(),
-            quoted: true,
+            text,
+            quoted,
+            color: OnceCell::new(),
         }
+    }
+
+    fn exact(text: &str) -> Self {
+        Self::new(text.to_string(), true)
     }
 
     fn fit(&self, text: &str) -> Fit {
@@ -663,16 +671,17 @@ impl Wanted {
         listed.split([',', ';']).map(one).collect()
     }
 
-    /// The color of `#ff0000`, `255,0,0` or `[1,0,0]`, as it prints.
-    fn color(&self) -> Option<String> {
-        if let Some(hex) = self.text.strip_prefix('#') {
-            let is_color = hex.len() == 6 && hex.bytes().all(|byte| byte.is_ascii_hexdigit());
-            return is_color.then(|| self.text.to_ascii_lowercase());
-        }
-        let numbers = self.numbers().filter(|numbers| numbers.len() == 3)?;
-        let color = json_to_rbx_color3(&json!(numbers))?;
-        let color = json!({ "_type": "Color3", "r": color.r, "g": color.g, "b": color.b });
-        Some(value_text(&color, Place::Line))
+    /// The color of `#ff0000`, `#f00`, `255,0,0`, `Color3.new(1,0,0)` or the
+    /// name of a BrickColor, as it prints.
+    fn color(&self) -> Option<&str> {
+        let read = || {
+            let given = Reads::Typed.read(given(&self.text)).ok()?;
+            let color = json_to_rbx_color3(&given)
+                .or_else(|| Some(json_to_rbx_brick_color(&given)?.to_color3uint8().into()))?;
+            let color = json!({ "_type": "Color3", "r": color.r, "g": color.g, "b": color.b });
+            Some(value_text(&color, Place::Line))
+        };
+        self.color.get_or_init(read).as_deref()
     }
 
     /// Whether `value` means what is wanted, in any form it can be written:
@@ -1197,10 +1206,7 @@ impl Test {
         let quoted = rest.len() > 1 && rest.starts_with(['"', '\'']) && rest.ends_with(&rest[..1]);
         let wanted = match quoted {
             true => Wanted::exact(&parser.quoted()?),
-            false => Wanted {
-                text: rest.to_string(),
-                quoted: false,
-            },
+            false => Wanted::new(rest.to_string(), false),
         };
         Comparison::new(field, sign, operator, wanted).map(Self::Compare)
     }
@@ -1442,10 +1448,7 @@ impl Parser<'_> {
         }
         let text = self.until(|_| false);
         ensure!(!text.is_empty(), missing());
-        Ok(Wanted {
-            text,
-            quoted: false,
-        })
+        Ok(Wanted::new(text, false))
     }
 
     /// The text between two quotes, `\"` and `\n` read as in JSON between

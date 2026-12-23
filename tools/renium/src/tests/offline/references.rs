@@ -27,7 +27,10 @@ fn stored_reference(fx: &Fixture, service: &str, holder: &str) -> Value {
 #[test]
 fn a_partial_place_build_names_a_reference_into_a_service_it_leaves_out() {
     let fx = outside_reference_fixture("partial-build");
-    set_reference(&fx, "Workspace", "Target", &UTIL.join("."));
+    let store = fx.store_arg("Workspace");
+    fx.text(&["ba", "-f", &store, "-n", "Target", "-c", "ObjectValue"])
+        .ok();
+    set_reference(&fx, "Workspace", "Target[2]", &UTIL.join("."));
     // Workspace.Clash has Util's id and is the only instance with it in a
     // build of Workspace alone.
     let place = fx.path("partial.rbxl");
@@ -35,7 +38,7 @@ fn a_partial_place_build_names_a_reference_into_a_service_it_leaves_out() {
     assert_eq!(
         fx.text(&build).ok()["warning"],
         json!(
-            "Left empty, as the file does not hold what they refer to: Workspace.Target.Value (to ServerScriptService.Tools.Util)"
+            "Left empty, as the file does not hold what they refer to: Workspace.Target[2].Value (to ServerScriptService.Tools.Util)"
         )
     );
 }
