@@ -384,6 +384,13 @@ fn install_registers_claude_code_and_codex_once_and_uninstall_restores_them() {
     assert_eq!(fs::read_to_string(&codex_path).unwrap(), codex);
 }
 
+/// A publish that only says what it would do, held like any other.
+fn dry_publish(scratch: &Scratch) -> Value {
+    fs::write(scratch.0.join("a.rbxlx"), "<roblox version=\"4\"></roblox>").unwrap();
+    let words = "publish --open-cloud --file a.rbxlx --universe 1 --place-id 2 --dry-run";
+    json!(words.split(' ').collect::<Vec<_>>())
+}
+
 fn texts(result: &Value) -> Vec<&str> {
     let content = result["content"].as_array().unwrap().iter();
     content.map(|item| item["text"].as_str().unwrap()).collect()
@@ -405,30 +412,30 @@ fn a_stopped_batch_goes_on_with_only_the_corrected_step() {
     .enumerate()
     {
         let scratch = Scratch::new(&format!("stopped-{index}"));
-        let guide = scratch.0.join("RENIUM.md");
+        let publish = dry_publish(&scratch);
         let mut server = Server::start(&scratch);
         let result = server.call(json!({
-            "steps": [["ck", "-"], failing, ["init"], ["ps", "--help"], ["ck", "-"]],
+            "steps": [["ck", "-"], failing, publish, ["init"], ["ps", "--help"], ["ck", "-"]],
             "stdin": "return 1\n",
         }));
         assert_eq!(result["isError"], true, "{result}");
         let shown = texts(&result);
-        assert_eq!(shown.len(), 5, "{result}");
-        assert!(shown[2].contains("Usage:"), "{result}");
-        assert!(shown[3].contains("\"checked\":1"), "{result}");
+        assert_eq!(shown.len(), 6, "{result}");
+        assert!(scratch.0.join("RENIUM.md").exists(), "{result}");
+        assert!(shown[3].contains("Usage:"), "{result}");
+        assert!(shown[4].contains("\"checked\":1"), "{result}");
         assert!(
-            shown[4].starts_with("step 2 failed; skipped step 3. "),
+            shown[5].starts_with("step 2 failed; skipped step 3. "),
             "{result}"
         );
-        assert!(!guide.exists());
 
-        let resume = json!({"resume": batch_token(&result), "steps": [["ck", "-"]]});
+        let resume = json!({"resume": batch_token(&result), "steps": [["ck", "-"], publish]});
         let resumed = server.call(resume.clone());
         assert_eq!(resumed["isError"], false, "{resumed}");
         let shown = texts(&resumed);
         assert_eq!(shown.len(), 2, "{resumed}");
         assert!(shown[0].contains("\"checked\":1"), "{resumed}");
-        assert!(guide.exists());
+        assert!(shown[1].contains("dryRun"), "{resumed}");
         let again = server.request("tools/call", json!({"name": "rbx", "arguments": resume}));
         assert_eq!(again["error"]["code"], -32602, "{again}");
     }
@@ -437,7 +444,7 @@ fn a_stopped_batch_goes_on_with_only_the_corrected_step() {
 #[test]
 fn a_step_that_cannot_run_stops_only_the_steps_that_wait_for_it() {
     let scratch = Scratch::new("refused");
-    let guide = scratch.0.join("RENIUM.md");
+    let publish = dry_publish(&scratch);
     let mut server = Server::start(&scratch);
     let refused = [
         (json!(["pl", "--bogus"]), "--bogus"),
@@ -464,7 +471,7 @@ fn a_step_that_cannot_run_stops_only_the_steps_that_wait_for_it() {
     ];
     let mut steps = vec![json!(["init"])];
     steps.extend(refused.iter().map(|(step, _)| step.clone()));
-    steps.push(json!(["init"]));
+    steps.push(publish.clone());
     let result = server.call(json!({"steps": steps}));
     assert_eq!(result["isError"], true, "{result}");
     let shown = texts(&result);
@@ -477,30 +484,21 @@ fn a_step_that_cannot_run_stops_only_the_steps_that_wait_for_it() {
             "{reason}: {result}"
         );
     }
-    assert!(guide.exists(), "{result}");
-    fs::remove_file(&guide).unwrap();
+    let held = format!("skipped step {}. ", refused.len() + 2);
+    assert!(shown.last().unwrap().contains(&held), "{result}");
+    assert!(scratch.0.join("RENIUM.md").exists(), "{result}");
 
-    std::thread::sleep(Duration::from_secs(1));
     let result = server.call(json!({
-        "steps": [["ck", "--bogus"], ["init"]],
-    }));
-    assert_eq!(result["isError"], true, "{result}");
-    assert!(guide.exists(), "{result}");
-    fs::remove_file(&guide).unwrap();
-
-    std::thread::sleep(Duration::from_secs(1));
-    let result = server.call(json!({
-        "steps": [["init", "--bogus"], ["init"], ["--version"]],
+        "steps": [["init", "--bogus"], publish, ["--version"]],
         "stdin": "return 1\n",
     }));
-    assert!(!guide.exists(), "{result}");
     assert!(texts(&result)[1].contains(VERSION), "{result}");
     let resumed = server.call(json!({"resume": batch_token(&result), "args": ["ck", "-"]}));
     assert_eq!(resumed["isError"], false, "{resumed}");
     let shown = texts(&resumed);
     assert_eq!(shown.len(), 2, "{resumed}");
     assert!(shown[0].contains("\"checked\":1"), "{resumed}");
-    assert!(guide.exists());
+    assert!(shown[1].contains("dryRun"), "{resumed}");
 }
 
 #[test]
@@ -519,60 +517,62 @@ fn calls_sent_together_run_in_order_for_one_place_and_beside_another() {
 }
 
 #[test]
-fn a_call_written_before_the_one_ahead_failed_is_kept_until_that_is_put_right() {
+fn a_push_sent_with_a_write_that_failed_is_kept_until_that_is_put_right() {
     for together in [true, false] {
         let scratch = Scratch::new(&format!("held-{together}"));
-        let guide = scratch.0.join("RENIUM.md");
+        let publish = dry_publish(&scratch);
         let mut server = Server::start(&scratch);
-        let calls = [
-            json!({"steps": [["wait", "1s"], ["rf", "missing.mp4"]]}),
-            json!({"args": ["init"]}),
-            json!({"args": ["--version"]}),
-        ];
-        let answers = if together {
-            for call in calls {
-                server.send_call(call);
-            }
-            [1, 2, 3].map(|id| {
-                let answer = server.receive();
+        let mut answers = |calls: &[Value]| {
+            let first = server.id + 1;
+            let answers = calls.iter().map(|call| {
+                server.send_call(call.clone());
+                (!together).then(|| server.receive())
+            });
+            let answers = answers.collect::<Vec<_>>().into_iter().zip(first..);
+            let answers = answers.map(|(answer, id)| {
+                let answer = answer.unwrap_or_else(|| server.receive());
                 assert_eq!(answer["id"], id, "{answer}");
                 answer["result"].clone()
-            })
-        } else {
-            calls.map(|call| server.call(call))
+            });
+            answers.collect::<Vec<_>>()
         };
-        assert_eq!(answers[0]["isError"], true, "{answers:?}");
-        assert_eq!(answers[1]["isError"], true, "{answers:?}");
-        let held = texts(&answers[1]);
-        assert_eq!(held.len(), 1, "{answers:?}");
+        let failing = json!(["bim", "ServerStorage", "--model", "none.rbxl"]);
+        let answered = answers(&[
+            json!({"steps": [["wait", "1s"], failing]}),
+            json!({"args": publish}),
+            json!({"args": ["init"]}),
+            json!({"args": ["rf", "missing.mp4"]}),
+        ]);
+        let failed = answered.iter().map(|answer| answer["isError"].clone());
+        assert!(failed.eq([true, true, false, true]), "{answered:?}");
+        let held = texts(&answered[1]);
         assert!(
-            held[0].starts_with("the call before this one failed; skipped step 1. "),
-            "{answers:?}"
+            held.len() == 1
+                && held[0].starts_with("a change sent before this call failed; skipped step 1. "),
+            "{answered:?}"
         );
-        assert!(texts(&answers[2])[0].contains(VERSION), "{answers:?}");
-        assert!(!guide.exists());
+        let resumed = answers(&[json!({"resume": batch_token(&answered[1])})]);
+        assert!(texts(&resumed[0])[0].contains("dryRun"), "{resumed:?}");
 
-        let resumed = server.call(json!({"resume": batch_token(&answers[1])}));
-        assert_eq!(resumed["isError"], false, "{resumed}");
-        assert!(guide.exists());
-
-        fs::remove_file(&guide).unwrap();
-        let failed = server.call(json!({"args": ["rf", "missing.mp4"]}));
-        assert_eq!(failed["isError"], true, "{failed}");
         std::thread::sleep(Duration::from_secs(1));
-        let answered = server.call(json!({"args": ["init"]}));
-        assert_eq!(answered["isError"], false, "{answered}");
-        assert!(guide.exists());
+        let answered = answers(&[
+            json!({"args": ["rf", "missing.mp4"]}),
+            json!({"steps": []}),
+            json!({"args": publish}),
+        ]);
+        assert_eq!(answered[0]["isError"], true, "{answered:?}");
+        assert_eq!(answered[2]["isError"], false, "{answered:?}");
     }
 }
 
 #[test]
-fn a_cancelled_call_holds_the_calls_sent_with_it() {
+fn a_cancelled_call_holds_the_pushes_sent_with_it() {
     let scratch = Scratch::new("cancelled");
+    let publish = dry_publish(&scratch);
     let mut server = Server::start(&scratch);
-    for args in [&["wait", "60s"][..], &["init"], &["--version"]] {
-        server.send_call(json!({"args": args}));
-    }
+    server.send_call(json!({"steps": [["wait", "60s"], ["init"]]}));
+    server.send_call(json!({"args": publish}));
+    server.send_call(json!({"args": ["--version"]}));
     server.send(json!({
         "jsonrpc": "2.0",
         "method": "notifications/cancelled",
@@ -584,6 +584,69 @@ fn a_cancelled_call_holds_the_calls_sent_with_it() {
         assert_eq!(answer["result"]["isError"], held, "{answer}");
     }
     assert!(!scratch.0.join("RENIUM.md").exists());
+}
+
+#[test]
+fn edits_of_one_script_from_several_processes_all_land() {
+    let scratch = Scratch::new("edits");
+    let script = scratch.0.join("src/ReplicatedStorage/Prices.luau");
+    fs::create_dir_all(script.parent().unwrap()).unwrap();
+    fs::write(
+        scratch.0.join("renium.project.jsonc"),
+        "{\"schemaVersion\": 1}",
+    )
+    .unwrap();
+    let source = |changed: &str| {
+        let lines = (10..26).map(|n| format!("local price{n} = {n}{changed}\n"));
+        lines.collect::<String>() + "return price10\n"
+    };
+    fs::write(&script, source("")).unwrap();
+    let edits = (10..26).map(|n| {
+        let old = format!("price{n} = {n}");
+        let args = ["se", "--no-push", "Prices", &old, &format!("{old} * 2")];
+        let mut edit = scratch.command(&args);
+        edit.stdout(Stdio::null()).spawn().unwrap()
+    });
+    for mut edit in edits.collect::<Vec<_>>() {
+        assert!(edit.wait().unwrap().success());
+    }
+    assert_eq!(fs::read_to_string(&script).unwrap(), source(" * 2"));
+}
+
+#[test]
+fn a_key_or_place_that_does_not_exist_is_named() {
+    let scratch = Scratch::new("named");
+    fs::write(
+        scratch.0.join("renium.project.jsonc"),
+        "{\"schemaVersion\": 1}",
+    )
+    .unwrap();
+    fs::write(
+        scratch.0.join("Shop.rbxlx"),
+        "<roblox version=\"4\"></roblox>",
+    )
+    .unwrap();
+    let mut server = Server::start(&scratch);
+    for (arguments, named) in [
+        (json!({"keep": "a x=1", "args": ["wait", "1ms"]}), "{x}"),
+        (json!({"args": ["ck", "-"], "input": "x"}), "`input`"),
+    ] {
+        let wrong = server.request("tools/call", json!({"name": "rbx", "arguments": arguments}));
+        assert_eq!(wrong["error"]["code"], -32602, "{wrong}");
+        let said = wrong["error"]["message"].as_str().unwrap();
+        assert!(said.contains(named), "{wrong}");
+    }
+    for (place, wrong) in [
+        (json!("shop"), false),
+        (json!(42), false),
+        (json!("Nowhere"), true),
+    ] {
+        let answer = server.call(json!({"args": ["pv"], "place": place}));
+        assert_eq!(answer["isError"], wrong, "{answer}");
+        let named = texts(&answer)[0]
+            .contains("No place is called 'Nowhere'. This project's place is Shop.rbxlx");
+        assert_eq!(named, wrong, "{answer}");
+    }
 }
 
 #[test]
@@ -685,11 +748,6 @@ fn a_kept_check_runs_by_name_and_tells_only_what_changed() {
             "{said}"
         );
     }
-    let unused = server.request(
-        "tools/call",
-        json!({"name": "rbx", "arguments": {"keep": "a x=1", "args": ["wait", "1ms"]}}),
-    );
-    assert_eq!(unused["error"]["code"], -32602, "{unused}");
 
     let mut keeping = scratch.command(&["do", "--keep", "typed: from a shell"]);
     let mut keeping = keeping

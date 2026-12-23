@@ -86,14 +86,19 @@ impl StoppedBatches {
     pub(super) fn resume(
         &self,
         token: &str,
-        given: Vec<Queued>,
+        mut given: Vec<Queued>,
     ) -> Result<(Vec<Queued>, Vec<Ran>), String> {
         let mut kept = self.0.lock_recover();
         let index = kept
             .iter()
             .position(|batch| batch.token == token)
             .ok_or("This batch can no longer be resumed. Send its remaining steps.")?;
-        let gaps = &mut kept[index].gaps;
+        let Stopped { steps, gaps, .. } = &mut kept[index];
+        // A skipped step that is sent again runs once.
+        given.retain(|sent| {
+            let same = |step: &Queued| step.args == sent.args && step.stdin == sent.stdin;
+            !steps.iter().any(same)
+        });
         if !given.is_empty() && given.len() != gaps.len() {
             let last = gaps.last().copied().unwrap_or_default();
             if gaps.first().is_some_and(|first| first.0 != last.0) {
@@ -139,6 +144,7 @@ fn corrected_steps_take_the_place_of_the_failed_ones() {
     assert_eq!(resumed(&[(1, 2)], &["x"]).unwrap(), "a1 x2 b3");
     assert_eq!(resumed(&[(1, 2)], &["x", "y"]).unwrap(), "a1 x2 y2 b3");
     assert_eq!(resumed(&[(1, 2)], &[]).unwrap(), "a1 b3");
+    assert_eq!(resumed(&[(1, 2)], &["x", "b"]).unwrap(), "a1 x2 b3");
     assert_eq!(
         resumed(&[(1, 2), (2, 4)], &["x", "y"]).unwrap(),
         "a1 x2 b3 y4"

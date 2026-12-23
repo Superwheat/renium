@@ -1,6 +1,6 @@
 use crate::system::LockRecover;
 use std::cell::RefCell;
-use std::io::{self, BufRead, Cursor, IsTerminal};
+use std::io::{self, BufRead, Cursor, IsTerminal, Read};
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -172,7 +172,17 @@ pub(crate) fn with_stdin_reader<T>(read: impl FnOnce(&mut dyn BufRead) -> T) -> 
 }
 
 pub(crate) fn read_stdin_to_string() -> io::Result<String> {
+    with_stdin_reader(|reader| read_given_text(reader))
+}
+
+/// The text given for a `-`; none at all is a pipe or a `stdin` left out.
+pub(crate) fn read_given_text(stdin: &mut (impl Read + ?Sized)) -> io::Result<String> {
     let mut text = String::new();
-    with_stdin_reader(|reader| reader.read_to_string(&mut text))?;
+    stdin.read_to_string(&mut text)?;
+    if text.trim().is_empty() {
+        return Err(io::Error::other(
+            "stdin was empty. Pipe the text in, or give it as `stdin` beside `args` in the MCP tool",
+        ));
+    }
     Ok(text)
 }

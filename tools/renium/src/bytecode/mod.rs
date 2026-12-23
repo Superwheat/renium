@@ -4562,6 +4562,15 @@ pub(super) fn bytecode_set_source(mut args: BytecodeSetSourceArgs) -> Result<()>
     };
     let links = store_link_enforcement(&settings_file, args.override_packages)?;
     reject_read_only_link_edit(&links, &document, &service, index)?;
+    let _editing = config::try_resolve_project_path(None, Some(&settings_file))
+        .ok()
+        .flatten()
+        .and_then(|project| {
+            project
+                .parent()
+                .map(crate::system::project_access::edit_scripts)
+        })
+        .transpose()?;
     let (source_path, changed) = if let Some(source_paths) = source_paths {
         let path_segments = path_segments
             .as_ref()

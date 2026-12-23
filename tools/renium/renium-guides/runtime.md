@@ -81,9 +81,10 @@ For larger programs, pipe code to `rbx l -` or `rbx lc - PLAYER`, or run a file 
 
 Steps that check something and will run again belong in a kept check (`RENIUM/playtest.md`). Pass one-off code inline. Keep a reusable helper in the project and run `rbx l --client -p 1 -f tests/menu.luau -a Shop`. File failures include the original source location when mapped. `-t SECONDS` increases the time limit. For a cached long answer, run `rbx l --read-output FILE --offset 12000` or add `--grep TEXT` to filter lines before paging.
 
-In an MCP batch, and in calls sent together for one place, a failed read, `ck`, `l`, `lc`, `wait`, `sc` or `inp` that only waits holds later pushes, saves and publishes, and the `play -x` or `play -r` that ends the Play session it failed in. A failed change or input, a Play start that did not come up and a skipped step hold everything after them that is not read-only.
-A step whose arguments or Luau cannot run is refused before step 1 and holds what builds on it in the same way; a refused read holds nothing, and the steps before it run.
-Several failed steps take several corrected `steps` in one `resume`; without `steps` it runs only the skipped ones. Read-only steps still answer, including `sr`, `sg`, `ui`, `co`, `oc` lookups, `ro --check`, `dm status`, `dev status`, `gfx show`, `fps status`, `audio status`, `net show`, `rev --list`, `ck` and help.
+After a failed step only what could spread a broken state is held: later pushes, saves and publishes, and after a failed edit or push also a Play start. Reads, `l`, `lc`, input, `play -x`, captures and edits that only touch files still run. Between calls sent together for one place only a failed change holds them; a failed read holds nothing.
+A step whose arguments or Luau cannot run is refused before step 1 and counts as failed; the other steps run by the same rule.
+The answer names the failed and the skipped steps, a long one at its very start. `{"resume":"TOKEN"}` runs the skipped ones, with `steps` the corrected ones too, each in its place: several failed steps take several corrected `steps`. When a Play start was skipped, the resume also repeats the runtime steps after it.
+A long reply comes in pages: `{"more":"TOKEN"}` reads the next one, and the last eight pages can be read again.
 MCP `timing:true` reports queue, worker acquisition and execution time. Overlapping calls, a Play start and runs of lookups do not trigger batching tips. An MCP update waits for the replacement CLI. The next command uses it. Reconnect only to refresh the MCP host and its advertised options.
 
 ## Short forms

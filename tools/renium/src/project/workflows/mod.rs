@@ -28,7 +28,7 @@ use crate::system::files::{
 mod build_watch;
 mod place_facts;
 mod recovery;
-pub(crate) use place_facts::keep_place_facts;
+pub(crate) use place_facts::{keep_place_facts, last_place_name};
 pub(crate) use recovery::set_aside_recovery_files;
 #[cfg(windows)]
 pub(crate) mod windows_launch;

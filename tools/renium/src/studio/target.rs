@@ -1,6 +1,10 @@
 use std::path::{Path, PathBuf};
 
+use anyhow::{Result, bail};
+
 use crate::app::context;
+use crate::project::config::try_resolve_project_path;
+use crate::project::experience::resolve_experience_place;
 use crate::studio::bridge::BridgeInfoPayload;
 use crate::system::files::place_file_path;
 
@@ -28,10 +32,79 @@ pub(crate) fn resolved_place_selector(selector: &str) -> String {
         .into_owned()
 }
 
+/// Pins the place `--place` names. An id is taken as it is; a name has to be
+/// a place file, a place of the project or one open in Studio.
+pub(crate) fn choose_place(given: &str, project: Option<&Path>) -> Result<()> {
+    let selector = resolved_place_selector(given);
+    let start = project.unwrap_or(Path::new("."));
+    if crate::automation::published_place(selector.trim()).is_none()
+        && named_place_file(&selector).is_none()
+        && resolve_experience_place(start, Some(&selector))?.is_none()
+    {
+        let own = own_place_names(project);
+        let named = |names: &[String]| names.iter().any(|name| name_matches(name, &selector));
+        if !named(&own) {
+            let open = open_place_names();
+            if !named(&open) {
+                let own = own.first().map_or_else(String::new, |own| {
+                    format!(". This project's place is {own}; leave the place out to use it")
+                });
+                let open = match open.is_empty() {
+                    true => ". No place is open in Studio".to_string(),
+                    false => format!(". Open in Studio: {}", open.join(", ")),
+                };
+                bail!("No place is called '{}'{own}{open}", selector.trim());
+            }
+        }
+    }
+    set_place_filter(Some(selector));
+    Ok(())
+}
+
+/// What the place of a project without other places is called: its file and
+/// the names Studio last had it open under.
+fn own_place_names(project: Option<&Path>) -> Vec<String> {
+    let Ok(Some(file)) = try_resolve_project_path(project, None) else {
+        return Vec::new();
+    };
+    let root = file.parent().unwrap_or(Path::new("."));
+    let files = std::fs::read_dir(root).into_iter().flatten().flatten();
+    let files = files.map(|entry| entry.path()).filter(|path| {
+        let extension = path.extension().and_then(|extension| extension.to_str());
+        extension.is_some_and(|extension| matches!(extension, "rbxl" | "rbxlx"))
+    });
+    let opened = crate::automation::studio_target_for_root(root).and_then(|target| target.file);
+    files
+        .chain(opened)
+        .filter_map(|file| Some(file.file_name()?.to_str()?.to_string()))
+        .chain(crate::project::workflows::last_place_name(root))
+        .collect()
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+fn open_place_names() -> Vec<String> {
+    use crate::studio::automation::test_processes::{edit_window_pids, studio_process_table};
+
+    let titles = edit_window_pids(&studio_process_table())
+        .into_iter()
+        .filter_map(|pid| crate::studio::input::studio_window_title(pid).ok());
+    titles
+        .filter_map(|title| Some(title.strip_suffix(" - Roblox Studio")?.to_string()))
+        .collect()
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn open_place_names() -> Vec<String> {
+    Vec::new()
+}
+
 /// The place file the selector names, when it names one that exists: what
 /// `rbx so` opens when it is given no file.
 pub(crate) fn pinned_place_file() -> Option<PathBuf> {
-    let selector = place_filter()?;
+    named_place_file(&place_filter()?)
+}
+
+fn named_place_file(selector: &str) -> Option<PathBuf> {
     let lower = selector.trim().to_ascii_lowercase();
     if !(lower.ends_with(".rbxl") || lower.ends_with(".rbxlx")) {
         return None;
@@ -52,14 +125,17 @@ pub(crate) fn place_matches(info: &BridgeInfoPayload, selector: &str) -> bool {
     if let Ok(id) = trimmed.parse::<i64>() {
         return info.place_id == Some(id);
     }
-    let name = info
-        .place_name
+    name_matches(&info.place_name, trimmed)
+}
+
+fn name_matches(name: &str, selector: &str) -> bool {
+    let name = name
         .trim()
         .trim_end_matches('*')
         .trim()
         .replace('\\', "/")
         .to_ascii_lowercase();
-    let wanted = trimmed.replace('\\', "/").to_ascii_lowercase();
+    let wanted = selector.trim().replace('\\', "/").to_ascii_lowercase();
     if wanted.ends_with(".rbxl") || wanted.ends_with(".rbxlx") {
         return if wanted.contains('/') {
             name == wanted

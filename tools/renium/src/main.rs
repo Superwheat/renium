@@ -91,7 +91,7 @@ pub(crate) use app::output::{emit_global_output, log_global, set_global_stream_o
 
 use app::{context, update};
 use cli::{Cli, Commands};
-use studio::target::set_place_filter;
+use studio::target::{choose_place, set_place_filter};
 
 /// The allocator's options are set by number, which this version of it gives
 /// them: a version with other options stops the build here until the numbers
@@ -838,6 +838,10 @@ fn run_cli_from_args(
             std::env::set_var("RUST_BACKTRACE", "1");
         }
     }
+    let given_place = cli
+        .place
+        .clone()
+        .filter(|place| !place.trim().is_empty() && !opens_a_given_place(&cli.command));
     cli::config::apply_merged(&mut cli, &matches)?;
     if cli.verbose > 0 {
         cli.log_level = if cli.verbose > 1 {
@@ -848,13 +852,17 @@ fn run_cli_from_args(
     }
     app::output::validate_options(&cli)?;
     app::output::configure(&cli);
-    set_place_filter(
-        cli.place
-            .clone()
-            .or_else(|| std::env::var("RENIUM_PLACE").ok())
-            .filter(|value| !value.trim().is_empty())
-            .map(|value| studio::target::resolved_place_selector(&value)),
-    );
+    if let Some(place) = given_place {
+        choose_place(&place, cli.project.as_deref())?;
+    } else {
+        set_place_filter(
+            cli.place
+                .clone()
+                .or_else(|| std::env::var("RENIUM_PLACE").ok())
+                .filter(|value| !value.trim().is_empty())
+                .map(|value| studio::target::resolved_place_selector(&value)),
+        );
+    }
     if let Some(name) = cli.daemon.as_deref() {
         unsafe {
             std::env::set_var("RENIUM_DAEMON_NAME", name);
@@ -890,6 +898,15 @@ fn run_cli_from_args(
         );
     }
     result
+}
+
+/// `so FILE` and `ro FILE` bring their place with them.
+fn opens_a_given_place(command: &Commands) -> bool {
+    match command {
+        Commands::Studio(args) => args.file.is_some(),
+        Commands::StudioReopen(args) => args.file.is_some(),
+        _ => false,
+    }
 }
 
 /// Offline commands never touch Studio audio or FPS controls: a syntax check,

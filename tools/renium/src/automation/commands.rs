@@ -117,7 +117,7 @@ pub(crate) struct StudioReopenArgs {
         value_name = "TARGET",
         help = "Place file, PLACE_ID or UNIVERSE_ID:PLACE_ID. Without it, the --place id or file, else Live Sync's place, the project's bound ids, the place last opened or closed, Live Sync's paired file, then the project's place file"
     )]
-    file: Option<PathBuf>,
+    pub(crate) file: Option<PathBuf>,
     #[arg(help = "Report what would open and why without launching", long)]
     pub(crate) check: bool,
     #[arg(
@@ -641,6 +641,8 @@ pub(crate) fn multi_edit(args: MultiEditArgs, project: Option<&Path>) -> Result<
     }
     app::output::print_json_output(&result, false)?;
     if let Some((path, _)) = file {
+        let root = config::load_project(project, None)?.root;
+        let _editing = crate::system::project_access::edit_scripts(&root)?;
         let mut source = std::fs::read_to_string(&path)
             .with_context(|| format!("Failed to read {}", path.display()))?;
         for pair in pairs {
@@ -1296,7 +1298,7 @@ pub(crate) fn check_input(mut args: InputArgs) -> Result<()> {
 pub(crate) fn input(mut args: InputArgs, project: Option<&Path>) -> Result<()> {
     let (lifted, mut actions) = read_input(&mut args)?;
     if let Some(place) = lifted.place {
-        crate::app::context::set_place_selector(Some(place));
+        crate::studio::target::choose_place(&place, project)?;
     }
     if let Some(seconds) = lifted.wait_seconds {
         args.bridge.wait_seconds = seconds;

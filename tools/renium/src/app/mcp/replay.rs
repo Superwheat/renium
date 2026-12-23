@@ -219,7 +219,7 @@ fn repeatable(line: &Line, cwd: &Path, playing: bool) -> Option<Line> {
         | Commands::LiveStatus(_)
         | Commands::StudioStatus(_)
         | Commands::LinkStatus(_) => return None,
-        _ if step_kind(&args) == StepKind::Change => return None,
+        _ if step_kind(&args).writes() => return None,
         _ => {}
     }
     without_capture_names(&mut args);
@@ -354,6 +354,7 @@ fn with_start(mut steps: Vec<Line>, open: &Open, cwd: &Path) -> Vec<Line> {
         let needs = |line: &Line| {
             plays(&line.args)
                 || started.is_some()
+                    && !is_play_stop_step(&line.args)
                     && (matches!(step_kind(&line.args), StepKind::Look | StepKind::Session)
                         || matches!(step_subcommand(&line.args), Some((_, "ui" | "co"))))
         };
@@ -525,7 +526,7 @@ fn play_round(
         let failed = answered.facts.is_none();
         let sees = matches!(
             step_kind(&answered.args),
-            StepKind::Session | StepKind::PlayEnd
+            StepKind::Session | StepKind::Start
         ) || matches!(queue::read(&answered.args), Ok(Commands::WaitUntil(_)));
         let player = option_value(&answered.args, &["-p", "--player"]);
         round.answers.push(answered);
