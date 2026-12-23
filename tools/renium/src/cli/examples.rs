@@ -1,7 +1,7 @@
 pub(super) const COMMAND_EXAMPLES: &[(&str, &str)] = &[
     (
         "native-probe",
-        "Examples:\n  rbx native-probe --pid 1234\n  rbx native-probe --pid 1234 --require-native",
+        "Examples:\n  rbx native-probe --pid 1234\n  rbx native-probe --pid 1234 --require-native\n  rbx native-probe --studio PATH_TO_STUDIO_EXECUTABLE",
     ),
     (
         "native-patch",

@@ -14,7 +14,7 @@ pub(crate) use capture_roots::{
 };
 #[path = "windows_probes.rs"]
 mod probes;
-pub(super) use probes::probe_operation;
+pub(super) use probes::{probe_file, probe_operation};
 use std::ffi::{OsStr, c_void};
 use std::fs;
 use std::io::Read;
@@ -2833,7 +2833,7 @@ pub(crate) fn studio_build_number(pid: u32) -> Result<u32> {
     file_build_number(&studio.path)
 }
 
-fn file_build_number(path: &Path) -> Result<u32> {
+pub(super) fn file_build_number(path: &Path) -> Result<u32> {
     use windows_sys::Win32::Storage::FileSystem::{
         GetFileVersionInfoSizeW, GetFileVersionInfoW, VS_FIXEDFILEINFO, VerQueryValueW,
     };

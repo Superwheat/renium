@@ -10,6 +10,10 @@ pub(in super::super) fn probe_operation(
     check(&ProcessMemory::open_read_only(pid)?, pid, title, operation)
 }
 
+pub(in super::super) fn probe_file(_path: &Path, _operation: NativeOperation) -> Result<Value> {
+    Err(super::super::probes::Unjudged::RunningOnly("this operation").into())
+}
+
 pub(super) fn check(
     memory: &ProcessMemory,
     pid: u32,

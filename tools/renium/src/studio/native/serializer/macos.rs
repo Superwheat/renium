@@ -11,7 +11,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result, bail};
 
-use super::probes::NativeOperation;
+use super::probes::{NativeOperation, Unjudged};
 use crate::app::timing::current_millis;
 use crate::studio::native::snapshot::{
     NativeSnapshot, NativeSnapshotRoots, finalize_native_snapshot, temporary_output_path,
@@ -86,18 +86,6 @@ pub(super) fn probe_operation(
             }
             Ok(json!({"contract":"process-local Core Audio interface","sessions":status.sessions}))
         }
-        NativeOperation::FpsUnlock => {
-            bail!("Studio FPS unlock is supported on Windows")
-        }
-        NativeOperation::SeparateSaves => {
-            bail!("Play with separate saves is supported on Windows")
-        }
-        NativeOperation::Input => {
-            bail!("Native PID-scoped input is not implemented on macOS; use Studio bridge input")
-        }
-        NativeOperation::Gamepad => {
-            bail!("Virtual gamepad input is only supported on Windows")
-        }
         NativeOperation::ViewportCapture => {
             let executable = process_executable_path(pid)?;
             anyhow::ensure!(
@@ -113,23 +101,38 @@ pub(super) fn probe_operation(
         NativeOperation::StudioActions => {
             properties::studio_action::NativeMacStudioAction::probe(pid)
         }
-        NativeOperation::PublishAs => {
-            bail!("Studio native Publish As is only supported on Windows")
-        }
         NativeOperation::UndoSelection => undo_selection::probe(pid, title),
-        NativeOperation::ServiceReader => bail!(
-            "Native service deserialization is not implemented on macOS; use plugin binary import"
-        ),
-        NativeOperation::AttributeObservation => bail!(
-            "Native attribute observation is not implemented on macOS; use plugin observation"
-        ),
-        NativeOperation::PackageActions => bail!(
-            "Native macOS package actions have no verified structural bindings; use the plugin package path"
-        ),
-        NativeOperation::LayoutSaving => {
-            bail!("Saving the window layout as it changes is only supported on Windows")
-        }
+        _ => Err(unsupported(operation).into()),
     }
+}
+
+pub(super) fn probe_file(_path: &Path, operation: NativeOperation) -> Result<serde_json::Value> {
+    Err(unsupported(operation).into())
+}
+
+fn unsupported(operation: NativeOperation) -> Unjudged {
+    Unjudged::Unsupported(match operation {
+        NativeOperation::FpsUnlock => "Studio FPS unlock is supported on Windows",
+        NativeOperation::SeparateSaves => "Play with separate saves is supported on Windows",
+        NativeOperation::Input => {
+            "Native PID-scoped input is not implemented on macOS; use Studio bridge input"
+        }
+        NativeOperation::Gamepad => "Virtual gamepad input is only supported on Windows",
+        NativeOperation::PublishAs => "Studio native Publish As is only supported on Windows",
+        NativeOperation::ServiceReader => {
+            "Native service deserialization is not implemented on macOS; use plugin binary import"
+        }
+        NativeOperation::AttributeObservation => {
+            "Native attribute observation is not implemented on macOS; use plugin observation"
+        }
+        NativeOperation::PackageActions => {
+            "Native macOS package actions have no verified structural bindings; use the plugin package path"
+        }
+        NativeOperation::LayoutSaving => {
+            "Saving the window layout as it changes is only supported on Windows"
+        }
+        _ => "This operation has no macOS probe",
+    })
 }
 
 #[path = "macos_properties.rs"]
@@ -1270,11 +1273,14 @@ pub(super) fn platform_trigger_studio_action(
 
 /// Roblox Studio's build number (742 for 0.742.x) from the running bundle.
 pub(crate) fn studio_build_number(pid: u32) -> Result<u32> {
-    let executable = process_executable_path(pid)?;
+    file_build_number(&process_executable_path(pid)?)
+}
+
+pub(super) fn file_build_number(executable: &Path) -> Result<u32> {
     let bundle = executable
         .ancestors()
         .find(|path| path.extension().is_some_and(|extension| extension == "app"))
-        .context("Studio bundle was not found for the process")?;
+        .context("The Studio executable is outside its bundle")?;
     let version = studio_bundle_version(bundle)?;
     u32::try_from(version / 10_000).context("Studio bundle version is out of range")
 }
