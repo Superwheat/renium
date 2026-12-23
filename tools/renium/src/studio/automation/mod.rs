@@ -19,9 +19,10 @@ use crate::app::timing::current_millis;
 use crate::automation::{commands::daemon_result, op, presence};
 use crate::bytecode::{explorer::UI_PROPERTIES, stored_ui_command, tree_text::live_ui_text};
 use crate::cli::{
-    BridgeConnectionArgs, EditorReviewDecisionArgs, ExecuteLuauArgs, GotoArgs, ListClientsArgs,
-    PackageActionArgs, PressArgs, RecordEndArgs, RecordStartArgs, SavesMode, ScreenReadArgs,
-    ShotArgs, StartStopPlayArgs, StudioChangeStateArgs, TypeArgs, UiArgs, WaitUntilArgs,
+    BridgeConnectionArgs, CameraArgs, EditorReviewDecisionArgs, ExecuteLuauArgs, GotoArgs,
+    ListClientsArgs, PackageActionArgs, PressArgs, RecordEndArgs, RecordStartArgs, SavesMode,
+    ScreenReadArgs, ShotArgs, StartStopPlayArgs, StudioChangeStateArgs, TypeArgs, UiArgs,
+    WaitUntilArgs,
 };
 use crate::daemon::{daemon_control_request, try_daemon_control_request};
 use crate::snapshot::import::parse_services;
@@ -37,6 +38,7 @@ pub(crate) mod device;
 mod gui_capture;
 mod heap;
 mod input;
+mod looks;
 mod microprofiler;
 pub(crate) mod monitor;
 pub(crate) mod network;
@@ -5203,6 +5205,7 @@ pub(crate) fn ui_result(args: &UiArgs, bridge: &BridgeServer) -> Result<Value> {
                 "limit": args.limit,
                 "include": args.include,
                 "includeOffscreen": args.include_offscreen,
+                "look": path.is_some(),
             }),
             BridgeTarget::Client,
             player,
@@ -5226,7 +5229,14 @@ pub(crate) fn ui_result(args: &UiArgs, bridge: &BridgeServer) -> Result<Value> {
         } else {
             result
         };
-    Ok(result)
+    let mut result = result;
+    let wrong = looks::lines(&json!({ "lines": result["looksWrong"].take() }), None);
+    result["looksWrong"] = json!(looks::told(
+        bridge,
+        wrong,
+        path.as_deref() != Some("PlayerGui")
+    ));
+    Ok(compact_json(result))
 }
 
 pub(crate) fn type_result(args: &TypeArgs, bridge: &BridgeServer) -> Result<Value> {
@@ -6111,75 +6121,42 @@ pub(crate) fn shot_result(args: &ShotArgs, bridge: &BridgeServer) -> Result<Valu
         Some(output) => output.clone(),
         None => captures::new_file(&format!("{}.png", automation_token("shot")))?,
     };
-    let camera = match (&args.camera_position, &args.look_at) {
-        (Some(position), Some(look_at)) => Some((
-            parse_vector3(position, "--camera-position")?,
-            parse_vector3(look_at, "--look-at")?,
-        )),
-        (None, None) => None,
-        _ => bail!("--camera-position and --look-at must be used together"),
-    };
-    let token = if let Some((position, look_at)) = camera {
-        let result = bridge.call_for_selector(
-            "cameraCapture",
-            json!({ "action": "prepare", "position": position, "lookAt": look_at }),
-            bridge_target,
-            player,
-        )?;
-        ensure_plugin_api_ok(&result)?;
-        Some(
-            result
-                .get("token")
-                .and_then(Value::as_str)
-                .context("cameraCapture returned no token")?
-                .to_string(),
-        )
-    } else {
-        None
-    };
     let gui_target = if use_studio {
         probe_target
     } else {
         bridge_target
     };
-    let mut camera_report = None;
-    let capture = (|| {
-        if let Some((position, look_at)) = camera {
-            // The camera setter acknowledges the property change before rendering.
-            // Cross two real frame boundaries while the camera lease is still held,
-            // and read the camera back so the result says whether Studio moved it.
-            let result = call_execute_luau(
-                bridge,
-                bridge_target,
-                player,
-                "local runService = game:GetService(\"RunService\")\nrunService.Heartbeat:Wait()\nrunService.Heartbeat:Wait()\nlocal camera = workspace.CurrentCamera\nlocal p = camera.CFrame.Position\nlocal look = camera.CFrame.LookVector\nreturn { p.X, p.Y, p.Z, tostring(camera.CameraType), look.X, look.Y, look.Z }",
-                "ReniumCaptureFrame",
-                3.0,
-                1.0,
-            )?;
-            ensure_luau_api_ok(&result)?;
-            camera_report = Some(camera_readback(&result, position, look_at));
+    let view = View::take(bridge, gui_target, player, &args.view, None)?;
+    // A picture of one thing is about that thing; another one also says what
+    // is wrong on the screen and with what was built since the last one.
+    let sees_ui = args.view.look_at.is_none()
+        && !args.view.no_ui
+        && (gui_target == BridgeTarget::Client || args.preview.is_some());
+    let thing = view.as_ref().and_then(|view| view.said["lookAt"].as_str());
+    let see = |token: Option<&Value>| {
+        let look = json!({
+            "ui": sees_ui,
+            "path": args.crop.as_ref().or(args.annotate.as_ref()),
+            "token": token,
+            "world": args.view.look_at.is_none() || thing.is_some(),
+            "target": thing,
+        });
+        let mut seen = looks::ask(bridge, gui_target, player, look);
+        if play_running && args.view.look_at.is_none() {
+            seen["edit"] = looks::ask(bridge, BridgeTarget::Edit, None, json!({ "world": true }));
         }
-        gui_capture::capture(args, bridge, gui_target, &window, &output)
-    })();
-    let restore = token.map(|token| {
-        bridge.call_for_selector(
-            "cameraCapture",
-            json!({ "action": "restore", "token": token }),
-            bridge_target,
-            player,
-        )
-    });
-    let (width, height, info) = capture?;
-    if let Some(result) = restore {
-        ensure_plugin_api_ok(&result?)?;
-    }
+        seen
+    };
+    let picture = gui_capture::capture(args, bridge, gui_target, &window, &output, see);
+    let said = view.map(|view| view.give_back(bridge)).transpose();
+    let picture = picture?;
+    let named = args.view.look_at.is_some() || args.crop.is_some() || args.preview.is_some();
     let mut result = json!({
         "ok": true,
         "action": "shot",
         "path": output.display().to_string(),
-        "width": width,
-        "height": height,
+        "width": picture.width,
+        "height": picture.height,
         "window": window.label,
         "target": target,
         "deviceSimulation": use_simulator,
@@ -6189,78 +6166,129 @@ pub(crate) fn shot_result(args: &ShotArgs, bridge: &BridgeServer) -> Result<Valu
     {
         result["stillMoving"] = moving;
     }
-    if cfg!(windows)
-        && gui_target == BridgeTarget::Client
-        && args.crop.is_none()
-        && gui_capture::shows_the_screen(bridge, player, info.as_ref(), (width, height))
-    {
-        result["clickAs"] = json!(format!("X,Y@{width}"));
+    if cfg!(windows) && gui_target == BridgeTarget::Client && picture.shows_the_screen {
+        result["clickAs"] = json!(format!("X,Y@{}", picture.width));
     }
-    if let Some(info) = info {
+    if let Some(info) = picture.gui {
         result["gui"] = info;
     }
-    if let Some(report) = camera_report {
-        result["camera"] = report;
+    if let Some(mut said) = said? {
+        let named = |path: &str| path.trim_start_matches("Workspace.").to_string();
+        if said["lookAt"].as_str().map(named) == args.view.look_at.as_deref().map(named) {
+            said["lookAt"].take();
+        }
+        let said = compact_json(said);
+        if said != json!({}) {
+            result["view"] = said;
+        }
+    }
+    if let Some(wrong) = looks::told(bridge, picture.wrong, named) {
+        result["looksWrong"] = json!(wrong);
     }
     Ok(result)
 }
 
-/// What the camera held after the move: position and direction are checked
-/// before capture while the temporary camera lease is still active.
-fn camera_readback(result: &Value, requested: [f64; 3], look_at: [f64; 3]) -> Value {
-    let values = result
-        .get("results")
-        .and_then(Value::as_array)
-        .and_then(|results| results.first())
-        .and_then(Value::as_array);
-    let actual = values.and_then(|values| {
-        Some([
-            values.first()?.as_f64()?,
-            values.get(1)?.as_f64()?,
-            values.get(2)?.as_f64()?,
-        ])
-    });
-    let camera_type = values
-        .and_then(|values| values.get(3))
-        .and_then(Value::as_str)
-        .map(str::to_string);
-    let actual_look = values.and_then(|values| {
-        Some([
-            values.get(4)?.as_f64()?,
-            values.get(5)?.as_f64()?,
-            values.get(6)?.as_f64()?,
-        ])
-    });
-    let direction = std::array::from_fn::<_, 3, _>(|index| look_at[index] - requested[index]);
-    let length = direction
-        .iter()
-        .map(|value| value * value)
-        .sum::<f64>()
-        .sqrt();
-    let facing = actual_look.is_some_and(|actual| {
-        length > 0.0
-            && direction
-                .iter()
-                .zip(actual)
-                .all(|(wanted, got)| (wanted / length - got).abs() < 0.001)
-    });
-    let moved = facing
-        && actual.is_some_and(|actual| {
-            requested
-                .iter()
-                .zip(actual)
-                .all(|(wanted, got)| (wanted - got).abs() < 1.0)
-        });
-    let mut report = json!({ "requested": requested, "requestedLookAt": look_at, "actual": actual, "actualLookVector": actual_look, "moved": moved });
-    if let Some(camera_type) = camera_type {
-        report["cameraType"] = json!(camera_type);
-    }
-    if !moved {
-        report["note"] = json!(
-            "Studio did not hold the requested camera position and direction; inspect the capture before using it. Make the 3D view the active tab and retry"
+/// A camera the plugin holds, or an interface it hides, until given back.
+pub(super) struct View {
+    token: Value,
+    runtime: String,
+    target: BridgeTarget,
+    player: Option<String>,
+    said: Value,
+}
+
+impl View {
+    /// None when `args` ask for nothing. `seconds` lets the view outlive the
+    /// request, up to that time.
+    pub(super) fn take(
+        bridge: &BridgeServer,
+        target: BridgeTarget,
+        player: Option<&str>,
+        args: &CameraArgs,
+        seconds: Option<f64>,
+    ) -> Result<Option<Self>> {
+        if args.look_at.is_none() && !args.no_ui {
+            return Ok(None);
+        }
+        let point = args
+            .look_at
+            .as_deref()
+            .and_then(|text| parse_vector3(text, "--look-at").ok());
+        let from = args
+            .from
+            .as_deref()
+            .map(|text| parse_vector3(text, "--from"))
+            .transpose()?;
+        if let Some(fov) = args.fov {
+            anyhow::ensure!((1.0..=120.).contains(&fov), "Use --fov 1 to 120");
+        }
+        anyhow::ensure!(
+            point.is_none() || point != from,
+            "--from is the point --look-at names; use another one"
         );
+        let runtime = bridge.runtime_pin_for_selector(target, player)?.runtime_id;
+        let mut said = bridge.call_for_selector_runtime_with_timeout(
+            "cameraCapture",
+            json!({
+                "action": "prepare",
+                "path": args.look_at.as_ref().filter(|_| point.is_none()),
+                "lookAt": point,
+                "position": from,
+                "fov": args.fov,
+                "hideUi": args.no_ui,
+                "seconds": seconds,
+            }),
+            target,
+            player,
+            Some(&runtime),
+            None,
+        )?;
+        if let Err(error) = ensure_plugin_api_ok(&said) {
+            let reason = missing_step(&error.to_string())
+                .and_then(|(parent, name)| {
+                    explain_missing(bridge, target, player, parent, name, 0.)
+                })
+                .map(|(reason, _)| reason);
+            return Err(match reason {
+                Some(reason) => anyhow!("{error:#}: {reason}"),
+                None => error,
+            });
+        }
+        let token = said["token"].take();
+        if said["held"] == false {
+            said["note"] = json!(
+                "Studio did not hold this view; look at the picture before using it. Make the 3D view the active tab and retry"
+            );
+        }
+        for key in ["ok", "token", "held"] {
+            said[key].take();
+        }
+        if let Some(from) = said["from"].as_array_mut() {
+            for value in from {
+                *value = json!((value.as_f64().unwrap_or_default() * 10.).round() / 10.);
+            }
+        }
+        Ok(Some(Self {
+            token,
+            runtime,
+            target,
+            player: player.map(str::to_string),
+            said: compact_json(said),
+        }))
     }
-    report
+
+    /// Puts the camera and the interface back and tells where it looked from.
+    pub(super) fn give_back(self, bridge: &BridgeServer) -> Result<Value> {
+        ensure_plugin_api_ok(&bridge.call_for_selector_runtime_with_timeout(
+            "cameraCapture",
+            json!({ "action": "restore", "token": self.token }),
+            self.target,
+            self.player.as_deref(),
+            Some(&self.runtime),
+            None,
+        )?)?;
+        Ok(self.said)
+    }
 }
 
 fn test_launch_clients(bridge: &BridgeServer, launch: &TestLaunch) -> Vec<Value> {
@@ -6275,6 +6303,13 @@ fn test_launch_clients(bridge: &BridgeServer, launch: &TestLaunch) -> Vec<Value>
                     || entry["role"] == BRIDGE_ROLE_PLAY_CLIENT)
         })
         .collect()
+}
+
+/// The parent and the name in the plugin's word that a path leads nowhere.
+fn missing_step(error: &str) -> Option<(&str, &str)> {
+    let (_, step) = error.split_once("Path segment '")?;
+    let (name, parent) = step.split_once("' not found under ")?;
+    Some((parent, name))
 }
 
 fn parse_vector3(text: &str, label: &str) -> Result<[f64; 3]> {
@@ -6372,14 +6407,6 @@ pub(crate) fn compact_input_result(
     }
     match operation {
         op::SHOT => {
-            if let Some(camera) = map.remove("camera") {
-                if let Some(moved) = camera.get("moved").cloned() {
-                    map.insert("moved".to_string(), moved);
-                }
-                if let Some(note) = camera.get("note").cloned() {
-                    map.insert("note".to_string(), note);
-                }
-            }
             for key in ["action", "window", "deviceSimulation"] {
                 map.remove(key);
             }
@@ -6570,8 +6597,7 @@ pub(crate) fn shot_command(args: ShotArgs) -> Result<()> {
             "player": args.player,
             "studio": args.studio,
             "client": args.client,
-            "cameraPosition": args.camera_position,
-            "lookAt": args.look_at,
+            "view": args.view,
             "preview":args.preview,"previewSet":args.preview_set,"crop":args.crop,"annotate":args.annotate,"waitAssets":args.wait_assets,
             "noSettle": args.no_settle,
         }),
@@ -6593,6 +6619,7 @@ pub(crate) fn record_start_command(args: RecordStartArgs) -> Result<()> {
             "maxSeconds": args.max_seconds,
             "quality": args.quality,
             "audio": !args.no_audio,
+            "view": args.view,
         }),
         false,
         None,

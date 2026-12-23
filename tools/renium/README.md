@@ -122,7 +122,7 @@ Syncs save pre-sync files under `.renium/editor-history/sync`. `rbx rev --sync l
 ```powershell
 rbx sg -E 'Fire(Server|AllClients)' --in src/ServerScriptService --fn
 rbx ss DataStoreService UpdateAsync
-rbx sr DataHandler --fn GetProfile --fn Save
+rbx sr DataHandler:GetProfile,Save
 rbx sr ServerScriptService.Main:1-60 src/ReplicatedStorage/Config.luau --all
 rbx se src/ServerScriptService/Main.server.luau 'local speed = 16' 'local speed = 24'
 Get-Content -Raw draft.luau | rbx se src/ServerScriptService/Rounds.server.luau --new
@@ -130,7 +130,7 @@ rbx ck                         # offline Luau syntax check (defaults to Git-chan
 ```
 
 - **`sg` / `ss`**: `sg` greps script source with enclosing function ranges (`-E` regex, `-i` ignore case, `--in PATH|NAME`, `--not TEXT`, `-c` counts, `-o` matches only, `--fn` full matching functions); `ss` lists scripts containing all keywords.
-- **`sr`**: reads one or more scripts by file path, unique script name, or instance path (`ServerScriptService.Main`), with line ranges (`FILE:1-60,200-`), `--outline` (automatic for scripts of 120+ lines), `--fn NAME`, or `--all`.
+- **`sr`**: reads one or more scripts by file path, unique script name, or instance path (`ServerScriptService.Main`), with line ranges (`FILE:1-60,200-`), functions (`FILE:NAME,NAME`), `--outline` (automatic for scripts of 120+ lines), or `--all`.
 - **`se`**: atomic search-and-replace across one or more scripts (`-f OTHER_FILE ...`), with automatic Luau syntax verification and push (`--all`, `--no-push`, `--new` from stdin).
 - **`ck`**: checks Luau syntax offline without executing code (`rbx ck -` reads stdin).
 
@@ -252,7 +252,7 @@ rbx dev set "iPhone 16 Pro" "iPad 10th Generation" --shot ui.png   # in Edit or 
 ```
 
 - A capture gets a file in your project only when you name one (`sc menu.png`, `--shot menu.png`, `rs -o jump.mp4`). Without a name it goes to Renium's own data folder, the answer says where, and Renium removes it after a week or once newer captures pass 1 GB. Review images follow the same rule.
-- `sc` captures Edit (`--studio`) or a play client (`-p 1`), supporting `--camera-position`/`--look-at`, `--crop`, `--annotate`, `--wait-assets`, and Edit-only `--preview` clones.
+- `sc` captures Edit (`--studio`) or a play client (`-p 1`), supporting `--look-at PATH` from a free side (`--from`, `--fov`, `--no-ui`), `--crop`, `--annotate`, `--wait-assets`, and Edit-only `--preview` clones.
 - `rs` records up to 60 FPS H.264 MP4 (`--fps 1..60`, `--max-seconds 1..300`). On Windows it also captures synced AAC game audio even while `rbx audio mute` or `rbx audio auto` keeps your speakers silent (`--no-audio` for video only). `re` finalizes the clip and renders a review contact sheet or selected frames (`--at-ms`, `--frames`, `--page`, `--frame`, `--no-review`); `rf` reviews any saved MP4 offline.
 
 ### Audio, unfocused FPS, network, and profiling

@@ -161,7 +161,7 @@ pub(super) const COMMAND_EXAMPLES: &[(&str, &str)] = &[
     ),
     (
         "sr",
-        "Examples:\n  rbx sr src/ServerScriptService/Main.server.luau\n  rbx sr src/ServerScriptService/Main.server.luau --outline\n  rbx sr src/ServerScriptService/Main.server.luau --fn onPlayerAdded\n  rbx sr ServerScriptService.Main:1-40 src/ReplicatedStorage/Config.luau:120-\n  rbx sr Main:1-40 Config --all",
+        "Examples:\n  rbx sr src/ServerScriptService/Main.server.luau\n  rbx sr src/ServerScriptService/Main.server.luau --outline\n  rbx sr Main:onPlayerAdded,onPlayerRemoving\n  rbx sr ServerScriptService.Main:1-40 src/ReplicatedStorage/Config.luau:120-\n  rbx sr Main:1-40 Config --all",
     ),
     (
         "play",
@@ -196,13 +196,16 @@ pub(super) const COMMAND_EXAMPLES: &[(&str, &str)] = &[
     ),
     (
         "sc",
-        "Examples:\n  rbx sc --studio\n  rbx sc -p 1 docs/menu.png\n  rbx sc --camera-position 20,12,20 --look-at 0,5,0",
+        "Examples:\n  rbx sc --studio\n  rbx sc -p 1 docs/menu.png\n  rbx sc --look-at Workspace.Dummy\n  rbx sc -p 1 --look-at Workspace.Shop --from 20,12,20 --no-ui",
     ),
     (
         "inp",
         "Actions (name value): kd KEY, ku KEY, key KEY [2s], hold KEY MS, stick L|R X,Y, trigger L2|R2 VALUE, text STRING, click PATH|X,Y (X,Y@WIDTH for a point read off a picture WIDTH wide), right PATH|X,Y, down/up PATH|X,Y, move PATH|X,Y, drag FROM TO [MS], su/sd PATH|X,Y, wait MS (also 300ms or 0.3s; up to 60s), wait-for PATH [5s|300ms], wait-gone PATH [5s], wait-any A|B [5s], wait-clickable PATH [5s], click-if-visible PATH, dismiss [X,Y], press LABEL|X,Y, and last shot FILE.png. On Windows Play clients the keys Roblox binds itself act as for a player (1-9 equip hotbar tools, Tab, Escape, F9), and click X,Y on a hotbar slot selects it. Gamepad actions are Windows Play clients only: buttons (ButtonA/B/X/Y, ButtonL1/R1/L2/R2/L3/R3, ButtonStart, ButtonSelect, DPadUp/Down/Left/Right) use kd/ku/key/hold; stick L|R takes X,Y in -1..1 (+Y up); trigger L2|R2 takes VALUE in 0..1. The virtual controller appears on the first gamepad action in the first free gamepad slot (Gamepad1 unless a real controller holds it) and disconnects when Play ends. Keys, mouse buttons, gamepad buttons, sticks and triggers stay as set across calls until changed or Play ends; a failed action releases held inputs. drag presses at FROM, moves every frame for MS (default 300) and releases at TO. dismiss closes the Roblox prompt at the screen center (or X,Y) with its own Cancel/No/Close/OK button, hides it when that fails, and releases Roblox keyboard focus; press presses one named Roblox prompt button, and press Buy confirms a Studio test purchase.\n\nA click waits up to 2 s for its target. After the last action the call waits for a still screen, up to 1.5 s, and answers changed: the windows that opened and closed, texts, leaderstats and attributes before and after, the character's way, health and tool, or that nothing did. wait-for and wait-gone also take values: 'Shop.Title.Text~=\"\"', 'me@Coins>=50', 'A|B', 'A and not B'.\n\nExamples:\n  rbx inp -p 1 click Shop.Buy click Shop.Confirm --read Shop.Title.Text me@Coins\n  rbx inp -p 1 click \"Shop.BuyButton\" key E --shot\n  rbx inp -p 2 hold W 3000\n  rbx inp -p 2 kd W wait 1.5s kd D wait 800 ku D ku W\n  rbx inp -p 1 key DPadDown wait 200 key ButtonA\n  rbx inp -p 1 stick L 0,1 wait 500 stick L 0,0 trigger R2 0.7\n  rbx inp -p 1 dismiss key E\n  rbx inp -p 1 drag Settings.Volume.Knob 315,430",
     ),
-    ("rs", "Examples:\n  rbx rs -p 1\n  rbx rs -o playtest.mp4"),
+    (
+        "rs",
+        "Examples:\n  rbx rs -p 1\n  rbx rs -p 1 --look-at Workspace.Pet --no-ui",
+    ),
     ("re", "Examples:\n  rbx re"),
     (
         "rf",

@@ -1,22 +1,41 @@
 use super::*;
 
+pub(super) struct Picture {
+    pub(super) width: u32,
+    pub(super) height: u32,
+    pub(super) gui: Option<Value>,
+    /// Whether a point read off the picture is a point on the client's
+    /// screen, at one scale both ways.
+    pub(super) shows_the_screen: bool,
+    pub(super) wrong: Vec<(f64, String)>,
+}
+
+/// `see` tells what the captured runtime sees, in the preview a token names.
 pub(super) fn capture(
     args: &ShotArgs,
     bridge: &BridgeServer,
     target: BridgeTarget,
     window: &input_inject::StudioWindow,
     output: &Path,
-) -> Result<(u32, u32, Option<Value>)> {
-    let drawn_size = || drawn_viewport_size(bridge, target, args.player.as_deref());
+    see: impl Fn(Option<&Value>) -> Value,
+) -> Result<Picture> {
+    let player = args.player.as_deref();
+    let drawn_size = || drawn_viewport_size(bridge, target, player);
     if args.preview.is_none()
         && args.crop.is_none()
         && args.annotate.is_none()
         && args.wait_assets.is_none()
     {
-        let (w, h) = input_inject::capture_window_png(window, output, &drawn_size)?;
-        return Ok((w, h, None));
+        let (width, height, pixels, seen) =
+            input_inject::capture_window_png(window, output, &drawn_size, || see(None))?;
+        return Ok(Picture {
+            width,
+            height,
+            gui: None,
+            shows_the_screen: has_its_shape(&seen, (width, height)),
+            wrong: looks::lines(&seen, pixels.as_deref().map(|rgba| (width, height, rgba))),
+        });
     }
-    let player = args.player.as_deref();
     let wait = args.wait_assets.unwrap_or_default();
     anyhow::ensure!(
         (0.0..=60.).contains(&wait),
@@ -41,38 +60,25 @@ pub(super) fn capture(
     let prepared = Instant::now();
     let pixels = input_inject::capture_window_rgba(window, &drawn_size);
     let captured = Instant::now();
-    if let Some(token) = info.as_object_mut().and_then(|o| o.remove("token")) {
+    let token = info.as_object_mut().and_then(|o| o.remove("token"));
+    let seen = see(token.as_ref());
+    if let Some(token) = token {
         let restored=call(json!({"remove":token})).context("Preview cleanup could not be confirmed. The clone expires automatically. Check `rbx ro --check`")?;
         ensure_plugin_api_ok(&restored)?;
         info["removed"] = json!(true);
     }
     let (width, height, mut pixels) = pixels?;
+    let wrong = looks::lines(&seen, cfg!(windows).then_some((width, height, &pixels[..])));
     let (w, h) = crop(&mut info, width, height, &mut pixels)?;
     input_inject::write_png(output, w, h, &pixels)?;
     info["phasesMs"] = json!({"prepare":prepared.duration_since(started).as_millis(),"capture":captured.duration_since(prepared).as_millis(),"finish":captured.elapsed().as_millis()});
-    Ok((w, h, Some(info)))
-}
-
-/// Whether a point read off the picture is a point on the client's screen,
-/// at one scale both ways.
-pub(super) fn shows_the_screen(
-    bridge: &BridgeServer,
-    player: Option<&str>,
-    info: Option<&Value>,
-    size: (u32, u32),
-) -> bool {
-    if let Some(info) = info {
-        return has_its_shape(info, size);
-    }
-    bridge
-        .call_for_selector_with_timeout(
-            "captureGui",
-            json!({}),
-            BridgeTarget::Client,
-            player,
-            Some(Duration::from_secs(1)),
-        )
-        .is_ok_and(|info| has_its_shape(&info, size))
+    Ok(Picture {
+        width: w,
+        height: h,
+        shows_the_screen: args.crop.is_none() && has_its_shape(&info, (width, height)),
+        gui: Some(info),
+        wrong,
+    })
 }
 
 fn has_its_shape(screen: &Value, (width, height): (u32, u32)) -> bool {

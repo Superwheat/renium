@@ -85,6 +85,15 @@
       "BridgeMicroProfiler": {
         "$path": "BridgeMicroProfiler.module.luau"
       },
+      "BridgeUiFaults": {
+        "$path": "BridgeUiFaults.module.luau"
+      },
+      "BridgeLooks": {
+        "$path": "BridgeLooks.module.luau"
+      },
+      "BridgeView": {
+        "$path": "BridgeView.module.luau"
+      },
       "BridgeWalk": {
         "$path": "BridgeWalk.module.luau"
       },

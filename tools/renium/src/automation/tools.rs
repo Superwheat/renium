@@ -540,7 +540,7 @@ fn outline_only_line(value: &Value) -> String {
             "{total} lines, does not parse ({error}): FILE:A-B reads a part, --all everything\n"
         ),
         None => format!(
-            "{total} lines, outline only: FILE:A-B or --fn NAME reads a part, --all everything\n"
+            "{total} lines, outline only: sr FILE:A-B or FILE:NAME reads a part, --all everything\n"
         ),
     }
 }
@@ -622,32 +622,41 @@ fn line_range(text: &str) -> Option<(usize, Option<usize>)> {
     })
 }
 
-/// A read target split into its path and the line ranges after its last `:`,
-/// separated by commas. A suffix that is not line ranges stays in the path,
-/// so `C:/x/y.luau` is all path.
-fn split_target(target: &str) -> (&str, Vec<(usize, Option<usize>)>) {
-    let ranged = target.rsplit_once(':').and_then(|(path, suffix)| {
-        let ranges = suffix.split(',').map(line_range).collect::<Option<_>>()?;
-        (!path.is_empty()).then_some((path, ranges))
-    });
-    ranged.unwrap_or((target, Vec::new()))
+type LineRanges = Vec<(usize, Option<usize>)>;
+
+/// A read target split into its path and the line ranges or the function
+/// names after its first `:` that is not a drive's, separated by commas.
+fn split_target(target: &str) -> (&str, LineRanges, Vec<&str>) {
+    let parts = target
+        .match_indices(':')
+        .map(|(at, _)| (&target[..at], &target[at + 1..]))
+        .find(|(_, suffix)| !suffix.starts_with(['/', '\\']))
+        .filter(|(path, suffix)| !path.is_empty() && !suffix.is_empty());
+    let Some((path, suffix)) = parts else {
+        return (target, Vec::new(), Vec::new());
+    };
+    match suffix.split(',').map(line_range).collect::<Option<_>>() {
+        Some(ranges) => (path, ranges, Vec::new()),
+        None => (path, Vec::new(), suffix.split(',').collect()),
+    }
 }
 
 /// The reads a command line asks for, in order: one per line range of each
 /// target, after the target's outline where `--outline` comes with ranges,
 /// and one for a target without lines, which takes `--start-line` and
-/// `--end-line`.
+/// `--end-line`, and the functions named after it with those of `--fn`.
 fn read_requests(args: &ScriptReadArgs) -> anyhow::Result<Vec<Value>> {
     let mut requests = Vec::new();
     for target in &args.targets {
-        let (path, ranges) = split_target(target);
+        let (path, ranges, named) = split_target(target);
         if ranges.is_empty() {
+            let functions = args.functions.iter().map(String::as_str);
             requests.push(json!({
                 "path": path,
                 "startLine": args.start_line,
                 "endLine": args.end_line,
                 "outline": args.outline,
-                "fn": args.functions,
+                "fn": functions.chain(named).collect::<Vec<_>>(),
             }));
             continue;
         }
@@ -2069,6 +2078,24 @@ mod tests {
             );
             assert!(!error.contains("rbx sr"));
         }
+    }
+
+    #[test]
+    fn a_read_target_names_lines_or_functions_after_its_path() {
+        let named = |target| {
+            let (path, lines, functions) = super::split_target(target);
+            (path, lines.len(), functions)
+        };
+        assert_eq!(named("Main"), ("Main", 0, vec![]));
+        assert_eq!(
+            named("Main:Buy,Shop.Sell"),
+            ("Main", 0, vec!["Buy", "Shop.Sell"])
+        );
+        assert_eq!(named("Main:Shop:Buy"), ("Main", 0, vec!["Shop:Buy"]));
+        assert_eq!(named("src/A.luau:1-60,200-"), ("src/A.luau", 2, vec![]));
+        assert_eq!(named("C:/x/A.luau"), ("C:/x/A.luau", 0, vec![]));
+        assert_eq!(named("C:\\x\\A.luau:16-19"), ("C:\\x\\A.luau", 1, vec![]));
+        assert_eq!(named("C:/x/A.luau:Buy"), ("C:/x/A.luau", 0, vec!["Buy"]));
     }
 
     #[test]

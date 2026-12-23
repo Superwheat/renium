@@ -40,7 +40,7 @@ A script file goes by its path or, where one script alone has it, by its name wi
 `sr` reads several targets in one call: each a file, a script's instance path (`ServerScriptService.Main`) or its name, with lines as `FILE:A-B`, `FILE:A-` (to the end), `FILE:A` or `FILE:A-B,C-D`; more than one read prints each under a `== path A-B` line.
 Without lines a script under 120 lines prints whole and a longer one as its outline, under a first line that says so; `--all` prints it whole, and each target of a call is decided on its own.
 By function: `sr FILE --outline` prints `TOTAL lines`, then one `FIRST-LAST name(params)` line per function (nested ones indented; anonymous ones only under the name or table field they are assigned to), and for `FILE:A-B` those lines after the outline;
-`sr FILE --fn NAME` (repeatable; the outline name or its last segment) prints those functions under `FIRST-LAST/TOTAL name` lines;
+`sr FILE:NAME,NAME` or `sr FILE --fn NAME` (repeatable; the outline name or its last segment) prints those functions under `FIRST-LAST/TOTAL name` lines;
 `sg TEXT --fn` prints each function that holds a hit once, as a `FIRST-LAST name` line and its source, up to 200 lines unless `--limit` says otherwise (a function longer than what is left prints its `LINE: text` hits instead, and one longer than 60 lines its hits with 3 lines around each, unless its own first line is a hit).
 `--output-mode json` keeps the plain records: a script's whole source, hits without their functions, no line counts.
 

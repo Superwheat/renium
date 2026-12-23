@@ -1412,22 +1412,25 @@ def screenshots_studio_and_client(ctx: Context):
 
 
 def camera_for_a_screenshot(ctx: Context):
-    """PLAY-101: sc --camera-position with --look-at moves the camera for the shot and restores it after;
-    --camera-position alone is a usage error; a look-at equal to the position is not held."""
+    """PLAY-101: sc --look-at takes a picture from --from, or from a side it picks for a part, and puts the
+    camera back; --from alone and --from equal to the point are errors; a part in the ground is named."""
     ctx.open_studio()
     read_camera = "local c = workspace.CurrentCamera.CFrame return {c.X, c.Y, c.Z}"
     before = ctx.luau(read_camera)
-    shot = ctx.rbx("sc", "--studio", "-o", str(ctx.root / "c.png"), "--camera-position", "-10,5,0", "--look-at", "-20,0,0", timeout=120)
-    ctx.expect(shot.pointer("/camera/moved") is True, f"camera moved: {shot.json}")
-    actual = shot.pointer("/camera/actual")
-    position = actual.get("position") if isinstance(actual, dict) else actual
-    ctx.expect(isinstance(position, list) and math.dist(position[:3], [-10, 5, 0]) <= 1, f"camera.actual: {actual}")
+    shot = ctx.rbx("sc", "--studio", "-o", str(ctx.root / "c.png"), "--look-at", "-20,0,0", "--from", "-10,5,0", timeout=120)
+    ctx.expect(math.dist(shot.pointer("/view/from"), [-10, 5, 0]) <= 1 and not shot.pointer("/view/note"), f"view: {shot.json}")
+    ctx.luau("local p = Instance.new('Part') p.Name = 'LookTarget' p.Anchored = true p.Size = Vector3.new(4, 6, 4) p.Position = Vector3.new(0, 503.5, 0) p.Parent = workspace "
+             "local g = p:Clone() g.Name = 'LookGround' g.Size = Vector3.new(80, 4, 80) g.Position = Vector3.new(0, 498, 0) g.Parent = workspace")
+    part = ctx.rbx("sc", "--studio", "-o", str(ctx.root / "p.png"), "--look-at", "LookTarget", timeout=120)
+    ctx.expect(math.dist(part.pointer("/view/from"), [0, 503.5, 0]) < 40, f"near the part: {part.json}")
+    ctx.expect("floats 0.5 studs above" in str(part.pointer("/looksWrong")), f"looksWrong: {part.json}")
+    ctx.luau("workspace.LookTarget:Destroy() workspace.LookGround:Destroy()")
     after = ctx.luau(read_camera)
     ctx.expect(math.dist(before, after) <= 0.01, f"camera restored: {before} -> {after}")
-    alone = ctx.rbx("sc", "--studio", "-o", str(ctx.root / "d.png"), "--camera-position", "1,2,3", ok=False, timeout=60)
-    ctx.expect(alone.code == 2 and "--look-at" in alone.error, f"--camera-position alone: {alone.code} {alone.error[:300]}")
-    same = ctx.rbx("sc", "--studio", "-o", str(ctx.root / "e.png"), "--camera-position", "1,2,3", "--look-at", "1,2,3", ok=None, timeout=120)
-    ctx.expect(same.pointer("/camera/moved") is False and same.pointer("/camera/note"), f"position equal to look-at: {same.json}")
+    alone = ctx.rbx("sc", "--studio", "-o", str(ctx.root / "d.png"), "--from", "1,2,3", ok=False, timeout=60)
+    ctx.expect(alone.code == 2 and "--look-at" in alone.error, f"--from alone: {alone.code} {alone.error[:300]}")
+    same = ctx.rbx("sc", "--studio", "-o", str(ctx.root / "e.png"), "--from", "1,2,3", "--look-at", "1,2,3", ok=False, timeout=120)
+    ctx.expect("--from" in same.error, f"--from equal to --look-at: {same.error[:300]}")
 
 
 def recording_round_trip(ctx: Context):

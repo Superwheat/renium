@@ -2499,17 +2499,28 @@ end
 			truncated = truncated,
 			screen = if wants("screen") then (guiScreenNote(playerGui)) else nil,
 		},
-			instances
+			instances,
+			scope
 	end
 
 	function api.getGuiInventory(params)
-		return (guiInventory(params))
+		local result, _, scope = guiInventory(params)
+		if scope and params.look then
+			local ok, looks = pcall(runtimeContext.lookAt, scope)
+			result.looksWrong = if ok and #looks.lines > 0 then looks.lines else nil
+		end
+		return result
 	end
 
+	api.guiScreenArea = guiScreenArea
+	api.pathOf = pathOf
 	-- What the last input pressed, and when its last action was sent.
 	local lastPress: any = {}
 
 	local previews = {}
+	function api.previewOf(token)
+		return previews[token]
+	end
 	local function resolveGui(root, path)
 		local node = root
 		for i, segment in splitAutomationPath(path) do
@@ -2523,6 +2534,7 @@ end
 		end
 		return node
 	end
+	api.resolveGui = resolveGui
 
 	local function placeText()
 		local names, classes, spelled, moves, unread = {}, {}, {}, false, false

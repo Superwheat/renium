@@ -1399,6 +1399,9 @@ pub(crate) fn input(mut args: InputArgs, project: Option<&Path>) -> Result<()> {
             if !shot["stillMoving"].is_null() {
                 result["stillMoving"] = shot["stillMoving"].clone();
             }
+            if !shot["looksWrong"].is_null() {
+                result["looksWrong"] = shot["looksWrong"].clone();
+            }
             if let Some(point) = shot.get("clickAs") {
                 result["clickAs"] = point.clone();
             }
@@ -1528,7 +1531,7 @@ mod open_check_tests {
             json!({
                 "ok": true, "action": "shot", "path": "a.png", "width": 2199, "height": 886,
                 "window": "Client", "target": "play-client", "deviceSimulation": false,
-                "clickAs": "X,Y@2199",
+                "clickAs": "X,Y@2199", "looksWrong": ["Hud.Play: 20x20 px, too small to tap"],
             })
         }));
         let after = answer("inp key E --shot a.png");
@@ -1538,6 +1541,7 @@ mod open_check_tests {
             after,
             json!({
                 "actions": 1, "shot": "a.png", "clickAs": "X,Y@2199",
+                "looksWrong": ["Hud.Play: 20x20 px, too small to tap"],
             })
         );
         assert_eq!(
@@ -1547,6 +1551,7 @@ mod open_check_tests {
                 "shot": {
                     "ok": true, "path": "a.png", "width": 2199, "height": 886,
                     "target": "play-client", "clickAs": "X,Y@2199",
+                    "looksWrong": ["Hud.Play: 20x20 px, too small to tap"],
                 },
             })
         );

@@ -493,21 +493,30 @@ pub fn post_text(window: &StudioWindow, text: &str) -> Result<()> {
 /// all had, or None while the size changes.
 pub type DrawnSize<'a> = &'a dyn Fn() -> Option<(i32, i32)>;
 
-pub fn capture_window_png(
+/// Writes the picture, with `meanwhile` run once it is taken, and gives its
+/// pixels where it is the viewport alone.
+pub fn capture_window_png<T>(
     window: &StudioWindow,
     path: &std::path::Path,
     drawn_size: DrawnSize<'_>,
-) -> Result<(u32, u32)> {
+    meanwhile: impl FnOnce() -> T,
+) -> Result<(u32, u32, Option<Vec<u8>>, T)> {
     #[cfg(windows)]
     {
         let (width, height, pixels) = capture_window_rgba(window, drawn_size)?;
-        write_png(path, width, height, &pixels)?;
-        Ok((width, height))
+        let (written, done) = std::thread::scope(|scope| {
+            let writing = scope.spawn(|| write_png(path, width, height, &pixels));
+            let done = meanwhile();
+            (writing.join(), done)
+        });
+        written.map_err(|_| anyhow::anyhow!("Writing the picture panicked"))??;
+        Ok((width, height, Some(pixels), done))
     }
     #[cfg(not(windows))]
     {
         let _ = drawn_size;
-        platform::capture_window_png(&window.handle, path)
+        let (width, height) = platform::capture_window_png(&window.handle, path)?;
+        Ok((width, height, None, meanwhile()))
     }
 }
 

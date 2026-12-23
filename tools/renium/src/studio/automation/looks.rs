@@ -1,0 +1,474 @@
+//! Says what looks wrong in a picture that was just taken. The plugin judges
+//! boxes and parts; this measures the letters and icons it asks about in the
+//! picture itself, and tells a fault in full once.
+use std::collections::HashMap;
+use std::sync::Mutex;
+
+use super::*;
+use crate::system::LockRecover;
+
+const MOST_LINES: usize = 6;
+const REMEMBERED: Duration = Duration::from_secs(600);
+
+pub(super) type Pixels<'a> = (u32, u32, &'a [u8]);
+type Line = (f64, String);
+
+/// Asks one runtime what it sees. A picture is worth having without this, so
+/// a runtime that does not answer only makes a line.
+pub(super) fn ask(
+    bridge: &BridgeServer,
+    target: BridgeTarget,
+    player: Option<&str>,
+    parameters: Value,
+) -> Value {
+    bridge
+        .call_for_selector_with_timeout(
+            "looks",
+            parameters,
+            target,
+            player,
+            Some(Duration::from_secs(3)),
+        )
+        .unwrap_or_else(|error| json!({ "problem": error.to_string() }))
+}
+
+/// The faults in what a runtime saw, and Edit under `edit` with it.
+pub(super) fn lines(seen: &Value, picture: Option<Pixels<'_>>) -> Vec<Line> {
+    let mut lines = Vec::new();
+    for part in [seen, &seen["edit"]] {
+        let told = ["world", "lines"]
+            .iter()
+            .filter_map(|key| part[*key].as_array())
+            .flatten();
+        lines.extend(
+            told.filter_map(|line| Some((line["w"].as_f64()?, line["t"].as_str()?.to_string()))),
+        );
+        if let Some(problem) = part["problem"].as_str() {
+            lines.push((0., format!("could not look at everything: {problem}")));
+        }
+    }
+    if let Some(picture) = picture {
+        off_center(seen, picture, &mut lines);
+    }
+    lines
+}
+
+/// The lines for a reply, worst first. One that this Studio was told in the
+/// last minutes is only named again, unless `named`: the call asked for it.
+pub(super) fn told(
+    bridge: &BridgeServer,
+    mut lines: Vec<Line>,
+    named: bool,
+) -> Option<Vec<String>> {
+    static TOLD: Mutex<Vec<(Instant, String, String)>> = Mutex::new(Vec::new());
+    if lines.is_empty() {
+        return None;
+    }
+    lines.sort_by(|a, b| b.0.total_cmp(&a.0));
+    lines.truncate(MOST_LINES);
+    let studio = bridge
+        .runtime_pin_for_selector(BridgeTarget::Edit, None)
+        .map(|pin| pin.runtime_id)
+        .unwrap_or_default();
+    let mut memory = TOLD.lock_recover();
+    memory.retain(|(at, _, _)| at.elapsed() < REMEMBERED);
+    let (mut full, mut again) = (Vec::new(), Vec::new());
+    for (_, line) in lines {
+        let known = memory
+            .iter()
+            .any(|(_, place, told)| *place == studio && *told == line);
+        if known && !named {
+            again.push(line.split(": ").next().unwrap_or_default().to_string());
+            continue;
+        }
+        if !known {
+            memory.push((Instant::now(), studio.clone(), line.clone()));
+        }
+        full.push(line);
+    }
+    if !again.is_empty() {
+        full.push(format!("as told before: {}", again.join(", ")));
+    }
+    Some(full)
+}
+
+struct Area {
+    left: f64,
+    top: f64,
+    width: f64,
+    height: f64,
+}
+
+impl Area {
+    fn read(value: &Value, across: f64, down: f64) -> Option<Self> {
+        let part = |index: usize| value.get(index)?.as_f64();
+        Some(Self {
+            left: part(0)? * across,
+            top: part(1)? * down,
+            width: part(2)? * across,
+            height: part(3)? * down,
+        })
+    }
+}
+
+/// Letters and icons that sit a few pixels beside the middle of their button
+/// although their boxes are centered: the empty rim of an image, a font that
+/// draws low.
+fn off_center(seen: &Value, (width, height, rgba): Pixels<'_>, lines: &mut Vec<Line>) {
+    let (Some(across), Some(down)) = (
+        seen["viewportWidth"].as_f64().map(|w| f64::from(width) / w),
+        seen["viewportHeight"]
+            .as_f64()
+            .map(|h| f64::from(height) / h),
+    ) else {
+        return;
+    };
+    if !(across.is_finite() && down.is_finite()) || (across / down - 1.).abs() > 0.02 {
+        return;
+    }
+    let mut alike: HashMap<(String, String), (usize, usize)> = HashMap::new();
+    for ink in seen["inks"].as_array().into_iter().flatten() {
+        let (Some(path), Some(frame), Some(expected)) = (
+            ink["p"].as_str(),
+            Area::read(&ink["box"], across, down),
+            Area::read(&ink["ink"], across, down),
+        ) else {
+            continue;
+        };
+        let prefix = format!("{path}: ");
+        if lines.iter().any(|(_, line)| line.starts_with(&prefix)) {
+            continue;
+        }
+        let color = ink["color"]
+            .as_array()
+            .map(|channels| std::array::from_fn(|i| channels[i].as_u64().unwrap_or(0) as u8));
+        let Some((right, low)) = drawn_offset(&frame, &expected, color, (width, height, rgba))
+        else {
+            continue;
+        };
+        let (right, low) = (right / across, low / down);
+        let text = ink["text"].as_str();
+        let slack = |outer: f64, inner: f64, scale: f64| (outer - inner).max(0.) / scale;
+        let least_right = (0.06 * slack(frame.width, expected.width, across))
+            .max(0.015 * frame.width / across)
+            .max(if text.is_some() { 2. } else { 3. });
+        let least_low = (0.07 * frame.height / down).max(if text.is_some() { 2. } else { 3. });
+        let level = text.is_none_or(|text| {
+            text.chars().count() == 1
+                || text
+                    .chars()
+                    .any(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || "bdfhklt".contains(c))
+                    && !text.contains(['g', 'j', 'p', 'q', 'y', 'Q', ',', ';', '_', '|', '$', '('])
+        });
+        let (off, side) = if ink["down"] == true && level && low.abs() >= least_low {
+            (low, if low > 0. { "below" } else { "above" })
+        } else if ink["across"] == true && right.abs() >= least_right {
+            (right, if right > 0. { "right of" } else { "left of" })
+        } else {
+            continue;
+        };
+        let what = if text.is_some() {
+            "letters are"
+        } else {
+            "picture is"
+        };
+        let said = format!(
+            "its {what} drawn {} px {side} the middle",
+            off.abs().round()
+        );
+        let name = path.rsplit('.').next().unwrap_or(path).to_string();
+        let index = lines.len();
+        let (_, more) = alike
+            .entry((name, said.clone()))
+            .and_modify(|(_, more)| *more += 1)
+            .or_insert((index, 0));
+        if *more == 0 {
+            lines.push((39., format!("{prefix}{said}")));
+        }
+    }
+    for (index, more) in alike.into_values().filter(|(_, more)| *more > 0) {
+        lines[index].1 += &format!(" (and {more} more like it)");
+    }
+}
+
+/// How far right and low of the middle of `frame` its letters or its icon are
+/// drawn, in pixels of the picture. None where that cannot be told: a
+/// patterned background, something else of the same color, a cut-off shape.
+fn drawn_offset(
+    frame: &Area,
+    expected: &Area,
+    color: Option<[u8; 3]>,
+    (width, height, rgba): Pixels<'_>,
+) -> Option<(f64, f64)> {
+    let rim = (0.1 * frame.width.min(frame.height)).max(2.);
+    let room = if color.is_some() {
+        (0.35 * expected.height).max(4.)
+    } else {
+        f64::INFINITY
+    };
+    let left = (frame.left + rim).max(expected.left - room).ceil() as i64;
+    let top = (frame.top + rim).max(expected.top - room).ceil() as i64;
+    let right = (frame.left + frame.width - rim)
+        .min(expected.left + expected.width + room)
+        .floor() as i64;
+    let bottom = (frame.top + frame.height - rim)
+        .min(expected.top + expected.height + room)
+        .floor() as i64;
+    if left < 0
+        || top < 0
+        || right > i64::from(width)
+        || bottom > i64::from(height)
+        || right - left < 6
+        || bottom - top < 6
+    {
+        return None;
+    }
+    let at = |x: i64, y: i64| {
+        let start = ((y * i64::from(width) + x) * 4) as usize;
+        [rgba[start], rgba[start + 1], rgba[start + 2]]
+    };
+    let apart = |a: [u8; 3], b: [u8; 3]| {
+        (0..3)
+            .map(|i| a[i].abs_diff(b[i]))
+            .max()
+            .unwrap_or_default()
+    };
+    let edge = (left..right)
+        .flat_map(|x| [(x, top), (x, bottom - 1)])
+        .chain((top..bottom).flat_map(|y| [(left, y), (right - 1, y)]))
+        .map(|(x, y)| at(x, y))
+        .collect::<Vec<_>>();
+    let mut ground = [0u8; 3];
+    for (channel, value) in ground.iter_mut().enumerate() {
+        let mut values = edge.iter().map(|p| p[channel]).collect::<Vec<_>>();
+        values.sort_unstable();
+        *value = values[values.len() / 2];
+    }
+    let plain = edge.iter().filter(|p| apart(**p, ground) <= 40).count();
+    if plain * 10 < edge.len() * 9 || color.is_some_and(|color| apart(color, ground) < 90) {
+        return None;
+    }
+    // The frame must end in the picture where its box does: a window that was
+    // still sliding when the picture was taken is beside it.
+    let (middle_x, middle_y) = (frame.left + frame.width / 2., frame.top + frame.height / 2.);
+    let beside = [
+        (frame.left - 2., middle_y),
+        (frame.left + frame.width + 1., middle_y),
+        (middle_x, frame.top - 2.),
+        (middle_x, frame.top + frame.height + 1.),
+    ];
+    if beside.iter().any(|(x, y)| {
+        *x >= 0.
+            && *y >= 0.
+            && *x < f64::from(width)
+            && *y < f64::from(height)
+            && apart(at(*x as i64, *y as i64), ground) <= 12
+    }) {
+        return None;
+    }
+    let drawn = |p: [u8; 3]| match color {
+        Some(color) => apart(p, color) <= 60,
+        None => apart(p, ground) > 60,
+    };
+    let (mut low_x, mut low_y, mut high_x, mut high_y) = (right, bottom, left, top);
+    let mut count = 0;
+    for y in top..bottom {
+        for x in left..right {
+            if drawn(at(x, y)) {
+                count += 1;
+                (low_x, high_x) = (low_x.min(x), high_x.max(x + 1));
+                (low_y, high_y) = (low_y.min(y), high_y.max(y + 1));
+            }
+        }
+    }
+    let (wide, tall) = ((high_x - low_x) as f64, (high_y - low_y) as f64);
+    let whole = low_x > left && low_y > top && high_x < right && high_y < bottom;
+    let meant = match color {
+        Some(_) => {
+            wide >= 0.75 * expected.width - 2.
+                && wide <= 1.08 * expected.width + 2.
+                && tall <= 1.05 * expected.height + 1.
+        }
+        None => wide >= 0.25 * expected.width && tall >= 0.25 * expected.height,
+    };
+    (count >= 8 && whole && meant).then(|| {
+        (
+            (low_x + high_x) as f64 / 2. - middle_x,
+            (low_y + high_y) as f64 / 2. - middle_y,
+        )
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::studio::bridge::routing_tests::fixture;
+
+    struct Canvas(u32, u32, Vec<u8>);
+
+    impl Canvas {
+        fn new(width: u32, height: u32, color: [u8; 3]) -> Self {
+            let mut canvas = Self(width, height, vec![255; (width * height * 4) as usize]);
+            canvas.fill([0, 0, width, height], color);
+            canvas
+        }
+
+        fn fill(&mut self, [x, y, w, h]: [u32; 4], color: [u8; 3]) {
+            for row in y..y + h {
+                for column in x..x + w {
+                    let at = ((row * self.0 + column) * 4) as usize;
+                    self.2[at..at + 3].copy_from_slice(&color);
+                }
+            }
+        }
+    }
+
+    const BLUE: [u8; 3] = [40, 90, 200];
+    const WHITE: [u8; 3] = [255, 255, 255];
+
+    fn told_of(draw: &[([u32; 4], [u8; 3])], ink: Value) -> Vec<String> {
+        let mut canvas = Canvas::new(800, 600, [30, 30, 30]);
+        for (area, color) in draw {
+            canvas.fill(*area, *color);
+        }
+        let seen = json!({ "viewportWidth": 400, "viewportHeight": 300, "inks": [ink] });
+        lines(&seen, Some((canvas.0, canvas.1, &canvas.2)))
+            .into_iter()
+            .map(|(_, line)| line)
+            .collect()
+    }
+
+    /// The picture is drawn at twice the size the boxes are given in.
+    #[test]
+    fn letters_and_icons_are_measured_where_they_are_drawn() {
+        let button = ([200, 200, 200, 80], BLUE);
+        let label = |text: &str| {
+            json!({
+                "p": "Hud.Play", "box": [100, 100, 100, 40], "ink": [130, 108, 40, 24],
+                "color": WHITE, "text": text, "across": true, "down": true,
+            })
+        };
+        let letters = |x, y| ([x, y, 76, 32], WHITE);
+        let none: Vec<String> = Vec::new();
+        assert_eq!(told_of(&[button, letters(262, 224)], label("PLAY")), none);
+        assert_eq!(
+            told_of(&[button, letters(262, 232)], label("PLAY")),
+            ["Hud.Play: its letters are drawn 4 px below the middle"]
+        );
+        assert_eq!(told_of(&[button, letters(262, 232)], label("Play")), none);
+        assert_eq!(
+            told_of(&[button, letters(250, 224)], label("play")),
+            ["Hud.Play: its letters are drawn 6 px left of the middle"]
+        );
+        let shine = ([204, 204, 192, 12], WHITE);
+        assert_eq!(
+            told_of(&[button, shine, letters(262, 232)], label("PLAY")),
+            none
+        );
+        let sliding = ([200, 208, 200, 80], BLUE);
+        assert_eq!(told_of(&[sliding, letters(262, 232)], label("PLAY")), none);
+        let halves = ([200, 200, 200, 40], [220, 60, 60]);
+        assert_eq!(
+            told_of(&[button, halves, letters(262, 232)], label("PLAY")),
+            none
+        );
+
+        let icon = json!({
+            "p": "Hud.Bag", "box": [100, 100, 60, 60], "ink": [105, 105, 50, 50],
+            "across": true, "down": true,
+        });
+        let square = ([200, 200, 120, 120], BLUE);
+        let bag = |x, y| ([x, y, 60, 60], [250, 200, 60]);
+        assert_eq!(told_of(&[square, bag(230, 230)], icon.clone()), none);
+        assert_eq!(told_of(&[square, bag(234, 230)], icon.clone()), none);
+        assert_eq!(
+            told_of(&[square, bag(240, 230)], icon),
+            ["Hud.Bag: its picture is drawn 5 px right of the middle"]
+        );
+    }
+
+    #[test]
+    fn a_view_is_taken_on_the_client_and_given_back() {
+        let (bridge, calls) = device::tests::studio(
+            |_, params| match params["action"].as_str() {
+                Some("prepare") if params["path"] == "Workspace.Pet" => json!({
+                    "ok": true, "token": "t", "held": true, "fov": 70,
+                    "lookAt": "Workspace.Pet", "from": [1.234, 5, -9.87],
+                }),
+                Some("prepare") => json!({ "ok": true, "token": "t", "held": false }),
+                _ => json!({ "ok": params["token"] == "t" }),
+            },
+            &["Ann"],
+        );
+        let look = |args: CameraArgs| {
+            View::take(&bridge, BridgeTarget::Client, Some("Ann"), &args, Some(65.))
+        };
+        assert!(look(CameraArgs::default()).unwrap().is_none());
+        let view = look(CameraArgs {
+            look_at: Some("Workspace.Pet".into()),
+            no_ui: true,
+            ..Default::default()
+        });
+        assert_eq!(
+            view.unwrap().unwrap().give_back(&bridge).unwrap(),
+            json!({ "lookAt": "Workspace.Pet", "from": [1.2, 5.0, -9.9], "fov": 70 })
+        );
+        let point = |from: &str| CameraArgs {
+            look_at: Some("1,2,3".into()),
+            from: Some(from.into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            missing_step("Path segment 'Old Shop' not found under Workspace.Map"),
+            Some(("Workspace.Map", "Old Shop"))
+        );
+        let lost = look(point("-4,5,6")).unwrap().unwrap();
+        assert!(lost.said["note"].as_str().unwrap().contains("did not hold"));
+        assert!(look(point("1,2,3")).is_err());
+        let calls = calls.lock().unwrap();
+        assert!(calls.iter().all(|(runtime, _)| runtime == "ann"));
+        let sent = &calls[0].1;
+        assert_eq!(
+            (&sent["hideUi"], &sent["seconds"]),
+            (&json!(true), &json!(65.))
+        );
+        assert_eq!(calls[1].1, json!({ "action": "restore", "token": "t" }));
+        assert_eq!(calls[2].1["lookAt"], json!([1., 2., 3.]));
+        assert_eq!(calls[2].1["position"], json!([-4., 5., 6.]));
+        assert_eq!(calls.len(), 3);
+    }
+
+    #[test]
+    fn a_fault_is_told_in_full_once_worst_first() {
+        let bridge = fixture();
+        let seen = json!({
+            "lines": (0..7).map(|i| json!({ "t": format!("Hud.B{i}: 9 px, too small to tap"), "w": 50 + i })).collect::<Vec<_>>(),
+            "world": [{ "t": "Workspace.Dummy: all of its parts are black", "w": 78 }],
+        });
+        let first = told(&bridge, lines(&seen, None), false).unwrap();
+        assert_eq!(first.len(), 6);
+        assert_eq!(first[0], "Workspace.Dummy: all of its parts are black");
+        assert_eq!(first[1], "Hud.B6: 9 px, too small to tap");
+        let changed = json!({ "lines": [
+            { "t": "Hud.B6: 9 px, too small to tap", "w": 56 },
+            { "t": "Hud.B5: 12 px, too small to tap", "w": 55 },
+        ] });
+        assert_eq!(
+            told(&bridge, lines(&changed, None), false).unwrap(),
+            ["Hud.B5: 12 px, too small to tap", "as told before: Hud.B6"]
+        );
+        assert_eq!(told(&bridge, lines(&changed, None), true).unwrap().len(), 2);
+        assert_eq!(told(&bridge, lines(&json!({}), None), false), None);
+        let built = json!({ "edit": {
+            "world": [{ "t": "Workspace.Tree: floats 1.0 studs above Workspace.Baseplate", "w": 80 }],
+            "problem": "no camera",
+        } });
+        assert_eq!(
+            told(&bridge, lines(&built, None), false).unwrap(),
+            [
+                "Workspace.Tree: floats 1.0 studs above Workspace.Baseplate",
+                "could not look at everything: no camera"
+            ]
+        );
+    }
+}

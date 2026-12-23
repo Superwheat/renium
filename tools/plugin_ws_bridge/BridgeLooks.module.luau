@@ -1,0 +1,721 @@
+local BridgeLooks = {}
+
+local MOST_LINES = 6
+local MOST_ELEMENTS = 2500
+local MOST_THINGS = 200
+-- A model wider than this is a place that holds things, not one of them.
+local ONE_THING = 80
+local MOST_CHANGES = 2000
+local ROBLOX_SCREENS = { TouchGui = true, Freecam = true, BubbleChat = true, Chat = true }
+local DEFAULT_GRAY = Color3.fromRGB(163, 162, 165)
+
+local function rounded(studs: number): string
+	return string.format("%.1f", studs)
+end
+
+-- What is wrong with a thing in the world, from what was measured around it.
+function BridgeLooks.wrongInWorld(thing, say)
+	local height = thing.size.Y
+	local deep = if thing.alive then 0.4
+		elseif thing.named then math.max(0.25 * height, 0.4)
+		else math.max(0.6 * height, 2)
+	if thing.inside then
+		say(90, "is completely inside %s, nobody can see it", thing.inside)
+	elseif thing.depth and thing.depth < height and thing.depth >= deep then
+		say(85, `{if thing.alive then "stands" else "is"} {rounded(thing.depth)} studs deep in %s`, thing.ground)
+	elseif thing.gap and thing.anchored and not thing.touches then
+		local most = if thing.alive then 6 else math.clamp(0.5 * height, 1, 6)
+		if height >= (if thing.alive then 2 else 4) and thing.gap >= (if thing.alive then 0.5 else 0.2) and thing.gap <= most then
+			say(80, `floats {rounded(thing.gap)} studs above %s`, thing.ground)
+		end
+	end
+	if thing.black then
+		say(78, "all of its parts are black")
+	end
+	for _, face in thing.faces or {} do
+		say(70, `the {face.side} side with its SurfaceGui is against %s`, face.by)
+	end
+	if thing.failed then
+		say(65, `texture did not load ({thing.failed})`)
+	elseif thing.gray and thing.gray > 0 then
+		say(60, `{if thing.gray == thing.meshes then "its" else `{thing.gray} of its {thing.meshes}`} meshes have no texture and the default gray`)
+	end
+	if thing.spawn and thing.spawn.angle > 120 then
+		say(40, `shows its back to %s, {math.round(thing.spawn.distance)} studs away`, thing.spawn.instance)
+	end
+end
+
+-- `context`: `rules` is BridgeUiFaults, `screenArea` and `pathOf` are the
+-- runtime's own, `find(path)` gives an instance or nil and an error.
+function BridgeLooks.create(context)
+	local RunService = game:GetService("RunService")
+	local ContentProvider = game:GetService("ContentProvider")
+	local rests = setmetatable({}, { __mode = "k" })
+	local ratios = {}
+	local api = {}
+
+	local function clearness(gui, transparency: number): number
+		local gradient = gui:FindFirstChildWhichIsA("UIGradient")
+		local through = 0
+		if gradient and gradient.Enabled then
+			local points = gradient.Transparency.Keypoints
+			for _, point in points do
+				through += point.Value / #points
+			end
+		end
+		return (1 - transparency) * (1 - through)
+	end
+
+	local function fetchFailure(content: string): string?
+		local ok, status = pcall(ContentProvider.GetAssetFetchStatus, ContentProvider, content)
+		return if ok and (status.Name == "Failure" or status.Name == "TimedOut") then status.Name else nil
+	end
+
+	-- Width to height of the whole image. Nothing gives a plugin the size of
+	-- an image but its pixels, so each image is decoded once.
+	local function askRatio(image, element, jobs)
+		local part, content = image.ImageRectSize, image.Image
+		if part.X > 0 and part.Y > 0 then
+			element.ratio = part.X / part.Y
+		elseif ratios[content] == nil and #jobs < 6 then
+			table.insert(jobs, function()
+				ratios[content] = false
+				local pixels = game:GetService("AssetService"):CreateEditableImageAsync(Content.fromUri(content))
+				ratios[content] = pixels.Size.X / pixels.Size.Y
+				pixels:Destroy()
+				element.ratio = ratios[content]
+			end)
+		else
+			element.ratio = ratios[content] or nil
+		end
+	end
+
+	local function readText(gui, element, scale)
+		local text = gui.ContentText
+		if text == "" or gui.TextTransparency >= 0.9 or gui.MaxVisibleGraphemes >= 0 then
+			return
+		end
+		local bounds = gui.TextBounds * math.min(scale, 1)
+		element.text, element.tw, element.th = text, bounds.X, bounds.Y
+		element.fits, element.wraps, element.shrinks = gui.TextFits, gui.TextWrapped, gui.TextScaled
+		element.trims = gui.TextTruncate ~= Enum.TextTruncate.None
+		element.size = if gui.TextScaled then nil else gui.TextSize * scale
+		element.ax = if gui.TextXAlignment == Enum.TextXAlignment.Left then 0
+			elseif gui.TextXAlignment == Enum.TextXAlignment.Right then 1
+			else 0.5
+		element.ay = if gui.TextYAlignment == Enum.TextYAlignment.Top then 0
+			elseif gui.TextYAlignment == Enum.TextYAlignment.Bottom then 1
+			else 0.5
+		local pad = gui:FindFirstChildWhichIsA("UIPadding")
+		if pad then
+			element.pad = {
+				l = pad.PaddingLeft.Scale * element.w + pad.PaddingLeft.Offset * scale,
+				r = pad.PaddingRight.Scale * element.w + pad.PaddingRight.Offset * scale,
+				t = pad.PaddingTop.Scale * element.h + pad.PaddingTop.Offset * scale,
+				b = pad.PaddingBottom.Scale * element.h + pad.PaddingBottom.Offset * scale,
+			}
+		end
+		if gui:FindFirstChildWhichIsA("UIGradient") == nil and gui.TextTransparency <= 0.2 then
+			local color = gui.TextColor3
+			element.color = { math.round(color.R * 255), math.round(color.G * 255), math.round(color.B * 255) }
+		end
+	end
+
+	local function outline(gui, element, scale)
+		for _, stroke in gui:GetChildren() do
+			if
+				stroke:IsA("UIStroke")
+				and stroke.Enabled
+				and stroke.Transparency < 0.6
+				and (stroke.ApplyStrokeMode == Enum.ApplyStrokeMode.Border or not gui:IsA("TextLabel") and not gui:IsA("TextButton") and not gui:IsA("TextBox"))
+			then
+				local thick = stroke.Thickness * scale
+				if stroke.StrokeSizingMode == Enum.StrokeSizingMode.ScaledSize then
+					thick = stroke.Thickness * math.min(element.w, element.h)
+				end
+				local place = stroke.BorderStrokePosition
+				element.stroke = if place == Enum.BorderStrokePosition.Inner then 0
+					elseif place == Enum.BorderStrokePosition.Center then thick / 2
+					else thick
+			end
+		end
+	end
+
+	local function read(gui, parent, layer, scale, fade, placed, inset, index, jobs)
+		local position, size = gui.AbsolutePosition + inset, gui.AbsoluteSize
+		local element = {
+			i = gui, parent = parent, layer = layer, index = index,
+			x = position.X, y = position.Y, w = size.X, h = size.Y,
+			z = gui.ZIndex,
+			back = fade * clearness(gui, gui.BackgroundTransparency),
+			art = 0,
+			clips = gui.ClipsDescendants,
+			turned = math.abs((gui.AbsoluteRotation + 45) % 90 - 45) > 0.5,
+			placed = placed,
+			press = (gui:IsA("GuiButton") or gui:IsA("TextBox")) and gui.Interactable,
+			anchor = { gui.AnchorPoint.X, gui.AnchorPoint.Y },
+		}
+		local ownScale = gui:FindFirstChildWhichIsA("UIScale")
+		element.scaled = ownScale ~= nil and ownScale.Scale == 1
+		if gui:IsA("ImageLabel") or gui:IsA("ImageButton") then
+			element.look = gui.Image
+			if gui.Image ~= "" then
+				element.art = fade * clearness(gui, gui.ImageTransparency)
+				element.failed = not gui.IsLoaded and fetchFailure(gui.Image) or nil
+				element.stretch = gui.ScaleType == Enum.ScaleType.Stretch
+				if element.stretch and element.art >= 0.35 and element.h > 0 and math.abs(element.w / element.h - 1) > 0.05 then
+					askRatio(gui, element, jobs)
+				end
+			end
+		elseif gui:IsA("ViewportFrame") or gui:IsA("VideoFrame") and gui.Video ~= "" then
+			element.art = fade
+		elseif gui:IsA("TextLabel") or gui:IsA("TextButton") or gui:IsA("TextBox") then
+			if fade > 0.1 then
+				readText(gui, element, scale)
+			end
+		elseif gui:IsA("ScrollingFrame") then
+			element.clips = true
+			local corner, canvas = position - gui.CanvasPosition, gui.AbsoluteCanvasSize:Max(gui.AbsoluteWindowSize)
+			element.reach = { x = corner.X, y = corner.Y, w = canvas.X, h = canvas.Y }
+			if
+				canvas.Y > size.Y + 1
+				and gui.VerticalScrollBarInset == Enum.ScrollBarInset.None
+				and gui.VerticalScrollBarPosition == Enum.VerticalScrollBarPosition.Right
+				and gui.ScrollBarImageTransparency < 0.9
+				and gui.ScrollBarThickness > 0
+			then
+				element.bar = gui.ScrollBarThickness
+			end
+		end
+		element.look = `{element.look or ""} {gui.BackgroundColor3}`
+		if gui:IsA("CanvasGroup") then
+			element.clips = true
+		end
+		outline(gui, element, scale)
+		local corner = gui:FindFirstChildWhichIsA("UICorner")
+		element.pill = corner ~= nil and corner.CornerRadius.Scale * math.min(size.X, size.Y) + corner.CornerRadius.Offset * scale >= 0.4 * size.Y
+		return element
+	end
+
+	local function gather(layers, inset, jobs)
+		local elements = {}
+		local function visit(gui, parent, layer, scale, fade, placed)
+			for _, child in gui:GetChildren() do
+				if #elements >= MOST_ELEMENTS then
+					return
+				elseif child:IsA("GuiObject") then
+					if not child.Visible then continue end
+					local childFade = if child:IsA("CanvasGroup") then fade * (1 - child.GroupTransparency) else fade
+					if childFade <= 0.05 then continue end
+					local ownScale = child:FindFirstChildWhichIsA("UIScale")
+					local childScale = scale * (if ownScale then ownScale.Scale else 1)
+					local element = read(child, parent, layer, childScale, childFade, placed, inset, #elements, jobs)
+					table.insert(elements, element)
+					visit(child, element, layer, childScale, childFade, child:FindFirstChildWhichIsA("UIGridStyleLayout") ~= nil)
+				elseif child:IsA("Folder") then
+					visit(child, parent, layer, scale, fade, placed)
+				end
+			end
+		end
+		for index, screen in layers do
+			local scale = screen:FindFirstChildWhichIsA("UIScale")
+			visit(screen, nil, {
+				order = screen.DisplayOrder,
+				index = index,
+				global = screen.ZIndexBehavior == Enum.ZIndexBehavior.Global,
+			}, if scale then scale.Scale else 1, 1, screen:FindFirstChildWhichIsA("UIGridStyleLayout") ~= nil)
+		end
+		return elements
+	end
+
+	-- The height each text that does not fit would need.
+	local function askNeeds(elements, jobs)
+		local asked = 0
+		for _, element in elements do
+			local gui = element.i
+			if element.text and not element.fits and not element.trims and element.wraps and asked < 12 then
+				local size = gui.TextSize
+				if element.shrinks then
+					local limit = gui:FindFirstChildWhichIsA("UITextSizeConstraint")
+					if limit == nil then continue end
+					size = limit.MinTextSize
+				end
+				local scale = if element.size then element.size / gui.TextSize else 1
+				local pad = element.pad or { l = 0, r = 0, t = 0, b = 0 }
+				asked += 1
+				table.insert(jobs, function()
+					local ask = Instance.new("GetTextBoundsParams")
+					ask.Text, ask.Font, ask.Size, ask.RichText = gui.Text, gui.FontFace, size, gui.RichText
+					ask.Width = math.max((element.w - pad.l - pad.r) / scale, 1)
+					element.need = game:GetService("TextService"):GetTextBoundsAsync(ask).Y * scale + pad.t + pad.b
+				end)
+			end
+		end
+	end
+
+	local function run(jobs)
+		local open = #jobs
+		for _, job in jobs do
+			task.spawn(function()
+				pcall(job)
+				open -= 1
+			end)
+		end
+		local deadline = os.clock() + 0.3
+		while open > 0 and os.clock() < deadline do
+			task.wait()
+		end
+	end
+
+	-- What Roblox itself draws over a player's screen.
+	local function takenAreas(playerGui, inset, screen)
+		local free = game:GetService("GuiService").TopbarInset
+		local bar = "Roblox's top bar buttons"
+		local taken = {
+			{ x = 0, y = 0, w = free.Min.X, h = free.Height, name = bar },
+			{ x = free.Max.X, y = 0, w = screen.X - free.Max.X, h = free.Height, name = bar },
+		}
+		local touch = playerGui:FindFirstChild("TouchGui")
+		local jump = touch and touch:IsA("ScreenGui") and touch.Enabled and touch:FindFirstChild("JumpButton", true)
+		if jump and jump.Visible then
+			local corner, size = jump.AbsolutePosition + inset, jump.AbsoluteSize
+			table.insert(taken, { x = corner.X, y = corner.Y, w = size.X, h = size.Y, name = "Roblox's jump button" })
+		end
+		return taken
+	end
+
+	-- Where each button was at the last look, unless what is around it moved.
+	local function recallRests(elements, screen)
+		for _, element in elements do
+			if element.press then
+				local parent = element.parent or screen
+				local around = `{screen.w} {screen.h} {parent.x} {parent.y} {parent.w}`
+				local rest = rests[element.i]
+				element.rest = if rest and rest.around == around then rest else nil
+				rests[element.i] = { x = element.x, y = element.y, w = element.w, h = element.h, around = around }
+			end
+		end
+	end
+
+	-- What looks wrong on the screen, or in `scope`, one of its elements.
+	-- `inks` are the boxes whose letters or picture a capture can measure.
+	function api.ui(scope)
+		local player = game:GetService("Players").LocalPlayer
+		local insetX, insetY, area = context.screenArea()
+		local inset = Vector2.new(insetX, insetY)
+		local root = if player then player:FindFirstChildOfClass("PlayerGui") else nil
+		local layers = {}
+		if scope and scope ~= root then
+			local layer = if scope:IsA("ScreenGui") then scope else scope:FindFirstAncestorOfClass("ScreenGui")
+			if layer == nil or not layer.Enabled then
+				return { lines = {}, inks = {} }
+			end
+			layers = { layer }
+		elseif root then
+			for _, layer in root:GetChildren() do
+				if layer:IsA("ScreenGui") and layer.Enabled and not ROBLOX_SCREENS[layer.Name] then
+					table.insert(layers, layer)
+				end
+			end
+		end
+		local jobs = {}
+		local elements = gather(layers, inset, jobs)
+		local screen = {
+			x = 0, y = 0, w = area.X, h = area.Y,
+			touch = game:GetService("UserInputService").TouchEnabled,
+			taken = if root then takenAreas(root, inset, area) else nil,
+		}
+		recallRests(elements, screen)
+		askNeeds(elements, jobs)
+		run(jobs)
+		local faults, inks = context.rules.find(elements, screen)
+		local function inScope(element)
+			return element ~= nil and (scope == nil or element.i == scope or element.i:IsDescendantOf(scope))
+		end
+		local meant = {}
+		for _, fault in faults do
+			if inScope(fault.element) or inScope(fault.other) then
+				table.insert(meant, fault)
+			end
+		end
+		-- Something that is still moving is on its way, not out of place.
+		if #meant + #inks > 0 then
+			RunService.Heartbeat:Wait()
+			RunService.Heartbeat:Wait()
+		end
+		local function still(element)
+			if element == nil then
+				return true
+			end
+			local position, size = element.i.AbsolutePosition + inset, element.i.AbsoluteSize
+			return math.abs(position.X - element.x) + math.abs(position.Y - element.y) + math.abs(size.X - element.w) + math.abs(size.Y - element.h) < 0.6
+		end
+		local settled = {}
+		for _, fault in meant do
+			if still(fault.element) and still(fault.other) then
+				table.insert(settled, fault)
+			end
+		end
+		local function pathOf(element)
+			return (string.gsub(context.pathOf(element.i), "^CoreGui%.", "StarterGui."))
+		end
+		local boxes = {}
+		for _, ink in inks do
+			if #boxes < 30 and inScope(ink.p) and still(ink.p) then
+				local box, letters = ink.box, ink.ink
+				table.insert(boxes, {
+					p = pathOf(ink.p),
+					box = { box.x, box.y, box.w, box.h },
+					ink = { letters.x, letters.y, letters.w, letters.h },
+					color = ink.color, text = ink.text, across = ink.w, down = ink.h,
+				})
+			end
+		end
+		return { lines = context.rules.lines(settled, pathOf, MOST_LINES), inks = boxes }
+	end
+
+	local function partsOf(target)
+		local parts = {}
+		local function add(part)
+			if part:IsA("BasePart") and part.Transparency < 0.95 and not part:IsA("Terrain") then
+				table.insert(parts, part)
+			end
+		end
+		add(target)
+		for _, part in target:GetDescendants() do
+			if #parts >= 3000 then
+				break
+			end
+			add(part)
+		end
+		return parts
+	end
+
+	-- The upright box around the visible parts, turned the way the thing faces.
+	local function boxOf(target, parts)
+		if target:IsA("Attachment") then
+			return CFrame.new(target.WorldPosition), Vector3.one * 4
+		elseif #parts == 0 then
+			return nil
+		end
+		local facing = if target:IsA("PVInstance") then target:GetPivot().LookVector else -Vector3.zAxis
+		local level = Vector3.new(facing.X, 0, facing.Z)
+		local frame = if level.Magnitude > 0.05 then CFrame.lookAt(Vector3.zero, level) else CFrame.identity
+		local low, high = Vector3.one * math.huge, Vector3.one * -math.huge
+		for _, part in parts do
+			local place = frame:ToObjectSpace(part.CFrame)
+			local half = part.Size / 2
+			local reach = (place.XVector * half.X):Abs() + (place.YVector * half.Y):Abs() + (place.ZVector * half.Z):Abs()
+			low, high = low:Min(place.Position - reach), high:Max(place.Position + reach)
+		end
+		return frame * CFrame.new((low + high) / 2), high - low
+	end
+
+	function api.box(target)
+		return boxOf(target, partsOf(target))
+	end
+
+	local function measure(target, spawn, named)
+		local parts = partsOf(target)
+		local box, size = boxOf(target, parts)
+		if box == nil or target:IsA("Attachment") then
+			return nil
+		end
+		local thing = { size = size, meshes = 0, gray = 0, anchored = true, named = named }
+		local person = target:FindFirstChildWhichIsA("Humanoid", true)
+		thing.alive = person ~= nil or target:FindFirstChildWhichIsA("AnimationController", true) ~= nil
+		local dark, solid = 0, false
+		for _, part in parts do
+			local color = part.Color
+			local mesh = part:IsA("MeshPart")
+			local textured = mesh and (part.TextureID ~= "" or part:FindFirstChildWhichIsA("SurfaceAppearance") ~= nil)
+			dark += if math.max(color.R, color.G, color.B) <= 3 / 255 and not textured then 1 else 0
+			solid = solid or part.CanCollide and part.Transparency < 0.5
+			thing.anchored = thing.anchored and part.Anchored
+			if mesh then
+				thing.meshes += 1
+				if part.TextureID ~= "" then
+					thing.failed = thing.failed or fetchFailure(part.TextureID)
+				end
+				local plain = math.abs(color.R - DEFAULT_GRAY.R) + math.abs(color.G - DEFAULT_GRAY.G) + math.abs(color.B - DEFAULT_GRAY.B) < 0.02
+				if not textured and plain and part.Material == Enum.Material.Plastic and part.MaterialVariant == "" then
+					thing.gray += 1
+				end
+			end
+		end
+		thing.black = #parts >= 3 and dark == #parts and target:FindFirstChildWhichIsA("Clothing", true) == nil
+		local params = OverlapParams.new()
+		params:AddToFilter(target)
+		local rays = RaycastParams.new()
+		rays.IgnoreWater = true
+		rays.RespectCanCollide = true
+		rays:AddToFilter(target)
+		local half = size / 2
+		-- A character stands on its feet, whatever it holds.
+		local bottom = math.huge
+		for _, name in if person then { "LeftFoot", "RightFoot", "Left Leg", "Right Leg" } else {} do
+			local foot = target:FindFirstChild(name)
+			if foot and foot:IsA("BasePart") then
+				bottom = math.min(bottom, foot.Position.Y - foot.Size.Y / 2)
+			end
+		end
+		-- The box of a rig of its own kind can reach lower than what is drawn.
+		local footed = bottom < math.huge or person == nil or named or not RunService:IsRunning()
+		if bottom == math.huge then
+			bottom = box.Position.Y - half.Y
+		end
+		for _, other in workspace:GetPartBoundsInBox(box, size + Vector3.one * 0.3, params) do
+			if other.Transparency < 0.95 and not other:IsA("Terrain") then
+				thing.touches = true
+				if other:IsA("Part") and other.Shape == Enum.PartType.Block and other.Transparency < 0.1 then
+					local place = other.CFrame:ToObjectSpace(box)
+					local reach = (place.XVector * half.X):Abs() + (place.YVector * half.Y):Abs() + (place.ZVector * half.Z):Abs()
+					local room = other.Size / 2 - place.Position:Abs() - reach
+					if math.min(room.X, room.Y, room.Z) >= -0.01 then
+						thing.inside = other
+					end
+				end
+			end
+		end
+		pcall(function()
+			local cell = Region3.new(box.Position, box.Position):ExpandToGrid(4)
+			local material, filled = workspace.Terrain:ReadVoxels(cell, 4)
+			if half.Y < 8 and filled[1][1][1] >= 0.99 and material[1][1][1] ~= Enum.Material.Water then
+				thing.inside = thing.inside or workspace.Terrain
+			end
+		end)
+		if footed and (solid or thing.alive) then
+			local depth, gap, ground = math.huge, math.huge, nil
+			for _, spot in { { 0, 0 }, { 0.6, 0.6 }, { -0.6, 0.6 }, { 0.6, -0.6 }, { -0.6, -0.6 } } do
+				local top = box * Vector3.new(half.X * spot[1], half.Y, half.Z * spot[2])
+				local hit = workspace:Raycast(top, Vector3.new(0, -size.Y - 50, 0), rays)
+				local below = if hit then bottom - hit.Position.Y else math.huge
+				local floor = hit and hit.Instance
+				local wide = floor
+					and floor.Transparency < 0.95
+					and (floor:IsA("Terrain") or math.min(floor.Size.X, floor.Size.Z) >= math.max(size.X, size.Z))
+				depth = math.min(depth, if wide then -below else -math.huge)
+				if below < gap then
+					gap, ground = below, floor
+				end
+			end
+			thing.depth, thing.gap, thing.ground = depth, gap, ground
+			if person and (person.Sit or person.PlatformStand or person.Health <= 0 or person:GetState() == Enum.HumanoidStateType.Swimming) then
+				thing.depth, thing.gap = nil, nil
+			end
+		end
+		thing.faces = {}
+		local front, signs = box.LookVector, 0
+		for _, gui in target:GetDescendants() do
+			if gui:IsA("SurfaceGui") and gui.Enabled then
+				local plate = gui.Adornee or gui.Parent
+				if plate and plate:IsA("BasePart") and gui:FindFirstChildWhichIsA("GuiObject") then
+					local out = Vector3.FromNormalId(gui.Face)
+					local side = plate.CFrame * (out * plate.Size / 2)
+					local way = plate.CFrame:VectorToWorldSpace(out)
+					signs += 1
+					front = if person then front else way
+					local near = OverlapParams.new()
+					near:AddToFilter(plate)
+					local by = workspace:GetPartBoundsInBox(CFrame.new(side + way * 0.3), Vector3.one * 0.05, near)[1]
+					if by and by.Transparency < 0.1 then
+						table.insert(thing.faces, { side = gui.Face.Name, by = by })
+					end
+				end
+			end
+		end
+		if spawn and (person or signs == 1 and #thing.faces == 0 and math.abs(front.Y) < 0.5) then
+			local to = (spawn.Position - box.Position) * Vector3.new(1, 0, 1)
+			if to.Magnitude > 4 and to.Magnitude < 100 then
+				local between = RaycastParams.new()
+				between:AddToFilter({ target, spawn })
+				if workspace:Raycast(box.Position, spawn.Position + Vector3.yAxis * 4 - box.Position, between) == nil then
+					thing.spawn = { instance = spawn, distance = to.Magnitude, angle = math.deg(math.acos(math.clamp(front:Dot(to.Unit), -1, 1))) }
+				end
+			end
+		end
+		return thing
+	end
+
+	local function onlySpawn()
+		local found
+		for _, instance in workspace:QueryDescendants("SpawnLocation") do
+			if found then
+				return nil
+			end
+			found = instance
+		end
+		return found
+	end
+
+	local function linesFor(targets, spawn, named)
+		local faults = {}
+		for _, target in targets do
+			local thing = measure(target, spawn, named)
+			if thing then
+				BridgeLooks.wrongInWorld(thing, function(weight, text, other)
+					table.insert(faults, { element = target, weight = weight, text = text, other = other, group = text })
+				end)
+			end
+		end
+		table.sort(faults, function(a, b)
+			return a.weight > b.weight
+		end)
+		return context.rules.lines(faults, context.pathOf, MOST_LINES)
+	end
+
+	-- Parts and models added or moved in Edit since the last picture. After
+	-- too many at once (a pull, a loaded map) they are not a person's edits.
+	local changes, watching = nil, {}
+	local function unwatch()
+		for _, connection in watching do
+			connection:Disconnect()
+		end
+		table.clear(watching)
+	end
+	function api.watch()
+		unwatch()
+		changes = { added = {}, moved = {}, count = 0 }
+		local function note(kind, instance)
+			if changes[kind][instance] == nil then
+				changes[kind][instance] = true
+				changes.count += 1
+				if changes.count > MOST_CHANGES then
+					changes = nil
+					unwatch()
+				end
+			end
+		end
+		watching = {
+			workspace.DescendantAdded:Connect(function(instance)
+				if instance:IsA("PVInstance") and not instance:IsA("Camera") then
+					note("added", instance)
+				end
+			end),
+			(game :: any).ItemChanged:Connect(function(instance, property)
+				if (property == "CFrame" or property == "Size") and instance:IsA("BasePart") and instance:IsDescendantOf(workspace) then
+					note("moved", instance)
+				end
+			end),
+		}
+	end
+	api.unwatch = unwatch
+
+	local function changedThings()
+		local known, seen, things = {}, {}, {}
+		local function changed(part)
+			return changes.added[part] or changes.moved[part]
+		end
+		-- Whether all of `model` is new or moved, and it is one thing.
+		local function whole(model)
+			if known[model] == nil then
+				known[model] = model:IsA("Model") and model ~= workspace and model:GetExtentsSize().Magnitude <= ONE_THING
+				for _, part in if known[model] and not changes.added[model] then model:QueryDescendants("BasePart") else {} do
+					if not changed(part) then
+						known[model] = false
+						break
+					end
+				end
+			end
+			return known[model]
+		end
+		for _, kind in { changes.added, changes.moved } do
+			for instance in kind do
+				local top = instance
+				while top.Parent and whole(top.Parent) do
+					top = top.Parent
+				end
+				if not seen[top] and #things < MOST_THINGS and top:IsDescendantOf(workspace) and (whole(top) or not top:IsA("Model")) then
+					seen[top] = true
+					table.insert(things, top)
+				end
+			end
+		end
+		return things
+	end
+
+	-- What looks wrong in the world: for `target`, for what changed in Edit,
+	-- or for the characters near the camera of a running game.
+	function api.world(target)
+		if target then
+			return linesFor({ target }, onlySpawn(), true)
+		elseif RunService:IsRunning() then
+			local near = {}
+			local eye = workspace.CurrentCamera.CFrame.Position
+			for _, person in workspace:QueryDescendants("Humanoid") do
+				local model = person.Parent
+				if
+					#near < 10
+					and model:IsA("Model")
+					and game:GetService("Players"):GetPlayerFromCharacter(model) == nil
+					and (model:GetPivot().Position - eye).Magnitude < 150
+				then
+					table.insert(near, model)
+				end
+			end
+			return linesFor(near, nil)
+		end
+		local lines = if changes and changes.count > 0 then linesFor(changedThings(), onlySpawn()) else {}
+		api.watch()
+		return lines
+	end
+
+	-- Both halves for a picture that was just taken, with the size of the screen
+	-- in the units a click takes. A fault in the looking never fails a picture.
+	function api.looks(params)
+		local _, _, screen = context.screenArea()
+		local size = screen:Max(workspace.CurrentCamera.ViewportSize)
+		local result = { ok = true, viewportWidth = size.X, viewportHeight = size.Y }
+		if params.ui then
+			local ok, looks = pcall(function()
+				local preview = if params.token then assert(context.preview(params.token), "The preview is gone") else nil
+				local player = game:GetService("Players").LocalPlayer
+				return api.ui(if params.path then context.element(preview or player.PlayerGui, params.path) else preview)
+			end)
+			if ok then
+				result.lines, result.inks = looks.lines, looks.inks
+			else
+				result.problem = tostring(looks)
+			end
+		end
+		if params.world then
+			local ok, lines = pcall(function()
+				return api.world(if params.target then assert(api.find(params.target)) else nil)
+			end)
+			if ok then
+				result.world = lines
+			else
+				result.problem = tostring(lines)
+			end
+		end
+		return result
+	end
+
+	-- A path in Workspace, or the only instance of that name anywhere in it. A
+	-- part named like the model it is in is not another one.
+	function api.find(path: string)
+		local target, problem = context.resolve(path)
+		if target then
+			return target, nil
+		end
+		local name = string.gsub(string.match(path, "([^%.]+)$") or path, "%[%d+%]$", "")
+		local places = {}
+		for _, instance in workspace:GetDescendants() do
+			if instance.Name == name and (instance:IsA("PVInstance") or instance:IsA("Folder")) and instance:FindFirstAncestor(name) == nil then
+				table.insert(places, instance)
+			end
+		end
+		if #places == 1 then
+			return places[1], nil
+		end
+		local names = {}
+		for index = 1, math.min(#places, 5) do
+			table.insert(names, context.pathOf(places[index]))
+		end
+		return nil, if #names > 0 then `Name one of the {#places} {name}: {table.concat(names, ", ")}` else problem
+	end
+
+	return api
+end
+
+return BridgeLooks

@@ -235,31 +235,8 @@ pub(super) fn play(operation: u16, parameters: &Value) -> Result<StartStopPlayAr
     })
 }
 
-fn vector(object: &Map<String, Value>, names: &[&str]) -> Result<Option<String>> {
-    let value = names.iter().find_map(|name| object.get(*name));
-    match value {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::String(value)) => Ok(Some(value.clone())),
-        Some(Value::Array(values)) if values.len() == 3 && values.iter().all(Value::is_number) => {
-            Ok(Some(
-                values
-                    .iter()
-                    .map(Value::to_string)
-                    .collect::<Vec<_>>()
-                    .join(","),
-            ))
-        }
-        Some(_) => bail!("Camera vectors must be strings or arrays of three numbers"),
-    }
-}
-
 pub(super) fn shot(root: &Path, parameters: &Value) -> Result<ShotArgs> {
     let object = object(parameters)?;
-    let camera_position = vector(object, &["cameraPosition", "camera_position"])?;
-    let look_at = vector(object, &["lookAt", "lookAtPosition", "look_at_position"])?;
-    if camera_position.is_some() != look_at.is_some() {
-        bail!("shot cameraPosition and lookAt must be used together");
-    }
     let studio = boolean(object, "studio")?;
     let client = boolean(object, "client")?;
     let player = string(object, "player");
@@ -279,8 +256,12 @@ pub(super) fn shot(root: &Path, parameters: &Value) -> Result<ShotArgs> {
         player,
         studio,
         client,
-        camera_position,
-        look_at,
+        view: object
+            .get("view")
+            .map(|view| serde_json::from_value(view.clone()))
+            .transpose()
+            .context("Invalid shot view")?
+            .unwrap_or_default(),
     })
 }
 
@@ -409,6 +390,33 @@ mod tests {
             output("docs/a.png".into()),
             Some(Path::new("project").join("docs/a.png"))
         );
+    }
+
+    #[test]
+    fn a_shot_and_a_recording_take_the_same_view() {
+        use crate::cli::RecordStartArgs;
+        use clap::Parser;
+        let line = "sc --look-at -1,2,3 --from -4,5,6 --fov 30 --no-ui";
+        let typed = ShotArgs::try_parse_from(line.split(' ')).unwrap().view;
+        let received = shot(Path::new("."), &json!({ "view": typed }))
+            .unwrap()
+            .view;
+        assert_eq!(received.look_at.as_deref(), Some("-1,2,3"));
+        assert_eq!(received.from.as_deref(), Some("-4,5,6"));
+        assert_eq!((received.fov, received.no_ui), (Some(30.), true));
+        assert_eq!(
+            json!(
+                RecordStartArgs::try_parse_from(line.split(' '))
+                    .unwrap()
+                    .view
+            ),
+            json!(received)
+        );
+        let old = "sc --camera-position -4,5,6 --look-at 0,5,0";
+        let old = ShotArgs::try_parse_from(old.split(' ')).unwrap().view;
+        assert_eq!(old.from.as_deref(), Some("-4,5,6"));
+        assert!(ShotArgs::try_parse_from(["sc", "--from", "1,2,3"]).is_err());
+        assert!(shot(Path::new("."), &json!({ "view": { "look": 1 } })).is_err());
     }
 
     #[test]

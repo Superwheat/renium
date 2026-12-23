@@ -154,6 +154,7 @@ fn row(mut answer: Value, device: &str) -> Value {
         "read",
         "result",
         "shot",
+        "looksWrong",
         "error",
     ] {
         row[key] = answer[key].take();
@@ -546,7 +547,27 @@ fn look(
             false,
             Some(&args.bridge),
         )
-        .map_or_else(&mut failed, |mut taken| taken["path"].take());
+        .map_or_else(&mut failed, |mut shot| {
+            entry["looksWrong"] = shot["looksWrong"].take();
+            shot["path"].take()
+        });
+    } else if client && args.action == "set" {
+        let screen = daemon_result(
+            op::UI,
+            None,
+            json!({ "path": "PlayerGui", "depth": 0, "limit": 1, "player": player }),
+            false,
+            Some(&args.bridge),
+        );
+        entry["looksWrong"] = match screen {
+            Ok(mut screen) => screen["looksWrong"].take(),
+            Err(error) => json!([format!("could not look at the screen: {error:#}")]),
+        };
+    }
+    if entry["looksWrong"].is_null()
+        && let Some(entry) = entry.as_object_mut()
+    {
+        entry.remove("looksWrong");
     }
     ok
 }
@@ -596,7 +617,7 @@ fn named_shot(path: &Shot, device: &str) -> Shot {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::sync::{Arc, Mutex};
 
     use clap::Parser;
@@ -607,9 +628,13 @@ mod tests {
     use crate::cli::TestPlayArgs;
     use crate::studio::bridge::routing_tests::{connect, edit_info, fixture, play_info};
 
-    type Calls = Arc<Mutex<Vec<(String, Value)>>>;
+    pub(in crate::studio::automation) type Calls = Arc<Mutex<Vec<(String, Value)>>>;
 
-    fn studio(answer: fn(&str, &Value) -> Value, players: &[&str]) -> (BridgeServer, Calls) {
+    /// A Studio whose runtimes take device and camera requests.
+    pub(in crate::studio::automation) fn studio(
+        answer: fn(&str, &Value) -> Value,
+        players: &[&str],
+    ) -> (BridgeServer, Calls) {
         let bridge = fixture();
         let calls = Calls::default();
         let playing = !players.is_empty();
@@ -635,7 +660,8 @@ mod tests {
                         continue;
                     };
                     let request: Value = serde_json::from_str(&text).unwrap();
-                    let result = if request["method"] == "deviceSimulator" {
+                    let method = request["method"].as_str();
+                    let result = if matches!(method, Some("deviceSimulator" | "cameraCapture")) {
                         let params = request["params"].clone();
                         let result = answer(&runtime, &params);
                         calls.lock().unwrap().push((runtime.clone(), params));
@@ -903,7 +929,9 @@ mod tests {
             }
             op::SHOT => {
                 assert_eq!(params["client"], true);
-                json!({ "ok": true, "path": params["output"] })
+                let tablet = params["output"].as_str().unwrap().contains("galaxy");
+                let wrong = tablet.then_some(["Shop: 9 px off the left of the screen"]);
+                json!({ "ok": true, "path": params["output"], "looksWrong": wrong })
             }
             _ => panic!("unexpected operation {operation}"),
         }));
@@ -943,6 +971,7 @@ mod tests {
                     "stillMoving": ["Main.Timer"],
                     "result": [300, 200],
                     "shot": null,
+                    "looksWrong": ["Shop: 9 px off the left of the screen"],
                 },
             ] })
         );
@@ -953,6 +982,32 @@ mod tests {
         assert_eq!(partial["devices"][0]["device"], "Fridge");
         assert!(partial["devices"][0]["error"].is_string());
         assert_eq!(partial["devices"][1]["device"], "iPhone 7");
+    }
+
+    #[test]
+    fn a_device_without_a_picture_still_tells_what_looks_wrong_there() {
+        crate::daemon::TEST_DAEMON.set(Some(|operation, params| match operation {
+            op::DEVICE => json!({ "ok": true, "action": "set", "playRunning": true }),
+            op::UI if params["player"] == "2" => Value::Null,
+            op::UI => {
+                assert_eq!(params["path"], "PlayerGui");
+                json!({ "ok": true, "looksWrong": ["Shop.Close: 20x20 px, too small to tap"] })
+            }
+            _ => panic!("unexpected operation {operation}"),
+        }));
+        let wrong = |player| {
+            let line = ["dev", "set", "iPhone 7", "-p", player];
+            let args = StudioDeviceArgs::try_parse_from(line).unwrap();
+            let (_, output, _) = capture_output(CaptureMode::Structured, || command(args));
+            output.unwrap()["looksWrong"].take()
+        };
+        assert_eq!(
+            wrong("1"),
+            json!(["Shop.Close: 20x20 px, too small to tap"])
+        );
+        let unseen = wrong("2")[0].as_str().unwrap().to_string();
+        assert!(unseen.starts_with("could not look at the screen: "));
+        crate::daemon::TEST_DAEMON.set(None);
     }
 
     #[test]
