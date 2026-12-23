@@ -26,7 +26,7 @@ use crate::daemon::{daemon_control_request, try_daemon_control_request};
 use crate::snapshot::import::parse_services;
 use crate::studio::bridge::{
     BRIDGE_ROLE_EDIT, BRIDGE_ROLE_PLAY_CLIENT, BRIDGE_ROLE_PLAY_SERVER, BridgeServer, BridgeTarget,
-    request_edit_runtime,
+    OLDER_PLUGIN, request_edit_runtime,
 };
 use crate::studio::input as input_inject;
 use crate::system::captures;
@@ -3082,7 +3082,6 @@ fn play_result(
 }
 
 const LEAVE_TIMEOUT: Duration = Duration::from_secs(10);
-const OLDER_PLUGIN: &str = "The Renium plugin in this test is older than rbx and cannot add or remove clients; update the plugin and restart Studio";
 
 fn session_play_clients(bridge: &BridgeServer, server_runtime_id: &str) -> Vec<Value> {
     let owner = bridge

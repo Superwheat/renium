@@ -469,8 +469,14 @@ pub(crate) struct BridgeApplicationError {
     pub(crate) message: String,
 }
 
+pub(crate) const OLDER_PLUGIN: &str =
+    "The Renium plugin in this Studio is older than rbx: run `rbx setup`, then restart Studio";
+
 impl std::fmt::Display for BridgeApplicationError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.message == "Unsupported bridge method" {
+            return formatter.write_str(OLDER_PLUGIN);
+        }
         let first_line = self.message.lines().next().unwrap_or(&self.message);
         let message = first_line
             .split_once(": ")
