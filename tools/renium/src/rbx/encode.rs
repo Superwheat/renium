@@ -41,7 +41,7 @@ use crate::rbx::decode::{
     json_number_f64, nonfinite_float_from_json, rbx_attributes_to_settings_map,
     rbx_reflection_class_is_a, rbx_variant_to_persisted_settings_json,
 };
-use crate::rbx::given::{Reads, given_text, with_line_breaks};
+use crate::rbx::given::{Reads, given_text, names_constructor, with_line_breaks};
 use crate::rbx::model::{
     BytecodeExportClassMetadata, BytecodeExportMetadata, BytecodeExportPropertyMetadata,
     BytecodeModelExportRefs, BytecodeModelImportRefs,
@@ -2686,6 +2686,11 @@ pub(crate) fn typed_store_attribute_value(
     let database =
         rbx_reflection_database::get().context("Roblox reflection database is unavailable")?;
     let text = given_text(&value).map(str::to_string);
+    if current.is_none()
+        && let Some(digits) = text.as_deref().filter(|text| loses_digits(text))
+    {
+        return Ok(digits.into());
+    }
     let name = format!("@{name}");
     let reads = match current {
         Some(Value::String(_)) => Reads::Text,
@@ -2779,6 +2784,34 @@ pub(crate) fn typed_store_attribute_value(
             forms.join(" or ")
         )
     })
+}
+
+/// Whether `text` is all digits and no number gives them back: `007`,
+/// `+49123`, an id of 20 digits.
+fn loses_digits(text: &str) -> bool {
+    let digits = text.strip_prefix(['+', '-']).unwrap_or(text);
+    digits.chars().all(|digit| digit.is_ascii_digit())
+        && (text.parse::<f64>()).is_ok_and(|number| number.to_string() != text)
+}
+
+/// The type of `stored`, the value of a new attribute, where the text it was
+/// `given` as could also be read as another: `5`, `true` and `1,2,3` as text,
+/// `007` as a number.
+pub(crate) fn guessed_type<'a>(given: &Value, stored: &'a Value) -> Option<&'a str> {
+    let bare = given_text(given);
+    let text = bare.or(given.as_str())?;
+    if text.starts_with('"')
+        || names_constructor(text)
+        || serde_json::from_str::<Map<String, Value>>(text).is_ok()
+    {
+        return None;
+    }
+    match stored {
+        Value::String(_) => (bare?.parse::<f64>()).is_ok().then_some("string"),
+        Value::Number(_) => Some("number"),
+        Value::Bool(_) => Some("boolean"),
+        _ => stored["_type"].as_str(),
+    }
 }
 
 /// The value the text of a new attribute stands for, as `value_text` prints
@@ -2968,6 +3001,7 @@ pub(crate) fn refused_value(
         None if example.contains(['"', '[']) => format!("'{name}={example}'"),
         None => format!("{name}={example}"),
     };
+    let name = name.trim_end_matches(['+', '-', '*', '/']);
     anyhow!("{name} needs {needs}, got {value}; for example `-p {assignment}`")
 }
 
@@ -3065,10 +3099,11 @@ fn value_example(value_type: RbxVariantType) -> (&'static str, &'static str) {
         RbxVariantType::Faces => ("a list of faces", r#"["Top","Front"]"#),
         RbxVariantType::Ray => ("a Ray, origin and direction", "[[0,0,0],[0,-1,0]]"),
         RbxVariantType::EnumItem => ("an enum item", r#"{"enumType":"Material","name":"Neon"}"#),
-        _ => (
-            "the form `rbx bg` prints of such a value",
-            r#"{"_type":"SharedString","base64":"AAAA"}"#,
+        RbxVariantType::MaterialColors => (
+            "a color for each material to change",
+            r##"{"Grass":"#6a7f3f"}"##,
         ),
+        _ => ("binary data", r#"{"_type":"SharedString","base64":"AAAA"}"#),
     }
 }
 

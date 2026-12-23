@@ -2748,6 +2748,12 @@ pub(super) struct MoveInstanceArgs {
         value_name = "TARGET"
     )]
     pub(super) more: Vec<String>,
+    #[arg(
+        help = "Move every instance under the target (the whole service without one) that matches this query, written as for `rbx f --where`; what a match holds goes with it",
+        long = "where",
+        value_name = "QUERY"
+    )]
+    pub(super) where_query: Option<String>,
     #[command(flatten)]
     pub(super) destination: DestinationArgs,
     #[arg(help = "Script source directory", short = 'd', long)]
@@ -2796,6 +2802,22 @@ pub(super) struct RenameInstanceArgs {
 pub(super) struct RemoveInstanceCommandArgs {
     #[command(flatten)]
     pub(super) target: ProjectInstanceArgs,
+    #[arg(
+        help = "More targets to remove in the same call",
+        value_name = "TARGET"
+    )]
+    pub(super) more: Vec<String>,
+    #[arg(
+        help = "Remove every instance under the target (the whole service without one) that matches this query, written as for `rbx f --where`",
+        long = "where",
+        value_name = "QUERY"
+    )]
+    pub(super) where_query: Option<String>,
+    #[arg(
+        help = "Also destroy the removed instances in the open place at once (no review); the result's `studio` counts them",
+        long
+    )]
+    pub(super) push: bool,
     #[arg(help = "Keep descendants", short = 'R', long)]
     pub(super) no_recursive: bool,
     #[arg(help = "Allow edits inside linked packages", long)]
@@ -4261,7 +4283,7 @@ pub(super) struct BytecodeSetPropertyArgs {
     )]
     pub(super) where_query: Option<String>,
     #[arg(
-        help = "NAME=VALUE (repeatable), or one NAME with a value flag; @NAME is an attribute, NAME.PART one part of a value (Position.Y=9)",
+        help = "NAME=VALUE (repeatable), or one NAME with a value flag; @NAME is an attribute, NAME.PART one part of a value (Position.Y=9), and NAME+=VALUE, -=, *= or /= change what each instance has (Position.Y+=2)",
         short,
         long,
         alias = "prop",
