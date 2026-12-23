@@ -74,37 +74,22 @@ fn canonicalize_projection_references(documents: &mut [SettingsBytecode]) -> Res
     }
 
     for (document_index, document) in documents.iter_mut().enumerate() {
-        for instance in &mut document.instances {
-            canonicalize_record_references(
-                &mut instance.properties,
+        for (instance_index, instance) in document.instances.iter_mut().enumerate() {
+            let holder = &targets[target_by_document_instance[document_index][instance_index]];
+            let index = ReferenceIndex {
+                holder: &holder.path_segments,
                 document_index,
-                &targets,
-                &target_by_document_instance,
-                &by_settings_id,
-                &by_path_segments,
-                &by_path_parts,
-            )
-            .with_context(|| {
-                format!(
-                    "Invalid reference on {} ({})",
-                    instance.name, instance.settings_id
-                )
-            })?;
-            canonicalize_record_references(
-                &mut instance.attributes,
-                document_index,
-                &targets,
-                &target_by_document_instance,
-                &by_settings_id,
-                &by_path_segments,
-                &by_path_parts,
-            )
-            .with_context(|| {
-                format!(
-                    "Invalid attribute reference on {} ({})",
-                    instance.name, instance.settings_id
-                )
-            })?;
+                targets: &targets,
+                target_by_document_instance: &target_by_document_instance,
+                by_settings_id: &by_settings_id,
+                by_path_segments: &by_path_segments,
+                by_path_parts: &by_path_parts,
+            };
+            let path = || holder.path_segments.join(".");
+            canonicalize_record_references(&mut instance.properties, &index)
+                .with_context(|| format!("Invalid reference on {}", path()))?;
+            canonicalize_record_references(&mut instance.attributes, &index)
+                .with_context(|| format!("Invalid attribute reference on {}", path()))?;
         }
     }
     Ok(())
@@ -121,24 +106,21 @@ pub(super) fn canonicalize_projection_document_map(
     Ok(())
 }
 
+struct ReferenceIndex<'a> {
+    /// The path of the instance that has the references.
+    holder: &'a [String],
+    document_index: usize,
+    targets: &'a [ProjectionReferenceTarget],
+    target_by_document_instance: &'a [Vec<usize>],
+    by_settings_id: &'a HashMap<String, Vec<usize>>,
+    by_path_segments: &'a HashMap<Vec<String>, Vec<usize>>,
+    by_path_parts: &'a HashMap<(Vec<String>, Vec<usize>), usize>,
+}
+
 fn canonicalize_record_references(
     record: &mut Map<String, Value>,
-    document_index: usize,
-    targets: &[ProjectionReferenceTarget],
-    target_by_document_instance: &[Vec<usize>],
-    by_settings_id: &HashMap<String, Vec<usize>>,
-    by_path_segments: &HashMap<Vec<String>, Vec<usize>>,
-    by_path_parts: &HashMap<(Vec<String>, Vec<usize>), usize>,
+    index: &ReferenceIndex<'_>,
 ) -> Result<()> {
-    struct ReferenceIndex<'a> {
-        document_index: usize,
-        targets: &'a [ProjectionReferenceTarget],
-        target_by_document_instance: &'a [Vec<usize>],
-        by_settings_id: &'a HashMap<String, Vec<usize>>,
-        by_path_segments: &'a HashMap<Vec<String>, Vec<usize>>,
-        by_path_parts: &'a HashMap<(Vec<String>, Vec<usize>), usize>,
-    }
-
     fn visit(value: &mut Value, force_reference: bool, index: &ReferenceIndex<'_>) -> Result<()> {
         match value {
             Value::Array(values) => {
@@ -267,13 +249,18 @@ fn canonicalize_record_references(
                                 .into_iter()
                                 .collect()
                         } else {
-                            index
-                                .by_path_segments
-                                .get(&segments)
-                                .cloned()
-                                .unwrap_or_default()
-                                .into_iter()
-                                .collect()
+                            // Below a service, or else from the instance
+                            // itself outward.
+                            let around = (1..=index.holder.len()).rev();
+                            let around =
+                                around.map(|end| [&index.holder[..end], &segments].concat());
+                            let found = std::iter::once(segments.clone())
+                                .chain(around)
+                                .find_map(|path| index.by_path_segments.get(&path));
+                            let Some(found) = found else {
+                                bail!("No instance is at {}", segments.join("."));
+                            };
+                            found.iter().copied().collect()
                         };
                         constraints.push(candidates);
                     } else if object.contains_key("pathOrdinals") {
@@ -342,16 +329,8 @@ fn canonicalize_record_references(
         }
         Ok(())
     }
-    let index = ReferenceIndex {
-        document_index,
-        targets,
-        target_by_document_instance,
-        by_settings_id,
-        by_path_segments,
-        by_path_parts,
-    };
     for value in record.values_mut() {
-        visit(value, false, &index)?;
+        visit(value, false, index)?;
     }
     Ok(())
 }

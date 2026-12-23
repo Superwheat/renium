@@ -8,6 +8,7 @@ use serde_json::{Map, Value, json};
 use super::BoundContext;
 use crate::project::config;
 use crate::project::package_links::{links_leaving_project, project_link_inputs};
+use crate::project::storage::service_directories;
 use crate::project::workflows;
 use crate::system::files::atomic_write_file;
 
@@ -36,6 +37,18 @@ fn published_id(id: Option<i64>) -> Option<i64> {
 /// its own entry (place id 0) and the named place is added beside it.
 fn converts_current_place(bound_place_id: Option<i64>, place_id: i64) -> bool {
     published_id(bound_place_id) == Some(place_id)
+}
+
+/// Whether the project has nothing in it yet, so that the first place added
+/// is the project itself.
+fn builds_nothing(root: &Path) -> Result<bool> {
+    let Some(loaded) = config::try_load_project(None, Some(root))? else {
+        return Ok(true);
+    };
+    let source_root = loaded.root.join(&loaded.project.source_root);
+    Ok(service_directories(&source_root)?.is_empty()
+        && config::projection_source_owner_paths(&loaded).is_empty()
+        && config::unbuilt_sources_note(&loaded)?.is_none())
 }
 
 fn string(object: &Map<String, Value>, key: &str) -> Option<String> {
@@ -198,22 +211,11 @@ fn migration_paths(
             .iter()
             .any(|other| other != candidate && candidate.starts_with(other))
     });
-    let moves = entries
-        .into_iter()
-        .filter_map(|entry| {
-            let source = experience.join(&entry);
-            source.exists().then(|| (source, root.join(entry)))
-        })
-        .collect::<Vec<_>>();
-    for (_, destination) in &moves {
-        if destination.exists() {
-            bail!(
-                "Cannot migrate because {} already exists",
-                destination.display()
-            );
-        }
-    }
-    Ok(moves)
+    let moves = entries.into_iter().filter_map(|entry| {
+        let source = experience.join(&entry);
+        source.exists().then(|| (source, root.join(entry)))
+    });
+    Ok(moves.collect())
 }
 
 fn run_migration(
@@ -221,11 +223,9 @@ fn run_migration(
     roots: &[PathBuf],
     operation: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
-    for root in roots {
-        if root.exists() {
-            bail!("Place root {} already exists", root.display());
-        }
-    }
+    let roots = (roots.iter().filter(|root| !root.exists()))
+        .cloned()
+        .collect::<Vec<_>>();
     for (created, root) in roots.iter().enumerate() {
         if let Err(error) = fs::create_dir_all(root) {
             let cleanup = rollback_migration(&[], &roots[..created]);
@@ -251,7 +251,7 @@ fn run_migration(
         operation()
     })();
     if let Err(error) = result {
-        return match rollback_migration(&moves[..moved], roots) {
+        return match rollback_migration(&moves[..moved], &roots) {
             Ok(()) => Err(error),
             Err(rollback) => Err(error.context(rollback.to_string())),
         };
@@ -276,8 +276,13 @@ fn convert_single_place(
         bail!("Place gameId {game_id} does not match project gameId {current_game_id}");
     }
     let experience = Path::new(&context.experience);
-    let same_place = converts_current_place(bound_place_id, place_id);
-    let current_place_id = bound_place_id.unwrap_or(0);
+    let source_root = super::context::source_dir(context)?;
+    let empty = bound_place_id.is_none() && builds_nothing(experience)?;
+    let same_place = empty || converts_current_place(bound_place_id, place_id);
+    let current_place_id = match same_place {
+        true => place_id,
+        false => bound_place_id.unwrap_or(0),
+    };
     let current_name = if same_place {
         name.clone()
     } else {
@@ -312,8 +317,19 @@ fn convert_single_place(
     if !same_place && current_root == requested_root {
         bail!("Place root {requested_relative} is already used by the current project");
     }
-    let source_root = super::context::source_dir(context)?;
-    let moves = migration_paths(experience, &current_root, &source_root)?;
+    let mut moves = migration_paths(experience, &current_root, &source_root)?;
+    if empty {
+        // Its source folder gives way to the one made for the place.
+        moves.retain(|(source, place)| source.is_file() || !place.exists());
+    }
+    for (_, destination) in &moves {
+        if destination.exists() {
+            bail!(
+                "Cannot migrate because {} already exists",
+                destination.display()
+            );
+        }
+    }
     let mut roots = vec![current_root.clone()];
     if !same_place {
         roots.push(requested_root.clone());
@@ -348,13 +364,17 @@ fn convert_single_place(
         "places": places,
     });
     let manifest_path = experience.join("renium.experience.json");
+    let mut mapped = Default::default();
     run_migration(&moves, &roots, || {
-        workflows::initialize_place_root(&current_root, &source_root)?;
+        mapped = workflows::initialize_place_root(&current_root, &source_root, empty)?;
         if !same_place {
-            workflows::initialize_place_root(&requested_root, Path::new("src"))?;
+            mapped = workflows::initialize_place_root(&requested_root, Path::new("src"), false)?;
         }
         write(&manifest_path, &manifest)
     })?;
+    if empty {
+        let _ = fs::remove_dir(experience.join(&source_root));
+    }
     let moved = moves
         .iter()
         .filter_map(|(source, _)| source.strip_prefix(experience).ok())
@@ -372,7 +392,10 @@ fn convert_single_place(
         },
         "rebind": true,
     });
-    if current_place_id == 0 {
+    if !mapped.is_empty() {
+        result["mapped"] = json!(mapped);
+    }
+    if current_place_id == 0 && !same_place {
         result["note"] = json!(format!(
             "The game that was here is the place '{current_alias}', without an id: `rbx pn PLACE_ID {current_alias}` gives it its own"
         ));
@@ -423,7 +446,7 @@ pub(super) fn add(context: &BoundContext, parameters: &Value) -> Result<Value> {
     }
     if let Some((configured, _)) = places
         .iter()
-        .find(|(_, place)| place.get("placeId").and_then(Value::as_i64) == Some(place_id))
+        .find(|(_, place)| id_of(place) == Some(place_id))
     {
         bail!("Place {place_id} is already configured as '{configured}'");
     }
@@ -436,16 +459,7 @@ pub(super) fn add(context: &BoundContext, parameters: &Value) -> Result<Value> {
         bail!("Place root {relative_root} is already configured");
     }
     let root_existed = place_root.exists();
-    if root_existed
-        && !place_root.join(config::PROJECT_FILE_NAME).is_file()
-        && !place_root.join(config::PROJECT_JSON_FILE_NAME).is_file()
-    {
-        bail!(
-            "Place root {} exists but is not a Renium project",
-            place_root.display()
-        );
-    }
-    workflows::initialize_place_root(&place_root, Path::new("src"))?;
+    let mapped = workflows::initialize_place_root(&place_root, Path::new("src"), false)?;
     places.insert(
         alias.clone(),
         json!({ "placeId": place_id, "name": name, "root": relative_root.clone() }),
@@ -472,7 +486,12 @@ pub(super) fn add(context: &BoundContext, parameters: &Value) -> Result<Value> {
         }
         return Err(error);
     }
-    Ok(json!({ "alias": alias, "placeId": place_id, "root": relative_root, "rebind": true }))
+    let mut result =
+        json!({ "alias": alias, "placeId": place_id, "root": relative_root, "rebind": true });
+    if !mapped.is_empty() {
+        result["mapped"] = json!(mapped);
+    }
+    Ok(result)
 }
 
 pub(super) fn rename(context: &BoundContext, parameters: &Value) -> Result<Value> {
@@ -669,20 +688,14 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
-    #[test]
-    fn renaming_gives_a_place_without_an_id_its_own() {
-        let root = crate::tests::support::temp_dir("place-ids");
-        let manifest = json!({"gameId": 5, "placeOrder": [1], "places": {
-            "lobby": {"placeId": 1, "root": "lobby"},
-            "main": {"placeId": 0, "root": "main"},
-        }});
-        let context = BoundContext {
+    fn context_of(root: &Path) -> BoundContext {
+        BoundContext {
             id: 1,
             initialized: true,
             project: String::new(),
             root: root.to_string_lossy().into_owned(),
             experience: root.to_string_lossy().into_owned(),
-            source: String::new(),
+            source: root.join("src").to_string_lossy().into_owned(),
             resource_lease: None,
             place_id: None,
             game_id: None,
@@ -690,7 +703,39 @@ mod tests {
             runtime_id: None,
             plugin_build: None,
             fingerprint: String::new(),
-        };
+        }
+    }
+
+    #[test]
+    fn places_that_are_not_published_take_the_folders_made_for_them() {
+        let root = crate::tests::support::temp_dir("place-new");
+        workflows::initialize_place_root(&root, Path::new("src"), false).unwrap();
+        for file in ["lobby/src/server", "arena/src/ServerScriptService"] {
+            let folder = root.join("places").join(file);
+            fs::create_dir_all(&folder).unwrap();
+            fs::write(folder.join("Main.server.luau"), "").unwrap();
+        }
+        let context = context_of(&root);
+        let server = json!({"src/server": "ServerScriptService.Server"});
+        for (name, mapped) in [("lobby", server), ("arena", Value::Null)] {
+            let added = add(&context, &json!({"placeId": 0, "name": name})).unwrap();
+            assert_eq!(added["mapped"], mapped, "{added}");
+        }
+        let (_, manifest) = read(&context).unwrap();
+        let places = manifest["places"].as_object().unwrap();
+        assert_eq!(places.keys().collect::<Vec<_>>(), ["arena", "lobby"]);
+        assert!(!root.join("src").exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn renaming_gives_a_place_without_an_id_its_own() {
+        let root = crate::tests::support::temp_dir("place-ids");
+        let manifest = json!({"gameId": 5, "placeOrder": [1], "places": {
+            "lobby": {"placeId": 1, "root": "lobby"},
+            "main": {"placeId": 0, "root": "main"},
+        }});
+        let context = context_of(&root);
         let path = root.join("renium.experience.json");
         let single = rename(&context, &json!({"placeId": 3, "alias": "main"}));
         let single = single.unwrap_err().to_string();

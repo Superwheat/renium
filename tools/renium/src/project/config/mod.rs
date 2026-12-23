@@ -15,11 +15,15 @@ use globset::{Glob, GlobMatcher};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
+use crate::bytecode::property_derived_from;
 use crate::editor::paths::infer_source_script;
 use crate::project::experience::{
     AmbiguousExperiencePlace, EXPERIENCE_FILE, no_place_chosen, project_path,
     resolve_experience_place,
 };
+use crate::rbx::encode::stored_property_values;
+use crate::settings::bytecode::SettingsBytecode;
+use crate::settings::instance::PropertyScope;
 use crate::system::files::{
     absolutize_for_daemon as absolute_path, atomic_write_file, canonical_path,
     ends_with_ignore_ascii_case, exact_path_key as path_slash, is_windows_reserved_name,
@@ -39,18 +43,18 @@ use adapter_format::{AdapterFormat, adapter_format, adapter_output_path, format_
 pub(crate) use jsonc::parse_jsonc_value;
 use jsonc::{format_jsonc, has_jsonc_comments};
 
-pub(crate) use projection::projection_source_owner_paths;
 use projection::{
     adapter_target_script_path, compile_projection, file_target_destination, is_metadata_sidecar,
     metadata_sidecar_target, nested_project_targets, path_is_ignored, sync_rule_instance_name,
     target_segments,
 };
 pub use projection::{
-    compiled_files_to_studio_filters, compiled_files_to_studio_ignore_unknown_targets,
+    compiled_files_to_studio_filters, compiled_files_to_studio_ignore_unknown_targets, map_sources,
     nothing_to_build, project_requires_temporary_stage, project_structural_store,
     project_structural_store_path, project_target_is_declarative, stage_project,
     stage_project_cached, staged_target_is_declarative, unbuilt_sources_note,
 };
+pub(crate) use projection::{instance_source, projection_source_owner_paths};
 pub(crate) use syncback::projected_settings_writes;
 use syncback::{
     build_adapters, is_nested_project_path, plan_adapter_syncback, projection_instance_paths,
@@ -111,7 +115,7 @@ pub(crate) fn forget_projection(project: &Path) {
 thread_local! {
     static NESTED_STAGE_STACK: RefCell<HashSet<PathBuf>> = RefCell::new(HashSet::new());
     static PROJECTION_TRANSFORM_STACK: RefCell<Vec<Vec<ProjectionTransform>>> = const { RefCell::new(Vec::new()) };
-    static PROJECTION_IDENTITY_STACK: RefCell<Vec<HashMap<String, ProjectionIdentity>>> = const { RefCell::new(Vec::new()) };
+    static PROJECTION_IDENTITY_STACK: RefCell<Vec<ProjectionIdentities>> = const { RefCell::new(Vec::new()) };
     static PROJECT_TARGET_STACK: RefCell<Vec<(Vec<String>, Vec<usize>)>> = const { RefCell::new(Vec::new()) };
 }
 
@@ -838,7 +842,7 @@ pub struct ProjectionStage {
     temporary: bool,
     cleanup: bool,
     transforms: Arc<Vec<ProjectionTransform>>,
-    identities: Arc<HashMap<String, ProjectionIdentity>>,
+    identities: Arc<ProjectionIdentities>,
 }
 #[derive(Clone)]
 struct ProjectionTransform {
@@ -851,6 +855,8 @@ struct ProjectionIdentity {
     source: PathBuf,
     settings_id: String,
 }
+/// By service and staged settings id: stores begun from files number their ids alike.
+type ProjectionIdentities = HashMap<String, HashMap<String, ProjectionIdentity>>;
 
 struct CachedProjection {
     root: PathBuf,
@@ -858,7 +864,7 @@ struct CachedProjection {
     source_shape: HashMap<String, u8>,
     inputs: ProjectionInputs,
     transforms: Arc<Vec<ProjectionTransform>>,
-    identities: Arc<HashMap<String, ProjectionIdentity>>,
+    identities: Arc<ProjectionIdentities>,
 }
 
 impl ProjectionStage {
@@ -905,8 +911,9 @@ impl ProjectionStage {
             .any(|transform| target.starts_with(&transform.target))
     }
 
-    pub fn canonical_identity(&self, staged_id: &str) -> Option<(&Path, &str)> {
+    pub fn canonical_identity(&self, service: &str, staged_id: &str) -> Option<(&Path, &str)> {
         self.identities
+            .get(service)?
             .get(staged_id)
             .map(|identity| (identity.source.as_path(), identity.settings_id.as_str()))
     }
@@ -922,10 +929,10 @@ impl Drop for ProjectionStage {
     }
 }
 
-fn record_projection_identity(staged_id: &str, source: &Path, settings_id: &str) {
+fn record_projection_identity(service: &str, staged_id: &str, source: &Path, settings_id: &str) {
     PROJECTION_IDENTITY_STACK.with(|stack| {
         if let Some(identities) = stack.borrow_mut().last_mut() {
-            identities.insert(
+            identities.entry(service.to_string()).or_default().insert(
                 staged_id.to_string(),
                 ProjectionIdentity {
                     source: absolute_path(source),
@@ -1885,6 +1892,130 @@ pub(crate) fn project_tree_nodes(
         visit(&mut target, node, &mut output);
     }
     output
+}
+
+/// The values that the project tree and the metadata files give to instances.
+/// They win over those of the stores.
+#[derive(Default)]
+pub(crate) struct FileValues {
+    project_file: PathBuf,
+    source_root: PathBuf,
+    nodes: Vec<(Vec<String>, ProjectNode)>,
+    /// The folder of each instance asked about and of those above it, where it
+    /// has one: only a folder holds metadata files.
+    folders: RefCell<HashMap<usize, Option<PathBuf>>>,
+}
+
+impl FileValues {
+    pub(crate) fn of(loaded: &LoadedProject) -> Self {
+        let mut nodes = project_tree_nodes(&loaded.project.tree);
+        nodes.retain(|(_, node)| !node.properties.is_empty() || !node.attributes.is_empty());
+        Self {
+            project_file: loaded.path.clone(),
+            source_root: loaded.root.join(&loaded.project.source_root),
+            nodes,
+            folders: RefCell::default(),
+        }
+    }
+
+    /// Refuses to store a value of the instance at `row`, under the name typed
+    /// or the one it is saved under, where a file has one.
+    pub(crate) fn reject(
+        &self,
+        document: &SettingsBytecode,
+        row: usize,
+        names: [&str; 2],
+        scope: PropertyScope,
+    ) -> Result<()> {
+        let file = self.metadata_file(document, row);
+        if self.nodes.is_empty() && file.is_none() {
+            return Ok(());
+        }
+        let above = |row: &usize| document.instances[*row].parent_index;
+        let mut path = std::iter::successors(Some(row), above)
+            .map(|row| document.instances[row].name.as_str())
+            .collect::<Vec<_>>();
+        path.reverse();
+        let class_name = document.instances[row].class_name.as_str();
+        let sets = |properties: &Map<String, Value>, attributes: &Map<String, Value>| {
+            let values = match scope {
+                PropertyScope::Attribute => attributes,
+                _ => properties,
+            };
+            let named = |given: &&String| {
+                if names.contains(&given.as_str()) || scope == PropertyScope::Attribute {
+                    return names.contains(&given.as_str());
+                }
+                if given.as_str() == "Disabled" {
+                    return names.contains(&"Enabled");
+                }
+                if let Some(derived) = property_derived_from(class_name, given) {
+                    return names.contains(&derived);
+                }
+                let saved = stored_property_values(class_name, given, Value::Null);
+                (saved.iter().flatten()).any(|(saved, _)| names.contains(&saved.as_str()))
+            };
+            values.keys().find(named).cloned()
+        };
+        let name = path.join(".");
+        let node = self.nodes.iter().find(|(names, _)| *names == path);
+        if let Some(given) = node.and_then(|(_, node)| sets(&node.properties, &node.attributes)) {
+            let file = self.project_file.file_name().unwrap_or_default().display();
+            bail!(
+                "{name} has its {given} from {file} under tree.{name}, which wins over the store; change it there"
+            );
+        }
+        let Some(file) = file else {
+            return Ok(());
+        };
+        let metadata = read_metadata_sidecar(&file)?;
+        if let Some(given) = sets(&metadata.properties, &metadata.attributes) {
+            let file = file.strip_prefix(self.project_file.parent().unwrap_or(&file));
+            bail!(
+                "{name} has its {given} from {}, which wins over the store; change it there",
+                path_slash(file.unwrap_or(Path::new("its metadata file")))
+            );
+        }
+        Ok(())
+    }
+
+    fn folder(&self, document: &SettingsBytecode, row: usize) -> Option<PathBuf> {
+        if let Some(folder) = self.folders.borrow().get(&row) {
+            return folder.clone();
+        }
+        let instance = &document.instances[row];
+        let above = match instance.parent_index {
+            Some(parent) => self.folder(document, parent),
+            None => Some(self.source_root.clone()),
+        };
+        let folder = above.map(|above| above.join(&instance.name));
+        let folder = folder.filter(|folder| folder.is_dir());
+        self.folders.borrow_mut().insert(row, folder.clone());
+        folder
+    }
+
+    fn metadata_file(&self, document: &SettingsBytecode, row: usize) -> Option<PathBuf> {
+        let instance = &document.instances[row];
+        let above = match instance.parent_index {
+            Some(parent) => self.folder(document, parent)?,
+            None => self.source_root.clone(),
+        };
+        let own = above.join(&instance.name);
+        let mut files = ["meta.json", "meta.jsonc"].into_iter().flat_map(|ending| {
+            [
+                own.join(format!("init.{ending}")),
+                above.join(format!("{}.{ending}", instance.name)),
+            ]
+        });
+        files.find(|file| file.is_file())
+    }
+}
+
+fn read_metadata_sidecar(source: &Path) -> Result<MetadataSidecar> {
+    let text =
+        fs::read_to_string(source).with_context(|| format!("{} is not UTF-8", source.display()))?;
+    serde_json::from_value(parse_jsonc_value(&text)?)
+        .with_context(|| format!("Invalid metadata sidecar {}", source.display()))
 }
 
 pub fn run_fmt_project(args: FmtProjectArgs, global_project: Option<&Path>) -> Result<()> {

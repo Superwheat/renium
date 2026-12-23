@@ -455,7 +455,7 @@ fn add_batch_rejects_bad_items_without_writing_any_store() {
         ),
         (r#"{"ops":[]}"#, "Batch input has no ops"),
         ("[]", "Batch input has no ops"),
-        ("{bad", "Invalid batch input"),
+        ("{bad", "Batch input must be"),
         ("nope", "Failed to read nope"),
         (
             r#"[{"parent":"","name":"A","class":"Folder"}]"#,
@@ -1201,7 +1201,9 @@ fn studio_gives_an_instance_whole_or_says_why_not() {
         attributes = {}
         for _, inst in { vault, item, part } do
             inst.Archivable = true
-            inst.IsA = function(self, class) return self.ClassName == class end
+            inst.IsA = function(self, class)
+                return self.ClassName == class or class == 'StarterPlayerScripts'
+            end
             inst.GetDescendants = function(self) return self:GetChildren() end
             inst.GetAttributes = function() return attributes end
             inst.GetTags = function() return {} end
@@ -1236,7 +1238,7 @@ fn studio_gives_an_instance_whole_or_says_why_not() {
         (
             "part.Value = nil attributes.Size = 4",
             true,
-            "Vault.Item has attributes or tags",
+            "Vault.Item has values of its own",
         ),
         (
             "part.Archivable = false",
@@ -1803,9 +1805,9 @@ fn move_command_reparents_within_and_across_services() {
         fx.both(&["bg", "-f", &replicated, "Link", "Value"]),
         json!({"_type": "Ref", "pathOrdinals": [1, 1, 1], "pathSegments": ["Workspace", "Lobby", "Door"], "settingsId": "door"})
     );
-    let no_store = ["mv", "Workspace.Spawner", "--to-service", "StarterGui"];
+    let no_store = ["mv", "Workspace.Spawner", "-I", "StarterGui.Menu"];
     let no_store = fx.text(&[&no_store[..], &["-r", &root]].concat()).err();
-    assert!(no_store.starts_with("StarterGui has no instances in the project files"));
+    assert!(no_store.starts_with("StarterGui.Menu is not in StarterGui"));
     assert!(fx.exists("src/Workspace/Spawner.server.luau"));
     fx.text(&[
         "cr",

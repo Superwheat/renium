@@ -9,12 +9,13 @@ use serde_json::{Value, json};
 
 use super::edit::{luau_string_list, store_index_at_segments};
 use super::query::document_root_service_name;
-use super::target::{Shared, Target, last_on_the_way};
+use super::target::{Route, Shared, Target, last_on_the_way};
 use super::{FolderSpellings, SourcePathsBefore};
 use crate::editor::paths::{
     build_editor_instance_paths_for_indices, build_editor_source_paths_by_index,
 };
 use crate::project::config;
+use crate::roblox::services::container_class;
 use crate::settings::bytecode::SettingsBytecode;
 use crate::settings::instance::{self as instance_api, AddInstanceSpec};
 
@@ -37,8 +38,8 @@ for index, names in paths do
 	end
 	if not inst then continue end
 	local roots = if containers[index] then inst:GetChildren() else { inst }
-	if containers[index] and (next(inst:GetAttributes()) or inst:GetTags()[1]) then
-		error(`{inst:GetFullName()} has attributes or tags`, 0)
+	if containers[index] and (not inst:IsA('StarterPlayerScripts') or next(inst:GetAttributes()) or inst:GetTags()[1]) then
+		error(`{inst:GetFullName()} has values of its own`, 0)
 	end
 	if #roots == 0 then continue end
 	local inside = {}
@@ -72,6 +73,62 @@ pub(crate) fn add_missing_parents(
 ) -> Result<()> {
     if let Some(added) = add_missing(settings_file, parents, pushes)? {
         eprintln!("[renium] only Studio had {added}");
+    }
+    Ok(())
+}
+
+/// Whether every place has what `raw` leads to in `service`: the service
+/// itself, or a container Roblox makes in it.
+pub(crate) fn stands_in_every_place(service: &str, raw: &str) -> bool {
+    let path = Route::of(raw.trim());
+    let below = path.below(service).unwrap_or(Some(path));
+    below.is_none_or(|path| {
+        let first = path.names().into_iter().next();
+        first.is_some_and(|name| container_class(service, &name) != "Folder")
+    })
+}
+
+/// Refuses a new instance under the name of a container that Roblox makes in
+/// the service `parent`: a second one of that name runs nothing.
+pub(crate) fn reject_second_container(
+    document: &SettingsBytecode,
+    parent: usize,
+    name: &str,
+    class_name: &str,
+) -> Result<()> {
+    let service = document.instances[parent].class_name.as_str();
+    let container = container_class(service, name);
+    if service != "Workspace"
+        && container != "Folder"
+        && ["Folder", container].contains(&class_name)
+    {
+        bail!(
+            "Every place has {service}.{name} already: `rbx ba {service}.{name} -n NAME -c CLASS` puts an instance into it"
+        );
+    }
+    Ok(())
+}
+
+/// Readies a store for an edit of `targets`, or of the service where there
+/// are none, as far as those stand in every place: a project that began as
+/// files lacks them until then.
+pub(crate) fn add_engine_instances(
+    settings_file: &Path,
+    targets: &[&str],
+    pushes: bool,
+) -> Result<()> {
+    let service = crate::project::storage::store_service_name(settings_file).unwrap_or_default();
+    let everywhere = |target: &&str| stands_in_every_place(&service, target);
+    let (inside, others) = (targets.iter().copied()).partition::<Vec<_>, _>(everywhere);
+    if !inside.is_empty() {
+        add_missing_parents(settings_file, &inside, pushes)?;
+    }
+    let Some(other) = others.first() else {
+        return super::lock_or_create_service_store(settings_file, &service).map(drop);
+    };
+    if super::find_service_store(settings_file).is_err() && super::check_service(&service).is_ok() {
+        let document = super::add_batch::new_service_document(&service);
+        return Err(Target::path(other).missing(&document, settings_file));
     }
     Ok(())
 }
@@ -112,15 +169,7 @@ fn add_missing(settings_file: &Path, paths: &[&str], pushes: bool) -> Result<Opt
     };
     let mut containers = Vec::with_capacity(missing.len());
     for path in &missing {
-        let label = path.join(".");
-        let container = config::engine_container_class(&label);
-        if container.is_none()
-            && path.len() == 2
-            && crate::roblox::services::is_engine_managed_container(service, &path[1])
-        {
-            bail!("{label} is not in the project files; `rbx pl -s {service}` pulls it");
-        }
-        containers.push(container);
+        containers.push(config::engine_container_class(&path.join(".")));
     }
     let unread = || {
         let labels = missing.iter().map(|path| path.join("."));

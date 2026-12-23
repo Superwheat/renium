@@ -13,7 +13,8 @@ use crate::system::files::service_settings_path;
 
 use super::parse_jsonc_value;
 use super::projection::{
-    clear_stage_target_children, find_document_target, projection_settings_id,
+    clear_stage_target_children, find_document_target, normalize_property_map,
+    projection_settings_id, set_stage_properties,
 };
 
 fn validate_model_json_hierarchy(instances: &[Value]) -> Result<Vec<String>> {
@@ -193,10 +194,10 @@ pub(super) fn stage_model_json(stage: &Path, target: &[String], source: &Path) -
         };
         stabilize_model_json_reference_indices(&mut properties, &input_ids)?;
         stabilize_model_json_reference_indices(&mut attributes, &input_ids)?;
-        let mut properties = normalize_model_property_map(Some(class_name), &properties)
-            .with_context(|| format!("Invalid properties on model JSON instance '{id}'"))?;
-        let attributes = normalize_model_property_map(None, &attributes)
-            .with_context(|| format!("Invalid attributes on model JSON instance '{id}'"))?;
+        let mut properties = normalize_property_map(Some(class_name), &properties)
+            .with_context(|| format!("Invalid properties on {name} in {}", source.display()))?;
+        let attributes = normalize_property_map(None, &attributes)
+            .with_context(|| format!("Invalid attributes on {name} in {}", source.display()))?;
         let tags = match instance.get("tags") {
             Some(value) => value
                 .as_array()
@@ -227,17 +228,20 @@ pub(super) fn stage_model_json(stage: &Path, target: &[String], source: &Path) -
         if root_input_id.as_deref() == Some(id.as_str()) {
             let root = &mut document.instances[target_index];
             root.class_name = class_name.to_string();
-            root.properties = properties;
+            root.properties = Map::new();
             root.attributes = attributes;
+            set_stage_properties(&mut document, target_index, properties)?;
         } else {
+            let index = document.instances.len();
             document.instances.push(SettingsBytecodeInstance {
                 settings_id: id.clone(),
                 name: name.to_string(),
                 class_name: class_name.to_string(),
                 parent_index: Some(parent_index),
-                properties,
+                properties: Map::new(),
                 attributes,
             });
+            set_stage_properties(&mut document, index, properties)?;
         }
     }
     let indices_by_id = document
@@ -444,24 +448,6 @@ fn stabilize_model_json_reference_indices(
         visit(value, ids)?;
     }
     Ok(())
-}
-
-fn normalize_model_property_map(
-    class_name: Option<&str>,
-    values: &Map<String, Value>,
-) -> Result<Map<String, Value>> {
-    values
-        .iter()
-        .map(|(name, value)| {
-            let normalized = if contains_reference_value(value) {
-                value.clone()
-            } else {
-                crate::rbx::encode::normalize_project_typed_value(class_name, Some(name), value)
-                    .with_context(|| format!("Invalid value for '{name}'"))?
-            };
-            Ok((name.clone(), normalized))
-        })
-        .collect()
 }
 
 pub(super) fn contains_reference_value(value: &Value) -> bool {

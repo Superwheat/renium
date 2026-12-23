@@ -2978,10 +2978,11 @@ fn editor_filter_path_key(path_segments: &[String], path_ordinals: &[usize]) -> 
 
 fn canonical_filter_settings_id(
     projection: Option<&config::ProjectionStage>,
+    service: &str,
     settings_id: &str,
 ) -> String {
     projection
-        .and_then(|stage| stage.canonical_identity(settings_id))
+        .and_then(|stage| stage.canonical_identity(service, settings_id))
         .map_or_else(
             || settings_id.to_string(),
             |(_, canonical_id)| canonical_id.to_string(),
@@ -3091,7 +3092,7 @@ fn attach_ignore_unknown_preserves(
                 }
                 let known = desired.by_id.contains_key(&(
                     change.service.clone(),
-                    canonical_filter_settings_id(projection, &row.settings_id),
+                    canonical_filter_settings_id(projection, &change.service, &row.settings_id),
                 )) || desired.by_path.contains_key(&editor_filter_path_key(
                     &row.path_segments,
                     &row.path_ordinals,
@@ -3253,7 +3254,7 @@ fn attach_whole_instance_removals(
                     && !desired_names.contains(&row.path_segments)
                     && !desired.by_id.contains_key(&(
                         service.clone(),
-                        canonical_filter_settings_id(projection, &row.settings_id),
+                        canonical_filter_settings_id(projection, &service, &row.settings_id),
                     ))
             })
             .collect::<Vec<_>>();
@@ -3359,7 +3360,8 @@ fn build_editor_filter_candidates(
                 continue;
             };
             let candidate_index = candidates.len();
-            let canonical_id = canonical_filter_settings_id(projection, &instance.settings_id);
+            let canonical_id =
+                canonical_filter_settings_id(projection, &service, &instance.settings_id);
             let fields =
                 config::filter_candidate_fields(&instance.properties, &instance.attributes);
             candidates.push(OwnedEditorFilterCandidate {
@@ -3403,7 +3405,7 @@ fn editor_change_filter_candidate<'a>(
     path_ordinals: &[usize],
 ) -> Option<&'a OwnedEditorFilterCandidate> {
     settings_id
-        .map(|id| canonical_filter_settings_id(projection, id))
+        .map(|id| canonical_filter_settings_id(projection, service, id))
         .and_then(|id| index.by_id.get(&(service.to_string(), id)))
         .or_else(|| {
             index
@@ -3526,7 +3528,8 @@ fn attach_live_filter_preserves(
                     })
                     .cloned()
                     .collect();
-                let canonical_id = canonical_filter_settings_id(projection, &row.settings_id);
+                let canonical_id =
+                    canonical_filter_settings_id(projection, &service, &row.settings_id);
                 let candidate = OwnedEditorFilterCandidate {
                     id: canonical_id.clone(),
                     path: config::filter_path_segments(&row.path_segments),

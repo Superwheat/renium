@@ -189,7 +189,7 @@ fn validate_project_prints_a_line_in_text_mode_and_counts_in_json_mode() {
     assert_eq!(
         fx.json(&["pv", "--project", &mapped]).ok()["warning"],
         json!(
-            r#"Not built, as no sync rule says what they become: shared/items.csv. Add a rule for each kind to renium.project.jsonc, such as "syncRules": [{ "pattern": "**/*.csv", "use": "csv", "suffix": ".csv" }], or one with "use": "ignore" for files that belong in no place"#
+            r#"Not built, as no sync rule says what they become: shared/items.csv. Add "syncRules": [{"pattern":"**/*.csv","use":"csv","suffix":".csv"}] to renium.project.jsonc, with "use": "ignore" for files that belong in no place"#
         )
     );
     fs::create_dir_all(fx.path("broken")).unwrap();
@@ -336,7 +336,7 @@ fn import_rojo_and_init_convert_the_stock_rojo_place_project() {
     assert_eq!(converted["tree"]["Lighting"].get("$className"), None);
     let created = fx.text(&["init", &fx.path("")]);
     assert_eq!(created.error, None);
-    let files = "created AGENTS.md, RENIUM.md, CLAUDE.md, renium.project.jsonc, RENIUM/, converted";
+    let files = "created AGENTS.md, RENIUM.md, CLAUDE.md, renium.project.jsonc, .renium/.gitignore, RENIUM/, converted";
     assert!(created.stdout.contains(files), "{}", created.stdout);
     assert_eq!(
         built_instance(&fx, "Baseplate", "Anchored,CFrame,Size")["props"],
@@ -356,6 +356,228 @@ fn import_rojo_and_init_convert_the_stock_rojo_place_project() {
     let server = built_instance(&fx, "Server", "Source");
     assert_eq!(server["className"], json!("Script"));
     assert_eq!(server["props"], json!({"Source": "print('server')\n"}));
+}
+
+#[test]
+fn init_maps_the_scripts_a_folder_holds() {
+    let rows: [(&[&str], Value); 4] = [
+        (
+            &[
+                "src/client/Main.client.luau",
+                "src/server/Main.server.luau",
+                "src/Shop/Prices.luau",
+                "tests/Spec.luau",
+            ],
+            json!({
+                "src/Shop": "ReplicatedStorage.Shop",
+                "src/client": "StarterPlayer.StarterPlayerScripts.Client",
+                "src/server": "ServerScriptService.Server",
+            }),
+        ),
+        (
+            &[
+                "StarterPlayer/StarterPlayerScripts/Main.client.lua",
+                "ServerScriptService/Main.server.lua",
+                "tests/Spec.luau",
+            ],
+            json!({"ServerScriptService": "ServerScriptService", "StarterPlayer": "StarterPlayer"}),
+        ),
+        (
+            &["Main.client.lua", "Main.server.lua", "Config.lua"],
+            json!({
+                "Config.lua": "ReplicatedStorage.Config",
+                "Main.client.lua": "StarterPlayer.StarterPlayerScripts.Main",
+                "Main.server.lua": "ServerScriptService.Main",
+            }),
+        ),
+        (&["tools/Pack.luau"], Value::Null),
+    ];
+    for (at, (files, mapped)) in rows.into_iter().enumerate() {
+        let fx = empty_folder(&format!("init-maps-{at}"));
+        let files = files.iter().map(|file| (*file, "return {}\n"));
+        write_files(&fx, &files.collect::<Vec<_>>());
+        let created = fx.json(&["init", &fx.path("")]).ok();
+        assert_eq!(created["mapped"], mapped, "{created}");
+        assert_eq!(created["warning"], Value::Null, "{created}");
+        if mapped["src/client"].is_null() && mapped["StarterPlayer"].is_null() {
+            continue;
+        }
+        let container = built_instance(&fx, "StarterPlayerScripts", "Name");
+        assert_eq!(container["className"], json!("StarterPlayerScripts"));
+    }
+    let models = empty_folder("init-models");
+    write_files(&models, &[("Map.rbxl", ""), ("Gate.rbxm", "")]);
+    let created = models.json(&["init", &models.path("")]).ok();
+    let next = "`rbx pi Map.rbxl` makes project files of the place\n`rbx bim Workspace --model Gate.rbxm` puts the model into the project";
+    assert_eq!(created["warning"], json!(next));
+}
+
+#[test]
+fn a_game_of_files_alone_builds_as_it_was_written() {
+    let fx = empty_folder("files-alone");
+    write_files(
+        &fx,
+        &[
+            (
+                "src/Lighting/init.meta.json",
+                r#"{"properties": {"ClockTime": 18, "Technology": "Future"}}"#,
+            ),
+            (
+                "src/StarterGui/Menu/init.meta.json",
+                r#"{"className": "ScreenGui", "properties": {"ResetOnSpawn": false, "IgnoreGuiInset": true}}"#,
+            ),
+            (
+                "src/StarterGui/Menu/Play/init.meta.json",
+                r##"{"className": "TextButton", "properties": {"Font": "GothamBold", "BackgroundColor3": "#00aa55"}}"##,
+            ),
+            (
+                "src/Workspace/Gate.model.json",
+                r#"{"className": "Model", "properties": {"PrimaryPart": "Door"}, "children": [
+                    {"name": "Door", "className": "Part", "properties": {"Position": [0, 5, 0], "Material": "Neon"}}
+                ]}"#,
+            ),
+            (
+                "src/TextChatService/ChatWindowConfiguration/Notes.luau",
+                "return {}\n",
+            ),
+        ],
+    );
+    let root = fx.path("");
+    fx.text(&["init", &root]).ok();
+    let edit = |command: &str, target: &str, words: &[&str]| {
+        let (service, below) = target.split_once('.').unwrap_or((target, ""));
+        let store = fx.path(&format!("instances/{service}.renium"));
+        let below = [below].into_iter().filter(|below| !below.is_empty());
+        let place = [command, "-f", &store].into_iter().chain(below);
+        fx.text(&place.chain(words.iter().copied()).collect::<Vec<_>>())
+    };
+    let built = |name: &str, props: &str| built_instance(&fx, name, props)["props"].clone();
+    assert_eq!(
+        built("Lighting", "TimeOfDay,Technology"),
+        json!({"Technology": "Enum.Technology.Future", "TimeOfDay": "18:00:00"})
+    );
+    assert_eq!(
+        built("Menu", "ResetOnSpawn"),
+        json!({"ResetOnSpawn": false})
+    );
+    assert_eq!(
+        built("Play", "FontFace")["FontFace"]["weight"],
+        json!("Bold")
+    );
+    assert_eq!(
+        built("Door", "Material"),
+        json!({"Material": "Enum.Material.Neon"})
+    );
+    let gate = place_reference_target(
+        Path::new(&fx.path("built.rbxl")),
+        "Workspace.Gate",
+        "PrimaryPart",
+    );
+    assert_eq!(gate.as_deref(), Some("Workspace.Gate.Door"));
+    let window = built_instance(&fx, "ChatWindowConfiguration", "Name");
+    assert_eq!(window["className"], json!("ChatWindowConfiguration"));
+
+    for (target, name, props, value) in [
+        (
+            "SoundService",
+            "SoundService",
+            "RespectFilteringEnabled",
+            json!(true),
+        ),
+        ("Lighting", "Lighting", "FogEnd", json!(500.0)),
+        ("Workspace.Terrain", "Terrain", "WaterWaveSize", json!(0.0)),
+        (
+            "TextChatService.BubbleChatConfiguration",
+            "BubbleChatConfiguration",
+            "MaxDistance",
+            json!(60.0),
+        ),
+    ] {
+        edit("bs", target, &["-p", &format!("{props}={value}")]).ok();
+        assert_eq!(built(name, props), json!({ props: value }));
+    }
+    for (command, target, words, refusal) in [
+        (
+            "bs",
+            "Lighting",
+            &["-p", "ClockTime=9"][..],
+            "Lighting has its ClockTime from src/Lighting/init.meta.json, which wins over the store; change it there",
+        ),
+        (
+            "bs",
+            "Workspace.Gate.Door",
+            &["-p", "Material=Wood"],
+            "Gate.Door is defined in src/Workspace/Gate.model.json, not in the Workspace store; change it there",
+        ),
+        (
+            "ba",
+            "StarterPlayer",
+            &["-n", "StarterPlayerScripts", "-c", "Folder"],
+            "Every place has StarterPlayer.StarterPlayerScripts already: `rbx ba StarterPlayer.StarterPlayerScripts -n NAME -c CLASS` puts an instance into it",
+        ),
+    ] {
+        assert_eq!(edit(command, target, words).err(), refusal);
+    }
+
+    let moved = |words: &[&str]| fx.text(&[words, &["--project-root", &root]].concat());
+    edit("ba", "StarterGui", &["-n", "Hud", "-c", "ScreenGui"]).ok();
+    let inset = built("Hud", "ScreenInsets");
+    assert_eq!(
+        inset["ScreenInsets"],
+        json!("Enum.ScreenInsets.CoreUISafeInsets")
+    );
+    moved(&["cp", "StarterGui.Hud", "-I", "ServerStorage", "-n", "Spare"]).ok();
+    moved(&[
+        "mv",
+        "StarterGui.Hud",
+        "-I",
+        "StarterPlayer.StarterPlayerScripts",
+    ])
+    .ok();
+    for (name, path) in [
+        ("Spare", &["ServerStorage", "Spare"][..]),
+        ("Hud", &["StarterPlayer", "StarterPlayerScripts", "Hud"]),
+    ] {
+        assert_eq!(built_instance(&fx, name, "Name")["path"], json!(path));
+    }
+    assert_eq!(
+        moved(&["rn", "Workspace.Gate.Door", "Leaf"]).err(),
+        "Workspace.Gate.Door is defined in src/Workspace/Gate.model.json, not in the Workspace store; change it there"
+    );
+
+    let mapped = empty_folder("services-mapped");
+    write_files(
+        &mapped,
+        &[
+            (
+                "renium.project.jsonc",
+                r#"{"tree": {"ServerScriptService": {"$path": "src/server"}, "ReplicatedStorage": {"$path": "src/shared"}}}"#,
+            ),
+            ("src/server/Main.server.luau", "print(1)\n"),
+            ("src/shared/Config.luau", "return {}\n"),
+            ("src/shared/Remotes/Names.luau", "return {}\n"),
+        ],
+    );
+    let root = mapped.path("");
+    let run = |words: &[&str]| mapped.text(&[words, &["--project-root", &root]].concat());
+    run(&[
+        "mv",
+        "ServerScriptService.Main",
+        "-I",
+        "ReplicatedStorage.Remotes",
+    ])
+    .ok();
+    run(&[
+        "mv",
+        "ReplicatedStorage.Config",
+        "-I",
+        "ReplicatedStorage.Remotes",
+    ])
+    .ok();
+    for name in ["Main", "Config"] {
+        let path = built_instance(&mapped, name, "Name")["path"].clone();
+        assert_eq!(path, json!(["ReplicatedStorage", "Remotes", name]));
+    }
 }
 
 #[test]
@@ -401,7 +623,7 @@ fn a_converted_rojo_project_builds_what_rojo_builds() {
         ],
     );
     let created = fx.json(&["init", &fx.path("")]).ok();
-    let left_out = "Not built, as no service holds them: src/unmapped. Move them into a service folder such as src/ServerScriptService, or map each in the tree of renium.project.jsonc: \"tree\": { \"ServerScriptService\": { \"unmapped\": { \"$path\": \"src/unmapped\" } } }";
+    let left_out = "Not built, as no service holds them: src/unmapped. Move them into a service folder such as src/ServerScriptService, or map them in renium.project.jsonc: \"tree\": {\"ReplicatedStorage\":{\"unmapped\":{\"$path\":\"src/unmapped\"}}}";
     assert_eq!(created["warning"], json!(left_out));
     let dropped = [
         "servePort 34873",
@@ -1266,14 +1488,10 @@ fn a_new_script_that_is_refused_leaves_no_file_and_no_store_entry() {
     );
     assert!(!fx.exists(deep) && !fx.exists("src/ServerScriptService/Systems"));
     assert_eq!(
-        refused("src/Workspace/Terrain/Tint.luau", "return {}\n").err(),
-        "Workspace.Terrain is not in the project files; `rbx pl -s Workspace` pulls it"
-    );
-    assert_eq!(
         refused("src/Workspace/Lobby/Border/Edge.luau", "return {}\n").err(),
         "Border names 2 instances in the store; register with `rbx ba -x INDEX`"
     );
-    assert!(!fx.exists("src/Workspace/Terrain") && !fx.exists("src/Workspace/Lobby/Border"));
+    assert!(!fx.exists("src/Workspace/Lobby/Border"));
 
     assert_eq!(
         refused("src/Workspace/Lobby.luau", "return {}\n").err(),

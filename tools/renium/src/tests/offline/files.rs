@@ -893,8 +893,22 @@ fn builds_of_a_partly_imported_place_take_the_rest_from_it_every_time() {
         ))
     );
     assert_eq!(held(&other), whole(true));
+    // An edit of a service the project does not hold starts from that place.
+    let store = fx.path("part/instances/Workspace.renium");
+    let extra = ["ba", "-f", &store, "-n", "Extra", "-c", "Folder"];
+    fx.text(&extra).ok();
+    let names = |file: &str| {
+        let dom = rbx_binary::from_reader(fs::File::open(file).unwrap()).unwrap();
+        dom.descendants()
+            .map(|row| row.name.clone())
+            .collect::<Vec<_>>()
+    };
+    export(&[&other]);
+    assert!(names(&other).iter().any(|name| name == "Extra"));
+    assert_eq!(held(&other), whole(true));
     // An import of one service does not take the place of a base of all.
-    fx.text(&["pi", &place, "-r", &part]).ok();
+    fx.text(&["pi", &place, "-r", &part, "--replace-local"])
+        .ok();
     fx.text(&["pi", &other, "-r", &part, "-s", "ReplicatedStorage"])
         .ok();
     assert_eq!(export(&[&other])["base"], json!("<root>/place.rbxl"));

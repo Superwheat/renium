@@ -942,11 +942,12 @@ impl ExportProjectStage {
         Ok(updated.into_iter().collect())
     }
 
-    /// Makes the publication fail, with nothing written, where it would
-    /// overwrite or delete a file `guard` finds changed.
-    pub(crate) fn stop_at_local_work(&mut self, guard: PullGuard) {
+    /// Makes the publication keep each file `guard` finds changed, or, with
+    /// `stops`, fail with nothing written where it would overwrite or delete
+    /// one.
+    pub(crate) fn guard_local_work(&mut self, guard: PullGuard, stops: bool) {
         self.pull_guard = Some(guard);
-        self.stops_at_local_work = true;
+        self.stops_at_local_work = stops;
     }
 
     pub(crate) fn publish(

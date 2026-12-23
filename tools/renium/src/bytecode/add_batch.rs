@@ -16,7 +16,9 @@ use crate::bytecode::edit::{
     reject_package_link_subtree_mutation, taken_in_script,
 };
 use crate::bytecode::explorer::compact_path_string;
-use crate::bytecode::missing::add_missing_parents;
+use crate::bytecode::missing::{
+    add_missing_parents, reject_second_container, stands_in_every_place,
+};
 use crate::bytecode::references::{
     Holder, ReferenceStores, Start, StoreView, Unresolved, WrittenReferences,
     follow_edited_references_with_short_lived, materialize_referrers, names_of_moved, qualify,
@@ -446,14 +448,16 @@ pub(crate) fn read_batch_input(input: &Path) -> Result<String> {
     fs::read_to_string(input).with_context(|| format!("Failed to read {}", input.display()))
 }
 
+const BATCH_FORM: &str = "Batch input must be {\"ops\":[{\"parent\":\"Workspace\",\"name\":\"Pad\",\"class\":\"Part\"}]} or a JSON array of ops";
+
 pub(crate) fn parse_batch_ops(raw: &str) -> Result<Vec<BatchOp>> {
     let raw = raw.trim_start_matches('\u{feff}');
     let items = match raw.trim_start().chars().next() {
         Some('{') => serde_json::from_str::<BatchRequest>(raw).map(|request| request.ops),
         Some('[') => serde_json::from_str::<Vec<Value>>(raw),
-        _ => bail!("Batch input must be {{\"ops\":[...]}} or a JSON array of ops"),
+        _ => return Err(anyhow::anyhow!(BATCH_FORM)),
     }
-    .context("Invalid batch input")?;
+    .context(BATCH_FORM)?;
     if items.is_empty() {
         bail!("Batch input has no ops");
     }
@@ -848,6 +852,8 @@ impl BatchState<'_> {
                 item.reference,
             );
         }
+        let document = &self.stores[store].document;
+        reject_second_container(document, parent, &item.name, &item.class)?;
         if script
             && item.id.is_none()
             && let Some(row) = self.stores[store].taken_in(parent, &item.name, &item.class)?
@@ -1259,7 +1265,7 @@ impl BatchState<'_> {
             ),
             Located::Missing => {}
         }
-        if role == "parent" {
+        if role == "parent" || stands_in_every_place(&self.stores[store].service, raw) {
             self.note_missing_parent(store, raw);
         }
         if self.refusals.is_full() {
@@ -1275,7 +1281,7 @@ impl BatchState<'_> {
         let place = Target::path(place.as_deref().unwrap_or(raw));
         let missing = place.missing(&state.document, &state.settings_file);
         Err(match role {
-            "parent" => place.with_creation(&state.document, missing),
+            "parent" => place.with_creation(&state.document, &state.settings_file, missing),
             _ => missing,
         })
     }
@@ -1345,6 +1351,11 @@ impl BatchState<'_> {
             Some(store) => *store,
             None => {
                 let (settings_file, service_hint) = (self.resolve_store)(&service)?;
+                let create = create || stands_in_every_place(&service, raw);
+                if !create && !settings_file.exists() && check_service(&service).is_ok() {
+                    let document = new_service_document(&service);
+                    return Err(Target::path(raw).missing(&document, &settings_file));
+                }
                 let store = self.load(settings_file, &service_hint, create)?;
                 self.services.insert(service.clone(), store);
                 store
@@ -1588,12 +1599,16 @@ impl BatchState<'_> {
         };
         let mut assigned = assign(&mut state.document, &rows, name, value, scope)?;
         if let Assigned::Value {
+            named,
             stored,
             value,
             scope,
             ..
         } = &mut assigned
         {
+            if let Some(links) = &state.links {
+                (links.file_values).reject(&state.document, at.1, [named, stored], *scope)?;
+            }
             let value = value.take();
             let is_reference = !WrittenReferences::of(&value).is_empty();
             instance_api::set_instance_property(&mut state.document, at.1, stored, value, *scope)?;
