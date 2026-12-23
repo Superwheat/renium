@@ -1166,6 +1166,7 @@ pub(crate) fn import_model_command(
             parent_settings_id,
             ..Default::default()
         },
+        push: args.push,
         pretty: false,
     })
 }
