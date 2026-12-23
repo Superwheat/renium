@@ -23,7 +23,12 @@ local function taskFor(owner)
 	end
 	return {
 		spawn = spawn,
-		defer = spawn,
+		defer = function(callback)
+			return spawn(function()
+				coroutine.yield(now)
+				callback()
+			end)
+		end,
 		wait = function(seconds)
 			coroutine.yield(now + math.max(seconds or 0, FRAME))
 		end,
@@ -245,6 +250,17 @@ local failed = run("play-server", "print('before') _G.logError('broke') task.wai
 assert(string.find(failed.error, "broke", 1, true) and #failed.output == 1, "a run ended by a logged error keeps its output")
 assert(run("play-server", "syntax error", 1).timedOut, "a chunk that never starts still ends at its limit")
 assert(#services.ServerScriptService.children == 0 and #playerScripts.children == 0, "a finished run removes its runner")
+
+-- A loop holds the frame for as long as it runs, up to a slice of 0.2 s.
+for _, role in { "play-server", "play-client" } do
+	for turns, frames in { [15] = 0, [45] = 2 } do
+		local timed = run(role, `local t = os.clock() for _ = 1, {turns} do _G.busy(0.01) end return os.clock() - t`, 60)
+		local expected = turns * 0.01 + frames * FRAME
+		assert(math.abs(timed.results[1] - expected) < 0.001, `{role}: {turns} turns took {timed.results[1]} s, not {expected}`)
+		assert((timed.warning ~= nil) == (frames > 0), `{role}: {timed.warning}`)
+		assert(frames == 0 or string.find(timed.warning, `let {frames} frame(s) through`, 1, true), timed.warning)
+	end
+end
 
 local NAMED = "local before = me\nlocal me = 'own'\nreturn before, me, missing, state ~= nil"
 for role, parent in { ["play-server"] = services.ServerScriptService, ["play-client"] = playerScripts } do

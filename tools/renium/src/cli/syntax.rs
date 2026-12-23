@@ -325,31 +325,5 @@ mod tests {
             check(&["-".into()], &mut valid.as_bytes()).unwrap()["ok"],
             true
         );
-        assert!(crate::studio::automation::cooperative_luau(invalid).is_err());
-        assert_eq!(
-            crate::studio::automation::cooperative_luau(valid).unwrap(),
-            valid
-        );
-    }
-
-    #[test]
-    fn nested_loop_instrumentation_does_not_overflow_a_request_thread() {
-        let source = format!(
-            "--!strict\nlocal function f() {}return 1 {} end; return f()",
-            "for i = 1, 2 do ".repeat(12),
-            "end ".repeat(12)
-        );
-        let result = std::thread::Builder::new()
-            .stack_size(2 * 1024 * 1024)
-            .spawn(move || {
-                let output = crate::studio::automation::cooperative_luau(&source).unwrap();
-                assert!(output.starts_with("--!strict\n"));
-                assert_eq!(output.matches("__reniumCooperate();").count(), 12);
-                validate_luau_syntax(&output).unwrap();
-                let excessive = format!("{}return 1{}", "do ".repeat(2000), " end".repeat(2000));
-                assert!(crate::studio::automation::cooperative_luau(&excessive).is_err());
-            })
-            .unwrap();
-        result.join().unwrap();
     }
 }

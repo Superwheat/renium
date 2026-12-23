@@ -13,7 +13,7 @@ pub(super) const COMMAND_EXAMPLES: &[(&str, &str)] = &[
     ),
     (
         "fps",
-        "Examples:\n  rbx fps unlock --global\n  rbx fps status --global\n  rbx fps default --global\n  rbx fps unlock\n  rbx fps unlock --player 1\n  rbx fps unlock --server\n  rbx fps default\n  rbx fps status",
+        "Examples:\n  rbx fps unlock --global\n  rbx fps status --global\n  rbx fps default --global\n  rbx fps unlock\n  rbx fps unlock -p 1\n  rbx fps unlock --server\n  rbx fps default\n  rbx fps status",
     ),
     (
         "publish",
@@ -25,7 +25,7 @@ pub(super) const COMMAND_EXAMPLES: &[(&str, &str)] = &[
     ),
     (
         "perf",
-        "Examples:\n  rbx perf snapshot --player 1\n  rbx perf start --player 1 --seconds 10\n  rbx perf stop --player 1 --capture ID\n  rbx perf export --player 1 --capture ID",
+        "Examples:\n  rbx perf --player 1 --seconds 5   frame rate, slowest frames and scripts, memory\n  rbx perf --server --seconds 5\n  rbx perf heap --server --top 10   what stays in memory, and which script holds it\n\nTo act meanwhile:\n  rbx perf start --player 1 --seconds 60\n  rbx perf stop --player 1   the same answer; export writes every frame to a file\n\nOne frame in detail:\n  rbx perf micro-start --player 1\n  rbx perf micro-stop --player 1\n  rbx perf analyze PATH.gprx --scope ShopGlow",
     ),
     (
         "gfx",

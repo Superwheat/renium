@@ -529,11 +529,23 @@ function BridgePluginRuntime.start(context)
 		newId = function() return HttpService:GenerateGUID(false) end,
 		delay = task.delay, cancel = task.cancel, spawn = task.spawn, wait = task.wait,
 		heapProfiler = function() return game:GetService("HeapProfilerService") end,
+		scriptProfiler = function() return game:GetService("ScriptProfilerService") end,
+		decode = function(text) return HttpService:JSONDecode(text) end,
+		scriptMemoryKb = function()
+			if Config.bridgeRole == "edit" then
+				return gcinfo()
+			end
+			-- Plugins have a Luau heap of their own, so a runner reads the game's.
+			local side = if Config.bridgeRole == "play-client" then "client" else "plugin"
+			local run = RuntimeApi.executeLuau({ code = "return gcinfo()", context = side, timeoutSeconds = 1 })
+			return if run.ok then run.results[1] else nil
+		end,
 		localPlayer = function() return game:GetService("Players").LocalPlayer end,
 	})
 	local microProfiler = requireChildModule("BridgeMicroProfiler").create(function()
 		return game:GetService("MicroProfilerService")
 	end, task.wait)
+	local microStart, microFrames = 0, 0
 	function Config.applyBridgeRuntimeSettings(runtimeSettings: { [string]: any })
 		Config.studioChanges.setOptions({
 			syncbackProperties = runtimeSettings.syncbackProperties,
@@ -4726,12 +4738,17 @@ function BridgePluginRuntime.start(context)
 	Config.bridgeMethodHandlers.performance = function(p)
 		assert(p.runtimeId == Config.bridgeRuntimeId, "Performance target changed; select the current runtime")
 		if p.action == "micro-start" then
-			microProfiler.start(p.frames or 256)
-			return { ok = true, runtimeId = Config.bridgeRuntimeId, state = "collecting", frameLimit = p.frames or 256, scope = "studio-process" }
+			microFrames = p.frames or 256
+			microProfiler.start(microFrames)
+			microStart = os.clock()
+			return { ok = true, runtimeId = Config.bridgeRuntimeId, state = "collecting", frameLimit = microFrames, scope = "studio-process" }
 		elseif p.action == "micro-stop" then
-			return microProfiler.stop(function()
+			local collectedMs = (os.clock() - microStart) * 1000
+			local result = microProfiler.stop(function()
 				return performance.micro(p)
 			end)
+			result.collectedMs, result.frameLimit = collectedMs, microFrames
+			return result
 		elseif p.action == "micro-read" then
 			return performance.microRead(p)
 		elseif p.action == "micro" then

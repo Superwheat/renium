@@ -532,7 +532,7 @@ pub(crate) fn ensure_plugin_api_ok(result: &Value) -> Result<()> {
 const RUNNER_TIMEOUT_HINT: &str =
     "pass -t SECONDS, or use --detach NAME for samplers and read them with --collect NAME";
 
-const PROFILER_HINT: &str = "profiling inside runners is blocked; use `rbx perf start --player N` or `rbx perf micro-start`";
+const PROFILER_HINT: &str = "a chunk cannot use the profilers; `rbx perf --player 1 --seconds 5` (or `--server`) names the slowest scripts and frames, `rbx perf heap --server` what stays in memory";
 
 const BOUNDS_HINT: &str = "only a Model has bounds (a part has CFrame and Size); for a Folder add up its parts: `local low, high = Vector3.one * math.huge, -Vector3.one * math.huge for _, part in FOLDER:GetDescendants() do if part:IsA('BasePart') then low, high = low:Min(part.Position - part.Size / 2), high:Max(part.Position + part.Size / 2) end end return (low + high) / 2, high - low`";
 

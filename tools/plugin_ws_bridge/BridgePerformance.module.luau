@@ -17,6 +17,67 @@ local PAGE_SIZE = 1000
 local MICRO_CHUNK_BYTES = 3 * 1024 * 1024
 local MAX_HEAP_BYTES = 128 * 1024 * 1024
 local HEAP_WAIT_SECONDS = 30
+local SCRIPT_WAIT_SECONDS = 2
+local TOP_CATEGORIES = 8
+local TOP_SCRIPTS = 8
+local TOP_FUNCTIONS = 3
+local PLUGIN_FUNCTION = 2
+
+local function rounded(value)
+	return math.round(value * 100) / 100
+end
+
+-- The scripts that took the most time in a report of Roblox's script profiler.
+-- Every function counts with its own lines and the engine calls it made; what
+-- plugins ran is left out.
+local function slowestScripts(report, frames)
+	local functions, nodes = report.Functions or {}, report.Nodes or {}
+	local scripts, bySource = {}, {}
+	local function walk(nodeId, owner)
+		local node = nodes[nodeId]
+		local own = node.TotalDuration
+		for index, childId in node.NodeIds or {} do
+			local called = functions[node.FunctionIds[index]]
+			own -= nodes[childId].TotalDuration
+			walk(childId, if called.Source and called.Source ~= "[C]" then called else owner)
+		end
+		if own <= 0 or not owner or bit32.btest(owner.Flags or 0, PLUGIN_FUNCTION) then
+			return
+		end
+		local entry = bySource[owner.Source]
+		if not entry then
+			entry = { script = owner.Source, total = 0, functions = {} }
+			bySource[owner.Source] = entry
+			scripts[#scripts + 1] = entry
+		end
+		local label = `{owner.Name or "anonymous"}:{owner.Line or 0}`
+		entry.total += own
+		entry.functions[label] = (entry.functions[label] or 0) + own
+	end
+	for _, category in report.Categories or {} do
+		walk(category.NodeId, nil)
+	end
+	local function msPerFrame(microseconds)
+		return math.round(microseconds / frames) / 1000
+	end
+	table.sort(scripts, function(a, b) return a.total > b.total end)
+	local result = {}
+	for index = 1, math.min(#scripts, TOP_SCRIPTS) do
+		local entry = scripts[index]
+		local labels = {}
+		for label in entry.functions do
+			labels[#labels + 1] = label
+		end
+		table.sort(labels, function(a, b) return entry.functions[a] > entry.functions[b] end)
+		local slowest = {}
+		for position = 1, math.min(#labels, TOP_FUNCTIONS) do
+			local label = labels[position]
+			slowest[position] = `{label} {msPerFrame(entry.functions[label])}`
+		end
+		result[index] = { script = entry.script, msPerFrame = msPerFrame(entry.total), functions = slowest }
+	end
+	return result
+end
 
 function BridgePerformance.create(context)
 	local stats = context.stats
@@ -31,7 +92,7 @@ function BridgePerformance.create(context)
 			capturedAt = context.timestamp(), runtimeId = context.runtimeId }
 	end
 
-	local function selectFields(fields, unavailable)
+	local function selectFields(fields, missing)
 		local available = {}
 		for _, name in fields do
 			-- Stats members vary with the installed engine and runtime role.
@@ -41,49 +102,55 @@ function BridgePerformance.create(context)
 			if ok and type(value) == "number" then
 				available[#available + 1] = name
 			else
-				unavailable[name] = if ok then "not numeric" else "unavailable in this engine/runtime"
+				missing[#missing + 1] = name
 			end
 		end
 		return available
 	end
 
 	local function fields()
-		local unavailable = {}
+		local missing, notes = {}, {}
 		local frames = table.clone(FRAME_FIELDS)
 		local counters = table.clone(COUNTER_FIELDS)
 		if context.client or context.edit then
-			for _, name in RENDER_FIELDS do
-				frames[#frames + 1] = name
-			end
-			for _, name in DRAW_FIELDS do
-				counters[#counters + 1] = name
-			end
+			table.move(RENDER_FIELDS, 1, #RENDER_FIELDS, #frames + 1, frames)
+			table.move(DRAW_FIELDS, 1, #DRAW_FIELDS, #counters + 1, counters)
 		else
-			for _, name in RENDER_FIELDS do
-				unavailable[name] = "render measurement; select Edit or a play client"
-			end
-			for _, name in DRAW_FIELDS do
-				unavailable[name] = "render measurement; select Edit or a play client"
-			end
+			notes[1] = "render times, draw calls and triangles exist only in Edit and on a play client (--player 1)"
 		end
-		return selectFields(frames, unavailable), selectFields(counters, unavailable), unavailable
+		frames, counters = selectFields(frames, missing), selectFields(counters, missing)
+		if #missing > 0 then
+			notes[#notes + 1] = `this Studio does not report {table.concat(missing, ", ")}`
+		end
+		return frames, counters, if #notes > 0 then table.concat(notes, "; ") else nil
 	end
 
-	local function memory()
-		local result = { totalMb = stats:GetTotalMemoryUsageMb(), categoriesAvailable = stats.MemoryTrackingEnabled }
-		if result.categoriesAvailable then
-			result.categoriesMb = {}
-			for _, tag in context.memoryTags do
-				result.categoriesMb[tag.Name] = stats:GetMemoryUsageMbForTag(tag)
+	local function processMemory()
+		local result = { covers = "the whole Studio process: Edit, server and clients in it together",
+			totalMb = rounded(stats:GetTotalMemoryUsageMb()) }
+		if stats.MemoryTrackingEnabled then
+			local categories = {}
+			for index, tag in context.memoryTags do
+				categories[index] = { name = tag.Name, mb = stats:GetMemoryUsageMbForTag(tag) }
+			end
+			table.sort(categories, function(a, b) return a.mb > b.mb end)
+			result.largestMb = {}
+			for index = 1, math.min(#categories, TOP_CATEGORIES) do
+				result.largestMb[categories[index].name] = rounded(categories[index].mb)
 			end
 		end
 		return result
 	end
 
+	local function memory()
+		local scriptKb = context.scriptMemoryKb()
+		return { luauMb = if scriptKb then rounded(scriptKb / 1024) else nil, studioProcess = processMemory() }
+	end
+
 	local function readFields(names, scale)
 		local result = {}
 		for _, name in names do
-			result[name] = stats[name] * scale
+			result[name] = rounded(stats[name] * scale)
 		end
 		return result
 	end
@@ -91,8 +158,7 @@ function BridgePerformance.create(context)
 	function api.snapshot()
 		local frames, counters, unavailable = fields()
 		return {
-			ok = true, runtimeId = context.runtimeId, client = context.client,
-			metadata = metadata(),
+			ok = true, runtimeId = context.runtimeId,
 			timingsMs = readFields(frames, 1000), counters = readFields(counters, 1),
 			memory = memory(), unavailable = unavailable,
 			networkRateUnit = "kilobytes/second",
@@ -191,13 +257,50 @@ function BridgePerformance.create(context)
 		return {
 			ok = true, captureId = current.id, runtimeId = context.runtimeId,
 			state = if current.active then "recording" else "complete",
-			elapsedMs = ((current.finished or clock()) - current.started) * 1000,
-			frameCount = #current.frames, counterCount = #current.counters,
-			overheadMs = current.overheadMs, stopReason = current.stopReason,
-			columns = current.columns, counterColumns = current.counterColumns,
-			unavailable = current.unavailable, pageSize = PAGE_SIZE,
-			metadata = current.metadata,
+			seconds = rounded((current.finished or clock()) - current.started),
+			frameCount = #current.frames, stopReason = current.stopReason,
 		}
+	end
+
+	local function profileScripts(action)
+		local service = context.scriptProfiler()
+		if context.client then
+			service["Client" .. action](service, context.localPlayer())
+		else
+			service["Server" .. action](service)
+		end
+	end
+
+	local function settle(current)
+		while current.profiling and not current.active do
+			context.wait()
+		end
+	end
+
+	-- The report is asked for while the profiler still runs: a server drops it
+	-- when the profiler stops.
+	local function collectScripts(current)
+		local connection
+		local function finish(scripts, problem)
+			if current.profiling then
+				current.profiling = false
+				connection:Disconnect()
+				pcall(profileScripts, "Stop")
+				current.scripts, current.scriptsMissing = scripts, problem
+			end
+		end
+		connection = context.scriptProfiler().OnNewData:Connect(function(player, report)
+			if (player ~= nil) == context.client then
+				local ok, result = pcall(function()
+					return slowestScripts(context.decode(report), math.max(#current.frames, 1))
+				end)
+				finish(if ok then result else nil, if ok then nil else `Studio's script profile could not be read: {result}`)
+			end
+		end)
+		context.delay(SCRIPT_WAIT_SECONDS, function()
+			finish(nil, "Studio's script profiler did not answer")
+		end)
+		profileScripts("RequestData")
 	end
 
 	local function stop(current, reason)
@@ -210,14 +313,19 @@ function BridgePerformance.create(context)
 				context.cancel(current.timer)
 				current.timer = nil
 			end
+			if current.profiling then
+				context.spawn(collectScripts, current)
+			end
 		end
-		return summary(current)
 	end
 
 	function api.start(params)
 		local seconds = params.seconds or 10
 		assert(type(seconds) == "number" and seconds >= 0.1 and seconds <= 120, "Capture duration must be 0.1–120 seconds")
-		assert(not capture or not capture.active, "A performance capture is already recording in this runtime")
+		assert(not capture or not capture.active, "A performance capture is already recording here; `rbx perf stop` ends it and returns what it measured")
+		if capture then
+			settle(capture)
+		end
 		local frameFields, counterFields, unavailable = fields()
 		local columns = { "elapsedMs", "heartbeatIntervalMs" }
 		for _, name in frameFields do
@@ -230,7 +338,7 @@ function BridgePerformance.create(context)
 		local current = {
 			id = context.newId(), active = true, started = clock(), frames = {}, counters = {},
 			columns = columns, counterColumns = counterColumns, unavailable = unavailable,
-			overheadMs = 0, memoryStart = memory(), nextCounter = 0,
+			overheadMs = 0, memoryStart = processMemory(), nextCounter = 0,
 			metadata = metadata(),
 		}
 		current.connection = runService.Heartbeat:Connect(function(delta)
@@ -264,22 +372,33 @@ function BridgePerformance.create(context)
 				stop(current, "duration")
 			end
 		end)
-		return summary(current)
+		if not context.edit then
+			local ok, problem = pcall(profileScripts, "Start")
+			current.profiling = ok
+			current.scriptsMissing = if ok then nil else `Studio's script profiler did not start: {problem}`
+		end
+		return { ok = true, captureId = current.id, runtimeId = context.runtimeId, state = "recording", seconds = seconds }
 	end
 
 	local function selected(params)
-		assert(capture and params.captureId == capture.id, "Unknown performance capture; it may belong to another runtime or have been replaced")
+		assert(capture, "Nothing was measured in this runtime; `rbx perf --seconds 5` with --player 1, --server or neither (Edit) measures")
+		assert(params.captureId == nil or params.captureId == capture.id, `This runtime holds capture {capture.id}, not {params.captureId}; leave --capture out to use it`)
 		return capture
 	end
 
 	function api.stop(params)
-		return stop(selected(params), "requested")
+		stop(selected(params), "requested")
+		return api.read(params)
 	end
 
 	function api.read(params)
 		local current = selected(params)
+		settle(current)
 		local result = summary(current)
 		if params.page ~= nil then
+			result.columns, result.counterColumns = current.columns, current.counterColumns
+			result.unavailable, result.overheadMs = current.unavailable, current.overheadMs
+			result.metadata = current.metadata
 			local page = params.page
 			assert(type(page) == "number" and page >= 1 and page <= MAX_FRAMES / PAGE_SIZE and page % 1 == 0, "Page must be an integer from 1 to 60")
 			local start = (page - 1) * PAGE_SIZE + 1
@@ -308,7 +427,11 @@ function BridgePerformance.create(context)
 				position -= 1
 			end
 			if position <= 5 then
-				table.insert(slowest, position, { frame = index, elapsedMs = row[1], intervalMs = interval })
+				local frame = { frame = index, elapsedMs = rounded(row[1]), intervalMs = rounded(interval) }
+				for column = 3, #row do
+					frame[current.columns[column]] = rounded(row[column])
+				end
+				table.insert(slowest, position, frame)
 				if #slowest > 5 then
 					table.remove(slowest)
 				end
@@ -316,18 +439,27 @@ function BridgePerformance.create(context)
 		end
 		table.sort(intervals)
 		if #intervals > 0 then
+			result.fps = rounded(#intervals * 1000 / total)
 			result.heartbeatMs = {
-				mean = total / #intervals, p50 = intervals[math.ceil(#intervals * 0.5)],
-				p95 = intervals[math.ceil(#intervals * 0.95)], max = intervals[#intervals],
+				mean = rounded(total / #intervals), p50 = rounded(intervals[math.ceil(#intervals * 0.5)]),
+				p95 = rounded(intervals[math.ceil(#intervals * 0.95)]), max = rounded(intervals[#intervals]),
 			}
 		end
 		result.slowestFrames = slowest
+		if not current.active then
+			result.slowestScripts, result.scriptsMissing = current.scripts, current.scriptsMissing
+			result.memory = memory()
+		end
 		return result
 	end
 
 	function api.cleanup()
 		clearMicro()
 		if capture then
+			if capture.profiling then
+				capture.profiling = false
+				pcall(profileScripts, "Stop")
+			end
 			stop(capture, "runtime-ended")
 		end
 		capture = nil

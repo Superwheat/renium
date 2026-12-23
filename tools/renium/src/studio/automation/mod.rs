@@ -7,8 +7,6 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use full_moon::ast;
-use full_moon::node::Node;
-use full_moon::visitors::Visitor;
 use serde_json::{Map, Value, json};
 
 use crate::app::output::{
@@ -471,30 +469,6 @@ pub(crate) fn validate_luau_syntax(code: &str) -> Result<()> {
     Ok(())
 }
 
-#[derive(Default)]
-struct LuauLoopCheckpoints {
-    offsets: Vec<usize>,
-}
-
-impl Visitor for LuauLoopCheckpoints {
-    fn visit_generic_for(&mut self, node: &ast::GenericFor) {
-        self.offsets
-            .push(node.do_token().token().end_position().bytes());
-    }
-    fn visit_numeric_for(&mut self, node: &ast::NumericFor) {
-        self.offsets
-            .push(node.do_token().token().end_position().bytes());
-    }
-    fn visit_repeat(&mut self, node: &ast::Repeat) {
-        self.offsets
-            .push(node.repeat_token().token().end_position().bytes());
-    }
-    fn visit_while(&mut self, node: &ast::While) {
-        self.offsets
-            .push(node.do_token().token().end_position().bytes());
-    }
-}
-
 /// Parses code the Luau compiler has accepted. Luau takes a type suffix after
 /// a parenthesized return list that ends in a variadic, as in
 /// `(boolean, ...any)?`, and full_moon does not. Code it refuses is parsed
@@ -533,71 +507,6 @@ fn without_optional_marks_after_parentheses(code: &str) -> Option<String> {
     String::from_utf8(blanked).ok().filter(|text| text != code)
 }
 
-fn instrument_luau(code: &str) -> Result<String> {
-    let parsed = parse_compiled_luau(code);
-    if let Some(error) = parsed.errors().first() {
-        let (start, _) = error.range();
-        bail!(
-            "Invalid Luau syntax at {}:{}: {}",
-            start.line(),
-            start.character(),
-            error.error_message()
-        );
-    }
-    let parsed = parsed.into_ast();
-    let mut checkpoints = LuauLoopCheckpoints::default();
-    checkpoints.visit_ast(&parsed);
-    if checkpoints.offsets.is_empty() {
-        return Ok(code.to_string());
-    }
-    let mut name = "__reniumCooperate".to_string();
-    while code.contains(&name) {
-        name.push('_');
-    }
-    let count = format!("{name}Count");
-    let started = format!("{name}Started");
-    let preamble = format!(
-        "local {count}=64;local {started}=os.clock();local function {name}(){count}-=1;if {count}>0 then return end;{count}=64;local now=os.clock();if now-{started}>=0.004166666666666667 and coroutine.isyieldable() then task.wait();{started}=os.clock() end end;"
-    );
-    // Keep comments, directives and the user's formatting intact.
-    // Collect byte offsets instead of repeatedly cloning each nested loop AST.
-    let first = parsed
-        .tokens()
-        .next()
-        .context("Missing Luau statement")?
-        .token()
-        .start_position()
-        .bytes();
-    let mut output = String::with_capacity(
-        code.len() + preamble.len() + checkpoints.offsets.len() * (name.len() + 4),
-    );
-    output.push_str(&code[..first]);
-    output.push_str(&preamble);
-    let mut previous = first;
-    checkpoints.offsets.sort_unstable();
-    for offset in checkpoints.offsets {
-        output.push_str(&code[previous..offset]);
-        output.push(' ');
-        output.push_str(&name);
-        output.push_str("();");
-        previous = offset;
-    }
-    output.push_str(&code[previous..]);
-    validate_luau_syntax(&output)?;
-    Ok(output)
-}
-
-pub(crate) fn cooperative_luau(code: &str) -> Result<String> {
-    validate_luau_syntax(code)?;
-    if !["for", "while", "repeat"]
-        .iter()
-        .any(|word| code.contains(word))
-    {
-        return Ok(code.to_string());
-    }
-    on_luau_parser_stack(|| instrument_luau(code))?
-}
-
 /// Runs `work` on one joined worker with its own 64 MiB stack. full_moon's
 /// recursive parser can exhaust an ordinary daemon request thread even with a
 /// few nested loops in a debug build, so parsing, traversal and AST
@@ -615,7 +524,7 @@ pub(crate) fn on_luau_parser_stack<T: Send>(work: impl FnOnce() -> T + Send) -> 
 }
 
 fn luau_request(code: &str, chunk_name: &str, target: BridgeTarget, timeout: f64) -> Result<Value> {
-    let code = cooperative_luau(code)?;
+    validate_luau_syntax(code)?;
     Ok(json!({
         "code": code,
         "chunkName": chunk_name,
