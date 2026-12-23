@@ -310,7 +310,6 @@ mod request_cancellation_tests {
             peer: String::new(),
             studio_pid: Some(pid),
             role_key: BRIDGE_ROLE_EDIT.into(),
-            last_focused_at: Instant::now(),
             bridge_info: BridgeInfoPayload {
                 runtime_id: runtime.into(),
                 bridge_role: BRIDGE_ROLE_EDIT.into(),
@@ -618,7 +617,6 @@ struct BridgeSocketSnapshot {
     peer: String,
     studio_pid: Option<u32>,
     role_key: String,
-    last_focused_at: Instant,
     bridge_info: BridgeInfoPayload,
 }
 
@@ -1279,12 +1277,6 @@ impl BridgeServer {
         }
     }
 
-    /// The play runtime a request's selector addresses among the runtimes
-    /// the bound Edit window `owner` launched. Gate assignment runs before
-    /// the request selects its context, beside requests of other Studios, so
-    /// it must not read the process-wide selection those requests hold. A
-    /// bare client selector with several clients takes the one the dispatch
-    /// would choose: connected on the most channels, then focused last.
     /// Whether any Play server or client runtime is connected, whoever owns it.
     pub(crate) fn has_play_runtimes(&self) -> bool {
         self.list_bridge_clients().iter().any(|entry| {
@@ -1297,23 +1289,42 @@ impl BridgeServer {
 
     /// How many Play runtimes of `target` the Edit window `owner` has connected.
     pub(crate) fn play_runtime_count(&self, target: BridgeTarget, owner: &str) -> usize {
-        self.play_runtimes_for_owner(target, owner).0.len()
+        self.play_runtimes_for_owner(target, owner).len()
     }
 
+    /// Whether every client the Edit window `owner` has connected told its player.
+    pub(crate) fn play_clients_are_named(&self, owner: &str) -> bool {
+        let clients = self.play_runtimes_for_owner(BridgeTarget::Client, owner);
+        clients.iter().all(|(name, _)| !name.is_empty())
+    }
+
+    /// The client a selector means by its number in the order of the player
+    /// names: `2` and `p2` the second, none the first.
+    pub(crate) fn client_number(selector: Option<&str>) -> Option<usize> {
+        let Some(selector) = selector.map(str::trim) else {
+            return Some(1);
+        };
+        let number = selector.strip_prefix(['p', 'P']).unwrap_or(selector);
+        number.parse().ok().filter(|number| *number > 0)
+    }
+
+    /// The play runtime a request's selector addresses among the runtimes
+    /// the bound Edit window `owner` launched. Gate assignment runs before
+    /// the request selects its context, beside requests of other Studios, so
+    /// it must not read the process-wide selection those requests hold.
     pub(crate) fn play_runtime_for_request(
         &self,
         target: BridgeTarget,
         player: Option<&str>,
         owner: &str,
     ) -> Option<String> {
-        let (runtimes, presence) = self.play_runtimes_for_owner(target, owner);
+        let runtimes = self.play_runtimes_for_owner(target, owner);
+        if target == BridgeTarget::Client
+            && let Some(number) = Self::client_number(player)
+        {
+            return runtimes.get(number - 1).map(|(_, id)| id.clone());
+        }
         match (target, player) {
-            (BridgeTarget::Client, Some(selector))
-                if selector.parse::<usize>().is_ok_and(|index| index > 0) =>
-            {
-                let index = selector.parse::<usize>().ok()?;
-                runtimes.get(index - 1).map(|(_, id)| id.clone())
-            }
             (BridgeTarget::Client, Some(selector)) => {
                 let mut matched = runtimes.iter().filter(|(_, id)| {
                     self.channels.iter().any(|channel| {
@@ -1331,17 +1342,6 @@ impl BridgeServer {
                 let first = matched.next()?;
                 matched.next().is_none().then(|| first.1.clone())
             }
-            (BridgeTarget::Client, None) => runtimes
-                .iter()
-                .max_by(|(_, left), (_, right)| {
-                    let (left_ports, left_focus) = &presence[left];
-                    let (right_ports, right_focus) = &presence[right];
-                    left_ports
-                        .len()
-                        .cmp(&right_ports.len())
-                        .then_with(|| left_focus.cmp(right_focus))
-                })
-                .map(|(_, id)| id.clone()),
             _ => match runtimes.as_slice() {
                 [(_, runtime)] => Some(runtime.clone()),
                 _ => None,
@@ -1350,19 +1350,9 @@ impl BridgeServer {
     }
 
     /// The owner's routable Play runtimes of `target`, as (lower-case player
-    /// name, runtime id) sorted by name, with each runtime's ports and last
-    /// focus time.
-    #[allow(clippy::type_complexity)]
-    fn play_runtimes_for_owner(
-        &self,
-        target: BridgeTarget,
-        owner: &str,
-    ) -> (
-        Vec<(String, String)>,
-        HashMap<String, (HashSet<u16>, Instant)>,
-    ) {
+    /// name, runtime id) sorted by name.
+    fn play_runtimes_for_owner(&self, target: BridgeTarget, owner: &str) -> Vec<(String, String)> {
         let mut runtimes: Vec<(String, String)> = Vec::new();
-        let mut presence: HashMap<String, (HashSet<u16>, Instant)> = HashMap::new();
         for channel in &self.channels {
             let snapshots = match channel.sockets.try_lock() {
                 Ok(sockets) => Self::refresh_channel_snapshots(channel, &sockets),
@@ -1387,11 +1377,6 @@ impl BridgeServer {
                 {
                     continue;
                 }
-                let seen = presence
-                    .entry(runtime_id.to_string())
-                    .or_insert_with(|| (HashSet::new(), snapshot.last_focused_at));
-                seen.0.insert(snapshot.port);
-                seen.1 = seen.1.max(snapshot.last_focused_at);
                 if runtimes.iter().any(|(_, id)| id == runtime_id) {
                     continue;
                 }
@@ -1402,7 +1387,7 @@ impl BridgeServer {
             }
         }
         runtimes.sort_unstable();
-        (runtimes, presence)
+        runtimes
     }
 
     fn edit_snapshots(&self, runtime_id: Option<&str>) -> Vec<BridgeSocketSnapshot> {
@@ -3139,17 +3124,6 @@ impl BridgeServer {
             thread::sleep(Duration::from_millis(2));
         };
 
-        if target == BridgeTarget::Client
-            && let Some(index) = player.and_then(|value| value.parse::<usize>().ok())
-            && index > 0
-            && let Some(runtime_id) = self.player_runtime_ids().get(index - 1)
-        {
-            return Ok(RuntimePin {
-                runtime_id: runtime_id.clone(),
-                exact: false,
-            });
-        }
-
         if matching_socket_count == 0 {
             let stop_note = studio_watchdog_stop_note().unwrap_or_default();
             bail!(
@@ -3163,8 +3137,10 @@ impl BridgeServer {
         bail!("Matching Studio bridge omitted its runtime identity; reinstall the Renium plugin")
     }
 
-    fn player_runtime_ids(&self) -> Vec<String> {
-        let mut players = Vec::new();
+    /// The clients a request can select, as (player name, runtime id) in the
+    /// order `client_number` counts them.
+    pub(crate) fn play_clients(&self) -> Vec<(String, String)> {
+        let mut players: Vec<(String, String)> = Vec::new();
         for channel in &self.channels {
             let snapshots = match channel.sockets.try_lock() {
                 Ok(sockets) => Self::refresh_channel_snapshots(channel, &sockets),
@@ -3186,17 +3162,14 @@ impl BridgeServer {
                     && !players.iter().any(|(_, id)| id == runtime_id)
                 {
                     players.push((
-                        snapshot.bridge_info.player_name.to_ascii_lowercase(),
+                        snapshot.bridge_info.player_name.trim().to_string(),
                         runtime_id.to_string(),
                     ));
                 }
             }
         }
-        players.sort_unstable();
+        players.sort_by_cached_key(|(name, id)| (name.to_ascii_lowercase(), id.clone()));
         players
-            .into_iter()
-            .map(|(_, runtime_id)| runtime_id)
-            .collect()
     }
 
     pub(crate) fn runtime_pin_for_selector(
@@ -3221,14 +3194,13 @@ impl BridgeServer {
             });
         }
         if target == BridgeTarget::Client
-            && let Some(index) = player.and_then(|value| value.parse::<usize>().ok())
-            && index > 0
+            && let Some(number) = Self::client_number(player)
         {
-            let runtime_id = self
-                .player_runtime_ids()
-                .get(index - 1)
-                .cloned()
-                .with_context(|| format!("No connected play client exists at index {index}"))?;
+            let clients = self.play_clients();
+            let (_, runtime_id) = clients.into_iter().nth(number - 1).with_context(|| {
+                let note = studio_watchdog_stop_note().unwrap_or_default();
+                format!("No Play client {number} is connected{note}")
+            })?;
             let pin = RuntimePin {
                 runtime_id,
                 exact: false,
@@ -3301,15 +3273,8 @@ impl BridgeServer {
         player: Option<&str>,
         pin: Option<&RuntimePin>,
     ) -> Option<String> {
-        let matched_player = if pin.is_some()
-            && player
-                .and_then(|value| value.parse::<usize>().ok())
-                .is_some_and(|index| index > 0)
-        {
-            None
-        } else {
-            player
-        };
+        let matched_player =
+            player.filter(|_| pin.is_none() || Self::client_number(player).is_none());
         let matches = |key: &str, socket: &BridgeConnection| {
             if let Some(pin) = pin {
                 // The caller already resolved an exact runtime. In particular, a
@@ -3554,7 +3519,6 @@ impl BridgeServer {
                         peer: socket.peer.clone(),
                         studio_pid: socket.studio_pid,
                         role_key: role_key.clone(),
-                        last_focused_at: socket.last_focused_at,
                         bridge_info: socket.bridge_info.clone(),
                     },
                 )

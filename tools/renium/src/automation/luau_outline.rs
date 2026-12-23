@@ -13,8 +13,8 @@ pub(crate) enum Part {
     Function,
     /// A function given to a call outside every function.
     Callback,
-    /// A table held by a statement outside every function, a key of one, or a
-    /// type.
+    /// A value held by a statement outside every function, a key of a table in
+    /// one, or a type.
     Key,
     /// A value without a key in such a table.
     Item,
@@ -34,12 +34,17 @@ pub(crate) struct LuauPart {
 
 impl LuauPart {
     /// Whether `wanted` is the printed name or the end of it from one of its
-    /// keys on. A `.` stands for a `:` too, quotes may be left out, and a
-    /// callback goes by the text of its call as well.
-    pub(crate) fn is_named(&self, wanted: &str) -> bool {
+    /// keys on, in the same letter case or in `any_case`. A `.` stands for a
+    /// `:` too, quotes may be left out, and a callback goes by the text of its
+    /// call as well.
+    pub(crate) fn is_named(&self, wanted: &str, any_case: bool) -> bool {
         let plain = |name: &str| {
             let name = name.replace(['"', '\''], "").replace(':', ".");
-            name.trim_end_matches([')', ']']).to_owned()
+            let name = name.trim_end_matches([')', ']']);
+            match any_case {
+                true => name.to_lowercase(),
+                false => name.to_owned(),
+            }
         };
         let wanted = plain(wanted);
         let ends = |name: &str| {
@@ -286,7 +291,7 @@ impl Outline<'_> {
             }
             _ => {}
         }
-        if holds_table || !self.tables.is_empty() {
+        if holds_table || name != "return" {
             let first_byte = value.start_position().map_or(0, |at| at.bytes());
             self.add_key(first_byte, Named { name, part, lines });
         }
@@ -603,8 +608,8 @@ fn parse_parts(source: &str) -> Result<Vec<LuauPart>, String> {
 /// anonymous function assigned to a name or a table key (`local f =
 /// function()`, `t.f = function()`, `t = { f = function() }` as `t.f`), and
 /// outside every function the callbacks given to calls, named by the call and
-/// its first text (`Remote.On("Buy")`), the tables and their keys, and the
-/// types. Lines are 1-based. A script that does not parse gives the first
+/// its first text (`Remote.On("Buy")`), the values and tables with their keys,
+/// and the types. Lines are 1-based. A script that does not parse gives the first
 /// error as `line N: message`. The compiler reads the script first: its
 /// recursion limit turns excessive nesting away before the recursive parser,
 /// which runs on its own deep stack, meets it.
@@ -759,16 +764,26 @@ return function(props) end
             ("Shop:Buy", "Remotes.On(\"Shop:Buy\")"),
             ("Connect", "Players.PlayerAdded:Connect"),
         ] {
-            let named = parts.iter().filter(|part| part.is_named(wanted));
+            let named = parts.iter().filter(|part| part.is_named(wanted, false));
             assert!(named.clone().any(|part| part.name == name), "{wanted}");
         }
-        assert!(!parts.iter().any(|part| part.is_named("pen")));
+        assert!(!parts.iter().any(|part| part.is_named("pen", true)));
+        assert!(
+            parts
+                .iter()
+                .any(|part| part.is_named("handlers.open", true))
+        );
+        assert!(
+            !parts
+                .iter()
+                .any(|part| part.is_named("handlers.open", false))
+        );
         assert_eq!(parts[5].last_segment(), "Open");
         assert_eq!(parts[6].last_segment(), "[\"Close\"]");
     }
 
     #[test]
-    fn the_tables_outside_the_functions_are_listed_with_their_keys() {
+    fn the_values_outside_the_functions_are_listed_with_their_keys() {
         let source = "\
 type Item = typeof(setmetatable({ Name = \"\" }, {}))
 local Speed = 16
@@ -796,6 +811,7 @@ return {
             keys.collect::<Vec<_>>(),
             [
                 "1-1 type Item",
+                "2-2 Speed",
                 "3-7 Shop",
                 " 4-4 Shop.Cash",
                 " 5-5 Shop.Items",

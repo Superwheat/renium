@@ -724,7 +724,9 @@ fn a_kept_check_runs_by_name_and_tells_only_what_changed() {
     assert!(said.contains("\nLeft out: steps 1, 2\n"), "{said}");
     let file = kept("coins");
     assert!(
-        file.contains("\n> q Shop.rbxlx -n {item} --props Value\n| {"),
+        file.contains(
+            "\n> q Shop.rbxlx -n {item} --props Value\n| ReplicatedStorage.Coins IntValue Value=40"
+        ),
         "{file}"
     );
     let map = fs::read_to_string(scratch.0.join("RENIUM/map.md")).unwrap();

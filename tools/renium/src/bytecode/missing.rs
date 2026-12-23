@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 
 use super::edit::{luau_string_list, store_index_at_segments};
 use super::query::document_root_service_name;
-use super::target::{Target, last_on_the_way};
+use super::target::{Shared, Target, last_on_the_way};
 use super::{FolderSpellings, SourcePathsBefore};
 use crate::editor::paths::{
     build_editor_instance_paths_for_indices, build_editor_source_paths_by_index,
@@ -219,11 +219,11 @@ fn add_missing(settings_file: &Path, paths: &[&str], pushes: bool) -> Result<Opt
 /// is no plain path.
 fn first_missing(document: &SettingsBytecode, raw: &str) -> Option<Vec<String>> {
     let raw = raw.trim();
-    let named = Target::id(raw).matches(document).ok()?;
+    let named = Target::id(raw).matches(document, Shared::Refused).ok()?;
     if !named.is_empty() || !raw.starts_with('[') && raw.contains([':', '[']) {
         return None;
     }
-    let (last, rest) = last_on_the_way(document, raw).ok()?;
+    let (last, rest) = last_on_the_way(document, raw, true).ok()?;
     let service = document_root_service_name(document);
     let mut path = build_editor_instance_paths_for_indices(document, service, &[last]);
     let mut names = path.remove(&last)?.path_segments;
