@@ -49,6 +49,7 @@ use crate::cli::{
     EditorMutationArgs, FIND_DEFAULT_FIELDS, FindArgs, HighLevelTargetArgs, INSPECT_DEFAULT_FIELDS,
     InspectArgs, ProjectSourceArgs, TREE_DEFAULT_FIELDS, TreeArgs, UiArgs,
 };
+use crate::cloud::assets::named::{Assets, note_settled};
 use crate::editor::document::is_protected_engine_container;
 use crate::editor::paths::{
     FileMove, ServiceScripts, StorePaths, build_editor_instance_paths,
@@ -2918,6 +2919,19 @@ fn parse_set_assignments(args: &BytecodeSetPropertyArgs) -> Result<(Vec<(String,
     Ok((assignments, true))
 }
 
+/// `Assets::settle_all` of the assignments of a `bs` call.
+fn settle_assets(
+    args: &BytecodeSetPropertyArgs,
+    assignments: &mut [(String, Value)],
+) -> Result<Vec<String>> {
+    let mark = match parse_property_scope(&args.scope)? {
+        PropertyScope::Attribute => "@",
+        _ => "",
+    };
+    let given = assignments.iter_mut();
+    Assets::settle_all(given.map(|(name, value)| (format!("{mark}{name}"), value)))
+}
+
 /// What the assignments to one instance print as: the one outcome of
 /// `-p NAME` with a value flag, or for `-p NAME=VALUE` the names set, the
 /// changed paths and where the instance is.
@@ -3110,7 +3124,8 @@ fn set_property_of_several(
     targets: &[String],
     query: Option<&str>,
 ) -> Result<()> {
-    let (assignments, inline_values) = parse_set_assignments(&args)?;
+    let (mut assignments, inline_values) = parse_set_assignments(&args)?;
+    let told = settle_assets(&args, &mut assignments)?;
     let stores = EditedStores::lock(&args, &assignments)?;
     let settings_file = stores.edited.clone();
     let (mut document, rows) = read_whole_store(&settings_file)?;
@@ -3172,6 +3187,7 @@ fn set_property_of_several(
     };
     result["changedPaths"] = outcome["changedPaths"].clone();
     result["settingsFile"] = json!(settings_file);
+    note_settled(&mut result, told);
     if truncated {
         result["truncated"] = json!(true);
     }
@@ -3431,11 +3447,13 @@ pub(crate) fn set_property_outcome(
     mut args: BytecodeSetPropertyArgs,
 ) -> Result<(Value, add_batch::StudioPrep, ReadBack)> {
     place_store_target(&mut args.input, None, &mut args.selector.target)?;
-    let (assignments, inline_values) = parse_set_assignments(&args)?;
+    let (mut assignments, inline_values) = parse_set_assignments(&args)?;
+    let told = settle_assets(&args, &mut assignments)?;
     let stores = EditedStores::lock(&args, &assignments)?;
     let edits = [(Edited::Selected(&args.selector), assignments.as_slice())];
     let (mut outcomes, studio, read_back) = set_store_properties(&args, stores, &edits)?;
-    let result = assignments_result(outcomes.swap_remove(0), &args.property, inline_values);
+    let mut result = assignments_result(outcomes.swap_remove(0), &args.property, inline_values);
+    note_settled(&mut result, told);
     Ok((result, studio, read_back))
 }
 

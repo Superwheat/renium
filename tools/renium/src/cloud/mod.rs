@@ -20,11 +20,13 @@ pub(crate) use transport::{
     introspect_key, read_response,
 };
 
+/// Reads `items`, so many at once, and gives their answers in their order.
 fn read_many<T: Sync, R: Send>(
+    at_once: usize,
     items: &[T],
     read: impl Fn(&T) -> anyhow::Result<R> + Sync,
 ) -> impl Iterator<Item = (&T, anyhow::Result<R>)> {
-    items.chunks(4).flat_map(move |chunk| {
+    items.chunks(at_once).flat_map(move |chunk| {
         std::thread::scope(|scope| {
             let workers = chunk
                 .iter()

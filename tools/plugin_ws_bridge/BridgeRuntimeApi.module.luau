@@ -5292,7 +5292,7 @@ updateMouse()
 			local moved = width == widthBefore and height == heightBefore and wanted == wantedBefore
 			local started = os.clock()
 			local changed = started
-			local fits
+			local hasSize
 			repeat
 				RunService.Heartbeat:Wait()
 				assertDeviceActive()
@@ -5301,15 +5301,15 @@ updateMouse()
 				if size ~= previous then
 					changed, moved = now, true
 				end
-				fits = true
+				hasSize = true
 				if width then
 					local long, short = sides(width, height)
 					local shownLong, shownShort = sides(size.X, size.Y)
-					fits = shownLong <= long + 2 and shownLong >= long * 0.7
+					hasSize = shownLong <= long + 2 and shownLong >= long * 0.7
 						and shownShort <= short + 2 and shownShort >= short * 0.7
 						and (wanted == nil or wanted == shownAxis(size))
 				end
-			until now - changed >= 0.3 and moved and fits or now - started >= limit
+			until now - changed >= 0.3 and moved and hasSize or now - started >= limit
 		end
 
 		local function report(configured, info)

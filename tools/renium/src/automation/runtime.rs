@@ -1999,6 +1999,32 @@ fn note_busy(bridge: &BridgeServer, clients: &mut [Value]) {
     }
 }
 
+/// The state Studio tells, asked again until the wait is over where the caller
+/// waits for its turn.
+fn studio_state_within(bridge: &BridgeServer, runtime_id: &str, seconds: f64) -> Result<Value> {
+    let wait = if presence::waits_for_turn(seconds) {
+        Duration::from_secs_f64(seconds.max(0.0))
+    } else {
+        Duration::ZERO
+    };
+    let deadline = Instant::now() + wait;
+    loop {
+        let answer = bridge.call_for_runtime_with_timeout(
+            "getStudioState",
+            json!({}),
+            BridgeTarget::Edit,
+            runtime_id,
+            Some(Duration::from_secs(2)),
+        );
+        match &answer {
+            Err(error)
+                if crate::studio::bridge::is_response_timeout(error)
+                    && Instant::now() < deadline => {}
+            _ => return answer,
+        }
+    }
+}
+
 fn studio_status_result(
     context: &automation::BoundContext,
     parameters: &Value,
@@ -2082,24 +2108,7 @@ fn studio_status_result(
     let has_edit = has_edit_client(&clients);
     let studio_state = if let Some(runtime_id) = context.runtime_id.as_deref().filter(|_| has_edit)
     {
-        let waits = presence::waits_for_turn(bridge_wait_seconds);
-        let deadline = Instant::now() + if waits { wait } else { Duration::ZERO };
-        let answer = loop {
-            let answer = bridge.call_for_runtime_with_timeout(
-                "getStudioState",
-                json!({}),
-                BridgeTarget::Edit,
-                runtime_id,
-                Some(Duration::from_secs(2)),
-            );
-            match &answer {
-                Err(error)
-                    if crate::studio::bridge::is_response_timeout(error)
-                        && Instant::now() < deadline => {}
-                _ => break answer,
-            }
-        };
-        match answer {
+        match studio_state_within(bridge, runtime_id, bridge_wait_seconds) {
             Ok(state) => Some(state),
             Err(error) => {
                 result["stateError"] = json!(format!("{error:#}"));

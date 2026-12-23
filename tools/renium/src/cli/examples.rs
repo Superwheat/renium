@@ -140,8 +140,14 @@ pub(super) const COMMAND_EXAMPLES: &[(&str, &str)] = &[
         "pf",
         "Examples:\n  rbx pf ls\n  rbx pf use iphone-11\n  rbx pf show\n  rbx pf off\n  rbx pf adv cpu=25 cores=2 headroom=1g prio=low",
     ),
-    ("as", "Examples:\n  rbx as \"sports car\" --limit 10"),
-    ("ai", "Examples:\n  rbx ai 123456789"),
+    (
+        "as",
+        "Examples:\n  rbx as \"sports car\" --limit 10\n  rbx as \"coin icon\" --type Decal",
+    ),
+    (
+        "ai",
+        "Examples:\n  rbx ai 123456789 --parent Workspace.Trees --name Palm",
+    ),
     ("gm", "Examples:\n  rbx gm \"small wooden cabin\""),
     ("js", "Examples:\n  rbx js job-id --wait-seconds 30"),
     (

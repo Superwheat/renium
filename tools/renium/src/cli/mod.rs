@@ -1792,23 +1792,37 @@ pub(super) struct AssetSearchArgs {
     pub(super) query: String,
     #[arg(help = "Maximum results", short, long, default_value_t = 5)]
     pub(super) limit: u32,
-    #[arg(help = "Asset type to search", long = "type", default_value = "Model")]
-    pub(super) asset_type: String,
+    #[arg(
+        help = "Asset type to search",
+        long = "type",
+        default_value = "Model",
+        ignore_case = true
+    )]
+    pub(super) asset_type: crate::cloud::assets::named::StoreType,
     #[arg(help = "Continue from a previous result cursor", long)]
     pub(super) cursor: Option<String>,
-    #[arg(help = "Include creator, description and price", long)]
+    #[arg(
+        help = "Everything the store says of each result: description, votes, mesh and script counts, duration",
+        long
+    )]
     pub(super) details: bool,
 }
 
 #[derive(Parser)]
 pub(super) struct AssetInsertArgs {
-    #[arg(help = "Creator Store asset ID")]
+    #[arg(
+        help = "Asset to insert: its ID, rbxassetid://ID or its store link",
+        value_parser = crate::cloud::assets::named::given_id
+    )]
     pub(super) asset_id: NonZeroU64,
     #[arg(help = "Parent path in Studio", long, default_value = "Workspace")]
     pub(super) parent: String,
     #[arg(help = "Name for the inserted instance", long)]
     pub(super) name: Option<String>,
-    #[arg(help = "Asset type (Model, Decal, Audio, ...)", long = "type")]
+    #[arg(
+        help = "Refuse the asset unless it is of this type (Model, Decal, Audio, ...)",
+        long = "type"
+    )]
     pub(super) asset_type: Option<String>,
     #[arg(help = "Return the job result when ready (up to 120 seconds)", long, num_args=0..=1, default_missing_value="120", value_name="SECONDS")]
     pub(super) wait_job: Option<f64>,
@@ -1820,7 +1834,11 @@ pub(super) struct AssetInsertArgs {
 pub(super) struct GenerateModelArgs {
     #[arg(help = "Description of the model to generate")]
     pub(super) prompt: Option<String>,
-    #[arg(help = "Reference image asset ID", long)]
+    #[arg(
+        help = "Reference image asset ID",
+        long,
+        value_parser = crate::cloud::assets::named::given_id
+    )]
     pub(super) image_asset_id: Option<NonZeroU64>,
     #[arg(help = "Parent path in Studio", long, default_value = "Workspace")]
     pub(super) parent: String,
