@@ -661,7 +661,7 @@ fn optional_value_in_the_way(arguments: &[std::ffi::OsString]) -> Option<usize> 
 }
 
 fn read_arguments(arguments: Vec<std::ffi::OsString>) -> Result<(Cli, clap::ArgMatches)> {
-    let (matches, _) = cli::respell::parse(&mut cli::command(), in_order(arguments))?;
+    let (matches, _) = cli::respell::parse(&mut cli::commands(), in_order(arguments))?;
     Ok((Cli::from_arg_matches(&matches)?, matches))
 }
 

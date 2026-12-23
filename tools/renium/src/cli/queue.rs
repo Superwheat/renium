@@ -33,7 +33,7 @@ fn parse(args: &[String]) -> Result<(super::Cli, clap::ArgMatches)> {
 /// A step under the names the queue knows it by: `play stop` is `play --stop`.
 pub(crate) fn meant(args: Vec<String>) -> Vec<String> {
     let written = crate::in_order(typed(&args));
-    match super::respell::parse(&mut super::command(), written.clone()) {
+    match super::respell::parse(&mut super::commands(), written.clone()) {
         Ok((_, meant)) if meant != written => meant[1..]
             .iter()
             .map(|word| word.to_string_lossy().into_owned())
@@ -83,7 +83,7 @@ pub(crate) fn step_kind(args: &[String]) -> StepKind {
         Ok(parsed) => parsed,
         Err(error) if asks_for_help(&error) => return Read,
         Err(_) => {
-            let root = super::command();
+            let root = super::commands();
             return crate::app::mcp::step_subcommand(args)
                 .and_then(|(_, name)| root.find_subcommand(name))
                 .map_or(Change, |command| usual_kind(command.get_name()));

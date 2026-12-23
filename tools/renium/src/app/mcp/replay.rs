@@ -1,6 +1,5 @@
-//! Runs steps again that ran before: under the name they were kept with, or
-//! under the number they have in this session.
-use std::collections::{BTreeMap, HashMap, HashSet};
+//! Keeps the steps of a call as a check of the project, and runs it again.
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{LazyLock, Mutex};
@@ -24,10 +23,6 @@ use crate::project::workflows::project_scripts;
 use crate::system::LockRecover;
 use crate::system::captures::is_image_file_name;
 
-const MOST_PAST: usize = 100;
-/// Shorter steps cost less to write again than to read an offer about.
-const WORTH_AN_OFFER: usize = 100;
-
 const PLAYERS: [&str; 4] = ["-p", "--players", "-n", "--clients"];
 
 /// The arguments each open Play session started with, by its place.
@@ -35,16 +30,9 @@ pub(super) type Open = HashMap<String, Vec<String>>;
 
 #[derive(Default)]
 pub(super) struct Memory {
-    past: Mutex<BTreeMap<usize, Past>>,
     open: Mutex<Open>,
     /// What each check answered in a run that differed, for `--accept`.
     seen: Mutex<HashMap<PathBuf, Vec<Line>>>,
-}
-
-#[derive(Clone)]
-struct Past {
-    cwd: PathBuf,
-    steps: Vec<Line>,
 }
 
 /// A step of a call and what it answered.
@@ -276,76 +264,6 @@ impl Memory {
 
     pub(super) fn note_session(&self, args: &[String], step: &Step) -> Started {
         note_session(&mut self.open.lock_recover(), args, &step.text)
-    }
-
-    /// Numbers the steps of a call, and offers the number of those that ran
-    /// in a call before it.
-    pub(super) fn offer(&self, steps: &[Queued], open: &Open, cwd: &Path) -> Option<String> {
-        let ran = steps
-            .iter()
-            .map(|step| Ran {
-                number: step.number,
-                line: Line {
-                    args: step.args.clone(),
-                    stdin: step.stdin.clone(),
-                    answer: None,
-                },
-            })
-            .collect::<Vec<_>>();
-        let (ran, _) = repeatables(&ran, open.clone(), cwd);
-        let lines = ran.iter().map(|ran| ran.line.clone()).collect::<Vec<_>>();
-        let mut past = self.past.lock_recover();
-        let before = |run: &[Line]| {
-            past.values()
-                .any(|past| past.cwd == cwd && past.steps.windows(run.len()).any(|w| w == run))
-        };
-        let size = |run: &[Line]| run.iter().map(Line::size).sum::<usize>();
-        let again = (0..lines.len())
-            .flat_map(|from| (from + 1..=lines.len()).map(move |to| from..to))
-            .filter(|run| before(&lines[run.clone()]))
-            .max_by_key(|run| size(&lines[run.clone()]))
-            .filter(|run| size(&lines[run.clone()]) >= WORTH_AN_OFFER);
-        let mut number = |steps: &[Line]| {
-            let known = past
-                .iter()
-                .find(|(_, past)| past.cwd == cwd && past.steps == steps);
-            if let Some((number, _)) = known {
-                return *number;
-            }
-            let number = past.last_key_value().map_or(1, |(last, _)| last + 1);
-            past.insert(
-                number,
-                Past {
-                    cwd: cwd.to_path_buf(),
-                    steps: steps.to_vec(),
-                },
-            );
-            if past.len() > MOST_PAST {
-                past.pop_first();
-            }
-            number
-        };
-        if !lines.is_empty() {
-            number(&lines);
-        }
-        let run = again?;
-        let (first, last) = (ran[run.start].number, ran[run.end - 1].number);
-        let which = if run.len() == steps.len() {
-            "These steps".to_owned()
-        } else if first == last {
-            format!("Step {first}")
-        } else {
-            format!("Steps {first}-{last}")
-        };
-        let number = number(&lines[run]);
-        let pushed = steps
-            .iter()
-            .filter(|step| (first..=last).contains(&step.number))
-            .any(|step| step.args.iter().any(|arg| arg.starts_with("--push")));
-        let push = if pushed { "[\"ps\"]," } else { "" };
-        Some(format!(
-            "{which} ran before. Next time: {push}[\"do\",\"{number}\"]"
-        ))
     }
 }
 
@@ -781,81 +699,60 @@ pub(super) fn keep(check: Check, mut ran: Vec<Ran>, open: &Open, cwd: &Path) -> 
     Ok(text)
 }
 
-impl Server {
-    fn asked(&self, given: &DoArgs, place: &str, cwd: &Path) -> Result<Vec<Asked>, String> {
-        let root = checks::root(cwd);
-        let mut asked = Vec::new();
-        for (name, values) in checks::read_names(&given.names)? {
-            if let Ok(number) = name.parse::<usize>() {
-                let past = self.memory.past.lock_recover().get(&number).cloned();
-                let past = past.ok_or_else(|| {
-                    format!(
-                        "No steps have the number {number} in this session. Kept checks have names"
-                    )
-                })?;
-                if !values.is_empty() {
-                    return Err(format!("Steps {number} take no values"));
-                }
-                asked.push(Asked {
-                    steps: with_start(past.steps, &self.memory.open(), &past.cwd),
-                    check: Check {
-                        name,
-                        ..Check::default()
-                    },
-                    root: None,
-                    cwd: past.cwd,
-                });
-                continue;
-            }
-            let check = checks::find(root.as_deref(), &name)?;
-            let mut own = check.values.clone();
-            for (value, given) in values {
-                let slot = own.iter_mut().find(|(name, _)| *name == value);
-                let Some((_, slot)) = slot else {
-                    let known = check.values.iter().map(|(name, _)| name.as_str());
-                    let known = known.collect::<Vec<_>>().join(", ");
-                    let takes = if known.is_empty() {
-                        "no values"
-                    } else {
-                        &known
-                    };
-                    return Err(format!("{name} takes {takes}, not {value}"));
-                };
-                *slot = given;
-            }
-            let place = if place.is_empty() {
-                let (alias, id) = check.place.split_once(' ').unwrap_or((&check.place, ""));
-                let known =
-                    |name: &str| matches!(resolve_experience_place(cwd, Some(name)), Ok(Some(_)));
-                if !known(alias) && known(id) {
-                    id
+/// The checks a `do` names, each with the values given for it.
+fn asked(given: &DoArgs, place: &str, cwd: &Path) -> Result<Vec<Asked>, String> {
+    let root = checks::root(cwd);
+    let mut asked = Vec::new();
+    for (name, values) in checks::read_names(&given.names)? {
+        let check = checks::find(root.as_deref(), &name)?;
+        let mut own = check.values.clone();
+        for (value, given) in values {
+            let slot = own.iter_mut().find(|(name, _)| *name == value);
+            let Some((_, slot)) = slot else {
+                let known = check.values.iter().map(|(name, _)| name.as_str());
+                let known = known.collect::<Vec<_>>().join(", ");
+                let takes = if known.is_empty() {
+                    "no values"
                 } else {
-                    alias
-                }
-            } else {
-                place
-            }
-            .to_owned();
-            let root = root.clone().unwrap_or_default();
-            asked.push(Asked::of(check, &own, &place, root));
+                    &known
+                };
+                return Err(format!("{name} takes {takes}, not {value}"));
+            };
+            *slot = given;
         }
-        Ok(asked)
+        let place = if place.is_empty() {
+            let (alias, id) = check.place.split_once(' ').unwrap_or((&check.place, ""));
+            let known =
+                |name: &str| matches!(resolve_experience_place(cwd, Some(name)), Ok(Some(_)));
+            if !known(alias) && known(id) {
+                id
+            } else {
+                alias
+            }
+        } else {
+            place
+        }
+        .to_owned();
+        let root = root.clone().unwrap_or_default();
+        asked.push(Asked::of(check, &own, &place, root));
     }
+    Ok(asked)
+}
 
-    /// What makes a `do` step wrong before it runs.
-    pub(super) fn asks_wrongly(&self, step: &Queued) -> Option<String> {
-        let given = names_checks(&step.args)?;
-        let place = place_of(&step.args);
-        self.asked(&given, &place, &step.cwd).err()
-    }
+/// What makes a `do` step wrong before it runs.
+pub(super) fn asks_wrongly(step: &Queued) -> Option<String> {
+    let given = names_checks(&step.args)?;
+    asked(&given, &place_of(&step.args), &step.cwd).err()
+}
 
+impl Server {
     /// Runs a `do` step, or nothing for any other.
     pub(super) fn replay(&self, step: &Queued, running: &mut Running) -> Option<Replayed> {
         let given = names_checks(&step.args)?;
         let place = place_of(&step.args);
         let asked = match &given.keep {
             Some(text) => typed(text, step, &place).map(|asked| vec![asked]),
-            None => self.asked(&given, &place, &step.cwd),
+            None => asked(&given, &place, &step.cwd),
         };
         let asked = match asked {
             Ok(asked) => asked,
@@ -1532,34 +1429,5 @@ mod tests {
             assert_eq!(kept.steps[0].args[0] == "play", name != "offline");
         }
         std::fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn steps_that_ran_before_are_offered_by_number() {
-        let memory = Memory::default();
-        let long = format!("l --server return({})", "1+".repeat(60) + "1");
-        let offer = |commands: &[&str]| {
-            let steps = commands.iter().enumerate().map(|(index, command)| Queued {
-                number: index + 1,
-                args: line(command, None).args,
-                stdin: None,
-                cwd: PathBuf::new(),
-            });
-            memory.offer(&steps.collect::<Vec<_>>(), &Open::new(), Path::new(""))
-        };
-        assert_eq!(offer(&["ps", "play -s", &long, "play -x"]), None);
-        assert_eq!(offer(&["play -s", "sc -p 1", "play -x"]), None);
-        assert_eq!(
-            offer(&["ps A", "play -r", &long, "play -x"]).unwrap(),
-            r#"Steps 2-4 ran before. Next time: ["do","1"]"#
-        );
-        assert_eq!(
-            offer(&["play -s", "sc -p 1", &long]).unwrap(),
-            r#"Step 3 ran before. Next time: ["do","4"]"#
-        );
-        assert_eq!(offer(&["do shop"]), None);
-        let past = memory.past.lock_recover();
-        assert_eq!(past[&4].steps, [line(&long, None)]);
-        assert_eq!(past[&1].steps.len(), 3);
     }
 }

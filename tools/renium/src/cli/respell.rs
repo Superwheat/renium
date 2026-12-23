@@ -339,8 +339,9 @@ mod tests {
                 &["ui", "-p", "1", "--path", "Shop", "--depth", "2"],
                 &["ui", "-p", "1", "Shop", "--depth", "2"],
             ),
+            (&["sg", "Door", "--path", "src"], &["sg", "Door", "src"]),
             (
-                &["sg", "Door", "--path", "src"],
+                &["sg", "Door", "--folder", "src"],
                 &["sg", "Door", "--in", "src"],
             ),
             (

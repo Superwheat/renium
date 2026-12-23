@@ -676,7 +676,6 @@ fn a_kept_check_runs_by_name_and_tells_only_what_changed() {
             json!(["do", "coins", "price=1"]),
             "coins takes item, not price",
         ),
-        (json!(["do", "7"]), "number 7"),
     ] {
         let wrong = server.call(json!({"steps": [["--version"], step]}));
         let said = text(&wrong);
@@ -730,27 +729,4 @@ fn a_batch_is_kept_whole_after_one_step_was_corrected() {
         steps.collect::<Vec<_>>(),
         ["> wait 1ms", "> wait 2ms", "> wait 3ms"]
     );
-}
-
-#[test]
-fn steps_sent_again_are_offered_under_a_number_that_works_at_once() {
-    let scratch = Scratch::new("offered");
-    let mut server = Server::start(&scratch);
-    let place = r#"<roblox version="4"><Item class="Folder" referent="A"><Properties><string name="Name">Coins</string></Properties></Item></roblox>"#;
-    fs::write(scratch.0.join("Shop.rbxlx"), place).unwrap();
-    let steps = json!([
-        ["--version"],
-        ["q", "Shop.rbxlx", "-n", "Coins", "-n", "a".repeat(100)],
-        ["wait", "1ms"],
-    ]);
-    let first = server.call(json!({"steps": steps}));
-    assert!(!first.to_string().contains("Next time"), "{first}");
-    let again = server.call(json!({"steps": steps}));
-    let shown = texts(&again);
-    let offer = r#"Steps 2-3 ran before. Next time: ["do","1"]"#;
-    assert!(shown.contains(&offer), "{again}");
-    let repeated = server.call(json!({"args": ["do", "1"]}));
-    assert_eq!(repeated["isError"], false, "{repeated}");
-    let said = texts(&repeated);
-    assert_eq!(said, [format!("{}\n{}", shown[1], shown[2])]);
 }

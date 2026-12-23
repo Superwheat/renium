@@ -1,6 +1,7 @@
 use std::ffi::OsString;
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::path::PathBuf;
+use std::sync::{LazyLock, Mutex, MutexGuard};
 
 use clap::{ArgAction, Args, CommandFactory, Parser, Subcommand};
 use serde::Deserialize;
@@ -26,9 +27,16 @@ use crate::cli::args::{
 use crate::daemon::transport::DEFAULT_DAEMON_CONTROL_PORT;
 use crate::project::config as project_config;
 use crate::project::workflows;
+use crate::system::LockRecover;
 
 fn run_limit_argument(value: &str) -> anyhow::Result<f64> {
     crate::studio::automation::run_limit(value.parse()?)
+}
+
+/// The commands, built once a process: that takes longer than a parse.
+pub(crate) fn commands() -> MutexGuard<'static, clap::Command> {
+    static COMMANDS: LazyLock<Mutex<clap::Command>> = LazyLock::new(|| Mutex::new(command()));
+    COMMANDS.lock_recover()
 }
 
 pub(crate) fn command() -> clap::Command {

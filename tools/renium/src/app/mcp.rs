@@ -833,7 +833,8 @@ impl Server {
                     None => vec![Line {
                         args: sent.args.clone(),
                         stdin: sent.stdin.clone(),
-                        answer: (!started.joined).then(|| checks::facts(&args, &answer.text)),
+                        answer: (keep.is_some() && !started.joined)
+                            .then(|| checks::facts(&args, &answer.text)),
                     }],
                 };
                 ran.extend(lines.into_iter().map(|line| Ran {
@@ -895,7 +896,6 @@ impl Server {
             }
             content.push(text_content(message));
         }
-        let offered = self.memory.offer(&as_sent, &opened, &cwd);
         if let Some(check) = keep.filter(|_| !failed) {
             let name = check.name.clone();
             let kept = replay::keep(check, ran, &opened, &cwd);
@@ -904,8 +904,6 @@ impl Server {
                 Ok(text) => text,
                 Err(error) => format!("{name} is not kept: {error:#}"),
             }));
-        } else {
-            content.extend(offered.map(text_content));
         }
         let worker_version = worker.as_ref().and_then(|w| w.version.clone());
         if let Some(worker) = worker {
@@ -973,7 +971,7 @@ impl Server {
             };
             if answer.failed {
                 refused.insert(index, answer.text);
-            } else if let Some(error) = self.asks_wrongly(step) {
+            } else if let Some(error) = replay::asks_wrongly(step) {
                 refused.insert(index, error);
             }
         }

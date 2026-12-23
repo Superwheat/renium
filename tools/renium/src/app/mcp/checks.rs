@@ -166,9 +166,6 @@ pub(super) fn read_names(words: &[String]) -> Result<Vec<(String, Values)>, Stri
             match (given_value(&word), asked.last_mut()) {
                 (Some(value), Some((_, values))) => values.push(value),
                 (Some(_), None) => return Err(format!("Name a check before {word}")),
-                (None, _) if word.bytes().all(|b| b.is_ascii_digit()) => {
-                    asked.push((word, Vec::new()));
-                }
                 (None, _) => asked.push((kept_name(&word)?, Vec::new())),
             }
         }
@@ -189,11 +186,6 @@ impl Line {
             stdin: self.stdin.as_deref().map(|text| filled(text, values)),
             answer: self.answer.clone(),
         }
-    }
-
-    pub(super) fn size(&self) -> usize {
-        let args = self.args.iter().map(|arg| arg.len() + 1).sum::<usize>();
-        args + self.stdin.as_ref().map_or(0, String::len)
     }
 
     pub(super) fn shown(&self) -> String {
@@ -661,12 +653,7 @@ mod tests {
             assert!(read_keep(text).is_err(), "{text}");
         }
         let value = |name: &str, value: &str| (name.to_owned(), value.to_owned());
-        let asked = read_names(&[
-            "Shop".into(),
-            "buy item=Dog".into(),
-            "price=5 0".into(),
-            "3".into(),
-        ]);
+        let asked = read_names(&["Shop".into(), "buy item=Dog".into(), "price=5 0".into()]);
         assert_eq!(
             asked.unwrap(),
             [
@@ -675,7 +662,6 @@ mod tests {
                     "buy".into(),
                     vec![value("item", "Dog"), value("price", "5 0")]
                 ),
-                ("3".into(), vec![]),
             ]
         );
         assert!(read_names(&["item=Dog".into()]).is_err());
