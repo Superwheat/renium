@@ -101,7 +101,8 @@ fn play_clients(bridge: &BridgeServer, edit: &str, player: Option<&str>) -> Resu
         let named = bridge
             .play_runtime_for_request(BridgeTarget::Client, Some(player), edit)
             .with_context(|| {
-                format!("No Play client matches player '{player}'; `rbx cs` lists them")
+                let known = bridge.play_runtimes(BridgeTarget::Client, Some(edit));
+                bridge.no_client(&known, Some(player))
             })?;
         clients.retain(|client| client["runtimeId"] == named);
     }
@@ -187,7 +188,7 @@ fn run_on_clients(
     let ok = answers.iter().all(Result::is_ok);
     if switches
         && ok
-        && clients.len() == bridge.play_runtime_count(BridgeTarget::Client, edit)
+        && clients.len() == bridge.play_runtimes(BridgeTarget::Client, Some(edit)).len()
         && let Some(Ok(answer)) = answers.first()
     {
         session(answer["configuration"].clone())?;

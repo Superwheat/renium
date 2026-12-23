@@ -21,16 +21,30 @@ local function rounded(number)
 	return math.round(number * 100) / 100
 end
 
-local function sortedPlayers()
-	local list = Players:GetPlayers()
+-- The players and their numbers, by number. Studio gives each player of a local
+-- test a number of its own, and others are numbered by name.
+local function numberedPlayers()
+	local list, numbers = Players:GetPlayers(), {}
 	table.sort(list, function(left, right)
 		return string.lower(left.Name) < string.lower(right.Name)
 	end)
-	return list
+	for index, player in list do
+		numbers[player] = if player.UserId < 0 then -player.UserId else index
+	end
+	table.sort(list, function(left, right)
+		return numbers[left] < numbers[right]
+	end)
+	return list, numbers
 end
 
-local function person(...)
-	local who = if select("#", ...) > 0 then (...) else Players.LocalPlayer or sortedPlayers()[1]
+-- The player `me` is: the client's own, and on the server the one named `mine`
+-- or the first.
+local function own(mine)
+	return if mine then Players:FindFirstChild(mine) else Players.LocalPlayer or numberedPlayers()[1]
+end
+
+local function person(mine, ...)
+	local who = if select("#", ...) > 0 then (...) else own(mine)
 	if typeof(who) ~= "Instance" then
 		error(`a player is needed, not {if who == nil then "nil" else `a {typeof(who)}`}`, 0)
 	end
@@ -99,9 +113,9 @@ end
 -- A chunk is handed a living character first. After that it gets what the
 -- player has, so one that kills the character sees it dead and the next one come.
 local BODY = { char = 1, hum = 2, root = 3 }
-local function bodyStep(part: number, met)
+local function bodyStep(part: number, met, mine)
 	return function(...)
-		local who = person(...)
+		local who = person(mine, ...)
 		if met[who] then
 			local model = if who:IsA("Player") then who.Character else who
 			local humanoid = model and model:FindFirstChildOfClass("Humanoid")
@@ -170,7 +184,7 @@ local function placeFor(where, root, height, bodies)
 end
 
 function steps.stand(who, where)
-	who = person(who)
+	who = person(nil, who)
 	local model, humanoid, root = living(who)
 	if humanoid.SeatPart then
 		humanoid.Sit = false
@@ -664,8 +678,7 @@ function steps.rec(...)
 	return nil
 end
 
-function steps.saved(...)
-	local who = person(...)
+function steps.saved(who)
 	if not onServer then
 		return "a client cannot read saves; ask the server: rbx l --server 'return saved(me)'"
 	end
@@ -757,7 +770,7 @@ end
 
 -- Gives the names in `wanted` that have no value yet, and first the ones that
 -- nothing here has, with `why` when that is known and whether that is `lasting`.
--- `load` is the chunk's `require`.
+-- `load` is the chunk's `require`, and `wanted.me` names the player `me` is.
 return function(load, wanted, ...)
 	local values, unnamed, met = table.pack(...), {}, {}
 	local modules, inWorld = nil, nil
@@ -768,20 +781,32 @@ return function(load, wanted, ...)
 		if values[index] ~= nil then
 			continue
 		end
-		local number = if name == "me" then 1 else tonumber(string.match(name, "^p([1-8])$"))
+		local number = tonumber(string.match(name, "^p([1-9]%d?)$"))
 		local ofClient = name == "PlayerGui" or name == "LocalPlayer"
-		if not inPlay and (number or ofClient or BODY[name] or steps[name]) and not (name == "change" or name == "till") then
+		if not inPlay and (name == "me" or number or ofClient or BODY[name] or steps[name]) and not (name == "change" or name == "till") then
 			missing(name, "works only in Play; `rbx play -s` starts it", true)
 			continue
-		elseif number then
+		elseif name == "me" or number then
 			local started = os.clock()
 			while #Players:GetPlayers() == 0 and os.clock() - started < SPAWN_SECONDS do
 				task.wait()
 			end
-			local present = sortedPlayers()
-			values[index] = if name == "me" and Players.LocalPlayer then Players.LocalPlayer else present[number]
+			if number == nil then
+				values[index] = own(wanted.me)
+				if values[index] == nil then
+					missing(name, if wanted.me then `is nil: {wanted.me} has left the game` else "is nil: no player has joined yet")
+				end
+				continue
+			end
+			local present, numbers = numberedPlayers()
+			for place, player in present do
+				if numbers[player] == number then
+					values[index] = player
+				end
+				present[place] = `{player.Name} (p{numbers[player]})`
+			end
 			if values[index] == nil then
-				missing(name, `is nil: this Play has {#present} players now`)
+				missing(name, `is nil: this Play has {if #present > 0 then table.concat(present, ", ") else "no player"} now`)
 			end
 			continue
 		elseif ofClient then
@@ -794,7 +819,12 @@ return function(load, wanted, ...)
 			end
 			continue
 		elseif BODY[name] or steps[name] then
-			values[index] = if BODY[name] then bodyStep(BODY[name], met) else steps[name]
+			values[index] = if BODY[name]
+				then bodyStep(BODY[name], met, wanted.me)
+				elseif name == "saved" then function(...)
+					return steps.saved(person(wanted.me, ...))
+				end
+				else steps[name]
 			continue
 		end
 		modules = modules or gameModules()

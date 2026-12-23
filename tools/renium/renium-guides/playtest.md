@@ -14,7 +14,7 @@ A Play test is yours to set up. Put the game in the state the check needs instea
 
 One-client checks (UI, HUD, menus, a single car) use ordinary Play: `rbx play -s`.
 `--players N` launches a separate local server plus N client windows, which costs memory and GPU the owner notices; use it only when a second player must act or see something, with the fewest that answer it (two, or one and a late joiner), and `rbx play -x` it as soon as that test ends (`play -r` restarts a session as it was started, clients included).
-`--players 1` requires explicit `--mode play` when a separate server and one client are needed.
+`-p 1` is ordinary Play; `-p 1 --mode play` starts a separate server with one client.
 
 ```powershell
 rbx status
@@ -46,7 +46,7 @@ With nothing running, `test --push` starts ordinary Play unless `-p N` is given,
 Use `--keep-open` to leave that session running. If Play is already running, `rbx test --until EXPR` reuses it and reports `alreadyRunning:true` and `stopped:false`. Use `--push` or `-r` only if the running session is yours.
 `rbx play -x` and `rbx play --stop-after` also collect console errors automatically before stopping (omitting them when there are none; `--errors` prints empty sections too).
 
-Joins and leaves in a running several-client test: `rbx play --add-players 1` adds a client (8 at most) and returns its name, `rbx play --leave -p 2` has the server kick client 2's player (`PlayerRemoving` fires) and closes its window. Ordinary Play has one player and takes neither: `rbx play -r -p 2` restarts it with two. A client window with a game view below 960x540 is enlarged once when it opens, without coming to the front.
+Joins and leaves in a running several-client test: `rbx play --add-players 1` adds a client (8 at most) and returns its name, `rbx play --leave -p 2` has the server kick client 2's player (`PlayerRemoving` fires) and closes its window. A player keeps the number for the whole session: `-p 3` and `p3` stay Player3 after Player2 has left, and a client added later gets a new one. Ordinary Play (also what `-p 1` starts) has one player and takes neither: `rbx play -r -p 2` restarts it with two. A client window with a game view below 960x540 is enlarged once when it opens, without coming to the front.
 Across such cycles the play server's `Stats.InstanceCount` grows by about 300 per cycle while `#game:GetDescendants()` and memory stay flat (measured over three cycles): those are engine-side objects outside the DataModel that Studio's test server keeps per client that ever connected, not a game leak. Judge leaks by DataModel counts and `rbx perf heap`, not by InstanceCount.
 
 `play -s`, `play -r` and `test` return when the players can be used, so no wait for the character, `leaderstats`, a tool or `PlayerGui` belongs after them: every client's character is alive and stands on something, and nothing new has appeared among its stats, attributes, tools and UI for 0.3 s.
@@ -67,7 +67,8 @@ A standalone `play -s` leaves the session running on a failed wait, even with `-
 `untilSeconds` is how long the condition took; `--console N` prints the last N server entries and, in ordinary Play, the client's after the result line, as `[level] message` under `server console:` / `client console:`: repeats fold into ` (xN)`, messages differing only in digits into ` (+N similar)`, a stack frame follows its error.
 
 `play -x` returns once every test DataModel is gone, so the game's `BindToClose` work and data saves have finished; client windows disappear a moment later. `play -s` can follow at once: after a stop, Studio's own Stop button or a test that ended by itself, the start goes out as soon as Studio takes it.
-`play -s` while a session runs starts nothing: the result says `alreadyRunning: true`, and its waits and results run in that session with whatever earlier calls left there (clones, changed values, `_G`); `play -r` starts fresh. With `-p N` it joins a session of N clients and refuses any other. A start Studio drops because the place is still opening is requested again.
+`play -s` while a session runs starts nothing: the result says `alreadyRunning: true`, and its waits and results run in that session with whatever earlier calls left there (clones, changed values, `_G`); `play -r` starts fresh. `startNote` names the scripts that changed after the session started and that it therefore runs in their old form. With `-p N` it joins a session of N clients and refuses any other.
+Several agents can work in one Play: their commands run between and beside the `wait` of another one. When another agent restarts or stops it, the next command of yours says when that was and by which command; what you had set up is gone then. A start Studio drops because the place is still opening is requested again.
 `status` and `cs` list `orphans`: test windows whose Edit window has exited, which can block the next multi-client start. `play -s` closes the ones of its own place first (`closedOrphans`); `play --kill-orphans` closes them all.
 
 `mode: "play"` means ordinary Play; several `ready` lines, or player names in `clients`, mean a server plus client windows are running. Stop only a session you started or were asked to stop. `play -s`, `status` and `cs` give each runtime's Studio `pid`. File edits during Play can wait for Edit mode; that alone is not a sync failure.

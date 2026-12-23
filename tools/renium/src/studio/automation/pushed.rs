@@ -86,10 +86,6 @@ impl PushedScripts {
         }
     }
 
-    pub(super) fn is_empty(&self) -> bool {
-        self.files.is_empty()
-    }
-
     fn trouble_in(&self, entry: &Value, side: usize) -> Option<Trouble> {
         let awaits = awaited_child(entry["message"].as_str()?);
         if awaits.is_none() && console_level(entry) != "error" {

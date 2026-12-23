@@ -384,10 +384,19 @@ assert(found == shop and builtin == print, "a module comes by its name and a nam
 local notes, third, shoop, menu, lighting, gui, own = get({ "p3", "Shop", "MenuController", "Lighting", "PlayerGui", "LocalPlayer" })
 assert(third == nil and shoop == nil and menu == nil and gui == nil and own == nil, "a name that nothing has is nil")
 assert(lighting == world.Lighting and #notes == 5, "a service comes by its name")
-equal(whyOf(notes, "p3").why, "is nil: this Play has 2 players now", "a missing player")
+equal(whyOf(notes, "p3").why, "is nil: this Play has Player1 (p1), Player2 (p2) now", "a missing player")
 assert(whyOf(notes, "p3").lasting == nil and whyOf(notes, "PlayerGui").lasting, "a player may still come")
 has(whyOf(notes, "PlayerGui").why, "use me.PlayerGui", "what only a client has")
 assert(whyOf(notes, "Shop").why == nil and whyOf(notes, "MenuController").why == nil, "Renium looks these up in the place")
+local tenth = join("Player10", -10)
+second.Parent = nil
+notes, me, p2, third = get({ "me", "p2", "p10", me = "Player10" })
+assert(me == tenth and p2 == nil and third == tenth, "a player keeps his number when another one leaves")
+has(whyOf(notes, "p2").why, "Player1 (p1), Player10 (p10)", "a player who has left")
+equal(select(2, get({ "char", me = "Player10" }))(), tenth.Character, "the character of the chosen me")
+has(whyOf((get({ "me", me = "Player2" })), "me").why, "Player2 has left the game", "a chosen me who has left")
+tenth.Parent = nil
+second.Parent = world.Players
 local packages = new("Folder", world.ReplicatedStorage, { Name = "Packages" })
 new("ModuleScript", packages, { Name = "Signal", loaded = function() return "the linked one" end })
 new("ModuleScript", new("Folder", new("Folder", packages, { Name = "_Index" }), { Name = "signal@2.0.3" }), { Name = "Signal" })

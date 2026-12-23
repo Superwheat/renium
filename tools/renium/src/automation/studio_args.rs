@@ -195,7 +195,7 @@ pub(super) fn play(operation: u16, parameters: &Value) -> Result<StartStopPlayAr
         bridge: bridge(object)?,
         start: operation == op::PLAY_START && add_players.is_none() && !leave && !probe,
         stop: operation == op::PLAY_STOP,
-        restart: operation == op::PLAY_START && boolean(object, "restart")?,
+        restart: boolean(object, "restart")?,
         players: optional_number(object, "players")?,
         add_players,
         leave,

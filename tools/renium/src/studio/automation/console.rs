@@ -574,29 +574,19 @@ fn fetch_single_console(
 
 fn get_all_console_outputs(args: &PluginConsoleOutputArgs, bridge: &BridgeServer) -> Result<Value> {
     let server = fetch_single_console(args, bridge, BridgeTarget::Server, None)?;
-    let client_count = match crate::studio::bridge::request_edit_runtime() {
-        Some(owner) => bridge.play_runtime_count(BridgeTarget::Client, &owner),
-        None => bridge
-            .list_bridge_clients()
-            .into_iter()
-            .filter(|entry| entry.get("role").and_then(Value::as_str) == Some("play-client"))
-            .count(),
-    };
-    let mut clients = Vec::with_capacity(client_count);
-    for index in 1..=client_count {
-        let selector = index.to_string();
-        let entry = match fetch_single_console(args, bridge, BridgeTarget::Client, Some(&selector))
-        {
-            Ok(mut console) => {
-                if let Some(map) = console.as_object_mut() {
-                    map.insert("player".into(), json!(index));
-                }
-                console
-            }
-            Err(error) => json!({ "player": index, "error": format!("{error:#}") }),
-        };
-        clients.push(entry);
-    }
+    let owner = crate::studio::bridge::request_edit_runtime();
+    let clients = bridge.play_runtimes(BridgeTarget::Client, owner.as_deref());
+    let clients = clients
+        .iter()
+        .map(|client| {
+            let selector = client.number.to_string();
+            let console = fetch_single_console(args, bridge, BridgeTarget::Client, Some(&selector));
+            let mut entry =
+                console.unwrap_or_else(|error| json!({ "error": format!("{error:#}") }));
+            entry["player"] = json!(client.number);
+            entry
+        })
+        .collect::<Vec<_>>();
     Ok(json!({
         "ok": true,
         "server": server,

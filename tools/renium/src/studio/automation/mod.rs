@@ -26,7 +26,7 @@ use crate::daemon::{daemon_control_request, try_daemon_control_request};
 use crate::snapshot::import::parse_services;
 use crate::studio::bridge::{
     BRIDGE_ROLE_EDIT, BRIDGE_ROLE_PLAY_CLIENT, BRIDGE_ROLE_PLAY_SERVER, BridgeServer, BridgeTarget,
-    is_response_timeout, request_edit_runtime,
+    RuntimeGateGuard, is_response_timeout, request_edit_runtime,
 };
 use crate::studio::input as input_inject;
 use crate::system::captures;
@@ -54,6 +54,7 @@ pub(crate) mod render_quality;
 pub(crate) mod result_text;
 #[cfg(windows)]
 pub(crate) mod saves;
+pub(crate) mod sessions;
 mod start_memory;
 pub(crate) mod studio_login;
 pub(crate) mod test_processes;
@@ -563,7 +564,7 @@ fn call_execute_luau(
     response_padding: f64,
 ) -> Result<Value> {
     let mut request = luau_request(code, chunk_name, target, timeout)?;
-    play_names::add_play_names(&mut request, bridge);
+    play_names::add_play_names(&mut request, bridge, target, player);
     bridge.call_for_selector_with_timeout(
         "executeLuau",
         request,
@@ -867,7 +868,7 @@ pub(crate) fn execute_luau_result(args: ExecuteLuauArgs, bridge: &BridgeServer) 
         let file = args.file.as_deref().and_then(Path::file_name);
         request["file"] = json!(file.map(|name| name.to_string_lossy()));
     }
-    play_names::add_play_names(&mut request, bridge);
+    play_names::add_play_names(&mut request, bridge, target, player);
     let kept = request.get("keepAliveSeconds").is_some();
     let mut result = bridge.call_for_selector_with_timeout(
         "executeLuau",
@@ -1131,35 +1132,24 @@ pub(crate) fn package_action_command(
 /// Waits for the client `player` names while one may still join. Without a Play
 /// session, or when every client there is known and none is it, says so at once.
 fn wait_for_player_bridge(bridge: &BridgeServer, player: &str, wait_seconds: f64) -> Result<()> {
-    let joins =
-        |seconds: f64| bridge.wait_for_ready_player(player, Duration::from_secs_f64(seconds));
-    if joins(0.0) {
-        return Ok(());
+    let deadline = Instant::now() + Duration::from_secs_f64(wait_seconds.max(1.0));
+    loop {
+        let clients = bridge.play_runtimes(BridgeTarget::Client, None);
+        if BridgeServer::pick_client(&clients, Some(player)).is_some() {
+            return Ok(());
+        }
+        if clients.is_empty()
+            && bridge
+                .play_runtime_for_selector(BridgeTarget::Server, None)
+                .is_none()
+        {
+            bail!("No Play session is running; `rbx play -s` starts one");
+        }
+        if !BridgeServer::client_may_join(&clients) || Instant::now() >= deadline {
+            bail!(bridge.no_client(&clients, Some(player)));
+        }
+        thread::sleep(PLAY_POLL);
     }
-    let clients = bridge.play_clients();
-    if clients.is_empty()
-        && bridge
-            .play_runtime_for_selector(BridgeTarget::Server, None)
-            .is_none()
-    {
-        bail!("No Play session is running; `rbx play -s` starts one");
-    }
-    let is_number = BridgeServer::client_number(Some(player)).is_some();
-    let known =
-        !clients.is_empty() && (is_number || clients.iter().all(|(name, _)| !name.is_empty()));
-    if !known && joins(wait_seconds.max(1.0)) {
-        return Ok(());
-    }
-    let clients = bridge.play_clients();
-    let named = clients.iter().zip(1..);
-    let named = named.map(|((name, _), number)| format!("{name} (-p {number})"));
-    let has = match clients.is_empty() {
-        true => "no client yet".to_string(),
-        false => named.collect::<Vec<_>>().join(", "),
-    };
-    bail!(
-        "No client of this Play is {player}; it has {has}. `rbx play --add-players 1` adds one more"
-    )
 }
 
 #[derive(Default, serde::Deserialize)]
@@ -1676,14 +1666,17 @@ fn run_checks(args: &StartStopPlayArgs, result: &mut Value, has_client: bool, se
 /// `screen`: the menu or cover between the first one and the game, or a hidden
 /// HUD. Another player's line says so when his differs.
 fn describe_players(result: &mut Value, args: &StartStopPlayArgs) {
-    let players = result["clients"]
-        .as_array()
-        .into_iter()
-        .flatten()
+    let clients = result["clients"].as_array().into_iter().flatten();
+    let mut players = clients
         .filter(|client| client["role"] == BRIDGE_ROLE_PLAY_CLIENT)
-        .count();
+        .map(|client| client["playerName"].as_str().unwrap_or("1").to_string())
+        .collect::<Vec<_>>();
+    players.sort();
+    if players.is_empty() {
+        players.push("1".to_string());
+    }
     let mut lines = Vec::new();
-    for player in 1..=players.max(1) {
+    for (index, player) in players.iter().enumerate() {
         let listing = daemon_control_request(
             op::UI,
             None,
@@ -1698,12 +1691,12 @@ fn describe_players(result: &mut Value, args: &StartStopPlayArgs) {
             false,
         );
         let mut listing = listing.unwrap_or_else(
-            |error| json!({ "player": format!("client {player} does not answer: {error:#}") }),
+            |error| json!({ "player": format!("{player} does not answer: {error:#}") }),
         );
         let screen = listing["screen"].take();
-        if player == 1 && result["screen"].is_null() && screen.is_string() {
+        if index == 0 && result["screen"].is_null() && screen.is_string() {
             result["screen"] = screen;
-        } else if player > 1
+        } else if index > 0
             && screen != result["screen"]
             && let (Some(line), Some(screen)) = (listing["player"].as_str(), screen.as_str())
         {
@@ -2971,11 +2964,6 @@ fn validate_play_args(args: &StartStopPlayArgs) -> Result<()> {
     if args.players.is_some() && mode != "play" {
         bail!("--players can only be used with --mode play");
     }
-    if args.players == Some(1) && !args.leave && args.mode.is_none() {
-        bail!(
-            "--players 1 launches a separate local server plus one client window; a one-client check is ordinary Play: rbx play -s. If the test really needs a separate server with one client, pass --mode play as well"
-        );
-    }
     if (args.add_players.is_some() || args.leave) && (args.start || args.stop) {
         bail!("--add-players and --leave change a running test; drop --start and --stop");
     }
@@ -2987,12 +2975,8 @@ fn validate_play_args(args: &StartStopPlayArgs) -> Result<()> {
             bail!("--add-players takes 1 through 8; Studio runs at most 8 clients");
         }
     }
-    if args.leave {
-        match args.players {
-            None => bail!("Name the client to remove: rbx play --leave -p N (rbx cs lists them)"),
-            Some(0) => bail!("Client indexes start at 1: rbx play --leave -p 1"),
-            Some(_) => {}
-        }
+    if args.leave && args.players.is_none() {
+        bail!("Name the client to remove: rbx play --leave -p N (rbx cs lists them)");
     }
     if args.errors && !args.stop && !args.stop_after {
         bail!("--errors reads console errors before stopping Play; pass -x/--stop or --stop-after");
@@ -3037,9 +3021,15 @@ fn play_result(
     wait: PollWait<'_>,
 ) -> Result<Value> {
     validate_play_args(&args)?;
-    let mode = args.mode.as_deref().unwrap_or("play");
     if args.stop {
-        return stop_studio_play_with_bridge_result(bridge, args.owned_launch.as_deref(), wait);
+        let stopped =
+            stop_studio_play_with_bridge_result(bridge, args.owned_launch.as_deref(), wait)?;
+        if stopped["action"] == "stop"
+            && let Ok(edit) = bridge.runtime_pin_for_selector(BridgeTarget::Edit, None)
+        {
+            sessions::ended(&edit.runtime_id, args.restart);
+        }
+        return Ok(stopped);
     }
     if args.restart {
         return restart_play_result(args, bridge, wait);
@@ -3051,17 +3041,13 @@ fn play_result(
         return leave_test_result(bridge, index, args.bridge.wait_seconds);
     }
     if args.start || args.players.is_some() {
-        let plan = match args.players {
-            Some(players) => PlayLaunchPlan::Multi(players),
-            None if matches!(mode, "run" | "server") => PlayLaunchPlan::Run,
-            None => PlayLaunchPlan::Play,
-        };
+        let plan = asked_plan(&args).unwrap_or(PlayLaunchPlan::Play);
         let saves = Saves {
             mode: args.saves.unwrap_or(SavesMode::Real),
             block_http: args.block_http,
         };
         let device = device::launch_request(&args);
-        return start_play_with_retries(bridge, plan, saves, args.no_ready, device.as_ref(), wait);
+        return start_play_with_retries(bridge, plan, saves, &args, device.as_ref(), wait);
     }
     let edit_runtime_id = bridge
         .runtime_pin_for_selector(BridgeTarget::Edit, None)?
@@ -3070,7 +3056,7 @@ fn play_result(
     let running = state.is_running();
     let mut status = state.into_status(bridge);
     status["running"] = json!(running);
-    status["outdated"] = json!(launch_is_outdated(&edit_runtime_id));
+    status["outdated"] = json!(sessions::is_outdated(&edit_runtime_id));
     Ok(status)
 }
 
@@ -3143,17 +3129,12 @@ fn add_test_players_result(bridge: &BridgeServer, count: u32, wait: PollWait<'_>
     #[cfg(windows)]
     let _child_guard = watch.protect_children();
     let before = runtime_ids(&session_play_clients(bridge, &server));
-    let requested = bridge.call_for_runtime_with_timeout(
-        "startStopPlay",
-        json!({ "addPlayers": count }),
-        BridgeTarget::Server,
+    ask_test_server(
+        bridge,
         &server,
-        None,
+        json!({ "addPlayers": count }),
+        "addPlayers",
     )?;
-    ensure_plugin_api_ok(&requested)?;
-    if requested["action"] != "addPlayers" {
-        bail!(OLDER_PLUGIN);
-    }
     let started = Instant::now();
     let mut last_progress = started;
     let mut last_seen = 0;
@@ -3209,13 +3190,42 @@ fn add_test_players_result(bridge: &BridgeServer, count: u32, wait: PollWait<'_>
             let players = server_player_names(bridge, &server).unwrap_or_default();
             let expected = before.len() + count as usize;
             bail!(
-                "Studio accepted --add-players {count}. {}/{} new clients connected in {}s. Server players: {players:?}. Check joins with rbx wait --server '#game.Players:GetPlayers() >= {expected}' before adding any more.",
+                "--add-players {count} was sent to Studio. {}/{} new clients connected in {}s. Server players: {players:?}. Check joins with rbx wait --server '#game.Players:GetPlayers() >= {expected}' before adding any more.",
                 names.len(),
                 count,
                 started.elapsed().as_secs()
             );
         }
         wait(PLAY_POLL);
+    }
+}
+
+/// Asks the server of a test to add or kick players. One too busy to answer
+/// in time does it later all the same, which the caller goes on to watch for;
+/// its answer is null.
+fn ask_test_server(
+    bridge: &BridgeServer,
+    server: &str,
+    request: Value,
+    action: &str,
+) -> Result<Value> {
+    let answer = bridge.call_for_runtime_with_timeout(
+        "startStopPlay",
+        request,
+        BridgeTarget::Server,
+        server,
+        Some(LEAVE_TIMEOUT),
+    );
+    match answer {
+        Err(error) if is_response_timeout(&error) => Ok(Value::Null),
+        answer => {
+            let answer = answer?;
+            ensure_plugin_api_ok(&answer)?;
+            if answer["action"] != action {
+                bail!(OLDER_PLUGIN);
+            }
+            Ok(answer)
+        }
     }
 }
 
@@ -3228,9 +3238,7 @@ fn leave_test_result(bridge: &BridgeServer, index: u32, wait_seconds: f64) -> Re
         );
     }
     let selector = index.to_string();
-    if !bridge.wait_for_ready_player(&selector, Duration::from_secs_f64(wait_seconds.max(1.0))) {
-        bail!("No play client {index} is connected; rbx cs lists the clients of the running test");
-    }
+    wait_for_player_bridge(bridge, &selector, wait_seconds)?;
     let runtime_id = bridge
         .runtime_pin_for_selector(BridgeTarget::Client, Some(&selector))?
         .runtime_id;
@@ -3244,18 +3252,9 @@ fn leave_test_result(bridge: &BridgeServer, index: u32, wait_seconds: f64) -> Re
     let player = client_player_name(bridge, &runtime_id).with_context(|| {
         format!("Client {index} has not reported its player name yet; retry in a moment")
     })?;
-    let kick = bridge.call_for_runtime_with_timeout(
-        "startStopPlay",
-        json!({ "kickPlayer": player, "reason": "rbx play --leave" }),
-        BridgeTarget::Server,
-        &server,
-        Some(Duration::from_secs(2)),
-    )?;
-    ensure_plugin_api_ok(&kick)?;
-    if kick["action"] != "kick" {
-        bail!(OLDER_PLUGIN);
-    }
-    let kicked = kick["kicked"].as_bool() == Some(true);
+    let request = json!({ "kickPlayer": player, "reason": "rbx play --leave" });
+    let kick = ask_test_server(bridge, &server, request, "kick")?;
+    let kicked = kick.is_null() || kick["kicked"] == true;
     let leave_requested = bridge
         .call_for_runtime_with_timeout(
             "startStopPlay",
@@ -3349,13 +3348,17 @@ fn wait_for_server_to_drop(
 ) -> Result<Vec<String>> {
     let deadline = Instant::now() + LEAVE_TIMEOUT;
     loop {
-        let names = server_player_names(bridge, server)?;
-        if !names.iter().any(|name| name == player) {
-            return Ok(names);
-        }
+        let state = match server_player_names(bridge, server) {
+            Ok(names) if !names.iter().any(|name| name == player) => return Ok(names),
+            Ok(_) => "is still in the server's Players",
+            Err(error) if is_response_timeout(&error) => {
+                "may still go: the Play server does not answer"
+            }
+            Err(error) => return Err(error),
+        };
         if Instant::now() >= deadline {
             bail!(
-                "{player} is still in the server's Players {} s after the kick; end the test with rbx play -x",
+                "{player} was kicked and {state} after {} s. `rbx cs` lists the clients that are left; `rbx play -x` ends the test",
                 LEAVE_TIMEOUT.as_secs()
             );
         }
@@ -3834,54 +3837,6 @@ struct Saves {
     block_http: bool,
 }
 
-struct RememberedLaunch {
-    plan: PlayLaunchPlan,
-    saves: Saves,
-    outdated: bool,
-}
-
-static LAUNCHED_PLANS: std::sync::LazyLock<
-    std::sync::Mutex<std::collections::HashMap<String, RememberedLaunch>>,
-> = std::sync::LazyLock::new(Default::default);
-
-fn remember_launch(edit_runtime_id: &str, plan: PlayLaunchPlan, mut saves: Saves) {
-    use crate::system::LockRecover;
-    if saves.mode == SavesMode::Fresh {
-        saves.mode = SavesMode::Copy;
-    }
-    LAUNCHED_PLANS.lock_recover().insert(
-        edit_runtime_id.to_string(),
-        RememberedLaunch {
-            plan,
-            saves,
-            outdated: false,
-        },
-    );
-}
-
-/// The place changed, so a session of this window plays what it was before.
-pub(crate) fn outdate_launch(edit_runtime_id: &str) {
-    use crate::system::LockRecover;
-    if let Some(launch) = LAUNCHED_PLANS.lock_recover().get_mut(edit_runtime_id) {
-        launch.outdated = true;
-    }
-}
-
-fn launch_is_outdated(edit_runtime_id: &str) -> bool {
-    use crate::system::LockRecover;
-    let launches = LAUNCHED_PLANS.lock_recover();
-    launches
-        .get(edit_runtime_id)
-        .is_none_or(|launch| launch.outdated)
-}
-
-fn remembered_launch(edit_runtime_id: &str) -> Option<(PlayLaunchPlan, Saves)> {
-    use crate::system::LockRecover;
-    let launches = LAUNCHED_PLANS.lock_recover();
-    let launch = launches.get(edit_runtime_id)?;
-    Some((launch.plan, launch.saves))
-}
-
 /// Starts a test in the Edit window the request selected. That window is
 /// resolved once, before the first wait; everything after it addresses the
 /// window by that runtime id.
@@ -3889,7 +3844,7 @@ fn start_play_with_retries(
     bridge: &BridgeServer,
     plan: PlayLaunchPlan,
     saves: Saves,
-    no_ready: bool,
+    args: &StartStopPlayArgs,
     device: Option<&Value>,
     wait: PollWait<'_>,
 ) -> Result<Value> {
@@ -3908,10 +3863,14 @@ fn start_play_with_retries(
     let mut attempts = 0;
     loop {
         attempts += 1;
-        let outcome = new_play_launch(bridge, plan.label(), &edit_runtime_id)
-            .and_then(|launch| start_attempt(bridge, &launch, plan, saves, device, wait))?;
+        let outcome =
+            new_play_launch(bridge, plan.label(), &edit_runtime_id).and_then(|launch| {
+                start_attempt(bridge, &launch, plan, args.players, saves, device, wait)
+            })?;
         let mut result = match outcome {
-            AttemptOutcome::AlreadyRunning(existing) => already_running_result(existing),
+            AttemptOutcome::AlreadyRunning(existing) => {
+                already_running_result(existing, &edit_runtime_id)
+            }
             AttemptOutcome::Started {
                 mut result,
                 requested,
@@ -3952,7 +3911,14 @@ fn start_play_with_retries(
         if !orphan_errors.is_empty() {
             result["orphanErrors"] = json!(orphan_errors);
         }
-        attach_play_readiness(bridge, &edit_runtime_id, plan, no_ready, wait, &mut result);
+        attach_play_readiness(
+            bridge,
+            &edit_runtime_id,
+            plan,
+            args.no_ready,
+            wait,
+            &mut result,
+        );
         return Ok(result);
     }
 }
@@ -3963,15 +3929,17 @@ const ALREADY_RUNNING_NOTE: &str =
 /// The answer of a start that found a session running: the controller's
 /// status, marked so the caller does not take what follows for a fresh
 /// session.
-fn already_running_result(mut status: Value) -> Value {
+fn already_running_result(mut status: Value, edit_runtime_id: &str) -> Value {
+    let mut notes = sessions::news(edit_runtime_id);
+    notes.insert(0, ALREADY_RUNNING_NOTE.to_string());
     status["alreadyRunning"] = json!(true);
-    status["startNote"] = json!(ALREADY_RUNNING_NOTE);
+    status["startNote"] = json!(notes.join(". "));
     status
 }
 
 /// Refuses a start with `-p N` while a session with other players runs.
-fn ensure_same_players(running: &Value, plan: PlayLaunchPlan) -> Result<()> {
-    let Some(players) = plan.players() else {
+fn ensure_same_players(running: &Value, players: Option<u32>) -> Result<()> {
+    let Some(players) = players else {
         return Ok(());
     };
     let clients = running["clients"].as_array().into_iter().flatten();
@@ -3979,7 +3947,7 @@ fn ensure_same_players(running: &Value, plan: PlayLaunchPlan) -> Result<()> {
         .filter(|client| client["role"] == BRIDGE_ROLE_PLAY_CLIENT)
         .count() as u32;
     let several = running["mode"] == "multi";
-    if several && clients == players {
+    if (several || players == 1) && clients == players {
         return Ok(());
     }
     let more = if several && clients < players {
@@ -4002,13 +3970,14 @@ fn start_attempt(
     bridge: &BridgeServer,
     launch: &TestLaunch,
     plan: PlayLaunchPlan,
+    players: Option<u32>,
     saves: Saves,
     device: Option<&Value>,
     wait: PollWait<'_>,
 ) -> Result<AttemptOutcome> {
     let waited = Instant::now();
     if let Some(mut running) = wait_for_studio_play_ready(bridge, &launch.edit_runtime_id, wait)? {
-        ensure_same_players(&running, plan)?;
+        ensure_same_players(&running, players)?;
         #[cfg(windows)]
         saves::ensure_running(bridge, &launch.edit_runtime_id, saves.mode)?;
         if let Some(device) = device {
@@ -4056,7 +4025,7 @@ fn start_attempt(
     let launched = hold.confirm().and(launched);
     match launched {
         Ok(LaunchOutcome::Started(mut result)) => {
-            remember_launch(&launch.edit_runtime_id, plan, saves);
+            sessions::began(&launch.edit_runtime_id, plan, saves);
             #[cfg(windows)]
             if preparing >= 500 {
                 result["waitedForSavesMs"] = json!(preparing);
@@ -4077,7 +4046,7 @@ fn start_attempt(
                 let state = PlayState::read(bridge, &launch.edit_runtime_id)?;
                 if state.is_running() {
                     let running = state.into_status(bridge);
-                    ensure_same_players(&running, plan)?;
+                    ensure_same_players(&running, players)?;
                     #[cfg(windows)]
                     saves::ensure_running(bridge, &launch.edit_runtime_id, saves.mode)?;
                     return Ok(AttemptOutcome::AlreadyRunning(running));
@@ -4107,7 +4076,7 @@ pub(crate) fn start_fixture_launch(
         mode: SavesMode::Real,
         block_http: false,
     };
-    match start_attempt(bridge, launch, PlayLaunchPlan::Run, saves, None, wait)? {
+    match start_attempt(bridge, launch, PlayLaunchPlan::Run, None, saves, None, wait)? {
         AttemptOutcome::Started { result, .. } => Ok(result),
         AttemptOutcome::AlreadyRunning(status) => bail!("a session already runs: {status}"),
         AttemptOutcome::Ignored { reason, .. } => bail!("{reason}"),
@@ -4348,20 +4317,22 @@ fn running_session_plan(
 const RESTART_OUTSIDE_RENIUM: &str = "The running session was not started by Renium, so its mode and player count are unknown; it restarted as ordinary Play (add -p N or --mode to choose)";
 const RESTART_NOTHING_KNOWN: &str = "No session was running and none started by this Renium daemon is known for this Edit window; it started ordinary Play (add -p N, --mode or --saves to choose)";
 
+/// The session a start names itself. One player is ordinary Play; `--mode
+/// play` beside it asks for a server of its own.
+fn asked_plan(args: &StartStopPlayArgs) -> Option<PlayLaunchPlan> {
+    match (args.players, args.mode.as_deref()) {
+        (Some(1), None) | (None, Some("play")) => Some(PlayLaunchPlan::Play),
+        (Some(players), _) => Some(PlayLaunchPlan::Multi(players)),
+        (None, mode) => mode.map(|_| PlayLaunchPlan::Run),
+    }
+}
+
 fn restart_plan(
     args: &StartStopPlayArgs,
     previous: Option<PlayLaunchPlan>,
     running: bool,
 ) -> (PlayLaunchPlan, Option<&'static str>) {
-    if let Some(players) = args.players {
-        return (PlayLaunchPlan::Multi(players), None);
-    }
-    if let Some(mode) = args.mode.as_deref() {
-        let plan = if matches!(mode, "run" | "server") {
-            PlayLaunchPlan::Run
-        } else {
-            PlayLaunchPlan::Play
-        };
+    if let Some(plan) = asked_plan(args) {
         return (plan, None);
     }
     match previous {
@@ -4390,7 +4361,7 @@ fn restart_play_result(
         .runtime_id;
     let state = PlayState::read(bridge, &edit_runtime_id)?;
     let running = state.is_running();
-    let remembered = remembered_launch(&edit_runtime_id);
+    let remembered = sessions::launched_as(&edit_runtime_id);
     let remembered_plan = remembered.map(|(plan, _)| plan);
     let previous = if running {
         running_session_plan(&state.status, &state.running, remembered_plan)
@@ -4425,8 +4396,7 @@ fn restart_play_result(
             .filter(|device| device.is_object())
             .cloned()
     });
-    let mut result =
-        start_play_with_retries(bridge, plan, saves, args.no_ready, device.as_ref(), wait)?;
+    let mut result = start_play_with_retries(bridge, plan, saves, &args, device.as_ref(), wait)?;
     result["restarted"] = json!(restarted);
     if let Some(note) = note {
         result["restartNote"] = json!(note);
@@ -5516,11 +5486,8 @@ pub(crate) fn wait_until_result(args: &WaitUntilArgs, bridge: &BridgeServer) -> 
     };
     let mut first = true;
     let mut watch = pushed::Watch::default();
-    let slice_limit = if args.pushed.is_empty() {
-        WAIT_PROBE_SLICE_SECONDS
-    } else {
-        1.0
-    };
+    let play = bridge.play_runtime_for_selector(target, player);
+    let lane = play.map(|runtime| format!("{runtime}/wait"));
     let mut near_module = None;
     let read_result = |body: &str| {
         let code = format!("return pcall(function()\n{body}\nend)");
@@ -5543,41 +5510,53 @@ pub(crate) fn wait_until_result(args: &WaitUntilArgs, bridge: &BridgeServer) -> 
         Err(said.map_or(error.clone(), |said| format!("{error}; {said}")))
     };
     loop {
+        let turn = lane.as_deref().map(|lane| wait_turn(bridge, lane, started));
+        let turn = turn.transpose()?;
         // What a script did before it ended gets one more check.
         let ended = watch.ended();
         let slice = if ended {
             0.0
         } else {
-            // What never comes shows in the first second.
-            let limit = if elapsed() < 1.0 { 1.0 } else { slice_limit };
-            (polled - elapsed()).clamp(0.0, limit)
+            (polled - elapsed()).clamp(0.0, WAIT_PROBE_SLICE_SECONDS)
         };
-        let mut seen = Value::Null;
-        let mut outcome = if on_screen {
+        let probed = if on_screen {
             let request = json!({ "wait": args.condition, "seconds": slice, "first": first });
-            seen = read_screen(bridge, player, request)?;
-            if std::mem::take(&mut first)
-                && let Some(name) = seen["unrooted"]["name"].as_str()
-            {
-                let member = seen["unrooted"]["member"].as_str();
-                let place = play_names::find_modules(bridge, name, member).unwrap_or_default();
-                if let Some(run_with) = move_to_module(args, name, &place) {
-                    return Ok(json!({ "runWith": run_with }));
-                }
-                near_module = play_names::near_module(name, &place);
-                continue;
-            }
-            LuauTaskOutcome {
-                success: seen["met"] == true,
-                detail: seen["state"].take(),
-                results: Vec::new(),
-                unnamed: Vec::new(),
-            }
+            read_screen(bridge, player, request).map(|mut seen| {
+                let outcome = LuauTaskOutcome {
+                    success: seen["met"] == true,
+                    detail: seen["state"].take(),
+                    results: Vec::new(),
+                    unnamed: Vec::new(),
+                };
+                (outcome, seen)
+            })
         } else {
             let code = wait_probe_code(&body, in_probe, slice, interval, args.strict);
             let limit = wait_probe_run_limit(slice, timeout - elapsed(), in_probe.is_some());
-            run_luau_task(bridge, target, player, &code, limit)?
+            run_luau_task(bridge, target, player, &code, limit)
+                .map(|outcome| (outcome, Value::Null))
         };
+        drop(turn);
+        let (mut outcome, mut seen) = match probed {
+            Err(error) if lane.is_some() && is_response_timeout(&error) => {
+                if elapsed() < timeout {
+                    continue;
+                }
+                return Ok(unanswered_wait_result(args, elapsed(), &error));
+            }
+            probed => probed?,
+        };
+        if std::mem::take(&mut first)
+            && let Some(name) = seen["unrooted"]["name"].as_str()
+        {
+            let member = seen["unrooted"]["member"].as_str();
+            let place = play_names::find_modules(bridge, name, member).unwrap_or_default();
+            if let Some(run_with) = move_to_module(args, name, &place) {
+                return Ok(json!({ "runWith": run_with }));
+            }
+            near_module = play_names::near_module(name, &place);
+            continue;
+        }
         let waited = elapsed();
         if outcome.success {
             let screen = settles.then(|| read_screen(bridge, player, json!({ "settle": true })));
@@ -5964,6 +5943,33 @@ fn wait_probe_run_limit(slice: f64, remaining: f64, has_result: bool) -> f64 {
     }
 }
 
+/// Takes the turn of one check among the waits of a Play runtime, after a
+/// pause that lets another wait have it first.
+fn wait_turn<'a>(
+    bridge: &'a BridgeServer,
+    lane: &str,
+    started: Instant,
+) -> Result<Option<RuntimeGateGuard<'a>>> {
+    if started.elapsed() > WAIT_TURN_PAUSE {
+        thread::sleep(WAIT_TURN_PAUSE);
+    }
+    let lease = bridge.active_request_lease();
+    bridge.acquire_runtime_gate_within(lane, "wait", lease.as_deref(), None)
+}
+
+/// The answer a wait gives when its time ended on a Play runtime that does
+/// not answer.
+fn unanswered_wait_result(args: &WaitUntilArgs, elapsed: f64, error: &anyhow::Error) -> Value {
+    json!({
+        "ok": false,
+        "action": "wait",
+        "condition": args.condition,
+        "timedOut": true,
+        "elapsedSeconds": elapsed,
+        "error": format!("Timed out after {}s: {error}", args.timeout),
+    })
+}
+
 /// The answer a wait gives when its condition never held within `timeout`,
 /// with what a look at it found in `why`.
 fn wait_timed_out_result(
@@ -5992,9 +5998,12 @@ fn wait_timed_out_result(
     })
 }
 
-/// A wait polls its condition in short runs so a `rbx play -x` issued
-/// meanwhile reaches the runtime between them instead of after the timeout.
-const WAIT_PROBE_SLICE_SECONDS: f64 = 5.0;
+/// A wait polls its condition in short runs. In Play the waits of a runtime
+/// take turns, one run each, so they keep one of its two connections busy and
+/// leave the other to every other command.
+const WAIT_PROBE_SLICE_SECONDS: f64 = 1.0;
+/// How long a wait leaves its place to another one between two runs.
+const WAIT_TURN_PAUSE: Duration = Duration::from_millis(5);
 /// How long a check that yields may go on past the end of its slice.
 const WAIT_PROBE_OVERRUN_SECONDS: f64 = 4.0;
 /// How long a chunk that names `me` waits for the first player to join.
@@ -7448,6 +7457,20 @@ mod play_state_tests {
         use PlayLaunchPlan::{Multi, Play, Run};
         assert_eq!(restart_plan(&args, Some(Run), false).0, Play);
         assert_eq!(restart_plan(&args, Some(Multi(2)), false).0, Multi(2));
+        for (typed, plan) in [
+            (&["play", "-s", "-p", "1"][..], Some(Play)),
+            (&["play", "-s", "-p", "1", "--mode", "play"], Some(Multi(1))),
+            (&["play", "-s", "-p", "2"], Some(Multi(2))),
+            (&["play", "-s", "--mode", "run"], Some(Run)),
+            (&["play", "-s"], None),
+        ] {
+            let args = StartStopPlayArgs::try_parse_from(typed).unwrap();
+            assert!(validate_play_args(&args).is_ok(), "{typed:?}");
+            assert_eq!(asked_plan(&args), plan, "{typed:?}");
+        }
+        let leave = ["play", "--leave", "-p", "Player3"];
+        let leave = StartStopPlayArgs::try_parse_from(leave).unwrap();
+        assert_eq!(leave.players, Some(3));
         let off = crate::cli::TestPlayArgs::try_parse_from(["test", "--device", "off"])
             .unwrap()
             .into_play_args();
@@ -7460,16 +7483,21 @@ mod play_state_tests {
     fn a_start_for_other_players_names_the_command_that_gets_them() {
         let session = |mode: &str, players: usize| json!({ "mode": mode, "clients": vec![json!({ "role": BRIDGE_ROLE_PLAY_CLIENT }); players] });
         let start = |running: Value, players| {
-            ensure_same_players(&running, PlayLaunchPlan::Multi(players))
-                .map_err(|error| error.to_string())
+            ensure_same_players(&running, Some(players)).map_err(|error| error.to_string())
         };
-        assert!(ensure_same_players(&session("multi", 2), PlayLaunchPlan::Play).is_ok());
+        assert!(ensure_same_players(&session("multi", 2), None).is_ok());
         assert!(start(session("multi", 2), 2).is_ok());
+        assert!(start(session("play", 1), 1).is_ok());
         for (running, players, error) in [
             (
                 session("play", 1),
                 2,
                 "A session with 1 client is running: `rbx play -r -p 2` restarts it with 2",
+            ),
+            (
+                session("multi", 2),
+                1,
+                "A session with 2 clients is running: `rbx play -r -p 1` restarts it with 1",
             ),
             (
                 session("multi", 3),
@@ -7511,9 +7539,9 @@ mod play_state_tests {
             mode,
             block_http: true,
         };
-        remember_launch("saves-window", PlayLaunchPlan::Run, saves(SavesMode::Fresh));
+        sessions::began("saves-window", PlayLaunchPlan::Run, saves(SavesMode::Fresh));
         assert_eq!(
-            remembered_launch("saves-window"),
+            sessions::launched_as("saves-window"),
             Some((PlayLaunchPlan::Run, saves(SavesMode::Copy)))
         );
     }

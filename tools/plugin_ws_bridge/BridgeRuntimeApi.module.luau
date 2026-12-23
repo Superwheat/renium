@@ -608,7 +608,9 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 		end
 		local names = params.names or {}
 		local modules = runModules(parent)
-		modules.BridgePlayNames:SetAttribute("Stores", params.stores)
+		if params.stores then
+			modules.BridgePlayNames:SetAttribute("Stores", params.stores)
+		end
 		local runner = Instance.new(className)
 		runner.Name = `{baseName}_{runnerSequence + 1}{if params.file then ` {params.file}` else ""}`
 		runner.Enabled = false
@@ -637,7 +639,7 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 				.. "local state, print, warn, __reniumTurns = __renium.state, __renium.print, __renium.warn, __renium.turns "
 				.. "__renium.run(function() "
 				.. (if #names > 0
-					then `local {declared} = __renium.names(require, \{ "{table.concat(names, '", "')}" }, {declared}) `
+					then `local {declared} = __renium.names(require, \{ "{table.concat(names, '", "')}"{if params.me then `, me = "{params.me}"` else ""} }, {declared}) `
 					else "")
 				.. `{BridgeWatchdog.instrumentLuau(params.code, "__reniumTurns")}\nend)`
 		)
@@ -5674,9 +5676,8 @@ updateMouse()
 			callOk, callError = pcall((StudioTestService :: any).AddPlayers, StudioTestService, count)
 			finished = true
 		end)
-		-- The daemon retries startStopPlay on another channel after two seconds without a
-		-- reply, which would add the clients twice. A slow AddPlayers keeps running after
-		-- this reply; only a prompt failure is reported here.
+		-- A slow AddPlayers keeps running after this reply; only a prompt failure is
+		-- reported here.
 		local deadline = os.clock() + 0.5
 		while not finished and os.clock() < deadline do
 			task.wait()
