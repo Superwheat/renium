@@ -10,37 +10,37 @@ rbx l --server "return shared.RoundHandler.GameState"   # play server only; fail
 rbx l --edit "return workspace.Name"                     # Edit window even during Play
 rbx lc "return me.Name" 1
 rbx wait 'shared.RoundHandler ~= nil' -t 30   # server; -p N for a client
-rbx wait --server 'shared.RoundHandler ~= nil' --result 'shared.RoundHandler.GameState' -t 30
+rbx wait --server 'shared.RoundHandler ~= nil' --result 'shared.RoundHandler.GameState' -t 30   # never the screen
 rbx wait 'RoundService.State == "Playing"' --result RoundService.Players -t 30   # any module by its name
 rbx wait -p 1 'Main.Shop and me@Coins>=50' --read Main.Shop.Title.Text --shot
 rbx co --server --level error -n 20
 rbx co -p 1 --grep "round|tag" -n 20
 ```
 
-`l` targets Edit when stopped and the server during Play; `--server` and `--edit` pin it, and an error names where it ran (`[Edit window]`, `[play server]`, `[client 1]`). `lc CODE PLAYER` targets a client by name or index. Edit has no `LocalPlayer` or `PlayerGui`. Edit changes stay in the Studio session until saved, unless Team Create syncs them (see `RENIUM/publishing.md`).
+`l` targets Edit when stopped and the server during Play; `--server` and `--edit` pin it, and an error names where it ran (`[Edit window]`, `[play server]`, `[client 1]`). `lc CODE PLAYER` targets a client by name or number (`2`, `p2`; client 1 without one, the player that `me` is on the server). Edit changes stay in the Studio session until saved, unless Team Create syncs them (see `RENIUM/publishing.md`).
 
 `l` and `lc` read state. They cannot tell you what a player sees; when visibility is the question, record the client and look at the frames (`RENIUM/capture-device.md`), driven by `rbx inp` rather than by calling the game's functions.
 
 `l` and `lc` print each returned value in the shortest form that reads: a string as it is, `nil`, `ok` for none, numbers to 3 decimals (3 significant digits below 1; a value just off a whole number keeps the difference, `5.0001`), `Vector3(1.235, 2, 3.5)`, `CFrame(x, y, z, rot rx, ry, rz)` (Orientation degrees, when rotated), `RGB(163, 162, 165)` for a Color3, `Enum.Material.Wood`, an Instance as `Workspace.Lobby.Door (Part)`, other tables as JSON.
 A run that returns one value prints a list of records as a header and a row per record with the keys sorted (`at:Vector3 name open` / `1,2.5,3 Door true`), a list of strings as a line each, and such lists inside a table under `key:`; a JSON table returned as a string prints as the table.
-`--output-mode json` keeps exact `results` with their `_type` objects (a table with more than 128 keys keeps the first 128 and carries `_truncated: {kept, total}`; tables with other keys are `{"_type":"Table","entries":[{key,value}]}`).
+`--output-mode json` keeps exact `results` with their `_type` objects (a table with other keys than names or a plain list is `{"_type":"Table","entries":[{key,value}]}`).
 
 What a run costs is its code plus its result, so:
 
 - Return the values and tables themselves. Don't build text with `string.format`, `tostring` or `JSONEncode`: the code is longer, and text you build prints as it is, up to 17 digits per number.
-- Return the answer (a count, the three worst, the one that is wrong), not the data to find it in. A result past 12,000 characters is cut and kept whole in a file under `.renium/cache/` that the cut line names; `-o FILE` writes a result to a file and prints one line.
+- Return the answer (a count, the three worst, the one that is wrong), not the data to find it in. Of a result past 12,000 characters the start and the end print, and a line between them names the file under `.renium/cache/` that has all of it; `-o FILE` writes a result to a file and prints one line.
 - Code you will run again is sent once: keep it in a file and pass the values, `rbx l -f probe.luau -a "Car 2" -a 5`, read in the file as `local name, n = ...` (`-a` takes JSON, or any other text as a string).
   A function stored in `shared` (`shared.speed = function(name) ... end`, later `return shared.speed("Car 2")`) lasts for the Studio session in Edit and the Play session on the server and each client, but keeps the `require` cache and the `print` of the run that defined it: define it again after a module changes, and have it return what it finds.
 - How the code is spelled does not matter: spaces, line breaks and short names change the count by a percent or two.
 
-## Names and steps in Play
+## Names and steps
 
-Every chunk that runs in Play (`l`, `lc`, `wait`, `--until`, `--setup`, `--server`, `--client`, `--result`) has these names, with no `require`, `GetPlayers()` or `WaitForChild` before them. A local, a global or a Luau name of your own wins, and Edit has none of them.
+Every chunk (`l`, `lc`, `wait`, `--until`, `--setup`, `--server`, `--client`, `--result`) has these names, with no `require`, `GetPlayers()` or `WaitForChild` before them. A local, a global or a Luau name of your own wins. Edit has the modules, the services, `change` and `till`; the rest needs Play, and an error says so.
 
 - `me` is the client's own player, on the server the first one; `p1` to `p8` are the players in the order of the clients. A chunk that names one waits up to 5 s for the first player to join.
 - `char(p)`, `root(p)`, `hum(p)` (`me` without an argument) give the living character: the first use in a chunk waits until a dead player has respawned, and when he does not the error says why (`Ann is dead and did not respawn within 5 s; CharacterAutoLoads is off, ...`). After that they give what the player has now, so a chunk that kills `me` can wait for `hum(me).Health <= 0` and then for another `char(me)`.
-- The name of any ModuleScript is what `require` returns for it in the running game: `DataService.get(me).Coins`. Two modules of one name are an error with both paths.
-- `stand(who, where)` puts a character on a part, model, attachment, position or CFrame, or beside a player or NPC, at the right height and with no speed, and watches until he rests. It returns `on` (what is under his feet), `at` and `touched`, and only when it happened `died`, `moved` (the game took him elsewhere) or `gone` (the part was removed, such as a pickup).
+- The name of any ModuleScript is what `require` returns for it in the running game: `DataService.get(me).Coins`. Two modules of one name are an error with both paths. A service goes by its name too (`Players`, `Lighting`), and on a client `PlayerGui` and `LocalPlayer`.
+- `stand(who, where)` puts a character on a part, model, attachment, position or CFrame, or beside a player or NPC, at the right height and with no speed, and watches until he rests. It returns `on` (what is under his feet), `at` and `touched`, and only when it happened `died`, `moved` (the game took him elsewhere), `falling` (nothing under him holds him, and why) or `gone` (the part was removed, such as a pickup).
 - `change(what, act, seconds)` reads `what` (a function, a value object, or a table of them), runs `act` and returns `before`, `after` and `seconds` as soon as the value has changed and rests, for a table only the fields that changed. `note` says `unchanged for 5 s` when nothing did; `act` holds what the act returned or its error.
 - `till(condition, seconds)` returns the condition's value and the seconds it took, or `false` and what it was at the end (10 s).
 - `rec(thing, ...)` records from now on, across chunks: health, deaths and respawns of a player or NPC, attributes, value objects, `leaderstats`, children that come and go, what a remote or bindable receives, and the calls of a module with what they returned (`rec(Shop, "Buy")`, or `rec(Shop)` for all of its functions). `rec()` returns the lines with their times. It follows a respawned character and a replaced object of the same name. The next `rec(thing)` after a read starts over and puts recorded functions back.
@@ -52,13 +52,13 @@ rbx l --server "rec(me, Shop) stand(me, workspace.Map.Lava) task.wait(3) return 
 ```
 
 These report what the game did and throw only when they cannot run at all, so they need no `pcall` and no check around them.
-A `return` with several values or fields keeps the good ones when one fails: `{"coins":40,"level":"error: attempt to index nil with 'Level'"}`. An unknown child or property names the nearest ones there are, or what the instance holds.
+A `return` with several values or fields keeps the good ones when one fails: `{"coins":40,"level":"error: attempt to index nil with 'Level'"}`. An unknown child or property names the nearest ones there are, or what the instance holds, and an error about nil names the expression that was nil and what its module has instead.
 
 ## Wait and measure
 
 Wait for what cannot be set (loading, replication); a state the game reaches by its own flow, such as a round ending, is set directly instead (see [playtest](playtest.md)).
 To wait for runtime state, use `rbx wait EXPR -t SECONDS` (returns the value; 60 s unless `-t` says otherwise, up to an hour), never a shell loop of `l` calls with sleeps; use `--shot` for a capture when the wait ends. Reserve `rbx wait 30s` (also `500ms`, `2m`) for a fixed sampling window.
-`l` and `lc` stop a run after 10 s (`-t N` raises it, up to an hour); what it printed until then comes back with the error, so a long measurement prints each sample as it takes it. The default grows to cover `task.wait(N)` sleeps written into the code, and to 30 s for code that waits inside a loop.
+`l` and `lc` stop a run after 10 s (`-t N` raises it, up to an hour); what it printed until then comes back with the error, so a long measurement prints each sample as it takes it, and the error names the line and the call it was still in (``on line 3, still in `workspace:WaitForChild("Shop")` ``). The default grows to cover `task.wait(N)` sleeps written into the code, and to 30 s for code that waits inside a loop.
 `EXPR` is an expression or a chunk with its own `return` (`'local p = workspace:FindFirstChild("P"); return p ~= nil'`); a timeout prints `{"ok":false,"timedOut":true,"value":...}` and exits 1, so no shell `timeout` is needed.
 Its `error` names the part that does not hold, a missing child with where one is, an object that is not streamed in and what hides a GUI element; `screen` names the menu that is open.
 `--result LUAU` (also on `play -s --until`) runs once after the condition holds, or when the wait ends without it (`readAt`), and returns `result` with tables intact, replacing a separate `l --server` read; it may run for what is left of `-t`.
@@ -66,7 +66,7 @@ A wait on a play runtime holds only that runtime; a wait in the Edit window poll
 `co` filters (`--level`, `--grep` regex, `-F` for plain text) search the whole retained console before the `-n` limit and report `scanned` and `matched`, so `matched: 0` means nothing matched, not that the filter was ignored. A runner error from a module that failed to load lists the lines Studio logged during the run.
 In Edit, each `l` run requires ModuleScripts fresh from their current source, so module tables don't persist between runs; don't clone a module to reload it (a clone has no Parent, so its `script.Parent` is nil). During Play, `l` and `lc` share the running game's `require` cache.
 
-Return values instead of printing. Luau errors and timeouts print `error: MESSAGE` plus traceback and exit nonzero; captured `print`/`warn` lines print first as `[level] message`, without entering Studio Output.
+Return values instead of printing. Luau errors and timeouts print `error: MESSAGE` with the line of your chunk (`line 2`, or `probe.luau:2` with that line for `-f`) and exit nonzero; captured `print`/`warn` lines print first as `[level] message`, tables with their content, without entering Studio Output. An error in a thread the chunk started is an error of the run, with what it returned.
 `co` reads game/Studio messages: a header line with `nextSeq` (continue with `--since-seq`), then one `[level] message` line per entry; `--output-mode json` keeps entry objects with `time`. An empty `co` result means there were none; don't re-read `LogService` with `l` or `lc`.
 A stack naming `cloud_<id>` or `user_<name>` scripts comes from an installed Studio plugin, not the game.
 
@@ -75,19 +75,21 @@ During Play, what an `l` or `lc` chunk connects or schedules (`:Connect`, `task.
 To sample for longer or keep output, detach a runner: `rbx lc --detach NAME CODE PLAYER` returns as soon as the code first yields and keeps its threads alive (`--lifetime` seconds, default 600); record into the `state` table, act, then read it with `rbx lc --collect NAME PLAYER` (`--stop` removes it).
 The result carries `state`, captured `output`, `done` and the final `results`. A Renium call takes about 30 ms inside the process; the rest of what you measure is your shell.
 
-For larger programs, pipe code to `rbx l -` or `rbx lc - PLAYER`, or run a file with `rbx l -f FILE` or `rbx lc -f FILE PLAYER` (`-a VALUE` passes it arguments). In PowerShell, single-quote code and double an embedded apostrophe. Windows PowerShell 5.1 also drops double quotes inside an argument; Renium notices and runs nothing. There, put a backslash before each one (`'return game:GetService(\"Players\")'`), write Luau strings as `[[text]]` or pipe the code.
+To time code, take `os.clock` around it in `lc` or `l --server`: a chunk's loop runs as in a game script and yields only after 0.2 s without a yield, which stops runaway loops. The answer then has a `warning` with the frames let through and their milliseconds; time less at once. Each turn of a loop costs about 3 ns more than in a game script.
+Edit runs the same code several times slower, so its times say nothing about the game. For the frame rate and the slowest scripts use `rbx perf -p 1 --seconds 5` ([performance](performance.md)).
 
-## Repeat a probe
+For larger programs, pipe code to `rbx l -` or `rbx lc - PLAYER`, or run a file with `-f FILE`. In PowerShell, single-quote code and double an embedded apostrophe. Windows PowerShell 5.1 also drops double quotes inside an argument; Renium notices and runs nothing. There, put a backslash before each one (`'return game:GetService(\"Players\")'`), write Luau strings as `[[text]]` or pipe the code.
 
-Steps that check something and will run again belong in a kept check (`RENIUM/playtest.md`). Pass one-off code inline. Keep a reusable helper in the project and run `rbx l --client -p 1 -f tests/menu.luau -a Shop`. File failures include the original source location when mapped. `-t SECONDS` increases the time limit. For a cached long answer, run `rbx l --read-output FILE --offset 12000` or add `--grep TEXT` to filter lines before paging.
+## Edit in Studio with Luau
 
-After a failed step only what could spread a broken state is held: later pushes, saves and publishes, and after a failed edit or push also a Play start. Reads, `l`, `lc`, input, `play -x`, captures and edits that only touch files still run. Between calls sent together for one place only a failed change holds them; a failed read holds nothing.
+Only for what no command covers (computed edits): `rbx l --edit 'LUAU'` applies as one undo step and returns the chunk's value, so return what verifies it; `rbx pl -s SERVICE` afterwards brings the result into the files. Inspect any `keptFiles` and `conflicts`.
+
+## Stopped batches and long answers
+
+Steps that check something and will run again belong in a kept check (`RENIUM/playtest.md`). For a cached long answer, run `rbx l --read-output FILE --offset 12000` or add `--grep TEXT` to filter lines before paging.
+
+After a failed step only what could spread a broken state is held: later pushes, saves and publishes, and after a failed edit or push also a Play start. Reads, `l`, `lc`, input, `play -x`, captures and edits that only touch files still run. A failed lookup (`sr`, `sg`, `in`, `q`, `status`) holds nothing; a failed `ck` does. Between calls sent together for one place only a failed change holds them, and the held one names it.
 A step whose arguments or Luau cannot run is refused before step 1 and counts as failed; the other steps run by the same rule.
-The answer names the failed and the skipped steps, a long one at its very start. `{"resume":"TOKEN"}` runs the skipped ones, with `steps` the corrected ones too, each in its place: several failed steps take several corrected `steps`. When a Play start was skipped, the resume also repeats the runtime steps after it.
+The answer names the failed and the skipped steps, a long one at its very start. `{"resume":"TOKEN"}` runs the skipped ones, with `steps` the corrected ones too, each in its place: several failed steps take several corrected `steps`. A file read after the missing edit is named too (`step 3 read the files without that edit`), and the resume runs it again. When a Play start was skipped, the resume also repeats the runtime steps after it.
 A long reply comes in pages: `{"more":"TOKEN"}` reads the next one, and the last eight pages can be read again.
 MCP `timing:true` reports queue, worker acquisition and execution time. Overlapping calls, a Play start and runs of lookups do not trigger batching tips. An MCP update waits for the replacement CLI. The next command uses it. Reconnect only to refresh the MCP host and its advertised options.
-
-## Short forms
-
-- Pass one-off code inline or via stdin. Keep reusable helpers in your project and run `rbx l --server -f tests/round.luau -a lobby`. Read large results with `l --read-output FILE --offset N`. Use `-t SECONDS` for longer runs (up to 3600), `wait --strict` to end at the first error and `--tolerant` to end at none.
-- Only what no command covers (computed edits): `rbx l --edit 'LUAU'` applies in Studio as one undo step and returns the chunk's value, so return what verifies it; `rbx pl -s SERVICE` afterwards brings the result into the files. Inspect any `keptFiles` and `conflicts`. Edit-mode chunks run in the plugin thread, so yield with `task.wait()` in long loops (Renium's sandbox auto-yields and logs hotspots if a loop runs without yielding).

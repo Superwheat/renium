@@ -90,7 +90,7 @@ fn next_word(text: &str) -> Result<(Option<String>, &str), String> {
     }
 }
 
-fn quoted(word: &str) -> String {
+pub(crate) fn quoted(word: &str) -> String {
     static PLAIN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[\w@%+=:,./{}-]+$").unwrap());
     if PLAIN.is_match(word) {
         word.to_owned()
@@ -189,9 +189,13 @@ impl Line {
     }
 
     pub(super) fn shown(&self) -> String {
-        let words = self.args.iter().map(|word| quoted(word));
-        cut(&words.collect::<Vec<_>>().join(" "), 90)
+        shown(&self.args)
     }
+}
+
+pub(super) fn shown(args: &[String]) -> String {
+    let words = args.iter().map(|word| quoted(word));
+    cut(&words.collect::<Vec<_>>().join(" "), 90)
 }
 
 pub(super) fn cut(text: &str, longest: usize) -> String {

@@ -1,58 +1,204 @@
+//! What the launch library takes over in a Studio to save its layout and to
+//! keep its windows in the background: functions named in the library's own
+//! source, which Studio imports and its Qt libraries export.
 use super::*;
-use crate::system::LockRecover;
+use crate::project::workflows::windows_launch;
 use serde_json::{Value, json};
 
-const NAMES: [&[u8]; 4] = [
-    b"LayoutSettings\0",
-    b"window_geometry_ribbon\0",
-    b"window_state_beta_ribbon\0",
-    b"RBX::Studio::MainWindow\0",
+const LAYOUT_SOURCE: &str = include_str!("../../../../native/renium_layout_windows.h");
+const LAUNCH_SOURCE: &str = include_str!("../../../../native/renium_launch_windows.cpp");
+const NAMES: [&str; 4] = [
+    "LayoutSettings",
+    "window_geometry_ribbon",
+    "window_state_beta_ribbon",
+    "RBX::Studio::MainWindow",
 ];
-static CHECKED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 
-fn check_names(executable: &Path) -> Result<()> {
-    let mut checked = CHECKED.lock_recover();
-    if checked.iter().any(|path| path == executable) {
-        return Ok(());
-    }
-    let mapped = ImageView::open(executable)?;
-    let image = PeImage::parse(mapped.bytes())?;
-    let data = &image.bytes[image.section(b".rdata")?.raw_offset..];
-    for name in NAMES {
-        anyhow::ensure!(
-            memmem::find(data, name).is_some(),
-            "This Studio build no longer uses {} for its layout",
-            String::from_utf8_lossy(&name[..name.len() - 1])
-        );
-    }
-    checked.push(executable.to_path_buf());
-    Ok(())
+/// A function the launch library calls to save the layout, or replaces where
+/// Studio imports it.
+struct Need {
+    library: &'static str,
+    name: &'static str,
+    replaced: bool,
 }
 
-pub(super) fn probe(pid: u32, studio: &ModuleEntry) -> Result<Value> {
-    check_names(&studio.path)?;
-    crate::project::workflows::windows_launch::layout_status(pid)?;
+fn needs() -> impl Iterator<Item = Need> {
+    LAYOUT_SOURCE.lines().filter_map(|line| {
+        let mut quoted = line.trim().strip_prefix('{')?.split('"').skip(1).step_by(2);
+        let (library, name) = (quoted.next()?, quoted.next()?);
+        library.ends_with(".dll").then(|| Need {
+            library,
+            name,
+            replaced: line.contains("reinterpret_cast<void*>"),
+        })
+    })
+}
+
+/// The first quoted text of every line that starts like this.
+fn quoted_after(start: &'static str) -> impl Iterator<Item = &'static str> {
+    LAUNCH_SOURCE
+        .lines()
+        .filter_map(move |line| line.trim().strip_prefix(start)?.split('"').nth(1))
+}
+
+/// The slots a module imports these functions through, from any library:
+/// Windows spreads its functions over several.
+fn imported(image: &PeImage<'_>, names: &[&str]) -> Result<Vec<(String, usize)>> {
+    Ok(image
+        .imports()?
+        .into_iter()
+        .filter(|import| names.contains(&import.name))
+        .map(|import| (import.name.to_owned(), import.slot))
+        .collect())
+}
+
+fn check(executable: &Path) -> Result<()> {
+    static CHECKED: PerBuild<()> = PerBuild::new();
+    CHECKED.get(executable, |image| {
+        for name in NAMES {
+            anyhow::ensure!(
+                !image.text(name).is_empty(),
+                "This Studio build no longer uses {name} for its layout"
+            );
+        }
+        for need in needs().filter(|need| need.replaced) {
+            anyhow::ensure!(
+                !imported(image, &[need.name])?.is_empty(),
+                "This Studio build no longer imports {}",
+                need.name
+            );
+        }
+        Ok(())
+    })
+}
+
+pub(super) fn probe(
+    memory: &ProcessMemory,
+    loaded: &[ModuleEntry],
+    studio: &ModuleEntry,
+) -> Result<Value> {
+    check(&studio.path)?;
+    let mut complete = true;
+    for library in ["Qt5Core.dll", "Qt5Widgets.dll", "QtitanDocking.dll"] {
+        let names = needs()
+            .filter(|need| need.library == library)
+            .map(|need| need.name)
+            .collect::<Vec<_>>();
+        complete &= library_exports(memory, loaded, library, &names)?.is_some();
+    }
+    if memory.file.is_some() {
+        return Ok(json!({
+            "contract": "Qt named exports and imports; no engine offsets",
+            "runningOnly": windows_and_libraries(complete),
+        }));
+    }
+    windows_launch::layout_status(memory.pid)?;
     Ok(json!({"contract": "Qt named exports and imports; no engine offsets"}))
+}
+
+pub(super) fn windows_and_libraries(complete: bool) -> &'static str {
+    if complete {
+        "its windows"
+    } else {
+        "its windows and the libraries that are not beside this file"
+    }
+}
+
+/// The calls that could take the user's focus, in Studio and in the libraries
+/// that make them for it: each goes to Windows or to the launch library.
+pub(super) fn probe_launch(
+    memory: &ProcessMemory,
+    loaded: &[ModuleEntry],
+    studio: &ModuleEntry,
+) -> Result<Value> {
+    let calls = quoted_after("guard(module, ").collect::<Vec<_>>();
+    let owner = |address: usize| {
+        loaded
+            .iter()
+            .find(|module| (module.base..module.base + module.size).contains(&address))
+            .map(|module| module.name.to_ascii_lowercase())
+    };
+    let (mut guarded, mut complete) = (Vec::new(), true);
+    let helpers = quoted_after("OwnCalls<").map(|library| library as &str);
+    for library in std::iter::once(studio.name.as_str()).chain(helpers) {
+        let Some(module) = find_module(loaded, library) else {
+            complete = false;
+            continue;
+        };
+        let slots = read_image(&module.path, |image| {
+            verify_loaded_image(memory, module, image.image_stamp)?;
+            imported(image, &calls)
+        })?;
+        for (name, slot) in slots {
+            let target = memory.read_u64(module.base + slot)? as usize;
+            let holder = owner(target).unwrap_or_default();
+            let renium = holder.starts_with("renium-launch");
+            anyhow::ensure!(
+                memory.file.is_some() || renium || holder == "user32.dll",
+                "{library}'s call of {name} goes to {holder:?}"
+            );
+            guarded
+                .push(json!({"module": library, "name": name, "slotRva": slot, "guarded": renium}));
+        }
+    }
+    let missing = calls
+        .iter()
+        .filter(|call| !guarded.iter().any(|row| row["name"] == **call))
+        .collect::<Vec<_>>();
+    anyhow::ensure!(
+        guarded.iter().any(|row| row["module"] == studio.name) && (missing.is_empty() || !complete),
+        "This Studio build no longer imports {missing:?}; its windows may take the focus another way"
+    );
+    let mut report = json!({"calls": guarded});
+    if memory.file.is_some() {
+        report["runningOnly"] = json!(windows_and_libraries(complete));
+    }
+    Ok(report)
 }
 
 pub(crate) fn keep_layout(pid: u32) {
     let result = modules(pid).and_then(|loaded| {
-        let studio = loaded
-            .iter()
-            .find(|module| module.name.eq_ignore_ascii_case("RobloxStudioBeta.exe"))
-            .context("Roblox Studio module was not found")?;
-        check_names(&studio.path)?;
-        crate::project::workflows::windows_launch::keep_layout(pid)?;
-        probe(pid, studio)
+        let studio = studio_module(&loaded)?;
+        check(&studio.path)?;
+        windows_launch::keep_layout(pid)?;
+        probe(&ProcessMemory::open_read_only(pid)?, &loaded, studio)
     });
     super::super::probes::record(pid, NativeOperation::LayoutSaving, &result);
 }
 
-#[test]
-#[ignore = "set RENIUM_STUDIO_EXES to the executable fixtures to inspect"]
-fn installed_studio_names_its_layout_values() -> Result<()> {
-    for path in std::env::var("RENIUM_STUDIO_EXES")?.split(';') {
-        check_names(Path::new(path))?;
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_launch_library_says_what_it_takes_over() {
+        let replaced = needs()
+            .filter(|need| need.replaced)
+            .map(|need| need.library)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            replaced,
+            [
+                "Qt5Widgets.dll",
+                "Qt5Core.dll",
+                "QtitanDocking.dll",
+                "KERNEL32.dll"
+            ]
+        );
+        assert!(needs().count() > 20);
+        assert_eq!(
+            quoted_after("guard(module, ").collect::<Vec<_>>(),
+            [
+                "ShowWindow",
+                "SetWindowPlacement",
+                "SetWindowPos",
+                "SetForegroundWindow",
+                "SetFocus"
+            ]
+        );
+        assert_eq!(
+            quoted_after("OwnCalls<").collect::<Vec<_>>(),
+            ["qwindows.dll", "QtitanBase.dll"]
+        );
     }
-    Ok(())
 }

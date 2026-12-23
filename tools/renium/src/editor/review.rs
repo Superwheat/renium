@@ -1622,12 +1622,16 @@ pub(crate) fn local_place_path_for_pid(pid: u32) -> Option<PathBuf> {
     })
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) fn local_place_path_for_pid(pid: u32) -> Option<PathBuf> {
+    crate::project::workflows::vinegar::place_file(pid)
+}
+
 #[cfg(not(any(windows, target_os = "macos")))]
 pub(crate) fn local_place_path_for_bridge(_bridge: &BridgeServer) -> Option<PathBuf> {
     None
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn local_place_path_for_runtime(
     bridge: &BridgeServer,
     runtime_id: &str,
@@ -1636,14 +1640,6 @@ pub(crate) fn local_place_path_for_runtime(
         .studio_pid_for_runtime(BridgeTarget::Edit, runtime_id)
         .ok()?;
     local_place_path_for_pid(pid)
-}
-
-#[cfg(not(any(windows, target_os = "macos")))]
-pub(crate) fn local_place_path_for_runtime(
-    _bridge: &BridgeServer,
-    _runtime_id: &str,
-) -> Option<PathBuf> {
-    None
 }
 
 #[cfg(any(windows, target_os = "macos", test))]

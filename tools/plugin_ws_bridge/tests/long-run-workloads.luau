@@ -1,6 +1,8 @@
 local fs = require("@lune/fs")
 local luau = require("@lune/luau")
 local roblox = require("@lune/roblox")
+local serde = require("@lune/serde")
+local bridgeRun = require("./bridge-run")
 
 local FRAME = 0.25
 local now = 0
@@ -23,7 +25,12 @@ local function taskFor(owner)
 	end
 	return {
 		spawn = spawn,
-		defer = spawn,
+		defer = function(callback)
+			return spawn(function()
+				coroutine.yield(now)
+				callback()
+			end)
+		end,
 		wait = function(seconds)
 			coroutine.yield(now + math.max(seconds or 0, FRAME))
 		end,
@@ -65,7 +72,7 @@ local function busy(seconds)
 	now += seconds
 end
 
-local newInstance
+local newInstance, requireIn
 local function stopThreads(instance)
 	for index = #waiting, 1, -1 do
 		if waiting[index].owner == instance then
@@ -95,15 +102,42 @@ local methods = {
 	SetAttribute = function(self, name, value) self[`@{name}`] = value end,
 	GetAttribute = function(self, name) return self[`@{name}`] end,
 }
--- Stands for the module that finds the names a chunk does not declare.
-local function findNames(wanted, ...)
-	local values = table.pack(...)
-	for index, name in wanted do
-		if values[index] == nil and name ~= "missing" then values[index] = `found {name}` end
+local codec = {
+	decodeNumber = function(value) return value end,
+	encodeNumber = function(value) return value end,
+}
+local HttpService = {
+	GenerateGUID = function() return "guid" end,
+	JSONEncode = function(_, value) return serde.encode("json", value) end,
+}
+local runGame = { GetService = function() return HttpService end }
+-- What the runners require: the real BridgeRun, and in place of the module that
+-- finds the names a chunk does not declare one that knows all but `missing`.
+local modules = {
+	BridgeValueCodec = function() return codec end,
+	BridgePlayNames = function()
+		return function(_, wanted, ...)
+			local values = table.pack(...)
+			for index, name in wanted do
+				if values[index] == nil and name ~= "missing" then values[index] = `found {name}` end
+			end
+			return { { name = "missing" } }, table.unpack(values, 1, #wanted)
+		end
+	end,
+}
+function requireIn(owner)
+	return function(module)
+		local made = modules[module.Name]
+		return made and made() or bridgeRun(codec, {
+			game = runGame,
+			Instance = { new = newInstance },
+			task = taskFor(owner),
+			os = { clock = function() return now end },
+			script = module,
+			require = requireIn(owner),
+		})
 	end
-	return "missing is nil", table.unpack(values, 1, #wanted)
 end
-local lastSource = nil
 function newInstance(className)
 	local fields = { ClassName = className, Name = className, children = {} }
 	local instance = setmetatable({}, {
@@ -121,10 +155,9 @@ function newInstance(className)
 			fields[key] = value
 			if key == "Enabled" and value == false then stopThreads(self) end
 			if key == "Enabled" and value and fields.Source then
-				lastSource = fields.Source
 				local environment = {
 					script = self,
-					require = function() return findNames end,
+					require = requireIn(self),
 					task = taskFor(self),
 					os = { clock = function() return now end },
 					Instance = { new = newInstance },
@@ -137,7 +170,7 @@ function newInstance(className)
 						end,
 					},
 				}
-				local compiled, chunk = pcall(luau.load, fields.Source, { environment = environment })
+				local compiled, chunk = pcall(luau.load, fields.Source, { environment = environment, debugName = `={self.Name}` })
 				-- Studio starts an enabled script on a later step.
 				if compiled then environment.task.delay(0, chunk) end
 			end
@@ -159,7 +192,7 @@ local services = {
 	ServerScriptService = newInstance("ServerScriptService"),
 	Players = { LocalPlayer = { FindFirstChildOfClass = function() return playerScripts end } },
 	ChangeHistoryService = { GetCanRedo = function() return false end, SetWaypoint = function() end },
-	HttpService = { GenerateGUID = function() return "guid" end },
+	HttpService = HttpService,
 	LogService = {
 		MessageOut = {
 			Connect = function(_, handler)
@@ -171,42 +204,53 @@ local services = {
 	},
 }
 local anyService = setmetatable({}, { __index = function() return { Connect = function() return connection end } end })
-local codec = {
-	decodeNumber = function(value) return value end,
-	encodeNumber = function(value) return value end,
-}
+local function moduleNamed(name)
+	return {
+		Clone = function()
+			local clone = newInstance("ModuleScript")
+			clone.Name = name
+			return clone
+		end,
+	}
+end
 
 local function loadModule(name, environment)
 	return luau.load(fs.readFile(`tools/plugin_ws_bridge/{name}.module.luau`), { environment = environment })()
 end
 local watchdog = loadModule("BridgeWatchdog", { os = { clock = function() return now end }, task = taskFor(nil) })
 
-local function run(role, code, timeoutSeconds, names)
+local function run(role, code, timeoutSeconds, names, file)
 	services.RunService = {
 		IsRunning = function() return role ~= "edit" end,
 		IsServer = function() return role == "play-server" end,
 	}
 	local environments = {}
+	local parent = {
+		BridgeValueCodec = moduleNamed("BridgeValueCodec"),
+		BridgeWatchdog = moduleNamed("BridgeWatchdog"),
+		BridgePlayNames = moduleNamed("BridgePlayNames"),
+		BridgeRun = moduleNamed("BridgeRun"),
+	}
+	local values = {
+		[parent.BridgeValueCodec] = codec,
+		[parent.BridgeWatchdog] = watchdog,
+		[parent.BridgePlayNames] = modules.BridgePlayNames(),
+		[parent.BridgeRun] = bridgeRun(codec, { game = runGame }),
+	}
 	local environment = {
 		game = { GetService = function(_, name) return services[name] or anyService end },
 		Enum = roblox.Enum,
 		Instance = { new = newInstance },
 		os = { clock = function() return now end, time = function() return 0 end },
 		task = taskFor(nil),
-		script = {
-			Parent = {
-				BridgeValueCodec = codec,
-				BridgeWatchdog = watchdog,
-				BridgePlayNames = { Clone = function() return newInstance("ModuleScript") end },
-			},
-		},
-		require = function(module) return module end,
+		script = { Parent = parent },
+		require = function(module) return values[module] end,
 		getfenv = function() return { busy = busy } end,
 		setfenv = function(chunk, chunkEnvironment) environments[chunk] = chunkEnvironment end,
-		loadstring = function(source)
+		loadstring = function(source, name)
 			local chunk
 			chunk = function()
-				return luau.load(source, { environment = environments[chunk] })()
+				return luau.load(source, { environment = environments[chunk], debugName = name })()
 			end
 			return chunk
 		end,
@@ -223,6 +267,7 @@ local function run(role, code, timeoutSeconds, names)
 			context = if role == "play-client" then "client" else "plugin",
 			timeoutSeconds = timeoutSeconds,
 			names = names,
+			file = file,
 		})
 	end)
 	return result, now - started
@@ -245,21 +290,53 @@ end
 local failed = run("play-server", "print('before') _G.logError('broke') task.wait(60)", 200)
 assert(string.find(failed.error, "broke", 1, true) and #failed.output == 1, "a run ended by a logged error keeps its output")
 assert(run("play-server", "syntax error", 1).timedOut, "a chunk that never starts still ends at its limit")
-assert(#services.ServerScriptService.children == 0 and #playerScripts.children == 0, "a finished run removes its runner")
+for _, parent in { services.ServerScriptService, playerScripts } do
+	assert(#parent.children == 1 and parent.children[1].Name == "__Renium", "a finished run removes its runner")
+end
+
+-- A loop holds the frame for as long as it runs, up to a slice of 0.2 s.
+for _, role in { "play-server", "play-client" } do
+	for turns, frames in { [15] = 0, [45] = 2 } do
+		local timed = run(role, `local t = os.clock() for _ = 1, {turns} do _G.busy(0.01) end return os.clock() - t`, 60)
+		local expected = turns * 0.01 + frames * FRAME
+		assert(math.abs(timed.results[1] - expected) < 0.001, `{role}: {turns} turns took {timed.results[1]} s, not {expected}`)
+		assert((timed.warning ~= nil) == (frames > 0), `{role}: {timed.warning}`)
+		assert(frames == 0 or string.find(timed.warning, `let {frames} frame(s) through`, 1, true), timed.warning)
+	end
+end
 
 local NAMED = "local before = me\nlocal me = 'own'\nreturn before, me, missing, state ~= nil"
-for role, parent in { ["play-server"] = services.ServerScriptService, ["play-client"] = playerScripts } do
+for role, parent in { edit = false, ["play-server"] = services.ServerScriptService, ["play-client"] = playerScripts } do
 	for _ = 1, 2 do
 		local named = run(role, NAMED, 10, { "me", "missing", "state" })
-		assert(named.ok and named.unnamed == "missing is nil", named.error)
+		assert(named.ok and named.unnamed[1].name == "missing", named.error)
 		assert(named.results[1] == "found me" and named.results[2] == "own", `{role}: the chunk's own local wins`)
 		assert(named.results[3]._type == "Nil" and named.results[4] == true, `{role}: a name that exists stays`)
 	end
-	assert(#parent.children == 1, `{role}: one module serves every chunk`)
-	local broken = run(role, "\nlocal who = me\nerror('broke at ' .. who)", 10, { "me" })
-	local line = tonumber(string.match(broken.error, ":(%d+): broke at found me"))
-	assert(line and line - broken.runnerOffset == 3, `{role}: {broken.error}`)
-	run(role, "return 1", 10)
-	assert(string.find(lastSource, "require", 1, true) == nil, `{role}: a chunk without such names is sent as it is`)
+	assert(not parent or #parent.children == 1, `{role}: one set of modules serves every chunk`)
+	local broken = run(role, "\nlocal who = me\nerror('broke at ' .. who)", 10, { "me" }, "probe.luau")
+	assert(string.find(broken.error, "probe%.luau\"?%]?:3: broke at found me"), `{role}: {broken.error}`)
+	assert(role == "edit" or not string.find(broken.error, "\n"), `{role}: no line of Renium's own: {broken.error}`)
+
+	local whole = run(role, [[
+		local rows = table.create(200)
+		for row = 1, 200 do rows[row] = row end
+		print("rows", rows, 5)
+		for line = 1, 300 do print(line) end
+		return rows, { 1, 2, named = 3 }
+	]], 10)
+	assert(#whole.results[1] == 200 and #whole.output == 301, `{role}: {#whole.results[1]} rows, {#whole.output} lines`)
+	assert(#whole.output[1].values[2] == 200 and whole.output[1].values[3] == "5", `{role}: a printed table is shown`)
+	assert(#whole.results[2].entries == 3, `{role}: a mixed table keeps all its keys`)
+	local long = run(role, "for line = 1, 30 do print(string.rep(line % 10, 100000)) end", 10).output
+	assert(string.find(long[11].message, "10 lines left out here", 1, true) and #long == 21, `{role}: {#long} lines`)
+	assert(string.sub(long[21].message, 1, 1) == "0" and string.sub(long[12].message, 1, 1) == "1", role)
+
+	local thrown = run(role, "error({ code = 7 })", 10)
+	assert(string.find(thrown.error, '{"code":7}', 1, true), `{role}: {thrown.error}`)
+	local slow = run(role, "local a = 1\ntask.wait(99)", 3)
+	assert(slow.timedOut and string.find(table.concat(slow.standing.frames, "\n"), "nium[^\n]*:2%f[%D]"), `{role}: a stopped run tells its line`)
 end
+local late = run("edit", "task.spawn(function() task.wait(1) error('late') end) task.wait(2) return 'done'", 10)
+assert(not late.ok and string.find(late.error, ":1: late", 1, true) and late.results[1] == "done", late.error)
 print("Luau runs last as long as their limit and keep their output")

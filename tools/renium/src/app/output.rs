@@ -532,7 +532,7 @@ pub(crate) fn ensure_plugin_api_ok(result: &Value) -> Result<()> {
 const RUNNER_TIMEOUT_HINT: &str =
     "pass -t SECONDS, or use --detach NAME for samplers and read them with --collect NAME";
 
-const PROFILER_HINT: &str = "profiling inside runners is blocked; use `rbx perf start --player N` or `rbx perf micro-start`";
+const PROFILER_HINT: &str = "a chunk cannot use the profilers; `rbx perf --player 1 --seconds 5` (or `--server`) names the slowest scripts and frames, `rbx perf heap --server` what stays in memory";
 
 const BOUNDS_HINT: &str = "only a Model has bounds (a part has CFrame and Size); for a Folder add up its parts: `local low, high = Vector3.one * math.huge, -Vector3.one * math.huge for _, part in FOLDER:GetDescendants() do if part:IsA('BasePart') then low, high = low:Min(part.Position - part.Size / 2), high:Max(part.Position + part.Size / 2) end end return (low + high) / 2, high - low`";
 
@@ -659,30 +659,37 @@ pub(crate) fn luau_code_hint(code: &str, result: &Value) -> Option<&'static str>
 }
 
 /// The error of a failed `rbx play --result` or `--client-result` chunk with
-/// its next step: the session it ran in is still up, so the chunk is rerun
-/// there instead of in a new session. A chunk that ran out of time is told
-/// what raises the limit on `play`.
-pub(crate) fn failed_play_result_error(error: &str, client: bool) -> String {
+/// its next step: rerun there when the session it ran in stays up, or in a new
+/// one when the command `ends` it. A chunk that ran out of time is told what
+/// raises the limit on `play`.
+pub(crate) fn failed_play_result_error(error: &str, client: bool, ends: bool) -> String {
     let rerun = if client {
         "`rbx lc 'LUAU'`"
     } else {
         "`rbx l --server 'LUAU'`"
     };
     if error.contains(RUNNER_TIMEOUT_HINT) {
-        return error.replacen(
-            RUNNER_TIMEOUT_HINT,
-            &format!(
+        let raise = if ends {
+            "raise this command's -t SECONDS".to_string()
+        } else {
+            format!(
                 "raise this command's -t SECONDS, or rerun the chunk with {rerun} -t SECONDS; the session is still running"
-            ),
-            1,
-        );
+            )
+        };
+        return error.replacen(RUNNER_TIMEOUT_HINT, &raise, 1);
     }
     let separator = if error.contains("\nHint: ") {
         "; "
     } else {
         "\nHint: "
     };
-    format!("{error}{separator}the session is still running; {rerun} reruns the chunk")
+    let next = if ends {
+        "correct the chunk and run this again; with --keep-open the session stays for `rbx l`"
+            .to_string()
+    } else {
+        format!("the session is still running; {rerun} reruns the chunk")
+    };
+    format!("{error}{separator}{next}")
 }
 
 /// A failed Luau run as the plugin reported it: the folded message, plus the
@@ -699,11 +706,10 @@ pub(crate) struct LuauRunFailure {
 const EVENT_WAIT_HINT: &str = "the chunk was still waiting in `:Wait()` on an event; one fired before the chunk ran is missed, so connect in one `rbx l`/`rbx lc` (its connections live 120 s), fire it, then read; pass -t SECONDS only for an event still to come";
 
 impl LuauRunFailure {
-    /// A timeout of code that waits on an event with `:Wait()` says so.
-    pub(crate) fn with_event_wait_hint(mut self, code: Option<&str>) -> Self {
-        if code.is_some_and(|code| code.contains(":Wait()"))
-            && self.message.contains(RUNNER_TIMEOUT_HINT)
-        {
+    /// A timeout in a line that waits on an event with `:Wait()` says so.
+    pub(crate) fn with_event_wait_hint(mut self) -> Self {
+        let first = self.message.lines().next().unwrap_or_default();
+        if first.contains(":Wait()") {
             self.message = self
                 .message
                 .replacen(RUNNER_TIMEOUT_HINT, EVENT_WAIT_HINT, 1);
@@ -749,14 +755,7 @@ pub(crate) fn ensure_luau_api_ok(result: &Value) -> Result<()> {
             .and_then(Value::as_array)
             .into_iter()
             .flatten()
-            .filter_map(|entry| {
-                let message = entry.get("message").and_then(Value::as_str)?;
-                let kind = entry
-                    .get("type")
-                    .and_then(Value::as_str)
-                    .unwrap_or("output");
-                Some(format!("[{kind}] {message}"))
-            })
+            .map(crate::studio::automation::console_entry_line)
             .collect::<Vec<_>>()
             .join("\n");
         let console_errors = result
@@ -779,6 +778,17 @@ Command output:
 ",
             );
             text.push_str(&captured);
+        }
+        // An error of another thread comes with what the chunk returned.
+        if let Some(values) = result["results"].as_array().filter(|v| !v.is_empty()) {
+            text.push_str("\nReturned:");
+            for value in values {
+                text.push('\n');
+                text.push_str(&crate::studio::automation::result_text::value_text(
+                    value,
+                    values.len() == 1,
+                ));
+            }
         }
         if !console.is_empty() {
             text.push_str(
@@ -912,12 +922,13 @@ impl JsonParts {
 }
 
 /// What the result of a store edit repeats, which its text form leaves out:
-/// the store file that `changedPaths` already names, the store index and the
+/// the store files that `changedPaths` already names, the store index and the
 /// split path (printed as one dotted `path`), the files of a folder that
 /// changed whole, what a copy holds below its root, the push summary's own
 /// `ok` and its `persistence`, the read-back's path and class once `verified`
-/// is true, and, unless `--fields` may name them, settings ids and the script
-/// files that `changedPaths` names. A result without `changedPaths` is not a
+/// is true, and, unless `--fields` may name them, settings ids, the services
+/// of a move, a store that was not removed and the script files that
+/// `changedPaths` names. A result without `changedPaths` is not a
 /// store edit and stays, and so does a captured result, which keeps every
 /// field for its reader.
 fn trim_store_edit_result(value: &mut Value, keep_ids: bool) {
@@ -930,11 +941,14 @@ fn trim_store_edit_result(value: &mut Value, keep_ids: bool) {
     let Some(changed) = result.get("changedPaths").and_then(Value::as_array) else {
         return;
     };
-    if result
-        .get("settingsFile")
-        .is_some_and(|file| changed.contains(file))
-    {
-        result.remove("settingsFile");
+    let stores = ["settingsFile", "sourceSettingsFile", "targetSettingsFile"];
+    let told = stores.map(|key| {
+        (result.get(key)).is_some_and(|file| changed.is_empty() || changed.contains(file))
+    });
+    for (key, told) in stores.into_iter().zip(told) {
+        if told {
+            result.remove(key);
+        }
     }
     for key in ["changedPaths", "removedSourcePaths"] {
         if let Some(paths) = result.get_mut(key).and_then(Value::as_array_mut) {
@@ -974,6 +988,11 @@ fn trim_store_edit_result(value: &mut Value, keep_ids: bool) {
         result.insert("path".to_string(), Value::String(path));
     }
     if !keep_ids {
+        for key in ["storeRemoved", "sourceStoreRemoved"] {
+            if result.get(key) == Some(&Value::Bool(false)) {
+                result.remove(key);
+            }
+        }
         for key in [
             "settingsId",
             "settingsIds",
@@ -981,8 +1000,18 @@ fn trim_store_edit_result(value: &mut Value, keep_ids: bool) {
             "removedSettingsIds",
             "sourceWrites",
             "sourceCopies",
+            "removedSourcePaths",
+            "sourceService",
+            "sourceSettingsFile",
+            "targetService",
+            "targetSettingsFile",
         ] {
             result.remove(key);
+        }
+        if result.contains_key("path") {
+            for key in ["service", "name", "className"] {
+                result.remove(key);
+            }
         }
         let ops = result.get_mut("ops").and_then(Value::as_array_mut);
         for op in ops.into_iter().flatten() {

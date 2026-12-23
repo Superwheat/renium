@@ -17,15 +17,19 @@ use walkdir::WalkDir;
 
 use crate::automation::StudioReopenTarget;
 use crate::automation::tools::{relative, script_files};
+use crate::bytecode::target::{follows_in_run, run_name};
 use crate::cli::{ProjectSourceArgs, SyncWallyPackagesArgs};
 use crate::editor::sync::is_lua_source_class;
 use crate::project::config::{self, LoadedProject, PROJECT_FILE_NAME};
 use crate::project::experience::{
     EXPERIENCE_FILE, find_experience_root, load_experience, no_place_chosen,
 };
+use crate::project::package_links::{WallyMissing, sync_wally_packages_result};
+use crate::project::storage::service_directories;
+use crate::rbx::model::{ProjectPlace, RbxPlaceFormat};
 use crate::system::files::{
     absolutize_for_daemon as absolute_path, atomic_write_file, exact_path_key as path_text,
-    place_file_path, write_bytes_if_changed,
+    path_word, place_file_path, write_bytes_if_changed,
 };
 
 mod build_watch;
@@ -33,6 +37,8 @@ mod place_facts;
 mod recovery;
 pub(crate) use place_facts::{keep_place_facts, last_place_name};
 pub(crate) use recovery::set_aside_recovery_files;
+#[cfg(target_os = "linux")]
+pub(crate) mod vinegar;
 #[cfg(windows)]
 pub(crate) mod windows_launch;
 
@@ -76,21 +82,30 @@ pub enum InitFeature {
 
 #[derive(Clone, Args)]
 pub struct BuildArgs {
-    #[arg(short, long, value_name = "PATH")]
+    #[arg(
+        help = "File to write: .rbxl or .rbxlx for the place, .rbxm or .rbxmx for one instance (default: build/NAME)",
+        short,
+        long,
+        value_name = "PATH"
+    )]
     pub output: Option<PathBuf>,
-    #[arg(long)]
+    #[arg(help = "Project file to build instead of the nearest one", long)]
     pub project: Option<PathBuf>,
-    #[arg(long)]
+    #[arg(help = "Build again after every change of the files", long)]
     pub watch: bool,
-    #[arg(long)]
+    #[arg(help = "Also write sourcemap.json", long)]
     pub sourcemap: bool,
-    #[arg(long)]
+    #[arg(help = "Build a Studio plugin, a model file", long)]
     pub plugin: bool,
-    #[arg(long, value_name = "SERVICE.INSTANCE")]
+    #[arg(
+        help = "The instance a model file is built of (default: buildTarget of the project)",
+        long,
+        value_name = "SERVICE.INSTANCE"
+    )]
     pub target: Option<String>,
-    #[arg(long, value_enum, default_value_t = ToolPolicy::Auto)]
+    #[arg(help = "Install the packages of wally.toml first", long, value_enum, default_value_t = ToolPolicy::Auto)]
     pub wally: ToolPolicy,
-    #[arg(long = "ts", value_enum, default_value_t = ToolPolicy::Auto)]
+    #[arg(help = "Run the roblox-ts compiler first", long = "ts", value_enum, default_value_t = ToolPolicy::Auto)]
     pub typescript: ToolPolicy,
 }
 
@@ -120,7 +135,7 @@ pub struct DoctorArgs {
 #[derive(Args)]
 pub struct DocsArgs {
     #[arg(
-        help = "Renium guide (sync, playtest, runtime, data, ...) or README heading; a Roblox class, member, enum or datatype (Humanoid.MoveTo); words for a job (undo a change, take a screenshot), or words to find in Roblox's creator guides (data stores retry; `roblox WORDS` for those alone); none prints the README"
+        help = "Renium guide (sync, playtest, runtime, data, ...) or README heading; a Roblox class, member, enum or datatype (Humanoid.MoveTo); words for a job (undo a change, take a screenshot), or words to find in Roblox's creator guides (data stores retry; `roblox WORDS` for those alone); without one the guides are listed, `readme` prints the README"
     )]
     pub topic: Vec<String>,
     #[arg(
@@ -210,6 +225,8 @@ struct InitPlan {
     directories: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     converted: Option<String>,
+    #[serde(rename = "leftOut", skip_serializing_if = "Vec::is_empty")]
+    left_out: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     warning: Option<String>,
 }
@@ -298,6 +315,10 @@ pub fn run_init(args: InitArgs) -> Result<()> {
         converted: rojo_project
             .as_deref()
             .map(|path| relative_display(&root, path)),
+        left_out: match &rojo_project {
+            Some(path) => config::rojo_left_out(path)?,
+            None => Vec::new(),
+        },
         warning: None,
     };
     if args.preview {
@@ -440,31 +461,52 @@ fn validate_init_output_types(files: &[(PathBuf, Vec<u8>)], source_directory: &P
 }
 
 fn format_init_plan(action: &str, plan: &InitPlan, completed: bool) -> String {
-    let (create, update, keep, directories) = if completed {
-        ("created", "updated", "kept", "created directories")
+    let (create, update) = if completed {
+        ("created", "updated")
     } else {
-        ("create", "update", "keep", "create directories")
+        ("create", "update")
     };
-    let converted = plan
-        .converted
-        .as_deref()
-        .map_or(String::new(), |name| format!(", converted {name}"));
+    let directories = plan.directories.iter().map(|path| format!("{path}/"));
+    let created = plan.create.iter().cloned().chain(directories);
+    let mut parts = vec![
+        (create, created.collect::<Vec<_>>()),
+        (update, plan.update.clone()),
+    ];
+    parts.retain(|(_, paths)| !paths.is_empty());
+    if parts.is_empty() {
+        parts.push(("kept", plan.keep.clone()));
+    }
+    let parts = parts
+        .iter()
+        .map(|(verb, paths)| format!("{verb} {}", format_init_paths(paths)));
+    let parts = parts.collect::<Vec<_>>().join("; ");
+    let converted = plan.converted.as_deref().map_or(String::new(), |name| {
+        format!(
+            ", converted {name}{}",
+            config::left_out_note(&plan.left_out)
+        )
+    });
     let warning = plan
         .warning
         .as_deref()
         .map_or(String::new(), |warning| format!("\n{warning}"));
     format!(
-        "{action} {}: {create} {}, {update} {}, {keep} {}, {directories} {}{converted}{warning}",
+        "{action} {}: {parts}{converted}{warning}",
         plan.root.display(),
-        format_init_paths(&plan.create),
-        format_init_paths(&plan.update),
-        format_init_paths(&plan.keep),
-        format_init_paths(&plan.directories),
     )
 }
 
+/// The paths of a plan, with the agent guides as their folder.
 fn format_init_paths(paths: &[String]) -> String {
-    format!("{} [{}]", paths.len(), paths.join(", "))
+    let guides = |path: &&String| path.starts_with("RENIUM/");
+    let mut shown = (paths.iter())
+        .filter(|path| !guides(path))
+        .cloned()
+        .collect::<Vec<_>>();
+    if paths.iter().any(|path| guides(&path)) {
+        shown.push("RENIUM/".to_string());
+    }
+    shown.join(", ")
 }
 
 fn project_package_manager(root: &Path) -> Result<PathBuf> {
@@ -527,10 +569,14 @@ fn create_directories_tracked(path: &Path, created: &mut Vec<PathBuf>) -> Result
     Ok(())
 }
 
-pub fn run_build(args: BuildArgs, global_project: Option<&Path>) -> Result<()> {
+pub fn run_build(mut args: BuildArgs, global_project: Option<&Path>) -> Result<()> {
     crate::app::timing::set_quiet_timings(true);
     crate::set_global_stream_output(args.watch);
     let mut loaded = config::load_project(args.project.as_deref().or(global_project), None)?;
+    if let Some(target) = &mut args.target {
+        let project = ProjectSourceArgs::at(&loaded.root);
+        crate::bytecode::place_names(&project, std::slice::from_mut(target), false)?;
+    }
     let output = args.output.clone().unwrap_or_else(|| {
         let name = loaded
             .project
@@ -649,7 +695,7 @@ pub(crate) fn doctor_result(
             } else if project_marker_exists {
                 "Fix the existing project file, then run `rbx doctor` again".to_string()
             } else {
-                format!("Run `rbx init {}` or pass --project", root.display())
+                format!("Run `rbx init {}` or pass --project", path_word(root))
             }),
         }),
     }
@@ -856,7 +902,10 @@ fn project_marker_exists_from(start: &Path) -> bool {
 }
 
 pub fn run_docs(args: DocsArgs) -> Result<()> {
-    let topic = args.topic.join(" ");
+    let mut topic = args.topic.join(" ");
+    if topic.is_empty() && args.serve {
+        topic = "readme".into();
+    }
     let text = docs_topic(&topic, |topic| {
         crate::cloud::docs::lookup(topic, &crate::cloud::docs::library()?)
     })?;
@@ -1235,7 +1284,6 @@ fn running_published_studio(game_id: i64, place_id: i64) -> Option<Value> {
     if let Some(open) = connected_published_studio(clients, game_id, place_id) {
         return Some(open);
     }
-    #[cfg(any(windows, target_os = "macos"))]
     if let Some(starting) = starting_published_studio(game_id, place_id, clients) {
         return Some(starting);
     }
@@ -1310,42 +1358,39 @@ mod studio_place_tests {
             open_place(&place("123", None), None, true, true, &outside).unwrap(),
         ];
         let opened = open_place(&place("10:123", None), None, false, false, &outside).unwrap();
-        #[cfg(any(windows, target_os = "macos"))]
-        {
-            TEST_EDIT_WINDOWS.set(Some(|| {
-                let now = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap()
-                    .as_secs();
-                let line =
-                    |place: i64| format!("RobloxStudioBeta.exe --placeId {place} --universeId 10");
-                let file = std::env::temp_dir().join("My Place.rbxl");
-                let by_file = format!("RobloxStudioBeta.exe \"{}\"", file.display());
-                vec![
-                    (3, line(555), Some(now)),
-                    (77, line(556), Some(now)),
-                    (78, by_file, Some(now)),
-                ]
-            }));
-            let starting = [555, 556].map(|place| running_published_studio(10, place));
-            let on_file = StudioReopenTarget {
-                file: Some(std::env::temp_dir().join("My Place.rbxl")),
-                game_id: None,
-                place_id: None,
-            };
-            assert_eq!(place_windows(&on_file, &[]), (vec![78], vec![3, 77]));
-            TEST_EDIT_WINDOWS.set(None);
-            assert_eq!(
-                starting,
-                [
-                    None,
-                    Some(
-                        json!({ "ok": true, "alreadyOpen": true, "pid": 77, "gameId": 10, "placeId": 556 })
-                    ),
-                ],
-                "a window the daemon shows connected with another place has moved on"
-            );
-        }
+        TEST_EDIT_WINDOWS.set(Some(|| {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs();
+            let line =
+                |place: i64| format!("RobloxStudioBeta.exe --placeId {place} --universeId 10");
+            let file = std::env::temp_dir().join("My Place.rbxl");
+            let by_file = format!("RobloxStudioBeta.exe \"{}\"", file.display());
+            vec![
+                (3, line(555), Some(now)),
+                (77, line(556), Some(now)),
+                (78, by_file, Some(now)),
+            ]
+        }));
+        let starting = [555, 556].map(|place| running_published_studio(10, place));
+        let on_file = StudioReopenTarget {
+            file: Some(std::env::temp_dir().join("My Place.rbxl")),
+            game_id: None,
+            place_id: None,
+        };
+        assert_eq!(place_windows(&on_file, &[]), (vec![78], vec![3, 77]));
+        TEST_EDIT_WINDOWS.set(None);
+        assert_eq!(
+            starting,
+            [
+                None,
+                Some(
+                    json!({ "ok": true, "alreadyOpen": true, "pid": 77, "gameId": 10, "placeId": 556 })
+                ),
+            ],
+            "a window the daemon shows connected with another place has moved on"
+        );
         crate::daemon::TEST_DAEMON.set(Some(|_, _| Value::Null));
         let project = outside.join("main");
         std::fs::create_dir_all(project.join("src")).unwrap();
@@ -1464,7 +1509,6 @@ fn launch_studio_inner(
     let executable = studio_executable()?;
     let file = resolve_studio_file(file, project, true)?
         .context("No Studio file exists and one could not be built")?;
-    #[cfg(any(windows, target_os = "macos"))]
     if let Some(pid) = studio_pid_with_file_open(&file) {
         return Ok(json!({
             "ok": true,
@@ -1726,7 +1770,6 @@ fn remember_launched_place(project: Option<&Path>, result: &Value) {
 
 /// The Studio process that already has this place file open, so a repeated
 /// `so` reuses it instead of opening a second window on the same file.
-#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn studio_pid_with_file_open(file: &Path) -> Option<u32> {
     let target = StudioReopenTarget {
         file: Some(file.to_path_buf()),
@@ -1763,14 +1806,13 @@ pub fn launch_published_studio(game_id: i64, place_id: i64) -> Result<Value> {
 
 /// A Studio Edit window: its pid, its command line and, when that names a
 /// place, its start in Unix seconds.
-#[cfg(any(windows, target_os = "macos"))]
 type EditWindow = (u32, String, Option<u64>);
 
 /// A test's stand-in for the Studio Edit windows.
-#[cfg(all(test, any(windows, target_os = "macos")))]
+#[cfg(test)]
 type EditWindows = fn() -> Vec<EditWindow>;
 
-#[cfg(all(test, any(windows, target_os = "macos")))]
+#[cfg(test)]
 thread_local! {
     /// The Edit-window stand-in of this test thread.
     pub(crate) static TEST_EDIT_WINDOWS: std::cell::Cell<Option<EditWindows>> =
@@ -1779,11 +1821,9 @@ thread_local! {
 
 /// How long after its start a Studio counts as opening the place its command
 /// line names: the time before its plugin connects.
-#[cfg(any(windows, target_os = "macos"))]
 const STARTING_STUDIO_SECONDS: u64 = 120;
 
 /// The place a Studio Edit window shows, or the one it is still starting on.
-#[cfg(any(windows, target_os = "macos"))]
 fn window_place((pid, line, started): &EditWindow) -> Option<StudioReopenTarget> {
     if let Some(file) = crate::editor::review::local_place_path_for_pid(*pid) {
         return Some(StudioReopenTarget {
@@ -1802,9 +1842,9 @@ fn window_place((pid, line, started): &EditWindow) -> Option<StudioReopenTarget>
 
 /// The Studio Edit windows on the place `target` names, and those on another
 /// one. The server and clients of a running test count as neither, nor does a
-/// window that does not tell its place. A window `clients` shows connected
-/// with another published place has moved on from the one it started on.
-#[cfg(any(windows, target_os = "macos"))]
+/// window that does not tell its place; one whose title names no place file is
+/// on another place than a file. A window `clients` shows connected with
+/// another published place has moved on from the one it started on.
 pub(crate) fn place_windows(
     target: &StudioReopenTarget,
     clients: &[Value],
@@ -1827,7 +1867,11 @@ pub(crate) fn place_windows(
             })
     };
     let told = windows.iter().filter_map(|window| {
-        let place = window_place(window)?;
+        let Some(place) = window_place(window) else {
+            let title = crate::studio::input::studio_window_title(window.0);
+            let of_no_file = title.is_ok_and(|title| !title.contains(".rbxl"));
+            return (wanted.is_some() && of_no_file).then_some((window.0, false));
+        };
         let same = place.file.as_deref().map(canonical) == wanted
             && (place.game_id, place.place_id) == (target.game_id, target.place_id);
         Some((window.0, same && !moved_on(window.0)))
@@ -1837,17 +1881,8 @@ pub(crate) fn place_windows(
     (pids(on), pids(elsewhere))
 }
 
-#[cfg(not(any(windows, target_os = "macos")))]
-pub(crate) fn place_windows(
-    _target: &StudioReopenTarget,
-    _clients: &[Value],
-) -> (Vec<u32>, Vec<u32>) {
-    (Vec::new(), Vec::new())
-}
-
 /// The Studio Edit window still starting on this published place, so a second
 /// open reuses it as a file open reuses a window by its file.
-#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn starting_published_studio(
     game_id: i64,
     place_id: i64,
@@ -1868,7 +1903,6 @@ pub(crate) fn starting_published_studio(
     }))
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 fn edit_windows() -> Vec<EditWindow> {
     crate::studio::automation::test_processes::edit_window_command_lines()
         .into_iter()
@@ -1882,7 +1916,6 @@ fn edit_windows() -> Vec<EditWindow> {
 
 /// The place a Studio command line opens: a place file, or the published
 /// place of `--universeId` and `--placeId`.
-#[cfg(any(windows, target_os = "macos"))]
 fn launched_place(command_line: &str) -> Option<StudioReopenTarget> {
     let mut quoted = false;
     let mut tokens = command_line
@@ -2082,23 +2115,8 @@ pub(crate) fn spawn_studio(
             bundle.display()
         );
     }
-    #[cfg(not(any(windows, target_os = "macos")))]
-    {
-        let mut command = Command::new(executable);
-        command.args(arguments);
-        #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt;
-            command.process_group(0);
-        }
-        let child = command
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .with_context(|| format!("Failed to launch {}", executable.display()))?;
-        Ok(child.id())
-    }
+    #[cfg(target_os = "linux")]
+    vinegar::spawn(executable, arguments)
 }
 
 fn detect_init_source_root(root: &Path) -> Result<PathBuf> {
@@ -2676,48 +2694,23 @@ fn widest_map_line(mut lengths: Vec<usize>, mut room: usize) -> usize {
 /// `Wall1 Part, Wall2 Part, Wall3 Part` becomes `Wall1-3 Part` when the
 /// entries share a prefix, a class and have no children of their own.
 fn fold_sibling_runs(entries: &[String]) -> Vec<String> {
-    fn split(entry: &str) -> Option<(&str, u64, &str)> {
-        let (name, class) = entry.split_once(' ')?;
-        if class.contains('{') {
-            return None;
-        }
-        let number_start = name
-            .char_indices()
-            .rev()
-            .take_while(|(_, c)| c.is_ascii_digit())
-            .last()?
-            .0;
-        let stem = &name[..number_start];
-        let number = name[number_start..].parse::<u64>().ok()?;
-        Some((stem, number, class))
+    fn split(entry: &str) -> Option<(&str, &str)> {
+        entry.rsplit_once(' ').filter(|_| !entry.contains('{'))
     }
-    let mut out = Vec::new();
-    let mut index = 0;
-    while index < entries.len() {
-        let Some((stem, first, class)) = split(&entries[index]) else {
-            out.push(entries[index].clone());
-            index += 1;
-            continue;
-        };
-        let mut last = first;
-        let mut end = index + 1;
-        while end < entries.len() {
-            match split(&entries[end]) {
-                Some((s, n, c)) if s == stem && c == class && n == last + 1 => {
-                    last = n;
-                    end += 1;
-                }
-                _ => break,
+    let run = |entry: &String, next: &String| match (split(entry), split(next)) {
+        (Some((name, class)), Some((next, other))) => class == other && follows_in_run(next, name),
+        _ => false,
+    };
+    (entries.chunk_by(run))
+        .flat_map(|run| match run {
+            [first, _, .., last] => {
+                let (last, class) = split(last).unwrap_or_default();
+                let first = split(first).unwrap_or_default().0;
+                vec![format!("{} {class}", run_name(first, last))]
             }
-        }
-        if end - index >= 3 {
-            out.push(format!("{stem}{first}-{last} {class}"));
-        } else {
-            out.extend(entries[index..end].iter().cloned());
-        }
-        index = end;
-    }
-    out
+            _ => run.to_vec(),
+        })
+        .collect()
 }
 
 pub(crate) fn ensure_agent_instructions(root: &Path) -> Result<()> {
@@ -2728,12 +2721,15 @@ pub(crate) fn ensure_agent_instructions(root: &Path) -> Result<()> {
 }
 
 /// Rewrites the project's guide copies when their text differs from this
-/// build's and returns the names of the files whose text changed; a copy
-/// that differs only in line endings (a CRLF checkout) counts as current.
-pub(crate) fn refresh_outdated_agent_instructions(project: Option<&Path>) -> Result<Vec<String>> {
+/// build's and says what it wrote; a copy that differs only in line endings
+/// (a CRLF checkout) counts as current.
+pub(crate) fn refresh_outdated_agent_instructions(
+    project: Option<&Path>,
+) -> Result<Option<String>> {
     let Some(root) = agent_files_root(project)? else {
-        return Ok(Vec::new());
+        return Ok(None);
     };
+    let had_guides = root.join(PROJECT_INSTRUCTIONS_FILE).exists();
     let same_text = |path: &Path, expected: &[u8]| {
         fs::read(path).is_ok_and(|contents| without_carriage_returns(&contents) == expected)
     };
@@ -2761,10 +2757,23 @@ pub(crate) fn refresh_outdated_agent_instructions(project: Option<&Path>) -> Res
     }
     drop(comparing);
     if changed.is_empty() {
-        return Ok(changed);
+        return Ok(None);
     }
     refresh_agent_instructions(&root)?;
-    Ok(changed)
+    Ok(Some(match changed.len() {
+        _ if !had_guides => {
+            format!(
+                "added the agent guides {PROJECT_INSTRUCTIONS_FILE} and {PROJECT_GUIDES_DIRECTORY}/"
+            )
+        }
+        1 | 2 => format!(
+            "updated {}; reread before the next Renium step",
+            changed.join(", ")
+        ),
+        count => format!(
+            "updated {count} agent guides; reread {PROJECT_INSTRUCTIONS_FILE} before the next Renium step"
+        ),
+    }))
 }
 
 /// The folder that holds the guide copies and the map of the project
@@ -3024,13 +3033,15 @@ fn should_update_instruction_file(path: &Path, replacement: &[u8]) -> Result<boo
     Ok(current != replacement)
 }
 
+/// Builds the project once, and gives what the file lacks or holds beside the
+/// project's files.
 pub(super) fn build_once(
     loaded: &LoadedProject,
     args: &BuildArgs,
     output: &Path,
     emit: bool,
     changed_sources: Option<&[PathBuf]>,
-) -> Result<()> {
+) -> Result<Option<String>> {
     run_optional_toolchains(loaded, args)?;
     let projection = if args.wally == ToolPolicy::Never {
         if let Some(changed_sources) = changed_sources {
@@ -3050,15 +3061,6 @@ pub(super) fn build_once(
         .and_then(OsStr::to_str)
         .unwrap_or(if args.plugin { "rbxm" } else { "rbxl" })
         .to_ascii_lowercase();
-    let temporary = output.with_file_name(format!(
-        ".{}.{}.tmp.{}",
-        output
-            .file_stem()
-            .and_then(OsStr::to_str)
-            .unwrap_or("renium-build"),
-        std::process::id(),
-        extension
-    ));
     let model_output = matches!(extension.as_str(), "rbxm" | "rbxmx");
     let command_target = args
         .target
@@ -3076,141 +3078,51 @@ pub(super) fn build_once(
             "Model and plugin builds require --target or project buildTarget so one subtree is exported"
         );
     }
-    let unbuilt = config::unbuilt_sources_note(loaded)?.filter(|_| !model_output);
-    if crate::project::storage::service_directories(&source_root)?.is_empty() {
+    let unbuilt = match model_output {
+        true => None,
+        false => config::unbuilt_sources_note(loaded)?,
+    };
+    if service_directories(&source_root)?.is_empty() {
         bail!(config::nothing_to_build(
             &loaded.root.join(&loaded.project.source_root),
             unbuilt
         ));
     }
-    let instances = match extension.as_str() {
-        "rbxl" | "rbxlx" | "rbxm" | "rbxmx" => build_project_file(
-            &loaded.root,
-            &source_root,
-            &temporary,
-            &extension,
-            build_target,
-        )?,
+    let (instances, warning) = match extension.as_str() {
+        "rbxm" | "rbxmx" => {
+            let target = build_target.context("The build target is missing")?;
+            crate::rbx::model::build_project_model(&source_root, target, output)?
+        }
+        "rbxl" | "rbxlx" => {
+            let format = RbxPlaceFormat::from_path(output)?;
+            let services = service_directories(&source_root)?
+                .iter()
+                .filter_map(|folder| folder.file_name()?.to_str().map(str::to_string))
+                .filter(|name| !name.starts_with('.'))
+                .collect();
+            let mut place = ProjectPlace::build(&loaded.root, &source_root, services, None)?;
+            place.notes.extend(unbuilt);
+            let instances = place.write(&loaded.root, output, format)?;
+            (
+                instances,
+                (!place.notes.is_empty()).then(|| place.notes.join("\n")),
+            )
+        }
         _ => bail!("Build output must end in .rbxl, .rbxlx, .rbxm, or .rbxmx"),
     };
-    replace_file(&temporary, output)?;
-    if !emit {
-        return Ok(());
+    if emit {
+        crate::app::output::emit_with_warning(
+            json!({
+                "ok": true,
+                "output": output,
+                "format": extension,
+                "instances": instances,
+            }),
+            format!("Built {}", output.display()),
+            warning.clone(),
+        )?;
     }
-    crate::app::output::emit_with_warning(
-        json!({
-            "ok": true,
-            "output": output,
-            "format": extension,
-            "instances": instances,
-        }),
-        format!("Built {}", output.display()),
-        unbuilt,
-    )
-}
-
-fn build_project_file(
-    project_root: &Path,
-    src_root: &Path,
-    output: &Path,
-    format: &str,
-    target: Option<&config::ProjectTarget>,
-) -> Result<usize> {
-    let target_segments = target.map(config::ProjectTarget::segments);
-    let target_ordinals = target.map(config::ProjectTarget::ordinals);
-    let mut services = if let Some(segments) = target_segments.as_ref() {
-        vec![segments[0].clone()]
-    } else {
-        let mut services = Vec::new();
-        for entry in crate::project::storage::service_directories(src_root)? {
-            if let Some(name) = entry.file_name().and_then(|name| name.to_str())
-                && !name.starts_with('.')
-            {
-                services.push(name.to_string());
-            }
-        }
-        services
-    };
-    services.sort();
-    let recorded = match target_segments {
-        Some(_) => Ok(None),
-        None => crate::rbx::model::recorded_import_base(project_root),
-    };
-    let (ahead, build) = rayon::join(
-        || crate::rbx::model::read_base_ahead(None, &recorded, src_root, &services),
-        || crate::rbx::model::build_rbx_place(src_root, services.clone(), None, false, false, true),
-    );
-    let mut build = build?;
-    let mut dom = std::mem::replace(
-        &mut build.dom,
-        rbx_dom_weak::WeakDom::new(rbx_dom_weak::InstanceBuilder::new("DataModel")),
-    );
-    let mut base_roots = None;
-    if let Some(reason) = recorded?.and_then(|recorded| recorded.warning) {
-        crate::log_global(2, format_args!("[renium] {reason}"));
-    }
-    if let Some(ahead) = ahead {
-        let (merged, refs) = crate::rbx::model::merge_build_into_read_base(&build, dom, ahead?)?;
-        dom = merged;
-        base_roots = Some(refs);
-    } else {
-        crate::rbx::encode::finish_place_dom(&mut dom);
-    }
-    if let Some(parent) = output
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-    {
-        fs::create_dir_all(parent)?;
-    }
-    let file = fs::File::create(output)?;
-    let mut writer = std::io::BufWriter::new(file);
-    let roots = if let Some(segments) = target_segments.as_ref() {
-        vec![
-            crate::rbx::model::rbx_dom_instance_by_path_unique(
-                &dom,
-                segments,
-                target_ordinals.as_deref().unwrap_or_default(),
-            )
-            .with_context(|| {
-                format!(
-                    "Build target '{}' does not resolve uniquely",
-                    segments.join(".")
-                )
-            })?,
-        ]
-    } else if let Some(roots) = base_roots {
-        roots
-    } else {
-        build
-            .service_roots
-            .iter()
-            .map(|(_, referent)| *referent)
-            .collect::<Vec<_>>()
-    };
-    drop(build);
-    crate::daemon::memory::release_between_phases();
-    let instances = roots.iter().map(|root| rbx_subtree_size(&dom, *root)).sum();
-    match format {
-        "rbxl" | "rbxm" => rbx_binary::to_writer(&mut writer, &dom, &roots)?,
-        "rbxlx" | "rbxmx" => rbx_xml::to_writer_default(&mut writer, &dom, &roots)?,
-        _ => unreachable!(),
-    }
-    writer.flush()?;
-    writer.get_ref().sync_all()?;
-    Ok(instances)
-}
-
-fn rbx_subtree_size(dom: &rbx_dom_weak::WeakDom, root: rbx_dom_weak::types::Ref) -> usize {
-    let mut count = 0;
-    let mut pending = vec![root];
-    while let Some(referent) = pending.pop() {
-        let Some(instance) = dom.get_by_ref(referent) else {
-            continue;
-        };
-        count += 1;
-        pending.extend(instance.children().iter().copied());
-    }
-    count
+    Ok(warning)
 }
 
 fn run_optional_toolchains(loaded: &LoadedProject, args: &BuildArgs) -> Result<()> {
@@ -3219,7 +3131,7 @@ fn run_optional_toolchains(loaded: &LoadedProject, args: &BuildArgs) -> Result<(
         if !wally_manifest.is_file() {
             bail!("--wally always requires {}", wally_manifest.display());
         }
-        crate::project::package_links::sync_wally_packages_result(SyncWallyPackagesArgs {
+        let synced = sync_wally_packages_result(SyncWallyPackagesArgs {
             project: ProjectSourceArgs {
                 project_root: loaded.root.clone(),
                 src_root: loaded.project.source_root.clone(),
@@ -3240,7 +3152,29 @@ fn run_optional_toolchains(loaded: &LoadedProject, args: &BuildArgs) -> Result<(
             skip_install: false,
             details: false,
             pretty: false,
-        })?;
+        });
+        let has_packages = || {
+            ["Packages", "ServerPackages", "DevPackages"]
+                .iter()
+                .any(|name| loaded.root.join(name).is_dir())
+        };
+        match synced {
+            Err(error)
+                if args.wally == ToolPolicy::Auto
+                    && error.is::<WallyMissing>()
+                    && has_packages() =>
+            {
+                crate::log_global(
+                    3,
+                    format_args!(
+                        "[renium] Wally is not installed, so the build has the packages the project already has; `rbx wally --skip-install` imports a packages folder that the project does not map"
+                    ),
+                );
+            }
+            synced => {
+                synced?;
+            }
+        }
     }
     let package = loaded.root.join("package.json");
     let roblox_ts_detected = package_uses_roblox_ts(&package)?;
@@ -3316,11 +3250,19 @@ fn write_doctor_bundle(path: &Path, result: &Value, project_path: Option<&Path>)
 
 fn docs_topic(topic: &str, roblox: impl FnOnce(&str) -> Result<String>) -> Result<String> {
     let topic = topic.trim();
-    if topic.is_empty() {
-        return Ok(CLI_DOCS.to_string());
+    let topic = topic.strip_prefix("rbx ").unwrap_or(topic);
+    let needle = match topic {
+        "" => "guides".into(),
+        topic => topic.to_ascii_lowercase(),
+    };
+    let guide = needle.replace('\\', "/");
+    let guide = guide.trim_start_matches("renium/").trim_end_matches(".md");
+    match guide {
+        "readme" => return Ok(CLI_DOCS.to_string()),
+        "renium" => return Ok(EMBEDDED_AGENT_INSTRUCTIONS.to_string()),
+        _ => {}
     }
-    let needle = topic.to_ascii_lowercase();
-    let guide = format!("{}.md", needle.trim_end_matches(".md"));
+    let guide = format!("{guide}.md");
     if let Some((_, contents)) = EMBEDDED_AGENT_GUIDES
         .iter()
         .find(|(name, _)| name.eq_ignore_ascii_case(&guide))
@@ -3330,13 +3272,19 @@ fn docs_topic(topic: &str, roblox: impl FnOnce(&str) -> Result<String>) -> Resul
     if let Some(topic) = topic.strip_prefix("roblox ") {
         return roblox(topic);
     }
-    let (commands, whole) = docs_for_job(topic);
+    let roblox_class = topic.starts_with(|first: char| first.is_ascii_uppercase())
+        && !topic.contains(' ')
+        && rbx_reflection_database::get()
+            .is_ok_and(|database| database.classes.contains_key(topic));
+    let (commands, whole) = if roblox_class || topic.is_empty() {
+        (String::new(), false)
+    } else {
+        docs_for_job(topic)
+    };
     if whole {
         return Ok(commands);
     }
     let lines = CLI_DOCS.lines().collect::<Vec<_>>();
-    let roblox_class =
-        rbx_reflection_database::get().is_ok_and(|database| database.classes.contains_key(topic));
     let Some(start) = lines
         .iter()
         .position(|line| {
@@ -3400,7 +3348,8 @@ fn daemon_status_values(name: Option<&str>) -> Result<Vec<Value>> {
             continue;
         }
         let alive = daemon.is_running();
-        let endpoint = daemon_endpoint(&daemon).ok();
+        // Another daemon may have taken the port of one that ended.
+        let endpoint = daemon_endpoint(&daemon).ok().filter(|_| alive);
         let activity = endpoint.and_then(|address| {
             crate::automation::client::daemon_activity(address, Duration::from_millis(250))
         });
@@ -3442,15 +3391,17 @@ fn stop_recorded_daemon(
         fs::remove_file(path)?;
         return Ok(format!("Removed stale daemon discovery {}", path.display()));
     }
+    let mut cut_off = String::new();
     if !force {
-        let endpoint = daemon_endpoint(daemon).with_context(|| {
-            format!("Daemon '{name}' has no valid control endpoint; use --force to stop it")
+        let activity = daemon_endpoint(daemon).ok().and_then(|endpoint| {
+            crate::automation::client::daemon_activity(endpoint, Duration::from_millis(250))
+        });
+        let activity = activity.with_context(|| {
+            format!("Daemon '{name}' does not answer; `rbx dm stop {name} --force` ends it")
         })?;
-        if !crate::automation::client::daemon_endpoint_available(
-            endpoint,
-            Duration::from_millis(250),
-        ) {
-            bail!("Daemon '{name}' is not responding; use --force to stop it");
+        if let Some(active) = activity["active"].as_array().filter(|a| !a.is_empty()) {
+            let serving = crate::automation::client::serving(active);
+            cut_off = format!(" and cut off {serving}, which may be half done");
         }
     }
     terminate_recorded_daemon(daemon.pid)?;
@@ -3466,7 +3417,7 @@ fn stop_recorded_daemon(
     if path.exists() {
         fs::remove_file(path)?;
     }
-    Ok(format!("Stopped daemon '{name}'"))
+    Ok(format!("Stopped daemon '{name}'{cut_off}"))
 }
 
 #[cfg(test)]
@@ -3777,24 +3728,25 @@ pub(crate) fn resolve_studio_file(
 }
 
 pub(crate) fn studio_executable() -> Result<PathBuf> {
-    if cfg!(windows) {
-        return newest_studio_executable(
+    #[cfg(windows)]
+    {
+        newest_studio_executable(
             ["LOCALAPPDATA", "ProgramFiles", "ProgramFiles(x86)"]
                 .into_iter()
                 .filter_map(env::var_os)
                 .map(|root| PathBuf::from(root).join("Roblox/Versions")),
-        );
+        )
     }
-    if cfg!(target_os = "macos") {
-        #[cfg(target_os = "macos")]
-        {
-            let studio = crate::studio::native::serializer::setup_studio_patch(false)?;
-            return Ok(studio.join("Contents/MacOS/RobloxStudio"));
-        }
+    #[cfg(target_os = "macos")]
+    {
+        let studio = crate::studio::native::serializer::setup_studio_patch(false)?;
+        Ok(studio.join("Contents/MacOS/RobloxStudio"))
     }
-    bail!("Roblox Studio is only available on Windows and macOS")
+    #[cfg(target_os = "linux")]
+    vinegar::launcher(&env::var_os("PATH").unwrap_or_default())
 }
 
+#[cfg(windows)]
 fn newest_studio_executable(versions: impl IntoIterator<Item = PathBuf>) -> Result<PathBuf> {
     let mut newest = None;
     for root in versions {
@@ -3853,13 +3805,16 @@ fn run_checked(command: &mut Command, label: &str) -> Result<()> {
 }
 
 fn find_command(name: &str) -> Option<PathBuf> {
-    let path = env::var_os("PATH")?;
+    find_command_in(&env::var_os("PATH")?, name)
+}
+
+fn find_command_in(path: &OsStr, name: &str) -> Option<PathBuf> {
     let extensions: &[&str] = if cfg!(windows) {
         &[".exe", ".cmd", ".bat", ""]
     } else {
         &[""]
     };
-    for directory in env::split_paths(&path) {
+    for directory in env::split_paths(path) {
         for extension in extensions {
             let candidate = directory.join(format!("{name}{extension}"));
             if candidate.is_file() {
@@ -3904,70 +3859,6 @@ fn safe_file_stem(value: &str) -> String {
     output
 }
 
-fn replace_file(source: &Path, target: &Path) -> Result<()> {
-    if let Some(parent) = target.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    #[cfg(not(windows))]
-    {
-        fs::rename(source, target)
-            .with_context(|| format!("Failed to replace {}", target.display()))
-    }
-    #[cfg(windows)]
-    {
-        let backup = target.with_file_name(format!(
-            ".{}.previous",
-            target
-                .file_name()
-                .and_then(OsStr::to_str)
-                .unwrap_or("renium")
-        ));
-        if !target.exists() && backup.is_file() {
-            fs::rename(&backup, target).with_context(|| {
-                format!(
-                    "Failed to recover {} from {}",
-                    target.display(),
-                    backup.display()
-                )
-            })?;
-        }
-        if !target.exists() {
-            return fs::rename(source, target)
-                .with_context(|| format!("Failed to replace {}", target.display()));
-        }
-        if backup.is_file() {
-            fs::remove_file(&backup)?;
-        }
-        fs::rename(target, &backup)
-            .with_context(|| format!("Failed to preserve {}", target.display()))?;
-        if let Err(error) = fs::rename(source, target) {
-            if let Err(restore_error) = fs::rename(&backup, target) {
-                return Err(error)
-                    .with_context(|| format!("Failed to replace {}", target.display()))
-                    .context(format!(
-                        "Failed to restore {} from {}: {restore_error}",
-                        target.display(),
-                        backup.display()
-                    ));
-            }
-            return Err(error).with_context(|| format!("Failed to replace {}", target.display()));
-        }
-        if !target.is_file() {
-            bail!("Replacement target was not committed: {}", target.display());
-        }
-        if let Err(error) = fs::remove_file(&backup) {
-            crate::log_global(
-                2,
-                format_args!(
-                    "Build succeeded, but backup cleanup failed for {}: {error}",
-                    backup.display()
-                ),
-            );
-        }
-        Ok(())
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3975,7 +3866,9 @@ mod tests {
     #[test]
     fn docs_keep_the_renium_topics_and_ask_roblox_for_the_rest() {
         let docs = |topic| docs_topic(topic, |topic| Ok(format!("Roblox: {topic}"))).unwrap();
-        assert!(docs("").starts_with("# Renium CLI"));
+        assert!(docs("").starts_with("## Guides"));
+        assert!(docs("readme").starts_with("# Renium CLI"));
+        assert!(docs("RENIUM.md").contains("# Renium for agents"));
         assert!(docs("sync").starts_with("# Sync"));
         for (topic, command, section) in [
             ("live sync", "rbx lon: ", "## Live Sync"),
@@ -3984,9 +3877,44 @@ mod tests {
             ("close studio", "rbx sx: ", "rbx docs roblox close studio"),
             ("logs", "rbx co: ", "rbx docs "),
             ("sc", "rbx sc: ", "## Capture"),
-            // Roblox has pages on these too.
+            ("find text in scripts", "rbx sg: ", "rbx docs "),
+            ("Replace text in scripts", "rbx se: ", "rbx docs "),
+            ("write a new script", "rbx se --new: ", "rbx docs "),
+            ("what changed?", "rbx cmp: ", "rbx docs "),
+            ("restart play", "rbx play -r: ", "rbx docs "),
+            ("add a part", "rbx ba: ", "rbx docs "),
+            (
+                "preview a closed window",
+                "rbx sc --preview: ",
+                "## Capture",
+            ),
+            ("import html as ui", "rbx ba --batch: ", "no HTML import"),
+            ("set property", "rbx bs: ", "rbx docs "),
+            ("save the place", "rbx sx --save: ", "rbx bep: "),
+            ("rbx inp", "rbx inp: ", "rbx docs "),
+            ("bs values", "rbx bs: ", "rbx docs "),
+            ("sync conflicts", "rbx lon: ", "## Sync conflicts"),
+            ("conflicts", "rbx lon: ", "rbx docs "),
+            ("run a check again", "rbx do: ", "rbx docs "),
+            ("walk to a point", "rbx go: ", "Roblox: walk to"),
+            ("go", "rbx go: ", "rbx docs "),
+            ("switch device", "rbx dev: ", "rbx docs "),
+            ("memory leak", "rbx perf: ", "rbx docs "),
+            ("frame rate", "rbx perf: ", "rbx docs "),
+            ("wait for something", "rbx wait: ", "Roblox: wait"),
+            ("RENIUM/playtest.md", "# Play", "rbx play -r"),
+            // Roblox has pages on these too, or on a word they leave open.
             ("wait", "rbx wait: ", "Roblox: wait"),
             ("mouse", "rbx inp: ", "Roblox: mouse"),
+            ("click a button", "rbx inp: ", "Roblox: click a button"),
+            ("list players", "rbx cs: ", "Roblox: list players"),
+            ("import a model", "rbx mip: ", "Roblox: import a model"),
+            ("test with two players", "rbx play -p 2: ", "Roblox: "),
+            (
+                "change many buttons at once",
+                "rbx bs --where: ",
+                "Roblox: ",
+            ),
         ] {
             let text = docs(topic);
             assert!(
@@ -3995,7 +3923,18 @@ mod tests {
             );
         }
         assert_eq!(docs("roblox undo"), "Roblox: undo");
-        for topic in ["Model", "Focus", "Humanoid.MoveTo", "data stores retry"] {
+        for topic in [
+            "Model",
+            "Players",
+            "Focus",
+            "Humanoid.MoveTo",
+            "string.find",
+            "data stores retry",
+            "save player data",
+            "touch a part to give coins",
+            "walk speed",
+            "point light",
+        ] {
             assert_eq!(docs(topic), format!("Roblox: {topic}"));
         }
     }
@@ -4029,9 +3968,17 @@ mod tests {
         );
         assert_eq!(value["tree"]["ReplicatedStorage"]["$path"], "src/shared");
         assert!(root.join(PROJECT_INSTRUCTIONS_FILE).is_file());
-        assert!(
-            refresh_outdated_agent_instructions(Some(&root.join(PROJECT_FILE_NAME)))?.is_empty()
+        let refreshed = || refresh_outdated_agent_instructions(Some(&root.join(PROJECT_FILE_NAME)));
+        assert_eq!(refreshed()?, None);
+        fs::remove_dir_all(root.join(PROJECT_GUIDES_DIRECTORY))?;
+        let every = format!(
+            "updated {} agent guides; reread RENIUM.md before the next Renium step",
+            agent_guides()?.len()
         );
+        assert_eq!(refreshed()?, Some(every));
+        fs::remove_file(root.join(PROJECT_INSTRUCTIONS_FILE))?;
+        let added = "added the agent guides RENIUM.md and RENIUM/".to_string();
+        assert_eq!(refreshed()?, Some(added));
         fs::remove_file(root.join(PROJECT_FILE_NAME))?;
         fs::remove_file(root.join("default.project.json"))?;
         fs::write(root.join(EXPERIENCE_FILE), r#"{"gameId":1,"places":{}}"#)?;
@@ -4111,9 +4058,15 @@ mod tests {
         .unwrap();
         let removed = root.join(PROJECT_GUIDES_DIRECTORY).join("removed.md");
         fs::write(&removed, "old guide").unwrap();
-        let changed =
-            refresh_outdated_agent_instructions(Some(&root.join(PROJECT_FILE_NAME))).unwrap();
-        assert!(changed.contains(&PROJECT_INSTRUCTIONS_FILE.to_string()));
+        let refreshed =
+            || refresh_outdated_agent_instructions(Some(&root.join(PROJECT_FILE_NAME))).unwrap();
+        assert_eq!(
+            refreshed().unwrap(),
+            format!(
+                "updated RENIUM.md, RENIUM/{}; reread before the next Renium step",
+                guides[0].0.display()
+            )
+        );
         assert_eq!(
             fs::read(root.join(PROJECT_INSTRUCTIONS_FILE)).unwrap(),
             agent_instructions().unwrap()
@@ -4125,20 +4078,12 @@ mod tests {
             );
         }
         assert!(!removed.exists());
-        assert!(
-            refresh_outdated_agent_instructions(Some(&root.join(PROJECT_FILE_NAME)))
-                .unwrap()
-                .is_empty()
-        );
+        assert_eq!(refreshed(), None);
         let crlf = String::from_utf8(agent_instructions().unwrap())
             .unwrap()
             .replace('\n', "\r\n");
         fs::write(root.join(PROJECT_INSTRUCTIONS_FILE), &crlf).unwrap();
-        assert!(
-            refresh_outdated_agent_instructions(Some(&root.join(PROJECT_FILE_NAME)))
-                .unwrap()
-                .is_empty()
-        );
+        assert_eq!(refreshed(), None);
         assert_eq!(
             fs::read_to_string(root.join(PROJECT_INSTRUCTIONS_FILE)).unwrap(),
             crlf

@@ -646,17 +646,15 @@ impl EditorChangeSet {
     }
 
     /// Leaves of the rows of `edited` instances the values the edit gave
-    /// them; one the files hold no more goes back to its default. Returns the
-    /// rows as they were.
-    pub(crate) fn keep_edited(&mut self, edited: &[EditedValues]) -> Vec<EditorPropertyChange> {
+    /// them; one the files hold no more goes back to its default.
+    pub(crate) fn keep_edited(&mut self, edited: &[EditedValues]) {
         let edited = EditedValues::names_by_id(edited);
         let Some(database) = (!edited.is_empty())
             .then(|| rbx_reflection_database::get().ok())
             .flatten()
         else {
-            return Vec::new();
+            return;
         };
-        let whole = self.property_changes.clone();
         for change in &mut self.property_changes {
             let Some(names) = (change.settings_id.as_deref()).and_then(|id| edited.get(id)) else {
                 continue;
@@ -693,20 +691,17 @@ impl EditorChangeSet {
             }
         }
         self.drop_empty_rows();
-        whole
     }
 
-    /// Gives each `edited` instance that Studio has a mere lookup, by values
-    /// other than the edited ones, and each at a path of `missing` its `whole`
-    /// row back.
-    pub(crate) fn place_edited(
+    /// Makes each `edited` instance a mere lookup, by values other than the
+    /// edited ones, and returns those at a path of `missing`.
+    pub(crate) fn look_up_edited(
         &mut self,
         edited: &[EditedValues],
-        whole: Vec<EditorPropertyChange>,
         missing: &HashSet<(Vec<String>, Vec<usize>)>,
-    ) {
+    ) -> Vec<String> {
         let edited = EditedValues::names_by_id(edited);
-        let mut created = HashSet::new();
+        let mut lacking = Vec::new();
         for instance in self
             .instance_changes
             .iter_mut()
@@ -720,8 +715,7 @@ impl EditorChangeSet {
                 instance.path_ordinals.clone(),
             );
             if missing.contains(&path) {
-                created.insert(instance.settings_id.clone());
-                continue;
+                lacking.push(instance.settings_id.clone());
             }
             instance.anchor_only = true;
             for name in *names {
@@ -731,12 +725,7 @@ impl EditorChangeSet {
                 };
             }
         }
-        let is_created = |row: &EditorPropertyChange| {
-            (row.settings_id.as_ref()).is_some_and(|id| created.contains(id))
-        };
-        self.property_changes.retain(|row| !is_created(row));
-        self.property_changes
-            .extend(whole.into_iter().filter(is_created));
+        lacking
     }
 
     /// Takes out of the rows the values no plugin API sets, for the native

@@ -615,4 +615,60 @@ object("TextButton", hud, "Menu", 100, 10, 36, 36)
 lines = screenTold("Hud.Pause") .. screenTold("Hud.Menu")
 assert(lines == "Hud.Menu: under Roblox's top bar buttons", "On a phone with a cutout: " .. lines)
 
+-- A picture the plugin takes shows a preview, crosses the bridge in pieces and
+-- is let go of.
+local released = 0
+local preview = { Parent = services.CoreGui }
+services.CaptureService = {
+	CaptureScreenshot = function(_, taken)
+		assert(preview.Parent == StarterGui)
+		taken("rbxtemp://7")
+	end,
+}
+services.AssetService = {
+	CreateEditableImageAsync = function(_, content)
+		assert(content == "rbxtemp://7")
+		return {
+			Size = Vector2.new(2, 1),
+			ReadPixelsBuffer = function()
+				return buffer.fromstring("RGBArgba")
+			end,
+			Destroy = function()
+				released += 1
+			end,
+		}
+	end,
+}
+services.StudioService = {}
+services.EncodingService = {
+	CompressBuffer = function(_, pixels)
+		return pixels
+	end,
+	Base64Encode = function(_, packed)
+		return packed
+	end,
+}
+environment.Enum = setmetatable({ CompressionAlgorithm = {} }, { __index = Enum })
+local picture = load("BridgePicture").create(load("BridgeChunking"), {
+	preview = function(token)
+		return if token == "one" then preview else nil
+	end,
+	move = function(screen, parent)
+		screen.Parent = parent
+	end,
+})
+local taken = picture.takePicture({ preview = "one" })
+assert(preview.Parent == services.CoreGui)
+local pieces, start, total = {}, 1, nil
+repeat
+	local piece = picture.readPicture({ content = taken.content, chunkStart = start, maxLen = 5 })
+	table.insert(pieces, piece.chunk)
+	start, total = piece.nextStart, piece.total
+until start > total
+assert(taken.ok and table.concat(pieces) == "2 1\nRGBArgba" and #pieces == 3 and released == 1)
+assert(picture.readPicture({ chunkStart = 2, maxLen = 5 }).total == 0, "Nothing is kept after the last piece")
+services.StudioService.ActiveScript = { Name = "Main" }
+local hidden, why = pcall(picture.readPicture, { content = taken.content, chunkStart = 1, maxLen = 5 })
+assert(not hidden and string.find(why, "the script Main in front"), "A view behind a script draws no world")
+
 print("looks workloads passed")

@@ -9,6 +9,7 @@ local RAW_CHUNK_METHODS = {
 	readEditorBinaryExport = true,
 	readEditorBinaryExportBatch = true,
 	getSourceRangeBatchCompactChunk = true,
+	readPicture = true,
 }
 
 function BridgeTransport.sendEnvelope(client, envelope)

@@ -186,7 +186,7 @@ fn server_logs(
             filter_logs(body, grep, severities)
         })
     };
-    for (job, response) in super::read_many(&jobs, fetch) {
+    for (job, response) in super::read_many(4, &jobs, fetch) {
         match response {
             Ok(body) => {
                 if body["more"] == true

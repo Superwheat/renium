@@ -501,25 +501,16 @@ pub(crate) fn run(args: OpenCloudArgs, project: Option<&Path>) -> Result<()> {
     let oauth_env = args.oauth_env.clone();
     let anonymous = args.anonymous;
     let access = |identity| Access::new(identity, &key_env, oauth_env.as_deref(), anonymous);
-    let context = |selected: CloudIdentity, fetch: bool| {
-        let credential = super::transport::CloudAuth::from_env(
+    let explained = |error: anyhow::Error, selected: CloudIdentity, fetch: bool| {
+        // Without a credential the error says itself what is missing.
+        let Ok(credential) = super::transport::CloudAuth::from_env(
             anonymous,
             &key_env,
             oauth_env.as_deref(),
             "rbx oc key list",
-        )
-        .map(|auth| auth.name().to_owned())
-        .unwrap_or_else(|_| {
-            args.key.as_ref().map_or_else(
-                || {
-                    format!(
-                        "unavailable credential in {}",
-                        oauth_env.as_deref().unwrap_or(&key_env)
-                    )
-                },
-                |name| format!("unavailable key {name}"),
-            )
-        });
+        ) else {
+            return error;
+        };
         let bound = config::try_load_project(project, None)
             .ok()
             .flatten()
@@ -551,10 +542,11 @@ pub(crate) fn run(args: OpenCloudArgs, project: Option<&Path>) -> Result<()> {
                 source(selected.place_id, args.place_id, selected_place, bound.1)
             )
         };
-        format!(
-            "Used {place}universe {} ({}), {credential}. Check `rbx oc key list` and select `--key NAME --universe ID --place-id ID`",
+        anyhow::anyhow!(
+            "{error:#}. Used {place}universe {} ({}), {}. Check `rbx oc key list` and select `--key NAME --universe ID --place-id ID`",
             label(selected.game_id),
-            source(selected.game_id, args.universe, selected_universe, bound.0)
+            source(selected.game_id, args.universe, selected_universe, bound.0),
+            credential.name()
         )
     };
     let native = |category, mut route: RouteArgs| {
@@ -570,8 +562,9 @@ pub(crate) fn run(args: OpenCloudArgs, project: Option<&Path>) -> Result<()> {
         }
         let selected = identity()?;
         let result = super::routes::run(category, &access(selected), route, |_| {});
-        if category == "place" && action == "history" {
-            result.map_err(|error| anyhow::anyhow!("{error:#}. {}", context(selected, false)))
+        // Without a place the error says itself what to pass.
+        if category == "place" && action == "history" && selected.place_id.is_some() {
+            result.map_err(|error| explained(error, selected, false))
         } else {
             result
         }
@@ -606,6 +599,7 @@ pub(crate) fn run(args: OpenCloudArgs, project: Option<&Path>) -> Result<()> {
             let identity =
                 fetch_identity(project, args.universe, args.place_id, fetch.name.as_deref())?;
             let root = fetch.project_root.clone();
+            let named = fetch.name.is_some() || identity.place_id.or(identity.game_id).is_some();
             let mut fetched = super::discovery::fetch_command(
                 identity,
                 &key_env,
@@ -617,7 +611,10 @@ pub(crate) fn run(args: OpenCloudArgs, project: Option<&Path>) -> Result<()> {
                     version: fetch.version,
                 },
             )
-            .map_err(|error| anyhow::anyhow!("{error:#}. {}", context(identity, true)))?;
+            .map_err(|error| match named {
+                true => explained(error, identity, true),
+                false => error,
+            })?;
             if let Some(root) = root {
                 let file = PathBuf::from(fetched["file"].as_str().unwrap_or_default());
                 super::discovery::import_into(&root, &file).with_context(|| {

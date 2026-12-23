@@ -153,7 +153,6 @@ impl NetworkRequest {
         Ok(())
     }
 
-    #[cfg(any(windows, target_os = "macos"))]
     fn resolve_preset(&mut self) {
         if let Some(preset) = self.preset {
             let base = preset.values();
@@ -207,7 +206,6 @@ pub(crate) fn command(args: NetworkArgs) -> Result<()> {
 
 // NetworkSettings belong to a process. Never pretend a shared process is a
 // per-client override, or change the server's settings in place of a client.
-#[cfg(any(windows, target_os = "macos", test))]
 fn verify_scope(
     clients: &[Value],
     runtime: &str,
@@ -255,7 +253,6 @@ fn verify_scope(
     Ok(())
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn result(
     parameters: &Value,
     bridge: &BridgeServer,
@@ -320,11 +317,6 @@ pub(crate) fn result(
     result["player"] = json!(request.player);
     result["preset"] = json!(request.preset);
     Ok(result)
-}
-
-#[cfg(not(any(windows, target_os = "macos")))]
-pub(crate) fn result(_: &Value, _: &BridgeServer, _: f64) -> Result<Value> {
-    bail!("Studio network simulation requires Windows or macOS")
 }
 
 #[cfg(test)]

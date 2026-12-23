@@ -64,7 +64,7 @@ impl NativePropertyBatch {
                 0,
                 data_model_task_context(&memory, studio, &layout, &model)?,
             ),
-            (8, studio.base + layout.submit_task),
+            (8, studio.base + layout.tasks.submit),
             (32, model.owner),
             (72, model.layout.class_descriptor),
             (131488, parent_offset(&memory, &model)?),

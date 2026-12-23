@@ -421,7 +421,7 @@ impl Session {
         let Ok(edit) = bridge.runtime_id_for_studio_pid(BridgeTarget::Edit, self.pid) else {
             return true;
         };
-        let Ok(state) = PlayState::read(&bridge, &edit) else {
+        let Ok(state) = PlayState::read(&bridge, &edit, PLAY_POLL_LIMIT) else {
             return true;
         };
         let is_connected = !state.running.is_empty() || !state.closing.is_empty();
@@ -720,7 +720,7 @@ mod tests {
     fn code_for_studio_is_valid_with_any_name() {
         let names = [("NAME", "a\"\\\n"), ("SCOPE", ""), ("KEY", "]]1")];
         for code in [FIND_USES, PROBE, READ_OBJECT, READ_NUMBER, READ_ADDRESS] {
-            cooperative_luau(&with_names(code, &names)).unwrap();
+            validate_luau_syntax(&with_names(code, &names)).unwrap();
         }
     }
 

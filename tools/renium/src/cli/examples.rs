@@ -1,7 +1,7 @@
 pub(super) const COMMAND_EXAMPLES: &[(&str, &str)] = &[
     (
         "native-probe",
-        "Examples:\n  rbx native-probe --pid 1234\n  rbx native-probe --pid 1234 --require-native",
+        "Examples:\n  rbx native-probe --pid 1234\n  rbx native-probe --pid 1234 --require-native\n  rbx native-probe --studio PATH_TO_STUDIO_EXECUTABLE",
     ),
     (
         "native-patch",
@@ -13,7 +13,7 @@ pub(super) const COMMAND_EXAMPLES: &[(&str, &str)] = &[
     ),
     (
         "fps",
-        "Examples:\n  rbx fps unlock --global\n  rbx fps status --global\n  rbx fps default --global\n  rbx fps unlock\n  rbx fps unlock --player 1\n  rbx fps unlock --server\n  rbx fps default\n  rbx fps status",
+        "Examples:\n  rbx fps unlock --global\n  rbx fps status --global\n  rbx fps default --global\n  rbx fps unlock\n  rbx fps unlock -p 1\n  rbx fps unlock --server\n  rbx fps default\n  rbx fps status",
     ),
     (
         "publish",
@@ -25,7 +25,7 @@ pub(super) const COMMAND_EXAMPLES: &[(&str, &str)] = &[
     ),
     (
         "perf",
-        "Examples:\n  rbx perf snapshot --player 1\n  rbx perf start --player 1 --seconds 10\n  rbx perf stop --player 1 --capture ID\n  rbx perf export --player 1 --capture ID",
+        "Examples:\n  rbx perf --player 1 --seconds 5   frame rate, slowest frames and scripts, memory\n  rbx perf --server --seconds 5\n  rbx perf heap --server --top 10   what stays in memory, and which script holds it\n\nTo act meanwhile:\n  rbx perf start --player 1 --seconds 60\n  rbx perf stop --player 1   the same answer; export writes every frame to a file\n\nOne frame in detail:\n  rbx perf micro-start --player 1\n  rbx perf micro-stop --player 1\n  rbx perf analyze PATH.gprx --scope ShopGlow",
     ),
     (
         "gfx",
@@ -48,7 +48,7 @@ pub(super) const COMMAND_EXAMPLES: &[(&str, &str)] = &[
     ("xp", "Examples:\n  rbx xp src/Workspace/Door"),
     (
         "cfg",
-        "Examples:\n  rbx cfg list\n  rbx cfg get liveSync.initialSyncPriority\n  rbx cfg set liveSync.initialSyncPriority reconcile",
+        "Examples:\n  rbx cfg list\n  rbx cfg get liveSync.initialSyncPriority\n  rbx cfg set liveSync.initialSyncPriority reconcile\n  rbx cfg set services Workspace,Lighting",
     ),
     ("ad", "Examples:\n  rbx ad validate"),
     (
@@ -63,7 +63,7 @@ pub(super) const COMMAND_EXAMPLES: &[(&str, &str)] = &[
     ),
     (
         "cmp",
-        "Examples:\n  rbx cmp Place.rbxl\n  rbx cmp Before.rbxl After.rbxlx --all\n  rbx cmp HEAD\n  rbx cmp studio --path Workspace.Map",
+        "Examples:\n  rbx cmp Place.rbxl\n  rbx cmp Before.rbxl After.rbxlx --all\n  rbx cmp HEAD\n  rbx cmp lobby arena   # two places of the project\n  rbx cmp studio --path Workspace.Map\n  rbx cmp Car.rbxm --path Workspace.Cars.Car",
     ),
     ("dr", "Examples:\n  rbx dr"),
     (
@@ -86,7 +86,7 @@ pub(super) const COMMAND_EXAMPLES: &[(&str, &str)] = &[
     ),
     (
         "ip",
-        "Examples:\n  rbx ip ./Shared.server.luau --path-json '[\"ServerScriptService\",\"Shared\"]'\n  rbx ip ./SharedFolder --destination src/ReplicatedStorage/Shared --dry-run\n  rbx mip ServerStorage Cars -m car.rbxm   # model files",
+        "Examples:\n  rbx ip ./Shared.server.luau --path-json ServerScriptService.Shared\n  rbx ip ./SharedFolder --destination src/ReplicatedStorage/Shared --dry-run\n  rbx mip ServerStorage Cars -m car.rbxm   # model files",
     ),
     (
         "cr",
@@ -98,13 +98,16 @@ pub(super) const COMMAND_EXAMPLES: &[(&str, &str)] = &[
     ),
     (
         "mv",
-        "Examples:\n  rbx mv Workspace Lobby.Pad -I Props\n  rbx mv Workspace Lobby.Pad -I ReplicatedStorage.Props",
+        "Examples:\n  rbx mv Workspace Lobby.Pad Lobby.Sign -I Props\n  rbx mv Workspace Lobby.Pad -I ReplicatedStorage.Props\n  rbx mv Workspace Map --where 'SM_Barrier*' -I Map.Barriers",
     ),
     (
         "rn",
         "Examples:\n  rbx rn Workspace Lobby.Door Gate\n  rbx rn Workspace Lobby --where Glass --replace Glass Window",
     ),
-    ("rm", "Examples:\n  rbx rm Workspace Lobby.Door"),
+    (
+        "rm",
+        "Examples:\n  rbx rm Workspace Lobby.Door Lobby.Sign\n  rbx rm Workspace Lobby --where Trim",
+    ),
     ("upl", "Examples:\n  rbx upl ReplicatedStorage.testPackage"),
     ("pd", "Examples:\n  rbx pd ReplicatedStorage.testPackage"),
     (
@@ -140,8 +143,14 @@ pub(super) const COMMAND_EXAMPLES: &[(&str, &str)] = &[
         "pf",
         "Examples:\n  rbx pf ls\n  rbx pf use iphone-11\n  rbx pf show\n  rbx pf off\n  rbx pf adv cpu=25 cores=2 headroom=1g prio=low",
     ),
-    ("as", "Examples:\n  rbx as \"sports car\" --limit 10"),
-    ("ai", "Examples:\n  rbx ai 123456789"),
+    (
+        "as",
+        "Examples:\n  rbx as \"sports car\" --limit 10\n  rbx as \"coin icon\" --type Decal",
+    ),
+    (
+        "ai",
+        "Examples:\n  rbx ai 123456789 --parent Workspace.Trees --name Palm",
+    ),
     ("gm", "Examples:\n  rbx gm \"small wooden cabin\""),
     ("js", "Examples:\n  rbx js job-id --wait-seconds 30"),
     (
@@ -243,7 +252,7 @@ pub(super) const COMMAND_EXAMPLES: &[(&str, &str)] = &[
     ),
     (
         "rev",
-        "Examples:\n  rbx rev --list\n  rbx rev --path src/ServerScriptService/Main.server.luau\n  rbx rev --sync latest\n  rbx rev --service Workspace --settings-id editor:item",
+        "Examples:\n  rbx rev --list\n  rbx rev --path src/ServerScriptService/Main.server.luau\n  rbx rev --sync latest\n  rbx rev --service Workspace",
     ),
     (
         "me",
@@ -253,7 +262,10 @@ pub(super) const COMMAND_EXAMPLES: &[(&str, &str)] = &[
         "f",
         "Examples:\n  rbx f Workspace -n Door --limit 5\n  rbx f ReplicatedStorage --path Vehicles.Cars -c Model",
     ),
-    ("tr", "Examples:\n  rbx tr Workspace Door --depth 2"),
+    (
+        "tr",
+        "Examples:\n  rbx tr Workspace Door --depth 2\n  rbx tr Lobby.Shop StarterGui.Shop",
+    ),
     (
         "in",
         "Examples:\n  rbx in Workspace Lobby.Door\n  rbx in Workspace.Lobby.Door -F props",
@@ -264,7 +276,7 @@ pub(super) const COMMAND_EXAMPLES: &[(&str, &str)] = &[
     ),
     (
         "bs",
-        "Examples:\n  rbx bs Workspace Lobby.Door -p Transparency=0.5\n  rbx bs Workspace Lobby.Door -p Title -S attribute --str Gate",
+        "Examples:\n  rbx bs Workspace Lobby.Door Lobby.Gate -p Transparency=0.5 -p @Title=Gate\n  rbx bs Workspace Lobby.Door -p Position.Y=9 -p 'Size=Vector3.new(4,8,1)'\n  rbx bs Workspace Map --where 'is:BasePart Cone' -p Position.Y+=2 -p 'Size*=1.5'\n  rbx bs Workspace Map --where is:Model -p PrimaryPart=Body",
     ),
     (
         "bss",
@@ -304,11 +316,11 @@ pub(super) const COMMAND_EXAMPLES: &[(&str, &str)] = &[
     ("lks", "Examples:\n  rbx lks\n  rbx lks --experience"),
     (
         "lka",
-        "Examples:\n  rbx lka --service ReplicatedStorage --path '[\"Shared\"]' --source src/Shared.luau",
+        "Examples:\n  rbx lka --path ReplicatedStorage.Shared.Logger --source links/Logger.luau",
     ),
     (
         "lkp",
-        "Examples:\n  rbx lkp --service ReplicatedStorage --path '[\"Vehicles\",\"Car\"]'\n  rbx lkp --share --service ReplicatedStorage --path '[\"ReplicatedStorage\",\"Public\"]'",
+        "Examples:\n  rbx lkp --path ReplicatedStorage.Vehicles.Car\n  rbx lkp --share --path ReplicatedStorage.Public",
     ),
     ("lkd", "Examples:\n  rbx lkd --id shared-module"),
     (
@@ -330,6 +342,6 @@ pub(super) const COMMAND_EXAMPLES: &[(&str, &str)] = &[
         "pa",
         "Examples:\n  rbx pa 123456 \"Lobby\" --game-id 654321 --alias lobby",
     ),
-    ("pn", "Examples:\n  rbx pn 123456 main"),
+    ("pn", "Examples:\n  rbx pn 123456 lobby"),
     ("po", "Examples:\n  rbx po 123456 789012"),
 ];

@@ -29,6 +29,7 @@ pub(crate) fn fixture() -> BridgeServer {
         performance_manager: None,
         team_create: Mutex::new(HashMap::new()),
         published_versions: Mutex::new(HashMap::new()),
+        silent_since: Mutex::new(HashMap::new()),
         edited_since: Mutex::new(HashMap::new()),
     }
 }
@@ -127,6 +128,42 @@ fn cancelled_settlement_read_does_not_wait_for_a_hung_studio() {
         .expect("settlement still waits for an unresponsive Studio")
         .unwrap_err();
     assert!(error.contains("settlement was cancelled"), "{error}");
+}
+
+#[test]
+fn a_studio_that_answers_nothing_is_named_until_it_answers() {
+    let bridge = fixture();
+    let (pid, silent) = (std::process::id(), "silent");
+    let mut peer = connect(&bridge, 0, edit_info(silent, 21));
+    let ask = || {
+        let wait = Some(Duration::from_millis(600));
+        let target = BridgeTarget::Edit;
+        bridge.call_for_runtime_with_timeout("getStudioState", json!({}), target, silent, wait)
+    };
+    let told = |error: anyhow::Error, seconds: u64, state: &str| {
+        assert!(is_response_timeout(&error), "{error:#}");
+        let told = format!("Studio (pid {pid}) has not answered for {seconds} s. It is {state}");
+        assert!(error.to_string().starts_with(&told), "{error:#}");
+    };
+    told(ask().unwrap_err(), 1, "busy");
+    told(ask().unwrap_err(), 1, "busy");
+    told(bridge.check_answers(silent).unwrap_err(), 3, "frozen");
+    let gate = bridge.try_acquire_runtime_gate(silent, "luau");
+    assert_eq!(bridge.busy_with(silent).unwrap(), "`l` has run for 0 s");
+    bridge.check_answers(silent).unwrap();
+    drop(gate);
+    peer.set_read_timeout(Some(Duration::from_millis(50)))
+        .unwrap();
+    while std::io::Read::read(&mut peer, &mut [0; 1024]).is_ok_and(|read| read > 0) {}
+    peer.set_read_timeout(None).unwrap();
+    let client = tungstenite::protocol::Role::Client;
+    let _answers = respond(WebSocket::from_raw_socket(peer, client, None), json!({}));
+    ask().unwrap();
+    assert!(bridge.silent_since.lock().unwrap().is_empty());
+    assert!(
+        silent_text(BRIDGE_ROLE_PLAY_CLIENT, None, Duration::from_secs(9))
+            .contains("`rbx play -x`")
+    );
 }
 
 // Only loopback sockets. No daemon, native watchers, Studio, or game mutations.

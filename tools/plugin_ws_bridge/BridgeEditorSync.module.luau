@@ -5222,9 +5222,10 @@ end
 function TransactionState.firstEdit(records: { any }): any
 	for _, record in ipairs(records) do
 		local instance = record.instance
+		local first = next(record.properties)
 		local loaded = instance:IsA("PartOperation")
-			and next(record.properties) == "CollisionFidelity"
-			and next(record.properties, "CollisionFidelity") == nil
+			and first == "CollisionFidelity"
+			and next(record.properties, first) == nil
 			and propertyValuesEqual(instance, "CollisionFidelity", instance.CollisionFidelity, Enum.CollisionFidelity.Default)
 			and next(record.attributes) == nil
 			and not (record.attributesSnapshot or record.tagsChanged or record.structural)

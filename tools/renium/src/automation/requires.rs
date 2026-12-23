@@ -9,13 +9,17 @@ use serde_json::{Value, json};
 
 use super::Failure;
 use super::tools::{
-    ScriptMapping, failure, has_script_extension, in_scope, read_script, relative, scope_prefixes,
+    Scopes, ScriptMapping, failure, first_reading, has_script_extension, in_scope, named_places,
+    path_names, read_script, relative,
 };
 use crate::cli::ScriptGrepArgs;
 use crate::project::config;
 use crate::project::sourcemap::SourcemapNode;
 
 const LISTED: usize = 50;
+/// A name on the way to a module that the script works out as it runs, as
+/// `Modules[kind]` does.
+const ANY: &str = "*";
 
 /// A script and where it is, from its service down.
 struct Script {
@@ -94,6 +98,22 @@ impl Reader<'_> {
         }
     }
 
+    /// Where the last argument of the call that opens at `open` begins.
+    fn last_argument(&self, open: usize) -> usize {
+        let mut depth = 0;
+        let mut begin = open + 1;
+        for at in open..self.closed(open) {
+            if ["(", "{", "["].iter().any(|sign| self.sign(at, sign)) {
+                depth += 1;
+            } else if [")", "}", "]"].iter().any(|sign| self.sign(at, sign)) {
+                depth -= 1;
+            } else if depth == 1 && self.sign(at, ",") {
+                begin = at + 1;
+            }
+        }
+        begin
+    }
+
     /// The word after the parenthesis that closes the one at `open`.
     fn closed(&self, open: usize) -> usize {
         let mut depth = 0;
@@ -137,7 +157,7 @@ impl Reader<'_> {
                 target.push(name);
                 at += 3;
             } else if self.sign(at, "[") {
-                target = target.below();
+                target.push(ANY);
                 at += (at..self.words.len())
                     .take_while(|&at| !self.sign(at, "]"))
                     .count()
@@ -157,7 +177,8 @@ impl Reader<'_> {
         }
     }
 
-    /// The module the `require` at `at` names, none where it is not a call.
+    /// The module the `require` at `at` names, none where nothing calls it.
+    /// `pcall(require, PATH)` and its like call it with their last argument.
     fn required(&self, at: usize) -> Option<Target> {
         if at > 0
             && [".", ":", "function"]
@@ -166,16 +187,21 @@ impl Reader<'_> {
         {
             return None;
         }
-        let called = self.sign(at + 1, "(");
-        if let Some(path) = self.text(at + 1 + usize::from(called)) {
+        let passed = at > 0 && self.sign(at - 1, "(") && self.sign(at + 1, ",");
+        let called = passed || self.sign(at + 1, "(");
+        let path = match passed {
+            true => self.last_argument(at - 1),
+            false => at + 1 + usize::from(called),
+        };
+        if let Some(path) = self.text(path) {
             return Some(self.by_text(path));
         }
         if !called
-            || matches!(self.words.get(at + 2), Some((Word::Sign(word), _)) if word.starts_with(|first: char| first.is_ascii_digit()))
+            || matches!(self.words.get(path), Some((Word::Sign(word), _)) if word.starts_with(|first: char| first.is_ascii_digit()))
         {
             return None;
         }
-        let (target, end) = self.instance(at + 2);
+        let (target, end) = self.instance(path);
         let whole = [")", "::", "or"].iter().any(|sign| self.sign(end, sign));
         Some(if whole { target.in_place() } else { unknown() })
     }
@@ -255,9 +281,13 @@ impl Target {
         names
     }
 
+    /// `name` may be `ANY`, which says nothing below what is not known.
     fn push(&mut self, name: &str) {
         if let Self::At(names) | Self::Ending(names) = self {
-            names.push(name.to_string());
+            match name == ANY && names.is_empty() {
+                true => *self = unknown(),
+                false => names.push(name.to_string()),
+            }
         }
     }
 
@@ -280,13 +310,11 @@ impl Target {
     fn call(mut self, method: &str, name: Option<&str>) -> Self {
         match (method, name, &mut self) {
             ("GetService" | "FindService", Some(name), _) => Self::At(vec![name.into()]),
-            ("WaitForChild" | "FindFirstChild", Some(name), _) => {
-                self.push(name);
+            ("WaitForChild" | "FindFirstChild", name, _) => {
+                self.push(name.unwrap_or(ANY));
                 self
             }
-            ("WaitForChild" | "FindFirstChild" | "GetChildren" | "GetDescendants", None, _) => {
-                self.below()
-            }
+            ("GetChildren" | "GetDescendants", None, _) => self.below(),
             ("FindFirstAncestor", Some(name), Self::At(names)) => {
                 let at = names.iter().rposition(|known| known == name);
                 names.truncate(at.map_or(0, |at| at + 1));
@@ -310,13 +338,29 @@ impl Target {
         *self == unknown()
     }
 
+    /// Whether the script works out one of the names as it runs.
+    fn is_computed(&self) -> bool {
+        self.names().iter().any(|name| name == ANY)
+    }
+
+    /// Whether this names the instance at `path`, `same` telling whether one
+    /// of its names is one of the path's.
+    fn names_path(&self, path: &[String], same: impl Fn(&str, &str) -> bool) -> bool {
+        let names = self.names();
+        let part = match self {
+            Self::At(_) if path.len() == names.len() => path,
+            Self::Ending(_) if path.len() >= names.len() && !names.is_empty() => {
+                &path[path.len() - names.len()..]
+            }
+            Self::Below(_) if path.len() > names.len() => &path[..names.len()],
+            _ => return false,
+        };
+        (names.iter().zip(part)).all(|(name, part)| name == ANY || same(name, part))
+    }
+
     /// The scripts that are exactly what this names.
     fn found<'a>(&self, scripts: &'a [Script]) -> Vec<&'a Script> {
-        let is_named = |script: &&Script| match self {
-            Self::At(path) => script.path == *path,
-            Self::Ending(names) => !names.is_empty() && script.path.ends_with(names),
-            Self::Below(names) => script.path.len() > names.len() && script.path.starts_with(names),
-        };
+        let is_named = |script: &&Script| self.names_path(&script.path, |name, part| name == part);
         scripts.iter().filter(is_named).collect()
     }
 
@@ -325,14 +369,16 @@ impl Target {
     fn meant<'a>(&self, scripts: &'a [Script]) -> Vec<&'a Script> {
         let found = self.found(scripts);
         match self {
-            Self::At(names) | Self::Ending(names) if found.is_empty() => scripts
-                .iter()
-                .filter(|script| {
-                    names
-                        .last()
-                        .is_some_and(|name| script.path.last() == Some(name))
-                })
-                .collect(),
+            Self::At(names) | Self::Ending(names) if found.is_empty() && !self.is_computed() => {
+                scripts
+                    .iter()
+                    .filter(|script| {
+                        names
+                            .last()
+                            .is_some_and(|name| script.path.last() == Some(name))
+                    })
+                    .collect()
+            }
             _ => found,
         }
     }
@@ -383,15 +429,15 @@ struct Requires {
 }
 
 impl Requires {
-    fn read(root: &Path, source: &Path) -> Result<Self, Failure> {
+    fn read(root: &Path, map: &SourcemapNode) -> Self {
         let mut scripts = Vec::new();
-        let mapping = ScriptMapping::new(root, source);
-        add_scripts(mapping.built()?, &mut Vec::new(), &mut scripts);
+        add_scripts(map, &mut Vec::new(), &mut scripts);
         let by_script = scripts
             .par_iter()
             .enumerate()
             .filter_map(|(at, script)| {
-                let source = read_script(&root.join(script.file.as_ref()?), "script-grep").ok()?;
+                let file = root.join(script.file.as_ref()?);
+                let source = read_script(&file, "script-grep").ok()?;
                 let found = match source.contains("require") {
                     true => requires(&source, &script.path),
                     false => Vec::new(),
@@ -399,14 +445,14 @@ impl Requires {
                 (!found.is_empty()).then_some((at, source, found))
             })
             .collect();
-        Ok(Self { scripts, by_script })
+        Self { scripts, by_script }
     }
 
-    /// The `require` lines `wanted` accepts in the scripts `searched` accepts,
-    /// as a search result.
+    /// The `require` lines `wanted` accepts among those `searched` accepts, as a
+    /// search result.
     fn lines(
         &self,
-        searched: impl Fn(&Script) -> bool,
+        searched: impl Fn(&Script, usize) -> bool,
         wanted: impl Fn(&Target) -> bool,
     ) -> Vec<Value> {
         let mut results = Vec::new();
@@ -415,45 +461,68 @@ impl Requires {
             let lines = source.lines().collect::<Vec<_>>();
             let hits = requires
                 .iter()
-                .filter(|require| wanted(&require.target))
+                .filter(|require| wanted(&require.target) && searched(script, require.line))
                 .map(|require| json!({ "line": require.line, "text": lines[require.line - 1] }))
                 .collect::<Vec<_>>();
-            if !hits.is_empty() && searched(script) {
+            if !hits.is_empty() {
                 results.push(json!({ "path": script.file, "hits": hits }));
             }
         }
         results
     }
-}
 
-/// Whether a module goes by `name`: its file or the end of it, its name, or
-/// its instance path or the end of it.
-fn goes_by(script: &Script, name: &str) -> bool {
-    let ends = |whole: &str, name: &str, between: char| {
-        whole
-            .strip_suffix(name)
-            .is_some_and(|rest| rest.is_empty() || rest.ends_with(between))
-    };
-    let file = script.file.as_deref().unwrap_or_default();
-    let instance = name.strip_prefix("game.").unwrap_or(name);
-    ends(file, &name.replace('\\', "/"), '/') || ends(&script.path.join("."), instance, '.')
+    /// The modules that go by `name`: those whose file goes by it or lies in the
+    /// folder it names, else those whose instance path ends with it.
+    fn named(&self, mapping: &ScriptMapping, name: &str) -> Result<Vec<&Script>, Failure> {
+        let scripts = mapping.scripts_named(name);
+        let places = match scripts.is_empty() {
+            true => named_places(mapping, name)?,
+            false => (scripts.iter())
+                .map(|script| relative(mapping.root, script))
+                .collect(),
+        };
+        let modules = || self.scripts.iter().filter(|script| script.module);
+        let in_files = modules().filter(|script| {
+            let file = script.file.as_deref().unwrap_or_default();
+            places.iter().any(|place| in_scope(file, place))
+        });
+        let in_files = in_files.collect::<Vec<_>>();
+        if !in_files.is_empty() {
+            return Ok(in_files);
+        }
+        let name = name.strip_prefix("game.").unwrap_or(name);
+        Ok(first_reading(name, |wanted, any_case| {
+            let ends = |script: &&Script| {
+                path_names(&script.path.join("/"), false, any_case).ends_with(wanted)
+            };
+            modules().filter(ends).collect()
+        }))
+    }
 }
 
 /// `rbx sg --requires MODULE` and `rbx sg --unrequired`.
 pub(super) fn search(root: &Path, source: &Path, args: &ScriptGrepArgs) -> Result<Value, Failure> {
-    let read = Requires::read(root, source)?;
+    let mapping = ScriptMapping::new(root, source);
+    let read = Requires::read(root, mapping.built()?);
     let scope = args.scope.iter().chain(&args.paths).cloned();
-    let scope = scope_prefixes(root, source, &scope.collect::<Vec<_>>())?;
-    let searched = |script: &Script| {
-        let file = script.file.as_deref().unwrap_or_default();
-        (scope.is_empty() || scope.iter().any(|scope| in_scope(file, scope)))
-            && !args.not.iter().any(|text| file.contains(text.as_str()))
-    };
+    let scope = Scopes::named(&mapping, &scope.collect::<Vec<_>>())?;
+    let left_out = |file: &str| args.not.iter().any(|text| file.contains(text.as_str()));
     let limit = args.limit.unwrap_or(LISTED);
     let mut result = match &args.requires {
-        Some(name) => read.of(name, searched)?,
-        None => read.of_none(searched),
+        Some(name) => read.of(&mapping, name, |script, line| {
+            let file = script.file.as_deref().unwrap_or_default();
+            scope.holds_line(file, line) && !left_out(file)
+        })?,
+        None => read.of_none(|script| {
+            let file = script.file.as_deref().unwrap_or_default();
+            scope.holds(file) && !left_out(file)
+        }),
     };
+    if !scope.unknown.is_empty() {
+        let note = result["note"].as_str().map(str::to_string);
+        let notes = scope.unknown.into_iter().chain(note);
+        result["note"] = json!(notes.collect::<Vec<_>>().join("\n"));
+    }
     let rows = result["results"].as_array().map_or(0, Vec::len);
     if rows > limit
         && let Some(results) = result["results"].as_array_mut()
@@ -466,13 +535,15 @@ pub(super) fn search(root: &Path, source: &Path, args: &ScriptGrepArgs) -> Resul
 }
 
 impl Requires {
-    fn of(&self, name: &str, searched: impl Fn(&Script) -> bool) -> Result<Value, Failure> {
-        let modules = self
-            .scripts
-            .iter()
-            .filter(|script| script.module && goes_by(script, name))
-            .collect::<Vec<_>>();
+    fn of(
+        &self,
+        mapping: &ScriptMapping,
+        name: &str,
+        searched: impl Fn(&Script, usize) -> bool,
+    ) -> Result<Value, Failure> {
+        let modules = self.named(mapping, name)?;
         let instance = name.strip_prefix("game.").unwrap_or(name);
+        let instance = instance.replace(['/', '\\'], ".");
         let results = self.lines(&searched, |target| match modules.is_empty() {
             true => {
                 let named = target.names().join(".");
@@ -487,7 +558,10 @@ impl Requires {
         });
         if modules.is_empty() && results.is_empty() {
             return Err(failure(
-                format!("No module goes by {name}, and no script requires one of that name"),
+                format!(
+                    "No module goes by {name}, and no script requires one of that name{}",
+                    mapping.nearest(name)
+                ),
                 "script-grep",
             ));
         }
@@ -496,7 +570,7 @@ impl Requires {
                 "no module goes by {name} now, these scripts still require it:"
             ))
         } else if results.is_empty() {
-            let by_variable = self.lines(|_| true, Target::is_unknown).len();
+            let by_variable = self.lines(|_, _| true, Target::is_unknown).len();
             Some(format!(
                 "no script requires it by its path; {by_variable} scripts require what a variable holds (`rbx sg --unrequired` lists them)"
             ))
@@ -533,7 +607,7 @@ impl Requires {
                 None => json!({ "path": script.path.join(".") }),
             })
             .collect::<Vec<_>>();
-        let by_variable = self.lines(|_| true, Target::is_unknown);
+        let by_variable = self.lines(|_, _| true, Target::is_unknown);
         let mut result = json!({ "results": results, "totalMatches": results.len() });
         if !by_variable.is_empty() {
             result["byVariable"] = json!(by_variable);
@@ -549,25 +623,65 @@ fn hits(results: &[Value]) -> usize {
     hits.map(Vec::len).sum()
 }
 
-/// Adds to the result of a change of the files, as `brokenRequires`, the
-/// requires that name no module now: those of a script the change took from
-/// its place, and those of a script it put elsewhere.
-pub(crate) fn note_broken(result: &mut Value) {
+/// The path an edit's result gives its instance.
+pub(crate) fn placed_path(result: &Value) -> Vec<Vec<String>> {
+    let path = serde_json::from_value(result["pathSegments"].clone());
+    path.into_iter().collect()
+}
+
+/// Adds to the result of a change of the files what it did to the requires.
+/// `brokenRequires` are those that name no module now: of a script the change
+/// took from its place, and of a script it put elsewhere. For the `placed`
+/// instances, which have a new name or parent, `sameName` tells of a sibling
+/// with the same name and `ambiguousRequires` lists the requires that may
+/// mean either.
+pub(crate) fn note_requires(result: &mut Value, placed: &[Vec<String>]) {
     let changed = result["changedPaths"].as_array().into_iter().flatten();
     let changed = changed
         .filter_map(Value::as_str)
         .map(PathBuf::from)
         .filter(|path| has_script_extension(path))
         .collect::<Vec<_>>();
-    if changed.iter().any(|path| !path.exists())
-        && let Some(broken) = broken(&changed)
-        && !broken.is_empty()
-    {
-        result["brokenRequires"] = json!(broken);
+    if changed.is_empty() || placed.is_empty() && changed.iter().all(|path| path.exists()) {
+        return;
+    }
+    for (key, lines) in changes_to_requires(&changed, placed).into_iter().flatten() {
+        if !lines.is_empty() {
+            result[key] = json!(lines);
+        }
     }
 }
 
-fn broken(changed: &[PathBuf]) -> Option<Vec<String>> {
+/// Whether a name of an instance path is the name of a file or a folder,
+/// which leaves out what a file name cannot hold and numbers one of several.
+fn is_filed_as(name: &str, file: &str) -> bool {
+    let rest = file.strip_prefix(&crate::system::files::sanitize_name(name));
+    let numbers = |rest: &str| {
+        let number = rest.strip_prefix('_');
+        number.is_some_and(|number| number.parse::<usize>().is_ok())
+    };
+    rest.is_some_and(|rest| rest.is_empty() || numbers(rest))
+}
+
+/// How many instances the parent of the one at `path` has of its name.
+fn namesakes(node: &SourcemapNode, path: &[String]) -> usize {
+    let Some((name, below)) = path.split_first() else {
+        return 0;
+    };
+    let named = node.children.iter().filter(|child| child.name == *name);
+    match below {
+        [] => named.count(),
+        _ => named
+            .map(|child| namesakes(child, below))
+            .max()
+            .unwrap_or(0),
+    }
+}
+
+fn changes_to_requires(
+    changed: &[PathBuf],
+    placed: &[Vec<String>],
+) -> Option<[(&'static str, Vec<String>); 3]> {
     let loaded = config::try_load_project(None, changed.first()?.parent()).ok()??;
     let source = loaded.root.join(&loaded.project.source_root);
     let left = changed
@@ -575,33 +689,82 @@ fn broken(changed: &[PathBuf]) -> Option<Vec<String>> {
         .filter(|path| !path.exists())
         .filter_map(|path| {
             let service = path.strip_prefix(&source).ok()?.iter().next()?.to_str()?;
-            let spec = crate::editor::paths::infer_editor_source_path_spec(&source, service, path);
-            Some(spec?.path_segments)
+            crate::editor::paths::infer_editor_source_path_spec(&source, service, path)
         })
+        .filter(|spec| spec.class_name == "ModuleScript")
+        .map(|spec| spec.path_segments)
         .collect::<Vec<_>>();
     let moved = changed.iter().map(|path| relative(&loaded.root, path));
     let moved = moved.collect::<Vec<_>>();
-    let read = Requires::read(&loaded.root, &source).ok()?;
-    let mut broken = Vec::new();
+    let mapping = ScriptMapping::new(&loaded.root, &source);
+    let map = mapping.built().ok()?;
+    let read = Requires::read(&loaded.root, map);
+    let shared = placed.iter().filter(|path| namesakes(map, path) > 1);
+    let shared = shared.collect::<Vec<_>>();
+    let (mut broken, mut ambiguous) = (Vec::new(), Vec::new());
+    let mut meant = vec![false; shared.len()];
     for (at, source, requires) in &read.by_script {
-        let file = read.scripts[*at].file.as_deref().unwrap_or_default();
+        let script = &read.scripts[*at];
+        let file = script.file.as_deref().unwrap_or_default();
         let lines = source.lines().collect::<Vec<_>>();
         for Require { line, target } in requires {
-            let names_a_left_one = left.iter().any(|left| match target {
-                Target::At(path) => path == left,
-                Target::Ending(names) => left.ends_with(names),
-                Target::Below(_) => false,
-            });
-            if !matches!(target, Target::Below(_))
-                && !target.is_unknown()
-                && (names_a_left_one || moved.iter().any(|moved| moved == file))
-                && target.found(&read.scripts).is_empty()
+            if matches!(target, Target::Below(_)) || target.is_unknown() {
+                continue;
+            }
+            let text = || format!("{file}:{line}: {}", lines[line - 1].trim());
+            let gone = left
+                .iter()
+                .find(|left| target.names_path(left, is_filed_as));
+            // A move changes what a script finds from its own place, and that
+            // lies in its service.
+            let from_there = || {
+                moved.iter().any(|moved| moved == file)
+                    && matches!(target, Target::At(names) if names.first() == script.path.first())
+            };
+            if (gone.is_some() || from_there()) && target.found(&read.scripts).is_empty() {
+                broken.push(text());
+            } else if let Some(name) = gone.and_then(|gone| gone.last())
+                && target.is_computed()
             {
-                broken.push(format!("{file}:{line}: {}", lines[line - 1].trim()));
+                broken.push(format!("{} (a computed name, which may be {name})", text()));
+            }
+            let mut either = false;
+            for (path, meant) in shared.iter().zip(&mut meant) {
+                let names = target.names();
+                let leads_through = match target {
+                    Target::At(_) => names.starts_with(path),
+                    _ => path.ends_with(names),
+                };
+                if leads_through && !script.path.starts_with(path) {
+                    (*meant, either) = (true, true);
+                }
+            }
+            if either {
+                ambiguous.push(text());
             }
         }
     }
-    Some(broken)
+    let told = shared
+        .iter()
+        .zip(meant)
+        .filter(|(path, meant)| *meant || read.scripts.iter().any(|script| script.path == ***path));
+    let mut same_name = told
+        .filter_map(|(path, _)| {
+            let (name, parent) = path.split_last()?;
+            Some(format!(
+                "{} has {} children named {name} now, and scripts find only the first",
+                parent.join("."),
+                namesakes(map, path)
+            ))
+        })
+        .collect::<Vec<_>>();
+    same_name.sort();
+    same_name.dedup();
+    Some([
+        ("brokenRequires", broken),
+        ("sameName", same_name),
+        ("ambiguousRequires", ambiguous),
+    ])
 }
 
 #[cfg(test)]
@@ -667,8 +830,26 @@ CASE
             ),
             (
                 "require((script.Parent :: any)[kind][name])",
-                Some("ServerScriptService.Pets.*"),
+                Some("ServerScriptService.Pets.*.*"),
             ),
+            (
+                "require(Shared:WaitForChild(kind).Shop)",
+                Some("ReplicatedStorage.Shared.*.Shop"),
+            ),
+            ("require(list[name])", Some("…")),
+            (
+                "local ok, shop = pcall(require, Shared.Shop)",
+                Some("ReplicatedStorage.Shared.Shop"),
+            ),
+            (
+                "xpcall(require, function(a) return a, 1 end, script.Parent.Pet)",
+                Some("ServerScriptService.Pets.Pet"),
+            ),
+            (
+                "task.spawn(require, \"./Pet\")",
+                Some("ServerScriptService.Pets.Pet"),
+            ),
+            ("load(require, 1)", None),
             ("require(script.Link.Value)", Some("…")),
             ("function load(RS) require(RS) end", Some("…")),
             (
@@ -729,6 +910,9 @@ CASE
             "Shop",
             "game.ReplicatedStorage.Shop",
             "src/ReplicatedStorage/Shop.luau",
+            "ReplicatedStorage/Shop",
+            "replicatedstorage.shop",
+            "shop.luau",
         ] {
             assert_eq!(search(&["--requires", name]).unwrap(), main);
         }
@@ -736,17 +920,16 @@ CASE
             search(&["--unrequired"]).unwrap(),
             "src/ReplicatedStorage/Unused.luau\nthese scripts require what a variable holds, which may be one of them:\nsrc/ServerScriptService/Loader.server.luau\n1: for _, module in list do require(module) end"
         );
-        assert!(
-            search(&["--requires", "Nope"])
-                .unwrap_err()
-                .contains("Nope")
+        assert_eq!(
+            search(&["--requires", "Shpo"]).unwrap_err(),
+            "No module goes by Shpo, and no script requires one of that name; nearest: src/ReplicatedStorage/Shop.luau"
         );
 
         std::fs::rename(shared.join("Shop.luau"), shared.join("Store.luau")).unwrap();
         let mut result = json!({
             "changedPaths": [shared.join("Shop.luau"), shared.join("Store.luau")]
         });
-        note_broken(&mut result);
+        note_requires(&mut result, &[]);
         assert_eq!(
             result["brokenRequires"],
             json!([

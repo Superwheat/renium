@@ -13,7 +13,9 @@ use crate::app::output::{JsonParts, print_json_output, visible};
 use crate::bytecode::edit::next_editor_settings_id_fast;
 use crate::bytecode::stabilize_reference_output;
 use crate::cli::args::{VcInitArgs, VcMergeArgs, VcTextconvArgs, ViewArgs};
-use crate::editor::paths::{build_editor_instance_path_parts, build_editor_source_paths_by_index};
+use crate::editor::paths::{
+    build_editor_instance_path_parts, build_editor_source_paths_by_index, path_of_parts,
+};
 use crate::editor::sync::is_lua_source_class;
 use crate::project::package_links::RENIUM_DIR_GITIGNORE;
 use crate::rbx::model::read_settings_model_document;
@@ -452,8 +454,7 @@ impl TextLayout {
         let stabilize = |record: &mut Map<String, Value>| {
             stabilize_reference_output(
                 document,
-                &self.path_segments_by_index,
-                &self.path_ordinals_by_index,
+                path_of_parts(&self.path_segments_by_index, &self.path_ordinals_by_index),
                 &self.canonical_settings_ids_by_index,
                 record,
             )
@@ -747,8 +748,7 @@ impl ViewTree {
         let stabilized = |mut record: Map<String, Value>| {
             stabilize_reference_output(
                 document,
-                &self.path_segments_by_index,
-                &self.path_ordinals_by_index,
+                path_of_parts(&self.path_segments_by_index, &self.path_ordinals_by_index),
                 &self.canonical_settings_ids_by_index,
                 &mut record,
             );
@@ -2765,6 +2765,35 @@ fn read_settings_doc_or_empty(path: &Path, label: &str) -> Result<SettingsByteco
         .with_context(|| format!("Failed to read {label} file {}", path.display()))
 }
 
+pub(super) fn is_revision(folder: &Path, name: &str) -> bool {
+    hidden_command("git")
+        .args([
+            "rev-parse",
+            "--quiet",
+            "--verify",
+            &format!("{name}^{{commit}}"),
+        ])
+        .current_dir(folder)
+        .output()
+        .is_ok_and(|output| output.status.success())
+}
+
+/// The commit two revisions of the project parted at.
+pub(super) fn merge_base(project: Option<&Path>, one: &str, other: &str) -> Result<String> {
+    let root = crate::project::config::load_project(project, None)?.root;
+    let output = hidden_command("git")
+        .args(["merge-base", one, other])
+        .current_dir(root)
+        .output()
+        .context("Could not run git")?;
+    anyhow::ensure!(
+        output.status.success(),
+        "Git finds no commit that {one} and {other} share; both must be Git revisions of this project"
+    );
+    let commit = String::from_utf8_lossy(&output.stdout);
+    Ok(commit.trim().chars().take(12).collect())
+}
+
 /// Puts the project's files as the commit `revision` holds them in `folder`.
 pub(super) fn checkout_revision(
     project: Option<&Path>,
@@ -2790,7 +2819,9 @@ pub(super) fn checkout_revision(
     let commit = git(&root, &["rev-parse", "--verify", &commit])
         .ok()
         .with_context(|| {
-            format!("{revision} is no place file, project folder or Git revision of this project")
+            format!(
+                "{revision} is no place file, project folder, place of this project or Git revision"
+            )
         })?;
     let top = git(&root, &["rev-parse", "--show-toplevel"])?;
     let inside = git(&root, &["rev-parse", "--show-prefix"])?;

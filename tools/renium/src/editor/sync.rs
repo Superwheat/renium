@@ -16,7 +16,9 @@ use crate::app::output::{
 };
 use crate::app::timing::{current_millis, elapsed_ms, log_timing};
 use crate::automation::{op, presence::OPENS_STUDIO};
-use crate::bytecode::{SettingsFileLock, acquire_settings_file_locks, place_editor_target};
+use crate::bytecode::{
+    SettingsFileLock, acquire_settings_file_locks, parse_path_and_ordinals, place_editor_target,
+};
 use crate::cli::{
     ApplyEditorDeleteArgs, ApplyEditorPropertyArgs, EditorMutationArgs, PushEditorChangesArgs,
 };
@@ -56,7 +58,7 @@ use crate::project::layout::{apply_configured_project_layout, configured_project
 use crate::project::package_links::LinkEnforcement;
 use crate::project::package_links::{
     apply_link_enforcement_to_changed_paths, build_link_enforcement,
-    build_loaded_project_link_enforcement,
+    build_loaded_package_enforcement,
 };
 use crate::rbx::decode::rbx_reflection_class_is_a;
 use crate::rbx::encode::rbx_model_property_descriptor;
@@ -1837,7 +1839,10 @@ fn only_named_scripts(args: &PushEditorChangesArgs) -> bool {
 /// script that goes by that name in the project (`HonkHandler` for
 /// `src/ServerScriptService/HonkHandler.server.luau`); a name no script goes
 /// by stays as it is.
-fn name_script_paths(args: &mut PushEditorChangesArgs, invocation_root: &Path) -> Result<()> {
+pub(crate) fn name_script_paths(
+    args: &mut PushEditorChangesArgs,
+    invocation_root: &Path,
+) -> Result<()> {
     let missing = |path: &Path| !absolutize_under(invocation_root, path).exists();
     if !args.paths.iter().any(|path| missing(path)) {
         return Ok(());
@@ -2052,17 +2057,63 @@ fn resolve_cli_push_paths(args: &mut PushEditorChangesArgs, invocation_root: &Pa
     Ok(())
 }
 
+/// Instances of `edited_values` that Studio lacks, found before anything
+/// changed.
+#[derive(Debug)]
+struct EditedAreMissing(Vec<String>);
+
+impl std::fmt::Display for EditedAreMissing {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Studio lacks {} edited instances", self.0.len())
+    }
+}
+impl std::error::Error for EditedAreMissing {}
+
+/// Pushes what `args` selects. An edited instance that Studio lacks goes with
+/// all its values and what stands below it.
 pub(crate) fn push_editor_changes_with_warm_bridge(
-    args: PushEditorChangesArgs,
+    mut args: PushEditorChangesArgs,
     bridge: &BridgeServer,
 ) -> Result<serde_json::Map<String, Value>> {
-    push_editor_changes_with_warm_bridge_guarded(args, bridge, None)
+    if !args.edited_values.is_empty() {
+        let pushed = push_selected_editor_changes(args.clone(), bridge);
+        let lacking = match pushed.as_ref().map_err(|error| error.downcast_ref()) {
+            Err(Some(EditedAreMissing(lacking))) => lacking,
+            _ => return pushed,
+        };
+        send_whole(&mut args, lacking)?;
+    }
+    push_selected_editor_changes(args, bridge)
 }
 
-pub(crate) fn push_editor_changes_with_warm_bridge_guarded(
+/// Makes a push of edited values send the instances `ids` as it sends new ones.
+fn send_whole(args: &mut PushEditorChangesArgs, ids: &[String]) -> Result<()> {
+    for edit in &mut args.edited_values {
+        edit.ids.retain(|id| !ids.contains(id));
+    }
+    args.edited_values.retain(|edit| !edit.ids.is_empty());
+    args.exact_target_ids = false;
+    let root = &args.project.project_root;
+    let mut scripts = Vec::new();
+    for path in args
+        .changed_paths
+        .iter()
+        .filter(|path| crate::snapshot::export::is_store_path(path))
+    {
+        let store = absolutize_under(root, path);
+        scripts.extend(crate::bytecode::edit::pushed_script_files(
+            &store,
+            ids,
+            &[],
+        )?);
+    }
+    args.changed_paths.extend(scripts);
+    Ok(())
+}
+
+fn push_selected_editor_changes(
     args: PushEditorChangesArgs,
     bridge: &BridgeServer,
-    guard: Option<&StudioChangeGuard>,
 ) -> Result<serde_json::Map<String, Value>> {
     let started = Instant::now();
     if args.verify {
@@ -2087,7 +2138,7 @@ pub(crate) fn push_editor_changes_with_warm_bridge_guarded(
             started,
             projection: projection.as_ref(),
             prepared_binary_import: None,
-            guard,
+            guard: None,
             validate_project: None,
             finalize_settings: None,
         },
@@ -2574,10 +2625,12 @@ fn collect_project_editor_changes_with_documents(
         .map(|root| config::try_load_project(None, Some(root)))
         .transpose()?
         .flatten();
-    let link_enforcement = build_loaded_project_link_enforcement(
-        authored.as_ref().unwrap_or(&loaded),
-        args.override_packages,
-    )?;
+    let linked = authored.as_ref().unwrap_or(&loaded);
+    let link_enforcement = if args.override_packages {
+        LinkEnforcement::default()
+    } else {
+        build_link_enforcement(&linked.root, &linked.project.source_root, None)?
+    };
     log_editor_collection_timing("link enforcement", phase_started);
     let mut changed_paths = expand_editor_changed_paths(args)?;
     let full_selection = changed_paths.is_empty();
@@ -4365,7 +4418,7 @@ fn push_with_reader_platform(
     };
     log_timing("native editor unchanged source filter", phase_started);
     let phase_started = Instant::now();
-    let whole_rows = changes.keep_edited(&args.edited_values);
+    changes.keep_edited(&args.edited_values);
     let ownership_targets = editor_mutation_package_targets(&changes, None);
     let mut missing = HashSet::new();
     if !ownership_targets.is_empty() {
@@ -4381,7 +4434,10 @@ fn push_with_reader_platform(
                 Ok((path.path_segments, path.path_ordinals))
             })
             .collect::<Result<_>>()?;
-        changes.place_edited(&args.edited_values, whole_rows, &missing);
+        let lacking = changes.look_up_edited(&args.edited_values, &missing);
+        if !lacking.is_empty() {
+            return Err(EditedAreMissing(lacking).into());
+        }
     }
     let edited_saved_fields = if args.edited_values.is_empty() {
         None
@@ -4785,20 +4841,7 @@ fn push_with_reader_platform(
         if binary_import.is_some() {
             summary.insert("supplementalImportWrites".into(), json!(supplemental));
         }
-        if crate::app::output::global_log_enabled(5) {
-            let mut logged_summary = summary.clone();
-            logged_summary.remove("_bulkOldValueColumns");
-            logged_summary.remove("_beforeTerrainGrids");
-            logged_summary.remove("_additiveNativeRoots");
-            log_global(
-                5,
-                format_args!(
-                    "[renium] editor push done: elapsed_ms={:.1}, summary={}",
-                    elapsed_ms(started),
-                    Value::Object(logged_summary)
-                ),
-            );
-        }
+        log_push_summary(&summary, started);
         ensure_editor_summary_succeeded(&summary)?;
         if let Some(receipt) = offline_receipt {
             summary.insert("protectedOfflineApply".into(), receipt);
@@ -4815,6 +4858,24 @@ fn push_with_reader_platform(
         Ok(summary)
     })();
     EditorTransaction::finish(transaction.as_mut(), result)
+}
+
+fn log_push_summary(summary: &Map<String, Value>, started: Instant) {
+    if !crate::app::output::global_log_enabled(5) {
+        return;
+    }
+    let mut logged_summary = summary.clone();
+    logged_summary.remove("_bulkOldValueColumns");
+    logged_summary.remove("_beforeTerrainGrids");
+    logged_summary.remove("_additiveNativeRoots");
+    log_global(
+        5,
+        format_args!(
+            "[renium] editor push done: elapsed_ms={:.1}, summary={}",
+            elapsed_ms(started),
+            Value::Object(logged_summary)
+        ),
+    );
 }
 
 fn record_unchanged_source_summary(
@@ -5620,14 +5681,10 @@ fn editor_mutation_parameters(target: &EditorMutationArgs) -> Result<Map<String,
         "className".to_string(),
         Value::String(target.class_name.clone()),
     );
-    parameters.insert(
-        "pathSegments".to_string(),
-        serde_json::from_str(&target.path_segments_json).context("Invalid --path-segments-json")?,
-    );
-    parameters.insert(
-        "pathOrdinals".to_string(),
-        serde_json::from_str(&target.path_ordinals_json).context("Invalid --path-ordinals-json")?,
-    );
+    let (segments, ordinals) =
+        parse_path_and_ordinals(&target.path_segments_json, &target.path_ordinals_json)?;
+    parameters.insert("pathSegments".to_string(), json!(segments));
+    parameters.insert("pathOrdinals".to_string(), json!(ordinals));
     parameters.insert(
         "overridePackages".to_string(),
         Value::Bool(target.override_packages),
@@ -5691,10 +5748,8 @@ fn parse_direct_editor_target(target: &EditorMutationArgs) -> Result<DirectEdito
     if service.is_empty() {
         bail!("--service is required");
     }
-    let mut path_segments: Vec<String> = serde_json::from_str(&target.path_segments_json)
-        .context("Failed to parse --path-segments-json")?;
-    let mut path_ordinals: Vec<usize> = serde_json::from_str(&target.path_ordinals_json)
-        .context("Failed to parse --path-ordinals-json")?;
+    let (mut path_segments, mut path_ordinals) =
+        parse_path_and_ordinals(&target.path_segments_json, &target.path_ordinals_json)?;
     if path_segments.first().map(String::as_str) != Some(service.as_str()) {
         path_segments.insert(0, service.clone());
         if !path_ordinals.is_empty() {
@@ -5735,7 +5790,7 @@ fn reject_direct_read_only_package_change(
     let Some(loaded) = config::try_load_project(None, Some(project_root))? else {
         return Ok(());
     };
-    build_loaded_project_link_enforcement(&loaded, false)?.reject_read_only_package_path(
+    build_loaded_package_enforcement(&loaded, false)?.reject_read_only_package_path(
         service,
         path_segments,
         path_ordinals,
@@ -8377,18 +8432,20 @@ mod sync_tests {
     }
 
     /// `changes` as the push of an edit of two values of the instances `ids`,
-    /// the first of which Studio lacks.
+    /// the first of which Studio lacks, and its models as a push that sends
+    /// that one whole.
     fn check_value_edit(changes: &EditorChangeSet, ids: &[String]) -> Result<(), String> {
         let edited = [EditedValues {
             names: ["Transparency", "@Tier"].map(String::from).into(),
             ids: ids.to_vec(),
         }];
-        let mut edit = EditorChangeSet {
+        let copied = || EditorChangeSet {
             instance_changes: changes.instance_changes.clone(),
             property_changes: changes.property_changes.clone(),
             ..Default::default()
         };
-        let whole = edit.keep_edited(&edited);
+        let (mut edit, mut whole) = (copied(), copied());
+        edit.keep_edited(&edited);
         let sent = (edit.instance_changes.iter()).flat_map(|change| &change.instances);
         let missing = (sent.filter(|instance| instance.settings_id == ids[0]))
             .map(|instance| {
@@ -8398,10 +8455,14 @@ mod sync_tests {
                 )
             })
             .collect::<HashSet<_>>();
-        edit.place_edited(&edited, whole, &missing);
-        edit.model_loaded(&missing, None)
+        let lacking = edit.look_up_edited(&edited, &missing);
+        if lacking.iter().any(|id| *id != ids[0]) || lacking.is_empty() != missing.is_empty() {
+            return Err(format!("{lacking:?} are told as missing"));
+        }
+        whole
+            .model_loaded(&missing, None)
             .map_err(|error| format!("{error:#}"))?;
-        for instance in (edit.instance_changes.iter()).flat_map(|change| &change.instances) {
+        for instance in (whole.instance_changes.iter()).flat_map(|change| &change.instances) {
             let path = (
                 instance.path_segments.clone(),
                 instance.path_ordinals.clone(),
@@ -8420,7 +8481,7 @@ mod sync_tests {
             }
         }
         for instance in (edit.instance_changes.iter()).flat_map(|change| &change.instances) {
-            if ids[1..].contains(&instance.settings_id) && instance.settings_id != ids[0] {
+            if ids.contains(&instance.settings_id) {
                 let told_by = instance.match_properties.contains_key("Transparency")
                     || instance.match_attributes.contains_key("Tier");
                 if !instance.anchor_only || told_by {
@@ -8431,7 +8492,7 @@ mod sync_tests {
         for row in &changes.property_changes {
             let id = row.settings_id.as_ref();
             let mut want = row.clone();
-            if id.is_some_and(|id| ids.contains(id) && (*id != ids[0] || missing.is_empty())) {
+            if id.is_some_and(|id| ids.contains(id)) {
                 want.properties.retain(|name, _| name == "Transparency");
                 want.attributes.retain(|name, _| name == "Tier");
             }
@@ -8459,7 +8520,7 @@ mod sync_tests {
     /// what tells them from their siblings. Whatever the store holds and
     /// whichever instances are chosen, it sends what the push that reads the
     /// whole store sends. For an edit of their values it sends those alone,
-    /// and an instance that Studio lacks whole.
+    /// and tells which of them Studio lacks.
     #[test]
     fn a_push_of_chosen_instances_reads_them_alone_and_sends_what_the_whole_store_sends() {
         use crate::cli::ProjectSourceArgs;

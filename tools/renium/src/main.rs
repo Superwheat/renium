@@ -91,6 +91,7 @@ pub(crate) use app::output::{emit_global_output, log_global, set_global_stream_o
 
 use app::{context, update};
 use cli::{Cli, Commands};
+use project::experience::place_around;
 use studio::target::{choose_place, set_place_filter};
 
 /// The allocator's options are set by number, which this version of it gives
@@ -876,7 +877,13 @@ fn run_cli_from_args(
         .place
         .clone()
         .filter(|place| !place.trim().is_empty() && !opens_a_given_place(&cli.command));
-    set_place_filter(chosen_place(&cli));
+    let chosen = chosen_place(&cli).or_else(|| {
+        let start = cli.project.clone().or_else(context::named_root);
+        let paths = cli::config::command_values(&matches);
+        (!opens_a_given_place(&cli.command))
+            .then(|| place_around(start.as_deref().unwrap_or(Path::new(".")), &paths))?
+    });
+    set_place_filter(chosen.clone());
     cli::config::apply_merged(&mut cli, &matches)?;
     if cli.verbose > 0 {
         cli.log_level = if cli.verbose > 1 {
@@ -890,7 +897,7 @@ fn run_cli_from_args(
     if let Some(place) = given_place {
         choose_place(&place, cli.project.as_deref())?;
     } else {
-        set_place_filter(chosen_place(&cli));
+        set_place_filter(chosen.or_else(|| chosen_place(&cli)));
     }
     if let Some(name) = cli.daemon.as_deref() {
         unsafe {
@@ -1055,15 +1062,8 @@ fn refresh_agent_instructions(project: Option<&Path>) {
     }
     let _span = app::profile::span("agent files refresh");
     match project::workflows::refresh_outdated_agent_instructions(project) {
-        Ok(changed) if is_mcp_child() && changed.len() > 2 => eprintln!(
-            "[renium] Updated {} project guides. See RENIUM.md for the current recipes.",
-            changed.len()
-        ),
-        Ok(changed) if !changed.is_empty() => eprintln!(
-            "[renium] updated {}; reread before the next Renium step",
-            changed.join(", ")
-        ),
-        Ok(_) => {}
+        Ok(Some(note)) => eprintln!("[renium] {note}"),
+        Ok(None) => {}
         Err(error) => log_global(
             4,
             format_args!("[renium] agent instructions were not refreshed: {error:#}"),

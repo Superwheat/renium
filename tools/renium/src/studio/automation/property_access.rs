@@ -20,6 +20,15 @@ pub(crate) struct PropertyAccessArgs {
     bridge: BridgeConnectionArgs,
 }
 
+impl PropertyAccessArgs {
+    pub(crate) fn reads_only(&self) -> bool {
+        matches!(
+            self.action,
+            Action::Read { .. } | Action::Mode { mode: None, .. }
+        )
+    }
+}
+
 #[derive(Subcommand, serde::Serialize, serde::Deserialize)]
 #[serde(
     tag = "action",

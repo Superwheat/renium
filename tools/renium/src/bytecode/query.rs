@@ -59,10 +59,7 @@ pub(crate) fn parse_property_scope(raw: &str) -> Result<PropertyScope> {
     }
 }
 
-pub(crate) fn parse_property_assignments(
-    raw: &[String],
-    attributes: bool,
-) -> Result<Map<String, Value>> {
+pub(crate) fn parse_property_assignments(raw: &[String]) -> Result<Map<String, Value>> {
     let mut out = Map::new();
     for item in raw {
         let Some((name, value)) = item.split_once('=') else {
@@ -72,8 +69,7 @@ pub(crate) fn parse_property_assignments(
         if name.is_empty() {
             bail!("Property assignment name cannot be empty: {item}");
         }
-        let value = crate::rbx::encode::given_value(value, attributes)?;
-        out.insert(name.to_string(), value);
+        out.insert(name.to_string(), crate::rbx::given::given(value));
     }
     Ok(out)
 }

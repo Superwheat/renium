@@ -32,17 +32,14 @@ pub(crate) fn set_aside_recovery_files(place_name: &str) {
 }
 
 fn auto_saves_directory() -> Option<PathBuf> {
-    let studio = if cfg!(windows) {
-        PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("Roblox")
-    } else if cfg!(target_os = "macos") {
-        PathBuf::from(std::env::var_os("HOME")?)
-            .join("Library")
-            .join("Application Support")
-            .join("Roblox")
-    } else {
-        return None;
-    };
-    Some(studio.join("RobloxStudio").join("AutoSaves"))
+    #[cfg(windows)]
+    let roblox = PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("Roblox");
+    #[cfg(target_os = "macos")]
+    let roblox =
+        PathBuf::from(std::env::var_os("HOME")?).join("Library/Application Support/Roblox");
+    #[cfg(target_os = "linux")]
+    let roblox = super::vinegar::roblox_directory()?;
+    Some(roblox.join("RobloxStudio/AutoSaves"))
 }
 
 fn archive_recovery_files(directory: &Path, place_name: &str, now: SystemTime) -> Result<usize> {

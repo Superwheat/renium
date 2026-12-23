@@ -1,4 +1,3 @@
-#[cfg(any(windows, target_os = "macos"))]
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -26,7 +25,6 @@ use crate::cli::{
     PushEditorChangesArgs,
 };
 use crate::daemon::transport::MAX_DAEMON_LINE_BYTES;
-#[cfg(any(windows, target_os = "macos"))]
 use crate::editor::review::local_place_path_for_pid;
 #[cfg(any(windows, target_os = "macos"))]
 use crate::editor::sync::resolve_editor_package_target;
@@ -50,7 +48,6 @@ use crate::studio::bridge::{
     BridgeRequestLease, BridgeServer, BridgeTarget, RequestEditRuntime, RequestGateGuard,
     RuntimeGateGuard, bind_request_edit_runtime, request_edit_runtime,
 };
-#[cfg(any(windows, target_os = "macos"))]
 use crate::studio::input as input_inject;
 use crate::system::LockRecover;
 
@@ -188,6 +185,9 @@ fn classify_failure(error: &anyhow::Error) -> automation::Failure {
         .filter(|line| !line.contains("--help"))
         .collect::<Vec<_>>()
         .join("\n");
+    if crate::studio::bridge::is_response_timeout(error) {
+        return automation::Failure::new("timeout", message, false, "studios");
+    }
     let lower = message.to_ascii_lowercase();
     if lower.contains("rollback also failed")
         || lower.contains("did not roll the transaction back")
@@ -522,8 +522,7 @@ fn automation_batch(context: &automation::BoundContext, parameters: &Value) -> R
         target: None,
         service,
         project_root: Some(PathBuf::from(&context.root)),
-        ops_json: Some(serde_json::to_string(&ops)?),
-        ops_file: None,
+        ops: serde_json::to_string(&ops)?.into(),
         output: automation_string(object, "output"),
         fields: automation_strings(object, "fields"),
         pretty: false,
@@ -980,7 +979,6 @@ pub(crate) fn pull_summary(services: &[String], published: &PublishedProjectChan
     result
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 #[derive(Clone)]
 struct ConnectedStudio {
     pid: u32,
@@ -989,7 +987,6 @@ struct ConnectedStudio {
     target: automation::StudioReopenTarget,
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 fn connected_edit_studios(bridge: &BridgeServer) -> Vec<ConnectedStudio> {
     let mut studios = Vec::new();
     for client in bridge.list_bridge_clients() {
@@ -1031,7 +1028,6 @@ fn connected_edit_studios(bridge: &BridgeServer) -> Vec<ConnectedStudio> {
     studios
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 fn studio_clients(bridge: &BridgeServer) -> Vec<Value> {
     let mut clients = bridge.list_bridge_clients();
     for client in &mut clients {
@@ -1053,11 +1049,6 @@ fn studio_clients(bridge: &BridgeServer) -> Vec<Value> {
         }
     }
     clients
-}
-
-#[cfg(not(any(windows, target_os = "macos")))]
-fn studio_clients(bridge: &BridgeServer) -> Vec<Value> {
-    bridge.list_bridge_clients()
 }
 
 #[cfg(any(windows, target_os = "macos"))]
@@ -1095,6 +1086,13 @@ fn save_local_studio(studio: &ConnectedStudio, bridge: &BridgeServer) -> Result<
     Ok(())
 }
 
+#[cfg(not(any(windows, target_os = "macos")))]
+fn save_local_studio(_studio: &ConnectedStudio, _bridge: &BridgeServer) -> Result<()> {
+    bail!(
+        "Renium cannot save a place on Linux. Save it in Studio with Ctrl+S; `rbx sx --terminate` then closes it"
+    )
+}
+
 /// An unattended update closes no Studio and ends no request: it is refused
 /// while a Studio is connected or the daemon serves anything but this.
 fn update_studios_result(parameters: &Value, bridge: &BridgeServer) -> Result<Value> {
@@ -1118,7 +1116,6 @@ fn update_studios_result(parameters: &Value, bridge: &BridgeServer) -> Result<Va
     Ok(json!({ "reopenTargets": [], "localPlaces": 0, "leftOpen": 0 }))
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 fn prepare_studios_for_update(parameters: &Value, bridge: &BridgeServer) -> Result<Value> {
     let local_action = parameters
         .get("localAction")
@@ -1192,12 +1189,6 @@ fn prepare_studios_for_update(parameters: &Value, bridge: &BridgeServer) -> Resu
     }))
 }
 
-#[cfg(not(any(windows, target_os = "macos")))]
-fn prepare_studios_for_update(_parameters: &Value, _bridge: &BridgeServer) -> Result<Value> {
-    Ok(json!({ "reopenTargets": [], "localPlaces": 0, "leftOpen": 0 }))
-}
-
-#[cfg(any(windows, target_os = "macos"))]
 fn validate_unconnected_close_pid(
     pid: u32,
     local_action: Option<&str>,
@@ -1214,7 +1205,6 @@ fn validate_unconnected_close_pid(
     Ok(())
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 fn close_studio_by_pid(
     pid: u32,
     parameters: &Value,
@@ -1240,6 +1230,7 @@ fn close_studio_by_pid(
         // The requesting context only names a project. Settle or cancel the
         // window's pending import by its own runtime, never by that project.
         let terminate = local_action == Some("terminate");
+        #[cfg(any(windows, target_os = "macos"))]
         if let Some(target) = affected.first() {
             automation::reconcile::import_settle::yield_to_close(target, terminate, None)?;
         }
@@ -1302,7 +1293,6 @@ fn close_studio_by_pid(
     Ok(json!({ "closed": true, "pid": pid, "connected": false }))
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 fn close_studio(
     context: &automation::BoundContext,
     parameters: &Value,
@@ -1373,17 +1363,6 @@ fn close_studio(
     bridge.retire_runtime(&info.runtime_id);
     state.clear_context_runtime(context.id);
     Ok(json!({ "closed": true, "pid": pid, "reopenTarget": target }))
-}
-
-#[cfg(not(any(windows, target_os = "macos")))]
-fn close_studio(
-    _context: &automation::BoundContext,
-    _parameters: &Value,
-    _state: &automation::State,
-    _bridge: &BridgeServer,
-    _bridge_wait_seconds: f64,
-) -> Result<Value> {
-    bail!("Studio close is unsupported on this platform")
 }
 
 /// What `rbx ro` opens and why, first found: the given file or place, the
@@ -1550,7 +1529,6 @@ fn open_status(
     let mut result =
         json!({"ok":true,"target":target,"reason":reason,"alreadyOpen":false,"connected":false});
     let Some(target) = target else { return result };
-    #[cfg(any(windows, target_os = "macos"))]
     let pid = if let Some(file) = &target.file {
         workflows::studio_pid_with_file_open(file)
     } else {
@@ -1561,8 +1539,6 @@ fn open_status(
             .and_then(|v| v["pid"].as_u64())
             .and_then(|pid| u32::try_from(pid).ok())
     };
-    #[cfg(not(any(windows, target_os = "macos")))]
-    let pid: Option<u32> = None;
     if let Some(pid) = pid {
         result["pid"] = json!(pid);
         result["alreadyOpen"] = json!(true);
@@ -1655,12 +1631,9 @@ fn open_studio_with(
         _ => true,
     };
     let mut result = reuse_or_launch(context, target.clone(), state, bridge, own)?;
-    #[cfg(any(windows, target_os = "macos"))]
     if own && (from_lookup || universe_confirmed(&target, reason, own_place.as_ref(), &result)) {
         state.remember_studio_target(context, target.clone());
     }
-    #[cfg(not(any(windows, target_os = "macos")))]
-    let _ = from_lookup;
     if let (false, "given", Some(game), Some(place)) =
         (own, reason, target.game_id, target.place_id)
     {
@@ -1699,7 +1672,6 @@ fn owns_file(context: &automation::BoundContext, state: &automation::State, file
 /// place the project stores, a universe its own place names, or a place a
 /// connected Studio has open. A universe typed or bound from `--place` alone
 /// is not stored before a Studio confirms it.
-#[cfg(any(windows, target_os = "macos"))]
 fn universe_confirmed(
     target: &automation::StudioReopenTarget,
     reason: &str,
@@ -1741,9 +1713,7 @@ fn reuse_or_launch(
     bridge: &BridgeServer,
     own: bool,
 ) -> Result<Value> {
-    #[cfg(any(windows, target_os = "macos"))]
     let connected = connected_edit_studios(bridge);
-    #[cfg(any(windows, target_os = "macos"))]
     if let Some(studio) = connected.iter().find(|studio| studio.target == target) {
         return Ok(json!({
             "ok": true,
@@ -1753,7 +1723,6 @@ fn reuse_or_launch(
             "target": target,
         }));
     }
-    #[cfg(any(windows, target_os = "macos"))]
     if let Some(target_file) = target.file.as_deref() {
         let target_file =
             fs::canonicalize(target_file).unwrap_or_else(|_| target_file.to_path_buf());
@@ -1785,7 +1754,6 @@ fn reuse_or_launch(
     if let Some(result) = state.recent_studio_launch(context, &target) {
         return Ok(result);
     }
-    #[cfg(any(windows, target_os = "macos"))]
     if let (None, Some(game_id), Some(place_id)) = (&target.file, target.game_id, target.place_id)
         && let Some(mut starting) =
             workflows::starting_published_studio(game_id, place_id, &bridge.list_bridge_clients())
@@ -1982,6 +1950,52 @@ fn log_status_overrun(
     );
 }
 
+/// How long an inventory waits for a plugin to connect: one of an open Studio
+/// comes back within a second or two of the daemon starting.
+fn reconnect_wait(bridge: &BridgeServer) -> Duration {
+    let started = crate::daemon::memory::uptime() < Duration::from_secs(3)
+        && bridge.list_bridge_clients().is_empty()
+        && !crate::studio::diagnosis::studio_process_ids().is_empty();
+    Duration::from_secs(if started { 2 } else { 0 })
+}
+
+/// Says of each client which command has kept it busy for a second or more.
+fn note_busy(bridge: &BridgeServer, clients: &mut [Value]) {
+    for client in clients {
+        let runtime_id = client["runtimeId"].as_str().unwrap_or_default();
+        let holder = bridge.runtime_gate_holder(runtime_id);
+        if holder.is_some_and(|(_, age)| age >= Duration::from_secs(1)) {
+            client["busy"] = json!(bridge.busy_with(runtime_id));
+        }
+    }
+}
+
+/// The state Studio tells, asked again until the wait is over where the caller
+/// waits for its turn.
+fn studio_state_within(bridge: &BridgeServer, runtime_id: &str, seconds: f64) -> Result<Value> {
+    let wait = if presence::waits_for_turn(seconds) {
+        Duration::from_secs_f64(seconds.max(0.0))
+    } else {
+        Duration::ZERO
+    };
+    let deadline = Instant::now() + wait;
+    loop {
+        let answer = bridge.call_for_runtime_with_timeout(
+            "getStudioState",
+            json!({}),
+            BridgeTarget::Edit,
+            runtime_id,
+            Some(Duration::from_secs(2)),
+        );
+        match &answer {
+            Err(error)
+                if crate::studio::bridge::is_response_timeout(error)
+                    && Instant::now() < deadline => {}
+            _ => return answer,
+        }
+    }
+}
+
 fn studio_status_result(
     context: &automation::BoundContext,
     parameters: &Value,
@@ -2011,17 +2025,7 @@ fn studio_status_result(
     let mut diagnosis = None;
     let mut note = presence::WaitNote::new();
     if !has_edit_client(&clients) {
-        // A plugin reconnects within a second of the daemon starting; report it
-        // rather than a transient gap.
-        if bridge.list_bridge_clients().is_empty()
-            && crate::daemon::memory::uptime() < Duration::from_secs(3)
-        {
-            bridge.wait_for_ready_channels_for_target(
-                1,
-                Duration::from_secs(2),
-                BridgeTarget::Edit,
-            );
-        }
+        bridge.wait_for_ready_channels_for_target(1, reconnect_wait(bridge), BridgeTarget::Edit);
         before_wait = entered.elapsed();
         let deadline = Instant::now() + wait;
         loop {
@@ -2075,13 +2079,7 @@ fn studio_status_result(
     let has_edit = has_edit_client(&clients);
     let studio_state = if let Some(runtime_id) = context.runtime_id.as_deref().filter(|_| has_edit)
     {
-        match bridge.call_for_runtime_with_timeout(
-            "getStudioState",
-            json!({}),
-            BridgeTarget::Edit,
-            runtime_id,
-            Some(Duration::from_secs(2)),
-        ) {
+        match studio_state_within(bridge, runtime_id, bridge_wait_seconds) {
             Ok(state) => Some(state),
             Err(error) => {
                 result["stateError"] = json!(format!("{error:#}"));
@@ -2127,6 +2125,7 @@ fn studio_status_result(
             );
         }
     }
+    note_busy(bridge, &mut clients);
     result["clients"] = json!(clients);
     let mut available = Vec::new();
     if has_edit {
@@ -2621,7 +2620,7 @@ fn automation_dispatch_operation(
             type_result(&studio_args::type_text(parameters)?, bridge)
         }
         op::WAIT => {
-            let parsed = studio_args::wait(parameters)?;
+            let parsed = studio_args::wait(Path::new(&context.root), parameters)?;
             if let Some(expected) = parameters.get("editRuntimeId").and_then(Value::as_str)
                 && context.runtime_id.as_deref() != Some(expected)
             {
@@ -4335,7 +4334,7 @@ fn request_runtime_gate<'a>(
             ),
         )
         .map_err(|error| automation::Failure::new("cancelled", error.to_string(), false, "retry"))?
-        .ok_or_else(|| busy_failure(operation, bridge.runtime_gate_holder(runtime_id)))
+        .ok_or_else(|| busy_failure(operation, bridge, Some(runtime_id)))
 }
 
 /// A play request queues behind the request that holds its server or client:
@@ -4349,21 +4348,19 @@ fn play_runtime_gate<'a>(
     bridge
         .acquire_runtime_gate_within(runtime_id, operation_name(operation), lease, None)
         .map_err(|error| automation::Failure::new("cancelled", error.to_string(), false, "retry"))?
-        .ok_or_else(|| busy_failure(operation, bridge.runtime_gate_holder(runtime_id)))
+        .ok_or_else(|| busy_failure(operation, bridge, Some(runtime_id)))
 }
 
-fn busy_failure(operation: u16, holder: Option<(&'static str, Duration)>) -> automation::Failure {
-    let name = match operation {
-        op::LUAU => "l",
-        op::CONSOLE => "co",
-        op::SHOT => "sc",
-        op::UI => "ui",
-        _ => automation::opcode_by_id(operation).map_or("request", |opcode| opcode.name),
-    };
-    let state = match holder {
-        Some((running, age)) => format!("`{running}` has run for {}s", age.as_secs()),
-        None => "another request holds this target".to_string(),
-    };
+fn busy_failure(
+    operation: u16,
+    bridge: &BridgeServer,
+    runtime_id: Option<&str>,
+) -> automation::Failure {
+    let name = crate::cli::command_of(operation_name(operation));
+    let holder = runtime_id.and_then(|id| bridge.runtime_gate_holder(id));
+    let state = runtime_id
+        .and_then(|id| bridge.busy_with(id))
+        .unwrap_or_else(|| "another request holds this target".to_string());
     automation::Failure::new(
         "busy",
         format!(
@@ -4567,19 +4564,22 @@ fn automation_execute_request_inner(
             {
                 workflows::expect_launched_studio(pid);
             }
-            let wait_seconds = request
-                .p
-                .get("waitSeconds")
-                .and_then(Value::as_f64)
-                .unwrap_or(0.0);
-            if wait_seconds.is_finite() && wait_seconds > 0.0 {
-                bridge.wait_for_ready_channels_for_target(
-                    1,
-                    Duration::from_secs_f64(wait_seconds.min(bridge_wait_seconds)),
-                    BridgeTarget::Edit,
-                );
+            let asked = request.p["waitSeconds"].as_f64().unwrap_or(0.0);
+            let asked = Duration::try_from_secs_f64(asked.min(bridge_wait_seconds));
+            let wait = asked.unwrap_or_default().max(reconnect_wait(bridge));
+            bridge.wait_for_ready_channels_for_target(1, wait, BridgeTarget::Edit);
+            let mut clients = studio_clients(bridge);
+            if let Some(pid) = request.p["answers"].as_u64()
+                && let Some(client) = clients
+                    .iter()
+                    .find(|client| client["role"] == "edit" && client["pid"] == pid)
+                && let Some(runtime_id) = client["runtimeId"].as_str()
+            {
+                bridge
+                    .check_answers(runtime_id)
+                    .map_err(automation_failure)?;
             }
-            let clients = studio_clients(bridge);
+            note_busy(bridge, &mut clients);
             let orphans = orphan_summaries(&clients, None);
             let mut result = json!({
                 "studios": bound_context::studio_candidates_from(&clients, ""),
@@ -5072,7 +5072,14 @@ fn open_check(
         .filter(|_| check && request.op == op::STUDIO_OPEN)?;
     Some(
         bound_context::resolve_project(state, id).and_then(|context| {
-            check_open(&context, &request.p, state, &bridge.list_bridge_clients())
+            let clients = bridge.list_bridge_clients();
+            check_open(&context, &request.p, state, &clients)
+                .and_then(|answer| {
+                    if let Some(runtime_id) = answer["runtimeId"].as_str() {
+                        bridge.check_answers(runtime_id)?;
+                    }
+                    Ok(answer)
+                })
                 .map_err(automation_failure)
         }),
     )
@@ -5373,10 +5380,10 @@ fn edit_request_guard<'a>(
                 (Some(lease), limit) => bridge
                     .acquire_request_gate_for_lease_within(lease, limit)
                     .map_err(cancelled)?
-                    .ok_or_else(|| busy_failure(request.op, None))?,
+                    .ok_or_else(|| busy_failure(request.op, bridge, None))?,
                 (None, Some(limit)) => bridge
                     .acquire_request_gate_within(limit)
-                    .ok_or_else(|| busy_failure(request.op, None))?,
+                    .ok_or_else(|| busy_failure(request.op, bridge, None))?,
                 (None, None) => bridge.acquire_request_gate(),
             };
             (None, Some(request))
@@ -5514,9 +5521,10 @@ fn play_gate_for_owner(
     }
 }
 
-/// A Play selector that no wait can satisfy: the owner has no Play runtime at
-/// all (no session), or a client index above the clients the session has
-/// (a session whose clients are still joining has a server and none yet).
+/// Whether no wait can satisfy a Play selector that matched nothing: the owner
+/// has no Play runtime at all (no session), or it has clients and the selector
+/// is a number above theirs or a name while the names of all are known (a
+/// session whose clients are still joining has a server and none yet).
 /// The request then fails at once with the operation's own message instead
 /// of after the bridge wait.
 fn play_selector_cannot_match(
@@ -5525,15 +5533,11 @@ fn play_selector_cannot_match(
     player: Option<&str>,
     owner: &str,
 ) -> bool {
-    let clients = bridge.play_runtime_count(BridgeTarget::Client, owner);
-    if clients == 0 && bridge.play_runtime_count(BridgeTarget::Server, owner) == 0 {
-        return true;
+    if bridge.play_runtime_count(BridgeTarget::Client, owner) == 0 {
+        return bridge.play_runtime_count(BridgeTarget::Server, owner) == 0;
     }
-    clients > 0
-        && matches!(target, BridgeTarget::Client)
-        && player
-            .and_then(|selector| selector.parse::<usize>().ok())
-            .is_some_and(|index| index > clients)
+    target == BridgeTarget::Client
+        && (BridgeServer::client_number(player).is_some() || bridge.play_clients_are_named(owner))
 }
 
 fn play_selector_gate(target: BridgeTarget, player: Option<&str>, owner: &str) -> Option<String> {
@@ -5752,7 +5756,6 @@ mod tests {
 
     /// A project folder with a place file, Live Synced with `live_sync` (a
     /// marker target) when one is given.
-    #[cfg(any(windows, target_os = "macos"))]
     fn reopen_project(name: &str, live_sync: Option<&str>) -> PathBuf {
         let root = crate::tests::support::temp_dir(name);
         std::fs::write(
@@ -5774,7 +5777,6 @@ mod tests {
     }
 
     /// Binds as the client binds a request of `operation` from `root`.
-    #[cfg(any(windows, target_os = "macos"))]
     fn try_bind_as_command(
         state: &automation::State,
         bridge: &BridgeServer,
@@ -5788,7 +5790,6 @@ mod tests {
         Ok(state.context(bound["id"].as_u64().unwrap()).unwrap())
     }
 
-    #[cfg(any(windows, target_os = "macos"))]
     fn bind_as_command(
         state: &automation::State,
         bridge: &BridgeServer,
@@ -5802,7 +5803,6 @@ mod tests {
 
     /// Runs `ro [target]` from `root` as the client asks and binds it, under
     /// the place pin `pin`; `persistent` gives the pin as RENIUM_PLACE does.
-    #[cfg(any(windows, target_os = "macos"))]
     fn ro(
         (state, bridge): (&automation::State, &BridgeServer),
         root: &Path,
@@ -5827,7 +5827,6 @@ mod tests {
     }
 
     /// Binds a push from `root` under the place pin `pin`.
-    #[cfg(any(windows, target_os = "macos"))]
     fn push(
         (state, bridge): (&automation::State, &BridgeServer),
         root: &Path,
@@ -5841,7 +5840,6 @@ mod tests {
         try_bind_as_command(state, bridge, root, op::PUSH, &json!({}))
     }
 
-    #[cfg(any(windows, target_os = "macos"))]
     thread_local! {
         static LAUNCHED: std::cell::RefCell<Vec<automation::StudioReopenTarget>> =
             const { std::cell::RefCell::new(Vec::new()) };
@@ -5849,7 +5847,6 @@ mod tests {
 
     /// Stands in for Studio on this thread: each launch is recorded and
     /// answers with a live pid.
-    #[cfg(any(windows, target_os = "macos"))]
     fn record_launches() {
         TEST_LAUNCH.set(Some(|target| {
             LAUNCHED.with_borrow_mut(|launched| launched.push(target.clone()));
@@ -5865,7 +5862,6 @@ mod tests {
         }
     }
 
-    #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn a_given_or_pinned_place_is_never_saved_as_the_project_place() {
         use crate::studio::bridge::routing_tests::{connect, edit_info, fixture};
@@ -5938,7 +5934,6 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
-    #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn a_place_leased_to_another_task_is_refused_and_its_holder_opens_it() {
         use crate::studio::bridge::routing_tests::fixture;
@@ -7099,7 +7094,6 @@ mod tests {
         assert!(!automation_retry_is_safe(op::PUSH, &json!({}), &push));
     }
 
-    #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn unconnected_close_by_pid_requires_terminate_and_studio_pid() {
         let pid = json!({"pid": 35716});

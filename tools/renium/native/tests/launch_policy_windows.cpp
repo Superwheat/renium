@@ -190,6 +190,34 @@ int main()
     REQUIRE(ReniumLaunchHook(HCBT_ACTIVATE, reinterpret_cast<WPARAM>(mainWindow), reinterpret_cast<LPARAM>(&activation)) == 1);
     REQUIRE(ReniumLaunchHook(HCBT_SETFOCUS, reinterpret_cast<WPARAM>(mainWindow), 0) == 1);
 
+    // In the background Studio's own calls never ask for the focus.
+    using Own = OwnCalls<0>;
+    static int ownCalls = 0, shownAs = 0;
+    static UINT movedWith = 0;
+    Own::show = [](HWND, int command) -> BOOL { shownAs = command; return TRUE; };
+    Own::move = [](HWND, HWND, int, int, int, int, UINT flags) -> BOOL { movedWith = flags; return TRUE; };
+    Own::raise = [](HWND) -> BOOL { return ++ownCalls; };
+    Own::focus = [](HWND window) -> HWND { return ++ownCalls ? window : nullptr; };
+    const auto asks = [&] {
+        Own::onShow(mainWindow, SW_SHOW);
+        Own::onMove(mainWindow, nullptr, 0, 0, 0, 0, SWP_NOSIZE);
+        return Own::onRaise(mainWindow) || Own::onFocus(mainWindow);
+    };
+    REQUIRE(!asks() && shownAs == SW_SHOWNA && movedWith == (SWP_NOSIZE | SWP_NOACTIVATE));
+    observedForegroundPid = 0;
+    observedUserInput = true;
+    noteShellSelection(350);
+    REQUIRE(!asks() && shownAs == SW_SHOWNA && ownCalls == 0);
+    clearUserActivation();
+    observedUserInput = false;
+    Own::onShow(mainWindow, SW_RESTORE);
+    REQUIRE(shownAs == SW_SHOWNOACTIVATE);
+    Own::onShow(mainWindow, SW_HIDE);
+    REQUIRE(shownAs == SW_HIDE);
+    observedForegroundPid = selfPid;
+    REQUIRE(asks() && shownAs == SW_SHOW && movedWith == SWP_NOSIZE && ownCalls == 1);
+    observedForegroundPid = selfPid + 1;
+
     CREATESTRUCTW cs{};
     cs.style = WS_OVERLAPPEDWINDOW;
     cs.dwExStyle = WS_EX_TOPMOST;

@@ -49,16 +49,19 @@ Creator Store search and Studio insertion/generation:
 
 ```powershell
 rbx as "wooden crate" --limit 5
-rbx ai ASSET_ID --parent Workspace --wait-job
+rbx as "sword hit" --type Audio
+rbx ai ASSET_ID --parent Workspace --name Crate
 rbx gm "small wooden crate" --parent Workspace --name GeneratedCrate --wait-job
 rbx js JOB_ID --wait-seconds 30
 ```
 
 `--wait-job [SECONDS]` returns the result as soon as the job finishes (default and maximum 120 seconds). For parallel work omit the flag, then batch `js JOB_ID --wait-seconds 120` for running jobs. A failed or cancelled job reports a failure. If only the status check fails, the result keeps the job ID with `waitError`; continue with `js JOB_ID`. Never submit the same generation again just to check progress.
 
-`as --details` returns the store's full records (asset, creator, voting) including `hasScripts`; check them before inserting. Live Sync writes inserted assets to the project like any Studio edit: take what you need from inspection-only inserts and delete them in the same step.
+`as --type` takes Model, Decal (also image), Audio (sound), MeshPart (mesh), Plugin, Video and FontFamily. A result shows `hasScripts`, the `price` of one that costs money and the `textureId` of a picture; check them before inserting. `--details` gives everything the store says of each result, also for `--fields id,name,description`.
 
-Use normal web tools for Roblox documentation.
+`ai` takes an ID, `rbxassetid://ID` or a store link, and finds the type itself. What `ai`, or `gm` once its job is done, made is in the project files too (`filesPulled`), so its path works in `bs`, `in` and `rm` at once; `filesError` says why not. Delete what you inserted only to look at.
+
+An asset ID given to `bs`, `ba` or `cr` is checked with Roblox first. A decal ID becomes the ID of its image, which `assets` in the answer tells, and one that the property cannot load is refused with its type. `se` names the decals and unknown IDs among the `rbxassetid://` addresses you write.
 
 ## Review metrics and assets
 
@@ -71,9 +74,4 @@ Pending `oc asset` operations support `--wait`.
 
 `rbx iu --verify` checks journaled assets without uploading. A manifest can also supply `assetId` as a string. Inspect availability, creator, type, name and moderation. Add `--moderation-wait 60` to wait for review independently of upload completion.
 
-On Windows, `rbx iu --stage --manifest assets.json` makes local `rbxasset://` URIs in the current Studio version's content folder. Keep `.renium/staged-assets.json`. Run `rbx iu --audit` to find saved-data references. After upload, `rbx iu --replace` replaces tracked URIs with matching journaled asset IDs in saved stores. Audit again before publishing. `rbx iu --clean` removes only unchanged owned files.
-
-## Short forms
-
-- `gm PROMPT --name NAME --wait-job` and `ai ASSET_ID --wait-job` return the finished job (up to 120 s). For several jobs at once start them without the flag and queue `js JOB_ID --wait-seconds 120` only for those still running; never submit a generation again to check on it.
-- `iu --stage --manifest FILE` previews local assets. Authorized uploads resume with `iu --manifest FILE`. Use `iu --verify`, `--audit`, `--replace` and `--clean` separately.
+On Windows, `rbx iu --stage --manifest assets.json` makes local `rbxasset://` URIs in the current Studio version's content folder. Keep `.renium/staged-assets.json`. Run `rbx iu --audit` to list the saved values that still use those files, which players do not have. After upload, `rbx iu --replace` replaces tracked URIs with matching journaled asset IDs in saved stores. Audit again before publishing. `rbx iu --clean` removes only unchanged owned files.

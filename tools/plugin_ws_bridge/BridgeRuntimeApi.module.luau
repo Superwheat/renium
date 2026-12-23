@@ -1,5 +1,6 @@
 local BridgeRuntimeApi = {}
 local BridgeValueCodec = require(script.Parent.BridgeValueCodec)
+local BridgeRun = require(script.Parent.BridgeRun)
 local BridgeWatchdog = if type(script.Parent) == "table"
 	then (if script.Parent.BridgeWatchdog ~= nil then require(script.Parent.BridgeWatchdog) else nil)
 	else (if script.Parent and script.Parent:FindFirstChild("BridgeWatchdog")
@@ -8,12 +9,10 @@ local BridgeWatchdog = if type(script.Parent) == "table"
 
 local CONSOLE_BUFFER_LIMIT = 1000
 local CONSOLE_MESSAGE_BYTE_LIMIT = 256 * 1024
-local COMMAND_OUTPUT_ENTRY_LIMIT = 256
-local COMMAND_OUTPUT_BYTE_LIMIT = 256 * 1024
-local COMMAND_OUTPUT_MESSAGE_BYTE_LIMIT = 64 * 1024
+local STACK_FRAMES = 4
 local CLIENT_RUNNER_NAME = "__ReniumClientRunner"
 local SERVER_RUNNER_NAME = "__ReniumServerRunner"
-local PLAY_NAMES_NAME = "__ReniumNames"
+local RUN_MODULES_NAME = "__Renium"
 local MOUSE_PROBE_NAME = "__ReniumMouseProbe"
 local KEY_OBSERVE_SECONDS = 0.5
 local DRAG_MIN_MOVES = 4
@@ -47,6 +46,8 @@ local CORE_GUI_DISMISS_LABELS = {
 local CLICKABLE_PATH_LIMIT = 12
 local MENU_CLOSE_LABELS = { "x", "\u{D7}", "\u{2715}", "\u{2716}", "\u{274C}", "exit" }
 local BUTTON_WORDS = { "button", "btn", "image", "text", "icon" }
+-- The part of the screen from which on an element counts as covering it.
+local COVER_SHARE = 0.9
 local HUD_WORDS = { "gui", "frame", "screen", "main", "game", "player" }
 local ENGINE_NAMES = {
 	"SeatWeld",
@@ -56,6 +57,16 @@ local ENGINE_NAMES = {
 	"TouchGui",
 	"ProximityPrompts",
 	"HumanoidDescription",
+}
+local MODULE_HOMES = {
+	"ReplicatedStorage",
+	"ReplicatedFirst",
+	"ServerScriptService",
+	"ServerStorage",
+	"StarterPlayer",
+	"StarterGui",
+	"StarterPack",
+	"Workspace",
 }
 local PLAYER_MOVES = {
 	"pivotto",
@@ -132,30 +143,6 @@ local function truncateText(text, maxBytes)
 	return string.sub(text, 1, finish) .. suffix
 end
 
-local function appendCapturedOutput(output, state, kind, ...)
-	if state.truncated then
-		return
-	end
-	local values = table.pack(...)
-	local parts = table.create(values.n)
-	for index = 1, values.n do
-		parts[index] = tostring(values[index])
-	end
-	local message = table.concat(parts, "\t")
-	message = truncateText(message, COMMAND_OUTPUT_MESSAGE_BYTE_LIMIT)
-	local nextBytes = state.bytes + #message
-	if #output >= COMMAND_OUTPUT_ENTRY_LIMIT or nextBytes > COMMAND_OUTPUT_BYTE_LIMIT then
-		output[#output + 1] = {
-			type = "warn",
-			message = "[Renium stopped capturing command output at its size limit.]",
-		}
-		state.truncated = true
-		return
-	end
-	state.bytes = nextBytes
-	output[#output + 1] = { type = kind, message = message }
-end
-
 local function consoleTypeName(messageType)
 	local text = tostring(messageType or "")
 	local dot = string.find(text, "%.[^%.]*$")
@@ -163,15 +150,6 @@ local function consoleTypeName(messageType)
 		return string.sub(text, dot + 1)
 	end
 	return text
-end
-
-local function escapePathSegment(name)
-	if name == "" then
-		return "\\0"
-	end
-	return (string.gsub(name, "[\\%.%[%]]", function(character)
-		return "\\" .. character
-	end))
 end
 
 local function unescapePathSegment(text)
@@ -219,231 +197,11 @@ local function reverseArray(values)
 	end
 end
 
-local function compactInstancePath(instance)
-	local parts = {}
-	local current = instance
-	while current ~= nil and current ~= game do
-		local parent = current.Parent
-		local ordinal = 0
-		local duplicateCount = 0
-		if parent then
-			for _, sibling in ipairs(parent:GetChildren()) do
-				if sibling.Name == current.Name then
-					duplicateCount += 1
-					if sibling == current then
-						ordinal = duplicateCount
-					end
-				end
-			end
-		end
-		local segment = escapePathSegment(current.Name)
-		if duplicateCount > 1 then
-			segment ..= ("[%d]"):format(ordinal)
-		end
-		parts[#parts + 1] = segment
-		current = current.Parent
-	end
-	reverseArray(parts)
-	return "game." .. table.concat(parts, ".")
-end
-
 local function setRunnerSource(runner, code)
 	runnerSequence += 1
 	runner.Enabled = false
 	runner.Source = code
 	runner.Enabled = true
-end
-
-local function serializeApiValue(value, depth, seen)
-	depth = depth or 0
-	if depth > 6 then
-		return { _type = "Truncated", value = tostring(value) }
-	end
-	local valueType = typeof(value)
-	if value == nil then
-		return { _type = "Nil" }
-	end
-	if valueType == "boolean" or valueType == "string" then
-		return value
-	end
-	if valueType == "number" then
-		return BridgeValueCodec.encodeNumber(value)
-	end
-	if valueType == "Instance" then
-		return {
-			_type = "Instance",
-			name = value.Name,
-			className = value.ClassName,
-			path = compactInstancePath(value),
-		}
-	end
-	if valueType == "Vector2" then
-		local components = BridgeValueCodec.encodeComponents(value.X, value.Y)
-		return { _type = "Vector2", x = components[1], y = components[2] }
-	end
-	if valueType == "Vector3" then
-		local components = BridgeValueCodec.encodeComponents(value.X, value.Y, value.Z)
-		return { _type = "Vector3", x = components[1], y = components[2], z = components[3] }
-	end
-	if valueType == "Color3" then
-		local components = BridgeValueCodec.encodeComponents(value.R, value.G, value.B)
-		return { _type = "Color3", r = components[1], g = components[2], b = components[3] }
-	end
-	if valueType == "CFrame" then
-		return { _type = "CFrame", components = BridgeValueCodec.encodeComponents(value:GetComponents()) }
-	end
-	if valueType == "UDim" then
-		local components = BridgeValueCodec.encodeComponents(value.Scale, value.Offset)
-		return { _type = "UDim", scale = components[1], offset = components[2] }
-	end
-	if valueType == "UDim2" then
-		local components =
-			BridgeValueCodec.encodeComponents(value.X.Scale, value.X.Offset, value.Y.Scale, value.Y.Offset)
-		return {
-			_type = "UDim2",
-			xScale = components[1],
-			xOffset = components[2],
-			yScale = components[3],
-			yOffset = components[4],
-		}
-	end
-	if valueType == "Rect" then
-		local components = BridgeValueCodec.encodeComponents(value.Min.X, value.Min.Y, value.Max.X, value.Max.Y)
-		return {
-			_type = "Rect",
-			minX = components[1],
-			minY = components[2],
-			maxX = components[3],
-			maxY = components[4],
-		}
-	end
-	if valueType == "NumberRange" then
-		local components = BridgeValueCodec.encodeComponents(value.Min, value.Max)
-		return { _type = "NumberRange", min = components[1], max = components[2] }
-	end
-	if valueType == "BrickColor" then
-		return { _type = "BrickColor", number = value.Number }
-	end
-	if valueType == "PhysicalProperties" then
-		local components = BridgeValueCodec.encodeComponents(
-			value.Density,
-			value.Friction,
-			value.Elasticity,
-			value.FrictionWeight,
-			value.ElasticityWeight
-		)
-		return {
-			_type = "PhysicalProperties",
-			density = components[1],
-			friction = components[2],
-			elasticity = components[3],
-			frictionWeight = components[4],
-			elasticityWeight = components[5],
-			acousticAbsorption = BridgeValueCodec.encodeNumber(value.AcousticAbsorption),
-		}
-	end
-	if valueType == "ColorSequence" then
-		local keypoints = table.create(#value.Keypoints)
-		for index, keypoint in ipairs(value.Keypoints) do
-			local components =
-				BridgeValueCodec.encodeComponents(keypoint.Time, keypoint.Value.R, keypoint.Value.G, keypoint.Value.B)
-			keypoints[index] = {
-				time = components[1],
-				color = {
-					_type = "Color3",
-					r = components[2],
-					g = components[3],
-					b = components[4],
-				},
-			}
-		end
-		return { _type = "ColorSequence", keypoints = keypoints }
-	end
-	if valueType == "NumberSequence" then
-		local keypoints = table.create(#value.Keypoints)
-		for index, keypoint in ipairs(value.Keypoints) do
-			local components = BridgeValueCodec.encodeComponents(keypoint.Time, keypoint.Value, keypoint.Envelope)
-			keypoints[index] = {
-				time = components[1],
-				value = components[2],
-				envelope = components[3],
-			}
-		end
-		return { _type = "NumberSequence", keypoints = keypoints }
-	end
-	if valueType == "EnumItem" then
-		return { _type = "EnumItem", value = tostring(value) }
-	end
-	if valueType == "table" then
-		seen = seen or {}
-		if seen[value] then
-			return { _type = "Cycle", value = tostring(value) }
-		end
-		seen[value] = true
-
-		local length = #value
-		local count = 0
-		local dense = true
-		for key in pairs(value) do
-			count += 1
-			if type(key) ~= "number" or key % 1 ~= 0 or key < 1 or key > length then
-				dense = false
-			end
-		end
-		if dense and count == length then
-			local out = table.create(length)
-			for index = 1, length do
-				out[index] = serializeApiValue(value[index], depth + 1, seen)
-			end
-			seen[value] = nil
-			return out
-		end
-
-		local stringKeys: number? = 0
-		for key in pairs(value) do
-			if type(key) ~= "string" or key == "_type" then
-				stringKeys = nil
-				break
-			end
-			stringKeys += 1
-		end
-		if stringKeys ~= nil then
-			local out = {}
-			local kept = 0
-			for key, nested in pairs(value) do
-				if kept >= 128 then
-					out._truncated = { kept = kept, total = stringKeys }
-					break
-				end
-				kept += 1
-				out[key] = serializeApiValue(nested, depth + 1, seen)
-			end
-			seen[value] = nil
-			return out
-		end
-
-		local entries = {}
-		local truncated = false
-		count = 0
-		for key, nested in pairs(value) do
-			count += 1
-			if count > 128 then
-				truncated = true
-				break
-			end
-			entries[#entries + 1] = {
-				key = serializeApiValue(key, depth + 1, seen),
-				value = serializeApiValue(nested, depth + 1, seen),
-			}
-		end
-		seen[value] = nil
-		local out = { _type = "Table", entries = entries }
-		if truncated then
-			out.truncated = true
-		end
-		return out
-	end
-	return { _type = valueType, value = tostring(value) }
 end
 
 -- What an Edit chunk changed becomes one step of Studio's undo. A waypoint also
@@ -551,7 +309,7 @@ local function createRunRequire(env, baseRequire, instrumentSource)
 	return runRequire
 end
 
-local function createTrackedTaskProxy(trackedThreads, executionGuard)
+local function createTrackedTaskProxy(trackedThreads, executionGuard, onError)
 	local proxy = table.clone(task)
 	if executionGuard ~= nil then
 		local baseWait = task.wait
@@ -575,15 +333,14 @@ local function createTrackedTaskProxy(trackedThreads, executionGuard)
 		local scheduledThread = nil
 		local arguments = table.pack(...)
 		scheduledThread = scheduleCallback(function()
-			local result = table.pack(pcall(callback, table.unpack(arguments, 1, arguments.n)))
+			local result = table.pack(xpcall(callback, BridgeRun.trace, table.unpack(arguments, 1, arguments.n)))
 			completed = true
 			if scheduledThread then
 				trackedThreads[scheduledThread] = nil
 			end
 			if not result[1] then
-				error(result[2], 0)
+				onError(result[2])
 			end
-			return table.unpack(result, 2, result.n)
 		end)
 		if not completed then
 			trackedThreads[scheduledThread] = true
@@ -681,13 +438,11 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 	local deviceSession = nil
 	local captureProbeGui = nil
 	local captureProbeFrame = nil
-	local activeEditWork = {}
 	local editExecutionToken = 0
 	local editGlobals = nil
 	local activeEditExecutionThread = nil
 	local cancellationGeneration = 0
 	local retainedRunners = {}
-	local retainedRunnerSequence = 0
 	local detachedRunners = {}
 	local sharedVirtualInput = nil
 	local sharedHeldKeys = {}
@@ -726,9 +481,47 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 		runtimeContext.assertSessionOwnership(sessionGeneration)
 	end
 
+	local function consoleEntryAt(position)
+		if position < 1 or position > consoleCount then
+			return nil
+		end
+		local index = ((consoleStart + position - 2) % CONSOLE_BUFFER_LIMIT) + 1
+		return consoleBuffer[index]
+	end
+
+	-- Studio logs the stack of an error or a warning after it, a line to a
+	-- frame. The entry keeps the frames its message does not name as `where`:
+	-- the innermost ones and the outermost.
+	local traced = nil
+	local function takesStackLine(text: string, kind: string): boolean
+		if kind ~= "MessageInfo" then
+			traced = nil
+			return false
+		elseif text == "Stack Begin" then
+			local last = consoleEntryAt(consoleCount)
+			local has = last ~= nil and (last.type == "MessageError" or last.type == "MessageWarning")
+			traced = if has then { entry = last, frames = {} } else nil
+			return has
+		elseif traced == nil then
+			return false
+		elseif text == "Stack End" then
+			traced = nil
+			return true
+		end
+		local path, line = string.match(text, "^Script '(.+)', Line (%d+)")
+		if path == nil or not string.find(traced.entry.message, `{path}:{line}:`, 1, true) then
+			traced.frames[math.min(#traced.frames + 1, STACK_FRAMES)] = text
+			traced.entry.where = table.concat(traced.frames, "\n")
+		end
+		return true
+	end
+
 	local function appendConsoleEntry(message, messageType)
-		consoleSeq += 1
 		local text = truncateText(tostring(message), CONSOLE_MESSAGE_BYTE_LIMIT)
+		if takesStackLine(text, consoleTypeName(messageType)) then
+			return
+		end
+		consoleSeq += 1
 		local entry = {
 			seq = consoleSeq,
 			time = math.floor(os.clock() * 1000 + 0.5) / 1000,
@@ -745,14 +538,6 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 			consoleStart = (consoleStart % CONSOLE_BUFFER_LIMIT) + 1
 			consoleDropped = true
 		end
-	end
-
-	local function consoleEntryAt(position)
-		if position < 1 or position > consoleCount then
-			return nil
-		end
-		local index = ((consoleStart + position - 2) % CONSOLE_BUFFER_LIMIT) + 1
-		return consoleBuffer[index]
 	end
 
 	local historyLoading = true
@@ -816,32 +601,30 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 		entry.instance:Destroy()
 	end
 
-	local function declareNames(parent, names, stores)
-		if #names == 0 then
-			return ""
+	local function runModules(parent)
+		local folder = parent:FindFirstChild(RUN_MODULES_NAME)
+		if folder == nil then
+			folder = Instance.new("Folder")
+			folder.Name = RUN_MODULES_NAME
+			for _, module in { "BridgeRun", "BridgePlayNames", "BridgeValueCodec" } do
+				script.Parent[module]:Clone().Parent = folder
+			end
+			folder.Parent = parent
 		end
-		local module = parent:FindFirstChild(PLAY_NAMES_NAME)
-		if module == nil then
-			module = script.Parent.BridgePlayNames:Clone()
-			module.Name = PLAY_NAMES_NAME
-			module.Parent = parent
-		end
-		module:SetAttribute("Stores", stores)
-		local declared = table.concat(names, ", ")
-		return `local __reniumUnnamed, {declared} = require(script.Parent.{PLAY_NAMES_NAME})(\{ "{table.concat(names, '", "')}" }, {declared}) script:SetAttribute("Unnamed", __reniumUnnamed)`
+		return folder
 	end
 
+	-- The chunk starts on the first line of its script, so every line number the
+	-- engine tells is the caller's own.
 	local function executeWithRunner(
 		parent,
 		className,
 		baseName,
 		runContext,
-		code,
-		names,
-		stores,
+		params,
 		timeoutSeconds,
 		context,
-		backgroundLifetimeSeconds,
+		keepAliveSeconds,
 		operationGeneration,
 		detach
 	)
@@ -849,23 +632,15 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 		if detach ~= nil then
 			dropDetachedRunner(detach.name)
 		end
-		local scriptInstance = Instance.new(className)
-		scriptInstance.Name = baseName .. "_" .. tostring(runnerSequence + 1)
-		scriptInstance.Enabled = false
+		local names = params.names or {}
+		local modules = runModules(parent)
+		modules.BridgePlayNames:SetAttribute("Stores", params.stores)
+		local runner = Instance.new(className)
+		runner.Name = `{baseName}_{runnerSequence + 1}{if params.file then ` {params.file}` else ""}`
+		runner.Enabled = false
 		if runContext ~= nil then
-			scriptInstance.RunContext = runContext
+			runner.RunContext = runContext
 		end
-		local resultEvent = Instance.new("BindableEvent")
-		resultEvent.Name = "__ReniumResult"
-		resultEvent.Parent = scriptInstance
-		local status = nil
-		local values = nil
-		local resultConnection = resultEvent.Event:Connect(function(nextStatus, ...)
-			if status == nil then
-				status = tostring(nextStatus)
-				values = table.pack(...)
-			end
-		end)
 		local logError = nil
 		local runErrors = {}
 		local logConnection = LogService.MessageOut:Connect(function(message, messageType)
@@ -875,86 +650,28 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 			if #runErrors < 5 then
 				runErrors[#runErrors + 1] = truncateText(tostring(message), 2048)
 			end
-			if logError == nil and string.find(tostring(message), scriptInstance.Name, 1, true) then
+			if logError == nil and string.find(tostring(message), `{runner.Name}:`, 1, true) then
 				logError = tostring(message)
 			end
 		end)
-		scriptInstance.Parent = parent
-		local path = compactInstancePath(scriptInstance)
-		local wrapped = ([==[
-local resultEvent = script:FindFirstChild("__ReniumResult")
-if resultEvent == nil then return end
-local state = {}
-local output = {}
-local outputBytes = 0
-local outputTruncated = false
-local function truncate(text, maxBytes)
-	if #text <= maxBytes then return text end
-	local suffix = "\n[Renium truncated this message.]"
-	local contentBytes = math.max(0, maxBytes - #suffix)
-	local ok, boundary = pcall(utf8.offset, text, 0, contentBytes + 1)
-	local finish = if ok and boundary then boundary - 1 else contentBytes
-	return string.sub(text, 1, finish) .. suffix
-end
-local function capture(kind, ...)
-	local values = table.pack(...)
-	local parts = table.create(values.n)
-	for index = 1, values.n do parts[index] = tostring(values[index]) end
-	if not outputTruncated then
-		local message = truncate(table.concat(parts, "\t"), %d)
-		if #output >= %d or outputBytes + #message > %d then
-			output[#output + 1] = { type = "warn", message = "[Renium stopped capturing command output at its size limit.]" }
-			outputTruncated = true
-		else
-			outputBytes += #message
-			output[#output + 1] = { type = kind, message = message }
-		end
-	end
-end
-local print = function(...) capture("print", ...) end
-local warn = function(...) capture("warn", ...) end
-local finished = false
-local finalStatus = nil
-local finalValues = nil
-local collectFunction = Instance.new("BindableFunction")
-collectFunction.Name = "__ReniumCollect"
-collectFunction.OnInvoke = function()
-	return { done = finished, status = finalStatus, results = finalValues, output = output, state = state }
-end
-collectFunction.Parent = script
-task.spawn(function()
-	local packed = table.pack(xpcall(function() %s
-%s
-	end, function(message)
-		return debug.traceback(tostring(message), 2)
-	end))
-	finished = true
-	if packed[1] then
-		finalStatus = "ok"
-		finalValues = table.pack(table.unpack(packed, 2, packed.n))
-		resultEvent:Fire("ok", output, table.unpack(packed, 2, packed.n))
-	else
-		finalStatus = "error"
-		finalValues = table.pack(tostring(packed[2]))
-		resultEvent:Fire("error", output, tostring(packed[2]))
-	end
-end)
-if %s and not finished then
-	resultEvent:Fire("detached", output)
-end
-]==]):format(
-			COMMAND_OUTPUT_MESSAGE_BYTE_LIMIT,
-			COMMAND_OUTPUT_ENTRY_LIMIT,
-			COMMAND_OUTPUT_BYTE_LIMIT,
-			declareNames(parent, names, stores),
-			code,
-			if detach ~= nil then "true" else "false"
+		runner.Parent = parent
+		local path = BridgeRun.pathOf(runner)
+		local declared = table.concat(names, ", ")
+		setRunnerSource(
+			runner,
+			`local __renium = require(script.Parent.{RUN_MODULES_NAME}.BridgeRun).play(script, {BridgeWatchdog.SLICE_SECONDS}) `
+				.. "local state, print, warn, __reniumTurns = __renium.state, __renium.print, __renium.warn, __renium.turns "
+				.. "__renium.run(function() "
+				.. (if #names > 0
+					then `local {declared} = __renium.names(require, \{ "{table.concat(names, '", "')}" }, {declared}) `
+					else "")
+				.. `{BridgeWatchdog.instrumentLuau(params.code, "__reniumTurns")}\nend)`
 		)
-		local codeStart = string.find(wrapped, "\n" .. code .. "\n\tend, function(message)", 1, true)
-		local _, runnerOffset = string.gsub(string.sub(wrapped, 1, codeStart or 0), "\n", "")
-		setRunnerSource(scriptInstance, wrapped)
 		local deadline = os.clock() + timeoutSeconds
-		while status == nil and logError == nil and scriptInstance.Parent ~= nil and os.clock() < deadline do
+		local function isRunning(): boolean
+			return not runner:GetAttribute("Done") and (detach == nil or runner:FindFirstChild("__ReniumCollect") == nil)
+		end
+		while isRunning() and logError == nil and runner.Parent ~= nil and os.clock() < deadline do
 			task.wait()
 			local ownsSession, ownershipError = pcall(assertOperationOwnership, operationGeneration)
 			if not ownsSession then
@@ -962,137 +679,74 @@ end
 			end
 		end
 		task.wait()
-		if status == "error" and #runErrors == 0 then
-			-- The engine prints a failed require's own error a frame or two after
-			-- the runner reports; a loaded Studio takes longer. Those lines are the
-			-- consoleErrors the answer promises.
+		local collect = runner:FindFirstChild("__ReniumCollect")
+		local report: any = {}
+		if collect ~= nil then
+			local collected, answer = pcall(collect.Invoke, collect)
+			report = if collected then answer else {}
+		end
+		if report.error and string.find(report.error, "Requested module", 1, true) then
+			-- The engine prints the module's own error a frame or two after the
+			-- runner reports; a loaded Studio takes longer.
 			local errorsUntil = os.clock() + 0.5
 			while #runErrors == 0 and os.clock() < errorsUntil do
 				task.wait()
 			end
 		end
-		resultConnection:Disconnect()
 		logConnection:Disconnect()
-		local unnamed = nil
-		if #names > 0 then
-			unnamed = scriptInstance:GetAttribute("Unnamed")
-			if status == "error" then
-				values[2] = string.gsub(values[2], `\n[^\n]*{PLAY_NAMES_NAME}[^\n]*`, "")
-			end
-		end
-		local collect = scriptInstance:FindFirstChild("__ReniumCollect")
-		local output = {}
-		if status ~= nil then
-			output = values[1]
-		elseif collect ~= nil and scriptInstance.Enabled then
-			local collected, snapshot = pcall(collect.Invoke, collect)
-			output = if collected then snapshot.output else {}
-		end
 		local ownsOperation, ownershipError = pcall(assertOperationOwnership, operationGeneration)
 		if not ownsOperation then
 			logError = tostring(ownershipError)
 		end
-		local retained = logError == nil and status == "ok" and backgroundLifetimeSeconds and backgroundLifetimeSeconds > 0
-		local detachedEntry = nil
-		if detach ~= nil and logError == nil and (status == "ok" or status == "detached") then
-			detachedEntry = {
-				instance = scriptInstance,
+		local problem = logError or report.error
+		local timedOut = problem == nil and not report.done and not (detach and collect)
+		if timedOut then
+			problem = ("Luau runner timed out after %.1fs and was stopped"):format(timeoutSeconds)
+		end
+		local kept = false
+		if problem == nil and detach ~= nil then
+			local entry = {
+				instance = runner,
 				collect = collect,
 				generation = operationGeneration,
 				context = context,
 				path = path,
 				startedAt = os.clock(),
 			}
-			detachedRunners[detach.name] = detachedEntry
+			detachedRunners[detach.name] = entry
 			task.delay(detach.lifetimeSeconds, function()
-				if detachedRunners[detach.name] == detachedEntry then
-					detachedRunners[detach.name] = nil
-					scriptInstance:Destroy()
+				if detachedRunners[detach.name] == entry then
+					dropDetachedRunner(detach.name)
 				end
 			end)
-		end
-		local executionId = nil
-		if retained and detachedEntry == nil then
-			retainedRunnerSequence += 1
-			executionId = `{runtimeContext.runtimeId or "runtime"}:{retainedRunnerSequence}`
-			retainedRunners[executionId] = {
-				instance = scriptInstance,
-				generation = operationGeneration,
-			}
-			task.delay(backgroundLifetimeSeconds, function()
-				local entry = retainedRunners[executionId]
-				if entry ~= nil and entry.instance == scriptInstance then
-					retainedRunners[executionId] = nil
-					scriptInstance:Destroy()
-				end
+		elseif problem == nil and keepAliveSeconds then
+			kept = true
+			retainedRunners[runner] = operationGeneration
+			task.delay(keepAliveSeconds, function()
+				retainedRunners[runner] = nil
+				runner:Destroy()
 			end)
-		elseif detachedEntry == nil then
-			scriptInstance.Enabled = false
-			scriptInstance:Destroy()
-		end
-		local consoleErrors = if #runErrors > 0 then runErrors else nil
-		if logError ~= nil then
-			return {
-				ok = false,
-				error = logError,
-				output = output,
-				consoleErrors = consoleErrors,
-				runnerOffset = runnerOffset,
-				runner = true,
-				path = path,
-				context = context,
-			}
-		end
-		if status == "error" then
-			return {
-				ok = false,
-				error = values[2],
-				unnamed = unnamed,
-				output = output,
-				consoleErrors = consoleErrors,
-				runnerOffset = runnerOffset,
-				runner = true,
-				path = path,
-				context = context,
-			}
-		end
-		if status == "detached" then
-			return {
-				ok = true,
-				detached = detach.name,
-				running = true,
-				output = output,
-				runner = true,
-				path = path,
-				context = context,
-			}
-		end
-		if status ~= "ok" then
-			return {
-				ok = false,
-				error = ("Luau runner timed out after %.1fs and was stopped"):format(timeoutSeconds),
-				timedOut = true,
-				stopped = true,
-				output = output,
-				runner = true,
-				path = path,
-				context = context,
-			}
-		end
-		local results = {}
-		for index = 2, values.n do
-			results[#results + 1] = serializeApiValue(values[index])
+		else
+			runner.Enabled = false
+			runner:Destroy()
 		end
 		return {
-			ok = true,
-			results = results,
-			unnamed = unnamed,
-			output = output,
+			ok = problem == nil,
+			error = problem,
+			timedOut = timedOut or nil,
+			stopped = timedOut or nil,
+			standing = if timedOut then report.standing else nil,
+			results = report.results,
+			unnamed = report.unnamed,
+			warning = if report.pauses
+				then BridgeWatchdog.pausedWarning(report.pauses, report.pausedSeconds)
+				else nil,
+			output = report.output or {},
+			consoleErrors = if problem ~= nil and #runErrors > 0 then runErrors else nil,
 			runner = true,
-			background = not not retained,
-			executionId = executionId,
+			background = kept,
 			detached = if detach ~= nil then detach.name else nil,
-			running = if detach ~= nil then false else nil,
+			running = if detach ~= nil then not report.done else nil,
 			path = path,
 			context = context,
 		}
@@ -1129,20 +783,15 @@ end
 		if type(snapshot) ~= "table" then
 			return { ok = false, error = `Runner "{name}" returned no state` }
 		end
-		local results = {}
-		if type(snapshot.results) == "table" then
-			for index = 1, snapshot.results.n or #snapshot.results do
-				results[#results + 1] = serializeApiValue(snapshot.results[index])
-			end
-		end
 		return {
 			ok = true,
 			name = name,
-			done = snapshot.done == true,
-			status = snapshot.status,
-			results = results,
-			output = if type(snapshot.output) == "table" then snapshot.output else {},
-			state = serializeApiValue(snapshot.state),
+			done = snapshot.done,
+			status = if snapshot.error then "error" elseif snapshot.done then "ok" else nil,
+			error = snapshot.error,
+			results = snapshot.results or {},
+			output = snapshot.output,
+			state = snapshot.state,
 			stopped = params.stop == true,
 			elapsedSeconds = math.floor((os.clock() - entry.startedAt) * 1000 + 0.5) / 1000,
 			path = entry.path,
@@ -1317,7 +966,7 @@ end
 				break
 			end
 			local siblings = sameNameChildren(parent, current.Name)
-			local segment = escapePathSegment(current.Name)
+			local segment = BridgeRun.escapeSegment(current.Name)
 			if #siblings > 1 then
 				for position, sibling in ipairs(siblings) do
 					if sibling == current then
@@ -1565,9 +1214,13 @@ end
 		return object.AbsoluteSize.X <= room.X and object.AbsoluteSize.Y <= room.Y
 	end
 
+	local function isPicture(object): boolean
+		return (object:IsA("ImageLabel") or object:IsA("ImageButton")) and object.Image ~= ""
+	end
+
 	local function draws(object): boolean
-		if object:IsA("ImageLabel") or object:IsA("ImageButton") then
-			if object.Image ~= "" and object.ImageTransparency < 1 then
+		if isPicture(object) then
+			if object.ImageTransparency < 1 then
 				return true
 			end
 		elseif object:IsA("TextLabel") or object:IsA("TextButton") or object:IsA("TextBox") then
@@ -1576,6 +1229,64 @@ end
 			end
 		end
 		return object.BackgroundTransparency < 1
+	end
+
+	-- Whether an element of the screen's size keeps a player from seeing the game
+	-- and every other gui. A picture does when other elements stand on it or its
+	-- gui says that it is loading; one by itself may be a mere vignette.
+	local function hidesScreen(object): boolean
+		local group = if object:IsA("CanvasGroup") then object else object:FindFirstAncestorWhichIsA("CanvasGroup")
+		if group and group.GroupTransparency >= 0.5 then
+			return false
+		elseif object.BackgroundTransparency < 0.5 then
+			return true
+		elseif not isPicture(object) or object.ImageTransparency >= 0.5 then
+			return false
+		elseif string.find(string.lower(layerOf(object).Name), "loading", 1, true) then
+			return true
+		end
+		for _, inner in object:GetDescendants() do
+			if inner:IsA("GuiObject") and draws(inner) and isEffectivelyVisible(inner) then
+				return true
+			end
+		end
+		return false
+	end
+
+	local function screenShare(object, screen: Vector2): number
+		local size = object.AbsoluteSize
+		return math.min(size.X, screen.X) * math.min(size.Y, screen.Y) / (screen.X * screen.Y)
+	end
+
+	-- What a player sees at the middle of the screen, topmost first.
+	local function shownAtCenter(playerGui, canvas)
+		local center = canvas.screen / 2 - canvas.inset
+		local shown = {}
+		for _, hit in playerGui:GetGuiObjectsAtPosition(center.X, center.Y) do
+			if isEffectivelyVisible(hit) and not standsInWorld(layerOf(hit)) then
+				table.insert(shown, hit)
+			end
+		end
+		return shown
+	end
+
+	-- What a player sees in place of `object`, though nothing hides it itself.
+	local function coverNote(object): string
+		local layer = layerOf(object)
+		local canvas = canvasOf(nil)
+		for _, hit in shownAtCenter(game:GetService("Players").LocalPlayer:FindFirstChildOfClass("PlayerGui"), canvas) do
+			local over = layerOf(hit)
+			if over == layer then
+				break
+			elseif
+				screenShare(hit, canvas.screen) > COVER_SHARE
+				and (standsInWorld(layer) or layer.DisplayOrder < over.DisplayOrder)
+				and hidesScreen(hit)
+			then
+				return `, behind {pathOf(hit)}, which covers the screen`
+			end
+		end
+		return ""
 	end
 
 	-- What a player sees of a button that draws nothing: the siblings it lies
@@ -1826,7 +1537,6 @@ end
 	-- as a second result the element the menu stands in.
 	local function guiScreenNote(playerGui): (string?, any)
 		local canvas = canvasOf(nil)
-		local inset, screen = canvas.inset, canvas.screen
 		local shown, buttons, closers, hud, hudShown = {}, {}, {}, nil, false
 		for _, object in playerGui:GetDescendants() do
 			if not object:IsA("GuiObject") and not object:IsA("ScreenGui") then
@@ -1868,22 +1578,20 @@ end
 		end
 		local function openMenu(): (string?, any)
 			local covered, cover
-			for _, hit in playerGui:GetGuiObjectsAtPosition(screen.X / 2 - inset.X, screen.Y / 2 - inset.Y) do
-				local size = hit.AbsoluteSize
-				local share = math.min(size.X, screen.X) * math.min(size.Y, screen.Y) / (screen.X * screen.Y)
-				local pictured = (hit:IsA("ImageLabel") or hit:IsA("ImageButton"))
-					and hit.Image ~= ""
-					and hit.ImageTransparency < 1
-				if share < 0.05 or not isEffectivelyVisible(hit) or standsInWorld(layerOf(hit)) then
+			for _, hit in shownAtCenter(playerGui, canvas) do
+				local share = screenShare(hit, canvas.screen)
+				if share < 0.05 then
 					continue
 				end
 				local window = hit
-				while share < 0.9 and window.Parent:IsA("GuiObject") and fits(window.Parent, hit) do
+				while share < COVER_SHARE and window.Parent:IsA("GuiObject") and fits(window.Parent, hit) do
 					window = window.Parent
 				end
 				local inside = reachable(buttons, window, 4)
-				local drawn = hit.BackgroundTransparency < 1 or pictured and (share < 0.9 or #inside > 0)
-				if not drawn then
+				local hiding = share > COVER_SHARE and hidesScreen(hit)
+				local pictured = isPicture(hit) and hit.ImageTransparency < 1
+				local drawn = hit.BackgroundTransparency < 1 or pictured and (share < COVER_SHARE or #inside > 0)
+				if not drawn and not hiding then
 					continue
 				end
 				local scope = hit
@@ -1894,9 +1602,9 @@ end
 					end
 					scope = scope.Parent
 				end
-				if #inside > 0 and (covered == nil or share < 0.9 and cover:IsDescendantOf(window)) then
+				if #inside > 0 and (covered == nil or share < COVER_SHARE and cover:IsDescendantOf(window)) then
 					covered, cover = `{guiOrdinalPath(playerGui, window)} is open; its buttons: {table.concat(inside, ", ")}`, window
-				elseif covered == nil and share > 0.9 and hit.BackgroundTransparency < 0.5 then
+				elseif covered == nil and hiding then
 					covered, cover = `{guiOrdinalPath(playerGui, hit)} covers the screen`, hit
 				end
 			end
@@ -2135,7 +1843,9 @@ end
 				return (nodes[1] :: any)[unescapePathSegment(names[1])]
 			end)) then
 				local name = parseGuiSegment(found.segments[found.index])
-				return nil, absence(found), {
+				local problem = absence(found)
+				return nil, problem, {
+					problem = problem,
 					parent = found.nodes[1]:GetFullName(),
 					name = name,
 					unrooted = if found.index == 1 then { name = name, member = names[2] } else nil,
@@ -2182,9 +1892,9 @@ end
 			end
 			local label = guiLabel(object)
 			local drawn = `{if label then `'{label}' ` else ""}{math.round(size.X)}x{math.round(size.Y)}@{math.round(center.X)},{math.round(center.Y)}`
-			return if hidden then `hidden: {hidden}; {drawn}` else `shown {drawn}`
+			return if hidden then `hidden: {hidden}; {drawn}` else `shown {drawn}{coverNote(object)}`
 		elseif object:IsA("LayerCollector") then
-			return if object.Enabled then "shown" else "hidden: it has Enabled=false"
+			return if object.Enabled then `shown{coverNote(object)}` else "hidden: it has Enabled=false"
 		elseif object:IsA("PVInstance") then
 			local position = object:GetPivot().Position
 			return ("%s at %.1f,%.1f,%.1f"):format(object.ClassName, position.X, position.Y, position.Z)
@@ -2259,7 +1969,8 @@ end
 		local isNil = if literal == "nil" and operator then operator == "=" or operator == "==" else nil
 		local found, problem, missing = readings(path)
 		if found == nil then
-			return (isNil == true) == (negated == nil), problem :: string, missing
+			local met = (isNil == true) == (negated == nil)
+			return met, if met then `{path} is not there` else problem :: string, missing
 		end
 		local met, state = false, ""
 		for _, reading in found do
@@ -2399,7 +2110,7 @@ end
 			for _, child in ipairs(children) do
 				local name = child.Name
 				positions[name] = (positions[name] or 0) + 1
-				local escapedName = escapePathSegment(name)
+				local escapedName = BridgeRun.escapeSegment(name)
 				ordinalSegmentByInstance[child] = if totals[name] > 1
 					then ("%s[%d]"):format(escapedName, positions[name])
 					else escapedName
@@ -2678,7 +2389,9 @@ end
 	end
 	api.resolveGui = resolveGui
 
-	local function placeText()
+	-- A child that scripts only wait for is in none of what makes it when
+	-- `awaited` leaves out the names their `WaitForChild` calls give.
+	local function placeText(awaited: boolean?)
 		local names, classes, spelled, moves, unread = {}, {}, {}, false, false
 		for _, service in game:GetChildren() do
 			local readable, class = pcall(function()
@@ -2704,6 +2417,9 @@ end
 					spelled[instance.Value] = true
 				elseif instance:IsA("LuaSourceContainer") then
 					local source = string.lower(instance.Source)
+					if awaited then
+						source = string.gsub(source, "waitforchild%s*%b()", "")
+					end
 					spelled[source] = true
 					unread = unread or source == ""
 					if instance:FindFirstAncestor("PlayerModule") == nil then
@@ -2741,7 +2457,7 @@ end
 			or parent == players
 			or spells("loadasset")
 			or string.find(place.text, "require%s*%(%s*%d") ~= nil
-			or (seconds < OUTSIDE_NAMES_SECONDS and (spells("getasync") or spells("jsondecode")))
+			or (seconds < OUTSIDE_NAMES_SECONDS and not (parent and parent:IsA("PlayerGui")) and (spells("getasync") or spells("jsondecode")))
 		then
 			return true
 		end
@@ -2818,29 +2534,33 @@ end
 			standing and distance > workspaceService.StreamingTargetRadius and not placeText().moves
 	end
 
-	-- Whether `name.member` can only be read from a ModuleScript here: one has
-	-- that name and its source the word, and no GUI of the game has the name.
-	local function namesModule(asked): boolean
-		if asked.member == nil or game:GetService("StarterGui"):FindFirstChild(asked.name) then
-			return false
-		end
-		local word = `%f[%w_]{string.gsub(asked.member, "%p", "%%%0")}%f[^%w_]`
-		for _, home in { "ReplicatedStorage", "ReplicatedFirst", "ServerScriptService", "ServerStorage", "Players" } do
-			for _, item in game:GetService(home):GetDescendants() do
-				if
-					item.Name == asked.name
-					and item:IsA("ModuleScript")
-					and string.find((item :: any).Source, word)
-				then
-					return true
+	-- Where the place has ModuleScripts called `params.name`, or the names of all
+	-- it has; whether their source has the word `params.member`, whether anything
+	-- in the place has it, and whether a GUI of the game has the name.
+	function api.findModules(params)
+		local paths, names, spelled = {}, {}, false
+		local word = `%f[%w_]{string.gsub(params.member or "", "%p", "%%%0")}%f[^%w_]`
+		for _, home in MODULE_HOMES do
+			for _, item in game:GetService(home):QueryDescendants("ModuleScript") do
+				if item.Name == params.name and not item:FindFirstAncestor("_Index") then
+					table.insert(paths, item:GetFullName())
+					spelled = spelled or string.find(item.Source, word) ~= nil
 				end
+				names[item.Name] = true
 			end
 		end
-		return false
-	end
-
-	function api.namesModule(params)
-		return { ok = true, found = namesModule(params) }
+		local all = {}
+		for name in if #paths == 0 then names else {} do
+			table.insert(all, name)
+		end
+		return {
+			ok = true,
+			paths = paths,
+			names = all,
+			spelled = spelled,
+			anywhere = params.member and #paths > 0 and string.find(placeText().text, string.lower(params.member), 1, true) ~= nil,
+			gui = game:GetService("StarterGui"):FindFirstChild(params.name) ~= nil,
+		}
 	end
 
 	function api.explainMissing(params)
@@ -2858,7 +2578,7 @@ end
 			local reason, lasting = missingOnClient(found)
 			return { ok = true, found = true, reason = reason, lasting = lasting }
 		end
-		local place = placeText()
+		local place = placeText(params.awaited)
 		local children = {}
 		for _, child in if parent then parent:GetChildren() else {} do
 			if #children == 8 then
@@ -3191,7 +2911,6 @@ end
 		find = findTarget,
 		read = read,
 		meets = meets,
-		namesModule = namesModule,
 		lastPress = lastPress,
 		menuOpen = function(): boolean
 			return game:GetService("GuiService").MenuIsOpen
@@ -5283,7 +5002,7 @@ updateMouse()
 			local moved = width == widthBefore and height == heightBefore and wanted == wantedBefore
 			local started = os.clock()
 			local changed = started
-			local fits
+			local hasSize
 			repeat
 				RunService.Heartbeat:Wait()
 				assertDeviceActive()
@@ -5292,15 +5011,15 @@ updateMouse()
 				if size ~= previous then
 					changed, moved = now, true
 				end
-				fits = true
+				hasSize = true
 				if width then
 					local long, short = sides(width, height)
 					local shownLong, shownShort = sides(size.X, size.Y)
-					fits = shownLong <= long + 2 and shownLong >= long * 0.7
+					hasSize = shownLong <= long + 2 and shownLong >= long * 0.7
 						and shownShort <= short + 2 and shownShort >= short * 0.7
 						and (wanted == nil or wanted == shownAxis(size))
 				end
-			until now - changed >= 0.3 and moved and fits or now - started >= limit
+			until now - changed >= 0.3 and moved and hasSize or now - started >= limit
 		end
 
 		local function report(configured, info)
@@ -5517,16 +5236,8 @@ updateMouse()
 			return { ok = false, error = "Missing Luau code" }
 		end
 		local timeoutSeconds = tonumber(params.timeoutSeconds) or 10
-		local backgroundLifetimeSeconds = BridgeValueCodec.decodeNumber(params.backgroundLifetimeSeconds)
-		backgroundLifetimeSeconds = if backgroundLifetimeSeconds
-			then math.clamp(backgroundLifetimeSeconds, 0.1, 610)
-			else nil
-		-- Play runners only: the Edit path below never reads this, so a chunk
-		-- run in the Edit window still ends with its threads.
+		-- Play runners only: a chunk run in the Edit window ends with its threads.
 		local keepAliveSeconds = BridgeValueCodec.decodeNumber(params.keepAliveSeconds)
-		local runnerLifetimeSeconds = backgroundLifetimeSeconds
-			or (if keepAliveSeconds then math.clamp(keepAliveSeconds, 0.1, 610) else nil)
-		local names = params.names or {}
 		local detach = nil
 		if params.detach ~= nil then
 			detach = {
@@ -5553,12 +5264,10 @@ updateMouse()
 				"LocalScript",
 				CLIENT_RUNNER_NAME,
 				nil,
-				code,
-				names,
-				params.stores,
+				params,
 				timeoutSeconds,
 				"client",
-				runnerLifetimeSeconds,
+				keepAliveSeconds,
 				operationGeneration,
 				detach
 			)
@@ -5570,12 +5279,10 @@ updateMouse()
 				"Script",
 				SERVER_RUNNER_NAME,
 				Enum.RunContext.Server,
-				code,
-				names,
-				params.stores,
+				params,
 				timeoutSeconds,
 				"server",
-				runnerLifetimeSeconds,
+				keepAliveSeconds,
 				operationGeneration,
 				detach
 			)
@@ -5589,16 +5296,13 @@ updateMouse()
 			return { ok = false, error = "loadstring is not available in this Studio session" }
 		end
 
-		local requestedChunkName = tostring(params.chunkName or "Renium")
-		local chunkName = if requestedChunkName == "" then "Renium" else requestedChunkName
+		local chunkName = `{params.chunkName or "Renium"}{if params.file then ` {params.file}` else ""}`
 
 		local baseEnv = getfenv(0)
 		-- `_G` is one table for every Edit run of this Studio session, as it
 		-- is for a game's own scripts, so a helper stored in it is there for
 		-- the next run.
 		editGlobals = editGlobals or setmetatable({}, { __index = baseEnv })
-		stopEditWork(activeEditWork)
-		activeEditWork = {}
 		editExecutionToken += 1
 		local executionToken = editExecutionToken
 		local watchdog = runtimeContext.watchdog
@@ -5620,7 +5324,7 @@ updateMouse()
 		local guardGlobalName = `__renium_wd_check_{executionToken}`
 		local instrumentSource = if watchdogModule ~= nil and executionGuard ~= nil
 			then function(source)
-				return watchdogModule.instrumentLuau(source, guardGlobalName)
+				return watchdogModule.instrumentLuau(source, guardGlobalName, true)
 			end
 			else nil
 
@@ -5629,14 +5333,16 @@ updateMouse()
 			return { ok = false, error = tostring(compileError), context = "edit" }
 		end
 
-		local output = {}
-		local outputState = { bytes = 0, truncated = false }
-		local function capture(kind, ...)
-			appendCapturedOutput(output, outputState, kind, ...)
-		end
-
+		local output = BridgeRun.output()
+		local unnamed, threadError = nil, nil
 		local editWork = {}
-		local trackedTask = createTrackedTaskProxy(editWork, executionGuard)
+		local trackedTask = createTrackedTaskProxy(editWork, executionGuard, function(problem)
+			local _, stopped = nil, nil
+			if executionGuard ~= nil then
+				_, stopped = executionGuard.classifyError(problem)
+			end
+			threadError = threadError or stopped or problem
+		end)
 		local trackedCoroutine = createTrackedCoroutineProxy(editWork)
 		local baseGetfenv = getfenv
 		local baseSetfenv = setfenv
@@ -5670,12 +5376,8 @@ updateMouse()
 				end
 			end
 		end
-		env.print = function(...)
-			capture("print", ...)
-		end
-		env.warn = function(...)
-			capture("warn", ...)
-		end
+		env.print = output.print
+		env.warn = output.warn
 		env._G = editGlobals
 		env.getfenv = function(target)
 			local resolved = baseGetfenv(target)
@@ -5697,23 +5399,27 @@ updateMouse()
 		local cancelDeadline = if executionGuard ~= nil then deadline + 0.05 else deadline
 		local finishUndoStep = beginUndoStep(game:GetService("ChangeHistoryService"))
 		local executionThread = task.defer(function()
-			packed = table.pack(xpcall(chunk, function(message)
-				if executionGuard ~= nil then
-					local sandboxKind = executionGuard.classifyError(message)
-					if sandboxKind ~= nil then
-						return tostring(message)
+			packed = table.pack(xpcall(function()
+				local names = params.names or {}
+				if #names > 0 then
+					local given = table.create(#names)
+					for index, name in names do
+						given[index] = env[name]
+					end
+					local values = table.pack(
+						require(script.Parent.BridgePlayNames)(env.require, names, table.unpack(given, 1, #names))
+					)
+					unnamed = values[1]
+					for index, name in names do
+						env[name] = values[index + 1]
 					end
 				end
-				local lines = {}
-				for _, line in ipairs(string.split(debug.traceback(tostring(message), 2), "\n")) do
-					if line ~= "" and not string.find(line, "Renium%.Bridge%w+:%d+") then
-						lines[#lines + 1] = line
-					end
+				return BridgeRun.encodeAll(chunk())
+			end, function(message)
+				if executionGuard ~= nil and executionGuard.classifyError(message) ~= nil then
+					return tostring(message)
 				end
-				if #lines == 2 and string.sub(lines[1], 1, #lines[2] + 1) == lines[2] .. ":" then
-					return lines[1]
-				end
-				return table.concat(lines, "\n")
+				return BridgeRun.trace(message)
 			end))
 			finishedAt = os.clock()
 		end)
@@ -5776,120 +5482,43 @@ updateMouse()
 			end
 		end
 
-		if packed ~= nil and not packed[1] and executionGuard ~= nil then
-			local sandboxKind, sandboxMessage = executionGuard.classifyError(packed[2])
-			if sandboxKind ~= nil then
-				activeEditExecutionThread = nil
-				stopEditWork(editWork)
-				recordFinalWatchdog(sandboxSummary, "sandbox_abort")
-				local response: { [string]: any } = {
-					ok = false,
-					error = sandboxMessage or tostring(packed[2]),
-					timedOut = sandboxKind == "timeout",
-					sandboxAborted = true,
-					stopped = true,
-					output = output,
-					context = "edit",
-					watchdog = watchdogPayload(sandboxSummary),
-				}
-				if sandboxSummary and sandboxSummary.warning then
-					response.warning = sandboxSummary.warning
-				end
-				return response
-			end
-		end
-
-		if
-			packed == nil
-			or (finishedAt and finishedAt > cancelDeadline)
-			or operationGeneration ~= cancellationGeneration
-			or cancellationError ~= nil
-		then
-			if coroutine.status(executionThread) ~= "dead" then
-				pcall(task.cancel, executionThread)
-			end
-			activeEditExecutionThread = nil
-			stopEditWork(editWork)
-			if operationGeneration == cancellationGeneration and cancellationError == nil then
-				recordFinalWatchdog(sandboxSummary, "sandbox_abort")
-			end
-			local response: { [string]: any } = {
-				ok = false,
-				error = if cancellationError ~= nil
-					then cancellationError
-					elseif operationGeneration ~= cancellationGeneration
-					then "Luau execution was cancelled because Renium session ownership changed"
-					else ("Luau execution timed out after %.1fs and was stopped"):format(timeoutSeconds),
-				timedOut = operationGeneration == cancellationGeneration and cancellationError == nil,
-				stopped = true,
-				output = output,
-				context = "edit",
-			}
-			if sandboxSummary and (sandboxSummary.warning ~= nil or sandboxSummary.autoYields > 0) then
-				response.watchdog = watchdogPayload(sandboxSummary)
-				if sandboxSummary.warning ~= nil then
-					response.warning = sandboxSummary.warning
-				end
-			end
-			return response
-		end
 		activeEditExecutionThread = nil
+		local sandboxKind, problem = nil, cancellationError
+		if packed ~= nil and not packed[1] and executionGuard ~= nil then
+			sandboxKind, problem = executionGuard.classifyError(packed[2])
+		end
 		local ownsOperation, ownershipError = pcall(assertOperationOwnership, operationGeneration)
 		if not ownsOperation then
-			stopEditWork(editWork)
-			return {
-				ok = false,
-				error = tostring(ownershipError),
-				stopped = true,
-				output = output,
-				context = "edit",
-			}
+			problem = problem or tostring(ownershipError)
 		end
-		if not packed[1] then
-			stopEditWork(editWork)
-			recordFinalWatchdog(sandboxSummary, nil)
-			local response: { [string]: any } = {
-				ok = false,
-				error = tostring(packed[2]),
-				output = output,
-				context = "edit",
-			}
-			if sandboxSummary and sandboxSummary.warning ~= nil then
-				response.warning = sandboxSummary.warning
-				response.watchdog = watchdogPayload(sandboxSummary)
-			end
-			return response
+		local timedOut = sandboxKind == "timeout"
+		if problem == nil and (packed == nil or finishedAt > cancelDeadline) then
+			timedOut = true
+			problem = ("Luau execution timed out after %.1fs and was stopped"):format(timeoutSeconds)
 		end
-		if backgroundLifetimeSeconds then
-			activeEditWork = editWork
-			task.delay(backgroundLifetimeSeconds, function()
-				if editExecutionToken == executionToken then
-					stopEditWork(activeEditWork)
-					activeEditWork = {}
-				end
-			end)
-		else
-			stopEditWork(editWork)
-			activeEditWork = {}
+		local standing = BridgeRun.standing(executionThread)
+		if coroutine.status(executionThread) ~= "dead" then
+			pcall(task.cancel, executionThread)
 		end
-
-		recordFinalWatchdog(sandboxSummary, nil)
-		local results = table.create(packed.n - 1)
-		for i = 2, packed.n do
-			results[i - 1] = serializeApiValue(packed[i])
+		stopEditWork(editWork)
+		recordFinalWatchdog(sandboxSummary, if timedOut or sandboxKind then "sandbox_abort" else nil)
+		if problem == nil then
+			problem = if packed[1] then threadError else packed[2]
 		end
-		local response: { [string]: any } = {
-			ok = true,
-			results = results,
-			output = output,
-			background = backgroundLifetimeSeconds ~= nil,
+		local warning = sandboxSummary and sandboxSummary.warning
+		return {
+			ok = problem == nil,
+			error = problem,
+			timedOut = timedOut or nil,
+			stopped = timedOut or nil,
+			standing = standing,
+			results = if packed and packed[1] then packed[2] else nil,
+			unnamed = unnamed,
+			output = output.lines(),
 			context = "edit",
+			warning = warning,
+			watchdog = if warning then watchdogPayload(sandboxSummary) else nil,
 		}
-		if sandboxSummary and sandboxSummary.warning ~= nil then
-			response.warning = sandboxSummary.warning
-			response.watchdog = watchdogPayload(sandboxSummary)
-		end
-		return response
 	end
 
 	function api.isPlayModeRunning()
@@ -6019,7 +5648,7 @@ updateMouse()
 			return
 		end
 		if ok then
-			playSession.lastResult = serializeApiValue(result)
+			playSession.lastResult = BridgeRun.encode(result)
 		else
 			playSession.lastError = tostring(result)
 		end
@@ -6285,12 +5914,10 @@ updateMouse()
 			pcall(task.cancel, activeEditExecutionThread)
 		end
 		activeEditExecutionThread = nil
-		stopEditWork(activeEditWork)
-		activeEditWork = {}
-		for executionId, entry in pairs(retainedRunners) do
-			if entry.generation == cancelledGeneration then
-				retainedRunners[executionId] = nil
-				entry.instance:Destroy()
+		for runner, generation in pairs(retainedRunners) do
+			if generation == cancelledGeneration then
+				retainedRunners[runner] = nil
+				runner:Destroy()
 			end
 		end
 		for name, entry in pairs(detachedRunners) do

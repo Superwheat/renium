@@ -282,7 +282,7 @@ fn refuse_to_empty_mapped_folder(
         return Ok(());
     }
     bail!(
-        "{} holds files Wally did not put there: {}. `wally install` empties that folder, so move them out of it first",
+        "{} holds files Wally did not put there: {}. `wally install` empties that folder, so move them out of it first, or take the folder as it is with `rbx wally --skip-install` or `rbx build --wally never`",
         realm.packages_dir.display(),
         shown_names(&own),
     )
@@ -801,6 +801,18 @@ fn record_wally_realm(lock: &mut LinkLock, realm: &WallyRealm, key: String, inpu
     lock.entries.entry(key).or_default().resolved_ref = Some(inputs.to_string());
 }
 
+/// Wally has to install packages and there is no command by its name.
+#[derive(Debug)]
+pub(crate) struct WallyMissing;
+
+impl std::fmt::Display for WallyMissing {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("Wally is not installed, and the packages wally.toml asks for are not current. Add it with Aftman or to PATH, or take the packages that are there with `rbx wally --skip-install` or `rbx build --wally never`")
+    }
+}
+
+impl std::error::Error for WallyMissing {}
+
 fn run_wally_install(
     skip_install: bool,
     all_realms_fresh: bool,
@@ -822,7 +834,17 @@ fn run_wally_install(
             "args": ["install"],
         }));
     }
-    run_checked_external_tool("wally install", wally_path, &["install"], project_root)
+    run_checked_external_tool("wally install", wally_path, &["install"], project_root).map_err(
+        |error| {
+            let cause = error.downcast_ref::<std::io::Error>();
+            if cause.is_some_and(|cause| cause.kind() == std::io::ErrorKind::NotFound) {
+                return WallyMissing.into();
+            }
+            anyhow::anyhow!(
+                "{error:#}\n`rbx wally --skip-install` and `rbx build --wally never` take the packages that are there"
+            )
+        },
+    )
 }
 
 fn commit_wally_changes(
@@ -935,14 +957,14 @@ impl WallySyncReport {
 
 /// Stops a sync before the install when a folder or instance it would replace
 /// holds something Wally did not put there.
-fn refuse_to_lose_own_instances(
-    mapped: &[WallyRealm],
+fn refuse_to_lose_own_instances<'a>(
+    emptied: impl Iterator<Item = &'a WallyRealm>,
     realms: &[WallyRealm],
     storages: &HashMap<&'static str, LinkTargetStorage>,
     documents: &HashMap<PathBuf, SettingsBytecode>,
     naming: &config::ProjectScriptNaming,
 ) -> Result<()> {
-    for realm in mapped {
+    for realm in emptied {
         refuse_to_empty_mapped_folder(realm, naming)?;
     }
     for realm in realms
@@ -1007,7 +1029,8 @@ pub(crate) fn sync_wally_packages_result(mut args: SyncWallyPackagesArgs) -> Res
     }
 
     let naming = link_project_naming(&project_root)?;
-    refuse_to_lose_own_instances(&mapped, &realms, &realm_storages, &documents, &naming)?;
+    let emptied = mapped.iter().filter(|_| !args.skip_install);
+    refuse_to_lose_own_instances(emptied, &realms, &realm_storages, &documents, &naming)?;
 
     let initial_lock_hash = wally_inputs_hash(&project_root, &manifest)?;
     let (all_realms_fresh, initial_realm_fresh) = initial_wally_realm_freshness(
@@ -1316,6 +1339,8 @@ mod tests {
             .attributes
             .insert("Authored".into(), json!(false));
         assert!(!wally_realm_is_fresh(&document, &realm, &storage).unwrap());
+        let install = run_wally_install(false, false, "no-such-wally", &root);
+        assert!(install.unwrap_err().is::<WallyMissing>());
 
         let package = realm.packages_dir.join("_Index/a_lib@1.0.0/lib");
         fs::create_dir_all(package.join("src")).unwrap();

@@ -28,7 +28,7 @@ Optional client/server mappings in `renium.project.jsonc`:
 Mappings choose parents; `.server.luau`, `.client.luau` and `.luau` choose script
 types. Mapped stores remain under `instances/` at their Roblox target path.
 These folders are opt-in; the default service-based script layout still works.
-A folder directly in `src/` must be named as a service or be mapped; builds, `init` and `pv` name the scripts they leave out for that.
+A folder directly in `src/` must be named as a service or be mapped; builds, `init` and `pv` name the files they leave out for that, and the data and model files that no sync rule covers.
 
 ## Settings and validation
 
@@ -42,7 +42,7 @@ rbx pv
 rbx xp data/config.json
 ```
 
-`cfg list` includes current and allowed values. Writes affect the place you stand in or name with `--place`; use `--scope user`, `workspace`, or `experience` only for wider changes.
+`cfg list` includes current and allowed values. `cfg set` takes `KEY VALUE` or a `KEY=VALUE` from that list, a list as `services Workspace,Lighting`; `cfg unset KEY` removes one. Writes affect the place you stand in or name with `--place`; use `--scope user`, `workspace`, or `experience` only for wider changes.
 `studioAudioMode` is user-only: `rbx cfg set studioAudioMode auto --scope user`
 enables background muting for every Studio window; `off` restores prior audio.
 `studioFpsMode` is user-only: `rbx cfg set studioFpsMode unlock --scope user`
@@ -58,13 +58,13 @@ rbx ad syncback --preview
 rbx ad syncback
 rbx ir --preview
 rbx ir default.project.json --apply
-rbx ip ./Shared.server.luau --path-json '["ServerScriptService","Shared"]' --dry-run
-rbx ip ./Shared.server.luau --path-json '["ServerScriptService","Shared"]'
+rbx ip ./Shared.server.luau --path-json ServerScriptService.Shared --dry-run
+rbx ip ./Shared.server.luau --path-json ServerScriptService.Shared
 rbx ip ./SharedFolder --destination src/ReplicatedStorage/Shared --dry-run
 ```
 
 `ad build` maps source files to instances; `syncback` writes supported instance edits to adapter sources. Use checks/previews for validation, not a persistent watcher.
-`ir` converts one Rojo project to `renium.project.jsonc`: give it the file or the folder, `--preview` prints the result, `--apply` writes it beside the Rojo file together with the agent guides, and `--force` replaces a differing file. `rbx init` in a folder that holds a Rojo project performs the same conversion. With several `*.project.json` files and no `default.project.json`, name one: `rbx ir game.project.json --apply`.
+`ir` converts one Rojo project to `renium.project.jsonc`: give it the file or the folder, `--preview` prints the result, `--apply` writes it beside the Rojo file together with the agent guides, and `--force` replaces a differing file. `rbx init` in a folder that holds a Rojo project performs the same conversion. With several `*.project.json` files and no `default.project.json`, name one: `rbx ir game.project.json --apply`. Both name the fields Renium has no setting for, such as `gameId`, `servePlaceIds` and `servePort`, with their values.
 A converted project builds the instances Rojo builds: a folder with its own `default.project.json` is the instance that project describes, and files Rojo does not map (Markdown) stay out. A library project (a `tree` that is no DataModel) becomes `ReplicatedStorage.<name>` with a `buildTarget`, so `rbx build -o lib.rbxm` gives the library alone.
 `ip` imports a script file (`--path-json` Roblox path) or a directory (`--destination` project path) into the project. It does not take `.rbxl`/`.rbxm` files: `pi` imports a place into the project, `bim`/`mip` import a model into the project store (files only; `ps` the store and the written script files with `-i` the new root to apply it in Studio), `so` opens a place in Studio. Preview with `--dry-run`; drop it to apply.
 

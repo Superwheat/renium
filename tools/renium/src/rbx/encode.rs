@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 
@@ -35,11 +35,13 @@ use serde_json::{Map, Value, json};
 use crate::bytecode::edit::{
     instance_path_key, instance_path_parts_key, path_ordinals_from_value, path_segments_from_value,
 };
+use crate::bytecode::target::path_texts;
 use crate::editor::sync::is_lua_source_class;
 use crate::rbx::decode::{
     json_number_f64, nonfinite_float_from_json, rbx_attributes_to_settings_map,
     rbx_reflection_class_is_a, rbx_variant_to_persisted_settings_json,
 };
+use crate::rbx::given::{Reads, given_text, names_constructor, with_line_breaks};
 use crate::rbx::model::{
     BytecodeExportClassMetadata, BytecodeExportMetadata, BytecodeExportPropertyMetadata,
     BytecodeModelExportRefs, BytecodeModelImportRefs,
@@ -66,6 +68,35 @@ pub(crate) struct BytecodeRbxBuildOptions<'a> {
     pub omitted_properties_by_class: Option<&'a mut HashMap<String, HashSet<String>>>,
     pub logical_omitted_properties: Option<&'a mut HashMap<rbx_dom_weak::Ustr, RbxVariant>>,
     pub unresolved_reference_properties: Option<&'a mut HashSet<rbx_dom_weak::Ustr>>,
+    pub outside_references: Option<&'a mut Vec<OutsideReference>>,
+}
+
+/// A reference that names no exported instance, left out of what was built.
+pub(crate) struct OutsideReference {
+    pub(crate) owner: RbxRef,
+    pub(crate) property: rbx_dom_weak::Ustr,
+    pub(crate) content: bool,
+    pub(crate) path: Option<(Vec<String>, Vec<usize>)>,
+    /// The row of the owner in its store, and of what the reference names if
+    /// it names one.
+    pub(crate) row: usize,
+    pub(crate) to_row: Option<usize>,
+    /// The property, after the owner's path once `name_outside_references`
+    /// ran, and what the reference names.
+    pub(crate) from: String,
+    pub(crate) to: String,
+}
+
+impl OutsideReference {
+    pub(crate) fn point_at(&self, target: RbxRef, dom: &mut RbxWeakDom) {
+        let value = match self.content {
+            true => RbxVariant::Content(RbxContent::from_referent(target)),
+            false => RbxVariant::Ref(target),
+        };
+        if let Some(owner) = dom.get_by_ref_mut(self.owner) {
+            owner.properties.insert(self.property, value);
+        }
+    }
 }
 
 /// Values detached from a prepared row. Structural metadata and reference
@@ -235,20 +266,12 @@ impl<'a, 'db> BytecodeRbxEncoder<'a, 'db> {
                     )
                 })?;
             if let Some(reference) = unresolved_reference {
-                if let Some(properties) = options.unresolved_reference_properties.as_deref_mut() {
-                    content_alias.note_present(
-                        content_alias_pair,
-                        property_metadata.serialized_name.as_str(),
-                    );
-                    properties.insert(rbx_dom_weak::Ustr::from(name.as_str()));
-                    continue;
-                }
-                bail!(
-                    "{} ({}) property {name} refers to {}, which is not among the exported instances",
-                    document_instance_path(self.document, index),
-                    instance.class_name,
-                    reference_target_label(self.document, reference)
-                );
+                let names = (name.as_str(), property_metadata.serialized_name);
+                let content = holds_content(&property_metadata);
+                let held = (referent, content);
+                leave_reference_out(self.document, index, names, reference, held, &mut options)?;
+                content_alias.note_present(content_alias_pair, names.1.as_str());
+                continue;
             }
             let property = property_metadata.property;
             let serialized_name = property_metadata.serialized_name;
@@ -317,7 +340,11 @@ impl<'a, 'db> BytecodeRbxEncoder<'a, 'db> {
             content_alias.record(content_alias_pair, serialized_name.as_str(), &variant);
             builder.add_property(serialized_name, variant);
         }
-        content_alias.apply(&instance.name, &mut builder, content_alias_pair)?;
+        content_alias.apply(
+            || document_instance_path(self.document, index),
+            &mut builder,
+            content_alias_pair,
+        )?;
 
         // Studio treats an omitted Workspace flag as a legacy place and
         // migrates pivots throughout the DataModel, including ServerStorage.
@@ -519,20 +546,12 @@ impl<'a, 'db> BytecodeRbxEncoder<'a, 'db> {
                 _ => None,
             };
             if let Some(reference) = unresolved_reference {
-                if let Some(properties) = options.unresolved_reference_properties.as_deref_mut() {
-                    content_alias.note_present(
-                        content_alias_pair,
-                        property_metadata.serialized_name.as_str(),
-                    );
-                    properties.insert(rbx_dom_weak::Ustr::from(name));
-                    continue;
-                }
-                bail!(
-                    "{} ({}) property {name} refers to {}, which is not among the exported instances",
-                    document_instance_path(self.document, index),
-                    instance.class_name,
-                    reference_target_label(self.document, &reference)
-                );
+                let names = (name, property_metadata.serialized_name);
+                let content = holds_content(&property_metadata);
+                let held = (referent, content);
+                leave_reference_out(self.document, index, names, &reference, held, &mut options)?;
+                content_alias.note_present(content_alias_pair, names.1.as_str());
+                continue;
             }
             let property = property_metadata.property;
             let serialized_name = property_metadata.serialized_name;
@@ -607,7 +626,11 @@ impl<'a, 'db> BytecodeRbxEncoder<'a, 'db> {
             content_alias.record(content_alias_pair, serialized_name.as_str(), &variant);
             builder.add_property(serialized_name, variant);
         }
-        content_alias.apply(&instance.name, &mut builder, content_alias_pair)?;
+        content_alias.apply(
+            || document_instance_path(self.document, index),
+            &mut builder,
+            content_alias_pair,
+        )?;
 
         if (instance.class_name == "Workspace"
             || class_metadata.model && builder.has_property("WorldPivotData"))
@@ -666,6 +689,51 @@ impl<'a, 'db> BytecodeRbxEncoder<'a, 'db> {
 
         Ok(builder)
     }
+}
+
+fn holds_content(metadata: &BytecodeExportPropertyMetadata<'_>) -> bool {
+    (metadata.descriptor.or(metadata.property)).is_some_and(|descriptor| {
+        matches!(
+            descriptor.data_type,
+            RbxDataType::Value(RbxVariantType::Content)
+        )
+    })
+}
+
+/// Notes a reference that names no exported instance for the caller that
+/// takes such ones; for any other it is an error.
+fn leave_reference_out(
+    document: &SettingsBytecode,
+    index: usize,
+    (name, serialized_name): (&str, rbx_dom_weak::Ustr),
+    reference: &Map<String, Value>,
+    (owner, content): (RbxRef, bool),
+    options: &mut BytecodeRbxBuildOptions<'_>,
+) -> Result<()> {
+    if let Some(properties) = options.unresolved_reference_properties.as_deref_mut() {
+        properties.insert(rbx_dom_weak::Ustr::from(name));
+        return Ok(());
+    }
+    let to = reference_target_label(document, reference);
+    let Some(outside) = options.outside_references.as_deref_mut() else {
+        bail!(
+            "{} ({}) property {name} refers to {to}, which is not among the exported instances",
+            document_instance_path(document, index),
+            document.instances[index].class_name,
+        );
+    };
+    outside.push(OutsideReference {
+        owner,
+        property: serialized_name,
+        content,
+        path: strict_reference_path(reference)?
+            .map(|(segments, ordinals)| (segments, ordinals.unwrap_or_default())),
+        row: index,
+        to_row: reference_row(document, reference),
+        from: name.to_string(),
+        to,
+    });
+    Ok(())
 }
 
 fn raw_value_is_json_number(raw: &RawBlockValue<'_>) -> bool {
@@ -1020,6 +1088,27 @@ pub(crate) fn modern_content_uri_alias(class_name: &str) -> Option<(&'static str
     }
 }
 
+/// The other name of a content URI that a class holds under two.
+pub(crate) fn other_content_uri_name(class_name: &str, name: &str) -> Option<&'static str> {
+    let (modern, legacy) = modern_content_uri_alias(class_name)?;
+    match name {
+        _ if name == modern => Some(legacy),
+        _ if name == legacy => Some(modern),
+        _ => None,
+    }
+}
+
+/// The refusal of an instance that holds two URIs under those names.
+pub(crate) fn content_uri_conflict(
+    path: &str,
+    (legacy, legacy_uri): (&str, &str),
+    (modern, uri): (&str, &str),
+) -> anyhow::Error {
+    anyhow!(
+        "{path} holds conflicting values for one property, {legacy} {legacy_uri} and {modern} {uri}; set the one to keep: `rbx bs '{path}' -p {legacy}={uri}`"
+    )
+}
+
 #[derive(Default)]
 struct ContentAliasState {
     modern_present: bool,
@@ -1061,7 +1150,7 @@ impl ContentAliasState {
 
     fn apply(
         self,
-        instance_name: &str,
+        path: impl FnOnce() -> String,
         builder: &mut RbxInstanceBuilder,
         pair: Option<(&str, &str)>,
     ) -> Result<()> {
@@ -1072,9 +1161,11 @@ impl ContentAliasState {
             if let Some(legacy_uri) = self.legacy_uri.as_deref()
                 && legacy_uri != uri.as_str()
             {
-                bail!(
-                    "{instance_name} contains conflicting values for properties {legacy} and {modern}"
-                );
+                return Err(content_uri_conflict(
+                    &path(),
+                    (legacy, legacy_uri),
+                    (modern, &uri),
+                ));
             }
             if self.legacy_uri.as_deref() != Some(uri.as_str()) {
                 builder.add_property(legacy, RbxVariant::ContentId(RbxContentId::from(uri)));
@@ -2047,7 +2138,7 @@ pub(crate) fn finish_place_dom(dom: &mut RbxWeakDom) {
         crate::app::output::log_global(
             3,
             format_args!(
-                "[renium] {} of {parts} {class} parts have no collision hull in the files or the base: Studio loads those as Box parts, which collide as their bounding box until their CollisionFidelity is set in Studio; rbx q lists such values under `defaulted`",
+                "[renium] {} of {parts} {class} parts have no collision hull in the files or the base: Studio loads those as Box parts, which collide as their bounding box until their CollisionFidelity is set in Studio; `rbx q` marks such values `(class default)`",
                 parts - with_hull
             ),
         );
@@ -2377,6 +2468,7 @@ fn json_to_rbx_inferred_variant(
                 let (kind, value) = object.iter().next()?;
                 let value_type = value_type_named(kind).filter(|value_type| {
                     is_composite_value_type(*value_type)
+                        || ScalarType::of(*value_type).is_some()
                         || matches!(
                             value_type,
                             RbxVariantType::ContentId | RbxVariantType::EnumItem
@@ -2420,23 +2512,6 @@ pub(crate) fn normalize_project_typed_value(
         .context("Roblox property literal isn't supported by Renium")
 }
 
-/// The value of a `NAME=TEXT` argument: JSON, `nil`, or text in a spelling the
-/// type of the property reads, such as the one `value_text` prints. The text
-/// of an attribute stays marked as such, since it may state the type.
-pub(crate) fn given_value(text: &str, attribute: bool) -> Result<Value> {
-    let prints_same = |number: f64| number.to_string() == text;
-    Ok(match serde_json::from_str::<Value>(text) {
-        // `1.50` may be the text of a label.
-        Ok(value) if !value.is_number() || value.as_f64().is_some_and(prints_same) => value,
-        _ if text.starts_with('"') => {
-            bail!("{text} is no whole JSON string; write the text without quotes, or \"text\"")
-        }
-        _ if text == "nil" => Value::Null,
-        _ if attribute => json!({ "_type": "Text", "value": text }),
-        _ => text.into(),
-    })
-}
-
 /// What a store keeps of an edit that sets `name`, the edited property first:
 /// each property Studio saves the value under (a UICorner's CornerRadius as
 /// four radii, a part's BrickColor as its Color), with its stored form. A null
@@ -2464,6 +2539,9 @@ pub(crate) fn stored_property_values(
         && let Some(mirror) = crate::bytecode::decal_texture_mirror(class_name, name)
     {
         stored.push((mirror.to_string(), value.clone()));
+    }
+    if let Some(other) = other_content_uri_name(class_name, &saved) {
+        stored.push((other.to_string(), Value::Null));
     }
     Ok(stored)
 }
@@ -2498,28 +2576,22 @@ pub(crate) fn saved_property(
         }
         _ => name,
     };
-    let replaced = has(replacement)
+    let replaced = replacement != name
+        && has(replacement)
         && crate::editor::review::is_engine_managed_editor_property(class_name, name, database);
     let saved = if replaced { replacement } else { name }.to_string();
     if value.is_null() {
         return Ok((saved, value));
     }
-    let is_font =
-        value.get("family").is_some() || value.is_string() && json_to_rbx_font(&value).is_some();
+    let states_family = json_wrapped_value(&value, "Font").get("family").is_some()
+        || value.as_str().is_some_and(|text| text.contains(','));
     let names_font = saved == "FontFace"
-        && !is_font
+        && !states_family
         && (replaced || !value.is_object() || value.get("enumType").is_some());
     let value = if names_font {
         let mut font = Map::from_iter([("Font".to_string(), value.clone())]);
         migrate_legacy_property(database, "TextLabel", "Font", &mut font);
-        font.remove("FontFace").ok_or_else(|| {
-            refused_value(
-                name,
-                &value,
-                "an Enum.Font item or a family with its weight",
-                r#""GothamBold""#,
-            )
-        })?
+        font.remove("FontFace").unwrap_or(value)
     } else if name == "FontSize" {
         let size = value.as_str().or_else(|| value["name"].as_str());
         let pixels = size.and_then(|size| size.rsplit("Size").next()?.parse::<u32>().ok());
@@ -2533,6 +2605,9 @@ pub(crate) fn saved_property(
     } else {
         value
     };
+    if replaced && saved == "FontFace" && json_to_rbx_font(&value).is_none() {
+        return Err(refused_as(name, &value, RbxVariantType::Font));
+    }
     Ok((saved, value))
 }
 
@@ -2581,15 +2656,8 @@ pub(crate) fn typed_store_property_value(
     let value_type = match &descriptor.data_type {
         RbxDataType::Enum(enum_name) => {
             let stored = stored_enum_item(&value, enum_name, Some(descriptor), database);
-            return stored.ok_or_else(|| {
-                let given = value.as_str().map(enum_tail).unwrap_or_default();
-                let items = database.enums.get(enum_name).map(|item| &item.items);
-                let example = (items.into_iter().flatten())
-                    .min_by_key(|(name, number)| (!name.eq_ignore_ascii_case(given), **number))
-                    .map_or_else(String::new, |(name, _)| format!("{name:?}"));
-                let needs = format!("an Enum.{enum_name} item");
-                refused_value(property_name, &value, &needs, &example)
-            });
+            return stored
+                .ok_or_else(|| refused_enum_item(property_name, &value, enum_name, database));
         }
         RbxDataType::Value(value_type) => *value_type,
         _ => return Ok(value),
@@ -2604,34 +2672,54 @@ pub(crate) fn typed_store_property_value(
     } else {
         stored_value(&value, value_type, Some(descriptor), database)
     };
-    stored.ok_or_else(|| {
-        let (needs, example) = value_example(value_type);
-        refused_value(property_name, &value, needs, example)
-    })
+    stored.ok_or_else(|| refused_as(property_name, &value, value_type))
 }
 
 /// An attribute as the store keeps it. An attribute has no declared type: one
-/// the instance holds as `current` keeps its type where the value reads as
-/// one of it, and a new one takes the type the value states.
+/// the instance holds as `current` keeps its type unless the value states
+/// another, and a new one takes the type the value states.
 pub(crate) fn typed_store_attribute_value(
     name: &str,
     current: Option<&Value>,
     value: Value,
 ) -> Result<Value> {
-    if value.is_null() {
-        return Ok(value);
-    }
     let database =
         rbx_reflection_database::get().context("Roblox reflection database is unavailable")?;
-    let is_text = value.get("_type").and_then(Value::as_str) == Some("Text");
-    let given = value.get("value").filter(|_| is_text).unwrap_or(&value);
-    if (given.is_string() || given.is_array())
-        && let Some(stored) = current.and_then(|current| value_like(current, given))
+    let text = given_text(&value).map(str::to_string);
+    if current.is_none()
+        && let Some(digits) = text.as_deref().filter(|text| loses_digits(text))
     {
-        return Ok(stored);
+        return Ok(digits.into());
     }
-    let typed = match given.as_str().filter(|_| is_text) {
-        Some(text) => attribute_from_text(text),
+    let name = format!("@{name}");
+    let reads = match current {
+        Some(Value::String(_)) => Reads::Text,
+        Some(_) => Reads::Typed,
+        None => Reads::Open,
+    };
+    let given = reads.read(value)?;
+    if given.is_null() {
+        return Ok(given);
+    }
+    let states_type = given.as_object().is_some_and(|object| {
+        object.contains_key("_type")
+            || object.len() == 1 && object.keys().all(|key| value_type_named(key).is_some())
+    });
+    if let Some(current) = current {
+        match typed_like(&name, current, &given) {
+            Err(_) if states_type => {}
+            Err(error) if given.is_string() => bail!(
+                "{error}, or `-p '{name}={}'` for a string",
+                json!({ "String": given })
+            ),
+            stored => return stored,
+        }
+    }
+    let typed = match given.as_str() {
+        Some(string) if text.as_ref().is_some_and(|text| text.starts_with('"')) => {
+            return Ok(string.into());
+        }
+        Some(string) => attribute_from_text(string, text.is_some()),
         None => Some(given.clone()),
     };
     if let Some(Value::Bool(_) | Value::Number(_) | Value::String(_)) = typed {
@@ -2644,10 +2732,10 @@ pub(crate) fn typed_store_attribute_value(
         {
             return None;
         }
-        let attributes = RbxAttributes::new().with(name, variant);
+        let attributes = RbxAttributes::new().with(&*name, variant);
         attributes.to_writer(&mut std::io::sink()).ok()?;
         rbx_attributes_to_settings_map(&attributes, database, &Default::default(), false)
-            .remove(name)
+            .remove(&name)
     });
     stored.ok_or_else(|| {
         let stated = given.as_object().and_then(|object| {
@@ -2669,49 +2757,90 @@ pub(crate) fn typed_store_attribute_value(
             "Font",
             "EnumItem",
         ];
-        let example = |kind: &str| {
-            let (_, example) = value_example(value_type_named(kind)?);
-            Some(format!("{{{kind:?}:{example}}}"))
-        };
-        if let Some(kind) = types.iter().find(|kind| stated == Some(**kind)) {
-            let needs = format!("a whole {kind}");
-            return refused_value(name, given, &needs, &example(kind).unwrap_or_default());
+        if let Some(kind) = types.iter().find(|kind| stated == Some(**kind))
+            && let Some(value_type) = value_type_named(kind)
+        {
+            let (_, example) = value_example(value_type);
+            let example = format!("{{{kind:?}:{example}}}");
+            return refused_value(&name, &given, &format!("a whole {kind}"), &example);
+        }
+        let needs = "a number, a string, true, false or a value with its type";
+        if given.is_string() {
+            let example = json!({ "String": given }).to_string();
+            return refused_value(&name, &given, needs, &example);
         }
         let fitting = types[..7].iter().filter(|kind| {
             let typed = json!({ **kind: given });
             json_to_rbx_attribute_variant(&typed, database, &Default::default()).is_some()
         });
         let forms = fitting
-            .map(|kind| format!("`{}`", json!({ *kind: given })))
+            .map(|kind| format!("`-p '{name}={}'`", json!({ *kind: given })))
             .collect::<Vec<_>>();
         if forms.is_empty() {
-            let needs = "a number, a string, true, false or a value with its type";
-            return refused_value(name, given, needs, r#"{"Vector3":[1,2,3]}"#);
+            return refused_value(&name, &given, needs, r#"{"Vector3":[1,2,3]}"#);
         }
         anyhow!(
-            "Attribute {name} cannot tell the type of {given}; write {}",
+            "{name} cannot tell the type of {given}; write {}",
             forms.join(" or ")
         )
     })
 }
 
-/// The value the bare text of a new attribute stands for, as `value_text`
-/// prints values: a number, `1,2` a Vector2, `1,2,3` a Vector3, `#ff8800` a
-/// Color3, `{.5,0},{.5,0}` a UDim2, `1,2,3;0,90,0` a CFrame, and other text a
-/// string. None for a list that says no type and for broken JSON.
-fn attribute_from_text(text: &str) -> Option<Value> {
-    if let Some(number) = number_from_text(text) {
-        return Some(number);
+/// Whether `text` is all digits and no number gives them back: `007`,
+/// `+49123`, an id of 20 digits.
+fn loses_digits(text: &str) -> bool {
+    let digits = text.strip_prefix(['+', '-']).unwrap_or(text);
+    digits.chars().all(|digit| digit.is_ascii_digit())
+        && (text.parse::<f64>()).is_ok_and(|number| number.to_string() != text)
+}
+
+/// The type of `stored`, the value of a new attribute, where the text it was
+/// `given` as could also be read as another: `5`, `true` and `1,2,3` as text,
+/// `007` as a number.
+pub(crate) fn guessed_type<'a>(given: &Value, stored: &'a Value) -> Option<&'a str> {
+    let bare = given_text(given);
+    let text = bare.or(given.as_str())?;
+    if text.starts_with('"')
+        || names_constructor(text)
+        || serde_json::from_str::<Map<String, Value>>(text).is_ok()
+    {
+        return None;
     }
-    if let Ok(number) = text.parse::<f64>() {
-        return Some(json_number_f64(number));
+    match stored {
+        Value::String(_) => (bare?.parse::<f64>()).is_ok().then_some("string"),
+        Value::Number(_) => Some("number"),
+        Value::Bool(_) => Some("boolean"),
+        _ => stored["_type"].as_str(),
+    }
+}
+
+/// The value the text of a new attribute stands for, as `value_text` prints
+/// values: `1,2` a Vector2, `1,2,3` a Vector3, `#ff8800` a Color3,
+/// `{.5,0},{.5,0}` a UDim2, `1,2,3;0,90,0` a CFrame, `Enum.Material.Neon` its
+/// item, and other text a string; `bare` text, which no quotes make a string,
+/// also a number. None for a list that says no type and for broken JSON.
+fn attribute_from_text(text: &str, bare: bool) -> Option<Value> {
+    if bare {
+        if let Some(number) = number_from_text(text) {
+            return Some(number);
+        }
+        if let Ok(number) = text.parse::<f64>() {
+            return Some(json_number_f64(number));
+        }
     }
     let given = Value::from(text);
+    if let Some((enum_name, item)) = text.strip_prefix("Enum.").and_then(|t| t.split_once('.')) {
+        return Some(json!({ "EnumItem": { "enumType": enum_name, "name": item } }));
+    }
     let numbers = json_number_list(&given).map_or(0, |numbers| numbers.len());
     let kind = match numbers {
         0 if json_to_rbx_color3(&given).is_some() => "Color3",
         0 if text.starts_with(['[', '{']) && text.contains('"') => return None,
-        0 => return Some(given),
+        0 | 1 => {
+            return Some(with_line_breaks(text).into())
+                .filter(|_| bare)
+                .or(Some(given));
+        }
         4 if text.starts_with('{') => "UDim2",
         _ if text.starts_with(['[', '{']) => return None,
         2 => "Vector2",
@@ -2720,6 +2849,20 @@ fn attribute_from_text(text: &str) -> Option<Value> {
         _ => return None,
     };
     Some(json!({ kind: given }))
+}
+
+/// `given` in the stored form of the type that `current` has, or the refusal
+/// of it as that type.
+pub(crate) fn typed_like(name: &str, current: &Value, given: &Value) -> Result<Value> {
+    let database =
+        rbx_reflection_database::get().context("Roblox reflection database is unavailable")?;
+    value_like(current, given).ok_or_else(|| {
+        match json_to_rbx_inferred_variant(current, database, &Default::default()) {
+            Some(RbxVariant::EnumItem(item)) => refused_enum_item(name, given, &item.ty, database),
+            Some(variant) => refused_as(name, given, variant.ty()),
+            None => refused_value(name, given, "a value of its type", &current.to_string()),
+        }
+    })
 }
 
 /// `given` in the stored form of the type that the stored value `current` has.
@@ -2771,6 +2914,16 @@ fn stored_enum_item(
     descriptor: Option<&RbxPropertyDescriptor<'_>>,
     database: &ReflectionDatabase<'_>,
 ) -> Option<Value> {
+    let names_other = |text: &str| {
+        let named = text
+            .strip_prefix("Enum.")
+            .and_then(|text| text.split_once('.'));
+        named.is_some_and(|(named, _)| named != enum_name)
+    };
+    if value.as_str().is_some_and(names_other) {
+        return None;
+    }
+    let value = json_wrapped_value(value, "EnumItem");
     let variant = json_to_rbx_enum_variant(value, Some(enum_name), database)
         .filter(|variant| is_item_of_enum(variant, enum_name, database))?;
     rbx_variant_to_persisted_settings_json(&variant, descriptor, database, &Default::default())
@@ -2787,6 +2940,13 @@ fn stored_value(
     if let Some(scalar) = ScalarType::of(value_type) {
         return scalar.stored(value);
     }
+    let named = match (value_type, value.as_str()) {
+        (RbxVariantType::Tags, Some(text)) => Some(tags_from_text(text)),
+        _ => None,
+    };
+    let value = named
+        .as_ref()
+        .unwrap_or(json_wrapped_value(value, &format!("{value_type:?}")));
     let variant = json_to_rbx_variant_for_type(value, value_type, database, &Default::default())?;
     let whole = |mut times: Vec<f32>| {
         times.is_sorted() && times.first() == Some(&0.0) && times.pop() == Some(1.0)
@@ -2841,7 +3001,52 @@ pub(crate) fn refused_value(
         None if example.contains(['"', '[']) => format!("'{name}={example}'"),
         None => format!("{name}={example}"),
     };
+    let name = name.trim_end_matches(['+', '-', '*', '/']);
     anyhow!("{name} needs {needs}, got {value}; for example `-p {assignment}`")
+}
+
+/// The refusal of a value a type does not take.
+fn refused_as(name: &str, value: &Value, value_type: RbxVariantType) -> anyhow::Error {
+    if value_type == RbxVariantType::Font {
+        let text = value.as_str().and_then(|text| text.split(',').next());
+        let font = json_wrapped_value(value, "Font");
+        let family = text.or_else(|| font.get("family")?.as_str());
+        if let Some(family) = family.filter(|family| !family.contains(':'))
+            && font_family(family).is_none()
+        {
+            let nearest = crate::bytecode::closest_property_names(family, FONT_FAMILIES);
+            let nearest = match nearest.as_slice() {
+                [] => format!("for example `-p {name}=Montserrat,Bold`"),
+                nearest => format!("nearest: {}", nearest.join(", ")),
+            };
+            return anyhow!("{name}: Roblox has no font family {family}; {nearest}");
+        }
+    }
+    let (needs, example) = value_example(value_type);
+    refused_value(name, value, needs, example)
+}
+
+fn refused_enum_item(
+    name: &str,
+    value: &Value,
+    enum_name: &str,
+    database: &ReflectionDatabase<'_>,
+) -> anyhow::Error {
+    let given = value.as_str().map(enum_tail).unwrap_or_default();
+    let items = database.enums.get(enum_name).map(|item| &item.items);
+    let names = items.into_iter().flatten().map(|(name, _)| &**name);
+    let nearest = crate::bytecode::closest_property_names(given, names);
+    let first = || {
+        let first = items
+            .into_iter()
+            .flatten()
+            .min_by_key(|(_, number)| **number);
+        first.map(|(name, _)| name.to_string())
+    };
+    let example = nearest.into_iter().next().filter(|_| !given.is_empty());
+    let example = example.or_else(first).unwrap_or_default();
+    let needs = format!("an Enum.{enum_name} item");
+    refused_value(name, value, &needs, &format!("{example:?}"))
 }
 
 /// What a value of a type is, in words, and one in JSON.
@@ -2894,10 +3099,11 @@ fn value_example(value_type: RbxVariantType) -> (&'static str, &'static str) {
         RbxVariantType::Faces => ("a list of faces", r#"["Top","Front"]"#),
         RbxVariantType::Ray => ("a Ray, origin and direction", "[[0,0,0],[0,-1,0]]"),
         RbxVariantType::EnumItem => ("an enum item", r#"{"enumType":"Material","name":"Neon"}"#),
-        _ => (
-            "the form `rbx bg` prints of such a value",
-            r#"{"_type":"SharedString","base64":"AAAA"}"#,
+        RbxVariantType::MaterialColors => (
+            "a color for each material to change",
+            r##"{"Grass":"#6a7f3f"}"##,
         ),
+        _ => ("binary data", r#"{"_type":"SharedString","base64":"AAAA"}"#),
     }
 }
 
@@ -3219,7 +3425,14 @@ fn json_to_rbx_vector3int16(value: &Value) -> Option<RbxVector3int16> {
 }
 
 fn json_to_rbx_udim(value: &Value) -> Option<RbxUDim> {
-    let [scale, offset] = json_numbers(value, "UDim", ["scale", "offset"])?;
+    // One whole number is an offset: a padding or a corner radius in pixels.
+    let pixels = value
+        .as_i64()
+        .or_else(|| value.as_str()?.trim().parse().ok());
+    let [scale, offset] = match pixels {
+        Some(pixels) => [0.0, pixels as f64],
+        None => json_numbers(value, "UDim", ["scale", "offset"])?,
+    };
     Some(RbxUDim::new(scale as f32, whole_number(offset)?))
 }
 
@@ -3232,13 +3445,17 @@ fn json_to_rbx_udim2(value: &Value) -> Option<RbxUDim2> {
     ))
 }
 
-/// `#rrggbb`, or `[r, g, b]` as 0-1 floats, or as 0-255 bytes when any channel
+/// `#rrggbb` or `#rgb`, or `[r, g, b]` as 0-1 floats, or as 0-255 bytes when any channel
 /// is above 1, so `[255, 170, 0]` and `[1, 0.667, 0]` name the same color.
 pub(crate) fn json_to_rbx_color3(value: &Value) -> Option<RbxColor3> {
     let value = json_wrapped_value(value, "Color3");
     if let Some(digits) = value.as_str().and_then(|text| text.strip_prefix('#')) {
-        let color = u32::from_str_radix(digits, 16).ok();
-        let [_, r, g, b] = color.filter(|_| digits.len() == 6)?.to_be_bytes();
+        let color = u32::from_str_radix(digits, 16).ok()?;
+        let [r, g, b] = match digits.len() {
+            6 => [color >> 16, color >> 8, color].map(|channel| channel as u8),
+            3 => [color >> 8, color >> 4, color].map(|channel| (channel & 15) as u8 * 17),
+            _ => return None,
+        };
         return Some(RbxColor3uint8::new(r, g, b).into());
     }
     let Some(obj) = json_object(value) else {
@@ -3267,7 +3484,7 @@ pub(crate) fn json_to_rbx_color3(value: &Value) -> Option<RbxColor3> {
 }
 
 /// `{"number": 21}`, a bare number, or a palette name such as "Bright red".
-fn json_to_rbx_brick_color(value: &Value) -> Option<RbxBrickColor> {
+pub(crate) fn json_to_rbx_brick_color(value: &Value) -> Option<RbxBrickColor> {
     let value = json_wrapped_value(value, "BrickColor");
     if let Some(name) = value.as_str().or_else(|| {
         json_object(value)
@@ -3445,14 +3662,74 @@ fn json_to_rbx_physical_properties(value: &Value) -> Option<RbxPhysicalPropertie
     ))
 }
 
-/// A font object, or `Family,Weight` or `Family,Weight,Style` as text. A family
-/// without an address is one of Roblox's own.
+/// The families Studio installs, as their files are named.
+const FONT_FAMILIES: [&str; 45] = [
+    "AccanthisADFStd",
+    "AmaticSC",
+    "Arial",
+    "Arimo",
+    "Balthazar",
+    "Bangers",
+    "BuilderExtended",
+    "BuilderMono",
+    "BuilderSans",
+    "ComicNeueAngular",
+    "Creepster",
+    "DenkOne",
+    "Fondamento",
+    "FredokaOne",
+    "GothamSSm",
+    "GrenzeGotisch",
+    "Guru",
+    "HighwayGothic",
+    "Inconsolata",
+    "IndieFlower",
+    "JosefinSans",
+    "Jura",
+    "Kalam",
+    "LegacyArial",
+    "LegacyArimo",
+    "LuckiestGuy",
+    "Merriweather",
+    "Michroma",
+    "Montserrat",
+    "NotoSansCJKFallback",
+    "Nunito",
+    "Oswald",
+    "PatrickHand",
+    "PermanentMarker",
+    "PressStart2P",
+    "Roboto",
+    "RobotoCondensed",
+    "RobotoMono",
+    "RomanAntique",
+    "Sarpanch",
+    "SourceSansPro",
+    "SpecialElite",
+    "TitilliumWeb",
+    "Ubuntu",
+    "Zekton",
+];
+
+/// The family of Roblox's own that `name` names in any case and spacing.
+fn font_family(name: &str) -> Option<&'static str> {
+    let name = name.replace(' ', "");
+    let mut families = FONT_FAMILIES.into_iter();
+    families.find(|family| family.eq_ignore_ascii_case(&name))
+}
+
+/// A font object, or `Family`, `Family,Weight` or `Family,Weight,Style` as
+/// text. A family without an address is one of Roblox's own.
 pub(crate) fn json_to_rbx_font(value: &Value) -> Option<RbxFont> {
     if let Some(text) = value.as_str() {
         let mut parts = text.split(',').map(str::trim);
-        let (family, weight, style) = (parts.next()?, parts.next()?, parts.next());
-        let font =
-            json!({ "family": family, "weight": weight, "style": style.unwrap_or("Normal") });
+        let family = parts.next()?;
+        let (weight, style) = (parts.next(), parts.next());
+        let font = json!({
+            "family": family,
+            "weight": weight.unwrap_or("Regular"),
+            "style": style.unwrap_or("Normal"),
+        });
         return json_to_rbx_font(&font).filter(|_| parts.next().is_none());
     }
     let obj = json_object(value)?;
@@ -3460,7 +3737,7 @@ pub(crate) fn json_to_rbx_font(value: &Value) -> Option<RbxFont> {
     let family = if family.is_empty() || family.contains(':') {
         family.to_string()
     } else {
-        format!("rbxasset://fonts/families/{family}.json")
+        format!("rbxasset://fonts/families/{}.json", font_family(family)?)
     };
     let weight = match obj.get("weight") {
         Some(value) => font_weight_from_json(value)?,
@@ -3507,6 +3784,32 @@ fn font_style_from_json(value: &Value) -> Option<RbxFontStyle> {
         "italic" => RbxFontStyle::from_u8(1),
         other => other.parse::<u8>().ok().and_then(RbxFontStyle::from_u8),
     }
+}
+
+/// Tags as a caller writes them, `Enemy, Boss`, or as `value_text` prints
+/// them, `#Enemy #"Final Boss"`.
+fn tags_from_text(text: &str) -> Value {
+    if !text.starts_with('#') {
+        let tags = text.split(',').map(str::trim);
+        return tags.filter(|tag| !tag.is_empty()).collect();
+    }
+    let mut tags = Vec::new();
+    let mut rest = text;
+    while let Some(tag) = rest.trim_start_matches([' ', ',']).strip_prefix('#') {
+        let mut quoted = serde_json::Deserializer::from_str(tag).into_iter::<String>();
+        rest = match quoted.next() {
+            Some(Ok(name)) => {
+                tags.push(name);
+                &tag[quoted.byte_offset()..]
+            }
+            _ => {
+                let end = tag.find([' ', ',']).unwrap_or(tag.len());
+                tags.push(tag[..end].to_string());
+                &tag[end..]
+            }
+        };
+    }
+    json!(tags)
 }
 
 fn json_to_rbx_tags(value: &Value) -> Option<RbxTags> {
@@ -3724,6 +4027,42 @@ fn strict_model_export_ref(
     }
 }
 
+/// Gives the references that lead out of a store the paths of its rows, as
+/// every command takes them.
+pub(crate) fn name_outside_references<'a>(
+    document: &SettingsBytecode,
+    references: impl Iterator<Item = &'a mut OutsideReference>,
+) {
+    let references = references.collect::<Vec<_>>();
+    let rows = references
+        .iter()
+        .flat_map(|one| [Some(one.row), one.to_row]);
+    let rows = rows.flatten().collect::<BTreeSet<_>>();
+    if rows.is_empty() {
+        return;
+    }
+    let rows = rows.into_iter().collect::<Vec<_>>();
+    let paths = path_texts(document, &rows);
+    let paths = rows.into_iter().zip(paths).collect::<HashMap<_, _>>();
+    for reference in references {
+        if let Some(owner) = paths.get(&reference.row) {
+            reference.from = format!("{owner}.{}", reference.from);
+        }
+        if let Some(target) = reference.to_row.and_then(|row| paths.get(&row)) {
+            reference.to.clone_from(target);
+        }
+    }
+}
+
+/// The row that a reference without a path names.
+fn reference_row(document: &SettingsBytecode, reference: &Map<String, Value>) -> Option<usize> {
+    if reference.contains_key("pathSegments") {
+        return None;
+    }
+    let index = settings_reference_index(reference.get("instanceIndex")?)?;
+    (index < document.instances.len()).then_some(index)
+}
+
 /// What a reference names, for a message: its path, the path of the
 /// instance of `document` it points at by index, or else its settings id.
 fn reference_target_label(document: &SettingsBytecode, reference: &Map<String, Value>) -> String {
@@ -3731,12 +4070,8 @@ fn reference_target_label(document: &SettingsBytecode, reference: &Map<String, V
         return crate::bytecode::explorer::compact_path_string(&segments, ordinals.as_deref())
             .unwrap_or_else(|| segments.join("."));
     }
-    if let Some(index) = reference
-        .get("instanceIndex")
-        .and_then(settings_reference_index)
-        .filter(|index| *index < document.instances.len())
-    {
-        return document_instance_path(document, index);
+    if let Some(row) = reference_row(document, reference) {
+        return document_instance_path(document, row);
     }
     reference
         .get("settingsId")
@@ -3749,7 +4084,7 @@ fn reference_target_label(document: &SettingsBytecode, reference: &Map<String, V
 }
 
 /// The dotted path of an instance from its store's root.
-fn document_instance_path(document: &SettingsBytecode, index: usize) -> String {
+pub(crate) fn document_instance_path(document: &SettingsBytecode, index: usize) -> String {
     let mut names = Vec::new();
     let mut cursor = Some(index);
     while let Some(index) = cursor
@@ -4437,7 +4772,7 @@ mod tests {
             .build(0, BytecodeRbxBuildOptions::default())
             .expect_err("build must refuse conflicting AssetId and Content");
         assert!(
-            format!("{err_build:#}").contains("conflicting values for properties"),
+            format!("{err_build:#}").contains("conflicting values for one property"),
             "unexpected build conflict error: {err_build:#}"
         );
         let raw_props = [
@@ -4456,7 +4791,7 @@ mod tests {
             )
             .expect_err("build_with_raw must refuse conflicting AssetId and Content");
         assert!(
-            format!("{err_raw:#}").contains("conflicting values for properties"),
+            format!("{err_raw:#}").contains("conflicting values for one property"),
             "unexpected build_with_raw conflict error: {err_raw:#}"
         );
 

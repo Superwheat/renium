@@ -213,12 +213,16 @@ fn subtree_selectors_cover_moves_literal_names_ordinals_and_descendant_values() 
     };
     let services = BTreeSet::from(["Workspace".to_owned()]);
     let path = r#"["Workspace","Map.v1","Pad[2]"]"#;
-    let result = compare(
-        place(false),
-        place(true),
-        &services,
-        &args(&["--path", path, "--values"]),
-    )?;
+    let compared = |path| {
+        let args = args(&["--path", path, "--values"]);
+        compare(place(false), place(true), &services, &args)
+    };
+    let result = compared(path)?;
+    for same in ["Workspace.Map.v1.Pad[2]", "map.v1/Pad[2]"] {
+        let mut other = compared(same)?;
+        other["subtrees"]["paths"] = json!([path]);
+        assert_eq!(other, result, "{same}");
+    }
     assert_eq!(result["subtrees"]["before"]["count"], 4, "{result}");
     assert_eq!(result["subtrees"]["after"]["count"], 1);
     assert_eq!(result["matches"], false);
@@ -592,20 +596,17 @@ fn differences_in_words_hold_the_changed_lines_and_values() {
     assert_eq!(
         words(place(true), place(false), Some(50)),
         "- Live.rbxl  + Mine.rbxl
-only in Live.rbxl: ServerScriptService.LiveOps (Script, 1 line)
-  return true
 ServerScriptService.Waves (Script)
 @@ -2,3 +2,3 @@
  local b = 2
 -local HORDE = 6
 +local HORDE = 7.5
  return a
-only in Mine.rbxl: Workspace.Boss.Brain (Script, 2 lines)
-  print('hi')
-  return nil
-only in Mine.rbxl: Workspace.Boss (Model, 3 inside: 2 Part, 1 Script)
+only in Live.rbxl: ServerScriptService.LiveOps (Script, 1 line)
+only in Mine.rbxl: Workspace.Boss (Model, 3 inside: 2 Part, 1 Script, 2 lines): scripts Brain
 Workspace.Tree.Trunk, Workspace.Tree.Top moved by 10,0,0
 Lighting: TimeOfDay 03:00:00 -> 14:00:00 (default)
+--all prints the text of the scripts only one side has
 Everything else is the same"
     );
     let first = "- Live.rbxl  + Mine.rbxl
@@ -630,5 +631,70 @@ Workspace.Shop (Model): PrimaryPart none -> Workspace.Shop.Counter
     assert_eq!(
         words(place(true), place(true), None),
         "Live.rbxl and Mine.rbxl hold the same"
+    );
+    let asked = |extra: &[&str]| {
+        let mut args = self::args(extra);
+        args.words = true;
+        let result = compare(place(true), place(false), &services, &args);
+        let result = result.map_err(|error| error.to_string())?;
+        let text = crate::project::place_diff_words::text(&result, &sides, Some(50));
+        let lines = text.lines().skip(1).filter(|line| *line != same);
+        Ok::<_, String>(lines.collect::<Vec<_>>().join("\n"))
+    };
+    let waves = "ServerScriptService.Waves (Script)
+@@ -2,3 +2,3 @@
+ local b = 2
+-local HORDE = 6
++local HORDE = 7.5
+ return a";
+    let hours = "Lighting: ClockTime 3 -> 14";
+    let trunk = "Workspace.Tree.Trunk (Part): Position 0,2,5 -> 10,2,5";
+    for (extra, words) in [
+        (&["--props", "ClockTime", "--path", "Lighting"][..], hours),
+        (&["--props", "Position", "--path", "Trunk"], trunk),
+        (
+            &["--class", "PVInstance", "--path", "Trunk"],
+            "Workspace.Tree.Trunk moved by 10,0,0",
+        ),
+        (&["--path", "Waves"], waves),
+        (
+            &["--path", "src/ServerScriptService/Waves.server.luau"],
+            waves,
+        ),
+    ] {
+        assert_eq!(asked(extra).as_deref(), Ok(words), "{extra:?}");
+    }
+    let of_scripts = asked(&["--class", "LuaSourceContainer"]).unwrap();
+    assert!(of_scripts.starts_with(waves), "{of_scripts}");
+    assert!(
+        of_scripts.contains("Workspace.Boss.Brain (Script, 2 lines)"),
+        "{of_scripts}"
+    );
+    assert!(
+        !of_scripts.contains("(Model") && !of_scripts.contains("Trunk"),
+        "{of_scripts}"
+    );
+    assert_eq!(
+        asked(&["--path", "Trnk"]).unwrap_err(),
+        "Trnk was not found on either side; the closest is Workspace.Tree.Trunk"
+    );
+    let kept = |class: &str, x: f32| {
+        let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+        let logic = InstanceBuilder::new(class)
+            .with_name("Logic")
+            .with_property("Source", Variant::String("return 1".into()));
+        let lamp = part("Lamp", x).with_property("Reflectance", x);
+        let workspace = InstanceBuilder::new("Workspace").with_children([logic, lamp]);
+        dom.insert(dom.root_ref(), workspace);
+        dom
+    };
+    assert_eq!(
+        words(kept("ModuleScript", 1.0), kept("Script", 1.0004), Some(50)),
+        format!(
+            "- Live.rbxl  + Mine.rbxl
+Workspace.Logic (Script): was a ModuleScript
+Workspace.Lamp (Part): Reflectance 1 -> 1.0004
+{same}"
+        )
     );
 }
