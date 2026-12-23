@@ -50,6 +50,9 @@
 - `rbx as --type` takes everyday words such as `sound`, `image` and `mesh`, and `rbx as --details` shows prices.
 - Every command that edits instances takes `SERVICE PATH` or `SERVICE.PATH`, also with dots or slashes in names. `rbx mv` and `rbx cp` reach other services, and `rbx tr NAME` and `rbx in NAME` need no service at all.
 - Commands that edit take a script by its file, with or without `src/`, or by a name only one instance has. A script named after its file, such as `Shop.server.luau`, becomes `Shop`.
+- Reading and editing commands find an instance or script the same way: by path, half a path, file or name, in any letter case. An edit refuses a name that several instances share and lists their paths, and a typo is answered with the nearest real path.
+- Reading one property, `rbx tr` and `rbx f` on big places take about half the time.
+- Searches take colors in every form edits take, such as `BrickColor="Bright red"` and `Color=#f80`.
 - Moving, renaming, copying or deleting a module lists the `require` lines it breaks, `pcall(require, PATH)` included, and says when a name now exists twice.
 - `Prop=value` in a `--where` compares the whole value, and `is:Script` and `-c Script` include the classes that inherit from it. `ClassName=Script` matches that class alone.
 - A batch reads its paths as the place was before it, lists all its mistakes at once and writes nothing when there are any. 3,600 changes take about a second, and `--where` edits have no limit of 500 instances anymore.
@@ -59,6 +62,7 @@
 - Script files that another tool creates, renames or deletes are picked up at once by every command.
 - Editing files never opens Studio or waits for it. With the place closed, an edit that asks for a push is kept and the reply says at once that it was not pushed.
 - `rbx docs undo a change` finds the Renium command for a job, and an unknown command names the one that does it.
+- `rbx docs` alone lists the guides, and `rbx docs readme` prints the full reference.
 - A Rojo project converted with `rbx init` builds the same instances as Rojo, packages with their own project file included.
 - `-r DIR` means exactly that folder, never a project above it, and file arguments always start from the folder you type the command in.
 - At the root of a project with several places, commands that need one name them, and `rbx cfg --place` changes the settings of that place only.
@@ -66,6 +70,8 @@
 - `rbx cfg set` takes `KEY=VALUE` and lists as `A,B`. `rbx cfg set --string` is gone, the type of the setting decides.
 - Builds say in one line each what is missing or left over, such as a changed base, empty references or data files no sync rule covers.
 - `rbx cmp` names one-sided and retyped scripts in one line each, `--class BasePart` includes derived classes, and `--props` knows `Position` and `ClockTime`.
+- `rbx cmp HEAD FILE` and `rbx cmp HEAD Workspace.Map` compare one script or one part of the place with the last commit.
+- Moving, renaming and copying work in services that so far have only script files, and `rbx lka` and the other link commands take the service from the path.
 - Buttons on billboards and signs can be clicked by path. Every click moves the pointer there first, so hover effects play as for a player, and a refused click names what covers or disables the button.
 - `rbx inp` presses what a player would press: the text beside a button finds the button, and a slider drags by its knob. If a window is in the way, the error names the button that closes it.
 - `rbx inp key Slash text "hello" key Return` types into the Roblox chat box, and the reply says when a Roblox menu opened over the game.
