@@ -3126,10 +3126,11 @@ mod projection_tests {
             let task = scope.spawn(|| blocked.import_service("ReplicatedStorage".into(), parts(1)));
             let script = service_dir.join("Probe.luau");
             let deadline = Instant::now() + std::time::Duration::from_secs(10);
-            while !script.exists() && Instant::now() < deadline {
+            let written = || fs::read_to_string(&script).unwrap_or_default();
+            while written().is_empty() && Instant::now() < deadline {
                 thread::sleep(std::time::Duration::from_millis(10));
             }
-            assert_eq!(fs::read_to_string(script)?, "return 1");
+            assert_eq!(written(), "return 1");
             assert!(
                 !store.exists(),
                 "the import worker must honor its store gate"

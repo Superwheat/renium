@@ -1680,6 +1680,16 @@ fn play_wait(mut parameters: Value, result: &Value, args: &StartStopPlayArgs) ->
     daemon_control_request(op::WAIT, None, parameters, false)
 }
 
+fn read_consoles(args: &StartStopPlayArgs, has_client: bool, result: &mut Value) {
+    let Some(limit) = args.console else {
+        return;
+    };
+    result["console"] = play_console_entries("server", limit, args);
+    if has_client {
+        result["clientConsole"] = play_console_entries("client", limit, args);
+    }
+}
+
 fn reads_after_waits(args: &StartStopPlayArgs) -> bool {
     args.result.is_some()
         || args.client_result.is_some()
@@ -1770,13 +1780,8 @@ fn check_play_start(
             result["shot"] = capture_play_shot(shot_path.clone(), has_client, &args);
         }
     }
-    if let Some(limit) = args.console
-        && readable
-    {
-        result["console"] = play_console_entries("server", limit, &args);
-        if has_client {
-            result["clientConsole"] = play_console_entries("client", limit, &args);
-        }
+    if readable {
+        read_consoles(&args, has_client, &mut result);
     }
     if let Some(wait) = unmet
         && reads_after_waits(&args)
