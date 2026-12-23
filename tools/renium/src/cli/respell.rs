@@ -9,9 +9,8 @@ use anyhow::Result;
 use clap::error::{ContextKind, ErrorKind};
 use clap::{Arg, ArgAction, ArgMatches, Command};
 
-use crate::cloud::command::{JOBS, no_option};
-use crate::roblox::services::DEFAULT_SYNC_SERVICES;
 use super::queue::{StepKind, usual_kind};
+use crate::cloud::command::{JOBS, no_option};
 use crate::roblox::services::{DEFAULT_SYNC_SERVICES, without_game};
 
 /// Names Renium's commands use for one thing, the first a command has being

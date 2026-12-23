@@ -3,9 +3,9 @@ use std::path::{Path, PathBuf};
 use anyhow::{Result, bail};
 
 use crate::app::context;
+use crate::automation::StudioReopenTarget;
 use crate::project::config::try_resolve_project_path;
 use crate::project::experience::resolve_experience_place;
-use crate::automation::StudioReopenTarget;
 use crate::studio::bridge::BridgeInfoPayload;
 use crate::system::files::place_file_path;
 
