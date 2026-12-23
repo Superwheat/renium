@@ -294,7 +294,7 @@ pub(super) struct ComparePlaceArgs {
     #[arg(
         long,
         value_name = "PATH",
-        help = "Compare this instance subtree (repeatable)"
+        help = "Compare this instance subtree: its path, a script's file, or a name only one instance has (repeatable)"
     )]
     pub(super) path: Vec<String>,
     #[arg(long,value_name="FILE",num_args=1..,conflicts_with="full",help="Compare selected relative script paths between two project folders")]
@@ -306,7 +306,7 @@ pub(super) struct ComparePlaceArgs {
     )]
     pub(super) copy: bool,
     #[arg(
-        help = "The before state: a place or model file, a project folder, a Git revision of this project such as HEAD, or `studio` for the open place as it is now",
+        help = "The before state: a place or model file, a project folder, a Git revision of this project such as HEAD or two as main..feature, or `studio` for the open place as it is now",
         value_name = "PLACE.rbxl|FOLDER|REVISION|studio"
     )]
     pub(super) input: PathBuf,
@@ -335,7 +335,7 @@ pub(super) struct ComparePlaceArgs {
     #[arg(
         long,
         value_name = "CLASS",
-        help = "Compare only instances of this class"
+        help = "Compare only instances of this class and those derived from it"
     )]
     pub(super) class: Option<String>,
     #[arg(
@@ -347,7 +347,11 @@ pub(super) struct ComparePlaceArgs {
     pub(super) props: Vec<String>,
     #[arg(help = "Maximum differences to return", long, default_value = "50")]
     pub(super) limit: NonZeroUsize,
-    #[arg(help = "Return every difference", short, long)]
+    #[arg(
+        help = "Return every difference, with the text of scripts only one side has",
+        short,
+        long
+    )]
     pub(super) all: bool,
     #[arg(help = "Pretty-print the JSON result", long)]
     pub(super) pretty: bool,
@@ -3952,15 +3956,22 @@ pub(super) struct EditorRevertArgs {
     )]
     pub(super) src_dir: PathBuf,
     #[arg(
-        help = "Restore this file as it was before the last command that changed it",
-        long
+        help = "Restore this script, by its path or name, as it was before the last command that changed it",
+        long,
+        value_name = "FILE"
     )]
     pub(super) path: Option<PathBuf>,
-    #[arg(help = "Restore this instance", long)]
+    #[arg(
+        help = "Restore this instance as Studio held it before its last push",
+        long
+    )]
     pub(super) settings_id: Option<String>,
-    #[arg(help = "Restore this service's store", long)]
+    #[arg(
+        help = "Undo the newest command that changed this service's instances",
+        long
+    )]
     pub(super) service: Option<String>,
-    #[arg(help = "Undo a history entry (with --path, one file of it): latest or an ID from --list", long, value_name = "ID|latest", conflicts_with_all = ["settings_id", "service"])]
+    #[arg(help = "Undo a history entry with all it changed (with --path, one script of it): latest or an ID from --list", long, value_name = "ID|latest", conflicts_with_all = ["settings_id", "service"])]
     pub(super) sync: Option<String>,
     /// Include every restored path in sync undo output.
     #[arg(

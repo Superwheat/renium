@@ -3312,7 +3312,6 @@ fn record_pull_undo_history(
         project_root,
         source,
         published,
-        false,
     ) {
         Ok((id, snapshot)) => {
             published.history_id = id;

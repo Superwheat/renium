@@ -2764,6 +2764,22 @@ fn read_settings_doc_or_empty(path: &Path, label: &str) -> Result<SettingsByteco
         .with_context(|| format!("Failed to read {label} file {}", path.display()))
 }
 
+/// The commit two revisions of the project parted at.
+pub(super) fn merge_base(project: Option<&Path>, one: &str, other: &str) -> Result<String> {
+    let root = crate::project::config::load_project(project, None)?.root;
+    let output = hidden_command("git")
+        .args(["merge-base", one, other])
+        .current_dir(root)
+        .output()
+        .context("Could not run git")?;
+    anyhow::ensure!(
+        output.status.success(),
+        "Git finds no commit that {one} and {other} share; both must be Git revisions of this project"
+    );
+    let commit = String::from_utf8_lossy(&output.stdout);
+    Ok(commit.trim().chars().take(12).collect())
+}
+
 /// Puts the project's files as the commit `revision` holds them in `folder`.
 pub(super) fn checkout_revision(
     project: Option<&Path>,

@@ -968,13 +968,17 @@ fn first_reading<T>(name: &str, mut found: impl FnMut(&[String], bool) -> Vec<T>
     Vec::new()
 }
 
-/// The script files that go by `name`, with or without the last folders it
+/// The project's script files that go by `name`.
+fn scripts_by_name(root: &Path, source: &Path, name: &str) -> Vec<PathBuf> {
+    named_among(&script_files(source), root, source, name)
+}
+
+/// The `files` that go by `name`, with or without the last folders each
 /// lies in (`Shop`, `Ui/Shop`, `Ui.Shop`, `ServerScriptService/Services/Shop`).
 /// A script that shares its name with one beside it has a number in its
 /// file's name (`Shop_2`) and goes by its own name as well.
-fn scripts_by_name(root: &Path, source: &Path, name: &str) -> Vec<PathBuf> {
+fn named_among(files: &[PathBuf], root: &Path, source: &Path, name: &str) -> Vec<PathBuf> {
     let naming = script_naming(root);
-    let files = script_files(source);
     let mapping = ScriptMapping::new(root, source);
     let asked = name.to_lowercase();
     let own_name = |path: &Path, file: &str| {
@@ -1477,6 +1481,32 @@ pub(super) fn resolve_read_target(
     }
     let nearest = nearest_scripts(root, mapping.source, requested);
     Err(failure(format!("{}{nearest}", unmapped.0.m), "script-read"))
+}
+
+/// The script `requested` names, by any form a read takes, of those the
+/// project has, else of `removed`, which it had.
+pub(crate) fn script_there_or_removed(
+    root: &Path,
+    source: &Path,
+    requested: &str,
+    removed: &[PathBuf],
+) -> anyhow::Result<PathBuf> {
+    let missing = match resolve_read_target(&ScriptMapping::new(root, source), requested) {
+        Ok(path) => return Ok(path),
+        Err(missing) => missing,
+    };
+    match named_among(removed, root, source, requested).as_slice() {
+        [] => anyhow::bail!(missing.0.m),
+        [path] => Ok(path.clone()),
+        paths => {
+            let paths = paths.iter().map(|path| relative(root, path));
+            anyhow::bail!(
+                "{requested} names {} removed scripts: {}; pass one by its path",
+                paths.len(),
+                paths.collect::<Vec<_>>().join(", ")
+            )
+        }
+    }
 }
 
 fn script_read_at(root: &Path, source: &Path, parameters: &Value) -> Result<Value, Failure> {
@@ -2826,14 +2856,10 @@ return Config
         assert!(grep(json!({ "query": "Grant", "onlyMatching": true, "count": true })).is_err());
         let around =
             grep(json!({ "query": "Grant", "scope": "src/Server", "context": 1 })).unwrap();
-        let listed = around["results"][0]["hits"].as_array().unwrap();
-        assert!(listed.len() > 1, "{around}");
         assert_eq!(
-            listed.iter().filter(|hit| hit["context"] != true).count(),
-            1,
-            "{around}"
+            script_hits_text(&around),
+            "src/Server/Shop.server.luau\n2- end\n3: GrantSpins = grantSpins"
         );
-        assert!(script_hits_text(&around).contains("- "), "{around}");
         let cut = grep(json!({ "query": "rant", "scope": "src/Server", "context": 2, "limit": 1 }))
             .unwrap();
         let lines = cut["results"][0]["hits"]
