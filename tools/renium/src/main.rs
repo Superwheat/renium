@@ -192,18 +192,6 @@ fn structured_error(error: &anyhow::Error) -> serde_json::Value {
     body
 }
 
-fn arguments_after_leading_root(
-    raw_arguments: Vec<std::ffi::OsString>,
-) -> Result<Vec<std::ffi::OsString>> {
-    let (arguments, root) = rewrite_leading_root_args(raw_arguments)?;
-    if let Some(root) = root {
-        ensure_leading_root(&root, &arguments)?;
-        std::env::set_current_dir(&root)
-            .with_context(|| format!("Could not enter {}", root.display()))?;
-    }
-    Ok(arguments)
-}
-
 fn rewrite_leading_root_args(
     mut arguments: Vec<std::ffi::OsString>,
 ) -> Result<(Vec<std::ffi::OsString>, Option<std::path::PathBuf>)> {
@@ -267,24 +255,23 @@ fn rewrite_leading_root_args(
     Ok((arguments, Some(root)))
 }
 
-/// Makes sure the folder of a leading `-r` is there to enter. `init` makes a
-/// project out of a folder that does not exist yet, so it gets one; every
-/// other command that comes here works in an existing project, and a missing
-/// folder is reported instead of left behind empty.
-fn ensure_leading_root(root: &Path, arguments: &[std::ffi::OsString]) -> Result<()> {
-    if root.is_dir() {
-        return Ok(());
+/// Enters the folder of a leading `-r`. `init` makes a project out of a folder
+/// that does not exist yet, so it gets one; every other command that comes
+/// here works in an existing project, and a missing folder is reported instead
+/// of left behind empty.
+fn enter_leading_root(root: &Path, command: &Commands) -> Result<()> {
+    if !root.is_dir() {
+        if !matches!(command, Commands::Init(_)) {
+            anyhow::bail!(
+                "No Renium project in {0}: the folder does not exist; create a project there with `rbx init {0}`",
+                root.display()
+            );
+        }
+        std::fs::create_dir_all(root)
+            .with_context(|| format!("Could not create {}", root.display()))?;
     }
-    let creates_project = cli::command()
-        .try_get_matches_from(arguments)
-        .is_ok_and(|matches| matches.subcommand_name() == Some("init"));
-    if !creates_project {
-        anyhow::bail!(
-            "No Renium project in {0}: the folder does not exist; create a project there with `rbx init {0}`",
-            root.display()
-        );
-    }
-    std::fs::create_dir_all(root).with_context(|| format!("Could not create {}", root.display()))
+    std::env::set_current_dir(system::files::place_file_path(root))
+        .with_context(|| format!("Could not enter {}", root.display()))
 }
 
 pub(crate) struct WorkerSession {
@@ -387,12 +374,12 @@ pub(crate) fn run_worker_step(
 
 fn check_step(raw_arguments: Vec<std::ffi::OsString>) -> Result<()> {
     let (arguments, root) = rewrite_leading_root_args(raw_arguments)?;
+    let Some((cli, _)) = parse_cli_args(arguments, true, root.is_some())? else {
+        return Ok(());
+    };
     if let Some(root) = root {
         let _ = std::env::set_current_dir(root);
     }
-    let Some((cli, _)) = parse_cli_args(arguments, true)? else {
-        return Ok(());
-    };
     app::output::prime_mode(&cli.output_mode);
     app::output::validate_options(&cli)?;
     cli::queue::check(cli.command)
@@ -517,7 +504,7 @@ fn command_repairs_point_to_the_right_selector() {
     let args = ["rbx", "lc", "-p", "1", "--console", "30"]
         .map(Into::into)
         .to_vec();
-    let (cli, _) = parse_cli_args(args, true).unwrap().unwrap();
+    let (cli, _) = parse_cli_args(args, true, false).unwrap().unwrap();
     let cli::Commands::ExecuteClientLuau(client) = cli.command else {
         panic!("expected lc")
     };
@@ -535,7 +522,7 @@ fn command_repairs_point_to_the_right_selector() {
 fn a_number_after_the_client_flag_picks_the_player() {
     let parse = |line: &[&str]| {
         let arguments = line.iter().map(Into::into).collect();
-        parse_cli_args(arguments, true).unwrap().unwrap().1
+        parse_cli_args(arguments, true, false).unwrap().unwrap().1
     };
     for (line, positional, value) in [
         (
@@ -616,7 +603,7 @@ fn asset_wait_leaves_a_png_for_the_positional_output() {
             .chain(args.split_whitespace())
             .map(Into::into)
             .collect();
-        let (cli, _) = parse_cli_args(arguments, true).unwrap().unwrap();
+        let (cli, _) = parse_cli_args(arguments, true, false).unwrap().unwrap();
         let Commands::Shot(shot) = cli.command else {
             panic!("expected screenshot")
         };
@@ -629,7 +616,9 @@ fn asset_wait_leaves_a_png_for_the_positional_output() {
 fn a_shot_needs_no_path_and_leaves_the_next_argument_alone() {
     let parse = |args: &[&str]| {
         let arguments = std::iter::once(&"rbx").chain(args).map(Into::into);
-        parse_cli_args(arguments.collect(), true).unwrap().unwrap()
+        parse_cli_args(arguments.collect(), true, false)
+            .unwrap()
+            .unwrap()
     };
     for (args, file) in [
         (vec!["wait", "-p", "1", "game.Ready", "--shot"], None),
@@ -686,8 +675,11 @@ fn optional_value_in_the_way(arguments: &[std::ffi::OsString]) -> Option<usize> 
     })
 }
 
-fn read_arguments(arguments: Vec<std::ffi::OsString>) -> Result<(Cli, clap::ArgMatches)> {
-    let (matches, _) = cli::respell::parse(&mut cli::commands(), in_order(arguments))?;
+fn read_arguments(
+    commands: &mut clap::Command,
+    arguments: Vec<std::ffi::OsString>,
+) -> Result<(Cli, clap::ArgMatches)> {
+    let (matches, _) = cli::respell::parse(commands, in_order(arguments))?;
     Ok((Cli::from_arg_matches(&matches)?, matches))
 }
 
@@ -703,6 +695,7 @@ fn in_order(mut arguments: Vec<std::ffi::OsString>) -> Vec<std::ffi::OsString> {
 fn parse_cli_args(
     arguments: Vec<std::ffi::OsString>,
     in_worker: bool,
+    enters_a_project: bool,
 ) -> Result<Option<(Cli, clap::ArgMatches)>> {
     if in_worker && arguments.len() == 2 && matches!(arguments[1].to_str(), Some("--help" | "-h")) {
         let commands = cli::command();
@@ -717,7 +710,18 @@ fn parse_cli_args(
         );
         return Ok(None);
     }
-    let parsed = match read_arguments(arguments) {
+    if let Ok(cwd) = std::env::current_dir() {
+        let long = system::files::expand_short_names(cwd.clone());
+        if long != cwd {
+            let _ = std::env::set_current_dir(long);
+        }
+    }
+    let read = if enters_a_project {
+        read_arguments(&mut cli::commands_entering_a_project(), arguments)
+    } else {
+        read_arguments(&mut cli::commands(), arguments)
+    };
+    let parsed = match read {
         Ok(parsed) => parsed,
         Err(error) => {
             let error = error.downcast::<clap::Error>()?;
@@ -727,12 +731,6 @@ fn parse_cli_args(
             error.exit()
         }
     };
-    if let Ok(cwd) = std::env::current_dir() {
-        let long = system::files::expand_short_names(cwd.clone());
-        if long != cwd {
-            let _ = std::env::set_current_dir(long);
-        }
-    }
     Ok(Some(parsed))
 }
 
@@ -840,14 +838,30 @@ fn run_startup_hooks(cli: &Cli, keeps_agent_files: bool, mut session: Option<&mu
     }
 }
 
+fn chosen_place(cli: &Cli) -> Option<String> {
+    cli.place
+        .clone()
+        .or_else(|| std::env::var("RENIUM_PLACE").ok())
+        .filter(|value| !value.trim().is_empty())
+        .map(|value| studio::target::resolved_place_selector(&value))
+}
+
 fn run_cli_from_args(
     raw_arguments: Vec<std::ffi::OsString>,
     session: Option<&mut WorkerSession>,
 ) -> Result<()> {
-    let arguments = arguments_after_leading_root(raw_arguments)?;
-    let Some((mut cli, matches)) = parse_cli_args(arguments, session.is_some())? else {
+    let (arguments, root) = rewrite_leading_root_args(raw_arguments)?;
+    let Some((mut cli, matches)) = parse_cli_args(arguments, session.is_some(), root.is_some())?
+    else {
         return Ok(());
     };
+    if let Some(root) = &root {
+        enter_leading_root(root, &cli.command)?;
+    }
+    context::set_named_root(match root {
+        Some(_) => std::env::current_dir().ok(),
+        None => cli::config::named_root(&matches),
+    });
     if command_projects_its_own_fields(&matches) {
         cli.fields.clear();
     }
@@ -862,6 +876,7 @@ fn run_cli_from_args(
         .place
         .clone()
         .filter(|place| !place.trim().is_empty() && !opens_a_given_place(&cli.command));
+    set_place_filter(chosen_place(&cli));
     cli::config::apply_merged(&mut cli, &matches)?;
     if cli.verbose > 0 {
         cli.log_level = if cli.verbose > 1 {
@@ -875,13 +890,7 @@ fn run_cli_from_args(
     if let Some(place) = given_place {
         choose_place(&place, cli.project.as_deref())?;
     } else {
-        set_place_filter(
-            cli.place
-                .clone()
-                .or_else(|| std::env::var("RENIUM_PLACE").ok())
-                .filter(|value| !value.trim().is_empty())
-                .map(|value| studio::target::resolved_place_selector(&value)),
-        );
+        set_place_filter(chosen_place(&cli));
     }
     if let Some(name) = cli.daemon.as_deref() {
         unsafe {

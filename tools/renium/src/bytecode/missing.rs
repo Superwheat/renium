@@ -144,7 +144,7 @@ pub(crate) fn add_missing_parents(
             let dom = rbx_binary::from_reader(model.as_slice()).with_context(unread)?;
             let imported = crate::rbx::model::import_rbx_dom_into_document(
                 &mut document,
-                settings_file,
+                Some(settings_file),
                 service,
                 &dom,
                 Some(parent),

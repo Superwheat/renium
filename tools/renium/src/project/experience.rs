@@ -358,6 +358,15 @@ pub(crate) fn resolve_experience_place(
     .into())
 }
 
+/// `found`, or nothing where a project has several places and none is chosen,
+/// for what works without one.
+pub(crate) fn no_place_chosen<T>(found: Result<Option<T>>) -> Result<Option<T>> {
+    match found {
+        Err(error) if error.is::<AmbiguousExperiencePlace>() => Ok(None),
+        found => found,
+    }
+}
+
 pub(crate) fn resolve_experience_game_id(start: &Path) -> Result<Option<i64>> {
     Ok(load_experience(start)?.and_then(|layout| layout.game_id))
 }

@@ -10,7 +10,7 @@ use anyhow::{Context, Result, bail, ensure};
 use clap::Args;
 use serde_json::{Value, json};
 
-use super::{config, experience, workflows};
+use super::{config, workflows};
 use crate::app;
 use crate::automation::{BoundContext, commands::daemon_result, live, op};
 use crate::cli::BridgeConnectionArgs;
@@ -918,30 +918,10 @@ fn studio_failure(error: anyhow::Error) -> anyhow::Error {
     error.context("Studio publish response was not confirmed. Check the place's Version History before trying again; the request is not automatically repeated")
 }
 
-fn selected_project(
-    project: Option<&Path>,
-    selector: Option<&str>,
-) -> Result<Option<config::LoadedProject>> {
-    let start = match project {
-        Some(path) if path.is_file() => path.parent().unwrap_or(Path::new(".")).to_path_buf(),
-        Some(path) => path.to_path_buf(),
-        None => std::env::current_dir()?,
-    };
-    let place = experience::resolve_experience_place(&start, selector)?;
-    match place {
-        Some(place) => {
-            let explicit = project
-                .filter(|path| path.is_file() && path.parent() == Some(place.root.as_path()));
-            config::try_load_project(explicit.or(Some(&place.root)), None)
-        }
-        None => config::try_load_project(project, None),
-    }
-}
-
 fn open_cloud(args: &PublishArgs, project: Option<&Path>) -> Result<Value> {
     cloud::keys::select(args.key.clone());
     let loaded = if args.file.is_none() || args.universe.is_none() || args.place_id.is_none() {
-        selected_project(project, app::context::place_selector().as_deref())?
+        config::try_load_project(project, None)?
     } else {
         None
     };
@@ -1351,40 +1331,6 @@ mod tests {
                 .to_string()
                 .contains("Version History")
         );
-    }
-
-    #[test]
-    fn publish_selects_one_place_and_never_builds_the_experience_root() {
-        let root = crate::tests::support::temp_dir("publish-places");
-        fs::write(root.join("renium.experience.json"), r#"{"gameId":123,"places":{"lobby":{"placeId":456,"root":"places/lobby"},"race":{"placeId":789,"root":"places/race"}}}"#).unwrap();
-        for name in ["lobby", "race"] {
-            let place = root.join("places").join(name);
-            fs::create_dir_all(place.join("src")).unwrap();
-            fs::write(
-                place.join("renium.project.jsonc"),
-                format!(r#"{{"schemaVersion":1,"name":"{name}","sourceRoot":"src"}}"#),
-            )
-            .unwrap();
-        }
-        assert!(selected_project(Some(&root), None).is_err());
-        for selector in ["race", "789", "123:789"] {
-            let project = selected_project(Some(&root), Some(selector))
-                .unwrap()
-                .unwrap();
-            assert_eq!(project.project.name.as_deref(), Some("race"));
-        }
-        assert!(selected_project(Some(&root), Some("unknown")).is_err());
-        let race = root.join("places/race");
-        assert_eq!(
-            selected_project(Some(&race), None)
-                .unwrap()
-                .unwrap()
-                .project
-                .name
-                .as_deref(),
-            Some("race")
-        );
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

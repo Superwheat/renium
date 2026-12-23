@@ -17,7 +17,7 @@ rbx cmp Before.rbxl After.rbxlx
 Model exports and native insertions also avoid mixed collision-hull columns. The base supplies engine geometry the files lack: MeshPart collision hulls, union meshes, Terrain.Materials. A class with any part whose hull is unknown (new or imported parts) is written without hulls so Studio rebuilds them on load; the build logs it, and `rbx q` lists such values under `defaulted`.
 Stores imported before 2026-10-11 lack this data; re-import their places with `pi` before `bem` moves parts elsewhere. `pi` imports a saved `.rbxl`/`.rbxlx` into the files, saved service fields the plugin cannot read included. Over a project it stops and lists the files that changed since the last import or sync; `--replace-local` goes on, and `rbx rev` brings the files back. Once Studio opens that place, run `pl` once before Live Sync or pushes so files adopt Studio's ids.
 `q` searches a place or model file without Studio, by the query language of `rbx f` (RENIUM/data.md), name, class or source. `--props A,B` (or `all`) adds saved values, NotScriptable ones included; enums print as `Enum.Type.Item`, references as paths. `defaulted` names were not in the file (class default shown), `notSaved` ones are derived (BrickColor; Position and Orientation are read from the CFrame), `unknown` ones are not properties.
-To pull or import into another folder, pass `-r DIR` (`rbx -r DIR pi FILE`); an empty folder gets a project file. Create projects with `rbx init DIR`, never by writing `renium.project.jsonc` by hand.
+`-r DIR` names the project folder and never a project above it; `rbx -r DIR pi FILE` gives an empty folder a project file. Files you name (`-o`, `--model`, place and model files) are read from the folder you run in, whatever `-r` says. Create projects with `rbx init DIR`, never by writing `renium.project.jsonc` by hand.
 `cmp` says what two places differ in: changed lines of scripts, instances and values. The first side is before, the project files (or the second side) after; a side is a place file, a project folder, a Git revision such as `HEAD`, or `studio`, the open place. See [comparison scope and output](data-inspect.md#inspect-files-without-importing).
 `sm` writes the sourcemap and `sm --cached --stdout --filter GLOB` queries it; `bpack` upgrades old stores.
 
@@ -47,6 +47,7 @@ rbx wally --realms shared
 ```
 
 The project must provide `wally`; Aftman projects must declare it. `--force` reinstalls current packages; `--details` adds full paths/IDs.
+Packages go into `ReplicatedStorage.Packages`, `ServerStorage.ServerPackages` and `ReplicatedStorage.DevPackages`. `wally` refuses such a folder while it holds instances Wally did not put there: pick another with `--target-name WallyPackages` (`--server-target-name`, `--dev-target-name`, `--target-service`, ...), which later syncs and `rbx build` keep. Where the project maps `Packages` itself, as a converted Rojo project does, it installs and imports nothing.
 
 ## Links, version control, and collaboration
 

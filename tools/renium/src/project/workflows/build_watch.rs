@@ -755,7 +755,7 @@ fn project_watch_inputs_into(
             .unwrap_or_default()
             .to_ascii_lowercase();
         if (name.ends_with(".project.json") || name.ends_with(".project.jsonc")) && path.is_file() {
-            let nested = config::load_project(Some(&path), None)?;
+            let nested = config::load_nested_project(&path)?;
             project_watch_inputs_into(&nested, args, inputs, visited)?;
         }
     }

@@ -11,12 +11,14 @@ static PERSISTENT_PLACE: Mutex<Option<String>> = Mutex::new(None);
 static STEP_STDIN: Mutex<Option<Vec<u8>>> = Mutex::new(None);
 #[derive(Default)]
 struct SelectedContext {
+    named_root: Option<PathBuf>,
     project: Option<PathBuf>,
     runtime: Option<String>,
     place: Option<String>,
 }
 
 static SELECTED: Mutex<SelectedContext> = Mutex::new(SelectedContext {
+    named_root: None,
     project: None,
     runtime: None,
     place: None,
@@ -59,6 +61,26 @@ pub(crate) fn project_override() -> Option<PathBuf> {
     selected(|selected| selected.project.clone()).or_else(|| CLI_PROJECT.lock_recover().clone())
 }
 
+/// The folder `-r DIR` names as the project of this command: a project above
+/// it is never looked for.
+pub(crate) fn set_named_root(root: Option<PathBuf>) {
+    SELECTED.lock_recover().named_root = root;
+}
+
+pub(crate) fn named_root() -> Option<PathBuf> {
+    selected(|selected| selected.named_root.clone())
+}
+
+#[cfg(test)]
+pub(crate) fn name_root_for_thread(root: PathBuf) -> Selection {
+    Selection(Restore::Thread(THREAD_SELECTED.with(|selected| {
+        selected.borrow_mut().replace(SelectedContext {
+            named_root: Some(root),
+            ..SelectedContext::default()
+        })
+    })))
+}
+
 enum Restore {
     Process(SelectedContext),
     Thread(Option<SelectedContext>),
@@ -91,9 +113,11 @@ pub(crate) fn select_automation(
     if THREAD_SELECTED.with(|selected| selected.borrow().is_some()) {
         return select_automation_for_thread(runtime, project, place);
     }
+    let named_root = named_root();
     Selection(Restore::Process(std::mem::replace(
         &mut *SELECTED.lock_recover(),
         SelectedContext {
+            named_root,
             runtime,
             project: Some(project),
             place,
@@ -109,8 +133,10 @@ pub(crate) fn select_automation_for_thread(
     project: PathBuf,
     place: Option<String>,
 ) -> Selection {
+    let named_root = named_root();
     Selection(Restore::Thread(THREAD_SELECTED.with(|selected| {
         selected.borrow_mut().replace(SelectedContext {
+            named_root,
             runtime,
             project: Some(project),
             place,

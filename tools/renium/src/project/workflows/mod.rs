@@ -20,10 +20,12 @@ use crate::automation::tools::{relative, script_files};
 use crate::cli::{ProjectSourceArgs, SyncWallyPackagesArgs};
 use crate::editor::sync::is_lua_source_class;
 use crate::project::config::{self, LoadedProject, PROJECT_FILE_NAME};
-use crate::project::experience::{find_experience_root, load_experience, resolve_experience_place};
+use crate::project::experience::{
+    EXPERIENCE_FILE, find_experience_root, load_experience, no_place_chosen,
+};
 use crate::system::files::{
-    absolutize_for_daemon as absolute_path, atomic_write_file, ends_with_ignore_ascii_case,
-    exact_path_key as path_text, place_file_path, write_bytes_if_changed,
+    absolutize_for_daemon as absolute_path, atomic_write_file, exact_path_key as path_text,
+    place_file_path, write_bytes_if_changed,
 };
 
 mod build_watch;
@@ -208,6 +210,8 @@ struct InitPlan {
     directories: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     converted: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    warning: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -249,14 +253,23 @@ fn default_daemon_name() -> String {
 
 pub fn run_init(args: InitArgs) -> Result<()> {
     let root = absolute_path(&args.path);
-    let rojo_project = rojo_project_to_convert(&root)?;
+    let rojo_project = match config::renium_project_file(&root)? {
+        Some(_) => None,
+        None => config::rojo_project_in(&root)?,
+    };
     let source_root = match &rojo_project {
         Some(path) => config::convert_rojo_project(path)?.source_root,
         None => detect_init_source_root(&root)?,
     };
-    let files = init_files(&root, &source_root, &args.with, rojo_project.as_deref())?;
+    let mut files = init_files(&root, &source_root, &args.with, rojo_project.as_deref())?;
     let source_directory = root.join(&source_root);
     validate_init_output_types(&files, &source_directory)?;
+    // Where the project has several places, each has a project file of its own.
+    let holds_places = root.join(EXPERIENCE_FILE).is_file();
+    if holds_places {
+        files.retain(|(path, _)| !path.ends_with(PROJECT_FILE_NAME));
+    }
+    let creates_source = !holds_places && !source_directory.exists();
     let mut create = Vec::new();
     let mut update = Vec::new();
     let mut update_paths = Vec::new();
@@ -273,18 +286,19 @@ pub fn run_init(args: InitArgs) -> Result<()> {
             create.push(relative_display(&root, path));
         }
     }
-    let plan = InitPlan {
+    let mut plan = InitPlan {
         root: root.clone(),
         create,
         update,
         keep,
-        directories: (!source_directory.exists())
+        directories: creates_source
             .then(|| relative_display(&root, &source_directory))
             .into_iter()
             .collect(),
         converted: rojo_project
             .as_deref()
             .map(|path| relative_display(&root, path)),
+        warning: None,
     };
     if args.preview {
         return crate::emit_global_output(
@@ -343,7 +357,7 @@ pub fn run_init(args: InitArgs) -> Result<()> {
             atomic_write_file(&path, &bytes)?;
             created_files.push(path);
         }
-        if !source_directory.exists() {
+        if creates_source {
             create_directories_tracked(&source_directory, &mut created_directories)?;
         }
         if args.with.contains(&InitFeature::Git) && !root.join(".git").exists() {
@@ -396,6 +410,14 @@ pub fn run_init(args: InitArgs) -> Result<()> {
         }
         return Err(error);
     }
+    if !holds_places {
+        plan.warning = match config::load_project(Some(&root), None)
+            .and_then(|loaded| config::stage_project(&loaded).map(|_| loaded))
+        {
+            Ok(loaded) => config::unbuilt_sources_note(&loaded)?,
+            Err(error) => Some(format!("The project does not build yet: {error:#}")),
+        };
+    }
     crate::emit_global_output(
         &serde_json::to_value(&plan)?,
         &format_init_plan("Initialized", &plan, true),
@@ -427,26 +449,18 @@ fn format_init_plan(action: &str, plan: &InitPlan, completed: bool) -> String {
         .converted
         .as_deref()
         .map_or(String::new(), |name| format!(", converted {name}"));
+    let warning = plan
+        .warning
+        .as_deref()
+        .map_or(String::new(), |warning| format!("\n{warning}"));
     format!(
-        "{action} {}: {create} {}, {update} {}, {keep} {}, {directories} {}{converted}",
+        "{action} {}: {create} {}, {update} {}, {keep} {}, {directories} {}{converted}{warning}",
         plan.root.display(),
         format_init_paths(&plan.create),
         format_init_paths(&plan.update),
         format_init_paths(&plan.keep),
         format_init_paths(&plan.directories),
     )
-}
-
-fn rojo_project_to_convert(root: &Path) -> Result<Option<PathBuf>> {
-    if root.join(PROJECT_FILE_NAME).is_file() || root.join(config::PROJECT_JSON_FILE_NAME).is_file()
-    {
-        return Ok(None);
-    }
-    let candidates = config::rojo_project_files(root)?;
-    Ok(match candidates.as_slice() {
-        [only] => Some(only.clone()),
-        _ => None,
-    })
 }
 
 fn format_init_paths(paths: &[String]) -> String {
@@ -980,7 +994,7 @@ pub fn run_studio(args: StudioArgs, global_project: Option<&Path>) -> Result<()>
     let project = args.project.as_deref().or(global_project);
     let (place, file) = studio_target(args.file.as_deref(), project)?;
     let project_file = match place {
-        Some(_) => config::try_resolve_project_path(project, None)?,
+        Some(_) => (config::try_resolve_project_path(project, None).ok()).flatten(),
         None => None,
     };
     let in_project = project_file.is_some();
@@ -2088,39 +2102,8 @@ pub(crate) fn spawn_studio(
 }
 
 fn detect_init_source_root(root: &Path) -> Result<PathBuf> {
-    for name in [PROJECT_FILE_NAME, config::PROJECT_JSON_FILE_NAME] {
-        let path = root.join(name);
-        if path.is_file() {
-            return Ok(config::load_project(Some(&path), None)?.project.source_root);
-        }
-    }
-    let mut rojo_projects = Vec::new();
-    if root.is_dir() {
-        for entry in fs::read_dir(root)? {
-            let path = entry?.path();
-            if path
-                .file_name()
-                .and_then(OsStr::to_str)
-                .is_some_and(|name| ends_with_ignore_ascii_case(name, ".project.json"))
-            {
-                rojo_projects.push(path);
-            }
-        }
-    }
-    rojo_projects.sort();
-    for project in rojo_projects {
-        let value: Value = serde_json::from_slice(&fs::read(&project)?)
-            .with_context(|| format!("Invalid Rojo project {}", project.display()))?;
-        let mut roots = BTreeSet::new();
-        collect_rojo_source_roots(&value, &mut roots);
-        if roots.len() == 1 {
-            return Ok(PathBuf::from(
-                roots
-                    .into_iter()
-                    .next()
-                    .unwrap_or_else(|| "src".to_string()),
-            ));
-        }
+    if let Some(path) = config::renium_project_file(root)? {
+        return Ok(config::load_project(Some(&path), None)?.project.source_root);
     }
     for candidate in ["src", "source", "Source", "game"] {
         if root.join(candidate).is_dir() {
@@ -2128,35 +2111,6 @@ fn detect_init_source_root(root: &Path) -> Result<PathBuf> {
         }
     }
     Ok(PathBuf::from("src"))
-}
-
-fn collect_rojo_source_roots(value: &Value, roots: &mut BTreeSet<String>) {
-    match value {
-        Value::Array(values) => {
-            for value in values {
-                collect_rojo_source_roots(value, roots);
-            }
-        }
-        Value::Object(object) => {
-            if let Some(path) = object.get("$path").and_then(Value::as_str)
-                && let Some(component) =
-                    Path::new(path)
-                        .components()
-                        .find_map(|component| match component {
-                            std::path::Component::Normal(value) => {
-                                value.to_str().map(str::to_string)
-                            }
-                            _ => None,
-                        })
-            {
-                roots.insert(component);
-            }
-            for value in object.values() {
-                collect_rojo_source_roots(value, roots);
-            }
-        }
-        _ => {}
-    }
 }
 
 fn init_files(
@@ -2248,16 +2202,12 @@ fn minimal_project_file(source_root: &Path) -> Result<Vec<u8>> {
 }
 
 pub(crate) fn ensure_project_file(root: &Path, source_root: &Path) -> Result<PathBuf> {
-    if let Some(loaded) = config::try_load_project(None, Some(root))?
-        && loaded.root == root
-    {
-        return Ok(loaded.path);
+    if let Some(path) = config::own_project_file(root)? {
+        return Ok(path);
     }
     let path = root.join(PROJECT_FILE_NAME);
-    if !path.is_file() {
-        fs::create_dir_all(root).with_context(|| format!("Failed to create {}", root.display()))?;
-        atomic_write_file(&path, &minimal_project_file(source_root)?)?;
-    }
+    fs::create_dir_all(root).with_context(|| format!("Failed to create {}", root.display()))?;
+    atomic_write_file(&path, &minimal_project_file(source_root)?)?;
     Ok(path)
 }
 
@@ -2821,13 +2771,9 @@ pub(crate) fn refresh_outdated_agent_instructions(project: Option<&Path>) -> Res
 /// `project` or the current directory belongs to.
 fn agent_files_root(project: Option<&Path>) -> Result<Option<PathBuf>> {
     let current = env::current_dir().context("Failed to locate the current directory")?;
-    let Some(loaded) = config::try_load_project(project, Some(&current))? else {
-        return Ok(None);
-    };
-    Ok(Some(
-        resolve_experience_place(&loaded.root, None)?
-            .map_or(loaded.root, |place| place.experience_root),
-    ))
+    let loaded = no_place_chosen(config::try_load_project(project, Some(&current)))?;
+    let root = loaded.map(|loaded| loaded.root);
+    Ok(find_experience_root(root.as_deref().unwrap_or(&current))?.or(root))
 }
 
 fn without_carriage_returns(bytes: &[u8]) -> Vec<u8> {
@@ -3118,16 +3064,24 @@ pub(super) fn build_once(
         .target
         .as_ref()
         .map(|target| config::ProjectTarget::Shorthand(target.clone()));
+    if !model_output && command_target.is_some() {
+        bail!("--target exports one subtree, so the output must end in .rbxm or .rbxmx");
+    }
     let build_target = command_target
         .as_ref()
-        .or(loaded.project.build_target.as_ref());
+        .or(loaded.project.build_target.as_ref())
+        .filter(|_| model_output);
     if model_output && build_target.is_none() {
         bail!(
             "Model and plugin builds require --target or project buildTarget so one subtree is exported"
         );
     }
-    if !model_output && build_target.is_some() {
-        bail!("buildTarget can only be used with .rbxm or .rbxmx output");
+    let unbuilt = config::unbuilt_sources_note(loaded)?.filter(|_| !model_output);
+    if crate::project::storage::service_directories(&source_root)?.is_empty() {
+        bail!(config::nothing_to_build(
+            &loaded.root.join(&loaded.project.source_root),
+            unbuilt
+        ));
     }
     let instances = match extension.as_str() {
         "rbxl" | "rbxlx" | "rbxm" | "rbxmx" => build_project_file(
@@ -3143,14 +3097,15 @@ pub(super) fn build_once(
     if !emit {
         return Ok(());
     }
-    crate::emit_global_output(
-        &json!({
+    crate::app::output::emit_with_warning(
+        json!({
             "ok": true,
             "output": output,
             "format": extension,
             "instances": instances,
         }),
-        &format!("Built {}", output.display()),
+        format!("Built {}", output.display()),
+        unbuilt,
     )
 }
 
@@ -3272,15 +3227,15 @@ fn run_optional_toolchains(loaded: &LoadedProject, args: &BuildArgs) -> Result<(
             manifest: PathBuf::from("wally.toml"),
             wally_path: "wally".to_string(),
             packages_dir: PathBuf::from("Packages"),
-            target_service: "ReplicatedStorage".to_string(),
-            target_name: "Packages".to_string(),
+            target_service: None,
+            target_name: None,
             realms: ["shared", "server", "dev"].map(str::to_string).to_vec(),
             server_packages_dir: PathBuf::from("ServerPackages"),
-            server_target_service: "ServerStorage".to_string(),
-            server_target_name: "ServerPackages".to_string(),
+            server_target_service: None,
+            server_target_name: None,
             dev_packages_dir: PathBuf::from("DevPackages"),
-            dev_target_service: "ReplicatedStorage".to_string(),
-            dev_target_name: "DevPackages".to_string(),
+            dev_target_service: None,
+            dev_target_name: None,
             force: false,
             skip_install: false,
             details: false,
@@ -4077,6 +4032,15 @@ mod tests {
         assert!(
             refresh_outdated_agent_instructions(Some(&root.join(PROJECT_FILE_NAME)))?.is_empty()
         );
+        fs::remove_file(root.join(PROJECT_FILE_NAME))?;
+        fs::remove_file(root.join("default.project.json"))?;
+        fs::write(root.join(EXPERIENCE_FILE), r#"{"gameId":1,"places":{}}"#)?;
+        run_init(InitArgs {
+            path: root.clone(),
+            with: Vec::new(),
+            preview: false,
+        })?;
+        assert!(!root.join(PROJECT_FILE_NAME).exists());
         let _ = fs::remove_dir_all(&root);
         Ok(())
     }

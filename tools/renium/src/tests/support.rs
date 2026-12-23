@@ -44,6 +44,16 @@ pub(crate) fn temp_dir(tag: &str) -> PathBuf {
         .unwrap_or(path)
 }
 
+/// An empty project whose stores already have their place below `instances`.
+pub(crate) fn project_dir(tag: &str) -> PathBuf {
+    let path = temp_dir(tag);
+    let project = path.join("renium.project.jsonc");
+    fs::create_dir_all(path.join("instances")).unwrap();
+    fs::write(&project, r#"{"schemaVersion":1}"#).unwrap();
+    crate::project::config::load_project(Some(&project), None).unwrap();
+    path
+}
+
 /// The generator the simulations draw from: one seed gives the same run on
 /// every machine.
 pub(crate) struct SimRng(pub(crate) u64);

@@ -193,6 +193,19 @@ fn validate_project_prints_a_line_in_text_mode_and_counts_in_json_mode() {
         escaped.contains("outside") || escaped.contains("escape"),
         "{escaped}"
     );
+    fs::write(
+        fx.path("broken/renium.project.jsonc"),
+        r#"{"schemaVersion":1}"#,
+    )
+    .unwrap();
+    let service = fx.path("broken/src/ServerScriptService");
+    fs::create_dir_all(&service).unwrap();
+    fs::write(format!("{service}/Lost.meta.json"), "{}").unwrap();
+    assert!(
+        fx.text(&["pv", "--project", &fx.path("broken")])
+            .err()
+            .ends_with("Lost.meta.json has no matching instance; set $className to create one")
+    );
     assert_eq!(
         fx.text(&["pv", "--project", &fx.path("nope.jsonc")]).err(),
         "Project file does not exist: <root>/nope.jsonc"
@@ -322,6 +335,144 @@ fn import_rojo_and_init_convert_the_stock_rojo_place_project() {
     let server = built_instance(&fx, "Server", "Source");
     assert_eq!(server["className"], json!("Script"));
     assert_eq!(server["props"], json!({"Source": "print('server')\n"}));
+}
+
+#[test]
+fn a_converted_rojo_project_builds_what_rojo_builds() {
+    let fx = empty_folder("rojo-same");
+    write_files(
+        &fx,
+        &[
+            (
+                "default.project.json",
+                r#"{"name": "p", "tree": {"$className": "DataModel",
+                    "ReplicatedStorage": {"Packages": {"$path": "Packages"}, "Absent": {"$path": {"optional": "absent"}}},
+                    "ServerScriptService": {"Server": {"$path": "src/server"}}
+                }}"#,
+            ),
+            (
+                "Packages/_Index/a_promise@1.0.0/promise/default.project.json",
+                r#"{"name": "promise", "tree": {"$path": "lib"}}"#,
+            ),
+            (
+                "Packages/_Index/a_promise@1.0.0/promise/lib/init.lua",
+                "return 'promise'\n",
+            ),
+            (
+                "Packages/_Index/a_promise@1.0.0/promise/lib/Inner.lua",
+                "return 'inner'\n",
+            ),
+            ("Packages/_Index/a_promise@1.0.0/promise/tests.lua", "\n"),
+            ("Packages/README.md", "# Packages\n"),
+            ("src/server/init.server.lua", "print('server')\n"),
+            (
+                "src/server/init.meta.json",
+                r#"{"properties": {"Disabled": true}}"#,
+            ),
+            ("src/unmapped/Left.luau", "return {}\n"),
+        ],
+    );
+    let created = fx.json(&["init", &fx.path("")]).ok();
+    let left_out = "Not built, as no service holds them: src/unmapped. Move them into a service folder such as src/ServerScriptService, or map each in the tree of renium.project.jsonc: \"tree\": { \"ServerScriptService\": { \"unmapped\": { \"$path\": \"src/unmapped\" } } }";
+    assert_eq!(created["warning"], json!(left_out));
+    let root = fx.path("");
+    let store = fx.path("instances/ServerScriptService.renium");
+    fx.text(&["ba", "-f", &store, "-n", "Extra", "-c", "Folder"])
+        .ok();
+    let project = fx.path("renium.project.jsonc");
+    assert_eq!(
+        fx.json(&["pv", "--project", &project]).ok()["warning"],
+        json!(left_out)
+    );
+    let place = fx.path("built.rbxl");
+    let built = fx.json(&["bep", "-r", &root, "-o", &place]).ok();
+    assert_eq!(built["warning"], json!(left_out));
+    let classes = ["-c", "Folder", "-c", "Script", "-c", "ModuleScript"];
+    let found = fx
+        .json(&[&["q", &place, "--all"], &classes[..]].concat())
+        .ok();
+    let mut instances = found["matches"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|found| {
+            let path = found["path"].as_array().unwrap();
+            let path = path.iter().map(|name| name.as_str().unwrap());
+            (
+                path.collect::<Vec<_>>().join("/"),
+                found["className"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect::<Vec<_>>();
+    let expected = [
+        ("ReplicatedStorage/Packages", "Folder"),
+        ("ReplicatedStorage/Packages/_Index", "Folder"),
+        (
+            "ReplicatedStorage/Packages/_Index/a_promise@1.0.0",
+            "Folder",
+        ),
+        (
+            "ReplicatedStorage/Packages/_Index/a_promise@1.0.0/promise",
+            "ModuleScript",
+        ),
+        (
+            "ReplicatedStorage/Packages/_Index/a_promise@1.0.0/promise/Inner",
+            "ModuleScript",
+        ),
+        ("ServerScriptService/Extra", "Folder"),
+        ("ServerScriptService/Server", "Script"),
+    ];
+    instances.sort();
+    assert_eq!(
+        instances,
+        expected.map(|(path, class)| (path.to_string(), class.to_string()))
+    );
+    assert_eq!(
+        built_instance(&fx, "Server", "Disabled")["props"],
+        json!({"Disabled": true})
+    );
+
+    let library = empty_folder("rojo-library");
+    write_files(
+        &library,
+        &[
+            (
+                "default.project.json",
+                r#"{"name": "lib", "tree": {"$path": "src"}}"#,
+            ),
+            ("src/init.lua", "return {}\n"),
+            ("src/B.lua", "return {}\n"),
+        ],
+    );
+    library.text(&["init", &library.path("")]).ok();
+    let project = library.path("renium.project.jsonc");
+    let model = library.path("lib.rbxm");
+    library
+        .text(&["build", "--project", &project, "-o", &model])
+        .ok();
+    let roots = library.json(&["v", &model, "--json"]).ok()["roots"].clone();
+    assert_eq!(roots[0]["name"], json!("lib"));
+    assert_eq!(roots[0]["source"], json!("return {}\n"));
+    assert_eq!(roots[0]["children"][0]["name"], json!("B"));
+    assert_eq!(
+        built_instance(&library, "B", "Source")["path"],
+        json!(["ReplicatedStorage", "lib", "B"])
+    );
+
+    let several = empty_folder("rojo-several");
+    write_files(
+        &several,
+        &[
+            ("game.project.json", r#"{"name": "game", "tree": {}}"#),
+            ("lobby.project.json", r#"{"name": "lobby", "tree": {}}"#),
+        ],
+    );
+    assert!(
+        several.text(&["init", &several.path("")]).err().ends_with(
+            "game.project.json, lobby.project.json. Choose one with `rbx ir FILE --apply`"
+        )
+    );
+    assert!(!several.exists("renium.project.jsonc"));
 }
 
 #[test]
@@ -494,10 +645,10 @@ fn sourcemap_writes_prints_filters_and_reads_the_cache() {
         .err(),
         "--cached cannot be combined with --watch"
     );
-    assert!(
+    assert_eq!(
         fx.text(&["sm", "--project-root", &fx.path("nowhere"), "--stdout"])
-            .err()
-            .starts_with("Failed to resolve project root")
+            .err(),
+        "No Renium project in <root>/nowhere; create one with `rbx init <root>/nowhere`"
     );
     let mapped = mapped_project(&fx);
     let mapped_map =

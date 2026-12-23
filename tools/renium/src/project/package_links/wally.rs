@@ -13,7 +13,11 @@ use crate::bytecode::edit::{
 use crate::bytecode::{acquire_settings_file_locks, apply_file_mutations};
 use crate::cli::SyncWallyPackagesArgs;
 use crate::editor::document::ensure_editor_source_target_in_bytecode;
-use crate::editor::paths::{build_editor_instance_paths, infer_editor_source_path_spec_in_service};
+use crate::editor::paths::{
+    build_editor_instance_paths, infer_editor_source_path_spec_in_service, infer_source_script,
+};
+use crate::editor::sync::is_lua_source_class;
+use crate::project::config;
 use crate::project::layout::apply_configured_project_layout;
 use crate::settings::bytecode::{
     SettingsBytecode, decode_settings_bytecode, encode_settings_bytecode,
@@ -21,15 +25,16 @@ use crate::settings::bytecode::{
 use crate::settings::instance as instance_api;
 use crate::settings::tree::{editor_service_root_index, settings_children_by_parent};
 use crate::system::files::{
-    absolutize_under, ensure_existing_ancestor_inside, fnv1a_hex, path_key, read_file_if_present,
-    resolve_existing_project_root, service_settings_path, validate_filesystem_instance_name,
+    absolutize_under, ensure_existing_ancestor_inside, fnv1a_hex, is_service_settings_file_name,
+    path_key, read_file_if_present, resolve_existing_project_root, service_settings_path,
+    validate_filesystem_instance_name,
 };
 use crate::system::tools::run_checked_external_tool;
 
 use super::{
     LinkLock, LinkTargetRef, LinkTargetStorage, RENIUM_DIR_GITIGNORE,
     apply_preserved_subtree_identity, collect_project_settings_files, ensure_editor_container_path,
-    ensure_settings_document, link_lock_path, link_manifest_path,
+    ensure_settings_document, link_lock_path, link_manifest_path, link_project_naming,
     link_target_document_selector_parts, link_target_file_pairs_at, link_target_ordinals,
     link_target_ref_key, link_target_segments, load_settings_documents, package_target_fingerprint,
     prepare_package_replacement, read_link_lock, read_link_manifest,
@@ -44,6 +49,18 @@ struct WallyRealm {
     service: String,
     target_name: String,
     required: bool,
+    /// The project maps the packages folder itself, so nothing is imported.
+    mapped: bool,
+}
+
+/// Where the packages of a realm go and the options that say so.
+struct WallyRealmDefaults<'a> {
+    realm: &'static str,
+    packages_dir: &'a Path,
+    service: Option<&'a str>,
+    default_service: &'static str,
+    name: Option<&'a str>,
+    default_name: &'static str,
 }
 
 fn wally_realm_target(realm: &WallyRealm) -> LinkTargetRef {
@@ -65,6 +82,18 @@ fn wally_realm_lock_key(realm: &WallyRealm, storage: &LinkTargetStorage) -> Stri
     )
 }
 
+/// The target of the last sync of a realm.
+fn recorded_wally_target<'a>(lock: &'a LinkLock, realm: &str) -> Option<(&'a str, &'a str)> {
+    lock.entries.keys().find_map(|key| {
+        key.strip_prefix("wally:")?
+            .strip_prefix(realm)?
+            .strip_prefix(':')?
+            .split_once('@')?
+            .0
+            .split_once('/')
+    })
+}
+
 fn lock_has_wally_realm(lock: &LinkLock, realm: &WallyRealm) -> bool {
     let prefix = format!(
         "wally:{}:{}/{}@",
@@ -76,6 +105,7 @@ fn lock_has_wally_realm(lock: &LinkLock, realm: &WallyRealm) -> bool {
 fn build_wally_realms(
     project_root: &Path,
     args: &SyncWallyPackagesArgs,
+    lock: &LinkLock,
 ) -> Result<Vec<WallyRealm>> {
     let wanted: HashSet<String> = args
         .realms
@@ -89,41 +119,173 @@ fn build_wally_realms(
     {
         bail!("Unknown Wally realm '{realm}'; expected shared, server, or dev");
     }
-    let mut realms = Vec::new();
-    if wanted.contains("shared") {
-        realms.push(WallyRealm {
+    let loaded = config::try_load_project(None, Some(project_root))?;
+    let defaults = [
+        WallyRealmDefaults {
             realm: "shared",
-            packages_dir: absolutize_under(project_root, &args.packages_dir),
-            service: validate_wally_target_name(&args.target_service, "target service")?,
-            target_name: validate_wally_target_name(&args.target_name, "target name")?,
-            required: true,
-        });
-    }
-    if wanted.contains("server") {
-        realms.push(WallyRealm {
+            packages_dir: &args.packages_dir,
+            service: args.target_service.as_deref(),
+            default_service: "ReplicatedStorage",
+            name: args.target_name.as_deref(),
+            default_name: "Packages",
+        },
+        WallyRealmDefaults {
             realm: "server",
-            packages_dir: absolutize_under(project_root, &args.server_packages_dir),
-            service: validate_wally_target_name(
-                &args.server_target_service,
-                "server target service",
-            )?,
-            target_name: validate_wally_target_name(
-                &args.server_target_name,
-                "server target name",
-            )?,
-            required: false,
-        });
-    }
-    if wanted.contains("dev") {
-        realms.push(WallyRealm {
+            packages_dir: &args.server_packages_dir,
+            service: args.server_target_service.as_deref(),
+            default_service: "ServerStorage",
+            name: args.server_target_name.as_deref(),
+            default_name: "ServerPackages",
+        },
+        WallyRealmDefaults {
             realm: "dev",
-            packages_dir: absolutize_under(project_root, &args.dev_packages_dir),
-            service: validate_wally_target_name(&args.dev_target_service, "dev target service")?,
-            target_name: validate_wally_target_name(&args.dev_target_name, "dev target name")?,
-            required: false,
+            packages_dir: &args.dev_packages_dir,
+            service: args.dev_target_service.as_deref(),
+            default_service: "ReplicatedStorage",
+            name: args.dev_target_name.as_deref(),
+            default_name: "DevPackages",
+        },
+    ];
+    let mut realms = Vec::new();
+    for defaults in defaults {
+        let realm = defaults.realm;
+        if !wanted.contains(realm) {
+            continue;
+        }
+        let packages_dir = absolutize_under(project_root, defaults.packages_dir);
+        let mapped = match &loaded {
+            Some(loaded) if defaults.service.is_none() && defaults.name.is_none() => {
+                config::project_source_to_staged_relatives(loaded, &packages_dir)?.pop()
+            }
+            _ => None,
+        };
+        let mapped = mapped
+            .map(|path| path.to_string_lossy().replace(['\\', '/'], "."))
+            .as_deref()
+            .and_then(|path| path.split_once('.'))
+            .map(|(service, name)| (service.to_string(), name.to_string()));
+        let (recorded_service, recorded_name) = recorded_wally_target(lock, realm)
+            .unwrap_or((defaults.default_service, defaults.default_name));
+        let is_mapped = mapped.is_some();
+        let (service, target_name) = match mapped {
+            Some(target) => target,
+            None => (
+                validate_wally_target_name(
+                    defaults.service.unwrap_or(recorded_service),
+                    "target service",
+                )?,
+                validate_wally_target_name(defaults.name.unwrap_or(recorded_name), "target name")?,
+            ),
+        };
+        realms.push(WallyRealm {
+            realm,
+            packages_dir,
+            service,
+            target_name,
+            required: realm == "shared",
+            mapped: is_mapped,
         });
     }
     Ok(realms)
+}
+
+/// What stands in a packages folder that Wally did not put there.
+fn entries_beside_packages(
+    folder: &Path,
+    naming: &config::ProjectScriptNaming,
+) -> Result<Vec<String>> {
+    let mut own = Vec::new();
+    if !folder.is_dir() {
+        return Ok(own);
+    }
+    for entry in fs::read_dir(folder)? {
+        let entry = entry?;
+        let file_name = entry.file_name().to_string_lossy().into_owned();
+        if file_name == "_Index"
+            || file_name.starts_with('.')
+            || is_service_settings_file_name(&file_name)
+        {
+            continue;
+        }
+        let script = infer_source_script(&file_name, naming);
+        if script.is_some() && fs::read_to_string(entry.path())?.contains("_Index[") {
+            continue;
+        }
+        own.push(script.and_then(|(_, name, _)| name).unwrap_or(file_name));
+    }
+    own.sort();
+    Ok(own)
+}
+
+/// Stops an import that would replace instances Wally did not put there.
+fn refuse_to_replace_own_instances(
+    document: &SettingsBytecode,
+    realm: &WallyRealm,
+    storage: &LinkTargetStorage,
+) -> Result<()> {
+    let mut own = entries_beside_packages(&storage.target_path, &storage.naming)?;
+    let target = wally_realm_target(realm);
+    let (service, segments, ordinals) = link_target_document_selector_parts(
+        &target.service,
+        &link_target_segments(&target),
+        &link_target_ordinals(&target),
+        storage,
+        document,
+    )?;
+    if let Some(index) =
+        resolve_editor_instance_by_path_ordinals(document, &service, &segments, &ordinals)
+    {
+        own.extend(
+            settings_children_by_parent(document)[index]
+                .iter()
+                .map(|child| &document.instances[*child])
+                .filter(|child| child.name != "_Index" && !is_lua_source_class(&child.class_name))
+                .map(|child| child.name.clone()),
+        );
+    }
+    own.sort();
+    own.dedup();
+    if own.is_empty() {
+        return Ok(());
+    }
+    let option = match realm.realm {
+        "shared" => "--target-name",
+        "server" => "--server-target-name",
+        _ => "--dev-target-name",
+    };
+    bail!(
+        "{0}.{1} holds instances Wally did not put there: {2}. Import the packages under another name with `rbx wally {option} Wally{1}`, or move these elsewhere first",
+        realm.service,
+        realm.target_name,
+        shown_names(&own),
+    )
+}
+
+fn shown_names(names: &[String]) -> String {
+    const SHOWN: usize = 10;
+    let more = names.len().saturating_sub(SHOWN);
+    let shown = names[..names.len() - more].join(", ");
+    if more == 0 {
+        shown
+    } else {
+        format!("{shown} and {more} more")
+    }
+}
+
+/// `wally install` empties a packages folder before it fills it.
+fn refuse_to_empty_mapped_folder(
+    realm: &WallyRealm,
+    naming: &config::ProjectScriptNaming,
+) -> Result<()> {
+    let own = entries_beside_packages(&realm.packages_dir, naming)?;
+    if own.is_empty() {
+        return Ok(());
+    }
+    bail!(
+        "{} holds files Wally did not put there: {}. `wally install` empties that folder, so move them out of it first",
+        realm.packages_dir.display(),
+        shown_names(&own),
+    )
 }
 
 fn validate_wally_target_overlaps(project_root: &Path, realms: &[WallyRealm]) -> Result<()> {
@@ -217,6 +379,7 @@ fn import_wally_realm(
     remove_only: bool,
     external_references: &HashSet<String>,
 ) -> Result<WallyRealmOutcome> {
+    refuse_to_replace_own_instances(document, realm, storage)?;
     let target = wally_realm_target(realm);
     let segments = link_target_segments(&target);
     let (service, target_segments, target_ordinals) = link_target_document_selector_parts(
@@ -624,6 +787,20 @@ fn initial_wally_realm_freshness(
     Ok((true, freshness))
 }
 
+fn mapped_realm_lock_key(realm: &WallyRealm) -> String {
+    format!(
+        "wally:{}:{}/{}@mapped",
+        realm.realm, realm.service, realm.target_name
+    )
+}
+
+fn record_wally_realm(lock: &mut LinkLock, realm: &WallyRealm, key: String, inputs: &str) {
+    let prefix = format!("wally:{}:", realm.realm);
+    lock.entries
+        .retain(|other, _| *other == key || !other.starts_with(&prefix));
+    lock.entries.entry(key).or_default().resolved_ref = Some(inputs.to_string());
+}
+
 fn run_wally_install(
     skip_install: bool,
     all_realms_fresh: bool,
@@ -718,8 +895,10 @@ impl WallySyncReport {
                     "targetName": realm.get("targetName"),
                     "skipped": realm.get("skipped"),
                 });
-                if let Some(removed) = realm.get("removed") {
-                    compact["removed"] = removed.clone();
+                for key in ["removed", "mapped"] {
+                    if let Some(value) = realm.get(key) {
+                        compact[key] = value.clone();
+                    }
                 }
                 compact
             })
@@ -754,6 +933,34 @@ impl WallySyncReport {
     }
 }
 
+/// Stops a sync before the install when a folder or instance it would replace
+/// holds something Wally did not put there.
+fn refuse_to_lose_own_instances(
+    mapped: &[WallyRealm],
+    realms: &[WallyRealm],
+    storages: &HashMap<&'static str, LinkTargetStorage>,
+    documents: &HashMap<PathBuf, SettingsBytecode>,
+    naming: &config::ProjectScriptNaming,
+) -> Result<()> {
+    for realm in mapped {
+        refuse_to_empty_mapped_folder(realm, naming)?;
+    }
+    for realm in realms
+        .iter()
+        .filter(|realm| realm.required || realm.packages_dir.is_dir())
+    {
+        if let Some(storage) = storages.get(realm.realm)
+            && let Some(document) = storage
+                .settings_file
+                .as_ref()
+                .and_then(|file| documents.get(file))
+        {
+            refuse_to_replace_own_instances(document, realm, storage)?;
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn sync_wally_packages_result(mut args: SyncWallyPackagesArgs) -> Result<Value> {
     apply_configured_project_layout(&mut args.project.project_root, &mut args.project.src_root)?;
     let project_root = resolve_existing_project_root(&args.project.project_root)?;
@@ -766,12 +973,13 @@ pub(crate) fn sync_wally_packages_result(mut args: SyncWallyPackagesArgs) -> Res
         );
     }
 
-    let realms = build_wally_realms(&project_root, &args)?;
+    let initial_lock = read_link_lock(&project_root)?;
+    let realms = build_wally_realms(&project_root, &args, &initial_lock)?;
     if realms.is_empty() {
         bail!("No Wally realms selected. Use --realms shared,server,dev.");
     }
     validate_wally_target_overlaps(&project_root, &realms)?;
-    let initial_lock = read_link_lock(&project_root)?;
+    let (mapped, realms): (Vec<_>, Vec<_>) = realms.into_iter().partition(|realm| realm.mapped);
     let realm_storages =
         resolve_wally_realm_storages(&project_root, &src_root, &realms, &initial_lock)?;
     let settings_files = collect_project_settings_files(
@@ -798,6 +1006,9 @@ pub(crate) fn sync_wally_packages_result(mut args: SyncWallyPackagesArgs) -> Res
         }
     }
 
+    let naming = link_project_naming(&project_root)?;
+    refuse_to_lose_own_instances(&mapped, &realms, &realm_storages, &documents, &naming)?;
+
     let initial_lock_hash = wally_inputs_hash(&project_root, &manifest)?;
     let (all_realms_fresh, initial_realm_fresh) = initial_wally_realm_freshness(
         args.force,
@@ -807,9 +1018,20 @@ pub(crate) fn sync_wally_packages_result(mut args: SyncWallyPackagesArgs) -> Res
         &initial_lock,
         &initial_lock_hash,
     )?;
+    let mapped_is_fresh = |realm: &WallyRealm, hash: &str| {
+        !args.force
+            && realm.packages_dir.is_dir()
+            && initial_lock
+                .entries
+                .get(&mapped_realm_lock_key(realm))
+                .is_some_and(|entry| entry.resolved_ref.as_deref() == Some(hash))
+    };
     let wally_result = run_wally_install(
         args.skip_install,
-        all_realms_fresh,
+        all_realms_fresh
+            && mapped
+                .iter()
+                .all(|realm| mapped_is_fresh(realm, &initial_lock_hash)),
         &args.wally_path,
         &project_root,
     )?;
@@ -828,6 +1050,22 @@ pub(crate) fn sync_wally_packages_result(mut args: SyncWallyPackagesArgs) -> Res
     let mut applied = 0usize;
     let mut skipped = 0usize;
 
+    for realm in &mapped {
+        let fresh = mapped_is_fresh(realm, &lock_hash);
+        if fresh {
+            skipped += 1;
+        } else {
+            applied += 1;
+            record_wally_realm(&mut lock, realm, mapped_realm_lock_key(realm), &lock_hash);
+        }
+        realm_results.push(json!({
+            "realm": realm.realm,
+            "service": realm.service,
+            "targetName": realm.target_name,
+            "mapped": realm.packages_dir,
+            "skipped": fresh,
+        }));
+    }
     for realm in &realms {
         let storage = realm_storages.get(realm.realm);
         let lock_key = storage.map_or_else(
@@ -978,7 +1216,7 @@ pub(crate) fn sync_wally_packages_result(mut args: SyncWallyPackagesArgs) -> Res
         }
         transaction_writes.extend(outcome.writes);
         transaction_removals.extend(outcome.removals);
-        lock.entries.entry(lock_key).or_default().resolved_ref = Some(lock_hash.clone());
+        record_wally_realm(&mut lock, realm, lock_key, &lock_hash);
         realm_results.push(json!({
             "realm": realm.realm,
             "service": outcome.service,
@@ -993,6 +1231,7 @@ pub(crate) fn sync_wally_packages_result(mut args: SyncWallyPackagesArgs) -> Res
     }
 
     if applied > 0 {
+        documents.retain(|file, document| file.is_file() || document.instances.len() > 1);
         commit_wally_changes(
             &project_root,
             &src_root,
@@ -1052,9 +1291,11 @@ mod tests {
             service: "ReplicatedStorage".into(),
             target_name: "Packages".into(),
             required: true,
+            mapped: false,
         };
         fs::create_dir_all(&realm.packages_dir).unwrap();
-        fs::write(realm.packages_dir.join("Lib.luau"), "return 1").unwrap();
+        let linked = r#"return require(script.Parent._Index["a_lib@1.0.0"]["lib"])"#;
+        fs::write(realm.packages_dir.join("Lib.luau"), linked).unwrap();
         let storage =
             resolve_link_target_storage(&root, &src, &wally_realm_target(&realm), true, true)
                 .unwrap();
@@ -1066,7 +1307,7 @@ mod tests {
         let mirror = service_dir.join("Packages/Lib.luau");
         fs::write(&mirror, "return 2").unwrap();
         assert!(!wally_realm_is_fresh(&document, &realm, &storage).unwrap());
-        fs::write(&mirror, "return 1").unwrap();
+        fs::write(&mirror, linked).unwrap();
         document
             .instances
             .iter_mut()
@@ -1075,6 +1316,85 @@ mod tests {
             .attributes
             .insert("Authored".into(), json!(false));
         assert!(!wally_realm_is_fresh(&document, &realm, &storage).unwrap());
+
+        let package = realm.packages_dir.join("_Index/a_lib@1.0.0/lib");
+        fs::create_dir_all(package.join("src")).unwrap();
+        fs::write(
+            package.join("default.project.json"),
+            r#"{"name": "lib", "tree": {"$path": "src"}}"#,
+        )
+        .unwrap();
+        fs::write(package.join("src/init.lua"), "return 3").unwrap();
+        fs::write(package.join("runTests.server.lua"), "").unwrap();
+        fs::write(&mirror, linked.replace("1.0.0", "0.9.0")).unwrap();
+        fs::write(service_dir.join("Packages/Own.luau"), "return 4").unwrap();
+        let import = |document: &mut SettingsBytecode| {
+            import_wally_realm(document, &realm, &storage, false, &HashSet::new())
+        };
+        let refused = import(&mut document.clone()).err().unwrap().to_string();
+        assert!(
+            refused.starts_with(
+                "ReplicatedStorage.Packages holds instances Wally did not put there: Own. Import the packages under another name with `rbx wally --target-name WallyPackages`"
+            ),
+            "{refused}"
+        );
+        fs::remove_file(service_dir.join("Packages/Own.luau")).unwrap();
+        let outcome = import(&mut document).unwrap();
+        let writes = outcome.writes.into_keys().collect::<Vec<_>>();
+        assert_eq!(
+            writes,
+            [
+                service_dir.join("Packages/Lib.luau"),
+                service_dir.join("Packages/_Index/a_lib@1.0.0/lib/init.lua"),
+            ]
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_wally_target_is_the_one_named_mapped_or_synced_last() {
+        let root = temp_dir("wally-target");
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(
+            root.join("renium.project.jsonc"),
+            r#"{"schemaVersion":1,"tree":{"ServerScriptService":{"Server":{"Packages":{"$path":"ServerPackages"}}}}}"#,
+        )
+        .unwrap();
+        let mut lock = LinkLock::default();
+        lock.entries
+            .entry("wally:shared:ReplicatedStorage/WallyPackages@sourceRoot:x".into())
+            .or_default();
+        let targets = |options: &[&str]| {
+            let line = [&["rbx", "wally"], options].concat();
+            let Ok(crate::cli::Cli {
+                command: crate::cli::Commands::SyncWallyPackages(args),
+                ..
+            }) = <crate::cli::Cli as clap::Parser>::try_parse_from(line)
+            else {
+                panic!("{options:?} is not a wally command");
+            };
+            build_wally_realms(&root, &args, &lock)
+                .unwrap()
+                .into_iter()
+                .map(|realm| format!("{}.{} {}", realm.service, realm.target_name, realm.mapped))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            targets(&[]),
+            [
+                "ReplicatedStorage.WallyPackages false",
+                "ServerScriptService.Server.Packages true",
+                "ReplicatedStorage.DevPackages false",
+            ]
+        );
+        assert_eq!(
+            targets(&["--target-name", "Libs", "--server-target-name", "Libs"]),
+            [
+                "ReplicatedStorage.Libs false",
+                "ServerStorage.Libs false",
+                "ReplicatedStorage.DevPackages false",
+            ]
+        );
         fs::remove_dir_all(root).unwrap();
     }
 }

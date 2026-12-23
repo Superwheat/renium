@@ -397,6 +397,26 @@ pub(crate) fn project_link_inputs(project_root: &Path) -> Vec<PathBuf> {
     paths
 }
 
+/// Local links whose source is named by a path that leaves the project.
+pub(crate) fn links_leaving_project(project_root: &Path) -> Result<Vec<(String, String)>> {
+    let manifest = read_link_manifest(&link_manifest_path(
+        project_root,
+        Path::new("renium-link.json"),
+    ))?;
+    Ok(manifest
+        .links
+        .into_iter()
+        .filter_map(|link| match link.source {
+            LinkSource::Local { path }
+                if Path::new(&path).components().next() == Some(Component::ParentDir) =>
+            {
+                Some((link.id, path))
+            }
+            _ => None,
+        })
+        .collect())
+}
+
 pub(crate) fn local_project_package_paths(project_root: &Path) -> Result<Vec<PathBuf>> {
     let manifest = read_link_manifest(&link_manifest_path(
         project_root,
@@ -1257,16 +1277,75 @@ fn link_target_file_pairs_at(
         }]);
     }
 
-    let target_root = target_path.to_path_buf();
     let mut pairs = Vec::new();
-    let mut mirror_sources = HashMap::<String, PathBuf>::new();
-    for entry in WalkDir::new(source_root) {
-        let entry = entry
-            .with_context(|| format!("Failed to read link source {}", source_root.display()))?;
-        if !entry.file_type().is_file() {
+    collect_link_files(
+        source_root,
+        target_path,
+        naming,
+        &HashSet::new(),
+        &mut pairs,
+    )?;
+    let mut mirror_sources = HashMap::<String, &Path>::new();
+    for pair in &pairs {
+        ensure_existing_ancestor_inside(containment_root, &pair.mirror, "link target file")?;
+        if let Some(previous) = mirror_sources.insert(path_key(&pair.mirror), &pair.canonical) {
+            bail!(
+                "Link source files {} and {} both map to {}",
+                previous.display(),
+                pair.canonical.display(),
+                pair.mirror.display()
+            );
+        }
+    }
+    if pairs.is_empty() {
+        bail!(
+            "Link source directory contains no scripts recognized by this project's script naming: {}",
+            source_root.display()
+        );
+    }
+    Ok(pairs)
+}
+
+/// The scripts of a folder and where each goes below `target`. A folder inside
+/// it with its own default.project.json is the instance that project describes.
+fn collect_link_files(
+    source: &Path,
+    target: &Path,
+    naming: &config::ProjectScriptNaming,
+    mapped_elsewhere: &HashSet<String>,
+    pairs: &mut Vec<LinkFilePair>,
+) -> Result<()> {
+    let mut entries = WalkDir::new(source).into_iter();
+    while let Some(entry) = entries.next() {
+        let entry =
+            entry.with_context(|| format!("Failed to read link source {}", source.display()))?;
+        let path = entry.path();
+        let beside = path
+            .strip_prefix(source)
+            .ok()
+            .and_then(Path::parent)
+            .map_or_else(|| target.to_path_buf(), |parent| target.join(parent));
+        if entry.depth() > 0 && mapped_elsewhere.contains(&path_key(path)) {
+            if entry.file_type().is_dir() {
+                entries.skip_current_dir();
+            }
             continue;
         }
-        let path = entry.path();
+        if entry.file_type().is_dir() {
+            let project = path.join("default.project.json");
+            if entry.depth() > 0 && project.is_file() {
+                entries.skip_current_dir();
+                let project = config::load_nested_project(&project)?;
+                let folder = beside.join(config::nested_project_name(&project));
+                let sources = config::project_target_source_mappings(&project, true)?;
+                let mapped = sources.iter().map(|part| path_key(&part.source)).collect();
+                for part in sources.iter().filter(|part| part.source.exists()) {
+                    let target = folder.join(part.target.iter().collect::<PathBuf>());
+                    collect_link_files(&part.source, &target, naming, &mapped, pairs)?;
+                }
+            }
+            continue;
+        }
         let file_name = path
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
@@ -1280,38 +1359,15 @@ fn link_target_file_pairs_at(
         else {
             continue;
         };
-        let renium_name =
-            leaf_name.map_or(init_name, |leaf_name| format!("{leaf_name}{leaf_suffix}"));
-        let relative = path.strip_prefix(source_root).unwrap_or(path);
-        let mut mirror = target_root.clone();
-        if let Some(parent) = relative.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            mirror.push(parent);
-        }
-        mirror.push(renium_name);
-        ensure_existing_ancestor_inside(containment_root, &mirror, "link target file")?;
-        let mirror_key = path_key(&mirror);
-        if let Some(previous) = mirror_sources.insert(mirror_key, path.to_path_buf()) {
-            bail!(
-                "Link source files {} and {} both map to {}",
-                previous.display(),
-                path.display(),
-                mirror.display()
-            );
-        }
+        let renium_name = leaf_name
+            .filter(|_| entry.depth() > 0)
+            .map_or(init_name, |leaf_name| format!("{leaf_name}{leaf_suffix}"));
         pairs.push(LinkFilePair {
-            mirror,
+            mirror: beside.join(renium_name),
             canonical: path.to_path_buf(),
         });
     }
-    if pairs.is_empty() {
-        bail!(
-            "Link source directory contains no scripts recognized by this project's script naming: {}",
-            source_root.display()
-        );
-    }
-    Ok(pairs)
+    Ok(())
 }
 
 fn link_script_file_names(

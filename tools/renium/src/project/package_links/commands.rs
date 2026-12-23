@@ -25,7 +25,7 @@ use crate::editor::paths::{
     infer_editor_source_path_spec_in_service,
 };
 use crate::editor::sync::is_lua_source_class;
-use crate::project::experience::AmbiguousExperiencePlace;
+use crate::project::experience::no_place_chosen;
 use crate::project::layout::apply_configured_project_layout;
 use crate::rbx::encode::{bytecode_export_script_source, settings_root_indices};
 use crate::settings::EXTERNAL_SOURCE_MARKER;
@@ -1227,10 +1227,7 @@ fn load_place_or_experience(
     if experience {
         return Ok(None);
     }
-    match load_link_project(args, manifest) {
-        Err(error) if error.downcast_ref::<AmbiguousExperiencePlace>().is_some() => Ok(None),
-        loaded => loaded.map(Some),
-    }
+    no_place_chosen(load_link_project(args, manifest).map(Some))
 }
 
 pub(crate) fn link_apply(mut args: LinkApplyArgs) -> Result<()> {

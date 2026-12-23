@@ -14,6 +14,7 @@ use anyhow::{Context, Result, bail};
 use crate::bytecode::acquire_settings_file_locks;
 use crate::system::files::{
     SERVICE_SETTINGS_FILE_NAME, absolutize_for_daemon, create_unique_directory, path_key,
+    service_settings_path,
 };
 
 use super::config::LoadedProject;
@@ -358,8 +359,10 @@ pub(crate) fn forget(root: &Path) {
     }
 }
 
-pub(crate) fn copy_stores_to_stage(source: &Path, destination: &Path) -> Result<()> {
-    if let Some(instances) = instances_root(source) {
+/// Copies the stores of a source root, or the one of a folder that is mapped
+/// to an instance, even where that folder is the source root.
+pub(crate) fn copy_stores_to_stage(source: &Path, destination: &Path, mapped: bool) -> Result<()> {
+    if let Some(instances) = instances_root(source).filter(|_| !mapped) {
         for service in service_directories(source)? {
             let Some(settings) = settings_path(&service).filter(|path| path.is_file()) else {
                 continue;
@@ -382,13 +385,22 @@ pub(crate) fn copy_stores_to_stage(source: &Path, destination: &Path) -> Result<
     Ok(())
 }
 
+/// Whether a folder of the source root stands for a service.
+pub(crate) fn holds_service(folder: &Path) -> bool {
+    folder
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(crate::rbx::model::is_service_class)
+        || service_settings_path(folder).is_file()
+}
+
 /// Include services with instance data but no script directory (also after clone).
 pub(crate) fn service_directories(source: &Path) -> Result<Vec<PathBuf>> {
     let mut services = BTreeMap::new();
     if source.is_dir() {
         for entry in fs::read_dir(source)? {
             let entry = entry?;
-            if entry.file_type()?.is_dir() {
+            if entry.file_type()?.is_dir() && holds_service(&entry.path()) {
                 services.insert(entry.file_name(), entry.path());
             }
         }

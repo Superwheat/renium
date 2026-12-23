@@ -3,6 +3,7 @@ use std::num::{NonZeroU64, NonZeroUsize};
 use std::path::PathBuf;
 use std::sync::{LazyLock, Mutex, MutexGuard};
 
+use clap::builder::{PathBufValueParser, TypedValueParser};
 use clap::{ArgAction, Args, CommandFactory, Parser, Subcommand};
 use serde::Deserialize;
 
@@ -51,6 +52,57 @@ const SERVICE_ARGUMENTS: &[&str] = &[
     "query_or_service",
     "target_service",
 ];
+
+/// The commands as a leading `-r DIR` reads them: the files a person names stay
+/// those of the folder the command is typed in, which it leaves for DIR.
+pub(crate) fn commands_entering_a_project() -> clap::Command {
+    const FILES: [&str; 20] = [
+        "against",
+        "base",
+        "batch",
+        "body_file",
+        "bundle",
+        "destination",
+        "failure_shot",
+        "file",
+        "image",
+        "input",
+        "model",
+        "ops_file",
+        "other",
+        "ours",
+        "out",
+        "output",
+        "png",
+        "shot",
+        "source_file",
+        "theirs",
+    ];
+    fn typed(path: PathBuf) -> PathBuf {
+        let names_no_file = path.to_str().is_some_and(|text| {
+            text == "studio" || (text.chars()).all(|c| c.is_ascii_digit() || matches!(c, ':' | '-'))
+        });
+        if names_no_file {
+            path
+        } else {
+            crate::system::files::place_file_path(&path)
+        }
+    }
+    fn entering(command: clap::Command) -> clap::Command {
+        command
+            .mut_args(|arg| {
+                if arg.get_value_hint() == clap::ValueHint::AnyPath
+                    && FILES.contains(&arg.get_id().as_str())
+                {
+                    arg.value_parser(PathBufValueParser::new().map(typed))
+                } else {
+                    arg
+                }
+            })
+            .mut_subcommands(entering)
+    }
+    entering(command())
+}
 
 pub(crate) fn command() -> clap::Command {
     let mut command = Cli::command().mut_subcommands(|cmd| {
@@ -4469,17 +4521,15 @@ pub(super) struct SyncWallyPackagesArgs {
     )]
     pub(super) packages_dir: PathBuf,
     #[arg(
-        help = "Service for shared packages",
-        long,
-        default_value = "ReplicatedStorage"
+        help = "Service for shared packages [default: the one of the last sync, else ReplicatedStorage]",
+        long
     )]
-    pub(super) target_service: String,
+    pub(super) target_service: Option<String>,
     #[arg(
-        help = "Instance name for shared packages",
-        long,
-        default_value = "Packages"
+        help = "Instance name for shared packages [default: the one of the last sync, else Packages]",
+        long
     )]
-    pub(super) target_name: String,
+    pub(super) target_name: Option<String>,
     #[arg(
         help = "Realms to import (comma-separated or repeated): shared, server, dev. Server/dev are imported only when their package directory exists",
         long,
@@ -4496,17 +4546,15 @@ pub(super) struct SyncWallyPackagesArgs {
     )]
     pub(super) server_packages_dir: PathBuf,
     #[arg(
-        help = "Service for server packages",
-        long,
-        default_value = "ServerStorage"
+        help = "Service for server packages [default: the one of the last sync, else ServerStorage]",
+        long
     )]
-    pub(super) server_target_service: String,
+    pub(super) server_target_service: Option<String>,
     #[arg(
-        help = "Instance name for server packages",
-        long,
-        default_value = "ServerPackages"
+        help = "Instance name for server packages [default: the one of the last sync, else ServerPackages]",
+        long
     )]
-    pub(super) server_target_name: String,
+    pub(super) server_target_name: Option<String>,
     #[arg(
         help = "DevPackages directory",
         long,
@@ -4515,17 +4563,15 @@ pub(super) struct SyncWallyPackagesArgs {
     )]
     pub(super) dev_packages_dir: PathBuf,
     #[arg(
-        help = "Service for dev packages",
-        long,
-        default_value = "ReplicatedStorage"
+        help = "Service for dev packages [default: the one of the last sync, else ReplicatedStorage]",
+        long
     )]
-    pub(super) dev_target_service: String,
+    pub(super) dev_target_service: Option<String>,
     #[arg(
-        help = "Instance name for dev packages",
-        long,
-        default_value = "DevPackages"
+        help = "Instance name for dev packages [default: the one of the last sync, else DevPackages]",
+        long
     )]
-    pub(super) dev_target_name: String,
+    pub(super) dev_target_name: Option<String>,
     #[arg(
         help = "Re-import even when wally.lock is unchanged since the last sync",
         long

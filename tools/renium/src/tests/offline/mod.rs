@@ -5,7 +5,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use clap::Parser;
+use clap::{CommandFactory, FromArgMatches, Parser};
 use serde_json::{Map, Value, json};
 
 use crate::app::output::{CaptureMode, capture_output};
@@ -350,8 +350,11 @@ impl Fixture {
 /// Runs one CLI invocation (`args` without the program name) through clap
 /// and the command dispatcher, with paths under `root` printed as `<root>`.
 pub(super) fn run_at(root: &Path, mode: CaptureMode, args: &[&str]) -> Outcome {
-    let cli = match Cli::try_parse_from(std::iter::once("rbx").chain(args.iter().copied())) {
-        Ok(cli) => cli,
+    let parsed = Cli::command()
+        .try_get_matches_from(std::iter::once("rbx").chain(args.iter().copied()))
+        .and_then(|matches| Ok((Cli::from_arg_matches(&matches)?, matches)));
+    let (cli, matches) = match parsed {
+        Ok(parsed) => parsed,
         Err(error) => {
             return Outcome {
                 value: Value::Null,
@@ -361,6 +364,8 @@ pub(super) fn run_at(root: &Path, mode: CaptureMode, args: &[&str]) -> Outcome {
         }
     };
     let _running = crate::app::context::run_as(args[0]);
+    let _named_root =
+        crate::cli::config::named_root(&matches).map(crate::app::context::name_root_for_thread);
     captured(
         root,
         capture_output(mode, || {

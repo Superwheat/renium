@@ -318,7 +318,10 @@ pub(super) const COMMAND_EXAMPLES: &[(&str, &str)] = &[
     ("sm", "Examples:\n  rbx sm -o sourcemap.json"),
     ("vci", "Examples:\n  rbx vci"),
     ("vct", "Examples:\n  rbx vct instances/Workspace.renium"),
-    ("v", "Examples:\n  rbx v model.rbxm --json"),
+    (
+        "v",
+        "Examples:\n  rbx v Place.rbxl\n  rbx v Place.rbxl Workspace.Map\n  rbx v model.rbxm --json",
+    ),
     (
         "vcm",
         "Examples:\n  rbx vcm base.renium ours.renium theirs.renium --output merged.renium",

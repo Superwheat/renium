@@ -5,10 +5,10 @@ See [data](data.md) for the main workflow.
 ## Inspect files without importing
 
 ```powershell
+rbx v Place.rbxl
+rbx v Place.rbxl Workspace.Map
 rbx v model.rbxm --json
-rbx v model.rbxmx --json
-rbx v Place.rbxl --json
-rbx v Place.rbxlx --json
+rbx v Place.rbxl Workspace.Map --json
 rbx q Place.rbxl -n Door -n Gate -c Model
 rbx q Place.rbxl --source "reward granted"
 rbx q Place.rbxl -c Workspace --props StreamingEnabled
@@ -20,7 +20,7 @@ rbx cmp HEAD
 rbx cmp live.rbxl build.rbxl --class MeshPart --props PhysicalConfigData,CollisionFidelity
 ```
 
-`v` accepts `.rbxl`/`.rbxlx` places, `.rbxm`/`.rbxmx` models and `.renium` stores; `--json` includes source, properties, attributes and references. It inspects one file; it does not compare two states. For a few saved values, use `q ... --props NAME,NAME` instead of a whole `v --json` dump.
+`v` accepts `.rbxl`/`.rbxlx` places, `.rbxm`/`.rbxmx` models and `.renium` stores. A file or path of more than 200 instances gives an outline with counts; add a path to see one part, or `--all`. `--json` prints everything asked for, source, properties, attributes and references included. It inspects one file; it does not compare two states. For a few saved values, use `q ... --props NAME,NAME` instead of a whole `v --json` dump.
 Repeated `-n`, `-c` or `-s` match any of their values in one decode of the file (the file is read on every call). `q` prints `matches` as `{path, className, props}` with a dotted path (`Workspace.Map.Pad[3]`); read it, don't re-parse it.
 Use `v STORE.renium --json` to distinguish stored overrides from materialized defaults.
 `cmp A` compares A with the project files, `cmp A B` two sides. A side is a place or model file (`rbxl`, `rbxlx`, `rbxm`, `rbxmx`), a project folder, a Git revision of this project (`HEAD`, `main~2`) or `studio`, the open place as it is now; nothing changes on either side. One call says everything that differs: the changed lines of each script (`-` is A, `+` is B or the project), the whole text of a script only one side has, `Lighting: TimeOfDay 03:00:00 -> 14:00:00`, what moved together and by how much, a renamed or moved instance as `was OLD.PATH`, and a model only one side has with what is inside. Three or more instances with the same change share a line, and same-named siblings carry the number `--path` takes: `Part[3]`. Nothing has to be read again to answer "what changed".

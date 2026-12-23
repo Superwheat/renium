@@ -7,7 +7,7 @@ use crate::automation::StudioReopenTarget;
 use crate::project::config::try_resolve_project_path;
 use crate::project::experience::resolve_experience_place;
 use crate::studio::bridge::BridgeInfoPayload;
-use crate::system::files::place_file_path;
+use crate::system::files::{path_extension_is, place_file_path};
 
 pub(crate) fn set_place_filter(value: Option<String>) {
     context::set_place_selector(value);
@@ -24,8 +24,7 @@ pub(crate) fn place_filter() -> Option<String> {
 /// ids stay as written.
 pub(crate) fn resolved_place_selector(selector: &str) -> String {
     let trimmed = selector.trim();
-    let lower = trimmed.to_ascii_lowercase();
-    if !(lower.ends_with(".rbxl") || lower.ends_with(".rbxlx")) || !trimmed.contains(['/', '\\']) {
+    if !names_place_file(trimmed) || !trimmed.contains(['/', '\\']) {
         return selector.to_string();
     }
     place_file_path(Path::new(trimmed))
@@ -70,10 +69,9 @@ fn own_place_names(project: Option<&Path>) -> Vec<String> {
     };
     let root = file.parent().unwrap_or(Path::new("."));
     let files = std::fs::read_dir(root).into_iter().flatten().flatten();
-    let files = files.map(|entry| entry.path()).filter(|path| {
-        let extension = path.extension().and_then(|extension| extension.to_str());
-        extension.is_some_and(|extension| matches!(extension, "rbxl" | "rbxlx"))
-    });
+    let files = files
+        .map(|entry| entry.path())
+        .filter(|path| path_extension_is(path, &["rbxl", "rbxlx"]));
     let opened = crate::automation::studio_target_for_root(root).and_then(|target| target.file);
     files
         .chain(opened)
@@ -99,6 +97,10 @@ fn open_place_names() -> Vec<String> {
     Vec::new()
 }
 
+pub(crate) fn names_place_file(selector: &str) -> bool {
+    path_extension_is(Path::new(selector.trim()), &["rbxl", "rbxlx"])
+}
+
 /// The place file the selector names, when it names one that exists: what
 /// `rbx so` opens when it is given no file.
 pub(crate) fn pinned_place_file() -> Option<PathBuf> {
@@ -106,8 +108,7 @@ pub(crate) fn pinned_place_file() -> Option<PathBuf> {
 }
 
 fn named_place_file(selector: &str) -> Option<PathBuf> {
-    let lower = selector.trim().to_ascii_lowercase();
-    if !(lower.ends_with(".rbxl") || lower.ends_with(".rbxlx")) {
+    if !names_place_file(selector) {
         return None;
     }
     Some(place_file_path(Path::new(selector.trim()))).filter(|file| file.is_file())
@@ -152,7 +153,7 @@ fn name_matches(name: &str, selector: &str) -> bool {
         .replace('\\', "/")
         .to_ascii_lowercase();
     let wanted = selector.trim().replace('\\', "/").to_ascii_lowercase();
-    if wanted.ends_with(".rbxl") || wanted.ends_with(".rbxlx") {
+    if names_place_file(&wanted) {
         return if wanted.contains('/') {
             name == wanted
         } else {

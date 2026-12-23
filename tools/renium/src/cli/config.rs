@@ -28,9 +28,9 @@ pub(crate) fn apply_merged(cli: &mut Cli, matches: &clap::ArgMatches) -> Result<
         Some(project) if project.is_dir() => project.to_path_buf(),
         Some(project) => match project.parent() {
             Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
-            _ => std::env::current_dir()?,
+            _ => PathBuf::from("."),
         },
-        None => std::env::current_dir()?,
+        None => PathBuf::from("."),
     };
     let config = config::load_merged_config(&root)?;
     let object = config
@@ -108,6 +108,15 @@ fn stored_unless_explicit(
         return None;
     }
     stored.and_then(Value::as_str).map(str::to_string)
+}
+
+/// The folder the command line names as the project.
+pub(crate) fn named_root(matches: &clap::ArgMatches) -> Option<PathBuf> {
+    ["project_root", "root"]
+        .into_iter()
+        .filter(|id| !command_value_uses_default(matches, id))
+        .find_map(|id| active_command_path(matches, id))
+        .map(|root| crate::system::files::place_file_path(&root))
 }
 
 fn active_command_path(matches: &clap::ArgMatches, id: &str) -> Option<PathBuf> {
