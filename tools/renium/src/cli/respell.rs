@@ -37,8 +37,10 @@ const SAME: &[(&[&str], &[&str])] = &[
         &["timeout", "until-timeout", "max-seconds"],
         &["timeout", "seconds", "duration"],
     ),
-    (&["depth"], &["max-depth", "levels"]),
+    (&["depth"], &["max-depth", "maxdepth", "levels"]),
     (&["class-name"], &["type"]),
+    (&["property"], &["prop", "props", "properties"]),
+    (&["attribute"], &["attr", "attrs", "attributes"]),
     (&["target"], &["path"]),
     (&["list"], &["ls"]),
 ];
@@ -57,8 +59,9 @@ const ELSEWHERE: &[(&str, &str, &str)] = &[
 /// error.
 pub(crate) fn parse(
     root: &mut Command,
-    mut arguments: Vec<OsString>,
+    arguments: Vec<OsString>,
 ) -> Result<(ArgMatches, Vec<OsString>)> {
+    let mut arguments = Line::new(root, arguments).with_long_options(root);
     loop {
         let error = match root.try_get_matches_from_mut(&arguments) {
             Ok(matches) => {
@@ -130,6 +133,12 @@ fn takes_value(arg: &Arg) -> bool {
     arg.is_positional() || arg.get_action().takes_values()
 }
 
+/// Whether `word` is an option whose value is the next word.
+fn takes_next<'a>(mut arguments: impl Iterator<Item = &'a Arg>, word: &str) -> bool {
+    let option = arguments.find(|arg| is_typed(arg, word));
+    option.is_some_and(takes_value)
+}
+
 fn words_for(word: &str) -> impl Iterator<Item = &str> {
     let same = SAME.iter().filter(move |(_, words)| words.contains(&word));
     std::iter::once(word).chain(same.flat_map(|(names, _)| names.iter().copied()))
@@ -152,7 +161,8 @@ impl<'a> Line<'a> {
                 names = format!("{names} {word}");
             } else if word.starts_with('-') {
                 let mut arguments = root.get_arguments().chain(command.get_arguments());
-                let known = arguments.find(|arg| is_typed(arg, &word));
+                let long = format!("-{word}");
+                let known = arguments.find(|arg| is_typed(arg, &word) || is_typed(arg, &long));
                 at += usize::from(known.is_some_and(takes_value));
             } else {
                 break;
@@ -165,6 +175,47 @@ impl<'a> Line<'a> {
             names,
             command_at,
         }
+    }
+
+    /// The line with the second dash of a long option typed with one (`f -name
+    /// Shop`), which would be read as short ones (`-n ame`). A command that
+    /// takes several words of text keeps them as they are.
+    fn with_long_options(mut self, root: &Command) -> Vec<OsString> {
+        let takes = || self.command.get_arguments().chain(root.get_arguments());
+        let text = takes().filter(|arg| arg.is_positional() && arg.is_allow_hyphen_values_set());
+        let texts = text.map(|arg| arg.get_num_args().map_or(1, |words| words.max_values()));
+        if texts.fold(0, usize::saturating_add) > 1 {
+            return self.arguments;
+        }
+        let is_switch =
+            |letter: char| takes().any(|arg| arg.get_short() == Some(letter) && !takes_value(arg));
+        let mut long = Vec::new();
+        let mut at = 1;
+        while let Some(word) = self.arguments.get(at).and_then(|word| word.to_str()) {
+            let name = word.strip_prefix('-').unwrap_or_default();
+            let name = name.split('=').next().unwrap_or_default();
+            let called = |name| {
+                let typed = format!("--{name}");
+                takes().find(|arg| is_typed(arg, &typed) || is_called(arg, name))
+            };
+            let mut letters = name.chars().rev().skip(1).peekable();
+            let is_word = letters.peek().is_some() && !letters.all(is_switch);
+            if word == "--" || self.command_at == 0 && !word.starts_with('-') {
+                break;
+            } else if !is_word || name.starts_with('-') {
+                at += usize::from(takes_next(takes(), word));
+            } else if let Some(arg) = words_for(name).find_map(called) {
+                long.push(at);
+                at += usize::from(takes_value(arg) && !word.contains('='));
+            }
+            at += 1;
+        }
+        for at in long {
+            let mut word = OsString::from("-");
+            word.push(&self.arguments[at]);
+            self.arguments[at] = word;
+        }
+        self.arguments
     }
 
     fn respelled(&self, error: &clap::Error) -> Option<Vec<OsString>> {
@@ -259,12 +310,10 @@ impl<'a> Line<'a> {
         let mut at = self.command_at + 1;
         while let Some(word) = self.arguments.get(at) {
             let word = word.to_string_lossy();
-            let mut arguments = self.command.get_arguments();
-            let option = arguments.find(|arg| is_typed(arg, &word));
             if !word.starts_with('-') || *word == *"-" {
                 bare.push(at);
             }
-            at += 1 + usize::from(option.is_some_and(takes_value));
+            at += 1 + usize::from(takes_next(self.command.get_arguments(), &word));
         }
         bare
     }
@@ -477,6 +526,32 @@ mod tests {
                 &["sg", "-rnE", "-e", "--name", "src"],
             ),
             (&["sg", "--!strict", "-c"], &["sg", "--!strict", "-c"]),
+            (&["f", "-name", "Shop"], &["f", "--name", "Shop"]),
+            (
+                &["tr", "Workspace", "-depth", "2", "-limit=9"],
+                &["tr", "Workspace", "--depth", "2", "--limit=9"],
+            ),
+            (
+                &["bs", "Lobby", "-props", "A=1"],
+                &["bs", "Lobby", "--property", "A=1"],
+            ),
+            (
+                &["-place", "Shop", "f", "Door", "-yes"],
+                &["--place", "Shop", "f", "Door", "--yes"],
+            ),
+            (&["my-plugin", "-place", "x"], &["my-plugin", "-place", "x"]),
+            (
+                &["bs", "Lighting", "-push", "-p", "Name=-push"],
+                &["bs", "Lighting", "--push", "-p", "Name=-push"],
+            ),
+            (
+                &["sg", "-in", "-e", "-count"],
+                &["sg", "-in", "-e", "-count"],
+            ),
+            (
+                &["se", "A.luau", "-all", "-new"],
+                &["se", "A.luau", "-all", "-new"],
+            ),
             (&["ss", "-- TODO"], &["ss", "-- TODO"]),
             (
                 &["f", "Door", "--under", "Maps"],

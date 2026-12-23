@@ -61,22 +61,26 @@ pub(crate) fn choose_place(given: &str, project: Option<&Path>) -> Result<()> {
     Ok(())
 }
 
-/// What the place of a project without other places is called: its file and
-/// the names Studio last had it open under.
+/// What the place of a project without other places is called: the file every
+/// command is pinned to, the one Studio last had open and its name there, and
+/// the files beside the project, which may be exports.
 fn own_place_names(project: Option<&Path>) -> Vec<String> {
     let Ok(Some(file)) = try_resolve_project_path(project, None) else {
         return Vec::new();
     };
     let root = file.parent().unwrap_or(Path::new("."));
+    let pinned = context::persistent_place_selector().filter(|place| names_place_file(place));
+    let opened = crate::automation::studio_target_for_root(root).and_then(|target| target.file);
     let files = std::fs::read_dir(root).into_iter().flatten().flatten();
     let files = files
         .map(|entry| entry.path())
         .filter(|path| path_extension_is(path, &["rbxl", "rbxlx"]));
-    let opened = crate::automation::studio_target_for_root(root).and_then(|target| target.file);
-    files
-        .chain(opened)
-        .filter_map(|file| Some(file.file_name()?.to_str()?.to_string()))
+    let name = |file: PathBuf| Some(file.file_name()?.to_str()?.to_string());
+    let known = pinned.map(PathBuf::from).into_iter().chain(opened);
+    known
+        .filter_map(name)
         .chain(crate::project::workflows::last_place_name(root))
+        .chain(files.filter_map(name))
         .collect()
 }
 

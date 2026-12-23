@@ -114,8 +114,7 @@ pub(crate) fn add_missing_parents(
         return Ok(());
     }
 
-    super::ensure_service_store_exists(settings_file, service)?;
-    let _lock = super::acquire_settings_file_lock(settings_file)?;
+    let _lock = super::lock_or_create_service_store(settings_file, service)?;
     // What the script files alone name comes from Studio whole here.
     let read = crate::settings::bytecode::property_edit::read_for_structural_edit(settings_file)?;
     let (mut document, mut stored) = super::with_script_contexts(read)?;

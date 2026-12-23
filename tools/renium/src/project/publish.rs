@@ -1466,7 +1466,7 @@ mod tests {
         )
         .unwrap();
         fs::create_dir(root.join("src")).unwrap();
-        crate::bytecode::ensure_service_store_exists(
+        crate::bytecode::lock_or_create_service_store(
             &root.join("instances/Workspace.renium"),
             "Workspace",
         )

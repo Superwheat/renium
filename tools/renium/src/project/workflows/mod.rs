@@ -3320,7 +3320,9 @@ fn docs_topic(topic: &str, roblox: impl FnOnce(&str) -> Result<String>) -> Resul
         return Ok(CLI_DOCS.to_string());
     }
     let needle = topic.to_ascii_lowercase();
-    let guide = format!("{}.md", needle.trim_end_matches(".md"));
+    let guide = needle.replace('\\', "/");
+    let guide = guide.trim_start_matches("renium/").trim_end_matches(".md");
+    let guide = format!("{guide}.md");
     if let Some((_, contents)) = EMBEDDED_AGENT_GUIDES
         .iter()
         .find(|(name, _)| name.eq_ignore_ascii_case(&guide))
@@ -3330,13 +3332,19 @@ fn docs_topic(topic: &str, roblox: impl FnOnce(&str) -> Result<String>) -> Resul
     if let Some(topic) = topic.strip_prefix("roblox ") {
         return roblox(topic);
     }
-    let (commands, whole) = docs_for_job(topic);
+    let roblox_class = topic.starts_with(|first: char| first.is_ascii_uppercase())
+        && !topic.contains(' ')
+        && rbx_reflection_database::get()
+            .is_ok_and(|database| database.classes.contains_key(topic));
+    let (commands, whole) = if roblox_class {
+        (String::new(), false)
+    } else {
+        docs_for_job(topic)
+    };
     if whole {
         return Ok(commands);
     }
     let lines = CLI_DOCS.lines().collect::<Vec<_>>();
-    let roblox_class =
-        rbx_reflection_database::get().is_ok_and(|database| database.classes.contains_key(topic));
     let Some(start) = lines
         .iter()
         .position(|line| {
@@ -3984,9 +3992,33 @@ mod tests {
             ("close studio", "rbx sx: ", "rbx docs roblox close studio"),
             ("logs", "rbx co: ", "rbx docs "),
             ("sc", "rbx sc: ", "## Capture"),
-            // Roblox has pages on these too.
+            ("find text in scripts", "rbx sg: ", "rbx docs "),
+            ("Replace text in scripts", "rbx se: ", "rbx docs "),
+            ("write a new script", "rbx se --new: ", "rbx docs "),
+            ("what changed?", "rbx cmp: ", "rbx docs "),
+            ("restart play", "rbx play -r: ", "rbx docs "),
+            ("add a part", "rbx ba: ", "rbx docs "),
+            (
+                "preview a closed window",
+                "rbx sc --preview: ",
+                "## Capture",
+            ),
+            ("import html as ui", "rbx ba --batch: ", "no HTML import"),
+            ("set property", "rbx bs: ", "rbx docs "),
+            ("save the place", "rbx sx --save: ", "rbx bep: "),
+            ("RENIUM/playtest.md", "# Play", "rbx play -r"),
+            // Roblox has pages on these too, or on a word they leave open.
             ("wait", "rbx wait: ", "Roblox: wait"),
             ("mouse", "rbx inp: ", "Roblox: mouse"),
+            ("click a button", "rbx inp: ", "Roblox: click a button"),
+            ("list players", "rbx cs: ", "Roblox: list players"),
+            ("import a model", "rbx mip: ", "Roblox: import a model"),
+            ("test with two players", "rbx play -p 2: ", "Roblox: "),
+            (
+                "change many buttons at once",
+                "rbx bs --where: ",
+                "Roblox: ",
+            ),
         ] {
             let text = docs(topic);
             assert!(
@@ -3995,7 +4027,17 @@ mod tests {
             );
         }
         assert_eq!(docs("roblox undo"), "Roblox: undo");
-        for topic in ["Model", "Focus", "Humanoid.MoveTo", "data stores retry"] {
+        for topic in [
+            "Model",
+            "Players",
+            "Focus",
+            "Humanoid.MoveTo",
+            "string.find",
+            "data stores retry",
+            "save player data",
+            "touch a part to give coins",
+            "walk speed",
+        ] {
             assert_eq!(docs(topic), format!("Roblox: {topic}"));
         }
     }

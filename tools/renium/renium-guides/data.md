@@ -136,6 +136,10 @@ Errors include the file and syntax location, and return a failing exit code. Thi
 
 `changedPaths` lists actual file changes; empty means no-op. A folder that changed whole is one entry with its number of files (`src/ReplicatedStorage/Shared/ (79 files)`; `--output-mode json` lists each file). Live Sync sends them automatically; without it, push returned paths, not an entire service. Results name instances by path; `--output-mode json` adds their settings IDs.
 
+## UI from HTML, CSS or Figma
+
+There is no HTML import. Read the page and write its elements as one `rbx ba --batch` (Frame, TextLabel, TextButton and ImageLabel under a ScreenGui, with UIListLayout, UIPadding, UICorner and UIStroke for the CSS), upload its pictures with `rbx iu`, and look at it with `rbx sc --preview StarterGui.NAME`.
+
 ## Bulk and protected properties
 
 See [Bulk and protected properties](data-properties.md).

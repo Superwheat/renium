@@ -614,7 +614,9 @@ fn audit(project: &config::LoadedProject, journal: &Path, replace: bool) -> Resu
         let Some(path) = storage::settings_path(&service).filter(|p| p.is_file()) else {
             continue;
         };
-        let before = fs::read(&path)?;
+        let _lock = replace
+            .then(|| crate::bytecode::acquire_settings_file_lock(&path))
+            .transpose()?;
         let mut doc = SettingsBytecode::read_file(&path)?;
         let mut changed = false;
         for row in &mut doc.instances {
@@ -635,8 +637,9 @@ fn audit(project: &config::LoadedProject, journal: &Path, replace: bool) -> Resu
         }
         if changed {
             ensure!(
-                fs::read(&path)? == before && !path.is_symlink(),
-                "Store changed. Rerun `rbx iu --audit` before replacing"
+                !path.is_symlink(),
+                "{} is a link; replace in the project it leads to",
+                path.display()
             );
             atomic_write_file(&path, &encode_settings_bytecode(&doc)?)?;
         }

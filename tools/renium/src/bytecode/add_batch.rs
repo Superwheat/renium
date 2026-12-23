@@ -2517,6 +2517,38 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    /// Edits of one store follow each other, from the first, which makes it.
+    #[test]
+    fn edits_of_one_store_at_the_same_time_are_all_kept() {
+        const EDITORS: usize = 12;
+        const EDITS: usize = 20;
+        let root = scratch("renium-ba-parallel-");
+        std::thread::scope(|scope| {
+            for editor in 0..EDITORS {
+                let root = &root;
+                scope.spawn(move || {
+                    for edit in 0..EDITS {
+                        let op = json!({
+                            "parent": "ReplicatedStorage",
+                            "name": format!("{editor}-{edit}"),
+                            "class": "Folder",
+                        });
+                        run(root, &json!([op]).to_string()).unwrap();
+                    }
+                });
+            }
+        });
+        let store = root.join("instances/ReplicatedStorage.renium");
+        let kept = names(&SettingsBytecode::read_file(&store).unwrap());
+        assert_eq!(kept.len(), 1 + EDITORS * EDITS);
+        assert!(
+            !root
+                .join("instances/ReplicatedStorage.renium.lock")
+                .exists()
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn batch_creates_across_two_services_with_ref_parents() {
         let root = scratch("renium-ba-batch-");

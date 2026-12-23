@@ -25,9 +25,8 @@ use crate::bytecode::edit::{
 use crate::bytecode::explorer::explorer_daemon_services;
 use crate::bytecode::target::{Target, find_parent, path_texts, place_store_target};
 use crate::bytecode::{
-    FolderSpellings, SourcePathsBefore, acquire_settings_file_lock,
-    bytecode_input_looks_like_settings_file, collect_source_path_updates,
-    ensure_service_store_exists, resolve_bytecode_cli_settings_file,
+    FolderSpellings, SourcePathsBefore, bytecode_input_looks_like_settings_file,
+    collect_source_path_updates, lock_or_create_service_store, resolve_bytecode_cli_settings_file,
 };
 use crate::cli::{
     BytecodeExportModelArgs, BytecodeExportPlaceArgs, BytecodeImportModelArgs, BytecodeRepackArgs,
@@ -3086,11 +3085,10 @@ pub(crate) fn bytecode_import_model(mut args: BytecodeImportModelArgs) -> Result
         args.input.service_or_file.as_deref(),
         Some(args.service.as_str()),
     )?;
-    ensure_service_store_exists(&settings_file, &service_hint)?;
     if let Some(parent) = args.parent.typed() {
         crate::bytecode::missing::add_missing_parents(&settings_file, &[parent], false)?;
     }
-    let _lock = acquire_settings_file_lock(&settings_file)?;
+    let _lock = lock_or_create_service_store(&settings_file, &service_hint)?;
     let (mut document, mut stored) = crate::bytecode::read_store_for_structure(&settings_file)?;
     let instances_before = document.instances.len();
     let every = (0..instances_before).collect::<Vec<_>>();
