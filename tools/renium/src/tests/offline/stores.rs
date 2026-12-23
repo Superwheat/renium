@@ -102,6 +102,8 @@ fn find_filters_by_name_class_tag_property_attribute_and_fields() {
         "Transparency=0.50 CanCollide=true",
         "Owner=A*",
         "Owner='Ada'",
+        "Owner=ada",
+        "Tags=Interactive",
         "@Owner Weight>=2.5",
     ] {
         let found = run(&["--where", query]);
@@ -122,7 +124,6 @@ fn find_filters_by_name_class_tag_property_attribute_and_fields() {
         ("Doorway|Window", "`Doorway or Window`"),
         ("Size>5", "such as Size.X>5"),
         ("Size.W=5", "its parts are Size.X, Size.Y, Size.Z"),
-        ("Owner=ada", "1 in another: Workspace.Lobby.Door"),
         (
             "Owner=Ada Lovelace",
             "goes in quotes: Owner=\"Ada Lovelace\"",
@@ -345,9 +346,40 @@ fn inspect_reads_properties_attributes_sources_and_references() {
         fx.both(&["in", "Workspace", "-x", "0", "-F", "brief,hpl", "-r", &root]),
         json!({"c": "Workspace", "cc": 4, "hpl": false, "id": "ws", "n": "Workspace", "path": "Workspace"})
     );
+    let shown = |words: &str, props: Value, attrs: Value| {
+        let of =
+            |(name, value): (&str, Value)| (!value.is_null()).then(|| (name.to_string(), value));
+        let path = ("path", json!("Workspace.Lobby.Door"));
+        let record = [path, ("props", props), ("attrs", attrs)].into_iter();
+        let record = Value::Object(record.filter_map(of).collect());
+        let words = words.split(' ').collect::<Vec<_>>();
+        let run = [&["in"], &words[..], &["-r", &root]].concat();
+        assert_eq!(fx.both(&run), record, "{words:?}");
+    };
+    let size = json!({"_type": "Vector3", "x": 4.0, "y": 8.0, "z": 1.0});
+    let none = Value::Null;
+    let owner = json!({"Owner": "Ada"});
+    shown(
+        "Workspace.Lobby.Door.Size",
+        json!({ "Size": &size }),
+        none.clone(),
+    );
+    shown("Lobby.Door.Size.Y", json!({"Size.Y": 8.0}), none);
+    shown(
+        "Workspace Lobby.Door Size Owner",
+        json!({ "Size": &size }),
+        owner.clone(),
+    );
+    shown("Door Size Owner", json!({ "Size": &size }), owner);
+    assert_eq!(
+        fx.text(&["in", "Workspace.Lobby.Border.Size", "-r", &root])
+            .err(),
+        "Workspace.Lobby.Border names 2 instances: Workspace.Lobby.Border[1], Workspace.Lobby.Border[2]. Give one of these paths"
+    );
     let store = fx.store_arg("Workspace");
     for (path, value) in [
         ("Lobby.Door.Anchored", json!(true)),
+        ("Lobby.Door.className", json!("Part")),
         ("Lobby.Door.Size.Y", json!(8.0)),
         ("Lobby.Door.Owner", json!("Ada")),
     ] {

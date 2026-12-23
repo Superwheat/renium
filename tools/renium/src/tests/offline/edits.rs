@@ -3327,6 +3327,24 @@ fn an_edit_takes_a_script_by_its_file_or_name_and_tells_what_it_does_to_requires
             5,
         ),
         (
+            "cp Config ServerScriptService.Main",
+            "ServerScriptService.Main.Config",
+            &[],
+            0,
+        ),
+        (
+            "cp Shared/Config.luau ServerScriptService Other",
+            "ServerScriptService.Other",
+            &[],
+            0,
+        ),
+        (
+            "cp ReplicatedStorage Shared.Config src/ServerScriptService",
+            "ServerScriptService.Config",
+            &[],
+            0,
+        ),
+        (
             "mv Config ServerScriptService",
             "ServerScriptService.Config",
             left,
@@ -3400,7 +3418,7 @@ fn an_edit_takes_a_script_by_its_file_or_name_and_tells_what_it_does_to_requires
             "Config.client.luau is the file name of a LocalScript, and this is a ModuleScript; give the name alone, Config",
         ),
         (
-            "cp Config ServerScriptService.Main",
+            "rn Config ServerScriptService.Main",
             "ServerScriptService.Main is a path, and the new name is one name alone",
         ),
         (
@@ -3416,6 +3434,37 @@ fn an_edit_takes_a_script_by_its_file_or_name_and_tells_what_it_does_to_requires
         let error = run(line).err();
         assert!(error.contains(told), "{line}: {error}");
     }
+}
+
+#[test]
+fn a_word_names_the_scripts_of_a_service_without_a_store_and_of_a_mapped_folder() {
+    let fx = Fixture::new("scripts-alone");
+    let project = fx.path("renium.project.jsonc");
+    let run = |line: &str| {
+        let words = line.split(' ').chain(["--project", &project]);
+        fx.text(&words.collect::<Vec<_>>())
+    };
+    for file in ["src/StarterPack/Tools/Axe.luau", "srv/Tray.luau"] {
+        fs::create_dir_all(fx.root.join(file).parent().unwrap()).unwrap();
+        fs::write(fx.root.join(file), "return 1\n").unwrap();
+    }
+    assert_eq!(run("f Axe").ok()[0]["path"], "StarterPack.Tools.Axe");
+    let refused = run("bs Tools -p Nope=1").err();
+    assert!(
+        refused.contains("\"Nope\" does not exist on Folder"),
+        "{refused}"
+    );
+    assert!(!fx.exists("instances/StarterPack.renium"));
+    assert_eq!(run("rn Tools Gear").error, None);
+    assert!(fx.exists("instances/StarterPack.renium"));
+    assert!(fx.exists("src/StarterPack/Gear/Axe.luau"));
+    let mapped = json!({
+        "schemaVersion": 1,
+        "tree": {"ServerStorage": {"Kits": {"$path": "srv"}}},
+    });
+    fs::write(&project, mapped.to_string()).unwrap();
+    assert_eq!(run("f Tray").ok()[0]["path"], "ServerStorage.Kits.Tray");
+    assert_eq!(run("ck Tray").ok()["checked"], 1);
 }
 
 const NESTED_LINK_REFUSAL: &str = "Cannot edit read-only link \"shared\" at ReplicatedStorage.Outer.Shared. Use --override-packages to replace it intentionally.";

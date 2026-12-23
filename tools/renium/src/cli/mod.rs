@@ -239,20 +239,12 @@ pub(super) struct QueryPlaceArgs {
     )]
     pub(super) input: PathBuf,
     #[arg(
-        help = "What to find, written as for `rbx f --where`: words match names, Lobby.Door a path, is:Class, tag:Name, Prop=value",
-        value_name = "QUERY",
-        allow_hyphen_values = true
+        help = "What to find, written as for --where; beside --where, or a path beside another filter, the subtree to search",
+        value_name = "QUERY"
     )]
     pub(super) query: Option<String>,
-    #[arg(help = "Match exact name (repeatable: any of them)", short, long)]
-    pub(super) name: Vec<String>,
-    #[arg(
-        help = "Match a class and those that inherit from it (repeatable: any of them)",
-        short,
-        long,
-        alias = "class"
-    )]
-    pub(super) class_name: Vec<String>,
+    #[command(flatten)]
+    pub(super) search: SearchArgs,
     #[arg(
         help = "Text to match in script sources (repeatable: any of them)",
         short,
@@ -263,17 +255,71 @@ pub(super) struct QueryPlaceArgs {
     pub(super) source: Vec<String>,
     #[arg(
         help = "Print these saved property values for each match (comma separated, or all)",
+        short = 'F',
         long,
         value_name = "NAME,NAME|all",
         value_delimiter = ','
     )]
     pub(super) props: Vec<String>,
-    #[arg(help = "Maximum matches", long, default_value = "20")]
-    pub(super) limit: NonZeroUsize,
-    #[arg(help = "Return every match", short, long)]
-    pub(super) all: bool,
     #[arg(help = "Pretty-print the JSON result", long)]
     pub(super) pretty: bool,
+}
+
+/// What `rbx f` finds in the project files and `rbx q` in a place file, and
+/// how much of it they show.
+#[derive(Args)]
+pub(super) struct SearchArgs {
+    #[arg(
+        long,
+        value_name = "FIELD=TEXT",
+        help = "Match text anywhere in a saved property or @attribute, ignoring case"
+    )]
+    pub(super) contains: Option<String>,
+    #[arg(
+        long,
+        value_name = "FIELD",
+        help = "Group matches by property or @attribute and count each value"
+    )]
+    pub(super) count_by: Option<String>,
+    #[arg(help = "Match exact name (repeatable: any of them)", short, long)]
+    pub(super) name: Vec<String>,
+    #[arg(
+        help = "Match a class and those that inherit from it (repeatable: any of them)",
+        short,
+        long,
+        alias = "class",
+        value_delimiter = ','
+    )]
+    pub(super) class_name: Vec<String>,
+    #[arg(
+        help = "Match instances with this tag (repeatable: any of them)",
+        short,
+        long
+    )]
+    pub(super) tag: Vec<String>,
+    #[arg(
+        help = "Property filter NAME=VALUE, also Size.Y>50 (repeatable: all of them)",
+        short,
+        long = "property",
+        alias = "prop"
+    )]
+    pub(super) properties: Vec<String>,
+    #[arg(
+        help = "Attribute filter NAME=VALUE (repeatable: all of them)",
+        short,
+        long = "attribute"
+    )]
+    pub(super) attributes: Vec<String>,
+    #[arg(
+        help = "Find what matches this query: words match names, Lobby.Door a path, an asset ID what uses it, is:Class with what inherits from it, tag:Name, Prop=value (the whole value), Text=*Buy*, Text=\"Play now\", Color=#ff0000, Size.Y>50, `not`, `or`",
+        long = "where",
+        value_name = "QUERY"
+    )]
+    pub(super) matching: Option<String>,
+    #[arg(help = "Return every match", long)]
+    pub(super) all: bool,
+    #[arg(help = "Maximum matches", short, long, default_value_t = 20)]
+    pub(super) limit: usize,
 }
 
 #[derive(Parser)]
@@ -535,7 +581,11 @@ pub(super) enum Commands {
     ImportPath(ImportPathArgs),
     #[command(name = "cr", alias = "create", about = "Create an instance")]
     Create(CreateInstanceArgs),
-    #[command(name = "cp", alias = "clone", about = "Clone an instance")]
+    #[command(
+        name = "cp",
+        alias = "clone",
+        about = "Copy an instance beside itself, or under a parent given as SERVICE.PATH after it"
+    )]
     Clone(CloneInstanceCommandArgs),
     #[command(
         name = "mv",
@@ -1195,20 +1245,10 @@ impl BridgeConnectionArgs {
 
 #[derive(Parser)]
 pub(super) struct FindArgs {
-    #[arg(
-        long,
-        value_name = "FIELD=TEXT",
-        help = "Match text anywhere in a saved property or @attribute, ignoring case"
-    )]
-    pub(super) contains: Option<String>,
+    #[command(flatten)]
+    pub(super) search: SearchArgs,
     #[arg(long, help = "Search all saved services")]
     pub(super) all_services: bool,
-    #[arg(
-        long,
-        value_name = "FIELD",
-        help = "Group matches by property or @attribute and count each value"
-    )]
-    pub(super) count_by: Option<String>,
     #[arg(
         help = "Service or path to search below (several services as A,B), or what to find in every saved service"
     )]
@@ -1226,15 +1266,6 @@ pub(super) struct FindArgs {
         value_delimiter = ','
     )]
     pub(super) service: Vec<String>,
-    #[arg(help = "Match exact name", short, long)]
-    pub(super) name: Option<String>,
-    #[arg(
-        help = "Match a class and those that inherit from it",
-        short,
-        long,
-        alias = "class"
-    )]
-    pub(super) class_name: Option<String>,
     #[arg(
         help = "Search only this subtree (settings ID or path)",
         short = 'I',
@@ -1254,31 +1285,6 @@ pub(super) struct FindArgs {
         long
     )]
     pub(super) ords: Option<String>,
-    #[arg(help = "Match instances with this tag", short, long)]
-    pub(super) tag: Option<String>,
-    #[arg(
-        help = "Property filter NAME=VALUE, also Size.Y>50 (repeatable)",
-        short,
-        long = "property",
-        alias = "prop"
-    )]
-    pub(super) properties: Vec<String>,
-    #[arg(
-        help = "Find what matches this query under TARGET, the word after the service: words match names, is:Class with what inherits from it, tag:Name, Prop=value (the whole value), Text=*Buy*, Text=\"Play now\", Color=#ff0000, Size.Y>50, `not`, `or`",
-        long = "where",
-        value_name = "QUERY"
-    )]
-    pub(super) matching: Option<String>,
-    #[arg(
-        help = "Attribute filter NAME=VALUE (repeatable)",
-        short,
-        long = "attribute"
-    )]
-    pub(super) attributes: Vec<String>,
-    #[arg(help = "Return every match", long)]
-    pub(super) all: bool,
-    #[arg(help = "Maximum matches", short, long, default_value_t = 20)]
-    pub(super) limit: usize,
     #[arg(
         help = "Detail level: compact, summary, detail or full",
         short,
@@ -1290,6 +1296,7 @@ pub(super) struct FindArgs {
         help = "Fields or preset to return (comma-separated or repeated)",
         short = 'F',
         long,
+        alias = "props",
         value_delimiter = ',',
         default_value = FIND_DEFAULT_FIELDS
     )]
@@ -1358,7 +1365,7 @@ pub(crate) struct InspectArgs {
     #[command(flatten)]
     pub(super) target: HighLevelTargetArgs,
     #[arg(
-        help = "More targets, each printed after the other",
+        help = "More targets, each printed after the other, or properties to read of the one before",
         value_name = "TARGET",
         num_args = 0..
     )]
@@ -2855,6 +2862,11 @@ pub(super) struct ImportModelCommandArgs {
         default_value = "."
     )]
     pub(super) project_root: PathBuf,
+    #[arg(
+        help = "Push the imported instances to the open Studio place right away, no review",
+        long
+    )]
+    pub(super) push: bool,
     #[arg(help = "Allow edits inside linked packages", long)]
     pub(super) override_packages: bool,
 }
@@ -4691,6 +4703,11 @@ pub(super) struct BytecodeImportModelArgs {
     pub(super) model: PathBuf,
     #[command(flatten)]
     pub(super) parent: BytecodeParentArgs,
+    #[arg(
+        help = "Push the imported instances to the open Studio place right away, no review",
+        long
+    )]
+    pub(super) push: bool,
     #[arg(help = "Pretty-print the JSON result", long)]
     pub(super) pretty: bool,
 }

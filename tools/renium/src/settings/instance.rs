@@ -433,10 +433,10 @@ pub(crate) fn metadata_value(
     instance: &SettingsBytecodeInstance,
     property_name: &str,
 ) -> Option<Value> {
-    match property_name {
-        "Name" => Some(Value::String(instance.name.clone())),
-        "ClassName" => Some(Value::String(instance.class_name.clone())),
-        "Parent" => Some(
+    match property_name.to_ascii_lowercase().as_str() {
+        "name" => Some(Value::String(instance.name.clone())),
+        "classname" => Some(Value::String(instance.class_name.clone())),
+        "parent" => Some(
             parent_settings_id(document, instance)
                 .map_or(Value::Null, |parent| Value::String(parent.to_string())),
         ),
