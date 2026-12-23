@@ -513,7 +513,8 @@ static const Need needs[] = {
     {"QtitanDocking.dll", "?saveStateToDevice@DockPanelManager@Qtitan@@QEAA_NPEAVQIODevice@@@Z", &qt.saveDocks},
 };
 
-static void** importSlot(HMODULE importer, const char* module, const char* name)
+// Whichever library it is imported from: Windows spreads its functions over several.
+static void** importSlot(HMODULE importer, const char* name)
 {
     auto* image = reinterpret_cast<BYTE*>(importer);
     const auto* header = reinterpret_cast<const IMAGE_NT_HEADERS*>(image + reinterpret_cast<const IMAGE_DOS_HEADER*>(image)->e_lfanew);
@@ -522,7 +523,7 @@ static void** importSlot(HMODULE importer, const char* module, const char* name)
         return nullptr;
     for (auto* dll = reinterpret_cast<const IMAGE_IMPORT_DESCRIPTOR*>(image + imports); dll->Name; ++dll)
     {
-        if (_stricmp(reinterpret_cast<const char*>(image + dll->Name), module) || !dll->OriginalFirstThunk)
+        if (!dll->OriginalFirstThunk)
             continue;
         auto* slot = reinterpret_cast<void**>(image + dll->FirstThunk);
         for (auto* entry = reinterpret_cast<const IMAGE_THUNK_DATA*>(image + dll->OriginalFirstThunk); entry->u1.AddressOfData; ++entry, ++slot)
@@ -571,7 +572,7 @@ static int load()
         const Need& need = needs[at];
         const HMODULE module = GetModuleHandleA(need.module);
         void* address = module ? reinterpret_cast<void*>(GetProcAddress(module, need.name)) : nullptr;
-        void** slot = need.hook ? importSlot(GetModuleHandleW(nullptr), need.module, need.name) : &address;
+        void** slot = need.hook ? importSlot(GetModuleHandleW(nullptr), need.name) : &address;
         if (!address || !slot)
             return status = kFirstNeed + at;
         *static_cast<void**>(need.address) = *slot;
@@ -593,7 +594,7 @@ static void install()
     uiThread = GetCurrentThreadId();
     SetWindowsHookExW(WH_GETMESSAGE, watchInput, nullptr, uiThread);
     for (const Need& need : needs)
-        if (need.hook && !replaceImport(importSlot(GetModuleHandleW(nullptr), need.module, need.name), need.hook))
+        if (need.hook && !replaceImport(importSlot(GetModuleHandleW(nullptr), need.name), need.hook))
             return;
 }
 

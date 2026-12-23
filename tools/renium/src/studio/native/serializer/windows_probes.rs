@@ -1,6 +1,8 @@
 //! Read-only structural probes and previously confirmed process-scoped answers.
 use super::*;
 use serde_json::{Value, json};
+use std::cell::RefCell;
+use std::rc::Rc;
 
 pub(in super::super) fn probe_operation(
     pid: u32,
@@ -10,8 +12,33 @@ pub(in super::super) fn probe_operation(
     check(&ProcessMemory::open_read_only(pid)?, pid, title, operation)
 }
 
-pub(in super::super) fn probe_file(_path: &Path, _operation: NativeOperation) -> Result<Value> {
-    Err(super::super::probes::Unjudged::RunningOnly("this operation").into())
+type Build = Rc<(ProcessMemory, Vec<ModuleEntry>)>;
+
+thread_local! {
+    /// The build probed last; every operation asks for the same one.
+    static BUILD: RefCell<Option<(PathBuf, Build)>> =
+        const { RefCell::new(None) };
+}
+
+pub(in super::super) fn probe_file(path: &Path, operation: NativeOperation) -> Result<Value> {
+    let known = BUILD.with_borrow(|build| {
+        build
+            .as_ref()
+            .filter(|(known, _)| known == path)
+            .map(|(_, build)| build.clone())
+    });
+    let build = match known {
+        Some(build) => build,
+        None => {
+            BUILD.set(None);
+            let (memory, loaded) = file::FileMemory::open(path)?;
+            let build = Rc::new((ProcessMemory::of_file(memory), loaded));
+            BUILD.set(Some((path.to_owned(), build.clone())));
+            build
+        }
+    };
+    let (memory, loaded) = &*build;
+    judge(memory, "", operation, loaded)
 }
 
 pub(super) fn check(
@@ -21,12 +48,24 @@ pub(super) fn check(
     operation: NativeOperation,
 ) -> Result<Value> {
     let loaded = modules(pid)?;
+    judge(memory, title, operation, &loaded)
+}
+
+fn judge(
+    memory: &ProcessMemory,
+    title: &str,
+    operation: NativeOperation,
+    loaded: &[ModuleEntry],
+) -> Result<Value> {
     let studio = loaded.first().context("Studio has no loaded image")?;
     anyhow::ensure!(
         studio.name.eq_ignore_ascii_case("RobloxStudioBeta.exe"),
         "Probe target is not Roblox Studio"
     );
-    check_locators(memory, pid, title, operation, &loaded, studio).map_err(|error| {
+    check_locators(memory, title, operation, loaded, studio).map_err(|error| {
+        if error.is::<Unjudged>() {
+            return error;
+        }
         anyhow::Error::new(super::super::NativeOperationUnavailable(format!(
             "{error:#}"
         )))
@@ -35,22 +74,34 @@ pub(super) fn check(
 
 fn check_locators(
     memory: &ProcessMemory,
-    pid: u32,
     title: &str,
     operation: NativeOperation,
     loaded: &[ModuleEntry],
     studio: &ModuleEntry,
 ) -> Result<Value> {
+    let pid = memory.pid;
+    let from_file = memory.file.is_some();
     match operation {
         NativeOperation::UndoSelection => return undo_selection::probe(memory, studio),
         NativeOperation::PackageNotices => return package_notice::probe(memory, studio),
         NativeOperation::AudioGate => return audio_probe(memory, loaded),
         NativeOperation::FpsUnlock => return fps::probe(memory, studio),
         NativeOperation::SeparateSaves => return saves::probe(memory, loaded, studio),
-        NativeOperation::StudioActions => return action_probe(memory, pid, title, loaded),
+        NativeOperation::StudioActions => return action_probe(memory, title, loaded),
         NativeOperation::Gamepad => return gamepad::probe(memory, pid, title, loaded),
-        NativeOperation::LayoutSaving => return layout::probe(pid, studio),
+        NativeOperation::LayoutSaving => return layout::probe(memory, loaded, studio),
+        NativeOperation::BackgroundLaunch => return layout::probe_launch(memory, loaded, studio),
+        NativeOperation::InstanceLimit => return instance_limit_probe(studio),
+        NativeOperation::VoxelHistory => {
+            return Err(Unjudged::Unsupported(
+                "Renium restores Terrain itself when it cancels a recording",
+            )
+            .into());
+        }
         NativeOperation::Input | NativeOperation::ViewportCapture => {
+            if from_file {
+                return Err(Unjudged::RunningOnly("its windows").into());
+            }
             let (window, _) = capture_window(pid, title)?;
             return Ok(
                 json!({"window": window, "contract": "PID-scoped Windows window APIs; no engine offsets"}),
@@ -61,6 +112,23 @@ fn check_locators(
     let layout = package_layout(&studio.path)?;
     verify_loaded_image(memory, studio, layout.image_stamp)?;
     let model = active_data_model(pid, memory, studio, layout.data, title)?;
+    properties::verified_code(
+        memory,
+        studio,
+        &layout,
+        studio.base + layout.tasks.submit,
+        64,
+    )?;
+    let allocator = allocator_probe(memory, studio, loaded)?;
+    if from_file {
+        let context = read_image(&studio.path, |image| image.vtable(TASK_CONTEXT))?;
+        let details = engine_probe(memory, studio, &layout, &model, 0, operation)?;
+        return Ok(
+            json!({"imageStamp": layout.image_stamp, "submitTaskRva": layout.tasks.submit,
+            "taskContextTableRva": context, "binding": details, "allocator": allocator,
+            "runningOnly": "the DataModel, its services and its task context"}),
+        );
+    }
     let capture_binding = (operation == NativeOperation::Capture)
         .then(|| data_model_task_binding(memory, studio, &layout, &model))
         .transpose()?;
@@ -68,26 +136,35 @@ fn check_locators(
         Some(binding) => binding.field.pointer,
         None => data_model_task_context(memory, studio, &layout, &model)?,
     };
-    properties::verified_code(
-        memory,
-        studio,
-        &layout,
-        studio.base + layout.submit_task,
-        64,
-    )?;
     let task_abi = task_abi::resolve(memory, studio, &layout, context)?;
-    let allocator = allocator_probe(memory, studio, loaded)?;
     let details = engine_probe(memory, studio, &layout, &model, context, operation)?;
     Ok(json!({
         "imageStamp": layout.image_stamp, "imageBase": studio.base,
         "dataModel": model.outer, "owner": model.owner,
         "instanceOffset": model.layout.data_model_instance,
         "childrenOffset": model.layout.children, "selfOffset": model.layout.self_pointer,
-        "taskContext": context, "submitTaskRva": layout.submit_task,
+        "taskContext": context, "submitTaskRva": layout.tasks.submit,
         "taskContinuationAbi": task_abi as u32,
         "captureTaskContext": capture_binding.map(TaskContextBinding::readings),
         "binding": details, "allocator": allocator,
     }))
+}
+
+/// Studio's own flags that Renium raises before it starts another window.
+fn instance_limit_probe(studio: &ModuleEntry) -> Result<Value> {
+    static KNOWN: PerBuild<()> = PerBuild::new();
+    let flags = crate::studio::native::patches::INSTANCE_LIMIT_FLAGS.map(|(name, _)| name);
+    KNOWN.get(&studio.path, |image| {
+        for flag in flags {
+            let name = flag.trim_start_matches("FInt");
+            anyhow::ensure!(
+                !image.text(name).is_empty(),
+                "This Studio build no longer has the flag {flag}"
+            );
+        }
+        Ok(())
+    })?;
+    Ok(json!({"flags": flags, "contract": "Studio's local flag file; no engine offsets"}))
 }
 
 fn engine_probe(
@@ -99,19 +176,26 @@ fn engine_probe(
     operation: NativeOperation,
 ) -> Result<Value> {
     match operation {
+        NativeOperation::TaskQueue => Ok(json!({
+            "managerField": layout.tasks.manager, "consumerRva": layout.tasks.consumer,
+            "continuationAbi": layout.tasks.abi,
+        })),
         NativeOperation::Snapshot => snapshot_probe(memory, studio, layout),
+        NativeOperation::FunctionCalls => {
+            properties::probe_functions(memory, studio, layout, model)
+        }
         NativeOperation::Capture => {
             let serializer = snapshot_probe(memory, studio, layout)?;
             let instance = model.outer + model.layout.data_model_instance;
             let (binding, getter) =
                 properties::identity_binding(memory, studio, layout, model, instance)?;
             let debug_id = properties::debug_id_function(memory, studio, layout, model, instance)?;
-            let parent = properties::parent_offset(memory, model)?;
+            let parent = properties::probed_parent(memory, model)?;
             Ok(json!({"serializer": serializer, "identityBinding": binding,
                 "identityGetter": getter, "debugIdGetter": debug_id, "parentOffset": parent}))
         }
         NativeOperation::ServiceReader => {
-            let (reader, _) = loader::verify_loaded(memory, studio)?;
+            let (reader, history) = verified_loader(memory, studio)?;
             anyhow::ensure!(
                 reader.instance_offset == model.layout.data_model_instance,
                 "Native reader and live DataModel disagree on instance ownership"
@@ -119,33 +203,35 @@ fn engine_probe(
             let serializer = snapshot_probe(memory, studio, layout)?;
             Ok(
                 json!({"loaderRva": reader.loader, "readerRva": reader.reader,
-                "factoryRva": reader.factory.lookup, "serializer": serializer}),
+                "factoryRva": reader.factory.lookup, "creatorReturnRva": reader.factory.origin,
+                "internNameRva": reader.factory.intern_name,
+                "instanceReaderRva": reader.factory.instance_reader,
+                "contextBytes": reader.factory.context_bytes,
+                "historyTableRva": history.table, "historySlots": history.methods.len(),
+                "insertionSlot": history.insertion, "recordOffset": history.record,
+                "pendingOffset": history.pending, "serializer": serializer}),
             )
         }
         NativeOperation::DescriptorBinding => {
             properties::probe_binding(memory, studio, layout, model)
         }
         NativeOperation::PublishAs => publish_as::probe(memory, studio, layout, model, context),
-        NativeOperation::History | NativeOperation::VoxelHistory => {
+        NativeOperation::History => {
             let binding = properties::probe_history(memory, studio, layout, model)?;
-            let voxel = read_u64(&binding, 32)?;
-            anyhow::ensure!(
-                operation != NativeOperation::VoxelHistory || voxel != 0,
-                "Voxel playback call graph has no unique validated hook; explicit Terrain rollback is used"
-            );
             Ok(
                 json!({"descriptor": read_u64(&binding, 0)?, "memberSlot": read_u64(&binding, 16)?,
-                "finishRecording": read_u64(&binding, 24)?, "voxelPlayback": voxel}),
+                "finishRecording": read_u64(&binding, 24)?,
+                "playbackOffset": read_u32(&binding, 44)?}),
             )
         }
         NativeOperation::TerrainObservation => {
-            let binding = properties::probe_terrain_observation(memory, studio, layout, model)?;
+            let binding = properties::probe_terrain_observation(memory, studio, model)?;
             Ok(
                 json!({"engineVtable": read_u64(&binding, 0)?, "listenerOffset": read_u64(&binding, 8)?,
                 "vtableEntries": read_u64(&binding, 16)?, "callbackSlot": read_u64(&binding, 24)?}),
             )
         }
-        NativeOperation::AttributeObservation => observation::probe(memory, studio, model),
+        NativeOperation::AttributeObservation => observation::probe(memory, studio),
         NativeOperation::PackageActions => {
             let bindings = ["PublishPackage", "SetPackageVersion"].into_iter().map(|name| {
                 let binding = package_ui_binding(memory, studio, model, name)?;
@@ -164,8 +250,7 @@ fn snapshot_probe(
     studio: &ModuleEntry,
     layout: &PackageLayout,
 ) -> Result<Value> {
-    let (_, trace, stamp) = studio_layout(&studio.path)?;
-    verify_loaded_image(memory, studio, stamp)?;
+    let trace = serializer_trace(&studio.path)?;
     for rva in [
         trace.serializer,
         trace.context_builder,
@@ -183,32 +268,19 @@ fn snapshot_probe(
 }
 
 fn audio_probe(memory: &ProcessMemory, loaded: &[ModuleEntry]) -> Result<Value> {
-    let audio = loaded.iter().find(|module| module.name.eq_ignore_ascii_case("audioses.dll"))
-        .context("Windows audio client is not initialized; the render gate will probe when a stream exists")?;
-    let mapped = ImageView::open(&audio.path)?;
-    let image = PeImage::parse(mapped.bytes())?;
-    verify_loaded_image(memory, audio, image.image_stamp)?;
-    let factory = exported_rva(&image, "DllGetClassObject")?;
-    let offset = image.rva_to_offset(factory)?;
-    anyhow::ensure!(
-        memory.read_vec(audio.base + factory, 32)? == slice(image.bytes, offset, 32)?,
-        "Windows audio COM factory was changed"
-    );
-    Ok(
-        json!({"module": audio.name, "base": audio.base, "factoryRva": factory,
-        "contract": "IAudioRenderClient OS ABI; every actual vtable entry is probed before attachment"}),
-    )
+    const LIBRARY: &str = "audioses.dll";
+    if memory.file.is_some() {
+        return Err(Unjudged::RunningOnly("the audio client Windows gives it").into());
+    }
+    let factory = library_exports(memory, loaded, LIBRARY, &["DllGetClassObject"])?.context(
+        "Windows audio client is not initialized; the render gate will probe when a stream exists",
+    )?;
+    Ok(json!({"module": LIBRARY, "factoryRva": factory[0].1,
+        "contract": "IAudioRenderClient OS ABI; every actual vtable entry is probed before attachment"}))
 }
 
-fn action_probe(
-    memory: &ProcessMemory,
-    pid: u32,
-    title: &str,
-    loaded: &[ModuleEntry],
-) -> Result<Value> {
-    let (window, _) = capture_window(pid, title)?;
-    let mut exports = Vec::new();
-    for (module, names) in [
+fn action_probe(memory: &ProcessMemory, title: &str, loaded: &[ModuleEntry]) -> Result<Value> {
+    const NEEDS: [(&str, &[&str]); 2] = [
         (
             "Qt5Core.dll",
             &[
@@ -216,7 +288,7 @@ fn action_probe(
                 "?objectName@QObject@@QEBA?AVQString@@XZ",
                 "??1QString@@QEAA@XZ",
                 "?inherits@QObject@@QEBA_NPEBD@Z",
-            ][..],
+            ],
         ),
         (
             "Qt5Widgets.dll",
@@ -224,135 +296,56 @@ fn action_probe(
                 "?find@QWidget@@SAPEAV1@_K@Z",
                 "?activate@QAction@@QEAAXW4ActionEvent@1@@Z",
                 "?isEnabled@QAction@@QEBA_NXZ",
-            ][..],
+            ],
         ),
-    ] {
-        let module = loaded
-            .iter()
-            .find(|m| m.name.eq_ignore_ascii_case(module))
-            .with_context(|| format!("Studio action dependency {module} is not loaded"))?;
-        let mapped = ImageView::open(&module.path)?;
-        let image = PeImage::parse(mapped.bytes())?;
-        verify_loaded_image(memory, module, image.image_stamp)?;
-        for name in names {
-            let rva = exported_rva(&image, name)?;
-            let offset = image.rva_to_offset(rva)?;
-            anyhow::ensure!(
-                memory.read_vec(module.base + rva, 32)? == slice(image.bytes, offset, 32)?,
-                "Qt action export {name} was changed"
-            );
-            exports.push(json!({"name":name,"module":module.name,"rva":rva}));
+    ];
+    let mut report = json!({"contract": "Qt named exports and QObject/QAction runtime types"});
+    let mut complete = true;
+    for (library, names) in NEEDS {
+        match library_exports(memory, loaded, library, names)? {
+            Some(exports) => report["exports"][library] = json!(exports),
+            None => complete = false,
         }
     }
-    Ok(
-        json!({"window": window, "exports": exports, "contract": "Qt named exports and QObject/QAction runtime types"}),
-    )
-}
-
-pub(super) fn image_string<'a>(image: &PeImage<'a>, rva: usize) -> Result<&'a str> {
-    let start = image.rva_to_offset(rva)?;
-    let bytes = &image.bytes[start..];
-    let len = bytes
-        .iter()
-        .take(4096)
-        .position(|b| *b == 0)
-        .context("Unterminated PE name")?;
-    std::str::from_utf8(&bytes[..len]).context("PE name is not UTF-8")
-}
-
-pub(super) fn directory(image: &PeImage<'_>, index: usize) -> Result<(usize, usize)> {
-    let optional = read_u32(image.bytes, 0x3c)? as usize + 24;
-    anyhow::ensure!(
-        index < read_u32(image.bytes, optional + 108)? as usize,
-        "PE directory is absent"
-    );
-    Ok((
-        read_u32(image.bytes, optional + 112 + index * 8)? as usize,
-        read_u32(image.bytes, optional + 116 + index * 8)? as usize,
-    ))
-}
-
-pub(super) fn exported_rva(image: &PeImage<'_>, name: &str) -> Result<usize> {
-    let (rva, size) = directory(image, 0)?;
-    let start = image.rva_to_offset(rva)?;
-    let count = read_u32(image.bytes, start + 24)? as usize;
-    let functions = image.rva_to_offset(read_u32(image.bytes, start + 28)? as usize)?;
-    let names = image.rva_to_offset(read_u32(image.bytes, start + 32)? as usize)?;
-    let ordinals = image.rva_to_offset(read_u32(image.bytes, start + 36)? as usize)?;
-    for index in 0..count {
-        if image_string(image, read_u32(image.bytes, names + index * 4)? as usize)? != name {
-            continue;
-        }
-        let ordinal = read_u16(image.bytes, ordinals + index * 2)? as usize;
-        anyhow::ensure!(
-            ordinal < read_u32(image.bytes, start + 20)? as usize,
-            "Invalid PE export ordinal"
-        );
-        let target = read_u32(image.bytes, functions + ordinal * 4)? as usize;
-        anyhow::ensure!(
-            !(rva..rva + size).contains(&target),
-            "Forwarded export {name} needs a locator update"
-        );
-        image.require_executable_rva(target)?;
-        return Ok(target);
+    if memory.file.is_some() {
+        report["runningOnly"] = json!(layout::windows_and_libraries(complete));
+        return Ok(report);
     }
-    bail!("Required export {name} is absent")
+    anyhow::ensure!(complete, "Studio has not loaded its Qt libraries");
+    report["window"] = json!(capture_window(memory.pid, title)?.0);
+    Ok(report)
 }
 
 fn allocator_imports(image: &PeImage<'_>) -> Result<Vec<(String, usize)>> {
-    let (rva, size) = directory(image, 1)?;
-    let table = image.rva_to_offset(rva)?;
-    let mut crt = Vec::new();
-    for offset in (0..size.saturating_sub(19)).step_by(20) {
-        let entry = table + offset;
-        let name = read_u32(image.bytes, entry + 12)? as usize;
-        if name == 0 {
-            break;
-        }
-        let dll = image_string(image, name)?;
-        let mimalloc = dll.eq_ignore_ascii_case("mimalloc.dll");
-        let legacy = dll.eq_ignore_ascii_case("api-ms-win-crt-heap-l1-1-0.dll")
-            || dll.eq_ignore_ascii_case("ucrtbase.dll");
-        if !mimalloc && !legacy {
-            continue;
-        }
-        let names = read_u32(image.bytes, entry)? as usize;
-        let iat = read_u32(image.bytes, entry + 16)? as usize;
+    let imports = image.imports()?;
+    let named = |library: &dyn Fn(&str) -> bool, names: &[&str]| {
+        let mut found = imports
+            .iter()
+            .filter(|import| library(import.library) && names.contains(&import.name))
+            .map(|import| (import.name.to_owned(), import.slot))
+            .collect::<Vec<_>>();
+        found.sort_unstable();
+        found.dedup();
+        found
+    };
+    let mimalloc = named(
+        &|library| library.eq_ignore_ascii_case("mimalloc.dll"),
+        &["mi_malloc", "mi_free", "mi_malloc_aligned"],
+    );
+    if !mimalloc.is_empty() {
         anyhow::ensure!(
-            names != 0 && iat != 0,
-            "Engine allocator import table is incomplete"
+            mimalloc.len() == 3,
+            "Engine allocator requires mi_malloc, mi_free and mi_malloc_aligned"
         );
-        let names = image.rva_to_offset(names)?;
-        let mut imports = Vec::new();
-        for slot in 0..4096 {
-            let entry = read_u64(image.bytes, names + slot * 8)?;
-            if entry == 0 {
-                break;
-            }
-            if entry >> 63 != 0 {
-                continue;
-            }
-            let name = image_string(image, entry as usize + 2)?;
-            let required = if mimalloc {
-                &["mi_malloc", "mi_free", "mi_malloc_aligned"][..]
-            } else {
-                &["malloc", "free", "_aligned_malloc", "_aligned_free"][..]
-            };
-            if required.contains(&name) {
-                imports.push((name.to_owned(), iat + slot * 8));
-            }
-        }
-        if mimalloc {
-            anyhow::ensure!(
-                imports.len() == 3,
-                "Engine allocator requires mi_malloc, mi_free and mi_malloc_aligned"
-            );
-            return Ok(imports);
-        }
-        crt.extend(imports);
+        return Ok(mimalloc);
     }
-    crt.sort_unstable();
-    crt.dedup();
+    let crt = named(
+        &|library| {
+            library.eq_ignore_ascii_case("api-ms-win-crt-heap-l1-1-0.dll")
+                || library.eq_ignore_ascii_case("ucrtbase.dll")
+        },
+        &["malloc", "free", "_aligned_malloc", "_aligned_free"],
+    );
     anyhow::ensure!(
         crt.len() == 4,
         "Engine has no complete recognized allocator contract"
@@ -366,7 +359,7 @@ fn verify_deallocator(
     image: &PeImage<'_>,
     free_slot: usize,
 ) -> Result<Vec<usize>> {
-    let (_, trace, _) = studio_layout(&studio.path)?;
+    let trace = serializer_trace(&studio.path)?;
     let mut queue = std::collections::VecDeque::from([(trace.deallocator, 0)]);
     let mut seen = HashSet::new();
     while let Some((rva, depth)) = queue.pop_front() {
@@ -440,29 +433,30 @@ fn allocator_probe(
         .context("Engine free import missing")?
         .1;
     let deallocator = verify_deallocator(memory, studio, &image, free_slot)?;
-    let module = loaded
+    let mut report = json!({"kind": if mimalloc {"mimalloc"} else {"process CRT"},
+        "module": module_name, "deallocatorCallGraphRvas": deallocator});
+    let names = imports
         .iter()
-        .find(|m| m.name.eq_ignore_ascii_case(module_name))
-        .context("Engine allocator module is not loaded")?;
-    let allocator = ImageView::open(&module.path)?;
-    let allocator = PeImage::parse(allocator.bytes())?;
-    verify_loaded_image(memory, module, allocator.image_stamp)?;
+        .map(|(name, _)| name.as_str())
+        .collect::<Vec<_>>();
+    let Some(exports) = library_exports(memory, loaded, module_name, &names)? else {
+        anyhow::ensure!(
+            memory.file.is_some(),
+            "Engine allocator module is not loaded"
+        );
+        return Ok(report);
+    };
+    let module =
+        find_module(loaded, module_name).context("Engine allocator module is not loaded")?;
     let mut bindings = Vec::new();
-    for (name, slot) in imports {
-        let rva = exported_rva(&allocator, &name)?;
+    for ((name, slot), (_, rva)) in imports.iter().zip(exports) {
         let address = memory.read_u64(studio.base + slot)? as usize;
         anyhow::ensure!(
             address == module.base + rva,
             "Engine allocator import {name} differs from its export"
         );
-        let offset = allocator.rva_to_offset(rva)?;
-        anyhow::ensure!(
-            memory.read_vec(address, 32)? == slice(allocator.bytes, offset, 32)?,
-            "Engine allocator {name} code was changed"
-        );
-        bindings.push(json!({"name":name,"iatRva":slot,"address":address}));
+        bindings.push(json!({"name": name, "iatRva": slot, "address": address}));
     }
-    Ok(
-        json!({"kind":if mimalloc {"mimalloc"} else {"process CRT"},"module":module.name,"base":module.base,"bindings":bindings,"deallocatorCallGraphRvas":deallocator}),
-    )
+    report["bindings"] = json!(bindings);
+    Ok(report)
 }

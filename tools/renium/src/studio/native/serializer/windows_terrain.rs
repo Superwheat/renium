@@ -1,94 +1,6 @@
 //! Discover BinaryString access through the descriptor's native copy method.
 use super::*;
 
-fn copy_calls(code: &[u8], fields: &[usize]) -> Option<(usize, usize, usize)> {
-    use Operand::*;
-    let mut r = HashMap::from([
-        (Register::RCX, Descriptor),
-        (Register::RDX, Instance),
-        (Register::R8, Instance),
-    ]);
-    let mut getter = None;
-    let mut setter = None;
-    for i in Decoder::new(64, code, DecoderOptions::NONE) {
-        if i.is_invalid() {
-            return None;
-        }
-        match i.mnemonic() {
-            Mnemonic::Ret => {
-                return getter.zip(setter).and_then(|((field, get), (other, set))| {
-                    (field == other).then_some((field, get, set))
-                });
-            }
-            Mnemonic::Mov | Mnemonic::Lea if i.op0_kind() == OpKind::Register => {
-                let value = setter_operand(&i, &r, fields);
-                r.remove(&i.op0_register().full_register());
-                if let Some(value) = value {
-                    r.insert(i.op0_register().full_register(), value);
-                }
-            }
-            Mnemonic::Call => {
-                if i.op0_kind() == OpKind::Memory
-                    && i.memory_index() == Register::None
-                    && !i.is_ip_rel_memory_operand()
-                {
-                    let Some(Vtable(field)) = r.get(&i.memory_base().full_register()).copied()
-                    else {
-                        return None;
-                    };
-                    if r.get(&Register::RCX) != Some(&Binding(field)) {
-                        return None;
-                    }
-                    let slot = i.memory_displacement64() as usize;
-                    if getter.is_none()
-                        && r.get(&Register::RDX) == Some(&Scratch)
-                        && r.get(&Register::R8) == Some(&Instance)
-                    {
-                        getter = Some((field, slot));
-                    } else if getter.is_some()
-                        && setter.is_none()
-                        && r.get(&Register::RDX) == Some(&Instance)
-                        && r.get(&Register::R8) == Some(&Scratch)
-                    {
-                        setter = Some((field, slot));
-                    } else {
-                        return None;
-                    }
-                } else if setter.is_none() {
-                    return None;
-                }
-                for reg in [
-                    Register::RAX,
-                    Register::RCX,
-                    Register::RDX,
-                    Register::R8,
-                    Register::R9,
-                    Register::R10,
-                    Register::R11,
-                ] {
-                    r.remove(&reg);
-                }
-            }
-            Mnemonic::Push | Mnemonic::Pop | Mnemonic::Cmp | Mnemonic::Test | Mnemonic::Nop => {}
-            _ => {
-                let mut factory = InstructionInfoFactory::new();
-                for used in factory.info(&i).used_registers() {
-                    if matches!(
-                        used.access(),
-                        OpAccess::Write
-                            | OpAccess::CondWrite
-                            | OpAccess::ReadWrite
-                            | OpAccess::ReadCondWrite
-                    ) {
-                        r.remove(&used.register().full_register());
-                    }
-                }
-            }
-        }
-    }
-    None
-}
-
 pub(crate) struct NativeTerrain {
     fingerprint: [u8; 64],
     property: NativeProperty,
@@ -153,30 +65,17 @@ fn terrain_bindings(
                 ),
             "Unsupported Terrain property type"
         );
-        let candidates=bindings(memory,studio,descriptor)?.into_iter().filter(|(_,binding)| read_rtti_type(memory,*binding,studio.base,studio.size).as_deref()==Some(".?AV?$GetSetImpl@P8TerrainProp@RBX@@EBA?AVBinaryString@2@XZP812@EAAXV32@@Z@?$PropDescriptor@VMegaClusterInstance@RBX@@VBinaryString@2@@Reflection@RBX@@")).collect::<Vec<_>>();
-        let fields = candidates
-            .iter()
-            .map(|(field, _)| *field)
-            .collect::<Vec<_>>();
-        let table = memory.read_u64(descriptor)? as usize;
-        let mut found = HashSet::new();
-        for target in vtable_methods(memory, studio, layout, table)? {
-            if let Ok(code) = verified_code(memory, studio, layout, target, 512)
-                && let Some(result) = copy_calls(&code, &fields)
-            {
-                found.insert(result);
-            }
-        }
+        let table = table_rva(memory, studio, descriptor)?;
+        let (field, get_slot, set_slot) =
+            read_image(&studio.path, |image| accessors::property_copy(image, table))?;
+        let binding = memory.read_u64(descriptor + field)? as usize;
         anyhow::ensure!(
-            found.len() == 1,
-            "Terrain native copy ABI is missing or ambiguous"
+            complete_reflection_type(memory, studio, binding).as_deref()
+                == Some(
+                    ".?AV?$GetSetImpl@P8TerrainProp@RBX@@EBA?AVBinaryString@2@XZP812@EAAXV32@@Z@?$PropDescriptor@VMegaClusterInstance@RBX@@VBinaryString@2@@Reflection@RBX@@"
+                ),
+            "Unsupported Terrain property accessor"
         );
-        let (field, get_slot, set_slot) = *found.iter().next().unwrap();
-        let binding = candidates
-            .iter()
-            .find(|(offset, _)| *offset == field)
-            .unwrap()
-            .1;
         let table = memory.read_u64(binding)? as usize;
         let get = memory.read_u64(table + get_slot)? as usize;
         let set = memory.read_u64(table + set_slot)? as usize;
@@ -190,29 +89,16 @@ fn terrain_bindings(
     anyhow::ensure!(
         read_rtti_type(memory, clear, studio.base, studio.size)
             .as_deref()
-            .is_some_and(|kind| matches_bound_func_rtti(
-                kind,
-                ".?AV?$BoundFuncDesc@VMegaClusterInstance@RBX@@$$A6AXXZ$0A@$0A@@Reflection@RBX@@",
-            )),
+            .is_some_and(|kind| kind
+                .starts_with(".?AV?$BoundFuncDesc@VMegaClusterInstance@RBX@@$$A6AXXZ$0A@")),
         "Unsupported Terrain Clear ABI"
     );
     let clear_table = memory.read_u64(clear)? as usize;
-    let mut dispatchers = Vec::new();
-    for (slot, method) in vtable_methods(memory, studio, layout, clear_table)?
-        .into_iter()
-        .enumerate()
-    {
-        if let Ok(code) = functions::dispatch_code(memory, studio, layout, method)
-            && functions::void_dispatch_field(&code).is_some()
-        {
-            dispatchers.push((slot * 8, method));
-        }
-    }
-    anyhow::ensure!(
-        dispatchers.len() == 1,
-        "Terrain Clear has no unique verified void dispatcher"
-    );
-    let (slot, target) = dispatchers[0];
+    let (slot, target) = read_image(&studio.path, |image| {
+        accessors::plain_invoker(image, clear_table - studio.base)
+    })?;
+    verify_functions(memory, studio, &[target])?;
+    let target = studio.base + target;
     // Low bit selects the engine dispatcher ABI; aligned legacy member offsets
     // remain available on macOS, which uses a different member-pointer ABI.
     let offset = slot | 1;

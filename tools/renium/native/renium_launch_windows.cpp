@@ -650,7 +650,7 @@ struct OwnCalls
     template <class Call>
     static void guard(HMODULE module, const char* name, Call& original, Call guarded)
     {
-        void** slot = renium_layout::importSlot(module, "USER32.dll", name);
+        void** slot = renium_layout::importSlot(module, name);
         if (!slot)
             return;
         original = reinterpret_cast<Call>(*slot);

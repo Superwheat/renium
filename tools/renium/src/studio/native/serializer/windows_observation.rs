@@ -3,94 +3,35 @@ use super::*;
 // Observation retains its v1 response; capture has a v2 context receipt.
 const OBSERVATION_HEADER_SIZE: usize = 320;
 #[test]
-fn attribute_observation_renews_without_retaining_more_owners() {
-    assert!(
-        crate::system::tools::hidden_command(
-            Path::new(env!("OUT_DIR")).join("renium-attribute-observation-test.exe")
-        )
-        .status()
-        .expect("run attribute observation lifecycle regression")
-        .success()
-    );
+fn attribute_observation_and_its_connections_keep_their_owners() {
+    for test in [
+        "renium-attribute-observation-test.exe",
+        "renium-signal-append-test.exe",
+    ] {
+        let status = crate::system::tools::hidden_command(Path::new(env!("OUT_DIR")).join(test))
+            .status()
+            .expect("run the native ownership tests");
+        assert!(status.success(), "{test} failed: {status}");
+    }
 }
-use crate::system::LockRecover;
 use std::io::{self, Seek, SeekFrom};
 use std::sync::Arc;
 use windows_sys::Win32::Foundation::{
     DUPLICATE_CLOSE_SOURCE, DUPLICATE_SAME_ACCESS, DuplicateHandle,
 };
 use windows_sys::Win32::System::Threading::{CreateEventW, GetCurrentProcess, SetEvent};
-#[path = "windows_observation_signal.rs"]
-pub(super) mod signal;
-
 #[derive(Clone)]
 struct Prepared {
-    trace: signal::ObservationTrace,
-    relay: signal::RelayTrace,
+    trace: signals::ObservationTrace,
+    relay: signals::RelayTrace,
     code: Arc<Vec<(usize, Vec<u8>)>>,
 }
-struct Cached {
-    len: u64,
-    modified: Option<SystemTime>,
-    result: std::result::Result<Prepared, String>,
-}
-static CACHE: OnceLock<Mutex<HashMap<PathBuf, Cached>>> = OnceLock::new();
+static SIGNALS: PerBuild<Prepared> = PerBuild::new();
 
-fn prepared(
-    memory: &ProcessMemory,
-    studio: &ModuleEntry,
-    model: &ActiveDataModel,
-) -> Result<Prepared> {
-    let metadata = fs::metadata(&studio.path)?;
-    let modified = metadata.modified().ok();
-    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Some(cached) = cache
-        .lock_recover()
-        .get(&studio.path)
-        .filter(|entry| entry.len == metadata.len() && entry.modified == modified)
-    {
-        return cached.result.clone().map_err(anyhow::Error::msg);
-    }
-    // A disappearing/loading session is not an unsupported executable layout.
-    // Only cache the file-backed discovery result, never a transient live read.
-    let history = model
-        .roots
-        .iter()
-        .find(|root| {
-            read_instance_class(memory, root.instance, model.layout).as_deref()
-                == Some("ChangeHistoryService")
-        })
-        .context("Studio history service is unavailable for signal discovery")?;
-    let descriptor =
-        find_class_member_descriptor(memory, history.instance, model.layout, "SetEnabled")?;
-    anyhow::ensure!(
-        read_rtti_type(memory, descriptor, studio.base, studio.size)
-            .as_deref()
-            .is_some_and(|kind| matches_bound_func_rtti(
-                kind,
-                ".?AV?$BoundFuncDesc@VChangeHistoryService@RBX@@$$A6AX_N@Z$0A@$00@Reflection@RBX@@",
-            )),
-        "Studio SetEnabled signature changed"
-    );
-    let layout = package_layout(&studio.path)?;
-    let table = memory.read_u64(descriptor)? as usize;
-    let (_, address) = properties::function_binding(memory, studio, &layout, descriptor, table)?;
-    let mapped = ImageView::open(&studio.path)?;
-    let bytes = mapped.bytes();
-    let result = (|| {
-        let image = PeImage::parse(bytes)?;
-        let mut candidates = vec![signal::discover(
-            &image,
-            address
-                .checked_sub(studio.base)
-                .context("Signal method is outside Studio")?,
-        )?];
-        anyhow::ensure!(
-            candidates.len() == 1,
-            "Studio attribute signal layout is unrecognized; Renium's detector needs updating"
-        );
-        let trace = candidates.remove(0);
-        let relay = signal::relay_binding(&image)?;
+fn prepared(path: &Path) -> Result<Prepared> {
+    SIGNALS.get(path, |image| {
+        let trace = signals::observation(image)?;
+        let relay = signals::relay(image)?;
         let code = trace
             .functions
             .iter()
@@ -98,7 +39,7 @@ fn prepared(
             .map(|&rva| {
                 let offset = image.rva_to_offset(rva)?;
                 let (_, end) = image.function_bounds(offset)?;
-                Ok((rva, bytes[offset..end].to_vec()))
+                Ok((rva, image.bytes[offset..end].to_vec()))
             })
             .collect::<Result<Vec<_>>>()?;
         Ok(Prepared {
@@ -106,24 +47,11 @@ fn prepared(
             relay,
             code: Arc::new(code),
         })
-    })()
-    .map_err(|error: anyhow::Error| format!("{error:#}"));
-    cache.lock_recover().insert(
-        studio.path.clone(),
-        Cached {
-            len: metadata.len(),
-            modified,
-            result: result.clone(),
-        },
-    );
-    result.map_err(anyhow::Error::msg)
+    })
 }
-pub(super) fn probe(
-    memory: &ProcessMemory,
-    studio: &ModuleEntry,
-    model: &ActiveDataModel,
-) -> Result<serde_json::Value> {
-    let binding = prepared(memory, studio, model)?;
+
+pub(super) fn probe(memory: &ProcessMemory, studio: &ModuleEntry) -> Result<serde_json::Value> {
+    let binding = prepared(&studio.path)?;
     for (rva, code) in binding.code.iter() {
         anyhow::ensure!(
             memory.read_vec(studio.base + rva, code.len())? == *code,
@@ -326,7 +254,7 @@ fn begin_observation(
     let layout = package_layout(&studio.path)?;
     verify_loaded_image(&memory, studio, layout.image_stamp)?;
     let mut model = active_data_model(pid, &memory, studio, layout.data, title)?;
-    let prepared = prepared(&memory, studio, &model)?;
+    let prepared = prepared(&studio.path)?;
     for (rva, code) in prepared.code.iter() {
         anyhow::ensure!(
             memory.read_vec(studio.base + rva, code.len())? == *code,
@@ -344,7 +272,7 @@ fn begin_observation(
         &memory,
         studio,
         &layout,
-        studio.base + layout.submit_task,
+        studio.base + layout.tasks.submit,
         64,
     )?;
     let parent = properties::parent_offset(&memory, &model)?;
@@ -379,8 +307,8 @@ fn begin_observation(
             let changed =
                 find_class_member_descriptor(&memory, target.instance, model.layout, "Changed")?;
             anyhow::ensure!(
-                read_rtti_type(&memory, changed, studio.base, studio.size).as_deref()
-                    == Some(signal::RELAY_DESCRIPTOR),
+                read_rtti_type(&memory, changed, studio.base, studio.size)
+                    .is_some_and(|kind| kind.starts_with(signals::RELAY)),
                 "Native attribute relay signature changed"
             );
             let relay = prepared.relay;
@@ -400,7 +328,7 @@ fn begin_observation(
         })
         .transpose()?;
     model.roots = select_capture_roots(&roots, services)?;
-    let (_, serializer, _) = studio_layout(&studio.path)?;
+    let serializer = serializer_trace(&studio.path)?;
     let helper = ensure_helper_loaded(pid, &memory, &modules)?;
     let entry = helper.export("ReniumObserveAttributesLease")?;
     let mut nonce = [0u8; 16];
@@ -459,7 +387,7 @@ fn begin_observation(
     }
     for (offset, value) in [
         (PARAM_TASK_CONTEXT, context),
-        (PARAM_SUBMIT_TASK, studio.base + layout.submit_task),
+        (PARAM_SUBMIT_TASK, studio.base + layout.tasks.submit),
         (PARAM_WINDOW, window.0),
         (PARAM_SIZE + 8, studio.base + prepared.trace.ensure),
         (PARAM_SIZE + 16, studio.base + prepared.trace.allocate),

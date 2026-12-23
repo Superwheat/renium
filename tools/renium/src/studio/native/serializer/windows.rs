@@ -1,10 +1,14 @@
-use super::probes::NativeOperation;
+use super::probes::{NativeOperation, Unjudged};
+use super::x64;
+use super::x64::engine::{self, ContinuationAbi, SerializerTrace, TASK_MANAGER, TaskQueue};
+use super::x64::image::{PeImage, PeSection, read_i32, read_u32, read_u64, slice};
+use super::x64::{accessors, flow, frames, history, loader, reflection, requests, signals};
 #[path = "windows_task_abi.rs"]
 mod task_abi;
 #[path = "windows_task_context.rs"]
 mod task_context;
 use std::cell::Cell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use task_context::*;
 #[path = "windows_capture_roots.rs"]
 mod capture_roots;
@@ -23,13 +27,14 @@ use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result, bail};
-use memchr::memmem;
 #[path = "windows_audio.rs"]
 mod audio;
+#[path = "windows_file.rs"]
+mod file;
 #[path = "windows_fps.rs"]
 mod fps;
 #[path = "windows_gamepad.rs"]
@@ -38,9 +43,7 @@ mod gamepad;
 mod image;
 #[path = "windows_import.rs"]
 mod import;
-#[path = "windows_loader.rs"]
-mod loader;
-use image::ImageView;
+use image::{Functions, ImageView, PerBuild, read_image};
 #[path = "windows_layout.rs"]
 mod layout;
 #[path = "windows_observation.rs"]
@@ -140,29 +143,14 @@ const MAX_ROOTS: usize = 256;
 const REMOTE_TIMEOUT: u32 = 20_000;
 const PACKAGE_UNMODIFIED_STATE: i64 = u32::MAX as i64;
 
-static TRACES: OnceLock<Mutex<HashMap<PathBuf, CachedTrace>>> = OnceLock::new();
-static LAYOUTS: OnceLock<Mutex<HashMap<PathBuf, CachedLayout>>> = OnceLock::new();
+static SERIALIZERS: PerBuild<SerializerTrace> = PerBuild::new();
+static TASK_QUEUES: PerBuild<TaskQueue> = PerBuild::new();
+static LAYOUTS: PerBuild<PackageLayout> = PerBuild::new();
+static LOADERS: PerBuild<loader::LoaderTrace> = PerBuild::new();
+static HISTORIES: PerBuild<history::HistoryTrace> = PerBuild::new();
 static DATA_MODELS: OnceLock<Mutex<HashMap<u32, CachedDataModel>>> = OnceLock::new();
 type HelperExports = std::sync::Arc<HashMap<String, usize>>;
 static HELPER_EXPORT_RVAS: OnceLock<Mutex<HashMap<u64, HelperExports>>> = OnceLock::new();
-static PACKAGE_LAYOUTS: OnceLock<Mutex<HashMap<PathBuf, CachedPackageLayout>>> = OnceLock::new();
-struct CachedTrace {
-    len: u64,
-    modified: Option<SystemTime>,
-    trace: SerializerTrace,
-}
-struct CachedLayout {
-    len: u64,
-    modified: Option<SystemTime>,
-    data: PeSection,
-    trace: SerializerTrace,
-    image_stamp: [u32; 3],
-}
-struct CachedPackageLayout {
-    len: u64,
-    modified: Option<SystemTime>,
-    layout: PackageLayout,
-}
 #[derive(Clone)]
 struct CachedDataModel {
     title: String,
@@ -171,21 +159,11 @@ struct CachedDataModel {
     layout: InstanceLayout,
 }
 
-#[derive(Clone, Copy)]
-struct SerializerTrace {
-    serializer: usize,
-    context_builder: usize,
-    context_destroy: usize,
-    root_collector: usize,
-    deallocator: usize,
-}
-
 #[derive(Clone)]
 struct PackageLayout {
     data: PeSection,
-    rdata: Option<PeSection>,
     text: PeSection,
-    submit_task: usize,
+    tasks: TaskQueue,
     data_model_vtable: Option<usize>,
     image_stamp: [u32; 3],
     function_ranges: std::sync::Arc<[(usize, usize)]>,
@@ -219,6 +197,8 @@ struct ProcessMemory {
     start_identity: Option<String>,
     verified: Cell<bool>,
     task_abi: Cell<Option<u32>>,
+    /// Set when this is a build that only exists as files.
+    file: Option<file::FileMemory>,
 }
 
 const NATIVE_WRITES_DISABLED: &str =
@@ -254,7 +234,19 @@ impl ProcessMemory {
             start_identity: crate::app::update::process_start_identity(pid),
             verified: Cell::new(false),
             task_abi: Cell::new(None),
+            file: None,
         })
+    }
+
+    fn of_file(file: file::FileMemory) -> Self {
+        Self {
+            handle: null_mut(),
+            pid: 0,
+            start_identity: None,
+            verified: Cell::new(false),
+            task_abi: Cell::new(None),
+            file: Some(file),
+        }
     }
 
     fn authorize(&self, operation: NativeOperation, title: &str) -> Result<()> {
@@ -304,10 +296,14 @@ impl ProcessMemory {
             start_identity: crate::app::update::process_start_identity(pid),
             verified: Cell::new(false),
             task_abi: Cell::new(None),
+            file: None,
         })
     }
 
     fn read(&self, address: usize, output: &mut [u8]) -> Result<()> {
+        if let Some(file) = &self.file {
+            return file.read(address, output);
+        }
         let mut read = 0;
         let ok = unsafe {
             ReadProcessMemory(
@@ -471,6 +467,9 @@ impl RemoteAllocation<'_> {
 
 impl Drop for ProcessMemory {
     fn drop(&mut self) {
+        if self.handle.is_null() {
+            return;
+        }
         unsafe {
             CloseHandle(self.handle);
         }
@@ -504,1011 +503,52 @@ struct ModuleEntry {
     path: PathBuf,
 }
 
-#[derive(Clone, Copy)]
-struct PeSection {
-    name: [u8; 8],
-    virtual_size: usize,
-    virtual_address: usize,
-    raw_size: usize,
-    raw_offset: usize,
-    characteristics: u32,
+fn serializer_trace(path: &Path) -> Result<SerializerTrace> {
+    SERIALIZERS.get(path, engine::serializer)
 }
 
-struct PeImage<'a> {
-    bytes: &'a [u8],
-    image_base: usize,
-    sections: Vec<PeSection>,
-    image_stamp: [u32; 3],
-}
-
-impl<'a> PeImage<'a> {
-    fn parse(bytes: &'a [u8]) -> Result<Self> {
-        if bytes.len() < 0x40 {
-            bail!("Studio executable is too small");
-        }
-        let pe_offset = read_u32(bytes, 0x3c)? as usize;
-        if read_u32(bytes, pe_offset)? != 0x4550 {
-            bail!("Studio executable is not PE");
-        }
-        let section_count = read_u16(bytes, pe_offset + 6)? as usize;
-        let optional_size = read_u16(bytes, pe_offset + 20)? as usize;
-        let optional_offset = pe_offset + 24;
-        if optional_size < 68 {
-            bail!("Studio executable optional header is truncated");
-        }
-        if read_u16(bytes, optional_offset)? != 0x20b {
-            bail!("Studio executable is not PE32+");
-        }
-        let image_base = read_u64(bytes, optional_offset + 24)? as usize;
-        let section_offset = optional_offset + optional_size;
-        slice(
-            bytes,
-            section_offset,
-            section_count
-                .checked_mul(40)
-                .context("Studio section table overflowed")?,
-        )?;
-        let mut sections = Vec::with_capacity(section_count);
-        for index in 0..section_count {
-            let offset = section_offset + index * 40;
-            let mut name = [0; 8];
-            name.copy_from_slice(slice(bytes, offset, 8)?);
-            sections.push(PeSection {
-                name,
-                virtual_size: read_u32(bytes, offset + 8)? as usize,
-                virtual_address: read_u32(bytes, offset + 12)? as usize,
-                raw_size: read_u32(bytes, offset + 16)? as usize,
-                raw_offset: read_u32(bytes, offset + 20)? as usize,
-                characteristics: read_u32(bytes, offset + 36)?,
-            });
-        }
-        for section in &sections {
-            slice(bytes, section.raw_offset, section.raw_size)?;
-        }
-        Ok(Self {
-            bytes,
-            image_base,
-            sections,
-            image_stamp: [
-                read_u32(bytes, pe_offset + 8)?,
-                read_u32(bytes, optional_offset + 56)?,
-                read_u32(bytes, optional_offset + 64)?,
-            ],
-        })
-    }
-
-    fn section(&self, name: &[u8]) -> Result<PeSection> {
-        self.sections
-            .iter()
-            .copied()
-            .find(|section| {
-                let end = section
-                    .name
-                    .iter()
-                    .position(|byte| *byte == 0)
-                    .unwrap_or(section.name.len());
-                &section.name[..end] == name
-            })
-            .with_context(|| {
-                format!(
-                    "Studio executable is missing {}",
-                    String::from_utf8_lossy(name)
-                )
-            })
-    }
-
-    fn offset_to_rva(&self, offset: usize) -> Result<usize> {
-        for section in &self.sections {
-            if offset >= section.raw_offset && offset < section.raw_offset + section.raw_size {
-                return Ok(section.virtual_address + offset - section.raw_offset);
-            }
-        }
-        bail!("Studio file offset 0x{offset:X} is not mapped")
-    }
-
-    fn rva_to_offset(&self, rva: usize) -> Result<usize> {
-        for section in &self.sections {
-            if rva >= section.virtual_address && rva < section.virtual_address + section.raw_size {
-                return Ok(section.raw_offset + rva - section.virtual_address);
-            }
-        }
-        bail!("Studio RVA 0x{rva:X} is not mapped")
-    }
-
-    fn call_target(&self, offset: usize) -> Result<usize> {
-        if self.bytes.get(offset) != Some(&0xE8) {
-            bail!("Expected a direct Studio call at file offset 0x{offset:X}");
-        }
-        let displacement = read_i32(self.bytes, offset + 1)? as isize;
-        let source = self.offset_to_rva(offset + 5)? as isize;
-        let target = source
-            .checked_add(displacement)
-            .context("Studio call target overflowed")?;
-        let target = usize::try_from(target).context("Studio call target was negative")?;
-        self.require_executable_rva(target)?;
-        Ok(target)
-    }
-
-    fn require_executable_rva(&self, rva: usize) -> Result<()> {
-        if !self.sections.iter().any(|section| {
-            section.characteristics & 0x2000_0000 != 0
-                && rva
-                    .checked_sub(section.virtual_address)
-                    .is_some_and(|offset| offset < section.raw_size)
-        }) {
-            bail!("Studio function target 0x{rva:X} is outside executable code");
-        }
-        Ok(())
-    }
-
-    fn function_end(&self, offset: usize) -> Result<usize> {
-        self.function_bounds(offset).map(|(_, end)| end)
-    }
-
-    fn function_bounds(&self, offset: usize) -> Result<(usize, usize)> {
-        let target = self.offset_to_rva(offset)?;
-        let table = self.section(b".pdata")?;
-        let (mut low, mut high) = (0, table.raw_size / 12);
-        while low < high {
-            let middle = low + (high - low) / 2;
-            let entry = table.raw_offset + middle * 12;
-            let begin = read_u32(self.bytes, entry)? as usize;
-            let end = read_u32(self.bytes, entry + 4)? as usize;
-            if target < begin {
-                high = middle;
-            } else if target >= end {
-                low = middle + 1;
-            } else {
-                return Ok((self.rva_to_offset(begin)?, self.rva_to_offset(end - 1)? + 1));
-            }
-        }
-        bail!("Studio call site has no x64 unwind function boundary")
-    }
-}
-
-fn read_u16(bytes: &[u8], offset: usize) -> Result<u16> {
-    Ok(u16::from_le_bytes(slice(bytes, offset, 2)?.try_into()?))
-}
-
-fn read_u32(bytes: &[u8], offset: usize) -> Result<u32> {
-    Ok(u32::from_le_bytes(slice(bytes, offset, 4)?.try_into()?))
-}
-
-fn read_i32(bytes: &[u8], offset: usize) -> Result<i32> {
-    Ok(i32::from_le_bytes(slice(bytes, offset, 4)?.try_into()?))
-}
-
-fn read_u64(bytes: &[u8], offset: usize) -> Result<u64> {
-    Ok(u64::from_le_bytes(slice(bytes, offset, 8)?.try_into()?))
-}
-
-fn slice(bytes: &[u8], offset: usize, size: usize) -> Result<&[u8]> {
-    bytes
-        .get(offset..offset.saturating_add(size))
-        .context("Studio executable structure is truncated")
-}
-
-fn pattern_matches<'a>(
-    bytes: &'a [u8],
-    pattern: &'a [u8],
-    start: usize,
-    end: usize,
-) -> impl Iterator<Item = usize> + 'a {
-    let range = if pattern.is_empty() || end < start || end - start < pattern.len() {
-        &bytes[0..0]
-    } else {
-        bytes.get(start..end).unwrap_or(&[])
+/// The search comes first; a signed patch only helps where it finds nothing.
+fn task_queue(path: &Path) -> Result<TaskQueue> {
+    use crate::studio::native::patches;
+    let patched = || {
+        let locators = patches::installed_patch_for_executable(path)?
+            .windows_x64?
+            .locators;
+        let submit = patches::parse_hex_rva(locators.submit_task_rva.as_deref()?)?;
+        read_image(path, |image| engine::task_queue(image, submit)).ok()
     };
-    let finder = memmem::Finder::new(pattern);
-    let mut cursor = 0;
-    std::iter::from_fn(move || {
-        if pattern.is_empty() {
-            return None;
-        }
-        let offset = cursor + finder.find(range.get(cursor..)?)?;
-        cursor = offset + 1;
-        Some(start + offset)
-    })
-}
-
-fn unique_match(matches: impl Iterator<Item = usize>) -> (Option<usize>, usize) {
-    matches.take(2).fold((None, 0), |(first, count), offset| {
-        (first.or(Some(offset)), count + 1)
-    })
-}
-
-fn trace_serializer(path: &Path, bytes: &[u8]) -> Result<SerializerTrace> {
-    let metadata =
-        fs::metadata(path).with_context(|| format!("Could not inspect {}", path.display()))?;
-    let modified = metadata.modified().ok();
-    let cache = TRACES.get_or_init(|| Mutex::new(HashMap::new()));
-    let cached = cache
-        .lock_recover()
-        .get(path)
-        .filter(|cached| cached.len == metadata.len() && cached.modified == modified)
-        .map(|cached| cached.trace);
-    if let Some(trace) = cached {
-        return Ok(trace);
-    }
-
-    let image = PeImage::parse(bytes)?;
-    let text = image.section(b".text")?;
-    let start = text.raw_offset;
-    let end = start + text.raw_size;
-    // Match the calling convention, not the compiler's register allocation or
-    // stack locations. Relationships between operands are checked below.
-    let signature = masked(
-        "4C 89 ?? ?? 49 8B ?? 48 8D 4D ?? E8 ?? ?? ?? ?? 48 8B D3 48 8D 8D ?? ?? ?? ?? E8 ?? ?? ?? ?? 90 \
-         4C 89 ?? 24 38 4C 89 ?? 24 30 48 8D 45 ?? 48 89 44 24 28 44 89 ?? 24 20 \
-         4C 8D 8D ?? ?? ?? ?? 4D 8B ?? 48 8D 55 ?? 48 8D 8D ?? ?? ?? ?? E8 ?? ?? ?? ??",
-    )?;
-    let (mut sequence, mut sequence_count) = unique_match(
-        find_masked_where(bytes, &signature, start, end, |sequence| {
-            let b = &bytes[*sequence..*sequence + signature.len()];
-            serializer_operands_consistent(b)
+    TASK_QUEUES
+        .get(path, |image| {
+            engine::task_queue(image, engine::submit_task(image)?)
         })
-        .into_iter(),
-    );
-    if sequence_count != 1 {
-        let mut patched_sig = crate::studio::native::patches::installed_patch_for_executable(path)
-            .and_then(|entry| entry.windows_x64)
-            .and_then(|win| win.locators.serializer_signature);
-        if patched_sig.is_none()
-            && crate::studio::native::patches::maybe_auto_fetch_for_executable(path)
-        {
-            patched_sig = crate::studio::native::patches::installed_patch_for_executable(path)
-                .and_then(|entry| entry.windows_x64)
-                .and_then(|win| win.locators.serializer_signature);
-        }
-        if let Some(raw_sig) = patched_sig
-            && let Ok(override_sig) = masked(&raw_sig)
-        {
-            let found = unique_match(
-                find_masked_where(bytes, &override_sig, start, end, |seq| {
-                    let b = &bytes[*seq..*seq + override_sig.len()];
-                    b.len() >= 82 && serializer_operands_consistent(b)
+        .or_else(|error| {
+            patched()
+                .or_else(|| {
+                    patches::maybe_auto_fetch_for_executable(path)
+                        .then(patched)
+                        .flatten()
                 })
-                .into_iter(),
-            );
-            sequence = found.0;
-            sequence_count = found.1;
-        }
-    }
-    if sequence_count != 1 {
-        bail!(
-            "Studio serializer signature matched {} locations",
-            sequence_count
-        );
-    }
-    let sequence = sequence.expect("serializer signature count was validated");
-    let root_collector = image.call_target(sequence + 11)?;
-    let context_builder = image.call_target(sequence + 26)?;
-    let wrapper = image.call_target(sequence + 77)?;
-    let context_offset = read_i32(bytes, sequence + 22)?;
-    let result_offset = read_i32(bytes, sequence + 73)?;
-    let mut destroy_pattern = hex("C6850000000000488D8D00000000E8")?;
-    destroy_pattern[2..6].copy_from_slice(
-        &result_offset
-            .checked_add(8)
-            .context("Studio result offset overflowed")?
-            .to_le_bytes(),
-    );
-    destroy_pattern[10..14].copy_from_slice(&context_offset.to_le_bytes());
-    let (destroy_match, destroy_count) = unique_match(pattern_matches(
-        bytes,
-        &destroy_pattern,
-        sequence,
-        image.function_end(sequence)?,
-    ));
-    if destroy_count != 1 {
-        bail!(
-            "Studio context cleanup signature matched {} locations",
-            destroy_count
-        );
-    }
-    let destroy_match = destroy_match.expect("cleanup signature count was validated");
-    let context_destroy = image.call_target(destroy_match + 14)?;
-    let mut deallocator_suffix = hex("0F57C0F30F7F4588")?;
-    deallocator_suffix[7] = bytes[sequence + 10];
-    let (deallocator_call, deallocator_count) = unique_match(
-        (destroy_match + destroy_pattern.len()
-            ..(destroy_match + destroy_pattern.len() + 0x100).min(bytes.len()))
-            .filter(|offset| {
-                bytes.get(*offset) == Some(&0xE8)
-                    && slice(bytes, offset + 5, deallocator_suffix.len())
-                        .is_ok_and(|value| value == deallocator_suffix)
-            }),
-    );
-    if deallocator_count != 1 {
-        bail!(
-            "Studio deallocator signature matched {} locations",
-            deallocator_count
-        );
-    }
-    let deallocator =
-        image.call_target(deallocator_call.expect("deallocator signature count was validated"))?;
-    let serializer = serializer_implementation(&image, wrapper)?;
-    let trace = SerializerTrace {
-        serializer,
-        context_builder,
-        context_destroy,
-        root_collector,
-        deallocator,
-    };
-    cache.lock_recover().insert(
-        path.to_path_buf(),
-        CachedTrace {
-            len: metadata.len(),
-            modified,
-            trace,
-        },
-    );
-    Ok(trace)
-}
-
-fn decoded_function(image: &PeImage<'_>, rva: usize) -> Result<Vec<iced_x86::Instruction>> {
-    let offset = image.rva_to_offset(rva)?;
-    let end = image.function_end(offset)?;
-    Ok(iced_x86::Decoder::with_ip(
-        64,
-        &image.bytes[offset..end],
-        rva as u64,
-        iced_x86::DecoderOptions::NONE,
-    )
-    .into_iter()
-    .collect())
-}
-
-fn direct_calls(image: &PeImage<'_>, rva: usize) -> Result<Vec<usize>> {
-    decoded_function(image, rva)?
-        .into_iter()
-        .filter(|i| {
-            i.mnemonic() == iced_x86::Mnemonic::Call
-                && i.op0_kind() == iced_x86::OpKind::NearBranch64
+                .ok_or(error)
         })
-        .map(|i| {
-            let target = i.near_branch_target() as usize;
-            image.require_executable_rva(target)?;
-            Ok(target)
-        })
-        .collect()
-}
-
-fn serializer_implementation(image: &PeImage<'_>, wrapper: usize) -> Result<usize> {
-    let stream_write = serializer_stream_write(image)?;
-    let mut candidates = HashSet::new();
-    for callee in direct_calls(image, wrapper)? {
-        for callback in serializer_callback_methods(image, callee)? {
-            if let Some(target) = serializer_callback_target(image, callback)
-                && serializer_stream_contract(image, target, stream_write)?
-            {
-                candidates.insert(target);
-            }
-        }
-    }
-    anyhow::ensure!(
-        candidates.len() == 1,
-        "Studio serializer wrapper resolved {} implementations",
-        candidates.len()
-    );
-    Ok(*candidates.iter().next().unwrap())
-}
-
-fn serializer_callback_methods(image: &PeImage<'_>, wrapper: usize) -> Result<HashSet<usize>> {
-    let mut candidates = HashSet::new();
-    for instruction in decoded_function(image, wrapper)? {
-        if instruction.mnemonic() != iced_x86::Mnemonic::Lea
-            || !instruction.is_ip_rel_memory_operand()
-        {
-            continue;
-        }
-        let Ok(table) = image.rva_to_offset(instruction.ip_rel_memory_address() as usize) else {
-            continue;
-        };
-        // Follow the referenced callable table, independent of its method slots
-        // or the compiler's wrapper prologue. In 0.745 the std::function vtable
-        // became a table with both ostream and string-buffer invoke methods.
-        for slot in (0..128).step_by(8) {
-            let Ok(address) = read_u64(image.bytes, table + slot) else {
-                break;
-            };
-            let Some(rva) = (address as usize).checked_sub(image.image_base) else {
-                break;
-            };
-            if image.require_executable_rva(rva).is_err() {
-                break;
-            }
-            candidates.insert(rva);
-        }
-    }
-    Ok(candidates)
-}
-
-fn serializer_callback_target(image: &PeImage<'_>, callback: usize) -> Option<usize> {
-    use iced_x86::{Mnemonic, OpKind, Register};
-    #[derive(Clone, Copy, Eq, PartialEq)]
-    enum Value {
-        Capture(u64, usize),
-        Zero,
-        StackPtr(i64),
-    }
-    #[derive(Clone, Copy, Eq, PartialEq)]
-    enum StackArg {
-        Capture(u64, usize),
-        Zero,
-    }
-    // Track the captured fields forwarded to the helper's serializer ABI.
-    // Field positions are relative to the first capture: a callable may have a
-    // vptr header (0.744), no header (0.745), address outgoing slots via an
-    // entry-RSP alias register, or pass a second trailing null argument (0.750).
-    let mut registers = HashMap::new();
-    let mut stack = HashMap::new();
-    let mut frame = None;
-    let mut rsp_delta = 0i64;
-    for i in decoded_function(image, callback).ok()? {
-        match i.mnemonic() {
-            Mnemonic::Sub
-                if i.op0_register() == Register::RSP
-                    && matches!(
-                        i.op1_kind(),
-                        OpKind::Immediate8to64 | OpKind::Immediate32to64
-                    )
-                    && frame.is_none() =>
-            {
-                let size = i.immediate(1);
-                rsp_delta = rsp_delta.checked_sub(i64::try_from(size).ok()?)?;
-                frame = Some(size);
-            }
-            Mnemonic::Mov
-                if i.op0_kind() == OpKind::Register
-                    && i.op1_kind() == OpKind::Register
-                    && i.op1_register() == Register::RSP
-                    && i.op0_register() != Register::RSP =>
-            {
-                registers.insert(i.op0_register().full_register(), Value::StackPtr(rsp_delta));
-            }
-            // An 8- or 16-bit xor leaves the upper bits of the register as they were.
-            Mnemonic::Xor
-                if i.op0_kind() == OpKind::Register
-                    && i.op1_kind() == OpKind::Register
-                    && i.op0_register() == i.op1_register()
-                    && i.op0_register().size() >= 4 =>
-            {
-                registers.insert(i.op0_register().full_register(), Value::Zero);
-            }
-            Mnemonic::Mov
-                if i.op0_kind() == OpKind::Register
-                    && matches!(
-                        i.op1_kind(),
-                        OpKind::Immediate32 | OpKind::Immediate32to64 | OpKind::Immediate64
-                    )
-                    && i.immediate(1) == 0 =>
-            {
-                registers.insert(i.op0_register().full_register(), Value::Zero);
-            }
-            Mnemonic::Mov
-                if i.op0_kind() == OpKind::Register
-                    && i.op1_kind() == OpKind::Memory
-                    && i.memory_base() == Register::RCX
-                    && i.memory_index() == Register::None
-                    && !registers.contains_key(&Register::RCX) =>
-            {
-                registers.insert(
-                    i.op0_register().full_register(),
-                    Value::Capture(i.memory_displacement64(), i.memory_size().size()),
-                );
-            }
-            Mnemonic::Mov
-                if i.op0_kind() == OpKind::Memory && i.memory_index() == Register::None =>
-            {
-                let base_delta = if i.memory_base() == Register::RSP {
-                    rsp_delta
-                } else if let Some(&Value::StackPtr(delta)) =
-                    registers.get(&i.memory_base().full_register())
-                {
-                    delta
-                } else {
-                    return None;
-                };
-                let slot = u64::try_from(
-                    base_delta
-                        .checked_sub(rsp_delta)?
-                        .checked_add(i.memory_displacement64() as i64)?,
-                )
-                .ok()?;
-                let value = match i.op1_kind() {
-                    OpKind::Register => match *registers.get(&i.op1_register().full_register())? {
-                        Value::Capture(offset, size) if size == i.memory_size().size() => {
-                            StackArg::Capture(offset, size)
-                        }
-                        Value::Zero if i.memory_size().size() == 8 => StackArg::Zero,
-                        _ => return None,
-                    },
-                    OpKind::Immediate32to64
-                        if i.immediate32to64() == 0 && i.memory_size().size() == 8 =>
-                    {
-                        StackArg::Zero
-                    }
-                    _ => return None,
-                };
-                stack.insert(slot, value);
-            }
-            Mnemonic::Call if i.op0_kind() == OpKind::NearBranch64 => {
-                let Some(&Value::Capture(base, width)) = registers.get(&Register::RCX) else {
-                    return None;
-                };
-                base.checked_add(0x48)?;
-                let register_args = [Register::RCX, Register::RDX, Register::R8, Register::R9];
-                let valid_registers = register_args.iter().enumerate().all(|(n, reg)| {
-                    registers.get(reg) == Some(&Value::Capture(base + n as u64 * 8, 8))
-                });
-                let valid_stack = (0..6).all(|n| {
-                    stack.get(&(0x20 + n * 8))
-                        == Some(&StackArg::Capture(
-                            base + 0x20 + n * 8,
-                            if n == 0 { 4 } else { 8 },
-                        ))
-                });
-                let trailing_zeros = match (stack.len(), stack.get(&0x50), stack.get(&0x58)) {
-                    (7, Some(&StackArg::Zero), None) => Some(0x58u64),
-                    (8, Some(&StackArg::Zero), Some(&StackArg::Zero)) => Some(0x60u64),
-                    _ => None,
-                };
-                let target = i.near_branch_target() as usize;
-                return (width == 8
-                    && trailing_zeros.is_some_and(|min_frame| {
-                        frame.is_some_and(|size| size >= min_frame && size % 16 == 8)
-                    })
-                    && valid_registers
-                    && valid_stack
-                    && image.require_executable_rva(target).is_ok())
-                .then_some(target);
-            }
-            Mnemonic::Nop => {}
-            _ => return None,
-        }
-    }
-    None
-}
-
-fn serializer_stream_write(image: &PeImage<'_>) -> Result<usize> {
-    const WRITE: &str = "?write@?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV12@PEBD_J@Z";
-    // The on-disk IAT contains import-by-name RVAs, not loaded function pointers.
-    let (rva, size) = probes::directory(image, 12)?;
-    let table = image.rva_to_offset(rva)?;
-    let mut slots = Vec::new();
-    for slot in (0..size).step_by(8) {
-        let name = read_u64(image.bytes, table + slot)?;
-        if name != 0
-            && name < u32::MAX as u64
-            && probes::image_string(image, name as usize + 2).ok() == Some(WRITE)
-        {
-            slots.push(rva + slot);
-        }
-    }
-    anyhow::ensure!(
-        slots.len() == 1,
-        "Studio ostream write import is not unique"
-    );
-    Ok(slots[0])
-}
-
-fn serializer_stream_contract(
-    image: &PeImage<'_>,
-    target: usize,
-    stream_write: usize,
-) -> Result<bool> {
-    use iced_x86::{Mnemonic, OpKind};
-    let mut header = false;
-    let mut writes_stream = false;
-    let mut chunks = HashSet::new();
-    for i in decoded_function(image, target)? {
-        header |= i.mnemonic() == Mnemonic::Mov
-            && i.op1_kind() == OpKind::Immediate64
-            && i.immediate64() == u64::from_le_bytes(*b"<roblox!");
-        writes_stream |= i.mnemonic() == Mnemonic::Call
-            && i.is_ip_rel_memory_operand()
-            && i.ip_rel_memory_address() as usize == stream_write;
-        if i.mnemonic() == Mnemonic::Lea
-            && i.is_ip_rel_memory_operand()
-            && let Ok(name) = probes::image_string(image, i.ip_rel_memory_address() as usize)
-            && matches!(name, "INST" | "PROP" | "PRNT" | "END")
-        {
-            chunks.insert(name);
-        }
-    }
-    // Both 0.745 invoke methods write binary chunks. Only this one accepts the
-    // std::ostream supplied by Renium's helper; the string-buffer ABI is unsafe.
-    Ok(header && writes_stream && chunks.len() == 4)
-}
-
-fn serializer_operands_consistent(b: &[u8]) -> bool {
-    let zero_register = (b[2] >> 3) & 7;
-    b[2] & 0xc7 == 0x45
-        && [b[34], b[39], b[53]]
-            .iter()
-            .all(|operand| *operand == (0x44 | (zero_register << 3)))
-        && b[6] & 0xf8 == 0x10
-        && b[65] == (b[6] & 7)
-        && b[3] == b[10].wrapping_add(32)
-        && b[45] == b[10]
-        && b[22..26] == b[59..63]
-        && read_i32(b, 73).ok() == read_i32(b, 22).ok().and_then(|value| value.checked_add(96))
-}
-
-fn studio_layout(path: &Path) -> Result<(PeSection, SerializerTrace, [u32; 3])> {
-    let metadata =
-        fs::metadata(path).with_context(|| format!("Could not inspect {}", path.display()))?;
-    let modified = metadata.modified().ok();
-    let cache = LAYOUTS.get_or_init(|| Mutex::new(HashMap::new()));
-    let cached = cache
-        .lock_recover()
-        .get(path)
-        .filter(|cached| cached.len == metadata.len() && cached.modified == modified)
-        .map(|cached| (cached.data, cached.trace, cached.image_stamp));
-    if let Some(layout) = cached {
-        return Ok(layout);
-    }
-    let mapped =
-        ImageView::open(path).with_context(|| format!("Could not read {}", path.display()))?;
-    let executable = mapped.bytes();
-    let image = PeImage::parse(executable)?;
-    let data = image.section(b".data")?;
-    let trace = trace_serializer(path, executable)?;
-    cache.lock_recover().insert(
-        path.to_path_buf(),
-        CachedLayout {
-            len: metadata.len(),
-            modified,
-            data,
-            trace,
-            image_stamp: image.image_stamp,
-        },
-    );
-    Ok((data, trace, image.image_stamp))
-}
-
-fn hex(value: &str) -> Result<Vec<u8>> {
-    if !value.len().is_multiple_of(2) {
-        bail!("Invalid byte pattern");
-    }
-    (0..value.len())
-        .step_by(2)
-        .map(|index| {
-            u8::from_str_radix(&value[index..index + 2], 16).context("Invalid byte pattern")
-        })
-        .collect()
-}
-
-fn masked(value: &str) -> Result<Vec<Option<u8>>> {
-    value
-        .split_ascii_whitespace()
-        .map(|token| {
-            if token == "??" {
-                Ok(None)
-            } else {
-                u8::from_str_radix(token, 16)
-                    .map(Some)
-                    .context("Invalid masked byte pattern")
-            }
-        })
-        .collect()
-}
-
-fn find_masked_where(
-    bytes: &[u8],
-    pattern: &[Option<u8>],
-    start: usize,
-    end: usize,
-    accept: impl FnMut(&usize) -> bool,
-) -> Vec<usize> {
-    if pattern.is_empty() || end < start || end > bytes.len() || end - start < pattern.len() {
-        return Vec::new();
-    }
-    // A long literal run is much more selective than the common first opcode.
-    let (mut anchor_index, mut anchor_len, mut run_start) = (0, 0, 0);
-    for (index, byte) in pattern.iter().enumerate() {
-        if byte.is_none() {
-            run_start = index + 1;
-        } else if index + 1 - run_start > anchor_len {
-            anchor_index = run_start;
-            anchor_len = index + 1 - run_start;
-        }
-    }
-    if anchor_len == 0 {
-        return Vec::new();
-    }
-    let anchor = pattern[anchor_index..anchor_index + anchor_len]
-        .iter()
-        .flatten()
-        .copied()
-        .collect::<Vec<_>>();
-    pattern_matches(bytes, &anchor, start + anchor_index, end)
-        .filter_map(|matched| {
-            matched
-                .checked_sub(anchor_index)
-                .filter(|offset| *offset + pattern.len() <= end)
-        })
-        .filter(|offset| {
-            pattern.iter().enumerate().all(|(index, expected)| {
-                expected.is_none_or(|expected| bytes[offset + index] == expected)
-            })
-        })
-        .filter(accept)
-        .take(2) // Two candidates are already an unsupported, ambiguous layout.
-        .collect()
-}
-
-fn is_submit_task_candidate(image: &PeImage<'_>, rva: usize) -> bool {
-    use iced_x86::{Decoder, DecoderOptions, Mnemonic};
-    let Ok(offset) = image.rva_to_offset(rva) else {
-        return false;
-    };
-    let Ok((begin, end)) = image.function_bounds(offset) else {
-        return false;
-    };
-    if begin != offset {
-        return false;
-    }
-    let code = &image.bytes[begin..end];
-    let Some((field, slot)) = task_abi::submit_fields(code, rva as u64) else {
-        return false;
-    };
-    if field == 0 || field > 512 || field % 8 != 0 || slot >= 512 || slot % 8 != 0 {
-        return false;
-    }
-    Decoder::with_ip(64, code, rva as u64, DecoderOptions::NONE)
-        .into_iter()
-        .any(|i| i.has_lock_prefix() && matches!(i.mnemonic(), Mnemonic::Inc | Mnemonic::Xadd))
-}
-
-fn find_rip_lea_references(
-    executable: &[u8],
-    image: &PeImage<'_>,
-    target_rva: usize,
-) -> Vec<usize> {
-    let Ok(text) = image.section(b".text") else {
-        return Vec::new();
-    };
-    let start = text.raw_offset;
-    let end = start + text.raw_size;
-    let mut refs = Vec::new();
-    for offset in pattern_matches(executable, &[0x8D], start + 1, end.saturating_sub(5)) {
-        let rex = executable[offset - 1];
-        let modrm = executable[offset + 1];
-        if (rex == 0x48 || rex == 0x4C)
-            && (modrm & 0xC7) == 0x05
-            && let Ok(disp) = read_i32(executable, offset + 2)
-            && let Ok(next_rva) = image.offset_to_rva(offset + 6)
-            && next_rva.checked_add_signed(disp as isize) == Some(target_rva)
-        {
-            refs.push(offset - 1);
-        }
-    }
-    refs
-}
-
-fn submit_task_from_anchor_list(
-    executable: &[u8],
-    image: &PeImage<'_>,
-    anchors: &[&[u8]],
-) -> Result<Option<usize>> {
-    use iced_x86::{Decoder, DecoderOptions, Mnemonic, OpKind};
-    let Ok(rdata) = image.section(b".rdata") else {
-        return Ok(None);
-    };
-    let mut candidates = HashSet::new();
-    for anchor in anchors {
-        for str_off in pattern_matches(
-            executable,
-            anchor,
-            rdata.raw_offset,
-            rdata.raw_offset + rdata.raw_size,
-        ) {
-            let Ok(str_rva) = image.offset_to_rva(str_off) else {
-                continue;
-            };
-            for xref in find_rip_lea_references(executable, image, str_rva) {
-                let Ok((begin, _)) = image.function_bounds(xref) else {
-                    continue;
-                };
-                let Ok(begin_rva) = image.offset_to_rva(begin) else {
-                    continue;
-                };
-                for i in Decoder::with_ip(
-                    64,
-                    &executable[begin..xref],
-                    begin_rva as u64,
-                    DecoderOptions::NONE,
-                ) {
-                    if i.mnemonic() == Mnemonic::Call && i.op0_kind() == OpKind::NearBranch64 {
-                        let target = i.near_branch_target() as usize;
-                        if is_submit_task_candidate(image, target) {
-                            candidates.insert(target);
-                        }
-                    }
-                }
-            }
-        }
-    }
-    if candidates.len() > 1 {
-        bail!(
-            "Studio DataModel task submitter structural search resolved {} candidates",
-            candidates.len()
-        );
-    }
-    Ok(candidates.into_iter().next())
-}
-
-fn submit_task_from_anchors(executable: &[u8], image: &PeImage<'_>) -> Result<Option<usize>> {
-    const ANCHORS: [&[u8]; 2] = [
-        b"[DFLog::RealtimeMedia] Failed to submit {} task\0",
-        b"[FLog::AdService] AdService::onServiceProvider - failed to submit gameSettingsChanged task, DataModel is shutting down\0",
-    ];
-    submit_task_from_anchor_list(executable, image, &ANCHORS)
-}
-
-fn submit_task_from_patch(
-    path: &Path,
-    executable: &[u8],
-    image: &PeImage<'_>,
-) -> Result<Option<usize>> {
-    use sha2::{Digest, Sha256};
-    let Some(entry) = crate::studio::native::patches::installed_patch_for_executable(path) else {
-        return Ok(None);
-    };
-    let Some(win) = entry.windows_x64 else {
-        return Ok(None);
-    };
-    if let Some(expected_sha) = win.image_sha256.as_deref() {
-        let actual_sha = format!("{:x}", Sha256::digest(executable));
-        if !actual_sha.eq_ignore_ascii_case(expected_sha.trim()) {
-            return Ok(None);
-        }
-    }
-    if let Some(rva_hex) = win.locators.submit_task_rva.as_deref()
-        && let Some(rva) = crate::studio::native::patches::parse_hex_rva(rva_hex)
-        && is_submit_task_candidate(image, rva)
-    {
-        return Ok(Some(rva));
-    }
-    if !win.locators.submit_task_anchors.is_empty() {
-        let nul_anchors: Vec<Vec<u8>> = win
-            .locators
-            .submit_task_anchors
-            .iter()
-            .map(|s| {
-                let mut bytes = s.as_bytes().to_vec();
-                if !bytes.ends_with(&[0]) {
-                    bytes.push(0);
-                }
-                bytes
-            })
-            .collect();
-        let refs: Vec<&[u8]> = nul_anchors.iter().map(Vec::as_slice).collect();
-        if let Some(rva) = submit_task_from_anchor_list(executable, image, &refs)? {
-            return Ok(Some(rva));
-        }
-    }
-    if let Some(raw_sig) = win.locators.submit_task_signature.as_deref() {
-        let sig = masked(raw_sig)?;
-        let text = image.section(b".text")?;
-        let matches = find_masked_where(
-            executable,
-            &sig,
-            text.raw_offset,
-            text.raw_offset + text.raw_size,
-            |offset| {
-                image
-                    .offset_to_rva(*offset)
-                    .is_ok_and(|rva| is_submit_task_candidate(image, rva))
-            },
-        );
-        if matches.len() == 1 {
-            return Ok(Some(image.offset_to_rva(matches[0])?));
-        }
-    }
-    Ok(None)
-}
-
-fn renderer_submit_task_rva_for_path(
-    path: &Path,
-    executable: &[u8],
-    image: &PeImage<'_>,
-) -> Result<usize> {
-    if let Some(rva) = submit_task_from_patch(path, executable, image)? {
-        return Ok(rva);
-    }
-    match renderer_submit_task_rva(executable, image) {
-        Ok(rva) => Ok(rva),
-        Err(error) => {
-            if crate::studio::native::patches::maybe_auto_fetch_for_executable(path)
-                && let Some(rva) = submit_task_from_patch(path, executable, image)?
-            {
-                return Ok(rva);
-            }
-            Err(error)
-        }
-    }
-}
-
-fn renderer_submit_task_rva(executable: &[u8], image: &PeImage<'_>) -> Result<usize> {
-    if let Some(rva) = submit_task_from_anchors(executable, image)? {
-        return Ok(rva);
-    }
-
-    let signature = masked(
-        "48 89 5C 24 ?? 48 89 74 24 ?? 57 48 83 EC ?? 41 8B F8 48 8B F2 48 8B D9 \
-         0F 57 C0 F3 0F 7F 44 24 ?? 4C 8B 49 ?? 4D 85 C9",
-    )?;
-    let text = image.section(b".text")?;
-    let matches = find_masked_where(
-        executable,
-        &signature,
-        text.raw_offset,
-        text.raw_offset + text.raw_size,
-        |offset| {
-            image
-                .offset_to_rva(*offset)
-                .is_ok_and(|rva| is_submit_task_candidate(image, rva))
-        },
-    );
-    if matches.len() != 1 {
-        bail!(
-            "Studio DataModel task submitter signature resolved {} candidates",
-            matches.len()
-        );
-    }
-    image.offset_to_rva(matches[0])
 }
 
 fn package_layout(path: &Path) -> Result<PackageLayout> {
-    let metadata =
-        fs::metadata(path).with_context(|| format!("Could not inspect {}", path.display()))?;
-    let modified = metadata.modified().ok();
-    let cache = PACKAGE_LAYOUTS.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Some(layout) = cache
-        .lock_recover()
-        .get(path)
-        .filter(|cached| cached.len == metadata.len() && cached.modified == modified)
-        .map(|cached| cached.layout.clone())
-    {
-        return Ok(layout);
-    }
-    let mapped =
-        ImageView::open(path).with_context(|| format!("Could not read {}", path.display()))?;
-    let bytes = mapped.bytes();
-    let image = PeImage::parse(bytes)?;
-    let layout = PackageLayout {
-        data: image.section(b".data")?,
-        rdata: image.section(b".rdata").ok(),
-        text: image.section(b".text")?,
-        submit_task: renderer_submit_task_rva_for_path(path, bytes, &image)?,
-        data_model_vtable: undo_selection::descriptor_vtable(&image, b".?AVDataModel@RBX@@\0").ok(),
-        image_stamp: image.image_stamp,
-        function_ranges: {
-            let table = image.section(b".pdata")?;
-            (table.raw_offset..table.raw_offset + table.raw_size)
-                .step_by(12)
-                .map(|offset| {
-                    Ok((
-                        read_u32(bytes, offset)? as usize,
-                        read_u32(bytes, offset + 4)? as usize,
-                    ))
-                })
+    let tasks = task_queue(path)?;
+    LAYOUTS.get(path, |image| {
+        let table = image.section(b".pdata")?;
+        Ok(PackageLayout {
+            data: image.section(b".data")?,
+            text: image.section(b".text")?,
+            tasks,
+            data_model_vtable: image.vtable(".?AVDataModel@RBX@@").ok(),
+            image_stamp: image.image_stamp,
+            function_ranges: slice(image.bytes, table.raw_offset, table.raw_size)?
+                .chunks_exact(12)
+                .map(|entry| Ok((read_u32(entry, 0)? as usize, read_u32(entry, 4)? as usize)))
                 .collect::<Result<Vec<_>>>()?
-                .into()
-        },
-    };
-    cache.lock_recover().insert(
-        path.to_path_buf(),
-        CachedPackageLayout {
-            len: metadata.len(),
-            modified,
-            layout: layout.clone(),
-        },
-    );
-    Ok(layout)
+                .into(),
+        })
+    })
 }
 
 fn modules(pid: u32) -> Result<Vec<ModuleEntry>> {
@@ -1557,6 +597,92 @@ fn modules(pid: u32) -> Result<Vec<ModuleEntry>> {
         bail!("Studio process {pid} has no readable modules");
     }
     Ok(result)
+}
+
+fn history_trace(path: &Path) -> Result<history::HistoryTrace> {
+    HISTORIES.get(path, history::history)
+}
+
+/// Refuses functions the running module does not hold as its file does.
+fn verify_functions(
+    memory: &ProcessMemory,
+    module: &ModuleEntry,
+    functions: &[usize],
+) -> Result<()> {
+    read_image(&module.path, |image| Functions::of(image, functions))?.verify(memory, module)
+}
+
+/// The functions that load a place, and the callbacks that record it.
+fn verified_loader(
+    memory: &ProcessMemory,
+    studio: &ModuleEntry,
+) -> Result<(loader::LoaderTrace, history::HistoryTrace)> {
+    let loader = LOADERS.get(&studio.path, loader::loader)?;
+    let history = history_trace(&studio.path)?;
+    verify_functions(
+        memory,
+        studio,
+        &[
+            loader.loader,
+            loader.reader,
+            loader.factory.lookup,
+            loader.factory.intern_name,
+            loader.factory.instance_reader,
+            history.methods[history.insertion],
+            history.script_class,
+        ],
+    )?;
+    for (slot, method) in history.methods.iter().enumerate() {
+        anyhow::ensure!(
+            memory.read_u64(studio.base + history.table + slot * 8)? as usize
+                == studio.base + method,
+            "Loaded Studio history table changed"
+        );
+    }
+    Ok((loader, history))
+}
+
+/// What a DataModel hands its tasks to.
+const TASK_CONTEXT: &str = ".?AVEngineContext@RBX@@";
+
+fn find_module<'a>(loaded: &'a [ModuleEntry], name: &str) -> Option<&'a ModuleEntry> {
+    loaded
+        .iter()
+        .find(|module| module.name.eq_ignore_ascii_case(name))
+}
+
+fn studio_module(loaded: &[ModuleEntry]) -> Result<&ModuleEntry> {
+    find_module(loaded, "RobloxStudioBeta.exe").context("Roblox Studio module was not found")
+}
+
+/// Where a library that is loaded has these exports, whose code must be as in
+/// its file.
+fn library_exports(
+    memory: &ProcessMemory,
+    loaded: &[ModuleEntry],
+    library: &str,
+    names: &[&str],
+) -> Result<Option<Vec<(String, usize)>>> {
+    const PREFIX: usize = 32;
+    let Some(module) = find_module(loaded, library) else {
+        return Ok(None);
+    };
+    read_image(&module.path, |image| {
+        verify_loaded_image(memory, module, image.image_stamp)?;
+        names
+            .iter()
+            .map(|name| {
+                let rva = image.export(name)?;
+                let code = slice(image.bytes, image.rva_to_offset(rva)?, PREFIX)?;
+                anyhow::ensure!(
+                    memory.read_vec(module.base + rva, PREFIX)? == code,
+                    "The export {name} of {library} was changed"
+                );
+                Ok(((*name).to_owned(), rva))
+            })
+            .collect::<Result<_>>()
+            .map(Some)
+    })
 }
 
 fn verify_loaded_image(
@@ -1643,49 +769,6 @@ fn read_rtti_type(
     }
     let name = read_c_string(memory, module_base + type_rva + 16, 4096)?;
     name.starts_with(".?A").then_some(name)
-}
-
-/// Match MSVC RTTI for `BoundFuncDesc` / `BoundYieldFuncDesc` across builds
-/// where an extra `std::string` template parameter sits between the flags and
-/// arity arguments (introduced in Studio 0.750) and may be backreferenced.
-pub(super) fn matches_bound_func_rtti(actual: &str, expected: &str) -> bool {
-    if actual == expected {
-        return true;
-    }
-    if !(expected.starts_with(".?AV?$BoundFuncDesc@")
-        || expected.starts_with(".?AV?$BoundYieldFuncDesc@"))
-        || !expected.ends_with("@Reflection@RBX@@")
-    {
-        return false;
-    }
-    let Some(arity_pos) = expected.rfind('$') else {
-        return false;
-    };
-    let (prefix, suffix) = expected.split_at(arity_pos);
-    if !suffix.starts_with("$0") {
-        return false;
-    }
-    let Some(middle) = actual
-        .strip_prefix(prefix)
-        .and_then(|rest| rest.strip_suffix(suffix))
-    else {
-        return false;
-    };
-    const STD_STRING_PREFIX: &str = "V?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@";
-    if let Some(rest) = middle.strip_prefix(STD_STRING_PREFIX) {
-        if rest == "std@@" {
-            return true;
-        }
-        let bytes = rest.as_bytes();
-        return bytes.len() == 2 && bytes[0].is_ascii_digit() && bytes[1] == b'@';
-    }
-    let bytes = middle.as_bytes();
-    bytes.len() == 4
-        && bytes[0] == b'V'
-        && bytes[1].is_ascii_digit()
-        && bytes[2].is_ascii_digit()
-        && bytes[3] == b'@'
-        && prefix.contains(STD_STRING_PREFIX)
 }
 
 fn read_instance_class_at(
@@ -2099,13 +1182,9 @@ pub(crate) fn prepare_service_reader(pid: u32) -> Result<()> {
     let title = crate::studio::input::studio_window_title(pid)?;
     super::probes::run(pid, &title, NativeOperation::ServiceReader)?;
     let current_modules = modules(pid)?;
-    let studio = current_modules
-        .iter()
-        .find(|module| module.name.eq_ignore_ascii_case("RobloxStudioBeta.exe"))
-        .context("Roblox Studio module was not found")?;
+    let studio = studio_module(&current_modules)?;
     let memory = ProcessMemory::open_read_only(pid)?;
-    loader::verify_loaded(&memory, studio)
-        .context("Live Studio service-reader preflight failed")?;
+    verified_loader(&memory, studio).context("Live Studio service-reader preflight failed")?;
     Ok(())
 }
 
@@ -2127,6 +1206,9 @@ fn active_data_model_for_path(
     title: &str,
     required_path: Option<&[String]>,
 ) -> Result<ActiveDataModel> {
+    if let Some(file) = &memory.file {
+        return Ok(file.data_model());
+    }
     // Bridge selectors use a file name; native property calls may use the full
     // window caption. Cache the uniquely resolved window, not either spelling.
     let (_, title) = capture_window(pid, title)?;
@@ -2351,43 +1433,18 @@ fn wide(value: impl AsRef<OsStr>) -> Vec<u16> {
         .collect()
 }
 
-fn parse_pe_export_rvas(bytes: &[u8]) -> Result<HashMap<String, usize>> {
-    let image = PeImage::parse(bytes)?;
-    let pe_offset = read_u32(bytes, 0x3c)? as usize;
-    let optional_offset = pe_offset + 24;
-    let export_rva = read_u32(bytes, optional_offset + 112)? as usize;
-    let export_offset = image.rva_to_offset(export_rva)?;
-    let function_count = read_u32(bytes, export_offset + 20)? as usize;
-    let name_count = read_u32(bytes, export_offset + 24)? as usize;
-    let functions = image.rva_to_offset(read_u32(bytes, export_offset + 28)? as usize)?;
-    let names = image.rva_to_offset(read_u32(bytes, export_offset + 32)? as usize)?;
-    let ordinals = image.rva_to_offset(read_u32(bytes, export_offset + 36)? as usize)?;
-    let mut exports = HashMap::with_capacity(name_count);
-    for index in 0..name_count {
-        let name_rva = read_u32(bytes, names + index * 4)? as usize;
-        let name_offset = image.rva_to_offset(name_rva)?;
-        let end = bytes[name_offset..]
-            .iter()
-            .position(|byte| *byte == 0)
-            .context("Studio helper export name is unterminated")?;
-        let name = std::str::from_utf8(&bytes[name_offset..name_offset + end])?.to_string();
-        let ordinal = read_u16(bytes, ordinals + index * 2)? as usize;
-        if ordinal >= function_count {
-            bail!("Studio helper export ordinal is invalid");
-        }
-        let rva = read_u32(bytes, functions + ordinal * 4)? as usize;
-        exports.insert(name, rva);
-    }
-    Ok(exports)
-}
-
 fn helper_export_rvas_for(bytes: &[u8]) -> Result<HelperExports> {
     let key = fnv1a(bytes);
     let cache = HELPER_EXPORT_RVAS.get_or_init(|| Mutex::new(HashMap::new()));
     if let Some(exports) = cache.lock_recover().get(&key).cloned() {
         return Ok(exports);
     }
-    let exports = std::sync::Arc::new(parse_pe_export_rvas(bytes)?);
+    let exports = PeImage::parse(bytes)?
+        .exports()?
+        .into_iter()
+        .map(|(name, rva)| (name.to_owned(), rva))
+        .collect::<HashMap<_, _>>();
+    let exports = std::sync::Arc::new(exports);
     cache
         .lock_recover()
         .insert(key, std::sync::Arc::clone(&exports));
@@ -2418,6 +1475,9 @@ fn find_class_member_descriptor(
     layout: InstanceLayout,
     member_name: &str,
 ) -> Result<usize> {
+    if let Some(file) = &memory.file {
+        return file.member(instance, member_name);
+    }
     let class_descriptor = memory.read_u64(instance + layout.class_descriptor)? as usize;
     let header = memory.read_vec(class_descriptor, 16)?;
     let key = memory
@@ -2502,18 +1562,10 @@ fn property_binding(
     studio: &ModuleEntry,
     descriptor: usize,
 ) -> Result<usize> {
-    let mut candidates = properties::bindings(memory, studio, descriptor)?
-        .into_iter()
-        .map(|(_, binding)| binding)
-        .collect::<Vec<_>>();
-    candidates.sort_unstable();
-    candidates.dedup();
-    anyhow::ensure!(
-        candidates.len() == 1,
-        "Property descriptor has {} structurally valid bindings",
-        candidates.len()
-    );
-    Ok(candidates[0])
+    engine::only(
+        "accessor of this property",
+        properties::bindings(memory, studio, descriptor)?,
+    )
 }
 
 #[derive(Clone, Copy)]
@@ -2748,16 +1800,14 @@ fn data_model_context_fields(
         .checked_add(data_model.layout.data_model_instance)
         .context("DataModel instance address overflowed")?;
     let mut contexts = HashSet::new();
-    for (offset, mask) in
-        properties::object_pointer_fields(memory, studio, layout, data_model_instance)?
-    {
+    for (offset, mask) in properties::object_pointer_fields(memory, studio, data_model_instance)? {
         let Ok(value) = memory.read_u64(data_model_instance + offset) else {
             continue;
         };
         let pointer = value as usize & mask;
         if likely_pointer(pointer)
             && properties::complete_reflection_type(memory, studio, pointer).as_deref()
-                == Some(".?AVEngineContext@RBX@@")
+                == Some(TASK_CONTEXT)
         {
             contexts.insert(ContextField {
                 offset,
@@ -2768,7 +1818,7 @@ fn data_model_context_fields(
     }
     let submit = studio
         .base
-        .checked_add(layout.submit_task)
+        .checked_add(layout.tasks.submit)
         .context("Studio DataModel task submitter address overflowed")?;
     properties::verified_code(memory, studio, layout, submit, 64)?;
     Ok(contexts)
@@ -2826,10 +1876,7 @@ fn package_ui_binding(
 /// module's version resource.
 pub(crate) fn studio_build_number(pid: u32) -> Result<u32> {
     let current_modules = modules(pid)?;
-    let studio = current_modules
-        .iter()
-        .find(|module| module.name.eq_ignore_ascii_case("RobloxStudioBeta.exe"))
-        .context("Roblox Studio module was not found")?;
+    let studio = studio_module(&current_modules)?;
     file_build_number(&studio.path)
 }
 
@@ -2880,10 +1927,7 @@ pub(super) fn platform_package_status(
     target: &super::PackageTarget,
 ) -> Result<super::PackageActionResult> {
     let current_modules = modules(pid)?;
-    let studio = current_modules
-        .iter()
-        .find(|module| module.name.eq_ignore_ascii_case("RobloxStudioBeta.exe"))
-        .context("Roblox Studio module was not found")?;
+    let studio = studio_module(&current_modules)?;
     let layout = package_layout(&studio.path).context("Studio package layout")?;
     let memory = ProcessMemory::open(pid)?;
     verify_loaded_image(&memory, studio, layout.image_stamp).context("Studio image check")?;
@@ -2914,10 +1958,7 @@ pub(super) fn platform_package_action(
 ) -> Result<super::PackageActionResult> {
     let started = Instant::now();
     let current_modules = modules(pid)?;
-    let studio = current_modules
-        .iter()
-        .find(|module| module.name.eq_ignore_ascii_case("RobloxStudioBeta.exe"))
-        .context("Roblox Studio module was not found")?;
+    let studio = studio_module(&current_modules)?;
     let layout = package_layout(&studio.path).context("Studio package layout")?;
     let memory = ProcessMemory::open(pid)?;
     memory.authorize(NativeOperation::PackageActions, studio_title)?;
@@ -2981,7 +2022,7 @@ pub(super) fn platform_package_action(
                 put_u64(&mut parameters, 432, studio.base);
                 put_u64(&mut parameters, 440, target_state_parameter);
                 put_u64(&mut parameters, 448, setter - studio.base);
-                put_u64(&mut parameters, 456, layout.submit_task);
+                put_u64(&mut parameters, 456, layout.tasks.submit);
                 put_u32(&mut parameters, 488, 6);
                 invoke_package_helper(
                     pid,
@@ -3018,7 +2059,7 @@ pub(super) fn platform_package_action(
             put_u64(&mut parameters, 432, studio.base);
             put_u64(&mut parameters, 440, binding.service);
             put_u64(&mut parameters, 448, binding.operation_rva);
-            put_u64(&mut parameters, 456, layout.submit_task);
+            put_u64(&mut parameters, 456, layout.tasks.submit);
             put_u32(&mut parameters, 488, 7);
             invoke_package_helper(
                 pid,
@@ -3059,7 +2100,7 @@ pub(super) fn platform_package_action(
                 put_u64(&mut parameters, 432, studio.base);
                 put_u64(&mut parameters, 440, binding.service);
                 put_u64(&mut parameters, 448, binding.operation_rva);
-                put_u64(&mut parameters, 456, layout.submit_task);
+                put_u64(&mut parameters, 456, layout.tasks.submit);
                 put_u64(
                     &mut parameters,
                     480,
@@ -3504,11 +2545,11 @@ fn capture_live_services_once(
         "Native capture target is not Roblox Studio"
     );
     let window = capture_window(pid, studio_title)?;
-    let (data, trace, image_stamp) = studio_layout(&studio.path)?;
-    verify_loaded_image(memory, studio, image_stamp)?;
-    let mut model = active_data_model(pid, memory, studio, data, studio_title)?;
+    let trace = serializer_trace(&studio.path)?;
     let layout = package_layout(&studio.path)?;
-    for rva in [trace.serializer, trace.deallocator, layout.submit_task] {
+    verify_loaded_image(memory, studio, layout.image_stamp)?;
+    let mut model = active_data_model(pid, memory, studio, layout.data, studio_title)?;
+    for rva in [trace.serializer, trace.deallocator, layout.tasks.submit] {
         let address = studio
             .base
             .checked_add(rva)
@@ -3580,7 +2621,7 @@ fn capture_live_services_once(
             PARAM_SUBMIT_TASK,
             studio
                 .base
-                .checked_add(layout.submit_task)
+                .checked_add(layout.tasks.submit)
                 .context("Submitter address overflowed")?,
         ),
         (PARAM_IDENTITY_BINDING, identity_binding),
@@ -3730,12 +2771,12 @@ fn write_live_snapshot(
         .first()
         .context("Studio process has no main module")?;
     let trace_started = Instant::now();
-    let (data, trace, image_stamp) = studio_layout(&studio.path)?;
-    let trace_ms = trace_started.elapsed().as_secs_f64() * 1000.0;
-    verify_loaded_image(&memory, studio, image_stamp)?;
-    let discover_started = Instant::now();
-    let mut data_model = active_data_model(pid, &memory, studio, data, studio_title)?;
+    let trace = serializer_trace(&studio.path)?;
     let task_layout = package_layout(&studio.path)?;
+    let trace_ms = trace_started.elapsed().as_secs_f64() * 1000.0;
+    verify_loaded_image(&memory, studio, task_layout.image_stamp)?;
+    let discover_started = Instant::now();
+    let mut data_model = active_data_model(pid, &memory, studio, task_layout.data, studio_title)?;
     let task_context = data_model_task_context(&memory, studio, &task_layout, &data_model)?;
     if let Some(service) = service {
         select_service_root(&memory, &mut data_model, service)?;
@@ -3760,7 +2801,7 @@ fn write_live_snapshot(
             PARAM_SUBMIT_TASK,
             studio
                 .base
-                .checked_add(task_layout.submit_task)
+                .checked_add(task_layout.tasks.submit)
                 .context("Studio snapshot submitter address overflowed")?,
         );
         let mut remote = memory.allocate(parameters.len())?;

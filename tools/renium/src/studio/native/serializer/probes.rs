@@ -42,10 +42,11 @@ pub(crate) enum NativeOperation {
     ViewportCapture,
     LayoutSaving,
     BackgroundLaunch,
+    InstanceLimit,
 }
 
 impl NativeOperation {
-    pub(crate) const ALL: [Self; 24] = [
+    pub(crate) const ALL: [Self; 25] = [
         Self::TaskQueue,
         Self::Snapshot,
         Self::Capture,
@@ -70,6 +71,7 @@ impl NativeOperation {
         Self::ViewportCapture,
         Self::LayoutSaving,
         Self::BackgroundLaunch,
+        Self::InstanceLimit,
     ];
 
     fn fallback(self) -> &'static str {
@@ -102,6 +104,7 @@ impl NativeOperation {
             Self::ViewportCapture => "bridge capture",
             Self::LayoutSaving => "Studio saves its layout when a window closes normally",
             Self::BackgroundLaunch => "Studio may take the focus when it starts",
+            Self::InstanceLimit => "Studio refuses another window once enough are open",
         }
     }
 }
@@ -112,7 +115,6 @@ pub(crate) enum Unjudged {
     /// The name of what only a running Studio shows.
     RunningOnly(&'static str),
     /// Renium has no such operation on this platform.
-    #[cfg_attr(windows, allow(dead_code))]
     Unsupported(&'static str),
 }
 

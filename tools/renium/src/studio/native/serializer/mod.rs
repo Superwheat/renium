@@ -31,6 +31,10 @@ pub(crate) use windows::{
     set_gamepad_slot, suppress_package_notices,
 };
 
+#[cfg(any(windows, test))]
+#[cfg_attr(not(windows), allow(dead_code))]
+mod x64;
+
 use std::time::Duration;
 
 use anyhow::Result;
