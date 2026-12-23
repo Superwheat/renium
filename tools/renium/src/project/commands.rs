@@ -10,6 +10,7 @@ use crate::automation::op;
 use serde_json::{Value, json};
 use walkdir::WalkDir;
 
+use crate::app::mcp::checks::quoted;
 use crate::app::output::print_json_output;
 use crate::bytecode::edit::{
     LUAU_AT, bytecode_add_instance, bytecode_desync_package_link, bytecode_remove_instance,
@@ -18,15 +19,16 @@ use crate::bytecode::edit::{
 use crate::bytecode::target::{Target, leading_service, place_parent_words, place_project_words};
 use crate::bytecode::{
     apply_file_mutations, bytecode_set_property, missing_service_store_error,
-    parse_bracket_path_segments, read_store, take_in_script_files,
+    parse_bracket_path_segments, placed_by_name, read_store, take_in_script_files,
 };
+use crate::cli::syntax::is_luau_source;
 use crate::cli::{
     BridgeConnectionArgs, BytecodeAddInstanceArgs, BytecodeDesyncPackageLinkArgs,
     BytecodeExportModelArgs, BytecodeFileArgs, BytecodeImportModelArgs,
     BytecodeInstanceSelectorArgs, BytecodeParentArgs, BytecodeRemoveInstanceArgs,
     BytecodeSetPropertyArgs, CloneInstanceCommandArgs, CreateInstanceArgs, DestinationArgs,
     DesyncPackageLinkCommandArgs, ExportModelCommandArgs, ImportModelCommandArgs, ImportPathArgs,
-    MoveInstanceArgs, ProjectInstanceArgs, ProjectSourceArgs, PushEditorChangesArgs,
+    MoveInstanceArgs, NewNameArgs, ProjectInstanceArgs, ProjectSourceArgs, PushEditorChangesArgs,
     RemoveInstanceCommandArgs, RenameInstanceArgs,
 };
 use crate::editor::paths::{build_editor_instance_paths_for_indices, infer_source_script};
@@ -76,7 +78,8 @@ pub(crate) fn load_structural_project(
     project_root: &Path,
 ) -> Result<config::LoadedProject> {
     let _span = crate::app::profile::span("structural project load");
-    if let Some(project) = project {
+    let given = crate::app::context::project_override();
+    if let Some(project) = project.or(given.as_deref()) {
         return config::load_project(Some(project), None);
     }
     if let Some(loaded) = config::try_load_project(None, Some(project_root))? {
@@ -168,6 +171,7 @@ fn projected_structural_target(
     stage: &config::ProjectionStage,
     service: &str,
     target: &Target<'_>,
+    target_use: TargetUse,
     structures: &mut Structures,
 ) -> Result<(Vec<String>, Vec<usize>, Option<String>)> {
     let settings = service_settings_path(&stage.root().join(service));
@@ -176,7 +180,10 @@ fn projected_structural_target(
     }
     let _span = crate::app::profile::span("projected target resolve");
     let document = structures.read(&settings)?;
-    let index = target.find(document, &settings)?;
+    let index = match target_use {
+        TargetUse::Parent => target.find_as_parent(document, &settings)?,
+        _ => target.find(document, &settings)?,
+    };
     let settings_id = document.instances[index].settings_id.clone();
     let path = build_editor_instance_paths_for_indices(document, service, &[index])
         .remove(&index)
@@ -207,7 +214,7 @@ fn projected_structural_store(
 ) -> Result<(PathBuf, Vec<String>, Option<String>)> {
     let _span = crate::app::profile::span("projected store resolve");
     let (target, target_ordinals, resolved_id) =
-        projected_structural_target(stage, service, target, structures)?;
+        projected_structural_target(stage, service, target, target_use, structures)?;
     let settings_id = resolved_id.as_deref();
     let links = build_loaded_project_link_enforcement(loaded, override_packages)?;
     if target_use == TargetUse::Changed {
@@ -295,6 +302,44 @@ fn projected_instance_store(
     Ok((settings_file, settings_id))
 }
 
+/// Places the words of `rn` and `cp` on the instance they name, and gives the
+/// new name, their last word unless it comes with `-n`.
+fn placed_with_name(
+    target: &mut ProjectInstanceArgs,
+    given: NewNameArgs,
+) -> Result<Option<String>> {
+    let NewNameArgs { mut new_name, name } = given;
+    place_project_words(target, name.is_none().then_some(&mut new_name))?;
+    let name = new_name.or(name);
+    let word = name.as_deref().unwrap_or_default();
+    let is_service = |name: &str| DEFAULT_SYNC_SERVICES.contains(&name);
+    let is_file = word.contains(['/', '\\']) && is_luau_source(Path::new(word));
+    if is_file || leading_service(word, is_service).is_some_and(|service| service != word) {
+        bail!(
+            "{word} is a path, and the new name is one name alone; `rbx mv` and `rbx cp` take a new parent with -I PARENT"
+        );
+    }
+    Ok(name)
+}
+
+/// Puts the path for a parent given to `cp` or `mv` by its file, or by a name
+/// that nothing in `own`, the store of the instance, has.
+fn place_parent(
+    to: &mut DestinationArgs,
+    parent: Option<&mut String>,
+    project_root: &Path,
+    own: &SettingsBytecode,
+) -> Result<()> {
+    if to.to_service.is_none()
+        && let Some(parent) = parent.or(to.parent_settings_id.as_mut())
+        && Target::id(parent).matches(own)?.is_empty()
+        && let Some(path) = placed_by_name(&ProjectSourceArgs::at(project_root), parent)?
+    {
+        *parent = path;
+    }
+    Ok(())
+}
+
 /// The instance a command's words name, which the command cannot do without.
 fn required(args: &ProjectInstanceArgs) -> Result<Target<'_>> {
     let target = Target::of_project(args);
@@ -305,6 +350,19 @@ fn required(args: &ProjectInstanceArgs) -> Result<Target<'_>> {
         );
     }
     Ok(target)
+}
+
+/// The words that name the target again in the next command.
+fn target_words(args: &ProjectInstanceArgs) -> String {
+    match (&args.target, &args.settings_id) {
+        (Some(path), _) => {
+            let own = format!("{}.", args.service);
+            let path = path.strip_prefix(&own).unwrap_or(path);
+            format!("{} {}", args.service, quoted(path))
+        }
+        (None, Some(id)) => format!("{} -i {}", args.service, quoted(id)),
+        (None, None) => args.service.clone(),
+    }
 }
 
 /// `upl` is refused inside a read-only link like any edit, except at the
@@ -326,6 +384,7 @@ fn projected_unlink_store(
             &stage,
             &target.service,
             &required(target)?,
+            TargetUse::Source,
             &mut structures,
         )?;
         let enforcement = build_loaded_project_link_enforcement(&loaded, false)?;
@@ -455,11 +514,11 @@ pub(crate) fn create_instance_command(
 }
 
 pub(crate) fn clone_instance_command(
-    args: CloneInstanceCommandArgs,
+    mut args: CloneInstanceCommandArgs,
     project: Option<&Path>,
 ) -> Result<()> {
     let mut target = args.target;
-    place_project_words(&mut target, None)?;
+    let name = placed_with_name(&mut target, args.name)?;
     let loaded = load_structural_project(project, &target.project_root)?;
     let (stage, mut structures) = stage_reading(&loaded, &[&target.service])?;
     let (source_file, _, source_id) = projected_structural_store(
@@ -474,6 +533,7 @@ pub(crate) fn clone_instance_command(
     let source_id = source_id.context("Source instance has no canonical id")?;
     let source_store = service_settings_path(&stage.root().join(&target.service));
     let own = structures.read(&source_store)?;
+    place_parent(&mut args.destination, None, &target.project_root, own)?;
     let beside;
     let (parent_service, parent) = if args.destination.is_given() {
         destination(&args.destination, None, &target.service, own)?
@@ -500,7 +560,7 @@ pub(crate) fn clone_instance_command(
         &source_id,
         (&parent_file, parent_service),
         &parent_id,
-        args.name.as_deref(),
+        name.as_deref(),
     )?;
     let root_id = result
         .get("rootSettingsId")
@@ -518,20 +578,25 @@ pub(crate) fn clone_instance_command(
             None,
         )?;
     }
+    let placed = match args.destination.is_given() {
+        true => crate::automation::requires::placed_path(&result),
+        false => crate::bytecode::edit::second_of_its_name(&result),
+    };
+    crate::automation::requires::note_requires(&mut result, &placed);
     crate::app::output::print_json_output(&result, false)
 }
 
 pub(crate) fn move_instance_command(args: MoveInstanceArgs, project: Option<&Path>) -> Result<()> {
     let mut target = args.target;
     let mut parent = args.parent;
-    let to = &args.destination;
+    let mut to = args.destination;
     let last = to.parent_settings_id.is_none().then_some(&mut parent);
     place_project_words(&mut target, last)?;
     let source = required(&target)?;
     if parent.is_none() && !to.is_given() {
         bail!(
-            "Say where it goes: rbx mv {} PATH -I PARENT, where PARENT may start with another service",
-            target.service
+            "Say where it goes: rbx mv {} -I PARENT, where PARENT may start with another service",
+            target_words(&target)
         );
     }
     let loaded_project =
@@ -549,7 +614,8 @@ pub(crate) fn move_instance_command(args: MoveInstanceArgs, project: Option<&Pat
         )?;
         let source_id = source_id.context("Source instance has no canonical id")?;
         let own = structures.read(&service_settings_path(&stage.root().join(&target.service)))?;
-        let (target_service, parent) = destination(to, parent.as_deref(), &target.service, own)?;
+        place_parent(&mut to, parent.as_mut(), &target.project_root, own)?;
+        let (target_service, parent) = destination(&to, parent.as_deref(), &target.service, own)?;
         let (target_file, _, parent_id) = projected_structural_store(
             loaded,
             &stage,
@@ -577,9 +643,12 @@ pub(crate) fn move_instance_command(args: MoveInstanceArgs, project: Option<&Pat
     let source_file = service_settings_path(&src_root.join(&target.service));
     let source_id = unprojected_id(&source_file, &source, &mut structures)?;
     let own = structures.read(&source_file)?;
-    let (target_service, parent) = destination(to, parent.as_deref(), &target.service, own)?;
+    place_parent(&mut to, parent.as_mut(), &target.project_root, own)?;
+    let (target_service, parent) = destination(&to, parent.as_deref(), &target.service, own)?;
     let target_file = service_settings_path(&src_root.join(target_service));
-    let parent_id = unprojected_id(&target_file, &parent, &mut structures)?;
+    let document = structures.read(&target_file)?;
+    let index = parent.find_as_parent(document, &target_file)?;
+    let parent_id = document.instances[index].settings_id.clone();
     drop(structures);
     move_stored_instance(
         (&source_file, &target.service),
@@ -693,7 +762,7 @@ fn move_between_stores(
         let (source, parent) = live.unzip();
         push_move(&mut result, source, parent.as_ref())?;
     }
-    crate::automation::requires::note_broken(&mut result);
+    note_placed(&mut result);
     crate::app::output::print_json_output(&result, false)
 }
 
@@ -736,8 +805,14 @@ fn move_within_store(args: BytecodeSetPropertyArgs, push: bool) -> Result<()> {
             });
         }
     }
-    crate::automation::requires::note_broken(&mut result);
+    note_placed(&mut result);
     crate::app::output::print_json_output(&result, false)
+}
+
+/// Adds what the new place of a moved or copied instance does to the requires.
+fn note_placed(result: &mut Value) {
+    let placed = crate::automation::requires::placed_path(result);
+    crate::automation::requires::note_requires(result, &placed);
 }
 
 fn push_move(
@@ -856,9 +931,10 @@ pub(crate) fn rename_instance_command(
     project: Option<&Path>,
 ) -> Result<()> {
     let mut target = args.target;
-    let mut name = args.name;
-    let renames_one = args.where_query.is_none();
-    place_project_words(&mut target, renames_one.then_some(&mut name))?;
+    let name = match args.where_query {
+        Some(_) => place_project_words(&mut target, None).map(|()| None),
+        None => placed_with_name(&mut target, args.name),
+    }?;
     let loaded_project =
         structural_project(project, &target.project_root, args.src_root.as_deref())?;
     let (settings_file, settings_id) = if let Some(loaded) = loaded_project.as_ref() {
@@ -908,7 +984,10 @@ pub(crate) fn rename_instance_command(
         );
     }
     let Some(name) = name else {
-        bail!("Give the new name last: rbx rn {} PATH NEW", target.service);
+        bail!(
+            "Give the new name last: rbx rn {} NEW",
+            target_words(&target)
+        );
     };
     bytecode_set_property(metadata_property_change(
         settings_file,
@@ -1218,6 +1297,7 @@ pub(crate) fn export_model_command(
         &stage,
         &target.service,
         &required(&target)?,
+        TargetUse::Source,
         &mut structures,
     )?;
     drop(structures);

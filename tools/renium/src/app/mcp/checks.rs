@@ -90,7 +90,7 @@ fn next_word(text: &str) -> Result<(Option<String>, &str), String> {
     }
 }
 
-fn quoted(word: &str) -> String {
+pub(crate) fn quoted(word: &str) -> String {
     static PLAIN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[\w@%+=:,./{}-]+$").unwrap());
     if PLAIN.is_match(word) {
         word.to_owned()

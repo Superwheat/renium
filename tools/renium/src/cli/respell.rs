@@ -116,7 +116,7 @@ fn is_called(arg: &Arg, name: &str) -> bool {
 }
 
 /// Whether a word of a line is this option, by its long, short or other name.
-fn is_typed(arg: &Arg, word: &str) -> bool {
+pub(crate) fn is_typed(arg: &Arg, word: &str) -> bool {
     let long = word.strip_prefix("--");
     arg.get_short()
         .is_some_and(|short| *word == *format!("-{short}"))

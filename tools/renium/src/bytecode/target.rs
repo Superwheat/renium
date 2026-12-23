@@ -10,9 +10,13 @@ use anyhow::{Context, Result, anyhow, bail};
 
 use super::explorer::compact_path_string;
 use super::query::prefer_shallowest;
-use super::{high_level_path_ordinals, parse_bracket_path_segments, project_knows_service};
+use super::{
+    high_level_path_ordinals, parse_bracket_path_segments, place_names, project_knows_service,
+};
+use crate::app::mcp::checks::quoted;
 use crate::cli::{
     BytecodeFileArgs, BytecodeInstanceSelectorArgs, BytecodeParentArgs, ProjectInstanceArgs,
+    ProjectSourceArgs,
 };
 use crate::editor::paths::{build_editor_instance_paths_for_indices, path_ordinals_match};
 use crate::editor::types::EditorInstancePath;
@@ -68,23 +72,27 @@ fn known_here(name: &str) -> bool {
 }
 
 /// The targets the words of a command on one store name. The store stays in
-/// `input`; with `-f` or `-s` the first word is a target too.
+/// `input`; with `-f` or `-s` the first word is a target too. With `each`,
+/// every word is a target that may name an instance as `place_names` reads it.
 pub(crate) fn place_store_words(
     input: &mut BytecodeFileArgs,
     service: Option<&str>,
     words: impl IntoIterator<Item = String>,
-) -> Vec<String> {
+    each: bool,
+) -> Result<Vec<String>> {
     let first = input.service_or_file.as_deref();
     if first.is_some_and(super::bytecode_input_looks_like_settings_file) {
-        return words.into_iter().collect();
+        return Ok(words.into_iter().collect());
     }
     let all = input.service_or_file.take().into_iter().chain(words);
+    let mut all = all.collect::<Vec<_>>();
     if input.settings_file.is_some() || given(service).is_some() {
-        return all.collect();
+        return Ok(all);
     }
-    let (service, targets) = place_words(all.collect(), known_here);
+    place_names(&ProjectSourceArgs::current(), &mut all, each)?;
+    let (service, targets) = place_words(all, known_here);
     input.service_or_file = service;
-    targets
+    Ok(targets)
 }
 
 /// `place_store_words` for a command that takes one target.
@@ -93,7 +101,7 @@ pub(crate) fn place_store_target(
     service: Option<&str>,
     target: &mut Option<String>,
 ) -> Result<()> {
-    *target = only(place_store_words(input, service, target.take()))?;
+    *target = only(place_store_words(input, service, target.take(), false)?)?;
     Ok(())
 }
 
@@ -106,14 +114,15 @@ fn only(mut targets: Vec<String>) -> Result<Option<String>> {
 }
 
 /// Places the words of a command on the project's instances. `last` is the
-/// word that `rn` (the name) and `mv` (the parent) take after the target.
+/// word that `rn` and `cp` (the name) and `mv` (the parent) take after the
+/// target.
 pub(crate) fn place_project_words(
     args: &mut ProjectInstanceArgs,
     last: Option<&mut Option<String>>,
 ) -> Result<()> {
     let known = |name: &str| project_knows_service(&args.project_root, Path::new("src"), name);
     let whole = args.settings_id.is_some()
-        || leading_service(&args.service, known).is_some_and(|service| service != args.service);
+        || leading_service(&args.service, known).is_none_or(|service| service != args.service);
     if let Some(last) = last
         && whole
         && last.is_none()
@@ -131,7 +140,9 @@ pub(crate) fn place_parent_words(
 ) -> Result<()> {
     let known = |name: &str| project_knows_service(project_root, Path::new("src"), name);
     let words = std::iter::once(std::mem::take(service)).chain(parent.take());
-    let (placed, targets) = place_words(words.collect(), known);
+    let mut words = words.collect::<Vec<_>>();
+    place_names(&ProjectSourceArgs::at(project_root), &mut words, false)?;
+    let (placed, targets) = place_words(words, known);
     *service = placed.unwrap_or_default();
     *parent = only(targets)?;
     Ok(())
@@ -285,6 +296,41 @@ impl<'a> Target<'a> {
         }
     }
 
+    /// `find_or_service` for a parent. One the store lacks is told with the
+    /// command that makes it.
+    pub(crate) fn find_as_parent(
+        &self,
+        document: &SettingsBytecode,
+        store: &Path,
+    ) -> Result<usize> {
+        self.find_or_service(document, store)
+            .map_err(|error| match self.creation(document) {
+                Some(creation) => anyhow!("{error}, and {creation}"),
+                None => error,
+            })
+    }
+
+    /// The command that makes the first instance on the way to a path that
+    /// the store lacks.
+    fn creation(&self, document: &SettingsBytecode) -> Option<String> {
+        let path = self
+            .path
+            .or(self.id)
+            .filter(|path| !path.contains([':', '[']))?;
+        let service = super::query::document_root_service_name(document);
+        let other = leading_service(path, |name| DEFAULT_SYNC_SERVICES.contains(&name));
+        if other.is_some_and(|other| other != service) || !named_by(document, path).is_empty() {
+            return None;
+        }
+        let (parent, rest) = last_on_the_way(document, path).ok()?;
+        let name = rest.names().into_iter().next()?;
+        let parent = quoted(&path_text(document, parent));
+        Some(format!(
+            "`rbx ba {parent} -n {} -c Folder` makes a folder of that name",
+            quoted(&name)
+        ))
+    }
+
     fn typed(&self) -> String {
         let name = self.path.or(self.id).or(self.name).or(self.class_name);
         name.map_or_else(
@@ -382,7 +428,7 @@ pub(crate) fn find_parent(
         }
         return Ok(root(document));
     }
-    target.find_or_service(document, store).map(Some)
+    target.find_as_parent(document, store).map(Some)
 }
 
 fn root(document: &SettingsBytecode) -> Option<usize> {
@@ -760,17 +806,31 @@ pub(crate) fn check_service(name: &str) -> Result<()> {
     if real {
         return Ok(());
     }
-    let head = name.split(SEPARATORS).next().unwrap_or(name);
-    let distance =
-        |service: &str| super::small_edit_distance(&head.to_lowercase(), &service.to_lowercase());
-    let closest = DEFAULT_SYNC_SERVICES
-        .iter()
-        .min_by_key(|service| distance(service))
-        .filter(|service| distance(service) <= 2);
-    match closest {
-        Some(service) => bail!("There is no service {name}; the closest is {service}"),
-        None => bail!(
-            "There is no service {head}; start the path with one. `rbx f {}` finds the instance",
+    if let Some(service) = closest_service(name) {
+        bail!("There is no service {name}; the closest is {service}");
+    }
+    bail!(
+        "There is no service {}; start the path with one. `rbx f {}` finds the instance",
+        name.split(SEPARATORS).next().unwrap_or(name),
+        name.rsplit(SEPARATORS).next().unwrap_or(name)
+    )
+}
+
+/// The service that a word which starts with none most likely means.
+fn closest_service(name: &str) -> Option<&'static str> {
+    let head = name.split(SEPARATORS).next().unwrap_or(name).to_lowercase();
+    let distance = |service: &str| super::small_edit_distance(&head, &service.to_lowercase());
+    let closest = (DEFAULT_SYNC_SERVICES.iter()).min_by_key(|service| distance(service))?;
+    (distance(closest) <= 2).then_some(closest)
+}
+
+/// The refusal of a word that starts with no service and that no instance
+/// goes by.
+pub(crate) fn unknown_name(name: &str) -> anyhow::Error {
+    match closest_service(name) {
+        Some(service) => anyhow!("There is no service {name}; the closest is {service}"),
+        None => anyhow!(
+            "No service or instance is named {name}; `rbx f {}` finds names that hold it",
             name.rsplit(SEPARATORS).next().unwrap_or(name)
         ),
     }

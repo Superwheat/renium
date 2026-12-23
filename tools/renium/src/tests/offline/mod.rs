@@ -366,6 +366,8 @@ pub(super) fn run_at(root: &Path, mode: CaptureMode, args: &[&str]) -> Outcome {
     let _running = crate::app::context::run_as(args[0]);
     let _named_root =
         crate::cli::config::named_root(&matches).map(crate::app::context::name_root_for_thread);
+    let _project = (cli.project.clone())
+        .map(|project| crate::app::context::select_automation_for_thread(None, project, None));
     captured(
         root,
         capture_output(mode, || {
