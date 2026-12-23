@@ -85,3 +85,8 @@ In an MCP batch, and in calls sent together for one place, a failed read, `ck`, 
 A step whose arguments or Luau cannot run is refused before step 1 and holds what builds on it in the same way; a refused read holds nothing, and the steps before it run.
 Several failed steps take several corrected `steps` in one `resume`; without `steps` it runs only the skipped ones. Read-only steps still answer, including `sr`, `sg`, `ui`, `co`, `oc` lookups, `ro --check`, `dm status`, `dev status`, `gfx show`, `fps status`, `audio status`, `net show`, `rev --list`, `ck` and help.
 MCP `timing:true` reports queue, worker acquisition and execution time. Overlapping calls, a Play start and runs of lookups do not trigger batching tips. An MCP update waits for the replacement CLI. The next command uses it. Reconnect only to refresh the MCP host and its advertised options.
+
+## Short forms
+
+- Pass one-off code inline or via stdin. Keep reusable helpers in your project and run `rbx l --server -f tests/round.luau -a lobby`. Read large results with `l --read-output FILE --offset N`. Use `-t SECONDS` for longer runs (up to 3600), `wait --strict` to end at the first error and `--tolerant` to end at none.
+- Only what no command covers (computed edits): `rbx l --edit 'LUAU'` applies in Studio as one undo step and returns the chunk's value, so return what verifies it; `rbx pl -s SERVICE` afterwards brings the result into the files. Inspect any `keptFiles` and `conflicts`. Edit-mode chunks run in the plugin thread, so yield with `task.wait()` in long loops (Renium's sandbox auto-yields and logs hotspots if a loop runs without yielding).

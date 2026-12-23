@@ -70,3 +70,7 @@ output devices report an error instead of muting the system output.
 ## Save, publish, and troubleshoot
 
 See [Save, publish, and troubleshoot](publishing.md).
+
+## Short forms
+
+- When Renium reports a newer version is available (or when asked), run `rbx upd apply` at the next point no Play session is running, then reread any updated guides. The same MCP connection runs the next command on the updated CLI. Renium also installs a new release by itself while no Studio is connected and nothing else of it runs (`rbx upd auto off` stops that), so reread the guides when the version at their top has changed.

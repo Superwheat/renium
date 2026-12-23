@@ -44,3 +44,7 @@ See [Open Cloud assets and analytics](opencloud-assets.md).
 Use `--sum '*'` for the entire value or `--raw` to keep full entries alongside totals. Check `missing` and `errors`. `--all` continues through empty pages while the cursor advances. `--pages N` bounds requests. Entry IDs in prefix filters include the scope. Use `rbx oc data entries STORE --filter 'id.startsWith("global/20261213")' --all`.
 
 For `oc fetch` or `oc place history` check the reported identity and credential source when delivery fails. Override defaults explicitly with `rbx oc --key NAME --universe ID --place-id ID fetch`.
+
+## Short forms
+
+- `oc data get STORE 'k{0..15}' --sum counts`, `oc analytics metrics --wait --compact`, `oc server logs VERSION --active` and `oc universe migrate PLACE_ID --preview` reduce repeated calls. Check `--key NAME --universe ID --place-id ID` for `oc fetch` and history.

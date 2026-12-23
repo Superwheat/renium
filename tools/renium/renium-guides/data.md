@@ -125,3 +125,13 @@ See [Bulk and protected properties](data-properties.md).
 ## Inspect saved files
 
 See [Inspect saved files](data-inspect.md).
+
+## Short forms
+
+- Use the file path suggested for duplicate names by `ck` or `ps`. `f --contains text=Buy --count-by className` scans saved services. Field names ignore case and counts include defaults. Use `sg -i TEXT` for source. `bg SERVICE PATH A B -S attribute --partial` returns missing names.
+- Values are JSON, shaped by the property's type: `1`, `true`, `"text"`, `[x,y,z]` Vector3, `[x,y]` Vector2, `[r,g,b]` Color3 (0-255, or 0-1), `"Neon"` enum item, `"GothamBold"` for `Font` or `FontFace`, `"Bright red"` BrickColor, `[scale,offset]` UDim, `[xScale,xOffset,yScale,yOffset]` UDim2, `[min,max]` NumberRange,
+  `{"_type":"CFrame","position":[x,y,z],"orientation":[rx,ry,rz]}` (degrees; or `Position=[x,y,z]` and `Orientation=[rx,ry,rz]` on anything with a CFrame, folded in), `"Workspace.Lobby.Pad"` for an instance reference (PrimaryPart, Attachment0, SoundGroup, an ObjectValue's Value);
+  `rbx bg` shows any stored form.
+- Change properties: `rbx bs Workspace Lobby.Pad -p 'Transparency=0.5' -p 'CanCollide=false' --push`; the service itself: `rbx bs Lighting -p 'Brightness=2.5' -p 'ClockTime=18.25' --push` (no target); attributes `-S attribute -p MaxSpeed=16`; tags `-p 'Tags=["Breakable"]'` (the whole list).
+  Every match: `rbx bs Workspace Lobby --where 'is:Part Transparency>0.5' -p CanCollide=false --push` (`is:Class`, `tag:Name`, `Prop=v`, `<`/`>`, `or`). Copy: `rbx cp Workspace -i Lobby.Pad -I Props -n Pad2 --push`.
+  Move or rename: `rbx mv Workspace -i Lobby.Pad -I Props --push`, `rbx rn Workspace -i Props.Pad Goal --push`; every match: `rbx rn Workspace -i Lobby --where 'Glass' --replace Glass Window_ --push`. Remove: `rbx br Workspace Lobby.OldPart Lobby.Sign --push` (several targets); every match: `rbx br Workspace Lobby --where 'Trim' --push`.

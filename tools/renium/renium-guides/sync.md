@@ -81,3 +81,9 @@ Inspect the differences before choosing a side. Use `rbx ps PATH` to send local 
 If `mv --push` loses its connection during the move or the following push, reconnect and run the returned MCP check. If only the source exists, run the returned reparent command, then check again. If only the destination exists, finish with the returned scoped `ps` command. Inspect both paths before proceeding in any other state.
 
 `rbx ro --check` reports the selected place, `alreadyOpen`, `connected` and the available runtime identity without launching. `rbx status` reports the window and available log evidence. `rbx dm status` includes active and queued requests, project, time in phase and held Studio gates.
+
+## Short forms
+
+- `pl --wait 30` keeps every local file, edit and deletion Renium has not synced (`keptFiles`, `conflicts`), also on the first pull; `next` says how to send them, and `removedPaths` lists files that went away because Studio no longer has them. `pl -s SERVICE --replace-local` replaces that service. Conflicted services stay dirty.
+  `ps` without paths sends the file edits and leaves Studio's own changes alone, named in `note`; `ps --replace-studio` undoes those too. Path lists show 20 entries, then a total. `--wait` aliases `--wait-seconds` where available. `rev --list --limit 50` shows more history. `rev --through ID` requires a matching `rev --preview ID` and stops if the chain changed.
+- `ro --check` reports connection and target. `dm status` shows active work. After interrupted `mv --push`, run the returned check. Reparent if only the source exists, then confirm only the destination exists before the scoped push.

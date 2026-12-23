@@ -87,3 +87,7 @@ Without `--relay` the room runs on the host through a Cloudflare quick tunnel an
 `relay deploy` publishes the relay to the user's free Cloudflare account once (needs Node.js; may open a browser sign-in) and makes it the default; `relay set URL` picks an existing one.
 `join` fills an empty folder from the room and overwrites an existing one. Only the host runs Live Sync; others edit files and see results through Team Create or the host.
 `status` lists participants, their open file and selection. Never start a second session for one folder; stop the first.
+
+## Short forms
+
+- `cmp A B --scripts FILE...` compares projects. `--copy` transfers those scripts only. `cmp A B --full --path Workspace.Map --bounds` includes moves and checks each path. Use `Pad[2]` for duplicates or a JSON segment array for literal dots. A target folder uses project rules. `--values` keeps collapsed descendant values. Use `--source-version PLACE_ID:VERSION --target-version PLACE_ID:VERSION` to label snapshots. `--rows` expands every change.
