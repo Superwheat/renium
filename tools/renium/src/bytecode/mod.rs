@@ -5277,7 +5277,9 @@ pub(crate) fn pull_missing_service_store(settings_file: &Path) {
         }
         Ok(_) => {}
         Err(error) => {
-            eprintln!("[renium] {service} has no store and the pull from Studio failed: {error:#}");
+            let error = format!("{error:#}");
+            let reason = error.split(';').next().unwrap_or_default();
+            eprintln!("[renium] {service} has no store and the pull from Studio failed: {reason}");
         }
     }
 }
@@ -5329,11 +5331,26 @@ pub(super) fn lock_or_create_service_store(
 }
 
 pub(super) fn lock_existing_service_store(settings_file: &Path) -> Result<SettingsFileLock> {
-    pull_missing_service_store(settings_file);
-    if !settings_file.exists() {
-        return Err(missing_service_store_error(settings_file));
-    }
+    find_service_store(settings_file)?;
     acquire_settings_file_lock(settings_file)
+}
+
+/// Gets a service the store its instances are changed in: Studio's, or a new
+/// one where the project has only its scripts.
+pub(crate) fn find_service_store(settings_file: &Path) -> Result<()> {
+    pull_missing_service_store(settings_file);
+    if settings_file.exists() {
+        return Ok(());
+    }
+    let service = crate::project::storage::store_service_name(settings_file);
+    let service = service.filter(|service| check_service(service).is_ok());
+    let folder = crate::project::storage::source_directory(settings_file);
+    match service {
+        Some(service) if !crate::automation::tools::script_files(&folder).is_empty() => {
+            write_store(settings_file, &add_batch::new_service_document(&service))
+        }
+        _ => Err(missing_service_store_error(settings_file)),
+    }
 }
 
 /// `lock_existing_service_store` for several stores at once, locked in the
@@ -5344,10 +5361,7 @@ pub(super) fn lock_existing_service_stores<'a>(
     let _span = crate::app::profile::span("store locks");
     let settings_files = settings_files.into_iter().collect::<Vec<_>>();
     for settings_file in &settings_files {
-        pull_missing_service_store(settings_file);
-        if !settings_file.exists() {
-            return Err(missing_service_store_error(settings_file));
-        }
+        find_service_store(settings_file)?;
     }
     acquire_settings_file_locks(settings_files)
 }

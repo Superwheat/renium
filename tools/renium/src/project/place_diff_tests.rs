@@ -599,8 +599,7 @@ ServerScriptService.Waves (Script)
 +local HORDE = 7.5
  return a
 only in Live.rbxl: ServerScriptService.LiveOps (Script, 1 line)
-only in Mine.rbxl: Workspace.Boss (Model, 3 inside: 2 Part, 1 Script)
-only in Mine.rbxl: Workspace.Boss.Brain (Script, 2 lines)
+only in Mine.rbxl: Workspace.Boss (Model, 3 inside: 2 Part, 1 Script, 2 lines): scripts Brain
 Workspace.Tree.Trunk, Workspace.Tree.Top moved by 10,0,0
 Lighting: TimeOfDay 03:00:00 -> 14:00:00 (default)
 --all prints the text of the scripts only one side has

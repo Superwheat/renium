@@ -685,9 +685,13 @@ fn changes_to_requires(
             let gone = left
                 .iter()
                 .find(|left| target.names_path(left, is_filed_as));
-            if (gone.is_some() || moved.iter().any(|moved| moved == file))
-                && target.found(&read.scripts).is_empty()
-            {
+            // A move changes what a script finds from its own place, and that
+            // lies in its service.
+            let from_there = || {
+                moved.iter().any(|moved| moved == file)
+                    && matches!(target, Target::At(names) if names.first() == script.path.first())
+            };
+            if (gone.is_some() || from_there()) && target.found(&read.scripts).is_empty() {
                 broken.push(text());
             } else if let Some(name) = gone.and_then(|gone| gone.last())
                 && target.is_computed()
@@ -718,7 +722,7 @@ fn changes_to_requires(
         .filter_map(|(path, _)| {
             let (name, parent) = path.split_last()?;
             Some(format!(
-                "{} has {} children named {name} now, and a path finds only the first",
+                "{} has {} children named {name} now, and scripts find only the first",
                 parent.join("."),
                 namesakes(map, path)
             ))

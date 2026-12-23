@@ -306,7 +306,7 @@ pub(super) struct ComparePlaceArgs {
         help = "Compare this instance subtree: its path, a script's file, or a name only one instance has (repeatable)"
     )]
     pub(super) path: Vec<String>,
-    #[arg(long,value_name="FILE",num_args=1..,conflicts_with="full",help="Compare selected relative script paths between two project folders")]
+    #[arg(long,value_name="FILE",num_args=1..,conflicts_with="full",help="Compare only these script files of two project folders or revisions, by their paths in the project")]
     pub(super) scripts: Vec<PathBuf>,
     #[arg(
         long,
@@ -322,7 +322,7 @@ pub(super) struct ComparePlaceArgs {
     #[arg(
         value_name = "AGAINST",
         conflicts_with = "against",
-        help = "The after state, in the same forms (default: this project's files); same as --against"
+        help = "The after state, in the same forms (default: this project's files), same as --against; or what to compare, same as --path: a script file, or a path that starts with a service"
     )]
     pub(super) other: Option<PathBuf>,
     #[arg(

@@ -1181,7 +1181,12 @@ impl BatchState<'_> {
             bail!("No matching instance path: {raw}");
         }
         let state = &self.stores[store];
-        Err(Target::path(raw).missing(&state.document, &state.settings_file))
+        let target = Target::path(raw);
+        let missing = target.missing(&state.document, &state.settings_file);
+        Err(match role {
+            "parent" => target.with_creation(&state.document, missing),
+            _ => missing,
+        })
     }
 
     /// `resolve` for the parent of a copy or a move, which may start with

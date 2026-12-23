@@ -12,6 +12,7 @@ use sha2::{Digest, Sha256};
 
 use crate::bytecode::edit::{cframe_of_part, cframe_with_part};
 use crate::editor::paths::infer_source_script;
+use crate::project::sourcemap::path_to_sourcemap_relative;
 use crate::settings::bytecode::{
     SettingsBytecode, SettingsBytecodeInstance, encode_settings_bytecode, is_reference_object,
     reindex_reference_indices,
@@ -3173,12 +3174,12 @@ pub fn project_structural_store(loaded: &LoadedProject, target: &[String]) -> Re
     let settings = project_structural_store_path(loaded, target)?;
     if !settings.is_file() {
         bail!(
-            "Projected path '{}' is owned by '{}' but it has no Renium settings store",
+            "{} is in {}, which has no instances in the project files yet: rename or move its file there, or `rbx pl` pulls them from Studio",
             target.join("."),
-            settings
-                .parent()
-                .map_or(settings.as_path(), |parent| parent)
-                .display()
+            path_to_sourcemap_relative(
+                &loaded.root,
+                &crate::project::storage::source_directory(&settings)
+            )
         );
     }
     Ok(settings)

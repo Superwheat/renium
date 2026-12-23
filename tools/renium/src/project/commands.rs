@@ -21,8 +21,9 @@ use crate::bytecode::target::{
     Target, leading_service, place_parent_words, place_project_target, place_project_words,
 };
 use crate::bytecode::{
-    PushedMatches, apply_file_mutations, bytecode_set_property, missing_service_store_error,
-    parse_path_segments, placed_by_name, read_store, take_in_script_files,
+    PushedMatches, apply_file_mutations, bytecode_set_property, find_service_store,
+    missing_service_store_error, parse_path_segments, placed_by_name, read_store,
+    take_in_script_files,
 };
 use crate::cli::syntax::is_luau_source;
 use crate::cli::{
@@ -135,9 +136,10 @@ fn stage_reading(
     services: &[&str],
 ) -> Result<(config::ProjectionStage, Structures)> {
     let source_root = loaded.root.join(&loaded.project.source_root);
+    // A service that stays without a store is told where a target is not found.
     let stores = (services.iter())
         .map(|service| service_settings_path(&source_root.join(service)))
-        .filter(|store| store.is_file())
+        .filter(|store| find_service_store(store).is_ok())
         .collect::<Vec<_>>();
     let (stage, read) = std::thread::scope(|scope| {
         let reading = scope.spawn(|| {

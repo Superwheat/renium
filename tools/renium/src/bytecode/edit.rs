@@ -1303,12 +1303,11 @@ fn add_store_instance(_lock: SettingsFileLock, request: StoreInstanceRequest) ->
         "pathOrdinals": path.as_ref().map(|path| &path.path_ordinals),
         "changedPaths": changed_paths,
         "sourceWrites": source_writes,
-        "adoptedSource": adopted_source,
     });
-    crate::app::output::drop_empty(
-        &mut result,
-        &["createdFolders", "sourceWrites", "adoptedSource"],
-    );
+    if let Some(adopted) = adopted_source {
+        result["adoptedSource"] = json!(adopted);
+    }
+    crate::app::output::drop_empty(&mut result, &["createdFolders", "sourceWrites"]);
     rayon::spawn(move || drop((document, stored, sources_before)));
     Ok(result)
 }

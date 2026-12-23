@@ -465,7 +465,7 @@ fn add_batch_rejects_bad_items_without_writing_any_store() {
             {"op":"remove","path":"Workspace.Lobby"},
             {"op":"set","path":"Workspace.Lobby.Door","props":{"Transparency":1}}
         ]"##),
-        "Batch op 0 (add #a): Workspace.Nope is not in Workspace. `rbx pl -s Workspace` pulls what only Studio has\n\
+        "Batch op 0 (add #a): Workspace.Nope is not in Workspace. `rbx pl -s Workspace` pulls what only Studio has, and `rbx ba Workspace -n Nope -c Folder` makes a folder of that name\n\
          Batch op 3 (set) and 1 more: Property \"Nope\" does not exist on Part, nearest: Name; an attribute is written @Nope\n\
          Batch op 3 (set): Position needs a Vector3, got \"up\"; for example `-p 'Position=[1,2,3]'`\n\
          Batch op 4: unknown op \"paint\"; use add, upsert, set, clone, rename, move or remove\n\
@@ -3185,7 +3185,7 @@ fn an_edit_takes_a_script_by_its_file_or_name_and_tells_what_it_does_to_requires
             Vec::from_iter((ambiguous > 0).then_some(ambiguous)),
             "{line}"
         );
-        let same_name = "ReplicatedStorage.Shared has 2 children named Util now, and a path finds only the first";
+        let same_name = "ReplicatedStorage.Shared has 2 children named Util now, and scripts find only the first";
         let told = (ambiguous > 0).then(|| json!([same_name]));
         assert_eq!(answer.get("sameName"), told.as_ref(), "{line}");
     }

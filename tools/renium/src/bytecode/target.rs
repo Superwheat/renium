@@ -323,18 +323,26 @@ impl<'a> Target<'a> {
         }
     }
 
-    /// `find_or_service` for a parent. One the store lacks is told with the
-    /// command that makes it.
+    /// `find_or_service` for a parent.
     pub(crate) fn find_as_parent(
         &self,
         document: &SettingsBytecode,
         store: &Path,
     ) -> Result<usize> {
         self.find_or_service(document, store)
-            .map_err(|error| match self.creation(document) {
-                Some(creation) => anyhow!("{error}, and {creation}"),
-                None => error,
-            })
+            .map_err(|error| self.with_creation(document, error))
+    }
+
+    /// The error of a parent the store lacks, with the command that makes it.
+    pub(crate) fn with_creation(
+        &self,
+        document: &SettingsBytecode,
+        error: anyhow::Error,
+    ) -> anyhow::Error {
+        match self.creation(document) {
+            Some(creation) => anyhow!("{error}, and {creation}"),
+            None => error,
+        }
     }
 
     /// The command that makes the first instance on the way to a path that
