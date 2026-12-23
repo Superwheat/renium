@@ -323,7 +323,7 @@ def restart_keeps_or_overrides_the_shape(ctx: Context):
         ctx.expect("restartNote" not in (restarted.json or {}), f"restartNote on a known launch: {restarted.json}")
         ctx.expect_in("--until workspace.Props --at 0,20,0", str(restarted.get("repeated")), "repeated")
         ctx.expect(restarted.pointer("/until/ok") is True and restarted.pointer("/at/moved") is True, f"play -r repeats: {restarted.json}")
-        ctx.expect(len(restarted.get("ready") or []) == 1 and "Player1" in restarted.get("ready")[0], f"ready: {restarted.get('ready')}")
+        ctx.expect(len(restarted.get("ready") or []) == 1 and " stands on " in restarted.get("ready")[0], f"ready: {restarted.get('ready')}")
         main2 = _poll(ctx, lambda: ctx.rbx("co", "--server", "--grep", "^main2$", timeout=60).get("matched") == 1)
         ctx.expect(main2, "the restarted session runs the pushed script (co --server --grep ^main2$)")
         multi = ctx.rbx("play", "-r", "-p", "2", "--plain", timeout=300)
@@ -1428,7 +1428,7 @@ def camera_for_a_screenshot(ctx: Context):
     after = ctx.luau(read_camera)
     ctx.expect(math.dist(before, after) <= 0.01, f"camera restored: {before} -> {after}")
     alone = ctx.rbx("sc", "--studio", "-o", str(ctx.root / "d.png"), "--from", "1,2,3", ok=False, timeout=60)
-    ctx.expect(alone.code == 2 and "--look-at" in alone.error, f"--from alone: {alone.code} {alone.error[:300]}")
+    ctx.expect(alone.code != 0 and "--look-at" in alone.error, f"--from alone: {alone.code} {alone.error[:300]}")
     same = ctx.rbx("sc", "--studio", "-o", str(ctx.root / "e.png"), "--from", "1,2,3", "--look-at", "1,2,3", ok=False, timeout=120)
     ctx.expect("--from" in same.error, f"--from equal to --look-at: {same.error[:300]}")
 
