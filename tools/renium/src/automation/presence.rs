@@ -134,14 +134,14 @@ pub(crate) fn find_studio(
 
 /// Opens the project's one known place in the background, as `ro` does, and
 /// waits until it is connected. `false` when the request has no use for a
-/// fresh Studio or the project names no place.
+/// fresh Studio, edits files alone, or the project names no place.
 fn open_known_place(
     operation: u16,
     parameters: &Value,
     project: Option<&Path>,
     wait_seconds: f64,
 ) -> Result<bool> {
-    if !starts_from_edit(operation, parameters) {
+    if crate::app::context::edits_files() || !starts_from_edit(operation, parameters) {
         return Ok(false);
     }
     let Ok(check) = commands::reopen_parameters(None, project, true)
@@ -229,6 +229,11 @@ mod tests {
         ] {
             assert_eq!(open(operation, parameters, place.clone()), left_alone);
         }
+        crate::app::context::set_edits_files(true);
+        for operation in [op::PUSH, op::PULL, op::LUAU] {
+            assert_eq!(open(operation, json!({}), place.clone()), left_alone);
+        }
+        crate::app::context::set_edits_files(false);
         crate::daemon::TEST_DAEMON.set(None);
     }
 

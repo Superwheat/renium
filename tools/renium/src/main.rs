@@ -402,9 +402,7 @@ fn run_cli() -> Result<()> {
     app::crash::install_hook();
     #[cfg(windows)]
     if lost_quotes(&raw_command_line()) {
-        anyhow::bail!(
-            "The shell removed the double quotes inside an argument, so nothing was run. Put a backslash before each of them, write Luau strings as [[text]], or pipe the code to `rbx l -`"
-        );
+        anyhow::bail!(lost_quotes_error(std::env::args().skip(1)));
     }
     run_cli_from_args(std::env::args_os().collect(), None)
 }
@@ -416,6 +414,20 @@ fn raw_command_line() -> String {
         let length = (0..).take_while(|at| *line.add(*at) != 0).count();
         String::from_utf16_lossy(std::slice::from_raw_parts(line, length))
     }
+}
+
+#[cfg(any(windows, test))]
+fn lost_quotes_error(mut arguments: impl Iterator<Item = String>) -> String {
+    let command = arguments.find(|argument| !argument.starts_with('-'));
+    let or = match command.as_deref() {
+        Some(luau @ ("l" | "lx" | "luau" | "execute-luau" | "lc" | "execute-client-luau")) => {
+            format!(", write Luau strings as [[text]], or pipe the code to `rbx {luau} -`")
+        }
+        _ => String::new(),
+    };
+    format!(
+        "The shell removed the double quotes inside an argument, so nothing was run. Put a backslash before each of them{or}"
+    )
 }
 
 #[cfg(any(windows, test))]
@@ -467,6 +479,14 @@ fn quotes_a_shell_removed_are_noticed_before_anything_runs() {
             let line = format!("{program} {arguments}");
             assert!(!lost_quotes(&line), "{line}");
         }
+    }
+    for (command, luau) in [("l", true), ("lc", true), ("se", false), ("bs", false)] {
+        let error = lost_quotes_error(["--json", command, "x"].map(String::from).into_iter());
+        assert_eq!(
+            error.contains(&format!("`rbx {command} -`")),
+            luau,
+            "{error}"
+        );
     }
 }
 
@@ -877,6 +897,7 @@ fn run_cli_from_args(
         );
     }
     let project = cli.project.clone();
+    context::set_edits_files(edits_project_files(&cli.command));
     let dispatched = app::profile::span("command");
     let result = cli::dispatch::dispatch(cli.command, project.as_deref());
     drop(dispatched);
@@ -890,6 +911,28 @@ fn run_cli_from_args(
         );
     }
     result
+}
+
+/// The commands that change instances and scripts in the project files.
+fn edits_project_files(command: &Commands) -> bool {
+    matches!(
+        command,
+        Commands::ScriptEdit(_)
+            | Commands::ImportPath(_)
+            | Commands::Create(_)
+            | Commands::Clone(_)
+            | Commands::Move(_)
+            | Commands::Rename(_)
+            | Commands::Remove(_)
+            | Commands::DesyncPackageLink(_)
+            | Commands::ImportModel(_)
+            | Commands::BytecodeSetProperty(_)
+            | Commands::BytecodeApplyPropertyBatch(_)
+            | Commands::BytecodeSetSource(_)
+            | Commands::BytecodeAddInstance(_)
+            | Commands::BytecodeRemoveInstance(_)
+            | Commands::BytecodeImportModel(_)
+    )
 }
 
 /// Offline commands never touch Studio audio or FPS controls: a syntax check,

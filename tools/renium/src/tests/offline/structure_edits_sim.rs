@@ -315,8 +315,8 @@ fn other_case(name: &str) -> String {
     }
 }
 
-/// Writes for about half the scripts of `stores` a file of its own text in
-/// both `projects`, a third of them `.lua` files.
+/// Writes for each script of `stores` a file of its own text in both
+/// `projects`, a third of them `.lua` files.
 fn script_files(
     rng: &mut SimRng,
     stores: &BTreeMap<&str, SettingsBytecode>,
@@ -326,7 +326,7 @@ fn script_files(
         let service_dir = projects[0].service_dir(service);
         let paths = build_editor_source_paths_by_index(document, service, &service_dir);
         for (row, path) in paths.into_iter().enumerate() {
-            let Some(path) = path.filter(|_| rng.below(2) == 0) else {
+            let Some(path) = path else {
                 continue;
             };
             let path = match rng.below(3) {

@@ -1,12 +1,15 @@
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
 use std::fmt;
 use std::io::{self, IsTerminal, Write};
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 
 use anyhow::{Result, bail};
 use serde_json::Value;
+use walkdir::WalkDir;
 
 use crate::app::timing::current_millis;
 use crate::cli::Cli;
@@ -897,9 +900,10 @@ impl JsonParts {
 
 /// What the result of a store edit repeats, which its text form leaves out:
 /// the store file that `changedPaths` already names, the store index and the
-/// split path (printed as one dotted `path`), the push summary's own `ok`
-/// and its `persistence`, and the read-back's path and class once `verified`
-/// is true. A result without `changedPaths` is not a store edit and stays,
+/// split path (printed as one dotted `path`), the files of a folder that
+/// changed whole, what a copy holds below its root, the push summary's own
+/// `ok` and its `persistence`, and the read-back's path and class once
+/// `verified` is true. A result without `changedPaths` is not a store edit and stays,
 /// and so does a captured result, which keeps every field for its reader.
 fn trim_store_edit_result(value: &mut Value) {
     let Some(result) = value.as_object_mut() else {
@@ -913,6 +917,15 @@ fn trim_store_edit_result(value: &mut Value) {
         .is_some_and(|file| changed.contains(file))
     {
         result.remove("settingsFile");
+    }
+    for key in ["changedPaths", "removedSourcePaths"] {
+        if let Some(paths) = result.get_mut(key).and_then(Value::as_array_mut) {
+            fold_whole_folders(paths);
+        }
+    }
+    if result.contains_key("rootSettingsId") || result.contains_key("rootSettingsIds") {
+        result.remove("settingsIds");
+        result.remove("sourceCopies");
     }
     let segments = result
         .get("pathSegments")
@@ -960,6 +973,55 @@ fn trim_store_edit_result(value: &mut Value) {
             result.remove("studio");
         }
     }
+}
+
+const FOLDED_FILES: usize = 4;
+
+/// Names a folder once, with its number of files, in place of the files
+/// `paths` lists below it, where it holds no other file or is gone.
+fn fold_whole_folders(paths: &mut Vec<Value>) {
+    let files = (paths.iter().filter_map(Value::as_str))
+        .map(PathBuf::from)
+        .collect::<Vec<_>>();
+    let mut below = BTreeMap::<&Path, Vec<&Path>>::new();
+    for file in &files {
+        for folder in file.ancestors().skip(1) {
+            below.entry(folder).or_default().push(file);
+        }
+    }
+    let changed_whole = |folder: &Path, listed: &[&Path]| {
+        listed.len() >= FOLDED_FILES
+            && (!folder.exists()
+                || listed.iter().all(|file| file.exists())
+                    && (WalkDir::new(folder).into_iter().flatten())
+                        .filter(|entry| entry.file_type().is_file())
+                        .take(listed.len() + 1)
+                        .count()
+                        == listed.len())
+    };
+    let mut folders = Vec::<(&Path, usize)>::new();
+    for (folder, listed) in &below {
+        let within = folders
+            .last()
+            .is_some_and(|(last, _)| folder.starts_with(last));
+        if !within && !folder.as_os_str().is_empty() && changed_whole(folder, listed) {
+            folders.push((folder, listed.len()));
+        }
+    }
+    let mut named = Vec::new();
+    paths.retain_mut(|path| {
+        let file = Path::new(path.as_str().unwrap_or_default());
+        let Some((folder, count)) = (folders.iter()).find(|(folder, _)| file.starts_with(folder))
+        else {
+            return true;
+        };
+        let first = !named.contains(folder);
+        if first {
+            named.push(*folder);
+            *path = Value::String(format!("{}/ ({count} files)", folder.display()));
+        }
+        first
+    });
 }
 
 static PROJECT_PREFIXES: std::sync::Mutex<Option<(std::path::PathBuf, Vec<String>)>> =
@@ -1127,6 +1189,55 @@ pub(crate) fn automation_token(prefix: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_store_edit_names_a_folder_that_changed_whole_once() {
+        let root = crate::tests::support::temp_dir("folded-paths");
+        let _cleanup = crate::system::files::OnDrop::new(|| {
+            let _ = std::fs::remove_dir_all(&root);
+        });
+        let path = |name: &str| root.join(name).to_string_lossy().into_owned();
+        let listed = |folder: &str, count: usize| {
+            (0..count)
+                .map(|index| path(&format!("{folder}/Kit/{index}.luau")))
+                .collect::<Vec<_>>()
+        };
+        for file in [listed("New", 4), listed("Part", 5), listed("Few", 2)].concat() {
+            std::fs::create_dir_all(std::path::Path::new(&file).parent().unwrap()).unwrap();
+            std::fs::write(file, "").unwrap();
+        }
+        let named = |folder: &str, count: usize| {
+            let folder = root.join(folder);
+            vec![format!("{}/ ({count} files)", folder.display())]
+        };
+        for (changed, shown) in [
+            (listed("New", 4), named("New", 4)),
+            (listed("Old", 6), named("Old", 6)),
+            (listed("Part", 4), listed("Part", 4)),
+            (listed("Few", 2), listed("Few", 2)),
+            (
+                [listed("Old", 5), listed("New", 4), vec![path("a.renium")]].concat(),
+                [named("Old", 5), named("New", 4), vec![path("a.renium")]].concat(),
+            ),
+        ] {
+            let mut result = serde_json::json!({
+                "changedPaths": changed,
+                "removedSourcePaths": changed,
+                "rootSettingsId": "a",
+                "settingsIds": ["a", "b"],
+                "sourceCopies": [{}],
+            });
+            super::trim_store_edit_result(&mut result);
+            assert_eq!(
+                result,
+                serde_json::json!({
+                    "changedPaths": shown,
+                    "removedSourcePaths": shown,
+                    "rootSettingsId": "a",
+                })
+            );
+        }
+    }
+
     use super::*;
 
     #[test]

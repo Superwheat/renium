@@ -475,8 +475,87 @@ pub(crate) fn merge_editor_source_files_into_document(
         service,
         service_dir,
         link_enforcement.as_ref(),
-        files,
+        &files,
     )
+}
+
+/// The script files of a service whose store does not hold just the scripts
+/// they stand for: another tool made, renamed or removed some.
+pub(crate) struct ServiceScripts {
+    service: String,
+    service_dir: PathBuf,
+    links: Option<LinkEnforcement>,
+    files: Vec<SourceFile>,
+}
+
+impl ServiceScripts {
+    /// None where `document`, the store at `settings`, holds just the scripts
+    /// that have files, or the store has no folder of script files.
+    pub(crate) fn ahead_of(settings: &Path, document: &SettingsBytecode) -> Result<Option<Self>> {
+        let Some((service_dir, loaded)) = crate::project::storage::script_folder(settings) else {
+            return Ok(None);
+        };
+        let _span = crate::app::profile::span("script files compared");
+        let service = crate::bytecode::edit::bytecode_service_name(document, settings, "");
+        let mut files = service_source_files(&service, &service_dir)?;
+        if let Some(loaded) = loaded {
+            files = config::scripts_of_folder(&loaded, &service_dir, files)?;
+        }
+        let differ = |links: Option<&LinkEnforcement>| {
+            !scripts_match_source_files(document, &service, &service_dir, links, &files)
+        };
+        if !differ(None) {
+            return Ok(None);
+        }
+        let links = packed_link_enforcement(service_dir.parent().unwrap_or(&service_dir))?;
+        if links.is_some() && !differ(links.as_ref()) {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            service,
+            service_dir,
+            links,
+            files,
+        }))
+    }
+
+    /// `merge_source_files` of these files.
+    pub(crate) fn merge_into(
+        &self,
+        document: &mut SettingsBytecode,
+    ) -> Result<HashMap<String, PathBuf>> {
+        merge_source_files(
+            document,
+            &self.service,
+            &self.service_dir,
+            self.links.as_ref(),
+            &self.files,
+        )
+    }
+
+    /// The store at `settings` whole with the scripts of its files, and each
+    /// file that does not stand where the store places it, with that place.
+    /// None where `document`, as the store was read, is in step.
+    pub(crate) fn merged(
+        settings: &Path,
+        document: &SettingsBytecode,
+    ) -> Result<Option<(SettingsBytecode, Vec<FileMove>)>> {
+        let Some(scripts) = Self::ahead_of(settings, document)? else {
+            return Ok(None);
+        };
+        let mut whole = SettingsBytecode::read_file(settings)?;
+        let mut files = scripts.merge_into(&mut whole)?;
+        let places =
+            build_editor_source_paths_by_index(&whole, &scripts.service, &scripts.service_dir);
+        let moves = (whole.instances.iter().zip(places))
+            .filter_map(|(instance, place)| {
+                let (file, mut place) = (files.remove(&instance.settings_id)?, place?);
+                crate::bytecode::preserve_source_path_extension(&file, &mut place);
+                (path_key(&file) != path_key(&place)).then_some((file, place))
+            })
+            .collect();
+        Ok(Some((whole, moves)))
+    }
 }
 
 /// The link enforcement of the project above `src_root`, built once for
@@ -485,7 +564,7 @@ pub(crate) fn merge_editor_source_files_into_document(
 /// error, never "nothing is packed", so a fileless packed script is not
 /// demoted to a Folder. The lookup stops at the nearest project root, so a
 /// manifest of an enclosing folder never applies to a project inside it.
-pub(crate) fn packed_link_enforcement(src_root: &Path) -> Result<Option<LinkEnforcement>> {
+fn packed_link_enforcement(src_root: &Path) -> Result<Option<LinkEnforcement>> {
     let Some(project_root) = src_root
         .ancestors()
         .find(|ancestor| ancestor.join("renium.project.jsonc").is_file())
@@ -506,8 +585,11 @@ pub(crate) fn packed_link_enforcement(src_root: &Path) -> Result<Option<LinkEnfo
 
 type SourceFile = (PathBuf, EditorSourcePathSpec);
 
+/// A script file and the place its store gives it.
+type FileMove = (PathBuf, PathBuf);
+
 /// The script files of a service with the instance each one's path names.
-pub(crate) fn service_source_files(service: &str, service_dir: &Path) -> Result<Vec<SourceFile>> {
+fn service_source_files(service: &str, service_dir: &Path) -> Result<Vec<SourceFile>> {
     if !service_dir.is_dir() {
         return Ok(Vec::new());
     }
@@ -527,57 +609,68 @@ pub(crate) fn service_source_files(service: &str, service_dir: &Path) -> Result<
     Ok(files)
 }
 
-/// Whether the scripts of `document` are the ones that have `files`.
-pub(crate) fn scripts_match_source_files(
+/// Whether the scripts of `document` are the ones that have `files`, but for
+/// packed link scripts, which need none.
+fn scripts_match_source_files(
     document: &SettingsBytecode,
     service: &str,
     service_dir: &Path,
+    links: Option<&LinkEnforcement>,
     files: &[SourceFile],
 ) -> bool {
     let scripts = (document.instances.iter().enumerate())
         .filter(|(_, instance)| is_lua_source_class(&instance.class_name))
         .map(|(index, _)| index)
         .collect::<Vec<_>>();
-    let paths = selected_editor_source_paths(document, service, service_dir, &scripts)
-        .into_iter()
-        .flatten()
-        .map(|path| path_key(&path))
+    let mut missing = (files.iter())
+        .map(|(path, _)| path_key(path))
         .collect::<HashSet<_>>();
-    scripts.len() == files.len()
-        && paths.len() == files.len()
-        && files
-            .iter()
-            .all(|(path, _)| paths.contains(&path_key(path)))
+    let fileless = (scripts.iter().copied())
+        .zip(selected_editor_source_paths(
+            document,
+            service,
+            service_dir,
+            &scripts,
+        ))
+        .filter(|(_, path)| {
+            !path
+                .as_ref()
+                .is_some_and(|path| missing.remove(&path_key(path)))
+        })
+        .map(|(index, _)| index)
+        .collect::<Vec<_>>();
+    missing.is_empty()
+        && packed_link_scripts(document, service, links, &fileless).len() == fileless.len()
 }
 
 /// Gives `document` the scripts that `files` hold, as a push does: a file it
 /// has no script for adds one, and a script whose file is gone goes with it,
 /// or stays as a Folder where the file was the `init` of a folder.
-pub(crate) fn merge_source_files(
+fn merge_source_files(
     document: &mut SettingsBytecode,
     service: &str,
     service_dir: &Path,
     link_enforcement: Option<&LinkEnforcement>,
-    files: Vec<SourceFile>,
+    files: &[SourceFile],
 ) -> Result<HashMap<String, PathBuf>> {
     let source_paths = build_editor_source_path_map(document, service, service_dir);
     let mut actual_source_paths = HashMap::new();
     let mut index = None;
     for (path, spec) in files {
-        let target = if let Some(target) = source_paths.get(&path_key(&path)) {
+        let target = if let Some(target) = source_paths.get(&path_key(path)) {
             target.clone()
         } else {
             let index = index.get_or_insert_with(|| EditorDocumentIndex::new(document));
-            ensure_editor_source_target_with_index(document, &spec, &HashSet::new(), index)?.target
+            ensure_editor_source_target_with_index(document, spec, &HashSet::new(), index)?.target
         };
         let settings_id = target
             .settings_id
             .context("Source file target has no settings ID")?;
         if let Some(previous) = actual_source_paths.insert(settings_id, path.clone())
-            && path_key(&previous) != path_key(&path)
+            && path_key(&previous) != path_key(path)
         {
             bail!(
-                "Source files {} and {} map to the same instance",
+                "{} and {} are files of the same instance; rename or remove one of them",
                 previous.display(),
                 path.display()
             );

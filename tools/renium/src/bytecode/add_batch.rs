@@ -8,11 +8,12 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 use crate::app::output::print_json_output;
+use crate::automation::script_edit::settle_push;
 use crate::bytecode::edit::{
     LUAU_AT, NewInstanceValues, bytecode_service_name, change_in_studio, clone_store_subtree,
     collect_settings_subtree_preorder, luau_target, new_script_source,
-    next_editor_settings_id_fast, prepare_new_instance_values, prune_removed_source_dirs,
-    reject_package_link_subtree_mutation,
+    next_editor_settings_id_fast, prepare_new_instance_values,
+    reject_package_link_subtree_mutation, taken_in_script,
 };
 use crate::bytecode::explorer::compact_path_string;
 use crate::bytecode::missing::add_missing_parents;
@@ -23,9 +24,9 @@ use crate::bytecode::references::{
 };
 use crate::bytecode::{
     FolderSpellings, SettingsFileLock, SourcePathsBefore, acquire_settings_file_locks,
-    apply_file_mutations, check_new_source_file, collect_source_path_updates,
-    ensure_settable_attribute_name, fold_derived_property, high_level_split_path, locked_store_key,
-    missing_service_store_error, preserve_source_path_extension, read_store_for_structure,
+    check_new_source_file, collect_source_path_updates, ensure_settable_attribute_name,
+    fold_derived_property, high_level_split_path, locked_store_key, missing_service_store_error,
+    preserve_source_path_extension, read_decoded_store, read_store_for_structure,
     reject_owned_instance_edit, reject_read_only_link_edit, reject_read_only_link_subtree_edit,
     release_settings_file_locks, resolve_bytecode_cli_settings_file, settings_lock_order_key,
     store_link_enforcement, stored_property_edit,
@@ -339,34 +340,40 @@ pub(crate) fn bytecode_add_batch(
         override_packages,
     )?;
     if push {
-        let mut verified = true;
-        if !studio.is_empty() {
-            let destroys = studio.destroys.len() as u64;
-            let applied = studio.apply_in_studio()?;
-            verified &= applied.get("destroyed").and_then(Value::as_u64) == Some(destroys);
-            result["studio"] = applied;
-        }
-        let mut summaries = Map::new();
-        for store in pushes {
-            let summary = crate::bytecode::edit::push_stored_instances(
-                crate::bytecode::edit::stored_instances_push(
-                    store.settings_file,
-                    store.settings_ids,
-                    crate::bytecode::edit::PushedScope::Subtree,
-                ),
-                false,
-            )?;
-            verified &= ["verified", "unchanged"]
-                .iter()
-                .any(|key| summary.get(*key) == Some(&Value::Bool(true)));
-            summaries.insert(store.service, summary);
-        }
-        if !summaries.is_empty() {
-            result["push"] = Value::Object(summaries);
-        }
-        result["verified"] = json!(verified);
+        let pushed = push_batch(&mut result, pushes, studio);
+        settle_push(&mut result, pushed)?;
     }
     print_json_output(&result, pretty)
+}
+
+fn push_batch(result: &mut Value, pushes: Vec<StorePush>, studio: StudioPrep) -> Result<()> {
+    let mut verified = true;
+    if !studio.is_empty() {
+        let destroys = studio.destroys.len() as u64;
+        let applied = studio.apply_in_studio()?;
+        verified &= applied.get("destroyed").and_then(Value::as_u64) == Some(destroys);
+        result["studio"] = applied;
+    }
+    let mut summaries = Map::new();
+    for store in pushes {
+        let summary = crate::bytecode::edit::push_stored_instances(
+            crate::bytecode::edit::stored_instances_push(
+                store.settings_file,
+                store.settings_ids,
+                crate::bytecode::edit::PushedScope::Subtree,
+            ),
+            false,
+        )?;
+        verified &= ["verified", "unchanged"]
+            .iter()
+            .any(|key| summary.get(*key) == Some(&Value::Bool(true)));
+        summaries.insert(store.service, summary);
+    }
+    if !summaries.is_empty() {
+        result["push"] = Value::Object(summaries);
+    }
+    result["verified"] = json!(verified);
+    Ok(())
 }
 
 pub(crate) fn read_batch_input(input: &Path) -> Result<String> {
@@ -668,19 +675,22 @@ impl BatchState<'_> {
         } else {
             self.resolve(&item.parent, item.service.as_deref(), "parent", true)?
         };
-        if item.upsert
-            && let Some(existing_index) =
-                self.stores[store]
-                    .document
-                    .instances
-                    .iter()
-                    .position(|instance| {
-                        instance.parent_index == Some(parent_index)
-                            && instance.name == item.name
-                            && instance.class_name == item.class
-                    })
-        {
-            return self.upsert_existing(store, existing_index, item);
+        let state = &self.stores[store];
+        let existing = if item.upsert {
+            state.document.instances.iter().position(|instance| {
+                instance.parent_index == Some(parent_index)
+                    && instance.name == item.name
+                    && instance.class_name == item.class
+            })
+        } else if item.id.as_deref().unwrap_or_default().is_empty() {
+            let (file, document) = (&state.settings_file, &state.document);
+            taken_in_script(file, document, parent_index, &item.name, &item.class)?
+                .filter(|index| !state.push_ids.contains(&state.id(*index)))
+        } else {
+            None
+        };
+        if let Some(existing_index) = existing {
+            return self.add_to_existing(store, existing_index, item);
         }
         let mut properties = item.props;
         if let Some(source) =
@@ -753,11 +763,18 @@ impl BatchState<'_> {
         Ok(())
     }
 
-    fn upsert_existing(&mut self, store: usize, index: usize, item: BatchAddItem) -> Result<()> {
+    fn add_to_existing(&mut self, store: usize, index: usize, item: BatchAddItem) -> Result<()> {
         let mut props = item.props;
-        let source = given_source(item.source, item.source_file.as_deref(), &mut props)?;
+        let mut source = given_source(item.source, item.source_file.as_deref(), &mut props)?;
         if source.is_some() && !is_lua_source_class(&item.class) {
             bail!("source is only accepted for Script, LocalScript and ModuleScript");
+        }
+        let id = self.stores[store].id(index);
+        let adopted = (self.stores[store].before_file(&id))
+            .filter(|_| !item.upsert)
+            .map(Path::to_path_buf);
+        if let (Some(path), Some(given)) = (&adopted, source.take_if(|_| !item.upsert)) {
+            new_script_source(path, Some(given.as_bytes()))?;
         }
         let mut fields = if !props.is_empty() || !item.attrs.is_empty() {
             self.stores[store].read_values(&[index])?;
@@ -770,12 +787,19 @@ impl BatchState<'_> {
         if let Some(source) = source {
             state.set_source(index, source)?;
         }
-        if !fields.is_empty() || script {
+        if !fields.is_empty() || script || adopted.is_some() {
             state.touch(index);
         }
-        fields.insert("id".to_string(), json!(state.id(index)));
-        fields.insert("action".to_string(), json!("updated"));
-        self.record("upsert", store, index, item.reference, fields, script);
+        fields.insert("id".to_string(), json!(id));
+        let op_name = if let Some(path) = adopted {
+            fields.insert("sourcePath".to_string(), json!(path));
+            fields.insert("adoptedSource".to_string(), json!(true));
+            "add"
+        } else {
+            fields.insert("action".to_string(), json!("updated"));
+            "upsert"
+        };
+        self.record(op_name, store, index, item.reference, fields, script);
         Ok(())
     }
 
@@ -1192,7 +1216,7 @@ impl BatchState<'_> {
                 let (document, stored) = read_store_for_structure(&settings_file)?;
                 (document, Some(stored))
             }
-            None => (SettingsBytecode::read_file(&settings_file)?, None),
+            None => (read_decoded_store(&settings_file)?, None),
         };
         let service = bytecode_service_name(&document, &settings_file, service_hint);
         let service_dir = crate::project::storage::source_directory(&settings_file);
@@ -1549,9 +1573,6 @@ impl BatchState<'_> {
             removals.extend(store_removals);
         }
         studio.write_files(&folders, writes, &removals)?;
-        for store in self.stores.iter().filter(|store| store.touched) {
-            prune_removed_source_dirs(&store.service_dir, &removals);
-        }
         release_settings_file_locks(std::mem::take(&mut self.locks._held));
         let _span = crate::app::profile::span("batch receipts");
         let receipts = self.receipt_values(&script_files, &folders);
@@ -2140,11 +2161,7 @@ impl StudioPrep {
                 return Ok(false);
             }
         }
-        apply_file_mutations(&writes, &removals)?;
-        for store in stores {
-            let service_dir = crate::project::storage::source_directory(store);
-            prune_removed_source_dirs(&service_dir, &removals);
-        }
+        FolderSpellings::respell(&writes, &removals, &[]).apply(&writes, &removals)?;
         Ok(true)
     }
 }

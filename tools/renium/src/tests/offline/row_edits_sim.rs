@@ -179,11 +179,10 @@ fn run_seed(seed: u64, log: &mut Vec<String>) -> Result<(), String> {
     log.push(format!(
         "blocks of {block_rows} rows, written by {writer:?}"
     ));
-    // Half the scripts have a file, which a rename, a removal and another
-    // run context of theirs reach.
+    // A rename, a removal and another run context of a script reach its file.
     for (service, document) in &stores {
         for (row, instance) in document.instances.iter().enumerate() {
-            if instance.class_name.ends_with("Script") && rng.below(2) == 0 {
+            if instance.class_name.ends_with("Script") {
                 oracle.write_source(service, row, "return 1\n");
                 sparse.write_source(service, row, "return 1\n");
             }

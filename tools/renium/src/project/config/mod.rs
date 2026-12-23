@@ -724,6 +724,7 @@ struct MetadataSidecar {
     ignore_unknown_instances: Option<bool>,
 }
 
+#[derive(Clone)]
 pub struct LoadedProject {
     pub path: PathBuf,
     pub root: PathBuf,
@@ -1542,6 +1543,38 @@ pub fn project_source_to_staged_relatives(
         .map(Path::to_path_buf)
         .into_iter()
         .collect())
+}
+
+/// Those of `files`, the script files under the source folder `folder`, that
+/// staging takes as scripts of that folder: no ignore glob, sync rule or
+/// source folder further down has them.
+pub(crate) fn scripts_of_folder<T>(
+    loaded: &LoadedProject,
+    folder: &Path,
+    mut files: Vec<(PathBuf, T)>,
+) -> Result<Vec<(PathBuf, T)>> {
+    let project = &loaded.project;
+    let mut inner = projection::projection_source_owner_paths(loaded);
+    inner.retain(|owner| {
+        projection_path_contains(folder, owner) && !projection_path_contains(owner, folder)
+    });
+    let mut kept = Vec::with_capacity(files.len());
+    for (path, file) in files.drain(..) {
+        let mut taken = (!project.glob_ignore_paths.is_empty()
+            && projection::path_is_ignored(loaded, &path)?)
+            || (inner.iter()).any(|owner| projection_path_contains(owner, &path));
+        if !taken && !project.sync_rules.is_empty() {
+            for staged in project_source_to_staged_relatives(loaded, &path)? {
+                for rule in &project.sync_rules {
+                    taken |= projection::sync_rule_matches(rule, &staged)?;
+                }
+            }
+        }
+        if !taken {
+            kept.push((path, file));
+        }
+    }
+    Ok(kept)
 }
 
 fn source_owner_relative_path(loaded: &LoadedProject, source: &Path) -> Option<PathBuf> {

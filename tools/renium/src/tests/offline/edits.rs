@@ -146,6 +146,124 @@ fn add_instance_creates_scripts_adopts_files_and_refuses_conflicts() {
     );
 }
 
+#[test]
+fn structure_edits_take_the_files_as_other_tools_left_them() {
+    let shared = "src/ReplicatedStorage/Shared";
+    let rename =
+        |name: &str, to: &str| ["rn", "ReplicatedStorage", "-i", name, to].map(String::from);
+    let moves = |arguments: &[&str]| {
+        let mv = ["mv", "ReplicatedStorage", "-i"].iter().chain(arguments);
+        mv.map(ToString::to_string).collect::<Vec<_>>()
+    };
+    let batch = |op: &str| vec![format!(r#"{{"ops":[{op}]}}"#)];
+    let kept = ["Kit/Deep.luau", "Made.lua", "Setup.luau", "notes.txt"];
+    let below = |folder: &str| kept.map(|file| format!("{folder}/{file}")).to_vec();
+    let but = |without: usize, with: &str| {
+        let mut files = below("ReplicatedStorage/Shared");
+        files[without] = format!("ReplicatedStorage/{with}");
+        files.sort();
+        files
+    };
+    let mut twice = below("ReplicatedStorage/Shared");
+    twice.insert(2, "ReplicatedStorage/Shared/Made_2.luau".to_string());
+    for (edit, files) in [
+        (
+            rename("Shared", "Common").to_vec(),
+            below("ReplicatedStorage/Common"),
+        ),
+        (
+            moves(&["Shared", "--to-service", "ServerScriptService"]),
+            below("ServerScriptService/Shared"),
+        ),
+        (
+            moves(&["Shared.Made", "--parent-settings-id", "Shared.Kit"]),
+            but(1, "Shared/Kit/Made.lua"),
+        ),
+        (
+            moves(&["Shared.Kit.Deep", "--parent-settings-id", "Shared"]),
+            but(0, "Shared/Deep.luau"),
+        ),
+        (
+            rename("Shared.Setup", "Config").to_vec(),
+            but(2, "Shared/Config.luau"),
+        ),
+        (
+            rename("Shared.Config", "Other").to_vec(),
+            below("ReplicatedStorage/Shared"),
+        ),
+        (
+            batch(r#"{"op":"rename","path":"ReplicatedStorage.Shared","name":"Common"}"#),
+            below("ReplicatedStorage/Common"),
+        ),
+        (
+            batch(
+                r#"{"op":"move","path":"ReplicatedStorage.Shared.Kit.Deep","parent":"ReplicatedStorage.Shared"}"#,
+            ),
+            but(0, "Shared/Deep.luau"),
+        ),
+        (
+            batch(r#"{"op":"remove","path":"ReplicatedStorage.Shared.Kit"}"#),
+            below("ReplicatedStorage/Shared")[1..].to_vec(),
+        ),
+        (
+            batch(
+                r#"{"parent":"ReplicatedStorage.Shared","name":"Made","class":"ModuleScript"},
+                {"parent":"ReplicatedStorage.Shared","name":"Made","class":"ModuleScript"}"#,
+            ),
+            twice,
+        ),
+    ] {
+        let fx = Fixture::new("files-of-others");
+        fs::create_dir_all(fx.path(&format!("{shared}/Kit"))).unwrap();
+        for file in kept {
+            fs::write(fx.path(&format!("{shared}/{file}")), "return 1\n").unwrap();
+        }
+        // Renamed to Setup.luau by hand.
+        fs::remove_file(fx.path(&format!("{shared}/Config.luau"))).unwrap();
+        let error = match edit.as_slice() {
+            [batch] => run_batch(&fx, batch).err(),
+            edit => {
+                let root = fx.path("");
+                let edit = (edit.iter().map(String::as_str)).chain(["-r", &root]);
+                fx.text(&edit.collect::<Vec<_>>()).error
+            }
+        };
+        let gone = edit.iter().any(|argument| argument == "Shared.Config");
+        assert_eq!(error.is_some(), gone, "{edit:?}: {error:?}");
+        assert_eq!(source_tree(&fx), files, "{edit:?}");
+        let scripts = files.iter().filter(|file| !file.ends_with(".txt")).count();
+        if !gone {
+            let stored = ["ReplicatedStorage", "ServerScriptService"]
+                .map(|service| fx.read_store(service).instances)
+                .concat();
+            let stored = stored.iter().filter(|one| one.class_name == "ModuleScript");
+            assert_eq!(stored.count(), scripts, "{edit:?}");
+        }
+    }
+}
+
+/// The files of ReplicatedStorage and ServerScriptService, and the folders of
+/// theirs that hold none.
+fn source_tree(fx: &Fixture) -> Vec<String> {
+    let source = fx.root.join("src");
+    let within = ["ReplicatedStorage", "ServerScriptService"]
+        .into_iter()
+        .flat_map(|service| walkdir::WalkDir::new(source.join(service)).min_depth(1))
+        .flatten()
+        .map(walkdir::DirEntry::into_path)
+        .filter(|path| path.is_file() || fs::read_dir(path).unwrap().next().is_none());
+    let mut files = within
+        .map(|path| {
+            path.strip_prefix(&source)
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/")
+        })
+        .collect::<Vec<_>>();
+    files.sort();
+    files
+}
+
 fn added_receipt(id: &str, path: &str) -> Value {
     json!({"id": id, "op": "add", "path": path})
 }
@@ -593,6 +711,7 @@ fn batches_and_single_adds_reach_the_parents_a_store_lacks() {
         let batch = json!([{"op": op, "parent": "StarterPlayer.StarterPlayerScripts", "name": op, "class": "LocalScript"}]);
         run_batch(&fx, &batch.to_string()).unwrap();
         assert_eq!(classes(&fx, "StarterPlayer"), hud, "{op}");
+        fs::remove_dir_all(fx.service_dir("StarterPlayer")).unwrap();
     }
     let add = |service: &str, parent: &str| {
         let store = fx.store_arg(service);
@@ -2713,11 +2832,12 @@ fn clone_command_refuses_roots_cycles_duplicates_and_missing_targets() {
         err(&["-i", "door", "-I", "nope"])
             .contains("Projected service 'Workspace' has no instance 'nope'")
     );
-    let collision = fx.service_dir("Workspace").join("Spawner Copy.server.luau");
-    fs::write(&collision, "return 2").unwrap();
-    assert!(err(&["-i", "Spawner", "-I", "ws"]).contains("already exists with different contents"));
-    assert_eq!(fs::read_to_string(&collision).unwrap(), "return 2");
     assert_eq!(fs::read(fx.store("Workspace")).unwrap(), before);
+    let taken = fx.service_dir("Workspace").join("Spawner Copy.server.luau");
+    fs::write(&taken, "return 2").unwrap();
+    let copy = ["cp", "Workspace", "-i", "Spawner", "-I", "ws", "-r", &root];
+    assert_eq!(fx.text(&copy).ok()["name"], "Spawner Copy 2");
+    assert_eq!(fs::read_to_string(&taken).unwrap(), "return 2");
     assert!(
         fx.text(&["cp", "StarterGui", "-i", "x", "-I", "y", "-r", &root])
             .err()

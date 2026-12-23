@@ -185,6 +185,7 @@ pub(crate) fn renamed_service_place() -> rbx_dom_weak::WeakDom {
 /// the ReplicatedStorage service directory.
 pub(crate) fn write_packed_link_project(root: &Path) -> PathBuf {
     let service_dir = root.join("src").join("ReplicatedStorage");
+    let _ = fs::remove_dir_all(&service_dir);
     fs::create_dir_all(root.join("instances")).unwrap();
     fs::create_dir_all(&service_dir).unwrap();
     fs::create_dir_all(root.join("links")).unwrap();

@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{OnceLock, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 
 use anyhow::{Context, Result, bail};
 
@@ -19,6 +19,7 @@ use super::config::LoadedProject;
 
 #[derive(Clone)]
 struct StoreLayout {
+    loaded: Arc<LoadedProject>,
     project: PathBuf,
     source: PathBuf,
     mapped: Vec<(PathBuf, PathBuf)>,
@@ -29,6 +30,7 @@ static LAYOUTS: OnceLock<RwLock<HashMap<String, StoreLayout>>> = OnceLock::new()
 pub(crate) fn prepare(loaded: &LoadedProject) -> Result<()> {
     super::config::validate_relative_portable_path(&loaded.project.source_root, "sourceRoot")?;
     let mut layout = StoreLayout {
+        loaded: Arc::new(loaded.clone()),
         project: absolutize_for_daemon(&loaded.root),
         source: absolutize_for_daemon(&loaded.root.join(&loaded.project.source_root)),
         mapped: Vec::new(),
@@ -293,26 +295,36 @@ pub(crate) fn settings_path(service_dir: &Path) -> Option<PathBuf> {
     )
 }
 
-pub(crate) fn source_directory(settings: &Path) -> PathBuf {
+/// The folder of the script files of the store at `settings`, with the project
+/// that maps it there; a staged store stands in its folder and has none.
+pub(crate) fn script_folder(settings: &Path) -> Option<(PathBuf, Option<Arc<LoadedProject>>)> {
     let settings = absolutize_for_daemon(settings);
-    if let Some(layouts) = LAYOUTS.get() {
-        let layouts = layouts.read().unwrap_or_else(|e| e.into_inner());
-        if let Some((source, _)) = layouts
-            .values()
-            .flat_map(|layout| &layout.mapped)
-            .find(|(_, store)| path_key(store) == path_key(&settings))
-        {
-            return source.clone();
-        }
-        if let Some(layout) = layouts
-            .values()
-            .find(|layout| settings.parent() == Some(layout.project.join("instances").as_path()))
-            && let Some(service) = store_stem(&settings)
-        {
-            return layout.source.join(service);
-        }
+    if (settings.file_name()).is_some_and(|name| name == SERVICE_SETTINGS_FILE_NAME) {
+        return Some((settings.parent()?.to_path_buf(), None));
     }
-    settings.parent().unwrap_or(Path::new(".")).to_path_buf()
+    let layouts = LAYOUTS.get()?.read().unwrap_or_else(|e| e.into_inner());
+    layouts.values().find_map(|layout| {
+        let mapped =
+            (layout.mapped.iter()).find(|(_, store)| path_key(store) == path_key(&settings));
+        let folder = match mapped {
+            Some((source, _)) => source.clone(),
+            None if settings.parent() == Some(layout.project.join("instances").as_path()) => {
+                layout.source.join(store_stem(&settings)?)
+            }
+            None => return None,
+        };
+        Some((folder, Some(layout.loaded.clone())))
+    })
+}
+
+pub(crate) fn source_directory(settings: &Path) -> PathBuf {
+    script_folder(settings).map_or_else(
+        || {
+            let settings = absolutize_for_daemon(settings);
+            settings.parent().unwrap_or(Path::new(".")).to_path_buf()
+        },
+        |(folder, _)| folder,
+    )
 }
 
 pub(crate) fn forget(root: &Path) {

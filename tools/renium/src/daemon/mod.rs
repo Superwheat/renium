@@ -1415,7 +1415,8 @@ fn daemon_control_request_inner(
                         Presence::Absent { opened } => {
                             looking = false;
                             deadline = if opened { Instant::now() } else { started } + wait;
-                            no_studio &= !opened;
+                            no_studio =
+                                !opened && (no_studio || crate::app::context::edits_files());
                         }
                     }
                 }

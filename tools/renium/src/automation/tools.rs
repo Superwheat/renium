@@ -808,7 +808,9 @@ const NAMED_SCRIPTS_LISTED: usize = 6;
 const NAMED_SCRIPTS_READ: usize = 3;
 
 /// The script files that go by `name`, with or without the last folders it
-/// lies in (`Shop`, `Ui/Shop`, `ServerScriptService/Services/Shop`).
+/// lies in (`Shop`, `Ui/Shop`, `ServerScriptService/Services/Shop`). A script
+/// that shares its name with one beside it has a number in its file's name
+/// (`Shop_2`) and goes by its own name.
 fn scripts_by_name(root: &Path, source: &Path, name: &str) -> Vec<PathBuf> {
     let name = scope_prefix(name);
     let (folders, name) = match name.rsplit_once('/') {
@@ -828,10 +830,23 @@ fn scripts_by_name(root: &Path, source: &Path, name: &str) -> Vec<PathBuf> {
         let holder = path.ancestors().nth(if of_folder { 2 } else { 1 });
         holder.is_some_and(|holder| holder.ends_with(folders))
     };
+    let mapping = ScriptMapping::new(root, source);
+    let goes_by_name = |path: &Path| {
+        let Some(file) = script_name(path, &naming) else {
+            return false;
+        };
+        let number = file
+            .strip_prefix(name)
+            .and_then(|rest| rest.strip_prefix('_'));
+        file == name
+            || number.is_some_and(|number| number.parse::<usize>().is_ok())
+                && (mapping.built())
+                    .is_ok_and(|built| mapped_name(built, &relative(root, path)) == Some(name))
+    };
     script_files(source)
         .into_iter()
-        .filter(|path| script_name(path, &naming).as_deref() == Some(name))
         .filter(|path| folders.is_none_or(|folders| lies_in(path, folders)))
+        .filter(|path| goes_by_name(path))
         .collect()
 }
 
@@ -1040,23 +1055,39 @@ fn resolve_script(root: &Path, requested: &str, next: &str) -> Result<PathBuf, F
 
 /// Adds every instance at the dotted path `rest` below `node` to `instances`.
 /// A name may hold dots, so every child whose name starts the rest of the
-/// path is followed.
+/// path is followed, and `Name[2]` is the second child of that name.
 fn mapped_instances<'a>(
     node: &'a SourcemapNode,
     rest: &str,
     instances: &mut Vec<&'a SourcemapNode>,
 ) {
-    for child in &node.children {
-        match rest.strip_prefix(child.name.as_str()) {
-            Some("") => instances.push(child),
-            Some(tail) => {
-                if let Some(tail) = tail.strip_prefix('.') {
-                    mapped_instances(child, tail, instances);
-                }
+    for (index, child) in node.children.iter().enumerate() {
+        let Some(mut tail) = rest.strip_prefix(child.name.as_str()) else {
+            continue;
+        };
+        let ordinal = (tail.strip_prefix('[')).and_then(|tail| tail.split_once(']'));
+        if let Some((ordinal, after)) = ordinal {
+            let alike = node.children[..=index].iter();
+            let alike = alike.filter(|other| other.name == child.name).count();
+            if ordinal.parse() != Ok(alike) {
+                continue;
             }
-            None => {}
+            tail = after;
+        }
+        if tail.is_empty() {
+            instances.push(child);
+        } else if let Some(tail) = tail.strip_prefix('.') {
+            mapped_instances(child, tail, instances);
         }
     }
+}
+
+/// The name of the instance the sourcemap gives `file` to.
+fn mapped_name<'a>(node: &'a SourcemapNode, file: &str) -> Option<&'a str> {
+    if node.file_paths.iter().any(|path| path == file) {
+        return Some(&node.name);
+    }
+    (node.children.iter()).find_map(|child| mapped_name(child, file))
 }
 
 /// Adds the files of an instance and of every instance below it to `files`.
