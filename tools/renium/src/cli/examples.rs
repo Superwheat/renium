@@ -157,11 +157,11 @@ pub(super) const COMMAND_EXAMPLES: &[(&str, &str)] = &[
     ("ss", "Examples:\n  rbx ss DataStore UpdateAsync"),
     (
         "sg",
-        "Examples:\n  rbx sg \"DailyReward\"\n  rbx sg DailyReward --fn\n  rbx sg -E 'Fire(Server|AllClients)' --in DataHandler --not Admin",
+        "Examples:\n  rbx sg \"DailyReward\"\n  rbx sg DailyReward --fn\n  rbx sg -E 'Fire(Server|AllClients)' --in DataHandler --not Admin\n  rbx sg OnServerEvent --in '*.server.luau'",
     ),
     (
         "sr",
-        "Examples:\n  rbx sr src/ServerScriptService/Main.server.luau\n  rbx sr src/ServerScriptService/Main.server.luau --outline\n  rbx sr Main:onPlayerAdded,onPlayerRemoving\n  rbx sr ServerScriptService.Main:1-40 src/ReplicatedStorage/Config.luau:120-\n  rbx sr Main:1-40 Config --all",
+        "Examples:\n  rbx sr src/ServerScriptService/Main.server.luau\n  rbx sr src/ServerScriptService/Main.server.luau --outline\n  rbx sr Main:onPlayerAdded,onPlayerRemoving\n  rbx sr Config:Items.Sword\n  rbx sr ServerScriptService.Main:1-40 src/ReplicatedStorage/Config.luau:120-\n  rbx sr Main:1-40 Config --all",
     ),
     (
         "play",

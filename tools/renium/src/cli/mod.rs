@@ -1891,6 +1891,42 @@ pub(super) struct JobStatusArgs {
     pub(super) wait_seconds: f64,
 }
 
+/// A text to search for, which may start with a hyphen. A word in the form of
+/// an option is refused as one the command does not have.
+#[derive(Clone)]
+struct SearchText;
+
+impl clap::builder::TypedValueParser for SearchText {
+    type Value = String;
+
+    fn parse_ref(
+        &self,
+        command: &clap::Command,
+        arg: Option<&clap::Arg>,
+        value: &std::ffi::OsStr,
+    ) -> Result<String, clap::Error> {
+        let text = clap::builder::StringValueParser::new().parse_ref(command, arg, value)?;
+        let word = text.split('=').next().unwrap_or_default();
+        let name = word.strip_prefix("--").or_else(|| word.strip_prefix('-'));
+        let is_option = name.is_some_and(|name| {
+            name.starts_with(|first: char| first.is_ascii_alphabetic())
+                && name
+                    .chars()
+                    .all(|ch| ch.is_ascii_alphanumeric() || ch == '-')
+        });
+        if !is_option {
+            return Ok(text);
+        }
+        let mut unknown =
+            clap::Error::new(clap::error::ErrorKind::UnknownArgument).with_cmd(command);
+        unknown.insert(
+            clap::error::ContextKind::InvalidArg,
+            clap::error::ContextValue::String(word.to_owned()),
+        );
+        Err(unknown)
+    }
+}
+
 #[derive(Parser)]
 pub(super) struct ScriptSearchArgs {
     // The first keyword is a value of its own: clap lets a single value start
@@ -1899,7 +1935,8 @@ pub(super) struct ScriptSearchArgs {
     #[arg(
         help = "Keyword every script must contain",
         value_name = "KEYWORD",
-        allow_hyphen_values = true
+        allow_hyphen_values = true,
+        value_parser = SearchText
     )]
     pub(super) keyword: String,
     #[arg(help = "More keywords", value_name = "KEYWORD")]
@@ -1922,34 +1959,46 @@ pub(super) struct ScriptGrepArgs {
     #[arg(
         help = "Text to find; with -c alone every script is listed with its length",
         allow_hyphen_values = true,
-        required_unless_present = "count"
+        value_parser = SearchText,
+        required_unless_present_any = ["count", "texts"]
     )]
     pub(super) query: Option<String>,
+    #[arg(
+        help = "Text to find, also one that reads like an option (-e --name); repeat to find any of several",
+        short = 'e',
+        long = "regexp",
+        value_name = "TEXT",
+        allow_hyphen_values = true
+    )]
+    pub(super) texts: Vec<String>,
     #[arg(
         short = 'n',
         short_aliases = ['F', 'r', 'H'],
         long = "line-number",
         aliases = ["fixed-strings", "fixed", "recursive"],
         hide = true,
+        action = clap::ArgAction::Count,
         help = "Lines carry their numbers and the text is taken literally anyway"
     )]
-    pub(super) _usual: bool,
+    pub(super) _usual: u8,
     #[arg(
         help = "Script files or folders to search, the same as --in",
         value_name = "PATH"
     )]
     pub(super) paths: Vec<String>,
-    #[arg(help = "Ignore case", short = 'i', long)]
+    #[arg(help = "Ignore case", short = 'i', long, alias = "ignore-case")]
     pub(super) case_insensitive: bool,
     #[arg(
-        help = "Read the query as a regular expression (a literal query that holds | and matches nothing is read as one)",
+        help = "Read the query as a regular expression (one written so, as a|b, Data\\.Get or ^local, that matches nothing as text is read as one anyway)",
         short = 'E',
-        long
+        long,
+        alias = "extended-regexp"
     )]
     pub(super) regex: bool,
     #[arg(
-        help = "Search only this script file or folder: a path under the project, a script's unique name (DataHandler) or an instance path (ReplicatedStorage.Shared); repeat for several",
+        help = "Search only this script file or folder: a path under the project, a script's unique name (DataHandler), an instance path (ReplicatedStorage.Shared) or a file pattern ('*.server.luau'); repeat for several",
         long = "in",
+        aliases = ["include", "path"],
         value_name = "PATH"
     )]
     pub(super) scope: Vec<String>,
@@ -1970,7 +2019,8 @@ pub(super) struct ScriptGrepArgs {
     #[arg(
         help = "Print each script's number of matching lines and its length instead of the lines",
         short = 'c',
-        long
+        long,
+        alias = "files-with-matches"
     )]
     pub(super) count: bool,
     #[arg(
@@ -2005,7 +2055,7 @@ pub(super) struct ScriptGrepArgs {
     )]
     pub(super) only_matching: bool,
     #[arg(
-        help = "Print each function that holds a match once, whole, instead of its matching lines; one longer than 60 lines prints its matching lines with 3 lines around each unless its first line matches",
+        help = "Print each function or top-level callback that holds a match once, whole, instead of its matching lines; one longer than 60 lines prints its matching lines with 3 lines around each unless its first line matches",
         long = "fn"
     )]
     pub(super) functions: bool,
@@ -2015,7 +2065,7 @@ pub(super) struct ScriptGrepArgs {
     )]
     pub(super) body: bool,
     #[arg(
-        help = "Maximum matching lines (default 50), scripts with --count, or source lines with --fn/--body (default 200)",
+        help = "Maximum matching lines (default 50, shared among the scripts), scripts with --count, or source lines with --fn/--body (default 200)",
         short,
         long,
         alias = "max"
@@ -2026,7 +2076,7 @@ pub(super) struct ScriptGrepArgs {
 #[derive(Parser)]
 pub(super) struct ScriptReadArgs {
     #[arg(
-        help = "Script file, instance path (ServerScriptService.Main) or a script's unique name (Main), with lines as FILE:A-B, FILE:A- or FILE:A, or functions as FILE:NAME,NAME; several are read in one call. Without either a script of 120 lines or more prints as its outline",
+        help = "Script file, instance path (ServerScriptService.Main) or a script's unique name (Main), with lines as FILE:A-B, FILE:A- or FILE:A, or functions and table keys as FILE:NAME,NAME; several are read in one call. Without either a script of 120 lines or more prints as its outline",
         value_name = "TARGET",
         required = true
     )]
@@ -2036,7 +2086,7 @@ pub(super) struct ScriptReadArgs {
     #[arg(help = "Last line to read of a target without lines", long)]
     pub(super) end_line: Option<usize>,
     #[arg(
-        help = "List the functions instead of the source: one `FIRST-LAST name(params)` line each, nested ones indented; a target with lines prints its outline, then those lines",
+        help = "List what the script has instead of the source: one `FIRST-LAST name(params)` line per function, nested ones indented, and the same for top-level callbacks, big tables and their keys; a target with lines prints its outline, then those lines",
         long,
         conflicts_with_all = ["start_line", "end_line", "functions"]
     )]
@@ -2048,7 +2098,7 @@ pub(super) struct ScriptReadArgs {
     )]
     pub(super) all: bool,
     #[arg(
-        help = "Print only this function, by its outline name or the last segment of it; repeatable",
+        help = "Print only this function, callback or table key, by its outline name or the end of it; repeatable",
         long = "fn",
         value_name = "NAME",
         conflicts_with_all = ["start_line", "end_line"]

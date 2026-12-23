@@ -467,11 +467,20 @@ mod tests {
                 &["ui", "-p", "1", "--path", "Shop", "--depth", "2"],
                 &["ui", "-p", "1", "Shop", "--depth", "2"],
             ),
-            (&["sg", "Door", "--path", "src"], &["sg", "Door", "src"]),
             (
                 &["sg", "Door", "--folder", "src"],
                 &["sg", "Door", "--in", "src"],
             ),
+            (
+                &["sg", "--folder", "src", "->"],
+                &["sg", "--in", "src", "->"],
+            ),
+            (
+                &["sg", "-rnE", "-e", "--name", "src"],
+                &["sg", "-rnE", "-e", "--name", "src"],
+            ),
+            (&["sg", "--!strict", "-c"], &["sg", "--!strict", "-c"]),
+            (&["ss", "-- TODO"], &["ss", "-- TODO"]),
             (
                 &["f", "Door", "--under", "Maps"],
                 &["f", "Door", "--path", "Maps"],
@@ -570,6 +579,15 @@ mod tests {
                 "`rbx co` has no --detail; it takes --limit LIMIT, ",
             ),
             (&["pl", "Lobby"], "`rbx pl` has no Lobby; it takes "),
+            (
+                &["sg", "--nope", "Door"],
+                "`rbx sg` has no --nope; it takes [QUERY], ",
+            ),
+            (&["sg", "-rnw", "Door"], "`rbx sg` has no -rnw; "),
+            (
+                &["ss", "--nope=1", "Door"],
+                "`rbx ss` has no --nope; it takes KEYWORD, ",
+            ),
             (&["sc", "--path", "Main.Shop"], "`rbx sc` has no --path; "),
             (
                 &["dm", "begin"],

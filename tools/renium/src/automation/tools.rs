@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use walkdir::WalkDir;
 
 use crate::app::output::print_json_output;
-use crate::automation::luau_outline::{LuauFunction, luau_functions};
+use crate::automation::luau_outline::{LuauPart, Part, luau_functions, luau_parts};
 use crate::automation::{BoundContext, Failure, op};
 use crate::cli::{
     AssetInsertArgs, AssetSearchArgs, BridgeConnectionArgs, GenerateModelArgs, JobStatusArgs,
@@ -33,6 +33,17 @@ const OUTLINE_FROM_LINES: usize = 120;
 /// as its hits with `EXCERPT_CONTEXT` lines around each.
 const EXCERPT_FROM_LINES: usize = 60;
 const EXCERPT_CONTEXT: usize = 3;
+
+/// An outline lists a table outside the functions from this many lines on,
+/// and the keys of one that also takes at least this share of the script.
+const OUTLINE_TABLE_LINES: usize = 10;
+const OUTLINE_OPENED_SHARE: usize = 8;
+
+/// More rows of an outline than this that are alike become one.
+const OUTLINE_ALIKE_ROWS: usize = 30;
+
+/// A grep over its limit names this many of the scripts it shows no line of.
+const UNSHOWN_SCRIPTS_LISTED: usize = 30;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -287,6 +298,15 @@ fn items<'a>(value: &'a Value, key: &str) -> &'a [Value] {
         .map_or(&[][..], Vec::as_slice)
 }
 
+/// The lines of a result entry: `FIRST-LAST`, or `LINE` where it has one.
+fn lines_of(entry: &Value) -> String {
+    let (first, last) = (&entry["startLine"], &entry["endLine"]);
+    match first == last {
+        true => first.to_string(),
+        false => format!("{first}-{last}"),
+    }
+}
+
 /// One hit as a `LINE: text` line, or a context line around a hit as
 /// `LINE- text`, without the indentation and with a long line cut short.
 /// `range` stands in for the line number of a hit on the first line of the
@@ -318,9 +338,8 @@ fn push_hit_line(text: &mut String, hit: &Value, range: Option<&str>) {
 /// first.
 fn push_function(text: &mut String, function: &Value) -> u64 {
     text.push_str(&format!(
-        "{}-{} {}\n",
-        function["startLine"],
-        function["endLine"],
+        "{} {}\n",
+        lines_of(function),
         function["name"].as_str().unwrap_or_default()
     ));
     if let Some(source) = function.get("source").and_then(Value::as_str) {
@@ -342,7 +361,7 @@ fn push_enclosed_line(text: &mut String, hit: &Value, around: Option<&Value>) {
     let Some(function) = around else {
         return push_hit_line(text, hit, None);
     };
-    let range = format!("{}-{}", function["startLine"], function["endLine"]);
+    let range = lines_of(function);
     if hit["context"] != json!(true) && hit["line"] == function["startLine"] {
         return push_hit_line(text, hit, Some(&range));
     }
@@ -355,24 +374,34 @@ fn push_enclosed_line(text: &mut String, hit: &Value, around: Option<&Value>) {
 
 /// The lines under one script's path: the parse error of a script whose
 /// functions could not be read, then its functions and hits in line order,
-/// the hits of a function under the lines and name of that function; returns
-/// the number of source and hit lines.
+/// the hits of a function under the lines and name of that function, and a
+/// hit outside every function that follows one under `top level`; returns the
+/// number of source and hit lines.
 fn push_script_lines(text: &mut String, result: &Value) -> u64 {
     if let Some(error) = result.get("parseError").and_then(Value::as_str) {
         text.push_str(&format!("does not parse ({error}); matching lines:\n"));
     }
     let mut lines = 0;
     let mut counted = None;
+    let mut function_end = None;
     let mut functions = items(result, "functions").iter().peekable();
     let mut enclosing = items(result, "enclosing").iter().peekable();
     for hit in items(result, "hits") {
         let line = hit["line"].as_u64();
         while let Some(function) = functions.next_if(|next| next["startLine"].as_u64() < line) {
             lines += push_function(text, function);
+            function_end = function["endLine"].as_u64();
         }
         let around = enclosing.next_if(|next| next["startLine"].as_u64() <= line);
+        let is_hit = hit["context"] != json!(true);
+        if let Some(function) = around {
+            function_end = function["endLine"].as_u64();
+        } else if is_hit && function_end.is_some() && function_end < line {
+            text.push_str("top level\n");
+            function_end = None;
+        }
         push_enclosed_line(text, hit, around);
-        if hit["context"] != json!(true) && counted != line {
+        if is_hit && counted != line {
             lines += 1;
             counted = line;
         }
@@ -384,9 +413,14 @@ fn push_script_lines(text: &mut String, result: &Value) -> u64 {
 }
 
 /// A script's row: its path, then where the result carries them its number
-/// of matching lines and its length, `path 3/210 lines`.
+/// of matching lines and its length, `path 3/210 lines`, or how many of its
+/// matching lines the limit left, `path 5 of 98`.
 fn push_script_row(text: &mut String, result: &Value) {
     text.push_str(result["path"].as_str().unwrap_or_default());
+    if let Some(shown) = result.get("shown") {
+        text.push_str(&format!(" {shown} of {}\n", result["count"]));
+        return;
+    }
     match (result.get("count"), result.get("lines")) {
         (Some(count), Some(lines)) => text.push_str(&format!(" {count}/{lines} lines")),
         (Some(count), None) => text.push_str(&format!(" {count}")),
@@ -400,7 +434,12 @@ fn push_script_row(text: &mut String, result: &Value) {
 /// of them are shown, as a range of the matching lines after `--offset`.
 fn shown_line(value: &Value, scripts: usize, lines: u64) -> Option<String> {
     let truncated = value["truncated"] == json!(true);
+    let unlisted = match value.get("unlistedScripts") {
+        Some(scripts) => format!(", {scripts} more scripts have some"),
+        None => String::new(),
+    };
     let more = if truncated { "; -l N shows more" } else { "" };
+    let more = format!("{unlisted}{more}");
     let total_lines = value.get("totalLines").unwrap_or(&value["totalMatches"]);
     let total_lines = total_lines.as_u64().unwrap_or(0);
     let offset = value.get("offset").and_then(Value::as_u64);
@@ -466,9 +505,9 @@ pub(crate) fn script_search_command(
     ))
 }
 
-/// The result of a literal query that holds `|` and matched nothing, after it
-/// ran again as a regular expression: those matches under a first line that
-/// says so, or the note that neither reading matched.
+/// The result of a literal query that matched nothing, after it ran again as
+/// a regular expression: those matches under a first line that says so, or
+/// the note that neither reading matched.
 fn retried_as_pattern(literal: Value, pattern: Result<Value, Failure>) -> Value {
     let (mut value, note) = match pattern {
         Ok(matched) if matched["totalMatches"] != json!(0) => {
@@ -486,11 +525,23 @@ pub(crate) fn script_grep_command(
     project: Option<&Path>,
 ) -> anyhow::Result<()> {
     let (root, source) = script_roots(project)?;
-    let scope = args.scope.iter().chain(&args.paths).collect::<Vec<_>>();
+    let mut texts = args.texts;
+    let mut scope = args.scope;
+    match args.query {
+        Some(path) if !texts.is_empty() => scope.push(path),
+        query => texts.extend(query),
+    }
+    scope.extend(args.paths);
+    let several = texts.len() > 1;
+    if several && !args.regex {
+        texts
+            .iter_mut()
+            .for_each(|text| *text = regex::escape(text));
+    }
     let request = json!({
-        "query": args.query.unwrap_or_default(),
+        "query": texts.join("|"),
         "caseInsensitive": args.case_insensitive,
-        "regex": args.regex,
+        "regex": args.regex || several,
         "count": args.count,
         "context": args.context,
         "beforeContext": args.before_context,
@@ -507,9 +558,20 @@ pub(crate) fn script_grep_command(
     print_script_hits(script_grep_printed(&root, &source, request, text))
 }
 
-/// The grep a command line prints. In text mode a query that holds `|` and
-/// matches nothing runs again with it as the regular expression's "or", as
-/// `grep` spells it (`a\|b`) too, and the result says so in its `note`.
+/// Whether a query is written as a regular expression: with an escape, an
+/// "or", a wildcard or an anchor.
+fn reads_as_pattern(query: &str) -> bool {
+    query.contains(['\\', '|'])
+        || query.contains(".*")
+        || query.contains(".+")
+        || query.starts_with('^')
+        || query.ends_with('$')
+}
+
+/// The grep a command line prints. In text mode a query that is written as a
+/// regular expression and matches nothing as text runs again as one, with
+/// `a\|b`, the way `grep` spells "or", as `a|b`, and the result says so in its
+/// `note`.
 fn script_grep_printed(
     root: &Path,
     source: &Path,
@@ -521,7 +583,7 @@ fn script_grep_printed(
     let pattern = query.replace("\\|", "|");
     let read_so = request["regex"] == json!(true) && pattern == query;
     let unmatched = literal["totalMatches"] == json!(0);
-    if !text || !pattern.contains('|') || !unmatched || read_so {
+    if !text || !unmatched || read_so || !reads_as_pattern(query) {
         return Ok(literal);
     }
     request["query"] = json!(pattern);
@@ -545,11 +607,26 @@ fn outline_only_line(value: &Value) -> String {
     }
 }
 
+/// The names of the alike parts an outline row stands for, after the row's
+/// own, as far as one line holds them, and the number of the others.
+fn alike_text(names: &[Value]) -> String {
+    let mut text = String::new();
+    for (index, name) in names.iter().filter_map(Value::as_str).enumerate() {
+        if text.len() + name.len() > HIT_TEXT_LIMIT {
+            text.push_str(&format!(", \u{2026} +{}", names.len() - index));
+            break;
+        }
+        text.push_str(&format!(", {name}"));
+    }
+    text
+}
+
 /// A script read as text: a line range as `FIRST-LAST/TOTAL` and its source,
-/// an outline as `TOTAL lines` and one `FIRST-LAST name(params)` line per
-/// function, indented one space per enclosing function, and functions read by
-/// name each as `FIRST-LAST/TOTAL name` and its source. The outline that
-/// stands in for a long script's source says so in its first line.
+/// an outline as `TOTAL lines` and one row per part, `FIRST-LAST
+/// name(params)` for a function, indented one space per enclosing function,
+/// and parts read by name each as `FIRST-LAST/TOTAL name` and its source. The
+/// outline that stands in for a long script's source says so in its first
+/// line.
 fn script_read_text(value: &Value) -> String {
     if let Some(error) = value["error"].as_str() {
         return error.to_owned();
@@ -574,21 +651,20 @@ fn script_read_text(value: &Value) -> String {
         text.push_str(&format!("{total} lines\n"));
     }
     for function in functions {
-        let range = format!("{}-{}", function["startLine"], function["endLine"]);
+        let range = lines_of(function);
         let name = function["name"].as_str().unwrap_or_default();
         match function.get("source").and_then(Value::as_str) {
             Some(source) => text.push_str(&format!("{range}/{total} {name}\n{source}\n")),
             None => {
                 let depth = function["depth"].as_u64().unwrap_or(0) as usize;
-                let parameters = items(function, "parameters")
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                text.push_str(&format!(
-                    "{}{range} {name}({parameters})\n",
-                    " ".repeat(depth)
-                ));
+                text.push_str(&format!("{}{range} {name}", " ".repeat(depth)));
+                if let Some(parameters) = function["parameters"].as_array() {
+                    let parameters = parameters.iter().filter_map(Value::as_str);
+                    let parameters = parameters.collect::<Vec<_>>().join(", ");
+                    text.push_str(&format!("({parameters})"));
+                }
+                text.push_str(&alike_text(items(function, "alike")));
+                text.push('\n');
             }
         }
     }
@@ -624,8 +700,26 @@ fn line_range(text: &str) -> Option<(usize, Option<usize>)> {
 
 type LineRanges = Vec<(usize, Option<usize>)>;
 
-/// A read target split into its path and the line ranges or the function
-/// names after its first `:` that is not a drive's, separated by commas.
+/// The names in a list, separated by the commas outside brackets and quotes.
+fn listed_names(list: &str) -> Vec<&str> {
+    let (mut open, mut quote) = (0usize, None);
+    list.split(|ch| {
+        match (quote, ch) {
+            (Some(end), _) if ch == end => quote = None,
+            (Some(_), _) => {}
+            (None, '"' | '\'') => quote = Some(ch),
+            (None, '(' | '[') => open += 1,
+            (None, ')' | ']') => open = open.saturating_sub(1),
+            _ => return ch == ',' && open == 0,
+        }
+        false
+    })
+    .map(str::trim)
+    .collect()
+}
+
+/// A read target split into its path and the line ranges or the names after
+/// its first `:` that is not a drive's, separated by commas.
 fn split_target(target: &str) -> (&str, LineRanges, Vec<&str>) {
     let parts = target
         .match_indices(':')
@@ -637,7 +731,7 @@ fn split_target(target: &str) -> (&str, LineRanges, Vec<&str>) {
     };
     match suffix.split(',').map(line_range).collect::<Option<_>>() {
         Some(ranges) => (path, ranges, Vec::new()),
-        None => (path, Vec::new(), suffix.split(',').collect()),
+        None => (path, Vec::new(), listed_names(suffix)),
     }
 }
 
@@ -1261,55 +1355,85 @@ fn script_read_at(root: &Path, source: &Path, parameters: &Value) -> Result<Valu
     script_read_with(&ScriptMapping::new(root, source), parameters, None)
 }
 
-/// One read of a script. With `outline_from`, a script of that many lines or
-/// more that is asked for without lines, outline or function names returns
-/// its outline, marked `outlineOnly`, in place of its source.
-fn script_read_with(
+/// The script file a read names. A name several scripts share means the one
+/// that has everything in `names`.
+fn resolve_read(
     mapping: &ScriptMapping,
-    parameters: &Value,
-    outline_from: Option<usize>,
-) -> Result<Value, Failure> {
-    let root = mapping.root;
-    let request: ScriptRead = serde_json::from_value(parameters.clone()).map_err(|error| {
-        failure(
-            format!("Invalid script-read payload: {error}"),
-            "script-read",
-        )
-    })?;
-    let path = resolve_read_target(mapping, &request.path).or_else(|error| {
-        if request.functions.is_empty() {
+    requested: &str,
+    names: &[String],
+) -> Result<PathBuf, Failure> {
+    resolve_read_target(mapping, requested).or_else(|error| {
+        if names.is_empty() {
             return Err(error);
         }
-        let mut paths = scripts_by_name(root, mapping.source, &request.path)
+        let mut paths = scripts_by_name(mapping.root, mapping.source, requested)
             .into_iter()
             .filter(|path| {
                 fs::read_to_string(path)
                     .ok()
-                    .and_then(|code| luau_functions(&code).ok())
-                    .is_some_and(|functions| {
-                        request
-                            .functions
-                            .iter()
-                            .all(|name| functions.iter().any(|f| f.is_named(name)))
+                    .and_then(|code| luau_parts(&code).ok())
+                    .is_some_and(|parts| {
+                        let has = |name: &String| parts.iter().any(|part| part.is_named(name));
+                        names.iter().all(has)
                     })
             });
         match (paths.next(), paths.next()) {
             (Some(path), None) => Ok(path),
             _ => Err(error),
         }
+    })
+}
+
+/// `Module.Function`, as a script calls it, read as `Module:Function`.
+fn resolve_dotted(mapping: &ScriptMapping, requested: &str) -> Option<(PathBuf, String)> {
+    if has_script_extension(Path::new(requested)) {
+        return None;
+    }
+    requested.rmatch_indices('.').find_map(|(at, _)| {
+        let name = requested[at + 1..].to_owned();
+        let path = resolve_read(mapping, &requested[..at], std::slice::from_ref(&name));
+        Some((path.ok()?, name))
+    })
+}
+
+/// One read of a script. With `outline_from`, a script of that many lines or
+/// more that is asked for without lines, outline or function names returns
+/// its outline, marked `outlineOnly`, in place of its source, or its first
+/// `outline_from` lines where an outline has nothing to list.
+fn script_read_with(
+    mapping: &ScriptMapping,
+    parameters: &Value,
+    outline_from: Option<usize>,
+) -> Result<Value, Failure> {
+    let root = mapping.root;
+    let mut request: ScriptRead = serde_json::from_value(parameters.clone()).map_err(|error| {
+        failure(
+            format!("Invalid script-read payload: {error}"),
+            "script-read",
+        )
     })?;
+    let ranged = request.start_line.is_some() || request.end_line.is_some();
+    let path = match resolve_read(mapping, &request.path, &request.functions) {
+        Ok(path) => path,
+        Err(error) => {
+            let whole = !ranged && !request.outline && request.functions.is_empty();
+            let dotted = whole.then(|| resolve_dotted(mapping, &request.path));
+            let (path, name) = dotted.flatten().ok_or(error)?;
+            request.functions.push(name);
+            path
+        }
+    };
     let source = read_script(&path, "script-read")?;
     let lines = source.lines().collect::<Vec<_>>();
     if request.outline || !request.functions.is_empty() {
         return script_read_functions(&relative(root, &path), &source, &lines, &request);
     }
-    let ranged = request.start_line.is_some() || request.end_line.is_some();
-    if !ranged && outline_from.is_some_and(|from| lines.len() >= from) {
-        return Ok(outline_in_place_of_source(
-            &relative(root, &path),
-            &source,
-            lines.len(),
-        ));
+    if !ranged && let Some(from) = outline_from.filter(|from| lines.len() >= *from) {
+        let outline = outline_in_place_of_source(&relative(root, &path), &source, lines.len());
+        if outline["functions"] != json!([]) {
+            return Ok(outline);
+        }
+        request.end_line = Some(from);
     }
     let (start, end) = lines_asked(request.start_line, request.end_line, lines.len());
     Ok(json!({
@@ -1334,71 +1458,163 @@ fn lines_asked(first: Option<usize>, last: Option<usize>, total: usize) -> (usiz
     (end.saturating_sub(last - first).max(1), end)
 }
 
-/// One function as a result entry: its name and lines, and under `key` its
-/// `source` or the `hits` returned in place of it.
-fn function_entry(function: &LuauFunction, key: &str, value: Value) -> Value {
+/// One part of a script as a result entry: its name and lines, and under
+/// `key` its `source` or the `hits` returned in place of it.
+fn part_entry(part: &LuauPart, key: &str, value: Value) -> Value {
     let mut entry = json!({
-        "name": function.name,
-        "startLine": function.first_line,
-        "endLine": function.last_line,
+        "name": part.name,
+        "startLine": part.first_line,
+        "endLine": part.last_line,
     });
     entry[key] = value;
     entry
 }
 
-/// A function's source: the script's lines from its first through its last.
-fn function_source(function: &LuauFunction, lines: &[&str]) -> Value {
-    json!(lines[function.first_line - 1..function.last_line].join("\n"))
+/// The source of a part: the script's lines from its first through its last.
+fn part_source(part: &LuauPart, lines: &[&str]) -> Value {
+    json!(lines[part.first_line - 1..part.last_line].join("\n"))
 }
 
-/// The functions `names` ask for, each once and in source order. A name
-/// matches a function's printed name or its last segment; a name that matches
-/// none is an error that lists the nearest names.
-fn named_functions<'a>(
+/// The parts `names` ask for, each once and in source order. A name means the
+/// functions that go by it, else the callbacks, else the keys of tables; one
+/// that nothing goes by is an error that lists the nearest names.
+fn named_parts<'a>(
     path: &str,
-    functions: &'a [LuauFunction],
+    parts: &'a [LuauPart],
     names: &[String],
-) -> Result<Vec<&'a LuauFunction>, Failure> {
-    let unmatched = names
-        .iter()
-        .find(|name| !functions.iter().any(|function| function.is_named(name)));
-    if let Some(name) = unmatched {
-        let qualified = name.contains(['.', ':']);
-        let nearest = crate::bytecode::closest_property_names(
-            name,
-            functions.iter().map(|function| match qualified {
-                true => function.name.as_str(),
-                false => function.last_segment(),
-            }),
-        );
-        let mut message = format!("No function {name} in {path}");
-        if !nearest.is_empty() {
-            message.push_str(&format!("; nearest: {}", nearest.join(", ")));
+) -> Result<Vec<&'a LuauPart>, Failure> {
+    let mut asked = vec![false; parts.len()];
+    for name in names {
+        let named = (0..parts.len()).filter(|&index| parts[index].is_named(name));
+        let named = named.collect::<Vec<_>>();
+        let Some(kind) = named.iter().map(|&index| parts[index].part).min() else {
+            return Err(unknown_part(path, parts, name));
+        };
+        for index in named {
+            asked[index] |= parts[index].part == kind;
         }
-        message.push_str("; --outline lists them all");
-        return Err(failure(message, "script-read"));
     }
-    Ok(functions
-        .iter()
-        .filter(|function| names.iter().any(|name| function.is_named(name)))
-        .collect())
+    let asked = parts.iter().zip(asked).filter(|(_, asked)| *asked);
+    Ok(asked.map(|(part, _)| part).collect())
 }
 
-/// The functions of an outline: the name, parameters, lines and depth of
-/// each.
-fn outline_entries(functions: &[LuauFunction]) -> Vec<Value> {
-    functions
+fn unknown_part(path: &str, parts: &[LuauPart], name: &str) -> Failure {
+    let qualified = name.contains(['.', ':']);
+    let nearest = crate::bytecode::closest_property_names(
+        name,
+        parts.iter().map(|part| match qualified {
+            true => part.name.as_str(),
+            false => part.last_segment(),
+        }),
+    );
+    let mut message = format!("No function or key {name} in {path}");
+    if !nearest.is_empty() {
+        message.push_str(&format!("; nearest: {}", nearest.join(", ")));
+    }
+    message.push_str("; --outline lists what it has");
+    failure(message, "script-read")
+}
+
+/// Adds the rows of an outline for `keys`, tables with everything below them,
+/// to `rows`: one per table or key, none for a small table, a key that holds
+/// a function, which has its own row, and a value without a key, unless it
+/// takes several lines and each in the table has a text of its own to go by
+/// (`List[Name="Sword"]`). A table of `opened_from` lines or more gives the
+/// rows of its keys instead, where it has any. Neighbors of one line each
+/// share a row, and so do more than `OUTLINE_ALIKE_ROWS` of any length.
+fn key_rows<'a>(
+    keys: &[&'a LuauPart],
+    functions: &[&LuauPart],
+    opened_from: usize,
+    rows: &mut Vec<Vec<&'a LuauPart>>,
+) {
+    let mut texts = std::collections::HashSet::new();
+    let mut items = keys
         .iter()
-        .map(|function| {
-            json!({
-                "name": function.name,
-                "parameters": function.parameters,
-                "startLine": function.first_line,
-                "endLine": function.last_line,
-                "depth": function.depth,
-            })
-        })
-        .collect()
+        .filter(|key| key.part == Part::Item && key.depth == keys[0].depth);
+    let told_apart =
+        items.all(|item| item.last_segment().contains('=') && texts.insert(&item.name));
+    let mut runs: Vec<Vec<&LuauPart>> = vec![Vec::new()];
+    let mut rest = keys;
+    while let [key, after @ ..] = rest {
+        let below = after.iter().take_while(|inner| inner.depth > key.depth);
+        let (inner, next) = after.split_at(below.count());
+        rest = next;
+        let (listed, opened) = (rows.len(), key.line_count() >= opened_from);
+        if opened {
+            key_rows(inner, functions, opened_from, rows);
+        }
+        let small = key.depth == 0 && key.line_count() < OUTLINE_TABLE_LINES;
+        let named = functions
+            .iter()
+            .any(|function| key.holds(function.first_line));
+        if rows.len() > listed || small || named {
+            runs.push(Vec::new());
+        } else if (opened || key.part == Part::Key || told_apart && key.line_count() > 1)
+            && let Some(run) = runs.last_mut()
+        {
+            run.push(key);
+        }
+    }
+    for run in runs {
+        let alike = |a: &&LuauPart, b: &&LuauPart| a.line_count() == 1 && b.line_count() == 1;
+        let own = run.chunk_by(alike).map(<[_]>::to_vec).collect::<Vec<_>>();
+        match own.len() > OUTLINE_ALIKE_ROWS {
+            true => rows.push(run),
+            false => rows.extend(own),
+        }
+    }
+}
+
+/// The rows of an outline: the name, lines and depth of each function with
+/// its parameters, of each callback, and of the tables and types outside
+/// them. More than `OUTLINE_ALIKE_ROWS` functions that end in the same key
+/// and parameters, or callbacks of one name, are one row. A row for several
+/// parts has the names of the others in `alike`.
+fn outline_entries(parts: &[LuauPart], total_lines: usize) -> Vec<Value> {
+    let (functions, keys): (Vec<_>, Vec<_>) =
+        parts.iter().partition(|part| part.part <= Part::Callback);
+    let mut rows = Vec::new();
+    let opened_from = (total_lines / OUTLINE_OPENED_SHARE).max(OUTLINE_TABLE_LINES);
+    key_rows(&keys, &functions, opened_from, &mut rows);
+    let mut alike = std::collections::HashMap::<_, Vec<&LuauPart>>::new();
+    for function in functions {
+        let ending = match function.part {
+            Part::Callback => function.name.as_str(),
+            _ => function.last_segment(),
+        };
+        let ending = (ending, &function.parameters);
+        alike.entry(ending).or_default().push(function);
+    }
+    for functions in alike.into_values() {
+        match functions.len() > OUTLINE_ALIKE_ROWS {
+            true => rows.push(functions),
+            false => rows.extend(functions.into_iter().map(|function| vec![function])),
+        }
+    }
+    rows.sort_by_key(|row| (row[0].first_line, std::cmp::Reverse(row[0].last_line)));
+    let entry = |row: &Vec<&LuauPart>| {
+        let part = row[0];
+        let last_line = row.iter().map(|part| part.last_line).max();
+        let mut entry = json!({
+            "name": part.name,
+            "startLine": part.first_line,
+            "endLine": last_line,
+            "depth": if part.part <= Part::Callback { part.depth } else { 0 },
+        });
+        if part.part == Part::Function {
+            entry["parameters"] = json!(part.parameters);
+        }
+        if row.len() > 1 {
+            let names = row[1..].iter().map(|part| match part.part {
+                Part::Key | Part::Item => part.last_segment(),
+                _ => part.name.as_str(),
+            });
+            entry["alike"] = names.collect();
+        }
+        entry
+    };
+    rows.iter().map(entry).collect()
 }
 
 /// The outline a long script returns in place of its source, marked
@@ -1406,17 +1622,16 @@ fn outline_entries(functions: &[LuauFunction]) -> Vec<Value> {
 /// no functions.
 fn outline_in_place_of_source(path: &str, source: &str, total_lines: usize) -> Value {
     let mut value = json!({ "path": path, "totalLines": total_lines, "outlineOnly": true });
-    match luau_functions(source) {
-        Ok(functions) => value["functions"] = json!(outline_entries(&functions)),
+    match luau_parts(source) {
+        Ok(parts) => value["functions"] = json!(outline_entries(&parts, total_lines)),
         Err(error) => value["parseError"] = json!(error),
     }
     value
 }
 
-/// A script read by function: with `outline` the name, parameters, lines and
-/// depth of every function, with `fn` names the source of each function they
-/// match. A script that does not parse is an error with the parser's first
-/// error and its line.
+/// A script read by its parts: with `outline` its outline, with `fn` names
+/// the source of each part they match. A script that does not parse is an
+/// error with the parser's first error and its line.
 fn script_read_functions(
     path: &str,
     source: &str,
@@ -1430,34 +1645,32 @@ fn script_read_functions(
             "script-read",
         ));
     }
-    let functions = luau_functions(source).map_err(|error| {
+    let parts = luau_parts(source).map_err(|error| {
         failure(
             format!("{path} does not parse ({error}); read it by line range"),
             "script-read",
         )
     })?;
     let listed = if request.outline {
-        outline_entries(&functions)
+        outline_entries(&parts, lines.len())
     } else {
-        match named_functions(path, &functions, &request.functions) {
+        match named_parts(path, &parts, &request.functions) {
             Ok(named) => named
                 .into_iter()
-                .map(|function| {
-                    function_entry(function, "source", function_source(function, lines))
-                })
+                .map(|part| part_entry(part, "source", part_source(part, lines)))
                 .collect(),
-            // A name no function has gets the outline, which is the read that
+            // A name nothing has gets the outline, which is the read that
             // would follow, under a line saying what was not found.
-            Err(missing) if !functions.is_empty() => {
+            Err(missing) if !parts.is_empty() => {
                 let instead = missing
                     .0
                     .m
-                    .replace("; --outline lists them all", "; its outline instead");
+                    .replace("; --outline lists what it has", "; its outline instead");
                 return Ok(json!({
                     "path": path,
                     "totalLines": lines.len(),
                     "instead": instead,
-                    "functions": outline_entries(&functions),
+                    "functions": outline_entries(&parts, lines.len()),
                 }));
             }
             Err(missing) => return Err(missing),
@@ -1521,6 +1734,7 @@ fn script_grep_shaped(
         let scoped = scopes.is_empty() || scopes.iter().any(|scope| in_scope(&relative, scope));
         scoped && !excluded(&relative)
     });
+    let scripts = matched_scripts(root, files, &matches)?;
     if request.functions || request.body {
         if request.count || request.offset.is_some() {
             return Err(failure(
@@ -1529,7 +1743,11 @@ fn script_grep_shaped(
             ));
         }
         let limit = request.limit.unwrap_or(200).clamp(1, 1000);
-        return script_grep_functions(root, files, &matches, limit, text && !request.body);
+        return Ok(script_grep_functions(
+            &scripts,
+            limit,
+            text && !request.body,
+        ));
     }
     let limit = request.limit.unwrap_or(50).clamp(1, 1000);
     if request.count {
@@ -1540,7 +1758,7 @@ fn script_grep_shaped(
             ));
         }
         let limit = if lists_all { 1000 } else { limit };
-        let mut counted = script_grep_counts(root, files, &matches, limit, text)?;
+        let mut counted = script_grep_counts(&scripts, limit, text);
         for script in counted["results"].as_array_mut().into_iter().flatten() {
             if lists_all && let Some(script) = script.as_object_mut() {
                 let lines = script.remove("count");
@@ -1557,44 +1775,83 @@ fn script_grep_shaped(
         after: request.after_context.unwrap_or(base),
     };
     let only = request.only_matching.then_some(&*query);
-    script_grep_lines(root, files, &matches, only, window, text)
+    Ok(script_grep_lines(&scripts, only, window, text))
+}
+
+/// A script with matching lines.
+struct MatchedScript {
+    path: String,
+    source: String,
+    hits: Vec<usize>,
+}
+
+fn matched_scripts(
+    root: &Path,
+    files: impl Iterator<Item = PathBuf>,
+    matches: &LineMatcher,
+) -> Result<Vec<MatchedScript>, Failure> {
+    let mut scripts = Vec::new();
+    for path in files {
+        let source = read_script(&path, "script-grep")?;
+        let matching = source.lines().enumerate().filter(|(_, line)| matches(line));
+        let hits = matching.map(|(index, _)| index + 1).collect::<Vec<_>>();
+        if !hits.is_empty() {
+            scripts.push(MatchedScript {
+                path: relative(root, &path),
+                source,
+                hits,
+            });
+        }
+    }
+    Ok(scripts)
+}
+
+fn total_matches(scripts: &[MatchedScript]) -> usize {
+    scripts.iter().map(|script| script.hits.len()).sum()
 }
 
 /// A grep that counts: per script its number of matching lines, for `limit`
 /// scripts.
-fn script_grep_counts(
-    root: &Path,
-    files: impl Iterator<Item = PathBuf>,
-    matches: &LineMatcher,
-    limit: usize,
-    text: bool,
-) -> Result<Value, Failure> {
-    let mut results: Vec<Value> = Vec::new();
-    let mut total_matches = 0;
-    let mut matching_files = 0;
-    for path in files {
-        let source = read_script(&path, "script-grep")?;
-        let count = source.lines().filter(|line| matches(line)).count();
-        if count == 0 {
-            continue;
+fn script_grep_counts(scripts: &[MatchedScript], limit: usize, text: bool) -> Value {
+    let counted = scripts.iter().take(limit).map(|script| {
+        let mut result = json!({ "path": script.path, "count": script.hits.len() });
+        if text {
+            result["lines"] = json!(script.source.lines().count());
         }
-        total_matches += count;
-        matching_files += 1;
-        if results.len() < limit {
-            let mut result = json!({ "path": relative(root, &path), "count": count });
-            if text {
-                result["lines"] = json!(source.lines().count());
-            }
-            results.push(result);
-        }
-    }
-    let listed = results.len();
-    let mut result = json!({ "results": results, "totalMatches": total_matches });
-    if listed < matching_files {
+        result
+    });
+    let mut result = json!({
+        "results": counted.collect::<Vec<_>>(),
+        "totalMatches": total_matches(scripts),
+    });
+    if limit < scripts.len() {
         result["truncated"] = json!(true);
-        result["totalFiles"] = json!(matching_files);
+        result["totalFiles"] = json!(scripts.len());
     }
-    Ok(result)
+    result
+}
+
+/// Notes on a script's result that `shown` of its matching lines are in it.
+fn mark_shown(result: &mut Value, shown: usize, script: &MatchedScript) {
+    if shown < script.hits.len() {
+        result["shown"] = json!(shown);
+        result["count"] = json!(script.hits.len());
+    }
+}
+
+/// The results of a grep, of those that show no line only the first
+/// `UNSHOWN_SCRIPTS_LISTED`: `unlistedScripts` counts the others.
+fn grep_results(mut results: Vec<Value>) -> Value {
+    let mut unshown = 0;
+    results.retain(|result| {
+        unshown += usize::from(result.get("shown") == Some(&json!(0)));
+        result.get("shown") != Some(&json!(0)) || unshown <= UNSHOWN_SCRIPTS_LISTED
+    });
+    let mut value = json!({ "results": results });
+    if unshown > UNSHOWN_SCRIPTS_LISTED {
+        value["unlistedScripts"] = json!(unshown - UNSHOWN_SCRIPTS_LISTED);
+    }
+    value
 }
 
 /// The matching lines a grep shows: `limit` of them after the first `offset`,
@@ -1607,99 +1864,120 @@ struct HitWindow {
     after: usize,
 }
 
+/// The lines `hits` of a script and those up to `before` and `after` around
+/// each inside `bounds`, in line order; one that is no hit has `context`.
+fn hits_in_context(
+    hits: &[usize],
+    (before, after): (usize, usize),
+    bounds: (usize, usize),
+    lines: &[&str],
+) -> Vec<Value> {
+    let mut shown = std::collections::BTreeSet::new();
+    for &hit in hits {
+        shown.extend(hit.saturating_sub(before).max(bounds.0)..=(hit + after).min(bounds.1));
+    }
+    shown
+        .into_iter()
+        .map(|line| match hits.binary_search(&line) {
+            Ok(_) => json!({ "line": line, "text": lines[line - 1] }),
+            Err(_) => json!({ "line": line, "text": lines[line - 1], "context": true }),
+        })
+        .collect()
+}
+
 /// A grep that returns lines: per script its `hits` inside the window, in
-/// line order with the context lines around them. `totalMatches` counts every
-/// matching line, and a window that starts after the first carries its
-/// `offset`. With `only`, a matching line comes as one hit per part of it that
-/// query matches, each with that part as its text.
+/// line order with the context lines around them. The window runs over the
+/// first match of every script, then the second of each, and so on: a script
+/// with many leaves room for the others, and the next `offset` goes on where
+/// it ended. `totalMatches` counts every matching line, a script with matches
+/// left out has the number `shown` and its `count`, and a window that starts
+/// after the first match carries its `offset`. With `only`, a matching line
+/// comes as one hit per part of it that query matches, each with that part as
+/// its text.
 fn script_grep_lines(
-    root: &Path,
-    files: impl Iterator<Item = PathBuf>,
-    matches: &LineMatcher,
+    scripts: &[MatchedScript],
     only: Option<&Query>,
     window: HitWindow,
     text: bool,
-) -> Result<Value, Failure> {
-    // Matches are grouped by file: one path per script instead of one per line.
-    let mut results: Vec<Value> = Vec::new();
-    let mut scripts: Vec<(String, Vec<usize>)> = Vec::new();
-    let mut returned = 0;
-    let mut total_matches = 0;
-    for path in files {
-        let source = read_script(&path, "script-grep")?;
-        let lines = source.lines().collect::<Vec<_>>();
-        let around =
-            |line: usize| json!({ "line": line, "text": lines[line - 1], "context": true });
-        let mut hits = Vec::new();
-        let mut shown = Vec::new();
-        let (mut listed, mut after) = (0, 0);
-        for (index, line) in lines.iter().enumerate() {
-            let matched = matches(line);
-            total_matches += usize::from(matched);
-            if matched && total_matches > window.offset && returned < window.limit {
-                returned += 1;
-                let before = (index + 1).saturating_sub(window.before).max(listed + 1);
-                hits.extend((before..=index).map(around));
-                match only {
-                    Some(query) => hits.extend(
-                        query
-                            .parts(line)
-                            .into_iter()
-                            .map(|part| json!({ "line": index + 1, "text": part })),
-                    ),
-                    None => hits.push(json!({ "line": index + 1, "text": line })),
-                }
-                shown.push(index + 1);
-                (listed, after) = (index + 1, window.after);
-            } else if after > 0 {
-                hits.push(around(index + 1));
-                (listed, after) = (index + 1, after - 1);
+) -> Value {
+    let turns = |(index, script): (usize, &MatchedScript)| {
+        (0..script.hits.len()).map(move |turn| (turn, index))
+    };
+    let mut order = scripts
+        .iter()
+        .enumerate()
+        .flat_map(turns)
+        .collect::<Vec<_>>();
+    order.sort_unstable();
+    let from = window.offset.min(order.len());
+    let to = (from + window.limit).min(order.len());
+    let mut shown = vec![Vec::new(); scripts.len()];
+    for &(turn, index) in &order[from..to] {
+        shown[index].push(scripts[index].hits[turn]);
+    }
+    let mut later = vec![false; scripts.len()];
+    for &(_, index) in &order[to..] {
+        later[index] = true;
+    }
+    let listed = (0..scripts.len()).filter(|&index| later[index] || !shown[index].is_empty());
+    let listed = listed.collect::<Vec<_>>();
+    let result = |&index: &usize| {
+        let (script, shown) = (&scripts[index], &shown[index]);
+        let lines = script.source.lines().collect::<Vec<_>>();
+        let hits = match only {
+            Some(query) => shown
+                .iter()
+                .flat_map(|&line| {
+                    let parts = query.parts(lines[line - 1]).into_iter();
+                    parts.map(move |part| json!({ "line": line, "text": part }))
+                })
+                .collect(),
+            None => {
+                let around = (window.before, window.after);
+                hits_in_context(shown, around, (1, lines.len()), &lines)
+            }
+        };
+        let mut result = json!({ "path": script.path, "hits": hits });
+        mark_shown(&mut result, shown.len(), script);
+        result
+    };
+    let mut results = listed.iter().map(result).collect::<Vec<_>>();
+    if text {
+        // Every script with a hit is parsed for its functions, side by side.
+        let enclosing = listed.par_iter().map(|&index| {
+            let shown = Some(&shown[index]).filter(|shown| !shown.is_empty())?;
+            enclosing_functions(&scripts[index].source, shown)
+        });
+        let enclosing = enclosing.collect::<Vec<_>>();
+        for (result, enclosing) in results.iter_mut().zip(enclosing) {
+            if let Some(enclosing) = enclosing {
+                result["enclosing"] = enclosing;
             }
         }
-        if hits.is_empty() {
-            continue;
-        }
-        results.push(json!({ "path": relative(root, &path), "hits": hits }));
-        if text {
-            scripts.push((source, shown));
-        }
     }
-    add_enclosing_functions(&mut results, &scripts);
-    let mut result = json!({ "results": results, "totalMatches": total_matches });
-    if window.offset.min(total_matches) + returned < total_matches {
-        result["truncated"] = json!(true);
+    let mut value = grep_results(results);
+    value["totalMatches"] = json!(order.len());
+    if to < order.len() {
+        value["truncated"] = json!(true);
     }
     if window.offset > 0 {
-        result["offset"] = json!(window.offset);
+        value["offset"] = json!(window.offset);
     }
-    Ok(result)
-}
-
-/// Adds to each script's result the functions around its shown hits, from
-/// that script's source and hit lines. Every script with a hit is parsed for
-/// this, so they are parsed side by side.
-fn add_enclosing_functions(results: &mut [Value], scripts: &[(String, Vec<usize>)]) {
-    let enclosing = scripts
-        .par_iter()
-        .map(|(source, hits)| enclosing_functions(source, hits))
-        .collect::<Vec<_>>();
-    for (result, enclosing) in results.iter_mut().zip(enclosing) {
-        if let Some(enclosing) = enclosing {
-            result["enclosing"] = enclosing;
-        }
-    }
+    value
 }
 
 /// The shortest name `--fn` takes for this function alone: the last segment
 /// of its printed name, or the whole name where another function of the
-/// script answers to that segment too.
-fn function_handle<'a>(function: &'a LuauFunction, functions: &[LuauFunction]) -> &'a str {
+/// script ends in that segment too. A callback keeps its whole name.
+fn function_handle<'a>(function: &'a LuauPart, functions: &[LuauPart]) -> &'a str {
     let last = function.last_segment();
-    let answering = functions
-        .iter()
-        .filter(|other| other.is_named(last))
-        .count();
-    if answering == 1 { last } else { &function.name }
+    let named = functions.iter().filter(|part| part.part == Part::Function);
+    let answering = named.filter(|other| other.last_segment() == last).count();
+    if function.part == Part::Function && answering == 1 {
+        last
+    } else {
+        &function.name
+    }
 }
 
 /// The functions around a script's shown hits, in line order, each once with
@@ -1721,13 +1999,13 @@ fn enclosing_functions(source: &str, hits: &[usize]) -> Option<Value> {
     (!enclosing.is_empty()).then(|| json!(enclosing))
 }
 
-type FunctionHits<'a> = (Option<&'a LuauFunction>, Vec<usize>);
+type FunctionHits<'a> = (Option<&'a LuauPart>, Vec<usize>);
 
 /// The hit lines of one script grouped for a function grep, in line order: a
 /// function that holds hits comes once with all of them, and a hit outside
 /// every function on its own. The function is the innermost one around a hit,
 /// or the one around that where it holds hits of its own as well.
-fn hits_by_function<'a>(functions: &'a [LuauFunction], hits: &[usize]) -> Vec<FunctionHits<'a>> {
+fn hits_by_function<'a>(functions: &'a [LuauPart], hits: &[usize]) -> Vec<FunctionHits<'a>> {
     let mut holding = std::collections::BTreeSet::new();
     for &line in hits {
         let innermost = functions
@@ -1737,7 +2015,7 @@ fn hits_by_function<'a>(functions: &'a [LuauFunction], hits: &[usize]) -> Vec<Fu
             .max_by_key(|(_, function)| function.depth);
         holding.extend(innermost.map(|(index, _)| index));
     }
-    let mut kept: Vec<&LuauFunction> = Vec::new();
+    let mut kept: Vec<&LuauPart> = Vec::new();
     for function in holding.into_iter().map(|index| &functions[index]) {
         let nested = kept
             .last()
@@ -1761,42 +2039,33 @@ fn hits_by_function<'a>(functions: &'a [LuauFunction], hits: &[usize]) -> Vec<Fu
     groups
 }
 
-/// The lines a long function shows in place of its source: its hits and the
-/// `EXCERPT_CONTEXT` lines around each inside the function, in line order,
-/// the lines that are no hit marked as `context`.
-fn excerpt(function: &LuauFunction, hits: &[usize], lines: &[&str]) -> Vec<Value> {
-    let mut shown = std::collections::BTreeSet::new();
-    for &hit in hits {
-        let first = hit.saturating_sub(EXCERPT_CONTEXT).max(function.first_line);
-        let last = (hit + EXCERPT_CONTEXT).min(function.last_line);
-        shown.extend(first..=last);
-    }
-    shown
-        .into_iter()
-        .map(|line| match hits.binary_search(&line) {
-            Ok(_) => json!({ "line": line, "text": lines[line - 1] }),
-            Err(_) => json!({ "line": line, "text": lines[line - 1], "context": true }),
-        })
-        .collect()
+/// What a function grep shows of one script: whole functions or their hits,
+/// the hits outside every function, the lines both would take without a limit
+/// and how many of the hits are in them.
+#[derive(Default)]
+struct Spent {
+    functions: Vec<Value>,
+    outside: Vec<Value>,
+    lines: usize,
+    shown: usize,
 }
 
-/// Spends what is `left` of a function grep's line limit on one script's
-/// grouped hits and returns the `functions` and `hits` to show and the lines
-/// they take without a limit. A function comes with its source while that
-/// fits in what is left; one that does not comes with its hit lines instead,
-/// one line of the limit each like a hit outside the functions. With
-/// `excerpts`, a function longer than `EXCERPT_FROM_LINES` whose first line
-/// is no hit comes with its hits and the lines around them, which count
-/// toward the limit in place of its source.
+/// Spends what is `left` of a function grep's line limit, but for one line
+/// for each of the `after` scripts that follow, on one script's grouped hits.
+/// A function comes with its source while that fits; one that does not comes
+/// with its hit lines instead, one line of the limit each like a hit outside
+/// the functions. With `excerpts`, a function longer than
+/// `EXCERPT_FROM_LINES` whose first line is no hit comes with its hits and
+/// the `EXCERPT_CONTEXT` lines around each, which count toward the limit in
+/// place of its source.
 fn spend_lines(
     groups: Vec<FunctionHits>,
     lines: &[&str],
     left: &mut usize,
+    after: usize,
     excerpts: bool,
-) -> (Vec<Value>, Vec<Value>, usize) {
-    let mut functions = Vec::new();
-    let mut outside = Vec::new();
-    let mut total = 0;
+) -> Spent {
+    let mut spent = Spent::default();
     for (function, hits) in groups {
         let excerpt = function
             .filter(|function| {
@@ -1804,95 +2073,91 @@ fn spend_lines(
                     && function.line_count() > EXCERPT_FROM_LINES
                     && hits[0] != function.first_line
             })
-            .map(|function| excerpt(function, &hits, lines));
+            .map(|function| {
+                let around = (EXCERPT_CONTEXT, EXCERPT_CONTEXT);
+                hits_in_context(
+                    &hits,
+                    around,
+                    (function.first_line, function.last_line),
+                    lines,
+                )
+            });
         let length = match &excerpt {
             Some(excerpt) => excerpt.len(),
-            None => function.map_or(1, LuauFunction::line_count),
+            None => function.map_or(1, LuauPart::line_count),
         };
-        total += length;
-        if let Some(function) = function.filter(|_| length <= *left) {
+        spent.lines += length;
+        let free = left.saturating_sub(after);
+        if let Some(function) = function.filter(|_| length <= free) {
             *left -= length;
-            functions.push(match excerpt {
-                Some(excerpt) => function_entry(function, "hits", json!(excerpt)),
-                None => function_entry(function, "source", function_source(function, lines)),
+            spent.shown += hits.len();
+            spent.functions.push(match excerpt {
+                Some(excerpt) => part_entry(function, "hits", json!(excerpt)),
+                None => part_entry(function, "source", part_source(function, lines)),
             });
             continue;
         }
-        let shown = hits.len().min(*left);
+        let shown = hits.len().min(free);
         *left -= shown;
-        let hits = hits[..shown]
-            .iter()
-            .map(|&line| json!({ "line": line, "text": lines[line - 1] }))
-            .collect::<Vec<_>>();
+        spent.shown += shown;
+        let hits = hits_in_context(&hits[..shown], (0, 0), (1, lines.len()), lines);
         match function {
             _ if shown == 0 => {}
-            Some(function) => functions.push(function_entry(function, "hits", json!(hits))),
-            None => outside.extend(hits),
+            Some(function) => {
+                let entry = part_entry(function, "hits", json!(hits));
+                spent.functions.push(entry);
+            }
+            None => spent.outside.extend(hits),
         }
     }
-    (functions, outside, total)
+    spent
 }
 
 /// A grep that returns whole functions: per script the `functions` that hold
 /// a hit, each once with its `source`, and the `hits` outside every function.
 /// A script that does not parse returns its hits and a `parseError`. `limit`
 /// caps the source and hit lines returned across all scripts, a function too
-/// long for what is left of it returns its `hits` instead of its `source`,
-/// and `totalLines` counts the lines without the limit. A result made for
-/// `text` returns a long function as an excerpt, as `spend_lines` describes.
-fn script_grep_functions(
-    root: &Path,
-    files: impl Iterator<Item = PathBuf>,
-    matches: &LineMatcher,
-    limit: usize,
-    text: bool,
-) -> Result<Value, Failure> {
-    let mut results: Vec<Value> = Vec::new();
+/// long for what is left of it returns its `hits` instead of its `source`, a
+/// script with matches left out has the number `shown` and its `count`, and
+/// `totalLines` counts the lines without the limit. A result made for `text`
+/// returns a long function as an excerpt, as `spend_lines` describes.
+fn script_grep_functions(scripts: &[MatchedScript], limit: usize, text: bool) -> Value {
+    let parsed = scripts.par_iter();
+    let parsed = parsed.map(|script| luau_functions(&script.source));
+    let parsed = parsed.collect::<Vec<_>>();
+    let mut results = Vec::with_capacity(scripts.len());
     let mut left = limit;
-    let mut total_matches = 0;
     let mut total_lines = 0;
-    for path in files {
-        let source = read_script(&path, "script-grep")?;
-        let lines = source.lines().collect::<Vec<_>>();
-        let hits = (1..=lines.len())
-            .filter(|line| matches(lines[line - 1]))
-            .collect::<Vec<_>>();
-        if hits.is_empty() {
-            continue;
-        }
-        total_matches += hits.len();
-        let (functions, parse_error) = match luau_functions(&source) {
+    for (index, (script, parsed)) in scripts.iter().zip(parsed).enumerate() {
+        let lines = script.source.lines().collect::<Vec<_>>();
+        let (functions, parse_error) = match parsed {
             Ok(functions) => (functions, None),
             Err(error) => (Vec::new(), Some(error)),
         };
-        let groups = hits_by_function(&functions, &hits);
-        let (shown_functions, shown_hits, script_lines) =
-            spend_lines(groups, &lines, &mut left, text);
-        total_lines += script_lines;
-        if shown_functions.is_empty() && shown_hits.is_empty() {
-            continue;
-        }
-        let mut result = json!({ "path": relative(root, &path) });
+        let groups = hits_by_function(&functions, &script.hits);
+        let after = scripts.len().min(limit).saturating_sub(index + 1);
+        let spent = spend_lines(groups, &lines, &mut left, after, text);
+        total_lines += spent.lines;
+        let mut result = json!({ "path": script.path });
         if let Some(error) = parse_error {
             result["parseError"] = json!(error);
         }
-        if !shown_functions.is_empty() {
-            result["functions"] = json!(shown_functions);
+        if !spent.functions.is_empty() {
+            result["functions"] = json!(spent.functions);
         }
-        if !shown_hits.is_empty() {
-            result["hits"] = json!(shown_hits);
+        if !spent.outside.is_empty() {
+            result["hits"] = json!(spent.outside);
         }
+        mark_shown(&mut result, spent.shown, script);
         results.push(result);
     }
-    let mut result = json!({
-        "results": results,
-        "totalMatches": total_matches,
-        "totalLines": total_lines,
-    });
+    let mut result = grep_results(results);
+    result["totalMatches"] = json!(total_matches(scripts));
+    result["totalLines"] = json!(total_lines);
     if limit - left < total_lines {
         result["truncated"] = json!(true);
     }
-    Ok(result)
+    result
 }
 
 type LineMatcher = Box<dyn Fn(&str) -> bool>;
@@ -2014,9 +2279,10 @@ fn scope_prefix(scope: &str) -> String {
 /// it is given, anything else as the scripts that go by that name (`Shop`,
 /// `Ui/Shop`), else every script whose path holds the word (`--in Honk` for
 /// HonkHandler and HonkClient, `--in Client/Ui`), else the scripts at and
-/// below an instance path (`--in ReplicatedStorage.Core.Network`). What names
-/// none of these is an error, but a folder that may be absent beside others
-/// that are there only adds nothing.
+/// below an instance path (`--in ReplicatedStorage.Core.Network`); with a `*`
+/// the scripts whose path, or the end of it, the pattern matches (`--in
+/// '*.server.luau'`). What names none of these is an error, but a folder that
+/// may be absent beside others that are there only adds nothing.
 fn scope_prefixes(root: &Path, source: &Path, scopes: &[String]) -> Result<Vec<String>, Failure> {
     let mapping = ScriptMapping::new(root, source);
     let mut prefixes = Vec::new();
@@ -2024,6 +2290,23 @@ fn scope_prefixes(root: &Path, source: &Path, scopes: &[String]) -> Result<Vec<S
         let prefix = scope_prefix(scope);
         if root.join(&prefix).exists() {
             prefixes.push(prefix);
+            continue;
+        }
+        let paths = script_files(source)
+            .into_iter()
+            .map(|path| relative(root, &path));
+        if prefix.contains('*') {
+            let pattern = globset::GlobBuilder::new(&format!("**/{prefix}"))
+                .case_insensitive(true)
+                .build()
+                .map_err(|error| failure(format!("--in {scope}: {error}"), "script-grep"))?
+                .compile_matcher();
+            let before = prefixes.len();
+            prefixes.extend(paths.filter(|path| pattern.is_match(path)));
+            if prefixes.len() == before {
+                let message = format!("--in {scope}: no script's path matches that pattern");
+                return Err(failure(message, "script-grep"));
+            }
             continue;
         }
         let named = scripts_by_name(root, source, &prefix);
@@ -2034,12 +2317,7 @@ fn scope_prefixes(root: &Path, source: &Path, scopes: &[String]) -> Result<Vec<S
         let is_path = prefix.contains('/') || has_script_extension(Path::new(&prefix));
         let word = prefix.to_lowercase();
         let before = prefixes.len();
-        prefixes.extend(
-            script_files(source)
-                .iter()
-                .map(|path| relative(root, path))
-                .filter(|path| path.to_lowercase().contains(&word)),
-        );
+        prefixes.extend(paths.filter(|path| path.to_lowercase().contains(&word)));
         let dotted = !is_path && prefix.contains('.');
         if prefixes.len() == before && dotted {
             let below = mapping.scripts_below(&prefix)?;
@@ -2191,6 +2469,100 @@ mod tests {
         assert_eq!(named("C:/x/A.luau"), ("C:/x/A.luau", 0, vec![]));
         assert_eq!(named("C:\\x\\A.luau:16-19"), ("C:\\x\\A.luau", 1, vec![]));
         assert_eq!(named("C:/x/A.luau:Buy"), ("C:/x/A.luau", 0, vec!["Buy"]));
+        assert_eq!(
+            named("Main:On(\"Shop:Buy, Sell\"), Items[\"a,b\"]"),
+            ("Main", 0, vec!["On(\"Shop:Buy, Sell\")", "Items[\"a,b\"]"])
+        );
+    }
+
+    #[test]
+    fn an_outline_tells_what_a_script_is_made_of_in_names_a_read_takes() {
+        let root = crate::tests::support::temp_dir("script-outline");
+        let _cleanup = crate::system::files::OnDrop::new(|| {
+            let _ = std::fs::remove_dir_all(&root);
+        });
+        let source = root.join("src");
+        std::fs::create_dir_all(&source).unwrap();
+        let products = (1..=40).map(|index| {
+            format!("\t[\"Pack {index}\"] = {{\n\t\tId = {index},\n\t\tBuy = function(player)\n\t\tend,\n\t}},\n")
+        });
+        let speeds = (1..=30).map(|index| format!("\tSpeed{index} = {index},\n"));
+        let config = "\
+local Config = {
+\tCash = 5,
+\tGems = 6,
+\tShop = {
+\t\tOpen = true,
+\t},
+\t{
+\t\tName = \"Sword\",
+\t},
+\tKinds = {
+\t\t{
+\t\t\tType = \"A\",
+\t\t},
+\t\t{
+\t\t\tType = \"A\",
+\t\t},
+\t\t{ 1 },
+\t\t{ 2 },
+\t},
+}
+local Small = { 1 }
+Config.Shop.Buy = function(player) end
+Remotes.On(\"Buy\", function(player)
+end)
+return Config
+";
+        for (name, text) in [
+            ("Config", config.to_owned()),
+            (
+                "Products",
+                format!("return {{\n{}}}\n", products.collect::<String>()),
+            ),
+            (
+                "Speeds",
+                format!("return {{\n{}}}\n", speeds.collect::<String>()),
+            ),
+            ("Steps", "print(1)\n".repeat(20)),
+        ] {
+            std::fs::write(source.join(format!("{name}.luau")), text).unwrap();
+        }
+        let mapping = super::ScriptMapping::new(&root, &source);
+        let read = |path: &str, names: &[&str]| {
+            let request = json!({ "path": path, "fn": names });
+            let value = super::script_read_with(&mapping, &request, Some(10));
+            super::script_read_text(&value.map_err(|error| error.0.m).unwrap())
+        };
+        let listed = |path: &str| read(path, &[]).split_once('\n').unwrap().1.to_owned();
+        assert_eq!(
+            listed("Config"),
+            "2-3 Config.Cash, Gems\n4-6 Config.Shop\n7-9 Config[Name=\"Sword\"]\n\
+             10-19 Config.Kinds\n22 Config.Shop.Buy(player)\n23-24 Remotes.On(\"Buy\")"
+        );
+        let products = listed("Products");
+        assert!(products.starts_with("4-200 [\"Pack 1\"].Buy(player), [\"Pack 2\"].Buy, "));
+        assert!(products.contains(", \u{2026} +") && !products.contains('\n'));
+        assert!(listed("Speeds").starts_with("2-31 Speed1, Speed2, "));
+        assert_eq!(read("Steps", &[]).lines().count(), 11);
+        for (path, name, first) in [
+            (
+                "Config",
+                "Remotes.On(\"Buy\")",
+                "23-24/25 Remotes.On(\"Buy\")",
+            ),
+            ("Config", "Buy", "22/25 Config.Shop.Buy"),
+            ("Config", "Gems", "3/25 Config.Gems"),
+            ("Config", "Sword", "7-9/25 Config[Name=\"Sword\"]"),
+            ("Products", "Pack 2", "7-11/202 [\"Pack 2\"]"),
+        ] {
+            let text = read(path, &[name]);
+            assert_eq!(text.lines().next(), Some(first), "{name}");
+        }
+        assert!(read("Config.Shop.Buy", &[]).starts_with("22/25 Config.Shop.Buy\n"));
+        let missing = read("Config.Shopp", &[]);
+        assert!(missing.starts_with("No function or key Shopp in src/Config.luau; nearest: Shop"));
+        assert!(missing.contains("; its outline instead\n2-3 Config.Cash, Gems\n"));
     }
 
     #[test]
@@ -2322,6 +2694,88 @@ mod tests {
             script_hits_text(&all),
             "src/Server/Shop.server.luau 3 lines\nsrc/ServerOther/Wheel.luau 1 lines"
         );
+        let texts = |query: &str, more: serde_json::Value| {
+            let mut request = json!({ "query": query });
+            request
+                .as_object_mut()
+                .unwrap()
+                .extend(more.as_object().unwrap().clone());
+            let value = super::script_grep_printed(&root, &source, request, true);
+            script_hits_text(&value.map_err(|failure| failure.0.m).unwrap())
+        };
+        std::fs::write(
+            source.join("ServerOther/Buy.client.luau"),
+            "\
+local function buy()
+\tGrant(1)
+end
+Grant(2)
+Remotes.On(\"Grant:Buy\", function()
+\tGrant(3)
+end)
+Grant(4)
+",
+        )
+        .unwrap();
+        let client = "src/ServerOther/Buy.client.luau";
+        for (query, more, told) in [
+            (
+                "Grant(",
+                json!({}),
+                format!(
+                    "{client}\n1-3 buy\n2: Grant(1)\ntop level\n4: Grant(2)\n\
+                     5-7 Remotes.On(\"Grant:Buy\")\n6: Grant(3)\ntop level\n8: Grant(4)"
+                ),
+            ),
+            (
+                "Grant:Buy",
+                json!({ "fn": true }),
+                format!(
+                    "{client}\n5-7 Remotes.On(\"Grant:Buy\")\n\
+                     Remotes.On(\"Grant:Buy\", function()\n\tGrant(3)\nend)"
+                ),
+            ),
+            (
+                "Grant",
+                json!({ "limit": 2 }),
+                format!(
+                    "src/Server/Shop.server.luau\n3: GrantSpins = grantSpins\n\
+                     {client} 1 of 5\n1-3 buy\n2: Grant(1)\n\
+                     src/ServerOther/Wheel.luau 0 of 1\n2 of 7 lines shown; -l N shows more"
+                ),
+            ),
+            (
+                "Grant",
+                json!({ "limit": 4, "offset": 3 }),
+                format!(
+                    "{client} 4 of 5\n4: Grant(2)\n5-7: Remotes.On(\"Grant:Buy\", function()\n\
+                     6: Grant(3)\ntop level\n8: Grant(4)\n4-7 of 7 lines shown"
+                ),
+            ),
+            (
+                "Grant",
+                json!({ "limit": 3, "fn": true }),
+                format!(
+                    "src/Server/Shop.server.luau\n3: GrantSpins = grantSpins\n\
+                     {client} 1 of 5\n1-3 buy\n2: Grant(1)\n\
+                     src/ServerOther/Wheel.luau\n1: api.GrantRevive(player)\n\
+                     3 of 10 lines shown; -l N shows more"
+                ),
+            ),
+            (
+                "Grant\\(2\\)",
+                json!({ "scope": "*.client.luau" }),
+                format!("no literal match; as a pattern (-E):\n{client}\n4: Grant(2)"),
+            ),
+            (
+                "rant",
+                json!({ "scope": "src/**/W*.luau", "count": true }),
+                "src/ServerOther/Wheel.luau 1/1 lines".to_owned(),
+            ),
+        ] {
+            assert_eq!(texts(query, more.clone()), told, "{query} {more}");
+        }
+        assert!(grep(json!({ "query": "Grant", "scope": "*.server.lua" })).is_err());
         let asked = [
             (Some(2), None),
             (Some(9), Some(5)),
