@@ -218,6 +218,10 @@ fn a_find_goes_on_with_what_is_left_out() {
             "Workspace.Loby is not in Workspace; the closest is Workspace.Lobby.",
         ),
         (
+            &["in", "Workspace.Lobby.Dor.Size"],
+            "Workspace.Lobby.Dor.Size is not in Workspace: Workspace.Lobby has no Dor.Size; the closest is Workspace.Lobby.Door.",
+        ),
+        (
             &["f", "--parent", "Loby", "-n", "Door"],
             "Nothing is at Loby; nearest: Workspace.Lobby",
         ),

@@ -984,12 +984,13 @@ pub(crate) fn depth(document: &SettingsBytecode, index: usize) -> usize {
 /// `Spawn3`, what the rest of it leads to below a child of `parents`, the last
 /// instances on the way, whose name is misspelled in it, or the closest name,
 /// first among their children, then below them. Elsewhere in the store a name
-/// is only close when no place was given for it.
-fn closest<'a>(
+/// is only close when no place was given for it. Last the instance that the
+/// path without a property at its end may mean.
+fn closest(
     document: &SettingsBytecode,
     parents: &[usize],
-    path: &'a str,
-    rest: &'a str,
+    path: &str,
+    rest: &str,
 ) -> Option<(Nearness, usize)> {
     let anywhere = || anywhere(document, &Route::of(path), &[], Shared::Nearest).1;
     let meant = numbered_sibling(document, path).or_else(|| anywhere().first().copied());
@@ -1011,7 +1012,7 @@ fn closest<'a>(
             _ => None,
         }
     };
-    let unnumbered = |name: &'a str| split_number(name).map_or(name, |(name, _)| name);
+    let unnumbered = |name| split_number(name).map_or(name, |(name, _)| name);
     // A name may hold a separator, so each can end the misspelled one.
     let misspelled = rest.match_indices(SEPARATORS).find_map(|(at, _)| {
         let (misspelled, below) = (unnumbered(&rest[..at]), &rest[at..]);
@@ -1047,6 +1048,13 @@ fn closest<'a>(
                 .then(|| ((distance, place, depth(document, index)), index))
         })
         .min()
+        .or_else(|| {
+            let (owner, name) = path.rsplit_once(SEPARATORS)?;
+            super::search::known_property(name)?;
+            let (parents, _, rest) = way_down(document, owner, false);
+            let found = closest(document, &parents, owner, &rest.text())?;
+            super::is_property(&document.instances[found.1], name).then_some(found)
+        })
 }
 
 /// The path of the instance nearest to `path` in a store that has nothing at
