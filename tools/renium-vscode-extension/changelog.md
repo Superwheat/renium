@@ -26,10 +26,11 @@
 - `rbx dev set NAME... --shot` switches the device of a running Play session, with the open screen kept, and captures each one.
 - **Studio on Linux.** `rbx so`, `rbx ro` and every command that opens the place start Studio through Vinegar, and `rbx setup` installs the plugin there once Studio has run. `rbx gfx` and `rbx net` work too.
 - `rbx sc` works on Linux, and on a Mac without the Screen Recording permission: Studio itself takes the picture of the 3D view with the game's interface.
-- Edits can change a value from what it is: `Position.Y+=2`, `Position+=0,2,0`, `Size*=1.5` or `@Price*=2`, for one instance or every `--where` match.
+- Edits can change a value from what it is: `Position.Y+=2`, `Position+=0,2,0`, `Size*=1.5`, `@Price*=2` or `Tags+=Lava`, for one instance or every `--where` match.
 
 ### Improvements
 
+- `rbx mip` and `rbx bim` take `--push`, which puts the imported model into Studio too.
 - Starting, stopping and restarting Play no longer adds waits of its own. In an empty place Play starts in about 2 seconds and stops in half a second.
 - Starting Play returns when every player stands in the game with stats, tools and UI. `rbx play -r` repeats the last start's options, and `--remember` keeps a start condition for the project.
 - Commands open the project's place by themselves, or wait while Studio starts. `-w 60` waits for a turn when another session uses Studio.
@@ -40,21 +41,27 @@
 - Luau runs, waits and walks last as long as their `-t`, up to an hour. A run that times out still prints what it had logged.
 - A Luau run returns everything it returned and printed. Long output shows its first and last lines and names the file with the rest, and `print` shows what is in a table.
 - Errors and timeouts of Luau runs name your own line, what was nil or still waited for, and the nearest name that exists. In Edit, an error in `task.spawn` now fails the run.
+- In a test with several players each keeps its number: `-p 3` stays Player3 after Player2 has left. `-p` takes `2`, `p2` and `Player2` everywhere, and with `--server` it says who `me` is.
+- Several agents can use one Play. A `wait` no longer holds up the others, whoever loses a session is told when and by which command, and `rbx test` names scripts that were edited after Play started.
+- When the Play server does not answer, the error says for how long, whether the computer is overloaded, and what to do.
 - A wait that can never come true, such as one on a misspelled module, ends after about a second and names the nearest one.
 - `ok` of `rbx play` and `rbx test` is false whenever a wait, a placement, a check or the picture did not come out, and `error` says why.
 - `rbx test --push NAME` stops waiting as soon as the pushed script fails, hangs or waits for something that never comes, and shows that script's error with its line.
 - A start names a loading picture that still covers the screen.
 - Values can be written the way Renium prints them: `-p Color=#ff8800`, `Size={.5,0},{.5,0}`, `Material=Grass`, `Font=Montserrat,Bold`, a bare asset ID, or a plain list for gradients. A refused value comes with an example that works.
 - Values also take Luau constructors, such as `Size=UDim2.fromScale(.5,.1)`. `-p @Price=250` sets an attribute beside properties, `-p Position.Y=9` one part of a value, and `Tags=A,B` two tags.
-- `rbx bs` and `rbx mv` take several targets in one call.
-- Unknown classes, fonts, properties and settings are refused with the nearest names.
-- Setting a picture, sound, mesh or animation ID checks it with Roblox first. The ID of a decal becomes that of its image, and one that doesn't exist or is of the wrong type is refused with what it really is.
+- `rbx bs` and `rbx mv` take several targets in one call, and `rbx bg Workspace.Door Size,Color` reads several properties. Answers number an instance that shares its name with others, so the path works in the next command.
+- Unknown classes, fonts, properties and settings are refused with the nearest names, and `--fields` lists the fields an answer has when it has none of yours.
+- Setting a picture, sound, mesh or animation ID checks it with Roblox first. The ID of a decal becomes that of its image, as does a shirt's or pants' while the place is open, and one that doesn't exist or is of the wrong type is refused with what it really is.
 - `rbx ai` takes store links, finds the type itself and names the price of an asset you haven't bought. What `rbx ai` and `rbx gm` insert is in the project files at once.
 - `rbx as --type` takes everyday words such as `sound`, `image` and `mesh`, and `rbx as --details` shows prices.
 - Every command that edits instances takes `SERVICE PATH` or `SERVICE.PATH`, also with dots or slashes in names. `rbx mv` and `rbx cp` reach other services, and `rbx tr NAME` and `rbx in NAME` need no service at all.
 - Commands that edit take a script by its file, with or without `src/`, or by a name only one instance has. A script named after its file, such as `Shop.server.luau`, becomes `Shop`.
 - Reading and editing commands find an instance or script the same way: by path, half a path, file or name, in any letter case. An edit refuses a name that several instances share and lists their paths, and a typo is answered with the nearest real path.
 - Reading one property, `rbx tr` and `rbx f` on big places take about half the time.
+- `rbx f` and `rbx q` take the same filters and answer alike, among them `Tags=NAME`, `Disabled=true`, `Font=GothamBold`, the position of a model, several `-c` and `-n`, and `--count`, which counts the matches by class.
+- `rbx f ASSET_ID` and `rbx q FILE ASSET_ID` list every instance that uses an asset.
+- `rbx in Workspace.Door.Size` and `rbx bg Workspace.Door.Size.Y` read the value at the end of a path, and `rbx cp SOURCE DESTINATION` copies under the destination.
 - Searches take colors in every form edits take, such as `BrickColor="Bright red"` and `Color=#f80`.
 - Moving, renaming, copying or deleting a module lists the `require` lines it breaks, `pcall(require, PATH)` included, and says when a name now exists twice.
 - `Prop=value` in a `--where` compares the whole value, and `is:Script` and `-c Script` include the classes that inherit from it. `ClassName=Script` matches that class alone.
@@ -111,9 +118,19 @@
 - `rbx inp hold W 1500 --read PATH` reads while the key is still down, and `down W` and `up W` hold and release a key.
 - Waiting for a stat the player does not have names the ones there are, and a click behind an open window names the button that closes it.
 - `rbx play -s`, `play -x` and `rbx test` in a running session show only new console errors and count the earlier ones. Folded errors name the asset ids or paths that failed.
+- Pushing a value to many instances takes about 1 second instead of 6 on a big game, and the answer shows only the instances that came out different.
+- Each `rbx l --edit` that changes something is an undo step of its own in Studio.
+- Pushing a moved or scaled model also brings what Studio moved along into the files, listed as `movedAlong`.
+- `rbx go 745,40,510` walks to a position, also between parts.
 
 ### Bug fixes
 
+- `rbx play --leave` and `--add-players` no longer fail when the test server is slow although the player left or joined.
+- A condition of `rbx wait` that still had quotes around it was true at once.
+- Copying a model into the open place keeps the data of its unions, curves and 2D paths and the text of its scripts.
+- A failed push no longer blocks the next pull or push.
+- Pulls keep service settings that plugins cannot read, such as `Workspace.SignalBehavior`, and `rbx bs --push` can set them.
+- An edit of the files no longer waits for a Studio that is still starting.
 - In a project that never pulled StarterPlayer, `rbx bep` and `rbx build` put `src/StarterPlayer/StarterPlayerScripts` into a plain Folder, so its scripts never ran.
 - Stopping Play lets the game finish its `BindToClose` work. `rbx play -x` used to destroy the game's scripts first, so data saved on leave was lost.
 - `rbx pl` keeps every local file you haven't pushed yet, also on the first pull. `rbx ps` leaves changes made in Studio alone.

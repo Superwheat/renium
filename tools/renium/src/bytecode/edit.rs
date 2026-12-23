@@ -3,12 +3,13 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
+use rayon::prelude::*;
 use rbx_dom_weak::types::Ref as RbxRef;
 use serde_json::{Map, Value, json};
 use walkdir::WalkDir;
 
 use crate::app::output::print_json_output;
-use crate::bytecode::answer::{EXAMPLES, LISTED, Refusals, listed_paths};
+use crate::bytecode::answer::{EXAMPLES, LISTED, Refusals, listed_paths, unshared};
 use crate::bytecode::assign::{Assigned, assign, is_assignment};
 use crate::bytecode::missing::add_missing_parents;
 use crate::bytecode::query::parse_property_assignments;
@@ -39,7 +40,8 @@ use crate::editor::review::plugin_cannot_write_property;
 use crate::editor::sync::is_lua_source_class;
 use crate::editor::types::{EditedValues, EditorInstancePath};
 use crate::project::package_links::{
-    LinkCFrame, instance_link_cframe, linked_model_property, transform_linked_model,
+    LinkCFrame, instance_link_cframe, linked_model_property, set_stored_place,
+    transform_linked_model,
 };
 use crate::rbx::decode::rbx_reflection_class_is_a;
 use crate::rbx::encode::{json_numbers, refused_value};
@@ -250,35 +252,42 @@ pub(crate) fn container_place(
 ) -> Result<Option<ContainerPlace>> {
     let database = rbx_reflection_database::get().context("Failed to load Roblox reflection DB")?;
     let container = &document.instances[rows[0]];
-    let mut parts = Vec::new();
-    for &row in rows {
-        let instance = &document.instances[row];
-        if rbx_reflection_class_is_a(database, &instance.class_name, "BasePart") {
-            let cframe = instance_link_cframe(instance)?.unwrap_or(LinkCFrame::IDENTITY);
-            parts.push((row, cframe));
-        }
-    }
+    let class_of = |row: usize| document.instances[row].class_name.as_str();
+    let mut parts = rows.to_vec();
+    parts.retain(|row| rbx_reflection_class_is_a(database, class_of(*row), "BasePart"));
     if parts.is_empty() {
         return Ok(None);
     }
+    let cframe = |row: usize| {
+        let stored = instance_link_cframe(&document.instances[row])?;
+        Ok::<_, anyhow::Error>(stored.unwrap_or(LinkCFrame::IDENTITY))
+    };
     let primary = container
         .properties
         .get("PrimaryPart")
         .and_then(|reference| {
             let id = reference.get("settingsId").and_then(Value::as_str);
             let row = (reference.get("instanceIndex")).and_then(settings_reference_index);
-            let (row, cframe) = (parts.iter()).find(|(part, _)| {
+            (parts.iter().copied()).find(|part| {
                 row == Some(*part) || id == Some(&document.instances[*part].settings_id)
-            })?;
-            let offset = document.instances[*row].properties.get("PivotOffset");
-            let offset = offset.and_then(LinkCFrame::from_json);
-            Some(offset.map_or(*cframe, |offset| cframe.then(offset)))
+            })
         });
     let own = match primary {
-        Some(pivot) => Some(pivot),
+        Some(part) => {
+            let offset = document.instances[part].properties.get("PivotOffset");
+            let offset = offset.and_then(LinkCFrame::from_json);
+            let cframe = cframe(part)?;
+            Some(offset.map_or(cframe, |offset| cframe.then(offset)))
+        }
         None => instance_link_cframe(container)?,
     };
-    let pivot = own.unwrap_or_else(|| middle_of(document, &parts));
+    let pivot = match own {
+        Some(pivot) => pivot,
+        None => {
+            let placed = parts.iter().map(|part| Ok((*part, cframe(*part)?)));
+            middle_of(document, &placed.collect::<Result<Vec<_>>>()?)
+        }
+    };
     Ok(Some(ContainerPlace {
         pivot: pivot.to_json(false),
         is_middle: own.is_none(),
@@ -300,7 +309,7 @@ pub(crate) fn move_container(
     if place.is_middle
         && let Some(property) = linked_model_property(&container.class_name)?
     {
-        (container.properties).insert(property.to_string(), place.pivot.clone());
+        set_stored_place(container, property, place.pivot.clone());
     }
     let from = LinkCFrame::from_json(&place.pivot).context("The pivot is no CFrame")?;
     let to = LinkCFrame::from_json(to).context("The place is no CFrame")?;
@@ -311,39 +320,87 @@ pub(crate) fn move_container(
     Ok(moved)
 }
 
-/// Gives each Model or Folder at `indices`, which saves no place, the one
-/// `rbx bs` sets, for a command that shows it.
+/// Gives each Model or Folder at `indices`, which saves no place and holds its
+/// stored values, the one `rbx bs` sets, for a command that shows it.
 pub(crate) fn show_container_places(
     document: &mut SettingsBytecode,
-    stored: Option<&mut RowReader>,
+    stored: Option<&RowReader>,
     children: &[Vec<usize>],
     indices: &[usize],
 ) -> Result<()> {
-    let mut shown = Vec::new();
-    for &index in indices {
-        if places_container(&document.instances[index], "Position") {
-            let mut rows = Vec::new();
-            collect_settings_subtree_preorder(children, index, &mut rows);
-            shown.push(rows);
-        }
-    }
-    let mut all = shown.concat();
-    all.sort_unstable();
-    all.dedup();
-    super::fill_rows(document, stored, &all)?;
-    for rows in shown {
-        let Some(place) = container_place(document, &rows)? else {
-            continue;
-        };
-        let properties = &mut document.instances[rows[0]].properties;
+    let mut placed = indices.to_vec();
+    placed.retain(|index| places_container(&document.instances[*index], "Position"));
+    for (index, pivot) in container_pivots(document, stored, children, &placed)? {
+        let properties = &mut document.instances[index].properties;
         for name in ["Position", "Orientation"] {
-            let value = part_of_value(&place.pivot, name);
+            let value = part_of_value(&pivot, name);
             properties.extend(value.map(|value| (name.to_string(), value)));
         }
-        properties.insert("Origin".to_string(), place.pivot.clone());
-        properties.insert("CFrame".to_string(), place.pivot);
+        properties.insert("Origin".to_string(), pivot.clone());
+        properties.insert("CFrame".to_string(), pivot);
     }
     Ok(())
+}
+
+/// The properties `container_place` reads.
+pub(crate) const PLACED_BY: [&str; 6] = [
+    "CFrame",
+    "Size",
+    "PivotOffset",
+    "PrimaryPart",
+    "WorldPivot",
+    "WorldPivotData",
+];
+
+/// The pivot of each Model or Folder at `indices` that holds parts. Of a store
+/// that is read by its rows, the values this takes are held for a few
+/// containers at a time.
+pub(crate) fn container_pivots(
+    document: &mut SettingsBytecode,
+    stored: Option<&RowReader>,
+    children: &[Vec<usize>],
+    indices: &[usize],
+) -> Result<HashMap<usize, Value>> {
+    const ROWS_AT_ONCE: usize = 20_000;
+    let mut pivots = HashMap::new();
+    let mut left = indices.iter().peekable();
+    while left.peek().is_some() {
+        let mut containers = Vec::new();
+        let mut all = BTreeSet::new();
+        while let Some(index) =
+            left.next_if(|index| all.len() < ROWS_AT_ONCE || all.contains(*index))
+        {
+            let mut rows = Vec::new();
+            collect_settings_subtree_preorder(children, *index, &mut rows);
+            if !all.contains(index) {
+                all.extend(&rows);
+            }
+            containers.push(rows);
+        }
+        let all = all.into_iter().collect::<Vec<_>>();
+        let mut held = Vec::new();
+        if let Some(stored) = stored {
+            let reads = |name: &str| PLACED_BY.contains(&name);
+            stored.walk(document, &all, reads, |document, row| {
+                held.push((row, document.instances[row].properties.clone()));
+                true
+            })?;
+        }
+        let swap = |document: &mut SettingsBytecode, held: &mut Vec<(usize, Map<_, _>)>| {
+            for (row, properties) in held {
+                std::mem::swap(&mut document.instances[*row].properties, properties);
+            }
+        };
+        swap(document, &mut held);
+        let places = containers.into_par_iter().map(|rows| {
+            let place = container_place(document, &rows)?;
+            Ok(place.map(|place| (rows[0], place.pivot)))
+        });
+        let places = places.collect::<Result<Vec<_>>>()?;
+        pivots.extend(places.into_iter().flatten());
+        swap(document, &mut held);
+    }
+    Ok(pivots)
 }
 
 /// The middle of the box around `parts`, along the axes of the world.
@@ -2602,7 +2659,7 @@ pub(crate) fn bytecode_remove_instance(mut args: BytecodeRemoveInstanceArgs) -> 
         prune_empty_source_dirs(source_root, service_dir)?;
     }
     let most = args.where_query.as_ref().map_or(LISTED, |_| EXAMPLES);
-    let (listed, truncated) = listed_paths(&removed_targets, most);
+    let (listed, truncated) = listed_paths(&removed_targets, most, unshared);
     let mut result = json!({
         "ok": true,
         "settingsFile": settings_file,

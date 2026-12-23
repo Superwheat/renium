@@ -387,22 +387,36 @@ fn number_text(number: &Number) -> String {
     }
 }
 
-/// A float with at most three decimals, no trailing zeros and no leading
-/// zero: `1`, `.582`, `-12.5`. One too small or too large for that keeps
-/// three significant digits and an exponent (`3.12e-4`), so only zero prints
-/// as `0`.
+/// A float without a leading zero: whole where six digits write it (`1`,
+/// `-12.5`, `1.0004`), as a value set by hand, else to three decimals (`.582`).
+/// One too small or too large for decimals has an exponent (`3.12e-4`) and else
+/// three digits, so only zero prints as `0`.
 fn float_text(value: f64) -> String {
     if value == 0.0 {
         return "0".to_string();
     }
+    let single = value as f32;
+    let shortest = match f64::from(single) == value {
+        true => format!("{single:e}"),
+        false => format!("{value:e}"),
+    };
+    let digits = shortest.split('e').next().unwrap_or_default();
+    let is_short = digits.bytes().filter(u8::is_ascii_digit).count() <= 6;
+    let value = shortest.parse().unwrap_or(value);
     if !(0.0005..1e15).contains(&value.abs()) {
-        let text = format!("{value:.2e}");
+        let text = match is_short {
+            true => shortest,
+            false => format!("{value:.2e}"),
+        };
         return match text.split_once('e') {
             Some((mantissa, exponent)) => format!("{}e{exponent}", trim_decimals(mantissa)),
             None => text,
         };
     }
-    let text = format!("{value:.3}");
+    let text = match is_short {
+        true => value.to_string(),
+        false => format!("{value:.3}"),
+    };
     let trimmed = trim_decimals(&text);
     match trimmed.strip_prefix("-0.") {
         Some(decimals) => format!("-.{decimals}"),
@@ -414,7 +428,7 @@ fn float_text(value: f64) -> String {
 
 /// Whether two numbers are the same, or print the same.
 pub(crate) fn same_number(left: f64, right: f64) -> bool {
-    left == right || float_text(left) == float_text(right)
+    left as f32 == right as f32 || float_text(left) == float_text(right)
 }
 
 fn trim_decimals(text: &str) -> &str {
@@ -445,6 +459,25 @@ fn json_text(value: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_number_prints_as_it_was_set_or_to_three_decimals() {
+        for (value, text) in [
+            (0.0, "0"),
+            (1.0, "1"),
+            (-12.5, "-12.5"),
+            (f64::from(1.0004_f32), "1.0004"),
+            (0.10004, ".10004"),
+            (-0.0625, "-.0625"),
+            (f64::from(0.333_333_34_f32), ".333"),
+            (12.345_678, "12.346"),
+            (1_234_567.0, "1234567"),
+            (0.000_123_45, "1.2345e-4"),
+            (0.000_123_456_78, "1.23e-4"),
+        ] {
+            assert_eq!(float_text(value), text, "{value}");
+        }
+    }
 
     #[test]
     fn fonts_and_equal_corner_radii_print_in_their_short_form() {

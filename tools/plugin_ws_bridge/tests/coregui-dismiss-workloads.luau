@@ -811,6 +811,17 @@ do
 	local cut
 	cut, inventory = lines({ path = "Hud", limit = 2 })
 	assert(cut == "- Hud ScreenGui +1 DisplayOrder=<5>|0 Backdrop Frame +1 " and inventory.truncated, cut)
+	local rays, slots = new("Folder", hud, { Name = "Rays" }), new("Folder", hud, { Name = "Slots" })
+	for index = 1, 12 do
+		new("UICorner", new("Frame", rays, { Name = "Ray" }), { Name = "Corner" })
+		new("TextLabel", new("Frame", slots, { Name = "Slot" }), { Name = "Count", Text = if index == 12 then "3" else "" })
+	end
+	whole, inventory = lines({ path = "Hud.Rays" })
+	assert(whole == "- Rays Folder |0 Ray Frame |1 Corner UICorner " and inventory.items[2].alike == 12, whole)
+	assert(lines({ path = "Hud.Rays", depth = 0 }) == "- Rays Folder +12 ")
+	assert(api.getGuiInventory({ path = "Hud.Slots", depth = 1 }).count == 13, "what holds a text is listed")
+	rays:Destroy()
+	slots:Destroy()
 	services.ReplicatedStorage = new("ReplicatedStorage", nil)
 	local card = new("Frame", new("Folder", services.ReplicatedStorage, { Name = "UI" }), { Name = "Card", AbsoluteSize = titleSize })
 	new("Frame", card)

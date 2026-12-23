@@ -59,7 +59,7 @@ pub(super) const COMMAND_EXAMPLES: &[(&str, &str)] = &[
     ("build", "Examples:\n  rbx build"),
     (
         "q",
-        "Examples:\n  rbx q Place.rbxl -n Reward\n  rbx q Place.rbxl --source \"Free car\"\n  rbx q Place.rbxl -c Workspace --props PlayerCharacterDestroyBehavior,Gravity",
+        "Examples:\n  rbx q Place.rbxl -n Reward\n  rbx q Place.rbxl 'is:Script Enabled=false'\n  rbx q Place.rbxl --source \"Free car\"\n  rbx q Place.rbxl -c Workspace --props PlayerCharacterDestroyBehavior,Gravity",
     ),
     (
         "cmp",
@@ -94,7 +94,7 @@ pub(super) const COMMAND_EXAMPLES: &[(&str, &str)] = &[
     ),
     (
         "cp",
-        "Examples:\n  rbx cp Workspace Lobby.Pad -n Pad2\n  rbx cp Workspace Lobby.Pad -I ReplicatedStorage.Models",
+        "Examples:\n  rbx cp Workspace Lobby.Pad -n Pad2\n  rbx cp Workspace.Lobby.Pad ReplicatedStorage.Models",
     ),
     (
         "mv",
@@ -129,7 +129,7 @@ pub(super) const COMMAND_EXAMPLES: &[(&str, &str)] = &[
     ("co", "Examples:\n  rbx co --player 1 --limit 20"),
     (
         "l",
-        "Examples:\n  rbx l \"return game.PlaceId\"\n  rbx l --server \"return DataService.get(me).Coins, stand(me, workspace.Lobby.Pad)\"\n\nNames in every Play chunk (also lc, wait and the chunks of play and test); your own locals win:\n  me, p1 to p8                      players, numbered like the clients\n  char(p) root(p) hum(p)            of the living character, after a respawn if need be\n  Name                              the ModuleScript of that name, required\n  stand(who, where)                 put a character on a part, position or player; what happened next\n  change(what, act, seconds)        before, after and the seconds an act took to show\n  till(condition, seconds)          its value once it holds, or false and why not\n  rec(thing, ...) then rec()        record health, values, children, remotes, rec(Module, \"Fn\"); the lines\n  saved(who)                        what the stores hold for a player (with --saves copy)\n\nNote: Edit-mode chunks run in the plugin thread (auto-yielded by Renium's sandbox); yield with task.wait() in long loops.",
+        "Examples:\n  rbx l \"return game.PlaceId\"\n  rbx l --server \"return DataService.get(me).Coins, stand(me, workspace.Lobby.Pad)\"\n\nNames in every Play chunk (also lc, wait and the chunks of play and test); your own locals win:\n  me, p1, p2 ...                    players, by the number that -p takes\n  char(p) root(p) hum(p)            of the living character, after a respawn if need be\n  Name                              the ModuleScript of that name, required\n  stand(who, where)                 put a character on a part, position or player; what happened next\n  change(what, act, seconds)        before, after and the seconds an act took to show\n  till(condition, seconds)          its value once it holds, or false and why not\n  rec(thing, ...) then rec()        record health, values, children, remotes, rec(Module, \"Fn\"); the lines\n  saved(who)                        what the stores hold for a player (with --saves copy)\n\nNote: Edit-mode chunks run in the plugin thread (auto-yielded by Renium's sandbox); yield with task.wait() in long loops.",
     ),
     (
         "lc",
@@ -260,7 +260,7 @@ pub(super) const COMMAND_EXAMPLES: &[(&str, &str)] = &[
     ),
     (
         "f",
-        "Examples:\n  rbx f Workspace -n Door --limit 5\n  rbx f ReplicatedStorage --path Vehicles.Cars -c Model",
+        "Examples:\n  rbx f Workspace -n Door --limit 5\n  rbx f 'is:BasePart Size.Y>50' --count-by className\n  rbx f ReplicatedStorage --path Vehicles.Cars -c Model",
     ),
     (
         "tr",
@@ -268,7 +268,7 @@ pub(super) const COMMAND_EXAMPLES: &[(&str, &str)] = &[
     ),
     (
         "in",
-        "Examples:\n  rbx in Workspace Lobby.Door\n  rbx in Workspace.Lobby.Door -F props",
+        "Examples:\n  rbx in Workspace Lobby.Door\n  rbx in Workspace.Lobby.Door -F props\n  rbx in Workspace.Lobby.Door.Size",
     ),
     (
         "bg",

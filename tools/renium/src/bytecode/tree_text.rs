@@ -231,14 +231,19 @@ pub(crate) fn live_ui_text(inventory: &Value, include: &[String]) -> Result<Stri
     };
     let mut children_by_parent = vec![Vec::new(); items.len()];
     let mut fields = RowFields::new();
+    let mut runs = Vec::new();
     let count = |value: &Value| value.as_f64().map(|count| count as usize);
     let every_reason = include.iter().any(|group| group == "visibility");
     for (index, item) in items.iter().enumerate() {
         let text = |key: &str| item[key].as_str().unwrap_or_default().to_string();
         let value = |key: &str| Some(value_text(item.get(key)?, Place::Row));
         let parent = count(&item["parent"]).filter(|parent| *parent < index);
+        let alike = count(&item["alike"]).unwrap_or(1);
         if let Some(parent) = parent {
-            children_by_parent[parent].push(index);
+            children_by_parent[parent].extend(std::iter::repeat_n(index, alike));
+        }
+        if alike > 1 {
+            runs.push(format!("{}[1-{alike}]", text("n")));
         }
         document.instances.push(SettingsBytecodeInstance::new(
             text("id"),
@@ -273,6 +278,13 @@ pub(crate) fn live_ui_text(inventory: &Value, include: &[String]) -> Result<Stri
     }
     let shown = (0..items.len()).collect();
     let mut text = text_tree(&document, &children_by_parent, 0, &shown, &fields);
+    if !runs.is_empty() {
+        let _ = write!(
+            text,
+            "\nwithout text or buttons, shown by their first: {}",
+            runs.join(", ")
+        );
+    }
     if inventory["truncated"] == true {
         let _ = write!(
             text,
@@ -329,6 +341,10 @@ impl Tree<'_> {
                 continue;
             };
             if !self.shown.contains(&child) {
+                continue;
+            }
+            if let Some(run) = rows.last_mut().filter(|run| run.index == child) {
+                run.last_ordinal += 1;
                 continue;
             }
             let named = |other: &&usize| {
@@ -516,6 +532,17 @@ mod tests {
         assert_eq!(
             live_ui_text(&json!({ "items": list }), &[]).unwrap(),
             "List Folder\n Row09-11 Frame\n Tab1 Frame\n Tab2 Frame"
+        );
+        let row = |name: &str, alike: Value| json!({"n": name, "c": "Frame", "parent": 0, "alike": alike, "props": []});
+        let list = [
+            json!({"n": "Shop", "c": "Folder"}),
+            row("Ray", json!(142)),
+            row("Card", Value::Null),
+            json!({"n": "Corner", "c": "UICorner", "parent": 1}),
+        ];
+        assert_eq!(
+            live_ui_text(&json!({ "items": list }), &[]).unwrap(),
+            "Shop Folder\n Ray[1-142] Frame\n  Corner UICorner\n Card Frame\nwithout text or buttons, shown by their first: Ray[1-142]"
         );
         let mut bent = shop();
         bent["looksWrong"] = json!(["Shop.Window.Title: text is 9 px wider than its box"]);

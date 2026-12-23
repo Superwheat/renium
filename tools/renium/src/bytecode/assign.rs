@@ -384,6 +384,9 @@ fn changed(
         };
         let given = reads.read(value)?;
         return match (sign, &given) {
+            (Some(sign @ ('+' | '-')), _) if let Some(tags) = whole.as_array() => {
+                tags_with(tags, sign, given)
+            }
             (Some(sign), _) => calculated(name, &whole, sign, &given),
             (None, Value::Object(colors))
                 if whole["_type"] == "MaterialColors" && !colors.contains_key("_type") =>
@@ -412,6 +415,20 @@ fn changed(
         let text = value_text(&whole, Place::Line);
         format!("{base} has no part to set; set it whole, as in `-p '{base}={text}'`")
     })
+}
+
+/// The tags `held` with those of `given` added to them or taken from them.
+fn tags_with(held: &[Value], sign: char, given: Value) -> Result<Value> {
+    let given = typed_store_property_value("Part", "Tags", given)?;
+    let given = given.as_array().map_or(&[][..], Vec::as_slice);
+    let missing = |tags: &[Value], from: &[Value]| {
+        let tags = tags.iter().filter(|tag| !from.contains(tag));
+        tags.cloned().collect::<Vec<_>>()
+    };
+    Ok(Value::Array(match sign {
+        '+' => [held, &missing(given, held)].concat(),
+        _ => missing(held, given),
+    }))
 }
 
 /// `held` with `given` added to it, taken from it, multiplied by it or

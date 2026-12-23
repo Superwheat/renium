@@ -7,8 +7,9 @@ use rayon::prelude::*;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
+use crate::app::mcp::checks::quoted;
 use crate::app::output::print_json_output;
-use crate::bytecode::answer::{LISTED, Refusals, listed, listed_paths};
+use crate::bytecode::answer::{LISTED, Refusals, listed, listed_paths, unshared};
 use crate::bytecode::assign::{Assigned, Edits, assign, places, split_sign};
 use crate::bytecode::edit::{
     LUAU_AT, NewInstanceValues, bytecode_service_name, change_in_studio, clone_store_subtree,
@@ -36,7 +37,7 @@ use crate::bytecode::{
 use crate::cloud::assets::named::{Assets, note_settled};
 use crate::editor::document::is_protected_engine_container;
 use crate::editor::paths::{
-    build_editor_instance_paths_for_indices, build_editor_source_paths_by_index,
+    StorePaths, build_editor_instance_paths_for_indices, build_editor_source_paths_by_index,
     name_without_file_ending, script_file_names,
 };
 use crate::editor::sync::is_lua_source_class;
@@ -314,6 +315,7 @@ impl BatchOp {
     /// The op at `position` as a refusal names it.
     fn label(&self, position: usize) -> String {
         let kind = match self {
+            Self::Add(item) if item.upsert => "upsert",
             Self::Add(_) => "add",
             Self::Set(_) => "set",
             Self::Clone(_) => "clone",
@@ -453,9 +455,9 @@ pub(crate) fn parse_batch_ops(raw: &str) -> Result<Vec<BatchOp>> {
     let items = match raw.trim_start().chars().next() {
         Some('{') => serde_json::from_str::<BatchRequest>(raw).map(|request| request.ops),
         Some('[') => serde_json::from_str::<Vec<Value>>(raw),
-        _ => bail!("Batch input must be {{\"ops\":[...]}} or a JSON array of ops"),
+        _ => bail!("Batch input is [OP, ...] or {{\"ops\":[OP, ...]}}"),
     }
-    .context("Invalid batch input")?;
+    .context("Invalid batch input, which is [OP, ...] or {\"ops\":[OP, ...]}")?;
     if items.is_empty() {
         bail!("Batch input has no ops");
     }
@@ -1169,15 +1171,19 @@ impl BatchState<'_> {
         let (Some(at), Some((parent_store, parent))) = (at, to) else {
             return Ok(());
         };
-        if parent_store != at.0 {
+        let to = &self.stores[parent_store].service;
+        let to = (parent_store != at.0).then(|| to.clone());
+        let state = &mut self.stores[at.0];
+        if let Some(to) = to {
+            let path = state.index.path_text(&state.document, at.1, None);
             bail!(
-                "parent {} is in {}, not {}; moves between services go through `rbx mv`",
+                "parent {} is in {to}, not {}: `rbx mv {} -I {}` moves between services",
                 op.parent,
-                self.stores[parent_store].service,
-                self.stores[at.0].service
+                state.service,
+                quoted(&path),
+                quoted(&op.parent)
             );
         }
-        let state = &mut self.stores[at.0];
         state.check_links(parent, false)?;
         let mut receipt = Receipt::new("move", at);
         receipt.from = Some(state.change_metadata(at.1, "Parent", json!(parent), Some(parent))?);
@@ -1862,8 +1868,17 @@ impl BatchState<'_> {
             }
             let from = receipt.from.as_ref().map(|from| &from.path_segments);
             items.push(((store, Value::Object(alike).to_string(), from), path));
-            fields.push((object, receipt.from.as_ref()));
+            let stands = receipt.path.is_none().then_some(receipt.at);
+            fields.push((object, receipt.from.as_ref(), stands));
         }
+        let store_paths = (self.stores.iter())
+            .map(|_| StorePaths::default())
+            .collect::<Vec<_>>();
+        let shared = |item: usize, level| {
+            fields[item].2.is_some_and(|(store, row)| {
+                store_paths[store].shares_name(&self.stores[store].document, row, level)
+            })
+        };
         (listed(&items).into_iter())
             .map(|line| {
                 let mut object = fields[line.items[0]].0.clone();
@@ -1880,13 +1895,13 @@ impl BatchState<'_> {
                     }
                 }
                 let from = line.items.iter().filter_map(|item| fields[*item].1);
-                let (mut from, _) = listed_paths(from, LISTED);
+                let (mut from, _) = listed_paths(from, LISTED, unshared);
                 match from.len() {
                     0 => {}
                     1 => _ = object.insert("from".to_string(), from.remove(0)),
                     _ => _ = object.insert("from".to_string(), json!(from)),
                 }
-                object.insert("path".to_string(), line.path);
+                object.insert("path".to_string(), line.path(shared));
                 Value::Object(object)
             })
             .collect()

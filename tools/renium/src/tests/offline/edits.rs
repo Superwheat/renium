@@ -422,6 +422,14 @@ fn add_batch_rejects_bad_items_without_writing_any_store() {
             "Batch op 0 (add): Workspace.Nope is not in Workspace",
         ),
         (
+            r#"[{"op":"upsert","parent":"Workspace","name":"A","class":"Prat"}]"#,
+            "Batch op 0 (upsert): Roblox has no class Prat; nearest: Part",
+        ),
+        (
+            r#"[{"op":"move","path":"Workspace.Lobby.Border[1]","parent":"ReplicatedStorage"}]"#,
+            "is in ReplicatedStorage, not Workspace: `rbx mv 'Workspace.Lobby.Border[1]' -I ReplicatedStorage` moves between services",
+        ),
+        (
             r#"[{"parent":"Workspace.Lobby.Border","name":"A","class":"Folder"}]"#,
             "Workspace.Lobby.Border names 2 instances: Workspace.Lobby.Border[1], Workspace.Lobby.Border[2]",
         ),
@@ -456,6 +464,7 @@ fn add_batch_rejects_bad_items_without_writing_any_store() {
         (r#"{"ops":[]}"#, "Batch input has no ops"),
         ("[]", "Batch input has no ops"),
         ("{bad", "Invalid batch input"),
+        (r#"{"op":"remove","path":"Workspace"}"#, "is [OP, ...] or"),
         ("nope", "Failed to read nope"),
         (
             r#"[{"parent":"","name":"A","class":"Folder"}]"#,
@@ -2130,6 +2139,53 @@ fn store_edits_refuse_changes_inside_a_read_only_link() {
 }
 
 #[test]
+fn an_imported_model_is_edited_under_one_name_per_value() {
+    use rbx_dom_weak::types::{CFrame, Color3uint8, Matrix3, Variant, Vector3};
+    use rbx_dom_weak::{InstanceBuilder, WeakDom};
+
+    let fx = Fixture::new("model-names");
+    let root = fx.path("");
+    let at = |x, y| CFrame::new(Vector3::new(x, y, 0.0), Matrix3::identity());
+    let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+    let tree = InstanceBuilder::new("Model").with_name("Tree");
+    let tree = tree.with_property(
+        "WorldPivotData",
+        Variant::OptionalCFrame(Some(at(4.0, 1.0))),
+    );
+    let tree = dom.insert(dom.root_ref(), tree);
+    let trunk = InstanceBuilder::new("Part").with_name("Trunk");
+    let trunk = trunk.with_property("CFrame", at(4.0, 3.0));
+    let trunk = trunk.with_property("Color3uint8", Color3uint8::new(1, 2, 3));
+    dom.insert(
+        tree,
+        trunk.with_property("size", Vector3::new(1.0, 4.0, 1.0)),
+    );
+    let file = fx.root.join("tree.rbxm");
+    write_model_file(&file, &dom);
+    let file = file.to_string_lossy();
+    fx.text(&["mip", "Workspace", "-m", &file, "-r", &root])
+        .ok();
+    let store = fx.store_arg("Workspace");
+    let bs = |target: &str, values: &[&str]| {
+        let values = values.iter().flat_map(|value| ["-p", *value]);
+        let start = ["bs", store.as_str(), target];
+        fx.json(&start.into_iter().chain(values).collect::<Vec<_>>())
+            .ok()
+    };
+    bs("Tree", &["Position=0,30,0"]);
+    bs("Tree.Trunk", &["Color=#ff8800", "Size=2,4,2"]);
+    let mut document = fx.read_store("Workspace");
+    crate::settings::equivalence::canonicalize_instances(&mut document.instances).unwrap();
+    let place = |name: &str, property: &str| {
+        let mut held = document.instances.iter();
+        let held = held.find(|instance| instance.name == name).unwrap();
+        held.properties[property]["components"].as_array().unwrap()[..2].to_vec()
+    };
+    assert_eq!(place("Tree", "WorldPivot"), [json!(0.0), json!(30.0)]);
+    assert_eq!(place("Trunk", "CFrame"), [json!(0.0), json!(32.0)]);
+}
+
+#[test]
 fn model_import_and_export_commands_use_project_targets() {
     let fx = Fixture::new("model-commands");
     let root = fx.path("");
@@ -3318,6 +3374,24 @@ fn an_edit_takes_a_script_by_its_file_or_name_and_tells_what_it_does_to_requires
             5,
         ),
         (
+            "cp Config ServerScriptService.Main",
+            "ServerScriptService.Main.Config",
+            &[],
+            0,
+        ),
+        (
+            "cp Shared/Config.luau ServerScriptService Other",
+            "ServerScriptService.Other",
+            &[],
+            0,
+        ),
+        (
+            "cp ReplicatedStorage Shared.Config src/ServerScriptService",
+            "ServerScriptService.Config",
+            &[],
+            0,
+        ),
+        (
             "mv Config ServerScriptService",
             "ServerScriptService.Config",
             left,
@@ -3391,7 +3465,7 @@ fn an_edit_takes_a_script_by_its_file_or_name_and_tells_what_it_does_to_requires
             "Config.client.luau is the file name of a LocalScript, and this is a ModuleScript; give the name alone, Config",
         ),
         (
-            "cp Config ServerScriptService.Main",
+            "rn Config ServerScriptService.Main",
             "ServerScriptService.Main is a path, and the new name is one name alone",
         ),
         (
@@ -3407,6 +3481,37 @@ fn an_edit_takes_a_script_by_its_file_or_name_and_tells_what_it_does_to_requires
         let error = run(line).err();
         assert!(error.contains(told), "{line}: {error}");
     }
+}
+
+#[test]
+fn a_word_names_the_scripts_of_a_service_without_a_store_and_of_a_mapped_folder() {
+    let fx = Fixture::new("scripts-alone");
+    let project = fx.path("renium.project.jsonc");
+    let run = |line: &str| {
+        let words = line.split(' ').chain(["--project", &project]);
+        fx.text(&words.collect::<Vec<_>>())
+    };
+    for file in ["src/StarterPack/Tools/Axe.luau", "srv/Tray.luau"] {
+        fs::create_dir_all(fx.root.join(file).parent().unwrap()).unwrap();
+        fs::write(fx.root.join(file), "return 1\n").unwrap();
+    }
+    assert_eq!(run("f Axe").ok()[0]["path"], "StarterPack.Tools.Axe");
+    let refused = run("bs Tools -p Nope=1").err();
+    assert!(
+        refused.contains("\"Nope\" does not exist on Folder"),
+        "{refused}"
+    );
+    assert!(!fx.exists("instances/StarterPack.renium"));
+    assert_eq!(run("rn Tools Gear").error, None);
+    assert!(fx.exists("instances/StarterPack.renium"));
+    assert!(fx.exists("src/StarterPack/Gear/Axe.luau"));
+    let mapped = json!({
+        "schemaVersion": 1,
+        "tree": {"ServerStorage": {"Kits": {"$path": "srv"}}},
+    });
+    fs::write(&project, mapped.to_string()).unwrap();
+    assert_eq!(run("f Tray").ok()[0]["path"], "ServerStorage.Kits.Tray");
+    assert_eq!(run("ck Tray").ok()["checked"], 1);
 }
 
 const NESTED_LINK_REFUSAL: &str = "Cannot edit read-only link \"shared\" at ReplicatedStorage.Outer.Shared. Use --override-packages to replace it intentionally.";

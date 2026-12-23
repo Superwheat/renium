@@ -30,6 +30,7 @@ use crate::snapshot::export::{
     ExportPurpose, PublishEntryState, PublishedProjectChanges, PullGuard,
     export_snapshots_with_warm_bridge,
 };
+use crate::studio::automation::sessions;
 use crate::studio::bridge::{BridgeRequestLease, BridgeServer, BridgeTarget};
 use crate::system::LockRecover;
 use crate::system::files::{OnDrop, atomic_write_file, fnv1a};
@@ -3559,7 +3560,7 @@ impl LiveLoop {
         drop(status);
         let runtime = self.bridge.edit_runtime(self.context.runtime_id.as_deref());
         if let Some(runtime) = runtime.filter(|_| !unchanged) {
-            crate::studio::automation::outdate_launch(&runtime);
+            sessions::outdate(&runtime, sessions::scripts(&push.paths));
         }
         if let Some((_, error)) = deferred {
             self.control.fail(error);

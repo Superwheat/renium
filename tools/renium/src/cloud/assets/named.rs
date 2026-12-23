@@ -35,8 +35,31 @@ struct Asset {
     /// Its type as `Enum.AssetType` names it.
     kind: String,
     name: String,
-    /// The image a decal shows, where the store or the open place tells it.
+    /// The image one of `SHOWS_IMAGE` shows, where the store or the open place
+    /// tells it.
     image: Option<u64>,
+}
+
+/// The types whose asset is an instance that shows an image, and its property
+/// that names the image.
+const SHOWS_IMAGE: [(&str, &str); 5] = [
+    ("Decal", "Texture"),
+    ("Face", "Texture"),
+    ("Shirt", "ShirtTemplate"),
+    ("Pants", "PantsTemplate"),
+    ("TShirt", "Graphic"),
+];
+
+impl Asset {
+    fn image_property(&self) -> Option<&'static str> {
+        let mut types = SHOWS_IMAGE.iter();
+        types.find_map(|(kind, property)| (self.kind == *kind).then_some(*property))
+    }
+
+    /// The asset in a sentence: `901 is the decal "Coin"`.
+    fn told(&self, id: u64) -> String {
+        format!("{id} is the {} {:?}", self.kind.to_lowercase(), self.name)
+    }
 }
 
 /// The id in `1818`, `rbxassetid://1818`, `roblox.com/asset/?id=1818` or a
@@ -162,13 +185,14 @@ fn named(property: &str, value: &Value) -> Option<(u64, Option<&'static str>)> {
     Some((id, kind))
 }
 
-/// The images that a connected Studio finds in `decals`, in their order; none
-/// at all where no Studio is.
-fn studio_images(decals: impl Iterator<Item = u64>) -> Vec<Option<u64>> {
-    let decals = decals.map(|id| format!("'{}'", address(id)));
+/// The images that a connected Studio finds in `assets`, each given with the
+/// property that names its image, in their order; none at all where no Studio
+/// is.
+fn studio_images(assets: impl Iterator<Item = (u64, &'static str)>) -> Vec<Option<u64>> {
+    let assets = assets.map(|(id, property)| format!("{{ '{}', '{property}' }}", address(id)));
     let code = format!(
-        "local out = {{}} for index, decal in {{ {} }} do local ok, made = pcall(game.GetObjects, game, decal) out[index] = ok and made[1] and made[1].Texture or false end return out",
-        decals.collect::<Vec<_>>().join(", ")
+        "local out = {{}} for index, asset in {{ {} }} do local ok, image = pcall(function() return game:GetObjects(asset[1])[1][asset[2]] end) out[index] = ok and image or false end return out",
+        assets.collect::<Vec<_>>().join(", ")
     );
     let answer = crate::bytecode::missing::edit_answer(None, || Ok(code), false);
     let images = answer.ok().flatten().unwrap_or_default();
@@ -208,13 +232,15 @@ impl Assets {
         let mut told =
             (told.filter_map(|(id, asset)| Some((*id, asset.ok()?)))).collect::<HashMap<_, _>>();
         let mut untold = (told.iter_mut())
-            .filter_map(|(id, asset)| Some((*id, asset.as_mut()?)))
-            .filter(|(_, asset)| asset.kind == "Decal" && asset.image.is_none())
+            .filter_map(|(id, asset)| {
+                let asset = asset.as_mut().filter(|asset| asset.image.is_none())?;
+                Some(((*id, asset.image_property()?), asset))
+            })
             .collect::<Vec<_>>();
         if !untold.is_empty() {
-            let images = studio_images(untold.iter().map(|(id, _)| *id));
-            for ((_, decal), image) in untold.iter_mut().zip(images) {
-                decal.image = image;
+            let images = studio_images(untold.iter().map(|(asked, _)| *asked));
+            for ((_, asset), image) in untold.iter_mut().zip(images) {
+                asset.image = image;
             }
         }
         Self(told)
@@ -228,8 +254,8 @@ impl Assets {
     }
 
     /// Gives `value` the form `property` loads: the image in place of the
-    /// decal that shows it, which is told, and the address in place of a
-    /// link. An asset the property cannot load is refused; a value that only
+    /// decal or shirt that shows it, which is told, and the address in place
+    /// of a link. An asset the property cannot load is refused; a value that only
     /// a script reads is told of.
     pub(crate) fn settle(&self, property: &str, value: &mut Value) -> Result<Option<String>> {
         let Some((id, kind)) = named(property, value) else {
@@ -253,10 +279,10 @@ impl Assets {
             }
             (None, None) => return Ok(None),
         };
-        let name = &asset.name;
-        if asset.kind == "Decal" && kind.is_none_or(|kind| kind == "Image") {
+        let told = asset.told(id);
+        if asset.image_property().is_some() && kind.is_none_or(|kind| kind == "Image") {
             let Some(image) = asset.image else {
-                let fault = format!("{property}: {id} is the decal {name:?}, {UNTOLD_IMAGE}");
+                let fault = format!("{property}: {told}, {UNTOLD_IMAGE}");
                 return match kind {
                     Some(_) => bail!(fault),
                     None => Ok(Some(fault)),
@@ -264,15 +290,16 @@ impl Assets {
             };
             *value = json!(address(image));
             return Ok(Some(format!(
-                "{property}: {id} is the decal {name:?}; set to its image {image}"
+                "{property}: {told}; set to its image {image}"
             )));
         }
         if let Some(kind) = kind
             && !asset.kind.ends_with(kind)
         {
             bail!(
-                "{property} takes an asset of type {kind}, and {id} is of type {} ({name:?}){}",
+                "{property} takes an asset of type {kind}, and {id} is of type {} ({:?}){}",
                 asset.kind,
+                asset.name,
                 finds(kind)
             );
         }
@@ -305,8 +332,8 @@ pub(crate) fn note_settled(result: &mut Value, told: Vec<String>) {
 }
 
 /// What is wrong with the asset addresses that scripts have now and had not
-/// before, given each text as before and now: decals, which load nowhere, and
-/// ids of no asset.
+/// before, given each text as before and now: decals and clothes, which load
+/// nowhere, and ids of no asset.
 pub(crate) fn script_faults(texts: &[(&str, &str)]) -> Vec<String> {
     static ADDRESS: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"rbxassetid://(\d+)").expect("valid asset address"));
@@ -322,13 +349,13 @@ pub(crate) fn script_faults(texts: &[(&str, &str)]) -> Vec<String> {
             let Some(asset) = asset else {
                 return Some(format!("Roblox has no asset {id}"));
             };
-            let name = &asset.name;
-            (asset.kind == "Decal").then(|| match asset.image {
+            let told = asset.told(*id);
+            asset.image_property().map(|_| match asset.image {
                 Some(image) => format!(
-                    "{id} is the decal {name:?}, which loads as no picture; its image is {}",
+                    "{told}, which loads as no picture; its image is {}",
                     address(image)
                 ),
-                None => format!("{id} is the decal {name:?}, {UNTOLD_IMAGE}"),
+                None => format!("{told}, {UNTOLD_IMAGE}"),
             })
         })
         .collect::<Vec<_>>();
@@ -411,6 +438,7 @@ mod tests {
             904 => (3, "Punch"),
             905 => (4, "Rock"),
             906 => (61, "Wave"),
+            907 => (11, "Hoodie"),
             911 => (1, "Coin"),
             999 => return Ok(json!({"errors": [{"code": 20}]})),
             _ => bail!("no answer"),
@@ -475,6 +503,11 @@ mod tests {
                 "MeshId takes an asset of type Mesh, and 901 is of type Decal",
             ),
             ("Image", 902, "only Studio can read its image"),
+            (
+                "ShirtTemplate",
+                907,
+                "ShirtTemplate: 907 is the shirt \"Hoodie\", which loads as no picture",
+            ),
             ("Image", 999, "Image: Roblox has no asset 999"),
         ] {
             let refused = Assets::settle_all([(property.to_string(), &mut json!(id))]);
@@ -483,14 +516,17 @@ mod tests {
         }
         crate::daemon::TEST_DAEMON.set(Some(|_, parameters| {
             let code = parameters["code"].as_str().unwrap();
-            assert!(code.contains("{ 'rbxassetid://902' }"));
             crate::studio::automation::validate_luau_syntax(code).unwrap();
-            json!({"results": [["http://www.roblox.com/asset/?id=912"]]})
+            let is_shirt = code.contains("{ 'rbxassetid://907', 'ShirtTemplate' }");
+            let image = if is_shirt { 917 } else { 912 };
+            json!({"results": [[format!("http://www.roblox.com/asset/?id={image}")]]})
         }));
-        let mut hidden = json!(902);
-        let told = Assets::settle_all([("Image".to_string(), &mut hidden)]);
+        for (property, id, image) in [("Image", 902, 912), ("ShirtTemplate", 907, 917)] {
+            let mut hidden = json!(id);
+            let told = Assets::settle_all([(property.to_string(), &mut hidden)]);
+            assert_eq!((told.unwrap().len(), hidden), (1, json!(address(image))));
+        }
         crate::daemon::TEST_DAEMON.set(None);
-        assert_eq!((told.unwrap().len(), hidden), (1, json!(address(912))));
         let (before, now) = ("rbxassetid://999", "rbxassetid://999 rbxassetid://901");
         assert_eq!(script_faults(&[("", before)]), ["Roblox has no asset 999"]);
         let faults = script_faults(&[(before, now), ("", "rbxassetid://904")]);
