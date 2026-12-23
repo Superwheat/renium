@@ -27,7 +27,7 @@ pub(crate) mod value_text;
 use crate::app::output::{OutputMode, ReportedFailure, print_json_output};
 use crate::automation::reconcile::history::{KeptFiles, keep_files, record_published_files};
 use crate::automation::tools::{has_script_extension, script_named};
-use crate::bytecode::answer::{EXAMPLES, Refusals, listed, listed_paths};
+use crate::bytecode::answer::{EXAMPLES, Refusals, listed, listed_paths, unshared};
 use crate::bytecode::assign::{Assigned, Edits};
 use crate::bytecode::edit::{
     ReadBack, bytecode_service_name, collect_settings_subtree_preorder,
@@ -3195,6 +3195,7 @@ fn set_property_of_several(
         .map(|id| (Edited::Id(id), assignments.as_slice()))
         .collect::<Vec<_>>();
     let (outcomes, studio, noted) = set_store_properties(&args, stores, &edits)?;
+    let mut stands = Vec::with_capacity(paths.len());
     for (path, set) in paths.iter_mut().zip(&outcomes) {
         let now = set.iter().find_map(|outcome| {
             Some(EditorInstancePath {
@@ -3202,9 +3203,16 @@ fn set_property_of_several(
                 path_ordinals: edit::path_ordinals_from_value(outcome.get("pathOrdinals")?)?,
             })
         });
-        *path = now.unwrap_or_else(|| path.clone());
+        stands.push(now.is_none());
+        if let Some(now) = now {
+            *path = now;
+        }
     }
-    let (instances, truncated) = listed_paths(&paths, EXAMPLES);
+    let store_paths = StorePaths::default();
+    let shared = |item: usize, level| {
+        stands[item] && store_paths.shares_name(&document, edited[item], level)
+    };
+    let (instances, truncated) = listed_paths(&paths, EXAMPLES, shared);
     // One write covers them all, so the outcome of the first names the
     // properties set and every changed path.
     let outcome = assignments_result(outcomes[0].clone(), &args.property, inline_values);
@@ -3328,7 +3336,7 @@ pub(crate) fn bytecode_rename_where(
     let lines = listed(&names.iter().zip(&paths).collect::<Vec<_>>());
     let truncated = lines.len() > EXAMPLES;
     let renamed = (lines.into_iter().take(EXAMPLES))
-        .map(|line| json!({ "from": line.path, "to": names[line.items[0]] }))
+        .map(|line| json!({ "from": line.path(unshared), "to": names[line.items[0]] }))
         .collect::<Vec<_>>();
     let mut result = json!({
         "ok": true,

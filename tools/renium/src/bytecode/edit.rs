@@ -8,7 +8,7 @@ use serde_json::{Map, Value, json};
 use walkdir::WalkDir;
 
 use crate::app::output::print_json_output;
-use crate::bytecode::answer::{EXAMPLES, LISTED, Refusals, listed_paths};
+use crate::bytecode::answer::{EXAMPLES, LISTED, Refusals, listed_paths, unshared};
 use crate::bytecode::assign::{Assigned, assign, is_assignment};
 use crate::bytecode::missing::add_missing_parents;
 use crate::bytecode::query::parse_property_assignments;
@@ -2602,7 +2602,7 @@ pub(crate) fn bytecode_remove_instance(mut args: BytecodeRemoveInstanceArgs) -> 
         prune_empty_source_dirs(source_root, service_dir)?;
     }
     let most = args.where_query.as_ref().map_or(LISTED, |_| EXAMPLES);
-    let (listed, truncated) = listed_paths(&removed_targets, most);
+    let (listed, truncated) = listed_paths(&removed_targets, most, unshared);
     let mut result = json!({
         "ok": true,
         "settingsFile": settings_file,

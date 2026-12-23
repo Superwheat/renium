@@ -794,7 +794,7 @@ fn references_into_another_service_follow_renames_and_moves_and_clear_on_removal
 
 #[test]
 fn set_property_where_writes_every_match_or_none() {
-    use crate::bytecode::answer::listed_paths;
+    use crate::bytecode::answer::{listed_paths, unshared};
     use crate::editor::types::EditorInstancePath;
     let fx = Fixture::new("set-where");
     let store = fx.store_arg("Workspace");
@@ -824,6 +824,12 @@ fn set_property_where_writes_every_match_or_none() {
         .text(&[&["bs", "-f", &store], &several[..]].concat())
         .ok();
     assert_eq!(several["instances"], json!(["Workspace.Lobby.Border[1-2]"]));
+    let first = ["Lobby.Border[1]", "Lobby.Door", "-p", "Transparency=0.1"];
+    let first = fx.text(&[&["bs", "-f", &store], &first[..]].concat()).ok();
+    assert_eq!(
+        first["instances"],
+        json!(["Workspace.Lobby.Border[1]", "Workspace.Lobby.Door"])
+    );
     let absent = ["Lobby.Border[1]", "Lobby.Rail", "-p", "Anchored=false"];
     fx.text(&[&["bs", "-f", &store], &absent[..]].concat())
         .err();
@@ -838,7 +844,7 @@ fn set_property_where_writes_every_match_or_none() {
     });
     let every_other = every_other.collect::<Vec<_>>();
     assert_eq!(
-        listed_paths(&every_other, 5).0,
+        listed_paths(&every_other, 5, unshared).0,
         ["Workspace.Tile[1,3,5,7,9,11,13,15,17,19 and 20 more]"]
     );
     for name in ["A B", "A B", "Car"] {

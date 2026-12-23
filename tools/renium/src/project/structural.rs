@@ -24,7 +24,8 @@ use crate::bytecode::{
 };
 use crate::editor::document::is_protected_engine_container;
 use crate::editor::paths::{
-    build_editor_instance_paths_for_indices, build_editor_source_paths_by_index, script_file_names,
+    StorePaths, build_editor_instance_paths_for_indices, build_editor_source_paths_by_index,
+    script_file_names,
 };
 use crate::rbx::model::canonicalize_settings_references_for_move;
 use crate::settings::bytecode::property_edit::RetainedPropertyColumns;
@@ -725,8 +726,11 @@ pub(crate) fn move_instances_between_service_stores(
         result["pathSegments"] = json!(path.path_segments);
         result["pathOrdinals"] = json!(path.path_ordinals);
     } else {
-        let (instances, truncated) =
-            listed_paths(roots.iter().map(|root| &target_paths[root]), EXAMPLES);
+        let store_paths = StorePaths::default();
+        let shared =
+            |item: usize, level| store_paths.shares_name(&target_after, roots[item], level);
+        let paths = roots.iter().map(|root| &target_paths[root]);
+        let (instances, truncated) = listed_paths(paths, EXAMPLES, shared);
         result["instances"] = json!(instances);
         if truncated {
             result["truncated"] = json!(true);

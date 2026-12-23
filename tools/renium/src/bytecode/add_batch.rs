@@ -9,7 +9,7 @@ use serde_json::{Map, Value, json};
 
 use crate::app::mcp::checks::quoted;
 use crate::app::output::print_json_output;
-use crate::bytecode::answer::{LISTED, Refusals, listed, listed_paths};
+use crate::bytecode::answer::{LISTED, Refusals, listed, listed_paths, unshared};
 use crate::bytecode::assign::{Assigned, Edits, assign, places, split_sign};
 use crate::bytecode::edit::{
     LUAU_AT, NewInstanceValues, bytecode_service_name, change_in_studio, clone_store_subtree,
@@ -37,7 +37,7 @@ use crate::bytecode::{
 use crate::cloud::assets::named::{Assets, note_settled};
 use crate::editor::document::is_protected_engine_container;
 use crate::editor::paths::{
-    build_editor_instance_paths_for_indices, build_editor_source_paths_by_index,
+    StorePaths, build_editor_instance_paths_for_indices, build_editor_source_paths_by_index,
     name_without_file_ending, script_file_names,
 };
 use crate::editor::sync::is_lua_source_class;
@@ -1868,8 +1868,17 @@ impl BatchState<'_> {
             }
             let from = receipt.from.as_ref().map(|from| &from.path_segments);
             items.push(((store, Value::Object(alike).to_string(), from), path));
-            fields.push((object, receipt.from.as_ref()));
+            let stands = receipt.path.is_none().then_some(receipt.at);
+            fields.push((object, receipt.from.as_ref(), stands));
         }
+        let store_paths = (self.stores.iter())
+            .map(|_| StorePaths::default())
+            .collect::<Vec<_>>();
+        let shared = |item: usize, level| {
+            fields[item].2.is_some_and(|(store, row)| {
+                store_paths[store].shares_name(&self.stores[store].document, row, level)
+            })
+        };
         (listed(&items).into_iter())
             .map(|line| {
                 let mut object = fields[line.items[0]].0.clone();
@@ -1886,13 +1895,13 @@ impl BatchState<'_> {
                     }
                 }
                 let from = line.items.iter().filter_map(|item| fields[*item].1);
-                let (mut from, _) = listed_paths(from, LISTED);
+                let (mut from, _) = listed_paths(from, LISTED, unshared);
                 match from.len() {
                     0 => {}
                     1 => _ = object.insert("from".to_string(), from.remove(0)),
                     _ => _ = object.insert("from".to_string(), json!(from)),
                 }
-                object.insert("path".to_string(), line.path);
+                object.insert("path".to_string(), line.path(&shared));
                 Value::Object(object)
             })
             .collect()
