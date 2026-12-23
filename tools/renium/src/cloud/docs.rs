@@ -664,13 +664,13 @@ fn guide(topic: &str, spaced: bool, guides: &[Page]) -> Option<String> {
 }
 
 /// The section of Renium's guides that says most about these command lines,
-/// one whose heading holds a word of the topic first, then one with a line that
-/// starts with a command: its heading and the lines that show one of them.
+/// the one whose heading holds most words of the topic first, then one with a line
+/// that starts with a command: its heading and the lines that show one of them.
 pub(crate) fn section_on(topic: &str, lines: &[String], guides: &[(&str, &str)]) -> Option<String> {
     let lines = lines.iter().map(|line| regex::escape(line));
     let lines = lines.collect::<Vec<_>>().join("|");
     let shown = Regex::new(&format!(r"(?:`|\brbx )(?:{lines})(?:\s|`|$)")).ok()?;
-    let mut best = ((false, false, 0), String::new());
+    let mut best = ((0, false, 0), String::new());
     for (file, text) in guides {
         let blocks = blocks(text);
         for (at, heading) in blocks.iter().enumerate() {
@@ -686,7 +686,8 @@ pub(crate) fn section_on(topic: &str, lines: &[String], guides: &[(&str, &str)])
             let named = heading.to_lowercase();
             let named = topic
                 .split_whitespace()
-                .any(|word| word.len() > 3 && named.contains(word));
+                .filter(|word| word.len() > 3 && named.contains(word))
+                .count();
             let times = own.iter().map(|line| shown.find_iter(line).count());
             let starts = |line: &&str| shown.find(line).is_some_and(|found| found.start() < 2);
             let rank = (named, own.iter().any(starts), times.sum::<usize>());

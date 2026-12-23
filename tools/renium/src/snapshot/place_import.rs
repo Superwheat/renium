@@ -34,7 +34,9 @@ use crate::snapshot::types::{
     ExportedSnapshotParts, NativeSettingsProperty, NativeSettingsValue, SnapshotInstance,
 };
 use crate::studio::native::editor::rbx_variant_referent;
-use crate::system::files::{canonical_path, resolve_existing_project_root, service_settings_path};
+use crate::system::files::{
+    canonical_path, path_word, resolve_existing_project_root, service_settings_path,
+};
 
 /// Imports a saved place file into the project the same way a pull imports
 /// Studio's binary export, without a Studio session.
@@ -131,10 +133,11 @@ pub(crate) fn import_place_file(mut args: ImportPlaceArgs) -> Result<()> {
 fn ensure_in_project_folder(project: &Path, place: &Path) -> Result<()> {
     let here = canonical_path(&std::env::current_dir()?)?;
     if here != project && here.starts_with(project) {
-        let place = place.display();
+        let place = path_word(place);
         bail!(
-            "This folder is part of the project {0}, whose files the import would replace. Import into that project with `rbx -r \"{0}\" pi \"{place}\"`, or make this folder a project of its own with `rbx -r . pi \"{place}\"`",
-            project.display()
+            "This folder is part of the project {}, whose files the import would replace. Import into that project with `rbx -r {} pi {place}`, or make this folder a project of its own with `rbx -r . pi {place}`",
+            project.display(),
+            path_word(project)
         );
     }
     Ok(())

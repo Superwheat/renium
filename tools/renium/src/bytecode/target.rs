@@ -10,6 +10,7 @@ use anyhow::{Context, Result, anyhow, bail};
 
 use super::explorer::{display_path, path_of_names};
 use super::query::prefer_shallowest;
+use super::search::ClassProperty;
 use super::{
     high_level_path_ordinals, parse_bracket_path_segments, place_names, project_knows_service,
 };
@@ -19,9 +20,7 @@ use crate::cli::{
     BytecodeFileArgs, BytecodeInstanceSelectorArgs, BytecodeParentArgs, ProjectInstanceArgs,
     ProjectSourceArgs,
 };
-use crate::editor::paths::{
-    StorePaths, build_editor_instance_paths_for_indices, infer_source_script, path_ordinals_match,
-};
+use crate::editor::paths::{StorePaths, infer_source_script, path_ordinals_match};
 use crate::project::commands::load_structural_project;
 use crate::project::config;
 use crate::project::experience::project_path;
@@ -33,10 +32,13 @@ pub(crate) const LISTED: usize = 8;
 const ONE_TARGET: &str =
     "Give the target once: after the service, or with one of -i, -x, --path, -n and -c";
 
-/// The service a dotted path starts with.
+/// The service a path starts with, dotted or a JSON array.
 pub(crate) fn leading_service(path: &str, known: impl Fn(&str) -> bool) -> Option<&str> {
     let path = path.strip_prefix("game.").unwrap_or(path);
-    let head = path.split(SEPARATORS).next()?;
+    let head = match path.strip_prefix('[') {
+        Some(names) => names.split([',', ']']).next()?.trim().trim_matches('"'),
+        None => path.split(SEPARATORS).next()?,
+    };
     known(head).then_some(head)
 }
 
@@ -49,17 +51,26 @@ pub(crate) fn path_of_file(project_root: &Path, typed: &str) -> Option<String> {
     if is_query || !is_script && !typed.contains(['/', '\\']) {
         return None;
     }
-    let loaded = load_structural_project(None, project_root).ok()?;
-    let file = loaded.root.join(project_path(&loaded.root, typed));
-    let staged = config::project_source_to_staged_relatives(&loaded, &file).ok()?;
-    let mut names = match staged.as_slice() {
-        [staged] => (staged.iter())
+    let loaded = load_structural_project(None, project_root).ok();
+    let staged = loaded.as_ref().and_then(|loaded| {
+        let file = loaded.root.join(project_path(&loaded.root, typed));
+        config::project_source_to_staged_relatives(loaded, &file).ok()
+    });
+    let mut names = match staged.as_deref() {
+        Some([staged]) => (staged.iter())
             .map(|name| name.to_string_lossy().into_owned())
             .collect::<Vec<_>>(),
-        _ if is_script => typed.split(['/', '\\']).map(str::to_string).collect(),
+        _ if is_script => {
+            let names = typed.split(['/', '\\']).collect::<Vec<_>>();
+            // The folders above its service are not part of its path.
+            let service = (names.iter()).position(|name| DEFAULT_SYNC_SERVICES.contains(name));
+            let names = names[service.unwrap_or_default()..].iter();
+            names.map(ToString::to_string).collect()
+        }
         _ => return None,
     };
-    let naming = config::project_script_naming(&loaded.project);
+    let naming = (loaded.as_ref()).map(|loaded| config::project_script_naming(&loaded.project));
+    let naming = naming.unwrap_or_default();
     if let Some((_, name, _)) = infer_source_script(names.last()?, &naming) {
         names.pop();
         names.extend(name);
@@ -85,7 +96,7 @@ pub(crate) fn spell_service(path: &mut String) {
 
 /// The service and the targets in it that the words of a command name.
 /// Further words after `SERVICE.PATH` lie below it, unless one of them names
-/// its service too.
+/// its service too or the path is a JSON array.
 pub(crate) fn place_words(
     words: impl IntoIterator<Item = String>,
     known: impl Fn(&str) -> bool,
@@ -100,6 +111,7 @@ pub(crate) fn place_words(
     let service = leading_service(first, &known).unwrap_or(first).to_string();
     if service != first {
         if targets.is_empty()
+            || first.starts_with('[')
             || targets
                 .iter()
                 .any(|word| leading_service(word, &known).is_some())
@@ -150,6 +162,20 @@ pub(crate) fn place_store_target(
 ) -> Result<()> {
     *target = only(place_store_words(input, service, target.take(), false)?)?;
     Ok(())
+}
+
+/// `place_store_target` for the parent of `ba` and `bim`, whose `-I` names the
+/// service too where no word does.
+pub(crate) fn place_store_parent(
+    input: &mut BytecodeFileArgs,
+    service: Option<&str>,
+    parent: &mut BytecodeParentArgs,
+) -> Result<()> {
+    if input.service_or_file.is_none() && input.settings_file.is_none() && given(service).is_none()
+    {
+        parent.parent = (parent.parent.take()).or_else(|| parent.parent_settings_id.take());
+    }
+    place_store_target(input, service, &mut parent.parent)
 }
 
 fn only(mut targets: Vec<String>) -> Result<Option<String>> {
@@ -361,8 +387,7 @@ impl<'a> Target<'a> {
         };
         let route = Route::of(path);
         self.id == Some(document.instances[found].settings_id.as_str())
-            || root(document)
-                .and_then(|root| route.leads_to(document, root, found, false))
+            || (route.leads_to(document, found, false))
                 .is_some_and(|(start, _)| start <= Start::Name)
     }
 
@@ -426,18 +451,26 @@ impl<'a> Target<'a> {
         }
     }
 
-    /// `find_or_service` for a parent. One the store lacks is told with the
-    /// command that makes it.
+    /// `find_or_service` for a parent.
     pub(crate) fn find_as_parent(
         &self,
         document: &SettingsBytecode,
         store: &Path,
     ) -> Result<usize> {
         self.find_or_service(document, store)
-            .map_err(|error| match self.creation(document) {
-                Some(creation) => anyhow!("{error}, and {creation}"),
-                None => error,
-            })
+            .map_err(|error| self.with_creation(document, error))
+    }
+
+    /// The error of a parent the store lacks, with the command that makes it.
+    pub(crate) fn with_creation(
+        &self,
+        document: &SettingsBytecode,
+        error: anyhow::Error,
+    ) -> anyhow::Error {
+        match self.creation(document) {
+            Some(creation) => anyhow!("{error}, and {creation}"),
+            None => error,
+        }
     }
 
     /// The command that makes the first instance on the way to a path that
@@ -518,6 +551,13 @@ impl<'a> Target<'a> {
             .map_or((root, path.to_string()), |(index, rest)| {
                 (index, rest.text())
             });
+        let class_name = &document.instances[parent].class_name;
+        if ClassProperty::of(class_name, &rest).name.is_some() {
+            let owner = quoted(&path_text(document, parent));
+            return anyhow!(
+                "{typed} is no instance but a property of the {class_name}: `rbx bg {owner} {rest}` reads it, `rbx bs {owner} {rest}=VALUE` sets it"
+            );
+        }
         let mut answer = match parent == root {
             true => format!("{typed} is not in {service}"),
             false => format!(
@@ -707,23 +747,21 @@ impl<'a> Route<'a> {
     fn leads_to(
         &self,
         document: &SettingsBytecode,
-        root: usize,
         index: usize,
         any_case: bool,
     ) -> Option<(Start, Vec<Option<usize>>)> {
         let mut end = self.end();
         let mut at = index;
         let mut numbers = Vec::new();
-        while at != root {
-            let instance = &document.instances[at];
-            let (above, number) = self.above(end, &instance.name, any_case)?;
+        while let Some(parent) = document.instances[at].parent_index {
+            let (above, number) = self.above(end, &document.instances[at].name, any_case)?;
             numbers.push(number);
             end = above;
-            at = instance.parent_index?;
+            at = parent;
             if end == 0 {
                 numbers.reverse();
                 let start = match numbers.len() {
-                    _ if at == root => Start::BelowService,
+                    _ if document.instances[at].parent_index.is_none() => Start::BelowService,
                     1 => Start::Name,
                     _ => Start::Anywhere,
                 };
@@ -731,7 +769,7 @@ impl<'a> Route<'a> {
             }
         }
         numbers.reverse();
-        let (above, _) = self.above(end, &document.instances[root].name, any_case)?;
+        let (above, _) = self.above(end, &document.instances[at].name, any_case)?;
         let game = || self.above(above, "game", any_case);
         let whole = above == 0 || game().is_some_and(|(end, _)| end == 0);
         whole.then_some((Start::Service, numbers))
@@ -761,11 +799,8 @@ fn led_to(
 ) -> (Start, Vec<Numbered>) {
     let mut start = Start::Anywhere;
     let mut found = Vec::new();
-    let Some(root) = root(document) else {
-        return (start, found);
-    };
     for index in 0..document.instances.len() {
-        let Some((from, numbers)) = route.leads_to(document, root, index, any_case) else {
+        let Some((from, numbers)) = route.leads_to(document, index, any_case) else {
             continue;
         };
         let from = match shared {
@@ -856,12 +891,9 @@ fn numbered_as_said(
     if ordinals.is_empty() && found.iter().all(|(_, numbers)| plain(numbers)) {
         return indices;
     }
-    let service = super::query::document_root_service_name(document);
-    let paths = build_editor_instance_paths_for_indices(document, service, &indices);
+    let paths = StorePaths::default();
     let stands = |(index, numbers): &Numbered| {
-        let Some(path) = paths.get(index) else {
-            return false;
-        };
+        let path = paths.of(document, *index);
         let written = numbers.iter().map(|number| number.unwrap_or(1));
         path_ordinals_match(&path.path_ordinals, ordinals)
             && (plain(numbers)
@@ -917,20 +949,24 @@ fn declared_in(store: &Path, service: &str, path: &str) -> Option<String> {
     Some(format!("{file} under tree.{}", names.join(".")))
 }
 
-/// How far off a name is, whether it lies elsewhere than the path says and how
-/// deep it lies, for something near to what was typed.
-pub(crate) type Nearness = (usize, bool, usize);
+/// How far off a name is, whether it lies where the path says (0), below that
+/// (1) or elsewhere (2), and how deep, for something near to what was typed.
+pub(crate) type Nearness = (usize, usize, usize);
+
+/// An instance and every one it is in, up to the service.
+fn lineage(document: &SettingsBytecode, index: usize) -> impl Iterator<Item = usize> {
+    std::iter::successors(Some(index), |index| document.instances[*index].parent_index)
+}
 
 pub(crate) fn depth(document: &SettingsBytecode, index: usize) -> usize {
-    let above = |index: &usize| document.instances[*index].parent_index;
-    std::iter::successors(Some(index), above).count()
+    lineage(document, index).count()
 }
 
 /// The instance that a path naming none most likely means: the one it leads
 /// to when it may start anywhere, one with the last name of it, `Spawn[3]` for
 /// `Spawn3`, or the closest name, first among the children of `parent`, the
-/// last instance on the way. Elsewhere in the store a name is only close when
-/// no place was given for it.
+/// last instance on the way, then below it. Elsewhere in the store a name is
+/// only close when no place was given for it.
 fn closest(
     document: &SettingsBytecode,
     parent: usize,
@@ -940,7 +976,7 @@ fn closest(
     let anywhere = || anywhere(document, &Route::of(path), &[], Shared::Nearest).1;
     let meant = numbered_sibling(document, path).or_else(|| anywhere().first().copied());
     if let Some(index) = meant {
-        return Some(((0, false, depth(document, index)), index));
+        return Some(((0, 0, depth(document, index)), index));
     }
     let last = path.rsplit(SEPARATORS).next().unwrap_or(path);
     let wanted = [rest, last].map(|name| split_number(name).map_or(name, |(name, _)| name));
@@ -966,11 +1002,14 @@ fn closest(
     let all = document.instances.iter().enumerate();
     all.filter(|(_, instance)| instance.parent_index.is_some())
         .filter_map(|(index, instance)| {
-            let elsewhere = instance.parent_index != Some(parent);
             let name = instance.name.as_str();
             let distance = (*distances.entry(name).or_insert_with(|| distance(name)))?;
-            (distance < 2 || !elsewhere || !path.contains(SEPARATORS))
-                .then(|| ((distance, elsewhere, depth(document, index)), index))
+            let above = |index: &usize| document.instances[*index].parent_index;
+            let levels =
+                std::iter::successors(instance.parent_index, above).position(|at| at == parent);
+            let place = levels.map_or(2, |levels| levels.min(1));
+            (distance < 2 || place == 0 || !path.contains(SEPARATORS))
+                .then(|| ((distance, place, depth(document, index)), index))
         })
         .min()
 }
@@ -989,7 +1028,7 @@ pub(crate) fn nearest_service(path: &str) -> Option<(Nearness, &'static str)> {
     let services = DEFAULT_SYNC_SERVICES.iter();
     let distance = |service: &str| super::edit_distance(&head, &service.to_lowercase());
     let (distance, service) = services.map(|name| (distance(name), *name)).min()?;
-    (distance <= 2).then_some(((1 + distance, false, 0), service))
+    (distance <= 2).then_some(((1 + distance, 0, 0), service))
 }
 
 /// The instance a path ending in `Spawn3` means when nothing has that name
@@ -1062,8 +1101,8 @@ mod tests {
             ("8", "Rim", Some(6)),
             ("9", "Part[2]", Some(4)),
             ("10", "Rim", Some(7)),
-            ("11", "Depot", Some(0)),
-            ("12", "Rim", Some(11)),
+            ("11", "Nut", Some(4)),
+            ("12", "Nut", Some(8)),
         ]);
         let store = Path::new("ServerStorage.renium");
         let find = |target: Target<'_>| target.find(&document, store);
@@ -1109,11 +1148,11 @@ mod tests {
             ),
             (
                 "Cars.Tyers.Rim",
-                "ServerStorage.Cars has no Tyers.Rim; the closest is ServerStorage.Cars.Tyres",
+                "ServerStorage.Cars has no Tyers.Rim; the closest is ServerStorage.Cars.Tyres.Meshes/Tyre[2].Rim",
             ),
             (
-                "Rim",
-                "Rim names 3 instances: ServerStorage.Cars.Tyres.Meshes/Tyre[2].Rim, ",
+                "Nut",
+                "Nut names 2 instances: ServerStorage.Cars.Tyres.Nut, ",
             ),
             (
                 "Workspace.Cars",
@@ -1123,8 +1162,8 @@ mod tests {
             let error = find(Target::path(path)).unwrap_err().to_string();
             assert!(error.contains(told), "{path}: {error}");
         }
-        let read = Target::path("Rim").matches(&document, Shared::Nearest);
-        assert_eq!(read.unwrap(), [12]);
+        let read = Target::path("Nut").matches(&document, Shared::Nearest);
+        assert_eq!(read.unwrap(), [11]);
         for index in 1..document.instances.len() {
             let path = path_text(&document, index);
             assert_eq!(find(Target::path(&path)).unwrap(), index, "{path}");
@@ -1150,6 +1189,11 @@ mod tests {
                 &["Workspace.Map", "Workspace.Door"],
                 "Workspace",
                 &["Workspace.Map", "Workspace.Door"],
+            ),
+            (
+                &[r#"["Workspace","Map.v1"]"#, "Door"],
+                "Workspace",
+                &[r#"["Workspace","Map.v1"]"#, "Door"],
             ),
         ] {
             let typed = words.iter().map(|word| word.to_string());

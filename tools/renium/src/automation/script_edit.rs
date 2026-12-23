@@ -24,7 +24,7 @@ use crate::cloud::assets::named::{note_settled, script_faults};
 use crate::project::config::{self, LoadedProject};
 use crate::project::experience::project_path;
 use crate::project::package_links::refuse_read_only_copy;
-use crate::roblox::services::DEFAULT_SYNC_SERVICES;
+use crate::roblox::services::{DEFAULT_SYNC_SERVICES, without_game};
 use crate::system::files::write_utf8_file;
 
 /// Lines of the file printed with a refusal, across all of its places.
@@ -188,16 +188,10 @@ fn edit_request(mut args: ScriptEditArgs) -> Result<Request> {
                 target.file
             ),
             _ => {
-                let new = values.next();
-                if let Some(option) = new.as_deref().and_then(option_named) {
+                let Some(new) = values.next().filter(|new| option_named(new).is_none()) else {
                     bail!(
-                        "The OLD of {} before {option} has no NEW: values come in OLD NEW pairs, and an empty NEW (\"\") deletes OLD",
-                        target.file
-                    );
-                }
-                let Some(new) = new else {
-                    bail!(
-                        "The last OLD of {} has no NEW: values come in OLD NEW pairs{}",
+                        "Pair {} of {} has no NEW: values come in OLD NEW pairs, and an empty NEW (\"\") deletes OLD{}",
+                        target.pairs.len() + 1,
                         target.file,
                         option_hint(&value)
                     );
@@ -1167,8 +1161,14 @@ fn new_script_path(loaded: &LoadedProject, requested: &str) -> Result<PathBuf> {
     let root = loaded.root.as_path();
     let given = PathBuf::from(requested);
     if !has_script_extension(&given) {
+        let file = without_game(requested).replace('.', "/");
+        let service = file.split('/').next().unwrap_or_default();
+        let folder = match DEFAULT_SYNC_SERVICES.contains(&service) {
+            true => format!("{}/", loaded.project.source_root.display()),
+            false => String::new(),
+        };
         bail!(
-            "--new takes a script file path such as src/ServerScriptService/Name.server.luau, not {requested}"
+            "--new takes the path of a script file, whose ending says its class: {folder}{file}.luau for a ModuleScript, {folder}{file}.server.luau for a Script"
         );
     }
     if given
@@ -1733,11 +1733,8 @@ mod tests {
         for option in ["--no-push", "--place=Other", "--output-mode", "-f"] {
             let ran = project.text(&["src/A.luau", "local a = 1", option, "return a", "return 1"]);
             let error = ran.error.unwrap_or_default();
-            let told = format!(
-                "The OLD of src/A.luau before {} has no NEW",
-                option.split('=').next().unwrap()
-            );
-            assert!(error.starts_with(&told), "{option}: {error}");
+            let told = "Pair 1 of src/A.luau has no NEW";
+            assert!(error.starts_with(told), "{option}: {error}");
             assert_eq!(project.read("A.luau"), A);
         }
     }

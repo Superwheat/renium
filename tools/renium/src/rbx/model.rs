@@ -23,7 +23,9 @@ use crate::bytecode::edit::{
     path_ordinals_from_value, path_segments_from_value, unique_editor_child_name,
 };
 use crate::bytecode::explorer::explorer_daemon_services;
-use crate::bytecode::target::{Route, Target, find_parent, path_texts, place_store_target};
+use crate::bytecode::target::{
+    Route, Target, find_parent, path_texts, place_store_parent, place_store_target,
+};
 use crate::bytecode::{
     FolderSpellings, SourcePathsBefore, bytecode_input_looks_like_settings_file,
     collect_source_path_updates, lock_or_create_service_store, resolve_bytecode_cli_settings_file,
@@ -43,7 +45,8 @@ use crate::project::package_links::local_project_package_paths;
 use crate::rbx::decode::rbx_instance_to_settings_records;
 use crate::rbx::encode::{
     BytecodeRbxBuildOptions, BytecodeRbxEncoder, OutsideReference, collect_rbx_subtree_preorder,
-    rbx_model_top_level_refs, rbx_property_descriptor, settings_root_indices,
+    name_outside_references, rbx_model_top_level_refs, rbx_property_descriptor,
+    settings_root_indices,
 };
 use crate::roblox::services::DEFAULT_SYNC_SERVICES;
 use crate::settings::bytecode::{
@@ -1424,6 +1427,7 @@ fn write_model(
         .by_index
         .get(&root_index)
         .ok_or_else(|| anyhow::anyhow!("Export root referent missing"))?;
+    name_outside_references(&document, outside.iter_mut());
     let left_empty = settle_outside_references(&mut dom, outside);
     format.write(output, &dom, &[root_ref])?;
     Ok((subtree.len(), left_empty))
@@ -2684,6 +2688,8 @@ pub(crate) fn prepare_rbx_place<'a>(
         for (rank, &index) in subtree.iter().enumerate() {
             order[index] = rank;
         }
+        let outside = service_chunks.iter_mut().flat_map(|chunk| &mut chunk.outside_references);
+        name_outside_references(&document, outside);
         // Encoders and their borrowed metadata have ended. Only the converted
         // rows and the owned reference index are needed for DOM assembly.
         document.release();
@@ -3275,7 +3281,7 @@ pub(crate) fn coerce_numeric_property_widths(dom: &mut RbxWeakDom) {
 
 pub(crate) fn bytecode_import_model(mut args: BytecodeImportModelArgs) -> Result<()> {
     let service = Some(args.service.as_str());
-    place_store_target(&mut args.input, service, &mut args.parent.parent)?;
+    place_store_parent(&mut args.input, service, &mut args.parent)?;
     let (settings_file, service_hint) = resolve_bytecode_cli_settings_file(
         args.input.settings_file.as_deref(),
         args.input.service_or_file.as_deref(),

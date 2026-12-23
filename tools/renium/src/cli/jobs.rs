@@ -7,7 +7,7 @@ use crate::bytecode::edit_distance;
 
 /// A command line and the words that ask for it, beside its names.
 const JOBS: &[(&str, &str)] = &[
-    ("rev", "undo rollback revert restore history"),
+    ("rev", "undo redo rollback revert restore history"),
     ("sx", "close quit exit x"),
     ("sx --save", "save"),
     ("play -x", "stop end x game"),
@@ -29,7 +29,7 @@ const JOBS: &[(&str, &str)] = &[
         "unused unreferenced unrequired dead orphans",
     ),
     ("se", "replace substitute edit patch text e"),
-    ("se --new", "write new create"),
+    ("se --new", "write new create touch"),
     ("iu", "upload"),
     ("co", "logs log console output errors warnings"),
     ("tr", "ls list hierarchy"),
@@ -40,9 +40,9 @@ const JOBS: &[(&str, &str)] = &[
     ),
     ("sc --preview", "preview"),
     ("l", "run ex exec eval e"),
-    ("lon", "sync live"),
-    ("ps", "sync"),
-    ("pl", "sync"),
+    ("lon", "sync live conflict"),
+    ("ps", "sync conflict"),
+    ("pl", "sync conflict"),
     ("br", "delete destroy remove"),
     ("rm", "delete destroy remove"),
     ("bs", "set property attribute color"),
@@ -50,8 +50,12 @@ const JOBS: &[(&str, &str)] = &[
         "bs --where",
         "many every each once bulk property attribute color",
     ),
+    (
+        "bs -p Position.Y+=2",
+        "shift offset raise lower nudge height",
+    ),
     ("bg", "property attribute"),
-    ("ba", "new insert add"),
+    ("ba", "new insert add mkdir"),
     ("ba --batch", "html css figma convert import ui"),
     ("cp", "duplicate copy"),
     ("mv", "reparent"),
@@ -59,9 +63,10 @@ const JOBS: &[(&str, &str)] = &[
     ("cmp", "diff compare changed difference"),
     ("ck", "lint syntax"),
     ("inp", "click tap press button drag key keyboard mouse"),
-    ("go", "walk jump"),
-    ("dev", "phone tablet mobile"),
-    ("perf", "profile memory lag laggy slow"),
+    ("go", "walk jump point"),
+    ("do", "check kept again"),
+    ("dev", "phone tablet mobile device switch"),
+    ("perf", "profile memory leak lag laggy slow frame rate fps"),
     ("publish", "deploy release"),
     ("as", "toolbox marketplace"),
     ("gm", "generate"),
@@ -80,7 +85,7 @@ const JOBS: &[(&str, &str)] = &[
 ];
 
 /// Words that say nothing about the job.
-const PLAIN: &str = "a an the all my of in into to from for on at with and or how do does can i \
+const PLAIN: &str = "something a an the all my of in into to from for on at with and or how do does can i \
     is as it by that this what which where who why when take make get show go use studio place game \
     file files code script scripts source instance instances part parts object objects change \
     changes changing image images";
@@ -88,7 +93,7 @@ const PLAIN: &str = "a an the all my of in into to from for on at with and or ho
 /// Words for a job that Roblox's documentation has pages on as well.
 const SHARED: &str = "start end run history property attribute click tap press button drag key \
     keyboard mouse walk jump phone tablet mobile memory lag profile marketplace share settings \
-    new create import export players color text";
+    new create import export players color text point";
 
 /// The most commands a misspelled name or a job is answered with.
 const SHOWN: usize = 4;
@@ -111,7 +116,8 @@ fn holds(text: &str, word: &str) -> bool {
 
 /// The command lines that say most of the job in `text`, and whether that
 /// answers it: a word they leave open, or one that Roblox's documentation has
-/// pages on as well, does not. A name of an API is no job.
+/// pages on as well, does not, unless a short command's own name stands beside
+/// it. A name of an API is no job.
 pub(crate) fn asked(root: &Command, text: &str) -> (Vec<String>, bool) {
     let api = |word: &str| {
         let inner = word.trim_matches(|letter: char| !letter.is_ascii_alphanumeric());
@@ -126,14 +132,18 @@ pub(crate) fn asked(root: &Command, text: &str) -> (Vec<String>, bool) {
     let all = words(&text).collect::<Vec<_>>();
     let plain = words(PLAIN).collect::<Vec<_>>();
     let job = all.iter().copied().filter(|word| !plain.contains(word));
-    let job = job.collect::<Vec<_>>();
+    let mut job = job.collect::<Vec<_>>();
+    if job.is_empty() && all.len() == 1 {
+        job.clone_from(&all);
+    }
     let others = root
         .get_subcommands()
         .filter(|command| !command.is_hide_set())
         .map(Command::get_name)
         .filter(|name| JOBS.iter().all(|(line, _)| line != name));
     let lines = JOBS.iter().copied().chain(others.map(|name| (name, "")));
-    let (mut best, mut found, mut ours) = ((1, 0, 0), Vec::new(), false);
+    let (mut best, mut found) = ((1, 0, 0), Vec::new());
+    let (mut ours, mut named) = (false, false);
     for (line, asks) in lines {
         let name = line.split(" -").next().unwrap_or(line);
         let command = root.find_subcommand(name);
@@ -157,23 +167,24 @@ pub(crate) fn asked(root: &Command, text: &str) -> (Vec<String>, bool) {
             continue;
         }
         if rank > best {
-            (best, ours) = (rank, false);
+            (best, ours, named) = (rank, false, false);
             found.clear();
         }
         if rank.1 > 0 || job.len() > 1 && name == line && count(&job, &part) > 0 {
             found.push(line.to_string());
         }
-        ours |= job.iter().any(|word| {
-            holds(asks, word) && !holds(SHARED, word) || *word == line && word.len() <= 3
-        });
+        named |= job.iter().any(|word| *word == line && word.len() <= 3);
+        ours |= job
+            .iter()
+            .any(|word| holds(asks, word) && !holds(SHARED, word));
     }
     let whole = best.0 == job.len();
-    let mostly = ours && best.0 * 2 >= job.len();
+    let mostly = (ours || named) && best.0 * 2 >= job.len();
     if !(whole || mostly) {
         found.clear();
     }
     found.truncate(SHOWN);
-    let ours = ours && whole && !found.is_empty();
+    let ours = (ours && whole || named) && !found.is_empty();
     (found, ours)
 }
 

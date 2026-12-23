@@ -12,10 +12,12 @@ use crate::bytecode::answer::{Refusals, listed_paths};
 use crate::bytecode::assign::{Assigned, assign, is_assignment};
 use crate::bytecode::missing::add_missing_parents;
 use crate::bytecode::query::parse_property_assignments;
-use crate::bytecode::references::{ReferencedStores, Unresolved};
+use crate::bytecode::references::{Holder, ReferencedStores, Unresolved, WrittenReferences};
 use crate::bytecode::search::unknown_class;
 use crate::bytecode::store_index::StoreIndex;
-use crate::bytecode::target::{Target, find_parent, place_store_target, place_store_words};
+use crate::bytecode::target::{
+    Target, find_parent, place_store_parent, place_store_target, place_store_words,
+};
 use crate::bytecode::value_text::rounded_degrees;
 use crate::bytecode::{
     FolderSpellings, SettingsFileLock, SourcePathsBefore, collect_source_path_updates,
@@ -33,6 +35,7 @@ use crate::editor::paths::{
     build_editor_instance_paths_for_indices, build_editor_source_paths_by_index,
     name_without_file_ending, script_file_names,
 };
+use crate::editor::review::plugin_cannot_write_property;
 use crate::editor::sync::is_lua_source_class;
 use crate::editor::types::EditorInstancePath;
 use crate::project::package_links::{
@@ -77,14 +80,14 @@ fn ensure_creatable_class(class_name: &str) -> Result<()> {
 }
 
 /// The values `rbx bs` would leave on a new instance of the class that is
-/// given these. A value or a name the class does not take is left out and told
-/// in `refused`.
+/// given these, without a script's source. A value or a name the class does
+/// not take is left out and told in `refused`.
 fn assign_to_new_instance(
     class_name: &str,
     properties: Map<String, Value>,
     attributes: Map<String, Value>,
     refused: &mut Vec<anyhow::Error>,
-) -> Result<(Map<String, Value>, Map<String, Value>)> {
+) -> Result<NewInstanceValues> {
     let class = class_name.to_string();
     let parent = SettingsBytecodeInstance::new(String::new(), String::new(), String::new(), None);
     let instance = SettingsBytecodeInstance::new(String::new(), class.clone(), class, Some(0));
@@ -104,6 +107,7 @@ fn assign_to_new_instance(
     let given = (properties.into_iter())
         .map(|given| (given, PropertyScope::Auto))
         .chain((attributes.into_iter()).map(|given| (given, PropertyScope::Attribute)));
+    let mut attribute_types = Map::new();
     for ((name, value), scope) in given {
         match assign(&mut document, &[1], &name, value, scope) {
             Ok(Assigned::Moved { .. }) => {}
@@ -111,13 +115,22 @@ fn assign_to_new_instance(
                 stored,
                 value,
                 scope,
+                guessed,
                 ..
-            }) => instance_api::set_instance_property(&mut document, 1, &stored, value, scope)?,
+            }) => {
+                attribute_types.extend(guessed.map(|kind| (stored.clone(), json!(kind))));
+                instance_api::set_instance_property(&mut document, 1, &stored, value, scope)?;
+            }
             Err(error) => refused.push(error),
         }
     }
     let instance = document.instances.remove(1);
-    Ok((instance.properties, instance.attributes))
+    Ok(NewInstanceValues {
+        properties: instance.properties,
+        attributes: instance.attributes,
+        attribute_types,
+        given_source: None,
+    })
 }
 
 /// The CFrame property that saves the part of it `name` names, which Studio
@@ -194,9 +207,18 @@ pub(crate) fn cframe_with_part(
     Ok(json!({ "_type": "CFrame", "components": components }))
 }
 
-/// Whether `name` is a place, as a BasePart has it.
+/// Whether `name` is a place, as a BasePart or a Model has it.
 pub(crate) fn names_place(name: &str) -> bool {
-    ["CFrame", "Position", "Orientation", "Rotation"]
+    is_whole_place(name)
+        || ["Position", "Orientation", "Rotation"]
+            .iter()
+            .any(|place| place.eq_ignore_ascii_case(name))
+}
+
+/// Whether `name` is the position and the orientation of a place in one:
+/// Studio shows the pivot of a Model as its Origin.
+pub(crate) fn is_whole_place(name: &str) -> bool {
+    ["CFrame", "Origin"]
         .iter()
         .any(|place| place.eq_ignore_ascii_case(name))
 }
@@ -233,9 +255,8 @@ pub(crate) fn container_place(
     let mut parts = Vec::new();
     for &row in rows {
         let instance = &document.instances[row];
-        if rbx_reflection_class_is_a(database, &instance.class_name, "BasePart")
-            && let Some(cframe) = instance_link_cframe(instance)?
-        {
+        if rbx_reflection_class_is_a(database, &instance.class_name, "BasePart") {
+            let cframe = instance_link_cframe(instance)?.unwrap_or(LinkCFrame::IDENTITY);
             parts.push((row, cframe));
         }
     }
@@ -316,6 +337,7 @@ pub(crate) fn show_container_places(
             let value = part_of_value(&place.pivot, name);
             properties.extend(value.map(|value| (name.to_string(), value)));
         }
+        properties.insert("Origin".to_string(), place.pivot.clone());
         properties.insert("CFrame".to_string(), place.pivot);
     }
     Ok(())
@@ -338,7 +360,7 @@ fn middle_of(document: &SettingsBytecode, parts: &[(usize, LinkCFrame)]) -> Link
     }
     LinkCFrame {
         position: [0, 1, 2].map(|axis| (low[axis] + high[axis]) / 2.0),
-        rotation: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+        ..LinkCFrame::IDENTITY
     }
 }
 
@@ -436,7 +458,7 @@ pub(crate) fn bytecode_add_instance(mut args: BytecodeAddInstanceArgs) -> Result
     let assigned = (args.parent.parent).take_if(|word| is_assignment(word));
     args.properties.extend(assigned);
     let service = args.service_hint.as_deref();
-    place_store_target(&mut args.input, service, &mut args.parent.parent)?;
+    place_store_parent(&mut args.input, service, &mut args.parent)?;
     if let Some(batch) = args.batch.as_deref() {
         if args.parent.parent.is_some() {
             bail!("--batch takes the service alone; put the rest of the path in each op");
@@ -582,7 +604,25 @@ pub(crate) fn push_stored_instance_reading(
         }
         result["studio"] = studio;
     }
+    note_unread(result, &document.instances[index].class_name, properties);
     Ok(())
+}
+
+/// Names under `unverified` the pushed properties that no plugin can read,
+/// where the push wrote none: nothing says that Studio has their values.
+pub(crate) fn note_unread(result: &mut Value, class_name: &str, properties: &[String]) {
+    if result["push"].get("savedFieldsApplied").is_some() {
+        return;
+    }
+    let Ok(database) = rbx_reflection_database::get() else {
+        return;
+    };
+    let unread = (properties.iter())
+        .filter(|name| plugin_cannot_write_property(database, class_name, name))
+        .collect::<Vec<_>>();
+    if !unread.is_empty() {
+        result["unverified"] = json!(unread);
+    }
 }
 
 /// Studio has the other files an edit changed once its renames and moves are
@@ -1114,6 +1154,8 @@ pub(super) fn store_index_at_segments<'a>(
 pub(crate) struct NewInstanceValues {
     pub(crate) properties: Map<String, Value>,
     pub(crate) attributes: Map<String, Value>,
+    /// The types of the attributes whose text could mean another.
+    pub(crate) attribute_types: Map<String, Value>,
     pub(crate) given_source: Option<String>,
 }
 
@@ -1132,28 +1174,16 @@ pub(crate) fn prepare_new_instance_values(
         bail!("PackageLink instances can only be created by Roblox package workflows");
     }
     ensure_creatable_class(class_name)?;
-    let (mut properties, attributes) =
-        assign_to_new_instance(class_name, properties, attributes, refused)?;
-    let given_source = if is_lua_source_class(class_name) {
-        match properties.get("Source") {
-            Some(Value::String(source)) => Some(source.clone()),
+    let mut values = assign_to_new_instance(class_name, properties, attributes, refused)?;
+    if is_lua_source_class(class_name) {
+        let marker = Value::String(EXTERNAL_SOURCE_MARKER.to_string());
+        values.given_source = match values.properties.insert("Source".to_string(), marker) {
+            Some(Value::String(source)) => Some(source),
             Some(_) => bail!("Source must be a string"),
             None => None,
-        }
-    } else {
-        None
-    };
-    if is_lua_source_class(class_name) {
-        properties.insert(
-            "Source".to_string(),
-            Value::String(EXTERNAL_SOURCE_MARKER.to_string()),
-        );
+        };
     }
-    Ok(NewInstanceValues {
-        properties,
-        attributes,
-        given_source,
-    })
+    Ok(values)
 }
 
 fn add_store_instance(_lock: SettingsFileLock, request: StoreInstanceRequest) -> Result<Value> {
@@ -1206,17 +1236,13 @@ fn add_store_instance(_lock: SettingsFileLock, request: StoreInstanceRequest) ->
     let NewInstanceValues {
         mut properties,
         attributes,
+        attribute_types,
         given_source,
     } = prepare_new_instance_values(&class_name, properties, attributes, &mut refused)?;
-    let mut referenced = ReferencedStores::default();
-    let mut to_itself = Vec::new();
-    for (name, value) in properties.iter_mut() {
-        match referenced.qualify(value, &settings_file, &document) {
-            Ok(None) => {}
-            Ok(Some(_)) => to_itself.push(name.clone()),
-            Err(error) => refused.push(error),
-        }
-    }
+    let references = (properties.iter())
+        .filter(|(_, value)| !WrittenReferences::of(value).is_empty())
+        .map(|(name, _)| name.clone())
+        .collect::<Vec<_>>();
     let standing = match (&settings_id, parent_index) {
         (None, Some(parent)) => {
             taken_in_script(&settings_file, &document, parent, &name, &class_name)?
@@ -1246,16 +1272,16 @@ fn add_store_instance(_lock: SettingsFileLock, request: StoreInstanceRequest) ->
             },
         )?
     };
-    // A path that named nothing may name the new instance itself.
-    for name in to_itself {
-        let Some(mut value) = document.instances[added.index]
-            .properties
-            .get(&name)
-            .cloned()
-        else {
-            continue;
+    // With the instance in place, a path may also start at it or lead to it.
+    let mut referenced = ReferencedStores::default();
+    for name in references {
+        let holder = Holder {
+            row: added.index,
+            property: &name,
+            early: false,
         };
-        let qualified = referenced.qualify(&mut value, &settings_file, &document);
+        let mut value = document.instances[added.index].properties[&name].clone();
+        let qualified = referenced.qualify(&mut value, (&settings_file, &document), holder);
         refused.extend(qualified.and_then(Unresolved::check).err());
         document.instances[added.index]
             .properties
@@ -1311,12 +1337,14 @@ fn add_store_instance(_lock: SettingsFileLock, request: StoreInstanceRequest) ->
         "pathOrdinals": path.as_ref().map(|path| &path.path_ordinals),
         "changedPaths": changed_paths,
         "sourceWrites": source_writes,
-        "adoptedSource": adopted_source,
     });
-    crate::app::output::drop_empty(
-        &mut result,
-        &["createdFolders", "sourceWrites", "adoptedSource"],
-    );
+    if let Some(adopted) = adopted_source {
+        result["adoptedSource"] = json!(adopted);
+    }
+    crate::app::output::drop_empty(&mut result, &["createdFolders", "sourceWrites"]);
+    if !attribute_types.is_empty() {
+        result["attributeTypes"] = Value::Object(attribute_types);
+    }
     note_settled(&mut result, told);
     rayon::spawn(move || drop((document, stored, sources_before)));
     Ok(result)
@@ -2391,7 +2419,7 @@ pub(crate) fn bytecode_remove_instance(mut args: BytecodeRemoveInstanceArgs) -> 
     );
     let mut targets = more_targets
         .iter()
-        .map(|path| Target::path(path))
+        .map(|target| Target::id(target))
         .collect::<Vec<_>>();
     let selected = Target::of(&args.selector)?;
     if selected.is_given() && !targets.is_empty() {

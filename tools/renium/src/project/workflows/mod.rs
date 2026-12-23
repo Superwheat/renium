@@ -29,7 +29,7 @@ use crate::project::storage::service_directories;
 use crate::rbx::model::{ProjectPlace, RbxPlaceFormat};
 use crate::system::files::{
     absolutize_for_daemon as absolute_path, atomic_write_file, exact_path_key as path_text,
-    place_file_path, write_bytes_if_changed,
+    path_word, place_file_path, write_bytes_if_changed,
 };
 
 mod build_watch;
@@ -37,6 +37,8 @@ mod place_facts;
 mod recovery;
 pub(crate) use place_facts::{keep_place_facts, last_place_name};
 pub(crate) use recovery::set_aside_recovery_files;
+#[cfg(target_os = "linux")]
+pub(crate) mod vinegar;
 #[cfg(windows)]
 pub(crate) mod windows_launch;
 
@@ -80,21 +82,30 @@ pub enum InitFeature {
 
 #[derive(Clone, Args)]
 pub struct BuildArgs {
-    #[arg(short, long, value_name = "PATH")]
+    #[arg(
+        help = "File to write: .rbxl or .rbxlx for the place, .rbxm or .rbxmx for one instance (default: build/NAME)",
+        short,
+        long,
+        value_name = "PATH"
+    )]
     pub output: Option<PathBuf>,
-    #[arg(long)]
+    #[arg(help = "Project file to build instead of the nearest one", long)]
     pub project: Option<PathBuf>,
-    #[arg(long)]
+    #[arg(help = "Build again after every change of the files", long)]
     pub watch: bool,
-    #[arg(long)]
+    #[arg(help = "Also write sourcemap.json", long)]
     pub sourcemap: bool,
-    #[arg(long)]
+    #[arg(help = "Build a Studio plugin, a model file", long)]
     pub plugin: bool,
-    #[arg(long, value_name = "SERVICE.INSTANCE")]
+    #[arg(
+        help = "The instance a model file is built of (default: buildTarget of the project)",
+        long,
+        value_name = "SERVICE.INSTANCE"
+    )]
     pub target: Option<String>,
-    #[arg(long, value_enum, default_value_t = ToolPolicy::Auto)]
+    #[arg(help = "Install the packages of wally.toml first", long, value_enum, default_value_t = ToolPolicy::Auto)]
     pub wally: ToolPolicy,
-    #[arg(long = "ts", value_enum, default_value_t = ToolPolicy::Auto)]
+    #[arg(help = "Run the roblox-ts compiler first", long = "ts", value_enum, default_value_t = ToolPolicy::Auto)]
     pub typescript: ToolPolicy,
 }
 
@@ -124,7 +135,7 @@ pub struct DoctorArgs {
 #[derive(Args)]
 pub struct DocsArgs {
     #[arg(
-        help = "Renium guide (sync, playtest, runtime, data, ...) or README heading; a Roblox class, member, enum or datatype (Humanoid.MoveTo); words for a job (undo a change, take a screenshot), or words to find in Roblox's creator guides (data stores retry; `roblox WORDS` for those alone); none prints the README"
+        help = "Renium guide (sync, playtest, runtime, data, ...) or README heading; a Roblox class, member, enum or datatype (Humanoid.MoveTo); words for a job (undo a change, take a screenshot), or words to find in Roblox's creator guides (data stores retry; `roblox WORDS` for those alone); without one the guides are listed, `readme` prints the README"
     )]
     pub topic: Vec<String>,
     #[arg(
@@ -450,11 +461,25 @@ fn validate_init_output_types(files: &[(PathBuf, Vec<u8>)], source_directory: &P
 }
 
 fn format_init_plan(action: &str, plan: &InitPlan, completed: bool) -> String {
-    let (create, update, keep, directories) = if completed {
-        ("created", "updated", "kept", "created directories")
+    let (create, update) = if completed {
+        ("created", "updated")
     } else {
-        ("create", "update", "keep", "create directories")
+        ("create", "update")
     };
+    let directories = plan.directories.iter().map(|path| format!("{path}/"));
+    let created = plan.create.iter().cloned().chain(directories);
+    let mut parts = vec![
+        (create, created.collect::<Vec<_>>()),
+        (update, plan.update.clone()),
+    ];
+    parts.retain(|(_, paths)| !paths.is_empty());
+    if parts.is_empty() {
+        parts.push(("kept", plan.keep.clone()));
+    }
+    let parts = parts
+        .iter()
+        .map(|(verb, paths)| format!("{verb} {}", format_init_paths(paths)));
+    let parts = parts.collect::<Vec<_>>().join("; ");
     let converted = plan.converted.as_deref().map_or(String::new(), |name| {
         format!(
             ", converted {name}{}",
@@ -466,17 +491,22 @@ fn format_init_plan(action: &str, plan: &InitPlan, completed: bool) -> String {
         .as_deref()
         .map_or(String::new(), |warning| format!("\n{warning}"));
     format!(
-        "{action} {}: {create} {}, {update} {}, {keep} {}, {directories} {}{converted}{warning}",
+        "{action} {}: {parts}{converted}{warning}",
         plan.root.display(),
-        format_init_paths(&plan.create),
-        format_init_paths(&plan.update),
-        format_init_paths(&plan.keep),
-        format_init_paths(&plan.directories),
     )
 }
 
+/// The paths of a plan, with the agent guides as their folder.
 fn format_init_paths(paths: &[String]) -> String {
-    format!("{} [{}]", paths.len(), paths.join(", "))
+    let guides = |path: &&String| path.starts_with("RENIUM/");
+    let mut shown = (paths.iter())
+        .filter(|path| !guides(path))
+        .cloned()
+        .collect::<Vec<_>>();
+    if paths.iter().any(|path| guides(&path)) {
+        shown.push("RENIUM/".to_string());
+    }
+    shown.join(", ")
 }
 
 fn project_package_manager(root: &Path) -> Result<PathBuf> {
@@ -539,10 +569,14 @@ fn create_directories_tracked(path: &Path, created: &mut Vec<PathBuf>) -> Result
     Ok(())
 }
 
-pub fn run_build(args: BuildArgs, global_project: Option<&Path>) -> Result<()> {
+pub fn run_build(mut args: BuildArgs, global_project: Option<&Path>) -> Result<()> {
     crate::app::timing::set_quiet_timings(true);
     crate::set_global_stream_output(args.watch);
     let mut loaded = config::load_project(args.project.as_deref().or(global_project), None)?;
+    if let Some(target) = &mut args.target {
+        let project = ProjectSourceArgs::at(&loaded.root);
+        crate::bytecode::place_names(&project, std::slice::from_mut(target), false)?;
+    }
     let output = args.output.clone().unwrap_or_else(|| {
         let name = loaded
             .project
@@ -661,7 +695,7 @@ pub(crate) fn doctor_result(
             } else if project_marker_exists {
                 "Fix the existing project file, then run `rbx doctor` again".to_string()
             } else {
-                format!("Run `rbx init {}` or pass --project", root.display())
+                format!("Run `rbx init {}` or pass --project", path_word(root))
             }),
         }),
     }
@@ -868,7 +902,10 @@ fn project_marker_exists_from(start: &Path) -> bool {
 }
 
 pub fn run_docs(args: DocsArgs) -> Result<()> {
-    let topic = args.topic.join(" ");
+    let mut topic = args.topic.join(" ");
+    if topic.is_empty() && args.serve {
+        topic = "readme".into();
+    }
     let text = docs_topic(&topic, |topic| {
         crate::cloud::docs::lookup(topic, &crate::cloud::docs::library()?)
     })?;
@@ -1247,7 +1284,6 @@ fn running_published_studio(game_id: i64, place_id: i64) -> Option<Value> {
     if let Some(open) = connected_published_studio(clients, game_id, place_id) {
         return Some(open);
     }
-    #[cfg(any(windows, target_os = "macos"))]
     if let Some(starting) = starting_published_studio(game_id, place_id, clients) {
         return Some(starting);
     }
@@ -1322,42 +1358,39 @@ mod studio_place_tests {
             open_place(&place("123", None), None, true, true, &outside).unwrap(),
         ];
         let opened = open_place(&place("10:123", None), None, false, false, &outside).unwrap();
-        #[cfg(any(windows, target_os = "macos"))]
-        {
-            TEST_EDIT_WINDOWS.set(Some(|| {
-                let now = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap()
-                    .as_secs();
-                let line =
-                    |place: i64| format!("RobloxStudioBeta.exe --placeId {place} --universeId 10");
-                let file = std::env::temp_dir().join("My Place.rbxl");
-                let by_file = format!("RobloxStudioBeta.exe \"{}\"", file.display());
-                vec![
-                    (3, line(555), Some(now)),
-                    (77, line(556), Some(now)),
-                    (78, by_file, Some(now)),
-                ]
-            }));
-            let starting = [555, 556].map(|place| running_published_studio(10, place));
-            let on_file = StudioReopenTarget {
-                file: Some(std::env::temp_dir().join("My Place.rbxl")),
-                game_id: None,
-                place_id: None,
-            };
-            assert_eq!(place_windows(&on_file, &[]), (vec![78], vec![3, 77]));
-            TEST_EDIT_WINDOWS.set(None);
-            assert_eq!(
-                starting,
-                [
-                    None,
-                    Some(
-                        json!({ "ok": true, "alreadyOpen": true, "pid": 77, "gameId": 10, "placeId": 556 })
-                    ),
-                ],
-                "a window the daemon shows connected with another place has moved on"
-            );
-        }
+        TEST_EDIT_WINDOWS.set(Some(|| {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs();
+            let line =
+                |place: i64| format!("RobloxStudioBeta.exe --placeId {place} --universeId 10");
+            let file = std::env::temp_dir().join("My Place.rbxl");
+            let by_file = format!("RobloxStudioBeta.exe \"{}\"", file.display());
+            vec![
+                (3, line(555), Some(now)),
+                (77, line(556), Some(now)),
+                (78, by_file, Some(now)),
+            ]
+        }));
+        let starting = [555, 556].map(|place| running_published_studio(10, place));
+        let on_file = StudioReopenTarget {
+            file: Some(std::env::temp_dir().join("My Place.rbxl")),
+            game_id: None,
+            place_id: None,
+        };
+        assert_eq!(place_windows(&on_file, &[]), (vec![78], vec![3, 77]));
+        TEST_EDIT_WINDOWS.set(None);
+        assert_eq!(
+            starting,
+            [
+                None,
+                Some(
+                    json!({ "ok": true, "alreadyOpen": true, "pid": 77, "gameId": 10, "placeId": 556 })
+                ),
+            ],
+            "a window the daemon shows connected with another place has moved on"
+        );
         crate::daemon::TEST_DAEMON.set(Some(|_, _| Value::Null));
         let project = outside.join("main");
         std::fs::create_dir_all(project.join("src")).unwrap();
@@ -1476,7 +1509,6 @@ fn launch_studio_inner(
     let executable = studio_executable()?;
     let file = resolve_studio_file(file, project, true)?
         .context("No Studio file exists and one could not be built")?;
-    #[cfg(any(windows, target_os = "macos"))]
     if let Some(pid) = studio_pid_with_file_open(&file) {
         return Ok(json!({
             "ok": true,
@@ -1738,7 +1770,6 @@ fn remember_launched_place(project: Option<&Path>, result: &Value) {
 
 /// The Studio process that already has this place file open, so a repeated
 /// `so` reuses it instead of opening a second window on the same file.
-#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn studio_pid_with_file_open(file: &Path) -> Option<u32> {
     let target = StudioReopenTarget {
         file: Some(file.to_path_buf()),
@@ -1775,14 +1806,13 @@ pub fn launch_published_studio(game_id: i64, place_id: i64) -> Result<Value> {
 
 /// A Studio Edit window: its pid, its command line and, when that names a
 /// place, its start in Unix seconds.
-#[cfg(any(windows, target_os = "macos"))]
 type EditWindow = (u32, String, Option<u64>);
 
 /// A test's stand-in for the Studio Edit windows.
-#[cfg(all(test, any(windows, target_os = "macos")))]
+#[cfg(test)]
 type EditWindows = fn() -> Vec<EditWindow>;
 
-#[cfg(all(test, any(windows, target_os = "macos")))]
+#[cfg(test)]
 thread_local! {
     /// The Edit-window stand-in of this test thread.
     pub(crate) static TEST_EDIT_WINDOWS: std::cell::Cell<Option<EditWindows>> =
@@ -1791,11 +1821,9 @@ thread_local! {
 
 /// How long after its start a Studio counts as opening the place its command
 /// line names: the time before its plugin connects.
-#[cfg(any(windows, target_os = "macos"))]
 const STARTING_STUDIO_SECONDS: u64 = 120;
 
 /// The place a Studio Edit window shows, or the one it is still starting on.
-#[cfg(any(windows, target_os = "macos"))]
 fn window_place((pid, line, started): &EditWindow) -> Option<StudioReopenTarget> {
     if let Some(file) = crate::editor::review::local_place_path_for_pid(*pid) {
         return Some(StudioReopenTarget {
@@ -1817,7 +1845,6 @@ fn window_place((pid, line, started): &EditWindow) -> Option<StudioReopenTarget>
 /// window that does not tell its place; one whose title names no place file is
 /// on another place than a file. A window `clients` shows connected with
 /// another published place has moved on from the one it started on.
-#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn place_windows(
     target: &StudioReopenTarget,
     clients: &[Value],
@@ -1854,17 +1881,8 @@ pub(crate) fn place_windows(
     (pids(on), pids(elsewhere))
 }
 
-#[cfg(not(any(windows, target_os = "macos")))]
-pub(crate) fn place_windows(
-    _target: &StudioReopenTarget,
-    _clients: &[Value],
-) -> (Vec<u32>, Vec<u32>) {
-    (Vec::new(), Vec::new())
-}
-
 /// The Studio Edit window still starting on this published place, so a second
 /// open reuses it as a file open reuses a window by its file.
-#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn starting_published_studio(
     game_id: i64,
     place_id: i64,
@@ -1885,7 +1903,6 @@ pub(crate) fn starting_published_studio(
     }))
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 fn edit_windows() -> Vec<EditWindow> {
     crate::studio::automation::test_processes::edit_window_command_lines()
         .into_iter()
@@ -1899,7 +1916,6 @@ fn edit_windows() -> Vec<EditWindow> {
 
 /// The place a Studio command line opens: a place file, or the published
 /// place of `--universeId` and `--placeId`.
-#[cfg(any(windows, target_os = "macos"))]
 fn launched_place(command_line: &str) -> Option<StudioReopenTarget> {
     let mut quoted = false;
     let mut tokens = command_line
@@ -2099,23 +2115,8 @@ pub(crate) fn spawn_studio(
             bundle.display()
         );
     }
-    #[cfg(not(any(windows, target_os = "macos")))]
-    {
-        let mut command = Command::new(executable);
-        command.args(arguments);
-        #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt;
-            command.process_group(0);
-        }
-        let child = command
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .with_context(|| format!("Failed to launch {}", executable.display()))?;
-        Ok(child.id())
-    }
+    #[cfg(target_os = "linux")]
+    vinegar::spawn(executable, arguments)
 }
 
 fn detect_init_source_root(root: &Path) -> Result<PathBuf> {
@@ -3249,12 +3250,18 @@ fn write_doctor_bundle(path: &Path, result: &Value, project_path: Option<&Path>)
 
 fn docs_topic(topic: &str, roblox: impl FnOnce(&str) -> Result<String>) -> Result<String> {
     let topic = topic.trim();
-    if topic.is_empty() {
-        return Ok(CLI_DOCS.to_string());
-    }
-    let needle = topic.to_ascii_lowercase();
+    let topic = topic.strip_prefix("rbx ").unwrap_or(topic);
+    let needle = match topic {
+        "" => "guides".into(),
+        topic => topic.to_ascii_lowercase(),
+    };
     let guide = needle.replace('\\', "/");
     let guide = guide.trim_start_matches("renium/").trim_end_matches(".md");
+    match guide {
+        "readme" => return Ok(CLI_DOCS.to_string()),
+        "renium" => return Ok(EMBEDDED_AGENT_INSTRUCTIONS.to_string()),
+        _ => {}
+    }
     let guide = format!("{guide}.md");
     if let Some((_, contents)) = EMBEDDED_AGENT_GUIDES
         .iter()
@@ -3269,7 +3276,7 @@ fn docs_topic(topic: &str, roblox: impl FnOnce(&str) -> Result<String>) -> Resul
         && !topic.contains(' ')
         && rbx_reflection_database::get()
             .is_ok_and(|database| database.classes.contains_key(topic));
-    let (commands, whole) = if roblox_class {
+    let (commands, whole) = if roblox_class || topic.is_empty() {
         (String::new(), false)
     } else {
         docs_for_job(topic)
@@ -3721,24 +3728,25 @@ pub(crate) fn resolve_studio_file(
 }
 
 pub(crate) fn studio_executable() -> Result<PathBuf> {
-    if cfg!(windows) {
-        return newest_studio_executable(
+    #[cfg(windows)]
+    {
+        newest_studio_executable(
             ["LOCALAPPDATA", "ProgramFiles", "ProgramFiles(x86)"]
                 .into_iter()
                 .filter_map(env::var_os)
                 .map(|root| PathBuf::from(root).join("Roblox/Versions")),
-        );
+        )
     }
-    if cfg!(target_os = "macos") {
-        #[cfg(target_os = "macos")]
-        {
-            let studio = crate::studio::native::serializer::setup_studio_patch(false)?;
-            return Ok(studio.join("Contents/MacOS/RobloxStudio"));
-        }
+    #[cfg(target_os = "macos")]
+    {
+        let studio = crate::studio::native::serializer::setup_studio_patch(false)?;
+        Ok(studio.join("Contents/MacOS/RobloxStudio"))
     }
-    bail!("Roblox Studio is only available on Windows and macOS")
+    #[cfg(target_os = "linux")]
+    vinegar::launcher(&env::var_os("PATH").unwrap_or_default())
 }
 
+#[cfg(windows)]
 fn newest_studio_executable(versions: impl IntoIterator<Item = PathBuf>) -> Result<PathBuf> {
     let mut newest = None;
     for root in versions {
@@ -3797,13 +3805,16 @@ fn run_checked(command: &mut Command, label: &str) -> Result<()> {
 }
 
 fn find_command(name: &str) -> Option<PathBuf> {
-    let path = env::var_os("PATH")?;
+    find_command_in(&env::var_os("PATH")?, name)
+}
+
+fn find_command_in(path: &OsStr, name: &str) -> Option<PathBuf> {
     let extensions: &[&str] = if cfg!(windows) {
         &[".exe", ".cmd", ".bat", ""]
     } else {
         &[""]
     };
-    for directory in env::split_paths(&path) {
+    for directory in env::split_paths(path) {
         for extension in extensions {
             let candidate = directory.join(format!("{name}{extension}"));
             if candidate.is_file() {
@@ -3855,7 +3866,9 @@ mod tests {
     #[test]
     fn docs_keep_the_renium_topics_and_ask_roblox_for_the_rest() {
         let docs = |topic| docs_topic(topic, |topic| Ok(format!("Roblox: {topic}"))).unwrap();
-        assert!(docs("").starts_with("# Renium CLI"));
+        assert!(docs("").starts_with("## Guides"));
+        assert!(docs("readme").starts_with("# Renium CLI"));
+        assert!(docs("RENIUM.md").contains("# Renium for agents"));
         assert!(docs("sync").starts_with("# Sync"));
         for (topic, command, section) in [
             ("live sync", "rbx lon: ", "## Live Sync"),
@@ -3878,6 +3891,17 @@ mod tests {
             ("import html as ui", "rbx ba --batch: ", "no HTML import"),
             ("set property", "rbx bs: ", "rbx docs "),
             ("save the place", "rbx sx --save: ", "rbx bep: "),
+            ("rbx inp", "rbx inp: ", "rbx docs "),
+            ("bs values", "rbx bs: ", "rbx docs "),
+            ("sync conflicts", "rbx lon: ", "## Sync conflicts"),
+            ("conflicts", "rbx lon: ", "rbx docs "),
+            ("run a check again", "rbx do: ", "rbx docs "),
+            ("walk to a point", "rbx go: ", "Roblox: walk to"),
+            ("go", "rbx go: ", "rbx docs "),
+            ("switch device", "rbx dev: ", "rbx docs "),
+            ("memory leak", "rbx perf: ", "rbx docs "),
+            ("frame rate", "rbx perf: ", "rbx docs "),
+            ("wait for something", "rbx wait: ", "Roblox: wait"),
             ("RENIUM/playtest.md", "# Play", "rbx play -r"),
             // Roblox has pages on these too, or on a word they leave open.
             ("wait", "rbx wait: ", "Roblox: wait"),
@@ -3909,6 +3933,7 @@ mod tests {
             "save player data",
             "touch a part to give coins",
             "walk speed",
+            "point light",
         ] {
             assert_eq!(docs(topic), format!("Roblox: {topic}"));
         }

@@ -1,6 +1,7 @@
 //! Offline comparison, using the same identity matcher as reconciliation but
 //! comparing every decoded value (not reconciliation's ignored-field policy).
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::path::Path;
 use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
@@ -12,8 +13,12 @@ use rbx_dom_weak::{
 use serde_json::{Map, Value, json};
 
 use crate::app::output::log_global;
+use crate::automation::tools::has_script_extension;
 use crate::bytecode::edit::{part_of_property, part_of_value};
-use crate::bytecode::parse_path_segments;
+use crate::bytecode::query::prefer_shallowest;
+use crate::bytecode::target::{
+    Route, Shared, Start, Target, anywhere, at_path, nearest, path_of_file,
+};
 use crate::cli::ComparePlaceArgs;
 use crate::daemon::memory::release_between_phases;
 use crate::editor::sync::is_lua_source_class;
@@ -1515,6 +1520,8 @@ pub(super) fn compare(
         .unwrap_or(Ok(None));
     let second = match paired {
         Ok(Some(mut paired)) => {
+            let [one, other] = &paired.documents;
+            asked_rows([one, other], args)?;
             // The DOM goes while the first place is read again and the
             // answer is made.
             let released = std::thread::spawn(move || {
@@ -2732,39 +2739,6 @@ fn selected_stats(
     result
 }
 
-fn selected_rows(
-    document: &SettingsBytecode,
-    paths: &[(Vec<String>, Vec<usize>)],
-    found: &mut [bool],
-) -> Vec<bool> {
-    if paths.is_empty() {
-        return vec![true; document.instances.len()];
-    }
-    let ordinals = if paths.iter().any(|(_, ords)| !ords.is_empty()) {
-        sibling_ordinals(document)
-    } else {
-        Default::default()
-    };
-    let mut selected = vec![false; document.instances.len()];
-    for (index, row) in document.instances.iter().enumerate() {
-        selected[index] = row.parent_index.is_some_and(|p| selected[p]);
-        for ((names, ords), seen) in paths.iter().zip(found.iter_mut()) {
-            let mut here = Some(index);
-            if names.iter().enumerate().rev().all(|(depth, name)| {
-                let Some(i) = here else { return false };
-                here = document.instances[i].parent_index;
-                document.instances[i].name == *name
-                    && (ords.is_empty() || ordinals[i].max(1) == ords[depth])
-            }) && here.is_none()
-            {
-                *seen = true;
-                selected[index] = true;
-            }
-        }
-    }
-    selected
-}
-
 /// What an instance holds of the property `name`, which is saved as a part of
 /// the property `whole`.
 fn saved_part(
@@ -2816,6 +2790,22 @@ fn changed_parts(
     parts
 }
 
+/// The classes a comparison was asked for, and the instances of each side its
+/// paths lead to. One that no side has is refused.
+#[allow(clippy::type_complexity)]
+fn asked_rows(
+    documents: [&SettingsBytecode; 2],
+    args: &ComparePlaceArgs,
+) -> Result<(Option<HashSet<String>>, [Vec<bool>; 2])> {
+    let rows = documents
+        .into_iter()
+        .flat_map(|document| &document.instances);
+    let classes = (args.class.as_deref())
+        .map(|class| classes_of(rbx_reflection_database::get()?, class, rows))
+        .transpose()?;
+    Ok((classes, selected_sides(documents, &args.path)?))
+}
+
 /// The class `asked` and those derived from it, of the classes `rows` have.
 fn classes_of<'a>(
     database: &rbx_reflection::ReflectionDatabase<'_>,
@@ -2831,103 +2821,50 @@ fn classes_of<'a>(
     Ok(of_class.map(str::to_string).collect())
 }
 
-/// The instances of each side that `asked` names, with all inside them.
+/// The instances of both sides that the paths `asked` lead to, with all below
+/// them. A path that no side has as it is typed may start anywhere.
 fn selected_sides(documents: [&SettingsBytecode; 2], asked: &[String]) -> Result<[Vec<bool>; 2]> {
-    let mut paths = asked
-        .iter()
-        .map(|path| {
-            parse_path_segments(path)
-                .map(crate::bytecode::split_inline_ordinals)
-                .with_context(|| format!("Invalid path {path:?}. Run `rbx cmp --help`"))
-        })
-        .collect::<Result<Vec<_>>>()?;
-    let mut found = vec![false; paths.len()];
-    let selected = documents.map(|document| selected_rows(document, &paths, &mut found));
-    if !found.contains(&false) {
-        return Ok(selected);
-    }
-    for (at, asked) in asked.iter().enumerate().filter(|(at, _)| !found[*at]) {
-        paths[at] = (named_instance(documents, asked)?, Vec::new());
-    }
-    Ok(documents.map(|document| selected_rows(document, &paths, &mut found)))
-}
-
-/// The path of the one instance `asked` names otherwise than by its whole
-/// path: by a script's file, or by its name with or without the last of the
-/// names above it.
-fn named_instance(documents: [&SettingsBytecode; 2], asked: &str) -> Result<Vec<String>> {
-    const LISTED: usize = 6;
-    let file = asked.replace('\\', "/");
-    let mut names = file.split('/').map(str::to_string).collect::<Vec<_>>();
-    let last = names.pop().unwrap_or_default();
-    let script = crate::editor::paths::infer_source_script(&last, &Default::default());
-    let is_file = !names.is_empty() || script.is_some();
-    match script {
-        Some((_, name, _)) => names.extend(name),
-        None if is_file => names.push(last.trim_end_matches(".renium").to_string()),
-        None => names = crate::bytecode::split_inline_ordinals(parse_path_segments(asked)?).0,
-    }
-    let mut found = BTreeSet::new();
-    for any_case in [false, true] {
-        let same = |one: &[String], other: &[String]| {
-            (one.iter().rev().zip(other.iter().rev()))
-                .all(|(one, other)| one == other || any_case && one.eq_ignore_ascii_case(other))
-        };
-        for document in documents {
-            for (index, row) in document.instances.iter().enumerate() {
-                if names.is_empty() || !same(std::slice::from_ref(&row.name), &names) {
-                    continue;
-                }
-                let above =
-                    std::iter::successors(Some(index), |at| document.instances[*at].parent_index);
-                let mut path = above
-                    .map(|at| document.instances[at].name.clone())
-                    .collect::<Vec<_>>();
-                path.reverse();
-                // The folders of a file above its service are the project's.
-                if same(&path, &names) && (path.len() >= names.len() || is_file) {
-                    found.insert((!is_lua_source_class(&row.class_name), path));
-                }
-            }
-        }
-        if !found.is_empty() {
-            break;
-        }
-    }
-    let scripts = found.iter().filter(|(other, _)| !other).count();
-    let named = found
-        .into_iter()
-        .take(if scripts > 0 { scripts } else { usize::MAX });
-    let mut named = named.map(|(_, path)| path).collect::<Vec<_>>();
-    match named.len() {
-        0 => {
-            let wanted = names.last().map_or(asked, String::as_str);
-            let all = documents.iter().flat_map(|document| &document.instances);
-            let all = all.map(|instance| instance.name.as_str());
-            let nearest = crate::bytecode::closest_property_names(wanted, all);
-            if nearest.is_empty() {
-                bail!("{asked} was not found on either side; pass a path such as Workspace.Map");
-            }
-            bail!(
-                "{asked} was not found on either side; nearest: {}",
-                nearest.join(", ")
-            )
-        }
-        1 => Ok(named.remove(0)),
-        count => {
-            let more = count.saturating_sub(LISTED);
-            named.truncate(LISTED);
-            let listed = named.iter().map(|path| {
-                crate::bytecode::explorer::compact_path_string(path, None)
-                    .unwrap_or_else(|| path.join("."))
+    let mut selected = documents.map(|document| vec![asked.is_empty(); document.instances.len()]);
+    for asked in asked {
+        let file = path_of_file(Path::new("."), asked);
+        let route = Route::of(file.as_deref().unwrap_or(asked));
+        let whole = |document| at_path(document, &route, &[], (Start::Service, false));
+        let mut found = documents.map(whole);
+        if found.iter().all(Vec::is_empty) {
+            let script = has_script_extension(Path::new(asked));
+            found = documents.map(|document| {
+                let mut rows = anywhere(document, &route, &[], Shared::Refused).1;
+                let class = |row: &usize| document.instances[*row].class_name.as_str();
+                rows.retain(|row| !script || is_lua_source_class(class(row)));
+                prefer_shallowest(document, &rows)
             });
-            let mut listed = listed.collect::<Vec<_>>().join(", ");
-            if more > 0 {
-                listed.push_str(&format!(" and {more} more"));
+        }
+        for ((document, rows), selected) in documents.iter().zip(&found).zip(&mut selected) {
+            let named = |row: &usize| {
+                let instance = &document.instances[*row];
+                (instance.parent_index, &instance.name)
+            };
+            if rows.iter().any(|row| named(row) != named(&rows[0])) {
+                return Err(Target::path(asked).ambiguous(document, rows));
             }
-            bail!("{asked} names {count} instances: {listed}; pass one by its path")
+            rows.iter().for_each(|row| selected[*row] = true);
+        }
+        if found.iter().all(Vec::is_empty) {
+            let near = documents.iter();
+            let near = near.filter_map(|document| nearest(document, asked)).min();
+            let near = near.map_or_else(
+                || "pass a path such as Workspace.Map".to_string(),
+                |(_, path)| format!("the closest is {path}"),
+            );
+            bail!("{asked} was not found on either side; {near}");
         }
     }
+    for (document, selected) in documents.iter().zip(&mut selected) {
+        for (index, row) in document.instances.iter().enumerate() {
+            selected[index] |= row.parent_index.is_some_and(|parent| selected[parent]);
+        }
+    }
+    Ok(selected)
 }
 
 fn subtree_row(
@@ -3041,9 +2978,7 @@ fn report(
     let started = Instant::now();
     pair_moved_scripts(&before, &mut after);
     let rows = || before.instances.iter().chain(&after.instances);
-    let class_filter = (args.class.as_deref())
-        .map(|class| classes_of(database, class, rows()))
-        .transpose()?;
+    let (class_filter, [before_selected, after_selected]) = asked_rows([&before, &after], args)?;
     for name in &args.props {
         let saved = rows().flat_map(|instance| instance.properties.keys().map(String::as_str));
         known_name("property", name, property_names(database).chain(saved))?;
@@ -3055,7 +2990,6 @@ fn report(
         .enumerate()
         .map(|(i, instance)| (instance.settings_id.as_str(), i))
         .collect::<HashMap<_, _>>();
-    let [before_selected, after_selected] = selected_sides([&before, &after], &args.path)?;
     let mut differences = Vec::new();
     let (mut added, mut removed, mut changed, mut unchanged) = (0, 0, 0, 0);
     let limit = if args.all || args.words {

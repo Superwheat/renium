@@ -556,7 +556,6 @@ impl State {
         self.contexts.lock_recover().get(&id).cloned()
     }
 
-    #[cfg(any(windows, target_os = "macos"))]
     pub fn clear_context_runtime(&self, id: u64) {
         if let Some(context) = self.contexts.lock_recover().get_mut(&id) {
             context.runtime_id = None;
@@ -564,7 +563,6 @@ impl State {
         }
     }
 
-    #[cfg(any(windows, target_os = "macos"))]
     pub fn contexts_for_runtime(&self, runtime_id: &str) -> Vec<BoundContext> {
         self.contexts
             .lock_recover()
@@ -587,7 +585,6 @@ impl State {
         Some(context.clone())
     }
 
-    #[cfg(any(windows, target_os = "macos"))]
     pub fn remember_studio_target(&self, context: &BoundContext, target: StudioReopenTarget) {
         let _ = write_studio_target_for_root(Path::new(&context.root), &target);
         self.studio_reopen_targets
@@ -701,7 +698,6 @@ impl State {
         );
     }
 
-    #[cfg(any(windows, target_os = "macos"))]
     pub fn clear_studio_launch(&self, context: &BoundContext) {
         self.studio_launches.lock_recover().remove(&context.project);
     }

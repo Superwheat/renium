@@ -6,6 +6,8 @@ use serde_json::{Value, json};
 
 use crate::app::setup::{PLUGIN_ASSET_NAME, roblox_plugins_dir};
 use crate::automation::StudioReopenTarget;
+#[cfg(target_os = "linux")]
+use crate::project::workflows::vinegar;
 
 pub(crate) struct StudioProcess {
     pub(crate) pid: u32,
@@ -145,16 +147,25 @@ fn process_list(titles: bool) -> Vec<StudioProcess> {
     processes
 }
 
-#[cfg(not(any(windows, target_os = "macos")))]
-fn process_list(_titles: bool) -> Vec<StudioProcess> {
-    Vec::new()
+#[cfg(target_os = "linux")]
+fn process_list(titles: bool) -> Vec<StudioProcess> {
+    vinegar::studios()
+        .into_iter()
+        .map(|(pid, _)| StudioProcess {
+            pid,
+            started_unix: vinegar::started_unix(pid),
+            title: titles
+                .then(|| crate::editor::review::local_place_path_for_pid(pid))
+                .flatten()
+                .map(|file| file.display().to_string()),
+        })
+        .collect()
 }
 
 pub(crate) fn studio_processes() -> Vec<StudioProcess> {
     process_list(true)
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn studio_process_started_unix(pid: u32) -> Option<u64> {
     process_list(false)
         .into_iter()
@@ -185,18 +196,13 @@ fn elapsed_seconds(text: &str) -> Option<u64> {
 }
 
 pub(crate) fn studio_log_directory() -> Option<PathBuf> {
-    if cfg!(windows) {
-        std::env::var_os("LOCALAPPDATA").map(|base| PathBuf::from(base).join("Roblox").join("logs"))
-    } else if cfg!(target_os = "macos") {
-        std::env::var_os("HOME").map(|home| {
-            PathBuf::from(home)
-                .join("Library")
-                .join("Logs")
-                .join("Roblox")
-        })
-    } else {
-        None
-    }
+    #[cfg(windows)]
+    let logs = PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("Roblox/logs");
+    #[cfg(target_os = "macos")]
+    let logs = PathBuf::from(std::env::var_os("HOME")?).join("Library/Logs/Roblox");
+    #[cfg(target_os = "linux")]
+    let logs = vinegar::roblox_directory()?.join("logs");
+    Some(logs)
 }
 
 // Studio names its process near the top of each log, for example
@@ -206,7 +212,10 @@ const LOG_HEAD_BYTES: u64 = 8 * 1024;
 
 pub(crate) fn studio_log_for_process(pid: u32, started_unix: Option<u64>) -> Option<PathBuf> {
     let marker = format!("for process '{pid}'");
-    let mut newest: Option<(u64, PathBuf)> = None;
+    // Wine gives Studio a pid of its own, so there its log is the first one
+    // made after it started.
+    let in_wine = cfg!(target_os = "linux");
+    let mut found: Option<(u64, PathBuf)> = None;
     for entry in std::fs::read_dir(studio_log_directory()?).ok()?.flatten() {
         let path = entry.path();
         let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
@@ -226,20 +235,43 @@ pub(crate) fn studio_log_for_process(pid: u32, started_unix: Option<u64>) -> Opt
         if started_unix.is_some_and(|started| created + 300 < started || created > started + 120) {
             continue;
         }
-        let Ok(file) = std::fs::File::open(&path) else {
-            continue;
+        let names_process = || {
+            let mut head = Vec::new();
+            let file = std::fs::File::open(&path)?;
+            file.take(LOG_HEAD_BYTES).read_to_end(&mut head)?;
+            std::io::Result::Ok(String::from_utf8_lossy(&head).contains(&marker))
         };
-        let mut head = Vec::new();
-        if file.take(LOG_HEAD_BYTES).read_to_end(&mut head).is_err()
-            || !String::from_utf8_lossy(&head).contains(&marker)
-        {
-            continue;
-        }
-        if newest.as_ref().is_none_or(|(time, _)| created >= *time) {
-            newest = Some((created, path));
+        let (own, better) = if in_wine {
+            (
+                started_unix.is_some_and(|started| created + 1 >= started),
+                found.as_ref().is_none_or(|(time, _)| created < *time),
+            )
+        } else {
+            (
+                names_process().unwrap_or(false),
+                found.as_ref().is_none_or(|(time, _)| created >= *time),
+            )
+        };
+        if own && better {
+            found = Some((created, path));
         }
     }
-    newest.map(|(_, path)| path)
+    found.map(|(_, path)| path)
+}
+
+/// The place a Studio opened last, as its log names it.
+#[cfg(target_os = "linux")]
+pub(crate) fn opened_place(pid: u32) -> Option<String> {
+    let log = studio_log_startup(pid, vinegar::started_unix(pid))?;
+    opened_place_in_log(&log).map(str::to_string)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn opened_place_in_log(text: &str) -> Option<&str> {
+    text.lines()
+        .filter_map(|line| line.split_once("open place (identifier = "))
+        .filter_map(|(_, place)| place.trim_end().strip_suffix(") [start]"))
+        .next_back()
 }
 
 /// Why the latest place open of this Studio failed, read from its log, or None
@@ -1199,8 +1231,8 @@ pub(crate) fn may_still_connect(diagnosis: &Value, clients: &[Value]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        Observation, PermissionPrompts, StartupHang, open_failure_in_log, startup_hang_in_log,
-        verdict_text,
+        Observation, PermissionPrompts, StartupHang, open_failure_in_log, opened_place_in_log,
+        startup_hang_in_log, verdict_text,
     };
 
     static NO_PROMPTS: PermissionPrompts = PermissionPrompts {
@@ -1397,6 +1429,11 @@ mod tests {
                 instances_at_launch: 1,
                 signed_in: true
             })
+        );
+        let opened = "x [FLog::StudioKeyEvents] open place (identifier = ) [start]\nx [FLog::StudioKeyEvents] open place (identifier = Z:/home/u/My (new) Game.rbxl) [start]\r\nx [FLog::StudioKeyEvents] open place (identifier = Z:/home/u/My (new) Game.rbxl) [end]\n";
+        assert_eq!(
+            opened_place_in_log(opened),
+            Some("Z:/home/u/My (new) Game.rbxl")
         );
         let stall_while_loading = "x,Warning [FLog::StudioHangMonitor] Hang Detected. HangId: 3\nx [telemetryLog] State: OpenPlaceSuccess\n";
         assert_eq!(startup_hang_in_log(stall_while_loading), None);

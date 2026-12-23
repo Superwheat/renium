@@ -328,11 +328,6 @@ pub(crate) fn resolve(value: &Value) -> Resolved<'_> {
     }
 }
 
-/// The payload an object stands for where it is a handle.
-pub(crate) fn payload_object(object: &Map<String, Value>) -> Option<Resolved<'static>> {
-    held_payload_of(object).map(Resolved::Held)
-}
-
 /// The digest `digest` gives the payload a handle stands for, taken once
 /// while the payload is held. `None` for a value that is no such handle.
 pub(crate) fn digest_once(

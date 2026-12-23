@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 
@@ -35,12 +35,13 @@ use serde_json::{Map, Value, json};
 use crate::bytecode::edit::{
     instance_path_key, instance_path_parts_key, path_ordinals_from_value, path_segments_from_value,
 };
+use crate::bytecode::target::path_texts;
 use crate::editor::sync::is_lua_source_class;
 use crate::rbx::decode::{
     json_number_f64, nonfinite_float_from_json, rbx_attributes_to_settings_map,
     rbx_reflection_class_is_a, rbx_variant_to_persisted_settings_json,
 };
-use crate::rbx::given::{Reads, given_text, with_line_breaks};
+use crate::rbx::given::{Reads, given_text, names_constructor, with_line_breaks};
 use crate::rbx::model::{
     BytecodeExportClassMetadata, BytecodeExportMetadata, BytecodeExportPropertyMetadata,
     BytecodeModelExportRefs, BytecodeModelImportRefs,
@@ -76,7 +77,12 @@ pub(crate) struct OutsideReference {
     pub(crate) property: rbx_dom_weak::Ustr,
     pub(crate) content: bool,
     pub(crate) path: Option<(Vec<String>, Vec<usize>)>,
-    /// The owner's path with the property, and what the reference names.
+    /// The row of the owner in its store, and of what the reference names if
+    /// it names one.
+    pub(crate) row: usize,
+    pub(crate) to_row: Option<usize>,
+    /// The property, after the owner's path once `name_outside_references`
+    /// ran, and what the reference names.
     pub(crate) from: String,
     pub(crate) to: String,
 }
@@ -708,11 +714,11 @@ fn leave_reference_out(
         properties.insert(rbx_dom_weak::Ustr::from(name));
         return Ok(());
     }
-    let holder = document_instance_path(document, index);
     let to = reference_target_label(document, reference);
     let Some(outside) = options.outside_references.as_deref_mut() else {
         bail!(
-            "{holder} ({}) property {name} refers to {to}, which is not among the exported instances",
+            "{} ({}) property {name} refers to {to}, which is not among the exported instances",
+            document_instance_path(document, index),
             document.instances[index].class_name,
         );
     };
@@ -722,7 +728,9 @@ fn leave_reference_out(
         content,
         path: strict_reference_path(reference)?
             .map(|(segments, ordinals)| (segments, ordinals.unwrap_or_default())),
-        from: format!("{holder}.{name}"),
+        row: index,
+        to_row: reference_row(document, reference),
+        from: name.to_string(),
         to,
     });
     Ok(())
@@ -2130,7 +2138,7 @@ pub(crate) fn finish_place_dom(dom: &mut RbxWeakDom) {
         crate::app::output::log_global(
             3,
             format_args!(
-                "[renium] {} of {parts} {class} parts have no collision hull in the files or the base: Studio loads those as Box parts, which collide as their bounding box until their CollisionFidelity is set in Studio; rbx q lists such values under `defaulted`",
+                "[renium] {} of {parts} {class} parts have no collision hull in the files or the base: Studio loads those as Box parts, which collide as their bounding box until their CollisionFidelity is set in Studio; `rbx q` marks such values `(class default)`",
                 parts - with_hull
             ),
         );
@@ -2678,6 +2686,11 @@ pub(crate) fn typed_store_attribute_value(
     let database =
         rbx_reflection_database::get().context("Roblox reflection database is unavailable")?;
     let text = given_text(&value).map(str::to_string);
+    if current.is_none()
+        && let Some(digits) = text.as_deref().filter(|text| loses_digits(text))
+    {
+        return Ok(digits.into());
+    }
     let name = format!("@{name}");
     let reads = match current {
         Some(Value::String(_)) => Reads::Text,
@@ -2771,6 +2784,34 @@ pub(crate) fn typed_store_attribute_value(
             forms.join(" or ")
         )
     })
+}
+
+/// Whether `text` is all digits and no number gives them back: `007`,
+/// `+49123`, an id of 20 digits.
+fn loses_digits(text: &str) -> bool {
+    let digits = text.strip_prefix(['+', '-']).unwrap_or(text);
+    digits.chars().all(|digit| digit.is_ascii_digit())
+        && (text.parse::<f64>()).is_ok_and(|number| number.to_string() != text)
+}
+
+/// The type of `stored`, the value of a new attribute, where the text it was
+/// `given` as could also be read as another: `5`, `true` and `1,2,3` as text,
+/// `007` as a number.
+pub(crate) fn guessed_type<'a>(given: &Value, stored: &'a Value) -> Option<&'a str> {
+    let bare = given_text(given);
+    let text = bare.or(given.as_str())?;
+    if text.starts_with('"')
+        || names_constructor(text)
+        || serde_json::from_str::<Map<String, Value>>(text).is_ok()
+    {
+        return None;
+    }
+    match stored {
+        Value::String(_) => (bare?.parse::<f64>()).is_ok().then_some("string"),
+        Value::Number(_) => Some("number"),
+        Value::Bool(_) => Some("boolean"),
+        _ => stored["_type"].as_str(),
+    }
 }
 
 /// The value the text of a new attribute stands for, as `value_text` prints
@@ -2960,6 +3001,7 @@ pub(crate) fn refused_value(
         None if example.contains(['"', '[']) => format!("'{name}={example}'"),
         None => format!("{name}={example}"),
     };
+    let name = name.trim_end_matches(['+', '-', '*', '/']);
     anyhow!("{name} needs {needs}, got {value}; for example `-p {assignment}`")
 }
 
@@ -3057,10 +3099,11 @@ fn value_example(value_type: RbxVariantType) -> (&'static str, &'static str) {
         RbxVariantType::Faces => ("a list of faces", r#"["Top","Front"]"#),
         RbxVariantType::Ray => ("a Ray, origin and direction", "[[0,0,0],[0,-1,0]]"),
         RbxVariantType::EnumItem => ("an enum item", r#"{"enumType":"Material","name":"Neon"}"#),
-        _ => (
-            "the form `rbx bg` prints of such a value",
-            r#"{"_type":"SharedString","base64":"AAAA"}"#,
+        RbxVariantType::MaterialColors => (
+            "a color for each material to change",
+            r##"{"Grass":"#6a7f3f"}"##,
         ),
+        _ => ("binary data", r#"{"_type":"SharedString","base64":"AAAA"}"#),
     }
 }
 
@@ -3441,7 +3484,7 @@ pub(crate) fn json_to_rbx_color3(value: &Value) -> Option<RbxColor3> {
 }
 
 /// `{"number": 21}`, a bare number, or a palette name such as "Bright red".
-fn json_to_rbx_brick_color(value: &Value) -> Option<RbxBrickColor> {
+pub(crate) fn json_to_rbx_brick_color(value: &Value) -> Option<RbxBrickColor> {
     let value = json_wrapped_value(value, "BrickColor");
     if let Some(name) = value.as_str().or_else(|| {
         json_object(value)
@@ -3984,6 +4027,42 @@ fn strict_model_export_ref(
     }
 }
 
+/// Gives the references that lead out of a store the paths of its rows, as
+/// every command takes them.
+pub(crate) fn name_outside_references<'a>(
+    document: &SettingsBytecode,
+    references: impl Iterator<Item = &'a mut OutsideReference>,
+) {
+    let references = references.collect::<Vec<_>>();
+    let rows = references
+        .iter()
+        .flat_map(|one| [Some(one.row), one.to_row]);
+    let rows = rows.flatten().collect::<BTreeSet<_>>();
+    if rows.is_empty() {
+        return;
+    }
+    let rows = rows.into_iter().collect::<Vec<_>>();
+    let paths = path_texts(document, &rows);
+    let paths = rows.into_iter().zip(paths).collect::<HashMap<_, _>>();
+    for reference in references {
+        if let Some(owner) = paths.get(&reference.row) {
+            reference.from = format!("{owner}.{}", reference.from);
+        }
+        if let Some(target) = reference.to_row.and_then(|row| paths.get(&row)) {
+            reference.to.clone_from(target);
+        }
+    }
+}
+
+/// The row that a reference without a path names.
+fn reference_row(document: &SettingsBytecode, reference: &Map<String, Value>) -> Option<usize> {
+    if reference.contains_key("pathSegments") {
+        return None;
+    }
+    let index = settings_reference_index(reference.get("instanceIndex")?)?;
+    (index < document.instances.len()).then_some(index)
+}
+
 /// What a reference names, for a message: its path, the path of the
 /// instance of `document` it points at by index, or else its settings id.
 fn reference_target_label(document: &SettingsBytecode, reference: &Map<String, Value>) -> String {
@@ -3991,12 +4070,8 @@ fn reference_target_label(document: &SettingsBytecode, reference: &Map<String, V
         return crate::bytecode::explorer::compact_path_string(&segments, ordinals.as_deref())
             .unwrap_or_else(|| segments.join("."));
     }
-    if let Some(index) = reference
-        .get("instanceIndex")
-        .and_then(settings_reference_index)
-        .filter(|index| *index < document.instances.len())
-    {
-        return document_instance_path(document, index);
+    if let Some(row) = reference_row(document, reference) {
+        return document_instance_path(document, row);
     }
     reference
         .get("settingsId")

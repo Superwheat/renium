@@ -98,13 +98,16 @@ pub(super) const COMMAND_EXAMPLES: &[(&str, &str)] = &[
     ),
     (
         "mv",
-        "Examples:\n  rbx mv Workspace Lobby.Pad Lobby.Sign -I Props\n  rbx mv Workspace Lobby.Pad -I ReplicatedStorage.Props",
+        "Examples:\n  rbx mv Workspace Lobby.Pad Lobby.Sign -I Props\n  rbx mv Workspace Lobby.Pad -I ReplicatedStorage.Props\n  rbx mv Workspace Map --where 'SM_Barrier*' -I Map.Barriers",
     ),
     (
         "rn",
         "Examples:\n  rbx rn Workspace Lobby.Door Gate\n  rbx rn Workspace Lobby --where Glass --replace Glass Window",
     ),
-    ("rm", "Examples:\n  rbx rm Workspace Lobby.Door"),
+    (
+        "rm",
+        "Examples:\n  rbx rm Workspace Lobby.Door Lobby.Sign\n  rbx rm Workspace Lobby --where Trim",
+    ),
     ("upl", "Examples:\n  rbx upl ReplicatedStorage.testPackage"),
     ("pd", "Examples:\n  rbx pd ReplicatedStorage.testPackage"),
     (
@@ -273,7 +276,7 @@ pub(super) const COMMAND_EXAMPLES: &[(&str, &str)] = &[
     ),
     (
         "bs",
-        "Examples:\n  rbx bs Workspace Lobby.Door Lobby.Gate -p Transparency=0.5 -p @Title=Gate\n  rbx bs Workspace Lobby.Door -p Position.Y=9 -p 'Size=Vector3.new(4,8,1)'",
+        "Examples:\n  rbx bs Workspace Lobby.Door Lobby.Gate -p Transparency=0.5 -p @Title=Gate\n  rbx bs Workspace Lobby.Door -p Position.Y=9 -p 'Size=Vector3.new(4,8,1)'\n  rbx bs Workspace Map --where 'is:BasePart Cone' -p Position.Y+=2 -p 'Size*=1.5'\n  rbx bs Workspace Map --where is:Model -p PrimaryPart=Body",
     ),
     (
         "bss",
@@ -313,11 +316,11 @@ pub(super) const COMMAND_EXAMPLES: &[(&str, &str)] = &[
     ("lks", "Examples:\n  rbx lks\n  rbx lks --experience"),
     (
         "lka",
-        "Examples:\n  rbx lka --service ReplicatedStorage --path ReplicatedStorage.Shared.Logger --source links/Logger.luau",
+        "Examples:\n  rbx lka --path ReplicatedStorage.Shared.Logger --source links/Logger.luau",
     ),
     (
         "lkp",
-        "Examples:\n  rbx lkp --service ReplicatedStorage --path ReplicatedStorage.Vehicles.Car\n  rbx lkp --share --service ReplicatedStorage --path ReplicatedStorage.Public",
+        "Examples:\n  rbx lkp --path ReplicatedStorage.Vehicles.Car\n  rbx lkp --share --path ReplicatedStorage.Public",
     ),
     ("lkd", "Examples:\n  rbx lkd --id shared-module"),
     (

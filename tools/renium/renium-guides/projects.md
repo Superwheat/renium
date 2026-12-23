@@ -1,4 +1,4 @@
-# Models, places, packages, and Git
+# Models, places and packages
 
 ## Files
 
@@ -18,7 +18,7 @@ Model exports and native insertions also avoid mixed collision-hull columns. The
 Stores imported before 2026-10-11 lack this data; re-import their places with `pi` before `bem` moves parts elsewhere. `pi` imports a saved `.rbxl`/`.rbxlx` into the files, saved service fields the plugin cannot read included. Over a project it stops and lists the files that changed since the last import or sync; `--replace-local` goes on, and `rbx rev` brings the files back. Once Studio opens that place, run `pl` once before Live Sync or pushes so files adopt Studio's ids.
 `q` searches a place or model file without Studio, by the query language of `rbx f` (RENIUM/data.md), name, class or source. `--props A,B` (or `all`) adds saved values, NotScriptable ones included; values print as `rbx f` prints them, binary ones as their size. One that is not in the file is marked `(class default)`; a last line names those a file never holds (BrickColor; Position and Orientation are read from the CFrame) and those that are no properties.
 `-r DIR` names the project folder and never a project above it; `rbx -r DIR pi FILE` gives an empty folder a project file. `pi` without it in a folder below a project stops and names that project. Files you name (`-o`, `--model`, place and model files) are read from the folder you run in, whatever `-r` says. Create projects with `rbx init DIR`, never by writing `renium.project.jsonc` by hand.
-`cmp` says what two places differ in: changed lines of scripts, instances and values. The first side is before, the project files (or the second side) after; a side is a place file, a project folder, the alias of a place of the project (`rbx cmp lobby arena`), a Git revision such as `HEAD`, or `studio`, the open place. See [comparison scope and output](data-inspect.md#inspect-files-without-importing).
+`cmp` says what two places, models, project folders or Git revisions differ in: see [Inspect saved files](data-inspect.md).
 `sm` writes the sourcemap and `sm --cached --stdout --filter GLOB` queries it; `bpack` upgrades old stores.
 
 ## Roblox packages
@@ -48,14 +48,3 @@ rbx wally --realms shared
 
 The project must provide `wally`; Aftman projects must declare it. Where it is not installed, `rbx build` goes on with the packages that are there; `rbx wally --skip-install` imports a filled `Packages` folder, and `rbx build --wally never` leaves Wally alone. `--force` reinstalls current packages; `--details` adds full paths/IDs.
 Packages go into `ReplicatedStorage.Packages`, `ServerStorage.ServerPackages` and `ReplicatedStorage.DevPackages`. `wally` refuses such a folder while it holds instances Wally did not put there: pick another with `--target-name WallyPackages` (`--server-target-name`, `--dev-target-name`, `--target-service`, ...), which later syncs and `rbx build` keep. Where the project maps `Packages` itself, as a converted Rojo project does, it installs and imports nothing.
-
-## Links, version control, and collaboration
-
-See [Links, version control, and collaboration](links.md).
-
-## Compare two projects
-
-`rbx cmp Testing Live --scripts src/ServerScriptService/Round.server.luau src/ReplicatedStorage/Shared.luau` reports each script as `same`, `changed` or `only in` one of the folders, with its hashes. Add `--copy` to copy and verify exactly those relative scripts from Testing to Live. Publication is separate.
-`rbx cmp A B --path Workspace.Map --bounds` accepts project directories or saved places and includes class counts, unmatched descendants, changed fields and available identity data. For snapshots without version metadata, label them with `--source-version PLACE_ID:VERSION --target-version PLACE_ID:VERSION`. A target folder uses the same comparison as the bound project.
-`--path` includes moves into and out of the selected subtree and fails if a requested path is missing on both sides. Use `Workspace.Map.Pad[2]` for a duplicate or `--path '["Workspace","Map.v1","Pad[2]"]'` for a literal dot. `--all` retains one row per added or removed subtree with a descendant count. `--values` keeps child properties and attributes in `descendantValues`.
-Add `--rows` for individual descendants.

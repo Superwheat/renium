@@ -53,12 +53,12 @@ fn parse(args: &[String]) -> Result<(super::Cli, clap::ArgMatches)> {
 /// A step under the names the queue knows it by: `play stop` is `play --stop`.
 pub(crate) fn meant(args: Vec<String>) -> Vec<String> {
     let written = crate::in_order(typed(&args));
-    match super::respell::parse(&mut super::commands(), written.clone()) {
-        Ok((_, meant)) if meant != written => meant[1..]
+    match super::respell::parse(&mut super::commands(), written) {
+        Ok((_, meant)) => meant[1..]
             .iter()
             .map(|word| word.to_string_lossy().into_owned())
             .collect(),
-        _ => args,
+        Err(_) => args,
     }
 }
 
@@ -195,6 +195,12 @@ pub(crate) fn step_kind(args: &[String]) -> StepKind {
             matches!(args.command, DaemonCommand::Status(_) | DaemonCommand::List)
         }
         Commands::EditorRevert(args) => args.list || args.preview.is_some() || args.print,
+        Commands::Do(args) => args.names.is_empty() && args.keep.is_none(),
+        Commands::Collab(args) => matches!(
+            args.action,
+            super::CollabAction::Status | super::CollabAction::Invite
+        ),
+        Commands::PropertyAccess(args) => args.reads_only(),
         _ => false,
     };
     if reads { Read } else { usual_kind(name) }

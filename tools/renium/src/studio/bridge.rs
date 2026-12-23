@@ -254,7 +254,7 @@ fn changes_unsaved_setting(role: &str, method: &str, params: &Value) -> bool {
 }
 
 fn bridge_socket_attempt_timeout(method: &str, params: &Value, remaining: Duration) -> Duration {
-    let retry_quickly = matches!(method, "getStudioState" | "startStopPlay")
+    let retry_quickly = method == "getStudioState"
         || (method == "deviceSimulator"
             && matches!(
                 params.get("action").and_then(Value::as_str),
@@ -4737,9 +4737,9 @@ impl BridgeServer {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 return Err(BridgeResponseTimeout(format!(
-                    "Bridge response timed out awaiting {method} on port {} after {:.1}s",
-                    bridge_socket.port,
-                    timeout.as_secs_f64()
+                    "{method} timed out after {:.1} s on port {}: Studio is busy or shows a dialog. See `rbx status`, then run the command again",
+                    timeout.as_secs_f64(),
+                    bridge_socket.port
                 ))
                 .into());
             }
@@ -5077,33 +5077,9 @@ fn studio_log_shows_plugin_stopped(log_tail: &str) -> bool {
     true
 }
 
-#[cfg(windows)]
-fn studio_logs_dir() -> Option<std::path::PathBuf> {
-    Some(
-        std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA")?)
-            .join("Roblox")
-            .join("logs"),
-    )
-}
-
-#[cfg(target_os = "macos")]
-fn studio_logs_dir() -> Option<std::path::PathBuf> {
-    Some(
-        std::path::PathBuf::from(std::env::var_os("HOME")?)
-            .join("Library")
-            .join("Logs")
-            .join("Roblox"),
-    )
-}
-
-#[cfg(not(any(windows, target_os = "macos")))]
-fn studio_logs_dir() -> Option<std::path::PathBuf> {
-    None
-}
-
 fn latest_studio_log_stopped_by_watchdog() -> bool {
     use std::io::{Read, Seek, SeekFrom};
-    let Some(logs_dir) = studio_logs_dir() else {
+    let Some(logs_dir) = crate::studio::diagnosis::studio_log_directory() else {
         return false;
     };
     let Ok(entries) = std::fs::read_dir(&logs_dir) else {
@@ -5151,6 +5127,7 @@ fn latest_studio_log_stopped_by_watchdog() -> bool {
 
 /// What a command is told of a runtime that is connected and answers nothing.
 fn silent_text(role: &str, pid: Option<u32>, silent: Duration) -> String {
+    const BUSY: Duration = Duration::from_secs(3);
     let pid = pid.map(|pid| pid.to_string()).unwrap_or_default();
     let (who, next) = match role {
         BRIDGE_ROLE_PLAY_SERVER => ("The Play server", None),
@@ -5158,6 +5135,10 @@ fn silent_text(role: &str, pid: Option<u32>, silent: Duration) -> String {
         _ => ("Studio", studio_watchdog_stop_note()),
     };
     let next = next.unwrap_or_else(|| {
+        if silent < BUSY {
+            return "It is busy or shows a dialog. See `rbx status`, then run the command again"
+                .to_owned();
+        }
         let ends = if who == "Studio" {
             format!("`rbx status -w 60` waits until it answers; `rbx sx --pid {pid} --terminate` closes it without saving, and `rbx ro` opens the place again")
         } else {
