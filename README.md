@@ -8,7 +8,7 @@
 
 <div align="center">
 
-# Full two-way sync and Studio automation.
+# Full two-way sync and Roblox Studio MCP automation.
 
 _Your AI agent can do everything in Studio, even what Studio MCP can’t: locked properties/functions, offline edits, Git._
 
@@ -181,6 +181,6 @@ Renium isn’t affiliated with or endorsed by Roblox.
 
 ## Links & License
 
-- [CLI and sync reference](tools/renium/README.md) · [Editor extension](tools/renium-vscode-extension/readme.md) · [Contributing](AGENTS.md)
+- [CLI and sync reference](tools/renium/README.md) · [Editor extension](tools/renium-vscode-extension/readme.md) · [Glama](https://glama.ai/mcp/servers/Superwheat/renium) · [Contributing](AGENTS.md)
 - [Discord](https://discord.gg/wwTFHSSNn3) · [GitHub Issues](https://github.com/Superwheat/renium/issues) · Run `rbx report -m "what went wrong"` to create a diagnostic ZIP for your report.
 - [GNU Affero General Public License v3.0](LICENSE) · Copyright © 2026 Superwheat
