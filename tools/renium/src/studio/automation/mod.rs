@@ -1608,6 +1608,19 @@ fn play_wait(mut parameters: Value, result: &Value, args: &StartStopPlayArgs) ->
     daemon_control_request(op::WAIT, None, parameters, false)
 }
 
+fn remember_condition(place: &Path, args: &StartStopPlayArgs, held: bool) -> Value {
+    let condition = args.until.as_deref().filter(|_| held);
+    let kept = condition
+        .context("--until did not hold")
+        .and_then(|condition| start_memory::keep_start_condition(place, condition));
+    json!(match kept {
+        Ok(()) => format!(
+            "{START_CONDITION_FILE}: every start and test waits for it first; --plain starts without"
+        ),
+        Err(error) => format!("nothing: {error:#}"),
+    })
+}
+
 fn check_play_start(
     args: StartStopPlayArgs,
     mut result: Value,
@@ -1705,19 +1718,7 @@ fn check_play_start(
     if args.remember
         && let Some(place) = place
     {
-        let condition = args
-            .until
-            .as_deref()
-            .filter(|_| matches!(held, Ok(true)))
-            .context("--until did not hold");
-        result["remembered"] = json!(match condition
-            .and_then(|condition| start_memory::keep_start_condition(place, condition))
-        {
-            Ok(()) => format!(
-                "{START_CONDITION_FILE}: every start and test waits for it first; --plain starts without"
-            ),
-            Err(error) => format!("nothing: {error:#}"),
-        });
+        result["remembered"] = remember_condition(place, &args, matches!(held, Ok(true)));
     }
     if !matches!(held, Ok(true)) {
         if result["alreadyRunning"] != true && result["fixtureStarted"] == true {

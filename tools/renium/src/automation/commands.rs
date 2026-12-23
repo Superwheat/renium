@@ -1657,13 +1657,12 @@ mod open_check_tests {
         assert_eq!(clicked, json!({ "actions": 1, "changed": "nothing" }));
     }
 
+    fn words(line: &str) -> Vec<String> {
+        line.split_ascii_whitespace().map(str::to_string).collect()
+    }
+
     #[test]
     fn input_waits_keep_units_and_alternatives() {
-        let words = |s: &str| {
-            s.split_ascii_whitespace()
-                .map(str::to_string)
-                .collect::<Vec<_>>()
-        };
         let lifted=lift_trailing_input_options(&words("wait-for A 15 wait-any A|B 300ms wait-clickable B 90s click-if-visible B --frames-ms 0,250 --profile 1")).unwrap();
         let actions = input_actions(&lifted.actions).unwrap();
         assert_eq!(actions[0]["ms"], 15_000);
@@ -1707,6 +1706,15 @@ mod open_check_tests {
             let actions = input_actions(&words(&format!("wait-for X {duration}"))).unwrap();
             assert_eq!(actions[0]["ms"], ms);
         }
+        let gone = input_actions(&words("wait-gone A|B 2s click C")).unwrap();
+        assert_eq!(
+            gone[0],
+            json!({ "action": "wait-for", "path": "not A and not B", "ms": 2000 })
+        );
+    }
+
+    #[test]
+    fn input_understands_other_spellings_and_points_on_a_picture() {
         for (typed, meant) in [
             ("sleep 500 pause 2s", "wait 500 wait 2s"),
             ("tap Shop.Buy tap 640,300", "click Shop.Buy click 640,300"),
@@ -1743,14 +1751,13 @@ mod open_check_tests {
         ] {
             assert_eq!(lift_closing_shot(&mut words(whole)), None, "{whole}");
         }
+    }
+
+    #[test]
+    fn a_refused_input_action_names_the_right_spelling() {
         let usage = input_actions(&words("no-such-action"))
             .unwrap_err()
             .to_string();
-        let gone = input_actions(&words("wait-gone A|B 2s click C")).unwrap();
-        assert_eq!(
-            gone[0],
-            json!({ "action": "wait-for", "path": "not A and not B", "ms": 2000 })
-        );
         for action in ["wait-gone", "wait-clickable", "click-if-visible"] {
             assert!(usage.contains(action));
         }

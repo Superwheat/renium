@@ -744,15 +744,7 @@ impl Server {
         } = call;
         let opened = self.memory.open();
         let mut as_sent = steps;
-        let mut steps = as_sent.clone();
-        if let Some(check) = &keep {
-            for text in steps
-                .iter_mut()
-                .flat_map(|step| step.args.iter_mut().chain(&mut step.stdin))
-            {
-                *text = checks::filled(text, &check.values);
-            }
-        }
+        let steps = with_values(&as_sent, keep.as_ref());
         let held = owned.hold != Hold::Nothing;
         let mut worker = None;
         let mut refused = self.refused(&mut worker, &steps, cancelled);
@@ -921,15 +913,22 @@ impl Server {
         ) {
             content.push(text_content(hint.to_string()));
         }
-        if !self.suggested_conditions.load(Ordering::Relaxed)
-            && steps.iter().any(|Queued { args, .. }| matches!(step_subcommand(args),
-                Some((i, "wait")) if args.get(i + 1).is_some_and(|s| crate::studio::automation::fixed_wait_seconds(s).is_some())))
-            && !self.suggested_conditions.swap(true, Ordering::Relaxed)
-        {
-            content.push(text_content("Wait for readiness with wait --server EXPR --result EXPR, wait -p 1 Shop.Window --shot or inp wait-for PATH 5s. Clicks, --read, --result and --shot on a client need no wait before them: they wait for a still screen.".into()));
-        }
+        content.extend(self.condition_hint(&steps));
         content.extend(self.update_notice(&cwd, cancelled, worker_version.as_deref()));
         self.replies.finish(content, images, failed)
+    }
+
+    /// Says once how to wait for a condition, after a wait for a fixed time.
+    fn condition_hint(&self, steps: &[Queued]) -> Option<Value> {
+        let waits_a_fixed_time = |args: &[String]| {
+            matches!(step_subcommand(args), Some((i, "wait")) if args.get(i + 1).is_some_and(|s| {
+                crate::studio::automation::fixed_wait_seconds(s).is_some()
+            }))
+        };
+        let hint = !self.suggested_conditions.load(Ordering::Relaxed)
+            && steps.iter().any(|step| waits_a_fixed_time(&step.args))
+            && !self.suggested_conditions.swap(true, Ordering::Relaxed);
+        hint.then(|| text_content("Wait for readiness with wait --server EXPR --result EXPR, wait -p 1 Shop.Window --shot or inp wait-for PATH 5s. Clicks, --read, --result and --shot on a client need no wait before them: they wait for a still screen.".into()))
     }
 
     fn update_notice(
@@ -1301,6 +1300,20 @@ fn failure_note(failures: Vec<usize>, skipped: Vec<usize>, held: bool, play_open
         parts.push("Play stays open".to_string());
     }
     parts.join("; ")
+}
+
+/// The steps with a kept check's values in their slots.
+fn with_values(steps: &[Queued], check: Option<&checks::Check>) -> Vec<Queued> {
+    let mut steps = steps.to_vec();
+    for text in steps
+        .iter_mut()
+        .flat_map(|step| step.args.iter_mut().chain(&mut step.stdin))
+    {
+        if let Some(check) = check {
+            *text = checks::filled(text, &check.values);
+        }
+    }
+    steps
 }
 
 fn given_steps(

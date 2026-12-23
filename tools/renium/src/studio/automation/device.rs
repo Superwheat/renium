@@ -965,13 +965,13 @@ pub(super) mod tests {
                     "stillMoving": ["Main.Timer"],
                     "result": [300, 200],
                     "shot": null,
+                    "looksWrong": ["Shop: 9 px off the left of the screen"],
                 },
                 {
                     "device": "off",
                     "stillMoving": ["Main.Timer"],
                     "result": [300, 200],
                     "shot": null,
-                    "looksWrong": ["Shop: 9 px off the left of the screen"],
                 },
             ] })
         );
@@ -988,6 +988,7 @@ pub(super) mod tests {
     fn a_device_without_a_picture_still_tells_what_looks_wrong_there() {
         crate::daemon::TEST_DAEMON.set(Some(|operation, params| match operation {
             op::DEVICE => json!({ "ok": true, "action": "set", "playRunning": true }),
+            op::UI if params["path"].is_null() => json!({ "ok": true }),
             op::UI if params["player"] == "2" => Value::Null,
             op::UI => {
                 assert_eq!(params["path"], "PlayerGui");

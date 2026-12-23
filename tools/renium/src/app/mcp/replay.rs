@@ -1320,12 +1320,8 @@ mod tests {
         ];
         let settled = game.settled(&steps, false).unwrap();
         assert_eq!(settled.round.failed, Some(1));
-        let answers = settled
-            .round
-            .answers
-            .iter()
-            .map(|answer| answer.args.join(" "));
-        assert_eq!(answers.last().unwrap(), "sc -p 2");
+        let last = settled.round.answers.last().unwrap();
+        assert_eq!(last.args.join(" "), "sc -p 2");
         assert!(!game.running);
         assert_eq!(game.log.len(), 5, "{:?}", game.log);
         assert_eq!(game.log[4], format!("play -x --owned-launch n{}", 2));
