@@ -2,6 +2,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 #[cfg(test)]
 #[path = "explorer_tests.rs"]
 mod workload_tests;
+use std::borrow::Cow;
 use std::fs;
 use std::io::{self, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
@@ -13,10 +14,13 @@ use serde_json::{Map, Value, json};
 use crate::app::output::{OutputMode, print_json_output};
 use crate::app::timing::elapsed_ms;
 use crate::bytecode::edit::has_direct_package_link_child;
-use crate::bytecode::query::{bytecode_selector, parse_property_predicates};
+use crate::bytecode::query::bytecode_selector;
+use crate::bytecode::search::{
+    ClassProperty, FieldScope, Search, StoreInstance, Test, entry, folded,
+};
 use crate::bytecode::{
     bytecode_input_looks_like_settings_file, ensure_bytecode_service_path_segments, fill_rows,
-    read_store, resolve_bytecode_read_input, visit_rows,
+    read_store, resolve_bytecode_read_input, search_rows,
 };
 use crate::cli::{
     BytecodeBatchFields, BytecodeExplorerBatchArgs, BytecodeExplorerBatchOp,
@@ -31,14 +35,13 @@ use crate::editor::paths::{
 use crate::project::commands::load_structural_project;
 use crate::project::config;
 use crate::project::layout::apply_configured_project_layout;
-use crate::rbx::encode::rbx_serialized_property_name_for_logical;
 use crate::roblox::services::{DEFAULT_SYNC_SERVICES, explorer_service_order};
 use crate::settings::bytecode::blocks::RowReader;
 use crate::settings::bytecode::{
     SETTINGS_BINARY_VERSION, SettingsBytecode, SettingsBytecodeInstance,
 };
 use crate::settings::equivalence::reconciliation_property_value_is_default;
-use crate::settings::instance::{self as instance_api, InstanceQuery};
+use crate::settings::instance as instance_api;
 use crate::settings::tree::{editor_service_root_index, settings_children_by_parent};
 use crate::snapshot::import::{is_import_stage_name, parse_services};
 use crate::system::files::{
@@ -227,6 +230,28 @@ pub(crate) fn text_form_prints_fields(raw: &str, form: TextForm) -> bool {
     values
 }
 
+/// The properties and attributes a field request names one by one, each with
+/// whether it is asked for as an attribute (`attr:Owner`) or as a property.
+pub(crate) fn value_fields(raw: &str) -> Vec<(String, Option<bool>)> {
+    let names_value = |field: &&str| {
+        let lower = field.to_ascii_lowercase();
+        let every = ["properties", "attributes"]
+            .iter()
+            .any(|key| lower == *key || node_field_aliases(key).contains(&lower.as_str()));
+        let value = matches!(text_field(&lower, TextForm::Paths), TextField::Value);
+        value && !every && !matches!(lower.as_str(), "" | "ui")
+    };
+    raw.split(',')
+        .map(str::trim)
+        .filter(names_value)
+        .map(|field| match field.split_once(':') {
+            Some(("p" | "prop" | "property", name)) => (name.to_string(), Some(false)),
+            Some(("a" | "attr" | "attribute", name)) => (name.to_string(), Some(true)),
+            _ => (field.to_string(), None),
+        })
+        .collect()
+}
+
 fn text_field(field: &str, form: TextForm) -> TextField {
     let tree_line = || {
         if form == TextForm::Tree {
@@ -276,6 +301,26 @@ struct BytecodeExplorerBatchContext<'a> {
 }
 
 impl BytecodeExplorerBatchContext<'_> {
+    /// Of the instances at `indices`, in rising order, those that match.
+    fn search(&mut self, indices: &[usize], search: &Search) -> Result<HashSet<usize>> {
+        let mut found = HashSet::new();
+        let paths = (
+            self.service_path_segments_by_index,
+            self.service_path_ordinals_by_index,
+        );
+        let rows = self.rows.as_deref();
+        search_rows(
+            self.document,
+            rows,
+            paths,
+            indices,
+            (search, None),
+            |instance| found.insert(instance.index),
+        )?;
+        search.check(!found.is_empty())?;
+        Ok(found)
+    }
+
     /// Gives the instances at `indices` their stored values where a node of
     /// `mode` and `fields` shows values.
     fn fill(
@@ -632,30 +677,6 @@ fn requested_property_field(fields: Option<&HashSet<String>>, key: &str) -> bool
     })
 }
 
-fn requested_property_field_for_class(
-    fields: Option<&HashSet<String>>,
-    class_name: &str,
-    key: &str,
-) -> bool {
-    if requested_property_field(fields, key) {
-        return true;
-    }
-    let Some(fields) = fields else {
-        return false;
-    };
-    let Ok(database) = rbx_reflection_database::get() else {
-        return false;
-    };
-    fields.iter().any(|field| {
-        let requested = ["p:", "prop:", "property:"]
-            .iter()
-            .find_map(|prefix| field.strip_prefix(prefix))
-            .unwrap_or(field);
-        rbx_serialized_property_name_for_logical(database, class_name, requested)
-            .is_some_and(|name| name.eq_ignore_ascii_case(key))
-    })
-}
-
 fn requested_attribute_field(fields: Option<&HashSet<String>>, key: &str) -> bool {
     fields.is_some_and(|fields| {
         fields.iter().any(|field| {
@@ -705,43 +726,38 @@ fn filtered_record(
     } else {
         requested_field(Some(fields), "properties", node_field_aliases("properties"))
     };
+    let of_ui = |class_name: &str, name: &str, value: &Value| {
+        fields.contains("ui")
+            && UI_PROPERTIES.contains(&name)
+            && !reconciliation_property_value_is_default(class_name, name, value)
+    };
     let mut filtered = record
         .iter()
         .filter(|(name, value)| {
-            if include_all || include_all_key {
-                true
-            } else if attribute_record {
-                requested_attribute_field(Some(fields), name)
-            } else {
-                class_name.is_some_and(|class_name| {
-                    requested_property_field_for_class(Some(fields), class_name, name)
-                        || fields.contains("ui")
-                            && UI_PROPERTIES.contains(&name.as_str())
-                            && !reconciliation_property_value_is_default(class_name, name, value)
-                })
-            }
+            include_all
+                || include_all_key
+                || attribute_record && requested_attribute_field(Some(fields), name)
+                || class_name.is_some_and(|class_name| of_ui(class_name, name, value))
         })
         .map(|(name, value)| (name.clone(), value.clone()))
         .collect::<Map<String, Value>>();
-    if !attribute_record && let Some(class_name) = class_name {
-        for field in fields {
-            let requested = ["p:", "prop:", "property:"]
-                .iter()
-                .find_map(|prefix| field.strip_prefix(prefix))
-                .unwrap_or(field);
-            let serialized_name = rbx_reflection_database::get().ok().and_then(|database| {
-                rbx_serialized_property_name_for_logical(database, class_name, requested)
-            });
-            if !record.keys().any(|name| {
-                name.eq_ignore_ascii_case(requested)
-                    || serialized_name
-                        .is_some_and(|serialized| name.eq_ignore_ascii_case(serialized))
-            }) && let Some((name, value)) =
-                super::reflected_property_default(class_name, requested)
-            {
-                filtered.entry(name).or_insert(value);
+    for (class_name, field) in class_name
+        .iter()
+        .flat_map(|class| fields.iter().map(move |f| (class, f)))
+    {
+        let asked = ["p:", "prop:", "property:"]
+            .iter()
+            .find_map(|prefix| field.strip_prefix(prefix))
+            .unwrap_or(field);
+        let property = ClassProperty::of(class_name, asked);
+        let held = property.held_in(record);
+        if held.is_empty() {
+            let value = property.read(|name| entry(record, name).map(Cow::Borrowed));
+            if let Some((name, value)) = property.name.zip(value) {
+                filtered.insert(name.to_string(), value.into_owned());
             }
         }
+        filtered.extend(held);
     }
     (include_all || include_all_key || !filtered.is_empty()).then_some(Value::Object(filtered))
 }
@@ -1159,71 +1175,37 @@ fn bytecode_explorer_batch_op_json(
                 insert_top_field(&mut response, mode, "found", Value::Bool(false));
                 return Ok(Value::Object(response));
             };
-            let groups = explorer_search_groups(query);
+            let search = Test::query(query)?.map(|test| Search::new(vec![test]));
             let mut match_indices = Vec::new();
-            let mut truncated = false;
             let mut visible_indices = HashSet::new();
-            {
-                let mut candidates = vec![root_index];
-                let mut cursor = 0usize;
-                while cursor < candidates.len() {
-                    if let Some(children) = ctx.children_by_parent.get(candidates[cursor]) {
-                        candidates.extend(children.iter().copied());
-                    }
-                    cursor += 1;
+            let mut candidates = vec![root_index];
+            let mut cursor = 0usize;
+            while cursor < candidates.len() {
+                if let Some(children) = ctx.children_by_parent.get(candidates[cursor]) {
+                    candidates.extend(children.iter().copied());
                 }
-                // A search of values reads them in the order of the store,
-                // and the matches are taken in the order of the tree.
-                let paths = ctx.service_path_segments_by_index;
-                let compared = explorer_search_value_names(&groups);
-                let mut matched = None;
-                if !query.trim().is_empty() && !compared.is_empty() {
-                    let mut rows = candidates.clone();
-                    rows.sort_unstable();
-                    let mut found = HashSet::new();
-                    visit_rows(
-                        ctx.document,
-                        ctx.rows.as_deref(),
-                        &rows,
-                        Some(|name: &str| explorer_search_reads(&compared, name)),
-                        |document, index| {
-                            if explorer_search_instance_matches(document, paths, index, &groups) {
-                                found.insert(index);
-                            }
-                            true
-                        },
-                    )?;
-                    matched = Some(found);
-                }
-                for index in candidates {
-                    if query.trim().is_empty()
-                        || matched.as_ref().map_or_else(
-                            || {
-                                explorer_search_instance_matches(
-                                    ctx.document,
-                                    paths,
-                                    index,
-                                    &groups,
-                                )
-                            },
-                            |found| found.contains(&index),
-                        )
-                    {
-                        if limit > 0 && match_indices.len() >= limit {
-                            truncated = true;
-                            break;
-                        }
-                        match_indices.push(index);
-                        let mut current = Some(index);
-                        while let Some(ancestor_index) = current {
-                            if !visible_indices.insert(ancestor_index)
-                                || ancestor_index == root_index
-                            {
-                                break;
-                            }
-                            current = ctx.document.instances[ancestor_index].parent_index;
-                        }
+                cursor += 1;
+            }
+            // A search reads values in the order of the store, and the
+            // matches are taken in the order of the tree.
+            if let Some(search) = search {
+                let mut rows = candidates.clone();
+                rows.sort_unstable();
+                let found = ctx.search(&rows, &search)?;
+                candidates.retain(|index| found.contains(index));
+            }
+            let truncated = limit > 0 && candidates.len() > limit;
+            if truncated {
+                candidates.truncate(limit);
+            }
+            for index in candidates {
+                match_indices.push(index);
+                let mut current = Some(index);
+                while let Some(ancestor_index) = current {
+                    if !visible_indices.insert(ancestor_index) || ancestor_index == root_index {
+                        break;
                     }
+                    current = ctx.document.instances[ancestor_index].parent_index;
                 }
             }
             visible_indices.insert(root_index);
@@ -1276,31 +1258,28 @@ fn bytecode_explorer_batch_op_json(
             }
         }
         "find" => {
-            let query = InstanceQuery {
-                name: op.name.clone(),
-                class_name: op.class_name.clone(),
-                parent_settings_id: op.parent_settings_id.clone(),
-                tag: op.tag.clone(),
-                properties: parse_property_predicates(&op.properties)?,
-                attributes: parse_property_predicates(&op.attributes)?,
-            };
+            let mut tests = Vec::new();
+            tests.extend((op.name.as_deref()).map(Test::named).transpose()?);
+            tests.extend(op.class_name.as_deref().map(Test::kind));
+            tests.extend(op.tag.as_deref().map(Test::tagged));
+            for property in &op.properties {
+                tests.push(Test::compared(property, FieldScope::Property)?);
+            }
+            for attribute in &op.attributes {
+                tests.push(Test::compared(attribute, FieldScope::Attribute)?);
+            }
             let limit = op.limit.unwrap_or(20);
-            let all = (0..ctx.document.instances.len()).collect::<Vec<_>>();
-            let mut match_indices = Vec::new();
-            visit_rows(
-                ctx.document,
-                ctx.rows.as_deref(),
-                &all,
-                query
-                    .reads_values()
-                    .then_some(|name: &str| query.reads(name)),
-                |document, index| {
-                    if instance_api::matches_query(document, &document.instances[index], &query) {
-                        match_indices.push(index);
-                    }
-                    true
-                },
-            )?;
+            let instances = &ctx.document.instances;
+            let under = |index: &usize| {
+                op.parent_settings_id.as_ref().is_none_or(|parent| {
+                    let above = instances[*index].parent_index;
+                    above.is_some_and(|above| instances[above].settings_id == *parent)
+                })
+            };
+            let scoped = (0..instances.len()).filter(under).collect::<Vec<_>>();
+            let found = ctx.search(&scoped, &Search::new(tests))?;
+            let mut match_indices = scoped;
+            match_indices.retain(|index| found.contains(index));
             let truncated = limit > 0 && match_indices.len() > limit;
             if limit > 0 {
                 match_indices.truncate(limit);
@@ -1606,284 +1585,6 @@ impl BytecodeNodeProjection<'_> {
         }
         node
     }
-}
-
-pub(crate) fn explorer_search_groups(query: &str) -> Vec<Vec<String>> {
-    let mut groups = vec![Vec::new()];
-    for token in query.split_whitespace() {
-        if token.eq_ignore_ascii_case("or") {
-            groups.push(Vec::new());
-        } else if !token.eq_ignore_ascii_case("and") {
-            let trimmed = token.trim_matches(|c| c == '(' || c == ')');
-            if !trimmed.is_empty() {
-                groups
-                    .last_mut()
-                    .expect("search groups starts with one group")
-                    .push(trimmed.to_string());
-            }
-        }
-    }
-    groups
-        .into_iter()
-        .filter(|group| !group.is_empty())
-        .collect()
-}
-
-pub(crate) fn explorer_search_instance_matches(
-    document: &SettingsBytecode,
-    path_segments_by_index: &[Option<Vec<String>>],
-    index: usize,
-    groups: &[Vec<String>],
-) -> bool {
-    groups.iter().any(|group| {
-        let mut token_index = 0usize;
-        while token_index < group.len() {
-            let token = &group[token_index];
-            let next = group.get(token_index + 1).map(String::as_str);
-            let next_value = group.get(token_index + 2).map_or("", String::as_str);
-            if let Some(operator) = next.filter(|next| SEARCH_OPERATORS.contains(next)) {
-                if !explorer_search_property_matches(document, index, token, operator, next_value) {
-                    return false;
-                }
-                token_index += 3;
-                continue;
-            }
-            if !explorer_search_token_matches(document, path_segments_by_index, index, token) {
-                return false;
-            }
-            token_index += 1;
-        }
-        true
-    })
-}
-
-/// What a search token compares a property by, in the order a token is
-/// split at them.
-const SEARCH_OPERATORS: [&str; 8] = ["==", "!=", "~=", "<=", ">=", "=", "<", ">"];
-
-/// The compacted names of the properties and attributes a search compares,
-/// with `tags` for a tag: none where it reads no stored values.
-pub(crate) fn explorer_search_value_names(groups: &[Vec<String>]) -> HashSet<String> {
-    let mut names = HashSet::new();
-    for group in groups {
-        let mut index = 0;
-        while index < group.len() {
-            let token = group[index].as_str();
-            if (group.get(index + 1)).is_some_and(|next| SEARCH_OPERATORS.contains(&next.as_str()))
-            {
-                names.insert(explorer_search_compact(token));
-                index += 3;
-                continue;
-            }
-            index += 1;
-            match token.split_once(':') {
-                Some((prefix, _)) if prefix.eq_ignore_ascii_case("is") => {}
-                Some((prefix, _)) if prefix.eq_ignore_ascii_case("tag") => {
-                    names.insert("tags".to_string());
-                }
-                _ => {
-                    let compared =
-                        (SEARCH_OPERATORS.iter()).find_map(|operator| token.split_once(operator));
-                    names.extend(compared.map(|(name, _)| explorer_search_compact(name)));
-                }
-            }
-        }
-    }
-    names
-}
-
-/// Whether a search that compares the properties `names` reads the stored
-/// property `name`: one of those, or the attributes.
-pub(crate) fn explorer_search_reads(names: &HashSet<String>, name: &str) -> bool {
-    name == "Attributes" || names.contains(&explorer_search_compact(name))
-}
-
-fn explorer_search_token_matches(
-    document: &SettingsBytecode,
-    path_segments_by_index: &[Option<Vec<String>>],
-    index: usize,
-    token: &str,
-) -> bool {
-    if let Some((prefix, value)) = token.split_once(':') {
-        if prefix.eq_ignore_ascii_case("is") {
-            return explorer_search_compact(&document.instances[index].class_name)
-                == explorer_search_compact(value);
-        }
-        if prefix.eq_ignore_ascii_case("tag") {
-            return explorer_search_tags(&document.instances[index])
-                .iter()
-                .any(|tag| tag.contains(&explorer_search_compact(value)));
-        }
-    }
-    for operator in SEARCH_OPERATORS {
-        if let Some((property_name, expected)) = token.split_once(operator) {
-            return explorer_search_property_matches(
-                document,
-                index,
-                property_name,
-                operator,
-                expected,
-            );
-        }
-    }
-    if token.contains('.') || token == "*" || token == "**" {
-        return explorer_search_path_matches(path_segments_by_index, index, token);
-    }
-    explorer_search_compact(&document.instances[index].name)
-        .contains(&explorer_search_compact(token))
-}
-
-fn explorer_search_path_matches(
-    path_segments_by_index: &[Option<Vec<String>>],
-    index: usize,
-    pattern: &str,
-) -> bool {
-    let Some(Some(path_segments)) = path_segments_by_index.get(index) else {
-        return false;
-    };
-    let path = path_segments
-        .iter()
-        .map(|segment| explorer_search_compact(segment))
-        .collect::<Vec<_>>();
-    let parts = pattern
-        .split('.')
-        .filter(|part| !part.is_empty())
-        .map(explorer_search_compact)
-        .collect::<Vec<_>>();
-    if parts.is_empty() {
-        return false;
-    }
-    fn at(parts: &[String], path: &[String], part_index: usize, path_index: usize) -> bool {
-        if part_index == parts.len() {
-            return path_index == path.len();
-        }
-        if parts[part_index] == "**" {
-            return true;
-        }
-        if path_index >= path.len() {
-            return false;
-        }
-        if parts[part_index] == "*" || parts[part_index] == path[path_index] {
-            return at(parts, path, part_index + 1, path_index + 1);
-        }
-        false
-    }
-    (0..path.len()).any(|start| at(&parts, &path, 0, start))
-}
-
-fn explorer_search_property_matches(
-    document: &SettingsBytecode,
-    index: usize,
-    property_name: &str,
-    operator: &str,
-    expected: &str,
-) -> bool {
-    let Some(actual) = explorer_search_property_value(document, index, property_name) else {
-        return false;
-    };
-    let actual_text = explorer_search_value_text(&actual);
-    let actual_number = actual_text.parse::<f64>().ok();
-    let expected_number = expected.parse::<f64>().ok();
-    if matches!(operator, "<" | ">" | "<=" | ">=") {
-        let (Some(actual_number), Some(expected_number)) = (actual_number, expected_number) else {
-            return false;
-        };
-        return match operator {
-            "<" => actual_number < expected_number,
-            ">" => actual_number > expected_number,
-            "<=" => actual_number <= expected_number,
-            _ => actual_number >= expected_number,
-        };
-    }
-    let actual_compact = explorer_search_compact(&actual_text);
-    let expected_compact = explorer_search_compact(expected);
-    if operator == "!=" || operator == "~=" {
-        !actual_compact.contains(&expected_compact)
-    } else {
-        actual_compact.contains(&expected_compact)
-    }
-}
-
-fn explorer_search_property_value(
-    document: &SettingsBytecode,
-    index: usize,
-    property_name: &str,
-) -> Option<Value> {
-    let instance = document.instances.get(index)?;
-    let wanted = explorer_search_compact(property_name);
-    match wanted.as_str() {
-        "name" => return Some(Value::String(instance.name.clone())),
-        "classname" | "class" => return Some(Value::String(instance.class_name.clone())),
-        "parent" => {
-            return Some(
-                instance
-                    .parent_index
-                    .and_then(|parent_index| document.instances.get(parent_index))
-                    .map_or(Value::Null, |parent| Value::String(parent.name.clone())),
-            );
-        }
-        _ => {}
-    }
-    instance
-        .properties
-        .iter()
-        .chain(instance.attributes.iter())
-        .find_map(|(name, value)| (explorer_search_compact(name) == wanted).then(|| value.clone()))
-        .or_else(|| {
-            super::reflected_property_default(&instance.class_name, property_name)
-                .map(|(_, value)| value)
-        })
-}
-
-fn explorer_search_tags(instance: &SettingsBytecodeInstance) -> Vec<String> {
-    ["Tags", "tags"]
-        .iter()
-        .find_map(|name| {
-            instance
-                .properties
-                .get(*name)
-                .or_else(|| instance.attributes.get(*name))
-        })
-        .map(|value| {
-            if let Value::Array(values) = value {
-                values
-                    .iter()
-                    .map(explorer_search_value_text)
-                    .map(|text| explorer_search_compact(&text))
-                    .filter(|text| !text.is_empty())
-                    .collect()
-            } else {
-                let text = explorer_search_compact(&explorer_search_value_text(value));
-                if text.is_empty() {
-                    Vec::new()
-                } else {
-                    vec![text]
-                }
-            }
-        })
-        .unwrap_or_default()
-}
-
-fn explorer_search_value_text(value: &Value) -> String {
-    match value {
-        Value::Null => String::new(),
-        Value::Bool(value) => value.to_string(),
-        Value::Number(value) => value.to_string(),
-        Value::String(value) => value.clone(),
-        Value::Object(map) => map.get("name").and_then(Value::as_str).map_or_else(
-            || serde_json::to_string(value).unwrap_or_default(),
-            str::to_string,
-        ),
-        Value::Array(_) => serde_json::to_string(value).unwrap_or_default(),
-    }
-}
-
-fn explorer_search_compact(value: &str) -> String {
-    value
-        .chars()
-        .filter(|ch| !ch.is_whitespace())
-        .flat_map(char::to_lowercase)
-        .collect()
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -2272,11 +1973,11 @@ impl ExplorerDaemonState {
     }
 
     fn build_search_view(&self, search_id: u64, query: &str) -> ExplorerSearchView {
-        let groups = explorer_search_groups(query);
-        let fast_name_groups = explorer_search_fast_name_groups(&groups);
         let mut services = HashMap::new();
         let mut match_count = 0;
-        if !groups.is_empty() {
+        // A query still being typed may not be one yet; it matches nothing.
+        if let Ok(Some(test)) = Test::query(query) {
+            let search = Search::new(vec![test]);
             for service in &self.services {
                 let Some(state) = self.service_states.get(service) else {
                     continue;
@@ -2287,19 +1988,12 @@ impl ExplorerDaemonState {
                 let mut visible = vec![false; document.instances.len()];
                 let mut matches_by_index = vec![false; document.instances.len()];
                 for (index, match_entry) in matches_by_index.iter_mut().enumerate() {
-                    let matches = if let Some(fast_groups) = fast_name_groups.as_ref() {
-                        explorer_search_fast_name_matches(
-                            state.name_search_text.get(index).map_or("", String::as_str),
-                            fast_groups,
-                        )
-                    } else {
-                        explorer_search_instance_matches(
-                            document,
-                            &state.path_segments_by_index,
-                            index,
-                            &groups,
-                        )
-                    };
+                    let matches = search.matches(&StoreInstance {
+                        document,
+                        index,
+                        paths: (&state.path_segments_by_index, &state.path_ordinals_by_index),
+                        folded_names: Some(&state.name_search_text),
+                    });
                     if !matches {
                         continue;
                     }
@@ -2863,7 +2557,7 @@ impl ExplorerServiceState {
         let name_search_text = document
             .instances
             .iter()
-            .map(|instance| explorer_search_compact(&instance.name))
+            .map(|instance| folded(&instance.name))
             .collect();
         Ok(Self {
             service: service.to_string(),
@@ -2998,39 +2692,6 @@ fn explorer_parent_tree_id(
         || Value::String(explorer_service_tree_id(service)),
         |parent| Value::String(explorer_instance_tree_id(service, &parent.settings_id)),
     )
-}
-
-fn explorer_search_fast_name_groups(groups: &[Vec<String>]) -> Option<Vec<Vec<String>>> {
-    if groups.is_empty() {
-        return None;
-    }
-    let mut out = Vec::new();
-    for group in groups {
-        let mut terms = Vec::new();
-        for token in group {
-            if token.contains(':')
-                || token.contains('.')
-                || matches!(token.as_str(), "*" | "**")
-                || token
-                    .chars()
-                    .any(|ch| matches!(ch, '=' | '!' | '<' | '>' | '~'))
-            {
-                return None;
-            }
-            terms.push(explorer_search_compact(token));
-        }
-        if terms.is_empty() {
-            return None;
-        }
-        out.push(terms);
-    }
-    Some(out)
-}
-
-fn explorer_search_fast_name_matches(name: &str, groups: &[Vec<String>]) -> bool {
-    groups
-        .iter()
-        .any(|group| group.iter().all(|term| name.contains(term)))
 }
 
 fn explorer_error(request_id: u64, code: &str, message: &str) -> Value {

@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
@@ -8,7 +10,9 @@ use rbx_reflection::{DataType, PropertyKind, PropertySerialization, ReflectionDa
 use serde_json::{Map, Value, json};
 
 use crate::app::output::print_json_output;
+use crate::bytecode::edit::{part_of_property, part_of_value};
 use crate::bytecode::explorer::compact_path_string;
+use crate::bytecode::search::{self, Search, Searched, Test};
 use crate::cli::{ComparePlaceArgs, QueryPlaceArgs};
 use crate::editor::sync::is_lua_source_class;
 use crate::project::config;
@@ -77,18 +81,20 @@ fn missing_place_file_error(path: &Path) -> anyhow::Error {
 }
 
 pub(super) fn place_dom(path: &Path) -> Result<RbxWeakDom> {
+    file_format(path)?.read(path)
+}
+
+/// The format of a place or model file that is there.
+fn file_format(path: &Path) -> Result<RbxPlaceFormat> {
     if !path.is_file() {
         return Err(missing_place_file_error(path));
     }
-    RbxPlaceFormat::from_path(path)?.read(path)
+    RbxPlaceFormat::of_file(path)
 }
 
 /// `place_dom` as `RbxPlaceFormat::read_sparse` reads it.
 pub(super) fn sparse_place_dom(path: &Path) -> Result<rbx_binary::SparseDom> {
-    if !path.is_file() {
-        return Err(missing_place_file_error(path));
-    }
-    RbxPlaceFormat::from_path(path)?.read_sparse(path)
+    file_format(path)?.read_sparse(path)
 }
 
 fn descendants(dom: &RbxWeakDom) -> Descendants<'_> {
@@ -247,10 +253,80 @@ fn migrated_property<'a>(
     })
 }
 
+/// One instance of a place file as a search reads it.
+struct PlaceInstance<'a> {
+    dom: &'a RbxWeakDom,
+    paths: &'a RefCell<RbxDomPaths<'a>>,
+    referent: RbxRef,
+    instance: &'a RbxInstance,
+    database: &'a ReflectionDatabase<'a>,
+}
+
+impl PlaceInstance<'_> {
+    fn value(&self, name: &str, value: &RbxVariant) -> Value {
+        if let RbxVariant::Ref(target) = value {
+            if self.dom.get_by_ref(*target).is_none() {
+                return Value::Null;
+            }
+            let (path, ordinals) = self.paths.borrow_mut().parts(*target);
+            return search::reference_to(&path, &ordinals);
+        }
+        let class_name = self.instance.class.as_str();
+        let descriptor = rbx_property_descriptor(self.database, class_name, name);
+        let refs = BytecodeModelImportRefs::default();
+        rbx_variant_to_settings_json(value, descriptor, self.database, &refs).unwrap_or(Value::Null)
+    }
+
+    fn attributes(&self) -> impl Iterator<Item = (&String, &RbxVariant)> {
+        let held = self.instance.properties.get(&Ustr::from("Attributes"));
+        let attributes = held.and_then(|value| match value {
+            RbxVariant::Attributes(attributes) => Some(attributes),
+            _ => None,
+        });
+        attributes
+            .into_iter()
+            .flat_map(|attributes| attributes.iter())
+    }
+}
+
+impl Searched for PlaceInstance<'_> {
+    fn name(&self) -> &str {
+        &self.instance.name
+    }
+
+    fn class_name(&self) -> &str {
+        self.instance.class.as_str()
+    }
+
+    fn is_service(&self) -> bool {
+        self.instance.parent() == self.dom.root_ref() && is_service_class(self.class_name())
+    }
+
+    fn path(&self) -> (Cow<'_, [String]>, Cow<'_, [usize]>) {
+        let (path, ordinals) = self.paths.borrow_mut().parts(self.referent);
+        (path.into(), ordinals.into())
+    }
+
+    fn property(&self, name: &str) -> Option<Cow<'_, Value>> {
+        let (name, value) = saved_property(self.instance, None, name)?;
+        Some(Cow::Owned(self.value(name, value)))
+    }
+
+    fn attribute(&self, name: &str) -> Option<Cow<'_, Value>> {
+        let mut attributes = self.attributes();
+        let (name, value) = attributes.find(|(held, _)| held.eq_ignore_ascii_case(name))?;
+        Some(Cow::Owned(self.value(name, value)))
+    }
+
+    fn attribute_names(&self) -> Vec<String> {
+        self.attributes().map(|(name, _)| name.clone()).collect()
+    }
+}
+
 /// A serialized property missing from the file loads as the class default
 /// (`defaulted`, e.g. a place saved before the property existed). Properties
-/// Roblox derives from others instead of saving (Position, BrickColor) are
-/// `notSaved`; names the class does not have are `unknown`.
+/// Roblox derives from others instead of saving (BrickColor) are `notSaved`;
+/// names the class does not have are `unknown`.
 fn insert_property_values(
     result: &mut Value,
     dom: &RbxWeakDom,
@@ -314,6 +390,16 @@ fn insert_property_values(
                     );
                     continue;
                 }
+                // Position is read from the CFrame it is a part of.
+                let part = part_of_property(class_name, logical).and_then(|whole| {
+                    let (_, value) = saved_property(instance, None, whole)?;
+                    let value = property_value(dom, paths, class_name, whole, value, database);
+                    part_of_value(&value, logical)
+                });
+                if let Some(part) = part {
+                    values.insert(logical.to_string(), part);
+                    continue;
+                }
                 let serialized = !matches!(
                     rbx_property_descriptor(database, class_name, logical)
                         .map(|property| &property.kind),
@@ -352,27 +438,32 @@ fn insert_property_values(
 }
 
 pub(crate) fn query_place(args: QueryPlaceArgs) -> Result<()> {
-    let query = args
-        .query
-        .as_deref()
-        .map(str::trim)
-        .filter(|query| !query.is_empty())
-        .map(str::to_ascii_lowercase);
+    let mut tests = Vec::new();
+    tests.extend(
+        args.query
+            .as_deref()
+            .map(Test::query)
+            .transpose()?
+            .flatten(),
+    );
     // Repeated selectors of one kind match any of their values, so one decode
     // of the place answers several lookups.
     let names = non_empty(&args.name);
+    if !names.is_empty() {
+        let named = names.into_iter().map(Test::named);
+        tests.push(Test::Any(named.collect::<Result<_>>()?));
+    }
     let class_names = non_empty(&args.class_name);
+    if !class_names.is_empty() {
+        tests.push(Test::Any(class_names.into_iter().map(Test::kind).collect()));
+    }
     let sources = non_empty(&args.source);
-    if query.is_none() && names.is_empty() && class_names.is_empty() && sources.is_empty() {
+    if tests.is_empty() && sources.is_empty() {
         bail!("Provide a query, --name, --class, or --source");
     }
+    let search = Search::new(tests);
     let properties = PropertyRequest::parse(&args.props)?;
-    let database = match properties {
-        Some(_) => {
-            Some(rbx_reflection_database::get().context("Failed to load Roblox reflection DB")?)
-        }
-        None => None,
-    };
+    let database = rbx_reflection_database::get().context("Failed to load Roblox reflection DB")?;
 
     let dom = place_dom(&args.input)?;
     let limit = if args.all {
@@ -380,7 +471,7 @@ pub(crate) fn query_place(args: QueryPlaceArgs) -> Result<()> {
     } else {
         args.limit.get()
     };
-    let mut paths = RbxDomPaths::new(&dom);
+    let paths = RefCell::new(RbxDomPaths::new(&dom));
     let mut matches = Vec::new();
     let mut truncated = false;
     let mut searched = 0usize;
@@ -389,40 +480,34 @@ pub(crate) fn query_place(args: QueryPlaceArgs) -> Result<()> {
             continue;
         };
         searched += 1;
-        if !names.is_empty() && !names.iter().any(|name| instance.name == *name)
-            || !class_names.is_empty()
-                && !class_names
-                    .iter()
-                    .any(|class_name| instance.class.as_str() == *class_name)
-            || !sources.is_empty()
-                && script_source(&dom, referent).is_none_or(|candidate| {
-                    !sources.iter().any(|source| candidate.contains(source))
-                })
-            || query.as_ref().is_some_and(|query| {
-                !instance.name.to_ascii_lowercase().contains(query)
-                    && !instance.class.as_str().to_ascii_lowercase().contains(query)
-            })
-        {
+        let holds_source = sources.is_empty()
+            || script_source(&dom, referent)
+                .is_some_and(|text| sources.iter().any(|source| text.contains(source)));
+        let candidate = PlaceInstance {
+            dom: &dom,
+            paths: &paths,
+            referent,
+            instance,
+            database,
+        };
+        if !holds_source || !search.matches(&candidate) {
             continue;
         }
         if matches.len() == limit {
             truncated = true;
             break;
         }
-        let mut result = query_result(&dom, &mut paths, referent);
-        if let (Some(properties), Some(database)) = (&properties, database) {
-            insert_property_values(
-                &mut result,
-                &dom,
-                &mut paths,
-                referent,
-                properties,
-                database,
-            );
+        let paths = &mut paths.borrow_mut();
+        let mut result = query_result(&dom, paths, referent);
+        if let Some(properties) = &properties {
+            insert_property_values(&mut result, &dom, paths, referent, properties, database);
         }
         matches.push(result);
     }
 
+    if !truncated {
+        search.check(!matches.is_empty())?;
+    }
     let mut result = json!({
         "ok": true,
         "input": args.input,
@@ -431,9 +516,7 @@ pub(crate) fn query_place(args: QueryPlaceArgs) -> Result<()> {
         "truncated": truncated,
     });
     if result["matches"].as_array().is_some_and(Vec::is_empty) && sources.is_empty() {
-        result["hint"] = json!(
-            "A query matches instance names and classes only; use -s TEXT to search script source"
-        );
+        result["hint"] = json!("Script source is searched with -s TEXT");
     }
     if crate::app::output::compact_text_output() {
         compact_query_text(&mut result);
@@ -547,9 +630,7 @@ impl PlaceScripts {
         if path.is_dir() {
             return Ok(Self::of_dom(&project_dom(path)?));
         }
-        if !path.is_file() {
-            bail!("Place file does not exist: {}", path.display());
-        }
+        let format = file_format(path)?;
         let database =
             rbx_reflection_database::get().context("Failed to load Roblox reflection DB")?;
         let kept = (database.classes.keys())
@@ -558,7 +639,7 @@ impl PlaceScripts {
                 (class.to_string(), kept.into_iter().collect())
             })
             .collect();
-        let Some(flat) = RbxPlaceFormat::from_path(path)?.read_flat(path, kept)? else {
+        let Some(flat) = format.read_flat(path, kept)? else {
             return Ok(Self::of_dom(&place_dom(path)?));
         };
         let segment = |index: usize| {
@@ -883,7 +964,7 @@ fn compare_places(mut args: ComparePlaceArgs, project: Option<&Path>) -> Result<
         let dom = if path.is_dir() {
             project_dom(path)?
         } else {
-            RbxPlaceFormat::from_path(path)?.read_for_comparison(path)?
+            file_format(path)?.read_for_comparison(path)?
         };
         // The file's bytes and what they unpacked to go back to the system.
         crate::daemon::memory::release_between_phases();

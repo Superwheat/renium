@@ -1,0 +1,1366 @@
+//! The query language of `rbx f`, `rbx q`, `--where`, `rbx bb` and the
+//! editor's Explorer: what a query says and whether an instance matches it.
+//! What a query says that no instance could answer is an error that names
+//! the nearest form, never an empty result.
+
+use std::borrow::Cow;
+use std::cell::{Cell, OnceCell, RefCell};
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::rc::Rc;
+
+use anyhow::{Context, Result, bail, ensure};
+use rbx_reflection::DataType;
+use serde_json::{Map, Value, json};
+
+use crate::bytecode::edit::{part_of_property, part_of_value};
+use crate::bytecode::explorer::compact_path_string;
+use crate::bytecode::value_text::{Place, same_number, value_text};
+use crate::bytecode::{
+    closest_property_names, high_level_split_path, reflected_property_default,
+    reflected_property_names, split_inline_ordinals,
+};
+use crate::rbx::decode::rbx_reflection_class_is_a;
+use crate::rbx::encode::{
+    json_to_rbx_color3, rbx_logical_property_name, rbx_property_descriptor,
+    rbx_serialized_property_name_for_logical, saved_property, strip_enum_prefix,
+};
+use crate::settings::bytecode::{SettingsBytecode, settings_reference_index};
+use crate::settings::equivalence::legacy_property_migration;
+
+pub(crate) const FORMS: &str = "words match names, is:Class, tag:Name, Prop=value, Size.Y>50, * for any text (Text=*Buy*), `and`, `or`, `not`, and quotes around text with spaces (Text=\"Play now\")";
+
+/// What a search reads of an instance of a store or a place file.
+pub(crate) trait Searched {
+    fn name(&self) -> &str;
+    fn folded_name(&self) -> Cow<'_, str> {
+        Cow::Owned(folded(self.name()))
+    }
+    fn class_name(&self) -> &str;
+    fn is_service(&self) -> bool;
+    /// The names from its service down to it, each with its ordinal among
+    /// siblings of that name.
+    fn path(&self) -> (Cow<'_, [String]>, Cow<'_, [usize]>);
+    /// The value held under exactly this property name, or under one that
+    /// differs from it in case; a reference holds the path of its target.
+    fn property(&self, name: &str) -> Option<Cow<'_, Value>>;
+    fn attribute(&self, name: &str) -> Option<Cow<'_, Value>>;
+    fn attribute_names(&self) -> Vec<String>;
+}
+
+/// The entry of a map under `name`, or under a name that differs in case.
+pub(crate) fn entry<'a>(map: &'a Map<String, Value>, name: &str) -> Option<&'a Value> {
+    map.get(name).or_else(|| {
+        map.iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value)
+    })
+}
+
+/// A reference as searches and printed values name it: by its target's path.
+pub(crate) fn reference_to(segments: &[String], ordinals: &[usize]) -> Value {
+    json!({ "_type": "Ref", "pathSegments": segments, "pathOrdinals": ordinals })
+}
+
+pub(crate) type PathParts<'a> = (&'a [Option<Vec<String>>], &'a [Option<Vec<usize>>]);
+
+/// One instance of a store, whose document holds the values a search reads.
+pub(crate) struct StoreInstance<'a> {
+    pub(crate) document: &'a SettingsBytecode,
+    pub(crate) index: usize,
+    pub(crate) paths: PathParts<'a>,
+    /// The `folded` names of the document's instances, where they are kept.
+    pub(crate) folded_names: Option<&'a [String]>,
+}
+
+impl StoreInstance<'_> {
+    fn path_of(&self, index: usize) -> (&[String], &[usize]) {
+        let (segments, ordinals) = self.paths;
+        (
+            segments
+                .get(index)
+                .and_then(Option::as_deref)
+                .unwrap_or(&[]),
+            ordinals
+                .get(index)
+                .and_then(Option::as_deref)
+                .unwrap_or(&[]),
+        )
+    }
+
+    fn reference(&self, object: &Map<String, Value>) -> Value {
+        if object.contains_key("pathSegments") {
+            return Value::Object(object.clone());
+        }
+        let instances = &self.document.instances;
+        let by_index = object
+            .get("instanceIndex")
+            .and_then(settings_reference_index);
+        let target = by_index.or_else(|| {
+            let id = object.get("settingsId")?.as_str()?;
+            instances.iter().position(|other| other.settings_id == id)
+        });
+        target.map_or(Value::Null, |target| {
+            let (segments, ordinals) = self.path_of(target);
+            reference_to(segments, ordinals)
+        })
+    }
+}
+
+impl Searched for StoreInstance<'_> {
+    fn name(&self) -> &str {
+        &self.document.instances[self.index].name
+    }
+
+    fn folded_name(&self) -> Cow<'_, str> {
+        self.folded_names
+            .and_then(|names| names.get(self.index))
+            .map_or_else(|| Cow::Owned(folded(self.name())), |name| name.into())
+    }
+
+    fn class_name(&self) -> &str {
+        &self.document.instances[self.index].class_name
+    }
+
+    fn is_service(&self) -> bool {
+        self.document.instances[self.index].parent_index.is_none()
+    }
+
+    fn path(&self) -> (Cow<'_, [String]>, Cow<'_, [usize]>) {
+        let (segments, ordinals) = self.path_of(self.index);
+        (segments.into(), ordinals.into())
+    }
+
+    fn property(&self, name: &str) -> Option<Cow<'_, Value>> {
+        let value = entry(&self.document.instances[self.index].properties, name)?;
+        Some(match value.as_object() {
+            Some(object) if object.get("_type").and_then(Value::as_str) == Some("Ref") => {
+                Cow::Owned(self.reference(object))
+            }
+            _ => Cow::Borrowed(value),
+        })
+    }
+
+    fn attribute(&self, name: &str) -> Option<Cow<'_, Value>> {
+        entry(&self.document.instances[self.index].attributes, name).map(Cow::Borrowed)
+    }
+
+    fn attribute_names(&self) -> Vec<String> {
+        let attributes = &self.document.instances[self.index].attributes;
+        attributes.keys().cloned().collect()
+    }
+}
+
+/// What a property of a class is read from.
+pub(crate) struct ClassProperty {
+    /// The name Roblox gives it; `None` for one the class does not have.
+    pub(crate) name: Option<&'static str>,
+    /// The names it may be held under: as asked for, its own, and those
+    /// Studio saves it under.
+    held: Vec<String>,
+    /// The saved property it is a part of, as Position is of CFrame.
+    whole: Option<&'static str>,
+    /// The class default of it, or of that whole.
+    default: Option<Value>,
+}
+
+impl ClassProperty {
+    pub(crate) fn of(class_name: &str, asked: &str) -> Self {
+        let database = rbx_reflection_database::get().ok();
+        let name =
+            database.and_then(|database| rbx_logical_property_name(database, class_name, asked));
+        let mut held = vec![asked.to_string()];
+        if let (Some(database), Some(name)) = (database, name) {
+            held.push(name.to_string());
+            if let Some((_, migration)) = legacy_property_migration(database, class_name, name) {
+                let names = migration.new_property_names();
+                held.extend(names.iter().map(ToString::to_string));
+            }
+            held.extend(saved_property(class_name, name, Value::Null).map(|(saved, _)| saved));
+            held.extend(
+                rbx_serialized_property_name_for_logical(database, class_name, name)
+                    .map(str::to_string),
+            );
+        }
+        let whole = part_of_property(class_name, asked);
+        let default = reflected_property_default(class_name, whole.unwrap_or(asked));
+        Self {
+            name,
+            held,
+            whole,
+            default: default.map(|(_, value)| value),
+        }
+    }
+
+    /// The entries of a record that hold it, one or, as the four radii of a
+    /// CornerRadius, several.
+    pub(crate) fn held_in(&self, record: &Map<String, Value>) -> Map<String, Value> {
+        let is_held = |name: &String| self.held.iter().any(|held| held.eq_ignore_ascii_case(name));
+        let held = record.iter().filter(|(name, _)| is_held(name));
+        held.map(|(name, value)| (name.clone(), value.clone()))
+            .collect()
+    }
+
+    pub(crate) fn held<'a>(
+        &self,
+        property: impl Fn(&str) -> Option<Cow<'a, Value>>,
+    ) -> Option<Cow<'a, Value>> {
+        self.held.iter().find_map(|name| property(name))
+    }
+
+    /// The value an instance has for it: the one held, its part of a held
+    /// whole, or the class default.
+    pub(crate) fn read<'a>(
+        &self,
+        property: impl Fn(&str) -> Option<Cow<'a, Value>>,
+    ) -> Option<Cow<'a, Value>> {
+        if let Some(held) = self.held(&property) {
+            return Some(held);
+        }
+        let Some(whole) = self.whole else {
+            return self.default.clone().map(Cow::Owned);
+        };
+        let held = property(whole);
+        part_of_value(held.as_deref().or(self.default.as_ref())?, &self.held[0]).map(Cow::Owned)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum FieldScope {
+    Any,
+    Property,
+    Attribute,
+}
+
+/// A property or an attribute by name, or a part of one (`Size.Y`), as every
+/// instance of a search answers for it.
+pub(crate) struct Field {
+    name: String,
+    scope: FieldScope,
+    classes: RefCell<HashMap<String, Rc<ClassProperty>>>,
+    asked: Cell<bool>,
+    answered: Cell<bool>,
+    /// Why the first value read has no such part.
+    no_part: OnceCell<String>,
+    attributes: RefCell<BTreeSet<String>>,
+}
+
+impl Field {
+    /// `@Name` is an attribute whatever the scope.
+    pub(crate) fn new(name: &str, scope: FieldScope) -> Result<Self> {
+        let name = name.trim();
+        let (name, scope) = match name.strip_prefix('@') {
+            Some(attribute) => (attribute, FieldScope::Attribute),
+            None => (name, scope),
+        };
+        if name.is_empty() {
+            bail!("A comparison needs the name of a property or attribute, as in Anchored=true");
+        }
+        if scope != FieldScope::Attribute && name.eq_ignore_ascii_case("Source") {
+            bail!(
+                "Script source is searched with `rbx sg TEXT`, in a place file with `rbx q PLACE -s TEXT`"
+            );
+        }
+        Ok(Self {
+            name: name.to_string(),
+            scope,
+            classes: RefCell::default(),
+            asked: Cell::new(false),
+            answered: Cell::new(false),
+            no_part: OnceCell::new(),
+            attributes: RefCell::default(),
+        })
+    }
+
+    /// The property it names, without the part of it.
+    fn base(&self) -> &str {
+        self.name.split('.').next().unwrap_or(&self.name)
+    }
+
+    fn of_class(&self, class_name: &str) -> Rc<ClassProperty> {
+        if let Some(property) = self.classes.borrow().get(class_name) {
+            return Rc::clone(property);
+        }
+        let property = Rc::new(ClassProperty::of(class_name, self.base()));
+        let mut classes = self.classes.borrow_mut();
+        classes.insert(class_name.to_string(), Rc::clone(&property));
+        property
+    }
+
+    fn metadata(&self, instance: &impl Searched) -> Option<Value> {
+        match self.base().to_ascii_lowercase().as_str() {
+            "name" => Some(json!(instance.name())),
+            "class" | "classname" => Some(json!(instance.class_name())),
+            "parent" => {
+                let (segments, ordinals) = instance.path();
+                let above = segments.len().saturating_sub(1);
+                Some(match above {
+                    0 => Value::Null,
+                    _ => reference_to(&segments[..above], &ordinals[..above]),
+                })
+            }
+            _ => None,
+        }
+    }
+
+    pub(crate) fn value<'a>(&self, instance: &'a impl Searched) -> Option<Cow<'a, Value>> {
+        self.asked.set(true);
+        let of_property = || {
+            if self.scope == FieldScope::Attribute {
+                return None;
+            }
+            self.metadata(instance).map(Cow::Owned).or_else(|| {
+                self.of_class(instance.class_name())
+                    .read(|name| instance.property(name))
+            })
+        };
+        let of_attribute = |name: &str| {
+            let read = || instance.attribute(name);
+            (self.scope != FieldScope::Property).then(read).flatten()
+        };
+        let value = match self.name.split_once('.') {
+            None => of_property().or_else(|| of_attribute(&self.name)),
+            Some((base, parts)) => of_attribute(&self.name).or_else(|| {
+                let mut value = of_property().or_else(|| of_attribute(base))?;
+                for name in parts.split('.') {
+                    let Some(part) = part_of(&value, name) else {
+                        self.no_part.get_or_init(|| self.without_part(&value, name));
+                        return None;
+                    };
+                    value = Cow::Owned(part);
+                }
+                Some(value)
+            }),
+        };
+        if value.is_some() {
+            self.answered.set(true);
+        } else if !self.answered.get() && self.scope != FieldScope::Property {
+            self.attributes
+                .borrow_mut()
+                .extend(instance.attribute_names());
+        }
+        value
+    }
+
+    /// Whether an instance holds a value of its own for it.
+    fn is_held(&self, instance: &impl Searched) -> bool {
+        self.asked.set(true);
+        let held = self.scope != FieldScope::Attribute
+            && self
+                .of_class(instance.class_name())
+                .held(|name| instance.property(name))
+                .is_some()
+            || self.scope != FieldScope::Property && instance.attribute(&self.name).is_some();
+        if held {
+            self.answered.set(true);
+        } else {
+            let mut attributes = self.attributes.borrow_mut();
+            attributes.extend(instance.attribute_names());
+        }
+        held
+    }
+
+    /// The items of the enum `value`, read of an instance of a class, is of.
+    fn enum_items(&self, class_name: &str, value: &Value) -> Vec<&'static str> {
+        let Some(database) =
+            (rbx_reflection_database::get().ok()).filter(|_| value["_type"] == "EnumItem")
+        else {
+            return Vec::new();
+        };
+        let property = (self.of_class(class_name).name)
+            .and_then(|name| rbx_property_descriptor(database, class_name, name));
+        let name = match property.map(|property| &property.data_type) {
+            Some(DataType::Enum(name)) => Some(&**name),
+            _ => value["enumType"].as_str().map(strip_enum_prefix),
+        };
+        name.and_then(|name| database.enums.get(name))
+            .map(|found| found.items.keys().map(|item| &**item).collect())
+            .unwrap_or_default()
+    }
+
+    fn without_part(&self, value: &Value, name: &str) -> String {
+        let base = self.base();
+        let text = value_text(value, Place::Line);
+        match part_names(value).as_slice() {
+            [] => format!("{base} is {text} and has no part {name}"),
+            parts => format!(
+                "{base} is {text} and has no part {name}; its parts are {}",
+                parts
+                    .iter()
+                    .map(|part| format!("{base}.{part}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        }
+    }
+
+    /// What to say of a field none of the instances asked had: nothing where
+    /// one had it or none was asked.
+    pub(crate) fn missing(&self) -> Option<String> {
+        if self.answered.get() || !self.asked.get() {
+            return None;
+        }
+        if let Some(problem) = self.no_part.get() {
+            return Some(problem.clone());
+        }
+        let attributes = self.attributes.borrow();
+        let classes = self.classes.borrow();
+        let properties = classes
+            .keys()
+            .flat_map(|class| reflected_property_names(class));
+        let names = attributes.iter().map(String::as_str).chain(properties);
+        let mut nearest = closest_property_names(self.base(), names);
+        nearest.retain(|name| *name != self.name);
+        let kind = match self.scope {
+            FieldScope::Attribute => "attribute",
+            FieldScope::Property => "property",
+            FieldScope::Any => "property or attribute",
+        };
+        let mut text = format!("No instance here has the {kind} {}", self.name);
+        if !nearest.is_empty() {
+            text.push_str(&format!("; nearest: {}", nearest.join(", ")));
+        } else if self.scope == FieldScope::Attribute && !attributes.is_empty() {
+            let some = attributes.iter().take(5).cloned().collect::<Vec<_>>();
+            text.push_str(&format!("; attributes here: {}", some.join(", ")));
+        }
+        Some(text)
+    }
+
+    /// Whether some class has a property of this name, so that no instance
+    /// having it is an answer and not a mistake.
+    fn is_known(&self) -> bool {
+        self.scope != FieldScope::Attribute
+            && self.no_part.get().is_none()
+            && known_property(self.base()).is_some()
+    }
+
+    fn reads(&self, classes: &HashSet<&str>, names: &mut HashSet<String>) {
+        if self.scope != FieldScope::Property {
+            names.insert("attributes".to_string());
+        }
+        if self.scope == FieldScope::Attribute {
+            return;
+        }
+        for class_name in classes {
+            let property = self.of_class(class_name);
+            let whole = property.whole.into_iter();
+            let held = property.held.iter().map(String::as_str);
+            names.extend(held.chain(whole).map(str::to_ascii_lowercase));
+        }
+    }
+}
+
+/// The property of this name, in any case, that some class has.
+fn known_property(name: &str) -> Option<&'static str> {
+    let classes = rbx_reflection_database::get().ok()?.classes.values();
+    let mut names = classes.flat_map(|class| class.properties.keys());
+    let found = names.find(|known| known.eq_ignore_ascii_case(name));
+    found.map(|name| &**name)
+}
+
+/// The parts `part_of` takes of a value, as they are written after a dot.
+fn part_names(value: &Value) -> Vec<String> {
+    let Some(object) = value.as_object() else {
+        return Vec::new();
+    };
+    let named = match object.get("_type").and_then(Value::as_str) {
+        Some("CFrame") => &["X", "Y", "Z", "Position", "Orientation"][..],
+        Some("UDim2") => &["X", "Y"],
+        _ => {
+            let keys = object.keys().filter(|key| *key != "_type");
+            let capital = |key: &String| key[..1].to_ascii_uppercase() + &key[1..];
+            return keys.map(capital).collect();
+        }
+    };
+    named.iter().map(ToString::to_string).collect()
+}
+
+/// A part of a value by the name Luau gives it: `Size.Y`, `CFrame.X`,
+/// `Position.X.Offset` of a UDim2.
+fn part_of(value: &Value, name: &str) -> Option<Value> {
+    let object = value.as_object()?;
+    let lower = name.to_ascii_lowercase();
+    match (object.get("_type").and_then(Value::as_str), lower.as_str()) {
+        (Some("CFrame"), "x" | "y" | "z") => part_of(&part_of_value(value, "Position")?, name),
+        (Some("CFrame"), _) => part_of_value(value, name),
+        (Some("UDim2"), "x" | "width") => {
+            Some(json!({ "_type": "UDim", "scale": object["xScale"], "offset": object["xOffset"] }))
+        }
+        (Some("UDim2"), "y" | "height") => {
+            Some(json!({ "_type": "UDim", "scale": object["yScale"], "offset": object["yOffset"] }))
+        }
+        _ => entry(object, name).cloned(),
+    }
+}
+
+/// The numbers a value is made of, in the order they are written.
+fn numbers_of(value: &Value) -> Option<Vec<f64>> {
+    const PARTS: [&[&str]; 7] = [
+        &["x", "y", "z"],
+        &["x", "y"],
+        &["scale", "offset"],
+        &["xScale", "xOffset", "yScale", "yOffset"],
+        &["r", "g", "b"],
+        &["min", "max"],
+        &["minX", "minY", "maxX", "maxY"],
+    ];
+    if let Some(items) = value.as_array() {
+        return items.iter().map(number).collect();
+    }
+    let object = value.as_object()?;
+    PARTS.iter().find_map(|parts| {
+        let numbers = parts.iter().map(|part| number(entry(object, part)?));
+        numbers.collect()
+    })
+}
+
+/// The number a value is, also one a text or a typed value holds.
+fn number(value: &Value) -> Option<f64> {
+    match value {
+        Value::Number(number) => number.as_f64(),
+        Value::String(text) => text.parse().ok(),
+        Value::Object(object) if object.get("_type")? != "EnumItem" => number(object.get("value")?),
+        _ => None,
+    }
+}
+
+/// How well a value fits a query; `Case` is a fit but for the letter case.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+enum Fit {
+    No,
+    Case,
+    Yes,
+}
+
+impl From<bool> for Fit {
+    fn from(fits: bool) -> Self {
+        if fits { Self::Yes } else { Self::No }
+    }
+}
+
+/// What a query compares with. Outside quotes `*` stands for any text.
+pub(crate) struct Wanted {
+    text: String,
+    quoted: bool,
+}
+
+impl Wanted {
+    fn exact(text: &str) -> Self {
+        Self {
+            text: text.to_string(),
+            quoted: true,
+        }
+    }
+
+    fn fit(&self, text: &str) -> Fit {
+        let same = |wanted: &str, text: &str| match self.quoted {
+            true => wanted == text,
+            false => fits_pattern(wanted, text),
+        };
+        if same(&self.text, text) {
+            Fit::Yes
+        } else if same(&self.text.to_lowercase(), &text.to_lowercase()) {
+            Fit::Case
+        } else {
+            Fit::No
+        }
+    }
+
+    fn number(&self) -> Option<f64> {
+        self.text.parse().ok()
+    }
+
+    /// The numbers of `4,1,2`, `[4,1,2]`, `{0,10},{0,20}`,
+    /// `Vector3.new(4,1,2)` or `{"x":4,"y":1,"z":2}`.
+    fn numbers(&self) -> Option<Vec<f64>> {
+        if let Ok(object @ Value::Object(_)) = serde_json::from_str(&self.text) {
+            return numbers_of(&object);
+        }
+        let listed = self
+            .text
+            .split_once('(')
+            .map_or(&*self.text, |(_, list)| list);
+        let one = |text: &str| text.trim_matches(|ch| "[]{}() ".contains(ch)).parse().ok();
+        listed.split([',', ';']).map(one).collect()
+    }
+
+    /// The color of `#ff0000`, `255,0,0` or `[1,0,0]`, as it prints.
+    fn color(&self) -> Option<String> {
+        if let Some(hex) = self.text.strip_prefix('#') {
+            let is_color = hex.len() == 6 && hex.bytes().all(|byte| byte.is_ascii_hexdigit());
+            return is_color.then(|| self.text.to_ascii_lowercase());
+        }
+        let numbers = self.numbers().filter(|numbers| numbers.len() == 3)?;
+        let color = json_to_rbx_color3(&json!(numbers))?;
+        let color = json!({ "_type": "Color3", "r": color.r, "g": color.g, "b": color.b });
+        Some(value_text(&color, Place::Line))
+    }
+
+    /// Whether `value` means what is wanted, in any form it can be written:
+    /// as it prints, as numbers, as a color, as an enum item with or without
+    /// its enum, whose names are `items`. `None` where the text is no value of
+    /// that kind.
+    fn same(&self, value: &Value, items: impl Fn() -> Vec<&'static str>) -> Option<Fit> {
+        if let Value::String(text) = value {
+            let is_id = !self.text.is_empty() && self.text.bytes().all(|b| b.is_ascii_digit());
+            let id = text.rsplit(['/', '=']).next();
+            let is_asset = is_id && text.contains("://") && id == Some(self.text.as_str());
+            return Some(if is_asset { Fit::Yes } else { self.fit(text) });
+        }
+        let printed = value_text(value, Place::Line);
+        if self.fit(&printed) != Fit::No {
+            return Some(Fit::Yes);
+        }
+        let wanted = self.text.to_ascii_lowercase();
+        let is_nil = matches!(wanted.as_str(), "nil" | "null" | "none");
+        if value.is_null() || is_nil {
+            return Some(Fit::from(value.is_null() && is_nil));
+        }
+        if value.is_boolean() {
+            return matches!(wanted.as_str(), "true" | "false").then_some(Fit::No);
+        }
+        if let Some(number) = number(value) {
+            return Some(Fit::from(same_number(number, self.number()?)));
+        }
+        match value.get("_type").and_then(Value::as_str) {
+            Some("Ref") => Some(Fit::from(printed.ends_with(&format!(".{}", self.text)))),
+            Some("EnumItem") => {
+                let item = self.text.rsplit('.').next()?;
+                let is_item = |name: &str| name.eq_ignore_ascii_case(item);
+                let named = value["name"].as_str().is_some_and(is_item);
+                if named || self.number().is_some_and(|number| value["value"] == number) {
+                    return Some(Fit::Yes);
+                }
+                let items = items();
+                (items.is_empty() || items.into_iter().any(is_item)).then_some(Fit::No)
+            }
+            Some("Color3") => Some(Fit::from(self.color()? == printed)),
+            _ => {
+                let (values, wanted) = (numbers_of(value)?, self.numbers()?);
+                let same = || values.iter().zip(&wanted).all(|(a, b)| same_number(*a, *b));
+                (values.len() == wanted.len()).then(|| Fit::from(same()))
+            }
+        }
+    }
+}
+
+/// Whether `text` is `pattern`, in which `*` stands for any text.
+fn fits_pattern(pattern: &str, text: &str) -> bool {
+    let Some((first, rest)) = pattern.split_once('*') else {
+        return pattern == text;
+    };
+    let (between, last) = rest.rsplit_once('*').unwrap_or(("", rest));
+    let Some(mut text) = text
+        .strip_prefix(first)
+        .and_then(|text| text.strip_suffix(last))
+    else {
+        return false;
+    };
+    between.split('*').all(|part| {
+        let found = text.find(part);
+        text = found.map_or("", |at| &text[at + part.len()..]);
+        found.is_some()
+    })
+}
+
+/// A name as words are looked for in it: without spaces and case.
+pub(crate) fn folded(name: &str) -> String {
+    name.chars()
+        .filter(|ch| !ch.is_whitespace())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Operator {
+    Held,
+    Contains,
+    Equal,
+    Unequal,
+    LessEqual,
+    GreaterEqual,
+    Less,
+    Greater,
+}
+
+/// The operators as they are written, the longer ones first.
+const OPERATORS: [(&str, Operator); 8] = [
+    ("==", Operator::Equal),
+    ("!=", Operator::Unequal),
+    ("~=", Operator::Unequal),
+    ("<=", Operator::LessEqual),
+    (">=", Operator::GreaterEqual),
+    ("=", Operator::Equal),
+    ("<", Operator::Less),
+    (">", Operator::Greater),
+];
+
+fn operator_at(text: &str) -> Option<(&'static str, Operator)> {
+    let mut operators = OPERATORS.into_iter();
+    operators.find(|(sign, _)| text.starts_with(sign))
+}
+
+pub(crate) struct Comparison {
+    field: Field,
+    sign: &'static str,
+    operator: Operator,
+    wanted: Wanted,
+    /// Whether a value was of the kind it compares with, what is wrong where
+    /// none was, and whether a value was a text.
+    understood: Cell<bool>,
+    problem: OnceCell<String>,
+    on_text: Cell<bool>,
+}
+
+impl Comparison {
+    fn new(field: Field, sign: &'static str, operator: Operator, wanted: Wanted) -> Result<Self> {
+        let compares_numbers = !matches!(
+            operator,
+            Operator::Held | Operator::Contains | Operator::Equal | Operator::Unequal
+        );
+        if compares_numbers && wanted.number().is_none() {
+            bail!(
+                "`{}{sign}{}`: {sign} compares numbers, as in Transparency>0.5",
+                field.name,
+                wanted.text
+            );
+        }
+        Ok(Self {
+            field,
+            sign,
+            operator,
+            wanted,
+            understood: Cell::new(false),
+            problem: OnceCell::new(),
+            on_text: Cell::new(false),
+        })
+    }
+
+    fn fit(&self, instance: &impl Searched) -> Fit {
+        if self.operator == Operator::Held {
+            return Fit::from(self.field.is_held(instance));
+        }
+        let Some(value) = self.field.value(instance) else {
+            return Fit::No;
+        };
+        if value.is_string() {
+            self.on_text.set(true);
+        }
+        let ordered = |fits: fn(f64, f64) -> bool| {
+            let numbers = number(&value).zip(self.wanted.number());
+            numbers.map(|(value, wanted)| Fit::from(fits(value, wanted)))
+        };
+        let items = || self.field.enum_items(instance.class_name(), &value);
+        let same = || self.wanted.same(&value, items);
+        let fit = match self.operator {
+            Operator::Equal => same(),
+            Operator::Unequal => same().map(|fit| Fit::from(fit != Fit::Yes)),
+            Operator::Less => ordered(|value, wanted| value < wanted),
+            Operator::Greater => ordered(|value, wanted| value > wanted),
+            Operator::LessEqual => ordered(|value, wanted| value <= wanted),
+            Operator::GreaterEqual => ordered(|value, wanted| value >= wanted),
+            Operator::Contains => {
+                let wanted = self.wanted.text.to_lowercase();
+                let holds = |text: String| text.to_lowercase().contains(&wanted);
+                Some(Fit::from(match &*value {
+                    Value::String(text) => holds(text.clone()),
+                    value => holds(value_text(value, Place::Line)) || holds(value.to_string()),
+                }))
+            }
+            Operator::Held => None,
+        };
+        match fit {
+            Some(fit) => {
+                self.understood.set(true);
+                fit
+            }
+            None => {
+                self.problem.get_or_init(|| self.mismatch(&value, items()));
+                Fit::No
+            }
+        }
+    }
+
+    fn mismatch(&self, value: &Value, items: Vec<&str>) -> String {
+        let (name, wanted) = (&self.field.name, &self.wanted.text);
+        let example = value_text(value, Place::Line);
+        if matches!(self.operator, Operator::Equal | Operator::Unequal) {
+            if !items.is_empty() {
+                let nearest = closest_property_names(wanted, items);
+                let nearest = match nearest.as_slice() {
+                    [] => format!("a value looks like {example}"),
+                    nearest => format!("nearest: {}", nearest.join(", ")),
+                };
+                return format!("{name} has no item {wanted}; {nearest}");
+            }
+            return format!("{name} cannot be {wanted}; its values look like {example}");
+        }
+        let sign = self.sign;
+        match part_names(value).first() {
+            Some(part) => format!(
+                "{name} is {example}; compare one part of it, such as {name}.{part}{sign}{wanted}"
+            ),
+            None => format!("{name} is {example}, and {sign} compares numbers"),
+        }
+    }
+
+    fn check(&self) -> Result<()> {
+        if let Some(problem) = self.problem.get().filter(|_| !self.understood.get()) {
+            bail!("{problem}");
+        }
+        match self.field.missing() {
+            Some(missing) if !self.field.is_known() => bail!("{missing}"),
+            _ => Ok(()),
+        }
+    }
+}
+
+/// `is:Class`: the instances of a class and of those that inherit from it. A
+/// service answers to its own class only, though Workspace is also a Model.
+pub(crate) struct Kind {
+    class_name: String,
+    known: bool,
+    classes: RefCell<HashMap<String, bool>>,
+    matched: Cell<bool>,
+}
+
+impl Kind {
+    fn fits(&self, instance: &impl Searched) -> bool {
+        let class_name = instance.class_name();
+        let kept = self.classes.borrow().get(class_name).copied();
+        let inherits = kept.unwrap_or_else(|| {
+            let is_a = rbx_reflection_database::get().is_ok_and(|database| {
+                rbx_reflection_class_is_a(database, class_name, &self.class_name)
+            });
+            let mut classes = self.classes.borrow_mut();
+            classes.insert(class_name.to_string(), is_a);
+            is_a
+        });
+        let fits =
+            class_name.eq_ignore_ascii_case(&self.class_name) || inherits && !instance.is_service();
+        self.matched.set(self.matched.get() || fits);
+        fits
+    }
+
+    fn check(&self) -> Result<()> {
+        if self.known || self.matched.get() {
+            return Ok(());
+        }
+        let wanted = &self.class_name;
+        if wanted.contains([',', '|']) {
+            bail!(
+                "`is:` takes one class; write {}",
+                alternatives("is:", wanted)
+            );
+        }
+        let classes = rbx_reflection_database::get()?.classes.keys();
+        let nearest = closest_property_names(wanted, classes.map(|name| &**name));
+        match nearest.as_slice() {
+            [] => bail!("Roblox has no class {wanted}"),
+            _ => bail!(
+                "Roblox has no class {wanted}; nearest: {}",
+                nearest.join(", ")
+            ),
+        }
+    }
+}
+
+/// `Door,Window` as the query it is taken for: `Door or Window`.
+fn alternatives(prefix: &str, listed: &str) -> String {
+    let parts = listed.split([',', '|']).map(str::trim);
+    let parts = parts.filter(|part| !part.is_empty()).map(|part| {
+        let bare = part.strip_prefix(prefix).unwrap_or(part);
+        format!("{prefix}{bare}")
+    });
+    parts.collect::<Vec<_>>().join(" or ")
+}
+
+/// A word of a name, or the end of a path (`Lobby.Door`, `*.Door`, `Map.**`).
+pub(crate) struct Word {
+    text: String,
+    folded: String,
+    /// The names of a path with the ordinal each asks for; none for a word
+    /// that is no path.
+    steps: Vec<(String, Option<usize>)>,
+    /// What else the word may have meant, said where nothing matched.
+    hint: Option<String>,
+    matched: Cell<bool>,
+}
+
+impl Word {
+    fn new(text: String, quoted: bool) -> Self {
+        let mut word = Self {
+            folded: folded(&text),
+            steps: Vec::new(),
+            hint: None,
+            matched: Cell::new(false),
+            text,
+        };
+        if quoted {
+            return word;
+        }
+        let path = word.text.strip_prefix("game.").unwrap_or(&word.text);
+        let (names, ordinals) = split_inline_ordinals(high_level_split_path(path));
+        if names.len() > 1 || !ordinals.is_empty() || word.text.contains('*') {
+            let ordinals = ordinals.into_iter().map(Some);
+            let ordinals = ordinals.chain(std::iter::repeat(None));
+            word.steps = names
+                .iter()
+                .map(|name| folded(name))
+                .zip(ordinals)
+                .collect();
+        }
+        word.hint = word.other_meaning();
+        word
+    }
+
+    fn other_meaning(&self) -> Option<String> {
+        let text = &self.text;
+        if text.contains([',', '|']) && text.chars().any(char::is_alphanumeric) {
+            let written = alternatives("", text);
+            return Some(format!(
+                "`{text}` is one name here; write alternatives as `{written}`"
+            ));
+        }
+        if let Some((name, value)) = text.split_once(':') {
+            return Some(format!(
+                "`{text}` is not understood: a class is is:{value}, a property {name}={value}, and a name that holds a colon goes in quotes"
+            ));
+        }
+        if text.contains(['|', '&', '~', '^', '$']) {
+            return Some(format!("`{text}` is not understood: {FORMS}"));
+        }
+        let mut classes = rbx_reflection_database::get().ok()?.classes.keys();
+        if let Some(class) = classes.find(|name| name.eq_ignore_ascii_case(text)) {
+            return Some(format!(
+                "Nothing is named {class}; is:{class} finds instances of that class"
+            ));
+        }
+        let property = known_property(text)?;
+        Some(format!(
+            "Nothing is named {property}; a property is compared with a value, {property}=VALUE"
+        ))
+    }
+
+    fn fits(&self, instance: &impl Searched) -> bool {
+        let name = instance.folded_name();
+        let fits = name.contains(&self.folded) || self.ends_path(&name, instance);
+        self.matched.set(self.matched.get() || fits);
+        fits
+    }
+
+    fn ends_path(&self, name: &str, instance: &impl Searched) -> bool {
+        let Some((last, _)) = self.steps.last() else {
+            return false;
+        };
+        if last != "**" && !fits_pattern(last, name) {
+            return false;
+        }
+        let (segments, ordinals) = instance.path();
+        let path = segments.iter().map(|name| folded(name)).collect::<Vec<_>>();
+        (0..path.len()).any(|start| {
+            let mut at = start;
+            for (step, ordinal) in &self.steps {
+                if step == "**" {
+                    return true;
+                }
+                let fits = path.get(at).is_some_and(|name| fits_pattern(step, name));
+                if !fits || ordinal.is_some_and(|wanted| ordinals.get(at) != Some(&wanted)) {
+                    return false;
+                }
+                at += 1;
+            }
+            at == path.len()
+        })
+    }
+}
+
+/// One condition on an instance.
+pub(crate) enum Test {
+    All(Vec<Test>),
+    Any(Vec<Test>),
+    Not(Box<Test>),
+    Word(Word),
+    Kind(Kind),
+    Tag(Wanted),
+    Compare(Comparison),
+}
+
+impl Test {
+    /// A whole query; `None` for a blank one.
+    pub(crate) fn query(text: &str) -> Result<Option<Self>> {
+        let mut parser = Parser(text.trim());
+        if parser.0.is_empty() {
+            return Ok(None);
+        }
+        let test = parser.alternatives()?;
+        if !parser.0.is_empty() {
+            bail!("`{}` closes a parenthesis that was not opened", parser.0);
+        }
+        Ok(Some(test))
+    }
+
+    /// The instances named exactly `name`.
+    pub(crate) fn named(name: &str) -> Result<Self> {
+        let field = Field::new("Name", FieldScope::Property)?;
+        let wanted = Wanted::exact(name);
+        Comparison::new(field, "=", Operator::Equal, wanted).map(Self::Compare)
+    }
+
+    pub(crate) fn kind(class_name: &str) -> Self {
+        let known = rbx_reflection_database::get().ok().and_then(|database| {
+            let mut classes = database.classes.keys();
+            classes.find(|name| name.eq_ignore_ascii_case(class_name))
+        });
+        Self::Kind(Kind {
+            class_name: known.map_or(class_name, |name| &**name).to_string(),
+            known: known.is_some(),
+            classes: RefCell::default(),
+            matched: Cell::new(false),
+        })
+    }
+
+    pub(crate) fn tagged(tag: &str) -> Self {
+        Self::Tag(Wanted::exact(tag))
+    }
+
+    /// An option that compares, `NAME=VALUE` or with another operator, its
+    /// value up to the end; a name alone asks for a value of its own.
+    pub(crate) fn compared(text: &str, scope: FieldScope) -> Result<Self> {
+        let mut parser = Parser(text.trim());
+        let (name, _) = parser.word()?;
+        let field = Field::new(&name, scope)?;
+        let Some((sign, operator)) = parser.operator() else {
+            if !parser.0.is_empty() {
+                bail!("`{text}` is not NAME=VALUE");
+            }
+            return Comparison::new(field, "", Operator::Held, Wanted::exact(""))
+                .map(Self::Compare);
+        };
+        let rest = parser.0;
+        let quoted = rest.len() > 1 && rest.starts_with(['"', '\'']) && rest.ends_with(&rest[..1]);
+        let wanted = match quoted {
+            true => Wanted::exact(&parser.quoted()?),
+            false => Wanted {
+                text: rest.to_string(),
+                quoted: false,
+            },
+        };
+        Comparison::new(field, sign, operator, wanted).map(Self::Compare)
+    }
+
+    /// `FIELD=TEXT` where the text is anywhere in the value, in any case.
+    pub(crate) fn containing(text: &str) -> Result<Self> {
+        let (field, wanted) = text
+            .split_once('=')
+            .context("Use `rbx f --contains Text=Shop`")?;
+        let field = Field::new(field, FieldScope::Any)?;
+        let wanted = Wanted::exact(wanted);
+        Comparison::new(field, "=", Operator::Contains, wanted).map(Self::Compare)
+    }
+
+    fn fit(&self, instance: &impl Searched) -> Fit {
+        match self {
+            Self::All(tests) => {
+                let mut worst = Fit::Yes;
+                for test in tests {
+                    worst = worst.min(test.fit(instance));
+                    if worst == Fit::No {
+                        break;
+                    }
+                }
+                worst
+            }
+            Self::Any(tests) => {
+                let mut best = Fit::No;
+                for test in tests {
+                    best = best.max(test.fit(instance));
+                    if best == Fit::Yes {
+                        break;
+                    }
+                }
+                best
+            }
+            Self::Not(test) => Fit::from(test.fit(instance) != Fit::Yes),
+            Self::Word(word) => Fit::from(word.fits(instance)),
+            Self::Kind(kind) => Fit::from(kind.fits(instance)),
+            Self::Tag(tag) => {
+                let tags = instance.property("Tags");
+                let tags = tags.as_deref().and_then(Value::as_array).into_iter();
+                let tags = tags.flatten().filter_map(Value::as_str);
+                tags.map(|text| tag.fit(text)).max().unwrap_or(Fit::No)
+            }
+            Self::Compare(comparison) => comparison.fit(instance),
+        }
+    }
+
+    fn reads(&self, classes: &HashSet<&str>, names: &mut HashSet<String>) {
+        match self {
+            Self::All(tests) | Self::Any(tests) => {
+                tests.iter().for_each(|test| test.reads(classes, names));
+            }
+            Self::Not(test) => test.reads(classes, names),
+            Self::Tag(_) => {
+                names.insert("tags".to_string());
+            }
+            Self::Compare(comparison) => comparison.field.reads(classes, names),
+            Self::Word(_) | Self::Kind(_) => {}
+        }
+    }
+
+    /// What of it was not understood; where nothing was `found`, also what
+    /// it may have meant.
+    fn check(&self, found: bool) -> Result<()> {
+        match self {
+            Self::All(tests) => {
+                for pair in tests.windows(2).filter(|_| !found) {
+                    if let [Self::Compare(comparison), Self::Word(word)] = pair
+                        && comparison.on_text.get()
+                        && !comparison.wanted.quoted
+                    {
+                        let (name, sign) = (&comparison.field.name, comparison.sign);
+                        bail!(
+                            "Nothing matches: `{}` is looked for in names here; a value with a space goes in quotes: {name}{sign}\"{} {}\"",
+                            word.text,
+                            comparison.wanted.text,
+                            word.text
+                        );
+                    }
+                }
+                tests.iter().try_for_each(|test| test.check(found))
+            }
+            Self::Any(tests) => tests.iter().try_for_each(|test| test.check(found)),
+            Self::Not(test) => test.check(found),
+            Self::Word(word) => match &word.hint {
+                Some(hint) if !found && !word.matched.get() => bail!("{hint}"),
+                _ => Ok(()),
+            },
+            Self::Kind(kind) => kind.check(),
+            Self::Compare(comparison) => comparison.check(),
+            Self::Tag(_) => Ok(()),
+        }
+    }
+}
+
+/// What is left to read of a query.
+struct Parser<'a>(&'a str);
+
+impl Parser<'_> {
+    fn alternatives(&mut self) -> Result<Test> {
+        let mut tests = vec![self.conditions()?];
+        while self.keyword("or") {
+            tests.push(self.conditions()?);
+        }
+        Ok(match tests.len() {
+            1 => tests.remove(0),
+            _ => Test::Any(tests),
+        })
+    }
+
+    fn conditions(&mut self) -> Result<Test> {
+        let mut tests = vec![self.condition()?];
+        loop {
+            let joined = self.keyword("and");
+            if !joined && (self.0.is_empty() || self.0.starts_with(')') || self.at("or")) {
+                break;
+            }
+            tests.push(self.condition()?);
+        }
+        Ok(match tests.len() {
+            1 => tests.remove(0),
+            _ => Test::All(tests),
+        })
+    }
+
+    fn condition(&mut self) -> Result<Test> {
+        if self.keyword("not") || self.take("!") {
+            return Ok(Test::Not(Box::new(self.condition()?)));
+        }
+        if self.take("(") {
+            let test = self.alternatives()?;
+            if !self.take(")") {
+                bail!(
+                    "A parenthesis of the query is not closed; a name that holds one goes in quotes"
+                );
+            }
+            return Ok(test);
+        }
+        if self.0.is_empty() || self.at("or") || self.at("and") {
+            bail!("The query ends where a condition should follow: {FORMS}");
+        }
+        for (prefix, name) in [("is:", "a class"), ("tag:", "a tag")] {
+            if self.take(prefix) {
+                let wanted = self.value(|| format!("{prefix} needs {name}"))?;
+                return Ok(match prefix {
+                    "is:" => Test::kind(&wanted.text),
+                    _ => Test::Tag(wanted),
+                });
+            }
+        }
+        let (word, quoted) = self.word()?;
+        if let Some((sign, operator)) = self.operator() {
+            let wanted = self.value(|| {
+                format!("{word}{sign} needs a value; an empty text is {word}{sign}\"\"")
+            })?;
+            let field = Field::new(&word, FieldScope::Any)?;
+            return Comparison::new(field, sign, operator, wanted).map(Test::Compare);
+        }
+        if word.starts_with('@') && !quoted {
+            return Test::compared(&word, FieldScope::Attribute);
+        }
+        Ok(Test::Word(Word::new(word, quoted)))
+    }
+
+    /// Whether the word `word` comes next.
+    fn at(&self, word: &str) -> bool {
+        let next = self.0.get(..word.len());
+        next.is_some_and(|next| next.eq_ignore_ascii_case(word))
+            && self.0[word.len()..].starts_with(|ch: char| ch.is_whitespace() || ch == '(')
+            || self.0.eq_ignore_ascii_case(word)
+    }
+
+    fn keyword(&mut self, word: &str) -> bool {
+        let found = self.at(word) && self.0.len() > word.len();
+        if found {
+            self.0 = self.0[word.len()..].trim_start();
+        }
+        found
+    }
+
+    fn take(&mut self, text: &str) -> bool {
+        let next = self.0.get(..text.len());
+        let found = next.is_some_and(|next| next.eq_ignore_ascii_case(text));
+        if found {
+            self.0 = self.0[text.len()..].trim_start();
+        }
+        found
+    }
+
+    fn operator(&mut self) -> Option<(&'static str, Operator)> {
+        let (sign, operator) = operator_at(self.0)?;
+        self.take(sign);
+        Some((sign, operator))
+    }
+
+    /// The next text up to a space, a closing parenthesis or what `ends`
+    /// says, none of which ends it inside brackets.
+    fn until(&mut self, ends: impl Fn(&str) -> bool) -> String {
+        let mut depth = 0usize;
+        let end = self.0.char_indices().find(|(at, ch)| {
+            if depth == 0 && (ch.is_whitespace() || *ch == ')' || ends(&self.0[*at..])) {
+                return true;
+            }
+            match ch {
+                '(' | '[' | '{' => depth += 1,
+                ')' | ']' | '}' => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+            false
+        });
+        let (text, rest) = self.0.split_at(end.map_or(self.0.len(), |(at, _)| at));
+        self.0 = rest.trim_start();
+        text.to_string()
+    }
+
+    /// A name, and whether it was in quotes.
+    fn word(&mut self) -> Result<(String, bool)> {
+        if self.0.starts_with(['"', '\'']) {
+            return Ok((self.quoted()?, true));
+        }
+        Ok((self.until(|rest| operator_at(rest).is_some()), false))
+    }
+
+    fn value(&mut self, missing: impl FnOnce() -> String) -> Result<Wanted> {
+        if self.0.starts_with(['"', '\'']) {
+            return self.quoted().map(|text| Wanted::exact(&text));
+        }
+        let text = self.until(|_| false);
+        ensure!(!text.is_empty(), missing());
+        Ok(Wanted {
+            text,
+            quoted: false,
+        })
+    }
+
+    /// The text between two quotes, `\"` and `\n` read as in JSON between
+    /// double ones.
+    fn quoted(&mut self) -> Result<String> {
+        let quote = &self.0[..1];
+        let mut escaped = false;
+        let end = self.0[1..].char_indices().find(|(_, ch)| {
+            let ends = !escaped && quote.starts_with(*ch);
+            escaped = !escaped && *ch == '\\' && quote == "\"";
+            ends
+        });
+        let (end, _) = end.with_context(|| format!("`{}` has no closing quote", self.0))?;
+        let (text, rest) = self.0.split_at(end + 2);
+        self.0 = rest.trim_start();
+        Ok(serde_json::from_str(text).unwrap_or_else(|_| text[1..=end].to_string()))
+    }
+}
+
+/// A search of one or more stores: the conditions an instance has to meet,
+/// and what the instances told about them.
+pub(crate) struct Search {
+    test: Test,
+    /// The instances that match but for the letter case: how many, and the
+    /// first few.
+    near: Cell<usize>,
+    near_paths: RefCell<Vec<String>>,
+}
+
+impl Search {
+    /// Every one of `tests` has to hold.
+    pub(crate) fn new(tests: Vec<Test>) -> Self {
+        Self {
+            test: Test::All(tests),
+            near: Cell::new(0),
+            near_paths: RefCell::default(),
+        }
+    }
+
+    pub(crate) fn matches(&self, instance: &impl Searched) -> bool {
+        let fit = self.test.fit(instance);
+        if fit == Fit::Case {
+            self.near.set(self.near.get() + 1);
+            let mut paths = self.near_paths.borrow_mut();
+            if paths.len() < 3 {
+                let (segments, ordinals) = instance.path();
+                let path = compact_path_string(&segments, Some(&ordinals));
+                paths.push(path.unwrap_or_else(|| instance.name().to_string()));
+            }
+        }
+        fit == Fit::Yes
+    }
+
+    /// The stored properties a match reads of the classes of `document`, in
+    /// lower case and with `attributes` for the attributes; `counted` is read
+    /// beside them. `None` where it reads none.
+    pub(crate) fn reads(
+        &self,
+        document: &SettingsBytecode,
+        counted: Option<&Field>,
+    ) -> Option<HashSet<String>> {
+        let mut names = HashSet::new();
+        let classes = document.instances.iter().map(|row| row.class_name.as_str());
+        let classes = classes.collect::<HashSet<_>>();
+        self.test.reads(&classes, &mut names);
+        if let Some(field) = counted {
+            field.reads(&classes, &mut names);
+        }
+        (!names.is_empty()).then_some(names)
+    }
+
+    /// After the last instance: an error for what the query asked and no
+    /// instance could answer, and where nothing was `found` for what differs
+    /// in case alone or may have been meant another way.
+    pub(crate) fn check(&self, found: bool) -> Result<()> {
+        self.test.check(found)?;
+        let near = self.near.get();
+        if !found && near > 0 {
+            let paths = self.near_paths.borrow().join(", ");
+            let more = if near > 3 { ", ..." } else { "" };
+            bail!("Nothing matches in this letter case; {near} in another: {paths}{more}");
+        }
+        Ok(())
+    }
+}

@@ -10,6 +10,7 @@ use crate::app::output::print_json_output;
 use crate::bytecode::missing::add_missing_parents;
 use crate::bytecode::query::{bytecode_parent_index, parse_property_assignments};
 use crate::bytecode::references::{MissingTarget, ReferencedStores};
+use crate::bytecode::value_text::rounded_degrees;
 use crate::bytecode::{
     FolderSpellings, SourcePathsBefore, acquire_settings_file_lock, adopt_single_positional_target,
     collect_source_path_updates, ensure_service_store_exists, lock_existing_service_store,
@@ -226,6 +227,39 @@ pub(crate) fn orientation_from_rotation_rows(rows: [[f64; 3]; 3]) -> [f64; 3] {
         (rows[0][2].atan2(rows[2][2]), rows[1][0].atan2(rows[1][1]))
     };
     [rx.to_degrees(), ry.to_degrees(), rz.to_degrees()]
+}
+
+/// The saved property that holds the one `name` names, which is never saved by
+/// itself: a CFrame (`cframe_of_part`), or TimeOfDay for Lighting's ClockTime.
+pub(crate) fn part_of_property(class_name: &str, name: &str) -> Option<&'static str> {
+    let clock = class_name == "Lighting" && name.eq_ignore_ascii_case("clocktime");
+    cframe_of_part(class_name, name).or(clock.then_some("TimeOfDay"))
+}
+
+/// The value of a property out of the saved one `part_of_property` names: the
+/// inverse of `cframe_with_part` and `time_of_day_from_hours`.
+pub(crate) fn part_of_value(whole: &Value, name: &str) -> Option<Value> {
+    if name.eq_ignore_ascii_case("clocktime") {
+        let parts = whole.as_str()?.split(':').map(str::parse::<f64>);
+        let [hours, minutes, seconds] = parts.collect::<Result<Vec<_>, _>>().ok()?[..] else {
+            return None;
+        };
+        return Some(json!(hours + minutes / 60.0 + seconds / 3600.0));
+    }
+    let numbers = whole.get("components")?.as_array()?.iter();
+    let numbers = numbers.map(Value::as_f64).collect::<Option<Vec<_>>>()?;
+    let [x, y, z, a, b, c, d, e, f, g, h, i] = numbers[..] else {
+        return None;
+    };
+    let rows = [[a, b, c], [d, e, f], [g, h, i]];
+    let [x, y, z] = match name.to_ascii_lowercase().as_str() {
+        "position" | "grippos" | "attachmentpos" => [x, y, z],
+        "orientation" => orientation_from_rotation_rows(rows).map(rounded_degrees),
+        "rotation" => [(-f).atan2(i), c.clamp(-1.0, 1.0).asin(), (-b).atan2(a)]
+            .map(|angle| rounded_degrees(angle.to_degrees())),
+        _ => return None,
+    };
+    Some(json!({ "_type": "Vector3", "x": x, "y": y, "z": z }))
 }
 
 /// What a new store instance needs; the CLI and script imports both build it.

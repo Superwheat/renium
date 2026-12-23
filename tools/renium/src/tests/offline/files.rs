@@ -111,6 +111,14 @@ fn export_model_writes_both_formats_and_views_read_them_back() {
     );
     for file in [&out, &xml] {
         assert_lobby_model_view(&fx, file);
+        let file = file.to_string_lossy();
+        let door = place_query(&fx, &file, &["Lobby.Door Size.Y>5"], CaptureMode::Text);
+        assert_eq!(
+            door.ok()["matches"],
+            json!([{"className": "Part", "path": "Lobby.Door"}])
+        );
+        let same = run_at(&fx.root, CaptureMode::Text, &["cmp", &file, &out_text]);
+        assert_eq!(same.ok()["ok"], json!(true));
     }
     let err = |args: &[&str]| {
         fx.text(&[&["bem", "-f", &store], args, &["-o", &out_text]].concat())
@@ -375,8 +383,11 @@ fn assert_place_query_values(fx: &Fixture, file: &str) {
         CaptureMode::Text,
     )
     .ok();
-    assert_eq!(derived["matches"][0]["props"], json!({"CanCollide": true}));
-    assert_eq!(derived["matches"][0]["notSaved"], json!(["Position"]));
+    let position = json!({"_type": "Vector3", "x": 0.0, "y": 4.0, "z": 0.0});
+    assert_eq!(
+        derived["matches"][0]["props"],
+        json!({"CanCollide": true, "Position": position})
+    );
     assert_eq!(derived["matches"][0]["unknown"], json!(["Bogus"]));
     assert_eq!(derived["matches"][0]["defaulted"], json!(["CanCollide"]));
 }
@@ -384,7 +395,11 @@ fn assert_place_query_values(fx: &Fixture, file: &str) {
 fn assert_place_query_filters(fx: &Fixture, file: &str) {
     let query = |args: &[&str], mode: CaptureMode| place_query(fx, file, args, mode);
     assert_eq!(
-        query(&["-c", "Script", "--props", "Source"], CaptureMode::Text).ok()["matches"],
+        query(
+            &["ClassName=Script", "--props", "Source"],
+            CaptureMode::Text
+        )
+        .ok()["matches"],
         json!([{"className": "Script", "path": "Workspace.Spawner", "props": {"Source": SPAWNER_SOURCE}}])
     );
     assert_eq!(
@@ -405,16 +420,28 @@ fn assert_place_query_filters(fx: &Fixture, file: &str) {
     );
     assert_eq!(
         query(&["Nope"], CaptureMode::Text).ok(),
-        json!({"hint": "A query matches instance names and classes only; use -s TEXT to search script source", "matches": [], "ok": true})
+        json!({"hint": "Script source is searched with -s TEXT", "matches": [], "ok": true})
     );
     assert_eq!(
-        query(&["folder"], CaptureMode::Text).ok()["matches"],
+        query(&["is:Folder"], CaptureMode::Text).ok()["matches"],
         json!([{"className": "Folder", "path": "ReplicatedStorage.Shared"}, {"className": "Folder", "path": "Workspace.Café ☕"}, {"className": "Folder", "path": "Workspace.Lobby"}])
     );
     assert_eq!(
         query(&["-n", "Café ☕", "--props", "all"], CaptureMode::Text).ok()["matches"],
         json!([{"className": "Folder", "path": "Workspace.Café ☕", "props": {}}])
     );
+    for door in [
+        &["Workspace.Lobby.Door"][..],
+        &["is:Part Size.Y>5"],
+        &["Color=#ff8000 Material=Wood"],
+        &["-c", "BasePart", "@Owner"],
+    ] {
+        assert_eq!(
+            query(door, CaptureMode::Text).ok()["matches"],
+            json!([{"className": "Part", "path": "Workspace.Lobby.Door"}]),
+            "{door:?}"
+        );
+    }
     assert_eq!(
         query(&[], CaptureMode::Text).err(),
         "Provide a query, --name, --class, or --source"

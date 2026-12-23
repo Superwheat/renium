@@ -86,6 +86,20 @@ fn check_luau_parses_files_folders_and_reports_failures_in_both_modes() {
             .ok(),
         json!({"checked": 3, "note": "no git repository here: checked every script of the project", "ok": true})
     );
+    let project = fx.path("renium.project.jsonc");
+    for (named, checked) in [
+        ("ReplicatedStorage.Shared", 1),
+        ("Lobby", 1),
+        ("Workspace", 2),
+    ] {
+        assert_eq!(
+            fx.text(&["ck", named, "--project", &project]).ok(),
+            json!({"checked": checked, "ok": true}),
+            "{named}"
+        );
+    }
+    let unknown = fx.text(&["ck", "Shared.Confg", "--project", &project]);
+    assert!(unknown.err().ends_with("nearest: Config"));
     assert_eq!(
         fx.text(&["ck", "-", "-"]).err(),
         "Use - only once to read source from stdin"

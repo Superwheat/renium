@@ -205,9 +205,9 @@ fn cframe_text(components: &[Value]) -> Option<String> {
         float_text(*x),
         float_text(*y),
         float_text(*z),
-        degrees_text(rx),
-        degrees_text(ry),
-        degrees_text(rz)
+        float_text(rounded_degrees(rx)),
+        float_text(rounded_degrees(ry)),
+        float_text(rounded_degrees(rz))
     ))
 }
 
@@ -302,6 +302,11 @@ fn float_text(value: f64) -> String {
     }
 }
 
+/// Whether two numbers are the same, or print the same.
+pub(crate) fn same_number(left: f64, right: f64) -> bool {
+    left == right || float_text(left) == float_text(right)
+}
+
 fn trim_decimals(text: &str) -> &str {
     if text.contains('.') {
         text.trim_end_matches('0').trim_end_matches('.')
@@ -310,16 +315,14 @@ fn trim_decimals(text: &str) -> &str {
     }
 }
 
-/// An angle to three decimals, with float noise around zero dropped and a
-/// half turn always positive, so equal rotations print alike.
-fn degrees_text(degrees: f64) -> String {
+/// An angle in degrees to three decimals, with float noise around zero
+/// dropped and a half turn always positive, so equal rotations are alike.
+pub(crate) fn rounded_degrees(degrees: f64) -> f64 {
     let rounded = (degrees * 1000.0).round() / 1000.0;
-    if rounded == 0.0 {
-        "0".to_string()
-    } else if rounded == -180.0 {
-        "180".to_string()
+    if rounded == -180.0 {
+        180.0
     } else {
-        float_text(rounded)
+        rounded + 0.0
     }
 }
 

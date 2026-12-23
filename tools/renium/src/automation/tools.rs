@@ -610,15 +610,13 @@ fn script_block_text(value: &Value) -> String {
 }
 
 /// One line range of a read target: `A-B`, `A-` (through the last line) or
-/// `A` (that line alone).
+/// `A` (that line alone), also written `A:B` and `L1-L9`.
 fn line_range(text: &str) -> Option<(usize, Option<usize>)> {
-    Some(match text.split_once('-') {
-        Some((first, "")) => (first.parse().ok()?, None),
-        Some((first, last)) => (first.parse().ok()?, Some(last.parse().ok()?)),
-        None => {
-            let line = text.parse().ok()?;
-            (line, Some(line))
-        }
+    let line = |text: &str| text.trim_start_matches('L').parse::<usize>().ok();
+    Some(match text.split_once(['-', ':']) {
+        Some((first, "")) => (line(first)?, None),
+        Some((first, last)) => (line(first)?, Some(line(last)?)),
+        None => (line(text)?, Some(line(text)?)),
     })
 }
 
@@ -649,6 +647,9 @@ fn read_requests(args: &ScriptReadArgs) -> anyhow::Result<Vec<Value>> {
     let mut requests = Vec::new();
     for target in &args.targets {
         let (path, ranges, named) = split_target(target);
+        if (named.iter()).any(|name| name.starts_with(|first: char| first.is_ascii_digit())) {
+            anyhow::bail!("{target} names no lines; a range is {path}:120-130 or {path}:120-");
+        }
         if ranges.is_empty() {
             let functions = args.functions.iter().map(String::as_str);
             requests.push(json!({
@@ -807,32 +808,78 @@ fn script_naming(root: &Path) -> config::ProjectScriptNaming {
 const NAMED_SCRIPTS_LISTED: usize = 6;
 const NAMED_SCRIPTS_READ: usize = 3;
 
-/// The script files that go by `name`, with or without the last folders it
-/// lies in (`Shop`, `Ui/Shop`, `ServerScriptService/Services/Shop`).
-fn scripts_by_name(root: &Path, source: &Path, name: &str) -> Vec<PathBuf> {
-    let name = scope_prefix(name);
-    let (folders, name) = match name.rsplit_once('/') {
-        Some((folders, name)) => (Some(folders), name),
-        None => (None, name.as_str()),
-    };
-    if name.is_empty() {
-        return Vec::new();
-    }
-    let naming = script_naming(root);
-    let lies_in = |path: &Path, folders: &str| {
-        let file = path.file_name().and_then(|file| file.to_str());
-        let of_folder = file.is_some_and(|file| {
-            let script = crate::editor::paths::infer_source_script(file, &naming);
-            matches!(script, Some((_, None, _)))
-        });
-        let holder = path.ancestors().nth(if of_folder { 2 } else { 1 });
-        holder.is_some_and(|holder| holder.ends_with(folders))
-    };
-    script_files(source)
-        .into_iter()
-        .filter(|path| script_name(path, &naming).as_deref() == Some(name))
-        .filter(|path| folders.is_none_or(|folders| lies_in(path, folders)))
+/// The names of a path with `/` or, `dotted`, also `.` between them, in lower
+/// case where it is read in `any_case`.
+fn path_names(path: &str, dotted: bool, any_case: bool) -> Vec<String> {
+    let parts = path.split(|ch| ch == '/' || dotted && ch == '.');
+    parts
+        .map(|part| match any_case {
+            true => part.to_lowercase(),
+            false => part.to_string(),
+        })
         .collect()
+}
+
+/// What `name` reaches first, read as it is written, with dots between its
+/// folders, and then both ways in any letter case.
+fn first_reading<T>(name: &str, mut found: impl FnMut(&[String], bool) -> Vec<T>) -> Vec<T> {
+    for (dotted, any_case) in [(false, false), (true, false), (false, true), (true, true)] {
+        let found = found(&path_names(name, dotted, any_case), any_case);
+        if !found.is_empty() {
+            return found;
+        }
+    }
+    Vec::new()
+}
+
+/// The script files that go by `name`, with or without the last folders it
+/// lies in (`Shop`, `Ui/Shop`, `Ui.Shop`, `ServerScriptService/Services/Shop`).
+fn scripts_by_name(root: &Path, source: &Path, name: &str) -> Vec<PathBuf> {
+    let naming = script_naming(root);
+    let files = script_files(source);
+    let named = files.iter().filter_map(|path| {
+        let file = path.file_name()?.to_str()?;
+        let script = crate::editor::paths::infer_source_script(file, &naming);
+        let of_folder = matches!(script, Some((_, None, _)));
+        let holder = path.ancestors().nth(if of_folder { 2 } else { 1 })?;
+        let name = script_name(path, &naming)?;
+        Some((path, format!("{}/{name}", relative(root, holder))))
+    });
+    let named = named.collect::<Vec<_>>();
+    first_reading(&scope_prefix(name), |wanted, any_case| {
+        let goes_by = |path: &str| {
+            let names = path_names(path, false, any_case);
+            wanted.iter().all(|name| !name.is_empty()) && names.ends_with(wanted)
+        };
+        let found = named.iter().filter(|(_, path)| goes_by(path));
+        found.map(|(path, _)| (*path).clone()).collect()
+    })
+}
+
+/// The folders under `source` that `name` is the end of, as project paths.
+fn folders_by_name(root: &Path, source: &Path, name: &str) -> Vec<String> {
+    let folders = WalkDir::new(source).into_iter().filter_map(Result::ok);
+    let folders = folders.filter(|entry| entry.file_type().is_dir());
+    let folders = folders.map(|entry| relative(root, entry.path()));
+    let folders = folders.collect::<Vec<_>>();
+    first_reading(name, |wanted, any_case| {
+        let goes_by = |path: &&String| path_names(path, false, any_case).ends_with(wanted);
+        folders.iter().filter(goes_by).cloned().collect()
+    })
+}
+
+/// The names nearest to one no script goes by, as the end of an error.
+fn nearest_scripts(root: &Path, source: &Path, name: &str) -> String {
+    let naming = script_naming(root);
+    let files = script_files(source);
+    let names = files.iter().filter_map(|path| script_name(path, &naming));
+    let names = names.collect::<Vec<_>>();
+    let wanted = name.rsplit(['/', '\\', '.']).next().unwrap_or(name);
+    let nearest = crate::bytecode::closest_property_names(wanted, names.iter().map(String::as_str));
+    match nearest.as_slice() {
+        [] => String::new(),
+        nearest => format!("; nearest: {}", nearest.join(", ")),
+    }
 }
 
 /// The one script file under `source` that goes by `name`. No script by that
@@ -885,21 +932,27 @@ pub(crate) fn script_by_name(
     ))
 }
 
-/// The script file a command line names by a script's name alone, in the
-/// project found from the working directory or given with `--project`. A name
-/// no script goes by is `None`.
-pub(crate) fn project_script_by_name(
+/// The script files and folders `rbx ck` means by something that is no path
+/// from the working directory, in the project found from there or given with
+/// `--project`: a script or a folder by the end of its path, or an instance
+/// path with every script below it.
+pub(crate) fn project_scripts_named(
     project: Option<&Path>,
-    name: &Path,
-) -> anyhow::Result<Option<PathBuf>> {
-    let Some(name) = name.to_str() else {
-        return Ok(None);
-    };
-    let Some(loaded) = config::try_load_project(project, None)? else {
-        return Ok(None);
-    };
-    let source = loaded.root.join(&loaded.project.source_root);
-    script_by_name(&loaded.root, &source, name, "ck").map_err(anyhow::Error::msg)
+    name: &str,
+) -> anyhow::Result<Vec<PathBuf>> {
+    let (root, source) = script_roots(project)?;
+    if let Some(path) = script_by_name(&root, &source, name, "ck").map_err(anyhow::Error::msg)? {
+        return Ok(vec![path]);
+    }
+    let mapping = ScriptMapping::new(&root, &source);
+    let places = named_places(&mapping, name).map_err(|failure| anyhow::anyhow!(failure.0.m))?;
+    if places.is_empty() {
+        anyhow::bail!(
+            "No file, folder or script is named {name}, and no script lies below an instance at that path{}",
+            nearest_scripts(&root, &source, name)
+        );
+    }
+    Ok(places.into_iter().map(|place| root.join(place)).collect())
 }
 
 pub(super) fn read_script(path: &Path, next: &str) -> Result<String, Failure> {
@@ -944,7 +997,8 @@ fn keywords(value: &Value) -> Option<Vec<String>> {
     )
 }
 
-/// The scripts that hold every keyword, each with its first matching lines.
+/// The scripts that hold every keyword, each with its first matching lines;
+/// those that hold them in their name come first.
 /// A result made for `text` also carries each script's number of `lines`.
 fn script_search_at(
     root: &Path,
@@ -970,33 +1024,37 @@ fn script_search_at(
         .map(|keyword| keyword.to_ascii_lowercase())
         .collect::<Vec<_>>();
     let limit = request.limit.unwrap_or(25).clamp(1, 100);
-    let mut results = Vec::new();
-    let mut total_matches = 0;
+    let naming = script_naming(root);
+    let mut found = Vec::new();
     for path in script_files(source) {
         let source = read_script(&path, "script-search")?;
+        let name = script_name(&path, &naming).unwrap_or_default();
+        let name = name.to_ascii_lowercase();
         let relative = relative(root, &path);
         let searchable = format!("{relative}\n{source}").to_ascii_lowercase();
         if needles.iter().all(|needle| searchable.contains(needle)) {
-            total_matches += 1;
-            if results.len() < limit {
-                let lines = source
-                    .lines()
-                    .enumerate()
-                    .filter(|(_, line)| {
-                        let line = line.to_ascii_lowercase();
-                        needles.iter().any(|needle| line.contains(needle))
-                    })
-                    .take(5)
-                    .map(|(index, line)| json!({ "line": index + 1, "text": line }))
-                    .collect::<Vec<_>>();
-                let mut result = json!({ "path": relative, "matches": lines });
-                if text {
-                    result["lines"] = json!(source.lines().count());
-                }
-                results.push(result);
+            let lines = source
+                .lines()
+                .enumerate()
+                .filter(|(_, line)| {
+                    let line = line.to_ascii_lowercase();
+                    needles.iter().any(|needle| line.contains(needle))
+                })
+                .take(5)
+                .map(|(index, line)| json!({ "line": index + 1, "text": line }))
+                .collect::<Vec<_>>();
+            let mut result = json!({ "path": relative, "matches": lines });
+            if text {
+                result["lines"] = json!(source.lines().count());
             }
+            let in_name = needles.iter().all(|needle| name.contains(needle));
+            found.push((!in_name, result));
         }
     }
+    found.sort_by_key(|(elsewhere, _)| *elsewhere);
+    let total_matches = found.len();
+    let results = found.into_iter().take(limit).map(|(_, result)| result);
+    let results = results.collect::<Vec<_>>();
     let truncated = results.len() < total_matches;
     let mut result = json!({ "results": results, "totalFiles": total_matches });
     if truncated {
@@ -1081,7 +1139,7 @@ fn mapped_script<'a>(sourcemap: &'a SourcemapNode, requested: &str) -> Result<&'
     let message = match files.as_slice() {
         [file] => return Ok(*file),
         [] if instances.is_empty() => format!(
-            "No script at {requested}: it is not a file or a script's name, and the project has no instance at that path; rbx ss NAME finds scripts"
+            "No script at {requested}: it is not a file or a script's name, and the project has no instance at that path"
         ),
         [] => format!("{requested} has no script file in the project"),
         _ => format!(
@@ -1248,13 +1306,11 @@ pub(super) fn resolve_read_target(
         Ok(file) => return resolve_script(root, file, "script-read"),
         Err(unmapped) => unmapped,
     };
-    if name_only {
-        return Err(unmapped);
+    if !name_only && let Some(path) = named()? {
+        return resolve_script(root, &path.to_string_lossy(), "script-read");
     }
-    match named()? {
-        Some(path) => resolve_script(root, &path.to_string_lossy(), "script-read"),
-        None => Err(unmapped),
-    }
+    let nearest = nearest_scripts(root, mapping.source, requested);
+    Err(failure(format!("{}{nearest}", unmapped.0.m), "script-read"))
 }
 
 fn script_read_at(root: &Path, source: &Path, parameters: &Value) -> Result<Value, Failure> {
@@ -1312,6 +1368,11 @@ fn script_read_with(
         ));
     }
     let (start, end) = lines_asked(request.start_line, request.end_line, lines.len());
+    if ranged && start > lines.len() {
+        let path = relative(root, &path);
+        let message = format!("{path} has {} lines, none at {start}", lines.len());
+        return Err(failure(message, "script-read"));
+    }
     Ok(json!({
         "path": relative(root, &path),
         "startLine": start,
@@ -1321,17 +1382,12 @@ fn script_read_with(
     }))
 }
 
-/// The lines a range means in a script of `total`: turned around where the
-/// last comes first, and as many from the end where it starts past the end.
+/// The lines a range means in a script of `total`, turned around where the
+/// last comes first.
 fn lines_asked(first: Option<usize>, last: Option<usize>, total: usize) -> (usize, usize) {
     let first = first.unwrap_or(1).max(1);
     let last = last.unwrap_or(total.max(first)).max(1);
-    let (first, last) = (first.min(last), first.max(last));
-    let end = last.min(total);
-    if first <= total {
-        return (first, end);
-    }
-    (end.saturating_sub(last - first).max(1), end)
+    (first.min(last), first.max(last).min(total))
 }
 
 /// One function as a result entry: its name and lines, and under `key` its
@@ -1512,10 +1568,28 @@ fn script_grep_shaped(
             "script-grep",
         ));
     }
-    let query = Rc::new(Query::new(&request)?);
-    let matches = line_matcher(&request, Rc::clone(&query));
+    let (query, unread) = Query::new(&request);
+    let result = script_grep_matching(root, source, &request, Rc::new(query), text)?;
+    match unread.filter(|_| result["totalMatches"] == json!(0)) {
+        Some(reason) => Err(failure(
+            format!("Not a regular expression: {reason}; read as plain text it matches nothing"),
+            "script-grep",
+        )),
+        None => Ok(result),
+    }
+}
+
+fn script_grep_matching(
+    root: &Path,
+    source: &Path,
+    request: &ScriptGrep,
+    query: Rc<Query>,
+    text: bool,
+) -> Result<Value, Failure> {
+    let lists_all = request.query.is_empty();
+    let matches = line_matcher(request, Rc::clone(&query));
     let scopes = scope_prefixes(root, source, &request.scope)?;
-    let excluded = excluded_text(&request);
+    let excluded = excluded_text(request);
     let files = script_files(source).into_iter().filter(|path| {
         let relative = relative(root, path);
         let scoped = scopes.is_empty() || scopes.iter().any(|scope| in_scope(&relative, scope));
@@ -1936,40 +2010,37 @@ enum Query {
 }
 
 impl Query {
-    fn new(request: &ScriptGrep) -> Result<Self, Failure> {
-        if request.regex {
-            let build = |pattern: &str| {
-                regex::RegexBuilder::new(pattern)
-                    .case_insensitive(request.case_insensitive)
-                    .build()
+    /// The query, and why it is no regular expression where one was asked.
+    /// Code such as `Pop(main` is no pattern: an alternative that does not
+    /// parse is taken as its text.
+    fn new(request: &ScriptGrep) -> (Self, Option<String>) {
+        if !request.regex {
+            let query = match request.case_insensitive {
+                true => Self::Folded(request.query.to_ascii_lowercase()),
+                false => Self::Literal(request.query.clone()),
             };
-            // Code such as `Pop(main` is no pattern: an alternative that does
-            // not parse is taken as its text.
-            let parts = |query: &str| {
-                let part = |part: &str| match build(part) {
-                    Ok(_) => part.to_owned(),
-                    Err(_) => regex::escape(part),
-                };
-                query
-                    .replace("\\|", "|")
-                    .split('|')
-                    .map(part)
-                    .collect::<Vec<_>>()
-            };
-            return build(&request.query)
-                .or_else(|_| build(&parts(&request.query).join("|")))
-                .map(Self::Pattern)
-                .map_err(|error| {
-                    failure(
-                        format!("Invalid regular expression: {error}"),
-                        "script-grep",
-                    )
-                });
+            return (query, None);
         }
-        Ok(match request.case_insensitive {
-            true => Self::Folded(request.query.to_ascii_lowercase()),
-            false => Self::Literal(request.query.clone()),
-        })
+        let build = |pattern: &str| {
+            regex::RegexBuilder::new(pattern)
+                .case_insensitive(request.case_insensitive)
+                .build()
+        };
+        let error = match build(&request.query) {
+            Ok(pattern) => return (Self::Pattern(pattern), None),
+            Err(error) => error.to_string(),
+        };
+        let reason = error.rsplit("error: ").next().unwrap_or(&error).trim();
+        let query = request.query.replace("\\|", "|");
+        let parts = query.split('|').map(|part| match build(part) {
+            Ok(_) => part.to_owned(),
+            Err(_) => regex::escape(part),
+        });
+        let parts = parts.collect::<Vec<_>>().join("|");
+        let pattern = build(&parts).unwrap_or_else(|_| {
+            regex::Regex::new(&regex::escape(&request.query)).expect("escaped text is a pattern")
+        });
+        (Self::Pattern(pattern), Some(reason.to_string()))
     }
 
     fn matches(&self, line: &str) -> bool {
@@ -2010,50 +2081,49 @@ fn scope_prefix(scope: &str) -> String {
         .to_string()
 }
 
-/// The `--in` scopes as path prefixes: a file or folder under the project as
-/// it is given, anything else as the scripts that go by that name (`Shop`,
-/// `Ui/Shop`), else every script whose path holds the word (`--in Honk` for
-/// HonkHandler and HonkClient, `--in Client/Ui`), else the scripts at and
-/// below an instance path (`--in ReplicatedStorage.Core.Network`). What names
-/// none of these is an error, but a folder that may be absent beside others
-/// that are there only adds nothing.
+/// The files and folders something names, as project paths: a file or folder
+/// under the project as it is given, else the scripts and folders whose path
+/// ends with it (`Shop`, `Ui`, `Client/Ui`), else the scripts at and below an
+/// instance path (`ReplicatedStorage.Core.Network`).
+fn named_places(mapping: &ScriptMapping, name: &str) -> Result<Vec<String>, Failure> {
+    let (root, source) = (mapping.root, mapping.source);
+    let prefix = scope_prefix(name);
+    if root.join(&prefix).exists() {
+        return Ok(vec![prefix]);
+    }
+    let mut places = folders_by_name(root, source, &prefix);
+    let scripts = scripts_by_name(root, source, &prefix);
+    places.extend(scripts.iter().map(|path| relative(root, path)));
+    let is_file = prefix.contains('/') || has_script_extension(Path::new(&prefix));
+    if places.is_empty() && prefix.contains('.') && !is_file {
+        let below = mapping.scripts_below(&prefix)?;
+        places.extend(below.into_iter().map(scope_prefix));
+    }
+    Ok(places)
+}
+
+/// The `--in` scopes as path prefixes: what each names (`named_places`), else
+/// every script whose path holds the word (`--in Honk` for HonkHandler and
+/// HonkClient). What names none of these is an error, but a folder that may
+/// be absent beside others that are there only adds nothing.
 fn scope_prefixes(root: &Path, source: &Path, scopes: &[String]) -> Result<Vec<String>, Failure> {
     let mapping = ScriptMapping::new(root, source);
     let mut prefixes = Vec::new();
     for scope in scopes {
+        let before = prefixes.len();
+        prefixes.extend(named_places(&mapping, scope)?);
         let prefix = scope_prefix(scope);
-        if root.join(&prefix).exists() {
-            prefixes.push(prefix);
-            continue;
-        }
-        let named = scripts_by_name(root, source, &prefix);
-        if !named.is_empty() {
-            prefixes.extend(named.iter().map(|path| relative(root, path)));
-            continue;
+        if prefixes.len() == before {
+            let word = prefix.to_lowercase();
+            let paths = script_files(source);
+            let paths = paths.iter().map(|path| relative(root, path));
+            prefixes.extend(paths.filter(|path| path.to_lowercase().contains(&word)));
         }
         let is_path = prefix.contains('/') || has_script_extension(Path::new(&prefix));
-        let word = prefix.to_lowercase();
-        let before = prefixes.len();
-        prefixes.extend(
-            script_files(source)
-                .iter()
-                .map(|path| relative(root, path))
-                .filter(|path| path.to_lowercase().contains(&word)),
-        );
-        let dotted = !is_path && prefix.contains('.');
-        if prefixes.len() == before && dotted {
-            let below = mapping.scripts_below(&prefix)?;
-            prefixes.extend(below.into_iter().map(scope_prefix));
-        }
         if prefixes.len() == before && !(is_path && scopes.len() > 1) {
-            let instance = if dotted {
-                ", no script at or below that instance path"
-            } else {
-                ""
-            };
             return Err(failure(
                 format!(
-                    "--in {scope}: the project has no file or folder at that path, no script by that name{instance} and no script path with that word"
+                    "--in {scope}: no file, folder or script goes by that, no script path holds it, and no script lies below an instance at that path"
                 ),
                 "script-grep",
             ));
@@ -2140,6 +2210,8 @@ mod tests {
             ("B/Shop", "src/B/Shop.luau"),
             ("src/A/Shop", "src/A/Shop.luau"),
             ("Ui/Panel", "src/Client/Ui/Panel/init.client.luau"),
+            ("Ui.Panel", "src/Client/Ui/Panel/init.client.luau"),
+            ("panel", "src/Client/Ui/Panel/init.client.luau"),
         ] {
             let found = super::script_read_at(&root, &source, &json!({ "path": named }));
             assert_eq!(found.map_err(|e| e.0.m).unwrap()["path"], file);
@@ -2150,6 +2222,16 @@ mod tests {
         let below = json!({ "query": "print", "scope": "Client/Ui" });
         let below = script_grep_at(&root, &source, &below).map_err(|e| e.0.m);
         assert_eq!(below.unwrap()["totalMatches"], 1);
+        std::fs::write(source.join("Client/Build.luau"), "print(2)").unwrap();
+        let folder = json!({ "query": "print", "scope": "ui" });
+        let folder = script_grep_at(&root, &source, &folder).map_err(|e| e.0.m);
+        assert_eq!(folder.unwrap()["totalMatches"], 1);
+        let far = json!({ "path": "Panel", "startLine": 7 });
+        let far = super::script_read_at(&root, &source, &far).map_err(|e| e.0.m);
+        assert!(far.unwrap_err().ends_with("has 1 lines, none at 7"));
+        let unknown = super::script_read_at(&root, &source, &json!({ "path": "Panle" }));
+        let unknown = unknown.map_err(|e| e.0.m).unwrap_err();
+        assert!(unknown.ends_with("nearest: Panel"), "{unknown}");
         let nowhere = json!({ "query": "print", "scope": "Client/Shop" });
         assert!(script_grep_at(&root, &source, &nowhere).is_err());
         let mapping = super::ScriptMapping::new(&root, &source);
@@ -2188,6 +2270,8 @@ mod tests {
         );
         assert_eq!(named("Main:Shop:Buy"), ("Main", 0, vec!["Shop:Buy"]));
         assert_eq!(named("src/A.luau:1-60,200-"), ("src/A.luau", 2, vec![]));
+        assert_eq!(named("Main:1:60"), ("Main", 1, vec![]));
+        assert_eq!(named("Main:L1-L60"), ("Main", 1, vec![]));
         assert_eq!(named("C:/x/A.luau"), ("C:/x/A.luau", 0, vec![]));
         assert_eq!(named("C:\\x\\A.luau:16-19"), ("C:\\x\\A.luau", 1, vec![]));
         assert_eq!(named("C:/x/A.luau:Buy"), ("C:/x/A.luau", 0, vec!["Buy"]));
@@ -2304,6 +2388,8 @@ mod tests {
         assert_eq!(hits(&both).len(), 2);
         let code = grep(json!({ "query": "grantSpins(|Revive(", "regex": true })).unwrap();
         assert_eq!(hits(&code).len(), 2, "{code}");
+        let ahead = grep(json!({ "query": "Grant(?!s)", "regex": true })).unwrap_err();
+        assert!(ahead.contains("look-ahead"), "{ahead}");
         let counted =
             grep(json!({ "query": "grant", "caseInsensitive": true, "count": true })).unwrap();
         assert_eq!(
@@ -2325,12 +2411,12 @@ mod tests {
         let asked = [
             (Some(2), None),
             (Some(9), Some(5)),
-            (Some(40), Some(60)),
+            (Some(20), Some(60)),
             (None, None),
         ];
         assert_eq!(
             asked.map(|(first, last)| lines_asked(first, last, 30)),
-            [(2, 30), (5, 9), (10, 30), (1, 30)]
+            [(2, 30), (5, 9), (20, 30), (1, 30)]
         );
     }
 }

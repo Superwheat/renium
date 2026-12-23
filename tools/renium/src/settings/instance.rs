@@ -25,21 +25,6 @@ pub(crate) enum InstanceSelector<'a> {
     NameAndClassName(&'a str, &'a str),
 }
 
-#[derive(Default)]
-pub(crate) struct InstanceQuery {
-    pub(crate) name: Option<String>,
-    pub(crate) class_name: Option<String>,
-    pub(crate) parent_settings_id: Option<String>,
-    pub(crate) tag: Option<String>,
-    pub(crate) properties: Vec<PropertyPredicate>,
-    pub(crate) attributes: Vec<PropertyPredicate>,
-}
-
-pub(crate) struct PropertyPredicate {
-    pub(crate) name: String,
-    pub(crate) value: Option<Value>,
-}
-
 pub(crate) struct AddInstanceSpec {
     pub(crate) settings_id: Option<String>,
     pub(crate) name: String,
@@ -70,40 +55,6 @@ impl AddInstanceSpec {
 pub(crate) struct AddedInstance {
     pub(crate) index: usize,
     pub(crate) settings_id: String,
-}
-
-impl InstanceQuery {
-    /// Whether matching an instance reads its stored values.
-    pub(crate) fn reads_values(&self) -> bool {
-        self.tag.is_some() || !self.properties.is_empty() || !self.attributes.is_empty()
-    }
-
-    /// Whether matching an instance reads its stored property `name`; its
-    /// attributes are the property "Attributes".
-    pub(crate) fn reads(&self, name: &str) -> bool {
-        name == "Tags" && self.tag.is_some()
-            || name == "Attributes" && !self.attributes.is_empty()
-            || self
-                .properties
-                .iter()
-                .any(|predicate| predicate.name == name)
-    }
-}
-
-impl PropertyPredicate {
-    pub(crate) fn exists(name: impl Into<String>) -> Self {
-        Self {
-            name: name.into(),
-            value: None,
-        }
-    }
-
-    pub(crate) fn equals(name: impl Into<String>, value: Value) -> Self {
-        Self {
-            name: name.into(),
-            value: Some(value),
-        }
-    }
 }
 
 pub(crate) fn add_instance(
@@ -481,23 +432,6 @@ fn unique_position(
     Ok(found)
 }
 
-pub(crate) fn get_instance_property(
-    document: &SettingsBytecode,
-    index: usize,
-    property_name: &str,
-    scope: PropertyScope,
-) -> Option<Value> {
-    let instance = document.instances.get(index)?;
-    match scope {
-        PropertyScope::Metadata => metadata_value(document, instance, property_name),
-        PropertyScope::Property => instance.properties.get(property_name).cloned(),
-        PropertyScope::Attribute => instance.attributes.get(property_name).cloned(),
-        PropertyScope::Auto => metadata_value(document, instance, property_name)
-            .or_else(|| instance.properties.get(property_name).cloned())
-            .or_else(|| instance.attributes.get(property_name).cloned()),
-    }
-}
-
 pub(crate) fn set_instance_property(
     document: &mut SettingsBytecode,
     index: usize,
@@ -567,60 +501,7 @@ pub(crate) fn set_instance_property(
     }
 }
 
-pub(crate) fn matches_query(
-    document: &SettingsBytecode,
-    instance: &SettingsBytecodeInstance,
-    query: &InstanceQuery,
-) -> bool {
-    if query
-        .name
-        .as_deref()
-        .is_some_and(|name| instance.name != name)
-    {
-        return false;
-    }
-    if query
-        .class_name
-        .as_deref()
-        .is_some_and(|class_name| instance.class_name != class_name)
-    {
-        return false;
-    }
-    if query
-        .parent_settings_id
-        .as_deref()
-        .is_some_and(|parent| parent_settings_id(document, instance) != Some(parent))
-    {
-        return false;
-    }
-    if query
-        .tag
-        .as_deref()
-        .is_some_and(|tag| !has_tag(instance, tag))
-    {
-        return false;
-    }
-    query
-        .properties
-        .iter()
-        .all(|predicate| matches_property(&instance.properties, predicate))
-        && query
-            .attributes
-            .iter()
-            .all(|predicate| matches_property(&instance.attributes, predicate))
-}
-
-fn matches_property(map: &serde_json::Map<String, Value>, predicate: &PropertyPredicate) -> bool {
-    let Some(actual) = map.get(&predicate.name) else {
-        return false;
-    };
-    predicate
-        .value
-        .as_ref()
-        .is_none_or(|expected| actual == expected)
-}
-
-fn metadata_value(
+pub(crate) fn metadata_value(
     document: &SettingsBytecode,
     instance: &SettingsBytecodeInstance,
     property_name: &str,
@@ -724,14 +605,6 @@ fn parent_settings_id<'a>(
         .parent_index
         .and_then(|index| document.instances.get(index))
         .map(|parent| parent.settings_id.as_str())
-}
-
-fn has_tag(instance: &SettingsBytecodeInstance, tag: &str) -> bool {
-    instance
-        .properties
-        .get("Tags")
-        .and_then(Value::as_array)
-        .is_some_and(|tags| tags.iter().any(|value| value.as_str() == Some(tag)))
 }
 
 fn next_editor_settings_id(document: &SettingsBytecode) -> String {

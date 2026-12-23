@@ -149,10 +149,13 @@ pub(super) struct Cli {
 
 #[derive(Parser)]
 pub(super) struct QueryPlaceArgs {
-    #[arg(help = "Place file to search", value_name = "PLACE.rbxl|PLACE.rbxlx")]
+    #[arg(
+        help = "Place or model file to search",
+        value_name = "PLACE.rbxl|PLACE.rbxlx|MODEL.rbxm"
+    )]
     pub(super) input: PathBuf,
     #[arg(
-        help = "Text to match in names",
+        help = "What to find, written as for `rbx f --where`: words match names, Lobby.Door a path, is:Class, tag:Name, Prop=value",
         value_name = "QUERY",
         allow_hyphen_values = true
     )]
@@ -160,7 +163,7 @@ pub(super) struct QueryPlaceArgs {
     #[arg(help = "Match exact name (repeatable: any of them)", short, long)]
     pub(super) name: Vec<String>,
     #[arg(
-        help = "Match class name (repeatable: any of them)",
+        help = "Match a class and those that inherit from it (repeatable: any of them)",
         short,
         long,
         alias = "class"
@@ -233,7 +236,7 @@ pub(super) struct ComparePlaceArgs {
     )]
     pub(super) copy: bool,
     #[arg(
-        help = "Place file holding the before state, or `studio` for the open place as it is now",
+        help = "Place or model file holding the before state, or `studio` for the open place as it is now",
         value_name = "PLACE.rbxl|PLACE.rbxlx|studio"
     )]
     pub(super) input: PathBuf,
@@ -1217,7 +1220,7 @@ pub(super) struct FindArgs {
     #[arg(
         long,
         value_name = "FIELD=TEXT",
-        help = "Match text inside a saved property or @attribute, ignoring case"
+        help = "Match text anywhere in a saved property or @attribute, ignoring case"
     )]
     pub(super) contains: Option<String>,
     #[arg(long, help = "Search all saved services")]
@@ -1228,9 +1231,11 @@ pub(super) struct FindArgs {
         help = "Group matches by property or @attribute and count each value"
     )]
     pub(super) count_by: Option<String>,
-    #[arg(help = "Service to search, or the text to find in every saved service")]
+    #[arg(help = "Service to search (several as A,B), or what to find in every saved service")]
     pub(super) query_or_service: Option<String>,
-    #[arg(help = "Text to search for")]
+    #[arg(
+        help = "What to find, written as for --where; beside --where, or a path beside another filter, the subtree to search"
+    )]
     pub(super) query: Option<String>,
     #[command(flatten)]
     pub(super) project: ProjectSourceArgs,
@@ -1243,7 +1248,12 @@ pub(super) struct FindArgs {
     pub(super) service: Vec<String>,
     #[arg(help = "Match exact name", short, long)]
     pub(super) name: Option<String>,
-    #[arg(help = "Match class name", short, long, alias = "class")]
+    #[arg(
+        help = "Match a class and those that inherit from it",
+        short,
+        long,
+        alias = "class"
+    )]
     pub(super) class_name: Option<String>,
     #[arg(
         help = "Search only this subtree (settings ID or dotted path)",
@@ -1266,14 +1276,14 @@ pub(super) struct FindArgs {
     #[arg(help = "Match instances with this tag", short, long)]
     pub(super) tag: Option<String>,
     #[arg(
-        help = "Property filter NAME=VALUE (repeatable)",
+        help = "Property filter NAME=VALUE, also Size.Y>50 (repeatable)",
         short,
         long = "property",
         alias = "prop"
     )]
     pub(super) properties: Vec<String>,
     #[arg(
-        help = "Find what matches this query under TARGET, the word after the service: words match names, is:Class, tag:Name, Prop=value, Prop>0.5, `or`",
+        help = "Find what matches this query under TARGET, the word after the service: words match names, is:Class with what inherits from it, tag:Name, Prop=value (the whole value), Text=*Buy*, Text=\"Play now\", Color=#ff0000, Size.Y>50, `not`, `or`",
         long = "where",
         value_name = "QUERY"
     )]
@@ -1948,7 +1958,7 @@ pub(super) struct ScriptGrepArgs {
     )]
     pub(super) regex: bool,
     #[arg(
-        help = "Search only this script file or folder: a path under the project, a script's unique name (DataHandler) or an instance path (ReplicatedStorage.Shared); repeat for several",
+        help = "Search only this script file or folder: a path under the project, the name of a script or folder (DataHandler, Ui) or an instance path (ReplicatedStorage.Shared); repeat for several",
         long = "in",
         value_name = "PATH"
     )]
@@ -2629,7 +2639,7 @@ pub(super) struct RenameInstanceArgs {
     #[arg(help = "New name", required_unless_present = "where_query")]
     pub(super) name: Option<String>,
     #[arg(
-        help = "Rename every instance under the -i target that matches this query (words match names, is:Class, tag:Name, Prop=value, `or`); needs --replace",
+        help = "Rename every instance under the -i target that matches this query (written as for `rbx f --where`); needs --replace",
         long = "where",
         value_name = "QUERY",
         requires = "replace"
@@ -4054,7 +4064,7 @@ pub(super) struct BytecodeSetPropertyArgs {
     #[command(flatten)]
     pub(super) selector: BytecodeInstanceSelectorArgs,
     #[arg(
-        help = "Set the properties on every instance under the target (the whole service without one) that matches this query: words match names, is:Class, tag:Name, Prop=value, Prop>0.5 (also != < > <= >=), `or` separates alternatives; 500 matches at most",
+        help = "Set the properties on every instance under the target (the whole service without one) that matches this query, written as for `rbx f --where` (Text=Buy is the whole text, Text=*Buy* a part of it); 500 matches at most",
         long = "where",
         value_name = "QUERY"
     )]
@@ -4394,7 +4404,7 @@ pub(super) struct BytecodeRemoveInstanceArgs {
     )]
     pub(super) more_targets: Vec<String>,
     #[arg(
-        help = "Remove every instance under the target (the whole service without one) that matches this query: words match names, is:Class, tag:Name, Prop=value, Prop>0.5, `or` separates alternatives; 500 matches at most",
+        help = "Remove every instance under the target (the whole service without one) that matches this query, written as for `rbx f --where` (Text=Buy is the whole text, Text=*Buy* a part of it); 500 matches at most",
         long = "where",
         value_name = "QUERY"
     )]
