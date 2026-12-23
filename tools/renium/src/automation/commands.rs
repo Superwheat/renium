@@ -868,6 +868,29 @@ fn unknown_action(command: &str, next: Option<&String>) -> anyhow::Error {
     )
 }
 
+fn needed_by(kind: &str) -> &'static str {
+    match kind {
+        "key-down" | "key-up" | "key-press" | "hold" => "a key such as W",
+        "text" => "the text to type",
+        "wait" => "a duration such as 300ms",
+        "wait-for" => "a GUI path such as MainMenu.PlayBtn",
+        "press" => "a button's label or X,Y",
+        "stick" => "L or R and X,Y",
+        "trigger" => "L2 or R2 and a value in 0..1",
+        "drag" => "a start and an end, each a path or X,Y",
+        _ => "a GUI path, a Workspace path or X,Y",
+    }
+}
+
+/// Whether an action that can go without a target has none.
+fn stands_alone(kind: &str, next: Option<&String>) -> bool {
+    match kind {
+        "dismiss" => next.is_none_or(|next| point(next).is_none()),
+        "mouse-up" => next.is_none_or(|next| !action(next).is_empty()),
+        _ => false,
+    }
+}
+
 fn input_actions(tokens: &[String]) -> Result<Vec<Value>> {
     let mut actions = Vec::new();
     let mut index = 0;
@@ -877,20 +900,18 @@ fn input_actions(tokens: &[String]) -> Result<Vec<Value>> {
         if kind.is_empty() {
             return Err(unknown_action(command, tokens.get(index + 1)));
         }
-        if kind == "dismiss" {
-            let mut entry = Map::new();
-            entry.insert("action".to_string(), json!(kind));
-            index += 1;
-            if let Some(position) = tokens.get(index).and_then(|value| point(value)) {
-                entry.extend(position);
-                index += 1;
+        let next = tokens.get(index + 1);
+        if stands_alone(kind, next) {
+            let mut entry = json!({ "action": kind });
+            if command == "right-up" {
+                entry["button"] = json!("right");
             }
-            actions.push(Value::Object(entry));
+            actions.push(entry);
+            index += 1;
             continue;
         }
-        let value = tokens
-            .get(index + 1)
-            .with_context(|| format!("Input action '{command}' needs a value"))?;
+        let value =
+            next.with_context(|| format!("Input action '{command}' needs {}", needed_by(kind)))?;
         let held = match kind {
             "hold" => {
                 let duration = tokens
@@ -1739,6 +1760,17 @@ mod open_check_tests {
                 json!({"action": "drag", "x": 1, "y": 2, "ofWidth": 1391, "toX": 30, "toY": 40, "toOfWidth": 1391}),
             ]
         );
+        assert_eq!(
+            input_actions(&words("down A up click B right-up dismiss dismiss 5,6")).unwrap(),
+            [
+                json!({"action": "mouse-down", "path": "A"}),
+                json!({"action": "mouse-up"}),
+                json!({"action": "click", "path": "B"}),
+                json!({"action": "mouse-up", "button": "right"}),
+                json!({"action": "dismiss"}),
+                json!({"action": "dismiss", "x": 5, "y": 6}),
+            ]
+        );
         let refusal = input_actions(&words("click 640.5,300"))
             .unwrap_err()
             .to_string();
@@ -1767,6 +1799,11 @@ mod open_check_tests {
         for action in ["wait-gone", "wait-clickable", "click-if-visible"] {
             assert!(usage.contains(action));
         }
+        let missing = input_actions(&words("up down")).unwrap_err().to_string();
+        assert_eq!(
+            missing,
+            "Input action 'down' needs a GUI path, a Workspace path or X,Y"
+        );
         for (typed, option) in [
             ("shot out.png", "`--shot out.png`"),
             ("screenshot out.png", "`--shot out.png`"),

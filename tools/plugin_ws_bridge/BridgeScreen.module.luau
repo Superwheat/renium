@@ -41,10 +41,14 @@ local FIELDS = {
 	{ key = "image", kind = "look", name = "Image" },
 }
 
+local function excerpt(line: string, from: number): string
+	local cut = if #line - from < TEXT_CHARS then #line + 1 else utf8.offset(line, 0, from + TEXT_CHARS)
+	return `'{if from > 1 then "..." else ""}{string.sub(line, from, cut - 1)}{if cut <= #line then "..." else ""}'`
+end
+
 local function brief(value): string
 	if type(value) == "string" then
-		local line = string.gsub(value, "%s+", " ")
-		return `'{if #line > TEXT_CHARS then string.sub(line, 1, TEXT_CHARS) .. "..." else line}'`
+		return excerpt((string.gsub(value, "%s+", " ")), 1)
 	elseif type(value) == "number" then
 		return tostring(math.round(value * 1000) / 1000)
 	elseif typeof(value) == "Color3" then
@@ -53,6 +57,24 @@ local function brief(value): string
 		return `{math.round(value.X)},{math.round(value.Y)},{math.round(value.Z)}`
 	end
 	return tostring(value)
+end
+
+-- A long text starts at the word that differs.
+local function transition(before, after): string
+	if type(before) ~= "string" or type(after) ~= "string" then
+		return `{brief(before)} -> {brief(after)}`
+	end
+	before, after = string.gsub(before, "%s+", " "), string.gsub(after, "%s+", " ")
+	local from = 1
+	if math.max(#before, #after) > TEXT_CHARS then
+		local same = 0
+		while same < #before and string.byte(before, same + 1) == string.byte(after, same + 1) do
+			same += 1
+		end
+		local words = string.match(string.sub(before, 1, same), "^.* ") or ""
+		from = if same - #words < TEXT_CHARS / 2 then #words + 1 else utf8.offset(before, 0, same + 1)
+	end
+	return `{excerpt(before, from)} -> {excerpt(after, from)}`
 end
 
 local function differs(before, after): boolean
@@ -379,7 +401,7 @@ function BridgeScreen.create(gui)
 			local entry = change.entry or change.old
 			if isRestless(change.key) or change.kind == "typed" then
 				if change.kind == "text" then
-					table.insert(restless, `{pathOfEntry(entry)}.Text {brief(change.old.text)} -> {brief(entry.text)}`)
+					table.insert(restless, `{pathOfEntry(entry)}.Text {transition(change.old.text, entry.text)}`)
 				end
 			elseif change.kind == "shown" then
 				table.insert(shown, change)
@@ -394,7 +416,7 @@ function BridgeScreen.create(gui)
 		local values = {}
 		local function compare(name, before, now)
 			if differs(before, now) then
-				table.insert(if isRestless(name) then restless else values, `{name} {brief(before)} -> {brief(now)}`)
+				table.insert(if isRestless(name) then restless else values, `{name} {transition(before, now)}`)
 			end
 		end
 		for name, value in held do
@@ -406,6 +428,7 @@ function BridgeScreen.create(gui)
 			end
 		end
 		table.sort(values)
+		local menu = gui.menuOpen()
 		return {
 			shown = shown,
 			texts = texts,
@@ -413,7 +436,8 @@ function BridgeScreen.create(gui)
 			values = values,
 			restless = restless,
 			ownLook = ownLook,
-			any = #shown + #texts + #weak + #values > 0,
+			menu = if menu ~= watched.menu then menu else nil,
+			any = menu ~= watched.menu or #shown + #texts + #weak + #values > 0,
 		}
 	end
 
@@ -591,7 +615,7 @@ function BridgeScreen.create(gui)
 			end
 		end
 		for _, change in found.texts do
-			add(1, change.entry, `{pathOfEntry(change.entry)}.Text: {brief(change.old.text)} -> {brief(change.entry.text)}`)
+			add(1, change.entry, `{pathOfEntry(change.entry)}.Text: {transition(change.old.text, change.entry.text)}`)
 		end
 		local strong = #lines
 		local moved = {}
@@ -607,7 +631,7 @@ function BridgeScreen.create(gui)
 				if key == "fade" or key == "tint" then
 					name = `{if entry.class.group then "Group" else entry.class.ink}{name}`
 				end
-				add(2, entry, `{pathOfEntry(entry)}.{name} {brief(old[key])} -> {brief(entry[key])}`)
+				add(2, entry, `{pathOfEntry(entry)}.{name} {transition(old[key], entry[key])}`)
 			end
 		end
 		table.sort(lines, function(a, b)
@@ -627,6 +651,12 @@ function BridgeScreen.create(gui)
 		local values = listed(found.values, MAX_LINES // 2)
 		texts = listed(texts, MAX_LINES - #values)
 		table.move(values, 1, #values, #texts + 1, texts)
+		if found.menu ~= nil then
+			local menu = if found.menu
+				then "a Roblox menu opened over the game and has the keyboard; `inp dismiss` closes it"
+				else "the Roblox menu closed"
+			table.insert(texts, 1, menu)
+		end
 		if #texts > 0 then
 			return texts
 		elseif found.ownLook then
@@ -670,7 +700,7 @@ function BridgeScreen.create(gui)
 				end
 			end
 		end
-		watched = { state = state, stats = stats(), pressed = gui.lastPress.object }
+		watched = { state = state, stats = stats(), menu = gui.menuOpen(), pressed = gui.lastPress.object }
 		gui.lastPress.object = nil
 		-- What came while the first press waited for its target is no effect of it.
 		gui.lastPress.begins = function()

@@ -179,7 +179,7 @@ fn run_on_clients(
     }
     let mut answers = each_client(bridge, clients, |runtime| {
         let mut answer = call(bridge, BridgeTarget::Client, runtime, request.clone())?;
-        if stops {
+        if stops && answer["alreadyStopped"] != true {
             answer["viewport"] = stopped_viewport(bridge, BridgeTarget::Client, runtime)?;
         }
         Ok(answer)
@@ -252,7 +252,7 @@ pub(super) fn run(
     if configuration.is_object() {
         bridge.set_desired_device_request(configuration);
     }
-    if stops {
+    if stops && result["alreadyStopped"] != true {
         result["viewport"] = stopped_viewport(bridge, BridgeTarget::Edit, edit)?;
     }
     Ok(compact_json(result))
@@ -524,10 +524,12 @@ fn look(
         json!({ "error": format!("{error:#}") })
     };
     let switched = matches!(args.action.as_str(), "set" | "stop");
+    let mut still = args.screen.no_settle;
     if client && args.screen.asks(switched || args.result.is_some()) || !args.screen.read.is_empty()
     {
         let request = args.screen.request(json!(player));
         let screen = daemon_result(op::UI, None, request, false, Some(&args.bridge));
+        still |= screen.is_ok() && args.result.is_none();
         add_screen(entry, screen, &args.screen);
     }
     if let Some(code) = &args.result {
@@ -542,7 +544,7 @@ fn look(
                 "client": client,
                 "studio": !client,
                 "player": player,
-                "noSettle": args.screen.no_settle,
+                "noSettle": still,
             }),
             false,
             Some(&args.bridge),
@@ -1031,8 +1033,10 @@ pub(super) mod tests {
         let (done, output, _) = capture_output(CaptureMode::Structured, || command(args));
         crate::daemon::TEST_DAEMON.set(Some(|operation, params| match operation {
             op::DEVICE => json!({ "ok": true, "action": "set", "playRunning": true }),
+            op::UI => json!({ "ok": true }),
             _ => {
                 assert!(params["output"].is_null());
+                assert_eq!(params["noSettle"], true, "the screen was waited for once");
                 json!({ "ok": true, "path": "renium/shot.png" })
             }
         }));

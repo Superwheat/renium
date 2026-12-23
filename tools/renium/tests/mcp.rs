@@ -459,7 +459,7 @@ fn a_step_that_cannot_run_stops_only_the_steps_that_wait_for_it() {
         (json!(["play", "-s", "--until", "=="]), "condition"),
         (json!(["test", "--setup", "local = 1"]), "syntax"),
         (json!(["play", "-s", "-x"]), "--start or --stop"),
-        (json!(["inp", "click"]), "needs a value"),
+        (json!(["inp", "click"]), "needs a GUI path"),
         (
             json!(["inp", "click", "Hud.Shop", "--result", "return ("]),
             "result expression",
