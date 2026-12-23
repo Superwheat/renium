@@ -2005,7 +2005,7 @@ pub(super) struct ScriptGrepArgs {
     )]
     pub(super) texts: Vec<String>,
     #[arg(
-        help = "Print the lines that require this module, given by its name, file or instance path, however the script writes the path",
+        help = "Print the lines that require this module, or those of a folder, given by its name, file or instance path, however the script writes the path",
         long,
         value_name = "MODULE",
         conflicts_with_all = ["query", "texts", "count", "functions", "body", "only_matching", "regex", "word", "offset", "context", "before_context", "after_context"]
