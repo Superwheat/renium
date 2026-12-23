@@ -795,6 +795,11 @@ mod tests {
             (&["sr", "--outline"], "Add TARGET... to `rbx sr --outline`"),
             (&["sg", "a", "-o", "-c"], "exclude each other"),
             (&["co", "--level", "loud"], "--level LEVEL takes "),
+            (&["wait", "''"], "an empty text is always true; "),
+            (
+                &["play", "--leave", "-p", "both"],
+                "with --leave the player: 2 or Player2",
+            ),
             (&["rv", "maybe"], "DECISION takes apply, skip, not maybe"),
             (
                 &["tr", "Workspace", "--depth", "x"],

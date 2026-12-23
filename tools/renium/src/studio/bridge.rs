@@ -631,6 +631,8 @@ struct RuntimeRouting {
     retired: HashSet<String>,
     // Only the owning edit runtime establishes the launch, never a late client.
     launches: HashMap<String, (u64, String)>,
+    // The players each launch has had, under its nonce.
+    joined: HashMap<String, HashSet<String>>,
 }
 
 impl RuntimeRouting {
@@ -662,9 +664,30 @@ impl RuntimeRouting {
                 .get(edit)
                 .is_none_or(|(previous, _)| sequence > *previous)
         {
-            self.launches.insert(edit.into(), (sequence, nonce.into()));
+            let last = self.launches.insert(edit.into(), (sequence, nonce.into()));
+            if let Some((_, last)) = last.filter(|(_, last)| last != nonce) {
+                self.joined.remove(&last);
+            }
         }
     }
+
+    fn note_player(&mut self, info: &BridgeInfoPayload) {
+        if info.bridge_role == BRIDGE_ROLE_PLAY_CLIENT && !info.player_name.is_empty() {
+            let players = self.joined.entry(info.launch_nonce.clone()).or_default();
+            if !players.contains(&info.player_name) {
+                players.insert(info.player_name.clone());
+            }
+        }
+    }
+}
+
+/// A Play runtime and, of a client, its player and the number that names it.
+#[derive(Clone, Debug)]
+pub(crate) struct PlayRuntime {
+    pub(crate) id: String,
+    pub(crate) player: String,
+    pub(crate) number: usize,
+    launch: String,
 }
 
 pub(crate) struct BridgeChannel {
@@ -1171,7 +1194,6 @@ struct BridgeCallContext<'a> {
     method: &'a str,
     params: &'a Value,
     target: BridgeTarget,
-    player: Option<&'a str>,
     runtime_pin: &'a RuntimePin,
     start: usize,
     response_deadline: Option<Instant>,
@@ -1283,35 +1305,79 @@ impl BridgeServer {
         }
     }
 
-    /// Whether any Play server or client runtime is connected, whoever owns it.
-    pub(crate) fn has_play_runtimes(&self) -> bool {
-        self.list_bridge_clients().iter().any(|entry| {
-            matches!(
-                entry["role"].as_str(),
-                Some(BRIDGE_ROLE_PLAY_SERVER | BRIDGE_ROLE_PLAY_CLIENT)
-            )
-        })
+    pub(crate) fn is_connected(&self, runtime_id: &str) -> bool {
+        self.runtime_role(runtime_id).is_some()
     }
 
-    /// How many Play runtimes of `target` the Edit window `owner` has connected.
-    pub(crate) fn play_runtime_count(&self, target: BridgeTarget, owner: &str) -> usize {
-        self.play_runtimes_for_owner(target, owner).len()
-    }
-
-    /// Whether every client the Edit window `owner` has connected told its player.
-    pub(crate) fn play_clients_are_named(&self, owner: &str) -> bool {
-        let clients = self.play_runtimes_for_owner(BridgeTarget::Client, owner);
-        clients.iter().all(|(name, _)| !name.is_empty())
-    }
-
-    /// The client a selector means by its number in the order of the player
-    /// names: `2` and `p2` the second, none the first.
-    pub(crate) fn client_number(selector: Option<&str>) -> Option<usize> {
-        let Some(selector) = selector.map(str::trim) else {
-            return Some(1);
-        };
-        let number = selector.strip_prefix(['p', 'P']).unwrap_or(selector);
+    /// The number in a client selector: `2`, `p2` and `Player2`.
+    pub(crate) fn client_number(selector: &str) -> Option<usize> {
+        let selector = selector.trim().to_ascii_lowercase();
+        let number = ["player", "p"]
+            .iter()
+            .find_map(|prefix| selector.strip_prefix(prefix))
+            .unwrap_or(&selector);
         number.parse().ok().filter(|number| *number > 0)
+    }
+
+    /// The one of `clients` a selector means: by number, by the name of its
+    /// player or by its runtime id, and without a selector the first.
+    pub(crate) fn pick_client<'a>(
+        clients: &'a [PlayRuntime],
+        selector: Option<&str>,
+    ) -> Option<&'a PlayRuntime> {
+        let Some(selector) = selector.map(str::trim) else {
+            return clients.first();
+        };
+        let number = Self::client_number(selector);
+        let mut meant = clients.iter().filter(|client| match number {
+            Some(number) => client.number == number,
+            None => client.id == selector || client.player.eq_ignore_ascii_case(selector),
+        });
+        meant.next().filter(|_| meant.next().is_none())
+    }
+
+    /// Whether a client that none of `clients` is may still turn up: a session
+    /// whose clients are joining has a server and none of them, or one that has
+    /// not told its player.
+    pub(crate) fn client_may_join(clients: &[PlayRuntime]) -> bool {
+        clients.is_empty() || clients.iter().any(|client| client.player.is_empty())
+    }
+
+    /// Why no client is the one `selector` means, with the ones there are.
+    pub(crate) fn no_client(&self, clients: &[PlayRuntime], selector: Option<&str>) -> String {
+        let selector = selector.unwrap_or("1").trim();
+        let number = Self::client_number(selector);
+        let name = number.map_or_else(|| selector.to_string(), |number| format!("Player{number}"));
+        let left = clients.first().and_then(|client| {
+            let routing = self.routing.lock_recover();
+            let mut joined = routing.joined.get(&client.launch)?.iter();
+            joined
+                .find(|player| player.eq_ignore_ascii_case(&name))
+                .cloned()
+        });
+        let has = clients
+            .iter()
+            .map(|client| format!("{} (-p {})", client.player, client.number))
+            .collect::<Vec<_>>()
+            .join(", ");
+        match (left, clients.is_empty()) {
+            (_, true) => format!(
+                "No client of this Play is {selector}; none is connected yet{}",
+                studio_watchdog_stop_note().unwrap_or_default()
+            ),
+            (Some(player), _) => format!("{player} has left this Play; it has {has}"),
+            (None, _) => {
+                let of_test =
+                    |client: &PlayRuntime| client.player == format!("Player{}", client.number);
+                let more = if clients.iter().all(of_test) {
+                    "`rbx play --add-players 1` adds one more".to_string()
+                } else {
+                    let players = clients.len() + 1;
+                    format!("`rbx play -r -p {players}` restarts it with {players}")
+                };
+                format!("No client of this Play is {selector}; it has {has}. {more}")
+            }
+        }
     }
 
     /// The play runtime a request's selector addresses among the runtimes
@@ -1324,41 +1390,24 @@ impl BridgeServer {
         player: Option<&str>,
         owner: &str,
     ) -> Option<String> {
-        let runtimes = self.play_runtimes_for_owner(target, owner);
-        if target == BridgeTarget::Client
-            && let Some(number) = Self::client_number(player)
-        {
-            return runtimes.get(number - 1).map(|(_, id)| id.clone());
-        }
-        match (target, player) {
-            (BridgeTarget::Client, Some(selector)) => {
-                let mut matched = runtimes.iter().filter(|(_, id)| {
-                    self.channels.iter().any(|channel| {
-                        Self::cached_channel_snapshots(channel)
-                            .iter()
-                            .any(|snapshot| {
-                                snapshot.bridge_info.runtime_id == *id
-                                    && Self::player_matches_selector(
-                                        &snapshot.bridge_info,
-                                        selector,
-                                    )
-                            })
-                    })
-                });
-                let first = matched.next()?;
-                matched.next().is_none().then(|| first.1.clone())
-            }
-            _ => match runtimes.as_slice() {
-                [(_, runtime)] => Some(runtime.clone()),
-                _ => None,
-            },
-        }
+        let runtimes = self.play_runtimes(target, Some(owner));
+        let runtime = match target {
+            BridgeTarget::Client => Self::pick_client(&runtimes, player),
+            _ => runtimes.first().filter(|_| runtimes.len() == 1),
+        };
+        runtime.map(|runtime| runtime.id.clone())
     }
 
-    /// The owner's routable Play runtimes of `target`, as (lower-case player
-    /// name, runtime id) sorted by name.
-    fn play_runtimes_for_owner(&self, target: BridgeTarget, owner: &str) -> Vec<(String, String)> {
-        let mut runtimes: Vec<(String, String)> = Vec::new();
+    /// The routable Play runtimes of `target` that the Edit window `owner`, or
+    /// without one the window this request selected, has connected, by number.
+    /// Studio numbers the players of a local test and gives no number twice;
+    /// others are numbered by name.
+    pub(crate) fn play_runtimes(
+        &self,
+        target: BridgeTarget,
+        owner: Option<&str>,
+    ) -> Vec<PlayRuntime> {
+        let mut found: Vec<(PlayRuntime, Option<i64>)> = Vec::new();
         for channel in &self.channels {
             let snapshots = match channel.sockets.try_lock() {
                 Ok(sockets) => Self::refresh_channel_snapshots(channel, &sockets),
@@ -1371,29 +1420,49 @@ impl BridgeServer {
                 let info = &snapshot.bridge_info;
                 let runtime_id = info.runtime_id.trim();
                 let role = normalize_bridge_role(Self::bridge_role_key_base(&snapshot.role_key));
+                let belongs = match owner {
+                    Some(owner) => {
+                        Self::role_matches_target(&snapshot.role_key, target)
+                            && self.runtime_is_routable(info)
+                            && (runtime_id == owner
+                                || self
+                                    .play_owner_runtime(info, snapshot.studio_pid)
+                                    .as_deref()
+                                    == Some(owner))
+                    }
+                    None => self.bridge_info_matches_selector(
+                        &snapshot.role_key,
+                        info,
+                        snapshot.studio_pid,
+                        target,
+                    ),
+                };
                 if runtime_id.is_empty()
                     || !matches!(role, BRIDGE_ROLE_PLAY_SERVER | BRIDGE_ROLE_PLAY_CLIENT)
-                    || !Self::role_matches_target(&snapshot.role_key, target)
-                    || !self.runtime_is_routable(info)
-                    || runtime_id != owner
-                        && self
-                            .play_owner_runtime(info, snapshot.studio_pid)
-                            .as_deref()
-                            != Some(owner)
+                    || !belongs
+                    || found.iter().any(|(runtime, _)| runtime.id == runtime_id)
                 {
                     continue;
                 }
-                if runtimes.iter().any(|(_, id)| id == runtime_id) {
-                    continue;
-                }
-                runtimes.push((
-                    info.player_name.to_ascii_lowercase(),
-                    runtime_id.to_string(),
-                ));
+                let runtime = PlayRuntime {
+                    id: runtime_id.to_string(),
+                    player: info.player_name.trim().to_string(),
+                    number: 0,
+                    launch: info.launch_nonce.clone(),
+                };
+                found.push((runtime, info.player_user_id));
             }
         }
-        runtimes.sort_unstable();
-        runtimes
+        found.sort_by_cached_key(|(runtime, _)| {
+            let name = runtime.player.to_ascii_lowercase();
+            (name.is_empty(), name, runtime.id.clone())
+        });
+        for (index, (runtime, user_id)) in found.iter_mut().enumerate() {
+            let given = user_id.and_then(|id| usize::try_from(-id).ok());
+            runtime.number = given.filter(|number| *number > 0).unwrap_or(index + 1);
+        }
+        found.sort_by_key(|(runtime, _)| runtime.number);
+        found.into_iter().map(|(runtime, _)| runtime).collect()
     }
 
     fn edit_snapshots(&self, runtime_id: Option<&str>) -> Vec<BridgeSocketSnapshot> {
@@ -2032,7 +2101,7 @@ impl BridgeServer {
             let deadline = Instant::now() + Duration::from_secs_f64(wait_seconds.max(1.0));
             let mut last_ready_channels = 0usize;
             while Instant::now() < deadline {
-                let ready_channels = server.max_runtime_channel_coverage(BridgeTarget::Main, None);
+                let ready_channels = server.max_runtime_channel_coverage(BridgeTarget::Main);
                 if ready_channels != last_ready_channels {
                     last_ready_channels = ready_channels;
                     crate::app::output::log_global(
@@ -2048,7 +2117,7 @@ impl BridgeServer {
                 thread::sleep(Duration::from_millis(2));
             }
 
-            let ready_channels = server.max_runtime_channel_coverage(BridgeTarget::Main, None);
+            let ready_channels = server.max_runtime_channel_coverage(BridgeTarget::Main);
             if ready_channels < required_channels {
                 let missing_ports = server.missing_ports_for_target(BridgeTarget::Main);
                 bail!(
@@ -2195,6 +2264,7 @@ impl BridgeServer {
                                         if !routing.allows(&socket.bridge_info) {
                                             return;
                                         }
+                                        routing.note_player(&socket.bridge_info);
                                         if socket.role == BRIDGE_ROLE_EDIT {
                                             routing.observe_launch(
                                                 &socket.bridge_info.runtime_id,
@@ -2782,29 +2852,6 @@ impl BridgeServer {
         }
     }
 
-    pub(crate) fn player_matches_selector(info: &BridgeInfoPayload, selector: &str) -> bool {
-        let selector = selector.trim();
-        if selector.is_empty() {
-            return true;
-        }
-        if info.runtime_id == selector {
-            return true;
-        }
-        let name = info.player_name.trim();
-        if !name.is_empty() && name.eq_ignore_ascii_case(selector) {
-            return true;
-        }
-        if let Ok(index) = selector.parse::<i64>() {
-            if !name.is_empty() && name.eq_ignore_ascii_case(&format!("Player{index}")) {
-                return true;
-            }
-            if info.player_user_id == Some(-index) {
-                return true;
-            }
-        }
-        false
-    }
-
     fn play_owner_runtime(
         &self,
         info: &BridgeInfoPayload,
@@ -2825,7 +2872,6 @@ impl BridgeServer {
         info: &BridgeInfoPayload,
         studio_pid: Option<u32>,
         target: BridgeTarget,
-        player: Option<&str>,
     ) -> bool {
         if !Self::role_matches_target(role_key, target) || !self.runtime_is_routable(info) {
             return false;
@@ -2834,17 +2880,10 @@ impl BridgeServer {
             // Binding already resolved the place. Local test children can report
             // "Place1" while the owning edit runtime reports its .rbxl filename.
             // Use that exact runtime ownership, not a second mutable-name filter.
-            if info.runtime_id != runtime_id
-                && self.play_owner_runtime(info, studio_pid).as_deref() != Some(&runtime_id)
-            {
-                return false;
-            }
-        } else if let Some(place) = place_filter()
-            && !place_matches(info, &place)
-        {
-            return false;
+            return info.runtime_id == runtime_id
+                || self.play_owner_runtime(info, studio_pid).as_deref() == Some(&runtime_id);
         }
-        player.is_none_or(|selector| Self::player_matches_selector(info, selector))
+        place_filter().is_none_or(|place| place_matches(info, &place))
     }
 
     pub(crate) fn socket_matches_selector(
@@ -2852,26 +2891,18 @@ impl BridgeServer {
         role_key: &str,
         socket: &BridgeConnection,
         target: BridgeTarget,
-        player: Option<&str>,
     ) -> bool {
-        self.bridge_info_matches_selector(
-            role_key,
-            &socket.bridge_info,
-            socket.studio_pid,
-            target,
-            player,
-        )
+        self.bridge_info_matches_selector(role_key, &socket.bridge_info, socket.studio_pid, target)
     }
 
     pub(crate) fn distinct_places_for_selector(
         &self,
         sockets: &HashMap<String, BridgeConnection>,
         target: BridgeTarget,
-        player: Option<&str>,
     ) -> Vec<(Option<i64>, String)> {
         let mut places: Vec<(Option<i64>, String)> = Vec::new();
         for (role_key, socket) in sockets {
-            if !self.socket_matches_selector(role_key.as_str(), socket, target, player) {
+            if !self.socket_matches_selector(role_key.as_str(), socket, target) {
                 continue;
             }
             let info = &socket.bridge_info;
@@ -2890,12 +2921,11 @@ impl BridgeServer {
         &self,
         sockets: &mut HashMap<String, BridgeConnection>,
         target: BridgeTarget,
-        player: Option<&str>,
     ) -> Result<()> {
         if crate::app::context::automation_runtime().is_some() {
             return Ok(());
         }
-        let mut places = self.distinct_places_for_selector(sockets, target, player);
+        let mut places = self.distinct_places_for_selector(sockets, target);
         if places.len() > 1 {
             let dead_keys: Vec<String> = sockets
                 .iter_mut()
@@ -2912,7 +2942,7 @@ impl BridgeServer {
                     dead_socket.close();
                 }
             }
-            places = self.distinct_places_for_selector(sockets, target, player);
+            places = self.distinct_places_for_selector(sockets, target);
         }
         if places.len() > 1 {
             let listing = places
@@ -3061,11 +3091,7 @@ impl BridgeServer {
         );
     }
 
-    pub(crate) fn choose_runtime_pin(
-        &self,
-        target: BridgeTarget,
-        player: Option<&str>,
-    ) -> Result<RuntimePin> {
+    pub(crate) fn choose_runtime_pin(&self, target: BridgeTarget) -> Result<RuntimePin> {
         let lock_deadline = Instant::now() + BRIDGE_CHANNEL_LOCK_TIMEOUT;
         let matching_socket_count = loop {
             let mut candidates: HashMap<String, RuntimePinCandidate> = HashMap::new();
@@ -3081,9 +3107,9 @@ impl BridgeServer {
                         continue;
                     }
                 };
-                self.ensure_place_unambiguous(&mut guard, target, player)?;
+                self.ensure_place_unambiguous(&mut guard, target)?;
                 for (role_key, socket) in guard.iter() {
-                    if !self.socket_matches_selector(role_key, socket, target, player) {
+                    if !self.socket_matches_selector(role_key, socket, target) {
                         continue;
                     }
                     matching_socket_count += 1;
@@ -3106,11 +3132,6 @@ impl BridgeServer {
                 }
             }
 
-            anyhow::ensure!(
-                target != BridgeTarget::Client || player.is_none() || candidates.len() <= 1,
-                "Multiple play clients match {}; use its numeric index or runtimeId from rbx cs",
-                player.unwrap_or_default()
-            );
             let candidate = candidates.into_iter().max_by(|(_, left), (_, right)| {
                 right
                     .role_rank
@@ -3133,49 +3154,11 @@ impl BridgeServer {
         if matching_socket_count == 0 {
             let stop_note = studio_watchdog_stop_note().unwrap_or_default();
             bail!(
-                "No connected {} bridge{} found{stop_note}",
-                Self::target_label(target),
-                player
-                    .map(|selector| format!(" for player {selector}"))
-                    .unwrap_or_default()
+                "No connected {} bridge found{stop_note}",
+                Self::target_label(target)
             );
         }
         bail!("Matching Studio bridge omitted its runtime identity; reinstall the Renium plugin")
-    }
-
-    /// The clients a request can select, as (player name, runtime id) in the
-    /// order `client_number` counts them.
-    pub(crate) fn play_clients(&self) -> Vec<(String, String)> {
-        let mut players: Vec<(String, String)> = Vec::new();
-        for channel in &self.channels {
-            let snapshots = match channel.sockets.try_lock() {
-                Ok(sockets) => Self::refresh_channel_snapshots(channel, &sockets),
-                Err(TryLockError::Poisoned(poisoned)) => {
-                    Self::refresh_channel_snapshots(channel, &poisoned.into_inner())
-                }
-                Err(TryLockError::WouldBlock) => Self::cached_channel_snapshots(channel),
-            };
-            for snapshot in snapshots {
-                let runtime_id = snapshot.bridge_info.runtime_id.trim();
-                if !runtime_id.is_empty()
-                    && self.bridge_info_matches_selector(
-                        &snapshot.role_key,
-                        &snapshot.bridge_info,
-                        snapshot.studio_pid,
-                        BridgeTarget::Client,
-                        None,
-                    )
-                    && !players.iter().any(|(_, id)| id == runtime_id)
-                {
-                    players.push((
-                        snapshot.bridge_info.player_name.trim().to_string(),
-                        runtime_id.to_string(),
-                    ));
-                }
-            }
-        }
-        players.sort_by_cached_key(|(name, id)| (name.to_ascii_lowercase(), id.clone()));
-        players
     }
 
     pub(crate) fn runtime_pin_for_selector(
@@ -3183,6 +3166,8 @@ impl BridgeServer {
         target: BridgeTarget,
         player: Option<&str>,
     ) -> Result<RuntimePin> {
+        // On the server a player is who the command is about, not where it runs.
+        let player = player.filter(|_| target != BridgeTarget::Server);
         let key = Self::runtime_pin_key(target, player);
         if let Some(runtime_id) = request_play_runtime(&key) {
             return Ok(RuntimePin {
@@ -3199,30 +3184,16 @@ impl BridgeServer {
                 exact: true,
             });
         }
-        if target == BridgeTarget::Client
-            && let Some(number) = Self::client_number(player)
-        {
-            let clients = self.play_clients();
-            let (_, runtime_id) = clients.into_iter().nth(number - 1).with_context(|| {
-                let note = studio_watchdog_stop_note().unwrap_or_default();
-                format!("No Play client {number} is connected{note}")
-            })?;
-            let pin = RuntimePin {
-                runtime_id,
+        if target == BridgeTarget::Client {
+            let clients = self.play_runtimes(target, None);
+            let client = Self::pick_client(&clients, player)
+                .with_context(|| self.no_client(&clients, player))?;
+            return Ok(RuntimePin {
+                runtime_id: client.id.clone(),
                 exact: false,
-            };
-            self.runtime_pins.lock_recover().insert(key, pin.clone());
-            return Ok(pin);
+            });
         }
         let existing = self.runtime_pins.lock_recover().get(&key).cloned();
-        // Test-player names repeat in different destination servers. Recheck
-        // named selectors even when a formerly unique match was cached.
-        if target == BridgeTarget::Client
-            && player.is_some()
-            && !existing.as_ref().is_some_and(|pin| pin.exact)
-        {
-            return self.choose_runtime_pin(target, player);
-        }
         if let Some(pin) = existing {
             if pin.exact {
                 return Ok(pin);
@@ -3236,7 +3207,6 @@ impl BridgeServer {
                         &snapshot.bridge_info,
                         snapshot.studio_pid,
                         target,
-                        player,
                     ) {
                         continue;
                     }
@@ -3253,7 +3223,7 @@ impl BridgeServer {
             }
         }
         self.runtime_pins.lock_recover().remove(&key);
-        let pin = self.choose_runtime_pin(target, player)?;
+        let pin = self.choose_runtime_pin(target)?;
         self.runtime_pins.lock_recover().insert(key, pin.clone());
         Ok(pin)
     }
@@ -3262,25 +3232,14 @@ impl BridgeServer {
         socket.bridge_info.runtime_id == pin.runtime_id
     }
 
-    pub(crate) fn select_role_for_selector_with_pin(
+    /// The connection of `target` to call: the pinned runtime's, or without a
+    /// pin one of the window this request selected.
+    pub(crate) fn select_role(
         &self,
         sockets: &HashMap<String, BridgeConnection>,
         target: BridgeTarget,
-        player: Option<&str>,
-        pin: &RuntimePin,
-    ) -> Option<String> {
-        self.select_role_for_selector_inner(sockets, target, player, Some(pin))
-    }
-
-    fn select_role_for_selector_inner(
-        &self,
-        sockets: &HashMap<String, BridgeConnection>,
-        target: BridgeTarget,
-        player: Option<&str>,
         pin: Option<&RuntimePin>,
     ) -> Option<String> {
-        let matched_player =
-            player.filter(|_| pin.is_none() || Self::client_number(player).is_none());
         let matches = |key: &str, socket: &BridgeConnection| {
             if let Some(pin) = pin {
                 // The caller already resolved an exact runtime. In particular, a
@@ -3288,11 +3247,8 @@ impl BridgeServer {
                 Self::socket_matches_runtime_pin(socket, pin)
                     && Self::role_matches_target(key, target)
                     && self.runtime_is_routable(&socket.bridge_info)
-                    && matched_player.is_none_or(|player| {
-                        Self::player_matches_selector(&socket.bridge_info, player)
-                    })
             } else {
-                self.socket_matches_selector(key, socket, target, matched_player)
+                self.socket_matches_selector(key, socket, target)
             }
         };
         for role in target.preferred_roles() {
@@ -3323,7 +3279,7 @@ impl BridgeServer {
     ) -> usize {
         let deadline = Instant::now() + timeout;
         loop {
-            let ready_channels = self.max_runtime_channel_coverage(target, None);
+            let ready_channels = self.max_runtime_channel_coverage(target);
             if ready_channels >= required_channels || Instant::now() >= deadline {
                 return ready_channels;
             }
@@ -3382,8 +3338,7 @@ impl BridgeServer {
                 Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
                 Err(TryLockError::WouldBlock) => continue,
             };
-            if let Some(role) =
-                self.select_role_for_selector_with_pin(&guard, target, player, &runtime_pin)
+            if let Some(role) = self.select_role(&guard, target, Some(&runtime_pin))
                 && let Some(socket) = guard.get(&role)
             {
                 return Ok(socket.peer.clone());
@@ -3433,7 +3388,7 @@ impl BridgeServer {
             // Release it before probing I/O; a busy command still counts as alive.
             let connection = {
                 let guard = channel.sockets.lock_recover();
-                self.select_role_for_selector_with_pin(&guard, target, None, runtime_pin)
+                self.select_role(&guard, target, Some(runtime_pin))
                     .and_then(|role| guard.get(&role).cloned())
             };
             if let Some(socket) = connection
@@ -3464,7 +3419,7 @@ impl BridgeServer {
                 Err(TryLockError::WouldBlock) => continue,
             };
             for (role_key, socket) in guard.iter_mut() {
-                if self.socket_matches_selector(role_key, socket, target, None)
+                if self.socket_matches_selector(role_key, socket, target)
                     && Self::socket_matches_runtime_pin(socket, &runtime_pin)
                 {
                     socket.bridge_info.export_all_properties = export_all_properties;
@@ -3486,10 +3441,7 @@ impl BridgeServer {
                     Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
                     Err(TryLockError::WouldBlock) => return None,
                 };
-                if self
-                    .select_role_for_selector_inner(&guard, target, None, None)
-                    .is_some()
-                {
+                if self.select_role(&guard, target, None).is_some() {
                     None
                 } else {
                     Some(channel.port)
@@ -3608,12 +3560,9 @@ impl BridgeServer {
                 Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
                 Err(TryLockError::WouldBlock) => continue,
             };
-            let Some(socket_role) = self.select_role_for_selector_with_pin(
-                &sockets,
-                context.target,
-                context.player,
-                context.runtime_pin,
-            ) else {
+            let Some(socket_role) =
+                self.select_role(&sockets, context.target, Some(context.runtime_pin))
+            else {
                 continue;
             };
             let Some(connection) = sockets.get(&socket_role).cloned() else {
@@ -3724,13 +3673,9 @@ impl BridgeServer {
         }
 
         bail!(
-            "{label} failed for {} on {} target{}: {}",
+            "{label} failed for {} on {} target: {}",
             context.method,
             Self::target_label(context.target),
-            context
-                .player
-                .map(|selector| format!(" (player {selector})"))
-                .unwrap_or_default(),
             last_error.unwrap_or_else(|| {
                 if connected {
                     "all compatible bridge channels are busy".to_string()
@@ -3763,7 +3708,6 @@ impl BridgeServer {
             method: "cancelRequestLease",
             params: &params,
             target: BridgeTarget::Edit,
-            player: None,
             runtime_pin: &runtime_pin,
             start,
             response_deadline: Some(Instant::now() + BRIDGE_DEFAULT_RESPONSE_TIMEOUT),
@@ -3864,7 +3808,6 @@ impl BridgeServer {
             method,
             params: &params,
             target,
-            player,
             runtime_pin: &runtime_pin,
             start,
             response_deadline,
@@ -3908,11 +3851,7 @@ impl BridgeServer {
         self.channel_count_for_selector(target, None)
     }
 
-    pub(crate) fn max_runtime_channel_coverage(
-        &self,
-        target: BridgeTarget,
-        player: Option<&str>,
-    ) -> usize {
+    pub(crate) fn max_runtime_channel_coverage(&self, target: BridgeTarget) -> usize {
         let mut ports_by_runtime: HashMap<String, HashSet<u16>> = HashMap::new();
         for channel in &self.channels {
             let guard = match channel.sockets.try_lock() {
@@ -3921,7 +3860,7 @@ impl BridgeServer {
                 Err(TryLockError::WouldBlock) => continue,
             };
             for (role_key, socket) in guard.iter() {
-                if !self.socket_matches_selector(role_key, socket, target, player) {
+                if !self.socket_matches_selector(role_key, socket, target) {
                     continue;
                 }
                 let runtime_id = socket.bridge_info.runtime_id.trim();
@@ -3956,24 +3895,9 @@ impl BridgeServer {
                     Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
                     Err(TryLockError::WouldBlock) => return false,
                 };
-                self.select_role_for_selector_with_pin(&guard, target, player, &pin)
-                    .is_some()
+                self.select_role(&guard, target, Some(&pin)).is_some()
             })
             .count()
-    }
-
-    pub(crate) fn wait_for_ready_player(&self, player: &str, timeout: Duration) -> bool {
-        let deadline = Instant::now() + timeout;
-        loop {
-            if self.channel_count_for_selector(BridgeTarget::Client, Some(player)) >= 1 {
-                return true;
-            }
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return false;
-            }
-            thread::sleep(Duration::from_millis(20));
-        }
     }
 
     fn capture_socket_notification(socket: &mut BridgeSocket, value: &Value) -> bool {
@@ -4375,7 +4299,6 @@ impl BridgeServer {
             method,
             params: &params,
             target,
-            player: None,
             runtime_pin: &runtime_pin,
             start,
             response_deadline: Some(Instant::now() + bridge_response_timeout(method)),
@@ -4419,7 +4342,6 @@ impl BridgeServer {
             method,
             params: &params,
             target,
-            player: None,
             runtime_pin: &runtime_pin,
             start,
             response_deadline: Some(Instant::now() + bridge_response_timeout(method)),
@@ -5135,27 +5057,73 @@ fn latest_studio_log_stopped_by_watchdog() -> bool {
 fn silent_text(role: &str, pid: Option<u32>, silent: Duration) -> String {
     const BUSY: Duration = Duration::from_secs(3);
     let pid = pid.map(|pid| pid.to_string()).unwrap_or_default();
-    let (who, next) = match role {
-        BRIDGE_ROLE_PLAY_SERVER => ("The Play server", None),
-        BRIDGE_ROLE_PLAY_CLIENT => ("The Play client", None),
-        _ => ("Studio", studio_watchdog_stop_note()),
+    let who = match role {
+        BRIDGE_ROLE_PLAY_SERVER => "The Play server",
+        BRIDGE_ROLE_PLAY_CLIENT => "The Play client",
+        _ => "Studio",
     };
-    let next = next.unwrap_or_else(|| {
-        if silent < BUSY {
-            return "It is busy or shows a dialog. See `rbx status`, then run the command again"
-                .to_owned();
-        }
-        let ends = if who == "Studio" {
-            format!("`rbx status -w 60` waits until it answers; `rbx sx --pid {pid} --terminate` closes it without saving, and `rbx ro` opens the place again")
-        } else {
-            "`rbx play -x` ends the Play".to_owned()
-        };
-        format!("It is frozen, or code that never yields blocks it. {ends}")
-    });
+    let stopped = (who == "Studio").then(studio_watchdog_stop_note).flatten();
+    let next = if let Some(stopped) = stopped {
+        stopped
+    } else if silent < BUSY {
+        "It is busy or shows a dialog. See `rbx status`, then run the command again".to_owned()
+    } else if who == "Studio" {
+        format!(
+            "It is frozen, or code that never yields blocks it. `rbx status -w 60` waits until it answers; `rbx sx --pid {pid} --terminate` closes it without saving, and `rbx ro` opens the place again"
+        )
+    } else {
+        let cause = overload()
+            .unwrap_or_else(|| "It is frozen, or code that never yields blocks it".to_string());
+        format!(
+            "{cause}. What was sent to it may still run. Try again, or `rbx play -r` starts a new Play"
+        )
+    };
     format!(
         "{who} (pid {pid}) has not answered for {} s. {next}",
         silent.as_secs().max(1)
     )
+}
+
+/// What to say when more work waits for this computer's processors than they
+/// can do.
+fn overload() -> Option<String> {
+    #[cfg(unix)]
+    {
+        let cores = thread::available_parallelism().ok()?.get();
+        let mut load = [0.0; 1];
+        // SAFETY: getloadavg writes at most the one value asked for.
+        let read = unsafe { libc::getloadavg(load.as_mut_ptr(), 1) };
+        (read == 1 && load[0] > cores as f64).then(|| {
+            format!(
+                "This computer is overloaded, with work for {:.0} processors on its {cores}",
+                load[0]
+            )
+        })
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::FILETIME;
+        use windows_sys::Win32::System::Threading::GetSystemTimes;
+        let read = || {
+            let zero = FILETIME {
+                dwLowDateTime: 0,
+                dwHighDateTime: 0,
+            };
+            let [mut idle, mut kernel, mut user] = [zero; 3];
+            // SAFETY: every FILETIME points to writable storage.
+            let read = unsafe { GetSystemTimes(&mut idle, &mut kernel, &mut user) } != 0;
+            let ticks = |time: FILETIME| {
+                (u64::from(time.dwHighDateTime) << 32) | u64::from(time.dwLowDateTime)
+            };
+            // The kernel's time holds the idle time.
+            read.then(|| (ticks(idle), ticks(kernel) + ticks(user)))
+        };
+        let (idle, total) = read()?;
+        thread::sleep(Duration::from_millis(200));
+        let (idle_after, total_after) = read()?;
+        ((idle_after - idle) * 20 < total_after - total)
+            .then(|| "This computer is overloaded: every processor is busy".to_string())
+    }
 }
 
 fn studio_watchdog_stop_note() -> Option<String> {

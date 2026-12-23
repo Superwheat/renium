@@ -1067,7 +1067,7 @@ impl Server {
             .args(args)
             .current_dir(cwd)
             .env("RENIUM_AGENT_CLI", "1")
-            .env("RENIUM_VIA_MCP", "1")
+            .env("RENIUM_VIA_MCP", std::process::id().to_string())
             .stdin(if input.is_some() {
                 Stdio::piped()
             } else {

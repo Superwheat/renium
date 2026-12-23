@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 #[cfg(unix)]
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -38,6 +38,7 @@ use crate::project::config;
 use crate::snapshot::export::parse_bridge_ports;
 use crate::studio::bridge::{BridgeRequestLease, BridgeServer};
 use crate::studio::target::place_filter;
+use crate::system::LockRecover;
 use crate::system::files::{absolutize_for_daemon, sanitize_ascii_identifier};
 
 const SHARED_DAEMON_START_TIMEOUT: Duration = Duration::from_secs(15);
@@ -381,8 +382,54 @@ fn refuse_control_connection(stream: &TcpStream) {
     }
 }
 
+/// Who sent a request: the agent, as far as its environment tells it from
+/// others, the process and the command line.
+#[derive(Clone, Default, serde::Deserialize, serde::Serialize)]
+pub(crate) struct Caller {
+    pub(crate) agent: String,
+    pub(crate) process: u32,
+    pub(crate) command: String,
+}
+
+static COMMAND_LINE: Mutex<String> = Mutex::new(String::new());
+
+/// Keeps the command line this process runs, to name it to other callers.
+pub(crate) fn runs_command(arguments: &[std::ffi::OsString]) {
+    let words = arguments.iter().skip(1).map(|word| word.to_string_lossy());
+    let line = words.collect::<Vec<_>>().join(" ");
+    *COMMAND_LINE.lock_recover() = crate::studio::automation::one_line(&line);
+}
+
+fn this_caller() -> Caller {
+    let agents = [
+        "CLAUDE_CODE_SESSION_ID",
+        "CODEX_THREAD_ID",
+        "RENIUM_VIA_MCP",
+    ];
+    Caller {
+        agent: agents
+            .iter()
+            .find_map(|name| std::env::var(name).ok())
+            .unwrap_or_default(),
+        process: std::process::id(),
+        command: COMMAND_LINE.lock_recover().clone(),
+    }
+}
+
+/// Who sent the request this thread is serving.
+pub(crate) fn request_caller() -> Option<Caller> {
+    REQUEST_NOTICE_SINK.with(|sink| sink.borrow().as_ref().map(|sink| sink.caller.clone()))
+}
+
+#[derive(Clone)]
+struct NoticeSink {
+    stream: crate::system::net::SharedTcpStream,
+    id: u64,
+    caller: Caller,
+}
+
 thread_local! {
-    static REQUEST_NOTICE_SINK: std::cell::RefCell<Option<(crate::system::net::SharedTcpStream, u64)>> =
+    static REQUEST_NOTICE_SINK: std::cell::RefCell<Option<NoticeSink>> =
         const { std::cell::RefCell::new(None) };
     static EARLY_RESPONSE: std::cell::RefCell<Option<EarlyResponse>> = const { std::cell::RefCell::new(None) };
 }
@@ -424,11 +471,16 @@ pub(crate) fn fixture_early_response() -> impl Drop {
 /// stops and gives their text.
 #[cfg(test)]
 #[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
-pub(crate) fn fixture_request_notices() -> impl FnOnce() -> Vec<String> {
+pub(crate) fn fixture_request_notices(caller: Caller) -> impl FnOnce() -> Vec<String> {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-    let peer = crate::system::net::SharedTcpStream::from(listener.accept().unwrap().0);
-    REQUEST_NOTICE_SINK.with(|slot| *slot.borrow_mut() = Some((peer, 1)));
+    let stream = crate::system::net::SharedTcpStream::from(listener.accept().unwrap().0);
+    let sink = NoticeSink {
+        stream,
+        id: 1,
+        caller,
+    };
+    REQUEST_NOTICE_SINK.with(|slot| *slot.borrow_mut() = Some(sink));
     move || {
         REQUEST_NOTICE_SINK.with(|slot| slot.borrow_mut().take());
         io::BufRead::lines(io::BufReader::new(client))
@@ -474,7 +526,7 @@ pub(crate) fn respond_before_settle(result: Value) {
 /// served without one, or outside the daemon, gets nothing.
 pub(crate) fn emit_request_notice(text: &str) {
     let sink = REQUEST_NOTICE_SINK.with(|sink| sink.borrow().clone());
-    let Some((mut stream, id)) = sink else {
+    let Some(NoticeSink { mut stream, id, .. }) = sink else {
         return;
     };
     let Ok(line) = serde_json::to_string(&automation::Response::notice(id, text)) else {
@@ -498,19 +550,23 @@ struct RequestEnvelope {
 fn request_notice_sink(
     line: &str,
     stream: &crate::system::net::SharedTcpStream,
-) -> Option<(crate::system::net::SharedTcpStream, u64)> {
-    let envelope = serde_json::from_str::<RequestEnvelope>(line).ok()?;
-    (envelope.p.get("notices").and_then(Value::as_bool) == Some(true))
-        .then(|| (stream.clone(), envelope.id))
+) -> Option<NoticeSink> {
+    let mut envelope = serde_json::from_str::<RequestEnvelope>(line).ok()?;
+    let caller = serde_json::from_value(envelope.p.get_mut("notices")?.take()).ok()?;
+    Some(NoticeSink {
+        stream: stream.clone(),
+        id: envelope.id,
+        caller,
+    })
 }
 
-/// Every wire envelope asks for notices itself, at the top level the
-/// connection reader looks at; the operation's own parameters stay free of
+/// Every wire envelope asks for notices and says for whom, at the top level
+/// the connection reader looks at; the operation's own parameters stay free of
 /// transport fields, since a review stores them and runs them later on the
 /// apply request's connection.
 fn request_with_notices(mut parameters: Value) -> Value {
     if let Some(object) = parameters.as_object_mut() {
-        object.insert("notices".to_string(), Value::Bool(true));
+        object.insert("notices".to_string(), json!(this_caller()));
     }
     parameters
 }

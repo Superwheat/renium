@@ -33,6 +33,31 @@ use crate::project::workflows;
 use crate::roblox::services::{DEFAULT_SYNC_SERVICES, without_game};
 use crate::system::LockRecover;
 
+fn players_argument(value: &str) -> Result<u32, String> {
+    crate::studio::bridge::BridgeServer::client_number(value)
+        .and_then(|number| u32::try_from(number).ok())
+        .ok_or_else(|| {
+            "give a number of players from 1 to 8, or with --leave the player: 2 or Player2"
+                .to_string()
+        })
+}
+
+/// A condition that kept its shell quotes would be a text, which is always
+/// true, so it is read without them.
+fn condition_argument(value: &str) -> Result<String, String> {
+    let text = value.trim();
+    let quoted = ['\'', '"'].iter().find_map(|quote| {
+        let inner = text.strip_prefix(*quote)?.strip_suffix(*quote)?;
+        (!inner.contains(*quote)).then_some(inner)
+    });
+    match quoted {
+        Some(inner) if inner.trim().is_empty() => {
+            Err("an empty text is always true; give what must become true, such as Trade.Window or 'Round.State == \"Playing\"'".to_string())
+        }
+        quoted => Ok(quoted.unwrap_or(value).to_string()),
+    }
+}
+
 fn run_limit_argument(value: &str) -> anyhow::Result<f64> {
     crate::studio::automation::run_limit(value.parse()?)
 }
@@ -1490,7 +1515,7 @@ pub(super) struct ExecuteLuauArgs {
     #[arg(help = "Run on a play client", short, long)]
     pub(super) client: bool,
     #[arg(
-        help = "Play client by name, index or runtimeId",
+        help = "Play client by name, number or runtimeId; with --server the player that `me` is there",
         short,
         long,
         value_name = "NAME|N"
@@ -1499,7 +1524,7 @@ pub(super) struct ExecuteLuauArgs {
     #[arg(
         help = "Run on the play server only; fails instead of falling back to Edit",
         long,
-        conflicts_with_all = ["client", "player", "edit"]
+        conflicts_with_all = ["client", "edit"]
     )]
     pub(super) server: bool,
     #[arg(
@@ -2158,12 +2183,13 @@ pub(super) struct StartStopPlayArgs {
     )]
     pub(super) restart: bool,
     #[arg(
-        help = "Launch a server and N clients (N=1 requires --mode play; with --leave: client index)",
+        help = "Launch a server and N clients, or for 1 ordinary Play; with --leave the player: 2 or Player2",
         short,
         long,
         alias = "clients",
         short_alias = 'n',
-        value_name = "N"
+        value_name = "N",
+        value_parser = players_argument
     )]
     pub(super) players: Option<u32>,
     #[arg(
@@ -2196,6 +2222,7 @@ pub(super) struct StartStopPlayArgs {
         help = "After starting, wait until this Luau expression is true on the server, or on the client when it reads PlayerGui or LocalPlayer or is written in paths (Shop.Window, 'Shop.Title.Text~=\"\"')",
         long,
         value_name = "LUAU",
+        value_parser = condition_argument,
         allow_hyphen_values = true,
         conflicts_with = "stop"
     )]
@@ -2204,6 +2231,7 @@ pub(super) struct StartStopPlayArgs {
         help = "After starting (and --until), wait until this Luau expression is true on the first client; the result carries `clientUntil` and `clientUntilSeconds`",
         long,
         value_name = "LUAU",
+        value_parser = condition_argument,
         allow_hyphen_values = true,
         conflicts_with_all = ["stop", "add_players", "leave", "kill_orphans"]
     )]
@@ -2409,12 +2437,13 @@ pub(super) struct TestPlayArgs {
     )]
     pub(super) plain: bool,
     #[arg(
-        help = "Launch a server and N clients (N=1 requires --mode play)",
+        help = "Launch a server and N clients, or for 1 ordinary Play",
         short,
         long,
         alias = "clients",
         short_alias = 'n',
-        value_name = "N"
+        value_name = "N",
+        value_parser = players_argument
     )]
     pub(super) players: Option<u32>,
     #[arg(help = "Session kind", long, value_name = "play|run|server")]
@@ -2438,6 +2467,7 @@ pub(super) struct TestPlayArgs {
         help = "Wait until this Luau expression is true on the server, or on the client when it reads PlayerGui or LocalPlayer or is written in paths (Shop.Window, 'Shop.Title.Text~=\"\"')",
         long,
         value_name = "LUAU",
+        value_parser = condition_argument,
         allow_hyphen_values = true
     )]
     pub(super) until: Option<String>,
@@ -2445,6 +2475,7 @@ pub(super) struct TestPlayArgs {
         help = "Wait until this Luau expression is true on the first client",
         long,
         value_name = "LUAU",
+        value_parser = condition_argument,
         allow_hyphen_values = true
     )]
     pub(super) client_until: Option<String>,
@@ -3057,11 +3088,12 @@ pub(super) struct WaitUntilArgs {
     #[arg(
         help = "What must become true: paths on a client's screen (Trade.Window, 'not Trade.Window', 'Trade.Ask.Text~=\"\" and me@Coins>=50', 'A|B'), a Luau expression (RoundService.State == \"Playing\": any module by its name), or a chunk that returns one; or a duration such as 30s, 500ms or 2m to wait that long",
         value_name = "LUAU_CONDITION",
-        allow_hyphen_values = true
+        allow_hyphen_values = true,
+        value_parser = condition_argument
     )]
     pub(super) condition: String,
     #[arg(
-        help = "Play client by name, index or runtimeId",
+        help = "Play client by name, number or runtimeId; with --server the player that `me` is there",
         short,
         long,
         value_name = "NAME|N"
@@ -3072,7 +3104,7 @@ pub(super) struct WaitUntilArgs {
     #[arg(
         help = "Evaluate on the play server only (fails when no server runs), as Luau and never as a path on a screen; a condition on PlayerGui or LocalPlayer still runs on its client",
         long,
-        conflicts_with_all = ["client", "player"]
+        conflicts_with = "client"
     )]
     pub(super) server: bool,
     #[arg(

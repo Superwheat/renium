@@ -2435,7 +2435,7 @@ mod tests {
                 super::super::push_flow_tests::replace_capture(self.expected.clone());
                 recovered = tree(&PUSHED);
             }
-            let notices = crate::daemon::fixture_request_notices();
+            let notices = crate::daemon::fixture_request_notices(Default::default());
             let bridge = self.fixture.bridge.as_ref().unwrap();
             let answered = before_request(context, bridge, operation, &json!({}))
                 .with_context(|| case.clone())?;
