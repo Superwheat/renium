@@ -23,6 +23,7 @@ use crate::project::config::{self, LoadedProject, PROJECT_FILE_NAME};
 use crate::project::experience::{
     EXPERIENCE_FILE, find_experience_root, load_experience, no_place_chosen,
 };
+use crate::project::package_links::{WallyMissing, sync_wally_packages_result};
 use crate::project::storage::service_directories;
 use crate::rbx::model::{ProjectPlace, RbxPlaceFormat};
 use crate::system::files::{
@@ -212,6 +213,8 @@ struct InitPlan {
     directories: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     converted: Option<String>,
+    #[serde(rename = "leftOut", skip_serializing_if = "Vec::is_empty")]
+    left_out: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     warning: Option<String>,
 }
@@ -300,6 +303,10 @@ pub fn run_init(args: InitArgs) -> Result<()> {
         converted: rojo_project
             .as_deref()
             .map(|path| relative_display(&root, path)),
+        left_out: match &rojo_project {
+            Some(path) => config::rojo_left_out(path)?,
+            None => Vec::new(),
+        },
         warning: None,
     };
     if args.preview {
@@ -447,10 +454,12 @@ fn format_init_plan(action: &str, plan: &InitPlan, completed: bool) -> String {
     } else {
         ("create", "update", "keep", "create directories")
     };
-    let converted = plan
-        .converted
-        .as_deref()
-        .map_or(String::new(), |name| format!(", converted {name}"));
+    let converted = plan.converted.as_deref().map_or(String::new(), |name| {
+        format!(
+            ", converted {name}{}",
+            config::left_out_note(&plan.left_out)
+        )
+    });
     let warning = plan
         .warning
         .as_deref()
@@ -3140,7 +3149,7 @@ fn run_optional_toolchains(loaded: &LoadedProject, args: &BuildArgs) -> Result<(
         if !wally_manifest.is_file() {
             bail!("--wally always requires {}", wally_manifest.display());
         }
-        crate::project::package_links::sync_wally_packages_result(SyncWallyPackagesArgs {
+        let synced = sync_wally_packages_result(SyncWallyPackagesArgs {
             project: ProjectSourceArgs {
                 project_root: loaded.root.clone(),
                 src_root: loaded.project.source_root.clone(),
@@ -3161,7 +3170,29 @@ fn run_optional_toolchains(loaded: &LoadedProject, args: &BuildArgs) -> Result<(
             skip_install: false,
             details: false,
             pretty: false,
-        })?;
+        });
+        let has_packages = || {
+            ["Packages", "ServerPackages", "DevPackages"]
+                .iter()
+                .any(|name| loaded.root.join(name).is_dir())
+        };
+        match synced {
+            Err(error)
+                if args.wally == ToolPolicy::Auto
+                    && error.is::<WallyMissing>()
+                    && has_packages() =>
+            {
+                crate::log_global(
+                    3,
+                    format_args!(
+                        "[renium] Wally is not installed, so the build has the packages the project already has; `rbx wally --skip-install` imports a packages folder that the project does not map"
+                    ),
+                );
+            }
+            synced => {
+                synced?;
+            }
+        }
     }
     let package = loaded.root.join("package.json");
     let roblox_ts_detected = package_uses_roblox_ts(&package)?;

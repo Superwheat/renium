@@ -1234,6 +1234,15 @@ fn export_place_writes_asset_ids_in_the_form_studio_reads() {
     assert_eq!(folder, compared);
     let unowned = fx.text(&["cmp", &fx.path("src")]).err();
     assert!(unowned.contains("No Renium or Rojo project exists in"));
+    let fresh = fx.path("fresh/renium.project.jsonc");
+    std::fs::create_dir(fx.path("fresh")).unwrap();
+    std::fs::write(&fresh, r#"{"schemaVersion": 1}"#).unwrap();
+    let empty = fx.text(&["cmp", &place, "--project", &fresh]).err();
+    assert!(
+        empty.contains("is still empty, so there is nothing to compare with; `rbx pi"),
+        "{empty}"
+    );
+    std::fs::remove_dir_all(fx.path("fresh")).unwrap();
 
     for args in [
         &["init", "-q"][..],

@@ -48,7 +48,7 @@ pub(super) const COMMAND_EXAMPLES: &[(&str, &str)] = &[
     ("xp", "Examples:\n  rbx xp src/Workspace/Door"),
     (
         "cfg",
-        "Examples:\n  rbx cfg list\n  rbx cfg get liveSync.initialSyncPriority\n  rbx cfg set liveSync.initialSyncPriority reconcile",
+        "Examples:\n  rbx cfg list\n  rbx cfg get liveSync.initialSyncPriority\n  rbx cfg set liveSync.initialSyncPriority reconcile\n  rbx cfg set services Workspace,Lighting",
     ),
     ("ad", "Examples:\n  rbx ad validate"),
     (
@@ -63,7 +63,7 @@ pub(super) const COMMAND_EXAMPLES: &[(&str, &str)] = &[
     ),
     (
         "cmp",
-        "Examples:\n  rbx cmp Place.rbxl\n  rbx cmp Before.rbxl After.rbxlx --all\n  rbx cmp HEAD\n  rbx cmp studio --path Workspace.Map\n  rbx cmp Car.rbxm --path Workspace.Cars.Car",
+        "Examples:\n  rbx cmp Place.rbxl\n  rbx cmp Before.rbxl After.rbxlx --all\n  rbx cmp HEAD\n  rbx cmp lobby arena   # two places of the project\n  rbx cmp studio --path Workspace.Map\n  rbx cmp Car.rbxm --path Workspace.Cars.Car",
     ),
     ("dr", "Examples:\n  rbx dr"),
     (
@@ -86,7 +86,7 @@ pub(super) const COMMAND_EXAMPLES: &[(&str, &str)] = &[
     ),
     (
         "ip",
-        "Examples:\n  rbx ip ./Shared.server.luau --path-json '[\"ServerScriptService\",\"Shared\"]'\n  rbx ip ./SharedFolder --destination src/ReplicatedStorage/Shared --dry-run\n  rbx mip ServerStorage Cars -m car.rbxm   # model files",
+        "Examples:\n  rbx ip ./Shared.server.luau --path-json ServerScriptService.Shared\n  rbx ip ./SharedFolder --destination src/ReplicatedStorage/Shared --dry-run\n  rbx mip ServerStorage Cars -m car.rbxm   # model files",
     ),
     (
         "cr",
@@ -304,11 +304,11 @@ pub(super) const COMMAND_EXAMPLES: &[(&str, &str)] = &[
     ("lks", "Examples:\n  rbx lks\n  rbx lks --experience"),
     (
         "lka",
-        "Examples:\n  rbx lka --service ReplicatedStorage --path '[\"Shared\"]' --source src/Shared.luau",
+        "Examples:\n  rbx lka --service ReplicatedStorage --path ReplicatedStorage.Shared.Logger --source links/Logger.luau",
     ),
     (
         "lkp",
-        "Examples:\n  rbx lkp --service ReplicatedStorage --path '[\"Vehicles\",\"Car\"]'\n  rbx lkp --share --service ReplicatedStorage --path '[\"ReplicatedStorage\",\"Public\"]'",
+        "Examples:\n  rbx lkp --service ReplicatedStorage --path ReplicatedStorage.Vehicles.Car\n  rbx lkp --share --service ReplicatedStorage --path ReplicatedStorage.Public",
     ),
     ("lkd", "Examples:\n  rbx lkd --id shared-module"),
     (
@@ -330,6 +330,6 @@ pub(super) const COMMAND_EXAMPLES: &[(&str, &str)] = &[
         "pa",
         "Examples:\n  rbx pa 123456 \"Lobby\" --game-id 654321 --alias lobby",
     ),
-    ("pn", "Examples:\n  rbx pn 123456 main"),
+    ("pn", "Examples:\n  rbx pn 123456 lobby"),
     ("po", "Examples:\n  rbx po 123456 789012"),
 ];

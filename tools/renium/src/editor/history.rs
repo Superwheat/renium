@@ -22,6 +22,7 @@ use crate::editor::paths::build_editor_source_paths_by_index;
 use crate::editor::sync::push_editor_changes_result;
 use crate::editor::types::{EditorChangeSet, EditorHistoryEntry, EditorRevertManifest};
 use crate::project::config;
+use crate::project::experience::project_path;
 use crate::project::layout::apply_configured_project_layout;
 use crate::project::sourcemap::path_to_sourcemap_relative;
 use crate::rbx::encode::rbx_serialized_property_name_for_logical;
@@ -360,7 +361,7 @@ pub(crate) fn editor_revert(mut args: EditorRevertArgs) -> Result<()> {
     let requested_path = args
         .path
         .as_ref()
-        .map(|path| absolutize_under(&project_root, path));
+        .map(|path| project_root.join(project_path(&project_root, &path.to_string_lossy())));
     let history_root = project_root.join(".renium").join("editor-history");
     if args.list {
         let pushes = pushed_rows(&history_root)?;

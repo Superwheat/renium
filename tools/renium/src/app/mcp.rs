@@ -134,7 +134,9 @@ const QUICK_START: &str = concat!(
 );
 
 fn tool(base: &Path) -> Value {
-    let mut place = String::from("Default --place for every step. Omit in a single-place project.");
+    let mut place = String::from(
+        "Default --place for every step. Omit in a single-place project, or where a path holds it (places/lobby/src/Main.luau).",
+    );
     if let Ok(Some(layout)) = crate::project::experience::load_experience(base) {
         let aliases: Vec<_> = layout.places.iter().take(16).map(|p| &p.alias).collect();
         place.push_str(&format!(" Local aliases include {}", json!(aliases)));

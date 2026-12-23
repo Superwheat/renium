@@ -119,6 +119,21 @@ pub(crate) fn named_root(matches: &clap::ArgMatches) -> Option<PathBuf> {
         .map(|root| crate::system::files::place_file_path(&root))
 }
 
+/// Every value the command line gives the command itself.
+pub(crate) fn command_values(matches: &clap::ArgMatches) -> Vec<String> {
+    let mut command = matches;
+    while let Some((_, child)) = command.subcommand() {
+        command = child;
+    }
+    let given = command.ids().map(|id| id.as_str());
+    let given = given.filter(|id| command.value_source(id) == Some(ValueSource::CommandLine));
+    given
+        .filter_map(|id| command.try_get_raw(id).ok()?)
+        .flatten()
+        .map(|value| value.to_string_lossy().into_owned())
+        .collect()
+}
+
 fn active_command_path(matches: &clap::ArgMatches, id: &str) -> Option<PathBuf> {
     let mut current = matches;
     loop {

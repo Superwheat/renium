@@ -16,6 +16,7 @@ use crate::bytecode::search::{self, Search, Searched, Test};
 use crate::cli::{ComparePlaceArgs, QueryPlaceArgs};
 use crate::editor::sync::is_lua_source_class;
 use crate::project::config;
+use crate::project::experience::resolve_experience_place;
 use crate::rbx::decode::rbx_variant_to_settings_json;
 use crate::rbx::encode::{
     enum_item_name_by_value, rbx_logical_property_name, rbx_property_descriptor, strip_enum_prefix,
@@ -853,6 +854,9 @@ fn project_dom(root: &Path, instead: Option<String>) -> Result<RbxWeakDom> {
 /// the services of the project alone does not see. For another one, `instead`
 /// is the command that compares these alone.
 fn stores_dom(root: &Path, services: Vec<String>, instead: Option<String>) -> Result<RbxWeakDom> {
+    if services.is_empty() {
+        return Ok(RbxWeakDom::new(InstanceBuilder::new("DataModel")));
+    }
     let mut build = build_rbx_place(root, services.clone(), None, false, false, true)?;
     for mut reference in std::mem::take(&mut build.outside_references) {
         let Some((names, ordinals)) = reference.path.take() else {
@@ -872,6 +876,22 @@ fn stores_dom(root: &Path, services: Vec<String>, instead: Option<String>) -> Re
         reference.point_at(target, &mut build.dom);
     }
     Ok(build.dom)
+}
+
+/// The services of the project that `input` is compared with. A place file has
+/// services that a project never holds, so it is compared in these alone.
+fn compared_services(
+    root: &Path,
+    loaded: &config::LoadedProject,
+    input: &Path,
+) -> Result<Vec<String>> {
+    let services = projected_services(root)?;
+    anyhow::ensure!(
+        !services.is_empty() || input.is_dir(),
+        "{} is still empty, so there is nothing to compare with; `rbx pi FILE` puts a place into it",
+        loaded.root.display()
+    );
+    Ok(services)
 }
 
 fn side(path: &Path) -> Value {
@@ -999,21 +1019,42 @@ fn transfer_only_accepts_project_relative_scripts() {
     }
 }
 
-/// `studio` where a place is expected stands for the open place, and a Git
-/// revision for the project as it was then: `copies` gets a copy of it, made
-/// without touching the place or the project, and its name.
+/// The alias of a place where a place is expected stands for its folder,
+/// `studio` for the open place, and a Git revision for the project as it was
+/// then, the one in the folder beside it if there is one: `copies` gets a copy
+/// of it, made without touching the place or the project, and its name.
 fn copy_sides(
     args: &mut ComparePlaceArgs,
     project: Option<&Path>,
     copies: &mut Vec<(PathBuf, String)>,
 ) -> Result<()> {
-    for side in std::iter::once(&mut args.input).chain(&mut args.against) {
-        if side.exists()
+    let is_place = |side: &Path| {
+        side.exists()
             || is_model(side)
             || side
                 .extension()
                 .is_some_and(|kind| kind == "rbxl" || kind == "rbxlx")
-        {
+    };
+    let start = project.unwrap_or(Path::new("."));
+    for side in std::iter::once(&mut args.input).chain(&mut args.against) {
+        let name = side.to_string_lossy().into_owned();
+        if is_place(side) || name == "studio" {
+            continue;
+        }
+        if let Ok(Some(place)) = resolve_experience_place(start, Some(&name)) {
+            anyhow::ensure!(
+                !super::version_control::is_revision(start, &name),
+                "{name} is a place of this project and a Git revision; write {} or refs/heads/{name}",
+                place.root.display()
+            );
+            *side = place.root;
+        }
+    }
+    let folder = std::iter::once(&args.input).chain(&args.against);
+    let folder = folder.clone().find(|side| side.is_dir()).cloned();
+    let project = folder.as_deref().or(project);
+    for side in std::iter::once(&mut args.input).chain(&mut args.against) {
+        if is_place(side) {
             continue;
         }
         let name = side.to_string_lossy().into_owned();
@@ -1170,7 +1211,7 @@ fn compare_places(
         let mut read_already = Some(place()?);
         let loaded = config::load_project(project, None)?;
         let projection = config::stage_project(&loaded)?;
-        let services = projected_services(projection.root())?;
+        let services = compared_services(projection.root(), &loaded, &args.input)?;
         let service_set = services.iter().cloned().collect::<BTreeSet<_>>();
         let result = super::place_diff::compare(
             &mut || read_already.take().map_or_else(&place, Ok),
@@ -1191,7 +1232,7 @@ fn compare_places(
                 crate::daemon::memory::release_between_phases();
                 Ok(dom)
             },
-            Some(model_service.as_ref().unwrap_or(&service_set)),
+            (model_service.as_ref()).or((!args.input.is_dir()).then_some(&service_set)),
             &args,
         )?;
         (result, loaded.path)
@@ -1307,9 +1348,12 @@ fn compare_scripts(
         let before = PlaceScripts::of_file(&args.input)?;
         let loaded = config::load_project(project, None)?;
         let projection = config::stage_project(&loaded)?;
-        let services = projected_services(projection.root())?;
-        let service_set = services.iter().cloned().collect::<BTreeSet<_>>();
-        let dom = build_rbx_place(projection.root(), services, None, false, false, true)?.dom;
+        let services = compared_services(projection.root(), &loaded, &args.input)?;
+        let mut service_set = services.iter().cloned().collect::<BTreeSet<_>>();
+        if args.input.is_dir() {
+            service_set.extend(before.services.iter().cloned());
+        }
+        let dom = stores_dom(projection.root(), services, None)?;
         (before, PlaceScripts::of_dom(&dom), loaded.path, service_set)
     };
     crate::app::output::log_global(

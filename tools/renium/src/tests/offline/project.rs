@@ -353,7 +353,12 @@ fn a_converted_rojo_project_builds_what_rojo_builds() {
         &[
             (
                 "default.project.json",
-                r#"{"name": "p", "tree": {"$className": "DataModel",
+                r#"{"name": "p", "servePort": 34873, "syncRules": [
+                    {"pattern": "*.note", "use": "text", "suffix": ".note"},
+                    {"pattern": "**/*.note", "use": "ignore"},
+                    {"pattern": "*.luax", "use": "moduleScript", "suffix": ".luax"},
+                    {"pattern": "src/gone/*.csv", "use": "text"}
+                ], "tree": {"$className": "DataModel",
                     "ReplicatedStorage": {"Packages": {"$path": "Packages"}, "Absent": {"$path": {"optional": "absent"}}},
                     "ServerScriptService": {"Server": {"$path": "src/server"}}
                 }}"#,
@@ -373,6 +378,8 @@ fn a_converted_rojo_project_builds_what_rojo_builds() {
             ("Packages/_Index/a_promise@1.0.0/promise/tests.lua", "\n"),
             ("Packages/README.md", "# Packages\n"),
             ("src/server/init.server.lua", "print('server')\n"),
+            ("src/server/Rule.note", "kept\n"),
+            ("src/server/Shaped.luax", "return 'shaped'\n"),
             (
                 "src/server/init.meta.json",
                 r#"{"properties": {"Disabled": true}}"#,
@@ -383,6 +390,11 @@ fn a_converted_rojo_project_builds_what_rojo_builds() {
     let created = fx.json(&["init", &fx.path("")]).ok();
     let left_out = "Not built, as no service holds them: src/unmapped. Move them into a service folder such as src/ServerScriptService, or map each in the tree of renium.project.jsonc: \"tree\": { \"ServerScriptService\": { \"unmapped\": { \"$path\": \"src/unmapped\" } } }";
     assert_eq!(created["warning"], json!(left_out));
+    let dropped = [
+        "servePort 34873",
+        "syncRules pattern \"src/gone/*.csv\", as patterns here match instance paths such as ServerScriptService/Main.txt",
+    ];
+    assert_eq!(created["leftOut"], json!(dropped));
     let root = fx.path("");
     let store = fx.path("instances/ServerScriptService.renium");
     fx.text(&["ba", "-f", &store, "-n", "Extra", "-c", "Folder"])
@@ -395,7 +407,8 @@ fn a_converted_rojo_project_builds_what_rojo_builds() {
     let place = fx.path("built.rbxl");
     let built = fx.json(&["bep", "-r", &root, "-o", &place]).ok();
     assert_eq!(built["warning"], json!(left_out));
-    let classes = ["-c", "Folder", "-c", "Script", "-c", "ModuleScript"];
+    let classes = "-c Folder -c Script -c ModuleScript -c StringValue";
+    let classes = classes.split(' ').collect::<Vec<_>>();
     let found = fx
         .json(&[&["q", &place, "--all"], &classes[..]].concat())
         .ok();
@@ -429,6 +442,8 @@ fn a_converted_rojo_project_builds_what_rojo_builds() {
         ),
         ("ServerScriptService/Extra", "Folder"),
         ("ServerScriptService/Server", "Script"),
+        ("ServerScriptService/Server/Rule", "StringValue"),
+        ("ServerScriptService/Server/Shaped", "ModuleScript"),
     ];
     instances.sort();
     assert_eq!(
@@ -438,6 +453,10 @@ fn a_converted_rojo_project_builds_what_rojo_builds() {
     assert_eq!(
         built_instance(&fx, "Server", "Disabled")["props"],
         json!({"Disabled": true})
+    );
+    assert_eq!(
+        built_instance(&fx, "Shaped", "Source")["props"],
+        json!({"Source": "return 'shaped'\n"})
     );
 
     let library = empty_folder("rojo-library");
@@ -475,11 +494,9 @@ fn a_converted_rojo_project_builds_what_rojo_builds() {
             ("lobby.project.json", r#"{"name": "lobby", "tree": {}}"#),
         ],
     );
-    assert!(
-        several.text(&["init", &several.path("")]).err().ends_with(
-            "game.project.json, lobby.project.json. Choose one with `rbx ir FILE --apply`"
-        )
-    );
+    let refused = several.text(&["init", &several.path("")]).err();
+    let choose = "game.project.json, lobby.project.json. Convert the one to use, as in `rbx ir \"";
+    assert!(refused.contains(choose), "{refused}");
     assert!(!several.exists("renium.project.jsonc"));
 }
 
@@ -1366,25 +1383,17 @@ fn an_edit_changes_the_one_script_its_target_names() {
         &[
             ("src/ReplicatedStorage/Shared/Made.luau", "return 1\n"),
             ("links/Logger.luau", "return 1\n"),
+            ("links/Gone.luau", "return 1\n"),
         ],
     );
     let root = fx.path("");
-    let link = r#"["ReplicatedStorage","Shared","Logger"]"#;
-    fx.text(&[
-        "lka",
-        "--id",
-        "logger",
-        "--source",
-        "links/Logger.luau",
-        "--service",
-        "ReplicatedStorage",
-        "--path",
-        link,
-        "-r",
-        &root,
-    ])
-    .ok();
-    fx.text(&["lk", "-r", &root]).ok();
+    let link =
+        |args: &str| fx.text(&[&args.split(' ').collect::<Vec<_>>(), &["-r", &root][..]].concat());
+    let add = |args: &str| link(&format!("lka --service ReplicatedStorage {args}"));
+    add("--id logger --source links/Logger.luau --path ReplicatedStorage.Shared.Logger").ok();
+    add(r#"--id gone --source links/Gone.luau --path ["ReplicatedStorage","Shared","Gone"]"#).ok();
+    link("lk").ok();
+    fs::remove_file(fx.path("links/Gone.luau")).unwrap();
     let shared = "src/ReplicatedStorage/Shared";
     let both = "names 2 script";
     for (target, outcome) in [
@@ -1399,6 +1408,7 @@ fn an_edit_changes_the_one_script_its_target_names() {
             "Logger",
             Err("Logger.luau is a read-only copy of links/Logger.luau"),
         ),
+        ("Gone", Err("copy of links/Gone.luau, which is missing")),
     ] {
         let args = [target, "--project", &project, "return 1", "return 2"];
         let (edited, _) = script_edit(&fx, &args, "");
@@ -1410,7 +1420,7 @@ fn an_edit_changes_the_one_script_its_target_names() {
                 fs::write(file, "return 1\n").unwrap();
             }
             Err(refusal) => {
-                let error = edited.err();
+                let error = edited.error.unwrap_or_default();
                 assert!(error.contains(refusal), "{target}: {error}");
             }
         }
@@ -1419,6 +1429,56 @@ fn an_edit_changes_the_one_script_its_target_names() {
     let (refused, _) = script_edit(&fx, &["Twin", "--project", &project, "a", "b"], "");
     let refused = refused.err();
     assert!(twins.split(' ').all(|twin| refused.contains(twin)));
+
+    fs::write(fx.path("links/Gone.luau"), "return 1\n").unwrap();
+    for (args, refusal) in [
+        (
+            "--id a --source links/None.luau --path ReplicatedStorage.A",
+            "links/None.luau does not exist in the project",
+        ),
+        (
+            "--id a --source links/Gone.luau --path ReplicatedStorage.shared.A",
+            "differs from ReplicatedStorage.Shared only in letter case",
+        ),
+        (
+            "--id logger --source links/Gone.luau --path ReplicatedStorage.A",
+            "Link logger copies links/Logger.luau, not links/Gone.luau",
+        ),
+    ] {
+        let error = add(args).err();
+        assert!(error.contains(refusal), "{error}");
+    }
+    let unknown = link("lk --link nope").err();
+    assert_eq!(
+        unknown,
+        "No link is called nope; this project has logger, gone"
+    );
+    let warning = |applied: &Value| {
+        applied["warnings"][0]
+            .as_str()
+            .unwrap_or_default()
+            .to_string()
+    };
+    let copy = fx.path(&format!("{shared}/Logger.luau"));
+    fs::remove_file(&copy).unwrap();
+    fs::write(&copy, "return 'mine'\n").unwrap();
+    let replaced = warning(&link("lk").ok());
+    assert!(
+        replaced.contains("`rbx rev --sync latest` brings them back"),
+        "{replaced}"
+    );
+    assert_eq!(fs::read_to_string(&copy).unwrap(), "return 1\n");
+    let store = fx.path("instances/ReplicatedStorage.renium");
+    fx.text(&["br", "-f", &store, "ReplicatedStorage.Shared.Logger"])
+        .ok();
+    let deleted = warning(&link("lk").ok());
+    let relink =
+        "lka --id logger --service ReplicatedStorage --path ReplicatedStorage.Shared.Logger";
+    assert!(deleted.contains(&format!("`rbx {relink}`")), "{deleted}");
+    assert!(!Path::new(&copy).exists());
+    link(relink).ok();
+    link("lk").ok();
+    assert_eq!(fs::read_to_string(&copy).unwrap(), "return 1\n");
 }
 
 #[test]

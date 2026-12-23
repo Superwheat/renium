@@ -306,8 +306,8 @@ pub(super) struct ComparePlaceArgs {
     )]
     pub(super) copy: bool,
     #[arg(
-        help = "The before state: a place or model file, a project folder, a Git revision of this project such as HEAD, or `studio` for the open place as it is now",
-        value_name = "PLACE.rbxl|FOLDER|REVISION|studio"
+        help = "The before state: a place or model file, a project folder, the alias of one of the project's places, a Git revision of this project such as HEAD, or `studio` for the open place as it is now",
+        value_name = "PLACE.rbxl|FOLDER|ALIAS|REVISION|studio"
     )]
     pub(super) input: PathBuf,
     #[arg(
@@ -318,7 +318,7 @@ pub(super) struct ComparePlaceArgs {
     pub(super) other: Option<PathBuf>,
     #[arg(
         long,
-        value_name = "PLACE.rbxl|FOLDER|REVISION|studio",
+        value_name = "PLACE.rbxl|FOLDER|ALIAS|REVISION|studio",
         help = "Compare against another place, folder or revision instead of the project files"
     )]
     pub(super) against: Option<PathBuf>,
@@ -1015,10 +1015,14 @@ pub(super) enum Commands {
     #[command(
         name = "pa",
         alias = "place-add",
-        about = "Add a place to the experience"
+        about = "Add a place to the project; the game already in a single-place project becomes a place beside it"
     )]
     PlaceAdd(PlaceAddArgs),
-    #[command(name = "pn", alias = "place-rename", about = "Set a place alias")]
+    #[command(
+        name = "pn",
+        alias = "place-rename",
+        about = "Set the alias of a place, or the id of one that has none (rbx pn PLACE_ID ALIAS)"
+    )]
     PlaceRename(PlaceRenameArgs),
     #[command(name = "po", alias = "place-reorder", about = "Reorder places")]
     PlaceReorder(PlaceReorderArgs),
@@ -2491,9 +2495,9 @@ pub(super) struct ImportPathArgs {
     )]
     pub(super) destination: Option<PathBuf>,
     #[arg(
-        help = "Roblox path for a script import (JSON string array)",
+        help = "Roblox path for a script import: Service.Parent.Name, or a JSON array",
         long,
-        value_name = "[\"Service\",\"Parent\",\"Name\"]",
+        value_name = "PATH",
         conflicts_with = "destination"
     )]
     pub(super) path_json: Option<String>,
@@ -3848,7 +3852,7 @@ pub(super) struct EditorMutationArgs {
     )]
     pub(super) class_name: String,
     #[arg(
-        help = "Path as a JSON string array, for a target that only Studio has",
+        help = "Dotted path or JSON array, for a target that only Studio has",
         short,
         long,
         alias = "path",
@@ -4729,9 +4733,9 @@ pub(super) struct LinkBreakArgs {
     #[arg(help = "Break a single target: the owning service", long)]
     pub(super) service: Option<String>,
     #[arg(
-        help = "Break a single target: JSON array of path segments (includes the service root)",
+        help = "Break a single target: its path, Service.Folder.Name or a JSON array",
         long = "path",
-        value_name = "JSON"
+        value_name = "PATH"
     )]
     pub(super) path_segments_json: Option<String>,
     #[arg(
@@ -4785,15 +4789,8 @@ pub(super) struct LinkStatusArgs {
 
 #[derive(Parser)]
 pub(super) struct LinkAddArgs {
-    #[arg(
-        help = "Project root directory",
-        short = 'r',
-        long,
-        alias = "root",
-        value_name = "PATH",
-        default_value = "."
-    )]
-    pub(super) project_root: PathBuf,
+    #[command(flatten)]
+    pub(super) project: ProjectSourceArgs,
     #[arg(
         help = "Link manifest path",
         long,
@@ -4842,9 +4839,9 @@ pub(super) struct LinkTargetArgs {
     #[arg(help = "Target service", long)]
     pub(super) service: String,
     #[arg(
-        help = "Target path as a JSON array of segments (includes the service root)",
+        help = "Target path: Service.Folder.Name (Name[2] for the second of that name), or a JSON array where a name holds a dot",
         long = "path",
-        value_name = "JSON"
+        value_name = "PATH"
     )]
     pub(super) path_segments_json: String,
     #[arg(
@@ -4864,15 +4861,8 @@ pub(super) struct LinkTargetArgs {
 
 #[derive(Parser)]
 pub(super) struct LinkMoveTargetArgs {
-    #[arg(
-        help = "Project root directory",
-        short = 'r',
-        long,
-        alias = "root",
-        value_name = "PATH",
-        default_value = "."
-    )]
-    pub(super) project_root: PathBuf,
+    #[command(flatten)]
+    pub(super) project: ProjectSourceArgs,
     #[arg(
         help = "Link manifest path",
         long,
@@ -4883,9 +4873,9 @@ pub(super) struct LinkMoveTargetArgs {
     #[arg(help = "Current service", long, value_name = "SERVICE")]
     pub(super) old_service: String,
     #[arg(
-        help = "Current target path (JSON string array)",
+        help = "Current target path: Service.Folder.Name or a JSON array",
         long = "old-path",
-        value_name = "JSON"
+        value_name = "PATH"
     )]
     pub(super) old_path_segments_json: String,
     #[arg(
@@ -4898,9 +4888,9 @@ pub(super) struct LinkMoveTargetArgs {
     #[arg(help = "New service", long, value_name = "SERVICE")]
     pub(super) new_service: String,
     #[arg(
-        help = "New target path (JSON string array)",
+        help = "New target path: Service.Folder.Name or a JSON array",
         long = "new-path",
-        value_name = "JSON"
+        value_name = "PATH"
     )]
     pub(super) new_path_segments_json: String,
     #[arg(
