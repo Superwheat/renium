@@ -8,13 +8,13 @@ pub(in crate::cloud) struct Options {
         value_delimiter = ',',
         help = "Data get: select dotted value fields"
     )]
-    select: Vec<String>,
+    pub(super) select: Vec<String>,
     #[arg(
         long,
         value_delimiter = ',',
         help = "Data get: sum counters under each field (* for the whole value)"
     )]
-    sum: Vec<String>,
+    pub(super) sum: Vec<String>,
     #[arg(
         long,
         value_delimiter = ',',
@@ -22,7 +22,7 @@ pub(in crate::cloud) struct Options {
     )]
     pub(super) group_by: Vec<String>,
     #[arg(long, help = "Keep complete data entries with selected fields or sums")]
-    raw: bool,
+    pub(super) raw: bool,
     #[arg(long, help = "Show labeled metric series as time/value pairs")]
     pub(super) compact: bool,
     #[arg(long, help = "Skip zero-only metric series")]
@@ -76,12 +76,36 @@ fn expand(keys: &[String]) -> Result<Vec<String>> {
     Ok(expanded)
 }
 
-fn field<'a>(value: &'a Value, path: &str) -> Option<&'a Value> {
+/// A field of an entry's value, or of the entry as `data get` prints it
+/// (`value.Coins`, `revisionCreateTime`).
+fn field<'a>(entry: &'a Value, path: &str) -> Option<&'a Value> {
+    let value = &entry["value"];
     if path == "*" {
-        Some(value)
-    } else {
-        path.split('.').try_fold(value, |v, p| v.get(p))
+        return Some(value);
     }
+    let within = |start| path.split('.').try_fold(start, |v: &Value, p| v.get(p));
+    within(value).or_else(|| within(entry))
+}
+
+/// What an entry holds where a path leaves it.
+fn nearest(entry: &Value, path: &str) -> String {
+    const SHOWN: usize = 40;
+    let mut at = &entry["value"];
+    let mut place = "The value".to_string();
+    let path = path.strip_prefix("value.").unwrap_or(path);
+    for part in path.split('.') {
+        let Some(next) = at.get(part) else { break };
+        (at, place) = (next, part.to_string());
+    }
+    let Some(fields) = at.as_object().filter(|fields| !fields.is_empty()) else {
+        return format!("{place} has no fields");
+    };
+    let more = if fields.len() > SHOWN { ", …" } else { "" };
+    let fields = fields.keys().take(SHOWN).map(String::as_str);
+    format!(
+        "{place} has {}{more}",
+        fields.collect::<Vec<_>>().join(", ")
+    )
 }
 
 fn add_counters(value: &Value, prefix: &str, groups: &[usize], out: &mut BTreeMap<String, f64>) {
@@ -127,6 +151,12 @@ pub(super) fn bulk(access: &Access, mut args: RouteArgs) -> Result<Value> {
     let mut missing = Vec::new();
     let mut errors = Map::new();
     let mut totals = BTreeMap::new();
+    let mut unmatched = options
+        .select
+        .iter()
+        .chain(&options.sum)
+        .map(|path| (path, None))
+        .collect::<BTreeMap<_, _>>();
     let mut count = 0;
     let get = |key: &String| {
         let mut one = args.clone();
@@ -140,9 +170,12 @@ pub(super) fn bulk(access: &Access, mut args: RouteArgs) -> Result<Value> {
             Ok(mut response) => {
                 count += 1;
                 let entry = response["body"].take();
-                let value = &entry["value"];
+                unmatched.retain(|path, near| {
+                    near.get_or_insert_with(|| nearest(&entry, path));
+                    field(&entry, path).is_none()
+                });
                 for path in &options.sum {
-                    if let Some(v) = field(value, path) {
+                    if let Some(v) = field(&entry, path) {
                         add_counters(v, path, &groups, &mut totals);
                     }
                 }
@@ -154,7 +187,7 @@ pub(super) fn bulk(access: &Access, mut args: RouteArgs) -> Result<Value> {
                         options
                             .select
                             .iter()
-                            .map(|p| (p.clone(), field(value, p).cloned().unwrap_or_default()))
+                            .map(|p| (p.clone(), field(&entry, p).cloned().unwrap_or_default()))
                             .collect(),
                     );
                 }
@@ -171,7 +204,8 @@ pub(super) fn bulk(access: &Access, mut args: RouteArgs) -> Result<Value> {
     {
         bail!("None of the {} keys could be read: {error}", keys.len());
     }
-    let body = json!({"requested":keys.len(),"found":count,"entries":found,"sums":totals,"missing":missing,"errors":errors});
+    unmatched.retain(|_, near| near.is_some());
+    let body = json!({"requested":keys.len(),"found":count,"entries":found,"sums":totals,"missing":missing,"errors":errors,"notInAnyEntry":unmatched});
     match output {
         Some(path) => write_output(&path, &body, false),
         None => Ok(body),
@@ -228,6 +262,27 @@ fn ranges_and_grouped_counter_sums() {
     let mut sums = BTreeMap::new();
     add_counters(&json!({"mobile|a":2,"mobile|b":3}), "e", &[1], &mut sums);
     assert_eq!(sums["e.mobile"], 5.);
+}
+
+#[test]
+fn fields_are_found_as_they_are_printed_and_a_wrong_one_names_the_others() {
+    let entry = json!({"id": "7", "value": {"Data": {"BETA": true, "Cash": 5}}});
+    for (path, found) in [
+        ("Data.Cash", json!(5)),
+        ("value.Data.Cash", json!(5)),
+        ("id", json!("7")),
+        ("*", entry["value"].clone()),
+    ] {
+        assert_eq!(field(&entry, path), Some(&found), "{path}");
+    }
+    for (path, near) in [
+        ("Coins", "The value has Data"),
+        ("value.Data.Coins", "Data has BETA, Cash"),
+        ("Data.Cash.Coins", "Cash has no fields"),
+    ] {
+        assert_eq!(field(&entry, path), None);
+        assert_eq!(nearest(&entry, path), near);
+    }
 }
 
 #[test]

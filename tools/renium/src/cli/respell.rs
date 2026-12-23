@@ -9,6 +9,7 @@ use anyhow::Result;
 use clap::error::{ContextKind, ErrorKind};
 use clap::{Arg, ArgAction, ArgMatches, Command};
 
+use crate::cloud::command::{JOBS, no_option};
 use crate::roblox::services::DEFAULT_SYNC_SERVICES;
 
 /// Names Renium's commands use for one thing, the first a command has being
@@ -115,6 +116,17 @@ fn is_called(arg: &Arg, name: &str) -> bool {
     }
 }
 
+/// Whether a word of a line is this option, by its long, short or other name.
+fn is_typed(arg: &Arg, word: &str) -> bool {
+    let long = word.strip_prefix("--");
+    arg.get_short()
+        .is_some_and(|short| *word == *format!("-{short}"))
+        || long.is_some_and(|long| {
+            arg.get_long() == Some(long)
+                || arg.get_all_aliases().is_some_and(|all| all.contains(&long))
+        })
+}
+
 fn takes_value(arg: &Arg) -> bool {
     arg.is_positional() || arg.get_action().takes_values()
 }
@@ -139,10 +151,11 @@ impl<'a> Line<'a> {
                 command = child;
                 command_at = at;
                 names = format!("{names} {word}");
-            } else if let Some(option) = word.strip_prefix("--") {
-                let known = root.get_arguments().find(|arg| is_called(arg, option));
+            } else if word.starts_with('-') {
+                let mut arguments = root.get_arguments().chain(command.get_arguments());
+                let known = arguments.find(|arg| is_typed(arg, &word));
                 at += usize::from(known.is_some_and(takes_value));
-            } else if !word.starts_with('-') {
+            } else {
                 break;
             }
             at += 1;
@@ -159,9 +172,14 @@ impl<'a> Line<'a> {
         let mut again = self.arguments.clone();
         if error.kind() == ErrorKind::InvalidSubcommand {
             let word = named(error, ContextKind::InvalidSubcommand);
-            let name = words_for(&word).find(|n| self.command.find_subcommand(n).is_some())?;
             let at = again.iter().position(|argument| *argument == *word)?;
-            again[at] = name.into();
+            let mut jobs = JOBS.iter().filter(|_| self.command.get_name() == "oc");
+            let name = words_for(&word).find(|n| self.command.find_subcommand(n).is_some());
+            let meant = match jobs.find(|(words, _)| words.contains(&word.as_str())) {
+                Some((_, meant)) => *meant,
+                None => &[name?],
+            };
+            again.splice(at..=at, meant.iter().map(OsString::from));
             return Some(again);
         }
         if let Some(at) = self.value_alone() {
@@ -242,15 +260,8 @@ impl<'a> Line<'a> {
         let mut at = self.command_at + 1;
         while let Some(word) = self.arguments.get(at) {
             let word = word.to_string_lossy();
-            let option = self.command.get_arguments().find(|arg| {
-                let short = arg.get_short().map(|short| format!("-{short}"));
-                let long = word.strip_prefix("--");
-                short.is_some_and(|short| *word == *short)
-                    || long.is_some_and(|long| {
-                        arg.get_long() == Some(long)
-                            || arg.get_all_aliases().is_some_and(|all| all.contains(&long))
-                    })
-            });
+            let mut arguments = self.command.get_arguments();
+            let option = arguments.find(|arg| is_typed(arg, &word));
             if !word.starts_with('-') || *word == *"-" {
                 bare.push(at);
             }
@@ -336,13 +347,13 @@ impl<'a> Line<'a> {
         let unknown = named(error, ContextKind::InvalidArg).replace(['<', '>'], "");
         let other = named(error, ContextKind::PriorArg).replace(['<', '>'], "");
         match error.kind() {
-            ErrorKind::UnknownArgument => {
+            ErrorKind::UnknownArgument => self.cloud_operation(&unknown).unwrap_or_else(|| {
                 format!(
                     "`{names}` has no {}; it takes {}",
                     short(&unknown),
                     self.takes()
                 )
-            }
+            }),
             ErrorKind::InvalidSubcommand => {
                 let word = named(error, ContextKind::InvalidSubcommand);
                 format!("`{names}` has no {word}; it takes {}", self.takes())
@@ -377,6 +388,15 @@ impl<'a> Line<'a> {
                 first.trim_start_matches("error: ").to_owned()
             }
         }
+    }
+
+    /// The refusal of an option by the `oc` operation it was typed for, whose
+    /// options are fewer than those of its category.
+    fn cloud_operation(&self, option: &str) -> Option<String> {
+        self.names.split(' ').find(|name| *name == "oc")?;
+        let action = self.bare_words().first().map(|at| &self.arguments[*at]);
+        let action = action.and_then(|action| action.to_str());
+        no_option(self.command.get_name(), action, option)
     }
 
     fn takes(&self) -> String {
@@ -471,6 +491,27 @@ mod tests {
             ),
             (&["rs", "stop"], &["re"]),
             (&["dm", "ls"], &["dm", "list"]),
+            (&["oc", "bans"], &["oc", "restriction"]),
+            (
+                &["oc", "--universe", "5", "ban", "1", "Cheating"],
+                &[
+                    "oc",
+                    "--universe",
+                    "5",
+                    "restriction",
+                    "ban",
+                    "1",
+                    "Cheating",
+                ],
+            ),
+            (
+                &["oc", "message", "news", "hi"],
+                &["oc", "universe", "message", "news", "hi"],
+            ),
+            (
+                &["oc", "versions", "-l", "5"],
+                &["oc", "place", "history", "-l", "5"],
+            ),
             (&["grep", "Door", "-n"], &["sg", "Door", "-n"]),
             (&["pl", "Workspace"], &["pl", "--services", "Workspace"]),
             (&["lst", "--json"], &["lst", "--output-mode=json"]),
@@ -533,6 +574,14 @@ mod tests {
             (
                 &["dm", "begin"],
                 "`rbx dm` has no begin; it takes list, status, ",
+            ),
+            (
+                &["oc", "--universe", "5", "ban", "1", "x", "--dry-run"],
+                "`rbx oc restriction ban USER REASON` has no --dry-run; it takes --field ",
+            ),
+            (
+                &["oc", "--key", "a", "games", "--all"],
+                "`rbx oc games` has no --all; it takes [NAME]",
             ),
             (&["sr", "--outline"], "Add TARGET... to `rbx sr --outline`"),
             (&["sg", "a", "-o", "-c"], "exclude each other"),

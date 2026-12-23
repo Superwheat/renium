@@ -1,20 +1,21 @@
-//! Live game servers: the newest versions' servers at a glance, a job found by
+//! Live game servers: a place's running servers at a glance, a job found by
 //! its ID, and filters for server logs.
 use std::cmp::Reverse;
+use std::collections::BTreeMap;
+use std::num::NonZeroUsize;
 
 use anyhow::{Context, Result, bail};
 use clap::Args;
 use serde_json::{Map, Value, json};
 
-use super::discovery::place_history;
-use super::paging::{MAX_PAGES, PAGE_SIZE, Pager, Plan};
-use super::routes::{Access, RouteArgs, resolve_action, write_output};
-use super::transport::placeholder_hint;
+use super::paging::{PAGE_SIZE, Pager, Plan};
+use super::routes::{Access, RouteArgs, check_options, resolve_action, write_output};
 
-const RECENT_VERSIONS: usize = 10;
-const VERSION_PAGES: usize = 10;
-const OPTIONS_PATH: &str =
-    "/server-management/v1/universes/{universe}/places/{place}/game-servers:filter-options";
+/// Pages of 100 servers read when the command does not say.
+const SERVER_PAGES: NonZeroUsize = NonZeroUsize::new(10).unwrap();
+/// In place of a version, the servers that run on any of them.
+const ANY_VERSION: &str = "-";
+const ACTIVE: &str = "status == \"active\"";
 const LIST_PATH: &str =
     "/server-management/v1/universes/{universe}/places/{place}/versions/{version}/game-servers";
 /// Log severities follow `Enum.MessageType`.
@@ -63,18 +64,12 @@ pub(super) struct ServerCommand {
 pub(super) fn prepare(mut args: ServerArgs) -> Result<ServerCommand> {
     let action = resolve_action("server", args.route.action.as_deref())?;
     args.route.action = Some(action.to_string());
-    if args.active && !matches!(action, "list" | "find" | "logs") {
-        bail!("--active works with list, find and logs");
-    }
-    if (args.grep.is_some() || !args.severity.is_empty()) && action != "logs" {
-        bail!("--grep and --severity work with logs");
-    }
-    let scans = action == "find" || (action == "list" && args.route.values.is_empty());
-    if scans && (args.route.limit.is_some() || args.route.cursor.is_some()) {
-        bail!(
-            "-l and --cursor need a VERSION (rbx oc server list VERSION); without one, --pages N sets how many pages of 100 servers are read per version"
-        );
-    }
+    let more = [
+        ("--active", args.active),
+        ("--grep", args.grep.is_some()),
+        ("--severity", !args.severity.is_empty()),
+    ];
+    check_options("server", action, &args.route, &more)?;
     if action == "find" && args.route.values.len() != 1 {
         bail!("Expected: rbx oc server find JOB");
     }
@@ -95,38 +90,38 @@ pub(super) fn run(access: &Access, command: ServerCommand) -> Result<Value> {
         severities,
     } = command;
     let ServerArgs {
-        route,
+        mut route,
         active,
         grep,
         ..
     } = args;
-    let pages = match route.pages {
-        Some(pages) => pages.get(),
-        None if route.all => MAX_PAGES,
-        None => VERSION_PAGES,
-    };
+    let (grep, severities) = (grep.as_deref(), severities.as_deref());
     let result = match action {
-        "list" if route.values.is_empty() => recent(access, pages)?,
-        "find" => find(access, &route.values[0], active, pages)?,
-        "logs" if route.values.len() != 2 || active => server_logs(
-            access,
-            &route,
-            active,
-            pages,
-            grep.as_deref(),
-            severities.as_deref(),
-        )?,
+        "find" => find(access, &route.values[0], active)?,
+        "logs" if route.values.len() != 2 || active => {
+            server_logs(access, &route, active, grep, severities)?
+        }
         "logs" => {
             return super::routes::run("server", access, route, |body| {
-                filter_logs(body, grep.as_deref(), severities.as_deref());
+                filter_logs(body, grep, severities);
             });
         }
-        "list" => {
+        "list" if route.values.is_empty() => {
+            route.values.push(ANY_VERSION.to_string());
+            if route.limit.is_none() && !route.all {
+                route.pages.get_or_insert(SERVER_PAGES);
+            }
+            let place = access.identity.place_id;
             return super::routes::run("server", access, route, |body| {
-                if active {
-                    keep_active(body);
-                }
+                *body = summarize(body, place);
             });
+        }
+        "list" if active => {
+            route.filter = Some(match route.filter {
+                Some(filter) => format!("{filter} && {ACTIVE}"),
+                None => ACTIVE.to_string(),
+            });
+            return super::routes::run("server", access, route, |_| {});
         }
         _ => return super::routes::run("server", access, route, |_| {}),
     };
@@ -140,7 +135,6 @@ fn server_logs(
     access: &Access,
     route: &RouteArgs,
     active: bool,
-    pages: usize,
     grep: Option<&str>,
     severities: Option<&[u64]>,
 ) -> Result<Value> {
@@ -155,13 +149,23 @@ fn server_logs(
         .ok()
         .context("Expected: rbx oc server logs VERSION [JOB...] (VERSION is the place version number; `rbx oc server list` shows it)")?;
     if jobs.is_empty() || active {
-        let live = scan(access, version_number, pages, |_| false)?;
+        let pages = route.pages.or((!route.all).then_some(SERVER_PAGES));
+        let pager = Pager {
+            size: Some("MaxPageSize"),
+            token: "PageToken",
+            page: PAGE_SIZE,
+            plan: Plan::new(None, pages, route.all),
+        };
+        let filter = active.then_some(ACTIVE);
+        let live = pager.collect(servers_request(version_number, filter), |request| {
+            Ok(access.send(request.clone())?["body"].take())
+        })?;
         more = live.more;
         let wanted = jobs;
-        jobs = live
-            .servers
-            .iter()
-            .filter(|s| !active || is_active(s))
+        jobs = live.body["gameServers"]
+            .as_array()
+            .into_iter()
+            .flatten()
             .filter_map(|s| s["jobId"].as_str())
             .filter(|id| wanted.is_empty() || wanted.iter().any(|w| w == id))
             .map(str::to_string)
@@ -171,7 +175,7 @@ fn server_logs(
     jobs.dedup();
     let found = jobs.len();
     jobs.truncate(128);
-    let mut groups = std::collections::BTreeMap::new();
+    let mut groups = BTreeMap::new();
     let mut unavailable = Map::new();
     let mut truncated = Vec::new();
     let fetch = |job: &String| {
@@ -213,11 +217,7 @@ fn server_logs(
     )
 }
 
-fn group_logs(
-    groups: &mut std::collections::BTreeMap<(String, String), Value>,
-    job: &str,
-    body: &Value,
-) {
+fn group_logs(groups: &mut BTreeMap<(String, String), Value>, job: &str, body: &Value) {
     for entry in body["gameServerLogs"].as_array().into_iter().flatten() {
         let key = (entry["severity"].to_string(), entry["message"].to_string());
         let group = groups
@@ -335,8 +335,38 @@ pub(super) fn migrate(access: &Access, route: &RouteArgs) -> Result<Value> {
 }
 
 #[test]
+fn running_servers_are_counted_by_version() {
+    let server = |job: &str, version: &str, players: u64| json!({"jobId": job, "placeVersion": version, "occupancy": players});
+    let body = json!({
+        "gameServers": [server("a", "9", 1), server("b", "10", 2), server("c", "10", 4)],
+        "totalCount": 300,
+        "nextPageToken": "next",
+        "more": true,
+    });
+    let mut seen = summarize(&body, Some(5));
+    assert!(
+        seen["note"]
+            .take()
+            .as_str()
+            .unwrap()
+            .contains("rbx oc place list")
+    );
+    assert_eq!(
+        seen,
+        json!({
+            "placeId": 5, "players": 7, "servers": 300, "note": null,
+            "versions": [
+                {"version": 10, "players": 6, "servers": [{"jobId": "c", "players": 4}, {"jobId": "b", "players": 2}]},
+                {"version": 9, "players": 1, "servers": [{"jobId": "a", "players": 1}]},
+            ],
+            "more": true, "nextPageToken": "next",
+        })
+    );
+}
+
+#[test]
 fn log_coverage_and_partial_forecasts() {
-    let mut groups = std::collections::BTreeMap::new();
+    let mut groups = BTreeMap::new();
     for job in ["a", "a", "b"] {
         group_logs(
             &mut groups,
@@ -361,188 +391,80 @@ fn log_coverage_and_partial_forecasts() {
     assert_eq!(migration_progress(&[10, 11], &forecast)["complete"], false);
 }
 
-/// Versions to look at, newest first, and whether each is known to have
-/// servers (true when the filter options listed them).
-fn versions(access: &Access) -> Result<(Vec<u64>, bool)> {
-    if access.identity.game_id.is_none() {
-        bail!(
-            "Listing servers needs {{universe}}: {}",
-            placeholder_hint("universe")
-        );
-    }
-    let place = access.identity.place_id.with_context(|| {
-        format!(
-            "Listing servers needs {{place}}: {}",
-            placeholder_hint("place")
-        )
-    })?;
-    let options = access.send(json!({ "method": "GET", "path": OPTIONS_PATH }));
-    if let Ok(response) = &options {
-        let versions = place_versions(&response["body"]);
-        if !versions.is_empty() {
-            return Ok((versions, true));
-        }
-    }
-    let published = place_history(
-        |request| access.send(request).ok(),
-        place,
-        |versions| versions.iter().filter(|version| version.published).count() >= RECENT_VERSIONS,
-    )
-    .into_iter()
-    .flatten()
-    .filter(|version| version.published)
-    .map(|version| version.number)
-    .collect::<Vec<_>>();
-    match options {
-        Err(error) if published.is_empty() => Err(error),
-        _ => Ok((published, false)),
-    }
-}
-
-fn place_versions(options: &Value) -> Vec<u64> {
-    let mut versions = options
-        .pointer("/filters/PlaceVersion/values")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(|value| value.as_u64().or_else(|| value.as_str()?.parse().ok()))
-        .collect::<Vec<_>>();
-    versions.sort_unstable_by_key(|version| Reverse(*version));
-    versions.dedup();
-    versions
-}
-
-struct Scan {
-    servers: Vec<Value>,
-    more: bool,
-}
-
-fn scan(
-    access: &Access,
-    version: u64,
-    pages: usize,
-    until: impl Fn(&Value) -> bool,
-) -> Result<Scan> {
-    let pager = Pager {
-        size: "MaxPageSize",
-        token: "PageToken",
-        plan: Plan { limit: None, pages },
-    };
-    let mut collected = pager.collect(
-        json!({
-            "method": "GET",
-            "path": LIST_PATH,
-            "pathParams": { "version": version },
-            "query": { "MaxPageSize": PAGE_SIZE },
-        }),
-        |request| Ok(access.send(request.clone())?["body"].take()),
-        until,
-    )?;
-    let servers = match collected.body["gameServers"].take() {
-        Value::Array(servers) => servers,
-        _ => Vec::new(),
-    };
-    Ok(Scan {
-        servers,
-        more: collected.more,
+fn servers_request(version: impl ToString, filter: Option<&str>) -> Value {
+    json!({
+        "method": "GET",
+        "path": LIST_PATH,
+        "pathParams": { "version": version.to_string() },
+        "query": { "Filter": filter },
     })
 }
 
-fn recent(access: &Access, pages: usize) -> Result<Value> {
-    let (versions, listed) = versions(access)?;
-    let (scanned, older) = versions.split_at(versions.len().min(RECENT_VERSIONS));
-    let mut scans = super::read_many(scanned, |&version| scan(access, version, pages, |_| false))
-        .map(|(&version, result)| (version, result))
-        .collect::<Vec<_>>();
-    if scans.iter().all(|(_, scan)| scan.is_err())
-        && let Some((_, Err(error))) = scans.pop()
-    {
-        return Err(error);
+/// The running servers of a place, by the version they run on.
+fn summarize(body: &Value, place: Option<i64>) -> Value {
+    let servers = body["gameServers"]
+        .as_array()
+        .map_or(&[][..], Vec::as_slice);
+    let players = |server: &Value| server["occupancy"].as_u64().unwrap_or(0);
+    let mut versions = BTreeMap::<_, Vec<&Value>>::new();
+    for server in servers {
+        let version = &server["placeVersion"];
+        let number = version.as_str().and_then(|text| text.parse::<u64>().ok());
+        let number = number.or_else(|| version.as_u64()).unwrap_or(0);
+        versions.entry(Reverse(number)).or_default().push(server);
     }
-    Ok(summarize(scans, if listed { older } else { &[] }))
-}
-
-fn summarize(scans: Vec<(u64, Result<Scan>)>, older: &[u64]) -> Value {
-    let mut players = 0;
-    let mut servers = 0;
-    let mut versions = Vec::new();
-    for (version, scan) in scans {
-        let scan = match scan {
-            Ok(scan) => scan,
-            Err(error) => {
-                versions.push(json!({ "version": version, "error": format!("{error:#}") }));
-                continue;
-            }
-        };
-        if scan.servers.is_empty() {
-            continue;
-        }
-        let (active, ended): (Vec<&Value>, Vec<&Value>) =
-            scan.servers.iter().partition(|server| is_active(server));
-        let mut listed = active.into_iter().map(compact).collect::<Vec<_>>();
-        listed.sort_by_key(|server| Reverse(server["players"].as_u64().unwrap_or(0)));
-        let version_players = listed
-            .iter()
-            .filter_map(|server| server["players"].as_u64())
-            .sum::<u64>();
-        players += version_players;
-        servers += listed.len();
-        let mut entry = json!({
+    let versions = versions.into_iter().map(|(Reverse(version), mut servers)| {
+        servers.sort_by_key(|server| Reverse(players(server)));
+        json!({
             "version": version,
-            "players": version_players,
-            "servers": listed,
-            "ended": ended.len(),
-        });
-        if scan.more {
-            entry["more"] = Value::Bool(true);
+            "players": servers.iter().map(|server| players(server)).sum::<u64>(),
+            "servers": servers.into_iter().map(compact).collect::<Vec<_>>(),
+        })
+    });
+    let mut result = json!({
+        "placeId": place,
+        "players": servers.iter().map(players).sum::<u64>(),
+        "servers": body["totalCount"].as_u64().unwrap_or(servers.len() as u64),
+        "versions": versions.collect::<Vec<_>>(),
+        "note": "Only this place is counted; `rbx oc place list` names the others of the experience, --place-id ID picks one",
+    });
+    for key in ["more", "nextPageToken"] {
+        if !body[key].is_null() {
+            result[key] = body[key].clone();
         }
-        versions.push(entry);
-    }
-    let mut result = json!({ "players": players, "servers": servers, "versions": versions });
-    if !older.is_empty() {
-        result["olderVersions"] = json!(older);
     }
     result
 }
 
-fn find(access: &Access, job: &str, active: bool, pages: usize) -> Result<Value> {
-    let job = job.trim();
-    let matches = |server: &Value| {
-        server
-            .get("jobId")
-            .and_then(Value::as_str)
-            .is_some_and(|id| id.eq_ignore_ascii_case(job))
-            && (!active || is_active(server))
+/// The server with a job ID. The list of all versions holds the running ones;
+/// the logs of one that has ended name its version.
+fn find(access: &Access, job: &str, active: bool) -> Result<Value> {
+    let job = job.trim().to_ascii_lowercase();
+    let filter = format!("jobId == {}", json!(job));
+    let on = |version: &str| -> Result<Option<Value>> {
+        let mut found = access.send(servers_request(version, Some(&filter)))?;
+        Ok(found.pointer_mut("/body/gameServers/0").map(Value::take))
     };
-    let (versions, _) = versions(access)?;
-    let scanned = &versions[..versions.len().min(RECENT_VERSIONS)];
-    for &version in scanned {
-        let scan = scan(access, version, pages, |page| {
-            page.get("gameServers")
-                .and_then(Value::as_array)
-                .is_some_and(|servers| servers.iter().any(matches))
-        })?;
-        if let Some(server) = scan.servers.into_iter().find(|server| matches(server)) {
-            return Ok(json!({ "version": version, "server": server }));
+    let mut server = on(ANY_VERSION)?;
+    if server.is_none() && !active {
+        let logs = access.send(json!({
+            "method": "GET",
+            "path": format!("{LIST_PATH}/{{job}}/logs"),
+            "pathParams": { "version": ANY_VERSION, "job": job },
+            "query": { "MaxPageSize": 1 },
+        }))?;
+        if let Some(version) = logs["body"]["gameServerLogs"][0]["placeVersion"].as_str() {
+            server = on(version)?;
         }
     }
-    bail!(
-        "No {}server with job {job} in versions {}; pass --pages N to read more of each version, or `rbx oc server list VERSION`",
-        if active { "active " } else { "" },
-        scanned
-            .iter()
-            .map(u64::to_string)
-            .collect::<Vec<_>>()
-            .join(", ")
-    )
-}
-
-fn is_active(server: &Value) -> bool {
-    server.get("shutDown").and_then(Value::as_bool) != Some(true)
-        && server
-            .get("status")
-            .and_then(Value::as_str)
-            .is_none_or(|status| status.eq_ignore_ascii_case("active"))
+    let server = server.with_context(|| {
+        format!(
+            "No {} with job {job} in place {}. `rbx oc place list` names the experience's other places, --place-id ID searches one",
+            if active { "running server" } else { "server" },
+            access.identity.place_id.unwrap_or_default()
+        )
+    })?;
+    Ok(json!({ "version": server["placeVersion"], "server": server }))
 }
 
 fn compact(server: &Value) -> Value {
@@ -569,12 +491,6 @@ fn whole_seconds(uptime: &str) -> String {
             format!("{head}:{}", seconds.split('.').next().unwrap_or(seconds))
         }
         None => uptime.to_string(),
-    }
-}
-
-fn keep_active(body: &mut Value) {
-    if let Some(servers) = body.get_mut("gameServers").and_then(Value::as_array_mut) {
-        servers.retain(is_active);
     }
 }
 

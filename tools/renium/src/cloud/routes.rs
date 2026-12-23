@@ -16,43 +16,38 @@ use crate::system::files::{absolutize_for_daemon as absolute_path, atomic_write_
 
 pub(super) mod analysis;
 
-#[derive(Clone, Args)]
+#[derive(Args, Clone, Default)]
 pub(super) struct RouteArgs {
     #[command(flatten)]
     pub(super) analysis: analysis::Options,
-    #[arg(help = "Operation to run (listed below)")]
+    #[arg(help = "Operation to run (listed above)")]
     pub(super) action: Option<String>,
     #[arg(value_name = "VALUE", help = "The operation's values, in order")]
     pub(super) values: Vec<String>,
     #[arg(short, long, value_name = "NAME=VALUE", help = "Add a query parameter")]
-    query: Vec<String>,
+    pub(super) query: Vec<String>,
     #[arg(
         short,
         long,
         value_name = "NAME=VALUE",
         help = "Set a JSON body field; dotted names nest, values parse as JSON"
     )]
-    field: Vec<String>,
+    pub(super) field: Vec<String>,
     #[arg(long, value_name = "NAME=VALUE", help = "Set a multipart form field")]
-    form: Vec<String>,
+    pub(super) form: Vec<String>,
     #[arg(long, value_name = "NAME=PATH", help = "Attach a multipart file")]
-    file: Vec<String>,
+    pub(super) file: Vec<String>,
     #[arg(
         long,
         value_name = "MIME",
         help = "Override the body or multipart file media type"
     )]
-    content_type: Option<String>,
+    pub(super) content_type: Option<String>,
     #[arg(long, help = "Data store scope (default global)")]
-    scope: Option<String>,
-    #[arg(
-        short,
-        long,
-        value_name = "N",
-        help = "Items to return in total; paged operations fetch 100 per request"
-    )]
+    pub(super) scope: Option<String>,
+    #[arg(short, long, value_name = "N", help = "Items to return in total")]
     pub(super) limit: Option<u32>,
-    #[arg(long, help = "Start from this page token")]
+    #[arg(long, value_name = "TOKEN", help = "Start from this page token")]
     pub(super) cursor: Option<String>,
     #[arg(long, help = "Follow page tokens to the last page")]
     pub(super) all: bool,
@@ -63,10 +58,14 @@ pub(super) struct RouteArgs {
         help = "Fetch at most N pages"
     )]
     pub(super) pages: Option<std::num::NonZeroUsize>,
-    #[arg(long, help = "Filter expression passed to the API")]
-    filter: Option<String>,
+    #[arg(
+        long,
+        value_name = "EXPRESSION",
+        help = "Keep what an expression says; the operations above that take one show it"
+    )]
+    pub(super) filter: Option<String>,
     #[arg(long, help = "Only change the resource when its etag matches")]
-    if_match: Option<String>,
+    pub(super) if_match: Option<String>,
     #[arg(
         short,
         long,
@@ -94,7 +93,11 @@ pub(super) struct RoutesArgs {
 enum Target {
     Path(&'static str),
     Query(&'static str),
+    /// Words joined to the `--filter`, with `{}` for the value.
+    Filter(&'static str),
     Body(&'static str),
+    /// A body field that keeps the type its value has as JSON.
+    TypedBody(&'static str),
     BodyList(&'static str),
     RootBody,
     Form(&'static str),
@@ -140,7 +143,22 @@ struct Route {
     presets: &'static [Preset],
     limit: Option<&'static str>,
     cursor: Option<&'static str>,
+    /// The most items the operation puts on one page.
+    page: u32,
+    /// An example of the filter the operation takes, when it takes one.
+    filter: Option<&'static str>,
     body_mode: BodyMode,
+}
+
+impl Operand {
+    fn optional(&self) -> bool {
+        self.label.starts_with('[')
+    }
+
+    /// Whether the value is a user, whom a name says as well as an ID.
+    fn user(&self) -> bool {
+        self.label.trim_matches(['[', ']']) == "USER"
+    }
 }
 
 struct RequestParts {
@@ -148,9 +166,10 @@ struct RequestParts {
     query: Map<String, Value>,
     body: Map<String, Value>,
     root_body: Option<Value>,
+    filter: Option<String>,
     form: Map<String, Value>,
     files: Map<String, Value>,
-    raw_file: Option<Value>,
+    raw_file: Option<String>,
 }
 
 const fn path(label: &'static str, name: &'static str) -> Operand {
@@ -167,10 +186,24 @@ const fn query(label: &'static str, name: &'static str) -> Operand {
     }
 }
 
+const fn filter(label: &'static str, words: &'static str) -> Operand {
+    Operand {
+        label,
+        target: Target::Filter(words),
+    }
+}
+
 const fn body(label: &'static str, name: &'static str) -> Operand {
     Operand {
         label,
         target: Target::Body(name),
+    }
+}
+
+const fn typed(label: &'static str, name: &'static str) -> Operand {
+    Operand {
+        label,
+        target: Target::TypedBody(name),
     }
 }
 
@@ -248,12 +281,20 @@ const fn q(name: &'static str, value: &'static str) -> Preset {
 
 const fn b(name: &'static str, value: &'static str) -> Preset {
     Preset {
-        target: Target::Body(name),
+        target: Target::TypedBody(name),
         value,
     }
 }
 
+/// `filter EXAMPLE` before an operation that takes a filter, `pages N` before
+/// one whose pages hold less than the usual.
 macro_rules! route {
+    (filter $example:literal, $($route:tt)*) => {
+        Route { filter: Some($example), ..route!($($route)*) }
+    };
+    (pages $size:literal, $($route:tt)*) => {
+        Route { page: $size, ..route!($($route)*) }
+    };
     (@make $category:literal, $action:literal, $method:literal, $path:literal, [$($operand:expr),*], [$($preset:expr),*], $limit:expr, $cursor:expr, $body_mode:expr) => {
         Route {
             category: $category,
@@ -264,6 +305,8 @@ macro_rules! route {
             presets: &[$($preset),*],
             limit: $limit,
             cursor: $cursor,
+            page: PAGE_SIZE,
+            filter: None,
             body_mode: $body_mode,
         }
     };
@@ -321,7 +364,7 @@ macro_rules! route {
 }
 
 static ROUTES: &[Route] = &[
-    route!("data", "stores", "GET", "/cloud/v2/universes/{universe}/data-stores", page "maxPageSize", "pageToken"),
+    route!(filter r#"id.startsWith("Play")"#, "data", "stores", "GET", "/cloud/v2/universes/{universe}/data-stores", page "maxPageSize", "pageToken"),
     route!(
         "data",
         "delete-store",
@@ -329,7 +372,7 @@ static ROUTES: &[Route] = &[
         "/cloud/v2/universes/{universe}/data-stores/{data_store_id}",
         [path("STORE", "data_store_id")]
     ),
-    route!("data", "entries", "GET", "/cloud/v2/universes/{universe}/data-stores/{data_store_id}/scopes/{scope_id}/entries", [path("STORE", "data_store_id")], page "maxPageSize", "pageToken"),
+    route!(filter r#"id.startsWith("global/123")"#, "data", "entries", "GET", "/cloud/v2/universes/{universe}/data-stores/{data_store_id}/scopes/{scope_id}/entries", [path("STORE", "data_store_id")], page "maxPageSize", "pageToken"),
     route!(
         "data",
         "create",
@@ -338,7 +381,7 @@ static ROUTES: &[Route] = &[
         [
             path("STORE", "data_store_id"),
             query("KEY", "id"),
-            body("VALUE", "value")
+            typed("VALUE", "value")
         ]
     ),
     route!(
@@ -356,7 +399,7 @@ static ROUTES: &[Route] = &[
         [
             path("STORE", "data_store_id"),
             path("KEY", "entry_id"),
-            body("VALUE", "value")
+            typed("VALUE", "value")
         ]
     ),
     route!(
@@ -367,7 +410,7 @@ static ROUTES: &[Route] = &[
         [
             path("STORE", "data_store_id"),
             path("KEY", "entry_id"),
-            body("VALUE", "value")
+            typed("VALUE", "value")
         ],
         presets[q("allowMissing", "true")]
     ),
@@ -386,10 +429,10 @@ static ROUTES: &[Route] = &[
         [
             path("STORE", "data_store_id"),
             path("KEY", "entry_id"),
-            body("AMOUNT", "amount")
+            typed("AMOUNT", "amount")
         ]
     ),
-    route!("data", "revisions", "GET", "/cloud/v2/universes/{universe}/data-stores/{data_store_id}/scopes/{scope_id}/entries/{entry_id}:listRevisions", [path("STORE", "data_store_id"), path("KEY", "entry_id")], page "maxPageSize", "pageToken"),
+    route!(filter "revision_create_time >= 2026-01-01T00:00:00Z", "data", "revisions", "GET", "/cloud/v2/universes/{universe}/data-stores/{data_store_id}/scopes/{scope_id}/entries/{entry_id}:listRevisions", [path("STORE", "data_store_id"), path("KEY", "entry_id")], page "maxPageSize", "pageToken"),
     route!(
         "data",
         "undelete",
@@ -403,7 +446,7 @@ static ROUTES: &[Route] = &[
         "POST",
         "/cloud/v2/universes/{universe}/data-stores:snapshot"
     ),
-    route!("ordered", "list", "GET", "/cloud/v2/universes/{universe}/ordered-data-stores/{ordered_data_store_id}/scopes/{scope_id}/entries", [path("STORE", "ordered_data_store_id")], page "maxPageSize", "pageToken"),
+    route!(filter "entry >= 10 && entry <= 30", "ordered", "list", "GET", "/cloud/v2/universes/{universe}/ordered-data-stores/{ordered_data_store_id}/scopes/{scope_id}/entries", [path("STORE", "ordered_data_store_id")], page "maxPageSize", "pageToken"),
     route!(
         "ordered",
         "create",
@@ -412,7 +455,7 @@ static ROUTES: &[Route] = &[
         [
             path("STORE", "ordered_data_store_id"),
             query("KEY", "id"),
-            body("VALUE", "value")
+            typed("VALUE", "value")
         ]
     ),
     route!(
@@ -433,7 +476,7 @@ static ROUTES: &[Route] = &[
         [
             path("STORE", "ordered_data_store_id"),
             path("KEY", "entry_id"),
-            body("VALUE", "value")
+            typed("VALUE", "value")
         ]
     ),
     route!(
@@ -444,7 +487,7 @@ static ROUTES: &[Route] = &[
         [
             path("STORE", "ordered_data_store_id"),
             path("KEY", "entry_id"),
-            body("VALUE", "value")
+            typed("VALUE", "value")
         ],
         presets[q("allowMissing", "true")]
     ),
@@ -466,7 +509,7 @@ static ROUTES: &[Route] = &[
         [
             path("STORE", "ordered_data_store_id"),
             path("KEY", "entry_id"),
-            body("AMOUNT", "amount")
+            typed("AMOUNT", "amount")
         ]
     ),
     route!(
@@ -481,7 +524,7 @@ static ROUTES: &[Route] = &[
         "queue-add",
         "POST",
         "/cloud/v2/universes/{universe}/memory-store/queues/{queue_id}/items",
-        [path("QUEUE", "queue_id"), body("VALUE", "data")]
+        [path("QUEUE", "queue_id"), typed("VALUE", "data")]
     ),
     route!("memory", "queue-read", "GET", "/cloud/v2/universes/{universe}/memory-store/queues/{queue_id}/items:read", [path("QUEUE", "queue_id")], limit "count"),
     route!(
@@ -491,7 +534,7 @@ static ROUTES: &[Route] = &[
         "/cloud/v2/universes/{universe}/memory-store/queues/{queue_id}/items:discard",
         [path("QUEUE", "queue_id"), body("READ_ID", "readId")]
     ),
-    route!("memory", "sorted-list", "GET", "/cloud/v2/universes/{universe}/memory-store/sorted-maps/{sorted_map_id}/items", [path("MAP", "sorted_map_id")], page "maxPageSize", "pageToken"),
+    route!(filter r#"id > "key-001" && id < "key-100""#, "memory", "sorted-list", "GET", "/cloud/v2/universes/{universe}/memory-store/sorted-maps/{sorted_map_id}/items", [path("MAP", "sorted_map_id")], page "maxPageSize", "pageToken"),
     route!(
         "memory",
         "sorted-create",
@@ -500,7 +543,7 @@ static ROUTES: &[Route] = &[
         [
             path("MAP", "sorted_map_id"),
             query("KEY", "id"),
-            body("VALUE", "value")
+            typed("VALUE", "value")
         ]
     ),
     route!(
@@ -518,7 +561,7 @@ static ROUTES: &[Route] = &[
         [
             path("MAP", "sorted_map_id"),
             path("KEY", "item_id"),
-            body("VALUE", "value")
+            typed("VALUE", "value")
         ]
     ),
     route!(
@@ -529,7 +572,7 @@ static ROUTES: &[Route] = &[
         [
             path("MAP", "sorted_map_id"),
             path("KEY", "item_id"),
-            body("VALUE", "value")
+            typed("VALUE", "value")
         ],
         presets[q("allowMissing", "true")]
     ),
@@ -591,6 +634,7 @@ static ROUTES: &[Route] = &[
         "/legacy-develop/v1/universes/multiget/permissions",
         [query("UNIVERSES", "ids")]
     ),
+    route!("place", "list", "GET", "https://develop.roblox.com/v1/universes/{universe}/places", page "limit", "cursor"),
     route!(
         "place",
         "get",
@@ -687,7 +731,7 @@ static ROUTES: &[Route] = &[
         [path_body("USER", "user_restriction_id", "user", "users/")],
         presets[b("gameJoinRestriction.active", "false")]
     ),
-    route!("restriction", "logs", "GET", "/cloud/v2/universes/{universe}/user-restrictions:listLogs", page "maxPageSize", "pageToken"),
+    route!(filter "user == 'users/1' && place == 'places/2'", "restriction", "logs", "GET", "/cloud/v2/universes/{universe}/user-restrictions:listLogs", [filter("[USER]", "user == 'users/{}'")], page "maxPageSize", "pageToken"),
     route!("restriction", "place-list", "GET", "/cloud/v2/universes/{universe}/places/{place}/user-restrictions", page "maxPageSize", "pageToken"),
     route!(
         "restriction",
@@ -876,6 +920,14 @@ static ROUTES: &[Route] = &[
         "/v1/users/outfit-3d",
         [query("OUTFIT", "outfitId")]
     ),
+    route!("badge", "list", "GET", "https://badges.roblox.com/v1/universes/{universe}/badges", page "limit", "cursor"),
+    route!(
+        "badge",
+        "get",
+        "GET",
+        "https://badges.roblox.com/v1/badges/{badgeId}",
+        [path("BADGE", "badgeId")]
+    ),
     route!(
         "badge",
         "create",
@@ -903,7 +955,7 @@ static ROUTES: &[Route] = &[
         "list",
         "GET",
         "/creator-configs-public-api/v1/experimentation/universes/{universe}/experiments",
-        limit "maxPageSize"
+        page "maxPageSize", "skip"
     ),
     route!(
         "experiment",
@@ -1276,8 +1328,9 @@ static ROUTES: &[Route] = &[
         "/cloud/v2/users/{user_id}/operations/{operation_id}",
         [path("USER", "user_id"), path("OPERATION", "operation_id")]
     ),
-    route!("user", "inventory", "GET", "/cloud/v2/users/{user_id}/inventory-items", [path("USER", "user_id")], page "maxPageSize", "pageToken"),
+    route!(filter "inventoryItemAssetTypes=HAT,CLASSIC_PANTS;gamePasses=true", "user", "inventory", "GET", "/cloud/v2/users/{user_id}/inventory-items", [path("USER", "user_id")], page "maxPageSize", "pageToken"),
     route!(
+        filter "quotaType == RateLimitUpload && assetType == Audio",
         "user",
         "asset-quotas",
         "GET",
@@ -1302,7 +1355,7 @@ static ROUTES: &[Route] = &[
         "/cloud/v2/groups/{group_id}",
         [path("GROUP", "group_id")]
     ),
-    route!("group", "join-requests", "GET", "/cloud/v2/groups/{group_id}/join-requests", [path("GROUP", "group_id")], page "maxPageSize", "pageToken"),
+    route!(filter "user == 'users/156'", "group", "join-requests", "GET", "/cloud/v2/groups/{group_id}/join-requests", [path("GROUP", "group_id")], page "maxPageSize", "pageToken"),
     route!(
         "group",
         "join-accept",
@@ -1323,7 +1376,7 @@ static ROUTES: &[Route] = &[
             path("REQUEST", "join_request_id")
         ]
     ),
-    route!("group", "members", "GET", "/cloud/v2/groups/{group_id}/memberships", [path("GROUP", "group_id")], page "maxPageSize", "pageToken"),
+    route!(filter "user == 'users/156'", "group", "members", "GET", "/cloud/v2/groups/{group_id}/memberships", [path("GROUP", "group_id")], page "maxPageSize", "pageToken"),
     route!(
         "group",
         "member-update",
@@ -1364,9 +1417,9 @@ static ROUTES: &[Route] = &[
         "/cloud/v2/groups/{group_id}/roles/{role_id}",
         [path("GROUP", "group_id"), path("ROLE", "role_id")]
     ),
-    route!("group", "forum-categories", "GET", "/cloud/v2/groups/{group_id}/forum-categories", [path("GROUP", "group_id")], page "maxPageSize", "pageToken"),
-    route!("group", "forum-posts", "GET", "/cloud/v2/groups/{group_id}/forum-categories/{forum_category_id}/posts", [path("GROUP", "group_id"), path("CATEGORY", "forum_category_id")], page "maxPageSize", "pageToken"),
-    route!("group", "forum-comments", "GET", "/cloud/v2/groups/{group_id}/forum-categories/{forum_category_id}/posts/{post_id}/comments", [path("GROUP", "group_id"), path("CATEGORY", "forum_category_id"), path("POST", "post_id")], page "maxPageSize", "pageToken"),
+    route!(filter "archived==true", "group", "forum-categories", "GET", "/cloud/v2/groups/{group_id}/forum-categories", [path("GROUP", "group_id")], page "maxPageSize", "pageToken"),
+    route!(filter "pinned==true", "group", "forum-posts", "GET", "/cloud/v2/groups/{group_id}/forum-categories/{forum_category_id}/posts", [path("GROUP", "group_id"), path("CATEGORY", "forum_category_id")], page "maxPageSize", "pageToken"),
+    route!(filter "repliesToCommentId==COMMENT", "group", "forum-comments", "GET", "/cloud/v2/groups/{group_id}/forum-categories/{forum_category_id}/posts/{post_id}/comments", [path("GROUP", "group_id"), path("CATEGORY", "forum_category_id"), path("POST", "post_id")], page "maxPageSize", "pageToken"),
     route!(
         "group",
         "can-manage",
@@ -1741,7 +1794,7 @@ static ROUTES: &[Route] = &[
         "/legacy-game-internationalization/v1/game-thumbnails/games/{universe}/language-codes/{language}/alt-text",
         [
             path("LANGUAGE", "language"),
-            body("THUMBNAIL", "thumbnailId"),
+            typed("THUMBNAIL", "thumbnailId"),
             body("TEXT", "altText")
         ]
     ),
@@ -1929,7 +1982,7 @@ static ROUTES: &[Route] = &[
         [path_body("ASSET", "assetId", "assetId", "")],
         multipart "request"
     ),
-    route!("asset", "versions", "GET", "/assets/v1/assets/{assetId}/versions", [path("ASSET", "assetId")], page "maxPageSize", "pageToken"),
+    route!(pages 50, filter "published == true", "asset", "versions", "GET", "/assets/v1/assets/{assetId}/versions", [path("ASSET", "assetId")], page "maxPageSize", "pageToken"),
     route!(
         "asset",
         "version",
@@ -2059,6 +2112,30 @@ static ROUTES: &[Route] = &[
         [path("PASS", "gamePassId")],
         multipart
     ),
+    route!("product", "list", "GET", "/developer-products/v2/universes/{universe}/developer-products/creator", page "pageSize", "pageToken"),
+    route!(
+        "product",
+        "get",
+        "GET",
+        "/developer-products/v2/universes/{universe}/developer-products/{productId}/creator",
+        [path("PRODUCT", "productId")]
+    ),
+    route!(
+        "product",
+        "create",
+        "POST",
+        "/developer-products/v2/universes/{universe}/developer-products",
+        [form("NAME", "name")],
+        multipart
+    ),
+    route!(
+        "product",
+        "update",
+        "PATCH",
+        "/developer-products/v2/universes/{universe}/developer-products/{productId}",
+        [path("PRODUCT", "productId")],
+        multipart
+    ),
     route!(
         "config",
         "get",
@@ -2108,7 +2185,7 @@ static ROUTES: &[Route] = &[
         "/creator-configs-public-api/v1/configs/universes/{universe}/repositories/{repository}/publish",
         [path("REPOSITORY", "repository")]
     ),
-    route!("config", "revisions", "GET", "/creator-configs-public-api/v1/configs/universes/{universe}/repositories/{repository}/revisions", [path("REPOSITORY", "repository")], limit "MaxPageSize"),
+    route!("config", "revisions", "GET", "/creator-configs-public-api/v1/configs/universes/{universe}/repositories/{repository}/revisions", [path("REPOSITORY", "repository")], page "MaxPageSize", "Skip"),
     route!(
         "config",
         "restore",
@@ -2174,42 +2251,103 @@ static ROUTES: &[Route] = &[
         "GET",
         "/server-management/v1/universes/{universe}/places/{place}/game-servers:filter-options"
     ),
-    route!("server", "list", "GET", "/server-management/v1/universes/{universe}/places/{place}/versions/{version}/game-servers", [path("VERSION", "version")], page "MaxPageSize", "PageToken"),
-    route!("server", "logs", "GET", "/server-management/v1/universes/{universe}/places/{place}/versions/{version}/game-servers/{job}/logs", [path("VERSION", "version"), path("JOB", "job")], page "MaxPageSize", "PageToken"),
+    route!(filter r#"occupancy >= 3 && serverRegion == "FRA""#, "server", "list", "GET", "/server-management/v1/universes/{universe}/places/{place}/versions/{version}/game-servers", [path("[VERSION]", "version")], page "MaxPageSize", "PageToken"),
+    route!(filter r#"search == "DataStore" && severity == 3"#, "server", "logs", "GET", "/server-management/v1/universes/{universe}/places/{place}/versions/{version}/game-servers/{job}/logs", [path("VERSION", "version"), path("JOB", "job")], page "MaxPageSize", "PageToken"),
 ];
 
-/// Actions that combine several requests; `servers.rs` runs them.
-static COMPOSITES: &[(&str, &str, &str)] = &[
+const METRIC_SHAPES: &[&str] = &["--compact", "--nonzero", "--summary", "--group-by day|hour"];
+
+/// What Renium adds to an action, or does in several requests: the category,
+/// the usage, what it is and the options it has besides those of its request.
+static COMPOSITES: &[(&str, &str, &str, &[&str])] = &[
     (
         "server",
         "logs VERSION [JOB...]",
         "group duplicate logs across up to 128 jobs, --active for active jobs only",
+        &["--grep TEXT", "--severity LEVEL", "--active"],
     ),
     (
         "universe",
         "migrate PLACE_ID...",
         "--preview for the forecast, --wait for a bounded watch after restarting outdated servers",
+        &[
+            "--preview",
+            "--wait",
+            "--wait-timeout SECONDS",
+            "--output PATH",
+        ],
     ),
     (
         "data",
         "get STORE KEY...",
         "use key{00..15}, --select FIELD, --sum FIELD and --group-by 1,2",
+        &[
+            "--select FIELD",
+            "--sum FIELD",
+            "--group-by POSITION",
+            "--raw",
+        ],
+    ),
+    (
+        "analytics",
+        "metrics",
+        "--wait for the values, --compact, --nonzero, --summary and --group-by day to shape them",
+        METRIC_SHAPES,
+    ),
+    (
+        "analytics",
+        "metrics-operation OPERATION",
+        "the same options for the values of a query that ran on",
+        METRIC_SHAPES,
     ),
     (
         "server",
-        "list",
-        "active servers and players of the 10 newest versions that have servers, by version; --pages N per version (default 10)",
+        "list [VERSION]",
+        "without VERSION the running servers and players of every version, by version",
+        &["--active"],
     ),
     (
         "server",
         "find JOB",
-        "the server with this job ID and its version, from the same versions",
+        "the server with this job ID and its version, running or ended",
+        &["--active", "--output PATH"],
+    ),
+    (
+        "product",
+        "create NAME",
+        "--price, --description, --image, --for-sale, --regional-pricing and --managed-pricing set its fields",
+        &[
+            "--description TEXT",
+            "--price ROBUX",
+            "--image PATH",
+            "--for-sale",
+            "--regional-pricing",
+            "--managed-pricing",
+        ],
+    ),
+    (
+        "product",
+        "update PRODUCT",
+        "the same options, --name and --store-page change its fields",
+        &[
+            "--name NAME",
+            "--description TEXT",
+            "--price ROBUX",
+            "--image PATH",
+            "--for-sale",
+            "--regional-pricing",
+            "--managed-pricing",
+            "--store-page",
+        ],
     ),
 ];
 
 static ALIASES: &[(&str, &str, &str)] = &[
     ("universe", "restart-servers", "restart"),
     ("server", "restart-servers", "restart"),
+    ("data", "list", "stores"),
+    ("data", "keys", "entries"),
+    ("place", "versions", "history"),
 ];
 
 const UNIVERSE_NAMES: &[&str] = &[
@@ -2235,7 +2373,53 @@ const DESTRUCTIVE_WORDS: &[&str] = &[
 
 impl Route {
     fn paged(&self) -> bool {
-        self.limit.is_some() && self.cursor.is_some()
+        self.cursor.is_some()
+    }
+
+    /// Whether the answer can be an operation that is still running.
+    fn runs_on(&self) -> bool {
+        self.action.ends_with("operation")
+            || self.action.starts_with("instance-")
+            || matches!(
+                (self.category, self.action),
+                ("analytics", "dimensions" | "metrics")
+                    | ("asset", "create" | "update")
+                    | ("avatar", "thumbnail")
+                    | ("ai", "speech")
+                    | ("memory", "flush")
+                    | ("luau", "run" | "run-version" | "task")
+            )
+    }
+
+    /// The options that mean something to this operation.
+    fn options(&self) -> Vec<&'static str> {
+        let writes = self.method != "GET";
+        let json = matches!(
+            self.body_mode,
+            BodyMode::Json(_) | BodyMode::Multipart(Some(_))
+        );
+        let multipart = matches!(self.body_mode, BodyMode::Multipart(_));
+        let sends = !matches!(self.body_mode, BodyMode::None);
+        [
+            (self.paged() || self.limit.is_some(), "--limit N"),
+            (self.paged(), "--all"),
+            (self.paged(), "--pages N"),
+            (self.paged(), "--cursor TOKEN"),
+            (self.filter.is_some(), "--filter EXPRESSION"),
+            (self.path.contains("{scope_id}"), "--scope NAME"),
+            (writes && json, "--field NAME=VALUE"),
+            (writes && multipart, "--form NAME=VALUE"),
+            (writes && multipart, "--file NAME=PATH"),
+            (writes && sends, "--content-type MIME"),
+            (writes, "--if-match ETAG"),
+            (self.runs_on(), "--wait"),
+            (self.runs_on(), "--wait-timeout SECONDS"),
+            (true, "--query NAME=VALUE"),
+            (true, "--output PATH"),
+        ]
+        .into_iter()
+        .filter_map(|(has, option)| has.then_some(option))
+        .collect()
     }
 
     fn destructive(&self) -> bool {
@@ -2282,6 +2466,13 @@ impl<'a> Access<'a> {
     }
 
     pub(super) fn send(&self, request: Value) -> Result<Value> {
+        let public = request["path"]
+            .as_str()
+            .is_some_and(|path| path.starts_with("https://"));
+        if public {
+            return execute_authorized(self.identity, &CloudAuth::Anonymous, request)
+                .map_err(cloud_error);
+        }
         let auth = match self.auth.get() {
             Some(auth) => auth,
             None => {
@@ -2321,40 +2512,119 @@ fn category_actions(category: &str) -> impl Iterator<Item = &'static str> + '_ {
         .chain(
             COMPOSITES
                 .iter()
-                .filter(move |(name, _, _)| *name == category)
-                .filter_map(|(_, usage, _)| usage.split_whitespace().next()),
+                .filter(move |composite| composite.0 == category)
+                .filter_map(|composite| composite.1.split_whitespace().next()),
         )
 }
 
-/// The canonical action for what was typed: kebab-cased, aliases resolved,
-/// `show` read as `get`, and no action meaning `get` when it takes no values.
+/// The action a name stands for in a category.
+fn named(category: &str, name: &str) -> Option<&'static str> {
+    let name = kebab(name);
+    let alias = ALIASES
+        .iter()
+        .find(|(of, alias, _)| *of == category && *alias == name);
+    let name = match (alias, name.as_str()) {
+        (Some((_, _, target)), _) => target,
+        (None, "show") => "get",
+        (None, name) => name,
+    };
+    category_actions(category).find(|candidate| *candidate == name)
+}
+
+/// What a category does without an action: the read that needs no values.
+fn default_action(category: &str) -> Option<&'static str> {
+    ["get", "list"].into_iter().find_map(|name| {
+        let action = named(category, name)?;
+        let route = find_route(category, action).ok()?;
+        let needs = |operand: &Operand| !operand.optional();
+        (!route.operands.iter().any(needs)).then_some(action)
+    })
+}
+
+/// How an operation is written and the options it takes, for an action as it
+/// was typed.
+pub(super) fn operation(category: &str, action: &str) -> Option<(String, Vec<&'static str>)> {
+    let action = named(category, action)?;
+    let route = find_route(category, action).ok();
+    let composite = COMPOSITES
+        .iter()
+        .find(|row| row.0 == category && row.1.split_whitespace().next() == Some(action));
+    let usage = match (route, composite) {
+        (Some(route), None) => route.usage(),
+        (_, composite) => composite?.1.to_string(),
+    };
+    let mut options = composite.map_or(&[][..], |row| row.3).to_vec();
+    options.extend(route.into_iter().flat_map(Route::options));
+    Some((format!("rbx oc {category} {usage}"), options))
+}
+
+/// Refuses an option the operation has no use for, which would otherwise pass
+/// for one that was followed.
+pub(super) fn check_options(
+    category: &str,
+    action: &str,
+    args: &RouteArgs,
+    more: &[(&str, bool)],
+) -> Result<()> {
+    let shape = &args.analysis;
+    let given = [
+        ("--limit", args.limit.is_some()),
+        ("--all", args.all),
+        ("--pages", args.pages.is_some()),
+        ("--cursor", args.cursor.is_some()),
+        ("--filter", args.filter.is_some()),
+        ("--scope", args.scope.is_some()),
+        ("--field", !args.field.is_empty()),
+        ("--form", !args.form.is_empty()),
+        ("--file", !args.file.is_empty()),
+        ("--content-type", args.content_type.is_some()),
+        ("--if-match", args.if_match.is_some()),
+        ("--wait", args.wait),
+        ("--query", !args.query.is_empty()),
+        ("--output", args.output.is_some()),
+        ("--select", !shape.select.is_empty()),
+        ("--sum", !shape.sum.is_empty()),
+        ("--group-by", !shape.group_by.is_empty()),
+        ("--raw", shape.raw),
+        ("--compact", shape.compact),
+        ("--nonzero", shape.nonzero),
+        ("--summary", shape.summary),
+        ("--preview", shape.preview),
+    ];
+    let (usage, options) = operation(category, action).context("Unknown Open Cloud operation")?;
+    let has = |name: &str| {
+        options
+            .iter()
+            .any(|option| option.split(' ').next() == Some(name))
+    };
+    let mut given = given.iter().chain(more).filter(|(_, given)| *given);
+    match given.find(|(name, _)| !has(name)) {
+        Some((name, _)) => bail!("{}", no_option(&usage, name, &options)),
+        None => Ok(()),
+    }
+}
+
+pub(super) fn no_option(usage: &str, name: &str, options: &[&str]) -> String {
+    format!("`{usage}` has no {name}; it takes {}", options.join(", "))
+}
+
+/// The canonical action for what was typed, or the category's own when none
+/// was.
 pub(super) fn resolve_action(category: &str, action: Option<&str>) -> Result<&'static str> {
     if category_actions(category).next().is_none() {
         bail!("Unknown Open Cloud category '{category}'");
     }
-    let Some(action) = action else {
-        return ROUTES
-            .iter()
-            .find(|route| {
-                route.category == category && route.action == "get" && route.operands.is_empty()
-            })
-            .map(|route| route.action)
-            .with_context(|| {
-                format!(
-                    "rbx oc {category} needs an ACTION: {}; `rbx oc {category} --help` shows each with its method and path",
-                    category_actions(category).collect::<Vec<_>>().join(", ")
-                )
-            });
-    };
-    let name = kebab(action);
-    let name = ALIASES
-        .iter()
-        .find(|(alias_category, alias, _)| *alias_category == category && *alias == name)
-        .map_or(name.as_str(), |(_, _, target)| target);
-    let name = if name == "show" { "get" } else { name };
-    category_actions(category)
-        .find(|candidate| *candidate == name)
-        .with_context(|| available_error(category, action))
+    match action {
+        Some(action) => {
+            named(category, action).with_context(|| available_error(category, action))
+        }
+        None => default_action(category).with_context(|| {
+            format!(
+                "rbx oc {category} needs an ACTION: {}; `rbx oc {category} --help` shows each with its method and path",
+                category_actions(category).collect::<Vec<_>>().join(", ")
+            )
+        }),
+    }
 }
 
 fn find_route(category: &str, action: &str) -> Result<&'static Route> {
@@ -2397,10 +2667,13 @@ pub(super) fn category_help(category: &str) -> String {
             if route.destructive() {
                 description.push_str("  (destructive)");
             }
+            if let Some(example) = route.filter {
+                let _ = write!(description, "  ({})", filter_option(example));
+            }
             (route.usage(), description)
         })
         .collect::<Vec<_>>();
-    for (_, usage, summary) in COMPOSITES.iter().filter(|(name, _, _)| *name == category) {
+    for (_, usage, summary, _) in COMPOSITES.iter().filter(|row| row.0 == category) {
         let action = usage.split_whitespace().next().unwrap_or(usage);
         let at = rows
             .iter()
@@ -2433,12 +2706,12 @@ pub(super) fn category_help(category: &str) -> String {
     }
     if routes.iter().any(|route| route.paged()) {
         text.push_str(
-            "Paged actions: -l N returns N items in total (100 per request), --all follows every page, --pages N stops after N; \"more\": true means another page exists.\n",
+            "Paged actions: -l N returns N items in total (100 per request), --all follows every page, --pages N stops after N, --cursor TOKEN goes on from the token of a list; \"more\": true means the list goes on.\n",
         );
     }
     if category == "config" {
         text.push_str(
-            "\nCommon REPOSITORY values: UniverseConfig (the experience's Config table).\n",
+            "\nREPOSITORY is InExperienceConfig (the experience's configs), DataStoresConfig, ExtendedServicesConfig, LeaderboardsConfig, ExperienceUserConfig, JourneysConfig, AntiCheatConfig, DataCaptureConfig or RecommendationServicesConfig.\n",
         );
     }
     if category == "place" {
@@ -2446,14 +2719,16 @@ pub(super) fn category_help(category: &str) -> String {
             "\nPublishing validates the exact file bytes before upload (also for versionType=Saved). Before uploading, verify EditableImage, EditableMesh, PartOperation/UnionOperation, SurfaceAppearance and BaseWrap subclasses are unchanged from the destination. If changed or unverified, use Studio publishing: rbx publish. Renium does not perform that comparison or reject these types merely for being present. Local checks do not prove engine loading or player joins. For a local dry run, use rbx publish --open-cloud --file FILE --universe ID --place-id ID --dry-run. See RENIUM/publishing.md.\n",
         );
     }
-    let mut aliases = vec!["camelCase names work too".to_string()];
     if routes
         .iter()
-        .any(|route| route.action == "get" && route.operands.is_empty())
+        .any(|route| route.operands.iter().any(Operand::user))
     {
-        aliases.insert(0, "no action or show = get".to_string());
-    } else if routes.iter().any(|route| route.action == "get") {
-        aliases.insert(0, "show = get".to_string());
+        text.push_str("USER is an ID or a username.\n");
+    }
+    let mut aliases = Vec::new();
+    aliases.extend(default_action(category).map(|action| format!("no action = {action}")));
+    if named(category, "get").is_some() {
+        aliases.push("show = get".to_string());
     }
     aliases.extend(
         ALIASES
@@ -2461,8 +2736,15 @@ pub(super) fn category_help(category: &str) -> String {
             .filter(|(name, _, _)| *name == category)
             .map(|(_, alias, target)| format!("{alias} = {target}")),
     );
+    aliases.push("camelCase names work too".to_string());
     let _ = writeln!(text, "Aliases: {}.", aliases.join(", "));
     text
+}
+
+/// A filter as it is typed, in the quotes that keep its own.
+fn filter_option(example: &str) -> String {
+    let quote = if example.contains('\'') { '"' } else { '\'' };
+    format!("--filter {quote}{example}{quote}")
 }
 
 fn placeholders(path: &str) -> impl Iterator<Item = &str> {
@@ -2491,15 +2773,7 @@ pub(super) fn run(
     {
         return analysis::bulk(access, args);
     }
-    if options.preview {
-        bail!("For a migration preview run `rbx oc universe migrate PLACE_ID --preview`")
-    }
     let shapes = options.compact || options.nonzero || options.summary || options.reduce();
-    if shapes && category != "analytics" {
-        bail!(
-            "--select, --sum, --group-by and --raw shape `rbx oc data get`; --compact, --nonzero, --summary and --group-by shape `rbx oc analytics metrics`; rbx oc {category} {action} prints its answer as it is"
-        )
-    }
     let shape_metrics = category == "analytics" && shapes;
     if shape_metrics
         && (!options
@@ -2522,7 +2796,20 @@ pub(super) fn run(
     } else {
         None
     };
+    for (operand, value) in route.operands.iter().zip(&mut args.values) {
+        if operand.user() {
+            *value = user_id(access, value)?;
+        }
+    }
     let values = args.values.clone();
+    let filtered = route.filter.filter(|_| args.filter.is_some());
+    let explained = |error: anyhow::Error| match filtered {
+        Some(example) if error.to_string().contains("HTTP 400") => {
+            let example = filter_option(example);
+            anyhow::anyhow!("{error:#}. This list takes filters like {example}")
+        }
+        _ => error,
+    };
     let plan = Plan::new(args.limit, args.pages, args.all);
     let wait = args.wait;
     let wait_timeout = args.wait_timeout;
@@ -2536,16 +2823,19 @@ pub(super) fn run(
     let publishes = route.category == "place"
         && route.action == "publish"
         && request["query"]["versionType"] != "Saved";
-    let (mut body, more) = match (route.limit, route.cursor) {
-        (Some(size), Some(token)) => {
-            let pages = Pager { size, token, plan }.collect(
-                request,
-                |request| Ok(access.send(request.clone())?["body"].take()),
-                |_| false,
-            )?;
+    let (mut body, more) = match route.cursor {
+        Some(token) => {
+            let pager = Pager {
+                size: route.limit,
+                token,
+                page: route.page,
+                plan,
+            };
+            let fetch = |request: &Value| Ok(access.send(request.clone())?["body"].take());
+            let pages = pager.collect(request, fetch).map_err(explained)?;
             (pages.body, pages.more)
         }
-        _ => (access.send(request)?["body"].take(), false),
+        None => (access.send(request)?["body"].take(), false),
     };
     if body.is_null() || body.as_object().is_some_and(Map::is_empty) {
         body = completed(route, access.identity, &values);
@@ -2780,23 +3070,9 @@ fn build_request(category: &str, identity: CloudIdentity, args: RouteArgs) -> Re
             _ => {}
         }
     }
-    if args.values.len() != route.operands.len() {
-        let usage = route
-            .operands
-            .iter()
-            .map(|operand| operand.label)
-            .collect::<Vec<_>>()
-            .join(" ");
-        bail!(
-            "Expected: rbx oc {} {}{}",
-            route.category,
-            route.action,
-            if usage.is_empty() {
-                String::new()
-            } else {
-                format!(" {usage}")
-            }
-        );
+    let needed = route.operands.iter().filter(|operand| !operand.optional());
+    if !(needed.count()..=route.operands.len()).contains(&args.values.len()) {
+        bail!("Expected: rbx oc {category} {}", route.usage());
     }
 
     let mut parts = RequestParts {
@@ -2804,6 +3080,7 @@ fn build_request(category: &str, identity: CloudIdentity, args: RouteArgs) -> Re
         query: assignments(&args.query)?,
         body: Map::new(),
         root_body: None,
+        filter: args.filter,
         form: assignments(&args.form)?,
         files: Map::new(),
         raw_file: None,
@@ -2812,11 +3089,11 @@ fn build_request(category: &str, identity: CloudIdentity, args: RouteArgs) -> Re
     for preset in route.presets {
         match preset.target {
             Target::Query(name) if parts.query.contains_key(name) => {}
-            target => assign_target(target, parse_value(preset.value), &mut parts)?,
+            target => assign_target(target, preset.value, &mut parts)?,
         }
     }
-    for (operand, value) in route.operands.iter().zip(args.values) {
-        assign_target(operand.target, parse_value(&value), &mut parts)?;
+    for (operand, value) in route.operands.iter().zip(&args.values) {
+        assign_target(operand.target, value, &mut parts)?;
     }
     for field in &args.field {
         if parts.root_body.is_some() {
@@ -2851,24 +3128,11 @@ fn build_request(category: &str, identity: CloudIdentity, args: RouteArgs) -> Re
             );
             route.path.to_string()
         }
-    } else if args.scope.is_some() {
-        bail!("--scope isn't valid for this operation");
     } else {
         route.path.to_string()
     };
-    if let Some(limit) = args.limit {
-        let name = route
-            .limit
-            .context("--limit isn't valid for this operation")?;
-        let size = if route.paged() {
-            limit.min(PAGE_SIZE)
-        } else {
-            limit
-        };
-        parts.query.insert(name.to_string(), json!(size));
-    }
-    if (args.all || args.pages.is_some()) && !route.paged() {
-        bail!("--all and --pages work with paged operations only");
+    if let (Some(limit), Some(name), None) = (args.limit, route.limit, route.cursor) {
+        parts.query.insert(name.to_string(), json!(limit));
     }
     let filled = |name: &str| {
         parts.path.contains_key(name)
@@ -2883,13 +3147,10 @@ fn build_request(category: &str, identity: CloudIdentity, args: RouteArgs) -> Re
             placeholder_hint(name)
         );
     }
-    if let Some(cursor) = args.cursor {
-        let name = route
-            .cursor
-            .context("--cursor isn't valid for this operation")?;
+    if let (Some(cursor), Some(name)) = (args.cursor, route.cursor) {
         parts.query.insert(name.to_string(), Value::String(cursor));
     }
-    if let Some(filter) = args.filter {
+    if let Some(filter) = parts.filter {
         parts.query.insert(
             if route.category == "server" {
                 "Filter"
@@ -2902,70 +3163,25 @@ fn build_request(category: &str, identity: CloudIdentity, args: RouteArgs) -> Re
     }
     merge_assignments(&mut parts.files, &args.file)?;
     absolutize_files(&mut parts.files)?;
-    let raw_file = parts
-        .raw_file
-        .map(|value| checked_file(&value, "raw file"))
-        .transpose()?;
-    let sends_json = matches!(route.method, "POST" | "PUT" | "PATCH")
-        && parts.form.is_empty()
-        && parts.files.is_empty()
-        && raw_file.is_none();
+    let raw_file = parts.raw_file.map(|path| checked_file(&path)).transpose()?;
     let (body, json_parts, content_type) = match route.body_mode {
-        BodyMode::None => {
-            if parts.root_body.is_some()
-                || !parts.body.is_empty()
-                || !parts.form.is_empty()
-                || !parts.files.is_empty()
-                || raw_file.is_some()
-            {
-                bail!("This operation doesn't accept a body");
-            }
-            (None, Map::new(), None)
-        }
-        BodyMode::Json(content_type) => {
-            if !parts.body.is_empty() && (!parts.form.is_empty() || !parts.files.is_empty()) {
-                bail!("Use either --field or multipart --form/--file values, not both");
-            }
-            (
-                if let Some(root_body) = parts.root_body {
-                    Some(root_body)
-                } else if sends_json || !parts.body.is_empty() {
-                    Some(Value::Object(parts.body))
-                } else {
-                    None
-                },
-                Map::new(),
-                content_type,
-            )
-        }
+        BodyMode::None => (None, Map::new(), None),
+        BodyMode::Json(content_type) => (
+            if let Some(root_body) = parts.root_body {
+                Some(root_body)
+            } else if matches!(route.method, "POST" | "PUT" | "PATCH") || !parts.body.is_empty() {
+                Some(Value::Object(parts.body))
+            } else {
+                None
+            },
+            Map::new(),
+            content_type,
+        ),
         BodyMode::Multipart(part) => {
-            if parts.root_body.is_some() {
-                bail!("Multipart operations require named fields");
-            }
-            if raw_file.is_some() {
-                bail!("This operation requires multipart files, not a raw file");
-            }
-            let mut json_parts = Map::new();
-            if let Some(part) = part {
-                json_parts.insert(part.to_string(), Value::Object(parts.body));
-            } else if !parts.body.is_empty() {
-                bail!("This operation uses --form and --file, not --field");
-            }
-            (None, json_parts, None)
+            let part = part.map(|part| (part.to_string(), Value::Object(parts.body)));
+            (None, part.into_iter().collect(), None)
         }
-        BodyMode::Raw(content_type) => {
-            if raw_file.is_none() {
-                bail!("This operation requires a file");
-            }
-            if parts.root_body.is_some()
-                || !parts.body.is_empty()
-                || !parts.form.is_empty()
-                || !parts.files.is_empty()
-            {
-                bail!("Raw uploads cannot include JSON or multipart fields");
-            }
-            (None, Map::new(), Some(content_type))
-        }
+        BodyMode::Raw(content_type) => (None, Map::new(), Some(content_type)),
     };
     // Place uploads derive the default MIME type from the validated file bytes.
     let content_type = if route.category == "place" && route.action == "publish" {
@@ -3029,94 +3245,82 @@ fn available_error(category: &str, action: &str) -> String {
     )
 }
 
-fn assign_target(target: Target, value: Value, parts: &mut RequestParts) -> Result<()> {
+fn assign_target(target: Target, value: &str, parts: &mut RequestParts) -> Result<()> {
+    let text = || Value::String(value.to_string());
     match target {
         Target::Path(name) => {
-            parts.path.insert(name.to_string(), scalar_string(value));
+            parts.path.insert(name.to_string(), text());
         }
         Target::Query(name) => {
+            let value = match parse_value(value) {
+                list @ Value::Array(_) => list,
+                _ => text(),
+            };
             parts.query.insert(name.to_string(), value);
         }
-        Target::Body(name) => insert_nested(&mut parts.body, name, value)?,
+        Target::Filter(words) => {
+            let words = words.replace("{}", value);
+            parts.filter = Some(match parts.filter.take() {
+                Some(filter) => format!("{words} && {filter}"),
+                None => words,
+            });
+        }
+        Target::Body(name) => insert_nested(&mut parts.body, name, text())?,
+        Target::TypedBody(name) => insert_nested(&mut parts.body, name, parse_value(value))?,
         Target::BodyList(name) => {
-            let value = scalar_string(value);
-            let values = value
-                .as_str()
-                .expect("scalar_string returns a string")
-                .split(',')
-                .filter(|value| !value.is_empty())
-                .map(|value| Value::String(value.to_string()))
-                .collect();
-            insert_nested(&mut parts.body, name, Value::Array(values))?;
+            let values = value.split(',').filter(|value| !value.is_empty());
+            insert_nested(&mut parts.body, name, values.collect())?;
         }
-        Target::RootBody => {
-            if parts.root_body.replace(value).is_some() {
-                bail!("Only one root body value is allowed");
-            }
-        }
+        Target::RootBody => parts.root_body = Some(parse_value(value)),
         Target::Form(name) => {
-            parts.form.insert(name.to_string(), value);
+            parts.form.insert(name.to_string(), text());
         }
         Target::File(name) => {
-            parts.files.insert(name.to_string(), value);
+            parts.files.insert(name.to_string(), text());
         }
-        Target::RawFile => {
-            if parts.raw_file.replace(value).is_some() {
-                bail!("Only one raw file is allowed");
-            }
-        }
+        Target::RawFile => parts.raw_file = Some(value.to_string()),
         Target::PathBody {
             parameter,
             field,
             prefix,
         } => {
-            let value = scalar_string(value);
-            let text = value.as_str().expect("scalar_string returns a string");
-            parts.path.insert(parameter.to_string(), value.clone());
-            insert_nested(
-                &mut parts.body,
-                field,
-                Value::String(format!("{prefix}{text}")),
-            )?;
+            parts.path.insert(parameter.to_string(), text());
+            insert_nested(&mut parts.body, field, json!(format!("{prefix}{value}")))?;
         }
         Target::AssetVersion {
             asset_parameter,
             field,
         } => {
-            let asset = parts
-                .path
-                .get(asset_parameter)
-                .and_then(Value::as_str)
-                .with_context(|| format!("{asset_parameter} must be supplied first"))?;
-            let version = scalar_string(value);
-            let version = version.as_str().context("asset version must be a scalar")?;
-            parts.form.insert(
-                field.to_string(),
-                Value::String(format!("assets/{asset}/versions/{version}")),
-            );
+            let asset = parts.path[asset_parameter].as_str().unwrap_or_default();
+            let version = json!(format!("assets/{asset}/versions/{value}"));
+            parts.form.insert(field.to_string(), version);
         }
     }
     Ok(())
 }
 
-fn checked_file(value: &Value, label: &str) -> Result<String> {
-    let path = value
-        .as_str()
-        .with_context(|| format!("{label} must be a path"))?;
+/// The ID of the user a value names, asked for by username when it is not one.
+fn user_id(access: &Access, value: &str) -> Result<String> {
+    let name = value.strip_prefix("users/").unwrap_or(value);
+    if name.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Ok(name.to_string());
+    }
+    let found = access.send(json!({
+        "method": "POST",
+        "path": "https://users.roblox.com/v1/usernames/users",
+        "body": { "usernames": [name], "excludeBannedUsers": false },
+    }))?;
+    let id = found.pointer("/body/data/0/id").and_then(Value::as_u64);
+    id.map(|id| id.to_string())
+        .with_context(|| format!("No Roblox user is named {name}"))
+}
+
+fn checked_file(path: &str) -> Result<String> {
     let path = absolute_path(Path::new(path));
     if !path.is_file() {
         bail!("File does not exist: {}", path.display());
     }
     Ok(path.display().to_string())
-}
-
-fn scalar_string(value: Value) -> Value {
-    match value {
-        Value::String(value) => Value::String(value),
-        Value::Number(value) => Value::String(value.to_string()),
-        Value::Bool(value) => Value::String(value.to_string()),
-        value => Value::String(value.to_string()),
-    }
 }
 
 fn insert_nested(map: &mut Map<String, Value>, path: &str, value: Value) -> Result<()> {
@@ -3147,24 +3351,9 @@ mod tests {
 
     fn args(action: &str, values: &[&str]) -> RouteArgs {
         RouteArgs {
-            analysis: Default::default(),
-            content_type: None,
             action: Some(action.to_string()),
             values: values.iter().map(|value| (*value).to_string()).collect(),
-            query: Vec::new(),
-            field: Vec::new(),
-            form: Vec::new(),
-            file: Vec::new(),
-            scope: None,
-            limit: None,
-            cursor: None,
-            all: false,
-            pages: None,
-            filter: None,
-            if_match: None,
-            output: None,
-            wait: false,
-            wait_timeout: 120.0,
+            ..Default::default()
         }
     }
 
@@ -3274,7 +3463,7 @@ mod tests {
                 "method": "PATCH",
                 "path": "/cloud/v2/universes/{universe}/data-stores/{data_store_id}/entries/{entry_id}",
                 "pathParams": {"data_store_id":"Players", "entry_id":"42"},
-                "query": {"allowMissing":true},
+                "query": {"allowMissing":"true"},
                 "body": {"value":{"coins":7}},
                 "form": {}, "jsonParts": {}, "files": {}, "rawFile": null,
                 "contentType": null, "ifMatch": null, "outputFile": null
@@ -3305,28 +3494,32 @@ mod tests {
         assert_eq!(request["form"]["assetVersion"], "assets/99/versions/3");
 
         let mut search = args("search", &[]);
-        search.limit = Some(25);
         search.cursor = Some("next".to_string());
         let request = build_request("asset", identity, search).unwrap();
-        assert_eq!(
-            request["query"],
-            json!({"maxPageSize":25,"pageToken":"next"})
-        );
+        assert_eq!(request["query"], json!({"pageToken":"next"}));
 
         let mut servers = args("list", &["7"]);
-        servers.limit = Some(10);
         servers.cursor = Some("page".to_string());
         servers.filter = Some("State=Running".to_string());
         let request = build_request("server", identity, servers).unwrap();
         assert_eq!(
             request["query"],
-            json!({"MaxPageSize":10,"PageToken":"page","Filter":"State=Running"})
+            json!({"PageToken":"page","Filter":"State=Running"})
         );
 
-        let mut revisions = args("revisions", &["flags"]);
-        revisions.limit = Some(20);
-        let request = build_request("config", identity, revisions).unwrap();
-        assert_eq!(request["query"], json!({"MaxPageSize":20}));
+        let mut logs = args("logs", &["42"]);
+        logs.filter = Some("place == 'places/7'".to_string());
+        let request = build_request("restriction", identity, logs).unwrap();
+        assert_eq!(
+            request["query"],
+            json!({"filter":"user == 'users/42' && place == 'places/7'"})
+        );
+        let request = build_request("restriction", identity, args("logs", &[])).unwrap();
+        assert_eq!(request["query"], json!({}));
+
+        let request =
+            build_request("universe", identity, args("message", &["1.50", "[1]"])).unwrap();
+        assert_eq!(request["body"], json!({"topic":"1.50", "message":"[1]"}));
 
         let mut queue = args("queue-read", &["jobs"]);
         queue.limit = Some(30);
@@ -3338,15 +3531,6 @@ mod tests {
         let request = build_request("badge", identity, badge).unwrap();
         assert_eq!(request["form"], json!({"name":"Example"}));
         assert_eq!(request["body"], Value::Null);
-
-        let mut badge = args("create", &[]);
-        badge.field = vec!["name=Example".to_string()];
-        assert!(
-            build_request("badge", identity, badge)
-                .unwrap_err()
-                .to_string()
-                .contains("--form and --file")
-        );
 
         let mut permissions = args("permissions", &[]);
         permissions.field = vec![
@@ -3405,6 +3589,86 @@ mod tests {
         )
         .unwrap();
         assert_eq!(request["body"], true);
+    }
+
+    #[test]
+    fn an_operation_takes_its_own_options_and_no_others() {
+        let with = |set: fn(&mut RouteArgs)| {
+            let mut args = RouteArgs::default();
+            set(&mut args);
+            args
+        };
+        let all = || with(|args| args.all = true);
+        let filter = || with(|args| args.filter = Some("x".into()));
+        let select = || with(|args| args.analysis.select.push("x".into()));
+        for (category, action, args, told) in [
+            (
+                "place",
+                "history",
+                filter(),
+                "`rbx oc place history` has no --filter; it takes --limit N, --all, --pages N, --cursor TOKEN, --query NAME=VALUE, --output PATH",
+            ),
+            ("restriction", "list", filter(), "has no --filter"),
+            ("restriction", "logs", filter(), ""),
+            ("restriction", "list", select(), "has no --select"),
+            ("data", "get", select(), ""),
+            (
+                "universe",
+                "message",
+                all(),
+                "`rbx oc universe message TOPIC MESSAGE` has no --all; it takes --field NAME=VALUE, ",
+            ),
+            (
+                "universe",
+                "migrate",
+                all(),
+                "has no --all; it takes --preview, ",
+            ),
+            (
+                "badge",
+                "create",
+                with(|args| args.field.push("name=x".into())),
+                "has no --field; it takes --form NAME=VALUE, --file NAME=PATH, ",
+            ),
+            (
+                "asset",
+                "get",
+                with(|args| args.wait = true),
+                "has no --wait",
+            ),
+            ("asset", "create", with(|args| args.wait = true), ""),
+            ("product", "list", all(), ""),
+            ("experiment", "list", all(), ""),
+            ("config", "revisions", all(), ""),
+            ("localization", "entries", all(), ""),
+        ] {
+            let error = check_options(category, action, &args, &[]).err();
+            let error = error.map(|error| error.to_string()).unwrap_or_default();
+            assert_eq!(
+                error.is_empty(),
+                told.is_empty(),
+                "{category} {action}: {error}"
+            );
+            assert!(error.contains(told), "{error}");
+        }
+    }
+
+    #[test]
+    fn a_category_without_an_action_reads_what_needs_no_values() {
+        for (category, typed, action) in [
+            ("place", None, "get"),
+            ("restriction", None, "list"),
+            ("server", None, "list"),
+            ("data", None, "stores"),
+            ("data", Some("list"), "stores"),
+            ("place", Some("versions"), "history"),
+            ("badge", Some("show"), "get"),
+            ("place", Some("instanceGet"), "instance-get"),
+        ] {
+            assert_eq!(resolve_action(category, typed).unwrap(), action);
+        }
+        let error = resolve_action("group", None).unwrap_err().to_string();
+        assert!(error.contains("needs an ACTION: get, "), "{error}");
     }
 
     #[test]

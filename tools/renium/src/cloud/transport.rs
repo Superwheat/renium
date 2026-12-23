@@ -523,9 +523,15 @@ fn execute_request(
             "cloud request {index} has unsupported method {method}"
         )));
     }
-    let path = expand_path(identity, &request.path, &request.path_params)
+    let (host, path) = split_host(request.path.trim());
+    // Only Open Cloud itself is sent the credential.
+    let auth = match host {
+        API_ROOT => auth,
+        _ => &CloudAuth::Anonymous,
+    };
+    let path = expand_path(identity, path, &request.path_params)
         .map_err(|message| bad_request(format!("cloud request {index}: {message}")))?;
-    let mut url = url::Url::parse(&format!("{API_ROOT}{path}")).map_err(|error| {
+    let mut url = url::Url::parse(&format!("{host}{path}")).map_err(|error| {
         bad_request(format!(
             "cloud request {index} has an invalid path: {error}"
         ))
@@ -795,7 +801,7 @@ pub(super) fn backoff(attempt: u32, retry_after: Option<&str>) -> Duration {
 pub(crate) fn placeholder_hint(name: &str) -> String {
     match name {
         "universe" | "universe_id" | "universeId" | "game" | "game_id" | "gameId" => {
-            "pass --universe ID or run inside a Renium experience".to_string()
+            "pass --universe ID (`rbx oc games` lists what the key reaches) or run inside a Renium experience".to_string()
         }
         "place" | "place_id" | "placeId" => {
             "pass --place-id ID or run inside a Renium project bound to a place".to_string()
@@ -1222,17 +1228,29 @@ fn read_response_bytes(response: ureq::Response, limit: u64) -> Result<Vec<u8>, 
     Ok(bytes)
 }
 
+/// The Roblox host an address names and the path on it; a path alone is Open
+/// Cloud's.
+fn split_host(address: &str) -> (&str, &str) {
+    const DOMAIN: &str = ".roblox.com";
+    let host = address.strip_prefix("https://").and_then(|rest| {
+        let name = rest.split('/').next()?.strip_suffix(DOMAIN)?;
+        let plain = name.bytes().all(|byte| byte.is_ascii_alphanumeric());
+        plain.then_some("https://".len() + name.len() + DOMAIN.len())
+    });
+    host.map_or((API_ROOT, address), |end| address.split_at(end))
+}
+
 fn expand_path(
     identity: CloudIdentity,
     template: &str,
     parameters: &Map<String, Value>,
 ) -> Result<String, String> {
-    let mut path = template.trim().to_string();
+    let mut path = template.to_string();
     if !path.starts_with('/') || path.starts_with("//") || path.contains('?') || path.contains('#')
     {
-        return Err(
-            "path must be an absolute API path without a host, query, or fragment".to_string(),
-        );
+        return Err(format!(
+            "{path} is not an API path; write it like /cloud/v2/universes/{{universe}} with the query as -q NAME=VALUE (Git Bash rewrites such a path unless MSYS_NO_PATHCONV=1 is set)"
+        ));
     }
     for (name, value) in parameters {
         let value = scalar(value)
@@ -1449,6 +1467,31 @@ mod tests {
             err.0.m
         );
         assert_eq!(err.0.rt, 0, "invalid header must not be marked retryable");
+    }
+
+    #[test]
+    fn only_open_cloud_is_the_host_of_a_path_and_others_are_roblox() {
+        for (address, host, path) in [
+            ("/cloud/v2/x", API_ROOT, "/cloud/v2/x"),
+            ("https://apis.roblox.com/x", API_ROOT, "/x"),
+            (
+                "https://badges.roblox.com/v1/x",
+                "https://badges.roblox.com",
+                "/v1/x",
+            ),
+            (
+                "https://evil.com/.roblox.com/x",
+                API_ROOT,
+                "https://evil.com/.roblox.com/x",
+            ),
+            (
+                "https://evil.com#.roblox.com/x",
+                API_ROOT,
+                "https://evil.com#.roblox.com/x",
+            ),
+        ] {
+            assert_eq!(split_host(address), (host, path));
+        }
     }
 
     #[test]
