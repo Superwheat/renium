@@ -72,7 +72,7 @@ pub(super) const COMMAND_EXAMPLES: &[(&str, &str)] = &[
     ),
     (
         "docs",
-        "Examples:\n  rbx docs sync\n  rbx docs Humanoid\n  rbx docs Humanoid.MoveTo\n  rbx docs UpdateAsync\n  rbx docs data stores retry\n  rbx docs",
+        "Examples:\n  rbx docs sync\n  rbx docs Humanoid\n  rbx docs Humanoid.MoveTo\n  rbx docs UpdateAsync\n  rbx docs data stores retry\n  rbx docs undo a change\n  rbx docs",
     ),
     ("dm", "Examples:\n  rbx dm list"),
     ("so", "Examples:\n  rbx so Place.rbxl\n  rbx so 123:456"),
@@ -157,7 +157,7 @@ pub(super) const COMMAND_EXAMPLES: &[(&str, &str)] = &[
     ("ss", "Examples:\n  rbx ss DataStore UpdateAsync"),
     (
         "sg",
-        "Examples:\n  rbx sg \"DailyReward\"\n  rbx sg DailyReward --fn\n  rbx sg -E 'Fire(Server|AllClients)' --in DataHandler --not Admin",
+        "Examples:\n  rbx sg \"DailyReward\"\n  rbx sg DailyReward --fn\n  rbx sg -E 'Fire(Server|AllClients)' --in DataHandler --not Admin\n  rbx sg --requires DataHandler\n  rbx sg --unrequired --not Packages",
     ),
     (
         "sr",

@@ -16,6 +16,7 @@ use tungstenite::{Message, WebSocket, accept_hdr_with_config};
 use crate::app::timing::elapsed_ms;
 #[cfg(any(windows, target_os = "macos"))]
 use crate::app::update;
+use crate::automation::presence::WaitNote;
 #[cfg(any(windows, target_os = "macos"))]
 use crate::daemon::transport::local_tcp_ports_owned_by_pid;
 use crate::daemon::transport::normalize_loopback_host;
@@ -1507,6 +1508,7 @@ impl BridgeServer {
         limit: Option<Duration>,
     ) -> Result<Option<RuntimeGateGuard<'_>>> {
         let deadline = limit.map(|limit| Instant::now() + limit);
+        let mut note = WaitNote::new();
         loop {
             if let Some(lease) = lease {
                 lease.ensure_active()?;
@@ -1517,6 +1519,7 @@ impl BridgeServer {
             if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
                 return Ok(None);
             }
+            note.tell(|| self.busy_text(runtime_id));
             thread::sleep(Duration::from_millis(2));
         }
     }
@@ -1559,6 +1562,16 @@ impl BridgeServer {
             .map(|holder| (holder.operation, holder.since.elapsed()))
     }
 
+    fn busy_text(&self, runtime_id: &str) -> String {
+        match self.runtime_gate_holder(runtime_id) {
+            Some((operation, age)) => format!(
+                "Waiting for Studio, where `{operation}` has run for {} s",
+                age.as_secs()
+            ),
+            None => "Waiting for another request to Studio to end".to_string(),
+        }
+    }
+
     /// Every held runtime gate, longest held first.
     pub(crate) fn runtime_gate_holders(&self) -> Vec<(String, &'static str, Duration)> {
         let mut holders = self
@@ -1591,6 +1604,7 @@ impl BridgeServer {
         lease: Option<&BridgeRequestLease>,
     ) -> Result<(RuntimeGateGuard<'_>, RequestGateGuard<'_>)> {
         let mut claim = None;
+        let mut note = WaitNote::new();
         loop {
             if let Some(lease) = lease {
                 lease.ensure_active()?;
@@ -1606,6 +1620,7 @@ impl BridgeServer {
                 }
                 None => {}
             }
+            note.tell(|| self.busy_text(runtime_id));
             thread::sleep(Duration::from_millis(2));
         }
     }

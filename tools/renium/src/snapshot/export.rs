@@ -18,7 +18,7 @@ use crate::app::output::{compact_text_output, log_global, print_json_output};
 use crate::app::timing::{
     elapsed_ms, log_timing_ms, quiet_timings, set_quiet_timings, verbose_timing_logs,
 };
-use crate::automation::op;
+use crate::automation::{op, presence::OPENS_STUDIO};
 use crate::cli::PullArgs;
 use crate::daemon::daemon_control_request;
 use crate::editor::types::StoreWrite;
@@ -2687,6 +2687,7 @@ pub(crate) fn pull_from_studio(mut args: PullArgs) -> Result<()> {
         "bridgePorts": args.bridge.ports,
         "exportAllProperties": args.export_all_properties,
         "replaceLocal": args.replace_local,
+        OPENS_STUDIO: true,
     });
     let mut result = daemon_control_request(op::PULL, Some(&args.project_root), parameters, false)?;
     if compact_text_output() {

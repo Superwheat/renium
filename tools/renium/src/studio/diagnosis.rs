@@ -1,10 +1,11 @@
 use std::io::{Read, Seek, SeekFrom};
-use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::path::PathBuf;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 
 use crate::app::setup::{PLUGIN_ASSET_NAME, roblox_plugins_dir};
+use crate::automation::StudioReopenTarget;
 
 pub(crate) struct StudioProcess {
     pub(crate) pid: u32,
@@ -476,15 +477,6 @@ fn plugin_file() -> Option<(String, Option<u64>)> {
     Some((path.display().to_string(), modified))
 }
 
-fn bound_target(project_root: Option<&Path>) -> Option<String> {
-    let target = crate::automation::live::saved_studio_target_for_root(project_root?).ok()??;
-    match (target.game_id, target.place_id, target.file) {
-        (Some(game), Some(place), _) => Some(format!("published place {place} in game {game}")),
-        (_, _, Some(file)) => Some(file.display().to_string()),
-        _ => None,
-    }
-}
-
 /// How long a Studio process may take to open its place and connect the
 /// plugin before its silence counts as a problem.
 const STARTING_GRACE_SECONDS: u64 = 180;
@@ -497,7 +489,7 @@ struct Observation<'a> {
     earliest_start: Option<u64>,
     clients_connected: bool,
     open_places: &'a [String],
-    bound: Option<&'a str>,
+    closed: Option<&'a str>,
     open_failures: &'a [(u32, String)],
     startup_hangs: &'a [(u32, StartupHang)],
     signed_out: &'a [u32],
@@ -697,6 +689,18 @@ fn verdict_text(observation: &Observation<'_>) -> String {
 
 /// A Studio that is not running, or one that reported its own failure.
 fn failure_verdict(observation: &Observation<'_>) -> Option<String> {
+    if let Some(place) = observation.closed {
+        let others = match observation.open_places {
+            [] => String::new(),
+            open => format!(
+                " Studio has {} open; `--place NAME` picks one of those.",
+                open.join(", ")
+            ),
+        };
+        return Some(format!(
+            "{place} is not open in Studio; `rbx ro` opens it.{others}"
+        ));
+    }
     if !observation.studio_running {
         return Some(
             "Studio is not running; open the place with `rbx so FILE`, `rbx so [UNIVERSE_ID:]PLACE_ID`, or `rbx --place <ID> ro`. A saved place file needs no Studio: `rbx pi FILE` imports it into the files."
@@ -738,7 +742,6 @@ fn connection_verdict(observation: &Observation<'_>) -> String {
         earliest_start,
         clients_connected,
         open_places,
-        bound,
         starting,
         panel,
         ..
@@ -776,21 +779,25 @@ fn connection_verdict(observation: &Observation<'_>) -> String {
         .filter(|panel| panel.of_a_place)
         .map(|panel| format!(" {}", panel.text))
         .unwrap_or_default();
-    let unmatched = match bound {
-        Some(bound) => format!(
-            "Studio has {} open, but this project's Live Sync place is {bound}; `rbx ro` opens it (with a --place id or file, that place), `rbx ro PLACE_ID` or `rbx ro FILE` another, or run from its project.",
-            open_places.join(", ")
-        ),
-        None => format!(
-            "Studio has {} open, but no connected Studio matches this project; `rbx ro` reopens the project's place (`rbx ro --check` names it), or pass --place.",
-            open_places.join(", ")
-        ),
-    };
-    format!("{unmatched}{disconnected}")
+    format!(
+        "Studio has {} open, but no connected Studio matches this project; `rbx ro` reopens the project's place (`rbx ro --check` names it), or pass --place.{disconnected}",
+        open_places.join(", ")
+    )
 }
 
-pub(crate) fn diagnose(clients: &[Value], project_root: Option<&Path>) -> Value {
-    diagnose_pid(clients, project_root, None)
+/// What the running Studios are to the project whose place `target` names,
+/// where that is known: a Studio on another place neither counts as starting
+/// nor as one that may still connect.
+pub(crate) fn diagnose(clients: &[Value], target: Option<&StudioReopenTarget>) -> Value {
+    diagnose_pid(clients, None, target)
+}
+
+/// The place as a sentence names it: its file's name, or its id.
+fn place_name(target: &StudioReopenTarget) -> Option<String> {
+    match (&target.file, target.place_id) {
+        (Some(file), _) => Some(file.file_name()?.to_string_lossy().into_owned()),
+        (None, id) => id.map(|id| format!("Place {id}")),
+    }
 }
 
 fn last_progress(log: &str) -> Option<String> {
@@ -902,8 +909,8 @@ fn team_create_loss_supersedes_startup_and_is_cleared_on_reconnect() {
 
 pub(crate) fn diagnose_pid(
     clients: &[Value],
-    project_root: Option<&Path>,
     pid: Option<u32>,
+    target: Option<&StudioReopenTarget>,
 ) -> Value {
     let filtered;
     let clients = if let Some(pid) = pid {
@@ -923,7 +930,6 @@ pub(crate) fn diagnose_pid(
         .iter()
         .filter_map(|process| process.started_unix)
         .min();
-    let bound = bound_target(project_root);
     let open_places = clients
         .iter()
         .filter(|client| client["role"] == "edit")
@@ -933,33 +939,49 @@ pub(crate) fn diagnose_pid(
         .iter()
         .filter_map(|client| client["pid"].as_u64())
         .collect::<Vec<_>>();
-    let open_failures = processes
+    let (on_place, elsewhere) = target.map_or_else(Default::default, |target| {
+        crate::project::workflows::place_windows(target, clients)
+    });
+    // The Studios that may be the project's and have not connected.
+    let silent = processes
         .iter()
-        .filter(|process| !connected_pids.contains(&u64::from(process.pid)))
+        .filter(|process| {
+            !connected_pids.contains(&u64::from(process.pid)) && !elsewhere.contains(&process.pid)
+        })
+        .collect::<Vec<_>>();
+    let open_here = clients.iter().any(|client| {
+        client["role"] == "edit"
+            && (on_place.iter().any(|pid| client["pid"] == *pid)
+                || target.is_some_and(|target| {
+                    target.file.is_none() && json!(target.place_id) == client["placeId"]
+                }))
+    });
+    let closed = target
+        .filter(|_| silent.is_empty() && !open_here)
+        .and_then(place_name);
+    let open_failures = silent
+        .iter()
         .filter_map(|process| {
             studio_open_failure(process.pid, process.started_unix)
                 .map(|reason| (process.pid, reason))
         })
         .collect::<Vec<_>>();
-    let mut startup_hangs = processes
+    let mut startup_hangs = silent
         .iter()
-        .filter(|process| !connected_pids.contains(&u64::from(process.pid)))
         .filter_map(|process| {
             studio_startup_hang(process.pid, process.started_unix).map(|hang| (process.pid, hang))
         })
         .collect::<Vec<_>>();
-    let signed_out = processes
+    let signed_out = silent
         .iter()
-        .filter(|process| !connected_pids.contains(&u64::from(process.pid)))
         .filter(|process| studio_signed_out(process.pid, process.started_unix))
         .map(|process| process.pid)
         .collect::<Vec<_>>();
-    let mut unconnected = processes
-        .iter()
-        .filter(|process| !connected_pids.contains(&u64::from(process.pid)))
-        .filter(|process| !open_failures.iter().any(|(pid, _)| *pid == process.pid))
-        .filter(|process| !signed_out.contains(&process.pid))
-        .collect::<Vec<_>>();
+    let mut unconnected = silent;
+    unconnected.retain(|process| {
+        !open_failures.iter().any(|(pid, _)| *pid == process.pid)
+            && !signed_out.contains(&process.pid)
+    });
     let prompts = if unconnected.is_empty() && !processes.is_empty() {
         PermissionPrompts::default()
     } else {
@@ -1013,7 +1035,7 @@ pub(crate) fn diagnose_pid(
         earliest_start,
         clients_connected: !clients.is_empty(),
         open_places: &open_places,
-        bound: bound.as_deref(),
+        closed: closed.as_deref(),
         open_failures: &open_failures,
         startup_hangs: &startup_hangs,
         signed_out: &signed_out,
@@ -1022,7 +1044,9 @@ pub(crate) fn diagnose_pid(
         prompt_held: &prompt_held,
         panel: panel.as_ref(),
     });
-    let progress = if processes.is_empty() {
+    let progress = if closed.is_some() {
+        None
+    } else if processes.is_empty() {
         studio_progress(pid, None)
     } else if let [process] = unconnected.as_slice() {
         if let Some(title) = process.title.as_deref() {
@@ -1043,6 +1067,9 @@ pub(crate) fn diagnose_pid(
     json!({
         "lastProgress":progress,
         "panelBlock":panel.filter(|p| p.of_a_place).map(|p| p.text),
+        "closed": closed,
+        "openHere": open_here,
+        "elsewhere": elsewhere,
         "studioProcesses": processes.iter().map(|process| json!({
             "pid": process.pid,
             "startedUnix": process.started_unix,
@@ -1056,16 +1083,33 @@ pub(crate) fn diagnose_pid(
         "permissionPrompts": prompts.named,
         "heldByPrompt": prompt_held,
         "starting": starting.iter().map(|(pid, elapsed)| json!({"pid": pid, "elapsedSeconds": elapsed})).collect::<Vec<_>>(),
-        "boundTarget": bound,
         "verdict": verdict,
     })
 }
 
-pub(crate) fn verdict(clients: &[Value], project_root: Option<&Path>) -> String {
-    diagnose(clients, project_root)["verdict"]
-        .as_str()
-        .unwrap_or_default()
-        .to_string()
+/// The refusal of a request that found no Studio of its project after
+/// `waited`: the verdict alone where none runs or the place is not open.
+pub(crate) fn refusal(diagnosis: &Value, waited: Duration) -> String {
+    let verdict = diagnosis["verdict"].as_str().unwrap_or_default();
+    let none_runs = diagnosis["studioProcesses"]
+        .as_array()
+        .is_none_or(Vec::is_empty);
+    if none_runs || !diagnosis["closed"].is_null() {
+        return verdict.to_string();
+    }
+    format!(
+        "No Studio runtime connected to this project within {:.1}s. {verdict}",
+        waited.as_secs_f64()
+    )
+}
+
+/// What a request waits for while no Studio of its project is connected.
+pub(crate) fn awaited(diagnosis: &Value, seconds: f64) -> String {
+    let what = match diagnosis["starting"][0]["pid"].as_u64() {
+        Some(pid) => format!("Studio (pid {pid}), which is still starting,"),
+        None => "the project's Studio".to_string(),
+    };
+    format!("Waiting up to {seconds:.0} s for {what} to connect")
 }
 
 /// Whether a diagnosis reports a Studio at the Roblox sign-in dialog: waiting
@@ -1116,9 +1160,13 @@ pub(crate) fn is_starting(diagnosis: &Value) -> bool {
 /// at launch. A `status -w` keeps waiting for it (a
 /// daemon restart or a fresh launch connects its plugin a few seconds later).
 /// When every running Studio has its Edit session connected, nothing is left
-/// to wait for. A Play client does not cover its process: it can share the
-/// process of an Edit session that has not reconnected yet.
+/// to wait for, unless one shows the project's place and is not matched yet.
+/// A Play client does not cover its process: it can share the process of an
+/// Edit session that has not reconnected yet.
 pub(crate) fn may_still_connect(diagnosis: &Value, clients: &[Value]) -> bool {
+    if diagnosis["openHere"] == true {
+        return true;
+    }
     let non_empty = |key: &str| {
         diagnosis[key]
             .as_array()
@@ -1133,6 +1181,9 @@ pub(crate) fn may_still_connect(diagnosis: &Value, clients: &[Value]) -> bool {
                     .and_then(|pid| u32::try_from(pid).ok())
                     .is_some_and(|pid| is_held_by_prompt(diagnosis, pid));
                 !held
+                    && !diagnosis["elsewhere"]
+                        .as_array()
+                        .is_some_and(|elsewhere| elsewhere.contains(&process["pid"]))
                     && !clients.iter().any(|client| {
                         client["role"] == "edit"
                             && client["pid"].as_u64() == process["pid"].as_u64()
@@ -1175,7 +1226,7 @@ mod tests {
             earliest_start: None,
             clients_connected: false,
             open_places: &[],
-            bound: None,
+            closed: None,
             open_failures: &[],
             startup_hangs: &[],
             signed_out: &[4711],
@@ -1192,6 +1243,30 @@ mod tests {
             serde_json::json!({"signedOut": [4711], "studioProcesses": [{"pid": 4711}]});
         assert!(super::is_signed_out(&diagnosis));
         assert!(!super::may_still_connect(&diagnosis, &[]));
+
+        // A place no Studio has open is said before anything about others.
+        let closed = verdict_text(&Observation {
+            studio_running: true,
+            plugin: None,
+            earliest_start: None,
+            clients_connected: true,
+            open_places: &["Lobby".to_string()],
+            closed: Some("Obby.rbxl"),
+            open_failures: &[],
+            startup_hangs: &[],
+            signed_out: &[],
+            starting: &[],
+            prompts: &NO_PROMPTS,
+            prompt_held: &[],
+            panel: None,
+        });
+        let diagnosis = serde_json::json!({
+            "closed": "Obby.rbxl", "studioProcesses": [{"pid": 4711}], "verdict": closed,
+        });
+        assert_eq!(
+            super::refusal(&diagnosis, std::time::Duration::from_secs(1)),
+            "Obby.rbxl is not open in Studio; `rbx ro` opens it. Studio has Lobby open; `--place NAME` picks one of those."
+        );
     }
 
     #[test]
@@ -1211,7 +1286,7 @@ mod tests {
                 earliest_start: None,
                 clients_connected: connected,
                 open_places: if connected { &places } else { &[] },
-                bound: None,
+                closed: None,
                 open_failures: &[],
                 startup_hangs: &[],
                 signed_out: &[],

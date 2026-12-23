@@ -36,6 +36,7 @@ pub(crate) fn wait_for_launched_studio(
     };
     let root = daemon_project_root(project);
     let started = Instant::now();
+    let mut note = super::presence::WaitNote::new();
     let wait = if wait_seconds.is_finite() {
         wait_seconds.clamp(STUDIO_CONNECT_WAIT.as_secs_f64(), 3600.0)
     } else {
@@ -63,7 +64,7 @@ pub(crate) fn wait_for_launched_studio(
             );
             return Ok(());
         }
-        let diagnosis = crate::studio::diagnosis::diagnose_pid(&clients, root, Some(pid));
+        let diagnosis = crate::studio::diagnosis::diagnose_pid(&clients, Some(pid), None);
         let verdict = diagnosis["verdict"].as_str().unwrap_or_default();
         let listed = |key: &str| {
             diagnosis[key]
@@ -98,6 +99,11 @@ pub(crate) fn wait_for_launched_studio(
         if Instant::now() >= deadline {
             bail!("Studio (pid {pid}) has not connected within {wait:.0}s. {verdict}");
         }
+        note.tell(|| {
+            format!(
+                "Waiting up to {wait:.0} s for Studio (pid {pid}) to open the place and connect"
+            )
+        });
         thread::sleep(delay);
         delay = (delay * 2).min(Duration::from_secs(1));
     }
@@ -1481,11 +1487,11 @@ pub(crate) fn image_upload(args: ImageUploadArgs, project: Option<&Path>) -> Res
             return app::output::print_json_output(&result, false);
         }
     }
+    let root = config::try_load_project(daemon_project_root(project), None)?
+        .map_or_else(std::env::current_dir, |loaded| Ok(loaded.root))?;
+    cloud::assets::check_images(&root, &args.images).map_err(cloud::command::cloud_error)?;
     let named_creator = args.user.is_some() || args.group.is_some() || args.batch.enabled();
     if named_creator && keyed {
-        let project = daemon_project_root(project);
-        let root = config::try_load_project(project, None)?
-            .map_or_else(std::env::current_dir, |loaded| Ok(loaded.root))?;
         let result =
             cloud::assets::upload(&root, &parameters, None).map_err(cloud::command::cloud_error)?;
         return app::output::print_json_output(&result, false);

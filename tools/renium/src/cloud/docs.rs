@@ -264,6 +264,10 @@ fn pages(library: &str) -> Vec<Page<'_>> {
 }
 
 impl<'a> Page<'a> {
+    fn address(&self) -> String {
+        format!("{SITE}{}", self.path)
+    }
+
     fn front(&self) -> std::str::Lines<'a> {
         self.body.split("---").nth(1).unwrap_or_default().lines()
     }
@@ -326,13 +330,13 @@ fn plain(text: &str) -> String {
     MARKUP.replace_all(text, "$1$2$3").into_owned()
 }
 
-fn capped(blocks: &[&str], limit: usize, page: Page) -> String {
+fn capped(blocks: &[&str], limit: usize, more: &str) -> String {
     let mut text = String::new();
     for block in blocks {
         let block = plain(block);
         if !text.is_empty() {
             if text.len() + block.len() > limit {
-                text.push_str(&format!("\n[more at {SITE}{}]", page.path));
+                text.push_str(&format!("\n[more at {more}]"));
                 break;
             }
             text.push('\n');
@@ -471,7 +475,7 @@ impl Member<'_> {
         let mut parts = vec![
             signature,
             facts.join(". "),
-            capped(&text[..described], TEXT_LIMIT, self.page),
+            capped(&text[..described], TEXT_LIMIT, &self.page.address()),
         ];
         parts.extend(
             text[described..]
@@ -543,7 +547,7 @@ fn overview(page: Page, index: &str) -> String {
         parts.push(heading.to_string());
         let members = members(page, &blocks[start..=start + text.len()]);
         if members.is_empty() {
-            parts.push(capped(text, OVERVIEW_LIMIT, page));
+            parts.push(capped(text, OVERVIEW_LIMIT, &page.address()));
         } else if members.len() > LISTED_MEMBERS {
             let names = members.iter().map(Member::name).collect::<Vec<_>>();
             parts.push(names.join(", "));
@@ -643,7 +647,10 @@ fn guide(topic: &str, spaced: bool, guides: &[Page]) -> Option<String> {
     let (&(best, _), others) = ranked.split_first()?;
     let &(page, start) = best;
     let text = below(&texts[page], start, level(texts[page][start]));
-    let mut parts = vec![title(best), capped(text, TEXT_LIMIT, guides[page])];
+    let mut parts = vec![
+        title(best),
+        capped(text, TEXT_LIMIT, &guides[page].address()),
+    ];
     if !others.is_empty() {
         parts.push("Other sections:".to_string());
     }
@@ -654,6 +661,42 @@ fn guide(topic: &str, spaced: bool, guides: &[Page]) -> Option<String> {
             .map(|(section, _)| format!("- {}", title(section))),
     );
     Some(parts.join("\n"))
+}
+
+/// The section of Renium's guides that says most about these command lines,
+/// one whose heading holds a word of the topic first: its heading and the
+/// lines that show one of them.
+pub(crate) fn section_on(topic: &str, lines: &[String], guides: &[(&str, &str)]) -> Option<String> {
+    let lines = lines.iter().map(|line| regex::escape(line));
+    let lines = lines.collect::<Vec<_>>().join("|");
+    let shown = Regex::new(&format!(r"(?:`|\brbx )(?:{lines})(?:\s|`|$)")).ok()?;
+    let mut best = ((false, 0), String::new());
+    for (file, text) in guides {
+        let blocks = blocks(text);
+        for (at, heading) in blocks.iter().enumerate() {
+            if level(heading) == 0 {
+                continue;
+            }
+            let own = blocks[at + 1..]
+                .iter()
+                .take_while(|block| level(block) == 0)
+                .flat_map(|block| block.lines())
+                .filter(|line| shown.is_match(line))
+                .collect::<Vec<_>>();
+            let named = heading.to_lowercase();
+            let named = topic
+                .split_whitespace()
+                .any(|word| word.len() > 3 && named.contains(word));
+            let times = own.iter().map(|line| shown.find_iter(line).count());
+            let rank = (named, times.sum::<usize>());
+            if rank.1 > 0 && rank > best.0 {
+                let guide = file.trim_end_matches(".md");
+                let text = capped(&own, OVERVIEW_LIMIT, &format!("rbx docs {guide}"));
+                best = (rank, format!("{heading}\n{text}"));
+            }
+        }
+    }
+    Some(best.1).filter(|text| !text.is_empty())
 }
 
 #[cfg(test)]

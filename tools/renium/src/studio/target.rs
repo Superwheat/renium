@@ -5,6 +5,7 @@ use anyhow::{Result, bail};
 use crate::app::context;
 use crate::project::config::try_resolve_project_path;
 use crate::project::experience::resolve_experience_place;
+use crate::automation::StudioReopenTarget;
 use crate::studio::bridge::BridgeInfoPayload;
 use crate::system::files::place_file_path;
 
@@ -110,6 +111,21 @@ fn named_place_file(selector: &str) -> Option<PathBuf> {
         return None;
     }
     Some(place_file_path(Path::new(selector.trim()))).filter(|file| file.is_file())
+}
+
+/// Whether the selector can mean the place a project would open. A name that
+/// fits neither that place nor one the project configures picks among the
+/// open places only.
+pub(crate) fn selects(selector: &str, target: &StudioReopenTarget, project: &Path) -> bool {
+    let file = target.file.as_ref();
+    let info = BridgeInfoPayload {
+        place_name: file.map_or_else(String::new, |file| file.display().to_string()),
+        game_id: target.game_id,
+        place_id: target.place_id,
+        ..Default::default()
+    };
+    place_matches(&info, &resolved_place_selector(selector))
+        || crate::project::experience::configures_place(project, selector)
 }
 
 pub(crate) fn place_matches(info: &BridgeInfoPayload, selector: &str) -> bool {

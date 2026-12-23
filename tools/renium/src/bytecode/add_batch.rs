@@ -38,6 +38,7 @@ use crate::editor::sync::is_lua_source_class;
 use crate::editor::types::EditorInstancePath;
 use crate::project::package_links::LinkEnforcement;
 use crate::rbx::model::canonicalize_settings_references_for_moves;
+use crate::roblox::services::without_game;
 use crate::settings::bytecode::property_edit::RetainedPropertyColumns;
 use crate::settings::bytecode::{
     SETTINGS_BINARY_VERSION, SettingsBytecode, SettingsBytecodeInstance, encode_settings_bytecode,
@@ -161,6 +162,9 @@ impl BatchOp {
             Some(Value::String(kind)) => kind,
             Some(other) => bail!("op must be a string, got {other}"),
         };
+        if let Some(Value::String(service)) = fields.get_mut("service") {
+            *service = without_game(service).to_string();
+        }
         let fields = Value::Object(fields);
         Ok(match kind.as_str() {
             "add" => Self::Add(serde_json::from_value(fields)?),
@@ -356,6 +360,11 @@ pub(crate) fn bytecode_add_batch(
                 ),
                 false,
             )?;
+            if summary["pushed"] == false {
+                verified = false;
+                summaries = summary.as_object().cloned().unwrap_or_default();
+                break;
+            }
             verified &= ["verified", "unchanged"]
                 .iter()
                 .any(|key| summary.get(*key) == Some(&Value::Bool(true)));
@@ -366,6 +375,7 @@ pub(crate) fn bytecode_add_batch(
         }
         result["verified"] = json!(verified);
     }
+    crate::automation::requires::note_broken(&mut result);
     print_json_output(&result, pretty)
 }
 

@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use walkdir::WalkDir;
 
+use crate::automation::StudioReopenTarget;
 use crate::automation::tools::{relative, script_files};
 use crate::cli::{ProjectSourceArgs, SyncWallyPackagesArgs};
 use crate::editor::sync::is_lua_source_class;
@@ -117,7 +118,7 @@ pub struct DoctorArgs {
 #[derive(Args)]
 pub struct DocsArgs {
     #[arg(
-        help = "Renium guide (sync, playtest, runtime, data, ...) or README heading; a Roblox class, member, enum or datatype (Humanoid.MoveTo); or words to find in Roblox's creator guides (data stores retry); none prints the README"
+        help = "Renium guide (sync, playtest, runtime, data, ...) or README heading; a Roblox class, member, enum or datatype (Humanoid.MoveTo); words for a job (undo a change, take a screenshot), or words to find in Roblox's creator guides (data stores retry; `roblox WORDS` for those alone); none prints the README"
     )]
     pub topic: Vec<String>,
     #[arg(
@@ -1304,9 +1305,21 @@ mod studio_place_tests {
                     .as_secs();
                 let line =
                     |place: i64| format!("RobloxStudioBeta.exe --placeId {place} --universeId 10");
-                vec![(3, line(555), Some(now)), (77, line(556), Some(now))]
+                let file = std::env::temp_dir().join("My Place.rbxl");
+                let by_file = format!("RobloxStudioBeta.exe \"{}\"", file.display());
+                vec![
+                    (3, line(555), Some(now)),
+                    (77, line(556), Some(now)),
+                    (78, by_file, Some(now)),
+                ]
             }));
             let starting = [555, 556].map(|place| running_published_studio(10, place));
+            let on_file = StudioReopenTarget {
+                file: Some(std::env::temp_dir().join("My Place.rbxl")),
+                game_id: None,
+                place_id: None,
+            };
+            assert_eq!(place_windows(&on_file, &[]), (vec![78], vec![3, 77]));
             TEST_EDIT_WINDOWS.set(None);
             assert_eq!(
                 starting,
@@ -1701,18 +1714,12 @@ fn remember_launched_place(project: Option<&Path>, result: &Value) {
 /// `so` reuses it instead of opening a second window on the same file.
 #[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn studio_pid_with_file_open(file: &Path) -> Option<u32> {
-    let target = fs::canonicalize(file).unwrap_or_else(|_| file.to_path_buf());
-    // The server and clients of a running test show the same file; only an
-    // Edit window has it open, and a reopen beside orphaned test windows must
-    // not wait for one of them to become the Edit session.
-    crate::studio::automation::test_processes::edit_window_pids(
-        &crate::studio::automation::test_processes::studio_process_table(),
-    )
-    .into_iter()
-    .find(|pid| {
-        crate::editor::review::local_place_path_for_pid(*pid)
-            .is_some_and(|open| fs::canonicalize(&open).unwrap_or(open) == target)
-    })
+    let target = StudioReopenTarget {
+        file: Some(file.to_path_buf()),
+        game_id: None,
+        place_id: None,
+    };
+    place_windows(&target, &[]).0.first().copied()
 }
 
 pub fn launch_published_studio(game_id: i64, place_id: i64) -> Result<Value> {
@@ -1741,7 +1748,7 @@ pub fn launch_published_studio(game_id: i64, place_id: i64) -> Result<Value> {
 }
 
 /// A Studio Edit window: its pid, its command line and, when that names a
-/// published place, its start in Unix seconds.
+/// place, its start in Unix seconds.
 #[cfg(any(windows, target_os = "macos"))]
 type EditWindow = (u32, String, Option<u64>);
 
@@ -1761,37 +1768,83 @@ thread_local! {
 #[cfg(any(windows, target_os = "macos"))]
 const STARTING_STUDIO_SECONDS: u64 = 120;
 
-/// The Studio Edit window still starting on this published place, found by
-/// the ids on its command line, so a second open reuses it as a file open
-/// reuses a window by its file. A window `clients` shows connected with
-/// another place, or none, has moved on and never counts.
+/// The place a Studio Edit window shows, or the one it is still starting on.
 #[cfg(any(windows, target_os = "macos"))]
-pub(crate) fn starting_published_studio(
-    game_id: i64,
-    place_id: i64,
+fn window_place((pid, line, started): &EditWindow) -> Option<StudioReopenTarget> {
+    if let Some(file) = crate::editor::review::local_place_path_for_pid(*pid) {
+        return Some(StudioReopenTarget {
+            file: Some(file),
+            game_id: None,
+            place_id: None,
+        });
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs());
+    started
+        .filter(|started| now.saturating_sub(*started) < STARTING_STUDIO_SECONDS)
+        .and_then(|_| launched_place(line))
+}
+
+/// The Studio Edit windows on the place `target` names, and those on another
+/// one. The server and clients of a running test count as neither, nor does a
+/// window that does not tell its place. A window `clients` shows connected
+/// with another published place has moved on from the one it started on.
+#[cfg(any(windows, target_os = "macos"))]
+pub(crate) fn place_windows(
+    target: &StudioReopenTarget,
     clients: &[Value],
-) -> Option<Value> {
+) -> (Vec<u32>, Vec<u32>) {
     #[cfg(test)]
     let windows = TEST_EDIT_WINDOWS
         .get()
         .map_or_else(edit_windows, |windows| windows());
     #[cfg(not(test))]
     let windows = edit_windows();
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |since| since.as_secs());
+    let canonical = |file: &Path| fs::canonicalize(file).unwrap_or_else(|_| file.to_path_buf());
+    let wanted = target.file.as_deref().map(canonical);
     let moved_on = |pid: u32| {
-        clients.iter().any(|client| {
-            client["role"] == "edit"
-                && client["pid"] == pid
-                && (client["gameId"] != game_id || client["placeId"] != place_id)
-        })
+        wanted.is_none()
+            && clients.iter().any(|client| {
+                client["role"] == "edit"
+                    && client["pid"] == pid
+                    && (json!(target.game_id) != client["gameId"]
+                        || json!(target.place_id) != client["placeId"])
+            })
     };
-    let (pid, ..) = windows.into_iter().find(|(pid, line, started)| {
-        launched_place(line) == Some((game_id, place_id))
-            && started.is_some_and(|started| now.saturating_sub(started) < STARTING_STUDIO_SECONDS)
-            && !moved_on(*pid)
-    })?;
+    let told = windows.iter().filter_map(|window| {
+        let place = window_place(window)?;
+        let same = place.file.as_deref().map(canonical) == wanted
+            && (place.game_id, place.place_id) == (target.game_id, target.place_id);
+        Some((window.0, same && !moved_on(window.0)))
+    });
+    let (on, elsewhere): (Vec<_>, Vec<_>) = told.partition(|(_, on)| *on);
+    let pids = |windows: Vec<(u32, bool)>| windows.into_iter().map(|(pid, _)| pid).collect();
+    (pids(on), pids(elsewhere))
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+pub(crate) fn place_windows(
+    _target: &StudioReopenTarget,
+    _clients: &[Value],
+) -> (Vec<u32>, Vec<u32>) {
+    (Vec::new(), Vec::new())
+}
+
+/// The Studio Edit window still starting on this published place, so a second
+/// open reuses it as a file open reuses a window by its file.
+#[cfg(any(windows, target_os = "macos"))]
+pub(crate) fn starting_published_studio(
+    game_id: i64,
+    place_id: i64,
+    clients: &[Value],
+) -> Option<Value> {
+    let target = StudioReopenTarget {
+        file: None,
+        game_id: Some(game_id),
+        place_id: Some(place_id),
+    };
+    let pid = *place_windows(&target, clients).0.first()?;
     Some(json!({
         "ok": true,
         "alreadyOpen": true,
@@ -1813,23 +1866,40 @@ fn edit_windows() -> Vec<EditWindow> {
         .collect()
 }
 
-/// The universe and place a Studio command line opens with `--universeId`
-/// and `--placeId`, as a published place is launched.
+/// The place a Studio command line opens: a place file, or the published
+/// place of `--universeId` and `--placeId`.
 #[cfg(any(windows, target_os = "macos"))]
-fn launched_place(command_line: &str) -> Option<(i64, i64)> {
+fn launched_place(command_line: &str) -> Option<StudioReopenTarget> {
+    let mut quoted = false;
     let mut tokens = command_line
-        .split_whitespace()
+        .split(|letter: char| {
+            quoted ^= letter == '"';
+            letter.is_whitespace() && !quoted
+        })
         .map(|token| token.trim_matches('"'));
-    let (mut game, mut place) = (None, None);
+    let (mut file, mut game_id, mut place_id) = (None, None, None);
     while let Some(token) = tokens.next() {
         let slot = match token.trim_start_matches('-').to_ascii_lowercase().as_str() {
-            "universeid" => &mut game,
-            "placeid" => &mut place,
+            "universeid" => &mut game_id,
+            "placeid" => &mut place_id,
+            name if name.ends_with(".rbxl") || name.ends_with(".rbxlx") => {
+                file = Some(PathBuf::from(token)).filter(|path| path.is_absolute());
+                continue;
+            }
             _ => continue,
         };
         *slot = tokens.next().and_then(|id| id.parse::<i64>().ok());
     }
-    game.zip(place)
+    if file.is_some() {
+        (game_id, place_id) = (None, None);
+    } else {
+        game_id.zip(place_id)?;
+    }
+    Some(StudioReopenTarget {
+        file,
+        game_id,
+        place_id,
+    })
 }
 
 pub fn launch_exact_studio(
@@ -3302,6 +3372,13 @@ fn docs_topic(topic: &str, roblox: impl FnOnce(&str) -> Result<String>) -> Resul
     {
         return Ok((*contents).to_string());
     }
+    if let Some(topic) = topic.strip_prefix("roblox ") {
+        return roblox(topic);
+    }
+    let (commands, whole) = docs_for_job(topic);
+    if whole {
+        return Ok(commands);
+    }
     let lines = CLI_DOCS.lines().collect::<Vec<_>>();
     let roblox_class =
         rbx_reflection_database::get().is_ok_and(|database| database.classes.contains_key(topic));
@@ -3312,7 +3389,10 @@ fn docs_topic(topic: &str, roblox: impl FnOnce(&str) -> Result<String>) -> Resul
         })
         .filter(|_| !roblox_class)
     else {
-        return roblox(topic);
+        return match roblox(topic) {
+            Err(_) if !commands.is_empty() => Ok(commands),
+            found => Ok(commands + &found?),
+        };
     };
     let level = lines[start].chars().take_while(|ch| *ch == '#').count();
     let end = lines
@@ -3324,7 +3404,32 @@ fn docs_topic(topic: &str, roblox: impl FnOnce(&str) -> Result<String>) -> Resul
             next_level > 0 && next_level <= level
         })
         .map_or(lines.len(), |(index, _)| index);
-    Ok(lines[start..end].join("\n") + "\n")
+    Ok(commands + &lines[start..end].join("\n") + "\n")
+}
+
+/// The commands for the job `topic` names, a line each, and whether that and
+/// the part of the guides on them is the whole answer.
+fn docs_for_job(topic: &str) -> (String, bool) {
+    let root = crate::cli::commands();
+    let (lines, whole) = crate::cli::jobs::asked(&root, topic);
+    if lines.is_empty() {
+        return (String::new(), false);
+    }
+    let mut told = lines
+        .iter()
+        .map(|line| format!("rbx {line}: {}\n", crate::cli::jobs::about(&root, line)))
+        .collect::<String>();
+    told.push('\n');
+    if whole {
+        let guides = EMBEDDED_AGENT_GUIDES;
+        if let Some(section) = crate::cloud::docs::section_on(topic, &lines, guides) {
+            told.push_str(&format!("{section}\n\n"));
+        }
+        told.push_str(&format!(
+            "Roblox's own pages on this: rbx docs roblox {topic}\n"
+        ));
+    }
+    (told, whole)
 }
 
 fn html_escape(text: &str) -> String {
@@ -3917,8 +4022,24 @@ mod tests {
         let docs = |topic| docs_topic(topic, |topic| Ok(format!("Roblox: {topic}"))).unwrap();
         assert!(docs("").starts_with("# Renium CLI"));
         assert!(docs("sync").starts_with("# Sync"));
-        assert!(docs("live sync").starts_with("## Live Sync"));
-        assert!(docs("undo").starts_with("## Live Sync, manual sync, and undo"));
+        for (topic, command, section) in [
+            ("live sync", "rbx lon: ", "## Live Sync"),
+            ("undo", "rbx rev: ", "## File-backed undo"),
+            ("how do I undo a change", "rbx rev: ", "## File-backed undo"),
+            ("close studio", "rbx sx: ", "rbx docs roblox close studio"),
+            ("logs", "rbx co: ", "rbx docs "),
+            ("sc", "rbx sc: ", "## Capture"),
+            // Roblox has pages on these too.
+            ("wait", "rbx wait: ", "Roblox: wait"),
+            ("mouse", "rbx inp: ", "Roblox: mouse"),
+        ] {
+            let text = docs(topic);
+            assert!(
+                text.starts_with(command) && text.contains(section),
+                "{topic}: {text}"
+            );
+        }
+        assert_eq!(docs("roblox undo"), "Roblox: undo");
         for topic in ["Model", "Focus", "Humanoid.MoveTo", "data stores retry"] {
             assert_eq!(docs(topic), format!("Roblox: {topic}"));
         }

@@ -469,10 +469,10 @@ def no_matching_studio(ctx: Context):
             time.sleep(3)
         verdict = str(status.pointer("/diagnosis/verdict") or "")
         ctx.expect(status.get("clients") in (None, []), f"no clients: {status.json}")
-        ctx.expect("B.rbxl" in verdict and "no connected Studio matches this project" in verdict, f"verdict: {verdict}")
+        closed = f"{ctx.place} is not open in Studio; `rbx ro` opens it"
+        ctx.expect("B.rbxl" in verdict and closed in verdict, f"verdict: {verdict}")
         console = ctx.rbx("co", "-w", "3", ok=False, timeout=150)
-        ctx.expect_in("No Studio runtime connected to this project within", console.error, "co without a match")
-        ctx.expect_in("no connected Studio matches this project", console.error, "co carries the verdict")
+        ctx.expect_in(closed, console.error, "co without a match")
         _luau_opens_the_place(ctx)
     finally:
         _close_sibling(ctx, other, env)
@@ -486,15 +486,13 @@ def _luau_opens_the_place(ctx: Context):
 
 
 def no_studio_answers(ctx: Context):
-    """LIFE-019: with no Studio, so on a missing file, status and co each say what to do, and l opens the place. The "Studio is not running"
-    verdict needs H8 (no Studio on the host); while other Studios run, the row checks the verdict for that state."""
+    """LIFE-019: with no Studio, so on a missing file, status and co each say what to do, and l opens the place."""
     ctx.close_studio()
     missing = ctx.rbx("so", "Missing.rbxl", ok=False, timeout=60)
     ctx.expect_in("does not exist", missing.error, "so missing file")
     status = ctx.rbx("status", ok=None, timeout=60)
-    others = status.pointer("/diagnosis/studioProcesses") or []
-    expected = "rbx so FILE" if not others else "no connected Studio matches this project"
-    ctx.expect_in(expected, str(status.pointer("/diagnosis/verdict")), f"status verdict ({len(others)} other Studio processes)")
+    expected = f"{ctx.place} is not open in Studio; `rbx ro` opens it"
+    ctx.expect_in(expected, str(status.pointer("/diagnosis/verdict")), "status verdict")
     console = ctx.rbx("co", "-w", "2", ok=False, timeout=60)
     ctx.expect_in(expected, console.error, "co without Studio")
     _luau_opens_the_place(ctx)

@@ -27,7 +27,7 @@ use crate::cli::{
     RemoveInstanceCommandArgs, RenameInstanceArgs,
 };
 use crate::editor::paths::{build_editor_instance_paths_for_indices, infer_source_script};
-use crate::editor::sync::push_editor_changes;
+use crate::editor::sync::push_editor_changes_result;
 use crate::editor::types::EditorInstancePath;
 use crate::project::config;
 use crate::project::layout::configured_project_layout;
@@ -619,6 +619,7 @@ fn move_between_stores(
         let (source, parent) = live.unzip();
         push_move(&mut result, source, parent.as_ref())?;
     }
+    crate::automation::requires::note_broken(&mut result);
     crate::app::output::print_json_output(&result, false)
 }
 
@@ -651,7 +652,9 @@ fn move_within_store(args: BytecodeSetPropertyArgs, push: bool) -> Result<()> {
         }
         result["settingsFile"] = json!(settings_file);
         push_move(&mut result, previous_path, None)?;
-        if let Some(moved) = move_state {
+        if let Some(moved) = move_state
+            && result["push"]["pushed"] != false
+        {
             result["reparented"] = json!(if moved.is_some() {
                 "moved"
             } else {
@@ -659,6 +662,7 @@ fn move_within_store(args: BytecodeSetPropertyArgs, push: bool) -> Result<()> {
             });
         }
     }
+    crate::automation::requires::note_broken(&mut result);
     crate::app::output::print_json_output(&result, false)
 }
 
@@ -746,6 +750,7 @@ fn reparent_live(instance: &EditorInstancePath, parent: &EditorInstancePath) -> 
     let status = crate::bytecode::edit::change_in_studio(&reparent_luau(instance, parent))?;
     match status.as_str() {
         Some("unchanged" | "moved") => Ok(status),
+        _ if status["pushed"] == false => Ok(status),
         _ => bail!("Studio reported {status}"),
     }
 }
@@ -1047,8 +1052,7 @@ fn unlink_package_in_studio(
     ) {
         Ok(result) => result,
         Err(error) => {
-            let text = format!("{error:#}");
-            if text.contains("No Studio runtime") || text.contains("no_studio") {
+            if crate::automation::script_edit::no_studio(&error) {
                 return Ok(None);
             }
             return Err(error);
@@ -1227,7 +1231,7 @@ pub(crate) fn import_path_command(
         }
     }
     if args.push && !changed_paths.is_empty() {
-        push_editor_changes(PushEditorChangesArgs {
+        let pushed = push_editor_changes_result(PushEditorChangesArgs {
             slow_import: args.slow_import,
             changed_paths,
             yes: true,
@@ -1238,7 +1242,9 @@ pub(crate) fn import_path_command(
                 },
                 BridgeConnectionArgs::local(8.0),
             )
-        })?;
+        });
+        let pushed = crate::bytecode::edit::unless_closed(pushed)?;
+        crate::app::output::print_json_result(&pushed, false)?;
     }
     print_json_output(&result, false)
 }

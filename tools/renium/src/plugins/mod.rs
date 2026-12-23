@@ -322,7 +322,7 @@ fn read(args: Vec<OsString>) -> Result<(PathBuf, Registration, Manifest, clap::A
         .context("Missing plugin command")?;
     let home = plugin_home()?;
     if !registration_path(&home, name)?.try_exists()? {
-        return Err(crate::cli::unknown_command_error(&[name.to_string()]));
+        return Err(crate::cli::jobs::unknown(&[name.to_string()]));
     }
     let (registration, manifest) = installed(&home, name)?;
     let (matches, _) = crate::cli::respell::parse(&mut manifest::command(&manifest), args)?;

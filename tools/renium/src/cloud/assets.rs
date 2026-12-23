@@ -422,9 +422,13 @@ fn load_image(root: &Path, source: &str) -> Result<(Vec<u8>, String), Failure> {
     }
     let path = resolve_image_path(root, source);
     let file = fs::File::open(&path).map_err(|error| {
+        let path = path.display();
         failure(
             "bad_req",
-            format!("Failed to open {}: {error}", path.display()),
+            match error.kind() {
+                std::io::ErrorKind::NotFound => format!("{path} not found"),
+                _ => format!("Failed to open {path}: {error}"),
+            },
             false,
             "image-upload",
         )
@@ -436,6 +440,31 @@ fn load_image(root: &Path, source: &str) -> Result<(Vec<u8>, String), Failure> {
         "image-upload",
     )?;
     Ok((bytes, path.display().to_string()))
+}
+
+fn typed_image(
+    root: &Path,
+    source: &str,
+) -> Result<(Vec<u8>, &'static str, &'static str), Failure> {
+    let (bytes, label) = load_image(root, source)?;
+    let (mime, extension) = image_type(&bytes, &label).ok_or_else(|| {
+        failure(
+            "bad_req",
+            format!("{label} is not a supported PNG, JPEG, BMP, or TGA image"),
+            false,
+            "image-upload",
+        )
+    })?;
+    Ok((bytes, mime, extension))
+}
+
+/// Refuses an image file that is missing or of another type, before an upload
+/// looks for its Studio or its credential.
+pub(crate) fn check_images(root: &Path, images: &[String]) -> Result<(), Failure> {
+    images
+        .iter()
+        .filter(|source| !is_web(source))
+        .try_for_each(|source| typed_image(root, source).map(drop))
 }
 
 fn multipart_body(metadata: &Value, name: &str, mime: &str, bytes: &[u8]) -> (String, Vec<u8>) {
@@ -740,6 +769,7 @@ pub(crate) fn upload(
             "image-upload",
         ));
     }
+    check_images(root, &request.images)?;
     let (creator, creator_name) = if let Some(group_id) = request.group_id.filter(|id| *id > 0) {
         (
             json!({ "groupId": group_id.to_string() }),
@@ -755,25 +785,10 @@ pub(crate) fn upload(
             format!("user {user_id}"),
         )
     };
-    let typed = |source: &str| -> Result<(Vec<u8>, &'static str, &'static str), Failure> {
-        let (bytes, label) = load_image(root, source)?;
-        let (mime, extension) = image_type(&bytes, &label).ok_or_else(|| {
-            failure(
-                "bad_req",
-                format!("{label} is not a supported PNG, JPEG, BMP, or TGA image"),
-                false,
-                "image-upload",
-            )
-        })?;
-        Ok((bytes, mime, extension))
-    };
-    for source in request.images.iter().filter(|source| !is_web(source)) {
-        typed(source)?;
-    }
     let route = UploadRoute::choose(&request, bridge)?;
     let refused = |refusal| route.refusal(refusal, &creator_name);
     upload_images_with(&request.images, |index, source| {
-        let (bytes, mime, extension) = typed(source)?;
+        let (bytes, mime, extension) = typed_image(root, source)?;
         let display_name = request
             .name
             .as_deref()

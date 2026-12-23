@@ -6,7 +6,7 @@ Installation, benchmarks, and native helper details are in the [main README](../
 
 - `rbx` or `rbx --help` lists every command.
 - `rbx COMMAND --help` (or `rbx help COMMAND`) shows a command's options and examples.
-- `rbx docs [TOPIC]` prints this reference, any topic guide, or Roblox's current documentation of a class, member, enum or datatype (`rbx docs Humanoid.MoveTo`) or of a subject (`rbx docs data stores retry`) right in your terminal (`--serve` opens it over local HTTP). The first Roblox lookup of a day downloads that documentation (26 MB).
+- `rbx docs [TOPIC]` prints this reference, any topic guide, or Roblox's current documentation of a class, member, enum or datatype (`rbx docs Humanoid.MoveTo`) or of a subject (`rbx docs data stores retry`) right in your terminal (`--serve` opens it over local HTTP). Words for a job (`rbx docs undo a change`) print the command that does it and what its guide says. The first Roblox lookup of a day downloads that documentation (26 MB).
 
 ## Global options
 
@@ -121,6 +121,7 @@ Syncs save pre-sync files under `.renium/editor-history/sync`. `rbx rev --sync l
 
 ```powershell
 rbx sg -E 'Fire(Server|AllClients)' --in src/ServerScriptService --fn
+rbx sg --requires DataHandler    # who requires a module; --unrequired lists those nobody does
 rbx ss DataStoreService UpdateAsync
 rbx sr DataHandler:GetProfile,Save
 rbx sr ServerScriptService.Main:1-60 src/ReplicatedStorage/Config.luau --all

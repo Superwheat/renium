@@ -59,6 +59,7 @@ use crate::rbx::model::{
     BytecodeModelImportRefs, canonicalize_settings_references_for_move,
     canonicalize_settings_references_for_moves, source_structure_settings_document,
 };
+use crate::roblox::services::without_game;
 use crate::settings::bytecode::blocks::RowReader;
 use crate::settings::bytecode::property_edit::{
     RetainedPropertyColumns, read_for_property_edit, read_for_structural_edit,
@@ -644,7 +645,8 @@ fn project_knows_service(project_root: &Path, src_root: &Path, name: &str) -> bo
 }
 
 pub(super) fn high_level_split_path(raw: &str) -> Vec<String> {
-    raw.split(['/', '\\', '.'])
+    without_game(raw)
+        .split(['/', '\\', '.'])
         .map(str::trim)
         .filter(|segment| !segment.is_empty())
         .map(ToString::to_string)
@@ -2423,7 +2425,7 @@ pub(crate) fn closest_property_names<'a>(
         .collect()
 }
 
-fn edit_distance(left: &str, right: &str) -> usize {
+pub(crate) fn edit_distance(left: &str, right: &str) -> usize {
     let left = left.chars().collect::<Vec<_>>();
     let right = right.chars().collect::<Vec<_>>();
     let mut previous = (0..=right.len()).collect::<Vec<_>>();
@@ -2956,6 +2958,7 @@ fn finish_set_property(
             previous_path,
         )?;
     }
+    crate::automation::requires::note_broken(&mut result);
     print_json_output(&result, args.pretty)
 }
 
@@ -3296,6 +3299,7 @@ pub(crate) fn bytecode_rename_where(
             result["studio"] = studio;
         }
     }
+    crate::automation::requires::note_broken(&mut result);
     print_json_output(&result, false)
 }
 

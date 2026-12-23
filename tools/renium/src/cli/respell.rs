@@ -11,6 +11,8 @@ use clap::{Arg, ArgAction, ArgMatches, Command};
 
 use crate::cloud::command::{JOBS, no_option};
 use crate::roblox::services::DEFAULT_SYNC_SERVICES;
+use super::queue::{StepKind, usual_kind};
+use crate::roblox::services::{DEFAULT_SYNC_SERVICES, without_game};
 
 /// Names Renium's commands use for one thing, the first a command has being
 /// the one it means, and the words that stand for it elsewhere.
@@ -61,12 +63,11 @@ pub(crate) fn parse(
     loop {
         let error = match root.try_get_matches_from_mut(&arguments) {
             Ok(matches) => {
-                let Some((typed, name)) = other_name(root, &matches) else {
+                let Some((typed, line)) = other_name(root, &matches) else {
                     return Ok((matches, arguments));
                 };
-                let mut words = arguments.iter_mut();
-                if let Some(word) = words.find(|word| **word == *typed) {
-                    *word = name.into();
+                if let Some(at) = arguments.iter().position(|word| **word == *typed) {
+                    arguments.splice(at..=at, line.split(' ').map(OsString::from));
                 }
                 continue;
             }
@@ -81,17 +82,16 @@ pub(crate) fn parse(
     }
 }
 
-/// The command an unknown name stands for, where it stands for one alone and
-/// no plugin goes by it.
-fn other_name(root: &Command, matches: &ArgMatches) -> Option<(String, &'static str)> {
+/// The command line an unknown name stands for, where it stands for one alone,
+/// that one only reads or looks, and no plugin goes by the name.
+fn other_name(root: &Command, matches: &ArgMatches) -> Option<(String, String)> {
     let typed = matches.subcommand_name()?;
     if root.find_subcommand(typed).is_some() || crate::plugins::is_installed(typed) {
         return None;
     }
-    match super::common_command_hints(typed) {
-        [name] => Some((typed.to_owned(), *name)),
-        _ => None,
-    }
+    let [line] = <[String; 1]>::try_from(super::jobs::asked(root, typed).0).ok()?;
+    let kind = usual_kind(line.split(' ').next()?);
+    matches!(kind, StepKind::Read | StepKind::Look).then(|| (typed.to_owned(), line))
 }
 
 struct Line<'a> {
@@ -294,7 +294,7 @@ impl<'a> Line<'a> {
             [service, path] => format!("{service}.{path}"),
             _ => return None,
         };
-        let path = path.strip_prefix("game.").unwrap_or(&path);
+        let path = without_game(&path);
         let (parent, name) = path.rsplit_once('.')?;
         let (service, parent) = match parent.split_once('.') {
             Some((service, parent)) => (service, Some(parent)),
@@ -513,6 +513,10 @@ mod tests {
                 &["oc", "place", "history", "-l", "5"],
             ),
             (&["grep", "Door", "-n"], &["sg", "Door", "-n"]),
+            (&["refs", "Shop"], &["sg", "--requires", "Shop"]),
+            // Only what reads or looks is taken for the command it means.
+            (&["undo"], &["undo"]),
+            (&["close"], &["close"]),
             (&["pl", "Workspace"], &["pl", "--services", "Workspace"]),
             (&["lst", "--json"], &["lst", "--output-mode=json"]),
             (
