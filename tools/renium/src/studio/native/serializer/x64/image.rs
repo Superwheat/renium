@@ -5,6 +5,7 @@ use iced_x86::{Decoder, DecoderOptions, FlowControl, Instruction};
 use memchr::memmem;
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
+use std::ops::RangeInclusive;
 
 use super::flow::{Code, Range, instructions};
 
@@ -57,6 +58,27 @@ pub(crate) struct Import<'a> {
     pub(crate) library: &'a str,
     pub(crate) name: &'a str,
     pub(crate) slot: usize,
+}
+
+/// Numbers to look for in a whole section, most others refused by their size.
+struct Wanted {
+    range: RangeInclusive<u64>,
+    each: HashSet<u64>,
+}
+
+impl Wanted {
+    fn of(each: impl Iterator<Item = u64>) -> Self {
+        let each = each.collect::<HashSet<_>>();
+        let [first, last] = [each.iter().min(), each.iter().max()].map(|end| end.copied());
+        Self {
+            range: first.unwrap_or(1)..=last.unwrap_or(0),
+            each,
+        }
+    }
+
+    fn has(&self, value: u64) -> bool {
+        self.range.contains(&value) && self.each.contains(&value)
+    }
 }
 
 /// Where a function begins and ends, and its unwind information.
@@ -309,7 +331,7 @@ impl<'a> PeImage<'a> {
         let Ok((section, code)) = self.section_bytes(b".text") else {
             return Vec::new();
         };
-        let targets = targets.iter().copied().collect::<HashSet<_>>();
+        let targets = Wanted::of(targets.iter().map(|rva| *rva as u64));
         let mut found = (0..code.len().div_ceil(CHUNK))
             .into_par_iter()
             .flat_map_iter(|chunk| {
@@ -333,7 +355,7 @@ impl<'a> PeImage<'a> {
                     let target = (section.virtual_address + displacement + 4)
                         .checked_add_signed(by as isize)?;
                     targets
-                        .contains(&target)
+                        .has(target as u64)
                         .then_some((target, section.virtual_address + site))
                 })
             })
@@ -426,16 +448,13 @@ impl<'a> PeImage<'a> {
         let Ok((section, bytes)) = self.section_bytes(b".rdata") else {
             return Vec::new();
         };
-        let targets = targets
-            .iter()
-            .map(|rva| (self.image_base + rva) as u64)
-            .collect::<HashSet<_>>();
+        let targets = Wanted::of(targets.iter().map(|rva| (self.image_base + rva) as u64));
         let mut found = bytes
             .par_chunks_exact(8)
             .enumerate()
             .filter_map(|(index, value)| {
                 let value = u64::from_le_bytes(value.try_into().unwrap());
-                targets.contains(&value).then(|| {
+                targets.has(value).then(|| {
                     (
                         value as usize - self.image_base,
                         section.virtual_address + index * 8,
@@ -448,14 +467,15 @@ impl<'a> PeImage<'a> {
     }
 
     /// The tables of every runtime type whose mangled name begins with
-    /// `prefix` and passes `accept`.
+    /// `prefix` and passes `accept`. The runtime keeps the readable name in
+    /// the type as well, so types lie in writable data.
     pub(crate) fn tables(&self, prefix: &str, accept: impl Fn(&str) -> bool) -> Vec<Table<'a>> {
         let mut kinds = HashMap::new();
         for section in &self.sections {
             let Ok(bytes) = slice(self.bytes, section.raw_offset, section.raw_size) else {
                 continue;
             };
-            if section.characteristics & EXECUTABLE != 0 {
+            if section.characteristics & WRITABLE == 0 {
                 continue;
             }
             for at in memmem::find_iter(bytes, prefix.as_bytes()) {
@@ -471,13 +491,15 @@ impl<'a> PeImage<'a> {
         let Ok((section, bytes)) = self.section_bytes(b".rdata") else {
             return Vec::new();
         };
+        let wanted = Wanted::of(kinds.keys().map(|rva| u64::from(*rva)));
         let locators = bytes
             .par_chunks_exact(4)
             .enumerate()
             .filter_map(|(index, value)| {
-                let kind = kinds.get(&u32::from_le_bytes(value.try_into().unwrap()))?;
+                let value = u32::from_le_bytes(value.try_into().unwrap());
+                let kind = wanted.has(value.into()).then(|| kinds[&value])?;
                 let at = section.virtual_address + (index * 4).checked_sub(12)?;
-                Some((at, (*kind, self.locator(at)?.offset)))
+                Some((at, (kind, self.locator(at)?.offset)))
             })
             .collect::<HashMap<_, _>>();
         self.pointers(&locators.keys().copied().collect::<Vec<_>>())
