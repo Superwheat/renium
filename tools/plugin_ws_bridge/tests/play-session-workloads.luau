@@ -83,7 +83,7 @@ local function studio(role)
 			workspace = {},
 			Enum = roblox.Enum,
 			os = setmetatable({ clock = function() return now end }, { __index = os }),
-			script = { Parent = { BridgeValueCodec = codec } },
+			script = { Parent = { BridgeValueCodec = codec, BridgeRun = { encode = function(value) return value end } } },
 			task = {
 				spawn = function(callback, ...) return resume(coroutine.create(callback), ...) end,
 				defer = function(callback, ...) return resume(coroutine.create(callback), ...) end,
@@ -98,10 +98,7 @@ local function studio(role)
 					executor = if executor == thread then nil else executor
 				end,
 			},
-			require = function(module)
-				assert(module == codec)
-				return module
-			end,
+			require = function(module) return module end,
 		},
 	})()
 	self.api = RuntimeApi.create({}, {
