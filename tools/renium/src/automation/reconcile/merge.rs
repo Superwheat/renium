@@ -355,6 +355,7 @@ fn scripts_document(entry: Option<&SnapshotEntry>) -> Result<SettingsBytecode> {
 /// Whether a store holds a PackageLink. A store in blocks answers from its
 /// structure, read in place: no instance is built where it does not hold
 /// the class's name.
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn holds_package_link(entry: Option<&SnapshotEntry>) -> Result<bool> {
     use crate::settings::bytecode::blocks::{BlockStore, is_block_store};
     const CLASS: &str = "PackageLink";

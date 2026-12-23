@@ -24,6 +24,7 @@ use crate::cli::{
     BytecodeAddInstanceArgs, BytecodeDesyncPackageLinkArgs, BytecodeParentArgs,
     BytecodeRemoveInstanceArgs,
 };
+use crate::cloud::assets::named::{Assets, note_settled};
 use crate::editor::document::is_protected_engine_container;
 use crate::editor::paths::{
     build_editor_instance_path_parts, build_editor_instance_paths,
@@ -1072,6 +1073,18 @@ pub(crate) fn add_store_instance(request: StoreInstanceRequest) -> Result<Value>
         attributes: raw_attributes,
         override_packages,
     } = request;
+    let mut properties = parse_property_assignments(&raw_properties, false)?;
+    let mut attributes = parse_property_assignments(&raw_attributes, true)?;
+    let told = Assets::settle_all(
+        (properties
+            .iter_mut()
+            .map(|(name, value)| (name.clone(), value)))
+        .chain(
+            attributes
+                .iter_mut()
+                .map(|(name, value)| (format!("@{name}"), value)),
+        ),
+    )?;
     ensure_service_store_exists(&settings_file, &service_hint)?;
     let _lock = acquire_settings_file_lock(&settings_file)?;
     let (mut document, mut stored) = super::read_store_for_structure(&settings_file)?;
@@ -1099,12 +1112,7 @@ pub(crate) fn add_store_instance(request: StoreInstanceRequest) -> Result<Value>
         mut properties,
         attributes,
         given_source,
-    } = prepare_new_instance_values(
-        &class_name,
-        parse_property_assignments(&raw_properties, false)?,
-        parse_property_assignments(&raw_attributes, true)?,
-        &mut refused,
-    )?;
+    } = prepare_new_instance_values(&class_name, properties, attributes, &mut refused)?;
     let mut referenced = ReferencedStores::default();
     let mut to_itself = Vec::new();
     for (name, value) in properties.iter_mut() {
@@ -1214,6 +1222,7 @@ pub(crate) fn add_store_instance(request: StoreInstanceRequest) -> Result<Value>
         &mut result,
         &["createdFolders", "sourceWrites", "adoptedSource"],
     );
+    note_settled(&mut result, told);
     rayon::spawn(move || drop((document, stored, sources_before)));
     Ok(result)
 }

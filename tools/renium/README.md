@@ -314,7 +314,7 @@ rbx oc data get PlayerData 'user-{00..15}' --sum coins
 rbx oc server logs 2797 --active --severity error
 rbx iu icon.png --group 42     # upload via Open Cloud key, or open Studio login (--login on Windows)
 rbx as "wooden crate" --limit 5
-rbx ai ASSET_ID --parent Workspace --wait-job
+rbx ai ASSET_ID --parent Workspace
 rbx gm "small wooden crate" --parent Workspace --name Crate --wait-job
 ```
 

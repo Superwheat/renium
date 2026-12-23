@@ -20,6 +20,7 @@ use crate::bytecode::apply_file_mutations;
 use crate::bytecode::edit::{PushedScope, ScriptFileEntry, register_script_file};
 use crate::cli::syntax::syntax_failure;
 use crate::cli::{BridgeConnectionArgs, ProjectSourceArgs, PushEditorChangesArgs};
+use crate::cloud::assets::named::{note_settled, script_faults};
 use crate::project::config::{self, LoadedProject};
 use crate::project::package_links::build_loaded_project_link_enforcement;
 use crate::system::files::write_utf8_file;
@@ -1130,13 +1131,14 @@ fn push_text(push: &Value) -> String {
     text
 }
 
-fn finish(files: Vec<(String, Value)>, push: Value) -> Result<()> {
-    let (lines, records): (Vec<String>, Vec<Value>) = files.into_iter().unzip();
-    let text = format!("{}\n{}", lines.join("\n"), push_text(&push));
-    emit_global_output(
-        &json!({ "ok": true, "files": records, "push": push }),
-        &text,
-    )
+/// `faults` is what is wrong with the assets the written text names.
+fn finish(files: Vec<(String, Value)>, push: Value, faults: Vec<String>) -> Result<()> {
+    let (mut lines, records): (Vec<String>, Vec<Value>) = files.into_iter().unzip();
+    lines.push(push_text(&push));
+    let mut record = json!({ "ok": true, "files": records, "push": push });
+    note_settled(&mut record, faults.clone());
+    lines.extend(faults);
+    emit_global_output(&record, &lines.join("\n"))
 }
 
 /// The path of a script that does not exist yet.
@@ -1280,6 +1282,19 @@ pub(crate) fn check(args: ScriptEditArgs) -> Result<()> {
     }
 }
 
+/// Runs `push` while Roblox is asked for the assets the written texts name,
+/// each given with the text before it, and gives what is wrong with them too.
+fn push_and_faults(
+    texts: &[(&str, &str)],
+    push: impl FnOnce() -> Result<Value>,
+) -> Result<(Value, Vec<String>)> {
+    std::thread::scope(|scope| {
+        let faults = scope.spawn(|| script_faults(texts));
+        let outcome = push()?;
+        Ok((outcome, faults.join().unwrap_or_default()))
+    })
+}
+
 fn create(
     loaded: &LoadedProject,
     request: &Request,
@@ -1292,9 +1307,10 @@ fn create(
         return refuse(&[refusal]);
     }
     let created = add_script(loaded, &path, &source, !request.no_push)?;
-    let outcome = if request.no_push {
-        json!({ "pushed": false, "reason": "noPush" })
-    } else {
+    let (outcome, faults) = push_and_faults(&[("", &source)], || {
+        if request.no_push {
+            return Ok(json!({ "pushed": false, "reason": "noPush" }));
+        }
         let files = [created.path.clone()];
         let target = match &created.stored {
             Some((settings_file, settings_ids)) => PushTarget::Stored {
@@ -1303,8 +1319,8 @@ fn create(
             },
             None => PushTarget::Files(&files),
         };
-        push_outcome(push(&loaded.root, &target))?
-    };
+        push_outcome(push(&loaded.root, &target))
+    })?;
     let file = relative(&loaded.root, &created.path);
     let lines = source.lines().count();
     let unit = if lines == 1 { "line" } else { "lines" };
@@ -1319,7 +1335,7 @@ fn create(
         text.push_str(&format!(", in the new folder {folder}"));
         record["newFolder"] = json!(folder);
     }
-    finish(vec![(text, record)], outcome)
+    finish(vec![(text, record)], outcome, faults)
 }
 
 pub(crate) fn script_edit_command(args: ScriptEditArgs, project: Option<&Path>) -> Result<()> {
@@ -1349,18 +1365,23 @@ pub(crate) fn run(
     };
     let written = write_changes(&changes)?;
     drop(editing);
-    let outcome = if written.is_empty() {
-        json!({ "pushed": false, "reason": "noChange" })
-    } else if request.no_push {
-        json!({ "pushed": false, "reason": "noPush" })
-    } else {
-        push_outcome(push(&loaded.root, &PushTarget::Files(&written)))?
-    };
+    let texts = (changes.iter())
+        .map(|change| (change.original.as_str(), change.edited.text.as_str()))
+        .collect::<Vec<_>>();
+    let (outcome, faults) = push_and_faults(&texts, || {
+        if written.is_empty() {
+            Ok(json!({ "pushed": false, "reason": "noChange" }))
+        } else if request.no_push {
+            Ok(json!({ "pushed": false, "reason": "noPush" }))
+        } else {
+            push_outcome(push(&loaded.root, &PushTarget::Files(&written)))
+        }
+    })?;
     let files = changes
         .iter()
         .map(|change| (change.text(), change.json()))
         .collect();
-    finish(files, outcome)
+    finish(files, outcome, faults)
 }
 
 #[cfg(test)]
@@ -1641,6 +1662,10 @@ mod tests {
         assert!(ran.pushes.is_empty());
         assert_eq!(project.read("A.luau"), A);
         assert_eq!(project.read("B.luau"), B);
+
+        let coin = "return 'rbxassetid://901'";
+        let coin = project.text(&["src/B.luau", "return b + c", coin]).stdout;
+        assert!(coin.ends_with("its image is rbxassetid://911\n"), "{coin}");
 
         let missing = project.text(&[
             "src/A.luau",
