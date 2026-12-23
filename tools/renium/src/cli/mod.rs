@@ -2855,6 +2855,11 @@ pub(super) struct ImportModelCommandArgs {
         default_value = "."
     )]
     pub(super) project_root: PathBuf,
+    #[arg(
+        help = "Push the imported instances to the open Studio place right away, no review",
+        long
+    )]
+    pub(super) push: bool,
     #[arg(help = "Allow edits inside linked packages", long)]
     pub(super) override_packages: bool,
 }
@@ -4687,6 +4692,11 @@ pub(super) struct BytecodeImportModelArgs {
     pub(super) model: PathBuf,
     #[command(flatten)]
     pub(super) parent: BytecodeParentArgs,
+    #[arg(
+        help = "Push the imported instances to the open Studio place right away, no review",
+        long
+    )]
+    pub(super) push: bool,
     #[arg(help = "Pretty-print the JSON result", long)]
     pub(super) pretty: bool,
 }
