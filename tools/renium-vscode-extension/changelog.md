@@ -56,6 +56,9 @@
 - Commands that edit take a script by its file, with or without `src/`, or by a name only one instance has. A script named after its file, such as `Shop.server.luau`, becomes `Shop`.
 - Reading and editing commands find an instance or script the same way: by path, half a path, file or name, in any letter case. An edit refuses a name that several instances share and lists their paths, and a typo is answered with the nearest real path.
 - Reading one property, `rbx tr` and `rbx f` on big places take about half the time.
+- `rbx f` and `rbx q` take the same filters and answer alike, among them `Tags=NAME`, `Disabled=true`, `Font=GothamBold`, the position of a model, several `-c` and `-n`, and `--count`, which counts the matches by class.
+- `rbx f ASSET_ID` and `rbx q FILE ASSET_ID` list every instance that uses an asset.
+- `rbx in Workspace.Door.Size` and `rbx bg Workspace.Door.Size.Y` read the value at the end of a path, and `rbx cp SOURCE DESTINATION` copies under the destination.
 - Searches take colors in every form edits take, such as `BrickColor="Bright red"` and `Color=#f80`.
 - Moving, renaming, copying or deleting a module lists the `require` lines it breaks, `pcall(require, PATH)` included, and says when a name now exists twice.
 - `Prop=value` in a `--where` compares the whole value, and `is:Script` and `-c Script` include the classes that inherit from it. `ClassName=Script` matches that class alone.
