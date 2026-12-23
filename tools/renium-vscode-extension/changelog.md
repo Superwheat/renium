@@ -105,6 +105,12 @@
 - A new attribute such as `@Code=007` stays text, and the answer names the type where the text could be read two ways.
 - A batch lists the parents it had to make, and one missing right under StarterGui becomes a ScreenGui.
 - `rbx play -s` waits for a busy Studio instead of failing after a second.
+- `rbx sg` with a remote's name shows who fires and who handles it, also through a constant, a variable or a name built from pieces. Text found in many scripts shows its best lines and counts the rest.
+- `rbx sg TODO FIXME` looks for either text, and a pattern that cannot be read is refused with one that works.
+- `rbx sg --unrequired` no longer lists modules that are loaded by a computed name.
+- `rbx inp hold W 1500 --read PATH` reads while the key is still down, and `down W` and `up W` hold and release a key.
+- Waiting for a stat the player does not have names the ones there are, and a click behind an open window names the button that closes it.
+- `rbx play -s`, `play -x` and `rbx test` in a running session show only new console errors and count the earlier ones. Folded errors name the asset ids or paths that failed.
 
 ### Bug fixes
 
