@@ -24,7 +24,11 @@ int Record(void*, int option, void* value) {
     return 0;
 }
 
+#if defined(_M_ARM64)
+const std::uint32_t kPrologue[] = {0xd503201f, 0xd503201f, 0xd503201f, 0xd503201f};
+#else
 const unsigned char kPrologue[] = {0x89, 0x54, 0x24, 0x10, 0x4c, 0x89, 0x44, 0x24, 0x18, 0x4c, 0x89, 0x4c, 0x24, 0x20};
+#endif
 const unsigned char kCheck[] = {0x0f, 0x84, 0x04, 0x09, 0x00, 0x00};
 const unsigned char kNop[] = {0x66, 0x0f, 0x1f, 0x44, 0x00, 0x00};
 
@@ -106,7 +110,7 @@ int main(int count, char**) {
     std::memcpy(code + sizeof(kPrologue), jump.data(), jump.size());
     std::memcpy(code + 256, kCheck, sizeof(kCheck));
     DWORD previous = 0;
-    CHECK(VirtualProtect(code, 4096, PAGE_EXECUTE_READ, &previous));
+    CHECK(VirtualProtect(code, 4096, PAGE_EXECUTE_READ, &previous) && FlushInstructionCache(GetCurrentProcess(), code, 4096));
     const auto setopt = reinterpret_cast<Setopt>(code);
 
     Parameters input{};
