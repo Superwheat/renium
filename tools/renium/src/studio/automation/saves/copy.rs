@@ -277,6 +277,10 @@ impl Stores {
                 )?;
                 Ok(answer.map_or(Reply::Refused, Reply::Answer))
             }
+            ("GET", ["v1", "universes", _, "configuration"]) => Ok(Reply::Answer(Answer::json(
+                200,
+                &json!({"isStudioAccessToApisAllowed": true}),
+            ))),
             _ => Ok(Reply::Refused),
         }
     }
@@ -1418,6 +1422,11 @@ mod tests {
                 .unwrap()
                 .0,
             204
+        );
+        let access = "develop.roblox.com/v1/universes/0/configuration";
+        assert_eq!(
+            body(&stores, None, "GET", access, ""),
+            json!({"isStudioAccessToApisAllowed": true})
         );
         body(&stores, None, "POST", &target, r#"{"Coins":5}"#);
         assert_eq!(body(&stores, None, "GET", &target, ""), json!({"Coins": 5}));

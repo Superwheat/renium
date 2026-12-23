@@ -680,6 +680,35 @@ fn read_requests(args: &ScriptReadArgs) -> anyhow::Result<Vec<Value>> {
     Ok(requests)
 }
 
+/// One read for each script that goes by the name `request` reads, where up
+/// to three share it and none is chosen by a function: a range leaves out the
+/// scripts that end before it.
+fn same_named(mapping: &ScriptMapping, request: &Value) -> Vec<Value> {
+    let name = request["path"].as_str().unwrap_or_default();
+    let by_function = request["fn"].as_array().is_some_and(|fns| !fns.is_empty());
+    let shared = scripts_by_name(mapping.root, mapping.source, name);
+    if by_function || shared.len() < 2 || shared.len() > NAMED_SCRIPTS_READ {
+        return Vec::new();
+    }
+    let first = request["startLine"].as_u64().unwrap_or(1);
+    let reaches = |path: &&PathBuf| {
+        fs::read_to_string(path).is_ok_and(|source| source.lines().count() as u64 >= first)
+    };
+    let long_enough = shared.iter().filter(reaches).collect::<Vec<_>>();
+    let read = if long_enough.is_empty() {
+        shared.iter().collect()
+    } else {
+        long_enough
+    };
+    read.into_iter()
+        .map(|path| {
+            let mut request = request.clone();
+            request["path"] = json!(relative(mapping.root, path));
+            request
+        })
+        .collect()
+}
+
 pub(crate) fn script_read_command(
     args: ScriptReadArgs,
     project: Option<&Path>,
@@ -694,8 +723,18 @@ pub(crate) fn script_read_command(
     for request in &requests {
         match script_read_with(&mapping, request, outline_from) {
             Ok(value) => values.push(value),
-            Err(error) if requests.len() == 1 => anyhow::bail!("{}", error.0.m),
             Err(error) => {
+                let shared = same_named(&mapping, request);
+                if !shared.is_empty() {
+                    for request in &shared {
+                        let read = script_read_with(&mapping, request, outline_from);
+                        values.push(read.map_err(|error| anyhow::anyhow!("{}", error.0.m))?);
+                    }
+                    continue;
+                }
+                if requests.len() == 1 {
+                    anyhow::bail!("{}", error.0.m);
+                }
                 failed = true;
                 values.push(json!({"path": request["path"], "error": error.0.m}));
             }
@@ -766,15 +805,33 @@ fn script_naming(root: &Path) -> config::ProjectScriptNaming {
 }
 
 const NAMED_SCRIPTS_LISTED: usize = 6;
+const NAMED_SCRIPTS_READ: usize = 3;
 
+/// The script files that go by `name`, with or without the last folders it
+/// lies in (`Shop`, `Ui/Shop`, `ServerScriptService/Services/Shop`).
 fn scripts_by_name(root: &Path, source: &Path, name: &str) -> Vec<PathBuf> {
-    if name.is_empty() || name.contains(['/', '\\']) {
+    let name = scope_prefix(name);
+    let (folders, name) = match name.rsplit_once('/') {
+        Some((folders, name)) => (Some(folders), name),
+        None => (None, name.as_str()),
+    };
+    if name.is_empty() {
         return Vec::new();
     }
     let naming = script_naming(root);
+    let lies_in = |path: &Path, folders: &str| {
+        let file = path.file_name().and_then(|file| file.to_str());
+        let of_folder = file.is_some_and(|file| {
+            let script = crate::editor::paths::infer_source_script(file, &naming);
+            matches!(script, Some((_, None, _)))
+        });
+        let holder = path.ancestors().nth(if of_folder { 2 } else { 1 });
+        holder.is_some_and(|holder| holder.ends_with(folders))
+    };
     script_files(source)
         .into_iter()
         .filter(|path| script_name(path, &naming).as_deref() == Some(name))
+        .filter(|path| folders.is_none_or(|folders| lies_in(path, folders)))
         .collect()
 }
 
@@ -829,8 +886,8 @@ pub(crate) fn script_by_name(
 }
 
 /// The script file a command line names by a script's name alone, in the
-/// project found from the working directory or given with `--project`. A
-/// path with a folder, and a name no script goes by, is `None`.
+/// project found from the working directory or given with `--project`. A name
+/// no script goes by is `None`.
 pub(crate) fn project_script_by_name(
     project: Option<&Path>,
     name: &Path,
@@ -1167,20 +1224,22 @@ pub(super) fn resolve_read_target(
     requested: &str,
 ) -> Result<PathBuf, Failure> {
     let root = mapping.root;
-    let names_file = requested.contains(['/', '\\']) || has_script_extension(Path::new(requested));
-    if names_file || root.join(requested).is_file() {
-        if !Path::new(requested).is_absolute()
-            && !root.join(requested).exists()
-            && let Some(path) = script_by_path_end(root, mapping.source, requested)?
-        {
-            return resolve_script(root, &path, "script-read");
-        }
-        return resolve_script(root, requested, "script-read");
-    }
     let named = || {
         script_by_name(root, mapping.source, requested, "sr")
             .map_err(|shared| failure(shared, "script-read"))
     };
+    let names_file = requested.contains(['/', '\\']) || has_script_extension(Path::new(requested));
+    if names_file || root.join(requested).is_file() {
+        if !Path::new(requested).is_absolute() && !root.join(requested).is_file() {
+            if let Some(path) = script_by_path_end(root, mapping.source, requested)? {
+                return resolve_script(root, &path, "script-read");
+            }
+            if let Some(path) = named()? {
+                return resolve_script(root, &path.to_string_lossy(), "script-read");
+            }
+        }
+        return resolve_script(root, requested, "script-read");
+    }
     let name_only = !requested.contains('.') && !mapping.maps_its_own_tree();
     if name_only && let Some(path) = named()? {
         return resolve_script(root, &path.to_string_lossy(), "script-read");
@@ -1952,12 +2011,12 @@ fn scope_prefix(scope: &str) -> String {
 }
 
 /// The `--in` scopes as path prefixes: a file or folder under the project as
-/// it is given, anything else as the file of the one script that goes by that
-/// name, else every script whose path holds the word (`--in Honk` for
-/// HonkHandler and HonkClient), else the scripts at and below an instance
-/// path (`--in ReplicatedStorage.Core.Network`). A path that is not there
-/// matches nothing, as a folder that may be absent always did; a bare word
-/// that names none of these is an error, since it was meant to name something.
+/// it is given, anything else as the scripts that go by that name (`Shop`,
+/// `Ui/Shop`), else every script whose path holds the word (`--in Honk` for
+/// HonkHandler and HonkClient, `--in Client/Ui`), else the scripts at and
+/// below an instance path (`--in ReplicatedStorage.Core.Network`). What names
+/// none of these is an error, but a folder that may be absent beside others
+/// that are there only adds nothing.
 fn scope_prefixes(root: &Path, source: &Path, scopes: &[String]) -> Result<Vec<String>, Failure> {
     let mapping = ScriptMapping::new(root, source);
     let mut prefixes = Vec::new();
@@ -1972,10 +2031,7 @@ fn scope_prefixes(root: &Path, source: &Path, scopes: &[String]) -> Result<Vec<S
             prefixes.extend(named.iter().map(|path| relative(root, path)));
             continue;
         }
-        if prefix.contains('/') || has_script_extension(Path::new(&prefix)) {
-            prefixes.push(prefix);
-            continue;
-        }
+        let is_path = prefix.contains('/') || has_script_extension(Path::new(&prefix));
         let word = prefix.to_lowercase();
         let before = prefixes.len();
         prefixes.extend(
@@ -1984,12 +2040,12 @@ fn scope_prefixes(root: &Path, source: &Path, scopes: &[String]) -> Result<Vec<S
                 .map(|path| relative(root, path))
                 .filter(|path| path.to_lowercase().contains(&word)),
         );
-        let dotted = prefix.contains('.');
+        let dotted = !is_path && prefix.contains('.');
         if prefixes.len() == before && dotted {
             let below = mapping.scripts_below(&prefix)?;
             prefixes.extend(below.into_iter().map(scope_prefix));
         }
-        if prefixes.len() == before {
+        if prefixes.len() == before && !(is_path && scopes.len() > 1) {
             let instance = if dotted {
                 ", no script at or below that instance path"
             } else {
@@ -2002,6 +2058,15 @@ fn scope_prefixes(root: &Path, source: &Path, scopes: &[String]) -> Result<Vec<S
                 "script-grep",
             ));
         }
+    }
+    if prefixes.is_empty() && !scopes.is_empty() {
+        return Err(failure(
+            format!(
+                "--in: the project has no file or folder at {}",
+                scopes.join(", ")
+            ),
+            "script-grep",
+        ));
     }
     Ok(prefixes)
 }
@@ -2069,6 +2134,36 @@ mod tests {
                 .map_err(|e| e.0.m)
         };
         assert_eq!(read("sell").unwrap()["path"], "src/B/Shop.luau");
+        std::fs::create_dir_all(source.join("Client/Ui/Panel")).unwrap();
+        std::fs::write(source.join("Client/Ui/Panel/init.client.luau"), "print(1)").unwrap();
+        for (named, file) in [
+            ("B/Shop", "src/B/Shop.luau"),
+            ("src/A/Shop", "src/A/Shop.luau"),
+            ("Ui/Panel", "src/Client/Ui/Panel/init.client.luau"),
+        ] {
+            let found = super::script_read_at(&root, &source, &json!({ "path": named }));
+            assert_eq!(found.map_err(|e| e.0.m).unwrap()["path"], file);
+            let hits = json!({ "query": "n", "scope": named });
+            let hits = script_grep_at(&root, &source, &hits).map_err(|e| e.0.m);
+            assert_eq!(hits.unwrap()["results"][0]["path"], file);
+        }
+        let below = json!({ "query": "print", "scope": "Client/Ui" });
+        let below = script_grep_at(&root, &source, &below).map_err(|e| e.0.m);
+        assert_eq!(below.unwrap()["totalMatches"], 1);
+        let nowhere = json!({ "query": "print", "scope": "Client/Shop" });
+        assert!(script_grep_at(&root, &source, &nowhere).is_err());
+        let mapping = super::ScriptMapping::new(&root, &source);
+        let both = super::same_named(&mapping, &json!({ "path": "Shop" }));
+        assert_eq!(both.len(), 2);
+        std::fs::write(source.join("A/Shop.luau"), "-- line\n".repeat(9)).unwrap();
+        let long = super::same_named(&mapping, &json!({ "path": "Shop", "startLine": 5 }));
+        assert_eq!(long[0]["path"], "src/A/Shop.luau");
+        assert_eq!(long.len(), 1);
+        std::fs::write(
+            source.join("A/Shop.luau"),
+            "local function buy() end\nlocal function shared() end",
+        )
+        .unwrap();
         assert!(read("shared").unwrap_err().contains("rbx sr A/Shop.luau"));
         for command in ["ck", "ps"] {
             let error = super::script_by_name(&root, &source, "Shop", command).unwrap_err();

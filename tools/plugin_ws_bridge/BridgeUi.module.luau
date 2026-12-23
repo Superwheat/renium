@@ -2227,8 +2227,9 @@ function BridgeUi.create(plugin, bridgeInfo)
 		local groupOrder = {}
 		local seenServices = {}
 		local serviceList = {}
+		local skipScriptWork = params.report == true and threshold > 0
 		for _, row in ipairs(rows) do
-			if type(row) == "table" then
+			if type(row) == "table" and not (skipScriptWork and BridgeReviewModel.isScriptWork(row)) then
 				local service = tostring(row.service or "")
 				if service ~= "" and not seenServices[service] then
 					seenServices[service] = true

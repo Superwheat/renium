@@ -28,12 +28,12 @@ struct Parameters {
     char token[40];
     Patch patches[8];
     std::uint32_t status;
-    char error[188];
+    char error[188], closed[24];
 };
-static_assert(sizeof(Patch) == 24 && sizeof(Parameters) == 480);
+static_assert(sizeof(Patch) == 24 && sizeof(Parameters) == 504);
 
 struct Target {
-    std::string token, local, marker;
+    std::string token, local, marker, access;
     std::uint16_t port;
 };
 
@@ -109,6 +109,10 @@ Route RouteOf(std::string_view url) {
     return Route::Direct;
 }
 
+bool AsksForAccess(std::string_view url, std::string_view access) {
+    return !access.empty() && WithoutScheme(url).starts_with("develop.") && url.ends_with(access);
+}
+
 int SetoptHook(void* handle, int option, void* value) {
     const auto original = originalSetopt.load();
     if (option != kUrl || !value) return original(handle, option, value);
@@ -121,7 +125,7 @@ int SetoptHook(void* handle, int option, void* value) {
             if (const int failed = original(handle, kCustomRequest, const_cast<char*>("GET"))) return failed;
             return original(handle, kUrl, const_cast<char*>(real.c_str()));
         }
-        const auto route = RouteOf(url);
+        const auto route = AsksForAccess(url, current.access) ? Route::Save : RouteOf(url);
         if (route == Route::Direct) return original(handle, option, value);
         const std::string local = current.local + (route == Route::Web ? "web/" + std::string(url) : std::string(WithoutScheme(url)));
         original(handle, kNoProxy, const_cast<char*>("127.0.0.1"));
@@ -277,11 +281,12 @@ void Restore() {
 void Start(const Parameters& input) {
     if (input.size != sizeof(Parameters) || input.patchCount > std::size(input.patches)
         || input.prefixSize < renium_code::Jump(0).size() || input.prefixSize > sizeof(input.prefix)
-        || !input.port || input.port > 65535 || !input.token[0] || input.token[sizeof(input.token) - 1])
+        || !input.port || input.port > 65535 || !input.token[0] || input.token[sizeof(input.token) - 1]
+        || input.closed[sizeof(input.closed) - 1])
         throw std::runtime_error("Invalid saves request");
-    const std::string token(input.token);
+    const std::string token(input.token), closed(input.closed);
     target = new Target{token, "http://127.0.0.1:" + std::to_string(input.port) + "/" + token + "/",
-        "reniumreal=" + token, static_cast<std::uint16_t>(input.port)};
+        "reniumreal=" + token, closed.empty() ? "" : "/v1/universes/" + closed + "/configuration", static_cast<std::uint16_t>(input.port)};
     if (complete) {
         ReniumSavesPort = input.port;
         return;

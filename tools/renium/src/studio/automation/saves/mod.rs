@@ -239,12 +239,15 @@ pub(super) fn prepare(
             let mut activity = session.activity.lock_recover();
             activity.holds += 1;
             activity.starts += 1;
+            activity.unreadable = experience
+                .is_none()
+                .then(|| "the place is not published".to_string());
         }
         let user = found[3].as_str().filter(|_| test_players);
         session.copy.play_as(user.map(str::to_owned));
         let hold = Hold(Some(Arc::clone(&session)));
         session.watch();
-        separate_saves(pid, session.port, &session.token).context(NOT_SEPARATE)?;
+        session.separate(pid).context(NOT_SEPARATE)?;
         hold
     };
     if let Some(session) = &hold.0 {
@@ -416,11 +419,16 @@ impl Session {
                 .is_ok_and(|status| play_status_is_stopped(&status))
     }
 
+    fn separate(&self, process: u32) -> Result<()> {
+        let is_closed = self.activity.lock_recover().unreadable.is_some();
+        let closed = is_closed.then(|| self.place.1.unwrap_or(0));
+        separate_saves(process, self.port, &self.token, closed)
+    }
+
     fn prove(&self, bridge: &BridgeServer, published: bool) -> Result<()> {
         let name = format!("renium{}", plain_id()?);
         {
             let mut activity = self.activity.lock_recover();
-            activity.unreadable = (!published).then(|| "the place is not published".to_string());
             activity.uncovered = None;
             activity.probe = Some((name.clone(), Vec::new()));
         }
@@ -459,6 +467,11 @@ impl Session {
         } else {
             "the real data".to_string()
         };
+        let closed_now = published && activity.unreadable.is_some();
+        drop(activity);
+        if closed_now {
+            self.separate(self.pid)?;
+        }
         Ok(())
     }
 
@@ -534,7 +547,7 @@ impl Session {
         let covered = child
             .parse::<u32>()
             .map_err(anyhow::Error::from)
-            .and_then(|pid| separate_saves(pid, self.port, &self.token));
+            .and_then(|pid| self.separate(pid));
         match covered {
             Ok(()) => Answer::json(200, &json!({})),
             Err(error) => {

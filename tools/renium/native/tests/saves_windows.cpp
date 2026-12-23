@@ -154,6 +154,15 @@ int main(int count, char**) {
     CHECK(Sent(setopt, "https://gamepersistence.roblox.com/v2/x?datastore=A&reniumreal=guess").starts_with("http://127.0.0.1:4321/"));
     CHECK(Sent(setopt, "https://example.com/list?reniumreal=secret") == "https://example.com/list");
 
+    const std::string access = "https://develop.roblox.com/v1/universes/0/configuration";
+    CHECK(Sent(setopt, access.c_str()) == access);
+    std::memcpy(input.closed, "0", 2);
+    ReniumSavesStart(&input);
+    CHECK(Sent(setopt, access.c_str()) == "http://127.0.0.1:4321/secret/develop.roblox.com/v1/universes/0/configuration");
+    for (const char* other : {"https://develop.roblox.com/v1/universes/10/configuration", "https://develop.roblox.com/v1/universes/0",
+             "https://apis.roblox.com/v1/universes/0/configuration"})
+        CHECK(Sent(setopt, other) == other);
+
     input.port = 4322;
     ReniumSavesStart(&input);
     CHECK(input.status == 1 && Sent(setopt, "https://gamepersistence.roblox.com/v2/x").starts_with("http://127.0.0.1:4322/"));

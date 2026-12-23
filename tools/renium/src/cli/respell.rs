@@ -168,6 +168,9 @@ impl<'a> Line<'a> {
             again.insert(at, "--property".into());
             return Some(again);
         }
+        if let Some(again) = self.new_instance() {
+            return Some(again);
+        }
         if error.kind() != ErrorKind::UnknownArgument {
             return None;
         }
@@ -231,6 +234,73 @@ impl<'a> Line<'a> {
             let before = self.arguments[at - 1].to_string_lossy();
             names(&self.arguments[at]) && !before.starts_with('-')
         })
+    }
+
+    /// The words of a command line that are neither an option nor its value.
+    fn bare_words(&self) -> Vec<usize> {
+        let mut bare = Vec::new();
+        let mut at = self.command_at + 1;
+        while let Some(word) = self.arguments.get(at) {
+            let word = word.to_string_lossy();
+            let option = self.command.get_arguments().find(|arg| {
+                let short = arg.get_short().map(|short| format!("-{short}"));
+                let long = word.strip_prefix("--");
+                short.is_some_and(|short| *word == *short)
+                    || long.is_some_and(|long| {
+                        arg.get_long() == Some(long)
+                            || arg.get_all_aliases().is_some_and(|all| all.contains(&long))
+                    })
+            });
+            if !word.starts_with('-') || *word == *"-" {
+                bare.push(at);
+            }
+            at += 1 + usize::from(option.is_some_and(takes_value));
+        }
+        bare
+    }
+
+    /// A new instance written as its path and its class (`ba Workspace
+    /// Map.Door Part`), for the command that takes a name, a class and a
+    /// parent as options.
+    fn new_instance(&self) -> Option<Vec<OsString>> {
+        let long = |name: &str| {
+            let mut arguments = self.command.get_arguments();
+            arguments.any(|arg| arg.get_long() == Some(name))
+        };
+        if !(long("name") && long("class-name") && long("no-parent")) {
+            return None;
+        }
+        let bare = self.bare_words();
+        let words = bare
+            .iter()
+            .map(|at| self.arguments[*at].to_str())
+            .collect::<Option<Vec<_>>>()?;
+        let (class, path) = words.split_last()?;
+        rbx_reflection_database::get().ok()?.classes.get(*class)?;
+        let path = match path {
+            [path] => path.to_string(),
+            [service, path] if path.starts_with(&format!("{service}.")) => path.to_string(),
+            [service, path] => format!("{service}.{path}"),
+            _ => return None,
+        };
+        let path = path.strip_prefix("game.").unwrap_or(&path);
+        let (parent, name) = path.rsplit_once('.')?;
+        let (service, parent) = match parent.split_once('.') {
+            Some((service, parent)) => (service, Some(parent)),
+            None => (parent, None),
+        };
+        let mut again = self.arguments[..=self.command_at].to_vec();
+        again.extend([service, "--name", name, "--class-name", class].map(OsString::from));
+        match parent {
+            Some(parent) => again.extend(["--parent-settings-id", parent].map(OsString::from)),
+            None => again.push("--no-parent".into()),
+        }
+        let rest = self.arguments.iter().enumerate().skip(self.command_at + 1);
+        again.extend(
+            rest.filter(|(at, _)| !bare.contains(at))
+                .map(|(_, word)| word.clone()),
+        );
+        Some(again)
     }
 
     /// A word on its own that is one of the command's switches (`play stop`),
@@ -409,6 +479,40 @@ mod tests {
                 &["bs", "Lighting", "--property", "Brightness=3"],
             ),
             (&["build", "Game.rbxl"], &["build", "--output", "Game.rbxl"]),
+            (
+                &[
+                    "ba",
+                    "ReplicatedStorage",
+                    "Remotes.Buy",
+                    "RemoteEvent",
+                    "--push",
+                ],
+                &[
+                    "ba",
+                    "ReplicatedStorage",
+                    "--name",
+                    "Buy",
+                    "--class-name",
+                    "RemoteEvent",
+                    "--parent-settings-id",
+                    "Remotes",
+                    "--push",
+                ],
+            ),
+            (
+                &["ba", "Workspace.Door", "Part", "-p", "Anchored=true"],
+                &[
+                    "ba",
+                    "Workspace",
+                    "--name",
+                    "Door",
+                    "--class-name",
+                    "Part",
+                    "--no-parent",
+                    "-p",
+                    "Anchored=true",
+                ],
+            ),
         ] {
             match read(typed) {
                 Ok(read) => assert_eq!(read, meant, "{typed:?}"),

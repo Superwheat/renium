@@ -849,6 +849,28 @@ local function buildReviewTree(summaryRows, groups, helpers)
 	return { roots = keptRoots, effectiveCount = effectiveCount, instanceCount = instanceCount }
 end
 
+-- What the script files alone say: a script that is new or has other code, or a folder it lies in.
+-- A push an agent makes does not wait for approval over these; a removed or replaced instance does.
+local function isScriptWork(row)
+	local className = row.className
+	local isScript = className == "Script" or className == "LocalScript" or className == "ModuleScript"
+	if (not isScript and className ~= "Folder") or type(row.entries) ~= "table" then
+		return false
+	end
+	local added = false
+	for _, entry in ipairs(row.entries) do
+		added = added or entry.kind == "instanceAdd"
+	end
+	for _, entry in ipairs(row.entries) do
+		local own = entry.kind == "instanceAdd"
+			or isScript and (entry.kind == "source" or added and (entry.kind == "property" or entry.kind == "attribute"))
+		if not own or entry.deleted == true or entry.allowDeletes == true then
+			return false
+		end
+	end
+	return true
+end
+
 local function flattenReviewTree(roots)
 	local visible = {}
 	local function visit(node, depth)
@@ -901,5 +923,6 @@ return {
 	colorHex = colorHex,
 	classIconData = reviewClassIconData,
 	buildTree = buildReviewTree,
+	isScriptWork = isScriptWork,
 	flattenTree = flattenReviewTree,
 }

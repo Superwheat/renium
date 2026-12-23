@@ -4,12 +4,13 @@ use iced_x86::{FlowControl, Instruction, Mnemonic, OpKind, Register};
 use std::sync::Arc;
 
 const HELPER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/renium-saves.dll"));
-const PARAM_SIZE: usize = 480;
+const PARAM_SIZE: usize = 504;
 const PARAM_PREFIX: usize = 24;
 const PARAM_TOKEN: usize = 56;
 const PARAM_PATCHES: usize = 96;
 const PARAM_STATUS: usize = 288;
 const PARAM_ERROR: usize = 292;
+const PARAM_CLOSED: usize = 480;
 const MAX_PATCHES: usize = 8;
 const JUMP_SIZE: usize = 14;
 const HELPER_TIMEOUT: u32 = 30_000;
@@ -306,7 +307,8 @@ pub(crate) fn separate_saves_port(pid: u32) -> Result<Option<u16>> {
     Ok(active_helper(pid)?.map(|(_, port)| port))
 }
 
-pub(crate) fn separate_saves(pid: u32, port: u16, token: &str) -> Result<()> {
+/// `closed` is the experience Studio may not save to in a test.
+pub(crate) fn separate_saves(pid: u32, port: u16, token: &str, closed: Option<i64>) -> Result<()> {
     let path = helper_path()?;
     if active_helper(pid)?.is_some_and(|(helper, _)| !module_path_matches(&helper, &path)) {
         restore_saves(pid)?;
@@ -333,6 +335,8 @@ pub(crate) fn separate_saves(pid: u32, port: u16, token: &str) -> Result<()> {
         "The saves token is too long"
     );
     parameters[PARAM_TOKEN..][..token.len()].copy_from_slice(token.as_bytes());
+    let closed = closed.map_or_else(String::new, |experience| experience.to_string());
+    parameters[PARAM_CLOSED..][..closed.len()].copy_from_slice(closed.as_bytes());
     for (index, check) in layout.publish_checks.iter().enumerate() {
         let patch = PARAM_PATCHES + index * 24;
         put_u64(&mut parameters, patch, studio.base + check.rva);
@@ -349,7 +353,7 @@ pub(crate) fn separate_saves(pid: u32, port: u16, token: &str) -> Result<()> {
         anyhow::ensure!(
             read_u32(&answer, PARAM_STATUS)? == 1,
             "{}",
-            String::from_utf8_lossy(&answer[PARAM_ERROR..]).trim_end_matches('\0')
+            String::from_utf8_lossy(&answer[PARAM_ERROR..PARAM_CLOSED]).trim_end_matches('\0')
         );
         Ok(())
     })

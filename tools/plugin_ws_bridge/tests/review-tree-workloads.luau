@@ -120,3 +120,24 @@ assert(loneRig.children[1].status == "added", "a weld Studio lacks was not shown
 assert(loneRig.children[1].displayName == `ManualWeld[{WELDS + 1}]`, loneRig.children[1].displayName)
 
 print("review tree workloads passed")
+
+-- New and edited scripts and the folders around them need no approval; what else a row holds does.
+local function row(className, ...)
+	return { className = className, entries = { ... } }
+end
+local add, source = { kind = "instanceAdd", allowDeletes = false }, { kind = "source", deleted = false }
+local property = { kind = "property", name = "Enabled", value = false }
+for _, own in { row("ModuleScript", add, source, property), row("Script", source), row("Folder", add) } do
+	assert(ReviewModel.isScriptWork(own), `{own.className} waits for approval`)
+end
+for _, other in
+	{
+		row("Script", property),
+		row("Script", { kind = "source", deleted = true }),
+		row("ModuleScript", { kind = "instanceRemove", allowDeletes = false }),
+		row("Folder", add, property),
+		row("Part", add),
+	}
+do
+	assert(not ReviewModel.isScriptWork(other), `a {other.className} row went by without approval`)
+end
