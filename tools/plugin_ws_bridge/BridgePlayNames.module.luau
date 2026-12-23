@@ -1,0 +1,765 @@
+-- The names a Play chunk may use without declaring them. The bridge clones this
+-- module next to its runners, so it runs in the game's own Luau: `require`
+-- gives the running game's modules, and a recording outlives the chunk.
+local HttpService = game:GetService("HttpService")
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+
+local SPAWN_SECONDS = 5
+local REST_SECONDS = 0.2
+local ACT_SECONDS = 30
+local LOG_LINES = 200
+local TEXT_LENGTH = 120
+local NEXT_TO = 4
+local AWAY = 8
+local onServer = RunService:IsServer()
+local steps = {}
+local moduleNames = {}
+
+local function rounded(number)
+	return math.round(number * 100) / 100
+end
+
+local function sortedPlayers()
+	local list = Players:GetPlayers()
+	table.sort(list, function(left, right)
+		return string.lower(left.Name) < string.lower(right.Name)
+	end)
+	return list
+end
+
+local function person(...)
+	local who = if select("#", ...) > 0 then (...) else Players.LocalPlayer or sortedPlayers()[1]
+	if typeof(who) ~= "Instance" then
+		error(`a player is needed, not {if who == nil then "nil" else `a {typeof(who)}`}`, 0)
+	end
+	return who
+end
+
+local function alive(who)
+	local model = if who:IsA("Player") then who.Character else who
+	local humanoid = model and model:FindFirstChildOfClass("Humanoid")
+	local root = humanoid and humanoid.RootPart
+	if root and humanoid.Health > 0 and model:IsDescendantOf(workspace) then
+		return model, humanoid, root
+	end
+	return nil
+end
+
+local function whyNotAlive(who, waited)
+	if not who:IsA("Player") then
+		return `{who:GetFullName()} has no living Humanoid`
+	elseif who.Parent == nil then
+		return `{who.Name} has left the game`
+	end
+	local spawns = if Players.CharacterAutoLoads
+		then `RespawnTime is {rounded(Players.RespawnTime)}`
+		else "CharacterAutoLoads is off, so one comes only when the game calls LoadCharacter"
+	local model = who.Character
+	local humanoid = model and model:FindFirstChildOfClass("Humanoid")
+	if model == nil then
+		return `{who.Name} has no character, also after {waited} s; {spawns}`
+	elseif humanoid and humanoid.Health <= 0 then
+		return `{who.Name} is dead and did not respawn within {waited} s; {spawns}`
+	elseif not model:IsDescendantOf(workspace) then
+		return `{who.Name}'s character is not in Workspace but in {if model.Parent then model.Parent:GetFullName() else "nil"}`
+	end
+	return `{who.Name}'s character has no {if humanoid then "HumanoidRootPart" else "Humanoid"}`
+end
+
+local function living(who)
+	local model, humanoid, root = alive(who)
+	if model then
+		return model, humanoid, root
+	end
+	local waited = 0
+	if who:IsA("Player") then
+		waited = if Players.CharacterAutoLoads
+			then math.clamp(Players.RespawnTime + 2, SPAWN_SECONDS, 2 * SPAWN_SECONDS)
+			else SPAWN_SECONDS
+		local started = os.clock()
+		repeat
+			task.wait()
+		until alive(who) or who.Parent == nil or os.clock() - started >= waited
+		if alive(who) then
+			-- Roblox puts a new character on its spawn just after it appears.
+			task.wait(REST_SECONDS)
+			model, humanoid, root = alive(who)
+		end
+	end
+	if model == nil then
+		error(whyNotAlive(who, waited), 0)
+	end
+	return model, humanoid, root
+end
+
+function steps.char(...)
+	return (living(person(...)))
+end
+
+function steps.hum(...)
+	return (select(2, living(person(...))))
+end
+
+function steps.root(...)
+	return (select(3, living(person(...))))
+end
+
+local function floorUnder(point, depth, filterType, instances)
+	local cast = RaycastParams.new()
+	cast.FilterType = filterType
+	cast.FilterDescendantsInstances = instances
+	cast.RespectCanCollide = true
+	return workspace:Raycast(point, Vector3.new(0, -depth, 0), cast)
+end
+
+local function placeFor(where, root, height, bodies)
+	local kind = typeof(where)
+	local point, look = nil, root.CFrame.LookVector
+	if kind == "Vector3" then
+		point = where
+	elseif kind == "CFrame" then
+		point, look = where.Position, where.LookVector
+	elseif kind ~= "Instance" then
+		error(`stand(who, where): where is an instance, a position, a CFrame or a player, not {kind}`, 0)
+	elseif where:IsA("Player") or where:FindFirstChildOfClass("Humanoid") then
+		local _, _, other = living(where)
+		point = (other.CFrame * CFrame.new(0, 0, -NEXT_TO)).Position
+		look = other.Position - point
+	elseif where:IsA("Attachment") then
+		point = where.WorldPosition
+	elseif where:IsA("BasePart") or where:IsA("Model") then
+		local box, size
+		if where:IsA("Model") then
+			box, size = where:GetBoundingBox()
+		else
+			box, size = where.CFrame, where.Size
+		end
+		local half = (
+			math.abs(box.RightVector.Y) * size.X
+			+ math.abs(box.UpVector.Y) * size.Y
+			+ math.abs(box.LookVector.Y) * size.Z
+		) / 2
+		point = box.Position
+		local top = floorUnder(
+			point + Vector3.new(0, half + 0.1, 0),
+			2 * half + 0.2,
+			Enum.RaycastFilterType.Include,
+			{ where }
+		)
+		if top then
+			return top.Position + Vector3.new(0, height, 0), look
+		end
+	else
+		error(`{where:GetFullName()} is a {where.ClassName}, which has no place to stand on; name a part or model in it`, 0)
+	end
+	local floor = floorUnder(point + Vector3.yAxis, height + 1, Enum.RaycastFilterType.Exclude, bodies)
+	local lift = if floor then math.max(floor.Position.Y + height - point.Y, 0) else 0
+	return point + Vector3.new(0, lift, 0), look
+end
+
+function steps.stand(who, where)
+	who = person(who)
+	local model, humanoid, root = living(who)
+	if humanoid.SeatPart then
+		humanoid.Sit = false
+		steps.till(function()
+			return humanoid.SeatPart == nil
+		end, 1)
+	end
+	local leg = model:FindFirstChild("Left Leg")
+	local height = math.max(humanoid.HipHeight + (if leg then leg.Size.Y else 0), 0.5) + root.Size.Y / 2
+	local bodies = { model }
+	for _, player in Players:GetPlayers() do
+		table.insert(bodies, player.Character)
+	end
+	local point, look = placeFor(where, root, height, bodies)
+	local spot = CFrame.new(point)
+	if math.abs(look.X) + math.abs(look.Z) > 0.01 then
+		spot = CFrame.lookAt(point, point + Vector3.new(look.X, 0, look.Z))
+	end
+	if onServer and workspace.StreamingEnabled and who:IsA("Player") then
+		pcall(who.RequestStreamAroundAsync, who, point, SPAWN_SECONDS)
+	end
+
+	local target = if typeof(where) == "Instance" and where:IsA("PVInstance") then where else nil
+	local report = { touched = if target then false else nil }
+	local touching = humanoid.Touched:Connect(function(part)
+		if target and (part == target or part:IsDescendantOf(target)) then
+			report.touched = true
+		end
+	end)
+	model:PivotTo(spot * root.CFrame:ToObjectSpace(model:GetPivot()))
+	root.AssemblyLinearVelocity = Vector3.zero
+	root.AssemblyAngularVelocity = Vector3.zero
+
+	local started, seconds = os.clock(), 0
+	local last, stillFor, awaySince = point, 0, nil
+	repeat
+		local frame = RunService.Heartbeat:Wait()
+		seconds = os.clock() - started
+		if humanoid.Health <= 0 then
+			report.died = `after {rounded(seconds)} s`
+			break
+		elseif not model:IsDescendantOf(workspace) then
+			report.moved = `the game removed this character after {rounded(seconds)} s`
+			break
+		end
+		local shift = root.Position - point
+		local isAway = Vector3.new(shift.X, math.max(shift.Y, 0), shift.Z).Magnitude > AWAY
+		awaySince = if isAway then awaySince or seconds else nil
+		stillFor = if (root.Position - last).Magnitude < 0.05 then stillFor + frame else 0
+		last = root.Position
+	until seconds >= 2 or (seconds >= 0.5 and stillFor >= REST_SECONDS)
+	touching:Disconnect()
+
+	local floor = floorUnder(root.Position, height + 1, Enum.RaycastFilterType.Exclude, bodies)
+	report.on = if floor then floor.Instance else "nothing"
+	report.at = root.Position
+	if awaySince then
+		report.moved = `by the game after {rounded(awaySince)} s`
+	end
+	if target and not target:IsDescendantOf(workspace) then
+		report.gone = `{target.Name} was removed`
+	end
+	if root.Anchored then
+		report.anchored = true
+	end
+	return report
+end
+
+local function snapshot(value, depth)
+	if type(value) ~= "table" or depth == 0 then
+		return value
+	end
+	local copy = {}
+	for key, item in value do
+		copy[key] = snapshot(item, depth - 1)
+	end
+	return copy
+end
+
+local function difference(before, after)
+	if type(before) ~= "table" or type(after) ~= "table" then
+		return before ~= after, before, after
+	end
+	local differs, was, is = false, {}, {}
+	for _, side in { before, after } do
+		for key in side do
+			local changed, old, new = difference(before[key], after[key])
+			if changed then
+				differs, was[key], is[key] = true, old, new
+			end
+		end
+	end
+	return differs, was, is
+end
+
+local function read(what, within)
+	if type(what) == "function" and not within then
+		return what()
+	elseif typeof(what) == "table" then
+		local values = {}
+		for key, item in what do
+			values[key] = if type(item) == "function" then item() else read(item, true)
+		end
+		return values
+	elseif typeof(what) == "Instance" and (not within or what:IsA("ValueBase")) then
+		return what.Value
+	end
+	return what
+end
+
+local function holdsPlainValues(values)
+	for _, item in values do
+		if type(item) == "number" or type(item) == "string" or type(item) == "boolean" then
+			return true
+		end
+	end
+	return false
+end
+
+local function needsFunction(value, what)
+	if type(value) ~= "function" then
+		error(`{what}, not {if value == nil then "nil" else `a {typeof(value)}`}`, 0)
+	end
+end
+
+function steps.change(what, act, seconds)
+	if typeof(what) ~= "table" and not (typeof(what) == "Instance" and what:IsA("ValueBase")) then
+		needsFunction(what, "change(what, act): what is a function that reads the value, such as function() return hum(me).Health end")
+	end
+	needsFunction(act, "change(what, act): act is a function")
+	seconds = seconds or 5
+	local function look()
+		local ok, value = pcall(read, what)
+		return if ok then snapshot(value, 6) else `error: {value}`
+	end
+	local before = look()
+	local last, changedAt = before, nil
+	local started, actedAt, result = os.clock(), nil, nil
+	task.spawn(function()
+		result = table.pack(pcall(act))
+		actedAt = os.clock()
+	end)
+	while true do
+		local value = look()
+		local now = os.clock()
+		if difference(last, value) then
+			last, changedAt = value, now
+		end
+		if actedAt == nil and now - started >= seconds + ACT_SECONDS then
+			break
+		elseif actedAt and (now - actedAt >= seconds or (changedAt and now - changedAt >= REST_SECONDS)) then
+			break
+		end
+		task.wait()
+	end
+	local differs, was, is = difference(before, last)
+	local report = {}
+	if differs then
+		report.before, report.after, report.seconds = was, is, rounded(changedAt - started)
+		if os.clock() - changedAt < REST_SECONDS then
+			report.note = "still changing"
+		end
+	else
+		report.before = if type(before) == "table" then nil else before
+		report.after = before
+		report.note = if changedAt
+			then `changed and was back after {rounded(changedAt - started)} s`
+			else `unchanged for {seconds} s`
+		if changedAt == nil and typeof(what) == "table" and holdsPlainValues(what) then
+			report.note ..= "; a plain value in a table of your own is read once, so give it as a function"
+		end
+	end
+	if result == nil then
+		report.act = "still running"
+	elseif not result[1] then
+		report.act = `error: {result[2]}`
+	elseif result[2] ~= nil then
+		report.act = result[2]
+	end
+	return report
+end
+
+function steps.till(condition, seconds)
+	needsFunction(condition, "till(condition): condition is a function, such as function() return Round.over end")
+	seconds = seconds or 10
+	local started = os.clock()
+	while true do
+		local ok, value = pcall(condition)
+		if ok and value then
+			return value, rounded(os.clock() - started)
+		elseif os.clock() - started >= seconds then
+			return false, `not within {seconds} s; it is {value}`
+		end
+		task.wait()
+	end
+end
+
+-- What a chunk's own thread connects ends with the chunk's runner, so the
+-- recorder connects on a thread of this module.
+local host = coroutine.create(function(job)
+	while true do
+		job = coroutine.yield(pcall(job))
+	end
+end)
+
+local function hosted(job)
+	local _, ok, problem = coroutine.resume(host, job)
+	if not ok then
+		error(problem, 0)
+	end
+end
+
+local recording = nil
+
+local function shown(value)
+	local kind = typeof(value)
+	local text = if kind == "Instance"
+		then value.Name
+		elseif kind == "string" then `"{value}"`
+		elseif kind == "number" then tostring(rounded(value))
+		else tostring(value)
+	if kind == "table" then
+		local ok, json = pcall(HttpService.JSONEncode, HttpService, value)
+		text = if ok then json else "a table"
+	end
+	return if #text > TEXT_LENGTH then `{string.sub(text, 1, TEXT_LENGTH)}...` else text
+end
+
+local function list(...)
+	local parts = table.pack(...)
+	for index = 1, parts.n do
+		parts[index] = shown(parts[index])
+	end
+	return table.concat(parts, ", ")
+end
+
+local function note(subject, text)
+	local entry = { at = os.clock() - recording.started, subject = subject, text = text }
+	table.insert(recording.entries, entry)
+	recording.latest[subject] = entry
+	return entry
+end
+
+local function noteChange(subject, from, to, about)
+	local latest = recording.latest[subject]
+	local rises = type(from) == "number" and type(to) == "number" and to > from
+	local now = os.clock() - recording.started
+	-- Healing and a running counter are one line, each hit is its own.
+	local pause = if not string.find(subject, " health$") then 0.1 elseif rises then 1.5 else 0
+	if latest and latest.to == from and latest.rises == rises and type(to) == "number" and now - latest.till < pause then
+		latest.to, latest.till, latest.count = to, now, latest.count + 1
+		return
+	end
+	local entry = note(subject, about)
+	entry.from, entry.to, entry.rises, entry.till, entry.count = from, to, rises, now, 1
+end
+
+local function watchHumanoid(humanoid, subject)
+	local last = humanoid.Health
+	humanoid.HealthChanged:Connect(function(health)
+		noteChange(`{subject} health`, last, health)
+		last = health
+	end)
+	humanoid.Died:Connect(function()
+		note(subject, "died")
+	end)
+end
+
+local function watch(object, subject)
+	local values = object:GetAttributes()
+	object.AttributeChanged:Connect(function(name)
+		local value = object:GetAttribute(name)
+		noteChange(`{subject}@{name}`, values[name], value)
+		values[name] = value
+	end)
+	local humanoid = object:FindFirstChildOfClass("Humanoid")
+	local fired = if object:IsA("BindableEvent")
+		then object.Event
+		elseif not (object:IsA("RemoteEvent") or object:IsA("UnreliableRemoteEvent")) then nil
+		elseif onServer then object.OnServerEvent
+		else object.OnClientEvent
+	if fired then
+		fired:Connect(function(...)
+			note(subject, `({list(...)})`)
+		end)
+	elseif object:IsA("ValueBase") then
+		local last = object.Value
+		object.Changed:Connect(function(value)
+			noteChange(subject, last, value)
+			last = value
+		end)
+	elseif humanoid then
+		watchHumanoid(humanoid, subject)
+	elseif not object:IsA("Player") then
+		local children = object:GetChildren()
+		for _, child in children do
+			if child:IsA("ValueBase") then
+				watch(child, `{subject} {child.Name}`)
+			end
+		end
+		local count = #children
+		local function changed(by)
+			return function(child)
+				count += by
+				noteChange(`{subject} children`, count - by, count, ` ({if by > 0 then "+" else "-"}{child.Name})`)
+			end
+		end
+		object.ChildAdded:Connect(changed(1))
+		object.ChildRemoved:Connect(changed(-1))
+	end
+end
+
+local function follow(object)
+	local subject = object.Name
+	watch(object, subject)
+	if object:IsA("Player") then
+		local function spawned(character)
+			local humanoid = character:WaitForChild("Humanoid", SPAWN_SECONDS)
+			if humanoid then
+				watchHumanoid(humanoid, subject)
+			end
+		end
+		if object.Character then
+			task.spawn(spawned, object.Character)
+		end
+		object.CharacterAdded:Connect(function(character)
+			note(subject, "spawned")
+			spawned(character)
+		end)
+		local stats = object:FindFirstChild("leaderstats")
+		if stats then
+			watch(stats, subject)
+		end
+	elseif object.Parent then
+		local parent = object.Parent
+		local function replace(child)
+			if object == nil and child and child.Name == subject then
+				object = child
+				note(subject, "came back")
+				watch(child, subject)
+			end
+		end
+		parent.ChildAdded:Connect(replace)
+		parent.ChildRemoved:Connect(function(child)
+			if child == object then
+				note(subject, "removed")
+				object = nil
+				replace(parent:FindFirstChild(subject))
+			end
+		end)
+	end
+end
+
+local function spy(module, name)
+	local original = module[name]
+	local subject = if moduleNames[module] then `{moduleNames[module]}.{name}` else name
+	if type(original) ~= "function" then
+		error(`{subject} is not a function but {original}`, 0)
+	elseif table.isfrozen(module) then
+		error(`{subject} cannot be recorded: its table is frozen`, 0)
+	end
+	local own = rawget(module, name)
+	recording.calls[subject] = 0
+	rawset(module, name, function(...)
+		local active = recording
+		local entry = nil
+		if active and active.calls[subject] then
+			active.calls[subject] += 1
+			entry = note(subject, `({if (...) == module then list(select(2, ...)) else list(...)})`)
+			entry.open = true
+		end
+		local results = table.pack(original(...))
+		if entry then
+			entry.open = false
+			entry.text ..= if results.n > 0 then ` -> {list(table.unpack(results, 1, results.n))}` else ""
+		end
+		return table.unpack(results, 1, results.n)
+	end)
+	table.insert(recording.undo, function()
+		rawset(module, name, own)
+	end)
+end
+
+local function recordedLines()
+	recording.isRead = true
+	local entries, lines = recording.entries, {}
+	local first = math.max(#entries - LOG_LINES + 1, 1)
+	if first > 1 then
+		lines[1] = `... {first - 1} earlier lines`
+	end
+	for index = first, #entries do
+		local entry = entries[index]
+		local at = `{rounded(entry.at)} s`
+		if entry.count and entry.count > 1 then
+			at = `{rounded(entry.at)} to {rounded(entry.till)} s`
+		end
+		local text = entry.text or ""
+		if entry.count then
+			text = `{shown(entry.from)} -> {shown(entry.to)}{if entry.count > 1 then ` in {entry.count} steps` else text}`
+		end
+		table.insert(lines, `{at} {entry.subject} {text}{if entry.open then " (did not return)" else ""}`)
+	end
+	for subject, count in recording.calls do
+		if count == 0 then
+			table.insert(lines, `{subject}: 0 calls (code that kept the function in a local before is not seen)`)
+		end
+	end
+	if #lines == 0 then
+		lines[1] = `nothing happened in {rounded(os.clock() - recording.started)} s`
+	end
+	return lines
+end
+
+function steps.rec(...)
+	local things = table.pack(...)
+	if things.n == 0 then
+		return if recording then recordedLines() else "nothing is recorded yet: rec(thing, ...) starts it"
+	end
+	hosted(function()
+		if recording == nil or recording.isRead then
+			for _, undo in if recording then recording.undo else {} do
+				undo()
+			end
+			recording = { started = os.clock(), entries = {}, latest = {}, calls = {}, undo = {} }
+		end
+		local module = nil
+		for index = 1, things.n do
+			local thing = things[index]
+			if typeof(thing) == "table" then
+				module = thing
+				if type(things[index + 1]) ~= "string" then
+					for name, member in table.clone(module) do
+						if type(member) == "function" and type(name) == "string" then
+							spy(module, name)
+						end
+					end
+				end
+			elseif type(thing) == "string" and module then
+				spy(module, thing)
+			elseif typeof(thing) ~= "Instance" then
+				error(`rec takes instances, players and modules; its argument {index} is {thing}`, 0)
+			elseif thing:IsA("RemoteFunction") or thing:IsA("BindableFunction") then
+				error(`nothing can listen in on the {thing.ClassName} {thing.Name}; record the module function it calls: rec(Module, "Fn")`, 0)
+			else
+				follow(thing)
+			end
+		end
+	end)
+	return nil
+end
+
+function steps.saved(...)
+	local who = person(...)
+	if not onServer then
+		return "a client cannot read saves; ask the server: rbx l --server 'return saved(me)'"
+	end
+	local calls = script:GetAttribute("Stores")
+	if calls == nil then
+		return "Renium sees the game's stores and keys only in a Play started with --saves copy (rbx play -r --saves copy); without it name them: game:GetService('DataStoreService'):GetDataStore(STORE):GetAsync(KEY)"
+	end
+	local stores = game:GetService("DataStoreService")
+	local options = Instance.new("DataStoreGetOptions")
+	options.UseCache = false
+	local id = `{if who.UserId < 0 then "%" else "%f[%d]"}{who.UserId}%f[^%d]`
+	local values, empty, others, open = {}, {}, {}, 0
+	for _, call in HttpService:JSONDecode(calls) do
+		local name, scope, key, ordered = call[1], call[2], call[3], call[4]
+		local title = `{if name == "" then "global store" else name}/{key}`
+		if not string.find(key, id) and not string.find(key, who.Name, 1, true) then
+			table.insert(others, title)
+			continue
+		end
+		open += 1
+		task.spawn(function()
+			local ok, value = pcall(function()
+				if ordered then
+					return (stores:GetOrderedDataStore(name, scope):GetAsync(key))
+				end
+				local store = if name == ""
+					then stores:GetGlobalDataStore()
+					else stores:GetDataStore(name, scope)
+				return (store:GetAsync(key, options))
+			end)
+			if not ok then
+				values[title] = `error: {value}`
+			elseif value == nil then
+				table.insert(empty, title)
+			else
+				values[title] = value
+			end
+			open -= 1
+		end)
+	end
+	while open > 0 do
+		task.wait()
+	end
+	if next(values) then
+		return values
+	elseif #empty > 0 then
+		return `nothing is saved for {who.Name} yet; the game read {table.concat(empty, ", ")}`
+	end
+	table.sort(others)
+	return `the game has read and written no key with {who.Name} or {who.UserId} in it`
+		.. (if #others > 0 then `; its keys: {table.concat(others, ", ", 1, math.min(#others, 10))}` else ", nor any other key")
+end
+
+-- `_Index` holds what the packages next to it link to, under the same names.
+local function modulesIn(homes)
+	local byName = {}
+	for _, home in homes do
+		for _, item in home:GetDescendants() do
+			if item:IsA("ModuleScript") and item ~= script and not item:FindFirstAncestor("_Index") then
+				local same = byName[item.Name] or {}
+				byName[item.Name] = same
+				table.insert(same, item)
+			end
+		end
+	end
+	return byName
+end
+
+local function gameModules()
+	local homes = { game:GetService("ReplicatedStorage"), game:GetService("ReplicatedFirst") }
+	if onServer then
+		table.insert(homes, game:GetService("ServerScriptService"))
+		table.insert(homes, game:GetService("ServerStorage"))
+	else
+		table.insert(homes, Players.LocalPlayer:FindFirstChildOfClass("PlayerScripts"))
+		table.insert(homes, Players.LocalPlayer:FindFirstChildOfClass("PlayerGui"))
+	end
+	return modulesIn(homes)
+end
+
+local function whyUnnamed(name, modules)
+	if onServer then
+		local onClient = modulesIn({ game:GetService("StarterPlayer"), game:GetService("StarterGui") })[name]
+		if onClient then
+			return `{name} is nil: {onClient[1]:GetFullName()} runs on the client; use it there with rbx lc`
+		end
+	end
+	local wanted, close = string.lower(name), {}
+	for other in modules do
+		local lower = string.lower(other)
+		if
+			string.find(lower, wanted, 1, true)
+			or string.find(wanted, lower, 1, true)
+			or string.sub(lower, 1, 4) == string.sub(wanted, 1, 4)
+		then
+			table.insert(close, other)
+		end
+	end
+	table.sort(close)
+	return `{name} is nil: no local, global or ModuleScript here has that name`
+		.. (if #close > 0 then `; close to it: {table.concat(close, ", ", 1, math.min(#close, 5))}` else "")
+end
+
+return function(wanted, ...)
+	local values, unnamed = table.pack(...), {}
+	local modules, inWorld = nil, nil
+	for index, name in wanted do
+		if values[index] ~= nil then
+			continue
+		end
+		local number = if name == "me" then 1 else tonumber(string.match(name, "^p([1-8])$"))
+		if number then
+			local started = os.clock()
+			while #Players:GetPlayers() == 0 and os.clock() - started < SPAWN_SECONDS do
+				task.wait()
+			end
+			local present = sortedPlayers()
+			values[index] = if name == "me" and Players.LocalPlayer then Players.LocalPlayer else present[number]
+			if values[index] == nil then
+				table.insert(unnamed, `{name} is nil: this Play has {#present} players now`)
+			end
+			continue
+		elseif steps[name] then
+			values[index] = steps[name]
+			continue
+		end
+		modules = modules or gameModules()
+		local same = modules[name]
+		if same == nil then
+			inWorld = inWorld or modulesIn({ workspace })
+			same = inWorld[name]
+		end
+		if same == nil then
+			table.insert(unnamed, whyUnnamed(name, modules))
+		elseif #same > 1 then
+			local paths = {}
+			for _, module in same do
+				table.insert(paths, module:GetFullName())
+			end
+			error(`{#same} modules are called {name}: {table.concat(paths, ", ")}; require the one you mean by its path`, 0)
+		else
+			local value = require(same[1])
+			values[index] = value
+			if type(value) == "table" then
+				moduleNames[value] = name
+			end
+		end
+	end
+	return table.concat(unnamed, "; "), table.unpack(values, 1, #wanted)
+end

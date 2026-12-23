@@ -18,7 +18,7 @@ pub(crate) mod missing;
 pub(crate) mod query;
 pub(crate) mod references;
 pub(crate) mod tree_text;
-mod value_text;
+pub(crate) mod value_text;
 
 use crate::app::output::{OutputMode, ReportedFailure, print_json_output};
 use crate::app::timing::current_millis;
@@ -1037,11 +1037,8 @@ pub(super) fn ensure_bytecode_service_path_segments(
     }
 }
 
-/// For a Luau error "X is not a valid member of Class "Service.Path"": the
-/// names nearest to X that the saved place has at that path, or that X is
-/// there in the saved place, as a line to print under the error. Nothing
-/// when the project has no store of that service, no one instance at the
-/// path, or no name like X there.
+/// For a Luau error "X is not a valid member of Class "Service.Path"": that X
+/// is there in the saved place, as a line to print under the error.
 pub(crate) fn saved_children_line(error: &str) -> Option<String> {
     saved_children_line_in(Path::new("."), Path::new("src"), error)
 }
@@ -1066,28 +1063,13 @@ pub(crate) fn saved_children_line_in(root: &Path, src: &Path, error: &str) -> Op
     let [index] = high_level_match_path_candidates(&ctx, &segments)[..] else {
         return None;
     };
-    let mut names = Vec::new();
-    for child in ctx.children_by_parent.get(index)? {
-        let name = ctx.document.instances[*child].name.as_str();
-        if !names.contains(&name) {
-            names.push(name);
-        }
-    }
-    if names.contains(&missing) {
-        return Some(format!(
+    ctx.children_by_parent
+        .get(index)?
+        .iter()
+        .any(|child| ctx.document.instances[*child].name == missing)
+        .then(|| format!(
             "the saved place has {missing} in {path}; it is not there in this session (not replicated or streamed in yet, or removed by a script)"
-        ));
-    }
-    // A name with nothing like it there is a method or property that was
-    // misspelled, which the children would not explain.
-    let nearest = closest_property_names(missing, names.iter().copied());
-    if nearest.is_empty() {
-        return None;
-    }
-    Some(format!(
-        "{path} has no {missing} in the saved place; nearest: {}",
-        nearest.join(", ")
-    ))
+        ))
 }
 
 fn high_level_match_path_candidates(
@@ -2330,7 +2312,7 @@ fn property_not_found_message(
     message
 }
 
-fn reflected_property_names(class_name: &str) -> Vec<&'static str> {
+pub(crate) fn reflected_property_names(class_name: &str) -> Vec<&'static str> {
     let Ok(database) = rbx_reflection_database::get() else {
         return Vec::new();
     };

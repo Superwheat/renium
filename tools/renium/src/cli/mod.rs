@@ -1073,10 +1073,10 @@ pub(crate) fn unknown_command_error(path: &[String]) -> anyhow::Error {
 #[derive(Clone, clap::Args)]
 pub(super) struct BridgeConnectionArgs {
     #[arg(
-        help = "Seconds to wait for a Studio connection",
+        help = "Seconds to wait for a Studio connection (one that is starting gets 120 anyway). More than 8 also waits for a turn: while Studio is busy with another request, and before `play -s`, `test` and Edit changes until the Play running there has ended",
         short,
         long,
-        default_value_t = 8.0
+        default_value_t = crate::automation::presence::DEFAULT_WAIT_SECONDS
     )]
     pub(super) wait_seconds: f64,
     #[arg(
@@ -1177,9 +1177,13 @@ impl ProjectSourceArgs {
 impl BridgeConnectionArgs {
     pub(crate) fn default_connection() -> Self {
         Self {
-            wait_seconds: 8.0,
+            wait_seconds: crate::automation::presence::DEFAULT_WAIT_SECONDS,
             ports: "8781,8782".to_string(),
         }
+    }
+
+    pub(crate) fn waits_for_turn(&self) -> bool {
+        crate::automation::presence::waits_for_turn(self.wait_seconds)
     }
 }
 
@@ -1744,6 +1748,8 @@ pub(super) struct StudioDeviceArgs {
         value_name = "FILE.png"
     )]
     pub(super) shot: Option<Option<PathBuf>>,
+    #[command(flatten)]
+    pub(super) screen: ScreenReadArgs,
     #[arg(
         long,
         help = "portrait, landscape, landscape-left, landscape-right, landscape-sensor, or sensor"
@@ -2031,7 +2037,7 @@ pub(super) struct StartStopPlayArgs {
     #[arg(help = "Stop the session", short = 'x', long)]
     pub(super) stop: bool,
     #[arg(
-        help = "Stop the running session, then start it again with the players and mode it was started with (-p/--mode override)",
+        help = "Stop the running session, then start it again as the last start was: its players and mode, --until and the other waits, --setup, --at, --device and --saves. A part given anew replaces that part; --plain drops them all but players and mode",
         short,
         long,
         conflicts_with = "stop"
@@ -2073,7 +2079,7 @@ pub(super) struct StartStopPlayArgs {
     #[arg(help = BLOCK_HTTP_HELP, long)]
     pub(super) block_http: bool,
     #[arg(
-        help = "After starting, wait until this Luau expression is true on the server, or on the client when it reads PlayerGui or LocalPlayer",
+        help = "After starting, wait until this Luau expression is true on the server, or on the client when it reads PlayerGui or LocalPlayer or is written in paths (Shop.Window, 'Shop.Title.Text~=\"\"')",
         long,
         value_name = "LUAU",
         allow_hyphen_values = true,
@@ -2100,7 +2106,7 @@ pub(super) struct StartStopPlayArgs {
         help = "Seconds to wait for --until, --client-until and --until-console, up to 3600; --result and --client-result may run for what is left of it (10 at least)",
         short = 't',
         long,
-        default_value_t = 120.0,
+        default_value_t = crate::studio::automation::DEFAULT_UNTIL_SECONDS,
         value_parser = run_limit_argument
     )]
     pub(super) until_timeout: f64,
@@ -2121,11 +2127,24 @@ pub(super) struct StartStopPlayArgs {
     )]
     pub(super) client_result: Option<String>,
     #[arg(
-        help = "Return as soon as the session runs, without waiting for its players to join (a start waits up to 60 s for them and reports `playersReady: false` when they do not)",
+        help = "Return as soon as the session runs. Without this a start waits until every player has joined, stands in the game and has his leaderstats, tools, attributes and UI; one whose game spawns nobody by itself is not waited for",
         long,
         conflicts_with_all = ["until", "stop", "kill_orphans"]
     )]
     pub(super) no_ready: bool,
+    #[arg(
+        help = "Start without the project's start condition and without what a restart repeats",
+        long,
+        conflicts_with_all = ["stop", "kill_orphans", "add_players", "leave"]
+    )]
+    pub(super) plain: bool,
+    #[arg(
+        help = "Once --until holds, keep it as the project's start condition (RENIUM/start.luau, committed, never synced): every later start and test waits for it first. Delete the file to drop it",
+        long,
+        requires = "until",
+        conflicts_with = "plain"
+    )]
+    pub(super) remember: bool,
     #[arg(
         help = "Once the first player's character exists, stand it on this instance (a path such as Workspace.Lobby.SpawnPad) or at a position x,y,z, before --until; the result carries `at`",
         long,
@@ -2192,6 +2211,8 @@ pub(super) struct StartStopPlayArgs {
         conflicts_with_all = ["stop", "add_players", "leave", "kill_orphans"]
     )]
     pub(super) shot: Option<Option<PathBuf>>,
+    #[command(flatten)]
+    pub(super) screen: ScreenReadArgs,
     #[arg(skip)]
     pub(super) stop_on_failure: bool,
     #[arg(skip)]
@@ -2231,13 +2252,18 @@ pub(super) struct TestPlayArgs {
     #[arg(num_args = 0.., value_name = "PATH", help = "Push only these scripts or paths before Play (no paths pushes all changes)", long)]
     pub(super) push: Option<Vec<PathBuf>>,
     #[arg(
-        help = "Restart if a session is already running (automatic with --push)",
+        help = "Restart if a session is already running (automatic with --push, unless -w waits for a turn)",
         short,
         long
     )]
     pub(super) restart: bool,
     #[arg(help = "Leave the Play session running after checks finish", long)]
     pub(super) keep_open: bool,
+    #[arg(
+        help = "Start without the project's start condition (RENIUM/start.luau)",
+        long
+    )]
+    pub(super) plain: bool,
     #[arg(
         help = "Launch a server and N clients (N=1 requires --mode play)",
         short,
@@ -2265,7 +2291,7 @@ pub(super) struct TestPlayArgs {
     )]
     pub(super) at: Option<String>,
     #[arg(
-        help = "Wait until this Luau expression is true on the server, or on the client when it reads PlayerGui or LocalPlayer",
+        help = "Wait until this Luau expression is true on the server, or on the client when it reads PlayerGui or LocalPlayer or is written in paths (Shop.Window, 'Shop.Title.Text~=\"\"')",
         long,
         value_name = "LUAU",
         allow_hyphen_values = true
@@ -2316,6 +2342,8 @@ pub(super) struct TestPlayArgs {
         value_name = "FILE.png"
     )]
     pub(super) shot: Option<Option<PathBuf>>,
+    #[command(flatten)]
+    pub(super) screen: ScreenReadArgs,
     #[arg(help = "Return the last N console entries", long, value_name = "N")]
     pub(super) console: Option<u64>,
     #[arg(
@@ -2338,7 +2366,7 @@ pub(super) struct TestPlayArgs {
 
 impl TestPlayArgs {
     pub(super) fn into_play_args(self) -> StartStopPlayArgs {
-        let restart = self.restart || self.push.is_some();
+        let restart = self.restart || self.push.is_some() && !self.bridge.waits_for_turn();
         StartStopPlayArgs {
             owned_launch: None,
             fixture: self.fixture,
@@ -2359,6 +2387,8 @@ impl TestPlayArgs {
             result: self.result,
             client_result: self.client_result,
             no_ready: false,
+            plain: self.plain,
+            remember: false,
             at: self.at,
             console: self.console,
             stop_after: !self.keep_open,
@@ -2369,6 +2399,7 @@ impl TestPlayArgs {
             kill_orphans: false,
             push: self.push,
             shot: self.shot,
+            screen: self.screen,
             stop_on_failure: !self.keep_open,
             session_device: None,
         }
@@ -2779,6 +2810,22 @@ pub(super) struct TypeArgs {
     pub(super) enter: bool,
 }
 
+#[derive(Default, clap::Args)]
+pub(crate) struct ScreenReadArgs {
+    #[arg(
+        help = "Read these on the client once its screen is still and return them as read: Shop.Window (shown or why not, text, size, center), Shop.Title.Text, me@Coins",
+        long,
+        value_name = "PATH",
+        num_args = 1..
+    )]
+    pub(crate) read: Vec<String>,
+    #[arg(
+        help = "Read and capture at once instead of first waiting, up to 1.5 s, for the screen to come to rest",
+        long
+    )]
+    pub(crate) no_settle: bool,
+}
+
 #[derive(Parser)]
 pub(super) struct WaitUntilArgs {
     #[arg(long, help = "End at the first expression error")]
@@ -2792,7 +2839,7 @@ pub(super) struct WaitUntilArgs {
     #[command(flatten)]
     pub(super) bridge: BridgeConnectionArgs,
     #[arg(
-        help = "Luau expression, or a chunk that returns one, that must become true; or a duration such as 30s, 500ms or 2m to wait that long",
+        help = "What must become true: paths on a client's screen (Trade.Window, 'not Trade.Window', 'Trade.Ask.Text~=\"\" and me@Coins>=50', 'A|B'), a Luau expression (RoundService.State == \"Playing\": any module by its name), or a chunk that returns one; or a duration such as 30s, 500ms or 2m to wait that long",
         value_name = "LUAU_CONDITION",
         allow_hyphen_values = true
     )]
@@ -2835,6 +2882,11 @@ pub(super) struct WaitUntilArgs {
         help = "Capture the selected client or Studio as soon as the condition holds or the wait ends unmet; pass FILE.png only to keep it"
     )]
     pub(super) shot: Option<Option<PathBuf>>,
+    #[command(flatten)]
+    pub(super) screen: ScreenReadArgs,
+    /// The condition, not the caller, chose the client.
+    #[arg(skip)]
+    pub(super) client_chosen: bool,
     /// Seconds a longer wait has run before this slice of it.
     #[arg(skip)]
     pub(super) waited: f64,
@@ -2904,6 +2956,11 @@ pub(super) struct ShotArgs {
     pub(super) annotate: Option<String>,
     #[arg(long,value_name="SECONDS",num_args=0..=1,default_missing_value="5",help="Wait up to this long for visible images (default 5 seconds)")]
     pub(super) wait_assets: Option<f64>,
+    #[arg(
+        long,
+        help = "Capture a running client at once instead of first waiting, up to 1.5 s, for its screen to come to rest"
+    )]
+    pub(super) no_settle: bool,
     #[command(flatten)]
     pub(super) bridge: BridgeConnectionArgs,
     #[arg(

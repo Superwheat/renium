@@ -86,7 +86,7 @@ impl Visitor for Reads {
     }
 }
 
-fn unwrapped(mut expression: &Expression) -> &Expression {
+pub(super) fn unwrapped(mut expression: &Expression) -> &Expression {
     while let Expression::Parentheses {
         expression: inner, ..
     } = expression
@@ -233,14 +233,123 @@ impl ConditionParts {
     }
 }
 
+/// The words a condition in Luau starts with.
+const LUAU_STARTS: &[&str] = &[
+    "Enum",
+    "Workspace",
+    "_G",
+    "bit32",
+    "buffer",
+    "coroutine",
+    "debug",
+    "do",
+    "false",
+    "for",
+    "function",
+    "game",
+    "if",
+    "local",
+    "math",
+    "nil",
+    "os",
+    "p1",
+    "p2",
+    "p3",
+    "p4",
+    "p5",
+    "p6",
+    "p7",
+    "p8",
+    "plugin",
+    "repeat",
+    "return",
+    "script",
+    "shared",
+    "string",
+    "table",
+    "task",
+    "true",
+    "utf8",
+    "vector",
+    "while",
+    "workspace",
+];
+
+const COMPARISONS: [char; 5] = ['=', '~', '<', '>', '!'];
+
+/// `text` at each `separator` that another path follows: a label may hold the
+/// word too.
+fn split_paths<'a>(text: &'a str, separator: &str) -> Vec<&'a str> {
+    let mut parts = Vec::new();
+    let mut from = 0;
+    for (at, _) in text.match_indices(separator) {
+        let rest = &text[at + separator.len()..];
+        let path_follows = rest.trim_start().starts_with("not ")
+            || rest
+                .split_whitespace()
+                .take(2)
+                .any(|word| word.contains(['.', '@', '=', '<', '>', '~']));
+        if path_follows {
+            parts.push(&text[from..at]);
+            from = at + separator.len();
+        }
+    }
+    parts.push(&text[from..]);
+    parts
+}
+
+/// Whether a condition is written in paths, which a client reads from its
+/// screen, and not in Luau: `Trade.Window`, `not Trade.Window`,
+/// `Trade.Ask.Text~="" and me@Coins>=50`, `Menu.Play|Menu.Resume`.
+pub(crate) fn screen_condition(condition: &str) -> bool {
+    let mut parts = condition
+        .split('|')
+        .flat_map(|alternative| split_paths(alternative, " or "))
+        .flat_map(|alternative| split_paths(alternative, " and "));
+    parts.all(|part| {
+        let part = part.trim();
+        let part = part.strip_prefix("not ").unwrap_or(part).trim_start();
+        let (path, value) = part
+            .find(COMPARISONS)
+            .map_or((part, ""), |at| part.split_at(at));
+        let value = value.trim_start_matches(COMPARISONS).trim();
+        let root = path
+            .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+            .next()
+            .unwrap_or_default();
+        let named = root.starts_with(|c: char| c.is_alphabetic() || c == '_')
+            || path
+                .strip_prefix('#')
+                .is_some_and(|id| id.starts_with(|c: char| c.is_ascii_digit()));
+        named
+            && (!LUAU_STARTS.contains(&root) || path.contains('@') || path.contains("::"))
+            && (!path.contains(" or ") || path.contains("::"))
+            && !path
+                .replace("::", "")
+                .contains(['(', ')', '{', '}', '"', '\'', ':', '+', '*', '/', '\n'])
+            && (value.starts_with(['"', '\''])
+                || value.starts_with("Enum.")
+                || value.parse::<f64>().is_ok()
+                || !value.contains(['(', ')', '.', '\n']))
+    })
+}
+
 /// The client a condition has to run on, by name or number: the one whose
-/// PlayerGui it looks into, or the first when it reads LocalPlayer.
+/// PlayerGui it looks into, or the first when it is written in paths or reads
+/// LocalPlayer.
 pub(crate) fn condition_client(condition: &str) -> Option<String> {
+    if screen_condition(condition) {
+        return Some("1".to_string());
+    }
     static NEXT: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
             r#"\bPlayerGui\b(?:["']\s*(?:,\s*[\w.]+\s*)?)?[)\]\s]*([A-Za-z]+|[~=]=|[^\s\w]?)"#,
         )
         .expect("valid PlayerGui pattern")
+    });
+    static NUMBER: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"(?:^|[^\w.:])p([1-8])\s*[.:]\s*(?:(?:FindFirst|WaitFor)Child(?:OfClass|WhichIsA)?\(\s*["'])?PlayerGui\b"#)
+            .expect("valid player number pattern")
     });
     static OWNER: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
@@ -257,23 +366,28 @@ pub(crate) fn condition_client(condition: &str) -> Option<String> {
     Some(
         OWNER
             .captures(condition)
+            .or_else(|| NUMBER.captures(condition))
             .map(|found| found[1].to_string())
             .filter(|name| name != "LocalPlayer")
             .unwrap_or_else(|| "1".to_string()),
     )
 }
 
-/// The parent's full name and the child's name in a Luau error about a
-/// missing member.
-pub(super) fn missing_member(error: &str) -> Option<(String, String)> {
+/// The parent's class and full name and the child's name in a Luau error about
+/// a missing member.
+pub(super) fn missing_member(error: &str) -> Option<(String, String, String)> {
     let (name, owner) = error.split_once(" is not a valid member of ")?;
-    let (_, path) = owner.split_once('"')?;
+    let (class, path) = owner.split_once('"')?;
     let (path, _) = path.rsplit_once('"')?;
-    Some((path.to_string(), name.rsplit(": ").next()?.to_string()))
+    Some((
+        class.trim().to_string(),
+        path.to_string(),
+        name.rsplit(": ").next()?.to_string(),
+    ))
 }
 
 /// The names a body indexes with the key of an "attempt to index nil" error
-/// and never declares or assigns.
+/// and never declares or assigns. `p2` is no such name: he may still join.
 pub(super) fn undeclared_names(body: &str, error: &str) -> Vec<String> {
     let Some((_, key)) = error.split_once("attempt to index nil with '") else {
         return Vec::new();
@@ -289,10 +403,11 @@ pub(super) fn undeclared_names(body: &str, error: &str) -> Vec<String> {
     })
     .unwrap_or_default();
     names.retain(|name| {
-        Regex::new(&format!(
-            r"\b(?:local|for|function)\b[^=]*\b{name}\b|\b{name}\b\s*(?:=[^=]|,)"
-        ))
-        .is_ok_and(|declared| !declared.is_match(body))
+        !matches!(name.as_bytes(), b"me" | [b'p', b'1'..=b'8'])
+            && Regex::new(&format!(
+                r"\b(?:local|for|function)\b[^=]*\b{name}\b|\b{name}\b\s*(?:=[^=]|,)"
+            ))
+            .is_ok_and(|declared| !declared.is_match(body))
     });
     names
 }
@@ -388,6 +503,48 @@ mod tests {
     }
 
     #[test]
+    fn a_condition_in_paths_is_read_from_a_client() {
+        for condition in [
+            "Trade.Window",
+            "MainMenu",
+            "not Trade.Window",
+            "Trade.Window.Countdown.Text~=\"\"",
+            "Trade.Ask.Text ~= 'a (b)' and LocalPlayer@Coins >= 50",
+            "Trade.Window or not Trade.Ask and me@Coins >= 50",
+            "me.leaderstats.Coins >= 5",
+            "Trade::This or that",
+            "Trade.Ask.Text~\"won and lost\"",
+            "Menu.Play|Menu.Resume",
+            "Menu::Terms and Conditions",
+            "Shop.List.Row[2].Price.Text=1.5",
+            "Shop.List.Visible == true",
+            "Workspace.Door@Open",
+            "Players.LocalPlayer.leaderstats.Coins > 10",
+            "Shop.Buy.AutomaticSize=Enum.AutomaticSize.XY",
+        ] {
+            assert!(screen_condition(condition), "{condition}");
+            assert_eq!(condition_client(condition).as_deref(), Some("1"));
+        }
+        for condition in [
+            "workspace.Door.Open.Value",
+            "workspace:GetAttribute('Ready') ~= nil",
+            "game.Players.LocalPlayer.PlayerGui.Main.Shop.Visible",
+            "local gui = Main return gui.Shop.Visible",
+            "return Main.Shop",
+            "Players:GetPlayers()[1] ~= nil",
+            "Trade.Window and workspace.Door.Open.Value",
+            "Trade.Window or workspace.Door.Open.Value",
+            "p2.PlayerGui.Main.Shop.Visible",
+            "#game.Players:GetPlayers() > 1",
+            "ready()",
+            "true",
+            "30s",
+        ] {
+            assert!(!screen_condition(condition), "{condition}");
+        }
+    }
+
+    #[test]
     fn a_condition_that_looks_into_a_player_gui_belongs_to_that_client() {
         for (condition, client) in [
             ("game.Players.LocalPlayer.PlayerGui.Main.Shop.Visible", "1"),
@@ -397,6 +554,8 @@ mod tests {
                 "1",
             ),
             ("game.Players.Ann.PlayerGui.Main.Shop.Visible", "Ann"),
+            ("me.PlayerGui.Main.Shop.Visible", "1"),
+            ("p2.PlayerGui.Main.Shop.Visible", "2"),
             (
                 "game.Players['Ann']:WaitForChild('PlayerGui', 5).Main.Shop.Visible",
                 "Ann",
@@ -433,7 +592,11 @@ mod tests {
             missing(
                 "ServerScriptService.Runner_3:45: Buy Button is not a valid member of Folder \"Workspace.Lobby\""
             ),
-            ("Workspace.Lobby".to_string(), "Buy Button".to_string())
+            (
+                "Folder".to_string(),
+                "Workspace.Lobby".to_string(),
+                "Buy Button".to_string()
+            )
         );
         let names = |body: &str| {
             undeclared_names(body, "Runner:3: attempt to index nil with 'LocalPlayer'")
@@ -447,6 +610,7 @@ mod tests {
             "Players = shared.Players return Players.LocalPlayer",
             "return shared.Players.LocalPlayer",
             "return Players.LocalPlayers",
+            "return p2.LocalPlayer",
         ] {
             assert!(names(body).is_empty(), "{body}");
         }

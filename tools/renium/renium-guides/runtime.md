@@ -8,10 +8,11 @@ See [playtest](playtest.md) for the main workflow.
 rbx l "return game.PlaceId"
 rbx l --server "return shared.RoundHandler.GameState"   # play server only; fails if none
 rbx l --edit "return workspace.Name"                     # Edit window even during Play
-rbx lc "return game.Players.LocalPlayer.Name" 1
+rbx lc "return me.Name" 1
 rbx wait 'shared.RoundHandler ~= nil' -t 30   # server; -p N for a client
 rbx wait --server 'shared.RoundHandler ~= nil' --result 'shared.RoundHandler.GameState' -t 30
-rbx wait -p 1 'game.Players.LocalPlayer.PlayerGui.Main.Visible' --shot
+rbx wait 'RoundService.State == "Playing"' --result RoundService.Players -t 30   # any module by its name
+rbx wait -p 1 'Main.Shop and me@Coins>=50' --read Main.Shop.Title.Text --shot
 rbx co --server --level error -n 20
 rbx co -p 1 --grep "round|tag" -n 20
 ```
@@ -31,6 +32,29 @@ What a run costs is its code plus its result, so:
 - Code you will run again is sent once: keep it in a file and pass the values, `rbx l -f probe.luau -a "Car 2" -a 5`, read in the file as `local name, n = ...` (`-a` takes JSON, or any other text as a string).
   A function stored in `shared` (`shared.speed = function(name) ... end`, later `return shared.speed("Car 2")`) lasts for the Studio session in Edit and the Play session on the server and each client, but keeps the `require` cache and the `print` of the run that defined it: define it again after a module changes, and have it return what it finds.
 - How the code is spelled does not matter: spaces, line breaks and short names change the count by a percent or two.
+
+## Names and steps in Play
+
+Every chunk that runs in Play (`l`, `lc`, `wait`, `--until`, `--setup`, `--server`, `--client`, `--result`) has these names, with no `require`, `GetPlayers()` or `WaitForChild` before them. A local, a global or a Luau name of your own wins, and Edit has none of them.
+
+- `me` is the client's own player, on the server the first one; `p1` to `p8` are the players in the order of the clients. A chunk that names one waits up to 5 s for the first player to join.
+- `char(p)`, `root(p)`, `hum(p)` (`me` without an argument) belong to the living character: a dead player is waited for until he has respawned, and when he does not the error says why (`Ann is dead and did not respawn within 5 s; CharacterAutoLoads is off, ...`).
+- The name of any ModuleScript is what `require` returns for it in the running game: `DataService.get(me).Coins`. Two modules of one name are an error with both paths.
+- `stand(who, where)` puts a character on a part, model, attachment, position or CFrame, or beside a player or NPC, at the right height and with no speed, and watches until he rests. It returns `on` (what is under his feet), `at` and `touched`, and only when it happened `died`, `moved` (the game took him elsewhere) or `gone` (the part was removed, such as a pickup).
+- `change(what, act, seconds)` reads `what` (a function, a value object, or a table of them), runs `act` and returns `before`, `after` and `seconds` as soon as the value has changed and rests, for a table only the fields that changed. `note` says `unchanged for 5 s` when nothing did; `act` holds what the act returned or its error.
+- `till(condition, seconds)` returns the condition's value and the seconds it took, or `false` and what it was at the end (10 s).
+- `rec(thing, ...)` records from now on, across chunks: health, deaths and respawns of a player or NPC, attributes, value objects, `leaderstats`, children that come and go, what a remote or bindable receives, and the calls of a module with what they returned (`rec(Shop, "Buy")`, or `rec(Shop)` for all of its functions). `rec()` returns the lines with their times. It follows a respawned character and a replaced object of the same name. The next `rec(thing)` after a read starts over and puts recorded functions back.
+- `saved(who)` returns every key with the player's id or name that the game has read or written, as `Store/key`, from a Play started with `--saves copy`. It never writes.
+
+```powershell
+rbx l --server "return stand(me, workspace.Lobby.Coin), change(function() return DataService.get(me).Coins end, function() Shop.Buy(me, 'Sword') end)"
+rbx l --server "rec(me, Shop) stand(me, workspace.Map.Lava) task.wait(3) return rec()"
+```
+
+These report what the game did and throw only when they cannot run at all, so they need no `pcall` and no check around them.
+A `return` with several values or fields keeps the good ones when one fails: `{"coins":40,"level":"error: attempt to index nil with 'Level'"}`. An unknown child or property names the nearest ones there are, or what the instance holds.
+
+## Wait and measure
 
 Wait for what cannot be set (loading, replication); a state the game reaches by its own flow, such as a round ending, is set directly instead (see [playtest](playtest.md)).
 To wait for runtime state, use `rbx wait EXPR -t SECONDS` (returns the value; 60 s unless `-t` says otherwise, up to an hour), never a shell loop of `l` calls with sleeps; use `--shot` for a capture when the wait ends. Reserve `rbx wait 30s` (also `500ms`, `2m`) for a fixed sampling window.

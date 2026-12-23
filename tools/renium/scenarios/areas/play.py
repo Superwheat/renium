@@ -311,9 +311,9 @@ def play_refusals_before_studio(ctx: Context):
 
 
 def restart_keeps_or_overrides_the_shape(ctx: Context):
-    """PLAY-005: play -r restarts ordinary Play with a new launch and the pushed script; -r -p 2 switches
-    to a two-client session and says so."""
-    started = _play(ctx)
+    """PLAY-005: play -r restarts ordinary Play with a new launch, the pushed script and the last start's
+    wait and position; -r -p 2 switches to a two-client session and says so."""
+    started = _play(ctx, "--until", "workspace.Props", "--at", "0,20,0")
     try:
         ctx.write(MAIN, 'print("main2")\n')
         ctx.rbx("ps", MAIN, "--yes", timeout=120)
@@ -321,9 +321,13 @@ def restart_keeps_or_overrides_the_shape(ctx: Context):
         ctx.expect(restarted.get("restarted") is True and restarted.get("action") == "start" and restarted.get("mode") == "play", f"play -r: {restarted.json}")
         ctx.expect(restarted.get("launchNonce") != started.get("launchNonce"), f"new launchNonce: {restarted.get('launchNonce')}")
         ctx.expect("restartNote" not in (restarted.json or {}), f"restartNote on a known launch: {restarted.json}")
+        ctx.expect_in("--until workspace.Props --at 0,20,0", str(restarted.get("repeated")), "repeated")
+        ctx.expect(restarted.pointer("/until/ok") is True and restarted.pointer("/at/moved") is True, f"play -r repeats: {restarted.json}")
+        ctx.expect(len(restarted.get("ready") or []) == 1 and "Player1" in restarted.get("ready")[0], f"ready: {restarted.get('ready')}")
         main2 = _poll(ctx, lambda: ctx.rbx("co", "--server", "--grep", "^main2$", timeout=60).get("matched") == 1)
         ctx.expect(main2, "the restarted session runs the pushed script (co --server --grep ^main2$)")
-        multi = ctx.rbx("play", "-r", "-p", "2", timeout=300)
+        multi = ctx.rbx("play", "-r", "-p", "2", "--plain", timeout=300)
+        ctx.expect("repeated" not in (multi.json or {}) and len(multi.get("ready") or []) == 2, f"play -r --plain: {multi.json}")
         ctx.expect(multi.get("mode") == "multi" and "restarted the 2-client session" in str(multi.get("restartNote")), f"play -r -p 2: {multi.json}")
     finally:
         _stop(ctx)

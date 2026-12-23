@@ -20,9 +20,10 @@ use super::{
     resolve_player_window,
 };
 use super::{
-    VirtualInputFailure, input_target, note_system_ui, send_virtual_input, virtual_click_actions,
-    virtual_wait_actions, wait_for_player_bridge,
+    VirtualInputFailure, add_screen, input_target, note_system_ui, read_screen, send_virtual_input,
+    virtual_click_actions, virtual_wait_actions, wait_for_player_bridge,
 };
+use crate::cli::ScreenReadArgs;
 use crate::studio::bridge::BridgeServer;
 #[cfg(windows)]
 use crate::studio::bridge::BridgeTarget;
@@ -43,6 +44,10 @@ pub(super) struct InputRequest {
     profile_seconds: Option<f64>,
     #[serde(default)]
     time_action: bool,
+    #[serde(default)]
+    no_settle: bool,
+    #[serde(default)]
+    read: Vec<String>,
     #[serde(rename = "bridgePorts")]
     _bridge_ports: Option<String>,
     #[serde(rename = "bridgeWaitSeconds")]
@@ -57,7 +62,6 @@ struct InputAction {
     optional: bool,
     #[serde(default)]
     actionable: bool,
-    alternatives: Option<Vec<String>>,
     #[serde(alias = "key_code")]
     key: Option<String>,
     #[serde(alias = "text_inputs")]
@@ -273,7 +277,6 @@ fn drag_end(action: &InputAction) -> InputAction {
         trigger: None,
         optional: false,
         actionable: false,
-        alternatives: None,
         axis_x: None,
         axis_y: None,
         value: None,
@@ -413,7 +416,8 @@ fn virtual_input_commands(
                     .context("wait-for action requires a GUI path")?;
                 commands.push(json!({
                     "type": "wait-for",
-                    "path": path,"alternatives":action.alternatives,"actionable":action.actionable,
+                    "path": path,
+                    "actionable": action.actionable,
                     "ms": action.ms.unwrap_or(5_000).min(60_000),
                     "step": step,
                 }));
@@ -1381,6 +1385,8 @@ fn flush_non_gamepad_actions(
         actions,
         profile_seconds: ctx.request.profile_seconds.filter(|_| measure),
         time_action: measure && ctx.request.time_action,
+        no_settle: true,
+        read: Vec::new(),
         _bridge_ports: None,
         _bridge_wait_seconds: None,
     };
@@ -1725,11 +1731,56 @@ pub(crate) fn input_result(parameters: &Value, bridge: &BridgeServer) -> Result<
             "Use `rbx inp --profile 1 click PATH` with 0.25 through 10 seconds"
         );
     }
-    if let Some(player) = request.player.as_deref() {
+    let player = request.player.as_deref();
+    if let Some(player) = player {
         wait_for_player_bridge(bridge, player, 8.0)?;
     }
+    let settles = !request.no_settle && !request.time_action && request.profile_seconds.is_none();
+    let acts = settles
+        && request.actions.iter().any(|action| {
+            !matches!(
+                action.action,
+                InputActionKind::Wait | InputActionKind::WaitFor
+            )
+        });
+    let mut watched = false;
+    if acts {
+        let paths = request
+            .actions
+            .iter()
+            .filter_map(|action| action.path.as_deref())
+            .filter(|path| is_world_path(path))
+            .collect::<Vec<_>>();
+        watched = read_screen(bridge, player, json!({ "watch": paths })).is_ok();
+    }
+    let mut result = sent_input_result(&request, bridge)?;
+    if watched || !request.read.is_empty() {
+        let screen = read_screen(
+            bridge,
+            player,
+            json!({ "settle": settles, "changed": watched, "read": request.read }),
+        );
+        match &screen {
+            Ok(screen) if !screen["changed"].is_null() => {
+                result["changed"] = screen["changed"].clone();
+            }
+            Err(error) if watched => {
+                result["changed"] = json!(format!("unknown: {error:#}"));
+            }
+            _ => {}
+        }
+        let asked = ScreenReadArgs {
+            read: request.read,
+            no_settle: request.no_settle,
+        };
+        add_screen(&mut result, screen, &asked);
+    }
+    Ok(result)
+}
+
+fn sent_input_result(request: &InputRequest, bridge: &BridgeServer) -> Result<Value> {
     if request.actions.iter().any(is_gamepad_action) {
-        return gamepad_input_result(&request, bridge)
+        return gamepad_input_result(request, bridge)
             .map_err(|error| stopped_chain_error(error, &request.actions));
     }
     #[cfg(windows)]
@@ -1738,15 +1789,12 @@ pub(crate) fn input_result(parameters: &Value, bridge: &BridgeServer) -> Result<
         let use_os = os_input_preferred()
             && !request.time_action
             && request.profile_seconds.is_none()
-            && !request
-                .actions
-                .iter()
-                .any(|a| a.optional || a.actionable || a.alternatives.is_some())
+            && !request.actions.iter().any(|a| a.optional || a.actionable)
             && request.actions.iter().any(needs_window);
         let outcome = if use_os {
-            os_input_result_at(&request, bridge, 0, &mut sent)
+            os_input_result_at(request, bridge, 0, &mut sent)
         } else {
-            virtual_input_result_at(&request, bridge, 0, true, &mut sent)
+            virtual_input_result_at(request, bridge, 0, true, &mut sent)
         };
         if outcome.is_err() && sent {
             release_all_held_on_failure(bridge, request.player.as_deref(), use_os);
@@ -1754,7 +1802,7 @@ pub(crate) fn input_result(parameters: &Value, bridge: &BridgeServer) -> Result<
         outcome.map_err(|error| stopped_chain_error(error, &request.actions))
     }
     #[cfg(not(windows))]
-    virtual_input_result(&request, bridge)
+    virtual_input_result(request, bridge)
         .map_err(|error| stopped_chain_error(error, &request.actions))
 }
 
@@ -1929,7 +1977,8 @@ fn os_input_result_at(
                     .context("wait-for action requires a GUI path")?;
                 let command = json!({
                     "type": "wait-for",
-                    "path": path,"alternatives":action.alternatives,"actionable":action.actionable,
+                    "path": path,
+                    "actionable": action.actionable,
                     "ms": action.ms.unwrap_or(5_000).min(60_000),
                     "step": step_offset + index + 1,
                 });
@@ -2297,7 +2346,6 @@ mod tests {
             trigger: None,
             optional: false,
             actionable: false,
-            alternatives: None,
             axis_x: Some(x),
             axis_y: Some(y),
             value: None,
@@ -2318,7 +2366,6 @@ mod tests {
             trigger: Some("R2".to_string()),
             optional: false,
             actionable: false,
-            alternatives: None,
             axis_x: None,
             axis_y: None,
             value: Some(value),

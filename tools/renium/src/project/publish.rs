@@ -220,13 +220,7 @@ fn studio_place_version(status: &Value) -> Option<u64> {
 }
 
 fn ensure_play_stopped(status: &Value, allow_play: bool, publish_as: bool) -> Result<()> {
-    let playing = matches!(status["playState"].as_str(), Some("running" | "starting"))
-        || status["clients"].as_array().is_some_and(|clients| {
-            clients.iter().any(|client| {
-                matches!(client["role"].as_str(), Some("play-server" | "play-client"))
-            })
-        });
-    if !playing || allow_play {
+    if !crate::automation::presence::play_runs(status) || allow_play {
         return Ok(());
     }
     if publish_as {

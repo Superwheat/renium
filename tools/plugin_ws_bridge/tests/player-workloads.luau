@@ -1,0 +1,266 @@
+local fs = require("@lune/fs")
+local luau = require("@lune/luau")
+local roblox = require("@lune/roblox")
+
+local Vector3, CFrame, Enum = roblox.Vector3, roblox.CFrame, roblox.Enum
+local State = Enum.HumanoidStateType
+local source = fs.readFile("tools/plugin_ws_bridge/BridgePlayer.module.luau")
+local clock, workspace, floor
+
+local function signal()
+	local handlers = {}
+	return {
+		Connect = function(_, handler)
+			table.insert(handlers, handler)
+		end,
+		fire = function(...)
+			for _, handler in handlers do
+				handler(...)
+			end
+		end,
+	}
+end
+
+local Fake = {}
+Fake.__index = Fake
+local function new(class, parent, name, props)
+	local instance = setmetatable({
+		ClassName = class,
+		Name = name or class,
+		children = {},
+		attributes = {},
+		ChildAdded = signal(),
+		AttributeChanged = signal(),
+	}, Fake)
+	for key, value in props or {} do
+		instance[key] = value
+	end
+	if parent then
+		instance.Parent = parent
+		table.insert(parent.children, instance)
+		parent.ChildAdded.fire(instance)
+	end
+	return instance
+end
+function Fake:IsA(class)
+	return self.ClassName == class or class == "ValueBase" and self.ClassName == "IntValue"
+end
+function Fake:GetChildren()
+	return table.clone(self.children)
+end
+function Fake:FindFirstChild(name)
+	for _, child in self.children do
+		if child.Name == name then
+			return child
+		end
+	end
+	return nil
+end
+function Fake:FindFirstChildOfClass(class)
+	for _, child in self.children do
+		if child.ClassName == class then
+			return child
+		end
+	end
+	return nil
+end
+function Fake:IsDescendantOf(ancestor)
+	return self.Parent == ancestor
+end
+function Fake:GetFullName()
+	return `Workspace.{self.Name}`
+end
+function Fake:GetAttributes()
+	return table.clone(self.attributes)
+end
+function Fake:SetAttribute(name, value)
+	self.attributes[name] = value
+	self.AttributeChanged.fire(name)
+end
+function Fake:GetPivot()
+	return CFrame.new(self.position or Vector3.zero)
+end
+
+local function client()
+	clock = 0
+	workspace = new("Workspace")
+	function workspace:Raycast()
+		return if floor then { Instance = floor } else nil
+	end
+	floor = new("SpawnLocation", nil, "SpawnLocation", { Duration = 10 })
+	local player = new("Player", nil, "Player1", { CharacterAdded = signal() })
+	new("PlayerGui", player)
+	local backpack = new("Backpack", player)
+	local module = luau.load(source, {
+		environment = {
+			game = {
+				GetService = function()
+					return { LocalPlayer = player }
+				end,
+			},
+			workspace = workspace,
+			os = { clock = function() return clock end },
+			Enum = Enum,
+			Vector3 = Vector3,
+			RaycastParams = { new = function() return {} end },
+		},
+	})()
+	local watcher = module.create()
+	local function spawn(height)
+		local character = new("Model", nil, "Player1", { position = Vector3.new(0, 3, 0) })
+		local root = new("Part", character, "HumanoidRootPart", { Position = Vector3.new(0, 3, 0), Anchored = false })
+		new("Humanoid", character, "Humanoid", {
+			Health = 100,
+			MaxHealth = 100,
+			RootPart = root,
+			FloorMaterial = if height > 0 then Enum.Material.Air else Enum.Material.Plastic,
+			GetState = function(self)
+				return self.state or if self.FloorMaterial == Enum.Material.Air then State.Freefall else State.Running
+			end,
+		})
+		character.Parent = workspace
+		player.Character = character
+		player.CharacterAdded.fire(character)
+		return character, character:FindFirstChild("Humanoid")
+	end
+	local function ready(within, events, spawns)
+		local waiting
+		while clock <= within do
+			clock += 1 / 60
+			for at, event in events or {} do
+				if clock >= at then
+					events[at] = nil
+					event()
+				end
+			end
+			waiting = watcher.playerState({ spawns = spawns }).waiting
+			if waiting == nil then
+				return clock, nil
+			end
+		end
+		return clock, waiting
+	end
+	return { player = player, backpack = backpack, watcher = watcher, spawn = spawn, ready = ready }
+end
+
+do
+	local game = client()
+	local _, humanoid = game.spawn(5)
+	local landed = 0.5
+	local after = game.ready(10, {
+		[0.1] = function()
+			new("IntValue", new("Folder", game.player, "leaderstats"), "Coins", { Value = 0 })
+			new("ScreenGui", game.player:FindFirstChild("PlayerGui"), "Hud")
+		end,
+		[landed] = function()
+			humanoid.FloorMaterial = Enum.Material.Plastic
+		end,
+	})
+	assert(after - landed < 2 / 60, `a small place waits for nothing but the landing, took {after - landed} s more`)
+end
+
+do
+	local game = client()
+	game.spawn(0)
+	local after = game.ready(10, {
+		[0.2] = function()
+			new("Folder", game.player, "leaderstats")
+		end,
+		[0.4] = function()
+			new("Tool", game.backpack, "Sword")
+		end,
+		[0.6] = function()
+			game.player:SetAttribute("Loaded", true)
+		end,
+	})
+	assert(after > 0.89 and after < 0.94, `the last arrival decides, got {after}`)
+	for index = 1, 5 do
+		clock += 0.1
+		new("ScreenGui", game.player:FindFirstChild("PlayerGui"), "Notice")
+		game.player:SetAttribute("Loaded", index)
+		game.spawn(0)
+		new("Tool", game.backpack, "Sword")
+	end
+	assert(game.watcher.playerState({}).waiting == nil, "a notice that comes back and a respawn are nothing new")
+end
+
+do
+	local game = client()
+	game.spawn(0)
+	local events = {}
+	for index = 1, 110 do
+		events[index / 10] = function()
+			new("ScreenGui", game.player:FindFirstChild("PlayerGui"), `Row{index}`)
+		end
+	end
+	local _, waiting = game.ready(10, events)
+	assert(waiting == "is still being set up (PlayerGui.Row100 just appeared)", waiting)
+end
+
+do
+	local game = client()
+	local after = game.ready(10, {}, false)
+	assert(after < 0.35, `a game that spawns nobody by itself is not waited for, took {after}`)
+	assert(game.watcher.line() == "Player1 has no character (CharacterAutoLoads is off)", game.watcher.line())
+	game = client()
+	local _, waiting = game.ready(1)
+	assert(waiting == "has no character", "a character that Studio is about to spawn is waited for")
+	after = game.ready(10)
+	assert(after > 5 and after < 5.1, `a game that takes the character away is not waited for, took {after}`)
+end
+
+do
+	local game = client()
+	local character, humanoid = game.spawn(5)
+	clock = 1
+	local function waiting()
+		return game.watcher.playerState({}).waiting
+	end
+	assert(waiting() == "is in the air")
+	humanoid.state = State.Seated
+	assert(waiting() == nil, "a seat is no fall")
+	humanoid.state = nil
+	character:FindFirstChild("HumanoidRootPart").Anchored = true
+	assert(waiting() == nil, "a character held by a menu is no fall")
+	humanoid.Health = 0
+	assert(waiting() == "is dead")
+end
+
+do
+	local game = client()
+	local character = game.spawn(5)
+	character.position = Vector3.new(0, 50, 0)
+	local falling = {}
+	for step = 1, 60 do
+		falling[step / 60] = function()
+			character.position -= Vector3.new(0, 0.5, 0)
+		end
+	end
+	local after = game.ready(10, falling)
+	assert(after > 1.29 and after < 1.34, `a game that moves its characters itself is ready once he hangs still, took {after}`)
+end
+
+do
+	local game = client()
+	local character, humanoid = game.spawn(0)
+	new("ForceField", character)
+	local stats = new("Folder", game.player, "leaderstats")
+	new("IntValue", stats, "Coins", { Value = 0 })
+	new("IntValue", stats, "Stage", { Value = 2.504 })
+	new("Tool", character, "Sword")
+	for index = 1, 7 do
+		new("Tool", game.backpack, `Bow{index}`)
+	end
+	game.player:SetAttribute("Team", "Red")
+	game.player:SetAttribute("_internal", 1)
+	character:SetAttribute("Armor", 5)
+	humanoid.Health = 40
+	clock = 1.2
+	assert(
+		game.watcher.line()
+			== "Player1 stands on Workspace.SpawnLocation at 0,3,0; health 40/100; spawn shield for 9 s; leaderstats Coins 0, Stage 2.5; tools Sword (held), Bow1, Bow2, Bow3, Bow4, Bow5 +2; attributes Armor 5, Team Red",
+		game.watcher.line()
+	)
+	floor = nil
+	assert(string.find(game.watcher.line(), "Player1 is at 0,3,0;", 1, true), game.watcher.line())
+end

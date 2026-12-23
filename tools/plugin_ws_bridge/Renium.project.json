@@ -76,6 +76,9 @@
       "BridgeRuntimeApi": {
         "$path": "BridgeRuntimeApi.module.luau"
       },
+      "BridgePlayNames": {
+        "$path": "BridgePlayNames.module.luau"
+      },
       "BridgePerformance": {
         "$path": "BridgePerformance.module.luau"
       },
@@ -84,6 +87,12 @@
       },
       "BridgeWalk": {
         "$path": "BridgeWalk.module.luau"
+      },
+      "BridgeScreen": {
+        "$path": "BridgeScreen.module.luau"
+      },
+      "BridgePlayer": {
+        "$path": "BridgePlayer.module.luau"
       },
       "BridgeNetworkSimulation": {
         "$path": "BridgeNetworkSimulation.module.luau"

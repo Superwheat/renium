@@ -132,11 +132,11 @@ pub(super) const COMMAND_EXAMPLES: &[(&str, &str)] = &[
     ("co", "Examples:\n  rbx co --player 1 --limit 20"),
     (
         "l",
-        "Examples:\n  rbx l \"return game.PlaceId\"\n\nNote: Edit-mode chunks run in the plugin thread (auto-yielded by Renium's sandbox); yield with task.wait() in long loops.",
+        "Examples:\n  rbx l \"return game.PlaceId\"\n  rbx l --server \"return DataService.get(me).Coins, stand(me, workspace.Lobby.Pad)\"\n\nNames in every Play chunk (also lc, wait and the chunks of play and test); your own locals win:\n  me, p1 to p8                      players, numbered like the clients\n  char(p) root(p) hum(p)            of the living character, after a respawn if need be\n  Name                              the ModuleScript of that name, required\n  stand(who, where)                 put a character on a part, position or player; what happened next\n  change(what, act, seconds)        before, after and the seconds an act took to show\n  till(condition, seconds)          its value once it holds, or false and why not\n  rec(thing, ...) then rec()        record health, values, children, remotes, rec(Module, \"Fn\"); the lines\n  saved(who)                        what the stores hold for a player (with --saves copy)\n\nNote: Edit-mode chunks run in the plugin thread (auto-yielded by Renium's sandbox); yield with task.wait() in long loops.",
     ),
     (
         "lc",
-        "Examples:\n  rbx lc \"return game.PlaceId\" 1\n  rbx lc -f probe.luau 1\n  rbx lc -t 30 --detach probe \"state.n = 0 while true do state.n += 1 task.wait(1) end\" 1\n  rbx lc --collect probe 1 --stop",
+        "Examples:\n  rbx lc \"return hum(me).Health\" 1\n  rbx lc -f probe.luau 1\n  rbx lc -t 30 --detach probe \"state.n = 0 while true do state.n += 1 task.wait(1) end\" 1\n  rbx lc --collect probe 1 --stop",
     ),
     (
         "dev",
@@ -165,7 +165,7 @@ pub(super) const COMMAND_EXAMPLES: &[(&str, &str)] = &[
     ),
     (
         "play",
-        "Examples:\n  rbx play\n  rbx play -x\n  rbx play -s --until \"shared.RoundHandler ~= nil\" --result \"shared.RoundHandler:Snapshot()\"",
+        "Examples:\n  rbx play\n  rbx play -x\n  rbx play -r\n  rbx play -s -w 300\n  rbx play -s --until \"shared.Ready\" --remember\n  rbx play -s --until \"shared.RoundHandler ~= nil\" --result \"shared.RoundHandler:Snapshot()\"",
     ),
     (
         "test",
@@ -184,7 +184,7 @@ pub(super) const COMMAND_EXAMPLES: &[(&str, &str)] = &[
     ),
     (
         "wait",
-        "Examples:\n  rbx wait \"workspace:GetAttribute('Ready') ~= nil\" -c -t 20\n  rbx wait \"shared.RoundHandler ~= nil\" --result \"shared.RoundHandler:Snapshot()\"",
+        "Examples:\n  rbx wait -p 1 \"Shop.Window and me@Coins>=50\" --read Shop.Title.Text\n  rbx wait \"workspace:GetAttribute('Ready') ~= nil\" -c -t 20\n  rbx wait \"DataService.get(me)\" --result \"DataService.get(me).Coins\"",
     ),
     (
         "go",
@@ -196,7 +196,7 @@ pub(super) const COMMAND_EXAMPLES: &[(&str, &str)] = &[
     ),
     (
         "inp",
-        "Actions (name value): kd KEY, ku KEY, key KEY, hold KEY MS, stick L|R X,Y, trigger L2|R2 VALUE, text STRING, click PATH|X,Y, right PATH|X,Y, down/up PATH|X,Y, move PATH|X,Y, drag FROM TO [MS], su/sd PATH|X,Y, wait MS (also 300ms or 0.3s; up to 60s), wait-for PATH [5s|300ms], wait-any A|B [5s], wait-clickable PATH [5s], click-if-visible PATH, dismiss [X,Y], press LABEL|X,Y. On Windows Play clients the keys Roblox binds itself act as for a player (1-9 equip hotbar tools, Tab, Escape, F9), and click X,Y on a hotbar slot selects it. Gamepad actions are Windows Play clients only: buttons (ButtonA/B/X/Y, ButtonL1/R1/L2/R2/L3/R3, ButtonStart, ButtonSelect, DPadUp/Down/Left/Right) use kd/ku/key/hold; stick L|R takes X,Y in -1..1 (+Y up); trigger L2|R2 takes VALUE in 0..1. The virtual controller appears on the first gamepad action in the first free gamepad slot (Gamepad1 unless a real controller holds it) and disconnects when Play ends. Keys, mouse buttons, gamepad buttons, sticks and triggers stay as set across calls until changed or Play ends; a failed action releases held inputs. drag presses at FROM, moves every frame for MS (default 300) and releases at TO. dismiss closes the Roblox prompt at the screen center (or X,Y) with its own Cancel/No/Close/OK button, hides it when that fails, and releases Roblox keyboard focus; press presses one named Roblox prompt button, and press Buy confirms a Studio test purchase.\n\nExamples:\n  rbx inp -p 1 click \"Shop.BuyButton\" wait 100 key E\n  rbx inp -p 2 hold W 3000\n  rbx inp -p 2 kd W wait 1.5s kd D wait 800 ku D ku W\n  rbx inp -p 1 key DPadDown wait 200 key ButtonA\n  rbx inp -p 1 stick L 0,1 wait 500 stick L 0,0 trigger R2 0.7\n  rbx inp -p 1 dismiss key E\n  rbx inp -p 1 drag Settings.Volume.Knob 315,430",
+        "Actions (name value): kd KEY, ku KEY, key KEY, hold KEY MS, stick L|R X,Y, trigger L2|R2 VALUE, text STRING, click PATH|X,Y, right PATH|X,Y, down/up PATH|X,Y, move PATH|X,Y, drag FROM TO [MS], su/sd PATH|X,Y, wait MS (also 300ms or 0.3s; up to 60s), wait-for PATH [5s|300ms], wait-gone PATH [5s], wait-clickable PATH [5s], click-if-visible PATH, dismiss [X,Y], press LABEL|X,Y. On Windows Play clients the keys Roblox binds itself act as for a player (1-9 equip hotbar tools, Tab, Escape, F9), and click X,Y on a hotbar slot selects it. Gamepad actions are Windows Play clients only: buttons (ButtonA/B/X/Y, ButtonL1/R1/L2/R2/L3/R3, ButtonStart, ButtonSelect, DPadUp/Down/Left/Right) use kd/ku/key/hold; stick L|R takes X,Y in -1..1 (+Y up); trigger L2|R2 takes VALUE in 0..1. The virtual controller appears on the first gamepad action in the first free gamepad slot (Gamepad1 unless a real controller holds it) and disconnects when Play ends. Keys, mouse buttons, gamepad buttons, sticks and triggers stay as set across calls until changed or Play ends; a failed action releases held inputs. drag presses at FROM, moves every frame for MS (default 300) and releases at TO. dismiss closes the Roblox prompt at the screen center (or X,Y) with its own Cancel/No/Close/OK button, hides it when that fails, and releases Roblox keyboard focus; press presses one named Roblox prompt button, and press Buy confirms a Studio test purchase.\n\nA click waits up to 2 s for its target. After the last action the call waits for a still screen, up to 1.5 s, and answers changed: the windows that opened and closed, texts, leaderstats and attributes before and after, the character's way, health and tool, or that nothing did. wait-for and wait-gone also take values: 'Shop.Title.Text~=\"\"', 'me@Coins>=50', 'A|B', 'A and not B'.\n\nExamples:\n  rbx inp -p 1 click Shop.Buy click Shop.Confirm --read Shop.Title.Text me@Coins\n  rbx inp -p 1 click \"Shop.BuyButton\" key E --shot\n  rbx inp -p 2 hold W 3000\n  rbx inp -p 2 kd W wait 1.5s kd D wait 800 ku D ku W\n  rbx inp -p 1 key DPadDown wait 200 key ButtonA\n  rbx inp -p 1 stick L 0,1 wait 500 stick L 0,0 trigger R2 0.7\n  rbx inp -p 1 dismiss key E\n  rbx inp -p 1 drag Settings.Volume.Knob 315,430",
     ),
     ("rs", "Examples:\n  rbx rs -p 1\n  rbx rs -o playtest.mp4"),
     ("re", "Examples:\n  rbx re"),

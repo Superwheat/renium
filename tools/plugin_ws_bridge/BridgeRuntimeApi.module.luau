@@ -13,6 +13,7 @@ local COMMAND_OUTPUT_BYTE_LIMIT = 256 * 1024
 local COMMAND_OUTPUT_MESSAGE_BYTE_LIMIT = 64 * 1024
 local CLIENT_RUNNER_NAME = "__ReniumClientRunner"
 local SERVER_RUNNER_NAME = "__ReniumServerRunner"
+local PLAY_NAMES_NAME = "__ReniumNames"
 local MOUSE_PROBE_NAME = "__ReniumMouseProbe"
 local KEY_OBSERVE_SECONDS = 0.5
 local DRAG_MIN_MOVES = 4
@@ -789,12 +790,29 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 		entry.instance:Destroy()
 	end
 
+	local function declareNames(parent, names, stores)
+		if #names == 0 then
+			return ""
+		end
+		local module = parent:FindFirstChild(PLAY_NAMES_NAME)
+		if module == nil then
+			module = script.Parent.BridgePlayNames:Clone()
+			module.Name = PLAY_NAMES_NAME
+			module.Parent = parent
+		end
+		module:SetAttribute("Stores", stores)
+		local declared = table.concat(names, ", ")
+		return `local __reniumUnnamed, {declared} = require(script.Parent.{PLAY_NAMES_NAME})(\{ "{table.concat(names, '", "')}" }, {declared}) script:SetAttribute("Unnamed", __reniumUnnamed)`
+	end
+
 	local function executeWithRunner(
 		parent,
 		className,
 		baseName,
 		runContext,
 		code,
+		names,
+		stores,
 		timeoutSeconds,
 		context,
 		backgroundLifetimeSeconds,
@@ -879,7 +897,7 @@ collectFunction.OnInvoke = function()
 end
 collectFunction.Parent = script
 task.spawn(function()
-	local packed = table.pack(xpcall(function()
+	local packed = table.pack(xpcall(function() %s
 %s
 	end, function(message)
 		return debug.traceback(tostring(message), 2)
@@ -902,6 +920,7 @@ end
 			COMMAND_OUTPUT_MESSAGE_BYTE_LIMIT,
 			COMMAND_OUTPUT_ENTRY_LIMIT,
 			COMMAND_OUTPUT_BYTE_LIMIT,
+			declareNames(parent, names, stores),
 			code,
 			if detach ~= nil then "true" else "false"
 		)
@@ -928,6 +947,13 @@ end
 		end
 		resultConnection:Disconnect()
 		logConnection:Disconnect()
+		local unnamed = nil
+		if #names > 0 then
+			unnamed = scriptInstance:GetAttribute("Unnamed")
+			if status == "error" then
+				values[2] = string.gsub(values[2], `\n[^\n]*{PLAY_NAMES_NAME}[^\n]*`, "")
+			end
+		end
 		local collect = scriptInstance:FindFirstChild("__ReniumCollect")
 		local output = {}
 		if status ~= nil then
@@ -995,6 +1021,7 @@ end
 			return {
 				ok = false,
 				error = values[2],
+				unnamed = unnamed,
 				output = output,
 				consoleErrors = consoleErrors,
 				runnerOffset = runnerOffset,
@@ -1033,6 +1060,7 @@ end
 		return {
 			ok = true,
 			results = results,
+			unnamed = unnamed,
 			output = output,
 			runner = true,
 			background = not not retained,
@@ -1285,6 +1313,12 @@ end
 			return guiOrdinalPath(playerGui, object)
 		elseif object:IsDescendantOf(workspace) then
 			return "Workspace." .. guiOrdinalPath(workspace, object)
+		end
+		local localPlayer = game:GetService("Players").LocalPlayer
+		if object == localPlayer then
+			return "LocalPlayer"
+		elseif localPlayer and object:IsDescendantOf(localPlayer) then
+			return "LocalPlayer." .. guiOrdinalPath(localPlayer, object)
 		end
 		return guiOrdinalPath(game, object)
 	end
@@ -1659,7 +1693,9 @@ end
 		return center.X >= low.X and center.Y >= low.Y and center.X <= high.X and center.Y <= high.Y
 	end
 
-	local function guiScreenNote(playerGui): string?
+	-- The menu that is open over the game with what closes it, a hidden HUD, and
+	-- as a second result the element the menu stands in.
+	local function guiScreenNote(playerGui): (string?, any)
 		local canvas = canvasOf(nil)
 		local inset, screen = canvas.inset, canvas.screen
 		local buttons, closers, hud, hudShown = {}, {}, nil, false
@@ -1696,8 +1732,8 @@ end
 			end
 			return paths
 		end
-		local function openMenu(): string?
-			local covered
+		local function openMenu(): (string?, any)
+			local covered, cover
 			for _, hit in playerGui:GetGuiObjectsAtPosition(screen.X / 2 - inset.X, screen.Y / 2 - inset.Y) do
 				local size = hit.AbsoluteSize
 				local share = math.min(size.X, screen.X) * math.min(size.Y, screen.Y) / (screen.X * screen.Y)
@@ -1716,29 +1752,95 @@ end
 				while scope ~= playerGui do
 					local close = reachable(closers, scope, 1, hit)[1]
 					if close ~= nil then
-						return `{guiOrdinalPath(playerGui, scope)} is open; inp click {close} closes it`
+						return `{guiOrdinalPath(playerGui, scope)} is open; inp click {close} closes it`, scope
 					end
 					scope = scope.Parent
 				end
 				if covered == nil and #inside > 0 then
-					covered = `{guiOrdinalPath(playerGui, hit)} is open; its buttons: {table.concat(inside, ", ")}`
+					covered, cover = `{guiOrdinalPath(playerGui, hit)} is open; its buttons: {table.concat(inside, ", ")}`, hit
 				elseif covered == nil and share > 0.9 and hit.BackgroundTransparency < 0.5 then
-					covered = `{guiOrdinalPath(playerGui, hit)} covers the screen`
+					covered, cover = `{guiOrdinalPath(playerGui, hit)} covers the screen`, hit
 				end
 			end
-			return covered
+			return covered, cover
 		end
-		local notes = { openMenu() }
+		local menu, scope = openMenu()
+		local notes = { menu }
 		if hud ~= nil and not hudShown then
 			notes[#notes + 1] = `{guiOrdinalPath(playerGui, hud)} is hidden`
 		end
-		return if #notes > 0 then table.concat(notes, "; ") else nil
+		return if #notes > 0 then table.concat(notes, "; ") else nil, scope
 	end
 
 	local function guiElements(playerGui)
 		local elements = playerGui:GetDescendants()
 		local standing = workspace:QueryDescendants("BillboardGui >> GuiObject, SurfaceGui >> GuiObject")
 		return table.move(standing, 1, #standing, #elements + 1, elements)
+	end
+
+	-- What `pathText` names, from PlayerGui unless it starts at another root:
+	-- the instances its segments lead to, and the index of the first segment
+	-- that named nothing under them, past the last when all did.
+	local function locate(pathText: string)
+		local localPlayer = game:GetService("Players").LocalPlayer
+		local playerGui = localPlayer:FindFirstChildOfClass("PlayerGui")
+		local segments = splitAutomationPath(pathText)
+		local first = parseGuiSegment(segments[1])
+		local roots = {
+			game = game,
+			Workspace = workspace,
+			workspace = workspace,
+			LocalPlayer = localPlayer,
+			me = localPlayer,
+			PlayerGui = playerGui,
+		}
+		local root = roots[first]
+		if root == nil and #sameNameChildren(playerGui, first) == 0 then
+			root = if first == "Character" then localPlayer.Character
+				elseif first == "Camera" then workspace.CurrentCamera
+				else game:FindFirstChild(first)
+		end
+		local found = { root = root or playerGui, nodes = { root or playerGui }, segments = segments, index = if root then 2 else 1 }
+		while found.index <= #segments do
+			local name, ordinal = parseGuiSegment(segments[found.index])
+			local matches = {}
+			for _, node in found.nodes do
+				local named = if name == "LocalPlayer" and node.ClassName == "Players"
+					then { localPlayer }
+					else sameNameChildren(node, name)
+				if ordinal then
+					named = { named[ordinal] }
+				end
+				table.move(named, 1, #named, #matches + 1, matches)
+			end
+			if #matches == 0 then
+				break
+			end
+			found.nodes = matches
+			found.index += 1
+		end
+		return found
+	end
+
+	local function absence(found): string
+		local parent, root = found.nodes[1], found.root
+		local segment = found.segments[found.index]
+		local name = parseGuiSegment(segment)
+		local wanted = string.lower(name)
+		local close, others = {}, {}
+		for _, child in parent:GetChildren() do
+			local other = string.lower(child.Name)
+			local alike = string.find(other, wanted, 1, true) or string.find(wanted, other, 1, true)
+			table.insert(if alike then close else others, child)
+		end
+		table.move(others, 1, #others, #close + 1, close)
+		local nearby = {}
+		for index = 1, math.min(#close, 8) do
+			nearby[index] = guiOrdinalPath(root, close[index])
+		end
+		local under = if parent == root then root.Name else guiOrdinalPath(root, parent)
+		local elsewhere = root ~= game and root:FindFirstChild(name, true)
+		return `Path segment '{segment}' matched nothing under {under}. Nearby: {table.concat(nearby, ", ")}{if elsewhere then `. Elsewhere: {pathOf(elsewhere)}` else ""}`
 	end
 
 	local function findGui(params): (any, any)
@@ -1778,64 +1880,25 @@ end
 		if pathText == "" then
 			return nil, { ok = false, error = "Missing gui path or id" }
 		end
-		local segments = splitAutomationPath(pathText)
-		local root, index = playerGui, 2
-		local firstName = parseGuiSegment(segments[1] or "")
-		if firstName == "game" then
-			root = game
-		elseif firstName == "Workspace" or firstName == "workspace" then
-			root = workspace
-		elseif firstName == "LocalPlayer" then
-			root = localPlayer
-		elseif firstName ~= "PlayerGui" then
-			index = 1
+		local found = locate(pathText)
+		if found.index <= #found.segments then
+			local parent, root = found.nodes[1], found.root
+			local under = if parent == root then root.Name else guiOrdinalPath(root, parent)
+			return nil, {
+				ok = false,
+				absent = true,
+				error = `{absence(found)}. Run rbx ui "{if parent == root or root == game then under else `{root.Name}.{under}`}"`,
+			}
 		end
-
-		local frontier = { root }
-		while index <= #segments do
-			local name, ordinal = parseGuiSegment(segments[index])
-			local nextFrontier = {}
-			for _, node in ipairs(frontier) do
-				local matches = sameNameChildren(node, name)
-				if ordinal ~= nil then
-					if matches[ordinal] ~= nil then
-						nextFrontier[#nextFrontier + 1] = matches[ordinal]
-					end
-				else
-					for _, match in ipairs(matches) do
-						nextFrontier[#nextFrontier + 1] = match
-					end
-				end
-			end
-			if #nextFrontier == 0 then
-				local parent = frontier[1]
-				local nearby = {}
-				for _, child in parent:GetChildren() do
-					if #nearby == 8 then break end
-					table.insert(nearby, guiOrdinalPath(root, child))
-				end
-				local resolved = if parent == root then root.Name else guiOrdinalPath(root, parent)
-				return nil, {
-					ok = false,
-					absent = true,
-					error = `Path segment '{segments[index]}' matched nothing under {resolved}. Nearby: {table.concat(nearby, ", ")}. Run rbx ui "{if parent == root or root == game then resolved else `{root.Name}.{resolved}`}"`,
-				}
-			end
-			if #nextFrontier > 64 then
-				return nil, {
-					ok = false,
-					error = ("Path '%s' is too ambiguous (over 64 matches at segment '%s'); add [n] ordinals"):format(
-						pathText,
-						segments[index]
-					),
-				}
-			end
-			frontier = nextFrontier
-			index += 1
+		if #found.nodes > 64 then
+			return nil, {
+				ok = false,
+				error = `Path '{pathText}' is too ambiguous ({#found.nodes} matches); add [n] ordinals`,
+			}
 		end
 
 		local candidates = {}
-		for _, node in ipairs(frontier) do
+		for _, node in found.nodes do
 			if node:IsA("GuiObject") then
 				candidates[#candidates + 1] = node
 			end
@@ -1895,6 +1958,243 @@ end
 			end
 		end
 		return current, matchedCount
+	end
+
+	local function visibleAlone(nodes)
+		local shown = {}
+		for _, node in nodes do
+			if isEffectivelyVisible(node) then
+				table.insert(shown, node)
+			end
+		end
+		return if #shown == 1 then shown else nodes
+	end
+
+	-- What `text` names on this client, each with the `object` it stands for,
+	-- or with the `value` of the property or attribute the text ends in
+	-- (`Shop.Title.Text`, `LocalPlayer@Coins`); or why it names nothing, with
+	-- the parent and the name of the child that is missing there.
+	local function readings(text: string): ({ any }?, string?, any)
+		local base, attribute = string.match(text, "^(.*[^\\%.:])@([^@]+)$")
+		base = base or text
+		local nodes, names = {}, {}
+		if string.find(base, "::", 1, true) or string.sub(base, 1, 1) == "#" then
+			local target, missing = findGui({ path = base })
+			if target == nil then
+				return nil, missing.error
+			end
+			nodes = { target }
+		else
+			local found = locate(base)
+			nodes = visibleAlone(found.nodes)
+			table.move(found.segments, found.index, #found.segments, 1, names)
+			if #names > 0 and (attribute or not pcall(function()
+				return (nodes[1] :: any)[unescapePathSegment(names[1])]
+			end)) then
+				local name = parseGuiSegment(found.segments[found.index])
+				return nil, absence(found), {
+					parent = found.nodes[1]:GetFullName(),
+					name = name,
+					unrooted = if found.index == 1 then { name = name, member = names[2] } else nil,
+				}
+			end
+		end
+		local results = {}
+		for index = 1, math.min(#nodes, 12) do
+			local node = nodes[index]
+			local reading: any = { path = pathOf(node), object = node }
+			local value: any = node
+			for _, name in names do
+				local plain = unescapePathSegment(name)
+				local readable, inner = pcall(function()
+					return value[plain]
+				end)
+				if not readable or type(inner) == "function" then
+					return nil, `{reading.path} ({node.ClassName}) has no {table.concat(names, ".")}`
+				end
+				value = inner
+			end
+			if attribute then
+				reading.path ..= `@{attribute}`
+				reading.object, reading.value = nil, node:GetAttribute(attribute)
+			elseif typeof(value) == "Instance" then
+				reading.object = value
+			elseif #names > 0 then
+				reading.path ..= `.{table.concat(names, ".")}`
+				reading.object, reading.value = nil, value
+			end
+			table.insert(results, reading)
+		end
+		return results
+	end
+
+	local function describe(object): string
+		if object:IsA("GuiObject") then
+			local canvas = canvasOf(layerOf(object))
+			local hidden = guiNotVisibleReason(object, canvas)
+			local size = object.AbsoluteSize
+			local center = object.AbsolutePosition + canvas.inset + size / 2
+			if canvas.inWorld and not canvas.hidden then
+				center, size = guiPlace(object, canvas)
+			end
+			local label = guiLabel(object)
+			local drawn = `{if label then `'{label}' ` else ""}{math.round(size.X)}x{math.round(size.Y)}@{math.round(center.X)},{math.round(center.Y)}`
+			return if hidden then `hidden: {hidden}; {drawn}` else `shown {drawn}`
+		elseif object:IsA("LayerCollector") then
+			return if object.Enabled then "shown" else "hidden: it has Enabled=false"
+		elseif object:IsA("PVInstance") then
+			local position = object:GetPivot().Position
+			return ("%s at %.1f,%.1f,%.1f"):format(object.ClassName, position.X, position.Y, position.Z)
+		end
+		return object.ClassName
+	end
+
+	local function plainValue(value)
+		if type(value) == "number" and math.abs(value) < 1e15 then
+			return math.round(value * 1000) / 1000
+		elseif type(value) == "string" or type(value) == "boolean" then
+			return value
+		end
+		return if typeof(value) == "Color3" then "#" .. value:ToHex() else tostring(value)
+	end
+
+	local function read(text: string)
+		local found, problem = readings(text)
+		if found == nil then
+			return `missing: {problem}`
+		end
+		local values = {}
+		for _, reading in found do
+			local object = reading.object
+			if object and object:IsA("ValueBase") then
+				reading.value = object.Value
+			end
+			values[reading.path] = if object and not object:IsA("ValueBase")
+				then describe(object)
+				else plainValue(reading.value)
+		end
+		return if #found == 1 then values[found[1].path] else values
+	end
+
+	local function shownAs(value): string
+		return if type(value) == "string" then `'{string.sub(value, 1, 80)}'` else tostring(value)
+	end
+
+	local ORDER = {
+		["<"] = function(a, b) return a < b end,
+		["<="] = function(a, b) return a <= b end,
+		[">"] = function(a, b) return a > b end,
+		[">="] = function(a, b) return a >= b end,
+	}
+
+	local function compares(value, operator: string, literal: string): boolean
+		local quoted = string.match(literal, '^"(.*)"$') or string.match(literal, "^'(.*)'$")
+		local wanted = quoted or literal
+		if operator == "~" then
+			return string.find(tostring(value), wanted, 1, true) ~= nil
+		end
+		local number, limit = tonumber(value), if quoted then nil else tonumber(literal)
+		if ORDER[operator] then
+			return number ~= nil and limit ~= nil and ORDER[operator](number, limit)
+		end
+		local equal = tostring(value) == wanted
+			or number ~= nil and number == limit
+			or typeof(value) == "EnumItem" and value.Name == wanted
+		return equal == (operator == "=" or operator == "==")
+	end
+
+	-- Whether `part` holds now, what stands instead when it does not, and the
+	-- child its path does not find.
+	local function holds(part: string): (boolean, string, any)
+		local negated = string.match(part, "^not%s+(.+)$")
+		local path, operator, literal = string.match(negated or part, "^(.-[^\\%s])%s*([=~<>!]=?)%s*(.+)$")
+		if operator == nil or operator == "!" then
+			path, operator = negated or part, nil
+			-- What is visible in a hidden menu is not on the screen.
+			path = string.match(path, "^(.+)%.Visible$") or path
+		end
+		local isNil = if literal == "nil" and operator then operator == "=" or operator == "==" else nil
+		local found, problem, missing = readings(path)
+		if found == nil then
+			return (isNil == true) == (negated == nil), problem :: string, missing
+		end
+		local met, state = false, ""
+		for _, reading in found do
+			local object = reading.object
+			local value = reading.value
+			if isNil ~= nil then
+				met = ((object or value) == nil) == isNil
+				state = `{reading.path} is {if object then "there" else shownAs(value)}`
+			elseif operator then
+				if object then
+					local readable, held = pcall(function()
+						return if object:IsA("ValueBase") then object.Value else object.Text
+					end)
+					if not readable then
+						error(`{reading.path} is a {object.ClassName}: compare one of its properties, for example {reading.path}.Visible=true`, 0)
+					end
+					value = held
+				end
+				met = compares(value, operator, literal)
+				state = `{reading.path} is {shownAs(value)}`
+			elseif object == nil then
+				met = value ~= nil and value ~= false
+				state = `{reading.path} is {shownAs(value)}`
+			else
+				local hidden = if object:IsA("GuiObject")
+					then guiNotVisibleReason(object, canvasOf(layerOf(object)))
+					elseif object:IsA("LayerCollector") and not object.Enabled then "it has Enabled=false"
+					else nil
+				met = hidden == nil
+				state = if hidden then `{reading.path} is not visible: {hidden}` else `{reading.path} is there`
+			end
+			if met then
+				break
+			end
+		end
+		return met == (negated == nil), state
+	end
+
+	-- `text` at each `separator` that another path follows: a label may hold the
+	-- word too.
+	local function splitPaths(text: string, separator: string): { string }
+		local parts, from = {}, 1
+		local start, finish = string.find(text, separator, 1, true)
+		while start do
+			local words = string.match(text, "^%s*%S+%s*%S*", finish + 1) or ""
+			if string.find(words, "[%.@=<>~]") or string.find(words, "^%s*not%s") then
+				table.insert(parts, string.sub(text, from, start - 1))
+				from = finish + 1
+			end
+			start, finish = string.find(text, separator, finish + 1, true)
+		end
+		table.insert(parts, string.sub(text, from))
+		return parts
+	end
+
+	-- Whether a condition such as `Trade.Window and Trade.Ask.Text~=""` holds:
+	-- the alternative that does, or nil, with what stands, the child that the
+	-- last path looked at does not find, and whether there are alternatives.
+	local function meets(condition: string): (string?, string, any, boolean)
+		local state, missing = "", nil
+		local alternatives = {}
+		for written in string.gmatch(condition, "[^|]+") do
+			for _, alternative in splitPaths(written, " or ") do
+				table.insert(alternatives, string.match(alternative, "^%s*(.-)%s*$") :: string)
+			end
+		end
+		for _, alternative in alternatives do
+			local met = true
+			for _, part in splitPaths(alternative, " and ") do
+				if met then
+					met, state, missing = holds(part)
+				end
+			end
+			if met then
+				return alternative, state, missing, false
+			end
+		end
+		return nil, state, missing, #alternatives > 1
 	end
 
 	-- The `ui` listing and, as a second result, the instance behind each item:
@@ -2197,7 +2497,7 @@ end
 			items = items,
 			count = #items,
 			truncated = truncated,
-			screen = if wants("screen") then guiScreenNote(playerGui) else nil,
+			screen = if wants("screen") then (guiScreenNote(playerGui)) else nil,
 		},
 			instances
 	end
@@ -2205,6 +2505,9 @@ end
 	function api.getGuiInventory(params)
 		return (guiInventory(params))
 	end
+
+	-- What the last input pressed, and when its last action was sent.
+	local lastPress: any = {}
 
 	local previews = {}
 	local function resolveGui(root, path)
@@ -2361,6 +2664,31 @@ end
 			standing and distance > workspaceService.StreamingTargetRadius and not placeText().moves
 	end
 
+	-- Whether `name.member` can only be read from a ModuleScript here: one has
+	-- that name and its source the word, and no GUI of the game has the name.
+	local function namesModule(asked): boolean
+		if asked.member == nil or game:GetService("StarterGui"):FindFirstChild(asked.name) then
+			return false
+		end
+		local word = `%f[%w_]{string.gsub(asked.member, "%p", "%%%0")}%f[^%w_]`
+		for _, home in { "ReplicatedStorage", "ReplicatedFirst", "ServerScriptService", "ServerStorage", "Players" } do
+			for _, item in game:GetService(home):GetDescendants() do
+				if
+					item.Name == asked.name
+					and item:IsA("ModuleScript")
+					and string.find((item :: any).Source, word)
+				then
+					return true
+				end
+			end
+		end
+		return false
+	end
+
+	function api.namesModule(params)
+		return { ok = true, found = namesModule(params) }
+	end
+
 	function api.explainMissing(params)
 		local name = params.name
 		local parent = game
@@ -2395,8 +2723,16 @@ end
 		}
 	end
 
-	local function imageReadiness(scope, seconds)
+	local function imageState(image): string
+		if image.IsLoaded then
+			return "loaded"
+		end
 		local provider = game:GetService("ContentProvider")
+		local known, status = pcall(provider.GetAssetFetchStatus, provider, image.Image)
+		return if known and (status.Name == "Failure" or status.Name == "TimedOut") then "failed" else "pending"
+	end
+
+	local function imageReadiness(scope, seconds)
 		local deadline = os.clock() + math.clamp(seconds, 0, 60)
 		local images = scope:GetDescendants()
 		table.insert(images, scope)
@@ -2405,18 +2741,10 @@ end
 			report = { loaded = 0, pending = 0, failed = 0, failures = {} }
 			for _, image in images do
 				if not (image:IsA("ImageLabel") or image:IsA("ImageButton")) or image.Image == "" or not isEffectivelyVisible(image) then continue end
-				if image.IsLoaded then
-					report.loaded += 1
-				else
-					local ok, status = pcall(provider.GetAssetFetchStatus, provider, image.Image)
-					if ok and (status.Name == "Failure" or status.Name == "TimedOut") then
-						report.failed += 1
-						if #report.failures < 20 then
-							table.insert(report.failures, image:GetFullName())
-						end
-					else
-						report.pending += 1
-					end
+				local state = imageState(image)
+				report[state] += 1
+				if state == "failed" and #report.failures < 20 then
+					table.insert(report.failures, image:GetFullName())
 				end
 			end
 			if report.pending == 0 or os.clock() >= deadline then break end
@@ -2694,6 +3022,24 @@ end
 			matchedCount = found,
 		}
 	end
+
+	api.gui = {
+		area = guiScreenArea,
+		root = function()
+			local player = game:GetService("Players").LocalPlayer
+			return if player then player:FindFirstChildOfClass("PlayerGui") else nil
+		end,
+		inWorld = standsInWorld,
+		layerOf = layerOf,
+		pathOf = pathOf,
+		label = guiLabel,
+		imageState = imageState,
+		find = findTarget,
+		read = read,
+		meets = meets,
+		namesModule = namesModule,
+		lastPress = lastPress,
+	}
 
 	local function watchDetector(detector)
 		if detector == nil or detector == watchedDetector.detector then
@@ -3174,11 +3520,18 @@ updateMouse()
 			return Enum.UserInputType.MouseButton1
 		end
 		local function refuse(action, problem: string, target)
+			local gui = target and target:IsA("GuiObject")
+			local note, menu
+			if gui then
+				note, menu = guiScreenNote(game:GetService("Players").LocalPlayer:FindFirstChildOfClass("PlayerGui"))
+			end
+			local open = menu and target ~= menu and not target:IsDescendantOf(menu)
 			return {
 				ok = false,
 				error = problem,
 				failedStep = tonumber(action.step),
-				clickable = if target and target:IsA("GuiObject") then clickableGuiPaths(target) else nil,
+				open = if open then note else nil,
+				clickable = if gui and not open then clickableGuiPaths(target) else nil,
 			}
 		end
 		local function pointerTarget(action, press: boolean?): (Vector2?, any, any, string?)
@@ -3267,6 +3620,7 @@ updateMouse()
 					taken = watchedDetector.taken,
 				}
 			end
+			lastPress.object = target or under.gui or under.top
 			sendMouseButton(position, button, true, 0)
 			heldButtons[button.Name].press = if under.part then press else nil
 			return position, nil
@@ -4007,17 +4361,23 @@ updateMouse()
 					end
 					local timeoutSeconds = math.clamp((tonumber(action.ms) or 5000) / 1000, 0, 60)
 					local deadline = os.clock() + timeoutSeconds
-					local lastRefusal, matched = nil, nil
+					local lastRefusal, matched, missing
+					local polls = 0
 					repeat
-						for _, candidate in action.alternatives or { path } do
-							local target, found = findTarget({ path = candidate })
-							local aim = if target then aimAt(target) else { hidden = found.error }
-							if aim.position or not (action.actionable or aim.hidden) then
-								matched = pathOf(target)
-								break
+						if action.actionable then
+							for candidate in string.gmatch(path, "[^|]+") do
+								local target, found = findTarget({ path = string.match(candidate, "^%s*(.-)%s*$") })
+								local aim = if target then aimAt(target) else { problem = found.error }
+								if aim.position then
+									matched = pathOf(target)
+									break
+								end
+								lastRefusal = aim.hidden or aim.problem
 							end
-							lastRefusal = aim.hidden or aim.problem
+						else
+							matched, lastRefusal, missing = meets(path)
 						end
+						polls += 1
 						if matched or os.clock() >= deadline then break end
 						RunService.Heartbeat:Wait()
 						assertOperationOwnership(operationGeneration)
@@ -4035,7 +4395,10 @@ updateMouse()
 							failedStep = tonumber(action.step),
 						}
 					end
-					table.insert(matches, { step = action.step, path = matched })
+					local note = if missing and polls == 1 then `it was not there before either: {lastRefusal}` else nil
+					if note or matched ~= path then
+						table.insert(matches, { step = action.step, path = matched, note = note })
+					end
 					pointerSentThisFrame = false
 				elseif actionType == "key" then
 					local keyCode = Enum.KeyCode[tostring(action.key or "")]
@@ -4213,6 +4576,9 @@ updateMouse()
 					else
 						error("Unknown virtual input action " .. actionType, 0)
 					end
+				end
+				if actionType ~= "wait" and actionType ~= "wait-for" then
+					lastPress.at = os.clock()
 				end
 				if native then
 					native.index = index - 1
@@ -4953,6 +5319,7 @@ updateMouse()
 		local keepAliveSeconds = BridgeValueCodec.decodeNumber(params.keepAliveSeconds)
 		local runnerLifetimeSeconds = backgroundLifetimeSeconds
 			or (if keepAliveSeconds then math.clamp(keepAliveSeconds, 0.1, 610) else nil)
+		local names = params.names or {}
 		local detach = nil
 		if params.detach ~= nil then
 			detach = {
@@ -4980,6 +5347,8 @@ updateMouse()
 				CLIENT_RUNNER_NAME,
 				nil,
 				code,
+				names,
+				params.stores,
 				timeoutSeconds,
 				"client",
 				runnerLifetimeSeconds,
@@ -4995,6 +5364,8 @@ updateMouse()
 				SERVER_RUNNER_NAME,
 				Enum.RunContext.Server,
 				code,
+				names,
+				params.stores,
 				timeoutSeconds,
 				"server",
 				runnerLifetimeSeconds,
@@ -5545,7 +5916,13 @@ updateMouse()
 			return playStatus("status")
 		end
 		if params.listPlayers == true then
-			return { ok = true, action = "players", running = RunService:IsRunning(), players = testPlayerNames() }
+			return {
+				ok = true,
+				action = "players",
+				running = RunService:IsRunning(),
+				players = testPlayerNames(),
+				spawns = game:GetService("Players").CharacterAutoLoads,
+			}
 		end
 		local operationGeneration = cancellationGeneration
 		assertOperationOwnership(operationGeneration)

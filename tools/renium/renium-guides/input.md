@@ -19,7 +19,8 @@ rbx wait "workspace:GetAttribute('Ready') ~= nil" -c -t 20
 
 Reuse paths from `ui`'s `p` field. Paths are relative to `PlayerGui`; its prefix is optional. A click or press on an element the player cannot see fails and says why: `Main.HUD has Visible=false` (the nearest hidden ancestor), a ScreenGui with `Enabled=false`, a zero `AbsoluteSize`, or a center outside the screen or a clipping ancestor; a covered element names what covers it.
 Buttons of a BillboardGui or SurfaceGui work the same way, also inside a part (`Workspace.Shop.Sign.Gui.Buy`), and a refusal also names a wall in front, `MaxDistance`, `Active=false` or a place behind the camera.
-The error then lists what takes a click now, nearest to the target first (`Clickable now: Main.DailyRewards.Header.Exit, ...`, up to 12 paths), so the retry needs no `ui` call. `Name[n]` selects duplicates in the client's own child order, which for replicated world parts can differ from Edit's.
+A click waits up to 2 s for a hidden or covered target; when another menu is open over the game it says so at once with the button that closes it (`Main.DailyRewards is open; inp click Main.DailyRewards.Exit closes it`).
+Otherwise the error lists what takes a click now, nearest to the target first (`Clickable now: Main.Shop.Buy, ...`, up to 12 paths), so the retry needs no `ui` call. `Name[n]` selects duplicates in the client's own child order, which for replicated world parts can differ from Edit's.
 
 `inp move X,Y` moves the game's mouse: hover events fire and `Mouse.Target` follows it. A point under Roblox's own UI (chat, player list, top bar icons) is still delivered to the game, with that element hidden for the moment; the result then carries `throughSystemUi`, meaning a player could not have clicked there. The Roblox menu button's corner stays refused.
 
@@ -43,7 +44,34 @@ The result's `coreGui` lists `pressed`, `hidden`, `focusReleased` and `pressErro
 `press Buy` confirms a Studio test purchase: of a dialog that sells, the button that buys (or an OK beside Cancel) is pressed only in Studio where the dialog shows "This is a test purchase" (English Studio), and its other buttons only when they decline, close or acknowledge.
 A press that buys waits up to 15 s for the purchase to answer; `coreGui.buttonsNow` lists the buttons the prompt shows after any press (a purchase's success sheet closes with `press OK`). Outside Studio `press` only declines, closes or takes a lone OK. A mouse press where a prompt button stands fails and names the `press` that takes it, if one does.
 
-For several ordered actions, use `rbx inp -p 1 click "Shop.BuyButton" wait 100 key E`. `--result LUAU` evaluates an expression on the same client after the actions and returns it as `result`; `--shot` screenshots that client afterwards (`shot`; `--shot FILE.png` also keeps the image there). Both are options, not actions: they run once, after the last action.
+For several ordered actions, use `rbx inp -p 1 click Shop.Open click Shop.Buy --read Shop.Title.Text --shot`. `--read PATH...` reads what the paths below name, `--result LUAU` evaluates an expression on the same client and returns it as `result`; `--shot` screenshots that client (`shot`; `--shot FILE.png` also keeps the image there). They are options, not actions: they run once, after the last action.
+
+Write no `wait` before a click, a reading or a picture. After the last action the call waits until the visible UI keeps its place, size, text and transparency and its images are loaded, up to 1.5 s; what moved by itself before the action (a shine, a timer) does not count. `stillMoving` names what never came to rest. `--no-settle` reads at once, and `--frames-ms` records the motion.
+
+The answer says what the input did in `changed`, nearest to the pressed element first:
+
+```json
+{"changed":["opened Main.Shop 'Item Shop'; buttons: Close, List.Sword.Buy, List.Shield.Buy","Main.HUD.Coins.Text: '100' -> '50'","me.leaderstats.Coins 100 -> 50"],"verifiedClicks":1}
+```
+
+It holds up to 12 lines: windows that opened and closed, texts, leaderstats, other values and attributes of the player, where the character went, its health and the tool in its hand; with little else, also what moved or changed color. Without an effect within 0.7 s, the server's answer included, it is one line: `nothing on screen or on the player`, `nothing but the look of PATH` (only the pressed element reacted), or `nothing but what changes by itself: ...` with the timers and counters that went on meanwhile. What the input did to the world is not in it: ask with `--result` or on the server.
+
+## Read and wait by path
+
+`--read` on `inp`, `wait`, `play`, `test` and `dev set`, `wait-for` and `wait-gone` here, `rbx wait -p 1`, `--until` and `--client-until` take the same paths:
+
+- `Shop.Window`: whether the player sees it, with its text, size and center (`shown 'Item Shop' 600x400@640,360`), or what hides it (`hidden: Main.Shop has Visible=false; 'Buy' 120x40@640,360`).
+- `Shop.Title.Text`, `Shop.List.AbsoluteSize.X`: a property. `me@Coins`: an attribute. `me.leaderstats.Coins`: the value of a value object.
+- Paths start in `PlayerGui`, or at `me` (the client's own player), `Character`, `Camera`, `Workspace` or a service. Several elements of one name are all read, each under its `Name[n]`.
+- A path that names nothing answers `missing: ...` with what is there and where that name is instead; the others are still read.
+
+A condition is a path (it is there and visible), `not PATH`, or a comparison with `=`, `~=`, `<`, `<=`, `>`, `>=` or `~` (contains), also with `nil`, joined by `and`; `|` or `or` separates alternatives:
+
+```powershell
+rbx inp -p 1 click Trade.Accept wait-for 'Trade.Window.Countdown.Text~=""' wait-gone Trade.Window 10s
+rbx wait -p 1 'Shop.Window and me@Coins>=50' --read Shop.Title.Text
+```
+
 A `click` on a GUI path is verified wherever it stands in the list: when its turn comes the client scrolls the element into view, refuses it when hidden or covered, clicks it and checks that a button fired `Activated` once or a text box took focus (`verifiedClicks` counts both; other elements get the checks only).
 The pointer moves onto the element before any press, so hover events fire, and `right`, `down` and `drag` refuse a hidden or covered element too. In a list that holds other actions too, a button that fires no event on the press (it opens a prompt or replaces itself) is counted in `unconfirmedClicks` and the list goes on; a list of clicks and waits alone fails on it.
 The first click that fails stops the list and nothing after it runs, `--result` and `--shot` included: `Action 3 of 5 (click Main.Shop.Redeem) failed; actions 1-2 ran, actions 4-5 did not: ...`. `textObserved: false` means text typed after a box click did not arrive in it. `down`, `up`, `su`, `sd`, `move` and `drag` on a path read its point at their turn.
@@ -56,7 +84,7 @@ A gamepad works on a Windows Play client (`-p N`). Its buttons go through the ke
 A virtual controller connects on the first gamepad action, in the first free slot (`Gamepad1` unless a real controller holds it), and disconnects when Play ends. The result names the slot in `gamepad` and lists `heldGamepadButtons`, `gamepadSticks` and `gamepadTriggers`; `gamepadObserved` is what the client saw.
 
 ```powershell
-rbx inp -p 1 key DPadDown wait 200 key ButtonA
+rbx inp -p 1 key DPadDown key ButtonA
 rbx inp -p 1 stick L 0,1 wait 500 stick L 0,0
 ```
 
@@ -66,7 +94,7 @@ rbx inp -p 1 stick L 0,1 wait 500 stick L 0,0
 `--depth 3` stops three levels down, `rbx ui PlayerGui` is all of it, and `--include visibility,layout,canvas,overlaps` adds the reason on every line, grid dimensions, canvas and window sizes, and center overlaps. `rbx ui --include screen` names the menu that is open, the button that closes it and a hidden HUD.
 `--output-mode json` returns records with ids, clipping and display order. Use `Shop.Row[2].Buy` for duplicate names or `Shop::Buy` for one visible control with that label; `#ID` with an id from the JSON names that element. A failed path lists the resolved parent and nearby ordinal names.
 
-`wait-for PATH [5s|300ms]` accepts explicit units. A bare number up to 60 is seconds (`5` and `5.0` both mean five seconds), a larger one is milliseconds, and the maximum is 60 seconds. `wait-any 'Menu.Play|Menu.Resume' 5s` returns the matched path. `wait-clickable Menu.Play 5s` also checks the hit test.
+`wait-for PATH [5s|300ms]` accepts explicit units. A bare number up to 60 is seconds (`5` and `5.0` both mean five seconds), a larger one is milliseconds, and the maximum is 60 seconds. `wait-for 'Menu.Play|Menu.Resume' 5s` returns the matched path. `wait-gone PATH` ends once the element is hidden or removed and says so when it was not there before either. `wait-clickable Menu.Play 5s` also checks the hit test. A wait that runs out names what stands instead.
 `click-if-visible Popup::Close` reports absent and hidden targets in `skipped`, including duplicate matches that are all hidden. Multiple visible matches still need disambiguation. Label clicks wait for motion to settle. `rbx inp move Menu.Play click Menu.Play --failure-shot` captures failures.
 Coordinate clicks and moves include `hits` with the top GUI path, the hotbar slot a click selects, the part under the pointer, or false.
 

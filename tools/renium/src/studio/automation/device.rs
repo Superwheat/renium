@@ -150,6 +150,8 @@ fn row(mut answer: Value, device: &str) -> Value {
         "orientationNote",
         "deviceNote",
         "clients",
+        "stillMoving",
+        "read",
         "result",
         "shot",
         "error",
@@ -520,6 +522,13 @@ fn look(
         ok = false;
         json!({ "error": format!("{error:#}") })
     };
+    let switched = matches!(args.action.as_str(), "set" | "stop");
+    if client && args.screen.asks(switched || args.result.is_some()) || !args.screen.read.is_empty()
+    {
+        let request = args.screen.request(json!(player));
+        let screen = daemon_result(op::UI, None, request, false, Some(&args.bridge));
+        add_screen(entry, screen, &args.screen);
+    }
     if let Some(code) = &args.result {
         entry["result"] = measure(args, code, client, player).unwrap_or_else(&mut failed);
     }
@@ -532,6 +541,7 @@ fn look(
                 "client": client,
                 "studio": !client,
                 "player": player,
+                "noSettle": args.screen.no_settle,
             }),
             false,
             Some(&args.bridge),
@@ -560,11 +570,11 @@ fn measure(
         false,
         Some(&args.bridge),
     )?;
-    let value = &run["results"][0];
+    let value = returned_value(&run);
     Ok(if crate::app::output::compact_text_output() {
-        result_text::compact_value(value)
+        result_text::compact_value(&value)
     } else {
-        value.clone()
+        value
     })
 }
 
@@ -883,6 +893,10 @@ mod tests {
                 "viewport": { "width": 666, "height": 374 },
                 "inputCapabilities": { "touch": true, "mouse": false },
             }),
+            op::UI => {
+                assert_eq!(params["noSettle"], false);
+                json!({ "ok": true, "stillMoving": ["Main.Timer"] })
+            }
             op::LUAU => {
                 assert_eq!(params["client"], true);
                 json!({ "ok": true, "results": [[300, 200]] })
@@ -920,10 +934,16 @@ mod tests {
                     "device": "Galaxy Tab A9+",
                     "touch": true,
                     "viewport": { "width": 666, "height": 374 },
+                    "stillMoving": ["Main.Timer"],
                     "result": [300, 200],
                     "shot": null,
                 },
-                { "device": "off", "result": [300, 200], "shot": null },
+                {
+                    "device": "off",
+                    "stillMoving": ["Main.Timer"],
+                    "result": [300, 200],
+                    "shot": null,
+                },
             ] })
         );
 
@@ -944,6 +964,7 @@ mod tests {
                 "playRunning": true,
                 "clients": [{ "player": "Ann" }, { "player": "Bob" }],
             }),
+            op::UI => json!({ "ok": true }),
             op::LUAU => json!({ "ok": true, "results": [params["player"]] }),
             op::SHOT if params["player"] == "Bob" => Value::Null,
             op::SHOT => json!({ "ok": true, "path": params["output"] }),

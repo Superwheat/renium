@@ -23,6 +23,7 @@ use crate::automation;
 use crate::automation::client::{
     DeadlineReader, run_stdio_proxy, send_request, shared_daemon_available, try_send_request,
 };
+use crate::automation::presence::{self, Presence};
 use crate::automation::runtime::{
     automation_parse_response_with_lease, oversized_automation_request_response,
 };
@@ -1291,7 +1292,7 @@ fn daemon_control_request_inner(
     let bridge_wait_seconds = parameters
         .get("bridgeWaitSeconds")
         .and_then(Value::as_f64)
-        .unwrap_or(8.0)
+        .unwrap_or(presence::DEFAULT_WAIT_SECONDS)
         .clamp(1.0, crate::automation::client::MAX_BRIDGE_WAIT_SECONDS);
     let bridge_ports = parameters
         .get("bridgePorts")
@@ -1372,10 +1373,15 @@ fn daemon_control_request_inner(
             Duration::ZERO
         };
         let wait = Duration::from_secs_f64(bridge_wait_seconds) + reconnect_grace;
-        let deadline = Instant::now() + wait;
+        let started = Instant::now();
+        let mut deadline = started + wait;
         let mut bind_error = None;
         let mut delay = Duration::from_millis(50);
         let mut next_process_check = Instant::now() + reconnect_grace;
+        // A Studio that was only reconnecting is back within two seconds.
+        let look_from = started + Duration::from_secs(2);
+        let mut looking = true;
+        let mut waits_for_start = false;
         let mut empty_probes = 0;
         let mut no_studio = false;
         while !ready(&context) && Instant::now() < deadline {
@@ -1391,14 +1397,30 @@ fn daemon_control_request_inner(
             // a recent launch shows up as a process by the first check.
             if Instant::now() >= next_process_check {
                 next_process_check = Instant::now() + Duration::from_millis(400);
-                if crate::studio::diagnosis::studio_process_ids().is_empty() {
-                    empty_probes += 1;
-                    if empty_probes >= 2 {
-                        no_studio = true;
-                        break;
+                let none_runs = crate::studio::diagnosis::studio_process_ids().is_empty();
+                empty_probes = if none_runs { empty_probes + 1 } else { 0 };
+                no_studio = empty_probes >= 2;
+                if looking && bind_error.is_none() && (no_studio || Instant::now() >= look_from) {
+                    match presence::find_studio(
+                        operation,
+                        &parameters,
+                        project_root,
+                        bridge_wait_seconds,
+                    )? {
+                        Presence::Starting => {
+                            waits_for_start = true;
+                            deadline = deadline.max(started + presence::STUDIO_CONNECT_WAIT);
+                        }
+                        Presence::Unconnected => {}
+                        Presence::Absent { opened } => {
+                            looking = false;
+                            deadline = if opened { Instant::now() } else { started } + wait;
+                            no_studio &= !opened;
+                        }
                     }
-                } else {
-                    empty_probes = 0;
+                }
+                if no_studio {
+                    break;
                 }
             }
             thread::sleep(delay);
@@ -1419,7 +1441,13 @@ fn daemon_control_request_inner(
             }
             bail!(
                 "No Studio runtime connected to this project within {:.1}s. {verdict}",
-                wait.as_secs_f64()
+                started.elapsed().as_secs_f64()
+            );
+        }
+        if waits_for_start {
+            eprintln!(
+                "Waited {:.0} s for Studio to finish starting",
+                started.elapsed().as_secs_f64()
             );
         }
     }
@@ -1430,6 +1458,11 @@ fn daemon_control_request_inner(
         .get("id")
         .and_then(Value::as_u64)
         .context("Daemon bind response omitted the context ID")?;
+    if presence::waits_for_turn(bridge_wait_seconds)
+        && presence::edits_studio_directly(operation, &parameters)
+    {
+        presence::wait_for_play_to_end(project_root, bridge_wait_seconds)?;
+    }
     let requires_review = opcode.requires_review(&parameters, approved);
     // A response deadline that passes is reported as the daemon being busy
     // with the operation it is serving, not as a socket error.

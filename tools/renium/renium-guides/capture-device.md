@@ -1,6 +1,6 @@
 # Screenshots, recordings, and devices
 
-Capture only when the task needs visual evidence. Use a screenshot for one state and a recording for motion or a transition. Record short-lived effects; don't time screenshots with sleeps. Capturing does not require starting Play; use `--studio` for Edit.
+Capture only when the task needs visual evidence. Use a screenshot for one state and a recording for motion or a transition. Record short-lived effects; don't time screenshots with sleeps: every picture of a running client first waits, up to 1.5 s, until its UI is still and its images are loaded, and `stillMoving` names what never came to rest (`--no-settle` captures at once). Capturing does not require starting Play; use `--studio` for Edit.
 
 Leave the file name off a capture you only look at: `rbx sc -p 1`, `--shot`, `--failure-shot`, `rbx rs -p 1`. The answer names its path, later commands such as `rf` can read it, and nothing lands in the project, so do not clean up. Renium removes these captures after a week, or sooner once newer ones pass 1 GB.
 Name a file (`rbx sc docs/menu.png`, `--shot menu.png`, `rs -o clips/jump.mp4`) only when the user should have it: it is written exactly there, relative to the folder the command runs in, and Renium never removes it.
@@ -81,13 +81,13 @@ Review images stay out of the project too, also for a video you named; `-o IMAGE
 ```powershell
 rbx dev list
 rbx dev set "iPhone 16 Pro"
-rbx dev set "iPhone 7" "Samsung Galaxy A06" "iPad 10th Generation" --shot shop.png --result 'game.Players.LocalPlayer.PlayerGui.Shop.Panel.AbsoluteSize'
+rbx dev set "iPhone 7" "Samsung Galaxy A06" "iPad 10th Generation" --shot shop.png --read Shop.Panel Shop.Panel.AbsoluteSize
 rbx dev off
 ```
 
 Use this for mobile layout, resolution, or safe areas. In your own running test `dev set` switches the client in place: the open screen and the game state stay. `dev list` groups the names it takes by form; `dev status --details` adds scaling, density and the Player Emulator state. Without Play it changes the Edit view until `dev off`. A session someone started in Studio keeps its device.
 
-Add `--orientation portrait` only when `StarterGui.ScreenOrientation` allows portrait. Several names run in turn. `--result` and `--shot` read and capture each one (`shop-iphone-7.png`), `off` in the list is Studio without a device, and the last one stays. One entry per device comes back in `devices`.
+Add `--orientation portrait` only when `StarterGui.ScreenOrientation` allows portrait. Several names run in turn. `--read`, `--result` and `--shot` read and capture each one once its screen is still (`shop-iphone-7.png`), `off` in the list is Studio without a device, and the last one stays. One entry per device comes back in `devices`.
 
 The reply has the client's real `viewport` and `orientation`, and `inputCapabilities` (`touch` with several devices). `orientationNote` says that the game locks the orientation, `deviceNote` which device stands in for a known one this Studio lacks. `--details` on one device adds native dimensions and density.
 
@@ -100,7 +100,7 @@ Resource limits are separate: see the performance guide.
 ## Capture a specific GUI
 
 `rbx sc --preview StarterGui.Menu --preview-set Panel.Visible=true --preview-set Panel.Title.Text=Demo` (`Enabled=true` sets the screen itself) makes an Edit-only clone, disables executable content, captures and removes it. Overrides apply to the clone. The answer reports whether persistent instances were touched.
-`rbx sc -p 1 --crop Menu.Panel --annotate Menu.Panel.Play --wait-assets 5` reports viewport, inset, capture dimensions, scale, GUI bounds, click points and visible image readiness. `--wait-assets` without a number waits up to five seconds. A bounded wait still captures if images fail or remain pending. Only stop or restart your own session for previews.
+`rbx sc -p 1 --crop Menu.Panel --annotate Menu.Panel.Play --wait-assets 5` reports viewport, inset, capture dimensions, scale, GUI bounds, click points and visible image readiness. `--wait-assets` waits longer for images than every capture does, up to five seconds without a number. A bounded wait still captures if images fail or remain pending. Only stop or restart your own session for previews.
 Otherwise wait or use `rbx l --edit` for inspection. A verified viewport can be reused while its owner and layout match.
 
 MCP includes the `re` overview and `rf FILE --frames 1,4,8` or `rf FILE --at-ms 0,100,250` image. Up to 12 frames fit a sheet. A large image returns a size notice and its file path. `audio status --global` before playback is a successful empty status. `re` reports audio signal, peak, RMS and audible duration alongside track status.
