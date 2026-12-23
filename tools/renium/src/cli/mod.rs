@@ -3107,13 +3107,13 @@ pub(super) struct GotoArgs {
     #[command(flatten)]
     pub(super) bridge: BridgeConnectionArgs,
     #[arg(
-        help = "Parts or models to reach in this order",
+        help = "Parts, models or positions (X,Y,Z) to reach in this order",
         value_name = "PART_PATH",
         required_unless_present = "pos"
     )]
     pub(super) targets: Vec<String>,
     #[arg(
-        help = "World position to walk to after the paths (repeatable)",
+        help = "A position to walk to after the others, for one that starts with a minus",
         long,
         value_name = "X,Y,Z",
         allow_hyphen_values = true
