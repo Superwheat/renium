@@ -111,6 +111,15 @@ fn named(error: &clap::Error, kind: ContextKind) -> String {
     error.get(kind).map(ToString::to_string).unwrap_or_default()
 }
 
+/// What an option takes whose value could not be read as a number.
+fn number_meant(error: &clap::Error) -> Option<&'static str> {
+    match std::error::Error::source(error)?.to_string().as_str() {
+        "invalid digit found in string" => Some("a whole number"),
+        "invalid float literal" => Some("a number"),
+        _ => None,
+    }
+}
+
 fn is_called(arg: &Arg, name: &str) -> bool {
     match arg.get_long() {
         Some(long) => long == name,
@@ -431,8 +440,9 @@ impl<'a> Line<'a> {
 
     fn refusal(&self, error: &clap::Error) -> String {
         let names = &self.names;
-        let unknown = named(error, ContextKind::InvalidArg).replace(['<', '>'], "");
-        let other = named(error, ContextKind::PriorArg).replace(['<', '>'], "");
+        let bare = |kind| named(error, kind).replace(['<', '>', '[', ']'], "");
+        let unknown = bare(ContextKind::InvalidArg);
+        let other = bare(ContextKind::PriorArg);
         match error.kind() {
             ErrorKind::UnknownArgument if self.command_at == 0 => format!(
                 "`{names}` has no {0}; options stand behind a command, as in `{names} COMMAND {0}`, and `{names} help` lists the commands",
@@ -473,6 +483,10 @@ impl<'a> Line<'a> {
                     true => format!("{unknown} needs a value: {valid}"),
                     false => format!("{unknown} takes {valid}, not {value}"),
                 }
+            }
+            ErrorKind::ValueValidation if let Some(number) = number_meant(error) => {
+                let value = named(error, ContextKind::InvalidValue);
+                format!("{unknown} takes {number}, not {}", short(&value))
             }
             _ => {
                 let text = error.to_string();
@@ -743,6 +757,15 @@ mod tests {
             (&["sr", "--outline"], "Add TARGET... to `rbx sr --outline`"),
             (&["sg", "a", "-o", "-c"], "exclude each other"),
             (&["co", "--level", "loud"], "--level LEVEL takes "),
+            (&["rv", "maybe"], "DECISION takes apply, skip, not maybe"),
+            (
+                &["tr", "Workspace", "--depth", "x"],
+                "--depth DEPTH takes a whole number, not x",
+            ),
+            (
+                &["wait", "X", "-t", "soon"],
+                "--timeout TIMEOUT takes a number, not soon",
+            ),
         ] {
             let error = read(typed).unwrap_err().to_string();
             assert!(error.contains(told), "{typed:?}: {error}");
