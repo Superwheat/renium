@@ -5813,8 +5813,9 @@ pub(super) fn release_settings_file_locks(locks: Vec<SettingsFileLock>) {
 
 /// Pulls a missing service store from Studio before a command reads or edits
 /// it, so the first `bs`, `tr`, `in` or batch op on a service goes on instead
-/// of stopping at "pull from Studio". Only a daemon that is already running is
-/// asked; any failure leaves the usual missing-store error to the caller.
+/// of stopping at "pull from Studio". Only a daemon that is already running and
+/// connected to the place is asked, since work in the files waits for no Studio;
+/// any failure leaves the usual missing-store error to the caller.
 fn pull_missing_service_store(settings_file: &Path) {
     if settings_file.exists() || !crate::daemon::can_ask_daemon(false) {
         return;
@@ -5830,7 +5831,7 @@ fn pull_missing_service_store(settings_file: &Path) {
     let parameters = json!({
         "srcDir": loaded.project.source_root,
         "services": service,
-        "bridgeWaitSeconds": 1.0,
+        "bridgeWaitSeconds": 0.0,
         "exportAllProperties": false,
     });
     match crate::daemon::daemon_control_request(
