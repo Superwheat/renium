@@ -175,7 +175,7 @@ fn a_find_goes_on_with_what_is_left_out() {
             "-p",
             "Anchored=true",
         ],
-        &["f", "ReplicatedStorage,Workspace", "-p", "Material=Wood"],
+        &["f", "replicatedstorage,Workspace", "-p", "Material=Wood"],
         &["f", "Lobby", "-n", "Door"],
         &["f", "lobby/door"],
         &["f", "workspace", "-n", "Door"],
