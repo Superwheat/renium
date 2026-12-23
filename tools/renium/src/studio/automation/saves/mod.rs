@@ -209,6 +209,7 @@ pub(super) fn prepare(
     bridge: &BridgeServer,
     edit_runtime: &str,
     saves: Saves,
+    test_players: bool,
     wait: PollWait<'_>,
 ) -> Result<Hold> {
     let pid = bridge.studio_pid_for_runtime(BridgeTarget::Edit, edit_runtime);
@@ -236,6 +237,8 @@ pub(super) fn prepare(
             activity.holds += 1;
             activity.starts += 1;
         }
+        let user = found[3].as_str().filter(|_| test_players);
+        session.copy.play_as(user.map(str::to_owned));
         let hold = Hold(Some(Arc::clone(&session)));
         session.watch();
         separate_saves(pid, session.port, &session.token).context(NOT_SEPARATE)?;
@@ -497,7 +500,10 @@ impl Session {
                     .answer(request, readable.then_some(&real as &dyn Real))
             }),
         };
-        let address = web.map_or_else(|| format!("https://{}", request.target), str::to_string);
+        let address = web.map_or_else(
+            || format!("https://{}", self.copy.real_target(&request.target)),
+            str::to_string,
+        );
         let (status, reason) = match reply {
             Ok(Reply::Answer(answer)) => return answer,
             Ok(Reply::Real) => return Answer::redirect(self.real_address(&address)),

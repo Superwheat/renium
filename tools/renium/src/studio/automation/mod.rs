@@ -4117,12 +4117,12 @@ fn start_attempt(
         wait,
     );
     let waited_ms = waited.elapsed().as_millis();
+    let own_processes = plan.players().is_some();
     #[cfg(windows)]
     let (hold, preparing) = (
-        saves::prepare(bridge, &launch.edit_runtime_id, saves, wait)?,
+        saves::prepare(bridge, &launch.edit_runtime_id, saves, own_processes, wait)?,
         waited.elapsed().as_millis() - waited_ms,
     );
-    let own_processes = plan.players().is_some();
     let mut applied_device =
         device::prepare(bridge, &launch.edit_runtime_id, device, own_processes)?;
     let requested = Instant::now();

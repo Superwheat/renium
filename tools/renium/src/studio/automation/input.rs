@@ -1791,6 +1791,9 @@ pub(crate) fn input_result(parameters: &Value, bridge: &BridgeServer) -> Result<
         match &screen {
             Ok(screen) if !screen["changed"].is_null() => {
                 result["changed"] = screen["changed"].clone();
+                if result["changed"].is_array() {
+                    drop_answered_notes(&mut result);
+                }
             }
             Err(error) if watched => {
                 result["changed"] = json!(format!("unknown: {error:#}"));
@@ -1804,6 +1807,20 @@ pub(crate) fn input_result(parameters: &Value, bridge: &BridgeServer) -> Result<
         add_screen(&mut result, screen, &asked);
     }
     Ok(result)
+}
+
+/// A click on a part without a ClickDetector that changed something was read
+/// by the game in another way, so nothing is missing there.
+fn drop_answered_notes(result: &mut Value) {
+    let hits = result["hits"].as_array_mut().into_iter().flatten();
+    for hit in hits.filter_map(Value::as_object_mut) {
+        if hit
+            .get("note")
+            .is_some_and(|note| note == "no ClickDetector")
+        {
+            hit.remove("note");
+        }
+    }
 }
 
 fn sent_input_result(request: &InputRequest, bridge: &BridgeServer) -> Result<Value> {

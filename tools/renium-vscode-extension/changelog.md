@@ -4,7 +4,7 @@
 
 ### New
 
-- **Test saving without touching real saves.** `rbx play --saves copy` and `rbx test --saves copy` start the unchanged game from its real saves and send every DataStore and MemoryStore write to a throwaway copy. The next test goes on with that copy, `--saves fresh` starts over. Windows only.
+- **Test saving without touching real saves.** `rbx play --saves copy` and `rbx test --saves copy` start the unchanged game from its real saves and send every DataStore and MemoryStore write to a throwaway copy. The next test goes on with that copy, `--saves fresh` starts over. In a test with several players the first one plays with your saves. Windows only.
 - **Studio remembers your layout and settings right away.** Moving or resizing a window, panel or toolbar is saved within a second, also in the server and player windows of a test. Closing, crashing or updating Studio no longer loses it, and another open Studio no longer puts old values back. Windows only for now.
 - **Tests you can run again by name.** An agent adds `"keep":"shop: buying takes the price"` to steps that worked. `rbx do shop` runs them again after a later change and answers `same as before` or only what changed.
 - **Pictures say what looks wrong.** Captures of a running game, `dev set` and `ui PATH -p 1` name cut-off or overlapping text, controls that are off the screen or too small to tap, stretched images, and parts that float or are sunk into the ground.

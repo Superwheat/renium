@@ -1,8 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
-use std::sync::Mutex;
+use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, ensure};
+use regex::Regex;
 use serde_json::{Value, json};
 
 use super::http::{Answer, Request};
@@ -78,6 +79,7 @@ const USED_KEYS: usize = 1000;
 pub(super) struct Stores {
     state: Mutex<State>,
     loading: Mutex<()>,
+    user: Mutex<Option<String>>,
 }
 
 impl State {
@@ -156,6 +158,49 @@ impl Object {
 }
 
 impl Stores {
+    /// Gives the first of several test players the saves of `user`, so what
+    /// one test saves is there when the user plays alone, and the other way.
+    pub(super) fn play_as(&self, user: Option<String>) {
+        *self.user.lock_recover() = user;
+    }
+
+    fn key_of_user(&self, key: &str) -> String {
+        static FIRST: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(r"(^|[^A-Za-z0-9])-1($|[^0-9])").unwrap());
+        let user = self.user.lock_recover();
+        user.as_ref().map_or_else(
+            || key.to_string(),
+            |user| {
+                FIRST
+                    .replace(key, format!("${{1}}{user}${{2}}"))
+                    .into_owned()
+            },
+        )
+    }
+
+    /// The address of the real value a request asks for.
+    pub(super) fn real_target(&self, target: &str) -> String {
+        let Ok(mut url) = url::Url::parse(&format!("https://{target}")) else {
+            return target.to_string();
+        };
+        let asked = url.query_pairs().into_owned().collect::<Vec<_>>();
+        let pairs = asked.iter().map(|(name, value)| {
+            let keyed = matches!(name.as_str(), "objectKey" | "target");
+            let value = if keyed {
+                self.key_of_user(value)
+            } else {
+                value.clone()
+            };
+            (name.clone(), value)
+        });
+        let pairs = pairs.collect::<Vec<_>>();
+        if pairs == asked {
+            return target.to_string();
+        }
+        url.query_pairs_mut().clear().extend_pairs(pairs);
+        url[url::Position::BeforeHost..].to_string()
+    }
+
     pub(super) fn used(&self) -> Vec<UsedKey> {
         self.state.lock_recover().used.iter().cloned().collect()
     }
@@ -191,12 +236,13 @@ impl Stores {
                     action @ ..,
                 ],
             ) => {
+                let asked = given(&query, "objectKey")?;
                 let key = ObjectKey {
                     universe: universe.to_string(),
                     store: given(&query, "datastore")?.to_string(),
-                    key: given(&query, "objectKey")?.to_string(),
+                    key: self.key_of_user(asked),
                 };
-                if let Some((scope, name)) = key.key.split_once('/') {
+                if let Some((scope, name)) = asked.split_once('/') {
                     self.state
                         .lock_recover()
                         .use_key(&key.store, scope, name, false);
@@ -486,16 +532,17 @@ impl Stores {
                 universe: universe.to_string(),
                 scope: query.get("scope").cloned().unwrap_or_default(),
                 store: given(query, "key")?.to_string(),
-                key: key.to_string(),
+                key: self.key_of_user(key),
             })
         };
         if let ("GET", ["list"]) = (method, action) {
             return self.numbers(request, &store("")?, query, real);
         }
-        let key = store(given(query, "target")?)?;
+        let asked = given(query, "target")?;
+        let key = store(asked)?;
         self.state
             .lock_recover()
-            .use_key(&key.store, &key.scope, &key.key, true);
+            .use_key(&key.store, &key.scope, asked, true);
         if let ("GET", []) = (method, action) {
             let state = self.state.lock_recover();
             return Ok(state.numbers.get(&key).map_or_else(
@@ -567,11 +614,12 @@ impl Stores {
         let mut entries = Vec::new();
         for row in asked["keys"].as_array().context("the keys are missing")? {
             let text = |name: &str| row[name].as_str().unwrap_or_default().to_string();
+            let asked = text("target");
             let key = NumberKey {
                 universe: universe.to_string(),
                 scope: text("scope"),
                 store: text("key"),
-                key: text("target"),
+                key: self.key_of_user(&asked),
             };
             let local = self
                 .state
@@ -591,7 +639,7 @@ impl Stores {
                 (None, None) => continue,
             };
             if let Some(value) = value {
-                entries.push(json!({"key": key.store, "scope": key.scope, "target": key.key, "value": value, "usn": usn}));
+                entries.push(json!({"key": key.store, "scope": key.scope, "target": asked, "value": value, "usn": usn}));
             }
         }
         Ok(Reply::Answer(Answer::json(
@@ -1110,6 +1158,39 @@ mod tests {
             (store.to_string(), global, "7".to_string(), ordered)
         };
         assert_eq!(stores.used(), [key("Coins", false), key("Top", true)]);
+    }
+
+    #[test]
+    fn the_first_of_several_test_players_has_the_saves_of_the_user() {
+        let (stores, live) = (Stores::default(), live());
+        let real: Option<&dyn Real> = Some(&live);
+        stores.play_as(Some("7".into()));
+        let first = format!("{OBJECT}{}", COINS.replace("/7", "/-1"));
+        assert_eq!(stores.real_target(&first), {
+            let mut url = url::Url::parse(&format!("https://{OBJECT}{COINS}")).unwrap();
+            let pairs = url.query_pairs().into_owned().collect::<Vec<_>>();
+            url.query_pairs_mut().clear().extend_pairs(pairs);
+            url[url::Position::BeforeHost..].to_string()
+        });
+        assert!(
+            send(&stores, real, ("GET", &first), &[], "")
+                .unwrap()
+                .is_none()
+        );
+        body(&stores, real, "POST", &first, "55");
+        stores.play_as(None);
+        let alone = format!("{OBJECT}{COINS}");
+        assert_eq!(body(&stores, real, "GET", &alone, ""), 55);
+        assert_eq!(stores.real_target(&first), first);
+        stores.play_as(Some("7".into()));
+        for (key, own) in [
+            ("global/Player_-1", "global/Player_7"),
+            ("global/Player--1-slot-1", "global/Player-7-slot-1"),
+            ("global/Player_-12", "global/Player_-12"),
+            ("global/season-1", "global/season-1"),
+        ] {
+            assert_eq!(stores.key_of_user(key), own);
+        }
     }
 
     #[test]
