@@ -15,7 +15,9 @@ use crate::bytecode::query::parse_property_assignments;
 use crate::bytecode::references::{ReferencedStores, Unresolved};
 use crate::bytecode::search::unknown_class;
 use crate::bytecode::store_index::StoreIndex;
-use crate::bytecode::target::{Target, find_parent, place_store_target, place_store_words};
+use crate::bytecode::target::{
+    Target, find_parent, place_store_parent, place_store_target, place_store_words,
+};
 use crate::bytecode::value_text::rounded_degrees;
 use crate::bytecode::{
     FolderSpellings, SettingsFileLock, SourcePathsBefore, collect_source_path_updates,
@@ -233,9 +235,8 @@ pub(crate) fn container_place(
     let mut parts = Vec::new();
     for &row in rows {
         let instance = &document.instances[row];
-        if rbx_reflection_class_is_a(database, &instance.class_name, "BasePart")
-            && let Some(cframe) = instance_link_cframe(instance)?
-        {
+        if rbx_reflection_class_is_a(database, &instance.class_name, "BasePart") {
+            let cframe = instance_link_cframe(instance)?.unwrap_or(LinkCFrame::IDENTITY);
             parts.push((row, cframe));
         }
     }
@@ -338,7 +339,7 @@ fn middle_of(document: &SettingsBytecode, parts: &[(usize, LinkCFrame)]) -> Link
     }
     LinkCFrame {
         position: [0, 1, 2].map(|axis| (low[axis] + high[axis]) / 2.0),
-        rotation: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+        ..LinkCFrame::IDENTITY
     }
 }
 
@@ -436,7 +437,7 @@ pub(crate) fn bytecode_add_instance(mut args: BytecodeAddInstanceArgs) -> Result
     let assigned = (args.parent.parent).take_if(|word| is_assignment(word));
     args.properties.extend(assigned);
     let service = args.service_hint.as_deref();
-    place_store_target(&mut args.input, service, &mut args.parent.parent)?;
+    place_store_parent(&mut args.input, service, &mut args.parent)?;
     if let Some(batch) = args.batch.as_deref() {
         if args.parent.parent.is_some() {
             bail!("--batch takes the service alone; put the rest of the path in each op");
@@ -1311,12 +1312,11 @@ fn add_store_instance(_lock: SettingsFileLock, request: StoreInstanceRequest) ->
         "pathOrdinals": path.as_ref().map(|path| &path.path_ordinals),
         "changedPaths": changed_paths,
         "sourceWrites": source_writes,
-        "adoptedSource": adopted_source,
     });
-    crate::app::output::drop_empty(
-        &mut result,
-        &["createdFolders", "sourceWrites", "adoptedSource"],
-    );
+    if let Some(adopted) = adopted_source {
+        result["adoptedSource"] = json!(adopted);
+    }
+    crate::app::output::drop_empty(&mut result, &["createdFolders", "sourceWrites"]);
     note_settled(&mut result, told);
     rayon::spawn(move || drop((document, stored, sources_before)));
     Ok(result)

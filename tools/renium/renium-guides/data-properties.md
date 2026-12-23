@@ -7,8 +7,8 @@ See [data](data.md) for the main workflow.
 Request the needed fields once and analyze locally; don't make Studio scan saved data.
 
 ```powershell
-'{"ops":[{"type":"search","q":"Door","limit":5,"fields":"lookup,prop:Anchored"},{"type":"counts"}]}' | rbx bb Workspace -J -
-'{"ops":[{"type":"counts","path":"Lobby"},{"type":"search","path":"Lobby","q":"Door","limit":5,"fields":"lookup"}]}' | rbx bb Workspace -J -
+'{"ops":[{"type":"search","q":"Door","limit":5,"fields":"lookup,prop:Anchored"},{"type":"counts"}]}' | rbx bb Workspace -j -
+'{"ops":[{"type":"counts","path":"Lobby"},{"type":"search","path":"Lobby","q":"Door","limit":5,"fields":"lookup"}]}' | rbx bb Workspace -j -
 ```
 
 Results are flat in `rs`. Scope `search`/`counts` to one instance by `id`, `path`, `index`, `name`, or `className`; each must match exactly one. `q` filters that scope with the query language of `rbx f` (RENIUM/data.md).

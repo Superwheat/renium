@@ -387,56 +387,79 @@ fn add_batch_rejects_bad_items_without_writing_any_store() {
     let fx = Fixture::new("add-batch-errors");
     let before = fs::read(fx.store("Workspace")).unwrap();
     let err = |ops: &str| run_batch(&fx, ops).unwrap_err();
-    assert!(err(r##"[{"parent":"Workspace","name":"A","class":"Folder","ref":"a"},{"parent":"#b","name":"B","class":"Folder"}]"##).ends_with("Batch op 1 (add): parent #b does not name an earlier op"));
-    assert!(err(r##"[{"parent":"Workspace","name":"A","class":"Folder","ref":"a"},{"parent":"Workspace","name":"B","class":"Folder","ref":"a"}]"##).ends_with("Batch op 1 (add #a): ref #a is already used by an earlier op"));
-    assert!(
-        err(r##"[{"parent":"Workspace","name":"A","class":"Folder","ref":"#a"}]"##)
-            .ends_with("ref must be a non-empty name without a leading #")
-    );
-    assert!(err(r##"[{"parent":"Workspace","name":"A","class":"Folder","ref":"a"},{"parent":"#a","service":"ReplicatedStorage","name":"B","class":"Folder"}]"##).ends_with("Batch op 1 (add): parent #a lives in Workspace, not ReplicatedStorage"));
-    assert!(
-        err(r#"[{"parent":"editor:1","name":"A","class":"Folder"}]"#).ends_with(
-            "parent editor:1 is a settings id; add \"service\" to say which store it is in"
-        )
-    );
-    assert!(
-        err(r#"[{"parent":"Workspace.Nope","name":"A","class":"Folder"}]"#)
-            .contains("Batch op 0 (add): Workspace.Nope is not in Workspace")
-    );
-    assert!(
-        err(r#"[{"parent":"Workspace.Lobby.Border","name":"A","class":"Folder"}]"#)
-            .contains("Workspace.Lobby.Border names 2 instances: Workspace.Lobby.Border[1], Workspace.Lobby.Border[2]")
-    );
-    assert!(
-        err(r#"[{"parent":"Workspace","name":"A","class":"Folder","source":"x"}]"#)
-            .ends_with("source is only accepted for Script, LocalScript and ModuleScript")
-    );
-    assert!(err(r#"[{"parent":"Workspace","name":"A","class":"ModuleScript","source":"x","props":{"Source":"y"}}]"#).ends_with("give one of source, sourceFile or props.Source"));
-    assert!(
-        err(r#"[{"parent":"Workspace","name":"A","class":"Folder","bogus":1}]"#)
-            .contains("unknown field `bogus`")
-    );
-    assert!(
-        err(r#"[{"parent":"Workspace","name":"A","class":"Part","props":{"Nope":1}}]"#).ends_with(
-            "Property \"Nope\" does not exist on Part, nearest: Name; an attribute is written @Nope"
-        )
-    );
-    assert!(
-        err(r#"[{"parent":"Workspace","name":"A","class":"textlabel"}]"#).contains("TextLabel")
-    );
-    assert!(
-        err(r#"[{"parent":"Workspace","name":"A","class":"Model","props":{"Scale":2}}]"#)
-            .contains(":ScaleTo(2)")
-    );
-    assert!(
-        err(r#"[{"parent":"Workspace","name":"A","class":"PackageLink"}]"#)
-            .ends_with("PackageLink instances can only be created by Roblox package workflows")
-    );
-    assert_eq!(err(r#"{"ops":[]}"#), "Batch input has no ops");
-    assert_eq!(err("[]"), "Batch input has no ops");
-    assert!(err("{bad").starts_with("Invalid batch input"));
-    assert!(err("nope").starts_with("Failed to read nope"));
-    assert!(err(r#"[{"parent":"","name":"A","class":"Folder"}]"#).contains("names no service"));
+    for (ops, said) in [
+        (
+            r##"[{"parent":"Workspace","name":"A","class":"Folder","ref":"a"},{"parent":"#b","name":"B","class":"Folder"}]"##,
+            "Batch op 1 (add): parent #b does not name an earlier op",
+        ),
+        (
+            r##"[{"parent":"Workspace","name":"A","class":"Folder","ref":"a"},{"parent":"Workspace","name":"B","class":"Folder","ref":"a"}]"##,
+            "Batch op 1 (add #a): ref #a is already used by an earlier op",
+        ),
+        (
+            r##"[{"parent":"Workspace","name":"A","class":"Folder","ref":"#a"}]"##,
+            "ref must be a non-empty name without a leading #",
+        ),
+        (
+            r##"[{"parent":"Workspace","name":"A","class":"Folder","ref":"a"},{"parent":"#a","service":"ReplicatedStorage","name":"B","class":"Folder"}]"##,
+            "Batch op 1 (add): parent #a lives in Workspace, not ReplicatedStorage",
+        ),
+        (
+            r##"[{"op":"clone","path":"Workspace.Lobby","name":"Hall","ref":"hall"},{"op":"set","path":"#hall.Dor","props":{"Locked":true}}]"##,
+            "Workspace.Hall has no Dor; the closest is Workspace.Hall.Door",
+        ),
+        (
+            r#"[{"parent":"editor:1","name":"A","class":"Folder"}]"#,
+            "parent editor:1 is a settings id; add \"service\" to say which store it is in",
+        ),
+        (
+            r#"[{"parent":"Workspace.Nope","name":"A","class":"Folder"}]"#,
+            "Batch op 0 (add): Workspace.Nope is not in Workspace",
+        ),
+        (
+            r#"[{"parent":"Workspace.Lobby.Border","name":"A","class":"Folder"}]"#,
+            "Workspace.Lobby.Border names 2 instances: Workspace.Lobby.Border[1], Workspace.Lobby.Border[2]",
+        ),
+        (
+            r#"[{"parent":"Workspace","name":"A","class":"Folder","source":"x"}]"#,
+            "source is only accepted for Script, LocalScript and ModuleScript",
+        ),
+        (
+            r#"[{"parent":"Workspace","name":"A","class":"ModuleScript","source":"x","props":{"Source":"y"}}]"#,
+            "give one of source, sourceFile or props.Source",
+        ),
+        (
+            r#"[{"parent":"Workspace","name":"A","class":"Folder","bogus":1}]"#,
+            "unknown field `bogus`; for example `{\"op\":\"add\",\"parent\":",
+        ),
+        (
+            r#"[{"parent":"Workspace","name":"A","class":"Part","props":{"Nope":1}}]"#,
+            "Property \"Nope\" does not exist on Part, nearest: Name; an attribute is written @Nope",
+        ),
+        (
+            r#"[{"parent":"Workspace","name":"A","class":"textlabel"}]"#,
+            "TextLabel",
+        ),
+        (
+            r#"[{"parent":"Workspace","name":"A","class":"Model","props":{"Scale":2}}]"#,
+            ":ScaleTo(2)",
+        ),
+        (
+            r#"[{"parent":"Workspace","name":"A","class":"PackageLink"}]"#,
+            "PackageLink instances can only be created by Roblox package workflows",
+        ),
+        (r#"{"ops":[]}"#, "Batch input has no ops"),
+        ("[]", "Batch input has no ops"),
+        ("{bad", "Invalid batch input"),
+        ("nope", "Failed to read nope"),
+        (
+            r#"[{"parent":"","name":"A","class":"Folder"}]"#,
+            "names no service",
+        ),
+    ] {
+        let refused = err(ops);
+        assert!(refused.contains(said), "{refused}");
+    }
     let conflict = fx.service_dir("Workspace").join("Conflict.luau");
     fs::write(&conflict, "return 'old'\n").unwrap();
     let refused = run_batch(
@@ -725,7 +748,7 @@ fn batch_sets_clones_renames_moves_and_removes_in_order() {
             "ok": true,
             "ops": [
                 {"id": "editor:9", "op": "add", "path": "Workspace.Props", "ref": "props"},
-                {"attrs": ["Owner", "Reviewed"], "op": "set", "path": "Workspace.Lobby.FrontDoor", "props": ["CFrame", "Tags", "Transparency"]},
+                {"attrs": ["Owner", "Reviewed"], "op": "set", "path": "Workspace.Lobby.FrontDoor", "props": ["Position", "Tags", "Transparency"]},
                 {"op": "set", "path": "Workspace", "props": ["Gravity"]},
                 {"from": "Workspace.Lobby.Door", "id": "editor:a", "op": "clone", "path": "Workspace.Props.Gate", "props": ["Anchored"], "ref": "gate"},
                 {"from": "Workspace.Lobby.Door", "op": "rename", "path": "Workspace.Lobby.FrontDoor"},

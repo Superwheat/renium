@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use rayon::prelude::*;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -15,6 +15,7 @@ use crate::bytecode::edit::{
     luau_target, new_script_source, prepare_new_instance_values,
     reject_package_link_subtree_mutation, taken_in_script,
 };
+use crate::bytecode::explorer::compact_path_string;
 use crate::bytecode::missing::add_missing_parents;
 use crate::bytecode::references::{
     ReferenceStores, Start, StoreView, Unresolved, WrittenReferences,
@@ -182,22 +183,46 @@ impl BatchOp {
             *service = without_game(service).to_string();
         }
         let fields = Value::Object(fields);
-        Ok(match kind.as_str() {
-            "add" => Self::Add(serde_json::from_value(fields)?),
-            "upsert" => {
-                let mut item: BatchAddItem = serde_json::from_value(fields)?;
-                item.upsert = true;
-                Self::Add(item)
-            }
-            "set" => Self::Set(serde_json::from_value(fields)?),
-            "clone" => Self::Clone(serde_json::from_value(fields)?),
-            "rename" => Self::Rename(serde_json::from_value(fields)?),
-            "move" => Self::Move(serde_json::from_value(fields)?),
-            "remove" => Self::Remove(serde_json::from_value(fields)?),
+        let op = match kind.as_str() {
+            "add" => serde_json::from_value(fields).map(Self::Add),
+            "upsert" => serde_json::from_value(fields).map(|item: BatchAddItem| {
+                Self::Add(BatchAddItem {
+                    upsert: true,
+                    ..item
+                })
+            }),
+            "set" => serde_json::from_value(fields).map(Self::Set),
+            "clone" => serde_json::from_value(fields).map(Self::Clone),
+            "rename" => serde_json::from_value(fields).map(Self::Rename),
+            "move" => serde_json::from_value(fields).map(Self::Move),
+            "remove" => serde_json::from_value(fields).map(Self::Remove),
             other => {
                 bail!("unknown op {other:?}; use add, upsert, set, clone, rename, move or remove")
             }
+        };
+        op.map_err(|error| {
+            let error = error.to_string();
+            let wrong = error.split(", expected").next().unwrap_or_default();
+            anyhow!("{wrong}; for example {}", Self::form(&kind))
         })
+    }
+
+    /// An op of this kind with the fields it takes.
+    fn form(kind: &str) -> &'static str {
+        match kind {
+            "add" | "upsert" => {
+                r#"`{"op":"add","parent":"Workspace.Lobby","name":"Door","class":"Part","props":{"Anchored":true}}`, also with attrs, tags, ref, source or sourceFile"#
+            }
+            "set" => {
+                r#"`{"op":"set","path":"Workspace.Lobby.Door","props":{"Anchored":true}}`, also with attrs, tags, source or sourceFile"#
+            }
+            "clone" => {
+                r#"`{"op":"clone","path":"Workspace.Lobby.Door","name":"Door2"}`, also with parent, props, attrs, tags or ref"#
+            }
+            "rename" => r#"`{"op":"rename","path":"Workspace.Lobby.Door","name":"Gate"}`"#,
+            "move" => r#"`{"op":"move","path":"Workspace.Lobby.Door","parent":"Workspace.Props"}`"#,
+            _ => r#"`{"op":"remove","path":"Workspace.Lobby.Door"}`"#,
+        }
     }
 
     fn apply_default_service(&mut self, default_service: &str) {
@@ -1217,11 +1242,18 @@ impl BatchState<'_> {
         if role == "parent" {
             self.note_missing_parent(store, raw);
         }
-        if raw.starts_with('#') || self.refusals.is_full() {
+        if self.refusals.is_full() {
             bail!("No matching instance path: {raw}");
         }
-        let state = &self.stores[store];
-        Err(Target::path(raw).missing(&state.document, &state.settings_file))
+        let of_op = self.op_target(raw);
+        let state = &mut self.stores[store];
+        let place = of_op.and_then(|(place, below)| {
+            let of_op = state.index.path(&state.document, place?.1);
+            let of_op = compact_path_string(&of_op.path_segments, Some(&of_op.path_ordinals))?;
+            Some(format!("{of_op}.{}", below?))
+        });
+        let place = Target::path(place.as_deref().unwrap_or(raw));
+        Err(place.missing(&state.document, &state.settings_file))
     }
 
     /// `resolve` for the parent of a copy or a move, which may start with
@@ -1459,16 +1491,19 @@ impl BatchState<'_> {
             .map(|given| (given, PropertyScope::Auto))
             .chain((attrs.into_iter()).map(|given| (given, PropertyScope::Attribute)));
         for ((name, value), scope) in given {
-            match self.set_value(at, &name, value, scope) {
-                Ok(Assigned::Moved { place, parts }) => {
-                    names[0].push(place);
+            let scope = match self.set_value(at, &name, value, scope) {
+                Ok(Assigned::Moved { parts, .. }) => {
                     fields.insert("moved".to_string(), json!(parts));
+                    scope
                 }
-                Ok(Assigned::Value { stored, scope, .. }) => {
-                    names[usize::from(scope == PropertyScope::Attribute)].push(stored);
+                Ok(Assigned::Value { scope, .. }) => scope,
+                Err(error) => {
+                    self.refuse(&error);
+                    continue;
                 }
-                Err(error) => self.refuse(&error),
-            }
+            };
+            let name = name.strip_prefix('@').unwrap_or(&name).to_string();
+            names[usize::from(scope == PropertyScope::Attribute)].push(name);
         }
         for (key, names) in ["props", "attrs"].into_iter().zip(names) {
             if !names.is_empty() {

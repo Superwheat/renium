@@ -152,6 +152,20 @@ pub(crate) fn place_store_target(
     Ok(())
 }
 
+/// `place_store_target` for the parent of `ba` and `bim`, whose `-I` names the
+/// service too where no word does.
+pub(crate) fn place_store_parent(
+    input: &mut BytecodeFileArgs,
+    service: Option<&str>,
+    parent: &mut BytecodeParentArgs,
+) -> Result<()> {
+    if input.service_or_file.is_none() && input.settings_file.is_none() && given(service).is_none()
+    {
+        parent.parent = (parent.parent.take()).or_else(|| parent.parent_settings_id.take());
+    }
+    place_store_target(input, service, &mut parent.parent)
+}
+
 fn only(mut targets: Vec<String>) -> Result<Option<String>> {
     let target = targets.pop();
     if !targets.is_empty() {
@@ -921,16 +935,20 @@ fn declared_in(store: &Path, service: &str, path: &str) -> Option<String> {
 /// deep it lies, for something near to what was typed.
 pub(crate) type Nearness = (usize, bool, usize);
 
+/// An instance and every one it is in, up to the service.
+fn lineage(document: &SettingsBytecode, index: usize) -> impl Iterator<Item = usize> {
+    std::iter::successors(Some(index), |index| document.instances[*index].parent_index)
+}
+
 pub(crate) fn depth(document: &SettingsBytecode, index: usize) -> usize {
-    let above = |index: &usize| document.instances[*index].parent_index;
-    std::iter::successors(Some(index), above).count()
+    lineage(document, index).count()
 }
 
 /// The instance that a path naming none most likely means: the one it leads
 /// to when it may start anywhere, one with the last name of it, `Spawn[3]` for
-/// `Spawn3`, or the closest name, first among the children of `parent`, the
-/// last instance on the way. Elsewhere in the store a name is only close when
-/// no place was given for it.
+/// `Spawn3`, or the closest name, first below `parent`, the last instance on
+/// the way. Where a place was given, a name that is only close counts among
+/// the children of `parent` alone.
 fn closest(
     document: &SettingsBytecode,
     parent: usize,
@@ -966,11 +984,13 @@ fn closest(
     let all = document.instances.iter().enumerate();
     all.filter(|(_, instance)| instance.parent_index.is_some())
         .filter_map(|(index, instance)| {
-            let elsewhere = instance.parent_index != Some(parent);
+            let is_child = instance.parent_index == Some(parent);
             let name = instance.name.as_str();
             let distance = (*distances.entry(name).or_insert_with(|| distance(name)))?;
-            (distance < 2 || !elsewhere || !path.contains(SEPARATORS))
-                .then(|| ((distance, elsewhere, depth(document, index)), index))
+            (distance < 2 || is_child || !path.contains(SEPARATORS)).then(|| {
+                let elsewhere = !lineage(document, index).any(|index| index == parent);
+                ((distance, elsewhere, depth(document, index)), index)
+            })
         })
         .min()
 }
@@ -1109,7 +1129,7 @@ mod tests {
             ),
             (
                 "Cars.Tyers.Rim",
-                "ServerStorage.Cars has no Tyers.Rim; the closest is ServerStorage.Cars.Tyres",
+                "ServerStorage.Cars has no Tyers.Rim; the closest is ServerStorage.Cars.Tyres.Meshes/Tyre[2].Rim",
             ),
             (
                 "Nut",

@@ -165,6 +165,8 @@ fn property_affects_source_path(scope: PropertyScope, property: &str) -> bool {
     }
 }
 
+const NO_TARGET: &str = "Say which instance: SERVICE PATH or SERVICE.PATH";
+
 fn parse_cli_value(
     name: &str,
     value_json: Option<&str>,
@@ -179,7 +181,7 @@ fn parse_cli_value(
         + value_bool.is_some() as usize
         + value_null as usize;
     if specified != 1 {
-        bail!("Provide exactly one value: --value-json/--json, --str, --num, --bool, or --null");
+        bail!("Give {name} one value: `-p '{name}=VALUE'`, or --null to remove it");
     }
     if let Some(value_json) = value_json {
         if value_json == "-" {
@@ -799,7 +801,7 @@ impl<'a> Stores<'a> {
                 (service, targets)
             }
         };
-        let service = service.context("Say which instance: SERVICE PATH or SERVICE.PATH")?;
+        let service = service.context(NO_TARGET)?;
         if !targets.is_empty() {
             args.selector.target = Some(targets.remove(0));
         }
@@ -1243,7 +1245,7 @@ pub(super) fn resolve_bytecode_settings_file(
         ));
     }
 
-    bail!("Provide a settings file or service")
+    bail!(NO_TARGET)
 }
 
 pub(super) fn resolve_bytecode_cli_settings_file(
