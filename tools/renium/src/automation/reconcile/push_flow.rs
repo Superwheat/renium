@@ -418,17 +418,10 @@ pub(super) fn plan_from_whole_stores_with(
     }
     if !replace {
         for path in read_whole {
-            let mut whole = None;
-            let equivalent = super::verify::snapshot_entry_equivalent(
-                &path,
-                project.entries.get(&path),
-                studio.entries.get(&path),
-                Some(&mut whole),
-            )?;
-            let Some(whole) = whole.filter(|_| !equivalent) else {
-                bail!("The stores of this push differ another way when read whole; retry the push");
-            };
-            prepared_settings.insert(path, whole);
+            if let Some(change) = prepared_settings.get_mut(&path) {
+                let copies = (project.entries.get(&path), studio.entries.get(&path));
+                super::unlike_rows::read_the_rest(change, copies)?;
+            }
         }
         return reconciliation_push_plan_for_paths_with_prepared_settings(
             studio,

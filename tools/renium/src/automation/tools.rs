@@ -2789,23 +2789,23 @@ return Config
         );
         let literal = grep(json!({ "query": "GrantSpins|GrantRevive" })).unwrap();
         assert_eq!(literal["totalMatches"], json!(0));
-        let folded =
-            grep(json!({ "query": "^grant", "regex": true, "caseInsensitive": true })).unwrap();
-        assert_eq!(
-            hits(&folded),
-            vec![("src/Server/Shop.server.luau".to_string(), 1)]
-        );
-        let scoped = grep(json!({ "query": "Grant", "scope": "src\\Server/" })).unwrap();
-        assert_eq!(
-            hits(&scoped),
-            vec![("src/Server/Shop.server.luau".to_string(), 1)]
-        );
-        let one_file =
-            grep(json!({ "query": "Grant", "scope": "./src/ServerOther/Wheel.luau" })).unwrap();
-        assert_eq!(
-            hits(&one_file),
-            vec![("src/ServerOther/Wheel.luau".to_string(), 1)]
-        );
+        for (query, path) in [
+            (
+                json!({ "query": "^grant", "regex": true, "caseInsensitive": true }),
+                "src/Server/Shop.server.luau",
+            ),
+            (
+                json!({ "query": "Grant", "scope": "src\\Server/" }),
+                "src/Server/Shop.server.luau",
+            ),
+            (
+                json!({ "query": "Grant", "scope": "./src/ServerOther/Wheel.luau" }),
+                "src/ServerOther/Wheel.luau",
+            ),
+        ] {
+            let found = grep(query).unwrap();
+            assert_eq!(hits(&found), vec![(path.to_string(), 1)], "{found}");
+        }
         let parts = grep(json!({
             "query": "grant\\w+", "regex": true, "caseInsensitive": true, "onlyMatching": true,
             "scope": "src/Server",

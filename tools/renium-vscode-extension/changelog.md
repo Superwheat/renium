@@ -69,7 +69,7 @@
 - `rbx pl` keeps every local file you haven't pushed yet, also on the first pull. `rbx ps` leaves changes made in Studio alone.
 - `rbx build`, `bep` and publishing from files include scripts you just added and leave out scripts you deleted. New files used to be missing without a word until a sync had seen them.
 - `rbx rev --path FILE` puts a single script back as it was before a sync. It used to print it only.
-- Pushing a big place no longer takes gigabytes of memory. A place of 200,000 instances with changes on both sides needed 9 GB and a minute.
+- Pulling and pushing a big place no longer takes gigabytes of memory. A place of 200,000 instances with changes on both sides needed 9 GB and a minute.
 - Studio never takes the focus while it opens in the background, and neither do the windows of players added to a running test.
 - Script edits from several sessions at the same time are all kept.
 - `rbx pi` over an existing project stops and lists the files changed since the last import or sync instead of overwriting them.

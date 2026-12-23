@@ -351,6 +351,34 @@ fn broken_references(
     Ok(broken)
 }
 
+/// Gives Studio's document of a merge the instances it holds unread that a
+/// rewrite of the merged store, from `before` to `after`, changed.
+fn read_where_rewritten(
+    studio: &mut SettingsBytecode,
+    before: &SettingsBytecode,
+    after: &SettingsBytecode,
+) {
+    let after = (after.instances.iter())
+        .map(|instance| (instance.settings_id.as_str(), instance))
+        .collect::<HashMap<_, _>>();
+    let rewritten = (before.instances.iter())
+        .filter(|before| {
+            (after.get(before.settings_id.as_str())).is_none_or(|after| {
+                after.properties != before.properties || after.attributes != before.attributes
+            })
+        })
+        .map(|instance| (instance.settings_id.as_str(), instance))
+        .collect::<HashMap<_, _>>();
+    for instance in &mut studio.instances {
+        if crate::settings::held::stands_unchanged(&instance.properties)
+            && let Some(held) = rewritten.get(instance.settings_id.as_str())
+        {
+            instance.properties.clone_from(&held.properties);
+            instance.attributes.clone_from(&held.attributes);
+        }
+    }
+}
+
 /// The merge as the settlement rewrites it.
 struct MergeOutcome<'a> {
     sides: &'a SnapshotSides<'a>,
@@ -389,6 +417,8 @@ impl MergeOutcome<'_> {
             self.changes
                 .aligned_studio
                 .insert(path.to_path_buf(), before);
+        } else if let Some(aligned) = self.changes.aligned_studio.get_mut(path) {
+            read_where_rewritten(aligned, &before, document);
         }
         Ok(())
     }
