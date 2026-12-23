@@ -29,12 +29,15 @@ pub(super) fn place_root() -> Option<PathBuf> {
 }
 
 /// The kept condition as it is typed: the file is a chunk, so an expression
-/// stands behind a `return` there.
+/// stands behind a `return` there, and paths that are no Luau in a string.
 pub(crate) fn start_condition(root: &Path) -> Option<String> {
     let text = fs::read_to_string(root.join(START_CONDITION_FILE)).ok()?;
     let text = text.trim();
-    let condition = text
-        .strip_prefix("return ")
+    let returned = text.strip_prefix("return ");
+    if let Some(paths) = returned.and_then(|rest| serde_json::from_str(rest).ok()) {
+        return Some(paths);
+    }
+    let condition = returned
         .filter(|rest| validate_luau_syntax(&format!("return ({rest}\n)")).is_ok())
         .unwrap_or(text);
     (!condition.is_empty()).then(|| condition.to_string())
@@ -42,14 +45,17 @@ pub(crate) fn start_condition(root: &Path) -> Option<String> {
 
 pub(super) fn keep_start_condition(root: &Path, condition: &str) -> Result<()> {
     let condition = condition.trim();
-    let start = if validate_luau_syntax(condition).is_ok() {
-        ""
+    let returned = format!("return {condition}");
+    let chunk = if validate_luau_syntax(condition).is_ok() {
+        condition.to_string()
+    } else if validate_luau_syntax(&returned).is_ok() {
+        returned
     } else {
-        "return "
+        format!("return {}", serde_json::to_string(condition)?)
     };
     write_bytes_if_changed(
         &root.join(START_CONDITION_FILE),
-        format!("{start}{condition}\n").as_bytes(),
+        format!("{chunk}\n").as_bytes(),
     )
 }
 
@@ -240,6 +246,8 @@ mod tests {
             "local round = shared.Round\nreturn round ~= nil",
             "return shared.A, 1",
             "shared.isReady()",
+            "not Main.Loading",
+            "me@Loaded and Main.Shop.Text~='a \"b\"'|Main.Menu",
         ] {
             keep_start_condition(&root, chunk).unwrap();
             assert_eq!(start_condition(&root).as_deref(), Some(chunk));

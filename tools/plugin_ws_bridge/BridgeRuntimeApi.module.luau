@@ -1992,7 +1992,11 @@ end
 				return (nodes[1] :: any)[unescapePathSegment(names[1])]
 			end)) then
 				local name = parseGuiSegment(found.segments[found.index])
-				return nil, absence(found), { parent = found.nodes[1]:GetFullName(), name = name, unrooted = found.index == 1 }
+				return nil, absence(found), {
+					parent = found.nodes[1]:GetFullName(),
+					name = name,
+					unrooted = if found.index == 1 then { name = name, member = names[2] } else nil,
+				}
 			end
 		end
 		local results = {}
@@ -2151,34 +2155,46 @@ end
 		return met == (negated == nil), state
 	end
 
-	-- Whether a condition such as `Trade.Window and Trade.Ask.Text~=""` holds:
-	-- the alternative that does, or nil, with what stands and the child that the
-	-- last path looked at does not find.
-	local function meets(condition: string): (string?, string, any)
-		local state, missing = "", nil
-		for alternative in string.gmatch(condition, "[^|]+") do
-			alternative = string.match(alternative, "^%s*(.-)%s*$") :: string
-			local met, from = true, 1
-			while met do
-				local start, finish = string.find(alternative, " and ", from, true)
-				while start do
-					local words = string.match(alternative, "^%s*%S+%s*%S*", finish + 1) or ""
-					if string.find(words, "[%.@=<>~]") or string.find(words, "^%s*not%s") then
-						break
-					end
-					start, finish = string.find(alternative, " and ", finish + 1, true)
-				end
-				met, state, missing = holds(string.sub(alternative, from, if start then start - 1 else -1))
-				if start == nil then
-					break
-				end
+	-- `text` at each `separator` that another path follows: a label may hold the
+	-- word too.
+	local function splitPaths(text: string, separator: string): { string }
+		local parts, from = {}, 1
+		local start, finish = string.find(text, separator, 1, true)
+		while start do
+			local words = string.match(text, "^%s*%S+%s*%S*", finish + 1) or ""
+			if string.find(words, "[%.@=<>~]") or string.find(words, "^%s*not%s") then
+				table.insert(parts, string.sub(text, from, start - 1))
 				from = finish + 1
 			end
-			if met then
-				return alternative, state, missing
+			start, finish = string.find(text, separator, finish + 1, true)
+		end
+		table.insert(parts, string.sub(text, from))
+		return parts
+	end
+
+	-- Whether a condition such as `Trade.Window and Trade.Ask.Text~=""` holds:
+	-- the alternative that does, or nil, with what stands, the child that the
+	-- last path looked at does not find, and whether there are alternatives.
+	local function meets(condition: string): (string?, string, any, boolean)
+		local state, missing = "", nil
+		local alternatives = {}
+		for written in string.gmatch(condition, "[^|]+") do
+			for _, alternative in splitPaths(written, " or ") do
+				table.insert(alternatives, string.match(alternative, "^%s*(.-)%s*$") :: string)
 			end
 		end
-		return nil, state, missing
+		for _, alternative in alternatives do
+			local met = true
+			for _, part in splitPaths(alternative, " and ") do
+				if met then
+					met, state, missing = holds(part)
+				end
+			end
+			if met then
+				return alternative, state, missing, false
+			end
+		end
+		return nil, state, missing, #alternatives > 1
 	end
 
 	-- The `ui` listing and, as a second result, the instance behind each item:
@@ -2648,14 +2664,20 @@ end
 			standing and distance > workspaceService.StreamingTargetRadius and not placeText().moves
 	end
 
-	-- Whether a ModuleScript has this name here and no GUI of the game does.
-	local function namesModule(name: string): boolean
-		if game:GetService("StarterGui"):FindFirstChild(name) then
+	-- Whether `name.member` can only be read from a ModuleScript here: one has
+	-- that name and its source the word, and no GUI of the game has the name.
+	local function namesModule(asked): boolean
+		if asked.member == nil or game:GetService("StarterGui"):FindFirstChild(asked.name) then
 			return false
 		end
+		local word = `%f[%w_]{string.gsub(asked.member, "%p", "%%%0")}%f[^%w_]`
 		for _, home in { "ReplicatedStorage", "ReplicatedFirst", "ServerScriptService", "ServerStorage", "Players" } do
 			for _, item in game:GetService(home):GetDescendants() do
-				if item.Name == name and item:IsA("ModuleScript") then
+				if
+					item.Name == asked.name
+					and item:IsA("ModuleScript")
+					and string.find((item :: any).Source, word)
+				then
 					return true
 				end
 			end
@@ -2664,7 +2686,7 @@ end
 	end
 
 	function api.namesModule(params)
-		return { ok = true, found = namesModule(params.name) }
+		return { ok = true, found = namesModule(params) }
 	end
 
 	function api.explainMissing(params)

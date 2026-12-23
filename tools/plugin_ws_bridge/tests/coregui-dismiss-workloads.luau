@@ -1149,6 +1149,9 @@ do
 		["Main.HUD.Shop and Main.Window"] = false,
 		["Main.Window|Main.HUD.Shop"] = true,
 		["Main.HUD.Visible=true and not Main.Window.Visible"] = true,
+		["Main.Window or Main.HUD.Shop"] = true,
+		["Main.HUD.Shop.Text='Buy or sell' or not Main.HUD"] = false,
+		["Main.Window and Main.HUD.Shop or me@Gems>4"] = true,
 		["Main::Shop"] = true,
 		["Main.HUD.Shop and not Main"] = false,
 		["LocalPlayer@None==nil"] = true,
@@ -1173,15 +1176,19 @@ do
 	for _, home in { "StarterGui", "ReplicatedStorage", "ReplicatedFirst", "ServerScriptService", "ServerStorage" } do
 		services[home] = new(home, nil)
 	end
-	new("ModuleScript", new("Folder", services.ReplicatedStorage), { Name = "Round" })
-	new("ModuleScript", services.ReplicatedStorage, { Name = "Trade" })
+	new("ModuleScript", new("Folder", services.ReplicatedStorage), { Name = "Round", Source = "return { over = false }" })
+	new("ModuleScript", services.ReplicatedStorage, { Name = "Trade", Source = "return { over = false }" })
 	new("ScreenGui", services.StarterGui, { Name = "Trade" })
-	for path, module in { Round = true, Trade = false, Arena = false } do
+	for path, module in
+		{ ["Round.over"] = true, ["Round.Window"] = false, ["Round"] = false, ["Trade.over"] = false, ["Arena.over"] = false }
+	do
 		started = virtualClock
-		local answer = readScreen({ wait = `{path}.over`, seconds = 5, first = true })
-		assert(answer.unrooted == path and answer.module == module and virtualClock == started, "a name that is no GUI is told at once")
-		assert(readScreen({ wait = `{path}.over`, seconds = 0.1 }).unrooted == nil, "and waited for when asked again")
+		local answer = readScreen({ wait = path, seconds = 5, first = true })
+		assert(answer.unrooted.name == string.split(path, ".")[1] and answer.module == module, path)
+		assert(virtualClock == started, "a name that is no GUI is told at once")
+		assert(readScreen({ wait = path, seconds = 0.1 }).unrooted == nil, "and waited for when asked again")
 	end
+	assert(api.namesModule({ name = "Round", member = "over" }).found)
 	gui("TextButton", hud, "Terms", 0, 0, 10, 10, { Text = "Terms and Conditions" })
 	assert(readScreen({ wait = "Main::Terms and Conditions", seconds = 0 }).met, "a label may hold the word and")
 	local gone = virtualClock + 0.2

@@ -1371,6 +1371,9 @@ impl PlayFixture {
                     result["fixture"][name] = value.clone();
                     if response["ok"] == false
                         || value == false
+                        || value
+                            .as_str()
+                            .is_some_and(|value| value.starts_with("error: "))
                         || (name == "verify" && value != true)
                     {
                         errors.push(format!(
@@ -1921,7 +1924,12 @@ fn validate_play_waits(args: &StartStopPlayArgs) -> Result<()> {
     if args.client_until.is_some() && matches!(args.mode.as_deref(), Some("run" | "server")) {
         bail!("--client-until waits on a client, and --mode run and server have none");
     }
-    if until_runs_on_client(args) && matches!(args.mode.as_deref(), Some("run" | "server")) {
+    if args
+        .until
+        .as_deref()
+        .is_some_and(|until| !screen_condition(until) && condition_client(until).is_some())
+        && matches!(args.mode.as_deref(), Some("run" | "server"))
+    {
         bail!("--until reads what a client shows, and --mode run and server have none");
     }
     if (args.client_result.is_some() || !args.screen.read.is_empty())
@@ -1942,6 +1950,11 @@ fn until_runs_on_client(args: &StartStopPlayArgs) -> bool {
 /// `clientUntil`. `Ok(false)` means a wait did not hold; its record says why.
 fn await_play_conditions(result: &mut Value, args: &StartStopPlayArgs) -> Result<bool> {
     if let Some(condition) = args.until.as_deref() {
+        // Without a client there is no screen a path could be on.
+        let condition = match result["mode"].as_str().or(args.mode.as_deref()) {
+            Some("run" | "server") if screen_condition(condition) => format!("({condition})"),
+            _ => condition.to_string(),
+        };
         let result_in_wait = args
             .result
             .as_deref()
@@ -5409,8 +5422,9 @@ fn fixed_wait_result(seconds: f64) -> Value {
 }
 
 /// Runs a wait, or with `slice` the part of an Edit wait after `waited`
-/// seconds, which answers `polling` while the wait goes on. A wait ends early
-/// only on an error that lasts whatever the game does.
+/// seconds, which answers `polling` while the wait goes on. A condition that
+/// has to run elsewhere answers `runWith` with the parameters for that. A wait
+/// ends early only on an error that lasts whatever the game does.
 pub(crate) fn wait_until_result(args: &WaitUntilArgs, bridge: &BridgeServer) -> Result<Value> {
     let client = args.client || args.player.is_some();
     let player = args.player.as_deref();
@@ -5460,10 +5474,19 @@ pub(crate) fn wait_until_result(args: &WaitUntilArgs, bridge: &BridgeServer) -> 
         let slice = (polled - elapsed()).clamp(0.0, WAIT_PROBE_SLICE_SECONDS);
         let mut seen = Value::Null;
         let mut outcome = if on_screen {
-            let slice = if first { slice.min(1.0) } else { slice };
+            let slice = if elapsed() < 1.0 {
+                slice.min(1.0)
+            } else {
+                slice
+            };
             let request = json!({ "wait": args.condition, "seconds": slice, "first": first });
             seen = read_screen(bridge, player, request)?;
-            first = false;
+            if std::mem::take(&mut first) && seen["unrooted"].is_object() {
+                match move_to_module(args, bridge, &seen["unrooted"], seen["module"] == true) {
+                    Some(run_with) => return Ok(json!({ "runWith": run_with })),
+                    None => continue,
+                }
+            }
             LuauTaskOutcome {
                 success: seen["met"] == true,
                 detail: seen["state"].clone(),
@@ -5582,6 +5605,48 @@ pub(crate) fn wait_until_result(args: &WaitUntilArgs, bridge: &BridgeServer) -> 
         }
         return Ok(record);
     }
+}
+
+/// `Round.over` is a path and Luau alike. When nothing on the screen has the
+/// name `asked` but a module does, the request has to run again as Luau where
+/// that module is: on the server, unless the caller chose a client that has it
+/// too. Answers what changes in its parameters.
+fn move_to_module(
+    args: &WaitUntilArgs,
+    bridge: &BridgeServer,
+    asked: &Value,
+    on_client: bool,
+) -> Option<Value> {
+    let condition = format!("({})", args.condition);
+    validate_luau_syntax(&format!("return {condition}")).ok()?;
+    let on_server = (args.client_chosen || !on_client)
+        && ask_play_server(bridge, "namesModule", asked.clone())
+            .is_some_and(|answer| answer["found"] == true);
+    if !on_server {
+        return on_client.then(|| json!({ "condition": condition }));
+    }
+    Some(json!({
+        "condition": condition,
+        "server": true,
+        "client": false,
+        "player": null,
+        "ranOn": format!("server: {} is a ModuleScript there", asked["name"].as_str()?),
+    }))
+}
+
+/// What the server of the Play session a client's request belongs to answers.
+fn ask_play_server(bridge: &BridgeServer, method: &str, asked: Value) -> Option<Value> {
+    let owner = request_edit_runtime()?;
+    let server = bridge.play_runtime_for_request(BridgeTarget::Server, None, &owner)?;
+    bridge
+        .call_for_runtime_with_timeout(
+            method,
+            asked,
+            BridgeTarget::Server,
+            &server,
+            Some(WAIT_LOOK_LIMIT),
+        )
+        .ok()
 }
 
 /// Asks a client's plugin to read its screen: to keep it for a comparison
@@ -5768,20 +5833,7 @@ fn explain_missing(
         .as_str()
         .map(|path| format!("one is at {path}"));
     if target == BridgeTarget::Client {
-        let server = request_edit_runtime()
-            .and_then(|owner| bridge.play_runtime_for_request(BridgeTarget::Server, None, &owner))
-            .and_then(|server| {
-                bridge
-                    .call_for_runtime_with_timeout(
-                        method,
-                        ask(true),
-                        BridgeTarget::Server,
-                        &server,
-                        limit,
-                    )
-                    .ok()
-            })
-            .unwrap_or_default();
+        let server = ask_play_server(bridge, method, ask(true)).unwrap_or_default();
         if server["found"] == true {
             return Some((
                 server["reason"].as_str()?.to_string(),
@@ -7968,12 +8020,13 @@ mod wait_condition_tests {
         use clap::Parser;
         let _edit = bind_request_edit_runtime("edit");
         let _play = bind_request_play_runtime(BridgeTarget::Client, None, "client");
-        let args = WaitUntilArgs::try_parse_from(
+        let mut args = WaitUntilArgs::try_parse_from(
             ["wait", "-c", condition]
                 .into_iter()
-                .chain(options.split(' ')),
+                .chain(options.split(' ').filter(|option| *option != "--chosen")),
         )
         .unwrap();
+        args.client_chosen = options.ends_with("--chosen");
         wait_until_result(&args, bridge).unwrap()
     }
 
@@ -8041,8 +8094,12 @@ mod wait_condition_tests {
         let bridge = play_session(|client, request| {
             if let Some(condition) = request["wait"].as_str() {
                 assert!(client);
+                if request["first"] == true && !condition.starts_with("Main") {
+                    let name = condition.split('.').next().unwrap();
+                    return json!({ "ok": true, "met": false, "unrooted": { "name": name, "member": "x" }, "module": name != "Round" });
+                }
                 let (met, state) = match condition {
-                    "Main.Shop" => (true, "Main.Shop is there"),
+                    "Main.Shop" | "Shared.a=b" => (true, "Main.Shop is there"),
                     "Main.News" => (false, "Main.News is not visible: it has Visible=false"),
                     _ => (false, "Path segment 'Typo' matched nothing under Main"),
                 };
@@ -8052,6 +8109,9 @@ mod wait_condition_tests {
             }
             if request["settle"] == true {
                 return json!({ "ok": true, "stillMoving": ["Main.Timer"] });
+            }
+            if !client && !request["name"].is_null() && request["parent"].is_null() {
+                return json!({ "ok": true, "found": request["name"] != "Shared" });
             }
             if request["code"].is_string() {
                 return json!({ "ok": true, "results": [true, 5] });
@@ -8078,6 +8138,31 @@ mod wait_condition_tests {
             error.contains("nothing in this place is called Typo"),
             "{error}"
         );
+        let on_server = json!({
+            "condition": "(Round.over)", "server": true, "client": false, "player": null,
+            "ranOn": "server: Round is a ModuleScript there",
+        });
+        for (condition, chosen, run_with) in [
+            ("Round.over", false, on_server.clone()),
+            ("Round.over", true, on_server),
+            (
+                "Menu.isOpen and Main.Shop",
+                false,
+                json!({ "condition": "(Menu.isOpen and Main.Shop)" }),
+            ),
+            (
+                "Shared.state==1",
+                true,
+                json!({ "condition": "(Shared.state==1)" }),
+            ),
+        ] {
+            let options = if chosen { "-t 5 --chosen" } else { "-t 5" };
+            assert_eq!(
+                client_wait(&bridge, condition, options),
+                json!({ "runWith": run_with })
+            );
+        }
+        assert_eq!(client_wait(&bridge, "Shared.a=b", "-t 5")["ok"], true);
         let luau = "game.Players.LocalPlayer:GetAttribute('Ready')";
         let settled = client_wait(&bridge, luau, "-t 5 --result coins()");
         assert_eq!(settled["stillMoving"], json!(["Main.Timer"]));
@@ -8442,6 +8527,10 @@ mod wait_condition_tests {
         let (_, output, asked) = run(&["play", "-r", "--plain"]);
         assert_eq!(asked, ["stop", r#"start null"real""#]);
         assert!(output["repeated"].is_null());
+        let line = "play -s --plain --mode run --until RoundService.over";
+        let (ok, _, asked) = run(&line.split(' ').collect::<Vec<_>>());
+        assert!(ok);
+        assert_eq!(asked[1..], ["wait (RoundService.over)"]);
 
         fs::write(root.join(START_CONDITION_FILE), "workspace.Broken").unwrap();
         let (ok, output, asked) = run(&["play", "-s", "--setup", "shared.x = 1", "--at", "0,5,0"]);
@@ -8482,6 +8571,17 @@ mod wait_condition_tests {
                 .unwrap_err()
                 .to_string()
                 .contains("fresh Play")
+        );
+        crate::daemon::TEST_DAEMON.set(Some(
+            |_, _| json!({ "ok": true, "results": ["error: attempt to index nil with 'Pad'", 5] }),
+        ));
+        let mut started = json!({ "editRuntimeId": "edit", "launchNonce": "play-1" });
+        let failed = fixture.run(&args, &mut started, false).unwrap_err();
+        crate::daemon::TEST_DAEMON.set(None);
+        assert!(
+            failed
+                .to_string()
+                .starts_with("Fixture setup failed: \"error: attempt to index nil")
         );
         let invalid = crate::cli::TestPlayArgs::try_parse_from(["test", "--setup", "local = 1"])
             .unwrap()

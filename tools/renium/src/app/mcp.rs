@@ -81,8 +81,8 @@ const QUICK_START: &str = concat!(
     "To check behavior in Play use test --push FILE... --until EXPR --server LUAU --shot: one call, one session. ",
     "For interactive Play use play -s, lc CODE or l --server CODE, then play -x. ",
     "Send play -s, play -r or test --push (--keep-open if checks follow) as its own call and the checks as the next call in the same message: calls for one place run in order. ",
-    "inp -p 1 click Shop.Buy says what changed; it, --read Shop.Title.Text LocalPlayer@Coins, --result and --shot wait for a still screen, so write no wait before them. ",
-    "wait -p 1 'Shop.Window and LocalPlayer@Coins>0' --shot. ",
+    "inp -p 1 click Shop.Buy says what changed; it, --read Shop.Title.Text me@Coins, --result and --shot wait for a still screen, so write no wait before them. ",
+    "wait -p 1 'Shop.Window and me@Coins>0' --shot. ",
     "sc [-p 1|--studio], or from any point with --camera-position X,Y,Z --look-at X,Y,Z. Captures need no path or cleanup; name a file only when the user wants it. gm PROMPT --name NAME --wait-job. oc CATEGORY ACTION, oc routes for discovery. See RENIUM.md."
 );
 

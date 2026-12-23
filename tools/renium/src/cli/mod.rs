@@ -2813,7 +2813,7 @@ pub(super) struct TypeArgs {
 #[derive(Default, clap::Args)]
 pub(crate) struct ScreenReadArgs {
     #[arg(
-        help = "Read these on the client once its screen is still and return them as read: Shop.Window (shown or why not, text, size, center), Shop.Title.Text, LocalPlayer@Coins",
+        help = "Read these on the client once its screen is still and return them as read: Shop.Window (shown or why not, text, size, center), Shop.Title.Text, me@Coins",
         long,
         value_name = "PATH",
         num_args = 1..
@@ -2839,7 +2839,7 @@ pub(super) struct WaitUntilArgs {
     #[command(flatten)]
     pub(super) bridge: BridgeConnectionArgs,
     #[arg(
-        help = "What must become true: paths on a client's screen (Trade.Window, 'not Trade.Window', 'Trade.Ask.Text~=\"\" and LocalPlayer@Coins>=50', 'A|B'), a Luau expression, or a chunk that returns one; or a duration such as 30s, 500ms or 2m to wait that long",
+        help = "What must become true: paths on a client's screen (Trade.Window, 'not Trade.Window', 'Trade.Ask.Text~=\"\" and me@Coins>=50', 'A|B'), a Luau expression (RoundService.State == \"Playing\": any module by its name), or a chunk that returns one; or a duration such as 30s, 500ms or 2m to wait that long",
         value_name = "LUAU_CONDITION",
         allow_hyphen_values = true
     )]
@@ -2884,6 +2884,9 @@ pub(super) struct WaitUntilArgs {
     pub(super) shot: Option<Option<PathBuf>>,
     #[command(flatten)]
     pub(super) screen: ScreenReadArgs,
+    /// The condition, not the caller, chose the client.
+    #[arg(skip)]
+    pub(super) client_chosen: bool,
     /// Seconds a longer wait has run before this slice of it.
     #[arg(skip)]
     pub(super) waited: f64,

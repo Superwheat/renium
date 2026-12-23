@@ -11,7 +11,8 @@ rbx l --edit "return workspace.Name"                     # Edit window even duri
 rbx lc "return me.Name" 1
 rbx wait 'shared.RoundHandler ~= nil' -t 30   # server; -p N for a client
 rbx wait --server 'shared.RoundHandler ~= nil' --result 'shared.RoundHandler.GameState' -t 30
-rbx wait -p 1 'Main.Shop and LocalPlayer@Coins>=50' --read Main.Shop.Title.Text --shot
+rbx wait 'RoundService.State == "Playing"' --result RoundService.Players -t 30   # any module by its name
+rbx wait -p 1 'Main.Shop and me@Coins>=50' --read Main.Shop.Title.Text --shot
 rbx co --server --level error -n 20
 rbx co -p 1 --grep "round|tag" -n 20
 ```

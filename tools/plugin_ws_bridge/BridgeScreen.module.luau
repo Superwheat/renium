@@ -633,14 +633,14 @@ function BridgeScreen.create(gui)
 					RunService.Heartbeat:Wait()
 				end
 				polls += 1
-				local met, state, missing = gui.meets(params.wait)
+				local met, state, missing, several = gui.meets(params.wait)
 				result.met, result.state = met ~= nil, state
-				result.missing = if met or string.find(params.wait, "|", 1, true) then nil else missing
+				result.missing = if met or several then nil else missing
 				if polls == 1 and params.first and missing then
 					if met then
 						result.note = `it was not there before either: {state}`
-					elseif result.missing and missing.unrooted then
-						result.unrooted, result.module = missing.name, gui.namesModule(missing.name)
+					elseif missing.unrooted then
+						result.unrooted, result.module = missing.unrooted, gui.namesModule(missing.unrooted)
 						return result
 					end
 				end

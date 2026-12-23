@@ -1760,10 +1760,14 @@ pub(crate) fn input_result(parameters: &Value, bridge: &BridgeServer) -> Result<
             player,
             json!({ "settle": settles, "changed": watched, "read": request.read }),
         );
-        if let Ok(screen) = &screen
-            && !screen["changed"].is_null()
-        {
-            result["changed"] = screen["changed"].clone();
+        match &screen {
+            Ok(screen) if !screen["changed"].is_null() => {
+                result["changed"] = screen["changed"].clone();
+            }
+            Err(error) if watched => {
+                result["changed"] = json!(format!("unknown: {error:#}"));
+            }
+            _ => {}
         }
         let asked = ScreenReadArgs {
             read: request.read,

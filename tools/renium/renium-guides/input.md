@@ -51,25 +51,25 @@ Write no `wait` before a click, a reading or a picture. After the last action th
 The answer says what the input did in `changed`, nearest to the pressed element first:
 
 ```json
-{"changed":["opened Main.Shop 'Item Shop'; buttons: Close, List.Sword.Buy, List.Shield.Buy","Main.HUD.Coins.Text: '100' -> '50'","LocalPlayer.leaderstats.Coins 100 -> 50"],"verifiedClicks":1}
+{"changed":["opened Main.Shop 'Item Shop'; buttons: Close, List.Sword.Buy, List.Shield.Buy","Main.HUD.Coins.Text: '100' -> '50'","me.leaderstats.Coins 100 -> 50"],"verifiedClicks":1}
 ```
 
-It holds up to 12 lines: windows that opened and closed, texts, then leaderstats, other values under the player and its attributes; with little else, also what moved or changed color. Values that change by themselves are left out. `"changed":"nothing"` after a click means the button did nothing within 0.7 s, the server's answer included, and `nothing but the look of PATH` that only the button itself reacted.
+It holds up to 12 lines: windows that opened and closed, texts, leaderstats, other values and attributes of the player, where the character went, its health and the tool in its hand; with little else, also what moved or changed color. Without an effect within 0.7 s, the server's answer included, it is one line: `nothing on screen or on the player`, `nothing but the look of PATH` (only the pressed element reacted), or `nothing but what changes by itself: ...` with the timers and counters that went on meanwhile. What the input did to the world is not in it: ask with `--result` or on the server.
 
 ## Read and wait by path
 
 `--read` on `inp`, `wait`, `play`, `test` and `dev set`, `wait-for` and `wait-gone` here, `rbx wait -p 1`, `--until` and `--client-until` take the same paths:
 
 - `Shop.Window`: whether the player sees it, with its text, size and center (`shown 'Item Shop' 600x400@640,360`), or what hides it (`hidden: Main.Shop has Visible=false; 'Buy' 120x40@640,360`).
-- `Shop.Title.Text`, `Shop.List.AbsoluteSize.X`: a property. `LocalPlayer@Coins`: an attribute. `LocalPlayer.leaderstats.Coins`: the value of a value object.
-- Paths start in `PlayerGui`, or at `LocalPlayer`, `Character`, `Camera`, `Workspace` or a service. Several elements of one name are all read, each under its `Name[n]`.
+- `Shop.Title.Text`, `Shop.List.AbsoluteSize.X`: a property. `me@Coins`: an attribute. `me.leaderstats.Coins`: the value of a value object.
+- Paths start in `PlayerGui`, or at `me` (the client's own player), `Character`, `Camera`, `Workspace` or a service. Several elements of one name are all read, each under its `Name[n]`.
 - A path that names nothing answers `missing: ...` with what is there and where that name is instead; the others are still read.
 
-A condition is a path, `not PATH`, or a comparison with `=`, `~=`, `<`, `<=`, `>`, `>=` or `~` (contains), joined by `and`; `|` separates alternatives:
+A condition is a path (it is there and visible), `not PATH`, or a comparison with `=`, `~=`, `<`, `<=`, `>`, `>=` or `~` (contains), also with `nil`, joined by `and`; `|` or `or` separates alternatives:
 
 ```powershell
 rbx inp -p 1 click Trade.Accept wait-for 'Trade.Window.Countdown.Text~=""' wait-gone Trade.Window 10s
-rbx wait -p 1 'Shop.Window and LocalPlayer@Coins>=50' --read Shop.Title.Text
+rbx wait -p 1 'Shop.Window and me@Coins>=50' --read Shop.Title.Text
 ```
 
 A `click` on a GUI path is verified wherever it stands in the list: when its turn comes the client scrolls the element into view, refuses it when hidden or covered, clicks it and checks that a button fired `Activated` once or a text box took focus (`verifiedClicks` counts both; other elements get the checks only).

@@ -252,6 +252,14 @@ const LUAU_STARTS: &[&str] = &[
     "math",
     "nil",
     "os",
+    "p1",
+    "p2",
+    "p3",
+    "p4",
+    "p5",
+    "p6",
+    "p7",
+    "p8",
     "plugin",
     "repeat",
     "return",
@@ -269,29 +277,36 @@ const LUAU_STARTS: &[&str] = &[
 
 const COMPARISONS: [char; 5] = ['=', '~', '<', '>', '!'];
 
-/// Whether a condition is written in paths, which a client reads from its
-/// screen, and not in Luau: `Trade.Window`, `not Trade.Window`,
-/// `Trade.Ask.Text~="" and LocalPlayer@Coins>=50`, `Menu.Play|Menu.Resume`.
-pub(crate) fn screen_condition(condition: &str) -> bool {
-    let mut parts: Vec<String> = Vec::new();
-    for alternative in condition.split('|') {
-        for (index, piece) in alternative.split(" and ").enumerate() {
-            let starts_part = index == 0
-                || piece.trim_start().starts_with("not ")
-                || piece
-                    .split_whitespace()
-                    .take(2)
-                    .any(|word| word.contains(['.', '@', '=', '<', '>', '~']));
-            match parts.last_mut() {
-                Some(part) if !starts_part => {
-                    part.push_str(" and ");
-                    part.push_str(piece);
-                }
-                _ => parts.push(piece.to_string()),
-            }
+/// `text` at each `separator` that another path follows: a label may hold the
+/// word too.
+fn split_paths<'a>(text: &'a str, separator: &str) -> Vec<&'a str> {
+    let mut parts = Vec::new();
+    let mut from = 0;
+    for (at, _) in text.match_indices(separator) {
+        let rest = &text[at + separator.len()..];
+        let path_follows = rest.trim_start().starts_with("not ")
+            || rest
+                .split_whitespace()
+                .take(2)
+                .any(|word| word.contains(['.', '@', '=', '<', '>', '~']));
+        if path_follows {
+            parts.push(&text[from..at]);
+            from = at + separator.len();
         }
     }
-    parts.iter().all(|part| {
+    parts.push(&text[from..]);
+    parts
+}
+
+/// Whether a condition is written in paths, which a client reads from its
+/// screen, and not in Luau: `Trade.Window`, `not Trade.Window`,
+/// `Trade.Ask.Text~="" and me@Coins>=50`, `Menu.Play|Menu.Resume`.
+pub(crate) fn screen_condition(condition: &str) -> bool {
+    let mut parts = condition
+        .split('|')
+        .flat_map(|alternative| split_paths(alternative, " or "))
+        .flat_map(|alternative| split_paths(alternative, " and "));
+    parts.all(|part| {
         let part = part.trim();
         let part = part.strip_prefix("not ").unwrap_or(part).trim_start();
         let (path, value) = part
@@ -308,7 +323,7 @@ pub(crate) fn screen_condition(condition: &str) -> bool {
                 .is_some_and(|id| id.starts_with(|c: char| c.is_ascii_digit()));
         named
             && (!LUAU_STARTS.contains(&root) || path.contains('@') || path.contains("::"))
-            && !path.contains(" or ")
+            && (!path.contains(" or ") || path.contains("::"))
             && !path
                 .replace("::", "")
                 .contains(['(', ')', '{', '}', '"', '\'', ':', '+', '*', '/', '\n'])
@@ -495,6 +510,9 @@ mod tests {
             "not Trade.Window",
             "Trade.Window.Countdown.Text~=\"\"",
             "Trade.Ask.Text ~= 'a (b)' and LocalPlayer@Coins >= 50",
+            "Trade.Window or not Trade.Ask and me@Coins >= 50",
+            "me.leaderstats.Coins >= 5",
+            "Trade::This or that",
             "Trade.Ask.Text~\"won and lost\"",
             "Menu.Play|Menu.Resume",
             "Menu::Terms and Conditions",
@@ -515,7 +533,8 @@ mod tests {
             "return Main.Shop",
             "Players:GetPlayers()[1] ~= nil",
             "Trade.Window and workspace.Door.Open.Value",
-            "Trade.Window or Trade.Ask",
+            "Trade.Window or workspace.Door.Open.Value",
+            "p2.PlayerGui.Main.Shop.Visible",
             "#game.Players:GetPlayers() > 1",
             "ready()",
             "true",

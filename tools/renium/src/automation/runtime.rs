@@ -4958,34 +4958,44 @@ fn automation_response(
         if request.op == op::WAIT {
             send_wait_to_its_client(&mut request.p);
         }
-        let play_gate = if queued {
-            play_request_gate(
+        let run = |request: &automation::Request| {
+            let play_gate = if queued {
+                play_request_gate(
+                    state,
+                    bridge,
+                    request,
+                    bridge_wait_seconds,
+                    request_lease.as_ref(),
+                )?
+            } else {
+                None
+            };
+            if queued && request.op == op::WAIT && play_gate.is_none() {
+                return edit_wait_in_slices(
+                    request,
+                    state,
+                    bridge,
+                    bridge_wait_seconds,
+                    request_lease.as_ref(),
+                );
+            }
+            execute_gated(
+                request,
+                queued.then_some(play_gate),
                 state,
                 bridge,
-                &request,
                 bridge_wait_seconds,
                 request_lease.as_ref(),
-            )?
-        } else {
-            None
+            )
         };
-        if queued && request.op == op::WAIT && play_gate.is_none() {
-            return edit_wait_in_slices(
-                &request,
-                state,
-                bridge,
-                bridge_wait_seconds,
-                request_lease.as_ref(),
-            );
+        let answer = run(&request)?;
+        let Some(moved) = answer["runWith"].as_object() else {
+            return Ok(answer);
+        };
+        for (name, value) in moved {
+            request.p[name] = value.clone();
         }
-        execute_gated(
-            &request,
-            queued.then_some(play_gate),
-            state,
-            bridge,
-            bridge_wait_seconds,
-            request_lease.as_ref(),
-        )
+        run(&request)
     })();
     let response = match result {
         Ok(mut result) => {
@@ -5171,6 +5181,7 @@ fn send_wait_to_its_client(parameters: &mut Value) {
         ));
     }
     parameters["player"] = json!(client);
+    parameters["clientChosen"] = json!(true);
     parameters["server"] = json!(false);
 }
 

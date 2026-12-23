@@ -361,6 +361,7 @@ pub(super) fn wait(parameters: &Value) -> Result<WaitUntilArgs> {
             no_settle: boolean(object, "noSettle")?,
         },
         shot: None,
+        client_chosen: boolean(object, "clientChosen")?,
         waited: number(object, "waited", 0.0)?,
         slice: optional_number(object, "slice")?,
     })
