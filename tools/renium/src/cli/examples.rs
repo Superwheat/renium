@@ -1,7 +1,7 @@
 pub(super) const COMMAND_EXAMPLES: &[(&str, &str)] = &[
     (
         "native-probe",
-        "Examples:\n  rbx native-probe --pid 1234\n  rbx native-probe --pid 1234 --require-native",
+        "Examples:\n  rbx native-probe --pid 1234\n  rbx native-probe --pid 1234 --require-native\n  rbx native-probe --studio PATH_TO_STUDIO_EXECUTABLE",
     ),
     (
         "native-patch",
@@ -140,8 +140,14 @@ pub(super) const COMMAND_EXAMPLES: &[(&str, &str)] = &[
         "pf",
         "Examples:\n  rbx pf ls\n  rbx pf use iphone-11\n  rbx pf show\n  rbx pf off\n  rbx pf adv cpu=25 cores=2 headroom=1g prio=low",
     ),
-    ("as", "Examples:\n  rbx as \"sports car\" --limit 10"),
-    ("ai", "Examples:\n  rbx ai 123456789"),
+    (
+        "as",
+        "Examples:\n  rbx as \"sports car\" --limit 10\n  rbx as \"coin icon\" --type Decal",
+    ),
+    (
+        "ai",
+        "Examples:\n  rbx ai 123456789 --parent Workspace.Trees --name Palm",
+    ),
     ("gm", "Examples:\n  rbx gm \"small wooden cabin\""),
     ("js", "Examples:\n  rbx js job-id --wait-seconds 30"),
     (
@@ -253,7 +259,10 @@ pub(super) const COMMAND_EXAMPLES: &[(&str, &str)] = &[
         "f",
         "Examples:\n  rbx f Workspace -n Door --limit 5\n  rbx f ReplicatedStorage --path Vehicles.Cars -c Model",
     ),
-    ("tr", "Examples:\n  rbx tr Workspace Door --depth 2"),
+    (
+        "tr",
+        "Examples:\n  rbx tr Workspace Door --depth 2\n  rbx tr Lobby.Shop StarterGui.Shop",
+    ),
     (
         "in",
         "Examples:\n  rbx in Workspace Lobby.Door\n  rbx in Workspace.Lobby.Door -F props",

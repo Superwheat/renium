@@ -253,6 +253,42 @@ fn launch_module_path_for(studio_executable: Option<&Path>) -> Result<PathBuf> {
     launch_module_path_in_with_bytes(&base, &bytes)
 }
 
+/// The launch guard, loaded before a Studio starts: its first window comes
+/// as soon as the process has read its settings.
+struct LaunchModule(usize);
+
+impl LaunchModule {
+    fn load(studio_executable: Option<&Path>) -> Result<Self> {
+        let path = launch_module_path_for(studio_executable)?;
+        Ok(Self(load_launch_module(&path)? as usize))
+    }
+
+    fn handle(&self) -> HMODULE {
+        self.0 as HMODULE
+    }
+
+    fn entry(&self, name: &std::ffi::CStr) -> Result<unsafe extern "system" fn() -> isize> {
+        unsafe { GetProcAddress(self.handle(), name.as_ptr().cast()) }
+            .with_context(|| format!("Studio launch guard omitted {name:?}"))
+    }
+
+    fn hook(&self, name: &std::ffi::CStr) -> Result<HOOKPROC> {
+        let entry = self.entry(name)?;
+        Ok(Some(unsafe {
+            std::mem::transmute::<
+                unsafe extern "system" fn() -> isize,
+                unsafe extern "system" fn(i32, usize, isize) -> isize,
+            >(entry)
+        }))
+    }
+}
+
+impl Drop for LaunchModule {
+    fn drop(&mut self) {
+        unsafe { FreeLibrary(self.handle()) };
+    }
+}
+
 fn load_launch_module(path: &Path) -> Result<HMODULE> {
     let wide = path
         .as_os_str()
@@ -264,15 +300,6 @@ fn load_launch_module(path: &Path) -> Result<HMODULE> {
         return Err(std::io::Error::last_os_error()).context("Could not load Studio launch guard");
     }
     Ok(module)
-}
-
-fn launch_module_for(studio_executable: Option<&Path>) -> Result<HMODULE> {
-    let path = launch_module_path_for(studio_executable)?;
-    load_launch_module(&path)
-}
-
-fn launch_module() -> Result<HMODULE> {
-    launch_module_for(None)
 }
 
 fn armed_event_name(pid: u32) -> Vec<u16> {
@@ -361,6 +388,7 @@ fn append_argument(output: &mut Vec<u16>, argument: &OsStr) -> Result<()> {
 }
 
 pub(super) fn spawn(executable: &Path, arguments: &[&OsStr]) -> Result<u32> {
+    let guard = LaunchModule::load(Some(executable));
     let process = create_process(executable, arguments, SW_SHOWNA, 0, None).with_context(|| {
         format!(
             "Failed to launch {} in the background",
@@ -370,7 +398,7 @@ pub(super) fn spawn(executable: &Path, arguments: &[&OsStr]) -> Result<u32> {
     let pid = process.dwProcessId;
     let main_thread_id = process.dwThreadId;
     unsafe { CloseHandle(process.hThread) };
-    attach_new_process_guard(pid, main_thread_id, process.hProcess, Some(executable));
+    attach_new_process_guard(pid, main_thread_id, process.hProcess, guard);
     Ok(pid)
 }
 
@@ -378,23 +406,25 @@ fn attach_new_process_guard(
     pid: u32,
     main_thread_id: u32,
     process_handle: HANDLE,
-    studio_executable: Option<&Path>,
+    guard: Result<LaunchModule>,
 ) {
     let process_raw = process_handle as usize;
-    let studio_exe = studio_executable.map(Path::to_path_buf);
     let (done_tx, done_rx) = std::sync::mpsc::sync_channel::<()>(1);
     std::thread::spawn(move || {
         let process_handle = process_raw as HANDLE;
         let _close_process = crate::system::files::OnDrop::new(|| unsafe {
             CloseHandle(process_handle);
         });
-        let _ = wait_and_arm_thread(
-            pid,
-            main_thread_id,
-            process_handle,
-            Duration::from_secs(20),
-            studio_exe.as_deref(),
-        );
+        let armed = guard.and_then(|guard| {
+            let timeout = Duration::from_secs(20);
+            wait_and_arm_thread(pid, main_thread_id, process_handle, timeout, &guard)
+        });
+        if let Err(error) = armed {
+            crate::app::output::log_global(
+                1,
+                format_args!("[renium] Studio {pid} may open in front: {error:#}"),
+            );
+        }
         let _ = done_tx.try_send(());
     });
     let _ = done_rx.recv_timeout(Duration::from_secs(4));
@@ -405,7 +435,7 @@ fn wait_and_arm_thread(
     main_thread_id: u32,
     process_handle: HANDLE,
     timeout: Duration,
-    studio_executable: Option<&Path>,
+    guard: &LaunchModule,
 ) -> Result<()> {
     if is_process_armed(pid) {
         return Ok(());
@@ -419,26 +449,15 @@ fn wait_and_arm_thread(
     let _close_event = crate::system::files::OnDrop::new(|| unsafe {
         CloseHandle(armed_event);
     });
-    let module = launch_module_for(studio_executable)?;
-    let _free_module = crate::system::files::OnDrop::new(|| unsafe {
-        FreeLibrary(module);
-    });
-    let proc_address = unsafe { GetProcAddress(module, c"ReniumBootstrapCbtHook".as_ptr().cast()) }
-        .context("Studio launch guard omitted CBT hook entry")?;
-    let hook_proc: HOOKPROC = Some(unsafe {
-        std::mem::transmute::<
-            unsafe extern "system" fn() -> isize,
-            unsafe extern "system" fn(i32, usize, isize) -> isize,
-        >(proc_address)
-    });
-
+    let hook_proc = guard.hook(c"ReniumBootstrapCbtHook")?;
     let handles = [armed_event, process_handle];
     let deadline = Instant::now() + timeout;
     let mut hook: HHOOK = std::ptr::null_mut();
     let result = (|| -> Result<()> {
         while Instant::now() < deadline {
             if hook.is_null() {
-                hook = unsafe { SetWindowsHookExW(WH_CBT, hook_proc, module, main_thread_id) };
+                hook =
+                    unsafe { SetWindowsHookExW(WH_CBT, hook_proc, guard.handle(), main_thread_id) };
             }
             let wait_ms = if hook.is_null() { 10 } else { 200 };
             let status = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, wait_ms) };
@@ -501,12 +520,8 @@ pub(crate) fn note_settings_change(pid: u32) {
 pub(crate) fn layout_status(pid: u32) -> Result<()> {
     let (_, state) =
         layout_window(pid).context("Renium has not reached this Studio's main window")?;
-    let module = launch_module()?;
-    let _free_module = crate::system::files::OnDrop::new(|| unsafe {
-        FreeLibrary(module);
-    });
-    let missing = unsafe { GetProcAddress(module, c"ReniumLayoutNeed".as_ptr().cast()) }
-        .context("Studio launch guard omitted the layout check")?;
+    let guard = LaunchModule::load(None)?;
+    let missing = guard.entry(c"ReniumLayoutNeed")?;
     let missing = unsafe {
         let missing = std::mem::transmute::<
             unsafe extern "system" fn() -> isize,
@@ -526,19 +541,9 @@ fn call_on_ui_thread(pid: u32, hook: &std::ffi::CStr) -> Result<()> {
     let Some((window, thread_id)) = find_process_window(pid) else {
         return Ok(());
     };
-    let module = launch_module()?;
-    let _free_module = crate::system::files::OnDrop::new(|| unsafe {
-        FreeLibrary(module);
-    });
-    let proc_address = unsafe { GetProcAddress(module, hook.as_ptr().cast()) }
-        .context("Studio launch guard omitted CallWndProc hook entry")?;
-    let hook_proc: HOOKPROC = Some(unsafe {
-        std::mem::transmute::<
-            unsafe extern "system" fn() -> isize,
-            unsafe extern "system" fn(i32, usize, isize) -> isize,
-        >(proc_address)
-    });
-    let hook = unsafe { SetWindowsHookExW(WH_CALLWNDPROC, hook_proc, module, thread_id) };
+    let guard = LaunchModule::load(None)?;
+    let hook_proc = guard.hook(hook)?;
+    let hook = unsafe { SetWindowsHookExW(WH_CALLWNDPROC, hook_proc, guard.handle(), thread_id) };
     if hook.is_null() {
         return Err(std::io::Error::last_os_error())
             .context("Could not attach Studio window guard");
@@ -584,6 +589,7 @@ pub(crate) fn watch_and_protect_children(
 ) -> ChildLaunchGuard {
     let (stop_tx, stop_rx) = mpsc::channel::<()>();
     let worker = std::thread::spawn(move || {
+        let guard = LaunchModule::load(None).map(std::sync::Arc::new).ok();
         let mut known = baseline;
         known.insert(parent_pid);
         loop {
@@ -591,7 +597,9 @@ pub(crate) fn watch_and_protect_children(
             for pid in new_child_studio_pids(&entries, &mut known) {
                 if let Some(thread_id) = first_thread_of(pid) {
                     let handle = unsafe { OpenProcess(SYNCHRONIZE, 0, pid) };
-                    if !handle.is_null() {
+                    if !handle.is_null()
+                        && let Some(guard) = guard.clone()
+                    {
                         let handle_raw = handle as usize;
                         std::thread::spawn(move || {
                             let handle = handle_raw as HANDLE;
@@ -603,7 +611,7 @@ pub(crate) fn watch_and_protect_children(
                                 thread_id,
                                 handle,
                                 Duration::from_secs(20),
-                                None,
+                                &guard,
                             );
                         });
                     }

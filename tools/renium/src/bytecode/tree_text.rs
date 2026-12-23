@@ -6,7 +6,10 @@ use std::fmt::Write;
 use anyhow::{Context, Result};
 use serde_json::Value;
 
-use crate::bytecode::explorer::{BytecodeNodeProjection, TextForm, text_form_prints_fields};
+use crate::app::output::OutputMode;
+use crate::bytecode::explorer::{
+    BytecodeNodeProjection, TextForm, numbered_name, path_of_names, text_form_prints_fields,
+};
 use crate::bytecode::target::{follows_in_run, run_name};
 use crate::bytecode::value_text::{Place, field_texts, value_text};
 use crate::rbx::decode::rbx_reflection_class_is_a;
@@ -19,24 +22,32 @@ use crate::settings::bytecode::{
 /// instance without an entry prints nothing more.
 pub(super) type RowFields = HashMap<usize, String>;
 
-/// The row fields of the listed instances for a tree or a search printed as
-/// text, or `None` when the JSON records are due: text is for an uncaptured
-/// text-mode run with compact keys that asks for the form's own fields
-/// (`default_fields`), or for those and properties, attributes or tags.
+/// Whether a tree or a search prints as text: in an uncaptured text-mode run
+/// with compact keys that asks for the form's own fields (`default_fields`),
+/// or for those and properties, attributes or tags. Else the JSON records are
+/// due.
+pub(super) fn prints_rows(
+    mode: OutputMode,
+    requested: &str,
+    default_fields: &str,
+    form: TextForm,
+) -> bool {
+    mode.uses_short_keys()
+        && crate::app::output::prints_text()
+        && (requested == default_fields || text_form_prints_fields(requested, form))
+}
+
+/// The row fields of the instances a tree or a search lists.
 pub(super) fn row_fields(
     projection: &BytecodeNodeProjection<'_>,
     requested: &str,
     default_fields: &str,
-    form: TextForm,
     indices: &[usize],
-) -> Option<RowFields> {
-    if !projection.mode.uses_short_keys() || !crate::app::output::prints_text() {
-        return None;
+) -> RowFields {
+    match requested == default_fields {
+        true => RowFields::new(),
+        false => projected_row_fields(projection, indices),
     }
-    if requested == default_fields {
-        return Some(RowFields::new());
-    }
-    text_form_prints_fields(requested, form).then(|| projected_row_fields(projection, indices))
 }
 
 fn projected_row_fields(projection: &BytecodeNodeProjection<'_>, indices: &[usize]) -> RowFields {
@@ -53,138 +64,106 @@ fn projected_row_fields(projection: &BytecodeNodeProjection<'_>, indices: &[usiz
         .collect()
 }
 
-/// Inspected instances as text: `path Class`, then one line per property
-/// (`Name=value`) and attribute (`@Name=value`) and a line of `#tag` words;
-/// an empty line parts two instances. Where every property is asked for, a
-/// last line says how to read the instances below. `None` when the JSON
-/// records are due: the run is not an uncaptured text-mode one with compact
-/// keys, the request names no property, attribute or tag or a record field
-/// these lines do not state, or a path does not fit the dotted form.
-pub(super) fn inspect_text(
-    projection: &BytecodeNodeProjection<'_>,
-    requested: &str,
-    indices: &[usize],
-) -> Option<String> {
-    if !projection.mode.uses_short_keys()
-        || !crate::app::output::prints_text()
-        || !text_form_prints_fields(requested, TextForm::Paths)
-    {
-        return None;
-    }
-    inspect_blocks(projection, indices)
+/// Whether `rbx in` prints text (`inspect_text`): in an uncaptured text-mode
+/// run with compact keys that asks for properties, attributes or tags and no
+/// record field these lines do not state.
+pub(super) fn prints_inspected(mode: OutputMode, requested: &str) -> bool {
+    mode.uses_short_keys()
+        && crate::app::output::prints_text()
+        && text_form_prints_fields(requested, TextForm::Paths)
 }
 
-fn inspect_blocks(projection: &BytecodeNodeProjection<'_>, indices: &[usize]) -> Option<String> {
-    let mut blocks = Vec::new();
-    for index in indices {
-        let segments = projection.path_segments_by_index.get(*index)?.as_deref()?;
-        if segments.iter().any(|segment| !plain_name(segment, true)) {
-            return None;
-        }
-        let path = projection.path_names(*index)?.join(".");
-        let class_name = &projection.document.instances.get(*index)?.class_name;
-        let mut block = format!("{path} {class_name}");
-        for field in field_texts(
-            projection.properties(*index).as_ref(),
-            projection.attributes(*index).as_ref(),
-            Place::Line,
-        ) {
-            block.push('\n');
-            block.push_str(&field);
-        }
-        let below = projection
-            .children_by_parent
-            .get(*index)
-            .map_or(0, Vec::len);
-        if below > 0 && projection.shows_all_properties() {
-            let is_ui = segments[0] == "StarterGui"
-                || rbx_reflection_database::get().is_ok_and(|database| {
-                    rbx_reflection_class_is_a(database, class_name, "GuiBase2d")
-                });
-            let plain = |ch: char| ch.is_alphanumeric() || matches!(ch, '.' | '_' | '-');
-            let path = if path.chars().all(plain) {
-                path
-            } else {
-                format!("\"{path}\"")
-            };
-            block.push_str(&if is_ui {
-                format!("\n+{below} below: rbx ui {path}")
-            } else {
-                format!("\n+{below} below: rbx tr {path} -F tree,props")
-            });
-        }
-        blocks.push(block);
+/// An inspected instance as text: `path Class`, then one line per property
+/// (`Name=value`) and attribute (`@Name=value`) and a line of `#tag` words.
+/// Where every property is asked for, a last line says how to read the
+/// instances below.
+pub(super) fn inspect_text(projection: &BytecodeNodeProjection<'_>, index: usize) -> String {
+    let path = projection.path(index);
+    let class_name = &projection.document.instances[index].class_name;
+    let mut block = format!("{path} {class_name}");
+    for field in field_texts(
+        projection.properties(index).as_ref(),
+        projection.attributes(index).as_ref(),
+        Place::Line,
+    ) {
+        block.push('\n');
+        block.push_str(&field);
     }
-    Some(blocks.join("\n\n"))
+    let below = projection.children_by_parent[index].len();
+    if below > 0 && projection.shows_all_properties() {
+        let is_ui = path.starts_with("StarterGui.")
+            || rbx_reflection_database::get()
+                .is_ok_and(|database| rbx_reflection_class_is_a(database, class_name, "GuiBase2d"));
+        let plain = |ch: char| ch.is_alphanumeric() || matches!(ch, '.' | '_' | '-');
+        let path = match path.as_str() {
+            path if path.chars().all(plain) => path.to_string(),
+            path if path.contains('"') => format!("'{path}'"),
+            path => format!("\"{path}\""),
+        };
+        block.push_str(&if is_ui {
+            format!("\n+{below} below: rbx ui {path}")
+        } else {
+            format!("\n+{below} below: rbx tr {path} -F tree,props")
+        });
+    }
+    block
 }
 
-struct MatchLine<'a> {
+/// One match of a search as it prints: `path Class` and then its row fields.
+pub(crate) struct MatchLine<'a> {
     parent: String,
     own: String,
     class_name: &'a str,
     fields: Option<&'a String>,
 }
 
-/// Search matches as text and a last line when the search stopped at `limit`
-/// (0 is no limit). A match prints as `path Class` and then its row fields;
-/// matches in a row under one parent print the parent's path once, as
-/// `path:`, and then one indented `Name Class` line each. `None` when a
-/// match has a path the dotted form cannot hold.
-pub(super) fn match_lines(
-    projection: &BytecodeNodeProjection<'_>,
-    matches: &[usize],
-    limit: usize,
-    fields: &RowFields,
-) -> Option<String> {
-    if matches.is_empty() {
-        return Some("no matches".to_string());
-    }
-    let before_fields = !fields.is_empty();
-    let mut lines = Vec::new();
-    for index in matches {
-        let segments = projection.path_segments_by_index.get(*index)?.as_deref()?;
-        if segments
-            .iter()
-            .any(|segment| !plain_name(segment, before_fields))
-        {
-            return None;
+impl<'a> MatchLine<'a> {
+    /// `names` lead to the instance; `before_fields` is whether some match has
+    /// row fields.
+    pub(crate) fn new(
+        mut names: Vec<(&str, Option<usize>)>,
+        class_name: &'a str,
+        fields: Option<&'a String>,
+        before_fields: bool,
+    ) -> Self {
+        let plain = (names.iter()).all(|(name, _)| plain_name(name, before_fields));
+        let (parent, own) = match names.pop() {
+            Some(own) if plain && !names.is_empty() => (path_of_names(&names), numbered_name(own)),
+            own => {
+                names.extend(own);
+                (String::new(), path_of_names(&names))
+            }
+        };
+        Self {
+            parent,
+            own,
+            class_name,
+            fields,
         }
-        let mut names = projection.path_names(*index)?;
-        lines.push(MatchLine {
-            own: names.pop()?,
-            parent: names.join("."),
-            class_name: &projection.document.instances.get(*index)?.class_name,
-            fields: fields.get(index),
-        });
     }
+}
+
+/// Search matches as text; those in a row under one parent print the parent's
+/// path once, as `path:`, and then one indented `Name Class` line each.
+pub(crate) fn match_lines(lines: &[MatchLine<'_>]) -> String {
     let mut text = String::new();
-    let mut start = 0;
-    while start < lines.len() {
-        let parent = &lines[start].parent;
-        let end = lines[start..]
-            .iter()
-            .position(|line| line.parent != *parent)
-            .map_or(lines.len(), |offset| start + offset);
-        if end - start > 1 && !parent.is_empty() {
-            let _ = writeln!(text, "{parent}:");
-            for line in &lines[start..end] {
-                let _ = write!(text, " {} {}", line.own, line.class_name);
-                end_line(&mut text, line.fields);
+    for group in lines.chunk_by(|left, right| left.parent == right.parent) {
+        let parent = &group[0].parent;
+        let lead = match (parent.as_str(), group.len()) {
+            ("", _) => String::new(),
+            (_, 1) => format!("{parent}."),
+            _ => {
+                let _ = writeln!(text, "{parent}:");
+                " ".to_string()
             }
-        } else {
-            let separator = if parent.is_empty() { "" } else { "." };
-            for line in &lines[start..end] {
-                let _ = write!(text, "{parent}{separator}{} {}", line.own, line.class_name);
-                end_line(&mut text, line.fields);
-            }
+        };
+        for line in group {
+            let _ = write!(text, "{lead}{} {}", line.own, line.class_name);
+            end_line(&mut text, line.fields);
         }
-        start = end;
-    }
-    if limit > 0 && matches.len() >= limit {
-        let _ = writeln!(text, "{limit} shown, the limit; --all or -l N for more");
     }
     text.truncate(text.trim_end().len());
-    Some(text)
+    text
 }
 
 /// A shown child of one parent with the lines of its shown subtree, or a run
@@ -295,7 +274,11 @@ pub(crate) fn live_ui_text(inventory: &Value, include: &[String]) -> Result<Stri
     let shown = (0..items.len()).collect();
     let mut text = text_tree(&document, &children_by_parent, 0, &shown, &fields);
     if inventory["truncated"] == true {
-        let _ = write!(text, "\n{}", limit_note(items.len()));
+        let _ = write!(
+            text,
+            "\n{} shown, the limit; --limit N for more",
+            items.len()
+        );
     }
     if let Some(wrong) = inventory["looksWrong"].as_array() {
         text.push_str("\nlooks wrong:");
@@ -304,10 +287,6 @@ pub(crate) fn live_ui_text(inventory: &Value, include: &[String]) -> Result<Stri
         }
     }
     Ok(text)
-}
-
-pub(super) fn limit_note(shown: usize) -> String {
-    format!("{shown} shown, the limit; --limit N for more")
 }
 
 impl Tree<'_> {
@@ -448,6 +427,7 @@ fn plain_name(name: &str, before_fields: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::editor::paths::StorePaths;
     use serde_json::json;
 
     fn shop() -> Value {
@@ -490,26 +470,21 @@ mod tests {
                 instance("Cat", "Model", Some(3)),
             ],
         };
-        let paths = [
-            vec!["ServerStorage"],
-            vec!["ServerStorage", "Item Card"],
-            vec!["ServerStorage", "Item Card", "Buy"],
-            vec!["ServerStorage", "Pets"],
-        ]
-        .map(|path| Some(path.into_iter().map(str::to_string).collect::<Vec<_>>()));
+        let paths = StorePaths::default();
         let shown = |field: &str| {
             let fields = HashSet::from([field.to_string()]);
             let projection = BytecodeNodeProjection {
                 document: &document,
                 children_by_parent: &[vec![1, 3], vec![2], vec![], vec![4], vec![]],
-                path_segments_by_index: &paths,
-                path_ordinals_by_index: &[],
+                paths: Some(&paths),
                 canonical_settings_ids_by_index: &[],
                 source_paths_by_index: &[],
                 mode: crate::app::output::OutputMode::Compact,
                 fields: Some(&fields),
             };
-            inspect_blocks(&projection, &[1, 2, 3]).unwrap()
+            [1, 2, 3]
+                .map(|index| inspect_text(&projection, index))
+                .join("\n\n")
         };
         assert_eq!(
             shown("props"),

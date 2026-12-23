@@ -1829,7 +1829,10 @@ fn only_named_scripts(args: &PushEditorChangesArgs) -> bool {
 /// script that goes by that name in the project (`HonkHandler` for
 /// `src/ServerScriptService/HonkHandler.server.luau`); a name no script goes
 /// by stays as it is.
-fn name_script_paths(args: &mut PushEditorChangesArgs, invocation_root: &Path) -> Result<()> {
+pub(crate) fn name_script_paths(
+    args: &mut PushEditorChangesArgs,
+    invocation_root: &Path,
+) -> Result<()> {
     let missing = |path: &Path| !absolutize_under(invocation_root, path).exists();
     if !args.paths.iter().any(|path| missing(path)) {
         return Ok(());

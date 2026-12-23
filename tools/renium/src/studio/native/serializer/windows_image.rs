@@ -7,6 +7,7 @@ use windows_sys::Win32::System::Memory::{
     CreateFileMappingW, FILE_MAP_READ, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile, PAGE_READONLY,
     UnmapViewOfFile,
 };
+use x64::flow::Code;
 
 pub(super) struct ImageView {
     view: MEMORY_MAPPED_VIEW_ADDRESS,
@@ -61,6 +62,101 @@ impl ImageView {
     pub(super) fn bytes(&self) -> &[u8] {
         // The read-only mapping and write-denying file handle outlive this slice.
         unsafe { std::slice::from_raw_parts(self.view.Value.cast(), self.len) }
+    }
+}
+
+pub(super) fn read_image<T>(
+    path: &Path,
+    find: impl FnOnce(&PeImage<'_>) -> Result<T>,
+) -> Result<T> {
+    let view =
+        ImageView::open(path).with_context(|| format!("Could not read {}", path.display()))?;
+    find(&PeImage::parse(view.bytes())?)
+}
+
+type Known<T> = (u64, Option<SystemTime>, std::result::Result<T, String>);
+
+/// What a search found in each executable, by what it looked at there, or why
+/// it found nothing. A build is searched once; only another file at its path
+/// is searched again.
+pub(super) struct PerBuild<T, K = ()>(Mutex<BTreeMap<(PathBuf, K), Known<T>>>);
+
+impl<T: Clone> PerBuild<T> {
+    pub(super) fn get(
+        &self,
+        path: &Path,
+        find: impl FnOnce(&PeImage<'_>) -> Result<T>,
+    ) -> Result<T> {
+        self.keyed(path, (), find)
+    }
+}
+
+impl<T: Clone, K: Clone + Ord> PerBuild<T, K> {
+    pub(super) const fn new() -> Self {
+        Self(Mutex::new(BTreeMap::new()))
+    }
+
+    pub(super) fn keyed(
+        &self,
+        path: &Path,
+        key: K,
+        find: impl FnOnce(&PeImage<'_>) -> Result<T>,
+    ) -> Result<T> {
+        let metadata =
+            fs::metadata(path).with_context(|| format!("Could not inspect {}", path.display()))?;
+        let (len, modified) = (metadata.len(), metadata.modified().ok());
+        let key = (path.to_owned(), key);
+        let known = self
+            .0
+            .lock_recover()
+            .get(&key)
+            .filter(|known| known.0 == len && known.1 == modified)
+            .map(|known| known.2.clone());
+        let found = match known {
+            Some(found) => found,
+            None => {
+                let found = read_image(path, |image| {
+                    Ok(find(image).map_err(|error| format!("{error:#}")))
+                })?;
+                self.0
+                    .lock_recover()
+                    .insert(key, (len, modified, found.clone()));
+                found
+            }
+        };
+        found.map_err(anyhow::Error::msg)
+    }
+}
+
+/// Functions as an executable holds them.
+#[derive(Clone)]
+pub(super) struct Functions(Arc<[(usize, Vec<u8>)]>);
+
+impl Functions {
+    pub(super) fn of(image: &PeImage<'_>, functions: &[usize]) -> Result<Self> {
+        functions
+            .iter()
+            .map(|function| {
+                let at = *function as u64;
+                let code = Code::range(image, at)
+                    .filter(|range| range.start == at)
+                    .and_then(|range| Code::bytes(image, range.start, range.end))
+                    .with_context(|| format!("0x{function:X} is not the start of a function"))?;
+                Ok((*function, code.to_vec()))
+            })
+            .collect::<Result<_>>()
+            .map(Self)
+    }
+
+    /// Refuses functions the running module does not hold like this.
+    pub(super) fn verify(&self, memory: &ProcessMemory, module: &ModuleEntry) -> Result<()> {
+        for (function, code) in self.0.iter() {
+            anyhow::ensure!(
+                memory.read_vec(module.base + function, code.len())? == *code,
+                "The function at 0x{function:X} differs from its file; refusing an unverified call"
+            );
+        }
+        Ok(())
     }
 }
 
