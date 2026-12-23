@@ -651,10 +651,7 @@ fn snapshot_process_entries() -> Vec<(u32, u32, String)> {
     out
 }
 
-fn new_child_studio_pids(
-    entries: &[(u32, u32, String)],
-    known: &mut HashSet<u32>,
-) -> Vec<u32> {
+fn new_child_studio_pids(entries: &[(u32, u32, String)], known: &mut HashSet<u32>) -> Vec<u32> {
     let mut discovered = Vec::new();
     loop {
         let mut added = false;
