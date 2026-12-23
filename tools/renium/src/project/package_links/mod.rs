@@ -3248,10 +3248,30 @@ pub(crate) fn instance_link_cframe(
     let Some(property) = linked_model_property(&instance.class_name)? else {
         return Ok(None);
     };
-    Ok(instance
-        .properties
-        .get(property)
-        .and_then(LinkCFrame::from_json))
+    Ok(stored_place(instance, property).and_then(LinkCFrame::from_json))
+}
+
+/// The place an instance holds; a Model that came from a model file holds it
+/// under the name of the file.
+fn stored_place<'a>(instance: &'a SettingsBytecodeInstance, property: &str) -> Option<&'a Value> {
+    let properties = &instance.properties;
+    (properties.get(property)).or_else(|| {
+        properties
+            .get("WorldPivotData")
+            .filter(|_| property == "WorldPivot")
+    })
+}
+
+/// Gives an instance the place `place`, under one name.
+pub(crate) fn set_stored_place(
+    instance: &mut SettingsBytecodeInstance,
+    property: &str,
+    place: Value,
+) {
+    if property == "WorldPivot" {
+        instance.properties.remove("WorldPivotData");
+    }
+    instance.properties.insert(property.to_string(), place);
 }
 
 fn model_placement_delta(
@@ -3329,15 +3349,16 @@ pub(crate) fn transform_linked_model(
             continue;
         };
         // A part without a stored CFrame stands at the origin.
-        let current = match instance.properties.get(property) {
+        let current = match stored_place(instance, property) {
             Some(stored) => LinkCFrame::from_json(stored),
             None => (property == "CFrame").then_some(LinkCFrame::IDENTITY),
         };
         let Some(current) = current else {
             continue;
         };
-        instance.properties.insert(
-            property.to_string(),
+        set_stored_place(
+            instance,
+            property,
             transform.then(current).to_json(quantize),
         );
         moved.push(*index);

@@ -40,7 +40,8 @@ use crate::editor::review::plugin_cannot_write_property;
 use crate::editor::sync::is_lua_source_class;
 use crate::editor::types::{EditedValues, EditorInstancePath};
 use crate::project::package_links::{
-    LinkCFrame, instance_link_cframe, linked_model_property, transform_linked_model,
+    LinkCFrame, instance_link_cframe, linked_model_property, set_stored_place,
+    transform_linked_model,
 };
 use crate::rbx::decode::rbx_reflection_class_is_a;
 use crate::rbx::encode::{json_numbers, refused_value};
@@ -308,7 +309,7 @@ pub(crate) fn move_container(
     if place.is_middle
         && let Some(property) = linked_model_property(&container.class_name)?
     {
-        (container.properties).insert(property.to_string(), place.pivot.clone());
+        set_stored_place(container, property, place.pivot.clone());
     }
     let from = LinkCFrame::from_json(&place.pivot).context("The pivot is no CFrame")?;
     let to = LinkCFrame::from_json(to).context("The place is no CFrame")?;
@@ -342,8 +343,14 @@ pub(crate) fn show_container_places(
 }
 
 /// The properties `container_place` reads.
-pub(crate) const PLACED_BY: [&str; 5] =
-    ["CFrame", "Size", "PivotOffset", "PrimaryPart", "WorldPivot"];
+pub(crate) const PLACED_BY: [&str; 6] = [
+    "CFrame",
+    "Size",
+    "PivotOffset",
+    "PrimaryPart",
+    "WorldPivot",
+    "WorldPivotData",
+];
 
 /// The pivot of each Model or Folder at `indices` that holds parts. Of a store
 /// that is read by its rows, the values this takes are held for a few
