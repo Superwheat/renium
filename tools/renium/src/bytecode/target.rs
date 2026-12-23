@@ -917,9 +917,9 @@ fn declared_in(store: &Path, service: &str, path: &str) -> Option<String> {
     Some(format!("{file} under tree.{}", names.join(".")))
 }
 
-/// How far off a name is, whether it lies elsewhere than the path says and how
-/// deep it lies, for something near to what was typed.
-pub(crate) type Nearness = (usize, bool, usize);
+/// How far off a name is, whether it lies where the path says (0), below that
+/// (1) or elsewhere (2), and how deep, for something near to what was typed.
+pub(crate) type Nearness = (usize, usize, usize);
 
 pub(crate) fn depth(document: &SettingsBytecode, index: usize) -> usize {
     let above = |index: &usize| document.instances[*index].parent_index;
@@ -929,7 +929,7 @@ pub(crate) fn depth(document: &SettingsBytecode, index: usize) -> usize {
 /// The instance that a path naming none most likely means: the one it leads
 /// to when it may start anywhere, one with the last name of it, `Spawn[3]` for
 /// `Spawn3`, or the closest name, first among the children of `parent`, the
-/// last instance on the way. Elsewhere in the store a name is only close when
+/// last instance on the way, then below it. Elsewhere in the store a name is only close when
 /// no place was given for it.
 fn closest(
     document: &SettingsBytecode,
@@ -940,7 +940,7 @@ fn closest(
     let anywhere = || anywhere(document, &Route::of(path), &[], Shared::Nearest).1;
     let meant = numbered_sibling(document, path).or_else(|| anywhere().first().copied());
     if let Some(index) = meant {
-        return Some(((0, false, depth(document, index)), index));
+        return Some(((0, 0, depth(document, index)), index));
     }
     let last = path.rsplit(SEPARATORS).next().unwrap_or(path);
     let wanted = [rest, last].map(|name| split_number(name).map_or(name, |(name, _)| name));
@@ -966,11 +966,14 @@ fn closest(
     let all = document.instances.iter().enumerate();
     all.filter(|(_, instance)| instance.parent_index.is_some())
         .filter_map(|(index, instance)| {
-            let elsewhere = instance.parent_index != Some(parent);
             let name = instance.name.as_str();
             let distance = (*distances.entry(name).or_insert_with(|| distance(name)))?;
-            (distance < 2 || !elsewhere || !path.contains(SEPARATORS))
-                .then(|| ((distance, elsewhere, depth(document, index)), index))
+            let above = |index: &usize| document.instances[*index].parent_index;
+            let levels =
+                std::iter::successors(instance.parent_index, above).position(|at| at == parent);
+            let place = levels.map_or(2, |levels| levels.min(1));
+            (distance < 2 || place == 0 || !path.contains(SEPARATORS))
+                .then(|| ((distance, place, depth(document, index)), index))
         })
         .min()
 }
@@ -989,7 +992,7 @@ pub(crate) fn nearest_service(path: &str) -> Option<(Nearness, &'static str)> {
     let services = DEFAULT_SYNC_SERVICES.iter();
     let distance = |service: &str| super::edit_distance(&head, &service.to_lowercase());
     let (distance, service) = services.map(|name| (distance(name), *name)).min()?;
-    (distance <= 2).then_some(((1 + distance, false, 0), service))
+    (distance <= 2).then_some(((1 + distance, 0, 0), service))
 }
 
 /// The instance a path ending in `Spawn3` means when nothing has that name
