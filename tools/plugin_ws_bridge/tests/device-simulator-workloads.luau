@@ -152,6 +152,7 @@ local simulatorService = {
 		return deviceIds
 	end,
 	GetDeviceInfoAsync = function(_, id)
+		waitFrame()
 		local device = catalog[id]
 		return {
 			DeviceId = id,
@@ -400,8 +401,10 @@ refused(edit, { action = "set", device = "iPhone 16 Pro" }, "rbx cs")
 local captured = device(edit, { action = "capture-status" })
 assert(captured.simulating and captured.playRunning, "a capture during Play knows Studio's own device")
 
+local switchedFrom = now
 local switched = switch("iPhone 16 Pro", "landscape")
 assert(switched.playRunning and switched.device.name == "iPhone 16 Pro" and switched.device.form == "Phone")
+assert(now - switchedFrom < 1.2, "the devices are looked up together")
 same(screen(switched), "751x381 LandscapeRight", "the screen the running client ended up with")
 assert(switched.inputCapabilities.touch and switched.inputCapabilities.preferred == "Touch")
 same(screen(switch("iPhone 16")), "732x373 LandscapeRight", "a device whose screen nearly fits the previous one")
@@ -422,7 +425,7 @@ assert(
 )
 local started = now
 same(screen(switch("Samsung Galaxy A06", "landscape")), "688x342 LandscapeRight", "a turn the lock already shows")
-assert(now - started < 0.5, "a turn that changes nothing does not wait for a change")
+assert(now - started < 0.8, "a turn that changes nothing does not wait for a change")
 screenLock = "Sensor"
 same(switch("iPhone 7", "portrait").orientationNote, nil, "an orientation the game shows")
 
@@ -577,10 +580,10 @@ for _, scenario in
 	}
 do
 	edit.fault.stall = scenario[1]
-	local began = now
+	local began, before = now, #spawned
 	local result = edit.api.deviceSimulator({ action = scenario[2], device = "iPhone 16 Pro", pixelDensity = 2 })
 	assert(not result.ok and result.timedOut and now - began < scenario[3], `{scenario[1]}: {result.error}`)
-	local expiredWorker = spawned[#spawned]
+	local expiredWorker = spawned[before + 1]
 	edit.fault.stall = nil
 	local recovered = device(edit, { action = "status", includeSettle = true })
 	assert(recovered.simulating and recovered.settleSeconds == 0, "a timeout must allow the next request")

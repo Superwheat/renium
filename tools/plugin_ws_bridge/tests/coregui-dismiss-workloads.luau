@@ -85,7 +85,7 @@ local playerGui
 local services
 
 local Fake = {}
-local OPTIONAL = { Attributes = true, Active = true, ZIndex = true, Parent = true, Adornee = true, Destroyed = true, Character = true, PlayerToHideFrom = true, CurrentCamera = true }
+local OPTIONAL = { Attributes = true, Active = true, Parent = true, Adornee = true, Destroyed = true, Character = true, PlayerToHideFrom = true, CurrentCamera = true }
 Fake.__index = function(instance, key)
 	local value = rawget(instance, "props")[key]
 	if value ~= nil then
@@ -222,9 +222,10 @@ end
 function Fake:WaitForChild()
 	return nil
 end
-function Fake:ReleaseFocus()
+function Fake:ReleaseFocus(submitted)
 	if engine.focusedTextBox == self then
 		engine.focusedTextBox = nil
+		self.Submitted = submitted
 	end
 end
 function Fake:CaptureFocus()
@@ -329,6 +330,7 @@ local function new(className, parent, props)
 		raw.Visible = true
 		raw.Active = false
 		raw.ClipsDescendants = false
+		raw.ZIndex = 1
 		raw.BackgroundTransparency = 1
 		raw.Image = ""
 		raw.ImageTransparency, raw.ImageColor3, raw.IsLoaded = 0, WHITE, true
@@ -732,6 +734,8 @@ do
 	assert(inventory.items[2].visible and inventory.items[2].displayOrder == 5)
 	local miss = failure({ { type = "wait-for", path = "Hud.Wrong", ms = 15 } })
 	assert(string.find(miss, "15ms", 1, true) and string.find(miss, "Backdrop", 1, true), miss)
+	local unplaced = failure({ { type = "button", button = "left", down = false } })
+	assert(unplaced == "The pointer has no place yet; name a PATH or X,Y", unplaced)
 	local result = send({
 		{ type = "wait-for", path = "Missing|Hud.Backdrop", ms = 10 },
 		{ type = "click", path = "Hud.Optional", optional = true },
@@ -961,6 +965,24 @@ do
 	local result, waited = input(click)
 	assert(result.changed == NOTHING and result.stillMoving == nil, lines(result))
 	assert(waited > 0.6 and waited < 0.8, "a dead button is given time for the server's answer")
+
+	stage()
+	local RULES = "The classic. Beat the 15:00 boss to win. Gives "
+	timer.Text = RULES .. "1x rewards"
+	buy.MouseButton1Click:Connect(function()
+		engine.menuOpen = true
+		timer.Text = RULES .. "5.6x rewards"
+	end)
+	result = input(click)
+	assert(
+		lines(result)
+			== "a Roblox menu opened over the game and has the keyboard; `inp dismiss` closes it|Main.HUD.Timer.Text: '...1x rewards' -> '...5.6x rewards'",
+		lines(result)
+	)
+	readScreen({ watch = {} })
+	engine.menuOpen = false
+	result = readScreen({ settle = true, changed = true })
+	assert(lines(result) == "the Roblox menu closed", lines(result))
 
 	stage()
 	local pressed = buy.MouseButton1Click:Connect(function()
@@ -1631,6 +1653,16 @@ do
 	result = daemon({ eUp })
 	assert(result.ok and result.heldKeys == nil and played() == "E up", "a key held since before the menu is let go of under it")
 end
+do
+	reset()
+	local chat = new("TextBox", new("ScreenGui", coreGui, { Name = "ExperienceChat" }), { Name = "Box", Text = "" })
+	chat:CaptureFocus()
+	result = daemon({ { type = "text", text = "hello", step = 1 }, { type = "key", key = "W", down = true, step = 2 } })
+	assert(chat.Text == "hello" and result.failedStep == 2 and string.find(result.error, "CoreGui.ExperienceChat.Box has the keyboard focus", 1, true), result.error)
+	result = daemon({ { type = "text", text = " team" }, press("Return") })
+	assert(result.ok and chat.Text == "hello team" and chat.Submitted and engine.focusedTextBox == nil, result.error)
+	assert(result.coreGui.submitted == "CoreGui.ExperienceChat.Box" and result.heldKeys == nil and delivered() == "" and played() == "")
+end
 for _, unavailable in { false, true } do
 	reset()
 	engine.boundKeys.Tab = BOUND
@@ -2185,12 +2217,14 @@ for _, inputEvery in { 1, 2, 9 } do
 		{ clickPath(`#{buy:GetDebugId()}`) },
 		{ onPath("button", "Shop.Sell", { down = true }), onPath("button", "Shop.Buy", { down = false }) },
 		{ onPath("button", "Shop.Buy", { down = true }), onPath("move", "Shop.List"), onPath("button", "Shop.Buy", { down = false }) },
+		{ onPath("button", "Shop.Buy", { down = true }), { type = "move" }, { type = "button", down = false } },
 		{ onPath("drag", "Shop.Sell", { toPath = "Shop.List", ms = 100 }) },
 	} do
 		send({ { type = "move", x = 5, y = 5 }, { type = "wait", ms = 200 } })
 		scene.blind = false
 		result = send(actions)
 		assert(result.ok and not scene.blind, result.error or "the game has the pointer before each press and release")
+		assert(result.heldButtons == nil)
 	end
 	assert(send({ { type = "move", x = 5, y = 5 }, onPath("scroll", "Shop.List", { delta = 1 }) }).ok)
 	assert(delivered():match("move,wheel$") and scene.mouse == Vector2.new(250, 378), "and before the wheel turns")
@@ -2223,6 +2257,56 @@ do
 	end
 	local hit = send({ onPath("move", "Shop.Buy") }).hits[1]
 	assert(hit.path == "Shop.Buy" and hit.note == "GUI element Shop.Buy is covered by Shop.Popup", "a move says what covers its target")
+end
+
+-- A UI kit draws a control and lays one clear button over it.
+guiStage()
+do
+	local kit = new("ScreenGui", playerGui, { Name = "Kit" })
+	local function drawn(parent, name, x, y, width, height, props)
+		local frame = element("Frame", parent, name, x, y, width, height, props)
+		frame.BackgroundTransparency = 0
+		return frame
+	end
+	local function control(parent, name, x, y, width, height, text)
+		local frame = element("Frame", parent, name, x, y, width, height)
+		element("TextLabel", drawn(frame, "Body", x, y, width, height), "Txt", x, y, width, height, { Text = text })
+		return element("TextButton", frame, "Btn", x, y, width, height)
+	end
+	element("TextLabel", kit, "Title", 100, 60, 200, 30, { Text = "Rewards" })
+	control(kit, "Claim", 100, 142, 200, 40, "Claim reward")
+	local track = element("Frame", kit, "Track", 500, 142, 200, 20)
+	drawn(track, "Knob", 510, 142, 20, 20)
+	element("TextButton", track, "Btn", 500, 142, 200, 20)
+	for path, taker in {
+		["Kit::Claim reward"] = false,
+		["Kit.Claim"] = "Kit.Claim.Btn",
+		["Kit.Claim.Body.Txt"] = "Kit.Claim.Btn",
+		["Kit.Track.Knob"] = "Kit.Track.Btn",
+	} do
+		events = {}
+		result = send({ clickPath(path) })
+		assert(result.ok and result.verifiedClicks == 1 and events[#events] == "Btn Activated", result.error or path)
+		assert((result.hits and result.hits[1].path or false) == taker, `{path} names the button that took the press`)
+	end
+	result = send({ clickPath("Kit.Title") })
+	assert(result.verifiedClicks == 0 and result.hits[1].note == "no button there")
+	result = send({ onPath("drag", "Kit.Track.Knob", { toX = 600, toY = 210, ms = 50 }) })
+	assert(result.ok and engine.lastButton == Vector2.new(600, 210), result.error)
+
+	local dim = drawn(kit, "Dim", 0, -58, 1280, 720)
+	element("TextButton", dim, "Btn", 0, -58, 1280, 720)
+	local window = element("Frame", kit, "Window", 340, 100, 600, 400)
+	local body = drawn(window, "Body", 340, 100, 600, 400)
+	element("TextButton", body, "Catch", 340, 100, 600, 400)
+	element("TextButton", drawn(drawn(body, "Row", 350, 250, 580, 120), "Slider", 600, 300, 200, 20), "Btn", 600, 300, 200, 20)
+	local close = control(window, "CloseBtn", 900, 90, 50, 50, "\u{2715}")
+	result = send({ clickPath("Kit::Claim reward") })
+	assert(result.error == "GUI element Kit.Claim.Btn is covered by Kit.Dim.Btn", result.error)
+	assert(result.open == "Kit.Window is open; inp click Kit.Window.CloseBtn.Btn closes it", result.open)
+	close.Parent:Destroy()
+	result = send({ clickPath("Kit::Claim reward") })
+	assert(result.open == "Kit.Window is open; its buttons: Kit.Window.Body.Row.Slider.Btn", result.open)
 end
 
 local TRADE = Vector2.new(550, 275)

@@ -4793,9 +4793,14 @@ fn play_virtual_input(
                         None if batch[index]["type"] == "dismiss" => "Escape",
                         None => "a click on Roblox's hotbar",
                     };
-                    return Err(
-                        error.context(format!("Renium could not send {what} to the Play client"))
-                    );
+                    let step = batch[index]["step"].as_u64();
+                    return Err(VirtualInputFailure {
+                        message: format!(
+                            "Renium could not send {what} to the Play client: {error:#}"
+                        ),
+                        step: step.map(|step| step as usize),
+                    }
+                    .into());
                 }
             }
         }
@@ -5053,18 +5058,6 @@ pub(super) fn merge_virtual_input_results(previous: Value, last: Value) -> Value
     merged
 }
 
-fn virtual_click_actions(x: i32, y: i32, right: bool, hold_ms: u64) -> Vec<Value> {
-    let button = if right { "right" } else { "left" };
-    vec![
-        json!({ "type": "move", "x": x, "y": y }),
-        json!({ "type": "wait", "ms": 0 }),
-        json!({ "type": "button", "x": x, "y": y, "button": button, "down": true }),
-        json!({ "type": "wait", "ms": hold_ms.min(10_000) }),
-        json!({ "type": "button", "x": x, "y": y, "button": button, "down": false }),
-        json!({ "type": "wait", "ms": 0 }),
-    ]
-}
-
 /// The device simulation state of the selected Edit window.
 fn studio_capture_status(bridge: &BridgeServer) -> Option<Value> {
     let result = bridge
@@ -5225,12 +5218,8 @@ pub(crate) fn press_result(args: &PressArgs, bridge: &BridgeServer) -> Result<Va
     });
     let (bounds, x, y) =
         gui_input_bounds_settled(bridge, player, path.as_deref(), args.id.as_deref())?;
-    let mut click = input::click_command(
-        path.as_deref().unwrap_or_default(),
-        args.right,
-        args.hold,
-        1,
-    );
+    let mut click =
+        input::click_command(path.as_deref().unwrap_or_default(), args.right, args.hold);
     click["id"] = json!(args.id);
     click["rested"] = json!(true);
     let response = send_virtual_input(bridge, player, vec![click])?;
@@ -8870,7 +8859,7 @@ mod virtual_input_tests {
         }
 
         let refused = "Path 'Workspace.Crate' matched no GuiObject";
-        let click = |path| [input::click_command(path, false, 30, 1)];
+        let click = |path| [input::click_command(path, false, 30)];
         assert!(predates_input(&click("Workspace.Crate"), refused));
         assert!(!predates_input(&click("Shop.Buy"), refused));
         assert!(predates_input(
