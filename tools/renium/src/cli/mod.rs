@@ -4788,7 +4788,10 @@ pub(super) struct LinkBreakArgs {
     pub(super) manifest: PathBuf,
     #[arg(help = "Break every target of this link id", long, value_name = "ID")]
     pub(super) link: Option<String>,
-    #[arg(help = "Break a single target: the owning service", long)]
+    #[arg(
+        help = "Break a single target: its service, for a --path that does not start with it",
+        long
+    )]
     pub(super) service: Option<String>,
     #[arg(
         help = "Break a single target: its path, Service.Folder.Name or a JSON array",
@@ -4894,8 +4897,11 @@ pub(super) struct LinkAddArgs {
 
 #[derive(Args)]
 pub(super) struct LinkTargetArgs {
-    #[arg(help = "Target service", long)]
-    pub(super) service: String,
+    #[arg(
+        help = "Target service, for a --path that does not start with it",
+        long
+    )]
+    pub(super) service: Option<String>,
     #[arg(
         help = "Target path: Service.Folder.Name (Name[2] for the second of that name), or a JSON array where a name holds a dot",
         long = "path",
@@ -4928,8 +4934,12 @@ pub(super) struct LinkMoveTargetArgs {
         default_value = "renium-link.json"
     )]
     pub(super) manifest: PathBuf,
-    #[arg(help = "Current service", long, value_name = "SERVICE")]
-    pub(super) old_service: String,
+    #[arg(
+        help = "Current service, for an --old-path that does not start with it",
+        long,
+        value_name = "SERVICE"
+    )]
+    pub(super) old_service: Option<String>,
     #[arg(
         help = "Current target path: Service.Folder.Name or a JSON array",
         long = "old-path",
@@ -4943,8 +4953,12 @@ pub(super) struct LinkMoveTargetArgs {
         default_value = "[]"
     )]
     pub(super) old_path_ordinals_json: String,
-    #[arg(help = "New service", long, value_name = "SERVICE")]
-    pub(super) new_service: String,
+    #[arg(
+        help = "New service, for a --new-path that does not start with it",
+        long,
+        value_name = "SERVICE"
+    )]
+    pub(super) new_service: Option<String>,
     #[arg(
         help = "New target path: Service.Folder.Name or a JSON array",
         long = "new-path",

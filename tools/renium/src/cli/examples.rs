@@ -304,11 +304,11 @@ pub(super) const COMMAND_EXAMPLES: &[(&str, &str)] = &[
     ("lks", "Examples:\n  rbx lks\n  rbx lks --experience"),
     (
         "lka",
-        "Examples:\n  rbx lka --service ReplicatedStorage --path ReplicatedStorage.Shared.Logger --source links/Logger.luau",
+        "Examples:\n  rbx lka --path ReplicatedStorage.Shared.Logger --source links/Logger.luau",
     ),
     (
         "lkp",
-        "Examples:\n  rbx lkp --service ReplicatedStorage --path ReplicatedStorage.Vehicles.Car\n  rbx lkp --share --service ReplicatedStorage --path ReplicatedStorage.Public",
+        "Examples:\n  rbx lkp --path ReplicatedStorage.Vehicles.Car\n  rbx lkp --share --path ReplicatedStorage.Public",
     ),
     ("lkd", "Examples:\n  rbx lkd --id shared-module"),
     (

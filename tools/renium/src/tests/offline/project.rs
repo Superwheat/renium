@@ -334,7 +334,10 @@ fn import_rojo_and_init_convert_the_stock_rojo_place_project() {
         })
     );
     assert_eq!(converted["tree"]["Lighting"].get("$className"), None);
-    fx.text(&["init", &fx.path("")]).ok();
+    let created = fx.text(&["init", &fx.path("")]);
+    assert_eq!(created.error, None);
+    let files = "created AGENTS.md, RENIUM.md, CLAUDE.md, renium.project.jsonc, RENIUM/, converted";
+    assert!(created.stdout.contains(files), "{}", created.stdout);
     assert_eq!(
         built_instance(&fx, "Baseplate", "Anchored,CFrame,Size")["props"],
         json!({
@@ -502,12 +505,32 @@ fn a_converted_rojo_project_builds_what_rojo_builds() {
         &[
             ("game.project.json", r#"{"name": "game", "tree": {}}"#),
             ("lobby.project.json", r#"{"name": "lobby", "tree": {}}"#),
+            ("owned/A.luau", "return 1\n"),
         ],
     );
     let refused = several.text(&["init", &several.path("")]).err();
-    let choose = "game.project.json, lobby.project.json. Convert the one to use, as in `rbx ir \"";
+    let choose = "game.project.json, lobby.project.json. Convert the one to use, as in `rbx ir ";
     assert!(refused.contains(choose), "{refused}");
     assert!(!several.exists("renium.project.jsonc"));
+
+    let place = fx.path("built.rbxl");
+    for (tree, reason) in [
+        (r#"{"Shared": {}}"#, "tree.Shared is not a Roblox service"),
+        (
+            r#"{"Lighting": {"Gone": {"$path": "gone"}}}"#,
+            "/gone does not exist; create it or correct the path",
+        ),
+        (
+            r#"{"Lighting": {"Owned": {"$path": "owned"}}}"#,
+            "The place has no 'Lighting.Owned', which renium.project.jsonc declares",
+        ),
+    ] {
+        let project = format!(r#"{{"schemaVersion": 1, "tree": {tree}}}"#);
+        fs::write(several.path("renium.project.jsonc"), project).unwrap();
+        let refused = several.text(&["pi", &place, "-r", &several.path("")]).err();
+        assert!(refused.contains(reason), "{refused}");
+        assert!(!refused.contains(".renium-export"), "{refused}");
+    }
 }
 
 #[test]
@@ -1496,8 +1519,7 @@ fn an_edit_changes_the_one_script_its_target_names() {
     fx.text(&["br", "-f", &store, "ReplicatedStorage.Shared.Logger"])
         .ok();
     let deleted = warning(&link("lk").ok());
-    let relink =
-        "lka --id logger --service ReplicatedStorage --path ReplicatedStorage.Shared.Logger";
+    let relink = "lka --id logger --path ReplicatedStorage.Shared.Logger";
     assert!(deleted.contains(&format!("`rbx {relink}`")), "{deleted}");
     assert!(!Path::new(&copy).exists());
     link(relink).ok();

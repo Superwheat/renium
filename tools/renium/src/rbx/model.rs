@@ -43,7 +43,8 @@ use crate::project::package_links::local_project_package_paths;
 use crate::rbx::decode::rbx_instance_to_settings_records;
 use crate::rbx::encode::{
     BytecodeRbxBuildOptions, BytecodeRbxEncoder, OutsideReference, collect_rbx_subtree_preorder,
-    rbx_model_top_level_refs, rbx_property_descriptor, settings_root_indices,
+    name_outside_references, rbx_model_top_level_refs, rbx_property_descriptor,
+    settings_root_indices,
 };
 use crate::roblox::services::DEFAULT_SYNC_SERVICES;
 use crate::settings::bytecode::{
@@ -1398,6 +1399,7 @@ fn write_model(
         .by_index
         .get(&root_index)
         .ok_or_else(|| anyhow::anyhow!("Export root referent missing"))?;
+    name_outside_references(&document, outside.iter_mut());
     let left_empty = settle_outside_references(&mut dom, outside);
     format.write(output, &dom, &[root_ref])?;
     Ok((subtree.len(), left_empty))
@@ -2658,6 +2660,8 @@ pub(crate) fn prepare_rbx_place<'a>(
         for (rank, &index) in subtree.iter().enumerate() {
             order[index] = rank;
         }
+        let outside = service_chunks.iter_mut().flat_map(|chunk| &mut chunk.outside_references);
+        name_outside_references(&document, outside);
         // Encoders and their borrowed metadata have ended. Only the converted
         // rows and the owned reference index are needed for DOM assembly.
         document.release();

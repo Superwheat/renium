@@ -29,16 +29,19 @@ pub(crate) const LISTED: usize = 8;
 const ONE_TARGET: &str =
     "Give the target once: after the service, or with one of -i, -x, --path, -n and -c";
 
-/// The service a dotted path starts with.
+/// The service a path starts with, dotted or a JSON array.
 pub(crate) fn leading_service(path: &str, known: impl Fn(&str) -> bool) -> Option<&str> {
     let path = path.strip_prefix("game.").unwrap_or(path);
-    let head = path.split(SEPARATORS).next()?;
+    let head = match path.strip_prefix('[') {
+        Some(names) => names.split([',', ']']).next()?.trim().trim_matches('"'),
+        None => path.split(SEPARATORS).next()?,
+    };
     known(head).then_some(head)
 }
 
 /// The service and the targets in it that the words of a command name.
 /// Further words after `SERVICE.PATH` lie below it, unless one of them names
-/// its service too.
+/// its service too or the path is a JSON array.
 pub(crate) fn place_words(
     words: Vec<String>,
     known: impl Fn(&str) -> bool,
@@ -53,6 +56,7 @@ pub(crate) fn place_words(
     let service = leading_service(first, &known).unwrap_or(first).to_string();
     if service != first {
         if targets.is_empty()
+            || first.starts_with('[')
             || targets
                 .iter()
                 .any(|word| leading_service(word, &known).is_some())
@@ -993,6 +997,11 @@ mod tests {
                 &["Workspace.Map", "Workspace.Door"],
                 "Workspace",
                 &["Workspace.Map", "Workspace.Door"],
+            ),
+            (
+                &[r#"["Workspace","Map.v1"]"#, "Door"],
+                "Workspace",
+                &[r#"["Workspace","Map.v1"]"#, "Door"],
             ),
         ] {
             let typed = words.iter().map(|word| word.to_string()).collect();

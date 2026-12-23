@@ -747,7 +747,8 @@ fn placed_by_file(project: &ProjectSourceArgs, word: &str) -> Result<Option<Stri
             Err(_) => {}
         }
     }
-    let path = absolutize_under(&root, Path::new(&word.replace('\\', "/")));
+    let word = crate::project::experience::project_path(&root, word);
+    let path = absolutize_under(&root, Path::new(&word));
     let below = path.strip_prefix(&source).ok();
     let below = below.map(|below| below.to_string_lossy().replace('\\', "/"));
     Ok(below.filter(|below| !below.is_empty()))

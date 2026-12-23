@@ -3043,7 +3043,7 @@ pub(super) fn projection_field_owners_with_root(
             prefixed.extend(target.iter().cloned());
             owners.push(ProjectionFieldOwner {
                 target: prefixed,
-                source: format!("{} tree '{}'", loaded.path.display(), target.join(".")),
+                source: loaded.path.display().to_string(),
                 class_name: node.class_name.is_some(),
                 settings_id: node.id.is_some(),
                 properties: stored_property_names(&node.properties),
@@ -3198,7 +3198,11 @@ pub(super) fn validate_projection_field_ownership(
     documents: &HashMap<String, SettingsBytecode>,
     baseline_documents: &HashMap<String, SettingsBytecode>,
 ) -> Result<()> {
-    for owner in projection_field_owners(loaded)? {
+    let root = format!("{}{}", loaded.root.display(), std::path::MAIN_SEPARATOR);
+    for mut owner in projection_field_owners(loaded)? {
+        if let Some(inside) = owner.source.strip_prefix(&root) {
+            owner.source = inside.to_string();
+        }
         let service = owner
             .target
             .first()
@@ -3231,7 +3235,7 @@ pub(super) fn validate_projection_field_ownership(
                 )
             } else {
                 anyhow::anyhow!(
-                    "Studio removed config-owned instance '{}'; edit {} instead",
+                    "The place has no '{}', which {} declares; change that file, or add the instance in the place",
                     owner.target.join("."),
                     owner.source
                 )

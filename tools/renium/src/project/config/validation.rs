@@ -8,6 +8,8 @@ use super::projection::{
     find_document_target_optional, ignore_glob_pattern, normalize_property_map,
     projection_source_owner_paths, target_segments, validate_sync_middleware,
 };
+use crate::bytecode::target::check_service;
+
 use super::{
     AdapterDirection, LoadedProject, MountOwnership, PROJECT_SCHEMA_VERSION, ProjectNode,
     ProjectTarget, absolute_path, compile_glob, instance_target_overlaps,
@@ -16,7 +18,7 @@ use super::{
     validate_filesystem_target, validate_instance_target, validate_relative_portable_path,
 };
 
-type MountTarget<'a> = (&'a ProjectTarget, &'a Path, MountOwnership);
+pub(crate) type MountTarget<'a> = (&'a ProjectTarget, &'a Path, MountOwnership);
 
 fn invalid_portable_filename_character(character: char) -> bool {
     character.is_control()
@@ -36,8 +38,7 @@ pub(crate) fn validate_project(loaded: &LoadedProject) -> Result<()> {
 
 fn validate_project_contents(loaded: &LoadedProject) -> Result<()> {
     validate_project_header(loaded)?;
-    let mount_targets = validate_mount_targets(loaded)?;
-    let writable_tree_targets = validate_tree_targets(loaded)?;
+    let (mount_targets, writable_tree_targets) = validate_project_targets(loaded)?;
     validate_owner_target_overlaps(&writable_tree_targets, &mount_targets)?;
     validate_adapters(loaded, &writable_tree_targets, &mount_targets)?;
     validate_sync_rules_and_filters(loaded)?;
@@ -46,7 +47,16 @@ fn validate_project_contents(loaded: &LoadedProject) -> Result<()> {
     Ok(())
 }
 
-fn validate_project_header(loaded: &LoadedProject) -> Result<()> {
+pub(crate) fn validate_project_targets(
+    loaded: &LoadedProject,
+) -> Result<(Vec<MountTarget<'_>>, Vec<ProjectTarget>)> {
+    Ok((
+        validate_mount_targets(loaded)?,
+        validate_tree_targets(loaded)?,
+    ))
+}
+
+pub(crate) fn validate_project_header(loaded: &LoadedProject) -> Result<()> {
     if loaded.project.schema_version != PROJECT_SCHEMA_VERSION {
         bail!(
             "{} uses schema version {}; this Renium build supports {}",
@@ -81,6 +91,11 @@ fn validate_project_header(loaded: &LoadedProject) -> Result<()> {
     }
     for (name, node) in &loaded.project.tree {
         validate_project_node_reserved_keys(node, name)?;
+        if check_service(name).is_err() {
+            bail!(
+                "tree.{name} is not a Roblox service; put it under one, such as ReplicatedStorage"
+            );
+        }
     }
     for (field, suffix) in [
         (

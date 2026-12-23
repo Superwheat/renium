@@ -5,10 +5,10 @@ See [projects](projects.md) for the main workflow.
 ## Reusable local/Git links
 
 ```powershell
-rbx lka --id logger --source links/Logger.luau --service ReplicatedStorage --path ReplicatedStorage.Shared.Logger
+rbx lka --id logger --source links/Logger.luau --path ReplicatedStorage.Shared.Logger
 rbx lk
 rbx lks
-rbx lkb --service ReplicatedStorage --path ReplicatedStorage.Shared.Logger --remove
+rbx lkb --path ReplicatedStorage.Shared.Logger --remove
 ```
 
 `lka` adds a target, `lk` applies it, `lks` reports status, `lkb` detaches it (`--remove` also drops its record). Paths are dotted, with `Name[2]` for the second of a name, or a JSON array where a name holds a dot. Sources are project-relative; links are read-only unless `--writable`. Live Sync sends changed paths; otherwise push only when Studio needs them.
@@ -17,12 +17,12 @@ Never edit a read-only copy: `se` refuses it with the file to edit instead. `lk`
 Pulls keep read-only `.renium` mirrors at the saved package version, including ordinary local packages and missing targets. Only pulled services are restored; writable and broken links are left alone. Results list `readOnlyLinksRestored`. A difference does not tell which side is newer: shared source files may have changed since the package was saved.
 Run `lk` to repack from the source, or push the mirror path to apply the saved package in Studio. An override push keeps its own readback; a later pull restores the package again.
 Git sources use `--source-type git --source REPOSITORY --ref REF --subpath PATH`; `lk` refreshes the cached ref, `--offline` requires a cache.
-`lkp --link-folder packages --id ID` packages a subtree (same `--service`/`--path`) and registers its source; reuse the ID with `lka`. `lkd --id ID --action` deletes a package: `delete-unused` refuses active uses, `delete-uses` removes them, `unlink-uses` keeps editable copies.
+`lkp --link-folder packages --id ID` packages a subtree (same `--path`) and registers its source; reuse the ID with `lka`. `lkd --id ID --action` deletes a package: `delete-unused` refuses active uses, `delete-uses` removes them, `unlink-uses` keeps editable copies.
 
 ### Shared links across places
 
 ```powershell
-rbx --place lobby lkp --share --service ReplicatedStorage --path ReplicatedStorage.Public
+rbx --place lobby lkp --share --path ReplicatedStorage.Public
 rbx lk --experience
 rbx lks --experience
 ```

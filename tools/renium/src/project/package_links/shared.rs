@@ -745,6 +745,11 @@ pub(super) fn experience_shared_links(
     Ok(json!({ "ok": entries_ok(&entries), "shared": entries }))
 }
 
+/// Whether the project around `start` shares links between its places.
+pub(super) fn shares_links(start: &Path) -> Result<bool> {
+    Ok(load_experience(start)?.is_some_and(|layout| !layout.shared_links.is_empty()))
+}
+
 pub(super) fn shared_link_status(start: &Path) -> Result<Option<Value>> {
     let Some(layout) = load_shared_experience(start)? else {
         return Ok(None);
@@ -994,7 +999,7 @@ pub(super) fn share_link_pack(mut args: LinkPackArgs) -> Result<()> {
         .alias
         .clone();
     let target = parse_link_target(
-        &args.target.service,
+        args.target.service.as_deref(),
         &args.target.path_segments_json,
         &args.target.path_ordinals_json,
     )?;

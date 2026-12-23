@@ -13,7 +13,7 @@ use crate::app::output::print_json_output;
 use crate::bytecode::edit::{part_of_property, part_of_value};
 use crate::bytecode::explorer::compact_path_string;
 use crate::bytecode::search::{self, Search, Searched, Test};
-use crate::cli::{ComparePlaceArgs, QueryPlaceArgs};
+use crate::cli::{ComparePlaceArgs, ProjectSourceArgs, QueryPlaceArgs};
 use crate::editor::sync::is_lua_source_class;
 use crate::project::config;
 use crate::project::experience::resolve_experience_place;
@@ -159,13 +159,13 @@ fn stand_in_at(dom: &mut RbxWeakDom, path: &[(String, usize)]) -> RbxRef {
 }
 
 /// Gives what stands around the instance at `path` the classes
-/// `stand_in_at` gives it.
-fn set_apart(dom: &mut RbxWeakDom, path: &[(String, usize)]) {
+/// `stand_in_at` gives it. False where nothing stands there.
+fn set_apart(dom: &mut RbxWeakDom, path: &[(String, usize)]) -> bool {
     let mut parent = dom.root_ref();
     for (depth, (name, ordinal)) in path.iter().enumerate() {
         let namesakes = namesakes(dom, parent, name);
         let Some(&chosen) = namesakes.get(ordinal - 1) else {
-            return;
+            return false;
         };
         for namesake in namesakes {
             let class = match namesake == chosen {
@@ -180,6 +180,7 @@ fn set_apart(dom: &mut RbxWeakDom, path: &[(String, usize)]) {
         }
         parent = chosen;
     }
+    true
 }
 
 fn namesakes(dom: &RbxWeakDom, parent: RbxRef, name: &str) -> Vec<RbxRef> {
@@ -1151,13 +1152,27 @@ fn compare_places(
             (args.against.as_ref()).map_or_else(String::new, |path| format!(" {}", path.display()))
         );
     }
+    let folder = args.against.take_if(|path| path.is_dir());
+    let project = folder.as_deref().or(project);
     let model_path = match one_model {
-        true => one_path(&args.path[0])?,
+        true => {
+            // The instance stands in the project or the place beside the model.
+            let root = match &args.against {
+                _ if args.input.is_dir() => Some(args.input.clone()),
+                Some(_) => None,
+                None => Some(config::load_project(project, None)?.root),
+            };
+            if let Some(root) = root {
+                let project = ProjectSourceArgs::at(&root);
+                crate::bytecode::place_names(&project, &mut args.path, false)?;
+            }
+            let path = one_path(&args.path[0])?;
+            crate::bytecode::target::check_service(&path[0].0)?;
+            path
+        }
         false => Vec::new(),
     };
     let model_service = (model_path.first()).map(|(name, _)| BTreeSet::from([name.clone()]));
-    let folder = args.against.take_if(|path| path.is_dir());
-    let project = folder.as_deref().or(project);
     if !args.full {
         return compare_scripts(&args, project, started);
     }
@@ -1203,8 +1218,13 @@ fn compare_places(
         }
         if one_model && models[side] {
             stand_model_at(dom, &model_path)?;
-        } else if one_model {
-            set_apart(dom, &model_path);
+        } else if one_model && !set_apart(dom, &model_path) {
+            let place = match &args.against {
+                Some(against) if side == 1 => against.display().to_string(),
+                None if side == 1 => "the project files".to_string(),
+                _ => args.input.display().to_string(),
+            };
+            bail!("{} is not in {place}", args.path[0]);
         }
         Ok(())
     };
