@@ -12,6 +12,7 @@ rbx v Place.rbxlx --json
 rbx q Place.rbxl -n Door -n Gate -c Model
 rbx q Place.rbxl --source "reward granted"
 rbx q Place.rbxl -c Workspace --props StreamingEnabled
+rbx q Model.rbxm 'Car.Body or is:Light Brightness>2'
 rbx cmp Live.rbxl
 rbx cmp studio
 rbx cmp Before.rbxl After.rbxlx
@@ -21,7 +22,7 @@ rbx cmp live.rbxl build.rbxl --class MeshPart --props PhysicalConfigData,Collisi
 `v` accepts `.rbxl`/`.rbxlx` places, `.rbxm`/`.rbxmx` models and `.renium` stores; `--json` includes source, properties, attributes and references. It inspects one file; it does not compare two states. For a few saved values, use `q ... --props NAME,NAME` instead of a whole `v --json` dump.
 Repeated `-n`, `-c` or `-s` match any of their values in one decode of the file (the file is read on every call). `q` prints `matches` as `{path, className, props}` with a dotted path (`Workspace.Map.Pad[3]`); read it, don't re-parse it.
 Use `v STORE.renium --json` to distinguish stored overrides from materialized defaults.
-`cmp A` compares a place file with the project, `cmp A B` two place files, `rbxl` or `rbxlx`, or project folders. `studio` as a side is the open place as it is now; neither it nor the files change. One call says everything that differs: the changed lines of each script (`-` is A, `+` is B or the project), the whole text of a script only one side has, `Lighting: TimeOfDay 03:00:00 -> 14:00:00`, what moved together and by how much, and a model only one side has with what is inside. Nothing has to be read again to answer "what changed".
+`cmp A` compares a place file with the project, `cmp A B` two place files, model files (`rbxm`) or project folders. `studio` as a side is the open place as it is now; neither it nor the files change. One call says everything that differs: the changed lines of each script (`-` is A, `+` is B or the project), the whole text of a script only one side has, `Lighting: TimeOfDay 03:00:00 -> 14:00:00`, what moved together and by how much, and a model only one side has with what is inside. Nothing has to be read again to answer "what changed".
 
 `--path Workspace.Map` looks at one subtree, `--class C` at one class and `--props A,B` at those properties, engine-managed ones included. Long scripts share 500 lines and instances 50; `--all` prints the rest. `--output-mode json` keeps the records: scripts only unless `--full`, with values under `--values`. Values and source may hold credentials.
 Float noise in CFrames, empty blobs against none and same-named siblings that swapped places are not differences; a member without a known default that every instance of a class carries on one side and none on the other is only named at the end.

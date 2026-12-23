@@ -14,7 +14,7 @@ use crate::studio::automation::validate_luau_syntax;
 
 #[derive(Args)]
 pub(crate) struct CheckArgs {
-    /// Script files, folders or scripts' unique names (HonkHandler) to parse (- reads stdin); with no paths, the Luau files git reports as changed in the project, or every Luau file of a project that is not in git
+    /// Script files, folders, scripts' unique names (HonkHandler) or instance paths (ReplicatedStorage.Shared) to parse (- reads stdin); with no paths, the Luau files git reports as changed in the project, or every Luau file of a project that is not in git
     #[arg(value_name = "PATH")]
     files: Vec<PathBuf>,
 }
@@ -51,21 +51,22 @@ pub(crate) fn run(args: CheckArgs, project: Option<&Path>) -> Result<()> {
     Ok(())
 }
 
-/// A path that is no file or folder becomes the file of the one script that
-/// goes by that name in the project (`HonkHandler` for
-/// `src/ServerScriptService/HonkHandler.server.luau`). `-` and a name no
-/// script goes by stay as they are.
+/// Something that is no file or folder here becomes the scripts it names in
+/// the project (`HonkHandler`, `ReplicatedStorage.Shared`). `-` and the path of
+/// a script file stay as they are.
 fn named_scripts(files: Vec<PathBuf>, project: Option<&Path>) -> Result<Vec<PathBuf>> {
-    files
-        .into_iter()
-        .map(|file| {
-            if file == Path::new("-") || file.exists() {
-                return Ok(file);
-            }
-            let named = crate::automation::tools::project_script_by_name(project, &file)?;
-            Ok(named.unwrap_or(file))
-        })
-        .collect()
+    let mut named = Vec::new();
+    for file in files {
+        let name = file.to_str().unwrap_or("-");
+        if name == "-" || is_luau_source(&file) || file.exists() {
+            named.push(file);
+        } else {
+            named.extend(crate::automation::tools::project_scripts_named(
+                project, name,
+            )?);
+        }
+    }
+    Ok(named)
 }
 
 fn is_luau_source(path: &Path) -> bool {

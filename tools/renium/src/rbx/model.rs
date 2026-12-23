@@ -312,6 +312,16 @@ impl RbxPlaceFormat {
         Self::parse(extension)
     }
 
+    /// The format of a file to read, which may also be a model.
+    pub(crate) fn of_file(path: &Path) -> Result<Self> {
+        let extension = path.extension().and_then(|value| value.to_str());
+        match extension.map(str::to_ascii_lowercase).as_deref() {
+            Some("rbxm") => Ok(Self::Binary),
+            Some("rbxmx") => Ok(Self::Xml),
+            _ => Self::from_path(path),
+        }
+    }
+
     pub(crate) fn label(self) -> &'static str {
         match self {
             Self::Binary => "rbxl",

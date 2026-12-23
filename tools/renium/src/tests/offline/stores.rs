@@ -72,7 +72,10 @@ fn find_filters_by_name_class_tag_property_attribute_and_fields() {
     ]);
     assert_eq!(
         run(&["-c", "Script"]),
-        json!([{"c": "Script", "id": "spawner", "n": "Spawner", "path": "Workspace.Spawner"}])
+        json!([
+            {"c": "Script", "id": "spawner", "n": "Spawner", "path": "Workspace.Spawner"},
+            {"c": "LocalScript", "id": "helper", "n": "Helper", "path": "Workspace.Lobby.Helper"},
+        ])
     );
     assert_eq!(run(&["-t", "Interactive"]), json!([door_lookup()]));
     assert_eq!(run(&["-p", "Anchored=true"]), json!([door_lookup()]));
@@ -80,6 +83,55 @@ fn find_filters_by_name_class_tag_property_attribute_and_fields() {
     assert_eq!(run(&["-a", "Reviewed=true"]), json!([door_lookup()]));
     assert_eq!(run(&["-a", "Owner=\"Bob\""]), json!([]));
     assert_eq!(run(&["Nope"]), json!([]));
+    for query in [
+        "Lobby.Door",
+        "\"Door\" is:PVInstance",
+        "D*r and not is:Folder",
+        "is:BasePart !Border",
+        "(Door or Nope) is:Part",
+        "tag:Interactive",
+        "Size.Y>5",
+        "Size=4,8,1",
+        "is:Part Position.Y=4",
+        "Color=#ff8000",
+        "Color=255,128,0",
+        "Material=wood",
+        "Material=Enum.Material.Wood",
+        "Transparency=0.50 CanCollide=true",
+        "Owner=A*",
+        "Owner='Ada'",
+        "@Owner Weight>=2.5",
+    ] {
+        let found = run(&["--where", query]);
+        assert_eq!(found, json!([door_lookup()]), "{query}");
+    }
+    for (query, error) in [
+        ("Bogus=1", "has the property or attribute Bogus"),
+        ("is:Part Materail=Wood", "nearest: Material"),
+        ("Material=Wod", "Material has no item Wod; nearest: Wood"),
+        ("Anchored=maybe", "Anchored cannot be maybe"),
+        (
+            "is:BasePrt",
+            "Roblox has no class BasePrt; nearest: BasePart",
+        ),
+        ("is:Part,is:Folder", "write is:Part or is:Folder"),
+        ("Part", "is:Part finds instances of that class"),
+        ("Locked", "Locked=VALUE"),
+        ("Doorway|Window", "`Doorway or Window`"),
+        ("Size>5", "such as Size.X>5"),
+        ("Size.W=5", "its parts are Size.X, Size.Y, Size.Z"),
+        ("Owner=ada", "1 in another: Workspace.Lobby.Door"),
+        (
+            "Owner=Ada Lovelace",
+            "goes in quotes: Owner=\"Ada Lovelace\"",
+        ),
+        ("Owner=", "Owner= needs a value"),
+        ("(Door", "parenthesis of the query is not closed"),
+    ] {
+        let run = ["f", "Workspace", "--where", query, "-r", &root];
+        let found = fx.text(&run).error.unwrap_or_default();
+        assert!(found.contains(error), "{query}: {found}");
+    }
     assert_eq!(
         run(&["Door", "-F", "id,n"]),
         json!([{"id": "door", "n": "Door"}])
@@ -114,10 +166,28 @@ fn a_find_goes_on_with_what_is_left_out() {
             "is:Part Anchored=true",
         ],
         &["f", "Workspace.Lobby", "--where", "Transparency=0.5"],
+        &[
+            "f",
+            "Workspace",
+            "Lobby",
+            "-c",
+            "Part",
+            "-p",
+            "Anchored=true",
+        ],
+        &["f", "ReplicatedStorage,Workspace", "-p", "Material=Wood"],
+        &["in", "Door", "-F", "lookup"],
+        &["in", "Workspace.Lobby", "Door", "-F", "lookup"],
     ] {
         let run = [found, &["-r", &root]].concat();
-        assert_eq!(fx.both(&run), json!([door_lookup()]), "{found:?}");
+        let door = match found[0] {
+            "in" => door_lookup(),
+            _ => json!([door_lookup()]),
+        };
+        assert_eq!(fx.both(&run), door, "{found:?}");
     }
+    let nowhere = fx.text(&["tr", "Doorway", "-r", &root]).err();
+    assert!(nowhere.starts_with("No service or instance is named Doorway"));
     let empty = fx.text(&["f", "Workspace", "-r", &root]).err();
     assert!(
         empty.starts_with("Say what to find: rbx f Workspace NAME"),

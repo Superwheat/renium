@@ -3,9 +3,7 @@ use serde_json::{Map, Value};
 
 use crate::editor::paths::document_instance_index_by_path_unique;
 use crate::settings::bytecode::SettingsBytecode;
-use crate::settings::instance::{
-    self as instance_api, InstanceSelector, PropertyPredicate, PropertyScope,
-};
+use crate::settings::instance::{self as instance_api, InstanceSelector, PropertyScope};
 
 pub(crate) fn bytecode_selector_specified(
     index: Option<usize>,
@@ -269,19 +267,6 @@ pub(crate) fn parse_property_scope(raw: &str) -> Result<PropertyScope> {
         "attribute" | "attr" => Ok(PropertyScope::Attribute),
         other => bail!("Invalid property scope: {other}"),
     }
-}
-
-pub(crate) fn parse_property_predicates(raw: &[String]) -> Result<Vec<PropertyPredicate>> {
-    raw.iter()
-        .map(|item| {
-            if let Some((name, value)) = item.split_once('=') {
-                let value = crate::rbx::encode::given_value(value, false)?;
-                Ok(PropertyPredicate::equals(name.trim(), value))
-            } else {
-                Ok(PropertyPredicate::exists(item.trim()))
-            }
-        })
-        .collect()
 }
 
 pub(crate) fn parse_property_assignments(

@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
@@ -18,6 +19,7 @@ pub(crate) mod explorer;
 pub(crate) mod missing;
 pub(crate) mod query;
 pub(crate) mod references;
+pub(crate) mod search;
 pub(crate) mod store_index;
 pub(crate) mod tree_text;
 pub(crate) mod value_text;
@@ -29,13 +31,13 @@ use crate::bytecode::edit::{
     bytecode_service_name, collect_settings_subtree_preorder, reject_package_link_instance_mutation,
 };
 use crate::bytecode::explorer::{
-    BytecodeNodeProjection, TextForm, explorer_search_groups, explorer_search_instance_matches,
-    explorer_search_reads, explorer_search_value_names, insert_top_field, parse_requested_fields,
+    BytecodeNodeProjection, TextForm, insert_top_field, parse_requested_fields,
+    text_form_prints_fields,
 };
 use crate::bytecode::query::{
-    BytecodeInstanceTarget, parse_property_predicates, parse_property_scope,
-    resolve_bytecode_instance_index,
+    BytecodeInstanceTarget, parse_property_scope, resolve_bytecode_instance_index,
 };
+use crate::bytecode::search::{Field, FieldScope, Search, StoreInstance, Test};
 use crate::cli::{
     BytecodeApplyPropertyBatchArgs, BytecodeFileArgs, BytecodeGetPropertyArgs,
     BytecodeInstanceSelectorArgs, BytecodeSetPropertyArgs, BytecodeSetSourceArgs,
@@ -74,7 +76,7 @@ use crate::settings::bytecode::{
     stabilize_reference_objects,
 };
 use crate::settings::equivalence::legacy_property_migration;
-use crate::settings::instance::{self as instance_api, InstanceQuery, PropertyScope};
+use crate::settings::instance::{self as instance_api, PropertyScope};
 use crate::settings::tree::{editor_service_root_index, settings_children_by_parent};
 use crate::snapshot::export::{ExportProjectStage, is_store_path};
 use crate::system::files::{
@@ -485,6 +487,15 @@ struct HighLevelBytecodeContext {
 }
 
 impl HighLevelBytecodeContext {
+    fn instance(&self, index: usize) -> StoreInstance<'_> {
+        StoreInstance {
+            document: &self.document,
+            index,
+            paths: (&self.path_segments_by_index, &self.path_ordinals_by_index),
+            folded_names: None,
+        }
+    }
+
     fn fill(&mut self, indices: &[usize]) -> Result<()> {
         fill_rows(&mut self.document, self.rows.as_mut(), indices)
     }
@@ -505,6 +516,13 @@ impl HighLevelBytecodeContext {
             fields,
         }
     }
+}
+
+fn no_project_error(project_root: &Path) -> anyhow::Error {
+    anyhow::anyhow!(
+        "No Renium project in {} or its parents; run the command from the project folder, pass -r DIR, or create one with `rbx init`",
+        project_root.display()
+    )
 }
 
 fn high_level_context(
@@ -539,10 +557,7 @@ fn high_level_context(
         )?;
         (document, None)
     } else if loaded.is_none() {
-        bail!(
-            "No Renium project in {} or its parents; run the command from the project folder, pass -r DIR, or create one with `rbx init`",
-            project_root.display()
-        );
+        return Err(no_project_error(&project_root));
     } else {
         return Err(missing_service_store_error(&settings_file));
     };
@@ -624,58 +639,100 @@ pub(crate) fn stabilize_reference_output(
 struct HighLevelSelection {
     service: String,
     value: Option<String>,
-    /// The value is the dotted path that followed the service in one positional.
-    path_from_service: bool,
 }
 
 fn high_level_service_and_value(
+    project: &ProjectSourceArgs,
     explicit_service: Option<&str>,
     first: Option<&str>,
     second: Option<&str>,
     command: &str,
-    known_service: impl Fn(&str) -> bool,
 ) -> Result<HighLevelSelection> {
-    if let Some(service) = explicit_service.filter(|value| !value.trim().is_empty()) {
-        let value = match (first, second) {
-            (Some(first), Some(second))
-                if !first.trim().is_empty() && !second.trim().is_empty() =>
-            {
-                Some(format!("{} {}", first.trim(), second.trim()))
-            }
-            (Some(first), _) if !first.trim().is_empty() => Some(first.to_string()),
-            (_, Some(second)) if !second.trim().is_empty() => Some(second.to_string()),
-            _ => None,
+    let given = |value: Option<&str>| {
+        let value = value.filter(|value| !value.trim().is_empty());
+        value.map(ToString::to_string)
+    };
+    if let Some(service) = given(explicit_service) {
+        let value = match (given(first), given(second)) {
+            (Some(first), Some(second)) => Some(format!("{} {}", first.trim(), second.trim())),
+            (first, second) => first.or(second),
         };
-        return Ok(HighLevelSelection {
-            service: service.to_string(),
-            value,
-            path_from_service: false,
-        });
+        return Ok(HighLevelSelection { service, value });
     }
 
-    let service = first
-        .filter(|value| !value.trim().is_empty())
+    let first = given(first)
         .with_context(|| format!("Provide a service: {command} <SERVICE> [TARGET_OR_QUERY]"))?;
-    let value = second
-        .filter(|value| !value.trim().is_empty())
-        .map(ToString::to_string);
+    let known = |name: &str| project_knows_service(&project.project_root, &project.src_root, name);
+    let second = given(second);
+    if known(&first) {
+        return Ok(HighLevelSelection {
+            service: first,
+            value: second,
+        });
+    }
+    let target = match second {
+        Some(second) => format!("{first}.{second}"),
+        None => first,
+    };
     // The whole dotted string stays the target: the service becomes the
     // root segment, so a child that carries the service's own name still
     // resolves as a child.
-    if value.is_none()
-        && let Some((split_service, _)) = split_leading_service(service, known_service)
-    {
+    if let Some((service, _)) = split_leading_service(&target, known) {
         return Ok(HighLevelSelection {
-            service: split_service,
-            value: Some(service.to_string()),
-            path_from_service: true,
+            service,
+            value: Some(target),
         });
     }
+    let (service, path) = instance_in_any_service(project, &target)?;
+    eprintln!("{target} is {path}");
     Ok(HighLevelSelection {
-        service: service.to_string(),
-        value,
-        path_from_service: false,
+        service,
+        value: Some(path),
     })
+}
+
+/// The service and the path of the one instance a name or the end of a path
+/// (`Models.Zombies`) means where no service is given; of several the one
+/// nearest its service, when no other is as near.
+fn instance_in_any_service(project: &ProjectSourceArgs, target: &str) -> Result<(String, String)> {
+    let (names, ordinals) = split_inline_ordinals(high_level_split_path(target));
+    let mut found = Vec::new();
+    for service in saved_services(project)? {
+        let ctx = high_level_context(&project.project_root, &project.src_root, &service)?;
+        let paths = ctx
+            .path_segments_by_index
+            .iter()
+            .zip(&ctx.path_ordinals_by_index);
+        for (path, numbers) in paths {
+            let (Some(path), Some(numbers)) = (path, numbers) else {
+                continue;
+            };
+            if path.ends_with(&names) && (ordinals.is_empty() || numbers.ends_with(&ordinals)) {
+                let text = explorer::compact_path_string(path, Some(numbers));
+                let text = text.unwrap_or_else(|| json!(path).to_string());
+                found.push((path.len(), service.clone(), text));
+            }
+        }
+    }
+    found.sort_by_key(|(depth, ..)| *depth);
+    match found.as_slice() {
+        [] => bail!(
+            "No service or instance is named {target}; `rbx f {target}` finds names that hold it"
+        ),
+        [(_, service, path)] => Ok((service.clone(), path.clone())),
+        [(depth, service, path), (next, ..), ..] if depth < next => {
+            Ok((service.clone(), path.clone()))
+        }
+        _ => {
+            let paths = found.iter().take(5).map(|(.., path)| path.as_str());
+            bail!(
+                "{} instances are named {target}, give one by its path: {}{}",
+                found.len(),
+                paths.collect::<Vec<_>>().join(", "),
+                if found.len() > 5 { ", ..." } else { "" }
+            )
+        }
+    }
 }
 
 /// `StarterGui.Main.HUD.Timer` given as the only positional names the service
@@ -1618,186 +1675,235 @@ fn high_level_response(ctx: HighLevelBytecodeContext, mode: OutputMode) -> Map<S
     response
 }
 
+/// What `rbx f` was asked: the search with every condition, and what it
+/// prints or counts of a match.
+struct Find {
+    search: Search,
+    count_by: Option<Field>,
+    /// The properties and attributes named by `--fields`.
+    shown: Vec<Field>,
+    /// The subtree searched, as a path.
+    scope: Option<String>,
+    /// The word after the service, and the search without it: beside other
+    /// conditions a word that is a path is where to search.
+    word: Option<(String, Search)>,
+    all_services: bool,
+}
+
 pub(super) fn find_command(mut args: FindArgs) -> Result<()> {
     let known = |name: &str| {
         project_knows_service(&args.project.project_root, &args.project.src_root, name)
     };
     let place = |word: &str| {
         split_leading_service(word, known)
-            .or_else(|| known(word).then(|| (word.to_string(), String::new())))
+            .map(|(service, _)| (service, Some(word.to_string())))
+            .or_else(|| known(word).then(|| (word.to_string(), None)))
     };
-    let first = args.query_or_service.as_deref();
-    if args.service.is_empty() && first.is_none_or(|word| word != "*" && place(word).is_none()) {
-        if let Some((service, below)) = args.path.as_deref().and_then(place) {
-            args.service = vec![service];
-            args.path = Some(below).filter(|below| !below.is_empty());
-        } else if args.query.is_none() {
-            args.query = args.query_or_service.take();
-        }
-    }
-    if let Some(query) = args.matching.take() {
-        let text = args.query.take();
-        if args.path.is_some() {
-            args.query = Some(format!("{} {query}", text.unwrap_or_default()));
-        } else {
-            (args.path, args.query) = (text, Some(query));
-        }
-    }
-    let scoped = args.query.is_some() && args.path.is_none() && args.service.is_empty();
-    let first = args.query_or_service.as_deref().filter(|_| scoped);
-    if let Some((service, below)) = first.and_then(|word| split_leading_service(word, known)) {
-        args.service = vec![service];
-        args.path = Some(below);
-        args.query_or_service = None;
-    }
-    let source = |field: &str| field.eq_ignore_ascii_case("Source");
-    if let Some((field, text)) = args.contains.as_deref().and_then(|s| s.split_once('='))
-        && source(field)
-    {
-        bail!("Search script source with `rbx sg -i {text:?}`");
-    }
-    if args.count_by.as_deref().is_some_and(source) {
-        bail!("Count script matches with `rbx sg -c TEXT`");
-    }
     let mut services = std::mem::take(&mut args.service);
-    args.all_services |= services == ["*"]
-        || args.query_or_service.as_deref() == Some("*")
-        || (services.is_empty() && args.query_or_service.is_none());
-    if args.all_services {
-        let (root, src) =
-            configured_project_layout(&args.project.project_root, &args.project.src_root)?;
-        if args.query_or_service.as_deref() == Some("*") {
-            args.query_or_service = args.query.take();
+    let mut scope = args.path.take().filter(|path| !path.trim().is_empty());
+    let mut words = Vec::new();
+    match args.query_or_service.take() {
+        Some(first) if services.is_empty() => {
+            if first == "*" {
+                services.push(first);
+            } else if let Some((service, below)) = place(&first) {
+                services.push(service);
+                scope = scope.or(below);
+            } else if first.contains(',') && first.split(',').all(|name| known(name.trim())) {
+                services.extend(first.split(',').map(str::to_string));
+            } else {
+                words.push(first);
+            }
         }
-        services = crate::project::storage::service_directories(&absolutize_under(&root, &src))?
-            .iter()
-            .filter(|dir| service_settings_path(dir).is_file())
-            .map(|dir| {
-                let name = dir.file_name().and_then(|name| name.to_str());
-                name.map(str::to_owned).context("Invalid service name")
-            })
-            .collect::<Result<_>>()?;
+        first => words.extend(first),
     }
-    args.all_services |= services.len() > 1;
+    words.extend(args.query.take());
+    if services.is_empty()
+        && let Some((service, below)) = scope.as_deref().and_then(place)
+    {
+        services.push(service);
+        scope = below;
+    }
+    let mut text = Some(words.join(" ")).filter(|text| !text.trim().is_empty());
+    if args.matching.is_some() && scope.is_none() {
+        scope = text.take();
+    }
+    args.all_services |= services == ["*"] || services.is_empty();
+    if args.all_services {
+        services = saved_services(&args.project)?;
+    }
+    let all_services = args.all_services || services.len() > 1;
+
+    let given = |value: &Option<String>| value.clone().filter(|value| !value.is_empty());
+    let conditions = || -> Result<Vec<Test>> {
+        let mut tests = Vec::new();
+        if let Some(query) = &args.matching {
+            tests.push(where_test(query)?);
+        }
+        tests.extend(
+            given(&args.name)
+                .map(|name| Test::named(&name))
+                .transpose()?,
+        );
+        tests.extend(given(&args.class_name).map(|class| Test::kind(&class)));
+        tests.extend(given(&args.tag).map(|tag| Test::tagged(&tag)));
+        for property in &args.properties {
+            tests.push(Test::compared(property, FieldScope::Property)?);
+        }
+        for attribute in &args.attributes {
+            tests.push(Test::compared(attribute, FieldScope::Attribute)?);
+        }
+        tests.extend(
+            (args.contains.as_deref())
+                .map(Test::containing)
+                .transpose()?,
+        );
+        Ok(tests)
+    };
+    let count_by = (args.count_by.as_deref())
+        .map(|field| Field::new(field, FieldScope::Any))
+        .transpose()?;
+    let mut tests = conditions()?;
+    let filtered = !tests.is_empty() || count_by.is_some();
+    if text.is_none() && !filtered && scope.is_none() && args.parent_settings_id.is_none() {
+        let service = services.first().map_or("SERVICE", String::as_str);
+        bail!(
+            "Say what to find: rbx f {service} NAME or rbx f {service} -c CLASS; rbx tr {service} shows its tree"
+        );
+    }
+    tests.extend(text.as_deref().map(Test::query).transpose()?.flatten());
+    let word = match text {
+        Some(text) if filtered && scope.is_none() && !all_services => {
+            Some((text, Search::new(conditions()?)))
+        }
+        _ => None,
+    };
+    let mut find = Find {
+        search: Search::new(tests),
+        count_by,
+        shown: shown_fields(&args.fields)?,
+        scope,
+        word,
+        all_services,
+    };
     let mut counts = BTreeMap::new();
     let mut rows = Vec::new();
-    if !args.all_services {
-        let service = services.first().map(|name| name.trim());
-        find_service(&args, service, &mut counts, &mut rows)?;
-    }
-    for service in services.iter().filter(|_| args.all_services) {
-        if !args.all && args.limit > 0 && rows.len() >= args.limit {
+    for service in &services {
+        if all_services && !args.all && args.limit > 0 && rows.len() >= args.limit {
             break;
         }
-        find_service(&args, Some(service.trim()), &mut counts, &mut rows)?;
+        find_service(&args, &mut find, service.trim(), &mut counts, &mut rows)?;
     }
-    if args.count_by.is_some() {
+    if all_services && (args.all || args.limit == 0 || rows.len() < args.limit) {
+        find.search.check(!rows.is_empty() || !counts.is_empty())?;
+    }
+    if let Some(field) = &find.count_by {
+        if let Some(missing) = field.missing().filter(|_| counts.is_empty()) {
+            bail!("{missing}");
+        }
         print_json_output(&json!(counts), args.pretty)?;
-    } else if args.all_services {
+    } else if all_services {
         print_json_output(&Value::Array(rows), args.pretty)?;
     }
+    note_missing_fields(&find.shown);
     Ok(())
 }
 
-fn find_value(document: &SettingsBytecode, index: usize, field: &str) -> Option<String> {
-    let instance = &document.instances[index];
-    let value = if let Some(name) = field.strip_prefix('@') {
-        instance
-            .attributes
-            .get(name)
-            .or_else(|| {
-                instance
-                    .attributes
-                    .iter()
-                    .find(|(key, _)| key.eq_ignore_ascii_case(name))
-                    .map(|(_, v)| v)
-            })?
-            .clone()
-    } else if let Some(metadata) = ["Name", "ClassName", "Parent"]
+/// The services the project has a store of.
+fn saved_services(project: &ProjectSourceArgs) -> Result<Vec<String>> {
+    let (root, src) = configured_project_layout(&project.project_root, &project.src_root)?;
+    let services = crate::project::storage::service_directories(&absolutize_under(&root, &src))?
+        .iter()
+        .filter(|dir| service_settings_path(dir).is_file())
+        .map(|dir| {
+            let name = dir.file_name().and_then(|name| name.to_str());
+            name.map(str::to_owned).context("Invalid service name")
+        })
+        .collect::<Result<Vec<_>>>()?;
+    if services.is_empty() && config::try_load_project(None, Some(&root))?.is_none() {
+        return Err(no_project_error(&root));
+    }
+    Ok(services)
+}
+
+/// The properties and attributes `--fields` names, each to find out whether
+/// an instance shown has it.
+fn shown_fields(fields: &[String]) -> Result<Vec<Field>> {
+    explorer::value_fields(&fields.join(","))
         .into_iter()
-        .find(|key| key.eq_ignore_ascii_case(field))
-    {
-        instance_api::get_instance_property(document, index, metadata, PropertyScope::Metadata)?
-    } else {
-        let canonical =
-            canonical_stored_property_name(document, index, field, PropertyScope::Property).ok()?;
-        instance
-            .properties
-            .get(canonical.as_deref().unwrap_or(field))
-            .cloned()
-            .or_else(|| reflected_property_default(&instance.class_name, field).map(|(_, v)| v))?
-    };
-    Some(match value {
-        Value::String(text) => text,
-        _ => value.to_string(),
+        .map(|(name, attribute)| {
+            let scope = match attribute {
+                Some(true) => FieldScope::Attribute,
+                Some(false) => FieldScope::Property,
+                None => FieldScope::Any,
+            };
+            Field::new(&name, scope)
+        })
+        .collect()
+}
+
+/// Reads of the shown instances at `indices` which of `fields` they have.
+fn read_shown_fields(ctx: &HighLevelBytecodeContext, fields: &[Field], indices: &[usize]) {
+    for field in fields {
+        let mut shown = indices.iter();
+        shown.any(|index| field.value(&ctx.instance(*index)).is_some());
+    }
+}
+
+fn note_missing_fields(fields: &[Field]) {
+    for missing in fields.iter().filter_map(Field::missing) {
+        eprintln!("{missing}");
+    }
+}
+
+/// The instances at `indices` that `search` matches, in rising order, each
+/// given to `found` while it holds the values the search and `counted` read;
+/// `found` ends the search with false.
+fn search_rows(
+    document: &mut SettingsBytecode,
+    rows: Option<&RowReader>,
+    paths: search::PathParts<'_>,
+    indices: &[usize],
+    (search, counted): (&Search, Option<&Field>),
+    mut found: impl FnMut(&StoreInstance<'_>) -> bool,
+) -> Result<()> {
+    let names = search.reads(document, counted);
+    let reads = names
+        .as_ref()
+        .map(|names| |name: &str| names.contains(&name.to_ascii_lowercase()));
+    visit_rows(document, rows, indices, reads, |document, index| {
+        let instance = StoreInstance {
+            document,
+            index,
+            paths,
+            folded_names: None,
+        };
+        !search.matches(&instance) || found(&instance)
     })
 }
 
 fn find_service(
     args: &FindArgs,
-    service: Option<&str>,
+    find: &mut Find,
+    service: &str,
     counts: &mut BTreeMap<String, usize>,
     rows: &mut Vec<Value>,
 ) -> Result<()> {
-    let contains = args
-        .contains
-        .as_deref()
-        .map(|s| {
-            s.split_once('=')
-                .context("Use `rbx f --contains Text=Shop`")
-        })
-        .transpose()?
-        .map(|(field, text)| (field, text.to_lowercase()));
-    let value_fields = [contains.as_ref().map(|v| v.0), args.count_by.as_deref()];
-
-    let selection = high_level_service_and_value(
-        service,
-        args.query_or_service.as_deref(),
-        args.query.as_deref(),
-        "find",
-        |name| project_knows_service(&args.project.project_root, &args.project.src_root, name),
-    )?;
-    let service = selection.service;
-    let (query_text, path_from_service) = if selection.path_from_service {
-        (None, selection.value)
-    } else {
-        (selection.value, None)
-    };
-    let mut ctx = high_level_context(&args.project.project_root, &args.project.src_root, &service)?;
+    let mut ctx = high_level_context(&args.project.project_root, &args.project.src_root, service)?;
     let mode = OutputMode::parse(&args.output)?;
     let requested = args.fields.join(",");
-    let fields = parse_requested_fields(Some(&requested));
-    let properties = parse_property_predicates(&args.properties)?;
-    let attributes = parse_property_predicates(&args.attributes)?;
-    let scope_path = args
-        .path
-        .as_deref()
-        .filter(|value| !value.trim().is_empty())
-        .or(path_from_service.as_deref());
-    let has_structured_filters = value_fields.iter().any(Option::is_some)
-        || args.name.as_deref().is_some_and(|value| !value.is_empty())
-        || args
-            .class_name
-            .as_deref()
-            .is_some_and(|value| !value.is_empty())
-        || args
-            .parent_settings_id
-            .as_deref()
-            .is_some_and(|value| !value.is_empty())
-        || scope_path.is_some()
-        || args.tag.as_deref().is_some_and(|value| !value.is_empty())
-        || !properties.is_empty()
-        || !attributes.is_empty();
-    let groups = query_text
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(explorer_search_groups)
-        .unwrap_or_default();
-    if groups.is_empty() && !has_structured_filters {
-        bail!(
-            "Say what to find: rbx f {service} NAME or rbx f {service} -c CLASS; rbx tr {service} shows its tree"
-        );
+    // A record of values alone does not say whose they are.
+    let fields = match text_form_prints_fields(&requested, TextForm::Paths) {
+        true => parse_requested_fields(Some(&format!("lookup,{requested}"))),
+        false => parse_requested_fields(Some(&requested)),
+    };
+    if let Some((word, without_it)) = find.word.take() {
+        let (segments, _) = split_inline_ordinals(high_level_path_segments(&word, service)?);
+        if !high_level_match_path_candidates(&ctx, &segments).is_empty() {
+            eprintln!("searched in {}", segments.join("."));
+            find.scope = Some(word);
+            find.search = without_it;
+        }
     }
 
     let scope_parent = args
@@ -1805,11 +1911,11 @@ fn find_service(
         .as_deref()
         .map(str::trim)
         .filter(|value| !value.is_empty());
-    if scope_path.is_some() && scope_parent.is_some() {
+    if find.scope.is_some() && scope_parent.is_some() {
         bail!("Scope the search with --path or -I, not both");
     }
-    let scope = match scope_path {
-        Some(path) => {
+    let root = match (find.scope.as_deref(), scope_parent) {
+        (Some(path), _) => {
             let target = HighLevelTarget {
                 index: None,
                 settings_id: None,
@@ -1820,99 +1926,70 @@ fn find_service(
                 positional: None,
             };
             let resolved = match high_level_target_resolution(&ctx, target) {
-                Err(_) if args.all_services => return Ok(()),
+                Err(_) if find.all_services => return Ok(()),
                 resolved => resolved?,
             };
             match resolved {
-                HighLevelTargetResolution::Found(root_index) => Some(high_level_visible_tree(
-                    &ctx.children_by_parent,
-                    root_index,
-                    usize::MAX,
-                    usize::MAX,
-                    |_| true,
-                )),
+                HighLevelTargetResolution::Found(root) => Some(root),
                 HighLevelTargetResolution::Ambiguous(indices) => {
                     return high_level_print_ambiguity(&mut ctx, mode, &indices, args.pretty);
                 }
             }
         }
-        None => scope_parent
-            .map(|raw| {
-                query::resolve_document_id_or_target(&ctx.document, raw).map(|root_index| {
-                    high_level_visible_tree(
-                        &ctx.children_by_parent,
-                        root_index,
-                        usize::MAX,
-                        usize::MAX,
-                        |_| true,
-                    )
-                })
-            })
-            .transpose()?,
+        (None, Some(raw)) => Some(query::resolve_document_id_or_target(&ctx.document, raw)?),
+        (None, None) => None,
     };
-
-    let structured = has_structured_filters.then_some(InstanceQuery {
-        name: args.name.clone(),
-        class_name: args.class_name.clone(),
-        parent_settings_id: None,
-        tag: args.tag.clone(),
-        properties,
-        attributes,
+    let scope = root.map(|root| {
+        high_level_visible_tree(
+            &ctx.children_by_parent,
+            root,
+            usize::MAX,
+            usize::MAX,
+            |_| true,
+        )
     });
-    let filtered = structured.iter().flat_map(InstanceQuery::value_names);
-    let shown = value_fields.iter().flatten();
-    let named = filtered.chain(shown.map(|field| field.trim_start_matches('@')));
-    let compared = explorer_search_value_names(&groups, named);
-    let reads = |name: &str| explorer_search_reads(&compared, name);
     let scoped = (0..ctx.document.instances.len())
         .filter(|index| scope.as_ref().is_none_or(|scope| scope.contains(index)))
         .collect::<Vec<_>>();
     let limit = if args.all { 0 } else { args.limit };
     let mut match_indices = Vec::new();
-    visit_rows(
+    let mut counted = false;
+    search_rows(
         &mut ctx.document,
         ctx.rows.as_ref(),
+        (&ctx.path_segments_by_index, &ctx.path_ordinals_by_index),
         &scoped,
-        (!compared.is_empty()).then_some(reads),
-        |document, index| {
-            if structured.as_ref().is_some_and(|query| {
-                !instance_api::matches_query(document, &document.instances[index], query)
-            }) || !groups.is_empty()
-                && !explorer_search_instance_matches(
-                    document,
-                    &ctx.path_segments_by_index,
-                    index,
-                    &groups,
-                )
-            {
-                return true;
-            }
-            if let Some((field, text)) = &contains
-                && !find_value(document, index, field)
-                    .is_some_and(|v| v.to_lowercase().contains(text))
-            {
-                return true;
-            }
-            if let Some(field) = &args.count_by {
-                if let Some(value) = find_value(document, index, field) {
-                    *counts.entry(value).or_default() += 1;
+        (&find.search, find.count_by.as_ref()),
+        |instance| {
+            if let Some(field) = &find.count_by {
+                counted = true;
+                if let Some(value) = field.value(instance) {
+                    let text = match &*value {
+                        Value::String(text) => text.clone(),
+                        value => value_text::value_text(value, value_text::Place::Line),
+                    };
+                    *counts.entry(text).or_default() += 1;
                 }
                 return true;
             }
-            match_indices.push(index);
+            match_indices.push(instance.index);
             limit == 0 || rows.len() + match_indices.len() < limit
         },
     )?;
+    if !find.all_services && (limit == 0 || match_indices.len() < limit) {
+        find.search.check(counted || !match_indices.is_empty())?;
+    }
 
-    if args.count_by.is_some() || (args.all_services && match_indices.is_empty()) {
+    if find.count_by.is_some() || (find.all_services && match_indices.is_empty()) {
         return Ok(());
     }
     // The text lines show a match's path and class alone.
     if requested != FIND_DEFAULT_FIELDS {
         ctx.fill(&match_indices)?;
+        read_shown_fields(&ctx, &find.shown, &match_indices);
     }
     let projection = ctx.projection(mode, fields.as_ref());
-    if !args.all_services
+    if !find.all_services
         && let Some(row_fields) = tree_text::row_fields(
             &projection,
             &requested,
@@ -1939,7 +2016,7 @@ fn find_service(
         .map(|index| projection.node(index, false))
         .collect::<Vec<_>>();
 
-    if args.all_services {
+    if find.all_services {
         rows.extend(matches);
         return Ok(());
     }
@@ -1956,13 +2033,12 @@ pub(super) fn tree_command(args: TreeArgs) -> Result<()> {
     let HighLevelSelection {
         service,
         value: positional,
-        ..
     } = high_level_service_and_value(
+        &args.project,
         args.target.service.as_deref(),
         args.target.service_or_target.as_deref(),
         args.target.target.as_deref(),
         "tree",
-        |name| project_knows_service(&args.project.project_root, &args.project.src_root, name),
     )?;
     let mut ctx = high_level_context(&args.project.project_root, &args.project.src_root, &service)?;
     let mode = OutputMode::parse(&args.output)?;
@@ -1991,6 +2067,9 @@ pub(super) fn tree_command(args: TreeArgs) -> Result<()> {
     // The text tree shows names, classes and children alone.
     if requested != TREE_DEFAULT_FIELDS {
         ctx.fill(&node_indices)?;
+        let shown = shown_fields(&args.fields)?;
+        read_shown_fields(&ctx, &shown, &node_indices);
+        note_missing_fields(&shown);
     }
     let projection = ctx.projection(mode, fields.as_ref());
     if let Some(row_fields) = tree_text::row_fields(
@@ -2091,13 +2170,12 @@ pub(crate) fn inspect_command(args: InspectArgs) -> Result<()> {
     let HighLevelSelection {
         service,
         value: positional,
-        ..
     } = high_level_service_and_value(
+        &args.project,
         args.target.service.as_deref(),
         args.target.service_or_target.as_deref(),
         args.target.target.as_deref(),
         "inspect",
-        |name| project_knows_service(&args.project.project_root, &args.project.src_root, name),
     )?;
     let mut ctx = high_level_context(&args.project.project_root, &args.project.src_root, &service)?;
     let mode = OutputMode::parse(&args.output)?;
@@ -2135,6 +2213,9 @@ pub(crate) fn inspect_command(args: InspectArgs) -> Result<()> {
         }
     }
     ctx.fill(&inspected)?;
+    let shown = shown_fields(&args.fields)?;
+    read_shown_fields(&ctx, &shown, &inspected);
+    note_missing_fields(&shown);
     let projection = ctx.projection(mode, fields.as_ref());
     if let Some(text) = tree_text::inspect_text(&projection, &requested, &inspected) {
         println!("{text}");
@@ -2312,13 +2393,20 @@ fn stored_property_value(
             return Ok(json!(source));
         }
     }
-    let canonical_property = canonical_stored_property_name(document, index, property, scope)?;
-    let value =
-        instance_api::get_instance_property(document, index, property, scope).or_else(|| {
-            canonical_property.as_deref().and_then(|property| {
-                instance_api::get_instance_property(document, index, property, scope)
-            })
-        });
+    let instance = &document.instances[index];
+    let metadata = || instance_api::metadata_value(document, instance, property);
+    let attribute = || search::entry(&instance.attributes, property).cloned();
+    let of_class = search::ClassProperty::of(&instance.class_name, property);
+    let held = |name: &str| search::entry(&instance.properties, name).map(Cow::Borrowed);
+    let value = match scope {
+        PropertyScope::Metadata => metadata(),
+        PropertyScope::Attribute => attribute(),
+        PropertyScope::Property => of_class.read(held).map(Cow::into_owned),
+        PropertyScope::Auto => metadata()
+            .or_else(|| of_class.held(held).map(Cow::into_owned))
+            .or_else(attribute)
+            .or_else(|| of_class.read(held).map(Cow::into_owned)),
+    };
     if let Some(value) = value {
         let mut record = Map::from_iter([("value".to_string(), value)]);
         stabilize_reference_output(
@@ -2329,12 +2417,6 @@ fn stored_property_value(
             &mut record,
         );
         return record.remove("value").context("Property output is missing");
-    }
-    if matches!(scope, PropertyScope::Auto | PropertyScope::Property)
-        && let Some((_, value)) =
-            reflected_property_default(&document.instances[index].class_name, property)
-    {
-        return Ok(value);
     }
     bail!(
         "{}",
@@ -3374,8 +3456,12 @@ fn names_property(instance: &SettingsBytecodeInstance, name: &str, scope: Proper
     }
 }
 
+fn where_test(query: &str) -> Result<Test> {
+    Test::query(query)?.with_context(|| format!("--where needs a query: {}", search::FORMS))
+}
+
 /// The store indices under `scope_index` (every instance when the scope is
-/// the service root) that match a bulk-read query. A store read by its rows
+/// the service root) that match a `--where` query. A store read by its rows
 /// gives each instance the values the query compares while it is matched
 /// (`visit_rows`), and `document` holds after what it held before. A query
 /// that nothing matches is refused.
@@ -3386,11 +3472,8 @@ pub(crate) fn where_matches(
     scope_index: usize,
     query: &str,
 ) -> Result<Vec<usize>> {
-    let groups = explorer_search_groups(query);
-    if groups.is_empty() {
-        bail!("--where needs a query: words match names, is:Class, tag:Name, Prop=value, Prop>0.5");
-    }
-    let (segments, _) = build_editor_instance_path_parts(document, service);
+    let search = Search::new(vec![where_test(query)?]);
+    let (segments, ordinals) = build_editor_instance_path_parts(document, service);
     let whole_service = editor_service_root_index(document, service) == Some(scope_index);
     let under_scope = |index: usize| {
         let mut cursor = document.instances[index].parent_index;
@@ -3405,21 +3488,19 @@ pub(crate) fn where_matches(
     let scoped = (0..document.instances.len())
         .filter(|&index| index != scope_index && (whole_service || under_scope(index)))
         .collect::<Vec<_>>();
-    let compared = explorer_search_value_names(&groups, []);
-    let reads = |name: &str| explorer_search_reads(&compared, name);
     let mut matched = Vec::new();
-    visit_rows(
+    search_rows(
         document,
         rows.as_ref(),
+        (&segments, &ordinals),
         &scoped,
-        (!compared.is_empty()).then_some(reads),
-        |document, index| {
-            if explorer_search_instance_matches(document, &segments, index, &groups) {
-                matched.push(index);
-            }
+        (&search, None),
+        |instance| {
+            matched.push(instance.index);
             true
         },
     )?;
+    search.check(!matched.is_empty())?;
     if matched.is_empty() {
         let scope = segments[scope_index].as_ref().map(|names| names.join("."));
         bail!(
@@ -5649,6 +5730,9 @@ pub(super) fn missing_service_store_error(settings_file: &Path) -> anyhow::Error
     let service =
         crate::project::storage::store_service_name(settings_file).filter(|name| !name.is_empty());
     match service {
+        Some(name) if !crate::rbx::model::is_service_class(&name) => anyhow::anyhow!(
+            "The project has no service {name}; `rbx f {name}` finds an instance by that name"
+        ),
         Some(service) => anyhow::anyhow!(
             "No synced Renium store for service '{service}' at {}.\n       \
              Check the service name, pull from Studio, or create it by adding an instance:\n         \

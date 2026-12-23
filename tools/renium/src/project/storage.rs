@@ -287,12 +287,8 @@ pub(crate) fn settings_path(service_dir: &Path) -> Option<PathBuf> {
             return Some(store.clone());
         }
     }
-    let service = service_dir.file_name()?;
-    Some(
-        instances_root(service_dir.parent()?)?
-            .join(service)
-            .with_extension("renium"),
-    )
+    let service = service_dir.file_name()?.to_str()?;
+    Some(instances_root(service_dir.parent()?)?.join(format!("{service}.renium")))
 }
 
 /// The folder of the script files of the store at `settings`, with the project

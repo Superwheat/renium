@@ -3,9 +3,6 @@ use std::collections::HashSet;
 
 use serde_json::{Map, Value, json};
 
-use crate::bytecode::explorer::stored_property;
-use crate::bytecode::reflected_property_default;
-use crate::bytecode::value_text::is_stored_value;
 use crate::settings::bytecode::{
     SETTINGS_REFERENCE_SELECTOR_KEYS, SettingsBytecode, SettingsBytecodeInstance,
     settings_reference_index,
@@ -26,21 +23,6 @@ pub(crate) enum InstanceSelector<'a> {
     Name(&'a str),
     ClassName(&'a str),
     NameAndClassName(&'a str, &'a str),
-}
-
-#[derive(Default)]
-pub(crate) struct InstanceQuery {
-    pub(crate) name: Option<String>,
-    pub(crate) class_name: Option<String>,
-    pub(crate) parent_settings_id: Option<String>,
-    pub(crate) tag: Option<String>,
-    pub(crate) properties: Vec<PropertyPredicate>,
-    pub(crate) attributes: Vec<PropertyPredicate>,
-}
-
-pub(crate) struct PropertyPredicate {
-    pub(crate) name: String,
-    pub(crate) value: Option<Value>,
 }
 
 pub(crate) struct AddInstanceSpec {
@@ -73,31 +55,6 @@ impl AddInstanceSpec {
 pub(crate) struct AddedInstance {
     pub(crate) index: usize,
     pub(crate) settings_id: String,
-}
-
-impl InstanceQuery {
-    /// The names of the stored values matching an instance reads.
-    pub(crate) fn value_names(&self) -> impl Iterator<Item = &str> {
-        let predicates = self.properties.iter().chain(&self.attributes);
-        let tags = self.tag.iter().map(|_| "Tags");
-        tags.chain(predicates.map(|predicate| predicate.name.as_str()))
-    }
-}
-
-impl PropertyPredicate {
-    pub(crate) fn exists(name: impl Into<String>) -> Self {
-        Self {
-            name: name.into(),
-            value: None,
-        }
-    }
-
-    pub(crate) fn equals(name: impl Into<String>, value: Value) -> Self {
-        Self {
-            name: name.into(),
-            value: Some(value),
-        }
-    }
 }
 
 pub(crate) fn add_instance(
@@ -475,23 +432,6 @@ fn unique_position(
     Ok(found)
 }
 
-pub(crate) fn get_instance_property(
-    document: &SettingsBytecode,
-    index: usize,
-    property_name: &str,
-    scope: PropertyScope,
-) -> Option<Value> {
-    let instance = document.instances.get(index)?;
-    match scope {
-        PropertyScope::Metadata => metadata_value(document, instance, property_name),
-        PropertyScope::Property => instance.properties.get(property_name).cloned(),
-        PropertyScope::Attribute => instance.attributes.get(property_name).cloned(),
-        PropertyScope::Auto => metadata_value(document, instance, property_name)
-            .or_else(|| instance.properties.get(property_name).cloned())
-            .or_else(|| instance.attributes.get(property_name).cloned()),
-    }
-}
-
 pub(crate) fn set_instance_property(
     document: &mut SettingsBytecode,
     index: usize,
@@ -561,59 +501,7 @@ pub(crate) fn set_instance_property(
     }
 }
 
-pub(crate) fn matches_query(
-    document: &SettingsBytecode,
-    instance: &SettingsBytecodeInstance,
-    query: &InstanceQuery,
-) -> bool {
-    if query
-        .name
-        .as_deref()
-        .is_some_and(|name| instance.name != name)
-    {
-        return false;
-    }
-    if query
-        .class_name
-        .as_deref()
-        .is_some_and(|class_name| instance.class_name != class_name)
-    {
-        return false;
-    }
-    if query
-        .parent_settings_id
-        .as_deref()
-        .is_some_and(|parent| parent_settings_id(document, instance) != Some(parent))
-    {
-        return false;
-    }
-    if query
-        .tag
-        .as_deref()
-        .is_some_and(|tag| !has_tag(instance, tag))
-    {
-        return false;
-    }
-    query.properties.iter().all(|predicate| {
-        let stored = stored_property(instance, &predicate.name);
-        let default = || {
-            let default = reflected_property_default(&instance.class_name, &predicate.name)?;
-            Some(default.1)
-        };
-        match &predicate.value {
-            Some(expected) => (stored.cloned().or_else(default))
-                .is_some_and(|actual| is_stored_value(&actual, expected)),
-            None => stored.is_some(),
-        }
-    }) && query.attributes.iter().all(|predicate| {
-        let stored = instance.attributes.get(&predicate.name);
-        stored.is_some_and(|actual| {
-            (predicate.value.as_ref()).is_none_or(|expected| is_stored_value(actual, expected))
-        })
-    })
-}
-
-fn metadata_value(
+pub(crate) fn metadata_value(
     document: &SettingsBytecode,
     instance: &SettingsBytecodeInstance,
     property_name: &str,
@@ -717,14 +605,6 @@ fn parent_settings_id<'a>(
         .parent_index
         .and_then(|index| document.instances.get(index))
         .map(|parent| parent.settings_id.as_str())
-}
-
-fn has_tag(instance: &SettingsBytecodeInstance, tag: &str) -> bool {
-    instance
-        .properties
-        .get("Tags")
-        .and_then(Value::as_array)
-        .is_some_and(|tags| tags.iter().any(|value| value.as_str() == Some(tag)))
 }
 
 fn next_editor_settings_id(document: &SettingsBytecode) -> String {
