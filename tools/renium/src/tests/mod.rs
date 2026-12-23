@@ -216,7 +216,7 @@ fn binary_roundtrip_keeps_parent_sensitive_instance_classes() {
 }
 
 #[test]
-fn cloning_a_script_refuses_to_overwrite_an_untracked_destination() {
+fn cloning_a_script_keeps_a_file_of_the_copys_name() {
     let root = temp_dir("clone-source-collision");
     let dir = root.join("src/Workspace");
     fs::create_dir_all(&dir).unwrap();
@@ -230,16 +230,14 @@ fn cloning_a_script_refuses_to_overwrite_an_untracked_destination() {
     fs::write(dir.join("Script.luau"), "return 1").unwrap();
     let destination = dir.join("Script Copy.luau");
     fs::write(&destination, "return 2").unwrap();
-    let before = fs::read(&store).unwrap();
-    let result = clone_stored_instance(&store, "Workspace", "script", "root", None);
-    assert!(result.unwrap_err().to_string().contains("already exists"));
-    assert_eq!(fs::read(&store).unwrap(), before);
+    let copy = clone_stored_instance(&store, "Workspace", "script", "root", None).unwrap();
+    assert_eq!(copy["name"], "Script Copy 2");
     assert_eq!(fs::read_to_string(destination).unwrap(), "return 2");
     fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
-fn importing_a_model_refuses_to_overwrite_an_untracked_script() {
+fn importing_a_model_keeps_a_file_of_its_scripts_name() {
     let root = temp_dir("model-source-collision");
     let dir = root.join("src/Workspace");
     fs::create_dir_all(&dir).unwrap();
@@ -263,7 +261,6 @@ fn importing_a_model_refuses_to_overwrite_an_untracked_script() {
     rbx_binary::to_writer(File::create(&model).unwrap(), &dom, dom.root().children()).unwrap();
     let source = dir.join("Existing.luau");
     fs::write(&source, "return 2").unwrap();
-    let before = fs::read(&store).unwrap();
     let args = crate::cli::BytecodeImportModelArgs::try_parse_from([
         "bim",
         "--settings-file",
@@ -272,9 +269,14 @@ fn importing_a_model_refuses_to_overwrite_an_untracked_script() {
         model.to_str().unwrap(),
     ])
     .unwrap();
-    let result = crate::rbx::model::bytecode_import_model(args);
-    assert!(result.unwrap_err().to_string().contains("already exists"));
-    assert_eq!(fs::read(&store).unwrap(), before);
+    crate::rbx::model::bytecode_import_model(args).unwrap();
+    let sources = fs::read_dir(&dir).unwrap().flatten();
+    let mut sources = sources
+        .filter_map(|file| fs::read_to_string(file.path()).ok())
+        .filter(|text| text.starts_with("return"))
+        .collect::<Vec<_>>();
+    sources.sort();
+    assert_eq!(sources, ["return 1", "return 2"]);
     assert_eq!(fs::read_to_string(source).unwrap(), "return 2");
     fs::remove_dir_all(root).unwrap();
 }

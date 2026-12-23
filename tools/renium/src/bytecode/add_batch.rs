@@ -12,7 +12,7 @@ use crate::bytecode::answer::{LISTED, Refusals, listed, listed_paths};
 use crate::bytecode::edit::{
     LUAU_AT, NewInstanceValues, bytecode_service_name, change_in_studio, clone_store_subtree,
     luau_target, move_container, new_script_source, places_container, prepare_new_instance_values,
-    prune_removed_source_dirs, reject_package_link_subtree_mutation,
+    reject_package_link_subtree_mutation, taken_in_script,
 };
 use crate::bytecode::explorer::display_path;
 use crate::bytecode::missing::add_missing_parents;
@@ -25,11 +25,11 @@ use crate::bytecode::references::{
 use crate::bytecode::store_index::{Located, StoreIndex};
 use crate::bytecode::{
     FolderSpellings, SettingsFileLock, SourcePathsBefore, acquire_settings_file_locks,
-    apply_file_mutations, check_link_path, check_new_source_file, collect_source_path_updates,
-    fold_derived_property, high_level_split_path, locked_store_key,
-    missing_service_store_error, names_property, preserve_source_path_extension,
-    read_store_for_structure, reject_owned_instance, release_settings_file_locks,
-    resolve_bytecode_cli_settings_file, settings_lock_order_key, split_inline_ordinals,
+    check_link_path, check_new_source_file, collect_source_path_updates, fold_derived_property,
+    high_level_split_path, locked_store_key, missing_service_store_error, names_property,
+    preserve_source_path_extension, read_decoded_store, read_store_for_structure,
+    reject_owned_instance, release_settings_file_locks, resolve_bytecode_cli_settings_file,
+    settings_lock_order_key, split_inline_ordinals,
     store_link_enforcement, stored_property_edit,
 };
 use crate::editor::document::is_protected_engine_container;
@@ -761,7 +761,17 @@ impl BatchState<'_> {
         if item.upsert
             && let Some(row) = self.stores[store].child(parent, &item.name, &item.class)
         {
-            return self.upsert_existing((store, row), props, item.attrs, source, item.reference);
+            let op = "upsert";
+            return self.add_to_existing(op, (store, row), props, item.attrs, source, item.reference);
+        }
+        if script
+            && item.id.is_none()
+            && let Some(row) = self.stores[store].taken_in(parent, &item.name, &item.class)?
+        {
+            if let (Some(path), Some(given)) = (self.stores[store].before_file(row), &source) {
+                new_script_source(path, Some(given.as_bytes()))?;
+            }
+            return self.add_to_existing("add", (store, row), props, item.attrs, None, item.reference);
         }
         if let Some(source) = source {
             props.insert("Source".to_string(), Value::String(source));
@@ -816,15 +826,18 @@ impl BatchState<'_> {
         Ok(())
     }
 
-    fn upsert_existing(
+    /// An op that adds an instance the store has: an upsert, or an add whose
+    /// script another tool made already.
+    fn add_to_existing(
         &mut self,
+        op: &'static str,
         at: Place,
         props: Map<String, Value>,
         attrs: Map<String, Value>,
         source: Option<String>,
         reference: Option<String>,
     ) -> Result<()> {
-        let mut receipt = Receipt::new("upsert", at);
+        let mut receipt = Receipt::new(op, at);
         if !props.is_empty() || !attrs.is_empty() {
             receipt.fields = self.set_values(at, props, attrs)?;
         }
@@ -833,13 +846,19 @@ impl BatchState<'_> {
         if let Some(source) = source {
             state.set_source(at.1, source)?;
         }
-        if !receipt.fields.is_empty() || receipt.script_file {
+        let adopted = (op == "add").then(|| state.before_file(at.1)).flatten();
+        let fields = [
+            ("sourcePath", adopted.map(|path| json!(path))),
+            ("adoptedSource", adopted.map(|_| json!(true))),
+            ("action", (op == "upsert").then(|| json!("updated"))),
+        ];
+        if !receipt.fields.is_empty() || receipt.script_file || op == "add" {
             state.touch(at.1);
         }
-        let id = json!(state.id(at.1));
-        receipt.fields.insert("id".to_string(), id);
-        let updated = json!("updated");
-        receipt.fields.insert("action".to_string(), updated);
+        receipt.fields.insert("id".to_string(), json!(state.id(at.1)));
+        for (name, value) in fields {
+            (receipt.fields).extend(value.map(|value| (name.to_string(), value)));
+        }
         self.record(reference, receipt);
         Ok(())
     }
@@ -1226,7 +1245,7 @@ impl BatchState<'_> {
             Some(read) => read,
             None if !settings_file.exists() => whole(new_service_document(service_hint)),
             None if crate::settings::bytecode::blocks::damaged(&settings_file) => {
-                whole(SettingsBytecode::read_file(&settings_file)?)
+                whole(read_decoded_store(&settings_file)?)
             }
             None => read_store_for_structure(&settings_file)?,
         };
@@ -1573,9 +1592,6 @@ impl BatchState<'_> {
             removals.extend(store_removals);
         }
         studio.write_files(&folders, writes, &removals)?;
-        for store in self.stores.iter().filter(|store| store.touched) {
-            prune_removed_source_dirs(&store.service_dir, &removals);
-        }
         release_settings_file_locks(std::mem::take(&mut self.locks._held));
         let _span = crate::app::profile::span("batch receipts");
         let mut receipts = self.receipt_values(&script_files, &folders);
@@ -1824,6 +1840,18 @@ impl StoreState {
         };
         let path = self.index.path(&self.document, row);
         check_link_path(links, &self.service, &path, subtree)
+    }
+
+    /// The script the store has from its file alone and no op took yet.
+    fn taken_in(&self, parent: usize, name: &str, class_name: &str) -> Result<Option<usize>> {
+        let taken_in = taken_in_script(
+            &self.settings_file,
+            &self.document,
+            parent,
+            name,
+            class_name,
+        )?;
+        Ok(taken_in.filter(|row| !self.pushed.contains(row) && !self.index.is_removed(*row)))
     }
 
     fn touch(&mut self, row: usize) {
@@ -2275,11 +2303,7 @@ impl StudioPrep {
                 return Ok(false);
             }
         }
-        apply_file_mutations(&writes, &removals)?;
-        for store in stores {
-            let service_dir = crate::project::storage::source_directory(store);
-            prune_removed_source_dirs(&service_dir, &removals);
-        }
+        FolderSpellings::respell(&writes, &removals, &[]).apply(&writes, &removals)?;
         Ok(true)
     }
 }

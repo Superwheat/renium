@@ -113,7 +113,9 @@ pub(crate) fn add_missing_parents(
 
     super::ensure_service_store_exists(settings_file, service)?;
     let _lock = super::acquire_settings_file_lock(settings_file)?;
-    let (mut document, mut stored) = super::read_store_for_structure(settings_file)?;
+    // What the script files alone name comes from Studio whole here.
+    let read = crate::settings::bytecode::property_edit::read_for_structural_edit(settings_file)?;
+    let (mut document, mut stored) = super::with_script_contexts(read)?;
     let rows = (0..document.instances.len()).collect::<Vec<_>>();
     stored.give(&mut document, &rows, "UniqueId")?;
     let service_dir = crate::project::storage::source_directory(settings_file);

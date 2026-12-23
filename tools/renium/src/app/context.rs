@@ -163,12 +163,112 @@ pub(crate) fn with_stdin_reader<T>(read: impl FnOnce(&mut dyn BufRead) -> T) -> 
     let buffered = STEP_STDIN.lock_recover().clone();
     if let Some(bytes) = buffered {
         let mut cursor = Cursor::new(bytes);
-        read(&mut cursor)
+        return read(&mut cursor);
+    }
+    let stdin = io::stdin();
+    let mut lock = stdin.lock();
+    if cfg!(windows) && !lock.is_terminal() {
+        read(&mut Piped {
+            source: Some(lock),
+            text: Cursor::default(),
+        })
     } else {
-        let stdin = io::stdin();
-        let mut lock = stdin.lock();
         read(&mut lock)
     }
+}
+
+/// What a Windows shell pipes in, as `sent_text` reads it.
+struct Piped<R> {
+    source: Option<R>,
+    text: Cursor<Vec<u8>>,
+}
+
+impl<R: Read> Read for Piped<R> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        self.fill_buf()?;
+        self.text.read(buffer)
+    }
+}
+
+impl<R: Read> BufRead for Piped<R> {
+    fn fill_buf(&mut self) -> io::Result<&[u8]> {
+        if let Some(mut source) = self.source.take() {
+            let mut bytes = Vec::new();
+            source.read_to_end(&mut bytes)?;
+            self.text = Cursor::new(match String::from_utf8(bytes) {
+                Ok(text) => sent_text(text, code_page_bytes).into_bytes(),
+                Err(error) => error.into_bytes(),
+            });
+        }
+        self.text.fill_buf()
+    }
+
+    fn consume(&mut self, amount: usize) {
+        self.text.consume(amount);
+    }
+}
+
+/// The text a program was to get through a pipe of Windows PowerShell, which
+/// reads a UTF-8 file without a byte order mark in the code page of the
+/// system, sends that on as UTF-8, by some encodings with a byte order mark,
+/// and ends it with a CRLF of its own.
+/// `code_page_bytes` gives a text in that code page, or None where it does
+/// not fit.
+fn sent_text(mut text: String, code_page_bytes: impl Fn(&str) -> Option<Vec<u8>>) -> String {
+    if text.starts_with('\u{feff}') {
+        text.remove(0);
+    }
+    if !text.is_ascii()
+        && let Some(read) = code_page_bytes(&text).and_then(|bytes| String::from_utf8(bytes).ok())
+    {
+        text = read;
+    }
+    if let Some(sent) = text.strip_suffix("\r\n")
+        && (sent.ends_with('\n') || !sent.contains("\r\n"))
+    {
+        let ended = sent.ends_with('\n');
+        text.truncate(sent.len());
+        if !ended {
+            text.push('\n');
+        }
+    }
+    text
+}
+
+#[cfg(windows)]
+fn code_page_bytes(text: &str) -> Option<Vec<u8>> {
+    use windows_sys::Win32::Globalization::{
+        CP_ACP, CP_UTF8, GetACP, WC_NO_BEST_FIT_CHARS, WideCharToMultiByte,
+    };
+    let wide = text.encode_utf16().collect::<Vec<_>>();
+    let mut bytes = vec![0; wide.len() * 2];
+    let mut lost = 0;
+    let written = unsafe {
+        if GetACP() == CP_UTF8 {
+            return None;
+        }
+        WideCharToMultiByte(
+            CP_ACP,
+            WC_NO_BEST_FIT_CHARS,
+            wide.as_ptr(),
+            i32::try_from(wide.len()).ok()?,
+            bytes.as_mut_ptr(),
+            i32::try_from(bytes.len()).ok()?,
+            std::ptr::null(),
+            &raw mut lost,
+        )
+    };
+    bytes.truncate(
+        usize::try_from(written)
+            .ok()
+            .filter(|written| *written > 0)?,
+    );
+    (lost == 0).then_some(bytes)
+}
+
+#[cfg(not(windows))]
+fn code_page_bytes(_: &str) -> Option<Vec<u8>> {
+    None
 }
 
 pub(crate) fn read_stdin_to_string() -> io::Result<String> {
@@ -185,4 +285,25 @@ pub(crate) fn read_given_text(stdin: &mut (impl Read + ?Sized)) -> io::Result<St
         ));
     }
     Ok(text)
+}
+
+#[test]
+fn piped_text_arrives_as_the_file_holds_it() {
+    let latin = |text: &str| {
+        (text.chars())
+            .map(|letter| u8::try_from(u32::from(letter)).ok())
+            .collect()
+    };
+    for (sent, meant) in [
+        ("a = \"\u{c3}\u{b1}\"\n\r\n", "a = \"\u{f1}\"\n"),
+        ("\u{feff}a = \"\u{c3}\u{b1}\"\r\n", "a = \"\u{f1}\"\n"),
+        ("a = \"\u{f1}\"\n", "a = \"\u{f1}\"\n"),
+        ("a = \"\u{2192}\u{f1}\"\n", "a = \"\u{2192}\u{f1}\"\n"),
+        ("a\nb\r\n", "a\nb\n"),
+        ("a\r\nb\r\n", "a\r\nb\r\n"),
+        ("a\r\nb\r\n\r\n", "a\r\nb\r\n"),
+        ("", ""),
+    ] {
+        assert_eq!(sent_text(sent.to_string(), latin), meant, "{sent:?}");
+    }
 }

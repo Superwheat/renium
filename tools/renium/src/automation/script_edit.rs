@@ -19,6 +19,7 @@ use crate::bytecode::edit::{PushedScope, ScriptFileEntry, register_script_file};
 use crate::cli::syntax::syntax_failure;
 use crate::cli::{BridgeConnectionArgs, ProjectSourceArgs, PushEditorChangesArgs};
 use crate::project::config::{self, LoadedProject};
+use crate::project::package_links::build_loaded_project_link_enforcement;
 use crate::system::files::write_utf8_file;
 
 /// Lines of the file printed with a refusal, across all of its places.
@@ -58,7 +59,7 @@ pub(crate) struct ScriptEditArgs {
     #[arg(help = "Write the files and push nothing", long)]
     no_push: bool,
     #[arg(
-        help = "Create FILE as a new script from the source on stdin, with its store entry and folders for parents that neither the project nor Studio has (the class comes from the file name: .server.luau Script, .client.luau LocalScript, .luau ModuleScript)",
+        help = "Create FILE as a new script from the source in the file named next (rbx se FILE --new DRAFT) or on stdin, with its store entry and folders for parents that neither the project nor Studio has (the class comes from the file name: .server.luau Script, .client.luau LocalScript, .luau ModuleScript)",
         long,
         conflicts_with = "all"
     )]
@@ -84,6 +85,10 @@ struct Target {
 
 struct Request {
     targets: Vec<Target>,
+    /// The first target is a script to create, from the text of `draft` or
+    /// of stdin.
+    new: bool,
+    draft: Option<String>,
     all: bool,
     no_push: bool,
     place: Option<String>,
@@ -115,6 +120,8 @@ fn edit_request(mut args: ScriptEditArgs) -> Result<Request> {
     }
     let mut request = Request {
         targets: Vec::new(),
+        new: args.new,
+        draft: None,
         all: args.all,
         no_push: args.no_push,
         place: None,
@@ -143,6 +150,12 @@ fn edit_request(mut args: ScriptEditArgs) -> Result<Request> {
             _ if value.starts_with("--project=") => {
                 request.project = Some(PathBuf::from(&value["--project=".len()..]));
             }
+            _ if request.new && request.draft.is_none() && !value.starts_with('-') => {
+                request.draft = Some(value);
+            }
+            _ if request.new => bail!(
+                "--new takes one FILE and its source, from a file or stdin (rbx se FILE --new DRAFT), no OLD NEW pairs"
+            ),
             "-f" | "--file" => {
                 let file = values.next().context("-f needs a FILE after it")?;
                 let finished = std::mem::replace(
@@ -172,13 +185,10 @@ fn edit_request(mut args: ScriptEditArgs) -> Result<Request> {
         }
     }
     request.targets.push(target);
-    if let Some(empty) = request
-        .targets
-        .iter()
-        .find(|target| target.pairs.is_empty())
-    {
+    let mut targets = request.targets.iter();
+    if let Some(empty) = targets.find(|target| target.pairs.is_empty() && !request.new) {
         bail!(
-            "{} has no OLD NEW pair (rbx se FILE OLD NEW; --new creates a script from stdin)",
+            "{} has no OLD NEW pair (rbx se FILE OLD NEW; rbx se FILE --new DRAFT creates a script)",
             empty.file
         );
     }
@@ -221,11 +231,6 @@ impl<'a> LfView<'a> {
     fn original(&self, offset: usize) -> usize {
         offset + self.dropped.partition_point(|&at| at < offset)
     }
-
-    /// Whether most of the script's line breaks are CRLF.
-    fn crlf(&self) -> bool {
-        self.dropped.len() * 2 > self.text.matches('\n').count()
-    }
 }
 
 fn lf(text: &str) -> Cow<'_, str> {
@@ -265,9 +270,7 @@ struct Replaced {
     text: String,
     /// What the replacement took out, as ranges of the text before it.
     removed: Vec<Range<usize>>,
-    /// The length of what went in at each of them.
-    inserted: usize,
-    /// Where that lies in the text after it.
+    /// Where what went in at each of them lies in the text after it.
     spans: Vec<Range<usize>>,
 }
 
@@ -277,10 +280,37 @@ enum Miss {
     Several(Vec<usize>),
 }
 
+/// `new`, given with LF line breaks, as it replaces `range` of `text`: a line
+/// that stays keeps its bytes, a changed one its line break, and an added one
+/// takes that of the line before it.
+fn with_line_breaks(text: &str, range: &Range<usize>, new: &str) -> String {
+    let old = (text[range.clone()].split_inclusive('\n')).collect::<Vec<_>>();
+    let old_lines = old.iter().map(|line| lf(line)).collect::<Vec<_>>();
+    let new_lines = new.split_inclusive('\n').collect::<Vec<_>>();
+    let line_break = (text[range.start..].find('\n'))
+        .map(|at| range.start + at)
+        .or_else(|| text[..range.start].rfind('\n'));
+    let mut crlf = line_break.is_some_and(|at| text[..at].ends_with('\r'));
+    let mut out = String::with_capacity(new.len());
+    let old_lines = old_lines.iter().map(|line| &**line).collect::<Vec<_>>();
+    for change in similar::capture_diff_slices(similar::Algorithm::Myers, &old_lines, &new_lines) {
+        let replaced = &old[change.old_range()];
+        for (index, line) in new_lines[change.new_range()].iter().enumerate() {
+            if let Some(line) = replaced.get(index).filter(|line| line.ends_with('\n')) {
+                crlf = line.ends_with("\r\n");
+            }
+            match line.strip_suffix('\n') {
+                Some(line) if crlf => out.extend([line, "\r\n"]),
+                _ => out.push_str(line),
+            }
+        }
+    }
+    out
+}
+
 /// Replaces `old` in `text` by `new`, both given with LF line breaks: its one
-/// occurrence, or every one with `all`. A line break of `new` is written the
-/// way most of the file's are, and the text around a replacement is kept
-/// byte for byte.
+/// occurrence, or every one with `all`. The lines that stay and the text
+/// around a replacement are kept byte for byte (`with_line_breaks`).
 fn replace(text: &str, old: &str, new: &str, all: bool) -> Result<Replaced, Miss> {
     let view = LfView::new(text);
     let starts = view
@@ -297,18 +327,14 @@ fn replace(text: &str, old: &str, new: &str, all: bool) -> Result<Replaced, Miss
             starts.iter().map(|&at| lines.at(at)).collect(),
         ));
     }
-    let inserted = if view.crlf() {
-        Cow::Owned(new.replace('\n', "\r\n"))
-    } else {
-        Cow::Borrowed(new)
-    };
-    let mut out = String::with_capacity(text.len() + inserted.len() * starts.len());
+    let mut out = String::with_capacity(text.len() + new.len() * starts.len());
     let mut removed = Vec::with_capacity(starts.len());
     let mut spans = Vec::with_capacity(starts.len());
     let mut cursor = 0;
     for start in starts {
         let range = view.original(start)..view.original(start + old.len());
         out.push_str(&text[cursor..range.start]);
+        let inserted = with_line_breaks(text, &range, new);
         spans.push(out.len()..out.len() + inserted.len());
         out.push_str(&inserted);
         cursor = range.end;
@@ -318,7 +344,6 @@ fn replace(text: &str, old: &str, new: &str, all: bool) -> Result<Replaced, Miss
     Ok(Replaced {
         text: out,
         removed,
-        inserted: inserted.len(),
         spans,
     })
 }
@@ -328,16 +353,11 @@ fn replace(text: &str, old: &str, new: &str, all: bool) -> Result<Replaced, Miss
 /// end when the offset ends a span.
 fn moved(offset: usize, replaced: &Replaced, end: bool) -> usize {
     let mut shift = 0isize;
-    for range in &replaced.removed {
+    for (range, span) in replaced.removed.iter().zip(&replaced.spans) {
         if range.end <= offset {
-            shift += replaced.inserted as isize - range.len() as isize;
+            shift += span.len() as isize - range.len() as isize;
         } else if range.start < offset {
-            let start = range.start.saturating_add_signed(shift);
-            return if end {
-                start + replaced.inserted
-            } else {
-                start
-            };
+            return if end { span.end } else { span.start };
         } else {
             break;
         }
@@ -926,15 +946,22 @@ fn failed(failure: crate::automation::Failure) -> anyhow::Error {
 
 /// Every file of the request with its pairs applied, or every reason one of
 /// them cannot be. A file named twice gets its pairs in the order given.
-fn plan(
-    root: &Path,
-    source: &Path,
-    request: &Request,
-) -> Result<Result<Vec<Change>, Vec<Refusal>>> {
-    let mapping = ScriptMapping::new(root, source);
+fn plan(loaded: &LoadedProject, request: &Request) -> Result<Result<Vec<Change>, Vec<Refusal>>> {
+    let root = loaded.root.as_path();
+    let source = root.join(&loaded.project.source_root);
+    let mapping = ScriptMapping::new(root, &source);
+    // Links that cannot be resolved here are refused by the push.
+    let links = build_loaded_project_link_enforcement(loaded, false).unwrap_or_default();
     let mut files: Vec<(PathBuf, Vec<&Pair>)> = Vec::new();
     for target in &request.targets {
         let path = resolve_read_target(&mapping, &target.file).map_err(failed)?;
+        if let Some(source) = links.read_only_source_of(&path) {
+            bail!(
+                "{} is a read-only copy of {}, and `rbx lk` puts that text back; edit that file, then `rbx lk` updates its copies",
+                relative(root, &path),
+                relative(root, source)
+            );
+        }
         match files.iter_mut().find(|(known, _)| *known == path) {
             Some((_, pairs)) => pairs.extend(&target.pairs),
             None => files.push((path, target.pairs.iter().collect())),
@@ -1233,29 +1260,34 @@ fn add_script(loaded: &LoadedProject, path: &Path, source: &str, pushes: bool) -
     })
 }
 
-fn new_source(args: &ScriptEditArgs, stdin: &mut dyn Read) -> Result<String> {
-    if !args.edits.is_empty() || !args.more_files.is_empty() {
-        bail!("--new takes one FILE and its source on stdin, no OLD NEW pairs");
-    }
+fn new_source(request: &Request, stdin: &mut dyn Read) -> Result<String> {
     let mut source = String::new();
-    stdin
-        .read_to_string(&mut source)
-        .context("Could not read the new script's source from stdin as UTF-8 text")?;
+    let from = request.draft.as_deref().unwrap_or("stdin");
+    match &request.draft {
+        Some(draft) => {
+            std::fs::File::open(draft).and_then(|mut draft| draft.read_to_string(&mut source))
+        }
+        None => stdin.read_to_string(&mut source),
+    }
+    .with_context(|| format!("Could not read the new script's source from {from} as UTF-8 text"))?;
     if source.starts_with('\u{feff}') {
         source.remove(0);
     }
     if source.trim().is_empty() {
-        bail!("--new reads the new script's source from stdin, and stdin was empty");
+        bail!(
+            "The new script's source from {from} is empty; name the file that holds it (rbx se FILE --new DRAFT)"
+        );
     }
     Ok(source)
 }
 
 pub(crate) fn check(args: ScriptEditArgs) -> Result<()> {
-    if !args.new {
-        return edit_request(args).map(drop);
+    let request = edit_request(args)?;
+    if !request.new {
+        return Ok(());
     }
-    let source = crate::app::context::with_stdin_reader(|stdin| new_source(&args, stdin))?;
-    match syntax_refusal(&args.file, &source, None) {
+    let source = crate::app::context::with_stdin_reader(|stdin| new_source(&request, stdin))?;
+    match syntax_refusal(&request.targets[0].file, &source, None) {
         Some(refusal) => refuse(&[refusal]),
         None => Ok(()),
     }
@@ -1263,17 +1295,17 @@ pub(crate) fn check(args: ScriptEditArgs) -> Result<()> {
 
 fn create(
     loaded: &LoadedProject,
-    args: ScriptEditArgs,
+    request: &Request,
     stdin: &mut dyn Read,
     push: Push,
 ) -> Result<()> {
-    let source = new_source(&args, stdin)?;
-    let path = new_script_path(&loaded.root, &args.file)?;
+    let source = new_source(request, stdin)?;
+    let path = new_script_path(&loaded.root, &request.targets[0].file)?;
     if let Some(refusal) = syntax_refusal(&relative(&loaded.root, &path), &source, None) {
         return refuse(&[refusal]);
     }
-    let created = add_script(loaded, &path, &source, !args.no_push)?;
-    let outcome = if args.no_push {
+    let created = add_script(loaded, &path, &source, !request.no_push)?;
+    let outcome = if request.no_push {
         json!({ "pushed": false, "reason": "noPush" })
     } else {
         let files = [created.path.clone()];
@@ -1315,18 +1347,16 @@ pub(crate) fn run(
     stdin: &mut dyn Read,
     push: Push,
 ) -> Result<()> {
-    if args.new {
-        let loaded = config::load_project(project, None)?;
-        return create(&loaded, args, stdin, push);
-    }
     let request = edit_request(args)?;
     if let Some(place) = &request.place {
         crate::studio::target::choose_place(place, request.project.as_deref().or(project))?;
     }
     let loaded = config::load_project(request.project.as_deref().or(project), None)?;
-    let source = loaded.root.join(&loaded.project.source_root);
+    if request.new {
+        return create(&loaded, &request, stdin, push);
+    }
     let editing = crate::system::project_access::edit_scripts(&loaded.root)?;
-    let changes = match plan(&loaded.root, &source, &request)? {
+    let changes = match plan(&loaded, &request)? {
         Ok(changes) => changes,
         Err(refusals) => return refuse(&refusals),
     };
@@ -1436,6 +1466,22 @@ mod tests {
                 "1 lines 3-4".to_string()
             ))
         );
+        let mostly_crlf = "local a = 1\nlocal b = 2\nlocal c = 3\r\nlocal d = 4\r\nreturn a\r\n";
+        for (old, new, text) in [
+            (
+                "local a = 1\nlocal b = 2\nlocal c = 3\n",
+                "local a = 1\nlocal z = 0\nlocal b = 5\nlocal c = 3\nlocal e = 6\n",
+                "local a = 1\nlocal z = 0\nlocal b = 5\nlocal c = 3\r\nlocal e = 6\r\nlocal d = 4\r\nreturn a\r\n",
+            ),
+            (
+                "local b = 2",
+                "local b = 2\nlocal z = 0",
+                "local a = 1\nlocal b = 2\nlocal z = 0\nlocal c = 3\r\nlocal d = 4\r\nreturn a\r\n",
+            ),
+        ] {
+            let (edited, _) = edited(mostly_crlf, &[(old, new)], false).unwrap();
+            assert_eq!(edited, text);
+        }
         assert_eq!(
             edited(crlf, &[("    local b = 2\nreturn a + b", "x")], false),
             Err("src/A.luau pair 1: OLD not found; closest is lines 2-3 (only indentation or trailing space differs). The file has:\n2:\nlocal b = 2".to_string())

@@ -1064,7 +1064,7 @@ fn a_new_script_that_is_refused_leaves_no_file_and_no_store_entry() {
 
     assert_eq!(
         refused("src/ServerScriptService/Empty.luau", " \n").err(),
-        "--new reads the new script's source from stdin, and stdin was empty"
+        "The new script's source from stdin is empty; name the file that holds it (rbx se FILE --new DRAFT)"
     );
     assert_eq!(
         refused("ServerScriptService.Rounds", "return 1\n").err(),
@@ -1162,6 +1162,90 @@ fn a_new_script_gets_the_parents_that_no_store_holds() {
         assert_eq!(classes(&fx, service), held);
         assert_eq!(fs::read_to_string(fx.path(&file)).unwrap(), "return 1\n");
     }
+
+    let draft = fx.path("draft.luau");
+    fs::write(&draft, "\u{feff}return 'é'\n").unwrap();
+    let file = "src/ServerScriptService/Drafted.luau";
+    let args = [file, "--project", &project, "--new", &draft, "--no-push"];
+    let (created, pushed) = script_edit(&fx, &args, "");
+    assert_eq!(
+        (created.error, pushed.len()),
+        (None, 0),
+        "{}",
+        created.stdout
+    );
+    assert_eq!(fs::read_to_string(fx.path(file)).unwrap(), "return 'é'\n");
+}
+
+#[test]
+fn an_edit_changes_the_one_script_its_target_names() {
+    let fx = Fixture::new("script-edit-target");
+    let project = fx.path("renium.project.jsonc");
+    let mut store = replicated_document();
+    for id in ["twin-a", "twin-b"] {
+        store.instances.push(script(id, "Twin", "ModuleScript", 1));
+    }
+    fx.write_store("ReplicatedStorage", &store);
+    fx.write_source("ReplicatedStorage", 4, "return 1\n");
+    fx.write_source("ReplicatedStorage", 5, "return 1\n");
+    write_files(
+        &fx,
+        &[
+            ("src/ReplicatedStorage/Shared/Made.luau", "return 1\n"),
+            ("links/Logger.luau", "return 1\n"),
+        ],
+    );
+    let root = fx.path("");
+    let link = r#"["ReplicatedStorage","Shared","Logger"]"#;
+    fx.text(&[
+        "lka",
+        "--id",
+        "logger",
+        "--source",
+        "links/Logger.luau",
+        "--service",
+        "ReplicatedStorage",
+        "--path",
+        link,
+        "-r",
+        &root,
+    ])
+    .ok();
+    fx.text(&["lk", "-r", &root]).ok();
+    let shared = "src/ReplicatedStorage/Shared";
+    let both = "names 2 script";
+    for (target, outcome) in [
+        ("Twin", Err(both)),
+        ("ReplicatedStorage.Shared.Twin", Err(both)),
+        ("ReplicatedStorage.Shared.Twin[1]", Ok("Twin.luau")),
+        ("ReplicatedStorage.Shared.Twin[2]", Ok("Twin_2.luau")),
+        ("ReplicatedStorage.Shared.Twin[3]", Err("No script at")),
+        ("Twin_2", Ok("Twin_2.luau")),
+        ("ReplicatedStorage.Shared.Made", Ok("Made.luau")),
+        (
+            "Logger",
+            Err("Logger.luau is a read-only copy of links/Logger.luau"),
+        ),
+    ] {
+        let args = [target, "--project", &project, "return 1", "return 2"];
+        let (edited, _) = script_edit(&fx, &args, "");
+        match outcome {
+            Ok(file) => {
+                assert_eq!(edited.error, None, "{target}");
+                let file = fx.path(&format!("{shared}/{file}"));
+                assert_eq!(fs::read_to_string(&file).unwrap(), "return 2\n", "{target}");
+                fs::write(file, "return 1\n").unwrap();
+            }
+            Err(refusal) => {
+                let error = edited.err();
+                assert!(error.contains(refusal), "{target}: {error}");
+            }
+        }
+    }
+    let twins = format!("{shared}/Twin.luau {shared}/Twin_2.luau");
+    let (refused, _) = script_edit(&fx, &["Twin", "--project", &project, "a", "b"], "");
+    let refused = refused.err();
+    assert!(twins.split(' ').all(|twin| refused.contains(twin)));
 }
 
 #[test]

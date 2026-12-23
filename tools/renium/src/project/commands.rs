@@ -16,7 +16,9 @@ use crate::bytecode::edit::{
     luau_target, stored_instance_path,
 };
 use crate::bytecode::parse_bracket_path_segments;
-use crate::bytecode::{apply_file_mutations, bytecode_set_property};
+use crate::bytecode::{
+    apply_file_mutations, bytecode_set_property, read_store, take_in_script_files,
+};
 use crate::cli::{
     BridgeConnectionArgs, BytecodeAddInstanceArgs, BytecodeDesyncPackageLinkArgs,
     BytecodeExportModelArgs, BytecodeFileArgs, BytecodeImportModelArgs,
@@ -100,9 +102,7 @@ impl Structures {
     fn read(&mut self, settings_file: &Path) -> Result<&SettingsBytecode> {
         Ok(match self.0.entry(path_key(settings_file)) {
             Entry::Occupied(entry) => entry.into_mut(),
-            Entry::Vacant(entry) => {
-                entry.insert(SettingsBytecode::read_structure_file(settings_file)?)
-            }
+            Entry::Vacant(entry) => entry.insert(read_store(settings_file)?.0),
         })
     }
 }
@@ -129,21 +129,30 @@ fn stage_reading(
         .collect::<Vec<_>>();
     let (stage, read) = std::thread::scope(|scope| {
         let reading = scope.spawn(|| {
-            let read = |store| SettingsBytecode::read_structure_file(store).ok();
             (stores.iter())
-                .filter_map(|store| Some((path_key(store), read(store)?)))
+                .filter_map(|store| Some((path_key(store), read_store(store).ok()?.0)))
                 .collect::<HashMap<_, _>>()
         });
         let stage = config::stage_project(loaded);
         (stage, reading.join())
     });
     let read = read.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
-    let stage = stage?;
-    let mut structures = Structures::default();
-    if !stage.is_temporary() {
-        structures.0 = read;
-    } else {
-        rayon::spawn(move || drop(read));
+    let mut stage = stage?;
+    let mut structures = Structures(read);
+    if stage.is_temporary() {
+        structures = Structures::default();
+        // An edit finds an instance of the stage by its id in a store.
+        let mut taken = false;
+        for store in crate::project::storage::store_files(&loaded.root)? {
+            if crate::project::storage::service_for_store(&source_root, &store)
+                .is_some_and(|service| services.contains(&service.as_str()))
+            {
+                taken |= take_in_script_files(&store)?;
+            }
+        }
+        if taken {
+            stage = config::stage_project(loaded)?;
+        }
     }
     Ok((stage, structures))
 }
@@ -562,7 +571,7 @@ pub(crate) fn move_instance_command(args: MoveInstanceArgs, project: Option<&Pat
         bail!("Target service '{target_service}' has no Renium store");
     }
     let parent_settings_id = args.parent_settings_id.map(Ok).unwrap_or_else(|| {
-        let document = SettingsBytecode::read_structure_file(&target_file)?;
+        let (document, _) = read_store(&target_file)?;
         service_root_settings_id(&document, &target_service)
     })?;
     if target_service == target.service {
@@ -598,7 +607,7 @@ fn move_between_stores(
 ) -> Result<()> {
     let live = if push {
         let stored_path = |(file, _): (&Path, &str), id: &str| -> Result<_> {
-            let document = SettingsBytecode::read_structure_file(file)?;
+            let (document, _) = read_store(file)?;
             let service = crate::bytecode::edit::bytecode_service_name(&document, file, "");
             Ok(stored_instance_path(&document, &service, id))
         };
@@ -635,7 +644,7 @@ fn move_within_store(args: BytecodeSetPropertyArgs, push: bool) -> Result<()> {
         .context("A move names its store file")?;
     let settings_id = args.selector.settings_id.clone();
     let before = push
-        .then(|| SettingsBytecode::read_structure_file(&settings_file))
+        .then(|| read_store(&settings_file).map(|(document, _)| document))
         .transpose()?;
     let mut result = crate::bytecode::bytecode_set_property_result(args)?;
     if push {

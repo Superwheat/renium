@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use rbx_dom_weak::types::Ref as RbxRef;
 use serde_json::{Map, Value, json};
+use walkdir::WalkDir;
 
 use crate::app::output::print_json_output;
 use crate::bytecode::answer::{Refusals, listed_paths};
@@ -875,7 +876,7 @@ pub(crate) fn register_script_file(
         let path = json!(parents).to_string();
         add_missing_parents(&settings_file, &[path.as_str()], pushes)?;
     }
-    let document = SettingsBytecode::read_structure_file(&settings_file)?;
+    let (document, _) = super::read_store(&settings_file)?;
     let (parent_index, folders) = store_index_at_segments(&document, &parents[1..])?;
     if source.is_none() && !folders.is_empty() {
         bail!(
@@ -897,7 +898,10 @@ pub(crate) fn register_script_file(
     match existing.as_slice() {
         [] => {}
         [instance] if is_lua_source_class(&instance.class_name) && source.is_none() => {
-            return Ok(None);
+            let (name, class) = (name, &instance.class_name);
+            if taken_in_script(&settings_file, &document, parent_index, name, class)?.is_none() {
+                return Ok(None);
+            }
         }
         [instance] => bail!(
             "{} already exists in the store as a {}; remove it with `rbx br` or choose another name",
@@ -1044,7 +1048,7 @@ pub(crate) fn add_store_instance(request: StoreInstanceRequest) -> Result<Value>
     } = request;
     ensure_service_store_exists(&settings_file, &service_hint)?;
     let _lock = acquire_settings_file_lock(&settings_file)?;
-    let (mut document, stored) = super::read_store_for_structure(&settings_file)?;
+    let (mut document, mut stored) = super::read_store_for_structure(&settings_file)?;
     let service = bytecode_service_name(&document, &settings_file, &service_hint);
     let service_directory = crate::project::storage::source_directory(&settings_file);
     let service_dir = service_directory.as_path();
@@ -1091,17 +1095,35 @@ pub(crate) fn add_store_instance(request: StoreInstanceRequest) -> Result<Value>
             Err(error) => refused.push(error),
         }
     }
-    let added = instance_api::add_instance(
-        &mut document,
-        AddInstanceSpec {
-            settings_id,
-            name,
-            class_name,
-            parent_index,
-            properties,
-            attributes,
-        },
-    )?;
+    let standing = match (&settings_id, parent_index) {
+        (None, Some(parent)) => {
+            taken_in_script(&settings_file, &document, parent, &name, &class_name)?
+        }
+        _ => None,
+    };
+    let added = if let Some(index) = standing {
+        stored.materialize(&mut document, &[index])?;
+        properties.remove("Source");
+        let instance = &mut document.instances[index];
+        instance.properties.extend(properties);
+        instance.attributes.extend(attributes);
+        instance_api::AddedInstance {
+            index,
+            settings_id: instance.settings_id.clone(),
+        }
+    } else {
+        instance_api::add_instance(
+            &mut document,
+            AddInstanceSpec {
+                settings_id,
+                name,
+                class_name,
+                parent_index,
+                properties,
+                attributes,
+            },
+        )?
+    };
     // A path that named nothing may name the new instance itself.
     for name in to_itself {
         let Some(mut value) = document.instances[added.index]
@@ -1175,6 +1197,32 @@ pub(crate) fn add_store_instance(request: StoreInstanceRequest) -> Result<Value>
     );
     rayon::spawn(move || drop((document, stored, sources_before)));
     Ok(result)
+}
+
+/// The script `name` of a class under a parent that `document` has from its
+/// file alone: the store at `settings_file` does not hold it yet.
+pub(crate) fn taken_in_script(
+    settings_file: &Path,
+    document: &SettingsBytecode,
+    parent_index: usize,
+    name: &str,
+    class_name: &str,
+) -> Result<Option<usize>> {
+    let mut alike = (document.instances.iter().enumerate())
+        .filter(|(_, instance)| {
+            instance.parent_index == Some(parent_index)
+                && instance.name == name
+                && instance.class_name == class_name
+        })
+        .peekable();
+    if alike.peek().is_none() || !is_lua_source_class(class_name) {
+        return Ok(None);
+    }
+    let stored = SettingsBytecode::read_structure_file(settings_file)?.instances;
+    let taken_in = alike.find(|(_, instance)| {
+        !(stored.iter()).any(|stored| stored.settings_id == instance.settings_id)
+    });
+    Ok(taken_in.map(|(index, _)| index))
 }
 
 /// The bytes a new script's file receives, or None when a file already at
@@ -1419,7 +1467,7 @@ fn renamed_copy(
     let mut moves = Vec::new();
     let after = build_editor_source_paths_by_index(document, service, service_dir);
     for (instance, to) in document.instances.iter().zip(after) {
-        if let (Some(mut to), Some(from)) = (to, before.0.get(&instance.settings_id)) {
+        if let (Some(mut to), Some(from)) = (to, before.files.get(&instance.settings_id)) {
             preserve_source_path_extension(from, &mut to);
             moves.push((from.clone(), to));
         }
@@ -2112,21 +2160,19 @@ pub(crate) fn path_ordinals_from_value(value: &Value) -> Option<Vec<usize>> {
         .collect()
 }
 
+/// Removes `start` and the folders above it, up to `service_dir`, that hold
+/// no file at any depth.
 pub(crate) fn prune_empty_source_dirs(service_dir: &Path, start: &Path) -> Result<()> {
     let mut current = start.to_path_buf();
     while current != service_dir && current.starts_with(service_dir) {
-        let is_empty = match fs::read_dir(&current) {
-            Ok(mut entries) => entries.next().is_none(),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
-            Err(error) => {
-                return Err(error)
-                    .with_context(|| format!("Failed to inspect {}", current.display()));
-            }
-        };
-        if !is_empty {
+        let holds_file = current.exists()
+            && WalkDir::new(&current)
+                .into_iter()
+                .any(|entry| entry.map_or(true, |entry| !entry.file_type().is_dir()));
+        if holds_file {
             break;
         }
-        match fs::remove_dir(&current) {
+        match fs::remove_dir_all(&current) {
             Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => {
@@ -2183,19 +2229,7 @@ pub(crate) fn bytecode_remove_instance(mut args: BytecodeRemoveInstanceArgs) -> 
     )?;
     let store_files = super::project_store_files(&settings_file)?;
     let locks = super::lock_existing_service_stores(store_files.iter().map(PathBuf::as_path))?;
-    // A query reads the values it compares by the rows of the store; a store
-    // of an older version it reads whole, as the edit reads it.
-    let (queried, whole) = match args.where_query {
-        Some(_) => match SettingsBytecode::read_whole_by_rows(&settings_file)? {
-            (document, None) => (None, Some(document)),
-            (_, rows) => (rows, None),
-        },
-        None => (None, None),
-    };
-    let (mut document, mut stored) = match whole {
-        Some(document) => (document, Default::default()),
-        None => super::read_store_for_structure(&settings_file)?,
-    };
+    let (mut document, mut stored) = super::read_store_for_structure(&settings_file)?;
     let keeping = crate::app::profile::span("removal before kept");
     let before_document = document.clone();
     drop(keeping);
@@ -2213,7 +2247,9 @@ pub(crate) fn bytecode_remove_instance(mut args: BytecodeRemoveInstanceArgs) -> 
             &args.selector,
             "No matching instance",
         )?;
-        super::where_matches(&mut document, queried, &service, scope.index, query)?
+        // A query compares values, which this read of the store lacks.
+        let (mut whole, rows) = super::read_whole_store(&settings_file)?;
+        super::where_matches(&mut whole, rows, &service, scope.index, query)?
     } else {
         let more = (args.more_targets.iter()).map(|target| {
             let target = Some(target.clone());
@@ -2320,15 +2356,8 @@ pub(crate) fn bytecode_remove_instance(mut args: BytecodeRemoveInstanceArgs) -> 
         .iter()
         .map(|path| folders.spelled(path, false).to_string_lossy().into_owned())
         .collect::<Vec<_>>();
-    {
-        let _span = crate::app::profile::span("removed folders pruned");
-        prune_removed_source_dirs(
-            &crate::project::storage::source_directory(&settings_file),
-            &removed_source_paths,
-        );
-        if removed_settings_file && let Some(source_root) = service_dir.parent() {
-            prune_empty_source_dirs(source_root, service_dir)?;
-        }
+    if removed_settings_file && let Some(source_root) = service_dir.parent() {
+        prune_empty_source_dirs(source_root, service_dir)?;
     }
     let (listed, truncated) = listed_paths(&removed_targets);
     let mut result = json!({
@@ -2509,7 +2538,7 @@ pub(crate) fn bytecode_desync_package_link(mut args: BytecodeDesyncPackageLinkAr
         explicit_service,
     )?;
     let _lock = lock_existing_service_store(&settings_file)?;
-    let mut document = SettingsBytecode::read_file(&settings_file)?;
+    let mut document = super::read_decoded_store(&settings_file)?;
     let service = bytecode_service_name(&document, &settings_file, &service_hint);
     let service_directory = crate::project::storage::source_directory(&settings_file);
     let service_dir = service_directory.as_path();
@@ -2559,7 +2588,6 @@ pub(crate) fn bytecode_desync_package_link(mut args: BytecodeDesyncPackageLinkAr
     let folders = FolderSpellings::respell(&writes, &removals, &[]);
     let changed_paths = folders.changed_paths(&writes, &removals);
     folders.apply(&writes, &removals)?;
-    prune_removed_source_dirs(service_dir, &removals);
     print_json_output(
         &json!({
             "ok": true,

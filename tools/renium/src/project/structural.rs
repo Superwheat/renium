@@ -11,8 +11,7 @@ use serde_json::{Map, Value, json};
 use crate::app::timing::log_timing;
 use crate::bytecode::edit::{
     collect_settings_subtree_preorder, instance_path_parts_key, next_editor_settings_id_fast,
-    path_ordinals_from_value, path_segments_from_value, prune_removed_source_dirs,
-    reject_package_link_subtree_mutation,
+    path_ordinals_from_value, path_segments_from_value, reject_package_link_subtree_mutation,
 };
 use crate::bytecode::references::{
     materialize_for_moves, names_of_moved, names_row_of, read_referring_stores,
@@ -20,7 +19,7 @@ use crate::bytecode::references::{
 use crate::bytecode::{
     FolderSpellings, SourcePathsBefore, collect_source_path_updates, first_of_each_file,
     lock_existing_service_stores, preserve_source_path_extension, read_store_for_structure,
-    release_settings_file_locks,
+    release_settings_file_locks, source_folders_by_index,
 };
 use crate::editor::document::is_protected_engine_container;
 use crate::editor::paths::{
@@ -661,8 +660,9 @@ pub(crate) fn move_instance_between_service_stores(
     let target_after = &documents[target_service];
     let mut writes = BTreeMap::new();
     let mut removals = Vec::new();
+    let sources_before = SourcePathsBefore::capture(&source_before, &source_paths_before);
     collect_source_path_updates(
-        &SourcePathsBefore::capture(&source_before, &source_paths_before),
+        &sources_before,
         source_after,
         source_service,
         &super::storage::source_directory(source_file),
@@ -694,6 +694,12 @@ pub(crate) fn move_instance_between_service_stores(
             removals.push(from.clone());
         }
     }
+    let folders = source_folders_by_index(target_after, &target_source_paths);
+    let moved = subtree.iter().filter_map(|old_index| {
+        let id = source_before.instances[*old_index].settings_id.as_str();
+        Some((id, *folders.get(&new_index_by_old[old_index])?))
+    });
+    sources_before.collect_other_file_moves(moved, &mut writes, &mut removals)?;
 
     let source_store_removed = source_after.instances.is_empty()
         || (source_after.instances.len() == 1
@@ -721,7 +727,6 @@ pub(crate) fn move_instance_between_service_stores(
     let folders = FolderSpellings::respell(&writes, &removals, &[]);
     let changed_paths = folders.changed_paths(&writes, &removals);
     folders.apply(&writes, &removals)?;
-    prune_removed_source_dirs(&super::storage::source_directory(source_file), &removals);
     release_settings_file_locks(locks);
 
     let root_new_index = new_index_by_old[&source_index];

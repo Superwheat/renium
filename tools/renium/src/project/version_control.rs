@@ -786,7 +786,7 @@ pub(super) fn store_json_by_rows(
 fn print_store_json(path: &Path, pretty: bool) -> Result<()> {
     let parts = crate::app::output::json_parts(pretty);
     let (mut document, reader) = if parts.is_some() {
-        crate::bytecode::read_whole_store(path)?
+        crate::bytecode::with_run_contexts(SettingsBytecode::read_whole_by_rows(path)?)?
     } else {
         (SettingsBytecode::read_file(path)?, None)
     };

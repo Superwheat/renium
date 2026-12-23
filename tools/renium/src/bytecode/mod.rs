@@ -45,7 +45,7 @@ use crate::cli::{
 use crate::daemon::is_process_alive;
 use crate::editor::document::is_protected_engine_container;
 use crate::editor::paths::{
-    build_editor_instance_path_parts, build_editor_instance_paths,
+    ServiceScripts, build_editor_instance_path_parts, build_editor_instance_paths,
     build_editor_instance_paths_for_indices, build_editor_source_paths_by_index,
     document_instance_index_by_path_unique, path_ordinals_match, script_file_names,
 };
@@ -66,7 +66,8 @@ use crate::rbx::model::{
 use crate::roblox::services::without_game;
 use crate::settings::bytecode::blocks::RowReader;
 use crate::settings::bytecode::property_edit::{
-    RetainedPropertyColumns, read_for_property_edit, read_for_structural_edit,
+    RetainedPropertyColumns, decode_for_property_edit, read_for_property_edit,
+    read_for_structural_edit,
 };
 use crate::settings::bytecode::{
     SETTINGS_BINARY_VERSION, SettingsBytecode, SettingsBytecodeInstance, encode_settings_bytecode,
@@ -75,11 +76,11 @@ use crate::settings::bytecode::{
 use crate::settings::equivalence::legacy_property_migration;
 use crate::settings::instance::{self as instance_api, InstanceQuery, PropertyScope};
 use crate::settings::tree::{editor_service_root_index, settings_children_by_parent};
-use crate::snapshot::export::ExportProjectStage;
+use crate::snapshot::export::{ExportProjectStage, is_store_path};
 use crate::system::files::{
-    absolutize_under, canonical_path, case_folded_path_key, exact_path_key, read_file_if_present,
-    service_settings_path, set_path_readonly, validate_filesystem_instance_name,
-    write_bytes_if_changed, write_utf8_file,
+    absolutize_under, canonical_path, case_folded_path_key, exact_path_key, path_key,
+    read_file_if_present, service_settings_path, set_path_readonly,
+    validate_filesystem_instance_name, write_bytes_if_changed, write_utf8_file,
 };
 
 #[derive(Deserialize)]
@@ -316,18 +317,30 @@ fn canonical_stored_property_name(
 
 /// A store as `f`, `tr`, `in`, `bg` and `bb` read it
 /// (`SettingsBytecode::read_by_rows`): a store read by its rows gives each
-/// Script its RunContext, which names its source file.
+/// Script its RunContext, which names its source file. It holds the scripts
+/// that have files now, whatever tool made, renamed or removed those.
 pub(crate) fn read_store(path: &Path) -> Result<(SettingsBytecode, Option<RowReader>)> {
-    with_run_contexts(SettingsBytecode::read_by_rows(path)?)
+    with_scripts_of_files(path, SettingsBytecode::read_by_rows(path)?)
 }
 
 /// `read_store` for a command that answers for the whole store
 /// (`SettingsBytecode::read_whole_by_rows`).
 pub(crate) fn read_whole_store(path: &Path) -> Result<(SettingsBytecode, Option<RowReader>)> {
-    with_run_contexts(SettingsBytecode::read_whole_by_rows(path)?)
+    with_scripts_of_files(path, SettingsBytecode::read_whole_by_rows(path)?)
 }
 
-fn with_run_contexts(
+fn with_scripts_of_files(
+    path: &Path,
+    read: (SettingsBytecode, Option<RowReader>),
+) -> Result<(SettingsBytecode, Option<RowReader>)> {
+    let read = with_run_contexts(read)?;
+    Ok(match ServiceScripts::merged(path, &read.0)? {
+        Some((document, _)) => (document, None),
+        None => read,
+    })
+}
+
+pub(crate) fn with_run_contexts(
     (mut document, rows): (SettingsBytecode, Option<RowReader>),
 ) -> Result<(SettingsBytecode, Option<RowReader>)> {
     if let Some(rows) = &rows {
@@ -347,9 +360,17 @@ fn with_run_contexts(
 /// (`blocks::damaged`), for a command that read its store whole.
 pub(crate) fn read_store_checked(path: &Path) -> Result<(SettingsBytecode, Option<RowReader>)> {
     if crate::settings::bytecode::blocks::damaged(path) {
-        return Ok((SettingsBytecode::read_file(path)?, None));
+        return Ok((read_decoded_store(path)?, None));
     }
     read_store(path)
+}
+
+/// The scripts and values of a store, decoded whole, as `read_store` gives
+/// them.
+fn read_decoded_store(path: &Path) -> Result<SettingsBytecode> {
+    let document = SettingsBytecode::read_file(path)?;
+    let merged = ServiceScripts::merged(path, &document)?;
+    Ok(merged.map_or(document, |(document, _)| document))
 }
 
 /// A store as a command that adds, removes or moves instances reads it
@@ -359,17 +380,61 @@ pub(crate) fn read_store_for_structure(
     path: &Path,
 ) -> Result<(SettingsBytecode, RetainedPropertyColumns)> {
     let _span = crate::app::profile::span("store read by instances");
-    let (mut document, mut stored) = read_for_structural_edit(path)?;
+    read_store_for_edit(path, read_for_structural_edit(path)?)
+}
+
+/// `read`, a store read for an edit that holds its lock, with the scripts
+/// that have files now (`read_store`), each file where the store places it.
+/// The edit writes both.
+fn read_store_for_edit(
+    path: &Path,
+    read: (SettingsBytecode, RetainedPropertyColumns),
+) -> Result<(SettingsBytecode, RetainedPropertyColumns)> {
+    let read = with_script_contexts(read)?;
+    match placed_scripts(path, &read.0)? {
+        Some(merged) => with_script_contexts(decode_for_property_edit(&encode_settings_bytecode(
+            &merged,
+        )?)?),
+        None => Ok(read),
+    }
+}
+
+/// `read` with the RunContext of each Script, which names its source file.
+fn with_script_contexts(
+    (mut document, mut stored): (SettingsBytecode, RetainedPropertyColumns),
+) -> Result<(SettingsBytecode, RetainedPropertyColumns)> {
+    let _span = crate::app::profile::span("script run contexts");
     let scripts = (0..document.instances.len())
         .filter(|index| document.instances[*index].class_name == "Script")
         .collect::<Vec<_>>();
-    let _given = crate::app::profile::span("script run contexts");
-    stored.give(
-        &mut document,
-        &scripts,
-        crate::editor::paths::SOURCE_PATH_CONTEXT_PROPERTY,
-    )?;
+    let context = crate::editor::paths::SOURCE_PATH_CONTEXT_PROPERTY;
+    stored.give(&mut document, &scripts, context)?;
     Ok((document, stored))
+}
+
+/// The document of `ServiceScripts::merged`, with its script files moved to
+/// where it places them.
+fn placed_scripts(path: &Path, document: &SettingsBytecode) -> Result<Option<SettingsBytecode>> {
+    let Some((merged, moves)) = ServiceScripts::merged(path, document)? else {
+        return Ok(None);
+    };
+    for (from, to) in &moves {
+        fs::create_dir_all(to.parent().context("A script file has no folder")?)?;
+        fs::rename(from, to).with_context(|| format!("Failed to move {}", from.display()))?;
+    }
+    Ok(Some(merged))
+}
+
+/// Writes the scripts that have files now into the store at `path`; whether
+/// it lacked some or held others.
+pub(crate) fn take_in_script_files(path: &Path) -> Result<bool> {
+    let _lock = acquire_settings_file_lock(path)?;
+    let (document, _) = with_run_contexts(SettingsBytecode::read_by_rows(path)?)?;
+    let merged = placed_scripts(path, &document)?;
+    if let Some(merged) = &merged {
+        merged.write_file(path)?;
+    }
+    Ok(merged.is_some())
 }
 
 /// Gives the instances at `indices` their stored values where the store is
@@ -2915,7 +2980,7 @@ fn finish_set_property(
                 None,
             )?;
             // The instance is found by where it stands; no value is read.
-            let document = SettingsBytecode::read_structure_file(&settings_file)?;
+            let (document, _) = read_store(&settings_file)?;
             let service = bytecode_service_name(&document, &settings_file, &service_hint);
             let resolved = resolve_bytecode_selector_or_service_root(
                 &document,
@@ -2977,6 +3042,86 @@ fn read_back_names(mut names: Vec<String>, moved: bool) -> Vec<String> {
 }
 
 const WHERE_READ_BACK_LIMIT: usize = 64;
+
+/// The instances of one store a `--where` edit changed, as its push sends
+/// them.
+struct PushedMatches<'a> {
+    settings_file: &'a Path,
+    service: &'a str,
+    ids: &'a [String],
+    scope: crate::bytecode::edit::PushedScope,
+    slow_import: bool,
+}
+
+impl PushedMatches<'_> {
+    /// Pushes them together, after what `studio` renames and moves first, and
+    /// reads their named values back.
+    fn push(
+        &self,
+        result: &mut Value,
+        studio: add_batch::StudioPrep,
+        properties: &[String],
+        attributes: &[String],
+    ) -> Result<()> {
+        if !studio.is_empty() {
+            result["studioApplied"] = studio.apply_in_studio()?;
+        }
+        result["push"] = crate::bytecode::edit::push_stored_instances(
+            crate::bytecode::edit::stored_instances_push(
+                self.settings_file.to_path_buf(),
+                self.ids.to_vec(),
+                self.scope,
+            ),
+            self.slow_import,
+        )?;
+        if result["push"]["pushed"] == false {
+            return Ok(());
+        }
+        let (mut stored, mut stored_rows) = SettingsBytecode::read_by_rows(self.settings_file)?;
+        let edited = self.ids.iter().collect::<HashSet<_>>();
+        let indices = (0..stored.instances.len())
+            .filter(|index| edited.contains(&stored.instances[*index].settings_id))
+            .collect::<Vec<_>>();
+        let paths = instance_paths(&stored, self.service, &indices);
+        if paths.len() > WHERE_READ_BACK_LIMIT {
+            result["studioLimit"] = json!(WHERE_READ_BACK_LIMIT);
+        }
+        let read = &paths[..paths.len().min(WHERE_READ_BACK_LIMIT)];
+        fill_rows(&mut stored, stored_rows.as_mut(), &indices[..read.len()])?;
+        let Ok(studio) =
+            crate::bytecode::edit::read_back_many_from_studio(read, properties, attributes)
+        else {
+            return Ok(());
+        };
+        let rows = studio.as_array().cloned().unwrap_or_default();
+        let mut verified = Some(rows.len() == read.len());
+        for ((row, path), index) in rows.iter().zip(read).zip(indices) {
+            match crate::bytecode::edit::read_back_verifies(
+                row,
+                &path.path_segments,
+                &stored.instances[index],
+                properties,
+                attributes,
+            ) {
+                Some(true) => {}
+                Some(false) => verified = Some(false),
+                None => {
+                    if verified == Some(true) {
+                        verified = None;
+                    }
+                }
+            }
+        }
+        if let Some(verified) = verified {
+            result["verified"] = json!(verified);
+            if let Some(push) = result.get_mut("push").and_then(Value::as_object_mut) {
+                push.remove("verified");
+            }
+        }
+        result["studio"] = studio;
+        Ok(())
+    }
+}
 
 /// `bs --where`: the assignments apply to every instance under the selected
 /// target (the whole service without one) that matches the query; `--push`
@@ -3052,75 +3197,22 @@ fn bytecode_set_property_where(mut args: BytecodeSetPropertyArgs, query: &str) -
         result["moved"] = json!(moved);
     }
     if push {
-        if !studio.is_empty() {
-            result["studioApplied"] = studio.apply_in_studio()?;
-        }
-        result["push"] = crate::bytecode::edit::push_stored_instances(
-            crate::bytecode::edit::stored_instances_push(
-                settings_file.clone(),
-                ids.clone(),
-                match moved {
-                    Some(_) => crate::bytecode::edit::PushedScope::Subtree,
-                    None => crate::bytecode::edit::PushedScope::Instance,
-                },
-            ),
-            args.slow_import,
-        )?;
         let (properties, attributes) = if args.scope.eq_ignore_ascii_case("attribute") {
             (Vec::new(), set_names)
         } else {
             (read_back_names(set_names, moved.is_some()), Vec::new())
         };
-        let (mut stored, mut stored_rows) = SettingsBytecode::read_by_rows(&settings_file)?;
-        let stored_paths = build_editor_instance_paths(&stored, &service);
-        let stored_by_id = stored
-            .instances
-            .iter()
-            .enumerate()
-            .map(|(index, instance)| (instance.settings_id.as_str(), index))
-            .collect::<HashMap<_, _>>();
-        let (indices, paths): (Vec<_>, Vec<_>) = ids
-            .iter()
-            .filter_map(|id| {
-                let index = *stored_by_id.get(id.as_str())?;
-                Some((index, stored_paths.get(index)?.clone()?))
-            })
-            .unzip();
-        if paths.len() > WHERE_READ_BACK_LIMIT {
-            result["studioLimit"] = json!(WHERE_READ_BACK_LIMIT);
-        }
-        let read = &paths[..paths.len().min(WHERE_READ_BACK_LIMIT)];
-        fill_rows(&mut stored, stored_rows.as_mut(), &indices[..read.len()])?;
-        if let Ok(studio) =
-            crate::bytecode::edit::read_back_many_from_studio(read, &properties, &attributes)
-        {
-            let rows = studio.as_array().cloned().unwrap_or_default();
-            let mut verified = Some(rows.len() == read.len());
-            for ((row, path), index) in rows.iter().zip(read).zip(indices) {
-                match crate::bytecode::edit::read_back_verifies(
-                    row,
-                    &path.path_segments,
-                    &stored.instances[index],
-                    &properties,
-                    &attributes,
-                ) {
-                    Some(true) => {}
-                    Some(false) => verified = Some(false),
-                    None => {
-                        if verified == Some(true) {
-                            verified = None;
-                        }
-                    }
-                }
-            }
-            if let Some(verified) = verified {
-                result["verified"] = json!(verified);
-                if let Some(push) = result.get_mut("push").and_then(Value::as_object_mut) {
-                    push.remove("verified");
-                }
-            }
-            result["studio"] = studio;
-        }
+        let matches = PushedMatches {
+            settings_file: &settings_file,
+            service: &service,
+            ids: &ids,
+            scope: match moved {
+                Some(_) => crate::bytecode::edit::PushedScope::Subtree,
+                None => crate::bytecode::edit::PushedScope::Instance,
+            },
+            slow_import: args.slow_import,
+        };
+        matches.push(&mut result, studio, &properties, &attributes)?;
     }
     print_json_output(&result, args.pretty)
 }
@@ -3229,58 +3321,14 @@ pub(crate) fn bytecode_rename_where(
         result["truncated"] = json!(true);
     }
     if push {
-        if !studio.is_empty() {
-            result["studioApplied"] = studio.apply_in_studio()?;
-        }
-        result["push"] = crate::bytecode::edit::push_stored_instances(
-            crate::bytecode::edit::stored_instances_push(
-                settings_file.clone(),
-                ids.clone(),
-                crate::bytecode::edit::PushedScope::Subtree,
-            ),
-            false,
-        )?;
-        let (mut after, mut after_rows) = SettingsBytecode::read_by_rows(&settings_file)?;
-        let renamed = ids.iter().collect::<HashSet<_>>();
-        let indices = (0..after.instances.len())
-            .filter(|index| renamed.contains(&after.instances[*index].settings_id))
-            .collect::<Vec<_>>();
-        let paths = instance_paths(&after, &service, &indices);
-        let read = &paths[..paths.len().min(WHERE_READ_BACK_LIMIT)];
-        if paths.len() > WHERE_READ_BACK_LIMIT {
-            result["studioLimit"] = json!(WHERE_READ_BACK_LIMIT);
-        }
-        let names = ["Name".to_string()];
-        let read_back = &indices[..indices.len().min(read.len())];
-        fill_rows(&mut after, after_rows.as_mut(), read_back)?;
-        if let Ok(studio) = crate::bytecode::edit::read_back_many_from_studio(read, &names, &[]) {
-            let rows = studio.as_array().cloned().unwrap_or_default();
-            let mut verified = Some(rows.len() == read.len());
-            for ((row, path), &index) in rows.iter().zip(read).zip(indices.iter()) {
-                match crate::bytecode::edit::read_back_verifies(
-                    row,
-                    &path.path_segments,
-                    &after.instances[index],
-                    &names,
-                    &[],
-                ) {
-                    Some(true) => {}
-                    Some(false) => verified = Some(false),
-                    None => {
-                        if verified == Some(true) {
-                            verified = None;
-                        }
-                    }
-                }
-            }
-            if let Some(verified) = verified {
-                result["verified"] = json!(verified);
-                if let Some(push) = result.get_mut("push").and_then(Value::as_object_mut) {
-                    push.remove("verified");
-                }
-            }
-            result["studio"] = studio;
-        }
+        let matches = PushedMatches {
+            settings_file: &settings_file,
+            service: &service,
+            ids: &ids,
+            scope: crate::bytecode::edit::PushedScope::Subtree,
+            slow_import: false,
+        };
+        matches.push(&mut result, studio, &["Name".to_string()], &[])?;
     }
     crate::automation::requires::note_broken(&mut result);
     print_json_output(&result, false)
@@ -3487,7 +3535,7 @@ fn set_store_properties(
         read_store_for_structure(&settings_file)?
     } else {
         let _span = crate::app::profile::span("store read for values");
-        read_for_property_edit(&settings_file)?
+        read_store_for_edit(&settings_file, read_for_property_edit(&settings_file)?)?
     };
     let service = bytecode_service_name(&document, &settings_file, &service_hint);
     let by_id = (edits
@@ -4525,7 +4573,7 @@ fn apply_property_batch_to_root(
     let _locks = lock_existing_service_stores(settings_files.values().map(PathBuf::as_path))?;
     let mut documents = BTreeMap::new();
     for (service, settings_file) in &settings_files {
-        let document = SettingsBytecode::read_file(settings_file)?;
+        let document = read_decoded_store(settings_file)?;
         let settings_id_indices = document
             .instances
             .iter()
@@ -4802,7 +4850,7 @@ fn collect_source_path_move_pairs<'a>(
     Ok(())
 }
 
-pub(super) fn preserve_source_path_extension(from: &Path, to: &mut PathBuf) {
+pub(crate) fn preserve_source_path_extension(from: &Path, to: &mut PathBuf) {
     let Some(extension) = from.extension().and_then(|value| value.to_str()) else {
         return;
     };
@@ -4820,26 +4868,110 @@ fn preserve_source_extensions_by_index(before: &[Option<PathBuf>], after: &mut [
     }
 }
 
-/// The script file each instance of a store had before an edit, by settings
-/// id.
-pub(crate) struct SourcePathsBefore(HashMap<String, PathBuf>);
+/// The script file and the folder each instance of a store had before an
+/// edit, by settings id.
+pub(crate) struct SourcePathsBefore {
+    pub(super) files: HashMap<String, PathBuf>,
+    folders: HashMap<String, PathBuf>,
+}
 
 impl SourcePathsBefore {
     /// `paths` holds one entry for each instance of `document`.
     pub(crate) fn capture(document: &SettingsBytecode, paths: &[Option<PathBuf>]) -> Self {
-        Self(
-            document
+        Self {
+            files: document
                 .instances
                 .iter()
                 .zip(paths)
                 .filter_map(|(instance, path)| Some((instance.settings_id.clone(), path.clone()?)))
                 .collect(),
-        )
+            folders: source_folders_by_index(document, paths)
+                .into_iter()
+                .map(|(index, folder)| {
+                    let id = document.instances[index].settings_id.clone();
+                    (id, folder.to_path_buf())
+                })
+                .collect(),
+        }
+    }
+
+    /// Plans the moves of the files that are no scripts of the store along
+    /// with the folders they are in, `moved` from the settings id of its
+    /// instance to its new place. One whose name is taken there stays.
+    pub(crate) fn collect_other_file_moves<'a>(
+        &self,
+        moved: impl IntoIterator<Item = (&'a str, &'a Path)>,
+        writes: &mut BTreeMap<PathBuf, Vec<u8>>,
+        removals: &mut Vec<PathBuf>,
+    ) -> Result<()> {
+        let moved = (moved.into_iter())
+            .filter_map(|(id, to)| Some((self.folders.get(id)?, to)))
+            .filter(|(from, to)| exact_path_key(from) != exact_path_key(to))
+            .collect::<Vec<_>>();
+        if moved.is_empty() {
+            return Ok(());
+        }
+        let scripts = (self.files.values()).map(|path| path_key(path));
+        let scripts = scripts.collect::<HashSet<_>>();
+        let folders = (self.folders.values()).map(|path| path_key(path));
+        let folders = folders.collect::<HashSet<_>>();
+        let mut pairs = Vec::new();
+        for (from, to) in moved {
+            let within = walkdir::WalkDir::new(from).min_depth(1).into_iter();
+            for entry in within.filter_entry(|entry| !folders.contains(&path_key(entry.path()))) {
+                let Ok(entry) = entry else { continue };
+                let place = to.join(entry.path().strip_prefix(from)?);
+                if !entry.file_type().is_dir()
+                    && !scripts.contains(&path_key(entry.path()))
+                    && (path_key(entry.path()) == path_key(&place) || !place.exists())
+                {
+                    pairs.push((entry.into_path(), place));
+                }
+            }
+        }
+        let pairs = pairs
+            .iter()
+            .map(|(from, to)| (from.as_path(), to.as_path()));
+        collect_source_path_move_pairs(pairs, writes, removals)
     }
 }
 
-/// Plans the script file moves an edit caused and returns the script paths
-/// after it, each keeping the extension its file had before.
+/// The folder of each instance below the service that holds scripts, by the
+/// `paths` of those.
+pub(crate) fn source_folders_by_index<'a>(
+    document: &SettingsBytecode,
+    paths: &'a [Option<PathBuf>],
+) -> HashMap<usize, &'a Path> {
+    let instances = &document.instances;
+    let mut holds = vec![false; instances.len()];
+    for parent in instances
+        .iter()
+        .filter_map(|instance| instance.parent_index)
+    {
+        holds[parent] = true;
+    }
+    let mut folders = HashMap::new();
+    for (index, path) in paths.iter().enumerate() {
+        let mut folder = path.as_deref().and_then(Path::parent);
+        let mut at = if holds[index] {
+            Some(index)
+        } else {
+            instances[index].parent_index
+        };
+        while let (Some(index), Some(path)) = (at, folder) {
+            at = instances[index].parent_index;
+            if at.is_none() || folders.insert(index, path).is_some() {
+                break;
+            }
+            folder = path.parent();
+        }
+    }
+    folders
+}
+
+/// Plans the file moves an edit caused, of the scripts and of what else is in
+/// their folders, and returns the script paths after it, each keeping the
+/// extension its file had before.
 pub(super) fn collect_source_path_updates(
     before: &SourcePathsBefore,
     after_document: &SettingsBytecode,
@@ -4852,7 +4984,7 @@ pub(super) fn collect_source_path_updates(
     let mut after = build_editor_source_paths_by_index(after_document, service, service_dir);
     for (instance, to) in after_document.instances.iter().zip(&mut after) {
         if let Some(to) = to
-            && let Some(from) = before.0.get(&instance.settings_id)
+            && let Some(from) = before.files.get(&instance.settings_id)
         {
             preserve_source_path_extension(from, to);
         }
@@ -4864,11 +4996,15 @@ pub(super) fn collect_source_path_updates(
             .zip(&after)
             .filter_map(|(instance, to)| {
                 let to = to.as_deref()?;
-                Some((before.0.get(&instance.settings_id)?.as_path(), to))
+                Some((before.files.get(&instance.settings_id)?.as_path(), to))
             }),
         writes,
         removals,
     )?;
+    let folders = source_folders_by_index(after_document, &after);
+    let moved = (folders.into_iter())
+        .map(|(index, to)| (after_document.instances[index].settings_id.as_str(), to));
+    before.collect_other_file_moves(moved, writes, removals)?;
     Ok(after)
 }
 
@@ -5028,13 +5164,18 @@ impl FolderSpellings {
     }
 
     /// Writes and removes the files of the edit these spellings were found
-    /// for.
+    /// for, and the folders it leaves without a file.
     pub(super) fn apply(
         &self,
         writes: &BTreeMap<PathBuf, Vec<u8>>,
         removals: &[PathBuf],
     ) -> Result<()> {
-        self.applied(write_file_mutations(writes, removals, &BTreeMap::new()))
+        self.applied(write_file_mutations(writes, removals, &BTreeMap::new()))?;
+        for store in (writes.keys().chain(removals)).filter(|path| is_store_path(path)) {
+            let service_dir = crate::project::storage::source_directory(store);
+            crate::bytecode::edit::prune_removed_source_dirs(&service_dir, removals);
+        }
+        Ok(())
     }
 
     /// `written`, the outcome of writing the edit's files, with the folders
@@ -5547,9 +5688,8 @@ pub(super) fn ensure_service_store_exists(settings_file: &Path, service_hint: &s
         .with_context(|| format!("Failed to create {}", settings_file.display()))
 }
 
-/// Reads a store for a query that answers for all of it
-/// (`SettingsBytecode::read_whole_by_rows`), pulling it first when the
-/// project does not have it yet.
+/// Reads a store for a query that answers for all of it (`read_whole_store`),
+/// pulling it first when the project does not have it yet.
 fn read_existing_service_store(
     settings_file: &Path,
 ) -> Result<(SettingsBytecode, Option<RowReader>)> {
@@ -5557,7 +5697,7 @@ fn read_existing_service_store(
     if !settings_file.exists() {
         return Err(missing_service_store_error(settings_file));
     }
-    SettingsBytecode::read_whole_by_rows(settings_file)
+    read_whole_store(settings_file)
 }
 
 pub(super) fn lock_existing_service_store(settings_file: &Path) -> Result<SettingsFileLock> {

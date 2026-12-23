@@ -4156,6 +4156,12 @@ impl LinkEnforcement {
             .any(|(_, read_only)| *read_only)
     }
 
+    /// The file `rbx lk` copies to `path` as the read-only copy of a link.
+    pub(crate) fn read_only_source_of(&self, path: &Path) -> Option<&Path> {
+        let (source, read_only) = self.mirror_to_canonical.get(&link_path_key(path))?;
+        read_only.then_some(source)
+    }
+
     pub(crate) fn read_only_package_for_path(
         &self,
         service: &str,

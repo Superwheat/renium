@@ -73,7 +73,7 @@ rbx bs Workspace Lobby --where 'is:Part Transparency>0.5' -p 'CanCollide=false' 
 rbx bss Workspace -i editor:script --str "return 1"
 rbx se src/ServerScriptService/Main.server.luau 'local speed = 16' 'local speed = 24'   # replace, check, push
 rbx se ServerScriptService.Main 'oldCall()' 'newCall()' -f src/ReplicatedStorage/Config.luau 'Rounds = 3' 'Rounds = 5'
-Get-Content -Raw draft.luau | rbx se src/ServerScriptService/Rounds.server.luau --new   # new script from stdin
+rbx se src/ServerScriptService/Rounds.server.luau --new draft.luau   # new script with the text of draft.luau
 rbx mv Workspace -i editor:id -I editor:parent --push
 rbx mv StarterGui -i editor:id --to-service ReplicatedStorage -I editor:parent
 rbx cp Workspace -i Lobby.Pad -I Props -n Pad2 --push           # copy, name the copy, push it
@@ -85,6 +85,7 @@ rbx rn Workspace -i Lobby --where 'Glass' --replace Glass Window_ --push   # Gla
 Every store command takes the target the same way: a positional name (the instance nearest the service when it is the only one of that name at its depth) or dotted path (`Lobby.Door`), `-i ID`, `-x INDEX`, `-n NAME` or `-c CLASS`.
 `bg` takes the property after the target or as `-p`, and with a target and no property prints the instance's stored properties as `in -F props` does; `bs` takes `-p`. `bg`/`bs` with no target address the service itself. Parent options (`-I`) take an ID or a dotted path. Duplicates take inline ordinals (`Borders.Border[4]`, the form compact output prints) or `--ords`.
 Use a service name or `-f STORE`, not both.
+Script files that any other tool made, renamed or deleted count at once: these commands and the reads take them in first, and moving or renaming a folder takes every file in it along.
 
 Values: `-p NAME=VALUE`, repeated for several properties at once, or one `-p NAME` with `--str`, `--num`, `--bool`, `--null` or `-j VALUE` (`-j -` reads stdin). A VALUE is JSON or plain text (`Material=Neon`, `Text=Buy now`), and each form that `tr`, `in` and `ui` print is taken back.
 A value of the wrong type is refused with an example that works, all bad values of a call or batch in one reply.
@@ -111,19 +112,19 @@ Unknown properties are rejected. `--scope property` explicitly selects a real pr
 References use `-j '{"_type":"Ref","settingsId":"editor:target"}'`; clear with `--null`. Without an ID, use `pathSegments` and `pathOrdinals`.
 
 Scripts: `rbx se FILE OLD NEW [OLD NEW ...] [-f FILE OLD NEW ...]` changes script text, checks it and pushes it in one call. FILE is a script file or its instance path (`ServerScriptService.Main`), as `sr` takes it.
-Each OLD is replaced by its NEW in order and must occur exactly once in the file as the earlier pairs left it (`--all`: every occurrence, at least one); an empty NEW deletes; `-f FILE` goes on in another file. CRLF and LF match each other, and the file keeps its own line endings.
+Each OLD is replaced by its NEW in order and must occur exactly once in the file as the earlier pairs left it (`--all`: every occurrence, at least one); an empty NEW deletes; `-f FILE` goes on in another file. CRLF and LF match each other; an unchanged line keeps its ending and a new line takes that of the line before it.
 Nothing is written unless every pair of every file applies and every changed file passes the `ck` check.
 A refusal says what to fix, so no second read: an OLD that is not there names its pair and prints the closest place with its line numbers and the file's exact text (`closest is lines 120-122 (only indentation or trailing space differs). The file has:`), one that occurs several times lists the line numbers, a syntax error names the file and line.
 The changed files are then pushed as `rbx ps FILES` pushes them.
 Text output is one line per file with its edits and new lines, then one for the push: `src/A.luau: 2 edits, lines 120-134, 201`, then `pushed, verified` (Studio holds the new source), `not pushed: Live Sync delivers it`, or `not pushed: the place is not open in Studio` (the files are written; `rbx ps FILE` opens it and pushes them). `--no-push` only writes.
 `--output-mode json` returns `files` (`file`, `edits`, `lines`) and `push` (`pushed` with `verified`, or `reason`). Options other than `-f`, `--all` and `--no-push` go before FILE; put `--` before a first OLD that starts with `-f`.
-A new script: its source on stdin (the MCP tool's `stdin`) to `rbx se src/ServerScriptService/Name.server.luau --new` writes the file with its store entry as `ba` creates one, checks it and pushes it.
+A new script: `rbx se src/ServerScriptService/Name.server.luau --new draft.luau`, or its source on stdin (the MCP tool's `stdin`) after a bare `--new`, writes the file with its store entry as `ba` creates one, checks it and pushes it. In Windows PowerShell name the file: its pipe can turn letters outside ASCII into `?`.
 The class comes from the file name (`.server.luau` Script, `.client.luau` LocalScript, `.luau` ModuleScript) and a parent the store lacks comes from Studio as for `ba`, or becomes a new `Folder` that the result names when Studio lacks it too; a file that exists is refused. `bss --str` or `--source-file` writes source through the store.
 
 Check changed scripts together with `rbx ck`, which takes the `.luau`/`.lua` files git reports as changed in the project (every script of a project that is not in git); name files, folders or scripts (`rbx ck src/ServerScriptService HonkHandler`) otherwise. It parses Luau offline without executing it; use `rbx ck -` for UTF-8 source on stdin.
 Errors include the file and syntax location, and return a failing exit code. This is not type checking, lint, or a behavior test. `se` and `ps` run this check themselves on the script files they are given and stop on its error, so no `ck` step goes before them. `rbx ps FILE --no-check` pushes a script that holds text other than Luau.
 
-`changedPaths` lists actual file changes; empty means no-op. Live Sync sends them automatically; without it, push returned paths with their settings IDs, not an entire service.
+`changedPaths` lists actual file changes; empty means no-op. A folder that changed whole is one entry with its number of files (`src/ReplicatedStorage/Shared/ (79 files)`; `--output-mode json` lists each file). Live Sync sends them automatically; without it, push returned paths with their settings IDs, not an entire service.
 
 ## Bulk and protected properties
 

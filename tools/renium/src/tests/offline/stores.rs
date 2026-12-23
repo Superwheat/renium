@@ -1394,6 +1394,7 @@ fn ui_reads_a_saved_ui_with_its_layout_and_text_and_without_defaults() {
     let fx = Fixture::new("ui-saved");
     let root = fx.path("");
     fx.write_store("StarterGui", &shop_document());
+    fx.write_source("StarterGui", 7, "print(1)\n");
     let listed = |args: &[&str]| {
         let mut command = vec!["ui"];
         command.extend(args);

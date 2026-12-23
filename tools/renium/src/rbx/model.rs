@@ -33,11 +33,10 @@ use crate::cli::{
     BytecodeExportModelArgs, BytecodeExportPlaceArgs, BytecodeImportModelArgs, BytecodeRepackArgs,
 };
 use crate::editor::paths::{
-    build_editor_instance_paths, build_editor_instance_paths_for_indices,
+    ServiceScripts, build_editor_instance_paths, build_editor_instance_paths_for_indices,
     build_editor_instance_paths_with_children, build_editor_source_paths_by_index,
     build_editor_source_paths_by_index_with_children, editor_run_context_value,
-    infer_source_script, merge_source_files as merge_service_source_files,
-    scripts_match_source_files, service_source_files,
+    infer_source_script,
 };
 use crate::project::config;
 use crate::project::layout::apply_configured_project_layout;
@@ -1810,11 +1809,6 @@ pub(crate) fn prepare_rbx_place<'a>(
 ) -> Result<impl FnOnce(PlaceImportProperties) -> Result<RbxPlaceBuild> + Send + use<'a>> {
     let database = rbx_reflection_database::get().context("Failed to load Roblox reflection DB")?;
     let phase_started = Instant::now();
-    let link_enforcement = if merge_source_files {
-        crate::editor::paths::packed_link_enforcement(src_root)?
-    } else {
-        None
-    };
     let inputs = services
         .into_iter()
         .map(|service| {
@@ -1863,18 +1857,12 @@ pub(crate) fn prepare_rbx_place<'a>(
                 None
             };
             let mut actual_source_paths = HashMap::new();
-            if merge_source_files && settings_file.exists() {
-                let files = service_source_files(&service, &service_dir)?;
-                if !scripts_match_source_files(&document, &service, &service_dir, &files) {
-                    document = document.load()?;
-                    actual_source_paths = merge_service_source_files(
-                        document.to_mut(),
-                        &service,
-                        &service_dir,
-                        link_enforcement.as_ref(),
-                        files,
-                    )?;
-                }
+            if merge_source_files
+                && settings_file.exists()
+                && let Some(scripts) = ServiceScripts::ahead_of(&settings_file, &document)?
+            {
+                document = document.load()?;
+                actual_source_paths = scripts.merge_into(document.to_mut())?;
             }
             let service_name = bytecode_service_name(&document, &settings_file, &service);
             let root_index = editor_service_root_index(&document, &service_name)
