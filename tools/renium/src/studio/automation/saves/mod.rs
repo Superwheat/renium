@@ -154,8 +154,10 @@ pub(super) fn used_keys(bridge: &BridgeServer) -> Option<String> {
     Some(json!(session_in_use(bridge)?.copy.used()).to_string())
 }
 
-pub(super) fn report(bridge: &BridgeServer) -> Option<Value> {
-    let session = session_in_use(bridge)?;
+pub(super) fn with_report(mut result: Value, bridge: &BridgeServer) -> Value {
+    let Some(session) = session_in_use(bridge) else {
+        return result;
+    };
     let activity = session.activity.lock_recover();
     let mut report = json!({
         "separate": true,
@@ -165,7 +167,8 @@ pub(super) fn report(bridge: &BridgeServer) -> Option<Value> {
     if !activity.refused.is_empty() {
         report["refused"] = json!(activity.refused);
     }
-    Some(report)
+    result["saves"] = report;
+    result
 }
 
 pub(super) struct Hold(Option<Arc<Session>>);

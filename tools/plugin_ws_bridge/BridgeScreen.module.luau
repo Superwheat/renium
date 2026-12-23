@@ -655,10 +655,10 @@ function BridgeScreen.create(gui)
 			for _ = 1, BASELINE_FRAMES do
 				RunService.Heartbeat:Wait()
 				local current = look()
-				local counted = {}
+				local moved = {}
 				for _, change in changesBetween(state, current) do
-					if not counted[change.key] then
-						counted[change.key] = true
+					if not moved[change.key] then
+						moved[change.key] = true
 						moves[change.key] = (moves[change.key] or 0) + 1
 					end
 				end

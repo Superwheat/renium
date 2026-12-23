@@ -3161,11 +3161,9 @@ pub(crate) fn start_stop_play_result(
     bridge: &BridgeServer,
     wait: PollWait<'_>,
 ) -> Result<Value> {
-    let mut result = play_result(args, bridge, wait)?;
+    let result = play_result(args, bridge, wait)?;
     #[cfg(windows)]
-    if let Some(saves) = saves::report(bridge) {
-        result["saves"] = saves;
-    }
+    let result = saves::with_report(result, bridge);
     Ok(result)
 }
 
