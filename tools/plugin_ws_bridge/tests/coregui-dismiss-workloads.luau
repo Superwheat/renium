@@ -53,6 +53,7 @@ local INSET = Vector2.new(0, 58)
 local CENTER = Vector2.new(640, 360)
 
 local SUPERCLASS = {
+	ModuleScript = "LuaSourceContainer",
 	CoreGui = "BasePlayerGui",
 	PlayerGui = "BasePlayerGui",
 	ScreenGui = "LayerCollector",
@@ -172,6 +173,13 @@ function Fake:FindFirstChildWhichIsA(className, recursive)
 		end
 	end
 	return nil
+end
+function Fake:FindFirstAncestor(name)
+	local parent = self.Parent
+	while parent and parent.Name ~= name do
+		parent = parent.Parent
+	end
+	return parent
 end
 function Fake:FindFirstAncestorWhichIsA(className)
 	local current = self.Parent
@@ -587,11 +595,8 @@ local RuntimeApi = luau.load(fs.readFile("tools/plugin_ws_bridge/BridgeRuntimeAp
 		os = virtualOs,
 		task = virtualTask,
 		DateTime = { now = function() return { UnixTimestampMillis = math.round(virtualClock * 1000) } end },
-		script = { Parent = { BridgeValueCodec = codec } },
-		require = function(module)
-			assert(module == codec)
-			return module
-		end,
+		script = { Parent = { BridgeValueCodec = codec, BridgeRun = require("./bridge-run")(codec, { game = runtimeGame }) } },
+		require = function(module) return module end,
 	},
 })()
 local api = RuntimeApi.create({}, {
@@ -1251,22 +1256,32 @@ do
 	assert(lost.parent == "Players.Player1.PlayerGui.Main.HUD" and lost.name == "Gone")
 	assert(readScreen({ wait = "Main.HUD.Gone|Main.Window", seconds = 0 }).missing == nil, "another one may still come")
 	assert(string.find(readScreen({ wait = "not Main.Gone", seconds = 1, first = true }).note, "'Gone' matched nothing", 1, true))
-	for _, home in { "StarterGui", "ReplicatedStorage", "ReplicatedFirst", "ServerScriptService", "ServerStorage" } do
+	for _, home in {
+		"StarterGui", "StarterPlayer", "StarterPack", "ReplicatedStorage", "ReplicatedFirst", "ServerScriptService",
+		"ServerStorage",
+	} do
 		services[home] = new(home, nil)
 	end
 	new("ModuleScript", new("Folder", services.ReplicatedStorage), { Name = "Round", Source = "return { over = false }" })
 	new("ModuleScript", services.ReplicatedStorage, { Name = "Trade", Source = "return { over = false }" })
 	new("ScreenGui", services.StarterGui, { Name = "Trade" })
 	for path, module in
-		{ ["Round.over"] = true, ["Round.Window"] = false, ["Round"] = false, ["Trade.over"] = false, ["Arena.over"] = false }
+		{ ["Round.over"] = "true", ["Round.Window"] = "false", Round = "false", ["Trade.over"] = "true", ["Arena.over"] = "none" }
 	do
 		started = virtualClock
 		local answer = readScreen({ wait = path, seconds = 5, first = true })
-		assert(answer.unrooted.name == string.split(path, ".")[1] and answer.module == module, path)
+		local name, member = answer.unrooted.name, answer.unrooted.member
+		assert(name == string.split(path, ".")[1] and member == string.split(path, ".")[2], path)
+		local found = api.findModules({ name = name, member = member })
+		assert((if #found.paths == 0 then "none" else tostring(found.spelled)) == module, path)
+		assert(found.gui == (name == "Trade") and #found.names == (if module == "none" then 2 else 0), path)
 		assert(virtualClock == started, "a name that is no GUI is told at once")
 		assert(readScreen({ wait = path, seconds = 0.1 }).unrooted == nil, "and waited for when asked again")
 	end
-	assert(api.namesModule({ name = "Round", member = "over" }).found)
+	local tally = new("ModuleScript", services.Workspace, { Name = "Tally", Source = "return { count = 0 }" })
+	assert(api.findModules({ name = "Tally", member = "count" }).anywhere)
+	assert(api.findModules({ name = "Tally", member = "cuont" }).anywhere == false, "nothing in the place has this member")
+	tally:Destroy()
 	gui("TextButton", hud, "Terms", 0, 0, 10, 10, { Text = "Terms and Conditions" })
 	assert(readScreen({ wait = "Main::Terms and Conditions", seconds = 0 }).met, "a label may hold the word and")
 	local gone = virtualClock + 0.2

@@ -378,10 +378,18 @@ do
 		StudioTestService = {},
 		UserInputService = {},
 	}
+	local codec = { decodeNumber = tonumber }
+	local game = { GetService = function(_, name) return assert(services[name], name) end }
 	local api = load("BridgeRuntimeApi", {
-		game = { GetService = function(_, name) return assert(services[name], name) end },
+		game = game,
 		loadstring = function(source, name) return luau.load(source, { debugName = name }) end,
-		script = { Parent = { BridgeValueCodec = { decodeNumber = tonumber }, BridgeWatchdog = load("BridgeWatchdog") } },
+		script = {
+			Parent = {
+				BridgeValueCodec = codec,
+				BridgeWatchdog = load("BridgeWatchdog"),
+				BridgeRun = require("./bridge-run")(codec, { game = game }),
+			},
+		},
 		require = function(module) return module end,
 	}).create({ fetch = sleep, hold = function(seconds) now += seconds end }, {
 		runtimeId = "watchdog-test",

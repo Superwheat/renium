@@ -143,8 +143,8 @@ local RuntimeApi = luau.load(fs.readFile("tools/plugin_ws_bridge/BridgeRuntimeAp
 	environment = {
 		game = place,
 		task = { delay = function() end },
-		script = { Parent = { BridgeValueCodec = codec } },
-		require = function() return codec end,
+		script = { Parent = { BridgeValueCodec = codec, BridgeRun = require("./bridge-run")(codec, { game = place }) } },
+		require = function(module) return module end,
 	},
 })()
 local api = RuntimeApi.create({}, { runtimeId = "reasons", bridgeRole = "play-server" })

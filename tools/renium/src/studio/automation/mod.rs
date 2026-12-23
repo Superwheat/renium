@@ -42,6 +42,7 @@ mod looks;
 mod microprofiler;
 pub(crate) mod monitor;
 pub(crate) mod network;
+mod own_lines;
 mod play_names;
 pub(crate) mod property_access;
 mod recording;
@@ -60,7 +61,7 @@ pub(crate) mod test_processes;
 mod wait_parts;
 
 pub(crate) use console::{
-    attach_step_errors, get_console_output_command, get_console_output_result,
+    attach_step_errors, console_entry_line, get_console_output_command, get_console_output_result,
 };
 pub(crate) use input::input_result;
 pub(crate) use recording::{end as record_end_result, start as record_start_result};
@@ -159,7 +160,8 @@ pub(crate) fn execute_luau_command(mut args: ExecuteLuauArgs) -> Result<()> {
     let mut result = match daemon_result(op::LUAU, None, parameters, false, Some(&args.bridge)) {
         Err(error) if text => {
             let error = format!("{error:#}");
-            crate::app::output::write_stderr(format_args!("error: {error}"));
+            let shown = shown_luau_text(&error, &[], save_luau_overflow);
+            crate::app::output::write_stderr(format_args!("error: {shown}"));
             // A child a script removed, or one not replicated, is still saved.
             if let Some(holds) = crate::bytecode::saved_children_line(&error) {
                 crate::app::output::write_stderr(format_args!("{holds}"));
@@ -274,10 +276,10 @@ fn luau_body(result: &Value) -> String {
     lines.join("\n")
 }
 
-/// The closing lines of a plain run: whatever else the result carries for
-/// the reader to act on (`syncReview`, `listeners`) as one `note:` line, and
-/// the daemon's advice on spending fewer tokens as a `hint:` line. They are
-/// printed after a cut, so a long result does not lose them.
+/// The closing lines of a plain run: its `note`, whatever else the result
+/// carries for the reader to act on (`syncReview`, `listeners`) as one more
+/// `note:` line, and the daemon's advice on spending fewer tokens as a `hint:`
+/// line. They are printed after a cut, so a long result does not lose them.
 fn luau_trailer(result: &Value) -> Vec<String> {
     let notes = result
         .as_object()
@@ -291,6 +293,7 @@ fn luau_trailer(result: &Value) -> Vec<String> {
                     | "results"
                     | "output"
                     | "timeoutSeconds"
+                    | "note"
                     | "hint"
                     | "nativeProfile"
                     | "watchdog"
@@ -299,10 +302,13 @@ fn luau_trailer(result: &Value) -> Vec<String> {
         .map(|(key, value)| (key.clone(), value.clone()))
         .collect::<Map<String, Value>>();
     let mut lines = Vec::new();
+    if let Some(note) = result["note"].as_str() {
+        lines.push(format!("note: {note}"));
+    }
     if !notes.is_empty() {
         lines.push(format!("note: {}", Value::Object(notes)));
     }
-    if let Some(hint) = result.get("hint").and_then(Value::as_str) {
+    if let Some(hint) = result["hint"].as_str() {
         lines.push(format!("hint: {hint}"));
     }
     lines
@@ -346,21 +352,32 @@ fn collected_text(result: &Value) -> String {
 /// tokens each.
 const LUAU_TEXT_LIMIT: usize = 12_000;
 
-/// The text cut at the limit, on a line end when one is near, and how many
-/// characters it holds in all; None for text within the limit.
-fn cut_luau_text(text: &str) -> Option<(&str, usize)> {
-    let (limit, _) = text.char_indices().nth(LUAU_TEXT_LIMIT)?;
-    let shown = &text[..limit];
-    let shown = match shown.rfind('\n') {
-        Some(line_end) if line_end >= limit - limit / 4 => &shown[..line_end],
-        _ => shown,
+/// The start and the end of a text past the limit, two thirds and one third of
+/// what is shown, cut on line ends when they are near; None for text within
+/// the limit.
+fn cut_luau_text(text: &str) -> Option<(&str, &str)> {
+    let total = text.chars().count();
+    if total <= LUAU_TEXT_LIMIT {
+        return None;
+    }
+    let byte_at = |at: usize| text.char_indices().nth(at).map_or(0, |(byte, _)| byte);
+    let end = LUAU_TEXT_LIMIT / 3;
+    let first = &text[..byte_at(LUAU_TEXT_LIMIT - end)];
+    let last = &text[byte_at(total - end)..];
+    let first = match first.rfind('\n') {
+        Some(line_end) if line_end >= first.len() - first.len() / 4 => &first[..line_end],
+        _ => first,
     };
-    Some((shown, text.chars().count()))
+    let last = match last.find('\n') {
+        Some(line_end) if line_end <= last.len() / 4 => &last[line_end + 1..],
+        _ => last,
+    };
+    Some((first, last))
 }
 
-/// What a run's text prints as: the body, cut past the limit with a line
-/// that says how much was left out and where `saved` put all of it, then the
-/// closing lines.
+/// What a run's text prints as: the body, its middle left out past the limit
+/// for a line that says how much that is and where `saved` put all of it,
+/// then the closing lines.
 fn shown_luau_text(
     body: &str,
     trailer: &[String],
@@ -368,20 +385,23 @@ fn shown_luau_text(
 ) -> String {
     let mut lines = match cut_luau_text(body) {
         None => vec![body.to_string()],
-        Some((shown, total)) => {
+        Some((first, last)) => {
+            let from = first.chars().count();
+            let left = body[first.len()..body.len() - last.len()].trim_matches('\n');
             let rest = match saved(body) {
                 Some(file) => format!(
-                    "all of it is in {file}. Read with `rbx l --read-output \"{file}\" --offset {}`",
-                    shown.chars().count()
+                    "all of it is in {file}. Read with `rbx l --read-output \"{file}\" --offset {from}`"
                 ),
                 None => "return less, or write all of it with --out FILE".to_string(),
             };
             vec![
-                shown.to_string(),
+                first.to_string(),
                 format!(
-                    "... (cut: {} of {total} characters shown; {rest})",
-                    shown.chars().count()
+                    "... ({} lines, {} characters left out here; {rest})",
+                    left.lines().count(),
+                    left.chars().count()
                 ),
+                last.to_string(),
             ]
         }
     };
@@ -634,7 +654,7 @@ fn call_execute_luau(
     response_padding: f64,
 ) -> Result<Value> {
     let mut request = luau_request(code, chunk_name, target, timeout)?;
-    play_names::add_play_names(&mut request, target, bridge);
+    play_names::add_play_names(&mut request, bridge);
     bridge.call_for_selector_with_timeout(
         "executeLuau",
         request,
@@ -684,7 +704,7 @@ fn ensure_luau_ok_in_context(
         let label = luau_context_label(result, player);
         match error.downcast::<crate::app::output::LuauRunFailure>() {
             Ok(run) => run
-                .with_event_wait_hint(code)
+                .with_event_wait_hint()
                 .with_hint(code.and_then(|code| crate::app::output::luau_code_hint(code, result)))
                 .in_context(&label)
                 .into(),
@@ -721,17 +741,15 @@ fn user_luau_request(
 /// What a Play run says when its Studio's plugin predates kept runners.
 const LISTENERS_ENDED: &str = "ended with the chunk: this Studio runs an older Renium plugin; restart Studio to load the installed one";
 
-/// Drops what the plugin says about a kept runner (`background`, its
-/// `executionId`): the caller has nothing to do with either, and a text
-/// result would print them as a note on every Play run. A Play runner that
-/// was asked to stay and did not says so as `listeners`, since whatever the
-/// chunk connected is gone.
+/// Drops what the plugin says about a kept runner (`background`): the caller
+/// has nothing to do with it, and a text result would print it as a note on
+/// every Play run. A Play runner that was asked to stay and did not says so as
+/// `listeners`, since whatever the chunk connected is gone.
 fn strip_kept_runner_fields(result: &mut Value) {
     let Some(map) = result.as_object_mut() else {
         return;
     };
     let kept = map.remove("background") == Some(Value::Bool(true));
-    map.remove("executionId");
     let ran_in_play =
         map.get("runner") == Some(&Value::Bool(true)) && map.get("ok") == Some(&Value::Bool(true));
     if ran_in_play && !kept {
@@ -864,118 +882,19 @@ fn is_missing_detached_runner(result: &Value) -> bool {
             .is_some_and(|error| error.contains("No detached runner named "))
 }
 
-fn locate_luau_error(result: &mut Value, file: &Path, written: &str) {
+/// Shows the line of a file an error is on under the error that names it.
+fn quote_own_line(result: &mut Value, written: &str) {
     let Some(error) = result["error"].as_str() else {
         return;
     };
-    let Some(line) = error.lines().find_map(|line| {
-        if !line.contains("Renium") {
-            return None;
-        }
-        line.split(':')
-            .skip(1)
-            .find_map(|n| n.trim().parse::<usize>().ok())
-    }) else {
-        return;
-    };
-    let offset = result["runnerOffset"].as_u64().unwrap_or_default() as usize;
-    if result["runner"] == true && offset == 0 {
-        return;
+    let end = error.find('\n').unwrap_or(error.len());
+    let (first, rest) = error.split_at(end);
+    let source = own_lines::first_own_line(first)
+        .and_then(|line| Some((line, written.lines().nth(line.checked_sub(1)?)?)));
+    if let Some((line, source)) = source {
+        let source = source.trim().chars().take(200).collect::<String>();
+        result["error"] = json!(format!("{first}\n  {line} | {source}{rest}"));
     }
-    let Some(number) = line.checked_sub(offset).filter(|n| *n > 0) else {
-        return;
-    };
-    if let Some(source) = written.lines().nth(number - 1) {
-        let excerpt = source.trim().chars().take(200).collect::<String>();
-        result["error"] = json!(format!("{}:{number} | {excerpt}\n{error}", file.display()));
-    }
-}
-
-/// Names the lines of the caller's chunk in the errors of its run as `line N`,
-/// each once, in place of those of the script Renium wrapped it in.
-fn name_own_lines(result: &mut Value) {
-    let Some(offset) = result["runnerOffset"].as_u64() else {
-        return;
-    };
-    if let Some(error) = result["error"].as_str() {
-        result["error"] = json!(own_lines(error, offset));
-    }
-    for entry in result["consoleErrors"].as_array_mut().into_iter().flatten() {
-        let text = match entry {
-            Value::Object(fields) => fields.get_mut("message"),
-            text => Some(text),
-        };
-        if let Some(text) = text
-            && let Some(message) = text.as_str()
-        {
-            *text = json!(own_lines(message, offset));
-        }
-    }
-}
-
-fn own_lines(text: &str, offset: u64) -> String {
-    static PLACE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(
-            r"(?:[\w.]+\.)?__Renium(?:Client|Server)Runner_\d+:(\d+)(:)?( function \S+)?",
-        )
-        .expect("valid runner place pattern")
-    });
-    let mut lines = Vec::<String>::new();
-    for line in text.lines() {
-        let mut wrapper = false;
-        let named = PLACE.replace_all(line, |place: &regex::Captures| {
-            let number = place[1].parse::<u64>().unwrap_or_default();
-            wrapper |= number <= offset;
-            let colon = place.get(2).map_or("", |colon| colon.as_str());
-            let function = place.get(3).map_or("", |function| function.as_str());
-            format!("line {}{colon}{function}", number.saturating_sub(offset))
-        });
-        let told = lines
-            .last()
-            .is_some_and(|last| last.starts_with(&format!("{named}:")));
-        if !(wrapper && !lines.is_empty() || told) {
-            lines.push(named.into_owned());
-        }
-    }
-    lines.join("\n")
-}
-
-#[test]
-fn an_error_names_the_lines_the_caller_wrote() {
-    for (raw, told) in [
-        (
-            "ServerScriptService.__ReniumServerRunner_12:45: here\nServerScriptService.__ReniumServerRunner_12:45\nServerScriptService.__ReniumServerRunner_12:42",
-            "line 3: here",
-        ),
-        (
-            "Players.Ann.PlayerScripts.__ReniumClientRunner_3:44: bad\nPlayers.Ann.PlayerScripts.__ReniumClientRunner_3:44 function buy\nPlayers.Ann.PlayerScripts.__ReniumClientRunner_3:47\nPlayers.Ann.PlayerScripts.__ReniumClientRunner_3:42",
-            "line 2: bad\nline 2 function buy\nline 5",
-        ),
-        (
-            "ServerScriptService.Shop:9: no pet\nServerScriptService.Shop:9 function buy\nServerScriptService.__ReniumServerRunner_1:43\nServerScriptService.__ReniumServerRunner_1:42",
-            "ServerScriptService.Shop:9: no pet\nServerScriptService.Shop:9 function buy\nline 1",
-        ),
-    ] {
-        let mut result = json!({ "runner": true, "runnerOffset": 42, "error": raw });
-        name_own_lines(&mut result);
-        assert_eq!(result["error"], told);
-    }
-}
-
-#[test]
-fn runner_source_lines_account_for_the_wrapper() {
-    let mut result = json!({"runner":true,"runnerOffset":39,"error":"Player.__ReniumClientRunner_7:41: bad value"});
-    locate_luau_error(
-        &mut result,
-        Path::new("probe.luau"),
-        "local a=1\nreturn a.foo",
-    );
-    assert!(
-        result["error"]
-            .as_str()
-            .unwrap()
-            .starts_with("probe.luau:2 | return a.foo")
-    );
 }
 
 pub(crate) fn execute_luau_result(args: ExecuteLuauArgs, bridge: &BridgeServer) -> Result<Value> {
@@ -1035,7 +954,11 @@ pub(crate) fn execute_luau_result(args: ExecuteLuauArgs, bridge: &BridgeServer) 
         .unwrap_or(DEFAULT_LUAU_TIMEOUT_SECONDS)
         .max(0.1);
     let mut request = user_luau_request(&code, target, timeout, &args.runner)?;
-    play_names::add_play_names(&mut request, target, bridge);
+    if !sent_whole {
+        let file = args.file.as_deref().and_then(Path::file_name);
+        request["file"] = json!(file.map(|name| name.to_string_lossy()));
+    }
+    play_names::add_play_names(&mut request, bridge);
     let kept = request.get("keepAliveSeconds").is_some();
     let mut result = bridge.call_for_selector_with_timeout(
         "executeLuau",
@@ -1052,11 +975,11 @@ pub(crate) fn execute_luau_result(args: ExecuteLuauArgs, bridge: &BridgeServer) 
             "{error} before its {timeout} s: this Studio runs an older Renium plugin; restart Studio to load the installed one"
         ));
     }
-    if let Some(file) = args.file.as_deref() {
-        locate_luau_error(&mut result, file, &written);
+    play_names::Explainer::new(bridge, target, player).explain_run(&written, &mut result);
+    if !sent_whole {
+        quote_own_line(&mut result, &written);
     }
-    name_own_lines(&mut result);
-    play_names::Explainer::new(bridge, target, player).explain_run(&mut result);
+    own_lines::name_own_lines(&mut result);
     ensure_luau_ok_in_context(&result, player, Some(&code))?;
     if args.runner.detach.is_some() && result.get("detached").is_none() {
         bail!("The Studio plugin predates detached runners; run rbx setup and restart Studio");
@@ -1296,54 +1219,37 @@ pub(crate) fn package_action_command(
     print_json_output(&result, false)
 }
 
+/// Waits for the client `player` names while one may still join. Without a Play
+/// session, or when every client there is known and none is it, says so at once.
 fn wait_for_player_bridge(bridge: &BridgeServer, player: &str, wait_seconds: f64) -> Result<()> {
-    // Without a Play session nothing can join, and a client index above the
-    // number of clients the running session has can never match; say so now
-    // instead of after the whole wait.
-    let runtimes = bridge.list_bridge_clients();
-    let servers = runtimes
-        .iter()
-        .filter(|entry| entry["role"] == BRIDGE_ROLE_PLAY_SERVER)
-        .count();
-    let clients = runtimes
-        .iter()
-        .filter(|entry| entry["role"] == BRIDGE_ROLE_PLAY_CLIENT)
-        .count();
-    if servers == 0 && clients == 0 {
-        bail!(
-            "No Play session is running, so no client matches player selector '{player}'; `rbx play -s` starts one"
-        );
-    }
-    if let Ok(index) = player.parse::<usize>()
-        && clients > 0
-        && index > clients
-    {
-        bail!(
-            "Player selector '{player}' asks for client {index}, but the session has {clients}; ordinary Play has one client, `rbx play --add-players N` adds more"
-        );
-    }
-    if bridge.wait_for_ready_player(player, Duration::from_secs_f64(wait_seconds.max(1.0))) {
+    let joins =
+        |seconds: f64| bridge.wait_for_ready_player(player, Duration::from_secs_f64(seconds));
+    if joins(0.0) {
         return Ok(());
     }
-    let connected = bridge
-        .list_bridge_clients()
-        .iter()
-        .map(|entry| {
-            format!(
-                "{} {} pid {}",
-                entry["role"].as_str().unwrap_or("?"),
-                entry
-                    .get("playerName")
-                    .or_else(|| entry.get("placeName"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("?"),
-                entry["pid"]
-            )
-        })
-        .collect::<Vec<_>>()
-        .join("; ");
+    let clients = bridge.play_clients();
+    if clients.is_empty()
+        && bridge
+            .play_runtime_for_selector(BridgeTarget::Server, None)
+            .is_none()
+    {
+        bail!("No Play session is running; `rbx play -s` starts one");
+    }
+    let is_number = BridgeServer::client_number(Some(player)).is_some();
+    let known =
+        !clients.is_empty() && (is_number || clients.iter().all(|(name, _)| !name.is_empty()));
+    if !known && joins(wait_seconds.max(1.0)) {
+        return Ok(());
+    }
+    let clients = bridge.play_clients();
+    let named = clients.iter().zip(1..);
+    let named = named.map(|((name, _), number)| format!("{name} (-p {number})"));
+    let has = match clients.is_empty() {
+        true => "no client yet".to_string(),
+        false => named.collect::<Vec<_>>().join(", "),
+    };
     bail!(
-        "No connected play client matches player selector '{player}'. Connected: {connected}; `rbx play --add-players 1` adds a client, `rbx play -s` starts a session"
+        "No client of this Play is {player}; it has {has}. `rbx play --add-players 1` adds one more"
     )
 }
 
@@ -5408,6 +5314,15 @@ fn check_condition(condition: &str) -> Result<()> {
     wait_condition_body(condition).map(drop)
 }
 
+/// The condition of `rbx wait`. The server has no screen, so there one that
+/// could name a place on it is Luau.
+fn asked_condition(args: &WaitUntilArgs) -> String {
+    match args.server && screen_condition(&args.condition) {
+        true => format!("({})", args.condition),
+        false => args.condition.clone(),
+    }
+}
+
 /// The body of the probe function a wait runs each check: a single expression
 /// is returned from it, and a chunk (statements with their own `return`) runs
 /// as is.
@@ -5447,8 +5362,8 @@ fn returning_body(source: &str, label: &str) -> Result<String> {
 /// result body also whether that body ran cleanly plus its value or error, so
 /// the observation reaches the daemon through the runner's own serialization.
 /// An unmet one returns `false`, its value or error and whether the loaded
-/// game gave that same error for the whole slice; with `strict` the first
-/// error ends the slice.
+/// game (only a client tells when it is) gave that same error for the whole
+/// slice; with `strict` the first error ends the slice.
 fn wait_probe_code(
     body: &str,
     result_body: Option<&str>,
@@ -5456,17 +5371,19 @@ fn wait_probe_code(
     interval: f64,
     strict: bool,
 ) -> String {
+    let shown = play_names::shown_in_luau("value");
     let met = match result_body {
         Some(result_body) => format!(
-            "\t\t\treturn true, (type(value) == 'table' and game:GetService('HttpService'):JSONEncode(value) or tostring(value)), pcall(function()\n\
+            "\t\t\treturn true, {shown}, pcall(function()\n\
              {result_body}\n\
              \t\t\tend)"
         ),
-        None => "\t\t\treturn true, (type(value) == 'table' and game:GetService('HttpService'):JSONEncode(value) or tostring(value))".to_string(),
+        None => format!("\t\t\treturn true, {shown}"),
     };
     format!(
         "local deadline = os.clock() + {slice}\n\
          local lastError\n\
+         local function isLoaded() return game:GetService('RunService'):IsServer() or game:IsLoaded() end\n\
          \twhile true do\n\
          \t\tlocal returned, ok, value = false, false, 'the condition has not returned yet'\n\
          \t\tlocal check = task.spawn(function()\n\
@@ -5480,10 +5397,10 @@ fn wait_probe_code(
          {met}\n\
          \t\tend\n\
          \t\tif not returned then pcall(task.cancel, check) end\n\
-         \t\tvalue = tostring(value)\n\
+         \t\tvalue = {shown}\n\
          \t\tlocal failed = returned and not ok\n\
          \t\tif failed and {strict} then return false, value, true end\n\
-         \t\tlastError = failed and game:IsLoaded() and (lastError == nil or lastError == value) and value\n\
+         \t\tlastError = failed and isLoaded() and (lastError == nil or lastError == value) and value\n\
          \t\tif os.clock() >= deadline then return false, value, lastError ~= false end\n\
          \t\ttask.wait(math.min({interval}, deadline - os.clock()))\n\
          \tend",
@@ -5493,30 +5410,29 @@ fn wait_probe_code(
 /// The wait record for a met condition. With a result expression, a clean
 /// evaluation adds `result`; a failing one turns the record into a failure
 /// that still says the condition was met, so the caller does not wait again.
-fn met_condition_result(args: &WaitUntilArgs, outcome: &LuauTaskOutcome, elapsed: f64) -> Value {
+fn met_condition_result(
+    args: &WaitUntilArgs,
+    value: &Value,
+    observed: Option<Result<Value, String>>,
+    elapsed: f64,
+) -> Value {
     let mut record = json!({
         "ok": true,
         "action": "wait",
         "condition": args.condition,
-        "value": outcome.detail,
+        "value": value,
         "elapsedSeconds": elapsed,
     });
-    if args.result.is_none() {
-        return record;
-    }
-    let observed = returned_value(&json!({ "results": outcome.results.get(3..) }));
-    if outcome.results.get(2).and_then(Value::as_bool) == Some(true) {
-        record["result"] = observed;
-    } else {
-        record["ok"] = json!(false);
-        record["conditionMet"] = json!(true);
-        let error = match &observed {
-            Value::String(message) => message.clone(),
-            other => other.to_string(),
-        };
-        record["error"] = json!(format!(
-            "The condition was met, but the result expression failed: {error}"
-        ));
+    match observed {
+        None => {}
+        Some(Ok(result)) => record["result"] = result,
+        Some(Err(error)) => {
+            record["ok"] = json!(false);
+            record["conditionMet"] = json!(true);
+            record["error"] = json!(format!(
+                "The condition was met, but the result expression failed: {error}"
+            ));
+        }
     }
     record
 }
@@ -5581,7 +5497,8 @@ pub(crate) fn wait_until_result(args: &WaitUntilArgs, bridge: &BridgeServer) -> 
         .transpose()?;
     let settles = target == BridgeTarget::Client && result_body.is_some() && !args.screen.no_settle;
     let in_probe = result_body.as_deref().filter(|_| !settles && !on_screen);
-    let mut explainer = play_names::Explainer::new(bridge, target, player);
+    let explains = || play_names::Explainer::new(bridge, target, player);
+    let mut explainer = explains();
     let timeout = args.timeout.max(0.1);
     let polled = args
         .slice
@@ -5595,31 +5512,55 @@ pub(crate) fn wait_until_result(args: &WaitUntilArgs, bridge: &BridgeServer) -> 
         f64::INFINITY
     };
     let mut first = true;
+    let mut near_module = None;
     let read_result = |body: &str| {
         let code = format!("return pcall(function()\n{body}\nend)");
         run_luau_task(bridge, target, player, &code, DEFAULT_LUAU_TIMEOUT_SECONDS)
     };
+    // What the result body returned, `true` and its values, or `false` and its
+    // error, with what a read that failed there could have meant.
+    let observed = |body: &str, unnamed: &[Value], returned: &[Value]| {
+        let mut explainer = explains();
+        explainer.unnamed = unnamed.to_vec();
+        let mut value = returned_value(&json!({ "results": returned.get(1..) }));
+        if returned.first() == Some(&json!(true)) {
+            explainer.explain_fields(body, &mut value);
+            return Ok(value);
+        }
+        let error = value
+            .as_str()
+            .map_or_else(|| value.to_string(), str::to_string);
+        let said = explainer.said(body, &error);
+        Err(said.map_or(error.clone(), |said| format!("{error}; {said}")))
+    };
     loop {
         let slice = (polled - elapsed()).clamp(0.0, WAIT_PROBE_SLICE_SECONDS);
+        // What never comes shows in the first second.
+        let slice = if elapsed() < 1.0 {
+            slice.min(1.0)
+        } else {
+            slice
+        };
         let mut seen = Value::Null;
         let mut outcome = if on_screen {
-            let slice = if elapsed() < 1.0 {
-                slice.min(1.0)
-            } else {
-                slice
-            };
             let request = json!({ "wait": args.condition, "seconds": slice, "first": first });
             seen = read_screen(bridge, player, request)?;
-            if std::mem::take(&mut first) && seen["unrooted"].is_object() {
-                match move_to_module(args, bridge, &seen["unrooted"], seen["module"] == true) {
-                    Some(run_with) => return Ok(json!({ "runWith": run_with })),
-                    None => continue,
+            if std::mem::take(&mut first)
+                && let Some(name) = seen["unrooted"]["name"].as_str()
+            {
+                let member = seen["unrooted"]["member"].as_str();
+                let place = play_names::find_modules(bridge, name, member).unwrap_or_default();
+                if let Some(run_with) = move_to_module(args, name, &place) {
+                    return Ok(json!({ "runWith": run_with }));
                 }
+                near_module = play_names::near_module(name, &place);
+                continue;
             }
             LuauTaskOutcome {
                 success: seen["met"] == true,
-                detail: seen["state"].clone(),
-                results: vec![seen["met"].clone(), seen["state"].clone()],
+                detail: seen["state"].take(),
+                results: Vec::new(),
+                unnamed: Vec::new(),
             }
         } else {
             let code = wait_probe_code(&body, in_probe, slice, interval, args.strict);
@@ -5629,16 +5570,18 @@ pub(crate) fn wait_until_result(args: &WaitUntilArgs, bridge: &BridgeServer) -> 
         let waited = elapsed();
         if outcome.success {
             let screen = settles.then(|| read_screen(bridge, player, json!({ "settle": true })));
-            if in_probe.is_none()
-                && let Some(body) = &result_body
-            {
-                outcome.results.truncate(2);
-                outcome.results.extend(read_result(body)?.results);
-            }
-            let mut record = met_condition_result(args, &outcome, waited);
-            if let Some(result) = record.get_mut("result") {
-                explainer.explain_fields(result);
-            }
+            let observed = match result_body.as_deref() {
+                None => None,
+                Some(body) if in_probe.is_some() => {
+                    let returned = outcome.results.get(2..).unwrap_or_default();
+                    Some(observed(body, &outcome.unnamed, returned))
+                }
+                Some(body) => {
+                    let read = read_result(body)?;
+                    Some(observed(body, &read.unnamed, &read.results))
+                }
+            };
+            let mut record = met_condition_result(args, &outcome.detail, observed, waited);
             if let Some(screen) = screen {
                 add_screen(&mut record, screen, &args.screen);
             }
@@ -5647,6 +5590,7 @@ pub(crate) fn wait_until_result(args: &WaitUntilArgs, bridge: &BridgeServer) -> 
             }
             return Ok(record);
         }
+        explainer.unnamed = std::mem::take(&mut outcome.unnamed);
         let detail = outcome.detail.as_str().unwrap_or_default();
         let failing = outcome.results.get(2) == Some(&Value::Bool(true));
         let timed_out = waited >= timeout;
@@ -5654,14 +5598,27 @@ pub(crate) fn wait_until_result(args: &WaitUntilArgs, bridge: &BridgeServer) -> 
         let missing = seen["missing"]["parent"]
             .as_str()
             .zip(seen["missing"]["name"].as_str());
-        let explain = || match missing {
-            Some((parent, name)) => explain_missing(bridge, target, player, parent, name, waited)
-                .map_or((None, false), |(reason, lasting)| (Some(reason), lasting)),
-            None if on_screen => (None, false),
-            None => explain_error(bridge, target, player, &body, detail, waited),
+        let mut explain = || match missing {
+            Some((parent, name)) => {
+                let (reason, lasting) =
+                    explain_missing(bridge, target, player, parent, name, waited)
+                        .unwrap_or_default();
+                let reasons = [Some(reason), near_module.clone()];
+                let reasons = reasons
+                    .into_iter()
+                    .flatten()
+                    .filter(|said| !said.is_empty());
+                (reasons.collect::<Vec<_>>(), lasting)
+            }
+            None if on_screen => (Vec::new(), false),
+            None => match explainer.never_holds(&body) {
+                Some(said) => (vec![said], true),
+                None => explain_error(&mut explainer, bridge, &body, detail, waited),
+            },
         };
         if !(timed_out || args.strict && failing) {
-            if (failing || missing.is_some()) && !args.tolerant && waited >= next_look {
+            let may_last = failing || missing.is_some() || next_look == 0.0 && !on_screen;
+            if may_last && !args.tolerant && waited >= next_look {
                 next_look = waited * 2.0;
                 let (reason, lasts) = explain();
                 lasting = lasts.then_some(reason);
@@ -5673,29 +5630,28 @@ pub(crate) fn wait_until_result(args: &WaitUntilArgs, bridge: &BridgeServer) -> 
                 return Ok(json!({ "polling": true }));
             }
         }
-        let result = result_body.as_deref().map(|body| match read_result(body) {
-            Ok(read) if read.success => {
-                let mut value = returned_value(&json!({ "results": read.results.get(1..) }));
-                explainer.explain_fields(&mut value);
-                value
-            }
-            Ok(read) => json!({ "error": read.detail }),
-            Err(error) => json!({ "error": format!("{error:#}") }),
+        let result = result_body.as_deref().map(|body| {
+            let read = read_result(body).map_err(|error| format!("{error:#}"));
+            read.and_then(|read| observed(body, &read.unnamed, &read.results))
+                .unwrap_or_else(|error| json!({ "error": error }))
         });
         let look = if on_screen {
             wait_parts::Stopped::default()
         } else {
             look_at_condition(bridge, target, player, &body)
         };
-        let reason = lasting.unwrap_or_else(|| explain().0).or_else(|| {
-            let (parent, name) = look.missing.as_ref()?;
-            Some(explain_missing(bridge, target, player, parent, name, waited)?.0)
-        });
+        let mut reasons = lasting.unwrap_or_else(|| explain().0);
+        if reasons.is_empty()
+            && let Some((parent, name)) = &look.missing
+        {
+            let missing = explain_missing(bridge, target, player, parent, name, waited);
+            reasons.extend(missing.map(|(reason, _)| reason));
+        }
         let mut why = look
             .said
             .filter(|_| !failing)
             .into_iter()
-            .chain(reason)
+            .chain(reasons)
             .collect::<Vec<_>>();
         let screen = (target == BridgeTarget::Client)
             .then(|| look_at_screen(bridge, player, look.element.as_deref(), &mut why))
@@ -5713,7 +5669,13 @@ pub(crate) fn wait_until_result(args: &WaitUntilArgs, bridge: &BridgeServer) -> 
         } else if timed_out {
             wait_timed_out_result(&args.condition, timeout, &outcome.detail, waited, &why)
         } else {
-            why.insert(0, format!("Wait expression failed: {detail}"));
+            why.insert(
+                0,
+                match failing || on_screen {
+                    true => format!("Wait expression failed: {detail}"),
+                    false => "This condition cannot come true".to_string(),
+                },
+            );
             why.push(if args.strict {
                 "Check it with `rbx l`".to_string()
             } else {
@@ -5736,30 +5698,30 @@ pub(crate) fn wait_until_result(args: &WaitUntilArgs, bridge: &BridgeServer) -> 
     }
 }
 
-/// `Round.over` is a path and Luau alike. When nothing on the screen has the
-/// name `asked` but a module does, the request has to run again as Luau where
-/// that module is: on the server, unless the caller chose a client that has it
-/// too. Answers what changes in its parameters.
-fn move_to_module(
-    args: &WaitUntilArgs,
-    bridge: &BridgeServer,
-    asked: &Value,
-    on_client: bool,
-) -> Option<Value> {
+/// `Round.over` is a path and Luau alike. When nothing on the screen has its
+/// first `name` but a module of the `place` does, the request has to run again
+/// as Luau where that module is: on the server, unless the caller chose a
+/// client that has it too. Answers what changes in its parameters.
+fn move_to_module(args: &WaitUntilArgs, name: &str, place: &Value) -> Option<Value> {
+    let path = place["paths"][0].as_str()?;
+    if place["gui"] == true || place["spelled"] != true && place["anywhere"] != false {
+        return None;
+    }
     let condition = format!("({})", args.condition);
     validate_luau_syntax(&format!("return {condition}")).ok()?;
-    let on_server = (args.client_chosen || !on_client)
-        && ask_play_server(bridge, "namesModule", asked.clone())
-            .is_some_and(|answer| answer["found"] == true);
+    let on_server = match play_names::module_side(path) {
+        Some(side) => side == BridgeTarget::Server,
+        None => args.client_chosen,
+    };
     if !on_server {
-        return on_client.then(|| json!({ "condition": condition }));
+        return Some(json!({ "condition": condition }));
     }
     Some(json!({
         "condition": condition,
         "server": true,
         "client": false,
         "player": null,
-        "ranOn": format!("server: {} is a ModuleScript there", asked["name"].as_str()?),
+        "ranOn": format!("server: {name} is a ModuleScript there"),
     }))
 }
 
@@ -5892,51 +5854,28 @@ fn look_at_screen(
 /// What an error of a condition comes from, and whether it lasts whatever the
 /// game does.
 fn explain_error(
+    explainer: &mut play_names::Explainer,
     bridge: &BridgeServer,
-    target: BridgeTarget,
-    player: Option<&str>,
     body: &str,
     error: &str,
     waited: f64,
-) -> (Option<String>, bool) {
-    let checks = wait_parts::undeclared_names(body, error)
-        .iter()
-        .map(|name| format!("{name} == nil and '{name}' or "))
-        .collect::<String>();
-    if !checks.is_empty() {
-        let code = format!("return true, {checks}false");
-        let limit = WAIT_LOOK_LIMIT.as_secs_f64();
-        if let Ok(found) = run_luau_task(bridge, target, player, &code, limit)
-            && let Some(name) = found.detail.as_str()
-        {
-            return (
-                Some(format!(
-                    "`{name}` is not defined, and in Play no ModuleScript has that name; read a service with game:GetService"
-                )),
-                true,
-            );
-        }
-    }
+) -> (Vec<String>, bool) {
     if wait_parts::always_fails(error) {
-        return (
-            Some("The expression itself is wrong, whatever the game does".to_string()),
-            true,
-        );
+        let said = "The expression itself is wrong, whatever the game does";
+        return (vec![said.to_string()], true);
     }
     let Some((_, parent, name)) = wait_parts::missing_member(error) else {
-        return (None, false);
+        return (explainer.said(body, error).into_iter().collect(), false);
     };
     if name.ends_with(']') {
-        return (
-            Some(
-                "Ordinal paths like Name[2] belong to `rbx ui`; in Luau use GetChildren()"
-                    .to_string(),
-            ),
-            false,
-        );
+        let said = "Ordinal paths like Name[2] belong to `rbx ui`; in Luau use GetChildren()";
+        return (vec![said.to_string()], false);
     }
+    let (target, player) = (explainer.target, explainer.player);
     explain_missing(bridge, target, player, &parent, &name, waited)
-        .map_or((None, false), |(reason, lasting)| (Some(reason), lasting))
+        .map_or_else(Default::default, |(reason, lasting)| {
+            (vec![reason], lasting)
+        })
 }
 
 /// Why `parent` has no child `name` where a wait runs, and whether none can
@@ -6035,10 +5974,13 @@ const WAIT_PROBE_OVERRUN_SECONDS: f64 = 4.0;
 /// How long a chunk that names `me` waits for the first player to join.
 const FIRST_PLAYER_SECONDS: f64 = 5.0;
 
+/// What a chunk of Renium's own returned: whether it held, what about, and
+/// the names in it that nothing has.
 struct LuauTaskOutcome {
     success: bool,
     detail: Value,
     results: Vec<Value>,
+    unnamed: Vec<Value>,
 }
 
 fn run_luau_task(
@@ -6048,28 +5990,25 @@ fn run_luau_task(
     code: &str,
     timeout: f64,
 ) -> Result<LuauTaskOutcome> {
-    let result = call_execute_luau(bridge, target, player, code, "ReniumTask", timeout, 2.0)?;
+    let mut result = call_execute_luau(bridge, target, player, code, "ReniumTask", timeout, 2.0)?;
     ensure_luau_api_ok(&result)?;
-    let results = result
-        .get("results")
-        .and_then(Value::as_array)
-        .context("Luau task returned no results")?;
+    let list = |value: &mut Value| match value.take() {
+        Value::Array(items) => Some(items),
+        _ => None,
+    };
+    let unnamed = list(&mut result["unnamed"]).unwrap_or_default();
+    // The places in Renium's own script around the code say nothing.
+    own_lines::drop_places(&mut result["results"]);
+    let results = list(&mut result["results"]).context("Luau task returned no results")?;
     let success = results
         .first()
         .and_then(Value::as_bool)
         .context("Luau task returned an invalid status")?;
-    let mut detail = results.get(1).cloned().unwrap_or(Value::Null);
-    if !success && let Some(error) = detail.as_str() {
-        // The place in Renium's own script around the condition says nothing.
-        let place = r"(?:[\w.]+\.)?__Renium(?:Client|Server)Runner_\d+:\d+: ";
-        static PLACE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-        let place = PLACE.get_or_init(|| regex::Regex::new(place).expect("valid runner place"));
-        detail = json!(place.replace_all(error, ""));
-    }
     Ok(LuauTaskOutcome {
         success,
-        detail,
-        results: results.clone(),
+        detail: results.get(1).cloned().unwrap_or(Value::Null),
+        results,
+        unnamed,
     })
 }
 
@@ -6576,7 +6515,11 @@ pub(crate) fn check_wait(args: &WaitUntilArgs) -> Result<()> {
     if let Some(seconds) = fixed_wait_seconds(&args.condition) {
         run_limit(seconds)?;
     } else {
-        check_condition(&args.condition)?;
+        let checked = check_condition(&asked_condition(args));
+        match args.server && screen_condition(&args.condition) {
+            true => checked.context("--server reads no screen; leave it out for a path on one")?,
+            false => checked?,
+        }
     }
     if let Some(result) = &args.result {
         wait_result_body(result)?;
@@ -6592,10 +6535,9 @@ pub(crate) fn wait_until_command(args: WaitUntilArgs) -> Result<()> {
         .map(run_limit)
         .transpose()?
         .map(fixed_wait_result);
-    let condition = if fixed.is_some() {
-        "true"
-    } else {
-        &args.condition
+    let condition = match fixed.is_some() {
+        true => "true".to_string(),
+        false => asked_condition(&args),
     };
     let mut result = if let Some(mut fixed) = fixed
         && args.result.is_none()
@@ -7989,6 +7931,33 @@ mod compact_result_tests {
     }
 
     #[test]
+    fn a_long_run_shows_its_first_and_last_lines() {
+        let output = (1..=3000)
+            .map(|line| json!({ "type": "print", "message": format!("row {line}") }))
+            .chain([json!({ "type": "warn", "values": ["left", { "Coins": 3 }] })])
+            .collect::<Vec<_>>();
+        let body = luau_body(&json!({ "ok": true, "output": output, "results": ["done"] }));
+        assert!(body.ends_with("[warn] left\t{\"Coins\":3}\ndone"), "{body}");
+        let mut kept = String::new();
+        let shown = shown_luau_text(&body, &["hint: x".to_string()], |all| {
+            kept = all.to_string();
+            Some("a.txt".to_string())
+        });
+        assert_eq!(kept, body);
+        assert!(shown.chars().count() < LUAU_TEXT_LIMIT + 300);
+        assert!(shown.starts_with("[print] row 1\n") && shown.ends_with("\ndone\nhint: x"));
+        let lines = shown.lines().collect::<Vec<_>>();
+        let cut = lines
+            .iter()
+            .position(|line| line.starts_with("... ("))
+            .unwrap();
+        let left = lines[cut]["... (".len()..].split(' ').next().unwrap();
+        assert_eq!(lines.len() - 2 + left.parse::<usize>().unwrap(), 3002);
+        assert!(lines.iter().all(|line| !line.is_empty()));
+        assert_eq!(shown_luau_text("short", &[], |_| None), "short");
+    }
+
+    #[test]
     fn a_held_studio_warning_comes_without_its_measurements() {
         assert_eq!(
             luau_trailer(&json!({
@@ -8096,7 +8065,7 @@ mod wait_condition_tests {
     fn probed(setup: &str, body: &str, strict: bool) -> (bool, String, Option<bool>, f64) {
         let lua = mlua::Lua::new();
         lua.load(format!(
-            "now = 0 loaded = true
+            "now = 0 loaded = true server = false
             task = {{
                 wait = function(seconds) now += seconds or 0.5 end,
                 spawn = function(run)
@@ -8107,7 +8076,10 @@ mod wait_condition_tests {
                 cancel = coroutine.close,
             }}
             os = {{ clock = function() return now end }}
-            game = {{ IsLoaded = function() return loaded end }}
+            game = {{
+                IsLoaded = function() return loaded end,
+                GetService = function() return {{ IsServer = function() return server end }} end,
+            }}
             {setup}"
         ))
         .exec()
@@ -8124,6 +8096,8 @@ mod wait_condition_tests {
         assert_eq!(probed("", missing, true), error(true, 0.));
         assert_eq!(probed("", missing, false), error(true, 10.));
         assert_eq!(probed("loaded = false", missing, false), error(false, 10.));
+        let on_server = "loaded = false server = true";
+        assert_eq!(probed(on_server, missing, false), error(true, 10.));
         assert_eq!(
             probed("", "if now > 3 then error('missing', 0) end", false),
             error(false, 10.)
@@ -8150,11 +8124,22 @@ mod wait_condition_tests {
         );
     }
 
-    /// A Play session whose client and server answer as `play(client, request)`.
+    /// A Play session whose client and server answer as `play(client, request)`,
+    /// in a place with four modules.
     fn play_session(play: impl Fn(bool, &Value) -> Value + Clone + Send + 'static) -> BridgeServer {
         use crate::studio::bridge::routing_tests::{edit_info, fixture, play_info};
         let bridge = fixture();
-        play_state_tests::data_model(&bridge, edit_info("edit", 20), |_| json!({ "ok": true }));
+        play_state_tests::data_model(&bridge, edit_info("edit", 20), |request| {
+            let path = match request["name"].as_str() {
+                Some("Round") => "ServerScriptService.Round",
+                Some("Menu") => "StarterPlayer.StarterPlayerScripts.Menu",
+                Some("Shared") => "ReplicatedStorage.Shared",
+                Some("Wallet") => "ReplicatedStorage.Wallet",
+                _ => return json!({ "ok": true, "paths": [], "names": ["Wallet", "Round"] }),
+            };
+            let anywhere = request["member"] != "getCions";
+            json!({ "ok": true, "paths": [path], "spelled": anywhere, "anywhere": anywhere })
+        });
         let server = play.clone();
         play_state_tests::data_model(
             &bridge,
@@ -8182,6 +8167,39 @@ mod wait_condition_tests {
         .unwrap();
         args.client_chosen = options.ends_with("--chosen");
         wait_until_result(&args, bridge).unwrap()
+    }
+
+    #[test]
+    fn a_client_goes_by_its_name_or_number_and_an_unknown_one_fails_at_once() {
+        use crate::studio::bridge::routing_tests::play_info;
+        let bridge = play_session(|_, _| json!({ "ok": true }));
+        play_state_tests::data_model(
+            &bridge,
+            play_info("second", "edit", BRIDGE_ROLE_PLAY_CLIENT, "bob", 20),
+            |_| json!({ "ok": true }),
+        );
+        for (player, runtime) in [
+            (None, Some("client")),
+            (Some("1"), Some("client")),
+            (Some("p2"), Some("second")),
+            (Some("Bob"), Some("second")),
+            (Some("p3"), None),
+            (Some("eve"), None),
+        ] {
+            let found = bridge.play_runtime_for_request(BridgeTarget::Client, player, "edit");
+            assert_eq!(found.as_deref(), runtime, "{player:?}");
+            let started = Instant::now();
+            let ready = wait_for_player_bridge(&bridge, player.unwrap_or("p1"), 30.0);
+            assert_eq!(ready.is_ok(), runtime.is_some(), "{player:?}");
+            if let Err(error) = ready {
+                let has = format!(
+                    "No client of this Play is {}; it has Ann (-p 1), bob (-p 2).",
+                    player.unwrap()
+                );
+                assert!(error.to_string().starts_with(&has), "{error}");
+                assert!(started.elapsed() < Duration::from_secs(5));
+            }
+        }
     }
 
     #[test]
@@ -8250,22 +8268,26 @@ mod wait_condition_tests {
                 assert!(client);
                 if request["first"] == true && !condition.starts_with("Main") {
                     let name = condition.split('.').next().unwrap();
-                    return json!({ "ok": true, "met": false, "unrooted": { "name": name, "member": "x" }, "module": name != "Round" });
+                    return json!({ "ok": true, "met": false, "unrooted": { "name": name, "member": "x" } });
                 }
                 let (met, state) = match condition {
-                    "Main.Shop" | "Shared.a=b" => (true, "Main.Shop is there"),
+                    "Main.Shop" => (true, "Main.Shop is there"),
                     "Main.News" => (false, "Main.News is not visible: it has Visible=false"),
                     _ => (false, "Path segment 'Typo' matched nothing under Main"),
                 };
-                let missing = (condition == "Main.Typo")
-                    .then(|| json!({ "parent": "Players.Ann.PlayerGui.Main", "name": "Typo" }));
+                let missing = match condition {
+                    "Main.Typo" => {
+                        json!({ "parent": "Players.Ann.PlayerGui.Main", "name": "Typo" })
+                    }
+                    "Wallte.Limit==1" => {
+                        json!({ "parent": "Players.Ann.PlayerGui", "name": "Wallte" })
+                    }
+                    _ => Value::Null,
+                };
                 return json!({ "ok": true, "met": met, "state": state, "missing": missing });
             }
             if request["settle"] == true {
                 return json!({ "ok": true, "stillMoving": ["Main.Timer"] });
-            }
-            if !client && !request["name"].is_null() && request["parent"].is_null() {
-                return json!({ "ok": true, "found": request["name"] != "Shared" });
             }
             if request["code"].is_string() {
                 return json!({ "ok": true, "results": [true, 5] });
@@ -8285,13 +8307,18 @@ mod wait_condition_tests {
             unmet["error"],
             "Timed out after 0.1s: Main.News is not visible: it has Visible=false"
         );
-        let lost = client_wait(&bridge, "Main.Typo", "-t 60");
-        assert_eq!(lost["expressionError"], true, "{lost}");
-        let error = lost["error"].as_str().unwrap();
-        assert!(
-            error.contains("nothing in this place is called Typo"),
-            "{error}"
-        );
+        for (condition, said) in [
+            ("Main.Typo", "nothing in this place is called Typo"),
+            (
+                "Wallte.Limit==1",
+                "no script names it. nearest ModuleScript: Wallet. ",
+            ),
+        ] {
+            let lost = client_wait(&bridge, condition, "-t 60");
+            assert_eq!(lost["expressionError"], true, "{lost}");
+            let error = lost["error"].as_str().unwrap();
+            assert!(error.contains(said), "{error}");
+        }
         let on_server = json!({
             "condition": "(Round.over)", "server": true, "client": false, "player": null,
             "ranOn": "server: Round is a ModuleScript there",
@@ -8301,13 +8328,21 @@ mod wait_condition_tests {
             ("Round.over", true, on_server),
             (
                 "Menu.isOpen and Main.Shop",
-                false,
+                true,
                 json!({ "condition": "(Menu.isOpen and Main.Shop)" }),
             ),
             (
                 "Shared.state==1",
-                true,
+                false,
                 json!({ "condition": "(Shared.state==1)" }),
+            ),
+            (
+                "Shared.state==1",
+                true,
+                json!({
+                    "condition": "(Shared.state==1)", "server": true, "client": false, "player": null,
+                    "ranOn": "server: Shared is a ModuleScript there",
+                }),
             ),
         ] {
             let options = if chosen { "-t 5 --chosen" } else { "-t 5" };
@@ -8316,7 +8351,6 @@ mod wait_condition_tests {
                 json!({ "runWith": run_with })
             );
         }
-        assert_eq!(client_wait(&bridge, "Shared.a=b", "-t 5")["ok"], true);
         let luau = "game.Players.LocalPlayer:GetAttribute('Ready')";
         let settled = client_wait(&bridge, luau, "-t 5 --result coins()");
         assert_eq!(settled["stillMoving"], json!(["Main.Timer"]));
@@ -8357,39 +8391,80 @@ mod wait_condition_tests {
     fn a_failed_chunk_says_what_it_could_have_meant() {
         use crate::studio::bridge::{bind_request_edit_runtime, bind_request_play_runtime};
         let bridge = play_session(|_, request| {
-            assert!(
-                request["code"]
-                    .as_str()
-                    .unwrap()
-                    .contains("local at = game")
-            );
-            json!({ "ok": true, "results": [true, ["Map", "Spawns"]] })
+            let code = request["code"].as_str().unwrap();
+            let results = if code.contains("look(Wallet") {
+                json!([true, [true, [1, ["getCoins", "Limit"]]]])
+            } else if code.contains("GetChildren") {
+                json!([true, ["Map", "Shop"]])
+            } else {
+                json!([true, [false]])
+            };
+            json!({ "ok": true, "results": results })
         });
         let _edit = bind_request_edit_runtime("edit");
         let _play = bind_request_play_runtime(BridgeTarget::Server, None, "server");
+        let code = "local pet = Pets.of(me)\nlocal need = print(Wallet.getCions(5))\nreturn pet.Owner.Name, workspace:WaitForChild('Shopp')";
+        let at = |line: u32| format!("ServerScriptService.__ReniumServerRunner_4:{line}: ");
         let explained = |mut run: Value| {
-            play_names::Explainer::new(&bridge, BridgeTarget::Server, None).explain_run(&mut run);
-            assert!(run["unnamed"].is_null());
-            run["error"].as_str().unwrap().to_string()
+            let mut explainer = play_names::Explainer::new(&bridge, BridgeTarget::Server, None);
+            explainer.explain_run(code, &mut run);
+            own_lines::name_own_lines(&mut run);
+            assert!(run["unnamed"].is_null() && run["standing"].is_null());
+            run["error"].as_str().unwrap_or_default().to_string()
         };
-        let member = "Runner:3: Vault is not a valid member of Folder \"Workspace.Lobby\"";
-        assert_eq!(
-            explained(json!({ "ok": false, "error": format!("{member}\nstack") })),
-            format!("{member}; it has Map, Spawns\nstack")
-        );
-        let unnamed = "Coins is nil: no local, global or ModuleScript here has that name";
-        assert_eq!(
-            explained(json!({
-                "ok": false,
-                "error": "Runner:3: attempt to index nil with 'get'",
-                "unnamed": unnamed,
-            })),
-            format!("Runner:3: attempt to index nil with 'get'; {unnamed}")
-        );
-        assert_eq!(
-            explained(json!({ "ok": false, "error": "Runner:3: no coins", "unnamed": unnamed })),
-            "Runner:3: no coins"
-        );
+        let member = "Vault is not a valid member of Folder \"Workspace.Lobby\"";
+        let unnamed =
+            json!([{ "name": "Pets" }, { "name": "me", "why": "is nil: nobody is here" }]);
+        for (error, told) in [
+            (
+                format!("{}{member}\nstack", at(3)),
+                format!("line 3: {member}; it has Map, Shop\nstack"),
+            ),
+            (
+                format!("{}attempt to index nil with 'of'", at(1)),
+                "line 1: attempt to index nil with 'of'; `Pets` is nil: no local, global, service or ModuleScript has that name".to_string(),
+            ),
+            (
+                format!("{}attempt to call a nil value", at(2)),
+                "line 2: attempt to call a nil value; `Wallet` has no `getCions`; nearest: getCoins".to_string(),
+            ),
+            (
+                format!("{}attempt to index nil with 'Name'", at(3)),
+                "line 3: attempt to index nil with 'Name'; `pet.Owner` is nil".to_string(),
+            ),
+            (format!("{}no pets", at(1)), "line 1: no pets".to_string()),
+            (
+                "ServerScriptService.Shop:9: attempt to index nil with 'of'".to_string(),
+                "ServerScriptService.Shop:9: attempt to index nil with 'of'".to_string(),
+            ),
+        ] {
+            assert_eq!(
+                explained(json!({ "ok": false, "error": error, "unnamed": unnamed })),
+                told
+            );
+        }
+        for (frames, call, told) in [
+            (
+                json!([at(3).trim_end_matches(": ")]),
+                json!(""),
+                "stopped on line 3, still in `workspace:WaitForChild('Shopp')`; nearest: Shop",
+            ),
+            (
+                json!(["ServerScriptService.Shop:9 function buy", at(2)]),
+                Value::Null,
+                "stopped on line 2, in ServerScriptService.Shop:9 function buy: `local need = print(Wallet.getCions(5))`",
+            ),
+        ] {
+            let standing = json!({ "frames": frames, "call": call });
+            assert_eq!(
+                explained(json!({ "ok": false, "error": "stopped", "standing": standing })),
+                told
+            );
+        }
+        let mut good = json!({ "ok": true, "results": [1], "unnamed": [unnamed[1]] });
+        play_names::Explainer::new(&bridge, BridgeTarget::Server, None)
+            .explain_run(code, &mut good);
+        assert_eq!(good["note"], "`me` is nil: nobody is here");
     }
 
     #[test]
@@ -8412,16 +8487,18 @@ mod wait_condition_tests {
             let missing = |name: &str| {
                 format!("Runner:9: {name} is not a valid member of Folder \"Workspace.Lobby\"")
             };
-            let results = if code.contains("Players == nil") {
-                json!([true, "Players"])
+            if code.contains("Rund") && code.contains("local deadline") {
+                return json!({
+                    "ok": true, "unnamed": [{ "name": "Rund" }],
+                    "results": [false, "attempt to index nil with 'over'", true],
+                });
+            }
+            let results = if code.contains("look(Wallet") {
+                json!([true, [[1, ["getCoins"]]]])
             } else if !code.contains("local deadline") {
                 json!([true, 0])
-            } else if code.contains("Players") {
-                json!([
-                    false,
-                    "Runner:9: attempt to index nil with 'LocalPlayer'",
-                    true
-                ])
+            } else if code.contains("Wallet") {
+                json!([false, "attempt to call a nil value", true])
             } else if code.contains("Vault") {
                 json!([false, missing("Vault"), true])
             } else if code.contains("Typo") {
@@ -8435,8 +8512,12 @@ mod wait_condition_tests {
         });
         for (condition, reason) in [
             (
-                "Players.LocalPlayer:GetAttribute('Ready')",
-                "`Players` is not defined",
+                "(Rund.over)",
+                "ModuleScript has that name; nearest ModuleScript: Round",
+            ),
+            (
+                "Wallet.getCions(5) >= 0",
+                "`Wallet` has no `getCions`; nearest: getCoins",
             ),
             (
                 "game.ServerStorage.Vault.Open",

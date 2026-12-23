@@ -1505,7 +1505,7 @@ pub(super) struct ExecuteClientLuauArgs {
         allow_hyphen_values = true
     )]
     pub(super) code: Option<String>,
-    #[arg(help = "Play client by name, index or runtimeId")]
+    #[arg(help = "Play client by name, index or runtimeId [default: 1]")]
     pub(super) player: Option<String>,
     #[arg(hide = true)]
     pub(super) unexpected: Vec<String>,
@@ -2949,7 +2949,7 @@ pub(super) struct WaitUntilArgs {
     #[arg(help = "Evaluate on a play client", short, long)]
     pub(super) client: bool,
     #[arg(
-        help = "Evaluate on the play server only (fails when no server runs); a condition on PlayerGui or LocalPlayer still runs on its client",
+        help = "Evaluate on the play server only (fails when no server runs), as Luau and never as a path on a screen; a condition on PlayerGui or LocalPlayer still runs on its client",
         long,
         conflicts_with_all = ["client", "player"]
     )]

@@ -4680,7 +4680,7 @@ function BridgePluginRuntime.start(context)
 	Config.bridgeMethodHandlers.captureGui = RuntimeApi.captureGui
 	Config.bridgeMethodHandlers.getGuiInventory = RuntimeApi.getGuiInventory
 	Config.bridgeMethodHandlers.explainMissing = RuntimeApi.explainMissing
-	Config.bridgeMethodHandlers.namesModule = RuntimeApi.namesModule
+	Config.bridgeMethodHandlers.findModules = RuntimeApi.findModules
 	if Config.bridgeRole == "play-client" then
 		local ownPlayer = requireChildModule("BridgePlayer").create()
 		local readScreen, followScreen = requireChildModule("BridgeScreen").create(RuntimeApi.gui)

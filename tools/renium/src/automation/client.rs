@@ -151,7 +151,10 @@ fn send_on_stream_with_timeout(
                 bail!("Renium daemon closed the connection before responding")
             }
             BoundedLineRead::TooLong => {
-                bail!("Renium daemon response exceeded the protocol limit")
+                bail!(
+                    "The answer is over the {} MB one command can return. Ask for less at a time: a count, fewer fields or a part of the list",
+                    MAX_DAEMON_LINE_BYTES / (1024 * 1024)
+                )
             }
         }
         let response: super::Response =
