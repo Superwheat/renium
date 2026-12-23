@@ -666,11 +666,12 @@ function steps.saved(...)
 		.. (if #others > 0 then `; its keys: {table.concat(others, ", ", 1, math.min(#others, 10))}` else ", nor any other key")
 end
 
+-- `_Index` holds what the packages next to it link to, under the same names.
 local function modulesIn(homes)
 	local byName = {}
 	for _, home in homes do
 		for _, item in home:GetDescendants() do
-			if item:IsA("ModuleScript") and item ~= script then
+			if item:IsA("ModuleScript") and item ~= script and not item:FindFirstAncestor("_Index") then
 				local same = byName[item.Name] or {}
 				byName[item.Name] = same
 				table.insert(same, item)

@@ -166,6 +166,13 @@ function Fake:IsDescendantOf(ancestor)
 	end
 	return parent == ancestor
 end
+function Fake:FindFirstAncestor(name)
+	local parent = self.Parent
+	while parent and parent.Name ~= name do
+		parent = parent.Parent
+	end
+	return parent
+end
 function Fake:GetFullName()
 	return if self.Parent and self.Parent.Parent then `{self.Parent:GetFullName()}.{self.Name}` else self.Name
 end
@@ -356,6 +363,10 @@ assert(third == nil and shoop == nil and menu == nil, "a name that nothing has i
 has(notes, "p3 is nil: this Play has 2 players", "missing player")
 has(notes, "close to it: ShopService", "missing module")
 has(notes, "MenuController runs on the client", "client module")
+local packages = new("Folder", world.ReplicatedStorage, { Name = "Packages" })
+new("ModuleScript", packages, { Name = "Signal", loaded = function() return "the linked one" end })
+new("ModuleScript", new("Folder", new("Folder", packages, { Name = "_Index" }), { Name = "signal@2.0.3" }), { Name = "Signal" })
+equal(select(2, get({ "Signal" })), "the linked one", "a package is one module")
 refused(function() world.names({ "Config" }) end, "ReplicatedStorage.Config, ServerStorage.Config", "two modules of one name")
 
 local _, char, root, hum, stand, rec, change, till, saved =
