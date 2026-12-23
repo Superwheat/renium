@@ -851,6 +851,7 @@ fn run_cli_from_args(
     raw_arguments: Vec<std::ffi::OsString>,
     session: Option<&mut WorkerSession>,
 ) -> Result<()> {
+    daemon::runs_command(&raw_arguments);
     let (arguments, root) = rewrite_leading_root_args(raw_arguments)?;
     let Some((mut cli, matches)) = parse_cli_args(arguments, session.is_some(), root.is_some())?
     else {
@@ -1072,7 +1073,7 @@ fn refresh_agent_instructions(project: Option<&Path>) {
 }
 
 fn is_mcp_child() -> bool {
-    std::env::var_os("RENIUM_VIA_MCP").is_some_and(|value| value == "1")
+    std::env::var_os("RENIUM_VIA_MCP").is_some()
 }
 
 fn has_agent_env() -> bool {

@@ -168,9 +168,15 @@ fn free_names(code: &str) -> Vec<String> {
 }
 
 /// Asks the plugin to declare the names the chunk of `request` uses without
-/// declaring them, and tells it which saves the game has touched when one of
-/// them is `saved`.
-pub(super) fn add_play_names(request: &mut Value, bridge: &BridgeServer) {
+/// declaring them, and tells it who `me` is on the server when that is not the
+/// first player, and which saves the game has touched when one of the names is
+/// `saved`.
+pub(super) fn add_play_names(
+    request: &mut Value,
+    bridge: &BridgeServer,
+    target: BridgeTarget,
+    player: Option<&str>,
+) {
     let names = free_names(request["code"].as_str().unwrap_or_default());
     if names.is_empty() {
         return;
@@ -179,8 +185,10 @@ pub(super) fn add_play_names(request: &mut Value, bridge: &BridgeServer) {
     if names.iter().any(|name| name == "saved") {
         request["stores"] = json!(saves::used_keys(bridge));
     }
-    #[cfg(not(windows))]
-    let _ = bridge;
+    if target == BridgeTarget::Server && player.is_some() {
+        let clients = bridge.play_runtimes(BridgeTarget::Client, request_edit_runtime().as_deref());
+        request["me"] = json!(BridgeServer::pick_client(&clients, player).map(|me| &me.player));
+    }
     request["names"] = json!(names);
 }
 

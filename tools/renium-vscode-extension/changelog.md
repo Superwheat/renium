@@ -41,6 +41,9 @@
 - Luau runs, waits and walks last as long as their `-t`, up to an hour. A run that times out still prints what it had logged.
 - A Luau run returns everything it returned and printed. Long output shows its first and last lines and names the file with the rest, and `print` shows what is in a table.
 - Errors and timeouts of Luau runs name your own line, what was nil or still waited for, and the nearest name that exists. In Edit, an error in `task.spawn` now fails the run.
+- In a test with several players each keeps its number: `-p 3` stays Player3 after Player2 has left. `-p` takes `2`, `p2` and `Player2` everywhere, and with `--server` it says who `me` is.
+- Several agents can use one Play. A `wait` no longer holds up the others, whoever loses a session is told when and by which command, and `rbx test` names scripts that were edited after Play started.
+- When the Play server does not answer, the error says for how long, whether the computer is overloaded, and what to do.
 - A wait that can never come true, such as one on a misspelled module, ends after about a second and names the nearest one.
 - `ok` of `rbx play` and `rbx test` is false whenever a wait, a placement, a check or the picture did not come out, and `error` says why.
 - `rbx test --push NAME` stops waiting as soon as the pushed script fails, hangs or waits for something that never comes, and shows that script's error with its line.
@@ -122,6 +125,8 @@
 
 ### Bug fixes
 
+- `rbx play --leave` and `--add-players` no longer fail when the test server is slow although the player left or joined.
+- A condition of `rbx wait` that still had quotes around it was true at once.
 - Copying a model into the open place keeps the data of its unions, curves and 2D paths and the text of its scripts.
 - A failed push no longer blocks the next pull or push.
 - Pulls keep service settings that plugins cannot read, such as `Workspace.SignalBehavior`, and `rbx bs --push` can set them.
